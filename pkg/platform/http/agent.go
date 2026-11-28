@@ -218,12 +218,16 @@ type agentRun struct {
 	bootReport string
 	bootPrompt bool
 	sudoPid    atomic.Int64
-	// portTaken is the failure a native agent's last report said its start
-	// failed with, where that was a port another socket took
-	// (utils.BootProgress.PortTaken): read as it exits (noteBootEnd), before
-	// its report is removed, since the exit can reach waitForAgent before the
-	// watch has read the report.
-	portTaken atomic.Pointer[string]
+	// bootEnd is the native agent's last failed boot report
+	// (utils.BootProgress.Failed): read as it exits (noteBootEnd), before its
+	// report is removed, since the exit can reach waitForAgent before the watch
+	// has read the report. Keeping the whole report preserves both PortTaken
+	// (which triggers RetryAgentSetup) and any other boot failure reason.
+	bootEnd atomic.Pointer[utils.BootProgress]
+	// said keeps the last bytes the native agent wrote to stdout/stderr, so an
+	// agent that exits before writing a boot failure still surfaces its own
+	// exit reason instead of a bare "exit status 1".
+	said *outputTail
 	// agentComm is the agent's process name as the kernel keeps it (its
 	// binary's, cut to 15 bytes), which sudoRanAgent looks for.
 	agentComm string
@@ -245,12 +249,21 @@ func (r *agentRun) watchBoot(progress string, prompts bool, bin string) {
 }
 
 // noteBootEnd reads the native agent's last report of its start (bootReport)
-// as it exits, before the report is removed: a start that failed on a taken
-// port (utils.BootProgress.PortTaken) is kept as r.portTaken.
+// as it exits, before the report is removed: any failed boot report is kept as
+// r.bootEnd so waitForAgent surfaces its exact failure (and retries when
+// PortTaken is set).
 func (r *agentRun) noteBootEnd() {
-	if p, ok := readBootFile(r.bootReport)(context.Background()); ok && p.Failed && p.PortTaken {
-		r.portTaken.Store(&p.Failure)
+	if p, ok := readBootFile(r.bootReport)(context.Background()); ok && p.Failed {
+		cp := p
+		r.bootEnd.Store(&cp)
 	}
+}
+
+// bootPortTaken reports whether the native agent exited before ready with a
+// PortTaken boot failure report (which RetryAgentSetup retries).
+func (r *agentRun) bootPortTaken() bool {
+	p := r.bootEnd.Load()
+	return p != nil && p.PortTaken
 }
 
 // sudoMayPrompt reports whether the sudo keploy starts a native agent with may
@@ -3064,9 +3077,11 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		sudoCached = sudoCredentialsCached()
 	}
 	run.watchBoot(progress, sudoMayPrompt(elevates, sudoCached, os.Geteuid()), keployBin)
+	said := &outputTail{}
+	run.said = said
 
 	if elevates && needsAgentPTY() && !sudoCached {
-		err := a.startNativeAgentWithPTY(ctx, keployBin, args, grp, exited, run, progress, removeProgress)
+		err := a.startNativeAgentWithPTY(ctx, keployBin, args, grp, exited, run, said, progress, removeProgress)
 		if err != nil {
 			removeProgress()
 		}
@@ -3081,8 +3096,9 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 	a.agentCmd = cmd // this has been set for proper stopping of the native agent
 	a.mu.Unlock()
 	// Start (OS-specific tweaks happen inside utils.StartCommand), its lines
-	// reaching keploy's console cut (startWithConsole)
-	console, err := startWithConsole(cmd, agentUtils.StartCommand)
+	// reaching keploy's console cut (startWithConsoleTee) and tailed into said
+	// so an early exit before readiness reports what the agent printed.
+	console, err := startWithConsoleTee(cmd, agentUtils.StartCommand, func() io.Writer { return said })
 	if err != nil {
 		removeProgress()
 		utils.LogError(a.logger, err, "failed to start keploy agent")
@@ -3122,7 +3138,7 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
 		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
-			if !run.ready.Load() && run.portTaken.Load() != nil {
+			if !run.ready.Load() && run.bootPortTaken() {
 				return nil
 			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
@@ -3216,14 +3232,14 @@ func agentGoingAway(err error) bool {
 }
 
 // startNativeAgentWithPTY starts the agent with PTY support for interactive input (e.g., sudo password)
-func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin string, args []string, grp *errgroup.Group, exited chan<- error, run *agentRun, progress string, removeProgress func()) error {
+func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin string, args []string, grp *errgroup.Group, exited chan<- error, run *agentRun, said *outputTail, progress string, removeProgress func()) error {
 	// Create command configured for PTY
 	cmd := newNativeAgentPTYCommand(keployBin, args)
 
 	a.logger.Debug("Starting native agent with PTY for interactive input")
 
-	// Start with PTY
-	ptyHandle, err := agentUtils.StartCommandWithPTY(cmd, a.logger)
+	// Start with PTY, keeping the output tail for early-exit diagnostics.
+	ptyHandle, err := agentUtils.StartCommandWithPTYTee(cmd, a.logger, said)
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to start keploy agent with PTY")
 		return err
@@ -3262,7 +3278,7 @@ func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin str
 		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
 		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
-			if !run.ready.Load() && run.portTaken.Load() != nil {
+			if !run.ready.Load() && run.bootPortTaken() {
 				return nil
 			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
@@ -3605,6 +3621,14 @@ func (a *AgentClient) monitorAgent(clientCtx context.Context, agentCtx context.C
 // same bare failure -- and before this wait watched the process at all, with
 // a readiness timeout five and a half minutes later.
 func (a *AgentClient) agentStoppedBeforeReady(exitErr error, isDockerCmd bool) error {
+	return a.agentStoppedBeforeReadyWithDetail(exitErr, isDockerCmd, 0, "", "")
+}
+
+// agentStoppedBeforeReadyWithDetail is agentStoppedBeforeReady enriched with
+// the agent's own reported boot failure (failure) or last console output lines
+// (said), keeping exitErr wrapped so callers inspecting the exit status still
+// match it.
+func (a *AgentClient) agentStoppedBeforeReadyWithDetail(exitErr error, isDockerCmd bool, bootExitCode int, failure, said string) error {
 	var cause error
 	// An *exec.ExitError for an agent keploy started itself, an
 	// *agentContainerExit for one compose started.
@@ -3612,14 +3636,34 @@ func (a *AgentClient) agentStoppedBeforeReady(exitErr error, isDockerCmd bool) e
 	if errors.As(exitErr, &ee) {
 		cause = agentExitCause(ee.ExitCode())
 	}
+	if cause == nil && bootExitCode != 0 {
+		cause = agentExitCause(bootExitCode)
+	}
+	detail := strings.TrimSpace(failure)
+	if detail == "" {
+		if tail := lastAgentOutputLines(said, 6, 1024); tail != "" {
+			detail = "agent output: " + tail
+		}
+	} else {
+		detail = keployLog.RedactText(detail)
+	}
 	if cause == nil {
 		if exitErr == nil {
+			if detail != "" {
+				return fmt.Errorf("the keploy agent exited before it became ready (%s)", detail)
+			}
 			return errors.New("the keploy agent exited before it became ready")
+		}
+		if detail != "" {
+			return fmt.Errorf("the keploy agent exited before it became ready: %w (%s)", exitErr, detail)
 		}
 		return fmt.Errorf("the keploy agent exited before it became ready: %w", exitErr)
 	}
 	a.armAgentStartCause(cause, isDockerCmd)
-	return fmt.Errorf("%w: the keploy agent could not start (%v)", cause, exitErr)
+	if detail != "" {
+		return fmt.Errorf("%w: the keploy agent could not start (%w; %s)", cause, exitErr, detail)
+	}
+	return fmt.Errorf("%w: the keploy agent could not start (%w)", cause, exitErr)
 }
 
 // agentReportedStartFailure is Setup's error for an agent whose report p says
@@ -6968,7 +7012,14 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 // of the values the log redactor holds, when it holds any. Call the console's
 // Exited once cmd.Wait has returned.
 func startWithConsole(cmd *exec.Cmd, start func(*exec.Cmd) error) (*utils.ChildConsole, error) {
-	console, err := utils.SetChildConsole(cmd)
+	return startWithConsoleTee(cmd, start, nil)
+}
+
+// startWithConsoleTee is startWithConsole that also copies each stream to tee
+// (see utils.SetChildConsoleTee), e.g. to capture the agent's output tail if it
+// exits before becoming ready.
+func startWithConsoleTee(cmd *exec.Cmd, start func(*exec.Cmd) error, tee func() io.Writer) (*utils.ChildConsole, error) {
+	console, err := utils.SetChildConsoleTee(cmd, tee)
 	if err != nil {
 		return nil, err
 	}

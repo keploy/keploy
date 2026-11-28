@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/utils"
+	keployLog "go.keploy.io/server/v3/utils/log"
 )
 
 // A start of the agent that fails because another socket took a port the CLI
@@ -24,15 +25,54 @@ import (
 
 // agentExited is waitForAgent's error for an agent whose process (or its
 // container's client) exited before it was ready: the failure the native
-// agent's last report said, where that was a taken port (agentRun.portTaken),
-// else what its exit says (agentStoppedBeforeReady).
+// agent's last report said (PortTaken triggers RetryAgentSetup; any other
+// failure is surfaced directly), or else its last captured console output
+// lines beside the exit error (agentStoppedBeforeReadyWithDetail).
 func (a *AgentClient) agentExited(run *agentRun, exitErr error, isDockerCmd bool) error {
+	var said string
 	if run != nil {
-		if failure := run.portTaken.Load(); failure != nil {
-			return a.agentReportedStartFailure(utils.BootProgress{Failed: true, PortTaken: true, Failure: *failure}, *failure, isDockerCmd)
+		if run.said != nil {
+			said = run.said.String()
+		}
+		if p := run.bootEnd.Load(); p != nil && p.Failed {
+			if p.PortTaken {
+				return a.agentReportedStartFailure(*p, p.Failure, isDockerCmd)
+			}
+			return a.agentStoppedBeforeReadyWithDetail(exitErr, isDockerCmd, p.ExitCode, p.Failure, said)
 		}
 	}
-	return a.agentStoppedBeforeReady(exitErr, isDockerCmd)
+	return a.agentStoppedBeforeReadyWithDetail(exitErr, isDockerCmd, 0, "", said)
+}
+
+// lastAgentOutputLines returns the last maxLines non-empty lines of said,
+// joined into a single bounded, redacted summary string (at most maxBytes
+// bytes, preserving the tail) for early-exit diagnostics.
+func lastAgentOutputLines(said string, maxLines, maxBytes int) string {
+	if maxLines <= 0 || maxBytes <= 0 || strings.TrimSpace(said) == "" {
+		return ""
+	}
+	cleaned := strings.ReplaceAll(said, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	rawLines := strings.Split(cleaned, "\n")
+	kept := make([]string, 0, maxLines)
+	for i := len(rawLines) - 1; i >= 0 && len(kept) < maxLines; i-- {
+		line := strings.TrimSpace(rawLines[i])
+		if line == "" {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	out := keployLog.RedactText(strings.Join(kept, " | "))
+	if len(out) > maxBytes {
+		out = "..." + out[len(out)-(maxBytes-3):]
+	}
+	return out
 }
 
 // engineRunFailed is the code `docker run` (and `podman run`) exits with when

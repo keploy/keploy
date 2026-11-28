@@ -460,6 +460,16 @@ func reportBootProgress(ctx context.Context, logger *zap.Logger, sink progressSi
 				case <-ctx.Done():
 					return
 				case <-stop:
+					// Flush a terminal boot failure or ready state before the
+					// reporter exits so a fast-failing agent's boot.json always
+					// lands on disk before os.Exit.
+					if bootFailed.Load() != nil || bootReady.Load() {
+						p := snapshotBoot(beat, busy)
+						p.Quiet, p.CountsQuiet, p.Stages = quiet, true, stages
+						if b, err := json.Marshal(p); err == nil {
+							_ = sink.write(b)
+						}
+					}
 					return
 				}
 			}

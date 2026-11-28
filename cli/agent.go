@@ -336,6 +336,7 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			}
 			reportTeardown(ctx, logger, progressFile, isDocker)
 			reportBoot(ctx, logger, progressFile, isDocker)
+			defer utils.StopTeardownReporting()
 
 			daemonSet := isDaemonSetAgent()
 			runCtx := ctx
