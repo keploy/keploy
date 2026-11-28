@@ -131,6 +131,7 @@ func TestVarNameParsesWordAddressedPlaces(t *testing.T) {
 		"url.query.appId":          "appId",
 		"header.X-Req#1":           "X-Req1",
 		"body.cmd.query.token#1":   "token1",
+		"body.x[0]#1":              "x",
 		"body.items[0].ref.$oid#0": "ref",
 		"body.run-x#0":             "var-run-x0",
 		"body.$date#0":             "var",

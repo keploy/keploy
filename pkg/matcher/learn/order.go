@@ -3078,6 +3078,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	var off models.ClockOffset
 	var cutWhy, guardWhy string
 	inWindow := false
+	provedClock := false
 	if c.rm != nil && c.lm != nil {
 		// The reading goes first: a wide window also holds a look-back as a
 		// plain read, and learned plain it fails nearly every replay.
@@ -3088,10 +3089,21 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			// this one only from its test's begin, where an offset fitted
 			// to a window as wide as the test's span passes a time to live
 			// changed by up to that span (concurrent_window_test.go). From the
-			// begin only a plain read is taken (step 7).
+			// begin only a plain read is taken (step 7). The same offset read
+			// in the call's own window is either held (inWindow) or refused
+			// with a cutWhy, which proves the read below.
 			own := *dc.in.Window
 			own.Rec.Began, own.F.Began = time.Time{}, time.Time{}
 			off, cutWhy, inWindow = clockInWindow(path, c.ri, c.li, &own, zone)
+		}
+		// provedClock: both runs stand at one offset from their call's
+		// window (the reading found it, then refused it: cutWhy), or a guard
+		// below refuses an offset the window holds, or a server test's span
+		// from its begin holds a plain read: learning read the value as the
+		// application's clock, which the time default settles where no
+		// earlier place holds it (heldRead at the no-clock-read refusal).
+		if cutWhy != "" {
+			provedClock = true
 		}
 		if !inWindow && cutWhy == "" && dc.in.Window.holdsRead(*c.rm, *c.lm, zone) {
 			off, cutWhy, inWindow = models.ClockOffset{Res: max(c.rm.res, c.lm.res)}, "", true
@@ -3106,6 +3118,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 				return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path)))
 			case g != "":
 				off, cutWhy, guardWhy, inWindow = models.ClockOffset{}, "", g, false
+				provedClock = true
 			}
 		}
 	}
@@ -3126,7 +3139,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		if carried := heldWhere(hs, func(h instantHold) bool {
 			return h.hr && h.hl && h.p.otherTest && !dc.allScope && before(h.p) && !sameRead(h.p.offset, off, max(c.rm.res, c.lm.res))
 		}); len(carried) > 0 {
-			off, cutWhy, inWindow = models.ClockOffset{}, clockCarriedWhy(path, off, carried[0].name), false
+			off, cutWhy, inWindow, provedClock = models.ClockOffset{}, clockCarriedWhy(path, off, carried[0].name), false, false
 		}
 	}
 	if inWindow {
@@ -3185,6 +3198,12 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 					return dc.clock(path, at, n, *c, *ln.Offset, "a read of the application's clock made since its test began in both runs, before its call's window", false)
 				}
 			}
+		}
+	}
+
+	if !provedClock && !dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
+		if wb := dc.in.Window.fromTestBegin(); wb != nil && wb.holdsRead(*c.rm, *c.lm, zone) {
+			provedClock = true
 		}
 	}
 
@@ -3255,7 +3274,11 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	if len(inOtherForm) > 0 {
 		why += "; " + strings.Join(inOtherForm, ", ") + " held the moment only in another form, which no variable holds as this text"
 	}
-	return dc.refuse(path, at, n, r, l, RefusalNoClockRead, why, append(append(outside, heldAt...), inOtherForm...), dc.fieldNoise(path), Edit{Kind: EditReRecord})
+	d := dc.refuse(path, at, n, r, l, RefusalNoClockRead, why, append(append(outside, heldAt...), inOtherForm...), dc.fieldNoise(path), Edit{Kind: EditReRecord})
+	if provedClock && len(hs) == 0 {
+		return dc.heldRead(d)
+	}
+	return d
 }
 
 // madeSinceBegin is why c, a changed instant of a client test's call that

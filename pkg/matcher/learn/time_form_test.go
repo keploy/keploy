@@ -860,3 +860,173 @@ func TestAPlaceCarriesTheOffsetReadItsCallLearned(t *testing.T) {
 		}
 	}
 }
+
+// A clock read whose offset or span learning proved in both runs (a TTL
+// held since test begin before the strict Began strip, an offset refused by
+// offsetGuard, a fine look-back/TTL refused by clockInWindow, or a plain
+// read since server-test begin) stays RefusalNoClockRead under strict times
+// (TimeForm: false) and settles by form under the default (TimeForm: true)
+// ONLY when no earlier place holds the moment (len(hs) == 0), the leaf is
+// not a key, and an epoch lies within epochNear.
+func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
+	rBase := time.Date(2026, 11, 28, 10, 0, 10, 0, time.UTC)
+	fBase := time.Date(2026, 11, 28, 11, 0, 20, 0, time.UTC)
+	sec := func(ts time.Time) string { return strconv.FormatInt(ts.Unix(), 10) }
+
+	// 1. 30-day TTL read before a call whose narrow windows have asymmetric
+	// waits across a second boundary (mock-1079 refreshToken.expiration):
+	// rec waits 214ms across the second turn ([30d-1.160s, 30d-0.114s]),
+	// F waits 100ms inside the same second ([30d-0.200s, 30d+0.850s]).
+	// Their narrow intersection [30d-0.200s, 30d-0.114s] holds no whole
+	// second (o.Fine() == true), while w.sinceBegin() proves 30d
+	// (SinceTestBegin); order.go then strips Began and re-runs on &own
+	// (fineV5Why -> RefusalNoClockRead).
+	ttl30d := func(path string, ttl time.Duration, earlier []Earlier) Input {
+		rRead := rBase.Add(900 * time.Millisecond)
+		fRead := fBase.Add(50 * time.Millisecond)
+		rFrom, rTo := rBase.Add(1114*time.Millisecond), rBase.Add(1160*time.Millisecond)
+		fFrom, fTo := fBase.Add(150*time.Millisecond), fBase.Add(200*time.Millisecond)
+		w := (&Window{
+			Rec: Span{From: rFrom, To: rTo, Began: rBase},
+			F:   Span{From: fFrom, To: fTo, Began: fBase},
+		}).ComparesOffsets()
+		rec := sec(rRead.Add(ttl).Truncate(time.Second))
+		live := sec(fRead.Add(ttl).Truncate(time.Second))
+		in := iCall(path, Number, rec, live, rTo, fTo, w, earlier, nil)
+		in.Drifts.clientTests = true
+		return in
+	}
+	const expPath = "body.docs.msgs.0.expiration.$numberLong"
+	// ttl30dAt is ttl30d's call and windows with the leaf's moments given.
+	ttl30dAt := func(path string, rec, live time.Time) Input {
+		in := ttl30d(path, 0, nil)
+		in.Rec.Leaves[path] = Leaf{Path: path, Noise: path, Type: Number, Value: sec(rec)}
+		in.Live.Leaves[path] = Leaf{Path: path, Noise: path, Type: Number, Value: sec(live)}
+		return in
+	}
+	tStrictThenDefault(t, "30d TTL proven via SinceTestBegin", ttl30d(expPath, 30*24*time.Hour, nil), RefusalNoClockRead, true, "number 9999999999")
+
+	// 2. guardWhy path (offsetGuard Wide refusal on a proven offset).
+	t.Run("offsetGuard wide refusal", func(t *testing.T) {
+		defer func(prev func(string, typedInstant, typedInstant, *Window, *time.Location) (models.ClockOffset, string, bool)) {
+			clockInWindow = prev
+		}(clockInWindow)
+		clockInWindow = func(string, typedInstant, typedInstant, *Window, *time.Location) (models.ClockOffset, string, bool) {
+			return models.ClockOffset{Min: 2 * time.Hour, Max: 3 * time.Hour, Res: time.Second, Why: "stub wide offset"}, "", true
+		}
+		rTo, fTo := rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond)
+		w := iWin(rTo, fTo, 30*time.Millisecond).ComparesOffsets()
+		in := iCall(expPath, Number, sec(rBase.Add(2*time.Hour+30*time.Minute)), sec(fBase.Add(2*time.Hour+30*time.Minute)), rTo, fTo, w, nil, nil)
+		tStrictThenDefault(t, "offsetGuard wide", in, RefusalNoClockRead, true, "number 9999999999")
+	})
+
+	// 2b. The guard's refusal on a real reading (no stub): a time to live
+	// cut to the minute in Europe/Berlin, read in the hour its clocks go
+	// back (offsetFallBackWhy), written as text at the millisecond. Both
+	// runs stand at one offset from their call's window, so learning read
+	// the clock; strict times refuse it, the default checks its form.
+	t.Run("offsetGuard fall-back refusal, real reading", func(t *testing.T) {
+		ber, err := time.LoadLocation("Europe/Berlin")
+		if err != nil {
+			t.Skip("no Europe/Berlin zone data:", err)
+		}
+		const p = "body.expiresAt"
+		ms := time.Millisecond
+		val := func(read time.Time) string {
+			return firstShowingIn(read, time.Minute, ber).Add(2 * time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+		}
+		call := time.Date(2026, 10, 25, 1, 10, 7, 300e6, time.UTC)
+		fcall := call.Add(FullRoundLead)
+		w := (&Window{Rec: Span{From: call.Add(-100 * ms), To: call}, F: Span{From: fcall.Add(-100 * ms), To: fcall}}).ComparesOffsets()
+		in := iCall(p, String, val(call.Add(-30*ms)), val(fcall.Add(-30*ms)), call, fcall, w, nil, nil)
+		in.Drifts.zone = ber
+		tRefused(t, "fall-back TTL, strict times", Decide(in), RefusalNoClockRead)
+		in.TimeForm = true
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeClock || ds[0].Clock == nil || ds[0].Clock.Form == "" || !strings.Contains(ds[0].Line, "checked by its form alone") {
+			t.Errorf("fall-back TTL, the time default: %s; want one time checked by its form", oDescribe(ds))
+		}
+	})
+
+	// 3. 1s look-back in a server-test window (!clientTests, TestFrom set,
+	// Began zero): clockInWindow proves the offset and returns cutWhy=fineV5Why.
+	rLBFrom, rLBTo := rBase.Add(500*time.Millisecond), rBase.Add(550*time.Millisecond)
+	fLBFrom, fLBTo := fBase.Add(500*time.Millisecond), fBase.Add(550*time.Millisecond)
+	wLB := (&Window{
+		Rec: Span{From: rLBFrom, To: rLBTo, TestFrom: rBase.Add(-5 * time.Second)},
+		F:   Span{From: fLBFrom, To: fLBTo, TestFrom: fBase.Add(-5 * time.Second)},
+	}).ComparesOffsets()
+	inLB := iCall("body.filter.updatedAt.$gte", Number, iEpochMs(rBase.Add(-500*time.Millisecond)), iEpochMs(fBase.Add(-500*time.Millisecond)), rLBTo, fLBTo, wLB, nil, nil)
+	inLB.Drifts.clientTests = false
+	tStrictThenDefault(t, "1s look-back in server-test window", inLB, RefusalNoClockRead, true, "number 9999999999999")
+
+	// 4. Plain read since server-test begin (fromTestBegin()): read after
+	// TestFrom and before the call's narrow window, with different waits in
+	// rec and F so no call-window offset intersects.
+	rSFrom, rSTo := rBase.Add(5*time.Second), rBase.Add(5*time.Second+50*time.Millisecond)
+	fSFrom, fSTo := fBase.Add(5*time.Second), fBase.Add(5*time.Second+50*time.Millisecond)
+	wServer := (&Window{
+		Rec: Span{From: rSFrom, To: rSTo, TestFrom: rBase},
+		F:   Span{From: fSFrom, To: fSTo, TestFrom: fBase},
+	}).ComparesOffsets()
+	inServer := iCall("body.createdAt", Number, iEpochMs(rBase.Add(200*time.Millisecond)), iEpochMs(fBase.Add(900*time.Millisecond)), rSTo, fSTo, wServer, nil, nil)
+	inServer.Drifts.clientTests = false
+	tStrictThenDefault(t, "plain read since server-test begin", inServer, RefusalNoClockRead, true, "number 9999999999999")
+
+	// 5. Negative guards: ALL must stay RefusalNoClockRead under TimeForm: true.
+	// 5a. len(hs) > 0 with 4+ earlier places past maxLinePlaces.
+	rec30 := sec(rBase.Add(900 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second))
+	var manyEarlier []Earlier
+	for i := 1; i <= maxLinePlaces+2; i++ {
+		e := iSent("mock-"+strconv.Itoa(i), rBase.Add(time.Duration(i)*10*time.Millisecond), "body.other", Number, rec30, "170000000"+strconv.Itoa(i))
+		manyEarlier = append(manyEarlier, e)
+	}
+	tStrictThenDefault(t, "proven clock but 4+ earlier places hold rec (len(hs) > 0)", ttl30d(expPath, 30*24*time.Hour, manyEarlier), RefusalNoClockRead, false, "")
+
+	// 5b. clockCarriedWhy: earlier other-test call sent the same TTL moment.
+	rCarryTo, fCarryTo := rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond)
+	recCarry := sec(rBase.Add(20 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second))
+	liveCarry := sec(fBase.Add(20 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second))
+	otherTest := iSent("mock-other", rBase.Add(-time.Second), "body.expires", Number, recCarry, liveCarry)
+	otherTest.Own, otherTest.Run = false, true
+	wCarry := iWin(rCarryTo, fCarryTo, 40*time.Millisecond).ComparesOffsets()
+	inCarry := iCall(expPath, Number, recCarry, liveCarry, rCarryTo, fCarryTo, wCarry, []Earlier{otherTest}, nil)
+	inCarry.Drifts.clientTests = true
+	tStrictThenDefault(t, "clockCarriedWhy from earlier other test", inCarry, RefusalNoClockRead, false, "")
+
+	// 5c. Key fields (_id and url.path) must stay refused under TimeForm: true.
+	tStrictThenDefault(t, "proven clock at _id key", ttl30d("body.docs.msgs.0._id", 30*24*time.Hour, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "proven clock at url.path key", ttl30d("url.path.2", 30*24*time.Hour, nil), RefusalNoClockRead, false, "")
+
+	// 5d. Beyond epochNear (5-year TTL) must stay refused under TimeForm: true.
+	tStrictThenDefault(t, "5-year TTL beyond epochNear", ttl30d(expPath, 5*365*24*time.Hour, nil), RefusalNoClockRead, false, "")
+
+	// 5e. Non-clock number (1s apart across runs 1h apart, outside window).
+	// Its moments (2023) lie beyond epochNear of the calls, so the time
+	// default's form check alone keeps it refused; the rows after it keep
+	// every moment within epochNear, so only the proof decides them.
+	wNon := iWin(rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond), 30*time.Millisecond).ComparesOffsets()
+	inNon := iCall(expPath, Number, "1700000001", "1700000002", rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond), wNon, nil, nil)
+	tStrictThenDefault(t, "non-clock number", inNon, RefusalNoClockRead, false, "")
+
+	// 5f. A time to live another test's clock read before this test began
+	// (an in-memory cache no place holds), the gap to this call changed
+	// between the runs (40s recorded, 95s in round F): no one offset from
+	// the call's window, and no read since the test began, holds both runs,
+	// so learning proved no read of the clock and its shape alone never
+	// makes it a time.
+	tStrictThenDefault(t, "cached TTL read before the test began, gap changed", ttl30dAt(expPath, rBase.Add(-40*time.Second).Add(30*24*time.Hour), fBase.Add(-95*time.Second).Add(30*24*time.Hour)), RefusalNoClockRead, false, "")
+
+	// 5g. A server test's value read before its test began (TestFrom), the
+	// gap changed between the runs: the span from the test's begin holds
+	// neither run's value, so no plain read since that begin is proved.
+	inPre := iCall("body.createdAt", Number, iEpochMs(rBase.Add(-30*time.Second)), iEpochMs(fBase.Add(-75*time.Second)), rSTo, fSTo, wServer, nil, nil)
+	inPre.Drifts.clientTests = false
+	tStrictThenDefault(t, "server-test value read before its test began", inPre, RefusalNoClockRead, false, "")
+
+	// 5h. A server test's value after its call in both runs, at offsets the
+	// runs do not share: no read since the test's begin, no one offset.
+	inAfter := iCall("body.createdAt", Number, iEpochMs(rBase.Add(9*time.Second)), iEpochMs(fBase.Add(40*time.Second)), rSTo, fSTo, wServer, nil, nil)
+	inAfter.Drifts.clientTests = false
+	tStrictThenDefault(t, "server-test value after its call, offsets not shared", inAfter, RefusalNoClockRead, false, "")
+}

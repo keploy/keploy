@@ -22,8 +22,11 @@ import (
 //   - a value learning read as the application's clock: a Clock it
 //     learned; a read it refused as one it cannot check (cannot-check: an
 //     offset the replay does not compare, or a read the call's own answer
-//     holds); or a moment sent at two places, each its own call's read of
-//     the clock (two-sources).
+//     holds); a read whose offset or span learning proved in both runs but
+//     refused as no-clock-read (strict clock-offset bounds, a fine or wide
+//     window, or a server-test read since its test began) with no earlier
+//     place holding it; or a moment sent at two places, each its own call's
+//     read of the clock (two-sources).
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under
