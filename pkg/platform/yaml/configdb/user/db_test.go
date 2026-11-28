@@ -231,8 +231,9 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 	if err != nil {
 		t.Fatalf("first GetInstallationID: %v", err)
 	}
-	if len(first) != 64 || first == installationID("") {
-		t.Fatalf("read-only hostname fallback = %q, want 64-hex derived id", first)
+	wantFirst := installationID("hostname:payments-7d9c8b-x9k2m")
+	if first != wantFirst {
+		t.Fatalf("read-only hostname fallback = %q, want %q", first, wantFirst)
 	}
 	// LookupInstallationID must return the in-process cached fallback ID when
 	// keploy.yaml does not exist on disk.
@@ -275,6 +276,7 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 		{name: "empty hostname", host: ""},
 		{name: "localhost", host: "localhost"},
 		{name: "localhost.localdomain", host: "LOCALHOST.LOCALDOMAIN"},
+		{name: "buildkitsandbox", host: "buildkitsandbox"},
 		{name: "hostname error", err: errors.New("no hostname")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

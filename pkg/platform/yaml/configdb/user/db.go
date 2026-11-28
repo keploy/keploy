@@ -209,14 +209,17 @@ func (db *Db) fallbackInstallationID() string {
 // from the pod/container hostname when keploy.yaml cannot be written so
 // repeated CLI invocations in the same read-only pod share one installation ID
 // instead of counting each invocation as a new install. Generic hostnames
-// ("", "localhost", "localhost.localdomain") return "".
+// ("", "localhost", "localhost.localdomain", "buildkitsandbox") return "".
 func readOnlyFallbackInstallationID() string {
 	host, err := hostName()
 	if err != nil {
 		return ""
 	}
 	host = strings.TrimSpace(host)
-	if host == "" || strings.EqualFold(host, "localhost") || strings.EqualFold(host, "localhost.localdomain") {
+	if host == "" ||
+		strings.EqualFold(host, "localhost") ||
+		strings.EqualFold(host, "localhost.localdomain") ||
+		strings.EqualFold(host, "buildkitsandbox") {
 		return ""
 	}
 	return installationID("hostname:" + host)
