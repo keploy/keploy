@@ -19,6 +19,14 @@ func withMachineID(t *testing.T, raw string, err error) {
 	t.Cleanup(func() { machineID = old })
 }
 
+// withHostName makes the OS hostname host (or err) for one test.
+func withHostName(t *testing.T, host string, err error) {
+	t.Helper()
+	old := hostName
+	hostName = func() (string, error) { return host, err }
+	t.Cleanup(func() { hostName = old })
+}
+
 func withTempHome(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -192,6 +200,94 @@ func TestLookupInstallationIDNeverMintsOrWrites(t *testing.T) {
 			}
 			if again := db.LookupInstallationID(context.Background()); again != got {
 				t.Fatalf("after GetInstallationID gave %q, LookupInstallationID = %q", got, again)
+			}
+		})
+	}
+}
+
+// When ~/.keploy/keploy.yaml cannot be written (for example in a
+// readOnlyRootFilesystem pod or --read-only container without a machine-id),
+// GetInstallationID derives a stable 64-hex ID from the hostname across
+// separate processes rather than minting a fresh random ID per invocation,
+// caches it so LookupInstallationID returns the process-held ID without
+// reading disk, and returns "" for generic or unavailable hostnames.
+func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) {
+	home := withTempHome(t)
+	// Blocking ~/.keploy with a regular file forces WriteKeployConfig to fail
+	// reliably even when tests run as root inside a container.
+	if err := os.WriteFile(filepath.Join(home, ".keploy"), []byte("unwritable"), 0o444); err != nil {
+		t.Fatalf("plant .keploy blocker: %v", err)
+	}
+	t.Setenv("KEPLOY_INDOCKER", "")
+	t.Setenv("INSTALLATION_ID", "")
+	withMachineID(t, "", errors.New("no machine id"))
+	db := New(zap.NewNop(), nil)
+
+	withHostName(t, "payments-7d9c8b-x9k2m", nil)
+	if before := db.LookupInstallationID(context.Background()); before != "" {
+		t.Fatalf("LookupInstallationID before GetInstallationID = %q, want empty", before)
+	}
+	first, err := db.GetInstallationID(context.Background())
+	if err != nil {
+		t.Fatalf("first GetInstallationID: %v", err)
+	}
+	if len(first) != 64 || first == installationID("") {
+		t.Fatalf("read-only hostname fallback = %q, want 64-hex derived id", first)
+	}
+	// LookupInstallationID must return the in-process cached fallback ID when
+	// keploy.yaml does not exist on disk.
+	if looked := db.LookupInstallationID(context.Background()); looked != first {
+		t.Fatalf("LookupInstallationID after read-only GetInstallationID = %q, want %q", looked, first)
+	}
+
+	// Simulate a second process in the same read-only pod by clearing the
+	// in-process cache: it must derive the exact same ID.
+	processFallbackIDMu.Lock()
+	processFallbackID = ""
+	processFallbackIDMu.Unlock()
+	second, err := db.GetInstallationID(context.Background())
+	if err != nil {
+		t.Fatalf("second process GetInstallationID: %v", err)
+	}
+	if second != first {
+		t.Fatalf("second process in same read-only pod got %q, want stable %q", second, first)
+	}
+
+	// A different pod hostname must derive a distinct 64-hex ID.
+	processFallbackIDMu.Lock()
+	processFallbackID = ""
+	processFallbackIDMu.Unlock()
+	withHostName(t, "orders-4a1f2c-m3n4p", nil)
+	other, err := db.GetInstallationID(context.Background())
+	if err != nil {
+		t.Fatalf("other pod GetInstallationID: %v", err)
+	}
+	if len(other) != 64 || other == first {
+		t.Fatalf("other pod id = %q, want distinct 64-hex from %q", other, first)
+	}
+
+	// Generic or unavailable hostnames must not mint a per-process random ID.
+	for _, tc := range []struct {
+		name string
+		host string
+		err  error
+	}{
+		{name: "empty hostname", host: ""},
+		{name: "localhost", host: "localhost"},
+		{name: "localhost.localdomain", host: "LOCALHOST.LOCALDOMAIN"},
+		{name: "hostname error", err: errors.New("no hostname")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processFallbackIDMu.Lock()
+			processFallbackID = ""
+			processFallbackIDMu.Unlock()
+			withHostName(t, tc.host, tc.err)
+			got, err := db.GetInstallationID(context.Background())
+			if err != nil {
+				t.Fatalf("GetInstallationID: %v", err)
+			}
+			if got != "" {
+				t.Fatalf("GetInstallationID(%s) = %q, want empty", tc.name, got)
 			}
 		})
 	}

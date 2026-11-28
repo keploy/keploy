@@ -102,6 +102,10 @@ func New(logger *zap.Logger, cfg *config.Config) *Db {
 // MachineGuid). A variable so tests can give one.
 var machineID = machineid.ID
 
+// hostName reads the OS hostname for read-only home fallback derivation. A
+// variable so tests can give one.
+var hostName = os.Hostname
+
 // installationAppID keys the installation id to keploy (installationID).
 const installationAppID = "keploy"
 
@@ -119,9 +123,10 @@ var (
 // it uses the INSTALLATION_ID the host keploy passed when present. When neither
 // a host-passed ID nor an OS machine id is available (containers, CI runners
 // without /etc/machine-id, or restricted environments), it loads or persists a
-// randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml (or caches
-// one in memory if the home directory is read-only) so OSS events still carry
-// a stable, unique installation id instead of falling back to "unattributed".
+// randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml. If the home
+// directory is read-only and keploy.yaml cannot be written, it derives a stable
+// per-pod/container keyed hash from the hostname (or returns "" if no distinct
+// hostname is available) rather than minting a fresh random ID on every process.
 func (db *Db) GetInstallationID(ctx context.Context) (string, error) {
 	if id := db.LookupInstallationID(ctx); id != "" {
 		return id, nil
@@ -168,9 +173,11 @@ func (db *Db) heldFallbackInstallationID() string {
 }
 
 // fallbackInstallationID returns a persisted random 64-hex installation ID from
-// ~/.keploy/keploy.yaml, creating and saving one on first call. If reading and
-// writing keploy.yaml both fail (for example in a read-only container), it
-// falls back to a process-scoped random 64-hex ID.
+// ~/.keploy/keploy.yaml, creating and saving one on first call. If writing
+// keploy.yaml fails (for example in a readOnlyRootFilesystem pod or --read-only
+// container), it derives a stable 64-hex ID from the hostname instead of
+// minting a new random ID per process, returning "" when no distinct hostname
+// is available.
 func (db *Db) fallbackInstallationID() string {
 	if id := db.heldFallbackInstallationID(); id != "" {
 		return id
@@ -184,14 +191,35 @@ func (db *Db) fallbackInstallationID() string {
 	if err := db.WriteKeployConfig(cfg); err == nil {
 		return id
 	} else if db.logger != nil {
-		db.logger.Debug("failed to persist fallback installation id; using process-scoped fallback", zap.Error(err))
+		db.logger.Debug("failed to persist fallback installation id; falling back to hostname-derived id", zap.Error(err))
+	}
+	derived := readOnlyFallbackInstallationID()
+	if derived == "" {
+		return ""
 	}
 	processFallbackIDMu.Lock()
 	defer processFallbackIDMu.Unlock()
 	if processFallbackID == "" {
-		processFallbackID = id
+		processFallbackID = derived
 	}
 	return processFallbackID
+}
+
+// readOnlyFallbackInstallationID derives a deterministic 64-hex installation ID
+// from the pod/container hostname when keploy.yaml cannot be written so
+// repeated CLI invocations in the same read-only pod share one installation ID
+// instead of counting each invocation as a new install. Generic hostnames
+// ("", "localhost", "localhost.localdomain") return "".
+func readOnlyFallbackInstallationID() string {
+	host, err := hostName()
+	if err != nil {
+		return ""
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || strings.EqualFold(host, "localhost") || strings.EqualFold(host, "localhost.localdomain") {
+		return ""
+	}
+	return installationID("hostname:" + host)
 }
 
 // randomInstallationID returns a fresh 64-char hex string from crypto/rand.
