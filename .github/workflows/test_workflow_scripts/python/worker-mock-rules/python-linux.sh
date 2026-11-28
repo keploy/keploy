@@ -6,7 +6,9 @@
 # read on its first request and then keeps the answer:
 #   - jwks:  app.py fetches the JWKS it verifies tokens with (HTTP GET);
 #   - mysql: app_mysql.py reads the users table's columns (SHOW FULL FIELDS),
-#            as an ORM without a schema cache does.
+#            as an ORM without a schema cache does;
+#   - mongo: app_mongo.py reads a shared app.worker_config document (find),
+#            when WITH_MONGO=1 (non-fork CI builds include the Mongo parser).
 # At record the read is made by the first request each worker served; at
 # replay the kernel may hand a different test to a cold worker. Owned by the
 # test that recorded it alone, the read then misses for that other test and
@@ -41,6 +43,9 @@ APP_PORT=8090
 JWKS_PORT=9100
 MYSQL_PORT=3317
 MYSQL_CONTAINER=keploy-worker-rules-mysql
+MONGO_PORT=27027
+MONGO_CONTAINER=keploy-worker-rules-mongo
+WITH_MONGO=${WITH_MONGO:-1}
 # A run reaches a cold worker by another test than at record about two times
 # in three; ten runs leave a leg without one about once in 60,000.
 MAX_REPLAYS=${MAX_REPLAYS:-10}
@@ -54,16 +59,20 @@ cleanup() {
     if [ -n "$jwks_pid" ]; then
         kill -9 "$jwks_pid" 2>/dev/null || true
     fi
-    docker rm -f "$MYSQL_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f "$MYSQL_CONTAINER" "$MONGO_CONTAINER" >/dev/null 2>&1 || true
     sleep 1
 }
 trap cleanup EXIT
 
 cd "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/worker-mock-rules" || exit 1
-rm -rf jwks/ mysql/ jwks-control/ mysql-control/ keploy.yml ./*_logs*.txt
+rm -rf jwks/ mysql/ mongo/ jwks-control/ mysql-control/ mongo-control/ keploy.yml ./*_logs*.txt
 
 echo "=== install python deps ==="
-python3 -m pip install --quiet pymysql || exit 1
+if [ "$WITH_MONGO" = "1" ]; then
+    python3 -m pip install --quiet pymysql pymongo || exit 1
+else
+    python3 -m pip install --quiet pymysql || exit 1
+fi
 
 # A dependency is reached at the host's own address, not loopback, so the
 # call leaves the app as any dependency call does.
@@ -366,4 +375,43 @@ run_leg mysql "python3 app_mysql.py ${APP_PORT} 2" "schema attempt" "SHOW FULL F
         query: \"^SHOW FULL FIELDS FROM \"" \
     DB_HOST="$HOST_IP" DB_PORT="$MYSQL_PORT" || exit 1
 
-echo "PASS: the mocks the worker-mock rules named were served to whichever test reached a cold worker (jwks and mysql)"
+if [ "$WITH_MONGO" = "1" ]; then
+    echo "=== start MongoDB (throwaway) ==="
+    docker rm -f "$MONGO_CONTAINER" >/dev/null 2>&1
+    docker run -d --name "$MONGO_CONTAINER" -p "${MONGO_PORT}:27017" mongo:7 >/dev/null || exit 1
+    ready=0
+    for _ in $(seq 1 60); do
+        if docker exec -e HOME=/tmp "$MONGO_CONTAINER" mongosh --quiet \
+            'mongodb://127.0.0.1:27017/?connectTimeoutMS=5000&socketTimeoutMS=5000' \
+            --eval 'db.adminCommand({ ping: 1 }).ok' 2>/dev/null | grep -qx '1'; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ready" -ne 1 ]; then
+        echo "::error::MongoDB did not become ready"
+        docker logs "$MONGO_CONTAINER" 2>&1 | tail -30
+        exit 1
+    fi
+    docker exec -e HOME=/tmp "$MONGO_CONTAINER" mongosh --quiet app --eval '
+        db.worker_config.insertOne({_id: 1, key: "banner", value: "welcome"});
+        db.users.insertMany([
+            {_id: 1, name: "a"}, {_id: 2, name: "b"}, {_id: 3, name: "c"},
+            {_id: 4, name: "d"}, {_id: 5, name: "e"}, {_id: 6, name: "f"},
+            {_id: 7, name: "g"}, {_id: 8, name: "h"}, {_id: 9, name: "i"},
+            {_id: 10, name: "j"}
+        ]);
+    ' >/dev/null || exit 1
+    run_leg mongo "python3 app_mongo.py ${APP_PORT} 2" "config attempt" "worker_config" \
+        'docker rm -f "$MONGO_CONTAINER" >/dev/null 2>&1' "request failed" \
+        mongo-config-read "      kind: Mongo
+      match:
+        db: app
+        command: find
+        collection: worker_config" \
+        MONGO_HOST="$HOST_IP" MONGO_PORT="$MONGO_PORT" || exit 1
+    echo "PASS: the mocks the worker-mock rules named were served to whichever test reached a cold worker (jwks, mysql, and mongo)"
+else
+    echo "PASS: the mocks the worker-mock rules named were served to whichever test reached a cold worker (jwks and mysql; mongo skipped because WITH_MONGO=$WITH_MONGO)"
+fi
