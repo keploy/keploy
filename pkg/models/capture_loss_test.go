@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -668,8 +669,26 @@ func TestAProgramWithoutTheShimLeavesItsTestsNotJudged(t *testing.T) {
 	if !strings.Contains(text, "keploy's shim is not in") || !strings.Contains(text, "/usr/bin/curl (pid 7)") || !strings.HasPrefix(text, "not judged: ") {
 		t.Fatalf("NotJudgedText = %q: want the program named, not judged", text)
 	}
-	if r := notJudged.NotJudgedRemedy(); r != ProcessUnshimmedRemedy {
+	if r := notJudged.NotJudgedRemedy(); r != processUnshimmedRemedyForOS(runtime.GOOS) {
 		t.Fatalf("NotJudgedRemedy = %q", r)
+	}
+}
+
+func TestProcessUnshimmedWordingIsPerOS(t *testing.T) {
+	winText := processUnshimmedTextForOS("windows", 2)
+	if !strings.Contains(winText, "Windows") || strings.Contains(winText, "macOS") || strings.Contains(winText, "DYLD_INSERT_LIBRARIES") {
+		t.Fatalf("windows wording must not mention macOS/DYLD: %q", winText)
+	}
+	winRemedy := processUnshimmedRemedyForOS("windows")
+	if !strings.Contains(winRemedy, "Windows") || strings.Contains(winRemedy, "macOS") {
+		t.Fatalf("windows remedy must not mention macOS: %q", winRemedy)
+	}
+	macText := processUnshimmedTextForOS("darwin", 2)
+	if !strings.Contains(macText, "macOS") || !strings.Contains(macText, "DYLD_INSERT_LIBRARIES") {
+		t.Fatalf("darwin wording = %q", macText)
+	}
+	if got := processUnshimmedRemedyForOS("darwin"); got != ProcessUnshimmedRemedy {
+		t.Fatalf("darwin remedy = %q, want %q", got, ProcessUnshimmedRemedy)
 	}
 }
 

@@ -169,6 +169,11 @@ type Receipt struct {
 	ScopedReady       *bool  `yaml:"scoped_ready,omitempty" json:"scoped_ready,omitempty"`
 	ScopedReadyReason string `yaml:"scoped_ready_reason,omitempty" json:"scoped_ready_reason,omitempty"`
 	ScopedReadyRemedy string `yaml:"scoped_ready_remedy,omitempty" json:"scoped_ready_remedy,omitempty"`
+	// SetupFailed is true when the test command failed before any test ran
+	// with positive evidence of a blocked build/dependency registry call
+	// (no test windows, zero consumed mocks, and at least one toolchain or
+	// package-registry miss).
+	SetupFailed bool `yaml:"setup_failed,omitempty" json:"setup_failed,omitempty"`
 	// UnchargedMisses are, under the proven switch, the misses MissedData
 	// counts that no test was charged with (models.UnmatchedCall.ChargedTo
 	// empty): a call made before the test process claimed the run, or

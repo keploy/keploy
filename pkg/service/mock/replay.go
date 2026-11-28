@@ -1086,6 +1086,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		ScopedReady:       scopedReadyPtr(scopeStatus),
 		ScopedReadyReason: scopeStatus.Reason,
 		ScopedReadyRemedy: scopeStatus.Remedy,
+		SetupFailed:       counts.setupFailed,
 
 		ProcessTrackingUnread: trackingUnread,
 		CallCaptureUnread:     captureUnread,
@@ -2840,9 +2841,10 @@ func RegisterReplayOutcomeReporter(fn func(context.Context, ReplayOutcome)) {
 // replayCounts are the agent's end-of-run counts. -1 means that read failed:
 // unknown, which is not the same as zero.
 type replayCounts struct {
-	consumed   int
-	missed     int
-	missedData int
+	consumed    int
+	missed      int
+	missedData  int
+	setupFailed bool
 	// asAnother are the calls the agent answered with the recording of
 	// another call (models.AnsweredAsAnother), with the proven switch off:
 	// served, so missed does not count them, but nothing shows the call's
@@ -3148,7 +3150,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 			})
 		}
 	}
-	counts := replayCounts{consumed: len(consumed), missed: len(misses), asAnother: asAnother}
+	counts := replayCounts{consumed: len(consumed), missed: len(misses), asAnother: asAnother, setupFailed: preTestFailed}
 	for _, miss := range misses {
 		if miss.CountsAgainstTest() {
 			counts.missedData++
