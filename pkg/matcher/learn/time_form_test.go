@@ -897,22 +897,14 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 		return in
 	}
 	const expPath = "body.docs.msgs.0.expiration.$numberLong"
+	// ttl30dAt is ttl30d's call and windows with the leaf's moments given.
+	ttl30dAt := func(path string, rec, live time.Time) Input {
+		in := ttl30d(path, 0, nil)
+		in.Rec.Leaves[path] = Leaf{Path: path, Noise: path, Type: Number, Value: sec(rec)}
+		in.Live.Leaves[path] = Leaf{Path: path, Noise: path, Type: Number, Value: sec(live)}
+		return in
+	}
 	tStrictThenDefault(t, "30d TTL proven via SinceTestBegin", ttl30d(expPath, 30*24*time.Hour, nil), RefusalNoClockRead, true, "number 9999999999")
-
-	// 1b. SinceTestBegin proven on the full window, while stripping Began
-	// yields neither inWindow nor cutWhy (locks in provedClock before strip).
-	t.Run("SinceTestBegin proven before Began strip with empty own window", func(t *testing.T) {
-		defer func(prev func(string, typedInstant, typedInstant, *Window, *time.Location) (models.ClockOffset, string, bool)) {
-			clockInWindow = prev
-		}(clockInWindow)
-		clockInWindow = func(_ string, _, _ typedInstant, w *Window, _ *time.Location) (models.ClockOffset, string, bool) {
-			if w != nil && !w.Rec.Began.IsZero() && !w.F.Began.IsZero() {
-				return models.ClockOffset{Min: 30 * 24 * time.Hour, Max: 30*24*time.Hour + time.Second, Res: time.Second, Since: models.SinceTestBegin}, "", true
-			}
-			return models.ClockOffset{}, "", false
-		}
-		tStrictThenDefault(t, "SinceTestBegin before Began strip", ttl30d(expPath, 30*24*time.Hour, nil), RefusalNoClockRead, true, "number 9999999999")
-	})
 
 	// 2. guardWhy path (offsetGuard Wide refusal on a proven offset).
 	t.Run("offsetGuard wide refusal", func(t *testing.T) {
@@ -926,6 +918,34 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 		w := iWin(rTo, fTo, 30*time.Millisecond).ComparesOffsets()
 		in := iCall(expPath, Number, sec(rBase.Add(2*time.Hour+30*time.Minute)), sec(fBase.Add(2*time.Hour+30*time.Minute)), rTo, fTo, w, nil, nil)
 		tStrictThenDefault(t, "offsetGuard wide", in, RefusalNoClockRead, true, "number 9999999999")
+	})
+
+	// 2b. The guard's refusal on a real reading (no stub): a time to live
+	// cut to the minute in Europe/Berlin, read in the hour its clocks go
+	// back (offsetFallBackWhy), written as text at the millisecond. Both
+	// runs stand at one offset from their call's window, so learning read
+	// the clock; strict times refuse it, the default checks its form.
+	t.Run("offsetGuard fall-back refusal, real reading", func(t *testing.T) {
+		ber, err := time.LoadLocation("Europe/Berlin")
+		if err != nil {
+			t.Skip("no Europe/Berlin zone data:", err)
+		}
+		const p = "body.expiresAt"
+		ms := time.Millisecond
+		val := func(read time.Time) string {
+			return firstShowingIn(read, time.Minute, ber).Add(2 * time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+		}
+		call := time.Date(2026, 10, 25, 1, 10, 7, 300e6, time.UTC)
+		fcall := call.Add(FullRoundLead)
+		w := (&Window{Rec: Span{From: call.Add(-100 * ms), To: call}, F: Span{From: fcall.Add(-100 * ms), To: fcall}}).ComparesOffsets()
+		in := iCall(p, String, val(call.Add(-30*ms)), val(fcall.Add(-30*ms)), call, fcall, w, nil, nil)
+		in.Drifts.zone = ber
+		tRefused(t, "fall-back TTL, strict times", Decide(in), RefusalNoClockRead)
+		in.TimeForm = true
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Outcome != OutcomeClock || ds[0].Clock == nil || ds[0].Clock.Form == "" || !strings.Contains(ds[0].Line, "checked by its form alone") {
+			t.Errorf("fall-back TTL, the time default: %s; want one time checked by its form", oDescribe(ds))
+		}
 	})
 
 	// 3. 1s look-back in a server-test window (!clientTests, TestFrom set,
@@ -982,7 +1002,31 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	tStrictThenDefault(t, "5-year TTL beyond epochNear", ttl30d(expPath, 5*365*24*time.Hour, nil), RefusalNoClockRead, false, "")
 
 	// 5e. Non-clock number (1s apart across runs 1h apart, outside window).
+	// Its moments (2023) lie beyond epochNear of the calls, so the time
+	// default's form check alone keeps it refused; the rows after it keep
+	// every moment within epochNear, so only the proof decides them.
 	wNon := iWin(rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond), 30*time.Millisecond).ComparesOffsets()
 	inNon := iCall(expPath, Number, "1700000001", "1700000002", rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond), wNon, nil, nil)
 	tStrictThenDefault(t, "non-clock number", inNon, RefusalNoClockRead, false, "")
+
+	// 5f. A time to live another test's clock read before this test began
+	// (an in-memory cache no place holds), the gap to this call changed
+	// between the runs (40s recorded, 95s in round F): no one offset from
+	// the call's window, and no read since the test began, holds both runs,
+	// so learning proved no read of the clock and its shape alone never
+	// makes it a time.
+	tStrictThenDefault(t, "cached TTL read before the test began, gap changed", ttl30dAt(expPath, rBase.Add(-40*time.Second).Add(30*24*time.Hour), fBase.Add(-95*time.Second).Add(30*24*time.Hour)), RefusalNoClockRead, false, "")
+
+	// 5g. A server test's value read before its test began (TestFrom), the
+	// gap changed between the runs: the span from the test's begin holds
+	// neither run's value, so no plain read since that begin is proved.
+	inPre := iCall("body.createdAt", Number, iEpochMs(rBase.Add(-30*time.Second)), iEpochMs(fBase.Add(-75*time.Second)), rSTo, fSTo, wServer, nil, nil)
+	inPre.Drifts.clientTests = false
+	tStrictThenDefault(t, "server-test value read before its test began", inPre, RefusalNoClockRead, false, "")
+
+	// 5h. A server test's value after its call in both runs, at offsets the
+	// runs do not share: no read since the test's begin, no one offset.
+	inAfter := iCall("body.createdAt", Number, iEpochMs(rBase.Add(9*time.Second)), iEpochMs(fBase.Add(40*time.Second)), rSTo, fSTo, wServer, nil, nil)
+	inAfter.Drifts.clientTests = false
+	tStrictThenDefault(t, "server-test value after its call, offsets not shared", inAfter, RefusalNoClockRead, false, "")
 }

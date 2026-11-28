@@ -3089,12 +3089,19 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			// this one only from its test's begin, where an offset fitted
 			// to a window as wide as the test's span passes a time to live
 			// changed by up to that span (concurrent_window_test.go). From the
-			// begin only a plain read is taken (step 7).
-			provedClock = inWindow
+			// begin only a plain read is taken (step 7). The same offset read
+			// in the call's own window is either held (inWindow) or refused
+			// with a cutWhy, which proves the read below.
 			own := *dc.in.Window
 			own.Rec.Began, own.F.Began = time.Time{}, time.Time{}
 			off, cutWhy, inWindow = clockInWindow(path, c.ri, c.li, &own, zone)
 		}
+		// provedClock: both runs stand at one offset from their call's
+		// window (the reading found it, then refused it: cutWhy), or a guard
+		// below refuses an offset the window holds, or a server test's span
+		// from its begin holds a plain read: learning read the value as the
+		// application's clock, which the time default settles where no
+		// earlier place holds it (heldRead at the no-clock-read refusal).
 		if cutWhy != "" {
 			provedClock = true
 		}
