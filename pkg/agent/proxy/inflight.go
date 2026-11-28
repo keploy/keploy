@@ -134,10 +134,13 @@ type trackedConn struct {
 	// pairUse, when set (by the accept, before the handler runs), counts
 	// each read of it that moved bytes, and each write of bytes as it
 	// begins, for the paired connection it is (pairedConn.used); pairRead,
-	// set with it, counts the bytes its reads returned (pairedConn.read).
-	pairUse   *atomic.Uint64
-	pairRead  *atomic.Uint64
-	closeOnce sync.Once
+	// set with it, counts the bytes its reads returned (pairedConn.read);
+	// pairHoldPastFIN registers a handler's past-FIN hold so PairedBytesDrain
+	// can release it once the application has stopped.
+	pairUse         *atomic.Uint64
+	pairRead        *atomic.Uint64
+	pairHoldPastFIN func(func()) func()
+	closeOnce       sync.Once
 	// closing: its Close has begun. A read from then on is the close's own
 	// (pairClosing reads through the TLS layer what the socket holds) or one
 	// the close is ending, never its handler waiting for the application:
@@ -918,6 +921,16 @@ func (c *trackedConn) MarkIdle() (release func()) {
 			c.moved()
 		})
 	}
+}
+
+// HoldPastFIN implements integrations.PastFINHolder: for a paired connection,
+// it registers cancel so PairedBytesDrain ends a hold past the application's
+// FIN once the application has stopped.
+func (c *trackedConn) HoldPastFIN(cancel func()) (release func()) {
+	if c.pairHoldPastFIN != nil {
+		return c.pairHoldPastFIN(cancel)
+	}
+	return func() {}
 }
 
 // SyscallConn is the socket under c (syscall.Conn), for what reads the

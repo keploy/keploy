@@ -79,6 +79,15 @@ type pairedConn struct {
 	// session's, once, and no later drain waits for it.
 	dest        atomic.Pointer[string]
 	drainGaveUp atomic.Bool
+	// pastFINMu guards pastFINDrained and pastFINCancels: a handler holding
+	// the connection past the application's FIN (integrations.HoldPastFIN)
+	// registers its cancel func here; PairedBytesDrain marks pastFINDrained
+	// and invokes every registered cancel so the hold ends and the handler
+	// closes the connection cleanly instead of deadlocking the drain.
+	pastFINMu      sync.Mutex
+	pastFINDrained bool
+	pastFINCancels map[uint64]func()
+	pastFINSeq     uint64
 	// cuts are the ends cut short on the connection, oldest first: each a
 	// test whose bytes wait ended before the proxy's side had received what
 	// the application had written when the wait began (cutShort). Bytes up
@@ -555,6 +564,67 @@ func (s *pairedConns) readOf(conn net.Conn) *atomic.Uint64 {
 		return &pc.read
 	}
 	return nil
+}
+
+// holdPastFINOf returns the past-FIN hold registration hook of conn's paired
+// connection, or nil for a connection s does not keep.
+func (s *pairedConns) holdPastFINOf(conn net.Conn) func(func()) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pc := s.byConn[pairKey(conn)]; pc != nil {
+		return pc.holdPastFIN
+	}
+	return nil
+}
+
+// holdPastFIN registers cancel to end a hold past the application's FIN when
+// PairedBytesDrain drains pc's close. If a drain has already released past-FIN
+// holds on pc, cancel is invoked immediately.
+func (pc *pairedConn) holdPastFIN(cancel func()) func() {
+	if cancel == nil {
+		return func() {}
+	}
+	pc.pastFINMu.Lock()
+	if pc.pastFINDrained {
+		pc.pastFINMu.Unlock()
+		cancel()
+		return func() {}
+	}
+	pc.pastFINSeq++
+	id := pc.pastFINSeq
+	if pc.pastFINCancels == nil {
+		pc.pastFINCancels = make(map[uint64]func(), 1)
+	}
+	pc.pastFINCancels[id] = cancel
+	pc.pastFINMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			pc.pastFINMu.Lock()
+			delete(pc.pastFINCancels, id)
+			pc.pastFINMu.Unlock()
+		})
+	}
+}
+
+// releasePastFIN marks pc as draining past-FIN holds and invokes every
+// registered cancel func outside the lock.
+func (pc *pairedConn) releasePastFIN() {
+	pc.pastFINMu.Lock()
+	pc.pastFINDrained = true
+	if len(pc.pastFINCancels) == 0 {
+		pc.pastFINMu.Unlock()
+		return
+	}
+	cancels := make([]func(), 0, len(pc.pastFINCancels))
+	for id, fn := range pc.pastFINCancels {
+		cancels = append(cancels, fn)
+		delete(pc.pastFINCancels, id)
+	}
+	pc.pastFINMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
 }
 
 // readUnreadAtClose is the close's read of what the proxy's socket holds
