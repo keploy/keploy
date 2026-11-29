@@ -119,21 +119,27 @@ var _ integrations.UnmadeWriteReader = (*scopedMockDb)(nil)
 // test's, the background's, a shared one), file nothing. One that answered
 // already, or that a call takes after, is settled as answered by that call
 // (standInsLocked).
-func (m *MockManager) StandIn(mk *models.Mock) {
+//
+// It reports whether a read already stood in for mk and no call has taken it
+// since (again): the read is one call more than the test recorded. Filed and
+// told under one lock, so of two reads made at once only one stands in.
+func (m *MockManager) StandIn(mk *models.Mock) (again bool) {
 	v := m.exactView()
 	if v == nil || mk == nil {
-		return
+		return false
 	}
 	i, own := v.index[mk.Name]
 	if !own || v.isCand(i) || mk.TestModeInfo.ServedIn != v.gen {
-		return
+		return false
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.stood == nil {
 		v.stood = make([]bool, len(v.owned))
 	}
+	again = v.stood[i] && !v.consumed[i]
 	v.stood[i] = true
+	return again
 }
 
 var _ integrations.OwnRecordingStandIn = (*MockManager)(nil)
@@ -168,10 +174,11 @@ func (m *MockManager) noteExactStoodIn(owned *models.Mock) {
 
 // StandIn forwards to the store's (integrations.OwnRecordingStandIn), when
 // it keeps one.
-func (s *scopedMockDb) StandIn(mk *models.Mock) {
+func (s *scopedMockDb) StandIn(mk *models.Mock) bool {
 	if si, ok := s.MockMemDb.(integrations.OwnRecordingStandIn); ok {
-		si.StandIn(mk)
+		return si.StandIn(mk)
 	}
+	return false
 }
 
 var _ integrations.OwnRecordingStandIn = (*scopedMockDb)(nil)

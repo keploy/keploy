@@ -676,11 +676,18 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 			t.Fatalf("consumed [%s] unconsumed [%s] flagged [%s]; want block-t2,list-t2 once each", c, u, f)
 		}
 	})
-	t.Run("a second read before the write is still held", func(t *testing.T) {
+	t.Run("a second read before the write is still held, and is one call more", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block, list2)
 		answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
-		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); !got.Applies() || answerName(got) != "list-t1" {
-			t.Fatalf("the second read before the block: applies %v answered by %q; want list-t1 again, never list-t2", got.Applies(), answerName(got))
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		if !got.Applies() || got.Answer != nil || got.Again == nil || got.Again.Name != "list-t2" {
+			t.Fatalf("the second read before the block: applies %v answered by %q again %v; want held and a miss, never list-t2, never list-t1 once more: list-t2 already has the first read standing in for it", got.Applies(), answerName(got), got.Again)
+		}
+		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
+			t.Fatal("the block was refused")
+		}
+		if c, u, _ := outcome(t, mm); c != "block-t2,list-t2" || u != "" {
+			t.Fatalf("consumed [%s] unconsumed [%s]; want block-t2,list-t2: the first read was list-t2's call", c, u)
 		}
 	})
 	t.Run("a miss stands in for nothing", func(t *testing.T) {
@@ -809,3 +816,41 @@ func TestUnmadeWrite_WhatAParserKeepsForAViewIsForgottenWhenItEnds(t *testing.T)
 
 // noViewEndDb is a store with no ViewEnd.
 type noViewEndDb struct{ integrations.MockMemDb }
+
+// A read before an unmade write stands in for the test's recording made
+// after it once: a second read of the request before the same write is one
+// call more than the test recorded, and misses saying so, never answered
+// from before the write again (a build that reads more often than the
+// recording did would pass). Once the write is made, the recording made
+// after it still answers the call made after it.
+func TestUnmadeWrite_AReadBeforeTheWriteStandsInOnce(t *testing.T) {
+	list1 := unmadeRecording("list-t1", models.Mongo, 0, "read", "list")
+	block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+	list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+	mm := unmadeStage(t, []*models.Mock{list1, block, list2}, "test-2", block, list2)
+	if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); answerName(got) != "list-t1" || got.Again != nil {
+		t.Fatalf("first read before the block: answer %q again %v; want list-t1", answerName(got), got.Again)
+	}
+	for i := 2; i <= 3; i++ {
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		if !got.Applies() || got.Answer != nil || got.Again == nil || got.Again.Name != "list-t2" {
+			t.Fatalf("read %d before the block: applies %v answer %q again %v; want a miss: list-t2 already has a read standing in for it", i, got.Applies(), answerName(got), got.Again)
+		}
+		if n := got.Note(); !strings.HasPrefix(n, "one call more than the test recorded: an extra read before block-t2") || !strings.Contains(n, "list-t2") {
+			t.Fatalf("read %d's note %q; want it to say one call more than recorded, naming block-t2 and list-t2", i, n)
+		}
+		if got.Answered() != "" {
+			t.Fatalf("read %d reports an answer: %q", i, got.Answered())
+		}
+	}
+	if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
+		t.Fatal("the block was refused")
+	}
+	after := viewCopy(t, mm, "list-t2")
+	if got := answerBeforeWrite(t, mm, after, "list"); got.Applies() {
+		t.Fatalf("the read after the block is still held by %v", got.Write)
+	}
+	if !mm.MarkMockAsUsed(*after) {
+		t.Fatal("the recorded read after the block was refused")
+	}
+}

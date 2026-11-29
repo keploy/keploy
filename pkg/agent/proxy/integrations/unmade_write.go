@@ -98,7 +98,13 @@ type OwnRecordingStandIn interface {
 	// (the read was its call), flagged as used with nothing learned onto
 	// it. Any other recording (another test's, the background's, one the
 	// test shares) is no call the test owes, and nothing is filed.
-	StandIn(mk *models.Mock)
+	//
+	// It reports whether an earlier read already stood in for mk and no
+	// call has taken mk since: the read is then one call more than the
+	// test recorded (exact serving's count), and the caller answers
+	// nothing. The check and the filing are one step, so two reads made
+	// at once cannot both stand in for one recording.
+	StandIn(mk *models.Mock) (again bool)
 }
 
 // ViewEnd is an optional MockMemDb capability under exact serving: what a
@@ -138,6 +144,12 @@ type BeforeUnmadeWrite struct {
 	// made before Write and after Made, a copy, to answer the read with
 	// without consuming anything: nil for none, a miss (Note).
 	Answer *models.Mock
+	// Again is, with Write set and Answer nil, the open test's own
+	// recording (made after Write) that an earlier read before Write
+	// already stood in for, no call having taken it since
+	// (OwnRecordingStandIn): this read is one call more than the test
+	// recorded, and misses as such (Note). nil otherwise.
+	Again *models.Mock
 }
 
 // Applies reports whether the read is one before a write the replay has not
@@ -150,6 +162,11 @@ func (b BeforeUnmadeWrite) Applies() bool { return b.Write != nil }
 func (b BeforeUnmadeWrite) Note() string {
 	if b.Write == nil || b.Answer != nil {
 		return ""
+	}
+	if b.Again != nil {
+		return fmt.Sprintf("one call more than the test recorded: an extra read before %s, of the request %s was recorded for after that write, and an earlier read before the write already stood in for %s. "+
+			"Under exact serving (KEPLOY_PROVEN) each recording answers one call, and a read answered from before a write the replay has not made stands in for one: a build that makes the read more often than the recording did misses",
+			b.writeName(), b.Again.Name, b.Again.Name)
 	}
 	if b.Made != nil {
 		return fmt.Sprintf("an extra read before %s, after %s: no read was recorded between %s and %s. "+
@@ -305,10 +322,15 @@ func ReadBeforeUnmadeWrite(db MockMemDb, chosen *models.Mock, gates, same func(*
 		answer = recorded
 	}
 	if after(answer) {
-		out.Answer = answer.DeepCopy()
-		if si, ok := db.(OwnRecordingStandIn); ok {
-			si.StandIn(chosen)
+		// The read stands in for chosen, once: a read made before the write
+		// once more than the test recorded, chosen already stood in for, is
+		// answered by nothing (exact serving's count), never by the earlier
+		// recording again.
+		if si, ok := db.(OwnRecordingStandIn); ok && si.StandIn(chosen) {
+			out.Again = chosen
+			return out, nil
 		}
+		out.Answer = answer.DeepCopy()
 	}
 	return out, nil
 }
