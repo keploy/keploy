@@ -262,7 +262,8 @@ func heldPastFIN(c net.Conn, fault *models.Fault) bool {
 // holdAnswer holds c (holdUntilClosed) once an answer served from the
 // recording named name is written. pastFIN (heldPastFIN) says the app's FIN
 // may be a half-close: the hold then outlasts it, until a reset, ctx's end,
-// or a later answer of the same recording held (heldAnswers).
+// a later answer of the same recording held (heldAnswers), or a teardown
+// drain of the connection's close (integrations.HoldPastFIN).
 func (h *HTTP) holdAnswer(ctx context.Context, name string, c net.Conn, pastFIN bool) {
 	outlived, done := h.held.hold(ctx, name)
 	defer done()
@@ -278,8 +279,9 @@ func (h *HTTP) holdAnswer(ctx context.Context, name string, c net.Conn, pastFIN 
 // timeout answers nothing more, and it is the application's own client that
 // gives up. A past that is not nil says the app's FIN may be a half-close
 // (heldPastFIN), after which it reads on, not its close: the end of c's
-// stream does not let the app go then. Only a reset or past's end (ctx's, or
-// a later answer of the same recording held: heldAnswers) ends the hold
+// stream does not let the app go then. Only a reset, past's end (ctx's, or
+// a later answer of the same recording held: heldAnswers), or a teardown
+// drain of the connection's close (integrations.HoldPastFIN) ends the hold
 // (pUtil.AwaitPeerReset; past alone where c's socket cannot be asked): an app
 // that half-closed and then gave up sends nothing more, and waits until its
 // own timeout as it did at record. Meanwhile the connection is marked idle
@@ -290,9 +292,15 @@ func holdUntilClosed(ctx context.Context, c net.Conn, past context.Context) {
 	for ctx.Err() == nil {
 		if _, err := c.Read(buf[:]); err != nil {
 			if past != nil && errors.Is(err, io.EOF) {
-				release := integrations.MarkIdle(ctx)
-				pUtil.AwaitPeerReset(past, c)
-				release()
+				holdCtx, cancelHold := context.WithCancel(past)
+				releaseDrain := integrations.HoldPastFIN(ctx, cancelHold)
+				if holdCtx.Err() == nil {
+					releaseIdle := integrations.MarkIdle(ctx)
+					pUtil.AwaitPeerReset(holdCtx, c)
+					releaseIdle()
+				}
+				releaseDrain()
+				cancelHold()
 			}
 			return
 		}
