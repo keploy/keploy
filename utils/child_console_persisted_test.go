@@ -51,9 +51,9 @@ func (ttyAwarePersistedRedactor) HoldChildOutput(string) int {
 	return 0
 }
 
-func (ttyAwarePersistedRedactor) NewChildOutputStream() (func(string) string, func(string) int) {
+func (ttyAwarePersistedRedactor) NewChildOutputStream() (func(string, bool) string, func(string) int) {
 	inPEM := false
-	redact := func(line string) string {
+	redact := func(line string, _ bool) string {
 		if inPEM {
 			if strings.Contains(line, "-----END PRIVATE KEY-----") {
 				inPEM = false

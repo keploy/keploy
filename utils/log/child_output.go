@@ -40,9 +40,13 @@ type ChildOutputRedactor interface {
 //
 // NewChildOutputStream returns a fresh (redact, hold) pair for one stream
 // (one ChildOutputWriter or one container tail). Both functions are called
-// sequentially while the stream owner holds its mutex.
+// sequentially while the stream owner holds its mutex. redact gets each
+// piece of the stream as it is written out, in order: ended says whether a
+// line end follows the piece. A piece with ended false is the start, or a
+// further part, of a line not yet ended (what hold let go of, a line written
+// whole at its cap, or Flush), and the next piece goes on with that line.
 type ChildOutputStreamRedactor interface {
-	NewChildOutputStream() (redact func(line string) string, hold func(text string) int)
+	NewChildOutputStream() (redact func(piece string, ended bool) string, hold func(text string) int)
 }
 
 // PersistedChildOutputRedactor is an optional extension of ChildOutputRedactor
@@ -120,7 +124,7 @@ func RedactPersistedChildOutput(line string) string {
 // per stream.
 func NewPersistedChildOutputStream() func(line string) string {
 	var owner Redactor
-	var streamRedact func(string) string
+	var streamRedact func(string, bool) string
 	return func(line string) string {
 		c := cuttingPersistedChildOutput()
 		if c == nil {
@@ -134,7 +138,7 @@ func NewPersistedChildOutputStream() func(line string) string {
 				streamRedact, _ = sr.NewChildOutputStream()
 				owner = r
 			}
-			return streamRedact(line)
+			return streamRedact(line, true)
 		}
 		owner = nil
 		streamRedact = nil
@@ -181,7 +185,7 @@ type ChildOutputWriter struct {
 	held         []byte
 	persisted    bool
 	streamOwner  Redactor
-	streamRedact func(string) string
+	streamRedact func(string, bool) string
 	streamHold   func(string) int
 }
 
@@ -248,11 +252,11 @@ func (w *ChildOutputWriter) Flush() error {
 	return w.writeHeld(len(w.held), nil)
 }
 
-// activeStreamLocked resolves the per-writer (redact, hold) pair for the
-// currently active redactor while w.mu is held. Returns (nil, nil) when the
-// active redactor does not cut output for this writer.
-func (w *ChildOutputWriter) activeStreamLocked() (redact func(string) string, hold func(string) int) {
-	var c ChildOutputRedactor
+// activeStreamLocked resolves the redactor that cuts output for this writer
+// now, and its per-writer (redact, hold) pair when it keeps per-stream state,
+// while w.mu is held. c is nil when the active redactor does not cut output
+// for this writer; redact and hold are nil when it keeps no per-stream state.
+func (w *ChildOutputWriter) activeStreamLocked() (c ChildOutputRedactor, redact func(string, bool) string, hold func(string) int) {
 	if w.persisted {
 		c = cuttingPersistedChildOutput()
 	} else {
@@ -262,7 +266,7 @@ func (w *ChildOutputWriter) activeStreamLocked() (redact func(string) string, ho
 		w.streamOwner = nil
 		w.streamRedact = nil
 		w.streamHold = nil
-		return nil, nil
+		return nil, nil, nil
 	}
 	r := loadRedactor()
 	if sr, ok := r.(ChildOutputStreamRedactor); ok {
@@ -270,18 +274,21 @@ func (w *ChildOutputWriter) activeStreamLocked() (redact func(string) string, ho
 			w.streamRedact, w.streamHold = sr.NewChildOutputStream()
 			w.streamOwner = r
 		}
-		return w.streamRedact, w.streamHold
+		return c, w.streamRedact, w.streamHold
 	}
 	w.streamOwner = nil
 	w.streamRedact = nil
 	w.streamHold = nil
-	return c.RedactChildOutput, c.HoldChildOutput
+	return c, nil, nil
 }
 
 // writeUnended writes out what HoldChildOutput lets go of the held, unended
 // line.
 func (w *ChildOutputWriter) writeUnended() error {
-	_, holdFn := w.activeStreamLocked()
+	c, _, holdFn := w.activeStreamLocked()
+	if holdFn == nil && c != nil {
+		holdFn = c.HoldChildOutput
+	}
 	h := 0
 	if holdFn != nil {
 		h = holdFn(string(w.held))
@@ -303,8 +310,10 @@ func (w *ChildOutputWriter) writeUnended() error {
 // held.
 func (w *ChildOutputWriter) writeHeld(n int, end []byte) error {
 	line := string(w.held[:n])
-	if redactFn, _ := w.activeStreamLocked(); redactFn != nil {
-		line = redactFn(line)
+	if c, redactFn, _ := w.activeStreamLocked(); redactFn != nil {
+		line = redactFn(line, end != nil)
+	} else if c != nil {
+		line = c.RedactChildOutput(line)
 	}
 	w.held = append(w.held[:0], w.held[n:]...)
 	_, err := io.WriteString(w.dst, line+string(end))

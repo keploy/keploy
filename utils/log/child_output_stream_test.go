@@ -31,9 +31,9 @@ func (r *statefulStreamRedactor) RedactChildOutput(s string) string {
 }
 func (r *statefulStreamRedactor) HoldChildOutput(string) int { return 0 }
 
-func (r *statefulStreamRedactor) NewChildOutputStream() (func(string) string, func(string) int) {
+func (r *statefulStreamRedactor) NewChildOutputStream() (func(string, bool) string, func(string) int) {
 	inBlock := false
-	redact := func(line string) string {
+	redact := func(line string, _ bool) string {
 		if inBlock {
 			if strings.Contains(line, "END-SECRET") {
 				inBlock = false
@@ -149,5 +149,68 @@ func TestPersistedChildOutputWriter_CutsEvenWhenConsoleCuttingIsOff(t *testing.T
 	}
 	if !strings.Contains(got, "after\n") {
 		t.Fatalf("persisted writer lost trailing line: %q", got)
+	}
+}
+
+// pieceRecorder is a stream redactor that records each piece it is given and
+// whether a line end followed it.
+type pieceRecorder struct {
+	statefulStreamRedactor
+	pieces []string
+}
+
+func (r *pieceRecorder) NewChildOutputStream() (func(string, bool) string, func(string) int) {
+	redact := func(piece string, ended bool) string {
+		mark := "|"
+		if ended {
+			mark = "$"
+		}
+		r.pieces = append(r.pieces, piece+mark)
+		return piece
+	}
+	// Let go of all but the last 2 bytes of an unended line.
+	hold := func(text string) int { return min(2, len(text)) }
+	return redact, hold
+}
+
+// TestChildOutputWriter_StreamPiecesSayWhetherTheLineEnded checks that a
+// stream redactor is told which pieces end their line: a piece let go of an
+// unended line, a line written whole at maxHeldLine and Flush say false, a
+// line end says true, so a redactor can read a line that comes in pieces as
+// one line.
+func TestChildOutputWriter_StreamPiecesSayWhetherTheLineEnded(t *testing.T) {
+	r := &pieceRecorder{statefulStreamRedactor: statefulStreamRedactor{cutsConsole: true, cutsPersisted: true}}
+	SetRedactor(r)
+	t.Cleanup(func() { SetRedactor(nil) })
+
+	var dst bytes.Buffer
+	w := NewChildOutputWriter(&dst)
+	for _, p := range []string{"abcdef", "ghij\nkl", "mn\r\n", "tail"} {
+		if _, err := w.Write([]byte(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"abcd|", "efghij$", "klmn$", "$", "ta|", "il|"}
+	if strings.Join(r.pieces, " ") != strings.Join(want, " ") {
+		t.Fatalf("pieces = %q, want %q", r.pieces, want)
+	}
+	if got := dst.String(); got != "abcdefghij\nklmn\r\ntail" {
+		t.Fatalf("output = %q", got)
+	}
+
+	// A line longer than maxHeldLine is written at the cap as a piece that
+	// does not end its line.
+	r.pieces = nil
+	w2 := NewChildOutputWriter(&bytes.Buffer{})
+	if _, err := w2.Write(bytes.Repeat([]byte("x"), maxHeldLine+10)); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range r.pieces {
+		if strings.HasSuffix(p, "$") {
+			t.Fatalf("a piece of an unended over-long line said it ended the line: %q", p[len(p)-8:])
+		}
 	}
 }
