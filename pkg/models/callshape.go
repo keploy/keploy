@@ -284,7 +284,7 @@ func mongoShape(summary string) string {
 	out := KeyShape(f[0])
 	i := 1
 	if i+1 < len(f) && f[i] == "on" {
-		if ns := mongoCommandNamespace(f[0], f[i+1]); ns != "" {
+		if ns := mongoCommandNamespace(out, f[i+1]); ns != "" {
 			out += " on " + mongoNameShape(ns)
 		}
 		i += 2
@@ -313,21 +313,17 @@ func mongoNamesCollection(command string) bool {
 
 // mongoCommandNamespace is the namespace a summary names for command
 // ("<db>.<collection>"): whole for a command that runs on a collection; for
-// any other, its database alone, or its legacy command pseudo-collection
-// ($cmd), or "" where it names no database: what follows is the command's
-// value (createUser's user).
+// any other, only the legacy command pseudo-collection ($cmd or <db>.$cmd),
+// and "" for everything else so a non-collection command drops its value
+// (createUser's user) in a single pass and reaches its fixed point.
 func mongoCommandNamespace(command, ns string) string {
 	if mongoNamesCollection(command) || ns == "$cmd" {
 		return ns
 	}
-	db, rest, ok := strings.Cut(ns, ".")
-	switch {
-	case !ok:
-		return ""
-	case rest == "$cmd":
+	if _, rest, ok := strings.Cut(ns, "."); ok && rest == "$cmd" {
 		return ns
 	}
-	return db
+	return ""
 }
 
 // mongoMissShape is a MongoDB miss's shape (mongoShape) naming, when the
@@ -353,7 +349,8 @@ func mongoMissShape(m UnmatchedCall) string {
 	}
 	var command, coll, db string
 	command = f[0]
-	if !mongoNamesCollection(command) || json.Unmarshal(body.Cmd[command], &coll) != nil || coll == "" {
+	cmdShape := KeyShape(command)
+	if cmdShape == pathHole || !mongoNamesCollection(cmdShape) || json.Unmarshal(body.Cmd[command], &coll) != nil || coll == "" {
 		// A command that runs on no collection names its user, its role,
 		// its database there: never a collection.
 		return shape
@@ -363,7 +360,7 @@ func mongoMissShape(m UnmatchedCall) string {
 	if db != "" {
 		ns = db + "." + coll
 	}
-	out := KeyShape(command) + " on " + mongoNameShape(ns)
+	out := cmdShape + " on " + mongoNameShape(ns)
 	var filter map[string]json.RawMessage
 	for _, k := range []string{"filter", "query"} {
 		if json.Unmarshal(body.Cmd[k], &filter) == nil && len(filter) > 0 {
@@ -831,7 +828,7 @@ func isPathNameSeparator(c byte) bool {
 // maxSQLText bounds a statement's shape.
 const maxSQLText = 160
 
-// SQLShape is a SQL statement with every quoted string and number written
+// SQLShape is a SQL statement with every literal and bare-word value written
 // "?". It fails closed: what it cannot read for certain is withheld, the rest
 // of the statement written "…": a literal holding a backslash (MySQL reads
 // \' as a quote by default, so where the literal ends depends on the
@@ -840,13 +837,87 @@ const maxSQLText = 160
 // to a prepared statement's summary) are dropped whole, and a backtick
 // identifier is kept only when it holds no quote. A quoted identifier
 // (Postgres "table") is written "?" too: hiding a name beats keeping a value.
+//
+// Bare-word value positions are shaped to "?" as well: Postgres/MySQL SET
+// values (SET app.api_key = X, SET LOCAL k TO X, SET ROLE X, SET TIME ZONE X,
+// ALTER SYSTEM/ROLE/DATABASE SET ...), DDL/DCL credential clauses (ALTER/CREATE
+// USER/ROLE, PASSWORD, IDENTIFIED BY), INSERT ... VALUES (...) tuples,
+// unquoted UUIDs/emails/JWTs/tokens, libpq/ODBC connection-string key=value
+// pairs (host=db password=X), DSN URLs, and non-SQL strings in a SQL-kind
+// operation.
 func SQLShape(q string) string {
 	if i := strings.Index(q, "params=["); i >= 0 {
 		q = q[:i]
 	}
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return ""
+	}
+	if q == "?" || q == "…" {
+		return q
+	}
+	if strings.HasPrefix(q, "/*") || strings.HasPrefix(q, "--") || q[0] == '#' || q[0] == '$' {
+		return "…"
+	}
+	if absoluteURL.MatchString(q) {
+		return "?"
+	}
+	if prefix, rest, ok := splitSQLWirePrefix(q); ok {
+		if rest == "" {
+			return prefix
+		}
+		if sqlWireHasSQLBody(prefix) {
+			body := SQLShape(rest)
+			if body == "" {
+				return prefix
+			}
+			out := prefix + " " + body
+			if len(out) > maxSQLText {
+				out = textcut.Prefix(out, maxSQLText) + "…"
+			}
+			return out
+		}
+		return prefix + " ?"
+	}
+	if isSQLConnString(q) {
+		return shapeSQLConnString(q)
+	}
+	if !startsWithSQLKeyword(q) {
+		return "?"
+	}
+	return shapeSQLStatement(q)
+}
+
+type sqlSetState uint8
+
+const (
+	sqlSetNone sqlSetState = iota
+	sqlSetHeader
+	sqlSetValue
+	sqlSetTransaction
+)
+
+// shapeSQLStatement shapes a validated SQL statement (or semicolon-separated
+// sequence of statements), masking quoted/numeric literals and bare-word value
+// positions while keeping SQL keywords and table/column identifiers.
+func shapeSQLStatement(q string) string {
 	var b strings.Builder
 	withheld := false
 	firstLiteral := -1
+
+	stmtStart := true
+	parenDepth := 0
+	stmtHead := ""
+	ddlTarget := ""
+	setState := sqlSetNone
+	setUsedTO := false
+	setValueEmitted := false
+	seenIdentified := false
+	prevUpper := ""
+	maskNextIdent := false
+	valuesMode := false
+	valuesParenBase := 0
+
 scan:
 	for i := 0; i < len(q); {
 		c := q[i]
@@ -864,11 +935,21 @@ scan:
 					b.Reset()
 					b.WriteString(s)
 				}
-				b.WriteString("?")
+				if setState != sqlSetValue || !setValueEmitted || !strings.HasSuffix(strings.TrimRight(b.String(), " "), "?") {
+					b.WriteString("?")
+				}
 				withheld = true
 				break scan
 			}
-			b.WriteString("?")
+			if setState != sqlSetValue || !setValueEmitted {
+				b.WriteString("?")
+				if setState == sqlSetValue {
+					setValueEmitted = true
+				}
+			}
+			maskNextIdent = false
+			stmtStart = false
+			prevUpper = ""
 			i = end
 		case c == '`':
 			// A MySQL identifier: kept, as a name. One never closed, or
@@ -885,10 +966,22 @@ scan:
 				withheld = true
 				break scan
 			}
-			// A name keeps its letters; a run of digits in it is written
-			// "?", in case the span was misread (a Postgres operator, a
-			// multi-byte character set's trail byte).
-			b.WriteString(digitRuns.ReplaceAllString(q[i:end], "?"))
+			if setState == sqlSetValue {
+				if !setValueEmitted {
+					b.WriteString("?")
+					setValueEmitted = true
+				}
+			} else if maskNextIdent {
+				b.WriteString("?")
+				maskNextIdent = false
+			} else {
+				// A name keeps its letters; a run of digits in it is written
+				// "?", in case the span was misread (a Postgres operator, a
+				// multi-byte character set's trail byte).
+				b.WriteString(digitRuns.ReplaceAllString(q[i:end], "?"))
+			}
+			stmtStart = false
+			prevUpper = ""
 			i = end
 		case c == '$' && i+1 < len(q) && isDigitByte(q[i+1]):
 			// A placeholder ($1): kept.
@@ -897,20 +990,320 @@ scan:
 				j++
 			}
 			b.WriteString(q[i:j])
+			if setState == sqlSetValue {
+				setValueEmitted = true
+			}
+			maskNextIdent = false
+			stmtStart = false
+			prevUpper = ""
 			i = j
 		case c == '$', c == '#', strings.HasPrefix(q[i:], "--"), strings.HasPrefix(q[i:], "/*"):
 			// A dollar quote or a comment: withheld.
 			withheld = true
 			break scan
+		case strings.HasPrefix(q[i:], "…"):
+			// Preserve an existing ellipsis marker (idempotency).
+			withheld = true
+			break scan
+		case c == ';':
+			b.WriteByte(';')
+			if parenDepth == 0 {
+				rest := strings.TrimSpace(q[i+1:])
+				if rest != "" {
+					if tail := SQLShape(rest); tail != "" {
+						b.WriteByte(' ')
+						b.WriteString(tail)
+					}
+				}
+				break scan
+			}
+			i++
+		case c == '(':
+			b.WriteByte('(')
+			parenDepth++
+			if setState == sqlSetValue {
+				setValueEmitted = false
+			}
+			i++
+		case c == ')':
+			b.WriteByte(')')
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			if setState == sqlSetValue {
+				setValueEmitted = false
+			}
+			if valuesMode && parenDepth == valuesParenBase {
+				// Stay in VALUES mode across comma-separated row tuples:
+				// INSERT INTO t VALUES (...), (...)
+				if nextNonSpaceByte(q, i+1) != ',' {
+					valuesMode = false
+				}
+			}
+			i++
+		case c == ',':
+			b.WriteByte(',')
+			if setState == sqlSetValue {
+				setValueEmitted = false
+				if !setUsedTO && sqlSetHasNextAssignment(q, i+1) {
+					setState = sqlSetHeader
+				}
+			}
+			prevUpper = ""
+			i++
+		case c == '=' && setState == sqlSetHeader:
+			b.WriteByte('=')
+			setState = sqlSetValue
+			setValueEmitted = false
+			maskNextIdent = false
+			prevUpper = ""
+			i++
+		case c == '?':
+			if setState != sqlSetValue || !setValueEmitted {
+				b.WriteByte('?')
+				if setState == sqlSetValue {
+					setValueEmitted = true
+				}
+			}
+			maskNextIdent = false
+			stmtStart = false
+			prevUpper = ""
+			i++
+		case isSpaceByte(c):
+			b.WriteByte(' ')
+			for i < len(q) && isSpaceByte(q[i]) {
+				i++
+			}
+		case setState == sqlSetValue:
+			// Inside a SET value position, consume the full unquoted value
+			// token (including punctuation such as '-', '/', '+', ':', '.', '@')
+			// up to whitespace, ',', ';', ')', or a quote/comment delimiter.
+			j := i
+			for j < len(q) && !isSpaceByte(q[j]) && q[j] != ',' && q[j] != ';' && q[j] != ')' &&
+				q[j] != '\'' && q[j] != '"' && q[j] != '`' && q[j] != '$' && q[j] != '#' &&
+				!strings.HasPrefix(q[j:], "--") && !strings.HasPrefix(q[j:], "/*") &&
+				!strings.HasPrefix(q[j:], "…") {
+				j++
+			}
+			if j == i {
+				j++
+			}
+			if !setValueEmitted {
+				b.WriteByte('?')
+				setValueEmitted = true
+			}
+			stmtStart = false
+			prevUpper = ""
+			i = j
+		case isUUIDAt(q, i) && (i == 0 || !isIdentByte(q[i-1])):
+			b.WriteByte('?')
+			maskNextIdent = false
+			stmtStart = false
+			prevUpper = ""
+			i += 36
 		case isDigitByte(c) && (i == 0 || !isIdentByte(q[i-1])):
 			j := i
-			for j < len(q) && (isIdentByte(q[j]) || q[j] == '.') {
+			for j < len(q) && (isIdentByte(q[j]) || q[j] == '.') && !strings.HasPrefix(q[j:], "…") {
 				j++
 			}
 			b.WriteString("?")
+			maskNextIdent = false
+			stmtStart = false
+			prevUpper = ""
+			i = j
+		case isSQLWordStart(q, i):
+			// Check unquoted URL, email (user@host), or JWT before scanning a
+			// plain identifier word.
+			if end := scanSQLUnquotedCompoundValue(q, i); end > i {
+				b.WriteByte('?')
+				maskNextIdent = false
+				stmtStart = false
+				prevUpper = ""
+				i = end
+				continue
+			}
+			j := i
+			for j < len(q) && q[j] == '@' {
+				j++
+			}
+			for j < len(q) && isIdentByte(q[j]) && !strings.HasPrefix(q[j:], "…") {
+				j++
+			}
+			word := q[i:j]
+			upper := strings.ToUpper(word)
+
+			if stmtStart {
+				stmtHead = upper
+				stmtStart = false
+				if upper == "SET" {
+					setState = sqlSetHeader
+				}
+			}
+
+			// Mask explicit credential/identity positions.
+			if maskNextIdent {
+				if isSQLSkipBeforeMaskedIdent(upper) {
+					b.WriteString(word)
+					prevUpper = upper
+					i = j
+					continue
+				}
+				if upper == "CURRENT_USER" || upper == "SESSION_USER" {
+					b.WriteString(word)
+					maskNextIdent = false
+					prevUpper = upper
+					i = j
+					continue
+				}
+				b.WriteByte('?')
+				maskNextIdent = false
+				prevUpper = ""
+				i = j
+				continue
+			}
+
+			// Track CREATE/ALTER targets and SET clauses.
+			if (stmtHead == "ALTER" || stmtHead == "CREATE") && ddlTarget == "" && upper != stmtHead {
+				ddlTarget = upper
+			}
+			if stmtHead == "ALTER" && setState == sqlSetNone && upper == "SET" && isSQLAlterSettableTarget(ddlTarget) {
+				setState = sqlSetHeader
+				setUsedTO = false
+				b.WriteString(word)
+				prevUpper = upper
+				i = j
+				continue
+			}
+
+			// Handle SET header keywords that transition directly into values.
+			if setState == sqlSetHeader {
+				switch {
+				case upper == "TO":
+					b.WriteString(word)
+					setState = sqlSetValue
+					setUsedTO = true
+					setValueEmitted = false
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "TRANSACTION" || upper == "CONSTRAINTS":
+					b.WriteString(word)
+					setState = sqlSetTransaction
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "ROLE" || upper == "NAMES" || upper == "CHARSET" || upper == "SCHEMA" || upper == "SNAPSHOT":
+					b.WriteString(word)
+					setState = sqlSetValue
+					setValueEmitted = false
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "AUTHORIZATION" && prevUpper == "SESSION":
+					b.WriteString(word)
+					setState = sqlSetValue
+					setValueEmitted = false
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "ZONE" && prevUpper == "TIME":
+					b.WriteString(word)
+					setState = sqlSetValue
+					setValueEmitted = false
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "SET" && (prevUpper == "CHARACTER" || prevUpper == "CHAR"):
+					b.WriteString(word)
+					setState = sqlSetValue
+					setValueEmitted = false
+					prevUpper = upper
+					i = j
+					continue
+				case upper == "FOR" && prevUpper == "PASSWORD":
+					b.WriteString(word)
+					maskNextIdent = true
+					prevUpper = upper
+					i = j
+					continue
+				}
+			}
+
+			if setState == sqlSetTransaction {
+				if isSQLSetTransactionKeyword(upper) {
+					b.WriteString(word)
+				} else {
+					b.WriteByte('?')
+				}
+				prevUpper = upper
+				i = j
+				continue
+			}
+
+			// Track DDL/DCL user, role, password, and IDENTIFIED [WITH plugin] BY/AS clauses.
+			switch {
+			case (upper == "USER" || upper == "ROLE") && (prevUpper == "CREATE" || prevUpper == "ALTER" || prevUpper == "DROP"):
+				b.WriteString(word)
+				maskNextIdent = true
+				prevUpper = upper
+				i = j
+				continue
+			case upper == "IDENTIFIED":
+				b.WriteString(word)
+				seenIdentified = true
+				prevUpper = upper
+				i = j
+				continue
+			case (upper == "BY" || upper == "AS") && seenIdentified:
+				b.WriteString(word)
+				maskNextIdent = true
+				seenIdentified = false
+				prevUpper = upper
+				i = j
+				continue
+			case upper == "PASSWORD" && ((ddlTarget == "USER" || ddlTarget == "ROLE") ||
+				prevUpper == "WITH" || prevUpper == "ENCRYPTED" || prevUpper == "UNENCRYPTED" || prevUpper == "LOGIN" || prevUpper == "IDENTIFIED"):
+				b.WriteString(word)
+				maskNextIdent = true
+				prevUpper = upper
+				i = j
+				continue
+			case upper == "VALUES" && nextNonSpaceByte(q, j) == '(':
+				b.WriteString(word)
+				valuesMode = true
+				valuesParenBase = parenDepth
+				prevUpper = upper
+				i = j
+				continue
+			}
+
+			// Inside INSERT ... VALUES (...), bare words that are not function
+			// calls or SQL value keywords are unquoted literals.
+			if valuesMode && parenDepth > valuesParenBase {
+				if nextNonSpaceByte(q, j) == '(' || isSQLValuesKeepKeyword(upper) {
+					b.WriteString(word)
+				} else {
+					b.WriteByte('?')
+				}
+				prevUpper = upper
+				i = j
+				continue
+			}
+
+			// In all other SQL positions, mask bare tokens that clearly look
+			// like credentials/literals rather than SQL keywords or identifiers.
+			if isSQLBareValueToken(word) {
+				b.WriteByte('?')
+			} else {
+				b.WriteString(word)
+			}
+			prevUpper = upper
 			i = j
 		default:
 			b.WriteByte(c)
+			if c != '.' && c != ':' {
+				prevUpper = ""
+			}
 			i++
 		}
 	}
@@ -924,6 +1317,495 @@ scan:
 		out = textcut.Prefix(out, maxSQLText) + "…"
 	}
 	return out
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
+func nextNonSpaceByte(q string, i int) byte {
+	for i < len(q) && isSpaceByte(q[i]) {
+		i++
+	}
+	if i < len(q) {
+		return q[i]
+	}
+	return 0
+}
+
+// splitSQLWirePrefix extracts a leading MySQL wire-command prefix (e.g.
+// COM_QUERY, COM_STMT_EXECUTE, COM_CHANGE_USER).
+func splitSQLWirePrefix(q string) (prefix, rest string, ok bool) {
+	if !strings.HasPrefix(q, "COM_") {
+		return "", "", false
+	}
+	i := 4
+	for i < len(q) && (isUpperByte(q[i]) || isDigitByte(q[i]) || q[i] == '_') {
+		i++
+	}
+	if i == 4 || (i < len(q) && !isSpaceByte(q[i])) {
+		return "", "", false
+	}
+	return q[:i], strings.TrimSpace(q[i:]), true
+}
+
+func sqlWireHasSQLBody(prefix string) bool {
+	switch prefix {
+	case "COM_QUERY", "COM_STMT_PREPARE", "COM_STMT_EXECUTE":
+		return true
+	}
+	return false
+}
+
+// isSQLConnString reports whether q begins with a connection-string key=value
+// pair (libpq "host=db password=X" or ODBC "Server=db;Pwd=X;"), rather than a
+// SQL statement.
+func isSQLConnString(q string) bool {
+	i := 0
+	for i < len(q) && (isASCIILetter(q[i]) || isDigitByte(q[i]) || q[i] == '_' || q[i] == '.' || q[i] == '-') {
+		i++
+	}
+	if i == 0 || i >= len(q) || q[i] != '=' {
+		return false
+	}
+	if i+1 < len(q) && q[i+1] == '=' {
+		return false
+	}
+	key := q[:i]
+	return isConnStringKey(key) && !sqlStatementStarters[strings.ToUpper(key)]
+}
+
+func isConnStringKey(k string) bool {
+	if k == "" || len(k) > 64 {
+		return false
+	}
+	return KeyShape(k) == k
+}
+
+func hasUnquotedSemicolon(q string) bool {
+	for i := 0; i < len(q); {
+		if q[i] == '\'' || q[i] == '"' {
+			end, ok := closeQuote(q, i)
+			if !ok {
+				return false
+			}
+			i = end
+			continue
+		}
+		if q[i] == ';' {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+// shapeSQLConnString shapes libpq/ODBC key=value connection strings so every
+// value is replaced with "?", failing closed on backslash escapes and unclosed
+// quotes. Semicolon-delimited (ODBC) connection strings split pairs only on
+// ';', so spaces inside an unquoted value cannot break out into a new key.
+func shapeSQLConnString(q string) string {
+	semiDelim := hasUnquotedSemicolon(q)
+	isDelim := func(c byte) bool {
+		if semiDelim {
+			return c == ';'
+		}
+		return isSpaceByte(c)
+	}
+	var b strings.Builder
+	withheld := false
+	for i := 0; i < len(q); {
+		if !semiDelim && isSpaceByte(q[i]) {
+			for i < len(q) && isSpaceByte(q[i]) {
+				i++
+			}
+			if b.Len() > 0 && i < len(q) {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if semiDelim && q[i] == ';' {
+			b.WriteByte(';')
+			i++
+			for i < len(q) && isSpaceByte(q[i]) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(q[i:], "…") {
+			withheld = true
+			break
+		}
+		start := i
+		eq := -1
+		for i < len(q) && !isDelim(q[i]) && !strings.HasPrefix(q[i:], "…") {
+			if q[i] == '=' && eq < 0 {
+				eq = i
+				i++
+				break
+			}
+			i++
+		}
+		if eq < 0 {
+			if strings.TrimSpace(q[start:i]) != "" {
+				b.WriteByte('?')
+			}
+			if strings.HasPrefix(q[i:], "…") {
+				withheld = true
+				break
+			}
+			continue
+		}
+		key := strings.TrimSpace(q[start:eq])
+		if isConnStringKey(key) {
+			b.WriteString(key)
+		} else {
+			b.WriteByte('?')
+		}
+		b.WriteByte('=')
+		if semiDelim {
+			for i < len(q) && isSpaceByte(q[i]) {
+				i++
+			}
+		}
+		if i < len(q) && (q[i] == '\'' || q[i] == '"') {
+			end, ok := closeQuote(q, i)
+			if !ok {
+				b.WriteByte('?')
+				withheld = true
+				break
+			}
+			i = end
+			for i < len(q) && !isDelim(q[i]) {
+				if q[i] == '\\' || q[i] == '\'' || q[i] == '"' || strings.HasPrefix(q[i:], "…") {
+					withheld = true
+					break
+				}
+				i++
+			}
+			b.WriteByte('?')
+			if withheld {
+				break
+			}
+			continue
+		}
+		for i < len(q) && !isDelim(q[i]) {
+			if q[i] == '\\' || strings.HasPrefix(q[i:], "…") {
+				b.WriteByte('?')
+				withheld = true
+				break
+			}
+			i++
+		}
+		if withheld {
+			break
+		}
+		b.WriteByte('?')
+	}
+	out := strings.TrimSpace(b.String())
+	if withheld {
+		out = strings.TrimSpace(out + " …")
+	}
+	if len(out) > maxSQLText {
+		out = textcut.Prefix(out, maxSQLText) + "…"
+	}
+	return out
+}
+
+// sqlStatementStarters are the opening keywords of recognized SQL statements.
+// Anything in a SQL-kind operation that does not start with one of these (or a
+// MySQL COM_* wire prefix, connection-string key=value pair, or comment) fails
+// closed to "?".
+var sqlStatementStarters = map[string]bool{
+	"ABORT": true, "ALTER": true, "ANALYZE": true, "ATTACH": true,
+	"BEGIN": true, "BINLOG": true, "CACHE": true, "CALL": true,
+	"CHECKPOINT": true, "CHECKSUM": true, "CLOSE": true, "CLUSTER": true,
+	"COMMENT": true, "COMMIT": true, "COPY": true, "CREATE": true,
+	"DEALLOCATE": true, "DECLARE": true, "DELETE": true, "DESC": true,
+	"DESCRIBE": true, "DETACH": true, "DISCARD": true, "DO": true,
+	"DROP": true, "END": true, "EXEC": true, "EXECUTE": true,
+	"EXPLAIN": true, "FETCH": true, "FLUSH": true, "GRANT": true,
+	"HANDLER": true, "IMPORT": true, "INSERT": true, "KILL": true,
+	"LISTEN": true, "LOAD": true, "LOCK": true, "MERGE": true,
+	"MOVE": true, "NOTIFY": true, "OPTIMIZE": true, "PRAGMA": true,
+	"PREPARE": true, "PURGE": true, "REFRESH": true, "REINDEX": true,
+	"RELEASE": true, "RENAME": true, "REPAIR": true, "REPLACE": true,
+	"RESET": true, "REVOKE": true, "ROLLBACK": true, "SAVEPOINT": true,
+	"SECURITY": true, "SELECT": true, "SET": true, "SHOW": true,
+	"START": true, "TABLE": true, "TRUNCATE": true, "UNLISTEN": true,
+	"UNLOCK": true, "UPDATE": true, "USE": true, "VACUUM": true,
+	"VALUES": true, "WITH": true,
+}
+
+func startsWithSQLKeyword(q string) bool {
+	i := 0
+	for i < len(q) && (isSpaceByte(q[i]) || q[i] == '(') {
+		i++
+	}
+	start := i
+	for i < len(q) && isASCIILetter(q[i]) {
+		i++
+	}
+	if i == start {
+		return false
+	}
+	if i < len(q) {
+		c := q[i]
+		if !isSpaceByte(c) && c != '(' && c != ')' && c != ';' && c != ',' && c != '*' && c != '?' &&
+			c != '\'' && c != '"' && c != '`' && c != '#' && c != '$' &&
+			!strings.HasPrefix(q[i:], "--") && !strings.HasPrefix(q[i:], "/*") && !strings.HasPrefix(q[i:], "…") {
+			return false
+		}
+	}
+	word := q[start:i]
+	return !isSQLBareValueToken(word) && sqlStatementStarters[strings.ToUpper(word)]
+}
+
+func isSQLWordStart(q string, i int) bool {
+	c := q[i]
+	if isASCIILetter(c) || c == '_' || c >= 0x80 {
+		return true
+	}
+	if c == '@' && i+1 < len(q) && (q[i+1] == '@' || isASCIILetter(q[i+1]) || q[i+1] == '_') {
+		return true
+	}
+	return false
+}
+
+// sqlSetHasNextAssignment reports whether the next comma-separated item in a
+// SET statement is another "<var> =" assignment (MySQL multi-assignment) rather
+// than a value list element (Postgres "SET search_path = a, b").
+func sqlSetHasNextAssignment(q string, i int) bool {
+	for i < len(q) && isSpaceByte(q[i]) {
+		i++
+	}
+	if i >= len(q) || !isSQLWordStart(q, i) {
+		return false
+	}
+	for i < len(q) && q[i] == '@' {
+		i++
+	}
+	start := i
+	for i < len(q) && (isIdentByte(q[i]) || q[i] == '.') {
+		i++
+	}
+	if i == start {
+		return false
+	}
+	name := q[start:i]
+	for _, part := range strings.Split(name, ".") {
+		if part == "" || isDigitByte(part[0]) || isSQLBareValueToken(part) {
+			return false
+		}
+	}
+	for i < len(q) && isSpaceByte(q[i]) {
+		i++
+	}
+	if i >= len(q) || q[i] != '=' {
+		return false
+	}
+	// Reject base64 "==" padding and trailing "=" with no following value.
+	if i+1 < len(q) && q[i+1] == '=' {
+		return false
+	}
+	i++
+	for i < len(q) && isSpaceByte(q[i]) {
+		i++
+	}
+	return i < len(q) && q[i] != ',' && q[i] != ';' && q[i] != ')'
+}
+
+func isSQLAlterSettableTarget(upper string) bool {
+	switch upper {
+	case "SYSTEM", "DATABASE", "ROLE", "USER", "GROUP":
+		return true
+	}
+	return false
+}
+
+func isSQLSkipBeforeMaskedIdent(upper string) bool {
+	switch upper {
+	case "IF", "NOT", "EXISTS", "LOCAL", "GLOBAL", "WITH", "ENCRYPTED", "UNENCRYPTED":
+		return true
+	}
+	return false
+}
+
+func isSQLSetTransactionKeyword(upper string) bool {
+	switch upper {
+	case "ISOLATION", "LEVEL", "READ", "UNCOMMITTED", "COMMITTED", "REPEATABLE", "SERIALIZABLE", "ONLY", "WRITE", "NOT", "DEFERRABLE", "ALL", "DEFERRED", "IMMEDIATE":
+		return true
+	}
+	return false
+}
+
+func isSQLValuesKeepKeyword(upper string) bool {
+	switch upper {
+	case "DEFAULT", "NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
+		"LOCALTIME", "LOCALTIMESTAMP", "CAST", "AS", "AND", "OR", "NOT", "IS",
+		"CASE", "WHEN", "THEN", "ELSE", "END", "INTERVAL", "ARRAY", "ROW":
+		return true
+	}
+	return false
+}
+
+func isHexByte(c byte) bool {
+	return isDigitByte(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isUUIDAt(q string, i int) bool {
+	if i+36 > len(q) {
+		return false
+	}
+	for k := 0; k < 36; k++ {
+		c := q[i+k]
+		if k == 8 || k == 13 || k == 18 || k == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !isHexByte(c) {
+			return false
+		}
+	}
+	if i+36 < len(q) && isIdentByte(q[i+36]) {
+		return false
+	}
+	return true
+}
+
+// scanSQLUnquotedCompoundValue scans an unquoted URL, email (user@host), or
+// dotted JWT starting at q[i], returning its end index or i if none matches.
+func scanSQLUnquotedCompoundValue(q string, i int) int {
+	if q[i] == '@' {
+		return i
+	}
+	if absoluteURL.MatchString(q[i:]) {
+		j := i
+		for j < len(q) && !isSpaceByte(q[j]) && q[j] != ',' && q[j] != ';' && q[j] != ')' && q[j] != '\'' && q[j] != '"' && !strings.HasPrefix(q[j:], "…") {
+			j++
+		}
+		return j
+	}
+	// Email or user@host: <local>@<domain> where local starts at i.
+	j := i
+	for j < len(q) && (isIdentByte(q[j]) || q[j] == '.' || q[j] == '+' || q[j] == '-') &&
+		!strings.HasPrefix(q[j:], "--") && !strings.HasPrefix(q[j:], "…") {
+		j++
+	}
+	if j > i && j+1 < len(q) && q[j] == '@' && (isASCIILetter(q[j+1]) || isDigitByte(q[j+1]) || q[j+1] == '_') {
+		k := j + 1
+		for k < len(q) && (isIdentByte(q[k]) || q[k] == '.' || q[k] == '-') &&
+			!strings.HasPrefix(q[k:], "--") && !strings.HasPrefix(q[k:], "…") {
+			k++
+		}
+		if k > j+1 {
+			return k
+		}
+	}
+	// Dotted JWT: 3 base64url segments separated by '.' where at least one
+	// segment looks like a bare random token (not a schema.table.column name).
+	if strings.HasPrefix(q[i:], "eyJ") {
+		k := i
+		dots := 0
+		for k < len(q) && (isIdentByte(q[k]) || q[k] == '-' || q[k] == '.') &&
+			!strings.HasPrefix(q[k:], "--") && !strings.HasPrefix(q[k:], "…") {
+			if q[k] == '.' {
+				dots++
+			}
+			k++
+		}
+		if dots == 2 {
+			return k
+		}
+	}
+	return i
+}
+
+// isSQLBareValueToken reports whether a bare SQL word clearly looks like a
+// literal/credential value rather than a SQL keyword or table/column
+// identifier: non-ASCII, over 64 bytes, >=8 hex chars, random mixed-case
+// non-camelCase, uppercase letters mixed with digits (PA55W0RDA), or mixed
+// lower/ALLCAPS underscore-separated parts (sk_live_APIKEYSECRET).
+func isSQLBareValueToken(word string) bool {
+	if word == "" || word[0] == '@' {
+		return false
+	}
+	if len(word) > pathMaxSegment {
+		return true
+	}
+	hasUpper, hasLower, hasDigit, hexOnly := false, false, false, true
+	digitAfterUpperOrBeforeLetter := false
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if c >= 0x80 {
+			return true
+		}
+		if !isHexByte(c) {
+			hexOnly = false
+		}
+		switch {
+		case isUpperByte(c):
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case isDigitByte(c):
+			hasDigit = true
+			if hasUpper || (i+1 < len(word) && isASCIILetter(word[i+1])) {
+				digitAfterUpperOrBeforeLetter = true
+			}
+		}
+	}
+	if hexOnly && len(word) >= pathMinHex {
+		return true
+	}
+	if hasDigit && digitAfterUpperOrBeforeLetter {
+		// Allow common charset/hash identifiers like utf8mb4, sha256.
+		if !isSQLKnownAlnumIdent(strings.ToLower(word)) {
+			return true
+		}
+	}
+	if hasUpper && hasLower {
+		parts := strings.Split(word, "_")
+		hasLowerPart, hasAllCapsPart := false, false
+		for _, p := range parts {
+			if p == "" {
+				continue
+			}
+			pUpper, pLower := false, false
+			for k := 0; k < len(p); k++ {
+				if isUpperByte(p[k]) {
+					pUpper = true
+				} else if p[k] >= 'a' && p[k] <= 'z' {
+					pLower = true
+				}
+			}
+			if pUpper && pLower && !pathCamelWords(p) {
+				return true
+			}
+			if pLower && !pUpper {
+				hasLowerPart = true
+			}
+			if pUpper && !pLower && len(p) >= 3 {
+				hasAllCapsPart = true
+			}
+		}
+		if len(parts) > 1 && hasLowerPart && hasAllCapsPart {
+			return true
+		}
+	}
+	return false
+}
+
+func isSQLKnownAlnumIdent(lower string) bool {
+	switch lower {
+	case "utf8", "utf8mb4", "utf8mb3", "utf16", "utf32", "latin1", "ucs2", "cp1252",
+		"sha1", "sha2", "sha256", "sha512", "md5", "crc32", "int2", "int4", "int8",
+		"float4", "float8", "varchar2", "nvarchar2", "_utf8", "_utf8mb4", "_latin1":
+		return true
+	}
+	return false
 }
 
 // closeQuote is the index past the quote that closes the literal opening at

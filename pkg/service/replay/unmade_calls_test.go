@@ -869,7 +869,7 @@ func TestUnmadeCallCellShapesCredentialsAcrossProtocols(t *testing.T) {
 		grpcSecret.Name:     "[gRPC] /orders.v1.OrderService/CreateOrder?auth={} -> orders-grpc:9090",
 		mysqlSecret.Name:    "[MySQL] COM_QUERY SELECT * FROM users WHERE password = ? AND id = ? -> mysql:3306",
 		pgSecret.Name:       "[PostgresV2] SELECT * FROM sessions WHERE token = ? -> postgres:5432",
-		mongoSecret.Name:    "[Mongo] createUser on admin -> mongo:27017",
+		mongoSecret.Name:    "[Mongo] createUser -> mongo:27017",
 		kafkaSecret.Name:    "[Kafka] Produce order-events -> kafka:9092",
 		kafkaCredTopic.Name: "[Kafka] Produce {} -> kafka:9092",
 		redisSecret.Name:    "[Redis] SET -> redis:6379",
