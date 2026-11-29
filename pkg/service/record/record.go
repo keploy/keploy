@@ -1366,6 +1366,9 @@ func deleteRevoked(ctx context.Context, logger *zap.Logger, td testCaseDeleter, 
 				deleted[n] = struct{}{}
 			}
 		}
+		// err joins every failure of the batch, so it is said once: carried
+		// on each name's WARN it would repeat every other name's failure, and
+		// a shared loss that revokes thousands would log their square.
 		warned := make(map[string]struct{}, len(names))
 		for _, n := range names {
 			if _, ok := deleted[n]; ok {
@@ -1376,7 +1379,11 @@ func deleteRevoked(ctx context.Context, logger *zap.Logger, td testCaseDeleter, 
 			}
 			warned[n] = struct{}{}
 			logger.Warn("deferred-orphan revoke: failed to delete a capacity-orphaned test case; leaving it in the set",
-				zap.String("testSetID", setID), zap.String("testCase", n), zap.Error(err))
+				zap.String("testSetID", setID), zap.String("testCase", n))
+		}
+		if len(warned) > 0 {
+			logger.Warn("deferred-orphan revoke: some capacity-orphaned test cases could not be deleted",
+				zap.String("testSetID", setID), zap.Int("count", len(warned)), zap.Error(err))
 		}
 		return deleted
 	}

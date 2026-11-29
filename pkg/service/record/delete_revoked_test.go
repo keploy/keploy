@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/platform/yaml"
@@ -207,5 +208,51 @@ func TestDeleteRevokedUsesPartialDeleteReportWithoutRetrying(t *testing.T) {
 	}
 	if len(gotNone) != 0 {
 		t.Fatalf("deleted %v when all failed, want empty", deletedNames(gotNone))
+	}
+}
+
+// The batch's error joins every failure, so it is said once, not on each
+// staying test case's WARN: there it would repeat every other test case's
+// failure, and a shared loss that revokes thousands would log their square.
+func TestDeleteRevokedSaysThePartialDeleteErrorOnce(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "set", "tests")
+	names := []string{"a", "b", "c", "d"}
+	for _, n := range names {
+		if err := os.MkdirAll(filepath.Join(dir, n+".yaml", "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	logger := zap.New(core)
+	got := deleteRevoked(context.Background(), logger, testdb.New(zap.NewNop(), root), "set", names)
+	if len(got) != 0 {
+		t.Fatalf("deleted %v, want none", deletedNames(got))
+	}
+	perName := logs.FilterMessageSnippet("leaving it in the set").All()
+	if len(perName) != len(names) {
+		t.Fatalf("want one WARN per staying test case, got %d: %v", len(perName), logs.All())
+	}
+	for _, e := range perName {
+		own := e.ContextMap()["testCase"]
+		for _, f := range e.Context {
+			if f.Type != zapcore.ErrorType {
+				continue
+			}
+			for _, other := range names {
+				if other != own && strings.Contains(f.Interface.(error).Error(), other+".yaml") {
+					t.Fatalf("WARN for %v carries %s's failure: %v", own, other, f.Interface)
+				}
+			}
+		}
+	}
+	summary := logs.FilterMessageSnippet("could not be deleted").All()
+	if len(summary) != 1 {
+		t.Fatalf("want the batch's error said once, got %d: %v", len(summary), logs.All())
+	}
+	for _, n := range names {
+		if s := fmt.Sprint(summary[0].ContextMap()["error"]); !strings.Contains(s, n+".yaml") {
+			t.Fatalf("the batch's error %q does not say %s's failure", s, n)
+		}
 	}
 }
