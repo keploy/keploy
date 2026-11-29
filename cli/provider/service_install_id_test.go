@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -17,6 +18,8 @@ func TestEnsureInstallationID_LazyAndRespectsDisableTele(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("KEPLOY_INDOCKER", "true")
 	t.Setenv("INSTALLATION_ID", "")
+	t.Setenv("KEPLOY_DISABLETELE", "")
+	t.Setenv("DO_NOT_TRACK", "")
 
 	keployYAML := filepath.Join(home, ".keploy", "keploy.yaml")
 
@@ -62,8 +65,11 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("KEPLOY_INDOCKER", "true")
 	t.Setenv("INSTALLATION_ID", "")
+	t.Setenv("KEPLOY_DISABLETELE", "")
+	t.Setenv("DO_NOT_TRACK", "")
 
-	keployYAML := filepath.Join(home, ".keploy", "keploy.yaml")
+	keployDir := filepath.Join(home, ".keploy")
+	keployYAML := filepath.Join(keployDir, "keploy.yaml")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -78,7 +84,20 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 		t.Fatalf("GetService with DisableTele=true must not create %s (stat err=%v)", keployYAML, err)
 	}
 
-	// DisableTele=false: GetService itself invokes ensureInstallationID and persists a 64-hex ID.
+	// DO_NOT_TRACK=1: GetService must not create ~/.keploy or persist a fallback ID.
+	t.Run("DO_NOT_TRACK=1", func(t *testing.T) {
+		t.Setenv("DO_NOT_TRACK", "1")
+		dntCfg := config.New()
+		_, _ = NewServiceProvider(zap.NewNop(), dntCfg).GetService(ctx, "unknown-cmd")
+		if dntCfg.InstallationID != "" {
+			t.Fatalf("GetService with DO_NOT_TRACK=1 set InstallationID=%q, want empty", dntCfg.InstallationID)
+		}
+		if _, err := os.Lstat(keployDir); !os.IsNotExist(err) {
+			t.Fatalf("GetService with DO_NOT_TRACK=1 must not create %s (stat err=%v)", keployDir, err)
+		}
+	})
+
+	// DisableTele=false: GetService itself invokes ensureInstallationID and persists a 64-hex ID in 0700 ~/.keploy.
 	enabledCfg := config.New()
 	enabledCfg.DisableTele = false
 	_, _ = NewServiceProvider(zap.NewNop(), enabledCfg).GetService(ctx, "unknown-cmd")
@@ -88,9 +107,19 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 	if _, err := os.Stat(keployYAML); err != nil {
 		t.Fatalf("expected GetService to persist %s: %v", keployYAML, err)
 	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(keployDir)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", keployDir, err)
+		}
+		if got := fi.Mode().Perm(); got != 0o700 {
+			t.Fatalf("GetService created %s with mode %04o, want 0700", keployDir, got)
+		}
+	}
 }
 
 func TestHonorTelemetryOptOut_FlagValueRespected(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
 	newCmd := func(args ...string) *cobra.Command {
 		cmd := &cobra.Command{Use: "config"}
 		cmd.Flags().Bool("disable-tele", false, "")
@@ -122,5 +151,14 @@ func TestHonorTelemetryOptOut_FlagValueRespected(t *testing.T) {
 	NewCmdConfigurator(zap.NewNop(), cfgEnv).HonorTelemetryOptOut(newCmd())
 	if !cfgEnv.DisableTele {
 		t.Fatal("KEPLOY_DISABLETELE=true must disable telemetry when flag is unset")
+	}
+
+	// DO_NOT_TRACK=1 disables telemetry even when flag is unset.
+	t.Setenv("KEPLOY_DISABLETELE", "")
+	t.Setenv("DO_NOT_TRACK", "1")
+	cfgDNT := config.New()
+	NewCmdConfigurator(zap.NewNop(), cfgDNT).HonorTelemetryOptOut(newCmd())
+	if !cfgDNT.DisableTele {
+		t.Fatal("DO_NOT_TRACK=1 must disable telemetry")
 	}
 }

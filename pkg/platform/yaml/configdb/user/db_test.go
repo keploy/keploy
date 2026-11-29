@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	"go.keploy.io/server/v3/config"
 	"go.uber.org/zap"
 )
 
@@ -37,6 +38,8 @@ func withTempHome(t *testing.T) string {
 	} else {
 		t.Setenv("HOME", dir)
 	}
+	t.Setenv("KEPLOY_DISABLETELE", "")
+	t.Setenv("DO_NOT_TRACK", "")
 	processFallbackIDMu.Lock()
 	processFallbackID = ""
 	processFallbackIDMu.Unlock()
@@ -290,6 +293,177 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 			}
 			if got != "" {
 				t.Fatalf("GetInstallationID(%s) = %q, want empty", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestWriteKeployConfigAndFallbackEnforceOwnerOnlyHomeDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permission modes")
+	}
+
+	t.Run("fresh-home-creates-0700-dir-and-0600-file", func(t *testing.T) {
+		home := withTempHome(t)
+		t.Setenv("KEPLOY_INDOCKER", "true")
+		t.Setenv("INSTALLATION_ID", "")
+		withMachineID(t, "", errors.New("no machine id"))
+
+		id, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
+		if err != nil {
+			t.Fatalf("GetInstallationID: %v", err)
+		}
+		if len(id) != 64 {
+			t.Fatalf("fallback id = %q (len %d), want 64-hex", id, len(id))
+		}
+		dirInfo, err := os.Lstat(filepath.Join(home, ".keploy"))
+		if err != nil {
+			t.Fatalf("lstat ~/.keploy: %v", err)
+		}
+		if got := dirInfo.Mode().Perm(); got != 0o700 {
+			t.Fatalf("~/.keploy mode = %04o, want 0700", got)
+		}
+		fileInfo, err := os.Lstat(filepath.Join(home, ".keploy", "keploy.yaml"))
+		if err != nil {
+			t.Fatalf("lstat keploy.yaml: %v", err)
+		}
+		if got := fileInfo.Mode().Perm(); got != 0o600 {
+			t.Fatalf("keploy.yaml mode = %04o, want 0600", got)
+		}
+	})
+
+	t.Run("tightens-existing-0755-dir-to-0700", func(t *testing.T) {
+		home := withTempHome(t)
+		dir := filepath.Join(home, ".keploy")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"}); err != nil {
+			t.Fatalf("WriteKeployConfig: %v", err)
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("lstat ~/.keploy: %v", err)
+		}
+		if got := dirInfo.Mode().Perm(); got != 0o700 {
+			t.Fatalf("~/.keploy mode after WriteKeployConfig = %04o, want 0700", got)
+		}
+	})
+
+	t.Run("readonly-0555-tightens-to-0500-without-adding-write-bit", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory write bits")
+		}
+		home := withTempHome(t)
+		dir := filepath.Join(home, ".keploy")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatalf("chmod 0555: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		if err == nil {
+			t.Fatal("WriteKeployConfig succeeded on read-only 0555 ~/.keploy, want error")
+		}
+		dirInfo, statErr := os.Lstat(dir)
+		if statErr != nil {
+			t.Fatalf("lstat ~/.keploy: %v", statErr)
+		}
+		if got := dirInfo.Mode().Perm(); got != 0o500 {
+			t.Fatalf("read-only ~/.keploy mode = %04o, want 0500", got)
+		}
+	})
+
+	t.Run("refuses-symlinked-keploy-home-dir-without-chmod-or-write", func(t *testing.T) {
+		home := withTempHome(t)
+		target := t.TempDir()
+		if err := os.Chmod(target, 0o755); err != nil {
+			t.Fatalf("chmod target: %v", err)
+		}
+		link := filepath.Join(home, ".keploy")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		if err == nil {
+			t.Fatal("WriteKeployConfig succeeded through symlinked ~/.keploy, want refusal")
+		}
+		targetInfo, statErr := os.Lstat(target)
+		if statErr != nil {
+			t.Fatalf("lstat target: %v", statErr)
+		}
+		if got := targetInfo.Mode().Perm(); got != 0o755 {
+			t.Fatalf("symlink target mode changed to %04o, want 0755 untouched", got)
+		}
+		if _, statErr := os.Lstat(filepath.Join(target, "keploy.yaml")); !os.IsNotExist(statErr) {
+			t.Fatalf("WriteKeployConfig wrote keploy.yaml through symlink into target (stat err=%v)", statErr)
+		}
+	})
+
+	t.Run("refuses-symlinked-keploy-yaml", func(t *testing.T) {
+		home := withTempHome(t)
+		dir := filepath.Join(home, ".keploy")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		canary := filepath.Join(t.TempDir(), "canary.yaml")
+		if err := os.WriteFile(canary, []byte("untouched\n"), 0o644); err != nil {
+			t.Fatalf("write canary: %v", err)
+		}
+		if err := os.Symlink(canary, filepath.Join(dir, "keploy.yaml")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		if err == nil {
+			t.Fatal("WriteKeployConfig succeeded through symlinked keploy.yaml, want refusal")
+		}
+		got, readErr := os.ReadFile(canary)
+		if readErr != nil {
+			t.Fatalf("read canary: %v", readErr)
+		}
+		if string(got) != "untouched\n" {
+			t.Fatalf("canary overwritten through symlink: %q", string(got))
+		}
+	})
+}
+
+func TestGetInstallationIDNeverWritesFallbackWhenTelemetryOff(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *config.Config
+		env  map[string]string
+	}{
+		{name: "cfg.DisableTele", cfg: &config.Config{DisableTele: true}},
+		{name: "KEPLOY_DISABLETELE with nil cfg", env: map[string]string{"KEPLOY_DISABLETELE": "true"}},
+		{name: "KEPLOY_DISABLETELE with default cfg", cfg: config.New(), env: map[string]string{"KEPLOY_DISABLETELE": "true"}},
+		{name: "DO_NOT_TRACK=1 with nil cfg", env: map[string]string{"DO_NOT_TRACK": "1"}},
+		{name: "DO_NOT_TRACK=true with default cfg", cfg: config.New(), env: map[string]string{"DO_NOT_TRACK": "true"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := withTempHome(t)
+			t.Setenv("KEPLOY_INDOCKER", "true")
+			t.Setenv("INSTALLATION_ID", "")
+			withMachineID(t, "", errors.New("no machine id"))
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			got, err := New(zap.NewNop(), tc.cfg).GetInstallationID(context.Background())
+			if err != nil {
+				t.Fatalf("GetInstallationID: %v", err)
+			}
+			if got != "" {
+				t.Fatalf("GetInstallationID while telemetry off = %q, want empty", got)
+			}
+			if _, statErr := os.Lstat(filepath.Join(home, ".keploy")); !os.IsNotExist(statErr) {
+				t.Fatalf("GetInstallationID while telemetry off created ~/.keploy (stat err=%v)", statErr)
 			}
 		})
 	}

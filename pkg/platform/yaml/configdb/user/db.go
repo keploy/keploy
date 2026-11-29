@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -60,18 +61,19 @@ func (db *Db) ReadKeployConfig() (*KeployConfig, error) {
 }
 
 func (db *Db) WriteKeployConfig(data *KeployConfig) error {
-	// Ensure the config directory exists before opening keploy.yaml.
+	// Ensure ~/.keploy exists with owner-only (0700) permissions and is not a
+	// symlink before opening keploy.yaml.
 	dir := HomeDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := EnsureHomeDir(dir); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "keploy.yaml")
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+	file, err := openConfigFile(path)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err := file.Close(); err != nil {
+		if err := file.Close(); err != nil && db != nil && db.logger != nil {
 			db.logger.Error("failed to close file", zap.Error(err))
 		}
 	}()
@@ -117,17 +119,46 @@ var (
 	processFallbackID   string
 )
 
+// DoNotTrack reports whether the cross-tool DO_NOT_TRACK environment variable
+// (consoledonottrack.com) opts out of telemetry. Any value other than "", "0",
+// "false", "no", or "off" (case-insensitive) disables telemetry.
+func DoNotTrack() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DO_NOT_TRACK"))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
+func (db *Db) telemetryDisabled() bool {
+	if db != nil && db.cfg != nil && db.cfg.DisableTele {
+		return true
+	}
+	if DoNotTrack() {
+		return true
+	}
+	if v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("KEPLOY_DISABLETELE"))); err == nil && v {
+		return true
+	}
+	return false
+}
+
 // GetInstallationID returns this machine's installation id: a keyed hash of
 // the OS machine id, never the id itself, which systemd says must not leave
 // the machine (machine-id(5)). In a container keploy started (KEPLOY_INDOCKER),
 // it uses the INSTALLATION_ID the host keploy passed when present. When neither
 // a host-passed ID nor an OS machine id is available (containers, CI runners
 // without /etc/machine-id, or restricted environments), it loads or persists a
-// randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml. If the home
+// randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml. When
+// telemetry is disabled (cfg.DisableTele, KEPLOY_DISABLETELE, or DO_NOT_TRACK),
+// it returns "" without minting or writing ~/.keploy/keploy.yaml. If the home
 // directory is read-only and keploy.yaml cannot be written, it derives a stable
 // per-pod/container keyed hash from the hostname (or returns "" if no distinct
 // hostname is available) rather than minting a fresh random ID on every process.
 func (db *Db) GetInstallationID(ctx context.Context) (string, error) {
+	if db.telemetryDisabled() {
+		return "", nil
+	}
 	if id := db.LookupInstallationID(ctx); id != "" {
 		return id, nil
 	}

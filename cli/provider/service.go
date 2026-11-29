@@ -29,7 +29,7 @@ func NewServiceProvider(logger *zap.Logger, cfg *config.Config) *ServiceProvider
 }
 
 func (n *ServiceProvider) ensureInstallationID(ctx context.Context) {
-	if n.cfg.DisableTele || strings.TrimSpace(n.cfg.InstallationID) != "" {
+	if n.cfg == nil || n.cfg.DisableTele || userDb.DoNotTrack() || strings.TrimSpace(n.cfg.InstallationID) != "" {
 		return
 	}
 	id, err := userDb.New(n.logger, n.cfg).GetInstallationID(ctx)
@@ -41,6 +41,9 @@ func (n *ServiceProvider) ensureInstallationID(ctx context.Context) {
 }
 
 func (n *ServiceProvider) GetService(ctx context.Context, cmd string) (interface{}, error) {
+	if n.cfg != nil && userDb.DoNotTrack() {
+		n.cfg.DisableTele = true
+	}
 	n.ensureInstallationID(ctx)
 
 	tel := telemetry.NewTelemetry(n.logger, telemetry.Options{
