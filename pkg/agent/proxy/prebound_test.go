@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -350,6 +352,23 @@ func TestPreBindPortsHandedToStartProxyServesWithoutRebind(t *testing.T) {
 	}
 }
 
+// ephemeralFloorForTest returns the OS ephemeral port floor:
+// /proc/sys/net/ipv4/ip_local_port_range on Linux (falling back to 32768 if
+// unreadable), and IANA's 49152 on macOS and Windows.
+func ephemeralFloorForTest() uint32 {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return preBindDynamicLo
+	}
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		if fields := strings.Fields(string(b)); len(fields) >= 1 {
+			if lo, err := strconv.ParseUint(fields[0], 10, 16); err == nil && lo > 0 {
+				return uint32(lo)
+			}
+		}
+	}
+	return 32768
+}
+
 // TestPreBindPortsMovedPortsStayInEphemeralRange verifies that when PreBindPorts
 // moves off a taken port, it draws from the OS ephemeral range via ":0" rather
 // than scanning 1024-65535 and landing on well-known application/database ports
@@ -358,11 +377,7 @@ func TestPreBindPortsMovedPortsStayInEphemeralRange(t *testing.T) {
 	takenProxy, _ := holdTCPPort(t)
 	takenDNS, _ := holdUDPPort(t)
 
-	// Linux default ephemeral floor is 32768; macOS and Windows use 49152.
-	minEphemeral := uint32(32768)
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
-		minEphemeral = preBindDynamicLo
-	}
+	minEphemeral := ephemeralFloorForTest()
 
 	const draws = 16
 	held := make([]*PreBoundSockets, 0, draws)

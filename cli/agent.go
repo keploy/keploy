@@ -11,7 +11,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/config/loader"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
@@ -21,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/utils"
 	klog "go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v3"
 )
 
 // isDaemonSetAgent reports whether this agent process is running as a per-node
@@ -164,27 +165,44 @@ var agentPreBindsProxyPorts = func(isDocker bool) bool {
 	return !isDocker && runtime.GOOS != "linux"
 }
 
-// readYAMLAgentPorts reads proxyPort and dnsPort from keploy.yml at
-// --config-path (default ".") when a hand-run `keploy agent` omitted
-// --proxy-port or --dns-port, so PreBindPorts binds the yaml-configured ports
-// rather than overwriting them with flag defaults before Validate runs.
+// readYAMLAgentPorts reads proxyPort and dnsPort, for a hand-run `keploy
+// agent` that omitted --proxy-port or --dns-port, from the config the CLI
+// reads in PreProcessFlags, so PreBindPorts binds the configured ports rather
+// than the flag defaults before Validate runs: keploy.yaml or keploy.yml in
+// --config-path (loader.Find, the same file and order), read bounded
+// (loader.Read: a regular file of at most loader.MaxConfigBytes, so a FIFO or
+// an oversized file is refused at once, never blocked on or read whole), with
+// the folder's <dir>.keploy.yml override merged over it, as PreProcessFlags
+// does. A file it cannot read names no port: Validate reads the same files
+// next and says why.
 func readYAMLAgentPorts(cmd *cobra.Command) (proxyPort, dnsPort uint32) {
 	cfgPath := "."
 	if f := cmd.Flags().Lookup("config-path"); f != nil && f.Value.String() != "" {
 		cfgPath = f.Value.String()
 	}
-	b, err := os.ReadFile(filepath.Join(cfgPath, "keploy.yml"))
-	if err != nil {
+	if abs, err := utils.GetAbsPath(cfgPath); err == nil {
+		cfgPath = abs
+	}
+	file := loader.Find(cfgPath)
+	if file == "" {
 		return 0, 0
 	}
-	var y struct {
-		ProxyPort uint32 `yaml:"proxyPort"`
-		DNSPort   uint32 `yaml:"dnsPort"`
-	}
-	if err := yaml.Unmarshal(b, &y); err != nil {
+	v := viper.New()
+	v.SetConfigType("yml")
+	if err := loader.Read(v, file); err != nil {
 		return 0, 0
 	}
-	return y.ProxyPort, y.DNSPort
+	if lastDir, err := utils.GetLastDirectory(); err == nil {
+		if appDir, err := os.Getwd(); err == nil {
+			override := filepath.Join(appDir, lastDir+".keploy.yml")
+			if _, err := os.Stat(override); err == nil {
+				if err := loader.Merge(v, override); err != nil {
+					return 0, 0
+				}
+			}
+		}
+	}
+	return v.GetUint32("proxyPort"), v.GetUint32("dnsPort")
 }
 
 func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
