@@ -353,9 +353,9 @@ func TestRunTestSetReportsTheFailedTestsPerTestMocks(t *testing.T) {
 			for _, row := range got.Result.DepResult {
 				rows = append(rows, row.Name)
 			}
-			want := models.DepRowName(1, models.DepTypeGRPC, "payments.internal:50051 "+chargeOp)
+			want := models.DepRowName(1, models.DepTypeGRPC, chargeOp+" -> payments.internal:50051")
 			if len(rows) != 1 || rows[0] != want {
-				t.Fatalf("test-1's dependency rows are %q; want the missing per-test mock-1 named with its target as recorded, %q", rows, want)
+				t.Fatalf("test-1's dependency rows are %q; want the missing per-test mock-1 named by its call's shape and destination, %q", rows, want)
 			}
 		})
 	}

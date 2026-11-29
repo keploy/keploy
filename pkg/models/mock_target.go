@@ -4,7 +4,10 @@ import (
 	"strings"
 )
 
-// MockTargetFromSpec derives a human-meaningful destination for a mock.
+// MockTargetFromSpec derives a human-meaningful destination for a mock. It is
+// the call as recorded, values and all (a SQL statement's literals, a URL that
+// does not parse whole): a dependency row's name is shaped from the mock, not
+// from it (the replayer's depTargetsFor).
 //
 // Neither MockEntry (the mapping / expected side) nor MockState
 // (the consumed side) records a destination, so the loaded *Mock is the

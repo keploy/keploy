@@ -184,6 +184,15 @@ func TestCallShape(t *testing.T) {
 		{"MongoDB, the legacy command collection", "MongoDB", "isMaster on $cmd", "isMaster on $cmd"},
 		{"MongoDB, a cursor's number", "MongoDB", "getMore on 8723648723", "getMore on {}"},
 		{"MongoDB, what else a summary holds is left out", "MongoDB", "find on users where alice", "find on users"},
+		{"MongoDB, recorder OP_MSG command and namespace", "MongoDB", "OP_MSG insert app.users", "insert on app.users"},
+		{"MongoDB, recorder OP_QUERY command and namespace", "MongoDB", "OP_QUERY find app.users", "find on app.users"},
+		{"MongoDB, recorder OP_MSG tenant namespace shaped", "MongoDB", "OP_MSG find tenant_42.users", "find on {}.users"},
+		{"MongoDB, recorder OP_MSG non-collection command drops value", "MongoDB", "OP_MSG createUser db.alice", "createUser"},
+		{"MongoDB, recorder OP_QUERY $cmd preserved", "MongoDB", "OP_QUERY isMaster admin.$cmd", "isMaster on admin.$cmd"},
+		{"MongoDB, recorder OP_MSG document payload withheld", "MongoDB", `OP_MSG saslStart {"payload":"SECRET"}`, "saslStart"},
+		{"MongoDB, recorder OP_MSG insert document withheld", "MongoDB", `OP_MSG insert {"password":"SECRET"}`, "insert"},
+		{"MongoDB, recorder OP_MSG command without namespace", "MongoDB", "OP_MSG ping", "ping"},
+		{"MongoDB, bare OP_MSG opcode", "MongoDB", "OP_MSG", "OP_MSG"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

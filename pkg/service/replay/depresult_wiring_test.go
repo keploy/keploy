@@ -254,6 +254,12 @@ func TestRunTestSetWiring(t *testing.T) {
 			want: []string{"testSetID", "depMissingTests"},
 			why:  "It is the only WARN-level surface for the knob-off case; the per-test line is Debug.",
 		},
+		{
+			name: "per-test missing-dependency log lines log the rows' log names",
+			call: "zap.Strings",
+			want: []string{"depAssert", "LogNames"},
+			why:  "The rows' log names write each destination host in its shape (models.HostShape); the rows' own names keep the host whole for the report, so logging them puts tenant hostnames and IPv6 zones in Debug/Error log lines.",
+		},
 	}
 
 	for _, tt := range tests {
