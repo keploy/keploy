@@ -2761,7 +2761,11 @@ func ranSets(windows []models.ScopeWindow) []string {
 // project keeps its own name, and a project under a linked folder is still
 // named relative.
 func setName(dir, root string) string {
-	if dir == "" || !filepath.IsAbs(dir) {
+	if dir == "" {
+		return ""
+	}
+	dir = translateWindowDir(dir)
+	if !filepath.IsAbs(dir) {
 		return filepath.ToSlash(dir)
 	}
 	if root != "" {

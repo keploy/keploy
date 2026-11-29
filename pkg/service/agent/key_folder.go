@@ -1,13 +1,20 @@
 package agent
 
-import "path/filepath"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 // keyFolder is the folder a claim's key names: the key is the test process's
 // folder relative to the project (models.InstanceReq.Key, "." for the
 // project's own). The project is the folder keploy.yml is read from
-// (config.ConfigPath, which keploy hands its native agent as --config-path,
-// made absolute as the CLI read its config; the agent's working folder, the
-// CLI's, when it names none); keploy's proven commands run only from it, and
+// (KEPLOY_MOCK_PROJECT when set — e.g. a containerized agent whose project path
+// differs from its container working folder or host --config-path — else
+// config.ConfigPath, which keploy hands its native agent as --config-path,
+// made absolute as the CLI read its config; else the agent's working folder,
+// the CLI's, when neither is set);
+// keploy's proven commands run only from it, and
 // name it to the test command as KEPLOY_MOCK_PROJECT, which keploytest joins
 // its key to. The project is resolved, as keploytest resolves the folder it
 // claims with, and the key joined as it is written: a key that is a link
@@ -24,7 +31,9 @@ import "path/filepath"
 // validated key: clean, relative and inside the project.
 func (a *Agent) keyFolder(key string) string {
 	project := "."
-	if a.config != nil && a.config.ConfigPath != "" {
+	if envProj := strings.TrimSpace(os.Getenv("KEPLOY_MOCK_PROJECT")); envProj != "" {
+		project = envProj
+	} else if a.config != nil && a.config.ConfigPath != "" {
 		project = a.config.ConfigPath
 	}
 	if abs, err := filepath.Abs(project); err == nil {

@@ -40,6 +40,7 @@ func symlink(t *testing.T, target, link string) {
 // folder, and the linked keys' rows fail; read the working folder always,
 // and the named rows fail.
 func TestKeyFolderIsBelowTheResolvedProject(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_PROJECT", "")
 	target := resolvedTempDir(t)
 	outside := resolvedTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(target, "lib"), 0o755))
@@ -57,4 +58,16 @@ func TestKeyFolderIsBelowTheResolvedProject(t *testing.T) {
 	require.Equal(t, filepath.Join(target, "gone", "x"), named.keyFolder("gone/x"), "a folder that is not there")
 	require.Equal(t, filepath.Join(wd, "tests"), (&Agent{config: &config.Config{}}).keyFolder("tests"), "no config folder: the working folder's")
 	require.Equal(t, wd, (&Agent{}).keyFolder("."), "no config: the working folder")
+}
+
+func TestKeyFolderPrefersMockProjectEnv(t *testing.T) {
+	containerProj := filepath.Join(string(filepath.Separator), "workspace", "svc")
+	t.Setenv("KEPLOY_MOCK_PROJECT", containerProj)
+
+	// Containerized agent uses KEPLOY_MOCK_PROJECT even when PreProcessFlags
+	// populated ConfigPath with "." or the host's --config-path.
+	hostCfg := resolvedTempDir(t)
+	require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"))
+	require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{}}).keyFolder("pkg/orders"))
+	require.Equal(t, containerProj, (&Agent{}).keyFolder("."))
 }
