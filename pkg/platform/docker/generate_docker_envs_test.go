@@ -21,8 +21,8 @@ import (
 // repeated docker alias builds (e.g. when both INSTALLATION_ID and
 // KEPLOY_INTERNAL are present) do not permute argv order.
 func TestGenerateDockerEnvs_DeterministicSortedOrder(t *testing.T) {
-	if got := GenerateDockerEnvs(DockerConfigStruct{}); got != "" {
-		t.Fatalf("empty Envs = %q, want empty string", got)
+	if got, err := GenerateDockerEnvs(DockerConfigStruct{}); got != "" || err != nil {
+		t.Fatalf("empty Envs = (%q, %v), want empty string", got, err)
 	}
 
 	cfg := DockerConfigStruct{
@@ -38,8 +38,8 @@ func TestGenerateDockerEnvs_DeterministicSortedOrder(t *testing.T) {
 		want = "-e A_KEY=a -e INSTALLATION_ID=id-1 -e KEPLOY_INTERNAL=1 -e Z_KEY=z"
 	}
 	for i := 0; i < 20; i++ {
-		if got := GenerateDockerEnvs(cfg); got != want {
-			t.Fatalf("iter %d: GenerateDockerEnvs = %q, want %q", i, got, want)
+		if got, err := GenerateDockerEnvs(cfg); got != want || err != nil {
+			t.Fatalf("iter %d: GenerateDockerEnvs = (%q, %v), want %q", i, got, err, want)
 		}
 	}
 }
@@ -103,8 +103,8 @@ func TestGenerateDockerEnvs_QuotingRoundTripsOnUnixAndRefusesUnsafeOnWindows(t *
 				t.Fatalf("generateDockerEnvsForOS(%s, %q): %v", goos, val, err)
 			}
 			if goos == runtime.GOOS {
-				if direct := GenerateDockerEnvs(cfg); direct != got {
-					t.Errorf("GenerateDockerEnvs(%q) = %q, want %q", val, direct, got)
+				if direct, err := GenerateDockerEnvs(cfg); direct != got || err != nil {
+					t.Errorf("GenerateDockerEnvs(%q) = (%q, %v), want %q", val, direct, err, got)
 				}
 			}
 			words, err := shlex.Split(got)
@@ -153,14 +153,48 @@ func TestGenerateDockerEnvs_QuotingRoundTripsOnUnixAndRefusesUnsafeOnWindows(t *
 		}
 	}
 
-	// Invalid env key names are refused on every OS.
+	// Invalid env key names are refused on every OS: anything but a portable
+	// env name, including shapes a character denylist would let through (a
+	// leading # comments out the rest of the alias under sh, * globs, ~
+	// expands, { } brace-expands under macOS's bash-as-sh, ( ) is a syntax
+	// error, a leading - is read by docker as a flag).
 	for _, goos := range []string{"linux", "darwin", "windows"} {
-		for _, badKey := range []string{"", "BAD KEY", "A=B", "A'B"} {
+		for _, badKey := range []string{
+			"", "BAD KEY", "A=B", "A'B", "A;touch /tmp/pwned;B",
+			"#X", "A(B", "A)B", "*", "A?", "A[B]", "~X", "A{B,C}", "A!B",
+			"-e", "1A", "A.B", "A-B", "A\x00B", "Ä",
+		} {
 			if got, err := generateDockerEnvsForOS(goos, DockerConfigStruct{
 				Envs: map[string]string{badKey: "/src/app"},
 			}); err == nil {
 				t.Errorf("%s generateDockerEnvsForOS(key=%q) = %q, want refusal error", goos, badKey, got)
 			}
+		}
+		for _, goodKey := range []string{"A", "_A", "a_b", "KEPLOY_MOCK_PROJECT", "INSTALLATION_ID", "K1"} {
+			if _, err := generateDockerEnvsForOS(goos, DockerConfigStruct{
+				Envs: map[string]string{goodKey: "/src/app"},
+			}); err != nil {
+				t.Errorf("%s generateDockerEnvsForOS(key=%q): %v", goos, goodKey, err)
+			}
+		}
+		// A NUL cannot reach a process as an argument or an env value: refused
+		// with a reason rather than left for exec to fail on.
+		if got, err := generateDockerEnvsForOS(goos, DockerConfigStruct{
+			Envs: map[string]string{"KEPLOY_MOCK_PROJECT": "/src/a\x00b"},
+		}); err == nil {
+			t.Errorf("%s generateDockerEnvsForOS(NUL value) = %q, want refusal error", goos, got)
+		}
+	}
+
+	// The exported entry point refuses what generateDockerEnvsForOS refuses:
+	// no fallback rendering that hands the shell an unvalidated name or
+	// cmd.exe a value it splits.
+	for _, cfg := range []DockerConfigStruct{
+		{Envs: map[string]string{"A;touch /tmp/pwned;B": "v"}},
+		{Envs: map[string]string{"#X": "v"}},
+	} {
+		if got, err := GenerateDockerEnvs(cfg); err == nil {
+			t.Errorf("GenerateDockerEnvs(%q) = %q, want refusal error", cfg.Envs, got)
 		}
 	}
 }

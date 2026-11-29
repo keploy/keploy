@@ -129,9 +129,12 @@ func aliasWordForOS(goos, what, s string) (string, error) {
 	return s, nil
 }
 
-// dockerEnvKeyInvalid lists characters that cannot appear in an env key
-// interpolated into a docker `-e KEY=VALUE` alias flag.
-const dockerEnvKeyInvalid = " \t\r\n='\"&|<>^%$;`\\"
+// dockerEnvKeyRE is the env names the docker alias forwards (`-e KEY=VALUE`,
+// KEY unquoted): the portable POSIX env name. An allowlist, not a list of
+// characters to refuse: a name with any other character (#, (, *, ~, {, !, a
+// leading - or digit, a NUL...) would be read by the shell the alias runs
+// through, or by cmd.exe, as something other than the name.
+var dockerEnvKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // windowsDockerEnvUnsafe lists characters that cannot survive util_windows.go's
 // space-split + cmd.exe /C execution in `-e KEY=VALUE`, in addition to
@@ -149,10 +152,13 @@ func generateDockerEnvsForOS(goos string, config DockerConfigStruct) (string, er
 	slices.Sort(keys)
 	envs := make([]string, 0, len(keys))
 	for _, key := range keys {
-		if key == "" || strings.ContainsAny(key, dockerEnvKeyInvalid) {
-			return "", fmt.Errorf("the keploy agent env name %q cannot be forwarded to the keploy agent container", key)
+		if !dockerEnvKeyRE.MatchString(key) {
+			return "", fmt.Errorf("the keploy agent env name %q cannot be forwarded to the keploy agent container: an env name must be letters, digits and _, not starting with a digit", key)
 		}
 		value := config.Envs[key]
+		if strings.ContainsRune(value, 0) {
+			return "", fmt.Errorf("the keploy agent env %s=%q cannot be forwarded to the keploy agent container: it holds a NUL byte, which no process argument or environment can carry", key, value)
+		}
 		w, err := aliasWordForOS(goos, "the keploy agent env "+key, value)
 		if err != nil {
 			return "", err
@@ -165,26 +171,12 @@ func generateDockerEnvsForOS(goos string, config DockerConfigStruct) (string, er
 	return strings.Join(envs, " "), nil
 }
 
-func GenerateDockerEnvs(config DockerConfigStruct) string {
-	out, err := generateDockerEnvsForOS(runtime.GOOS, config)
-	if err == nil {
-		return out
-	}
-	keys := make([]string, 0, len(config.Envs))
-	for key := range config.Envs {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	envs := make([]string, 0, len(keys))
-	for _, key := range keys {
-		value := config.Envs[key]
-		if runtime.GOOS == "windows" {
-			envs = append(envs, fmt.Sprintf("-e %s=%s", key, value))
-		} else {
-			envs = append(envs, fmt.Sprintf("-e %s=%s", key, shellQuote(value)))
-		}
-	}
-	return strings.Join(envs, " ")
+// GenerateDockerEnvs renders config.Envs as the `-e KEY=VALUE` flags of the
+// docker alias on this OS (generateDockerEnvsForOS), or an error naming an env
+// the alias cannot carry as it was given. There is no fallback rendering: one
+// would hand docker a mangled value, or the shell a name it runs as code.
+func GenerateDockerEnvs(config DockerConfigStruct) (string, error) {
+	return generateDockerEnvsForOS(runtime.GOOS, config)
 }
 
 // AgentTokenEnv is what a docker or docker compose client that starts a keploy
