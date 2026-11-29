@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 
@@ -20,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/utils"
 	klog "go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 )
 
 // isDaemonSetAgent reports whether this agent process is running as a per-node
@@ -162,6 +164,29 @@ var agentPreBindsProxyPorts = func(isDocker bool) bool {
 	return !isDocker && runtime.GOOS != "linux"
 }
 
+// readYAMLAgentPorts reads proxyPort and dnsPort from keploy.yml at
+// --config-path (default ".") when a hand-run `keploy agent` omitted
+// --proxy-port or --dns-port, so PreBindPorts binds the yaml-configured ports
+// rather than overwriting them with flag defaults before Validate runs.
+func readYAMLAgentPorts(cmd *cobra.Command) (proxyPort, dnsPort uint32) {
+	cfgPath := "."
+	if f := cmd.Flags().Lookup("config-path"); f != nil && f.Value.String() != "" {
+		cfgPath = f.Value.String()
+	}
+	b, err := os.ReadFile(filepath.Join(cfgPath, "keploy.yml"))
+	if err != nil {
+		return 0, 0
+	}
+	var y struct {
+		ProxyPort uint32 `yaml:"proxyPort"`
+		DNSPort   uint32 `yaml:"dnsPort"`
+	}
+	if err := yaml.Unmarshal(b, &y); err != nil {
+		return 0, 0
+	}
+	return y.ProxyPort, y.DNSPort
+}
+
 func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	// preBound holds the proxy TCP listener and DNS UDP+TCP sockets bound in
 	// PreRunE (before cmdConfigurator.Validate writes flags into the provider's
@@ -181,6 +206,8 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 		if !agentPreBindsProxyPorts(isDocker) || isDaemonSetAgent() || coreAgent.EbpfProxyPortOverride != 0 {
 			return nil
 		}
+		proxyChanged := cmd.Flags().Changed("proxy-port")
+		dnsChanged := cmd.Flags().Changed("dns-port")
 		desiredProxy, pErr := cmd.Flags().GetUint32("proxy-port")
 		if pErr != nil && conf != nil {
 			desiredProxy = conf.Agent.ProxyPort
@@ -195,6 +222,15 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 				desiredDNS = conf.DNSPort
 			}
 		}
+		if !proxyChanged || !dnsChanged {
+			yamlProxy, yamlDNS := readYAMLAgentPorts(cmd)
+			if !proxyChanged && yamlProxy != 0 {
+				desiredProxy = yamlProxy
+			}
+			if !dnsChanged && yamlDNS != 0 {
+				desiredDNS = yamlDNS
+			}
+		}
 		agentPort, aErr := cmd.Flags().GetUint32("port")
 		if aErr != nil && conf != nil {
 			agentPort = conf.Agent.AgentPort
@@ -204,10 +240,14 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			return err
 		}
 		if cmd.Flags().Lookup("proxy-port") != nil {
-			_ = cmd.Flags().Set("proxy-port", strconv.FormatUint(uint64(pb.ProxyPort), 10))
+			if cur, err := cmd.Flags().GetUint32("proxy-port"); err != nil || cur != pb.ProxyPort {
+				_ = cmd.Flags().Set("proxy-port", strconv.FormatUint(uint64(pb.ProxyPort), 10))
+			}
 		}
 		if cmd.Flags().Lookup("dns-port") != nil {
-			_ = cmd.Flags().Set("dns-port", strconv.FormatUint(uint64(pb.DNSPort), 10))
+			if cur, err := cmd.Flags().GetUint32("dns-port"); err != nil || cur != pb.DNSPort {
+				_ = cmd.Flags().Set("dns-port", strconv.FormatUint(uint64(pb.DNSPort), 10))
+			}
 		}
 		if conf != nil {
 			conf.ProxyPort = pb.ProxyPort

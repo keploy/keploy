@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -346,4 +348,157 @@ func TestPreBindPortsHandedToStartProxyServesWithoutRebind(t *testing.T) {
 			t.Fatalf("%s DNS answer on port %d: rcode=%d answers=%d", network, pb.DNSPort, resp.Rcode, len(resp.Answer))
 		}
 	}
+}
+
+// TestPreBindPortsMovedPortsStayInEphemeralRange verifies that when PreBindPorts
+// moves off a taken port, it draws from the OS ephemeral range via ":0" rather
+// than scanning 1024-65535 and landing on well-known application/database ports
+// (3000, 5432, 8080, etc.).
+func TestPreBindPortsMovedPortsStayInEphemeralRange(t *testing.T) {
+	takenProxy, _ := holdTCPPort(t)
+	takenDNS, _ := holdUDPPort(t)
+
+	// Linux default ephemeral floor is 32768; macOS and Windows use 49152.
+	minEphemeral := uint32(32768)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		minEphemeral = preBindDynamicLo
+	}
+
+	const draws = 16
+	held := make([]*PreBoundSockets, 0, draws)
+	t.Cleanup(func() {
+		for _, pb := range held {
+			pb.CloseUnused()
+		}
+	})
+	for i := 0; i < draws; i++ {
+		pb, err := PreBindPorts(context.Background(), zap.NewNop(), takenProxy, takenDNS, 0, false)
+		if err != nil {
+			t.Fatalf("draw %d: PreBindPorts: %v", i, err)
+		}
+		held = append(held, pb)
+		if pb.ProxyPort < minEphemeral {
+			t.Fatalf("draw %d: moved proxy port %d is below ephemeral floor %d", i, pb.ProxyPort, minEphemeral)
+		}
+		if pb.DNSPort < minEphemeral {
+			t.Fatalf("draw %d: moved DNS port %d is below ephemeral floor %d", i, pb.DNSPort, minEphemeral)
+		}
+	}
+}
+
+type stubTCPListener struct {
+	port   uint32
+	closed bool
+}
+
+func (l *stubTCPListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *stubTCPListener) Close() error              { l.closed = true; return nil }
+func (l *stubTCPListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(l.port)}
+}
+
+type stubUDPConn struct {
+	net.PacketConn
+	port   uint32
+	closed bool
+}
+
+func (c *stubUDPConn) Close() error { c.closed = true; return nil }
+func (c *stubUDPConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(c.port)}
+}
+
+// TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst verifies that
+// preBindFreeDNSWith holds skipped ":0" sockets until the loop finishes (so
+// the OS advances past conflicts), closes every discarded socket, and switches
+// to TCP ":0" first when UDP ":0" hits a contiguous TCP-busy/excluded run.
+func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) {
+	t.Run("UDP first retries past held and TCP-busy ports without leaking", func(t *testing.T) {
+		udpSeq := []uint32{50001, 50002, 50003}
+		udpIdx := 0
+		var openedUDP []*stubUDPConn
+		udpListen := func(_, addr string) (net.PacketConn, error) {
+			if addr != ":0" {
+				t.Fatalf("unexpected explicit UDP bind %q in UDP-first path", addr)
+			}
+			p := udpSeq[udpIdx]
+			udpIdx++
+			c := &stubUDPConn{port: p}
+			openedUDP = append(openedUDP, c)
+			return c, nil
+		}
+		tcpListen := func(_ context.Context, _, addr string) (net.Listener, error) {
+			if addr == ":50002" {
+				return nil, syscall.EADDRINUSE
+			}
+			if addr == ":50003" {
+				return &stubTCPListener{port: 50003}, nil
+			}
+			t.Fatalf("unexpected TCP bind %q", addr)
+			return nil, nil
+		}
+
+		pc, ln, port, err := preBindFreeDNSWith(context.Background(), udpListen, tcpListen, 50001)
+		if err != nil {
+			t.Fatalf("preBindFreeDNSWith: %v", err)
+		}
+		if port != 50003 || pc == nil || ln == nil {
+			t.Fatalf("got port=%d pc=%v ln=%v; want 50003 with live sockets", port, pc, ln)
+		}
+		// Discarded UDP sockets (50001 held, 50002 TCP-busy) must be closed;
+		// the winning socket (50003) must remain open.
+		if !openedUDP[0].closed || !openedUDP[1].closed || openedUDP[2].closed {
+			t.Fatalf("UDP socket close states = [%v %v %v]; want [true true false]",
+				openedUDP[0].closed, openedUDP[1].closed, openedUDP[2].closed)
+		}
+	})
+
+	t.Run("falls back to TCP first when UDP cursor is stuck in TCP-busy block", func(t *testing.T) {
+		var nextUDP uint32 = 51000
+		var openedUDP []*stubUDPConn
+		udpListen := func(_, addr string) (net.PacketConn, error) {
+			if addr == ":0" {
+				p := nextUDP
+				nextUDP++
+				c := &stubUDPConn{port: p}
+				openedUDP = append(openedUDP, c)
+				return c, nil
+			}
+			if addr == ":52002" {
+				return &stubUDPConn{port: 52002}, nil
+			}
+			return nil, syscall.EADDRINUSE
+		}
+		tcpSeq := []uint32{52001, 52002}
+		tcpIdx := 0
+		var openedTCP []*stubTCPListener
+		tcpListen := func(_ context.Context, _, addr string) (net.Listener, error) {
+			if addr == ":0" {
+				p := tcpSeq[tcpIdx]
+				tcpIdx++
+				l := &stubTCPListener{port: p}
+				openedTCP = append(openedTCP, l)
+				return l, nil
+			}
+			// Every UDP-first candidate is busy on TCP.
+			return nil, syscall.EADDRINUSE
+		}
+
+		pc, ln, port, err := preBindFreeDNSWith(context.Background(), udpListen, tcpListen)
+		if err != nil {
+			t.Fatalf("preBindFreeDNSWith: %v", err)
+		}
+		if port != 52002 || pc == nil || ln == nil {
+			t.Fatalf("got port=%d pc=%v ln=%v; want 52002", port, pc, ln)
+		}
+		for i, c := range openedUDP {
+			if !c.closed {
+				t.Fatalf("discarded UDP-first socket %d (port %d) leaked open", i, c.port)
+			}
+		}
+		if !openedTCP[0].closed || openedTCP[1].closed {
+			t.Fatalf("TCP-first socket close states = [%v %v]; want [true false]",
+				openedTCP[0].closed, openedTCP[1].closed)
+		}
+	})
 }

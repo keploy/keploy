@@ -2558,13 +2558,14 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 
 	// It will listen on all the interfaces: on the pre-bound listener when
 	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), or else on p.Port — moving to a free port where taken and
-	// SetPortMover is installed.
+	// Windows), marked for the hooks' count as listen marks its own
+	// (adoptListener), or else on p.Port — moving to a free port where taken
+	// and SetPortMover is installed.
 	var listener net.Listener
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
 			p.Port = pb.ProxyPort
-			listener = ln
+			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {

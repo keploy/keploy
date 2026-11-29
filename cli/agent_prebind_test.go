@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -37,6 +39,7 @@ type separateProviderConfigurator struct {
 
 func (c *separateProviderConfigurator) AddFlags(cmd *cobra.Command) error {
 	cmd.Flags().Bool("is-docker", false, "")
+	cmd.Flags().String("config-path", ".", "")
 	cmd.Flags().Uint32("port", 0, "")
 	cmd.Flags().Uint32("proxy-port", 16789, "")
 	cmd.Flags().Uint32("dns-port", 26789, "")
@@ -286,6 +289,45 @@ func TestAgentPreBindsProxyPortsBeforeGetService(t *testing.T) {
 			t.Fatalf("DNS UDP port %d leaked after Validate failure: %v", boundDNS, err)
 		} else {
 			_ = pc.Close()
+		}
+	})
+
+	t.Run("hand-run agent honors keploy.yml proxyPort and dnsPort when flags omitted", func(t *testing.T) {
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		// Draw two free ports to place in keploy.yml.
+		seed, err := proxy.PreBindPorts(context.Background(), zap.NewNop(), 0, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		yamlProxy, yamlDNS := seed.ProxyPort, seed.DNSPort
+		seed.CloseUnused()
+
+		dir := t.TempDir()
+		yamlBody := fmt.Sprintf("proxyPort: %d\ndnsPort: %d\n", yamlProxy, yamlDNS)
+		if err := os.WriteFile(filepath.Join(dir, "keploy.yml"), []byte(yamlBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		providerCfg := config.New()
+		cfgurator := &separateProviderConfigurator{cfg: providerCfg}
+		var gotProxy, gotDNS uint32
+		factory := preBindInspectFactory{
+			onGetService: func(ctx context.Context) (interface{}, error) {
+				gotProxy, gotDNS = providerCfg.ProxyPort, providerCfg.DNSPort
+				return nil, errors.New("stop after inspection")
+			},
+		}
+
+		cmd := Agent(context.Background(), zap.NewNop(), config.New(), factory, cfgurator)
+		cmd.SetArgs([]string{"--config-path", dir})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if gotProxy != yamlProxy || gotDNS != yamlDNS {
+			t.Fatalf("hand-run agent with keploy.yml got (%d, %d); want yaml (%d, %d) (not flag defaults 16789/26789)",
+				gotProxy, gotDNS, yamlProxy, yamlDNS)
 		}
 	})
 
