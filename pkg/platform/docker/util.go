@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -125,8 +126,14 @@ func aliasWord(what, s string) (string, error) {
 }
 
 func GenerateDockerEnvs(config DockerConfigStruct) string {
-	var envs []string
-	for key, value := range config.Envs {
+	keys := make([]string, 0, len(config.Envs))
+	for key := range config.Envs {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	envs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := config.Envs[key]
 		if runtime.GOOS == "windows" {
 			envs = append(envs, fmt.Sprintf("-e %s=%s", key, value))
 		} else {
