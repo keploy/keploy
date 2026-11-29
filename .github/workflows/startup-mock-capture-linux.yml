@@ -24,9 +24,10 @@ name: Startup Mock Capture Regression (Linux)
 #
 # Also here: worker-mock rules (python/worker-mock-rules). Two worker
 # processes each make a read on their first request (a JWKS fetch; a MySQL
-# schema read), which a rule in keploy.yml names; the recording must mark the
-# reads in the set's worker scope, and every replay must serve them to
-# whichever test reaches a cold worker.
+# schema read; and on non-fork PRs / main where the private Mongo parser is
+# built in, a MongoDB worker_config read), which a rule in keploy.yml names;
+# the recording must mark the reads in the set's worker scope, and every replay
+# must serve them to whichever test reaches a cold worker.
 on:
   workflow_call:
     inputs:
@@ -89,6 +90,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}
+          WITH_MONGO: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/worker-mock-rules/python-linux.sh"
 
@@ -108,7 +110,9 @@ jobs:
             .github/workflows/test_workflow_scripts/python/worker-mock-rules/*_logs*.txt
             .github/workflows/test_workflow_scripts/python/worker-mock-rules/jwks/keploy/
             .github/workflows/test_workflow_scripts/python/worker-mock-rules/mysql/keploy/
+            .github/workflows/test_workflow_scripts/python/worker-mock-rules/mongo/keploy/
             .github/workflows/test_workflow_scripts/python/worker-mock-rules/jwks-control/keploy/
             .github/workflows/test_workflow_scripts/python/worker-mock-rules/mysql-control/keploy/
+            .github/workflows/test_workflow_scripts/python/worker-mock-rules/mongo-control/keploy/
           if-no-files-found: warn
           retention-days: 7
