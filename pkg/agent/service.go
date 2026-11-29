@@ -933,6 +933,23 @@ type BackgroundRecordingsSeeder interface {
 	SeedBackgroundRecordings(recs []models.BackgroundRecording)
 }
 
+// BackgroundMongoRulesSeeder is the optional extension implemented by proxies
+// whose mock manager can be handed the staged set's declared kind: background
+// Mongo rules (models.MockFilterParams.BackgroundMongoRules), read-only, for
+// miss classification of rare periodic sweepers that never fired during record.
+type BackgroundMongoRulesSeeder interface {
+	SeedBackgroundMongoRules(rules []models.BackgroundMongoRule)
+}
+
+// BackgroundHTTPRulesSeeder is the optional extension implemented by proxies
+// whose mock manager can be handed the staged set's declared kind: background
+// HTTP rules (models.MockFilterParams.BackgroundHTTPRules), read-only, for
+// miss classification of rare periodic HTTP background calls that never fired
+// during record.
+type BackgroundHTTPRulesSeeder interface {
+	SeedBackgroundHTTPRules(rules []models.BackgroundHTTPRule)
+}
+
 // StatefulCursorResetter is the optional extension implemented by proxies whose
 // mock manager keeps per-request cursors for stateful dependency replay (serving
 // successive recorded responses in record order). The agent calls it once per
@@ -1334,6 +1351,24 @@ type PoolSeriesSetter interface {
 // again (models.ScopeTableReq.Once).
 type PoolOnceSetter interface {
 	SetPoolOnce(once []string) error
+}
+
+// PoolEverySetter is implemented by a proxy that serves a once series of
+// worker-scope recordings again after an interval: SetPoolEvery
+// installs, of keploy mock replay's scope table under the proven switch,
+// by once series, the interval after which its recordings answer again,
+// each once in a round of the series (models.ScopeTableReq.Every).
+type PoolEverySetter interface {
+	SetPoolEvery(every map[string]time.Duration) error
+}
+
+// PoolGatesSetter is implemented by a proxy that serves a part of a
+// trailing series only between the serving of the recording that opens
+// it and of the one that closes it: SetPoolGates installs, of keploy mock
+// replay's scope table under the proven switch, by series, those
+// recordings (models.ScopeTableReq.Gates).
+type PoolGatesSetter interface {
+	SetPoolGates(gates map[string]models.SeriesGate) error
 }
 
 // PoolSourcesSetter is implemented by a proxy whose learn step decides a

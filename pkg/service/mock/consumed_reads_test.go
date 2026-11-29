@@ -100,7 +100,7 @@ func TestALearnedRecordingTwoReadsCarryIsLearnedOnce(t *testing.T) {
 			core, logs := observer.New(zap.WarnLevel)
 			queue := [][]models.MockState{{first}, {last}}
 			m := &mockService{config: cfg, mockDB: store, logger: zap.New(core), instrumentation: readsInstr{clientTestsInstr{reads: reads}, &queue}}
-			m.readOwedSeries(context.Background(), nil)
+			m.readOwedSeries(context.Background(), nil, nil)
 			counts := m.reportOutcome(context.Background(), 1, replayDetail{set: "s"}, func() bool { return false })
 			require.Equal(t, 1, counts.consumed)
 			if reads {
@@ -188,7 +188,7 @@ func TestTheComposeAccountJoinsTheReadsBeforeIt(t *testing.T) {
 	instr.leftOutcome = models.MockOutcome{Consumed: []models.MockState{{Name: "mock-0", Timestamp: 20}, {Name: "mock-1", Timestamp: 21}}}
 	cfg := instrConfig(instr, utils.DockerCompose, "docker compose up")
 	m := &mockService{logger: zap.NewNop(), instrumentation: instr, config: cfg}
-	m.readOwedSeries(context.Background(), nil)
+	m.readOwedSeries(context.Background(), nil, nil)
 	counts := m.reportOutcome(context.Background(), 3, replayDetail{set: "s"}, func() bool { return false })
 	require.Equal(t, 3, counts.consumed)
 }

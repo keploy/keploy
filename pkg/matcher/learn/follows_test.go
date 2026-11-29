@@ -132,7 +132,7 @@ func TestACopyFollowsItsSourceForEveryKindOfPlace(t *testing.T) {
 		noRec   = "the recording did not give the application that word there before the call"
 		noF     = "record's full round did not give the application that word there before the call"
 		both    = "the recorded value and the value record's full round saw both hold that word"
-		untimed = "keploy cannot read when the recording gave the application mock-1 (its mock holds no recorded time)"
+		untimed = "keploy cannot read when the recording gave the application mock-1: its mock holds no recorded time"
 	)
 	mock1 := func(at time.Time) Raw {
 		return RawOf(&models.Mock{Name: "mock-1", Kind: models.PostgresV3, Spec: models.MockSpec{
@@ -256,9 +256,12 @@ func jobsServed(id, n string, live Raw) []Raw {
 // the value took a word of what F gave there (a copy), or the place
 // gained nothing, or F's view of it is missing, lacks the field, or holds
 // the value F saw, it stays where the value came from (a variable), or the
-// word is refused: fail closed. ClassifyGiven, the rule's absence, never
-// learns it. Where the call's answer echoes the value, each value learned
-// as noise here is learned as that echo instead, naming the same place.
+// word is refused: fail closed. ClassifyGiven, the rule's absence, learns
+// it only where its search found the value by a short part at a payload the
+// rule sets aside (follows.short: the four characters "48d1"), as the rule
+// does; a leaf's, never. Where the call's answer echoes the value, each value
+// learned as noise here is learned as that echo instead, naming the same
+// place.
 func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNoneOfIt(t *testing.T) {
 	const (
 		moved   = "where record's full round gave the application another value, which the value took none of the words of: a copy moves with its source"
@@ -338,8 +341,8 @@ func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNon
 		}
 		path := "bind.$8"
 		given := ClassifyGiven(clockedDrifts(), []string{path}, Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: tc.live}}}, Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: tc.recorded}}}, eRecAt, tc.earlier, tc.raw, nil, nil, nil)
-		if given[0].Kind == KindNoise {
-			t.Errorf("FALSE GREEN? ClassifyGiven, %s: noise (%q), want it never learned (the rule is ClassifyFollowing's)", tc.name, given[0].Why)
+		if short := tc.earlier == nil; (given[0].Kind == KindNoise) != short || short && !strings.Contains(given[0].Why, tc.why) {
+			t.Errorf("FALSE GREEN? ClassifyGiven, %s: %s (%q), want noise naming %q only for a short part of a payload (the rule is ClassifyFollowing's)", tc.name, given[0].Kind, given[0].Why, tc.why)
 		}
 		// The same value echoed by the call's answer: the echo stands
 		// beside the place set aside, and names it as the noise does
@@ -556,7 +559,7 @@ func TestTwoRequestsInFlightTogetherAreInAnOrderTheRecordingShowsOnlyOnOneConnec
 	a := eSpan("mock-a", 300*time.Millisecond, 100*time.Millisecond, "7")
 	b := eSpan("mock-b", 250*time.Millisecond, 200*time.Millisecond, "82")
 	const tail = ", so keploy cannot tell a copy from a varying value"
-	const inFlight = "the recording's requests for mock-a and mock-b were in flight together (mock-b's was recorded before mock-a was answered), so keploy cannot tell which answer it gave the application first" + tail
+	const inFlight = "the recording's requests for mock-a and mock-b were in flight together, mock-b's recorded before mock-a was answered, so keploy cannot tell which answer it gave the application first" + tail
 	for _, tc := range []struct {
 		name string
 		raw  []Raw
@@ -569,9 +572,9 @@ func TestTwoRequestsInFlightTogetherAreInAnOrderTheRecordingShowsOnlyOnOneConnec
 			"the recording carried mock-a and mock-b on one connection at positions that disagree with when their requests were recorded, so keploy cannot tell the order it gave them in" + tail},
 		{"on two connections at positions", []Raw{a.SentOn("0", 1).ServedAs(1).ServedAsRecorded(), b.SentOn("1", 2).ServedAs(2).ServedAsRecorded()}, inFlight},
 		{"a's mock holds no answer time", []Raw{ePgAnswered("mock-a", 300*time.Millisecond, time.Time{}, "SELECT next_slot FROM mock-a", []models.PostgresV3Cells{{{Value: "7"}}}, "SELECT 1").ServedAs(1).ServedAsRecorded(), eAnswer("mock-b", 200*time.Millisecond, "9").ServedAs(2).ServedAsRecorded()},
-			"keploy cannot read when the recording answered mock-a (its mock holds no answer time it can read), so the recording cannot show the value does not follow that word"},
+			"keploy cannot read when the recording answered mock-a: its mock holds no answer time it can read, so the recording cannot show the value does not follow that word"},
 		{"b's mock holds no answer time", []Raw{a.ServedAs(1).ServedAsRecorded(), ePgAnswered("mock-b", 200*time.Millisecond, time.Time{}, "SELECT next_slot FROM mock-b", []models.PostgresV3Cells{{{Value: "7"}}}, "SELECT 1").ServedAs(2).ServedAsRecorded()},
-			"keploy cannot read when the recording answered mock-b (its mock holds no answer time it can read), so the recording cannot show the value does not follow that word"},
+			"keploy cannot read when the recording answered mock-b: its mock holds no answer time it can read, so the recording cannot show the value does not follow that word"},
 		{"a in flight when the application made the call", []Raw{eSpan("mock-a", 300*time.Millisecond, -50*time.Millisecond, "7").ServedAs(1).ServedAsRecorded()},
 			"the recording did not give the application that word there before the call, so it cannot show the value does not follow it"},
 		{"a's answer recorded before its request", []Raw{eSpan("mock-a", 300*time.Millisecond, 400*time.Millisecond, "7").ServedAs(1).ServedAsRecorded(), eAnswer("mock-b", 200*time.Millisecond, "9").ServedAs(2).ServedAsRecorded()},
@@ -1277,5 +1280,638 @@ func TestAWholeCopyInALaterPayloadOutranksAStartUpsPart(t *testing.T) {
 				t.Errorf("FALSE GREEN? %s, %s: %s from %q (%s); want refused, naming mock-hs-81's application_name", c.what, rule, got.Kind, got.From.Mock, got.Why)
 			}
 		}
+	}
+}
+
+// A call read without the rule a copy follows its source (ClassifyGiven,
+// HTTP's reading) reads a short part of the value under the rule where the
+// search found the value by that part at a place the rule sets aside
+// (follows.short). Stripe.js posts a telemetry event whose
+// connection_downlink is the browser's network estimate: "10" at record,
+// "1.45" in record's full round. An earlier call of the test, which F sent
+// and gave the application as recorded, carries the browser's User-Agent,
+// whose "Windows NT 10.0" holds the word "10" by chance. Read once, that
+// part named mock-1658 the place of the value, set aside as one F gave
+// unchanged while the value moved, and the call was refused: keploy could
+// not name the value's source. Read under the rule for its short parts,
+// the part is no source, and the changed word is learned as varying,
+// naming where it stood.
+//
+// The controls keep every source the rule cannot set aside: a part of 16
+// bytes or more (minChancePart) set aside so, and the value whole there, stay
+// refused as before (no payload holds such a part by chance, and a whole
+// value is no part); a short id copied from an earlier answer, which F gave
+// the application changed and the value moved with, stays a variable of
+// that answer; and where the rule refuses too (F gave the two candidate
+// answers in another order than the recording did, so an application that
+// copies the last answer took a's word in one run and b's in the other),
+// the first reading's reason stands.
+func TestAShortPartAnEarlierPayloadHoldsByChanceIsNoSource(t *testing.T) {
+	const (
+		path    = "body.events"
+		ua      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.7922.34 Safari/537.36"
+		unnamed = "keploy cannot name where the value the call carries now came from"
+		varying = "and keploy learns it as varying"
+	)
+	events := func(downlink string) string {
+		return `[{"event_name":"elements.controller.load","connection_rtt":"50","connection_downlink":"` + downlink + `","deploy_status":"ok"}]`
+	}
+	headed := func(name, header, value string) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://js.stripe.com/v3/", Header: map[string]string{header: value}},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `ok`},
+			ReqTimestampMock: eRecAt.Add(-2 * time.Second), ResTimestampMock: eRecAt.Add(-2*time.Second + time.Millisecond),
+		}}, false)
+	}
+	none := func() ([]GivenPlaces, error) { return nil, nil }
+	classifyAt := func(recorded, live string, earlier []Earlier, given GivenEarlier, raw ...Raw) Learned {
+		t.Helper()
+		rec := Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: recorded}}}
+		got := ClassifyGiven(clockedDrifts(), []string{path}, Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: live}}}, rec, eRecAt, earlier, raw, nil, nil, given)
+		if len(got) != 1 {
+			t.Fatalf("%q recorded, %q in F: %+v", recorded, live, got)
+		}
+		return got[0]
+	}
+	classify := func(recorded, live string, raw ...Raw) Learned {
+		t.Helper()
+		return classifyAt(recorded, live, nil, none, raw...)
+	}
+	uaRaw := headed("mock-1658", "User-Agent", ua).ServedAs(1).ServedAsRecorded()
+
+	got := classify(events("10"), events("1.45"), uaRaw)
+	if got.Kind != KindNoise || !strings.Contains(got.Why, "stands in mock-1658 at spec.req.header.User-Agent") || !strings.Contains(got.Why, varying) || got.Refuted == "" {
+		t.Errorf("the downlink's 10 beside a User-Agent's 10: %s from %q (%q); want noise naming mock-1658's User-Agent", got.Kind, got.From.Mock, got.Why)
+	}
+	// Record's full round reads the same (ClassifyFollowing).
+	rec := Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: events("10")}}}
+	live := Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: events("1.45")}}}
+	if f := ClassifyFollowing(clockedDrifts(), []string{path}, live, rec, eRecAt, nil, []Raw{uaRaw}, nil, nil, nil); len(f) != 1 || f[0].Kind != KindNoise || f[0].Why != got.Why {
+		t.Errorf("ClassifyFollowing: %+v; want the same noise", f)
+	}
+
+	// A part of 16 bytes or more, set aside: still refused, the place named.
+	const build = "k9Xq2Lm7Pw4Rt8Vz"
+	got = classify(events(build), events("Zz1Yy2Xx3Ww4Vv5U"), headed("mock-7", "X-Build", build).ServedAs(1).ServedAsRecorded())
+	if got.Kind != KindVariable || got.From.Mock != "mock-7" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("a 16-byte part set aside: %s from %q set aside %v (%q); want a variable of mock-7 set aside, refused", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// One byte under: a short part, read under the rule.
+	got = classify(events(build[:15]), events("Zz1Yy2Xx3Ww4Vv5"), headed("mock-7", "X-Build", build[:15]).ServedAs(1).ServedAsRecorded())
+	if got.Kind != KindNoise || !strings.Contains(got.Why, "stands in mock-7 at spec.req.header.X-Build") {
+		t.Errorf("a 15-byte part set aside: %s from %q (%q); want noise naming mock-7", got.Kind, got.From.Mock, got.Why)
+	}
+
+	// The value whole in the earlier payload: no part, still refused.
+	got = classify("10", "53", uaRaw)
+	if got.Kind != KindVariable || got.From.Mock != "mock-1658" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("a whole value of 10 beside a User-Agent's 10: %s from %q set aside %v (%q); want a variable of mock-1658 set aside, refused", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// Nor the value whole as decoded: its recorded text escapes it
+	// ("caf%C3%A9" is "café"), and the earlier payload holds it whole.
+	got = classify("caf%C3%A9", "th%C3%A9", headed("mock-9", "X-Note", "un café noir").ServedAs(1).ServedAsRecorded())
+	if got.Kind != KindVariable || got.From.Mock != "mock-9" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("FALSE GREEN? a whole decoded café beside a header's café: %s from %q set aside %v (%q); want a variable of mock-9 set aside, refused", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// Nor the value whole as written, escape and all ("x%2F42"), in the
+	// earlier payload.
+	got = classify("x%2F42", "y%2F57", headed("mock-9", "X-Ref", "see x%2F42 now").ServedAs(1).ServedAsRecorded())
+	if got.Kind != KindVariable || got.From.Mock != "mock-9" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("FALSE GREEN? a whole x%%2F42 beside a header's x%%2F42: %s from %q set aside %v (%q); want a variable of mock-9 set aside, refused", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// Nor where F saw the value whole there.
+	got = classify(events("10"), events("1.45"), headed("mock-1658", "User-Agent", ua).ServedAs(1).ServedLive(headed("mock-1658", "User-Agent", "Mozilla/5.0 (Windows NT 1.45)")))
+	if got.Kind == KindNoise {
+		t.Errorf("FALSE GREEN? F gave the value's 1.45 at mock-1658: %s (%q); want refused", got.Kind, got.Why)
+	}
+
+	// A short id copied from an earlier answer, which F gave changed and
+	// the value moved with: a variable of that answer, as before.
+	order := func(id string) Raw { return eAnswer("mock-o", 300*time.Millisecond, id) }
+	got = classify("order 42", "order 57", order("42").ServedAs(1).ServedLive(order("57")))
+	if got.Kind != KindVariable || got.From.Mock != "mock-o" || got.From.SetAside {
+		t.Errorf("a short id copied from an answer F gave changed: %s from %q set aside %v (%q); want a variable of mock-o", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+
+	// The rule refuses too: F gave b, then a; the recording a, then b.
+	a := eAnswer("mock-a", 300*time.Millisecond, "7").ServedAs(2).ServedAsRecorded()
+	b := eAnswer("mock-b", 200*time.Millisecond, "82").ServedAs(1).ServedAsRecorded()
+	got = classify("slot 82", "slot 7", a, b)
+	if got.Kind != KindVariable || got.From.Mock != "mock-b" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("FALSE GREEN? the answers in another order in F: %s from %q set aside %v (%q); want the first reading's refusal, set aside at mock-b", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// In the recording's order, the rule learns it as varying.
+	got = classify("slot 82", "slot 7", a.ServedAs(1), b.ServedAs(2))
+	if got.Kind != KindNoise {
+		t.Errorf("the answers in the recording's order: %s (%q); want noise", got.Kind, got.Why)
+	}
+	// The value F saw is a's answer whole: a whole value is a source, never
+	// a part held by chance, so the rule refuses it, and the first
+	// reading's reason stands.
+	got = classify("pos 82", "7", a.ServedAs(1), b.ServedAs(2))
+	if got.Kind != KindVariable || got.From.Mock != "mock-b" || !got.From.SetAside {
+		t.Errorf("FALSE GREEN? F saw a's answer whole: %s from %q set aside %v (%q); want the first reading's refusal, set aside at mock-b", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+	// A short part set aside, then a part of 16 bytes or more set aside at
+	// a later payload: read again, the short part is no source, and the
+	// long part's place is named, set aside, refused.
+	got = classify("pos 82 "+build, "pos 7 Zz1Yy2Xx3Ww4Vv5U", a.ServedAs(1), b.ServedAs(2), headed("mock-7", "X-Build", build).ServedAs(3).ServedAsRecorded())
+	if got.Kind != KindVariable || got.From.Mock != "mock-7" || !got.From.SetAside || !strings.Contains(got.Why, unnamed) {
+		t.Errorf("a long part after a short one: %s from %q set aside %v (%q); want a variable of mock-7 set aside, refused", got.Kind, got.From.Mock, got.From.SetAside, got.Why)
+	}
+
+	// The re-read reads a short part alone at every kind of place the word
+	// rule reads; a long part or the whole value stays refused at each. Here
+	// the first reading sets the short 82 aside at mock-b, so the value is
+	// read again, and the other part stands, served before mock-b, at: a
+	// leaf of an exchange the test's own earlier call got, served as
+	// recorded (excusedSeen); a payload F served changed, in F's view of it
+	// alone (excusedLive); a recording F gave the application earlier in the
+	// set, or another test's (excusedGiven). The first reading's refusal
+	// stands at each.
+	const build2 = "Zz1Yy2Xx3Ww4Vv5U"
+	ownLeaf := func(held string) Earlier {
+		at := eRecAt.Add(-300 * time.Millisecond)
+		payload := RawOf(&models.Mock{Name: "mock-8", Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond)}}, true)
+		return Earlier{Mock: "mock-8", At: at, Own: true, Payload: payload.ServedAs(1), Seen: []Seen{
+			{Side: Response, Leaf: Leaf{Path: "body.slot", Type: String, Value: held}, Live: held},
+		}}
+	}
+	b2 := b.ServedAs(2)
+	other := eAnswer("mock-g", 250*time.Millisecond, build).ServedAs(1).ServedAsRecorded()
+	for _, row := range []struct {
+		name, recorded, live string
+		earlier              []Earlier
+		given                GivenEarlier
+		raw                  []Raw
+	}{
+		{"a long part at a leaf of the test's own earlier exchange", "pos 82 " + build, "pos 7 " + build2, []Earlier{ownLeaf(build)}, none, []Raw{b2}},
+		{"the value whole at a leaf of the test's own earlier exchange", "pos 82", "7", []Earlier{ownLeaf("7")}, none, []Raw{b2}},
+		{"a long part F gave in its view of a payload served changed", "pos 82 " + build, "pos 7 " + build2, nil, none, []Raw{
+			eAnswer("mock-c", 250*time.Millisecond, "Q0Q0Q0Q0Q0Q0Q0Q0").ServedAs(1).ServedLive(eAnswer("mock-c", 250*time.Millisecond, build2)), b2}},
+		{"the value whole in F's view of a payload served changed", "pos 82", "7", nil, none, []Raw{
+			eAnswer("mock-c", 250*time.Millisecond, "11").ServedAs(1).ServedLive(eAnswer("mock-c", 250*time.Millisecond, "7")), b2}},
+		{"a long part in a recording F gave earlier in the set", "pos 82 " + build, "pos 7 " + build2, nil, func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(other)}, nil }, []Raw{b2}},
+		{"a long part in another test's recording", "pos 82 " + build, "pos 7 " + build2, nil, none, []Raw{b2, other.OfAnotherTest()}},
+	} {
+		got = classifyAt(row.recorded, row.live, row.earlier, row.given, row.raw...)
+		if got.Kind != KindVariable || got.From.Mock != "mock-b" || !got.From.SetAside || got.From.Held != "82" || !strings.Contains(got.Why, unnamed) {
+			t.Errorf("FALSE GREEN? %s, beside a short part set aside: %s from %q set aside %v held %q (%q); want the first reading's refusal, set aside at mock-b", row.name, got.Kind, got.From.Mock, got.From.SetAside, got.From.Held, got.Why)
+		}
+	}
+
+	// A leaf that uses the run's variable is no place either reading takes
+	// (placeRank: noPlaceRank), even where it holds the recorded value whole
+	// and F saw the application send another value there: the re-read sets
+	// no leaf aside for a short part (follows.refuteSeen), so its reason
+	// never names the leaf as a place the value is no copy of. F sent the
+	// leaf's 82 too, so the word rule lets that word go there, and the value
+	// is learned as varying, naming only the short part set aside.
+	at9 := eRecAt.Add(-50 * time.Millisecond)
+	runLeaf := Earlier{Mock: "mock-9", At: at9, Own: true, Payload: RawOf(&models.Mock{Name: "mock-9", Spec: models.MockSpec{ReqTimestampMock: at9, ResTimestampMock: at9.Add(time.Millisecond)}}, true).ServedAs(3), Seen: []Seen{
+		{Side: Request, Leaf: Leaf{Path: "body.slot", Type: String, Value: "slot 82"}, Live: "slot 82 x", Name: models.RunVariablePrefix + "slot"},
+	}}
+	got = classifyAt("slot 82", "slot 7", []Earlier{runLeaf}, none, a.ServedAs(1), b.ServedAs(2))
+	if got.Kind != KindNoise || !strings.Contains(got.Why, "stands in mock-b") || strings.Contains(got.Why, "mock-9") {
+		t.Errorf("a leaf that uses the run's variable beside a short part set aside: %s from %q (%q); want noise naming mock-b and no mock-9", got.Kind, got.From.Mock, got.Why)
+	}
+}
+
+// A test step's id header (x-keploy-test-step-id) is a UUID the test makes
+// anew in each run. Its 16-bit groups stand in api-server's sets by chance
+// (a v4 UUID's third group, nine times in ten): the recorded one inside an
+// earlier test's UUID _id. Where no word of 32 bits or more of either run's
+// UUID stands anywhere either run gave the application, each run minted its
+// id, and a piece of it found elsewhere is no source, on every term of the
+// word rule: the recorded group, inside another UUID or alone, both runs'
+// groups each at its own place, in a request, an answer or another test's
+// recording. The controls: a whole-id copy from an earlier answer is still
+// followed; a long word of either run's UUID standing elsewhere (in an
+// exchange the recording or F gave, a payload recorded before the call, or
+// another test's answer) keeps the refusal, beside the group at its place
+// too; a group beside another 16-bit group of its UUID at one place is
+// chance as one alone is (a large answer of UUIDs holds a second group of a
+// fresh UUID by chance); a value with no long word is no
+// minted id, and its short part stays refused on this reading; and a call
+// read under the rule a copy follows its source (ClassifyFollowing) reads
+// as before. A part of 16 bytes or more is no piece on the took term. A long
+// word glued inside a longer word of a place stands there too (fail closed).
+// The minted default is a rule of keploy mock's tests (DriftCache.ClientTests,
+// mockDrifts): keploy test refuses each learned row, and its took term names
+// the place, as before.
+func TestAShortPieceOfAMintedIDIsNoSource(t *testing.T) {
+	const (
+		path  = "header.x-keploy-test-step-id"
+		rec   = "3f2a9c1e-4b7d-4e2a-9f3c-1a2b3c4d5e6f"
+		live  = "8e1d2c3b-a0f9-4c8b-b7a6-5f4e3d2c1b0a"
+		piece = "and the value is an id minted in each run (no word of 32 bits or more of it"
+	)
+	shape := func(v string) Shape {
+		return Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: v}}}
+	}
+	earlier := func(mock, id, seen string, side Side, served int) Earlier {
+		at := eRecAt.Add(-5 * time.Second)
+		m := RawOf(&models.Mock{Name: mock, Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond)}}, true)
+		return Earlier{Mock: mock, At: at, Run: true, Payload: m.ServedAs(served).ServedAsRecorded(), Seen: []Seen{{Side: side,
+			Leaf: Leaf{Path: "body.docs.msgs.{}._id", Type: String, Value: id}, Live: seen, Place: "body.docs.msgs.{}._id"}}}
+	}
+	same := func(mock, id string, side Side, served int) Earlier { return earlier(mock, id, id, side, served) }
+	var places []Raw
+	givenPlaces := func() ([]GivenPlaces, error) {
+		var gp []GivenPlaces
+		for _, x := range places {
+			gp = append(gp, PlacesOf(x))
+		}
+		return gp, nil
+	}
+	givenIn := func(dc *DriftCache, ee []Earlier, raw ...Raw) Learned {
+		t.Helper()
+		got := ClassifyGiven(dc, []string{path}, shape(live), shape(rec), eRecAt, ee, raw, nil, nil, givenPlaces)
+		if len(got) != 1 {
+			t.Fatalf("%+v", got)
+		}
+		return got[0]
+	}
+	given := func(ee []Earlier, raw ...Raw) Learned {
+		t.Helper()
+		return givenIn(mockDrifts(), ee, raw...)
+	}
+	answered := func(name, body string) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://example.invalid/jobs"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+			ReqTimestampMock: eRecAt.Add(-3 * time.Second), ResTimestampMock: eRecAt.Add(-3*time.Second + time.Millisecond),
+		}}, true).ServedAs(1).ServedAsRecorded().OfAnotherTest()
+	}
+	const other = "c0ffee11-4b7d-4a1b-8c2d-0123456789ab"
+	headedAt := func(name, value string, at time.Time) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://example.invalid/", Header: map[string]string{"X-Job": value}},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `ok`},
+			ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+		}}, false)
+	}
+	headed := func(name, value string) Raw { return headedAt(name, value, eRecAt.Add(-2*time.Second)) }
+	// A payload F gave the application changed: as recorded, it held
+	// recorded; as F gave it, seen.
+	viewed := func(name, recorded, seen string) Raw {
+		return headed(name, recorded).ServedAs(1).ServedLive(headed(name, seen))
+	}
+	for name, c := range map[string]struct {
+		ee          []Earlier
+		raw, places []Raw
+	}{
+		"the recorded group in a request":          {ee: []Earlier{same("mock-1215", other, Request, 1)}},
+		"the recorded group in an answer":          {ee: []Earlier{same("mock-1215", other, Response, 1)}},
+		"the recorded group alone":                 {ee: []Earlier{same("mock-1215", "4b7d", Request, 1)}},
+		"each run's group at its own place":        {ee: []Earlier{same("mock-1215", other, Request, 1), same("mock-1300", "deadbeef-a0f9-4c11-9d2d-ba9876543210", Request, 2)}},
+		"F's group in another test's answer":       {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"_id":"deadbeef-a0f9-4c11-9d2d-ba9876543210"}`)}},
+		"F's group where F gave a payload changed": {raw: []Raw{viewed("mock-1290", "job 0000", "deadbeef-a0f9-4c11-9d2d-ba9876543210")}},
+		"the whole id in a payload recorded after": {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{headedAt("mock-1400", rec, eRecAt.Add(2*time.Second))}},
+		"F's whole id in a payload recorded after": {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{headedAt("mock-1400", live, eRecAt.Add(2*time.Second))}},
+		// Beside another short group of its id: a second 16-bit group of a
+		// fresh UUID stands in a large answer by chance too.
+		"the recorded group beside another 16-bit group of its id":        {ee: []Earlier{same("mock-1215", "c0ffee11-4b7d-4e2a-8c2d-0123456789ab", Request, 1)}},
+		"F's group beside another 16-bit group, in another test's answer": {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"_id":"deadbeef-a0f9-4c8b-9d2d-ba9876543210"}`)}},
+	} {
+		places = c.places
+		if got := given(c.ee, c.raw...); got.Kind != KindNoise || !strings.Contains(got.Why, piece) || !strings.Contains(got.Why, "learns it as varying") {
+			t.Errorf("%s: %s from %q (%q); want noise naming the minted id", name, got.Kind, got.From.Mock, got.Why)
+		}
+		if got := givenIn(clockedDrifts(), c.ee, c.raw...); got.Kind != KindUnaccounted || strings.Contains(got.Why, piece) {
+			t.Errorf("%s, keploy test: %s from %q (%q); want it refused as before", name, got.Kind, got.From.Mock, got.Why)
+		}
+	}
+	places = nil
+	// A whole-id copy from an earlier answer, which F gave changed and the
+	// value moved with: followed.
+	if got := given([]Earlier{earlier("mock-1215", rec, live, Response, 1)}); got.Kind != KindVariable || got.From.Mock != "mock-1215" {
+		t.Errorf("a whole-id copy: %s from %q (%q); want a variable of mock-1215", got.Kind, got.From.Mock, got.Why)
+	}
+	// A long word of either run's UUID standing elsewhere: refused, as
+	// the first reading refused it.
+	for name, c := range map[string]struct {
+		ee          []Earlier
+		raw, places []Raw
+	}{
+		"F's 8-hex word where the recording gave it":    {ee: []Earlier{same("mock-1215", other, Request, 1), earlier("mock-1300", "job 8e1d2c3b", "job 11112222", Request, 2)}},
+		"the recorded 48-bit word where F gave it":      {ee: []Earlier{same("mock-1215", other, Request, 1), earlier("mock-1300", "job 11112222", "job 1a2b3c4d5e6f", Request, 2)}},
+		"F's 8-hex word in a payload recorded before":   {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{headed("mock-1290", "job 8e1d2c3b")}},
+		"F's 8-hex word where F gave a payload changed": {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{viewed("mock-1290", "job 11112222", "job 8e1d2c3b")}},
+		"F's 8-hex word in another test's answer":       {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"job":"8e1d2c3b"}`)}},
+		// A second long word of the id at the place where its group stands.
+		"the recorded group beside the id's 48-bit word":               {ee: []Earlier{same("mock-1215", "c0ffee11-4b7d-4a1b-8c2d-1a2b3c4d5e6f", Request, 1)}},
+		"the recorded group beside the id's 48-bit word, in a payload": {raw: []Raw{headed("mock-1290", "c0ffee11-4b7d-4a1b-8c2d-1a2b3c4d5e6f")}},
+		"F's group beside F's 8-hex word, in another test's answer":    {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"_id":"8e1d2c3b-a0f9-4c11-9d2d-ba9876543210"}`)}},
+		"the recorded group beside the id's 48-bit word glued":         {ee: []Earlier{same("mock-1215", "c0ffee11-4b7d-4a1b-8c2d-x1a2b3c4d5e6f", Request, 1)}},
+		// A payload F never served holding the group beside another 16-bit
+		// group: followed from there, as a part of the value, not a piece.
+		"the recorded group beside another 16-bit group, in a payload F never served": {raw: []Raw{headed("mock-1290", "c0ffee11-4b7d-4e2a-8c2d-0123456789ab")}},
+		// Glued: a long word inside a longer word of the place.
+		"F's 8-hex word glued, where the recording gave it":     {ee: []Earlier{same("mock-1215", other, Request, 1), earlier("mock-1300", "job q8e1d2c3bq", "job 11112222", Request, 2)}},
+		"F's 8-hex word glued, where F gave it":                 {ee: []Earlier{same("mock-1215", other, Request, 1), earlier("mock-1300", "job 11112222", "job q8e1d2c3bq", Request, 2)}},
+		"F's 8-hex word glued, in a payload recorded before":    {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{headed("mock-1290", "job q8e1d2c3bq")}},
+		"F's 8-hex word glued, where F gave a payload changed":  {ee: []Earlier{same("mock-1215", other, Request, 1)}, raw: []Raw{viewed("mock-1290", "job 11112222", "job q8e1d2c3bq")}},
+		"F's 8-hex word glued, in another test's answer":        {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"job":"q8e1d2c3bq"}`)}},
+		"the recorded 48-bit word glued, in another test's one": {ee: []Earlier{same("mock-1215", other, Request, 1)}, places: []Raw{answered("mock-1290", `{"job":"x1a2b3c4d5e6fx"}`)}},
+	} {
+		places = c.places
+		if got := given(c.ee, c.raw...); got.Kind == KindNoise || strings.Contains(got.Why, piece) {
+			t.Errorf("%s: %s from %q (%q); want it refused or followed, never varying", name, got.Kind, got.From.Mock, got.Why)
+		}
+	}
+	places = nil
+	// No long word: no minted id, and the short part stays refused here.
+	short := ClassifyGiven(mockDrifts(), []string{path}, shape("ab12-cd34"), shape("ef56-4b7d"), eRecAt, []Earlier{same("mock-1215", other, Request, 1)}, nil, nil, nil, nil)
+	if len(short) != 1 || short[0].Kind != KindUnaccounted {
+		t.Errorf("a value with no long word: %+v; want refused", short)
+	}
+	// Nor where the value holds a second id, a UUID minted in each run: a
+	// piece is a chance piece only where its own id holds a long word. The
+	// short id beside the UUID holds none, so its piece stays refused,
+	// though the UUID's long words stand nowhere. Where that id holds a
+	// long word, shown nowhere too, its piece is a chance piece.
+	const (
+		uuidRec  = "3f2a9c1e-5a6b-4e2a-9f3c-1a2b3c4d5e6f"
+		uuidLive = "8e1d2c3b-a0f9-4c8b-b7a6-5f4e3d2c1b0a"
+	)
+	for _, c := range []struct {
+		name, rec, live string
+		minted          bool
+	}{
+		{"a short id beside a minted UUID", "ef56-4b7d " + uuidRec, "ab12-cd34 " + uuidLive, false},
+		{"an id with a long word beside a minted UUID", "ef56a0b1-4b7d " + uuidRec, "ab12c0d3-cd34 " + uuidLive, true},
+	} {
+		got := ClassifyGiven(mockDrifts(), []string{path}, shape(c.live), shape(c.rec), eRecAt, []Earlier{same("mock-1215", other, Request, 1)}, nil, nil, nil, nil)
+		switch {
+		case len(got) != 1:
+			t.Errorf("%s: %+v", c.name, got)
+		case c.minted && (got[0].Kind != KindNoise || !strings.Contains(got[0].Why, piece)):
+			t.Errorf("%s: %s from %q (%q); want noise naming the minted id", c.name, got[0].Kind, got[0].From.Mock, got[0].Why)
+		case !c.minted && (got[0].Kind != KindUnaccounted || strings.Contains(got[0].Why, piece) || !strings.Contains(got[0].Why, "mock-1215")):
+			t.Errorf("%s: %s from %q (%q); want refused, naming mock-1215", c.name, got[0].Kind, got[0].From.Mock, got[0].Why)
+		}
+	}
+	// Under the rule a copy follows its source, as before: where each
+	// run's group stands at its own place, each value may be a copy of a
+	// word its run picked, and it is refused.
+	both := []Earlier{same("mock-1215", other, Request, 1), same("mock-1300", "deadbeef-a0f9-4c11-9d2d-ba9876543210", Request, 2)}
+	if got := ClassifyFollowing(clockedDrifts(), []string{path}, shape(live), shape(rec), eRecAt, both, nil, nil, nil, nil); len(got) != 1 || got[0].Kind != KindUnaccounted {
+		t.Errorf("ClassifyFollowing: %+v; want refused", got)
+	}
+	// The took term: where the recorded value's word is read, F's group
+	// standing inside another test's UUID is no word F's value took there;
+	// in keploy test's, it is, as before.
+	dc := mockDrifts()
+	v := dc.of(rec, live)
+	ee := []Earlier{same("mock-1300", "deadbeef-a0f9-4c11-9d2d-ba9876543210", Request, 2)}
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, short: true, served: ee}).tookElsewhere(v, "4b7d"); took != "" {
+		t.Errorf("short parts alone: took %q; want none", took)
+	}
+	kt := clockedDrifts()
+	if took := (&follows{dc: kt, rec: rec, live: live, at: eRecAt, short: true, served: ee}).tookElsewhere(kt.of(rec, live), "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("short parts alone, keploy test: took %q; want mock-1300", took)
+	}
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, served: ee}).tookElsewhere(v, "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("under the rule: took %q; want mock-1300", took)
+	}
+	// A group of four 4-byte letters is 16 bytes: no short part, so no
+	// piece, however few bits it carries.
+	const wide = "8e1d2c3b-𝐀𝐁𝐂𝐃-4c8b-b7a6-5f4e3d2c1b0a"
+	ee = []Earlier{same("mock-1300", "deadbeef-𝐀𝐁𝐂𝐃-4c11-9d2d-ba9876543210", Request, 2)}
+	if took := (&follows{dc: dc, rec: rec, live: wide, at: eRecAt, short: true, served: ee}).tookElsewhere(dc.of(rec, wide), "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("a 16-byte group: took %q; want mock-1300", took)
+	}
+}
+
+// mockDrifts is clockedDrifts of one of keploy mock's client tests
+// (DriftCache.ClientTests): the learn step of keploy mock record and
+// replay, where the founder's minted default reads a short piece of an id.
+func mockDrifts() *DriftCache {
+	dc := clockedDrifts()
+	dc.clientTests = true
+	return dc
+}
+
+// What a value learned past a chance piece of a minted id names. The step id
+// UUID whose recorded 16-bit group stands inside another UUID: in a payload
+// recorded before the call that F gave as recorded, the search for the
+// value's source went past it (follows.refute), and the noise names that
+// place, as any value set aside so, never the piece; where the value is
+// echoed in the call's own answer, the echo learned past the piece names it
+// and says it is learned as an echo, never as varying, at an earlier test's
+// exchange and at another test's answer alike. keploy test refuses the echo,
+// as before.
+func TestAValueLearnedPastAChancePieceNamesWhatItWentPast(t *testing.T) {
+	const (
+		path   = "header.x-keploy-test-step-id"
+		rec    = "3f2a9c1e-4b7d-4e2a-9f3c-1a2b3c4d5e6f"
+		live   = "8e1d2c3b-a0f9-4c8b-b7a6-5f4e3d2c1b0a"
+		other  = "c0ffee11-4b7d-4a1b-8c2d-0123456789ab"
+		piece  = "and the value is an id minted in each run (no word of 32 bits or more of it"
+		goneBy = "stands in mock-1290 at spec.req.header.X-Job, which record's full round sent and gave the application as recorded, while the value changed: a copy moves with its source"
+	)
+	shape := func(v string) Shape {
+		return Shape{Leaves: map[string]Leaf{path: {Path: path, Type: String, Value: v}}}
+	}
+	at := eRecAt.Add(-2 * time.Second)
+	headed := RawOf(&models.Mock{Name: "mock-1290", Kind: models.HTTP, Spec: models.MockSpec{
+		Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+		HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://example.invalid/", Header: map[string]string{"X-Job": other}},
+		HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `ok`},
+		ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+	}}, false).ServedAs(1).ServedAsRecorded()
+	exchange := func() Earlier {
+		at := eRecAt.Add(-5 * time.Second)
+		m := RawOf(&models.Mock{Name: "mock-1215", Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond)}}, true)
+		return Earlier{Mock: "mock-1215", At: at, Run: true, Payload: m.ServedAs(1).ServedAsRecorded(), Seen: []Seen{{Side: Request,
+			Leaf: Leaf{Path: "body.docs.msgs.{}._id", Type: String, Value: other}, Live: other, Place: "body.docs.msgs.{}._id"}}}
+	}
+	answer := RawOf(&models.Mock{Name: "mock-1300", Kind: models.HTTP, Spec: models.MockSpec{
+		Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+		HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://example.invalid/jobs"},
+		HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"_id":"` + other + `"}`},
+		ReqTimestampMock: eRecAt.Add(-3 * time.Second), ResTimestampMock: eRecAt.Add(-3*time.Second + time.Millisecond),
+	}}, true).ServedAs(1).ServedAsRecorded().OfAnotherTest()
+	classify := func(dc *DriftCache, ee []Earlier, raw []Raw, resp []Leaf, places ...Raw) Learned {
+		t.Helper()
+		given := func() ([]GivenPlaces, error) {
+			var gp []GivenPlaces
+			for _, x := range places {
+				gp = append(gp, PlacesOf(x))
+			}
+			return gp, nil
+		}
+		got := ClassifyGiven(dc, []string{path}, shape(live), shape(rec), eRecAt, ee, raw, resp, nil, given)
+		if len(got) != 1 {
+			t.Fatalf("%+v", got)
+		}
+		return got[0]
+	}
+
+	// The search went past the payload: that place is named, not the piece.
+	got := classify(mockDrifts(), nil, []Raw{headed}, nil)
+	if got.Kind != KindNoise || got.Refuted == "" || !strings.Contains(got.Why, goneBy) || strings.Contains(got.Why, piece) || !strings.HasSuffix(got.Why, ", and keploy learns it as varying") {
+		t.Errorf("the recorded group in a payload F gave as recorded: %s refuted %q (%q); want noise naming mock-1290 as gone past, not the piece", got.Kind, got.Refuted, got.Why)
+	}
+
+	// Echoed in the call's own answer: an echo naming the piece.
+	echoed := []Leaf{{Path: "body.id", Type: String, Value: rec}}
+	for name, c := range map[string]struct {
+		ee     []Earlier
+		places []Raw
+	}{
+		"at an earlier test's exchange": {ee: []Earlier{exchange()}},
+		"in another test's answer":      {places: []Raw{answer}},
+	} {
+		got := classify(mockDrifts(), c.ee, nil, echoed, c.places...)
+		if got.Kind != KindEcho || !strings.Contains(got.Why, piece) || !strings.HasSuffix(got.Why, echoLearned) || strings.Contains(got.Why, "varying") {
+			t.Errorf("an echo past the recorded group %s: %s (%q); want an echo naming the piece, learned as an echo", name, got.Kind, got.Why)
+		}
+		if got := classify(clockedDrifts(), c.ee, nil, echoed, c.places...); got.Kind != KindUnaccounted || strings.Contains(got.Why, piece) {
+			t.Errorf("an echo past the recorded group %s, keploy test: %s (%q); want it refused as before", name, got.Kind, got.Why)
+		}
+	}
+
+	// Each run's group at its own place: the first let go is named, the
+	// recorded group's (the word rule reads what the value lost first).
+	fGroup := exchange()
+	fGroup.Mock, fGroup.Seen[0].Leaf.Value, fGroup.Seen[0].Live = "mock-1400", "deadbeef-a0f9-4c11-9d2d-ba9876543210", "deadbeef-a0f9-4c11-9d2d-ba9876543210"
+	if got := classify(mockDrifts(), []Earlier{exchange(), fGroup}, nil, nil); got.Kind != KindNoise || !strings.Contains(got.Why, "stands in mock-1215") || strings.Contains(got.Why, "mock-1400") {
+		t.Errorf("each run's group at its own place: %s (%q); want noise naming the first, mock-1215", got.Kind, got.Why)
+	}
+
+	// A value no place holds names nothing let go, in record's full round
+	// (ClassifyFollowing) as in a call read without the rule: noise, and an
+	// echo, read alike by both.
+	for name, resp := range map[string][]Leaf{"noise": nil, "an echo": echoed} {
+		given := classify(mockDrifts(), nil, nil, resp)
+		f := ClassifyFollowing(mockDrifts(), []string{path}, shape(live), shape(rec), eRecAt, nil, nil, resp, nil, nil)
+		if len(f) != 1 || f[0].Kind != given.Kind || f[0].Why != given.Why || strings.HasPrefix(f[0].Why, ", and") {
+			t.Errorf("%s no place holds: ClassifyFollowing %+v; want it read as ClassifyGiven reads it: %s (%q)", name, f, given.Kind, given.Why)
+		}
+	}
+}
+
+// The word rule's re-read of a value it refused (follows.idOnly) lets a
+// short part go only as a chance piece of a minted id: at a payload F gave
+// as recorded, at a payload F gave changed and at another test's answer, a
+// short part of a value that is no id, which the short-part reading lets go
+// there (a value set aside as a variable), stays refused on it. The took
+// term skips a chance piece at a payload and at another test's answer too,
+// where short parts alone are read, and names the place under the rule.
+// Each is keploy mock's (mockDrifts); in keploy test's the piece is
+// refused and the took term names the place, as before.
+func TestTheWordRuleReReadLetsGoOnlyAPieceOfAMintedID(t *testing.T) {
+	const (
+		rec  = "3f2a9c1e-4b7d-4e2a-9f3c-1a2b3c4d5e6f"
+		live = "8e1d2c3b-a0f9-4c8b-b7a6-5f4e3d2c1b0a"
+	)
+	headed := func(name, value string) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "https://example.invalid/jobs"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"job":"` + value + `"}`},
+			ReqTimestampMock: eRecAt.Add(-2 * time.Second), ResTimestampMock: eRecAt.Add(-2*time.Second + time.Millisecond),
+		}}, true)
+	}
+	reading := func(toks []map[string]bool, w string) int {
+		t.Helper()
+		for i, tok := range toks {
+			if tok[w] {
+				return i
+			}
+		}
+		t.Fatalf("no reading holds %q", w)
+		return -1
+	}
+	dc, kt := mockDrifts(), clockedDrifts()
+	reRead := func(r, l string, idOnly bool) *follows {
+		return &follows{dc: dc, rec: r, live: l, at: eRecAt, short: true, idOnly: idOnly}
+	}
+	for _, c := range []struct {
+		name, rec, live, word string
+		excused               func(f *follows, v *valueDrift) bool
+	}{
+		{"a payload F gave as recorded", "slot 4b7d", "slot 9e9e", "4b7d", func(f *follows, v *valueDrift) bool {
+			x := headed("mock-1290", "job 4b7d").ServedAs(1).ServedAsRecorded()
+			return f.excusedRaw(x, v, reading(v.recTok, "4b7d"), "4b7d", eRecAt, "why", "mock-1290 at spec.res.body.job")
+		}},
+		{"a payload F gave changed", "slot 7e7e", "slot a0f9", "a0f9", func(f *follows, v *valueDrift) bool {
+			x := headed("mock-1290", "job 1111").ServedAs(1).ServedLive(headed("mock-1290", "job a0f9"))
+			return f.excusedLive(x, v, reading(v.liveTok, "a0f9"), "a0f9", eRecAt, "why", "mock-1290's payload")
+		}},
+		{"another test's answer", "slot 4b7d", "slot 9e9e", "4b7d", func(f *follows, v *valueDrift) bool {
+			x := headed("mock-1290", "job 4b7d").ServedAs(1).ServedAsRecorded().OfAnotherTest()
+			op := dc.offsetPlacesOf(eRecAt, nil, nil, []GivenPlaces{PlacesOf(x)})
+			if len(op.words) != 1 {
+				t.Fatalf("another test's answer: %d places", len(op.words))
+			}
+			return f.excusedGiven(op.words[0], v, reading(v.recTok, "4b7d"), "4b7d", eRecAt, "why")
+		}},
+	} {
+		v := dc.of(c.rec, c.live)
+		if !c.excused(reRead(c.rec, c.live, false), v) {
+			t.Fatalf("%s: the short-part reading refused %q; the row reads nothing", c.name, c.word)
+		}
+		if f := reRead(c.rec, c.live, true); c.excused(f, v) || f.piece != "" {
+			t.Errorf("FALSE GREEN? %s: the word rule's re-read let %q, a part of no id, go (%q)", c.name, c.word, f.piece)
+		}
+	}
+	// A piece of a minted id at a payload F gave as recorded and at one F
+	// gave changed: let go on the re-read, and named.
+	v := dc.of(rec, live)
+	for _, c := range []struct {
+		name    string
+		excused func(f *follows) bool
+	}{
+		{"a payload F gave as recorded", func(f *follows) bool {
+			x := headed("mock-1290", "c0ffee11-4b7d-4a1b-8c2d-0123456789ab").ServedAs(1).ServedAsRecorded()
+			return f.excusedRaw(x, v, reading(v.recTok, "4b7d"), "4b7d", eRecAt, "why", "mock-1290 at spec.res.body.job")
+		}},
+		{"a payload F gave changed", func(f *follows) bool {
+			x := headed("mock-1290", "job 1111").ServedAs(1).ServedLive(headed("mock-1290", "deadbeef-a0f9-4c11-9d2d-ba9876543210"))
+			return f.excusedLive(x, v, reading(v.liveTok, "a0f9"), "a0f9", eRecAt, "why", "mock-1290's payload")
+		}},
+	} {
+		if f := reRead(rec, live, true); !c.excused(f) || !strings.Contains(f.piece, "stands in mock-1290") {
+			t.Errorf("%s: a piece of a minted id refused on the re-read (%q); want it let go and named", c.name, f.piece)
+		}
+		// keploy test: no piece on the re-read, and the short-part reading
+		// (a value set aside) reads the part as it did, never as a piece.
+		if f := (&follows{dc: kt, rec: rec, live: live, at: eRecAt, short: true, idOnly: true}); c.excused(f) || f.piece != "" {
+			t.Errorf("%s, keploy test: a piece of a minted id let go on the re-read (%q); want it refused as before", c.name, f.piece)
+		}
+		if f := (&follows{dc: kt, rec: rec, live: live, at: eRecAt, short: true}); c.excused(f) && f.piece != "" {
+			t.Errorf("%s, keploy test, short parts alone: let go as a piece of a minted id (%q); want the short-part rule's reading alone", c.name, f.piece)
+		}
+	}
+	// The took term at a payload and at another test's answer: F's group
+	// standing inside another UUID there is no word F's value took, where
+	// short parts alone are read; under the rule, the place is named.
+	x := headed("mock-1300", "deadbeef-a0f9-4c11-9d2d-ba9876543210")
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, short: true, raw: []Raw{x}}).tookElsewhere(v, "4b7d"); took != "" {
+		t.Errorf("a payload, short parts alone: took %q; want none", took)
+	}
+	if took := (&follows{dc: kt, rec: rec, live: live, at: eRecAt, short: true, raw: []Raw{x}}).tookElsewhere(kt.of(rec, live), "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("a payload, short parts alone, keploy test: took %q; want mock-1300", took)
+	}
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, raw: []Raw{x}}).tookElsewhere(v, "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("a payload, under the rule: took %q; want mock-1300", took)
+	}
+	ans := headed("mock-1300", "deadbeef-a0f9-4c11-9d2d-ba9876543210").ServedAs(1).ServedAsRecorded().OfAnotherTest()
+	op := dc.offsetPlacesOf(eRecAt, nil, nil, []GivenPlaces{PlacesOf(ans)})
+	places := func() *offsetPlaces { return op }
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, short: true, places: places}).tookElsewhere(v, "4b7d"); took != "" {
+		t.Errorf("another test's answer, short parts alone: took %q; want none", took)
+	}
+	if took := (&follows{dc: kt, rec: rec, live: live, at: eRecAt, short: true, places: places}).tookElsewhere(kt.of(rec, live), "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("another test's answer, short parts alone, keploy test: took %q; want mock-1300", took)
+	}
+	if took := (&follows{dc: dc, rec: rec, live: live, at: eRecAt, places: places}).tookElsewhere(v, "4b7d"); !strings.Contains(took, "mock-1300") {
+		t.Errorf("another test's answer, under the rule: took %q; want mock-1300", took)
 	}
 }

@@ -3,6 +3,7 @@ package mapdb
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -63,15 +64,6 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 		fileName = "mappings"
 	}
 
-	finalMappings := make(map[string][]models.MockEntry)
-	var existingStartup, existingWorker, existingShared []models.MockEntry
-	var existingGroups []models.ConcurrencyGroup
-	var existingSource string
-	var existingRecordedWith []string
-	var existingConfig models.Mapping
-	var old []byte
-	var oldDoc *yamlLib.Node
-
 	// Detect whether a mappings file already exists in either format,
 	// and remember which one so we write back in the same format.
 	exists, detected, err := yaml.FileExistsAny(ctx, db.logger, mappingPath, fileName, db.Format)
@@ -81,20 +73,88 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	}
 
 	effFormat := db.Format
+	var existingData []byte
 	if exists {
 		effFormat = detected
-		data, err := yaml.ReadRecordingFileF(ctx, db.logger, db.path, mappingPath, fileName, effFormat)
+		existingData, err = yaml.ReadRecordingFileF(ctx, db.logger, db.path, mappingPath, fileName, effFormat)
 		if err != nil {
 			utils.LogError(db.logger, err, "failed to read existing mapping file", zap.String("path", mappingPath))
 			return err
 		}
-		old = data
+		if effFormat == yaml.FormatYAML {
+			handled, totalTests, err := db.tryInsertPlainYAML(ctx, mapping, mappingPath, fileName, existingData)
+			if handled {
+				if err != nil {
+					utils.LogError(db.logger, err, "failed to write mapping file", zap.String("path", mappingPath))
+					return err
+				}
+				db.logger.Info("Successfully merged and saved test-mock mappings",
+					zap.String("testSetID", testSetID),
+					zap.Int("totalTests", totalTests))
+				return nil
+			}
+		}
+	}
 
-		if oldDoc, err = decodeInto(effFormat, data, &existingConfig); err != nil {
-			utils.LogError(db.logger, err, "failed to unmarshal existing mappings", zap.String("path", mappingPath))
+	newMapping, old, oldDoc, plainHead, err := db.prepareInsert(mapping, effFormat, exists, existingData)
+	if err != nil {
+		utils.LogError(db.logger, err, "failed to unmarshal existing mappings", zap.String("path", mappingPath))
+		return err
+	}
+
+	db.live.forget() // a write the kept mapping does not follow (live_cache.go)
+	if effFormat != yaml.FormatJSON && oldDoc == plainDoc {
+		err = yaml.WriteRecordingFileStreamF(ctx, db.logger, db.path, mappingPath, fileName, effFormat, func(w io.Writer) error {
+			return writePlainYAML(w, newMapping, plainHead)
+		})
+	} else {
+		var out encoded
+		out, err = db.encodeOverOut(newMapping, effFormat, old, oldDoc, headerAlways, testSetID)
+		if err != nil {
+			utils.LogError(db.logger, err, "failed to encode mapping", zap.String("testSetID", testSetID))
 			return err
 		}
+		err = db.writeOut(ctx, mappingPath, fileName, effFormat, out)
+	}
+	if err != nil {
+		utils.LogError(db.logger, err, "failed to write mapping file", zap.String("path", mappingPath))
+		return err
+	}
 
+	db.logger.Info("Successfully merged and saved test-mock mappings",
+		zap.String("testSetID", testSetID),
+		zap.Int("totalTests", len(newMapping.TestCases)))
+
+	return nil
+}
+
+// prepareInsert decodes any existing mapping bytes and merges mapping into it,
+// returning the rebuilt mapping and only the parts of the existing file
+// encoding still needs.
+func (db *MappingDb) prepareInsert(mapping *models.Mapping, effFormat yaml.Format, exists bool, data []byte) (
+	newMapping *models.Mapping, old []byte, oldDoc *yamlLib.Node, plainHead []byte, err error,
+) {
+	testSetID := mapping.TestSetID
+	var existingStartup, existingWorker, existingShared []models.MockEntry
+	var existingGroups []models.ConcurrencyGroup
+	var existingSource string
+	var existingRecordedWith []string
+	var existingConfig models.Mapping
+
+	var finalMappings map[string][]models.MockEntry
+	if exists {
+		if oldDoc, err = decodeInto(effFormat, data, &existingConfig); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if effFormat != yaml.FormatJSON && oldDoc == plainDoc {
+			// A plain file holds no hand edits to keep, only its comment head;
+			// drop its bytes before rebuilding and streaming the new file.
+			plainHead = commentHead(data)
+		} else {
+			old = data
+		}
+
+		finalMappings = make(map[string][]models.MockEntry, len(existingConfig.TestCases)+len(mapping.TestCases))
 		for _, t := range existingConfig.TestCases {
 			finalMappings[t.ID] = t.Mocks
 		}
@@ -103,13 +163,15 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 		existingGroups, existingShared = existingConfig.Groups, existingConfig.Shared
 		existingSource = existingConfig.Source
 		existingRecordedWith = existingConfig.RecordedWith
+	} else {
+		finalMappings = make(map[string][]models.MockEntry, len(mapping.TestCases))
 	}
 
 	for _, t := range mapping.TestCases {
 		finalMappings[t.ID] = t.Mocks
 	}
 
-	newMapping := CreateMappingStructure(testSetID, finalMappings, db.logger)
+	newMapping = CreateMappingStructure(testSetID, finalMappings, db.logger)
 
 	// Carry the startup section across the flatten-and-rebuild above.
 	//
@@ -196,24 +258,7 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	} else {
 		newMapping.Runner = mapping.Runner
 	}
-
-	out, err := db.encodeOverOut(newMapping, effFormat, old, oldDoc, headerAlways, testSetID)
-	if err != nil {
-		utils.LogError(db.logger, err, "failed to encode mapping", zap.String("testSetID", testSetID))
-		return err
-	}
-	db.live.forget() // a write the kept mapping does not follow (live_cache.go)
-	err = db.writeOut(ctx, mappingPath, fileName, effFormat, out)
-	if err != nil {
-		utils.LogError(db.logger, err, "failed to write mapping file", zap.String("path", mappingPath))
-		return err
-	}
-
-	db.logger.Info("Successfully merged and saved test-mock mappings",
-		zap.String("testSetID", testSetID),
-		zap.Int("totalTests", len(finalMappings)))
-
-	return nil
+	return newMapping, old, oldDoc, plainHead, nil
 }
 
 // keepEntries gives each test entry Insert rebuilt from the tests' mocks
@@ -578,10 +623,13 @@ func (db *MappingDb) AddToWorker(ctx context.Context, testSetID string, entries 
 // outside the window that recorded it (design v14, a2): each of moves
 // names a mock and the place it is to answer from (MockEntry.Place). A mock a
 // test case lists leaves that list and joins the scope at that place, with
-// its entry's kind and recorded times; one the scope lists already takes that
-// place. A mock neither lists is left alone. The scope stays in recorded
-// order, and every other section is kept as it is. It returns the names it
-// moved or placed, in moves' order; a set with no mapping file moves none.
+// its entry's kind and recorded times; one no test lists but the set's
+// start-up list (models.Mapping.Startup) holds leaves startup: for the scope
+// at that place (keeping its own claim key and no owner unless the move names
+// one); one the scope lists already takes that place. A mock none of those
+// lists is left alone. The scope stays in recorded order, and every other
+// section is kept as it is. It returns the names it moved or placed, in
+// moves' order; a set with no mapping file moves none.
 //
 // The caller decides each place: judging only ever moves a place earlier
 // than the one recorded, never later.
@@ -595,7 +643,10 @@ func (db *MappingDb) AddToWorker(ctx context.Context, testSetID string, entries 
 // Unchanged, Once: the declared rule that placed it, its series, whether
 // that series only reads, whether the write it recorded changed nothing,
 // and whether the series answers once in a run, which only that rule's
-// move names). Under the switch a mock taken out of a test's list
+// move names), with its Optional, Due, Every, CausedBy (the recording whose
+// answer carried the value a trailing call sends) and CoveredBy (the entry of
+// its series whose recording answers its calls, which only judging's move
+// names). Under the switch a mock taken out of a test's list
 // names that test as its Owner (MockEntry.Owner), unless the move names one;
 // a worker entry placed again keeps its owner unless the move names one.
 // Without the switch no owner is written, so a move writes what it wrote
@@ -662,9 +713,17 @@ func (db *MappingDb) MoveToWorker(ctx context.Context, testSetID string, moves [
 	return moved, nil
 }
 
+// MoveToWorkerFromStartup delegates to MoveToWorker, which moves start-up
+// entries (models.Mapping.Startup) when no test lists them. Kept for
+// callers that still invoke the older name.
+func (db *MappingDb) MoveToWorkerFromStartup(ctx context.Context, testSetID string, moves []models.MockEntry) ([]string, error) {
+	return db.MoveToWorker(ctx, testSetID, moves)
+}
+
 // placeWorker applies one of MoveToWorker's moves to mapping, reporting
 // whether it found the mock. A mock several test cases list leaves every one
-// of their lists: listed by one, it would still be that test's at replay.
+// of their lists: listed by one, it would still be that test's at replay. A
+// mock no test lists is taken from the start-up list when that holds it.
 func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 	for i := range mapping.Worker {
 		if mapping.Worker[i].Name == mv.Name {
@@ -674,7 +733,9 @@ func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 			mapping.Worker[i].Trails = mv.Trails
 			mapping.Worker[i].Rule, mapping.Worker[i].Series, mapping.Worker[i].Read = mv.Rule, mv.Series, mv.Read
 			mapping.Worker[i].Unchanged, mapping.Worker[i].Once, mapping.Worker[i].Optional = mv.Unchanged, mv.Once, mv.Optional
-			mapping.Worker[i].Due = mv.Due
+			mapping.Worker[i].Due, mapping.Worker[i].Every, mapping.Worker[i].CoveredBy = mv.Due, mv.Every, mv.CoveredBy
+			mapping.Worker[i].CausedBy = mv.CausedBy
+			mapping.Worker[i].OpenedBy, mapping.Worker[i].ClosedBy = mv.OpenedBy, mv.ClosedBy
 			if mv.Owner != "" {
 				mapping.Worker[i].Owner = mv.Owner
 			}
@@ -728,7 +789,9 @@ func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 	entry.Trails = mv.Trails
 	entry.Rule, entry.Series, entry.Read = mv.Rule, mv.Series, mv.Read
 	entry.Unchanged, entry.Once, entry.Optional = mv.Unchanged, mv.Once, mv.Optional
-	entry.Due = mv.Due
+	entry.Due, entry.Every, entry.CoveredBy = mv.Due, mv.Every, mv.CoveredBy
+	entry.CausedBy = mv.CausedBy
+	entry.OpenedBy, entry.ClosedBy = mv.OpenedBy, mv.ClosedBy
 	// A replay serves a worker entry only while a test process of its key
 	// holds the run, and a moved entry with none would sit in the slice no
 	// test process holds: the move's key, else the test's. A test with no

@@ -117,12 +117,12 @@ func TestOutcomeAWordTheSecondReadingRefusesInALeafTheFirstDecidesWholeIsRefused
 	oRefused(t, "an exchange that holds another value", oWord(t, Decide(in), bgKeyRec, bgKeyLive), RefusalUnknown, "mock-6")
 }
 
-// bgDecision is a decision at word w of the steps st: refused (with the
-// reason why) where o is OutcomeRefused.
+// bgDecision is a decision at word w of the steps st: refused (with a
+// reason saying why) where o is OutcomeRefused.
 func bgDecision(o WordOutcome, why string, w int, st ...variables.Step) Decision {
 	d := Decision{At: variables.Address{Steps: st, Word: w}, Recorded: "r" + why, Full: "f" + why, Outcome: o}
 	if o == OutcomeRefused {
-		d.Refusal = &Refusal{Kind: RefusalUnknown, Why: why, Word: w}
+		d.Refusal = &Refusal{Kind: RefusalUnknown, Check: "probe", Why: why, Word: w}
 	}
 	return d
 }
@@ -141,7 +141,6 @@ func TestBothWaysReadsEveryWordOfTheSecondReading(t *testing.T) {
 	const f, g = "bind.$7", "bind.$8"
 	json, b64 := variables.Step("json"), variables.Step("b64")
 	whole := func(o WordOutcome, st ...variables.Step) Decision { return bgDecision(o, "whole", -1, st...) }
-	const carried, disagree = "either reading refuses", "keploy cannot tell which the application did"
 	for _, c := range []struct {
 		name string
 		ds   []Decision
@@ -149,47 +148,46 @@ func TestBothWaysReadsEveryWordOfTheSecondReading(t *testing.T) {
 		as   []Decision
 		afs  []string
 		// want: each decision's outcome after (the first's, then any
-		// added); why: what a refusal bothWays made says (the second
-		// reading's refusal carried, or the two readings disagreeing).
-		want []WordOutcome
-		why  string
+		// added), and the check of the one refused where one is.
+		want  []WordOutcome
+		check string
 	}{
 		{"a refused word under a whole decision", []Decision{whole(OutcomeFresh)}, []string{f},
 			[]Decision{bgDecision(OutcomeFresh, "w0", 0), bgDecision(OutcomeRefused, "w1", 1)}, []string{f, f},
-			[]WordOutcome{OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused}, "probe"},
 		{"a refused word before one learned otherwise under a whole decision", []Decision{whole(OutcomeValue)}, []string{f},
 			[]Decision{bgDecision(OutcomeRefused, "w0", 0), bgDecision(OutcomeFresh, "w1", 1)}, []string{f, f},
-			[]WordOutcome{OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused}, "probe"},
 		{"a word learned otherwise before a refused one under a whole decision", []Decision{whole(OutcomeValue)}, []string{f},
 			[]Decision{bgDecision(OutcomeFresh, "w0", 0), bgDecision(OutcomeRefused, "w1", 1)}, []string{f, f},
-			[]WordOutcome{OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused}, "probe"},
 		{"a word learned otherwise under a whole decision", []Decision{whole(OutcomeValue)}, []string{f},
 			[]Decision{bgDecision(OutcomeValue, "w0", 0), bgDecision(OutcomeFresh, "w1", 1)}, []string{f, f},
-			[]WordOutcome{OutcomeRefused}, disagree},
+			[]WordOutcome{OutcomeRefused}, "own-instant-both-ways"},
 		{"every word learned as the whole", []Decision{whole(OutcomeFresh)}, []string{f},
 			[]Decision{bgDecision(OutcomeFresh, "w0", 0), bgDecision(OutcomeFresh, "w1", 1)}, []string{f, f},
 			[]WordOutcome{OutcomeFresh}, ""},
 		{"a refused word inside the text the whole decision's steps open", []Decision{whole(OutcomeFresh, json)}, []string{f},
 			[]Decision{bgDecision(OutcomeRefused, "w0", 0, json, b64)}, []string{f},
-			[]WordOutcome{OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused}, "probe"},
 		{"a refused word outside the text the whole decision's steps open", []Decision{whole(OutcomeFresh, json)}, []string{f},
 			[]Decision{bgDecision(OutcomeRefused, "w0", 0, b64)}, []string{f},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "probe"},
 		{"a refused word of another field", []Decision{whole(OutcomeFresh)}, []string{f},
 			[]Decision{bgDecision(OutcomeFresh, "w0", 0), bgDecision(OutcomeRefused, "g0", 0)}, []string{f, g},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "probe"},
 		// The second reading's first decision is the refusal no decision of
 		// the first reading stands over: a lookup that finds nothing reads
 		// no decision of the second, so it is still added.
 		{"a refused word of another field, decided first", []Decision{whole(OutcomeFresh)}, []string{f},
 			[]Decision{bgDecision(OutcomeRefused, "g0", 0), bgDecision(OutcomeFresh, "w0", 0)}, []string{g, f},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "probe"},
 		{"a refused word the first reading did not decide", []Decision{bgDecision(OutcomeFresh, "w0", 0)}, []string{f},
 			[]Decision{bgDecision(OutcomeFresh, "w0", 0), bgDecision(OutcomeRefused, "w3", 3)}, []string{f, f},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "probe"},
 		{"a refused whole under a word", []Decision{bgDecision(OutcomeFresh, "w0", 0)}, []string{f},
 			[]Decision{whole(OutcomeRefused)}, []string{f},
-			[]WordOutcome{OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused}, "probe"},
 		// A minted id: made anew whole, its copied piece bound beside it,
 		// decided so by both readings. The piece is the first's own
 		// decision, so it never refuses the whole.
@@ -198,13 +196,13 @@ func TestBothWaysReadsEveryWordOfTheSecondReading(t *testing.T) {
 			[]WordOutcome{OutcomeFresh, OutcomeValue}, ""},
 		{"a whole and a piece under it, the second refusing the piece", []Decision{whole(OutcomeFresh), bgDecision(OutcomeValue, "w0", 0)}, []string{f, f},
 			[]Decision{whole(OutcomeFresh), bgDecision(OutcomeRefused, "w0", 0)}, []string{f, f},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "probe"},
 		{"a whole and a piece under it, the second learning the piece otherwise", []Decision{whole(OutcomeFresh), bgDecision(OutcomeValue, "w0", 0)}, []string{f, f},
 			[]Decision{whole(OutcomeFresh), bgDecision(OutcomeFresh, "w0", 0)}, []string{f, f},
-			[]WordOutcome{OutcomeFresh, OutcomeRefused}, disagree},
+			[]WordOutcome{OutcomeFresh, OutcomeRefused}, "own-instant-both-ways"},
 		{"a word under two whole decisions", []Decision{whole(OutcomeRefused), whole(OutcomeFresh)}, []string{f, f},
 			[]Decision{bgDecision(OutcomeRefused, "w0", 0)}, []string{f},
-			[]WordOutcome{OutcomeRefused, OutcomeRefused}, carried},
+			[]WordOutcome{OutcomeRefused, OutcomeRefused}, "probe"},
 	} {
 		ds, fs := bothWays(Input{}, c.ds, c.fs, c.as, c.afs)
 		got := make([]WordOutcome, len(ds))
@@ -225,8 +223,8 @@ func TestBothWaysReadsEveryWordOfTheSecondReading(t *testing.T) {
 			if d.Outcome != OutcomeRefused || i < len(c.ds) && c.ds[i].Outcome == OutcomeRefused {
 				continue
 			}
-			if d.Refusal == nil || !strings.Contains(d.Refusal.Why, c.why) {
-				t.Errorf("%s: decision %d %s; want refused, saying %q", c.name, i, oDescribe([]Decision{d}), c.why)
+			if d.Refusal == nil || d.Refusal.Check != c.check || !strings.Contains(d.Refusal.Why, "either reading refuses") && c.check == "probe" {
+				t.Errorf("%s: decision %d %s; want refused by %q, saying either reading refuses it", c.name, i, oDescribe([]Decision{d}), c.check)
 			}
 		}
 		// An added refusal names the field of the second reading's

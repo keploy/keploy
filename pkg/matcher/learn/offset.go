@@ -1,6 +1,7 @@
 package learn
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -640,33 +641,63 @@ func (dc *DriftCache) readAnswerMoments(x Raw) []givenMoment {
 // instant asks, and only after the offset rule, which refuses every changed
 // instant where one of those recordings could not be read (places().unread).
 func (dc *DriftCache) echoedElsewhere(pairs []driftedInstant, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces) string {
+	why, _ := dc.echoedElsewhereAt(pairs, at, served, raw, places)
+	return why
+}
+
+// echoMoments holds the prebuilt moment sets echoedElsewhereWith queries,
+// reused across all drifted instants of a decider.
+type echoMoments struct {
+	held, recorded *heldMoments
+	late           heldMoments
+}
+
+func (dc *DriftCache) buildEchoMoments(at time.Time, served []Earlier, raw []Raw, op *offsetPlaces) *echoMoments {
+	held, recorded := dc.bothMoments(at, served, raw)
+	em := &echoMoments{held: held, recorded: recorded}
+	for _, g := range op.answers {
+		em.held.addMoment(g.m)
+		if !g.at.After(at) {
+			em.recorded.addMoment(g.m)
+		}
+		if !g.at.Before(at) {
+			em.late.addMoment(g.m)
+		}
+	}
+	return em
+}
+
+// echoedElsewhereAt is echoedElsewhere, and fine: an instant the echo read
+// names a moment of one of the pairs it took for a copy (echoMatch) apart
+// from the other run's at a cut finer than a millisecond, by any rule
+// (namesApartFine): what F saw, among what F gave the application, or what
+// it was recorded with, among what the recordings hold.
+func (dc *DriftCache) echoedElsewhereAt(pairs []driftedInstant, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces) (why string, fine bool) {
 	if len(pairs) == 0 {
-		return ""
+		return "", false
 	}
 	op := places()
 	if len(op.answers) == 0 {
-		return ""
+		return "", false
 	}
-	held, recorded := dc.earlierMoments(at, served, raw), dc.recordedMoments(at, served, raw)
-	var late heldMoments
-	for _, g := range op.answers {
-		held.addMoment(g.m)
-		if !g.at.After(at) {
-			recorded.addMoment(g.m)
-		}
-		if !g.at.Before(at) {
-			late.addMoment(g.m)
-		}
-	}
+	return dc.echoedElsewhereWith(pairs, at, served, raw, op, dc.buildEchoMoments(at, served, raw, op))
+}
+
+func (dc *DriftCache) echoedElsewhereWith(pairs []driftedInstant, at time.Time, served []Earlier, raw []Raw, op *offsetPlaces, em *echoMoments) (why string, fine bool) {
+	held, recorded := em.held, em.recorded
 	echoed := echoedPairs(pairs, held, recorded)
-	echoed = append(echoed, lateEchoes(pairs, echoed, &late)...)
+	echoed = append(echoed, lateEchoes(pairs, echoed, &em.late)...)
 	if len(echoed) == 0 {
-		return ""
+		return "", false
+	}
+	for _, e := range echoed {
+		fine = fine || slices.ContainsFunc(held.list, func(h moment) bool { return namesApartFine(h, e.live, e.rec) }) ||
+			slices.ContainsFunc(recorded.list, func(h moment) bool { return namesApartFine(h, e.rec, e.live) })
 	}
 	for _, g := range op.answers {
 		for _, e := range echoed {
 			if namesMomentApart(g.m, e.live, e.rec, e.rules) {
-				return "the moment record's full round saw in it stands in " + g.where + ", a recording record's full round gave the application before the call that " + givenWhose(g.at, at, g.late, g.noTime) + ", so it cannot tell whether the value is a copy of what the application was given there, or a pick from it by its clock, which moves as a read of the clock does, or a read of the clock. " + correction(g.mock, false)
+				return "the moment record's full round saw in it stands in " + g.where + ", a recording record's full round gave the application before the call that " + givenWhose(g.at, at, g.late, g.noTime) + ", so it cannot tell whether the value is a copy of what the application was given there, or a pick from it by its clock, which moves as a read of the clock does, or a read of the clock. " + correction(g.mock, false), fine
 			}
 		}
 	}
@@ -685,13 +716,13 @@ func (dc *DriftCache) echoedElsewhere(pairs []driftedInstant, at time.Time, serv
 		}
 		for _, e := range echoed {
 			if namesMomentApart(g.m, e.rec, e.live, e.rules) {
-				return "the moment record's full round saw in it stands " + where + ", and the moment it was recorded with stands in " + g.where + ", a recording record's full round gave the application before the call that " + givenWhose(g.at, at, g.late, g.noTime) + ", so it cannot tell whether the value is a copy of what the application was given, cut by one rule in both runs, or a read of the clock. " + correction(g.mock, false)
+				return "the moment record's full round saw in it stands " + where + ", and the moment it was recorded with stands in " + g.where + ", a recording record's full round gave the application before the call that " + givenWhose(g.at, at, g.late, g.noTime) + ", so it cannot tell whether the value is a copy of what the application was given, cut by one rule in both runs, or a read of the clock. " + correction(g.mock, false), fine
 			}
 		}
 	}
 	// Unreached but where an instant names both moments by one rule: refused
 	// all the same.
-	return pickUnaccounted(where)
+	return pickUnaccounted(where), fine
 }
 
 // lateEchoes are the pairs of pairs that echoed (the echo's other reads)

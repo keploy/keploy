@@ -509,8 +509,8 @@ func TestOutcomeCostThePlacesKeepNoRecordingsText(t *testing.T) {
 		return st.HeapAlloc
 	}
 	before := heap()
-	ps, unread, _ := placesOf(in)
-	ps = withTexts(newReaderIndex(dc), ps)
+	pl, unread, _ := placesOf(in)
+	ps := withTexts(newReaderIndex(dc), pl.rest)
 	grew := int64(heap()) - int64(before)
 	runtime.KeepAlive(ps)
 	if unread != "" || len(ps) != n {
@@ -528,10 +528,10 @@ func TestOutcomeCostThePlacesKeepNoRecordingsText(t *testing.T) {
 // which round F moved to a word that shares nothing with F's new one, is
 // chance: the place shows the value did not follow it, so the word is made
 // anew each run, fresh (http learn_test.go:2829, :2853 on main refuse it;
-// a changed place disproves it). A word of 32 bits or
-// more there is a conflict, and so is the start-up's place that held the
-// value's whole recorded token; an earlier test's is out of the call's
-// scope, so that one is chance too.
+// a changed place disproves it). A word of 32 bits or more there is a
+// conflict. A place that held the value's whole recorded token ("k-1"),
+// the start-up's or an earlier test's, which round F moved to "k-2" while
+// the value went to "k-3", is chance too: the value did not follow it.
 func TestOutcomeCostAShortWordAtAMovedEarlierPlaceIsChance(t *testing.T) {
 	const long, longF = "A7K29QXMtq", "Zq81Lm0Xwe"
 	for _, c := range []struct {
@@ -544,7 +544,7 @@ func TestOutcomeCostAShortWordAtAMovedEarlierPlaceIsChance(t *testing.T) {
 		{"k-1 to k-3 beside an earlier test's n-1, n-2 in F (http learn_test.go:2853)", false, "k-1", "k-3", "n-1", "n-2", nil},
 		{"a ten-letter word beside the start-up's", true, "k-" + long, "k-" + longF, "n-" + long, "n-Pp00Kk11Jj", costConflict},
 		{"a ten-letter word beside an earlier test's", false, "k-" + long, "k-" + longF, "n-" + long, "n-Pp00Kk11Jj", costConflict},
-		{"k-1 to k-3, the start-up sent k-1 whole, k-2 in F", true, "k-1", "k-3", "k-1", "k-2", costConflict},
+		{"k-1 to k-3, the start-up sent k-1 whole, k-2 in F", true, "k-1", "k-3", "k-1", "k-2", nil},
 		{"k-1 to k-3, an earlier test sent k-1 whole, k-2 in F", false, "k-1", "k-3", "k-1", "k-2", nil},
 	} {
 		in := oInput("body.key", c.rec, c.live, oServed("pool-1", true, c.startUp, Request, oText("body.node", c.sent), c.inF, time.Millisecond), nil)
@@ -4262,8 +4262,8 @@ func TestOutcomeCostAShortTextWhosePostingsDoNotFitIsReadForEveryWord(t *testing
 	in := call(dc)
 	d := newDecider(in, false, newReaderIndex(dc))
 	defer d.x.release()
-	if pi := d.places(); len(d.ps) != 1 || !slices.Equal(pi.always, []int32{0}) {
-		t.Errorf("the leaf whose words the set did not post is read always at %v of %d places; want [0], read for every word", pi.always, len(d.ps))
+	if pi := d.places(); d.ps.len() != 1 || !slices.Equal(pi.always, []int32{0}) {
+		t.Errorf("the leaf whose words the set did not post is read always at %v of %d places; want [0], read for every word", pi.always, d.ps.len())
 	}
 	if got := oDescribe(Decide(in)); got != want {
 		t.Errorf("beside a short text whose words the set did not post the call decides %q; want %q, as a call in no set", got, want)
@@ -4366,10 +4366,11 @@ func TestOutcomeCostACallsPlacesAreListedOnce(t *testing.T) {
 		ps, _, _ := placesOf(in)
 		d = payloadDecodes.Load() - d
 		runtime.ReadMemStats(&b)
+		defer runtime.KeepAlive(ps)
 		if d != 0 {
 			t.Errorf("a call's places of %d recordings the set has read decoded %d payloads; want none (the set's store keeps whether each was read)", of, d)
 		}
-		return len(ps), b.TotalAlloc - a.TotalAlloc
+		return ps.len(), b.TotalAlloc - a.TotalAlloc
 	}
 	size := uint64(unsafe.Sizeof(evPlace{}))
 	raws := make([]Raw, 3000)
@@ -4378,13 +4379,14 @@ func TestOutcomeCostACallsPlacesAreListedOnce(t *testing.T) {
 	}
 	n, got := allocated(Input{At: eRecAt, Raw: raws}, len(raws))
 	t.Logf("%d recordings' places: %d bytes allocated, %d a place", n, got, size)
-	if want := uint64(n)*size + 4096; n != len(raws) || got > want {
+	if want := uint64(n)*size + uint64(unsafe.Sizeof(placeList{})) + 4096; n != len(raws) || got > want {
 		t.Errorf("%d recordings' places allocate %d bytes; want %d places in at most %d (the list, %d bytes a place)", n, got, len(raws), want, size)
 	}
 	// Each recording's handles (withTexts): one block of them for the
 	// call, and a recording's place reads its text through one handle of
 	// the recording, none of a handed text it does not hold.
-	ps, _, _ := placesOf(Input{At: eRecAt, Raw: raws})
+	pl, _, _ := placesOf(Input{At: eRecAt, Raw: raws})
+	ps := pl.rest
 	x := newReaderIndex(nil)
 	var a, b runtime.MemStats
 	runtime.GC()
@@ -4439,7 +4441,7 @@ func TestOutcomeCostAWordsCheckKeepsOnlyThePlacesItReads(t *testing.T) {
 		runtime.GC()
 		runtime.ReadMemStats(&a)
 		at, all := pi.asked(w)
-		at = askedPlaces(at, all, len(dc.ps))
+		at = askedPlaces(at, all, dc.ps.len())
 		ps := newWordPlaces(dc.ps, w.Rec)
 		held := make([]evHeld, len(at))
 		for j, i := range at {
@@ -4449,7 +4451,7 @@ func TestOutcomeCostAWordsCheckKeepsOnlyThePlacesItReads(t *testing.T) {
 		tr.End()
 		got[k] = b.TotalAlloc - a.TotalAlloc
 		t.Logf("%d recordings: the word is asked at %v, its check allocates %d bytes", n, at, got[k])
-		if all || len(at) != 1 || dc.ps[at[0]].mock != "mock-7" || len(ps.of) != 1 || !held[0].hf {
+		if all || len(at) != 1 || dc.ps.at(int(at[0])).mock != "mock-7" || len(ps.of) != 1 || !held[0].hf {
 			t.Errorf("%d recordings: the word is asked at %v (all %v), %d places copied, held %+v; want mock-7's place alone, copied once, holding F's word", n, at, all, len(ps.of), held)
 		}
 	}
@@ -4487,7 +4489,7 @@ func TestOutcomeCostAWordsCheckReadsEachPlaceOnceInTheCallsOrder(t *testing.T) {
 	at, all := dc.places().asked(readWord{Rec: "a1b2c3d4", Live: "f0e9d8c7"})
 	var mocks []string
 	for _, i := range at {
-		mocks = append(mocks, dc.ps[i].mock)
+		mocks = append(mocks, dc.ps.at(int(i)).mock)
 	}
 	if all || len(at) != 2 || at[0] >= at[1] || !slices.Equal(mocks, []string{"mock-3", "mock-7"}) {
 		t.Errorf("a word both texts of two places name is asked at %v (all %v), of %v; want mock-3's place and then mock-7's, each once", at, all, mocks)

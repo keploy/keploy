@@ -195,7 +195,11 @@ func oAnswer(name string, before time.Duration, word string) Raw {
 // is stamped before its own request has no answer time keploy can read
 // (follows_test.go:553). Where F gave them in the recorded order, both
 // places are unchanged and neither holds the other run's word: chance, so
-// the word is made anew each run.
+// the word is made anew each run. So it is where no candidate held the
+// recorded word in the recording, or none holds round F's word in round F,
+// whatever the order: a copy by position takes the word from what the
+// application was given at that position in each run, so with either end
+// missing no order can make the word a copy, and keploy asks none.
 func TestOutcomeAWordCopiedFromAnswersGivenInAnotherOrderIsUnknown(t *testing.T) {
 	const path = "bind.$8"
 	a := oAnswer("mock-a", 300*time.Millisecond, "7")
@@ -226,7 +230,6 @@ func TestOutcomeAWordCopiedFromAnswersGivenInAnotherOrderIsUnknown(t *testing.T)
 		{"one instant, a position unknown", []Raw{first.ServedAs(1).ServedAsRecorded(), second.SentOn("0", 0).ServedAs(2).ServedAsRecorded()}},
 		{"one instant, no connection", []Raw{first.ServedAs(1).ServedAsRecorded(), second.SentOn("", 10).ServedAs(2).ServedAsRecorded()}},
 		{"one instant, one position twice", []Raw{first.ServedAs(1).ServedAsRecorded(), second.SentOn("0", 9).ServedAs(2).ServedAsRecorded()}},
-		{"F served a twice, b between holds neither word", []Raw{a.ServedIn(1, 3).ServedAsRecorded(), nine.ServedAs(2).ServedAsRecorded()}},
 		{"a's answer stamped before its request", []Raw{backwards.ServedAs(1).ServedAsRecorded(), nine.ServedAs(2).ServedAsRecorded()}},
 	} {
 		d := oWord(t, Decide(oInput(path, "slot 82", "slot 7", nil, tc.raw)), "82", "7")
@@ -241,6 +244,10 @@ func TestOutcomeAWordCopiedFromAnswersGivenInAnotherOrderIsUnknown(t *testing.T)
 		{"F served a then b", []Raw{a.ServedAs(1).ServedAsRecorded(), b.ServedAs(2).ServedAsRecorded()}},
 		{"one write, F served it in the connection's order", []Raw{first.ServedAs(1).ServedAsRecorded(), second.ServedAs(2).ServedAsRecorded()}},
 		{"F served a once, b after it holds neither word", []Raw{a.ServedAs(1).ServedAsRecorded(), nine.ServedAs(2).ServedAsRecorded()}},
+		{"F served a twice, b between holds neither word: no answer held the recorded word", []Raw{a.ServedIn(1, 3).ServedAsRecorded(), nine.ServedAs(2).ServedAsRecorded()}},
+		{"F served b then a, neither held the recorded word", []Raw{a.ServedAs(2).ServedAsRecorded(), nine.ServedAs(1).ServedAsRecorded()}},
+		{"F served the recorded word's answer twice, b between: no answer holds round F's word", []Raw{oAnswer("mock-a", 300*time.Millisecond, "82").ServedIn(1, 3).ServedAsRecorded(), nine.ServedAs(2).ServedAsRecorded()}},
+		{"F served b then a, neither holds round F's word", []Raw{oAnswer("mock-a", 300*time.Millisecond, "82").ServedAs(2).ServedAsRecorded(), nine.ServedAs(1).ServedAsRecorded()}},
 	} {
 		if d := oWord(t, Decide(oInput(path, "slot 82", "slot 7", nil, tc.raw)), "82", "7"); d.Outcome != OutcomeFresh {
 			t.Errorf("%s: %s; want fresh (chance at both places)", tc.name, oDescribe([]Decision{d}))
@@ -290,27 +297,76 @@ func TestOutcomeAPlaceOfUnknownStateRefusesTheWord(t *testing.T) {
 
 // The test's own short value that stopped following its source: the test
 // sent {"order":"o-1"} (F: o-9) and a later call sends /v1/orders/o-1 (F:
-// o-5). The place held the value's whole recorded token and F moved it: a
-// conflict at any length, refused naming the place
-// (TestLearnMatchFollowsAVariable's second half).
+// o-5). The place held the value's whole recorded token and F moved it: in
+// the call's own test that is a conflict at any length, refused naming the
+// place (TestLearnMatchFollowsAVariable's second half), as the application
+// read the new value and sent a stale one: a bug keploy must catch. At the
+// start-up, no step of the test, "o-1" (10 bits) standing there in the
+// recording is chance: F's call did not follow F's new value there, so the
+// run shows the call's value did not flow from it, and the word is made
+// anew, its line naming the place set aside. The same value sent as a
+// 32-bit id is a conflict at both, as is "o-1" sent unchanged in both runs
+// (a whole token the place kept while the value moved off it). The place
+// holds the recorded value whole where it holds the token around the word
+// though the call's text is no one token ("note o-1"), and where it holds
+// the call's whole text as an id token though not as a base64 run of its
+// own ("ab" in "x+ab", round F's call sending "+cd"): a conflict in the
+// own test, chance at the start-up, alike.
 func TestOutcomeTheTestsOwnValueThatStoppedFollowingItsSourceIsAConflict(t *testing.T) {
-	sent := oServed("mock-0", false, false, Request, oText("body.order", "o-1"), "o-9", time.Millisecond)
-	d := oWord(t, Decide(oInput("url.path.2", "o-1", "o-5", sent, nil)), "1", "5")
-	oRefused(t, "own o-1 sent, F moved it to o-9, the call sent o-5", d, "conflict", "mock-0")
-	if !oEdits(d.Refusal, "fix-app") {
-		t.Errorf("a conflict's edits %+v; want fix the app or re-record first", d.Refusal)
+	for _, s := range []struct {
+		what         string
+		run, startUp bool
+	}{{"own", false, false}, {"start-up", true, true}} {
+		sent := oServed("mock-0", s.run, s.startUp, Request, oText("body.order", "o-1"), "o-9", time.Millisecond)
+		d := oWord(t, Decide(oInput("url.path.2", "o-1", "o-5", sent, nil)), "1", "5")
+		if s.startUp {
+			if d.Outcome != OutcomeFresh || !strings.Contains(d.Line, "mock-0 body.order held") || !strings.Contains(d.Line, "set aside") {
+				t.Errorf("start-up o-1 sent, F moved it to o-9, the call sent o-5: %s, line %q; want fresh, naming mock-0 set aside", oDescribe([]Decision{d}), d.Line)
+			}
+		} else {
+			oRefused(t, "own o-1 sent, F moved it to o-9, the call sent o-5", d, "conflict", `"1" stood whole at mock-0 body.order; round F gave "o-9" there and the value did not follow`)
+			if !oEdits(d.Refusal, "fix-app") {
+				t.Errorf("a conflict's edits %+v; want fix the app or re-record first", d.Refusal)
+			}
+		}
+		sent = oServed("mock-0", s.run, s.startUp, Request, oText("body.order", "o-A7K29QXM"), "o-Zq81Lm0X", time.Millisecond)
+		d = oWord(t, Decide(oInput("url.path.2", "o-A7K29QXM", "o-B4N08ZRT", sent, nil)), "A7K29QXM", "B4N08ZRT")
+		oRefused(t, s.what+" o-A7K29QXM sent, F moved it, the call sent another", d, "conflict", "mock-0")
+		if !oEdits(d.Refusal, "fix-app") {
+			t.Errorf("a conflict's edits %+v; want fix the app or re-record first", d.Refusal)
+		}
+		sent = oServed("mock-0", s.run, s.startUp, Request, oText("body.order", "o-1"), "o-1", time.Millisecond)
+		d = oWord(t, Decide(oInput("url.path.2", "o-1", "o-5", sent, nil)), "1", "5")
+		oRefused(t, s.what+" o-1 sent in both runs, the call sent o-5", d, "conflict", `"o-1" stood whole at mock-0 body.order in both runs`)
+		// The place held the value's token around the word ("o-1" of the
+		// call's "note o-1"), not the call's whole text; and the call's
+		// whole text, the word alone ("ab"), that the place held as an id
+		// token inside a longer base64 run ("x+ab"), round F's text holding
+		// its word only in such a run ("+cd").
+		for _, c := range []struct{ what, path, rec, live, held, moved, r, f string }{
+			{"the token around the word", "body.note", "note o-1", "note o-5", "o-1", "o-9", "1", "5"},
+			{"the call's whole text, an id token inside a base64 run there", "body.code", "ab", "+cd", "x+ab", "x+zz", "ab", "cd"},
+		} {
+			sent = oServed("mock-0", s.run, s.startUp, Request, oText("body.order", c.held), c.moved, time.Millisecond)
+			d = oWord(t, Decide(oInput(c.path, c.rec, c.live, sent, nil)), c.r, c.f)
+			what := s.what + " " + c.held + " sent, F moved it to " + c.moved + ", the call sent " + c.live + " (" + c.what + ")"
+			if s.startUp {
+				if d.Outcome != OutcomeFresh || !strings.Contains(d.Line, "mock-0 body.order held") || !strings.Contains(d.Line, "set aside") {
+					t.Errorf("%s: %s, line %q; want fresh, naming mock-0 set aside", what, oDescribe([]Decision{d}), d.Line)
+				}
+				continue
+			}
+			oRefused(t, what, d, "conflict", strconv.Quote(c.r)+` stood whole at mock-0 body.order; round F gave `+strconv.Quote(c.moved)+` there and the value did not follow`)
+		}
 	}
-	// The same at the start-up.
-	sent = oServed("mock-0", true, true, Request, oText("body.order", "o-1"), "o-9", time.Millisecond)
-	d = oWord(t, Decide(oInput("url.path.2", "o-1", "o-5", sent, nil)), "1", "5")
-	oRefused(t, "start-up o-1 sent, F moved it to o-9", d, "conflict", "mock-0")
 }
 
 // A conflict's give edit names the value as the line names its place: a
 // part of the url by its whole path (url.path.2, url.query.order), as a
 // path segment's index alone ("2") names nothing a person reads; a body or
 // header field by its last key, and so is another adapter's field whose
-// name only begins with "url". A word and an instant are named alike.
+// name only begins with "url". A word and an instant are named alike. The
+// test sent "o-1" in both runs, and the call's value moved off it.
 func TestOutcomeAGiveEditNamesAUrlPartByItsWholePath(t *testing.T) {
 	gives := func(what string, d Decision, name string) {
 		t.Helper()
@@ -319,7 +375,7 @@ func TestOutcomeAGiveEditNamesAUrlPartByItsWholePath(t *testing.T) {
 			t.Errorf("%s: %s %q; want its give edit to say %s", what, oDescribe([]Decision{d}), d.Line, give)
 		}
 	}
-	sent := oServed("mock-0", false, false, Request, oText("body.order", "o-1"), "o-9", time.Millisecond)
+	sent := oServed("mock-0", false, false, Request, oText("body.order", "o-1"), "o-1", time.Millisecond)
 	for _, c := range [][2]string{{"url.path.2", "url.path.2"}, {"url.query.order", "url.query.order"}, {"body.ref", "ref"}, {"header.X-Order", "X-Order"}, {"urls.ref", "ref"}} {
 		d := oWord(t, Decide(oInput(c[0], "o-1", "o-5", sent, nil)), "1", "5")
 		oRefused(t, "a word at "+c[0], d, RefusalConflict, "mock-0")
@@ -786,7 +842,8 @@ func TestOutcomeAWordWhoseWholeTokenAnEarlierPlaceKeptInBothRunsIsRefused(t *tes
 // "blue-17", then "green-9", and the request went "blue-17" to "red-42") is
 // no conflict: the value did not follow it, and a moved place counts only in
 // the call's scope or the start-up, so each word is fresh, as main learns
-// the field a variable. The same place in the call's own test is a conflict.
+// the field a variable. The same place in the call's own test is a conflict:
+// there a value that stopped following its source is an application bug.
 func TestOutcomeAWordWhoseTokenAnOlderTestsPlaceMovedIsFresh(t *testing.T) {
 	for _, s := range []struct {
 		what string
@@ -800,6 +857,70 @@ func TestOutcomeAWordWhoseTokenAnOlderTestsPlaceMovedIsFresh(t *testing.T) {
 		for _, wd := range [][2]string{{"blue", "red"}, {"17", "42"}} {
 			if d := oWord(t, ds, wd[0], wd[1]); d.Outcome != s.want {
 				t.Errorf("%s moved the token, %s: %s; want %v", s.what, wd[0], oDescribe([]Decision{d}), s.want)
+			}
+		}
+	}
+}
+
+// A short word that a place of the start-up held whole in the recording,
+// where round F gave a value without round F's word, is chance: the place
+// moved and the value did not follow it, so the run shows the value did not
+// flow from there (an insert's duration_ms "3" went to "131" while a
+// start-up createIndexes answer had held "numIndexesAfter": 3 and gave 2).
+// It is set aside and learned fresh, as at another test's place, by keploy
+// test and keploy mock alike: one rule. What keeps today's conflict at such
+// a place, each its own row: a place of the call's own test (there a value
+// that stopped following its source is an application bug keploy must
+// catch); a word of 32 bits or more; a value the test gave; a whole token
+// around the word the place kept in both runs (an older test's moved place
+// does not count it, as it counts no moved place). A value that did follow
+// the moved place is bound to it.
+func TestOutcomeAShortWordAMovedPlaceHeldWholeIsChance(t *testing.T) {
+	const ms = time.Millisecond
+	type row struct {
+		what      string
+		earlier   []Earlier
+		rec, live string // the call's value in each run
+		want      WordOutcome
+		says      string // what the line (or the refusal) says
+		word      [2]string
+	}
+	place := func(run, startUp bool, path, rec, live string) []Earlier {
+		return oServed("mock-4", run, startUp, Response, oText(path, rec), live, ms)
+	}
+	rows := []row{
+		{"the start-up held the short word whole and moved", place(true, true, "body.numIndexesAfter", "3", "2"), "3", "131", OutcomeFresh, "set aside", [2]string{"3", "131"}},
+		{"keep: the call's own test held the short word whole and moved", place(false, false, "body.numIndexesAfter", "3", "2"), "3", "131", OutcomeRefused, `"3" stood whole at mock-4 body.numIndexesAfter; round F gave "2" there and the value did not follow`, [2]string{"3", "131"}},
+		{"the start-up moved to a text without either word", place(true, true, "body.state", "ready 3", "waiting"), "3", "131", OutcomeFresh, "set aside", [2]string{"3", "131"}},
+		{"keep: a 32-bit word the start-up held whole, moved", place(true, true, "body.id", "A7K29QXM", "B4N08ZRT"), "A7K29QXM", "Q8M31WPN", OutcomeRefused, `"A7K29QXM" stood whole at mock-4 body.id`, [2]string{"A7K29QXM", "Q8M31WPN"}},
+		{"keep: a 32-bit word the call's test held whole, moved", place(false, false, "body.id", "A7K29QXM", "B4N08ZRT"), "A7K29QXM", "Q8M31WPN", OutcomeRefused, `"A7K29QXM" stood whole at mock-4 body.id`, [2]string{"A7K29QXM", "Q8M31WPN"}},
+		{"keep: a short value the test gave, then gave another", []Earlier{TestGiven("test-2", "given:n", "3", "7")}, "3", "131", OutcomeRefused, `"3" stood whole at test-2 given:n`, [2]string{"3", "131"}},
+		{"keep: the call's test moved but kept the whole token", place(false, false, "body.tag", "blue-17 ready", "blue-17 waiting"), "blue-17", "red-42", OutcomeRefused, `"blue-17" stood whole at mock-4 body.tag in both runs`, [2]string{"17", "42"}},
+		{"keep: the start-up moved but kept the whole token", place(true, true, "body.tag", "blue-17 ready", "blue-17 waiting"), "blue-17", "red-42", OutcomeRefused, `"blue-17" stood whole at mock-4 body.tag in both runs`, [2]string{"17", "42"}},
+		{"an older test moved but kept the whole token", place(true, false, "body.tag", "blue-17 ready", "blue-17 waiting"), "blue-17", "red-42", OutcomeFresh, "set aside", [2]string{"17", "42"}},
+		{"the value followed the moved place", place(true, true, "body.numIndexesAfter", "3", "131"), "3", "131", OutcomeValue, "mock-4", [2]string{"3", "131"}},
+	}
+	for _, mode := range []struct {
+		what   string
+		drifts func() *DriftCache
+	}{{"keploy test", oDrifts}, {"keploy mock", oClientDrifts}} {
+		for _, r := range rows {
+			in := oInput("body.eventDetails.duration_ms", r.rec, r.live, r.earlier, nil)
+			in.Drifts = mode.drifts()
+			in.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+			d := oWord(t, Decide(in), r.word[0], r.word[1])
+			what := mode.what + ", " + r.what
+			switch r.want {
+			case OutcomeRefused:
+				oRefused(t, what, d, RefusalConflict, r.says)
+			case OutcomeValue:
+				if d.Outcome != OutcomeValue || d.From.Mock != "mock-4" {
+					t.Errorf("%s: %s, from %+v; want a value bound to mock-4", what, oDescribe([]Decision{d}), d.From)
+				}
+			default:
+				if d.Outcome != r.want || !strings.Contains(d.Line, r.says) || !strings.Contains(d.Line, "mock-4") {
+					t.Errorf("%s: %s, line %q; want %v, its line naming mock-4 %s", what, oDescribe([]Decision{d}), d.Line, r.want, r.says)
+				}
 			}
 		}
 	}
@@ -2317,7 +2438,11 @@ func TestOutcomeAWordOnlyADecodedFormCarriesIsRefusedWhereAPlaceHoldsIt(t *testi
 // learn.Order.Of: 0, 0). Told or untold, the line names the conflict, its
 // truer reason, not the serve order: the word is decided again with the
 // order not asked, which costs a second decision only there. Neither is
-// fresh and neither binds. Where F's views hold F's word, the places show
+// fresh and neither binds. No place gives F's word in F, so no copy by
+// position can, and the order is not asked: the word is decided once. A
+// fifth answer that holds F's word only in F, itself unknown, makes the
+// order count: untold, it marks the places, and the second decision names
+// the conflict. Where F's views hold F's word, the places show
 // the link and F's serve order is never asked: the word is a Value from the
 // earliest. A word refused as unknown where the order marked no place (one
 // candidate, or every serve numbered in the recorded order) is decided once.
@@ -2343,6 +2468,12 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 			place("mock-d", 200*time.Millisecond, dn, view),
 		}
 	}
+	// withF: places, and mock-e, which held another id in the recording and
+	// F's in F (unknown: changed, R's word not in it), served fourth.
+	withF := func(dn int, view string) []Raw {
+		e := oAnswer("mock-e", 100*time.Millisecond, other).ServedAs(4).ServedLive(oAnswer("mock-e", 100*time.Millisecond, live))
+		return append(places(dn, view), e)
+	}
 	// passes: the word's decisions per word of the value Decide decided.
 	decide := func(raw []Raw) (Decision, float64) {
 		before := wordPasses.Load()
@@ -2354,10 +2485,13 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 		raw    []Raw
 		passes float64
 	}{
-		{"F's views hold another id, one serve not numbered", places(0, other), 2},
+		{"F's views hold another id, one serve not numbered", places(0, other), 1},
 		{"F's views hold another id, every serve numbered", places(3, other), 1},
-		{"served as recorded, one serve not numbered", places(0, ""), 2},
+		{"served as recorded, one serve not numbered", places(0, ""), 1},
 		{"served as recorded, every serve numbered", places(3, ""), 1},
+		{"F's views hold another id, one serve not numbered, mock-e holds F's id in F", withF(0, other), 2},
+		{"F's views hold another id, every serve numbered, mock-e holds F's id in F", withF(3, other), 1},
+		{"served as recorded, one serve not numbered, mock-e holds F's id in F", withF(0, ""), 2},
 	} {
 		d, passes := decide(tc.raw)
 		oRefused(t, tc.name, d, "conflict", "mock-a", "did not follow")
@@ -2386,8 +2520,9 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 		}
 	}
 	// Another test's answer that kept the recorded word is a conflict
-	// whatever the order marked: the refusal names it and the word is
-	// decided once, the order not asked again.
+	// whatever the order marked (mock-e holds F's word in F, so the order
+	// counts, and one serve is not numbered): the refusal names it and the
+	// word is decided once, the order not asked again.
 	const r1, f1, o1 = "882bd918", "57af450e", "c0ffee00"
 	gaveOther := func(name string, before time.Duration, n int) Raw {
 		r := oAnswer(name, before, r1).WithServed(true)
@@ -2398,7 +2533,8 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 	}
 	before := wordPasses.Load()
 	ds := Decide(oInput(path, "id "+r1, "id "+f1, nil, []Raw{gaveOther("mock-a", 400*time.Millisecond, 1), gaveOther("mock-b", 300*time.Millisecond, 0),
-		oAnswer("mock-x", 500*time.Millisecond, r1).ServedAs(3).ServedAsRecorded().OfAnotherTest()}))
+		oAnswer("mock-x", 500*time.Millisecond, r1).ServedAs(3).ServedAsRecorded().OfAnotherTest(),
+		oAnswer("mock-e", 100*time.Millisecond, o1).ServedAs(4).ServedLive(oAnswer("mock-e", 100*time.Millisecond, f1))}))
 	d = oWord(t, ds, r1, f1)
 	oRefused(t, "another test's answer kept the recorded word, one serve not numbered", d, "conflict", "mock-x")
 	if n := wordPasses.Load() - before; d.Refusal == nil || d.Refusal.Places[0] != "mock-x" || n != int64(len(ds)) {

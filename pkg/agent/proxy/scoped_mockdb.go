@@ -1228,6 +1228,40 @@ func (s *scopedMockDb) BackgroundRecordingsIn(call integrations.CallRound, kind 
 
 var _ integrations.RoundBackgroundReader = (*scopedMockDb)(nil)
 
+// BackgroundMongoRules is the set's declared kind: background Mongo rules
+// whatever this view's allowlist (integrations.BackgroundMongoRuleReader).
+func (s *scopedMockDb) BackgroundMongoRules() []models.BackgroundMongoRule {
+	return integrations.BackgroundMongoRulesOf(s.MockMemDb)
+}
+
+// BackgroundMongoRulesIn is the declared kind: background Mongo rules of the
+// set call was marked in (integrations.RoundBackgroundMongoRuleReader).
+func (s *scopedMockDb) BackgroundMongoRulesIn(call integrations.CallRound) []models.BackgroundMongoRule {
+	return integrations.BackgroundMongoRulesAt(s.MockMemDb, call)
+}
+
+var (
+	_ integrations.BackgroundMongoRuleReader      = (*scopedMockDb)(nil)
+	_ integrations.RoundBackgroundMongoRuleReader = (*scopedMockDb)(nil)
+)
+
+// BackgroundHTTPRules is the set's declared kind: background HTTP rules
+// whatever this view's allowlist (integrations.BackgroundHTTPRuleReader).
+func (s *scopedMockDb) BackgroundHTTPRules() []models.BackgroundHTTPRule {
+	return integrations.BackgroundHTTPRulesOf(s.MockMemDb)
+}
+
+// BackgroundHTTPRulesIn is the declared kind: background HTTP rules of the
+// set call was marked in (integrations.RoundBackgroundHTTPRuleReader).
+func (s *scopedMockDb) BackgroundHTTPRulesIn(call integrations.CallRound) []models.BackgroundHTTPRule {
+	return integrations.BackgroundHTTPRulesAt(s.MockMemDb, call)
+}
+
+var (
+	_ integrations.BackgroundHTTPRuleReader      = (*scopedMockDb)(nil)
+	_ integrations.RoundBackgroundHTTPRuleReader = (*scopedMockDb)(nil)
+)
+
 // BoundValuesIn is the bound values of the set call was marked in
 // (integrations.RoundBoundReader): the store's, as Variables and TrailOf.
 func (s *scopedMockDb) BoundValuesIn(call integrations.CallRound) integrations.BoundValues {

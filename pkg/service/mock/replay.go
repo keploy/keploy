@@ -350,6 +350,15 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// window is derived from (recordedTestWindows).
 	decoded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
 	filtered, unfiltered = models.AgentBound(filtered), models.AgentBound(unfiltered)
+	// Under the proven switch, less the recordings the set's mappings mark
+	// covered (models.MockEntry.CoveredBy): the recording each names
+	// answers its calls in each round of its series.
+	if provenswitch.On() {
+		if filtered, unfiltered, err = m.leaveCoveredOut(ctx, name, filtered, unfiltered); err != nil {
+			utils.LogError(m.logger, err, "refusing to replay", zap.String("mock-set", name))
+			return err
+		}
+	}
 	loaded := len(filtered) + len(unfiltered)
 	// The recording this run replays, for the receipt: read after Pull, so in
 	// enterprise it is the registry's copy that was actually served.
@@ -1063,6 +1072,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		Consumed:        counts.consumed,
 		Missed:          counts.missed,
 		MissedData:      provenCount(counts.missedData),
+		MissedWhy:       counts.missesUnread,
 		Tests:           tests,
 		Bypass:          bypass,
 		Isolated:        isolated,
@@ -1546,12 +1556,21 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 	}
 	worker := workerSlices(served, pool)
 	repeats := namedRepeatReads(name, httpint.NewRepeatReadNoise(m.matchNoise(name)), table, loaded)
+	once := onceSeries(served, worker)
+	ordered := inRecordOrder(workerSeries(served, worker), decoded)
+	every := everySeries(served, worker, once)
+	gates := seriesGates(served, worker, ordered)
 	startupRules := hasDeclaredStartupRule(mp)
+	bgMongo, bgHTTP := uncoveredBackgroundRules(mp, decoded, m.config.Mock.BackgroundMongo, m.config.Mock.BackgroundHTTP, m.config.Mock.BackgroundRulesFilter)
 	var pushErr error
-	if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
-		pushErr = pp2.PushProvenTableWithStartupRules(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm, startupRules)
+	if pp4, ok := m.instrumentation.(ProvenTableWithBackgroundRulesPusher); ok {
+		pushErr = pp4.PushProvenTableWithBackgroundRules(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), ordered, declaredSources(served, loaded), once, every, gates, m.config.Mock.TimeForm, startupRules, bgMongo, bgHTTP)
+	} else if pp3, ok := m.instrumentation.(ProvenTableWithBackgroundMongoPusher); ok {
+		pushErr = pp3.PushProvenTableWithBackgroundMongo(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), ordered, declaredSources(served, loaded), once, every, gates, m.config.Mock.TimeForm, startupRules, bgMongo)
+	} else if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
+		pushErr = pp2.PushProvenTableWithStartupRules(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), ordered, declaredSources(served, loaded), once, every, gates, m.config.Mock.TimeForm, startupRules)
 	} else {
-		pushErr = pp.PushProvenTable(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm)
+		pushErr = pp.PushProvenTable(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), ordered, declaredSources(served, loaded), once, every, gates, m.config.Mock.TimeForm)
 	}
 	if pushErr != nil {
 		return refuse("its agent refused the per-test table: " + pushErr.Error())
@@ -1913,6 +1932,26 @@ func hasDeclaredStartupRule(mp *models.Mapping) bool {
 	return false
 }
 
+// uncoveredBackgroundRules selects only declared background rules that have
+// zero covering worker: or startup: entries in mp and decoded. Coverage is
+// evaluated exclusively by filter (e.g. enterprise CLI's
+// umjudge.UncoveredBackgroundRules), which checks per-(rule, collection) and
+// per-HTTP-rule coverage and fails closed on missing or unreadable mocks.
+// When mp or filter is nil, this fails closed and returns nil for both
+// protocols so uncovered rules are never pushed without full coverage checks.
+func uncoveredBackgroundRules(
+	mp *models.Mapping,
+	decoded []*models.Mock,
+	mongoRules []models.BackgroundMongoRule,
+	httpRules []models.BackgroundHTTPRule,
+	filter func(*models.Mapping, []*models.Mock) ([]models.BackgroundMongoRule, []models.BackgroundHTTPRule),
+) ([]models.BackgroundMongoRule, []models.BackgroundHTTPRule) {
+	if mp == nil || filter == nil {
+		return nil, nil
+	}
+	return filter(mp, decoded)
+}
+
 // withoutSourceBoundWorkerSeries returns a shallow copy of mp omitting from
 // Worker any entry that declares dynamic sources (e.Sources — kind: clock or
 // kind: minted rules evaluated only under KEPLOY_PROVEN=1) together with any
@@ -2056,9 +2095,10 @@ func workerTrails(mp *models.Mapping, worker map[string][]string, table map[stri
 
 // workerSeries is, by series (models.MockEntry.Series), the names of the
 // recordings of mp's worker scope a declared rule placed, in the order
-// worker: lists them, which is the order they were placed in: only a name
-// worker serves (a name the agent does not hold answers nothing). nil when
-// no served entry has a series.
+// worker: lists them: only a name worker serves (a name the agent does not
+// hold answers nothing). nil when no served entry has a series. That order
+// is the one the entries were moved there in, not the one they were
+// recorded in (inRecordOrder).
 func workerSeries(mp *models.Mapping, worker map[string][]string) map[string][]string {
 	if mp == nil {
 		return nil
@@ -2080,6 +2120,32 @@ func workerSeries(mp *models.Mapping, worker map[string][]string) map[string][]s
 		out[e.Series] = append(out[e.Series], e.Name)
 	}
 	return out
+}
+
+// inRecordOrder is series with each series' names in the order their
+// recordings were made: by the request time (ReqTimestampMock) of decoded's
+// recording of each name, a tie keeping the listed order, a name decoded
+// holds no recording of sorting as the zero time. The agent answers a
+// series' repeats with its last name (MockManager.SetPoolSeries), and a
+// parser's walk of the series' call saturates on its latest recording (the
+// HTTP parser's servedWalk): the two name one recording only in this order.
+// worker: lists a series in the order its entries were moved there, which
+// is not the recorded one when the entries carry no recorded time (the
+// move's sort by it then keeps the judge's order, by name, where
+// "mock-10007" sorts before "mock-9861"): the agent then offered the
+// earlier recording again while the walk held out for the latest, and the
+// repeats missed.
+func inRecordOrder(series map[string][]string, decoded []*models.Mock) map[string][]string {
+	at := make(map[string]time.Time, len(decoded))
+	for _, mk := range decoded {
+		if mk != nil {
+			at[mk.Name] = mk.Spec.ReqTimestampMock
+		}
+	}
+	for _, names := range series {
+		slices.SortStableFunc(names, func(a, b string) int { return at[a].Compare(at[b]) })
+	}
+	return series
 }
 
 // onceSeries is, of workerSeries(mp, worker), the series one entry of
@@ -2104,6 +2170,116 @@ func onceSeries(mp *models.Mapping, worker map[string][]string) []string {
 		}
 	}
 	slices.Sort(out)
+	return out
+}
+
+// everySeries is, of once (onceSeries(mp, worker)), the interval after
+// which each series answers again (models.MockEntry.Every), as a Go
+// duration: the longest one a served entry of the series says, the
+// stricter serving, as Due's is. An entry whose Every does not parse as a
+// positive duration says none, and a series none of whose entries says one
+// answers once in the run. nil when none.
+func everySeries(mp *models.Mapping, worker map[string][]string, once []string) map[string]string {
+	if mp == nil || len(once) == 0 {
+		return nil
+	}
+	served := map[string]bool{}
+	for _, names := range workerSeries(mp, worker) {
+		for _, n := range names {
+			served[n] = true
+		}
+	}
+	longest := map[string]time.Duration{}
+	for _, e := range mp.Worker {
+		if e.Every == "" || !served[e.Name] || !slices.Contains(once, e.Series) {
+			continue
+		}
+		if d, err := time.ParseDuration(e.Every); err == nil && d > longest[e.Series] {
+			longest[e.Series] = d
+		}
+	}
+	var out map[string]string
+	for id, d := range longest {
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[id] = d.String()
+	}
+	return out
+}
+
+// seriesGates is, by series of workerSeries, the recordings whose serving
+// in the run opens and closes it (models.MockEntry.OpenedBy, ClosedBy):
+// the agent serves a part of a trailing series whose recorded answer
+// changed part-way only after the trailed test's write that opened it,
+// and the part before only until then. A series' gate is its first
+// served entry's that names one. Of a read series it also names the
+// state-changing writes its last answer caused (againClosers, of ordered:
+// workerSeries in the agent's placement order, inRecordOrder). nil when
+// none does.
+func seriesGates(mp *models.Mapping, worker map[string][]string, ordered map[string][]string) map[string]models.SeriesGate {
+	if mp == nil {
+		return nil
+	}
+	served := map[string]bool{}
+	for _, names := range workerSeries(mp, worker) {
+		for _, n := range names {
+			served[n] = true
+		}
+	}
+	var out map[string]models.SeriesGate
+	for _, e := range mp.Worker {
+		if e.OpenedBy == "" && e.ClosedBy == "" || !served[e.Name] {
+			continue
+		}
+		if _, ok := out[e.Series]; ok {
+			continue
+		}
+		if out == nil {
+			out = map[string]models.SeriesGate{}
+		}
+		out[e.Series] = models.SeriesGate{OpenedBy: e.OpenedBy, ClosedBy: e.ClosedBy}
+	}
+	for id, closers := range againClosers(mp, served, ordered) {
+		if out == nil {
+			out = map[string]models.SeriesGate{}
+		}
+		g := out[id]
+		g.AgainClosedBy = closers
+		out[id] = g
+	}
+	return out
+}
+
+// againClosers is, by read series of ordered (every entry of it says
+// models.MockEntry.Read), the served worker entries that are
+// state-changing writes (neither Read nor Unchanged) whose CausedBy names
+// the series' last recording in ordered, the one the agent answers the
+// series' repeats with (models.SeriesGate.AgainClosedBy): once the run
+// served one, that answer lists what the write changed, and the recording
+// holds no later answer. In mp.Worker order; nil when none.
+func againClosers(mp *models.Mapping, served map[string]bool, ordered map[string][]string) map[string][]string {
+	byName := make(map[string]models.MockEntry, len(mp.Worker))
+	for _, e := range mp.Worker {
+		byName[e.Name] = e
+	}
+	lastOf := map[string]string{}
+	for id, names := range ordered {
+		if len(names) > 0 && !slices.ContainsFunc(names, func(n string) bool { return !byName[n].Read }) {
+			lastOf[names[len(names)-1]] = id
+		}
+	}
+	var out map[string][]string
+	for _, e := range mp.Worker {
+		id, ok := lastOf[e.CausedBy]
+		if !ok || !served[e.Name] || e.Read || e.Unchanged {
+			continue
+		}
+		if out == nil {
+			out = map[string][]string{}
+		}
+		out[id] = append(out[id], e.Name)
+	}
 	return out
 }
 
@@ -2916,6 +3092,12 @@ func (m *mockService) settleRun(ctx context.Context) error {
 	return nil
 }
 
+// missListShortNext is the summary's next step where the agent answered
+// both reads but said its list of the calls no mock answered is incomplete
+// (models.ErrUnmatchedCallsUnread), and why: the reason it gave is what to
+// look into, not a stop it never made.
+const missListShortNext = "keploy's agent answered, but its list of the calls no mock answered is incomplete, for the reason given, so the run is not judged on it; the misses it did read are listed below: fix what the reason names, and those misses, then run again"
+
 // composeUnsettled is why a proven replay under docker compose is not judged
 // when the agent's account (models.MockOutcome) does not say it finished its
 // end of the run as it stopped: why, its own word for its failure, or "" for
@@ -3081,6 +3263,13 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 			// stops, and what needs explaining is why this one did not.
 			summary = append(summary, zap.NamedError("reason", consumedErr))
 			next = "the keploy-agent container writes what it served and missed as compose stops it; check its logs above for why this one did not, and that its image is the one this keploy version runs"
+		} else if consumedErr == nil && errors.Is(missesErr, models.ErrUnmatchedCallsUnread) {
+			// The agent answered both reads; what is short is its list of
+			// the calls no mock answered, and it said why. That is what to
+			// look into, not a stop the agent never made; the cause was
+			// named only at debug level before.
+			summary = append(summary, zap.NamedError("reason", missesErr))
+			next = missListShortNext
 		}
 		m.logger.Warn("mock replay summary (incomplete: the agent did not report the whole outcome)",
 			append(summary, zap.String("next_step", next))...)

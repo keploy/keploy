@@ -398,6 +398,20 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "this keploy agent cannot serve a set's worker: calls in a test's window", http.StatusNotImplemented)
 			return
 		}
+		// Declared kind: background Mongo and HTTP rules (proven switch only):
+		// every table sets them (an empty slice clears any previous set's rules).
+		if bms, ok := a.svc.(scopeBackgroundMongoSetter); ok {
+			if err := bms.SetScopeBackgroundMongo(r.Context(), req.BackgroundMongo); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if bhs, ok := a.svc.(scopeBackgroundHTTPSetter); ok {
+			if err := bhs.SetScopeBackgroundHTTP(r.Context(), req.BackgroundHTTP); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
 		// Which of the worker scope are the reads of tests the replay's gate
 		// skips, said by every table too. An agent that cannot tell them
 		// serves them as the rest of the worker scope, failing closed: they
@@ -444,6 +458,34 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 			served = append(served, models.ScopeTableServedOnce)
 		} else if len(req.Once) > 0 {
 			http.Error(w, "this keploy agent cannot serve a series of recordings once in a run", http.StatusNotImplemented)
+			return
+		}
+		// The interval after which a once series answers again. Every
+		// table says them, an empty one too. An agent that cannot serve
+		// them refuses a table that has one: it would answer such a series
+		// once in the run, and its next round's calls would miss.
+		if es, ok := a.svc.(scopeEverySetter); ok {
+			if err := es.SetScopeEvery(r.Context(), req.Every); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			served = append(served, models.ScopeTableServedEvery)
+		} else if len(req.Every) > 0 {
+			http.Error(w, "this keploy agent cannot serve a once series again after an interval", http.StatusNotImplemented)
+			return
+		}
+		// The parts of a trailing series whose answer changed part-way.
+		// Every table says them, an empty one too. An agent that cannot
+		// serve them refuses a table that has one: it would serve a later
+		// part's answer before the write that made it was served.
+		if gs, ok := a.svc.(scopeGatesSetter); ok {
+			if err := gs.SetScopeGates(r.Context(), req.Gates); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			served = append(served, models.ScopeTableServedGates, models.ScopeTableServedAgainGates)
+		} else if len(req.Gates) > 0 {
+			http.Error(w, "this keploy agent cannot serve a part of a series only after the write that opens it", http.StatusNotImplemented)
 			return
 		}
 		// The sources rules declared in keploy.yml give fields of the
@@ -539,6 +581,18 @@ type scopeStartupRulesSetter interface {
 	SetScopeStartupRules(ctx context.Context, on bool) error
 }
 
+// scopeBackgroundMongoSetter installs a replay's declared kind: background
+// Mongo rules (models.ScopeTableReq.BackgroundMongo).
+type scopeBackgroundMongoSetter interface {
+	SetScopeBackgroundMongo(ctx context.Context, rules []models.BackgroundMongoRule) error
+}
+
+// scopeBackgroundHTTPSetter installs a replay's declared kind: background
+// HTTP rules (models.ScopeTableReq.BackgroundHTTP).
+type scopeBackgroundHTTPSetter interface {
+	SetScopeBackgroundHTTP(ctx context.Context, rules []models.BackgroundHTTPRule) error
+}
+
 // scopeSkippedReadsSetter installs which of a replay's worker scope are the
 // reads of tests its gate skips, each with the skipped test that lists it
 // (models.ScopeTableReq.SkippedReads, proven wire).
@@ -563,6 +617,20 @@ type scopeSeriesSetter interface {
 // answer once in the run (models.ScopeTableReq.Once, proven wire).
 type scopeOnceSetter interface {
 	SetScopeOnce(ctx context.Context, once []string) error
+}
+
+// scopeEverySetter installs, by once series of a replay, the interval
+// after which its recordings answer again (models.ScopeTableReq.Every,
+// proven wire).
+type scopeEverySetter interface {
+	SetScopeEvery(ctx context.Context, every map[string]string) error
+}
+
+// scopeGatesSetter installs, by series of a replay, the recordings whose
+// serving opens and closes the series (models.ScopeTableReq.Gates,
+// proven wire).
+type scopeGatesSetter interface {
+	SetScopeGates(ctx context.Context, gates map[string]models.SeriesGate) error
 }
 
 // scopeSourcesSetter installs, by recording name, the sources rules

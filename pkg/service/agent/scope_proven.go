@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -143,6 +144,12 @@ type provenWire struct {
 	// models.ScopeTableReq.Once), which SetScopePool hands the proxy before
 	// the series. nil when the table had none.
 	once []string
+	// every is, by once series, the interval after which its recordings
+	// answer again (models.ScopeTableReq.Every, SetScopeEvery).
+	every map[string]time.Duration
+	// gates is, by series, the recordings whose serving opens and closes
+	// it (models.ScopeTableReq.Gates, SetScopeGates).
+	gates map[string]models.SeriesGate
 	// sources is, in a replay, by recording name, the sources rules
 	// declared in keploy.yml give fields of its request (the CLI's scope
 	// table, models.ScopeTableReq.Sources), which SetScopePool hands the
@@ -171,6 +178,16 @@ type provenWire struct {
 	// the table had none.
 	background       []string
 	stagedBackground []string
+	// backgroundMongo is the set's declared kind: background Mongo rules
+	// (models.ScopeTableReq.BackgroundMongo), forwarded to the proxy on
+	// staging for miss classification of rare unrecorded periodic sweepers.
+	backgroundMongo       []models.BackgroundMongoRule
+	stagedBackgroundMongo []models.BackgroundMongoRule
+	// backgroundHTTP is the set's declared kind: background HTTP rules
+	// (models.ScopeTableReq.BackgroundHTTP), forwarded to the proxy on
+	// staging for miss classification of rare unrecorded periodic HTTP polls.
+	backgroundHTTP       []models.BackgroundHTTPRule
+	stagedBackgroundHTTP []models.BackgroundHTTPRule
 	// stagedStartup is the plain startup: names the last staging handed the
 	// proxy (plainStartupNames: the background less the worker scope then,
 	// models.MockFilterParams.StartupMocks): a worker scope that changes
@@ -232,6 +249,9 @@ type provenWire struct {
 	// closed: the run's windows were read at its end; nothing more is
 	// claimed or begun until the next session resets the wire.
 	closed bool
+	// watches is how many watches for an open test's process exiting run
+	// (watchGoneLocked): one at most.
+	watches int
 	// topology is where the run's calls to local listeners went (LIVE and
 	// mocked-local rows, NoteLive and NoteMocked).
 	topology topologyRows
@@ -499,7 +519,9 @@ func (a *Agent) resetSession(ctx context.Context) error {
 	a.provenMu.Lock()
 	left := a.leftLossesLocked(taken)
 	workers := a.workerIDs()
-	a.proven = provenWire{losses: losses}
+	// A watch that runs (watchGoneLocked) watches the new session's tests:
+	// it ends once none is open.
+	a.proven = provenWire{losses: losses, watches: a.proven.watches}
 	session := a.session
 	a.session++
 	next := a.session
@@ -797,6 +819,8 @@ func (a *Agent) SetScopePool(ctx context.Context, pool map[string][]string) erro
 	trails := maps.Clone(a.proven.trails)
 	series := maps.Clone(a.proven.series)
 	once := slices.Clone(a.proven.once)
+	every := maps.Clone(a.proven.every)
+	gates := maps.Clone(a.proven.gates)
 	sources := maps.Clone(a.proven.sources)
 	timeForm := a.proven.timeForm
 	a.provenMu.Unlock()
@@ -813,6 +837,22 @@ func (a *Agent) SetScopePool(ctx context.Context, pool map[string][]string) erro
 		}
 	} else if len(once) > 0 {
 		return errors.New("this keploy agent's proxy cannot serve a series of recordings once in a run")
+	}
+	// So do their intervals (MockManager.SetPoolEvery).
+	if es, ok := a.Proxy.(coreAgent.PoolEverySetter); ok {
+		if err := es.SetPoolEvery(every); err != nil {
+			return err
+		}
+	} else if len(every) > 0 {
+		return errors.New("this keploy agent's proxy cannot serve a once series again after an interval")
+	}
+	// So do their gates (MockManager.SetPoolGates).
+	if gs, ok := a.Proxy.(coreAgent.PoolGatesSetter); ok {
+		if err := gs.SetPoolGates(gates); err != nil {
+			return err
+		}
+	} else if len(gates) > 0 {
+		return errors.New("this keploy agent's proxy cannot serve a part of a series only after the write that opens it")
 	}
 	if ss, ok := a.Proxy.(coreAgent.PoolSeriesSetter); ok {
 		if err := ss.SetPoolSeries(series); err != nil {
@@ -964,6 +1004,59 @@ func (a *Agent) SetScopeOnce(ctx context.Context, once []string) error {
 	return nil
 }
 
+// SetScopeEvery installs, by once series of a replay, the interval after
+// which its recordings answer again (models.ScopeTableReq.Every), which
+// the pool slices sent next hand the proxy (SetScopePool). An interval
+// that does not parse as a positive Go duration is refused, as is an id
+// that is empty. None leaves the set none, never the previous set's. A
+// proxy that cannot serve them refuses some: the CLI refuses an agent
+// that does not acknowledge them.
+func (a *Agent) SetScopeEvery(ctx context.Context, every map[string]string) error {
+	if _, ok := a.Proxy.(coreAgent.PoolEverySetter); !ok && len(every) > 0 {
+		return errors.New("this keploy agent's proxy cannot serve a once series again after an interval")
+	}
+	parsed := make(map[string]time.Duration, len(every))
+	for id, s := range every {
+		d, err := time.ParseDuration(s)
+		if id == "" || err != nil || d <= 0 {
+			return fmt.Errorf("the scope table's every for series %q is %q, not a positive Go duration such as 5m", id, s)
+		}
+		parsed[id] = d
+	}
+	if err := a.wire.lock(ctx); err != nil {
+		return err
+	}
+	defer a.wire.unlock()
+	a.provenMu.Lock()
+	a.proven.every = parsed
+	a.provenMu.Unlock()
+	return nil
+}
+
+// SetScopeGates installs, by series of a replay, the recordings whose
+// serving in the run opens and closes it (models.ScopeTableReq.Gates),
+// which SetScopePool hands the proxy before the series. A gate that names
+// no recording, or a series id that is empty, is refused: the table is
+// not what the CLI sends.
+func (a *Agent) SetScopeGates(ctx context.Context, gates map[string]models.SeriesGate) error {
+	if _, ok := a.Proxy.(coreAgent.PoolGatesSetter); !ok && len(gates) > 0 {
+		return errors.New("this keploy agent's proxy cannot serve a part of a series only after the write that opens it")
+	}
+	for id, g := range gates {
+		if id == "" || g.OpenedBy == "" && g.ClosedBy == "" || g.OpenedBy != "" && g.OpenedBy == g.ClosedBy {
+			return fmt.Errorf("the scope table's gate for series %q (opened by %q, closed by %q) names no recording, or one that both opens and closes it", id, g.OpenedBy, g.ClosedBy)
+		}
+	}
+	if err := a.wire.lock(ctx); err != nil {
+		return err
+	}
+	defer a.wire.unlock()
+	a.provenMu.Lock()
+	a.proven.gates = maps.Clone(gates)
+	a.provenMu.Unlock()
+	return nil
+}
+
 // SetScopeWorker installs each key's worker scope for a replay
 // (models.ScopeTableReq.Worker): the names of its pool slice the set's
 // worker: lists. The pool slices sent next serve them (SetScopePool): from
@@ -1051,15 +1144,53 @@ func (a *Agent) SetScopeStartupRules(ctx context.Context, on bool) error {
 	return nil
 }
 
+// SetScopeBackgroundMongo installs the set's declared kind: background Mongo
+// rules (models.ScopeTableReq.BackgroundMongo) for replay miss classification.
+// None clears any previous set's rules. A set already staged with different
+// rules is staged again before it is served.
+func (a *Agent) SetScopeBackgroundMongo(ctx context.Context, rules []models.BackgroundMongoRule) error {
+	if err := a.wire.lock(ctx); err != nil {
+		return err
+	}
+	defer a.wire.unlock()
+	cloned := models.CloneBackgroundMongoRules(rules)
+	a.provenMu.Lock()
+	a.proven.backgroundMongo = cloned
+	if a.proven.staged && !reflect.DeepEqual(a.proven.stagedBackgroundMongo, cloned) {
+		a.proven.staged = false
+	}
+	a.provenMu.Unlock()
+	return nil
+}
+
+// SetScopeBackgroundHTTP installs the set's declared kind: background HTTP
+// rules (models.ScopeTableReq.BackgroundHTTP) for replay miss classification.
+// None clears any previous set's rules. A set already staged with different
+// rules is staged again before it is served.
+func (a *Agent) SetScopeBackgroundHTTP(ctx context.Context, rules []models.BackgroundHTTPRule) error {
+	if err := a.wire.lock(ctx); err != nil {
+		return err
+	}
+	defer a.wire.unlock()
+	cloned := models.CloneBackgroundHTTPRules(rules)
+	a.provenMu.Lock()
+	a.proven.backgroundHTTP = cloned
+	if a.proven.staged && !reflect.DeepEqual(a.proven.stagedBackgroundHTTP, cloned) {
+		a.proven.staged = false
+	}
+	a.provenMu.Unlock()
+	return nil
+}
+
 // evidenceText is evidenceReason with what the agent holds for it: in a
 // replay, the recordings of the calls the test never made, the skipped
 // test of each read the replay's gate skips, and the set's flags; in a
 // record, none.
 func (a *Agent) evidenceText(id string, ev *models.ScopeEvidence, beganAt time.Time) string {
 	if !a.replaying() {
-		return evidenceReason(id, ev, nil, beganAt, nil, scopeSet{})
+		return evidenceReasonIn(id, ev, nil, beganAt, nil, models.RecordTestsFile, scopeSet{})
 	}
-	return evidenceReason(id, ev, a.mocksFound(ev.Unconsumed), beganAt, a.skippedReadTests(), a.scopeSetFlags())
+	return evidenceReasonIn(id, ev, a.mocksFound(ev.Unconsumed), beganAt, a.skippedReadTests(), models.ReplayTestsFile, a.scopeSetFlags())
 }
 
 // skippedReadTests is a copy of the skipped test of each read the replay's
@@ -1730,6 +1861,9 @@ func (a *Agent) ProvenBegin(ctx context.Context, req models.ScopeReq) (models.Sc
 		a.proven.open = map[uint32]scopeTest{}
 	}
 	a.proven.open[worker] = scopeTest{id: id, start: boundaryTime(at), epoch: epoch} // its window's start (BeginScopeAt)
+	// Failed as soon as its process is seen gone, not at the next claim or
+	// the run's final read (reapGone).
+	a.watchGoneLocked()
 	if from != nil {
 		if a.proven.openFrom == nil {
 			a.proven.openFrom = map[string]models.CaptureLosses{}
@@ -3026,9 +3160,27 @@ func (a *Agent) takeChargedMisses() []models.UnmatchedCall {
 // text touches its last word: pasted as printed, a shell reads every flag
 // value as the set's, not with a period or a semicolon on it.
 func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*models.Mock, beganAt time.Time, skippedOf map[string]string, set scopeSet) string {
+	return evidenceReasonIn(id, ev, mocks, beganAt, skippedOf, models.ReplayTestsFile, set)
+}
+
+// evidenceReasonIn is evidenceReason for a run whose per-test results go to
+// results (models.ReplayTestsFile, models.RecordTestsFile): the evidence
+// there is whole, and the reason says so where it lists less of it
+// (missesListedWhole). A miss's line names the recording it is closest to
+// (missDiffersText); where a line names a field no reason of its own
+// excuses, the reason says once that such a field was compared with its
+// recorded value (comparedText).
+func evidenceReasonIn(id string, ev *models.ScopeEvidence, mocks map[string]*models.Mock, beganAt time.Time, skippedOf map[string]string, results string, set scopeSet) string {
 	var what []string
+	// compared is, by line of what, whether the line names a field of a
+	// call that was compared with its recorded value (comparedField).
+	var compared []bool
+	add := func(line string, m *models.UnmatchedCall) {
+		what = append(what, line)
+		compared = append(compared, m != nil && comparedField(*m))
+	}
 	for _, c := range ev.Incomplete {
-		what = append(what, "keploy could not capture a connection to "+c.Destination+" ("+c.Why+")")
+		add("keploy could not capture a connection to "+c.Destination+" ("+c.Why+")", nil)
 	}
 	// A miss whose call was made before the test began being served is no
 	// call of the test's, whatever kind it was filed with: one another test
@@ -3054,29 +3206,35 @@ func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*model
 			}
 		}
 	}
+	// whole is whether the lines name every field of every call that
+	// missed: a line names at most differsMost of a call's fields.
+	whole := true
 	for _, m := range ev.Misses {
 		if before(m) {
 			// Where it was made is not known: a miss is filed by the view
 			// served when it is filed, which may be after its own test.
-			what = append(what, missText(m)+", made before this one began, had no recorded answer"+missWhyText(m, skippedOf))
+			add(missText(m)+", made before this one began, had no recorded answer"+missWhyText(m, skippedOf), &m)
+			whole = whole && len(models.FieldShapes(m.Differs)) <= differsMost
 			continue
 		}
 		switch m.Kind {
 		case models.MissExtraCall:
 			call := missText(m)
 			if n, ok := extra[call]; ok {
-				what = append(what, extraCallText(call, m.Recorded, n, skippedBy[call], skippedOf))
+				add(extraCallText(call, m.Recorded, n, skippedBy[call], skippedOf), nil)
 				delete(extra, call)
 			}
+			continue
 		case models.MissOutsideTest:
 			if !beganAt.IsZero() && !m.At.IsZero() {
-				what = append(what, missText(m)+", made as this test ended, had no recorded answer"+missWhyText(m, skippedOf))
-				continue
+				add(missText(m)+", made as this test ended, had no recorded answer"+missWhyText(m, skippedOf), &m)
+				break
 			}
-			what = append(what, missText(m)+", made outside every test before this one began, had no recorded answer"+missWhyText(m, skippedOf))
+			add(missText(m)+", made outside every test before this one began, had no recorded answer"+missWhyText(m, skippedOf), &m)
 		default:
-			what = append(what, missText(m)+" had no recorded answer"+missWhyText(m, skippedOf))
+			add(missText(m)+" had no recorded answer"+missWhyText(m, skippedOf), &m)
 		}
+		whole = whole && len(models.FieldShapes(m.Differs)) <= differsMost
 	}
 	unmade := append([]string(nil), ev.Unconsumed...)
 	sort.Strings(unmade)
@@ -3088,7 +3246,7 @@ func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*model
 	for _, n := range unmade {
 		m := mocks[n]
 		if !m.IsAuthored() {
-			what = append(what, "recorded call "+mockText(n, m)+" was never made")
+			add("recorded call "+mockText(n, m)+" was never made", nil)
 			continue
 		}
 		authored = append(authored, n)
@@ -3096,7 +3254,7 @@ func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*model
 		if a := m.Spec.Authored; a != nil && a.Reason != "" {
 			line += " (" + strconv.Quote(strings.Join(strings.Fields(a.Reason), " ")) + ")"
 		}
-		what = append(what, line)
+		add(line, nil)
 	}
 	if t := ev.CaptureIncomplete.Text(); t != "" {
 		if len(what) == 0 {
@@ -3108,10 +3266,13 @@ func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*model
 		}
 		// First: it says why the rest of the evidence may be short.
 		what = append([]string{t}, what...)
+		compared = append([]bool{false}, compared...)
 	}
 	const most = 5
 	if len(what) > most {
 		what = append(what[:most], fmt.Sprintf("and %d more", len(what)-most))
+		compared = compared[:most]
+		whole = false
 	}
 	if len(ev.Misses) == 0 && len(ev.Unconsumed) == 0 {
 		// Only connections keploy could not capture: each says what to
@@ -3119,6 +3280,12 @@ func evidenceReason(id string, ev *models.ScopeEvidence, mocks map[string]*model
 		return "keploy: " + strings.Join(what, "; ") + "."
 	}
 	head := "keploy: " + strings.Join(what, "; ") + "."
+	if slices.Contains(compared, true) {
+		head += " " + comparedText
+	}
+	if !whole {
+		head += " " + missesListedWhole(results)
+	}
 	if whys := missWhys(ev.Misses, before, most); len(whys) > 0 {
 		// The full round's reasons, one line each, before what to do: they
 		// are what tells an intended change from a flaky one.
@@ -3306,6 +3473,10 @@ func missWhyText(m models.UnmatchedCall, skippedOf map[string]string) string {
 // application's clock the call does not carry): " (body.since differs:
 // body.since was learned as ...)", a few of them and how many more
 // (models.NamedWhys). Neither names a value.
+//
+// It begins with the recording the fields were compared with, where the
+// miss names one (models.UnmatchedCall.ClosestMock, a recording's name in
+// the set's mock file): " (closest recording mock-12: body.since differs)".
 func missDiffersText(m models.UnmatchedCall) string {
 	t := differsText(models.FieldShapes(m.Differs))
 	var whys []string
@@ -3315,28 +3486,66 @@ func missDiffersText(m models.UnmatchedCall) string {
 	whys = models.NamedWhys(whys)
 	switch {
 	case len(whys) == 0:
-		return t
 	case t == "":
-		return " (" + strings.Join(whys, "; ") + ")"
+		t = " (" + strings.Join(whys, "; ") + ")"
+	default:
+		t = strings.TrimSuffix(t, ")") + ": " + strings.Join(whys, "; ") + ")"
 	}
-	return strings.TrimSuffix(t, ")") + ": " + strings.Join(whys, "; ") + ")"
+	if t == "" || m.ClosestMock == "" {
+		return t
+	}
+	return " (closest recording " + m.ClosestMock + ": " + strings.TrimPrefix(t, " (")
 }
+
+// differsMost is how many of a miss's differing fields its line names by
+// name (differsText); the rest it counts.
+const differsMost = 3
 
 // differsText names, for a miss's reason, the fields in which the call
 // differed from its closest recording: " (body.amount differs)", " (host and
 // header.accept differ)", " (a, b, c and 2 more differ)"; "" for none.
 func differsText(fields []string) string {
-	const most = 3
 	switch n := len(fields); {
 	case n == 0:
 		return ""
 	case n == 1:
 		return " (" + fields[0] + " differs)"
-	case n <= most:
+	case n <= differsMost:
 		return " (" + strings.Join(fields[:n-1], ", ") + " and " + fields[n-1] + " differ)"
 	default:
-		return fmt.Sprintf(" (%s and %d more differ)", strings.Join(fields[:most], ", "), n-most)
+		return fmt.Sprintf(" (%s and %d more differ)", strings.Join(fields[:differsMost], ", "), n-differsMost)
 	}
+}
+
+// comparedText is what a failed test's reason says, once, when a line of it
+// names a field of a call that was compared with its recorded value
+// (comparedField).
+const comparedText = "Each field said to differ with no reason after it was compared with its recorded value: nothing keploy learned or keploy.yml declares excuses a change there."
+
+// comparedField reports whether m differs from its closest recording in a
+// field the replay gave no reason of its own for (models.FieldReason, as
+// missDiffersText names them): a field it compared with its recorded value.
+// A miss record's full round gave a reason for (models.UnmatchedCall.Reason)
+// is said by that reason, below the calls (missWhys), not by comparedText.
+func comparedField(m models.UnmatchedCall) bool {
+	if m.Reason != "" {
+		return false
+	}
+	reasons := models.FieldReasonShapes(m.FieldReasons)
+	for _, f := range models.FieldShapes(m.Differs) {
+		if !slices.ContainsFunc(reasons, func(r models.FieldReason) bool { return r.Field == f }) {
+			return true
+		}
+	}
+	return false
+}
+
+// missesListedWhole is what a failed test's reason says when it lists less
+// than every call that missed or every field one differs in: where the
+// evidence is whole (results: models.ReplayTestsFile, models.RecordTestsFile).
+// It names a file, never a value.
+func missesListedWhole(results string) string {
+	return "Every call that missed, its closest recording and each field it differs in are under this test's evidence.misses in the set's " + results + "."
 }
 
 func mockText(name string, m *models.Mock) string {

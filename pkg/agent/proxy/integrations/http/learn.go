@@ -465,6 +465,26 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 	}
 }
 
+// servedClocks are the leaves of a call's request, answered with m as an
+// exact match, that hold a read of the application's clock, by leaf path:
+// those m's earlier learning and keploy.yml's clock rules name (clocksWith:
+// what the strict comparison checks each such leaf by), and over them those
+// the call's own learn step learned (learned). learn.Named marks them on
+// the exchange the tracker keeps (Seen.Clock, Seen.Offset), so a later
+// call's learn step reads a moment sent there as a read of the clock, as it
+// reads one a paired call's learn step learned: an exact match learns
+// nothing, so learned alone would leave the place unmarked, and a moment it
+// shares with a later read a carried value of two sources.
+func (n learnNoise) servedClocks(m *models.Mock, learned map[string]models.ClockOffset) map[string]models.ClockOffset {
+	known := clocksWith(m, n.declaredRules)
+	if len(known) == 0 {
+		return learned
+	}
+	out := maps.Clone(known)
+	maps.Copy(out, learned)
+	return out
+}
+
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
@@ -596,6 +616,19 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 		return true, true
 	}
 	both := inRec && inLive
+	sent := ""
+	if inLive {
+		sent = live.Value
+	}
+	if !guarded && inRec && ref.Path == cookieLeaf && pairsAsLearned(k.learned, rec.Value, sent) {
+		// Pairs the page sets while its test runs gone from the header,
+		// pairs a race set at another of the race's values, and the
+		// others as recorded (cookieSetByPage, cookieSetByRace). A call
+		// that sends no Cookie header sends no pair: it is excused where
+		// every recorded pair is the page's, and only there, so the leaf
+		// may then be missing (untyped).
+		return true, inLive
+	}
 	switch {
 	case strings.HasPrefix(ref.Noise, "body."):
 		path := strings.TrimPrefix(ref.Noise, "body.")
@@ -1039,9 +1072,11 @@ func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 	r.owner, _ = mockDb.(integrations.TestOwnership)
 	if integrations.ExactServing(mockDb) {
 		// Under exact serving the store alone says what the open test owns:
-		// what its per-test tier shows, as on the bare manager. A worker's
-		// view made before exact serving began passes straight through, and
-		// its allowlist is the scope it was made for, not the open test's.
+		// what its per-test tier shows, as on the bare manager, but for
+		// the background it shows there (scopeReads.inBackground). A
+		// worker's view made before exact serving began passes straight
+		// through, and its allowlist is the scope it was made for, not the
+		// open test's.
 		r.owner = nil
 	}
 	r.windows, _ = mockDb.(integrations.TestWindows)
@@ -1174,11 +1209,14 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 		}
 	}
 	// An own mock that answered and that the store let go since (a per-test
-	// mock is deleted when consumed) is still spent, and still competes.
+	// mock is deleted when consumed) is still spent, and still competes. A
+	// recording the view holds as the background's is no test's own
+	// (candidateOf): one the background answered is not spent as the
+	// test's.
 	if open {
 		var gone []*models.Mock
 		for _, m := range r.answeredMocks() {
-			if !inScope[m.Name] && m.Spec.HTTPReq != nil {
+			if !inScope[m.Name] && m.Spec.HTTPReq != nil && !r.inBackground(m.Name) {
 				gone = append(gone, m)
 			}
 		}
@@ -1204,15 +1242,27 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 	return sc
 }
 
+// inBackground reports whether the view holds the recording name as the
+// background's (integrations.BackgroundMember): the worker scope's or the
+// background pool's, and no test's own.
+func (r scopeReads) inBackground(name string) bool {
+	return r.background != nil && r.background(name)
+}
+
 // candidateOf is m's candidate in r's scope, its parts rp, its destination d
 // and its path masked as the learn step reads them, and whether it is the
 // open test's own; perTestTier says the per-test read holds it.
 func (r scopeReads) candidateOf(m *models.Mock, perTestTier bool, rp httpParts, d, masked string, n learnNoise, pool bool) (learn.Candidate, bool) {
 	own, poolsOwn := ownership(m, perTestTier, r.owner, r.windows, r.inFlight, r.pools)
+	bg := r.inBackground(m.Name)
 	// A protocol-phase mock (a handshake, a token fetch) is never a
 	// test's own: the pool's, answering any number of the test's
-	// requests (design §5.2), and never paired.
-	own = own && r.open && !m.IsProtocolPhase()
+	// requests (design §5.2), and never paired. Nor is a recording the
+	// view holds as the background's (r.inBackground), whatever tier shows
+	// it or window recorded it: the store serves it in any window and
+	// spends it as no test's, so it is never spent as one of the test's
+	// own (a declared series answers on its last again).
+	own = own && r.open && !m.IsProtocolPhase() && !bg
 	spent := own && r.answered(m.Name)
 	c := learn.Candidate{
 		Known:    n.known(m),
@@ -1220,7 +1270,7 @@ func (r scopeReads) candidateOf(m *models.Mock, perTestTier bool, rp httpParts, 
 		// The background's data-plane recordings (integrations.InBackground)
 		// never answer a call one more than the open test recorded
 		// (learn.Candidate.Background).
-		Background: !own && r.open && !m.IsProtocolPhase() && r.background != nil && r.background(m.Name),
+		Background: !own && r.open && !m.IsProtocolPhase() && bg,
 	}
 	if r.sieve.shapes(m, masked, spent) {
 		c.Shape = n.shape(rp, d)
@@ -1703,7 +1753,7 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 // otherwise it is a miss with its reason. It returns the mock to serve, or
 // the miss.
 func (h *HTTP) learnMatch(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, *learnMiss, error) {
-	return h.learnMatchIn(ctx, input, mockDb, n, opts, integrations.CallRound{}, nil)
+	return h.learnMatchIn(ctx, input, mockDb, n, opts, integrations.CallRound{}, nil, nil)
 }
 
 // learnMatchIn is learnMatch, telling call, when set, where the call's first
@@ -1721,7 +1771,12 @@ func (h *HTTP) learnMatch(ctx context.Context, input *req, mockDb integrations.M
 // next test's recording, and what it differs in learned onto it as noise.
 // The zero CallRound (the HTTP parser's own call, whose first pass is its
 // mark, or a store that marks no round) holds the first pass to nothing.
-func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions, mark integrations.CallRound, call *integrations.CallRound) (*models.Mock, *learnMiss, error) {
+//
+// chain, when not nil, is the once chain in progress on the call's
+// connection (learnChain): its next recording answers the call when the
+// call is exactly it, ahead of every other recording of the call, as a
+// replay answers it (chainNext).
+func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions, mark integrations.CallRound, call *integrations.CallRound, chain *learnChain) (*models.Mock, *learnMiss, error) {
 	tracker := learn.TrackerFrom(ctx)
 	live := liveParts(ctx, input)
 	liveShape := n.shape(live, sameDest)
@@ -1767,23 +1822,25 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 		}
 		// Fast path: resolve unspent non-background exact matches in O(1)
 		// amortised via RoundMeta + learnIx without copying every recording
-		// of the view. Any drift, miss, declared-noise rewrite, store
-		// read-back, or boundary diagnostic falls through to readLearnPass
-		// below.
-		if res, err := h.tryExactLearnMatch(ctx, input, mockDb, tracker, live, liveShape, n, opts, mark, call != nil, st); err != nil {
-			return nil, nil, err
-		} else {
-			if res.setCall && call != nil {
-				*call = res.callRound
-			}
-			switch res.step {
-			case fullRoundServed:
-				return res.out, nil, nil
-			case fullRoundMiss:
-				return nil, res.miss, nil
-			case fullRoundRetake:
-				st.retake = true
-				continue
+		// of the view. Any active once-chain, drift, miss, declared-noise
+		// rewrite, store read-back, or boundary diagnostic falls through to
+		// readLearnPass below.
+		if chain == nil || chain.follow.Next == "" {
+			if res, err := h.tryExactLearnMatch(ctx, input, mockDb, tracker, live, liveShape, n, opts, mark, call != nil, st); err != nil {
+				return nil, nil, err
+			} else {
+				if res.setCall && call != nil {
+					*call = res.callRound
+				}
+				switch res.step {
+				case fullRoundServed:
+					return res.out, nil, nil
+				case fullRoundMiss:
+					return nil, res.miss, nil
+				case fullRoundRetake:
+					st.retake = true
+					continue
+				}
 			}
 		}
 		first := call != nil && !st.marked
@@ -1909,6 +1966,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 		}
 
 		readEarlier := earlier
+		// pairShape is the call as Pair paired it: liveShape, or, for a
+		// call that sends no Cookie header, one that sends it with no
+		// pair (pairedWithoutCookie).
+		pairShape := liveShape
 		// classify reads what drift, leaves of the call that drifted from m
 		// (c, its candidate; own, the test's own), carry, as a paired call's
 		// are read (learn.ClassifyGiven): m with its answer read back, and the
@@ -1969,6 +2030,32 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				}
 				w = oc.Window(input.arrived)
 			}
+			// A Cookie header is read pair by pair (cookiePairsLearned): a
+			// pair the page itself set while its test ran that the call
+			// goes without, and one a race of the test's answers set to
+			// another value, learn their pairs' noise. The header is no
+			// change to classify where they are all that differs, and is
+			// classified as it reads with them excused (rest) where other
+			// pairs differ too. A leaf drifts only where both sides hold
+			// it (a header one side lacks differs in more than values),
+			// but for a call that sends no Cookie header, read as one with
+			// no pair where the page set every recorded pair (pairShape).
+			var pagePairs []learn.Learned
+			recShape := c.Shape
+			if slices.Contains(drift, cookieLeaf) {
+				recCookie, liveCookie := c.Shape.Leaves[cookieLeaf], pairShape.Leaves[cookieLeaf].Value
+				var rest string
+				pagePairs, rest = cookiePairsLearned(m, recCookie.Value, liveCookie, append(ofPairedTest(sc.visible, m, windows, own), ofPairedTest(staged, m, windows, own)...))
+				switch {
+				case len(pagePairs) == 0:
+				case pairsAsLearned(learnedKeys(pagePairs), recCookie.Value, liveCookie):
+					drift = slices.DeleteFunc(slices.Clone(drift), func(p string) bool { return p == cookieLeaf })
+				default:
+					recShape.Leaves = maps.Clone(c.Shape.Leaves)
+					recCookie.Value = rest
+					recShape.Leaves[cookieLeaf] = recCookie
+				}
+			}
 			// A client test's request that reached the application before
 			// the call in both runs is a place of it (learn.ClassifyArrivedSources),
 			// where its test case binds a value the call carries whole. Where a
@@ -1982,7 +2069,17 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if n.sources != nil {
 				bodySources = learn.DeclaredBodySources(n.sources(m.Name))
 			}
-			learned := learn.ClassifyArrivedSources(tracker.DriftsOf(ctx), drift, liveShape, c.Shape, m.Spec.ReqTimestampMock, input.arrived, earlier, raw, answer, w, givenEarlier(m, set, served, given, earlier, order), bodySources, timeForm)
+			learned := learn.ClassifyArrivedSources(tracker.DriftsOf(ctx), drift, pairShape, recShape, m.Spec.ReqTimestampMock, input.arrived, earlier, raw, answer, w, givenEarlier(m, set, served, given, earlier, order), bodySources, timeForm)
+			if recShape.Leaves[cookieLeaf].Value != c.Shape.Leaves[cookieLeaf].Value && !pairwiseKept(learned, givenBindings(mockDb)) {
+				// A replay reads a Cookie header learned with pairs excused
+				// pair by pair only where its other pairs are noise, the
+				// use of a value the test gave at their pairs, or the call
+				// is refused: anything else learned of it (a variable, a
+				// clock read) holds of the header's whole text, which has
+				// those pairs. It is read whole, as before.
+				pagePairs = nil
+				learned = learn.ClassifyArrivedSources(tracker.DriftsOf(ctx), drift, pairShape, c.Shape, m.Spec.ReqTimestampMock, input.arrived, earlier, raw, answer, w, givenEarlier(m, set, served, given, earlier, order), bodySources, timeForm)
+			}
 			// A time the offset rule refused that learning read as the
 			// clock since its test began stays refused under mock.times:
 			// strict (learn.OffsetReadUnder).
@@ -1991,9 +2088,33 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			}
 			learned = declaredClocksOf(learned, n.sources, m, w, timeForm, tracker.DriftsOf(ctx), answer)
 			learned = boundTimesOf(learned, n.sources, m, w, timeForm)
-			return claimTimesOf(learned, w, timeForm), answered, earlier, ""
+			return append(claimTimesOf(learned, w, timeForm), pagePairs...), answered, earlier, ""
 		}
 		res := learn.Pair(liveShape, sc.cands)
+		if again, s, ok := pairedWithoutCookie(liveShape, sc.cands, res); ok {
+			// A call that sends no Cookie header, paired as one that sends
+			// it with no pair, is paired so only where every recorded pair
+			// is one the page set while its test ran (cookiePairsLearned,
+			// as classify reads them): its miss stands otherwise.
+			m, own := sc.mocks[again.Index], sc.own[again.Index]
+			rec := sc.cands[again.Index].Shape.Leaves[cookieLeaf].Value
+			pairs, _ := cookiePairsLearned(m, rec, "", append(ofPairedTest(sc.visible, m, windows, own), ofPairedTest(stagedOf(mockDb), m, windows, own)...))
+			if pairsAsLearned(learnedKeys(pairs), rec, "") {
+				res, pairShape = again, s
+			}
+		}
+		// On a connection whose once chain is in progress, carried on in the
+		// call's view, the chain's next recording answers the call when the
+		// call is exactly it, whatever Pair took: ahead of the open test's
+		// own identical recording, answered already or not, as a replay
+		// answers it (chainNext). The chain is the calls the application
+		// made just before a once-per-process write on that connection, in
+		// order, so the call is the chain's. The pass reads the call's
+		// view (a pass the replay moved under is the moved miss, above).
+		chained := false
+		if r, ok := chain.pick(ctx, h, input, read.call, sc); ok {
+			res, pairShape, chained = r, liveShape, true
+		}
 		switch res.Outcome {
 		case learn.Exact:
 			m := sc.mocks[res.Index]
@@ -2004,8 +2125,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			// pool request recorded several times answers with each
 			// recorded answer in turn (cursorPick), among the pool's
 			// recordings it matches exactly, as outside the learn step.
+			// The chain's next is answered itself, never another
+			// recording of the request in turn.
 			picked, commit := m, func() {}
-			if !own {
+			if !own && !chained {
 				var c func()
 				var answered *answeredSequence
 				picked, c, answered = h.cursorPick(m, exactGroup(liveShape, sc, true), sc.owner(), mockDb, !opts.DisableStatefulMocks)
@@ -2056,7 +2179,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 						continue
 					}
 					if e, ok := n.servedExchange(tracker.Drifts(), picked, answered, rec, recordedParts(picked), liveShape, input, live, out, own, h.learnedView(picked, plan)); ok {
-						tracker.Served(test, learn.Named(e, plan.vars, plan.clocks))
+						tracker.Served(test, learn.Named(e, plan.vars, n.servedClocks(picked, plan.clocks)))
 					}
 					return out, nil, nil
 				}
@@ -2126,7 +2249,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			}
 			commit()
 			if e, ok := n.servedExchange(tracker.Drifts(), picked, answered, rec, recordedParts(picked), liveShape, input, live, out, own, h.learnedView(picked, plan)); ok {
-				tracker.Served(test, learn.Named(e, plan.vars, plan.clocks))
+				tracker.Served(test, learn.Named(e, plan.vars, n.servedClocks(picked, plan.clocks)))
 			}
 			return out, nil, nil
 
@@ -2172,7 +2295,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if stuck(m, read.at) {
 				return refused(m, res, sc)
 			}
-			if why := n.patternWhy(res.Diff.Drift, liveShape, c.Shape); why != "" {
+			if why := n.patternWhy(res.Diff.Drift, pairShape, c.Shape); why != "" {
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
@@ -2607,7 +2730,15 @@ func newPairing() pairing {
 //     key's name with no bind, whatever else Classify found: the test case is
 //     earlier than any call it makes. Its name is the key's alone in the
 //     test: no other variable takes it. A given's says why (learn.GivenWhy).
-func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (pairing, string) {
+func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (plan pairing, refusal string) {
+	// Each refusal below is of the leaf the loop reads: a Cookie header's
+	// names the pairs that differ (withCookiePairs).
+	var refused learn.Learned
+	defer func() {
+		if refusal != "" {
+			refusal = withCookiePairs(refusal, refused.Recorded, refused.Live)
+		}
+	}()
 	p := newPairing()
 	jsonReq := rec.Fixed["body"] == "json"
 	reserved := make(map[string]bool, len(given))
@@ -2628,8 +2759,9 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 	}
 	echoed := map[string]string{} // recorded value -> its echo variable
 	for _, l := range learned {
+		refused = l
 		r := l.Recorded
-		if g, ok := givenFor(r, l.Live, given); ok {
+		if g, steps, ok := givenFor(r, l.Live, given); ok {
 			// The test case gave this value: a use of its key, no bind.
 			place, placeable := learn.VarPlace(r, jsonReq)
 			switch {
@@ -2638,9 +2770,21 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			case !own:
 				return p, r.Path + " carries " + learn.GivenNamed(g.Name) + ", and only a test's own calls carry its variables"
 			}
+			held := l
+			places := []string{place}
+			if len(steps) > 0 {
+				// The value of pairs of the Cookie header, or the token of
+				// "Bearer <token>": the use is at each such step, and its
+				// answers hold the given whole.
+				places = places[:0]
+				for _, st := range steps {
+					places = append(places, variables.Address{Place: variables.Place{Part: variables.PartHeader, Name: strings.TrimPrefix(r.Path, "header.")}, Steps: []variables.Step{st}, Word: -1}.String())
+				}
+				held.Recorded.Value = g.Recorded
+			}
 			v := p.vars[g.Name]
-			v.Recorded, v.Use = g.Recorded, appendNew(v.Use, place)
-			v.Answer = appendNew(v.Answer, answers(l, respLeavesOf(m))...)
+			v.Recorded, v.Use = g.Recorded, appendNew(v.Use, places...)
+			v.Answer = appendNew(v.Answer, answers(held, respLeavesOf(m))...)
 			if models.IsGivenVariable(g.Name) {
 				// A value the test gave says where, and how to undo it.
 				v.Why = learn.GivenWhy(g.Name, g.Place, g.Recorded, g.Value)
@@ -2661,7 +2805,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 		}
 		switch l.Kind {
 		case learn.KindNoise:
-			p.noise[r.Path] = []string{}
+			p.noise[r.Path] = learnedNoise(r)
 
 		case learn.KindVariable:
 			from := l.From
@@ -2910,14 +3054,85 @@ func givenSource(given []variables.Binding, name string) string {
 // givenFor is the given value the drifted leaf carries: the key's value
 // when recorded (r) and in this run (live). An equal recorded value alone is
 // not the key's (two counters both at 1 when recorded are two values).
-func givenFor(r, live learn.Leaf, given []variables.Binding) (variables.Binding, bool) {
+// steps is empty where the leaf is that value whole. A Cookie header holds a
+// value as pairs', beside the jar's other pairs (session=<token>;
+// theme=dark): where the given is the value of one or more pairs, each named
+// once, whole in both runs, and the header is otherwise as recorded, steps
+// are those pairs' steps in the header's order (givenCookies). An
+// Authorization header holds it as the token of "Bearer <token>": where the
+// given is that token whole in both runs, the scheme and its spaces as
+// recorded, steps is variables.StepBearer (givenAt). A given inside a pair's
+// value or a token, a jar whose other pairs changed too, or a scheme that
+// changed is no given's use: the call stays refused (learnPlan), as a value
+// made from a given is.
+func givenFor(r, live learn.Leaf, given []variables.Binding) (variables.Binding, []variables.Step, bool) {
 	number := r.Type == learn.Number
 	for _, g := range given {
 		if r.Value != "" && variables.SameValue(g.Recorded, r.Value, number) && variables.SameValue(g.Value, live.Value, number) {
-			return g, true
+			return g, nil, true
 		}
 	}
-	return variables.Binding{}, false
+	for _, g := range given {
+		switch r.Path {
+		case "header.cookie":
+			if steps, ok := givenCookies(r.Value, live.Value, g); ok {
+				return g, steps, true
+			}
+		case "header.authorization":
+			if givenAt([]variables.Step{variables.StepBearer}, r.Value, live.Value, g) {
+				return g, []variables.Step{variables.StepBearer}, true
+			}
+		}
+	}
+	return variables.Binding{}, nil, false
+}
+
+// givenCookies are the steps of the pairs of live, a Cookie header's text
+// in this run, whose value is g's value whole, where live with g's recorded
+// value written at each of them is rec, the header's text as recorded: rec
+// holds it at those pairs, and every other byte of the header is as
+// recorded. A pair named twice in a text holds no value there
+// (variables.Cookie). ok is false where no pair is so: with no step, live
+// would have to be rec, and a drifted leaf's texts differ.
+func givenCookies(rec, live string, g variables.Binding) ([]variables.Step, bool) {
+	if g.Recorded == "" {
+		return nil, false
+	}
+	var steps []variables.Step
+	for _, pair := range strings.Split(live, ";") {
+		name, _, _ := strings.Cut(pair, "=")
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		at := variables.Address{Steps: []variables.Step{variables.Cookie(name)}, Word: -1}
+		if v, ok := at.WordOf(live); ok && v == g.Value {
+			steps = append(steps, variables.Cookie(name))
+		}
+	}
+	if !givenAt(steps, rec, live, g) {
+		return nil, false
+	}
+	return steps, true
+}
+
+// givenAt reports whether the text each of steps opens in live is g's
+// value whole, and live with g's recorded value written at each of them is
+// rec: rec holds it there, and every other byte of the text is as recorded.
+// A recorded value a step cannot write there (an empty token) is no use,
+// whatever rec is.
+func givenAt(steps []variables.Step, rec, live string, g variables.Binding) bool {
+	back := live
+	for _, st := range steps {
+		at := variables.Address{Steps: []variables.Step{st}, Word: -1}
+		if v, _ := at.WordOf(back); v != g.Value {
+			return false
+		}
+		var ok bool
+		if back, ok = at.ReplaceWord(back, g.Recorded); !ok {
+			return false
+		}
+	}
+	return back == rec
 }
 
 // respLeavesOf are the leaves of m's recorded answer.
@@ -3217,7 +3432,7 @@ func (n learnNoise) unmaskedShape(live httpParts) learn.Shape {
 // back where a rule reads it and kept in the set's bounded store, so the
 // exchanges a test and its start-up keep do not hold every answer's text.
 func earlierOf(dc *learn.DriftCache, m, recorded *models.Mock, rec, live learn.Shape, served *models.Mock, own bool) learn.Earlier {
-	e := learn.Earlier{Mock: m.Name, At: m.Spec.ReqTimestampMock, Own: own, Payload: lazyRaw(dc, m, true)}
+	e := learn.Earlier{Mock: m.Name, Kind: models.HTTP, At: m.Spec.ReqTimestampMock, Own: own, Payload: lazyRaw(dc, m, true)}
 	m = recorded
 	jsonReq := rec.Fixed["body"] == "json"
 	for p, r := range rec.Leaves {

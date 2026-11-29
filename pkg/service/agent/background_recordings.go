@@ -45,27 +45,56 @@ var (
 // background recordings params names (models.MockFilterParams.BackgroundMocks)
 // with their recorded spans (backgroundRecordingsOf), read from every mock
 // the agent holds for the set: resident ones and those kept on disk, served
-// or not. A staging call that names none clears the previous set's. A set
-// whose recordings cannot be read is handed none: every miss stays its
-// test's, as before.
+// or not, together with any declared kind: background Mongo and HTTP rules
+// (models.MockFilterParams.BackgroundMongoRules, BackgroundHTTPRules). A
+// staging call that names none clears the previous set's. Whenever reading
+// the background recordings fails OR any named background recording is not
+// found, no declared background rules are seeded (fail closed) so every
+// unmatched call stays its test's miss and strict per-recording checks are
+// never bypassed.
 func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) {
-	seeder, ok := a.Proxy.(coreAgent.BackgroundRecordingsSeeder)
-	if !ok {
+	seeder, hasBG := a.Proxy.(coreAgent.BackgroundRecordingsSeeder)
+	mongoRuleSeeder, hasMongo := a.Proxy.(coreAgent.BackgroundMongoRulesSeeder)
+	httpRuleSeeder, hasHTTP := a.Proxy.(coreAgent.BackgroundHTTPRulesSeeder)
+	if !hasBG && !hasMongo && !hasHTTP {
 		return
 	}
 	var recs []models.BackgroundRecording
+	var missing []string
 	var err error
 	if len(params.BackgroundMocks) > 0 {
-		recs, err = backgroundRecordingsOf(params.BackgroundMocks, params.StartupMocks, resident, disks...)
+		recs, missing, err = backgroundRecordingsWithMissing(params.BackgroundMocks, params.StartupMocks, resident, disks...)
 	} else if params.DeriveBackgroundFromWindows && len(params.RecordedWindows) > 0 && !params.ExactStaging {
 		recs, err = derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
 	}
+	allowRules := true
 	if err != nil {
-		a.logger.Warn("could not read the test set's background recordings; every call that misses stays its test's miss",
+		a.logger.Warn("could not read the test set's background recordings (mappings.yaml worker: and startup:); declared background rule fallback is disabled and every call that misses stays its test's miss",
 			zap.Int("background", len(params.BackgroundMocks)), zap.Int("windows", len(params.RecordedWindows)), zap.Error(err))
 		recs = nil
+		allowRules = false
+	} else if len(missing) > 0 {
+		a.logger.Warn("some background recordings named by mappings.yaml worker: and startup: were not found; declared background rule fallback is disabled so every unmatched call stays its test's miss",
+			zap.Strings("missing", missing))
+		allowRules = false
 	}
-	seeder.SeedBackgroundRecordings(recs)
+	if hasMongo {
+		if allowRules {
+			mongoRuleSeeder.SeedBackgroundMongoRules(params.BackgroundMongoRules)
+		} else {
+			mongoRuleSeeder.SeedBackgroundMongoRules(nil)
+		}
+	}
+	if hasHTTP {
+		if allowRules {
+			httpRuleSeeder.SeedBackgroundHTTPRules(params.BackgroundHTTPRules)
+		} else {
+			httpRuleSeeder.SeedBackgroundHTTPRules(nil)
+		}
+	}
+	if hasBG {
+		seeder.SeedBackgroundRecordings(recs)
+	}
 }
 
 // derivedBackgroundRecordingsOf derives outside-window background recordings
@@ -148,8 +177,15 @@ type bgCallTime struct {
 // sent. Each recording on disk is decoded once, and only
 // the named ones are kept. nil for no names; err when any disk cannot be read.
 func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) ([]models.BackgroundRecording, error) {
+	recs, _, err := backgroundRecordingsWithMissing(names, startup, resident, disks...)
+	return recs, err
+}
+
+// backgroundRecordingsWithMissing is backgroundRecordingsOf plus the sorted
+// list of unique names in names that were not found in resident or disks.
+func backgroundRecordingsWithMissing(names, startup []string, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) ([]models.BackgroundRecording, []string, error) {
 	if len(names) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
@@ -184,9 +220,16 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return recs, nil
+	var missing []string
+	for n := range want {
+		if !got[n] {
+			missing = append(missing, n)
+		}
+	}
+	slices.Sort(missing)
+	return recs, missing, nil
 }
 
 // streamRecordedMerged visits every non-nil mock across resident lists and all

@@ -66,6 +66,9 @@ type evPlace struct {
 	// raw is the index in Input.Raw plus one of a recording's place; 0 for
 	// any other.
 	raw int
+	// post: an earlier exchange's leaf's place-book entry (Seen.post), nil
+	// for any other place.
+	post *leafPost
 	// otherTest: an earlier test's place, or one served between tests:
 	// outside the call's scope (Mode Own reads it only to name the edit).
 	// scope names that scope for a line where mappings.yaml names it
@@ -97,6 +100,10 @@ type evPlace struct {
 	at    time.Time
 	state placeState
 	why   string
+	// check is the stable name of the branch that set why, or that put
+	// the place in a refused word's list (Refusal.Check): a refused
+	// word whose first place it is takes it. "" where none named it.
+	check string
 	// fUnstated: the adapter does not state what round F's answer held
 	// here, so its F side shows and disproves nothing. fMay: round F served
 	// it before the call and no view of what it gave there is stated or
@@ -132,11 +139,13 @@ type reqPlace struct {
 // there, as the call's index reads them (readerIndex.textOf for a
 // recording): made once per place and shared by its copies, so the index
 // finds each text's entry once, and the place keeps no recording's text.
-// same: whether round F gave the place as recorded (0: not asked yet).
+// same: whether round F gave the place as recorded, and fresh: whether
+// round F's text there holds a word the recording's lacks (nothingNew), each
+// read once for the call (0: not asked yet), as each word's check asks it.
 type placeText struct {
-	rec, live *readerText
-	views     []*readerText
-	same      int8
+	rec, live   *readerText
+	views       []*readerText
+	same, fresh int8
 }
 
 // withTexts gives each of ps the handles its texts are read by, in x. A
@@ -231,21 +240,17 @@ func payloadless(in Input) (mock, why string) {
 
 // placesOf lists in's places before the call and each one's state, and the
 // first place keploy could not read ("" where it read every one): every
-// change of the call is then refused.
+// change of the call is then refused. An earlier exchange's leaves are
+// listed, and their places built at the call's first read of one
+// (placeList); the recordings' places are built here, their texts given by
+// the call's index (newDecider).
 //
 // byWords are the client tests' requests keploy could not read that keep
 // their words (Earlier.unreadWords): each is unread for a value whose change
 // it may hold (mayHold), and no source of any other (decider.leaf).
-func placesOf(in Input) (ps []evPlace, unread string, byWords []Earlier) {
-	// Sized once: a call of a long test has thousands of places, and grown
-	// by append the list was copied at each growth (a quarter more each
-	// time past 256), about five times its size allocated per call.
-	n := len(in.Raw)
-	for _, e := range in.Earlier {
-		n += len(e.Seen)
-	}
-	ps = make([]evPlace, 0, n)
-	for _, e := range in.Earlier {
+func placesOf(in Input) (ps *placeList, unread string, byWords []Earlier) {
+	ps = &placeList{in: in, trails: in.trailSet()}
+	for j, e := range in.Earlier {
 		// An exchange keploy could not read (Earlier.Unread), or one F
 		// served with no leaf and no payload keploy read, is a place it
 		// cannot search, never one it drops.
@@ -264,51 +269,15 @@ func placesOf(in Input) (ps []evPlace, unread string, byWords []Earlier) {
 			unread = cmp.Or(unread, unreadName(e.Mock, e)+" ("+bad+")")
 			continue
 		}
-		st, why := earlierState(in, e)
-		startUp, other, scope := inScope(in, e.Mock, e.StartUp, e.ofEarlierTest())
-		// A place the test the call trails left the run is the call's own
-		// (Input.Trails), and so is one that test was served in its own
-		// window where the call lands in it too (the application answered
-		// the test before its clean-up ran, but the round ran it sooner):
-		// bound there, a value is the run's variable, so a replay binds it
-		// in whichever window the call lands.
-		trailed := in.trails(e.Mock) && !startUp && (other && e.ofEarlierTest() || !other && in.Test == in.Trails.Test)
-		if trailed {
-			other = false
-		}
-		// Of the exchange, not of a leaf: built once for its leaves.
-		outsideTest, lateCall := earlierOutsideTest(e), earlierLateCall(e)
-		// rBefore of its leaves: a request leaf by the request's time, an
-		// answer leaf by the answer's (none where keploy was given no
-		// payload: the zero time).
-		sentBefore := e.alwaysEarlier() || !e.noTime && e.At.Before(in.At)
-		answeredBefore := e.alwaysEarlier() || sentBefore && answeredBy(e.At, e.Payload.answered, in.At)
-		// A client test's incoming HTTP request (e.incoming) leaves e.At zero
-		// (GivenRequest) and records its arrival in e.arrivedRec. Place its
-		// leaves at e.arrivedRec so earliest(src) orders it after any app call
-		// recorded earlier (e.g. a write that minted an id the client later
-		// echoes), while still ordering it before calls made after it arrived.
-		at := earlierSortAt(e)
-		for _, s := range e.Seen {
-			path := cmp.Or(s.Leaf.Path, s.Place)
-			ps = append(ps, evPlace{
-				name: e.Mock + " " + path, mock: e.Mock, path: path,
-				rec: s.Leaf.Value, live: s.Live, side: s.Side, leaf: s.Leaf,
-				given: e.Given, gave: e.Gave, undeclared: s.Undeclared, clock: s.Clock, offset: s.Offset, startUp: startUp, otherTest: other, trailed: trailed, scope: scope,
-				at: at, state: st, why: why, fGave: !e.Payload.servedAfter, outsideTest: outsideTest, lateCall: lateCall,
-				recAfter: !e.alwaysEarlier() && !e.noTime && e.At.After(in.At),
-				rBefore:  s.Side != Response && sentBefore || s.Side == Response && answeredBefore,
-			})
-			// What the application got in an answer it got at the answer's
-			// time (answerState), its request before or at the call's instant.
-			if s.Side == Response && (st == stateBefore || why == atCallWhy) && e.Payload.isRead() {
-				p := &ps[len(ps)-1]
-				if ast, awhy := answerState(e.At, e.Payload.answered, in.At); ast != stateBefore {
-					p.state, p.why, p.recAfter = ast, awhy, ast == stateNotBefore && !e.alwaysEarlier()
-				}
-			}
-		}
+		// Its leaves' places are built at the call's first read of one
+		// (placeList.build); one with no leaf lists none.
+		ps.ex = append(ps.ex, exPlaces{e: j, off: ps.leaves})
+		ps.leaves += len(e.Seen)
 	}
+	// Sized once: a call can hold thousands of recordings, and grown by
+	// append the list was copied at each growth.
+	rest := make([]evPlace, 0, len(in.Raw))
+	trails := ps.trails
 	for i, r := range in.Raw {
 		if !r.Read() {
 			unread = cmp.Or(unread, unreadName(r.Mock(), Earlier{})+" ("+cmp.Or(r.unreadWhy(), notFromMock)+")")
@@ -345,7 +314,7 @@ func placesOf(in Input) (ps []evPlace, unread string, byWords []Earlier) {
 		// is the run's variable, so a replay binds it in whichever window
 		// the call lands. One mappings.yaml lists in another test than the
 		// trailed one stays that test's.
-		trailed := in.trails(r.Mock()) && !startUp && (scope == "" || scope == in.Trails.Test) && (r.InAnOlderTest() || !other && in.Test == in.Trails.Test)
+		trailed := trails[r.Mock()] && !startUp && (scope == "" || scope == in.Trails.Test) && (r.InAnOlderTest() || !other && in.Test == in.Trails.Test)
 		if trailed {
 			other = false
 		}
@@ -360,10 +329,34 @@ func placesOf(in Input) (ps []evPlace, unread string, byWords []Earlier) {
 		if rst, rwhy := rawRequestState(in, r); !r.noTime && (rst != st || rwhy != why) {
 			p.req = &reqPlace{state: rst, why: rwhy, after: r.at.After(in.At)}
 		}
-		ps = append(ps, p)
+		rest = append(rest, p)
 	}
+	ps.rest = rest
 	return ps, unread, byWords
 }
+
+// trailSet is the recordings of the test the call trails (Input.Trails),
+// read once for the call: nil where the call trails none (a Trail that
+// names no test, as the zero Trail). A call of a long test has thousands of
+// places, and the trailed test's list can hold thousands of recordings:
+// asking the list again at each place made placesOf's work their product.
+// trailReads counts the names it reads.
+func (in Input) trailSet() map[string]bool {
+	if in.Trails.Test == "" {
+		return nil
+	}
+	trailReads.Add(int64(len(in.Trails.Mocks)))
+	set := make(map[string]bool, len(in.Trails.Mocks))
+	for _, m := range in.Trails.Mocks {
+		set[m] = true
+	}
+	return set
+}
+
+// trailReads counts the names of Input.Trails that calls' places read
+// (trailSet): a call reads its trail's list once, however many places it
+// lists.
+var trailReads atomic.Int64
 
 // rawOutsideTest is evPlace.outsideTest of r: why F's serve of it says
 // nothing of a value where F gave it the application only in an older test
@@ -440,12 +433,12 @@ func placedFor(p evPlace, r string) evPlace {
 // made for every word, cost a call of thousands of places and hundreds of
 // words more than the few places each word reads.
 type wordPlaces struct {
-	base []evPlace
+	base *placeList
 	r    string
 	of   map[int]*evPlace
 }
 
-func newWordPlaces(base []evPlace, r string) *wordPlaces {
+func newWordPlaces(base *placeList, r string) *wordPlaces {
 	return &wordPlaces{base: base, r: r}
 }
 
@@ -456,7 +449,7 @@ func (ps *wordPlaces) at(i int) *evPlace {
 	}
 	placeCopies.Add(1)
 	p := new(evPlace)
-	*p = placedFor(ps.base[i], ps.r)
+	*p = placedFor(*ps.base.at(i), ps.r)
 	if ps.of == nil {
 		ps.of = map[int]*evPlace{}
 	}
@@ -693,7 +686,16 @@ func untimedAnswer(req, answered time.Time) bool {
 // answer once, so an application copying by position may have taken
 // another serve of it in F. Two places are tied alike here never: an
 // order the recording cannot tell, or one that differs, marks them
-// unknown even where both hold the value's words at the same fields. It
+// unknown even where both hold the value's words at the same fields. It is
+// asked only where a candidate held R's word in R and one may hold F's in
+// F (wordBy's copyR, copyF): a copy by position needs both. A given place,
+// first in both orders, is neither where every other candidate was given
+// before the call in both runs (wordBy's givenR, givenF). One candidate F
+// served more than once has no order to ask either where every serve of
+// it gave the application one view (servedAgain, Raw.oneView): whichever
+// serve an application copying by position took, it read the same text
+// there, so the word is decided by its places as for one serve (a word
+// that moved between two leaves of that view is refused as moved). It
 // reports whether it marked a place.
 func orderUnknown(in Input, ps *wordPlaces, cand map[string]bool) (marked bool) {
 	if len(cand) == 0 || len(cand) == 1 && !servedAgain(in, cand) {
@@ -709,12 +711,9 @@ func orderUnknown(in Input, ps *wordPlaces, cand map[string]bool) (marked bool) 
 	if why == "" {
 		return false
 	}
-	for i := range ps.base {
-		if !cand[ps.base[i].mock] {
-			continue
-		}
+	for i := range ps.base.indicesOf(cand) {
 		if p := ps.at(i); p.state == stateBefore {
-			p.state, p.why = stateUnknown, why
+			p.state, p.why, p.check = stateUnknown, why, "order-unknown"
 			marked = true
 		}
 	}
@@ -722,11 +721,23 @@ func orderUnknown(in Input, ps *wordPlaces, cand map[string]bool) (marked bool) 
 }
 
 // servedAgain reports whether round F served a candidate of cand at two
-// numbered serves (servedOrder's span).
+// numbered serves (servedOrder's span) that may have given the application
+// two views: an earlier exchange of the test, whose serves keep no view,
+// or a recording whose serves gave one view (oneView) not.
 func servedAgain(in Input, cand map[string]bool) bool {
 	return slices.ContainsFunc(in.Earlier, func(e Earlier) bool {
 		return cand[e.Mock] && (e.Payload.Read() || e.Payload.ordered) && e.Payload.last != e.Payload.first
-	}) || slices.ContainsFunc(in.Raw, func(x Raw) bool { return cand[x.mock] && x.served && x.last != x.first })
+	}) || slices.ContainsFunc(in.Raw, func(x Raw) bool { return cand[x.mock] && x.served && x.last != x.first && !x.oneView(in.Caps) })
+}
+
+// oneView reports whether every serve round F made of r gave the
+// application one view, which its adapter stated (Caps.FViewStated): F
+// served r either as recorded every time (ServedAsRecorded) or with the
+// one view its serves gave (ServedLive), never both, never views that
+// differ or one keploy could not read (ServedChanged), and never stated of
+// none of its serves (viewUnstated). A Raw F did not serve holds neither.
+func (r Raw) oneView(c Caps) bool {
+	return c.FViewStated && !r.unseen && r.asRecorded != (r.live != nil)
 }
 
 // Why a place's state in round F is unknown, as a refusal's line says it
@@ -769,7 +780,7 @@ func swapUnknown(in Input, ps *wordPlaces, w readWord, at []int32, held []evHeld
 			continue
 		}
 		if r := in.Raw[p.raw-1]; r.startUp && r.swapHolds(r.payload().text, in.Raw, holds) {
-			p.state, p.why = stateUnknown, swapNote
+			p.state, p.why, p.check = stateUnknown, swapNote, "swap-unknown"
 		}
 	}
 }
@@ -780,12 +791,27 @@ func swapUnknown(in Input, ps *wordPlaces, w readWord, at []int32, held []evHeld
 // swapUnknown) changes only the place's state, which no text answers.
 type evHeld struct{ hr, hf, read bool }
 
+// recBefore reports whether p's recorded text held R's word before the
+// call: a recording answered after the call gave R's application nothing
+// before it, so R's word there decides nothing (F's still does), as
+// setEvidence reads a set entry.
+func (h evHeld) recBefore(p evPlace) bool { return h.hr && !p.recAfter }
+
 // heldAt asks p's texts for the changed word r (R) to f (F), once each.
 func heldAt(p evPlace, r, f string) evHeld {
 	placeAsks.Add(1)
 	hr, okR := p.t.rec.holdsWord(r)
 	hf, okF := p.t.live.holdsWord(f)
 	return evHeld{hr: hr, hf: hf, read: okR && okF}
+}
+
+// mayHoldF reports whether what round F gave the application at p holds,
+// or may hold, F's word f, its texts' holdings h (heldAt): its own text
+// does, or, where keploy does not know what F gave there (fUnstated), F
+// may have given a text that does (fMay) or a view F may have given holds
+// it, as evidenceOf reads such a place.
+func mayHoldF(p evPlace, h evHeld, f string) bool {
+	return h.hf || p.fUnstated && (p.fMay || slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, f) }))
 }
 
 // evidenceOf is what p shows of the changed word r (R) to f (F), given
@@ -796,13 +822,9 @@ func evidenceOf(p evPlace, h evHeld, r, f string, piece bool) (ev wordEvidence, 
 	if !h.read {
 		return evNone, false
 	}
-	hr, hf := h.hr, h.hf
-	// A recording answered after the call gave R's application nothing
-	// before it: R's word there decides nothing (F's still does), as
-	// setEvidence reads a set entry.
-	hr = hr && !p.recAfter
+	hr, hf := h.recBefore(p), h.hf
 	if p.fUnstated {
-		if hr || hf || p.fMay || slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, f) }) {
+		if hr || mayHoldF(p, h, f) {
 			return evUnknown, true
 		}
 		return evNone, true
@@ -885,28 +907,34 @@ func tokenIn(t *readerText, kind tokenKind, tok string) bool {
 }
 
 // heldWhole reports whether p, a place F moved, held the recorded value's
-// whole token around w in R (a conflict in the call's scope
-// or the start-up).
+// whole token around w in R (rec: the text the leaf opens to whole; no
+// token around it: the word is a whole token of its own, no ID byte beside
+// it). wordBy counts it a conflict at a place of the call's own test only.
 func heldWhole(p evPlace, w readWord, rec string) bool {
-	// No token around it: the word is a whole token of its own (no ID byte
-	// beside it).
 	return !p.same() && (tokenIn(p.t.rec, tokenID, rec) || len(w.Tokens) == 0 && tokenIn(p.t.rec, tokenID, w.Rec) ||
 		slices.ContainsFunc(w.Tokens, func(t wholeToken) bool { return tokenIn(p.t.rec, t.Kind, t.Rec) }))
 }
 
 // sameTokenAround is the recorded value's whole token around w, longer than
-// w, that p, a place both runs gave alike, held in R ("blue-17" for "17" of
-// "blue-17"), "" where it held none. Such a token stood there whole in both
-// runs while the value moved off it: no chance of a short word, so keploy
-// cannot tell whether the value came from there (main refuses it as a word
-// of an earlier place that did not drift with it). p's texts are set
-// (withTexts), as heldWhole reads them.
-func sameTokenAround(p evPlace, w readWord) string {
-	if !p.same() {
+// w, that p held in both runs ("blue-17" for "17" of "blue-17"), "" where it
+// held none: a place both runs gave alike that held it in R, or, where moved
+// is set (a place of the call's scope or the start-up), a place F moved
+// whose texts both hold it. Such a token stood there whole in both runs
+// while the value moved off it: no chance of a short word, so keploy cannot
+// tell whether the value came from there (main refuses it as a word of an
+// earlier place that did not drift with it). A word under 32 bits a moved
+// start-up place held only in R, alone or in a token round F's text there
+// no longer holds, is no such evidence: the value did not follow the
+// place's new text, so the run shows it did not flow from there, and it is
+// chance (countsByText still counts a word or token of 32 bits; heldWhole
+// a place of the call's own test). p's texts are set (withTexts).
+func sameTokenAround(p evPlace, w readWord, moved bool) string {
+	same := p.same()
+	if !same && !moved {
 		return ""
 	}
 	for _, t := range w.Tokens {
-		if tokenIn(p.t.rec, t.Kind, t.Rec) {
+		if tokenIn(p.t.rec, t.Kind, t.Rec) && (same || tokenIn(p.t.live, t.Kind, t.Rec)) {
 			return t.Rec
 		}
 	}
@@ -915,9 +943,23 @@ func sameTokenAround(p evPlace, w readWord) string {
 
 // nothingNew reports whether every word of round F's text at p stands among
 // the recording's: true where keploy could not read one (it shows nothing).
+// Both texts are the place's for the whole call, so they are split into
+// words once (newWordReads), not again for each changed word asked there.
 func nothingNew(p evPlace) bool {
-	rec, okR := p.t.rec.textNow()
-	live, okL := p.t.live.textNow()
+	if p.t.fresh == 0 {
+		p.t.fresh = 1
+		if !wordsAmongRecorded(p.t) {
+			p.t.fresh = -1
+		}
+	}
+	return p.t.fresh > 0
+}
+
+// wordsAmongRecorded is nothingNew's read of t's texts.
+func wordsAmongRecorded(t *placeText) bool {
+	newWordReads.Add(1)
+	rec, okR := t.rec.textNow()
+	live, okL := t.live.textNow()
 	if !okR || !okL {
 		return true
 	}
@@ -927,6 +969,10 @@ func nothingNew(p evPlace) bool {
 	}
 	return !slices.ContainsFunc(variables.Words(live), func(w [2]int) bool { return !had[live[w[0]:w[1]]] })
 }
+
+// newWordReads counts nothingNew's reads of a place's texts, for the row
+// that bounds them to one a place a call.
+var newWordReads atomic.Int64
 
 // The recordings round F gave the application before the call that are
 // outside its scope: another test's, or one recorded after the call
@@ -1271,24 +1317,45 @@ func namesApart(ms []givenMoment, m, other moment) bool {
 // it, never a read of the clock. served is the call's earlier places the
 // echo reads: dc.in.Earlier, or those without a client test's requests where
 // a read of the clock goes before them (readOverClients).
-func (dc *decider) echoedOutside(c changedInstant, served []Earlier) (mock string, ok bool) {
+// fine: a place that names the moment so names it at a cut finer than a
+// millisecond (namesApartFine), as an answer of the scope holds one at a
+// fine cut (holds): a pick from it. One that names it only at a millisecond
+// or coarser (the hour of a nanosecond read, in a recording made on that
+// hour's whole second) may hold it only as two stamps the runs' timing put
+// in one cut, as an answer of the scope may, and the instant order reads it
+// as such (step 5's window, else this refusal).
+func (dc *decider) echoedOutside(c changedInstant, served []Earlier, overClients bool) (mock string, fine, ok bool) {
 	if c.rm == nil || c.lm == nil {
-		return "", false
+		return "", false, false
 	}
 	if i := slices.IndexFunc(dc.set, func(g GivenPlaces) bool { return namesApart(g.fView, *c.lm, *c.rm) }); i >= 0 {
-		return dc.set[i].mock, true
+		return dc.set[i].mock, slices.ContainsFunc(dc.set[i].fView, func(v givenMoment) bool { return namesApartFine(v.m, *c.lm, *c.rm) }), true
 	}
 	op := dc.outside()
 	pair := []driftedInstant{{rec: *c.rm, live: *c.lm}}
-	if len(op.answers) == 0 || dc.dr.echoedElsewhere(pair, dc.in.At, served, dc.in.Raw, func() *offsetPlaces { return op }) == "" {
-		return "", false
+	if len(op.answers) == 0 {
+		return "", false, false
+	}
+	slot := 0
+	if overClients {
+		slot = 1
+	}
+	em := dc.echoState[slot]
+	if em == nil {
+		em = dc.dr.buildEchoMoments(dc.in.At, served, dc.in.Raw, op)
+		dc.echoState[slot] = em
+	}
+	why, fine := dc.dr.echoedElsewhereWith(pair, dc.in.At, served, dc.in.Raw, op, em)
+	if why == "" {
+		return "", false, false
 	}
 	if i := slices.IndexFunc(op.answers, func(g givenMoment) bool {
 		return namesMomentApart(g.m, *c.lm, *c.rm, nil) || !g.at.After(dc.in.At) && namesMomentApart(g.m, *c.rm, *c.lm, nil)
 	}); i >= 0 {
-		return op.answers[i].mock, true
+		g := op.answers[i]
+		return g.mock, namesApartFine(g.m, *c.lm, *c.rm) || !g.at.After(dc.in.At) && namesApartFine(g.m, *c.rm, *c.lm), true
 	}
-	return "", true
+	return "", fine, true
 }
 
 // setEvidence is what g shows of the changed word r (R) to f (F), and
@@ -1754,10 +1821,18 @@ func (oh *outsideHeld) asked(state bool, in ...map[int32]heldRoles) []int32 {
 // thousands of recordings round F had not served was copied and asked for
 // every word of every call, most of the learn step's work on api-server's
 // round F.
+//
+// The booked leaves of the run's place book (placeBook) are found through
+// the book's inverse (inv), by their number there (at), not put in the
+// call's own postings (rec, live): those are for the places the book does not
+// index (recordings, a leaf no tracker booked, a second place of one entry,
+// one numbered past the book's leaves when the call's index was built).
 type placeIndex struct {
 	rec, live postings
 	always    []int32
 	fs        *setFilters
+	inv       *bookInv
+	at        []bookAt
 }
 
 // places is the call's placeIndex, built at its first ask: each place's
@@ -1768,24 +1843,66 @@ func (dc *decider) places() *placeIndex {
 	}
 	// A call in no set asks empty postings: every place's texts are
 	// unposted (postID), and every place is read.
-	pi := &placeIndex{rec: newPostings(len(dc.ps)), live: newPostings(len(dc.ps)), fs: cmp.Or(dc.x.filters, &setFilters{})}
+	pi := &placeIndex{rec: newPostings(dc.ps.len()), live: newPostings(dc.ps.len()), fs: cmp.Or(dc.x.filters, &setFilters{})}
 	dc.pi = pi
 	placeBuilds.Add(1)
-	for i, p := range dc.ps {
-		r, l := int32(-1), int32(-1)
+	// An exchange's leaves are listed from its Seen, what their places
+	// are built from (placeList.build), so that the call builds none it
+	// does not read: a leaf's texts are its recorded value and round F's,
+	// it shows a word its texts do not hold only where it is a body that
+	// declares no media type or a given, and round F's view of it is no
+	// view of its own.
+	l := dc.ps
+	for _, x := range l.ex {
+		e := &l.in.Earlier[x.e]
+		for n := range e.Seen {
+			s := &e.Seen[n]
+			r, lv := int32(-1), int32(-1)
+			if !s.Undeclared && !e.Gave {
+				r, lv = leafPostIDs(s.post, dc.x, s.Leaf.Value, s.Live)
+			}
+			pi.add(x.off+n, s.post, r, lv)
+		}
+	}
+	for n, p := range l.rest {
+		r, lv := int32(-1), int32(-1)
 		if !p.showsUntold() {
-			r, l = p.t.rec.postID(), p.t.live.postID()
+			r, lv = p.postIDs(dc.x.filters)
 		}
-		if r < 0 || l < 0 {
-			pi.always = append(pi.always, int32(i))
-			continue
-		}
-		pi.rec.add(r, int32(i))
-		pi.live.add(l, int32(i))
+		pi.add(l.leaves+n, p.post, r, lv)
 	}
 	pi.rec.seal()
 	pi.live.seal()
 	return pi
+}
+
+// add indexes the call's i-th place, whose book entry is post (nil where
+// it has none) and whose texts' ids are r and l (-1: unposted; read
+// always). A booked leaf is indexed by its number in the run's book: its
+// slot keeps the place and the ids the call read for it, so the inverse
+// names it only by those (bookInv.marked). A second place of an entry, or
+// one numbered past the book's leaves when the slots were made, goes in
+// the call's own postings.
+func (pi *placeIndex) add(i int, post *leafPost, r, l int32) {
+	if r < 0 || l < 0 {
+		pi.always = append(pi.always, int32(i))
+		return
+	}
+	if e := post; e != nil && e.book != nil {
+		if pi.inv == nil {
+			pi.inv = e.book.invFor(pi.fs)
+			pi.at = make([]bookAt, e.book.n.Load())
+		}
+		if int(e.seq) < len(pi.at) && pi.at[e.seq].i == 0 {
+			pi.at[e.seq] = bookAt{i: int32(i) + 1, r: r, l: l}
+			pi.inv.list(e, r, l)
+			bookIndexed.Add(1)
+			return
+		}
+	}
+	placeMapped.Add(1)
+	pi.rec.add(r, int32(i))
+	pi.live.add(l, int32(i))
 }
 
 // showsUntold reports whether a word may show at p without either of its
@@ -1808,7 +1925,7 @@ func (p evPlace) showsUntold() bool {
 // so a base64 run cut at one's bound ends a run of letters and digits
 // there too).
 func (pi *placeIndex) asked(w readWord) (at []int32, all bool) {
-	if !pi.mark(&at, pi.rec, runsOf(w.Rec)) || !pi.mark(&at, pi.live, runsOf(w.Live)) {
+	if !pi.mark(&at, false, runsOf(w.Rec)) || !pi.mark(&at, true, runsOf(w.Live)) {
 		return nil, true
 	}
 	return pi.ascending(at), false
@@ -1821,7 +1938,7 @@ func (pi *placeIndex) asked(w readWord) (at []int32, all bool) {
 // reading reads a letter or digit as a word byte, so none stands right
 // before or after r.
 func (pi *placeIndex) recAsked(r string) (at []int32, all bool) {
-	if !pi.mark(&at, pi.rec, runsOf(r)) {
+	if !pi.mark(&at, false, runsOf(r)) {
 		return nil, true
 	}
 	return pi.ascending(at), false
@@ -1850,14 +1967,23 @@ func askedPlaces(at []int32, all bool, n int) []int32 {
 	return at
 }
 
-// mark adds to ask the places whose text on side (rec or live) the set's
-// postings say may hold every run of runs; false where runs is empty, which
-// every text may hold.
-func (pi *placeIndex) mark(ask *[]int32, side postings, runs []string) bool {
+// mark adds to ask the places whose text on one side (live: round F's,
+// else the recorded one) the set's postings say may hold every run of
+// runs, those of the call's own postings and the booked leaves the book's
+// inverse lists (bookInv.marked); false where runs is empty, which every
+// text may hold.
+func (pi *placeIndex) mark(ask *[]int32, live bool, runs []string) bool {
+	side := pi.rec
+	if live {
+		side = pi.live
+	}
 	ids, ok := pi.fs.holdingRuns(runs)
 	for _, id := range ids {
 		for _, p := range side.of(id) {
 			*ask = append(*ask, p.i)
+		}
+		if pi.inv != nil {
+			*ask = pi.inv.marked(*ask, id, live, pi.at)
 		}
 	}
 	return ok

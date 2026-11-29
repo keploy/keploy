@@ -681,7 +681,7 @@ func serveFrom(t *testing.T, m *models.Mock) (*http.Response, []byte, error) {
 	}
 	if !over {
 		var err error
-		if wire, err = h.buildMockResponseBytes(m); err != nil {
+		if wire, err = h.buildMockResponseBytes(m, false); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -55,6 +55,10 @@ type Seen struct {
 	// in: AnswerStamp, instants.go rule 3), which no value came from. Its
 	// words are searched for nothing; the echo reads it as it stands.
 	Stamp bool
+	// post is the leaf's entry in its test's place book (leafPost), given
+	// once per exchange where the tracker keeps it (bookLeaves) and shared by
+	// every copy of the leaf; nil for a leaf no tracker kept.
+	post *leafPost
 	// Clock: the learn step learned the leaf, a request's, as a plain read
 	// of the application's clock (a zero offset, models.ClockOffset.Plain,
 	// as MockSpec.Clocks holds it: Named). A later test's call that carries
@@ -87,6 +91,11 @@ type Seen struct {
 // leaf by leaf: a variable found there has a place a runtime can bind it at.
 type Earlier struct {
 	Mock string
+	// Kind is the mock protocol kind (e.g. models.HTTP, models.Mongo) set by
+	// the adapter that served the exchange, preserved across start-up and
+	// ranCalls summaries so downstream adapters do not have to infer protocol
+	// from surviving leaf paths. Empty when unspecified or on unread stubs.
+	Kind models.Kind
 	// At is when the mock's request was recorded. One recorded after the
 	// call gave the recorded application nothing before the call: it is read
 	// as a recording made after the call is, which only what F served there
@@ -1088,6 +1097,16 @@ type Learned struct {
 	// names both.
 	clientAside string
 	clientRule  string
+	// placeRefused: the variable of a place no variable binds at (a value
+	// an earlier call of the test sent inside a longer value) that the T2
+	// time rule learned instead as this read (classifyRead's ofTimePart),
+	// or the refusal of a copy of an earlier call's read of the clock that
+	// the T2 time default learned instead as a time checked by its form
+	// (clockCopyByForm). A clock rule keploy.yml declares at the field
+	// decides that variable, or that refusal, never this read
+	// (DeclaredClockLearned), as it does the offset rule's refusal. nil for
+	// every other leaf.
+	placeRefused *Learned
 	// unreadWhy: the refusal of a changed instant its call's window shows
 	// no read of the clock in, nor of the clock plus an offset
 	// (clientTestUnread, textClockOffset; no cut keploy cannot tell), in
@@ -1095,9 +1114,25 @@ type Learned struct {
 	// the test began reads again (classifyRead); stale (not Why) once a
 	// later step refuses it for another reason (unreadHeld).
 	unreadWhy string
+	// typedUnreadWhy: the client-test unread refusal of a protocol-typed
+	// instant (typed.go) that sits outside its call's window. Kept separate
+	// from unreadWhy so classifyRead's SinceTestBegin re-read is unchanged,
+	// while DeclaredClockLearned can still settle it under a declared plain
+	// clock rule.
+	typedUnreadWhy string
+	// wordRefused: the refusal is the word rule's (unaccounted, givenWhy):
+	// a word of what changed stands at a place the call cannot follow.
+	// Read without the rule a copy follows its source, the leaf is read
+	// again letting a chance piece of a minted id go (leafIn,
+	// follows.idOnly).
+	wordRefused bool
 	// strictRefusal: the refusal the HTTP learn step's re-read since the
 	// test began learned instead as this read (the offset rule's own,
-	// offsetRefused, or one of no clock read, unreadWhy), which
+	// offsetRefused, or one of no clock read, unreadWhy), the variable of
+	// a place no variable binds at that the T2 time rule learned instead as
+	// this read (classifyRead's ofTimePart), or the refusal of a copy of an
+	// earlier call's read of the clock that the T2 time default learned
+	// instead as a time checked by its form (clockCopyByForm), which
 	// mock.times: strict keeps (OffsetReadUnder). nil for every other leaf.
 	strictRefusal *Learned
 	// Bindable, of a KindUnaccounted leaf of keploy mock's client test
@@ -1838,11 +1873,14 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		return noClientReading, getClientsOnly()
 	}
 	out := make([]Learned, 0, len(drift))
-	// leafIn classifies one changed leaf, r as recorded and l as F saw it,
-	// as a value of the call whose window is w, against the recordings of
-	// rd, without the rules skip names (skipRule), every other rule as it
-	// stands.
-	leafIn := func(rd *reading, r, l Leaf, w *Window, skip skipRule) Learned {
+	// leafRead classifies one changed leaf, r as recorded and l as F saw
+	// it, as a value of the call whose window is w, against the recordings
+	// of rd, without the rules skip names (skipRule), every other rule as
+	// it stands; where short is set (a call read without the rule a copy
+	// follows its source), with the rule reading its short parts alone
+	// (follows.short), and, where idOnly is set too, letting one go only
+	// as a chance piece of a minted id (follows.idOnly).
+	leafRead := func(rd *reading, r, l Leaf, w *Window, skip skipRule, short, idOnly bool) Learned {
 		raw, all, places, eh := rd.raw, rd.all, rd.places, &rd.eh
 		rdPlaced, rdServed := rd.placed, rd.served
 		if unreadRaw != "" {
@@ -1854,8 +1892,8 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		ln := Learned{Kind: KindNoise, Recorded: r, Live: l}
 		var fol *follows
-		if follow {
-			fol = &follows{dc: dc, rec: r.Value, live: l.Value, at: at, served: rdServed, raw: raw, places: places}
+		if follow || short {
+			fol = &follows{dc: dc, rec: r.Value, live: l.Value, at: at, served: rdServed, raw: raw, places: places, short: short, idOnly: idOnly}
 		}
 		if r.Value != "" {
 			if from, ok := appearedIn(dc, dc.ofIn(r.Value, l.Value, w, at), at, rdPlaced, raw, fol, eh); ok && skip&skipSource == 0 {
@@ -1893,6 +1931,11 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		// pick from it by the clock whose pick in F the request does not
 		// list); and only where its readings account for all it changed. An
 		// echo is answered, never asserted against a source.
+		//
+		// glued is where a word of what changed stands glued inside a longer
+		// word of an earlier recording F never served, in keploy test
+		// (unaccounted): a value left noise names it (gluedNoise).
+		glued := ""
 		if ln.Kind == KindNoise || ln.Kind == KindEcho {
 			v := dc.ofIn(r.Value, l.Value, w, at)
 			why, sourced, offWhy, unreadWhy := "", false, "", ""
@@ -1915,7 +1958,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				// any lead or window excuses its words (offset.go).
 				why = offsetWhy(m)
 				offWhy = why
-			} else if why = unaccounted(dc, v, at, rdServed, raw, fol, eh); why != "" {
+			} else if why, glued = unaccounted(dc, v, at, rdServed, raw, fol, eh); why != "" {
 				sourced = true
 				if fol != nil && fol.refused != "" {
 					why += "; " + fol.refused
@@ -1996,6 +2039,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				ln.Bindable = bindable
 				ln.byOffset = why == offWhy
 				ln.unreadWhy = unreadWhy
+				ln.wordRefused = sourced
 				if ln.byOffset {
 					// Which source its moment has is all the offset rule
 					// cannot tell: a read of the clock plus that offset
@@ -2043,6 +2087,22 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				}
 				ln = fol.echoed(ln, dc.ofIn(r.Value, l.Value, w, at), at, rdServed, all)
 			}
+		}
+		// Only chance pieces of a minted id let go (follows.chancePiece):
+		// no source to order, and noise named so; an echo learned past them
+		// names the first too, as an echo learned past any place set aside
+		// does (follows.echoed), never as varying. Where the search went past
+		// a place (refuted), that place is named, as above.
+		if fol != nil && fol.piece != "" && fol.first == "" && fol.refuted == "" {
+			switch ln.Kind {
+			case KindNoise:
+				ln.Why = fol.piece + ", and keploy learns it as varying"
+			case KindEcho:
+				ln.Why = fol.piece + ", and keploy learns it as an echo of the call's answer"
+			}
+		}
+		if glued != "" && ln.Kind == KindNoise {
+			ln.Why = gluedNoise(glued, ln.Why)
 		}
 		// A leaf set aside as no source (follows.refuteSeen), and nothing
 		// else: an echo beside it stands as beside any source set aside
@@ -2161,6 +2221,47 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
+	// leafIn is leafRead of the leaf. Read without the rule a copy follows
+	// its source (follow unset: ClassifyGiven), a value the search found
+	// by a short part of it (follows.reads) at a place the rule sets aside
+	// (Place.SetAside: F gave the application that place as recorded, or
+	// a view the value did not move with, and keploy cannot name the
+	// value's source, notFromWhy) is read again with the rule reading its
+	// short parts alone (follows.short): a run of a few digits or letters
+	// an earlier payload holds by chance (the "10" of "Windows NT 10.0" in
+	// a browser's User-Agent, beside a browser's downlink estimate of 10)
+	// is no source, on every term of the rule (the order of the places, a
+	// word the other value took elsewhere, a place of an older test), and
+	// the value is learned as that reading learns it. Where that reading
+	// refuses the value too, the first reading's reason stands. A value
+	// found whole or by a longer part, a place the rule does not set
+	// aside, a late call (notFromWhy), and every value of a call read
+	// under the rule are read once, as before.
+	//
+	// So is a value the word rule refused (Learned.wordRefused: a word of
+	// it stands at a place it cannot follow), read again where only a
+	// chance piece of a minted id is let go (follows.idOnly): a 16-bit
+	// group of the UUID a test step sends, standing inside an earlier
+	// test's UUID _id, where no long word of either run's UUID stands
+	// anywhere either run gave the application (the founder's minted
+	// default, 2026-11-11). Every other word reads as the first reading
+	// read it. That default is a rule of keploy mock's tests alone
+	// (DriftCache.ClientTests, follows.idPiece): keploy test reads such a
+	// value once, as before.
+	leafIn := func(rd *reading, r, l Leaf, w *Window, skip skipRule) Learned {
+		ln := leafRead(rd, r, l, w, skip, false, false)
+		if follow {
+			return ln
+		}
+		setAside := ln.Kind == KindVariable && ln.From.SetAside && (&follows{short: true}).reads(ln.From.Held, dc.ofIn(r.Value, l.Value, w, at))
+		if !setAside && (ln.Kind != KindUnaccounted || !ln.wordRefused || !dc.clientTests) {
+			return ln
+		}
+		if again := leafRead(rd, r, l, w, skip, true, !setAside); again.Kind != KindUnaccounted {
+			return again
+		}
+		return ln
+	}
 	// curReading is the reading for the drifted leaf currently classified:
 	// callReading normally, or noClientReading when a declared clock rule
 	// holds both runs in w and drops incoming client test requests first.
@@ -2241,10 +2342,15 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// set's start-up sent stays its variable, which every plan refuses at a
 	// test's call (only a test's own calls carry its variables), as before
 	// the run's variables (provenswitch).
-	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
-		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
-			return ln
-		}
+	// ownRead is (r, l) read as a value no earlier place is the source of
+	// and no moved place builds by an offset, where that reading is a plain
+	// read of the clock its own call's window holds in both runs, the whole
+	// value or one word of it (clientWord), or, where that window does not
+	// hold it, one run's own window and the window since its test began in
+	// the other (Window.oneRunSinceBegin), learned as that read since its
+	// test began: the reading ofRun and ofTimePart take. ok is false where
+	// no such window holds it so.
+	ownRead := func(r, l Leaf, w *Window) (Learned, bool) {
 		for i, ow := range append([]*Window{w}, w.oneRunSinceBegin()...) {
 			if !dc.readsOwn(r, l, ow, at) {
 				continue
@@ -2253,12 +2359,33 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				if i > 0 {
 					own, _ = sinceTestBegin(own)
 				}
-				return own
+				return own, true
 			}
 		}
+		return Learned{}, false
+	}
+	//
+	// In keploy mock's client tests (T2: byForm, the leaf's own reading, not
+	// a word of a text the window learned as noise, which a refused word
+	// leaves noise), that refusal is learned instead as a time checked by its
+	// form alone (clockCopyByForm): the founder's T2 time default (2026-11-11)
+	// counts a place learning read as the clock, in any scope, as a time, and
+	// a time never sets a test aside there. keploy test (T1) refuses it as
+	// before.
+	ofRun := func(ln Learned, r, l Leaf, w *Window, byForm bool) Learned {
+		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
+			return ln
+		}
+		if own, ok := ownRead(r, l, w); ok {
+			return own
+		}
 		if ln.From.Clock {
-			ln.Kind, ln.From, ln.Why = KindUnaccounted, Place{}, clockSourceWhy(ln.From)
+			from := ln.From
+			ln.Kind, ln.From, ln.Why = KindUnaccounted, Place{}, clockSourceWhy(from)
 			ln.sourceWhy = ln.Why
+			if byForm {
+				return clockCopyByForm(ln, from, w)
+			}
 		}
 		return ln
 	}
@@ -2298,13 +2425,55 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
+	// ofTimePart is ln, the reading of (r, l) in w, under the T2 time rule
+	// (the founder's, 2026-11-11 and 11-13): in keploy mock's client tests, a
+	// value the source search found in what an earlier call of the test sent,
+	// where no variable binds it (inside a longer value: Place.BindAt), that,
+	// read as a value no earlier place is the source of, is a plain read of
+	// the clock its call's window holds in both runs (ownRead), is learned as
+	// that read, checked in that window at every replay, never refused for
+	// the place. A Playwright test names a cluster "ingress-<Date.now()>" and,
+	// in the same second, sends a heartbeat stamped Math.floor(Date.now() /
+	// 1000): the stamp's digits, and its moment, stand inside the name in
+	// both runs, a coincidence of two reads in one second, which keploy
+	// cannot tell from a pick from the name by the clock. A time never blocks
+	// keeping a test, so the read wins. A place that binds the value (a
+	// value sent whole, a client test's word) keeps the bind, and the time
+	// default checks a bound time by its form where the bind does not hold
+	// (BoundTimeLearned); a place that held the value whole keeps its
+	// reading where no variable binds there either (a copy of an earlier
+	// read sent whole is no name holding it by chance: the read rule decides
+	// it, TestAClientTestLearnsACopyOfAnEarlierReadItsOwnWindowHoldsAsAReadSinceItsTestBegan);
+	// a place in an answer, or in a payload keploy reads no side of, keeps
+	// its reading. A value the test gave holds no read of
+	// the clock to begin with: the search reads a given's text alone, never
+	// a clock read's words (sourcesBy, Earlier.Gave). The refusal the place
+	// gave stays the leaf's under keploy.yml's times strict
+	// (Learned.strictRefusal, OffsetReadUnder), which checks a time's
+	// provenance, as before.
+	ofTimePart := func(ln Learned, r, l Leaf, w *Window) Learned {
+		from := ln.From
+		if !dc.clientTests || ln.Kind != KindVariable || from.Side != Request {
+			return ln
+		}
+		if _, _, bindable := from.BindAt(); bindable || from.Whole {
+			return ln
+		}
+		own, ok := ownRead(r, l, w)
+		if !ok {
+			return ln
+		}
+		refused := ln
+		own.strictRefusal, own.placeRefused = &refused, &refused
+		return own
+	}
 	// read is leaf under the run's rule (ofRun), the reading every word of a
 	// text read alone in the call's window takes (wordRead), as the whole
 	// value takes it below: a word an earlier test's call sent is the later
 	// call's own read where a window of that call holds it so, and refused
 	// where none does and the earlier call's learn step read it from the
 	// clock, never left the noise of the text.
-	read := func(r, l Leaf, w *Window, skip skipRule) Learned { return ofRun(leaf(r, l, w, skip), r, l, w) }
+	read := func(r, l Leaf, w *Window, skip skipRule) Learned { return ofRun(leaf(r, l, w, skip), r, l, w, false) }
 	for _, p := range drift {
 		r, l := rec.Leaves[p], live.Leaves[p]
 		curReading = callReading
@@ -2434,7 +2603,10 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		// The run's variable, under the run's rule (ofRun); a start-up's
 		// same-second read, under its rule (ofSentBefore).
-		ln = ofSentBefore(ofRun(ln, r, l, w), r, l, w)
+		ln = ofSentBefore(ofRun(ln, r, l, w, dc.clientTests), r, l, w)
+		// A time a given or an earlier call's longer value holds by chance,
+		// under the T2 time rule (ofTimePart).
+		ln = ofTimePart(ln, r, l, w)
 		// A value built by an offset on what the application was given that
 		// is a read in its own call's window too: under the rule a copy
 		// follows its source (follow), in keploy mock's client tests (the
@@ -2641,6 +2813,42 @@ func clockSourceWhy(from Place) string {
 	return "its recorded value was sent in " + placeAt(from) + ", " + RunCallWhose(from) + ", where keploy learned it as a read of the application's clock, and this call does not hold it as its own read of the clock. keploy cannot tell a copy of that read from a read of the clock made in the same second where keploy does not see it (a token the test's client holds, minted at that second, or a value this call made that second, which its answer echoes), so it follows neither. If the field is a time the application reads from its own clock, declare it noise in keploy.yml, and keploy stops comparing it"
 }
 
+// clockCopyByForm is refused, the refusal of a value an earlier call of the
+// run sent at from where that call's learn step learned a plain read of the
+// application's clock (clockSourceWhy), in keploy mock's client tests (T2),
+// learned instead as a time checked by its form alone (models.ClockOffset
+// Form: the epoch's unit, or the text's layout), the time default's check:
+// the founder's T2 rule (2026-11-11) counts a place learning read as the
+// clock as a time in any scope, and checks a time by its type and form
+// alone. api-server's PAT last-use touch stamps lastUsedAt with its own
+// clock in the second an earlier test's insert stamped an app's createdAt,
+// outside the touch's window in round F: refused, the touch got no answer.
+// Nothing is bound at from: the earlier place keeps its own read. The
+// refusal stands where its value is no time to check by form: at a key
+// (keyPlace: it names what the call fetches or writes), and where a run
+// writes it in no form of a time (TimeForm: an instant, or a time of day,
+// which a read of the clock it copies may be), or as an epoch number no
+// moment near its call in a run (timeForms; a time-ordered UUID has no form
+// checked alone). It
+// is kept beside the read (Learned.strictRefusal): keploy.yml's times:
+// strict, which checks a time's provenance, refuses it as before
+// (OffsetReadUnder), and a clock rule keploy.yml declares at the field
+// decides it (Learned.placeRefused, DeclaredClockLearned).
+func clockCopyByForm(refused Learned, from Place, w *Window) Learned {
+	r, l := refused.Recorded, refused.Live
+	if keyPlace(r.Path) {
+		return refused
+	}
+	form, formF := timeForms(TimeForm(r), TimeForm(l), r, l, w, nil)
+	if form == "" {
+		return refused
+	}
+	off := models.ClockOffset{Form: form, FormF: formF}
+	off.Why = "a time, checked by its form alone (" + off.Forms() + ", keploy.yml's times setting at its default): its recorded value was sent in " + placeAt(from) + ", " + RunCallWhose(from) + ", where keploy learned it as a read of the application's clock, which makes it a time in any scope; with times: strict keploy refuses it, as it cannot tell a copy of that read from a read of the clock made in the same second"
+	kept := refused
+	return Learned{Kind: KindClockRead, Recorded: r, Live: l, Read: &off, Why: off.Why, Refuted: refused.Refuted, strictRefusal: &kept, placeRefused: &kept}
+}
+
 // RunCallWhose says whose call the run's place from (Place.Run) is: the
 // test set's start-up's, or an earlier test's, never the running test's.
 func RunCallWhose(from Place) string {
@@ -2667,11 +2875,14 @@ func sinceRereadWindow(w *Window, follow bool) *Window {
 // OffsetReadUnder is ln as a learn step whose store says timeForm
 // (integrations.TimeFormOf: the time default on) takes it: ln itself under
 // the time default; with it off (keploy.yml's mock.times: strict), a read
-// since its test began that the HTTP learn step learned in place of a
-// refusal (Learned.strictRefusal: the offset rule's own, or one of no clock
-// read in its call's window) is that refusal again, as before the default
-// was: strict checks a time by its range and provenance, and the read keeps
-// the range alone. Every other leaf is ln.
+// that the learn step learned in place of a refusal (Learned.strictRefusal:
+// the offset rule's own, or one of no clock read in its call's window, read
+// since its test began; the variable of a place no variable binds at,
+// read in its call's window by the T2 time rule; or a copy of an earlier
+// call's read of the clock, checked by its form: clockCopyByForm) is that
+// refusal again, as
+// before the default was: strict checks a time by its range and provenance,
+// and the read keeps the range alone. Every other leaf is ln.
 func OffsetReadUnder(ln Learned, timeForm bool) Learned {
 	if timeForm || ln.strictRefusal == nil {
 		return ln
@@ -2992,9 +3203,76 @@ func pieces(recorded, live string) []run {
 	return out
 }
 
-// maxMovedCells bounds the table movedWords compares two word lists in;
-// beyond it every word between their common start and end has moved.
+// maxMovedCells bounds the table movedWords compares two word lists in.
+// Beyond it the lists are first cut at their anchors (anchorsOf), and each
+// stretch between two anchors is compared alone, within the same bound;
+// every word of a stretch still beyond it has moved.
 const maxMovedCells = 1 << 18
+
+// anchorsOf are the pairs (i, j) of r's and l's words, in order, that each
+// list holds exactly once and that both hold, where every longest chain of
+// such pairs in order in both lists holds that pair (a patience diff's
+// anchors). A pair one longest chain holds and another skips has moved, as
+// a word the two longest common subsequences pair apart has (movedWords),
+// so of two such words that swapped neither is an anchor. Its work grows
+// with the lists' length times its logarithm, never with their product.
+func anchorsOf(r, l []string) [][2]int {
+	inR, inL, at := make(map[string]int, len(r)), make(map[string]int, len(l)), make(map[string]int, len(l))
+	for _, w := range r {
+		inR[w]++
+	}
+	for j, w := range l {
+		inL[w]++
+		at[w] = j
+	}
+	var pairs [][2]int
+	for i, w := range r {
+		if inR[w] == 1 && inL[w] == 1 {
+			pairs = append(pairs, [2]int{i, at[w]})
+		}
+	}
+	// ends[k] is the longest chain of pairs that ends at pairs[k], starts[k]
+	// the longest that starts there: the longest rising run of j, each way.
+	chainLens := func(js []int) []int {
+		out, tails := make([]int, len(js)), []int{}
+		for k, j := range js {
+			n, _ := slices.BinarySearch(tails, j)
+			if n == len(tails) {
+				tails = append(tails, j)
+			} else {
+				tails[n] = j
+			}
+			out[k] = n + 1
+		}
+		return out
+	}
+	js, back := make([]int, len(pairs)), make([]int, len(pairs))
+	for k, pr := range pairs {
+		js[k], back[len(pairs)-1-k] = pr[1], -pr[1]
+	}
+	ends, starts := chainLens(js), chainLens(back)
+	longest := 0
+	for _, n := range ends {
+		longest = max(longest, n)
+	}
+	// A pair lies on a longest chain where the chain ending at it and the
+	// one starting at it make one; it is on every longest chain where no
+	// other pair on one stands at its place in the chain.
+	onOne := func(k int) bool { return ends[k]+starts[len(pairs)-1-k]-1 == longest }
+	onPlace := make([]int, longest+1)
+	for k := range pairs {
+		if onOne(k) {
+			onPlace[ends[k]]++
+		}
+	}
+	var anchors [][2]int
+	for k, pr := range pairs {
+		if onOne(k) && onPlace[ends[k]] == 1 {
+			anchors = append(anchors, pr)
+		}
+	}
+	return anchors
+}
 
 // movedWords are the words of rec and of live (a value's words, recorded and
 // live, in order) that are no part of a longest common subsequence of the
@@ -3002,7 +3280,17 @@ const maxMovedCells = 1 << 18
 // in another order. Words that kept their order stay, however much changed
 // around them. Two longest subsequences are taken, ties broken each way, and
 // a word outside either has moved, so of two words that swapped both have.
+// Beyond maxMovedCells, each stretch between two anchors (anchorsOf) is read
+// so alone, and the anchors stay.
 func movedWords(rec, live []string) (movedRec, movedLive []string) {
+	movedRec, movedLive, _ = movedWordsIn(rec, live, true)
+	return movedRec, movedLive
+}
+
+// movedWordsIn is movedWords, cutting at anchors beyond maxMovedCells only
+// where anchor is set (a stretch between two anchors is not cut again), and
+// the cells of the tables it compared in.
+func movedWordsIn(rec, live []string, anchor bool) (movedRec, movedLive []string, cells int) {
 	p := 0
 	for p < len(rec) && p < len(live) && rec[p] == live[p] {
 		p++
@@ -3012,12 +3300,22 @@ func movedWords(rec, live []string) (movedRec, movedLive []string) {
 		q++
 	}
 	r, l := rec[p:len(rec)-q], live[p:len(live)-q]
-	if len(r) == 0 || len(l) == 0 || len(r)*len(l) > maxMovedCells {
-		return r, l
+	if len(r)*len(l) > maxMovedCells {
+		if !anchor {
+			return r, l, 0
+		}
+		from := [2]int{}
+		for _, a := range append(anchorsOf(r, l), [2]int{len(r), len(l)}) {
+			mr, ml, n := movedWordsIn(r[from[0]:a[0]], l[from[1]:a[1]], false)
+			movedRec, movedLive, cells = append(movedRec, mr...), append(movedLive, ml...), cells+n
+			from = [2]int{a[0] + 1, a[1] + 1}
+		}
+		return movedRec, movedLive, cells
 	}
 	// lcs[i][j] is the length of a longest common subsequence of r[i:] and
 	// l[j:].
 	w := len(l) + 1
+	cells = len(r) * len(l)
 	lcs := make([]int32, (len(r)+1)*w)
 	for i := len(r) - 1; i >= 0; i-- {
 		for j := len(l) - 1; j >= 0; j-- {
@@ -3057,7 +3355,7 @@ func movedWords(rec, live []string) (movedRec, movedLive []string) {
 			movedLive = append(movedLive, l[j])
 		}
 	}
-	return movedRec, movedLive
+	return movedRec, movedLive, cells
 }
 
 // isClock reports whether a piece whose changed words are changed
@@ -4427,7 +4725,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 					p.sentBefore = x.at
 				}
 				rf := fol
-				if rf == nil {
+				if rf == nil || rf.short {
 					// A step that reads no word under the rule (ClassifyGiven)
 					// reads a whole clock read under it all the same: it
 					// needs only x and what F gave there.
@@ -4885,60 +5183,36 @@ type earlierHeld struct {
 // once.
 func (eh *earlierHeld) of(dc *DriftCache, at time.Time, served []Earlier, raw []Raw) (held, recorded *heldMoments) {
 	if eh.held == nil {
-		eh.held, eh.recorded = dc.earlierMoments(at, served, raw), dc.recordedMoments(at, served, raw)
+		eh.held, eh.recorded = dc.bothMoments(at, served, raw)
 	}
 	return eh.held, eh.recorded
 }
 
-// earlierMoments are the moments the earlier places of a call recorded at
-// at hold, as the echo reads them (echoedIn): every payload served earlier
-// in the test or recorded before at (raw), in every form, as it stands, and
-// every value of an exchange F served earlier (served), on either side, as
-// recorded and as F served it, in every form, and the test case's own
-// request, as recorded and as sent.
-func (dc *DriftCache) earlierMoments(at time.Time, served []Earlier, raw []Raw) *heldMoments {
-	var held heldMoments
+// bothMoments computes earlierMoments and recordedMoments in one pass over
+// raw and served so each payload and Seen leaf's rawExtra is read once.
+func (dc *DriftCache) bothMoments(at time.Time, served []Earlier, raw []Raw) (held, recorded *heldMoments) {
+	var h, r heldMoments
 	for _, x := range raw {
 		if x.earlierThan(at) {
-			held.addMoments(dc.payloadMoments(x))
+			ms := dc.payloadMoments(x)
+			h.addMoments(ms)
+			r.addMoments(ms)
 		}
 	}
 	for _, e := range served {
 		for _, s := range e.Seen {
-			dc.heldIn(&held, s.Leaf.Value, dc.rawExtra(s.Leaf.Value))
-			heldSeen(&held, s.Leaf, s.Leaf.Value)
-			// What F served (an answer's value, or a request's that did not
-			// drift), and the test case's request as keploy test sent it
-			// (Earlier.Given). What the application itself sent in F, where
-			// it drifted, is its own output, whose co-drift with v sources
-			// reads: two reads of the clock in one moment drift alike.
-			if s.Side == Response || e.Given || s.Live == s.Leaf.Value {
-				dc.heldIn(&held, s.Live, dc.rawExtra(s.Live))
-				heldSeen(&held, s.Leaf, s.Live)
+			extra := dc.rawExtra(s.Leaf.Value)
+			dc.heldIn(&h, s.Leaf.Value, extra)
+			heldSeen(&h, s.Leaf, s.Leaf.Value)
+			dc.heldIn(&r, s.Leaf.Value, extra)
+			heldSeen(&r, s.Leaf, s.Leaf.Value)
+			if (s.Side == Response || e.Given) && s.Live != s.Leaf.Value {
+				dc.heldIn(&h, s.Live, dc.rawExtra(s.Live))
+				heldSeen(&h, s.Leaf, s.Live)
 			}
 		}
 	}
-	return &held
-}
-
-// recordedMoments are the moments the recordings of a call's earlier places
-// hold, as recorded: every payload served earlier in the test or recorded
-// before at (raw), and every value of an exchange F served earlier (served)
-// as recorded, in every form, and the test case's own request as recorded.
-func (dc *DriftCache) recordedMoments(at time.Time, served []Earlier, raw []Raw) *heldMoments {
-	var held heldMoments
-	for _, x := range raw {
-		if x.earlierThan(at) {
-			held.addMoments(dc.payloadMoments(x))
-		}
-	}
-	for _, e := range served {
-		for _, s := range e.Seen {
-			dc.heldIn(&held, s.Leaf.Value, dc.rawExtra(s.Leaf.Value))
-			heldSeen(&held, s.Leaf, s.Leaf.Value)
-		}
-	}
-	return &held
+	return &h, &r
 }
 
 // Echoes are the answer leaves that hold r's recorded value: a scalar equal
@@ -5194,9 +5468,16 @@ func putBack(v interface{}, kept []keptBody) bool {
 // says where each of its values goes: the "1" of "$1" is no word of data.
 // Nor an HTTP answer's marks (models.HTTPAnswerMarks): when each part of it
 // reached the application on record, a clock as its resTimestampMock is.
+// Nor an empty HTTPResp placeholder on a no-answer fault (EOF, or Reset/Timeout
+// before the response head: faultGivesNoAnswer && emptyHTTPResp): the recorder
+// writes a zero-valued HTTPResp there even though the upstream wrote zero bytes,
+// and clearing it lets holdsAnswer report false while keeping any non-empty
+// response fail-closed if a fault hook swaps in another fault at replay.
 // spec is not changed: the copy is.
 func payloadSpec(spec models.MockSpec) models.MockSpec {
-	if r := spec.HTTPResp; r != nil && r.Marks != nil {
+	if faultGivesNoAnswer(spec.Fault) && emptyHTTPResp(spec.HTTPResp) {
+		spec.HTTPResp = nil
+	} else if r := spec.HTTPResp; r != nil && r.Marks != nil {
 		c := *r
 		c.Marks = nil
 		spec.HTTPResp = &c
@@ -5242,6 +5523,27 @@ func payloadSpec(spec models.MockSpec) models.MockSpec {
 		spec.MySQLResponses = resps
 	}
 	return spec
+}
+
+// faultGivesNoAnswer reports whether f is a fault where the upstream wrote no
+// response bytes at all (EOF, or Reset/Timeout before the head: !f.SendsHead()):
+// faults that write a head, partial body, or delayed full answer return false.
+func faultGivesNoAnswer(f *models.Fault) bool {
+	if f == nil {
+		return false
+	}
+	switch f.Kind {
+	case models.FaultEOF, models.FaultReset, models.FaultTimeout:
+		return !f.SendsHead()
+	default:
+		return false
+	}
+}
+
+// emptyHTTPResp reports whether r holds no response status, headers, or body
+// (the zero-valued placeholder written for a no-answer fault).
+func emptyHTTPResp(r *models.HTTPResp) bool {
+	return r == nil || (r.StatusCode == 0 && len(r.Header) == 0 && r.Body == "" && len(r.StreamBody) == 0 && !r.BodySkipped && r.StatusMessage == "" && r.Binary == "")
 }
 
 // unframed is a MySQL packet's info without its header (payloadSpec): its

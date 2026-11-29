@@ -35,10 +35,10 @@ import (
 // index family and ONE request-print derivation in memory. Monotonic CAS
 // cursors on owned and pool buckets skip permanently consumed/spent prefixes
 // in O(1) amortised; sharedIx never advances cursors across views. Exact-match
-// calls resolve without taking a full RoundSnapshot; drift, misses,
-// declared-noise rewrites, store read-backs, background-only matches,
-// LearnAwaiting, meta.Ahead pool views, and boundary diagnostics fall back to
-// the full readLearnPass + learn.Pair path.
+// calls resolve without taking a full RoundSnapshot; active once-chains,
+// drift, misses, declared-noise rewrites, store read-backs, background-only
+// matches, LearnAwaiting, meta.Ahead pool views, and boundary diagnostics
+// fall back to the full readLearnPass + learn.Pair path.
 
 var (
 	fullRoundFastHits         atomic.Int64
@@ -412,7 +412,7 @@ func (h *HTTP) tryExactLearnMatch(
 	cr, setCall := commitRound(nil)
 	commit()
 	if e, ok := n.servedExchange(tracker.Drifts(), picked, nil, rec, rp, liveShape, input, live, out, firstOwn, answerView{}); ok {
-		tracker.Served(meta.Learn.Number, learn.Named(e, nil, nil))
+		tracker.Served(meta.Learn.Number, learn.Named(e, nil, n.servedClocks(picked, nil)))
 	}
 	fullRoundFastHits.Add(1)
 	return fullRoundOutcome{step: fullRoundServed, out: out, callRound: cr, setCall: setCall}, nil
@@ -597,7 +597,7 @@ func (h *HTTP) matchOwnedDirect(
 			continue
 		}
 		own, _ := ownership(m, true, nil, meta, meta, meta)
-		own = own && meta.Open && !m.IsProtocolPhase()
+		own = own && meta.Open && !m.IsProtocolPhase() && !meta.InBackground(m.Name)
 		if !own {
 			// An owned mock classified as pool cannot be skipped ahead of pool
 			// handling: fall back to merged/full path.
@@ -681,7 +681,7 @@ func (h *HTTP) matchOwnedTwoCursors(
 			continue
 		}
 		own, _ := ownership(m, true, nil, meta, meta, meta)
-		own = own && meta.Open && !m.IsProtocolPhase()
+		own = own && meta.Open && !m.IsProtocolPhase() && !meta.InBackground(m.Name)
 		if !own {
 			return nil, learn.Shape{}, httpParts{}, false, false, nil
 		}
@@ -948,7 +948,7 @@ func (h *HTTP) matchOpenTestMerged(
 			j++
 		}
 		own, _ := ownership(m, true, nil, meta, meta, meta)
-		own = own && meta.Open && !m.IsProtocolPhase()
+		own = own && meta.Open && !m.IsProtocolPhase() && !meta.InBackground(m.Name)
 		if own {
 			if recShape, rp, decl, ok := checkOwn(m); ok {
 				return m, recShape, rp, true, decl, ownSeen, nil, true, nil
@@ -973,7 +973,7 @@ func (h *HTTP) matchOpenTestMerged(
 			j++
 		}
 		own, _ := ownership(m, false, nil, meta, meta, meta)
-		own = own && meta.Open && !m.IsProtocolPhase()
+		own = own && meta.Open && !m.IsProtocolPhase() && !meta.InBackground(m.Name)
 		if own {
 			if recShape, rp, decl, ok := checkOwn(m); ok {
 				return m, recShape, rp, true, decl, ownSeen, nil, true, nil

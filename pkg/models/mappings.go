@@ -182,6 +182,58 @@ type MockEntry struct {
 	// once its place is reached. A series' bound is the longest one its
 	// entries say. Kept as Series is.
 	Due string `json:"due,omitempty" yaml:"due,omitempty" bson:"due,omitempty"`
+	// Every is, on an entry of a once Series, the interval after which the
+	// series answers again (keploy.yml mock.rules every on a background rule
+	// with once: true), as a Go duration ("5m"): the application makes the
+	// series' calls at most once per Every in a process, a throttle's
+	// interval. keploy mock replay serves such a series in rounds
+	// (models.ScopeTableReq.Every): each entry once in a round, and a call
+	// of one that already answered in its round opens the next round only
+	// when it comes at least Every after the round opened; a sooner call
+	// misses, as a once series' second call does. A series' interval is the
+	// longest one its entries say; one that does not parse as a positive
+	// duration says none, and the series answers once in the run. Empty,
+	// the default. Kept as Series is.
+	Every string `json:"every,omitempty" yaml:"every,omitempty" bson:"every,omitempty"`
+	// CoveredBy is, on a worker: entry of a series that answers again after
+	// an interval (Every), the name of the entry of the same series whose
+	// recording answers its calls: keploy's judging sets it on a later
+	// round's recording that asked and answered as round one's did, so round
+	// one's recording answers each round. Under the proven switch keploy
+	// mock replay never hands the agent an entry that has it, so the agent
+	// never serves it, and never requires it: its series is required, or
+	// served, by its other entries. The entry it names must be another
+	// worker: entry of the same series and key that says Once and a positive
+	// Every and is not covered itself; otherwise the replay refuses the
+	// set's mappings. With the switch off it is not read. Empty, the
+	// default. Kept as Series is.
+	CoveredBy string `json:"coveredBy,omitempty" yaml:"coveredBy,omitempty" bson:"covered_by,omitempty"`
+	// CausedBy is, on a worker: entry of a trailing Series, the name of the
+	// recording whose answer, recorded last before this entry's call, carried
+	// the value the call sends: keploy's judging sets it on a call a
+	// background answer led the application to make (a sweep that clears
+	// each item a list it read names). Under the proven switch keploy mock
+	// replay requires such a series only in a run that served one of its
+	// recordings' causes: while every recording that makes the series names
+	// a cause and the run served none of them, the application had no cause
+	// to make the call, and the series is not due (RULE NOT DUE, naming each
+	// cause and the test whose window recorded it). A cause the set's
+	// mappings list nowhere, that names the entry itself, or that is a
+	// covered entry (CoveredBy, never served) is no cause: the series is
+	// required as one with none. Empty, the default, keeps a series required
+	// once its place is reached. With the switch off it is not read. Kept as
+	// Series is.
+	CausedBy string `json:"causedBy,omitempty" yaml:"causedBy,omitempty" bson:"caused_by,omitempty"`
+	// OpenedBy is, on a worker: entry of a later part of a trailing
+	// Series, the recording of the trailed test's write that carried the
+	// series' value, recorded between the part before and this one, whose
+	// document this part's calls answered: keploy mock replay serves the
+	// entry only once the run served that recording, and never requires
+	// it. ClosedBy is, on an entry of the part before, the same recording:
+	// keploy mock replay serves the entry only until the run served it.
+	// "" for none.
+	OpenedBy string `json:"openedBy,omitempty" yaml:"openedBy,omitempty" bson:"opened_by,omitempty"`
+	ClosedBy string `json:"closedBy,omitempty" yaml:"closedBy,omitempty" bson:"closed_by,omitempty"`
 	// NotRequired says, on an entry of a test's own list, that keploy's
 	// judging (keploy mock record's, or keploy mock judge's) proved the
 	// recording served, not required, and why, in keploy's words: the test's

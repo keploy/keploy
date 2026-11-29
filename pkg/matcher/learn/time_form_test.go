@@ -96,7 +96,7 @@ func TestTheTimeDefaultKeepsATimeTheClockChecksRefuse(t *testing.T) {
 		{"an answer outside the scope holds the moment", cCall(cR, cF, []Raw{cAns(cR, cF)}, true), RefusalAnotherScope, false, true},
 		{"round F's value a cached time, a minute old", cCall(cR, stale, nil, false), RefusalNoClockRead, false, true},
 		{"an answer served with no view stated", cCall(cR, cF, []Raw{oAnswer("mock-7", 100*time.Millisecond, cF).ServedAs(1)}, false), RefusalUnknown, false, false},
-		{"an answer that gave round F's moment as recorded", cCall(cR, cF, []Raw{oAnswer("mock-7", 100*time.Millisecond, cF).ServedAs(1).ServedAsRecorded()}, false), RefusalPick, false, false},
+		{"an answer that gave round F's moment as recorded", cCall(cR, cF, []Raw{oAnswer("mock-7", 100*time.Millisecond, cF).ServedAs(1).ServedAsRecorded()}, false), RefusalPick, false, true},
 		{"the call's own answer holds the read", echo, RefusalCannotCheck, true, true},
 		{"a clock rule's range holds neither run", rule, RefusalNoClockRead, true, true},
 	} {
@@ -206,6 +206,22 @@ func TestTheTimeDefaultKeepsAMomentOfTwoClockReads(t *testing.T) {
 	if len(ds) != 2 || ds[0].Outcome != OutcomeClock || ds[1].Refusal == nil || ds[1].Refusal.Kind != RefusalNoClockRead {
 		t.Errorf("two reads, then a cached text: %s; want a time, then refused no-clock-read", oDescribe(ds))
 	}
+}
+
+// A moment sent first at a read of the clock plus an offset its call was
+// checked by (a clock rule's range: a last-use touch keploy.yml declares,
+// its second cut, Seen.Offset; no plain read, Seen.Clock unset), then at a
+// later call's plain read: a copy of a read too, checked by form under the
+// default. The same first place with no read stays a carried value.
+func TestTheTimeDefaultKeepsAMomentOfAnOffsetReadAndAPlainRead(t *testing.T) {
+	declared := func(off *models.ClockOffset) Input {
+		in := tTwoReads(false)
+		in.Earlier[0].Seen[0].Offset = off
+		return in
+	}
+	tStrictThenDefault(t, "a declared read, then a plain read", declared(&models.ClockOffset{Min: -time.Second, Res: time.Second}), RefusalTwoSources, true, "text 9999-99-99a99:99:99a")
+	tStrictThenDefault(t, "a read an hour ahead, then a plain read", declared(&models.ClockOffset{Min: time.Hour, Max: time.Hour + time.Second, Res: time.Second}), RefusalTwoSources, true, "text 9999-99-99a99:99:99a")
+	tStrictThenDefault(t, "no read, then a plain read", declared(nil), RefusalTwoSources, false, "")
 }
 
 func TestTheTimeDefaultLeavesWhatIsNoTime(t *testing.T) {

@@ -25,8 +25,13 @@ import (
 //     holds); a read whose offset or span learning proved in both runs but
 //     refused as no-clock-read (strict clock-offset bounds, a fine or wide
 //     window, or a server-test read since its test began) with no earlier
-//     place holding it; or a moment sent at two places, each its own call's
-//     read of the clock (two-sources).
+//     place holding it; a moment sent at two places, each its own call's
+//     read of the clock (two-sources); or a moment the test case's own
+//     request held when recorded by a cut round F's request gives none of
+//     round F's by (instant-pick-test-case: the iat of the token a test
+//     sent, beside a created_at written in the same second): a read of the
+//     clock, or a pick by it among the request's times, a time either way,
+//     since a copy of the request's text would stand in round F's too.
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under
@@ -53,10 +58,15 @@ import (
 //
 // On a time field the time default settles the refusals the clock checks
 // give of which read, or which scope, a moment is (timeSettles); a two-sources
-// refusal only where both sources are reads of the clock. A Value, a Fresh
-// value and every other refusal stay as learned: a moment an earlier answer
-// or request also holds (pick, unknown, two sources that are no reads) is a
-// bound value, which variables decide, never the time default. A value
+// refusal only where both sources are reads of the clock; and, at a
+// decoder-typed leaf, a pick: round F's moment also stands in an answer it
+// gave earlier, and a decoder-typed time is checked by its type and format
+// alone (a time never blocks keeping a test); and a pick from the test
+// case's request (instant-pick-test-case), a read of the clock as above, in
+// a text too. A Value, a Fresh value and every other refusal stay as
+// learned: a moment an earlier answer or a send also holds in a text (pick),
+// unknown, or two sources that are no reads is a bound value, which
+// variables decide, never the time default. A value
 // whose two runs write it in two forms of an instant (a zone offset in one
 // run where the other wrote Z, an epoch in seconds in one and milliseconds
 // in the other) is checked by its forms alone too: a replay passes a value
@@ -65,6 +75,27 @@ import (
 // its all-zero fraction dropped is of one form with the other. One a run
 // writes in no form of an instant keeps its refusal: a time of another type
 // or form is refused, as is anything that is no time.
+//
+// In keploy mock's client tests (T2; keploy record's server tests, T1, are
+// unchanged), a value the classify path's source search found in what an
+// earlier call of the test sent, inside a longer value where no variable
+// binds it, is a read of the clock where, read with no source, its call's
+// window holds it as one in both runs (classifyRead's ofTimePart): a
+// heartbeat's epoch second that stands inside a name stamped with the test's
+// clock in the same second, in both runs. Its digits matching the name is a
+// coincidence of two reads in one second, which never turns the read into a
+// bound value nor refuses it; a replay checks it in its call's window, as any
+// read of the clock it learns. A value the test gave (a given) holds no read
+// of the clock: the search reads a given's text alone. A place that binds the
+// value whole keeps its bind, as below; one in an answer, a pick from what
+// the application was given, keeps its reading; and keploy.yml's times
+// strict, or a clock rule it declares at the field, decides the place's
+// variable as before (Learned.strictRefusal, Learned.placeRefused). A real
+// given that is no time is still followed whole, and a part of it refused.
+// A copy of a value an earlier test's call, or the set's start-up's, sent
+// where its learn step learned a plain read of the clock, which its own
+// call's window does not hold as a read, is a time all the same there:
+// checked by its form alone where keploy test refuses it (clockCopyByForm).
 //
 // A time learning bound to an earlier place that holds its value (a Value,
 // a variable bound whole) keeps that bind wherever the bind holds. Where it
@@ -149,18 +180,20 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 		return dc.valueByForm(path, at, n, c, d, declared)
 	}
 	if d.Refusal == nil || c.text && c.noWord != "" {
-		// A replay reads a time inside a text only as one word of it.
+		// A replay reads a time inside a text only as one word of it. One
+		// whose text changed around it gets, at its recorded word, the check
+		// by form the time default gives a word of a text the same around
+		// it (amongBinds; a text's word is no decoder-typed time), which
+		// text keeps only where every other changed word is put back.
+		if d.Refusal != nil && dc.settles(*d.Refusal, false, declared) {
+			dc.around = dc.amongBinds(path, at, n, c, d, declared)
+		}
 		return d
 	}
 	// A leaf typed Instant is decided here whole, never as a text's word,
 	// and only where both runs' values read as instants (leaf).
 	typed := dc.in.Rec.Leaves[path].Type == Instant
-	switch k := d.Refusal.Kind; {
-	case atKey(path, declared):
-		return d
-	case k == RefusalTwoSources && dc.readClock:
-	case timeSettles[k] && (typed || declared || dc.readClock):
-	default:
+	if atKey(path, declared) || !dc.settles(*d.Refusal, typed, declared) {
 		return d
 	}
 	form, formF := dc.timeFormOf(path, c, nil)
@@ -179,6 +212,56 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 	off.Why = nd.Line
 	nd.Clock = &off
 	return nd
+}
+
+// checkPickTestCase is the check of a pick from the test case's own request
+// (Refusal.Check): the recorded moment stands there by a cut that gives none
+// of round F's moments in the request as round F sent it.
+const checkPickTestCase = "instant-pick-test-case"
+
+// settles reports whether the time default settles rf, a refusal of the
+// instant instantLearned last decided, at a decoder-typed leaf (typed) or
+// one a clock rule names (declared): on a time field, a refusal of which
+// read, or which scope, a moment is (timeSettles), a two-sources refusal
+// only where both sources are reads of the clock (readClock: see above), a
+// pick at a decoder-typed leaf, and a pick from the test case's request
+// (checkPickTestCase), a read of the clock or a pick by it (see above), on
+// any field.
+func (dc *decider) settles(rf Refusal, typed, declared bool) bool {
+	k := rf.Kind
+	return k == RefusalTwoSources && dc.readClock || timeSettles[k] && (typed || declared || dc.readClock) || k == RefusalPick && (typed || rf.Check == checkPickTestCase)
+}
+
+// amongBinds is d, the refusal of c, a time the time default settles
+// (settles: a read of the application's clock learning refused, or one a
+// clock rule names) at a word of a text that changed around it
+// (noWordAround), as the time default checks it where the adapter puts the
+// text's other bound words back first (Caps.ClockAmongBinds): a Clock
+// checked by its form alone (TimeForm: the epoch's unit, or the layout) at
+// the word it stands at in the recorded text (changedInstant.around), and
+// nothing else. text keeps it only where every other changed word of the
+// text is a Value or Fresh word (allPutBack): put back, the text around the
+// read is the recording's, which the replay compares by its hashes. nil
+// where the adapter does not, where the read has no word in the recorded
+// text (c.around zero: that text is the read whole), at a key, or where the
+// two runs write no one form of an instant (timeFormOf).
+func (dc *decider) amongBinds(path string, at variables.Address, n int, c changedInstant, d Decision, declared bool) *Decision {
+	if !dc.in.Caps.ClockAmongBinds || c.around.IsZero() || atKey(path, declared) {
+		return nil
+	}
+	form, formF := dc.timeFormOf(path, c, nil)
+	if form == "" {
+		return nil
+	}
+	off := models.ClockOffset{Form: form, FormF: formF, Word: c.around}
+	rule := "a time, checked by its form alone (" + off.Forms() + ", keploy.yml's times setting at its default) at its word, every other changed word of the text put back at replay; the clock checks would refuse it " + string(d.Refusal.Kind) + ": " + d.Refusal.Why
+	if len(c.clientAside) > 0 && !strings.Contains(rule, "keploy.yml's rule "+c.clientRule) {
+		rule += "; set aside " + strings.Join(c.clientAside, ", ") + " under keploy.yml's rule " + c.clientRule
+	}
+	nd := dc.learned(path, at, n, c.r, c.l, OutcomeClock, rule, c.clientAside)
+	off.Why = nd.Line
+	nd.Clock = &off
+	return &nd
 }
 
 // valueByForm is d, a Value (the changed instant c at path, bound to an

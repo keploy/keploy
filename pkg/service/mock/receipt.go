@@ -106,6 +106,14 @@ type Receipt struct {
 	// proven model's verdict fails on. -1 when the misses were not read;
 	// absent with the switch off.
 	MissedData *int `yaml:"missedData,omitempty" json:"missedData,omitempty"`
+	// MissedWhy is, when Missed is -1 because keploy asked the agent for the
+	// calls no recorded mock answered and could not read them all, why: the
+	// reason the agent gave for its incomplete list (a test's misses past
+	// what its memory and its disk keep, its error drain stopped), or why
+	// the read failed. That is what to fix before the run can be judged on
+	// its misses. Empty when the misses were read, and when keploy never
+	// asked for them (a run keploy failed first: FailedBy says so).
+	MissedWhy string `yaml:"missedWhy,omitempty" json:"missedWhy,omitempty"`
 	// Bypass lists the destinations configured to skip keploy (bypassRules,
 	// --pass-through-ports): calls to them reach the real service.
 	Bypass []string `yaml:"bypass,omitempty" json:"bypass,omitempty"`
@@ -182,11 +190,13 @@ type Receipt struct {
 	// the run reached its place. Each fails the run; a trailing one fails
 	// the test it trails too. nil for none, and with the switch off.
 	RequiredNotMade []RequiredNotMade `yaml:"requiredNotMade,omitempty" json:"requiredNotMade,omitempty"`
-	// RequiredNotDue are, under the proven switch, the series of once rules
-	// with a timer bound (models.MockEntry.Due) that the run reached and
-	// never answered, and did not require: the application exited before
-	// the bound (each with its RequiredNotMade.Due). None fails the run.
-	// nil for none, and with the switch off.
+	// RequiredNotDue are, under the proven switch, the series the run
+	// reached and never answered, and did not require: of a once rule with
+	// a timer bound (models.MockEntry.Due), the application exited before
+	// the bound (each with its RequiredNotMade.Due); of a series whose every
+	// making recording names a cause (models.MockEntry.CausedBy), the run
+	// served none of those causes (each with its RequiredNotMade.Unserved).
+	// None fails the run. nil for none, and with the switch off.
 	RequiredNotDue []RequiredNotMade `yaml:"requiredNotDue,omitempty" json:"requiredNotDue,omitempty"`
 	// ProcessTrackingUnread and CallCaptureUnread each say, when keploy
 	// asked for one of the agent's counts at the run's end and could not
@@ -311,7 +321,7 @@ func countTests(tests []TestReceipt, gateReason string) *TestCounts {
 // next to its ReceiptFile and local and git-ignored like it. It is kept apart
 // because it grows with the suite, and the receipt is read whole by every
 // status check.
-const TestsReceiptFile = "last-replay-tests.yaml"
+const TestsReceiptFile = models.ReplayTestsFile
 
 // TestsReceipt is the content of TestsReceiptFile.
 type TestsReceipt struct {
@@ -621,7 +631,7 @@ func writeTestsReceipt(logger *zap.Logger, keployDir string, r TestsReceipt) {
 // RecordTestsReceiptFile holds what each test did in the last record of a set:
 // its verdict against real infra, which judging the recording reads (design
 // v14 §7.4, the R0 round). Local and git-ignored like the replay's.
-const RecordTestsReceiptFile = "last-record-tests.yaml"
+const RecordTestsReceiptFile = models.RecordTestsFile
 
 // writeRecordTestsReceipt writes RecordTestsReceiptFile: the verdict each
 // top-level test of the record reported as it ended, with the evidence the

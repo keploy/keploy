@@ -1378,6 +1378,12 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 			}
 		}
 		switch {
+		case !inLive && name == "cookie" && !guarded && pairsAsLearned(k.learned, rv, ""):
+			// A call that sends no Cookie header sends no pair: the
+			// recorded one where every pair is one the page sets while
+			// its test runs (cookieSetByPage), and keploy.yml's patterns
+			// do not guard the header.
+			continue
 		case !inLive:
 			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInLive, Expected: rv})
 			refuse(&f, mismatch.ShapesOf(valueShape(nil, false)), mismatch.ValueShapes{})
@@ -1459,9 +1465,34 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 				continue
 			}
 		}
-		out = append(out, patternField(field(valueDiff(path, rv, lv))))
+		// A Cookie header without pairs the page sets while its test runs,
+		// with pairs a race set at another of the race's values, and
+		// otherwise as recorded, is the recorded one (cookieSetByPage,
+		// cookieSetByRace); keploy.yml's patterns still decide a header
+		// they guard.
+		if name == "cookie" && !guarded && pairsAsLearned(k.learned, rv, lv) {
+			continue
+		}
+		f := patternField(field(valueDiff(path, rv, lv)))
+		if name == "cookie" {
+			f.shape = cookieShape(path, rv, lv)
+		}
+		out = append(out, f)
 	}
 	return out
+}
+
+// cookieShape is how a miss names a Cookie header that differs (path) by
+// what its pairs do (cookiePairsDiffer): a jar holds a session token beside
+// pairs the page sets itself, and "header.cookie differs" alone does not say
+// which of them the call sent otherwise. It names pairs, never a value; the
+// header's path alone where no pair differs (only the bytes between pairs
+// did).
+func cookieShape(path, rec, live string) string {
+	if pairs := cookiePairsDiffer(rec, live); pairs != "" {
+		return path + " (" + pairs + ")"
+	}
+	return path
 }
 
 // sameHeaderValue reports whether a header's recorded value (its lines joined

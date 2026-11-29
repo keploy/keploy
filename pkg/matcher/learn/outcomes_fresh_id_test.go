@@ -561,17 +561,146 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 		t.Errorf("the line must say the runs gave the places in another order: %q", d.Line)
 	}
 
-	// So is a place left unknown that is no chance of the piece at all,
-	// however few runs hold their own piece: mock-45 holds the recorded
+	// A place left unknown that is no chance of the piece at all, however
+	// few runs hold their own piece, is refused: mock-45 holds the recorded
 	// group as a whole token of its own, and round F nothing of its group
-	// anywhere. Given in another order than mock-50, it leaves mock-50
-	// unknown too, as on main.
+	// anywhere. Given in another order than mock-50, it leaves mock-50 as it
+	// was: no place holds round F's group in round F, so no copy by position
+	// gives it, and the order is not asked.
 	whole := both
 	whole.Seen = []Seen{{Side: Response, Leaf: oText("body.note", "owner 48d1"), Live: "owner none"}}
 	d = decide([]Earlier{aside, whole}, nil)
-	oRefused(t, "the recorded group whole at mock-45, round F's nowhere, given in another order than mock-50", d, RefusalUnknown, "mock-50", "mock-45")
-	if !strings.Contains(d.Line, "another order") {
-		t.Errorf("the line must say the runs gave the places in another order: %q", d.Line)
+	oRefused(t, "the recorded group whole at mock-45, round F's nowhere, given in another order than mock-50", d, RefusalUnknown, "mock-45")
+	if strings.Contains(d.Line, "another order") {
+		t.Errorf("no place holds round F's group, so no order counts: %q", d.Line)
+	}
+}
+
+// In keploy mock's learn step (DriftCache.ClientTests) the founder's minted
+// default reads a short piece of an id whose long words stand nowhere either
+// run gave the application as chance, wherever each run's own piece stands
+// (mintedAnew): an app_name_reservations insert's appId, a UUID minted with
+// the app, whose recorded 4-hex group stands inside another test's UUID at
+// one place and round F's inside another UUID at another place, or in a set
+// recording's view, is fresh, its line naming both places. keploy test reads
+// the same shapes as before (refused, as in
+// TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance). Refused in keploy
+// mock too: either run's long word glued inside a longer word of a third
+// place's text (the recording's, round F's), of a set recording's answer,
+// of round F's view of one, or of one of the views that differ round F
+// served of a recording (of the call's scope, or of the set). The places
+// are read for the id's long words once per call, however many of its
+// pieces are asked.
+func TestOutcomeAPieceOfAMintedIdEachRunHoldsIsChanceInKeployMock(t *testing.T) {
+	const (
+		path           = "body.docs.msgs.0.appId"
+		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "48d1", "4b8a"
+		field          = "body.cursor.firstBatch.0._id"
+		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+	)
+	at := func(mock, recText, liveText string) []Earlier {
+		return oServed(mock, true, false, Response, oText(field, recText), liveText, 0)
+	}
+	set := func(held, viewed string) func() ([]GivenPlaces, error) {
+		m := receiveOf("mock-31", held, oAt.Add(-time.Minute))
+		m.Spec.ResTimestampMock = time.Time{}
+		v := receiveOf("mock-31", viewed, oAt.Add(-time.Minute))
+		v.Spec.ResTimestampMock = time.Time{}
+		x := clockedDrifts().RawOf(m, true).ServedAs(3).ServedLive(clockedDrifts().RawOf(v, true))
+		return func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(x)}, nil }
+	}
+	decide := func(drifts *DriftCache, e []Earlier, given func() ([]GivenPlaces, error)) Decision {
+		in := oInput(path, rec, live, e, nil)
+		in.Drifts, in.Given = drifts, given
+		return oWord(t, Decide(in), r, f)
+	}
+	both := append(at("mock-231", holdsR, noneF), at("mock-232", noneR, holdsF)...)
+	d := decide(oClientDrifts(), both, nil)
+	costFresh(t, "keploy mock: the recorded group at one place, round F's at another", d)
+	if !strings.Contains(d.Line, "mock-231") || !strings.Contains(d.Line, "mock-232") || !strings.Contains(d.Line, "piece of an id") {
+		t.Errorf("the line must name both places the group is chance at, and why: %q", d.Line)
+	}
+	d = decide(oDrifts(), both, nil)
+	oRefused(t, "keploy test: the recorded group at one place, round F's at another", d, RefusalUnknown, "mock-231", "mock-232")
+	oNoChanceLine(t, d, "mock-231 body.cursor.firstBatch.0._id")
+
+	inView := set(noneR, holdsF)
+	costFresh(t, "keploy mock: the recorded group at a place, round F's in a set recording's view",
+		decide(oClientDrifts(), at("mock-231", holdsR, noneF), inView))
+	oRefused(t, "keploy test: the recorded group at a place, round F's in a set recording's view",
+		decide(oDrifts(), at("mock-231", holdsR, noneF), inView), RefusalUnknown, "mock-231", "mock-31")
+
+	glued := append(slices.Clone(both), at("mock-233", "key x"+rec[:8]+"y", "key none")...)
+	d = decide(oClientDrifts(), glued, nil)
+	oRefused(t, "keploy mock: the recorded id's 32-bit word glued inside a longer word at a third place", d, RefusalUnknown, "mock-231", "mock-232")
+	oNoChanceLine(t, d, "mock-231 body.cursor.firstBatch.0._id")
+	oRefused(t, "keploy mock: round F's 48-bit word glued inside a longer word of a set recording's answer",
+		decide(oClientDrifts(), both, set("tok"+live[24:]+"z", noneF)), RefusalUnknown, "mock-231", "mock-232")
+	oRefused(t, "keploy mock: round F's 48-bit word glued inside a longer word of round F's view of a set recording",
+		decide(oClientDrifts(), both, set(noneR, "tok"+live[24:]+"z")), RefusalUnknown, "mock-231", "mock-232")
+	oRefused(t, "keploy mock: the recorded id's 32-bit word glued inside a longer word of a set recording's answer",
+		decide(oClientDrifts(), both, set("tok"+rec[:8]+"z", noneF)), RefusalUnknown, "mock-231", "mock-232")
+	fGlued := append(slices.Clone(both), at("mock-233", "key none", "key x"+live[24:]+"y")...)
+	oRefused(t, "keploy mock: round F's 48-bit word glued inside a longer word of round F's text at a third place",
+		decide(oClientDrifts(), fGlued, nil), RefusalUnknown, "mock-231", "mock-232")
+	// Round F served a recording of the call's scope, or one of the set,
+	// with views that differ (ServedChanged): a view holding round F's
+	// 48-bit word glued inside a longer word refuses; the same views
+	// holding nothing of the id leave the piece chance.
+	viewed := func(inSet bool, views ...string) Raw {
+		mock := func(id string) *models.Mock {
+			m := receiveOf("mock-35", id, oAt.Add(-time.Minute))
+			if inSet {
+				m.Spec.ResTimestampMock = time.Time{}
+			}
+			return m
+		}
+		drifts := clockedDrifts()
+		vs := make([]Raw, len(views))
+		for i, v := range views {
+			vs[i] = drifts.RawOf(mock(v), true)
+		}
+		return drifts.RawOf(mock(noneR), true).ServedAs(3).ServedChanged(vs...)
+	}
+	withRaw := func(x Raw) Decision {
+		in := oInput(path, rec, live, both, []Raw{x})
+		in.Drifts = oClientDrifts()
+		return oWord(t, Decide(in), r, f)
+	}
+	costFresh(t, "keploy mock: a recording of the call's scope round F served with two views holding nothing of the id",
+		withRaw(viewed(false, noneF, "c1ae4c69-0000-4c00-b2c3-d4e5f6071829")))
+	oRefused(t, "keploy mock: round F's 48-bit word glued inside a longer word of a view round F served of a recording of the call's scope",
+		withRaw(viewed(false, noneF, "tok"+live[24:]+"z")), RefusalUnknown, "mock-231", "mock-232")
+	setViewed := func(views ...string) func() ([]GivenPlaces, error) {
+		x := viewed(true, views...)
+		return func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(x)}, nil }
+	}
+	costFresh(t, "keploy mock: a set recording round F served with two views holding nothing of the id",
+		decide(oClientDrifts(), both, setViewed(noneF, "c1ae4c69-0000-4c00-b2c3-d4e5f6071829")))
+	oRefused(t, "keploy mock: round F's 48-bit word glued inside a longer word of a view round F served of a set recording",
+		decide(oClientDrifts(), both, setViewed(noneF, "tok"+live[24:]+"z")), RefusalUnknown, "mock-231", "mock-232")
+	// The id whole in a recording of the set made a minute after the call
+	// (the application's later calls with the app it made) is no long
+	// word glued: the piece is chance still.
+	later := func() ([]GivenPlaces, error) {
+		x := clockedDrifts().RawOf(receiveOf("mock-34", rec, oAt.Add(time.Minute)), true).ServedAs(3).ServedAsRecorded()
+		return []GivenPlaces{PlacesOf(x)}, nil
+	}
+	costFresh(t, "keploy mock: the recorded id whole in a set recording made after the call", decide(oClientDrifts(), both, later))
+
+	// Two pieces of the id asked, each held at a place in each run: the
+	// places are read for its long words once.
+	two := append(at("mock-231", "b0fd3b58-905c-48d1-a1b2-c3d4e5f60718", noneF), at("mock-232", noneR, "9e9e9e9e-7e6d-4b8a-b2c3-d4e5f6071829")...)
+	before := mintedAsks.Load()
+	in := oInput(path, rec, live, two, nil)
+	in.Drifts = oClientDrifts()
+	ds := Decide(in)
+	costFresh(t, "keploy mock: two groups of the id, each at a place in each run", oWord(t, ds, r, f))
+	costFresh(t, "keploy mock: the id's second group", oWord(t, ds, "905c", "7e6d"))
+	if n := mintedAsks.Load() - before; n != 1 {
+		t.Errorf("the places were read for the id's long words %d times; want once per call", n)
 	}
 }
 
@@ -997,7 +1126,10 @@ func TestOutcomeCostAnIdsLongWordsAreAskedOncePerCall(t *testing.T) {
 // while a place unknown for it that shows nothing of the id's long words is
 // no candidate, and its order counts for nothing. mock-50 holds the
 // recorded group whole and round F gave another word there, set aside; the
-// recording gave it before mock-45 (or mock-51) and round F after it. A
+// recording gave it before mock-45 (or mock-51) and round F after it. Where
+// no candidate holds round F's group in round F (mock-51 gave "zzzz"), no
+// copy by position gives it, so the order is not asked and the piece is
+// chance at both. A
 // value the test gave keploy that stands inside the piece in both runs, and
 // a body that declares no media type where the piece stands glued to the
 // bytes around it, are no chance either: the test made the one, and keploy
@@ -1018,10 +1150,7 @@ func TestOutcomeAPieceOfAnIdIsChanceOnlyAtAPlaceLeftUnknownForIt(t *testing.T) {
 
 	disproves := oCarried("mock-51", "body.note", "ref x-48d1-y", "ref x-zzzz-y", 900*time.Millisecond, 100*time.Millisecond, 1)
 	d = oWord(t, Decide(oInput(path, rec, live, []Earlier{aside, disproves}, nil)), r, f)
-	oRefused(t, "a place that disproves the piece inside another id, given in another order than mock-50", d, RefusalUnknown, "mock-50")
-	if !strings.Contains(d.Line, "another order: the 1st earlier answer was mock-50 in the recording and mock-51") {
-		t.Errorf("the line must say the runs gave the places in another order: %q", d.Line)
-	}
+	costFresh(t, "a place that disproves the piece inside another id, given in another order than mock-50, round F's group at neither", d)
 	inOrder := oCarried("mock-51", "body.note", "ref x-48d1-y", "ref x-zzzz-y", 900*time.Millisecond, 100*time.Millisecond, 3)
 	costFresh(t, "the same places, given in one order", oWord(t, Decide(oInput(path, rec, live, []Earlier{aside, inOrder}, nil)), r, f))
 
@@ -1115,7 +1244,7 @@ func TestOutcomeALongWordShownJudgesAPlaceAtTheQuestion(t *testing.T) {
 		{"the place holds the first of the id's two long words", []readWord{shown, none}, false},
 		{"the place holds nothing of the id's one long word", []readWord{none}, true},
 	} {
-		dc := &decider{ps: []evPlace{p}}
+		dc := &decider{ps: placesFrom([]evPlace{p})}
 		chance := dc.idChance(newWordPlaces(dc.ps, w.Rec), w, tc.long)
 		if got := chance(0); got != tc.chance {
 			t.Errorf("%s: the place holds the piece by chance: %v; want %v", tc.what, got, tc.chance)
@@ -1395,8 +1524,9 @@ func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 // the recorded group whole and round F gave another word there (set aside
 // alone), and mock-45 holds the recorded group inside another id at a
 // place round F served only after the call. The recording gave mock-50
-// first and round F mock-45 first, so keploy cannot tell which the
-// application took the word from: mock-50 is named unknown, not set aside.
+// first and round F mock-45 first, but neither holds round F's group in
+// round F, so no copy by position gives it: the order is not asked, and
+// the word is refused for mock-45's own reason, mock-50 set aside.
 func TestOutcomeAOneRunPlaceStaysAServeOrderCandidate(t *testing.T) {
 	const (
 		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
@@ -1407,9 +1537,9 @@ func TestOutcomeAOneRunPlaceStaysAServeOrderCandidate(t *testing.T) {
 	late := oCarried("mock-45", "body.note", "owner bb7ed9ee-670e-48d1-982f-b54b2b73982f", "owner 0c1d2e3f-4a5b-4c7d-8e9f-0b1c2d3e4f50", 900*time.Millisecond, 100*time.Millisecond, 1)
 	late.Payload.servedAfter = true
 	d := oWord(t, Decide(oInput(path, rec, live, []Earlier{aside, late}, nil)), r, f)
-	oRefused(t, "the recorded group at a place round F served only after the call, given in another order than mock-50", d, RefusalUnknown, "mock-50", "mock-45")
-	if d.Refusal == nil || !strings.HasPrefix(d.Refusal.Why, "keploy cannot tell what round F gave at mock-50 body.ref before this call (another order: the 1st earlier answer was mock-50 in the recording and mock-45") {
-		t.Errorf("the line must lead with mock-50, which the runs gave in another order than mock-45: %q", d.Line)
+	oRefused(t, "the recorded group at a place round F served only after the call, given in another order than mock-50", d, RefusalUnknown, "mock-45")
+	if strings.Contains(d.Line, "another order") {
+		t.Errorf("no place holds round F's group, so no order counts: %q", d.Line)
 	}
 	// Alone, mock-45 is refused for the per-run rule's reason.
 	alone := oWord(t, Decide(oInput(path, rec, live, []Earlier{late}, nil)), r, f)

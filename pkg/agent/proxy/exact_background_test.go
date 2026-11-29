@@ -702,11 +702,22 @@ func TestAnswersAndMissesHaveRoomOfTheirOwn(t *testing.T) {
 			t.Fatalf("miss %d was dropped before its room was full", i+1)
 		}
 	}
-	if acc.addBounded(miss, maxPendingMockErrors) {
-		t.Fatal("a miss past its room was kept")
+	// Past its room a miss alike to none held is kept on the agent's disk
+	// (missSpill), and one alike to a held miss is folded into it
+	// (foldAlike): the list in memory grows no longer.
+	other := models.ParserError{ParserErrorType: models.ErrMockNotFound, Err: errors.New("no match"),
+		MismatchReport: &models.MockMismatchReport{Protocol: "Mongo", ClosestMock: "mock-other"}}
+	if !acc.addBounded(other, maxPendingMockErrors) {
+		t.Fatal("a miss past its room, alike to none held, was not kept on the disk")
 	}
-	if got := len(acc.drain()); got != 2*maxPendingMockErrors {
-		t.Fatalf("the window held %d reports; want %d answers and %d misses", got, maxPendingMockErrors, maxPendingMockErrors)
+	if !acc.addBounded(miss, maxPendingMockErrors) {
+		t.Fatal("a miss past its room, alike to one held, was not folded into it")
+	}
+	if len(acc.errs) != 2*maxPendingMockErrors {
+		t.Fatalf("the list in memory grew to %d past its rooms", len(acc.errs))
+	}
+	if got := len(drained(t, acc)); got != 2*maxPendingMockErrors+1 {
+		t.Fatalf("the window held %d reports; want %d answers, %d misses and the one kept on the disk", got, maxPendingMockErrors, maxPendingMockErrors)
 	}
 	if !acc.addBounded(answer, maxPendingMockErrors) || acc.answers != 1 {
 		t.Fatalf("after a drain an answer's room is not empty: %d", acc.answers)
@@ -1191,6 +1202,54 @@ func TestARecordingJudgingMovedIntoTheTestIsNotTheBackgrounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A repeating worker series' last-placed recording remains visible in
+// Background to answer further repeats once every member answered, yet
+// SpentBackground must still report it as served in this staging so
+// carried/repeat checks see the list response it already delivered.
+func TestSpentBackgroundIncludesRepeatingSeriesLastRecording(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	s1 := httpCall("s1", time.Second, "/marks")
+	s2 := httpCall("s2", 2*time.Second, "/marks")
+	own := httpCall("own", 3*time.Second, "/own")
+	mm := stagedManager(t, nil, []*models.Mock{s1, s2, own})
+	mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{"s1", "s2"})
+	mm.ServeExactWorker([]string{"s1", "s2"})
+	mm.SetPoolSeries(map[string][]string{"marks/-/1": {"s1", "s2"}})
+	mm.ServeExactTest("T1", []*models.Mock{own})
+
+	if got := mm.SpentBackground(models.HTTP); len(got) != 0 {
+		t.Fatalf("before serving, SpentBackground = %v; want empty", exactNames(got))
+	}
+	if got := pollFirst(t, mm, "s"); got != "s1" {
+		t.Fatalf("first serve = %s; want s1", got)
+	}
+	equalNames(t, "after s1", mm.SpentBackground(models.HTTP), "s1")
+
+	if got := pollFirst(t, mm, "s"); got != "s2" {
+		t.Fatalf("second serve = %s; want s2", got)
+	}
+	// s2 is the last member of the series so it repeats in Background,
+	// yet SpentBackground must still include both s1 and s2.
+	equalNames(t, "Background still repeats s2", mm.Background(models.HTTP), "s2")
+	equalNames(t, "SpentBackground includes repeating s2", mm.SpentBackground(models.HTTP), "s1", "s2")
+	if got := pollFirst(t, mm, "s"); got != "s2" {
+		t.Fatalf("third serve (repeat) = %s; want s2", got)
+	}
+	equalNames(t, "SpentBackground after repeat", mm.SpentBackground(models.HTTP), "s1", "s2")
+
+	// Also verify a worker recording served in the gap between tests stays in
+	// SpentBackground once a test window opens.
+	mm2 := stagedManager(t, nil, []*models.Mock{s1, s2, own})
+	mm2.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{"s1", "s2"})
+	mm2.ServeExactWorker([]string{"s1", "s2"})
+	mm2.ServeExactPool(models.PoolKeyNone, nil)
+	if !mm2.SpendByKind(s2) {
+		t.Fatal("failed to spend s2 between tests")
+	}
+	mm2.ServeExactTest("T1", []*models.Mock{own})
+	equalNames(t, "SpentBackground inside test includes between-test worker serve", mm2.SpentBackground(models.HTTP), "s2")
 }
 
 // TestWorkerManagerUnsetMatchesMainExactServingAndBackgroundOff permanently

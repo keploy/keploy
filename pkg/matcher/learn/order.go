@@ -143,7 +143,7 @@ func bothWays(in Input, ds []Decision, fields []string, as []Decision, afields [
 			hideSecrets(&rf)
 			ds[i] = Decision{At: d.At, Recorded: d.Recorded, Full: d.Full, Refusal: &rf, Line: RefusalLine(rf)}
 		default:
-			ds[i] = dc.refuse(fields[i], d.At, d.At.Word, d.Recorded, d.Full, RefusalUnknown,
+			ds[i] = dc.refuse(fields[i], d.At, d.At.Word, d.Recorded, d.Full, RefusalUnknown, "own-instant-both-ways",
 				"an exchange recorded at the call's own instant read as an earlier place of the test makes it "+names[d.Outcome]+
 					", read as a recording made after the call "+names[a.Outcome]+": keploy cannot tell which the application did",
 				nil, dc.fieldNoise(fields[i]))
@@ -187,7 +187,7 @@ func worse(c, a Decision, d WordOutcome) bool {
 // decider is one call's state: its input, places, index and scope.
 type decider struct {
 	in       Input
-	ps       []evPlace
+	ps       *placeList
 	x        *readerIndex
 	allScope bool
 	// unread names what of the call keploy could not read, "" where none.
@@ -210,10 +210,23 @@ type decider struct {
 	// places' words (places), built at its first ask.
 	oh *outsideHeld
 	pi *placeIndex
+	// mintedIDs: by an id's long words (mintedKey), mintedAnew's answer, read
+	// once for every piece of the id the call decides.
+	mintedIDs map[string]bool
+	// longInTurn: by a word's recorded and round F text, the recording a word
+	// the call made was bound at as a value sent in either order
+	// (Decision.EitherOrder): mintedLong reads such a word as made anew, and
+	// longGlued reads nothing of it at that recording's own place.
+	longInTurn map[string]string
 	// readClock: the refusal instantLearned last gave is one where learning
 	// read the value as the application's clock (heldRead), which the time
 	// default settles on any field (timeDefault).
 	readClock bool
+	// around: the instant instantLearned last refused at a word of a text
+	// that changed around it, checked by its form at its recorded word under
+	// the time default (amongBinds), which text keeps only where every other
+	// changed word of the text is put back at replay.
+	around *Decision
 	// encoded is the leaf's inDecodedForm, read once and only where a word
 	// of it would be learned fresh.
 	encoded func() (string, *evPlace)
@@ -253,14 +266,45 @@ type decider struct {
 	texts                               map[int]*placeTexts
 	clients                             map[string]bool
 	opened, decoded, clientMaps, inText int
+	// unreadFrom is the count of unread texts x held as this decider began:
+	// a Reader's index serves several Decides, and each refuses only for a
+	// recording it asked about itself (unreadHere).
+	unreadFrom int
+	// echoState caches the earlier/recorded/late moments built for
+	// echoedOutside across the call's drifted instants: index 0 with client
+	// tests included, index 1 with client tests excluded (readOverClients).
+	echoState [2]*echoMoments
 }
+
+// clientMap returns Earlier.incoming by mock name, built once per decider.
+func (dc *decider) clientMap() map[string]bool {
+	if dc.clients == nil {
+		dc.clientMaps++
+		dc.clients = make(map[string]bool, len(dc.in.Earlier))
+		for _, e := range dc.in.Earlier {
+			if _, ok := dc.clients[e.Mock]; !ok {
+				dc.clients[e.Mock] = e.incoming
+			}
+		}
+	}
+	return dc.clients
+}
+
+// unreadHere reports whether this decider asked about a recording keploy
+// could not read (readerIndex.unread, counted since it began).
+func (dc *decider) unreadHere() bool { return dc.x.unreadTexts > dc.unreadFrom }
 
 // decideWords decides every changed word of in, and the field each
 // decision is of; allScope reads every earlier place of the run as the
 // call's scope (Mode Elsewhere).
 func decideWords(in Input, allScope bool) ([]Decision, []string) {
-	x := newReaderIndex(in.Drifts)
-	defer x.release() // what the index keeps goes back to the set's budget
+	// The call's Reader where its caller gives one (it lets it go), so
+	// the call's Decides read each text into its views once.
+	x := in.Reader.index(in.Drifts)
+	if x == nil {
+		x = newReaderIndex(in.Drifts)
+		defer x.release() // what the index keeps goes back to the set's budget
+	}
 	return newDecider(in, allScope, x).decide()
 }
 
@@ -269,7 +313,9 @@ func decideWords(in Input, allScope bool) ([]Decision, []string) {
 func newDecider(in Input, allScope bool, x *readerIndex) *decider {
 	ps, unread, byWords := placesOf(in)
 	set, setNotRead := setUnread(in)
-	dc := &decider{in: in, ps: withTexts(x, ps), x: x, allScope: allScope, set: set, dr: in.Drifts, unread: cmp.Or(unread, setNotRead), byWords: byWords}
+	dc := &decider{in: in, unreadFrom: x.unreadTexts, x: x, allScope: allScope, set: set, dr: in.Drifts, unread: cmp.Or(unread, setNotRead), byWords: byWords}
+	ps.x, ps.rest = x, withTexts(x, ps.rest)
+	dc.ps = ps
 	dc.noPayload.mock, dc.noPayload.why = payloadless(in)
 	if dc.dr == nil {
 		dc.dr = NewDriftCache()
@@ -308,11 +354,11 @@ func (dc *decider) decide() ([]Decision, []string) {
 	}
 	out, fields = dc.mintedUses(out, fields)
 	dc.oneValue(out, fields)
-	if dc.x.unread() {
+	if dc.unreadHere() {
 		// A recording keploy could not read again: every change of the
 		// call is refused.
 		for i, d := range out {
-			out[i] = dc.refuse(fields[i], d.At, d.At.Word, d.Recorded, d.Full, RefusalUnread,
+			out[i] = dc.refuse(fields[i], d.At, d.At.Word, d.Recorded, d.Full, RefusalUnread, "unread-earlier",
 				dc.unreadWhy(), nil,
 				Edit{Kind: EditReRecord}, dc.fieldNoise(fields[i]))
 		}
@@ -360,7 +406,7 @@ func (dc *decider) oneValue(out []Decision, fields []string) {
 			for _, k := range []int{j, i} {
 				if out[k].Outcome == OutcomeFresh {
 					aa := out[k].AnsweredAfter
-					out[k] = dc.refuse(fields[k], out[k].At, out[k].At.Word, out[k].Recorded, out[k].Full, RefusalTwoSources, why,
+					out[k] = dc.refuse(fields[k], out[k].At, out[k].At.Word, out[k].Recorded, out[k].Full, RefusalTwoSources, "one-value-two-sources", why,
 						[]string{name(j), name(i)}, dc.fieldNoise(fields[k]))
 					out[k].AnsweredAfter = aa
 				}
@@ -400,7 +446,7 @@ func (dc *decider) leaf(path, unread string) []Decision {
 	}
 	switch {
 	case unread != "":
-		return []Decision{dc.refuse(path, at, -1, rec.Value, live.Value, RefusalUnread,
+		return []Decision{dc.refuse(path, at, -1, rec.Value, live.Value, RefusalUnread, "unread-before-call",
 			"keploy could not read "+unread+", which came before this call", nil,
 			Edit{Kind: EditReRecord}, dc.fieldNoise(path))}
 	case rec.Unnamed || live.Unnamed:
@@ -494,9 +540,16 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 		if slices.ContainsFunc(rd.Separators, func(sc sepChange) bool { return len(sc.Tokens) == 0 }) {
 			why = betweenWords(rd)
 		}
-		return []Decision{dc.refuse(path, bare, -1, rec, live, RefusalChangedShape, why, nil, dc.fieldNoise(path))}, true
+		return []Decision{dc.refuse(path, bare, -1, rec, live, RefusalChangedShape, "text-changed-shape", why, nil, dc.fieldNoise(path))}, true
 	}
 	var out []Decision
+	// arounds: the reads in out (by index) refused because the text changed
+	// around them, each with its check by form (dc.around).
+	type aroundAt struct {
+		at int
+		d  Decision
+	}
+	var arounds []aroundAt
 	done := map[*instantWord]bool{}
 	// A piece of one id is decided after the other words, since it asks the
 	// verdicts of the id's long words (mintedLong); it keeps its place in
@@ -516,7 +569,12 @@ words:
 				continue
 			}
 			done[w.Instant] = true
+			dc.around = nil
 			out = append(out, dc.textInstant(path, bare, rec, live, rd, w))
+			if dc.around != nil {
+				arounds = append(arounds, aroundAt{at: len(out) - 1, d: *dc.around})
+				dc.around = nil
+			}
 		case w.RecIdx < 0 || w.LiveIdx < 0:
 			d := dc.unpaired(path, bare, rec, live, rd)
 			whole = &d
@@ -529,6 +587,17 @@ words:
 			}
 			d := dc.word(path, bare, rec, live, rd.Rec, w, pieceOfAnId(rd, w), nil)
 			fresh[k] = d.Outcome == OutcomeFresh
+			if d.EitherOrder {
+				// Made at the call too, and sent at another call in the
+				// other order in each run: that call's request is where the
+				// word was bound (a Value: wordBy sets the flag on nothing
+				// else), and it gave the application nothing.
+				fresh[k] = true
+				if dc.longInTurn == nil {
+					dc.longInTurn = map[string]string{}
+				}
+				dc.longInTurn[w.Rec+"\x00"+w.Live] = d.From.Mock
+			}
 			out = append(out, d)
 		}
 	}
@@ -539,12 +608,35 @@ words:
 	if whole != nil {
 		return append(out, *whole), true
 	}
+	for _, a := range arounds {
+		if allPutBack(out, a.at) {
+			out[a.at] = a.d
+		}
+	}
 	return out, false
+}
+
+// allPutBack reports whether every decision of out, a text's changed words,
+// but the one at skip is a word the replay puts its recorded value back at
+// (Caps.ClockAmongBinds): a Value or a Fresh value a variable binds there.
+// A read of the clock, a refusal, or any other word is not put back, so the
+// text around the read at skip would not compare as recorded.
+func allPutBack(out []Decision, skip int) bool {
+	for i, d := range out {
+		if i != skip && (d.Refusal != nil || d.Outcome != OutcomeValue && d.Outcome != OutcomeFresh) {
+			return false
+		}
+	}
+	return true
 }
 
 // mintedLong is long (idLongWords, indexes into rd.Words) as words where
 // this call made every one of them anew: each was learned fresh (fresh),
-// no place before the call showing it. Only then is the id one the call
+// no place before the call showing it, or bound only at another call that
+// sent it too, in the other order in each run (Decision.EitherOrder, read
+// as fresh: that call's request gave the application nothing, and the
+// either-order rule refuses where any other place decides the word, so no
+// place before the call showed it either). Only then is the id one the call
 // minted, so a place that shows none of its long words may hold its piece
 // by chance (idChance, oneRun). nil where one is bound at a source, refused, or not
 // decided (it stands past a word one run lacks, which refuses the field
@@ -618,7 +710,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 		return Decision{}, false
 	}
 	whole := readWord{At: bare, Rec: rec, Live: live, Tokens: []wholeToken{{Kind: tokenB64, Rec: rec, Live: live}}}
-	shown := slices.ContainsFunc(dc.ps, func(p evPlace) bool { return tokenShown(placedFor(p, rec), whole) })
+	shown := dc.ps.any(func(p evPlace) bool { return tokenShown(placedFor(p, rec), whole) })
 	// Shown only inside a longer text whose base64 runs hold it in no run of
 	// its own (a URL's path, an escaped query): it stands only where it
 	// binds whole there.
@@ -629,7 +721,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 	}
 	held := func(least float64) bool {
 		return slices.ContainsFunc(rd.Words, func(w readWord) bool {
-			return slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+			return dc.ps.any(func(p evPlace) bool {
 				return wordBits(w.Rec) >= least && evHolds(p.t.rec, w.Rec) || wordBits(w.Live) >= least && evHolds(p.t.live, w.Live)
 			})
 		})
@@ -677,7 +769,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 // so: any other Value of it whole is no bind, and a paired token's other
 // verdicts leave it to its words.
 func (dc *decider) boundWhole(d Decision, rec, live string) bool {
-	return d.Outcome == OutcomeValue && slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+	return d.Outcome == OutcomeValue && dc.ps.any(func(p evPlace) bool {
 		if p.mock != d.From.Mock || p.path != d.From.Path || p.side != d.From.Side {
 			return false
 		}
@@ -711,7 +803,7 @@ func readsWhole(a variables.Address, p evPlace, rec, live string) bool {
 func (dc *decider) shownInText(rec, live string) []evPlace {
 	rw, lw := longestWord(rec), longestWord(live)
 	var out []evPlace
-	for i, p := range dc.ps {
+	for i, p := range dc.ps.all() {
 		if p.raw > 0 || p.leaf.Path == "" {
 			continue
 		}
@@ -822,7 +914,7 @@ func longestWord(s string) string {
 // changed with it) are refused as a changed shape, the field whole.
 func (dc *decider) signature(path string, bare variables.Address, rec, live string, rd textReading) ([]Decision, bool) {
 	if !variables.SignatureForm(rd.Rec, rd.Live) {
-		return []Decision{dc.refuse(path, bare, -1, rec, live, RefusalChangedShape,
+		return []Decision{dc.refuse(path, bare, -1, rec, live, RefusalChangedShape, "signature-form",
 			"its JWT's signature changed form (keploy checks a signature by its form: base64url of one length)", nil, dc.fieldNoise(path))}, true
 	}
 	whole := readWord{At: rd.At, Rec: rd.Rec, Live: rd.Live, Tokens: []wholeToken{{Kind: tokenB64, Rec: rd.Rec, Live: rd.Live}}}
@@ -888,16 +980,18 @@ func stdGroups(rec, live string) bool {
 }
 
 // wholeCopy decides a text whose two runs' words do not pair (a word was
-// added or dropped, or the text between them changed, rd.ChangedShape) as
-// one value where an earlier leaf holds the field whole in both runs: the
-// recorded text whole in R and round F's whole in F (a client_id of
-// base64url parts, sent back as it was given, whose '-' and '_' fall
-// elsewhere in each run). Word by word replay could never write it back;
-// whole, it is that leaf's value in each run, bound at the earliest such
-// leaf of the call's scope placed before it, as a word one place shows in
-// both runs is (wordBy). A text that holds an instant is left to the
-// instant's rules, and one no such leaf holds to the refusals after this:
-// ok is false there.
+// added or dropped, or the text between them changed, rd.ChangedShape), or a
+// plain multi-part text carrying a changed randomToken segment (such as a
+// signed client_id "<payload>.<hmac>" whose '-' and '_' may fall elsewhere on
+// a later replay even when record and round F happened to share a word count),
+// as one value where an earlier leaf holds the field whole in both runs: the
+// recorded text whole in R and round F's whole in F. Word by word replay
+// could never write it back once a later run's '-' or '_' shifts its word
+// count; whole, it is that leaf's value in each run, bound at the earliest
+// such leaf of the call's scope placed before it, as a word one place shows
+// in both runs is (wordBy). A text that holds an instant is left to the
+// instant's rules, and one no such leaf holds to the refusals or word rules
+// after this: ok is false there.
 //
 // The leaves read are an exchange's (p.rec and p.live: a recording's place
 // keeps its Raw, never a text), so stateBefore alone places one before the
@@ -907,11 +1001,16 @@ func stdGroups(rec, live string) bool {
 // a longer value), so no echo is answered here, as none is for a whole word
 // wordBy binds.
 func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
-	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) {
+	// Gate randomPart on the reading being the whole un-opened leaf as-is
+	// (len(rd.At.Steps) == 0 && rd.Rec == rec && rd.Live == live) so opened
+	// spans such as JWT headers/claims or Cookie pairs are never bypassed by
+	// raw inter-span gaps.
+	randomPart := len(rd.At.Steps) == 0 && rd.Rec == rec && rd.Live == live && hasRandomTokenPart(rec, live)
+	if len(rd.Instants) > 0 || !rd.ChangedShape && !randomPart && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) {
 		return Decision{}, false
 	}
 	var src []evPlace
-	for _, p := range dc.ps {
+	for _, p := range dc.ps.all() {
 		if p.state == stateBefore && (dc.allScope || !p.otherTest) && p.rec == rec && p.live == live {
 			src = append(src, p)
 		}
@@ -922,19 +1021,48 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
 }
 
+// hasRandomTokenPart reports whether rec and live are dot-separated multi-part
+// values with the same number of non-empty parts where at least one changed
+// part is a randomToken (for example "<payload>.<hmac>"): its '-' and '_'
+// separators can shift word counts on a later replay even when record and
+// round F happened to have the same word count.
+func hasRandomTokenPart(rec, live string) bool {
+	if !strings.Contains(rec, ".") || !strings.Contains(live, ".") {
+		return false
+	}
+	rp, lp := strings.Split(rec, "."), strings.Split(live, ".")
+	if len(rp) != len(lp) {
+		return false
+	}
+	for i := range rp {
+		if rp[i] == "" || lp[i] == "" {
+			return false
+		}
+	}
+	for i := range rp {
+		if rp[i] != lp[i] && randomToken(rp[i], lp[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // unpaired decides a text where a word was added or dropped: refused whole
 // as unknown where a place keploy reads holds a word of what changed (it
 // may be a source of part of it), else as a changed shape.
 func (dc *decider) unpaired(path string, at variables.Address, rec, live string, rd textReading) Decision {
-	held := slices.DeleteFunc(slices.Clone(dc.ps), func(p evPlace) bool {
-		return !slices.ContainsFunc(rd.Words, func(w readWord) bool {
+	var held []evPlace
+	for _, p := range dc.ps.all() {
+		if slices.ContainsFunc(rd.Words, func(w readWord) bool {
 			return w.Rec != "" && evHolds(p.t.rec, w.Rec) || w.Live != "" && evHolds(p.t.live, w.Live)
-		})
-	})
-	if len(held) == 0 {
-		return dc.refuse(path, at, -1, rec, live, RefusalChangedShape, "a word was added or dropped", nil, dc.fieldNoise(path))
+		}) {
+			held = append(held, p)
+		}
 	}
-	return dc.refuse(path, at, -1, rec, live, RefusalUnknown,
+	if len(held) == 0 {
+		return dc.refuse(path, at, -1, rec, live, RefusalChangedShape, "word-added-or-dropped", "a word was added or dropped", nil, dc.fieldNoise(path))
+	}
+	return dc.refuse(path, at, -1, rec, live, RefusalUnknown, "unpaired-unknown",
 		"keploy cannot tell what round F gave at "+held[0].name+" before this call (a word was added or dropped beside one it holds)", names(held),
 		Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 }
@@ -1121,7 +1249,7 @@ func (dc *decider) oneRun(ps *wordPlaces, w readWord, asked []int32, held []evHe
 					}
 				}
 			}
-			if held[k].hf || slices.ContainsFunc(dc.ps[i32].t.views, func(v *readerText) bool { return evHolds(v, w.Live) }) {
+			if held[k].hf || slices.ContainsFunc(dc.ps.at(int(i32)).t.views, func(v *readerText) bool { return evHolds(v, w.Live) }) {
 				f = true
 				if fOut == "" && p.fGave && !p.rBefore {
 					fOut = p.name
@@ -1138,6 +1266,130 @@ func (dc *decider) oneRun(ps *wordPlaces, w readWord, asked []int32, held []evHe
 		}
 		return why
 	}
+}
+
+// cutUnlessMinted is oneRun, asked only where keploy mock's minted default
+// does not read the piece as chance (mintedAnew): where it does, no place
+// is where the application cut the piece from, whichever run's piece
+// stands where, so "".
+func (dc *decider) cutUnlessMinted(long []readWord, oneRun func() string) func() string {
+	return func() string {
+		if dc.mintedAnew(long) {
+			return ""
+		}
+		return oneRun()
+	}
+}
+
+// mintedAnew reports, for the long words of an id the call minted (long:
+// mintedLong, each learned fresh: no place before the call shows it as a
+// word), whether a short piece of the id is chance at every place idChance
+// or idOutside leaves to oneRun: the founder's minted default (2026-11-11,
+// read for a piece on 2026-11-14), a rule of keploy mock's learn step alone
+// (DriftCache.ClientTests). A piece shorter than the 16-byte bound of an
+// id-shaped value is no source where none of the value's long words (32
+// bits or more), as recorded or as round F saw it, stands anywhere either
+// run gave the application before the call, not even glued inside a longer
+// word there (longGlued): each run then minted its id whole, so a place
+// holding its piece holds it by chance, wherever the other run's piece
+// stands. That loosens oneRun's both-runs refusal (bothRunsWhy) and its
+// one-run refusals for such pieces alone; keploy test reads the piece as
+// before. Asked once per id for the call (mintedIDs).
+func (dc *decider) mintedAnew(long []readWord) bool {
+	if len(long) == 0 || !dc.dr.ClientTests() {
+		return false
+	}
+	key := mintedKey(long)
+	if v, ok := dc.mintedIDs[key]; ok {
+		return v
+	}
+	v := !dc.longGlued(long)
+	if dc.mintedIDs == nil {
+		dc.mintedIDs = map[string]bool{}
+	}
+	dc.mintedIDs[key] = v
+	return v
+}
+
+// mintedKey names an id's long words, each run's, for mintedAnew's cache.
+func mintedKey(long []readWord) string {
+	var b strings.Builder
+	for _, o := range long {
+		b.WriteString(o.Rec)
+		b.WriteByte(0)
+		b.WriteString(o.Live)
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+// longGlued reports whether one of an id's long words (long), as recorded or
+// as round F saw it, stands where mintedAnew reads it: in the text of a
+// place of the call, or a view round F's serves gave there, anywhere in it
+// (inside a longer word too), as the place's evidence of a word reads that
+// (evidenceOf: the recording's text where it was given before the call,
+// round F's at any time), or a text keploy could not read (fail closed); or
+// either run's word inside a longer word of a recording of the set, in any
+// of its lists, at any time (setGlued: fail closed, as mintedID reads a set
+// recording). Each long word was learned fresh, so a place holding it as a
+// whole word gave it nowhere (mintedLong): what this finds is the word
+// glued, where the application may have cut the id from (fail closed, as
+// movedFrom does). A word bound in either order (longInTurn) is not read at
+// the place of the call it was bound at: that request holds it whole in the
+// recording by the rule's own check, and gave the application nothing.
+func (dc *decider) longGlued(long []readWord) bool {
+	mintedAsks.Add(1)
+	for _, q := range dc.ps.all() {
+		for _, o := range long {
+			p := placedFor(q, o.Rec)
+			if m := dc.longInTurn[o.Rec+"\x00"+o.Live]; m != "" && p.mock == m {
+				continue
+			}
+			hr, okR := p.t.rec.contains(o.Rec)
+			hf, okF := p.t.live.contains(o.Live)
+			if ev, read := evidenceOf(p, evHeld{hr: hr, hf: hf, read: okR && okF}, o.Rec, o.Live, false); !read || ev != evNone {
+				return true
+			}
+			if slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.contains(o.Live); return h || !ok }) {
+				return true
+			}
+		}
+	}
+	gs := dc.outside().words
+	for j := range gs {
+		for _, o := range long {
+			if setGlued(gs[j], o.Rec) || setGlued(gs[j], o.Live) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mintedAsks counts the times longGlued reads a call's places for an id's
+// long words, for the rows that bound a call's work: once per id.
+var mintedAsks atomic.Int64
+
+// setGlued reports whether a list of g (its answer's, F's view of it, a
+// view F's serves gave) holds t inside a longer word of a word reading
+// (isWord, wordByte), stamps read as any text. The id reading is not read:
+// an id token holds its own long words whole.
+func setGlued(g givenWords, t string) bool {
+	return listsGlued(g.answerLists, t) || listsGlued(g.view, t) || slices.ContainsFunc(g.views, func(l answerLists) bool { return listsGlued(l, t) })
+}
+
+// listsGlued reports whether l holds t inside a longer word of a word
+// reading (setGlued).
+func listsGlued(l answerLists, t string) bool {
+	id := len(readings) - 1
+	for _, by := range [][][]string{l.words, l.stamped} {
+		for i := 0; i < len(by) && i < id; i++ {
+			if slices.ContainsFunc(by[i], func(k string) bool { return len(k) > len(t) && strings.Contains(k, t) }) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Why round F's application was not given a place the recording's piece
@@ -1273,8 +1525,8 @@ func (dc *decider) answeredAfter(r string) []Place {
 		}
 	}
 	at, all := dc.places().recAsked(r)
-	for _, i := range askedPlaces(at, all, len(dc.ps)) {
-		p := dc.ps[i]
+	for _, i := range askedPlaces(at, all, dc.ps.len()) {
+		p := *dc.ps.at(int(i))
 		answeredPlaced.Add(1)
 		if p = placedFor(p, r); !p.recAfter || p.at.After(dc.in.At) {
 			continue
@@ -1341,6 +1593,25 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	// By place, only where one shows it moved: most words have none.
 	var moved map[int]string
 	shown := false
+	// copyR, copyF: a candidate held R's word in R before the call, and one
+	// holds, or may hold, F's word in what round F gave there (mayHoldF).
+	// An application copying by position takes the word from what it was
+	// given at that position in each run, so another serve order makes the
+	// word a copy only where both ends exist; where either lacks, the order
+	// cannot matter, and orderUnknown is not asked.
+	// givenR, givenF: the same ends at a given place (the test case's
+	// request, a value the test gave, a client test's request), counted
+	// only where some other candidate is not before the call in both runs
+	// (allBefore false). recordedOrder and servedOrder put every given place
+	// first, in one order (in.Earlier's), so each stands at one position in
+	// both runs, and a copy by position there takes it in both: a given
+	// place pairs with no other at a position. Nor is it the last place the
+	// application had in either run where every other candidate was given
+	// before the call in both: each stands after every given place there.
+	// Where one was not, a given place may have been the last in one run
+	// alone, so its ends count as before.
+	copyR, copyF := false, false
+	givenR, givenF, allBefore := false, false, true
 	// held: what each place's texts hold of the word, asked once here,
 	// before any place is judged (oneRun reads every asked place's), and
 	// read again below, where orderUnknown and swapUnknown may have changed
@@ -1350,7 +1621,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	// neither word nor a token around R's, and shows nothing (evNone), so
 	// both loops pass it.
 	asked, all := dc.places().asked(w)
-	asked = askedPlaces(asked, all, len(dc.ps))
+	asked = askedPlaces(asked, all, dc.ps.len())
 	held := make([]evHeld, len(asked))
 	for k, i32 := range asked {
 		held[k] = heldAt(*ps.at(int(i32)), w.Rec, w.Live)
@@ -1359,7 +1630,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	// state leaves them unknown, show anything of it (outsideHeld).
 	gs, oh := dc.outside().words, dc.held()
 	inR, inF := oh.holding(w.Rec), oh.holding(w.Live)
-	idChance, oneRun := dc.idChance(ps, w, long), dc.oneRun(ps, w, asked, held, inR, inF)
+	idChance, oneRun := dc.idChance(ps, w, long), dc.cutUnlessMinted(long, dc.oneRun(ps, w, asked, held, inR, inF))
 	for k, i32 := range asked {
 		i := int(i32)
 		p := *ps.at(i)
@@ -1368,6 +1639,12 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			continue
 		}
 		cand[p.mock] = true
+		if r, f := held[k].recBefore(p), mayHoldF(p, held[k], w.Live); p.given {
+			givenR, givenF = givenR || r, givenF || f
+		} else {
+			copyR, copyF = copyR || r, copyF || f
+			allBefore = allBefore && p.state == stateBefore
+		}
 		if ev == evShown {
 			if why := movedField(p, w.Rec, w.Live); why != "" {
 				if moved == nil {
@@ -1379,7 +1656,10 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			}
 		}
 	}
-	if !shown && ordered != nil {
+	if !allBefore {
+		copyR, copyF = copyR || givenR, copyF || givenF
+	}
+	if !shown && ordered != nil && copyR && copyF {
 		*ordered = orderUnknown(dc.in, ps, cand)
 	}
 	swapUnknown(dc.in, ps, w, asked, held)
@@ -1391,8 +1671,12 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	// holds its own piece (oneRun), named on a fresh word's line.
 	// cut: why oneRun found no place holds the piece as chance would, set
 	// where a place it left took it.
-	var src, outside, conflict, unknown, aside, unserved, chance []evPlace
-	cut := ""
+	// inTurn: requests of another call of the test that sent the value
+	// too, in the other order in each run (sentInTurn).
+	// asideHeld: what aside's first place held of the word (heldLine), as
+	// its evidence read it.
+	var src, outside, conflict, unknown, aside, unserved, chance, inTurn []evPlace
+	cut, asideHeld := "", ""
 	lateHeld := map[string][2]int{}
 	for k, i32 := range asked {
 		i := int(i32)
@@ -1403,7 +1687,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			continue
 		}
 		if !read {
-			unknown = append(unknown, evPlace{name: p.name, why: "past the call's budget"})
+			unknown = append(unknown, evPlace{name: p.name, why: "past the call's budget", check: "past-budget"})
 			continue
 		}
 		switch ev {
@@ -1411,16 +1695,16 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			if tokenShown(p, w) {
 				ev = evShown
 			} else if ev == evNone && dc.gluedAt(p, w) {
-				ev, p.why = evUnknown, "glued to the bytes around it, in a body that declares no media type (no Content-Type): keploy cannot tell the words the application was given there from the bytes that frame them"
+				ev, p.why, p.check = evUnknown, "glued to the bytes around it, in a body that declares no media type (no Content-Type): keploy cannot tell the words the application was given there from the bytes that frame them", "glued"
 			} else if ev == evNone && p.gave && p.rec != p.live && p.rec != "" && p.live != "" && strings.Contains(w.Rec, p.rec) && strings.Contains(w.Live, p.live) {
 				// A given glued inside the word in both runs is a part of
 				// it (#5016), at any length: the test gave it, so the word
 				// changed with it, and keploy binds a given only whole.
-				ev, p.why = evUnknown, "the given stands inside the word in both runs, glued to the text around it: keploy binds a given only as a whole word"
+				ev, p.why, p.check = evUnknown, "the given stands inside the word in both runs, glued to the text around it: keploy binds a given only as a whole word", "given-glued"
 			}
 		case evShown:
 			if moved[i] != "" {
-				ev, p.why = evUnknown, moved[i]
+				ev, p.why, p.check = evUnknown, moved[i], "moved"
 			}
 		}
 		switch ev {
@@ -1432,18 +1716,38 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			}
 		case evDisproven:
 			// tok: R's whole token around w that p kept in both runs, at
-			// any earlier place of the run, an older test's too: main
-			// refuses a word of an earlier test that did not drift with it,
-			// and a whole token there is no chance of a short word.
-			took, tok := "", sameTokenAround(p, w)
+			// any earlier place of the run an unchanged one, an older
+			// test's too: main refuses a word of an earlier test that did
+			// not drift with it, and a whole token there is no chance of a
+			// short word. A place F moved counts only in the call's scope
+			// or the start-up. One of the call's own test (ownMoved) that
+			// held the value's whole recorded token is a conflict at any
+			// length: in its own test a value that stopped following its
+			// source is an application bug keploy must catch. A short
+			// word a start-up's moved place held alone, or in a token F's
+			// text there dropped, is chance: the value did not follow the
+			// place's new text, and the start-up is no step of the test.
+			took, tok := "", sameTokenAround(p, w, dc.allScope || !p.otherTest)
+			ownMoved := (dc.allScope || !p.otherTest) && !p.startUp && heldWhole(p, w, text)
 			if p.lateCall != "" && !piece {
 				took = dc.lateCallTook(ps, i, w, lateHeld)
 			}
+			// hr: R's text held R's word before the call, as evidenceOf
+			// read it; where it did not, the place held F's in both runs.
+			hr := held[k].recBefore(p)
 			switch {
-			case p.gave || countsByText(p, w) || (dc.allScope || !p.otherTest) && heldWhole(p, w, text):
+			case p.gave || countsByText(p, w):
+				p.check = "held-both-runs"
+				if !hr {
+					p.why = strconv.Quote(w.Live) + " stood whole at " + p.name + " in both runs, while the value went to it from " + strconv.Quote(w.Rec)
+				}
 				conflict = append(conflict, p)
 			case tok != "":
+				p.check = "same-token"
 				p.why = strconv.Quote(tok) + " stood whole at " + p.name + " in both runs, and the value did not follow it: keploy cannot tell whether the value came from there"
+				conflict = append(conflict, p)
+			case ownMoved:
+				p.check = "own-moved"
 				conflict = append(conflict, p)
 			case p.outsideTest != "" && !piece:
 				// F gave it only before the call's test began, in an older
@@ -1452,22 +1756,29 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 				// copy moved apart. A piece of a longer value (pieceOfAnId)
 				// is still set aside as chance: the ruling covers whole
 				// words.
-				p.why = p.outsideTest
+				p.why, p.check = p.outsideTest, "outside-test"
 				unknown = append(unknown, p)
 			case took != "":
-				p.why = took
+				p.why, p.check = took, "late-call"
 				unknown = append(unknown, p)
 			default:
+				if len(aside) == 0 {
+					asideHeld = heldLine(p, w, hr, held[k].hf)
+				}
 				aside = append(aside, p)
 			}
 		case evUnknown:
+			if dc.sentInTurn(p, w, rec, live) {
+				inTurn = append(inTurn, p)
+				break
+			}
 			if idChance(i) {
 				why := oneRun()
 				if why == "" {
 					chance = append(chance, p)
 					break
 				}
-				p.why, cut = why, why
+				p.why, p.check, cut = why, "one-run", why
 			}
 			unknown = append(unknown, p)
 		}
@@ -1495,9 +1806,9 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 					chance = append(chance, p)
 					break
 				}
-				p.why, cut = why, why
+				p.why, p.check, cut = why, "one-run", why
 			} else {
-				p.why = setUnknownWhy(g, dc.in.At)
+				p.why, p.check = setUnknownWhy(g, dc.in.At), "set-unknown"
 			}
 			unknown = append(unknown, p)
 		case evDisproven:
@@ -1505,10 +1816,18 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 				p.why = strconv.Quote(w.Live) + " stood whole at " + p.name + ", served as recorded, where " + strconv.Quote(w.Rec) + " never stood: the value did not follow"
 			}
 			if wordBits(w.Rec) >= 32 || wordBits(w.Live) >= 32 {
+				p.check = "disproven"
 				conflict = append(conflict, p)
-			} else {
-				aside = append(aside, p)
+				break
 			}
+			if len(aside) == 0 {
+				// R's word and F's, as setEvidence read them for a
+				// disproving place: one answered before the call (so
+				// given before it), and a view round F gave (changed)
+				// disproves only where R's stood and F's word is not in it.
+				asideHeld = heldLine(p, w, inR[j]&inOwn != 0, !changed && inF[j]&inOwn != 0)
+			}
+			aside = append(aside, p)
 		}
 	}
 	switch {
@@ -1520,7 +1839,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		return dc.bound(path, at, n, changedInstant{r: w.Rec, l: w.Live, valueEcho: echo, rec: rec}, src, ", the earliest place before the call that shows it in both runs")
 	case len(conflict) > 0:
 		p := conflict[0]
-		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalConflict,
+		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalConflict, cmp.Or(p.check, "conflict"),
 			cmp.Or(p.why, strconv.Quote(w.Rec)+" stood whole at "+p.name+"; round F gave "+gaveAt(p, w.Live)+" there and the value did not follow"), names(conflict),
 			Edit{Kind: EditFixApp}, dc.fieldNoise(path), Edit{Kind: EditGive, Name: givenName(path)})
 	case len(unknown) > 0:
@@ -1543,20 +1862,28 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			// application nothing there before the call.
 			line = "keploy cannot tell what round F gave at " + p.name + " before this call: " + servedAfterWhy
 		}
-		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalUnknown, line, names(unknown),
+		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalUnknown, cmp.Or(p.check, "state-unknown"), line, names(unknown),
 			Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 	case len(outside) > 0:
 		p := outside[0]
-		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalAnotherScope,
+		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalAnotherScope, "another-scope",
 			"the value "+p.name+" sent in "+scopeName(p)+"; keploy binds only within a test and the start-up", names(outside),
 			Edit{Kind: EditMoveToMocks, Mock: p.mock}, Edit{Kind: EditMoveToStartup, Mock: p.mock}, dc.fieldNoise(path))
+	case len(inTurn) > 0:
+		echo, no := dc.answered(path, bare, w, rec, live, false)
+		if no != nil {
+			return *no
+		}
+		d := dc.bound(path, at, n, changedInstant{r: w.Rec, l: w.Live, valueEcho: echo, rec: rec}, inTurn, sentInTurnRule)
+		d.EitherOrder = true
+		return d
 	}
 	if why, p := dc.encoded(); p != nil {
 		if p.otherTest && !dc.allScope {
-			return dc.refuse(path, at, n, w.Rec, w.Live, RefusalAnotherScope, why+", sent in "+scopeName(*p)+"; keploy binds only within a test and the start-up", []string{p.name},
+			return dc.refuse(path, at, n, w.Rec, w.Live, RefusalAnotherScope, "encoded-another-scope", why+", sent in "+scopeName(*p)+"; keploy binds only within a test and the start-up", []string{p.name},
 				Edit{Kind: EditMoveToMocks, Mock: p.mock}, Edit{Kind: EditMoveToStartup, Mock: p.mock}, dc.fieldNoise(path))
 		}
-		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalUnknown, why, []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
+		return dc.refuse(path, at, n, w.Rec, w.Live, RefusalUnknown, "encoded-unknown", why, []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 	}
 	// What only a form main's readings check shows (its quoted-printable
 	// text, the text its base64 runs decode to, the value as written where
@@ -1578,8 +1905,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	}
 	rule := "no place before the call shows it"
 	if len(aside) > 0 {
-		p := aside[0]
-		rule += " (" + p.name + " held " + strconv.Quote(w.Rec) + " and round F gave " + gaveAt(p, w.Live) + " there: set aside, as a copy moves with its source)"
+		rule += " (" + asideHeld + ": set aside, as a copy moves with its source)"
 	}
 	if len(unserved) > 0 {
 		rule += " (round F never served " + unserved[0].name + ", and a piece of a longer value under " + strconv.Itoa(unreadFloorBits) + " bits is no evidence at such a place)"
@@ -1616,7 +1942,7 @@ func (dc *decider) lateCallTook(ps *wordPlaces, i int, w readWord, holders map[s
 	if !ok {
 		hs = [2]int{-1, -1}
 		at, all := dc.places().asked(readWord{Rec: lacks, Live: lacks})
-		at = askedPlaces(at, all, len(ps.base))
+		at = askedPlaces(at, all, ps.base.len())
 		for k, n := 0, 0; k < len(at) && n < 2; k++ {
 			j := int(at[k])
 			if q := ps.at(j); q.state != stateNotBefore && (evHolds(q.t.rec, lacks) || evHolds(q.t.live, lacks)) {
@@ -1626,10 +1952,10 @@ func (dc *decider) lateCallTook(ps *wordPlaces, i int, w readWord, holders map[s
 		holders[lacks] = hs
 	}
 	if j := hs[0]; j >= 0 && j != i {
-		return stands(ps.base[j].name)
+		return stands(ps.base.at(j).name)
 	}
 	if j := hs[1]; j >= 0 {
-		return stands(ps.base[j].name)
+		return stands(ps.base.at(j).name)
 	}
 	gs, oh := dc.outside().words, dc.held()
 	in := oh.holding(lacks)
@@ -1678,7 +2004,7 @@ func (dc *decider) inDecodedForm(rds []textReading) (string, *evPlace) {
 			}
 			for _, w := range ws {
 				held := func(t *readerText) bool { return evHolds(t, w) }
-				for _, p := range dc.ps {
+				for _, p := range dc.ps.all() {
 					if held(p.t.rec) || held(p.t.live) || slices.ContainsFunc(p.t.views, held) {
 						return p.name + " held " + strconv.Quote(w) + ", which only " + which + " carries, in a decoded form, where keploy binds no word: keploy cannot tell whether it came from there", &p
 					}
@@ -1734,7 +2060,7 @@ func (dc *decider) movedInAForm(rds []textReading) (string, *evPlace) {
 					if wordBits(t) < chanceBits || changed[t] {
 						continue
 					}
-					for _, p := range dc.ps {
+					for _, p := range dc.ps.all() {
 						text := p.t.live
 						if recorded {
 							text = p.t.rec
@@ -1796,6 +2122,7 @@ func (dc *decider) textInstant(path string, bare variables.Address, rec, live st
 		return dc.cannotCheck(path, w.At, w.At.Word, c.r, c.l, "one run's value here is no instant")
 	}
 	c.word, c.noWord = clockWordOf(rec, live, rd, iw)
+	c.around = aroundWordOf(rec, iw, c.noWord)
 	c.claim = claimWhole(rd, iw)
 	if iw.Rec != nil && iw.Live != nil && !iw.ByText {
 		c.rm, c.lm = iw.Rec, iw.Live
@@ -1820,11 +2147,12 @@ func (dc *decider) textInstant(path string, bare variables.Address, rec, live st
 type instantHold struct {
 	p evPlace
 	// coarseR: R's text holds R's value only as an instant of a coarser
-	// unit (a day, an hour) that the value, cut to it, is (coarserOnly).
+	// unit (a day, an hour) that the value, cut to it, is (coarserOnly);
+	// coarseL: F's text holds F's value only so.
 	// A recording's place is held in one of its halves: a moment F's view
 	// of it holds only in the request the application sent there is a
 	// send, which the send rules decide, never a pick from what F gave.
-	hr, hl, fr, fl, coarseR bool
+	hr, hl, fr, fl, coarseR, coarseL bool
 	// rank orders the places that name a value: by its exact text (0),
 	// else by the finest cut that gives it (its unit in nanoseconds).
 	rank int64
@@ -1881,6 +2209,9 @@ type changedInstant struct {
 	byText, text bool
 	word         models.ClockWord
 	noWord       string
+	// around: where the text changed around the instant (noWordAround),
+	// the word it stands at in the recorded text (aroundWordOf).
+	around models.ClockWord
 	// claim is the JWT claim whose value whole the instant is, where the
 	// text is one claim of a token keploy opened (claimWhole); "" otherwise.
 	claim string
@@ -1926,9 +2257,25 @@ func clockWordOf(rec, live string, rd textReading, iw *instantWord) (word models
 	case rs == 0 && re == len(rec) && ls == 0 && le == len(live):
 		return word, ""
 	case rec[:rs] != live[:ls] || rec[re:] != live[le:]:
-		return word, "the text around it changed too"
+		return word, noWordAround
 	}
 	return models.ClockWordOf(rec, rs, re), ""
+}
+
+// noWordAround is clockWordOf's noWord for a read whose text changed on a
+// side of it.
+const noWordAround = "the text around it changed too"
+
+// aroundWordOf is the word iw, an instant rd reads, stands at in rec, its
+// leaf's recorded text as written, where noWord says the text changed
+// around it (noWordAround) and text stands on a side of it: the word a
+// replay that puts the text's other words back reads it at (amongBinds).
+// Zero otherwise.
+func aroundWordOf(rec string, iw *instantWord, noWord string) models.ClockWord {
+	if rs, re := iw.RecAt[0], iw.RecAt[1]; noWord == noWordAround && (rs > 0 || re < len(rec)) {
+		return models.ClockWordOf(rec, rs, re)
+	}
+	return models.ClockWord{}
 }
 
 // claimWhole is the claim of a JWT that rd, a reading of a leaf's text,
@@ -2058,12 +2405,30 @@ const escapeReach = 128
 // place gives none of m's part below that unit, where its change lies, so
 // it is no answer's source: bound to it, a replay would check the date
 // alone and pass any time of that day. A wall clock of no zone is read in
-// the application's zone too (inZone).
+// the application's zone too (inZone). The text is read as holds reads it,
+// with its forms: one that holds w itself, inside a longer word or as a
+// word of any form (a claim of a token it carries), or an instant of any
+// form that names m at its own unit or coarser (a percent-encoded time
+// opened, whose date alone stands as written), holds it whole. One keploy
+// cannot read is no coarser hold (fail closed: the place stays a source
+// and a pick).
 func (dc *decider) coarserOnly(t *readerText, w string, m moment) bool {
-	in, ok := t.contains(w)
-	return ok && !in && dc.namedBy(t, m, func(h, m moment) bool {
-		return h.key == m.key || cuts(h, m, func(c cutRule) bool { return !c.finer })
-	}) == 0
+	if in, ok := t.contains(w); !ok || in {
+		return false
+	}
+	if word, ok := t.holdsWord(w); !ok || word {
+		return false
+	}
+	ms := []moment{m}
+	if z, ok := dc.inZone(m); ok {
+		ms = append(ms, z)
+	}
+	whole, ok := t.formsName(func(h moment) bool {
+		return slices.ContainsFunc(ms, func(m moment) bool {
+			return h.key == m.key || cuts(h, m, func(c cutRule) bool { return !c.finer })
+		})
+	})
+	return ok && !whole
 }
 
 // cutOfFinerOnly reports whether t, which holds w (moment m), holds it only
@@ -2499,7 +2864,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// both runs goes before a client test's request (readOverClients): no
 	// place of the request is read for the moment, as main reads the call.
 	// Likewise when keploy.yml explicitly declares a kind: clock rule at path
-	// whose range holds both runs in the call's span (declaredClockHolds).
+	// whose range holds both runs in the call's span (declaredClockDropOK).
 	earlier := dc.in.Earlier
 	declaredStripped := false
 	if c.rm != nil && c.lm != nil {
@@ -2520,42 +2885,51 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		name string
 	}
 	var clientHits []clientAsideHit
-	held := func(p evPlace) bool {
-		hr, _, _ := dc.holds(p, p.t.rec, r, c.rm, c.byText)
-		hl, _, _ := dc.holds(p, p.t.live, l, c.lm, c.byText)
-		return hr || hl
-	}
-	for i, q := range dc.ps {
+	for i, q := range dc.ps.all() {
+		if overClients && dc.clientCase(q.mock) {
+			if declaredStripped && q.state == stateBefore {
+				hr, _, okR := dc.holds(q, q.t.rec, r, c.rm, c.byText)
+				hl, _, okL := dc.holds(q, q.t.live, l, c.lm, c.byText)
+				if okR && okL && (hr || hl) {
+					name := dc.clientPlaceName(q, r, l, hr && hl && !q.same())
+					clientHits = append(clientHits, clientAsideHit{mock: q.mock, path: q.path, name: name})
+				}
+			}
+			continue
+		}
 		// A moment a recording's request holds is what the application
 		// sent there: a send, placed by when it was sent and decided by the
 		// send rules (4, 5, 6), as an exchange's request leaf is, whenever
 		// (or if ever) it was answered. Its answer is what the recording gave
 		// the application, placed by when it was answered (halves).
-		ps := []evPlace{q}
-		if q.raw > 0 && held(q) {
-			req, ans := dc.halves(i, q)
-			ps = []evPlace{req, ans}
-		}
-		for _, p := range ps {
-			if overClients && dc.clientCase(p.mock) {
-				if declaredStripped && p.state == stateBefore {
-					hr, _, okR := dc.holds(p, p.t.rec, r, c.rm, c.byText)
-					hl, _, okL := dc.holds(p, p.t.live, l, c.lm, c.byText)
-					if okR && okL && (hr || hl) {
-						name := dc.clientPlaceName(p, r, l, hr && hl && !p.same())
-						clientHits = append(clientHits, clientAsideHit{mock: p.mock, path: p.path, name: name})
-					}
+		var ps []evPlace
+		if q.raw > 0 {
+			hr, _, okR := dc.holds(q, q.t.rec, r, c.rm, c.byText)
+			hl, _, okL := dc.holds(q, q.t.live, l, c.lm, c.byText)
+			if !okR || !okL {
+				return dc.refuse(path, at, n, r, l, RefusalUnread, "instant-unread", dc.unreadWhy(), nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
+			}
+			if !hr && !hl {
+				if q.fUnstated && q.side == Response && !q.given && q.state == stateBefore && inScope(q) && dc.inAView(q, *c) {
+					untold = append(untold, q)
 				}
 				continue
 			}
+			req, ans := dc.halves(i, q)
+			ps = []evPlace{req, ans}
+		} else {
+			ps = []evPlace{q}
+		}
+		for _, p := range ps {
 			hr, fr, okR := dc.holds(p, p.t.rec, r, c.rm, c.byText)
 			hl, fl, okL := dc.holds(p, p.t.live, l, c.lm, c.byText)
 			if !okR || !okL {
-				return dc.refuse(path, at, n, r, l, RefusalUnread, dc.unreadWhy(), nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
+				return dc.refuse(path, at, n, r, l, RefusalUnread, "instant-unread", dc.unreadWhy(), nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 			}
 			if hr || hl {
 				hs = append(hs, instantHold{p: p, hr: hr, hl: hl, fr: fr, fl: fl, coarseR: hr && c.rm != nil && dc.coarserOnly(p.t.rec, r, *c.rm),
-					rank: min(dc.rank(p.t.rec, r, c.rm, hr), dc.rank(p.t.live, l, c.lm, hl))})
+					coarseL: hl && c.lm != nil && dc.coarserOnly(p.t.live, l, *c.lm),
+					rank:    min(dc.rank(p.t.rec, r, c.rm, hr), dc.rank(p.t.live, l, c.lm, hl))})
 			}
 			if hr && !hl && len(c.aside) < maxLinePlaces && !slices.Contains(c.aside, p.name) {
 				c.aside = append(c.aside, p.name)
@@ -2638,12 +3012,24 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	}
 	fineCopies := copies(true)
 	copied := len(fineCopies) > 0
+	// Two consecutive clock reads (e.g. a nanosecond audit stamp followed by
+	// a millisecond BSON created_at) can fall in the same millisecond during
+	// record and different milliseconds in round F. When the earlier place is
+	// itself a clock read of a send, this value is millisecond or coarser,
+	// and this call's own window holds both recorded and live instants as a
+	// plain clock read (which replay still checks via ClockOffset), it is not
+	// a conflict: let Step 5 learn it as this call's own clock read.
+	ownClockRead := c.rm != nil && c.lm != nil && max(c.rm.res, c.lm.res) >= time.Millisecond &&
+		dc.in.Window.holdsRead(*c.rm, *c.lm, dc.dr.zone)
 	conflict := heldWhere(hs, func(h instantHold) bool {
+		if ownClockRead && h.p.side == Request && h.p.clock && !h.p.gave {
+			return false
+		}
 		return before(h.p) && inScope(h.p) && h.hr && !h.hl && (h.fr || h.p.gave) && (!copied || !asRecorded(h))
 	})
 	if len(conflict) > 0 {
 		p := conflict[0]
-		return dc.refuse(path, at, n, r, l, RefusalConflict,
+		return dc.refuse(path, at, n, r, l, RefusalConflict, "instant-conflict",
 			strconv.Quote(r)+" stood whole at "+p.name+"; round F gave "+gaveAt(p, l)+" there and the value did not follow", names(conflict),
 			Edit{Kind: EditFixApp}, dc.fieldNoise(path), Edit{Kind: EditGive, Name: givenName(path)})
 	}
@@ -2677,6 +3063,9 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		seenPlaces := map[asideKey]bool{}
 		for _, late := range lates {
 			if target.mock == late.p.mock || late.p.outsideTest != "" {
+				return "", nil, false
+			}
+			if c.text && !asText(late.p.t.live, l) {
 				return "", nil, false
 			}
 			if requireLateFine && (!late.hr || !late.fr || !late.fl || late.p.same()) {
@@ -2716,7 +3105,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	var latePicks []instantHold
 	refuseLatePick := func() Decision {
 		p := latePicks[0].p
-		return dc.refuse(path, at, n, r, l, RefusalPick, "round F's moment stands in "+p.name+", which round F gave before the call but which was recorded after it", []string{p.name}, dc.fieldNoise(path))
+		return dc.refuse(path, at, n, r, l, RefusalPick, "instant-pick-recorded-after", "round F's moment stands in "+p.name+", which round F gave before the call but which was recorded after it", []string{p.name}, dc.fieldNoise(path))
 	}
 
 	// 1. Pick: (i) round F's moment stands at an answer or the test case's
@@ -2724,13 +3113,49 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// stands at an answer whose state in round F keploy cannot tell; (ii)
 	// the recorded moment stands in the test case's request by a cut rule
 	// that gives no moment F saw in it as sent. Never at a given.
+	//
+	// A place that holds round F's moment and not the recorded one only
+	// because it reads back what a send of the scope wrote before it, a send
+	// its own call learned as its read of the application's clock (clock),
+	// is no pick (i) where the value is cut coarser than a millisecond and
+	// the call's own window holds the read, or a client test's window since
+	// its begin does (windowRead): the place holds the send's text as
+	// recorded and as round F sent it, so the moment there is the
+	// application's own earlier read of the clock, which met the call's in
+	// one cut in round F alone (a record stamped at 09:38:01 when recorded,
+	// read back before a call of 09:38:02; both at 09:39:04 in round F). A
+	// replay reads the place back from the send's own read, as fresh as the
+	// call's, so whichever the call took, the later steps decide the value
+	// (a read of the clock its window holds, checked at replay), as with no
+	// such place, and step 3's rule (an answer that only reads back a coarse
+	// clock send is no source) reads the same place alike. A place that
+	// shows the same text in both runs, a send learned as a plain value or
+	// after the place, one of another test, a cut of a millisecond or finer
+	// (two reads do not meet in one as the runs' timing falls), and a value
+	// no such window holds stay picks.
+	// Asked last of case (i), where the place does not show the recorded
+	// moment unless it is unchanged (same), which reads back no new send.
+	readsBack := func(p evPlace) bool {
+		// windowRead holds only where both moments are known.
+		if p.same() || !windowRead() || max(c.rm.res, c.lm.res) <= time.Millisecond {
+			return false
+		}
+		return dc.ps.any(func(s evPlace) bool {
+			if !s.clock || !inScope(s) || !s.at.Before(p.at) {
+				return false
+			}
+			inR, _, _ := dc.holds(p, p.t.rec, s.rec, nil, false)
+			inF, _, _ := dc.holds(p, p.t.live, s.live, nil, false)
+			return inR && inF
+		})
+	}
 	for _, h := range hs {
 		p := h.p
 		if p.gave || p.side != Response && !request(p) {
 			continue
 		}
 		untold := func(note string) Decision {
-			return dc.refuse(path, at, n, r, l, RefusalPick,
+			return dc.refuse(path, at, n, r, l, RefusalPick, "instant-pick-state-unknown",
 				"the recorded moment stands in "+p.name+", whose state in round F keploy cannot tell ("+note+")", []string{p.name},
 				Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 		}
@@ -2745,18 +3170,26 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		cut := func() bool {
 			return c.lm != nil && dc.cutOfFinerOnly(p.t.live, p.t.rec, l, *c.lm) && dc.namedFiner(p.t.live, p.t.rec, *c.lm, finer)
 		}
+		// Nor did a place whose round F text holds round F's moment only as
+		// an instant of a coarser unit (coarseL: a served Date header whole
+		// at the hour, beside a UnixNano a client test read from its own
+		// clock within that hour). It gives none of the moment's part below
+		// that unit, where its change lies, so round F's application picked
+		// no value there, as no answer is bound to such a place at step 3.
+		// A place that holds the moment at its own unit stays a pick.
 		switch {
-		case before(p) && h.hl && (!h.hr || p.same()) && !cut():
+		case before(p) && h.hl && (!h.hr || p.same()) && !cut() && !h.coarseL && !readsBack(p):
 			why := "round F's moment stands unchanged in " + p.name
 			if !p.same() {
 				why = "round F's moment stands in " + p.name + ", which does not show it"
 			}
-			return dc.refuse(path, at, n, r, l, RefusalPick, why, []string{p.name}, dc.fieldNoise(path))
+			return dc.refuse(path, at, n, r, l, RefusalPick, "instant-pick", why, []string{p.name}, dc.fieldNoise(path))
 		// An answer recorded after the call that round F gave before it:
 		// in round F the value may be a pick from it, as main reads it.
-		// Collect it here (after checking swappable) and defer the excuse
-		// check to the actual bind target in step 2, 3, or 4.
-		case p.fGave && p.state == stateNotBefore && p.side == Response && h.hl && !cut():
+		// One that holds it only coarsely is no pick; otherwise collect it
+		// here (after checking swappable) and defer the excuse check to the
+		// actual bind target in step 2, 3, or 4.
+		case p.fGave && p.state == stateNotBefore && p.side == Response && h.hl && !cut() && !h.coarseL:
 			if h.hr && dc.swappable(p, *c) {
 				return untold(swapNote)
 			}
@@ -2792,8 +3225,13 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 				reqs[i].Seen = slices.DeleteFunc(slices.Clone(e.Seen), func(s Seen) bool { return followed[[2]string{e.Mock, s.Leaf.Path}] })
 			}
 		}
+		// Either way the value is the application's clock: a read of it, or
+		// a pick by it among the times the request holds. A copy of the
+		// request's own text would stand there in round F too, where keploy
+		// binds it (2). The time default settles it (settles), at a time
+		// field alone (timeDefault).
 		if where, _ := dc.dr.requestHolds([]moment{*c.rm}, []moment{*c.lm}, reqs); where != "" {
-			return dc.refuse(path, at, n, r, l, RefusalPick,
+			return dc.refuse(path, at, n, r, l, RefusalPick, checkPickTestCase,
 				"the recorded moment stands in the test case at "+where+", and no cut there gives round F's", []string{where}, dc.fieldNoise(path))
 		}
 	}
@@ -2850,6 +3288,12 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			slots = nil
 		}
 	}
+	fGaveIt := func(h instantHold) bool { return h.p.fMay || h.hl || dc.inAView(h.p, *c) }
+	answer := func(h instantHold) bool {
+		p := h.p
+		return p.side == Response && !p.given && inScope(p) && p.state == stateBefore && h.hr && !h.coarseR && fGaveIt(h) && byText(h)
+	}
+	var twoClientSlots []evPlace
 	switch len(slots) {
 	case 0:
 	case 1:
@@ -2870,24 +3314,36 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		}
 		return withAside(dc.bound(path, at, n, *c, slots, ": the test case's request holds it, templated, in both runs"+again+note), aside)
 	default:
-		if len(latePicks) > 0 {
-			return refuseLatePick()
+		// If no client slot holds the field's whole text and an earlier
+		// in-scope dependency answer holds the exact whole leaf text in both
+		// runs (for example, a derived domain like "r:e2e-<ns>.blocked.example"
+		// already returned by an earlier MongoDB read), let step 3 alone decide
+		// it with all of step 3's conflict and ordering checks; if step 3 does
+		// not decide it (e.g. ownRead is true), the two-reads refusal still
+		// stands and later steps never run with ambiguous client slots.
+		leafRec, leafLive := c.leaf()
+		clientHoldsWhole := slices.ContainsFunc(slots, func(p evPlace) bool { return p.rec == leafRec && p.live == leafLive })
+		hasWholeAnswer := leafRec != "" && leafLive != "" && !clientHoldsWhole && slices.ContainsFunc(hs, func(h instantHold) bool {
+			return answer(h) && !h.p.fUnstated && h.hl && h.p.rec == leafRec && h.p.live == leafLive
+		})
+		if !hasWholeAnswer {
+			if len(latePicks) > 0 {
+				return refuseLatePick()
+			}
+			return dc.refuse(path, at, n, r, l, RefusalTwoSources, "instant-two-reads",
+				"the same moment was sent at "+slots[0].name+" and "+slots[1].name+", two separate reads", names(slots), dc.fieldNoise(path))
 		}
-		return dc.refuse(path, at, n, r, l, RefusalTwoSources,
-			"the same moment was sent at "+slots[0].name+" and "+slots[1].name+", two separate reads", names(slots), dc.fieldNoise(path))
+		twoClientSlots = slots
 	}
 
 	// 3. Answer: an answer of the call's scope or the start-up, given
 	// before the call in both runs, holds R's value, and F's text there
-	// holds F's or may (fGaveIt). Where F served it changed and no view it
-	// gave holds F's moment, F's application took its moment from elsewhere:
-	// the answer is no source, in or outside the call's scope alike (an
-	// answer F never served is never before in F).
-	fGaveIt := func(h instantHold) bool { return h.p.fMay || h.hl || dc.inAView(h.p, *c) }
-	answer := func(h instantHold) bool {
-		p := h.p
-		return p.side == Response && !p.given && inScope(p) && p.state == stateBefore && h.hr && !h.coarseR && fGaveIt(h) && byText(h)
-	}
+	// holds F's or may (fGaveIt).
+	// fGaveIt: F's text at an answer holds F's moment, a view F served there
+	// does, or F served it with no view told or read (fMay). Where F served
+	// it changed and no view it gave holds F's moment, F's application took
+	// its moment from elsewhere: the answer is no source, in or outside the
+	// call's scope alike (an answer F never served is never before in F).
 	answers := heldWhere(hs, answer)
 	// An answer that holds it only as a coarse cut of a finer instant is no
 	// source keploy can bind, and where the call's own window holds the
@@ -2938,7 +3394,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			if len(latePicks) > 0 {
 				return refuseLatePick()
 			}
-			return dc.refuse(path, at, n, r, l, RefusalUnknown, why+", beside "+answers[0].name+": two sources", []string{late, answers[0].name},
+			return dc.refuse(path, at, n, r, l, RefusalUnknown, "instant-late-two-sources", why+", beside "+answers[0].name+": two sources", []string{late, answers[0].name},
 				Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 		}
 		allLates := append(slices.Clone(latePicks), step3Lates...)
@@ -2948,7 +3404,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			}
 			p := step3Lates[0].p
 			w := "round F's moment stands in " + p.name + ", which round F gave before the call but which was recorded after it"
-			return dc.refuse(path, at, n, r, l, RefusalUnknown, w+", beside "+answers[0].name+": two sources", []string{p.name, answers[0].name},
+			return dc.refuse(path, at, n, r, l, RefusalUnknown, "instant-late-two-sources", w+", beside "+answers[0].name+": two sources", []string{p.name, answers[0].name},
 				Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 		}
 		// A send before every such answer, at a fine cut, showing the same
@@ -2988,6 +3444,13 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		}
 		return withAside(dc.bound(path, at, n, *c, answers, ": an answer given before the call holds it: the dependency's value"+note), aside)
 	}
+	if len(twoClientSlots) > 0 {
+		if len(latePicks) > 0 {
+			return refuseLatePick()
+		}
+		return dc.refuse(path, at, n, r, l, RefusalTwoSources, "instant-two-reads",
+			"the same moment was sent at "+twoClientSlots[0].name+" and "+twoClientSlots[1].name+", two separate reads", names(twoClientSlots), dc.fieldNoise(path))
+	}
 
 	if len(fineCopies) > 0 {
 		target, _ := dc.chosenTarget(fineCopies, *c)
@@ -3009,8 +3472,9 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// F's view of a recording of the set holds (echoedOutside).
 	// At a millisecond or coarser such an answer may hold the moment only
 	// as two stamps the runs' timing put in one cut: where the call's own
-	// window holds the read (5) it is that read, and else it is refused so.
-	// One that holds it finer is a pick from it, refused here.
+	// window holds the read (5) it is that read, in a client test a coarse
+	// copy of a send of the scope (6) is that copy, and else it is refused
+	// so. One that holds it finer is a pick from it, refused here.
 	var gaveOutside []string
 	var gaveRefusal *Decision
 	fine := false
@@ -3019,13 +3483,13 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			gaveOutside, fine = append(gaveOutside, p.mock), fine || h.fr || h.fl
 		}
 	}
-	if mock, ok := dc.echoedOutside(*c, earlier); ok {
-		gaveOutside, fine = append(gaveOutside, mock), fine || fineCut(c.rm.res) || fineCut(c.lm.res)
+	if mock, echoFine, ok := dc.echoedOutside(*c, earlier, overClients); ok {
+		gaveOutside, fine = append(gaveOutside, mock), fine || echoFine
 	}
 	if len(gaveOutside) > 0 {
-		d := dc.refuse(path, at, n, r, l, RefusalPick, "round F's moment, or the recorded one, stands in an answer round F gave before the call outside its scope", nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
+		d := dc.refuse(path, at, n, r, l, RefusalPick, "instant-pick-outside-scope", "round F's moment, or the recorded one, stands in an answer round F gave before the call outside its scope", nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 		if m := gaveOutside[0]; m != "" {
-			d = dc.refuse(path, at, n, r, l, RefusalAnotherScope,
+			d = dc.refuse(path, at, n, r, l, RefusalAnotherScope, "instant-another-scope",
 				"the moment stands in "+m+"'s answer, which round F gave before the call outside its scope: a copy or a pick from it, never a read of the clock; keploy binds only within a test and the start-up", []string{m},
 				Edit{Kind: EditMoveToMocks, Mock: m}, Edit{Kind: EditMoveToStartup, Mock: m}, dc.fieldNoise(path))
 		}
@@ -3041,7 +3505,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// as the word rule reads the same place (evidenceOf).
 	if len(untold) > 0 {
 		p := untold[0]
-		return dc.refuse(path, at, n, r, l, RefusalUnknown,
+		return dc.refuse(path, at, n, r, l, RefusalUnknown, "instant-unknown",
 			"keploy cannot tell what round F gave at "+p.name+" before this call (round F's moment may stand there, and the recorded one does not)", names(untold),
 			Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 	}
@@ -3115,7 +3579,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 				if gaveRefusal != nil {
 					return *gaveRefusal
 				}
-				return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path)))
+				return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, "instant-held-read", g, nil, dc.fieldNoise(path)))
 			case g != "":
 				off, cutWhy, guardWhy, inWindow = models.ClockOffset{}, "", g, false
 				provedClock = true
@@ -3145,7 +3609,18 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	if inWindow {
 		return dc.clock(path, at, n, *c, off, "a read of the application's clock its call's window holds in both runs", copies(false) != nil)
 	}
-	if gaveRefusal != nil {
+	// In keploy mock's client tests (T2) a coarse answer outside the scope
+	// (gaveRefusal: two stamps in one cut by chance) yields to a coarse copy
+	// of a send of the scope (6, sameText) and to a plain read of the clock
+	// made since the test began (7, SinceTestBegin): api-server's eventsV2
+	// insert carries the app's creation second its own audit insert sent a
+	// moment before (which a clock rule declares as a read of the clock, so
+	// step 6 leaves it for step 7), while an earlier test's or worker's
+	// answer holds that second as its calls fell in it. Both step 6's bind
+	// and step 7's window are checked at replay, so a replay whose value
+	// differs misses (fail closed). keploy test's server tests (T1) refuse
+	// it as before.
+	if gaveRefusal != nil && !dc.dr.clientTests {
 		return *gaveRefusal
 	}
 
@@ -3193,12 +3668,15 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			if ln, sok := clockSinceBegin(Learned{Kind: KindClockOffset, Offset: &off}); sok && ln.Offset != nil {
 				switch g, uncompared := dc.offsetGuard(path, *ln.Offset, enc, wb); {
 				case uncompared:
-					return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path)))
+					return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, "instant-held-read-given", g, nil, dc.fieldNoise(path)))
 				case g == "":
 					return dc.clock(path, at, n, *c, *ln.Offset, "a read of the application's clock made since its test began in both runs, before its call's window", false)
 				}
 			}
 		}
+	}
+	if gaveRefusal != nil {
+		return *gaveRefusal
 	}
 
 	if !provedClock && !dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
@@ -3274,7 +3752,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	if len(inOtherForm) > 0 {
 		why += "; " + strings.Join(inOtherForm, ", ") + " held the moment only in another form, which no variable holds as this text"
 	}
-	d := dc.refuse(path, at, n, r, l, RefusalNoClockRead, why, append(append(outside, heldAt...), inOtherForm...), dc.fieldNoise(path), Edit{Kind: EditReRecord})
+	d := dc.refuse(path, at, n, r, l, RefusalNoClockRead, "no-clock-read", why, append(append(outside, heldAt...), inOtherForm...), dc.fieldNoise(path), Edit{Kind: EditReRecord})
 	if provedClock && len(hs) == 0 {
 		return dc.heldRead(d)
 	}
@@ -3442,7 +3920,7 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 			return dc.cannotCheck(path, at, n, r, l, "its two runs write it in different layouts")
 		}
 		if c.noWord != "" {
-			return dc.cannotCheck(path, at, n, r, l, "a replay checks a clock read inside a text only as one word of the text as recorded, and "+c.noWord)
+			return dc.heldRead(dc.cannotCheck(path, at, n, r, l, "a replay checks a clock read inside a text only as one word of the text as recorded, and "+c.noWord))
 		}
 		off.Layout, off.Word = lay, c.word
 	} else if off.Layout == "" {
@@ -3489,12 +3967,13 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 // applying the non-client JWT fallback when earliest(src) is unbindable.
 func (dc *decider) chosenTarget(src []evPlace, c changedInstant) (evPlace, variables.Address) {
 	first := earliest(src)
-	fromAt := dc.fromAt(first, c.r, c.l)
+	leafRec, leafLive := c.leaf()
+	fromAt := dc.fromAtFor(first, c.r, c.l, leafRec, leafLive)
 	if !dc.isClient(first.mock) && first.leaf.Path != "" && unbindableJWTClaim(fromAt, first, c.r, c.l) {
 		// A non-client call recorded earlier may carry the value only inside a
 		// signed JWT claim (which fromAt leaves unbindable when !client); pick
 		// the earliest bindable place across all of src (non-client or client).
-		if p, pa, ok := dc.earliestBindable(src, c.r, c.l); ok {
+		if p, pa, ok := dc.earliestBindable(src, c.r, c.l, leafRec, leafLive); ok {
 			return p, pa
 		}
 	}
@@ -3569,7 +4048,7 @@ func unbindableJWTClaim(a variables.Address, p evPlace, v, f string) bool {
 // (non-client and client alike, including raw recording places and leaves
 // whose resolved address directly holds v), preserving src's tie-breaking
 // order for equal timestamps.
-func (dc *decider) earliestBindable(src []evPlace, v, f string) (evPlace, variables.Address, bool) {
+func (dc *decider) earliestBindable(src []evPlace, v, f, prefRec, prefLive string) (evPlace, variables.Address, bool) {
 	var best evPlace
 	var bestAt variables.Address
 	found := false
@@ -3584,12 +4063,56 @@ func (dc *decider) earliestBindable(src []evPlace, v, f string) (evPlace, variab
 		if p.leaf.Path == "" {
 			continue
 		}
-		pa := dc.fromAt(p, v, f)
+		pa := dc.fromAtFor(p, v, f, prefRec, prefLive)
 		if held, ok := pa.WordOf(p.leaf.Value); ok && held == v {
 			best, bestAt, found = p, pa, true
 		}
 	}
 	return best, bestAt, found
+}
+
+// sentInTurnRule is the rule of a Value bound at another call's request
+// sent in the other order in each run (sentInTurn, Decision.EitherOrder).
+const sentInTurnRule = ", another call of the test that sent the value too: the recording sent it before this call, round F not before it, so the two are sends of one value the application held, in either order; bound at whichever comes first and checked at the other"
+
+// sentInTurn reports whether p, a place that leaves the word w unknown, is
+// the request of another call of the call's own test that sent the call's
+// whole value too (rec, live: the call's leaf in each run): a recording the
+// recorded application sent before the call, at a time keploy reads, that
+// round F had given the application none of before the call: served only
+// after the call reached keploy (Raw.servedAfter), or not served by the
+// call's read at all (a sibling still in its own learn step, or one round F
+// sends later). The two are one state: whether a sibling's serve lands
+// before the call's read or after it hangs on how long each waited for its
+// learn step, which grows with load (Order.ArrivedAt), so the rule reads
+// them alike. A request gives the application nothing, so neither call is
+// the other's source, and round F gave nothing there before the call: the
+// two are sends of one value the application held, which the runs made in
+// another order (Decision.EitherOrder). Only a recording whose request
+// alone holds the recorded word (its answer gave the application none of
+// it) and the recorded value whole, as recorded or, served, with a view
+// whose request alone holds round F's word and value whole, in the call's
+// own test as its scope names it (Input.ScopeOf: not the start-up, another
+// test, a test the call trails, or a recording of a scope keploy was not
+// told): any other place stays unknown (fail closed), and so does one round
+// F served before the call reached keploy, which shows what it gave there.
+// A recording the scope names the call's own test is neither the start-up's
+// nor another test's (inScope), so the scope alone rules those out; a
+// recording of the test the call trails can still be of that scope, so it
+// is ruled out by name.
+func (dc *decider) sentInTurn(p evPlace, w readWord, rec, live string) bool {
+	if p.raw == 0 || p.trailed || dc.in.ScopeOf(p.mock) != ScopeTest(dc.in.Test) {
+		return false
+	}
+	r := dc.in.Raw[p.raw-1]
+	if r.noTime || !r.at.Before(dc.in.At) || r.served && !r.servedAfter {
+		return false
+	}
+	sentOnly := func(t *readerText, word, whole string) bool {
+		at, ok := t.fieldsWith(word)
+		return ok && len(at) > 0 && !slices.ContainsFunc(at, func(f fieldAt) bool { return !requestPath(f.path) }) && holdsWhole(t, whole)
+	}
+	return sentOnly(p.t.rec, w.Rec, rec) && (p.same() || sentOnly(p.t.live, w.Live, live))
 }
 
 // earliest is the first of src to happen, src's first of those at one time.
@@ -3619,13 +4142,16 @@ func twoClockReads(src []evPlace) bool {
 
 // copied is a Value bound at the earliest of src, a copy's sources; a later
 // one its own call learned as a read of the clock is a second, separate
-// read, and the word is refused naming both.
+// read, and the word is refused naming both. Where the earliest is a read
+// of the clock too, plain (evPlace.clock) or plus an offset its call was
+// checked by (evPlace.offset: a clock rule keploy.yml declares, its range
+// a cut to the second), the refusal is of a copy of a read (heldRead).
 func (dc *decider) copied(path string, at variables.Address, n int, c changedInstant, src []evPlace, rule string) Decision {
 	first := earliest(src)
 	if i := slices.IndexFunc(src, func(p evPlace) bool { return p.clock && p.name != first.name }); i >= 0 {
-		d := dc.refuse(path, at, n, c.r, c.l, RefusalTwoSources,
+		d := dc.refuse(path, at, n, c.r, c.l, RefusalTwoSources, "copied-two-reads",
 			"the same moment was sent at "+first.name+" and "+src[i].name+", two separate reads", []string{first.name, src[i].name}, dc.fieldNoise(path))
-		if first.clock {
+		if first.clock || first.offset != nil {
 			// Each source its own call's read of the clock: a copy of a read.
 			d = dc.heldRead(d)
 		}
@@ -3802,7 +4328,7 @@ func (dc *decider) heldElsewhere(a, read moment, unit time.Duration, text string
 			return true
 		}
 	}
-	for i, p := range dc.ps {
+	for i, p := range dc.ps.all() {
 		if !dc.inScope(p) || p.gave {
 			continue
 		}
@@ -4149,14 +4675,23 @@ func addrList(as []variables.Address) string {
 // through |pct at its word (pctWord), never the text whole. A Cookie or
 // Set-Cookie header holds a token as one pair's value, beside other pairs
 // (refresh_token=<JWT>; refresh_token_staging=<JWT>), which no JWT step reads
-// whole: its signature and its claims are read in the first pair that holds
-// them (cookieToken), at that pair's step (|cookie.<name>|jwtsig,
+// whole: its signature and its claims are read in the pair matching the
+// changed leaf's whole token when present, else the first pair that holds them
+// (cookieTokenFor), at that pair's step (|cookie.<name>|jwtsig,
 // |cookie.<name>|jwt.<claim>#<n>), each where the whole header's would be.
 // Words and claims are read in the text the address's own steps open (an
 // adapter's PlaceOf may name a decode step), so the claim's step follows
 // them; a leaf they do not open has no word or claim there: it is named
 // whole, as before.
 func (dc *decider) fromAt(p evPlace, v, f string) variables.Address {
+	return dc.fromAtFor(p, v, f, "", "")
+}
+
+// fromAtFor is fromAt, preferring a Cookie pair whose whole token matches
+// (prefRec, prefLive) when non-empty (so a multi-JWT Cookie header binds the
+// exact JWT that justified choosing this slot rather than an earlier pair with
+// the same claim value).
+func (dc *decider) fromAtFor(p evPlace, v, f, prefRec, prefLive string) variables.Address {
 	if p.leaf.Path == "" {
 		return variables.Address{Word: -1}
 	}
@@ -4167,7 +4702,7 @@ func (dc *decider) fromAt(p evPlace, v, f string) variables.Address {
 		a.Steps, a.Word = append(slices.Clip(a.Steps), variables.StepJWTSig), -1
 		return a
 	}
-	if st, _, ok := cookieToken(a, rec, live, v, f, false); ok {
+	if st, _, ok := cookieTokenFor(a, rec, live, v, f, prefRec, prefLive, false); ok {
 		a.Steps, a.Word = append(slices.Clip(a.Steps), st...), -1
 		return a
 	}
@@ -4198,7 +4733,7 @@ func (dc *decider) fromAt(p evPlace, v, f string) variables.Address {
 	}
 	if st, n, ok := claimWord(rec, live, v, f); ok {
 		a.Steps, a.Word = append(slices.Clip(a.Steps), st), n
-	} else if st, n, ok := cookieToken(a, rec, live, v, f, true); ok {
+	} else if st, n, ok := cookieTokenFor(a, rec, live, v, f, prefRec, prefLive, true); ok {
 		a.Steps, a.Word = append(slices.Clip(a.Steps), st...), n
 	}
 	return a
@@ -4308,20 +4843,42 @@ var tokenCuts = []struct {
 // pair by name. ok is false where a is no such header's text, or no pair
 // holds them so.
 func cookieToken(a variables.Address, rec, live, v, f string, claims bool) ([]variables.Step, int, bool) {
+	return cookieTokenFor(a, rec, live, v, f, "", "", claims)
+}
+
+// cookieTokenFor is cookieToken; when prefRec and prefLive are non-empty, it
+// prefers the cookieSpans pair whose whole values equal (prefRec, prefLive)
+// before falling back to the first pair in recording order.
+func cookieTokenFor(a variables.Address, rec, live, v, f, prefRec, prefLive string, claims bool) ([]variables.Step, int, bool) {
 	if !cookiePlace(a) {
 		return nil, 0, false
 	}
 	spans, _ := cookieSpans(rec, live)
-	for _, s := range spans {
-		pair := s.Parts[0]
+	matchPair := func(pair openedStep) ([]variables.Step, int, bool) {
 		if !claims {
 			if sigAt(pair.Rec, pair.Live, v, f) {
 				return []variables.Step{pair.Step, variables.StepJWTSig}, -1, true
 			}
-			continue
+			return nil, 0, false
 		}
 		if st, n, ok := claimWord(pair.Rec, pair.Live, v, f); ok {
 			return []variables.Step{pair.Step, st}, n, true
+		}
+		return nil, 0, false
+	}
+	if prefRec != "" && prefLive != "" {
+		for _, s := range spans {
+			pair := s.Parts[0]
+			if pair.Rec == prefRec && pair.Live == prefLive {
+				if st, n, ok := matchPair(pair); ok {
+					return st, n, true
+				}
+			}
+		}
+	}
+	for _, s := range spans {
+		if st, n, ok := matchPair(s.Parts[0]); ok {
+			return st, n, true
 		}
 	}
 	return nil, 0, false
@@ -4581,11 +5138,12 @@ func (dc *decider) learnedWord(path string, at variables.Address, n int, r, f st
 	if dc.allScope {
 		from = dc.in.Landed.String()
 	}
-	return Decision{At: at, Recorded: r, Full: f, Outcome: o, Line: learnedLine(learnedWord{
+	lw := learnedWord{
 		Test: dc.in.Test, Mock: dc.in.Mock, Field: path, Word: n, Recorded: r, Full: f,
 		Outcome: o, Rule: rule, Places: places, From: from, Noise: noiseName(dc.in, path),
 		Unbindable: unbindable,
-	})}
+	}
+	return Decision{At: at, Recorded: r, Full: f, Outcome: o, Line: learnedLine(lw), Compact: compactLearnedLine(lw)}
 }
 
 // unreadWhy is why a call is refused where keploy read a recording of it
@@ -4594,7 +5152,7 @@ func (dc *decider) learnedWord(path string, at variables.Address, n int, r, f st
 // the line names the place and its cause, never a budget it did not pass.
 func (dc *decider) unreadWhy() string {
 	var names []string
-	for _, p := range dc.ps {
+	for _, p := range dc.ps.all() {
 		for _, t := range append([]*readerText{p.t.rec, p.t.live}, p.t.views...) {
 			if n := unreadName(p.mock, Earlier{}); t.rawUnread && !slices.Contains(names, n) {
 				names = append(names, n)
@@ -4606,9 +5164,9 @@ func (dc *decider) unreadWhy() string {
 }
 
 // refuse is a refused word and its line.
-func (dc *decider) refuse(path string, at variables.Address, n int, r, f string, kind RefusalKind, why string, places []string, edits ...Edit) Decision {
+func (dc *decider) refuse(path string, at variables.Address, n int, r, f string, kind RefusalKind, check, why string, places []string, edits ...Edit) Decision {
 	at.Word = n
-	rf := &Refusal{Kind: kind, Test: dc.in.Test, Mock: dc.in.Mock, Field: path, Word: n, Recorded: r, Full: f, Why: why, Places: places, Edits: onceEach(edits)}
+	rf := &Refusal{Kind: kind, Check: check, Test: dc.in.Test, Mock: dc.in.Mock, Field: path, Word: n, Recorded: r, Full: f, Why: why, Places: places, Edits: onceEach(edits)}
 	hideSecrets(rf)
 	return Decision{At: at, Recorded: r, Full: f, Outcome: OutcomeRefused, Refusal: rf, Line: RefusalLine(*rf)}
 }
@@ -4616,13 +5174,13 @@ func (dc *decider) refuse(path string, at variables.Address, n int, r, f string,
 // noPayloadRefusal refuses a value no place binds beside an exchange keploy
 // holds no payload of (payloadless), naming it, with main's reason.
 func (dc *decider) noPayloadRefusal(path string, at variables.Address, n int, r, f string) Decision {
-	return dc.refuse(path, at, n, r, f, RefusalUnread, dc.noPayload.why, []string{dc.noPayload.mock},
+	return dc.refuse(path, at, n, r, f, RefusalUnread, "no-payload", dc.noPayload.why, []string{dc.noPayload.mock},
 		Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 }
 
 // cannotCheck refuses a field keploy cannot decide yet: its limit.
 func (dc *decider) cannotCheck(path string, at variables.Address, n int, r, f, why string) Decision {
-	return dc.refuse(path, at, n, r, f, RefusalCannotCheck, why, nil, dc.fieldNoise(path))
+	return dc.refuse(path, at, n, r, f, RefusalCannotCheck, "cannot-check", why, nil, dc.fieldNoise(path))
 }
 
 func (dc *decider) fieldNoise(path string) Edit {
@@ -4670,6 +5228,25 @@ func names(ps []evPlace) []string {
 		out = append(out, p.name)
 	}
 	return out
+}
+
+// heldLine is what a place p set aside held of the changed word w (R to
+// F), in a fresh word's line, from what decided its evidence: R's word,
+// held before the call (hr), with what round F gave there, which F's word
+// did not follow; else F's, which it held in both runs while the value
+// went to it from R's (an unchanged place, or one round F changed only
+// elsewhere: evidenceOf); both where it held both in both runs (a piece of
+// an id). The line names only a word the place held: it said R's at every
+// place, so a place that held F's in both runs read as one R's had moved
+// off.
+func heldLine(p evPlace, w readWord, hr, hf bool) string {
+	switch {
+	case hr && hf:
+		return p.name + " held " + strconv.Quote(w.Rec) + " and " + strconv.Quote(w.Live) + " in both runs"
+	case hr:
+		return p.name + " held " + strconv.Quote(w.Rec) + " and round F gave " + gaveAt(p, w.Live) + " there"
+	}
+	return p.name + " held " + strconv.Quote(w.Live) + " in both runs, while the value went to it from " + strconv.Quote(w.Rec)
 }
 
 // gaveAt is what round F gave at p, in a line's words, its value quoted

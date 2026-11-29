@@ -133,10 +133,37 @@ import (
 // and F both gave the application the word at its place before the call and
 // the two values do not both hold it; otherwise it is refused, saying why
 // (refused).
+//
+// A call read without the rule (ClassifyGiven, ClassifyArrived and
+// ClassifyIn: HTTP's learn step, every caller alike) reads under it
+// a short part of the value alone (short, reads): a word or part shorter
+// than minChancePart bytes that is neither value whole. A run of a few
+// digits or letters stands in many payloads by chance (the "10" of
+// "Windows NT 10.0" in a browser's User-Agent, the "1" of an HTTP version),
+// and a value the application computes fresh (a browser's network estimate
+// in a telemetry event) holds one: where F gave the application that payload
+// as recorded before the call and the value moved, the part is no source,
+// on every term of the rule (the order of the places, a word the other value
+// took elsewhere, a place of an older test). Every other match reads as nil
+// reads it: a value found whole, or by a part of minChancePart bytes or
+// more, stays where it was found, and the word rule refuses such a word.
 type follows struct {
 	dc *DriftCache
 	// rec is the recorded value, live the value F saw.
 	rec, live string
+	// short reads a short part of the value alone under the rule (reads),
+	// for a call read without it.
+	short bool
+	// idOnly, beside short, lets a short part go only where it is a
+	// chance piece of a minted id (chancePiece): the re-read of a value
+	// the word rule refused (leafIn), which reads no other part anew.
+	idOnly bool
+	// piece, where a chance piece of a minted id was let go
+	// (chancePiece), names the first: what a value learned as noise says
+	// of it, where nothing else was let go. longShown caches mintedID's
+	// answer once read (longRead).
+	piece               string
+	longShown, longRead bool
 	// first is the word rule's reason at the first match let go: what the
 	// reason of a refusal for the order names.
 	first   string
@@ -211,6 +238,196 @@ type follows struct {
 	tookRead [2]bool
 }
 
+// minChancePart is the length, in bytes, of the shortest part of a drifted
+// value that a call read without the rule a copy follows its source takes
+// as standing at an earlier place other than by chance (follows.reads): the
+// length the learn step reads as a value no payload holds by chance
+// (minLateRun).
+const minChancePart = minLateRun
+
+// reads reports whether f reads t, a word or part of the drifted value v
+// found at an earlier place, under the rule: f is not nil and, where it
+// reads short parts alone (short), t is shorter than minChancePart bytes and
+// neither value whole (as recorded or as F saw it, or either decoded).
+func (f *follows) reads(t string, v *valueDrift) bool {
+	if f == nil {
+		return false
+	}
+	return !f.short || len(t) < minChancePart && t != v.rec && t != v.live && t != v.decRec && t != v.decLive
+}
+
+// idPiece reports whether t, a short part of the drifted value v (reads,
+// where f reads short parts alone: short), is a piece of an id that changed
+// whole between the runs (valueDrift.idParts) and holds a word of
+// chanceBits or more, and v's ids were minted (mintedID); false for a t of
+// chanceBits or more: such a word is one of the long words, never a piece.
+// The founder's minted default is a rule of keploy mock's tests
+// (DriftCache.ClientTests); in keploy test's no part is such a piece, and
+// every term of the rule reads it as before.
+func (f *follows) idPiece(v *valueDrift, t string) bool {
+	if f == nil || !f.short || !f.dc.ClientTests() || !f.reads(t, v) || wordBits(t) >= chanceBits {
+		return false
+	}
+	var others map[string]bool
+	for side := range v.idParts {
+		if o, ok := v.idParts[side][t]; ok {
+			others = o
+			break
+		}
+	}
+	for o := range others {
+		if wordBits(o) >= chanceBits {
+			return f.mintedID(v)
+		}
+	}
+	return false
+}
+
+// holds says whether a place holds a word, in any reading, as either run
+// gave it there; where glued, inside a longer word of it too (a long word
+// of an id the place holds glued to another: mintedID, which fails closed
+// there, as movedFrom does).
+type holds func(w string, glued bool) bool
+
+// tokHolds is holds of a place whose words are toks (one set per reading).
+func tokHolds(toks ...[]map[string]bool) holds {
+	return func(w string, glued bool) bool {
+		for _, by := range toks {
+			for _, tok := range by {
+				if tok[w] {
+					return true
+				}
+				if glued {
+					for k := range tok {
+						if len(k) > len(w) && strings.Contains(k, w) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+}
+
+// seenHolds is holds of a leaf of an exchange F served, as the recording
+// and F gave it (ed), stamps too.
+func seenHolds(ed *valueDrift) holds { return tokHolds(ed.recTok, ed.liveTok) }
+
+// rawHolds is holds of x's payload, as the recording and F gave it
+// (searchedTokens, stamps too).
+func (f *follows) rawHolds(x Raw) holds {
+	var toks [][]map[string]bool
+	for _, y := range []Raw{x, f.liveOf(x, false)} {
+		if y.isRead() {
+			toks = append(toks, f.dc.searchedTokens(y, true))
+		}
+	}
+	return tokHolds(toks...)
+}
+
+// givenHolds is holds of g's answer, as the recording and F gave it
+// (inAnswer: its words, its stamps' words and its view's).
+func givenHolds(g givenWords) holds {
+	return func(w string, glued bool) bool {
+		for i := range max(len(g.words), len(g.gave)) {
+			if g.inAnswer(i, w) != "" {
+				return true
+			}
+			if !glued {
+				continue
+			}
+			for _, l := range [][][]string{g.words, g.stamped, g.gave} {
+				if i < len(l) && slices.ContainsFunc(l[i], func(k string) bool { return len(k) > len(w) && strings.Contains(k, w) }) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+// mintedID reports whether every id of the drifted value v that changed
+// whole (valueDrift.idParts), as recorded and as F saw it, was minted
+// anew in its run: no word of chanceBits or more of any of them stands in
+// any place the word rule reads, in what either run gave there (a leaf of
+// an exchange F served earlier in the call's own test or in an earlier
+// test; a payload recorded before the call; an answer F gave the
+// application elsewhere before the call; stamps too), not even inside a
+// longer word there (glued: a value may be cut from an id the place holds,
+// and keploy fails closed on it, as movedFrom does). Read once.
+func (f *follows) mintedID(v *valueDrift) bool {
+	if f.longRead {
+		return !f.longShown
+	}
+	f.longRead = true
+	var long []string
+	for _, side := range v.idParts {
+		for w, others := range side {
+			for o := range others {
+				if wordBits(o) >= chanceBits {
+					long = append(long, o)
+				}
+			}
+			if wordBits(w) >= chanceBits {
+				long = append(long, w)
+			}
+		}
+	}
+	shows := func(h holds) bool { return slices.ContainsFunc(long, func(w string) bool { return h(w, true) }) }
+	shown := func() bool {
+		for _, e := range f.served {
+			for _, s := range e.Seen {
+				if shows(seenHolds(f.dc.of(s.Leaf.Value, s.Live))) {
+					return true
+				}
+			}
+		}
+		for _, x := range f.raw {
+			if x.earlierThan(f.at) && shows(f.rawHolds(x)) {
+				return true
+			}
+		}
+		if f.places != nil {
+			for _, g := range f.places().words {
+				if shows(givenHolds(g)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	f.longShown = len(long) == 0 || shown()
+	return !f.longShown
+}
+
+// chancePiece reports whether t, a word of the drifted value v found at a
+// place (stands: the word and where it stands, as a reason names it), is a
+// chance piece of a minted id there (the founder's minted default,
+// 2026-11-11, read for a piece): a piece of an id (idPiece). An
+// application makes an id whole, and no long word of the value's ids
+// stands anywhere either run gave the application, not even glued inside a
+// longer word (mintedID), so each run minted its id: a place holding a
+// short piece of it holds it by chance, at any order of the places,
+// whatever the other value took elsewhere, in any test (on every term of
+// the rule, where short parts alone are read). That holds beside another
+// short piece of the id at the same place too: a 16-bit group of a fresh
+// v4 UUID stands in api-server's sets nine times in ten (chanceBits), and
+// a large answer of UUIDs often holds a second one by chance. A place that
+// holds the id itself holds its long words, which mintedID reads at every
+// place the rule hands here, so no place is read again: the word decider
+// reads a minted id's piece so too (decider.cutUnlessMinted). The first is
+// named (piece).
+func (f *follows) chancePiece(v *valueDrift, t, stands string) bool {
+	if !f.idPiece(v, t) {
+		return false
+	}
+	if f.piece == "" {
+		f.piece = stands + ", and the value is an id minted in each run (no word of 32 bits or more of it, recorded or as record's full round saw it, stands in any place either run gave the application before the call, not even inside a longer word): an application makes an id whole, so a short piece of it found elsewhere, alone or beside another short piece of it, is chance, and the value is no copy of it"
+	}
+	return true
+}
+
 // source notes mock as a candidate source of the value, found holding its
 // word w there (follows.sources, follows.words).
 func (f *follows) source(mock, w string) {
@@ -242,7 +459,7 @@ func (f *follows) source(mock, w string) {
 // the words of (liveAt, movedAway), and no text F gave there holds the
 // value F saw: the value did not move with what F gave in its place.
 func (f *follows) refute(x Raw, texts [2]string, keep bool, v *valueDrift, p Place) bool {
-	if f == nil {
+	if !f.reads(p.Held, v) {
 		return false
 	}
 	gave := ", which record's full round sent and gave the application as recorded, while the value changed"
@@ -421,7 +638,7 @@ const maxRefutedNamed = 8
 // answered at the call's own instant, is ordered all the same: a value
 // learned as noise is then refused, naming it (followed).
 func (f *follows) refuteSeen(e Earlier, s Seen, whole bool, v *valueDrift) bool {
-	if f == nil || !whole || s.Leaf.Type == Instant || s.Live == v.live {
+	if f == nil || f.short || !whole || s.Leaf.Type == Instant || s.Live == v.live {
 		return false
 	}
 	if f.aside == "" {
@@ -518,8 +735,9 @@ func (f *follows) excused(t string, recGave bool, fv fView, followed, untimed, w
 // one, by an order neither run shows: a map's iteration, a concurrent
 // consumer), and the word the other value holds shows nothing. Stamps are
 // read as the word rule reads them (stampsEchoed); a clock word is no word
-// (eachChanged). Where both values hold t, neither lacks it, and excused
-// refuses it already.
+// (eachChanged). Where short parts alone are read, a chance piece of a
+// minted id at a place (idPiece) is no word taken there. Where both values
+// hold t, neither lacks it, and excused refuses it already.
 func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 	side := 0
 	switch {
@@ -548,7 +766,7 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 				if stamped(s) && !keep || s.Leaf.Type == Instant {
 					continue
 				}
-				if ed := f.dc.of(s.Leaf.Value, s.Live); recorded && ed.recTok[i][w] || !recorded && ed.liveTok[i][w] {
+				if ed := f.dc.of(s.Leaf.Value, s.Live); (recorded && ed.recTok[i][w] || !recorded && ed.liveTok[i][w]) && !f.idPiece(v, w) {
 					return lacks + v.wordOf(w, recorded) + " stands in " + e.Mock + " at " + s.Leaf.Path
 				}
 			}
@@ -558,7 +776,7 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 				continue
 			}
 			for _, y := range []Raw{x, f.liveOf(x, recorded)} {
-				if y.isRead() && f.dc.searchedTokens(y, keep)[i][w] {
+				if y.isRead() && f.dc.searchedTokens(y, keep)[i][w] && !f.idPiece(v, w) {
 					if fd, _ := f.dc.fieldOf(y, f.dc.searched(y, keep), w); fd != "" {
 						return lacks + v.wordOf(w, recorded) + " stands in " + x.mock + " at " + fd
 					}
@@ -568,7 +786,7 @@ func (f *follows) tookElsewhere(v *valueDrift, t string) string {
 		}
 		if op != nil {
 			for _, g := range op.words {
-				if as := g.inAnswer(i, w); as != "" {
+				if as := g.inAnswer(i, w); as != "" && !f.idPiece(v, w) {
 					return lacks + v.wordOf(w, recorded) + " stands in " + g.mock + "'s answer " + as
 				}
 			}
@@ -746,7 +964,13 @@ func (dc *DriftCache) liveAt(x Raw, text string, keep bool, v *valueDrift, in fu
 // terms of a recording of another test too (olderTook), as a Raw is
 // (excusedRaw): the order alone never lets a word of it go.
 func (f *follows) excusedSeen(e Earlier, ed, v *valueDrift, i int, t string, at time.Time, why, path string) bool {
-	if f == nil {
+	if !f.reads(t, v) {
+		return false
+	}
+	if f.chancePiece(v, t, v.wordOf(t, v.recTok[i][t])+" stands in "+e.Mock+" at "+path) {
+		return true
+	}
+	if f.idOnly {
 		return false
 	}
 	before, untimed := e.Given, ""
@@ -787,7 +1011,13 @@ func (f *follows) excusedSeen(e Earlier, ed, v *valueDrift, i int, t string, at 
 // F gave the application only in an older test of the set is named where it
 // lets a word go (noteOlder): a value left noise past it is refused.
 func (f *follows) excusedRaw(x Raw, v *valueDrift, i int, t string, at time.Time, why, place string) bool {
-	if f == nil {
+	if !f.reads(t, v) {
+		return false
+	}
+	if f.chancePiece(v, t, v.wordOf(t, v.recTok[i][t])+" stands in "+place) {
+		return true
+	}
+	if f.idOnly {
 		return false
 	}
 	before, untimed := recordedGave(x.recordedAt(), x.answered, at, x.mock)
@@ -835,7 +1065,13 @@ func (f *follows) excusedRaw(x Raw, v *valueDrift, i int, t string, at time.Time
 // in an older test of the set is named where it lets a word go (noteOlder):
 // a value left noise past it is refused.
 func (f *follows) excusedLive(x Raw, v *valueDrift, i int, t string, at time.Time, why, place string) bool {
-	if f == nil {
+	if !f.reads(t, v) {
+		return false
+	}
+	if f.chancePiece(v, t, v.wordOf(t, false)+" stands in "+place) {
+		return true
+	}
+	if f.idOnly {
 		return false
 	}
 	before, untimed := recordedGave(x.recordedAt(), x.answered, at, x.mock)
@@ -1018,7 +1254,13 @@ func movedFrom(ed, v *valueDrift) string {
 // answered at or after the call, or whose times keploy cannot read, shows
 // nothing, and the word stays refused, naming why.
 func (f *follows) excusedGiven(g givenWords, v *valueDrift, i int, t string, at time.Time, why string) bool {
-	if f == nil {
+	if !f.reads(t, v) {
+		return false
+	}
+	if f.chancePiece(v, t, v.wordOf(t, v.recTok[i][t])+" stands in "+g.mock) {
+		return true
+	}
+	if f.idOnly {
 		return false
 	}
 	gat := g.at
@@ -1064,9 +1306,9 @@ func (f *follows) excusedGiven(g givenWords, v *valueDrift, i int, t string, at 
 func recordedGave(req, answered, at time.Time, mock string) (before bool, untimed string) {
 	switch {
 	case req.IsZero():
-		return false, "keploy cannot read when the recording gave the application " + mock + " (its mock holds no recorded time)"
+		return false, "keploy cannot read when the recording gave the application " + mock + ": its mock holds no recorded time"
 	case answered.IsZero() || answered.Before(req):
-		return false, "keploy cannot read when the recording answered " + mock + " (its mock holds no answer time it can read)"
+		return false, "keploy cannot read when the recording answered " + mock + ": its mock holds no answer time it can read"
 	}
 	return answered.Before(at), ""
 }
@@ -1436,7 +1678,7 @@ func answeredBefore(q, p recPlace) string {
 	case q.at.Equal(p.at):
 		return "the recording gave the application " + q.mock + " and " + p.mock + " at one instant, so keploy cannot tell the order it gave them in"
 	}
-	return "the recording's requests for " + q.mock + " and " + p.mock + " were in flight together (" + p.mock + "'s was recorded before " + q.mock + " was answered), so keploy cannot tell which answer it gave the application first"
+	return "the recording's requests for " + q.mock + " and " + p.mock + " were in flight together, " + p.mock + "'s recorded before " + q.mock + " was answered, so keploy cannot tell which answer it gave the application first"
 }
 
 // servedOrder is the places record's full round gave the application before

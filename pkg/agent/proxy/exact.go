@@ -414,6 +414,16 @@ type exactState struct {
 	// once on the index it builds (seriesMember.once). nil until a replay
 	// sent one.
 	poolOnce atomic.Pointer[map[string]bool]
+	// poolEvery is, of the same scope table, the interval of each once
+	// series whose recordings answer again after it (SetPoolEvery): what
+	// SetPoolSeries marks on the index it builds (seriesMember.every). nil
+	// until a replay sent one.
+	poolEvery atomic.Pointer[map[string]time.Duration]
+	// poolGates is, of the same scope table, by series, the recordings
+	// whose serving opens and closes it (SetPoolGates): what SetPoolSeries
+	// marks on the index it builds (seriesMember.openedBy, closedBy). nil
+	// until a replay sent one.
+	poolGates atomic.Pointer[map[string]models.SeriesGate]
 	// teardownLast is keploy mock replay's teardown bound (teardownAfter),
 	// cached for one staging generation of the trees (StagingGeneration: an
 	// exact serve does not move it), one scope table, one recording's times
@@ -735,6 +745,10 @@ type outsideAnswers struct {
 	// under swapMu, never the other way round.
 	mu  sync.Mutex
 	cur atomic.Pointer[outsideState]
+	// now is the clock an every series' rounds are read on (everyRound);
+	// nil is time.Now, the agent's own clock, whose readings Sub takes on
+	// the monotonic clock. A test sets it.
+	now func() time.Time
 	// onPrepared is a test seam, nil outside tests: it runs as a named read
 	// (MockManager.servedAsNamed) has prepared the outside answers and is
 	// about to read them. A test lands a staging between the two with it.
@@ -779,13 +793,23 @@ type outsideState struct {
 	// such a trailing write answers once per staging, so a second call of
 	// it, wherever it lands, is not answered from it, and neither inTests
 	// nor between gives it again. A trailing write in a series answers by
-	// its series instead (seriesIndex.againIn).
+	// its series instead (seriesIndex.againIn). A recording of an every
+	// series (seriesMember.every) holds the round it last answered in (an
+	// int64), and answers once in each round of its series (everyRound).
 	trailUsed sync.Map
+	// rounds holds, by every series (seriesMember.every), its round now: a
+	// *seriesRound.
+	rounds sync.Map
 	// seriesRepeats counts, by series (poolSeries), the calls in the
 	// windows its last-placed recording answered again once every recording
 	// of the series had answered there (seriesIndex.againIn): each a
 	// *atomic.Int64.
 	seriesRepeats sync.Map
+	// againShut holds the series (poolSeries) whose repeats a served write
+	// their last-placed answer caused ended in the staging
+	// (MockManager.noteAgainShut), with that write's name: againIn answers
+	// none of them again. It is the staging's, as inTests is.
+	againShut sync.Map
 	// unstaged holds the names of the recordings a door named that staged
 	// does not hold, once each is said (MockManager.servedAsNamed).
 	unstaged sync.Map
@@ -802,16 +826,15 @@ func (o *outsideAnswers) hidden(name string, epoch uint64) bool {
 	return spent
 }
 
-// trailUsed reports whether name, one of the worker scope's recordings a
-// trail move put there, answered a call in the staging epoch is
-// (outsideState.trailUsed).
-func (o *outsideAnswers) trailUsed(name string, epoch uint64) bool {
+// trailUsed reports whether name, a recording that answers once in the
+// staging (answersOnce), would not answer a call now in the staging epoch
+// is (outsideState.trailUsed, onceSpent).
+func (o *outsideAnswers) trailUsed(series *seriesIndex, name string, epoch uint64) bool {
 	st := o.cur.Load()
 	if st == nil || st.epoch != epoch {
 		return false
 	}
-	_, used := st.trailUsed.Load(name)
-	return used
+	return st.onceSpent(series, name, o.clock())
 }
 
 // isMessageDelivery reports whether the staged recording named name in epoch
@@ -900,10 +923,16 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 	// never shown and taken both.
 	m.lockRound()
 	if st := m.exact.outside.cur.Load(); st != nil {
+		series := m.exact.poolSeries.Load()
 		for _, n := range names {
 			st.spent.Delete(n)
 			st.inTests.Delete(n)
 			st.trailUsed.Delete(n)
+			// An every series of key's starts its rounds afresh too: the
+			// process that makes its calls started again.
+			if mem := series.member(n); mem.every > 0 {
+				st.rounds.Delete(mem.id)
+			}
 			if _, was := st.between.LoadAndDelete(n); was {
 				st.betweenN.Add(-1)
 			}
@@ -962,13 +991,21 @@ func (m *MockManager) consumeOutside(mk *models.Mock, inTest bool) exactVerdict 
 	// staging, as a trailing write with no series does
 	// (seriesIndex.answersOnce).
 	series := m.exact.poolSeries.Load()
+	if series.shut(mk.Name) {
+		return exactRefused
+	}
 	if answersOnce(&m.exact.poolTrails, series, mk.Name) || (!series.has(mk.Name) && (models.IsMessageDelivery(staged) || models.IsMessageDelivery(mk))) {
-		if _, taken := st.trailUsed.LoadOrStore(mk.Name, true); taken {
+		if !m.takeOnce(st, series, mk.Name) {
 			return exactRefused
 		}
 	}
 	if inTest {
 		if _, taken := st.inTests.LoadOrStore(mk.Name, true); taken {
+			if series.member(mk.Name).every > 0 {
+				// It answered in the windows in an earlier round of its
+				// every series: this round's answer is takeOnce's.
+				return exactServed
+			}
 			if series.againIn(st, mk.Name) {
 				st.countRepeat(series.of[mk.Name].id)
 				return exactServed
@@ -1010,8 +1047,11 @@ func (m *MockManager) consumeBetween(mk *models.Mock) (verdict exactVerdict, fir
 	// once series' recording, which answers once in the staging wherever
 	// its call lands (seriesIndex.answersOnce).
 	series := m.exact.poolSeries.Load()
+	if series.shut(mk.Name) {
+		return exactRefused, false
+	}
 	if answersOnce(&m.exact.poolTrails, series, mk.Name) || (!series.has(mk.Name) && (models.IsMessageDelivery(staged) || models.IsMessageDelivery(mk))) {
-		if _, taken := st.trailUsed.LoadOrStore(mk.Name, true); taken {
+		if !m.takeOnce(st, series, mk.Name) {
 			return exactRefused, false
 		}
 	}
@@ -1177,13 +1217,13 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 		// (integrations.RoundSnapshot.SetUnstaged): the call the staging
 		// note describes, outside every test, its miss naming none made
 		// elsewhere.
-		return v.inVariableScope(integrations.NewCallRound(at.Epoch, nil).HoldingEvery().ReadAt(at).InStaging(true).InView(false, v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads))
+		return v.inVariableScope(integrations.NewCallRound(at.Epoch, nil).HoldingEvery().ReadAt(at).InStaging(true).InView(false, v.bg != nil).WithSequence(m.sequenceViewOf(v, at.Epoch)).AfterReads(reads))
 	}
 	held := v.holds
 	if ended != nil {
 		held = func(name string) bool { return v.holds(name) || ended.holds(name) }
 	}
-	c := v.inVariableScope(integrations.NewCallRound(at.Epoch, held).ReadAt(at).InStaging(v.staging).InView(v.test != "", v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads))
+	c := v.inVariableScope(integrations.NewCallRound(at.Epoch, held).ReadAt(at).InStaging(v.staging).InView(v.test != "", v.bg != nil).WithSequence(m.sequenceViewOf(v, at.Epoch)).AfterReads(reads))
 	if ahead {
 		// The tracker began a test whose view the store has not
 		// installed (integrations.RoundSnapshot.TrackerAhead): nothing
@@ -1655,13 +1695,15 @@ func (m *MockManager) OpenExactTest(test string, owned []*models.Mock, given []m
 }
 
 // GiveExactTest binds b, a value the open test gave, as a given variable of
-// its scope (variables.Table.Give): test must be the test the view serves,
+// its scope (variables.Table.GiveTest): test must be the test the view
+// serves, the scope of variables in force must be test's (a view served
+// again with no variables begun keeps the scope before it, another test's),
 // and b's name not bound yet.
 func (m *MockManager) GiveExactTest(test string, b models.VariableBinding) error {
 	if v := m.exactView(); v == nil || v.test != test || test == "" {
 		return fmt.Errorf("%s is not the test keploy serves now", test)
 	}
-	if have, ok := m.vars.Give(b); !ok {
+	if have, ok := m.vars.GiveTest(test, b); !ok {
 		if have.Name == "" {
 			return fmt.Errorf("no scope of %s's variables has begun", test)
 		}
@@ -1674,12 +1716,13 @@ func (m *MockManager) GiveExactTest(test string, b models.VariableBinding) error
 }
 
 // NoteExactTest notes, in the open test's scope, why its variable name is
-// not bound (variables.Table.Note): test must be the test the view serves.
+// not bound (variables.Table.NoteTest): test must be the test the view
+// serves, and the scope of variables in force test's.
 func (m *MockManager) NoteExactTest(test, name, why string) error {
 	if v := m.exactView(); v == nil || v.test != test || test == "" {
 		return fmt.Errorf("%s is not the test keploy serves now", test)
 	}
-	if !m.vars.Note(name, why) {
+	if !m.vars.NoteTest(test, name, why) {
 		return fmt.Errorf("no scope of %s's variables has begun", test)
 	}
 	return nil
@@ -2139,6 +2182,18 @@ type seriesIndex struct {
 	of map[string]seriesMember
 	// members is, by series, its recordings in placement order.
 	members map[string][]string
+	// gates is, by series, the recordings whose serving opens and closes
+	// it (SetPoolGates), and openers every recording one names.
+	gates   map[string]models.SeriesGate
+	openers map[string]bool
+	// opened holds the openers the run served (noteServed). An index
+	// built again with the same gates keeps it: a scope table sent again
+	// is the same run.
+	opened *sync.Map
+	// againBy is, by recording, the series whose repeats its serving ends
+	// (models.SeriesGate.AgainClosedBy): a state-changing write their
+	// last-placed answer caused (MockManager.noteAgainShut).
+	againBy map[string][]string
 }
 
 type seriesMember struct {
@@ -2150,6 +2205,15 @@ type seriesMember struct {
 	// answer-once check refuses a second consume, and hides the recording
 	// from the reads, before againIn is asked.
 	once bool
+	// every is, on a member of a once series, the interval after which its
+	// series answers again (SetPoolEvery): each recording once in each of
+	// the series' rounds (everyRound). Zero, the series answers once in the
+	// run.
+	every time.Duration
+	// openedBy and closedBy are the recordings whose serving in the run
+	// opens and closes the member's series (SetPoolGates): until the
+	// first and from the second on, the member answers nothing (shut).
+	openedBy, closedBy string
 }
 
 // SetPoolSeries installs, of the replay's scope table, the series the
@@ -2169,6 +2233,31 @@ func (m *MockManager) SetPoolSeries(series map[string][]string) {
 	if p := m.exact.poolOnce.Load(); p != nil {
 		once = *p
 	}
+	var every map[string]time.Duration
+	if p := m.exact.poolEvery.Load(); p != nil {
+		every = *p
+	}
+	if p := m.exact.poolGates.Load(); p != nil {
+		idx.gates = *p
+	}
+	idx.openers = map[string]bool{}
+	for _, g := range idx.gates {
+		for _, n := range []string{g.OpenedBy, g.ClosedBy} {
+			if n != "" {
+				idx.openers[n] = true
+			}
+		}
+	}
+	idx.againBy = map[string][]string{}
+	for id, g := range idx.gates {
+		for _, n := range g.AgainClosedBy {
+			idx.againBy[n] = append(idx.againBy[n], id)
+		}
+	}
+	idx.opened = &sync.Map{}
+	if prev := m.exact.poolSeries.Load(); prev != nil && prev.opened != nil && maps.EqualFunc(prev.gates, idx.gates, samePartGate) {
+		idx.opened = prev.opened
+	}
 	ids := make([]string, 0, len(series))
 	for id := range series {
 		ids = append(ids, id)
@@ -2180,13 +2269,13 @@ func (m *MockManager) SetPoolSeries(series map[string][]string) {
 			if _, dup := idx.of[n]; n == "" || dup {
 				continue
 			}
-			idx.of[n] = seriesMember{id: id, once: once[id]}
+			idx.of[n] = seriesMember{id: id, once: once[id], every: everyOf(once, every, id), openedBy: idx.gates[id].OpenedBy, closedBy: idx.gates[id].ClosedBy}
 			names = append(names, n)
 		}
 		if len(names) == 0 {
 			continue
 		}
-		idx.of[names[len(names)-1]] = seriesMember{id: id, last: true, once: once[id]}
+		idx.of[names[len(names)-1]] = seriesMember{id: id, last: true, once: once[id], every: everyOf(once, every, id), openedBy: idx.gates[id].OpenedBy, closedBy: idx.gates[id].ClosedBy}
 		idx.members[id] = names
 	}
 	m.exact.poolSeries.Store(idx)
@@ -2207,6 +2296,241 @@ func (m *MockManager) SetPoolOnce(once []string) {
 		}
 	}
 	m.exact.poolOnce.Store(&set)
+}
+
+// SetPoolEvery installs, of the replay's scope table, the interval of each
+// once series whose recordings answer again after it
+// (models.ScopeTableReq.Every): the next SetPoolSeries marks their members
+// (seriesMember.every), so the agent sends these before the series, after
+// the once series. Such a series answers in rounds (everyRound): each
+// recording once in a round, and a call of one that already answered in
+// the round opens the next round only when it comes at least the interval
+// after the round opened; a sooner call misses, as a once series' second
+// call does. An id SetPoolOnce did not name, an empty one, and an interval
+// that is not positive mark nothing. None leaves the set none, never the
+// previous set's.
+func (m *MockManager) SetPoolEvery(every map[string]time.Duration) {
+	set := make(map[string]time.Duration, len(every))
+	for id, d := range every {
+		if id != "" && d > 0 {
+			set[id] = d
+		}
+	}
+	m.exact.poolEvery.Store(&set)
+}
+
+// SetPoolGates installs, of the replay's scope table, by series, the
+// recordings whose serving in the run opens and closes it
+// (models.ScopeTableReq.Gates): a part of a trailing series whose
+// recorded answer changed part-way, after the trailed test's write that
+// carried its value. The next SetPoolSeries marks their members
+// (seriesMember.openedBy, closedBy), so the agent sends these before the
+// series. A member of a series with an opener answers nothing until the
+// run served the opener, and one with a closer nothing from the moment
+// the run served the closer (seriesIndex.shut): before the write, the
+// part before it answers; after it, the part that write opened. An empty
+// id, and a gate that names no recording, mark nothing. None leaves the
+// set none, never the previous set's.
+func (m *MockManager) SetPoolGates(gates map[string]models.SeriesGate) {
+	set := make(map[string]models.SeriesGate, len(gates))
+	for id, g := range gates {
+		if id != "" && (g.OpenedBy != "" || g.ClosedBy != "" || len(g.AgainClosedBy) > 0) {
+			set[id] = g
+		}
+	}
+	m.exact.poolGates.Store(&set)
+}
+
+// shut reports whether name, a member of a series with a gate
+// (seriesMember.openedBy, closedBy), answers nothing now: the run has not
+// served its opener, or has served its closer. false for a name of no
+// series, a member of one with no gate, and a nil s.
+func (s *seriesIndex) shut(name string) bool {
+	if s == nil || s.opened == nil {
+		return false
+	}
+	mem := s.of[name]
+	if mem.openedBy != "" {
+		if _, ok := s.opened.Load(mem.openedBy); !ok {
+			return true
+		}
+	}
+	if mem.closedBy != "" {
+		if _, ok := s.opened.Load(mem.closedBy); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// samePartGate reports whether a and b open and close their series alike
+// (OpenedBy, ClosedBy): what seriesIndex.opened holds the served openers of.
+func samePartGate(a, b models.SeriesGate) bool {
+	return a.OpenedBy == b.OpenedBy && a.ClosedBy == b.ClosedBy
+}
+
+// noteAgainShut notes, in the staging in force, that the run served name,
+// a state-changing write the last-placed answer of each series s.againBy
+// names for it caused: from now on that recording answers no repeat of its
+// series there (seriesIndex.againIn, outsideState.againShut), so the
+// series' next call in a window misses, a call one of the set's background
+// recordings answered (counted against no test). Said once per series and
+// staging. It runs where noteServed does, holding the round lock, so the
+// outside answers are the staging's own.
+func (m *MockManager) noteAgainShut(s *seriesIndex, name string) {
+	if s == nil {
+		return
+	}
+	ids := s.againBy[name]
+	if len(ids) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil {
+		return
+	}
+	for _, id := range ids {
+		if _, was := st.againShut.LoadOrStore(id, name); !was && m.logger != nil {
+			m.logger.Info("a served write that a background series' last recorded answer caused ends that series' repeats in this run: the answer lists what the write changed, so the series' next calls miss as background calls, counted against no test",
+				zap.String("series", id), zap.String("write", name))
+		}
+	}
+}
+
+// noteServed notes that the run served name, when a gate of s names it
+// (seriesIndex.openers): the parts it opens answer from now on, and the
+// part it closes no longer does (shut).
+func (s *seriesIndex) noteServed(name string) {
+	if s == nil || s.opened == nil || !s.openers[name] {
+		return
+	}
+	s.opened.Store(name, true)
+}
+
+// everyOf is the interval SetPoolEvery gave series id, for a once series
+// alone: a series not once answers by its series, never in rounds.
+func everyOf(once map[string]bool, every map[string]time.Duration, id string) time.Duration {
+	if !once[id] {
+		return 0
+	}
+	return every[id]
+}
+
+// everyLead is how much sooner than its series' interval a call may come
+// and still open the series' next round (everyRound). An application reads
+// its clock before it makes the call its interval allows, and the agent
+// reads its own once the call arrives: the gap the agent reads between two
+// rounds' calls is shorter than the application's own by the time the
+// first round's call took from that clock read to the agent, which the
+// agent cannot see. A call the application makes per request, the change
+// a once series exists to show, comes far sooner and still misses.
+const everyLead = time.Second
+
+// seriesRound is an every series' round now, in one staging
+// (outsideState.rounds).
+type seriesRound struct {
+	mu sync.Mutex
+	// n is the round, 1 the first; 0 before any recording of the series
+	// answered.
+	n int64
+	// at is when the round opened: its first answer.
+	at time.Time
+}
+
+// clock is the clock an every series' rounds are read on
+// (outsideAnswers.now).
+func (o *outsideAnswers) clock() time.Time {
+	if o.now != nil {
+		return o.now()
+	}
+	return time.Now()
+}
+
+// round is series id's round in st, a new one (n 0) when none answered.
+func (st *outsideState) round(id string) *seriesRound {
+	r, _ := st.rounds.LoadOrStore(id, &seriesRound{})
+	return r.(*seriesRound)
+}
+
+// everyRound settles, under r's lock, whether name, a recording of an
+// every series whose round is r, answers a call now, and marks it answered
+// in its round when take is set. A recording answers once in each round:
+// the series' first answer opens round 1, a recording not yet answered in
+// the round answers in it, and a call of one that already answered in the
+// round opens the next round when it comes at least every (less everyLead)
+// after the round opened, and misses otherwise. used is the round name last
+// answered in (outsideState.trailUsed), ok whether it answered at all.
+func everyRound(r *seriesRound, used int64, ok bool, every time.Duration, now time.Time) (answers bool, round int64, at time.Time) {
+	switch {
+	case r.n == 0:
+		return true, 1, now
+	case !ok || used < r.n:
+		return true, r.n, r.at
+	case now.Sub(r.at) >= every-everyLead:
+		return true, r.n + 1, now
+	}
+	return false, r.n, r.at
+}
+
+// takeOnce is the answer-once check of a consume of name, a recording that
+// answers once in the staging (answersOnce): true when it answers, marking
+// it answered (outsideState.trailUsed). A recording of an every series
+// answers once in each of its series' rounds (everyRound); any other once
+// in the staging.
+func (m *MockManager) takeOnce(st *outsideState, series *seriesIndex, name string) bool {
+	mem := series.member(name)
+	if mem.every <= 0 {
+		_, taken := st.trailUsed.LoadOrStore(name, true)
+		return !taken
+	}
+	r := st.round(mem.id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	used, ok := st.usedRound(name)
+	answers, n, at := everyRound(r, used, ok, mem.every, m.exact.outside.clock())
+	if answers {
+		r.n, r.at = n, at
+		st.trailUsed.Store(name, n)
+	}
+	return answers
+}
+
+// onceSpent reports whether name, a recording that answers once in the
+// staging (answersOnce), would not answer a call now in st: it answered,
+// and for a recording of an every series, in its series' round, which a
+// call now does not renew (everyRound).
+func (st *outsideState) onceSpent(series *seriesIndex, name string, now time.Time) bool {
+	mem := series.member(name)
+	if mem.every <= 0 {
+		_, used := st.trailUsed.Load(name)
+		return used
+	}
+	r := st.round(mem.id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	used, ok := st.usedRound(name)
+	answers, _, _ := everyRound(r, used, ok, mem.every, now)
+	return !answers
+}
+
+// usedRound is the round name, a recording of an every series, last
+// answered in (outsideState.trailUsed), and whether it answered at all.
+func (st *outsideState) usedRound(name string) (int64, bool) {
+	v, ok := st.trailUsed.Load(name)
+	if !ok {
+		return 0, false
+	}
+	n, _ := v.(int64)
+	return n, true
+}
+
+// member is name's series membership in s; the zero member for a name of
+// no series, or a nil s.
+func (s *seriesIndex) member(name string) seriesMember {
+	if s == nil {
+		return seriesMember{}
+	}
+	return s.of[name]
 }
 
 // answersOnce reports whether name answers one call in the staging,
@@ -2266,13 +2590,18 @@ func (s *seriesIndex) has(name string) bool {
 // Its answer is the series' one answer (a series of two answers is never
 // placed), so a repeat the application makes because the replay is slower
 // than the record never misses, and how many it makes does not move what
-// a window is answered.
+// a window is answered. Once the staging served a state-changing write that
+// answer caused (outsideState.againShut), it answers none: it lists what
+// the write changed.
 func (s *seriesIndex) againIn(st *outsideState, name string) bool {
 	if s == nil || st == nil {
 		return false
 	}
 	mem := s.of[name] // a name of no series is the zero member, never the last
 	if !mem.last {
+		return false
+	}
+	if _, ended := st.againShut.Load(mem.id); ended {
 		return false
 	}
 	for _, n := range s.members[mem.id] {
@@ -3284,12 +3613,18 @@ func (v *exactView) spentOutsideIn(name string, windowed bool) bool {
 	if v.series != nil {
 		series = v.series.Load()
 	}
+	// A part of a series the run has not opened, or has closed, answers
+	// nothing anywhere (seriesIndex.shut).
+	if series.shut(name) {
+		return true
+	}
 	if answersOnce(v.trails, series, name) || (!series.has(name) && v.outside.isMessageDelivery(name, e)) {
 		// A trailing write with no series, a once series' recording, or a
 		// broker message delivery outside a declared series that answered once
-		// is spent for the staging, in every window and between tests
-		// (outsideState.trailUsed).
-		return v.outside.trailUsed(name, e)
+		// is spent for the staging, in every window and between tests, and an
+		// every series' recording until its series' next round
+		// (outsideState.trailUsed, everyRound).
+		return v.outside.trailUsed(series, name, e)
 	}
 	if windowed && v.isWorker(name) {
 		// A series' last-placed recording shows again once its series
@@ -4064,6 +4399,14 @@ func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard
 				observe()
 				observe = nil
 			}
+			// A served recording a series' gate names opens or closes
+			// that part from now on (seriesIndex.noteServed), in this
+			// step: the next read sees it.
+			if wait == nil && verdict != exactRefused && mk != nil {
+				series := m.exact.poolSeries.Load()
+				series.noteServed(mk.Name)
+				m.noteAgainShut(series, mk.Name)
+			}
 			return verdict, wait, after
 		}()
 		if f := m.exact.round.onSettled.Load(); f != nil && verdict == exactServed {
@@ -4500,11 +4843,15 @@ func (m *MockManager) closeTestCursors(gen uint64) {
 // move that view's sequence whichever view is in force when the commit lands.
 // False with exact serving off.
 func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
-	v := m.exactView()
+	// The view and its staging, read together as MarkCallRound reads them.
+	r := &m.exact.round
+	r.mu.Lock()
+	v, epoch := m.exact.view.Load(), m.stagingEpoch.Load()
+	r.mu.Unlock()
 	if v == nil {
 		return integrations.SequenceView{}, false
 	}
-	return m.sequenceViewOf(v), true
+	return m.sequenceViewOf(v, epoch), true
 }
 
 // sequenceViewOf is the sequence view of v (SequenceView), the view in force
@@ -4521,11 +4868,14 @@ func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
 // offers (another test's; another pool slice's, but in a test under the
 // background rules, which offers it the whole pool) never fixes what the
 // declaration serves.
-func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
+//
+// epoch is the staging v was read in, which the windows' cursor belongs to
+// (windowsCursor): a peek and its commit move the sequence of one staging.
+func (m *MockManager) sequenceViewOf(v *exactView, epoch uint64) integrations.SequenceView {
 	sv := integrations.SequenceView{Cursor: viewCursor{m: m, v: v}, Test: v.test, Start: v.winStart, End: v.winEnd}
 	if v.test != "" && len(v.worker) > 0 {
 		sv.Worker = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.isWorker(mk.Name) }
-		sv.Between = windowsCursor{m: m}
+		sv.Between = windowsCursor{m: m, epoch: epoch}
 	}
 	if v.declared != nil && len(v.declared.names) > 0 {
 		sv.Declared = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.declaredInPool(mk) }

@@ -174,10 +174,13 @@ type SetPusher interface {
 // test's list keploy's judging marked served, not required
 // (models.ScopeTableReq.NotRequired), and the names of the set's background
 // recordings, its worker: and startup: mocks (models.ScopeTableReq.Background),
-// and whether the learn step checks a changed time by its form alone
+// the interval of each once series that answers again after it
+// (models.ScopeTableReq.Every), each series' gate
+// (models.ScopeTableReq.Gates), and whether the learn step checks a
+// changed time by its form alone
 // (models.ScopeTableReq.TimeForm, config.MockCmd.TimeForm).
 type ProvenTablePusher interface {
-	PushProvenTable(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, timeForm bool) error
+	PushProvenTable(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, every map[string]string, gates map[string]models.SeriesGate, timeForm bool) error
 }
 
 // ProvenTableWithStartupRulesPusher is an optional extension of
@@ -185,7 +188,23 @@ type ProvenTablePusher interface {
 // the set carries a declared startup-capable background rule.
 type ProvenTableWithStartupRulesPusher interface {
 	ProvenTablePusher
-	PushProvenTableWithStartupRules(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, timeForm, startupRules bool) error
+	PushProvenTableWithStartupRules(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, every map[string]string, gates map[string]models.SeriesGate, timeForm, startupRules bool) error
+}
+
+// ProvenTableWithBackgroundMongoPusher is an optional extension of
+// ProvenTableWithStartupRulesPusher that also forwards
+// models.ScopeTableReq.BackgroundMongo.
+type ProvenTableWithBackgroundMongoPusher interface {
+	ProvenTableWithStartupRulesPusher
+	PushProvenTableWithBackgroundMongo(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, every map[string]string, gates map[string]models.SeriesGate, timeForm, startupRules bool, backgroundMongo []models.BackgroundMongoRule) error
+}
+
+// ProvenTableWithBackgroundRulesPusher is an optional extension of
+// ProvenTableWithBackgroundMongoPusher that forwards both
+// models.ScopeTableReq.BackgroundMongo and models.ScopeTableReq.BackgroundHTTP.
+type ProvenTableWithBackgroundRulesPusher interface {
+	ProvenTableWithBackgroundMongoPusher
+	PushProvenTableWithBackgroundRules(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, every map[string]string, gates map[string]models.SeriesGate, timeForm, startupRules bool, backgroundMongo []models.BackgroundMongoRule, backgroundHTTP []models.BackgroundHTTPRule) error
 }
 
 type MappingReader interface {

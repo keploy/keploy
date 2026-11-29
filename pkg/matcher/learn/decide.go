@@ -87,16 +87,25 @@ type Edit struct {
 // place, which state, which rule), at most three "mock-N <path>" places, and
 // the edits that would accept it, likeliest first.
 type Refusal struct {
-	Kind     RefusalKind `json:"kind"`
-	Test     string      `json:"test,omitempty"`
-	Mock     string      `json:"mock,omitempty"`
-	Field    string      `json:"field,omitempty"`
-	Word     int         `json:"word,omitempty"`
-	Recorded string      `json:"recorded,omitempty"`
-	Full     string      `json:"full,omitempty"`
-	Why      string      `json:"why,omitempty"`
-	Places   []string    `json:"places,omitempty"`
-	Edits    []Edit      `json:"edits,omitempty"`
+	Kind RefusalKind `json:"kind"`
+	// Check is the stable name of the check that refused the word: the
+	// branch of the learn step that decided it ("own-moved",
+	// "outside-test", "order-unknown", ...), a word refused for its
+	// first place taking that place's branch. It names code, never a
+	// value, and keeps its name across releases, so refusals can be
+	// counted by it (RefusalNote). An adapter that refuses a word on its
+	// own side names its own branch (NoteRefusal); "" only on a refusal
+	// made outside this package that names none.
+	Check    string   `json:"check,omitempty"`
+	Test     string   `json:"test,omitempty"`
+	Mock     string   `json:"mock,omitempty"`
+	Field    string   `json:"field,omitempty"`
+	Word     int      `json:"word,omitempty"`
+	Recorded string   `json:"recorded,omitempty"`
+	Full     string   `json:"full,omitempty"`
+	Why      string   `json:"why,omitempty"`
+	Places   []string `json:"places,omitempty"`
+	Edits    []Edit   `json:"edits,omitempty"`
 	// Rule is the id of the keploy.yml rule that declares the field's
 	// source (Input.Source), "" where none does.
 	Rule string `json:"rule,omitempty"`
@@ -119,7 +128,14 @@ const (
 // and check a time in a claim of a JWT by its form (ClaimByForm:
 // learn.HoldsClaimByForm at a models.ClockOffset.Claim place). An adapter
 // that does not set ClaimByForm gets such a time refused, as before.
-type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm bool }
+// ClockAmongBinds: before it checks a read of the clock at one word of a
+// text (models.ClockOffset.Word), the replay puts the recorded value back
+// at every other word of that text a variable binds or uses, so the text
+// around the read compares as recorded; under the time default
+// (Input.TimeForm), a read in a text whose other changed words are all
+// such words is then checked by its form there (amongBinds). An adapter
+// that does not set it gets such a read refused, as before.
+type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm, ClockAmongBinds bool }
 
 // Scope is where mappings.yaml names a mock, as models.Mapping.MockPlaces
 // writes it: "test <name>" for a test's own list, "startup:", "worker:", or
@@ -217,6 +233,12 @@ type Input struct {
 	// echo): keploy.yml's strict times setting, and every caller that sets
 	// nothing.
 	TimeForm bool
+	// Reader is the call's index of the texts its decisions read, where
+	// the caller decides one call several times over one read of its
+	// earlier places (NewReader; the caller releases it): each Decide
+	// reads each text into its views once for the call, not once a Decide.
+	// nil: each Decide builds its own index and lets it go.
+	Reader *Reader
 }
 
 // Trail is the test a call trails: keploy record marked the call's
@@ -233,12 +255,6 @@ type Input struct {
 type Trail struct {
 	Test  string
 	Mocks []string
-}
-
-// trails reports whether mock is a recording of the test the call trails
-// (Input.Trails).
-func (in Input) trails(mock string) bool {
-	return in.Trails.Test != "" && slices.Contains(in.Trails.Mocks, mock)
 }
 
 // AddressOf is the address of l, a leaf of the call's request (answer
@@ -288,6 +304,9 @@ type Decision struct {
 	Clock          *models.ClockOffset
 	Refusal        *Refusal
 	Line           string
+	// Compact is Line's compact form for mocks.yaml ("[kind] k=v ..."), whose
+	// fixed explanation and undo template live once in mocks.yaml's header.
+	Compact string
 	// AnsweredAfter are the recordings whose answer holds Recorded that
 	// the decision set aside because they were answered after the call in
 	// the recording (either asked at or before the call and answered after
@@ -304,9 +323,21 @@ type Decision struct {
 	// moment in another form, and a variable holds one text); nil
 	// otherwise, and where the time default is off (Input.TimeForm).
 	ByForm *models.ClockOffset
+	// EitherOrder, of a Value, says From is the request of another call of
+	// the test that sent the value too, which the recording sent before
+	// this call and round F not before it (sentInTurn): two sends of one
+	// value the application held, made in another order in each run. An
+	// adapter binds the variable at both calls, so a replay binds it at
+	// whichever comes first and checks the other holds it; one that cannot
+	// refuses the word, as a use there would miss whenever the calls
+	// change places again.
+	EitherOrder bool
 }
 
-// Decide is every changed word of in, decided (see above).
+// Decide is every changed word of in, decided (see above). It notes
+// nothing to the refusal sink: an adapter may decide one call more than
+// once and keep one outcome (tied candidates tried in turn), so it notes
+// the decision it keeps, once, with NoteDecided.
 func Decide(in Input) []Decision { return decideBy(in) }
 
 // The seams other parts of learning set from their own files: decideBy is
@@ -378,7 +409,7 @@ func cannotCheck(in Input, field string, at variables.Address, word int, r, f st
 	edit := Edit{Kind: EditNoiseAtField, Mock: in.Mock, Field: field, Word: -1}
 	return Decision{
 		At: at, Recorded: r, Full: f, Outcome: OutcomeRefused,
-		Refusal: &Refusal{Kind: RefusalCannotCheck, Test: in.Test, Mock: in.Mock, Field: field, Word: word, Recorded: r, Full: f, Why: why, Edits: []Edit{edit}},
+		Refusal: &Refusal{Kind: RefusalCannotCheck, Check: "cannot-check-all", Test: in.Test, Mock: in.Mock, Field: field, Word: word, Recorded: r, Full: f, Why: why, Edits: []Edit{edit}},
 		Line:    where + ": recorded " + strconv.Quote(r) + ", round F " + strconv.Quote(f) + ": " + why + ". Noise at the field until keploy can; this is keploy's limit",
 	}
 }

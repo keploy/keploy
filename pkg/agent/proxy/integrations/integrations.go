@@ -1369,6 +1369,72 @@ func BackgroundRecordingsAt(db MockMemDb, call CallRound, kind models.Kind) []mo
 	return BackgroundRecordingsOf(db, kind)
 }
 
+// BackgroundMongoRuleReader is an optional MockMemDb capability: the staged
+// set's declared kind: background Mongo rules (models.ScopeTableReq.BackgroundMongo),
+// read-only for miss classification when a rare periodic sweeper never fired
+// during record.
+type BackgroundMongoRuleReader interface {
+	BackgroundMongoRules() []models.BackgroundMongoRule
+}
+
+// RoundBackgroundMongoRuleReader is an optional MockMemDb capability: the
+// declared kind: background Mongo rules of the set call was marked in.
+type RoundBackgroundMongoRuleReader interface {
+	BackgroundMongoRulesIn(call CallRound) []models.BackgroundMongoRule
+}
+
+// BackgroundMongoRulesOf returns db's current set's declared background Mongo
+// rules, or nil when db does not expose them.
+func BackgroundMongoRulesOf(db MockMemDb) []models.BackgroundMongoRule {
+	if r, ok := db.(BackgroundMongoRuleReader); ok {
+		return r.BackgroundMongoRules()
+	}
+	return nil
+}
+
+// BackgroundMongoRulesAt returns db's declared background Mongo rules of the
+// set call was marked in (RoundBackgroundMongoRuleReader); of a store that
+// keeps no earlier set's, those of the set staged now.
+func BackgroundMongoRulesAt(db MockMemDb, call CallRound) []models.BackgroundMongoRule {
+	if r, ok := db.(RoundBackgroundMongoRuleReader); ok {
+		return r.BackgroundMongoRulesIn(call)
+	}
+	return BackgroundMongoRulesOf(db)
+}
+
+// BackgroundHTTPRuleReader is an optional MockMemDb capability: the staged
+// set's declared kind: background HTTP rules (models.ScopeTableReq.BackgroundHTTP),
+// read-only for miss classification when a rare periodic HTTP background call
+// never fired during record.
+type BackgroundHTTPRuleReader interface {
+	BackgroundHTTPRules() []models.BackgroundHTTPRule
+}
+
+// RoundBackgroundHTTPRuleReader is an optional MockMemDb capability: the
+// declared kind: background HTTP rules of the set call was marked in.
+type RoundBackgroundHTTPRuleReader interface {
+	BackgroundHTTPRulesIn(call CallRound) []models.BackgroundHTTPRule
+}
+
+// BackgroundHTTPRulesOf returns db's current set's declared background HTTP
+// rules, or nil when db does not expose them.
+func BackgroundHTTPRulesOf(db MockMemDb) []models.BackgroundHTTPRule {
+	if r, ok := db.(BackgroundHTTPRuleReader); ok {
+		return r.BackgroundHTTPRules()
+	}
+	return nil
+}
+
+// BackgroundHTTPRulesAt returns db's declared background HTTP rules of the
+// set call was marked in (RoundBackgroundHTTPRuleReader); of a store that
+// keeps no earlier set's, those of the set staged now.
+func BackgroundHTTPRulesAt(db MockMemDb, call CallRound) []models.BackgroundHTTPRule {
+	if r, ok := db.(RoundBackgroundHTTPRuleReader); ok {
+		return r.BackgroundHTTPRulesIn(call)
+	}
+	return BackgroundHTTPRulesOf(db)
+}
+
 // BoundValues is what a set's test variables had bound, as a background
 // miss reads them (Mongo's markBackground): the bindings the variable scope
 // the call was marked in made itself (variables.Table.OwnIn, of the mark's
@@ -1387,6 +1453,26 @@ type BoundValues interface {
 	EndedOf(test string) []variables.Binding
 	LookupOf(test, name string) (b variables.Binding, ended, ok bool)
 	TrailOf(mock string) learn.Trail
+}
+
+// RunBindings is an optional capability of BoundValues: the run's bindings
+// (variables.Table.RunOf: of a run's variable, models.RunVariable) that a
+// scope of test made itself, which Own, EndedOf and LookupOf never give: a
+// run's variable a test's call bound is the run's from then on, not that
+// test's scope's. A clean-up the application runs for a test once it
+// answered it can carry such a value.
+type RunBindings interface {
+	RunOf(test string) []variables.Binding
+}
+
+// RunOf is bv's RunBindings answer for test: none from a nil bv, or one
+// that cannot tell.
+func RunOf(bv BoundValues, test string) []variables.Binding {
+	r, ok := bv.(RunBindings)
+	if !ok {
+		return nil
+	}
+	return r.RunOf(test)
 }
 
 // RoundBoundReader is an optional MockMemDb capability: the bound values
@@ -1448,10 +1534,13 @@ func (b boundNow) Own() []variables.Binding {
 }
 
 func (b boundNow) EndedOf(test string) []variables.Binding { return b.table.EndedOf(test) }
+func (b boundNow) RunOf(test string) []variables.Binding   { return b.table.RunOf(test) }
 func (b boundNow) TrailOf(mock string) learn.Trail         { return TrailOf(b.db, mock) }
 func (b boundNow) LookupOf(test, name string) (variables.Binding, bool, bool) {
 	return b.table.LookupOf(test, name)
 }
+
+var _ RunBindings = boundNow{}
 
 // LearnEnder is an optional MockMemDb capability: whether the test set's
 // learn step has ended (models.MockFilterParams.LearnEnded). keploy replay's

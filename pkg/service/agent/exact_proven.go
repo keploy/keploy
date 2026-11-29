@@ -406,6 +406,8 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 	}
 	a.provenMu.Lock()
 	first, pool, background := a.proven.firstRecorded, a.proven.pool, a.proven.background
+	bgMongo := models.CloneBackgroundMongoRules(a.proven.backgroundMongo)
+	bgHTTP := models.CloneBackgroundHTTPRules(a.proven.backgroundHTTP)
 	startup := plainStartupNames(background, a.proven.worker)
 	a.provenMu.Unlock()
 	names := poolNames(pool)
@@ -420,6 +422,8 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 		ExactStaging:           true,
 		FirstRecordedTestStart: first,
 		BackgroundMocks:        background,
+		BackgroundMongoRules:   bgMongo,
+		BackgroundHTTPRules:    bgHTTP,
 		StartupMocks:           startup,
 	}
 	if err := a.stageMocks(ctx, params, names, nil); err != nil {
@@ -435,6 +439,8 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 	a.provenMu.Lock()
 	a.proven.stagedPool = staged
 	a.proven.stagedBackground = background
+	a.proven.stagedBackgroundMongo = bgMongo
+	a.proven.stagedBackgroundHTTP = bgHTTP
 	a.proven.stagedStartup = startup
 	a.provenMu.Unlock()
 	// The learn step reads the set's recordings now, in the background, not
