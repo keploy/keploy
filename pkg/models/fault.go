@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -67,6 +68,10 @@ type Fault struct {
 	// Observed is what the recorder saw, for a reader ("read: connection
 	// reset by peer"). Replay does not read it.
 	Observed string `json:"observed,omitempty" yaml:"observed,omitempty" bson:"observed,omitempty"`
+	// Messages, on a gRPC call, is how many of its response messages went
+	// out before the fault, after its headers (AfterHead): a gRPC answer is
+	// counted in messages, not bytes (BodyBytes is HTTP's).
+	Messages int `json:"messages,omitempty" yaml:"messages,omitempty" bson:"messages,omitempty"`
 }
 
 // FaultKind is how a call ended without its whole answer.
@@ -182,9 +187,9 @@ func (f *Fault) Validate() error {
 	return nil
 }
 
-// String says what the application gets, for output and summaries:
-// "upstream reset after 0 bytes", "upstream sent the head and 10 body bytes,
-// then closed".
+// String says what the application gets from an HTTP call's fault, for
+// output and summaries: "upstream reset after 0 bytes", "upstream sent the
+// head and 10 body bytes, then closed". A gRPC call's is GRPCString.
 func (f *Fault) String() string {
 	if f == nil {
 		return ""
@@ -223,25 +228,59 @@ func (f *Fault) String() string {
 // open-source keploy skips without a word.
 const HTTPFault Kind = "HttpFault"
 
-// DiskKind is the kind m is written under: HTTPFault for an HTTP mock with a
-// fault, m.Kind otherwise.
+// GRPCFault is HTTPFault for a gRPC mock: the kind a gRPC mock whose answer
+// ends in a fault is written under, on disk only. Read back, it is a gRPC
+// mock (GRPC_EXPORT) with its Spec.Fault. A keploy older than gRPC faults
+// would read `kind: gRPC` and serve the answer whole; it skips this kind,
+// which it does not know. This keploy skips it too unless its gRPC mock
+// server enacts faults (FaultEnacted).
+const GRPCFault Kind = "GrpcFault"
+
+// faultDiskKinds maps a kind whose faults keploy enacts to the kind a mock
+// of it with a fault is written under.
+var faultDiskKinds = map[Kind]Kind{HTTP: HTTPFault, GRPC_EXPORT: GRPCFault}
+
+// FaultBaseKind is the kind a fault kind's document is read as (HTTP for
+// HTTPFault, GRPC_EXPORT for GRPCFault); ok is false for another kind.
+func FaultBaseKind(docKind Kind) (Kind, bool) {
+	for base, disk := range faultDiskKinds {
+		if disk == docKind {
+			return base, true
+		}
+	}
+	return "", false
+}
+
+// EnactsFaults reports whether kind is one keploy enacts faults on, written
+// either way: its own kind, or its fault kind.
+func EnactsFaults(kind Kind) bool {
+	if _, ok := faultDiskKinds[kind]; ok {
+		return true
+	}
+	_, ok := FaultBaseKind(kind)
+	return ok
+}
+
+// DiskKind is the kind m is written under: its fault kind (HTTPFault,
+// GRPCFault) for a mock of a kind keploy enacts faults on that has a fault,
+// m.Kind otherwise.
 func (m *Mock) DiskKind() Kind {
-	if m.Kind == HTTP && m.Spec.Fault != nil {
-		return HTTPFault
+	if disk, ok := faultDiskKinds[m.Kind]; ok && m.Spec.Fault != nil {
+		return disk
 	}
 	return m.Kind
 }
 
 // FaultKindMismatch is why a document's kind and its fault do not go
-// together, "" when they do: a fault on a mock written as HTTP (an older
-// keploy would serve its head as a whole answer), or an HTTPFault document
-// with no fault.
+// together, "" when they do: a fault on a mock written under its own kind
+// (Http, gRPC: an older keploy would serve its answer whole), or a fault
+// kind's document (HttpFault, GrpcFault) with no fault.
 func FaultKindMismatch(docKind Kind, f *Fault) string {
-	switch {
-	case docKind == HTTP && f != nil:
-		return "an HTTP mock with a fault is written as kind " + string(HTTPFault) + ", not " + string(HTTP) + ", so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"
-	case docKind == HTTPFault && f == nil:
-		return "a mock of kind " + string(HTTPFault) + " has no fault: give it its fault, or make it kind " + string(HTTP) + " if its answer was whole"
+	if disk, ok := faultDiskKinds[docKind]; ok && f != nil {
+		return "a " + string(docKind) + " mock with a fault is written as kind " + string(disk) + ", not " + string(docKind) + ", so that a keploy that knows no such faults skips it instead of serving its answer whole; change its kind, or re-record it"
+	}
+	if base, ok := FaultBaseKind(docKind); ok && f == nil {
+		return "a mock of kind " + string(docKind) + " has no fault: give it its fault, or make it kind " + string(base) + " if its answer was whole"
 	}
 	return ""
 }
@@ -254,11 +293,51 @@ func (m *Mock) ValidateFault() error {
 	if m == nil || m.Spec.Fault == nil {
 		return nil
 	}
-	if m.Kind != HTTP {
-		return fmt.Errorf("%w: mock %q is a %s call with a fault (%s); this keploy enacts faults on HTTP calls only", ErrFaultUnsupported, m.Name, m.Kind, m.Spec.Fault)
+	switch m.Kind {
+	case HTTP:
+		if m.Spec.Fault.Messages != 0 {
+			return fmt.Errorf("mock %q: fault messages on an HTTP call: an HTTP answer is counted in bytes; write body_bytes", m.Name)
+		}
+	case GRPC_EXPORT:
+		if !FaultEnacted(GRPC_EXPORT) {
+			return fmt.Errorf("%w: mock %q is a gRPC call with a fault (%s), and this build's gRPC mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault.GRPCString())
+		}
+		if err := m.validateGRPCFault(); err != nil {
+			return fmt.Errorf("mock %q: %w", m.Name, err)
+		}
+	default:
+		return fmt.Errorf("%w: mock %q is a %s call with a fault (%s); this keploy enacts faults on HTTP and gRPC calls only", ErrFaultUnsupported, m.Name, m.Kind, m.Spec.Fault)
 	}
 	if err := m.Spec.Fault.Validate(); err != nil {
 		return fmt.Errorf("mock %q: %w", m.Name, err)
+	}
+	return nil
+}
+
+// validateGRPCFault checks a gRPC call's fault is one a gRPC answer can end
+// in: a reset (the connection, before the answer or after its headers and
+// Messages of its messages), a timeout (no answer, or no more of one,
+// until the application gives up) or a delay. eof, truncate and
+// stopped_reading are about an HTTP body's framing, which a gRPC answer
+// does not have.
+func (m *Mock) validateGRPCFault() error {
+	f := m.Spec.Fault
+	switch f.Kind {
+	case FaultReset, FaultTimeout, FaultDelay:
+	case FaultEOF, FaultTruncate, FaultStoppedReading:
+		return fmt.Errorf("fault %s on a gRPC call: it is about an HTTP body's framing; write reset, timeout or delay", f.Kind)
+	}
+	if f.BodyBytes != 0 || f.ContentLength != 0 || f.Chunked {
+		return fmt.Errorf("fault with body_bytes, content_length or chunked on a gRPC call: a gRPC answer is counted in messages; write messages")
+	}
+	if f.Messages < 0 {
+		return fmt.Errorf("fault messages %d: a count is not negative", f.Messages)
+	}
+	if f.Messages > 0 && !f.AfterHead {
+		return fmt.Errorf("fault messages %d without after_head: messages follow the answer's headers; write after_head: true", f.Messages)
+	}
+	if m.Spec.GRPCResp != nil && f.Messages > len(m.Spec.GRPCResp.AllMessages()) {
+		return fmt.Errorf("fault messages %d: the recorded answer has %d", f.Messages, len(m.Spec.GRPCResp.AllMessages()))
 	}
 	return nil
 }
@@ -279,7 +358,9 @@ func (m *Mock) FaultOf() *Fault {
 // FaultServed says, for a replay summary, the fault the mock's answer ends in,
 // as the application met it: "mock-12: upstream reset after 0 bytes, as
 // recorded", or "as authored" for a mock written rather than recorded
-// (IsAuthored). It is "" for a mock whose answer ends in none.
+// (IsAuthored); a gRPC mock's counted in messages ("upstream reset after
+// the headers and 2 messages", Fault.GRPCString). It is "" for a mock whose
+// answer ends in none.
 func (m *Mock) FaultServed() string {
 	f := m.FaultOf()
 	if f == nil {
@@ -289,7 +370,11 @@ func (m *Mock) FaultServed() string {
 	if m.IsAuthored() {
 		how = ", as authored"
 	}
-	return m.Name + ": " + f.String() + how
+	said := f.String()
+	if m.Kind == GRPC_EXPORT || m.Kind == GRPCFault {
+		said = f.GRPCString()
+	}
+	return m.Name + ": " + said + how
 }
 
 // FaultsServed is what a replay summary says of the faults a replay served:
@@ -319,4 +404,57 @@ func FaultsServed(consumed []MockState, served func(name string) string) []strin
 		out[i] = l.text
 	}
 	return out
+}
+
+// faultEnactors are the kinds whose mock server in this build enacts a
+// mock's fault (RegisterFaultEnactor). HTTP's is keploy's own.
+var faultEnactors sync.Map
+
+// RegisterFaultEnactor declares that this build's mock server for kind
+// enacts a mock's fault (integrations' gRPC server registers GRPC_EXPORT). A
+// faulted mock of a kind none enacts is skipped when read, never served as
+// a whole answer, whatever order keploy and its integrations are upgraded
+// in.
+func RegisterFaultEnactor(kind Kind) { faultEnactors.Store(kind, true) }
+
+// UnregisterFaultEnactor undoes RegisterFaultEnactor: for a test of a build
+// whose mock server for kind enacts no faults (plain keploy's).
+func UnregisterFaultEnactor(kind Kind) { faultEnactors.Delete(kind) }
+
+// FaultEnacted reports whether this build enacts a fault on a mock of kind.
+func FaultEnacted(kind Kind) bool {
+	if kind == HTTP {
+		return true
+	}
+	_, ok := faultEnactors.Load(kind)
+	return ok
+}
+
+// GRPCString is String for a gRPC call's fault, counted in messages:
+// "upstream reset after the headers and 2 messages", "no answer until the
+// application closed", "answer held 1.5s".
+func (f *Fault) GRPCString() string {
+	if f == nil {
+		return ""
+	}
+	sent := "0 messages"
+	if f.SendsHead() {
+		unit := "messages"
+		if f.Messages == 1 {
+			unit = "message"
+		}
+		sent = fmt.Sprintf("the headers and %d %s", f.Messages, unit)
+	}
+	switch f.Kind {
+	case FaultReset:
+		return "upstream reset after " + sent
+	case FaultTimeout:
+		if f.AfterHead {
+			return "upstream sent " + sent + ", then nothing until the application closed"
+		}
+		return "no answer until the application closed"
+	case FaultDelay:
+		return "answer held " + f.Delay.String()
+	}
+	return f.String()
 }

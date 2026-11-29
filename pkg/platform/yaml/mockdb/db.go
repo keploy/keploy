@@ -1492,10 +1492,10 @@ func (ys *MockYaml) drainAndClose() {
 }
 
 // gobKinded is mock under the kind a mocks.gob holds it as (Mock.DiskKind),
-// on a copy when that differs: an HTTP mock with a fault as models.HTTPFault,
-// which no parser of a keploy that knows no faults takes, so its call misses
-// there instead of being served the head as a whole answer.
-// forEachGobMockCut reads it back as HTTP.
+// on a copy when that differs: an HTTP or a gRPC mock with a fault under its
+// fault kind (models.HTTPFault, models.GRPCFault), which no parser of a
+// keploy that knows no such faults takes, so its call misses there instead
+// of being served as a whole answer. forEachGobMockCut reads it back.
 func gobKinded(mock *models.Mock) *models.Mock {
 	if mock == nil || mock.DiskKind() == mock.Kind {
 		return mock
@@ -2248,8 +2248,8 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 			}
 			// gob has no per-kind decoder either: a fault is validated here,
 			// as DecodeMocks and DecodeMocksJSON validate theirs. A mock
-			// forEachGobMockCut left of kind HttpFault has no fault.
-			if (mock.Kind == models.HTTPFault && !faultKindSupported(mock.Kind, mock, logger, false)) ||
+			// forEachGobMockCut left of a fault kind has no fault.
+			if (isFaultDiskKind(mock.Kind) && !faultKindSupported(mock.Kind, mock, logger, false)) ||
 				(mock.Spec.Fault != nil && !faultSupported(mock, logger, false)) {
 				addSkipped(&out, mock.Name, mock.Kind)
 				return nil
@@ -2773,4 +2773,11 @@ func (ys *MockYaml) ResetCounterID() {
 // set's highest existing index instead.
 func (ys *MockYaml) SetCounterID(id int64) {
 	atomic.StoreInt64(&ys.idCounter, id)
+}
+
+// isFaultDiskKind reports whether kind is a fault kind (models.HTTPFault,
+// models.GRPCFault): the kind of a mock with a fault, on disk only.
+func isFaultDiskKind(kind models.Kind) bool {
+	_, ok := models.FaultBaseKind(kind)
+	return ok
 }

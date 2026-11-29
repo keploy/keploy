@@ -590,11 +590,11 @@ func forEachGobMockCut(root, path string, fn func(*models.Mock) error) (cut bool
 		// Clearing on READ (not just on write) also repairs the recordings
 		// already on disk (clearRuntimeOnly).
 		clearRuntimeOnly(&m)
-		// A fault mock is held as models.HTTPFault (gobKinded); it is an
-		// HTTP mock. One with no fault stays of that kind, which no parser
-		// takes: never served as a whole answer.
-		if m.Kind == models.HTTPFault && m.Spec.Fault != nil {
-			m.Kind = models.HTTP
+		// A fault mock is held under its fault kind (gobKinded): HttpFault
+		// is an HTTP mock, GrpcFault a gRPC one. One with no fault stays of
+		// that kind, which no parser takes: never served as a whole answer.
+		if base, ok := models.FaultBaseKind(m.Kind); ok && m.Spec.Fault != nil {
+			m.Kind = base
 		}
 		if err := fn(&m); err != nil {
 			return false, err

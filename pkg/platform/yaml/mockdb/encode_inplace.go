@@ -169,6 +169,7 @@ func grpcSpecOf(mock *models.Mock) models.GrpcSpec {
 		GrpcResp:         *mock.Spec.GRPCResp,
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
+		Fault:            mock.Spec.Fault,
 	}
 }
 
