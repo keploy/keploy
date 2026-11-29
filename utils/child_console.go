@@ -157,7 +157,12 @@ type ChildOutputCopy struct {
 // copy is waited on (Done) before it is closed, and ends at EIO, once the
 // kernel has moved to it all the command wrote.
 func StartChildOutputCopy(dst io.Writer, src *os.File, keep bool) *ChildOutputCopy {
-	cw := keployLog.NewChildOutputWriter(dropErrors{dst})
+	var cw *keployLog.ChildOutputWriter
+	if _, isTee := dst.(teeWriter); isTee {
+		cw = keployLog.NewPersistedChildOutputWriter(dropErrors{dst})
+	} else {
+		cw = keployLog.NewChildOutputWriter(dropErrors{dst})
+	}
 	c := &ChildOutputCopy{
 		src:      src,
 		dst:      cw,
