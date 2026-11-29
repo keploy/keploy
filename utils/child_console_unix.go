@@ -6,10 +6,24 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// SurviveClosedConsole has a write to this process's stdout or stderr whose
+// pipe no one reads any more fail with EPIPE, as a write to any other file
+// does, instead of killing the process with SIGPIPE, the Go runtime's answer
+// for those two. A native agent's CLI hands it pipes for both (a ChildConsole
+// with a tee, which keeps its last lines) and reads them while it lives. An
+// agent whose CLI died ends itself (the parent-death watchdog) and has its
+// teardown still to do, logging as it goes: dying of its first line there
+// would leave what it attached to the kernel behind. The handler is the
+// process's own: a process it starts gets SIGPIPE's default again.
+func SurviveClosedConsole() {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+}
 
 // childConsolePipe returns a pipe whose read end supports read deadlines so
 // ChildOutputCopy.Drain can wake a blocked read when the child exits.

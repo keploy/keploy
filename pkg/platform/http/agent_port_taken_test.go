@@ -144,3 +144,57 @@ func TestANativeAgentsTakenPortIsAStartToMakeAgain(t *testing.T) {
 		t.Fatalf("agentExited with no run: %v", err)
 	}
 }
+
+// A native agent that exits before becoming ready with a non-PortTaken boot
+// failure or with stderr/console output must report that reason (not just bare
+// "exit status 1"), while still keeping the exit error wrapped and never
+// triggering ErrPortTaken.
+func TestANativeAgentExitingBeforeReadyReportsItsOwnReason(t *testing.T) {
+	a := &AgentClient{logger: zap.NewNop()}
+	exit := errors.New("exit status 1")
+
+	t.Run("boot report failure without PortTaken", func(t *testing.T) {
+		dir := t.TempDir()
+		run := &agentRun{bootReport: filepath.Join(dir, utils.BootProgressFileName)}
+		const why = "failed to replace keploy_winshim.dll: The process cannot access the file because it is being used by another process"
+		b, _ := json.Marshal(utils.BootProgress{Failed: true, ExitCode: 1, Failure: why, PortTaken: false})
+		if err := os.WriteFile(run.bootReport, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run.noteBootEnd()
+		err := a.agentExited(run, exit, false)
+		if errors.Is(err, utils.ErrPortTaken) {
+			t.Fatalf("non-PortTaken failure must not trigger ErrPortTaken: %v", err)
+		}
+		if !errors.Is(err, exit) || !strings.Contains(err.Error(), why) {
+			t.Fatalf("agentExited = %v; want wrapped exit error containing %q", err, why)
+		}
+	})
+
+	t.Run("last stderr lines when no boot report was written", func(t *testing.T) {
+		run := &agentRun{said: &outputTail{}}
+		_, _ = run.said.Write([]byte("line 1\r\nline 2\r\n\r\nERROR failed to create shim pipe: Access is denied.\r\n"))
+		err := a.agentExited(run, exit, false)
+		if errors.Is(err, utils.ErrPortTaken) {
+			t.Fatalf("stderr tail alone must not trigger ErrPortTaken: %v", err)
+		}
+		if !errors.Is(err, exit) || !strings.Contains(err.Error(), "ERROR failed to create shim pipe: Access is denied.") {
+			t.Fatalf("agentExited = %v; want wrapped exit error with last agent output", err)
+		}
+	})
+
+	t.Run("lastAgentOutputLines bounds lines and bytes", func(t *testing.T) {
+		var lines []string
+		for i := 1; i <= 10; i++ {
+			lines = append(lines, "msg-"+strconv.Itoa(i))
+		}
+		got := lastAgentOutputLines(strings.Join(lines, "\n"), 3, 200)
+		if got != "msg-8 | msg-9 | msg-10" {
+			t.Fatalf("lastAgentOutputLines = %q, want %q", got, "msg-8 | msg-9 | msg-10")
+		}
+		capped := lastAgentOutputLines(strings.Repeat("x", 500)+"\nfinal-cause", 6, 32)
+		if len(capped) > 32 || !strings.HasSuffix(capped, "final-cause") {
+			t.Fatalf("capped output = %q (len %d); want <=32 ending with final-cause", capped, len(capped))
+		}
+	})
+}

@@ -27,9 +27,9 @@ func (agentCutter) RedactChildOutput(line string) string {
 	return strings.ReplaceAll(line, plantedAgentValue, "***")
 }
 
-// TestStartWithConsoleCutsTheAgentsLines: the native agent and the docker-run
-// agent both start through startWithConsole, so what they print reaches
-// keploy's console cut, its last unended line too.
+// TestStartWithConsoleCutsTheAgentsLines: the native agent starts through
+// startWithConsoleTee, so what it prints reaches keploy's console cut, its
+// last unended line too, and so does the tail kept of it.
 func TestStartWithConsoleCutsTheAgentsLines(t *testing.T) {
 	keployLog.SetRedactor(agentCutter{})
 	t.Cleanup(func() { keployLog.SetRedactor(nil) })
@@ -49,7 +49,8 @@ func TestStartWithConsoleCutsTheAgentsLines(t *testing.T) {
 			*target = w
 			defer func() { *target = old }()
 			cmd := exec.Command("sh", "-c", `printf 'agent %s\nlast %s' '`+plantedAgentValue+`' '`+plantedAgentValue+`'`+redirect)
-			console, err := startWithConsole(cmd, (*exec.Cmd).Start)
+			said := &outputTail{}
+			console, err := startWithConsoleTee(cmd, (*exec.Cmd).Start, func() io.Writer { return said })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,6 +67,9 @@ func TestStartWithConsoleCutsTheAgentsLines(t *testing.T) {
 			if want := "agent ***\nlast ***"; string(got) != want {
 				t.Fatalf("the agent's %s reached keploy's console as %q, want %q", stream, got, want)
 			}
+			if want := "agent ***\nlast ***"; said.String() != want {
+				t.Fatalf("the tail kept of the agent's %s is %q, want %q", stream, said.String(), want)
+			}
 		})
 	}
 }
@@ -74,7 +78,7 @@ func TestStartWithConsoleReportsAFailedStart(t *testing.T) {
 	keployLog.SetRedactor(agentCutter{})
 	t.Cleanup(func() { keployLog.SetRedactor(nil) })
 	cmd := exec.Command("/nonexistent/keploy-agent")
-	if console, err := startWithConsole(cmd, (*exec.Cmd).Start); err == nil || console != nil {
-		t.Fatalf("startWithConsole = %v, %v; want the start's error", console, err)
+	if console, err := startWithConsoleTee(cmd, (*exec.Cmd).Start, nil); err == nil || console != nil {
+		t.Fatalf("startWithConsoleTee = %v, %v; want the start's error", console, err)
 	}
 }
