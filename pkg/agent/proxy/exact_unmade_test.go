@@ -854,3 +854,112 @@ func TestUnmadeWrite_AReadBeforeTheWriteStandsInOnce(t *testing.T) {
 		t.Fatal("the recorded read after the block was refused")
 	}
 }
+
+// A write whose reply was recorded after the read was sent overlapped the
+// read at record and never holds it: the replay may send them in either
+// order. So too for a write with no reply timestamp. An earlier read whose
+// reply overlapped the write never answers as pre-write state either.
+func TestUnmadeWrite_AnOverlappingWriteDoesNotHoldTheRead(t *testing.T) {
+	t.Run("write reply after read request does not hold", func(t *testing.T) {
+		block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+		block.Spec.ResTimestampMock = unmadeBase.Add(1050 * time.Millisecond)
+		list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+		mm := unmadeStage(t, []*models.Mock{block, list2}, "test-2", block, list2)
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Applies() {
+			t.Fatalf("overlapping write %v held list-t2; want no hold when write reply (1050ms) > read request (1010ms)", got.Write)
+		}
+	})
+	t.Run("write reply at read request holds", func(t *testing.T) {
+		list1 := unmadeRecording("list-t1", models.Mongo, 0, "read", "list")
+		block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+		block.Spec.ResTimestampMock = unmadeBase.Add(1010 * time.Millisecond)
+		list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+		mm := unmadeStage(t, []*models.Mock{list1, block, list2}, "test-2", block, list2)
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		if !got.Applies() || got.Write.Name != "block-t2" || answerName(got) != "list-t1" {
+			t.Fatalf("write reply at read request: applies %v write %v answer %q; want block-t2 and list-t1", got.Applies(), got.Write, answerName(got))
+		}
+	})
+	t.Run("write with zero reply timestamp does not hold", func(t *testing.T) {
+		block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+		block.Spec.ResTimestampMock = time.Time{}
+		list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+		mm := unmadeStage(t, []*models.Mock{block, list2}, "test-2", block, list2)
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Applies() {
+			t.Fatalf("write with no reply timestamp held list-t2: %v", got.Write)
+		}
+	})
+	t.Run("earlier read whose reply overlapped the write is not used as pre-write answer", func(t *testing.T) {
+		list0 := unmadeRecording("list-t0", models.Mongo, 0, "read", "list")
+		overlap := unmadeRecording("list-overlap", models.Mongo, 990, "read", "list")
+		overlap.Spec.ResTimestampMock = unmadeBase.Add(1005 * time.Millisecond)
+		block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+		list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+		mm := unmadeStage(t, []*models.Mock{list0, overlap, block, list2}, "test-2", block, list2)
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t0" {
+			t.Fatalf("answered by %q; want list-t0 (list-overlap finished after block-t2 started)", got)
+		}
+	})
+}
+
+// When ExactTestOutcome reads a test view before it closes (for example, on
+// the servePoolExactly error path at test end), stand-ins already filed on
+// the view still count as answered without mutating the open view.
+func TestUnmadeWrite_ExactTestOutcomeCountsStandInsBeforeViewCloses(t *testing.T) {
+	list1 := unmadeRecording("list-t1", models.Mongo, 0, "read", "list")
+	block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+	list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+
+	t.Run("single stood-in recording before pool close", func(t *testing.T) {
+		mm := unmadeStage(t, []*models.Mock{list1, block, list2}, "test-2", block, list2)
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+			t.Fatalf("answered by %q; want list-t1", got)
+		}
+		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
+			t.Fatal("the block was refused")
+		}
+		// Read ExactTestOutcome BEFORE ServeExactPool closes the test view.
+		test, consumed, unconsumed, ok := mm.ExactTestOutcome()
+		if !ok || test != "test-2" || strings.Join(consumed, ",") != "block-t2,list-t2" || len(unconsumed) != 0 {
+			t.Fatalf("open outcome: ok=%v test=%q consumed=%v unconsumed=%v; want block-t2,list-t2 consumed and none unconsumed", ok, test, consumed, unconsumed)
+		}
+		// The open view was not mutated: a read after the block still takes
+		// list-t2 once, and closing the view settles cleanly.
+		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "list-t2")) {
+			t.Fatal("list-t2 was mutated by ExactTestOutcome; want it still claimable after the block")
+		}
+		if c, u, f := outcome(t, mm); c != "block-t2,list-t2" || u != "" || f != "block-t2,list-t2" {
+			t.Fatalf("closed outcome: consumed [%s] unconsumed [%s] flagged [%s]; want block-t2,list-t2", c, u, f)
+		}
+	})
+	t.Run("repeat-read one-fewer counts stood-in recording before pool close", func(t *testing.T) {
+		httpList1 := readMock("list-t1", unmadeBase, "GET", "/list", "", `[]`)
+		httpList1.Spec.ResTimestampMock = unmadeBase.Add(time.Millisecond)
+		httpList1.Spec.Metadata["op"], httpList1.Spec.Metadata["q"] = "read", "list"
+		httpBlock := readMock("block-t2", unmadeBase.Add(1000*time.Millisecond), "POST", "/block", `{"c":"c1"}`, `{"ok":1}`)
+		httpBlock.Spec.ResTimestampMock = unmadeBase.Add(1001 * time.Millisecond)
+		httpBlock.Spec.Metadata["op"], httpBlock.Spec.Metadata["q"] = "write", "block"
+		list2a := readMock("list-t2a", unmadeBase.Add(1010*time.Millisecond), "GET", "/list", "", `["c1"]`)
+		list2a.Spec.ResTimestampMock = unmadeBase.Add(1011 * time.Millisecond)
+		list2a.Spec.Metadata["op"], list2a.Spec.Metadata["q"] = "read", "list"
+		list2b := readMock("list-t2b", unmadeBase.Add(1020*time.Millisecond), "GET", "/list", "", `["c1"]`)
+		list2b.Spec.ResTimestampMock = unmadeBase.Add(1021 * time.Millisecond)
+		list2b.Spec.Metadata["op"], list2b.Spec.Metadata["q"] = "read", "list"
+		mark := &models.RepeatReadMark{Name: "list", At: 1}
+		list2a.TestModeInfo.RepeatRead = mark
+		list2b.TestModeInfo.RepeatRead = mark
+		mm := unmadeStage(t, []*models.Mock{httpList1, httpBlock, list2a, list2b}, "test-2", httpBlock, list2a, list2b)
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2a"), "list")); got != "list-t1" {
+			t.Fatalf("answered by %q; want list-t1", got)
+		}
+		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
+			t.Fatal("the block was refused")
+		}
+		// One stood-in + one unmade in a 2-recording repeat group: one-fewer
+		// excuses list-t2b even before ServeExactPool closes the view.
+		_, consumed, unconsumed, ok := mm.ExactTestOutcome()
+		if !ok || strings.Join(consumed, ",") != "block-t2,list-t2a" || len(unconsumed) != 0 {
+			t.Fatalf("open repeat-read outcome: ok=%v consumed=%v unconsumed=%v; want block-t2,list-t2a and none unconsumed", ok, consumed, unconsumed)
+		}
+	})
+}

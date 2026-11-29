@@ -9,17 +9,19 @@ import (
 // UnmadeWriteBefore implements integrations.UnmadeWriteReader: the first of
 // the open test's own recordings of mk's kind that has not answered, that
 // gates says is a write that can change what mk reads (the parser's: a
-// write elsewhere holds no read), and that was recorded before mk. For one of the
-// test's own recordings, this view's copy, that has not answered, "before"
-// is filed before it (recorded order). For any other recording (another
+// write elsewhere holds no read), and whose reply was recorded at or before
+// mk was sent (ResTimestampMock <= mk.ReqTimestampMock): an overlapping
+// write, or one with no reply timestamp, never holds a read. For one of the
+// test's own recordings, this view's copy, that has not answered, it is also
+// filed before mk in recorded order. For any other recording (another
 // test's, the background's, the start-up window's, one the test shares with
-// the tests beside it at record: exactView.cand), "before" is a request
-// time before mk's: every answer step is held to the writes of the open
-// test the replay has not made, whoever recorded the answer. The writes are
-// the test's own only: a shared recording is required of no test, and none
-// is a write the test must make. A copy of one of the test's own that an
-// earlier view served says none: its claim is refused, and the parser reads
-// this view's copy again.
+// the tests beside it at record: exactView.cand), the write's request time
+// is also strictly before mk's: every answer step is held to the writes of
+// the open test the replay has not made, whoever recorded the answer. The
+// writes are the test's own only: a shared recording is required of no test,
+// and none is a write the test must make. A copy of one of the test's own
+// that an earlier view served says none: its claim is refused, and the
+// parser reads this view's copy again.
 func (m *MockManager) UnmadeWriteBefore(mk *models.Mock, gates func(*models.Mock) bool) (*models.Mock, bool) {
 	v := m.exactView()
 	if v == nil || v.test == "" || mk == nil || gates == nil {
@@ -31,6 +33,9 @@ func (m *MockManager) UnmadeWriteBefore(mk *models.Mock, gates func(*models.Mock
 		return nil, false
 	}
 	at := mk.Spec.ReqTimestampMock
+	if at.IsZero() {
+		return nil, false
+	}
 	v.mu.Lock()
 	if own && v.consumed[i] {
 		v.mu.Unlock()
@@ -41,7 +46,13 @@ func (m *MockManager) UnmadeWriteBefore(mk *models.Mock, gates func(*models.Mock
 		if own && j >= i {
 			break
 		}
-		if v.isCand(j) || v.consumed[j] || w.Kind != mk.Kind || (!own && !w.Spec.ReqTimestampMock.Before(at)) {
+		if v.isCand(j) || v.consumed[j] || w.Kind != mk.Kind {
+			continue
+		}
+		if w.Spec.ResTimestampMock.IsZero() || w.Spec.ResTimestampMock.After(at) {
+			continue
+		}
+		if !own && !w.Spec.ReqTimestampMock.Before(at) {
 			continue
 		}
 		unmade = append(unmade, w)
@@ -228,6 +239,18 @@ func (m *MockManager) endExactView() {
 		f()
 	}
 }
+
+// AtViewEnd is the manager's (integrations.ViewEnd) while the staging is
+// still h's call's: a callback for a moved staging keeps nothing on the
+// next staging's view.
+func (h *heldScope) AtViewEnd(f func()) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.AtViewEnd(f)
+}
+
+var _ integrations.ViewEnd = (*heldScope)(nil)
 
 // AtViewEnd forwards to the store's (integrations.ViewEnd); false when it
 // keeps none: the caller then keeps nothing for the view.

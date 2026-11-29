@@ -2737,7 +2737,10 @@ type testOutcome struct {
 
 // outcomeLocked is v's outcome, v.mu held: which of its test mocks have
 // answered (in the order they did) and which have not (in recorded order).
-// Only the test's own: a shared recording is never required of it.
+// Only the test's own: a shared recording is never required of it. When v is
+// read before it closes (for example, on the servePoolExactly error path at
+// test end), stand-ins filed on v still count as answered in recorded order
+// after those that answered, matching standInsLocked without mutating v.
 func (v *exactView) outcomeLocked() *testOutcome {
 	o := &testOutcome{test: v.test}
 	for _, i := range v.order {
@@ -2745,9 +2748,15 @@ func (v *exactView) outcomeLocked() *testOutcome {
 			o.consumed = append(o.consumed, v.owned[i].Name)
 		}
 	}
+	for i, stood := range v.stood {
+		if stood && !v.consumed[i] && !v.isCand(i) {
+			o.consumed = append(o.consumed, v.owned[i].Name)
+		}
+	}
 	excused := v.oneFewerLocked()
 	for i, done := range v.consumed {
-		if !done && !v.isCand(i) && !excused[i] && !v.follow.excused(v.owned[i].Name) {
+		stood := i < len(v.stood) && v.stood[i]
+		if !done && !stood && !v.isCand(i) && !excused[i] && !v.follow.excused(v.owned[i].Name) {
 			o.unconsumed = append(o.unconsumed, v.owned[i].Name)
 		}
 	}

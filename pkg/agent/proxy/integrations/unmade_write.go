@@ -64,13 +64,17 @@ import (
 // recording made after it.
 type UnmadeWriteReader interface {
 	// UnmadeWriteBefore is the first of the open test's own recordings of
-	// mk's kind recorded before mk that has not answered and that gates
-	// says is a write that can change what mk reads: before in recorded order when mk is one of the test's
-	// own recordings that has not answered, at an earlier request time when
+	// mk's kind whose reply was recorded at or before mk was sent
+	// (ResTimestampMock <= mk.ReqTimestampMock) that has not answered and
+	// that gates says is a write that can change what mk reads: also filed
+	// before mk in recorded order when mk is one of the test's own
+	// recordings that has not answered, and at an earlier request time when
 	// mk is any other recording (another test's, the background's, the
-	// start-up window's). False when there is none, mk is one of the test's
-	// own that answered already, or no test is open. gates is called
-	// without the store's locks held.
+	// start-up window's). A write that overlapped mk at record (its reply
+	// recorded after mk was sent) or has no reply timestamp never holds mk.
+	// False when there is none, mk is one of the test's own that answered
+	// already, or no test is open. gates is called without the store's locks
+	// held.
 	UnmadeWriteBefore(mk *models.Mock, gates func(*models.Mock) bool) (*models.Mock, bool)
 	// Made reports whether the replay has made mk's call: for one of the
 	// open test's own recordings, that it answered a call in the test's
@@ -277,11 +281,13 @@ func ReadBeforeUnmadeWrite(db MockMemDb, chosen *models.Mock, gates, same func(*
 		return out, errNoEarlierRecordings
 	}
 	// newestOf keeps, in *kept, the newest recording made before the write
-	// that is the read's request; of equal request times, the first it is
-	// given: the first recorded for the set's recordings, the first to have
-	// answered for the test's own.
+	// (and whose reply did not overlap the write) that is the read's
+	// request; of equal request times, the first it is given: the first
+	// recorded for the set's recordings, the first to have answered for the
+	// test's own.
 	newestOf := func(kept **models.Mock, mk *models.Mock) {
-		if mk == nil || mk.Kind != chosen.Kind || !mk.Spec.ReqTimestampMock.Before(before) || !same(mk) {
+		if mk == nil || mk.Kind != chosen.Kind || !mk.Spec.ReqTimestampMock.Before(before) ||
+			(!mk.Spec.ResTimestampMock.IsZero() && mk.Spec.ResTimestampMock.After(before)) || !same(mk) {
 			return
 		}
 		if *kept == nil || mk.Spec.ReqTimestampMock.After((*kept).Spec.ReqTimestampMock) {
