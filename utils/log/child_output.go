@@ -34,6 +34,29 @@ type ChildOutputRedactor interface {
 	HoldChildOutput(text string) int
 }
 
+// ChildOutputStreamRedactor is an optional extension of ChildOutputRedactor
+// for redactors that keep per-stream state across child-output lines (such as
+// multi-line PEM private keys or YAML block scalars).
+//
+// NewChildOutputStream returns a fresh (redact, hold) pair for one stream
+// (one ChildOutputWriter or one container tail). Both functions are called
+// sequentially while the stream owner holds its mutex. redact gets each
+// piece of the stream as it is written out, in order: ended says whether a
+// line end follows the piece. A piece with ended false is the start, or a
+// further part, of a line not yet ended (what hold let go of, a line written
+// whole at its cap, or Flush), and the next piece goes on with that line.
+type ChildOutputStreamRedactor interface {
+	NewChildOutputStream() (redact func(piece string, ended bool) string, hold func(text string) int)
+}
+
+// PersistedChildOutputRedactor is an optional extension of ChildOutputRedactor
+// for redactors that keep interactive terminal children on their TTY
+// (CutsChildOutput() == false on a TTY), yet still scrub child output copied
+// into a persisted sink (tee, app tail, debug log, or bundle).
+type PersistedChildOutputRedactor interface {
+	CutsPersistedChildOutput() bool
+}
+
 // cuttingChildOutput is the active redactor when it cuts child output now.
 func cuttingChildOutput() ChildOutputRedactor {
 	c, _ := loadRedactor().(ChildOutputRedactor)
@@ -43,10 +66,35 @@ func cuttingChildOutput() ChildOutputRedactor {
 	return c
 }
 
+// cuttingPersistedChildOutput is the active redactor when it cuts persisted
+// child output now (either because CutsChildOutput is true, or because it
+// implements PersistedChildOutputRedactor with CutsPersistedChildOutput true).
+func cuttingPersistedChildOutput() ChildOutputRedactor {
+	r := loadRedactor()
+	c, _ := r.(ChildOutputRedactor)
+	if c == nil {
+		return nil
+	}
+	if c.CutsChildOutput() {
+		return c
+	}
+	if p, ok := r.(PersistedChildOutputRedactor); ok && p.CutsPersistedChildOutput() {
+		return c
+	}
+	return nil
+}
+
 // CutsChildOutput says whether the active redactor cuts anything from what a
 // child process prints, now.
 func CutsChildOutput() bool {
 	return cuttingChildOutput() != nil
+}
+
+// CutsPersistedChildOutput says whether the active redactor cuts child output
+// copied to a persisted sink (tee, app tail, debug log, or bundle), even when
+// CutsChildOutput is false to preserve an interactive terminal's TTY.
+func CutsPersistedChildOutput() bool {
+	return cuttingPersistedChildOutput() != nil
 }
 
 // RedactChildOutput is one line a child process printed (without its line
@@ -57,6 +105,45 @@ func RedactChildOutput(line string) string {
 		return c.RedactChildOutput(line)
 	}
 	return line
+}
+
+// RedactPersistedChildOutput cuts one child-output line bound for a persisted
+// sink whenever the active redactor cuts console or persisted child output.
+func RedactPersistedChildOutput(line string) string {
+	if c := cuttingPersistedChildOutput(); c != nil {
+		return c.RedactChildOutput(line)
+	}
+	return line
+}
+
+// NewPersistedChildOutputStream returns a per-stream line redactor for one
+// persisted line-oriented sink (such as one container's app tail). It binds a
+// per-stream instance when the active redactor implements
+// ChildOutputStreamRedactor and re-binds if SetRedactor replaces the redactor.
+// The returned function is not safe for concurrent calls; callers serialize
+// per stream.
+func NewPersistedChildOutputStream() func(line string) string {
+	var owner Redactor
+	var streamRedact func(string, bool) string
+	return func(line string) string {
+		c := cuttingPersistedChildOutput()
+		if c == nil {
+			owner = nil
+			streamRedact = nil
+			return line
+		}
+		r := loadRedactor()
+		if sr, ok := r.(ChildOutputStreamRedactor); ok {
+			if owner != r || streamRedact == nil {
+				streamRedact, _ = sr.NewChildOutputStream()
+				owner = r
+			}
+			return streamRedact(line, true)
+		}
+		owner = nil
+		streamRedact = nil
+		return c.RedactChildOutput(line)
+	}
 }
 
 // holdChildOutput is the active redactor's HoldChildOutput, kept within
@@ -93,14 +180,26 @@ const maxHeldLine = 64 << 10
 // It is safe for concurrent use, though each stream wants its own writer: one
 // line is held per writer.
 type ChildOutputWriter struct {
-	mu   sync.Mutex
-	dst  io.Writer
-	held []byte
+	mu           sync.Mutex
+	dst          io.Writer
+	held         []byte
+	persisted    bool
+	streamOwner  Redactor
+	streamRedact func(string, bool) string
+	streamHold   func(string) int
 }
 
 // NewChildOutputWriter returns a ChildOutputWriter onto dst.
 func NewChildOutputWriter(dst io.Writer) *ChildOutputWriter {
 	return &ChildOutputWriter{dst: dst}
+}
+
+// NewPersistedChildOutputWriter returns a ChildOutputWriter onto dst that also
+// cuts when the active redactor implements PersistedChildOutputRedactor with
+// CutsPersistedChildOutput true (for example, a tee or app-tail copy made
+// while keploy's stdout is an interactive terminal).
+func NewPersistedChildOutputWriter(dst io.Writer) *ChildOutputWriter {
+	return &ChildOutputWriter{dst: dst, persisted: true}
 }
 
 // Write takes p, and writes out every line it ends and what HoldChildOutput
@@ -153,10 +252,54 @@ func (w *ChildOutputWriter) Flush() error {
 	return w.writeHeld(len(w.held), nil)
 }
 
+// activeStreamLocked resolves the redactor that cuts output for this writer
+// now, and its per-writer (redact, hold) pair when it keeps per-stream state,
+// while w.mu is held. c is nil when the active redactor does not cut output
+// for this writer; redact and hold are nil when it keeps no per-stream state.
+func (w *ChildOutputWriter) activeStreamLocked() (c ChildOutputRedactor, redact func(string, bool) string, hold func(string) int) {
+	if w.persisted {
+		c = cuttingPersistedChildOutput()
+	} else {
+		c = cuttingChildOutput()
+	}
+	if c == nil {
+		w.streamOwner = nil
+		w.streamRedact = nil
+		w.streamHold = nil
+		return nil, nil, nil
+	}
+	r := loadRedactor()
+	if sr, ok := r.(ChildOutputStreamRedactor); ok {
+		if w.streamOwner != r || w.streamRedact == nil {
+			w.streamRedact, w.streamHold = sr.NewChildOutputStream()
+			w.streamOwner = r
+		}
+		return c, w.streamRedact, w.streamHold
+	}
+	w.streamOwner = nil
+	w.streamRedact = nil
+	w.streamHold = nil
+	return c, nil, nil
+}
+
 // writeUnended writes out what HoldChildOutput lets go of the held, unended
 // line.
 func (w *ChildOutputWriter) writeUnended() error {
-	n := len(w.held) - holdChildOutput(string(w.held))
+	c, _, holdFn := w.activeStreamLocked()
+	if holdFn == nil && c != nil {
+		holdFn = c.HoldChildOutput
+	}
+	h := 0
+	if holdFn != nil {
+		h = holdFn(string(w.held))
+		if h < 0 {
+			h = 0
+		}
+		if h > len(w.held) {
+			h = len(w.held)
+		}
+	}
+	n := len(w.held) - h
 	if n == 0 {
 		return nil
 	}
@@ -166,7 +309,12 @@ func (w *ChildOutputWriter) writeUnended() error {
 // writeHeld writes the first n held bytes, cut, then end, and keeps the rest
 // held.
 func (w *ChildOutputWriter) writeHeld(n int, end []byte) error {
-	line := RedactChildOutput(string(w.held[:n]))
+	line := string(w.held[:n])
+	if c, redactFn, _ := w.activeStreamLocked(); redactFn != nil {
+		line = redactFn(line, end != nil)
+	} else if c != nil {
+		line = c.RedactChildOutput(line)
+	}
 	w.held = append(w.held[:0], w.held[n:]...)
 	_, err := io.WriteString(w.dst, line+string(end))
 	return err

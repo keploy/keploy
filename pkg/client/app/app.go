@@ -33,6 +33,7 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
+	keployLog "go.keploy.io/server/v3/utils/log"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 )
@@ -721,11 +722,15 @@ func (a *App) recentAppLogs(ctx context.Context) string {
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	if _, err := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, bytes.NewReader(rawLogs)); err != nil {
-		return trimRecentAppLogs(string(rawLogs), 20)
+		return trimRecentAppLogs(cutPersistedLines(string(rawLogs)), 20)
 	}
 
-	combined := strings.TrimSpace(stdoutBuf.String())
-	stderrLogs := strings.TrimSpace(stderrBuf.String())
+	// What docker kept is the app's own output, uncut: it reaches an
+	// AppError's AppLogs, the report's app_logs and the app-exit message, so
+	// it is cut as an app tail is (log.NewPersistedChildOutputStream), on a
+	// terminal too, each stream with its own state.
+	combined := strings.TrimSpace(cutPersistedLines(stdoutBuf.String()))
+	stderrLogs := strings.TrimSpace(cutPersistedLines(stderrBuf.String()))
 	if stderrLogs != "" {
 		if combined != "" {
 			combined += "\n"
@@ -889,6 +894,27 @@ func (a *App) composeProjectLabel(ctx context.Context) string {
 	}
 
 	return strings.TrimSpace(containerInfo.Config.Labels["com.docker.compose.project"])
+}
+
+// cutPersistedLines cuts each line of text, one stream's output, of what the
+// log redactor cuts from child output kept in a persisted sink; text as it is
+// when it cuts nothing there.
+func cutPersistedLines(text string) string {
+	if text == "" || !keployLog.CutsPersistedChildOutput() {
+		return text
+	}
+	redact := keployLog.NewPersistedChildOutputStream()
+	var b strings.Builder
+	b.Grow(len(text))
+	for rest := text; rest != ""; {
+		line, after, ended := strings.Cut(rest, "\n")
+		b.WriteString(redact(line))
+		if ended {
+			b.WriteByte('\n')
+		}
+		rest = after
+	}
+	return b.String()
 }
 
 func trimRecentAppLogs(logs string, maxLines int) string {

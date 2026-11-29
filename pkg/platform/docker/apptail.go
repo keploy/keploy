@@ -88,6 +88,10 @@ type appTail struct {
 	service string
 	buf     []byte
 	dropped int64
+	// stream is a per-container persisted child-output redactor so multi-line
+	// secrets (PEM private keys, YAML block scalars) keep state per container
+	// and stay scrubbed even when keploy's stdout is an interactive terminal.
+	stream func(string) string
 	// last orders containers for eviction: the one that printed least
 	// recently goes first. A sequence, not a clock, so two lines in the same
 	// clock tick still order.
@@ -178,7 +182,6 @@ func (s *appTails) forgetRunLocked() {
 // when not known. ComposeRunner.Up's consumer records what the stack prints;
 // this is for output that reaches keploy another way, and for tests.
 func RecordAppOutput(project, name, service, line string) {
-	cut := keployLog.RedactChildOutput(line)
 	s := appOutput
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -189,7 +192,7 @@ func RecordAppOutput(project, name, service, line string) {
 			s.forgetRunLocked()
 		}
 	}
-	s.addLocked(tailKey{project: project, name: name}, service, cut, 0)
+	s.addLocked(tailKey{project: project, name: name}, service, line, 0)
 }
 
 // record cuts one line a container of project printed (without its line end)
@@ -198,22 +201,24 @@ func RecordAppOutput(project, name, service, line string) {
 // the consumer to print. lost is how many bytes of the line's start the
 // caller did not keep (a line longer than it holds); they count as dropped.
 func (s *appTails) record(project string, run uint64, name, service, line string, lost int64) string {
-	cut := keployLog.RedactChildOutput(line)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r := s.runs[project]; r != nil && r.id == run {
-		s.addLocked(tailKey{project: project, name: name}, service, cut, lost)
+		return s.addLocked(tailKey{project: project, name: name}, service, line, lost)
 	}
-	return cut
+	return keployLog.RedactPersistedChildOutput(line)
 }
 
-func (s *appTails) addLocked(k tailKey, service, line string, lost int64) {
+func (s *appTails) addLocked(k tailKey, service, rawLine string, lost int64) string {
 	t := s.m[k]
 	if t == nil {
 		if len(s.m) >= appTailMaxContainers {
 			s.evictOldestLocked()
 		}
-		t = &appTail{first: time.Now()}
+		t = &appTail{
+			first:  time.Now(),
+			stream: keployLog.NewPersistedChildOutputStream(),
+		}
 		s.m[k] = t
 		// One more container: every tail gets a smaller share.
 		share := appTailShare(len(s.m))
@@ -221,6 +226,8 @@ func (s *appTails) addLocked(k tailKey, service, line string, lost int64) {
 			other.trim(share)
 		}
 	}
+	line := t.stream(rawLine)
+	cutLine := line
 	if service != "" {
 		t.service = service
 	}
@@ -235,6 +242,7 @@ func (s *appTails) addLocked(k tailKey, service, line string, lost int64) {
 	}
 	t.add(line, share)
 	t.trim(share)
+	return cutLine
 }
 
 func (s *appTails) evictOldestLocked() {
@@ -429,16 +437,18 @@ func AppOutputTails() ([]AppOutput, int) {
 }
 
 // cutAgain cuts each line of text, a copy the caller owns, of the values the
-// log redactor holds now.
+// log redactor holds now (including persisted child-output and per-stream
+// multi-line rules).
 func cutAgain(text []byte) []byte {
-	if !keployLog.CutsChildOutput() {
+	if !keployLog.CutsPersistedChildOutput() {
 		return text
 	}
+	redact := keployLog.NewPersistedChildOutputStream()
 	var b bytes.Buffer
 	b.Grow(len(text))
 	for rest := text; len(rest) > 0; {
 		body, after, ended := bytes.Cut(rest, []byte{'\n'})
-		b.WriteString(keployLog.RedactChildOutput(string(body)))
+		b.WriteString(redact(string(body)))
 		if ended {
 			b.WriteByte('\n')
 		}
