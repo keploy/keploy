@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -111,5 +113,122 @@ func TestPortHolderNamesThreeHoldersThenCounts(t *testing.T) {
 	want = append(want, "2 more")
 	if got := PortHolder(uint32(ln.Addr().(*net.TCPAddr).Port)); got != strings.Join(want, ", ") {
 		t.Fatalf("five holders: %q, want %q", got, strings.Join(want, ", "))
+	}
+}
+
+// PortHolder must still name an open socket while other sockets in the same
+// table open and close across multiple /proc/net seq_file pages. Reading
+// /proc/net/udp across PAGE_SIZE refills shifts entries when earlier sockets
+// close, which causes the table scan to skip live sockets.
+func TestPortHolderFindsSocketUnderConcurrentSocketChurn(t *testing.T) {
+	me := ownName(t, os.Getpid())
+
+	// Hold enough baseline UDP and TCP sockets that /proc/net/{udp,tcp} span
+	// multiple 4096-byte seq_file pages (each line is ~128 bytes, ~31 lines/page).
+	for range 64 {
+		c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+
+	at := func(host string) string {
+		return net.JoinHostPort(host, strconv.Itoa(testnet.UnlistedPort(t)))
+	}
+	udp4, err := net.ListenPacket("udp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp4.Close() }()
+	udp6, err := net.ListenPacket("udp", at(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp6.Close() }()
+	tcp4, err := net.Listen("tcp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tcp4.Close() }()
+	tcp6, err := net.Listen("tcp", at(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tcp6.Close() }()
+
+	targets := map[string]int{
+		"udp4": udp4.LocalAddr().(*net.UDPAddr).Port,
+		"udp6": udp6.LocalAddr().(*net.UDPAddr).Port,
+		"tcp4": tcp4.Addr().(*net.TCPAddr).Port,
+		"tcp6": tcp6.Addr().(*net.TCPAddr).Port,
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				var batch [20]net.PacketConn
+				for i := range batch {
+					c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+					if err == nil {
+						batch[i] = c
+					}
+				}
+				for _, c := range batch {
+					if c != nil {
+						_ = c.Close()
+					}
+				}
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				var batch [16]net.Listener
+				for i := range batch {
+					ln, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err == nil {
+						batch[i] = ln
+					}
+				}
+				for _, ln := range batch {
+					if ln != nil {
+						_ = ln.Close()
+					}
+				}
+			}
+		}()
+	}
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
+	for i := range 30 {
+		for name, port := range targets {
+			if got := PortHolder(uint32(port)); got != me {
+				t.Fatalf("iter %d: %s socket on port %d under churn: holder %q, want %q", i, name, port, got, me)
+			}
+		}
+	}
+}
+
+func TestPortHolderInvalidPortsReturnEmpty(t *testing.T) {
+	for _, port := range []uint32{0, 65536, 70000} {
+		if got := PortHolder(port); got != "" {
+			t.Fatalf("PortHolder(%d) = %q, want empty", port, got)
+		}
 	}
 }
