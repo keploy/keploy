@@ -120,26 +120,30 @@ func TestALearnedRecordingTwoReadsCarryIsLearnedOnce(t *testing.T) {
 }
 
 // Under docker compose no read is made before the account the agent left as
-// it stopped, so nothing a wait for the series the run owes read can be
-// missing from it: that wait runs only under the proven switch, which
-// refuses a docker command before anything starts (refuseProvenDocker), and
-// the compose project's runner is never handed it (startComposeApp). The
-// account is what the run consumed. The same set replayed natively under the
-// switch is waited for (the control: its wait reads twice, its end once).
+// it stopped, so the stop account is what the run consumed (both off and on
+// the proven switch on Linux). On non-Linux hosts compose is still refused
+// before anything starts (refuseProvenDocker). The same set replayed natively
+// under the switch is waited for (the control: its wait reads twice, its end
+// once).
 func TestUnderComposeTheAccountIsTheRunsOnlyRead(t *testing.T) {
+	origGOOS := provenDockerGOOS
+	t.Cleanup(func() { provenDockerGOOS = origGOOS })
 	w := seriesWindows(models.ScopeOutcomePassed, models.ScopeOutcomePassed)
 	for _, tc := range []struct {
 		name     string
 		cmd      utils.CmdType
+		goos     string
 		proven   bool
 		reads    int
 		consumed any
 	}{
-		{name: "natively, under the switch", cmd: utils.Native, proven: true, reads: 3, consumed: int64(5)},
-		{name: "under compose", cmd: utils.DockerCompose, reads: 0, consumed: int64(5)},
-		{name: "under compose, under the switch", cmd: utils.DockerCompose, proven: true, reads: 0},
+		{name: "natively, under the switch", cmd: utils.Native, goos: "linux", proven: true, reads: 3, consumed: int64(5)},
+		{name: "under compose", cmd: utils.DockerCompose, goos: "linux", reads: 0, consumed: int64(5)},
+		{name: "under compose, under the switch on linux", cmd: utils.DockerCompose, goos: "linux", proven: true, reads: 0, consumed: int64(5)},
+		{name: "under compose, under the switch on darwin", cmd: utils.DockerCompose, goos: "darwin", proven: true, reads: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			provenDockerGOOS = tc.goos
 			if tc.proven {
 				provenOn(t)
 			} else {
@@ -160,7 +164,11 @@ func TestUnderComposeTheAccountIsTheRunsOnlyRead(t *testing.T) {
 			instr.runUntilReady = tc.cmd == utils.DockerCompose
 			instr.consumedReads = [][]models.MockState{{{Name: "mock-0"}, {Name: "mock-1"}, {Name: "mock-6"}}, {{Name: "mock-3"}, {Name: "mock-0"}, {Name: "mock-5"}}}
 			instr.windows, instr.runsOn = w, runsOnForGood
-			instr.leftOutcome = models.MockOutcome{Consumed: []models.MockState{{Name: "mock-0"}, {Name: "mock-1"}, {Name: "mock-6"}, {Name: "mock-3"}, {Name: "mock-5"}}, Windows: w}
+			instr.leftOutcome = models.MockOutcome{
+				Settled:  true,
+				Consumed: []models.MockState{{Name: "mock-0"}, {Name: "mock-1"}, {Name: "mock-6"}, {Name: "mock-3"}, {Name: "mock-5"}},
+				Windows:  w,
+			}
 			cfg := instrConfig(instr, tc.cmd, command)
 			cfg.Path, cfg.Mock.OnMiss = keployDir, "fail"
 			utils.ErrCode = 0

@@ -353,26 +353,59 @@ func TestRecord_AfterMockInsertGetsTheDocumentInMocksYAML(t *testing.T) {
 	}
 }
 
-// Under the proven switch keploy mock record refuses every docker command
-// before anything starts, in a build that judges records too. The compose
-// close path (drainTrailingMocks, agentHolds false) only says it cannot
-// confirm the recording whole and charges no capture loss because of this:
-// were a compose record let through under the switch, a recording short of
-// its tail would be promoted with no test charged. The instrumentation and
-// the mock DB are nil here: anything the record touched would panic.
-func TestARecordUnderTheSwitchRefusesEveryDockerCommandBeforeAnythingStarts(t *testing.T) {
+// Under the proven switch keploy mock record refuses unsupported docker
+// commands before anything starts: every docker command on unjudged OSS builds
+// and on non-Linux hosts, plus docker start and --from-container on Linux.
+// On Linux, judged builds (keploy enterprise) allow docker run and docker
+// compose past refuseProvenDocker. The instrumentation and mock DB are nil
+// here: any refused command that touched them would panic.
+func TestARecordUnderTheSwitchRefusesUnsupportedDockerCommandsBeforeAnythingStarts(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
-	for _, judged := range []bool{false, true} {
-		if judged {
-			JudgeRecords()
-			t.Cleanup(func() { recordsJudged.Store(false) })
+	origGOOS := provenDockerGOOS
+	t.Cleanup(func() { provenDockerGOOS = origGOOS })
+
+	allKinds := []utils.CmdType{utils.DockerCompose, utils.DockerRun, utils.DockerStart, utils.FromContainer}
+
+	// Unjudged OSS build: refuses every docker command on Linux too.
+	provenDockerGOOS = "linux"
+	recordsJudged.Store(false)
+	for _, kind := range allKinds {
+		cfg := &config.Config{CommandType: string(kind), Command: "docker compose up"}
+		cfg.Mock.Name = "e2e"
+		err := New(zap.NewNop(), nil, nil, nil, nil, nil, cfg).Record(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "runs the test command natively in this release") {
+			t.Fatalf("unjudged linux: %s record under the switch was not refused before it started: %v", kind, err)
 		}
-		for _, kind := range []utils.CmdType{utils.DockerCompose, utils.DockerRun, utils.DockerStart, utils.FromContainer} {
+	}
+
+	// Judged build: Linux lifts docker-run and docker-compose, keeps
+	// docker-start and --from-container refused; non-Linux refuses all four.
+	JudgeRecords()
+	t.Cleanup(func() { recordsJudged.Store(false) })
+
+	for _, kind := range []utils.CmdType{utils.DockerRun, utils.DockerCompose} {
+		cfg := &config.Config{CommandType: string(kind), Command: "docker compose up"}
+		svc := New(zap.NewNop(), nil, nil, nil, nil, nil, cfg).(*mockService)
+		if err := svc.refuseProvenDocker("record"); err != nil {
+			t.Fatalf("judged linux: %s record should be allowed past refuseProvenDocker, got: %v", kind, err)
+		}
+	}
+	for _, kind := range []utils.CmdType{utils.DockerStart, utils.FromContainer} {
+		cfg := &config.Config{CommandType: string(kind), Command: "docker start app"}
+		cfg.Mock.Name = "e2e"
+		err := New(zap.NewNop(), nil, nil, nil, nil, nil, cfg).Record(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "runs the test command natively in this release") {
+			t.Fatalf("judged linux: %s record must remain refused before it starts: %v", kind, err)
+		}
+	}
+	for _, goos := range []string{"darwin", "windows"} {
+		provenDockerGOOS = goos
+		for _, kind := range allKinds {
 			cfg := &config.Config{CommandType: string(kind), Command: "docker compose up"}
 			cfg.Mock.Name = "e2e"
 			err := New(zap.NewNop(), nil, nil, nil, nil, nil, cfg).Record(context.Background())
 			if err == nil || !strings.Contains(err.Error(), "runs the test command natively in this release") {
-				t.Fatalf("judged %v: a %s record under the switch was not refused before it started: %v", judged, kind, err)
+				t.Fatalf("judged %s: %s record must remain refused before it starts: %v", goos, kind, err)
 			}
 		}
 	}

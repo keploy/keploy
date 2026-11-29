@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"time"
 
@@ -208,14 +209,25 @@ func (m *mockService) setName() string {
 // bound is the right trade.
 const agentEpilogueTimeout = 10 * time.Second
 
-// refuseProvenDocker refuses a docker command (docker compose, docker run,
-// docker start) under the proven switch, before anything starts. Inside a
-// container keploy cannot tell which process runs the tests (a test
-// process's claim is refused), and under compose the agent stops with the
-// project, before a record can read what each test did: a run that could
-// only end unjudged is refused up front instead.
+// provenDockerGOOS is the host OS for proven Docker support; var for tests.
+var provenDockerGOOS = runtime.GOOS
+
+// refuseProvenDocker refuses unsupported docker commands under the proven
+// switch, before anything starts. On Linux, judged builds (keploy enterprise,
+// which wires container run-membership, in-container clock/launcher, and
+// per-test judging) support `docker run` and `docker compose` (one worker at a
+// time). Unjudged OSS builds, `--from-container`, `docker start`, and non-Linux
+// hosts stay refused until their lifts.
 func (m *mockService) refuseProvenDocker(verb string) error {
-	if !provenswitch.On() || !utils.IsDockerCmd(utils.CmdType(m.config.CommandType)) {
+	if !provenswitch.On() {
+		return nil
+	}
+	kind := utils.CmdType(m.config.CommandType)
+	if m.config.FromContainer == "" && !utils.IsDockerCmd(kind) {
+		return nil
+	}
+	judged := (verb == "record" && recordsJudged.Load()) || (verb == "replay" && replaysJudged.Load())
+	if m.config.FromContainer == "" && provenDockerGOOS == "linux" && judged && (kind == utils.DockerRun || kind == utils.DockerCompose) {
 		return nil
 	}
 	return fmt.Errorf("keploy mock %[1]s with %[2]s runs the test command natively in this release: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+

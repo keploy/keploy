@@ -569,11 +569,45 @@ func TestAReplayWhoseAgentDiedSaysSo(t *testing.T) {
 	require.NotContains(t, err.Error(), "could not read")
 }
 
-// Under the switch a docker compose command is refused before anything
-// starts, by the record and the replay alike: keploy cannot tell which
-// process runs its tests, or read what each did.
-func TestComposeIsRefusedUnderTheSwitch(t *testing.T) {
+// Under the switch unsupported docker commands (non-Linux docker compose/run,
+// plus --from-container and docker start on every OS) are refused before
+// anything starts, by record and replay alike. On Linux, judged builds allow
+// docker compose and docker run past refuseProvenDocker.
+func TestUnsupportedDockerIsRefusedUnderTheSwitch(t *testing.T) {
 	provenOn(t)
+	origGOOS := provenDockerGOOS
+	t.Cleanup(func() { provenDockerGOOS = origGOOS })
+
+	// Linux judged replay allows DockerCompose and DockerRun past refuseProvenDocker.
+	provenDockerGOOS = "linux"
+	for _, kind := range []utils.CmdType{utils.DockerCompose, utils.DockerRun} {
+		svc := &mockService{config: &config.Config{CommandType: string(kind)}}
+		require.NoError(t, svc.refuseProvenDocker("replay"), "linux judged %s replay", kind)
+	}
+
+	// An unjudged Linux build (OSS without JudgeReplays) must still refuse both
+	// DockerRun and DockerCompose on replay so mutating replaysJudged.Load() is caught.
+	t.Run("unjudged linux refuses docker", func(t *testing.T) {
+		prev := replaysJudged.Swap(false)
+		t.Cleanup(func() { replaysJudged.Store(prev) })
+		for _, kind := range []utils.CmdType{utils.DockerCompose, utils.DockerRun} {
+			svc := &mockService{config: &config.Config{CommandType: string(kind)}}
+			require.ErrorContains(t, svc.refuseProvenDocker("replay"), "keploy mock replay with KEPLOY_PROVEN runs the test command natively", "unjudged linux %s replay", kind)
+		}
+	})
+
+	// Linux still refuses FromContainer and DockerStart before anything starts.
+	for _, kind := range []utils.CmdType{utils.FromContainer, utils.DockerStart} {
+		instr := newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})
+		err := replayErr(t, instr, kind)
+		require.ErrorContains(t, err, "keploy mock replay with KEPLOY_PROVEN runs the test command natively")
+		runs, hits := instr.counts()
+		require.Zero(t, runs, "the %s command was started", kind)
+		require.Zero(t, hits, "the agent was waited for")
+	}
+
+	// Non-Linux hosts still refuse DockerCompose before anything starts.
+	provenDockerGOOS = "darwin"
 	instr := newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	err := replayErr(t, instr, utils.DockerCompose)
 	require.ErrorContains(t, err, "keploy mock replay with KEPLOY_PROVEN runs the test command natively")
@@ -758,12 +792,20 @@ func TestPoolSlices(t *testing.T) {
 	require.Empty(t, unknown)
 }
 
-// Under the switch docker run is refused like compose: keploy cannot tell
-// which process in the container runs the tests.
-func TestDockerRunIsRefusedUnderTheSwitch(t *testing.T) {
+// Under the switch on Linux, judged builds allow docker run; non-Linux hosts
+// and docker start remain refused before anything starts.
+func TestDockerRunUnderTheSwitch(t *testing.T) {
 	provenOn(t)
+	origGOOS := provenDockerGOOS
+	t.Cleanup(func() { provenDockerGOOS = origGOOS })
+
+	provenDockerGOOS = "linux"
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
-	err := replayErr(t, instr, utils.DockerRun)
+	require.NoError(t, replayErr(t, instr, utils.DockerRun))
+
+	provenDockerGOOS = "darwin"
+	instrDarwin := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+	err := replayErr(t, instrDarwin, utils.DockerRun)
 	require.ErrorContains(t, err, "inside a container keploy cannot tell which process runs the tests")
 }
 
