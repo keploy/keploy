@@ -2,15 +2,133 @@ package conn
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync/atomic"
 
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
+
+// DefaultMaxTestCaseAssetBytes is the default per-asset byte cap (256 MiB)
+// used for streamed multipart capture when neither KEPLOY_MAX_TESTCASE_ASSET_BYTES
+// nor a server-advertised limit is set.
+const DefaultMaxTestCaseAssetBytes int64 = 256 << 20
+
+// MultipartCaptureFramingHeadroom is added on top of the asset cap when
+// bounding the full multipart/form-data wire stream so boundary framing and
+// small text fields beside a max-size file part still fit.
+const MultipartCaptureFramingHeadroom int64 = 2 << 20
+
+var (
+	// serverAssetCapState holds -1 when unknown, 0 when the server advertised
+	// unlimited, or >0 for the server-advertised positive cap (single atomic to
+	// prevent torn reads between known/value).
+	serverAssetCapState atomic.Int64
+	configuredSpoolDir  atomic.Value // stores string
+)
+
+func init() {
+	serverAssetCapState.Store(-1)
+}
+
+// SetServerMaxTestCaseAssetBytes records the server-advertised per-asset cap
+// from X-Keploy-Upload-Accepts (testcase-assets;max-bytes=<N>). When known and
+// positive (e.g. SaaS 16 MiB), the agent uses it as the default spool cap and
+// enforces client-can-only-lower semantics. When known and 0 (self-hosted
+// unlimited), the agent defaults to unlimited unless KEPLOY_MAX_TESTCASE_ASSET_BYTES
+// sets a positive lower bound. Pass known=false to clear.
+func SetServerMaxTestCaseAssetBytes(limit int64, known bool) {
+	if !known || limit < 0 {
+		serverAssetCapState.Store(-1)
+		return
+	}
+	serverAssetCapState.Store(limit)
+}
+
+// MultipartSpoolCapBytes returns the effective per-asset cap (in bytes) for
+// streamed multipart capture, or 0 for unlimited.
+//
+// Resolution order:
+//   - Server cap advertised (X-Keploy-Upload-Accepts): if positive (e.g. SaaS
+//     16 MiB), the env var can only lower it (0 or higher values clamp to the
+//     server cap); if 0 (self-hosted unlimited), unset or 0 yields 0 while a
+//     positive env var lowers it.
+//   - No server cap advertised (standalone OSS / pre-handshake):
+//     KEPLOY_MAX_TESTCASE_ASSET_BYTES=0 yields 0 (unlimited), positive yields
+//     that cap, and unset/invalid yields DefaultMaxTestCaseAssetBytes (256 MiB).
+func MultipartSpoolCapBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("KEPLOY_MAX_TESTCASE_ASSET_BYTES"))
+	envSet := false
+	var envVal int64
+	if raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+			envSet = true
+			envVal = n
+		}
+	}
+
+	if srv := serverAssetCapState.Load(); srv >= 0 {
+		if srv > 0 {
+			if envSet && envVal > 0 && envVal < srv {
+				return envVal
+			}
+			return srv
+		}
+		// Server advertised 0 (unlimited): client can still lower with >0.
+		if envSet && envVal > 0 {
+			return envVal
+		}
+		return 0
+	}
+
+	if envSet {
+		return envVal
+	}
+	return DefaultMaxTestCaseAssetBytes
+}
+
+// SetSpoolDir configures an explicit on-disk directory (for example inside
+// keploy's recording data directory) for multipart spool and extracted part
+// temp files. Pass "" to clear.
+func SetSpoolDir(dir string) {
+	configuredSpoolDir.Store(strings.TrimSpace(dir))
+}
+
+// SpoolTempDir returns a writable directory for multipart spool and extracted
+// part temp files. On Linux distros where /tmp is tmpfs (RAM-backed), using
+// /tmp would charge multi-hundred-MiB spools to RAM/cgroup memory, so when
+// neither KEPLOY_SPOOL_DIR, SetSpoolDir, nor an explicit TMPDIR env var is
+// set, it prefers an on-disk directory under $HOME/.keploy/spool before
+// falling back to os.TempDir().
+func SpoolTempDir() string {
+	candidates := make([]string, 0, 4)
+	if envDir := strings.TrimSpace(os.Getenv("KEPLOY_SPOOL_DIR")); envDir != "" {
+		candidates = append(candidates, envDir)
+	}
+	if v, ok := configuredSpoolDir.Load().(string); ok && v != "" {
+		candidates = append(candidates, v)
+	}
+	if tmpEnv := strings.TrimSpace(os.Getenv("TMPDIR")); tmpEnv != "" {
+		candidates = append(candidates, tmpEnv)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".keploy", "spool"))
+	}
+	for _, dir := range candidates {
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
 
 // MaxTestCaseBodySize is the most of one body, a request's or a response's,
 // that the HTTP/1 ingress holds to record an exchange as a test case: half of
@@ -21,7 +139,9 @@ const MaxTestCaseBodySize = MaxTestCaseSize / 2
 
 // SizeLimit is one of keploy's limits on what one test case holds: an exchange
 // over it is forwarded as ever, and not recorded as a test case
-// (NoteOverSizeLimit). Neither can be changed by a flag or a setting.
+// (NoteOverSizeLimit). TestCaseLimit and BodyLimit are fixed;
+// MultipartSpoolLimit is controlled by KEPLOY_MAX_TESTCASE_ASSET_BYTES (0 = no
+// limit) and bounded by any server-advertised asset cap.
 type SizeLimit int
 
 const (
@@ -34,24 +154,47 @@ const (
 	// BodyLimit: a request's or a response's body, as the HTTP/1 ingress
 	// reads it, over MaxTestCaseBodySize.
 	BodyLimit
+	// MultipartSpoolLimit: a disk-spooled multipart/form-data request body
+	// over the configured KEPLOY_MAX_TESTCASE_ASSET_BYTES cap (plus framing
+	// headroom), or over the server's advertised asset cap.
+	MultipartSpoolLimit
 )
 
 // Bytes is the limit's size in bytes.
 func (l SizeLimit) Bytes() int {
-	if l == BodyLimit {
+	switch l {
+	case BodyLimit:
 		return MaxTestCaseBodySize
+	case MultipartSpoolLimit:
+		capBytes := MultipartSpoolCapBytes()
+		if capBytes <= 0 {
+			return 0
+		}
+		if capBytes > math.MaxInt {
+			return math.MaxInt
+		}
+		return int(capBytes)
+	default:
+		return MaxTestCaseSize
 	}
-	return MaxTestCaseSize
 }
 
 // Why is why the recording's console says an exchange over l is not recorded
 // (models.NotRecordedCall.Why): one sentence for every exchange over l, so the
 // console says a call over it once, and counts its repeats.
 func (l SizeLimit) Why() string {
-	if l == BodyLimit {
+	switch l {
+	case BodyLimit:
 		return "its request or response body is over " + mib(l.Bytes()) + ", the most of one body keploy reads to record a test case"
+	case MultipartSpoolLimit:
+		capBytes := MultipartSpoolCapBytes()
+		if capBytes <= 0 {
+			capBytes = DefaultMaxTestCaseAssetBytes
+		}
+		return "its multipart request body is over " + mib64(capBytes) + ", the multipart asset spool limit (configure KEPLOY_MAX_TESTCASE_ASSET_BYTES; 0 means no limit)"
+	default:
+		return "its request and response together, as keploy holds them, are over " + mib(l.Bytes()) + ", the most keploy records in one test case"
 	}
-	return "its request and response together, as keploy holds them, are over " + mib(l.Bytes()) + ", the most keploy records in one test case"
 }
 
 // overSizeWarnEvery is how often, past the first, a request over a size limit
@@ -60,6 +203,10 @@ const overSizeWarnEvery = 1024
 
 // mib is n bytes in mebibytes, as a limit is said: "5 MiB", "2.5 MiB".
 func mib(n int) string {
+	return mib64(int64(n))
+}
+
+func mib64(n int64) string {
 	return strconv.FormatFloat(float64(n)/(1<<20), 'f', -1, 64) + " MiB"
 }
 

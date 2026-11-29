@@ -409,7 +409,10 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 	// nothing is to come. One func for both ways out, so the deferred one
 	// cannot drift from the order a row holds (lossCounted, with a pause the
 	// exchange is lost to). Run again, each step is a no-op.
+	var activeReqCapture *captureBuffer
 	leave := func() {
+		activeReqCapture.Cleanup()
+		activeReqCapture = nil
 		countPause()
 		if lossCounted != nil {
 			lossCounted()
@@ -691,7 +694,12 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 			req.Header.Set("Connection", "close")
 		}
 
-		reqCapture = newCaptureBuffer(maxHTTPBodyCaptureBytes)
+		if captureEligible && isStreamingMultipartRequest(req) {
+			reqCapture = newMultipartCaptureBuffer(multipartCaptureLimit())
+		} else {
+			reqCapture = newCaptureBuffer(maxHTTPBodyCaptureBytes)
+		}
+		activeReqCapture = reqCapture
 		if captureEligible && req.Body != nil && req.Body != http.NoBody {
 			req.Body = newTeeReadCloser(req.Body, reqCapture)
 		}
@@ -1030,11 +1038,25 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 			// ends the exchange's building note (noted as its answer's end
 			// was found): a stop's drain waits for that note, so the
 			// summary it lets be read holds the count.
-			hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			if reqCapture.SpoolErr() != nil && !respCapture.Truncated() {
+				logger.Error("Skipping HTTP multipart capture because disk spool failed",
+					zap.Error(reqCapture.SpoolErr()),
+					zap.Int64("request_bytes_seen", reqCapture.Total()),
+					zap.Any("metadata", utils.GetReqMeta(ctx, req)),
+					zap.Int("status_code", resp.StatusCode),
+				)
+				hooksUtils.TellNotRecorded(ctx, req, "failed to spool multipart request body to disk: "+reqCapture.SpoolErr().Error())
+				syncMock.FromContextOrGlobal(ctx).NoteNotCaptured()
+			} else if reqCapture.OverMultipartLimit() && !respCapture.Truncated() {
+				hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.MultipartSpoolLimit)
+			} else {
+				hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			}
 			shouldCapture = false
 		}
 
 		if !shouldCapture {
+			reqCapture.Cleanup()
 			leave()
 			if forceCloseMode || pressureCloseMode {
 				if requestCut {
@@ -1057,7 +1079,23 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 		// Snapshot all values the goroutine needs — avoid closing over
 		// loop variables even though the loop exits after one iteration
 		// in sync/sampling mode (defensive against future changes).
-		reqBodyBytes := reqCapture.Bytes()
+		var reqSpooled io.ReadCloser
+		var reqBodyBytes []byte
+		if reqCapture.IsSpooled() {
+			var spoolErr error
+			reqSpooled, spoolErr = reqCapture.TakeSpooledReader()
+			if spoolErr != nil {
+				logger.Error("Failed to rewind spooled multipart request body for capture", zap.Error(spoolErr))
+				reqCapture.Cleanup()
+				leave()
+				if forceCloseMode || pressureCloseMode {
+					return
+				}
+				continue
+			}
+		} else {
+			reqBodyBytes = reqCapture.Bytes()
+		}
 		respBodyBytes := respCapture.Bytes()
 		reqBytesTotal := reqCapture.Total()
 		respBytesTotal := respCapture.Total()
@@ -1079,50 +1117,88 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 			defer pm.captures.Done()
 			defer built()
 			defer capturedWin.Close() // once the capture has decided it, or skipped it
-			exchangeCaptureSize, err := capturedExchangeSize(capturedReq, capturedResp, reqBodyBytes, respBodyBytes)
-			if err != nil {
-				logger.Error("Failed to estimate combined captured exchange size. This indicates an internal capture error; report it if it persists.",
-					zap.Error(err),
-					zap.Int64("request_bytes_seen", reqBytesTotal),
-					zap.Int64("response_bytes_seen", respBytesTotal),
-				)
-				return
-			}
-			if exchangeCaptureSize > maxHTTPCombinedCaptureBytes {
-				logger.Debug("Skipping HTTP capture because combined request and response exceeded capture budget",
-					zap.Int("capture_budget_bytes", maxHTTPCombinedCaptureBytes),
-					zap.Int("captured_exchange_bytes", exchangeCaptureSize),
-					zap.Int64("request_bytes_seen", reqBytesTotal),
-					zap.Int64("response_bytes_seen", respBytesTotal),
-					zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
-					zap.Int("status_code", capturedResp.StatusCode),
-				)
-				// Counted and told before the deferred window close and
-				// note's end let a stop's drain read the summary.
-				hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
-				return
+			if reqSpooled != nil {
+				// tempFileReadCloser.Close is idempotent via sync.Once, so keeping
+				// this defer armed guarantees zero FD/temp-file leaks even if
+				// dumpCapturedResponse or ParseHTTPResponse returns early.
+				defer func() { _ = reqSpooled.Close() }()
 			}
 
-			// Capture parsing is best-effort: the exchange has already been
-			// proxied successfully, so parse failures just skip the test case.
-			reqData, err := dumpCapturedRequest(capturedReq, reqBodyBytes)
-			if err != nil {
-				logger.Error("Failed to dump captured request. This indicates an internal capture error; report it if it persists.",
-					zap.Error(err),
-					zap.Int64("request_bytes_seen", reqBytesTotal),
-					zap.Int("captured_request_bytes", len(reqBodyBytes)),
-				)
-				return
-			}
+			var parsedHTTPReq *http.Request
+			if reqSpooled != nil {
+				// Spooled multipart/form-data request: only check response
+				// body against maxHTTPCombinedCaptureBytes and parse headers
+				// alone so multi-hundred-MiB multipart bodies stream directly
+				// into CaptureHook without buffering in RAM.
+				if len(respBodyBytes) > maxHTTPCombinedCaptureBytes {
+					logger.Debug("Skipping HTTP capture because response exceeded capture budget",
+						zap.Int("capture_budget_bytes", maxHTTPCombinedCaptureBytes),
+						zap.Int64("response_bytes_seen", respBytesTotal),
+						zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
+						zap.Int("status_code", capturedResp.StatusCode),
+					)
+					hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+					return
+				}
+				reqHeaderData, err := dumpCapturedRequestHeaders(capturedReq)
+				if err != nil {
+					logger.Error("Failed to dump captured multipart request headers.", zap.Error(err))
+					return
+				}
+				parsedHTTPReq, err = pkg.ParseHTTPRequest(reqHeaderData)
+				if err != nil {
+					logger.Error("Failed to parse captured multipart request headers.", zap.Error(err))
+					return
+				}
+				parsedHTTPReq.Body = reqSpooled
+				parsedHTTPReq.ContentLength = reqBytesTotal
+				parsedHTTPReq.TransferEncoding = nil
+			} else {
+				exchangeCaptureSize, err := capturedExchangeSize(capturedReq, capturedResp, reqBodyBytes, respBodyBytes)
+				if err != nil {
+					logger.Error("Failed to estimate combined captured exchange size. This indicates an internal capture error; report it if it persists.",
+						zap.Error(err),
+						zap.Int64("request_bytes_seen", reqBytesTotal),
+						zap.Int64("response_bytes_seen", respBytesTotal),
+					)
+					return
+				}
+				if exchangeCaptureSize > maxHTTPCombinedCaptureBytes {
+					logger.Debug("Skipping HTTP capture because combined request and response exceeded capture budget",
+						zap.Int("capture_budget_bytes", maxHTTPCombinedCaptureBytes),
+						zap.Int("captured_exchange_bytes", exchangeCaptureSize),
+						zap.Int64("request_bytes_seen", reqBytesTotal),
+						zap.Int64("response_bytes_seen", respBytesTotal),
+						zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
+						zap.Int("status_code", capturedResp.StatusCode),
+					)
+					// Counted and told before the deferred window close and
+					// note's end let a stop's drain read the summary.
+					hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+					return
+				}
 
-			parsedHTTPReq, err := pkg.ParseHTTPRequest(reqData)
-			if err != nil {
-				logger.Error("Failed to parse captured request for testcase. Verify the client is sending valid HTTP if this persists.",
-					zap.Error(err),
-					zap.Int("captured_request_dump_bytes", len(reqData)),
-					zap.Int64("request_bytes_seen", reqBytesTotal),
-				)
-				return
+				// Capture parsing is best-effort: the exchange has already been
+				// proxied successfully, so parse failures just skip the test case.
+				reqData, err := dumpCapturedRequest(capturedReq, reqBodyBytes)
+				if err != nil {
+					logger.Error("Failed to dump captured request. This indicates an internal capture error; report it if it persists.",
+						zap.Error(err),
+						zap.Int64("request_bytes_seen", reqBytesTotal),
+						zap.Int("captured_request_bytes", len(reqBodyBytes)),
+					)
+					return
+				}
+
+				parsedHTTPReq, err = pkg.ParseHTTPRequest(reqData)
+				if err != nil {
+					logger.Error("Failed to parse captured request for testcase. Verify the client is sending valid HTTP if this persists.",
+						zap.Error(err),
+						zap.Int("captured_request_dump_bytes", len(reqData)),
+						zap.Int64("request_bytes_seen", reqBytesTotal),
+					)
+					return
+				}
 			}
 
 			respData, err := dumpCapturedResponse(capturedResp, parsedHTTPReq, respBodyBytes)
@@ -1516,8 +1592,12 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 	// win.Close: the count is in before the window's close lets a stop's
 	// drain end and its summary read the count, as the synchronous loop's
 	// countPause.
+	var activeReqCapture *captureBuffer
 	countCut := func() {}
-	defer func() { countCut() }()
+	defer func() {
+		activeReqCapture.Cleanup()
+		countCut()
+	}()
 
 	for {
 		iterStart := clockNow()
@@ -1769,7 +1849,12 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			}
 		}
 		if captureEligible && preBufferedReqBody == nil && req.Body != nil && req.Body != http.NoBody {
-			reqCapture = newCaptureBuffer(maxHTTPBodyCaptureBytes)
+			if isStreamingMultipartRequest(req) {
+				reqCapture = newMultipartCaptureBuffer(multipartCaptureLimit())
+			} else {
+				reqCapture = newCaptureBuffer(maxHTTPBodyCaptureBytes)
+			}
+			activeReqCapture = reqCapture
 			req.Body = newTeeReadCloser(req.Body, reqCapture)
 		}
 
@@ -2143,7 +2228,19 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				zap.Int64("response_bytes_seen", respCapture.Total()),
 				zap.Any("metadata", utils.GetReqMeta(ctx, req)),
 				zap.Int("status_code", resp.StatusCode))
-			hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			if reqCapture != nil && reqCapture.SpoolErr() != nil && !respTeeTruncated {
+				logger.Error("Skipping HTTP multipart capture because disk spool failed",
+					zap.Error(reqCapture.SpoolErr()),
+					zap.Int64("request_bytes_seen", reqCapture.Total()),
+					zap.Any("metadata", utils.GetReqMeta(ctx, req)),
+					zap.Int("status_code", resp.StatusCode))
+				hooksUtils.TellNotRecorded(ctx, req, "failed to spool multipart request body to disk: "+reqCapture.SpoolErr().Error())
+				syncMock.FromContextOrGlobal(ctx).NoteNotCaptured()
+			} else if reqCapture != nil && reqCapture.OverMultipartLimit() && !respTeeTruncated {
+				hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.MultipartSpoolLimit)
+			} else {
+				hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			}
 		}
 		if captureEligible && !reqTeeTruncated && !respTeeTruncated {
 			// Noted as the answer's end was found (markEnd), before the
@@ -2163,13 +2260,34 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				return
 			}
 
-			var reqBodyBytes []byte
+			var (
+				reqSpooled   io.ReadCloser
+				reqBodyBytes []byte
+			)
 			switch {
 			case preBufferedReqBody != nil:
 				reqBodyBytes = preBufferedReqBody
+			case reqCapture != nil && reqCapture.IsSpooled():
+				var spoolErr error
+				reqSpooled, spoolErr = reqCapture.TakeSpooledReader()
+				if spoolErr != nil {
+					reqCapture.Cleanup()
+					releaseCaptureSlot()
+					win.Close()
+					win = nil
+					building.end()
+					if req.Close || resp.Close || clientGone {
+						if !requestWhole && releaseSlot != nil {
+							releaseSlot()
+						}
+						return
+					}
+					continue
+				}
 			case reqCapture != nil:
 				reqBodyBytes = reqCapture.Bytes()
 			}
+			reqBytesTotal := reqCapture.Total()
 			var respBodyBytes []byte
 			if respCapture != nil {
 				respBodyBytes = respCapture.Bytes()
@@ -2192,31 +2310,55 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				defer built()
 				defer releaseCaptureSlot()
 				defer capturedWin.Close() // once the capture has decided it, or skipped it
-
-				exchSize, err := capturedExchangeSize(capturedReq, capturedResp, reqBodyBytes, respBodyBytes)
-				if err != nil {
-					return
-				}
-				if exchSize > maxHTTPCombinedCaptureBytes {
-					// Counted and told, as a body past the budget is,
-					// before the deferred window close and note's end let
-					// a stop's drain read the summary.
-					logger.Debug("Skipping HTTP capture because combined request and response exceeded capture budget",
-						zap.Int("capture_budget_bytes", maxHTTPCombinedCaptureBytes),
-						zap.Int("captured_exchange_bytes", exchSize),
-						zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
-						zap.Int("status_code", capturedResp.StatusCode))
-					hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
-					return
+				if reqSpooled != nil {
+					// tempFileReadCloser.Close is idempotent via sync.Once, so
+					// keeping this defer armed prevents any leak on early return.
+					defer func() { _ = reqSpooled.Close() }()
 				}
 
-				reqData, err := dumpCapturedRequest(capturedReq, reqBodyBytes)
-				if err != nil {
-					return
-				}
-				parsedReq, err := pkg.ParseHTTPRequest(reqData)
-				if err != nil {
-					return
+				var parsedReq *http.Request
+				if reqSpooled != nil {
+					if len(respBodyBytes) > maxHTTPCombinedCaptureBytes {
+						hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+						return
+					}
+					reqHeaderData, err := dumpCapturedRequestHeaders(capturedReq)
+					if err != nil {
+						return
+					}
+					parsedReq, err = pkg.ParseHTTPRequest(reqHeaderData)
+					if err != nil {
+						return
+					}
+					parsedReq.Body = reqSpooled
+					parsedReq.ContentLength = reqBytesTotal
+					parsedReq.TransferEncoding = nil
+				} else {
+					exchSize, err := capturedExchangeSize(capturedReq, capturedResp, reqBodyBytes, respBodyBytes)
+					if err != nil {
+						return
+					}
+					if exchSize > maxHTTPCombinedCaptureBytes {
+						// Counted and told, as a body past the budget is,
+						// before the deferred window close and note's end let
+						// a stop's drain read the summary.
+						logger.Debug("Skipping HTTP capture because combined request and response exceeded capture budget",
+							zap.Int("capture_budget_bytes", maxHTTPCombinedCaptureBytes),
+							zap.Int("captured_exchange_bytes", exchSize),
+							zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
+							zap.Int("status_code", capturedResp.StatusCode))
+						hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+						return
+					}
+
+					reqData, err := dumpCapturedRequest(capturedReq, reqBodyBytes)
+					if err != nil {
+						return
+					}
+					parsedReq, err = pkg.ParseHTTPRequest(reqData)
+					if err != nil {
+						return
+					}
 				}
 				respData, err := dumpCapturedResponse(capturedResp, parsedReq, respBodyBytes)
 				if err != nil {
@@ -2238,6 +2380,8 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		if win != nil && lossCounted != nil {
 			lossCounted()
 		}
+		reqCapture.Cleanup()
+		activeReqCapture = nil
 		win.Close()
 		win = nil
 		building.end()

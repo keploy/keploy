@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -197,8 +198,54 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	decodes := &decodeRoom{fn: DecodeReserve(ctx)}
 	defer decodes.giveBack()
 
-	var reqBody []byte
-	if req.Body != nil { // Read
+	var (
+		reqBody    []byte
+		reqDecoded int
+		formData   []models.FormData
+		sent       bool // the test case was handed on t
+	)
+	contentType := req.Header.Get("Content-Type")
+	isMultipartCT := strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/form-data")
+	isStreamingMultipart := req.Body != nil &&
+		req.Header.Get("Content-Encoding") == "" &&
+		isMultipartCT
+
+	if isStreamingMultipart {
+		// IsFiltered inspects only headers/URL/method, so check it before
+		// streaming a potentially multi-hundred-MiB multipart body to disk.
+		if IsFiltered(logger, req, opts) {
+			_ = req.Body.Close()
+			logger.Debug("The request is a filtered request")
+			return
+		}
+		if strings.Contains(contentType, ";") {
+			req.Header.Set("Content-Type", "multipart/form-data")
+		}
+		cr := &countingBodyReader{r: req.Body}
+		// The file parts go to disk; the other parts' values are the test
+		// case's, held in memory, so together they get the test case's
+		// budget. One over it leaves the exchange out, counted: kept
+		// without a part, the test case would replay a request the app
+		// was never sent.
+		var extractErr error
+		formData, extractErr = ExtractFormDataFromReader(logger, cr, contentType, MaxTestCaseSize)
+		reqDecoded = formValueBytes(formData)
+		_ = req.Body.Close()
+		if errors.Is(extractErr, ErrFormValuesOverLimit) {
+			logger.Error("HTTP test case data exceeds 5MB limit, skipping capture",
+				zap.Int("formValueLimit", MaxTestCaseSize),
+				zap.Any("metadata", utils.GetReqMeta(ctx, req)))
+			// The filters were read above, before the Content-Type was cut
+			// to its media type: not again.
+			noteOverSizeLimit(ctx, logger, req, TestCaseLimit)
+			return
+		}
+		defer func() {
+			if !sent {
+				RemoveFormFiles(logger, formData)
+			}
+		}()
+	} else if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
@@ -237,30 +284,29 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		return
 	}
 
-	if IsFiltered(logger, req, opts) {
-		logger.Debug("The request is a filtered request")
-		return
-	}
-	// The request body decoded, before it is taken apart below: what
-	// BodiesDecoded is told the test case holds of it, at most.
-	reqDecoded := len(reqBody)
-	var formData []models.FormData
-	sent := false // the test case was handed on t
-	if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, ";")
-		if len(parts) > 1 {
-			req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
+	if !isStreamingMultipart {
+		if IsFiltered(logger, req, opts) {
+			logger.Debug("The request is a filtered request")
+			return
 		}
-		formData = ExtractFormData(logger, reqBody, contentType)
-		reqBody = []byte{}
-		// The files the parts were written to are the test case's: the
-		// stream it is sent on deletes them (routes/record.go). One left out
-		// below is sent nowhere, and nothing else knows of its files.
-		defer func() {
-			if !sent {
-				RemoveFormFiles(logger, formData)
+		// The request body decoded, before it is taken apart below: what
+		// BodiesDecoded is told the test case holds of it, at most.
+		reqDecoded = len(reqBody)
+		if isMultipartCT {
+			if strings.Contains(contentType, ";") {
+				req.Header.Set("Content-Type", "multipart/form-data")
 			}
-		}()
+			formData = ExtractFormData(logger, reqBody, contentType)
+			reqBody = []byte{}
+			// The files the parts were written to are the test case's: the
+			// stream it is sent on deletes them (routes/record.go). One left out
+			// below is sent nowhere, and nothing else knows of its files.
+			defer func() {
+				if !sent {
+					RemoveFormFiles(logger, formData)
+				}
+			}()
+		}
 	}
 
 	if resp.Header.Get("Content-Encoding") != "" {
@@ -282,12 +328,19 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		}
 	}
 
-	// Check if combined request and response size exceeds 5MB limit (after decompression)
-	totalSize := len(reqBody) + len(respBody)
+	// Check if combined request and response size exceeds 5MB limit (after decompression).
+	// A streamed multipart body's field values are what the test case holds
+	// of it (its files are on disk): they count with the response.
+	formValues := 0
+	if isStreamingMultipart {
+		formValues = formValueBytes(formData)
+	}
+	totalSize := len(reqBody) + len(respBody) + formValues
 	if totalSize > MaxTestCaseSize {
 		logger.Error("HTTP test case data exceeds 5MB limit, skipping capture",
 			zap.Int("totalSize", totalSize),
 			zap.Int("reqBodySize", len(reqBody)),
+			zap.Int("formValueBytes", formValues),
 			zap.Int("respBodySize", len(respBody)),
 			zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 		// Counted for the recording's summary, and told on its console:
@@ -673,28 +726,65 @@ func RemoveFormFiles(logger *zap.Logger, forms []models.FormData) {
 	}
 }
 
+type countingBodyReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingBodyReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// ExtractFormData takes apart a multipart/form-data body held in memory: its
+// values bound by the body itself.
 func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []models.FormData {
-	boundary := ""
-	if strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, "boundary=")
-		if len(parts) > 1 {
-			boundary = strings.TrimSpace(parts[1])
-		} else {
-			utils.LogError(logger, nil, "Invalid multipart/form-data content type")
-			return nil
+	formData, _ := ExtractFormDataFromReader(logger, bytes.NewReader(body), contentType, -1)
+	return formData
+}
+
+// ErrFormValuesOverLimit is the error of ExtractFormDataFromReader for a body
+// whose non-file parts hold more than it was let keep in memory.
+var ErrFormValuesOverLimit = errors.New("the multipart body's non-file parts are over the most a test case holds")
+
+// formValueBytes is how many bytes of field values formData holds in memory.
+func formValueBytes(formData []models.FormData) int {
+	n := 0
+	for _, f := range formData {
+		for _, v := range f.Values {
+			n += len(v)
 		}
 	}
-	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	return n
+}
+
+// ExtractFormDataFromReader streams a multipart/form-data body directly from r,
+// writing file parts straight to temp files with a 64 KiB copy buffer so large
+// uploads never buffer the entire request body in RAM. The non-file parts'
+// values are held in memory: at most maxValueBytes of them together (< 0: no
+// bound). Past that it stops reading, removes the files it wrote, and returns
+// ErrFormValuesOverLimit, so the caller leaves the exchange out rather than
+// keep a test case without a part the request had.
+func ExtractFormDataFromReader(logger *zap.Logger, r io.Reader, contentType string, maxValueBytes int) ([]models.FormData, error) {
+	mediaType, params, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		utils.LogError(logger, parseErr, "Invalid multipart/form-data content type")
+		return nil, nil
+	}
+	held := 0
+	boundary := params["boundary"]
+	reader := multipart.NewReader(r, boundary)
 	var formData []models.FormData
+	copyBuf := make([]byte, 64*1024)
 
 	for {
 		part, err := reader.NextPart()
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
-			utils.LogError(logger, err, "Error reading part")
-			continue
+			if !errors.Is(err, io.EOF) {
+				utils.LogError(logger, err, "Error reading part")
+			}
+			break
 		}
 		key := part.FormName()
 		if key == "" {
@@ -707,13 +797,13 @@ func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []mode
 		var paths []string
 
 		if fileName != "" {
-			file, err := os.CreateTemp("", "keploy-multipart-*.bin")
+			file, err := os.CreateTemp(SpoolTempDir(), "keploy-multipart-*.bin")
 			if err != nil {
 				utils.LogError(logger, err, "Error creating temp file")
 				continue
 			}
 			tempPath := file.Name()
-			_, err = io.Copy(file, part)
+			_, err = io.CopyBuffer(file, part, copyBuf)
 			if err != nil {
 				utils.LogError(logger, err, "Error copying part to temp file")
 				if cerr := file.Close(); cerr != nil {
@@ -735,11 +825,20 @@ func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []mode
 			paths = append(paths, tempPath)
 			fileNames = append(fileNames, fileName)
 		} else {
-
-			value, err := io.ReadAll(part)
+			var src io.Reader = part
+			if maxValueBytes >= 0 {
+				// One byte past what is left tells a value over it.
+				src = io.LimitReader(part, int64(maxValueBytes-held)+1)
+			}
+			value, err := io.ReadAll(src)
 			if err != nil {
 				utils.LogError(logger, err, "Error reading part value")
 				continue
+			}
+			held += len(value)
+			if maxValueBytes >= 0 && held > maxValueBytes {
+				RemoveFormFiles(logger, formData)
+				return nil, ErrFormValuesOverLimit
 			}
 			values = append(values, string(value))
 		}
@@ -752,7 +851,7 @@ func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []mode
 		})
 	}
 
-	return formData
+	return formData, nil
 }
 
 // InlineFormFiles moves the file parts ExtractFormData left in local temp files

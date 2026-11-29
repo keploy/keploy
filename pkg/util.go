@@ -635,20 +635,94 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// nothing here reads or writes template values.
 
 	reqBody := []byte(tc.HTTPReq.Body)
-	var err error
+	var (
+		streamBody    io.ReadCloser
+		streamBodyLen int64 = -1
+		streamGetBody func() (io.ReadCloser, error)
+		err           error
+	)
 
-	// A body kept beside the test case (over 1 MB) is read back from its
-	// recording, cfg.KeployPath, and only from inside it (ReadRecordingFile).
+	contentType := tc.HTTPReq.Header["Content-Type"]
+	isMultipartForm := strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/form-data") && len(tc.HTTPReq.Form) > 0
+	hasContentEncoding := tc.HTTPReq.Header["Content-Encoding"] != ""
+
+	// A body kept beside the test case (over 1 MB) is opened from its
+	// recording, cfg.KeployPath, and only from inside it. Stream directly from
+	// disk (O(64 KiB) RAM) instead of reading the entire file into []byte,
+	// including streaming gzip/br re-compression for large compressed assets.
 	if tc.HTTPReq.BodyRef.Path != "" {
-		bodyData, readErr := ReadRecordingFile(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
-		if readErr != nil {
-			utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
-			return nil, readErr
+		if !isMultipartForm {
+			lfb, sz, readErr := newLazyFileBody(cfg.KeployPath, tc.HTTPReq.BodyRef.Path, tc.HTTPReq.BodyRef.Size)
+			if readErr != nil {
+				utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
+				return nil, readErr
+			}
+			bodyPath := tc.HTTPReq.BodyRef.Path
+			expectedSz := tc.HTTPReq.BodyRef.Size
+			switch {
+			case !hasContentEncoding:
+				if sz > 0 {
+					streamBody = lfb
+					streamBodyLen = sz
+					streamGetBody = func() (io.ReadCloser, error) {
+						b, _, err := newLazyFileBody(cfg.KeployPath, bodyPath, expectedSz)
+						return b, err
+					}
+				}
+				reqBody = nil
+				logger.Debug("streaming request body from asset file",
+					zap.String("path", tc.HTTPReq.BodyRef.Path),
+					zap.Int64("size", sz))
+			case sz > streamingCompressThresholdBytes && isStreamableContentEncoding(tc.HTTPReq.Header["Content-Encoding"]):
+				enc := tc.HTTPReq.Header["Content-Encoding"]
+				openFile := func() (io.ReadCloser, error) {
+					b, _, err := newLazyFileBody(cfg.KeployPath, bodyPath, expectedSz)
+					return b, err
+				}
+				lcb := newLazyCompressedBody(enc, openFile)
+				streamBody = lcb
+				streamBodyLen = -1
+				streamGetBody = func() (io.ReadCloser, error) {
+					return lcb.clone(), nil
+				}
+				reqBody = nil
+				delete(tc.HTTPReq.Header, "Content-Length")
+				logger.Debug("streaming compressed request body from asset file",
+					zap.String("path", tc.HTTPReq.BodyRef.Path),
+					zap.Int64("size", sz),
+					zap.String("encoding", enc))
+			default:
+				bodyData, rErr := ReadRecordingFile(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
+				if rErr != nil {
+					utils.LogError(logger, rErr, "failed to read the request body kept beside the test case")
+					return nil, rErr
+				}
+				if expectedSz > 0 && int64(len(bodyData)) != expectedSz {
+					szErr := fmt.Errorf("read %s: size mismatch (file has %d bytes, test case expects %d bytes)", bodyPath, len(bodyData), expectedSz)
+					utils.LogError(logger, szErr, "failed to read the request body kept beside the test case")
+					return nil, szErr
+				}
+				reqBody = bodyData
+				logger.Debug("loaded request body from asset file",
+					zap.String("path", tc.HTTPReq.BodyRef.Path),
+					zap.Int("size", len(bodyData)))
+			}
+		} else {
+			bodyData, readErr := ReadRecordingFile(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
+			if readErr != nil {
+				utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
+				return nil, readErr
+			}
+			if tc.HTTPReq.BodyRef.Size > 0 && int64(len(bodyData)) != tc.HTTPReq.BodyRef.Size {
+				szErr := fmt.Errorf("read %s: size mismatch (file has %d bytes, test case expects %d bytes)", tc.HTTPReq.BodyRef.Path, len(bodyData), tc.HTTPReq.BodyRef.Size)
+				utils.LogError(logger, szErr, "failed to read the request body kept beside the test case")
+				return nil, szErr
+			}
+			reqBody = bodyData
+			logger.Debug("loaded request body from asset file",
+				zap.String("path", tc.HTTPReq.BodyRef.Path),
+				zap.Int("size", len(bodyData)))
 		}
-		reqBody = bodyData
-		logger.Debug("loaded request body from asset file",
-			zap.String("path", tc.HTTPReq.BodyRef.Path),
-			zap.Int("size", len(bodyData)))
 	}
 
 	// If form field values were offloaded to asset files (>1MB) and they were not actual files (json,html,xml,txt etc...), load them back
@@ -676,9 +750,55 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		}
 	}
 
-	// Build multipart body if needed
-	contentType := tc.HTTPReq.Header["Content-Type"]
-	if strings.HasPrefix(contentType, "multipart/form-data") && len(tc.HTTPReq.Form) > 0 {
+	// Build multipart body if needed. Stream directly from disk via io.Pipe
+	// with exact Content-Length when uncompressed (or via streaming gzip/br
+	// compression when large and Content-Encoding is set) so multi-hundred-MiB
+	// uploads replay with O(128 KiB) RAM.
+	if isMultipartForm && (!hasContentEncoding || isStreamableContentEncoding(tc.HTTPReq.Header["Content-Encoding"])) {
+		logger.Debug("building streaming multipart body",
+			zap.Int("form_fields", len(tc.HTTPReq.Form)),
+			zap.String("content_type", contentType),
+		)
+		lmb, mpContentType, mpLen, mpErr := buildStreamingMultipartPlan(cfg.KeployPath, tc.HTTPReq.Form, logger)
+		if mpErr != nil {
+			return nil, mpErr
+		}
+		logger.Debug("multipart body planned", zap.Int64("body_len", mpLen), zap.String("content_type", mpContentType))
+		if !hasContentEncoding {
+			streamBody = lmb
+			streamBodyLen = mpLen
+			streamGetBody = func() (io.ReadCloser, error) {
+				return lmb.clone(), nil
+			}
+			reqBody = nil
+			tc.HTTPReq.Header["Content-Type"] = mpContentType
+			delete(tc.HTTPReq.Header, "Content-Length")
+		} else if mpLen > streamingCompressThresholdBytes {
+			enc := tc.HTTPReq.Header["Content-Encoding"]
+			lcb := newLazyCompressedBody(enc, func() (io.ReadCloser, error) {
+				return lmb.clone(), nil
+			})
+			streamBody = lcb
+			streamBodyLen = -1
+			streamGetBody = func() (io.ReadCloser, error) {
+				return lcb.clone(), nil
+			}
+			reqBody = nil
+			tc.HTTPReq.Header["Content-Type"] = mpContentType
+			delete(tc.HTTPReq.Header, "Content-Length")
+		} else {
+			// Small compressed multipart: materialize so legacy Content-Length
+			// stays exact and byte-identical.
+			raw, rErr := io.ReadAll(lmb)
+			_ = lmb.Close()
+			if rErr != nil {
+				return nil, rErr
+			}
+			reqBody = raw
+			tc.HTTPReq.Header["Content-Type"] = mpContentType
+			delete(tc.HTTPReq.Header, "Content-Length")
+		}
+	} else if isMultipartForm {
 		var body bytes.Buffer
 		writer := multipart.NewWriter(&body)
 		logger.Debug("building multipart body",
@@ -779,7 +899,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		delete(tc.HTTPReq.Header, "Content-Length")
 	}
 
-	if tc.HTTPReq.Header["Content-Encoding"] != "" {
+	if streamBody == nil && tc.HTTPReq.Header["Content-Encoding"] != "" {
 		reqBody, err = Compress(logger, tc.HTTPReq.Header["Content-Encoding"], reqBody)
 		if err != nil {
 			utils.LogError(logger, err, "failed to compress the request body")
@@ -801,12 +921,27 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	}
 	testURL = PublishedTarget(ctx, cfg, tc.HTTPReq.URL, testURL, appPort, true)
 
-	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewBuffer(reqBody))
+	var reqBodyReader io.Reader
+	if streamBody != nil {
+		reqBodyReader = streamBody
+	} else {
+		reqBodyReader = bytes.NewBuffer(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, reqBodyReader)
 	if err != nil {
+		if streamBody != nil {
+			_ = streamBody.Close()
+		}
 		// Its error quotes the test's URL: withheld in the line, kept for
 		// the test's report.
 		utils.LogError(logger, utils.WithholdInput(err), "failed to create a http request from the yaml document")
 		return nil, err
+	}
+	if streamBody != nil {
+		req.ContentLength = streamBodyLen
+		if streamGetBody != nil {
+			req.GetBody = streamGetBody
+		}
 	}
 	req.Header = ToWireHTTPHeader(tc.HTTPReq.Header, tc.HTTPReq.HeaderLineLengths)
 	req.ProtoMajor = tc.HTTPReq.ProtoMajor

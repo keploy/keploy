@@ -10,8 +10,10 @@ import "context"
 // what it left out.
 //
 // reqBytes is the request body decoded (pkg.Decompress, by its
-// Content-Encoding), before a multipart body is taken apart:
-// the test case holds no more of it than that. respBytes is the response body
+// Content-Encoding), or, for an uncompressed multipart/form-data request
+// streamed straight to disk, the bytes of non-file form field values held in
+// memory (its file parts sit on disk): the test case holds no more of it than
+// that. respBytes is the response body
 // decoded, or 0 when it is over LargeBodyThreshold, as the test case then
 // keeps only its size.
 //
