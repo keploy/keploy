@@ -196,14 +196,16 @@ func (b BeforeUnmadeWrite) madeName() string {
 // (models.ReportAnswer), so the run report names it, the write and the
 // recording that answered (models.BeforeWriteLines). r is the parser's
 // account of the call (its protocol, summary and destination, as
-// mismatch.NewReport builds them), on which Answer, ClosestMock (the
-// recording that answered) and NextSteps (Answered) are set. It reports
-// nothing, and returns false, when b answers nothing (the rule does not
-// apply, or the read misses: Note) or no reporter is installed.
-func ReportAnswered(ctx context.Context, b BeforeUnmadeWrite, r *models.MockMismatchReport) bool {
+// mismatch.NewReport builds them), on which call's round (StampMark),
+// Answer, ClosestMock (the recording that answered) and NextSteps (Answered)
+// are set. It reports nothing, and returns false, when b answers nothing
+// (the rule does not apply, or the read misses: Note) or no reporter is
+// installed.
+func ReportAnswered(ctx context.Context, b BeforeUnmadeWrite, r *models.MockMismatchReport, call CallRound) bool {
 	if b.Write == nil || b.Answer == nil || r == nil {
 		return false
 	}
+	StampMark(r, call)
 	r.Answer, r.ClosestMock, r.NextSteps = models.AnswerBeforeUnmadeWrite, b.Answer.Name, b.Answered()
 	return models.ReportAnswer(ctx, r)
 }

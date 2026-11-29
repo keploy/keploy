@@ -225,7 +225,8 @@ func TestReportAnswered_NamesTheWriteAndTheRecordingThatAnswered(t *testing.T) {
 	var got []error
 	ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { got = append(got, err) })
 	r := &models.MockMismatchReport{Protocol: "MongoDB", ActualSummary: "find oauth.blocklist"}
-	if !ReportAnswered(ctx, BeforeUnmadeWrite{Write: write, Answer: answer}, r) {
+	call := CallRound{read: true, inTest: true, epoch: 7}
+	if !ReportAnswered(ctx, BeforeUnmadeWrite{Write: write, Answer: answer}, r, call) {
 		t.Fatal("ReportAnswered = false with a reporter installed and an answer")
 	}
 	if len(got) != 1 {
@@ -266,17 +267,17 @@ func TestReportAnswered_NamesTheWriteAndTheRecordingThatAnswered(t *testing.T) {
 		if s := b.Answered(); s != "" {
 			t.Errorf("BeforeUnmadeWrite(%+v).Answered() = %q, want \"\": nothing answers from before a write", b, s)
 		}
-		if ReportAnswered(ctx, b, &models.MockMismatchReport{Protocol: "MongoDB"}) {
+		if ReportAnswered(ctx, b, &models.MockMismatchReport{Protocol: "MongoDB"}, call) {
 			t.Errorf("ReportAnswered(%+v) = true, want false: it answers nothing from before a write", b)
 		}
 	}
-	if ReportAnswered(ctx, BeforeUnmadeWrite{Write: write, Answer: answer}, nil) {
+	if ReportAnswered(ctx, BeforeUnmadeWrite{Write: write, Answer: answer}, nil, call) {
 		t.Error("ReportAnswered with no account of the call = true, want false")
 	}
 	if len(got) != 0 {
 		t.Fatalf("reported %d errors for decisions that answer nothing, want 0", len(got))
 	}
-	if ReportAnswered(context.Background(), BeforeUnmadeWrite{Write: write, Answer: answer}, &models.MockMismatchReport{Protocol: "MongoDB"}) {
+	if ReportAnswered(context.Background(), BeforeUnmadeWrite{Write: write, Answer: answer}, &models.MockMismatchReport{Protocol: "MongoDB"}, call) {
 		t.Fatal("ReportAnswered = true with no reporter installed")
 	}
 }

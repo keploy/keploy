@@ -89,7 +89,7 @@ func viewCopy(t *testing.T, db integrations.MockMemDb, name string) *models.Mock
 	return nil
 }
 
-func answer(t *testing.T, db integrations.MockMemDb, chosen *models.Mock, q string) integrations.BeforeUnmadeWrite {
+func answerBeforeWrite(t *testing.T, db integrations.MockMemDb, chosen *models.Mock, q string) integrations.BeforeUnmadeWrite {
 	t.Helper()
 	got, err := integrations.ReadBeforeUnmadeWrite(db, chosen, unmadeGates(chosen), unmadeSame(q))
 	if err != nil {
@@ -117,7 +117,7 @@ func TestUnmadeWrite_AReadBeforeTheBlockIsAnsweredFromBeforeIt(t *testing.T) {
 
 	t.Run("answered from the earlier test", func(t *testing.T) {
 		mm := unmadeStage(t, []*models.Mock{list1, block, list2}, "test-2", block, list2)
-		got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 		if got.Write == nil || got.Write.Name != "block-t2" || answerName(got) != "list-t1" {
 			t.Fatalf("got write %v answer %q; want block-t2 unmade and list-t1 to answer", got.Write, answerName(got))
 		}
@@ -132,7 +132,7 @@ func TestUnmadeWrite_AReadBeforeTheBlockIsAnsweredFromBeforeIt(t *testing.T) {
 			t.Fatal("the block was refused")
 		}
 		after := viewCopy(t, mm, "list-t2")
-		if got := answer(t, mm, after, "list"); got.Applies() {
+		if got := answerBeforeWrite(t, mm, after, "list"); got.Applies() {
 			t.Fatalf("the read after the block is still held back by %v", got.Write)
 		}
 		if !mm.MarkMockAsUsed(*after) {
@@ -141,7 +141,7 @@ func TestUnmadeWrite_AReadBeforeTheBlockIsAnsweredFromBeforeIt(t *testing.T) {
 	})
 	t.Run("no earlier recording: a miss naming the write", func(t *testing.T) {
 		mm := unmadeStage(t, []*models.Mock{block, list2}, "test-2", block, list2)
-		got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 		if !got.Applies() || got.Answer != nil || !strings.Contains(got.Note(), "an extra read before block-t2") {
 			t.Fatalf("got applies %v answer %q note %q; want a miss naming block-t2", got.Applies(), answerName(got), got.Note())
 		}
@@ -149,14 +149,14 @@ func TestUnmadeWrite_AReadBeforeTheBlockIsAnsweredFromBeforeIt(t *testing.T) {
 	t.Run("a recording at the write's instant or after is no answer", func(t *testing.T) {
 		same := unmadeRecording("list-at-block", models.Mongo, 1000, "read", "list")
 		mm := unmadeStage(t, []*models.Mock{list1, same, block, list2}, "test-2", block, list2)
-		if got := answerName(answer(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 	})
 	t.Run("the newest earlier recording", func(t *testing.T) {
 		list0 := unmadeRecording("list-t0", models.Mongo, -500, "read", "list")
 		mm := unmadeStage(t, []*models.Mock{list0, list1, block, list2}, "test-2", block, list2)
-		if got := answerName(answer(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1, the newest before the block", got)
 		}
 	})
@@ -164,7 +164,7 @@ func TestUnmadeWrite_AReadBeforeTheBlockIsAnsweredFromBeforeIt(t *testing.T) {
 		other := unmadeRecording("users-t1", models.Mongo, 100, "read", "users")
 		http := unmadeRecording("list-http", models.HTTP, 200, "read", "list")
 		mm := unmadeStage(t, []*models.Mock{list1, other, http, block, list2}, "test-2", block, list2)
-		if got := answerName(answer(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 	})
@@ -186,7 +186,7 @@ func TestUnmadeWrite_AReadBetweenTwoWritesIsAnsweredFromBetweenThem(t *testing.T
 			t.Fatalf("%s was refused", name)
 		}
 	}
-	got := answer(t, mm, viewCopy(t, mm, "rb"), "list")
+	got := answerBeforeWrite(t, mm, viewCopy(t, mm, "rb"), "list")
 	if got.Write == nil || got.Write.Name != "w2" || answerName(got) != "ra" {
 		t.Fatalf("got write %v answer %q; want w2 unmade and ra to answer", got.Write, answerName(got))
 	}
@@ -215,7 +215,7 @@ func TestUnmadeWrite_TwoUnmadeWritesHoldTheReadToTheFirst(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mm := unmadeStage(t, tc.staged, "test-2", block1, block2, list2)
-			got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+			got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 			if got.Write == nil || got.Write.Name != "block-c1" {
 				t.Fatalf("held by %v; want block-c1, the first write the replay has not made", got.Write)
 			}
@@ -242,7 +242,7 @@ func TestUnmadeWrite_AnotherTestsRecordingAfterTwoUnmadeWritesIsHeldToTheFirst(t
 	other := unmadeRecording("users-t2", models.Mongo, 2005, "read", "users")
 	list3 := unmadeRecording("list-t3", models.Mongo, 3010, "read", "list")
 	mm := unmadeStage(t, []*models.Mock{list1, block1, polled, block2, other, list3}, "test-2", block1, block2, other)
-	got := answer(t, mm, list3, "list")
+	got := answerBeforeWrite(t, mm, list3, "list")
 	if got.Write == nil || got.Write.Name != "block-c1" || answerName(got) != "list-t1" {
 		t.Fatalf("held by %v answered by %q; want block-c1 and list-t1", got.Write, answerName(got))
 	}
@@ -262,12 +262,12 @@ func TestUnmadeWrite_OnlyAWriteThatCanChangeTheReadHoldsIt(t *testing.T) {
 	list2 := inNs(unmadeRecording("list-t2", models.Mongo, 1010, "read", "list"), "oauth.blocklist")
 
 	mm := unmadeStage(t, []*models.Mock{list1, audit, list2}, "test-2", audit, list2)
-	if got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Applies() {
+	if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Applies() {
 		t.Fatalf("a read held to %s, a write to another collection; want its own recording", got.Write.Name)
 	}
 
 	mm = unmadeStage(t, []*models.Mock{list1, audit, block, list2}, "test-2", audit, block, list2)
-	got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+	got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 	if !got.Applies() || got.Write.Name != "block-t2" || answerName(got) != "list-t1" {
 		t.Fatalf("held to %v answered by %q; want block-t2, answered by list-t1", got.Write, answerName(got))
 	}
@@ -287,23 +287,23 @@ func TestUnmadeWrite_WhatIsNoReadBeforeAnUnmadeWriteKeepsItsChoice(t *testing.T)
 			if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
 				t.Fatal("the block was refused")
 			}
-			return answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+			return answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 		}},
 		{"the write itself", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
-			return answer(t, mm, viewCopy(t, mm, "block-t2"), "block")
+			return answerBeforeWrite(t, mm, viewCopy(t, mm, "block-t2"), "block")
 		}},
 		{"exact serving off", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			mm.SetMocksWithWindowThreeTier(all, nil, nil, models.BaseTime, time.Now())
-			return answer(t, mm, list2, "list")
+			return answerBeforeWrite(t, mm, list2, "list")
 		}},
 		{"no test open", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
 			chosen := viewCopy(t, mm, "list-t2")
 			mm.ServeExactPool(models.PoolKeyNone, nil)
-			return answer(t, mm, chosen, "list")
+			return answerBeforeWrite(t, mm, chosen, "list")
 		}},
 		{"no test open, the next test's own in flight", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "")
@@ -312,17 +312,17 @@ func TestUnmadeWrite_WhatIsNoReadBeforeAnUnmadeWriteKeepsItsChoice(t *testing.T)
 			if w, ok := mm.UnmadeWriteBefore(chosen, unmadeIsWrite); ok {
 				t.Fatalf("between tests the manager says %v is unmade", w)
 			}
-			return answer(t, mm, chosen, "list")
+			return answerBeforeWrite(t, mm, chosen, "list")
 		}},
 		{"a recording the test does not own", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
-			return answer(t, mm, list1, "list")
+			return answerBeforeWrite(t, mm, list1, "list")
 		}},
 		{"a copy an earlier view of the test served", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
 			chosen := viewCopy(t, mm, "list-t2")
 			mm.ServeExactTest("test-2", []*models.Mock{block, list2})
-			return answer(t, mm, chosen, "list")
+			return answerBeforeWrite(t, mm, chosen, "list")
 		}},
 		{"a recording that answered already", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
@@ -330,12 +330,12 @@ func TestUnmadeWrite_WhatIsNoReadBeforeAnUnmadeWriteKeepsItsChoice(t *testing.T)
 			if !mm.MarkMockAsUsed(*chosen) {
 				t.Fatal("list-t2 was refused")
 			}
-			return answer(t, mm, chosen, "list")
+			return answerBeforeWrite(t, mm, chosen, "list")
 		}},
 		{"a write of another kind", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			post := unmadeRecording("post", models.HTTP, 1000, "write", "post")
 			mm := unmadeStage(t, []*models.Mock{list1, post, list2}, "test-2", post, list2)
-			return answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+			return answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 		}},
 		{"a recording of another test made after the write, once the write is made", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			list3 := unmadeRecording("list-t3", models.Mongo, 3010, "read", "list")
@@ -343,12 +343,12 @@ func TestUnmadeWrite_WhatIsNoReadBeforeAnUnmadeWriteKeepsItsChoice(t *testing.T)
 			if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
 				t.Fatal("the block was refused")
 			}
-			return answer(t, mm, list3, "list")
+			return answerBeforeWrite(t, mm, list3, "list")
 		}},
 		{"a recording of another test at the write's instant", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			at := unmadeRecording("list-at-block", models.Mongo, 1000, "read", "list")
 			mm := unmadeStage(t, []*models.Mock{list1, at, block, list2}, "test-2", block, list2)
-			return answer(t, mm, at, "list")
+			return answerBeforeWrite(t, mm, at, "list")
 		}},
 		{"after a write the test shares with the tests beside it", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			shared := unmadeRecording("block-shared", models.Mongo, 1000, "write", "block")
@@ -356,23 +356,23 @@ func TestUnmadeWrite_WhatIsNoReadBeforeAnUnmadeWriteKeepsItsChoice(t *testing.T)
 			list3 := unmadeRecording("list-t3", models.Mongo, 3010, "read", "list")
 			mm := unmadeStage(t, []*models.Mock{list1, users, shared, list3}, "")
 			mm.ServeExactTestConcurrent("test-2", []*models.Mock{users}, []*models.Mock{shared})
-			return answer(t, mm, list3, "list")
+			return answerBeforeWrite(t, mm, list3, "list")
 		}},
 		{"a read the test shares with the tests beside it, recorded before the write", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			shared := unmadeRecording("list-shared", models.Mongo, 500, "read", "list")
 			mm := unmadeStage(t, []*models.Mock{shared, block, list2}, "")
 			mm.ServeExactTestConcurrent("test-2", []*models.Mock{block, list2}, []*models.Mock{shared})
-			return answer(t, mm, viewCopy(t, mm, "list-shared"), "list")
+			return answerBeforeWrite(t, mm, viewCopy(t, mm, "list-shared"), "list")
 		}},
 		{"held to a staging that moved", func(t *testing.T) integrations.BeforeUnmadeWrite {
 			mm := unmadeStage(t, all, "test-2", block, list2)
 			held, _ := mm.HoldToRound(mm.MarkCallRound())
 			chosen := viewCopy(t, mm, "list-t2")
-			if got := answer(t, held, chosen, "list"); !got.Applies() {
+			if got := answerBeforeWrite(t, held, chosen, "list"); !got.Applies() {
 				t.Fatal("the held store did not apply the rule before the staging moved: the row tests nothing")
 			}
 			mm.bumpStagingEpoch()
-			return answer(t, held, chosen, "list")
+			return answerBeforeWrite(t, held, chosen, "list")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -423,7 +423,7 @@ func TestUnmadeWrite_ARecordingNotTheTestsOwnMadeAfterTheWriteIsNoAnswer(t *test
 				staged = append([]*models.Mock{list1}, staged...)
 			}
 			mm, chosen := tc.stage(t, staged)
-			got := answer(t, mm, chosen, "list")
+			got := answerBeforeWrite(t, mm, chosen, "list")
 			if got.Write == nil || got.Write.Name != "block-t2" {
 				t.Fatalf("got write %v; want block-t2 unmade before %s", got.Write, chosen.Name)
 			}
@@ -443,7 +443,7 @@ func TestUnmadeWrite_ARecordingNotTheTestsOwnMadeAfterTheWriteIsNoAnswer(t *test
 					t.Fatalf("%s was refused: serving the earlier answer consumed it", name)
 				}
 			}
-			if got := answer(t, mm, chosen, "list"); got.Applies() {
+			if got := answerBeforeWrite(t, mm, chosen, "list"); got.Applies() {
 				t.Fatalf("after the block %s is still held back by %v", chosen.Name, got.Write)
 			}
 		})
@@ -470,7 +470,7 @@ func TestUnmadeWrite_NeverFromBeforeAWriteTheReplayHasMade(t *testing.T) {
 	}
 	miss := func(t *testing.T, db integrations.MockMemDb, made, unmade string) {
 		t.Helper()
-		got := answer(t, db, viewCopy(t, db, "list-c1c2"), "list")
+		got := answerBeforeWrite(t, db, viewCopy(t, db, "list-c1c2"), "list")
 		if !got.Applies() || got.Write.Name != unmade || got.Answer != nil {
 			t.Fatalf("got write %v answer %q; want a miss before %s", got.Write, answerName(got), unmade)
 		}
@@ -504,7 +504,7 @@ func TestUnmadeWrite_NeverFromBeforeAWriteTheReplayHasMade(t *testing.T) {
 		use(t, mm, "list-t1")
 		mm.ServeExactPool(models.PoolKeyNone, nil)
 		mm.ServeExactTest("test-2", []*models.Mock{blockC2, listC1C2})
-		if got := answer(t, mm, viewCopy(t, mm, "list-c1c2"), "list"); answerName(got) != "list-t1" || got.Made != nil {
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-c1c2"), "list"); answerName(got) != "list-t1" || got.Made != nil {
 			t.Fatalf("answered by %q, made %v; want list-t1 and no made write", answerName(got), got.Made)
 		}
 	})
@@ -526,7 +526,7 @@ func TestUnmadeWrite_NeverFromBeforeAWriteTheReplayHasMade(t *testing.T) {
 		use(t, mm, "block-c1")
 		mm.ServeExactPool(models.PoolKeyNone, nil)
 		mm.ServeExactTest("test-2", []*models.Mock{blockC1, list2})
-		got := answer(t, mm, viewCopy(t, mm, "list-c1c2"), "list")
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-c1c2"), "list")
 		if got.Write == nil || got.Write.Name != "block-c1" || answerName(got) != "list-t1" || got.Made != nil {
 			t.Fatalf("got write %v answer %q made %v; want block-c1 unmade in this attempt and list-t1 to answer", got.Write, answerName(got), got.Made)
 		}
@@ -560,7 +560,7 @@ func TestUnmadeWrite_TheRecordingsKeptOnDiskAreRead(t *testing.T) {
 	}
 	t.Run("the answer", func(t *testing.T) {
 		mm := stage(t, list1)
-		if got := answer(t, mm, viewCopy(t, mm, "list-c2"), "list"); answerName(got) != "list-t1" {
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-c2"), "list"); answerName(got) != "list-t1" {
 			t.Fatalf("answered by %q (note %q); want list-t1, kept on disk", answerName(got), got.Note())
 		}
 	})
@@ -569,7 +569,7 @@ func TestUnmadeWrite_TheRecordingsKeptOnDiskAreRead(t *testing.T) {
 		if err := mm.flagMockAsUsed(exactUsedState(block0), 0); err != nil {
 			t.Fatal(err)
 		}
-		got := answer(t, mm, viewCopy(t, mm, "list-c2"), "list")
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-c2"), "list")
 		if got.Answer != nil || got.Made == nil || got.Made.Name != "block-c0" {
 			t.Fatalf("answered by %q, made %v; want a miss after block-c0, kept on disk and made", answerName(got), got.Made)
 		}
@@ -583,7 +583,7 @@ func TestUnmadeWrite_AScopedViewForwardsTheRule(t *testing.T) {
 	list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
 	mm := unmadeStage(t, []*models.Mock{list1, block, list2}, "test-2", block, list2)
 	scoped := &scopedMockDb{MockMemDb: mm, live: true}
-	if got := answerName(answer(t, scoped, viewCopy(t, scoped, "list-t2"), "list")); got != "list-t1" {
+	if got := answerName(answerBeforeWrite(t, scoped, viewCopy(t, scoped, "list-t2"), "list")); got != "list-t1" {
 		t.Fatalf("answered by %q through the scoped view; want list-t1", got)
 	}
 }
@@ -647,7 +647,7 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 
 	t.Run("the read sent ahead of the write: the test's accounting holds", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block, list2)
-		if got := answerName(answer(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
@@ -660,7 +660,7 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 	})
 	t.Run("a read made after the write still takes its recording, once", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block, list2)
-		answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
 		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
 			t.Fatal("the block was refused")
 		}
@@ -678,14 +678,14 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 	})
 	t.Run("a second read before the write is still held", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block, list2)
-		answer(t, mm, viewCopy(t, mm, "list-t2"), "list")
-		if got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list"); !got.Applies() || answerName(got) != "list-t1" {
+		answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); !got.Applies() || answerName(got) != "list-t1" {
 			t.Fatalf("the second read before the block: applies %v answered by %q; want list-t1 again, never list-t2", got.Applies(), answerName(got))
 		}
 	})
 	t.Run("a miss stands in for nothing", func(t *testing.T) {
 		mm := unmadeStage(t, []*models.Mock{block, list2}, "test-2", block, list2)
-		if got := answer(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Answer != nil {
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); got.Answer != nil {
 			t.Fatalf("answered by %q; want a miss", answerName(got))
 		}
 		if !mm.MarkMockAsUsed(*viewCopy(t, mm, "block-t2")) {
@@ -697,7 +697,7 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 	})
 	t.Run("another test's recording is no call this test owes", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block)
-		if got := answerName(answer(t, mm, list2.DeepCopy(), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, list2.DeepCopy(), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 		if c, u, f := outcome(t, mm); c != "" || u != "block-t2" || f != "" {
@@ -707,7 +707,7 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 	t.Run("a recording the test shares is no call it owes", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "")
 		mm.ServeExactTestConcurrent("test-2", []*models.Mock{block}, []*models.Mock{list2})
-		if got := answerName(answer(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 		if c, _, f := outcome(t, mm); c != "" || f != "" {
@@ -735,7 +735,7 @@ func TestUnmadeWrite_AReadAnsweredFromBeforeTheWriteIsItsRecordingsCall(t *testi
 	t.Run("a scoped view forwards it", func(t *testing.T) {
 		mm := unmadeStage(t, staged, "test-2", block, list2)
 		var db integrations.MockMemDb = &scopedMockDb{MockMemDb: mm, live: true}
-		if got := answerName(answer(t, db, viewCopy(t, db, "list-t2"), "list")); got != "list-t1" {
+		if got := answerName(answerBeforeWrite(t, db, viewCopy(t, db, "list-t2"), "list")); got != "list-t1" {
 			t.Fatalf("answered by %q; want list-t1", got)
 		}
 		if _, u, _ := outcome(t, mm); u != "block-t2" {

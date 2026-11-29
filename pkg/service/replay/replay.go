@@ -6552,7 +6552,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// Each read it answered from before a write the replay had not made
 		// yet, named with the write and the recording that answered.
 		for _, line := range models.BeforeWriteLines(res.TestCaseID, res.Answers) {
-			fmt.Println(line)
+			_, _ = fmt.Fprintln(r.out(), line)
 		}
 	}
 	// A call no mock answered whose closest recording was given back to its
