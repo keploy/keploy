@@ -5394,7 +5394,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// loop already computes — no new capture path, and mock
 					// matching / serving is untouched.
 					depAssert := buildDepResults(expectedMocks, perTestConsumed, depAssertionValid && perTestConsumedKnown, reusableMockNames, mockKindByName, mockLookup)
-					missingDepNames, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, r.assertTestMocks())
+					_, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, r.assertTestMocks())
 					recordUnexercised(depMissingTests, testCase.Name, testStatus, depLevel)
 					recordUnexercisedMocks(r.unexercisedMocksByTest, testCase.Name, depAssert.Missing, depLevel)
 					if !r.assertTestMocks() && testStatus == models.TestStatusPassed && perTestConsumedKnown {
@@ -5421,7 +5421,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						r.logger.Error("dependency assertion failed: an expected dependency was not observed during this test's window",
 							zap.String("testcase", testCase.Name),
 							zap.String("testset", testSetID),
-							zap.Strings("missingDependencies", missingDepNames))
+							zap.Strings("missingDependencies", depAssert.LogNames))
 					case depLogDebug:
 						// Per-test Debug only: an expected-but-unobserved mock
 						// is the routine condition the OBSOLETE demotion exists
@@ -5431,7 +5431,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						r.logger.Debug("expected dependencies were not observed during this test's window (reported only; set test.assertDependencies / --assert-dependencies to fail on this)",
 							zap.String("testcase", testCase.Name),
 							zap.String("testset", testSetID),
-							zap.Strings("missingDependencies", missingDepNames))
+							zap.Strings("missingDependencies", depAssert.LogNames))
 					case depLogNone:
 					}
 

@@ -58,10 +58,12 @@ func TestBuildDepResults(t *testing.T) {
 			expected:      []models.MockEntry{{Name: "mock-1", Kind: "Postgres"}},
 			consumedMocks: nil,
 			valid:         true,
-			lookup:        map[string]mockDisplayInfo{"mock-1": {protocol: "Postgres", target: "db:5432"}},
+			lookup:        map[string]mockDisplayInfo{"mock-1": {protocol: "Postgres", summary: "Postgres", target: "db:5432", destination: "db:5432"}},
 			want: []models.DepResult{
 				{
-					Name: "deps[0] postgres db:5432 (presence)",
+					// Nothing but its address names the call, so the
+					// mock's name stands in for its shape.
+					Name: "deps[0] postgres mock-1 -> db:5432 (presence)",
 					Type: "postgres",
 					Meta: missingMeta(),
 				},
@@ -77,11 +79,14 @@ func TestBuildDepResults(t *testing.T) {
 				{Name: "pg", Kind: "PostgresV3"},
 				{Name: "h2", Kind: "Http2"},
 			},
-			valid:  true,
-			lookup: map[string]mockDisplayInfo{"pg": {target: "db:5432"}, "h2": {target: "GET api:443/v1"}},
+			valid: true,
+			lookup: map[string]mockDisplayInfo{
+				"pg": {protocol: "PostgresV3", summary: "PostgresV3", target: "db:5432", destination: "db:5432"},
+				"h2": {protocol: "Http2", summary: "GET http://api:443/v1", target: "GET api:443/v1", destination: "api:443"},
+			},
 			want: []models.DepResult{
-				{Name: "deps[0] postgres db:5432 (presence)", Type: "postgres", Meta: missingMeta()},
-				{Name: "deps[1] http GET api:443/v1 (presence)", Type: "http", Meta: missingMeta()},
+				{Name: "deps[0] postgres pg -> db:5432 (presence)", Type: "postgres", Meta: missingMeta()},
+				{Name: "deps[1] http GET /{} -> api:443 (presence)", Type: "http", Meta: missingMeta()},
 			},
 			wantConsumed: 0,
 			wantChecked:  true,
@@ -102,12 +107,12 @@ func TestBuildDepResults(t *testing.T) {
 			},
 			valid:    true,
 			reusable: map[string]bool{"session-1": true},
-			lookup:   map[string]mockDisplayInfo{"gone": {target: "GET api:80/orders"}},
+			lookup:   map[string]mockDisplayInfo{"gone": {protocol: "Http", summary: "GET http://api:80/orders", target: "GET api:80/orders", destination: "api:80"}},
 			want: []models.DepResult{
 				// "gone" is the THIRD entry of the filtered expected list
 				// (m1, m2, gone), so its name is deps[2] whether or not m1 and
 				// m2 happened to be consumed in this run.
-				{Name: "deps[2] http GET api:80/orders (presence)", Type: "http", Meta: missingMeta()},
+				{Name: "deps[2] http GET /{} -> api:80 (presence)", Type: "http", Meta: missingMeta()},
 			},
 			wantConsumed: 2,
 			wantChecked:  true,
@@ -232,9 +237,9 @@ func TestBuildDepResults(t *testing.T) {
 			consumedMocks: nil,
 			valid:         true,
 			reusable:      map[string]bool{"session-1": true, "session-2": true},
-			lookup:        map[string]mockDisplayInfo{"gone": {target: "GET api:80/orders"}},
+			lookup:        map[string]mockDisplayInfo{"gone": {protocol: "Http", summary: "GET http://api:80/orders", target: "GET api:80/orders", destination: "api:80"}},
 			want: []models.DepResult{
-				{Name: "deps[0] http GET api:80/orders (presence)", Type: "http", Meta: missingMeta()},
+				{Name: "deps[0] http GET /{} -> api:80 (presence)", Type: "http", Meta: missingMeta()},
 			},
 			wantConsumed: 0,
 			wantChecked:  true,
@@ -260,10 +265,10 @@ func TestBuildDepResults(t *testing.T) {
 			consumedMocks: nil,
 			valid:         true,
 			kindByName:    map[string]models.Kind{"mock-1": models.Kind("Mongo")},
-			lookup:        map[string]mockDisplayInfo{"mock-1": {target: "MongoDB find"}},
+			lookup:        map[string]mockDisplayInfo{"mock-1": {summary: "MongoDB find", target: "MongoDB find"}},
 			want: []models.DepResult{
 				{
-					Name: "deps[0] mongo MongoDB find (presence)",
+					Name: "deps[0] mongo find (presence)",
 					Type: "mongo",
 					Meta: missingMeta(),
 				},
@@ -281,12 +286,12 @@ func TestBuildDepResults(t *testing.T) {
 			consumedMocks: nil,
 			valid:         true,
 			kindByName:    nil,
-			lookup:        map[string]mockDisplayInfo{"mock-1": {protocol: "PostgresV2", target: "db:5432 SELECT"}},
+			lookup:        map[string]mockDisplayInfo{"mock-1": {protocol: "PostgresV2", summary: "PostgresV2 SELECT", target: "db:5432 SELECT", destination: "db:5432"}},
 			want: []models.DepResult{
 				{
 					// Normalised through models.DepTypeForKind on the way out:
 					// the lookup carries the PARSER VERSION, the row must not.
-					Name: "deps[0] postgres db:5432 SELECT (presence)",
+					Name: "deps[0] postgres SELECT -> db:5432 (presence)",
 					Type: "postgres",
 					Meta: missingMeta(),
 				},
@@ -318,6 +323,17 @@ func TestBuildDepResults(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := buildDepResults(tt.expected, tt.consumedMocks, tt.valid, tt.reusable, tt.kindByName, tt.lookup)
 			assert.Equal(t, tt.want, got.Rows, "MISSING rows")
+			assert.Equal(t, len(got.Rows), len(got.LogNames), "one log name per row")
+			for i, row := range got.Rows {
+				// A log name is its row's name with the destination host
+				// in its shape.
+				want := row.Name
+				if before, host, ok := strings.Cut(row.Name, " -> "); ok {
+					host = strings.TrimSuffix(host, " "+models.DepNameSuffixPresence)
+					want = before + " -> " + models.HostShape(host) + " " + models.DepNameSuffixPresence
+				}
+				assert.Equal(t, want, got.LogNames[i], "log name of row %d", i)
+			}
 			assert.Equal(t, tt.wantConsumed, got.Consumed,
 				"Consumed count — this is the ONLY persisted trace of the dependencies the test did exercise")
 			assert.Equal(t, tt.wantChecked, got.Checked,
@@ -457,9 +473,9 @@ func TestBuildDepResults_RowNameIsStableAcrossRuns(t *testing.T) {
 		{Name: "c", Kind: "Postgres"},
 	}
 	lookup := map[string]mockDisplayInfo{
-		"a": {target: "db:5432 SELECT"},
-		"b": {target: "db:5432 INSERT"},
-		"c": {target: "db:5432 UPDATE"},
+		"a": {protocol: "Postgres", summary: "Postgres SELECT", target: "db:5432 SELECT", destination: "db:5432"},
+		"b": {protocol: "Postgres", summary: "Postgres INSERT", target: "db:5432 INSERT", destination: "db:5432"},
+		"c": {protocol: "Postgres", summary: "Postgres UPDATE", target: "db:5432 UPDATE", destination: "db:5432"},
 	}
 
 	// nameOf runs one replay in which exactly `lost` went unobserved and
@@ -481,9 +497,9 @@ func TestBuildDepResults_RowNameIsStableAcrossRuns(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"a": "deps[0] postgres db:5432 SELECT (presence)",
-		"b": "deps[1] postgres db:5432 INSERT (presence)",
-		"c": "deps[2] postgres db:5432 UPDATE (presence)",
+		"a": "deps[0] postgres SELECT -> db:5432 (presence)",
+		"b": "deps[1] postgres INSERT -> db:5432 (presence)",
+		"c": "deps[2] postgres UPDATE -> db:5432 (presence)",
 	}
 	for _, lost := range []string{"a", "b", "c"} {
 		if got := nameOf(t, lost); got != want[lost] {

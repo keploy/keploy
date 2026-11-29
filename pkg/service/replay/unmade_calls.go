@@ -433,7 +433,9 @@ func unmadeDestination(info mockDisplayInfo) string {
 			}
 			return ""
 		}
-		if strings.HasPrefix(raw, "/") || strings.Contains(raw, "?") || !strings.ContainsAny(raw, "/:") {
+		hostAndPath, _, _ := strings.Cut(raw, "?")
+		hostAndPath, _, _ = strings.Cut(hostAndPath, "#")
+		if strings.HasPrefix(raw, "/") || !strings.ContainsAny(hostAndPath, "/:") {
 			return ""
 		}
 		if u, err := url.Parse("http://" + raw); err == nil && isValidDestinationHost(u.Host, false) {
@@ -451,12 +453,13 @@ func unmadeDestination(info mockDisplayInfo) string {
 
 // isValidDestinationHost reports whether h is a syntactic host or host:port
 // suitable for Destination: an IPv4 address, a zone-free bracketed IPv6
-// address, or a DNS hostname with optional numeric port 1..65535. When
-// allowSingleLabel is true (for explicit destAddr / Host header metadata), a
-// single-label service hostname like "payments" is accepted; for HTTP target
-// fallback (allowSingleLabel=false), a host without a port must be dotted or
-// "localhost". Rejects credentials, paths, queries, IPv6 zones, and non-DNS
-// characters ('=', '_', etc.).
+// address, or a DNS / Docker Compose hostname with optional numeric port
+// 1..65535. When allowSingleLabel is true (for explicit destAddr / Host header
+// metadata), a single-label service hostname like "payments" or "user_service"
+// is accepted; for HTTP target fallback (allowSingleLabel=false), a host
+// without a port must be dotted or "localhost". Rejects credentials, paths,
+// queries, IPv6 zones, leading/trailing '-' or '_', and non-hostname
+// characters ('=', spaces, etc.).
 func isValidDestinationHost(h string, allowSingleLabel bool) bool {
 	if h == "" || strings.ContainsAny(h, " \t\r\n/?#@%=") {
 		return false
@@ -494,7 +497,7 @@ func isValidDestinationHost(h string, allowSingleLabel bool) bool {
 		return false
 	}
 	for i, label := range labels {
-		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || label[0] == '_' || label[len(label)-1] == '_' {
 			return false
 		}
 		hasLetter := false
@@ -505,7 +508,7 @@ func isValidDestinationHost(h string, allowSingleLabel bool) bool {
 			switch {
 			case isLetter:
 				hasLetter = true
-			case (isDigit || c == '-') && (hasPort || i < len(labels)-1 || allowSingleLabel):
+			case (isDigit || c == '-' || c == '_') && (hasPort || i < len(labels)-1 || allowSingleLabel):
 			default:
 				return false
 			}
@@ -626,4 +629,17 @@ func withoutMessageDeliveries(states []models.MockState, lookup map[string]mockD
 		out = append(out, m)
 	}
 	return out
+}
+
+// joinDepLogSummaryAndHost joins a call's shape and its destination as a
+// dependency row names them: "<shape> -> <host>".
+func joinDepLogSummaryAndHost(summary, host string) string {
+	switch {
+	case summary != "" && host != "":
+		return summary + " -> " + host
+	case summary != "":
+		return summary
+	default:
+		return host
+	}
 }
