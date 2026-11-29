@@ -468,6 +468,15 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.svc.(stagedStoreMocksService); ok {
 		w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
 	}
+	if bp, ok := a.svc.(interface{ BoundProxyPorts() (uint32, uint32) }); ok {
+		proxyPort, dnsPort := bp.BoundProxyPorts()
+		if proxyPort != 0 {
+			w.Header().Set(models.AgentProxyPortHeader, strconv.FormatUint(uint64(proxyPort), 10))
+		}
+		if dnsPort != 0 {
+			w.Header().Set(models.AgentDNSPortHeader, strconv.FormatUint(uint64(dnsPort), 10))
+		}
+	}
 	a.setCapabilities(w)
 	w.WriteHeader(http.StatusOK)
 	render.JSON(w, r, "OK")

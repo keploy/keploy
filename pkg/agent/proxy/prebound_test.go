@@ -1,0 +1,349 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/neterr"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sync/errgroup"
+)
+
+func holdTCPPort(t *testing.T) (uint32, net.Listener) {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen tcp :0: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return uint32(ln.Addr().(*net.TCPAddr).Port), ln
+}
+
+func holdUDPPort(t *testing.T) (uint32, net.PacketConn) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen udp :0: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	return uint32(pc.LocalAddr().(*net.UDPAddr).Port), pc
+}
+
+func assertTCPPortHeld(t *testing.T, port uint32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err == nil {
+		_ = ln.Close()
+		t.Fatalf("TCP port %d was NOT held open (check-then-bind window!)", port)
+	}
+	if !neterr.IsAddrInUse(err) {
+		t.Fatalf("expected EADDRINUSE on held TCP port %d, got: %v", port, err)
+	}
+}
+
+func assertUDPPortHeld(t *testing.T, port uint32) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+	if err == nil {
+		_ = pc.Close()
+		t.Fatalf("UDP port %d was NOT held open (check-then-bind window!)", port)
+	}
+	if !neterr.IsAddrInUse(err) {
+		t.Fatalf("expected EADDRINUSE on held UDP port %d, got: %v", port, err)
+	}
+}
+
+func TestPreBindPortsKeepsFreePortsAndHoldsSockets(t *testing.T) {
+	// Bind ephemeral ports then release them just to choose free port numbers
+	// for this test; if another process grabs one in between, PreBindPorts
+	// still succeeds (just moves), so assert holding regardless.
+	core, logs := observer.New(zapcore.WarnLevel)
+	pb, err := PreBindPorts(context.Background(), zap.New(core), 0, 0, 0, false)
+	if err != nil {
+		t.Fatalf("PreBindPorts(0, 0): %v", err)
+	}
+	if pb.ProxyPort == 0 || pb.DNSPort == 0 || pb.ProxyPort == pb.DNSPort {
+		pb.CloseUnused()
+		t.Fatalf("unexpected bound ports: proxy=%d dns=%d", pb.ProxyPort, pb.DNSPort)
+	}
+	if logs.Len() != 0 {
+		pb.CloseUnused()
+		t.Fatalf("expected 0 warnings for desired=0, got %v", logs.All())
+	}
+
+	assertTCPPortHeld(t, pb.ProxyPort)
+	assertTCPPortHeld(t, pb.DNSPort)
+	assertUDPPortHeld(t, pb.DNSPort)
+
+	// Releasing unused sockets must close every bound fd.
+	proxyPort, dnsPort := pb.ProxyPort, pb.DNSPort
+	pb.CloseUnused()
+
+	if ln, err := net.Listen("tcp", fmt.Sprintf(":%d", proxyPort)); err == nil {
+		_ = ln.Close()
+	} else if neterr.IsAddrInUse(err) {
+		// Another process could theoretically claim it right after CloseUnused,
+		// so only check that CloseUnused is idempotent and cleared fields.
+		t.Logf("proxy port %d reused immediately after close: %v", proxyPort, err)
+	}
+	if pb.TakeProxyListener() != nil {
+		t.Fatal("TakeProxyListener returned non-nil after CloseUnused")
+	}
+	if u, ln := pb.TakeDNSSockets(); u != nil || ln != nil {
+		t.Fatalf("TakeDNSSockets returned (%v, %v) after CloseUnused; want nil, nil", u, ln)
+	}
+	_ = dnsPort
+}
+
+func TestPreBindPortsMovesOffTakenAndConflictingPorts(t *testing.T) {
+	t.Run("proxy taken over TCP", func(t *testing.T) {
+		takenProxy, _ := holdTCPPort(t)
+		agentPort, _ := holdTCPPort(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+
+		pb, err := PreBindPorts(context.Background(), zap.New(core), takenProxy, 0, agentPort, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.ProxyPort == takenProxy || pb.ProxyPort == agentPort || pb.ProxyPort == pb.DNSPort {
+			t.Fatalf("proxy=%d dns=%d agent=%d taken=%d", pb.ProxyPort, pb.DNSPort, agentPort, takenProxy)
+		}
+		assertTCPPortHeld(t, pb.ProxyPort)
+		assertTCPPortHeld(t, pb.DNSPort)
+		assertUDPPortHeld(t, pb.DNSPort)
+		if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, fmt.Sprintf("the proxy's port %d is taken", takenProxy)) {
+			t.Fatalf("expected 1 proxy-moved warning naming port %d, got %v", takenProxy, logs.All())
+		}
+	})
+
+	t.Run("DNS taken over TCP", func(t *testing.T) {
+		takenDNS, _ := holdTCPPort(t)
+		agentPort, _ := holdTCPPort(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+
+		pb, err := PreBindPorts(context.Background(), zap.New(core), 0, takenDNS, agentPort, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.DNSPort == takenDNS || pb.DNSPort == agentPort || pb.DNSPort == pb.ProxyPort {
+			t.Fatalf("proxy=%d dns=%d agent=%d taken=%d", pb.ProxyPort, pb.DNSPort, agentPort, takenDNS)
+		}
+		assertTCPPortHeld(t, pb.ProxyPort)
+		assertTCPPortHeld(t, pb.DNSPort)
+		assertUDPPortHeld(t, pb.DNSPort)
+		if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, fmt.Sprintf("the DNS server's port %d is taken", takenDNS)) {
+			t.Fatalf("expected 1 DNS-moved warning naming port %d, got %v", takenDNS, logs.All())
+		}
+	})
+
+	t.Run("DNS taken over UDP alone", func(t *testing.T) {
+		takenUDP, _ := holdUDPPort(t)
+		agentPort, _ := holdTCPPort(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+
+		pb, err := PreBindPorts(context.Background(), zap.New(core), 0, takenUDP, agentPort, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.DNSPort == takenUDP || pb.DNSPort == agentPort || pb.DNSPort == pb.ProxyPort {
+			t.Fatalf("proxy=%d dns=%d agent=%d takenUDP=%d", pb.ProxyPort, pb.DNSPort, agentPort, takenUDP)
+		}
+		assertUDPPortHeld(t, pb.DNSPort)
+		assertTCPPortHeld(t, pb.DNSPort)
+		if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, fmt.Sprintf("the DNS server's port %d is taken", takenUDP)) {
+			t.Fatalf("expected 1 DNS-moved warning naming port %d, got %v", takenUDP, logs.All())
+		}
+	})
+
+	t.Run("proxy and DNS equal keeps proxy and moves DNS", func(t *testing.T) {
+		// Pick an actually-free port by binding & releasing on a fresh pb first.
+		seed, err := PreBindPorts(context.Background(), zap.NewNop(), 0, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared := seed.ProxyPort
+		seed.CloseUnused()
+
+		pb, err := PreBindPorts(context.Background(), zap.NewNop(), shared, shared, 0, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.ProxyPort == pb.DNSPort {
+			t.Fatalf("proxy and DNS collided on port %d", pb.ProxyPort)
+		}
+		assertTCPPortHeld(t, pb.ProxyPort)
+		assertTCPPortHeld(t, pb.DNSPort)
+		assertUDPPortHeld(t, pb.DNSPort)
+	})
+
+	t.Run("proxy or DNS equal to agentPort moves off agentPort", func(t *testing.T) {
+		// Pick an unbound port to act as agentPort (not yet bound by agent HTTP server).
+		seed, err := PreBindPorts(context.Background(), zap.NewNop(), 0, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentPort := seed.ProxyPort
+		seed.CloseUnused()
+
+		pb, err := PreBindPorts(context.Background(), zap.NewNop(), agentPort, agentPort, agentPort, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.ProxyPort == agentPort || pb.DNSPort == agentPort || pb.ProxyPort == pb.DNSPort {
+			t.Fatalf("proxy=%d dns=%d collided with agentPort=%d", pb.ProxyPort, pb.DNSPort, agentPort)
+		}
+	})
+
+	t.Run("skipProxyListener binds DNS only", func(t *testing.T) {
+		pb, err := PreBindPorts(context.Background(), zap.NewNop(), 16789, 0, 0, true)
+		if err != nil {
+			t.Fatalf("PreBindPorts(skipProxyListener=true): %v", err)
+		}
+		defer pb.CloseUnused()
+
+		if pb.TakeProxyListener() != nil {
+			t.Fatal("expected nil proxy listener when skipProxyListener=true")
+		}
+		if pb.DNSPort == 0 {
+			t.Fatal("expected non-zero DNS port")
+		}
+		assertTCPPortHeld(t, pb.DNSPort)
+		assertUDPPortHeld(t, pb.DNSPort)
+	})
+}
+
+// TestPreBindPortsConcurrentDefaultPortsNeverCollide launches N concurrent
+// callers targeting the exact same default proxy and DNS ports behind a
+// barrier. Because each caller binds and holds its sockets atomically, all N
+// succeed on the first attempt with mutually-disjoint ports and zero TOCTOU
+// window.
+func TestPreBindPortsConcurrentDefaultPortsNeverCollide(t *testing.T) {
+	const workers = 16
+	const desiredProxy, desiredDNS uint32 = 16789, 26789
+
+	start := make(chan struct{})
+	results := make([]*PreBoundSockets, workers)
+	errs := make([]error, workers)
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = PreBindPorts(context.Background(), zap.NewNop(), desiredProxy, desiredDNS, 0, false)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	t.Cleanup(func() {
+		for _, pb := range results {
+			pb.CloseUnused()
+		}
+	})
+
+	seenProxy := make(map[uint32]int, workers)
+	seenDNS := make(map[uint32]int, workers)
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		pb := results[i]
+		if prev, dup := seenProxy[pb.ProxyPort]; dup {
+			t.Fatalf("workers %d and %d both got proxy port %d", prev, i, pb.ProxyPort)
+		}
+		seenProxy[pb.ProxyPort] = i
+		if prev, dup := seenDNS[pb.DNSPort]; dup {
+			t.Fatalf("workers %d and %d both got DNS port %d", prev, i, pb.DNSPort)
+		}
+		seenDNS[pb.DNSPort] = i
+	}
+	for p, w := range seenProxy {
+		if dw, overlap := seenDNS[p]; overlap {
+			t.Fatalf("worker %d proxy port %d overlaps worker %d DNS port", w, p, dw)
+		}
+	}
+}
+
+// TestPreBindPortsHandedToStartProxyServesWithoutRebind proves that a Proxy
+// without SetPortMover (the macOS/Windows native path) starts cleanly on
+// pre-bound sockets even when the originally configured ports are taken, and
+// serves both TCP proxy connections and UDP/TCP DNS queries on those exact
+// pre-bound sockets without closing or re-binding them.
+func TestPreBindPortsHandedToStartProxyServesWithoutRebind(t *testing.T) {
+	takenProxy, _ := holdTCPPort(t)
+	takenDNS, _ := holdUDPPort(t)
+
+	pb, err := PreBindPorts(context.Background(), zap.NewNop(), takenProxy, takenDNS, 0, false)
+	if err != nil {
+		t.Fatalf("PreBindPorts: %v", err)
+	}
+	defer pb.CloseUnused()
+
+	cfg := &config.Config{
+		ProxyPort: pb.ProxyPort,
+		DNSPort:   pb.DNSPort,
+	}
+	p := New(zap.NewNop(), nil, cfg)
+	// Explicitly NO SetPortMover — matches macOS/Windows hooks.
+	// Skip CA install in this unit test by stubbing setupCAForApp.
+	origCA := setupCAForApp
+	setupCAForApp = func(context.Context, *zap.Logger, bool, int, string) error { return nil }
+	t.Cleanup(func() { setupCAForApp = origCA })
+
+	g, gctx := errgroup.WithContext(context.Background())
+	ctx, cancel := context.WithCancel(gctx)
+	ctx = context.WithValue(ctx, models.ErrGroupKey, g)
+	ctx = WithPreBoundSockets(ctx, pb)
+	defer func() {
+		cancel()
+		_ = g.Wait()
+	}()
+
+	if err := p.StartProxy(ctx, agent.ProxyOptions{DNSIPv4Addr: "127.0.0.1"}); err != nil {
+		t.Fatalf("StartProxy with PreBoundSockets failed: %v", err)
+	}
+
+	// Verify the pre-bound proxy listener is actively accepting connections.
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pb.ProxyPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial pre-bound proxy port %d: %v", pb.ProxyPort, err)
+	}
+	_ = conn.Close()
+
+	// Verify the pre-bound DNS server answers both UDP and TCP queries.
+	for _, network := range []string{"udp", "tcp"} {
+		c := &dns.Client{Net: network, Timeout: 2 * time.Second}
+		m := new(dns.Msg)
+		m.SetQuestion("localhost.", dns.TypeA)
+		resp, _, err := c.Exchange(m, fmt.Sprintf("127.0.0.1:%d", pb.DNSPort))
+		if err != nil {
+			t.Fatalf("%s DNS query on pre-bound port %d failed: %v", network, pb.DNSPort, err)
+		}
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
+			t.Fatalf("%s DNS answer on port %d: rcode=%d answers=%d", network, pb.DNSPort, resp.Rcode, len(resp.Answer))
+		}
+	}
+}

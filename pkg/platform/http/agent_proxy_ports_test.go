@@ -1,19 +1,27 @@
 package http
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sync/errgroup"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -31,57 +39,11 @@ func holdPort(t *testing.T) (uint32, net.Listener) {
 }
 
 // heldTCPPort is a free port this test then holds with a TCP listener, as
-// another record's check or agent would, until the test ends (holdPort).
+// another keploy run's agent would, until the test ends (holdPort).
 func heldTCPPort(t *testing.T) uint32 {
 	t.Helper()
 	p, _ := holdPort(t)
 	return p
-}
-
-// freeAtProbe gives the test a draw of ports that proxyPorts' checks
-// (availablePort, availableDNSPort) find free: each is held from its draw
-// until the test ends (holdPort), and the checks are utils.EnsureFreePort and
-// utils.EnsureFreeDNSPort with a probe that says such a port is free and
-// every other port is taken, as heldTCPPort's are.
-// No port a row calls free is ever let go of, so no other process can take
-// one before the check, and a port drawn later is never one drawn before it.
-// The ports the check draws in place of a taken one are real draws.
-//
-// The rows drew free ports with utils.GetAvailablePort and let them go at
-// once: two of a row's draws returned one port, or another process took one
-// before proxyPorts checked it, and proxyPorts rightly moved the server off
-// it.
-func freeAtProbe(t *testing.T) func() uint32 {
-	t.Helper()
-	free := map[uint32]bool{}
-	checks(t, func(port uint32, exclude ...uint32) (uint32, error) {
-		return utils.EnsureFreePort(func(p uint32) bool { return free[p] }, port, exclude...)
-	}, func(port uint32, exclude ...uint32) (uint32, error) {
-		return utils.EnsureFreeDNSPort(func(p uint32) bool { return free[p] }, port, exclude...)
-	})
-	return func() uint32 {
-		t.Helper()
-		p, _ := holdPort(t)
-		free[p] = true
-		return p
-	}
-}
-
-// checks sets proxyPorts' checks of the proxy's port (availablePort) and the
-// DNS server's (availableDNSPort) for the test.
-func checks(t *testing.T, proxy, dns func(port uint32, exclude ...uint32) (uint32, error)) {
-	t.Helper()
-	p, d := availablePort, availableDNSPort
-	t.Cleanup(func() { availablePort, availableDNSPort = p, d })
-	availablePort, availableDNSPort = proxy, dns
-}
-
-// onLinux sets agentRunsOnLinux for the test.
-func onLinux(t *testing.T, linux bool) {
-	t.Helper()
-	was := agentRunsOnLinux
-	agentRunsOnLinux = linux
-	t.Cleanup(func() { agentRunsOnLinux = was })
 }
 
 func portsClient(proxy, dns uint32) (*AgentClient, *observer.ObservedLogs) {
@@ -89,23 +51,21 @@ func portsClient(proxy, dns uint32) (*AgentClient, *observer.ObservedLogs) {
 	return &AgentClient{logger: zap.New(core), conf: &config.Config{ProxyPort: proxy, DNSPort: dns}}, logs
 }
 
-// A Linux agent, native or in Docker, is handed the configured proxy and DNS
-// ports even while another socket holds them: its own bind moves off a taken
-// one and names the holder. The CLI used to check them with a TCP listener
-// first and draw others, said only at Debug, so two records started together
-// each found the other's check holding a port for a moment and handed their
-// agents moved ports with no line.
-func TestALinuxAgentIsHandedTheConfiguredPortsEvenWhenTaken(t *testing.T) {
+// Every agent — native on Linux, macOS or Windows, or in Docker — is handed
+// the configured proxy and DNS ports unchecked even while another socket holds
+// them: the agent binds and holds them itself without any CLI check-then-bind
+// window (Proxy.bindOrMove on Linux/Docker, proxy.PreBindPorts before hook
+// construction on macOS/Windows), and reports the final bound ports back on
+// /agent/health.
+func TestEveryAgentIsHandedTheConfiguredPortsUnchecked(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		docker, linux bool
+		name   string
+		docker bool
 	}{
-		{"native on Linux", false, true},
-		{"in Docker", true, true},
-		{"in Docker from macOS or Windows", true, false},
+		{"native (" + runtime.GOOS + ")", false},
+		{"in Docker", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			onLinux(t, c.linux)
 			proxy, dns := heldTCPPort(t), heldTCPPort(t)
 			a, logs := portsClient(proxy, dns)
 			agentPort, gotProxy, gotDNS, err := a.agentPorts(c.docker)
@@ -119,174 +79,112 @@ func TestALinuxAgentIsHandedTheConfiguredPortsEvenWhenTaken(t *testing.T) {
 	}
 }
 
-// On Linux, unset: the real agentRunsOnLinux hands a native agent its
-// configured ports.
-func TestAgentRunsOnLinuxOnLinux(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("agentRunsOnLinux is runtime.GOOS's")
+// waitForAgent reads the agent's bound proxy and DNS ports from /agent/health
+// headers and records them in a.conf so the CLI always knows the actual ports
+// the agent bound (including when the agent moved off a taken default port).
+func TestWaitForAgentRecordsBoundProxyAndDNSPortsFromHealth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
+		w.Header().Set(models.AgentProxyPortHeader, "61401")
+		w.Header().Set(models.AgentDNSPortHeader, "61402")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`"OK"`))
+	}))
+	t.Cleanup(srv.Close)
+
+	a := &AgentClient{
+		logger: zap.NewNop(),
+		conf: &config.Config{
+			ProxyPort: 16789,
+			DNSPort:   26789,
+		},
 	}
-	proxy := heldTCPPort(t)
-	a, _ := portsClient(proxy, heldTCPPort(t))
-	if got, _, err := a.proxyPorts(false, heldTCPPort(t)); err != nil || got != proxy {
-		t.Fatalf("proxyPorts = %d, %v; want the configured %d", got, err, proxy)
+	a.conf.Agent.ProxyPort = 16789
+	a.conf.Agent.DnsPort = 26789
+	a.conf.SetAgentURI(srv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.waitForAgent(ctx, make(chan error, 1), false, models.SetupOptions{}); err != nil {
+		t.Fatalf("waitForAgent: %v", err)
+	}
+	if a.conf.ProxyPort != 61401 || a.conf.Agent.ProxyPort != 61401 {
+		t.Fatalf("proxy port = conf:%d agent:%d; want 61401", a.conf.ProxyPort, a.conf.Agent.ProxyPort)
+	}
+	if a.conf.DNSPort != 61402 || a.conf.Agent.DnsPort != 61402 {
+		t.Fatalf("DNS port = conf:%d agent:%d; want 61402", a.conf.DNSPort, a.conf.Agent.DnsPort)
+	}
+
+	// Invalid or missing headers leave the existing ports untouched.
+	a.recordBoundProxyPorts(http.Header{
+		models.AgentProxyPortHeader: {"not-a-port"},
+		models.AgentDNSPortHeader:   {"70000"},
+	})
+	if a.conf.ProxyPort != 61401 || a.conf.DNSPort != 61402 {
+		t.Fatalf("invalid headers overwrote ports: %d / %d", a.conf.ProxyPort, a.conf.DNSPort)
 	}
 }
 
-// A native agent off Linux cannot move a port once its hooks are loaded: the
-// CLI draws another for a port it finds taken, and says the move.
-func TestANativeAgentOffLinuxIsMovedOffATakenPortAndTheMoveSaid(t *testing.T) {
-	onLinux(t, false)
-	freeKept := func(t *testing.T) {
-		t.Helper()
-		free := freeAtProbe(t)
-		proxy, dns := free(), free()
-		a, logs := portsClient(proxy, dns)
-		gotProxy, gotDNS, err := a.proxyPorts(false, heldTCPPort(t))
-		if err != nil || gotProxy != proxy || gotDNS != dns {
-			t.Fatalf("proxyPorts = %d, %d, %v; want %d, %d", gotProxy, gotDNS, err, proxy, dns)
-		}
-		if n := logs.Len(); n != 0 {
-			t.Fatalf("said %d lines for ports that did not move: %v", n, logs.All())
-		}
+// When a native agent exits before ready with a taken-port boot report,
+// startNativeAgent must not fail the caller's errgroup (which would cancel
+// setupCtx before RetryAgentSetup can start the next attempt).
+func TestNativeAgentTakenPortExitAllowsRetryAgentSetup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in uses /bin/sh")
 	}
-	t.Run("free ports kept, nothing said", freeKept)
-	for _, server := range []string{"proxy", "DNS server"} {
-		t.Run(server+" taken", func(t *testing.T) {
-			free := freeAtProbe(t)
-			taken := heldTCPPort(t)
-			proxy, dns := taken, free()
-			if server == "DNS server" {
-				proxy, dns = free(), taken
-			}
-			agentPort := heldTCPPort(t)
-			a, logs := portsClient(proxy, dns)
-			gotProxy, gotDNS, err := a.proxyPorts(false, agentPort)
-			if err != nil {
-				t.Fatalf("proxyPorts: %v", err)
-			}
-			got, kept, keptWant := gotProxy, gotDNS, dns
-			if server == "DNS server" {
-				got, kept, keptWant = gotDNS, gotProxy, proxy
-			}
-			if got == taken || got == agentPort || got == kept || kept != keptWant {
-				t.Fatalf("proxyPorts = %d, %d with the %s's %d taken and the agent on %d; want the %s moved to a port of its own, the other kept", gotProxy, gotDNS, server, taken, agentPort, server)
-			}
-			// As the agent says its own move, naming the holder where the
-			// platform can (utils.PortTaken: this test's process).
-			want := fmt.Sprintf("the %s's %s; the %s listens on port %d instead", server, utils.PortTaken(taken), server, got)
-			if logs.Len() != 1 || logs.All()[0].Message != want {
-				t.Fatalf("said %v; want one warning %q", logs.All(), want)
-			}
-		})
+	cmdFn, cachedFn, ptyFn, look := newNativeAgentCommand, sudoCredentialsCached, needsAgentPTY, bootLook
+	t.Cleanup(func() {
+		newNativeAgentCommand, sudoCredentialsCached, needsAgentPTY, bootLook = cmdFn, cachedFn, ptyFn, look
+	})
+	bootLook = time.Hour
+	sudoCredentialsCached = func() bool { return true }
+	needsAgentPTY = func() bool { return false }
+
+	const failure = "the proxy's port 16789 is taken: bind: address already in use"
+	report, err := json.Marshal(utils.BootProgress{Failed: true, ExitCode: 1, Failure: failure, PortTaken: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The DNS server binds its port over UDP and over TCP: a port a UDP
-	// socket alone holds is taken, and the DNS server moves off it, said. The
-	// proxy's check, over TCP, finds both ports free, as they are over TCP;
-	// the DNS server's is the real one. Checked over TCP alone, the port was
-	// kept, the agent's start failed on it, and each start again was handed
-	// it again.
-	t.Run("DNS server taken over UDP alone", func(t *testing.T) {
-		pc, err := net.ListenPacket("udp", ":0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = pc.Close() })
-		dns := uint32(pc.LocalAddr().(*net.UDPAddr).Port)
-		proxy, agentPort := heldTCPPort(t), heldTCPPort(t)
-		was := availablePort
-		t.Cleanup(func() { availablePort = was })
-		availablePort = func(port uint32, exclude ...uint32) (uint32, error) {
-			return utils.EnsureFreePort(func(p uint32) bool { return p == proxy || p == dns }, port, exclude...)
-		}
-		a, logs := portsClient(proxy, dns)
-		gotProxy, gotDNS, err := a.proxyPorts(false, agentPort)
-		if err != nil || gotProxy != proxy || gotDNS == dns || gotDNS == proxy || gotDNS == agentPort {
-			t.Fatalf("proxyPorts = %d, %d, %v with the DNS server's %d held over UDP; want the proxy kept on %d and the DNS server moved to a port of its own", gotProxy, gotDNS, err, dns, proxy)
-		}
-		if logs.Len() != 1 || !strings.HasPrefix(logs.All()[0].Message, fmt.Sprintf("the DNS server's port %d ", dns)) {
-			t.Fatalf("said %v; want the DNS server's move off %d alone", logs.All(), dns)
-		}
-	})
-	t.Run("the DNS server's port is the proxy's", func(t *testing.T) {
-		proxy := freeAtProbe(t)()
-		a, _ := portsClient(proxy, proxy)
-		gotProxy, gotDNS, err := a.proxyPorts(false, heldTCPPort(t))
-		if err != nil || gotProxy != proxy || gotDNS == proxy {
-			t.Fatalf("proxyPorts = %d, %d, %v; want the proxy on %d and the DNS server elsewhere", gotProxy, gotDNS, err, proxy)
-		}
-	})
-	// A moved proxy is never handed the configured DNS server's port: a free
-	// one is the DNS server's. Here the search's only free ports are the DNS
-	// server's and one other, as utils.EnsureAvailablePorts finds them. The
-	// proxy used to take the DNS server's, which then moved with a line saying
-	// that a port nothing held was taken.
-	t.Run("a moved proxy is not handed the DNS server's port", func(t *testing.T) {
-		const taken, dns, spare, agentPort uint32 = 61000, 64000, 65000, 40000
-		band := func(port uint32, exclude ...uint32) (uint32, error) {
-			if port != taken && !slices.Contains(exclude, port) {
-				return port, nil
+
+	grp, gctx := errgroup.WithContext(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(gctx, models.ErrGroupKey, grp))
+	defer func() {
+		cancel()
+		_ = grp.Wait()
+	}()
+
+	attempts := 0
+	err = pkg.RetryAgentSetup(ctx, zap.NewNop(), func(c context.Context, attempt int) error {
+		attempts = attempt
+		if attempt == 1 {
+			run := newAgentRun()
+			newNativeAgentCommand = func(string, []string, bool) *exec.Cmd {
+				return exec.Command("sh", "-c", `printf '%s' "$1" > "$2"; exit 1`, "sh", string(report), run.bootReport)
 			}
-			for _, p := range []uint32{dns, spare} {
-				if !slices.Contains(exclude, p) {
-					return p, nil
-				}
+			a := clientFor(newStandIn(t, drops).url)
+			a.conf.Agent.AgentURI = ""
+			a.agentCancel = func() {}
+			a.run = run
+			exited := make(chan error, 1)
+			if err := a.startNativeAgent(c, models.SetupOptions{AgentPort: 26795, ProxyPort: 16789, DnsPort: 26797}, exited, run); err != nil {
+				return err
 			}
-			return 0, errors.New("no port")
+			return waitWithin(t, a, c, exited)
 		}
-		checks(t, band, band)
-		a, logs := portsClient(taken, dns)
-		gotProxy, gotDNS, err := a.proxyPorts(false, agentPort)
-		if err != nil || gotProxy != spare || gotDNS != dns {
-			t.Fatalf("proxyPorts = %d, %d, %v; want the proxy moved to %d and the DNS server kept on its %d", gotProxy, gotDNS, err, spare, dns)
+		// Second attempt must see an uncancelled context.
+		if c.Err() != nil {
+			t.Fatalf("attempt 2 received cancelled context: %v", c.Err())
 		}
-		if logs.Len() != 1 || !strings.HasPrefix(logs.All()[0].Message, "the proxy's ") {
-			t.Fatalf("said %v; want the proxy's move alone", logs.All())
-		}
+		return nil
 	})
-	// The agent's port is free when proxyPorts runs, as it is before the agent
-	// starts: free, it must still not be the proxy's too.
-	t.Run("the proxy's port is the agent's", func(t *testing.T) {
-		free := freeAtProbe(t)
-		agentPort := free()
-		a, _ := portsClient(agentPort, free())
-		gotProxy, _, err := a.proxyPorts(false, agentPort)
-		if err != nil || gotProxy == agentPort {
-			t.Fatalf("proxyPorts = %d, %v; want the proxy off the agent's %d", gotProxy, err, agentPort)
-		}
-	})
-	// Nor the DNS server's, free as it is before the agent starts.
-	t.Run("the DNS server's port is the agent's", func(t *testing.T) {
-		free := freeAtProbe(t)
-		agentPort := free()
-		a, _ := portsClient(free(), agentPort)
-		_, gotDNS, err := a.proxyPorts(false, agentPort)
-		if err != nil || gotDNS == agentPort {
-			t.Fatalf("proxyPorts: DNS server on %d, %v; want it off the agent's %d", gotDNS, err, agentPort)
-		}
-	})
-	for _, server := range []string{"proxy", "DNS server"} {
-		t.Run("no port for the "+server, func(t *testing.T) {
-			exhausted := errors.New("no port")
-			check := func(port uint32, exclude ...uint32) (uint32, error) {
-				if (server == "proxy") == (port == 16789) {
-					return 0, exhausted
-				}
-				return port, nil
-			}
-			checks(t, check, check)
-			a, _ := portsClient(16789, 26789)
-			_, _, err := a.proxyPorts(false, 40000)
-			if !errors.Is(err, exhausted) || !strings.Contains(err.Error(), "the "+server) {
-				t.Fatalf("proxyPorts: %v; want the %s's failure", err, server)
-			}
-		})
+	if err != nil || attempts != 2 {
+		t.Fatalf("RetryAgentSetup = %v after %d attempt(s); want nil on attempt 2", err, attempts)
 	}
 }
 
 // agentPorts draws the agent's port off the configured proxy's and DNS
 // server's, and fails with what failed.
 func TestAgentPortsKeepTheConfiguredPortsForTheProxyAndTheDNSServer(t *testing.T) {
-	onLinux(t, true)
 	defer func(h func(...uint32) (uint32, error)) { hostPort = h }(hostPort)
 	var excluded []uint32
 	hostPort = func(exclude ...uint32) (uint32, error) {
@@ -305,15 +203,6 @@ func TestAgentPortsKeepTheConfiguredPortsForTheProxyAndTheDNSServer(t *testing.T
 	hostPort = func(...uint32) (uint32, error) { return 0, stop }
 	if _, _, _, err := a.agentPorts(false); !errors.Is(err, stop) {
 		t.Fatalf("agentPorts: %v; want the agent's picker's error", err)
-	}
-
-	onLinux(t, false)
-	hostPort = func(...uint32) (uint32, error) { return 40000, nil }
-	was := availablePort
-	t.Cleanup(func() { availablePort = was })
-	availablePort = func(uint32, ...uint32) (uint32, error) { return 0, stop }
-	if _, _, _, err := a.agentPorts(false); !errors.Is(err, stop) {
-		t.Fatalf("agentPorts off Linux: %v; want the proxy's port check's error", err)
 	}
 }
 

@@ -788,6 +788,16 @@ const (
 	StoreMocksProtocolBatchedV1 = "batched-v1"
 )
 
+// AgentProxyPortHeader and AgentDNSPortHeader report the proxy TCP port and
+// DNS TCP/UDP port the agent actually bound on GET /agent/health. Because the
+// agent binds and holds these sockets itself and moves off a taken port
+// atomically, the CLI learns the final ports from the health response without
+// ever probing and releasing ports ahead of time.
+const (
+	AgentProxyPortHeader = "X-Keploy-Proxy-Port"
+	AgentDNSPortHeader   = "X-Keploy-DNS-Port"
+)
+
 // StoreMocksBeginReq opens a staged batched mock upload session on the agent.
 type StoreMocksBeginReq struct {
 	FilteredCount   int    `json:"filteredCount"`

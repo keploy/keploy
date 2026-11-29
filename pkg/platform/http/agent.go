@@ -2867,6 +2867,9 @@ func (a *AgentClient) startAgent(ctx context.Context, isDockerCmd bool, opts mod
 			// the reason an agent that could not start gave for it.
 			exited <- err
 			if err != nil && !errors.Is(agentCtx.Err(), context.Canceled) {
+				if !run.ready.Load() && errors.Is(err, utils.ErrPortTaken) {
+					return nil
+				}
 				a.logger.Error("failed to start Docker agent", zap.Error(err))
 				return err
 			}
@@ -3114,8 +3117,14 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		if !ok {
 			return nil
 		}
-		// If ctx wasn't cancelled, bubble up unexpected exits
+		// If ctx wasn't cancelled, bubble up unexpected exits.
+		// A pre-ready taken-port exit is delivered through exited ->
+		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
+		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
+			if !run.ready.Load() && run.portTaken.Load() != nil {
+				return nil
+			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
 			return err
 		}
@@ -3248,8 +3257,14 @@ func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin str
 		if !ok {
 			return nil
 		}
-		// If ctx wasn't cancelled, bubble up unexpected exits
+		// If ctx wasn't cancelled, bubble up unexpected exits.
+		// A pre-ready taken-port exit is delivered through exited ->
+		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
+		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
+			if !run.ready.Load() && run.portTaken.Load() != nil {
+				return nil
+			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
 			return err
 		}
@@ -3756,6 +3771,7 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 				a.stopAgent()
 				return err
 			}
+			a.recordBoundProxyPorts(answer)
 			return nil
 		case <-ctx.Done():
 			// The caller's Ctrl+C -- or a goroutine in the caller's errgroup
@@ -4040,69 +4056,49 @@ func (a *AgentClient) composeExcludedPorts(cmd string, opts models.SetupOptions)
 	return kdocker.ComposePublishedHostPortsFromFiles(a.logger, kdocker.FindComposeFiles(cmd))
 }
 
-// agentRunsOnLinux says whether a native agent, one Setup starts as a process
-// on this host, runs on Linux.
-var agentRunsOnLinux = runtime.GOOS == "linux"
-
-// proxyPorts picks the ports Setup hands a new agent's proxy and DNS server:
-// the configured ones (--proxy-port, --dns-port), as they are.
+// proxyPorts returns the configured proxy and DNS ports (--proxy-port,
+// --dns-port) unchecked for every platform and mode:
 //
-// A Linux agent, native or in its Docker container, binds them itself and
-// moves off one another socket holds, naming the holder, before it says it is
-// ready (agent.letProxyPortsMove): that bind is the only check nothing can
-// overtake. The CLI used to check them first, with a TCP listener it opened
-// and closed, and draw others when it could not bind one, saying so only at
-// Debug. Two records started together then each found the other's check
-// holding a port for a moment, and handed their agents moved ports with no
-// line; the check could not see a port held over UDP only, which the DNS
-// server binds too, nor, for a Docker agent, the container's network
-// namespace, where the agent binds.
+//   - On Linux (native and Docker), the agent binds them itself during
+//     StartProxy and moves off a taken port via ProxyPortsSetter.
+//   - On macOS and Windows (native), the agent pre-binds and holds the real
+//     proxy TCP listener and DNS UDP+TCP sockets before constructing its hooks
+//     (proxy.PreBindPorts), moving atomically via utils.BindFreePort if a port
+//     is taken or excluded, and reports the actual bound ports back on
+//     /agent/health (recordBoundProxyPorts).
 //
-// A native agent elsewhere (macOS, Windows) cannot move a port once its hooks
-// are loaded, and a taken port would fail its start: there the CLI still
-// draws another for a port it finds taken, and says so.
-func (a *AgentClient) proxyPorts(docker bool, agentPort uint32) (proxyPort, dnsPort uint32, err error) {
-	proxyPort, dnsPort = a.conf.ProxyPort, a.conf.DNSPort
-	if docker || agentRunsOnLinux {
-		return proxyPort, dnsPort, nil
-	}
-	// Exclude the ports already handed out in this setup: none of them is
-	// bound yet, so a later draw could otherwise return one of them. The
-	// proxy's draw skips the configured DNS server's port too: a free one is
-	// the DNS server's, and a proxy moved onto it moved the DNS server off it,
-	// with a line saying that a port nothing held was taken.
-	proxyExclude := []uint32{agentPort}
-	if dnsPort != proxyPort {
-		proxyExclude = append(proxyExclude, dnsPort)
-	}
-	if proxyPort, err = a.portOrMove("proxy", availablePort, proxyPort, proxyExclude...); err != nil {
-		return 0, 0, err
-	}
-	if dnsPort, err = a.portOrMove("DNS server", availableDNSPort, dnsPort, agentPort, proxyPort); err != nil {
-		return 0, 0, err
-	}
-	return proxyPort, dnsPort, nil
+// Probing and closing ports in the CLI ahead of time left a check-then-bind
+// window where concurrent native runs could both probe the default ports free
+// and collide when their agents later bound them.
+func (a *AgentClient) proxyPorts(_ bool, _ uint32) (proxyPort, dnsPort uint32, err error) {
+	return a.conf.ProxyPort, a.conf.DNSPort, nil
 }
 
-// availablePort and availableDNSPort are utils.EnsureAvailablePorts and
-// utils.EnsureAvailableDNSPort, for portOrMove: the proxy's port is checked
-// over TCP, the DNS server's over UDP and TCP, the sockets each binds. The
-// DNS server's was checked over TCP alone: a port a UDP socket held was kept,
-// the agent's start failed on it, and each start again was handed it again.
-var availablePort, availableDNSPort = utils.EnsureAvailablePorts, utils.EnsureAvailableDNSPort
+// recordBoundProxyPorts updates the client's config with the actual proxy and
+// DNS ports reported by the agent's /agent/health headers.
+func (a *AgentClient) recordBoundProxyPorts(h http.Header) {
+	if a.conf == nil || h == nil {
+		return
+	}
+	if p := parsePortHeader(h.Get(models.AgentProxyPortHeader)); p != 0 {
+		a.conf.Agent.ProxyPort = p
+		a.conf.ProxyPort = p
+	}
+	if d := parsePortHeader(h.Get(models.AgentDNSPortHeader)); d != 0 {
+		a.conf.Agent.DnsPort = d
+		a.conf.DNSPort = d
+	}
+}
 
-// portOrMove is port where the CLI can bind it, and otherwise a free port
-// other than exclude, as available says (availablePort, availableDNSPort),
-// with the move said as the agent says its own.
-func (a *AgentClient) portOrMove(server string, available func(port uint32, exclude ...uint32) (uint32, error), port uint32, exclude ...uint32) (uint32, error) {
-	moved, err := available(port, exclude...)
-	if err != nil {
-		return 0, fmt.Errorf("failed to find a port for the %s: %w", server, err)
+func parsePortHeader(raw string) uint32 {
+	if raw == "" {
+		return 0
 	}
-	if moved != port {
-		a.logger.Warn(fmt.Sprintf("the %s's %s; the %s listens on port %d instead", server, utils.PortTaken(port), server, moved))
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 16)
+	if err != nil || v == 0 {
+		return 0
 	}
-	return moved, nil
+	return uint32(v)
 }
 
 // addressAgent makes uri the address keploy reaches its agent at
@@ -4296,6 +4292,8 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		if err = a.agentReady(ctx, agentExited, isDockerCmd, opts); err != nil {
 			return err
 		}
+		opts.ProxyPort = a.conf.ProxyPort
+		opts.DnsPort = a.conf.DNSPort
 	}
 
 	// Continue with app setup and registration as per normal flow
