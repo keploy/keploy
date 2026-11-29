@@ -1,6 +1,7 @@
 package export
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -120,5 +121,40 @@ func TestConvertRequestBodyOptionsFollowTheRequestContentType(t *testing.T) {
 				t.Errorf("request body options = %#v; want %#v", body.Options, tc.wantOpts)
 			}
 		})
+	}
+}
+
+func TestConvertRequestURLPreservesQueryParameters(t *testing.T) {
+	schema := convertSchema(nil, "", "")
+	schema.Request.URL = "http://example.com/search?tag=a%2Bb&q=two+words&tag=second&empty="
+	schema.Request.URLParams = map[string]string{"tag": "a+b, second", "q": "two words", "empty": ""}
+	collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
+
+	data, err := json.Marshal(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item struct {
+		Request struct {
+			URL struct {
+				Raw   string
+				Query []map[string]string
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]string{
+		{"key": "tag", "value": "a+b"},
+		{"key": "q", "value": "two words"},
+		{"key": "tag", "value": "second"},
+		{"key": "empty", "value": ""},
+	}
+	if got := item.Request.URL.Query; !reflect.DeepEqual(got, want) {
+		t.Errorf("query = %v, want %v", got, want)
+	}
+	if got := item.Request.URL.Raw; got != schema.Request.URL {
+		t.Errorf("raw URL = %q, want %q", got, schema.Request.URL)
 	}
 }
