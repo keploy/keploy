@@ -141,3 +141,71 @@ func TestDeleteRevokedWithTheYamlStoreSaysOnlyTheTestCaseThatStays(t *testing.T)
 		t.Fatalf("want one WARN for c, the test case that stays: %v", logs.All())
 	}
 }
+
+type countingYamlDeleter struct {
+	inner testCaseDeleter
+	calls int
+}
+
+func (c *countingYamlDeleter) DeleteTests(ctx context.Context, setID string, ids []string) error {
+	c.calls++
+	return c.inner.DeleteTests(ctx, setID, ids)
+}
+
+// With *testdb.TestYaml's partial-delete reporting, deleteRevoked finishes in
+// a single batch call without per-name retries, drops the caller's count by
+// only the deleted cases, and logs the unremovable case once.
+func TestDeleteRevokedUsesPartialDeleteReportWithoutRetrying(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "set", "tests")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"a", "b", "d"} {
+		if err := os.WriteFile(filepath.Join(dir, n+".yaml"), []byte("kind: Http\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "c.yaml", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	logger := zap.New(core)
+	wrapped := &countingYamlDeleter{inner: testdb.New(logger, root)}
+
+	recordedCount := 4
+	got := deleteRevoked(context.Background(), logger, wrapped, "set", []string{"a", "b", "c", "d"})
+	recordedCount -= len(got)
+
+	if wrapped.calls != 1 {
+		t.Fatalf("DeleteTests called %d times, want 1 (no per-name retry when partial report is returned)", wrapped.calls)
+	}
+	if fmt.Sprint(deletedNames(got)) != "[a b d]" {
+		t.Fatalf("deleted %v, want [a b d]", deletedNames(got))
+	}
+	if recordedCount != 1 {
+		t.Fatalf("recordedCount = %d after partial delete, want 1 (only c remains)", recordedCount)
+	}
+	for _, gone := range []string{"a", "b", "d"} {
+		if _, err := os.Stat(filepath.Join(dir, gone+".yaml")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s should be removed from disk, stat err=%v", gone, err)
+		}
+	}
+	if n := logs.FilterMessage("failed to delete the testcase").Len(); n != 1 {
+		t.Fatalf("want 1 ERROR for c (no retry duplicate), got %d: %v", n, logs.All())
+	}
+	if n := logs.FilterMessageSnippet("leaving it in the set").Len(); n != 1 {
+		t.Fatalf("want 1 WARN for c, got %d: %v", n, logs.All())
+	}
+
+	// All-failing batch also completes in one call and drops the count by 0.
+	wrapped.calls = 0
+	gotNone := deleteRevoked(context.Background(), logger, wrapped, "set", []string{"c"})
+	if wrapped.calls != 1 {
+		t.Fatalf("all-failing DeleteTests called %d times, want 1", wrapped.calls)
+	}
+	if len(gotNone) != 0 {
+		t.Fatalf("deleted %v when all failed, want empty", deletedNames(gotNone))
+	}
+}
