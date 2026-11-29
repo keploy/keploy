@@ -963,3 +963,58 @@ func TestUnmadeWrite_ExactTestOutcomeCountsStandInsBeforeViewCloses(t *testing.T
 		}
 	})
 }
+
+// The answer from before an unmade write is made after every write the
+// replay has made that can change the read: one sent while such a write was
+// in flight at record (its reply came after the read was sent) overlapped
+// it, and may hold the state from before it, which the replay has moved
+// past. It is no answer, and the read misses naming both writes.
+func TestUnmadeWrite_AnAnswerThatOverlappedAMadeWriteIsNoAnswer(t *testing.T) {
+	ins1 := unmadeRecording("ins-c1", models.Mongo, 1000, "write", "ins-c1")
+	ins1.Spec.ResTimestampMock = unmadeBase.Add(1050 * time.Millisecond)
+	overlap := unmadeRecording("list-t1", models.Mongo, 1010, "read", "list")
+	ins2 := unmadeRecording("ins-c2", models.Mongo, 2000, "write", "ins-c2")
+	list2 := unmadeRecording("list-t2", models.Mongo, 2010, "read", "list")
+	t.Run("overlapped: a miss", func(t *testing.T) {
+		mm := unmadeStage(t, []*models.Mock{ins1, overlap, ins2, list2}, "test-1", ins1, overlap)
+		for _, n := range []string{"ins-c1", "list-t1"} {
+			if !mm.MarkMockAsUsed(*viewCopy(t, mm, n)) {
+				t.Fatalf("%s was refused", n)
+			}
+		}
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("test-2", []*models.Mock{ins2, list2})
+		got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+		if !got.Applies() || got.Answer != nil || got.Made == nil || got.Made.Name != "ins-c1" {
+			t.Fatalf("applies %v answer %q made %v; want a miss after ins-c1: list-t1 was sent before ins-c1's reply", got.Applies(), answerName(got), got.Made)
+		}
+	})
+	t.Run("sent after the made write's reply: answers", func(t *testing.T) {
+		after := unmadeRecording("list-t1", models.Mongo, 1050, "read", "list")
+		mm := unmadeStage(t, []*models.Mock{ins1, after, ins2, list2}, "test-1", ins1, after)
+		for _, n := range []string{"ins-c1", "list-t1"} {
+			if !mm.MarkMockAsUsed(*viewCopy(t, mm, n)) {
+				t.Fatalf("%s was refused", n)
+			}
+		}
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("test-2", []*models.Mock{ins2, list2})
+		if got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list"); answerName(got) != "list-t1" {
+			t.Fatalf("answered by %q; want list-t1, sent at ins-c1's reply", answerName(got))
+		}
+	})
+}
+
+// A recording with no request time has no known place: it is never the
+// answer from before a write (it may be one made after it).
+func TestUnmadeWrite_ARecordingWithNoTimeIsNoAnswer(t *testing.T) {
+	block := unmadeRecording("block-t2", models.Mongo, 1000, "write", "block")
+	list2 := unmadeRecording("list-t2", models.Mongo, 1010, "read", "list")
+	untimed := unmadeRecording("list-t3", models.Mongo, 3000, "read", "list")
+	untimed.Spec.ReqTimestampMock, untimed.Spec.ResTimestampMock = time.Time{}, time.Time{}
+	mm := unmadeStage(t, []*models.Mock{block, list2, untimed}, "test-2", block, list2)
+	got := answerBeforeWrite(t, mm, viewCopy(t, mm, "list-t2"), "list")
+	if !got.Applies() || got.Answer != nil {
+		t.Fatalf("applies %v answered by %q; want a miss: list-t3 has no request time", got.Applies(), answerName(got))
+	}
+}

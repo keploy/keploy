@@ -285,8 +285,10 @@ func ReadBeforeUnmadeWrite(db MockMemDb, chosen *models.Mock, gates, same func(*
 	// request; of equal request times, the first it is given: the first
 	// recorded for the set's recordings, the first to have answered for the
 	// test's own.
+	// A recording with no request time has no known place in the
+	// recording, before the write or after it, and is never an answer.
 	newestOf := func(kept **models.Mock, mk *models.Mock) {
-		if mk == nil || mk.Kind != chosen.Kind || !mk.Spec.ReqTimestampMock.Before(before) ||
+		if mk == nil || mk.Kind != chosen.Kind || mk.Spec.ReqTimestampMock.IsZero() || !mk.Spec.ReqTimestampMock.Before(before) ||
 			(!mk.Spec.ResTimestampMock.IsZero() && mk.Spec.ResTimestampMock.After(before)) || !same(mk) {
 			return
 		}
@@ -298,13 +300,29 @@ func ReadBeforeUnmadeWrite(db MockMemDb, chosen *models.Mock, gates, same func(*
 	// what chosen reads (Made is asked first: it is the store's map, gates
 	// the parser's decode), and the newest recording of the request before
 	// the write.
-	var recorded *models.Mock
+	// madeBy is the latest reply time of the writes the replay has made that
+	// can change what chosen reads (a request time for one with no reply
+	// time): a recording sent before it overlapped one of them at record,
+	// and may hold the state from before it.
+	var (
+		recorded *models.Mock
+		madeBy   time.Time
+	)
 	err := rb.RangeRecordedBefore(everRecorded, func(mk *models.Mock) bool {
 		if mk == nil || mk.Kind != chosen.Kind {
 			return true
 		}
-		if ur.Made(mk) && gates(mk) && (out.Made == nil || mk.Spec.ReqTimestampMock.After(out.Made.Spec.ReqTimestampMock)) {
-			out.Made = mk
+		if ur.Made(mk) && gates(mk) {
+			if out.Made == nil || mk.Spec.ReqTimestampMock.After(out.Made.Spec.ReqTimestampMock) {
+				out.Made = mk
+			}
+			replied := mk.Spec.ResTimestampMock
+			if replied.IsZero() {
+				replied = mk.Spec.ReqTimestampMock
+			}
+			if replied.After(madeBy) {
+				madeBy = replied
+			}
 		}
 		newestOf(&recorded, mk)
 		return true
@@ -313,9 +331,12 @@ func ReadBeforeUnmadeWrite(db MockMemDb, chosen *models.Mock, gates, same func(*
 		return out, err
 	}
 	// after says whether mk was made after the newest write the replay has
-	// made: a state that write is in.
+	// made: a state that write is in. One sent while a made write was still
+	// in flight (before its reply) overlapped it, and may hold the state
+	// from before it, which the replay has moved past: it is no answer.
 	after := func(mk *models.Mock) bool {
-		return mk != nil && (out.Made == nil || mk.Spec.ReqTimestampMock.After(out.Made.Spec.ReqTimestampMock))
+		return mk != nil && (out.Made == nil ||
+			(mk.Spec.ReqTimestampMock.After(out.Made.Spec.ReqTimestampMock) && !mk.Spec.ReqTimestampMock.Before(madeBy)))
 	}
 	var own *models.Mock
 	if er, ok := db.(ExactConsumedReader); ok {
