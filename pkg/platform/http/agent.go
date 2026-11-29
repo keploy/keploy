@@ -1030,6 +1030,7 @@ func handOff[T any](ctx context.Context, ch chan<- T, m T, clk stall.Clock, grac
 func (a *AgentClient) GetOutgoing(ctx context.Context, opts models.OutgoingOptions) (<-chan *models.Mock, error) {
 
 	a.logger.Debug("Connecting to outgoing mocks stream...")
+	a.notifyAgentReady(ctx)
 	a.pushContainers(ctx)
 
 	// Mirror the mock-noise pair onto BOTH spellings before the struct is
@@ -1305,6 +1306,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 			})
 		}
 	}()
+	a.notifyAgentReady(ctx)
 	a.pushContainers(ctx)
 	a.pushNetworkNames(ctx)
 	// Only a successful answer that says so (models.ClientTestsReadHeader)
@@ -1480,6 +1482,7 @@ func (a *AgentClient) BeforeTestSetCompose(ctx context.Context, testRunID string
 	// and to one that replaced it (replay's repair): the agent is handed
 	// the run id before it.
 	a.handClockRun(ctx)
+	a.notifyAgentReady(ctx)
 	return a.callHook(ctx, "/hooks/before-test-set-compose", models.BeforeTestSetCompose{
 		TestRunID: testRunID,
 		TestSetID: testSetID,
@@ -3893,7 +3896,19 @@ func (a *AgentClient) agentReady(ctx context.Context, exited <-chan error, isDoc
 		return err
 	}
 	a.handClockRun(ctx)
+	a.notifyAgentReady(ctx)
 	return nil
+}
+
+// notifyAgentReady tells StartupAgentHook (when it implements
+// agent.AgentReadyNotifier) the base URI of the agent that is now ready, so
+// downstream hooks can deliver per-run state such as the app container ID.
+func (a *AgentClient) notifyAgentReady(ctx context.Context) {
+	n, ok := agent.StartupAgentHook.(agent.AgentReadyNotifier)
+	if !ok || a.conf == nil || a.conf.AgentURI() == "" {
+		return
+	}
+	n.AgentReady(ctx, a.conf.AgentURI())
 }
 
 // readAgentSwitch reads the agent's report of its proven switch from /health:

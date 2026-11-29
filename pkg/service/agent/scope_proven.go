@@ -422,20 +422,63 @@ func (a *Agent) clientRoot() (int, string) {
 	return int(here.PID), here.Why
 }
 
+// isDocker reports whether this agent was started in docker mode (--is-docker).
+func (a *Agent) isDocker() bool {
+	return a.config != nil && a.config.Agent.IsDocker
+}
+
+// hasRunMemberReporter reports whether either the platform hooks (a.Hooks,
+// e.g. Windows's job object) or the registered service hooks (ActiveHooks,
+// e.g. a Docker container membership resolver) implement a run-membership
+// reporter.
+func (a *Agent) hasRunMemberReporter() bool {
+	return isRunMemberReporter(a.Hooks) || isRunMemberReporter(ActiveHooks)
+}
+
+func isRunMemberReporter(h any) bool {
+	if h == nil {
+		return false
+	}
+	if _, ok := h.(coreAgent.RunMemberContextReporter); ok {
+		return true
+	}
+	_, ok := h.(coreAgent.RunMemberReporter)
+	return ok
+}
+
 // hooksHoldInRun reports whether hooks that hold the run's processes
-// themselves (coreAgent.RunMemberReporter: Windows's job object) hold process
-// pid, created at start: one whose chain to keploy's client an exited parent
-// cut is still the run's then.
-func (a *Agent) hooksHoldInRun(pid int, start uint64) bool {
-	h, ok := a.Hooks.(coreAgent.RunMemberReporter)
-	return ok && h.HoldsInRun(pid, start)
+// themselves (a.Hooks such as Windows's job object, or ActiveHooks such as a
+// Docker container membership resolver) hold process pid, created at start:
+// one whose chain to keploy's client an exited parent cut, or whose client
+// lives in another pid namespace in docker mode, is still the run's then.
+func (a *Agent) hooksHoldInRun(ctx context.Context, pid int, start uint64) bool {
+	if hookHoldsInRun(ctx, a.Hooks, pid, start) {
+		return true
+	}
+	return hookHoldsInRun(ctx, ActiveHooks, pid, start)
+}
+
+func hookHoldsInRun(ctx context.Context, h any, pid int, start uint64) bool {
+	if h == nil {
+		return false
+	}
+	if r, ok := h.(coreAgent.RunMemberContextReporter); ok {
+		return r.HoldsInRunContext(ctx, pid, start)
+	}
+	if r, ok := h.(coreAgent.RunMemberReporter); ok {
+		return r.HoldsInRun(pid, start)
+	}
+	return false
 }
 
 // inRun reports whether process pid is one of the run's processes: it
-// descends from root, keploy's client (clientRoot), by pid, or the hooks
-// hold it, created at start, in the run (hooksHoldInRun).
-func (a *Agent) inRun(pid int, start uint64, root int) bool {
-	return procDescends(pid, root) || a.hooksHoldInRun(pid, start)
+// descends from root, keploy's client (clientRoot), by pid when root > 0, or
+// the hooks hold it, created at start, in the run (hooksHoldInRun).
+func (a *Agent) inRun(ctx context.Context, pid int, start uint64, root int) bool {
+	if root > 0 && procDescends(pid, root) {
+		return true
+	}
+	return a.hooksHoldInRun(ctx, pid, start)
 }
 
 // CallerSocketWhy is "" when process pid, which the kernel's tables name as
@@ -575,7 +618,7 @@ func (a *Agent) ClaimInstance(ctx context.Context, req models.InstanceReq, calle
 		return models.InstanceResp{}, errClosed()
 	}
 	root, why := a.clientRoot()
-	if root <= 0 {
+	if root <= 0 && (!a.isDocker() || !a.hasRunMemberReporter()) {
 		msg := "this keploy run cannot take a test process's claim: keploy did not start its command natively (docker compose)"
 		if why != "" {
 			msg = "this keploy run cannot take a test process's claim: keploy's agent cannot tell its CLI's process (" + why + ")"
@@ -594,7 +637,10 @@ func (a *Agent) ClaimInstance(ctx context.Context, req models.InstanceReq, calle
 		return models.InstanceResp{}, scopeErr(http.StatusInternalServerError, models.ScopeErrNoCaller,
 			"keploy's agent could not tell which process called it", "run the test command natively, on the machine the agent runs on")
 	}
-	if !a.inRun(caller, start, root) {
+	if !a.inRun(ctx, caller, start, root) {
+		if ctx.Err() != nil {
+			return models.InstanceResp{}, abandoned(ctx.Err())
+		}
 		return models.InstanceResp{}, scopeErr(http.StatusUnprocessableEntity, models.ScopeErrNotInRun,
 			fmt.Sprintf("process %d is not part of this keploy run, so keploy cannot capture or mock its calls", caller),
 			`run the test command through keploy, to record: keploy mock record -c "<command>"; to replay: keploy mock replay -c "<command>"`)
@@ -610,7 +656,10 @@ func (a *Agent) ClaimInstance(ctx context.Context, req models.InstanceReq, calle
 		// the run, is why it was not found. One that exits once it was found
 		// is claimed as an exited process (directChild), which every begin
 		// refuses.
-		member := ok && a.inRun(req.Child, childStart, root)
+		member := ok && a.inRun(ctx, req.Child, childStart, root)
+		if ok && !member && ctx.Err() != nil {
+			return models.InstanceResp{}, abandoned(ctx.Err())
+		}
 		if ok && !member {
 			ok = procAlive(req.Child, childStart)
 		}
