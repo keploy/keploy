@@ -276,7 +276,7 @@ func NewTracker() *Tracker {
 // start-up takes a test number no request of the previous set holds, so a
 // request of that set answered after the set changed is nobody's, and names
 // none of the new set's variables, its run's neither (Name, RunName).
-func (t *Tracker) NewSet() { t.NewSetAt(time.Now()) }
+func (t *Tracker) NewSet() { t.NewSetAt(CheckedNow()) }
 
 // NewSetAt is NewSet of a set that began at the real instant at: a server
 // test's call the store served nothing before in the set starts its span on

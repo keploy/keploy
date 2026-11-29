@@ -44,7 +44,7 @@ type ServeClock struct {
 }
 
 // serveNow is the clock a ServeClock notes a serve by.
-var serveNow = time.Now
+var serveNow = CheckedNow
 
 // SetClock makes c read the application's clock at a real instant through
 // f, as the agent's hooks tell it (false where they cannot); nil for none,
