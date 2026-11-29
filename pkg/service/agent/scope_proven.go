@@ -3395,5 +3395,10 @@ func mockText(name string, m *models.Mock) string {
 	if (m.Kind == models.HTTP || m.Kind == models.HTTPFault) && m.Spec.HTTPReq != nil {
 		return fmt.Sprintf("%s %s (%s)", m.Spec.HTTPReq.Method, models.MockURLShape(m), name)
 	}
+	if (m.Kind == models.GRPC_EXPORT || m.Kind == models.GRPCFault) && m.Spec.GRPCReq != nil {
+		if path := m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]; path != "" {
+			return fmt.Sprintf("gRPC %s (%s)", path, name)
+		}
+	}
 	return fmt.Sprintf("%s mock %s", m.Kind, name)
 }

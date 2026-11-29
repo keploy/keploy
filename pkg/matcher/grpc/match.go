@@ -771,6 +771,13 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	return matched, result
 }
 
+// PrintPassLine prints the line a passing gRPC test case gets, to out (none
+// when out is nil, as WithConsole's): for a caller that decides the pass
+// itself (the replay's additive auto-pass).
+func PrintPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
+	printPassLine(tc, logger, matchOptions{console: out}.out())
+}
+
 func printPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
 	newLogger := pp.New()
 	newLogger.SetOutput(out)

@@ -67,7 +67,7 @@ func ordersResp(body string) *models.GrpcResp {
 
 // compareWithProtos runs the comparison both replay sites run.
 func compareWithProtos(r *Replayer, tc *models.TestCase, actual *models.GrpcResp) (bool, *models.Result) {
-	return r.compareGRPCWithSchemas(tc, actual, "set-1", false, false)
+	return r.compareGRPCWithSchemas(tc, actual, "set-1", false, false, false)
 }
 
 func TestFieldNumberPathTranslatesNames(t *testing.T) {
@@ -727,7 +727,7 @@ func TestAnInvalidNoisePatternIsSaidOncePerRun(t *testing.T) {
 		r := &Replayer{config: &config.Config{}, logger: zap.New(core)}
 		r.config.Test.GlobalNoise.Global = map[string]map[string][]string{"body": {"body.1": {"[unclosed"}}}
 		for i := 0; i < 3; i++ {
-			r.compareGRPCWithSchemas(ordersCase("1: {\"a\"}", nil), ordersResp("1: {\"b\"}"), "set-1", false, false)
+			r.compareGRPCWithSchemas(ordersCase("1: {\"a\"}", nil), ordersResp("1: {\"b\"}"), "set-1", false, false, false)
 		}
 		if n := logs.FilterMessageSnippet("does not compile").Len(); n != 1 {
 			t.Fatalf("run %d said it %d times, want once", run, n)

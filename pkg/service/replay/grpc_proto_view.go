@@ -451,7 +451,13 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 // which repeated fields are maps (compared in any order), (c) let a body
 // difference be graded as a JSON one, and (d) show a failure's bodies with
 // field names in Result.GrpcDecode.
-func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.GrpcResp, testSetID string, emitFailureLogs, failedElsewhere bool) (bool, *models.Result) {
+//
+// noPassLine prints no pass line (the test case does not pass, whatever the
+// comparison says); failedOnItsOwn also keeps the additive auto-pass from
+// passing it, as compareHTTPResp's caller does for HTTP: a template's place
+// failed, or the test failed before its answer was compared.
+func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.GrpcResp, testSetID string, emitFailureLogs, noPassLine, failedOnItsOwn bool) (bool, *models.Result) {
+	failedElsewhere := noPassLine
 	view := r.grpcProtoViewFor(tc, testSetID)
 	compared := r.withNameNoiseAsFieldNumbers(tc, view, testSetID)
 	extra := []grpcMatcher.MatchOption{grpcMatcher.WithWarnOnce(r.grpcSchemas.firstWarning)}
@@ -472,7 +478,26 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 			return string(exp.JSON), string(act.JSON), true
 		}))
 	}
-	pass, res := r.compareGRPCResp(compared, actual, testSetID, emitFailureLogs, failedElsewhere, extra...)
+	// Compared quietly first: an answer that only gained fields passes, as
+	// an HTTP one does (unless the test case failed on its own, a template
+	// variable's place), and is said once as a pass, never as a failure
+	// first. The console then gets one line: the pass, or the failure. The
+	// quiet compare prints no pass line of its own (the matcher prints one
+	// whenever it passes, logs or not): the switch below says it.
+	pass, res := r.compareGRPCResp(compared, actual, testSetID, false, true, extra...)
+	switch {
+	case pass:
+		if emitFailureLogs && !failedElsewhere {
+			grpcMatcher.PrintPassLine(compared, r.logger, r.console)
+		}
+	case !failedOnItsOwn && r.autoPassGRPCResponseSchemaAddition(compared, actual, testSetID, res, extra...):
+		pass = true
+		if emitFailureLogs && !noPassLine {
+			grpcMatcher.PrintPassLine(compared, r.logger, r.console)
+		}
+	case emitFailureLogs:
+		pass, res = r.compareGRPCResp(compared, actual, testSetID, true, failedElsewhere, extra...)
+	}
 	// Assertions replace the comparison: their GrpcData row is their verdict,
 	// not a comparison of the messages.
 	r.showGrpcBodiesDecoded(res, view, tc.GrpcResp.AllMessages(), actual.AllMessages(), !grpcMatcher.AssertionsReplaceComparison(compared))
@@ -799,4 +824,64 @@ func sameJSON(a, b []byte) bool {
 	xa, _ := json.Marshal(x)
 	ya, _ := json.Marshal(y)
 	return bytes.Equal(xa, ya)
+}
+
+// fieldsNewSinceRecording reports whether every field a gRPC answer added
+// (grpcMatcher.AddedFieldsOnly) is one the build added since tc was
+// recorded: the proto uploaded for the release tc's set was recorded on (the
+// schema source's, never the run's own protos or main's, which are of
+// another build) does not define it at its place. proto3 writes no field at
+// its zero value, so a field that proto defines was there, at zero, and the
+// answer changed its value: not new. With no such proto (a plain keploy
+// test, a release none was uploaded for) no field is known to be new.
+func (r *Replayer) fieldsNewSinceRecording(tc *models.TestCase, testSetID string, added []grpcMatcher.AddedField) bool {
+	if r.grpcSchemas.source == nil || len(added) == 0 {
+		return false
+	}
+	rec := r.recordedSchemaFor(context.Background(), testSetID)
+	if rec.schema == nil || !strings.HasPrefix(rec.label, "release:") {
+		return false
+	}
+	_, md, err := rec.schema.MessageTypes(tc.GrpcReq.Headers.PseudoHeaders[":path"])
+	if err != nil || md == nil {
+		return false
+	}
+	for _, f := range added {
+		if definesFieldPath(md, f.Path) {
+			return false
+		}
+	}
+	return true
+}
+
+// definesFieldPath reports whether md defines the field at path, its field
+// numbers with each one's occurrence ("3#0.2#1"): every number on the way, a
+// message each but the last. A path through a field md does not define is
+// one it does not; one through a defined field that is no message (bytes a
+// protoscope reading took for a message) is that field's value: defined.
+func definesFieldPath(md protoreflect.MessageDescriptor, path string) bool {
+	segs := strings.Split(path, ".")
+	for i, seg := range segs {
+		num, _, _ := strings.Cut(seg, "#")
+		n, err := strconv.Atoi(num)
+		if err != nil || md == nil {
+			return false
+		}
+		fd := md.Fields().ByNumber(protoreflect.FieldNumber(n))
+		if fd == nil {
+			return false
+		}
+		if i < len(segs)-1 {
+			if fd.Message() == nil {
+				// A defined field that holds no message (bytes, a string, a
+				// packed list) that protoscope happened to read as one: what
+				// is "under" it is its value, so the field is there, defined.
+				return true
+			}
+			// A map field's message is its entry (key 1, value 2), as
+			// protoscope writes each entry.
+			md = fd.Message()
+		}
+	}
+	return true
 }

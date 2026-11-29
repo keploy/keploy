@@ -1681,8 +1681,11 @@ type TeachingWindow struct {
 // GrpcDecodeInfo describes the decoded view of a gRPC test's bodies.
 type GrpcDecodeInfo struct {
 	// Expected and Actual name the schema each side was decoded with:
-	// "release:<image ref>" (uploaded for that release), "local" (the run's
-	// --proto-dir), or "" when that side is shown as recorded.
+	// "release:<image ref>" (uploaded for that release), "main" (the app's
+	// own proto, main's, read in place of a release with none: the new side
+	// only; the recorded side is read with its release's own or none),
+	// "local" (the run's --proto-dir), or "" when that side is shown as
+	// recorded.
 	Expected string `json:"expected,omitempty" bson:"expected,omitempty" yaml:"expected,omitempty"`
 	Actual   string `json:"actual,omitempty" bson:"actual,omitempty" yaml:"actual,omitempty"`
 	// ExpectedJSON and ActualJSON are one message of each side with field

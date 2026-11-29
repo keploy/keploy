@@ -849,6 +849,12 @@ func matchingNoise(protocol string, diffs []models.MockFieldDiff, n noiseFacts) 
 	var add, remedy []string
 	switch {
 	case len(body.add) == 0:
+	case protocol == ProtocolGRPC:
+		// The gRPC matcher keys a body field by its field-number path, by
+		// presence (a listed field is ignored whatever its value), and reads
+		// it only when strict (test.mockNoiseStrict), never when mocks are
+		// served exactly: its fuzzy match reads no noise.
+		add = append(add, fmt.Sprintf("the request-body fields under test.globalNoise.global.requestbody by field-number path (e.g. requestbody: {%s}), which keploy's gRPC mock matcher reads with --mock-noise-strict (test.mockNoiseStrict), not when it serves mocks exactly", noiseEntries(body.add)))
 	case bodyKey == "body":
 		// Pulsar's matcher reads its message payload's noise from the
 		// bucket keploy test excuses HTTP response-body fields by: say so,
@@ -930,12 +936,14 @@ func containerMisses(diffs []models.MockFieldDiff, n noiseFacts) []string {
 
 // requestBodyNoiseKey is the keploy.yml test.globalNoise bucket a
 // protocol's mock matcher reads for a request-body field, "" for a protocol
-// whose matcher reads none: requestbody for the HTTP, MySQL, MongoDB and
-// HBase matchers, and body for Pulsar's message payload. No other
+// whose matcher reads none: requestbody for the HTTP, MySQL, MongoDB, HBase
+// and gRPC matchers (gRPC's by field-number path, "1.3", read only with
+// test.mockNoiseStrict and not when mocks are served exactly), and body for
+// Pulsar's message payload. No other
 // protocol's matcher reads keploy.yml's noise for a body field.
 func requestBodyNoiseKey(protocol string) string {
 	switch protocol {
-	case ProtocolHTTP, ProtocolMySQL, ProtocolMongo, ProtocolHBase:
+	case ProtocolHTTP, ProtocolMySQL, ProtocolMongo, ProtocolHBase, ProtocolGRPC:
 		return "requestbody"
 	case ProtocolPulsar:
 		return "body"
@@ -972,7 +980,9 @@ func unreadFields(protocol string, diffs []models.MockFieldDiff) []string {
 func noiseEntries(keys []string) string {
 	out := make([]string, len(keys))
 	for i, k := range keys {
-		if !plainNoiseKey.MatchString(k) {
+		// A key of digits and dots (a gRPC field-number path, "1.10") reads
+		// as a number in YAML ("1.1"): quoted, it reads as written.
+		if !plainNoiseKey.MatchString(k) || numericNoiseKey.MatchString(k) {
 			k = strconv.Quote(k)
 		}
 		out[i] = k + ": []"
@@ -982,6 +992,9 @@ func noiseEntries(keys []string) string {
 
 // plainNoiseKey matches a key noiseEntries writes plain.
 var plainNoiseKey = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
+
+// numericNoiseKey matches a key YAML would read as a number.
+var numericNoiseKey = regexp.MustCompile(`^[0-9][0-9.]*$`)
 
 // authorizationHeader reports whether a header's report name (its path less
 // "header.") is the Authorization header, or a part of a SigV4 one
