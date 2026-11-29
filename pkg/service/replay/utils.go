@@ -38,7 +38,10 @@ import (
 // healthPollInterval is how often the --health-url probe is retried while waiting for 2xx.
 const healthPollInterval = 500 * time.Millisecond
 
-// healthProbeTimeout bounds a single GET attempt to --health-url.
+// healthProbeTimeout bounds TCP dial and TLS handshake on a single GET attempt
+// to --health-url. Once connected, the request inherits the caller's poll
+// context instead of aborting after 1s, so a slow-booting server never ends up
+// with abandoned concurrent health requests still running when test-1 starts.
 const healthProbeTimeout = 1 * time.Second
 
 // healthPoller is swapped out in tests; production wires to net/http via httpHealthPoll.
@@ -49,19 +52,52 @@ var healthPoller = httpHealthPoll
 // it would be one more of keploy's connections the app holds as it stops, and
 // an app that waits for its open connections then (Python's ThreadingTCPServer
 // joins each one's thread) could not stop.
-var healthClient = &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+var healthClient = newHealthClient()
 
-// httpHealthPoll issues a single GET to url with a short per-request timeout and reports
-// whether it returned a 2xx status. Non-2xx, transport errors, and timeouts all report false;
-// the caller decides whether to retry.
+func newHealthClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2: true,
+		}
+	}
+	tr.DialContext = (&net.Dialer{
+		Timeout:   healthProbeTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = healthProbeTimeout
+	return &http.Client{Transport: tr}
+}
+
+// httpHealthPoll issues a single GET to url and reports whether it returned a
+// 2xx status. Non-2xx, transport errors, and dial/TLS/context timeouts all
+// report false; the caller decides whether to retry.
 //
-// The response body is fully drained (io.Copy to io.Discard) before Close so the underlying
+// TCP dial and TLS handshake are bounded by healthProbeTimeout so an
+// unreachable port or stalled handshake fails fast. Once connected, the
+// request waits on ctx (the overall poll ceiling / cancellation) rather than
+// canceling after 1s: servers such as Dropwizard/Jetty or Spring/Tomcat open
+// their listen socket before servlet initialization completes, and canceling
+// connected probes every second queues multiple abandoned GETs in the server
+// that then race with the first replayed tests (polluting per-test dedup
+// coverage and consuming per-test mocks).
+//
+// The response body is drained (io.Copy to io.Discard) before Close so the underlying
 // TCP connection can be returned to healthClient's keep-alive pool and reused by the
 // next poll iteration. Without the drain, net/http treats the connection as dirty and opens
 // a new socket every 500ms, which is pure overhead against an endpoint we are going to hit
-// many times in a row.
+// many times in a row. The drain begins once the app has answered (its status line and
+// headers are in), so it is bounded by healthProbeTimeout: a body that never ends or
+// trickles (a streamed answer, an HTTP/1.1 answer with no length on a connection the
+// server keeps open) cannot hold the poll to its ceiling, and a body cut there only costs
+// the connection, never a request still waiting for its answer.
 func httpHealthPoll(ctx context.Context, url string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	if ctx.Err() != nil {
+		return false
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
@@ -71,11 +107,10 @@ func httpHealthPoll(ctx context.Context, url string) bool {
 	if err != nil {
 		return false
 	}
-	defer func() {
-		// Drain first, then close — enables HTTP keep-alive reuse across poll iterations.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	drainBound := time.AfterFunc(healthProbeTimeout, cancel)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	drainBound.Stop()
+	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
@@ -1035,8 +1070,10 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 // waited for however long it takes, and one that exits before it accepts
 // fires no test.
 //
-// With Test.HealthURL set we poll it every healthPollInterval (with a
-// per-request cap of healthProbeTimeout); the first 2xx unblocks at once. If
+// With Test.HealthURL set we poll it every healthPollInterval (dial and TLS
+// handshakes are bounded by healthProbeTimeout, while a connected request
+// waits for the poll ceiling so no abandoned health probe runs alongside
+// test-1); the first 2xx unblocks at once. If
 // HealthPollTimeout passes with no 2xx, keploy says so and waits instead for
 // the application to accept a connection on its port (gateOnAppAddresses),
 // or, with probing the address disabled, for the health URL's 2xx, saying
