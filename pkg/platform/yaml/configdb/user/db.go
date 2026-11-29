@@ -4,10 +4,14 @@ package user
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 
 	"github.com/denisbrodbeck/machineid"
 	"go.keploy.io/server/v3/config"
@@ -18,7 +22,8 @@ import (
 )
 
 type KeployConfig struct {
-	UpdatePrompt string `yaml:"updatePrompt" json:"updatePrompt"`
+	UpdatePrompt   string `yaml:"updatePrompt" json:"updatePrompt"`
+	InstallationID string `yaml:"installationID,omitempty" json:"installationID,omitempty"`
 }
 
 type Db struct {
@@ -55,8 +60,12 @@ func (db *Db) ReadKeployConfig() (*KeployConfig, error) {
 }
 
 func (db *Db) WriteKeployConfig(data *KeployConfig) error {
-	// Open the keploy.yaml file
-	path := HomeDir() + "/keploy.yaml"
+	// Ensure the config directory exists before opening keploy.yaml.
+	dir := HomeDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "keploy.yaml")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return err
@@ -93,34 +102,136 @@ func New(logger *zap.Logger, cfg *config.Config) *Db {
 // MachineGuid). A variable so tests can give one.
 var machineID = machineid.ID
 
+// hostName reads the OS hostname for read-only home fallback derivation. A
+// variable so tests can give one.
+var hostName = os.Hostname
+
 // installationAppID keys the installation id to keploy (installationID).
 const installationAppID = "keploy"
 
+// processFallbackIDMu guards processFallbackID when neither machineid nor a
+// writable ~/.keploy/keploy.yaml is available (for example, a read-only
+// container filesystem).
+var (
+	processFallbackIDMu sync.Mutex
+	processFallbackID   string
+)
+
 // GetInstallationID returns this machine's installation id: a keyed hash of
 // the OS machine id, never the id itself, which systemd says must not leave
-// the machine (machine-id(5)); "" when the machine has none. In a container
-// keploy started (KEPLOY_INDOCKER), it is the INSTALLATION_ID the host keploy
-// passed, already hashed there.
-func (db *Db) GetInstallationID(_ context.Context) (string, error) {
-	var id string
-	inDocker := os.Getenv("KEPLOY_INDOCKER")
-	if inDocker == "true" {
-		id = os.Getenv("INSTALLATION_ID")
-	} else {
-		raw, err := machineID()
-		if err != nil {
-			db.logger.Debug("failed to get machine id", zap.Error(err))
-			return "", nil
+// the machine (machine-id(5)). In a container keploy started (KEPLOY_INDOCKER),
+// it uses the INSTALLATION_ID the host keploy passed when present. When neither
+// a host-passed ID nor an OS machine id is available (containers, CI runners
+// without /etc/machine-id, or restricted environments), it loads or persists a
+// randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml. If the home
+// directory is read-only and keploy.yaml cannot be written, it derives a stable
+// per-pod/container keyed hash from the hostname (or returns "" if no distinct
+// hostname is available) rather than minting a fresh random ID on every process.
+func (db *Db) GetInstallationID(ctx context.Context) (string, error) {
+	if id := db.LookupInstallationID(ctx); id != "" {
+		return id, nil
+	}
+	return db.fallbackInstallationID(), nil
+}
+
+// LookupInstallationID is the id GetInstallationID returns wherever that
+// needs no new id: the host keploy's (KEPLOY_INDOCKER), the machine's, or a
+// fallback id this home or this process already holds. It never creates or
+// writes one: it returns "" where GetInstallationID would mint a fallback id.
+// For a caller that labels an event of a command that may not have run (its
+// --help, a flag cobra refused), where GetInstallationID would persist a
+// fallback id in an image built with that command.
+func (db *Db) LookupInstallationID(_ context.Context) string {
+	if os.Getenv("KEPLOY_INDOCKER") == "true" {
+		if id := strings.TrimSpace(os.Getenv("INSTALLATION_ID")); id != "" {
+			return id
 		}
-		if raw != "" {
-			id = installationID(raw)
+		return db.heldFallbackInstallationID()
+	}
+	raw, err := machineID()
+	if err == nil && strings.TrimSpace(raw) != "" {
+		return installationID(raw)
+	}
+	if err != nil && db.logger != nil {
+		db.logger.Debug("failed to get machine id; using persisted fallback installation id", zap.Error(err))
+	}
+	return db.heldFallbackInstallationID()
+}
+
+// heldFallbackInstallationID is the fallback id ~/.keploy/keploy.yaml holds,
+// else the one this process holds where it could not persist its own; "" when
+// there is neither.
+func (db *Db) heldFallbackInstallationID() string {
+	if cfg, err := db.ReadKeployConfig(); err == nil && cfg != nil {
+		if id := strings.TrimSpace(cfg.InstallationID); id != "" {
+			return id
 		}
 	}
-	if id == "" {
-		db.logger.Debug("got empty machine id")
-		return "", nil
+	processFallbackIDMu.Lock()
+	defer processFallbackIDMu.Unlock()
+	return processFallbackID
+}
+
+// fallbackInstallationID returns a persisted random 64-hex installation ID from
+// ~/.keploy/keploy.yaml, creating and saving one on first call. If writing
+// keploy.yaml fails (for example in a readOnlyRootFilesystem pod or --read-only
+// container), it derives a stable 64-hex ID from the hostname instead of
+// minting a new random ID per process, returning "" when no distinct hostname
+// is available.
+func (db *Db) fallbackInstallationID() string {
+	if id := db.heldFallbackInstallationID(); id != "" {
+		return id
 	}
-	return id, nil
+	id := randomInstallationID()
+	cfg, err := db.ReadKeployConfig()
+	if err != nil || cfg == nil {
+		cfg = &KeployConfig{}
+	}
+	cfg.InstallationID = id
+	if err := db.WriteKeployConfig(cfg); err == nil {
+		return id
+	} else if db.logger != nil {
+		db.logger.Debug("failed to persist fallback installation id; falling back to hostname-derived id", zap.Error(err))
+	}
+	derived := readOnlyFallbackInstallationID()
+	if derived == "" {
+		return ""
+	}
+	processFallbackIDMu.Lock()
+	defer processFallbackIDMu.Unlock()
+	if processFallbackID == "" {
+		processFallbackID = derived
+	}
+	return processFallbackID
+}
+
+// readOnlyFallbackInstallationID derives a deterministic 64-hex installation ID
+// from the pod/container hostname when keploy.yaml cannot be written so
+// repeated CLI invocations in the same read-only pod share one installation ID
+// instead of counting each invocation as a new install. Generic hostnames
+// ("", "localhost", "localhost.localdomain", "buildkitsandbox") return "".
+func readOnlyFallbackInstallationID() string {
+	host, err := hostName()
+	if err != nil {
+		return ""
+	}
+	host = strings.TrimSpace(host)
+	if host == "" ||
+		strings.EqualFold(host, "localhost") ||
+		strings.EqualFold(host, "localhost.localdomain") ||
+		strings.EqualFold(host, "buildkitsandbox") {
+		return ""
+	}
+	return installationID("hostname:" + host)
+}
+
+// randomInstallationID returns a fresh 64-char hex string from crypto/rand.
+func randomInstallationID() string {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return installationID("keploy-fallback")
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 // installationID is the id keploy sends for the machine whose OS id is raw:
