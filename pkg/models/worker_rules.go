@@ -110,6 +110,9 @@ var workerRuleKeys = map[Kind][]string{
 	PostgresV3: {"query"},
 	REDIS:      {"command", "key", "response"},
 	Mongo:      {"db", "command", "collection", "response"},
+	// A gRPC call is named by its method (":path", "/pkg.Service/Method"),
+	// as an HTTP call by its path, and its answer by its messages.
+	GRPC_EXPORT: {"path", "pathregex", "response"},
 }
 
 // workerRuleRegexKeys are the keys whose values are regexes.
@@ -428,6 +431,17 @@ func WorkerMockCallKeyForRule(m *Mock, rule WorkerMockRule) (key string, hasTime
 		if k, ht, ok := mongoCallKey(m, kind, dest, declaredTimeFieldsSet(rule.TimeFields)); ok {
 			return k, ht
 		}
+	case GRPC_EXPORT:
+		// A call is its method on its destination and what it sent: two
+		// calls of a method that sent other messages are two calls.
+		if method := grpcMethodOf(m); method != "" {
+			h := sha256.New()
+			for _, msg := range m.Spec.GRPCReq.AllMessages() {
+				h.Write([]byte(msg.DecodedData))
+				h.Write([]byte{0})
+			}
+			return strings.Join([]string{kind, dest, method, hex.EncodeToString(h.Sum(nil))}, "\x00"), false
+		}
 	}
 	return own, false
 }
@@ -493,6 +507,8 @@ func (r WorkerMockRule) Matches(m *Mock) bool {
 		request = r.matchesRedis(m)
 	case Mongo:
 		request = r.matchesMongo(m)
+	case GRPC_EXPORT:
+		request = r.matchesGRPC(m)
 	}
 	if !request {
 		return false
@@ -507,9 +523,19 @@ func (r WorkerMockRule) Matches(m *Mock) bool {
 
 // workerMockResponseText is what m's call answered, as a rule's "response"
 // reads it: the HTTP body, the MySQL result packets as JSON (one per line),
-// the Redis reply. "" for a kind whose answer it does not read.
+// the Redis reply, a gRPC answer's messages as keploy keeps them (protoscope,
+// one after another). "" for a kind whose answer it does not read.
 func workerMockResponseText(m *Mock) string {
 	switch m.Kind {
+	case GRPC_EXPORT:
+		if m.Spec.GRPCResp != nil {
+			var b strings.Builder
+			for _, msg := range m.Spec.GRPCResp.AllMessages() {
+				b.WriteString(msg.DecodedData)
+				b.WriteByte('\n')
+			}
+			return b.String()
+		}
 	case HTTP:
 		if m.Spec.HTTPResp != nil {
 			return m.Spec.HTTPResp.Body
@@ -601,6 +627,34 @@ func (r WorkerMockRule) applicable() bool {
 		if !known {
 			return false
 		}
+	}
+	return true
+}
+
+// grpcMethodOf is m's gRPC method (its request's :path), "" when it records
+// none.
+func grpcMethodOf(m *Mock) string {
+	if m.Spec.GRPCReq == nil {
+		return ""
+	}
+	return m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]
+}
+
+// matchesGRPC matches a gRPC call by its method: path a glob over it
+// ("/orders.Orders/*"), pathregex a regex.
+func (r WorkerMockRule) matchesGRPC(m *Mock) bool {
+	mt := r.match()
+	method := grpcMethodOf(m)
+	if method == "" {
+		return false
+	}
+	if v, set := mt["path"]; set {
+		if ok, _ := path.Match(v, method); !ok {
+			return false
+		}
+	}
+	if v, set := mt["pathregex"]; set && !workerRegexMatches(v, method) {
+		return false
 	}
 	return true
 }
@@ -1834,6 +1888,12 @@ func SuggestWorkerMockRule(m *Mock) (WorkerMockRule, error) {
 		rule.Match, err = statementRule(m.Name, postgresV3Statements(m))
 	case REDIS:
 		rule.Match, err = redisRule(m.Name, redisCommands(m))
+	case GRPC_EXPORT:
+		method := grpcMethodOf(m)
+		if !strings.HasPrefix(method, "/") {
+			return WorkerMockRule{}, fmt.Errorf("mock %s records no gRPC method keploy can name", m.Name)
+		}
+		rule.Match = map[string]string{"path": globLiteral(method)}
 	case Mongo:
 		if len(m.Spec.MongoRequests) > 0 {
 			rule.Match, err = mongoRule(m.Name, mongoOps(m))
