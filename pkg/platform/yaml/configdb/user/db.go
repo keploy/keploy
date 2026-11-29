@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -61,14 +60,10 @@ func (db *Db) ReadKeployConfig() (*KeployConfig, error) {
 }
 
 func (db *Db) WriteKeployConfig(data *KeployConfig) error {
-	// Ensure ~/.keploy exists with owner-only (0700) permissions and is not a
-	// symlink before opening keploy.yaml.
-	dir := HomeDir()
-	if err := EnsureHomeDir(dir); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, "keploy.yaml")
-	file, err := openConfigFile(path)
+	// Open keploy.yaml in ~/.keploy made as EnsureHomeDir makes it (owner-only
+	// 0700, not a symlink, handed back to the invoking user under sudo),
+	// relative to that directory's handle on Unix.
+	file, err := openKeployConfig(HomeDir(), "keploy.yaml")
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ package user
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,4 +104,90 @@ func TestEnsureHomeDir_UnixEdgeCases(t *testing.T) {
 			t.Fatalf("EnsureHomeDir created child dir inside symlink target (stat err=%v)", statErr)
 		}
 	})
+}
+
+// withSudo makes keploy look like it runs as root (euid) under sudo for one
+// test, with SUDO_UID and SUDO_GID set to uid and gid (possibly ""), and
+// records every hand-back fchown instead of doing it.
+func withSudo(t *testing.T, euid int, uid, gid string) *[]string {
+	t.Helper()
+	oldEuid, oldChown := geteuid, fchownFile
+	t.Cleanup(func() { geteuid, fchownFile = oldEuid, oldChown })
+	geteuid = func() int { return euid }
+	var got []string
+	fchownFile = func(f *os.File, u, g int) error {
+		got = append(got, fmt.Sprintf("%s %d:%d", f.Name(), u, g))
+		return nil
+	}
+	t.Setenv("SUDO_UID", uid)
+	t.Setenv("SUDO_GID", gid)
+	return &got
+}
+
+func TestEnsureHomeDir_SudoHandsBackWhatItMakes(t *testing.T) {
+	t.Run("fresh-dir-and-file-handed-back-once", func(t *testing.T) {
+		withTempHome(t)
+		got := withSudo(t, 0, "4242", "4343")
+		dir := HomeDir()
+		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"}); err != nil {
+			t.Fatalf("WriteKeployConfig: %v", err)
+		}
+		want := []string{dir + " 4242:4343", filepath.Join(dir, "keploy.yaml") + " 4242:4343"}
+		if strings.Join(*got, "|") != strings.Join(want, "|") {
+			t.Fatalf("hand-backs = %q, want %q", *got, want)
+		}
+		*got = nil
+		if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "def"}); err != nil {
+			t.Fatalf("second WriteKeployConfig: %v", err)
+		}
+		if len(*got) != 0 {
+			t.Fatalf("second write handed back %q, want nothing (it made nothing)", *got)
+		}
+	})
+
+	t.Run("nested-fresh-dirs-handed-back-existing-parent-not", func(t *testing.T) {
+		withTempHome(t)
+		dir := HomeDir()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		got := withSudo(t, 0, "4242", "4343")
+		nested := filepath.Join(dir, "a", "b")
+		if err := EnsureHomeDir(nested); err != nil {
+			t.Fatalf("EnsureHomeDir: %v", err)
+		}
+		want := []string{filepath.Join(dir, "a") + " 4242:4343", nested + " 4242:4343"}
+		if strings.Join(*got, "|") != strings.Join(want, "|") {
+			t.Fatalf("hand-backs = %q, want %q", *got, want)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("lstat: %v", err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("existing ~/.keploy mode = %04o, want tightened to 0700", fi.Mode().Perm())
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		euid     int
+		uid, gid string
+	}{
+		{name: "never-to-root-SUDO_UID-0", euid: 0, uid: "0", gid: "0"},
+		{name: "not-root", euid: 1000, uid: "4242", gid: "4343"},
+		{name: "root-without-sudo", euid: 0, uid: "", gid: ""},
+		{name: "unparseable-SUDO_UID", euid: 0, uid: "x", gid: "4343"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withTempHome(t)
+			got := withSudo(t, tc.euid, tc.uid, tc.gid)
+			if err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"}); err != nil {
+				t.Fatalf("WriteKeployConfig: %v", err)
+			}
+			if len(*got) != 0 {
+				t.Fatalf("hand-backs = %q, want none", *got)
+			}
+		})
+	}
 }
