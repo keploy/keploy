@@ -116,7 +116,11 @@ const windowsCmdOperators = "&|<>^%\r\n"
 // value with a space there, as it always has: only a runner that hands docker
 // its arguments as a list, with no cmd.exe, ends that.)
 func aliasWord(what, s string) (string, error) {
-	if runtime.GOOS != "windows" {
+	return aliasWordForOS(runtime.GOOS, what, s)
+}
+
+func aliasWordForOS(goos, what, s string) (string, error) {
+	if goos != "windows" {
 		return shellQuote(s), nil
 	}
 	if strings.ContainsAny(s, windowsCmdOperators) {
@@ -125,7 +129,47 @@ func aliasWord(what, s string) (string, error) {
 	return s, nil
 }
 
+// dockerEnvKeyInvalid lists characters that cannot appear in an env key
+// interpolated into a docker `-e KEY=VALUE` alias flag.
+const dockerEnvKeyInvalid = " \t\r\n='\"&|<>^%$;`\\"
+
+// windowsDockerEnvUnsafe lists characters that cannot survive util_windows.go's
+// space-split + cmd.exe /C execution in `-e KEY=VALUE`, in addition to
+// windowsCmdOperators checked by aliasWordForOS.
+const windowsDockerEnvUnsafe = " \t\""
+
+func generateDockerEnvsForOS(goos string, config DockerConfigStruct) (string, error) {
+	if len(config.Envs) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(config.Envs))
+	for key := range config.Envs {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	envs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == "" || strings.ContainsAny(key, dockerEnvKeyInvalid) {
+			return "", fmt.Errorf("the keploy agent env name %q cannot be forwarded to the keploy agent container", key)
+		}
+		value := config.Envs[key]
+		w, err := aliasWordForOS(goos, "the keploy agent env "+key, value)
+		if err != nil {
+			return "", err
+		}
+		if goos == "windows" && strings.ContainsAny(value, windowsDockerEnvUnsafe) {
+			return "", fmt.Errorf("the keploy agent env %s=%q cannot be forwarded to the keploy agent container on windows: the docker alias is split on spaces and run by cmd.exe, so the value must contain no spaces, tabs, or double quotes", key, value)
+		}
+		envs = append(envs, fmt.Sprintf("-e %s=%s", key, w))
+	}
+	return strings.Join(envs, " "), nil
+}
+
 func GenerateDockerEnvs(config DockerConfigStruct) string {
+	out, err := generateDockerEnvsForOS(runtime.GOOS, config)
+	if err == nil {
+		return out
+	}
 	keys := make([]string, 0, len(config.Envs))
 	for key := range config.Envs {
 		keys = append(keys, key)
@@ -137,7 +181,7 @@ func GenerateDockerEnvs(config DockerConfigStruct) string {
 		if runtime.GOOS == "windows" {
 			envs = append(envs, fmt.Sprintf("-e %s=%s", key, value))
 		} else {
-			envs = append(envs, fmt.Sprintf("-e %s='%s'", key, value))
+			envs = append(envs, fmt.Sprintf("-e %s=%s", key, shellQuote(value)))
 		}
 	}
 	return strings.Join(envs, " ")
@@ -287,7 +331,11 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 	// split on single spaces on windows (util_windows.go), so an empty piece
 	// would become an empty argv entry.
 	var envParts []string
-	if base := GenerateDockerEnvs(DockerConfig); base != "" {
+	base, err := generateDockerEnvsForOS(osName, DockerConfig)
+	if err != nil {
+		return "", err
+	}
+	if base != "" {
 		envParts = append(envParts, base)
 	}
 	// The control-plane token, by name only. `-e KEPLOY_AGENT_TOKEN` with no
