@@ -87,10 +87,12 @@ func PortTakenError(err error) error {
 
 // PortTaken says that port is taken and, where it can, what holds it
 // (PortHolder): "port 16789 is taken by pid 4242 (keploy)". Where it cannot,
-// it says why (unnamedHolder, the platform's).
+// it says why (unnamedHolder, or on Linux the /proc/net fallback reason when
+// sock_diag was unavailable).
 func PortTaken(port uint32) string {
-	if h := PortHolder(port); h != "" {
+	h, why := portHolderReason(port)
+	if h != "" {
 		return fmt.Sprintf("port %d is taken by %s", port, h)
 	}
-	return fmt.Sprintf("port %d is taken (%s)", port, unnamedHolder)
+	return fmt.Sprintf("port %d is taken (%s)", port, why)
 }

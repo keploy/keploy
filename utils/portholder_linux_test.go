@@ -3,10 +3,12 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,5 +232,109 @@ func TestPortHolderInvalidPortsReturnEmpty(t *testing.T) {
 		if got := PortHolder(port); got != "" {
 			t.Fatalf("PortHolder(%d) = %q, want empty", port, got)
 		}
+	}
+}
+
+// A sock_diag dump that fails once started (here: a protocol inet_diag has no
+// handler for, as a kernel without udp_diag or tcp_diag has none for UDP or
+// TCP) ends with NLMSG_DONE carrying the dump's errno, not NLMSG_ERROR. It is
+// an error, never an empty answer: an empty answer says no socket is on the
+// port, where /proc/net would name one.
+func TestSockDiagDumpThatFailsIsAnError(t *testing.T) {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkSockDiag)
+	if err != nil {
+		t.Fatalf("no NETLINK_SOCK_DIAG socket, which PortHolder's other tests need too: %v", err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	// 253 is an IP protocol number kept for experiments (RFC 3692): no
+	// kernel has an inet_diag handler for it.
+	inodes, transportErr, err := sockDiagInodesOnPort(fd, 1, syscall.AF_INET, 253, udpDiagStates, 1, make([]byte, 64*1024))
+	if !errors.Is(err, syscall.ENOENT) || transportErr || inodes != nil {
+		t.Fatalf("a dump of a protocol with no handler: inodes %v, transportErr %v, err %v; want ENOENT, the socket reusable", inodes, transportErr, err)
+	}
+}
+
+// A table whose sock_diag dump fails (its protocol has no handler, as UDP's
+// has none on a kernel without udp_diag) is read from /proc/net instead: the
+// UDP sockets on the port are still named, alongside the TCP ones sock_diag
+// found.
+func TestPortHolderReadsProcNetForATableSockDiagCannotDump(t *testing.T) {
+	saved := inetSocketTables
+	inetSocketTables = slices.Clone(saved)
+	t.Cleanup(func() { inetSocketTables = saved })
+	for i := range inetSocketTables {
+		if inetSocketTables[i].proto == syscall.IPPROTO_UDP {
+			inetSocketTables[i].proto = 253 // no inet_diag handler
+		}
+	}
+	me := ownName(t, os.Getpid())
+	at := func(host string) string {
+		return net.JoinHostPort(host, strconv.Itoa(testnet.UnlistedPort(t)))
+	}
+	udp4, err := net.ListenPacket("udp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp4.Close() }()
+	udp6, err := net.ListenPacket("udp", at(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp6.Close() }()
+	tcp4, err := net.Listen("tcp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tcp4.Close() }()
+	for name, port := range map[string]int{
+		"udp": udp4.LocalAddr().(*net.UDPAddr).Port, "udp6": udp6.LocalAddr().(*net.UDPAddr).Port,
+		"tcp": tcp4.Addr().(*net.TCPAddr).Port,
+	} {
+		if got := PortHolder(uint32(port)); got != me {
+			t.Fatalf("a %s socket on port %d, its table's sock_diag dump failing: holder %q, want %q", name, port, got, me)
+		}
+	}
+	// When no holder is found after a table fell back to /proc/net, PortTaken
+	// says so instead of blaming another network namespace alone.
+	freePort := testnet.UnlistedPort(t)
+	if got, want := PortTaken(uint32(freePort)), fmt.Sprintf("port %d is taken (%s)", freePort, fallbackUnnamedHolder); got != want {
+		t.Fatalf("PortTaken(%d) after /proc/net fallback = %q, want %q", freePort, got, want)
+	}
+}
+
+// When opening the NETLINK_SOCK_DIAG socket itself fails (fd < 0, e.g. in a
+// restricted sandbox), PortHolder falls back to /proc/net for every table and
+// PortTaken reports the /proc/net fallback reason when no holder is named.
+func TestPortHolderReadsProcNetWhenSockDiagSocketCannotOpen(t *testing.T) {
+	saved := openSockDiag
+	openSockDiag = func() (int, error) { return -1, syscall.EPERM }
+	t.Cleanup(func() { openSockDiag = saved })
+
+	me := ownName(t, os.Getpid())
+	at := func(host string) string {
+		return net.JoinHostPort(host, strconv.Itoa(testnet.UnlistedPort(t)))
+	}
+	udp4, err := net.ListenPacket("udp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udp4.Close() }()
+	tcp4, err := net.Listen("tcp4", at("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tcp4.Close() }()
+
+	for name, port := range map[string]int{
+		"udp": udp4.LocalAddr().(*net.UDPAddr).Port,
+		"tcp": tcp4.Addr().(*net.TCPAddr).Port,
+	} {
+		if got := PortHolder(uint32(port)); got != me {
+			t.Fatalf("a %s socket on port %d with sock_diag socket EPERM: holder %q, want %q", name, port, got, me)
+		}
+	}
+	freePort := testnet.UnlistedPort(t)
+	if got, want := PortTaken(uint32(freePort)), fmt.Sprintf("port %d is taken (%s)", freePort, fallbackUnnamedHolder); got != want {
+		t.Fatalf("PortTaken(%d) with sock_diag EPERM = %q, want %q", freePort, got, want)
 	}
 }

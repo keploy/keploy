@@ -17,6 +17,16 @@ import (
 // socket's process is in another namespace, or its /proc cannot be read.
 const unnamedHolder = "by a process keploy cannot name: another network namespace's, or one it may not read"
 
+// fallbackUnnamedHolder is why PortTaken names no holder when at least one
+// socket table had to fall back from NETLINK_SOCK_DIAG to /proc/net.
+const fallbackUnnamedHolder = "by a process keploy cannot name: sock_diag was unavailable and the /proc/net fallback found none (or it is in another namespace / unreadable /proc)"
+
+// openSockDiag opens a NETLINK_SOCK_DIAG socket. Replaced in tests to cover
+// the fd < 0 fallback path.
+var openSockDiag = func() (int, error) {
+	return syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkSockDiag)
+}
+
 const (
 	netlinkSockDiag     = 4
 	sockDiagByFamily    = 20
@@ -56,14 +66,26 @@ var inetSocketTables = []socketTable{
 // many more), or "" when it can name none: the socket's process is in another
 // pid namespace, or /proc cannot be read.
 func PortHolder(port uint32) string {
+	holder, _ := portHolderReason(port)
+	return holder
+}
+
+func portHolderReason(port uint32) (holder, why string) {
 	if port == 0 || port > 0xffff {
-		return ""
+		return "", unnamedHolder
 	}
-	inodes := socketInodes(uint16(port))
+	inodes, usedFallback := socketInodes(uint16(port))
+	reason := unnamedHolder
+	if usedFallback {
+		reason = fallbackUnnamedHolder
+	}
 	if len(inodes) == 0 {
-		return ""
+		return "", reason
 	}
 	pids := pidsHoldingInodes(inodes)
+	if len(pids) == 0 {
+		return "", reason
+	}
 	var named []string
 	for i, pid := range pids {
 		if i == 3 {
@@ -73,11 +95,13 @@ func PortHolder(port uint32) string {
 		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
 		named = append(named, fmt.Sprintf("pid %d (%s)", pid, strings.TrimSpace(string(comm))))
 	}
-	return strings.Join(named, ", ")
+	return strings.Join(named, ", "), ""
 }
 
 // socketInodes returns the "socket:[<inode>]" targets for all TCP and UDP
-// sockets (IPv4 and IPv6) in this network namespace bound to port.
+// sockets (IPv4 and IPv6) in this network namespace bound to port, plus
+// whether any table had to fall back to /proc/net because sock_diag was
+// unavailable.
 //
 // It queries the kernel over NETLINK_SOCK_DIAG with an in-kernel source-port
 // bytecode filter instead of reading /proc/net/{tcp,tcp6,udp,udp6}: the
@@ -85,11 +109,12 @@ func PortHolder(port uint32) string {
 // concurrent socket closes in earlier hash buckets shift entries and skip live
 // sockets. When sock_diag is unavailable (for example in a restricted sandbox
 // or without tcp_diag/udp_diag), it falls back to /proc/net for that table.
-func socketInodes(port uint16) map[string]bool {
-	inodes := map[string]bool{}
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkSockDiag)
+func socketInodes(port uint16) (inodes map[string]bool, usedFallback bool) {
+	inodes = map[string]bool{}
+	fd, err := openSockDiag()
 	if err != nil {
 		fd = -1
+		usedFallback = true
 	} else {
 		defer func() {
 			if fd >= 0 {
@@ -117,11 +142,12 @@ func socketInodes(port uint16) map[string]bool {
 				fd = -1
 			}
 		}
+		usedFallback = true
 		for ino := range socketInodesOnPort(tbl.proc, uint32(port)) {
 			inodes["socket:["+ino+"]"] = true
 		}
 	}
-	return inodes
+	return inodes, usedFallback
 }
 
 // sockDiagInodesOnPort queries NETLINK_SOCK_DIAG (SOCK_DIAG_BY_FAMILY) for
@@ -193,10 +219,24 @@ func sockDiagInodesOnPort(fd int, seq uint32, family, proto uint8, states uint32
 			return nil, true, err
 		}
 		for _, m := range msgs {
+			if m.Header.Seq != seq {
+				continue
+			}
 			switch m.Header.Type {
 			case syscall.NLMSG_NOOP:
 				continue
 			case syscall.NLMSG_DONE:
+				// A dump that fails once started ends with NLMSG_DONE carrying
+				// the dump's negative errno, not NLMSG_ERROR: inet_diag looks up
+				// its protocol handler in the dump itself, so a kernel without
+				// tcp_diag or udp_diag (not built, or a module it cannot load)
+				// answers -ENOENT here. Taking that DONE as an empty answer would
+				// say no socket is on the port instead of reading /proc/net.
+				if len(m.Data) >= 4 {
+					if errno := int32(binary.NativeEndian.Uint32(m.Data[0:4])); errno < 0 {
+						return nil, false, syscall.Errno(-errno)
+					}
+				}
 				return out, false, nil
 			case syscall.NLMSG_ERROR:
 				if len(m.Data) < 4 {
