@@ -98,6 +98,17 @@ type AppClockShownReader interface {
 	AppClockShown(from, to time.Time) ([]learn.Span, bool)
 }
 
+// TestClockShownReader is an optional AgentHooks capability, beside
+// AppClockShownReader: TestClockShown is what the test process's patched clock
+// showed between the real instants from and to, as the hooks moved it; false
+// where the test binary does not run on keploy's patched clock or the clock
+// cannot be read between those instants. The agent hands it to the proxy
+// (coreAgent.TestClockShownSetter) so values a client test read from its
+// patched clock become clock places (T2 type and format check).
+type TestClockShownReader interface {
+	TestClockShown(from, to time.Time) ([]learn.Span, bool)
+}
+
 // BackgroundClockReader is an optional AgentHooks capability, for the
 // check that a call no recording answered is one more run of the set's
 // background work with the proven switch off (learn.CallSpanOf):

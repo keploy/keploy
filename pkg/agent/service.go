@@ -1295,6 +1295,15 @@ type AppClockShownSetter interface {
 	SetAppClockShown(f func(from, to time.Time) ([]learn.Span, bool))
 }
 
+// TestClockShownSetter is an optional proxy capability, beside
+// AppClockShownSetter: SetTestClockShown makes the learn tracker read,
+// through f, what the test process's patched clock showed between two real
+// instants (learn.Tracker.SetTestClockShown); nil where the test binary does
+// not run on keploy's patched clock.
+type TestClockShownSetter interface {
+	SetTestClockShown(f func(from, to time.Time) ([]learn.Span, bool))
+}
+
 // PoolNamesSetter is an optional ExactServer capability: SetPoolNames hands the
 // proxy the names the replay's scope table puts in a pool slice, of every key,
 // so that the parsers' learn steps can tell the pool's mocks from a test's
