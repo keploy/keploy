@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -105,7 +106,9 @@ func TestAnAgentOutlivesTheConsoleOfItsKilledClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := exec.Command(self, "-test.run="+pipeConsoleTestName)
-	client.Env = append(os.Environ(), pipeClientEnv+"="+dir)
+	// The agent this stand-in client starts inherits its environment, and an
+	// agent with no control-plane token does not start.
+	client.Env = append(os.Environ(), token.Env+"="+testAgentToken, pipeClientEnv+"="+dir)
 	if err := client.Start(); err != nil {
 		t.Fatal(err)
 	}

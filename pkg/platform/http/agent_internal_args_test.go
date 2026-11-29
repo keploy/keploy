@@ -35,7 +35,10 @@ func TestNativeAgentArgs_CarryKeploysOwnMark(t *testing.T) {
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
-			args := New(zap.NewNop(), nil, &config.Config{}).nativeAgentArgs(opts)
+			args, err := New(zap.NewNop(), nil, &config.Config{}).nativeAgentArgs(opts)
+			if err != nil {
+				t.Fatalf("nativeAgentArgs: %v", err)
+			}
 			if got := slices.Contains(args, "--"+telemetry.AgentFlag); got != tc.want {
 				t.Fatalf("native agent argv has --%s: %v, want %v: %q", telemetry.AgentFlag, got, tc.want, args)
 			}
