@@ -9,8 +9,9 @@ import (
 // keyFolder is the folder a claim's key names: the key is the test process's
 // folder relative to the project (models.InstanceReq.Key, "." for the
 // project's own). The project is the folder keploy.yml is read from
-// (KEPLOY_MOCK_PROJECT when set — e.g. a containerized agent whose project path
-// differs from its container working folder or host --config-path — else
+// (KEPLOY_MOCK_PROJECT, for an agent in a container (isContainerLaunchMode)
+// whose project path differs from its working folder and from the host's
+// --config-path; else
 // config.ConfigPath, which keploy hands its native agent as --config-path,
 // made absolute as the CLI read its config; else the agent's working folder,
 // the CLI's, when neither is set);
@@ -29,15 +30,6 @@ import (
 // tests with none, so keploy mock record refused to commit the recording of
 // every framework but those of keploy's integrations. key is the claim's
 // validated key: clean, relative and inside the project.
-// isContainerLaunchMode reports whether this agent was launched inside a Docker
-// container (either `docker run` or `docker compose`). Only containerized agents
-// prefer KEPLOY_MOCK_PROJECT over ConfigPath so a stale shell variable can
-// never hijack a native run.
-func isContainerLaunchMode() bool {
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_LAUNCH_MODE")))
-	return mode == "docker" || mode == "compose"
-}
-
 func (a *Agent) keyFolder(key string) string {
 	project := "."
 	if envProj := strings.TrimSpace(os.Getenv("KEPLOY_MOCK_PROJECT")); envProj != "" && isContainerLaunchMode() {
@@ -52,4 +44,13 @@ func (a *Agent) keyFolder(key string) string {
 		project = r
 	}
 	return filepath.Join(project, filepath.FromSlash(key))
+}
+
+// isContainerLaunchMode reports whether this agent was launched inside a Docker
+// container (either `docker run` or `docker compose`). Only containerized agents
+// prefer KEPLOY_MOCK_PROJECT over ConfigPath so a stale shell variable can
+// never hijack a native run.
+func isContainerLaunchMode() bool {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_LAUNCH_MODE")))
+	return mode == "docker" || mode == "compose"
 }

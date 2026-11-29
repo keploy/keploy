@@ -76,6 +76,13 @@ func TestKeyFolderPrefersMockProjectEnvInContainerModeOnly(t *testing.T) {
 
 	// Native runs (KEPLOY_LAUNCH_MODE unset or non-container) ignore
 	// KEPLOY_MOCK_PROJECT so a stale shell env cannot hijack an OSS binary.
-	t.Setenv("KEPLOY_LAUNCH_MODE", "")
-	require.Equal(t, filepath.Join(hostCfg, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"))
+	for _, mode := range []string{"", "native"} {
+		t.Setenv("KEPLOY_LAUNCH_MODE", mode)
+		require.Equal(t, filepath.Join(hostCfg, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"), "mode=%q", mode)
+		// With no config, a native agent keys from its working folder, not
+		// the inherited project.
+		wd := resolvedTempDir(t)
+		t.Chdir(wd)
+		require.Equal(t, filepath.Join(wd, "pkg", "orders"), (&Agent{}).keyFolder("pkg/orders"), "mode=%q", mode)
+	}
 }
