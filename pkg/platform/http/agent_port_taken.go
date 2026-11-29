@@ -46,13 +46,17 @@ func (a *AgentClient) agentExited(run *agentRun, exitErr error, isDockerCmd bool
 
 // lastAgentOutputLines returns the last maxLines non-empty lines of said,
 // joined into a single bounded, redacted summary string (at most maxBytes
-// bytes, preserving the tail) for early-exit diagnostics.
+// bytes, preserving the tail) for early-exit diagnostics. said is redacted
+// whole, its lines apart, before any is picked or joined: a redactor reads a
+// "Name: value" header at the start of a line of several (enterprise's), and
+// one joined into a single line would go through it uncut.
 func lastAgentOutputLines(said string, maxLines, maxBytes int) string {
 	if maxLines <= 0 || maxBytes <= 0 || strings.TrimSpace(said) == "" {
 		return ""
 	}
 	cleaned := strings.ReplaceAll(said, "\r\n", "\n")
 	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	cleaned = keployLog.RedactText(cleaned + "\n")
 	rawLines := strings.Split(cleaned, "\n")
 	kept := make([]string, 0, maxLines)
 	for i := len(rawLines) - 1; i >= 0 && len(kept) < maxLines; i-- {

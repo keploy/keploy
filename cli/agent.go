@@ -303,6 +303,14 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// shutting down: see utils.IgnoreHangupOnceStopping.
 			if !startedByClient(cmd) {
 				utils.DieOnHangup()
+			} else {
+				// A native agent's client hands it pipes for its stdout and
+				// stderr and reads them while it lives (a tee keeps the
+				// agent's last lines, which say why an agent that exits
+				// before it is ready did). If the client dies, the agent's
+				// watchdog ends it, and a write to the pipe no one reads
+				// any more must not kill it part way through that end.
+				utils.SurviveClosedConsole()
 			}
 			utils.IgnoreHangupOnceStopping(ctx)
 			// The CLI's forced stop of an agent it may not signal itself
@@ -336,7 +344,13 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			}
 			reportTeardown(ctx, logger, progressFile, isDocker)
 			reportBoot(ctx, logger, progressFile, isDocker)
-			defer utils.StopTeardownReporting()
+			// An agent whose start failed exits once its report of why is
+			// written, for the CLI that waits for it. Only the boot reporter
+			// is waited for, not stopped with the teardown reporter
+			// (utils.StopTeardownReporting, tests only): that one reports what
+			// main tears down after this command has returned, through to
+			// utils.MarkDetachDone, and the CLI that stops the agent judges it.
+			defer utils.AwaitBootReport(utils.BootReportWait)
 
 			daemonSet := isDaemonSetAgent()
 			runCtx := ctx

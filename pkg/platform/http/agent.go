@@ -4666,7 +4666,7 @@ func (a *AgentClient) startInDocker(ctx context.Context, logger *zap.Logger, opt
 		return a.startInDockerWithPTY(ctx, logger, cmd, said, opts.AgentPort)
 	}
 
-	// As the native agent's (startWithConsole), its output kept too.
+	// As the native agent's (startWithConsoleTee), its output kept too.
 	console, err := utils.SetChildConsoleTee(cmd, func() io.Writer { return said })
 	if err == nil {
 		err = cmd.Start()
@@ -4704,7 +4704,7 @@ func (a *AgentClient) startInDocker(ctx context.Context, logger *zap.Logger, opt
 // one sh ran beside it. A process of the group keploy may not signal (the
 // docker that sudo runs as root) is left to end by itself, once the engine
 // has removed the container it stopped. Its output goes on to keploy's
-// console; the wait for a command started with one (startWithConsole) is for
+// console; the wait for a command started with one (startWithConsoleTee) is for
 // its first process alone (utils.ChildConsole). The client was
 // waiting for the container's removal (--rm), so the engine is asked first to
 // say when it is removed (removal), within keploy's bound on an answer from
@@ -7007,17 +7007,12 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 	return out.Variables, nil
 }
 
-// startWithConsole starts an agent's cmd through start, its output going to
-// keploy's console through a utils.ChildConsole: so the agent's lines are cut
-// of the values the log redactor holds, when it holds any. Call the console's
-// Exited once cmd.Wait has returned.
-func startWithConsole(cmd *exec.Cmd, start func(*exec.Cmd) error) (*utils.ChildConsole, error) {
-	return startWithConsoleTee(cmd, start, nil)
-}
-
-// startWithConsoleTee is startWithConsole that also copies each stream to tee
-// (see utils.SetChildConsoleTee), e.g. to capture the agent's output tail if it
-// exits before becoming ready.
+// startWithConsoleTee starts an agent's cmd through start, its output going
+// to keploy's console through a utils.ChildConsole: so the agent's lines are
+// cut of the values the log redactor holds, when it holds any. Each stream is
+// also copied to tee (utils.SetChildConsoleTee; nil: none), which keeps the
+// agent's last lines for one that exits before it is ready. Call the
+// console's Exited once cmd.Wait has returned.
 func startWithConsoleTee(cmd *exec.Cmd, start func(*exec.Cmd) error, tee func() io.Writer) (*utils.ChildConsole, error) {
 	console, err := utils.SetChildConsoleTee(cmd, tee)
 	if err != nil {
