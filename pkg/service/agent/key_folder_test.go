@@ -60,14 +60,22 @@ func TestKeyFolderIsBelowTheResolvedProject(t *testing.T) {
 	require.Equal(t, wd, (&Agent{}).keyFolder("."), "no config: the working folder")
 }
 
-func TestKeyFolderPrefersMockProjectEnv(t *testing.T) {
+func TestKeyFolderPrefersMockProjectEnvInContainerModeOnly(t *testing.T) {
 	containerProj := filepath.Join(string(filepath.Separator), "workspace", "svc")
+	hostCfg := resolvedTempDir(t)
 	t.Setenv("KEPLOY_MOCK_PROJECT", containerProj)
 
-	// Containerized agent uses KEPLOY_MOCK_PROJECT even when PreProcessFlags
-	// populated ConfigPath with "." or the host's --config-path.
-	hostCfg := resolvedTempDir(t)
-	require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"))
-	require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{}}).keyFolder("pkg/orders"))
-	require.Equal(t, containerProj, (&Agent{}).keyFolder("."))
+	// Containerized agents (docker run and docker compose) prefer
+	// KEPLOY_MOCK_PROJECT even when PreProcessFlags populated ConfigPath.
+	for _, mode := range []string{"docker", "compose"} {
+		t.Setenv("KEPLOY_LAUNCH_MODE", mode)
+		require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"), "mode=%s", mode)
+		require.Equal(t, filepath.Join(containerProj, "pkg", "orders"), (&Agent{config: &config.Config{}}).keyFolder("pkg/orders"), "mode=%s", mode)
+		require.Equal(t, containerProj, (&Agent{}).keyFolder("."), "mode=%s", mode)
+	}
+
+	// Native runs (KEPLOY_LAUNCH_MODE unset or non-container) ignore
+	// KEPLOY_MOCK_PROJECT so a stale shell env cannot hijack an OSS binary.
+	t.Setenv("KEPLOY_LAUNCH_MODE", "")
+	require.Equal(t, filepath.Join(hostCfg, "pkg", "orders"), (&Agent{config: &config.Config{ConfigPath: hostCfg}}).keyFolder("pkg/orders"))
 }

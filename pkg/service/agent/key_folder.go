@@ -29,9 +29,18 @@ import (
 // tests with none, so keploy mock record refused to commit the recording of
 // every framework but those of keploy's integrations. key is the claim's
 // validated key: clean, relative and inside the project.
+// isContainerLaunchMode reports whether this agent was launched inside a Docker
+// container (either `docker run` or `docker compose`). Only containerized agents
+// prefer KEPLOY_MOCK_PROJECT over ConfigPath so a stale shell variable can
+// never hijack a native run.
+func isContainerLaunchMode() bool {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_LAUNCH_MODE")))
+	return mode == "docker" || mode == "compose"
+}
+
 func (a *Agent) keyFolder(key string) string {
 	project := "."
-	if envProj := strings.TrimSpace(os.Getenv("KEPLOY_MOCK_PROJECT")); envProj != "" {
+	if envProj := strings.TrimSpace(os.Getenv("KEPLOY_MOCK_PROJECT")); envProj != "" && isContainerLaunchMode() {
 		project = envProj
 	} else if a.config != nil && a.config.ConfigPath != "" {
 		project = a.config.ConfigPath
