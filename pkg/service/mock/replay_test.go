@@ -152,3 +152,64 @@ func TestMockSetMappingLeavesOutTheWorkerRuleEntries(t *testing.T) {
 		t.Fatalf("no mapping: %+v, %v", m, err)
 	}
 }
+
+// TestReplayPreTestRegistryMissSetsReceiptSetupFailed verifies that when the
+// test command fails with zero test windows and zero consumed mocks after a
+// blocked package-registry lookup, Replay writes Receipt.SetupFailed = true so
+// downstream callers classify the run as setup_failed rather than tests_failed;
+// an ordinary application miss leaves Receipt.SetupFailed false.
+func TestReplayPreTestRegistryMissSetsReceiptSetupFailed(t *testing.T) {
+	prevJudged := replaysJudged.Load()
+	replaysJudged.Store(true)
+	t.Cleanup(func() { replaysJudged.Store(prevJudged) })
+
+	for _, tc := range []struct {
+		name            string
+		miss            models.UnmatchedCall
+		wantSetupFailed bool
+	}{
+		{
+			name:            "pre-test registry DNS miss marks receipt setup failed",
+			miss:            models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A proxy.golang.org."},
+			wantSetupFailed: true,
+		},
+		{
+			name:            "application DNS miss keeps receipt setup failed false",
+			miss:            models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A api.example.com."},
+			wantSetupFailed: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			t.Chdir(repo)
+			keployDir := filepath.Join(repo, "keploy")
+			if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			base := newInstr(t, agentUpFromSetup, false, models.AppError{
+				AppErrorType: models.ErrCommandError,
+				ExitCode:     1,
+				Err:          errors.New("exit status 1"),
+			})
+			base.mockErrors = []models.UnmatchedCall{tc.miss}
+			cfg := instrConfig(base, utils.Native, "go test ./...")
+			cfg.Path = keployDir
+			cfg.Mock.OnMiss = string(models.MissFail)
+			utils.ErrCode = 0
+			t.Cleanup(func() { utils.ErrCode = 0 })
+
+			_ = New(zap.NewNop(), base, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
+
+			r, err := ReadReceipt(keployDir, "set")
+			if err != nil {
+				t.Fatalf("ReadReceipt: %v", err)
+			}
+			if r.SetupFailed != tc.wantSetupFailed {
+				t.Fatalf("Receipt.SetupFailed = %v, want %v (receipt: %+v)", r.SetupFailed, tc.wantSetupFailed, r)
+			}
+		})
+	}
+}
