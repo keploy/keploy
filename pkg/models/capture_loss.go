@@ -3,6 +3,7 @@ package models
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -549,6 +550,24 @@ const ListenerDroppedRemedy = "find why the kernel dropped connection attempts a
 // process.
 const ProcessUnshimmedRemedy = "run the test where keploy sees every process (Linux), or have it run a build of the program macOS loads keploy's shim into (not a platform binary under /usr/bin, /bin or /sbin, not signed with the hardened runtime, not setuid)"
 
+// ProcessUnshimmedWindowsRemedy is the Windows counterpart of
+// ProcessUnshimmedRemedy when a process ran without keploy's Windows shim DLL.
+const ProcessUnshimmedWindowsRemedy = "run the test where keploy sees every process (Linux), or have it run a 64-bit program keploy's Windows shim loads into (not a protected or 32-bit process)"
+
+func processUnshimmedRemedyForOS(goos string) string {
+	if goos == "windows" {
+		return ProcessUnshimmedWindowsRemedy
+	}
+	return ProcessUnshimmedRemedy
+}
+
+func processUnshimmedTextForOS(goos string, count uint64) string {
+	if goos == "windows" {
+		return fmt.Sprintf("a process of the run ran a program keploy's shim is not in (Windows blocked or did not load keploy's 64-bit shim DLL into that process), so keploy saw none of its calls while this test ran (found %d time(s): as it started, and at each test end it outlived)", count)
+	}
+	return fmt.Sprintf("a process of the run ran a program keploy's shim is not in (macOS drops DYLD_INSERT_LIBRARIES for a platform, hardened-runtime or restricted binary), so keploy saw none of its calls while this test ran (found %d time(s): as it started, and at each test end it outlived)", count)
+}
+
 // NotJudgedRemedy is what to do about losses that leave a test without a
 // verdict (Split's notJudged), for a next_step: reach a Unix-socket
 // dependency over TCP; report to keploy why it cannot see those calls at
@@ -615,7 +634,7 @@ func (l CaptureLosses) NotJudgedRemedy() string {
 		do = append(do, AgentStartedAgainRemedy)
 	}
 	if unshimmed {
-		do = append(do, ProcessUnshimmedRemedy)
+		do = append(do, processUnshimmedRemedyForOS(runtime.GOOS))
 	}
 	if unattributed {
 		do = append(do, UnattributedRemedy)
@@ -1139,7 +1158,7 @@ func captureLossText(c CaptureLoss) string {
 	case CaptureLossAppSubtreeUntracked:
 		return fmt.Sprintf("keploy could not mark %d process(es) forked in the application's subtree as the application's (its map of the subtree was full, or it could not read the fork's start time), so their calls may have been neither recorded nor mocked while this test ran, or before it; report it to keploy with the agent's log, which names the process", c.Count)
 	case CaptureLossProcessUnshimmed:
-		return fmt.Sprintf("a process of the run ran a program keploy's shim is not in (macOS drops DYLD_INSERT_LIBRARIES for a platform, hardened-runtime or restricted binary), so keploy saw none of its calls while this test ran (found %d time(s): as it started, and at each test end it outlived)", c.Count)
+		return processUnshimmedTextForOS(runtime.GOOS, c.Count)
 	case CaptureLossUnattributed:
 		return fmt.Sprintf("the application made %d call(s) from a process in no test worker's keploy instance, or in that of a worker keploy does not serve, while this test was open (or, in a replay, while no test was, before it began), in a run of test workers, so keploy cannot tell which test made them: a record keeps them in none of the tests' recordings, and a replay refuses them unanswered", c.Count)
 	case CaptureLossUnseenConnection:
