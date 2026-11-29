@@ -991,7 +991,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			if v.empty() {
 				return nil, emptyBind(m.Name, d, v)
 			}
-			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, liveAt, timeForm); p != nil {
+			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 				return nil, p
 			}
 			hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw}
@@ -1013,7 +1013,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 				// another test's too.
 				return nil, nil
 			}
-			if p := holdsAt(m.Name, d, places, bound.Value, bound.Mock, bound.Place, liveAt, timeForm); p != nil {
+			if p := holdsAt(m.Name, d, places, bound.Value, bound.Mock, bound.Place, bound.ClockForm, liveAt, timeForm); p != nil {
 				return nil, p
 			}
 			continue
@@ -1066,7 +1066,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		if v.empty() {
 			return nil, emptyBind(m.Name, d, v)
 		}
-		if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, liveAt, timeForm); p != nil {
+		if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 			return nil, p
 		}
 		// Two variables are two values: a value the test bound already, as
@@ -1191,14 +1191,15 @@ func placeKey(p variables.Place) string {
 }
 
 // holdsAt checks that every request place of d holds want, the value the
-// variable has (taken at boundMock boundPlace).
-func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPlace string, liveAt map[string]held, timeForm bool) *varProblem {
+// variable has (taken at boundMock boundPlace; clockForm is non-empty when the
+// binding came from a test-process patched-clock read).
+func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPlace, clockForm string, liveAt map[string]held, timeForm bool) *varProblem {
 	for _, vp := range places {
 		l := liveAt[vp.key()]
 		if variables.SameValue(want, l.value, l.number()) {
 			continue
 		}
-		if heldByForm(d, vp, l, timeForm) {
+		if heldByForm(d, vp, l, clockForm, timeForm) {
 			continue
 		}
 		verb := "sent"
@@ -1226,20 +1227,26 @@ func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPl
 
 // heldByForm reports whether l, what the call carries at vp, a use of d
 // that does not hold d's value, passes the use's check by form under the
-// time default (timeForm; models.MockVariable.ByForm, learn.HoldsByForm): a
-// time the application stamped there, two reads of its clock that fell in
-// one second when recorded and in two in this replay. Never at d's bind, at
-// an echo's place, or at a use the learn step gave no such check.
-func heldByForm(d varDecl, vp varPlace, l held, timeForm bool) bool {
-	o, ok := d.byForm[vp.raw]
-	if !ok || d.echo || d.bind != nil && vp.raw == d.bind.raw || !vp.whole() {
+// time default (timeForm; models.MockVariable.ByForm, learn.HoldsByForm, or a
+// variable bound to a test-process patched-clock read,
+// learn.HoldsBoundClockForm): a time the application stamped there, two reads
+// of its clock that fell in one second when recorded and in two in this
+// replay. Never at d's bind, at an echo's place, or at a use with neither
+// check.
+func heldByForm(d varDecl, vp varPlace, l held, clockForm string, timeForm bool) bool {
+	if d.echo || d.bind != nil && vp.raw == d.bind.raw || !vp.whole() {
 		return false
 	}
 	t := learn.String
 	if l.number() {
 		t = learn.Number
 	}
-	return learn.HoldsByForm(o, learn.Leaf{Path: vp.raw, Type: t, Value: l.value}, timeForm)
+	leaf := learn.Leaf{Path: vp.raw, Type: t, Value: l.value}
+	if o, ok := d.byForm[vp.raw]; ok && learn.HoldsByForm(o, leaf, timeForm) {
+		return true
+	}
+	recLeaf := learn.Leaf{Path: vp.raw, Type: t, Value: d.recorded}
+	return learn.HoldsBoundClockForm(clockForm, vp.raw, recLeaf, leaf, timeForm)
 }
 
 func emptyBind(mock string, d varDecl, v held) *varProblem {

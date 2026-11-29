@@ -5548,7 +5548,7 @@ func (p *Proxy) WantsIncoming() bool {
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
 	if provenswitch.On() {
 		p.learnTracker.IncomingWords(req, unread, words, at)
-		p.bindCase(req, unread)
+		p.bindCase(req, unread, at)
 	}
 }
 
@@ -5573,14 +5573,18 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 		return nil, false
 	}
 	if bind != nil {
-		bind(req, learn.ComingUnread)
+		bind(req, learn.ComingUnread, at)
 	}
 	return func(live *models.HTTPReq, unread string, words *learn.RequestWords) {
 		if learned != nil {
 			learned(live, unread, words)
 		}
 		if bind != nil {
-			bind(live, unread)
+			doneAt := time.Now()
+			if doneAt.Before(at) {
+				doneAt = at
+			}
+			bind(live, unread, doneAt)
 		}
 	}, learned != nil
 }
@@ -5628,6 +5632,14 @@ func (p *Proxy) SetAppClockShown(f func(from, to time.Time) ([]learn.Span, bool)
 }
 
 var _ agent.AppClockShownSetter = (*Proxy)(nil)
+
+// SetTestClockShown makes the learn tracker read what the test process's
+// patched clock showed between two real instants (agent.TestClockShownSetter).
+func (p *Proxy) SetTestClockShown(f func(from, to time.Time) ([]learn.Span, bool)) {
+	p.learnTracker.SetTestClockShown(f)
+}
+
+var _ agent.TestClockShownSetter = (*Proxy)(nil)
 
 // ServeExactTestConcurrent implements agent.ExactConcurrentServer (exact.go).
 func (p *Proxy) ServeExactTestConcurrent(test string, owned, cands []*models.Mock) error {

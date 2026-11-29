@@ -1520,6 +1520,13 @@ func (a *Agent) wireAppClock() {
 		}
 		ss.SetAppClockShown(shown)
 	}
+	if ts, ok := a.Proxy.(coreAgent.TestClockShownSetter); ok {
+		var shown func(from, to time.Time) ([]learn.Span, bool)
+		if tr, tells := ActiveHooks.(TestClockShownReader); tells {
+			shown = tr.TestClockShown
+		}
+		ts.SetTestClockShown(shown)
+	}
 	if reads {
 		s.SetAppClock(r.AppClock)
 		return

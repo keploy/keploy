@@ -2321,6 +2321,14 @@ type VariableBinding struct {
 	// variable's binding whose reads were made in the same second
 	// (ReadInOneSecond), and with no other.
 	Clock []ClockRead `json:"clock,omitempty" yaml:"clock,omitempty"`
+	// ClockForm is, for a binding taken from a client test request leaf that
+	// keploy proved was read from the test process's patched clock, the
+	// time-default form of that value (learn.TimeForm, e.g. "number 9999999999"
+	// or "text 9999-99-99a99:99:99a"). Under the time default (T2), a use bound
+	// to this variable falls back to checking type and format when the live
+	// value does not match exactly (learn.HoldsBoundClockForm), never at key
+	// places (_id, url.path) and never under strict times.
+	ClockForm string `json:"clockForm,omitempty" yaml:"clock_form,omitempty"`
 	// Minted is, for a binding of a minted variable, its shape
 	// (MockVariable.Minted): the table binds it only to a value that is
 	// new and keeps that shape (variables.MintedWhy).

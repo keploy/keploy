@@ -175,6 +175,10 @@ type Tracker struct {
 	// instants, a span per run of it (SetAppClockShown), nil where the
 	// hooks tell none.
 	appClockShown func(from, to time.Time) ([]Span, bool)
+	// testClockShown is what the test process's patched clock showed between
+	// two real instants (SetTestClockShown), nil where the test binary does
+	// not run on keploy's patched clock.
+	testClockShown func(from, to time.Time) ([]Span, bool)
 	// servedAt are the store's serves of the running set's data-plane mocks,
 	// in the order of the real instants it served them at (servedIn), each
 	// with the instant its call reached keploy. NewSet forgets them.
@@ -840,7 +844,9 @@ func (t *Tracker) IncomingComing(live *models.HTTPReq, at time.Time, passed func
 	if !ok {
 		return nil
 	}
-	t.incoming[k].coming = &comingRequest{head: headPlace(c, live, at), passed: passed}
+	head := headPlace(c, live, at)
+	t.markTestClockLocked(&head, nil, at)
+	t.incoming[k].coming = &comingRequest{head: head, passed: passed}
 	gen := t.incomingGen
 	var once sync.Once
 	return func(live *models.HTTPReq, unread string, words *RequestWords) {
@@ -848,7 +854,13 @@ func (t *Tracker) IncomingComing(live *models.HTTPReq, at time.Time, passed func
 			t.mu.Lock()
 			defer t.mu.Unlock()
 			if t.incomingGen == gen && k < len(t.incoming) {
-				t.incoming[k] = incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+				e := incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+				doneAt := time.Now()
+				if doneAt.Before(at) {
+					doneAt = at
+				}
+				t.markTestClockLocked(&e, live, doneAt)
+				t.incoming[k] = e
 			}
 		})
 	}
@@ -869,7 +881,9 @@ func (t *Tracker) pairIncomingLocked(live *models.HTTPReq, unread string, words 
 	}
 	t.cases.used[i] = true
 	c = t.cases.cases[i]
-	t.incoming = append(t.incoming, incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at))
+	e := incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+	t.markTestClockLocked(&e, live, at)
+	t.incoming = append(t.incoming, e)
 	return len(t.incoming) - 1, c, true
 }
 

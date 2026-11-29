@@ -226,6 +226,9 @@ func boundTime(path string, rec, live Leaf, from Place, declared bool) string {
 	case declared:
 		return "a field a clock rule in keploy.yml declares"
 	case from.Clock:
+		if from.Client {
+			return "bound to " + placeAt(from) + ", where keploy saw a read of the test's patched clock"
+		}
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock"
 	case from.Offset != nil:
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock plus an offset"
