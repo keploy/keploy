@@ -137,7 +137,7 @@ func (s *dnsServer) stop() error {
 // p.tcpDNS and p.udpDNS are set here, before the goroutines that serve and
 // stop them start, and each goroutine is handed its server.
 func (p *Proxy) startDNSServers(ctx context.Context, g *errgroup.Group) error {
-	udpConn, tcpLn, err := p.bindDNS()
+	udpConn, tcpLn, err := p.bindDNS(ctx)
 	if err != nil {
 		return fmt.Errorf("DNS server failed to start: %w", err)
 	}
@@ -173,8 +173,14 @@ func (p *Proxy) startDNSServers(ctx context.Context, g *errgroup.Group) error {
 // DNS queries between the two. The bind is a stage of the agent's start of its
 // own, on the calling goroutine (utils.BeginBootWork), so that a bind that
 // stalls is named as the one in progress.
-func (p *Proxy) bindDNS() (udpConn net.PacketConn, tcpLn net.Listener, err error) {
+func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, tcpLn net.Listener, err error) {
 	defer beginBootWork("the DNS servers' bind")()
+	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
+		if pc, ln := pb.TakeDNSSockets(); pc != nil && ln != nil {
+			p.DNSPort = pb.DNSPort
+			return pc, ln, nil
+		}
+	}
 	err = p.bindOrMove("DNS server", &p.DNSPort, func(port uint32) error {
 		addr := fmt.Sprintf(":%v", port)
 		pc, err := net.ListenPacket("udp", addr)

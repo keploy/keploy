@@ -1107,6 +1107,24 @@ func (a *Agent) letProxyPortsMove() {
 	})
 }
 
+// BoundProxyPorts returns the proxy TCP port and DNS TCP/UDP port this agent
+// actually bound, reported by /agent/health so the CLI updates its config with
+// the live ports without probing ahead of time.
+func (a *Agent) BoundProxyPorts() (proxyPort, dnsPort uint32) {
+	if a == nil || a.config == nil {
+		return 0, 0
+	}
+	proxyPort = a.config.Agent.ProxyPort
+	if proxyPort == 0 {
+		proxyPort = a.config.ProxyPort
+	}
+	dnsPort = a.config.Agent.DnsPort
+	if dnsPort == 0 {
+		dnsPort = a.config.DNSPort
+	}
+	return proxyPort, dnsPort
+}
+
 func (a *Agent) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
 	// keploy test's read of what was consumed after a set's last test, with
 	// the proven switch off, which reads the set's misses only after it, for

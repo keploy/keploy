@@ -123,3 +123,14 @@ func IsAddrInUse(err error) bool {
 	}
 	return errors.Is(err, syscall.EADDRINUSE) || isAny(err, addrInUseErrnos)
 }
+
+// IsBindExcluded reports whether err is a platform-reserved port exclusion on
+// bind (on Windows, Hyper-V / WinNAT / WSL dynamically excluded port ranges
+// fail bind with WSAEACCES). On non-Windows platforms this is always false so
+// genuine permission failures are never swallowed.
+func IsBindExcluded(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isAny(err, bindExcludedErrnos)
+}

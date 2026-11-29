@@ -44,7 +44,7 @@ func (p *Proxy) bindOrMove(server string, port *uint32, bind func(port uint32) e
 	if err == nil {
 		return nil
 	}
-	if !neterr.IsAddrInUse(err) {
+	if !neterr.IsAddrInUse(err) && !neterr.IsBindExcluded(err) {
 		return err
 	}
 	taken := fmt.Sprintf("the %s's %s", server, utils.PortTaken(*port))

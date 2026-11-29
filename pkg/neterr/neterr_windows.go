@@ -46,4 +46,10 @@ var (
 	addrInUseErrnos = []syscall.Errno{
 		windows.WSAEADDRINUSE, // 10048 - "bind: Only one usage of each socket address ... is normally permitted"
 	}
+
+	// A bind to a port inside a Windows Hyper-V / WinNAT / WSL dynamically
+	// excluded port range fails with WSAEACCES (10013).
+	bindExcludedErrnos = []syscall.Errno{
+		windows.WSAEACCES, // 10013 - "An attempt was made to access a socket in a way forbidden by its access permissions."
+	}
 )

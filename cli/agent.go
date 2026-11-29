@@ -5,11 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/config/loader"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/service/agent"
@@ -146,7 +153,130 @@ func startedByClient(cmd *cobra.Command) bool {
 	return pid > 0
 }
 
+// agentPreBindsProxyPorts reports whether this native agent binds and holds
+// its proxy TCP listener and DNS UDP+TCP sockets before constructing its hooks.
+// On macOS and Windows the native hooks copy their proxy/DNS ports when
+// constructed and cannot update them afterwards; binding and holding the real
+// sockets here eliminates any check-then-bind window between CLI port
+// selection and Proxy.StartProxy. On Linux, hooks implement ProxyPortsSetter
+// and the proxy moves ports during StartProxy; a Docker agent runs on Linux
+// inside its container. Overridden in tests.
+var agentPreBindsProxyPorts = func(isDocker bool) bool {
+	return !isDocker && runtime.GOOS != "linux"
+}
+
+// readYAMLAgentPorts reads proxyPort and dnsPort, for a hand-run `keploy
+// agent` that omitted --proxy-port or --dns-port, from the config the CLI
+// reads in PreProcessFlags, so PreBindPorts binds the configured ports rather
+// than the flag defaults before Validate runs: keploy.yaml or keploy.yml in
+// --config-path (loader.Find, the same file and order), read bounded
+// (loader.Read: a regular file of at most loader.MaxConfigBytes, so a FIFO or
+// an oversized file is refused at once, never blocked on or read whole), with
+// the folder's <dir>.keploy.yml override merged over it, as PreProcessFlags
+// does. A file it cannot read names no port: Validate reads the same files
+// next and says why.
+func readYAMLAgentPorts(cmd *cobra.Command) (proxyPort, dnsPort uint32) {
+	cfgPath := "."
+	if f := cmd.Flags().Lookup("config-path"); f != nil && f.Value.String() != "" {
+		cfgPath = f.Value.String()
+	}
+	if abs, err := utils.GetAbsPath(cfgPath); err == nil {
+		cfgPath = abs
+	}
+	file := loader.Find(cfgPath)
+	if file == "" {
+		return 0, 0
+	}
+	v := viper.New()
+	v.SetConfigType("yml")
+	if err := loader.Read(v, file); err != nil {
+		return 0, 0
+	}
+	if lastDir, err := utils.GetLastDirectory(); err == nil {
+		if appDir, err := os.Getwd(); err == nil {
+			override := filepath.Join(appDir, lastDir+".keploy.yml")
+			if _, err := os.Stat(override); err == nil {
+				if err := loader.Merge(v, override); err != nil {
+					return 0, 0
+				}
+			}
+		}
+	}
+	return v.GetUint32("proxyPort"), v.GetUint32("dnsPort")
+}
+
 func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
+	// preBound holds the proxy TCP listener and DNS UDP+TCP sockets bound in
+	// PreRunE (before cmdConfigurator.Validate writes flags into the provider's
+	// config) and handed to Proxy.StartProxy in RunE via context. Because
+	// cli.Root constructs a separate conf from the provider's config, updating
+	// the cobra flags before Validate is what propagates the bound ports to
+	// every ServiceFactory (OSS and enterprise) before hooks are constructed.
+	var (
+		preBound   *proxy.PreBoundSockets
+		preBindErr error
+	)
+	ensurePreBound := func(cmd *cobra.Command) error {
+		if preBound != nil {
+			return nil
+		}
+		isDocker, _ := cmd.Flags().GetBool("is-docker")
+		if !agentPreBindsProxyPorts(isDocker) || isDaemonSetAgent() || coreAgent.EbpfProxyPortOverride != 0 {
+			return nil
+		}
+		proxyChanged := cmd.Flags().Changed("proxy-port")
+		dnsChanged := cmd.Flags().Changed("dns-port")
+		desiredProxy, pErr := cmd.Flags().GetUint32("proxy-port")
+		if pErr != nil && conf != nil {
+			desiredProxy = conf.Agent.ProxyPort
+			if desiredProxy == 0 {
+				desiredProxy = conf.ProxyPort
+			}
+		}
+		desiredDNS, dErr := cmd.Flags().GetUint32("dns-port")
+		if dErr != nil && conf != nil {
+			desiredDNS = conf.Agent.DnsPort
+			if desiredDNS == 0 {
+				desiredDNS = conf.DNSPort
+			}
+		}
+		if !proxyChanged || !dnsChanged {
+			yamlProxy, yamlDNS := readYAMLAgentPorts(cmd)
+			if !proxyChanged && yamlProxy != 0 {
+				desiredProxy = yamlProxy
+			}
+			if !dnsChanged && yamlDNS != 0 {
+				desiredDNS = yamlDNS
+			}
+		}
+		agentPort, aErr := cmd.Flags().GetUint32("port")
+		if aErr != nil && conf != nil {
+			agentPort = conf.Agent.AgentPort
+		}
+		pb, err := proxy.PreBindPorts(ctx, logger, desiredProxy, desiredDNS, agentPort, coreAgent.SkipProxyListener)
+		if err != nil {
+			return err
+		}
+		if cmd.Flags().Lookup("proxy-port") != nil {
+			if cur, err := cmd.Flags().GetUint32("proxy-port"); err != nil || cur != pb.ProxyPort {
+				_ = cmd.Flags().Set("proxy-port", strconv.FormatUint(uint64(pb.ProxyPort), 10))
+			}
+		}
+		if cmd.Flags().Lookup("dns-port") != nil {
+			if cur, err := cmd.Flags().GetUint32("dns-port"); err != nil || cur != pb.DNSPort {
+				_ = cmd.Flags().Set("dns-port", strconv.FormatUint(uint64(pb.DNSPort), 10))
+			}
+		}
+		if conf != nil {
+			conf.ProxyPort = pb.ProxyPort
+			conf.Agent.ProxyPort = pb.ProxyPort
+			conf.DNSPort = pb.DNSPort
+			conf.Agent.DnsPort = pb.DNSPort
+		}
+		preBound = pb
+		return nil
+	}
+
 	var cmd = &cobra.Command{
 		Use:   "agent",
 		Short: "starts keploy agent for hooking and starting proxy",
@@ -178,7 +308,18 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// The CLI's forced stop of an agent it may not signal itself
 			// (sudo's): see utils.DieOnEscalation.
 			utils.DieOnEscalation(ctx)
-			return cmdConfigurator.Validate(ctx, cmd)
+			if err := ensurePreBound(cmd); err != nil {
+				preBindErr = err
+				return nil
+			}
+			if err := cmdConfigurator.Validate(ctx, cmd); err != nil {
+				if preBound != nil {
+					preBound.CloseUnused()
+					preBound = nil
+				}
+				return err
+			}
+			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Every failure below arms a non-zero exit and returns nil: the
@@ -187,9 +328,37 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// `return nil` alone, so an agent that could not start exited 0 --
 			// and the CLI that launched it, docker, and the kubelet all read
 			// that as a clean finish.
-			svc, err := serviceFactory.GetService(ctx, cmd.Name())
+			clientPID, cpErr := cmd.Flags().GetUint32("client-pid")
+			isDocker, dockErr := cmd.Flags().GetBool("is-docker")
+			progressFile, pfErr := cmd.Flags().GetString("teardown-progress-file")
+			if pfErr != nil {
+				logger.Debug("could not read the teardown-progress-file flag", zap.Error(pfErr))
+			}
+			reportTeardown(ctx, logger, progressFile, isDocker)
+			reportBoot(ctx, logger, progressFile, isDocker)
+
+			daemonSet := isDaemonSetAgent()
+			runCtx := ctx
+			if preBindErr == nil && preBound == nil {
+				preBindErr = ensurePreBound(cmd)
+			}
+			if preBindErr != nil {
+				utils.LogError(logger, preBindErr, "failed to bind proxy and DNS ports")
+				utils.FailBoot(preBindErr)
+				utils.SetExitCodeOnce(utils.ExitCodeFor(preBindErr))
+				return nil
+			}
+			if preBound != nil {
+				pb := preBound
+				preBound = nil
+				defer pb.CloseUnused()
+				runCtx = proxy.WithPreBoundSockets(runCtx, pb)
+			}
+
+			svc, err := serviceFactory.GetService(runCtx, cmd.Name())
 			if err != nil {
 				utils.LogError(logger, err, "failed to get service")
+				utils.FailBoot(err)
 				utils.SetExitCodeOnce(utils.ExitCodeFor(err))
 				return nil
 			}
@@ -198,6 +367,7 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			var ok bool
 			if a, ok = svc.(agent.Service); !ok {
 				utils.LogError(logger, nil, "service doesn't satisfy agent service interface")
+				utils.FailBoot(errors.New("service doesn't satisfy agent service interface"))
 				utils.SetExitCodeOnce(utils.ExitKeployError)
 				return nil
 			}
@@ -213,8 +383,6 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// kill(pid, 0) would return ESRCH and we'd self-terminate
 			// immediately, breaking record/replay. The container's --rm
 			// lifecycle bounds the agent in that mode instead.
-			clientPID, cpErr := cmd.Flags().GetUint32("client-pid")
-			isDocker, dockErr := cmd.Flags().GetBool("is-docker")
 			switch {
 			case cpErr != nil || dockErr != nil:
 				// A flag was renamed/removed or the command was built without
@@ -225,18 +393,10 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			case isDocker:
 				logger.Debug("parent-death watchdog disabled in docker mode (separate PID namespace; --rm bounds the container)")
 			default:
-				watchParentProcess(ctx, logger, int(clientPID))
+				watchParentProcess(runCtx, logger, int(clientPID))
 			}
-
-			progressFile, pfErr := cmd.Flags().GetString("teardown-progress-file")
-			if pfErr != nil {
-				logger.Debug("could not read the teardown-progress-file flag", zap.Error(pfErr))
-			}
-			reportTeardown(ctx, logger, progressFile, isDocker)
-			reportBoot(ctx, logger, progressFile, isDocker)
 
 			startAgentCh := make(chan int)
-			daemonSet := isDaemonSetAgent()
 			// Read directly, like client-pid above, so this never depends on
 			// config wiring. An unreadable flag is not a reason to refuse to
 			// start: it means no launcher passed a file, and the environment
@@ -319,7 +479,7 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 				}
 			}()
 
-			err = a.Setup(ctx, startAgentCh)
+			err = a.Setup(runCtx, startAgentCh)
 			if err != nil {
 				if !agentFailed(ctx, err) {
 					// Stopped, not failed (agentFailed): Setup said so.

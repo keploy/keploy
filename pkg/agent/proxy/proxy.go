@@ -2556,25 +2556,36 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on p.Port, or, where that is
-	// taken and the port may move (SetPortMover), on a free one.
+	// It will listen on all the interfaces: on the pre-bound listener when
+	// the agent bound and held it before constructing its hooks (macOS,
+	// Windows), marked for the hooks' count as listen marks its own
+	// (adoptListener), or else on p.Port — moving to a free port where taken
+	// and SetPortMover is installed.
 	var listener net.Listener
-	err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-		ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
-		listener = ln
-		return err
-	}, func() { _ = listener.Close() })
-	if err != nil {
-		utils.LogError(p.logger, err, fmt.Sprintf("failed to start proxy on port:%v", p.Port))
-		// What StartProxy installed before this -- the run's CA in the trust
-		// store, and whatever the auxiliary hook holds -- is removed now:
-		// the shutdown below that removes it is never set up (a port in use,
-		// a previous agent still around, left the anchor trusted).
-		p.detachThenRemoveCA(ctx)
-		endListen()
-		// Notify failure
-		readyChan <- err
-		return err
+	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
+		if ln := pb.TakeProxyListener(); ln != nil {
+			p.Port = pb.ProxyPort
+			listener = p.adoptListener(ln)
+		}
+	}
+	if listener == nil {
+		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
+			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			listener = ln
+			return err
+		}, func() { _ = listener.Close() })
+		if err != nil {
+			utils.LogError(p.logger, err, fmt.Sprintf("failed to start proxy on port:%v", p.Port))
+			// What StartProxy installed before this -- the run's CA in the trust
+			// store, and whatever the auxiliary hook holds -- is removed now:
+			// the shutdown below that removes it is never set up (a port in use,
+			// a previous agent still around, left the anchor trusted).
+			p.detachThenRemoveCA(ctx)
+			endListen()
+			// Notify failure
+			readyChan <- err
+			return err
+		}
 	}
 	p.Listener = listener
 	// The kernel's count is proven before the proxy says it is ready
