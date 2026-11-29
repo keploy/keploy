@@ -395,22 +395,36 @@ type ShimReporter interface {
 
 // RunMemberReporter is the optional extension implemented by hooks that hold
 // the run's processes themselves: Windows's, whose job object every process
-// the run's command starts joins, with no breakaway. A claim is the run's when
-// its process descends from keploy's client. On Linux the client, as the
-// run's child subreaper, adopts a process whose parent exited, so its chain
-// stays whole; on Windows that process keeps its exited parent's number,
-// which names no process or a later one, and descends from no one. The agent
-// then asks these hooks: a process they hold is the run's, wherever its chain
-// was cut. With hooks that do not implement it, nothing is asked.
+// the run's command starts joins, with no breakaway, or a Docker-mode agent's
+// container membership hook. A claim is the run's when its process descends
+// from keploy's client. On Linux the client, as the run's child subreaper,
+// adopts a process whose parent exited, so its chain stays whole; on Windows
+// that process keeps its exited parent's number, which names no process or a
+// later one, and descends from no one. In Docker mode the client runs in
+// another pid namespace, so its pid names nothing in the agent's namespace.
+// The agent then asks these hooks: a process they hold is the run's, wherever
+// its chain was cut. With hooks that do not implement it, nothing is asked.
 type RunMemberReporter interface {
 	// HoldsInRun reports whether process pid, created at start (its
 	// creation time as the agent read it for the claim: on Windows, FILETIME
-	// ticks), is one of the run's processes now. It never waits. It is also
-	// asked about the child a claim names (models.InstanceReq.Child), which
-	// may have been created a moment ago, suspended, and run nothing yet: it
-	// answers from the run's membership itself, not from what the process
-	// has said or anything the hooks have been told of it so far.
+	// ticks; on Linux, /proc/<pid>/stat field 22 ticks), is one of the run's
+	// processes now. It never waits. It is also asked about the child a claim
+	// names (models.InstanceReq.Child), which may have been created a moment
+	// ago, suspended, and run nothing yet: it answers from the run's
+	// membership itself, not from what the process has said or anything the
+	// hooks have been told of it so far.
 	HoldsInRun(pid int, start uint64) bool
+}
+
+// RunMemberContextReporter is the optional context-aware extension of
+// RunMemberReporter, implemented by hooks whose membership check may perform a
+// bounded wait for per-run registration (for example, a Docker-mode agent
+// waiting briefly for its CLI to report the app container ID). When
+// implemented, the agent calls HoldsInRunContext in place of HoldsInRun so the
+// wait ends immediately if the claim request is cancelled. Implementations
+// must fail closed on any error or context cancellation.
+type RunMemberContextReporter interface {
+	HoldsInRunContext(ctx context.Context, pid int, start uint64) bool
 }
 
 // CallerSocketReporter is the optional extension implemented by hooks that

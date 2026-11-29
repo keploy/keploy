@@ -172,6 +172,15 @@ type ClockRunStarter interface {
 	ClockRun(ctx context.Context) string
 }
 
+// AgentReadyNotifier is an optional StartupHook capability: AgentReady is
+// called with the agent's base URI whenever the client finishes setting up an
+// agent (initially, at session start, and after a compose agent restart), so
+// downstream hooks can deliver per-run state such as the app container ID to
+// that agent.
+type AgentReadyNotifier interface {
+	AgentReady(ctx context.Context, agentURI string)
+}
+
 var StartupAgentHook StartupHook = &StartupHooks{}
 
 func RegisterStartupHook(h StartupHook) {
