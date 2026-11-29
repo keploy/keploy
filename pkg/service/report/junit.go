@@ -534,6 +534,18 @@ func failureOf(t models.TestResult, proven bool) *junitFailure {
 				h.Expected.Key, strings.Join(h.Expected.Value, ","), strings.Join(h.Actual.Value, ",")))
 		}
 	}
+	// A gRPC answer's trailers (grpc-message among them) fail a test as its
+	// headers do, and are named as trailers.
+	for _, h := range t.Result.TrailerResult {
+		if !h.Normal {
+			key := h.Expected.Key
+			if key == "" {
+				key = h.Actual.Key
+			}
+			parts = append(parts, fmt.Sprintf("trailer %s: expected %q, got %q",
+				key, strings.Join(h.Expected.Value, ","), strings.Join(h.Actual.Value, ",")))
+		}
+	}
 
 	for _, b := range t.Result.BodyResult {
 		if !b.Normal {

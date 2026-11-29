@@ -4628,7 +4628,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var heldOpen string
 			if loopErr != nil && errors.Is(loopErr, pkg.ErrStreamHeldOpen) {
 				if g, ok := resp.(*models.GrpcResp); ok && g != nil {
-					g.Trailers = sent.GrpcResp.TrailersAsRead()
+					g.Trailers = grpcMatcher.AsClientReads(sent.GrpcResp.TrailersAsRead())
 					heldOpen, loopErr = loopErr.Error(), nil
 				}
 			}
@@ -9680,7 +9680,7 @@ func (r *Replayer) compareGRPCResp(tc *models.TestCase, actualResp *models.GrpcR
 		noiseConfig = LeftJoinNoise(r.config.Test.GlobalNoise.Global, tsNoise)
 	}
 
-	opts := []grpcMatcher.MatchOption{grpcMatcher.WithConsole(r.console)}
+	opts := []grpcMatcher.MatchOption{grpcMatcher.WithConsole(r.console), grpcMatcher.WithAutoHeaderNoise(!r.config.Test.DisableAutoHeaderNoise)}
 	if failedElsewhere {
 		opts = append(opts, grpcMatcher.WithoutPassLine())
 	}

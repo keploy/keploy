@@ -58,6 +58,9 @@ const (
 	// recording keeps an answer of none, and holds its stream open past
 	// it.
 	holdPastEmpty
+	// headersOnly: the gRPC side sends its answer's headers and then only
+	// keepalives: its start came, nothing of its body.
+	headersOnly
 )
 
 func newHeldOpenApps(t *testing.T) *heldOpenApps {
@@ -124,6 +127,11 @@ func newHeldOpenApps(t *testing.T) *heldOpenApps {
 				sends = 0
 			case holdPastEmpty:
 				out, sends = []byte{}, 1
+			case headersOnly:
+				if err := stream.SendHeader(metadata.Pairs()); err != nil {
+					return err
+				}
+				sends = 0
 			}
 			for i := 0; i < sends; i++ {
 				if err := stream.SendMsg(&out); err != nil {
@@ -256,6 +264,62 @@ func TestUnderTheSwitchAStreamHeldOpenPastItsRecordingIsNotJudged(t *testing.T) 
 		}
 		if !r.Result.StatusCode.Normal {
 			t.Fatalf("test-2: the status differs (%d -> %d), where the recording's stands in for the trailers the app never sent", r.Result.StatusCode.Expected, r.Result.StatusCode.Actual)
+		}
+	})
+
+	// The recording's trailers stand in as a gRPC client reads them: its
+	// grpc-message percent-decoded, as the answer's own would be, so a
+	// stand-in never differs from the recording it was taken from.
+	t.Run("past a recording whose status message is percent-encoded", func(t *testing.T) {
+		apps.mode.Store(holdPastEmpty)
+		t.Cleanup(func() { apps.mode.Store(asRecorded) })
+		encoded := *cases[1]
+		encoded.GrpcResp = models.GrpcResp{
+			Headers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{":status": "200"},
+				OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+			},
+			Trailers: models.GrpcHeaders{PseudoHeaders: map[string]string{}, OrdinaryHeaders: map[string]string{"grpc-status": "9", "grpc-message": "caf%C3%A9 closed 100%25"}},
+		}
+		h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{&encoded}, nil)
+		h.run(t)
+		r := h.result(t, "test-2")
+		if !strings.Contains(r.FailureInfo.StreamHeldOpen, "past its recording") {
+			t.Fatalf("test-2: %s, %+v; want the stream held open past its recording", r.Status, r.FailureInfo)
+		}
+		for _, row := range r.Result.TrailerResult {
+			if !row.Normal {
+				t.Fatalf("test-2: the recording's own trailer %s, standing in for the app's, differs: %q -> %q", row.Expected.Key, row.Expected.Value, row.Actual.Value)
+			}
+		}
+	})
+
+	// The app sends its answer's headers and then only keepalives: the start
+	// is judged against the recording with its trailers standing in, read
+	// as a client reads them (grpc-message percent-decoded), so a start that
+	// matches fails closed, not judged, and is never a judged failure on the
+	// recording's own grpc-message.
+	t.Run("headers alone, against a recording whose status message is percent-encoded", func(t *testing.T) {
+		apps.mode.Store(headersOnly)
+		t.Cleanup(func() { apps.mode.Store(asRecorded) })
+		encoded := *cases[1]
+		encoded.GrpcResp = models.GrpcResp{
+			Headers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{":status": "200"},
+				OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+			},
+			Trailers: models.GrpcHeaders{PseudoHeaders: map[string]string{}, OrdinaryHeaders: map[string]string{"grpc-status": "9", "grpc-message": "caf%C3%A9 closed"}},
+		}
+		encoded.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: "1: {\"ok\"}"}})
+		h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{&encoded}, nil)
+		h.run(t)
+		r := h.result(t, "test-2")
+		// Failed closed, not judged: its start was judged the recording's
+		// own. A start judged different (the recording's grpc-message read
+		// as the wire holds it, against itself decoded) is a judged
+		// failure, with no AnswerStalled.
+		if r.FailureInfo.AnswerStalled == "" || len(r.VerdictUnknown()) == 0 {
+			t.Fatalf("test-2: %s, %+v; want it failed closed, not judged: its start matches the recording's", r.Status, r.FailureInfo)
 		}
 	})
 

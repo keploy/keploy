@@ -241,6 +241,9 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		}
 
 		resp, err := pkg.SimulateGRPC(ctx, tc, testSetID, h.logger, pkg.SimulationConfig{
+			// A call recorded over TLS is replayed over TLS, verified as
+			// an HTTPS test case is (SetReplayTLSConfig).
+			TLSConfig: h.tlsConfig,
 			// Bounds the response drain. Without it a bidi stream the server
 			// holds open hangs the whole test set instead of failing one case.
 			APITimeout: h.cfg.Test.APITimeout,

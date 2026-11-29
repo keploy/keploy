@@ -172,6 +172,26 @@ func New(logger *zap.Logger, h agent.Hooks, cfg *config.Config) *IngressProxyMan
 	return pm
 }
 
+// grpcSample is the sampling a gRPC connection's calls take a slot of each
+// (grpc.RecordIncoming), the semaphore an HTTP/1.x connection takes one of:
+// nil with sampling off, or under --sync, whose one-at-a-time capture is
+// CaptureGRPC's own.
+func (pm *IngressProxyManager) grpcSample() func() (func(), bool) {
+	if !pm.sampling || pm.synchronous || pm.samplingSem == nil {
+		return nil
+	}
+	sem := pm.samplingSem
+	return func() (func(), bool) {
+		select {
+		case sem <- struct{}{}:
+			var once sync.Once
+			return func() { once.Do(func() { <-sem }) }, true
+		default:
+			return nil, false
+		}
+	}
+}
+
 // loadIncomingOpts returns the current IncomingOptions snapshot, or a
 // zero-value struct if Start has never been called. CaptureHook readers
 // in http.go call this on every captured request — the atomic.Pointer
@@ -1120,7 +1140,7 @@ func (pm *IngressProxyManager) handleConnection(ctx context.Context, clientConn 
 		// for the count of the calls a pause of the memory guard costs
 		// (hooksUtils.SkipGRPCUnderPressure).
 		grpcCtx := syncMock.WithIngressConn(ctx, ingressConnName(clientConn, finalAppAddr))
-		if err := grpc.RecordIncoming(grpcCtx, logger, newReplayConn(preface, clientConn), upConn, t, actualPort, finalAppAddr, pm.synchronous, pm.mapping, pm.loadIncomingOpts); err != nil {
+		if err := grpc.RecordIncoming(grpcCtx, logger, newReplayConn(preface, clientConn), upConn, t, actualPort, finalAppAddr, pm.synchronous, pm.mapping, pm.loadIncomingOpts, pm.grpcSample()); err != nil {
 			utils.LogError(logger, err, "failed to record the gRPC connection")
 		}
 	} else {

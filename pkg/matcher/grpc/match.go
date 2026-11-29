@@ -35,6 +35,9 @@ type matchOptions struct {
 	// console is where the comparison's lines go (WithConsole); nil, the
 	// default, prints nothing.
 	console io.Writer
+	// autoHeaderNoise forgives value drift on per-call volatile metadata
+	// (WithAutoHeaderNoise).
+	autoHeaderNoise bool
 }
 
 // out is o's console, io.Discard for none.
@@ -104,6 +107,16 @@ func WithAssessmentDecoder(decode func(expected, actual string) (expJSON, actJSO
 // process.
 func WithWarnOnce(first func(key string) bool) MatchOption {
 	return func(o *matchOptions) { o.warnOnce = first }
+}
+
+// WithAutoHeaderNoise forgives a VALUE difference on response metadata the
+// server mints fresh on every call (the date, request and correlation ids,
+// distributed-trace ids: models.IsVolatileResponseHeader), as the HTTP
+// matcher's option of the same name does for an HTTP answer's headers.
+// Presence is still asserted: one only one side carries stays a difference.
+// Off unless the caller asks.
+func WithAutoHeaderNoise(enabled bool) MatchOption {
+	return func(o *matchOptions) { o.autoHeaderNoise = enabled }
 }
 
 // WithoutPassLine says the caller has already failed the test case on its
@@ -259,6 +272,27 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		result.HeadersResult = append(result.HeadersResult, headerResult)
 	}
 
+	// The rest of the answer's metadata, as an HTTP answer's headers are
+	// compared: every custom header and trailer the recording carries, and
+	// grpc-message, the status message. A Trailers-Only recording (one header
+	// block that ended the call, grpc-status in it) has no headers apart from
+	// its trailers: grpc-go hands that block to its caller as the trailers,
+	// so it is compared there, once.
+	//
+	// A recording with no grpc-status anywhere lost its trailers to the
+	// recorder (keploy before v3.6.148 did, for trailers split across
+	// CONTINUATION frames): what the answer's trailers carry has nothing to
+	// be compared with, so only its status is (below).
+	trailerRows := map[string]int{}
+	expectedTrailers := expectedResp.TrailersAsRead().OrdinaryHeaders
+	if _, trailersOnly := expectedResp.Headers.OrdinaryHeaders["grpc-status"]; !trailersOnly {
+		compareMetadata(false, expectedResp.Headers.OrdinaryHeaders, actualResp.Headers.OrdinaryHeaders, differences, &result.HeadersResult, headerRows)
+	}
+	if _, kept := expectedTrailers["grpc-status"]; kept {
+		compareMetadata(true, expectedTrailers, actualResp.Trailers.OrdinaryHeaders, differences, &result.TrailerResult, trailerRows)
+		compareStatusMessage(expectedTrailers, actualResp.Trailers.OrdinaryHeaders, differences, &result.TrailerResult, trailerRows)
+	}
+
 	// Handle noise configuration first - needed for JSON comparison
 	noise := tc.Noise
 
@@ -361,7 +395,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		if why := grpcPatternWhy(field, pats, diff); why != "" {
 			patternWhys = append(patternWhys, why)
 			keptPaths[path] = true
-			if strings.HasPrefix(path, "headers.") {
+			if strings.HasPrefix(path, "headers.") || strings.HasPrefix(path, "trailers.") {
 				keptHeader = true
 			} else {
 				keptField = true
@@ -377,8 +411,35 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		if i, ok := headerRows[path]; ok {
 			result.HeadersResult[i].Normal = true
 		}
+		if i, ok := trailerRows[path]; ok {
+			result.TrailerResult[i].Normal = true
+		}
 	}
 	sort.Strings(patternWhys)
+
+	// A value the server mints fresh on every call (the date, a request or
+	// trace id) is forgiven, as the HTTP matcher forgives it
+	// (WithAutoHeaderNoise): only a value that differs on both sides, never
+	// one only one side carries, and never one the user's own pattern kept.
+	if mo.autoHeaderNoise {
+		for path, diff := range differences {
+			if !isMetadataDiffKey(path) || keptPaths[path] || diff.missing {
+				continue
+			}
+			name := path[strings.LastIndex(path, ".")+1:]
+			row, inRow := headerRows[path], true
+			rows := result.HeadersResult
+			if strings.HasPrefix(path, "trailers.") {
+				row, inRow = trailerRows[path]
+				rows = result.TrailerResult
+			}
+			if !inRow || rows[row].Expected.Value == nil || rows[row].Actual.Value == nil || !models.IsVolatileResponseHeader(name) {
+				continue
+			}
+			delete(differences, path)
+			rows[row].Normal = true
+		}
+	}
 
 	// A content-type noise left standing is a changed header: the body may
 	// no longer be the protobuf the call returns.
@@ -425,6 +486,16 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	if _, kept := differences["headers.pseudo_headers.:status"]; kept && !keptPaths["headers.pseudo_headers.:status"] {
 		currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
 		currentCategories = append(currentCategories, models.HeaderChanged)
+	}
+	// A custom header or trailer, or grpc-message, that differs, the user's
+	// pattern aside (graded with the patterns below): a changed header, as
+	// the HTTP matcher grades one.
+	for path := range differences {
+		if isMetadataDiffKey(path) && !keptPaths[path] {
+			currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
+			currentCategories = append(currentCategories, models.HeaderChanged)
+			break
+		}
 	}
 	// reorderedOnly: every message whose difference stands differs only in a
 	// repeated field's order, and the stream has as many messages as
@@ -552,6 +623,9 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 						// Any other body differences
 						logDiffs.PushBodyDiff(diff.Expected, diff.Actual, bodyNoise)
 					}
+				} else if isMetadataDiffKey(path) {
+					// A custom trailer, or grpc-message.
+					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, headerNoise)
 				} else if strings.HasPrefix(path, "trailers.") && provenswitch.On() {
 					// Under the proven switch a test that fails on its
 					// grpc-status alone shows it, not an empty diff.
@@ -821,9 +895,22 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		}
 		pats, found := bodyNoise[strings.Join(fields, ".")]
 		return path, pats, found
-	case "headers":
+	case "headers", "trailers":
+		// A trailer is metadata as a header is: one noise entry,
+		// header.<name>, excuses the name in either block. (grpc-status is
+		// compared after noise is applied, so no entry reaches it.)
+		// Resolved as the HTTP matcher resolves a header's entry
+		// (CompareHeaders: matcher.SubstringKeyMatch), so one global header
+		// entry names the same headers on an HTTP and a gRPC answer.
 		name := pathParts[len(pathParts)-1]
-		pats, found := headerNoise[name]
+		pats, found := matcher.SubstringKeyMatch(name, headerNoise)
+		if !found {
+			// The whole-section entry (noise header: [] or "*") excuses every
+			// header, as the HTTP matcher's does.
+			if _, all := headerNoise["header"]; all {
+				return "header." + name, nil, true
+			}
+		}
 		return "header." + name, pats, found
 	}
 	return "", nil, false

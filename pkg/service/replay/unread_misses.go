@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
@@ -394,7 +395,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		// The recording's status stands in with its trailers, a
 		// Trailers-Only answer's from its one header block, which the
 		// app's headers have just replaced.
-		start.Trailers = view.GrpcResp.TrailersAsRead()
+		start.Trailers = grpcMatcher.AsClientReads(view.GrpcResp.TrailersAsRead())
 		probe := start
 		if same, _ := r.compareGRPCResp(view, &probe, testSetID, false, true); same {
 			return nil, false

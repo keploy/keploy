@@ -1595,13 +1595,24 @@ func (r *Report) addStatusCodeDiffs(test models.TestResult, logDiffs *matcherUti
 	return nil
 }
 
-// addHeaderDiffs adds header differences to the diff printer
+// addHeaderDiffs adds header differences to the diff printer: an answer's
+// headers, and a gRPC answer's trailers (grpc-message among them), named
+// "trailer <name>" so the two blocks cannot be confused.
 func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
 	for _, headerResult := range test.Result.HeadersResult {
 		if !headerResult.Normal {
 			actualValue := strings.Join(headerResult.Actual.Value, ", ")
 			expectedValue := strings.Join(headerResult.Expected.Value, ", ")
 			logDiffs.PushHeaderDiff(expectedValue, actualValue, headerResult.Actual.Key, nil)
+		}
+	}
+	for _, tr := range test.Result.TrailerResult {
+		if !tr.Normal {
+			key := tr.Expected.Key
+			if key == "" {
+				key = tr.Actual.Key
+			}
+			logDiffs.PushHeaderDiff(strings.Join(tr.Expected.Value, ", "), strings.Join(tr.Actual.Value, ", "), "trailer "+key, nil)
 		}
 	}
 	return nil

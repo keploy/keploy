@@ -2,11 +2,14 @@ package report
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/config"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 func grpcStatusFailure(expected, actual int) models.TestResult {
@@ -92,5 +95,40 @@ func TestTheFullReportShowsTheStatusAsTheTableDoes(t *testing.T) {
 	}
 	if out := buf.String(); !strings.Contains(out, "one of 5, 7") || !strings.Contains(out, "0 (OK)") {
 		t.Fatalf("--full status:\n%s", out)
+	}
+}
+
+// A gRPC test that failed on a trailer (grpc-message, a custom one) says so
+// in JUnit and in the full report, named as a trailer: before, the failure
+// carried no reason in either.
+func TestAGrpcTrailerChangeIsShownInJUnitAndTheFullReport(t *testing.T) {
+	tr := models.TestResult{
+		Kind:   models.GRPC_EXPORT,
+		Status: models.TestStatusFailed,
+		Name:   "get-order",
+		Result: models.Result{
+			StatusCode: models.IntResult{Normal: true, Expected: 5, Actual: 5},
+			TrailerResult: []models.HeaderResult{
+				{Normal: false, Expected: models.Header{Key: "grpc-message", Value: []string{"no such order"}}, Actual: models.Header{Key: "grpc-message", Value: []string{"order gone"}}},
+				{Normal: true, Expected: models.Header{Key: "x-same", Value: []string{"1"}}, Actual: models.Header{Key: "x-same", Value: []string{"1"}}},
+				{Normal: false, Expected: models.Header{Key: "x-checksum", Value: []string{"abc"}}},
+			},
+		},
+	}
+	f := failureOf(tr, false)
+	if f == nil || !strings.Contains(f.Text, `trailer grpc-message: expected "no such order", got "order gone"`) ||
+		!strings.Contains(f.Text, `trailer x-checksum: expected "abc", got ""`) || strings.Contains(f.Text, "x-same") {
+		t.Fatalf("junit failure: %+v", f)
+	}
+
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+	var sb strings.Builder
+	if err := r.renderSingleFullBodyFailedTest(context.Background(), &sb, tr); err != nil {
+		t.Fatalf("renderSingleFullBodyFailedTest: %v", err)
+	}
+	for _, want := range []string{"trailer grpc-message", "no such order", "order gone", "trailer x-checksum"} {
+		if !strings.Contains(sb.String(), want) {
+			t.Fatalf("the full report does not show %q:\n%s", want, sb.String())
+		}
 	}
 }

@@ -35,10 +35,24 @@ type callWindows struct {
 	// stopped: the connection's calls are all handled, or its parser gave
 	// up on it; no window opens any more. Under mu.
 	stopped bool
+	// sample, when set, is the recording's sampling (--enable-sampling): a
+	// slot of the concurrent captures it allows, taken without waiting as a
+	// call opens, or ok false when they are all taken. An HTTP/1.x ingress
+	// takes one per connection; a gRPC connection carries every call of a
+	// client for hours, so each call takes its own. slots holds the release
+	// of each call that took one, until its capture is done (release);
+	// sampledOut the calls that found none, which are forwarded and not
+	// recorded. Under mu.
+	sample     func() (release func(), ok bool)
+	slots      map[uint32]func()
+	sampledOut map[uint32]bool
 }
 
-func newCallWindows(mgr *syncMock.SyncMockManager, synchronous bool) *callWindows {
-	return &callWindows{mgr: mgr, synchronous: synchronous, open: make(map[uint32]*syncMock.Window)}
+func newCallWindows(mgr *syncMock.SyncMockManager, synchronous bool, sample func() (release func(), ok bool)) *callWindows {
+	return &callWindows{
+		mgr: mgr, synchronous: synchronous, open: make(map[uint32]*syncMock.Window),
+		sample: sample, slots: make(map[uint32]func()), sampledOut: make(map[uint32]bool),
+	}
 }
 
 // started opens, at, the window of each call whose request b, the client's
@@ -56,6 +70,13 @@ func (c *callWindows) started(b []byte, at time.Time, paused bool) {
 			continue
 		}
 		c.open[id] = w
+		if c.sample != nil {
+			if release, ok := c.sample(); ok {
+				c.slots[id] = release
+			} else {
+				c.sampledOut[id] = true
+			}
+		}
 		c.mu.Unlock()
 		if c.synchronous && !paused {
 			c.mgr.SetFirstRequestSignaled()
@@ -73,21 +94,52 @@ func (c *callWindows) take(id uint32) *syncMock.Window {
 	return w
 }
 
-// reset ends the window of stream id's call, which was reset before it was
-// complete: no test case is built of it.
-func (c *callWindows) reset(id uint32) {
-	c.take(id).Close()
+// unsampled reports whether stream id's call found no sampling slot as it
+// opened: it is forwarded, not recorded.
+func (c *callWindows) unsampled(id uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.sampledOut[id]
+	delete(c.sampledOut, id)
+	return out
 }
 
-// stop ends every window still open and opens none from then on.
+// release gives back the sampling slot stream id's call took, if it took
+// one: its capture is done, or it ended without one.
+func (c *callWindows) release(id uint32) {
+	c.mu.Lock()
+	rel := c.slots[id]
+	delete(c.slots, id)
+	delete(c.sampledOut, id)
+	c.mu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+// reset ends the window of stream id's call, which was reset before it was
+// complete: no test case is built of it, and its sampling slot is free.
+func (c *callWindows) reset(id uint32) {
+	c.take(id).Close()
+	c.release(id)
+}
+
+// stop ends every window still open and opens none from then on; every
+// sampling slot still held is given back.
 func (c *callWindows) stop() {
 	c.mu.Lock()
 	c.stopped = true
 	open := c.open
 	c.open = make(map[uint32]*syncMock.Window)
+	slots := c.slots
+	c.slots = make(map[uint32]func())
+	c.sampledOut = make(map[uint32]bool)
 	c.mu.Unlock()
 	for _, w := range open {
 		w.Close()
+	}
+	for _, rel := range slots {
+		rel()
 	}
 }
 
