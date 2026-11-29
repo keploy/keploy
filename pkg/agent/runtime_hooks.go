@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // Pinnable is implemented by eBPF maps that support pinning to bpffs.
@@ -62,6 +65,83 @@ var ProxyHook AuxiliaryProxyHook
 
 func RegisterProxyHook(h AuxiliaryProxyHook) {
 	ProxyHook = h
+}
+
+// ErrMockRefused marks an error returned by a mock-admission callback
+// (RegisterMockAdmission) when the agent refuses to ingest a mock. StoreMocks
+// routes answer 422 Unprocessable Entity with {"mock", "code", "error"} when
+// an error wraps it.
+var ErrMockRefused = errors.New("mock refused")
+
+// MockAdmissionError is a structured refusal produced by a mock-admission
+// callback (RegisterMockAdmission) or wrapped around one by AdmitMock. It
+// unwraps to ErrMockRefused and carries the mock name, machine-readable refusal
+// code, and human-readable text for the 422 response body.
+type MockAdmissionError struct {
+	Mock string
+	Code string
+	Err  error
+}
+
+func (e *MockAdmissionError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	if e.Code != "" {
+		return e.Code
+	}
+	return ErrMockRefused.Error()
+}
+
+func (e *MockAdmissionError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrMockRefused, e.Err}
+	}
+	return []error{ErrMockRefused}
+}
+
+var mockAdmission atomic.Pointer[func(*models.Mock) error]
+
+// RegisterMockAdmission registers fn to validate every mock the agent ingests
+// through /storemocks and the batched /storemocks/batch routes. Passing nil
+// clears any previously registered callback.
+func RegisterMockAdmission(fn func(*models.Mock) error) {
+	if fn == nil {
+		mockAdmission.Store(nil)
+		return
+	}
+	mockAdmission.Store(&fn)
+}
+
+// AdmitMock runs the registered mock-admission callback (RegisterMockAdmission)
+// on m, if one is registered. Any non-nil error returned by the callback is
+// returned as a *MockAdmissionError (wrapping ErrMockRefused) with Mock filled
+// from m.Name when unset.
+func AdmitMock(m *models.Mock) error {
+	p := mockAdmission.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	err := (*p)(m)
+	if err == nil {
+		return nil
+	}
+	mockName := ""
+	if m != nil {
+		mockName = m.Name
+	}
+	var adm *MockAdmissionError
+	if errors.As(err, &adm) && adm != nil {
+		out := *adm
+		if out.Mock == "" {
+			out.Mock = mockName
+		}
+		return &out
+	}
+	return &MockAdmissionError{
+		Mock: mockName,
+		Err:  err,
+	}
 }
 
 // ActiveIncomingProxy is set when the active incoming proxy implementation is registered.

@@ -1373,6 +1373,21 @@ func (a *Agent) loadAsyncIntoProxy(asyncMocks []*models.Mock) {
 // them). Do NOT introduce a deep copy here unless a concrete
 // mutation-safety regression lands first.
 func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfiltered []*models.Mock) error {
+	for _, m := range filtered {
+		if m != nil {
+			if err := coreAgent.AdmitMock(m); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range unfiltered {
+		if m != nil {
+			if err := coreAgent.AdmitMock(m); err != nil {
+				return err
+			}
+		}
+	}
+
 	storage := &ClientMockStorage{
 		filtered:   make([]*models.Mock, len(filtered)),
 		unfiltered: make([]*models.Mock, len(unfiltered)),
@@ -1650,6 +1665,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			return failStream(fmt.Errorf("storemocks stream: decode mock %d/%d: %w", i+1, total, err))
 		}
 		mock := &m
+		if err := coreAgent.AdmitMock(mock); err != nil {
+			return failStream(err)
+		}
 		// Its place in the set as sent, kept whichever tier holds it below
 		// (models.TestModeInfo.LoadSeq).
 		mock.TestModeInfo.LoadSeq = uint32(i + 1)

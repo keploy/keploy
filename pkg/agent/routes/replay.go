@@ -231,6 +231,10 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := streamer.StoreMocksStream(r.Context(), header, dec); err != nil {
+		if refused, ok := mockRefusedPayload(err); ok {
+			writeBatchedJSON(w, r, http.StatusUnprocessableEntity, refused)
+			return
+		}
 		writeErr(http.StatusInternalServerError, err)
 		return
 	}
