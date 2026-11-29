@@ -635,20 +635,52 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// nothing here reads or writes template values.
 
 	reqBody := []byte(tc.HTTPReq.Body)
-	var err error
+	var (
+		streamBody    io.ReadCloser
+		streamBodyLen int64 = -1
+		streamGetBody func() (io.ReadCloser, error)
+		err           error
+	)
 
-	// A body kept beside the test case (over 1 MB) is read back from its
-	// recording, cfg.KeployPath, and only from inside it (ReadRecordingFile).
+	contentType := tc.HTTPReq.Header["Content-Type"]
+	isMultipartForm := strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/form-data") && len(tc.HTTPReq.Form) > 0
+	hasContentEncoding := tc.HTTPReq.Header["Content-Encoding"] != ""
+
+	// A body kept beside the test case (over 1 MB) is opened from its
+	// recording, cfg.KeployPath, and only from inside it. When no re-encoding
+	// is needed, stream directly from disk (O(64 KiB) RAM) instead of reading
+	// the entire file into []byte.
 	if tc.HTTPReq.BodyRef.Path != "" {
-		bodyData, readErr := ReadRecordingFile(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
-		if readErr != nil {
-			utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
-			return nil, readErr
+		if !hasContentEncoding && !isMultipartForm {
+			lfb, sz, readErr := newLazyFileBody(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
+			if readErr != nil {
+				utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
+				return nil, readErr
+			}
+			if sz > 0 {
+				streamBody = lfb
+				streamBodyLen = sz
+				bodyPath := tc.HTTPReq.BodyRef.Path
+				streamGetBody = func() (io.ReadCloser, error) {
+					b, _, err := newLazyFileBody(cfg.KeployPath, bodyPath)
+					return b, err
+				}
+			}
+			reqBody = nil
+			logger.Debug("streaming request body from asset file",
+				zap.String("path", tc.HTTPReq.BodyRef.Path),
+				zap.Int64("size", sz))
+		} else {
+			bodyData, readErr := ReadRecordingFile(cfg.KeployPath, tc.HTTPReq.BodyRef.Path)
+			if readErr != nil {
+				utils.LogError(logger, readErr, "failed to read the request body kept beside the test case")
+				return nil, readErr
+			}
+			reqBody = bodyData
+			logger.Debug("loaded request body from asset file",
+				zap.String("path", tc.HTTPReq.BodyRef.Path),
+				zap.Int("size", len(bodyData)))
 		}
-		reqBody = bodyData
-		logger.Debug("loaded request body from asset file",
-			zap.String("path", tc.HTTPReq.BodyRef.Path),
-			zap.Int("size", len(bodyData)))
 	}
 
 	// If form field values were offloaded to asset files (>1MB) and they were not actual files (json,html,xml,txt etc...), load them back
@@ -676,9 +708,28 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		}
 	}
 
-	// Build multipart body if needed
-	contentType := tc.HTTPReq.Header["Content-Type"]
-	if strings.HasPrefix(contentType, "multipart/form-data") && len(tc.HTTPReq.Form) > 0 {
+	// Build multipart body if needed. When no Content-Encoding re-compression is
+	// requested, stream directly from disk via io.Pipe with exact Content-Length
+	// so multi-hundred-MiB uploads replay with O(128 KiB) RAM.
+	if isMultipartForm && !hasContentEncoding {
+		logger.Debug("building streaming multipart body",
+			zap.Int("form_fields", len(tc.HTTPReq.Form)),
+			zap.String("content_type", contentType),
+		)
+		lmb, mpContentType, mpLen, mpErr := buildStreamingMultipartPlan(cfg.KeployPath, tc.HTTPReq.Form, logger)
+		if mpErr != nil {
+			return nil, mpErr
+		}
+		logger.Debug("multipart body planned", zap.Int64("body_len", mpLen), zap.String("content_type", mpContentType))
+		streamBody = lmb
+		streamBodyLen = mpLen
+		streamGetBody = func() (io.ReadCloser, error) {
+			return lmb.clone(), nil
+		}
+		reqBody = nil
+		tc.HTTPReq.Header["Content-Type"] = mpContentType
+		delete(tc.HTTPReq.Header, "Content-Length")
+	} else if isMultipartForm {
 		var body bytes.Buffer
 		writer := multipart.NewWriter(&body)
 		logger.Debug("building multipart body",
@@ -801,12 +852,29 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	}
 	testURL = PublishedTarget(ctx, cfg, tc.HTTPReq.URL, testURL, appPort, true)
 
-	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewBuffer(reqBody))
+	var reqBodyReader io.Reader
+	if streamBody != nil {
+		reqBodyReader = streamBody
+	} else {
+		reqBodyReader = bytes.NewBuffer(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, reqBodyReader)
 	if err != nil {
+		if streamBody != nil {
+			_ = streamBody.Close()
+		}
 		// Its error quotes the test's URL: withheld in the line, kept for
 		// the test's report.
 		utils.LogError(logger, utils.WithholdInput(err), "failed to create a http request from the yaml document")
 		return nil, err
+	}
+	if streamBody != nil {
+		if streamBodyLen >= 0 {
+			req.ContentLength = streamBodyLen
+		}
+		if streamGetBody != nil {
+			req.GetBody = streamGetBody
+		}
 	}
 	req.Header = ToWireHTTPHeader(tc.HTTPReq.Header, tc.HTTPReq.HeaderLineLengths)
 	req.ProtoMajor = tc.HTTPReq.ProtoMajor

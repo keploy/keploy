@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -197,8 +198,39 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	decodes := &decodeRoom{fn: DecodeReserve(ctx)}
 	defer decodes.giveBack()
 
-	var reqBody []byte
-	if req.Body != nil { // Read
+	var (
+		reqBody    []byte
+		reqDecoded int
+		formData   []models.FormData
+		sent       bool // the test case was handed on t
+	)
+	contentType := req.Header.Get("Content-Type")
+	isMultipartCT := strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/form-data")
+	isStreamingMultipart := req.Body != nil &&
+		req.Header.Get("Content-Encoding") == "" &&
+		isMultipartCT
+
+	if isStreamingMultipart {
+		// IsFiltered inspects only headers/URL/method, so check it before
+		// streaming a potentially multi-hundred-MiB multipart body to disk.
+		if IsFiltered(logger, req, opts) {
+			_ = req.Body.Close()
+			logger.Debug("The request is a filtered request")
+			return
+		}
+		if strings.Contains(contentType, ";") {
+			req.Header.Set("Content-Type", "multipart/form-data")
+		}
+		cr := &countingBodyReader{r: req.Body}
+		formData = ExtractFormDataFromReader(logger, cr, contentType)
+		reqDecoded = int(cr.n)
+		_ = req.Body.Close()
+		defer func() {
+			if !sent {
+				RemoveFormFiles(logger, formData)
+			}
+		}()
+	} else if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
@@ -237,30 +269,29 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		return
 	}
 
-	if IsFiltered(logger, req, opts) {
-		logger.Debug("The request is a filtered request")
-		return
-	}
-	// The request body decoded, before it is taken apart below: what
-	// BodiesDecoded is told the test case holds of it, at most.
-	reqDecoded := len(reqBody)
-	var formData []models.FormData
-	sent := false // the test case was handed on t
-	if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, ";")
-		if len(parts) > 1 {
-			req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
+	if !isStreamingMultipart {
+		if IsFiltered(logger, req, opts) {
+			logger.Debug("The request is a filtered request")
+			return
 		}
-		formData = ExtractFormData(logger, reqBody, contentType)
-		reqBody = []byte{}
-		// The files the parts were written to are the test case's: the
-		// stream it is sent on deletes them (routes/record.go). One left out
-		// below is sent nowhere, and nothing else knows of its files.
-		defer func() {
-			if !sent {
-				RemoveFormFiles(logger, formData)
+		// The request body decoded, before it is taken apart below: what
+		// BodiesDecoded is told the test case holds of it, at most.
+		reqDecoded = len(reqBody)
+		if isMultipartCT {
+			if strings.Contains(contentType, ";") {
+				req.Header.Set("Content-Type", "multipart/form-data")
 			}
-		}()
+			formData = ExtractFormData(logger, reqBody, contentType)
+			reqBody = []byte{}
+			// The files the parts were written to are the test case's: the
+			// stream it is sent on deletes them (routes/record.go). One left out
+			// below is sent nowhere, and nothing else knows of its files.
+			defer func() {
+				if !sent {
+					RemoveFormFiles(logger, formData)
+				}
+			}()
+		}
 	}
 
 	if resp.Header.Get("Content-Encoding") != "" {
@@ -673,28 +704,42 @@ func RemoveFormFiles(logger *zap.Logger, forms []models.FormData) {
 	}
 }
 
+type countingBodyReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingBodyReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []models.FormData {
-	boundary := ""
-	if strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, "boundary=")
-		if len(parts) > 1 {
-			boundary = strings.TrimSpace(parts[1])
-		} else {
-			utils.LogError(logger, nil, "Invalid multipart/form-data content type")
-			return nil
-		}
+	return ExtractFormDataFromReader(logger, bytes.NewReader(body), contentType)
+}
+
+// ExtractFormDataFromReader streams a multipart/form-data body directly from r,
+// writing file parts straight to temp files with a 64 KiB copy buffer so large
+// uploads never buffer the entire request body in RAM.
+func ExtractFormDataFromReader(logger *zap.Logger, r io.Reader, contentType string) []models.FormData {
+	mediaType, params, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		utils.LogError(logger, parseErr, "Invalid multipart/form-data content type")
+		return nil
 	}
-	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	boundary := params["boundary"]
+	reader := multipart.NewReader(r, boundary)
 	var formData []models.FormData
+	copyBuf := make([]byte, 64*1024)
 
 	for {
 		part, err := reader.NextPart()
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
-			utils.LogError(logger, err, "Error reading part")
-			continue
+			if !errors.Is(err, io.EOF) {
+				utils.LogError(logger, err, "Error reading part")
+			}
+			break
 		}
 		key := part.FormName()
 		if key == "" {
@@ -713,7 +758,7 @@ func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []mode
 				continue
 			}
 			tempPath := file.Name()
-			_, err = io.Copy(file, part)
+			_, err = io.CopyBuffer(file, part, copyBuf)
 			if err != nil {
 				utils.LogError(logger, err, "Error copying part to temp file")
 				if cerr := file.Close(); cerr != nil {
@@ -735,10 +780,16 @@ func ExtractFormData(logger *zap.Logger, body []byte, contentType string) []mode
 			paths = append(paths, tempPath)
 			fileNames = append(fileNames, fileName)
 		} else {
-
-			value, err := io.ReadAll(part)
+			// Bound non-file text parts so a huge non-file field inside a
+			// disk-spooled multipart upload cannot allocate unbounded RAM.
+			value, err := io.ReadAll(io.LimitReader(part, int64(MaxTestCaseSize)+1))
 			if err != nil {
 				utils.LogError(logger, err, "Error reading part value")
+				continue
+			}
+			if len(value) > MaxTestCaseSize {
+				logger.Warn("multipart non-file field exceeds MaxTestCaseSize, skipping field value",
+					zap.String("key", key), zap.Int("limit_bytes", MaxTestCaseSize))
 				continue
 			}
 			values = append(values, string(value))
