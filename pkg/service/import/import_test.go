@@ -3,6 +3,8 @@ package postmanimport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -924,4 +926,19 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 	if !strings.Contains(curl, "https://example.test/users") {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
+}
+
+func TestCaptureMissingResponseWithCanceledContext(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("capture sent a request after cancellation")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	importer := NewPostmanImporter(ctx, zap.NewNop())
+	item := TestData{Request: PostmanRequest{Method: http.MethodGet, URL: server.URL}}
+	require.ErrorIs(t, importer.processEmptyResponse(&item, nil, ""), context.Canceled)
+	require.Empty(t, item.Response)
 }
