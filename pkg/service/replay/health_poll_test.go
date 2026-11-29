@@ -633,3 +633,50 @@ func TestHttpHealthPoll_BoundsDialAndTLSHandshake(t *testing.T) {
 		t.Fatalf("expected TLS handshake stall to time out around %v, took %v", healthProbeTimeout, elapsed)
 	}
 }
+
+// TestHttpHealthPoll_BoundsBodyDrainAfterAnswer: once the app has answered
+// (status line and headers in), draining its body is bounded by
+// healthProbeTimeout. A 2xx whose body never ends is ready at once, not at the
+// poll ceiling, and a non-2xx whose body never ends lets the next poll go, on
+// a new connection.
+func TestHttpHealthPoll_BoundsBodyDrainAfterAnswer(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{"2xx with an endless body is ready", http.StatusOK, true},
+		{"non-2xx with an endless body is not, and lets the next poll go", http.StatusServiceUnavailable, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(row.status)
+				_, _ = w.Write([]byte("partial"))
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+			defer healthClient.CloseIdleConnections()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			start := time.Now()
+			got := httpHealthPoll(ctx, srv.URL)
+			elapsed := time.Since(start)
+			if got != row.want {
+				t.Fatalf("httpHealthPoll = %v, want %v", got, row.want)
+			}
+			if elapsed > healthProbeTimeout+5*time.Second {
+				t.Fatalf("the drain of an endless body held the poll %v; want it bounded near %v, never the poll's ceiling", elapsed, healthProbeTimeout)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("the poll ran to its ceiling: %v", ctx.Err())
+			}
+		})
+	}
+}

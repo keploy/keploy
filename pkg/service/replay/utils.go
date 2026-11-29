@@ -84,16 +84,22 @@ func newHealthClient() *http.Client {
 // that then race with the first replayed tests (polluting per-test dedup
 // coverage and consuming per-test mocks).
 //
-// The response body is fully drained (io.Copy to io.Discard) before Close so the underlying
+// The response body is drained (io.Copy to io.Discard) before Close so the underlying
 // TCP connection can be returned to healthClient's keep-alive pool and reused by the
 // next poll iteration. Without the drain, net/http treats the connection as dirty and opens
 // a new socket every 500ms, which is pure overhead against an endpoint we are going to hit
-// many times in a row.
+// many times in a row. The drain begins once the app has answered (its status line and
+// headers are in), so it is bounded by healthProbeTimeout: a body that never ends or
+// trickles (a streamed answer, an HTTP/1.1 answer with no length on a connection the
+// server keeps open) cannot hold the poll to its ceiling, and a body cut there only costs
+// the connection, never a request still waiting for its answer.
 func httpHealthPoll(ctx context.Context, url string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
 	}
@@ -101,11 +107,10 @@ func httpHealthPoll(ctx context.Context, url string) bool {
 	if err != nil {
 		return false
 	}
-	defer func() {
-		// Drain first, then close — enables HTTP keep-alive reuse across poll iterations.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	drainBound := time.AfterFunc(healthProbeTimeout, cancel)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	drainBound.Stop()
+	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
