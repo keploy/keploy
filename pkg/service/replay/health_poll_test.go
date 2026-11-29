@@ -2,9 +2,11 @@ package replay
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -398,5 +400,236 @@ func TestAStopDuringTheHealthPollIsNotReportedAsItsTimeout(t *testing.T) {
 	}
 	if n := logs.FilterMessageSnippet("has not answered 2xx within the poll timeout").Len(); n != 0 {
 		t.Errorf("a stop during the health poll was reported as its timeout: %v", logs.All())
+	}
+}
+
+// TestWaitForAppReady_SlowFirstHealthResponseDoesNotAbandonRequest guards
+// against piling up abandoned health-check requests inside a slow-booting app
+// (such as Dropwizard/Jetty or Spring/Tomcat binding its port before servlets
+// finish initializing under load). When a connected GET takes longer than
+// healthProbeTimeout (1s) to answer, canceling and retrying leaves the earlier
+// request queued in the server so it can execute concurrently with the first
+// replayed tests and pollute per-test dedup coverage or consume per-test mocks.
+func TestWaitForAppReady_SlowFirstHealthResponseDoesNotAbandonRequest(t *testing.T) {
+	var hits atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	releaseAbandoned := make(chan struct{})
+	secondArrived := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+
+		if n == 1 {
+			// Hold longer than healthProbeTimeout + healthPollInterval (1.5s) to
+			// mimic slow first-request servlet initialization. If the poller
+			// abandons this request at 1s and retries at 1.5s, request 2 arrives
+			// while request 1 is still in flight; keep request 1 held until the
+			// test observes the overlap after waitForAppReady returns.
+			select {
+			case <-time.After(healthProbeTimeout + 2*healthPollInterval):
+			case <-secondArrived:
+				<-releaseAbandoned
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if n == 2 {
+			close(secondArrived)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer close(releaseAbandoned)
+
+	cfg := newCfg(srv.URL, 5*time.Second)
+	ok := waitForAppReady(context.Background(), zap.NewNop(), cfg, httpProbeTarget{})
+	inFlightAtReturn := inFlight.Load()
+
+	if !ok {
+		t.Fatalf("expected waitForAppReady to return true once the slow first health probe succeeds")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 health probe request for a slow-booting server, got %d (maxInFlight=%d, inFlightAtReturn=%d)", got, maxInFlight.Load(), inFlightAtReturn)
+	}
+	if inFlightAtReturn != 0 {
+		t.Fatalf("expected 0 in-flight health requests when waitForAppReady returned, got %d", inFlightAtReturn)
+	}
+}
+
+// TestWaitForAppReady_Slow503Then200RetriesCleanly verifies that a slow non-2xx
+// response (> healthProbeTimeout) still retries on the normal cadence without
+// overlapping concurrent health requests.
+func TestWaitForAppReady_Slow503Then200RetriesCleanly(t *testing.T) {
+	var hits atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if n == 1 {
+			time.Sleep(healthProbeTimeout + 200*time.Millisecond)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := newCfg(srv.URL, 5*time.Second)
+	ok := waitForAppReady(context.Background(), zap.NewNop(), cfg, httpProbeTarget{})
+	if !ok {
+		t.Fatalf("expected waitForAppReady to succeed on the second probe after a slow 503")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 health probes (slow 503 then 200), got %d", got)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected at most 1 in-flight health probe at a time, got %d", got)
+	}
+}
+
+// TestWaitForAppReady_UnresponsiveServerHonorsPollCeiling verifies that a server
+// that accepts TCP and never sends an HTTP response still falls back cleanly at
+// HealthPollTimeout without stacking multiple abandoned requests.
+func TestWaitForAppReady_UnresponsiveServerHonorsPollCeiling(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	cfg := newCfg(srv.URL, 300*time.Millisecond)
+	cfg.Test.Delay = 0
+	core, logs := observer.New(zap.InfoLevel)
+
+	start := time.Now()
+	ok := waitForAppReady(context.Background(), zap.New(core), cfg, httpProbeTarget{})
+	elapsed := time.Since(start)
+
+	if !ok {
+		t.Fatalf("expected waitForAppReady to fall back and return true when poll ceiling expires")
+	}
+	if elapsed < 250*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("expected poll ceiling ~300ms, got elapsed=%v", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 probe against an unresponsive server, got %d", got)
+	}
+	if logs.FilterMessageSnippet("health probe timed out").Len() == 0 {
+		t.Fatalf("expected INFO 'health probe timed out' log, entries=%v", logs.All())
+	}
+}
+
+// TestWaitForAppReady_CanceledDuringSlowHealthRequest verifies that canceling
+// the parent context while a connected health request is blocked aborts
+// immediately and returns false.
+func TestWaitForAppReady_CanceledDuringSlowHealthRequest(t *testing.T) {
+	started := make(chan struct{})
+	var startOnce sync.Once
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	cfg := newCfg(srv.URL, 10*time.Second)
+	cfg.Test.Delay = 10
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	start := time.Now()
+	ok := waitForAppReady(ctx, zap.NewNop(), cfg, httpProbeTarget{})
+	elapsed := time.Since(start)
+
+	if ok {
+		t.Fatalf("expected waitForAppReady to return false when canceled during a slow health probe")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected immediate return on cancel, got elapsed=%v", elapsed)
+	}
+}
+
+// TestHttpHealthPoll_BoundsDialAndTLSHandshake verifies that keeping connected
+// HTTP requests alive still bounds TCP dial and TLS handshake stalls to
+// healthProbeTimeout so a stalled handshake retries cleanly instead of wedging
+// the entire poll window.
+func TestHttpHealthPoll_BoundsDialAndTLSHandshake(t *testing.T) {
+	tr, ok := healthClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected healthClient.Transport to be *http.Transport, got %T", healthClient.Transport)
+	}
+	if tr.DialContext == nil {
+		t.Fatalf("expected healthClient DialContext to be configured")
+	}
+	if tr.TLSHandshakeTimeout != healthProbeTimeout {
+		t.Fatalf("expected healthClient TLSHandshakeTimeout=%v, got %v", healthProbeTimeout, tr.TLSHandshakeTimeout)
+	}
+
+	// Accept TCP on loopback and never complete the TLS ServerHello: httpHealthPoll
+	// must fail around healthProbeTimeout (1s) instead of waiting for the 10s parent ctx.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		<-done
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	got := httpHealthPoll(ctx, "https://"+ln.Addr().String()+"/healthz")
+	elapsed := time.Since(start)
+
+	if got {
+		t.Fatalf("expected false from stalled TLS handshake")
+	}
+	if elapsed > healthProbeTimeout+2*time.Second {
+		t.Fatalf("expected TLS handshake stall to time out around %v, took %v", healthProbeTimeout, elapsed)
 	}
 }
