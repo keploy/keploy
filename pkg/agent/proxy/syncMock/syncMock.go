@@ -1372,6 +1372,41 @@ const outQueueMaxBytes int64 = 64 << 20
 // of theirs costs one test. The process's bound is the same either way.
 const outQueueSharedRoom int64 = 16 << 20
 
+// outQueueMaxBytesOverride optionally raises the process-wide output queue
+// byte bound above the 64 MiB default (outQueueMaxBytes). A zero value means
+// use the default.
+var outQueueMaxBytesOverride atomic.Int64
+
+// SetOutQueueMaxBytes sets the process-wide byte bound for queued output mocks
+// across all SyncMockManager instances. Passing n <= 0 resets to the default
+// (64 MiB). Positive values below the 64 MiB floor are clamped up to 64 MiB.
+func SetOutQueueMaxBytes(n int64) {
+	if n <= 0 {
+		outQueueMaxBytesOverride.Store(0)
+		return
+	}
+	if n < outQueueMaxBytes {
+		n = outQueueMaxBytes
+	}
+	outQueueMaxBytesOverride.Store(n)
+}
+
+// OutQueueMaxBytes returns the effective process-wide byte bound for queued
+// output mocks (at least 64 MiB).
+func OutQueueMaxBytes() int64 {
+	if v := outQueueMaxBytesOverride.Load(); v >= outQueueMaxBytes {
+		return v
+	}
+	return outQueueMaxBytes
+}
+
+// outQueueSharedReserve returns the portion of maxBytes reserved for mocks any
+// test may need: one quarter of maxBytes (16 MiB at the 64 MiB floor, scaling
+// proportionally when the bound is raised).
+func outQueueSharedReserve(maxBytes int64) int64 {
+	return maxBytes / 4
+}
+
 // servedToAnyTest reports whether mock, sent for owner, is one no test owns
 // and a replay may serve to any test of its recording: a session's or a
 // connection's (attributedReusable), one with no request time, which no
@@ -1545,14 +1580,15 @@ func (m *SyncMockManager) destKey(dest string) string {
 }
 
 // queueBound is the bytes the out queue may hold with mock, sent for owner,
-// queued on the channel of epoch: outQueueMaxBytes for a mock any test may
-// need, less outQueueSharedRoom for any other, and for one the recording's
+// queued on the channel of epoch: OutQueueMaxBytes() for a mock any test may
+// need, less outQueueSharedReserve for any other, and for one the recording's
 // consumer took a copy of already (neededByNone): no test needs it.
 func (m *SyncMockManager) queueBound(mock *models.Mock, owner string, epoch uint64) int64 {
+	maxB := OutQueueMaxBytes()
 	if m.servedToAnyTest(mock, owner) && !m.neededByNone(mock, epoch) {
-		return outQueueMaxBytes
+		return maxB
 	}
-	return outQueueMaxBytes - outQueueSharedRoom
+	return maxB - outQueueSharedReserve(maxB)
 }
 
 // sharedLoss is a recording's span of left-out test cases since it lost a
@@ -1911,7 +1947,8 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 		// mock so a shared/startup RAM head can never consume the owned mocks'
 		// metadata reserve while keeping metadata checked against each mock's
 		// own queueBound.
-		ramCap = spillRAMCap(outQueueMaxBytes-outQueueSharedRoom, spillFactory.RAMLimit())
+		maxB := OutQueueMaxBytes()
+		ramCap = spillRAMCap(maxB-outQueueSharedReserve(maxB), spillFactory.RAMLimit())
 	}
 	dropFullLocked := func() MockDrop {
 		epoch := lane.epoch
@@ -3136,7 +3173,7 @@ func (m *SyncMockManager) sayDrop(mock *models.Mock, why string, n uint64) {
 	}
 	ce.Write(append(dropFields(mock, n, why),
 		zap.Duration("stall_bound", m.outStallBound()),
-		zap.Int64("queue_bound_bytes", outQueueMaxBytes),
+		zap.Int64("queue_bound_bytes", OutQueueMaxBytes()),
 	)...)
 }
 
