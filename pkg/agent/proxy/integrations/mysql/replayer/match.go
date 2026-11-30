@@ -2932,6 +2932,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			unknown = unknownStatementsMiss(lost, nil, mysqlCandidates)
 			places = places.or(unknown.places)
 		}
+		// The recording the report names, for its whole-request view: the
+		// partial match, else the first one strict rejected, else the
+		// nearest recorded statement, with the statement the scan resolved
+		// for it.
+		named, namedQuery := bestPartialMock, closestQuery
+		switch {
+		case named != nil:
+		case gate.closestMock != "":
+			named, namedQuery = gate.closestDiff.mock, gate.queries[gate.closestDiff.mock]
+		default:
+			named = nearestMock
+		}
 		miss := &mockMiss{
 			closestQuery:   closestQuery,
 			closestMock:    bestPartialMockName,
@@ -2940,6 +2952,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			candidateCount: mysqlCandidates,
 			matchPhase:     phase,
 			places:         places,
+			closestCommand: recordedCommand(named, namedQuery, req.Header.Type, places),
 		}
 		if unknown != nil {
 			miss.why = unknown.why
