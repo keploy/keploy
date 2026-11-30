@@ -4135,6 +4135,20 @@ type TestCaseFilterSender interface {
 	SendTestCaseFilter(ctx context.Context, params models.MockFilterParams) (requestRead bool, err error)
 }
 
+// FilterAck reports per-call response acknowledgements from an agent's
+// /updatemockparams response headers.
+type FilterAck struct {
+	TestRequestRead         bool
+	AbsentPropagatedApplied bool
+}
+
+// FilterAckSender is an optional extension of the instrumentation a replay
+// talks to the agent through: SendFilterWithAck sends params as
+// UpdateMockParams does and returns the per-call response acknowledgements.
+type FilterAckSender interface {
+	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
+}
+
 // BackgroundRulesReader is an optional extension of the instrumentation a
 // replay talks to the agent through: the background rules the agent said, in
 // its answer to the last staging call, it serves the staged set by

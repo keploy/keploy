@@ -998,6 +998,14 @@ type ActiveWindowCloser interface {
 	CloseActiveTestWindow(testName string)
 }
 
+// AbsentPropagatedHeadersSetter is the optional extension implemented by
+// proxies whose mock manager holds the open test's absent propagated header
+// values (MockFilterParams.AbsentPropagatedHeaders). Every accepted filter call
+// replaces the active map (installing nil whenever a filter opens no test).
+type AbsentPropagatedHeadersSetter interface {
+	SetOpenTestAbsentPropagated(headers map[string]string)
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which

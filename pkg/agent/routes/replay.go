@@ -292,6 +292,10 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
 	}
+	if !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.AbsentPropagatedHeaders) > 0 {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and cannot install absent propagated headers"))
+		return
+	}
 	// Under the proven switch a test case's mock filter a client sends
 	// starts a test: keploy test sends one per test case, before the test
 	// case is sent, so a test case begins with none of the previous test
@@ -373,6 +377,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.svc.(mockWindowSayer); ok {
 		w.Header().Set(models.MockWindowHeader, s.MockWindowOf(updateParamsReq.FilterParams).String())
 	}
+	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

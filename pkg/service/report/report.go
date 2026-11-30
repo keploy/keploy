@@ -479,6 +479,16 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 		return fmt.Errorf("failed to print the skipped tests in printSummary: %w", err)
 	}
 
+	names := make([]string, len(rows))
+	for i, rrow := range rows {
+		names[i] = rrow.name
+	}
+	if absentBlock := absentPropagatedHeadersBlock(names, reports); absentBlock != "" {
+		if _, err := r.out.WriteString(absentBlock); err != nil {
+			return fmt.Errorf("failed to print absent propagated header summary in printSummary: %w", err)
+		}
+	}
+
 	fmt.Fprintln(r.out, "<=========================================>")
 	err := r.out.Flush()
 	if err != nil {
@@ -517,6 +527,44 @@ func skippedTestsBlock(heading string, tests []skippedTest) string {
 	b.WriteString("\n" + heading + "\n")
 	for _, q := range tests {
 		fmt.Fprintf(&b, "\t- %s/%s: %s\n", q.set, q.test, models.SkipReasonOneLine(q.reason))
+	}
+	return b.String()
+}
+
+// absentPropagatedHeadersBlock renders dropped-agent and absent propagated
+// header excusal notices for test sets that carry any such fields; returns ""
+// when none do so legacy report summaries stay byte-identical.
+func absentPropagatedHeadersBlock(names []string, reports map[string]*models.TestReport) string {
+	var b strings.Builder
+	for _, name := range names {
+		rep := reports[name]
+		if rep == nil {
+			continue
+		}
+		if len(rep.DroppedJavaAgents) == 0 && len(rep.ExcusedAbsentHeaders) == 0 &&
+			rep.AbsentHeadersNotApplied == "" && rep.AbsentHeadersNotExcusedReason == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\nPROPAGATED HEADER EXCUSAL:\n")
+		}
+		fmt.Fprintf(&b, "\t%s:\n", name)
+		if len(rep.DroppedJavaAgents) > 0 {
+			fmt.Fprintf(&b, "\t  Dropped Java agent(s): %s\n", strings.Join(rep.DroppedJavaAgents, ", "))
+		}
+		if len(rep.ExcusedAbsentHeaders) > 0 {
+			parts := make([]string, len(rep.ExcusedAbsentHeaders))
+			for i, h := range rep.ExcusedAbsentHeaders {
+				parts[i] = fmt.Sprintf("%s (%d call(s))", h.Name, h.Calls)
+			}
+			fmt.Fprintf(&b, "\t  Excused absent headers: %s\n", strings.Join(parts, ", "))
+		}
+		if rep.AbsentHeadersNotApplied != "" {
+			fmt.Fprintf(&b, "\t  Notice: %s\n", rep.AbsentHeadersNotApplied)
+		}
+		if rep.AbsentHeadersNotExcusedReason != "" {
+			fmt.Fprintf(&b, "\t  Note: %s\n", rep.AbsentHeadersNotExcusedReason)
+		}
 	}
 	return b.String()
 }

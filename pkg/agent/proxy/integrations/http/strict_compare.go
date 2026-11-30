@@ -80,6 +80,9 @@ type strictNoise struct {
 	// each recording (declaredIn): its clock rules are checked as reads of
 	// the clock (clocksWith). The zero value declares none.
 	declaredRules
+	// absent is the store's optional AbsentPropagatedMatcher capability for
+	// deterministic absent-propagated-header excusal.
+	absent integrations.AbsentPropagatedMatcher
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -119,6 +122,9 @@ func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoi
 // recording (declaredIn).
 func (n strictNoise) withSources(db integrations.MockMemDb) strictNoise {
 	n.declaredRules = declaredIn(db)
+	if ap, ok := db.(integrations.AbsentPropagatedMatcher); ok {
+		n.absent = ap
+	}
 	return n
 }
 
@@ -567,7 +573,11 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	}
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody())...)
+	var absentOK func(key, recVal string) bool
+	if k.n.absent != nil {
+		absentOK = k.n.absent.AbsentOK(m)
+	}
+	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
 	out = append(out, k.bodyDiffs(r, input)...)
 	if bgSpans != nil {
 		return append(out, k.clockDiffsIn(ctx, input, m, bgSpans)...)
@@ -611,7 +621,11 @@ func strictDiffOffRoute(input *req, live destination, livePath string, liveQuery
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody())...)
+	var absentOK func(key, recVal string) bool
+	if k.n.absent != nil {
+		absentOK = k.n.absent.AbsentOK(m)
+	}
+	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
@@ -1340,7 +1354,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 // difference; User-Agent by its first product token's name; Authorization by
 // its SigV4 parts, and x-amz-content-sha256 with sent, the body the client
 // sent (strict_sigv4.go).
-func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent []byte) []strictField {
+func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent []byte, absentOK func(key, recVal string) bool) []strictField {
 	recH := make(map[string]string, len(rec))
 	for _, name := range sortedStringKeys(rec) {
 		ln := strings.ToLower(name)
@@ -1379,6 +1393,9 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 		}
 		switch {
 		case !inLive:
+			if absentOK != nil && absentOK(name, rv) {
+				continue
+			}
 			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInLive, Expected: rv})
 			refuse(&f, mismatch.ShapesOf(valueShape(nil, false)), mismatch.ValueShapes{})
 			out = append(out, f)
@@ -1462,6 +1479,38 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 		out = append(out, patternField(field(valueDiff(path, rv, lv))))
 	}
 	return out
+}
+
+// excusedAbsentHeadersForStrict returns the lowercased names of recorded
+// headers absent from live that absentOK excused under strict comparison
+// (skipping host, content-length, keploy*, and patternless header noise).
+func excusedAbsentHeadersForStrict(mock *models.Mock, live http.Header, strictHeaderNoise map[string]bool, absentOK func(key, recVal string) bool) []string {
+	if absentOK == nil || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var excused []string
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || strictHeaderNoise[lk] {
+			continue
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		if absentOK(lk, mock.Spec.HTTPReq.Header[k]) {
+			excused = append(excused, lk)
+		}
+	}
+	return excused
 }
 
 // sameHeaderValue reports whether a header's recorded value (its lines joined

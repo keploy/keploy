@@ -786,6 +786,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 	a.seedConsumedRewinds(params)
 	switch {
 	case ex.Stage:
+		a.setOpenTestAbsentPropagated(nil)
 		staging := params
 		staging.Exact = nil
 		// Exact serving goes on, with no pool, before the stage lands: no
@@ -894,6 +895,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
+		a.setOpenTestAbsentPropagated(params.AbsentPropagatedHeaders)
 		if len(ex.Concurrent) > 0 {
 			return a.serveTestConcurrently(es, ex, owned, open)
 		}
@@ -911,6 +913,10 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
+		// Exact serving's pool call begins no test: replace the active absent
+		// propagated header map with nil before pool/ahead mocks go live so
+		// the previous test's values never leak into between-test calls.
+		a.setOpenTestAbsentPropagated(nil)
 		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
 			return err
 		}

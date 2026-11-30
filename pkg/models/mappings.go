@@ -381,6 +381,29 @@ type Mapping struct {
 	// set recorded with none. Read and kept by each rewrite, whatever the
 	// switch.
 	Rules string `json:"rules,omitempty" yaml:"rules,omitempty" bson:"rules,omitempty"`
+	// PropagatedHeaderStamp records whether the record-time propagated-header
+	// stamper completed for this set. Omitted when unstamped so pre-feature
+	// mappings files round-trip unchanged and older readers ignore it.
+	PropagatedHeaderStamp *PropagatedHeaderStamp `json:"propagatedHeaderStamp,omitempty" yaml:"propagatedHeaderStamp,omitempty" bson:"propagated_header_stamp,omitempty"`
+}
+
+// MetadataPropagatedHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers that
+// matched an owner test's incoming request header value at record time.
+// Keys only; zero values are stored.
+const MetadataPropagatedHeaders = "propagated_headers"
+
+// PropagatedHeaderStampStatusStamped is the PropagatedHeaderStamp.Status value
+// written when the post-record propagated-header stamper finishes cleanly.
+const PropagatedHeaderStampStatusStamped = "stamped"
+
+// PropagatedHeaderStamp is the per-set stamp marker written into Mapping when
+// the post-record propagated-header stamper completes. StampedAt is RFC3339
+// text so JSON, YAML, BSON, and SQL round-trips stay lossless across repos.
+type PropagatedHeaderStamp struct {
+	Status      string `json:"status,omitempty" yaml:"status,omitempty" bson:"status,omitempty"`
+	StampedAt   string `json:"stampedAt,omitempty" yaml:"stampedAt,omitempty" bson:"stamped_at,omitempty"`
+	MarkedMocks int    `json:"markedMocks,omitempty" yaml:"markedMocks,omitempty" bson:"marked_mocks,omitempty"`
 }
 
 // Group is the concurrency group id names, nil when there is none.

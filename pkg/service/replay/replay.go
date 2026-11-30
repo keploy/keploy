@@ -931,6 +931,9 @@ type Replayer struct {
 	// whose request the agent did not say its learn step took
 	// (test_request_read.go).
 	requestsUnread requestsUnread
+	// absentNotApplied tracks whether the current test set sent non-empty
+	// AbsentPropagatedHeaders to an agent that did not acknowledge them.
+	absentNotApplied absentNotAppliedState
 	// wholeSetIdx indexes the current test set's full mock lookup and test
 	// ownership so miss next steps and failure blame lines can name the
 	// recording test/mock across the whole set (whole_set_lookup.go).
@@ -3894,6 +3897,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.setCalls.reset()
 	r.setRunID = testRunID
 	r.requestsUnread.reset()
+	r.absentNotApplied.reset()
 	// Nor are the calls an earlier run of the set missed: a run that ends
 	// before its report is written leaves no misses file naming them as
 	// this run's (outsideTestMisses writes this run's). keploy mock replay's
@@ -7744,21 +7748,26 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		LowRisk:       riskLow,
 		CmdUsed:       r.config.Test.CmdUsed,
 
-		CaptureVerification: captureVerification,
-		Real:                realRun,
-		RealListed:          realListed,
-		RealFailure:         realWhy,
-		UnclaimedCalls:      unclaimed,
-		OutsideTestMisses:   outsideTest,
-		OutsideOnly:         outsideOnly,
-		AppNotStopped:       appNotStopped,
-		Proven:              provenswitch.On(),
-		SetAnswers:          setAnswers,
+		CaptureVerification:     captureVerification,
+		Real:                    realRun,
+		RealListed:              realListed,
+		RealFailure:             realWhy,
+		UnclaimedCalls:          unclaimed,
+		OutsideTestMisses:       outsideTest,
+		OutsideOnly:             outsideOnly,
+		AppNotStopped:           appNotStopped,
+		Proven:                  provenswitch.On(),
+		SetAnswers:              setAnswers,
+		ExcusedAbsentHeaders:    summarizeExcusedAbsentHeaders(allConsumedAcrossCycles),
+		AbsentHeadersNotApplied: r.absentNotApplied.reason(),
+	}
+	reportCtx := context.WithoutCancel(runTestSetCtx)
+	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
+		fin.FinalizeAbsentHeadersReport(reportCtx, testSetID, testReport)
 	}
 	r.noteSetEnd(testReport)
 
 	// final report should have reason for sudden stop of the test run so this should get canceled
-	reportCtx := context.WithoutCancel(runTestSetCtx)
 	err = r.reportDB.InsertReport(reportCtx, testRunID, testSetID, testReport)
 	if err != nil {
 		utils.LogError(r.logger, err, "failed to insert report")
@@ -9097,10 +9106,12 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		ConsumedRegion:              region,
 		StrictMockWindow:            strictMockWindow,
 	}
-	// A test case's opening: the values its request gives, and in record's
-	// full round the request itself (testOpening). nil on the set's staging.
+	// A test case's opening: the values its request gives, its absent
+	// propagated headers, and in record's full round the request itself
+	// (testOpening). nil on the set's staging.
 	if open != nil {
 		params.Variables, params.TestRequest = open.vars, open.request
+		params.AbsentPropagatedHeaders = open.absentPropagated
 	}
 	// Under the proven switch the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool

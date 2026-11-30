@@ -1016,6 +1016,13 @@ type MockFilterParams struct {
 	// LearnEnded (the learn step would read learned recordings as recorded).
 	// nil on every other filter.
 	Learned []MockState `json:"learned,omitempty"`
+
+	// AbsentPropagatedHeaders maps lowercased header names to the open test's
+	// normalized incoming request header value for headers eligible for
+	// absent-propagated-header excusal when a customer -javaagent was dropped.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentPropagatedHeaders map[string]string `json:"absentPropagatedHeaders,omitempty"`
 }
 
 // TestRequest is a keploy test case's own request, as the filter that opens
@@ -1300,6 +1307,16 @@ func (s *MockWindowsSaid) Add(m MockWindowMode) {
 const (
 	TestRequestReadHeader = "X-Keploy-Test-Request"
 	TestRequestRead       = "read"
+)
+
+// AbsentPropagatedHeadersAckHeader is the /updatemockparams response header in
+// which an agent acknowledges that it enforces MockFilterParams.AbsentPropagatedHeaders
+// (installing it on test-opening calls and clearing it on staging/pool calls).
+// An older agent omits this header; when the client sent a non-empty map and
+// receives no ack, it surfaces AbsentHeadersNotApplied on the TestReport.
+const (
+	AbsentPropagatedHeadersAckHeader  = "X-Keploy-Absent-Propagated-Headers"
+	AbsentPropagatedHeadersAckApplied = "applied"
 )
 
 // ClientTestsReadHeader is the /mock response header in which an agent says,

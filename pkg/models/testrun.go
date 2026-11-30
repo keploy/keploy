@@ -99,6 +99,36 @@ type TestReport struct {
 	// before its first test or after its last. They never fail
 	// the set, nor land in UnclaimedCalls. Absent when there is none.
 	SetAnswers []UnmatchedCall `json:"setAnswers,omitempty" yaml:"set_answers,omitempty"`
+	// DroppedJavaAgents lists the redacted -javaagent tokens Keploy stripped
+	// from the replay pod when DroppedJavaAgentsState is checked_dropped.
+	DroppedJavaAgents []string `json:"droppedJavaAgents,omitempty" yaml:"droppedJavaAgents,omitempty"`
+	// DroppedJavaAgentsState is the three-state result of checking whether
+	// Keploy dropped a customer -javaagent from the replay pod:
+	// checked_dropped, checked_none, or unknown.
+	DroppedJavaAgentsState string `json:"droppedJavaAgentsState,omitempty" yaml:"droppedJavaAgentsState,omitempty"`
+	// ExcusedAbsentHeaders summarizes the absent outgoing propagated headers
+	// that actually excused a served call in this run, with call counts.
+	ExcusedAbsentHeaders []ExcusedAbsentHeaderSummary `json:"excusedAbsentHeaders,omitempty" yaml:"excusedAbsentHeaders,omitempty"`
+	// AbsentHeadersNotApplied explains that absent propagated-header rules
+	// were sent by the client but not acknowledged by an older agent.
+	AbsentHeadersNotApplied string `json:"absentHeadersNotApplied,omitempty" yaml:"absentHeadersNotApplied,omitempty"`
+	// AbsentHeadersNotExcusedReason explains why absent propagated headers
+	// were not excused (e.g. no agent dropped, unknown state, or unstamped set).
+	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
+}
+
+// Three-state values for TestReport.DroppedJavaAgentsState.
+const (
+	DroppedJavaAgentsStateCheckedDropped = "checked_dropped"
+	DroppedJavaAgentsStateCheckedNone    = "checked_none"
+	DroppedJavaAgentsStateUnknown        = "unknown"
+)
+
+// ExcusedAbsentHeaderSummary records one absent outgoing header name that
+// excused at least one served call during a test set run.
+type ExcusedAbsentHeaderSummary struct {
+	Name  string `json:"name" yaml:"name"`
+	Calls int    `json:"calls" yaml:"calls"`
 }
 
 // CaptureVerificationStatus is the outcome of checking that the agent tracked

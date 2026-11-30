@@ -395,6 +395,20 @@ func (a *AgentClient) SendTestCaseFilter(ctx context.Context, params models.Mock
 	return header.Get(models.TestRequestReadHeader) == models.TestRequestRead, nil
 }
 
+// SendFilterWithAck sends params as UpdateMockParams does and returns per-call
+// response header acknowledgements (TestRequestReadHeader and
+// AbsentPropagatedHeadersAckHeader; pkg.FilterAckSender).
+func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (pkg.FilterAck, error) {
+	header, err := a.updateMockParams(ctx, params)
+	if err != nil {
+		return pkg.FilterAck{}, err
+	}
+	return pkg.FilterAck{
+		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
+		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+	}, nil
+}
+
 // AgentServesBackground is the background rules the agent's answer to the
 // last staging call said it serves the staged set by
 // (models.BackgroundRulesHeader): "" for today's, and until a staging is

@@ -196,6 +196,13 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	} else {
 		newMapping.Runner = mapping.Runner
 	}
+	if mapping.PropagatedHeaderStamp != nil {
+		stamp := *mapping.PropagatedHeaderStamp
+		newMapping.PropagatedHeaderStamp = &stamp
+	} else if existingConfig.PropagatedHeaderStamp != nil {
+		stamp := *existingConfig.PropagatedHeaderStamp
+		newMapping.PropagatedHeaderStamp = &stamp
+	}
 
 	out, err := db.encodeOverOut(newMapping, effFormat, old, oldDoc, headerAlways, testSetID)
 	if err != nil {

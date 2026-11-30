@@ -822,6 +822,7 @@ func copyMockParams(params models.MockFilterParams) (_ models.MockFilterParams, 
 	params.SessionCalls = params.SessionCalls.Clone()
 	params.MockMapping = slices.Clone(params.MockMapping)
 	params.Variables = slices.Clone(params.Variables)
+	params.AbsentPropagatedHeaders = maps.Clone(params.AbsentPropagatedHeaders)
 	if params.Exact != nil {
 		ex := *params.Exact
 		ex.Pool = slices.Clone(ex.Pool)

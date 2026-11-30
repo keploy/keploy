@@ -73,28 +73,106 @@ func (u *requestsUnread) set() map[string]bool {
 	return out
 }
 
+// absentNotAppliedState tracks whether an opening filter sent non-empty
+// AbsentPropagatedHeaders to an agent that did not acknowledge
+// X-Keploy-Absent-Propagated-Headers: applied (an older agent).
+type absentNotAppliedState struct {
+	mu      sync.Mutex
+	unacked bool
+	agent   string
+}
+
+func (s *absentNotAppliedState) reset() {
+	s.mu.Lock()
+	s.unacked, s.agent = false, ""
+	s.mu.Unlock()
+}
+
+func (s *absentNotAppliedState) note(agent string) {
+	s.mu.Lock()
+	s.unacked = true
+	if agent != "" {
+		s.agent = agent
+	}
+	s.mu.Unlock()
+}
+
+func (s *absentNotAppliedState) reason() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.unacked {
+		return ""
+	}
+	if s.agent != "" {
+		return "absent propagated-header rules not applied: agent " + s.agent + " predates them"
+	}
+	return "absent propagated-header rules not applied: agent predates them"
+}
+
+// summarizeExcusedAbsentHeaders aggregates ExcusedAbsentHeaders from the set's
+// consumed MockStates into a deterministic, name-sorted summary.
+func summarizeExcusedAbsentHeaders(consumed map[string]models.MockState) []models.ExcusedAbsentHeaderSummary {
+	if len(consumed) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	for _, st := range consumed {
+		for _, k := range st.ExcusedAbsentHeaders {
+			if k == "" {
+				continue
+			}
+			counts[k]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]models.ExcusedAbsentHeaderSummary, 0, len(counts))
+	for name, calls := range counts {
+		out = append(out, models.ExcusedAbsentHeaderSummary{Name: name, Calls: calls})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 // sendFilter sends params to the agent (UpdateMockParams), and, of a filter
-// that opens a test case carrying its request (record's full round), notes
-// the agent's answer to that call (noteOpening): read is whether the answer
-// said the learn step took the request (pkg.TestCaseFilterSender, whose
-// answer is the call's own, whatever other filter is sent beside it). An
-// instrumentation that cannot tell took none.
+// that opens a test case carrying its request (record's full round) or
+// AbsentPropagatedHeaders, notes the agent's per-call acknowledgements
+// (pkg.FilterAckSender / pkg.TestCaseFilterSender).
 func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParams) error {
-	if params.TestRequest == nil {
+	wantReq := params.TestRequest != nil
+	wantAbsent := len(params.AbsentPropagatedHeaders) > 0
+	if !wantReq && !wantAbsent {
 		return r.instrumentation.UpdateMockParams(ctx, params)
 	}
-	read := false
+	var ack pkg.FilterAck
 	var err error
-	if s, ok := r.instrumentation.(pkg.TestCaseFilterSender); ok {
-		read, err = s.SendTestCaseFilter(ctx, params)
+	if s, ok := r.instrumentation.(pkg.FilterAckSender); ok {
+		ack, err = s.SendFilterWithAck(ctx, params)
+	} else if wantReq {
+		if s, ok := r.instrumentation.(pkg.TestCaseFilterSender); ok {
+			ack.TestRequestRead, err = s.SendTestCaseFilter(ctx, params)
+		} else {
+			err = r.instrumentation.UpdateMockParams(ctx, params)
+		}
 	} else {
 		err = r.instrumentation.UpdateMockParams(ctx, params)
 	}
 	if err != nil {
 		return err
 	}
-	r.noteOpening(params, read)
+	r.noteOpening(params, ack.TestRequestRead)
+	r.noteAbsentPropagatedAck(params, ack.AbsentPropagatedApplied)
 	return nil
+}
+
+// noteAbsentPropagatedAck records when non-empty AbsentPropagatedHeaders were
+// sent to an agent that did not acknowledge applying them.
+func (r *Replayer) noteAbsentPropagatedAck(params models.MockFilterParams, applied bool) {
+	if len(params.AbsentPropagatedHeaders) == 0 || applied {
+		return
+	}
+	r.absentNotApplied.note(pkg.AgentVersionOf(r.instrumentation))
 }
 
 // noteOpening reads the agent's answer to params, a filter that opened a test

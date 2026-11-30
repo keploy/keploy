@@ -287,6 +287,13 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if !claimed {
 		return nil, nil, true, nil
 	}
+	if n.absent != nil {
+		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(picked, input.header, n.header, absentOK); len(keys) > 0 {
+				n.absent.RecordServedAbsentExcused(picked, keys)
+			}
+		}
+	}
 	if commit != nil {
 		commit()
 	}

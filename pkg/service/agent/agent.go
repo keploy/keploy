@@ -2483,6 +2483,14 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
+// setOpenTestAbsentPropagated replaces the active open-test absent propagated
+// header map on the proxy's mock manager. Passing nil clears the active map.
+func (a *Agent) setOpenTestAbsentPropagated(headers map[string]string) {
+	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
+		s.SetOpenTestAbsentPropagated(headers)
+	}
+}
+
 // opening is a test's variables, begun as the mock filter that opens the test
 // applies (OpenTestCase): with given bound.
 type opening struct{ given []models.VariableBinding }
@@ -2580,6 +2588,14 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// so a read of the set as recorded (integrations.RecordedSetRanger)
 	// ranges one staging's trees and source, the last set's until then.
 	a.readKindFromDisk()
+
+	// Every accepted filter call replaces the active absent propagated header
+	// map: a test-opening call installs its map, and staging clears it to nil.
+	if params.BeginsTestVariables() {
+		a.setOpenTestAbsentPropagated(params.AbsentPropagatedHeaders)
+	} else {
+		a.setOpenTestAbsentPropagated(nil)
+	}
 
 	// Atomically update mocks AND the active test window when the proxy
 	// supports the WindowedProxy extension. Otherwise fall back to the

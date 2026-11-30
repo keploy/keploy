@@ -199,6 +199,23 @@ type OpeningVariablesProvider interface {
 	OpeningVariables(testSetID, testCaseName string) []models.VariableBinding
 }
 
+// OpeningAbsentPropagatedHeadersProvider is an optional extension to TestHooks.
+// RunTestSet detects it via type assertion in openingOf (in both non-proven
+// and proven modes) and forwards any returned map on
+// MockFilterParams.AbsentPropagatedHeaders when opening a test case.
+type OpeningAbsentPropagatedHeadersProvider interface {
+	AbsentPropagatedHeaders(testSetID string, tc *models.TestCase) map[string]string
+}
+
+// TestReportAbsentHeadersFinalizer is an optional extension to TestHooks.
+// RunTestSet invokes FinalizeAbsentHeadersReport just before persisting the
+// set's TestReport (which already carries AbsentHeadersNotApplied and
+// ExcusedAbsentHeaders collected from the agent), allowing embedders to attach
+// placement dropped-agent state and stamp-based diagnostics.
+type TestReportAbsentHeadersFinalizer interface {
+	FinalizeAbsentHeadersReport(ctx context.Context, testSetID string, report *models.TestReport)
+}
+
 // TestCaseReporter is an optional extension to TestHooks.
 // RunTestSet detects it via type assertion once a test case has its FINAL
 // verdict; implementations that do not need per-case reporting can safely omit

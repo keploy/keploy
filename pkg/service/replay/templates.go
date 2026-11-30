@@ -763,17 +763,24 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 // record's full round, its request itself (testRequestOf), which the agent's
 // learn step reads.
 type testOpening struct {
-	vars    []models.VariableBinding
-	request *models.TestRequest
+	vars             []models.VariableBinding
+	request          *models.TestRequest
+	absentPropagated map[string]string
 }
 
 // openingOf is tc's opening for testSetID. Under the proven switch (outside
 // record's learning round, so declared bindings are never learned onto disk)
 // it carries template request bindings plus any declared bindings from an
 // OpeningVariablesProvider hook, deduplicated by name so template bindings
-// stay intact.
+// stay intact. OpeningAbsentPropagatedHeadersProvider runs in both non-proven
+// and proven modes whenever tc is non-nil.
 func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.TestCase) testOpening {
 	o := testOpening{vars: requestVariables(run, tc)}
+	if tc != nil {
+		if prov, ok := r.hookImpl.(OpeningAbsentPropagatedHeadersProvider); ok {
+			o.absentPropagated = prov.AbsentPropagatedHeaders(testSetID, tc)
+		}
+	}
 	if provenswitch.On() && !r.learning() && tc != nil {
 		if prov, ok := r.hookImpl.(OpeningVariablesProvider); ok {
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))

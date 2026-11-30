@@ -631,6 +631,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
 		// Advance the cursor only now the response is actually served, so a
 		// failed claim + retry does not skip a recorded response.
 		if commitCursor != nil {
@@ -667,6 +668,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestC, input.header, headerNoise, false)
 		noteServedAs(how, idVaried, false)
 		return true, served, nil, false, nil
 	}
@@ -713,6 +715,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
+			recordServedAbsentExcusedForHTTP(mockDb, bodyMatched[0], input.header, headerNoise, false)
 			// The one recording whose body keys the call's holds is
 			// another call's where a field only one of the two
 			// bodies holds is outside noise (noteFieldsOnOneSide).
@@ -773,6 +776,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
 		// The closest of several recordings, none of which is the
 		// call's outside noise (sameCall), is a guess between calls: it is
 		// another call's recording, and the report names the body
@@ -1393,8 +1397,10 @@ func urlSegmentTypeClass(s string) string {
 	return ""
 }
 
-// relaxed header key matcher (presence-only)
-func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string) bool {
+// relaxed header key matcher (presence-only). absentOK, when non-nil, may
+// excuse a recorded header key absent from actual when its recorded value
+// matches the open test's incoming value.
+func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool) bool {
 	shouldIgnore := func(k string) bool {
 		lk := strings.ToLower(k)
 		// Ignore keploy headers
@@ -1417,18 +1423,86 @@ func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header
 	}
 
 	// Ensure every non-ignored expected key exists in the request
-	for k := range expected {
+	for k, recVal := range expected {
 		if shouldIgnore(k) {
 			if ce := h.Logger.Check(zap.DebugLevel, "header key is ignored"); ce != nil {
 				ce.Write(zap.String("header key", k))
 			}
 			continue
 		}
-		if _, ok := actualKeys[strings.ToLower(k)]; !ok {
+		lk := strings.ToLower(k)
+		if _, ok := actualKeys[lk]; !ok {
+			if absentOK != nil && absentOK(lk, recVal) {
+				continue
+			}
 			return false
 		}
 	}
 	return true
+}
+
+// recordServedAbsentExcusedForHTTP records the absent recorded headers that
+// were actually excused for the single winning mock that was claimed and served.
+func recordServedAbsentExcusedForHTTP(mockDb integrations.MockMemDb, mock *models.Mock, live http.Header, headerNoise map[string][]string, strict bool) {
+	ap, ok := mockDb.(integrations.AbsentPropagatedMatcher)
+	if !ok || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return
+	}
+	absentOK := ap.AbsentOK(mock)
+	if absentOK == nil {
+		return
+	}
+	keys := excusedAbsentHeadersForHTTP(mock, live, headerNoise, absentOK, strict)
+	if len(keys) > 0 {
+		ap.RecordServedAbsentExcused(mock, keys)
+	}
+}
+
+func excusedAbsentHeadersForHTTP(mock *models.Mock, live http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool, strict bool) []string {
+	if absentOK == nil || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var strictWhole map[string]bool
+	if strict && len(headerNoise) > 0 {
+		strictWhole = make(map[string]bool, len(headerNoise))
+		for k, v := range headerNoise {
+			if len(v) == 0 {
+				strictWhole[strings.ToLower(k)] = true
+			}
+		}
+	}
+	var excused []string
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if strict {
+			if lk == "host" || lk == "content-length" || strictWhole[lk] {
+				continue
+			}
+		} else if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		if absentOK(lk, mock.Spec.HTTPReq.Header[k]) {
+			excused = append(excused, lk)
+		}
+	}
+	return excused
 }
 
 // queryValueTypeClass classifies a query-param VALUE into the dynamic
@@ -1643,6 +1717,11 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
 
+	var absentMatcher integrations.AbsentPropagatedMatcher
+	if db := storeOf(ctx); db != nil {
+		absentMatcher, _ = db.(integrations.AbsentPropagatedMatcher)
+	}
+
 	// Method and path are checked first. Each check below is a filter of its
 	// own, so their order changes no result, only which check a debug line
 	// names for a mock that fails several. These two cost a string compare
@@ -1720,7 +1799,11 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Header key match (presence-only; extra request headers allowed)
-		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise) {
+		var absentOK func(key, recVal string) bool
+		if absentMatcher != nil {
+			absentOK = absentMatcher.AbsentOK(mock)
+		}
+		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise, absentOK) {
 			if ce := h.Logger.Check(zap.DebugLevel, "headers missing required keys for mock name"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name),
 					zap.Strings("expected header keys", headerNames(mock.Spec.HTTPReq.Header)),
@@ -2921,7 +3004,17 @@ func (h *HTTP) buildHTTPMismatchReportOf(request *http.Request, liveBody []byte,
 		recordedQuery = mockQuery
 	}
 	fieldDiffs = append(fieldDiffs, mismatch.QueryParamDiffs(recordedQuery, diffReq.URL.Query())...)
-	fieldDiffs = append(fieldDiffs, mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise)...)
+	absentOK := integrations.AbsentOKFor(mockDb, closestMock)
+	for _, d := range mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise) {
+		if d.Kind == models.DiffKindMissingInLive && absentOK != nil {
+			if name, ok := strings.CutPrefix(d.Path, "header."); ok {
+				if recVal, ok := mockReq.Header[name]; ok && absentOK(strings.ToLower(name), recVal) {
+					continue
+				}
+			}
+		}
+		fieldDiffs = append(fieldDiffs, d)
+	}
 	// Without the proven switch the schema phase also refuses a recording on
 	// its Content-Type's media type and its body's type, whatever keploy.yml's
 	// noise says: the miss names them, and the hint offers no noise for them.

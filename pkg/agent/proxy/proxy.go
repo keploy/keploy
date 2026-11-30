@@ -6616,6 +6616,15 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 }
 
 var _ agent.ActiveWindowCloser = (*Proxy)(nil)
+var _ agent.AbsentPropagatedHeadersSetter = (*Proxy)(nil)
+
+// SetOpenTestAbsentPropagated installs or clears the open test's absent
+// propagated header map on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentPropagated(headers map[string]string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentPropagated(headers)
+	}
+}
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the
 // proxy in non-exact mode once testName's simulated request returns, emptying
