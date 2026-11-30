@@ -60,10 +60,9 @@ const (
 //
 // The replacement is built from the inspect result rather than from a
 // reconstructed `docker run` string, which is the entire point. A command
-// string loses everything it has no flag for and everything ExtractDockerFlags'
-// regex does not match; an inspect loses nothing, so labels, resource limits,
-// capabilities, env, entrypoint, healthcheck, stop signal, sysctls, tmpfs and
-// mounts all carry over exactly.
+// string loses everything keploy has no flag for; an inspect loses nothing,
+// so labels, resource limits, capabilities, env, entrypoint, healthcheck,
+// stop signal, sysctls, tmpfs and mounts all carry over exactly.
 //
 // What it does NOT carry over is network state, and that is a daemon rule
 // rather than a shortcoming: a container sharing another's network namespace

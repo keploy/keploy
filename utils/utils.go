@@ -2904,8 +2904,15 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 	deleteSpan := func(firstWordIdx, lastWordIdx int) {
 		start := words[firstWordIdx].start
 		end := words[lastWordIdx].end
+		// The blanks taken with the option never reach into the word before
+		// it: that word may end in an escaped blank (FOO=bar\<space>) or an
+		// escaped backslash before a raw newline (a\\<newline>), and taking
+		// part of it would glue the next word on.
 		minStart := 0
-		if len(edits) > 0 {
+		if firstWordIdx > 0 {
+			minStart = words[firstWordIdx-1].end
+		}
+		if len(edits) > 0 && edits[len(edits)-1].end > minStart {
 			minStart = edits[len(edits)-1].end
 		}
 		s := start
@@ -2974,12 +2981,25 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 		}
 
 		letters := w[1:]
+		// A cluster whose "=" comes before its first value letter (-d=true)
+		// is a boolean with its value: it takes no value word, as for
+		// DockerRunOptionsEnd and docker (pflag).
+		if eq, at := strings.IndexByte(letters, '='), strings.IndexAny(letters, dockerRunValueShortFlags); eq >= 0 && eq < at {
+			continue
+		}
 		for k, ch := range letters {
 			if !strings.ContainsRune(dockerRunValueShortFlags, ch) {
 				continue
 			}
 			flag := "-" + string(ch)
 			prefix := letters[:k]
+			// The booleans left in the word are written back as one shell
+			// word whatever they hold (a quoted '-$(id)p' keeps its $(id)
+			// quoted): plain letters as they are, anything else quoted.
+			repl := "-" + prefix
+			if !isShellSafeWord(repl) {
+				repl = "'" + strings.ReplaceAll(repl, "'", `'\''`) + "'"
+			}
 			rest := letters[k+1:]
 			if rest != "" {
 				val := strings.TrimPrefix(rest, "=")
@@ -2990,7 +3010,7 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 						edits = append(edits, cmdSpanEdit{
 							start: words[i].start,
 							end:   words[i].end,
-							repl:  "-" + prefix,
+							repl:  repl,
 						})
 					}
 				}
@@ -3002,7 +3022,7 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 						edits = append(edits, cmdSpanEdit{
 							start: words[i].start,
 							end:   words[i+1].end,
-							repl:  "-" + prefix,
+							repl:  repl,
 						})
 					}
 				}
@@ -3025,6 +3045,21 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 	}
 	out.WriteString(cmd[pos:])
 	return out.String()
+}
+
+// isShellSafeWord reports whether s is one shell word as written, with
+// nothing the shell would quote, expand or glob.
+func isShellSafeWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func EnsureRmBeforeName(cmd string) string {

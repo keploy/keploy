@@ -157,4 +157,70 @@ func TestExtractorsByShellWord(t *testing.T) {
 			t.Fatalf("ports=%q networks=%q", ports, networks)
 		}
 	})
+
+	// A word before a taken option keeps every byte: an escaped blank at its
+	// end (FOO=bar\<space>) or an escaped backslash before a raw newline is
+	// that word's. Taking it glued the image onto the env value, and docker
+	// ran the container's command as the image.
+	t.Run("word-before-a-taken-option-keeps-its-escaped-end", func(t *testing.T) {
+		for _, c := range []struct{ cmd, want string }{
+			{`docker run -e FOO=bar\  --network shop img sh -c x`, `docker run -e FOO=bar\  img sh -c x`},
+			{`docker run -e FOO=bar\  -p 8080:80 img sh -c x`, `docker run -e FOO=bar\  img sh -c x`},
+			{"docker run --label x=y\\\t --add-host a:1.2.3.4 img", "docker run --label x=y\\\t img"},
+			{"docker run -e X=a\\\\\n-p 8080:80 img", "docker run -e X=a\\\\ img"},
+		} {
+			cleaned, _, _ := ExtractDockerFlags(c.cmd)
+			cleaned, _ = ExtractAddHosts(cleaned)
+			if cleaned != c.want {
+				t.Errorf("%q: cleaned %q, want %q", c.cmd, cleaned, c.want)
+			}
+		}
+	})
+
+	t.Run("nothing-after-the-end-of-options-marker", func(t *testing.T) {
+		cleaned, ports, networks := ExtractDockerFlags("docker run --rm -p 1:1 -- img -p 2:2 --network n")
+		if cleaned != "docker run --rm -- img -p 2:2 --network n" || !reflect.DeepEqual(ports, []string{"-p 1:1"}) || len(networks) != 0 {
+			t.Fatalf("cleaned %q ports %q networks %q", cleaned, ports, networks)
+		}
+	})
+
+	t.Run("a-value-flag-with-no-value-is-left", func(t *testing.T) {
+		for _, cmd := range []string{"docker run --rm --network", "docker run --rm -p", "docker run -itp", "docker run --rm --add-host", "docker run --dns"} {
+			cleaned, ports, networks := ExtractDockerFlags(cmd)
+			cleaned, hosts := ExtractAddHosts(cleaned)
+			cleaned, dns := ExtractDNSFlags(cleaned)
+			if cleaned != cmd || len(ports)+len(networks)+len(hosts) != 0 || !dns.Empty() {
+				t.Errorf("%q: cleaned %q ports %q networks %q hosts %q dns %+v", cmd, cleaned, ports, networks, hosts, dns)
+			}
+		}
+	})
+
+	t.Run("a-lone-dash-ends-the-options", func(t *testing.T) {
+		if cleaned, ports, _ := ExtractDockerFlags("docker run --rm - -p 1:1"); cleaned != "docker run --rm - -p 1:1" || len(ports) != 0 {
+			t.Fatalf("cleaned %q ports %q", cleaned, ports)
+		}
+	})
+
+	// A boolean cluster with its value (-d=true) takes no value word, as
+	// DockerRunOptionsEnd and docker read it: -d=p is d's "p", not -p.
+	t.Run("boolean-cluster-with-its-value-takes-no-word", func(t *testing.T) {
+		cmd := "docker run -d=p img go test -p 1"
+		if cleaned, ports, _ := ExtractDockerFlags(cmd); cleaned != cmd || len(ports) != 0 {
+			t.Fatalf("cleaned %q ports %q", cleaned, ports)
+		}
+	})
+
+	// The booleans left of a combined word are written back as the one word
+	// they were: quoted where they need it, never as shell code.
+	t.Run("cluster-booleans-written-back-quoted", func(t *testing.T) {
+		for _, c := range []struct{ cmd, want string }{
+			{`docker run '-$(id)p' 8080:80 img`, `docker run '-$(id)' img`},
+			{`docker run "-i t"p 8080:80 img`, `docker run '-i t' img`},
+			{`docker run -it"p" 8080:80 img`, `docker run -it img`},
+		} {
+			if cleaned, ports, _ := ExtractDockerFlags(c.cmd); cleaned != c.want || !reflect.DeepEqual(ports, []string{"-p 8080:80"}) {
+				t.Errorf("%q: cleaned %q ports %q, want %q", c.cmd, cleaned, ports, c.want)
+			}
+		}
+	})
 }

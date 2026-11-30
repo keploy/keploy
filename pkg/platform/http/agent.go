@@ -4284,11 +4284,9 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		var appDNS models.AppDNS
 		if utils.CmdType(opts.CommandType) == utils.FromContainer {
 			// No command to scrape. The container itself is the source of
-			// truth, and it answers with published ports and networks the
-			// regex below cannot see: ExtractDockerFlags matches only the
-			// space-separated spelling, so `--network=foo` and `-p=8080:80`
-			// slip past it today and then collide with the `--network=container:`
-			// keploy splices in.
+			// truth: it answers with the ports and networks it was given,
+			// whatever command made it, where runFlagsOf reads only what a
+			// command it is handed says.
 			appPorts, appNetworks, appHosts, appDNS, err = a.appNetworkingFromContainer(ctx, opts.FromContainer)
 			if err != nil {
 				return fmt.Errorf("failed to read the networking of %q: %w", opts.FromContainer, err)
@@ -6294,8 +6292,8 @@ const fromContainerRestoreBudget = 90 * time.Second
 // The agent publishes on the app's behalf, because the app shares the agent's
 // network namespace and therefore cannot publish anything itself. That is true
 // of the command-string path too; the difference is where the values come from.
-// A regex over a command string sees one spelling of each flag and nothing the
-// user did not type; an inspect sees what the container actually has.
+// A command string says only what the user typed; an inspect sees what the
+// container actually has.
 //
 // Network ALIASES are not carried over yet - they are attached per-network with
 // a separate flag - so a dependency that resolves the app by alias rather than
