@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -541,6 +542,155 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 		te, ok := err.(interface{ Timeout() bool })
 		if !ok || !te.Timeout() {
 			t.Fatalf("AppTimeoutError must implement Timeout() bool == true")
+		}
+	})
+
+	t.Run("MissExtraCall on repeated per-test HTTP/2 poll suggests real UI action and round-trip valid literal sessionCalls when KEPLOY_PROVEN is off", func(t *testing.T) {
+		sessionCallsRe := regexp.MustCompile(`sessionCalls: \[\{host: "([^"]*)", method: "([^"]*)", pathPrefix: "([^"]*)"\}\]`)
+		for _, proven := range []string{"", "1"} {
+			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				t.Setenv("KEPLOY_PROVEN", proven)
+				calls := []models.UnmatchedCall{{
+					Protocol:      "HTTP2",
+					ActualSummary: "GET /v1/items/12345/values?token=secret99",
+					Destination:   "user:pass@config.example:8443/ignored?x=1",
+					ClosestMock:   "mock-own",
+					Kind:          models.MissExtraCall,
+					Recorded:      1,
+					MatchPhase:    models.MatchPhaseNoMocks,
+					NextSteps:     "The test made one more call than recorded.",
+					Whole:         &models.WholeCall{NextStep: "The test made one more call than recorded."},
+				}}
+				idx.enrichCalls(calls, "tc-1")
+				got := calls[0].NextSteps
+				for _, want := range []string{
+					"Recordings page",
+					"'Mark as worker mock'",
+					"'Also save as a rule'",
+					"'Worker mocks'",
+					"GET",
+					"config.example:8443",
+				} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("NextSteps = %q; want %q", got, want)
+					}
+				}
+				for _, forbid := range []string{"secret99", "user:pass", "12345", "Kubernetes UI", "Worker-mock rule"} {
+					if strings.Contains(got, forbid) {
+						t.Fatalf("NextSteps = %q; must not contain %q", got, forbid)
+					}
+				}
+				if calls[0].Whole == nil || calls[0].Whole.NextStep != got {
+					t.Fatalf("Whole.NextStep = %v; want %q", calls[0].Whole, got)
+				}
+				logged := models.MissLogNextStep(&models.MockMismatchReport{NextSteps: got})
+				if !strings.Contains(logged, "'Mark as worker mock'") || strings.Contains(logged, "withheld") {
+					t.Fatalf("MissLogNextStep = %q; must keep UI guidance readable and not withhold", logged)
+				}
+
+				if proven == "1" {
+					if strings.Contains(got, "sessionCalls") || strings.Contains(got, "pathPrefix") {
+						t.Fatalf("KEPLOY_PROVEN=1 NextSteps = %q; must not suggest sessionCalls for a per-test recording", got)
+					}
+					return
+				}
+
+				m := sessionCallsRe.FindStringSubmatch(got)
+				if m == nil {
+					t.Fatalf("KEPLOY_PROVEN unset NextSteps = %q; want parseable sessionCalls YAML snippet", got)
+				}
+				if strings.Contains(m[3], "{}") {
+					t.Fatalf("suggested pathPrefix = %q; must never contain PathShape placeholder {}", m[3])
+				}
+				models.SetSessionCalls([]models.SessionCallRule{{Host: m[1], Method: m[2], PathPrefix: m[3]}})
+				t.Cleanup(func() { models.SetSessionCalls(nil) })
+				covered, _ := models.SessionCallDeclared("GET", "config.example:8443", "/v1/items/12345/values")
+				if !covered {
+					t.Fatalf("suggested rule {host:%q method:%q pathPrefix:%q} does not cover GET config.example:8443 /v1/items/12345/values", m[1], m[2], m[3])
+				}
+			})
+		}
+	})
+
+	t.Run("MissExtraCall on static path prints whole literal path that names the call", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		c := models.UnmatchedCall{
+			Protocol:      "HTTP2",
+			ActualSummary: "GET /v1/settings?env=prod",
+			Destination:   "config.example:8443",
+			Kind:          models.MissExtraCall,
+			Recorded:      1,
+			MatchPhase:    models.MatchPhaseNoMocks,
+		}
+		got := repeatedPollNextStep(c)
+		m := regexp.MustCompile(`pathPrefix: "([^"]*)"`).FindStringSubmatch(got)
+		if m == nil || m[1] != "/v1/settings" {
+			t.Fatalf("static path hint = %q; want pathPrefix %q", got, "/v1/settings")
+		}
+		models.SetSessionCalls([]models.SessionCallRule{{Host: "config.example:8443", Method: "GET", PathPrefix: m[1]}})
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+		covered, named := models.SessionCallDeclared("GET", "config.example:8443", "/v1/settings")
+		if !covered || !named {
+			t.Fatalf("static pathPrefix %q: covered=%v named=%v; want both true", m[1], covered, named)
+		}
+	})
+
+	t.Run("MissExtraCall on root or variable-first path never emits root pathPrefix", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		for _, summary := range []string{"GET /?secret=abc", "GET /987654/values?secret=abc"} {
+			calls := []models.UnmatchedCall{{
+				Protocol:      "HTTP2",
+				ActualSummary: summary,
+				Destination:   "config.example:8443",
+				Kind:          models.MissExtraCall,
+				Recorded:      1,
+				MatchPhase:    models.MatchPhaseNoMocks,
+			}}
+			idx.enrichCalls(calls, "tc-1")
+			got := calls[0].NextSteps
+			if !strings.Contains(got, "'Mark as worker mock'") || !strings.Contains(got, "sessionCalls") || !strings.Contains(got, "config.example:8443") {
+				t.Fatalf("%s NextSteps = %q; want worker-mock mark, sessionCalls, and host", summary, got)
+			}
+			if strings.Contains(got, `pathPrefix: "/"`) || strings.Contains(got, "secret=abc") || strings.Contains(got, "987654") {
+				t.Fatalf("%s NextSteps = %q; must guard root pathPrefix and strip query/ID", summary, got)
+			}
+		}
+	})
+
+	t.Run("CLI hints omit Recordings page UI while k8s platform hints include it", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		cliIdx := newWholeSetMockIndex(lookup, mappings, nil, cases)
+		cliIdx.setUIHint(false)
+		calls := []models.UnmatchedCall{{
+			Protocol:      "HTTP2",
+			ActualSummary: "GET /v1/items/12345/values",
+			Destination:   "config.example:8443",
+			Kind:          models.MissExtraCall,
+			Recorded:      1,
+			MatchPhase:    models.MatchPhaseNoMocks,
+		}}
+		cliIdx.enrichCalls(calls, "tc-1")
+		if strings.Contains(calls[0].NextSteps, "Recordings page") || strings.Contains(calls[0].NextSteps, "Mark as worker mock") {
+			t.Fatalf("CLI hint must not reference Recordings UI: %q", calls[0].NextSteps)
+		}
+		if !strings.Contains(calls[0].NextSteps, `pathPrefix: "/v1/items/"`) {
+			t.Fatalf("CLI hint = %q; want literal sessionCalls pathPrefix", calls[0].NextSteps)
+		}
+
+		failures := []TestFailure{{
+			FailureReason: models.ErrMockNotFound,
+			MismatchReport: &models.MockMismatchReport{
+				RecordedIn: "tc-1",
+				MatchPhase: models.MatchPhaseSchema,
+			},
+		}}
+		cliSummary := failedMismatchNextStepFor(failures, false)
+		if strings.Contains(cliSummary, "Recordings page") || strings.Contains(cliSummary, "Mark as worker mock") {
+			t.Fatalf("CLI failedMismatchNextStep must not reference Recordings UI: %q", cliSummary)
+		}
+		uiSummary := failedMismatchNextStepFor(failures, true)
+		if !strings.Contains(uiSummary, "'Mark as worker mock'") || !strings.Contains(uiSummary, "'Also save as a rule'") {
+			t.Fatalf("k8s/platform failedMismatchNextStep = %q; want real Recordings UI action", uiSummary)
 		}
 	})
 }

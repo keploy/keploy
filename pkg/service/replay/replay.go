@@ -989,6 +989,20 @@ func (r *Replayer) SetConsole(w io.Writer) {
 	r.console = w
 }
 
+// isK8sPlatformReplay reports whether this replayer runs on the embedded
+// Kubernetes/platform auto-replay path rather than the local keploy test CLI.
+// CLI runs set Replayer.console (os.Stdout) and never show Recordings-page UI
+// instructions.
+func (r *Replayer) isK8sPlatformReplay() bool {
+	if r == nil || r.console != nil {
+		return false
+	}
+	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+		return true
+	}
+	return !r.instrument && !r.noAgent
+}
+
 // out is the run's console (Replayer.console), io.Discard when none is set:
 // every line the replayer prints for a person (each test's pass or failure,
 // a failure's diff, the summaries) goes there, so one built with defaults
@@ -2028,7 +2042,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				}
 				r.logger.Info(msg,
 					zap.String("test_sets", joinSortedTestSets(failedRows)),
-					zap.String("next_step", failedMismatchNextStep(failedRows)))
+					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())))
 				r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
 			}
 			unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
@@ -4127,6 +4141,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		mockLookup = r.readMockLookup(runTestSetCtx, testSetID)
 	}
 	r.wholeSetIdx = newWholeSetMockIndex(mockLookup, expectedTestMockMappings, r.exact.ownersOf(), testCases)
+	r.wholeSetIdx.setUIHint(r.isK8sPlatformReplay())
 	r.unexercisedMocksByTest = map[string][]string{}
 	defer func() {
 		r.wholeSetIdx = nil

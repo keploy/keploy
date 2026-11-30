@@ -58,6 +58,13 @@ type DiskMocks struct {
 	// (LoadDestinations). One entry per destination and port, resident.
 	destinations map[string]diskEntry
 
+	// http1Destinations is, for each recorded HTTP/1 destination a mock on
+	// disk reached (http1DestinationKey), the entry of the first one recorded
+	// (LoadHTTP1Destinations). Kept separate from destinations so
+	// LoadDestinations stays unchanged while the ALPN decision knows every
+	// HTTP/1-only host in the set across all test windows.
+	http1Destinations map[string]diskEntry
+
 	// statements is the statement catalog: for each statement a mock on disk
 	// records (its kind and models.StatementKey), the entry of the first one
 	// recorded (LoadStatements). One entry per statement, resident.
@@ -365,6 +372,14 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 				d.destinations = make(map[string]diskEntry)
 			}
 			d.destinations[k] = e
+		}
+	}
+	if k := http1DestinationKey(m); k != "" {
+		if first, ok := d.http1Destinations[k]; !ok || e.reqTsNano < first.reqTsNano {
+			if d.http1Destinations == nil {
+				d.http1Destinations = make(map[string]diskEntry)
+			}
+			d.http1Destinations[k] = e
 		}
 	}
 	if k := models.StatementKey(m); k != "" {
@@ -1031,6 +1046,28 @@ func (d *DiskMocks) LoadDestinations() ([]*models.Mock, error) {
 	seen := make(map[int64]bool, len(d.destinations))
 	for _, e := range d.destinations {
 		// One mock may be the first of a destination and of a port.
+		if !seen[e.off] {
+			seen[e.off] = true
+			sel = append(sel, e)
+		}
+	}
+	d.mu.Unlock()
+	sortRecorded(sel, entryRequest)
+	return d.decodeAll(sel)
+}
+
+// LoadHTTP1Destinations returns, in recorded order, the first mock on disk of
+// each recorded HTTP/1 destination (http1DestinationKey), each mock once, for
+// the replay ALPN decision (Proxy.SeedRecordedHTTP1Destinations).
+func (d *DiskMocks) LoadHTTP1Destinations() ([]*models.Mock, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("disk mocks: store closed")
+	}
+	sel := make([]diskEntry, 0, len(d.http1Destinations))
+	seen := make(map[int64]bool, len(d.http1Destinations))
+	for _, e := range d.http1Destinations {
 		if !seen[e.off] {
 			seen[e.off] = true
 			sel = append(sel, e)
