@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
@@ -316,6 +317,23 @@ func TestRecordKeepsNoMarksForAWriteWithNoTime(t *testing.T) {
 // closed after the last: the bytes the upstream wrote each time.
 func compressedPieces(t *testing.T, enc string, lines []string) []string {
 	t.Helper()
+	if enc == "zstd" {
+		var body strings.Builder
+		offsets := make([]int, len(lines))
+		for i, l := range lines {
+			body.WriteString(l)
+			offsets[i] = body.Len()
+		}
+		parts, _, err := pkg.CompressParts("zstd", body.String(), offsets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]string, len(parts))
+		for i, p := range parts {
+			out[i] = string(p)
+		}
+		return out
+	}
 	var buf bytes.Buffer
 	type flusher interface {
 		Write([]byte) (int, error)
@@ -350,7 +368,7 @@ func compressedPieces(t *testing.T, enc string, lines []string) []string {
 // A compressed stream is decoded write by write: each mark is the length of
 // what the bytes written so far decode to, in the body as kept.
 func TestRecordMarksACompressedStreamInTheDecodedBody(t *testing.T) {
-	for _, enc := range []string{"gzip", "br"} {
+	for _, enc := range []string{"gzip", "br", "zstd"} {
 		t.Run(enc, func(t *testing.T) {
 			z := compressedPieces(t, enc, []string{`{"n":1}` + "\n", `{"n":2}` + "\n"})
 			head := "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Encoding: " + enc + "\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -550,7 +568,7 @@ func TestDecodedAtReadsEachCut(t *testing.T) {
 		}()
 		return decodedAt(enc, data, ends)
 	}
-	for _, enc := range []string{"gzip", "br"} {
+	for _, enc := range []string{"gzip", "br", "zstd"} {
 		z := compressedPieces(t, enc, []string{"hello\n", "world\n"})
 		data := []byte(z[0] + z[1])
 		if out, ok := call(enc, data, []int{len(z[0]), len(data), len(data)}); !ok || fmt.Sprint(out) != "[6 12 12]" {
@@ -559,5 +577,8 @@ func TestDecodedAtReadsEachCut(t *testing.T) {
 	}
 	if out, ok := call("gzip", []byte("not a gzip body"), []int{10, 12, 15}); ok {
 		t.Errorf("a body that is not gzip: decodedAt = %v, true; want false", out)
+	}
+	if out, ok := call("zstd", []byte("not a zstd body"), []int{10, 12, 15}); ok {
+		t.Errorf("a body that is not zstd: decodedAt = %v, true; want false", out)
 	}
 }

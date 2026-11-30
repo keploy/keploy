@@ -138,7 +138,7 @@ func TestZstdDecompressAndCompressRoundTrip(t *testing.T) {
 		zw, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(2*ZstdHTTPMaxWindow))
 		require.NoError(t, err)
 		singleSegWide := zw.EncodeAll(make([]byte, ZstdHTTPMaxWindow+1024), nil)
-		zw.Close()
+		require.NoError(t, zw.Close())
 		_, err = Decompress(logger, "zstd", singleSegWide, MaxDecompressedSize)
 		require.True(t, IsZstdWindowExceeded(err), "single-segment >8 MiB must trip IsZstdWindowExceeded, got %v", err)
 		out, undecoded, reason, err := DecodeHTTPBody(logger, "zstd", singleSegWide, MaxDecompressedSize)
@@ -270,7 +270,7 @@ func TestSimulateHTTP_ZstdBufferedStreamingAndUndecodable(t *testing.T) {
 		}
 		sresp, err := SimulateHTTPStreaming(context.Background(), tc, "ts-1", zap.NewNop(), SimulationConfig{APITimeout: 5, TargetFromURL: true})
 		require.NoError(t, err)
-		defer sresp.Reader.Close()
+		defer func() { _ = sresp.Reader.Close() }()
 		got, err := io.ReadAll(sresp.Reader)
 		require.NoError(t, err)
 		assert.Equal(t, "data: hello-zstd\n\n", string(got))
@@ -297,5 +297,72 @@ func TestSimulateHTTP_ZstdBufferedStreamingAndUndecodable(t *testing.T) {
 		jb, err := json.Marshal(resp)
 		require.NoError(t, err)
 		assert.False(t, strings.Contains(string(jb), "\ufffd"))
+	})
+}
+
+func TestCompressParts_ZstdEncoderIsPooled(t *testing.T) {
+	body := strings.Repeat(`{"k":"v"},`, 100)
+	offsets := []int{len(body) / 2, len(body)}
+
+	// Warm the shared zstdWriters pool once.
+	parts, wire, err := CompressParts("zstd", body, offsets)
+	require.NoError(t, err)
+	require.Len(t, parts, 2)
+	dec, err := Decompress(zap.NewNop(), "zstd", wire, MaxDecompressedSize)
+	require.NoError(t, err)
+	require.Equal(t, body, string(dec))
+
+	// Warm calls must reuse the pooled encoder instead of allocating a fresh
+	// 8 MiB zstd history (~17.7 MiB) on every call.
+	allocs := testing.AllocsPerRun(5, func() {
+		_, _, err := CompressParts("zstd", body, offsets)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Less(t, allocs, 200.0, "warm CompressParts(zstd) should reuse pooled encoder")
+}
+
+func TestNormalizeLegacyZstdHTTPBody(t *testing.T) {
+	wantJSON := `{"legacy":"raw-zstd"}`
+	rawZstd, err := Compress(zap.NewNop(), "zstd", []byte(wantJSON))
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(rawZstd), legacyZstdMagic))
+
+	t.Run("decodes legacy raw zstd within window", func(t *testing.T) {
+		resp := &models.HTTPResp{
+			Header: map[string]string{"Content-Encoding": "zstd"},
+			Body:   string(rawZstd),
+		}
+		NormalizeLegacyZstdResp(zap.NewNop(), resp)
+		assert.False(t, resp.BodyUndecoded)
+		assert.Empty(t, resp.BodyRaw)
+		assert.Equal(t, wantJSON, resp.Body)
+	})
+
+	t.Run("moves legacy over-window raw zstd to BodyRaw as binary", func(t *testing.T) {
+		wide := zstdWithWindow(t, 2*ZstdHTTPMaxWindow, bytes.Repeat([]byte("wide-legacy-"), 16*1024))
+		core, logs := observer.New(zapcore.WarnLevel)
+		resp := &models.HTTPResp{
+			Header: map[string]string{"Content-Encoding": "zstd"},
+			Body:   string(wide),
+		}
+		NormalizeLegacyZstdResp(zap.New(core), resp)
+		assert.True(t, resp.BodyUndecoded)
+		assert.Empty(t, resp.Body)
+		assert.Equal(t, models.BinaryBytes(wide), resp.BodyRaw)
+		assert.Equal(t, 1, logs.FilterLevelExact(zapcore.WarnLevel).Len())
+	})
+
+	t.Run("warns on legacy U+FFFD-corrupted JSON zstd body", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		resp := &models.HTTPResp{
+			Header: map[string]string{"Content-Encoding": "zstd"},
+			Body:   legacyZstdCorruptedText + "corrupt",
+		}
+		NormalizeLegacyZstdResp(zap.New(core), resp)
+		assert.False(t, resp.BodyUndecoded)
+		assert.Equal(t, 1, logs.FilterLevelExact(zapcore.WarnLevel).Len())
+		assert.Contains(t, logs.All()[0].Message, "re-record")
 	})
 }

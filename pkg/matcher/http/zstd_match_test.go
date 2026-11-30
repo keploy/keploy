@@ -17,7 +17,10 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	"go.keploy.io/server/v3/pkg/models"
+	yamlPkg "go.keploy.io/server/v3/pkg/platform/yaml"
+	"go.keploy.io/server/v3/pkg/platform/yaml/testdb"
 	"go.uber.org/zap"
+	yamlLib "gopkg.in/yaml.v3"
 )
 
 func zstdFrameWithWindow(t *testing.T, window int, data []byte) []byte {
@@ -60,7 +63,7 @@ func TestZstdEndToEndRecordReplayAndCompare(t *testing.T) {
 		req.Header.Set("Accept-Encoding", "zstd")
 		liveResp, err := client.Do(req)
 		require.NoError(t, err)
-		defer liveResp.Body.Close()
+		defer func() { _ = liveResp.Body.Close() }()
 		rawWire, err := io.ReadAll(liveResp.Body)
 		require.NoError(t, err)
 
@@ -115,7 +118,7 @@ func TestZstdEndToEndRecordReplayAndCompare(t *testing.T) {
 		liveReq.Header.Set("Accept-Encoding", "zstd")
 		liveResp, err := client.Do(liveReq)
 		require.NoError(t, err)
-		defer liveResp.Body.Close()
+		defer func() { _ = liveResp.Body.Close() }()
 		rawWire, err := io.ReadAll(liveResp.Body)
 		require.NoError(t, err)
 
@@ -163,4 +166,143 @@ func TestZstdEndToEndRecordReplayAndCompare(t *testing.T) {
 		passMixed, _ := Match(tc, decodedResp, nil, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
 		assert.False(t, passMixed, "BodyUndecoded true vs false must fail")
 	})
+}
+
+// TestLegacyRawZstdYAMLTestCasePassesAgainstSameApp verifies B2 for test cases:
+// an existing YAML test case recorded by an older Keploy with raw zstd bytes
+// stored in HTTPReq.Body / HTTPResp.Body (via !!binary) loads cleanly via
+// testdb.Decode and passes replay against the same zstd-speaking app.
+func TestLegacyRawZstdYAMLTestCasePassesAgainstSameApp(t *testing.T) {
+	wantReq := `{"query":"legacy-zstd"}`
+	wantResp := `{"ok":true,"ts":"2026-11-30T18:00:00Z"}`
+	reqWire := zstdFrameWithWindow(t, pkg.ZstdHTTPMaxWindow, []byte(wantReq))
+	respWire := zstdFrameWithWindow(t, pkg.ZstdHTTPMaxWindow, []byte(wantResp))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "zstd", r.Header.Get("Content-Encoding"))
+		rawReq, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		decReq, err := pkg.Decompress(zap.NewNop(), "zstd", rawReq, pkg.MaxDecompressedSize)
+		require.NoError(t, err)
+		require.Equal(t, wantReq, string(decReq), "legacy raw-zstd test request must be sent once-encoded")
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "zstd")
+		liveResp, err := pkg.Compress(zap.NewNop(), "zstd", []byte(`{"ok":true,"ts":"2026-11-30T19:00:00Z"}`))
+		require.NoError(t, err)
+		_, _ = w.Write(liveResp)
+	}))
+	defer srv.Close()
+
+	// Construct a YAML test case as an older Keploy wrote it (raw zstd bytes in Body).
+	legacyTC := models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    "test-legacy-zstd",
+		HTTPReq: models.HTTPReq{
+			Method: models.Method("POST"),
+			URL:    srv.URL + "/legacy",
+			Header: map[string]string{
+				"Content-Type":     "application/json",
+				"Content-Encoding": "zstd",
+				"Accept-Encoding":  "zstd",
+			},
+			Body: string(reqWire),
+		},
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header: map[string]string{
+				"Content-Type":     "application/json",
+				"Content-Encoding": "zstd",
+			},
+			Body: string(respWire),
+		},
+	}
+	doc, err := testdb.EncodeTestcase(legacyTC, zap.NewNop())
+	require.NoError(t, err)
+	yamlBytes, err := yamlLib.Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(yamlBytes), "!!binary")
+
+	var loadedDoc yamlPkg.NetworkTrafficDoc
+	require.NoError(t, yamlLib.Unmarshal(yamlBytes, &loadedDoc))
+	tc, err := testdb.Decode(&loadedDoc, zap.NewNop())
+	require.NoError(t, err)
+	assert.Equal(t, wantReq, tc.HTTPReq.Body)
+	assert.Equal(t, wantResp, tc.HTTPResp.Body)
+	assert.False(t, tc.HTTPReq.BodyUndecoded)
+	assert.False(t, tc.HTTPResp.BodyUndecoded)
+
+	actual, err := pkg.SimulateHTTP(context.Background(), tc, "ts-legacy-zstd", zap.NewNop(), pkg.SimulationConfig{APITimeout: 5, TargetFromURL: true})
+	require.NoError(t, err)
+	pass, res := Match(tc, actual, map[string]map[string][]string{
+		"body":   {"ts": {}},
+		"header": {"Content-Length": {}, "Date": {}},
+	}, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
+	assert.True(t, pass, "legacy raw-zstd YAML test case must pass replay with JSON noise: %+v", res)
+}
+
+// TestLegacyUnsupportedEncodingTestCasesStillPass verifies B3: existing test
+// cases recorded before this change under encodings Keploy does not decode
+// (deflate binary, or misused Content-Encoding: UTF-8 on JSON with noise) kept
+// BodyUndecoded=false in Body and must continue to pass against the same app.
+func TestLegacyUnsupportedEncodingTestCasesStillPass(t *testing.T) {
+	cases := []struct {
+		name, enc, ctype string
+		recBody          []byte
+		liveBody         []byte
+		noise            map[string]map[string][]string
+	}{
+		{
+			name:     "deflate binary",
+			enc:      "deflate",
+			ctype:    "application/octet-stream",
+			recBody:  []byte{0x78, 0x9c, 0xff, 0xfe, 0x00, 0x80, 0xaa, 0xbb},
+			liveBody: []byte{0x78, 0x9c, 0xff, 0xfe, 0x00, 0x80, 0xaa, 0xbb},
+			noise:    map[string]map[string][]string{"header": {"Content-Length": {}, "Date": {}}},
+		},
+		{
+			name:     "misused Content-Encoding UTF-8 on JSON with noise",
+			enc:      "UTF-8",
+			ctype:    "application/json",
+			recBody:  []byte(`{"ok":true,"req_id":"rec-1"}`),
+			liveBody: []byte(`{"ok":true,"req_id":"live-2"}`),
+			noise: map[string]map[string][]string{
+				"body":   {"req_id": {}},
+				"header": {"Content-Length": {}, "Date": {}},
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", c.ctype)
+				w.Header().Set("Content-Encoding", c.enc)
+				_, _ = w.Write(c.liveBody)
+			}))
+			defer srv.Close()
+
+			tc := &models.TestCase{
+				Name: "legacy-" + c.enc,
+				HTTPReq: models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    srv.URL + "/x",
+					Header: map[string]string{},
+				},
+				HTTPResp: models.HTTPResp{
+					StatusCode: 200,
+					Header: map[string]string{
+						"Content-Type":     c.ctype,
+						"Content-Encoding": c.enc,
+					},
+					Body: string(c.recBody),
+				},
+			}
+			actual, err := pkg.SimulateHTTP(context.Background(), tc, "ts-legacy-unsup", zap.NewNop(), pkg.SimulationConfig{APITimeout: 5, TargetFromURL: true})
+			require.NoError(t, err)
+			assert.False(t, actual.BodyUndecoded, "legacy non-undecoded recording must keep Body text on unsupported encoding")
+			pass, res := Match(tc, actual, c.noise, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
+			assert.True(t, pass, "legacy %s recording must still pass: %+v", c.enc, res.BodyResult)
+		})
+	}
 }

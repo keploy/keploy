@@ -218,16 +218,17 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				} else {
 					decoded, decErr := pkg.DecompressQuiet(h.Logger, enc, input.body, pkg.MaxDecompressedSize)
 					if decErr != nil {
-						if pkg.IsZstdWindowExceeded(decErr) {
-							h.Logger.Warn("zstd window exceeded on live HTTP request; keeping raw bytes for matching",
-								zap.String("encoding", enc),
-								zap.Int("raw_bytes", len(input.body)),
-								zap.Error(decErr))
-						} else {
+						if errors.Is(decErr, pkg.ErrDecompressedTooLarge) {
 							utils.LogError(h.Logger, decErr, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 							errCh <- decErr
 							return
 						}
+						h.Logger.Warn("failed to decode live HTTP request body; keeping raw bytes for matching",
+							zap.String("encoding", enc),
+							zap.String("reason", pkg.BodyDecodeErrorReason(decErr)),
+							zap.Int("raw_bytes", len(input.body)),
+							zap.Any("metadata", utils.GetReqMeta(ctx, request)),
+							zap.Error(decErr))
 					} else {
 						input.body = decoded
 					}

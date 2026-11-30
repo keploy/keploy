@@ -176,7 +176,7 @@ func decodedAt(encoding string, data []byte, ends []int) ([]int, bool) {
 				failed = true
 				return
 			}
-			defer zr.Close()
+			defer func() { _ = zr.Close() }()
 			r = zr
 		case "zstd":
 			zr, err := pkg.NewZstdHTTPReader(feed)

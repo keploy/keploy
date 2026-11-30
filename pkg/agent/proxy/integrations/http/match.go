@@ -1983,9 +1983,10 @@ func (h *HTTP) schemaTypeDiffs(rec *models.HTTPReq, live http.Header, liveBody [
 		mediaTypesRefused(parseMediaTypes(recCT), parseMediaTypes(strings.Join(liveCT, ","))) {
 		out = append(out, models.MockFieldDiff{Path: "header.Content-Type", Kind: models.DiffKindValueChanged, Expected: recCT, Actual: strings.Join(liveCT, ",")})
 	}
-	if !h.MatchBodyType(rec.Body, liveBody) {
+	recBody := rec.EffectiveBody()
+	if !h.MatchBodyType(recBody, liveBody) {
 		out = append(out, models.MockFieldDiff{Path: "body", Kind: models.DiffKindTypeChanged,
-			Expected: string(pkg.GuessContentType([]byte(rec.Body))), Actual: string(pkg.GuessContentType(liveBody))})
+			Expected: string(pkg.GuessContentType([]byte(recBody))), Actual: string(pkg.GuessContentType(liveBody))})
 	}
 	return out
 }

@@ -18,7 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
+	yamlPkg "go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -58,7 +60,7 @@ func TestRecordV2_And_Replay_Zstd(t *testing.T) {
 		require.NoError(t, err)
 		parsed, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(replayed)), nil)
 		require.NoError(t, err)
-		defer parsed.Body.Close()
+		defer func() { _ = parsed.Body.Close() }()
 		assert.Equal(t, "zstd", parsed.Header.Get("Content-Encoding"))
 		replayedWire, err := io.ReadAll(parsed.Body)
 		require.NoError(t, err)
@@ -152,10 +154,10 @@ func TestRecordV2_And_Replay_UndecodableBodyPreservedByteExact(t *testing.T) {
 			require.NoError(t, err)
 			assert.NotContains(t, string(yamlBytes), "\ufffd")
 			assert.Contains(t, string(yamlBytes), "body_raw:")
-			var rtYAMLDoc yamlLib.Node
+			var rtYAMLDoc yamlPkg.NetworkTrafficDoc
 			require.NoError(t, yamlLib.Unmarshal(yamlBytes, &rtYAMLDoc))
 			var httpSpec models.HTTPSchema
-			require.NoError(t, yamlDoc.Spec.Decode(&httpSpec))
+			require.NoError(t, rtYAMLDoc.Spec.Decode(&httpSpec))
 			assert.Empty(t, httpSpec.Response.Body)
 			assert.True(t, httpSpec.Response.BodyUndecoded)
 			assert.Equal(t, models.BinaryBytes(tc.wire), httpSpec.Response.BodyRaw)
@@ -178,7 +180,7 @@ func TestRecordV2_And_Replay_UndecodableBodyPreservedByteExact(t *testing.T) {
 			require.NoError(t, err)
 			parsed, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(replayed)), nil)
 			require.NoError(t, err)
-			defer parsed.Body.Close()
+			defer func() { _ = parsed.Body.Close() }()
 			gotWire, err := io.ReadAll(parsed.Body)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wire, gotWire, "replayed bytes must match recorded wire bytes verbatim")
@@ -193,4 +195,124 @@ func TestRecordV2_And_Replay_UndecodableBodyPreservedByteExact(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLegacyRawZstdYAMLMockReplayedOnceEncoded verifies B2: an existing YAML
+// mock recorded by an older Keploy (raw zstd bytes stored in Body via !!binary
+// under Content-Encoding: zstd) is normalized on load and replayed once-encoded,
+// never double-compressed as zstd(zstd(json)).
+func TestLegacyRawZstdYAMLMockReplayedOnceEncoded(t *testing.T) {
+	t.Parallel()
+
+	wantJSON := `{"legacy":"zstd mock recorded by an older agent"}`
+	wire := zstdCompressTest(t, pkg.ZstdHTTPMaxWindow, []byte(wantJSON))
+	reqRaw := []byte("GET /legacy HTTP/1.1\r\nHost: api.example\r\n\r\n")
+	respRaw := append([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(wire))), wire...)
+
+	h := &HTTP{Logger: zap.NewNop()}
+	mock, err := h.buildHTTPMock(context.Background(), &FinalHTTP{Req: reqRaw, Resp: respRaw}, 80, "conn-l", models.OutgoingOptions{})
+	require.NoError(t, err)
+	mock.Spec.HTTPResp.Header["Content-Encoding"] = "zstd"
+	require.Equal(t, string(wire), mock.Spec.HTTPResp.Body)
+	require.False(t, mock.Spec.HTTPResp.BodyUndecoded)
+
+	doc, err := mockdb.EncodeMock(mock, zap.NewNop())
+	require.NoError(t, err)
+	b, err := yamlLib.Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(b), "!!binary")
+
+	var back yamlPkg.NetworkTrafficDoc
+	require.NoError(t, yamlLib.Unmarshal(b, &back))
+	mocks, err := mockdb.DecodeMocks([]*yamlPkg.NetworkTrafficDoc{&back}, zap.NewNop())
+	require.NoError(t, err)
+	require.Len(t, mocks, 1)
+	assert.Equal(t, wantJSON, mocks[0].Spec.HTTPResp.Body)
+	assert.False(t, mocks[0].Spec.HTTPResp.BodyUndecoded)
+
+	replayed, err := h.encodeRecordedAnswer(mocks[0])
+	require.NoError(t, err)
+	parsed, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(replayed)), nil)
+	require.NoError(t, err)
+	defer func() { _ = parsed.Body.Close() }()
+	got, err := io.ReadAll(parsed.Body)
+	require.NoError(t, err)
+	dec, err := pkg.Decompress(zap.NewNop(), "zstd", got, pkg.MaxDecompressedSize)
+	require.NoError(t, err)
+	assert.Equal(t, wantJSON, string(dec), "legacy raw-zstd mock must be served once-encoded, not double-compressed")
+}
+
+// TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay verifies B4:
+// record stores a mock whose request body failed to decode (corrupt gzip) as
+// binary (BodyRaw + BodyUndecoded), and replay's decodeHTTP keeps the same
+// live request's raw bytes for matching so the recorded mock is served in both
+// default and exact-serving modes.
+func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
+	corruptGzip := []byte{0x1f, 0x8b, 0x08, 0xff, 0xfe, 0x00, 0x80, 0xaa}
+	reqRaw := append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(corruptGzip))), corruptGzip...)
+	respRaw := []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+
+	recH := &HTTP{Logger: zap.NewNop()}
+	mock, err := recH.buildHTTPMock(context.Background(), &FinalHTTP{Req: reqRaw, Resp: respRaw}, 80, "conn-corrupt-req", models.OutgoingOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, mock)
+	require.True(t, mock.Spec.HTTPReq.BodyUndecoded)
+	require.Equal(t, models.BinaryBytes(corruptGzip), mock.Spec.HTTPReq.BodyRaw)
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			app, proxy := tcpPair(t)
+			t.Cleanup(func() { _ = app.Close() })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			db := &mockMemDb{mocks: []*models.Mock{mock.DeepCopy()}, updateUnFilteredReturn: true}
+			done := make(chan error, 1)
+			go func() {
+				done <- (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, reqRaw, proxy, nil, db, models.OutgoingOptions{})
+				_ = proxy.Close()
+			}()
+
+			parsed, err := http.ReadResponse(bufio.NewReader(app), nil)
+			require.NoError(t, err)
+			defer func() { _ = parsed.Body.Close() }()
+			body, err := io.ReadAll(parsed.Body)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, parsed.StatusCode)
+			assert.Equal(t, `{"ok":true}`, string(body))
+
+			_ = app.Close()
+			cancel()
+			<-done
+		})
+	}
+
+	// Negative check under KEPLOY_PROVEN=1: different raw bytes must NOT match the recorded BodyRaw.
+	t.Run("KEPLOY_PROVEN=1_different_raw_bytes_miss", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		otherCorrupt := []byte{0x1f, 0x8b, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+		otherReqRaw := append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(otherCorrupt))), otherCorrupt...)
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		db := &mockMemDb{mocks: []*models.Mock{mock.DeepCopy()}, updateUnFilteredReturn: true}
+		done := make(chan error, 1)
+		go func() {
+			done <- (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, otherReqRaw, proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+		}()
+
+		parsed, err := http.ReadResponse(bufio.NewReader(app), nil)
+		require.NoError(t, err)
+		defer func() { _ = parsed.Body.Close() }()
+		_, _ = io.ReadAll(parsed.Body)
+		assert.Equal(t, http.StatusBadGateway, parsed.StatusCode)
+
+		_ = app.Close()
+		cancel()
+		<-done
+	})
 }

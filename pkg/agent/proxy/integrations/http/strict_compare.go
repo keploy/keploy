@@ -1525,6 +1525,12 @@ func maskValues(vals []string, noise []*regexp.Regexp) []string {
 // multipart form field by field, JSON field by field and element by element,
 // anything else byte for byte.
 func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
+	if r.BodyUndecoded {
+		if bytes.Equal(r.BodyRaw, input.body) {
+			return nil
+		}
+		return []strictField{bodyChanged()}
+	}
 	rec, live := []byte(r.Body), input.body
 	if bytes.Equal(rec, live) {
 		return nil

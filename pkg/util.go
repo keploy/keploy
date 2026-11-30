@@ -1656,7 +1656,7 @@ func decodedPart(encoding string, data []byte) string {
 		if err != nil {
 			return ""
 		}
-		defer zr.Close()
+		defer func() { _ = zr.Close() }()
 		r = zr
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(data))
@@ -1790,10 +1790,16 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 				respBody = decoded
 			}
 		default:
-			logger.Warn("unsupported HTTP Content-Encoding; preserving raw response bytes as binary",
-				zap.String("encoding", enc),
-				zap.Int("raw_bytes", len(respBody)))
-			respBodyUndecoded = true
+			if tc.HTTPResp.BodyUndecoded {
+				logger.Warn("unsupported HTTP Content-Encoding; preserving raw response bytes as binary",
+					zap.String("encoding", enc),
+					zap.Int("raw_bytes", len(respBody)))
+				respBodyUndecoded = true
+			} else {
+				logger.Debug("unsupported HTTP Content-Encoding on legacy text recording; keeping raw response bytes in Body",
+					zap.String("encoding", enc),
+					zap.Int("raw_bytes", len(respBody)))
+			}
 		}
 	}
 
@@ -1899,7 +1905,7 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	case "gzip":
 		gzipReader, gzErr := gzip.NewReader(httpResp.Body)
 		if gzErr != nil {
-			httpResp.Body.Close()
+			_ = httpResp.Body.Close()
 			if cfg.answer.didStall() {
 				// Not one byte of the stream came: nothing to compare.
 				return nil, cfg.answer.err()
@@ -1922,7 +1928,7 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	case "zstd":
 		zstdReader, zErr := NewZstdHTTPReader(httpResp.Body)
 		if zErr != nil {
-			httpResp.Body.Close()
+			_ = httpResp.Body.Close()
 			if cfg.answer.didStall() {
 				return nil, cfg.answer.err()
 			}
@@ -5875,6 +5881,162 @@ func brotliClass(n int) int {
 // An unsupported encoding is returned uncompressed, mirroring Decompress.
 func Compress(logger *zap.Logger, encoding string, data []byte) ([]byte, error) {
 	return compress(logger, encoding, data, true)
+}
+
+// CompressParts is body cut at each offset in offsets (ascending), compressed
+// per encoding as one stream flushed at each cut and closed at the last:
+// parts[i] is piece i's wire bytes, and wire all of them. An encoding keploy
+// does not compress is returned as it is. Encoders are pooled (gzipWriters,
+// brotliWriters, zstdWriters) so held/streamed zstd answers reuse the encoder
+// rather than allocating a fresh 8 MiB history per call.
+func CompressParts(encoding, body string, offsets []int) (parts [][]byte, wire []byte, err error) {
+	var buf bytes.Buffer
+	var w interface {
+		Write([]byte) (int, error)
+		Flush() error
+		Close() error
+	}
+	var release func()
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip":
+		gw := gzipWriters.Get().(*gzip.Writer)
+		gw.Reset(&buf)
+		w = gw
+		release = func() {
+			gw.Reset(nil)
+			gzipWriters.Put(gw)
+		}
+	case "br":
+		pool := &brotliWriters[brotliClass(len(body))]
+		bw, _ := pool.Get().(*brotli.Writer)
+		if bw == nil {
+			bw = brotli.NewWriter(nil)
+		}
+		bw.Reset(&buf)
+		w = bw
+		release = func() {
+			bw.Reset(nil)
+			pool.Put(bw)
+		}
+	case "zstd":
+		zw, _ := zstdWriters.Get().(*zstd.Encoder)
+		if zw == nil {
+			var zerr error
+			zw, zerr = zstd.NewWriter(nil,
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(ZstdHTTPMaxWindow))
+			if zerr != nil {
+				return nil, nil, zerr
+			}
+		}
+		zw.Reset(&buf)
+		w = zw
+		release = func() {
+			zw.Reset(nil)
+			zstdWriters.Put(zw)
+		}
+	}
+	prev, cut := 0, 0
+	for i, off := range offsets {
+		piece := body[prev:off]
+		prev = off
+		if w == nil {
+			buf.WriteString(piece)
+		} else {
+			if _, werr := w.Write([]byte(piece)); werr != nil {
+				return nil, nil, werr
+			}
+			if i == len(offsets)-1 {
+				err = w.Close()
+			} else {
+				err = w.Flush()
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		parts = append(parts, buf.Bytes()[cut:buf.Len():buf.Len()])
+		cut = buf.Len()
+	}
+	if release != nil {
+		release()
+	}
+	return parts, buf.Bytes(), nil
+}
+
+// legacyZstdMagic is the 4-byte RFC 8878 zstd frame magic (28 b5 2f fd).
+// 0xb5 after ASCII '(' is never valid UTF-8, so a non-undecoded Body starting
+// with this prefix under Content-Encoding: zstd can only be a legacy raw-zstd
+// body recorded before Keploy decoded zstd.
+const (
+	legacyZstdMagic         = "\x28\xb5\x2f\xfd"
+	legacyZstdCorruptedText = "\x28\xef\xbf\xbd\x2f\xef\xbf\xbd"
+)
+
+func contentEncodingFromMap(headers map[string]string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			return strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return ""
+}
+
+// NormalizeLegacyZstdHTTPBody upgrades a legacy raw-zstd Body (recorded by an
+// older Keploy that stored wire bytes verbatim in Body via YAML !!binary) on
+// load so replay does not double-compress it or compare raw bytes against a
+// newly decoded response. When the raw frame decodes within ZstdHTTPMaxWindow
+// and MaxDecompressedSize, Body is replaced with the decoded text; otherwise
+// the exact raw bytes are moved into BodyRaw with BodyUndecoded=true. A body
+// that starts with the U+FFFD-corrupted signature from legacy JSON storage logs
+// a warning advising re-recording.
+func NormalizeLegacyZstdHTTPBody(logger *zap.Logger, headers map[string]string, body *string, bodyRaw *models.BinaryBytes, bodyUndecoded *bool) {
+	if body == nil || bodyRaw == nil || bodyUndecoded == nil {
+		return
+	}
+	if *bodyUndecoded || len(*bodyRaw) > 0 || len(*body) < 4 {
+		return
+	}
+	if contentEncodingFromMap(headers) != "zstd" {
+		return
+	}
+	if strings.HasPrefix(*body, legacyZstdMagic) {
+		raw := []byte(*body)
+		decoded, err := DecompressQuiet(logger, "zstd", raw, MaxDecompressedSize)
+		if err == nil {
+			*body = string(decoded)
+			return
+		}
+		if logger != nil {
+			logger.Warn("loaded legacy raw zstd body that could not be decoded; preserving raw bytes as binary",
+				zap.String("reason", BodyDecodeErrorReason(err)),
+				zap.Int("raw_bytes", len(raw)),
+				zap.Error(err))
+		}
+		*bodyRaw = models.BinaryBytes(raw)
+		*body = ""
+		*bodyUndecoded = true
+		return
+	}
+	if strings.HasPrefix(*body, legacyZstdCorruptedText) && logger != nil {
+		logger.Warn("recorded by an older keploy with a corrupted zstd body; re-record")
+	}
+}
+
+// NormalizeLegacyZstdReq normalizes a legacy raw-zstd HTTPReq body on load.
+func NormalizeLegacyZstdReq(logger *zap.Logger, req *models.HTTPReq) {
+	if req == nil {
+		return
+	}
+	NormalizeLegacyZstdHTTPBody(logger, req.Header, &req.Body, &req.BodyRaw, &req.BodyUndecoded)
+}
+
+// NormalizeLegacyZstdResp normalizes a legacy raw-zstd HTTPResp body on load.
+func NormalizeLegacyZstdResp(logger *zap.Logger, resp *models.HTTPResp) {
+	if resp == nil {
+		return
+	}
+	NormalizeLegacyZstdHTTPBody(logger, resp.Header, &resp.Body, &resp.BodyRaw, &resp.BodyUndecoded)
 }
 
 // CompressWithoutEnd is Compress for a body served without its end (an
