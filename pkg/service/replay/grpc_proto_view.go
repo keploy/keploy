@@ -863,7 +863,9 @@ func definesFieldPath(md protoreflect.MessageDescriptor, path string) bool {
 	segs := strings.Split(path, ".")
 	for i, seg := range segs {
 		num, _, _ := strings.Cut(seg, "#")
-		n, err := strconv.Atoi(num)
+		// A field number is at most 2^29-1: one past int32 is no field,
+		// never one wrapped onto a defined number.
+		n, err := strconv.ParseInt(num, 10, 32)
 		if err != nil || md == nil {
 			return false
 		}

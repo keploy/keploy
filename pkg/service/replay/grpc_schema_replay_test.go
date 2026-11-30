@@ -150,6 +150,8 @@ message A { int32 x = 1; B b = 2; map<string, B> m = 3; repeated B l = 4; bytes 
 	for path, want := range map[string]bool{
 		"1#0": true, "2#0.1#0": true, "3#0.1#0": true, "3#0.2#0.1#0": true, "4#1.1#0": true,
 		"9#0": false, "2#0.9#0": false, "x": false,
+		// Past int32: no field, never wrapped onto field 1 (2^32+1).
+		"4294967297#0": false,
 		// Under a defined field that is no message (x, an int; bytes a
 		// reading took for a message): its value, so defined.
 		"1#0.1#0": true, "5#0.2#0": true,
