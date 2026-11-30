@@ -7,6 +7,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
 )
 
@@ -17,6 +18,11 @@ var _ integrations.ReadThroughMatcher = (*scopedMockDb)(nil)
 // maxReadThroughMemoEntries bounds the side-table memo on MockManager so an
 // adversarial or unusually large recording never grows the memo unboundedly.
 const maxReadThroughMemoEntries = 4 * models.DefaultReadThroughMaxEntries
+
+// maxReadThroughMemoBytes caps the total estimated bytes pinned via memo
+// anchors so repeated restagings with distinct decoded mock payloads never
+// retain unbounded heap in readThroughMemo.
+const maxReadThroughMemoBytes = models.DefaultReadThroughMaxBytes
 
 // readThroughStaged carries a validated read-through mock along with its
 // precomputed canonical key and response digest so setMocksWithWindowLocked
@@ -51,20 +57,45 @@ type readThroughMemoEntry struct {
 	anchor *models.Mock // keeps backing slice/map/struct addresses pinned against GC reuse
 	key    string
 	digest string
+	bytes  int64
 	valid  bool
 }
 
 // readThroughMemo caches (ReadThroughKey, ReadThroughResponseDigest) by
 // immutable payload identity under its own lock so extractReadThrough can run
-// before treesMu.Lock. Cleared on set boundaries and ResetForReplaySession.
+// before treesMu.Lock. Bounded by both entry count (maxReadThroughMemoEntries)
+// and estimated pinned payload bytes (maxReadThroughMemoBytes) with FIFO
+// eviction, and cleared on set boundaries and ResetForReplaySession.
 type readThroughMemo struct {
-	mu      sync.Mutex
-	entries map[readThroughMemoKey]readThroughMemoEntry
+	mu         sync.Mutex
+	entries    map[readThroughMemoKey]readThroughMemoEntry
+	order      []readThroughMemoKey
+	orderHead  int
+	totalBytes int64
 }
 
 func (m *readThroughMemo) clear() {
 	m.mu.Lock()
 	m.entries = nil
+	m.order = nil
+	m.orderHead = 0
+	m.totalBytes = 0
+	m.mu.Unlock()
+}
+
+func (m *readThroughMemo) evict(mk *models.Mock) {
+	if m == nil || mk == nil {
+		return
+	}
+	memoKey, memoizable := makeReadThroughMemoKey(mk)
+	if !memoizable {
+		return
+	}
+	m.mu.Lock()
+	if e, exists := m.entries[memoKey]; exists {
+		m.totalBytes -= e.bytes
+		delete(m.entries, memoKey)
+	}
 	m.mu.Unlock()
 }
 
@@ -142,16 +173,38 @@ func (m *readThroughMemo) lookupOrCompute(mk *models.Mock) (string, string, bool
 		digest = models.ReadThroughResponseDigest(mk)
 	}
 
+	sz := estimateReadThroughMockBytes(mk)
 	m.mu.Lock()
 	if m.entries == nil {
 		m.entries = make(map[readThroughMemoKey]readThroughMemoEntry, 64)
 	}
-	if _, exists := m.entries[memoKey]; !exists && len(m.entries) < maxReadThroughMemoEntries {
-		m.entries[memoKey] = readThroughMemoEntry{
-			anchor: mk,
-			key:    key,
-			digest: digest,
-			valid:  ok,
+	if _, exists := m.entries[memoKey]; !exists && sz <= maxReadThroughMemoBytes {
+		for (len(m.entries) >= maxReadThroughMemoEntries || m.totalBytes+sz > maxReadThroughMemoBytes) && m.orderHead < len(m.order) {
+			oldestKey := m.order[m.orderHead]
+			m.order[m.orderHead] = readThroughMemoKey{}
+			m.orderHead++
+			if old, live := m.entries[oldestKey]; live {
+				m.totalBytes -= old.bytes
+				delete(m.entries, oldestKey)
+			}
+		}
+		if m.orderHead >= 64 && m.orderHead*2 >= len(m.order) {
+			rem := len(m.order) - m.orderHead
+			copy(m.order, m.order[m.orderHead:])
+			clear(m.order[rem:])
+			m.order = m.order[:rem]
+			m.orderHead = 0
+		}
+		if len(m.entries) < maxReadThroughMemoEntries && m.totalBytes+sz <= maxReadThroughMemoBytes {
+			m.entries[memoKey] = readThroughMemoEntry{
+				anchor: mk,
+				key:    key,
+				digest: digest,
+				bytes:  sz,
+				valid:  ok,
+			}
+			m.totalBytes += sz
+			m.order = append(m.order, memoKey)
 		}
 	}
 	m.mu.Unlock()
@@ -217,6 +270,7 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 			if existing != nil && existing.Name != "" {
 				delete(s.byName, existing.Name)
 			}
+			s.memo.evict(existing)
 			s.conflicted[key] = struct{}{}
 			if logger != nil {
 				logger.Warn("mockmanager: conflicting read-through responses detected for the same canonical key; disabling key fail-closed",
@@ -247,6 +301,157 @@ func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest stri
 		s.byName[mk.Name] = mk
 	}
 	s.order = append(s.order, mk)
+}
+
+// estimateReadThroughMockBytes returns a fast, allocation-free estimate of the
+// live heap retained by a read-through mock (HTTP, Mongo, or MySQL). Spilled
+// responses are nil in memory and contribute zero payload bytes.
+func estimateReadThroughMockBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	n := int64(512) + int64(len(m.Name)+len(m.Kind)+len(m.Version))
+	for k, v := range m.Spec.Metadata {
+		n += int64(len(k)+len(v)) + 32
+	}
+	if r := m.Spec.HTTPReq; r != nil {
+		n += 128 + int64(len(r.Method)+len(r.URL)+len(r.Body))
+		for k, v := range r.Header {
+			n += int64(len(k)+len(v)) + 32
+		}
+	}
+	if r := m.Spec.HTTPResp; r != nil {
+		n += 128 + int64(len(r.StatusMessage)+len(r.Body))
+		for k, v := range r.Header {
+			n += int64(len(k)+len(v)) + 32
+		}
+	}
+	for _, mr := range m.Spec.MongoRequests {
+		n += 64 + estimateMongoMessageBytes(mr.Message)
+	}
+	for _, mr := range m.Spec.MongoResponses {
+		n += 64 + estimateMongoMessageBytes(mr.Message)
+	}
+	for _, mr := range m.Spec.MySQLRequests {
+		n += 64 + estimateMySQLMessageBytes(mr.Message)
+	}
+	for _, mr := range m.Spec.MySQLResponses {
+		n += 64 + int64(len(mr.Payload)) + estimateMySQLMessageBytes(mr.Message)
+	}
+	return n
+}
+
+func estimateMongoMessageBytes(msg any) int64 {
+	switch v := msg.(type) {
+	case *models.MongoOpMessage:
+		if v == nil {
+			return 0
+		}
+		var n int64
+		for _, sec := range v.Sections {
+			n += int64(len(sec)) + 16
+		}
+		return n
+	case models.MongoOpMessage:
+		var n int64
+		for _, sec := range v.Sections {
+			n += int64(len(sec)) + 16
+		}
+		return n
+	case *models.MongoOpQuery:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.FullCollectionName) + len(v.Query) + len(v.ReturnFieldsSelector))
+	case *models.MongoOpReply:
+		if v == nil {
+			return 0
+		}
+		var n int64
+		for _, doc := range v.Documents {
+			n += int64(len(doc)) + 16
+		}
+		return n
+	case *models.MongoOpCompressed:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.CompressedData))
+	case *models.MongoOpUnknown:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Data))
+	}
+	return 0
+}
+
+func estimateMySQLMessageBytes(msg any) int64 {
+	switch v := msg.(type) {
+	case *mysql.QueryPacket:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Query) + len(v.NullBitmap))
+	case *mysql.TextResultSet:
+		if v == nil {
+			return 0
+		}
+		n := int64(len(v.EOFAfterColumns))
+		if v.FinalResponse != nil {
+			n += int64(len(v.FinalResponse.Data) + len(v.FinalResponse.Type))
+		}
+		for _, col := range v.Columns {
+			if col != nil {
+				n += 64 + int64(len(col.Name)+len(col.Table)+len(col.Schema))
+			}
+		}
+		for _, row := range v.Rows {
+			if row != nil {
+				n += 32 + estimateMySQLRowValuesBytes(row.Values)
+			}
+		}
+		return n
+	case *mysql.BinaryProtocolResultSet:
+		if v == nil {
+			return 0
+		}
+		n := int64(len(v.EOFAfterColumns))
+		if v.FinalResponse != nil {
+			n += int64(len(v.FinalResponse.Data) + len(v.FinalResponse.Type))
+		}
+		for _, col := range v.Columns {
+			if col != nil {
+				n += 64 + int64(len(col.Name)+len(col.Table)+len(col.Schema))
+			}
+		}
+		for _, row := range v.Rows {
+			if row != nil {
+				n += 32 + int64(len(row.RowNullBuffer)) + estimateMySQLRowValuesBytes(row.Values)
+			}
+		}
+		return n
+	case *mysql.GenericResponse:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Data) + len(v.Type))
+	}
+	return 0
+}
+
+func estimateMySQLRowValuesBytes(vals []mysql.ColumnEntry) int64 {
+	var n int64
+	for _, ce := range vals {
+		n += 32 + int64(len(ce.Name))
+		switch val := ce.Value.(type) {
+		case string:
+			n += int64(len(val))
+		case []byte:
+			n += int64(len(val))
+		}
+	}
+	return n
 }
 
 func hasReadThroughTag(mk *models.Mock) bool {

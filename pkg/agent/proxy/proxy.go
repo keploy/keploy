@@ -5205,6 +5205,78 @@ func (p *Proxy) OpenTestFilteredWithWindow(ctx context.Context, filtered []*mode
 	return nil
 }
 
+// CanRetainStartup reports whether the proxy's mock manager holds an intact
+// startup band for firstWindowStart that can be retained across per-test
+// window updates without multi-worker instance managers active.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool {
+	m := p.getMockManager()
+	if m == nil || !m.CanRetainStartup(firstWindowStart, agentOwnsConsumed, clientConsumed) {
+		return false
+	}
+	s := &p.instances
+	s.mu.RLock()
+	hasWorkers := len(s.mgrs) > 0
+	s.mu.RUnlock()
+	return !hasWorkers
+}
+
+// SetMocksWithWindowRetainingStartup stages a new per-test window while
+// retaining the already-staged startup tier (and optionally the unfiltered
+// tier). Returns agent.ErrStartupNotRetained or agent.ErrUnfilteredNotRetained
+// without mutating trees or window state if retention can no longer be honored.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error {
+	m := p.getMockManager()
+	if m == nil {
+		return agent.ErrStartupNotRetained
+	}
+	if err := p.stageRetainingStartup(m, "mocksWindowRetainingStartup", func(mm *MockManager) error {
+		return mm.SetMocksWithWindowRetainingStartup(filtered, unFiltered, start, end, retainUnfiltered)
+	}); err != nil {
+		return err
+	}
+	p.deriveMysqlPorts(filtered, unFiltered, p.seededDestinations())
+	recorded.add(filtered, unFiltered)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
+// OpenTestWithWindowRetainingStartup stages a test's per-test window while
+// retaining the already-staged startup tier (and optionally the unfiltered
+// tier) and begins its variables in one step.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error {
+	m := p.getMockManager()
+	if m == nil {
+		if len(given) > 0 {
+			return errNoMockManager
+		}
+		return agent.ErrStartupNotRetained
+	}
+	if err := p.stageRetainingStartup(m, "", func(mm *MockManager) error {
+		return mm.OpenTestWithWindowRetainingStartup(filtered, unFiltered, start, end, given, retainUnfiltered)
+	}); err != nil {
+		return err
+	}
+	p.deriveMysqlPorts(filtered, unFiltered, p.seededDestinations())
+	recorded.add(filtered, unFiltered)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
 // stageWithWindow is SetMocksWithWindow, the mock manager's part staged by
 // stage.
 func (p *Proxy) stageWithWindow(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, key string, stage func(*MockManager)) {
@@ -5279,6 +5351,7 @@ var (
 	_ agent.ScopeStager                      = (*Proxy)(nil)
 	_ agent.ScopeReplacedStager              = (*Proxy)(nil)
 	_ agent.UnfilteredRetainingWindowedProxy = (*Proxy)(nil)
+	_ agent.StartupRetainingWindowedProxy    = (*Proxy)(nil)
 )
 
 // FirstTestWindowStart returns the earliest test window start observed

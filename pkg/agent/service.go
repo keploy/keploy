@@ -1522,6 +1522,24 @@ type UnfilteredRetainingWindowedProxy interface {
 	CanRetainUnfiltered() bool
 }
 
+// ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods
+// when the proxy cannot safely retain its already-staged startup tier under
+// its staging lock (for example, a set boundary, cutoff change, or worker
+// manager invalidation raced after CanRetainStartup). The proxy leaves its
+// trees, window, and variable state untouched so the caller can fall back to
+// reloading the startup band.
+var ErrStartupNotRetained = errors.New("startup tier cannot be retained")
+
+// StartupRetainingWindowedProxy is an optional WindowedProxy extension that
+// retains the already-staged startup tier across per-test windows under strict
+// timestamp filtering when firstWindowStart is unchanged, avoiding repeated
+// disk.LoadBefore reads and startup tree rebuilds on every test.
+type StartupRetainingWindowedProxy interface {
+	CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool
+	SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error
+	OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error
+}
+
 // AsyncMockLoader is an optional Proxy capability. The agent hands the proxy
 // the COMPLETE async-mock corpus exactly once (at mock-store time) so the
 // async engine can build its per-lane ordered streams. Proxies without async
