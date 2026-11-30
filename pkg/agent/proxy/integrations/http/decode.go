@@ -644,7 +644,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// provenswitch, and window rules. On a hit, matchOf has
 				// already marked/consumed the mock and it flows into the
 				// normal matched path (answerFault -> serveFault -> hold).
-				if !ok && (lmiss == nil || !lmiss.moved) {
+				if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
 					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
 					if provenswitch.On() {
 						detect, correlate = false, true

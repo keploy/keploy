@@ -122,18 +122,31 @@ func IsPathProtocol(protocol string) bool {
 	return isHTTPProtocol(protocol) || strings.EqualFold(protocol, "gRPC")
 }
 
-// MockURLShape is a recorded HTTP mock's URL as evidence names it: its host
-// and port, as a call's destination names them (no credentials), and its
-// path's shape (PathShape), read as a variable's place reads it (the parsed
-// URL's escaped path and query), with every path segment the
-// mock declares for a test variable (DeclaredPathPlaces) written {}, whatever
-// its look. "" for a mock with no HTTP request; {} for a URL that does not
-// parse.
+// MockURLShape is a recorded HTTP or HTTP/2 mock's URL as evidence names it:
+// its host and port, as a call's destination names them (no credentials), and
+// its path's shape (PathShape), read as a variable's place reads it (the
+// parsed URL's escaped path and query), with every path segment the mock
+// declares for a test variable (DeclaredPathPlaces) written {}, whatever its
+// look. "" for a mock with no HTTP or HTTP/2 request; {} for a URL that does
+// not parse.
 func MockURLShape(m *Mock) string {
-	if m == nil || m.Spec.HTTPReq == nil {
+	if m == nil {
 		return ""
 	}
-	u, err := ParseRequestURL(strings.TrimSpace(m.Spec.HTTPReq.URL))
+	var rawURL, fallbackHost string
+	switch {
+	case (m.Kind == HTTP2 || m.Kind == HTTP2Fault) && m.Spec.HTTP2Req != nil:
+		rawURL = m.Spec.HTTP2Req.URL
+		fallbackHost = strings.TrimSpace(m.Spec.HTTP2Req.Authority)
+	case m.Spec.HTTPReq != nil:
+		rawURL = m.Spec.HTTPReq.URL
+	case m.Spec.HTTP2Req != nil:
+		rawURL = m.Spec.HTTP2Req.URL
+		fallbackHost = strings.TrimSpace(m.Spec.HTTP2Req.Authority)
+	default:
+		return ""
+	}
+	u, err := ParseRequestURL(strings.TrimSpace(rawURL))
 	if err != nil {
 		return pathHole
 	}
@@ -151,7 +164,14 @@ func MockURLShape(m *Mock) string {
 	if relative {
 		shape = strings.TrimPrefix(shape, "/")
 	}
-	return u.Host + shape
+	host := u.Host
+	if host == "" {
+		if _, h, ok := strings.Cut(fallbackHost, "@"); ok {
+			fallbackHost = h
+		}
+		host = fallbackHost
+	}
+	return host + shape
 }
 
 // DeclaredPathPlaces are the URL path places (url.path[<n>]) a mock declares

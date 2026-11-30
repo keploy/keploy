@@ -134,6 +134,9 @@ func TestRecordV2_ThroughTheRelayOpenAtStopWhileSocketsStayOpen(t *testing.T) {
 		rest := c.end(t)
 		var sawNext bool
 		for _, m := range rest {
+			if m.Spec.HTTPReq != nil && strings.HasSuffix(m.Spec.HTTPReq.URL, "?watch=true") {
+				t.Fatalf("unexpected second mock for already-emitted open-at-stop watch: fault=%+v resp=%+v", m.Spec.Fault, m.Spec.HTTPResp)
+			}
 			if m.Spec.HTTPReq != nil && strings.HasSuffix(m.Spec.HTTPReq.URL, "/v1/buckets/app") {
 				if m.Spec.Fault != nil {
 					t.Fatalf("post-stop answered request got unexpected fault: %+v", m.Spec.Fault)
@@ -148,4 +151,73 @@ func TestRecordV2_ThroughTheRelayOpenAtStopWhileSocketsStayOpen(t *testing.T) {
 			t.Fatalf("expected post-stop keep-alive request /v1/buckets/app to be recorded cleanly, got %d mocks", len(rest))
 		}
 	})
+}
+
+// TestNoAnsweredTwinAfterOpenAtStopEmit verifies that once NoteStop wakes
+// recordV2 and emits an OpenAtStop mock for an open watch, a response arriving
+// later on the still-open connection is read for framing only and never emits
+// a second answered twin mock.
+func TestNoAnsweredTwinAfterOpenAtStopEmit(t *testing.T) {
+	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+	const lateResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, watchReq)
+			relayed(t, c.dest, watchReq)
+			c.mgr.NoteStop(time.Now())
+
+			var all []*models.Mock
+			select {
+			case m := <-c.mocks:
+				wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+				all = append(all, m)
+			case <-time.After(5 * time.Second):
+				t.Fatal("no OpenAtStop mock on NoteStop")
+			}
+
+			write(t, c.dest, c.dst, lateResp)
+			relayed(t, c.app, lateResp)
+			all = append(all, c.end(t)...)
+
+			var watch, answered int
+			for _, m := range all {
+				if m.Spec.HTTPReq != nil && strings.HasSuffix(m.Spec.HTTPReq.URL, "?watch=true") {
+					watch++
+					if m.Spec.Fault == nil || !m.Spec.Fault.OpenAtStop {
+						answered++
+					}
+				}
+			}
+			if watch != 1 || answered != 0 {
+				t.Fatalf("watch request recorded %d times (%d answered twins), want once open-at-stop", watch, answered)
+			}
+		})
+	}
+}
+
+// TestOpenAtStopPerSessionBudgetCap verifies that openAtStopBudget caps emitted
+// open-at-stop mocks per recording session at maxOpenAtStopMocksPerSession.
+func TestOpenAtStopPerSessionBudgetCap(t *testing.T) {
+	h := &HTTP{}
+	key := make(chan struct{})
+	var admitted, skipped int
+	for i := 0; i < maxOpenAtStopMocksPerSession+10; i++ {
+		if h.takeOpenAtStopSlot(key) {
+			admitted++
+		} else {
+			skipped++
+		}
+	}
+	if admitted != maxOpenAtStopMocksPerSession || skipped != 10 {
+		t.Fatalf("admitted=%d skipped=%d, want %d and 10", admitted, skipped, maxOpenAtStopMocksPerSession)
+	}
+	// A fresh recording session key gets its own independent budget.
+	key2 := make(chan struct{})
+	if !h.takeOpenAtStopSlot(key2) {
+		t.Fatal("fresh recording session should have a fresh open-at-stop budget")
+	}
 }

@@ -335,6 +335,17 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 	if err := bad.ValidateFault(); err == nil {
 		t.Fatal("expected error for fault messages on HTTP2 mock")
 	}
+	for _, f := range []*Fault{
+		{Kind: FaultTimeout},
+		{Kind: FaultReset},
+		{Kind: FaultEOF},
+		{Kind: FaultDelay, Delay: time.Second},
+	} {
+		unsupported := &Mock{Name: "h2-other", Kind: HTTP2, Spec: MockSpec{Fault: f}}
+		if err := unsupported.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+			t.Fatalf("HTTP2 fault %+v: got %v, want ErrFaultUnsupported", f, err)
+		}
+	}
 }
 
 func TestFaultGRPCString(t *testing.T) {
