@@ -6256,6 +6256,15 @@ const (
 	claimDropped
 )
 
+// now is the wall time StaleHorizon expiry is read against: m.clock when a
+// test set one, else time.Now.
+func (m *SyncMockManager) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
+	}
+	return time.Now()
+}
+
 // maxSentClaimed bounds sentClaimed. Past it the oldest eighth is forgotten at
 // once (so a note at the bound costs a copy of the list once per eighth of it,
 // not at every note), and said (evictSentClaimedLocked): their mocks were
@@ -6273,13 +6282,6 @@ const maxSentClaimed = 1 << 16
 // request's own, which takes what no other request claims: a streaming response
 // yields at its headers, and the mocks its body's handler requests are still
 // its. Caller holds m.mu.
-func (m *SyncMockManager) now() time.Time {
-	if m.clock != nil {
-		return m.clock()
-	}
-	return time.Now()
-}
-
 func (m *SyncMockManager) startupClaimedLocked(mk *models.Mock, self *Window, owner *resolvedWindow) bool {
 	at := mk.Spec.ReqTimestampMock
 	if at.IsZero() {
