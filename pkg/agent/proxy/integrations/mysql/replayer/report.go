@@ -140,7 +140,12 @@ type mockMiss struct {
 	closestOK bool
 	// sensitive is what the report hides of the call because of the column
 	// a value is bound to (sensitiveFor), read once the report is built.
-	sensitive      *sensitiveValues
+	sensitive *sensitiveValues
+	// slotCache memoizes per-statement sensitive slot analysis across
+	// reportDiffs, sensitiveFor, liveCommand, Diff and wholeRequests so each
+	// unique statement is parsed and scanned at most once per miss. Held behind
+	// a pointer so formatting a mockMiss value never dumps raw SQL cache keys.
+	slotCache      *missSlotCache
 	fieldDiffs     []models.MockFieldDiff
 	strictRejected int
 	// candidateCount is how many MySQL mocks the scan actually considered, and
@@ -182,9 +187,9 @@ func (m *mockMiss) liveCommand(msg any, decodeCtx *wire.DecodeContext) string {
 	sensitive := m.sensitiveFor(msg, decodeCtx)
 	switch msg := msg.(type) {
 	case *mysql.QueryPacket:
-		return redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query)))
+		return mismatch.ScrubSecretsInText(m.redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query))))
 	case *mysql.StmtPreparePacket:
-		return redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query)))
+		return mismatch.ScrubSecretsInText(m.redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(msg.Query))))
 	case *mysql.StmtExecutePacket:
 		// EXECUTE carries no SQL text of its own: the prepared query is
 		// resolved by the runtime stmtID map, and the bound values shown,
@@ -192,7 +197,7 @@ func (m *mockMiss) liveCommand(msg any, decodeCtx *wire.DecodeContext) string {
 		if msg != nil {
 			query := ""
 			if decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
-				query = redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(decodeCtx.StmtIDToQuery[msg.StatementID])))
+				query = mismatch.ScrubSecretsInText(m.redactSensitiveLiterals(m.places.liveStatement(sqlStatementIdentity(decodeCtx.StmtIDToQuery[msg.StatementID]))))
 			}
 			return strings.TrimSpace(query + " " + formatExecParams(sensitive.params(m.places.liveParams(msg.Parameters))))
 		}
@@ -244,6 +249,7 @@ func unknownStatementsMiss(unknown []*models.Mock, instead *models.Mock, candida
 
 // formatExecParams renders bound parameter values for mismatch reports,
 // bounded per-value and overall so a blob param can't flood the report.
+// Credential-shaped values are redacted before the 48-byte display cut.
 func formatExecParams(params []mysql.Parameter) string {
 	if len(params) == 0 {
 		return ""
@@ -256,7 +262,11 @@ func formatExecParams(params []mysql.Parameter) string {
 			// what makes it a secret (executeForLog).
 			v = maskedAttributeValue
 		}
-		vals = append(vals, truncate(fmt.Sprintf("%v", v), 48))
+		s := boundedParamText(v)
+		if s != valueRedacted && mismatch.LooksLikeSecretValue(s) {
+			s = valueRedacted
+		}
+		vals = append(vals, truncate(s, 48))
 	}
 	return "params=[" + strings.Join(vals, ", ") + "]"
 }

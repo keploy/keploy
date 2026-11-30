@@ -403,3 +403,55 @@ func TestPrintMismatchReport_FallsBackWhenTheMySQLCommandsReadAlike(t *testing.T
 		t.Errorf("want the field table in place of an empty command diff:\n%s", out)
 	}
 }
+
+// When a MySQL report carries both whole requests and an explanation in Diff
+// beyond the short actual:/closest: lines (such as the list of EXECUTE mocks
+// whose PREPARE is missing), the CLI prints that explanation under the command
+// diff so the hint below never points at an omitted list.
+func TestPrintMismatchReport_PrintsMySQLDiffNoteAlongsideCommandDiff(t *testing.T) {
+	const why = "this test's recording holds COM_STMT_EXECUTE mocks whose statement keploy cannot tell (mock-exec-1, mock-exec-2): the mock does not record its query"
+	r := &models.MockMismatchReport{
+		Protocol:       "MySQL",
+		ActualSummary:  "COM_STMT_EXECUTE SELECT id FROM users WHERE id = ? params=[7]",
+		ClosestMock:    "mock-exec-1",
+		Diff:           "actual: SELECT id FROM users WHERE id = ? params=[7]\nclosest: \n" + why,
+		ClosestMockReq: "COM_STMT_EXECUTE (statement not known)\nparam 1: 7 (VAR_STRING)",
+		ReceivedReq:    "COM_STMT_EXECUTE SELECT id FROM users WHERE id = ?\nparam 1: 7 (VAR_STRING)",
+		NextSteps:      "The COM_STMT_PREPARE mocks these EXECUTEs need were most likely deleted.",
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if !strings.Contains(out, "Command diff against mock-exec-1") {
+		t.Errorf("expected command diff:\n%s", out)
+	}
+	if !strings.Contains(out, "  Note: "+why+"\n") {
+		t.Errorf("expected Diff explanation under command diff:\n%s", out)
+	}
+	if strings.Contains(out, "actual:") || strings.Contains(out, "closest:") {
+		t.Errorf("redundant actual/closest lines should not be repeated:\n%s", out)
+	}
+
+	// Fallback path when whole requests read alike and FieldDiffs are shown.
+	r.ClosestMockReq = r.ReceivedReq
+	r.FieldDiffs = []models.MockFieldDiff{{Path: "body.parameters.0.value", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "7"}}
+	out = printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if !strings.Contains(out, "  Note: "+why+"\n") {
+		t.Errorf("expected Diff explanation under fallback field table:\n%s", out)
+	}
+}
+
+// When both sides of a MySQL miss redact a drifted credential (leaving
+// ClosestMockReq empty so the CLI falls back to FieldDiffs), the printed
+// output shows "(redacted)" and never a raw secret.
+func TestPrintMismatchReport_NeverPrintsRedactedCredentialOnFallback(t *testing.T) {
+	r := &models.MockMismatchReport{
+		Protocol:      "MySQL",
+		ActualSummary: "COM_QUERY UPDATE users SET password = '(redacted)' WHERE id = 1",
+		ClosestMock:   "mock-update",
+		ReceivedReq:   "COM_QUERY UPDATE users SET password = '(redacted)' WHERE id = 1",
+		FieldDiffs:    []models.MockFieldDiff{{Path: "body.query.literals.0", Kind: models.DiffKindValueChanged, Expected: "(redacted)", Actual: "(redacted)"}},
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if !strings.Contains(out, "body.query.literals.0") || !strings.Contains(out, "(redacted)") {
+		t.Errorf("expected redacted field diff table:\n%s", out)
+	}
+}

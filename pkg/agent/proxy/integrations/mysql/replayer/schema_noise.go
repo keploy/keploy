@@ -597,6 +597,13 @@ type bodyNoiseKey struct {
 // rawFieldDiffs computes the unredacted field-level diffs against the first
 // strict-rejected candidate on demand (only when a miss report is built).
 func (g *strictGate) rawFieldDiffs() []models.MockFieldDiff {
+	return g.fieldDiffsWith(nil)
+}
+
+// fieldDiffsWith computes field-level diffs against the first strict-rejected
+// candidate, consulting redactValue on each uncut scalar value before 96-byte
+// truncation so long or escaped sensitive values are redacted prior to cutting.
+func (g *strictGate) fieldDiffsWith(redactValue func(string) bool) []models.MockFieldDiff {
 	in := g.closestDiff
 	if in.mock == nil || in.live == nil {
 		return nil
@@ -609,14 +616,21 @@ func (g *strictGate) rawFieldDiffs() []models.MockFieldDiff {
 	// so learned noise tolerates value drift while still reporting missing
 	// fields and JSON type changes.
 	known, typeStrict := in.engine.StrictNoise(in.mock, in.noise)
-	return maskAttributeDiffs(matcher.JSONFieldDiffsWithTypeStrict(string(recorded), string(in.live.Raw()), known, typeStrict, "body.", 96), in.mock, g.live)
+	return maskAttributeDiffs(matcher.JSONFieldDiffsWithTypeStrictRedacted(string(recorded), string(in.live.Raw()), known, typeStrict, "body.", 96, redactValue), in.mock, g.live)
 }
 
 // reportDiffs computes the miss report's field diffs against closestMock and
 // redacts both values of each diff at a place of places (closestPlaces among
-// them).
+// them), redacting credential-shaped values and sensitive SQL literals before
+// truncation.
 func (g *strictGate) reportDiffs(places redactedPlaces) []models.MockFieldDiff {
-	return places.fieldDiffs(g.rawFieldDiffs(), liveStatementOf(g.live, g.liveQuery))
+	if g.closestDiff.mock == nil || g.closestDiff.live == nil {
+		return nil
+	}
+	liveRaw := liveStatementOf(g.live, g.liveQuery)
+	recRaw := recordedStatementOf(g.closestDiff.mock, g.queries[g.closestDiff.mock])
+	redact := sensitiveDiffValueRedactor(liveRaw, recRaw, newMissSlotCache())
+	return places.fieldDiffs(g.fieldDiffsWith(redact), liveRaw)
 }
 
 // resetDiagnostics clears the rejection diagnostics for a scan that starts over

@@ -2764,6 +2764,11 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		// the wrap, and a statement nearly always has spaces and runs long.
 		if !printCommandDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq) {
 			printFieldDiffsOrDiff(w, r)
+			if len(r.FieldDiffs) > 0 {
+				if why := mysqlDiffWhy(r.Diff); why != "" {
+					_, _ = fmt.Fprintf(w, "  Note: %s\n", why)
+				}
+			}
 			break
 		}
 		// The command diff shows the bound values, not the noise paths a
@@ -2773,6 +2778,12 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		// field diffs are of.
 		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 {
 			_, _ = fmt.Fprintf(w, "  Fields that differ: %s\n", strings.Join(paths, ", "))
+		}
+		// Carry any explanation lines of Diff past actual:/closest: (such as
+		// the list of COM_STMT_EXECUTE mocks whose PREPARE is gone) so the
+		// hint printed below does not point at an omitted list.
+		if why := mysqlDiffWhy(r.Diff); why != "" {
+			_, _ = fmt.Fprintf(w, "  Note: %s\n", why)
 		}
 	case r.ClosestMockReq != "" && r.ReceivedReq != "":
 		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
@@ -2903,6 +2914,24 @@ func fieldDiffPaths(diffs []models.MockFieldDiff) []string {
 		paths = append(paths, d.Path)
 	}
 	return paths
+}
+
+// mysqlDiffWhy returns the explanation lines of a MySQL mismatch report's Diff
+// past its short "actual:" / "closest:" lines (for example, the unknown
+// statement explanation naming EXECUTE mocks whose PREPARE is gone).
+func mysqlDiffWhy(diff string) string {
+	if diff == "" {
+		return ""
+	}
+	var extra []string
+	for _, line := range strings.Split(diff, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "actual:") || strings.HasPrefix(trimmed, "closest:") {
+			continue
+		}
+		extra = append(extra, trimmed)
+	}
+	return strings.Join(extra, " ")
 }
 
 // printRequestDiff renders the closest mock's recorded request against the live

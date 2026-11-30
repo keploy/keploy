@@ -487,3 +487,311 @@ func TestMySQLMissReportHidesACredentialColumnsValueInEveryField(t *testing.T) {
 		})
 	}
 }
+
+// Credential literals longer than the field differ's 96-byte truncation cut
+// and escaped string literals (whose parsed form differs from their SQL text)
+// are redacted before truncation so neither side leaks into FieldDiffs or any
+// other report field.
+func TestMySQLMissReportRedactsLongAndEscapedCredentialLiteralsBeforeTruncation(t *testing.T) {
+	query := func(sql string) func(c mysqlClient) {
+		return func(c mysqlClient) { c.send(0, append([]byte{mysql.COM_QUERY}, sql...)) }
+	}
+	longRec := "OLDSECRET" + strings.Repeat("o", 115)
+	longLive := "LIVESECRET" + strings.Repeat("s", 115)
+
+	for _, tc := range []struct {
+		name     string
+		recorded string
+		live     string
+		leaks    []string
+		noDiffs  bool
+	}{{
+		name:     "credential literal longer than 96 bytes",
+		recorded: "UPDATE users SET password = '" + longRec + "' WHERE id = 1",
+		live:     "UPDATE users SET password = '" + longLive + "' WHERE id = 1",
+		leaks:    []string{"OLDSECRET", "LIVESECRET", strings.Repeat("o", 40), strings.Repeat("s", 40)},
+	}, {
+		name:     "both sides hold escaped credential literals",
+		recorded: `UPDATE users SET password = 'old\'pass1' WHERE id = 1`,
+		live:     `UPDATE users SET password = 'hunter\'2pw' WHERE id = 1`,
+		leaks:    []string{"old'pass1", `old\'pass1`, "hunter'2pw", `hunter\'2pw`},
+	}, {
+		name:     "live side holds an escaped credential literal",
+		recorded: `UPDATE users SET password = 'oldpass1' WHERE id = 1`,
+		live:     `UPDATE users SET password = 'hunter\'2pw' WHERE id = 1`,
+		leaks:    []string{"oldpass1", "hunter'2pw", `hunter\'2pw`},
+	}, {
+		name:     "unparseable sensitive multi-statement longer than 96 bytes",
+		recorded: "UPDATE users SET password = '" + longRec + "' WHERE id = 1; SELECT 1",
+		live:     "UPDATE users SET password = '" + longLive + "' WHERE id = 1; SELECT 1",
+		leaks:    []string{"OLDSECRET", "LIVESECRET", strings.Repeat("o", 40), strings.Repeat("s", 40)},
+		noDiffs:  true,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeMockDb{session: []*models.Mock{nativeHandshake(), queryRecorded("mock-stmt", tc.recorded, nil)}}
+			rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, query(tc.live))
+			text, logged := reportText(rep), logText(logs)
+			for _, secret := range tc.leaks {
+				assert.NotContains(t, text, secret, "report leaked %q", secret)
+				assert.NotContains(t, logged, secret, "logs leaked %q", secret)
+			}
+			if !tc.noDiffs {
+				require.NotEmpty(t, rep.FieldDiffs)
+			}
+			for _, d := range rep.FieldDiffs {
+				assert.Equal(t, valueRedacted, d.Expected, d.Path)
+				assert.Equal(t, valueRedacted, d.Actual, d.Path)
+			}
+		})
+	}
+}
+
+// Credential-shaped values (tokens, API keys, JWTs) are redacted across every
+// field of the report (ReceivedReq, ClosestMockReq, Diff, ActualSummary and
+// FieldDiffs) even when bound to a non-sensitive column name and even when
+// longer than formatExecParams's 48-byte display cut.
+func TestMySQLMissReportRedactsCredentialShapedValuesInEveryField(t *testing.T) {
+	const stmt = "SELECT name FROM users WHERE id = ? AND ref = ?"
+	recTok := "ghp_" + strings.Repeat("A", 36)
+	liveTok := "ghp_" + strings.Repeat("B", 36)
+	// Payload exceeds 60 bytes so the third JWT segment sits past the 96-byte
+	// FieldDiffs truncation boundary; only pre-cut redaction sees the full token.
+	recJWT := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + strings.Repeat("A", 64) + "." + strings.Repeat("C", 32)
+	liveJWT := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + strings.Repeat("B", 64) + "." + strings.Repeat("D", 32)
+
+	for _, tc := range []struct {
+		name  string
+		rec   string
+		live  string
+		leaks []string
+	}{{
+		name:  "GitHub token bound to a non-sensitive column",
+		rec:   recTok,
+		live:  liveTok,
+		leaks: []string{"ghp_A", "ghp_B", recTok, liveTok},
+	}, {
+		name:  "JWT longer than 48 bytes bound to a non-sensitive column",
+		rec:   recJWT,
+		live:  liveJWT,
+		leaks: []string{"eyJhbGci", strings.Repeat("A", 20), strings.Repeat("B", 20)},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeMockDb{session: []*models.Mock{
+				nativeHandshake(),
+				preparedMock("mock-prepare", "0", 1, stmt, stmtT0),
+				executedMock("mock-execute", 1, stmtT0.Add(time.Millisecond), "row", "", "41", tc.rec),
+			}}
+			rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, prepareAndExecute(stmt, "41", tc.live))
+			text, logged := reportText(rep), logText(logs)
+			for _, secret := range tc.leaks {
+				assert.NotContains(t, text, secret, "report leaked %q", secret)
+				assert.NotContains(t, logged, secret, "logs leaked %q", secret)
+			}
+			assert.Contains(t, rep.ReceivedReq, valueRedacted)
+			assert.Contains(t, rep.Diff, valueRedacted)
+			assert.Contains(t, rep.ActualSummary, valueRedacted)
+			require.NotEmpty(t, rep.FieldDiffs)
+			for _, d := range rep.FieldDiffs {
+				assert.Equal(t, valueRedacted, d.Expected, d.Path)
+				assert.Equal(t, valueRedacted, d.Actual, d.Path)
+			}
+		})
+	}
+
+	// Token written inline in a COM_QUERY on a non-sensitive column.
+	recKey := "sk_live_" + strings.Repeat("A", 24)
+	liveKey := "sk_live_" + strings.Repeat("B", 24)
+	db := &fakeMockDb{session: []*models.Mock{
+		nativeHandshake(),
+		queryRecorded("mock-query", "SELECT id FROM t WHERE ref = '"+recKey+"'", nil),
+	}}
+	rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, func(c mysqlClient) {
+		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT id FROM t WHERE ref = '"+liveKey+"'"...))
+	})
+	text, logged := reportText(rep), logText(logs)
+	for _, secret := range []string{"sk_live_A", "sk_live_B"} {
+		assert.NotContains(t, text, secret, "query report leaked %q", secret)
+		assert.NotContains(t, logged, secret, "query logs leaked %q", secret)
+	}
+	assert.Contains(t, rep.Diff, valueRedacted)
+	assert.Contains(t, rep.ActualSummary, valueRedacted)
+}
+
+// Statements that vitess cannot parse or that bind values through shapes
+// column attribution cannot tie to a non-sensitive column fail closed when a
+// sensitive identifier or cryptographic function is present.
+func TestWholeRequestsFailClosedOnUnattributableAndUnparseableSQLShapes(t *testing.T) {
+	const secret = "hunter2pw"
+	params := func(vals ...string) []mysql.Parameter {
+		out := make([]mysql.Parameter, len(vals))
+		for i, v := range vals {
+			out[i] = str(v)
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		stmt string
+		vals []string
+		kept string // optional non-sensitive value that stays readable
+	}{
+		{"SELECT id FROM users WHERE email = ? AND password = BINARY ?", []string{"a@x.io", secret}, "a@x.io"},
+		{"SELECT id FROM users WHERE ? = password", []string{secret}, ""},
+		{"SELECT id FROM users WHERE password NOT LIKE ?", []string{secret}, ""},
+		{"SELECT id FROM users WHERE LOWER(api_key) = ?", []string{secret}, ""},
+		{"UPDATE users SET data = JSON_SET(data, '$.password', ?) WHERE id = ?", []string{secret, "42"}, "42"},
+		{"SELECT id FROM users WHERE JSON_EXTRACT(data, '$.password') = ?", []string{secret}, ""},
+		{"INSERT INTO users (id, password) SELECT ?, ?", []string{"1", secret}, ""},
+		{"SELECT id FROM users WHERE (email, password) = (?, ?)", []string{"a@x.io", secret}, ""},
+		{"SELECT AES_DECRYPT(col, ?) FROM t WHERE id = ?", []string{secret, "42"}, "42"},
+		{"SET PASSWORD FOR 'app'@'%' = ?", []string{secret}, ""},
+	} {
+		t.Run("execute/"+tc.stmt, func(t *testing.T) {
+			miss := missNaming(mockOf(executeCmd(params(tc.vals...)...)), tc.stmt, "COM_STMT_EXECUTE", redactedPlaces{})
+			_, received := miss.wholeRequests(executeCmd(params(tc.vals...)...), execOf(tc.stmt))
+			diff := miss.liveCommand(executeCmd(params(tc.vals...)...).Message, execOf(tc.stmt))
+			assert.NotContains(t, received, secret, "view leaked secret")
+			assert.NotContains(t, diff, secret, "diff leaked secret")
+			assert.Contains(t, received, valueRedacted)
+			assert.Contains(t, diff, valueRedacted)
+			if tc.kept != "" {
+				assert.Contains(t, received, tc.kept)
+			}
+		})
+	}
+
+	for _, q := range []string{
+		"UPDATE users SET password = 'hunter2pw' WHERE id = 1; SELECT 1",
+		"ALTER USER 'app'@'%' IDENTIFIED BY 'hunter2pw'",
+		"CREATE USER 'app'@'%' IDENTIFIED BY 'hunter2pw'",
+		"SET PASSWORD FOR 'app'@'%' = 'hunter2pw'",
+		"SELECT id FROM users WHERE password = BINARY 'hunter2pw'",
+		"SELECT id FROM users WHERE 'hunter2pw' = password",
+		"UPDATE users SET data = JSON_SET(data, '$.password', 'hunter2pw') WHERE id = 1",
+	} {
+		t.Run("query/"+q, func(t *testing.T) {
+			miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+			_, received := miss.wholeRequests(queryCmd(q), nil)
+			diff := miss.liveCommand(queryCmd(q).Message, nil)
+			assert.NotContains(t, received, secret, "view leaked secret")
+			assert.NotContains(t, diff, secret, "diff leaked secret")
+			assert.Contains(t, received, valueRedacted)
+			assert.Contains(t, diff, valueRedacted)
+		})
+	}
+}
+
+// SQL column sensitivity matches on word boundaries so non-credential columns
+// whose names happen to contain "auth" or "key" remain readable in diffs,
+// while actual credential columns are still redacted.
+func TestWholeRequestsUseWordBoundaryColumnMatching(t *testing.T) {
+	for _, stmt := range []string{
+		"SELECT id FROM posts WHERE author_id = ?",
+		"SELECT id FROM docs WHERE keyword LIKE ?",
+		"SELECT id FROM t WHERE monkey = ?",
+		"SELECT id FROM t WHERE idempotency_key = ?",
+	} {
+		t.Run("not_redacted/"+stmt, func(t *testing.T) {
+			miss := missNaming(mockOf(executeCmd(str("41"))), stmt, "COM_STMT_EXECUTE", redactedPlaces{})
+			closest, received := miss.wholeRequests(executeCmd(str("42")), execOf(stmt))
+			diff := miss.liveCommand(executeCmd(str("42")).Message, execOf(stmt))
+			assert.Contains(t, closest, "param 1: 41 (VAR_STRING)")
+			assert.Contains(t, received, "param 1: 42 (VAR_STRING)")
+			assert.Contains(t, diff, "42")
+			assert.NotContains(t, closest+received+diff, valueRedacted)
+		})
+	}
+
+	for _, col := range []string{
+		"password", "passwd", "pwd", "secret", "token", "api_key", "apiKey",
+		"access_key", "private_key", "auth_token", "auth_header", "authorization",
+		"credential", "session_id", "session_token", "refresh_token",
+		"client_secret", "bearer", "cookie", "jwt", "otp", "pin", "ssn", "cvv",
+		"salt", "hash", "signature",
+	} {
+		t.Run("redacted/"+col, func(t *testing.T) {
+			stmt := "SELECT id FROM t WHERE " + col + " = ?"
+			miss := missNaming(mockOf(executeCmd(str("val1"))), stmt, "COM_STMT_EXECUTE", redactedPlaces{})
+			_, received := miss.wholeRequests(executeCmd(str("val2")), execOf(stmt))
+			diff := miss.liveCommand(executeCmd(str("val2")).Message, execOf(stmt))
+			assert.Contains(t, received, valueRedacted)
+			assert.NotContains(t, received, "val2")
+			assert.Contains(t, diff, valueRedacted)
+			assert.NotContains(t, diff, "val2")
+		})
+	}
+}
+
+// Sensitive parameter field diffs cover value envelopes ($bin, $ts) as well as
+// plain values, while leaving parameter metadata (name, type, unsigned) visible.
+func TestSensitiveFieldDiffsRedactParameterEnvelopes(t *testing.T) {
+	sv := sensitiveValues{markers: map[int]bool{1: true}}
+	diffs := sv.fieldDiffs([]models.MockFieldDiff{
+		{Path: "body.parameters.1.value.$bin", Kind: models.DiffKindValueChanged, Expected: "b2xk", Actual: "bmV3"},
+		{Path: "body.parameters.1.value.$ts", Kind: models.DiffKindValueChanged, Expected: "2026-01-01T00:00:00Z", Actual: "2026-01-02T00:00:00Z"},
+		{Path: "body.parameters.1.type", Kind: models.DiffKindValueChanged, Expected: "253", Actual: "3"},
+		{Path: "body.parameters.1.unsigned", Kind: models.DiffKindValueChanged, Expected: "false", Actual: "true"},
+		{Path: "body.parameters.0.value.$bin", Kind: models.DiffKindValueChanged, Expected: "b2s=", Actual: "b2sy"},
+	})
+	assert.Equal(t, valueRedacted, diffs[0].Expected)
+	assert.Equal(t, valueRedacted, diffs[0].Actual)
+	assert.Equal(t, valueRedacted, diffs[1].Expected)
+	assert.Equal(t, valueRedacted, diffs[1].Actual)
+	assert.Equal(t, "253", diffs[2].Expected)
+	assert.Equal(t, "3", diffs[2].Actual)
+	assert.Equal(t, "false", diffs[3].Expected)
+	assert.Equal(t, "true", diffs[3].Actual)
+	assert.Equal(t, "b2s=", diffs[4].Expected)
+	assert.Equal(t, "b2sy", diffs[4].Actual)
+
+	// Positional literal redaction also covers already-truncated literal diffs.
+	svLit := sensitiveValues{literalIdxs: map[int]bool{0: true}}
+	litDiffs := svLit.fieldDiffs([]models.MockFieldDiff{
+		{Path: "body.query.literals.0", Kind: models.DiffKindValueChanged, Expected: "OLDooo…", Actual: "LIVEsss…"},
+		{Path: "body.query.literals.1", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"},
+	})
+	assert.Equal(t, valueRedacted, litDiffs[0].Expected)
+	assert.Equal(t, valueRedacted, litDiffs[0].Actual)
+	assert.Equal(t, "1", litDiffs[1].Expected)
+	assert.Equal(t, "2", litDiffs[1].Actual)
+}
+
+// Covers recorded-side place redaction on a non-sensitive column, scrubbing a
+// credential that straddles the 4096-byte statement cut before truncation, and
+// redacting a credential bound only by the recorded side of a drifted template.
+func TestWholeRequestsRecordedPlacesCutBoundaryAndDriftedTemplate(t *testing.T) {
+	t.Run("recorded bound value at a recording-redacted place on a non-sensitive column", func(t *testing.T) {
+		const stmt = "SELECT name FROM users WHERE id = ? AND ref = ?"
+		rec := mockOf(executeCmd(str("41"), str(redactedPlaceholder)))
+		rec.Noise = redactedNoise
+		miss := missNaming(rec, stmt, "COM_STMT_EXECUTE", placesOf(rec))
+		closest, received := miss.wholeRequests(executeCmd(str("42"), str(liveSecret)), execOf(stmt))
+		assert.Contains(t, closest, "param 2: "+valueRedacted+" (VAR_STRING)")
+		assert.Contains(t, received, "param 2: "+valueRedacted+" (VAR_STRING)")
+		assert.NotContains(t, closest, redactedPlaceholder)
+		assert.NotContains(t, received, liveSecret)
+	})
+
+	t.Run("credential straddling the 4096-byte statement cut is scrubbed before truncation", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("A", 36)
+		prefix := "SELECT * FROM notes WHERE body = '"
+		padLen := maxRenderedStatement - len(prefix) - 16
+		q := prefix + strings.Repeat("x", padLen) + " " + tok + "'"
+		miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+		_, received := miss.wholeRequests(queryCmd(q), nil)
+		assert.Contains(t, received, valueRedacted)
+		assert.NotContains(t, received, "ghp_")
+	})
+
+	t.Run("recorded template binds a credential column at a position the live template does not", func(t *testing.T) {
+		const (
+			recStmt  = "SELECT name FROM users WHERE password = ? AND id = ?"
+			liveStmt = "SELECT name FROM users WHERE id = ? AND ref = ?"
+		)
+		miss := missNaming(mockOf(executeCmd(str("oldpass1"), str("41"))), recStmt, "COM_STMT_EXECUTE", redactedPlaces{})
+		closest, received := miss.wholeRequests(executeCmd(str("41"), str("v2")), execOf(liveStmt))
+		assert.Contains(t, closest, "param 1: "+valueRedacted+" (VAR_STRING)")
+		assert.Contains(t, received, "param 1: "+valueRedacted+" (VAR_STRING)")
+		assert.NotContains(t, closest, "oldpass1")
+	})
+}
