@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // runFailedReason is the stop reason when every test set ran to completion
@@ -91,6 +92,7 @@ type wholeSetMockIndex struct {
 	lookup    map[string]mockDisplayInfo
 	owners    map[string][]string
 	testCases []*models.TestCase
+	includeUI bool
 
 	once    sync.Once
 	bySig   map[wholeSetCallSig][]wholeSetEntry
@@ -132,6 +134,13 @@ func newWholeSetMockIndex(
 		lookup:    mockLookup,
 		owners:    owners,
 		testCases: testCases,
+		includeUI: true,
+	}
+}
+
+func (idx *wholeSetMockIndex) setUIHint(includeUI bool) {
+	if idx != nil {
+		idx.includeUI = includeUI
 	}
 }
 
@@ -235,6 +244,15 @@ func (idx *wholeSetMockIndex) otherOwnerOf(mockName, currentTest string) string 
 	return ""
 }
 
+func isHTTPOrHTTP2Protocol(protocol string) bool {
+	p := strings.TrimSpace(protocol)
+	return strings.EqualFold(p, "HTTP") ||
+		strings.EqualFold(p, string(models.HTTP)) ||
+		strings.EqualFold(p, "HTTP2") ||
+		strings.EqualFold(p, "HTTP/2") ||
+		strings.EqualFold(p, string(models.HTTP2))
+}
+
 // normalizeCallSignature normalizes a call summary such as
 // "POST http://auth.internal:8080/v3/oauth/token?x=1" or "POST /v3/oauth/token"
 // into ("POST", "/v3/oauth/token") for cross-set matching.
@@ -243,7 +261,7 @@ func normalizeCallSignature(protocol, summary string) (method, path string, ok b
 	if s == "" {
 		return "", "", false
 	}
-	if !strings.EqualFold(protocol, "HTTP") && !strings.EqualFold(protocol, string(models.HTTP)) {
+	if !isHTTPOrHTTP2Protocol(protocol) {
 		return strings.ToLower(strings.TrimSpace(protocol)), s, true
 	}
 	parts := strings.Fields(s)
@@ -264,6 +282,149 @@ func normalizeCallSignature(protocol, summary string) (method, path string, ok b
 		rawTarget = "/"
 	}
 	return method, rawTarget, true
+}
+
+func sanitizeDestinationHost(dest string) string {
+	s := strings.TrimSpace(dest)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			s = u.Host
+		}
+	}
+	if _, after, ok := strings.Cut(s, "@"); ok {
+		s = after
+	}
+	if idx := strings.IndexAny(s, "/?# "); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+const workerMockUIAction = "in Keploy's Recordings page, open this failed test and click 'Mark as worker mock' on this call (tick 'Also save as a rule' so later recordings mark it too), or open the test set ⋮ menu -> 'Worker mocks'"
+
+func hasRepeatedPollGuidance(nextSteps string) bool {
+	return strings.Contains(nextSteps, "Mark as worker mock") ||
+		strings.Contains(nextSteps, "repeated background poll")
+}
+
+// literalSessionCallPathPrefix returns a literal segment-boundary pathPrefix
+// suitable for models.SessionCallRule (which compares PathPrefix literally and
+// never treats "{}" as a wildcard): it keeps leading literal segments of
+// cleanPath up to the first redacted or variable/ID-like segment (as
+// models.PathShape identifies them). When a variable segment is encountered
+// after at least one literal segment, the returned prefix ends with "/" so
+// SessionCallRule covers every path under it. When cleanPath is empty, "/", or
+// its first segment is variable/redacted, isRootOnly is true so callers never
+// emit pathPrefix: "/".
+func literalSessionCallPathPrefix(cleanPath string) (prefix string, isRootOnly bool) {
+	if cleanPath == "" || cleanPath == "/" {
+		return "", true
+	}
+	shape := models.PathShape(cleanPath)
+	if shape == "" || shape == "/" {
+		return "", true
+	}
+	rawSegs := strings.Split(cleanPath, "/")
+	shapeSegs := strings.Split(shape, "/")
+	kept := make([]string, 0, len(rawSegs))
+	cut := false
+	for i := 0; i < len(rawSegs) && i < len(shapeSegs); i++ {
+		seg := rawSegs[i]
+		if i == 0 {
+			kept = append(kept, seg)
+			continue
+		}
+		if seg != shapeSegs[i] ||
+			strings.ContainsAny(seg, "{}<>") ||
+			strings.Contains(strings.ToLower(seg), "redacted") {
+			cut = true
+			break
+		}
+		kept = append(kept, seg)
+	}
+	if len(kept) <= 1 {
+		return "", true
+	}
+	joined := strings.Join(kept, "/")
+	if strings.Trim(joined, "/") == "" {
+		return "", true
+	}
+	if cut && !strings.HasSuffix(joined, "/") {
+		joined += "/"
+	}
+	return joined, false
+}
+
+// repeatedPollNextStep formats redaction-safe guidance pointing to the
+// Recordings page 'Mark as worker mock' action and (when KEPLOY_PROVEN is off)
+// a literal pathPrefix under sessionCalls in keploy.yaml (query stripped, root
+// "/" guarded). Under KEPLOY_PROVEN=1, sessionCalls never serves a per-test
+// recording to another call or test, so only the worker-mock mark and
+// re-recording guidance are printed.
+func repeatedPollNextStep(c models.UnmatchedCall) string {
+	return repeatedPollNextStepFor(c, true)
+}
+
+func repeatedPollNextStepFor(c models.UnmatchedCall, includeUI bool) string {
+	if !isHTTPOrHTTP2Protocol(c.Protocol) {
+		return ""
+	}
+	method, rawPath, ok := normalizeCallSignature(c.Protocol, c.ActualSummary)
+	if !ok {
+		return ""
+	}
+	cleanPath, _, _ := strings.Cut(rawPath, ";")
+	shape := models.PathShape(cleanPath)
+	if shape == "" {
+		shape = "/"
+	}
+	host := sanitizeDestinationHost(c.Destination)
+	callLabel := method + " " + shape
+	if host != "" {
+		callLabel = method + " " + host + " " + shape
+	}
+
+	if provenswitch.On() {
+		if includeUI {
+			return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s; otherwise re-record with 'keploy record' so this test captures every call it makes.",
+				callLabel, workerMockUIAction)
+		}
+		return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.",
+			callLabel)
+	}
+
+	prefix, isRootOnly := literalSessionCallPathPrefix(cleanPath)
+	if isRootOnly {
+		if includeUI {
+			return fmt.Sprintf("If %s is a repeated background poll or shared call, %s, or configure a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
+				callLabel, workerMockUIAction)
+		}
+		return fmt.Sprintf("If %s is a repeated background poll or shared call, configure a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
+			callLabel)
+	}
+
+	var sessionClause string
+	if host != "" {
+		sessionClause = fmt.Sprintf("declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: %q, method: %q, pathPrefix: %q}])", host, method, prefix)
+	} else {
+		sessionClause = fmt.Sprintf("declare it under sessionCalls in keploy.yaml (method: %q, pathPrefix: %q)", method, prefix)
+	}
+	if includeUI {
+		return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s, or %s.",
+			callLabel, workerMockUIAction, sessionClause)
+	}
+	return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s.",
+		callLabel, sessionClause)
+}
+
+func (idx *wholeSetMockIndex) repeatedPollHint(c models.UnmatchedCall) string {
+	if idx != nil && !idx.includeUI {
+		return repeatedPollNextStepFor(c, false)
+	}
+	return repeatedPollNextStep(c)
 }
 
 // lookupCall searches the whole mock set for a recorded mock matching call
@@ -365,6 +526,19 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 		if !c.CountsAgainstTest() {
 			continue
 		}
+		if c.Kind == models.MissExtraCall {
+			if !hasRepeatedPollGuidance(c.NextSteps) {
+				if hint := idx.repeatedPollHint(*c); hint != "" {
+					c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
+					if c.Whole != nil {
+						w := *c.Whole
+						w.NextStep = c.NextSteps
+						c.Whole = &w
+					}
+				}
+			}
+			continue
+		}
 		if idx.isOwnPayloadDiff(*c, currentTest) {
 			continue
 		}
@@ -376,6 +550,11 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 			c.RecordedIn = recordedIn
 		}
 		c.NextSteps = formatWholeSetNextStep(c.NextSteps, mockName, recordedIn, outsideAnyTest, exactOwner)
+		if !hasRepeatedPollGuidance(c.NextSteps) && (idx.includeUI || !strings.Contains(c.NextSteps, "sessionCalls:")) {
+			if hint := idx.repeatedPollHint(*c); hint != "" {
+				c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
+			}
+		}
 		if c.Whole != nil {
 			w := *c.Whole
 			w.NextStep = c.NextSteps
@@ -467,10 +646,14 @@ func formatVetoedFailureMessage(testCase *models.TestCase, resp any, calls []mod
 	return b.String()
 }
 
-// failedMismatchNextStep derives the end-of-run next_step for a failed run
+// failedMismatchNextStep derives the end-of-run next_step for a failed CLI run
 // from the actual unmatched calls and mock differences recorded during the run
 // rather than printing a static noise-only hint.
 func failedMismatchNextStep(failures []TestFailure) string {
+	return failedMismatchNextStepFor(failures, false)
+}
+
+func failedMismatchNextStepFor(failures []TestFailure, includeUI bool) string {
 	var hasRecordedElsewhere, hasUnmatchedNoCandidate, hasPayloadDrift bool
 	for _, f := range failures {
 		if f.FailureReason != models.ErrMockNotFound || f.MismatchReport == nil {
@@ -500,13 +683,19 @@ func failedMismatchNextStep(failures []TestFailure) string {
 		}
 	}
 
+	const uiClause = "in Keploy's Recordings page open the failed test and click 'Mark as worker mock' on the call (tick 'Also save as a rule' so later recordings mark it too; or test set ⋮ -> 'Worker mocks'), or "
+	uiPrefix := ""
+	if includeUI {
+		uiPrefix = uiClause
+	}
+
 	switch {
 	case hasRecordedElsewhere && hasPayloadDrift:
-		return "Review the mismatch summary below: declare shared calls recorded in another test under sessionCalls in keploy.yaml, and add drifting dynamic fields as noise (test.globalNoise) or re-record the test-set with 'keploy record'."
+		return fmt.Sprintf("Review the mismatch summary below: %sdeclare shared calls recorded in another test under sessionCalls in keploy.yaml, and add drifting dynamic fields as noise (test.globalNoise) or re-record the test-set with 'keploy record'.", uiPrefix)
 	case hasRecordedElsewhere:
-		return "One or more unmatched calls were recorded in another test (see the summary below). If every test may make those calls (for example auth tokens or shared config reads), declare them under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
+		return fmt.Sprintf("One or more unmatched calls were recorded in another test (see the summary below). If every test may make those calls (for example auth tokens or shared config reads), %sdeclare them under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'.", uiPrefix)
 	case hasUnmatchedNoCandidate && !hasPayloadDrift:
-		return "One or more outgoing calls got no recorded answer (see the summary below). Declare shared calls (such as auth tokens or config reads) under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
+		return fmt.Sprintf("One or more outgoing calls got no recorded answer (see the summary below). If these are shared calls (such as auth tokens or config reads), %sdeclare them under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'.", uiPrefix)
 	case hasPayloadDrift:
 		return "Add drifting dynamic fields as noise (test.globalNoise); if the request structure changed, re-record the test-set with 'keploy record'."
 	default:

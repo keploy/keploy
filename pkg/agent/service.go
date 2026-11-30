@@ -890,6 +890,15 @@ type RecordedDestinationsSeeder interface {
 	SeedRecordedDestinations(mocks []*models.Mock)
 }
 
+// RecordedHTTP1DestinationsSeeder is the optional extension implemented by
+// proxies whose ALPN decision can be told the stored set's recorded HTTP/1
+// destinations (first mock per host+port across the whole set) so an
+// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1 across
+// every window of the set.
+type RecordedHTTP1DestinationsSeeder interface {
+	SeedRecordedHTTP1Destinations(mocks []*models.Mock)
+}
+
 // RecordedWindowsSeeder is the optional extension implemented by proxies whose
 // mock manager can be told the recorded window of every test of the set being
 // staged (models.MockFilterParams.RecordedWindows). Optional in the same style
