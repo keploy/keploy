@@ -189,14 +189,11 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					// from an empty mock pool.
 					CandidateCount: miss.candidateCount,
 				}
-				// The whole-request view: the live command, whole, beside the
-				// recorded one the report names, both by the miss's places.
-				// Diff above stays the short form (each statement cut at 200
-				// bytes) for a reader that has no view.
-				if received := miss.receivedCommand(req, decodeCtx); received != "" {
-					report.ReceivedReq = received
-					report.ClosestMockReq = miss.closestCommand
-				}
+				// The whole-request view: the live command beside the recorded
+				// one the report names, both rendered now, by the miss's places
+				// as they stand. Diff above stays the short form (each
+				// statement cut at 200 bytes) for a reader that has no view.
+				report.ClosestMockReq, report.ReceivedReq = miss.wholeRequests(req, decodeCtx)
 				// The miss was decided where the command first read the
 				// round: whether that read found a staging is told from it.
 				integrations.StampMark(report, miss.call)

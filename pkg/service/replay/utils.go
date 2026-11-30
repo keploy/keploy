@@ -2760,6 +2760,12 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
 	case r.ClosestMockReq != "" && r.ReceivedReq != "":
 		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
+		// The request diff shows the values, not the noise paths a hint
+		// tells the reader to mark ("mark the listed field as noise, written
+		// as listed"): name them, or the hint points at nothing.
+		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 {
+			_, _ = fmt.Fprintf(w, "  Fields that differ: %s\n", strings.Join(paths, ", "))
+		}
 	case len(r.FieldDiffs) > 0:
 		printFieldDiffTable(w, r.FieldDiffs)
 	case r.Diff != "":
@@ -2769,6 +2775,20 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 	if r.NextSteps != "" {
 		_, _ = fmt.Fprintf(w, "  Hint: %s\n", strings.ReplaceAll(r.NextSteps, "\n", " "))
 	}
+}
+
+// fieldDiffPaths are the paths of diffs, each once, in their order.
+func fieldDiffPaths(diffs []models.MockFieldDiff) []string {
+	paths := make([]string, 0, len(diffs))
+	seen := make(map[string]bool, len(diffs))
+	for _, d := range diffs {
+		if d.Path == "" || seen[d.Path] {
+			continue
+		}
+		seen[d.Path] = true
+		paths = append(paths, d.Path)
+	}
+	return paths
 }
 
 // printRequestDiff renders the closest mock's recorded request against the live

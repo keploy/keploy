@@ -2944,6 +2944,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		default:
 			named = nearestMock
 		}
+		closestCmd, closestOK := recordedShown(named, namedQuery, req.Header.Type)
 		miss := &mockMiss{
 			closestQuery:   closestQuery,
 			closestMock:    bestPartialMockName,
@@ -2952,7 +2953,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			candidateCount: mysqlCandidates,
 			matchPhase:     phase,
 			places:         places,
-			closestCommand: recordedCommand(named, namedQuery, req.Header.Type, places),
+			closest:        closestCmd,
+			closestOK:      closestOK,
 		}
 		if unknown != nil {
 			miss.why = unknown.why

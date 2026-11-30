@@ -129,11 +129,15 @@ func destinationOf(dstCfg *models.ConditionalDstCfg) string {
 type mockMiss struct {
 	closestQuery string
 	closestMock  string
-	// closestCommand is the recorded command of the mock the report names
-	// (closestMock), as renderedCommand shows it by places: the left side of
-	// the report's whole-request view (ClosestMockReq). "" when the report
-	// names no mock or the mock records no command.
-	closestCommand string
+	// closest is the recorded command of the recording the report names
+	// (closestMock), with the statement the scan resolved for it, as
+	// recordedShown takes it, and closestOK whether the view can show it:
+	// the left side of the report's whole-request view, rendered when the
+	// report is built, with the miss's places as they stand then
+	// (wholeRequests). A value, not the recording: two scans that name
+	// equal recordings name equal commands.
+	closest        shownCommand
+	closestOK      bool
 	fieldDiffs     []models.MockFieldDiff
 	strictRejected int
 	// candidateCount is how many MySQL mocks the scan actually considered, and
@@ -165,125 +169,6 @@ type mockMiss struct {
 	// own recordings of it answered, ownRepeats), how many times the test
 	// recorded it (models.MissExtraCall); 0 for every other miss.
 	extraCall int
-}
-
-// The bounds of a miss report's whole-request view (renderedCommand): it
-// shows at most maxRenderedParams bound values, each cut at
-// maxRenderedValue bytes, so a blob or a bulk INSERT cannot flood the report.
-const (
-	maxRenderedParams = 64
-	maxRenderedValue  = 256
-)
-
-// renderedCommand is a MySQL command as a miss report's whole-request view
-// shows it (models.MockMismatchReport.ClosestMockReq and ReceivedReq): its
-// type and its statement on the first line, then each bound value of an
-// EXECUTE on a line of its own, "param N: value", a query attribute's as
-// "attribute NAME: [masked]". The view lays the recorded command beside the
-// live one line by line, so the clause or the value that differs is the one
-// it marks, and the CLI reads the first line as a request line and the
-// others as its fields (parseRenderedRequest). Both sides go through the
-// same places, so a value the recording redacted reads (redacted) on each
-// and is no difference. "" when there is neither a statement nor a value to
-// show.
-func (p redactedPlaces) renderedCommand(cmdType, statement string, params []mysql.Parameter) string {
-	statement = p.liveStatement(sqlStatementIdentity(statement))
-	if statement == "" && len(params) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(cmdType + " " + statement))
-	shown := p.liveParams(params)
-	for i, prm := range shown {
-		if i == maxRenderedParams {
-			fmt.Fprintf(&b, "\n(%d more params)", len(shown)-i)
-			break
-		}
-		if prm.Name != "" {
-			v := prm.Value
-			if v != nil {
-				// A query attribute: its name, not its value's shape, may be
-				// what makes it a secret (executeForLog).
-				v = maskedAttributeValue
-			}
-			fmt.Fprintf(&b, "\nattribute %s: %v", prm.Name, v)
-			continue
-		}
-		fmt.Fprintf(&b, "\nparam %d: %s", i+1, truncate(fmt.Sprintf("%v", prm.Value), maxRenderedValue))
-	}
-	return b.String()
-}
-
-// receivedCommand is the live command req as renderedCommand shows it, by
-// the miss's places: its statement (an EXECUTE's prepared one, by decodeCtx)
-// and an EXECUTE's bound values. "" for a command with neither, such as a
-// COM_STMT_SEND_LONG_DATA chunk.
-func (m *mockMiss) receivedCommand(req mysql.Request, decodeCtx *wire.DecodeContext) string {
-	cmdType := ""
-	if req.Header != nil {
-		cmdType = req.Header.Type
-	}
-	switch msg := req.Message.(type) {
-	case *mysql.QueryPacket:
-		if msg != nil {
-			return m.places.renderedCommand(cmdType, msg.Query, nil)
-		}
-	case *mysql.StmtPreparePacket:
-		if msg != nil {
-			return m.places.renderedCommand(cmdType, msg.Query, nil)
-		}
-	case *mysql.StmtExecutePacket:
-		if msg != nil {
-			query := ""
-			if decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
-				query = decodeCtx.StmtIDToQuery[msg.StatementID]
-			}
-			return m.places.renderedCommand(cmdType, query, msg.Parameters)
-		}
-	}
-	return ""
-}
-
-// recordedCommand is the command of mock a miss of a live command of type
-// liveType names, as renderedCommand shows it by places: mock's first
-// recorded command of that type, else its first. statement is the one the
-// matcher resolved for it; when it resolved none, a QUERY's or a PREPARE's
-// own text and the one the recorder kept on an EXECUTE (StoredQuery) are
-// shown. "" when mock is nil or records no command.
-func recordedCommand(mock *models.Mock, statement, liveType string, places redactedPlaces) string {
-	if mock == nil || len(mock.Spec.MySQLRequests) == 0 {
-		return ""
-	}
-	req := &mock.Spec.MySQLRequests[0]
-	for i := range mock.Spec.MySQLRequests {
-		if r := &mock.Spec.MySQLRequests[i]; r.Header != nil && r.Header.Type == liveType {
-			req = r
-			break
-		}
-	}
-	cmdType := ""
-	if req.Header != nil {
-		cmdType = req.Header.Type
-	}
-	var params []mysql.Parameter
-	switch msg := req.Message.(type) {
-	case *mysql.QueryPacket:
-		if statement == "" && msg != nil {
-			statement = msg.Query
-		}
-	case *mysql.StmtPreparePacket:
-		if statement == "" && msg != nil {
-			statement = msg.Query
-		}
-	case *mysql.StmtExecutePacket:
-		if msg != nil {
-			params = msg.Parameters
-		}
-		if statement == "" {
-			statement = req.StoredQuery()
-		}
-	}
-	return places.renderedCommand(cmdType, statement, params)
 }
 
 // liveCommand is the live command msg as the miss's report shows it, by

@@ -146,6 +146,33 @@ func TestPrintMismatchReport_KeepsDiffForInScopeMiss(t *testing.T) {
 	}
 }
 
+// A report that carries both whole requests is shown as a request diff, which
+// shows the values but not the noise paths a hint tells the reader to mark:
+// the paths are named under it, each once.
+func TestPrintMismatchReport_NamesTheFieldPathsBesideTheRequestDiff(t *testing.T) {
+	r := &models.MockMismatchReport{
+		Protocol:      "MySQL",
+		ActualSummary: "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?",
+		ClosestMock:   "mock-execute-users",
+		FieldDiffs: []models.MockFieldDiff{
+			{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged, Expected: "k1", Actual: "k2"},
+			{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged, Expected: "k1", Actual: "k2"},
+		},
+		ClosestMockReq: "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?\nparam 1: 41 (VAR_STRING)\nparam 2: k1 (VAR_STRING)",
+		ReceivedReq:    "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?\nparam 1: 41 (VAR_STRING)\nparam 2: k2 (VAR_STRING)",
+		NextSteps:      "mark the listed field as noise, written as listed",
+	}
+
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+
+	if strings.Count(out, "Fields that differ: body.parameters.1.value\n") != 1 {
+		t.Errorf("the field path the hint refers to is not named, once, under the request diff:\n%s", out)
+	}
+	if !strings.Contains(out, "k2") {
+		t.Errorf("the request diff lost the value that differs:\n%s", out)
+	}
+}
+
 // The likely-causes paragraph is identical for every out-of-scope miss and an
 // out-of-scope container produces one miss per outgoing call it makes. It is
 // printed ONCE for the test, after that test's calls — not once per call, which
