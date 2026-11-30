@@ -193,12 +193,15 @@ func TestTheMismatchReportCopiesTheBoundPlacesOfTheMiss(t *testing.T) {
 	bound := []models.BackgroundBinding{{Recording: "mock-469", Place: "body.docs.msgs.0.q.app_id", BoundMock: "mock-326", BoundPlace: "body.docs.msgs.0.appId", BoundTest: "TestAppCRUD"}}
 	want := bound[0]
 	s := NewTestFailureStore()
-	s.AddUnmatchedCallForTest("test-set-0", "test-1", models.UnmatchedCall{Protocol: "Redis", Command: "GET", Background: true, BackgroundBound: bound})
+	s.AddUnmatchedCallForTest("test-set-0", "test-1", models.UnmatchedCall{Protocol: "Redis", Command: "GET", Background: true, BackgroundRule: "redis-bg-poll", BackgroundBound: bound})
 	bound[0].Place = "body.rewritten"
 
 	report := s.GetFailures()[0].MismatchReport
 	if report.Command != "GET" {
 		t.Errorf("the report names the call %q, want GET", report.Command)
+	}
+	if report.BackgroundRule != "redis-bg-poll" {
+		t.Errorf("the report's BackgroundRule is %q, want redis-bg-poll", report.BackgroundRule)
 	}
 	if len(report.BackgroundBound) != 1 || report.BackgroundBound[0] != want {
 		t.Errorf("the report's bound places are %+v, want its own copy of %+v", report.BackgroundBound, want)

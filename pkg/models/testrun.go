@@ -787,13 +787,18 @@ type UnmatchedCall struct {
 	// a recording the test does not own.
 	NotOwned bool `json:"not_owned,omitempty" yaml:"not_owned,omitempty"`
 	// Background mirrors MockMismatchReport.Background, under either switch:
-	// the call is the same request as one of the set's background recordings
-	// (mappings.yaml worker: or startup:), apart from noise and clock reads,
-	// made once more than any was left to answer. It is listed with the
-	// test's misses, and counts against no test (CountsAgainstTest): the
-	// application's background work made it, so it fails no test and no set,
-	// and holds back no noise learning.
+	// the call is background work that counts against no test
+	// (CountsAgainstTest), either matching one of the set's background
+	// recordings (mappings.yaml worker: or startup:, BackgroundRule == "") or
+	// classified by a declared keploy.yml mock.rules kind: background rule
+	// (BackgroundRule names that rule ID). It is listed with the test's
+	// misses, fails no test and no set, and holds back no noise learning.
 	Background bool `json:"background,omitempty" yaml:"background,omitempty"`
+	// BackgroundRule mirrors MockMismatchReport.BackgroundRule: the keploy.yml
+	// mock.rules (kind: background) rule ID that classified this miss when no
+	// recording answered it; "" when matched against a background recording
+	// or not a background miss.
+	BackgroundRule string `json:"background_rule,omitempty" yaml:"background_rule,omitempty"`
 	// BackgroundBound mirrors MockMismatchReport.BackgroundBound: of a
 	// background miss, each place at which it differs from its background
 	// recording only by a value its own test bound before it, and where the

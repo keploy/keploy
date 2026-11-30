@@ -1260,15 +1260,22 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 // vocabulary, so the rendered output doubles as copy-paste material for
 // test.globalNoise / spec.assertions.noise.
 //
-// A background miss (models.UnmatchedCall.Background: the same request as one
-// of the set's background recordings, which counts against no test) is listed
-// apart, after the test's own, with how many there were: never under the
-// "likely root cause" heading, which it is not.
+// A background miss (models.UnmatchedCall.Background, which counts against no
+// test) is listed apart, after the test's own, with how many there were: never
+// under the "likely root cause" heading, which it is not. Misses matched
+// against a recorded background mock (BackgroundRule == "") and misses
+// classified by a declared keploy.yml mock.rules entry (BackgroundRule != "")
+// are rendered apart so a 0-recording declared hit is never described as
+// matching a recording in mappings.yaml.
 func renderUnmatchedCalls(sb *strings.Builder, test models.TestResult) {
-	var own, background []models.UnmatchedCall
+	var own, recordedBg, declaredBg []models.UnmatchedCall
 	for _, uc := range test.FailureInfo.UnmatchedCalls {
 		if uc.Background {
-			background = append(background, uc)
+			if uc.BackgroundRule != "" {
+				declaredBg = append(declaredBg, uc)
+			} else {
+				recordedBg = append(recordedBg, uc)
+			}
 			continue
 		}
 		own = append(own, uc)
@@ -1277,11 +1284,18 @@ func renderUnmatchedCalls(sb *strings.Builder, test models.TestResult) {
 		sb.WriteString("=== OUTGOING CALLS WITH NO MATCHING MOCK (likely root cause) ===\n")
 		renderMissList(sb, own)
 	}
-	if len(background) > 0 {
-		fmt.Fprintf(sb, "=== %d BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(background))
+	if len(recordedBg) > 0 {
+		fmt.Fprintf(sb, "=== %d BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(recordedBg))
 		sb.WriteString("  each is the same request as a recording of the set's background (mappings.yaml worker: or startup:), made once more than one was left to answer it\n")
-		renderBackgroundBound(sb, background)
-		renderMissList(sb, background)
+		renderBackgroundBound(sb, recordedBg)
+		renderMissList(sb, recordedBg)
+	}
+	if len(declaredBg) > 0 {
+		fmt.Fprintf(sb, "=== %d DECLARED BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(declaredBg))
+		for _, uc := range declaredBg {
+			fmt.Fprintf(sb, "  %s: classified by keploy.yml mock.rules %s (kind: background; no recording answered it)\n", uc.ActualSummary, uc.BackgroundRule)
+		}
+		renderMissList(sb, declaredBg)
 	}
 }
 
