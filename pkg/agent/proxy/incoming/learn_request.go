@@ -151,7 +151,7 @@ var tooLarge = fmt.Sprintf("its body is larger than the %d bytes keploy reads of
 func readTakenBody(live *models.HTTPReq, h http.Header, body []byte) string {
 	if enc := strings.TrimSpace(h.Get("Content-Encoding")); enc != "" {
 		switch strings.ToLower(enc) {
-		case "gzip", "br":
+		case "gzip", "br", "zstd":
 			decoded, err := pkg.Decompress(zap.NewNop(), enc, body, maxTakenBody)
 			switch {
 			case errors.Is(err, pkg.ErrDecompressedTooLarge):

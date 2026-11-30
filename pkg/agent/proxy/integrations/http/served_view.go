@@ -116,6 +116,8 @@ func answerKey(r *models.HTTPResp) string {
 		put(r.Header[k])
 	}
 	put(r.Body)
+	put(strconv.FormatBool(r.BodyUndecoded))
+	put(string(r.BodyRaw))
 	put(r.Binary)
 	put(strconv.FormatBool(r.BodySkipped) + "." + strconv.FormatInt(r.BodySize, 10))
 	put(strconv.Itoa(len(r.StreamBody)))

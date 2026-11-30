@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
@@ -804,8 +806,11 @@ func TestRecordV2_AMalformedResponseIsADecodeError(t *testing.T) {
 			resp:   "HTTP/1.1 200 OK\nContent-Type text/plain\n\nbody",
 			logged: "V2 HTTP record: failed to read full response",
 		},
-		"a gzip body read whole that does not decode": {
-			resp:   "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nbody",
+		"a response read whole whose body inflates past MaxDecompressedSize": {
+			resp: func() string {
+				bomb := zstdCompressTest(t, pkg.ZstdHTTPMaxWindow, make([]byte, pkg.MaxDecompressedSize+1))
+				return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: %d\r\n\r\n%s", len(bomb), bomb)
+			}(),
 			logged: "V2 HTTP record: failed to build mock",
 		},
 	} {

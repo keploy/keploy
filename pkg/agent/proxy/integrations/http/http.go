@@ -311,6 +311,8 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 	req.Header.Set("Host", req.Host)
 
 	var reqBody []byte
+	var reqBodyUndecoded bool
+	var bodyDecodeErr string
 	if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
@@ -320,11 +322,17 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 			return err
 		}
 
-		if req.Header.Get("Content-Encoding") != "" {
-			reqBody, err = pkg.Decompress(h.Logger, req.Header.Get("Content-Encoding"), reqBody, pkg.MaxDecompressedSize)
+		if enc := req.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			var reason string
+			reqBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, reqBody, pkg.MaxDecompressedSize)
 			if err != nil {
 				utils.LogError(h.Logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 				return err
+			}
+			if undecoded {
+				reqBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 	}
@@ -342,6 +350,7 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 
 	//Add the content length to the headers.
 	var respBody []byte
+	var respBodyUndecoded bool
 	// wire is the body as the server sent it, encoded (respBody once decoded).
 	var wire []byte
 	//Checking if the body of the response is empty or does not exist.
@@ -353,11 +362,17 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		}
 		wire = respBody
 
-		if respParsed.Header.Get("Content-Encoding") != "" {
-			respBody, err = pkg.Decompress(h.Logger, respParsed.Header.Get("Content-Encoding"), respBody, pkg.MaxDecompressedSize)
+		if enc := respParsed.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			var reason string
+			respBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
 			if err != nil {
 				utils.LogError(h.Logger, err, "failed to decode the http response body", zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 				return err
+			}
+			if undecoded {
+				respBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 
@@ -377,6 +392,12 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		"type":      models.HTTPClient,
 		"operation": req.Method,
 		"connID":    ctx.Value(models.ClientConnectionIDKey).(string),
+	}
+	if reqBodyUndecoded || respBodyUndecoded {
+		meta[models.MetadataBodyUndecoded] = "true"
+		if bodyDecodeErr != "" {
+			meta[models.MetadataBodyDecodeError] = bodyDecodeErr
+		}
 	}
 	if isHTTPExchangeTLS(opts.DstCfg, nil, opts.TLS || mock.TLS, req.URL) {
 		meta["tls"] = "true"
@@ -425,8 +446,10 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 	// The digest headers the body matched as the server sent it, which a
 	// replay recomputes over the body it sends (models.MetadataBodyDigestsKey),
 	// once the exchange is known to be recorded: passthrough traffic is not.
-	if note := bodydigest.Note(pkg.ToYamlHTTPHeader(respParsed.Header), respBody, wire); note != "" {
-		meta[models.MetadataBodyDigestsKey] = note
+	if !respBodyUndecoded {
+		if note := bodydigest.Note(pkg.ToYamlHTTPHeader(respParsed.Header), respBody, wire); note != "" {
+			meta[models.MetadataBodyDigestsKey] = note
+		}
 	}
 
 	// The lifetime the mock is stated (models.MetadataLifetimeKey), beside the
@@ -439,6 +462,20 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		ptLifetime = models.LifetimeSession
 		meta[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 	}
+	var reqBodyText string
+	var reqBodyRaw models.BinaryBytes
+	if reqBodyUndecoded {
+		reqBodyRaw = models.BinaryBytes(reqBody)
+	} else {
+		reqBodyText = string(reqBody)
+	}
+	var respBodyText string
+	var respBodyRaw models.BinaryBytes
+	if respBodyUndecoded {
+		respBodyRaw = models.BinaryBytes(respBody)
+	} else {
+		respBodyText = string(respBody)
+	}
 	newMock := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mocks",
@@ -446,18 +483,22 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		Spec: models.MockSpec{
 			Metadata: meta,
 			HTTPReq: &models.HTTPReq{
-				Method:     models.Method(req.Method),
-				ProtoMajor: req.ProtoMajor,
-				ProtoMinor: req.ProtoMinor,
-				URL:        req.URL.String(),
-				Header:     pkg.ToYamlHTTPHeader(req.Header),
-				Body:       string(reqBody),
-				URLParams:  pkg.URLParams(req),
+				Method:        models.Method(req.Method),
+				ProtoMajor:    req.ProtoMajor,
+				ProtoMinor:    req.ProtoMinor,
+				URL:           req.URL.String(),
+				Header:        pkg.ToYamlHTTPHeader(req.Header),
+				Body:          reqBodyText,
+				BodyRaw:       reqBodyRaw,
+				BodyUndecoded: reqBodyUndecoded,
+				URLParams:     pkg.URLParams(req),
 			},
 			HTTPResp: &models.HTTPResp{
-				StatusCode: respParsed.StatusCode,
-				Header:     pkg.ToYamlHTTPHeader(respParsed.Header),
-				Body:       string(respBody),
+				StatusCode:    respParsed.StatusCode,
+				Header:        pkg.ToYamlHTTPHeader(respParsed.Header),
+				Body:          respBodyText,
+				BodyRaw:       respBodyRaw,
+				BodyUndecoded: respBodyUndecoded,
 
 				// Replay serves this response: keep what it takes to serve a
 				// repeated header (Set-Cookie) on its own lines.

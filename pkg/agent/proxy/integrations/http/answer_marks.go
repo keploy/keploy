@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -94,7 +95,7 @@ func answerMarks(resp []byte, writes []respWrite, encoding string, bodyLen int) 
 		decoded = ends
 	}
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case "gzip", "br":
+	case "gzip", "br", "zstd":
 		if decoded, ok = decodedAt(strings.ToLower(strings.TrimSpace(encoding)), wire, decoded); !ok {
 			return nil
 		}
@@ -167,14 +168,26 @@ func decodedAt(encoding string, data []byte, ends []int) ([]int, bool) {
 	var failed bool
 	go func() {
 		defer close(done)
-		var r io.Reader = brotli.NewReader(feed)
-		if encoding == "gzip" {
+		var r io.Reader
+		switch encoding {
+		case "gzip":
 			zr, err := gzip.NewReader(feed)
 			if err != nil {
 				failed = true
 				return
 			}
+			defer zr.Close()
 			r = zr
+		case "zstd":
+			zr, err := pkg.NewZstdHTTPReader(feed)
+			if err != nil {
+				failed = true
+				return
+			}
+			defer zr.Close()
+			r = zr
+		default:
+			r = brotli.NewReader(feed)
 		}
 		buf := make([]byte, 32<<10)
 		for {

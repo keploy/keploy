@@ -1029,7 +1029,7 @@ func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(
 	// test is staged.
 	key, ok := models.StatefulSequenceKey(bestMatch)
 	if !ok {
-		key = cursorKey(string(bestMatch.Spec.HTTPReq.Method), bestMatch.Spec.HTTPReq.URL, bestMatch.Spec.HTTPReq.Body)
+		key = cursorKey(string(bestMatch.Spec.HTTPReq.Method), bestMatch.Spec.HTTPReq.URL, bestMatch.Spec.HTTPReq.EffectiveBody())
 	}
 	if !ownBand {
 		// No open test's own: a sequence of its own, which a staging does
@@ -1060,7 +1060,7 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		m.TestModeInfo.Lifetime == want.TestModeInfo.Lifetime &&
 		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
 		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
-		m.Spec.HTTPReq.Body == want.Spec.HTTPReq.Body
+		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
 }
 
 // recordedBefore orders recordings as they were recorded: the request
@@ -1705,7 +1705,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 			}
 		}
 		// Body type check
-		if !h.MatchBodyType(mock.Spec.HTTPReq.Body, input.body) {
+		if !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The body of mock and request aren't of same type"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -1747,7 +1747,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 // byte: the exact-body pass's first answer (exactBodyMatch, keyedExactBody).
 func (h *HTTP) byteEqualBody(body []byte, mocks []*models.Mock) *models.Mock {
 	for _, mock := range mocks {
-		if mock.Spec.HTTPReq.Body == string(body) {
+		if mock.Spec.HTTPReq.EffectiveBody() == string(body) {
 			if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
 				ce.Write(zap.String("mock", mock.Name),
 					zap.Float64("match_percentage", 100.0),
@@ -1809,7 +1809,7 @@ func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held fu
 			continue // no noise patterns → already checked in first pass
 		}
 
-		mockBody := mock.Spec.HTTPReq.Body
+		mockBody := mock.Spec.HTTPReq.EffectiveBody()
 
 		// If the entire body is a single noisy value, auto-match
 		// (schema match already filtered by URL, method, headers)
@@ -1881,7 +1881,7 @@ func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held fu
 // of mock's recorded body. A body that does not read as a JSON object is
 // logged by its size alone.
 func (h *HTTP) bodyMatch(mock *models.Mock, reqBody []byte) (bool, error) {
-	mockBody := []byte(mock.Spec.HTTPReq.Body)
+	mockBody := mock.Spec.HTTPReq.EffectiveBodyBytes()
 	var mockData map[string]any
 	var reqData map[string]any
 	err := json.Unmarshal(mockBody, &mockData)

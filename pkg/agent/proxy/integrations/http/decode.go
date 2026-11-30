@@ -209,13 +209,28 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 			}
 
-			if input.header.Get("Content-Encoding") != "" {
+			if enc := input.header.Get("Content-Encoding"); enc != "" {
 				input.encoded = input.body
-				input.body, err = pkg.Decompress(h.Logger, input.header.Get("Content-Encoding"), input.body, pkg.MaxDecompressedSize)
-				if err != nil {
-					utils.LogError(h.Logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-					errCh <- err
-					return
+				if !pkg.IsSupportedContentEncoding(enc) {
+					h.Logger.Warn("unsupported HTTP Content-Encoding on live request; keeping raw bytes for matching",
+						zap.String("encoding", enc),
+						zap.Int("raw_bytes", len(input.body)))
+				} else {
+					decoded, decErr := pkg.DecompressQuiet(h.Logger, enc, input.body, pkg.MaxDecompressedSize)
+					if decErr != nil {
+						if pkg.IsZstdWindowExceeded(decErr) {
+							h.Logger.Warn("zstd window exceeded on live HTTP request; keeping raw bytes for matching",
+								zap.String("encoding", enc),
+								zap.Int("raw_bytes", len(input.body)),
+								zap.Error(decErr))
+						} else {
+							utils.LogError(h.Logger, decErr, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+							errCh <- decErr
+							return
+						}
+					} else {
+						input.body = decoded
+					}
 				}
 			}
 

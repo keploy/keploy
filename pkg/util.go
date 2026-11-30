@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 
@@ -634,7 +635,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// placeholders (pkg/templates) on a copy before handing it here, and
 	// nothing here reads or writes template values.
 
-	reqBody := []byte(tc.HTTPReq.Body)
+	reqBody := tc.HTTPReq.EffectiveBodyBytes()
 	var err error
 
 	// A body kept beside the test case (over 1 MB) is read back from its
@@ -779,7 +780,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		delete(tc.HTTPReq.Header, "Content-Length")
 	}
 
-	if tc.HTTPReq.Header["Content-Encoding"] != "" {
+	if !tc.HTTPReq.BodyUndecoded && tc.HTTPReq.Header["Content-Encoding"] != "" {
 		reqBody, err = Compress(logger, tc.HTTPReq.Header["Content-Encoding"], reqBody)
 		if err != nil {
 			utils.LogError(logger, err, "failed to compress the request body")
@@ -801,7 +802,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	}
 	testURL = PublishedTarget(ctx, cfg, tc.HTTPReq.URL, testURL, appPort, true)
 
-	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewBuffer(reqBody))
+	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewReader(reqBody))
 	if err != nil {
 		// Its error quotes the test's URL: withheld in the line, kept for
 		// the test's report.
@@ -1644,7 +1645,7 @@ func answerDoesNotDecode(status int, encoding string, err error) error {
 }
 
 // decodedPart is what of a body cut part-way decodes as its Content-Encoding
-// says: the bytes gzip or br gave before the cut, which may be none. A body
+// says: the bytes gzip, br or zstd gave before the cut, which may be none. A body
 // in no encoding, or in one keploy does not decode (Decompress keeps such a
 // body as it came), is kept as it came.
 func decodedPart(encoding string, data []byte) string {
@@ -1655,9 +1656,17 @@ func decodedPart(encoding string, data []byte) string {
 		if err != nil {
 			return ""
 		}
+		defer zr.Close()
 		r = zr
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(data))
+	case "zstd":
+		zr, err := NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			return ""
+		}
+		defer zr.Close()
+		r = zr
 	default:
 		return string(data)
 	}
@@ -1752,17 +1761,39 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	}
 
 	// Decompress if needed
+	var respBodyUndecoded bool
 	if enc := httpResp.Header.Get("Content-Encoding"); enc != "" {
-		respBody, err = Decompress(logger, enc, respBody, MaxDecompressedSize)
-		if err != nil {
-			utils.LogError(logger, err, "failed to decode response body")
-			// A body that inflates past the cap decodes; it is only too large.
-			// It keeps Decompress's error, by which a caller tells it from a
-			// body that does not decode (ErrDecompressedTooLarge).
-			if errors.Is(err, ErrDecompressedTooLarge) {
-				return nil, err
+		switch strings.ToLower(strings.TrimSpace(enc)) {
+		case "", "identity":
+		case "gzip", "br", "zstd":
+			decoded, decErr := decompressReserving(logger, enc, respBody, MaxDecompressedSize, nil, false)
+			if decErr != nil {
+				// A body that inflates past the cap decodes; it is only too large.
+				// It keeps Decompress's error, by which a caller tells it from a
+				// body that does not decode (ErrDecompressedTooLarge).
+				if errors.Is(decErr, ErrDecompressedTooLarge) {
+					utils.LogError(logger, decErr, "failed to decode response body")
+					return nil, decErr
+				}
+				if tc.HTTPResp.BodyUndecoded || IsZstdWindowExceeded(decErr) {
+					logger.Warn("failed to decode HTTP response body; preserving raw bytes as binary",
+						zap.String("encoding", enc),
+						zap.String("reason", BodyDecodeErrorReason(decErr)),
+						zap.Int("raw_bytes", len(respBody)),
+						zap.Error(decErr))
+					respBodyUndecoded = true
+				} else {
+					utils.LogError(logger, decErr, "failed to decode response body")
+					return nil, answerDoesNotDecode(httpResp.StatusCode, enc, decErr)
+				}
+			} else {
+				respBody = decoded
 			}
-			return nil, answerDoesNotDecode(httpResp.StatusCode, enc, err)
+		default:
+			logger.Warn("unsupported HTTP Content-Encoding; preserving raw response bytes as binary",
+				zap.String("encoding", enc),
+				zap.Int("raw_bytes", len(respBody)))
+			respBodyUndecoded = true
 		}
 	}
 
@@ -1771,8 +1802,13 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	resp := &models.HTTPResp{
 		StatusCode:    httpResp.StatusCode,
 		StatusMessage: statusMessage,
-		Body:          string(respBody),
 		Header:        ToYamlHTTPHeader(httpResp.Header),
+	}
+	if respBodyUndecoded {
+		resp.BodyRaw = models.BinaryBytes(respBody)
+		resp.BodyUndecoded = true
+	} else {
+		resp.Body = string(respBody)
 	}
 
 	return resp, errHTTPReq
@@ -1883,7 +1919,18 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 		streamReader = NewCappedReadCloser(&gzipReadCloser{gzipReader: gzipReader, underlying: httpResp.Body}, MaxDecompressedSize)
 	case "br":
 		streamReader = NewCappedReadCloser(&brotliReadCloser{reader: brotli.NewReader(httpResp.Body), underlying: httpResp.Body}, MaxDecompressedSize)
-	case "":
+	case "zstd":
+		zstdReader, zErr := NewZstdHTTPReader(httpResp.Body)
+		if zErr != nil {
+			httpResp.Body.Close()
+			if cfg.answer.didStall() {
+				return nil, cfg.answer.err()
+			}
+			utils.LogError(logger, zErr, "failed to create zstd reader for streaming response")
+			return nil, zErr
+		}
+		streamReader = NewCappedReadCloser(&zstdReadCloser{zstdReader: zstdReader, underlying: httpResp.Body}, MaxDecompressedSize)
+	case "", "identity":
 		// no-op, use httpResp.Body directly
 	default:
 		logger.Debug("unsupported content-encoding for stream; returning raw response body",
@@ -1934,6 +1981,22 @@ func (b *brotliReadCloser) Read(p []byte) (int, error) {
 
 func (b *brotliReadCloser) Close() error {
 	return b.underlying.Close()
+}
+
+// zstdReadCloser wraps a zstd decoder and its underlying body so Close releases
+// both the decoder state and the HTTP response body.
+type zstdReadCloser struct {
+	zstdReader *zstd.Decoder
+	underlying io.ReadCloser
+}
+
+func (z *zstdReadCloser) Read(p []byte) (int, error) {
+	return z.zstdReader.Read(p)
+}
+
+func (z *zstdReadCloser) Close() error {
+	z.zstdReader.Close()
+	return z.underlying.Close()
 }
 
 // DetectHTTPStreamConfig is how a test case's response is read: as a stream
@@ -5528,12 +5591,131 @@ func readAllReserved(r io.Reader, limit int64, reserve func(int64) bool) ([]byte
 	}
 }
 
+// ZstdHTTPMaxWindow caps the zstd decoder (and re-encoder) window for HTTP
+// Content-Encoding: zstd per RFC 8878 §3.1.1.1.2 / RFC 9659 (8 MiB). Frames
+// declaring a larger window are rejected with zstd.ErrWindowSizeExceeded so a
+// stream cannot make the agent or replayer allocate an unbounded window.
+const ZstdHTTPMaxWindow = 8 << 20
+
+// zstdDecoderBaseBytes accounts for the fixed non-window memory a synchronous
+// klauspost/compress/zstd decoder holds (frame/block structs, FSE/Huffman
+// decode tables, and a 128 KiB max block buffer).
+const zstdDecoderBaseBytes = 512 << 10
+
+// NewZstdHTTPReader returns a synchronous, low-memory zstd decoder bounded to
+// ZstdHTTPMaxWindow (8 MiB). Callers must Close the returned decoder.
+func NewZstdHTTPReader(r io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(ZstdHTTPMaxWindow),
+	)
+}
+
+// zstdWindowForReserve returns the window bytes (clamped to ZstdHTTPMaxWindow)
+// that a zstd stream declares in its first frame header, for DecompressReserving.
+func zstdWindowForReserve(data []byte) int64 {
+	var hdr zstd.Header
+	if err := hdr.Decode(data); err != nil {
+		return ZstdHTTPMaxWindow
+	}
+	var w uint64
+	if hdr.SingleSegment {
+		w = hdr.FrameContentSize
+	} else {
+		w = hdr.WindowSize
+	}
+	if w == 0 || w > ZstdHTTPMaxWindow {
+		return ZstdHTTPMaxWindow
+	}
+	return int64(w)
+}
+
+// IsZstdWindowExceeded reports whether err came from a zstd frame exceeding
+// ZstdHTTPMaxWindow (8 MiB): streaming frames return zstd.ErrWindowSizeExceeded
+// while single-segment frames return zstd.ErrDecoderSizeExceeded when
+// FrameContentSize > maxWindowSize.
+func IsZstdWindowExceeded(err error) bool {
+	return errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded)
+}
+
+// BodyDecodeErrorReason maps a Content-Encoding decode error to a concise,
+// stable metadata/log reason.
+func BodyDecodeErrorReason(err error) string {
+	if IsZstdWindowExceeded(err) {
+		return "window_exceeded"
+	}
+	return "decode_failed"
+}
+
+// DecompressQuiet is Decompress without internal ERROR logging on decode
+// failures, for callers that classify and log errors themselves.
+func DecompressQuiet(logger *zap.Logger, encoding string, data []byte, limit int64) ([]byte, error) {
+	return decompressReserving(logger, encoding, data, limit, nil, false)
+}
+
+// IsSupportedContentEncoding reports whether keploy decodes (or passes through
+// uncompressed as empty/identity) the given Content-Encoding value.
+func IsSupportedContentEncoding(encoding string) bool {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity", "gzip", "br", "zstd":
+		return true
+	default:
+		return false
+	}
+}
+
+// DecodeHTTPBody decodes an HTTP body for storage (recording). Unlike
+// Decompress, when decoding fails (corrupt stream, zstd window > 8 MiB) or the
+// Content-Encoding is unsupported, it logs a WARN and returns (raw, true,
+// reason, nil) so callers store the exact wire bytes as binary (BodyRaw +
+// BodyUndecoded) instead of corrupting them into UTF-8 text (U+FFFD).
+// Over-limit payloads (ErrDecompressedTooLarge) still return an error.
+func DecodeHTTPBody(logger *zap.Logger, encoding string, raw []byte, limit int64) (body []byte, undecoded bool, reason string, err error) {
+	return DecodeHTTPBodyReserving(logger, encoding, raw, limit, nil)
+}
+
+// DecodeHTTPBodyReserving is DecodeHTTPBody with DecompressReserving's memory
+// reservation hook. Both ErrDecompressedTooLarge and ErrDecodeRefused are
+// returned as errors; all other decode failures and unsupported encodings log
+// a WARN and return (raw, true, reason, nil).
+func DecodeHTTPBodyReserving(logger *zap.Logger, encoding string, raw []byte, limit int64, reserve func(int64) bool) (body []byte, undecoded bool, reason string, err error) {
+	if len(raw) == 0 {
+		return raw, false, "", nil
+	}
+	enc := strings.ToLower(strings.TrimSpace(encoding))
+	switch enc {
+	case "", "identity":
+		return raw, false, "", nil
+	case "gzip", "br", "zstd":
+		decoded, decErr := decompressReserving(logger, encoding, raw, limit, reserve, false)
+		if decErr == nil {
+			return decoded, false, "", nil
+		}
+		if errors.Is(decErr, ErrDecompressedTooLarge) || errors.Is(decErr, ErrDecodeRefused) {
+			return nil, false, "", decErr
+		}
+		reason = BodyDecodeErrorReason(decErr)
+		logger.Warn("failed to decode HTTP body; storing raw bytes as binary",
+			zap.String("encoding", encoding),
+			zap.String("reason", reason),
+			zap.Int("raw_bytes", len(raw)),
+			zap.Error(decErr))
+		return raw, true, reason, nil
+	default:
+		logger.Warn("unsupported HTTP Content-Encoding; storing raw bytes as binary",
+			zap.String("encoding", encoding),
+			zap.Int("raw_bytes", len(raw)))
+		return raw, true, "unsupported_encoding", nil
+	}
+}
+
 // Decompress inflates data per the given Content-Encoding, reading at most
 // limit bytes (see MaxDecompressedSize) so a bomb errors instead of OOMing;
 // errors.Is(err, ErrDecompressedTooLarge) distinguishes that from a corrupt
 // stream. The encoding is matched case-insensitively after trimming —
 // Compress uses the same matching, so a recorded body round-trips at replay.
-// An unsupported encoding (e.g. zstd, deflate) is returned undecompressed.
+// An unsupported encoding (e.g. deflate) is returned undecompressed.
 func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) ([]byte, error) {
 	return DecompressReserving(logger, encoding, data, limit, nil)
 }
@@ -5544,7 +5726,8 @@ func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) (
 // grows it, in whole heap pages, and the decoder's own state: gzip's window,
 // tables and headers as large as the format allows, brotli's ring buffer as
 // large as the stream's window allows and its prefix-code tables as large
-// as the format allows, with one group's again while it regrows them), and
+// as the format allows, with one group's again while it regrows them, or
+// zstd's frame window up to ZstdHTTPMaxWindow plus decoder state), and
 // tells it reserve(-n) once it holds n bytes less (the buffer it outgrew, the decoder
 // it closed). A refusal stops the decode at once: it returns
 // ErrDecodeRefused, holding nothing. On success what stays reserved is the
@@ -5552,6 +5735,10 @@ func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) (
 // decode reserves nothing: data is returned as it is. A nil reserve is
 // Decompress.
 func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool) ([]byte, error) {
+	return decompressReserving(logger, encoding, data, limit, reserve, true)
+}
+
+func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool, logDecodeErr bool) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "br":
 		logger.Debug("decompressing brotli compressed data")
@@ -5574,7 +5761,7 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 			// the regular size-limit drop) — logging it here too would
 			// double-report every oversized body as a decode failure. So is
 			// a refusal: the caller that refused counts it.
-			if !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
 				utils.LogError(logger, err, "failed to read the brotli compressed data")
 			}
 			return nil, err
@@ -5592,7 +5779,9 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		defer giveBack(reserve, state)
 		reader, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
-			utils.LogError(logger, err, "failed to create gzip reader")
+			if logDecodeErr {
+				utils.LogError(logger, err, "failed to create gzip reader")
+			}
 			return nil, err
 		}
 		defer reader.Close()
@@ -5600,8 +5789,34 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		if err != nil {
 			// See the brotli branch: over-limit and a refusal are the
 			// caller's to report.
-			if !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
 				utils.LogError(logger, err, "failed to read the gzip compressed data")
+			}
+			return nil, err
+		}
+		return decodedData, nil
+	case "zstd":
+		logger.Debug("decompressing zstd compressed data")
+		var state int64
+		if reserve != nil {
+			state = zstdDecoderBaseBytes + zstdWindowForReserve(data)
+			if !reserveFor(reserve, state) {
+				return nil, ErrDecodeRefused
+			}
+		}
+		defer giveBack(reserve, state)
+		reader, err := NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			if logDecodeErr {
+				utils.LogError(logger, err, "failed to create zstd reader")
+			}
+			return nil, err
+		}
+		defer reader.Close()
+		decodedData, err := readAllReserved(reader, limit, reserve)
+		if err != nil {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+				utils.LogError(logger, err, "failed to read the zstd compressed data")
 			}
 			return nil, err
 		}
@@ -5611,7 +5826,7 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		// is already uncompressed.
 		return data, nil
 	default:
-		// Common on proxied traffic (zstd, deflate, ...) — debug, not warn,
+		// Common on proxied traffic (deflate, ...) — debug, not warn,
 		// matching the streaming path in SimulateHTTPStreaming.
 		logger.Debug("unsupported Content-Encoding; storing body without decompression",
 			zap.String("encoding", encoding))
@@ -5636,6 +5851,10 @@ var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
 // on the same side of brotliLargeBody as the one it was made for, and
 // compresses them as a new writer would.
 var brotliWriters [2]sync.Pool
+
+// zstdWriters keeps synchronous zstd encoders bounded to ZstdHTTPMaxWindow
+// between calls, mirroring gzipWriters and brotliWriters.
+var zstdWriters sync.Pool
 
 // brotliLargeBody is the body size from which a brotli writer at the
 // default quality and window hashes with its large table.
@@ -5700,6 +5919,27 @@ func compress(logger *zap.Logger, encoding string, data []byte, end bool) ([]byt
 		}
 		bw.Reset(nil)
 		pool.Put(bw)
+		return compressedBuffer.Bytes(), nil
+	case "zstd":
+		logger.Debug("compressing data using zstd")
+		var compressedBuffer bytes.Buffer
+		zw, _ := zstdWriters.Get().(*zstd.Encoder)
+		if zw == nil {
+			var err error
+			zw, err = zstd.NewWriter(nil,
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(ZstdHTTPMaxWindow))
+			if err != nil {
+				utils.LogError(logger, err, "failed to create zstd writer")
+				return nil, err
+			}
+		}
+		zw.Reset(&compressedBuffer)
+		if err := compressInto(logger, zw, "zstd", data, end); err != nil {
+			return nil, err
+		}
+		zw.Reset(nil)
+		zstdWriters.Put(zw)
 		return compressedBuffer.Bytes(), nil
 	}
 	return data, nil

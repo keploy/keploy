@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -149,7 +150,7 @@ func (h *HTTP) planHeld(stub *models.Mock, call *http.Request) (*heldAnswer, err
 		method = string(req.Method)
 	}
 	http11 := call != nil && call.ProtoAtLeast(1, 1)
-	if !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
+	if resp.BodyUndecoded || !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
 		whole, err := h.buildMockResponseBytes(stub)
 		if err != nil {
 			return nil, err
@@ -253,6 +254,15 @@ func encodeParts(encoding, body string, writes []models.HTTPAnswerWrite) (parts 
 		w = gzip.NewWriter(&buf)
 	case "br":
 		w = brotli.NewWriter(&buf)
+	case "zstd":
+		zw, zerr := zstd.NewWriter(&buf,
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(pkg.ZstdHTTPMaxWindow))
+		if zerr != nil {
+			return nil, nil, zerr
+		}
+		defer zw.Close()
+		w = zw
 	}
 	prev, cut := 0, 0
 	for i, wr := range writes {

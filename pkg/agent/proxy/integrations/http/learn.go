@@ -3300,7 +3300,8 @@ func answerAsRecorded(rec, served *models.HTTPResp) bool {
 	}
 	return rec.StatusCode == served.StatusCode && rec.StatusMessage == served.StatusMessage &&
 		rec.ProtoMajor == served.ProtoMajor && rec.ProtoMinor == served.ProtoMinor &&
-		maps.Equal(rec.Header, served.Header) && rec.Body == served.Body && rec.Binary == served.Binary &&
+		maps.Equal(rec.Header, served.Header) && rec.Body == served.Body &&
+		rec.BodyUndecoded == served.BodyUndecoded && bytes.Equal(rec.BodyRaw, served.BodyRaw) && rec.Binary == served.Binary &&
 		rec.BodySkipped == served.BodySkipped && rec.BodySize == served.BodySize &&
 		reflect.DeepEqual(rec.StreamBody, served.StreamBody)
 }
