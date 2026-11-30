@@ -312,6 +312,14 @@ type Agent struct {
 	spanMgr    *syncMock.SyncMockManager
 }
 
+type requestTakerCheckSetter interface {
+	SetRequestTakerCheck(func() bool)
+}
+
+type requestTakerChecker interface {
+	HasRequestTaker() bool
+}
+
 func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client kdocker.Client, ip coreAgent.IncomingProxy, config *config.Config) *Agent {
 	instrumentation := &Agent{
 		logger:        logger,
@@ -328,6 +336,14 @@ func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client
 	// under the proven switch only (topology_proven.go).
 	if s, ok := proxy.(topologySinkSetter); ok {
 		s.SetTopologySink(instrumentation)
+	}
+	// Let the proxy know whether this agent's ingress has a request taker
+	// wired so unbound request-bound variables report that honestly instead
+	// of claiming no request reached the application.
+	if s, ok := proxy.(requestTakerCheckSetter); ok {
+		if chk, ok := ip.(requestTakerChecker); ok {
+			s.SetRequestTakerCheck(chk.HasRequestTaker)
+		}
 	}
 	coreAgent.RegisterIncomingProxy(ip)
 	// Propagate the connection-pool idle retention from config into
