@@ -7739,23 +7739,6 @@ func (p *Proxy) closeDependencyConns() {
 	}
 }
 
-// serveTreeListener relays a call to a listener of the run's own process
-// tree to that listener (served). Under the proven switch, a call it leaves
-// to the mock path that is addressed to this machine comes back as outside,
-// its mocked-local row (without its test), for the caller to list once it
-// knows the call is recorded or mocked. ctx is the one the live handler is
-// handed (LiveHandler): the connection's values with the proxy's life.
-//
-// pre is the connection the handshake hold dialed for the call, and held
-// the listener it found as it did (treeListenerAt): when pre was dialed at
-// dstAddr, the destination accepted the call, so it is served over pre, by
-// the live handler too (util.WithPredialed), and its listener is held's,
-// asked again only when the hold found none. A listener that takes one
-// connection and closes has accepted pre and is gone: asked here alone, the
-// call was closed as one nothing accepted, and its listener, which had
-// accepted pre, failed writing to it (a Gradle daemon to its test worker:
-// "Broken pipe"); dialed again, the listener saw a connection the caller
-// never made.
 // runMemberBox holds the Docker run-membership predicate in an atomic.Pointer.
 type runMemberBox struct {
 	check func(ctx context.Context, pid int) bool
@@ -7773,6 +7756,8 @@ func (p *Proxy) SetRunMemberChecker(fn func(ctx context.Context, pid int) bool) 
 	p.runMember.Store(&runMemberBox{check: fn})
 }
 
+// isRunMember reports whether the checker SetRunMemberChecker installed holds
+// process pid in the app container's run; false when none is installed.
 func (p *Proxy) isRunMember(ctx context.Context, pid int) bool {
 	b := p.runMember.Load()
 	if b == nil || b.check == nil {
@@ -7781,6 +7766,23 @@ func (p *Proxy) isRunMember(ctx context.Context, pid int) bool {
 	return b.check(ctx, pid)
 }
 
+// serveTreeListener relays a call to a listener of the run's own process
+// tree to that listener (served). Under the proven switch, a call it leaves
+// to the mock path that is addressed to this machine comes back as outside,
+// its mocked-local row (without its test), for the caller to list once it
+// knows the call is recorded or mocked. ctx is the one the live handler is
+// handed (LiveHandler): the connection's values with the proxy's life.
+//
+// pre is the connection the handshake hold dialed for the call, and held
+// the listener it found as it did (treeListenerAt): when pre was dialed at
+// dstAddr, the destination accepted the call, so it is served over pre, by
+// the live handler too (util.WithPredialed), and its listener is held's,
+// asked again only when the hold found none. A listener that takes one
+// connection and closes has accepted pre and is gone: asked here alone, the
+// call was closed as one nothing accepted, and its listener, which had
+// accepted pre, failed writing to it (a Gradle daemon to its test worker:
+// "Broken pipe"); dialed again, the listener saw a connection the caller
+// never made.
 func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *agent.NetworkAddress, dstAddr string, conn string, pre *util.Predialed, held treeListener) (served bool, outside *models.MockedRow, err error) {
 	if !p.refusesLocal() {
 		return false, nil, nil
