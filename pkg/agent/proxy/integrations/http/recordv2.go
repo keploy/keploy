@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 	"go.keploy.io/server/v3/pkg"
@@ -1152,9 +1153,10 @@ func parseFinalResponse(m *FinalHTTP, req *http.Request) (resp *http.Response, c
 // decode. A body cut before any of it decodes (in the gzip/zstd header, or none
 // of it read) decodes to nothing. The cut is expected here, so it is not logged
 // as a failure. When decoding fails (corrupt stream, zstd window > 8 MiB) or
-// the encoding is unsupported, undecoded is true and the exact raw bytes are
-// returned so callers store them as binary rather than text. Over-limit bombs
-// still return pkg.ErrDecompressedTooLarge.
+// the encoding is unsupported and the bytes are not valid UTF-8, undecoded is
+// true and the exact raw bytes are returned so callers store them as binary
+// rather than text. Valid UTF-8 bodies under an unsupported encoding stay text
+// (undecoded=false). Over-limit bombs still return pkg.ErrDecompressedTooLarge.
 func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, bool, string, error) {
 	var r io.Reader
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
@@ -1180,6 +1182,9 @@ func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, bo
 	case "", "identity":
 		return data, false, "", nil
 	default:
+		if utf8.Valid(data) {
+			return data, false, "", nil
+		}
 		return data, true, "unsupported_encoding", nil
 	}
 	out, err := io.ReadAll(io.LimitReader(r, limit+1))

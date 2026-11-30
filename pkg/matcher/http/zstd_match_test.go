@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -305,4 +306,93 @@ func TestLegacyUnsupportedEncodingTestCasesStillPass(t *testing.T) {
 			assert.True(t, pass, "legacy %s recording must still pass: %+v", c.enc, res.BodyResult)
 		})
 	}
+}
+
+// TestNewRecordingMisusedEncodingHeaderKeepsNoise verifies B5: a brand-new
+// recording via conn.Capture of JSON sent under a misused Content-Encoding
+// (UTF-8 / none) stays valid text (BodyUndecoded=false) so JSON comparison and
+// body noise still apply against the same app, while non-UTF-8 unsupported
+// encodings (deflate) are preserved byte-exact as binary (BodyUndecoded=true).
+func TestNewRecordingMisusedEncodingHeaderKeepsNoise(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "none"} {
+		t.Run(enc, func(t *testing.T) {
+			var n atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := n.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", enc)
+				_, _ = fmt.Fprintf(w, `{"ok":true,"id":"call-%d"}`, call)
+			}))
+			defer srv.Close()
+
+			tcChan := make(chan *models.TestCase, 1)
+			recReq, err := http.NewRequest(http.MethodGet, srv.URL+"/x", nil)
+			require.NoError(t, err)
+			h := http.Header{}
+			h.Set("Content-Type", "application/json")
+			h.Set("Content-Encoding", enc)
+			recResp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     h,
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{"ok":true,"id":"call-0"}`))),
+			}
+			conn.Capture(context.Background(), zap.NewNop(), tcChan, recReq, recResp, time.Now(), time.Now(), models.IncomingOptions{}, true, false, 0)
+			tc := <-tcChan
+			require.False(t, tc.HTTPResp.BodyUndecoded, "valid UTF-8 JSON under %q must stay text", enc)
+			require.Empty(t, tc.HTTPResp.BodyRaw)
+			require.Equal(t, `{"ok":true,"id":"call-0"}`, tc.HTTPResp.Body)
+
+			actual, err := pkg.SimulateHTTP(context.Background(), tc, "ts-newrec", zap.NewNop(), pkg.SimulationConfig{APITimeout: 5, TargetFromURL: true})
+			require.NoError(t, err)
+			assert.False(t, actual.BodyUndecoded)
+
+			noise := map[string]map[string][]string{
+				"body":   {"id": {}},
+				"header": {"Content-Length": {}, "Date": {}},
+			}
+			pass, res := Match(tc, actual, noise, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
+			assert.True(t, pass, "new %q recording with body noise on id must pass: %+v", enc, res.BodyResult)
+			require.NotEmpty(t, res.BodyResult)
+			assert.True(t, res.BodyResult[0].Normal)
+			assert.Equal(t, models.JSON, res.BodyResult[0].Type)
+		})
+	}
+
+	t.Run("deflate non-UTF-8 binary stays undecoded", func(t *testing.T) {
+		deflateRaw := []byte{0x78, 0x9c, 0xff, 0xfe, 0x00, 0x80, 0xaa, 0xbb}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Encoding", "deflate")
+			_, _ = w.Write(deflateRaw)
+		}))
+		defer srv.Close()
+
+		tcChan := make(chan *models.TestCase, 1)
+		recReq, err := http.NewRequest(http.MethodGet, srv.URL+"/deflate", nil)
+		require.NoError(t, err)
+		h := http.Header{}
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Encoding", "deflate")
+		recResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     h,
+			Body:       io.NopCloser(bytes.NewReader(deflateRaw)),
+		}
+		conn.Capture(context.Background(), zap.NewNop(), tcChan, recReq, recResp, time.Now(), time.Now(), models.IncomingOptions{}, true, false, 0)
+		tc := <-tcChan
+		require.True(t, tc.HTTPResp.BodyUndecoded)
+		require.Empty(t, tc.HTTPResp.Body)
+		require.Equal(t, models.BinaryBytes(deflateRaw), tc.HTTPResp.BodyRaw)
+
+		actual, err := pkg.SimulateHTTP(context.Background(), tc, "ts-newrec-deflate", zap.NewNop(), pkg.SimulationConfig{APITimeout: 5, TargetFromURL: true})
+		require.NoError(t, err)
+		assert.True(t, actual.BodyUndecoded)
+		assert.Equal(t, models.BinaryBytes(deflateRaw), actual.BodyRaw)
+
+		pass, res := Match(tc, actual, map[string]map[string][]string{"header": {"Content-Length": {}, "Date": {}}}, false, false, zap.NewNop(), false, WithAutoHeaderNoise(true))
+		assert.True(t, pass, "new deflate binary recording must match byte-exact: %+v", res.BodyResult)
+		require.NotEmpty(t, res.BodyResult)
+		assert.True(t, res.BodyResult[0].Normal)
+		assert.Equal(t, models.Binary, res.BodyResult[0].Type)
+	})
 }

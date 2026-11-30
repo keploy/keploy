@@ -5673,9 +5673,12 @@ func IsSupportedContentEncoding(encoding string) bool {
 
 // DecodeHTTPBody decodes an HTTP body for storage (recording). Unlike
 // Decompress, when decoding fails (corrupt stream, zstd window > 8 MiB) or the
-// Content-Encoding is unsupported, it logs a WARN and returns (raw, true,
-// reason, nil) so callers store the exact wire bytes as binary (BodyRaw +
-// BodyUndecoded) instead of corrupting them into UTF-8 text (U+FFFD).
+// Content-Encoding is unsupported and the raw bytes are not valid UTF-8, it
+// logs a WARN and returns (raw, true, reason, nil) so callers store the exact
+// wire bytes as binary (BodyRaw + BodyUndecoded) instead of corrupting them
+// into UTF-8 text (U+FFFD). Valid UTF-8 bodies sent under an unsupported
+// encoding (e.g. misused Content-Encoding: UTF-8 or none on JSON) are kept as
+// text losslessly so structured matching and body noise continue to apply.
 // Over-limit payloads (ErrDecompressedTooLarge) still return an error.
 func DecodeHTTPBody(logger *zap.Logger, encoding string, raw []byte, limit int64) (body []byte, undecoded bool, reason string, err error) {
 	return DecodeHTTPBodyReserving(logger, encoding, raw, limit, nil)
@@ -5683,9 +5686,12 @@ func DecodeHTTPBody(logger *zap.Logger, encoding string, raw []byte, limit int64
 
 // DecodeHTTPBodyReserving is DecodeHTTPBody with DecompressReserving's memory
 // reservation hook. Both ErrDecompressedTooLarge and ErrDecodeRefused are
-// returned as errors; all other decode failures and unsupported encodings log
-// a WARN and return (raw, true, reason, nil).
+// returned as errors; all other decode failures and non-UTF-8 unsupported
+// encodings log a WARN and return (raw, true, reason, nil).
 func DecodeHTTPBodyReserving(logger *zap.Logger, encoding string, raw []byte, limit int64, reserve func(int64) bool) (body []byte, undecoded bool, reason string, err error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	if len(raw) == 0 {
 		return raw, false, "", nil
 	}
@@ -5709,6 +5715,12 @@ func DecodeHTTPBodyReserving(logger *zap.Logger, encoding string, raw []byte, li
 			zap.Error(decErr))
 		return raw, true, reason, nil
 	default:
+		if utf8.Valid(raw) {
+			logger.Debug("unsupported HTTP Content-Encoding with valid UTF-8 body; storing as text",
+				zap.String("encoding", encoding),
+				zap.Int("raw_bytes", len(raw)))
+			return raw, false, "", nil
+		}
 		logger.Warn("unsupported HTTP Content-Encoding; storing raw bytes as binary",
 			zap.String("encoding", encoding),
 			zap.Int("raw_bytes", len(raw)))
@@ -5943,6 +5955,8 @@ func CompressParts(encoding, body string, offsets []int) (parts [][]byte, wire [
 		if w == nil {
 			buf.WriteString(piece)
 		} else {
+			// Error paths deliberately discard the encoder rather than returning
+			// an unknown-state encoder to the pool.
 			if _, werr := w.Write([]byte(piece)); werr != nil {
 				return nil, nil, werr
 			}
@@ -5991,6 +6005,9 @@ func contentEncodingFromMap(headers map[string]string) string {
 // that starts with the U+FFFD-corrupted signature from legacy JSON storage logs
 // a warning advising re-recording.
 func NormalizeLegacyZstdHTTPBody(logger *zap.Logger, headers map[string]string, body *string, bodyRaw *models.BinaryBytes, bodyUndecoded *bool) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	if body == nil || bodyRaw == nil || bodyUndecoded == nil {
 		return
 	}
@@ -6007,18 +6024,16 @@ func NormalizeLegacyZstdHTTPBody(logger *zap.Logger, headers map[string]string, 
 			*body = string(decoded)
 			return
 		}
-		if logger != nil {
-			logger.Warn("loaded legacy raw zstd body that could not be decoded; preserving raw bytes as binary",
-				zap.String("reason", BodyDecodeErrorReason(err)),
-				zap.Int("raw_bytes", len(raw)),
-				zap.Error(err))
-		}
+		logger.Warn("loaded legacy raw zstd body that could not be decoded; preserving raw bytes as binary",
+			zap.String("reason", BodyDecodeErrorReason(err)),
+			zap.Int("raw_bytes", len(raw)),
+			zap.Error(err))
 		*bodyRaw = models.BinaryBytes(raw)
 		*body = ""
 		*bodyUndecoded = true
 		return
 	}
-	if strings.HasPrefix(*body, legacyZstdCorruptedText) && logger != nil {
+	if strings.HasPrefix(*body, legacyZstdCorruptedText) {
 		logger.Warn("recorded by an older keploy with a corrupted zstd body; re-record")
 	}
 }

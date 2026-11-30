@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	yamlPkg "go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
@@ -315,4 +316,230 @@ func TestCorruptGzipRequestBodyRecordedAsBinaryIsServedAtReplay(t *testing.T) {
 		cancel()
 		<-done
 	})
+}
+
+// TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise verifies B5
+// on outgoing HTTP mocks: valid UTF-8 JSON sent under a misused Content-Encoding
+// (UTF-8 / none) stays text in both buildHTTPMock and decompressReadInPart (no
+// WARN), so request-body noise (globalNoise and learned ReqBodyNoise) continues
+// to apply in both KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1, while non-UTF-8 deflate
+// bytes remain binary (undecoded=true).
+func TestMisusedContentEncodingUTF8JSONMockMatchesWithRequestBodyNoise(t *testing.T) {
+	sendReq := func(t *testing.T, h *HTTP, db integrations.MockMemDb, opts models.OutgoingOptions, reqRaw []byte) (int, string) {
+		t.Helper()
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- h.decodeHTTP(ctx, reqRaw, proxy, nil, db, opts)
+			_ = proxy.Close()
+		}()
+
+		parsed, err := http.ReadResponse(bufio.NewReader(app), nil)
+		require.NoError(t, err)
+		defer func() { _ = parsed.Body.Close() }()
+		body, err := io.ReadAll(parsed.Body)
+		require.NoError(t, err)
+
+		_ = app.Close()
+		cancel()
+		<-done
+		return parsed.StatusCode, string(body)
+	}
+
+	deflateRaw := []byte{0x78, 0x9c, 0xff, 0xfe, 0x00, 0x80, 0xaa, 0xbb}
+	outDeflate, undecDeflate, reasonDeflate, err := decompressReadInPart("deflate", deflateRaw, pkg.MaxDecompressedSize)
+	require.NoError(t, err)
+	assert.True(t, undecDeflate, "non-UTF-8 deflate partial read must stay binary")
+	assert.Equal(t, "unsupported_encoding", reasonDeflate)
+	assert.Equal(t, deflateRaw, outDeflate)
+
+	for _, enc := range []string{"UTF-8", "none"} {
+		t.Run(enc, func(t *testing.T) {
+			recBodyA := `{"ok":true,"id":"req-1"}`
+			recBodyB := `{"ok":false,"id":"req-2"}`
+			liveBody := `{"ok":true,"id":"req-2"}`
+
+			// Verify decompressReadInPart keeps valid UTF-8 JSON as text.
+			partOut, partUndec, partReason, err := decompressReadInPart(enc, []byte(recBodyA), pkg.MaxDecompressedSize)
+			require.NoError(t, err)
+			assert.False(t, partUndec, "decompressReadInPart(%q) on valid UTF-8 must stay text", enc)
+			assert.Empty(t, partReason)
+			assert.Equal(t, []byte(recBodyA), partOut)
+
+			// Verify buildHTTPMock keeps valid UTF-8 JSON as text with zero WARNs.
+			core, logs := observer.New(zapcore.WarnLevel)
+			recH := &HTTP{Logger: zap.New(core)}
+			buildMock := func(name, reqJSON, respJSON string) *models.Mock {
+				reqRaw := []byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", enc, len(reqJSON), reqJSON))
+				respRaw := []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(respJSON), respJSON))
+				m, err := recH.buildHTTPMock(context.Background(), &FinalHTTP{Req: reqRaw, Resp: respRaw}, 80, "conn-"+name, models.OutgoingOptions{})
+				require.NoError(t, err)
+				require.NotNil(t, m)
+				m.Name = name
+				return m
+			}
+
+			mockA := buildMock("mock-a", recBodyA, `{"matched":"A"}`)
+			mockB := buildMock("mock-b", recBodyB, `{"matched":"B"}`)
+			require.False(t, mockA.Spec.HTTPReq.BodyUndecoded)
+			require.Empty(t, mockA.Spec.HTTPReq.BodyRaw)
+			require.Equal(t, recBodyA, mockA.Spec.HTTPReq.Body)
+			assert.Zero(t, logs.FilterLevelExact(zapcore.WarnLevel).Len(), "recording valid UTF-8 under %q must not log WARN", enc)
+
+			liveReqRaw := []byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", enc, len(liveBody), liveBody))
+
+			// Replay with declared global request-body noise in both KEPLOY_PROVEN=0 and =1.
+			for _, proven := range []string{"0", "1"} {
+				t.Run("globalNoise/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+					t.Setenv(provenswitch.Env, proven)
+					opts := models.OutgoingOptions{
+						NoiseConfig: map[string]map[string][]string{
+							"requestbody": {"id": {}},
+						},
+					}
+					db := &mockMemDb{
+						mocks:                  []*models.Mock{mockB.DeepCopy(), mockA.DeepCopy()},
+						updateUnFilteredReturn: true,
+					}
+					status, body := sendReq(t, &HTTP{Logger: zap.NewNop()}, db, opts, liveReqRaw)
+					assert.Equal(t, http.StatusOK, status)
+					assert.Equal(t, `{"matched":"A"}`, body)
+				})
+			}
+
+			// Replay with learned ReqBodyNoise on mockA under KEPLOY_PROVEN=1.
+			t.Run("ReqBodyNoise/KEPLOY_PROVEN=1", func(t *testing.T) {
+				t.Setenv(provenswitch.Env, "1")
+				mA := mockA.DeepCopy()
+				mA.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
+				mB := mockB.DeepCopy()
+				db := &mockMemDb{
+					mocks:                  []*models.Mock{mB, mA},
+					updateUnFilteredReturn: true,
+				}
+				status, body := sendReq(t, &HTTP{Logger: zap.NewNop()}, db, models.OutgoingOptions{}, liveReqRaw)
+				assert.Equal(t, http.StatusOK, status)
+				assert.Equal(t, `{"matched":"A"}`, body)
+			})
+		})
+	}
+}
+
+// TestUndecodedBodyRaw_RecordedBodyPlainPrintAndStrictOwnedIndex closes the B4
+// test gaps: recordedBody/recordedParts and plainPrint must read BodyRaw for
+// undecoded mocks, and a multi-mock strict/owned body index under KEPLOY_PROVEN=1
+// must file and serve the exact matching corrupt-gzip mock while rejecting
+// mismatched raw bytes.
+func TestUndecodedBodyRaw_RecordedBodyPlainPrintAndStrictOwnedIndex(t *testing.T) {
+	makeCorruptGzip := func(slot byte) []byte {
+		return []byte{0x1f, 0x8b, 0x08, 0xff, 0xfe, 0x00, 0x80, slot}
+	}
+	makeReqRaw := func(payload []byte) []byte {
+		return append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(payload))), payload...)
+	}
+
+	const numMocks = 12
+	recH := &HTTP{Logger: zap.NewNop()}
+	baseMocks := make([]*models.Mock, numMocks)
+	for i := range numMocks {
+		payload := makeCorruptGzip(byte(i + 1))
+		respJSON := fmt.Sprintf(`{"slot":%d}`, i)
+		respRaw := []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(respJSON), respJSON))
+		m, err := recH.buildHTTPMock(context.Background(), &FinalHTTP{Req: makeReqRaw(payload), Resp: respRaw}, 80, fmt.Sprintf("conn-slot-%d", i), models.OutgoingOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, m)
+		require.True(t, m.Spec.HTTPReq.BodyUndecoded)
+		require.Empty(t, m.Spec.HTTPReq.Body)
+		require.Equal(t, models.BinaryBytes(payload), m.Spec.HTTPReq.BodyRaw)
+		m.Name = fmt.Sprintf("corrupt-gzip-%d", i)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		baseMocks[i] = m
+	}
+
+	// Direct unit assertions killing b4-recordedbody-ignores-raw and b4-plainprint-ignores-raw.
+	t.Run("RecordedBodyAndPlainPrintUseBodyRaw", func(t *testing.T) {
+		targetPayload := makeCorruptGzip(8)
+		m := baseMocks[7]
+
+		assert.Equal(t, targetPayload, recordedBody(m.Spec.HTTPReq), "recordedBody must return BodyRaw when BodyUndecoded is true")
+		assert.Equal(t, targetPayload, recordedParts(m).body, "recordedParts.body must return BodyRaw when BodyUndecoded is true")
+
+		gotPrint, ok := plainPrint(m)
+		require.True(t, ok, "plainPrint must return ok=true for an undecoded binary mock")
+		wantPrint, wantOK := bodyPrint(targetPayload, nil)
+		require.True(t, wantOK)
+		emptyPrint, emptyOK := bodyPrint(nil, nil)
+		require.True(t, emptyOK)
+		assert.Equal(t, wantPrint, gotPrint, "plainPrint must hash BodyRaw, not empty Body")
+		assert.NotEqual(t, emptyPrint, gotPrint, "plainPrint of non-empty BodyRaw must differ from empty body print")
+	})
+
+	// Multi-mock replay through strictIndex (newOwnGenDb) and ownedIndex (newViewDb)
+	// under KEPLOY_PROVEN=1 verifying body-print filing and exact serving.
+	sendReq := func(t *testing.T, h *HTTP, db integrations.MockMemDb, payload []byte) (int, string) {
+		t.Helper()
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- h.decodeHTTP(ctx, makeReqRaw(payload), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+		}()
+
+		parsed, err := http.ReadResponse(bufio.NewReader(app), nil)
+		require.NoError(t, err)
+		defer func() { _ = parsed.Body.Close() }()
+		body, err := io.ReadAll(parsed.Body)
+		require.NoError(t, err)
+
+		_ = app.Close()
+		cancel()
+		<-done
+		return parsed.StatusCode, string(body)
+	}
+
+	for _, mode := range []struct {
+		name string
+		view bool
+	}{
+		{"strictIndex", false},
+		{"ownedIndex", true},
+	} {
+		t.Run("KEPLOY_PROVEN=1/"+mode.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "1")
+			mocks := make([]*models.Mock, len(baseMocks))
+			for i, m := range baseMocks {
+				mocks[i] = m.DeepCopy()
+			}
+			var db integrations.MockMemDb
+			if mode.view {
+				db = newViewDb(mocks, nil)
+			} else {
+				db = newOwnGenDb(mocks, nil)
+			}
+
+			// Reuse one HTTP parser so the strict/owned index and its body
+			// filings are built and consulted on subsequent calls.
+			h := &HTTP{Logger: zap.NewNop()}
+			beforeFilings := strictBodyFilings.Load()
+
+			for _, slot := range []int{0, 1, 7} {
+				status, body := sendReq(t, h, db, makeCorruptGzip(byte(slot+1)))
+				assert.Equal(t, http.StatusOK, status, "slot=%d", slot)
+				assert.Equal(t, fmt.Sprintf(`{"slot":%d}`, slot), body, "slot=%d", slot)
+			}
+			assert.Greater(t, strictBodyFilings.Load(), beforeFilings, "multi-mock %s replay must build and consult body filings via plainPrint", mode.name)
+
+			// Mismatched corrupt-gzip raw bytes must miss (502).
+			status, _ := sendReq(t, h, db, makeCorruptGzip(0xfe))
+			assert.Equal(t, http.StatusBadGateway, status, "unrecorded corrupt-gzip raw bytes must miss under %s", mode.name)
+		})
+	}
 }

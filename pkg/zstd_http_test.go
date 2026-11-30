@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -181,6 +182,23 @@ func TestDecodeHTTPBody_PreservesUndecodableAsBinaryWithWarn(t *testing.T) {
 		})
 	}
 
+	t.Run("UnsupportedEncodingValidUTF8StaysTextNoWarn", func(t *testing.T) {
+		rawJSON := []byte(`{"ok":true,"id":"call-0"}`)
+		for _, enc := range []string{"UTF-8", "none"} {
+			t.Run(enc, func(t *testing.T) {
+				core, logs := observer.New(zapcore.WarnLevel)
+				logger := zap.New(core)
+
+				out, undecoded, reason, err := DecodeHTTPBody(logger, enc, rawJSON, MaxDecompressedSize)
+				require.NoError(t, err)
+				assert.False(t, undecoded, "valid UTF-8 body under %q must stay text", enc)
+				assert.Empty(t, reason)
+				assert.Equal(t, rawJSON, out)
+				assert.Zero(t, logs.FilterLevelExact(zapcore.WarnLevel).Len(), "valid UTF-8 body under %q must not log WARN", enc)
+			})
+		}
+	})
+
 	t.Run("BombStillErrors", func(t *testing.T) {
 		bomb := zstdWithWindow(t, 64<<10, make([]byte, 8*1024))
 		_, undecoded, _, err := DecodeHTTPBody(zap.NewNop(), "zstd", bomb, 1024)
@@ -304,7 +322,7 @@ func TestCompressParts_ZstdEncoderIsPooled(t *testing.T) {
 	body := strings.Repeat(`{"k":"v"},`, 100)
 	offsets := []int{len(body) / 2, len(body)}
 
-	// Warm the shared zstdWriters pool once.
+	// Warm the shared zstdWriters pool once and verify output correctness.
 	parts, wire, err := CompressParts("zstd", body, offsets)
 	require.NoError(t, err)
 	require.Len(t, parts, 2)
@@ -312,15 +330,30 @@ func TestCompressParts_ZstdEncoderIsPooled(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, body, string(dec))
 
+	if raceOn {
+		t.Skip("under -race sync.Pool drops what it is given at random: allocated bytes per call are checked without -race")
+	}
+
+	// Re-warm immediately before measuring so Decompress above cannot have
+	// triggered a GC that cleared the pool between warmup and the timed loop.
+	if _, _, err := CompressParts("zstd", body, offsets); err != nil {
+		t.Fatal(err)
+	}
+
 	// Warm calls must reuse the pooled encoder instead of allocating a fresh
 	// 8 MiB zstd history (~17.7 MiB) on every call.
-	allocs := testing.AllocsPerRun(5, func() {
-		_, _, err := CompressParts("zstd", body, offsets)
-		if err != nil {
+	const calls = 64
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range calls {
+		if _, _, err := CompressParts("zstd", body, offsets); err != nil {
 			t.Fatal(err)
 		}
-	})
-	assert.Less(t, allocs, 200.0, "warm CompressParts(zstd) should reuse pooled encoder")
+	}
+	runtime.ReadMemStats(&after)
+	allocPerCall := (after.TotalAlloc - before.TotalAlloc) / calls
+	t.Logf("warm CompressParts(zstd): %d bytes/call", allocPerCall)
+	assert.Less(t, allocPerCall, uint64(1<<20), "warm CompressParts(zstd) should reuse pooled encoder (<1 MiB/call)")
 }
 
 func TestNormalizeLegacyZstdHTTPBody(t *testing.T) {
@@ -364,5 +397,42 @@ func TestNormalizeLegacyZstdHTTPBody(t *testing.T) {
 		assert.False(t, resp.BodyUndecoded)
 		assert.Equal(t, 1, logs.FilterLevelExact(zapcore.WarnLevel).Len())
 		assert.Contains(t, logs.All()[0].Message, "re-record")
+	})
+
+	t.Run("nil logger never panics", func(t *testing.T) {
+		headers := map[string]string{"Content-Encoding": "zstd"}
+
+		// Valid raw zstd body with nil logger.
+		body := string(rawZstd)
+		var bodyRaw models.BinaryBytes
+		var undecoded bool
+		require.NotPanics(t, func() {
+			NormalizeLegacyZstdHTTPBody(nil, headers, &body, &bodyRaw, &undecoded)
+		})
+		assert.False(t, undecoded)
+		assert.Empty(t, bodyRaw)
+		assert.Equal(t, wantJSON, body)
+
+		// Over-window raw zstd body with nil logger.
+		wide := zstdWithWindow(t, 2*ZstdHTTPMaxWindow, bytes.Repeat([]byte("wide-nil-"), 16*1024))
+		wideBody := string(wide)
+		var wideRaw models.BinaryBytes
+		var wideUndecoded bool
+		require.NotPanics(t, func() {
+			NormalizeLegacyZstdHTTPBody(nil, headers, &wideBody, &wideRaw, &wideUndecoded)
+		})
+		assert.True(t, wideUndecoded)
+		assert.Empty(t, wideBody)
+		assert.Equal(t, models.BinaryBytes(wide), wideRaw)
+
+		// U+FFFD-corrupted legacy zstd body with nil logger.
+		corruptBody := legacyZstdCorruptedText + "corrupt"
+		var corruptRaw models.BinaryBytes
+		var corruptUndecoded bool
+		require.NotPanics(t, func() {
+			NormalizeLegacyZstdHTTPBody(nil, headers, &corruptBody, &corruptRaw, &corruptUndecoded)
+		})
+		assert.False(t, corruptUndecoded)
+		assert.Empty(t, corruptRaw)
 	})
 }

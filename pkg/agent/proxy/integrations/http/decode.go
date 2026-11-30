@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -212,9 +213,15 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			if enc := input.header.Get("Content-Encoding"); enc != "" {
 				input.encoded = input.body
 				if !pkg.IsSupportedContentEncoding(enc) {
-					h.Logger.Warn("unsupported HTTP Content-Encoding on live request; keeping raw bytes for matching",
-						zap.String("encoding", enc),
-						zap.Int("raw_bytes", len(input.body)))
+					if utf8.Valid(input.body) {
+						h.Logger.Debug("unsupported HTTP Content-Encoding on valid UTF-8 live request; keeping body as text for matching",
+							zap.String("encoding", enc),
+							zap.Int("raw_bytes", len(input.body)))
+					} else {
+						h.Logger.Warn("unsupported HTTP Content-Encoding on live request; keeping raw bytes for matching",
+							zap.String("encoding", enc),
+							zap.Int("raw_bytes", len(input.body)))
+					}
 				} else {
 					decoded, decErr := pkg.DecompressQuiet(h.Logger, enc, input.body, pkg.MaxDecompressedSize)
 					if decErr != nil {
