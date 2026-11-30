@@ -304,7 +304,7 @@ echo "All ingress tests PASSED"
 endsec
 
 section "Check async-egress verdict"
-# The engine prints e.g.: async egress verdict {"served": 2, "shape_flags": 0, "not_exercised": 6, "held": 0}
+# The engine prints e.g.: async egress verdict {"served": 2, "shape_flags": 0, "not_exercised": 6, "scope": "cumulative-for-run"}
 verdict=$(grep -aoE '"served": [0-9]+, "shape_flags": [0-9]+, "not_exercised": [0-9]+' test_logs.txt | tail -n1 || true)
 [[ "$verdict" =~ \"served\":\ ([0-9]+),\ \"shape_flags\":\ ([0-9]+) ]] \
   || { echo "::error::No 'async egress verdict' line in replay log — async lane was not evaluated"; exit 1; }
@@ -319,10 +319,9 @@ fi
 echo "Async-egress engine served ${served} watch poll(s) with no shape drift."
 
 # httppoll: the recorded poll value must have been served on replay. Under the
-# value-epoch model the engine no longer "holds" a poll connection open (held
-# is always 0 — retained in the log line only for output-format stability, see
-# LogReport); served >= 1 (parsed from the same "async egress verdict" line
-# checked generically above) is the replay-side proof of the feature for this
+# value-epoch model the engine no longer "holds" a poll connection open;
+# served >= 1 (parsed from the same "async egress verdict" line checked
+# generically above) is the replay-side proof of the feature for this
 # scenario's single long-poll mock.
 if [[ "$SCENARIO" == "httppoll" ]]; then
   [[ "${served:-0}" -ge 1 ]] || { echo "::error::httppoll: async engine served 0 watch polls — the recorded poll value was not served on replay"; exit 1; }

@@ -79,6 +79,14 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 	// upstream's end before any answer is recorded on its first one only
 	// (noAnswerFault).
 	exchanges := 0
+	var (
+		openAtStopKey     any
+		openAtStopPerConn bool
+		openAtStopSkipped int
+	)
+	defer func() {
+		h.finishOpenAtStopSession(openAtStopKey, openAtStopPerConn, logger, openAtStopSkipped)
+	}()
 
 	// The loop does not end on the context's end. The recording's stop ends
 	// it (and the supervisor's abort, which closes the streams), and a
@@ -152,7 +160,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// watch emits its OpenAtStop mock while the drain stream is still open
 		// without closing or desynchronising the live connection.
 		var firstRespChunk fakeconn.Chunk
-		var stopChecked, emittedOpenAtStop bool
+		var stopChecked, handledOpenAtStop bool
 		for {
 			var stopCh <-chan struct{}
 			if !stopChecked {
@@ -161,17 +169,31 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
 			if errors.Is(err, fakeconn.ErrStopped) {
 				stopChecked = true
+				// Non-blocking re-check: if a response chunk is already queued
+				// on DestStream, treat the exchange as answered rather than
+				// emitting an OpenAtStop fault.
+				if c, rerr := sess.DestStream.PeekOrStop(stopCh); !errors.Is(rerr, fakeconn.ErrStopped) {
+					firstRespChunk, err = c, rerr
+					break
+				}
 				if fault := openAtStopOnSignal(sess); fault != nil {
-					if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
-						Req:              finalReq,
-						ReqTimestampMock: reqTs,
-						ResTimestampMock: reqTs,
-						ReqClock:         reqClock,
-						Fault:            fault,
-					}, destPort, reqTs); recErr != nil {
-						return recErr
+					if openAtStopKey == nil {
+						openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
 					}
-					emittedOpenAtStop = true
+					if h.takeOpenAtStopSlot(openAtStopKey) {
+						if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+							Req:              finalReq,
+							ReqTimestampMock: reqTs,
+							ResTimestampMock: reqTs,
+							ReqClock:         reqClock,
+							Fault:            fault,
+						}, destPort, reqTs); recErr != nil {
+							return recErr
+						}
+					} else {
+						openAtStopSkipped++
+					}
+					handledOpenAtStop = true
 				}
 				continue
 			}
@@ -210,8 +232,17 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// make (write_error) is a request the server never got:
 				// the same race, when the app writes its request in more
 				// than one piece.
-				if !emittedOpenAtStop {
+				if !handledOpenAtStop {
 					if fault := noAnswerFault(sess, err, exchanges); fault != nil {
+						if fault.OpenAtStop {
+							if openAtStopKey == nil {
+								openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+							}
+							if !h.takeOpenAtStopSlot(openAtStopKey) {
+								openAtStopSkipped++
+								return nil
+							}
+						}
 						return h.recordFault(ctx, sess, logger, &FinalHTTP{
 							Req:              finalReq,
 							ReqTimestampMock: reqTs,
@@ -250,6 +281,34 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// the protocol it switched to carries the rest (passUpgradeThrough).
 		_, _, status, _ := messageHead(finalResp, true)
 		upgraded := status == http.StatusSwitchingProtocols
+		if handledOpenAtStop {
+			// This exchange was already recorded as OpenAtStop (or skipped by
+			// the per-session OpenAtStop cap) when the recording stopped. The
+			// late response was read solely to keep HTTP/1 keep-alive framing
+			// synchronized for any subsequent post-stop requests on this
+			// connection; emit nothing for this exchange.
+			if err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
+					logger.Debug("V2 HTTP record: dest stream ended while draining late response after open-at-stop", zap.Error(err))
+					return nil
+				}
+				err = utils.WithholdInput(err)
+				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+err.Error())
+				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
+				return err
+			}
+			sess.MarkMockComplete()
+			exchanges++
+			if upgraded {
+				passUpgradeThrough(sess)
+				return nil
+			}
+			if tunnelFollows(requestMethod(finalReq), status) {
+				sess.ReportTunnel(requestTarget(finalReq))
+				return nil
+			}
+			continue
+		}
 		// The stream ended before readResponseV2 found the response's end.
 		// Where keploy relays the connection it has read all the server sent,
 		// so that is the server's doing (its reset or its close), unless the
@@ -483,6 +542,87 @@ func passUpgradeThrough(sess *supervisor.Session) {
 		}
 	}
 	<-dest
+}
+
+// maxOpenAtStopMocksPerSession bounds the number of open-at-stop mocks emitted
+// per recording session so a busy stop with many concurrent in-flight calls
+// cannot flood the recording with unbounded hold mocks.
+const maxOpenAtStopMocksPerSession = 64
+
+const maxTrackedOpenAtStopSessions = 128
+
+// openAtStopBudget tracks open-at-stop mock counts per recording session across
+// concurrent recordV2 goroutines sharing one HTTP parser instance.
+type openAtStopBudget struct {
+	mu       sync.Mutex
+	sessions map[any]*openAtStopCounts
+	order    []any
+}
+
+type openAtStopCounts struct {
+	emitted int
+	skipped int
+	logged  bool
+}
+
+func openAtStopSessionKey(sess *supervisor.Session) (key any, perConn bool) {
+	if stopCh := sess.RecordingStop(time.Time{}); stopCh != nil {
+		return stopCh, false
+	}
+	return sess, true
+}
+
+func (h *HTTP) takeOpenAtStopSlot(key any) bool {
+	h.openAtStop.mu.Lock()
+	defer h.openAtStop.mu.Unlock()
+	if h.openAtStop.sessions == nil {
+		h.openAtStop.sessions = make(map[any]*openAtStopCounts)
+	}
+	c, ok := h.openAtStop.sessions[key]
+	if !ok {
+		if len(h.openAtStop.order) >= maxTrackedOpenAtStopSessions {
+			delete(h.openAtStop.sessions, h.openAtStop.order[0])
+			h.openAtStop.order = h.openAtStop.order[1:]
+		}
+		c = &openAtStopCounts{}
+		h.openAtStop.sessions[key] = c
+		h.openAtStop.order = append(h.openAtStop.order, key)
+	}
+	if c.emitted < maxOpenAtStopMocksPerSession {
+		c.emitted++
+		return true
+	}
+	c.skipped++
+	return false
+}
+
+func (h *HTTP) finishOpenAtStopSession(key any, perConn bool, logger *zap.Logger, localSkipped int) {
+	if key == nil || (localSkipped == 0 && !perConn) {
+		return
+	}
+	var toLog int
+	h.openAtStop.mu.Lock()
+	if c, ok := h.openAtStop.sessions[key]; ok {
+		if localSkipped > 0 && !c.logged {
+			c.logged = true
+			toLog = c.skipped
+		}
+		if perConn {
+			delete(h.openAtStop.sessions, key)
+			for i, k := range h.openAtStop.order {
+				if k == key {
+					h.openAtStop.order = append(h.openAtStop.order[:i], h.openAtStop.order[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	h.openAtStop.mu.Unlock()
+	if toLog > 0 && logger != nil {
+		logger.Warn("V2 HTTP record: per-session open-at-stop mock cap reached; excess open-at-stop exchanges skipped",
+			zap.Int("cap", maxOpenAtStopMocksPerSession),
+			zap.Int("skipped", toLog))
+	}
 }
 
 // openAtStopFault is the fault of a call still waiting for its first answer

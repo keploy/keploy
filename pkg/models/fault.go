@@ -318,9 +318,10 @@ func FaultKindMismatch(docKind Kind, f *Fault) string {
 
 // ValidateFault checks the mock's fault, if it has one: a fault this keploy
 // can enact (Fault.Validate), on a call of a protocol it enacts faults for.
-// HTTP's are enacted, and gRPC's where this build's gRPC mock server enacts
-// them (FaultEnacted); a fault on any other call fails closed, never served
-// as its recorded answer.
+// HTTP's are enacted, gRPC's where this build's gRPC mock server enacts them
+// (FaultEnacted), and HTTP/2's open-at-stop timeout holds where this build's
+// HTTP/2 mock server enacts them; a fault on any other call fails closed,
+// never served as its recorded answer.
 func (m *Mock) ValidateFault() error {
 	if m == nil || m.Spec.Fault == nil {
 		return nil
@@ -336,6 +337,9 @@ func (m *Mock) ValidateFault() error {
 		}
 		if m.Spec.Fault.Messages != 0 {
 			return fmt.Errorf("mock %q: fault messages on an HTTP/2 call: an HTTP/2 answer is counted in bytes; write body_bytes", m.Name)
+		}
+		if m.Spec.Fault.Kind != FaultTimeout || !m.Spec.Fault.OpenAtStop {
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, m.Spec.Fault)
 		}
 	case GRPC_EXPORT:
 		if !FaultEnacted(GRPC_EXPORT) {

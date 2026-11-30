@@ -10,6 +10,16 @@ import (
 // bytes, as recorded"): the application's error handling met that fault, as
 // the upstream gave it at record, not an answer. A fault mock no call
 // consumed is not named: it was not served.
+func logFaultsServed(logger *zap.Logger, testSetID string, consumed map[string]models.MockState, lookup map[string]mockDisplayInfo) {
+	states := make([]models.MockState, 0, len(consumed))
+	for _, st := range consumed {
+		states = append(states, st)
+	}
+	for _, line := range models.FaultsServed(states, func(name string) string { return lookup[name].fault }) {
+		logger.Info("served a mock's fault", zap.String("testSet", testSetID), zap.String("fault", line))
+	}
+}
+
 // mergeFaultConsumed combines boot-time per-test mocks served before the first
 // test (withheld from totalConsumedMocks to keep them re-armed, e.g. a startup
 // watch held open across all tests) with mocks consumed during the test cycles.
@@ -24,14 +34,4 @@ func mergeFaultConsumed(rearmed []models.MockState, acrossCycles map[string]mode
 		out[k] = v
 	}
 	return out
-}
-
-func logFaultsServed(logger *zap.Logger, testSetID string, consumed map[string]models.MockState, lookup map[string]mockDisplayInfo) {
-	states := make([]models.MockState, 0, len(consumed))
-	for _, st := range consumed {
-		states = append(states, st)
-	}
-	for _, line := range models.FaultsServed(states, func(name string) string { return lookup[name].fault }) {
-		logger.Info("served a mock's fault", zap.String("testSet", testSetID), zap.String("fault", line))
-	}
 }

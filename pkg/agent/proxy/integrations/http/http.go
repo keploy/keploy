@@ -87,6 +87,9 @@ type HTTP struct {
 	// replay holds (heldAnswers), so a recording served again ends the hold
 	// past the FIN of the answer before.
 	held heldAnswers
+	// openAtStop caps open-at-stop mocks emitted per recording session across
+	// concurrent V2 HTTP recorder goroutines.
+	openAtStop openAtStopBudget
 }
 
 // verifying is whether h's reads run in the exact view's verify mode: each

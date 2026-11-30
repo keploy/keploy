@@ -191,3 +191,69 @@ func TestOpenAtStopMockDropDoesNotLeaveOutTests(t *testing.T) {
 		t.Fatalf("leaveOutCut(OpenAtStop) = (%+v, %v), want zero leave-out and shared=false", left, shared)
 	}
 }
+
+// TestOpenAtStopBootWatchReachesStreamPastStartupWindow verifies that a
+// boot-time watch (requested before the first test) or a background watch
+// (requested between test windows) emitted at recording stop with zero
+// TestModeInfo.Lifetime (derived inside AddMock) still reaches the mock stream
+// once more than StartupMockTestCaseWindow tests have resolved and EndRecording
+// finishes, in both KEPLOY_PROVEN modes.
+func TestOpenAtStopBootWatchReachesStreamPastStartupWindow(t *testing.T) {
+	for _, where := range []string{"boot", "between-tests"} {
+		for _, proven := range []string{"", "1"} {
+			t.Run(where+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				m := New(nil)
+				out := make(chan *models.Mock, 256)
+				m.SetOutputChannel(out)
+				t.Cleanup(func() { m.CloseOutChan() })
+				m.SetFirstRequestSignaled()
+				base := time.Now().Add(-30 * time.Second)
+				boot := base.Add(-time.Second)
+				n := models.StartupMockTestCaseWindow + 3
+				for i := 0; i < n; i++ {
+					at := base.Add(time.Duration(i) * time.Second)
+					m.AddMock(&models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
+						Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+						HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://dep.example/item?id=%d", i)},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+						ReqTimestampMock: at.Add(10 * time.Millisecond),
+						ResTimestampMock: at.Add(20 * time.Millisecond),
+					}})
+					m.ResolveRange(at, at.Add(100*time.Millisecond), fmt.Sprintf("test-%d", i), true, false)
+				}
+				reqAt := boot
+				if where == "between-tests" {
+					reqAt = base.Add(time.Duration(n-2)*time.Second + 500*time.Millisecond)
+				}
+				stopAt := time.Now()
+				watch := &models.Mock{Kind: models.HTTP, Name: "watch", Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "HTTP_CLIENT"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://cfg.example/v1/buckets/app?watch=true"},
+					ReqTimestampMock: reqAt,
+					ResTimestampMock: reqAt,
+					Fault:            &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"},
+				}}
+				m.NoteStop(stopAt)
+				drop := m.AddMock(watch)
+				m.FlushOwnedWindows()
+				m.EndRecording()
+				got := 0
+				for {
+					select {
+					case mk := <-out:
+						if mk != nil && mk.Spec.Fault != nil && mk.Spec.Fault.OpenAtStop {
+							got++
+						}
+						continue
+					default:
+					}
+					break
+				}
+				if got != 1 {
+					t.Fatalf("the open-at-stop watch (requested %s, AddMock=%q) reached the mock stream %d times, want 1", where, drop, got)
+				}
+			})
+		}
+	}
+}

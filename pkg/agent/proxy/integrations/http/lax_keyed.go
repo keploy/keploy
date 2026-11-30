@@ -129,7 +129,7 @@ var errKeyedRead = errors.New("error while matching the request with the mocks")
 //
 // ok is false, and the call reads the whole pool, under exact serving, which
 // reads by the test's mapping, or when the store reads no key.
-func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
+func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
 	if provenswitch.On() || integrations.ExactServing(mockDb) {
 		return laxRead{}, nil, false
 	}
@@ -144,7 +144,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, urlNoise 
 	if !ok {
 		return laxRead{}, nil, false
 	}
-	read := func(ix *integrations.MockIndex, key string) ([]*models.Mock, []*models.Mock, error) {
+	readRaw := func(ix *integrations.MockIndex, key string) ([]*models.Mock, []*models.Mock, error) {
 		var keyed []*models.Mock
 		add := func(mk *models.Mock) bool {
 			keyed = append(keyed, mk)
@@ -159,17 +159,28 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, urlNoise 
 			utils.LogError(h.Logger, err, "failed to get session mocks")
 			return nil, nil, errKeyedRead
 		}
-		return filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed)), perTest, nil
+		return integrations.WithoutSpent(mockDb, keyed), perTest, nil
+	}
+	read := func(ix *integrations.MockIndex, key string) ([]*models.Mock, []*models.Mock, error) {
+		live, perTest, err := readRaw(ix, key)
+		if err != nil {
+			return nil, nil, err
+		}
+		return filterHTTPPrimary(live), perTest, nil
 	}
 	method, path := input.method, input.url.Path
 	ix, key := pathIndex, pathKey(method, path)
 	if len(urlNoise) > 0 {
 		ix, key = noiseIndexOf(h.Logger, urlNoise), pathKey(method, maskURLNoise(path, compileURLNoise(h.Logger, urlNoise)))
 	}
-	pass1, perTest, err := read(ix, key)
+	livePass1, perTest, err := readRaw(ix, key)
 	if err != nil {
 		return laxRead{}, nil, false
 	}
+	if shouldHoldOpenAtStopRearmFrom(input, livePass1, headerNoise) {
+		return laxRead{holdRearm: true}, nil, true
+	}
+	pass1 := filterHTTPPrimary(livePass1)
 	whole := func() ([]*models.Mock, error) {
 		perTestMocks, err := mockDb.GetPerTestMocksInWindow()
 		if err != nil {

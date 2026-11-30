@@ -649,3 +649,147 @@ func TestDecodeHTTP_AsyncLaneNeverSynthesizes204AndFallsThrough(t *testing.T) {
 		<-done
 	})
 }
+
+// TestHTTP1RearmWithNewVersionIsHeld verifies that a re-armed HTTP/1 watch
+// differing from an answered boot/session/per-test watch only in a version
+// header (or query value) is held by its open-at-stop recording in both
+// KEPLOY_PROVEN modes, while an answered recording of the identical version
+// still wins.
+func TestHTTP1RearmWithNewVersionIsHeld(t *testing.T) {
+	type shape struct {
+		name                 string
+		ansURL, openURL, req string
+		ansHdr, openHdr      map[string]string
+		ansQ, openQ          map[string]string
+	}
+	shapes := []shape{
+		{
+			name:    "header-version",
+			ansURL:  "http://cfg.example/v1/buckets/app?watch=true",
+			openURL: "http://cfg.example/v1/buckets/app?watch=true",
+			ansHdr:  map[string]string{"Host": "cfg.example", "X-Config-Bucket-Version": "1"},
+			openHdr: map[string]string{"Host": "cfg.example", "X-Config-Bucket-Version": "2"},
+			ansQ:    map[string]string{"watch": "true"},
+			openQ:   map[string]string{"watch": "true"},
+			req:     "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\nX-Config-Bucket-Version: 2\r\n\r\n",
+		},
+		{
+			name:    "query-version",
+			ansURL:  "http://cfg.example/v1/buckets/app?version=1&watch=true",
+			openURL: "http://cfg.example/v1/buckets/app?version=2&watch=true",
+			ansHdr:  map[string]string{"Host": "cfg.example"},
+			openHdr: map[string]string{"Host": "cfg.example"},
+			ansQ:    map[string]string{"version": "1", "watch": "true"},
+			openQ:   map[string]string{"version": "2", "watch": "true"},
+			req:     "GET /v1/buckets/app?version=2&watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n",
+		},
+	}
+
+	for _, s := range shapes {
+		for _, lifetime := range []models.Lifetime{models.LifetimeSession, models.LifetimePerTest} {
+			for _, proven := range []string{"", "1"} {
+				t.Run(s.name+"/"+string(lifetime)+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
+					t.Setenv("KEPLOY_PROVEN", proven)
+					ans := &models.Mock{
+						Name:         "mock-watch-answered",
+						Kind:         models.HTTP,
+						TestModeInfo: models.TestModeInfo{Lifetime: lifetime},
+						Spec: models.MockSpec{
+							Metadata: map[string]string{"type": "HTTP_CLIENT"},
+							HTTPReq:  &models.HTTPReq{Method: "GET", URL: s.ansURL, URLParams: s.ansQ, ProtoMajor: 1, ProtoMinor: 1, Header: s.ansHdr},
+							HTTPResp: &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Content-Length": "13"}, Body: `{"version":2}`},
+						},
+					}
+					open := &models.Mock{
+						Name:         "mock-watch-open",
+						Kind:         models.HTTP,
+						TestModeInfo: models.TestModeInfo{Lifetime: lifetime},
+						Spec: models.MockSpec{
+							Metadata: map[string]string{"type": "HTTP_CLIENT"},
+							HTTPReq:  &models.HTTPReq{Method: "GET", URL: s.openURL, URLParams: s.openQ, ProtoMajor: 1, ProtoMinor: 1, Header: s.openHdr},
+							Fault:    &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"},
+						},
+					}
+					db := &mockMemDb{mocks: []*models.Mock{ans, open}, updateUnFilteredReturn: true}
+					app, proxy := tcpPair(t)
+					if _, err := app.Write([]byte(s.req)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := readFullConn(proxy, len(s.req)); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					done := make(chan error, 1)
+					go func() {
+						err := (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, []byte(s.req), proxy, nil, db, models.OutgoingOptions{})
+						_ = proxy.Close()
+						done <- err
+					}()
+					got, err := readsThenNothing(app, "", 800*time.Millisecond)
+					_ = app.Close()
+					cancel()
+					select {
+					case <-done:
+					case <-time.After(2 * time.Second):
+					}
+					if got != "" || !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("re-armed watch got %q (%v); want held (0 bytes) by open-at-stop recording", got, err)
+					}
+				})
+			}
+		}
+	}
+
+	// Control: when the live request matches the answered version (version 1),
+	// the answered mock MUST still win over the version-2 open-at-stop recording.
+	t.Run("answered-version-still-wins", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		const reqV1 = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\nX-Config-Bucket-Version: 1\r\n\r\n"
+		ans := &models.Mock{
+			Name:         "mock-watch-answered",
+			Kind:         models.HTTP,
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HTTP_CLIENT"},
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://cfg.example/v1/buckets/app?watch=true", URLParams: map[string]string{"watch": "true"}, ProtoMajor: 1, ProtoMinor: 1, Header: map[string]string{"Host": "cfg.example", "X-Config-Bucket-Version": "1"}},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Content-Length": "13"}, Body: `{"version":2}`},
+			},
+		}
+		open := &models.Mock{
+			Name:         "mock-watch-open",
+			Kind:         models.HTTP,
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HTTP_CLIENT"},
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://cfg.example/v1/buckets/app?watch=true", URLParams: map[string]string{"watch": "true"}, ProtoMajor: 1, ProtoMinor: 1, Header: map[string]string{"Host": "cfg.example", "X-Config-Bucket-Version": "2"}},
+				Fault:    &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"},
+			},
+		}
+		db := &mockMemDb{mocks: []*models.Mock{ans, open}, updateUnFilteredReturn: true}
+		app, proxy := tcpPair(t)
+		if _, err := app.Write([]byte(reqV1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy, len(reqV1)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			err := (&HTTP{Logger: zap.NewNop()}).decodeHTTP(ctx, []byte(reqV1), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+		_ = app.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := app.Read(buf)
+		_ = app.Close()
+		cancel()
+		<-done
+		if err != nil || !strings.Contains(string(buf[:n]), "200 OK") {
+			t.Fatalf("version-1 watch got (%q, %v), want 200 OK from answered mock", string(buf[:n]), err)
+		}
+	})
+}

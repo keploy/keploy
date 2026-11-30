@@ -57,6 +57,11 @@ type keyedHit struct {
 	// first: the call then reads the store again.
 	found  bool
 	served *models.Mock
+	// holdRearm: an open-at-stop recording of this same method and path
+	// strictly outranks every answered recording on a differing non-noise
+	// header, query parameter, or body, so primary matching must yield a miss
+	// for decodeHTTP's open-at-stop fallback to hold the re-armed watch.
+	holdRearm bool
 }
 
 // keyedExactBody is matchCascade's first answer with the proven switch off,
@@ -108,7 +113,12 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if err := sr.RangeSessionMocksWithKey(requestIndex, key, add); err != nil {
 		return hit, nil
 	}
-	pool := filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed))
+	liveKeyed := integrations.WithoutSpent(mockDb, keyed)
+	if shouldHoldOpenAtStopRearmFrom(input, liveKeyed, headerNoise) {
+		hit.holdRearm = true
+		return hit, nil
+	}
+	pool := filterHTTPPrimary(liveKeyed)
 	if len(pool) == 0 {
 		return hit, nil
 	}

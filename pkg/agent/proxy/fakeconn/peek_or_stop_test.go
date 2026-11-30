@@ -2,7 +2,9 @@ package fakeconn
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"math/rand"
 	"testing"
 	"time"
 )
@@ -95,4 +97,76 @@ func TestPeekOrStop(t *testing.T) {
 			t.Fatalf("dropped callbacks = %d, want 1", dropped)
 		}
 	})
+}
+
+// TestPeekOrStopLosesNothingUnderRace verifies that when a producer delivers
+// chunks with jitter while stop closes at a random instant, reading with
+// PeekOrStop(stop)+ReadChunk until ErrStopped and then PeekOrStop(nil)+ReadChunk
+// delivers every chunk once, in order, with no second ErrStopped and no hang.
+func TestPeekOrStopLosesNothingUnderRace(t *testing.T) {
+	for i := 0; i < 300; i++ {
+		const n = 40
+		ch := make(chan Chunk, rand.Intn(4))
+		fc := New(ch, nil, nil)
+		stop := make(chan struct{})
+		go func() {
+			for k := 1; k <= n; k++ {
+				if rand.Intn(3) == 0 {
+					time.Sleep(time.Duration(rand.Intn(50)) * time.Microsecond)
+				}
+				ch <- Chunk{ConnSeq: uint32(k), Bytes: []byte(fmt.Sprintf("c%03d", k))}
+			}
+			close(ch)
+		}()
+		go func() {
+			time.Sleep(time.Duration(rand.Intn(400)) * time.Microsecond)
+			close(stop)
+		}()
+		done := make(chan error, 1)
+		go func() {
+			stopped := false
+			want := 1
+			for {
+				var s <-chan struct{}
+				if !stopped {
+					s = stop
+				}
+				_, err := fc.PeekOrStop(s)
+				if errors.Is(err, ErrStopped) {
+					if stopped {
+						done <- fmt.Errorf("ErrStopped twice")
+						return
+					}
+					stopped = true
+					continue
+				}
+				if err != nil {
+					if want != n+1 {
+						done <- fmt.Errorf("stream ended (%v) after %d of %d chunks", err, want-1, n)
+						return
+					}
+					done <- nil
+					return
+				}
+				c, err := fc.ReadChunk()
+				if err != nil {
+					done <- fmt.Errorf("ReadChunk after Peek: %v", err)
+					return
+				}
+				if got := string(c.Bytes); got != fmt.Sprintf("c%03d", want) {
+					done <- fmt.Errorf("chunk %q, want c%03d", got, want)
+					return
+				}
+				want++
+			}
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("iteration %d: %v", i, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: reader hung", i)
+		}
+	}
 }
