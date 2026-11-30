@@ -276,8 +276,11 @@ func (m *Mock) DiskKind() Kind {
 // (Http, gRPC: an older keploy would serve its answer whole), or a fault
 // kind's document (HttpFault, GrpcFault) with no fault.
 func FaultKindMismatch(docKind Kind, f *Fault) string {
-	if disk, ok := faultDiskKinds[docKind]; ok && f != nil {
-		return "a " + string(docKind) + " mock with a fault is written as kind " + string(disk) + ", not " + string(docKind) + ", so that a keploy that knows no such faults skips it instead of serving its answer whole; change its kind, or re-record it"
+	switch {
+	case docKind == HTTP && f != nil:
+		return "an HTTP mock with a fault is written as kind " + string(HTTPFault) + ", not " + string(HTTP) + ", so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"
+	case docKind == GRPC_EXPORT && f != nil:
+		return "a gRPC mock with a fault is written as kind " + string(GRPCFault) + ", not " + string(GRPC_EXPORT) + ", so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"
 	}
 	if base, ok := FaultBaseKind(docKind); ok && f == nil {
 		return "a mock of kind " + string(docKind) + " has no fault: give it its fault, or make it kind " + string(base) + " if its answer was whole"
@@ -287,8 +290,9 @@ func FaultKindMismatch(docKind Kind, f *Fault) string {
 
 // ValidateFault checks the mock's fault, if it has one: a fault this keploy
 // can enact (Fault.Validate), on a call of a protocol it enacts faults for.
-// Only HTTP's are enacted; a fault on any other call fails closed, never
-// served as its recorded answer.
+// HTTP's are enacted, and gRPC's where this build's gRPC mock server enacts
+// them (FaultEnacted); a fault on any other call fails closed, never served
+// as its recorded answer.
 func (m *Mock) ValidateFault() error {
 	if m == nil || m.Spec.Fault == nil {
 		return nil

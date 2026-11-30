@@ -339,3 +339,15 @@ func TestFaultServedSaysAGRPCFaultInMessages(t *testing.T) {
 		t.Errorf("HTTP: FaultServed() = %q, want %q", got, want)
 	}
 }
+
+// An HTTP mock's kind mismatch is said as it always was (enterprise's mock
+// check quotes it); a gRPC one's names its own kinds.
+func TestFaultKindMismatchWording(t *testing.T) {
+	f := &Fault{Kind: FaultReset}
+	if got, want := FaultKindMismatch(HTTP, f), "an HTTP mock with a fault is written as kind HttpFault, not Http, so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("HTTP: %q\nwant %q", got, want)
+	}
+	if got, want := FaultKindMismatch(GRPC_EXPORT, f), "a gRPC mock with a fault is written as kind GrpcFault, not gRPC, so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("gRPC: %q\nwant %q", got, want)
+	}
+}
