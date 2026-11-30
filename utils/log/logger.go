@@ -42,8 +42,10 @@ var Emoji = "\U0001F430" + " Keploy:"
 // binary and a package-level var written here and read from a logger rebuild
 // elsewhere is exactly the kind of thing that goes unnoticed until it does not.
 var (
-	primarySinkMu sync.Mutex
-	primarySink   *os.File
+	primarySinkMu      sync.Mutex
+	primarySink        *os.File
+	primaryPrefix      string
+	consoleCoreWrapper func(zapcore.Core) zapcore.Core
 )
 
 // setPrimarySink records the console destination for subsequent logger
@@ -53,6 +55,50 @@ func setPrimarySink(f *os.File) {
 	primarySinkMu.Lock()
 	defer primarySinkMu.Unlock()
 	primarySink = f
+}
+
+func activePrefix() string {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	if primaryPrefix == "" {
+		return Emoji + " "
+	}
+	return primaryPrefix
+}
+
+func setPrimaryPrefix(prefix string) {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	primaryPrefix = prefix
+}
+
+func wrapPrimaryCore(core zapcore.Core) zapcore.Core {
+	rc := newRedactingCore(core)
+	primarySinkMu.Lock()
+	fn := consoleCoreWrapper
+	primarySinkMu.Unlock()
+	if fn == nil {
+		return rc
+	}
+	if wrapped := fn(rc); wrapped != nil {
+		return wrapped
+	}
+	return rc
+}
+
+// SetConsoleCoreWrapper registers fn to wrap the primary console core
+// (including primarySyncer's logFileWriter) on this rebuild and every subsequent
+// rebuild (New, ChangeLogLevel, RedirectToStderr, AddMode, ChangeColorEncoding),
+// while leaving separate AddDebugFileSink tees unwrapped. Pass nil to clear the
+// wrapper. Rebuilds and returns the updated logger with the active mode prefix
+// and debug file sink preserved.
+func SetConsoleCoreWrapper(fn func(zapcore.Core) zapcore.Core) (*zap.Logger, error) {
+	ensureLogCfg()
+	primarySinkMu.Lock()
+	consoleCoreWrapper = fn
+	primarySinkMu.Unlock()
+	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
+	return reattachDebugFileSink(zap.New(wrapPrimaryCore(core))), nil
 }
 
 // PrimarySink reports the console destination the logger currently writes to.
@@ -99,6 +145,8 @@ func TestOnlyResetSink() {
 	primarySinkMu.Lock()
 	defer primarySinkMu.Unlock()
 	primarySink = nil
+	primaryPrefix = ""
+	consoleCoreWrapper = nil
 	LogCfg = defaultLogCfg()
 }
 
@@ -460,7 +508,7 @@ func defaultLogCfg() zap.Config {
 // (ChangeLogLevel, AddMode, RedirectToStderr, a debug file sink) keeps ESC off
 // the terminal, as it keeps the sink RedirectToStderr chose.
 func consoleCore(cfg zap.Config, ws zapcore.WriteSyncer, level zapcore.LevelEnabler) zapcore.Core {
-	return consoleCoreWithPrefix(cfg, ws, level, Emoji+" ")
+	return consoleCoreWithPrefix(cfg, ws, level, activePrefix())
 }
 
 func consoleCoreWithPrefix(cfg zap.Config, ws zapcore.WriteSyncer, level zapcore.LevelEnabler, prefix string) zapcore.Core {
@@ -533,11 +581,12 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 	logFileSink.Store(logFile)
 
 	LogCfg = defaultLogCfg()
+	setPrimaryPrefix("")
 
 	// Build the core with our custom encoder
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	if refused != nil && logFile != nil {
 		logger.Info("this agent keeps a log of its own", zap.String("logs", logFile.Name()))
 	}
@@ -552,16 +601,18 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 // --disable-ansi as the console does.
 //
 // Called by every helper that REBUILDS the core from scratch
-// (AddMode, ChangeLogLevel, RedirectToStderr, ChangeColorEncoding) —
-// without it, those helpers silently discard the file-sink tee that
-// AddDebugFileSink installed at boot, and subsequent debug records
-// only land on stdout/stderr. That is the bug that caused the
-// keploy-agent's per-test-set agent-debug.log files to come out
-// empty even though the rotation primitive was firing correctly:
-// the tee was already gone by the time the first BeforeSimulate
-// rotation ran.
+// (AddMode, ChangeLogLevel, RedirectToStderr, ChangeColorEncoding,
+// SetConsoleCoreWrapper) — without it, those helpers silently discard the
+// file-sink tee that AddDebugFileSink installed at boot, and subsequent debug
+// records only land on stdout/stderr. That is the bug that caused the
+// keploy-agent's per-test-set agent-debug.log files to come out empty even
+// though the rotation primitive was firing correctly: the tee was already gone
+// by the time the first BeforeSimulate rotation ran. Note that AddDebugFileSink
+// attaches a separate tee branch that is NOT passed through
+// SetConsoleCoreWrapper, whereas the run's own logFileWriter inside
+// primarySyncer shares the primary console core.
 func reattachDebugFileSink(logger *zap.Logger) *zap.Logger {
-	return reattachDebugFileSinkWithPrefix(logger, Emoji+" ")
+	return reattachDebugFileSinkWithPrefix(logger, activePrefix())
 }
 
 func reattachDebugFileSinkWithPrefix(logger *zap.Logger, prefix string) *zap.Logger {
@@ -586,7 +637,7 @@ func ChangeLogLevel(level zapcore.Level) (*zap.Logger, error) {
 	// Use our custom encoder when building
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := reattachDebugFileSink(zap.New(newRedactingCore(core)))
+	logger := reattachDebugFileSink(zap.New(wrapPrimaryCore(core)))
 	if level == zap.DebugLevel {
 		for _, n := range takeLogFileNotes() {
 			logger.Debug(n.msg, zap.String("reason", n.reason))
@@ -636,7 +687,7 @@ func RedirectToStderr() (*zap.Logger, error) {
 	setPrimarySink(os.Stderr)
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	return reattachDebugFileSink(logger), nil
 }
 
@@ -644,10 +695,11 @@ func AddMode(mode string) (*zap.Logger, error) {
 	ensureLogCfg()
 	cfg := LogCfg
 	prefix := fmt.Sprintf("\U0001F430 Keploy(%s): ", mode)
+	setPrimaryPrefix(prefix)
 
 	core := consoleCoreWithPrefix(cfg, primarySyncer(), cfg.Level, prefix)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	return reattachDebugFileSinkWithPrefix(logger, prefix), nil
 }
 
@@ -666,7 +718,7 @@ func ChangeColorEncoding() (*zap.Logger, error) {
 	// --disable-ansi mode and non-string zap fields (Any/Binary/Reflect)
 	// would leak from that path.
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
-	return reattachDebugFileSink(zap.New(newRedactingCore(core))), nil
+	return reattachDebugFileSink(zap.New(wrapPrimaryCore(core))), nil
 }
 
 // cappedWriteSyncer wraps a WriteSyncer and stops accepting bytes once
