@@ -125,6 +125,8 @@ type DiskMocks struct {
 	startupCacheBudget int64
 	beforeCache        beforeBandCache
 	beforeDecodes      atomic.Int64
+	loadBeforeCalls    atomic.Int64
+	loadAllCalls       atomic.Int64
 }
 
 // defaultStartupBandCacheBytes caps the decoded startup-band cache kept by
@@ -775,6 +777,7 @@ func (d *DiskMocks) LoadAnswerPlaced(from, to time.Time) ([]*models.Mock, error)
 // demand. A consumer's poll sent as the app boots and answered in a test is
 // placed at its answer, and is that test's, not start-up traffic.
 func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
+	d.loadBeforeCalls.Add(1)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -889,6 +892,17 @@ func (d *DiskMocks) SetStartupCacheBudget(budget int64) {
 // BeforeDecodes returns how many records LoadBefore has decoded from storage
 // (diagnostics/tests).
 func (d *DiskMocks) BeforeDecodes() int64 { return d.beforeDecodes.Load() }
+
+// LoadBeforeCalls returns how many times LoadBefore has been invoked
+// (diagnostics/tests).
+func (d *DiskMocks) LoadBeforeCalls() int64 { return d.loadBeforeCalls.Load() }
+
+// LoadAllCalls returns how many times LoadAll has been invoked
+// (diagnostics/tests).
+func (d *DiskMocks) LoadAllCalls() int64 { return d.loadAllCalls.Load() }
+
+// LoadGen returns the current SetOnLoad generation counter.
+func (d *DiskMocks) LoadGen() uint64 { return d.loadGen.Load() }
 
 // RangeRecordedBefore visits the mocks recorded before t, or at t's own
 // instant (integrations.RecordedBeforeReader), by request time (wherever they are placed: one placed at its answer may sit
@@ -1235,6 +1249,7 @@ func diskKey(kind models.Kind, key string) string { return string(kind) + "\x00"
 
 // LoadAll returns every on-disk mock (lax mode needs the full per-test set).
 func (d *DiskMocks) LoadAll() ([]*models.Mock, error) {
+	d.loadAllCalls.Add(1)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
