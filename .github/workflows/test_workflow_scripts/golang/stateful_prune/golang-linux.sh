@@ -192,9 +192,13 @@ done
 #    in the set (Decision 27): a recording that states no lifetimes keeps the
 #    whole reusable sequence (keptAsDependency=1); one that states per-test
 #    lifetimes prunes test 8's mock (7 of 8 kept).
+#    Drop the mappings.yaml that step 1's test run generated: otherwise its
+#    stale entry for test 8 would trigger replay's unexecuted-test mapping
+#    preservation and keep mock-7 before UpdateMocks ever evaluates it.
 T8="${TICKS[7]}"
 t8=$(basename "$T8" .yaml)
 mv "$T8" t8.orig
+rm -f keploy/test-set-0/mappings.yaml
 run_test prune.log --remove-unused-mocks --debug
 echo "the pruning run with test 8 removed:"; results | sed 's/^/  /'
 for i in 1 2 3 4 5 6 7; do
