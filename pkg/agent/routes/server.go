@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -37,6 +38,104 @@ var bindRetryBudget = 90 * time.Second
 // busy-spinning. A variable for tests.
 var bindRetryInterval = 500 * time.Millisecond
 
+// shutdownTimeout bounds how long srv.Shutdown waits for active handlers to
+// return on agent shutdown.
+// A variable for tests.
+var shutdownTimeout = 10 * time.Second
+
+// frameStreamDrainMargin reserves time at the end of shutdownTimeout for open,
+// unheld recording frame streams (HandleIncoming, HandleOutgoing,
+// HandleMappings) whose producer has not closed its channel to drain buffered
+// frames, write their end markers, flush, and return before reqCtx is
+// cancelled and Shutdown times out. Clamped to at most shutdownTimeout/2.
+// Kept at 1s by default so it comfortably exceeds net/http.Server.Shutdown's
+// poll backoff (up to 500ms + jitter) after handlers exit.
+// A variable for tests.
+var frameStreamDrainMargin = 1 * time.Second
+
+type serverLifecycleKey struct{}
+
+// serverLifecycle links StartAgentServer's shutdown phases to active handlers
+// via srv.BaseContext without global state shared across servers:
+//   - stopping closes immediately when shutdown begins so long-lived control
+//     and telemetry streams carrying no captured recording data (names/ask,
+//     containers/settle, record/stopping, pcap/*) exit right away;
+//   - frameStreams tracks open recording frame streams (HandleIncoming,
+//     HandleOutgoing, HandleMappings);
+//   - frameEnding closes unconditionally before reqCtx is cancelled: once open
+//     unheld frame streams have finished on their producer's end or reached
+//     shutdownTimeout - frameStreamDrainMargin, instructing any remaining or
+//     late-attaching frame stream to drain buffered frames, emit its end
+//     marker, flush, and return.
+type serverLifecycle struct {
+	stopping     chan struct{}
+	frameEnding  chan struct{}
+	frameStreams *streamClients
+}
+
+func lifecycleFromContext(ctx context.Context) *serverLifecycle {
+	lc, _ := ctx.Value(serverLifecycleKey{}).(*serverLifecycle)
+	return lc
+}
+
+// nonCaptureContext derives a context cancelled when either ctx ends (client
+// disconnect) or StartAgentServer begins shutting down. Use only on long-lived
+// handlers that carry no captured recording data (names/ask, containers/settle,
+// record/stopping, pcap/traffic, pcap/keylog); frame streams must keep
+// streaming during teardown and end via serverFrameEnding instead.
+func nonCaptureContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	lc := lifecycleFromContext(ctx)
+	if lc == nil {
+		return ctx, func() {}
+	}
+	select {
+	case <-lc.stopping:
+		derived, cancel := context.WithCancel(ctx)
+		cancel()
+		return derived, func() {}
+	default:
+	}
+	derived, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-lc.stopping:
+			cancel()
+		case <-derived.Done():
+		}
+	}()
+	return derived, func() {
+		cancel()
+		<-done
+	}
+}
+
+// attachFrameStream registers an open recording frame stream (HandleIncoming,
+// HandleOutgoing, HandleMappings) with its StartAgentServer so shutdown lets it
+// stay open until its producer closes its channel (bounded by
+// shutdownTimeout - frameStreamDrainMargin) and otherwise finishes it through
+// its drain+end-marker path instead of cutting r.Context() immediately.
+func attachFrameStream(ctx context.Context) func() {
+	lc := lifecycleFromContext(ctx)
+	if lc == nil {
+		return func() {}
+	}
+	return lc.frameStreams.attach()
+}
+
+// serverFrameEnding returns the channel that closes before reqCtx is cancelled
+// (at shutdownTimeout - frameStreamDrainMargin if an open frame stream's
+// producer has not ended it) so open frame streams drain their channels, write
+// their end markers, and return. Nil outside StartAgentServer.
+func serverFrameEnding(ctx context.Context) <-chan struct{} {
+	lc := lifecycleFromContext(ctx)
+	if lc == nil {
+		return nil
+	}
+	return lc.frameEnding
+}
+
 // StartAgentServer binds the agent's control-plane HTTP server. Its routes are
 // guarded by a bearer token (see Authenticate); what it serves —
 // /agent/pcap/keylog streams live TLS session keys, /agent/stop and
@@ -55,15 +154,71 @@ var bindRetryInterval = 500 * time.Millisecond
 func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocker bool, router http.Handler) {
 	addr := agentBindAddr(port, isDocker)
 	logger.Info("Starting Agent's HTTP server", serverStartFields(addr)...)
+
+	// Snapshot package-level shutdown knobs synchronously before spawning the
+	// shutdown goroutine so tests overriding them cannot race with a
+	// shutting-down server from an earlier test.
+	timeout := shutdownTimeout
+	margin := frameStreamDrainMargin
+	if margin > timeout/2 {
+		margin = timeout / 2
+	}
+	if margin < 0 {
+		margin = 0
+	}
+	frameWait := timeout - margin
+
+	// reqCtx is the BaseContext for every request served by this HTTP server.
+	// Go's (*http.Server).Shutdown stops accepting new connections and waits for
+	// active handlers to return, but does NOT cancel active request contexts on
+	// its own.
+	//
+	// Shutdown runs in three phases so long-lived control/telemetry streams
+	// cannot pin Shutdown for its full 10s deadline while open unheld recording
+	// frame streams end on their producer's end or at the deadline:
+	//   1. Close lc.stopping immediately: non-capture long-polls (names/ask,
+	//      containers/settle, record/stopping, pcap/*) exit at once.
+	//   2. Once srv.Shutdown has closed the listener, open unheld recording
+	//      frame streams (HandleIncoming, HandleOutgoing, HandleMappings) stay
+	//      alive until their producer ends them, bounded by
+	//      shutdownTimeout - frameStreamDrainMargin. At that bound (or once
+	//      active streams have finished), close lc.frameEnding unconditionally
+	//      and wait for any still-open or late-attaching frame stream to drain
+	//      its channel, write its end marker, flush, and exit before reqCtx is
+	//      cancelled.
+	//   3. Cancel reqCtx so any remaining non-frame long-poll handlers exit
+	//      cleanly, wait for srv.Shutdown(timeout), and force-close via
+	//      srv.Close if a handler still exceeds timeout.
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
+	lc := &serverLifecycle{
+		stopping:     make(chan struct{}),
+		frameEnding:  make(chan struct{}),
+		frameStreams: newStreamClients(),
+	}
+	baseCtx := context.WithValue(reqCtx, serverLifecycleKey{}, lc)
+
 	srv := newAgentHTTPServer(router)
+	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	listenersClosed := make(chan struct{})
+	var closeListenersOnce sync.Once
+	srv.RegisterOnShutdown(func() {
+		closeListenersOnce.Do(func() { close(listenersClosed) })
+	})
 
 	// Derive a context tied to both the parent context and the lifetime of this function,
 	// so the shutdown goroutine will always terminate when the server stops or fails to start.
 	srvCtx, srvCancel := context.WithCancel(ctx)
-	defer srvCancel()
+	shutdownDone := make(chan struct{})
+	defer func() {
+		srvCancel()
+		<-shutdownDone
+	}()
 
 	// Shut down the HTTP server when context is cancelled.
 	go func() {
+		defer close(shutdownDone)
 		<-srvCtx.Done()
 		logger.Info("Shutting down agent HTTP server")
 		// The agent is stopping: what it left uncaptured since its last
@@ -72,11 +227,56 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		// proxy's teardown, which says it too.
 		syncmgr.Get().SayNotCaptured()
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Phase 1: exit non-capture control/telemetry long-polls immediately.
+		close(lc.stopping)
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
-		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		shutdownErrCh := make(chan error, 1)
+		go func() {
+			shutdownErrCh <- srv.Shutdown(shutdownCtx)
+		}()
+
+		// Wait until srv.Shutdown has closed the listener so no new stream can
+		// be accepted after we inspect active frame streams.
+		select {
+		case <-listenersClosed:
+		case <-shutdownCtx.Done():
+		}
+
+		// Phase 2: let open, unheld recording frame streams run until their
+		// producer closes their channel, bounded by
+		// shutdownTimeout - frameStreamDrainMargin, then unconditionally close
+		// lc.frameEnding so any still-open or late-attaching frame stream
+		// drains its channel, writes its end marker, flushes, and exits before
+		// reqCtx is cancelled.
+		if gone, active := lc.frameStreams.activeDone(); active {
+			waitTimer := time.NewTimer(frameWait)
+			select {
+			case <-gone:
+				waitTimer.Stop()
+			case <-waitTimer.C:
+			case <-shutdownCtx.Done():
+				waitTimer.Stop()
+			}
+		}
+		close(lc.frameEnding)
+		if gone, active := lc.frameStreams.activeDone(); active {
+			select {
+			case <-gone:
+			case <-shutdownCtx.Done():
+			}
+		}
+
+		// Phase 3: cancel remaining request contexts (e.g. non-frame streams
+		// not using nonCaptureContext) while srv.Shutdown still lets handlers
+		// like POST /agent/stop finish flushing their replies.
+		cancelReqs()
+
+		if err := <-shutdownErrCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout", zap.Error(err))
+			_ = srv.Close()
 		}
 	}()
 
