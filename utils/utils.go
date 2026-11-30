@@ -2622,6 +2622,7 @@ func ensureFree(free func(port uint32) bool, draw func(exclude ...uint32) (uint3
 
 type shellWord struct {
 	start int
+	end   int
 	value string
 }
 
@@ -2714,7 +2715,7 @@ func scanShellWords(cmd string) ([]shellWord, bool) {
 			}
 		}
 
-		words = append(words, shellWord{start: start, value: b.String()})
+		words = append(words, shellWord{start: start, end: i, value: b.String()})
 	}
 	return words, true
 }
@@ -2872,6 +2873,158 @@ func DockerRunOptionsEnd(cmd string) int {
 		}
 	}
 	return len(cmd)
+}
+
+type cmdSpanEdit struct {
+	start int
+	end   int
+	repl  string
+}
+
+// ExtractDockerRunOptions walks the option words of a `docker run` (or
+// `docker container run` / `podman run`) command up to the image name (or
+// `--`), invoking match(flag, val) for each value-taking option. When match
+// returns true, that option and its value are removed from cmd (preserving any
+// preceding boolean flags in a combined short-flag word such as `-itp 8080:80`
+// -> `-it`). For commands that are not a `docker run` command, it walks all
+// shell words with the same POSIX-like parser. If cmd has an unterminated
+// quote or trailing backslash, cmd is returned unchanged.
+func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) string {
+	words, ok := scanShellWords(cmd)
+	if !ok {
+		return cmd
+	}
+	optStart := dockerRunOptionsStart(words)
+	stopAtPositional := optStart >= 0
+	if optStart < 0 {
+		optStart = 0
+	}
+
+	var edits []cmdSpanEdit
+	deleteSpan := func(firstWordIdx, lastWordIdx int) {
+		start := words[firstWordIdx].start
+		end := words[lastWordIdx].end
+		minStart := 0
+		if len(edits) > 0 {
+			minStart = edits[len(edits)-1].end
+		}
+		s := start
+		for s > minStart {
+			if s >= minStart+2 && cmd[s-1] == '\n' && cmd[s-2] == '\\' {
+				s -= 2
+				continue
+			}
+			if isShellSpace(cmd[s-1]) {
+				s--
+				continue
+			}
+			break
+		}
+		if s < start {
+			start = s
+		} else if start == 0 {
+			for end < len(cmd) {
+				if end+1 < len(cmd) && cmd[end] == '\\' && cmd[end+1] == '\n' {
+					end += 2
+					continue
+				}
+				if isShellSpace(cmd[end]) {
+					end++
+					continue
+				}
+				break
+			}
+		}
+		edits = append(edits, cmdSpanEdit{start: start, end: end})
+	}
+
+	for i := optStart; i < len(words); i++ {
+		w := words[i].value
+		if w == "--" {
+			if stopAtPositional {
+				break
+			}
+			continue
+		}
+		if w == "-" || !strings.HasPrefix(w, "-") {
+			if stopAtPositional {
+				break
+			}
+			continue
+		}
+
+		if strings.HasPrefix(w, "--") {
+			if flag, val, hasEq := strings.Cut(w, "="); hasEq {
+				if match(flag, val) {
+					deleteSpan(i, i)
+				}
+				continue
+			}
+			if dockerRunBoolFlags[w] {
+				continue
+			}
+			if i+1 >= len(words) {
+				continue
+			}
+			if match(w, words[i+1].value) {
+				deleteSpan(i, i+1)
+			}
+			i++
+			continue
+		}
+
+		letters := w[1:]
+		for k, ch := range letters {
+			if !strings.ContainsRune(dockerRunValueShortFlags, ch) {
+				continue
+			}
+			flag := "-" + string(ch)
+			prefix := letters[:k]
+			rest := letters[k+1:]
+			if rest != "" {
+				val := strings.TrimPrefix(rest, "=")
+				if match(flag, val) {
+					if prefix == "" {
+						deleteSpan(i, i)
+					} else {
+						edits = append(edits, cmdSpanEdit{
+							start: words[i].start,
+							end:   words[i].end,
+							repl:  "-" + prefix,
+						})
+					}
+				}
+			} else if i+1 < len(words) {
+				if match(flag, words[i+1].value) {
+					if prefix == "" {
+						deleteSpan(i, i+1)
+					} else {
+						edits = append(edits, cmdSpanEdit{
+							start: words[i].start,
+							end:   words[i+1].end,
+							repl:  "-" + prefix,
+						})
+					}
+				}
+				i++
+			}
+			break
+		}
+	}
+
+	if len(edits) == 0 {
+		return cmd
+	}
+	var out strings.Builder
+	out.Grow(len(cmd))
+	pos := 0
+	for _, e := range edits {
+		out.WriteString(cmd[pos:e.start])
+		out.WriteString(e.repl)
+		pos = e.end
+	}
+	out.WriteString(cmd[pos:])
+	return out.String()
 }
 
 func EnsureRmBeforeName(cmd string) string {
