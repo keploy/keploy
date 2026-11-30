@@ -501,3 +501,25 @@ func TestFromEnv_TakesTheTokenWithoutSurroundingWhitespace(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "inherited", got)
 }
+
+// A process opts its agent out only with no token of its own and the opt-out
+// exactly "true"; a token wins, and another value is no opt-out.
+func TestOptedOut(t *testing.T) {
+	restoreSession(t)
+	resetSession(t)
+	t.Setenv(Env, "")
+	t.Setenv(InsecureNoAuthEnv, "true")
+	Adopt("")
+	require.True(t, OptedOut(), "no token and the opt-out")
+	t.Setenv(InsecureNoAuthEnv, "yes")
+	require.False(t, OptedOut(), "a misspelt opt-out")
+	resetSession(t)
+	t.Setenv(InsecureNoAuthEnv, "true")
+	Adopt("the-token")
+	require.False(t, OptedOut(), "a process with a token")
+	resetSession(t)
+	sessionMu.Lock()
+	resolved, sessionErr = true, errors.New("entropy source unavailable")
+	sessionMu.Unlock()
+	require.False(t, OptedOut(), "a token that could not be minted is no opt-out")
+}

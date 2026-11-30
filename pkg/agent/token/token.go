@@ -66,12 +66,30 @@ const MockAgentTokenEnv = "KEPLOY_MOCK_AGENT_TOKEN"
 // control-plane token at all: set to exactly "true", that agent serves its API
 // to any caller instead of refusing to start, and says so at WARN.
 //
-// No keploy launcher sets it. The CLI hands every agent it starts a token, and
-// k8s-proxy gives every agent it starts its own; this is for an agent started
-// by hand, or by something older that hands it none, whose operator has
-// decided that whatever can reach its port may use it. A token, when there is
-// one, is enforced whatever this says.
+// No keploy launcher sets it on its own. The CLI hands every agent it starts a
+// token, and k8s-proxy gives every agent it starts its own; this is for an
+// agent started by hand, or by something older that hands it none, whose
+// operator has decided that whatever can reach its port may use it. A process
+// with no token of its own that runs keploy's compose agent service passes it
+// on to that agent when it is set in its own environment (a control plane
+// that switched agent authentication off). A token, when there is one, is
+// enforced whatever this says.
 const InsecureNoAuthEnv = "KEPLOY_AGENT_INSECURE_NO_AUTH"
+
+// OptedOut reports whether this process starts its agent under the explicit
+// opt-out: it has no session token, and InsecureNoAuthEnv is exactly "true"
+// in its environment. Its agent then serves without a token on purpose.
+//
+// A token that could not be minted is no opt-out: the operator's opt-out is
+// for an agent meant to run without one, not cover for a failed mint.
+func OptedOut() bool {
+	if Session() != "" || os.Getenv(InsecureNoAuthEnv) != "true" {
+		return false
+	}
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	return sessionErr == nil
+}
 
 // randRead fills a new token's bytes: crypto/rand.Read, a variable so that a
 // test can make it fail.

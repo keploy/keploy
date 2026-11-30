@@ -386,3 +386,24 @@ func TestSetupComposeWrapperDoesNotLeakComposeFileEnvAcrossTestSets(t *testing.T
 		}
 	})
 }
+
+// TestWithAgentTokenKeepsTheOptOutThroughSudoWithoutAToken: with no token to
+// hand over, the compose agent starts only under the operator's explicit
+// opt-out, which a sudo in front of compose must keep; with a token it is not
+// kept (the token is what the agent enforces).
+func TestWithAgentTokenKeepsTheOptOutThroughSudoWithoutAToken(t *testing.T) {
+	setEffectiveUID(t, 1000)
+	prev := agentSessionToken
+	t.Cleanup(func() { agentSessionToken = prev })
+
+	agentSessionToken = func() string { return "" }
+	gotCmd, _ := (&App{kind: utils.DockerCompose}).withAgentToken("sudo docker compose up")
+	if want := "sudo --preserve-env=" + token.Env + "," + token.InsecureNoAuthEnv + " docker compose up"; gotCmd != want {
+		t.Errorf("no token: compose command = %q, want %q", gotCmd, want)
+	}
+	agentSessionToken = func() string { return "the-token" }
+	gotCmd, _ = (&App{kind: utils.DockerCompose}).withAgentToken("sudo docker compose up")
+	if strings.Contains(gotCmd, token.InsecureNoAuthEnv) {
+		t.Errorf("with a token the opt-out was kept: %q", gotCmd)
+	}
+}

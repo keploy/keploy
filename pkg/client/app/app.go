@@ -2498,6 +2498,11 @@ func extractProjectFlags(cmd string) []string {
 // (token.RecordLaunch), once for every run: a docker compose `keploy test`
 // runs the app again for each test-set, and with it a new agent at the same
 // address, which the client's check that its agent enforces the token has to
+
+// agentSessionToken is token.Session: a variable for the tests, which cannot
+// reset the process's session.
+var agentSessionToken = token.Session
+
 // see as the new agent it is.
 func (a *App) withAgentToken(cmd string) (string, []string) {
 	var mock []string
@@ -2514,6 +2519,12 @@ func (a *App) withAgentToken(cmd string) (string, []string) {
 	uri := a.agentAddress()
 	a.lastLaunchURI, a.lastLaunchSeq = uri, token.RecordLaunch(uri)
 	keep := append([]string{token.Env}, mock...)
+	if agentSessionToken() == "" {
+		// No token to hand over: the agent can start only under the
+		// operator's explicit opt-out, which a sudo in front of compose
+		// must keep as it keeps a token.
+		keep = append(keep, token.InsecureNoAuthEnv)
+	}
 	env := docker.AgentTokenEnv()
 	if a.composeFileEnv != "" {
 		keep = append(keep, "COMPOSE_FILE")
