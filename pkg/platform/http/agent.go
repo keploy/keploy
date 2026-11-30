@@ -160,7 +160,16 @@ type AgentClient struct {
 	// run is the agent's current start (startAgent); guarded by mu. A stop
 	// reads how to end the agent from the run it stops, never from a later one.
 	run *agentRun
+
+	// storeMocksPrelude is an optional callback run inside StoreMocks right
+	// after AgentBound filtering and before uploading mocks to the agent.
+	storeMocksPrelude atomic.Pointer[models.StoreMocksPrelude]
 }
+
+var (
+	_ models.AgentCaller             = (*AgentClient)(nil)
+	_ models.StoreMocksPreludeSetter = (*AgentClient)(nil)
+)
 
 // agentRun is one start of the agent.
 //
@@ -457,6 +466,74 @@ func New(logger *zap.Logger, client kdocker.Client, c *config.Config) *AgentClie
 // written from. nil says nothing.
 func (a *AgentClient) SetConsole(w io.Writer) {
 	a.console = w
+}
+
+// maxAgentCallRespBody bounds the response body read by AgentClient.Call.
+const maxAgentCallRespBody = 1 << 20
+
+// SetStoreMocksPrelude registers p to run inside StoreMocks right after
+// filtering mocks to AgentBound and before uploading them to the agent.
+// Passing nil clears any previously registered prelude.
+func (a *AgentClient) SetStoreMocksPrelude(p models.StoreMocksPrelude) {
+	if p == nil {
+		a.storeMocksPrelude.Store(nil)
+		return
+	}
+	a.storeMocksPrelude.Store(&p)
+}
+
+func (a *AgentClient) runStoreMocksPrelude(ctx context.Context, filtered, unFiltered []*models.Mock) error {
+	p := a.storeMocksPrelude.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	return (*p)(ctx, a, filtered, unFiltered)
+}
+
+// Call implements models.AgentCaller: it sends an HTTP request to path under
+// this client's configured agent base URI using the same request builder,
+// transport, and bearer token as StoreMocks.
+func (a *AgentClient) Call(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	if a.conf == nil || a.conf.AgentURI() == "" {
+		return 0, nil, errors.New("agent URI is not configured")
+	}
+	base := strings.TrimRight(a.conf.AgentURI(), "/")
+	if path != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	endpoint := base + path
+
+	hctx, stop := a.whileAgentRuns(ctx)
+	defer stop()
+
+	var reqBody io.Reader
+	if len(body) > 0 {
+		reqBody = bytes.NewReader(body)
+	}
+	req, err := newAgentRequest(hctx, method, endpoint, reqBody)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+		_ = res.Body.Close()
+	}()
+	respBody, err := io.ReadAll(io.LimitReader(res.Body, maxAgentCallRespBody+1))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	if len(respBody) > maxAgentCallRespBody {
+		return res.StatusCode, nil, fmt.Errorf("agent call %s %s: response body exceeds %d bytes", method, path, maxAgentCallRespBody)
+	}
+	return res.StatusCode, respBody, nil
 }
 
 // markDrainsAfterStop says, on a frame stream's request, that its client
@@ -1751,6 +1828,9 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 			a.session().record(stepStoreMocks, func(c context.Context) error { return a.StoreMocks(c, filtered, unFiltered) })
 		}
 	}()
+	if err := a.runStoreMocksPrelude(ctx, filtered, unFiltered); err != nil {
+		return err
+	}
 	a.consumedPerTest.Store(false)
 	a.concurrentServing.Store(false)
 	a.mockWindows.reset()
@@ -2056,6 +2136,33 @@ func gobUint(b []byte) (uint64, []byte, bool) {
 	return x, b[1+n:], true
 }
 
+// mockRefusedBody is the 422 JSON response returned by an agent's /storemocks
+// or /storemocks/batch route when a mock-admission hook refuses a mock.
+type mockRefusedBody struct {
+	Mock  string `json:"mock"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func decodeMockRefusal(body []byte) (*models.MockPayloadRefusal, bool) {
+	var p mockRefusedBody
+	if err := json.Unmarshal(body, &p); err != nil {
+		return nil, false
+	}
+	if p.Mock == "" && p.Code == "" && p.Error == "" {
+		return nil, false
+	}
+	msg := p.Error
+	if msg == "" {
+		msg = "mock refused by agent"
+	}
+	return &models.MockPayloadRefusal{
+		Mock: p.Mock,
+		Code: p.Code,
+		Err:  errors.New(msg),
+	}, true
+}
+
 // decodeStoreMocksResp reads the agent's single AgentResp gob reply.
 func decodeStoreMocksResp(res *http.Response) error {
 	// Non-2xx? Try to decode anyway; if that fails, return status text.
@@ -2083,6 +2190,11 @@ func decodeStoreMocksResp(res *http.Response) error {
 	// reads zstd (v3.6.99 on).
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxStoreMocksFailBody+1))
+		if res.StatusCode == http.StatusUnprocessableEntity && readErr == nil {
+			if refusal, ok := decodeMockRefusal(body); ok {
+				return refusal
+			}
+		}
 		var fail models.AgentResp
 		// The decode goes on past the bound, so a reason of any length is
 		// still read; the bytes past it are not judged.

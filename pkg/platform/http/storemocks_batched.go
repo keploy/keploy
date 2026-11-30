@@ -253,6 +253,9 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			if err := sleepStoreMocksBackoff(ctx, restart-1); err != nil {
 				return err
 			}
+			if err := a.runStoreMocksPrelude(ctx, filtered, unFiltered); err != nil {
+				return err
+			}
 		}
 
 		stagingID, instanceID, err := a.beginStoreMocks(ctx, len(filtered), len(unFiltered))
@@ -456,6 +459,11 @@ func (a *AgentClient) sendStoreMocksBatch(ctx context.Context, stagingID string,
 		}
 		if res.StatusCode == http.StatusNotFound {
 			return fmt.Sprintf("staging session %q lost (404) at batch %d", stagingID, seq), retries, nil
+		}
+		if res.StatusCode == http.StatusUnprocessableEntity {
+			if refusal, ok := decodeMockRefusal(respBody); ok {
+				return "", retries, refusal
+			}
 		}
 
 		var resp models.StoreMocksBatchResp

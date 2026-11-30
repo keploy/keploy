@@ -824,6 +824,11 @@ type Replayer struct {
 	// replay hook refused one of its mocks, with why, for the run's summary
 	// (failSetRefusedMock). Guarded by completeTestReportMu.
 	refusedSets map[string]string
+	// setRefusal is the MockPayloadRefusal that refused the current test set's
+	// latest attempt (failSetRefusedMock), cleared before each test set and
+	// attempt and handed to AfterTestSetRun via WithSetRefusal. Guarded by
+	// completeTestReportMu.
+	setRefusal *models.MockPayloadRefusal
 	// pidMark is where the next test set's refused PID map inserts are
 	// counted from (pidmaps.go).
 	pidMark pidMapMark
@@ -1053,6 +1058,18 @@ func (r *Replayer) SetReportDB(reportDB ReportDB) {
 // Call before Start; it is not goroutine-safe.
 func (r *Replayer) GetReportDB() ReportDB {
 	return r.reportDB
+}
+
+// SetStoreMocksPrelude forwards p to the replayer's instrumentation when it
+// implements models.StoreMocksPreludeSetter, and returns
+// models.ErrStoreMocksPreludeUnsupported otherwise.
+func (r *Replayer) SetStoreMocksPrelude(p models.StoreMocksPrelude) error {
+	setter, ok := r.instrumentation.(models.StoreMocksPreludeSetter)
+	if !ok {
+		return models.ErrStoreMocksPreludeUnsupported
+	}
+	setter.SetStoreMocksPrelude(p)
+	return nil
 }
 
 func (r *Replayer) Start(ctx context.Context) (err error) {
@@ -1553,6 +1570,9 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		// first that ran to a verdict (PASSED or FAILED); n is 0 for none. A
 		// set with both is flaky, whatever its failed tests (flaky check).
 		var halt, ran setAttempt
+		r.completeTestReportMu.Lock()
+		r.setRefusal = nil
+		r.completeTestReportMu.Unlock()
 		for attempt := 1; attempt <= int(r.config.Test.MaxFlakyChecks); attempt++ {
 
 			// clearing testcase from map is required for 2 reasons:
@@ -1579,6 +1599,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			for k := range initConsumedMockNames {
 				r.consumedMockNames[k] = struct{}{}
 			}
+			r.setRefusal = nil
 			r.completeTestReportMu.Unlock()
 
 			r.logger.Info("running", zap.String("test-set", models.HighlightString(testSet)), zap.Int("attempt", attempt))
@@ -1855,6 +1876,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		setEndCtx := ctx
 		if at, ok := setStopAt[testSet]; ok {
 			setEndCtx = WithSetHaltAppLogs(WithSetHalt(ctx, setStops[at]), setStopLogs[testSet])
+		}
+		r.completeTestReportMu.RLock()
+		setRefusal := r.setRefusal
+		r.completeTestReportMu.RUnlock()
+		if setRefusal != nil {
+			setEndCtx = WithSetRefusal(setEndCtx, setRefusal)
 		}
 		if abortTestRun {
 			// The set ended the run, and no set runs after it. Its hooks are
@@ -3485,6 +3512,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// than proceeding mockless.
 		if err := r.ensureAgentHoldsStoredMocks(ctx, testRunID, testSetID, outgoingOpts, filteredMocks, unfilteredMocks,
 			totalConsumedMocks, useMappingBased, testCases); err != nil {
+			if refusal := mockRefusal(ctx, err); refusal != nil {
+				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			}
 			return models.TestSetStatusFailed, err
 		}
 		// An agent the retry started in place of the one before, while the
@@ -9201,8 +9231,10 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at MockOutgoing: %w", testSetID, err)
 	}
 	if err := r.instrumentation.StoreMocks(ctx, filteredMocks, unfilteredMocks); err != nil {
-		if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {
-			return exitErr
+		if mockRefusal(ctx, err) == nil {
+			if exitErr := r.appExitFailure(ctx, testSetID, err); exitErr != nil {
+				return exitErr
+			}
 		}
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at StoreMocks: %w", testSetID, err)
 	}

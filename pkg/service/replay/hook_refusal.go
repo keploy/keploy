@@ -80,10 +80,17 @@ func mockRefusal(ctx context.Context, err error) *models.MockPayloadRefusal {
 // mock and the reason; the run goes on to its next set, and exits non-zero.
 func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID string, testCases []*models.TestCase, notFound []models.TestResult, refusal *models.MockPayloadRefusal, started time.Time) error {
 	why := "keploy refused the test set and sent none of its test cases: " + refusal.Error()
+	nextStep := "do what the error says of the mock (open its sealed value, or record the test set again), then run keploy test again"
+	switch {
+	case refusal.Code == "redaction_key_absent":
+		nextStep = "upgrade keploy so the CLI and agent match, then run keploy test again"
+	case refusal.Code != "":
+		nextStep = "do what the error says of the mock, then run keploy test again"
+	}
 	utils.LogError(r.logger, refusal.Err, "keploy test refused this test set, and ran none of its test cases: a replay hook refused one of its mocks; the run goes on to the next test set",
 		zap.String("testSet", testSetID),
 		zap.String("mock", refusal.Mock),
-		zap.String("next_step", "do what the error says of the mock (open its sealed value, or record the test set again), then run keploy test again"))
+		zap.String("next_step", nextStep))
 	failures := []models.TemplateFailure{{
 		Where:   "mock " + refusal.Mock,
 		Why:     "refused when the test set loaded: " + refusal.Error(),
@@ -108,6 +115,7 @@ func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID 
 		r.refusedSets = map[string]string{}
 	}
 	r.refusedSets[testSetID] = why
+	r.setRefusal = refusal
 	r.completeTestReportMu.Unlock()
 	return r.failSetUnrun(ctx, testRunID, testSetID, results, why, started)
 }

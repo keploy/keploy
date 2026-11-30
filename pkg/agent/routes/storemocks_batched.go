@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/go-chi/render"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
@@ -24,6 +25,32 @@ type stagedStoreMocksService interface {
 	StoreMocksBatch(ctx context.Context, stagingID string, seq int, header models.MockBatchHeader, dec *gob.Decoder) (models.StoreMocksBatchResp, error)
 	CommitStoreMocks(ctx context.Context, stagingID string) error
 	AbortStoreMocks(ctx context.Context, stagingID string) error
+}
+
+// mockRefusedResp is the 422 JSON body returned when a mock-admission callback
+// (coreAgent.RegisterMockAdmission) refuses a mock on /storemocks or
+// /storemocks/batch.
+type mockRefusedResp struct {
+	Mock  string `json:"mock"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func mockRefusedPayload(err error) (mockRefusedResp, bool) {
+	var adm *coreAgent.MockAdmissionError
+	if errors.As(err, &adm) && adm != nil {
+		return mockRefusedResp{
+			Mock:  adm.Mock,
+			Code:  adm.Code,
+			Error: adm.Error(),
+		}, true
+	}
+	if errors.Is(err, coreAgent.ErrMockRefused) {
+		return mockRefusedResp{
+			Error: err.Error(),
+		}, true
+	}
+	return mockRefusedResp{}, false
 }
 
 func writeBatchedJSON(w http.ResponseWriter, r *http.Request, status int, payload any) {
@@ -124,6 +151,10 @@ func (a *Agent) StoreMocksBatch(w http.ResponseWriter, r *http.Request) {
 	// resetting the client's socket.
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 16<<20))
 	if err != nil {
+		if refused, ok := mockRefusedPayload(err); ok {
+			writeBatchedJSON(w, r, http.StatusUnprocessableEntity, refused)
+			return
+		}
 		resp.StagingID = stagingID
 		resp.Seq = seq
 		resp.IsSuccess = false

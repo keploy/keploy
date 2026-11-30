@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -317,6 +318,9 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 		var m models.Mock
 		if err := dec.Decode(&m); err != nil {
 			return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: decode mock %d/%d: %w", seq, i+1, header.Count, err)
+		}
+		if err := coreAgent.AdmitMock(&m); err != nil {
+			return models.StoreMocksBatchResp{}, err
 		}
 		batch = append(batch, &m)
 	}
