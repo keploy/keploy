@@ -275,6 +275,12 @@ func TestShouldPrune_WiresTheGuardIntoTheDecision(t *testing.T) {
 			why:    "obsolete tests' mocks must also be held or refuse with failed_unheld",
 		},
 		{
+			name: "failedUnheld refuses even when loop failure and obsolete counters are zero (hook-failed row)", removeUnusedMocks: true, instrument: true,
+			run:    with(complete(2, 0, healthy), func(r *pruneRun) { r.failedUnheld = true }),
+			reason: "failed_unheld",
+			why:    "a hook that flips PASSED->FAILED or adds an unnamed failed row with loop counters at 0 must still fail closed",
+		},
+		{
 			name: "preserveFailedMocks outranks failedUnheld when PreserveFailedMocks=true", removeUnusedMocks: true, instrument: true,
 			run:    with(complete(2, 1, healthy), func(r *pruneRun) { r.preserveFailedMocks = true; r.failedUnheld = true }),
 			reason: "preserve_failed_mocks",

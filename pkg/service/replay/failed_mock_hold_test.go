@@ -11,6 +11,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -119,6 +120,9 @@ func TestRunTestSetPrunesAroundAFailedTestInStrictMode(t *testing.T) {
 			if got := fmt.Sprint(fields["keptMocks"]); got != "[7]" {
 				t.Errorf("keptMocks = %s, want [7] (5 unconsumed mocks + 2 mocks test-7 consumed before failing)", got)
 			}
+			if hm, ok := fields["heldMocks"].(int64); !ok || hm <= 0 {
+				t.Errorf("expected positive set-level heldMocks in Info log, got %+v", fields)
+			}
 		})
 	}
 }
@@ -156,6 +160,12 @@ func TestRunTestSetRefusesPruneInLaxModeWhenTestFails(t *testing.T) {
 	}
 	if got := fmt.Sprint(warns[0].ContextMap()["reason"]); got != "failed_unheld" {
 		t.Errorf("skipping reason = %q, want %q", got, "failed_unheld")
+	}
+	if warns[0].Message != "skipping mock pruning: failing/obsolete tests' own mocks could not be held safely, so recorded mocks are preserved" {
+		t.Errorf("unexpected failed_unheld headline: %q", warns[0].Message)
+	}
+	if ns, _ := warns[0].ContextMap()["next_step"].(string); ns == "" {
+		t.Errorf("expected actionable next_step on failed_unheld warn log, got %+v", warns[0].ContextMap())
 	}
 }
 
@@ -375,7 +385,8 @@ func TestRunTestSetFailedHoldLogCappedAt20(t *testing.T) {
 func TestFailedTestsExcludingNoAnswer(t *testing.T) {
 	tests := []struct {
 		name             string
-		results          []models.TestResult
+		preHook          []models.TestResult
+		postHook         []models.TestResult
 		noAnswerTests    []string
 		failure          int
 		obsolete         int
@@ -385,7 +396,7 @@ func TestFailedTestsExcludingNoAnswer(t *testing.T) {
 	}{
 		{
 			name: "failed and obsolete excluding unanswered",
-			results: []models.TestResult{
+			preHook: []models.TestResult{
 				{TestCaseID: "t1", Status: models.TestStatusPassed},
 				{TestCaseID: "t2", Status: models.TestStatusFailed},
 				{TestCaseID: "t3", Status: models.TestStatusObsolete},
@@ -400,7 +411,7 @@ func TestFailedTestsExcludingNoAnswer(t *testing.T) {
 		},
 		{
 			name: "duplicate noAnswerTests and duplicate results do not inflate identifiable count",
-			results: []models.TestResult{
+			preHook: []models.TestResult{
 				{TestCaseID: "t1", Status: models.TestStatusFailed},
 				{TestCaseID: "t1", Status: models.TestStatusFailed},
 				{TestCaseID: "", Status: models.TestStatusFailed},
@@ -413,8 +424,50 @@ func TestFailedTestsExcludingNoAnswer(t *testing.T) {
 			wantUnaccounted:  true,
 		},
 		{
-			name: "quarantined noAnswer test ignored in verdicts does not mask an unidentifiable failure",
-			results: []models.TestResult{
+			name: "NotFound selected test is skipped from hold and counted as accounted",
+			preHook: []models.TestResult{
+				{TestCaseID: "t1", Status: models.TestStatusPassed},
+				{TestCaseID: "t-missing", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{NotFound: "not found"}},
+			},
+			failure:          1,
+			obsolete:         0,
+			wantOut:          nil,
+			wantIdentifiable: 1,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "hook rescues FAILED to PASSED: preHook preserves hold without failed_unheld",
+			preHook: []models.TestResult{
+				{TestCaseID: "t7", Status: models.TestStatusFailed},
+				{TestCaseID: "t8", Status: models.TestStatusFailed},
+			},
+			postHook: []models.TestResult{
+				{TestCaseID: "t7", Status: models.TestStatusPassed},
+				{TestCaseID: "t8", Status: models.TestStatusFailed},
+			},
+			failure:          2,
+			obsolete:         0,
+			wantOut:          []string{"t7", "t8"},
+			wantIdentifiable: 2,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "hook quarantines FAILED to IGNORED: preHook holds its mocks without failed_unheld",
+			preHook: []models.TestResult{
+				{TestCaseID: "t7", Status: models.TestStatusFailed},
+			},
+			postHook: []models.TestResult{
+				{TestCaseID: "t7", Status: models.TestStatusIgnored},
+			},
+			failure:          1,
+			obsolete:         0,
+			wantOut:          []string{"t7"},
+			wantIdentifiable: 1,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "quarantined pre-existing IGNORED noAnswer test does not mask an unidentifiable failure",
+			preHook: []models.TestResult{
 				{TestCaseID: "t1", Status: models.TestStatusIgnored},
 				{TestCaseID: "", Status: models.TestStatusFailed},
 			},
@@ -426,22 +479,80 @@ func TestFailedTestsExcludingNoAnswer(t *testing.T) {
 			wantUnaccounted:  true,
 		},
 		{
-			name: "pending verdict counted in failure without FAILED/OBSOLETE row fails closed",
-			results: []models.TestResult{
+			name: "pending row with TestCaseID is held as non-PASSED",
+			preHook: []models.TestResult{
 				{TestCaseID: "t1", Status: models.TestStatusIgnored},
 				{TestCaseID: "t2", Status: models.TestStatusPending},
 			},
 			noAnswerTests:    []string{"t1"},
 			failure:          1,
 			obsolete:         0,
+			wantOut:          []string{"t2"},
+			wantIdentifiable: 1,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "unnamed NotFound across preHook and postHook does not double-count or mask a real unnamed failure",
+			preHook: []models.TestResult{
+				{TestCaseID: "", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{NotFound: "missing"}},
+				{TestCaseID: "", Status: models.TestStatusFailed},
+			},
+			failure:          2,
+			obsolete:         0,
 			wantOut:          nil,
-			wantIdentifiable: 0,
+			wantIdentifiable: 1,
+			wantUnaccounted:  true,
+		},
+		{
+			name: "mixed named NotFound plus real failure holds only the real failure",
+			preHook: []models.TestResult{
+				{TestCaseID: "t-missing", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{NotFound: "missing"}},
+				{TestCaseID: "t-real", Status: models.TestStatusFailed},
+			},
+			failure:          2,
+			obsolete:         0,
+			wantOut:          []string{"t-real"},
+			wantIdentifiable: 2,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "hook flips PASSED to FAILED with loop counters at 0 still holds the test",
+			preHook: []models.TestResult{
+				{TestCaseID: "t1", Status: models.TestStatusPassed},
+			},
+			postHook: []models.TestResult{
+				{TestCaseID: "t1", Status: models.TestStatusFailed},
+			},
+			failure:          0,
+			obsolete:         0,
+			wantOut:          []string{"t1"},
+			wantIdentifiable: 1,
+			wantUnaccounted:  false,
+		},
+		{
+			name: "unnamed real failure is not masked by another hook-failed row",
+			preHook: []models.TestResult{
+				{TestCaseID: "", Status: models.TestStatusFailed},
+				{TestCaseID: "t2", Status: models.TestStatusPassed},
+			},
+			postHook: []models.TestResult{
+				{TestCaseID: "", Status: models.TestStatusFailed},
+				{TestCaseID: "t2", Status: models.TestStatusFailed},
+			},
+			failure:          1,
+			obsolete:         0,
+			wantOut:          []string{"t2"},
+			wantIdentifiable: 1,
 			wantUnaccounted:  true,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			out, identifiable, unaccounted := failedTestsExcludingNoAnswer(tc.results, tc.noAnswerTests, tc.failure, tc.obsolete)
+			post := tc.postHook
+			if post == nil {
+				post = tc.preHook
+			}
+			out, identifiable, unaccounted := failedTestsExcludingNoAnswer(tc.preHook, post, tc.noAnswerTests, tc.failure, tc.obsolete)
 			if !reflect.DeepEqual(out, tc.wantOut) {
 				t.Errorf("out = %v, want %v", out, tc.wantOut)
 			}
@@ -479,7 +590,7 @@ func TestHoldNoAnswerAndFailedMocksErrorsAndNonMutation(t *testing.T) {
 			logger: zap.NewNop(),
 		}
 		keep := map[string]models.MockState{"passed-mock": {Name: "passed-mock"}}
-		_, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
+		_, _, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
 			context.Background(), "set-0",
 			[]string{"t-noans"}, []string{"t-fail"},
 			[]*models.TestCase{mkCase("t-noans", true), mkCase("t-fail", false)},
@@ -502,7 +613,7 @@ func TestHoldNoAnswerAndFailedMocksErrorsAndNonMutation(t *testing.T) {
 			logger: zap.NewNop(),
 		}
 		keep := map[string]models.MockState{"passed-mock": {Name: "passed-mock"}}
-		_, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
+		_, _, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
 			context.Background(), "set-0",
 			[]string{"t-noans"}, []string{"t-fail"},
 			[]*models.TestCase{mkCase("t-noans", false), mkCase("t-fail", true)},
@@ -520,14 +631,12 @@ func TestHoldNoAnswerAndFailedMocksErrorsAndNonMutation(t *testing.T) {
 	})
 
 	t.Run("shared walk error attributes to noAnswerErr and keeps keep clean", func(t *testing.T) {
-		var fail atomic.Bool
-		fail.Store(true)
 		r := &Replayer{
 			mockDB: failingWalkOnly{prMockDB: &prMockDB{}, err: errWalk},
 			logger: zap.NewNop(),
 		}
 		keep := map[string]models.MockState{"passed-mock": {Name: "passed-mock"}}
-		_, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
+		_, _, _, noAnsErr, failErr := r.holdNoAnswerAndFailedMocks(
 			context.Background(), "set-0",
 			[]string{"t-noans"}, []string{"t-fail"},
 			[]*models.TestCase{mkCase("t-noans", true), mkCase("t-fail", true)},
@@ -552,4 +661,255 @@ type failingWalkOnly struct {
 
 func (f failingWalkOnly) WalkTestSetMocks(_ context.Context, _ string, _ func(m *models.Mock, perTest, session bool)) error {
 	return f.err
+}
+
+type relabelResultHooks struct {
+	prHooks
+	relabel func(results []models.TestResult)
+}
+
+func (h relabelResultHooks) BeforeTestResult(ctx context.Context, testRunID, testSetID string, results []models.TestResult) error {
+	if h.relabel != nil {
+		h.relabel(results)
+	}
+	return h.prHooks.BeforeTestResult(ctx, testRunID, testSetID, results)
+}
+
+// TestRunTestSetPrunesWhenHookRescuesFailedTestToPassed proves B2: on the
+// prod Pod-clone path where BeforeTestResult rescues a failing test as noise
+// (FAILED -> PASSED) while another test stays FAILED, pruning still runs
+// instead of refusing with failed_unheld, holds both tests' window mocks, and
+// prunes truly unused orphans.
+func TestRunTestSetPrunesWhenHookRescuesFailedTestToPassed(t *testing.T) {
+	// Add an unconsumed mock inside test-8's recorded window ([80s, 82s]) so we
+	// prove test-8's own mocks survive alongside rescued test-7's mocks.
+	h, set, extras, _ := noAnswerHoldRun(t, "yaml", func(at noAnswerAt) *models.Mock {
+		return noAnswerHoldMock(models.GRPC_EXPORT, "Test8InWindow", at(81.5))
+	})
+	test8InWindow := extras[0]
+	h.replayer.config.Test.PreserveFailedMocks = false
+	h.replayer.instrumentation = sayingInstr{
+		prInstr: h.instr,
+		said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+		ok:      true,
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
+	hooks := h.replayer.hookImpl.(prHooks)
+	hooks.wrongBody = map[string]bool{"test-7": true, "test-8": true}
+	h.replayer.hookImpl = relabelResultHooks{
+		prHooks: hooks,
+		relabel: func(results []models.TestResult) {
+			for i := range results {
+				if results[i].TestCaseID == "test-7" {
+					results[i].Status = models.TestStatusPassed
+				}
+			}
+		},
+	}
+
+	_ = h.run(t)
+
+	left := storedMockNames(t, h)
+	for _, want := range []string{set.passed.Name, set.inWindowSession.Name, set.inWindowPerTest.Name, set.inFlight.Name, set.carriedOver.Name, set.mapped.Name, test8InWindow.Name} {
+		if !left[want] {
+			t.Errorf("%s pruned; want kept for rescued test-7 and failing test-8 (left=%v)", want, left)
+		}
+	}
+	if left[set.orphan.Name] {
+		t.Errorf("orphan %s survived; expected prune to run instead of refusing with failed_unheld", set.orphan.Name)
+	}
+	infos := logs.FilterMessageSnippet("around failing/obsolete tests").All()
+	if len(infos) != 1 || fmt.Sprint(infos[0].ContextMap()["failedHoldTests"]) != "[test-7 test-8]" {
+		t.Errorf("expected failedHoldTests=[test-7 test-8] in Info log, got %+v", infos)
+	}
+}
+
+// TestRunTestSetPrunesWhenHookQuarantinesFailedTestToIgnored proves B2
+// quarantine: when BeforeTestResult sets a failing test's row to IGNORED, its
+// mocks are still held from the pre-hook verdict and pruning removes orphans
+// without refusing or losing the quarantined test's mocks.
+func TestRunTestSetPrunesWhenHookQuarantinesFailedTestToIgnored(t *testing.T) {
+	h, set, _, _ := noAnswerHoldRun(t, "yaml")
+	h.replayer.config.Test.PreserveFailedMocks = false
+	h.replayer.instrumentation = sayingInstr{
+		prInstr: h.instr,
+		said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+		ok:      true,
+	}
+	hooks := h.replayer.hookImpl.(prHooks)
+	hooks.wrongBody = map[string]bool{"test-7": true}
+	h.replayer.hookImpl = relabelResultHooks{
+		prHooks: hooks,
+		relabel: func(results []models.TestResult) {
+			for i := range results {
+				if results[i].TestCaseID == "test-7" {
+					results[i].Status = models.TestStatusIgnored
+				}
+			}
+		},
+	}
+
+	_ = h.run(t)
+
+	left := storedMockNames(t, h)
+	for _, want := range []string{set.passed.Name, set.inWindowSession.Name, set.inWindowPerTest.Name, set.inFlight.Name, set.carriedOver.Name, set.mapped.Name} {
+		if !left[want] {
+			t.Errorf("%s pruned; want kept for quarantined test-7 (left=%v)", want, left)
+		}
+	}
+	if left[set.orphan.Name] {
+		t.Errorf("orphan %s survived; expected prune to remove truly unused mocks", set.orphan.Name)
+	}
+}
+
+// TestRunTestSetRefusesPruneWhenAgentWindowUnsaidWithFailedTest proves S1:
+// when the agent did not report X-Keploy-Mock-Window (ok=false) and a test
+// failed, pruning refuses with failed_unheld rather than assuming strict mode.
+func TestRunTestSetRefusesPruneWhenAgentWindowUnsaidWithFailedTest(t *testing.T) {
+	h, set, _, _ := noAnswerHoldRun(t, "yaml")
+	h.replayer.config.Test.PreserveFailedMocks = false
+	h.replayer.instrumentation = sayingInstr{
+		prInstr: h.instr,
+		said:    models.MockWindowsSaid{},
+		ok:      false,
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	h.replayer.logger = zap.New(core)
+	hooks := h.replayer.hookImpl.(prHooks)
+	hooks.wrongBody = map[string]bool{"test-7": true}
+	h.replayer.hookImpl = hooks
+
+	_ = h.run(t)
+
+	left := storedMockNames(t, h)
+	if !left[set.orphan.Name] {
+		t.Errorf("orphan %s pruned despite unsaid agent mock-window mode; expected whole-set refusal", set.orphan.Name)
+	}
+	found := false
+	for _, e := range logs.All() {
+		if e.ContextMap()["reason"] == "failed_unheld" {
+			found = true
+			if ns, _ := e.ContextMap()["next_step"].(string); ns == "" {
+				t.Errorf("expected next_step on unsaid-window failed_unheld warn, got %+v", e.ContextMap())
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected warn log with reason=failed_unheld for unsaid agent window, got %+v", logs.All())
+	}
+}
+
+// TestRunTestSetPrunesAroundAnObsoleteTestInStrictMode proves S4 for OBSOLETE
+// tests on PreserveFailedMocks=false in strict mode:
+//   - an OBSOLETE row without MappingStale holds its window/mapping mocks and
+//     still prunes truly unused orphans;
+//   - a loop-demoted OBSOLETE test with MappingStale preserves the whole set
+//     via mapping_stale before per-test holds run.
+func TestRunTestSetPrunesAroundAnObsoleteTestInStrictMode(t *testing.T) {
+	t.Run("OBSOLETE row without MappingStale holds mocks and prunes orphan", func(t *testing.T) {
+		h, set, _, _ := noAnswerHoldRun(t, "yaml")
+		h.replayer.config.Test.PreserveFailedMocks = false
+		h.replayer.instrumentation = sayingInstr{
+			prInstr: h.instr,
+			said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+			ok:      true,
+		}
+		hooks := h.replayer.hookImpl.(prHooks)
+		h.replayer.hookImpl = relabelResultHooks{
+			prHooks: hooks,
+			relabel: func(results []models.TestResult) {
+				for i := range results {
+					if results[i].TestCaseID == "test-7" {
+						results[i].Status = models.TestStatusObsolete
+					}
+				}
+			},
+		}
+
+		_ = h.run(t)
+
+		left := storedMockNames(t, h)
+		for _, want := range []string{set.passed.Name, set.inWindowSession.Name, set.inWindowPerTest.Name, set.inFlight.Name, set.carriedOver.Name, set.mapped.Name} {
+			if !left[want] {
+				t.Errorf("%s pruned; want kept for obsolete test-7 (left=%v)", want, left)
+			}
+		}
+		if left[set.orphan.Name] {
+			t.Errorf("orphan %s survived; expected prune around obsolete test-7", set.orphan.Name)
+		}
+	})
+
+	t.Run("loop-demoted OBSOLETE with MappingStale preserves whole set via mapping_stale", func(t *testing.T) {
+		h, set, extras, _ := noAnswerHoldRun(t, "yaml", func(at noAnswerAt) *models.Mock {
+			m := noAnswerHoldMock(models.Mongo, "Test7UnconsumedPerTest", at(74))
+			m.Spec.Metadata["type"] = "read"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		})
+		unconsumed := extras[0]
+		h.mappings.exists = true
+		if h.mappings.onDisk == nil {
+			h.mappings.onDisk = map[string][]models.MockEntry{}
+		}
+		h.mappings.onDisk["test-7"] = append(h.mappings.onDisk["test-7"], models.MockEntry{
+			Name: unconsumed.Name,
+			Kind: string(models.Mongo),
+		})
+		h.replayer.config.Test.PreserveFailedMocks = false
+		h.replayer.config.Test.StrictFailure = false
+		h.replayer.instrumentation = sayingInstr{
+			prInstr: h.instr,
+			said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+			ok:      true,
+		}
+		core, logs := observer.New(zap.WarnLevel)
+		h.replayer.logger = zap.New(core)
+		hooks := h.replayer.hookImpl.(prHooks)
+		hooks.wrongBody = map[string]bool{"test-7": true}
+		h.replayer.hookImpl = hooks
+
+		_ = h.run(t)
+
+		if rep := h.report.report; rep == nil || rep.Obsolete != 1 || rep.Failure != 0 {
+			t.Fatalf("precondition: want 1 obsolete and 0 failures for test-7, got %+v", rep)
+		}
+		left := storedMockNames(t, h)
+		if !left[set.orphan.Name] || !left[unconsumed.Name] {
+			t.Errorf("mapping_stale OBSOLETE must preserve whole set, left=%v", left)
+		}
+		foundStale := false
+		for _, e := range logs.All() {
+			if e.ContextMap()["reason"] == "mapping_stale" {
+				foundStale = true
+			}
+		}
+		if !foundStale {
+			t.Errorf("expected reason=mapping_stale warn log, got %+v", logs.All())
+		}
+	})
+}
+
+// TestRunTestSetSkipsPruningUnderProvenSwitch documents S3: with KEPLOY_PROVEN=1
+// enabled via t.Setenv (the package TestMain clears the env), removeUnusedMocks
+// is false so pruning does not run and all mocks remain untouched.
+func TestRunTestSetSkipsPruningUnderProvenSwitch(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	h, set, _, _ := noAnswerHoldRun(t, "yaml")
+	h.replayer.config.Test.PreserveFailedMocks = false
+	h.replayer.instrumentation = sayingInstr{
+		prInstr: h.instr,
+		said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+		ok:      true,
+	}
+	hooks := h.replayer.hookImpl.(prHooks)
+	hooks.wrongBody = map[string]bool{"test-7": true}
+	h.replayer.hookImpl = hooks
+
+	_ = h.run(t)
+
+	left := storedMockNames(t, h)
+	if !left[set.orphan.Name] {
+		t.Errorf("orphan %s pruned under KEPLOY_PROVEN=1; removeUnusedMocks must stay off under the proven switch", set.orphan.Name)
+	}
 }

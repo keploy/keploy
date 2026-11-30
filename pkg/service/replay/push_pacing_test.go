@@ -122,15 +122,21 @@ func mappedNames(m *models.Mapping, test string) map[string]bool {
 }
 
 // A push or carry-over SEND consumed during a failing test, outside its own
-// window, is kept by the prune and mapped to its own window's test. The failing
-// test's own mocks are pruned as before, and a flagged mock consumed in its own
-// (gap) window follows that test's verdict. The failing test itself is not
-// mapped: it keeps its recorded mapping (mapping_verdicts.go).
+// window, is kept by the prune and mapped to its own window's test. In strict
+// mock-window mode on PreserveFailedMocks=false, the failing test's own window
+// and consumed mocks (own-2, msg-2) are also held so its next replay does not
+// miss after the app is fixed. The failing test itself is not mapped: it keeps
+// its recorded mapping (mapping_verdicts.go).
 func TestRunTestSetKeepsAndMapsMocksConsumedOutsideTheirWindow(t *testing.T) {
 	h := newPartialRunHarness(t, 3, 0)
 	pinWindows(h)
 	h.replayer.config.Test.RemoveUnusedMocks = true
 	h.replayer.config.Test.PreserveFailedMocks = false
+	h.replayer.instrumentation = sayingInstr{
+		prInstr: h.instr,
+		said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+		ok:      true,
+	}
 
 	byTest := map[string][]models.MockState{
 		"test-1": {
@@ -183,8 +189,8 @@ func TestRunTestSetKeepsAndMapsMocksConsumedOutsideTheirWindow(t *testing.T) {
 		}
 	}
 	for _, n := range []string{"own-2", "msg-2"} {
-		if _, ok := kept[n]; ok {
-			t.Errorf("%s kept: it belongs to the failing test-2 and follows its verdict, as before", n)
+		if _, ok := kept[n]; !ok {
+			t.Errorf("%s pruned: in strict mode on PreserveFailedMocks=false, failing test-2 must keep what it consumed in its own window for its next replay", n)
 		}
 	}
 

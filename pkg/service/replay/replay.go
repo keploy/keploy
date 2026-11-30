@@ -6654,8 +6654,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			zap.Strings("tests", tainted))
 	}
 	// The evidence against each test, as the loop wrote it, before any hook can
-	// touch it (holdEvidenceFloor reads it back).
+	// touch it (holdEvidenceFloor reads it back). Also snapshot the pre-hook
+	// result rows so mock pruning can hold failing/obsolete tests even when
+	// BeforeTestResult rescues (FAILED->PASSED) or quarantines (FAILED->IGNORED)
+	// a row without updating the loop's failure/obsolete counters.
 	evidence := snapshotEvidence(testCaseResults)
+	preHookResults := make([]models.TestResult, len(testCaseResults))
+	copy(preHookResults, testCaseResults)
 	err = r.hookImpl.BeforeTestResult(ctx, testRunID, testSetID, testCaseResults)
 	if err != nil {
 		stopReason := fmt.Sprintf("failed to run before test result hook: %v", err)
@@ -7827,35 +7832,47 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A prune that runs past tests that got no answer, or past failing/obsolete
 	// tests on the PreserveFailedMocks=false path, keeps each one's own mocks
 	// (holdNoAnswerAndFailedMocks), read only now that nothing else refuses it.
-	// On the PreserveFailedMocks=false path, lax mock-window mode cannot safely
-	// name out-of-window unstated mocks promoted to the session pool, so pruning
-	// refuses with "failed_unheld". When any hold cannot be built, the whole set
-	// is preserved.
-	var noAnswerHeld, failedHeld []noAnswerHold
+	// On the PreserveFailedMocks=false path, lax or unsaid mock-window modes
+	// cannot safely name out-of-window unstated mocks promoted to the session
+	// pool, so pruning refuses with "failed_unheld". When any hold cannot be
+	// built, the whole set is preserved.
+	var noAnswerHeld, failedHeld []testHold
+	var heldAdded int
 	var noAnswerHoldErr, failedHoldErr error
 	var failedHoldTests []string
+	var failedHoldNextStep string
 	if prune {
 		var identifiableFailed int
 		var unaccountedFailures bool
-		if failure > 0 || obsolete > 0 {
-			failedHoldTests, identifiableFailed, unaccountedFailures = failedTestsExcludingNoAnswer(testCaseResults, noAnswerTests, failure, obsolete)
-		}
-		agentWin := r.agentMockWindow()
+		failedHoldTests, identifiableFailed, unaccountedFailures = failedTestsExcludingNoAnswer(preHookResults, testCaseResults, noAnswerTests, failure, obsolete)
+		agentWin, agentWinKnown := r.agentMockWindowWithKnown()
 		switch {
 		case unaccountedFailures:
-			failedHoldErr = fmt.Errorf("failed/obsolete count (%d) exceeds identifiable tests to hold (%d)", failure+obsolete, identifiableFailed)
+			if (failure + obsolete) > identifiableFailed {
+				failedHoldErr = fmt.Errorf("failed/obsolete count (%d) exceeds identifiable tests to hold (%d)", failure+obsolete, identifiableFailed)
+			} else {
+				failedHoldErr = fmt.Errorf("found an unnamed failing/obsolete test result row without a TestCaseID")
+			}
+			failedHoldNextStep = "an unnamed test failure or hook relabel could not be matched to a test case ID; inspect BeforeTestResult hooks or test result rows and re-run"
+			pruneIn.failedUnheld = true
+			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
+		case len(failedHoldTests) > 0 && !agentWinKnown:
+			failedHoldErr = fmt.Errorf("the agent did not say its mock-window mode, so out-of-window mocks served to failing/obsolete tests cannot be held safely")
+			failedHoldNextStep = "upgrade the keploy agent so it reports X-Keploy-Mock-Window on /agent/updatemockparams (strict is the default), or fix the failing tests in failedHoldTests so pruning can run"
 			pruneIn.failedUnheld = true
 			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 		case len(failedHoldTests) > 0 && !agentWin.Strict:
 			failedHoldErr = fmt.Errorf("agent ran in lax mock-window mode, so unstated out-of-window mocks served to failing/obsolete tests cannot be named by per-test window holds")
+			failedHoldNextStep = "the failing tests' mocks cannot be held one by one in lax mode: unset KEPLOY_STRICT_MOCK_WINDOW=0 (strict is the default) to prune around them, or fix or re-record the failing tests in failedHoldTests; pruning resumes on the first run in which no test fails"
 			pruneIn.failedUnheld = true
 			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 		case len(noAnswerTests) > 0 || len(failedHoldTests) > 0:
-			noAnswerHeld, failedHeld, noAnswerHoldErr, failedHoldErr = r.holdNoAnswerAndFailedMocks(runTestSetCtx, testSetID, noAnswerTests, failedHoldTests, testCases, carryAttr, agentWin, expectedTestMockMappings, consumers, passingTotalConsumedMocks)
+			noAnswerHeld, failedHeld, heldAdded, noAnswerHoldErr, failedHoldErr = r.holdNoAnswerAndFailedMocks(runTestSetCtx, testSetID, noAnswerTests, failedHoldTests, testCases, carryAttr, agentWin, expectedTestMockMappings, consumers, passingTotalConsumedMocks)
 			if noAnswerHoldErr != nil {
 				pruneIn.noAnswerUnheld = true
 				prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 			} else if failedHoldErr != nil {
+				failedHoldNextStep = "re-record the failing tests in failedHoldTests so each has a recorded request/response window, or verify the test set's mock store is readable"
 				pruneIn.failedUnheld = true
 				prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 			}
@@ -7883,7 +7900,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			zap.String("testSetID", testSetID),
 			zap.Int("failedHoldCount", len(failedHeld)),
 			zap.Strings("failedHoldTests", names),
-			zap.Ints("keptMocks", kept))
+			zap.Ints("keptMocks", kept),
+			zap.Int("heldMocks", heldAdded))
 	}
 	if pruneEnabled && !prune {
 		fields := []zap.Field{
@@ -7905,9 +7923,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if n := len(failedHoldTests); n > 0 && pruneRefusal == "failed_unheld" {
 			fields = append(fields, zap.Int("failedHoldCount", n), zap.Strings("failedHoldTests", failedHoldTests[:min(n, 20)]))
 		}
+		msg := "skipping mock pruning: this run's consumed-mock set is not trustworthy enough to delete against, so recorded mocks are preserved"
 		switch {
 		case pruneRefusal == "failed_unheld" && failedHoldErr != nil:
+			msg = "skipping mock pruning: failing/obsolete tests' own mocks could not be held safely, so recorded mocks are preserved"
 			fields = append(fields, zap.String("failedHold", "failing/obsolete tests' own mocks could not be held safely, so the whole set is preserved"), zap.NamedError("failedHoldError", failedHoldErr))
+			if failedHoldNextStep != "" {
+				fields = append(fields, zap.String("next_step", failedHoldNextStep))
+			}
 		case pruneRefusal != "no_answer":
 		case noAnswerCanceled:
 			// A stop's cancel says nothing of each test: the whole set is held.
@@ -7915,7 +7938,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		case noAnswerHoldErr != nil:
 			fields = append(fields, zap.String("noAnswerHold", "the unanswered tests' own mocks could not be read, so the whole set is held"), zap.NamedError("noAnswerHoldError", noAnswerHoldErr))
 		}
-		r.logger.Warn("skipping mock pruning: this run's consumed-mock set is not trustworthy enough to delete against, so recorded mocks are preserved", fields...)
+		r.logger.Warn(msg, fields...)
 	}
 	if prune {
 		// Keep the set's background recordings (worker:, startup:), consumed or
@@ -10166,7 +10189,7 @@ func shouldPrune(removeUnusedMocks, instrument bool, run pruneRun) (bool, string
 	case run.captureUnverified:
 		return false, "capture_unverified"
 	case !shouldSkipPruning(run.success, run.failure, run.obsolete, run.preserveFailedMocks, run.appUnreachable):
-		if run.failedUnheld && (run.failure > 0 || run.obsolete > 0) {
+		if run.failedUnheld {
 			return false, "failed_unheld"
 		}
 		return true, ""
