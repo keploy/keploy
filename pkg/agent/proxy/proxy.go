@@ -252,6 +252,12 @@ type Proxy struct {
 	// Reset on every Proxy.Mock session start so `keploy mock` and agent-only
 	// sessions with no end-of-run table reader still emit a Warn line.
 	hasTestCaptureReader atomic.Bool
+	// bgMissClassifier is an optional miss classifier installed via
+	// SetBackgroundMissClassifier (e.g. declared kind: background match specs
+	// that captured 0 recordings at record time). Consulted in
+	// sendMockNotFoundErrorFrom only on misses not already classified as
+	// Background.
+	bgMissClassifier atomic.Pointer[func(*models.MockMismatchReport) bool]
 	// captureMu serializes the drain goroutine's routing decision (read
 	// activeTestErrors, then add) against BeginTestErrorCapture / GetMockErrors
 	// opening or closing the window. Without it, the goroutine could add a miss
@@ -7692,6 +7698,26 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		// attribute, naming the ended worker.
 		what, hosts := stoppedWorkerMissWhat(ctx, proxyErr.MismatchReport, dst, pid, inst)
 		p.losses.Add(models.CaptureLossUnattributed, what, hosts...)
+	}
+	// Declared background miss classifier hook (SetBackgroundMissClassifier):
+	// when a call missed with no matching recording and was not already marked
+	// Background by a recorded worker:/startup: mock, consult the registered
+	// classifier (e.g. declared kind: background rules with 0 recordings).
+	// Never overrides answered calls, trailing calls, another test's owned
+	// recording, an open test's own extra call, or empty no-request closes.
+	if r := proxyErr.MismatchReport; r != nil &&
+		r.Answer == "" &&
+		!r.Background &&
+		r.TrailsOf == "" &&
+		!r.NotOwned &&
+		r.MatchPhase != models.MatchPhaseNoRequest &&
+		proxyErr.MissKind != models.MissExtraCall &&
+		r.MissKind != models.MissExtraCall {
+		if p.classifyDeclaredBackground(r) {
+			stamped := *r
+			stamped.Background = true
+			proxyErr.MismatchReport = &stamped
+		}
 	}
 	// Single, protocol-agnostic mock-mismatch log. EVERY parser's MockOutgoing
 	// miss funnels through here, so this one line covers HTTP, generic, MySQL,
