@@ -252,6 +252,14 @@ type Proxy struct {
 	// opening or closing the window. Without it, the goroutine could add a miss
 	// to an accumulator that GetMockErrors has just swapped away, losing it.
 	captureMu sync.Mutex
+	// nonExactClosedTest records the test name whose active window was closed
+	// on SimulateRequest return in non-exact mode (CloseActiveTestWindow),
+	// guarded by captureMu. Cleared when the next test opens or a new set
+	// begins. nonExactWindowClosing stays true for the set once any test
+	// window closes so late marked misses are attributed rather than blamed on
+	// the following test.
+	nonExactClosedTest    string
+	nonExactWindowClosing atomic.Bool
 	// errDrainActive is true while the StartErrorDrain goroutine is running. It
 	// gates the GetMockErrors flush-marker rendezvous (which needs that single
 	// owner to consume the marker); when false we use the legacy direct sweep.
@@ -6141,6 +6149,8 @@ func (p *Proxy) cutMissesAtSetStart(ctx context.Context) {
 		_, _ = p.flushOnEvents(ctx, &flushMarker{done: make(chan struct{})})
 	}
 	p.captureMu.Lock()
+	p.nonExactClosedTest = ""
+	p.nonExactWindowClosing.Store(false)
 	var tail []error
 	lost := false
 	// Each test worker's tail is cut with the run's.
@@ -6605,6 +6615,28 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 	p.openTestErrorCapture(ctx, true, false)
 }
 
+var _ agent.ActiveWindowCloser = (*Proxy)(nil)
+
+// CloseActiveTestWindow closes the currently active per-test mock window on the
+// proxy in non-exact mode once testName's simulated request returns, emptying
+// the per-test pool while keeping session/connection and startup pools intact.
+// It also marks the proxy so misses landing in the gap before the next test
+// opens are tagged as cut-off post-response tails rather than blamed on the
+// next test.
+func (p *Proxy) CloseActiveTestWindow(testName string) {
+	if m := p.getMockManager(); m != nil {
+		m.CloseActiveTestWindow()
+	}
+	p.captureMu.Lock()
+	if testName != "" {
+		p.nonExactClosedTest = testName
+	} else {
+		p.nonExactClosedTest = "<closed>"
+	}
+	p.nonExactWindowClosing.Store(true)
+	p.captureMu.Unlock()
+}
+
 // openTestErrorCapture opens the next test's capture window (carry: as
 // ContinueTestErrorCapture). Under the proven switch the learn step's test
 // begins with it, awaiting its test case's request where keploy test opened
@@ -6669,12 +6701,21 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	// What was missed before the set's mocks were staged was cut there
 	// (cutMissesAtSetStart).
 	if carry {
+		closedAfter := ""
+		if w == &p.missWindow {
+			closedAfter = p.nonExactClosedTest
+			p.nonExactClosedTest = ""
+		}
 		for _, err := range between {
 			// Under the proven switch a miss made between two tests, with no
 			// test's view serving, is the set's (betweenTestsMiss), and so is
 			// one made in the test whose read came before, which keploy
 			// decided after that read (lateInTestMiss): the test this window
-			// opens for begins only after it, and made neither. An earlier
+			// opens for begins only after it, and made neither. In non-exact
+			// mode after CloseActiveTestWindow closed the previous test's
+			// window, any miss that landed in the gap before this test opened
+			// is cut-off post-response tail contamination (betweenTestsMiss or
+			// lateInTestMiss) and is never blamed on this test. An earlier
 			// set's test's call (earlierSetMiss) or a late startup call
 			// (beforeSetMiss / markedBeforeFirstTest) keeps its own wrap: a
 			// read unwraps one alone.
@@ -6688,6 +6729,12 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 				err = betweenTestsMiss{err}
 			case provenswitch.On() && madeInATestView(err):
 				err = lateInTestMiss{err}
+			case !provenswitch.On() && closedAfter != "":
+				if madeInATestView(err) {
+					err = lateInTestMiss{err}
+				} else {
+					err = betweenTestsMiss{err}
+				}
 			}
 			if !acc.addBounded(err, maxPendingMockErrors) {
 				p.missDroppedForRoom(err)
@@ -6698,6 +6745,10 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			w.missLoss.CompareAndSwap(nil, &missLostBetweenFull)
 		}
 	} else {
+		if w == &p.missWindow {
+			p.nonExactClosedTest = ""
+			p.nonExactWindowClosing.Store(false)
+		}
 		for _, err := range between {
 			if !acc.addBounded(asBeforeSet(err), maxPendingMockErrors) {
 				p.noteMissLost(err, missLostBeforeSetFull)
@@ -7107,6 +7158,9 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		if isBetween {
 			for i := first; i < len(errs); i++ {
 				errs[i].Between = true
+				if errs[i].Kind == "" {
+					errs[i].Kind = models.MissOutsideTest
+				}
 			}
 		}
 		if isEarlier {
@@ -7130,7 +7184,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// decided it only after that test's end was read. It is the set's
 		// too, never the reading test's. An earlier set's test's call
 		// (earlierSetMiss) is no call of this set's.
-		madeElsewhere := !isBefore && !isEarlier && endRead && provenswitch.On()
+		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.On() || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
 			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
 				errs[i].Late = true

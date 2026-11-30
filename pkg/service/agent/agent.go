@@ -1321,6 +1321,46 @@ func (a *Agent) ContinueTestErrorCapture(ctx context.Context) error {
 	return nil
 }
 
+// CloseActiveTestWindow ends testName's active per-test mock window in
+// non-exact replay mode as soon as SimulateRequest returns. It first settles
+// the calls already in flight when the answer came, while testName's per-test
+// pool still serves: such a call is the test's own (background only when
+// declared or learned), so its own recording answers it. Only then is the
+// per-test pool emptied (session/connection and startup pools stay intact),
+// before the next test opens, so a tail that starts after the settle misses
+// in the gap instead of reaching the next test's pool.
+func (a *Agent) CloseActiveTestWindow(ctx context.Context, testName string) error {
+	if testName != "" {
+		a.reachRunTest(testName, false)
+	}
+	if a.replaying() {
+		a.settleBeforeWindowClose(ctx, testName)
+	}
+	if c, ok := a.Proxy.(coreAgent.ActiveWindowCloser); ok {
+		c.CloseActiveTestWindow(testName)
+	}
+	return nil
+}
+
+// settleBeforeWindowClose waits for the calls already in flight at a
+// non-exact test window's close (CloseActiveTestWindow): by the kernel's
+// connection counts where they count, else by what the proxy holds.
+func (a *Agent) settleBeforeWindowClose(ctx context.Context, testName string) {
+	if a.countsCalls.Load() && a.countingLost() == nil {
+		if _, err := a.settleWindowClose(ctx); err != nil {
+			a.logger.Debug("non-exact window close settle ended before all calls drained",
+				zap.String("test", testName), zap.Error(err))
+		}
+		return
+	}
+	if ir, ok := a.Proxy.(coreAgent.InFlightReader); ok {
+		if err := a.waitProxyInFlight(ctx, ir); err != nil {
+			a.logger.Debug("non-exact window close in-flight drain ended",
+				zap.String("test", testName), zap.Error(err))
+		}
+	}
+}
+
 // collectAsyncMocks returns the async subset (Mock.IsAsync, i.e. Spec.Async != nil).
 func collectAsyncMocks(mocks []*models.Mock) []*models.Mock {
 	var out []*models.Mock

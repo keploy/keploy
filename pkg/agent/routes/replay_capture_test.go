@@ -56,3 +56,23 @@ func TestBeginTestErrorCaptureContinuesOnCarry(t *testing.T) {
 		})
 	}
 }
+
+type closeWindowSvc struct {
+	agent.Service
+	closed *[]string
+}
+
+func (s closeWindowSvc) CloseActiveTestWindow(_ context.Context, testName string) error {
+	*s.closed = append(*s.closed, testName)
+	return nil
+}
+
+func TestCloseActiveTestWindowRoute(t *testing.T) {
+	var closed []string
+	a := &Agent{logger: zap.NewNop(), svc: closeWindowSvc{closed: &closed}}
+	rec := httptest.NewRecorder()
+	a.CloseActiveTestWindow(rec, httptest.NewRequest(http.MethodPost, "/agent/test-window/close?test=test-1", nil))
+	if rec.Code != http.StatusOK || len(closed) != 1 || closed[0] != "test-1" {
+		t.Fatalf("status %d, closed %v; want 200 and [test-1]", rec.Code, closed)
+	}
+}

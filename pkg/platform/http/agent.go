@@ -5380,6 +5380,40 @@ func (a *AgentClient) ContinueTestErrorCapture(ctx context.Context) error {
 	return a.openTestErrorCapture(ctx, true)
 }
 
+// CloseActiveTestWindow asks the agent to close the active per-test mock window
+// in non-exact mode once testName's simulated request returns, settling
+// in-flight calls before the next test opens. An older agent without the route
+// returns 404 and is treated as a no-op.
+func (a *AgentClient) CloseActiveTestWindow(ctx context.Context, testName string) error {
+	endpoint := fmt.Sprintf("%s/test-window/close", a.conf.AgentURI())
+	if testName != "" {
+		endpoint += "?test=" + neturl.QueryEscape(testName)
+	}
+	req, err := newAgentRequest(ctx, "POST", endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %s", err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return fmt.Errorf("failed to close active test window: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil {
+			utils.LogError(a.logger, closeErr, "failed to close response body for close-active-test-window; safe to ignore once")
+		}
+	}()
+	if res.StatusCode == http.StatusNotFound {
+		return nil // older agent without the endpoint
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("close active test window returned status %d: %s", res.StatusCode, string(body))
+	}
+	return nil
+}
+
 func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) error {
 	url := fmt.Sprintf("%s/test-capture/begin", a.conf.AgentURI())
 	if carry {
