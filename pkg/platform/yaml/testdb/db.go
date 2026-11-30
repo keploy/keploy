@@ -1035,21 +1035,96 @@ func (ts *TestYaml) claimName(tcsPath string, tc *models.TestCase) (string, erro
 	return "", fmt.Errorf("failed to allocate a unique testcase name after %d attempts (last candidate %q)", maxNameClaimAttempts, lastName)
 }
 
+// PartialDeleteError is returned by DeleteTests when one or more test cases
+// could not be deleted. DeleteTests still attempts every requested test case:
+// Deleted holds the unique IDs that were removed (or were already absent),
+// Failed holds the unique IDs that could not be deleted, and Err joins every
+// underlying deletion error in input order.
+type PartialDeleteError struct {
+	Deleted []string
+	Failed  []string
+	Err     error
+}
+
+// Error returns the joined error string for every test case that could not be
+// deleted.
+func (e *PartialDeleteError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the joined underlying deletion errors so errors.Is and
+// errors.As match any individual failure.
+func (e *PartialDeleteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// DeletedTestCases returns a copy of the test case IDs deleted despite the
+// failure, allowing callers without a testdb import to inspect partial
+// deletions via errors.As on an interface.
+func (e *PartialDeleteError) DeletedTestCases() []string {
+	if e == nil || len(e.Deleted) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.Deleted...)
+}
+
+// FailedTestCases returns a copy of the test case IDs that could not be
+// deleted.
+func (e *PartialDeleteError) FailedTestCases() []string {
+	if e == nil || len(e.Failed) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.Failed...)
+}
+
 // DeleteTests deletes the test cases testCaseIDs from the test set testSetID.
 // A test case whose file is already gone is deleted (the set does not hold
-// it), so asking again for one a call deleted before it failed part way is
-// not an error. It stops at the first test case it cannot delete.
+// it), so asking again for one a prior call removed is not an error.
+// When one or more test cases cannot be deleted, DeleteTests keeps deleting
+// the remaining requested test cases and returns a *PartialDeleteError whose
+// Err joins every failure and whose Deleted slice lists every test case that
+// was removed (or already absent), so callers can update counts for exactly
+// those.
 func (ts *TestYaml) DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error {
 	path := filepath.Join(ts.TcsPath, testSetID, "tests")
+	seen := make(map[string]struct{}, len(testCaseIDs))
+	var deleted []string
+	var failed []string
+	var errs []error
 	for _, testCaseID := range testCaseIDs {
+		if _, dup := seen[testCaseID]; dup {
+			continue
+		}
+		seen[testCaseID] = struct{}{}
 		err := yaml.DeleteRecordingFileF(ts.logger, ts.TcsPath, path, testCaseID, ts.Format)
 		if errors.Is(err, fs.ErrNotExist) {
-			ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
+			if ts.logger != nil {
+				ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
+			}
+			deleted = append(deleted, testCaseID)
 			continue
 		}
 		if err != nil {
-			ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
-			return err
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.Error(err))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q: %w", testCaseID, err))
+			continue
+		}
+		deleted = append(deleted, testCaseID)
+	}
+	if len(errs) > 0 {
+		return &PartialDeleteError{
+			Deleted: deleted,
+			Failed:  failed,
+			Err:     errors.Join(errs...),
 		}
 	}
 	return nil

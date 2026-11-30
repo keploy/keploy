@@ -1329,20 +1329,61 @@ type testCaseDeleter interface {
 	DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error
 }
 
+// partialDeleteReporter is implemented by errors from a batch DeleteTests
+// call that kept deleting past a failure and reports the exact test case IDs
+// that were removed (or were already absent), so callers can update counts
+// without retrying every name one by one.
+type partialDeleteReporter interface {
+	DeletedTestCases() []string
+}
+
 // deleteRevoked deletes the revoked test cases names from the test set
 // setID in td, and returns those it deleted. It asks for them all in one
 // call, as a shared loss can revoke thousands and a store may make each call
-// a round trip; when that call fails, it deletes them one by one, so one
-// that cannot be deleted leaves the others deleted. A store's batch may stop
-// part way, so a name it reports gone (fs.ErrNotExist) on the retry counts
-// as deleted: it is not in the set. One that fails is left in the set, said
-// at WARN, and not returned.
+// a round trip. If that call fails with an error implementing
+// partialDeleteReporter, its reported deleted set is used directly and each
+// remaining name is warned once. Otherwise it falls back to deleting them one
+// by one, so one that cannot be deleted leaves the others deleted: a name a
+// store reports gone (fs.ErrNotExist) on the retry counts as deleted, while
+// one that fails is left in the set, said at WARN, and not returned.
 func deleteRevoked(ctx context.Context, logger *zap.Logger, td testCaseDeleter, setID string, names []string) map[string]struct{} {
 	deleted := make(map[string]struct{}, len(names))
 	err := td.DeleteTests(ctx, setID, names)
 	if err == nil {
 		for _, n := range names {
 			deleted[n] = struct{}{}
+		}
+		return deleted
+	}
+	var partial partialDeleteReporter
+	if errors.As(err, &partial) {
+		requested := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			requested[n] = struct{}{}
+		}
+		for _, n := range partial.DeletedTestCases() {
+			if _, ok := requested[n]; ok {
+				deleted[n] = struct{}{}
+			}
+		}
+		// err joins every failure of the batch, so it is said once: carried
+		// on each name's WARN it would repeat every other name's failure, and
+		// a shared loss that revokes thousands would log their square.
+		warned := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			if _, ok := deleted[n]; ok {
+				continue
+			}
+			if _, dup := warned[n]; dup {
+				continue
+			}
+			warned[n] = struct{}{}
+			logger.Warn("deferred-orphan revoke: failed to delete a capacity-orphaned test case; leaving it in the set",
+				zap.String("testSetID", setID), zap.String("testCase", n))
+		}
+		if len(warned) > 0 {
+			logger.Warn("deferred-orphan revoke: some capacity-orphaned test cases could not be deleted",
+				zap.String("testSetID", setID), zap.Int("count", len(warned)), zap.Error(err))
 		}
 		return deleted
 	}
