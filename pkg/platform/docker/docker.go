@@ -1034,11 +1034,25 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	// The launch is recorded by the app, which starts this service every time
 	// it runs compose (see App.withAgentToken in pkg/client/app). With no
 	// token to hand over there is no service: an agent started without one
-	// refuses to start anyway, and this error says why it has none.
+	// refuses to start anyway, and this error says why it has none. The one
+	// exception is the explicit opt-out (token.InsecureNoAuthEnv exactly
+	// "true" in this process's environment): its agent serves without a
+	// token, as one started directly with it does, so the service passes the
+	// opt-out on instead. A control plane that switched agent authentication
+	// off (k8s-proxy's keployAgentControlPlaneAuth=false) runs its compose
+	// stack's agent this way: it has no token to give it.
 	if _, err := requireAgentToken(); err != nil {
-		return nil, fmt.Errorf("the keploy agent service is not generated: %w", err)
+		switch v := os.Getenv(token.InsecureNoAuthEnv); v {
+		case "true":
+		case "":
+			return nil, fmt.Errorf("the keploy agent service is not generated: %w", err)
+		default:
+			return nil, fmt.Errorf("the keploy agent service is not generated: %w; %s is set to %q, and only \"true\" lets an agent without a control-plane token serve its API", err, token.InsecureNoAuthEnv, v)
+		}
+		envVars = append(envVars, token.InsecureNoAuthEnv)
+	} else {
+		envVars = append(envVars, token.Env)
 	}
-	envVars = append(envVars, token.Env)
 
 	// When the operator's keploy folder is resolved, bind-mount it into
 	// the agent container at /keploy-host and point KEPLOY_DEBUG_FILE at

@@ -335,3 +335,24 @@ func TestAgentHealthTicker_ReadinessDoesNotWaitOnTheCheck(t *testing.T) {
 	// may have this one's port.
 	<-probed
 }
+
+// An agent started under the explicit opt-out serves without a token on
+// purpose: it is not probed, and no failed handoff is reported.
+func TestVerifyControlPlaneGuarded_SkipsAnOptedOutAgent(t *testing.T) {
+	resetProbeOnce(t)
+	prev := optedOutOfAgentAuth
+	optedOutOfAgentAuth = func() bool { return true }
+	t.Cleanup(func() { optedOutOfAgentAuth = prev })
+
+	probed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probed = true
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	core, logs := observer.New(zap.ErrorLevel)
+	recordLaunch(t, srv.URL+"/agent")
+	verifyControlPlaneGuarded(context.Background(), zap.New(core), srv.URL+"/agent")
+	require.False(t, probed, "an opted-out agent was probed")
+	require.Zero(t, logs.Len(), "an opted-out agent was reported as a failed token handoff")
+}
