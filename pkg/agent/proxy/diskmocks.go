@@ -134,6 +134,18 @@ type DiskMocks struct {
 	beforeDecodes      atomic.Int64
 	loadBeforeCalls    atomic.Int64
 	loadAllCalls       atomic.Int64
+
+	// spilledMeta records (servedBytes, sha256) for each spilled response
+	// keyed by respOff, populated before elision in Add and attached on
+	// readAt so startup-served logging reports exact bytes and digest
+	// without re-reading disk blobs or growing diskEntry. Leaf lock.
+	spilledMetaMu sync.RWMutex
+	spilledMeta   map[int64]spilledRespMeta
+}
+
+type spilledRespMeta struct {
+	bytes  int64
+	digest [32]byte
 }
 
 // defaultStartupBandCacheBytes caps the decoded startup-band cache kept by
@@ -285,8 +297,12 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 	}
 
-	// Capture IsMessageDelivery before eliding a spilled response body.
+	// Capture IsMessageDelivery and response body digest before eliding a spilled response body.
 	isDelivery := models.IsMessageDelivery(m)
+	var spillMeta spilledRespMeta
+	if spill {
+		spillMeta.bytes, spillMeta.digest = models.ResponsePayloadDigest(m)
+	}
 
 	// Elide a spilled response for encoding, then restore (caller drops m anyway).
 	httpResp, mongoResp := m.Spec.HTTPResp, m.Spec.MongoResponses
@@ -307,6 +323,12 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			return fmt.Errorf("disk mocks: write response %q: %w", m.Name, err)
 		}
 		respOff, respLen = off, n
+		d.spilledMetaMu.Lock()
+		if d.spilledMeta == nil {
+			d.spilledMeta = make(map[int64]spilledRespMeta)
+		}
+		d.spilledMeta[respOff] = spillMeta
+		d.spilledMetaMu.Unlock()
 	}
 	off, n, err := d.writeLocked(rec)
 	if err != nil {
@@ -572,6 +594,12 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 		m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
 			return d.loadResponse(respOff, respLen)
 		})
+		d.spilledMetaMu.RLock()
+		meta, hasMeta := d.spilledMeta[respOff]
+		d.spilledMetaMu.RUnlock()
+		if hasMeta {
+			m.SetResponseDigest(meta.bytes, meta.digest)
+		}
 	}
 	return m, nil
 }
@@ -1382,6 +1410,9 @@ func (d *DiskMocks) Close() error {
 	d.mem = nil
 	d.fileBuf = nil
 	d.beforeCache = beforeBandCache{}
+	d.spilledMetaMu.Lock()
+	d.spilledMeta = nil
+	d.spilledMetaMu.Unlock()
 	var firstErr error
 	if d.f != nil {
 		if err := d.f.Close(); err != nil {

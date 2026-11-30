@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -132,6 +133,11 @@ type MockManager struct {
 	// lock). A name DeleteStartupMock removed stays until the next staging:
 	// that recording is never served again.
 	startupNames atomic.Pointer[map[string]struct{}]
+	// bootPhase is true while the manager has staged a set's initial
+	// pre-first-test boot pool and no test or scope has fired yet in this set.
+	// Read lock-free alongside startupNames in observeServed/observeServedCopy
+	// so every startup mock served emits one structured INFO log line.
+	bootPhase atomic.Bool
 	// startupShared is set while the startup tier may hold the session tier's
 	// own mocks — after a staging that filed them in both (see mirrorStartup)
 	// — and clear otherwise, so session updates pay for mirroring only then.
@@ -960,6 +966,7 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.bootPhase.Store(false)
 	m.unfilteredStaged.Store(false)
 	m.unfilteredDeleted.Store(false)
 	m.treesMu.Lock()
@@ -1428,6 +1435,9 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.scopeOpen = false
 	m.noteWindowStartLocked(start)
 	m.windowMu.Unlock()
+	if !start.IsZero() && !start.Equal(models.BaseTime) {
+		m.bootPhase.Store(false)
+	}
 	atomic.StoreUint64(&m.droppedOutOfWindow, 0)
 	m.signalWindowChange()
 }
@@ -2901,6 +2911,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 		// explicit startup slice may share mocks with it as well.
 		m.startupShared.Store(isInitialStaging || len(explicitStartup) > 0)
 	}
+	m.bootPhase.Store(isInitialStaging && !m.testFiredThisSet && !m.scopeFiredThisSet)
 	if isInitialStaging {
 		m.stagedStartupByKind = newStagedStartup
 		m.stagedStartupGen++
@@ -6689,6 +6700,7 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	if mock == nil || mock.Name == "" {
 		return
 	}
+	m.logStartupMockServed(mock)
 	m.noteServe(mock)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
@@ -6703,6 +6715,46 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 		(*f)(mock)
 		v.hear(mock)
 	}
+}
+
+// isStartupServeName reports whether a serve of the named mock belongs to the
+// startup pool/section or occurred during the pre-first-test boot window (under
+// both KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1). Lock-free (atomic loads only), so
+// it is safe to call from observeServed/observeServedCopy even while exact
+// serving holds roundLock.
+func (m *MockManager) isStartupServeName(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	if names := m.startupNames.Load(); names != nil {
+		if _, ok := (*names)[name]; ok {
+			return true
+		}
+	}
+	if v := m.exactView(); v != nil {
+		return !m.exact.fired.Load()
+	}
+	return m.bootPhase.Load()
+}
+
+// logStartupMockServed emits one structured INFO line per startup mock served
+// carrying name, kind, exact served_bytes, and sha256 digest of the served
+// response body (never plaintext).
+func (m *MockManager) logStartupMockServed(mock *models.Mock) {
+	if m == nil || m.logger == nil || mock == nil || !m.isStartupServeName(mock.Name) {
+		return
+	}
+	ce := m.logger.Check(zap.InfoLevel, "startup mock served")
+	if ce == nil {
+		return
+	}
+	servedBytes, sum := models.ResponsePayloadDigest(mock)
+	ce.Write(
+		zap.String("name", mock.Name),
+		zap.String("kind", string(mock.Kind)),
+		zap.Int64("served_bytes", servedBytes),
+		zap.String("digest", "sha256:"+hex.EncodeToString(sum[:])),
+	)
 }
 
 // SetServeClock makes m note every serve to c from now on (nil: none),
@@ -6730,6 +6782,18 @@ func (m *MockManager) noteServe(mock *models.Mock) {
 func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
+	}
+	if m.logger != nil && m.isStartupServeName(mock.Name) {
+		if ce := m.logger.Check(zap.InfoLevel, "startup mock served"); ce != nil {
+			cp := mock
+			servedBytes, sum := models.ResponsePayloadDigest(&cp)
+			ce.Write(
+				zap.String("name", cp.Name),
+				zap.String("kind", string(cp.Kind)),
+				zap.Int64("served_bytes", servedBytes),
+				zap.String("digest", "sha256:"+hex.EncodeToString(sum[:])),
+			)
+		}
 	}
 	// The serve clock (the switch off) reads a copy of its own, made only
 	// when it is set: reading the door's mock would move it to the heap.

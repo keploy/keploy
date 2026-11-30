@@ -258,10 +258,11 @@ type Mock struct {
 	// secret-protection obfuscator.
 	Noise []string `json:"Noise,omitempty" bson:"noise,omitempty" yaml:"noise,omitempty"`
 
-	// responseHydrator lazily loads an elided response (HTTPResp/MongoResponses)
-	// at serve time; set only for spilled per-test mocks by the agent disk store.
-	// Unexported so gob ignores it — never crosses the wire or a recording.
-	responseHydrator func() (*HTTPResp, []MongoResponse, error)
+	// spilled lazily loads an elided response (HTTPResp/MongoResponses) at
+	// serve time and carries pre-computed served-body byte length and digest;
+	// set only for spilled mocks by the agent disk store. Unexported so gob
+	// ignores it — never crosses the wire or a recording.
+	spilled *spilledResp
 
 	// storedSize is the bytes the agent's disk store keeps the mock in, its
 	// record and its parked response together, set by the store as it reads
@@ -290,7 +291,26 @@ func (m *Mock) MarkPooled() {
 
 // SetResponseHydrator installs the lazy response loader (agent disk-residency).
 func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)) {
-	m.responseHydrator = fn
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		if m.spilled == nil || !m.spilled.hasMeta {
+			m.spilled = nil
+			return
+		}
+		cp := *m.spilled
+		cp.hydrate = nil
+		m.spilled = &cp
+		return
+	}
+	next := &spilledResp{hydrate: fn}
+	if m.spilled != nil && m.spilled.hasMeta {
+		next.bytes = m.spilled.bytes
+		next.digest = m.spilled.digest
+		next.hasMeta = true
+	}
+	m.spilled = next
 }
 
 // SetStoredSize records the bytes the agent's disk store keeps m in: its
@@ -305,7 +325,9 @@ func (m *Mock) SetStoredSize(n int64) { m.storedSize = n }
 func (m *Mock) StoredSize() int64 { return m.storedSize }
 
 // HasSpilledResponse reports whether the response is elided (needs hydration).
-func (m *Mock) HasSpilledResponse() bool { return m.responseHydrator != nil }
+func (m *Mock) HasSpilledResponse() bool {
+	return m != nil && m.spilled != nil && m.spilled.hydrate != nil
+}
 
 // MarkMessageDelivery records that m carries a broker message delivery
 // (IsMessageDelivery), preserved when the agent's on-disk store spills m's
@@ -325,11 +347,10 @@ func (m *Mock) IsAsync() bool { return m.Spec.Async != nil }
 // HydrateResponse loads an elided response into Spec; no-op if not spilled, so
 // serve paths can call it unconditionally before reading the response.
 func (m *Mock) HydrateResponse() error {
-	fn := m.responseHydrator
-	if fn == nil {
+	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := fn()
+	httpResp, mongoResp, err := m.spilled.hydrate()
 	if err != nil {
 		return err
 	}
@@ -339,7 +360,7 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	m.responseHydrator = nil
+	m.spilled = nil
 	return nil
 }
 
@@ -1417,8 +1438,9 @@ func (m *Mock) DeepCopy() *Mock {
 	}
 	c.Spec.learned = m.Spec.learned.clone()
 
-	// Carry the loader so tree copies can still hydrate their elided response.
-	c.responseHydrator = m.responseHydrator
+	// Carry the loader and spilled-response metadata so tree copies can still
+	// hydrate their elided response and report its digest.
+	c.spilled = m.spilled
 	c.onDisk = m.onDisk
 	c.storedSize = m.storedSize
 

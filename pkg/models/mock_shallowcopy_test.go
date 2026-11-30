@@ -52,7 +52,7 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 	cv, mv := reflect.ValueOf(*c), reflect.ValueOf(*m)
 	for i := 0; i < cv.NumField(); i++ {
 		switch name := cv.Type().Field(i).Name; name {
-		case "pooled", "responseHydrator", "onDisk", "storedSize": // checked above
+		case "pooled", "spilled", "onDisk", "storedSize": // checked above
 		default:
 			if !reflect.DeepEqual(cv.Field(i).Interface(), mv.Field(i).Interface()) {
 				t.Errorf("field %s was not copied", name)
