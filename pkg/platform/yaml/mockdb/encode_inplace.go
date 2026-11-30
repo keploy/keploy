@@ -70,10 +70,14 @@ type mysqlSpecInPlace struct {
 }
 
 // encodeMockInPlace is what EncodeMock encodes mock to, as a value the YAML
-// encoder marshals in one pass; false for a kind it leaves to EncodeMock.
-func encodeMockInPlace(mock *models.Mock) (any, bool) {
-	if mock == nil || hasMapperForKind(mock.Kind) {
-		return nil, false
+// encoder marshals in one pass; false (with nil error) for a kind it leaves to
+// EncodeMock. A malformed spec returns a non-nil error rather than panicking.
+func encodeMockInPlace(mock *models.Mock) (any, bool, error) {
+	if mock == nil {
+		return nil, false, fmt.Errorf("%w: mock is nil", models.ErrMockMalformed)
+	}
+	if hasMapperForKind(mock.Kind) {
+		return nil, false, nil
 	}
 	doc := inPlaceDoc{
 		Version:      mock.Version,
@@ -105,24 +109,45 @@ func encodeMockInPlace(mock *models.Mock) (any, bool) {
 		}
 		doc.Spec = spec
 	case models.HTTP:
-		doc.Spec = httpSpecOf(mock)
+		spec, err := httpSpecOf(mock)
+		if err != nil {
+			return nil, false, err
+		}
+		doc.Spec = spec
 	case models.DNS:
 		doc.Spec = dnsSpecOf(mock)
 	case models.GENERIC:
 		doc.Spec = genericSpecOf(mock)
 	case models.GRPC_EXPORT:
-		doc.Spec = grpcSpecOf(mock)
+		spec, err := grpcSpecOf(mock)
+		if err != nil {
+			return nil, false, err
+		}
+		doc.Spec = spec
 	case models.HTTP2:
-		doc.Spec = http2SpecOf(mock)
+		spec, err := http2SpecOf(mock)
+		if err != nil {
+			return nil, false, err
+		}
+		doc.Spec = spec
 	default:
-		return nil, false
+		return nil, false, nil
 	}
-	return &doc, true
+	return &doc, true, nil
 }
 
-// The specs EncodeMock and encodeMockInPlace both write, built once.
+// The specs EncodeMock, EncodeMockJSON, and encodeMockInPlace write, built once.
 
-func httpSpecOf(mock *models.Mock) models.HTTPSchema {
+func httpSpecOf(mock *models.Mock) (models.HTTPSchema, error) {
+	if mock == nil {
+		return models.HTTPSchema{}, fmt.Errorf("%w: mock is nil", models.ErrMockMalformed)
+	}
+	if mock.Spec.HTTPReq == nil {
+		return models.HTTPSchema{}, fmt.Errorf("%w: %s mock %q has nil Spec.HTTPReq", models.ErrMockMalformed, mock.Kind, mock.Name)
+	}
+	if mock.Spec.HTTPResp == nil {
+		return models.HTTPSchema{}, fmt.Errorf("%w: %s mock %q has nil Spec.HTTPResp", models.ErrMockMalformed, mock.Kind, mock.Name)
+	}
 	return models.HTTPSchema{
 		Metadata:         mock.Spec.Metadata,
 		Request:          *mock.Spec.HTTPReq,
@@ -131,10 +156,13 @@ func httpSpecOf(mock *models.Mock) models.HTTPSchema {
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
 		Fault:            mock.Spec.Fault,
-	}
+	}, nil
 }
 
 func dnsSpecOf(mock *models.Mock) models.DNSSchema {
+	if mock == nil {
+		return models.DNSSchema{}
+	}
 	var req models.DNSReq
 	if mock.Spec.DNSReq != nil {
 		req = *mock.Spec.DNSReq
@@ -153,6 +181,9 @@ func dnsSpecOf(mock *models.Mock) models.DNSSchema {
 }
 
 func genericSpecOf(mock *models.Mock) models.GenericSchema {
+	if mock == nil {
+		return models.GenericSchema{}
+	}
 	return models.GenericSchema{
 		Metadata:         mock.Spec.Metadata,
 		GenericRequests:  mock.Spec.GenericRequests,
@@ -162,7 +193,16 @@ func genericSpecOf(mock *models.Mock) models.GenericSchema {
 	}
 }
 
-func grpcSpecOf(mock *models.Mock) models.GrpcSpec {
+func grpcSpecOf(mock *models.Mock) (models.GrpcSpec, error) {
+	if mock == nil {
+		return models.GrpcSpec{}, fmt.Errorf("%w: mock is nil", models.ErrMockMalformed)
+	}
+	if mock.Spec.GRPCReq == nil {
+		return models.GrpcSpec{}, fmt.Errorf("%w: %s mock %q has nil Spec.GRPCReq", models.ErrMockMalformed, mock.Kind, mock.Name)
+	}
+	if mock.Spec.GRPCResp == nil {
+		return models.GrpcSpec{}, fmt.Errorf("%w: %s mock %q has nil Spec.GRPCResp", models.ErrMockMalformed, mock.Kind, mock.Name)
+	}
 	return models.GrpcSpec{
 		Metadata:         mock.Spec.Metadata,
 		GrpcReq:          *mock.Spec.GRPCReq,
@@ -170,26 +210,27 @@ func grpcSpecOf(mock *models.Mock) models.GrpcSpec {
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
 		Fault:            mock.Spec.Fault,
-	}
+	}, nil
 }
 
-func http2SpecOf(mock *models.Mock) models.HTTP2Schema {
-	var req models.HTTP2Req
-	if mock.Spec.HTTP2Req != nil {
-		req = *mock.Spec.HTTP2Req
+func http2SpecOf(mock *models.Mock) (models.HTTP2Schema, error) {
+	if mock == nil {
+		return models.HTTP2Schema{}, fmt.Errorf("%w: mock is nil", models.ErrMockMalformed)
 	}
-	var resp models.HTTP2Resp
-	if mock.Spec.HTTP2Resp != nil {
-		resp = *mock.Spec.HTTP2Resp
+	if mock.Spec.HTTP2Req == nil {
+		return models.HTTP2Schema{}, fmt.Errorf("%w: %s mock %q has nil Spec.HTTP2Req", models.ErrMockMalformed, mock.Kind, mock.Name)
+	}
+	if mock.Spec.HTTP2Resp == nil {
+		return models.HTTP2Schema{}, fmt.Errorf("%w: %s mock %q has nil Spec.HTTP2Resp", models.ErrMockMalformed, mock.Kind, mock.Name)
 	}
 	return models.HTTP2Schema{
 		Metadata:         mock.Spec.Metadata,
-		Request:          req,
-		Response:         resp,
+		Request:          *mock.Spec.HTTP2Req,
+		Response:         *mock.Spec.HTTP2Resp,
 		Created:          mock.Spec.Created,
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
-	}
+	}, nil
 }
 
 // encodeYAMLDoc marshals v into buf as one YAML document. yaml.v3 panics on a

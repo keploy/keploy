@@ -969,6 +969,15 @@ func (p *PreparedMock) Dir() string { return p.mockPath }
 // first. It names mocks in the order it is called. An error is the insert's:
 // WritePrepared returns it.
 func (ys *MockYaml) PrepareMock(ctx context.Context, mock *models.Mock, testSetID string) *PreparedMock {
+	if mock == nil {
+		err := fmt.Errorf("%w: %w: mock is nil", models.ErrMockEncode, models.ErrMockMalformed)
+		if ys.Logger != nil {
+			ys.Logger.Warn("refusing to write a malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.Error(err))
+		}
+		return &PreparedMock{logger: ys.Logger, err: err}
+	}
 	// Preserve deterministic mock-rt-<hash> names on deduplicated session
 	// read-through mocks so they stay stable across rollovers and never
 	// collide with the recorder's sequential mock-<N> namespace.
@@ -978,6 +987,22 @@ func (ys *MockYaml) PrepareMock(ctx context.Context, mock *models.Mock, testSetI
 	p := &PreparedMock{mock: mock, mockPath: filepath.Join(ys.MockPath, testSetID), mockFileName: ys.MockName, logger: ys.Logger}
 	if p.mockFileName == "" {
 		p.mockFileName = "mocks"
+	}
+	// A malformed mock missing its kind-specific request or response spec is
+	// refused across every format (YAML, JSON, gob) before encoding, so no
+	// encoder can dereference a nil spec pointer and no corrupt record reaches
+	// disk. Refused as ErrMockEncode + ErrMockMalformed, the recorder counts it
+	// under CaptureWarningMalformedMock and revokes its owning test.
+	if err := mock.ValidateSpec(); err != nil {
+		if ys.Logger != nil {
+			ys.Logger.Warn("refusing to write a malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.String("mock_name", mock.Name),
+				zap.String("mock_kind", string(mock.Kind)),
+				zap.Error(err))
+		}
+		p.err = fmt.Errorf("%w: %w", models.ErrMockEncode, err)
+		return p
 	}
 	// A fault on a call of any kind but HTTP is refused in every format
 	// (faultDropped): a text document of that kind, written by EncodeMock or
@@ -1198,7 +1223,11 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 		// Either way the document is made in memory first: marshaling in
 		// place can fail partway (a value YAML cannot marshal), and what the
 		// emitter had streamed by then would be half a document in the file.
-		if v, inPlace := encodeMockInPlace(mock); inPlace {
+		v, inPlace, err := encodeMockInPlace(mock)
+		if err != nil {
+			return fmt.Errorf("%w (yaml): %w", models.ErrMockEncode, err)
+		}
+		if inPlace {
 			// A mock that holds a string a block scalar cannot carry is
 			// written with it double-quoted (yaml.EncodeQuoted): as the
 			// literal block yaml.v3 picks, it would not read back, and
@@ -2536,7 +2565,15 @@ func (ys *MockYaml) GetHTTPMocks(ctx context.Context, testSetID string, mockPath
 
 	var httpMocks []*models.HTTPDoc
 	for _, mock := range tcsMocks {
-		if mock.Kind != "Http" {
+		if mock == nil || mock.Kind != models.HTTP {
+			continue
+		}
+		if mock.Spec.HTTPReq == nil || mock.Spec.HTTPResp == nil {
+			if ys.Logger != nil {
+				ys.Logger.Warn("skipping malformed HTTP mock without request or response spec",
+					zap.String("warningCode", models.CaptureWarningMalformedMock),
+					zap.String("mock_name", mock.Name))
+			}
 			continue
 		}
 		var httpMock models.HTTPDoc

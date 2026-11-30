@@ -727,6 +727,15 @@ const leftOutRefusedAtStop = supervisor.LeftOutRefusedAtStop
 // handed over (EmitMockOutcome), which counted it. A recordOne representative
 // lost so is not one: its caller gives its mark back (ptMark.giveBack).
 func emitV2(sess *supervisor.Session, logger *zap.Logger, m *models.Mock) (lost bool) {
+	if err := m.ValidateSpec(); err != nil {
+		if logger != nil {
+			logger.Warn("V2 HTTP record: refusing to emit malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.Error(err))
+		}
+		sess.ReportLeftOut(m, "malformed HTTP mock: "+err.Error())
+		return true
+	}
 	if c := sess.Ctx; sess.RouteMocksViaSyncMock || (c != nil && c.Err() != nil) {
 		lost, _ = sess.EmitMockOutcome(m, true)
 		return lost

@@ -548,6 +548,16 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 	// scope time window.
 	newMock.SourcePID = opts.SrcPid
 
+	if err := newMock.ValidateSpec(); err != nil {
+		if h.Logger != nil {
+			h.Logger.Warn("HTTP record: refusing to emit malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.Error(err))
+		}
+		recordOne.giveBack()
+		return nil
+	}
+
 	if mgr := syncMock.FromContextOrGlobal(ctx); mgr != nil {
 		// Route HTTP mocks through the sync manager. The manager uses its
 		// internal first-request state to decide whether to buffer or forward

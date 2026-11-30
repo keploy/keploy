@@ -863,6 +863,11 @@ type Recorder struct {
 	// (utils.DrainErrGroupProgress).
 	frameProgress atomic.Uint64
 
+	// malformedMockCount counts malformed mocks refused during recording
+	// (models.ErrMockMalformed / nil mock frame) so callers and tests can read
+	// the exact refusal count alongside the structured capture-warning logs.
+	malformedMockCount atomic.Int64
+
 	// frameQuiet is how long a frame stream must go without delivering
 	// anything captured before the stop for its drain to ask the agent what
 	// it still holds (forwardUntilDrained); zero means mappingIdleGrace. A
@@ -1308,6 +1313,15 @@ func (r *Recorder) frameQuietGrace() time.Duration {
 		return r.frameQuiet
 	}
 	return mappingIdleGrace
+}
+
+// MalformedMockCount returns the number of malformed mocks refused by this
+// recorder under models.CaptureWarningMalformedMock. Nil-safe.
+func (r *Recorder) MalformedMockCount() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.malformedMockCount.Load()
 }
 
 // RegisterCleanup appends a shutdown callback that Recorder.Start's
@@ -2027,6 +2041,8 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// the consumer below), and a skipped mock must never be silent — these feed
 	// the teardown log and the RecordedTestSuite telemetry.
 	var droppedMockCount = 0
+	var malformedMockCount = 0
+	var malformedMockKinds = make(map[string]int)
 	// shortPoolByTest maps a test name to how many of its mocks never
 	// correlated, i.e. tests persisted with an INCOMPLETE mock set (see the
 	// fateUnknown branch in addSettled). Unlike a dropped mock this does not
@@ -2573,6 +2589,11 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			for k, v := range droppedMockKinds {
 				droppedKindSnapshot[k] = v
 			}
+			malformedSnapshot := malformedMockCount
+			malformedKindSnapshot := make(map[string]int, len(malformedMockKinds))
+			for k, v := range malformedMockKinds {
+				malformedKindSnapshot[k] = v
+			}
 			mockCountMapMu.Unlock()
 			// Say it on the way out too, so an operator sees the holes even with
 			// telemetry disabled.
@@ -2598,6 +2619,13 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					zap.String("testSetID", newTestSetID),
 					zap.String("next_step", "check byKind: an unencodable payload is a parser/encoder bug worth reporting; drops during shutdown are usually I/O and re-recording recovers them"))
 			}
+			if malformedSnapshot > 0 {
+				r.logger.Warn("recording refused malformed mocks; the tests that owned them were revoked",
+					zap.String("warningCode", models.CaptureWarningMalformedMock),
+					zap.Int("count", malformedSnapshot),
+					zap.Any("byKind", malformedKindSnapshot),
+					zap.String("testSetID", newTestSetID))
+			}
 			if refusedSnapshot > 0 {
 				r.logger.Warn("recording finished without the test cases the store refused: their bodies cannot be stored in this format, and each is said above",
 					zap.Int("testCasesRefused", refusedSnapshot),
@@ -2613,6 +2641,10 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if droppedSnapshot > 0 {
 				suiteMeta["mocks-dropped"] = droppedSnapshot
 				suiteMeta["mocks-dropped-by-kind"] = droppedKindSnapshot
+			}
+			if malformedSnapshot > 0 {
+				suiteMeta["capture-warning-"+models.CaptureWarningMalformedMock] = malformedSnapshot
+				suiteMeta["capture-warning-"+models.CaptureWarningMalformedMock+"-by-kind"] = malformedKindSnapshot
 			}
 			// Gated separately from the drops. The motivating case for these two
 			// is a mock the agent names in a mapping but never sends, with a
@@ -3319,14 +3351,37 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					// recorded so far: one gzip response body ended a 46-hour
 					// production recording exactly this way. Drop the one mock
 					// and keep recording.
+					malformed := errors.Is(err, models.ErrMockMalformed)
 					mockCountMapMu.Lock()
 					droppedMockCount++
 					droppedMockKinds[mock.GetKind()]++
 					dropped := droppedMockCount
+					var malformedCount int
+					if malformed {
+						malformedMockCount++
+						malformedMockKinds[mock.GetKind()]++
+						malformedCount = malformedMockCount
+					}
 					mockCountMapMu.Unlock()
+					if malformed {
+						r.malformedMockCount.Add(1)
+					}
 					// Tell the mapping consumer so it revokes the owning test
 					// instead of recording it short.
 					tracked := dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						if malformedCount == 1 || malformedCount%100 == 0 {
+							r.logger.Warn("refusing malformed mock and continuing to record; the test that owns it is revoked",
+								zap.String("warningCode", models.CaptureWarningMalformedMock),
+								zap.Int("count", malformedCount),
+								zap.String("mockName", mock.Name),
+								zap.String("mockKind", mock.GetKind()),
+								zap.String("testSetID", set.id),
+								zap.Bool("ownerRevocable", tracked),
+								zap.Error(err))
+						}
+						return
+					}
 					// Loud on the first, then sampled: a recording that quietly
 					// grows holes is worse than one that dies, so this must stay
 					// visible without drowning the log on a systematic failure.
@@ -3429,6 +3484,24 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				break
 			}
 			r.frameProgress.Add(1)
+			if mock == nil {
+				mockCountMapMu.Lock()
+				droppedMockCount++
+				droppedMockKinds["<nil>"]++
+				malformedMockCount++
+				malformedMockKinds["<nil>"]++
+				malformedCount := malformedMockCount
+				mockCountMapMu.Unlock()
+				r.malformedMockCount.Add(1)
+				if malformedCount == 1 || malformedCount%100 == 0 {
+					r.logger.Warn("refusing nil mock frame and continuing to record",
+						zap.String("warningCode", models.CaptureWarningMalformedMock),
+						zap.Int("count", malformedCount),
+						zap.String("mockKind", "<nil>"),
+						zap.String("testSetID", newTestSetID))
+				}
+				continue
+			}
 			// Deferred-orphan revoke: a reserved-Kind control frame, NOT a mock.
 			// Divert it into the revoke set (applied at finalize) BEFORE any
 			// domain-extraction / hook / InsertMock / correlation work — it
@@ -3902,10 +3975,19 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 		defer frameDrained()
 		defer cancel()
 		opts := drainOpts[*models.Mock]{
-			capturedAt: func(m *models.Mock) time.Time { return m.Spec.ReqTimestampMock },
+			capturedAt: func(m *models.Mock) time.Time {
+				if m == nil {
+					return time.Time{}
+				}
+				return m.Spec.ReqTimestampMock
+			},
 			dropped: func(m *models.Mock) {
+				name := "<nil>"
+				if m != nil {
+					name = m.Name
+				}
 				r.logger.Warn("dropped a mock: recording stopped before any consumer started, so there is nothing left to persist it",
-					zap.String("mockName", m.Name),
+					zap.String("mockName", name),
 					zap.String("next_step", "this mock was captured but not written; re-record the test set if you need it"))
 			},
 			closeStream: cancel,

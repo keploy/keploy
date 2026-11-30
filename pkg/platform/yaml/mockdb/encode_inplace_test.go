@@ -108,9 +108,9 @@ func writeYAML(t *testing.T, dir string, mocks []*models.Mock) []byte {
 func TestEncodeMockInPlaceWritesWhatEncodeMockWrites(t *testing.T) {
 	for _, m := range inPlaceCorpus(t) {
 		m.Name = "mock-x"
-		inPlace, ok := encodeMockInPlace(m)
-		if !ok {
-			t.Fatalf("kind %s is not written in place", m.Kind)
+		inPlace, ok, err := encodeMockInPlace(m)
+		if err != nil || !ok {
+			t.Fatalf("kind %s is not written in place (ok=%v err=%v)", m.Kind, ok, err)
 		}
 		var got, want bytes.Buffer
 		enc := yamlLib.NewEncoder(&got)
@@ -169,7 +169,10 @@ func TestInsertMockWritesAMySQLMockInOnePass(t *testing.T) {
 		})
 	}
 	inPlace := allocs(func(w io.Writer) error {
-		v, ok := encodeMockInPlace(rows)
+		v, ok, err := encodeMockInPlace(rows)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			return errors.New("not written in place")
 		}
@@ -508,7 +511,10 @@ func TestEncodeQuotedWritesTheLanesMocksAsTheOnePassWriteDoes(t *testing.T) {
 		return ms[0]
 	}
 	for _, m := range inPlaceCorpus(t) {
-		v, _ := encodeMockInPlace(m)
+		v, _, err := encodeMockInPlace(m)
+		if err != nil {
+			t.Fatalf("%s %s: encodeMockInPlace: %v", m.Kind, m.Name, err)
+		}
 		if yaml.NeedsQuoting(v) {
 			t.Fatalf("%s %s: sent through EncodeQuoted, and it holds no string a block scalar cannot carry", m.Kind, m.Name)
 		}
@@ -558,9 +564,9 @@ func TestInsertMockInPlaceKeepsRecordedHeaderLines(t *testing.T) {
 						Body: `{"ok":true}`, Timestamp: at},
 					ReqTimestampMock: at, ResTimestampMock: at,
 				}}
-			v, inPlace := encodeMockInPlace(m)
-			if !inPlace {
-				t.Fatal("an HTTP mock is not written in place")
+			v, inPlace, err := encodeMockInPlace(m)
+			if err != nil || !inPlace {
+				t.Fatalf("an HTTP mock is not written in place (inPlace=%v err=%v)", inPlace, err)
 			}
 			if got := yaml.NeedsQuoting(v); got != quoted {
 				t.Fatalf("NeedsQuoting = %v, want %v: the case does not take the write path it names", got, quoted)
