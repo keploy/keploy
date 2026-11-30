@@ -583,6 +583,56 @@ func TestAChunkSetAsideHoldsTheCaptureWatermark(t *testing.T) {
 	}
 }
 
+// A set-aside chunk stays in tee.awaiting while Config.OnCarried runs in
+// settle, so the capture watermark cannot call its window settled before the
+// chunk has been told of (even if the parser already consumed it off the tee
+// queue).
+func TestAChunkSetAsideIsToldOfBeforeItLeavesAwaiting(t *testing.T) {
+	bg := context.Background()
+	stamp := time.Unix(100, 0)
+	h := newTookHarness(finned(0))
+
+	type observation struct {
+		awaitingLen int
+		firstOK     bool
+		firstReadAt time.Time
+	}
+	var obsMu sync.Mutex
+	var observations []observation
+	h.r.cfg.OnCarried = func(_ fakeconn.Direction, _ time.Time, _ bool, _ int64) {
+		first, ok := h.t.firstAwaiting()
+		n := h.t.awaitingLen()
+		obsMu.Lock()
+		observations = append(observations, observation{
+			awaitingLen: n,
+			firstOK:     ok,
+			firstReadAt: first.ReadAt,
+		})
+		obsMu.Unlock()
+	}
+
+	finBefore, from := h.r.clientFINBefore()
+	if f := h.r.destWritten(bg, h.t, &h.seq, fakeconn.Chunk{Dir: fakeconn.FromDest, Bytes: []byte("one"), ReadAt: stamp}, finBefore, from, ""); f != fateAwaiting {
+		t.Fatalf("fate %d, want set aside", f)
+	}
+	h.sock.set(finned(1))
+	h.settled(t)
+
+	obsMu.Lock()
+	got := append([]observation(nil), observations...)
+	obsMu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("OnCarried ran %d times, want 1", len(got))
+	}
+	if !got[0].firstOK || got[0].awaitingLen != 1 || !got[0].firstReadAt.Equal(stamp) {
+		t.Fatalf("during OnCarried: awaitingLen=%d firstOK=%v firstReadAt=%v, want chunk %v still in awaiting",
+			got[0].awaitingLen, got[0].firstOK, got[0].firstReadAt, stamp)
+	}
+	if n := h.t.awaitingLen(); n != 0 {
+		t.Fatalf("awaitingLen after settle = %d, want 0", n)
+	}
+}
+
 // lockedLooks is a client socket that notes, at each look, whether the relay's
 // finMu was free: the forwarders' looks (clientFINRead, clientFINBefore) take
 // it, so they never run at once on the socket's shared answer.
