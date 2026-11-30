@@ -1436,9 +1436,10 @@ const outQueueSharedRoom int64 = 16 << 20
 // any destination's, a new one's too, so it counts as before the first. An
 // answer the client never read serves no test.
 func (m *SyncMockManager) servedToAnyTest(mock *models.Mock, owner string) bool {
-	// Defence in depth: async-lane mocks are excluded from per-test leave-out
-	// spans even if tagged IsStartup, and do not claim outQueueSharedRoom.
-	if owner != "" || mock.IsUndelivered() || mock.TestModeInfo.IsAsyncLane {
+	// Defence in depth: async-lane and open-at-stop mocks are excluded from
+	// per-test leave-out spans even if tagged IsStartup, and do not claim
+	// outQueueSharedRoom.
+	if owner != "" || mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane {
 		return false
 	}
 	req := mock.Spec.ReqTimestampMock
@@ -2518,10 +2519,11 @@ func (m *SyncMockManager) countDrop(mock *models.Mock, owner string, epoch uint6
 // the test's whose window it was requested in: leaveOutOver leaves out those
 // whose window holds its request instead.
 func (m *SyncMockManager) leaveOutAfter(mock *models.Mock, owner string, epoch uint64, why string) leftOut {
-	// An async-lane egress mock is excluded from per-test mappings and drop
-	// revocations (matching record.go settleMock fateExcluded): losing one
-	// must never open the shared leave-out span or revoke overlapping tests.
-	if why == string(MockDroppedOutputClosed) || owner != "" || mock.IsUndelivered() || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
+	// An async-lane or open-at-stop egress mock is excluded from per-test
+	// mappings and drop revocations (matching record.go settleMock
+	// fateExcluded): losing one must never open the shared leave-out span or
+	// revoke overlapping tests.
+	if why == string(MockDroppedOutputClosed) || owner != "" || mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
 		return leftOut{}
 	}
 	if !m.servedToAnyTest(mock, owner) {
@@ -2660,9 +2662,10 @@ const staleCutoffWhy = "the buffer's stale cutoff: a per-test mock more than 7 s
 // an unread answer, or one no test needs (neededByNone), leaves out none.
 // shared says it was one any test may need.
 func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named func(string)) (left leftOut, shared bool) {
-	// Defence in depth: callers preserve async-lane mocks before stale-cut
-	// eviction, so keep the invariant here that one never leaves out tests.
-	if mock.IsUndelivered() || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
+	// Defence in depth: callers preserve async-lane and open-at-stop mocks
+	// before stale-cut eviction, so keep the invariant here that one never
+	// leaves out tests.
+	if mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
 		return leftOut{}, false
 	}
 	if m.servedToAnyTest(mock, "") {
@@ -4391,6 +4394,16 @@ func withLate(late map[string][]string, test string, mock *models.Mock) map[stri
 	return late
 }
 
+// isOpenAtStopMock reports whether mock records a call still waiting for its
+// first response byte when recording stopped (Fault.OpenAtStop). Such mocks
+// are owned by the stop rather than any single test window: syncMock flushes
+// them verbatim even after StartupMockTestCaseWindow has elapsed and preserves
+// them across per-test reapers, without triggering shared leave-outs if one is
+// dropped under output pressure.
+func isOpenAtStopMock(mock *models.Mock) bool {
+	return mock != nil && mock.Spec.Fault != nil && mock.Spec.Fault.OpenAtStop
+}
+
 // flushTakeLocked is what the next FlushOwnedWindows does with mock, and the
 // windows it does it by (ownerOrSharedLocked). BacklogBefore asks it too: what
 // a flush will take is still to be handed on. Caller holds m.mu.
@@ -4398,7 +4411,7 @@ func (m *SyncMockManager) flushTakeLocked(mock *models.Mock) (take flushTake, w 
 	// A mock reusable only by its recorder's statement (a MySQL SET, BEGIN or
 	// COMMIT; models.Mock.ReusableByStatementOnly) is attributed as a per-test
 	// mock is: owned by its window, pruned with a duplicate's.
-	if attributedReusable(mock) || isAsyncPreserved(mock) {
+	if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 		return flushReusable, w, shared, false
 	}
 	w, ok, shared, behind := m.ownerOrSharedLocked(mock.Spec.ReqTimestampMock)
@@ -6138,7 +6151,7 @@ func (m *SyncMockManager) pressureActiveAtLocked(t time.Time) bool {
 // serves after the pause are recorded, and they need it. Nil and an unknown
 // request time keep the mock. Caller holds m.mu.
 func (m *SyncMockManager) lostToPressureLocked(mock *models.Mock) bool {
-	if mock == nil || mock.TestModeInfo.Lifetime != models.LifetimePerTest || isAsyncPreserved(mock) {
+	if mock == nil || mock.TestModeInfo.Lifetime != models.LifetimePerTest || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 		return false
 	}
 	return m.pressureActiveAtLocked(mock.Spec.ReqTimestampMock)
@@ -6893,7 +6906,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// as a per-test mock is: owned by its window and mapped to its test,
 		// and pruned with a duplicate's window, as before lifetimes were
 		// stated. The statement decides how a replay serves it.
-		if attributedReusable(mock) || isAsyncPreserved(mock) {
+		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 			if !outChanBound {
 				m.buffer[keepIdx] = mock
 				keepIdx++
@@ -7383,7 +7396,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// otherwise retain for a later drain. Owned by no specific test →
 		// owner "". One reusable only by its recorder's statement is the
 		// duplicate's debris like its per-test mocks (ReusableByStatementOnly).
-		if attributedReusable(mock) || isAsyncPreserved(mock) {
+		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 			if outChanBound {
 				mocksToSend = append(mocksToSend, ownedMock{mock: mock})
 				continue

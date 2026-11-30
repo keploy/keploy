@@ -1,0 +1,193 @@
+package manager
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+)
+
+func makeOpenAtStopHTTP1Mock(name string, reqAt time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "Http"},
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("GET"),
+				URL:    "http://config.internal/v1/watch?watch=true",
+			},
+			Fault: &models.Fault{
+				Kind:       models.FaultTimeout,
+				OpenAtStop: true,
+			},
+			ReqTimestampMock: reqAt,
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimePerTest,
+		},
+	}
+}
+
+func makeOpenAtStopHTTP2Mock(name string, reqAt time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.HTTP2,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "Http2"},
+			HTTP2Req: &models.HTTP2Req{
+				Method:    "GET",
+				URL:       "/v1/buckets/app/values?watch=true",
+				Authority: "config.internal:8443",
+				Scheme:    "https",
+			},
+			Fault: &models.Fault{
+				Kind:       models.FaultTimeout,
+				OpenAtStop: true,
+			},
+			ReqTimestampMock: reqAt,
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimePerTest,
+		},
+	}
+}
+
+func drainMocksFromChan(ch <-chan *models.Mock, want int, timeout time.Duration) []*models.Mock {
+	out := make([]*models.Mock, 0, want)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for len(out) < want {
+		select {
+		case m, ok := <-ch:
+			if !ok {
+				return out
+			}
+			out = append(out, m)
+		case <-timer.C:
+			return out
+		}
+	}
+	return out
+}
+
+// TestOpenAtStopMocksFlushPastStartupWindow verifies that LifetimePerTest
+// HTTP/1 and HTTP/2 OpenAtStop mocks whose ReqTimestampMock lies outside all
+// resolved test windows are still flushed verbatim (with their names intact)
+// after StartupMockTestCaseWindow (5) kept test windows have resolved, in both
+// KEPLOY_PROVEN modes.
+func TestOpenAtStopMocksFlushPastStartupWindow(t *testing.T) {
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			outCh := make(chan *models.Mock, 32)
+			mgr := New(nil)
+			mgr.SetOutputChannel(outCh)
+			t.Cleanup(func() { mgr.CloseOutChan() })
+
+			base := time.Now().Add(-30 * time.Second).Truncate(time.Millisecond)
+			// Resolve 7 kept test windows (> StartupMockTestCaseWindow = 5).
+			for i := 1; i <= 7; i++ {
+				wStart := base.Add(time.Duration(i*2) * time.Second)
+				wEnd := wStart.Add(500 * time.Millisecond)
+				mgr.ResolveRange(wStart, wEnd, fmt.Sprintf("test-%d", i), true, true)
+			}
+
+			// Emit open-at-stop HTTP/1 and HTTP/2 watches outside every
+			// resolved test window (one started after test-7, one between
+			// test-6 and test-7) as happens when NoteStop wakes open watches.
+			h1 := makeOpenAtStopHTTP1Mock("open-http1-watch", base.Add(16*time.Second))
+			h2 := makeOpenAtStopHTTP2Mock("open-http2-watch", base.Add(13*time.Second))
+			mgr.AddMock(h1)
+			mgr.AddMock(h2)
+			mgr.NoteStop(base.Add(20 * time.Second))
+			mgr.FlushOwnedWindows()
+
+			got := drainMocksFromChan(outCh, 2, 2*time.Second)
+			if len(got) != 2 {
+				t.Fatalf("flushed %d open-at-stop mocks past startup window, want 2", len(got))
+			}
+			names := map[string]bool{}
+			for _, m := range got {
+				if m.Spec.Fault == nil || !m.Spec.Fault.OpenAtStop {
+					t.Fatalf("mock %q lost Fault.OpenAtStop", m.Name)
+				}
+				names[m.Name] = true
+			}
+			if !names["open-http1-watch"] || !names["open-http2-watch"] {
+				t.Fatalf("flushed mock names = %v, want open-http1-watch and open-http2-watch", names)
+			}
+		})
+	}
+}
+
+// TestOpenAtStopMocksSurviveDuplicateWindowAndDeleteBefore verifies that
+// per-test reapers (duplicate keep=false ResolveRange and
+// DeleteMocksStrictlyBefore) flush OpenAtStop mocks instead of pruning them.
+func TestOpenAtStopMocksSurviveDuplicateWindowAndDeleteBefore(t *testing.T) {
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			outCh := make(chan *models.Mock, 32)
+			mgr := New(nil)
+			mgr.SetOutputChannel(outCh)
+			t.Cleanup(func() { mgr.CloseOutChan() })
+
+			base := time.Now().Add(-30 * time.Second).Truncate(time.Millisecond)
+			for i := 1; i <= 6; i++ {
+				wStart := base.Add(time.Duration(i*2) * time.Second)
+				mgr.ResolveRange(wStart, wStart.Add(500*time.Millisecond), fmt.Sprintf("test-%d", i), true, true)
+			}
+
+			dupStart := base.Add(20 * time.Second)
+			dupEnd := dupStart.Add(time.Second)
+			inDup := makeOpenAtStopHTTP1Mock("open-in-dup", dupStart.Add(200*time.Millisecond))
+			mgr.AddMock(inDup)
+			mgr.ResolveRange(dupStart, dupEnd, "dup-test", false, false)
+
+			oldWatch := makeOpenAtStopHTTP2Mock("open-before-cutoff", base.Add(15*time.Second))
+			mgr.AddMock(oldWatch)
+			mgr.DeleteMocksStrictlyBefore(base.Add(25 * time.Second))
+
+			got := drainMocksFromChan(outCh, 2, 2*time.Second)
+			if len(got) != 2 {
+				t.Fatalf("preserved %d open-at-stop mocks across duplicate/cutoff reapers, want 2", len(got))
+			}
+			names := map[string]bool{}
+			for _, m := range got {
+				names[m.Name] = true
+			}
+			if !names["open-in-dup"] || !names["open-before-cutoff"] {
+				t.Fatalf("preserved mock names = %v, want open-in-dup and open-before-cutoff", names)
+			}
+		})
+	}
+}
+
+// TestOpenAtStopMockDropDoesNotLeaveOutTests verifies that losing an
+// OpenAtStop mock under queue/cutoff pressure never opens a shared leave-out
+// span or revokes recorded test cases.
+func TestOpenAtStopMockDropDoesNotLeaveOutTests(t *testing.T) {
+	outCh := make(chan *models.Mock, 4)
+	mgr := New(nil)
+	mgr.SetOutputChannel(outCh)
+	t.Cleanup(func() { mgr.CloseOutChan() })
+
+	now := time.Now()
+	m := makeOpenAtStopHTTP1Mock("open-dropped", now)
+	if mgr.servedToAnyTest(m, "") {
+		t.Fatal("servedToAnyTest(OpenAtStop) = true, want false")
+	}
+	if left := mgr.leaveOutAfter(m, "", 1, "queue_full"); left != (leftOut{}) {
+		t.Fatalf("leaveOutAfter(OpenAtStop) = %+v, want zero leave-out", left)
+	}
+	if left, shared := mgr.leaveOutCut(m, 1, nil); shared || left != (leftOut{}) {
+		t.Fatalf("leaveOutCut(OpenAtStop) = (%+v, %v), want zero leave-out and shared=false", left, shared)
+	}
+}
