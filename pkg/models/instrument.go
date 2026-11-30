@@ -625,6 +625,11 @@ type SetupOptions struct {
 	// environment variables to disk. When non-nil, SetupCompose uses this content
 	// directly instead of reading from a file path extracted from the command.
 	InMemoryCompose []byte
+	// ExtraEnv holds additional KEY=VALUE environment entries passed to the
+	// application command on top of what it inherits from keploy (for example,
+	// TZ=<recorded-iana-zone> during local mock replay). Forwarded through
+	// app.App.withAgentToken into utils.ExecuteCommand.
+	ExtraEnv []string
 }
 
 type RunOptions struct {

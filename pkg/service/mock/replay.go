@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -192,6 +193,8 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		zap.String("mock-set", name), zap.Inline(m.userCommand), zap.String("on-miss", string(policy)))
 	utils.LogWholeCommand(m.logger, "command", m.userCommand)
 
+	extraEnv := m.replayTimezoneEnv(ctx, name, runtime.GOOS)
+
 	errGrp, ctx := errgroup.WithContext(ctx)
 	ctx = context.WithValue(ctx, models.ErrGroupKey, errGrp)
 	ctx, cancel := context.WithCancel(ctx)
@@ -222,6 +225,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		ConfigPath:       m.config.ConfigPath,
 		PassThroughPorts: config.GetByPassPorts(m.config),
 		AllowEgress:      m.config.Test.AllowEgress,
+		ExtraEnv:         extraEnv,
 
 		DisableHandshakeHold: m.config.Record.DisableHandshakeHold,
 	}
@@ -3809,4 +3813,27 @@ func mockSetMapping(ctx context.Context, reader MappingReader, name string) (*mo
 	}
 	mp.Worker = models.WithoutWorkerRuleEntries(mp.Worker)
 	return mp, nil
+}
+
+// recordedTimezone reads the set's recorded IANA time zone from mappings.yaml
+// (models.Mapping.Timezone), returning "" when unset or invalid.
+func (m *mockService) recordedTimezone(ctx context.Context, name string) string {
+	if m.mappingDB == nil {
+		return ""
+	}
+	reader, ok := m.mappingDB.(MappingReader)
+	if !ok {
+		return ""
+	}
+	mp, err := mockSetMapping(ctx, reader, name)
+	if err != nil || mp == nil || mp.Timezone == "" {
+		return ""
+	}
+	tz := models.NormalizeIANAZone(mp.Timezone)
+	if tz == "" {
+		m.logger.Warn("ignoring non-IANA time zone in mappings.yaml; replaying in host time zone",
+			zap.String("mock-set", name), zap.String("timezone", mp.Timezone))
+		return ""
+	}
+	return tz
 }

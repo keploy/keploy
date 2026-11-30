@@ -264,6 +264,7 @@ func (r *Registry) StampOrigin(m *models.Mock) {
 	}
 	if m.Origin != nil {
 		o.Clock = m.Origin.Clock
+		o.Timezone = m.Origin.Timezone
 	}
 	m.Origin = o
 }

@@ -16,6 +16,8 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -242,4 +244,180 @@ func TestADockerModeAgentLearnsAConnectionInItsAppContainersZone(t *testing.T) {
 	if e, ok := askedBy(); ok {
 		t.Errorf("an agent that takes no container lists asked for the container at %+v", e)
 	}
+}
+
+type recordZoneParser struct {
+	saw chan string
+}
+
+func (recordZoneParser) MatchType(context.Context, []byte) bool { return true }
+func (r recordZoneParser) RecordOutgoing(ctx context.Context, _ *integrations.RecordSession) error {
+	connID, _ := ctx.Value(models.ClientConnectionIDKey).(string)
+	m := &models.Mock{Name: "mock-0", Kind: models.HTTP, ConnectionID: connID}
+	starts.Default.StampZone(m)
+	tz := ""
+	if m.Origin != nil {
+		tz = m.Origin.Timezone
+	}
+	r.saw <- tz
+	return nil
+}
+func (recordZoneParser) MockNoise() mocknoise.Adapter { return nil }
+func (recordZoneParser) MockOutgoing(context.Context, net.Conn, *models.ConditionalDstCfg, integrations.MockMemDb, models.OutgoingOptions) error {
+	return nil
+}
+
+// During recording (both with KEPLOY_PROVEN on and off), handleConnection reads
+// the connecting app process's (or container's) real time zone rather than
+// keploy's own TZ, and leaves JVM -Duser.timezone= overrides empty (unknown).
+func TestRecordConnectionStampsAppProcessAndContainerZoneNotKeploys(t *testing.T) {
+	t.Setenv("TZ", "Asia/Kolkata")
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	// Start a dummy TCP backend for Record mode to dial.
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	write := func(p string, data []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setupProc := func(proc, pid, tzEnv, cmdline, maps string) {
+		t.Helper()
+		write(filepath.Join(proc, pid, "environ"), []byte("PATH=/bin\x00"+tzEnv+"\x00"))
+		write(filepath.Join(proc, pid, "cmdline"), []byte(cmdline))
+		write(filepath.Join(proc, pid, "maps"), []byte(maps))
+		write(filepath.Join(proc, pid, "mountinfo"), []byte("600 500 0:52 / / rw,relatime - overlay overlay rw\n"))
+		write(filepath.Join(proc, pid, "stat"), []byte(pid+" (app) S 1 1 1 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 4 0 500 1000 100 18446744073709551615 4194304 4227072 140737488350000 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 4239360 4239600 4243456 140737488351000 140737488351100 140737488351100 140737488352000 0"))
+		if err := os.MkdirAll(filepath.Join(proc, pid, "root"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runRecord := func(t *testing.T, proc string, kernelPid, agentNsPid uint32, pushed bool) string {
+		t.Helper()
+		saved := containerkey.Default
+		containerkey.Default = containerkey.NewKeyer(containerAt{addr: "none"})
+		t.Cleanup(func() { containerkey.Default = saved })
+		if pushed {
+			containerkey.UsePushed()
+		}
+		cfg := config.New()
+		cfg.Agent.Mode = models.MODE_RECORD
+		dest := ipv4Dest(t, backend.Addr().String())
+		dest.KernelPid = kernelPid
+		dest.AgentNsPid = agentNsPid
+		p := New(zap.NewNop(), fakeDestInfo{dest: dest}, cfg)
+		p.procZones = learn.NewProcZones(proc)
+		w := recordZoneParser{saw: make(chan string, 1)}
+		p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: w}
+		p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
+		mockCh := make(chan *models.Mock, 4)
+		if err := p.Record(context.Background(), mockCh, models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
+			t.Fatal(err)
+		}
+		app, src := acceptedConn(t)
+		tc := p.inflight.track(src)
+		done := make(chan error, 1)
+		go func() { done <- p.handleConnection(context.Background(), tc) }()
+		if _, err := io.WriteString(app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		got := awaitEvent(t, w.saw, "recordZoneParser seeing stamped timezone")
+		_ = app.Close()
+		if err := awaitEvent(t, done, "handleConnection returning"); err != nil {
+			t.Fatalf("handleConnection: %v", err)
+		}
+		return got
+	}
+
+	t.Run("native child TZ=UTC on IST host records UTC (proven off and on)", func(t *testing.T) {
+		proc := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("pid:[4026531836]", filepath.Join(proc, "self", "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+		setupProc(proc, "4242", "TZ=UTC", "/app/test\x00", "5600-5610 r-xp 00000000 08:01 7 /app/test\n")
+
+		for _, sw := range []string{"", "1"} {
+			t.Setenv("KEPLOY_PROVEN", sw)
+			if got := runRecord(t, proc, 4242, 4242, false); got != "UTC" {
+				t.Errorf("KEPLOY_PROVEN=%q: got %q, want UTC (not keploy's Asia/Kolkata)", sw, got)
+			}
+		}
+	})
+
+	t.Run("JVM -Duser.timezone=UTC on IST host records empty (unknown)", func(t *testing.T) {
+		proc := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("pid:[4026531836]", filepath.Join(proc, "self", "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+		setupProc(proc, "4243", "TZ=Asia/Kolkata", "java\x00-Duser.timezone=UTC\x00App\x00", "7f00-7f10 r-xp 00000000 08:01 7 /usr/lib/jvm/lib/server/libjvm.so\n")
+
+		t.Setenv("KEPLOY_PROVEN", "")
+		if got := runRecord(t, proc, 4243, 4243, false); got != "" {
+			t.Errorf("JVM -Duser.timezone=UTC got %q, want empty (unknown)", got)
+		}
+	})
+
+	t.Run("docker container TZ=UTC via containerkey.ConnZone on IST host records UTC", func(t *testing.T) {
+		proc := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("pid:[4026532999]", filepath.Join(proc, "self", "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+		connZone = func(_ context.Context, _, _ netip.AddrPort) (learn.ProcZone, error) {
+			return learn.ProcZone{Loc: time.UTC, Name: "UTC"}, nil
+		}
+		t.Cleanup(func() { connZone = containerkey.ConnZone })
+
+		t.Setenv("KEPLOY_PROVEN", "")
+		if got := runRecord(t, proc, 9999, 0, true); got != "UTC" {
+			t.Errorf("docker ConnZone got %q, want UTC (not keploy's Asia/Kolkata)", got)
+		}
+	})
+
+	t.Run("non-proven docker container via AgentNsPid TZ=UTC on IST host records UTC", func(t *testing.T) {
+		proc := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("pid:[4026532999]", filepath.Join(proc, "self", "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+		setupProc(proc, "17", "TZ=UTC", "/app/server\x00", "5600-5610 r-xp 00000000 08:01 7 /app/server\n")
+
+		t.Setenv("KEPLOY_PROVEN", "")
+		if got := runRecord(t, proc, 9999, 17, false); got != "UTC" {
+			t.Errorf("non-proven docker AgentNsPid got %q, want UTC (not keploy's Asia/Kolkata)", got)
+		}
+	})
 }

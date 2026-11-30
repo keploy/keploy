@@ -2,6 +2,7 @@ package learn
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1086,5 +1087,58 @@ func TestAZoneFileMountedFromAnotherZonesIsUnknown(t *testing.T) {
 		if got, err := c.m.point(c.root, c.p); err != nil || got != c.want {
 			t.Errorf("%+v's point of %s under %s: %q %v; want %q", c.m, c.p, c.root, got, err, c.want)
 		}
+	}
+}
+
+// ReadProcZone flags JavaProperty on JVM -Duser.timezone= overrides, and
+// ProcZones.OfLocal reads an agent-namespace-local PID even when keploy runs
+// in its own PID namespace.
+func TestProcZoneJavaPropertyAndOfLocal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("procfs layout test requires Unix")
+	}
+	proc := t.TempDir()
+	// Simulate container PID namespace (not initial PID ns).
+	if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("pid:[4026532999]", filepath.Join(proc, "self", "ns", "pid")); err != nil {
+		t.Fatal(err)
+	}
+	// Regular app process running in UTC.
+	fakeProc(t, proc, "15", "500", []string{"TZ=UTC"}, nil, nil)
+	if err := os.MkdirAll(filepath.Join(proc, "15", "root"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// JVM process with -Duser.timezone=UTC.
+	fakeProc(t, proc, "16", "500", []string{"TZ=Asia/Kolkata"}, nil, nil)
+	if err := os.MkdirAll(filepath.Join(proc, "16", "root"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proc, "16", "cmdline"), []byte("java\x00-Duser.timezone=UTC\x00App\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proc, "16", "maps"), []byte("7f00-7f10 r-xp 00000000 08:01 7 /usr/lib/jvm/lib/server/libjvm.so\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	zs := NewProcZones(proc)
+	if _, err := zs.Of(15); !errors.Is(err, ErrPIDNamespace) {
+		t.Fatalf("Of(15) in container PID ns = %v; want ErrPIDNamespace", err)
+	}
+	z, err := zs.OfLocal(15)
+	if err != nil {
+		t.Fatalf("OfLocal(15) failed: %v", err)
+	}
+	if z.Loc == nil || z.Loc.String() != "UTC" || z.JavaProperty {
+		t.Fatalf("OfLocal(15) = %+v; want UTC, JavaProperty=false", z)
+	}
+
+	jz, err := zs.OfLocal(16)
+	if err != nil {
+		t.Fatalf("OfLocal(16) failed: %v", err)
+	}
+	if !jz.JavaProperty {
+		t.Fatalf("OfLocal(16) JVM -Duser.timezone=UTC got JavaProperty=false; want true (%+v)", jz)
 	}
 }

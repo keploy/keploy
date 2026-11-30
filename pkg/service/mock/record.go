@@ -970,6 +970,9 @@ func (m *mockService) Record(ctx context.Context) error {
 			}
 		}
 	}
+	if keep {
+		m.setTimezone(persistCtx, name, recordedAppTimezone(recorded))
+	}
 
 	if keep {
 		if err := rec.RunAfterRecordingHook(persistCtx, m.logger, m.hooks, &rec.RecordingCompleteContext{TestSetID: name, Path: m.config.Path}, mockDrainNotice); err != nil {
@@ -1321,6 +1324,27 @@ func (m *mockService) upsertBoots(ctx context.Context, name string, boots []mode
 	}
 }
 
+func (m *mockService) setTimezone(ctx context.Context, name, tz string) {
+	if tz == "" {
+		return
+	}
+	if m.mappingDB == nil {
+		m.logger.Warn("recorded time zone was not kept: no mapping store is configured; local replay will use the host time zone",
+			zap.String("mock-set", name), zap.String("timezone", tz))
+		return
+	}
+	mapper, ok := m.mappingDB.(TimezoneMapper)
+	if !ok {
+		m.logger.Warn("recorded time zone was not kept: the mapping store does not support storing time zones; local replay will use the host time zone",
+			zap.String("mock-set", name), zap.String("timezone", tz))
+		return
+	}
+	if err := mapper.SetTimezone(ctx, name, tz); err != nil {
+		m.logger.Warn("recorded time zone was not kept in mappings.yaml; local replay will use the host time zone",
+			zap.String("mock-set", name), zap.String("timezone", tz), zap.Error(err))
+	}
+}
+
 // deleteMappings drops the set's old per-test mappings so a re-record cannot leave tests pointing at renamed mocks.
 func (m *mockService) deleteMappings(ctx context.Context, name string) {
 	if m.mappingDB == nil {
@@ -1382,6 +1406,9 @@ type capturedMock struct {
 	// was stamped with (models.Mock.EndedInstance; instance is then 0): a
 	// call from a process in no live worker. 0 for none.
 	ended uint32
+	// tz is the IANA time zone of the application process (or container) that
+	// made this call (models.Origin.Timezone); "" when unknown/unreadable.
+	tz string
 }
 
 // capturedOf is what record correlates of mk, a mock it recorded.
@@ -1394,7 +1421,11 @@ func capturedOf(mk *models.Mock) capturedMock {
 	unread := mk.IsUndelivered()
 	protocol := provenswitch.On() && mk.IsProtocolPhase() || unread
 	idle := provenswitch.On() && models.IsIdleAnswer(mk)
-	return capturedMock{name: mk.Name, kind: string(mk.Kind), ts: models.PlaceOf(mk), pid: mk.SourcePID, instance: mk.Instance, ended: mk.EndedInstance, boot: typ == "config" || typ == "connection", protocol: protocol, unread: unread, idle: idle, start: mk.Start, ref: mk.StartRef}
+	tz := ""
+	if mk.Origin != nil {
+		tz = mk.Origin.Timezone
+	}
+	return capturedMock{name: mk.Name, kind: string(mk.Kind), ts: models.PlaceOf(mk), pid: mk.SourcePID, instance: mk.Instance, ended: mk.EndedInstance, boot: typ == "config" || typ == "connection", protocol: protocol, unread: unread, idle: idle, start: mk.Start, ref: mk.StartRef, tz: tz}
 }
 
 // stagingSetID returns the staging set name record captures into while recording

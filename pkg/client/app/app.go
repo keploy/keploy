@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2513,6 +2514,11 @@ func (a *App) withAgentToken(cmd string) (string, []string) {
 			cmd, _ = agentTokenCommand(cmd, effectiveUID() == 0, mock...)
 			return cmd, nil
 		}
+		if !utils.IsDockerCmd(a.kind) && len(a.opts.ExtraEnv) > 0 {
+			keep := extraEnvNames(a.opts.ExtraEnv)
+			cmd, _ = agentTokenCommand(cmd, effectiveUID() == 0, keep...)
+			return cmd, slices.Clone(a.opts.ExtraEnv)
+		}
 		return cmd, nil
 	}
 	uri := a.agentAddress()
@@ -2531,6 +2537,20 @@ func (a *App) withAgentToken(cmd string) (string, []string) {
 	}
 	cmd, _ = agentTokenCommand(cmd, effectiveUID() == 0, keep...)
 	return cmd, env
+}
+
+// extraEnvNames returns the unique, non-empty variable names from KEY=VALUE
+// environment entries in order of first appearance.
+func extraEnvNames(entries []string) []string {
+	var names []string
+	for _, entry := range entries {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" || slices.Contains(names, k) {
+			continue
+		}
+		names = append(names, k)
+	}
+	return names
 }
 
 func (a *App) run(ctx context.Context) models.AppError {

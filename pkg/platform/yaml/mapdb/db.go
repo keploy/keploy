@@ -170,6 +170,18 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	if len(mapping.RecordedWith) > 0 {
 		newMapping.RecordedWith = mapping.RecordedWith
 	}
+	// The recorded IANA time zone (models.Mapping.Timezone) uses "" to mean
+	// unknown, never "keep". When merging into an existing mapping file, keep
+	// the timezone only when existing and incoming agree; any disagreement
+	// (including either side being "") clears the field so a merge never
+	// preserves a stale zone.
+	if exists {
+		if existingConfig.Timezone == mapping.Timezone {
+			newMapping.Timezone = mapping.Timezone
+		}
+	} else {
+		newMapping.Timezone = mapping.Timezone
+	}
 	// The rebuild loses no field keploy writes that it does not write itself,
 	// whatever the proven switch: each test entry keeps what it holds beside
 	// its mocks (its cases, dir, starts, at, real, given, key, seed...), and
@@ -837,6 +849,49 @@ func (db *MappingDb) SetRules(ctx context.Context, testSetID, digest string) err
 		return err
 	}
 	return yaml.WriteFileF(ctx, db.logger, mappingPath, fileName, encodedData, false, effFormat)
+}
+
+// SetTimezone writes timezone as the set's recorded IANA time zone
+// (models.Mapping.Timezone), keeping every other section, comment and hand
+// edit as it is. An empty timezone removes the key, and a timezone the file
+// carries already writes nothing. A set with no mapping file is refused, not
+// created.
+func (db *MappingDb) SetTimezone(ctx context.Context, testSetID, timezone string) error {
+	release, err := db.holdSet(ctx, testSetID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	mappingPath := filepath.Join(db.path, testSetID)
+	fileName := db.MapFileName
+	if fileName == "" {
+		fileName = "mappings"
+	}
+	exists, effFormat, err := yaml.FileExistsAny(ctx, db.logger, mappingPath, fileName, db.Format)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("write %s's timezone: the set has no mappings file", testSetID)
+	}
+	fileData, err := yaml.ReadRecordingFileF(ctx, db.logger, db.path, mappingPath, fileName, effFormat)
+	if err != nil {
+		return err
+	}
+	mapping, doc, err := db.decodeOld(fileData, effFormat)
+	if err != nil {
+		return err
+	}
+	if mapping.Timezone == timezone {
+		return nil
+	}
+	mapping.Timezone = timezone
+	out, err := db.encodeOverOut(mapping, effFormat, fileData, doc, headerNever, testSetID)
+	if err != nil {
+		return err
+	}
+	db.live.forget() // a write the kept mapping does not follow (live_cache.go)
+	return db.writeOut(ctx, mappingPath, fileName, effFormat, out)
 }
 
 // SetSources writes, on every entry of the set's mapping file, the sources

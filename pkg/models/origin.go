@@ -54,6 +54,14 @@ type Origin struct {
 	// PID, it only travels: no recording's file, test case's or report holds
 	// it (yaml and bson "-", and Persisted).
 	Cmdline string `json:"cmdline,omitempty" yaml:"-" bson:"-"`
+	// Timezone is the IANA time zone name (e.g. "UTC", "Asia/Kolkata") of the
+	// application process (or container) that made the call, carried
+	// transiently from capture to `keploy mock record` so mappings.yaml records
+	// the app's real zone. Empty when unreadable or overridden by a JVM
+	// -Duser.timezone= property. Like Unnamed, PID and Cmdline, it only
+	// travels: no recording's file, test case's or report holds it (json, yaml
+	// and bson "-", and Persisted).
+	Timezone string `json:"-" yaml:"-" bson:"-"`
 }
 
 // UnnamedPIDNamespace is Origin.Unnamed when keploy runs in a PID namespace
@@ -110,12 +118,12 @@ func (o *Origin) processText(withPID bool) string {
 	return "`" + o.Comm + "` (`" + o.Exe + "`)"
 }
 
-// Persisted is what of o a file holds: o without Unnamed, PID and Cmdline,
-// which only travel; nil when nothing is left, so a mock whose process keploy
-// would not name and whose clock is unset is written with no origin, as one
-// recorded without the switch is.
+// Persisted is what of o a file holds: o without Unnamed, PID, Cmdline and
+// Timezone, which only travel; nil when nothing is left, so a mock whose
+// process keploy would not name and whose clock is unset is written with no
+// origin, as one recorded without the switch is.
 func (o *Origin) Persisted() *Origin {
-	if o == nil || o.Unnamed == "" && o.PID == 0 && o.Cmdline == "" {
+	if o == nil || o.Unnamed == "" && o.PID == 0 && o.Cmdline == "" && o.Timezone == "" {
 		return o
 	}
 	p := Origin{Clock: o.Clock, Comm: o.Comm, Exe: o.Exe}

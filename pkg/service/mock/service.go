@@ -246,6 +246,12 @@ type BootMapper interface {
 	UpsertBoots(ctx context.Context, testSetID string, boots []models.BootSpec) error
 }
 
+// TimezoneMapper is an optional MappingDB extension: Record writes the IANA
+// time zone the test command ran in (models.Mapping.Timezone) through it.
+type TimezoneMapper interface {
+	SetTimezone(ctx context.Context, testSetID, timezone string) error
+}
+
 // IncomingReader is an optional Instrumentation extension: the agent's stream of the app's captured incoming requests.
 type IncomingReader interface {
 	GetIncoming(ctx context.Context, opts models.IncomingOptions) (<-chan *models.TestCase, error)

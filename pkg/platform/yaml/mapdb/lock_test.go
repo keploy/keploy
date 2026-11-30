@@ -137,6 +137,9 @@ var mapWriters = []mapWriter{
 	{name: "SetRules", write: func(ctx context.Context, db *MappingDb) error {
 		return db.SetRules(ctx, lockedSetID, "digest-1")
 	}, wrote: func(m *models.Mapping) bool { return m.Rules == "digest-1" }},
+	{name: "SetTimezone", write: func(ctx context.Context, db *MappingDb) error {
+		return db.SetTimezone(ctx, lockedSetID, "UTC")
+	}, wrote: func(m *models.Mapping) bool { return m.Timezone == "UTC" }},
 	{name: "SetSources", write: func(ctx context.Context, db *MappingDb) error {
 		return db.SetSources(ctx, lockedSetID, map[string][]models.DeclaredSource{"m-a": {lockedSource}})
 	}, wrote: func(m *models.Mapping) bool {

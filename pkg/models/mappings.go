@@ -381,6 +381,17 @@ type Mapping struct {
 	// set recorded with none. Read and kept by each rewrite, whatever the
 	// switch.
 	Rules string `json:"rules,omitempty" yaml:"rules,omitempty" bson:"rules,omitempty"`
+	// Timezone is the IANA time zone name (e.g. "UTC", "Asia/Kolkata",
+	// "America/New_York") observed from the application processes (or
+	// container) that made the recorded calls during `keploy mock record`.
+	// Empty ("") means unknown — never "keep" — including legacy sets, sets
+	// whose processes disagreed or could not be read, and JVM -Duser.timezone=
+	// overrides. Merging writers must clear Timezone on any disagreement
+	// (including when either side is ""). Local native Unix replay injects
+	// TZ=<Timezone> into the replayed command so wall-clock formatting matches
+	// the recording regardless of the host's local time zone. Never a fixed
+	// numeric offset such as "+05:30".
+	Timezone string `json:"timezone,omitempty" yaml:"timezone,omitempty" bson:"timezone,omitempty"`
 }
 
 // Group is the concurrency group id names, nil when there is none.

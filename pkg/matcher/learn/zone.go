@@ -107,10 +107,13 @@ func readZoneIn(f ZoneFiles, tz string, set, own, extract bool) (*time.Location,
 // ProcZone is the zone one process writes a wall clock of no zone in, as
 // the agent read it from the process (ReadProcZone, ProcZones): Loc nil
 // where keploy could not read it; Name its name (models.ZoneNameOf), ""
-// where it has none keploy can write.
+// where it has none keploy can write. JavaProperty is true when the zone
+// came from a JVM -Duser.timezone= property rather than TZ or /etc/localtime
+// (so replay's TZ= injection does not control it).
 type ProcZone struct {
-	Loc  *time.Location
-	Name string
+	Loc          *time.Location
+	Name         string
+	JavaProperty bool
 }
 
 // lastingError is an error of a process's zone that the process's own
@@ -224,7 +227,7 @@ func ReadProcZone(procRoot string, pid uint32) (ProcZone, error) {
 	if err != nil {
 		return ProcZone{}, err
 	}
-	return ProcZone{Loc: loc, Name: models.ZoneNameOf(loc, time.Now())}, nil
+	return ProcZone{Loc: loc, Name: models.ZoneNameOf(loc, time.Now()), JavaProperty: javaSet}, nil
 }
 
 // javaZoneID is the user.timezone the JVM process under dir (a /proc/<pid>
@@ -961,6 +964,25 @@ func (c *ProcZones) Of(pid uint32) (ProcZone, error) {
 	if !c.local {
 		return ProcZone{}, ErrPIDNamespace
 	}
+	return c.of(pid)
+}
+
+// OfLocal is the zone of pid, a process number already in keploy's own PID
+// namespace (such as eBPF's AgentNsPid for an app container sharing the
+// agent's PID namespace via --pid=container:<agent>). Unlike Of, it reads
+// under c.root even when keploy runs in a PID namespace of its own, because
+// pid is already translated into that namespace.
+func (c *ProcZones) OfLocal(pid uint32) (ProcZone, error) {
+	if c == nil {
+		return ProcZone{}, errors.New("no process zones are read")
+	}
+	if pid == 0 {
+		return ProcZone{}, errors.New("no process is known for the call")
+	}
+	return c.of(pid)
+}
+
+func (c *ProcZones) of(pid uint32) (ProcZone, error) {
 	id, _, ok := procIdent(c.root, pid)
 	if !ok {
 		return ProcZone{}, errors.New("keploy cannot tell which program the process runs: its stat cannot be read (it exited) or shows no field 51 (a kernel before 3.5)")

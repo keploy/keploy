@@ -80,6 +80,8 @@ type Registry struct {
 	// dest is each connection's address, which every recorded mock names
 	// (dest.go).
 	dest destinations
+	// zone is each recorded connection's process IANA time zone (zone.go).
+	zone zones
 	// instances are the live test workers' keploy instances
 	// (instances.go).
 	instances liveInstances
@@ -111,6 +113,7 @@ func (r *Registry) Reset() {
 	r.marked = false
 	r.resetOrigins()
 	r.resetDests()
+	r.resetZones()
 }
 
 func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time) {
@@ -283,6 +286,7 @@ func (r *Registry) Stamp(m *models.Mock) {
 	// The address its connection reached, for a mock no parser handed the
 	// sync manager, which stamps it as it is handed over (StampDest).
 	r.StampDest(m)
+	r.StampZone(m)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	id := m.ConnectionID

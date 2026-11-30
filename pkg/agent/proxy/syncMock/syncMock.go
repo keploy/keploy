@@ -3981,9 +3981,10 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 			starts.Default.StampOrigin(mock)
 			starts.Default.StampInstance(mock)
 		}
-		// The address its connection reached, in every mode, stamped while
-		// its connection is open (starts.Registry.StampDest).
+		// The address its connection reached and its caller process's time zone,
+		// in every mode, stamped while its connection is open.
 		starts.Default.StampDest(mock)
+		starts.Default.StampZone(mock)
 	}
 	// The recording it goes to, named before mu is taken: the namer is the
 	// caller's (SetDestinationOf).
