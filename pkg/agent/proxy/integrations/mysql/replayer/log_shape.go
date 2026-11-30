@@ -56,6 +56,13 @@ func sqlLogShape(sql string) string {
 			}
 			i = j
 		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			if i+2 < len(sql) && sql[i+2] == '!' {
+				// Executable comments may hold quoted strings containing "*/",
+				// so fail closed rather than splitting at strings.Index("*/").
+				b.WriteString("/*?*/...")
+				i = len(sql)
+				continue
+			}
 			if end := strings.Index(sql[i+2:], "*/"); end >= 0 {
 				i += 2 + end + 2
 			} else {

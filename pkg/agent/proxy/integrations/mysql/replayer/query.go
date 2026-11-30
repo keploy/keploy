@@ -156,13 +156,20 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				// user data, and a value containing "#" or "-- " would have the
 				// rest of the parameter list silently deleted from the report.
 				actualQuery := layoutBreaks.Replace(miss.liveCommand(req.Message, decodeCtx))
-				closestQuery := layoutBreaks.Replace(mismatch.ScrubSecretsInText(miss.redactSensitiveLiterals(sqlStatementIdentity(miss.closestQuery))))
+				closestQuery := ""
+				if miss.closestQuery != "" {
+					if miss.places.whole {
+						closestQuery = valueRedacted
+					} else {
+						closestQuery = layoutBreaks.Replace(maskSQLForReport(sqlStatementIdentity(miss.closestQuery), maxRenderedStatement))
+					}
+				}
 				diff := ""
 				if actualQuery != "" || closestQuery != "" {
 					diff = fmt.Sprintf("actual: %s\nclosest: %s", truncate(actualQuery, 200), truncate(closestQuery, 200))
 				}
 				if miss.why != "" {
-					diff = strings.TrimSpace(diff + "\nnote: " + layoutBreaks.Replace(miss.why))
+					diff = strings.TrimSpace(diff + "\nnote: " + layoutBreaks.Replace(mismatch.ScrubSecretsInText(miss.why)))
 				}
 				// Under schemaNoiseStrict a rejection is a drift verdict, not a
 				// missing recording — say WHICH fields drifted (FieldDiffs) and
@@ -181,7 +188,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					Destination:   dst,
 					ClosestMock:   miss.closestMock,
 					Diff:          diff,
-					FieldDiffs:    miss.sensitiveFor(req.Message, decodeCtx).fieldDiffs(miss.fieldDiffs),
+					FieldDiffs:    maskMySQLFieldDiffs(miss.fieldDiffs),
 					NextSteps:     nextSteps,
 					MatchPhase:    miss.matchPhase,
 					// Both of these used to be left at their zero value while the

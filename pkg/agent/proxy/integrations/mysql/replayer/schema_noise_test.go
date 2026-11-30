@@ -244,12 +244,12 @@ func TestMatchCommand_ExecStrict(t *testing.T) {
 		}
 		foundParamDiff := false
 		for _, d := range miss.fieldDiffs {
-			if d.Path == "body.parameters.0.value" && d.Expected == "recorded-uuid" && d.Actual == "replay-uuid" {
+			if d.Path == "body.parameters.0.value" && d.Expected == valueRedacted && d.Actual == valueRedacted {
 				foundParamDiff = true
 			}
 		}
 		if !foundParamDiff {
-			t.Errorf("miss must carry the drifted param diff with values, got %+v", miss.fieldDiffs)
+			t.Errorf("miss must carry the drifted param diff with masked values, got %+v", miss.fieldDiffs)
 		}
 	})
 
@@ -331,12 +331,12 @@ func TestMatchCommand_ComQueryStrict(t *testing.T) {
 		}
 		foundLiteralDiff := false
 		for _, d := range miss.fieldDiffs {
-			if d.Path == "body.query.literals.0" && d.Expected == "recorded-uuid" && d.Actual == "replay-uuid" {
+			if d.Path == "body.query.literals.0" && d.Expected == valueRedacted && d.Actual == valueRedacted {
 				foundLiteralDiff = true
 			}
 		}
 		if !foundLiteralDiff {
-			t.Errorf("miss must carry the drifted literal diff with values, got %+v", miss.fieldDiffs)
+			t.Errorf("miss must carry the drifted literal diff with masked values, got %+v", miss.fieldDiffs)
 		}
 	})
 

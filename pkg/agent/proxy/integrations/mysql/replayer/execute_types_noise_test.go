@@ -204,7 +204,7 @@ func TestStrictGate_LearnedFieldMissingOrRetypedNamesFieldAndKind(t *testing.T) 
 					learned:      map[string][]string{"body.parameters.1.value": {}},
 					wantPath:     "body.parameters.1.value",
 					wantKind:     models.DiffKindMissingInLive,
-					wantExpected: "1",
+					wantExpected: valueRedacted,
 					wantActual:   "",
 				},
 				{
@@ -214,8 +214,8 @@ func TestStrictGate_LearnedFieldMissingOrRetypedNamesFieldAndKind(t *testing.T) 
 					learned:      map[string][]string{"body.parameters.0.value": {}},
 					wantPath:     "body.parameters.0.value",
 					wantKind:     models.DiffKindTypeChanged,
-					wantExpected: "number: 5",
-					wantActual:   "string: 5",
+					wantExpected: "number: " + valueRedacted,
+					wantActual:   "string: " + valueRedacted,
 				},
 			}
 			for _, tc := range cases {
@@ -344,7 +344,7 @@ func TestStrictGate_LearnedFieldMissingOrRetypedNamesFieldAndKind(t *testing.T) 
 				diffs := gate.reportDiffs(gate.closestPlaces)
 				if len(diffs) != 1 || diffs[0].Path != "body.parameters.1.value" ||
 					diffs[0].Kind != models.DiffKindTypeChanged ||
-					diffs[0].Expected != "number: 5" || diffs[0].Actual != "string: 5" {
+					diffs[0].Expected != "number: "+valueRedacted || diffs[0].Actual != "string: "+valueRedacted {
 					t.Fatalf("expected only retyped body.parameters.1.value (ignoring same-type learned param 0 drift); got %+v", diffs)
 				}
 				// resetDiagnostics clears the lazy diff input too.

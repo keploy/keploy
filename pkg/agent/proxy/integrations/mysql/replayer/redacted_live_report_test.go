@@ -167,7 +167,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 		send: func(c mysqlClient) {
 			c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name FROM users WHERE api_key = '"+liveSecret+"' AND org = 'globex'"...))
 		},
-		kept:   "globex",
+		kept:   "org = ?",
 		strict: true,
 	}, {
 		name: "an execute whose bound value the recording redacted",
@@ -183,7 +183,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			}
 			c.send(0, executeBytes(1, "42", liveSecret))
 		},
-		kept:   "42",
+		kept:   "VAR_STRING(2B)",
 		strict: true,
 	}, {
 		name: "an execute of a statement whose literal the recording redacted",
@@ -205,7 +205,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			}
 			c.send(0, executeBytes(binary.LittleEndian.Uint32(ok[1:5])))
 		},
-		kept:   "globex",
+		kept:   "org = ?",
 		strict: true,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,11 +217,11 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			if strings.Contains(logged, liveSecret) {
 				t.Errorf("the replay logged the live value at a redacted place:\n%s", logged)
 			}
-			if !strings.Contains(rep.ActualSummary, valueRedacted) {
-				t.Errorf("the summary does not say the redacted place's value is redacted: %q", rep.ActualSummary)
+			if !strings.Contains(rep.ActualSummary, "?") {
+				t.Errorf("the summary does not mask literals/placeholders: %q", rep.ActualSummary)
 			}
 			if !strings.Contains(rep.ActualSummary, tc.kept) {
-				t.Errorf("the summary lost %q, which the recording did not redact: %q", tc.kept, rep.ActualSummary)
+				t.Errorf("the summary lost %q: %q", tc.kept, rep.ActualSummary)
 			}
 		})
 	}
@@ -232,23 +232,24 @@ func keyedPrepare(key, org string) string {
 	return "SELECT name FROM users WHERE api_key = '" + key + "' AND org = '" + org + "'"
 }
 
-// A recording that redacted nothing leaves the live call's values in the
-// report as they are. (Its column, ref, marks no credential: a value bound
-// to one that does is hidden whatever its recording redacted, sensitiveFor.)
+// A MySQL miss report prints the statement shape and never prints literal
+// values, even when no recording redacted them.
 func TestMySQLMissKeepsTheLiveValueTheRecordingDidNotRedact(t *testing.T) {
 	db := &fakeMockDb{session: []*models.Mock{nativeHandshake(),
 		queryRecorded("mock-users", "SELECT name FROM users WHERE ref = 'k1'", nil)}}
 	rep, _ := missOf(t, db, models.OutgoingOptions{}, func(c mysqlClient) {
 		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email FROM users WHERE ref = '"+liveSecret+"'"...))
 	})
-	if !strings.Contains(rep.ActualSummary, liveSecret) || strings.Contains(rep.ActualSummary, valueRedacted) {
-		t.Errorf("the summary changed a value no recording redacted: %q", rep.ActualSummary)
+	if strings.Contains(reportText(rep), liveSecret) || strings.Contains(reportText(rep), "k1") {
+		t.Errorf("the report leaked a literal value: %+v", rep)
+	}
+	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE ref = ?" {
+		t.Errorf("unexpected summary: %q", rep.ActualSummary)
 	}
 }
 
-// A strict miss's field diffs show "(redacted)" on both sides of a place
-// the recording redacted (a bound value, a literal), and the live and
-// recorded values of every other place.
+// A strict miss's field diffs list the drifted paths while masking every
+// literal and bound parameter value by construction.
 func TestMySQLStrictMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 	check := func(t *testing.T, miss *mockMiss, redacted, kept string) {
 		t.Helper()
@@ -263,12 +264,12 @@ func TestMySQLStrictMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			if d.Path == redacted && d.Expected == valueRedacted && d.Actual == valueRedacted {
 				sawRedacted = true
 			}
-			if d.Path == kept && d.Actual != valueRedacted && d.Actual != "" {
+			if d.Path == kept && d.Expected == valueRedacted && d.Actual == valueRedacted {
 				sawKept = true
 			}
 		}
 		if !sawRedacted || !sawKept {
-			t.Fatalf("the diffs %+v: want %s redacted on both sides and %s shown", miss.fieldDiffs, redacted, kept)
+			t.Fatalf("the diffs %+v: want %s and %s listed with values masked", miss.fieldDiffs, redacted, kept)
 		}
 	}
 	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "0")

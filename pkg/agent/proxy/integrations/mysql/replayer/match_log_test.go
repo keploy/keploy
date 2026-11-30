@@ -57,9 +57,8 @@ func TestMatchCommand_TheDebugLogShowsNoValueOfAnExecute(t *testing.T) {
 	}
 }
 
-// The mismatch summary of an EXECUTE masks its query attributes' values as
-// the debug log does: it is logged at WARN on every miss, and saved in the
-// test report.
+// The mismatch summary of an EXECUTE prints only parameter/attribute types and
+// byte lengths, never values.
 func TestFormatExecParams_MasksAttributeValues(t *testing.T) {
 	const secret = "correct-horse-battery-staple"
 	got := formatExecParams([]mysql.Parameter{
@@ -67,14 +66,13 @@ func TestFormatExecParams_MasksAttributeValues(t *testing.T) {
 		{Type: uint16(mysql.FieldTypeString), Name: "password", Value: secret},
 		{Type: uint16(mysql.FieldTypeString), Name: "unset"},
 	})
-	if strings.Contains(got, secret) || !strings.Contains(got, "k1") || !strings.Contains(got, maskedAttributeValue) {
-		t.Fatalf("the summary is %q: want the statement's own value, and the attribute's masked", got)
+	if strings.Contains(got, secret) || strings.Contains(got, "k1") || !strings.Contains(got, "VAR_STRING(2B)") || !strings.Contains(got, "attr(password):STRING(28B)") || !strings.Contains(got, "attr(unset):NULL") {
+		t.Fatalf("the summary is %q: want types and byte lengths only, no values", got)
 	}
 }
 
-// A strict miss's field diffs mask the recorded and live values of a query
-// attribute, of an EXECUTE and of a COM_QUERY; a statement's own value's
-// drift is shown as it is.
+// A strict miss's field diffs mask the recorded and live values of both query
+// attributes and positional parameters by construction.
 func TestMatchCommand_AStrictMissMasksAttributeValues(t *testing.T) {
 	const secret, old = "correct-horse-battery-staple", "old-password"
 	password := func(v string) mysql.Parameter {
@@ -88,9 +86,9 @@ func TestMatchCommand_AStrictMissMasksAttributeValues(t *testing.T) {
 		var masked, own bool
 		for _, d := range miss.fieldDiffs {
 			// An enveloped value ($bin) is held base64-encoded.
-			for _, v := range []string{secret, old, base64.StdEncoding.EncodeToString([]byte(secret)), base64.StdEncoding.EncodeToString([]byte(old))} {
+			for _, v := range []string{secret, old, "k0", "k1", base64.StdEncoding.EncodeToString([]byte(secret)), base64.StdEncoding.EncodeToString([]byte(old))} {
 				if strings.Contains(d.Expected, v) || strings.Contains(d.Actual, v) {
-					t.Fatalf("a field diff holds the attribute's value: %+v", miss.fieldDiffs)
+					t.Fatalf("a field diff holds a raw value %q: %+v", v, miss.fieldDiffs)
 				}
 			}
 			if (d.Kind == models.DiffKindMissingInLive && d.Actual != "") || (d.Kind == models.DiffKindMissingInMock && d.Expected != "") {
@@ -99,12 +97,12 @@ func TestMatchCommand_AStrictMissMasksAttributeValues(t *testing.T) {
 			if strings.Contains(d.Path, ".value") && (d.Expected == maskedAttributeValue || d.Actual == maskedAttributeValue) {
 				masked = true
 			}
-			if d.Path == ownPath && d.Expected == "k0" && d.Actual == "k1" {
+			if d.Path == ownPath && d.Expected == valueRedacted && d.Actual == valueRedacted {
 				own = true
 			}
 		}
 		if !masked || (ownPath != "" && !own) {
-			t.Fatalf("the diffs %+v: want the attribute's masked and the statement's own shown", miss.fieldDiffs)
+			t.Fatalf("the diffs %+v: want the attribute's masked and the statement's own path listed with masked values", miss.fieldDiffs)
 		}
 	}
 	t.Run("an EXECUTE", func(t *testing.T) {

@@ -176,8 +176,8 @@ func TestMySQLMissRedactsByThePoolWhenItNamesAPlainRecording(t *testing.T) {
 	if strings.Contains(reportText(rep), liveSecret) {
 		t.Errorf("the report naming %q shows the live value another recording of the pool redacted: %q", rep.ClosestMock, rep.ActualSummary)
 	}
-	if !strings.Contains(rep.ActualSummary, valueRedacted) {
-		t.Errorf("the summary %q redacts nothing", rep.ActualSummary)
+	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE api_key = ?" {
+		t.Errorf("unexpected masked summary: %q", rep.ActualSummary)
 	}
 	if strings.Contains(logText(logs), liveSecret) {
 		t.Errorf("the logs show the live value")
@@ -287,8 +287,8 @@ func TestMySQLLostStatementMissReadsThePlacesOfEveryLostRecording(t *testing.T) 
 	}
 }
 
-// A strict COM_STMT_SEND_LONG_DATA miss of a pool that redacted nothing
-// keeps the chunk's diffs as compared.
+// A strict COM_STMT_SEND_LONG_DATA miss masks the chunk bytes on both sides
+// by construction, even when no recording redacted the chunk.
 func TestMySQLStrictLongDataMissKeepsAChunkNoRecordingRedacted(t *testing.T) {
 	const recorded, live = "token=k1&n=1", "token=k2&n=1"
 	db := &noiseCapturingDb{fakeMockDb: &fakeMockDb{session: []*models.Mock{sldMockOf("sld1", []byte(recorded))}}}
@@ -299,16 +299,15 @@ func TestMySQLStrictLongDataMissKeepsAChunkNoRecordingRedacted(t *testing.T) {
 	if miss == nil || len(miss.fieldDiffs) == 0 {
 		t.Fatalf("no miss with field diffs: %+v", miss)
 	}
-	shown := false
 	for _, d := range miss.fieldDiffs {
 		raw, _ := base64.StdEncoding.DecodeString(strings.Trim(d.Actual, `"`))
-		shown = shown || strings.Contains(d.Actual, live) || strings.Contains(string(raw), live)
-		if d.Actual == valueRedacted || d.Expected == valueRedacted {
-			t.Errorf("a field diff of a chunk no recording redacted is redacted: %+v", d)
+		if strings.Contains(d.Actual, live) || strings.Contains(string(raw), live) ||
+			strings.Contains(d.Expected, recorded) {
+			t.Errorf("a field diff leaked raw chunk bytes: %+v", d)
 		}
-	}
-	if !shown {
-		t.Errorf("no field diff shows the live chunk: %+v", miss.fieldDiffs)
+		if d.Actual != valueRedacted || d.Expected != valueRedacted {
+			t.Errorf("want chunk diff values masked: %+v", d)
+		}
 	}
 }
 

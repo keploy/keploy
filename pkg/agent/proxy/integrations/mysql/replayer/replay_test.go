@@ -154,8 +154,8 @@ func TestACommandMissNamesItsDestination(t *testing.T) {
 	if !errors.Is(err, models.ErrNoMockMatched) || !errors.As(err, &r) || r.MismatchReport() == nil {
 		t.Fatalf("Replay returned %v; want the query's miss with its report", err)
 	}
-	if rep := r.MismatchReport(); rep.Destination != testDBAddr || rep.ActualSummary != "COM_QUERY SELECT 1" {
-		t.Fatalf("report %+v; want the miss of COM_QUERY SELECT 1 at %s", *rep, testDBAddr)
+	if rep := r.MismatchReport(); rep.Destination != testDBAddr || rep.ActualSummary != "COM_QUERY SELECT ?" {
+		t.Fatalf("report %+v; want the miss of COM_QUERY SELECT ? at %s", *rep, testDBAddr)
 	}
 }
 

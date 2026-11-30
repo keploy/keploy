@@ -303,7 +303,7 @@ func TestAMissReportsTheRecordingOfItsRequestStrictRejected(t *testing.T) {
 	if got[0] != got[1] {
 		t.Fatalf("the miss differs:\n eager gate:    %s\n deferred gate: %s", got[0], got[1])
 	}
-	for _, want := range []string{"ok=false", "fieldDiffs:[{Path:body.parameters.0.value Kind:value_changed Expected:1e-300 Actual:0}]", "strictRejected:2"} {
+	for _, want := range []string{"ok=false", "fieldDiffs:[{Path:body.parameters.0.value Kind:value_changed Expected:(redacted) Actual:(redacted)}]", "strictRejected:2"} {
 		if !strings.Contains(got[1], want) {
 			t.Errorf("the miss does not say %q: %s", want, got[1])
 		}

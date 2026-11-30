@@ -112,11 +112,12 @@ func TestTruncate_Cases(t *testing.T) {
 
 // The summary a COM_QUERY miss reports (cut at 160 bytes, so at byte 157
 // before its "...") stays valid text when the statement has a multi-byte
-// character at the cut point. The text starts 1 to 4 bytes before byte 157,
-// so the cut lands at each offset inside a 3-byte (Hindi) and a 4-byte
-// (emoji) character.
+// character in an identifier at the cut point. The text starts 1 to 4 bytes
+// before byte 157, so the cut lands at each offset inside a 3-byte (Hindi) and
+// a 4-byte (emoji) character.
 func TestMySQLMissSummaryNeverSplitsACharacter(t *testing.T) {
-	const prefix = "SELECT id FROM reviews WHERE product_id = 42 AND body = '"
+	const prefix = "SELECT id FROM reviews WHERE product_id = ? AND `"
+	const livePrefix = "SELECT id FROM reviews WHERE product_id = 42 AND `"
 	const cutAt = 160 - len("...")
 	for name, text := range map[string]string{
 		"hindi": strings.Repeat("कैमरा बहुत अच्छा है ", 8),
@@ -126,7 +127,7 @@ func TestMySQLMissSummaryNeverSplitsACharacter(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, %d bytes back", name, back), func(t *testing.T) {
 				pad := cutAt - back - len(prefix)
 				require.Positive(t, pad, "the prefix leaves no room to place the text before the cut")
-				live := prefix + strings.Repeat("x", pad) + text + "' LIMIT 1"
+				live := livePrefix + strings.Repeat("x", pad) + text + "` = 'v' LIMIT 1"
 				db := &fakeMockDb{session: []*models.Mock{nativeHandshake(),
 					queryRecorded("mock-users", "SELECT name FROM users WHERE api_key = 'k1'", nil)}}
 				rep, _ := missOf(t, db, models.OutgoingOptions{}, func(c mysqlClient) {
@@ -141,10 +142,16 @@ func TestMySQLMissSummaryNeverSplitsACharacter(t *testing.T) {
 	}
 }
 
-// A bound value is cut at 48 bytes in the report's parameter list; an emoji
-// at that point is dropped whole.
+// A query attribute name is cut at maxRenderedName bytes in the report's
+// parameter summary without splitting a multi-byte character, and parameter
+// values are never printed.
 func TestFormatExecParams_NeverSplitsACharacter(t *testing.T) {
-	got := formatExecParams([]mysql.Parameter{{Value: "Great product!! " + strings.Repeat("👍", 12)}})
+	got := formatExecParams([]mysql.Parameter{{
+		Type:  uint16(mysql.FieldTypeVarString),
+		Name:  "Great attr!! " + strings.Repeat("👍", 20),
+		Value: "secret-value",
+	}})
 	assert.True(t, utf8.ValidString(got), "the parameter list splits a character: %q", got)
-	assert.Equal(t, "params=[Great product!! "+strings.Repeat("👍", 7)+"...]", got)
+	assert.NotContains(t, got, "secret-value")
+	assert.Contains(t, got, "VAR_STRING(12B)")
 }

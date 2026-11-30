@@ -2764,11 +2764,6 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		// the wrap, and a statement nearly always has spaces and runs long.
 		if !printCommandDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq) {
 			printFieldDiffsOrDiff(w, r)
-			if len(r.FieldDiffs) > 0 {
-				if why := mysqlDiffWhy(r.Diff); why != "" {
-					_, _ = fmt.Fprintf(w, "  Note: %s\n", why)
-				}
-			}
 			break
 		}
 		// The command diff shows the bound values, not the noise paths a
@@ -2789,6 +2784,11 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
 	case len(r.FieldDiffs) > 0:
 		printFieldDiffTable(w, r.FieldDiffs)
+		if r.Protocol == "MySQL" {
+			if why := mysqlDiffWhy(r.Diff); why != "" {
+				_, _ = fmt.Fprintf(w, "  Note: %s\n", why)
+			}
+		}
 	case r.Diff != "":
 		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
 	}
@@ -2804,6 +2804,11 @@ func printFieldDiffsOrDiff(w io.Writer, r *models.MockMismatchReport) {
 	switch {
 	case len(r.FieldDiffs) > 0:
 		printFieldDiffTable(w, r.FieldDiffs)
+		if r.Protocol == "MySQL" {
+			if why := mysqlDiffWhy(r.Diff); why != "" {
+				_, _ = fmt.Fprintf(w, "  Note: %s\n", why)
+			}
+		}
 	case r.Diff != "":
 		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
 	}

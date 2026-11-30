@@ -134,7 +134,7 @@ func TestACommandMissIsAnsweredWithAnErrorAndTheConnectionServesOn(t *testing.T)
 	if errPkt.ErrorCode != missErrCode || errPkt.SQLState != missErrState || errPkt.ErrorMessage != missErrMessage {
 		t.Fatalf("the error is %d (%s) %q; want %d (%s) %q", errPkt.ErrorCode, errPkt.SQLState, errPkt.ErrorMessage, missErrCode, missErrState, missErrMessage)
 	}
-	requireOneMiss(t, sink, "COM_QUERY SELECT 1 AS drifted")
+	requireOneMiss(t, sink, "COM_QUERY SELECT ? AS drifted")
 
 	client.send(0, append([]byte{mysql.COM_QUERY}, "SELECT @@version"...))
 	if got := client.readResultSet(); !bytes.Contains(got, []byte("8.0.36")) {
@@ -201,7 +201,7 @@ func TestACommandMissWhoseAnswerCannotBeWrittenIsNotReportedTwice(t *testing.T) 
 	if !models.IsMismatchReported(err) || !errors.Is(err, models.ErrNoMockMatched) {
 		t.Fatalf("Replay returned %v; want the miss, marked reported", err)
 	}
-	requireOneMiss(t, sink, "COM_QUERY SELECT 1")
+	requireOneMiss(t, sink, "COM_QUERY SELECT ?")
 }
 
 // requireEventually waits for cond, failing the test with what after 20s.

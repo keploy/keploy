@@ -597,13 +597,6 @@ type bodyNoiseKey struct {
 // rawFieldDiffs computes the unredacted field-level diffs against the first
 // strict-rejected candidate on demand (only when a miss report is built).
 func (g *strictGate) rawFieldDiffs() []models.MockFieldDiff {
-	return g.fieldDiffsWith(nil)
-}
-
-// fieldDiffsWith computes field-level diffs against the first strict-rejected
-// candidate, consulting redactValue on each uncut scalar value before 96-byte
-// truncation so long or escaped sensitive values are redacted prior to cutting.
-func (g *strictGate) fieldDiffsWith(redactValue func(string) bool) []models.MockFieldDiff {
 	in := g.closestDiff
 	if in.mock == nil || in.live == nil {
 		return nil
@@ -616,30 +609,19 @@ func (g *strictGate) fieldDiffsWith(redactValue func(string) bool) []models.Mock
 	// so learned noise tolerates value drift while still reporting missing
 	// fields and JSON type changes.
 	known, typeStrict := in.engine.StrictNoise(in.mock, in.noise)
-	return maskAttributeDiffs(matcher.JSONFieldDiffsWithTypeStrictRedacted(string(recorded), string(in.live.Raw()), known, typeStrict, "body.", 96, redactValue), in.mock, g.live)
+	return maskAttributeDiffs(matcher.JSONFieldDiffsWithTypeStrict(string(recorded), string(in.live.Raw()), known, typeStrict, "body.", 96), in.mock, g.live)
 }
 
 // reportDiffs computes the miss report's field diffs against closestMock and
-// redacts both values of each diff at a place of places (closestPlaces among
-// them), redacting credential-shaped values and sensitive SQL literals before
-// truncation.
+// masks every literal, parameter value, query attribute value, comment, and
+// streamed chunk by construction (maskMySQLFieldDiffs), then applies recorded
+// redaction places (places.fieldDiffs) so no value ever leaves the proxy.
 func (g *strictGate) reportDiffs(places redactedPlaces) []models.MockFieldDiff {
-	return g.reportDiffsWithCache(places, nil)
-}
-
-// reportDiffsWithCache is reportDiffs sharing cache with the caller's mockMiss
-// so live and recorded statements are analyzed at most once per miss.
-func (g *strictGate) reportDiffsWithCache(places redactedPlaces, cache *missSlotCache) []models.MockFieldDiff {
 	if g.closestDiff.mock == nil || g.closestDiff.live == nil {
 		return nil
 	}
-	if cache == nil {
-		cache = newMissSlotCache()
-	}
 	liveRaw := liveStatementOf(g.live, g.liveQuery)
-	recRaw := recordedStatementOf(g.closestDiff.mock, g.queries[g.closestDiff.mock])
-	redact := sensitiveDiffValueRedactor(liveRaw, recRaw, cache)
-	return places.fieldDiffs(g.fieldDiffsWith(redact), liveRaw)
+	return places.fieldDiffs(maskMySQLFieldDiffs(g.rawFieldDiffs()), liveRaw)
 }
 
 // resetDiagnostics clears the rejection diagnostics for a scan that starts over

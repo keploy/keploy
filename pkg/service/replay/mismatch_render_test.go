@@ -510,13 +510,50 @@ func TestPrintMismatchReport_MultilineMySQLDiffEmitsNoSpuriousNote(t *testing.T)
 func TestPrintMismatchReport_NeverPrintsRedactedCredentialOnFallback(t *testing.T) {
 	r := &models.MockMismatchReport{
 		Protocol:      "MySQL",
-		ActualSummary: "COM_QUERY UPDATE users SET password = '(redacted)' WHERE id = 1",
+		ActualSummary: "COM_QUERY UPDATE users SET password = ? WHERE id = ?",
 		ClosestMock:   "mock-update",
-		ReceivedReq:   "COM_QUERY UPDATE users SET password = '(redacted)' WHERE id = 1",
+		ReceivedReq:   "COM_QUERY UPDATE users SET password = ? WHERE id = ?",
 		FieldDiffs:    []models.MockFieldDiff{{Path: "body.query.literals.0", Kind: models.DiffKindValueChanged, Expected: "(redacted)", Actual: "(redacted)"}},
 	}
 	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
 	if !strings.Contains(out, "body.query.literals.0") || !strings.Contains(out, "(redacted)") {
 		t.Errorf("expected redacted field diff table:\n%s", out)
+	}
+}
+
+// A MySQL command diff in the print-no-values format prints only changed
+// params/literals/JSON key summaries, hides unchanged ("same as recorded")
+// params, lists field paths, and prints no literal or parameter values.
+func TestPrintMismatchReport_MySQLPrintNoValuesFormat(t *testing.T) {
+	r := &models.MockMismatchReport{
+		Protocol:      "MySQL",
+		ActualSummary: "COM_STMT_EXECUTE INSERT INTO prefs (id, data) VALUES (?, ?) params=[VAR_STRING(1B), VAR_STRING(43B)]",
+		ClosestMock:   "mock-prefs",
+		FieldDiffs: []models.MockFieldDiff{
+			{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged, Expected: "(redacted)", Actual: "(redacted)"},
+		},
+		ClosestMockReq: "COM_STMT_EXECUTE INSERT INTO prefs (id, data) VALUES (?, ?)\n" +
+			"param 1: <masked> (VAR_STRING, 1 bytes, same as recorded)\n" +
+			"param 2: json{password: <str len=10>, user: <str len=5>} (VAR_STRING, 41 bytes)",
+		ReceivedReq: "COM_STMT_EXECUTE INSERT INTO prefs (id, data) VALUES (?, ?)\n" +
+			"param 1: <masked> (VAR_STRING, 1 bytes, same as recorded)\n" +
+			"param 2: json{password: <str len=12, differs>, user: <str len=5, same>} (VAR_STRING, 43 bytes, differs from recorded)",
+		NextSteps: "mark the listed field as noise, written as listed",
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	for _, want := range []string{
+		"Command diff against mock-prefs (- recorded, + this run):",
+		"param 2",
+		"password: <str len=10>",
+		"password: <str len=12, differs>",
+		"user: <str len=5, same>",
+		"Fields that differ: body.parameters.1.value",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("CLI output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "param 1") {
+		t.Errorf("unchanged param 1 should not appear in command diff:\n%s", out)
 	}
 }
