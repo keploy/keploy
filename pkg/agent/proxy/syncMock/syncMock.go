@@ -341,6 +341,10 @@ type SyncMockManager struct {
 	lastWindowEnd   time.Time
 	givenUpInFlight int
 	windowsOpenLate bool
+	// clock returns the current wall time for StaleHorizon expiry checks;
+	// nil uses time.Now. Set only by tests for deterministic expiry without
+	// wall-clock sleeps.
+	clock func() time.Time
 	// stopFound is the windows of the requests in flight that began by the
 	// instant a recording stops at (NoteStop), less those that ended since:
 	// the requests its stop found in flight. They stay the stopping
@@ -6252,6 +6256,15 @@ const (
 	claimDropped
 )
 
+// now is the wall time StaleHorizon expiry is read against: m.clock when a
+// test set one, else time.Now.
+func (m *SyncMockManager) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
+	}
+	return time.Now()
+}
+
 // maxSentClaimed bounds sentClaimed. Past it the oldest eighth is forgotten at
 // once (so a note at the bound costs a copy of the list once per eighth of it,
 // not at every note), and said (evictSentClaimedLocked): their mocks were
@@ -6279,7 +6292,7 @@ func (m *SyncMockManager) startupClaimedLocked(mk *models.Mock, self *Window, ow
 			return true
 		}
 	}
-	return owner == nil && m.windowsOpenLate && !at.Before(time.Now().Add(-StaleHorizon))
+	return owner == nil && m.windowsOpenLate && !at.Before(m.now().Add(-StaleHorizon))
 }
 
 // noteSentClaimedLocked is told of a startup mock a rescue sends with no owner,
@@ -6497,7 +6510,7 @@ func (m *SyncMockManager) sentClaimDoneFor(name string, at time.Time, delivered 
 func (m *SyncMockManager) pruneSentClaimedLocked(late *map[string][]string) {
 	var cutoff time.Time
 	if m.windowsOpenLate && len(m.sentClaimed) > 0 {
-		cutoff = time.Now().Add(-StaleHorizon)
+		cutoff = m.now().Add(-StaleHorizon)
 	}
 	k := 0
 	for _, c := range m.sentClaimed {
@@ -6716,7 +6729,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 	//      is bound at ingest time, so this branch only fires for mocks
 	//      that landed in the buffer during the brief unbound startup
 	//      window before SetOutputChannel.
-	now := time.Now()
+	now := m.now()
 	cutoffTime := now.Add(-StaleHorizon)
 
 	// The recentWindows ring is intentionally NOT age-pruned. The retro-bin below
