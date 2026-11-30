@@ -837,8 +837,10 @@ func (r *Relay) forward(
 	buf := make([]byte, bufSize)
 	log := r.cfg.Logger
 	// The chunk a Read returned is in this forwarder's hand until it is
-	// queued, refused or stashed (progress.go): released at the top of each
-	// iteration, before any park, and on the way out. On the way out nothing
+	// queued (pushFromForwarder), set aside (await), refused or stashed
+	// (progress.go): queued and set-aside chunks clear held atomically under
+	// t.mu, while noteReleased clears it at the top of each iteration, before
+	// any park, and on the way out. On the way out nothing
 	// the TLS layer it read through still holds will reach the parser either.
 	defer t.noteReleased()
 	defer t.noteLayerGone()
@@ -992,7 +994,7 @@ func (r *Relay) forward(
 				// server received.
 				if (r.preDispatchActive.Load() || r.holdClient.Load()) && dir == fakeconn.FromClient {
 					chunk.SeqNo = seq.Add(1)
-					teed := t.push(chunk)
+					teed := t.pushFromForwarder(chunk)
 					r.noteCarried(t, chunk, teed)
 					if teed && r.cfg.OnClientChunkTeed != nil {
 						r.cfg.OnClientChunkTeed()
@@ -1070,7 +1072,7 @@ func (r *Relay) forward(
 				// every byte the connection carried.
 				r.stashInflightFromPause(dir, chunk.Bytes, chunk.ReadAt)
 				chunk.SeqNo = seq.Add(1)
-				teed := t.push(chunk)
+				teed := t.pushFromForwarder(chunk)
 				r.noteCarried(t, chunk, teed)
 				if teed && r.cfg.OnClientChunkTeed != nil {
 					r.cfg.OnClientChunkTeed()
@@ -1168,7 +1170,7 @@ func (r *Relay) forward(
 				if r.cfg.beforeTee != nil {
 					r.cfg.beforeTee(dir)
 				}
-				teed := t.push(chunk)
+				teed := t.pushFromForwarder(chunk)
 				r.noteCarried(t, chunk, teed)
 				// On a successful client→dest tee, signal the supervisor
 				// that a request chunk is in flight and awaiting a mock

@@ -23,8 +23,9 @@ import (
 //     the read that brought them in (readTrackingConn) until it hands the
 //     record to the forwarder, and can hold more records than it hands on in
 //     one Read;
-//   - in the forwarder's hand, from the read until the forwarder's next
-//     iteration, past the push (held);
+//   - in the forwarder's hand, from the read until the forwarder hands it on
+//     to the tee queue (pushFromForwarder), sets it aside (await), or lets go
+//     of it on a non-push path (held);
 //   - set aside: a destination chunk written to a client after its FIN, which
 //     waits for the client's answer before it is pushed or refused
 //     (tee.awaiting, client_took.go);
@@ -55,10 +56,11 @@ const heldUnstamped int64 = -1
 // the forwarder's; delivered and deliveredBytes are guarded by tee.mu.
 type teeProgress struct {
 	// held is the stamp (UnixNano) of the chunk the forwarder has read and not
-	// let go of yet: set from its Read, and cleared at the top of the
-	// forwarder's next iteration, once it has queued, refused, stashed or set
-	// aside the chunk and told of it. 0 when it holds none, heldUnstamped
-	// while it is stamping one.
+	// let go of yet: set from its Read, cleared atomically under t.mu inside
+	// pushFromForwarder when queued (before unlocking t.mu and waking drain)
+	// and inside await when set aside, and cleared by noteReleased at the top
+	// of the forwarder's next iteration for other non-push paths (refused or
+	// stashed). 0 when it holds none, heldUnstamped while it is stamping one.
 	held atomic.Int64
 	// layer is the stamp (UnixNano) of the read under the layer the forwarder
 	// reads through (a TLS layer over a readTrackingConn), when that layer

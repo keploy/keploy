@@ -464,8 +464,8 @@ func (r *Relay) settle(t *tee, seq *atomic.Uint64, l clientLook, last bool) (dec
 			r.cfg.beforeTee(t.dir)
 		}
 		teed := t.push(c)
-		r.noteCarried(t, c, teed)
 		t.doneAwaiting()
+		r.noteCarried(t, c, teed)
 		r.awaitingFrom = r.awaitingFrom[1:]
 	}
 	r.awaitingFrom, r.resolverDone = nil, nil

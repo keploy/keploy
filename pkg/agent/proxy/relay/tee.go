@@ -382,11 +382,31 @@ func (t *tee) setPaused(p bool) { t.paused.Store(p) }
 // decide whether the chunk was teed, and a false "yes" would both lose the
 // chunk silently and keep re-arming the supervisor's pending-work watchdog.
 func (t *tee) push(c fakeconn.Chunk) bool {
+	return t.pushChunk(c, false)
+}
+
+// pushFromForwarder queues a chunk the forwarder held and releases the
+// forwarder's held/heldSeq marks atomically with the append under t.mu, before
+// unlocking and waking drain. That preserves the zero-gap handoff (the chunk
+// is on t.q and counted in t.accepted before held clears) while guaranteeing
+// that once drain delivers the chunk to the parser, the watermark never sees
+// the already-consumed chunk still pinned in the forwarder's hand.
+func (t *tee) pushFromForwarder(c fakeconn.Chunk) bool {
+	return t.pushChunk(c, true)
+}
+
+func (t *tee) pushChunk(c fakeconn.Chunk, releaseHeld bool) bool {
 	if t.closedFlag.Load() {
+		if releaseHeld {
+			t.noteReleased()
+		}
 		return false
 	}
 	if t.paused.Load() {
 		t.drop(DropPaused)
+		if releaseHeld {
+			t.noteReleased()
+		}
 		return false
 	}
 	// Permanently desynced AND the parser has no way back. Refuse.
@@ -404,6 +424,9 @@ func (t *tee) push(c fakeconn.Chunk) bool {
 	// would throw away capture that is still good.
 	if !t.parserCanResync && t.desynced.Load() {
 		t.drop(DropDesynced)
+		if releaseHeld {
+			t.noteReleased()
+		}
 		return false
 	}
 	if t.pushStart != nil {
@@ -419,11 +442,17 @@ func (t *tee) push(c fakeconn.Chunk) bool {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
+		if releaseHeld {
+			t.noteReleased()
+		}
 		return false
 	}
 	if t.qBytes+n > t.cap {
 		t.mu.Unlock()
 		t.drop(DropPerConnCap)
+		if releaseHeld {
+			t.noteReleased()
+		}
 		return false
 	}
 	t.q = append(t.q, c)
@@ -433,7 +462,14 @@ func (t *tee) push(c fakeconn.Chunk) bool {
 	// uncounted, and a reader of acceptedBytes that lands in it would
 	// name a stream position short of what the FakeConn will deliver.
 	t.accepted.Add(n)
+	if releaseHeld {
+		t.progress.held.Store(0)
+		t.progress.heldSeq.Store(0)
+	}
 	t.mu.Unlock()
+	if releaseHeld {
+		t.progress.changed.wake()
+	}
 
 	// Doorbell. Non-blocking: a pending token already tells drain there is
 	// work, and drain re-checks the queue under mu, so coalescing is safe.
@@ -864,11 +900,14 @@ func (t *tee) close() {
 
 // await sets c aside until the client's answer decides it (client_took.go):
 // it is neither queued nor refused yet, and the capture watermark counts it as
-// unconsumed. Called on the forwarder, which still holds c (its held stamp),
-// so a look that misses it here finds it held.
+// unconsumed. Called on the forwarder, which hands c directly from held into
+// awaiting under t.mu so a look never misses it and an immediate settle cannot
+// leave a stale held stamp behind.
 func (t *tee) await(c fakeconn.Chunk) {
 	t.mu.Lock()
 	t.awaiting = append(t.awaiting, c)
+	t.progress.held.Store(0)
+	t.progress.heldSeq.Store(0)
 	t.mu.Unlock()
 }
 

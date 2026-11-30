@@ -208,3 +208,33 @@ func TestWatermark_AHoldSetBetweenLookAndCaughtUpIsStillSeen(t *testing.T) {
 		t.Errorf("PendingBefore(mid): true after clearing the hold: %v", w.PendingOn(mid))
 	}
 }
+
+// Once the forwarder queues a chunk into the tee and the parser consumes it,
+// the watermark must not still report that chunk as pinned in the forwarder's
+// hand even if the forwarder goroutine is stalled before its next loop
+// iteration (for example inside OnCarried or descheduled right after push).
+func TestWatermark_ConsumedChunkIsNotHeldWhileForwarderIsInOnCarried(t *testing.T) {
+	inOnCarried := make(chan struct{})
+	releaseOnCarried := make(chan struct{})
+	var blockedOnce bool
+	h := newHarness(t, Config{
+		OnCarried: func(dir fakeconn.Direction, _ time.Time, _ bool, _ int64) {
+			if dir == fakeconn.FromClient && !blockedOnce {
+				blockedOnce = true
+				close(inOnCarried)
+				<-releaseOnCarried
+			}
+		},
+	})
+	defer close(releaseOnCarried)
+
+	w := NewWatermark()
+	defer w.Track(h.r, "conn-1")()
+
+	first, _, mid := heldCallAcrossAWindow(t, h)
+	<-inOnCarried
+	start := first.ReadAt.Add(-time.Second)
+	if w.PendingBefore(mid) || !w.Settled("", "", start, mid) {
+		t.Fatalf("window held while client forwarder was paused after push: %v", w.PendingOn(mid))
+	}
+}
