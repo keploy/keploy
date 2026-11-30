@@ -7,22 +7,32 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
+	keployUtils "go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
+func splitDockerRunOptions(cmd string) (opts, tail string) {
+	if end := keployUtils.DockerRunOptionsEnd(cmd); end >= 0 {
+		return cmd[:end], cmd[end:]
+	}
+	return cmd, ""
+}
+
 func ExtractDockerFlags(cmd string) (cleanedCmd string, ports []string, networks []string) {
+	opts, tail := splitDockerRunOptions(cmd)
+
 	// 1. Extract port mapping arguments
 	portRegex := regexp.MustCompile(`\s+(-p|--publish)\s+[^\s]+`)
-	portArgs := portRegex.FindAllString(cmd, -1)
+	portArgs := portRegex.FindAllString(opts, -1)
 	for _, p := range portArgs {
 		ports = append(ports, strings.TrimSpace(p))
 	}
 	// Remove port arguments from the command
-	cmd = portRegex.ReplaceAllString(cmd, "")
+	opts = portRegex.ReplaceAllString(opts, "")
 
 	// 2. Extract network names
 	networkRegex := regexp.MustCompile(`(--network|--net)\s+([^\s]+)`)
-	networkMatches := networkRegex.FindAllStringSubmatch(cmd, -1)
+	networkMatches := networkRegex.FindAllStringSubmatch(opts, -1)
 	if len(networkMatches) > 0 {
 		for _, match := range networkMatches {
 			// The network name is in the second capturing group (index 2)
@@ -31,10 +41,10 @@ func ExtractDockerFlags(cmd string) (cleanedCmd string, ports []string, networks
 			}
 		}
 		// Remove network arguments from the command
-		cmd = networkRegex.ReplaceAllString(cmd, "")
+		opts = networkRegex.ReplaceAllString(opts, "")
 	}
 
-	cleanedCmd = cmd
+	cleanedCmd = opts + tail
 	return
 }
 
@@ -47,10 +57,11 @@ var addHostRegex = regexp.MustCompile(`\s+--add-host(?:=|\s+)("[^"]*"|'[^']*'|[^
 // network namespace, where Docker refuses entries of the app's own, so the
 // agent container carries them (models.SetupOptions.AppExtraHosts).
 func ExtractAddHosts(cmd string) (cleanedCmd string, hosts []string) {
-	for _, m := range addHostRegex.FindAllStringSubmatch(cmd, -1) {
+	opts, tail := splitDockerRunOptions(cmd)
+	for _, m := range addHostRegex.FindAllStringSubmatch(opts, -1) {
 		hosts = append(hosts, strings.Trim(m[1], `"'`))
 	}
-	return addHostRegex.ReplaceAllString(cmd, ""), hosts
+	return addHostRegex.ReplaceAllString(opts, "") + tail, hosts
 }
 
 // dnsFlagRegex matches a `docker run` resolver flag, --dns, --dns-search,
@@ -65,12 +76,9 @@ var dnsFlagRegex = regexp.MustCompile(`\s+--(dns|dns-search|dns-option|dns-opt)(
 // ignores its search list and options, as the app shares the agent
 // container's /etc/resolv.conf. So the agent container carries them
 // (models.SetupOptions.AppDNS).
-//
-// Like ExtractDockerFlags and ExtractAddHosts it reads the whole command, so
-// an argument of the app's own spelled as one of these flags, after the
-// image, is taken too.
 func ExtractDNSFlags(cmd string) (cleanedCmd string, dns models.AppDNS) {
-	for _, m := range dnsFlagRegex.FindAllStringSubmatch(cmd, -1) {
+	opts, tail := splitDockerRunOptions(cmd)
+	for _, m := range dnsFlagRegex.FindAllStringSubmatch(opts, -1) {
 		v := strings.Trim(m[2], `"'`)
 		switch m[1] {
 		case "dns":
@@ -81,7 +89,7 @@ func ExtractDNSFlags(cmd string) (cleanedCmd string, dns models.AppDNS) {
 			dns.Options = append(dns.Options, v)
 		}
 	}
-	return dnsFlagRegex.ReplaceAllString(cmd, ""), dns
+	return dnsFlagRegex.ReplaceAllString(opts, "") + tail, dns
 }
 
 // GenerateRandomContainerName names a run's agent container. The 8 random

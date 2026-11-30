@@ -2848,6 +2848,32 @@ func dockerRunFlagTakesNext(w string) bool {
 	return at >= 0 && at == len(letters)-1
 }
 
+// DockerRunOptionsEnd returns the byte offset in cmd immediately before the
+// image name (or `--` marker) of a `docker run` / `docker container run`
+// command, so flag extractors inspect only docker run's own options and never
+// container command arguments (such as `go test -p 1`). Returns -1 when cmd is
+// not a parseable `docker run` command.
+func DockerRunOptionsEnd(cmd string) int {
+	words, ok := scanShellWords(cmd)
+	if !ok {
+		return -1
+	}
+	optStart := dockerRunOptionsStart(words)
+	if optStart < 0 {
+		return -1
+	}
+	for i := optStart; i < len(words); i++ {
+		w := words[i].value
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			return words[i].start
+		}
+		if dockerRunFlagTakesNext(w) {
+			i++
+		}
+	}
+	return len(cmd)
+}
+
 func EnsureRmBeforeName(cmd string) string {
 	words, ok := scanShellWords(cmd)
 	if !ok {
