@@ -279,31 +279,113 @@ func refusedToStart(t *testing.T, a *runningAgent, logs *observer.ObservedLogs, 
 }
 
 // TestAgent_WithoutATokenRefusesToStart: an agent started with no token file
-// and no KEPLOY_AGENT_TOKEN, as `keploy agent` run by hand is, exits non-zero
-// and says how to start it with one.
+// and no KEPLOY_AGENT_TOKEN, as `keploy agent` run by hand (or locally in
+// Docker, or natively inside a CI Kubernetes pod) is, exits non-zero and says
+// how to start it with one.
 func TestAgent_WithoutATokenRefusesToStart(t *testing.T) {
-	t.Setenv(token.Env, "")
-	t.Setenv(token.InsecureNoAuthEnv, "")
-	t.Setenv("KUBERNETES_SERVICE_HOST", "")
-	core, logs := observer.New(zapcore.ErrorLevel)
-	a := startAgent(t, zap.New(core))
-	refusedToStart(t, a, logs, "no control-plane token: start the agent through keploy, or set KEPLOY_AGENT_TOKEN",
-		token.InsecureNoAuthEnv+"=true")
+	for _, tc := range []struct {
+		name string
+		args []string
+		k8s  string
+	}{
+		{"native", nil, ""},
+		{"local docker", []string{"--is-docker"}, ""},
+		{"native inside CI pod", nil, "10.96.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(token.Env, "")
+			t.Setenv(token.RequireTokenEnv, "")
+			t.Setenv(token.InsecureNoAuthEnv, "")
+			t.Setenv("KUBERNETES_SERVICE_HOST", tc.k8s)
+			core, logs := observer.New(zapcore.ErrorLevel)
+			a := startAgent(t, zap.New(core), tc.args...)
+			refusedToStart(t, a, logs, "no control-plane token: start the agent through keploy, or set KEPLOY_AGENT_TOKEN",
+				token.InsecureNoAuthEnv+"=true")
+		})
+	}
 }
 
-// TestAgent_InClusterAgentWithoutATokenRefusesToStart starts the agent the way
-// Kubernetes runs a pod agent that k8s-proxy handed no token: a container
-// (--is-docker) in a pod, with no KEPLOY_AGENT_TOKEN and no
-// KEPLOY_DAEMONSET_ENABLED. It refuses to start, naming k8s-proxy, so a replay
-// under a k8s-proxy release before the one that gives every agent it starts a
-// token fails at its agent's start rather than with a guard nothing passes.
-func TestAgent_InClusterAgentWithoutATokenRefusesToStart(t *testing.T) {
+// TestAgent_InClusterAgentWithoutATokenRefusesWhenRequired starts the agent
+// the way k8s-proxy v3.8.31+ runs an in-cluster pod (--is-docker +
+// KUBERNETES_SERVICE_HOST + KEPLOY_AGENT_REQUIRE_TOKEN=true), but with no
+// KEPLOY_AGENT_TOKEN (e.g. broken Secret delivery). It must refuse to start,
+// even when KEPLOY_AGENT_INSECURE_NO_AUTH=true is also set, and malformed
+// values of KEPLOY_AGENT_REQUIRE_TOKEN must fail closed too.
+func TestAgent_InClusterAgentWithoutATokenRefusesWhenRequired(t *testing.T) {
+	t.Run("advertised require=true", func(t *testing.T) {
+		t.Setenv(token.Env, "")
+		t.Setenv(token.RequireTokenEnv, "true")
+		t.Setenv(token.InsecureNoAuthEnv, "")
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+		core, logs := observer.New(zapcore.ErrorLevel)
+		a := startAgent(t, zap.New(core), "--is-docker")
+		refusedToStart(t, a, logs, "this in-cluster agent was started without KEPLOY_AGENT_TOKEN", "upgrade k8s-proxy")
+	})
+
+	t.Run("require=true overrides insecure opt-out", func(t *testing.T) {
+		t.Setenv(token.Env, "")
+		t.Setenv(token.RequireTokenEnv, "true")
+		t.Setenv(token.InsecureNoAuthEnv, "true")
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+		core, logs := observer.New(zapcore.ErrorLevel)
+		a := startAgent(t, zap.New(core), "--is-docker")
+		refusedToStart(t, a, logs, token.RequireTokenEnv+"=true", token.InsecureNoAuthEnv+"=true")
+	})
+
+	for _, bad := range []string{"1", "false", "TRUE", " true"} {
+		t.Run("malformed require="+bad, func(t *testing.T) {
+			t.Setenv(token.Env, "")
+			t.Setenv(token.RequireTokenEnv, bad)
+			t.Setenv(token.InsecureNoAuthEnv, "")
+			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+			core, logs := observer.New(zapcore.ErrorLevel)
+			a := startAgent(t, zap.New(core), "--is-docker")
+			refusedToStart(t, a, logs, token.RequireTokenEnv+" is set to")
+		})
+	}
+}
+
+// TestAgent_InClusterAgentWithoutATokenWarnsWhenUnadvertised covers the
+// upgrade-skew case where a newer agent image runs in a pod started by an
+// older k8s-proxy (<= v3.8.30) that sets neither KEPLOY_AGENT_TOKEN nor
+// KEPLOY_AGENT_REQUIRE_TOKEN=true. The agent warns once naming the k8s-proxy
+// upgrade and serves without a token (still refusing browser Origin requests).
+func TestAgent_InClusterAgentWithoutATokenWarnsWhenUnadvertised(t *testing.T) {
 	t.Setenv(token.Env, "")
+	t.Setenv(token.RequireTokenEnv, "")
 	t.Setenv(token.InsecureNoAuthEnv, "")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
-	core, logs := observer.New(zapcore.ErrorLevel)
+	core, logs := observer.New(zapcore.InfoLevel)
 	a := startAgent(t, zap.New(core), "--is-docker")
-	refusedToStart(t, a, logs, "this in-cluster agent was started without KEPLOY_AGENT_TOKEN", "upgrade k8s-proxy")
+	a.waitServing(t)
+
+	if got := a.get(t, token.ProbePath, ""); got != http.StatusNotFound {
+		t.Errorf("no token got %d under unadvertised in-cluster bridge, want the router's 404", got)
+	}
+	warns := logs.FilterLevelExact(zapcore.WarnLevel).All()
+	if len(warns) != 1 {
+		t.Fatalf("expected 1 WARN log for unadvertised in-cluster bridge, got %d: %v", len(warns), warns)
+	}
+	for _, want := range []string{token.Env, token.RequireTokenEnv + "=true", "upgrade k8s-proxy to v3.8.31"} {
+		if !strings.Contains(warns[0].Message, want) {
+			t.Errorf("bridge WARN missing %q: %s", want, warns[0].Message)
+		}
+	}
+
+	// Browser Origin requests stay refused even on the warn-only bridge.
+	req, err := http.NewRequest(http.MethodPost, a.base+token.ProbePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://attacker.example")
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("browser Origin request got %d under unadvertised bridge, want 403", resp.StatusCode)
+	}
 }
 
 // TestAgent_InsecureOptOutServesWithoutAToken: with the explicit opt-out, an
@@ -320,6 +402,7 @@ func TestAgent_InsecureOptOutServesWithoutAToken(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(token.Env, "")
+			t.Setenv(token.RequireTokenEnv, "")
 			t.Setenv(token.InsecureNoAuthEnv, "true")
 			t.Setenv("KUBERNETES_SERVICE_HOST", tc.k8s)
 			core, logs := observer.New(zapcore.InfoLevel)
@@ -345,6 +428,7 @@ func TestAgent_InsecureOptOutOnlyTakesTrue(t *testing.T) {
 	for _, v := range []string{"1", "TRUE", "yes", " true"} {
 		t.Run(v, func(t *testing.T) {
 			t.Setenv(token.Env, "")
+			t.Setenv(token.RequireTokenEnv, "")
 			t.Setenv(token.InsecureNoAuthEnv, v)
 			core, logs := observer.New(zapcore.ErrorLevel)
 			a := startAgent(t, zap.New(core))
@@ -359,6 +443,7 @@ func TestAgent_InsecureOptOutOnlyTakesTrue(t *testing.T) {
 func TestAgent_InsecureOptOutLeavesAHandedTokenEnforced(t *testing.T) {
 	const tok = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 	t.Setenv(token.Env, tok)
+	t.Setenv(token.RequireTokenEnv, "")
 	t.Setenv(token.InsecureNoAuthEnv, "true")
 	a := startAgent(t, zap.NewNop(), "--is-docker")
 	a.waitServing(t)
@@ -372,29 +457,36 @@ func TestAgent_InsecureOptOutLeavesAHandedTokenEnforced(t *testing.T) {
 
 // TestAgent_InClusterAgentEnforcesTheTokenK8sProxyHandedIt starts the agent the
 // way Kubernetes runs a sidecar k8s-proxy injected with a token: a container
-// (--is-docker) in a pod, with KEPLOY_AGENT_TOKEN in its environment. It must
-// guard every route with that token and say nothing about authentication.
+// (--is-docker) in a pod, with KEPLOY_AGENT_TOKEN in its environment (both
+// without and with KEPLOY_AGENT_REQUIRE_TOKEN=true). It must guard every route
+// with that token and say nothing about authentication.
 func TestAgent_InClusterAgentEnforcesTheTokenK8sProxyHandedIt(t *testing.T) {
 	const tok = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	t.Setenv(token.Env, tok)
-	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
-	core, logs := observer.New(zapcore.InfoLevel)
-	a := startAgent(t, zap.New(core), "--is-docker")
-	a.waitServing(t)
+	for _, reqEnv := range []string{"", "true"} {
+		t.Run("require="+reqEnv, func(t *testing.T) {
+			t.Setenv(token.Env, tok)
+			t.Setenv(token.RequireTokenEnv, reqEnv)
+			t.Setenv(token.InsecureNoAuthEnv, "")
+			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+			core, logs := observer.New(zapcore.InfoLevel)
+			a := startAgent(t, zap.New(core), "--is-docker")
+			a.waitServing(t)
 
-	if got := a.get(t, "/mock/stats", ""); got != http.StatusUnauthorized {
-		t.Errorf("no token got %d on a registered route, want 401", got)
-	}
-	if got := a.get(t, token.ProbePath, "not-the-token"); got != http.StatusUnauthorized {
-		t.Errorf("a wrong token got %d, want 401", got)
-	}
-	if got := a.get(t, token.ProbePath, tok); got != http.StatusNotFound {
-		t.Errorf("the token k8s-proxy handed over got %d, want the router's 404", got)
-	}
-	for _, snippet := range []string{"authentication", "control-plane token", token.InsecureNoAuthEnv} {
-		if said := logs.FilterMessageSnippet(snippet).All(); len(said) != 0 {
-			t.Errorf("the in-cluster agent enforcing its token said, at %s: %s", said[0].Level, said[0].Message)
-		}
+			if got := a.get(t, "/mock/stats", ""); got != http.StatusUnauthorized {
+				t.Errorf("no token got %d on a registered route, want 401", got)
+			}
+			if got := a.get(t, token.ProbePath, "not-the-token"); got != http.StatusUnauthorized {
+				t.Errorf("a wrong token got %d, want 401", got)
+			}
+			if got := a.get(t, token.ProbePath, tok); got != http.StatusNotFound {
+				t.Errorf("the token k8s-proxy handed over got %d, want the router's 404", got)
+			}
+			for _, snippet := range []string{"authentication", "control-plane token", token.InsecureNoAuthEnv, token.RequireTokenEnv} {
+				if said := logs.FilterMessageSnippet(snippet).All(); len(said) != 0 {
+					t.Errorf("the in-cluster agent enforcing its token said, at %s: %s", said[0].Level, said[0].Message)
+				}
+			}
+		})
 	}
 }
 

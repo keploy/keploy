@@ -70,8 +70,22 @@ const MockAgentTokenEnv = "KEPLOY_MOCK_AGENT_TOKEN"
 // k8s-proxy gives every agent it starts its own; this is for an agent started
 // by hand, or by something older that hands it none, whose operator has
 // decided that whatever can reach its port may use it. A token, when there is
-// one, is enforced whatever this says.
+// one, is enforced whatever this says, and RequireTokenEnv=true cannot be
+// overridden by it.
 const InsecureNoAuthEnv = "KEPLOY_AGENT_INSECURE_NO_AUTH"
+
+// RequireTokenEnv is the capability signal k8s-proxy sets (to "true") on every
+// in-cluster agent it configures with a Secret-backed control-plane token.
+//
+// When set to "true", an agent started with no token refuses to start
+// (routes.Guard), even if InsecureNoAuthEnv=true is also set. When unset on an
+// in-cluster agent started without a token — upgrade skew where a newer agent
+// image runs under an older k8s-proxy (<= v3.8.30) that does not yet mint
+// per-agent tokens in every mode — routes.Guard warns naming the k8s-proxy
+// upgrade and serves without a token rather than crash-looping the pod. Local
+// (CLI / native / Docker) agents always fail closed when started without a
+// token regardless of this variable.
+const RequireTokenEnv = "KEPLOY_AGENT_REQUIRE_TOKEN"
 
 // randRead fills a new token's bytes: crypto/rand.Read, a variable so that a
 // test can make it fail.

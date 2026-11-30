@@ -189,6 +189,7 @@ func TestAuthenticate_RefusesAnythingSentByABrowser(t *testing.T) {
 // says so, once, at WARN, naming the variable.
 func TestGuard_TheOptOutIsSaidOnceAtWarn(t *testing.T) {
 	t.Setenv(token.Env, "")
+	t.Setenv(token.RequireTokenEnv, "")
 	t.Setenv(token.InsecureNoAuthEnv, "true")
 	core, logs := observer.New(zap.DebugLevel)
 	guard, err := Guard(zap.New(core), "", true)
@@ -368,6 +369,7 @@ func TestGuard_PicksTheGuardForTheTokenItHas(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(token.Env, tc.env)
+			t.Setenv(token.RequireTokenEnv, "")
 			t.Setenv(token.InsecureNoAuthEnv, tc.optOut)
 			t.Setenv("KUBERNETES_SERVICE_HOST", "")
 			guard, err := Guard(zap.NewNop(), "", false)
@@ -389,6 +391,216 @@ func TestGuard_PicksTheGuardForTheTokenItHas(t *testing.T) {
 			code, reached = probe(t, guard, "Bearer "+testToken)
 			require.Equal(t, http.StatusOK, code)
 			require.True(t, reached)
+		})
+	}
+}
+
+// TestGuard_CapabilityMatrix verifies every cell of the Guard decision table
+// across local (native, Docker, native inside a CI Kubernetes pod) and
+// in-cluster modes, with and without KEPLOY_AGENT_TOKEN,
+// KEPLOY_AGENT_REQUIRE_TOKEN, and KEPLOY_AGENT_INSECURE_NO_AUTH.
+func TestGuard_CapabilityMatrix(t *testing.T) {
+	serve := func(t *testing.T, guard func(http.Handler) http.Handler, auth, origin string) (int, bool) {
+		t.Helper()
+		reached := false
+		h := guard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reached = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/agent/stop", nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, reached
+	}
+
+	type outcome int
+	const (
+		wantRefuse outcome = iota
+		wantEnforce
+		wantOpen
+	)
+
+	rows := []struct {
+		name        string
+		isDocker    bool
+		k8sHost     string
+		tokEnv      string
+		badTokFile  bool
+		reqEnv      string
+		optOutEnv   string
+		want        outcome
+		wantErrSub  []string
+		wantWarnSub []string // nil/empty expects 0 WARN logs
+	}{
+		// --- Local / CLI / Docker / CI-pod native (always fail closed without token unless opt-out) ---
+		{
+			name: "local native: valid token enforces",
+			tokEnv: testToken, want: wantEnforce,
+		},
+		{
+			name: "local native: unreadable token file refuses even with opt-out",
+			badTokFile: true, optOutEnv: "true", want: wantRefuse,
+			wantErrSub: []string{"will not start"},
+		},
+		{
+			name: "local native: no token fails closed",
+			want: wantRefuse, wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "local docker (outside k8s): no token fails closed even with require unset",
+			isDocker: true, want: wantRefuse,
+			wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "native inside CI pod (KUBERNETES_SERVICE_HOST set, !isDocker): no token fails closed",
+			isDocker: false, k8sHost: "10.96.0.1", want: wantRefuse,
+			wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "local native: no token + opt-out serves open with WARN",
+			optOutEnv: "true", want: wantOpen,
+			wantWarnSub: []string{token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "local native: no token + require=true + opt-out=true fails closed",
+			reqEnv: "true", optOutEnv: "true", want: wantRefuse,
+			wantErrSub: []string{token.RequireTokenEnv + "=true", token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "local native: no token + malformed require fails closed",
+			reqEnv: "1", optOutEnv: "true", want: wantRefuse,
+			wantErrSub: []string{token.RequireTokenEnv + ` is set to "1"`},
+		},
+
+		// --- In-cluster (--is-docker + KUBERNETES_SERVICE_HOST) ---
+		{
+			name: "in-cluster: valid token without require enforces silently",
+			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken,
+			want: wantEnforce,
+		},
+		{
+			name: "in-cluster: valid token with require=true enforces silently",
+			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken, reqEnv: "true",
+			want: wantEnforce,
+		},
+		{
+			name: "in-cluster: valid token ignores opt-out with WARN",
+			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken, reqEnv: "true", optOutEnv: "true",
+			want: wantEnforce, wantWarnSub: []string{token.InsecureNoAuthEnv + `="true" is ignored`},
+		},
+		{
+			name: "in-cluster: unreadable token file refuses even when unadvertised",
+			isDocker: true, k8sHost: "10.96.0.1", badTokFile: true,
+			want: wantRefuse, wantErrSub: []string{"will not start"},
+		},
+		{
+			name: "in-cluster: no token + require=true (k8s-proxy v3.8.31+) fails closed",
+			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "true",
+			want: wantRefuse, wantErrSub: []string{"this in-cluster agent was started without " + token.Env, "upgrade k8s-proxy"},
+		},
+		{
+			name: "in-cluster: no token + require=true + opt-out=true fails closed",
+			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "true", optOutEnv: "true",
+			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + "=true", token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "in-cluster: no token + malformed require=false fails closed (never fails open)",
+			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "false",
+			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + ` is set to "false"`},
+		},
+		{
+			name: "in-cluster: no token + malformed require=TRUE fails closed",
+			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "TRUE",
+			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + ` is set to "TRUE"`},
+		},
+		{
+			name: "in-cluster: no token + unadvertised (older k8s-proxy <= v3.8.30) warns and serves open",
+			isDocker: true, k8sHost: "10.96.0.1",
+			want: wantOpen,
+			wantWarnSub: []string{token.Env, token.RequireTokenEnv + "=true", "upgrade k8s-proxy to v3.8.31"},
+		},
+		{
+			name: "in-cluster: no token + unadvertised + explicit opt-out=true serves open with opt-out WARN",
+			isDocker: true, k8sHost: "10.96.0.1", optOutEnv: "true",
+			want: wantOpen,
+			wantWarnSub: []string{token.InsecureNoAuthEnv + "=true"},
+		},
+		{
+			name: "in-cluster: no token + unadvertised + malformed opt-out=1 fails closed",
+			isDocker: true, k8sHost: "10.96.0.1", optOutEnv: "1",
+			want: wantRefuse, wantErrSub: []string{token.InsecureNoAuthEnv + ` is set to "1"`},
+		},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(token.Env, tc.tokEnv)
+			t.Setenv(token.RequireTokenEnv, tc.reqEnv)
+			t.Setenv(token.InsecureNoAuthEnv, tc.optOutEnv)
+			t.Setenv("KUBERNETES_SERVICE_HOST", tc.k8sHost)
+
+			tokFile := ""
+			if tc.badTokFile {
+				tokFile = filepath.Join(t.TempDir(), "agent-token")
+				require.NoError(t, os.WriteFile(tokFile, []byte("not-a-valid-token\n"), 0o600))
+			}
+
+			core, logs := observer.New(zap.DebugLevel)
+			guard, err := Guard(zap.New(core), tokFile, tc.isDocker)
+
+			// Check Guard's startup WARN logs before sending probe requests
+			// (401 and 403 browser probes emit their own per-request WARNs).
+			warns := logs.FilterLevelExact(zap.WarnLevel).All()
+			if len(tc.wantWarnSub) == 0 {
+				require.Empty(t, warns, "unexpected startup WARN logs: %v", warns)
+			} else {
+				require.Len(t, warns, 1, "want exactly one startup WARN log, got %v", warns)
+				for _, sub := range tc.wantWarnSub {
+					require.Contains(t, warns[0].Message, sub)
+				}
+			}
+
+			switch tc.want {
+			case wantRefuse:
+				require.Error(t, err)
+				require.Nil(t, guard)
+				if tc.badTokFile {
+					require.NotErrorIs(t, err, ErrNoToken)
+				} else {
+					require.ErrorIs(t, err, ErrNoToken)
+				}
+				for _, sub := range tc.wantErrSub {
+					require.Contains(t, err.Error(), sub)
+				}
+			case wantEnforce:
+				require.NoError(t, err)
+				require.NotNil(t, guard)
+				code, reached := serve(t, guard, "", "")
+				require.Equal(t, http.StatusUnauthorized, code)
+				require.False(t, reached)
+				code, reached = serve(t, guard, "Bearer "+testToken, "")
+				require.Equal(t, http.StatusOK, code)
+				require.True(t, reached)
+				code, reached = serve(t, guard, "Bearer "+testToken, "https://attacker.example")
+				require.Equal(t, http.StatusForbidden, code)
+				require.False(t, reached)
+			case wantOpen:
+				require.NoError(t, err)
+				require.NotNil(t, guard)
+				code, reached := serve(t, guard, "", "")
+				require.Equal(t, http.StatusOK, code)
+				require.True(t, reached)
+				// Browser Origin requests stay 403 even on the open path.
+				code, reached = serve(t, guard, "", "https://attacker.example")
+				require.Equal(t, http.StatusForbidden, code)
+				require.False(t, reached)
+			}
 		})
 	}
 }
@@ -436,9 +648,9 @@ func TestNextStepFor_NamesTheVariableAScopeCallerIsMissing(t *testing.T) {
 // route is registered, which is exactly the shape that would break it, so this
 // builds the router the way production does.
 //
-// The only unguarded agent is one started with the explicit opt-out
-// (serveWithoutToken); an agent with no token and no opt-out has a guard that
-// refuses everything but health, the probe included.
+// The only unguarded agent is one started under serveWithoutToken (explicit
+// opt-out or unadvertised in-cluster upgrade-skew bridge); Authenticate with
+// an empty token refuses everything but health, the probe included.
 func TestAuthProbe_AnswersDifferentlyDependingOnWhetherTheGuardIsLive(t *testing.T) {
 	probe := func(guard func(http.Handler) http.Handler) int {
 		router := chi.NewRouter()

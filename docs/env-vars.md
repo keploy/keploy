@@ -135,7 +135,22 @@ value.
 An agent started without a token refuses to start, exits non-zero, and says
 what to do, unless `KEPLOY_AGENT_INSECURE_NO_AUTH` is set to `true` (DaemonSet
 node agents started with `KEPLOY_DAEMONSET_ENABLED=true` bind no control-plane
-API and start without one).
+API and start without one). For an in-cluster agent (`--is-docker` with
+`KUBERNETES_SERVICE_HOST` set), enforcement when no token is passed is gated on
+`KEPLOY_AGENT_REQUIRE_TOKEN=true` so upgrading the agent image ahead of
+`k8s-proxy` (`<= v3.8.30`) logs a warning instead of crash-looping pods.
+
+### `KEPLOY_AGENT_REQUIRE_TOKEN` — `true`
+
+Capability signal set by `k8s-proxy` (`v3.8.31`+) on every in-cluster agent it
+configures with a Secret-backed `KEPLOY_AGENT_TOKEN`. When set to `true`, an
+agent started with no token refuses to start — even if
+`KEPLOY_AGENT_INSECURE_NO_AUTH=true` is also set. Only the exact value `true`
+is recognized; any other non-empty value fails closed. When unset on an
+in-cluster agent with no token, the agent warns once naming the `k8s-proxy`
+upgrade and serves without a token (browser `Origin` requests are still
+refused). Local CLI, native, and Docker launches always fail closed without a
+token regardless of this variable. Default: unset.
 
 ### `KEPLOY_AGENT_INSECURE_NO_AUTH` — `true`
 
@@ -143,8 +158,8 @@ The explicit opt-out: an agent started with no token at all serves its
 control-plane API to any caller that can reach its port, and says so at WARN.
 Only the exact value `true` counts; any other value is refused, naming it. It
 never overrides a token the agent was handed (the agent says it is ignored),
-and it does not cover a token file the agent cannot read. No keploy launcher
-sets it. Default: unset.
+never overrides `KEPLOY_AGENT_REQUIRE_TOKEN=true`, and does not cover a token
+file the agent cannot read. No keploy launcher sets it. Default: unset.
 
 ## Profiling / diagnostics
 
