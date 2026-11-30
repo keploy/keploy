@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
-	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -36,7 +35,6 @@ func TestTheAgentCommandKeepsReportingItsTeardownOnceItReturns(t *testing.T) {
 	}}}
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
-	t.Setenv(token.Env, testAgentToken)
 	cmd := Agent(ctx, zap.NewNop(), &config.Config{}, factory, progressFlag{path: path})
 	if err := cmd.RunE(cmd, nil); err != nil {
 		t.Fatalf("RunE: %v", err)

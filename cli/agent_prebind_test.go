@@ -12,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
-	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -164,7 +163,6 @@ func TestAgentPreBindsProxyPortsBeforeGetService(t *testing.T) {
 	})
 
 	t.Run("Setup receives pre-bound sockets in ctx", func(t *testing.T) {
-		t.Setenv(token.Env, testAgentToken)
 		utils.ErrCode = 0
 		t.Cleanup(func() { utils.ErrCode = 0 })
 
