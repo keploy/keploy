@@ -8,6 +8,7 @@ package replayer
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -46,8 +47,13 @@ type shownCommand struct {
 }
 
 // pastCutMark ends the live statement line when the two statements differ
-// only past the bytes the view shows of them.
-const pastCutMark = " (differs past what is shown)"
+// only past the bytes the view shows of them. statementNotKnown is what
+// either side shows of a statement that is not known: the same text, so two
+// unknown statements do not read as a change.
+const (
+	pastCutMark       = " (differs past what is shown)"
+	statementNotKnown = "(statement not known)"
+)
 
 // namedForView is the recording the view shows beside the live command, of
 // those a miss names, and the statement the scan resolved for it: the
@@ -99,13 +105,9 @@ func (m *mockMiss) wholeRequests(req mysql.Request, decodeCtx *wire.DecodeContex
 		}
 	}
 	// A value bound to a column whose name marks a credential is redacted
-	// on both sides when either side's statement binds it so.
-	sensitive := sensitiveMarkers(live.statement)
-	if recOK {
-		for i := range sensitiveMarkers(recorded.statement) {
-			sensitive[i] = true
-		}
-	}
+	// on both sides when either side's statement binds it so, as it is in
+	// every other field of the report (sensitiveFor).
+	sensitive := m.sensitiveFor(req.Message, decodeCtx).markers
 	liveSQL, liveWhole := places.statementLine(live)
 	if !recOK {
 		return "", places.rendered(live, liveSQL, sensitive)
@@ -146,7 +148,7 @@ func liveShown(req mysql.Request, decodeCtx *wire.DecodeContext) (shownCommand, 
 				c.statement = decodeCtx.StmtIDToQuery[msg.StatementID]
 			}
 			if c.statement == "" {
-				c.unknown = fmt.Sprintf("(statement not known: id %d)", msg.StatementID)
+				c.unknown = statementNotKnown
 			}
 			c.params = msg.Parameters
 		}
@@ -211,7 +213,7 @@ func recordedShown(mock *models.Mock, statement, liveType string) (shownCommand,
 			statement = req.StoredQuery()
 		}
 		if statement == "" {
-			c.unknown = "(statement not known)"
+			c.unknown = statementNotKnown
 		}
 	}
 	c.statement = statement
@@ -451,10 +453,14 @@ func boundSlots(sql string) (slots []boundSlot, blank string, ok bool) {
 	return append(slots, literals...), blank, true
 }
 
+// The slots of a statement sensitiveSlots reads: every ? marker (MySQL binds
+// at most 65535 values), and the literals of its first maxSensitiveLiteralAt
+// bytes, which hold every literal a report shows (the view's statement line,
+// Diff, ActualSummary) and those of any sane statement's field diffs.
+const maxSensitiveLiteralAt = 64 << 10
+
 // sensitiveSlots are the slots of sql bound to a column whose name marks a
-// credential, of those the view shows: the literals of its first
-// maxRenderedStatement bytes (and a little past them, as statementLine scans) and
-// its first maxRenderedParams markers. sql is read once, left to right,
+// credential, of those it reads. sql is read once, left to right,
 // keeping which column each open parenthesis binds its values to: an
 // INSERT's VALUES tuple, by position; an IN list, or a call compared with a
 // column, that column; a call within one, the column of the one around it.
@@ -486,14 +492,10 @@ func sensitiveSlots(sql string) []boundSlot {
 		next  int
 	)
 	window := func(i int) string { return blank[max(0, i-columnWindow):i] }
-	scanned := maxRenderedStatement + maxRenderedValue
 	for i := 0; i < len(blank) && next < len(slots); i++ {
 		if s := slots[next]; s.start == i {
 			next++
-			if s.start > scanned && (s.marker < 0 || s.marker >= maxRenderedParams) {
-				if s.marker >= maxRenderedParams {
-					break // nothing after it is shown
-				}
+			if s.marker < 0 && s.start > maxSensitiveLiteralAt {
 				continue
 			}
 			col := ""
@@ -555,17 +557,116 @@ func numberAt(sql string, start int) bool {
 	return start < len(sql) && strings.IndexByte("0123456789.-+", sql[start]) >= 0
 }
 
-// sensitiveMarkers are the positions of sql's ? markers bound to a column
-// whose name marks a credential: the bound values an EXECUTE of sql sends
-// there.
-func sensitiveMarkers(sql string) map[int]bool {
-	out := map[int]bool{}
-	for _, s := range sensitiveSlots(sql) {
-		if s.marker >= 0 {
-			out[s.marker] = true
+// sensitiveValues are what a miss's report hides because the column they
+// are bound to marks a credential (sensitiveSlots), read off the live
+// statement and the statements of the recording the miss names: the
+// positions of bound values (markers), and the literals written there
+// (literals, as written and unquoted). Every field of the report hides them:
+// the whole-request view, Diff and ActualSummary (liveCommand), and
+// FieldDiffs.
+type sensitiveValues struct {
+	markers  map[int]bool
+	literals map[string]bool
+}
+
+// sensitiveFor is m's sensitiveValues for the live command msg, read once a
+// miss.
+func (m *mockMiss) sensitiveFor(msg any, decodeCtx *wire.DecodeContext) sensitiveValues {
+	if m.sensitive != nil {
+		return *m.sensitive
+	}
+	sv := sensitiveValues{markers: map[int]bool{}, literals: map[string]bool{}}
+	read := map[string]bool{"": true}
+	for _, sql := range []string{liveSQLOf(msg, decodeCtx), m.closest.statement, m.closestQuery} {
+		if read[sql] {
+			continue
+		}
+		read[sql] = true
+		for _, slot := range sensitiveSlots(sql) {
+			if slot.marker >= 0 {
+				sv.markers[slot.marker] = true
+				continue
+			}
+			lit := sql[slot.start:slot.end]
+			sv.literals[lit] = true
+			sv.literals[strings.Trim(lit, `'"`)] = true
 		}
 	}
+	m.sensitive = &sv
+	return sv
+}
+
+// liveSQLOf is the statement of the live command msg: a QUERY's or a
+// PREPARE's own, an EXECUTE's prepared one (by decodeCtx); "" when not known.
+func liveSQLOf(msg any, decodeCtx *wire.DecodeContext) string {
+	switch msg := msg.(type) {
+	case *mysql.QueryPacket:
+		if msg != nil {
+			return msg.Query
+		}
+	case *mysql.StmtPreparePacket:
+		if msg != nil {
+			return msg.Query
+		}
+	case *mysql.StmtExecutePacket:
+		if msg != nil && decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
+			return decodeCtx.StmtIDToQuery[msg.StatementID]
+		}
+	}
+	return ""
+}
+
+// params is params with each value at a sensitive marker redacted: a copy
+// when any is.
+func (sv sensitiveValues) params(params []mysql.Parameter) []mysql.Parameter {
+	var out []mysql.Parameter
+	for i := range params {
+		if !sv.markers[i] || params[i].Name != "" || params[i].Value == nil {
+			continue
+		}
+		if out == nil {
+			out = make([]mysql.Parameter, len(params))
+			copy(out, params)
+		}
+		out[i].Value = valueRedacted
+	}
+	if out == nil {
+		return params
+	}
 	return out
+}
+
+// fieldDiffs redacts, in place, both values of each of diffs that holds a
+// sensitive value: a bound value's at a sensitive marker
+// (body.parameters.N.value), a literal's that is a sensitive literal
+// (body.query.literals.N), and each sensitive literal of a whole statement
+// (body.query).
+func (sv sensitiveValues) fieldDiffs(diffs []models.MockFieldDiff) []models.MockFieldDiff {
+	redactBoth := func(d *models.MockFieldDiff) {
+		if d.Expected != "" {
+			d.Expected = valueRedacted
+		}
+		if d.Actual != "" {
+			d.Actual = valueRedacted
+		}
+	}
+	for i := range diffs {
+		d := &diffs[i]
+		switch {
+		case d.Path == "body.query":
+			d.Expected, d.Actual = redactSensitiveLiterals(d.Expected), redactSensitiveLiterals(d.Actual)
+		case strings.HasPrefix(d.Path, "body.query.literals."):
+			if sv.literals[d.Expected] || sv.literals[d.Actual] {
+				redactBoth(d)
+			}
+		case strings.HasPrefix(d.Path, "body.parameters."):
+			idx, field, _ := strings.Cut(strings.TrimPrefix(d.Path, "body.parameters."), ".")
+			if n, err := strconv.Atoi(idx); err == nil && field == "value" && sv.markers[n] {
+				redactBoth(d)
+			}
+		}
+	}
+	return diffs
 }
 
 // redactSensitiveLiterals is sql with each literal bound to a column whose

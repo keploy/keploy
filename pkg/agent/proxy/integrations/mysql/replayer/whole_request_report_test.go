@@ -396,13 +396,18 @@ func TestWholeRequestsShowEachValuesType(t *testing.T) {
 func TestWholeRequestsNameAStatementThatIsNotKnown(t *testing.T) {
 	miss := missNaming(mockOf(executeCmd(str("1"))), stmtByID, "COM_STMT_EXECUTE", redactedPlaces{})
 	closest, received := miss.wholeRequests(executeCmd(str("1")), &wire.DecodeContext{})
-	assert.Equal(t, "COM_STMT_EXECUTE (statement not known: id 7)\nparam 1: 1 (VAR_STRING)", received)
+	assert.Equal(t, "COM_STMT_EXECUTE (statement not known)\nparam 1: 1 (VAR_STRING)", received)
 	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: 1 (VAR_STRING)", closest)
 
 	miss = missNaming(mockOf(executeCmd(str("1"))), "", "COM_STMT_EXECUTE", redactedPlaces{})
 	closest, received = miss.wholeRequests(executeCmd(str("1")), execOf(stmtByID))
 	assert.Equal(t, "COM_STMT_EXECUTE (statement not known)\nparam 1: 1 (VAR_STRING)", closest)
 	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: 1 (VAR_STRING)", received)
+
+	// Neither known: the same text on both sides, so no statement change.
+	miss = missNaming(mockOf(executeCmd(str("1"))), "", "COM_STMT_EXECUTE", redactedPlaces{})
+	closest, received = miss.wholeRequests(executeCmd(str("2")), &wire.DecodeContext{})
+	assert.Equal(t, strings.Split(closest, "\n")[0], strings.Split(received, "\n")[0])
 }
 
 // Two statements that differ only past the bytes shown of them read alike
@@ -422,4 +427,63 @@ func TestWholeRequestsMarkAStatementThatDiffersPastTheCut(t *testing.T) {
 	miss = missNaming(mockOf(executeCmd(str("1"))), recStmt, "COM_STMT_EXECUTE", redactedPlaces{})
 	_, received = miss.wholeRequests(executeCmd(str("2")), execOf(recStmt))
 	assert.NotContains(t, received, pastCutMark)
+}
+
+// A value bound to a column whose name marks a credential is hidden in every
+// field of the report, not only its whole-request view: Diff, ActualSummary
+// and FieldDiffs carry neither the live nor the recorded value, and neither
+// do the replay's logs carry the live one.
+func TestMySQLMissReportHidesACredentialColumnsValueInEveryField(t *testing.T) {
+	const byPassword = "SELECT id FROM users WHERE email = ? AND password = ?"
+	query := func(sql string) func(c mysqlClient) {
+		return func(c mysqlClient) { c.send(0, append([]byte{mysql.COM_QUERY}, sql...)) }
+	}
+	for _, tc := range []struct {
+		name   string
+		db     func() *fakeMockDb
+		strict bool
+		send   func(c mysqlClient)
+	}{{
+		name: "a bound value that drifted, under the strict gate",
+		db: func() *fakeMockDb {
+			return &fakeMockDb{session: []*models.Mock{nativeHandshake(),
+				preparedMock("mock-prepare-login", "0", 1, byPassword, stmtT0),
+				executedMock("mock-execute-login", 1, stmtT0.Add(time.Millisecond), "row", "", "a@x.io", "oldpass1")}}
+		},
+		strict: true,
+		send:   prepareAndExecute(byPassword, "a@x.io", "hunter2pw"),
+	}, {
+		name: "a literal of a query that drifted",
+		db: func() *fakeMockDb {
+			return &fakeMockDb{session: []*models.Mock{nativeHandshake(), queryRecorded("mock-update", "UPDATE users SET password = 'oldpass1' WHERE id = 1", nil)}}
+		},
+		send: query("UPDATE users SET password = 'hunter2pw', name = 'x' WHERE id = 1"),
+	}, {
+		name: "a literal that drifted alone, under the strict gate",
+		db: func() *fakeMockDb {
+			return &fakeMockDb{session: []*models.Mock{nativeHandshake(), queryRecorded("mock-update", "UPDATE users SET password = 'oldpass1' WHERE id = 1", nil)}}
+		},
+		strict: true,
+		send:   query("UPDATE users SET password = 'hunter2pw' WHERE id = 1"),
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, logs := missOf(t, tc.db(), models.OutgoingOptions{MockNoiseStrict: tc.strict}, tc.send)
+			text := reportText(rep)
+			for _, secret := range []string{"hunter2pw", "oldpass1"} {
+				assert.NotContains(t, text, secret, "a field of the report carries %q", secret)
+			}
+			assert.NotContains(t, logText(logs), "hunter2pw", "the replay logged the live value")
+			assert.NotEmpty(t, rep.ActualSummary)
+			assert.Contains(t, rep.ActualSummary, valueRedacted)
+			if tc.strict {
+				// The strict gate names the field that drifted: its values
+				// are hidden, its path is not.
+				require.NotEmpty(t, rep.FieldDiffs)
+				for _, d := range rep.FieldDiffs {
+					assert.Equal(t, valueRedacted, d.Expected, d.Path)
+					assert.Equal(t, valueRedacted, d.Actual, d.Path)
+				}
+			}
+		})
+	}
 }
