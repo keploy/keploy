@@ -321,15 +321,14 @@ func TestEncodeGeneric_ProductionEntryPointDrainsTheSurvivor(t *testing.T) {
 	})
 }
 
-// TestEncodeGeneric_CleanThenResetReturnsPromptly guards generic's copy of
-// the early return: when both copy results are already in hand there is
-// nothing to drain, and waiting anyway costs a full idle window — 30s in
-// production — on the case the code itself calls "very common".
+// TestEncodeGeneric_CleanThenResetReturnsPromptly guards prompt return when
+// one side ends cleanly and the other then resets.
 //
-// Running inside testing/synctest guarantees the first clean outcome is
-// consumed before the peer resets and asserts exact zero fake elapsed time on
-// return, catching both a missing early return and any fixed sleep on that
-// branch without wall-clock flakiness.
+// Once the first outcome puts encodeGeneric into WaitForSurvivor, the second
+// outcome arriving on done must end the wait immediately without sitting out
+// RelayDrainIdle. Running inside testing/synctest ensures the first clean
+// outcome is consumed before the peer resets and asserts exact zero fake
+// elapsed time on return.
 func TestEncodeGeneric_CleanThenResetReturnsPromptly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clientApp, srcProxy, srcRaw := memProdPair(true)
@@ -363,9 +362,9 @@ func TestEncodeGeneric_CleanThenResetReturnsPromptly(t *testing.T) {
 			t.Fatalf("dest got %q, want %q", got, "hello")
 		}
 
-		// Ensure the clean client->dest outcome has already been consumed by
-		// encodeGeneric (i == 0) before the destination resets, so the reset
-		// is guaranteed to land on i == 1.
+		// Ensure the clean client->dest outcome has already entered
+		// WaitForSurvivor before the destination resets, so the reset lands on
+		// WaitForSurvivor's finished channel.
 		synctest.Wait()
 
 		start := time.Now()
@@ -384,4 +383,181 @@ func TestEncodeGeneric_CleanThenResetReturnsPromptly(t *testing.T) {
 		closeUnderlying(t, dstProxy)
 		synctest.Wait()
 	})
+}
+
+// TestEncodeGeneric_CleanEOFBoundsSilentSurvivor guards generic's copy of the
+// bounded survivor drain when the first direction ends cleanly (CloseWrite)
+// while the other stays open and silent. The FIN must still be forwarded and
+// encodeGeneric must return after RelayDrainIdle rather than waiting forever.
+func TestEncodeGeneric_CleanEOFBoundsSilentSurvivor(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		destEnds bool
+	}{
+		{"destination FINs while app stays open and silent", true},
+		{"app half-closes while destination stays open and silent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientApp, srcProxy, srcRaw := memProdPair(true)
+				destSvc, dstProxy, dstRaw := memProdPair(false)
+				defer func() {
+					_ = clientApp.Close()
+					_ = destSvc.Close()
+					_ = srcRaw.Close()
+					_ = dstRaw.Close()
+				}()
+
+				ctx := syncMock.NewContext(context.Background(), syncMock.New(zap.NewNop()))
+				mocks := make(chan *models.Mock, 64)
+				returned := make(chan struct{})
+				go func() {
+					_ = encodeGeneric(ctx, zap.NewNop(), nil, srcProxy, dstProxy, mocks, models.OutgoingOptions{})
+					close(returned)
+				}()
+
+				ender, endee := destSvc, clientApp
+				if !tc.destEnds {
+					ender, endee = clientApp, destSvc
+				}
+				if _, err := ender.Write([]byte("hello")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				buf := make([]byte, 5)
+				if _, err := io.ReadFull(endee, buf); err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				synctest.Wait()
+				endedAt := time.Now()
+				if err := ender.CloseWrite(); err != nil {
+					t.Fatalf("CloseWrite: %v", err)
+				}
+				if b, err := io.ReadAll(endee); err != nil || len(b) != 0 {
+					t.Fatalf("FIN not forwarded cleanly: %q %v", b, err)
+				}
+
+				select {
+				case <-returned:
+				case <-time.After(3 * proxyutil.RelayDrainIdle):
+					t.Fatalf("encodeGeneric still waiting %v after one direction ended cleanly and the other went silent",
+						3*proxyutil.RelayDrainIdle)
+				}
+				if wait := time.Since(endedAt); wait != proxyutil.RelayDrainIdle {
+					t.Fatalf("encodeGeneric returned after %v, want RelayDrainIdle (%v)", wait, proxyutil.RelayDrainIdle)
+				}
+
+				closeUnderlying(t, srcProxy)
+				closeUnderlying(t, dstProxy)
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// TestEncodeGeneric_HalfCloseStillGetsSlowAnswer guards legitimate half-closed
+// exchanges through encodeGeneric in both orientations: after one side
+// half-closes, the other thinks and streams chunks separated by 2/3 of
+// RelayDrainIdle before ending cleanly.
+func TestEncodeGeneric_HalfCloseStillGetsSlowAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		clientFirst bool
+	}{
+		{"client shuts down its write side then reads a slow streamed response", true},
+		{"server FINs first then the client keeps uploading slowly", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientApp, srcProxy, srcRaw := memProdPair(true)
+				destSvc, dstProxy, dstRaw := memProdPair(false)
+				defer func() {
+					_ = clientApp.Close()
+					_ = destSvc.Close()
+					_ = srcRaw.Close()
+					_ = dstRaw.Close()
+				}()
+
+				ctx := syncMock.NewContext(context.Background(), syncMock.New(zap.NewNop()))
+				mocks := make(chan *models.Mock, 64)
+				returned := make(chan struct{})
+				go func() {
+					_ = encodeGeneric(ctx, zap.NewNop(), nil, srcProxy, dstProxy, mocks, models.OutgoingOptions{})
+					// Model handleConnection closing the real proxy-side
+					// sockets as soon as encodeGeneric returns: an early
+					// return must actually truncate the survivor here.
+					_ = srcRaw.Close()
+					_ = dstRaw.Close()
+					close(returned)
+				}()
+
+				first, firstPeerOut := clientApp, destSvc
+				answerer, answerReader := destSvc, clientApp
+				if !tc.clientFirst {
+					first, firstPeerOut = destSvc, clientApp
+					answerer, answerReader = clientApp, destSvc
+				}
+
+				if _, err := first.Write([]byte("request")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				if err := first.CloseWrite(); err != nil {
+					t.Fatalf("CloseWrite: %v", err)
+				}
+				got, err := io.ReadAll(firstPeerOut)
+				if err != nil || string(got) != "request" {
+					t.Fatalf("first half: %q %v", got, err)
+				}
+
+				chunks := [][]byte{[]byte("part-1;"), []byte("part-2;"), []byte("part-3")}
+				want := bytes.Join(chunks, nil)
+				answer := make(chan []byte, 1)
+				go func() {
+					b, _ := io.ReadAll(answerReader)
+					answer <- b
+				}()
+				gap := proxyutil.RelayDrainIdle * 2 / 3
+				for i, c := range chunks {
+					time.Sleep(gap)
+					synctest.Wait()
+					select {
+					case <-returned:
+						t.Fatalf("encodeGeneric returned early before chunk %d of %d", i+1, len(chunks))
+					default:
+					}
+					if _, err := answerer.Write(c); err != nil {
+						t.Fatalf("answer write: %v", err)
+					}
+				}
+				time.Sleep(gap)
+				synctest.Wait()
+				select {
+				case <-returned:
+					t.Fatal("encodeGeneric returned early before survivor CloseWrite")
+				default:
+				}
+				finAt := time.Now()
+				if err := answerer.CloseWrite(); err != nil {
+					t.Fatalf("answer CloseWrite: %v", err)
+				}
+
+				select {
+				case b := <-answer:
+					if !bytes.Equal(b, want) {
+						t.Fatalf("half-closed exchange truncated: got %q, want %q", b, want)
+					}
+				case <-time.After(3 * proxyutil.RelayDrainIdle):
+					t.Fatal("answer never completed")
+				}
+				select {
+				case <-returned:
+				case <-time.After(3 * proxyutil.RelayDrainIdle):
+					t.Fatal("encodeGeneric did not return after both directions ended cleanly")
+				}
+				if waitAfterFIN := time.Since(finAt); waitAfterFIN != 0 {
+					t.Fatalf("encodeGeneric waited %v after survivor FIN, want 0", waitAfterFIN)
+				}
+				synctest.Wait()
+			})
+		})
+	}
 }

@@ -146,19 +146,15 @@ func encodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	clientEnded := &sync.Once{}
 	destEnded := &sync.Once{}
 
-	// Buffered and error-carrying: a broken direction must not strand the
-	// other. The two directions do NOT necessarily fail together — these are
-	// SafeConns over *tls.Conn on TLS-intercepted paths, and tls.Conn keeps
-	// its read and write halves' errors separate — so the survivor may still
-	// have decrypted bytes to deliver. Give it an idle window rather than
-	// waiting forever or cutting it off at once.
+	// Buffered and index-carrying: when one direction ends (cleanly or by
+	// error), the survivor may still have bytes to deliver — either on a
+	// normal half-closed exchange or on a TLS connection where read and write
+	// halves fail separately. Give the survivor an idle window rather than
+	// waiting without a bound or cutting it off at once.
 	//
-	// The result carries the direction's index, not just its error. The
-	// survivor to drain is whichever direction did NOT report, and a bare
-	// error cannot say which that is — guessing watches the byte counter
-	// of the direction that just died, which never moves again, and
-	// collapses the idle drain back into a single fixed wait.
-	done := make(chan copyOutcome, 2)
+	// The channel carries the direction's index (0 or 1): the survivor to
+	// drain is whichever direction (1-idx) did NOT report first.
+	done := make(chan int, 2)
 	// Built before either goroutine starts: the drain reads whichever tee
 	// belongs to the survivor.
 	tees := [2]*captureTeeWriter{
@@ -175,48 +171,25 @@ func encodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 		// sync.Once, so this is the early half of the same end.
 		clientEnded.Do(stream.ended)
 		forwardFIN(destConn, err)
-		done <- copyOutcome{idx: 0, err: err}
+		done <- 0
 	}()
 	go func() {
 		defer destEnded.Do(stream.ended)
 		_, err := io.Copy(tees[1], destConn)
 		destEnded.Do(stream.ended)
 		forwardFIN(clientConn, err)
-		done <- copyOutcome{idx: 1, err: err}
+		done <- 1
 	}()
 
-	for i := 0; i < 2; i++ {
-		res := <-done
-		if res.err == nil {
-			continue
-		}
-		// Both results are already in hand on the second iteration — there
-		// is nothing left to drain, and waiting would hold the caller for a
-		// full idle window on the very common "one side ends cleanly, the
-		// other resets".
-		if i == 1 {
-			return nil
-		}
-		// Give the surviving direction a chance to finish. Returning at once
-		// would let the caller's deferred close truncate it, and on this
-		// path that costs the user's bytes AND the mocks the tee captured.
-		// Waiting a fixed grace instead is the same bug wearing a longer
-		// coat: it cuts off a response that is still arriving, just later.
-		// Wait while it is delivering, and stop when it stalls.
-		//
-		// A copy error is a peer/socket condition, not a parser fault, so
-		// the dispatcher still sees nil.
-		proxyutil.WaitForSurvivor(done, tees[1-res.idx].delivered, proxyutil.RelayDrainIdle)
-		return nil
-	}
-
+	// Give the surviving direction a chance to finish regardless of whether
+	// the first direction ended cleanly or with an error. Returning at once
+	// would let the caller's deferred close truncate it (losing both user
+	// bytes and captured mocks), while waiting without a bound strands the
+	// caller if the surviving peer stays open and silent. Wait while it is
+	// delivering, and stop once it stalls for RelayDrainIdle.
+	firstIdx := <-done
+	proxyutil.WaitForSurvivor(done, tees[1-firstIdx].delivered, proxyutil.RelayDrainIdle)
 	return nil
-}
-
-// copyOutcome reports which forwarding direction ended, and how.
-type copyOutcome struct {
-	idx int
-	err error
 }
 
 // forwardFIN half-closes dst when the copy that fed it ended cleanly.
