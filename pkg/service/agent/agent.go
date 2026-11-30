@@ -1321,6 +1321,36 @@ func (a *Agent) ContinueTestErrorCapture(ctx context.Context) error {
 	return nil
 }
 
+// CloseActiveTestWindow closes testName's active per-test mock window in
+// non-exact replay mode as soon as SimulateRequest returns, emptying the
+// per-test pool while keeping session/connection and startup pools intact, and
+// settles any calls already in flight before the next test opens.
+func (a *Agent) CloseActiveTestWindow(ctx context.Context, testName string) error {
+	if testName != "" {
+		a.reachRunTest(testName, false)
+	}
+	if c, ok := a.Proxy.(coreAgent.ActiveWindowCloser); ok {
+		c.CloseActiveTestWindow(testName)
+	}
+	if !a.replaying() {
+		return nil
+	}
+	if a.countsCalls.Load() && a.countingLost() == nil {
+		if _, err := a.settleWindowClose(ctx); err != nil {
+			a.logger.Debug("non-exact window close settle ended before all calls drained",
+				zap.String("test", testName), zap.Error(err))
+		}
+		return nil
+	}
+	if ir, ok := a.Proxy.(coreAgent.InFlightReader); ok {
+		if err := a.waitProxyInFlight(ctx, ir); err != nil {
+			a.logger.Debug("non-exact window close in-flight drain ended",
+				zap.String("test", testName), zap.Error(err))
+		}
+	}
+	return nil
+}
+
 // collectAsyncMocks returns the async subset (Mock.IsAsync, i.e. Spec.Async != nil).
 func collectAsyncMocks(mocks []*models.Mock) []*models.Mock {
 	var out []*models.Mock

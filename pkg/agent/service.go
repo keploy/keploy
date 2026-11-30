@@ -989,6 +989,15 @@ type TestRequestTaker interface {
 	TakeTestRequest(req *models.TestRequest)
 }
 
+// ActiveWindowCloser is the optional extension implemented by proxies that can
+// close the currently active per-test mock window in non-exact mode as soon as
+// a test's simulated request returns, emptying the per-test pool while keeping
+// session/connection and startup pools intact so post-response tails cannot
+// consume test N's mocks or bleed into test N+1.
+type ActiveWindowCloser interface {
+	CloseActiveTestWindow(testName string)
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which

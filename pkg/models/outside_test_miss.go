@@ -20,7 +20,8 @@ type OutsideTestMiss struct {
 	// ("{}.{}.{}:443 #3fa2c1d0e9b8"), an IP address whole.
 	Destination string `json:"destination,omitempty" yaml:"destination,omitempty"`
 	// When is when the application made it: OutsideBeforeFirstTest,
-	// OutsideHeld or OutsideAfterLastTest.
+	// OutsideHeld, OutsideBetweenTests, OutsideTrailingTest, or
+	// OutsideAfterLastTest.
 	When string `json:"when" yaml:"when"`
 	// Count is how many times the set's run made it.
 	Count int `json:"count" yaml:"count"`
@@ -36,6 +37,14 @@ const (
 	// OutsideHeld: held by its parser for a later test's recording, which
 	// no test of the set answered (UnmatchedCall.Held).
 	OutsideHeld = "held_for_a_later_test"
+	// OutsideBetweenTests: made after a test's window closed and before the
+	// next test opened (UnmatchedCall.Between): cut-off post-response tail
+	// contamination, never blamed on the next test.
+	OutsideBetweenTests = "between_tests"
+	// OutsideTrailingTest: attributed to an earlier test via TrailsOf or a
+	// late decision (UnmatchedCall.Late), never blamed on the test whose read
+	// observed it.
+	OutsideTrailingTest = "trailing_earlier_test"
 	// OutsideAfterLastTest: after the set's last test.
 	OutsideAfterLastTest = "after_last_test"
 )
@@ -52,6 +61,10 @@ const (
 		"if the application should make it in its tests' runs too, record the test set again so the recording holds it; " +
 		"if it differs from the recording's (a configuration that differs at replay), make the replay's configuration match the recording's; " +
 		"to let it reach its real destination, add a bypassRules entry for its host and port"
+	outsideNextBetween = "cut-off post-response tail contamination: the application made this call between two tests after the previous test's window closed and before the next test began, so it is not blamed on the next test; " +
+		"if this is expected asynchronous background traffic, classify it with a workerMockRule or wait for it before answering the request"
+	outsideNextTrailing = "post-response tail attributed to an earlier test: this call arrived after that test's window closed and is not blamed on the following test; " +
+		"if this is expected asynchronous background traffic, classify it with a workerMockRule or drain it before the earlier request responds"
 )
 
 // OutsideTestMissesOf is calls, the misses a test set's application made
@@ -86,6 +99,14 @@ func OutsideTestNextStep(c UnmatchedCall) string {
 	if strings.EqualFold(c.Protocol, "DNS") {
 		return outsideNextDNS
 	}
+	switch {
+	case c.BeforeSet || c.Held:
+		return outsideNextCall
+	case c.TrailsOf != "" || c.Late:
+		return outsideNextTrailing
+	case c.Between:
+		return outsideNextBetween
+	}
 	return outsideNextCall
 }
 
@@ -97,6 +118,10 @@ func outsideTestMissOf(c UnmatchedCall) OutsideTestMiss {
 		m.When = OutsideBeforeFirstTest
 	case c.Held:
 		m.When = OutsideHeld
+	case c.TrailsOf != "" || c.Late:
+		m.When = OutsideTrailingTest
+	case c.Between:
+		m.When = OutsideBetweenTests
 	}
 	if strings.EqualFold(c.Protocol, "DNS") {
 		// The proxy's summary is "<qtype> <name>": the name is what the

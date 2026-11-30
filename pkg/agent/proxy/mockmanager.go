@@ -614,6 +614,11 @@ type MockManager struct {
 	// pass (CarryOverLoadRange). Under swapMu.
 	carryLastStart time.Time
 	carryLoadedTo  time.Time
+	// closedCarryOver preserves unconsumed carry-over mocks from m.filtered
+	// when CloseActiveTestWindow empties the per-test pool in non-exact mode,
+	// so the next test's fileCarryOver still files them into m.carry.
+	// Guarded by swapMu.
+	closedCarryOver []*models.Mock
 
 	// swapMu guards the {filtered, unfiltered, window} swap performed by
 	// SetMocksWithWindow. Writers Lock(); readers via GetFilteredMocksInWindow
@@ -1766,6 +1771,49 @@ func (m *MockManager) SetFilteredMocksWithWindow(filtered []*models.Mock, start,
 	return true
 }
 
+// CloseActiveTestWindow closes the currently active per-test mock window in
+// non-exact mode once a test's simulated request returns. It clears the active
+// window bounds (so IsTestWindowActive becomes false) and empties the per-test
+// filtered pool while keeping the unfiltered (session/connection), startup,
+// and consumed-mock state intact. HasFirstTestFired stays true so parsers do
+// not re-enter initial startup routing, and filtered kind revisions are bumped
+// so protocol parser caches invalidate immediately.
+func (m *MockManager) CloseActiveTestWindow() {
+	m.rearmMu.Lock()
+	defer m.rearmMu.Unlock()
+	var signaled bool
+	defer func() {
+		if signaled {
+			m.signalWindowChange()
+		}
+	}()
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	if models.CarryOverRegistered() {
+		m.treesMu.RLock()
+		oldFiltered := m.filtered
+		m.treesMu.RUnlock()
+		if oldFiltered != nil {
+			oldFiltered.rangeValues(func(v interface{}) bool {
+				if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) {
+					m.closedCarryOver = append(m.closedCarryOver, mk)
+				}
+				return true
+			})
+		}
+	}
+	m.stageRunTest(nil)
+	m.windowMu.Lock()
+	wasActive := m.windowActiveLocked()
+	m.windowStart = time.Time{}
+	m.windowEnd = time.Time{}
+	m.scopeOpen = false
+	m.windowMu.Unlock()
+	m.publishFiltered(m.buildTier(nil, true), true)
+	m.letDerivedGo()
+	signaled = wasActive
+}
+
 // setMocksWithWindow is SetMocksWithWindow but for the run's (KeepNoRun).
 func (m *MockManager) setMocksWithWindow(filtered, unfiltered []*models.Mock, start, end time.Time) {
 	_ = m.setMocksWithWindowRetaining(filtered, unfiltered, start, end, false)
@@ -1900,6 +1948,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 	m.bumpStagingEpoch()
 	m.carry.reset()
 	m.carryLastStart, m.carryLoadedTo = time.Time{}, time.Time{}
+	m.closedCarryOver = nil
 	// A zero window is no time window: the per-test tier takes filtered as
 	// it is, the startup tier is rebuilt empty, and the published window
 	// stays zero, published with the open scope.
@@ -2191,6 +2240,7 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		// snapshot too.
 		m.carry.reset()
 		m.carryLastStart, m.carryLoadedTo = time.Time{}, time.Time{}
+		m.closedCarryOver = nil
 		m.clearWindowReclaim()
 		// Staging is the set boundary as far as routing is concerned: this is
 		// where the previous set's window bits and startup-init cutoff go, so
@@ -2637,6 +2687,10 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	}
 
 	touchedAll := map[models.Kind]struct{}{}
+	if len(m.closedCarryOver) > 0 {
+		carryIn = append(carryIn, m.closedCarryOver...)
+		m.closedCarryOver = nil
+	}
 	if carryOn {
 		for k := range m.fileCarryOver(oldPerTest, carryIn, filteredForTree, start) {
 			touchedAll[k] = struct{}{}

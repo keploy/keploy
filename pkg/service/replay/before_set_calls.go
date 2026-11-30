@@ -70,6 +70,14 @@ type setCalls struct {
 // test and decided after its end was read (models.UnmatchedCall.Late).
 func setsCall(c models.UnmatchedCall) bool { return c.BeforeSet || c.Held || c.Between || c.Late }
 
+// trailsAnotherTest reports whether c explicitly trails an earlier test via
+// TrailsOf (naming a test other than the one whose end is currently being
+// read). Such a call is attributed to that earlier test and never blamed on
+// the following test.
+func trailsAnotherTest(c models.UnmatchedCall, test string) bool {
+	return c.TrailsOf != "" && c.TrailsOf != test
+}
+
 // reset forgets the previous set's calls.
 func (s *setCalls) reset() {
 	s.mu.Lock()
@@ -127,12 +135,27 @@ func (s *setCalls) takeOf(read []models.UnmatchedCall, test string) []models.Unm
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range read {
-		if setsCall(c) {
-			if c.Between || c.Late {
-				c.MadeAfter, c.MadeBefore = s.last, test
-			}
-			if c.Late && c.MadeIn == "" {
-				c.MadeIn = s.last
+		if setsCall(c) || trailsAnotherTest(c, test) {
+			if trailsAnotherTest(c, test) {
+				if !c.BeforeSet && !c.Held && !c.Between {
+					c.Late = true
+				}
+				if c.MadeIn == "" {
+					c.MadeIn = c.TrailsOf
+				}
+				if c.MadeAfter == "" {
+					c.MadeAfter = s.last
+				}
+				if c.MadeBefore == "" {
+					c.MadeBefore = test
+				}
+			} else {
+				if c.Between || c.Late {
+					c.MadeAfter, c.MadeBefore = s.last, test
+				}
+				if c.Late && c.MadeIn == "" {
+					c.MadeIn = s.last
+				}
 			}
 			s.calls = append(s.calls, c)
 			continue

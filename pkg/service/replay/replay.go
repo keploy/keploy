@@ -4640,6 +4640,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// (Waiting for the test case's calls still in flight comes with
 			// the end count, stacked on the proxy's connection counter.)
 			exactEndErr := r.serveExactPool(runTestSetCtx, r.exact, nextExactTest(testsToRun[idx+1:], selectedTests, ignoredTests, refusedTests))
+			if r.exact == nil {
+				r.closeNonExactWindow(runTestSetCtx, testCase.Name)
+			}
 
 			if loopErr != nil {
 				if status, ended := endedPartWay(); ended {
@@ -5771,6 +5774,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// returned, and served again at the next one's loop head
 			// (poolBeforeBegin).
 			endStream := func() error {
+				if r.exact == nil {
+					r.closeNonExactWindow(runTestSetCtx, tc.Name)
+					return nil
+				}
 				rest := make([]*models.TestCase, 0, len(streamingTests)-i-1)
 				for _, s := range streamingTests[i+1:] {
 					rest = append(rest, s.testCase)
@@ -10777,6 +10784,24 @@ func (r *Replayer) beginTestErrorCapture(ctx context.Context) error {
 		return b.BeginTestErrorCapture(ctx)
 	}
 	return nil
+}
+
+// closeNonExactWindow closes testName's active per-test mock window in
+// non-exact mode as soon as SimulateRequest returns, settling in-flight calls
+// before the next test opens so post-response tails cannot consume per-test
+// mocks or bleed into the next test.
+func (r *Replayer) closeNonExactWindow(ctx context.Context, testName string) {
+	if r.noAgent || !r.instrument {
+		return
+	}
+	if c, ok := r.instrumentation.(interface {
+		CloseActiveTestWindow(context.Context, string) error
+	}); ok {
+		if err := c.CloseActiveTestWindow(ctx, testName); err != nil {
+			r.logger.Debug("failed to close active test window after simulate return",
+				zap.String("testCase", testName), zap.Error(err))
+		}
+	}
 }
 
 // attachMockErrors drains the per-test mock-error capture window (closing it)
