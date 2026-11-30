@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/models/postgres"
@@ -755,6 +756,9 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				utils.LogError(logger, err, "failed to unmarshal a yaml doc into http mock", zap.String("mock name", m.Name))
 				return nil, err
 			}
+
+			pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+			pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
 
 			mock.Spec = models.MockSpec{
 				Metadata: httpSpec.Metadata,
@@ -1828,6 +1832,8 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 			if err := json.Unmarshal(m.Spec, &s); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal http mock %q: %w", m.Name, err)
 			}
+			pkg.NormalizeLegacyZstdReq(logger, &s.Request)
+			pkg.NormalizeLegacyZstdResp(logger, &s.Response)
 			mock.Spec = models.MockSpec{
 				Metadata:         s.Metadata,
 				HTTPReq:          &s.Request,

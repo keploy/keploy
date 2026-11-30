@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 	"go.keploy.io/server/v3/pkg"
@@ -1149,38 +1150,51 @@ func parseFinalResponse(m *FinalHTTP, req *http.Request) (resp *http.Response, c
 
 // decompressReadInPart is pkg.Decompress for a body its client read only in
 // part: what decodes before the cut, which is as much as the client could
-// decode. A body cut before any of it decodes (in the gzip header, or none of
-// it read) decodes to nothing. The cut is expected here, so it is not logged as
-// a failure. An encoding it does not decode is kept as it is, as Decompress
-// keeps it.
-func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, error) {
+// decode. A body cut before any of it decodes (in the gzip/zstd header, or none
+// of it read) decodes to nothing. The cut is expected here, so it is not logged
+// as a failure. When decoding fails (corrupt stream, zstd window > 8 MiB) or
+// the encoding is unsupported and the bytes are not valid UTF-8, undecoded is
+// true and the exact raw bytes are returned so callers store them as binary
+// rather than text. Valid UTF-8 bodies under an unsupported encoding stay text
+// (undecoded=false). Over-limit bombs still return pkg.ErrDecompressedTooLarge.
+func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, bool, string, error) {
 	var r io.Reader
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "gzip":
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return []byte{}, nil // cut in its header
+			return []byte{}, false, "", nil // cut in its header
 		}
 		if err != nil {
-			return nil, err
+			return data, true, pkg.BodyDecodeErrorReason(err), nil
 		}
 		defer zr.Close()
 		r = zr
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(data))
+	case "zstd":
+		zr, err := pkg.NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			return data, true, pkg.BodyDecodeErrorReason(err), nil
+		}
+		defer zr.Close()
+		r = zr
 	case "", "identity":
-		return data, nil
+		return data, false, "", nil
 	default:
-		return data, nil
+		if utf8.Valid(data) {
+			return data, false, "", nil
+		}
+		return data, true, "unsupported_encoding", nil
 	}
 	out, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(out)) > limit {
-		return nil, fmt.Errorf("%w of %d bytes (possible decompression bomb)", pkg.ErrDecompressedTooLarge, limit)
+		return nil, false, "", fmt.Errorf("%w of %d bytes (possible decompression bomb)", pkg.ErrDecompressedTooLarge, limit)
 	}
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, err
+		return data, true, pkg.BodyDecodeErrorReason(err), nil
 	}
-	return out, nil
+	return out, false, "", nil
 }
 
 // recordedDestPort is the destination port a call is recorded and its
@@ -1271,15 +1285,23 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	req.Header.Set("Host", req.Host)
 
 	var reqBody []byte
+	var reqBodyUndecoded bool
+	var bodyDecodeErr string
 	if req.Body != nil {
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read request body: %w", err)
 		}
-		if req.Header.Get("Content-Encoding") != "" {
-			reqBody, err = pkg.Decompress(h.Logger, req.Header.Get("Content-Encoding"), reqBody, pkg.MaxDecompressedSize)
+		if enc := req.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			var reason string
+			reqBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, reqBody, pkg.MaxDecompressedSize)
 			if err != nil {
 				return nil, fmt.Errorf("decompress request body: %w", err)
+			}
+			if undecoded {
+				reqBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 	}
@@ -1299,6 +1321,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	}
 
 	var respBody []byte
+	var respBodyUndecoded bool
 	// wire is the body as the server sent it, encoded (respBody once decoded):
 	// what a digest over the encoded bytes was computed over.
 	var wire []byte
@@ -1350,13 +1373,25 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			// Not a response with no body by rule (to a HEAD, a 204, a 304):
 			// its encoding describes a body it does not carry, and it is
 			// recorded, or not, as a whole one is.
+			var undecoded bool
+			var reason string
 			if (cut || m.RespReadInPart) && !responseHasNoBody(req.Method, respParsed.StatusCode) {
-				respBody, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
+				respBody, undecoded, reason, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
+				if undecoded {
+					h.Logger.Warn("failed to decode partial HTTP response body; storing raw bytes as binary",
+						zap.String("encoding", enc),
+						zap.String("reason", reason),
+						zap.Int("raw_bytes", len(respBody)))
+				}
 			} else {
-				respBody, err = pkg.Decompress(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
+				respBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("decompress response body: %w", err)
+			}
+			if undecoded {
+				respBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 		// A response with no body by rule (to a HEAD, a 1xx, 204 or 304)
@@ -1382,7 +1417,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// part (the only answer cut short that is recorded) has no place for the
 	// rest it did not read.
 	var marks *models.HTTPAnswerMarks
-	if fault == nil && !m.RespReadInPart {
+	if fault == nil && !m.RespReadInPart && !respBodyUndecoded {
 		marks = answerMarks(m.Resp, m.RespWrites, respParsed.Header.Get("Content-Encoding"), len(respBody))
 	}
 
@@ -1391,6 +1426,12 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		"type":      models.HTTPClient,
 		"operation": req.Method,
 		"connID":    connID,
+	}
+	if reqBodyUndecoded || respBodyUndecoded {
+		meta[models.MetadataBodyUndecoded] = "true"
+		if bodyDecodeErr != "" {
+			meta[models.MetadataBodyDecodeError] = bodyDecodeErr
+		}
 	}
 	if isHTTPExchangeTLS(opts.DstCfg, nil, opts.TLS || m.TLS, req.URL) {
 		meta["tls"] = "true"
@@ -1430,7 +1471,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// replay recomputes over the body it sends (models.MetadataBodyDigestsKey),
 	// once the exchange is known to be recorded: passthrough traffic is not.
 	// Not of a body its client read only in part: no digest is of a part.
-	if !cut && !m.RespReadInPart {
+	if !cut && !m.RespReadInPart && !respBodyUndecoded {
 		if note := bodydigest.Note(pkg.ToYamlHTTPHeader(respParsed.Header), respBody, wire); note != "" {
 			meta[models.MetadataBodyDigestsKey] = note
 		}
@@ -1446,6 +1487,20 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		ptLifetime = models.LifetimeSession
 		meta[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 	}
+	var reqBodyText string
+	var reqBodyRaw models.BinaryBytes
+	if reqBodyUndecoded {
+		reqBodyRaw = models.BinaryBytes(reqBody)
+	} else {
+		reqBodyText = string(reqBody)
+	}
+	var respBodyText string
+	var respBodyRaw models.BinaryBytes
+	if respBodyUndecoded {
+		respBodyRaw = models.BinaryBytes(respBody)
+	} else {
+		respBodyText = string(respBody)
+	}
 	mock := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mocks",
@@ -1453,19 +1508,23 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		Spec: models.MockSpec{
 			Metadata: meta,
 			HTTPReq: &models.HTTPReq{
-				Method:     models.Method(req.Method),
-				ProtoMajor: req.ProtoMajor,
-				ProtoMinor: req.ProtoMinor,
-				URL:        req.URL.String(),
-				Header:     pkg.ToYamlHTTPHeader(req.Header),
-				Body:       string(reqBody),
-				URLParams:  pkg.URLParams(req),
+				Method:        models.Method(req.Method),
+				ProtoMajor:    req.ProtoMajor,
+				ProtoMinor:    req.ProtoMinor,
+				URL:           req.URL.String(),
+				Header:        pkg.ToYamlHTTPHeader(req.Header),
+				Body:          reqBodyText,
+				BodyRaw:       reqBodyRaw,
+				BodyUndecoded: reqBodyUndecoded,
+				URLParams:     pkg.URLParams(req),
 			},
 			HTTPResp: &models.HTTPResp{
 				StatusCode:    respParsed.StatusCode,
 				StatusMessage: customReason(respParsed),
 				Header:        pkg.ToYamlHTTPHeader(respParsed.Header),
-				Body:          string(respBody),
+				Body:          respBodyText,
+				BodyRaw:       respBodyRaw,
+				BodyUndecoded: respBodyUndecoded,
 
 				// Replay serves this response: keep what it takes to serve a
 				// repeated header (Set-Cookie) on its own lines.

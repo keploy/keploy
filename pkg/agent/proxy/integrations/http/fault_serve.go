@@ -217,8 +217,9 @@ func (h *HTTP) serveStoppedReading(ctx context.Context, clientConn net.Conn, stu
 	if responseHasNoBody(method, resp.StatusCode) {
 		return false, nil
 	}
-	if fault.BodyBytes > int64(len(resp.Body)) {
-		return true, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body holds %d", name, fault.BodyBytes, len(resp.Body))
+	bodyLen := int64(len(resp.EffectiveBodyBytes()))
+	if fault.BodyBytes > bodyLen {
+		return true, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body holds %d", name, fault.BodyBytes, bodyLen)
 	}
 	read := func(header http.Header, body string) (http.Header, string) {
 		return header, body[:fault.BodyBytes]

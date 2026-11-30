@@ -171,6 +171,9 @@ func livePrint(db integrations.MockMemDb, n strictNoise, body []byte) (uint64, b
 // redacted (compared with no live value).
 func plainPrint(m *models.Mock) (uint64, bool) {
 	r := m.Spec.HTTPReq
+	if r.BodyUndecoded {
+		return bodyPrint([]byte(r.BodyRaw), nil)
+	}
 	if len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
 		return 0, false
 	}

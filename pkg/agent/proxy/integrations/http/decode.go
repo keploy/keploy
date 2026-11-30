@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -209,13 +210,35 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 			}
 
-			if input.header.Get("Content-Encoding") != "" {
+			if enc := input.header.Get("Content-Encoding"); enc != "" {
 				input.encoded = input.body
-				input.body, err = pkg.Decompress(h.Logger, input.header.Get("Content-Encoding"), input.body, pkg.MaxDecompressedSize)
-				if err != nil {
-					utils.LogError(h.Logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-					errCh <- err
-					return
+				if !pkg.IsSupportedContentEncoding(enc) {
+					if utf8.Valid(input.body) {
+						h.Logger.Debug("unsupported HTTP Content-Encoding on valid UTF-8 live request; keeping body as text for matching",
+							zap.String("encoding", enc),
+							zap.Int("raw_bytes", len(input.body)))
+					} else {
+						h.Logger.Warn("unsupported HTTP Content-Encoding on live request; keeping raw bytes for matching",
+							zap.String("encoding", enc),
+							zap.Int("raw_bytes", len(input.body)))
+					}
+				} else {
+					decoded, decErr := pkg.DecompressQuiet(h.Logger, enc, input.body, pkg.MaxDecompressedSize)
+					if decErr != nil {
+						if errors.Is(decErr, pkg.ErrDecompressedTooLarge) {
+							utils.LogError(h.Logger, decErr, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+							errCh <- decErr
+							return
+						}
+						h.Logger.Warn("failed to decode live HTTP request body; keeping raw bytes for matching",
+							zap.String("encoding", enc),
+							zap.String("reason", pkg.BodyDecodeErrorReason(decErr)),
+							zap.Int("raw_bytes", len(input.body)),
+							zap.Any("metadata", utils.GetReqMeta(ctx, request)),
+							zap.Error(decErr))
+					} else {
+						input.body = decoded
+					}
 				}
 			}
 

@@ -651,9 +651,9 @@ func TestRecordV2_FaultOnAPassthroughCallIsNotRecorded(t *testing.T) {
 	}
 }
 
-// A faulted call whose request does not decode is reported, as any is.
+// A faulted call whose request cannot be parsed is reported, as any is.
 func TestRecordV2_FaultOnARequestThatDoesNotDecodeIsAnError(t *testing.T) {
-	const req = "POST /charge HTTP/1.1\r\nHost: pay.example\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"
+	const req = "POST /charge HTTP/a.b\r\nHost: pay.example\r\nContent-Length: 3\r\n\r\nabc"
 	c := newRelayedConn(t)
 	c.start(t)
 	write(t, c.app, c.src, req)

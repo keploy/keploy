@@ -155,7 +155,6 @@ func TestTakeRequestKeepsTheWordsOfABodyItCannotRead(t *testing.T) {
 		{"deflate, raw, no zlib window", "Content-Encoding: deflate\r\n", storedDeflate(0x88, padded(59)), false, "Content-Encoding deflate)"},
 		{"deflate, raw, no zlib check", "Content-Encoding: deflate\r\n", storedDeflate(0x08, padded(40)), false, "Content-Encoding deflate)"},
 		{"deflate, raw", "Content-Encoding: deflate\r\n", encode(t, "raw deflate", small), false, "Content-Encoding deflate)"},
-		{"zstd", "Content-Encoding: zstd\r\n", encode(t, "zstd", small), false, "Content-Encoding zstd)"},
 		{"x-gzip", "Content-Encoding: x-gzip\r\n", encode(t, "x-gzip", small), false, "Content-Encoding x-gzip)"},
 		{"gzip larger than keploy reads once decoded", "Content-Encoding: gzip\r\n", bomb.Bytes(), false, "decoded, its body is larger than"},
 		{"a form that sends a file", "Content-Type: multipart/form-data; boundary=XX\r\n", form, false, "form part f sends a file"},
@@ -214,12 +213,13 @@ func TestTakeRequestGivesNoWordsWhereItCannotReadThem(t *testing.T) {
 	for _, c := range []struct{ name, headers, sent, why string }{
 		{"read", "Content-Type: application/json\r\n", string(small), ""},
 		{"gzip read", "Content-Encoding: gzip\r\n", string(encode(t, "gzip", small)), ""},
+		{"zstd read", "Content-Encoding: zstd\r\n", string(encode(t, "zstd", small)), ""},
 		{"an encoding keploy does not decode", "Content-Encoding: compress\r\n", string(small), "Content-Encoding compress)"},
 		{"two encodings", "Content-Encoding: gzip, br\r\n", string(encode(t, "gzip", small)), "Content-Encoding gzip, br)"},
 		{"gzip that does not decode", "Content-Encoding: gzip\r\n", string(small), "does not decode as its Content-Encoding gzip says"},
 		{"deflate that does not decode", "Content-Encoding: deflate\r\n", string(encode(t, "zlib", small)[:20]), "Content-Encoding deflate)"},
 		{"raw deflate that does not decode", "Content-Encoding: deflate\r\n", string(encode(t, "raw deflate", small)[:20]), "Content-Encoding deflate)"},
-		{"zstd that does not decode", "Content-Encoding: zstd\r\n", string(encode(t, "zstd", small)[:20]), "Content-Encoding zstd)"},
+		{"zstd that does not decode", "Content-Encoding: zstd\r\n", string(encode(t, "zstd", small)[:20]), "does not decode as its Content-Encoding zstd says"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			log := &requestLog{}
@@ -272,7 +272,7 @@ func TestTakeRequestGivesNoWordsWhereItCannotReadThem(t *testing.T) {
 			sent    []byte
 			words   bool
 		}{
-			{"Content-Encoding: zstd\r\n", encode(t, "zstd", small), false},
+			{"Content-Encoding: deflate\r\n", encode(t, "zlib", small), false},
 			{"Content-Encoding: gzip\r\n", encode(t, "gzip", big), false},
 			{"", big, true},
 		} {

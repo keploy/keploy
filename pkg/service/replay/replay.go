@@ -5216,16 +5216,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						// The request as it was sent: each placeholder at
 						// the value it carried.
 						Req: models.HTTPReq{
-							Method:     sent.HTTPReq.Method,
-							ProtoMajor: sent.HTTPReq.ProtoMajor,
-							ProtoMinor: sent.HTTPReq.ProtoMinor,
-							URL:        sent.HTTPReq.URL,
-							URLParams:  sent.HTTPReq.URLParams,
-							Header:     sent.HTTPReq.Header,
-							Body:       sent.HTTPReq.Body,
-							Binary:     sent.HTTPReq.Binary,
-							Form:       sent.HTTPReq.Form,
-							Timestamp:  sent.HTTPReq.Timestamp,
+							Method:        sent.HTTPReq.Method,
+							ProtoMajor:    sent.HTTPReq.ProtoMajor,
+							ProtoMinor:    sent.HTTPReq.ProtoMinor,
+							URL:           sent.HTTPReq.URL,
+							URLParams:     sent.HTTPReq.URLParams,
+							Header:        sent.HTTPReq.Header,
+							Body:          sent.HTTPReq.Body,
+							BodyRaw:       sent.HTTPReq.BodyRaw,
+							BodyUndecoded: sent.HTTPReq.BodyUndecoded,
+							Binary:        sent.HTTPReq.Binary,
+							Form:          sent.HTTPReq.Form,
+							Timestamp:     sent.HTTPReq.Timestamp,
 
 							HeaderLineLengths: sent.HTTPReq.HeaderLineLengths,
 							RawFormBody:       sent.HTTPReq.RawFormBody,
@@ -6403,16 +6405,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					TestCaseID: tc.Name,
 					// The request as it was sent.
 					Req: models.HTTPReq{
-						Method:     sent.HTTPReq.Method,
-						ProtoMajor: sent.HTTPReq.ProtoMajor,
-						ProtoMinor: sent.HTTPReq.ProtoMinor,
-						URL:        sent.HTTPReq.URL,
-						URLParams:  sent.HTTPReq.URLParams,
-						Header:     sent.HTTPReq.Header,
-						Body:       sent.HTTPReq.Body,
-						Binary:     sent.HTTPReq.Binary,
-						Form:       sent.HTTPReq.Form,
-						Timestamp:  sent.HTTPReq.Timestamp,
+						Method:        sent.HTTPReq.Method,
+						ProtoMajor:    sent.HTTPReq.ProtoMajor,
+						ProtoMinor:    sent.HTTPReq.ProtoMinor,
+						URL:           sent.HTTPReq.URL,
+						URLParams:     sent.HTTPReq.URLParams,
+						Header:        sent.HTTPReq.Header,
+						Body:          sent.HTTPReq.Body,
+						BodyRaw:       sent.HTTPReq.BodyRaw,
+						BodyUndecoded: sent.HTTPReq.BodyUndecoded,
+						Binary:        sent.HTTPReq.Binary,
+						Form:          sent.HTTPReq.Form,
+						Timestamp:     sent.HTTPReq.Timestamp,
 
 						HeaderLineLengths: sent.HTTPReq.HeaderLineLengths,
 						RawFormBody:       sent.HTTPReq.RawFormBody,
@@ -9573,7 +9577,7 @@ func originalHTTPRespBodySize(tc *models.TestCase, actualResponse *models.HTTPRe
 		return 0
 	}
 
-	return int64(len(actualResponse.Body))
+	return int64(len(actualResponse.EffectiveBodyBytes()))
 }
 
 func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTPResp, originalBodySize int64) {
@@ -9584,6 +9588,7 @@ func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTP
 	actualResponse.BodySize = originalBodySize
 	actualResponse.BodySkipped = true
 	actualResponse.Body = ""
+	actualResponse.BodyRaw = nil
 }
 
 func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, noiseConfig map[string]map[string][]string, result *models.Result) bool {
@@ -10296,16 +10301,18 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 		_, result = r.compareHTTPResp(testCase, actualResponse, testSetID, true, httpMatcher.WithoutPassLine())
 
 		testCaseResult.Req = models.HTTPReq{
-			Method:     testCase.HTTPReq.Method,
-			ProtoMajor: testCase.HTTPReq.ProtoMajor,
-			ProtoMinor: testCase.HTTPReq.ProtoMinor,
-			URL:        testCase.HTTPReq.URL,
-			URLParams:  testCase.HTTPReq.URLParams,
-			Header:     testCase.HTTPReq.Header,
-			Body:       testCase.HTTPReq.Body,
-			Binary:     testCase.HTTPReq.Binary,
-			Form:       testCase.HTTPReq.Form,
-			Timestamp:  testCase.HTTPReq.Timestamp,
+			Method:        testCase.HTTPReq.Method,
+			ProtoMajor:    testCase.HTTPReq.ProtoMajor,
+			ProtoMinor:    testCase.HTTPReq.ProtoMinor,
+			URL:           testCase.HTTPReq.URL,
+			URLParams:     testCase.HTTPReq.URLParams,
+			Header:        testCase.HTTPReq.Header,
+			Body:          testCase.HTTPReq.Body,
+			BodyRaw:       testCase.HTTPReq.BodyRaw,
+			BodyUndecoded: testCase.HTTPReq.BodyUndecoded,
+			Binary:        testCase.HTTPReq.Binary,
+			Form:          testCase.HTTPReq.Form,
+			Timestamp:     testCase.HTTPReq.Timestamp,
 
 			HeaderLineLengths: testCase.HTTPReq.HeaderLineLengths,
 			RawFormBody:       testCase.HTTPReq.RawFormBody,
