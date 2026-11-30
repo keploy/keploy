@@ -120,12 +120,12 @@ type App struct {
 	setEndKill        atomic.Pointer[string]
 	beforeComposeStop atomic.Pointer[func(context.Context)]
 	logger            *zap.Logger
-	docker         docker.Client
-	cmd            utils.AppCommand
-	kind           utils.CmdType
-	opts           models.SetupOptions
-	container      string
-	composeService string
+	docker            docker.Client
+	cmd               utils.AppCommand
+	kind              utils.CmdType
+	opts              models.SetupOptions
+	container         string
+	composeService    string
 	// composeAbort is what the user's compose up abort flags say, which
 	// keploy does on its watch (compose_userabort.go).
 	composeAbort     composeAbortRule

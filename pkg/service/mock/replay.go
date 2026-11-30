@@ -521,6 +521,16 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		m.composeAgentLive = false
 		finalizeAppErr()
 	}
+	// A failure while the agent is held live (a read of the windows or of
+	// mock.real that failed) ends the run all the same: the project's stop
+	// is released and the test command's exit collected, so the receipt
+	// says it ran, with its code, not that it never did (ran). Deferred after
+	// the receipt's writer, so it runs before it.
+	defer func() {
+		if err != nil {
+			finishCompose()
+		}
+	}()
 
 	if parent.Err() != nil { // user Ctrl+C / a signal interrupted the replay
 		// Stopped before it finished: not judged, 128+N (the deferred rule

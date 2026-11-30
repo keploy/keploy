@@ -686,6 +686,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			msg = "the recording was not kept: the agent could not exclude every process that predates the test command, so their children's calls may have been recorded as the test command's; the existing mock set (if any) was left unchanged"
 		}
 		m.logger.Error(msg, append(pidMapFields(refused), zap.Int("mocks", mockCount), zap.String("mock-set", name), zap.String("reason", reason))...)
+		finishCompose()
 		if parent.Err() == nil {
 			m.propagateExit(appErr, "record")
 		}
@@ -711,6 +712,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		}
 		m.logger.Error("the recording was not kept: keploy could not capture every call the test command made; the existing mock set (if any) was left unchanged ("+provenswitch.Env+"=1)",
 			zap.Int("mocks", mockCount), zap.String("mock-set", name), zap.String("reason", lostLosses.LogText()))
+		finishCompose()
 		if parent.Err() == nil {
 			m.propagateExit(appErr, "record")
 		}
@@ -728,6 +730,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	if lost {
 		stopReason = "the recording may be incomplete: Keploy could not confirm it saved all the mocks the keploy agent captured"
 		err := errors.New(stopReason)
+		finishCompose()
 		if parent.Err() == nil {
 			// Not the user: the agent died under the test command, which is
 			// why it ended its stream early. Say why, as a run that did not

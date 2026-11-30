@@ -856,11 +856,6 @@ func composeDieOfAnEarlierRun(m events.Message, state *container.State) bool {
 	return false
 }
 
-// composeHaltEnd is the run's end on a halt of the app: halt is closed, the
-// app's exit is no longer taken for one (stopping), and the project is
-// stopped, as compose's abort stopped it, or taken down (composeDown) when
-// keploy cannot tell it. Both the watch and the run, on an up that returned on
-// the app's own exit, may come to it at once: it runs once.
 // SetBeforeComposeStop registers a hook invoked in composeHaltEnd when the
 // app container exits on its own while keploy's agent container is still live,
 // before stopComposeProject stops the agent.
@@ -872,6 +867,14 @@ func (a *App) SetBeforeComposeStop(fn func(context.Context)) {
 	a.beforeComposeStop.Store(&fn)
 }
 
+// composeHaltEnd is the run's end on a halt of the app: halt is closed, the
+// app's exit is no longer taken for one (stopping), and the project is
+// stopped, as compose's abort stopped it, or taken down (composeDown) when
+// keploy cannot tell it. Both the watch and the run, on an up that returned on
+// the app's own exit, may come to it at once: it runs once. An app that halted
+// on its own with keploy's agent live (the halt names no agent) first waits
+// for the run's BeforeComposeStop (SetBeforeComposeStop), which reads the
+// run's end from the live agent; the project is stopped once it returns.
 func (a *App) composeHaltEnd(ctx context.Context, halt chan struct{}, composeDown func()) func() {
 	var once sync.Once
 	return func() {

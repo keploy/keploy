@@ -80,15 +80,17 @@ func (m *mockService) pidMapBaseline(ctx context.Context, phase string) pidMapBa
 }
 
 // pidMapRefusedDuring is what the agent refused from base on, read once the
-// test command has exited. Natively the agent is still up and is asked. Under
-// compose it has stopped with the project: a replay reads the account it left
-// on stopping, and a recording, for which it leaves none, cannot be checked.
+// test command has exited. Natively the agent is still up and is asked, and so
+// is a compose replay's agent that keploy holds up for the run's end
+// (composeAgentLive). Otherwise under compose it has stopped with the project:
+// a replay reads the account it left on stopping, and a recording, for which
+// it leaves none, cannot be checked.
 func (m *mockService) pidMapRefusedDuring(ctx context.Context, base pidMapBase, phase string) pidMapCheck {
 	if !base.known {
 		return pidMapCheck{unreadable: base.unreadable}
 	}
 	var now models.PIDMapRefusals
-	if m.isDockerCompose() {
+	if m.isDockerCompose() && !m.composeAgentLive {
 		reader, ok := m.instrumentation.(ComposeOutcomeReader)
 		if !ok || phase != "replay" {
 			m.logger.Debug("under docker compose the agent stops with the project and leaves no account of a recording; capture completeness is not checked")
