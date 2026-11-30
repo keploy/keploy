@@ -2886,18 +2886,17 @@ type cmdSpanEdit struct {
 // `--`), invoking match(flag, val) for each value-taking option. When match
 // returns true, that option and its value are removed from cmd (preserving any
 // preceding boolean flags in a combined short-flag word such as `-itp 8080:80`
-// -> `-it`). For commands that are not a `docker run` command, it walks all
-// shell words with the same POSIX-like parser. If cmd has an unterminated
-// quote or trailing backslash, cmd is returned unchanged.
+// -> `-it`). Commands that are not a `docker run` command (such as `docker
+// compose` or `docker start`), or that have an unterminated quote or trailing
+// backslash, are returned unchanged.
 func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) string {
 	words, ok := scanShellWords(cmd)
 	if !ok {
 		return cmd
 	}
 	optStart := dockerRunOptionsStart(words)
-	stopAtPositional := optStart >= 0
 	if optStart < 0 {
-		optStart = 0
+		return cmd
 	}
 
 	var edits []cmdSpanEdit
@@ -2908,10 +2907,7 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 		// it: that word may end in an escaped blank (FOO=bar\<space>) or an
 		// escaped backslash before a raw newline (a\\<newline>), and taking
 		// part of it would glue the next word on.
-		minStart := 0
-		if firstWordIdx > 0 {
-			minStart = words[firstWordIdx-1].end
-		}
+		minStart := words[firstWordIdx-1].end
 		if len(edits) > 0 && edits[len(edits)-1].end > minStart {
 			minStart = edits[len(edits)-1].end
 		}
@@ -2929,35 +2925,14 @@ func ExtractDockerRunOptions(cmd string, match func(flag, val string) bool) stri
 		}
 		if s < start {
 			start = s
-		} else if start == 0 {
-			for end < len(cmd) {
-				if end+1 < len(cmd) && cmd[end] == '\\' && cmd[end+1] == '\n' {
-					end += 2
-					continue
-				}
-				if isShellSpace(cmd[end]) {
-					end++
-					continue
-				}
-				break
-			}
 		}
 		edits = append(edits, cmdSpanEdit{start: start, end: end})
 	}
 
 	for i := optStart; i < len(words); i++ {
 		w := words[i].value
-		if w == "--" {
-			if stopAtPositional {
-				break
-			}
-			continue
-		}
-		if w == "-" || !strings.HasPrefix(w, "-") {
-			if stopAtPositional {
-				break
-			}
-			continue
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			break
 		}
 
 		if strings.HasPrefix(w, "--") {
@@ -3054,8 +3029,9 @@ func isShellSafeWord(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+		switch c := s[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
 			return false
 		}
 	}

@@ -119,6 +119,7 @@ func aliasWord(what, s string) (string, error) {
 	return aliasWordForOS(runtime.GOOS, what, s)
 }
 
+// aliasWordForOS renders s as one word of the docker alias for goos.
 func aliasWordForOS(goos, what, s string) (string, error) {
 	if goos != "windows" {
 		return shellQuote(s), nil
@@ -127,6 +128,64 @@ func aliasWordForOS(goos, what, s string) (string, error) {
 		return "", fmt.Errorf("%s %q cannot be forwarded to the keploy agent container on windows: the docker alias is run by cmd.exe, which would act on its %q", what, s, windowsCmdOperators)
 	}
 	return s, nil
+}
+
+// agentPortFlags renders the app's published ports (models.SetupOptions.AppPorts)
+// as docker run flags for the agent container, quoting each port spec through
+// aliasWord so IPv6 brackets (such as [::1]:8080:80) or other shell characters
+// are never expanded by the shell running the alias.
+func agentPortFlags(ports []string) (string, error) {
+	return agentPortFlagsForOS(runtime.GOOS, ports)
+}
+
+func agentPortFlagsForOS(goos string, ports []string) (string, error) {
+	var b strings.Builder
+	for _, entry := range ports {
+		flag, spec := "-p", strings.TrimSpace(entry)
+		switch {
+		case spec == "-p" || spec == "--publish":
+			continue
+		case strings.HasPrefix(spec, "--publish "):
+			flag, spec = "--publish", strings.TrimSpace(strings.TrimPrefix(spec, "--publish "))
+		case strings.HasPrefix(spec, "--publish="):
+			flag, spec = "--publish", strings.TrimSpace(strings.TrimPrefix(spec, "--publish="))
+		case strings.HasPrefix(spec, "-p "):
+			flag, spec = "-p", strings.TrimSpace(strings.TrimPrefix(spec, "-p "))
+		case strings.HasPrefix(spec, "-p="):
+			flag, spec = "-p", strings.TrimSpace(strings.TrimPrefix(spec, "-p="))
+		}
+		if spec == "" {
+			continue
+		}
+		w, err := aliasWordForOS(goos, "the app's "+flag, spec)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(" " + flag + " " + w)
+	}
+	return b.String(), nil
+}
+
+// agentNetworkFlags renders the app's Docker networks (models.SetupOptions.AppNetworks)
+// as --network flags for the agent container, quoting each network name through
+// aliasWord.
+func agentNetworkFlags(networks []string) (string, error) {
+	return agentNetworkFlagsForOS(runtime.GOOS, networks)
+}
+
+func agentNetworkFlagsForOS(goos string, networks []string) (string, error) {
+	var b strings.Builder
+	for _, network := range networks {
+		if network == "" {
+			continue
+		}
+		w, err := aliasWordForOS(goos, "the app's --network", network)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(" --network " + w)
+	}
+	return b.String(), nil
 }
 
 // dockerEnvKeyRE is the env names the docker alias forwards (`-e KEY=VALUE`,
@@ -361,15 +420,15 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 		envs = envs + " "
 	}
 
-	appPortsStr := ""
-	if len(opts.AppPorts) > 0 {
-		appPortsStr = " " + strings.Join(opts.AppPorts, " ")
+	appPortsStr, err := agentPortFlags(opts.AppPorts)
+	if err != nil {
+		utils.LogError(logger, err, "failed to build the keploy agent docker alias")
+		return "", err
 	}
-	appNetworkStr := ""
-	if len(opts.AppNetworks) > 0 {
-		for _, network := range opts.AppNetworks {
-			appNetworkStr += " --network " + network
-		}
+	appNetworkStr, err := agentNetworkFlags(opts.AppNetworks)
+	if err != nil {
+		utils.LogError(logger, err, "failed to build the keploy agent docker alias")
+		return "", err
 	}
 
 	// The app's own host entries, and host.docker.internal at host-gateway:

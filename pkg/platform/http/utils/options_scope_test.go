@@ -28,9 +28,17 @@ func TestExtractorsLeaveTheContainersCommandAlone(t *testing.T) {
 	if !reflect.DeepEqual(hosts, []string{"db:10.0.0.2"}) || !reflect.DeepEqual(dns, models.AppDNS{Servers: []string{"10.0.0.53"}}) {
 		t.Fatalf("hosts %q dns %+v, want only docker run's own", hosts, dns)
 	}
-	// A command keploy cannot split (not a docker run) is read whole, as before.
-	if c, p, _ := ExtractDockerFlags("docker start -p 1 app"); c != "docker start app" || len(p) != 1 {
-		t.Fatalf("an unsplit command: %q %q", c, p)
+	// Commands that are not `docker run` (such as `docker start` or
+	// `docker compose`) are returned unchanged so compose's `-p` project name
+	// is never stripped even if a caller skips its own command-type guard.
+	for _, nonRun := range []string{
+		"docker start -p 1 app",
+		"docker compose -p proj up",
+		"docker compose -p proj run svc",
+	} {
+		if c, p, n := ExtractDockerFlags(nonRun); c != nonRun || len(p) != 0 || len(n) != 0 {
+			t.Fatalf("non-run command %q: got %q ports=%q networks=%q, want unchanged", nonRun, c, p, n)
+		}
 	}
 }
 
@@ -221,6 +229,23 @@ func TestExtractorsByShellWord(t *testing.T) {
 			if cleaned, ports, _ := ExtractDockerFlags(c.cmd); cleaned != c.want || !reflect.DeepEqual(ports, []string{"-p 8080:80"}) {
 				t.Errorf("%q: cleaned %q ports %q, want %q", c.cmd, cleaned, ports, c.want)
 			}
+		}
+	})
+
+	// Empty option values (--network=, -p "", --publish=, --add-host=, --dns=)
+	// must not be extracted into empty flags that shift the agent's docker args.
+	t.Run("empty-values-are-skipped", func(t *testing.T) {
+		cmd := `docker run --network= -p "" --publish= --add-host= --dns= --dns-search="" --dns-option= -p 8080:80 img:1`
+		cleaned, ports, networks := ExtractDockerFlags(cmd)
+		cleaned, hosts := ExtractAddHosts(cleaned)
+		cleaned, dns := ExtractDNSFlags(cleaned)
+
+		want := `docker run --network= -p "" --publish= --add-host= --dns= --dns-search="" --dns-option= img:1`
+		if cleaned != want {
+			t.Fatalf("cleaned:\n  %q\nwant:\n  %q", cleaned, want)
+		}
+		if !reflect.DeepEqual(ports, []string{"-p 8080:80"}) || len(networks) != 0 || len(hosts) != 0 || !dns.Empty() {
+			t.Fatalf("unexpected empty-value extraction: ports=%q networks=%q hosts=%q dns=%+v", ports, networks, hosts, dns)
 		}
 	})
 }

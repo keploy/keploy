@@ -11,6 +11,9 @@ import (
 
 func ExtractDockerFlags(cmd string) (cleanedCmd string, ports []string, networks []string) {
 	cleanedCmd = keployUtils.ExtractDockerRunOptions(cmd, func(flag, val string) bool {
+		if val == "" {
+			return false
+		}
 		switch flag {
 		case "-p", "--publish":
 			ports = append(ports, "-p "+val)
@@ -31,6 +34,9 @@ func ExtractDockerFlags(cmd string) (cleanedCmd string, ports []string, networks
 // agent container carries them (models.SetupOptions.AppExtraHosts).
 func ExtractAddHosts(cmd string) (cleanedCmd string, hosts []string) {
 	cleanedCmd = keployUtils.ExtractDockerRunOptions(cmd, func(flag, val string) bool {
+		if val == "" {
+			return false
+		}
 		if flag == "--add-host" {
 			hosts = append(hosts, val)
 			return true
@@ -49,6 +55,9 @@ func ExtractAddHosts(cmd string) (cleanedCmd string, hosts []string) {
 // (models.SetupOptions.AppDNS).
 func ExtractDNSFlags(cmd string) (cleanedCmd string, dns models.AppDNS) {
 	cleanedCmd = keployUtils.ExtractDockerRunOptions(cmd, func(flag, val string) bool {
+		if val == "" {
+			return false
+		}
 		switch flag {
 		case "--dns":
 			dns.Servers = append(dns.Servers, val)
