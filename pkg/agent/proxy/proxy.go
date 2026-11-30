@@ -480,6 +480,9 @@ type Proxy struct {
 	// topology is told, under the proven switch, where the run's calls to
 	// local listeners went (SetTopologySink).
 	topology atomic.Pointer[topologyBox]
+	// requestTakerCheck reports whether the agent's ingress proxy has a
+	// request taker wired (SetRequestTakerCheck); nil means unchecked.
+	requestTakerCheck atomic.Pointer[requestTakerCheckBox]
 
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at

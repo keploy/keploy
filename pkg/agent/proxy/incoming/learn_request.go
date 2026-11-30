@@ -52,6 +52,10 @@ func (pm *IngressProxyManager) SetRequestTaker(t RequestTaker) { pm.requestTaker
 // (SetRequestTaker): nil where none.
 func (pm *IngressProxyManager) RequestTaker() RequestTaker { return pm.requestTaker }
 
+// HasRequestTaker reports whether the ingress has a request taker wired
+// (SetRequestTaker).
+func (pm *IngressProxyManager) HasRequestTaker() bool { return pm != nil && pm.requestTaker != nil }
+
 // maxTakenBody is the largest request body the ingress reads before the
 // application is given it, for the learn step: a recording keeps a larger
 // one apart from its test case (hooksUtils.LargeBodyThreshold), which the

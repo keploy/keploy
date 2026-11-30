@@ -242,8 +242,17 @@ jobs:
       # checks that the agent names the child; the exported-reads row reads
       # a claiming child as a conformance check of an integration does
       # (CallerPID, ProcStart, ProcAlive), while it runs and once it exited.
-      - name: Test the claim's process reads (amd64)
-        run: go test -count=1 -run "TestTheClaimReadsTheCallerFromTheConnection|TestTheExportedReads|TestCallerPID|TestSameEndpoint|TestTCPOwnerOnWindows|TestTheWindowsTCP|TestWindowsProc|TestDescendsByCreation" ./pkg/agent/routes/ ./pkg/service/agent/
+      - name: Test the claim's process reads and request-taker wiring (amd64)
+        run: go test -count=1 -run "TestTheClaimReadsTheCallerFromTheConnection|TestTheExportedReads|TestCallerPID|TestSameEndpoint|TestTCPOwnerOnWindows|TestTheWindowsTCP|TestWindowsProc|TestDescendsByCreation|TestAgentNewWiresRequestTakerCheckFromIngress" ./pkg/agent/routes/ ./pkg/service/agent/
+        shell: cmd
+
+      # Windows passive TCP listener ownership (GetExtendedTcpTable), process
+      # lineage (Toolhelp32 + creation FILETIME), executable lookup
+      # (QueryFullProcessImageName), shared winproc helpers, and child-app
+      # serveTreeListener live routing (including IPV6_V6ONLY non-match and
+      # unnamed-caller warnings). Runs with no elevation.
+      - name: Test Windows listener ownership, lineage, and shared winproc helpers (amd64)
+        run: go test -count=1 ./pkg/agent/winproc/ && go test -count=1 -run "^(TestWindowsListenerOwnerFindsThisProcessPassively|TestWindowsListenerOwnerRespectsIPv6Only|TestWindowsDescendsChildGrandchildAndProgramOf|TestWindowsServeTreeListenerRoutesChildAppToLiveHandler|TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest)$" ./pkg/agent/proxy/
         shell: cmd
 
       # The proxy's count of its accepts on Windows. listenerDrops is 0 here:

@@ -485,3 +485,49 @@ func TestAValueSentAgainBindsAtItsFirstSendAndMissesWhereTheSecondDiffers(t *tes
 		})
 	}
 }
+
+// When an agent has no request taker wired on its ingress proxy, a variable
+// bound at a client test's request cannot be observed from incoming requests.
+// Under KEPLOY_PROVEN, the per-call MISS note must state that this agent has
+// no request taker rather than blaming the test for not sending a request.
+func TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	p, mm, logs, open := caseBindsProxy(t)
+	wired := false
+	p.SetRequestTakerCheck(func() bool { return wired })
+
+	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
+	open()
+
+	why := mm.vars.Unbound("key")
+	if !strings.Contains(why, "this agent has no request taker") {
+		t.Fatalf("missing request taker noted %q; want 'this agent has no request taker'", why)
+	}
+	if strings.Contains(why, "no request of the test reached the application") {
+		t.Fatalf("missing request taker wrongly blamed the test: %q", why)
+	}
+	if got := postKey(t, mm, "/apps", "app-2"); strings.HasPrefix(got, "200 ") {
+		t.Fatalf("call using unbound variable was answered %s", got)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("warned %v", logs.All())
+	}
+
+	// Once a request taker is wired, the normal pre-request note applies.
+	wired = true
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
+	open()
+	if why := mm.vars.Unbound("key"); !strings.Contains(why, "no request of the test reached the application") {
+		t.Fatalf("wired request taker noted %q; want normal note", why)
+	}
+
+	// Clearing the check reverts to the default (unchecked -> normal note).
+	p.SetRequestTakerCheck(nil)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	p.TakeClientCases("test-1", []models.ClientCase{appsCase("post-apps-1", keyAtName)})
+	open()
+	if why := mm.vars.Unbound("key"); !strings.Contains(why, "no request of the test reached the application") {
+		t.Fatalf("nil check noted %q; want normal note", why)
+	}
+}
