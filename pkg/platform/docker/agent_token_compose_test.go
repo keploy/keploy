@@ -341,3 +341,43 @@ func TestGetKeployDockerAlias_WithoutATokenSetsNothingUp(t *testing.T) {
 	require.Contains(t, err.Error(), "no control-plane token to hand the keploy agent")
 	require.NotContains(t, err.Error(), "failed to initialise docker", "the docker client was set up for an agent with no token")
 }
+
+// TestGenerateKeployAgentService_TheOptOutGeneratesAnOpenAgent: with no token
+// and the explicit opt-out set, the service is generated and passes the
+// opt-out on (by name, as the token is), never a token; any other value of
+// the opt-out is no opt-out.
+func TestGenerateKeployAgentService_TheOptOutGeneratesAnOpenAgent(t *testing.T) {
+	noAgentToken(t)
+	gen := func() (*yaml.Node, error) {
+		return (&Impl{logger: zap.NewNop(), conf: &config.Config{}}).GenerateKeployAgentService(models.SetupOptions{
+			AgentPort:       16789,
+			KeployContainer: "keploy-agent",
+			AgentURI:        "http://localhost:16789/agent",
+		})
+	}
+	t.Setenv(token.InsecureNoAuthEnv, "true")
+	serviceNode, err := gen()
+	require.NoError(t, err)
+	out, err := yaml.Marshal(serviceNode)
+	require.NoError(t, err)
+	require.Contains(t, string(out), token.InsecureNoAuthEnv)
+	require.NotContains(t, string(out), token.InsecureNoAuthEnv+"=")
+	require.NotContains(t, string(out), token.Env)
+
+	t.Setenv(token.InsecureNoAuthEnv, "yes")
+	serviceNode, err = gen()
+	require.Error(t, err)
+	require.Nil(t, serviceNode)
+}
+
+// TestGenerateKeployAgentService_AMisspeltOptOutSaysSo: an opt-out value
+// other than "true" is no opt-out, and the error says why it did not count.
+func TestGenerateKeployAgentService_AMisspeltOptOutSaysSo(t *testing.T) {
+	noAgentToken(t)
+	t.Setenv(token.InsecureNoAuthEnv, "yes")
+	_, err := (&Impl{logger: zap.NewNop(), conf: &config.Config{}}).GenerateKeployAgentService(models.SetupOptions{
+		AgentPort: 16789, KeployContainer: "keploy-agent", AgentURI: "http://localhost:16789/agent",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `is set to "yes"`)
+}

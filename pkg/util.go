@@ -5993,7 +5993,19 @@ var controlPlaneProbed sync.Map
 // replays, and refusing to run would break every user who pins one. It is
 // logged at error level so that it reaches the operator and fails keploy's own
 // CI, which treats any ERROR in a run as fatal.
+// optedOutOfAgentAuth is token.OptedOut: a variable for the probe's tests,
+// which cannot reset the process's session.
+var optedOutOfAgentAuth = token.OptedOut
+
 func verifyControlPlaneGuarded(ctx context.Context, logger *zap.Logger, agentURI string) {
+	if optedOutOfAgentAuth() {
+		// The operator opted out (an agent with no token serves its API
+		// open, on purpose): there is no token to have handed over, and an
+		// open agent is what was asked for, not a failed handoff.
+		logger.Debug("not checking the control-plane authentication of an agent started without a token under "+token.InsecureNoAuthEnv+"=true",
+			zap.String("agent", ShownAgentURI(agentURI)))
+		return
+	}
 	launch, launched := token.Launched(agentURI)
 	if !launched {
 		logger.Debug("not checking the control-plane authentication of an agent this process did not launch",
