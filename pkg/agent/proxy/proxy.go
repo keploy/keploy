@@ -7753,7 +7753,7 @@ func (p *Proxy) closeDependencyConns() {
 // "Broken pipe"); dialed again, the listener saw a connection the caller
 // never made.
 func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *agent.NetworkAddress, dstAddr string, conn string, pre *util.Predialed, held treeListener) (served bool, outside *models.MockedRow, err error) {
-	if !p.mockMode || p.IsDocker || p.appPID == 0 {
+	if !p.refusesLocal() {
 		return false, nil, nil
 	}
 	ip, ok := treeListenerIP(dstAddr)
@@ -7785,7 +7785,15 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	// any other local listener is a dependency, recorded and mocked, and
 	// listed (design v14 §3.1).
 	proven := provenswitch.On()
-	if owner == 0 || !descends(owner, int(p.appPID)) {
+	inTree := owner != 0 && descends(owner, int(p.appPID))
+	if p.IsDocker {
+		// In Docker mock mode the app container shares the agent's PID and
+		// network namespaces; any local listener owned by a process other than
+		// the agent itself belongs to the app container (e.g. a dev server
+		// started by the test runner).
+		inTree = owner != 0 && owner != os.Getpid()
+	}
+	if !inTree {
 		p.logger.Debug("the destination is not a process the test command started", zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Bool("listening", listening))
 		if proven && (listening || recorded.has(dest.Port)) {
 			// Listed whether or not anything listens there now: a

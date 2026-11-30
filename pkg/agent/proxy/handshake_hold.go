@@ -196,7 +196,13 @@ func (p *Proxy) treeListenerAt(dest *agent.NetworkAddress) treeListener {
 }
 
 func (p *Proxy) refusesLocal() bool {
-	return p.mockMode && !p.IsDocker && p.appPID != 0
+	if !p.mockMode {
+		return false
+	}
+	if p.IsDocker {
+		return provenswitch.On()
+	}
+	return p.appPID != 0
 }
 
 func unowned(dest *agent.NetworkAddress) bool {
