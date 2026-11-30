@@ -186,28 +186,31 @@ var ProvenOnlyFlakyHeaders = []string{
 // counters that are, by construction, different on every response: the HTTP
 // date, request/correlation ids, distributed-trace ids and rate-limit counters.
 var volatileResponseHeaders = map[string]struct{}{
-	"date":                   {},
-	"x-request-id":           {},
-	"request-id":             {},
-	"x-correlation-id":       {},
-	"x-runtime":              {}, // Rails: per-request wall time
-	"traceparent":            {},
-	"tracestate":             {},
-	"b3":                     {},
-	"x-b3-traceid":           {},
-	"x-b3-spanid":            {},
-	"x-b3-parentspanid":      {},
-	"x-datadog-trace-id":     {},
-	"x-datadog-parent-id":    {},
-	"x-amzn-trace-id":        {},
-	"x-cloud-trace-context":  {},
-	"sentry-trace":           {},
-	"x-ratelimit-remaining":  {},
-	"x-ratelimit-reset":      {},
-	"x-rate-limit-remaining": {},
-	"x-rate-limit-reset":     {},
-	"ratelimit-remaining":    {},
-	"ratelimit-reset":        {},
+	"date":                          {},
+	"x-request-id":                  {},
+	"request-id":                    {},
+	"x-correlation-id":              {},
+	"x-runtime":                     {}, // Rails: per-request wall time
+	"x-envoy-upstream-service-time": {}, // Envoy/Istio: per-request upstream wall time
+	"grpc-server-stats-bin":         {}, // OpenCensus: per-call server timing (binary)
+	"grpc-trace-bin":                {}, // OpenCensus: per-call trace context (binary)
+	"traceparent":                   {},
+	"tracestate":                    {},
+	"b3":                            {},
+	"x-b3-traceid":                  {},
+	"x-b3-spanid":                   {},
+	"x-b3-parentspanid":             {},
+	"x-datadog-trace-id":            {},
+	"x-datadog-parent-id":           {},
+	"x-amzn-trace-id":               {},
+	"x-cloud-trace-context":         {},
+	"sentry-trace":                  {},
+	"x-ratelimit-remaining":         {},
+	"x-ratelimit-reset":             {},
+	"x-rate-limit-remaining":        {},
+	"x-rate-limit-reset":            {},
+	"ratelimit-remaining":           {},
+	"ratelimit-reset":               {},
 }
 
 // IsVolatileResponseHeader reports whether name is EXACTLY one of the headers

@@ -109,8 +109,9 @@ func TestFaultString(t *testing.T) {
 	}
 }
 
-// A fault is enacted on HTTP calls only: on any other call it is refused,
-// never served as the recorded answer; on an HTTP call it is validated.
+// A fault is enacted on HTTP and gRPC calls only: on any other call it is
+// refused, never served as the recorded answer; on an HTTP call it is
+// validated (a gRPC call's: TestAGRPCMocksFaultIsValidated).
 func TestMockValidateFault(t *testing.T) {
 	if err := (&Mock{Kind: Postgres}).ValidateFault(); err != nil {
 		t.Fatalf("a mock with no fault: %v", err)
@@ -120,7 +121,7 @@ func TestMockValidateFault(t *testing.T) {
 	}
 	pg := &Mock{Name: "mock-3", Kind: Postgres, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}
 	err := pg.ValidateFault()
-	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP calls only") {
+	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP and gRPC calls only") {
 		t.Fatalf("a fault on a Postgres call: %v, want it refused, naming the mock and why", err)
 	}
 	h := &Mock{Name: "mock-4", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTruncate, BodyBytes: 2}}}
@@ -231,8 +232,8 @@ func TestFaultMockKindHasNoHyphen(t *testing.T) {
 	}
 }
 
-// An HTTP mock with a fault is written as HttpFault, and only it; a document's
-// kind and its fault must go together.
+// An HTTP mock with a fault is written as HttpFault, a gRPC one as
+// GrpcFault, and only they; a document's kind and its fault must go together.
 func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 	f := &Fault{Kind: FaultEOF}
 	for _, tc := range []struct {
@@ -242,6 +243,8 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 		{Mock{Kind: HTTP, Spec: MockSpec{Fault: f}}, HTTPFault},
 		{Mock{Kind: HTTP}, HTTP},
 		{Mock{Kind: DNS, Spec: MockSpec{Fault: f}}, DNS},
+		{Mock{Kind: GRPC_EXPORT, Spec: MockSpec{Fault: f}}, GRPCFault},
+		{Mock{Kind: GRPC_EXPORT}, GRPC_EXPORT},
 	} {
 		if got := tc.m.DiskKind(); got != tc.want {
 			t.Errorf("DiskKind(%s, fault %v) = %s, want %s", tc.m.Kind, tc.m.Spec.Fault, got, tc.want)
@@ -253,6 +256,7 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 		bad  bool
 	}{
 		{HTTP, f, true}, {HTTPFault, nil, true}, {HTTPFault, f, false}, {HTTP, nil, false}, {DNS, f, false},
+		{GRPC_EXPORT, f, true}, {GRPCFault, nil, true}, {GRPCFault, f, false}, {GRPC_EXPORT, nil, false},
 	} {
 		if got := FaultKindMismatch(tc.kind, tc.f) != ""; got != tc.bad {
 			t.Errorf("FaultKindMismatch(%s, %v) refuses: %v, want %v", tc.kind, tc.f, got, tc.bad)
@@ -281,5 +285,69 @@ func TestAFaultsAppEndedFirstMarkRoundTripsThroughBSON(t *testing.T) {
 		if _, err := bson.Raw(b).LookupErr("app_ended_first"); (err == nil) != want.AppEndedFirst {
 			t.Fatalf("bson of %+v: the app_ended_first key is there = %v, want %v", want, err == nil, want.AppEndedFirst)
 		}
+	}
+}
+
+// A gRPC mock's fault is accepted only by a build whose gRPC mock server
+// enacts it; elsewhere it is refused (skipped when read), never served whole.
+func TestAGRPCFaultNeedsAnEnactor(t *testing.T) {
+	m := &Mock{Name: "m", Kind: GRPC_EXPORT, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}
+	faultEnactors.Delete(GRPC_EXPORT)
+	t.Cleanup(func() { faultEnactors.Delete(GRPC_EXPORT) })
+	if err := m.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+		t.Fatalf("no enactor: %v; want ErrFaultUnsupported", err)
+	}
+	RegisterFaultEnactor(GRPC_EXPORT)
+	if err := m.ValidateFault(); err != nil {
+		t.Fatalf("with an enactor: %v", err)
+	}
+	if !FaultEnacted(HTTP) {
+		t.Fatal("HTTP's faults are keploy's own to enact")
+	}
+}
+
+func TestFaultGRPCString(t *testing.T) {
+	for _, tc := range []struct {
+		f    *Fault
+		want string
+	}{
+		{&Fault{Kind: FaultReset}, "upstream reset after 0 messages"},
+		{&Fault{Kind: FaultReset, AfterHead: true, Messages: 2}, "upstream reset after the headers and 2 messages"},
+		{&Fault{Kind: FaultTimeout, AfterHead: true, Messages: 1}, "upstream sent the headers and 1 message, then nothing until the application closed"},
+		{&Fault{Kind: FaultTimeout}, "no answer until the application closed"},
+		{&Fault{Kind: FaultDelay, Delay: 1500 * time.Millisecond}, "answer held 1.5s"},
+		{nil, ""},
+	} {
+		if got := tc.f.GRPCString(); got != tc.want {
+			t.Errorf("GRPCString(%+v) = %q, want %q", tc.f, got, tc.want)
+		}
+	}
+}
+
+// A replay summary says a gRPC mock's fault in messages, an HTTP one's in
+// bytes.
+func TestFaultServedSaysAGRPCFaultInMessages(t *testing.T) {
+	f := &Fault{Kind: FaultReset, AfterHead: true, Messages: 2}
+	for _, kind := range []Kind{GRPC_EXPORT, GRPCFault} {
+		m := &Mock{Name: "g1", Kind: kind, Spec: MockSpec{Fault: f}}
+		if got, want := m.FaultServed(), "g1: upstream reset after the headers and 2 messages, as recorded"; got != want {
+			t.Errorf("%s: FaultServed() = %q, want %q", kind, got, want)
+		}
+	}
+	h := &Mock{Name: "h1", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultReset, AfterHead: true, BodyBytes: 4}}}
+	if got, want := h.FaultServed(), "h1: upstream reset after the head and 4 body bytes, as recorded"; got != want {
+		t.Errorf("HTTP: FaultServed() = %q, want %q", got, want)
+	}
+}
+
+// An HTTP mock's kind mismatch is said as it always was (enterprise's mock
+// check quotes it); a gRPC one's names its own kinds.
+func TestFaultKindMismatchWording(t *testing.T) {
+	f := &Fault{Kind: FaultReset}
+	if got, want := FaultKindMismatch(HTTP, f), "an HTTP mock with a fault is written as kind HttpFault, not Http, so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("HTTP: %q\nwant %q", got, want)
+	}
+	if got, want := FaultKindMismatch(GRPC_EXPORT, f), "a gRPC mock with a fault is written as kind GrpcFault, not gRPC, so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("gRPC: %q\nwant %q", got, want)
 	}
 }

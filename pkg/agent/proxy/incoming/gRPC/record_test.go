@@ -48,7 +48,7 @@ func TestParseFramesFromChanUsesChunkTimestamps(t *testing.T) {
 		timestamp: requestAt,
 	}
 	close(clientCh)
-	parseFramesFromChan(logger, clientCh, sm, false, func([]func()) {}, newCallWindows(nil, false))
+	parseFramesFromChan(logger, clientCh, sm, false, func([]func()) {}, newCallWindows(nil, false, nil))
 
 	destCh := make(chan frameChunk, 1)
 	destCh <- frameChunk{
@@ -68,7 +68,7 @@ func TestParseFramesFromChanUsesChunkTimestamps(t *testing.T) {
 		timestamp: responseAt,
 	}
 	close(destCh)
-	parseFramesFromChan(logger, destCh, sm, true, func([]func()) {}, newCallWindows(nil, false))
+	parseFramesFromChan(logger, destCh, sm, true, func([]func()) {}, newCallWindows(nil, false, nil))
 
 	streams := sm.GetCompleteStreams()
 	require.Len(t, streams, 1)
@@ -107,7 +107,7 @@ func TestParseFramesFromChanPutsACallInAPauseByItsChunksReadFlag(t *testing.T) {
 	parserDone := make(chan struct{})
 	go func() {
 		defer close(parserDone)
-		parseFramesFromChan(logger, clientCh, sm, false, func([]func()) { chunkParsed <- struct{}{} }, newCallWindows(nil, false))
+		parseFramesFromChan(logger, clientCh, sm, false, func([]func()) { chunkParsed <- struct{}{} }, newCallWindows(nil, false, nil))
 	}()
 	// Call 1: read while paused; parsed with the pause over.
 	clientCh <- frameChunk{data: append([]byte(http2.ClientPreface), request(1)...), timestamp: time.Unix(200, 0), paused: true}
@@ -123,7 +123,7 @@ func TestParseFramesFromChanPutsACallInAPauseByItsChunksReadFlag(t *testing.T) {
 	destCh := make(chan frameChunk, 1)
 	destCh <- frameChunk{data: append(response(1), response(3)...), timestamp: time.Unix(202, 0)}
 	close(destCh)
-	parseFramesFromChan(logger, destCh, sm, true, func([]func()) {}, newCallWindows(nil, false))
+	parseFramesFromChan(logger, destCh, sm, true, func([]func()) {}, newCallWindows(nil, false, nil))
 
 	got := map[uint32]bool{}
 	for _, s := range sm.GetCompleteStreams() {
@@ -410,6 +410,13 @@ func startGRPCIngressWith(t *testing.T, wrap func(net.Conn) net.Conn, loadOpts f
 // startGRPCIngressLogged is startGRPCIngressWith whose recorder logs to logger.
 func startGRPCIngressLogged(t *testing.T, logger *zap.Logger, wrap func(net.Conn) net.Conn, loadOpts func() models.IncomingOptions) *grpcIngress {
 	t.Helper()
+	return startGRPCIngressSampled(t, logger, wrap, loadOpts, nil)
+}
+
+// startGRPCIngressSampled is startGRPCIngressLogged with the recording's
+// sampling, sample, when it is not nil.
+func startGRPCIngressSampled(t *testing.T, logger *zap.Logger, wrap func(net.Conn) net.Conn, loadOpts func() models.IncomingOptions, sample func() (func(), bool)) *grpcIngress {
+	t.Helper()
 	g := &grpcIngress{m: syncMock.New(nil), tcCh: make(chan *models.TestCase), recorded: make(chan struct{}),
 		stop: asTheAgentGetsIt(time.Now().Add(time.Hour))}
 	remove := g.m.AddWatermark(caughtUp{})
@@ -423,7 +430,7 @@ func startGRPCIngressLogged(t *testing.T, logger *zap.Logger, wrap func(net.Conn
 	}
 	go func() {
 		defer close(g.recorded)
-		_ = RecordIncoming(ctx, logger, cliProxy, appProxy, g.tcCh, 50051, "", false, false, loadOpts)
+		_ = RecordIncoming(ctx, logger, cliProxy, appProxy, g.tcCh, 50051, "", false, false, loadOpts, sample)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -601,7 +608,7 @@ func TestParseFramesFromChan_ReleasesEachChunkOnce(t *testing.T) {
 				d()
 			}
 			viaEmitter = false
-		}, newCallWindows(nil, false))
+		}, newCallWindows(nil, false, nil))
 		return got
 	}
 
@@ -655,7 +662,7 @@ func TestParseFramesFromChan_AParserThatGivesUpLetsGoAtOnce(t *testing.T) {
 					for _, d := range done {
 						d()
 					}
-				}, newCallWindows(nil, false))
+				}, newCallWindows(nil, false, nil))
 			}()
 			for i := range tc.chunks {
 				c := tc.chunks[i]
@@ -775,7 +782,7 @@ func TestForwardAndTeeTeesThroughAPause(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "client→app", false, building, nil, newCallWindows(nil, false))
+				forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "client→app", false, building, nil, newCallWindows(nil, false, nil))
 			}()
 			forward := func(b string) {
 				t.Helper()
@@ -836,7 +843,7 @@ func TestForwardAndTeeNotesEachChunkFromBeforeItsStamp(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "test", tc.toClient, building, nil, newCallWindows(nil, false))
+				forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "test", tc.toClient, building, nil, newCallWindows(nil, false, nil))
 			}()
 
 			go func() { _, _ = srcWrite.Write(tc.payload) }()
@@ -1468,7 +1475,7 @@ func TestForwardAndTeeHoldsOnlyAStreamsEndForAStopsInstant(t *testing.T) {
 		ch := make(chan frameChunk, 1)
 		awaitTickStart(windowsTick)
 		asked := clockNow() // this tick
-		go forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "test", tc.toClient, building, func() time.Time { return asked }, newCallWindows(nil, false))
+		go forwardAndTee(srcRead, dstWrite, ch, zap.NewNop(), "test", tc.toClient, building, func() time.Time { return asked }, newCallWindows(nil, false, nil))
 		go func() { _, _ = srcWrite.Write(tc.b) }()
 		_, err := io.ReadFull(dstRead, make([]byte, len(tc.b)))
 		require.NoError(t, err)
@@ -1960,5 +1967,102 @@ func TestRecordIncoming_ASecondEndInAReadIsStampedBeforeTheFirstReachesItsClient
 				assert.Equal(t, "third", tc.ID, "the third call's dependency call went to the %s call's test", tc.ID)
 			}
 		}
+	}
+}
+
+// Sampling (--enable-sampling) caps the calls captured at once, as it caps
+// HTTP/1.x connections: each gRPC call takes a slot as it opens, without
+// waiting. One that finds every slot taken is forwarded to the app and its
+// answer to the client, and is no test case. A captured call gives its slot
+// back once its capture is done, so the connection's next call can take it.
+func TestRecordIncoming_SamplingCapsTheCallsCaptured(t *testing.T) {
+	sem := make(chan struct{}, 1)
+	var took atomic.Int32
+	sample := func() (func(), bool) {
+		select {
+		case sem <- struct{}{}:
+			took.Add(1)
+			return func() { <-sem }, true
+		default:
+			return nil, false
+		}
+	}
+	g := startGRPCIngressSampled(t, zap.NewNop(), nil, nil, sample)
+	exchange := func(req, resp []byte) {
+		go func() { _, _ = g.cliApp.Write(req) }()
+		_, err := io.ReadFull(g.appApp, make([]byte, len(req)))
+		require.NoError(t, err, "the call was not forwarded to the app")
+		go func() { _, _ = g.appApp.Write(resp) }()
+		_, err = io.ReadFull(g.cliApp, make([]byte, len(resp)))
+		require.NoError(t, err, "the app's answer was not forwarded to the client")
+	}
+	next := func() *models.TestCase {
+		select {
+		case tc := <-g.tcCh:
+			return tc
+		case <-time.After(500 * time.Millisecond):
+			return nil
+		}
+	}
+
+	// Another capture holds the only slot: the call is forwarded, not recorded.
+	sem <- struct{}{}
+	exchange(pingCallOn(t, 1, true))
+	require.Nil(t, next(), "a call that found no sampling slot was recorded")
+	require.Len(t, sem, 1, "a call that found no slot gave back one it never took")
+
+	// The slot is free: the next call on the same connection takes it, is
+	// recorded, and gives it back.
+	<-sem
+	exchange(pingCallOn(t, 3, false))
+	require.NotNil(t, next(), "a call that took the free slot was not recorded")
+	require.Equal(t, int32(1), took.Load())
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sem) != 0 {
+		require.True(t, time.Now().Before(deadline), "the captured call never gave its sampling slot back")
+		time.Sleep(time.Millisecond)
+	}
+	exchange(pingCallOn(t, 5, false))
+	require.NotNil(t, next(), "the slot a captured call gave back was not there for the next call")
+}
+
+// An h2c HTTP answer the ingress leaves out at its headers (a streaming one,
+// keploy records no streaming test case) never reaches a capture: the
+// sampling slot its request took is given back then, not held until the
+// connection's end, which on a pooled connection may be hours.
+func TestRecordIncoming_ALeftOutAnswerGivesBackItsSamplingSlot(t *testing.T) {
+	sem := make(chan struct{}, 1)
+	sample := func() (func(), bool) {
+		select {
+		case sem <- struct{}{}:
+			return func() { <-sem }, true
+		default:
+			return nil, false
+		}
+	}
+	g := startGRPCIngressSampled(t, zap.NewNop(), nil, nil, sample)
+	req := append([]byte(http2.ClientPreface), headersFrameBytes(t, 1, []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":path", Value: "/events"},
+		{Name: ":authority", Value: "localhost:8080"},
+	}, true)...)
+	go func() { _, _ = g.cliApp.Write(req) }()
+	_, err := io.ReadFull(g.appApp, make([]byte, len(req)))
+	require.NoError(t, err)
+	require.Len(t, sem, 1, "setup: the request did not take the slot")
+
+	head := headersFrameBytes(t, 1, []hpack.HeaderField{
+		{Name: ":status", Value: "200"},
+		{Name: "content-type", Value: "text/event-stream"},
+	}, false)
+	go func() { _, _ = g.appApp.Write(head) }()
+	_, err = io.ReadFull(g.cliApp, make([]byte, len(head)))
+	require.NoError(t, err)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sem) != 0 {
+		require.True(t, time.Now().Before(deadline), "a streaming answer left out at its headers kept its sampling slot")
+		time.Sleep(time.Millisecond)
 	}
 }

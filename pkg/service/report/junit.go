@@ -519,15 +519,31 @@ func buildFailure(t models.TestResult) *junitFailure {
 func failureOf(t models.TestResult, proven bool) *junitFailure {
 	var parts []string
 
-	if t.Kind == models.HTTP && !t.Result.StatusCode.Normal {
-		parts = append(parts, fmt.Sprintf("status: expected %d, got %d",
-			t.Result.StatusCode.Expected, t.Result.StatusCode.Actual))
+	if statusChangeShown(t) && (t.Kind == models.HTTP || t.Kind == models.GRPC_EXPORT) {
+		name := "status"
+		if t.Kind == models.GRPC_EXPORT {
+			name = "grpc-status"
+		}
+		expected, actual := statusTexts(t)
+		parts = append(parts, fmt.Sprintf("%s: expected %s, got %s", name, expected, actual))
 	}
 
 	for _, h := range t.Result.HeadersResult {
 		if !h.Normal {
 			parts = append(parts, fmt.Sprintf("header %s: expected %q, got %q",
 				h.Expected.Key, strings.Join(h.Expected.Value, ","), strings.Join(h.Actual.Value, ",")))
+		}
+	}
+	// A gRPC answer's trailers (grpc-message among them) fail a test as its
+	// headers do, and are named as trailers.
+	for _, h := range t.Result.TrailerResult {
+		if !h.Normal {
+			key := h.Expected.Key
+			if key == "" {
+				key = h.Actual.Key
+			}
+			parts = append(parts, fmt.Sprintf("trailer %s: expected %q, got %q",
+				key, strings.Join(h.Expected.Value, ","), strings.Join(h.Actual.Value, ",")))
 		}
 	}
 

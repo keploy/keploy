@@ -256,6 +256,18 @@ func liveAnswer(code string, present bool) *models.GrpcResp {
 	return resp
 }
 
+// liveAnswerSaying is liveAnswer for an app that answered code with a status
+// message and custom trailers, as keploy's replay client reads them: the
+// message off the call's status, the trailers as the app sent them.
+func liveAnswerSaying(code, message string, trailers map[string]string) *models.GrpcResp {
+	resp := liveAnswer(code, true)
+	resp.Trailers.OrdinaryHeaders["grpc-message"] = message
+	for k, v := range trailers {
+		resp.Trailers.OrdinaryHeaders[k] = v
+	}
+	return resp
+}
+
 // Under the proven switch a Trailers-Only recording's status is read off its
 // one header block, as a gRPC client reads it: it has its status, and it
 // matches the same status, OK or an error, and no other. Read as absent,
@@ -272,7 +284,7 @@ func TestMatch_ProvenSwitchReadsATrailersOnlyRecordingsStatusOffItsHeaders(t *te
 		wantExp, wantAct int
 	}{
 		{"OK, live OK", trailersOnlyRecording("0", ""), liveAnswer("0", true), true, true, 0, 0},
-		{"NOT_FOUND, live NOT_FOUND", trailersOnlyRecording("5", "no such thing"), liveAnswer("5", true), true, true, 5, 5},
+		{"NOT_FOUND, live NOT_FOUND", trailersOnlyRecording("5", "no such thing"), liveAnswerSaying("5", "no such thing", nil), true, true, 5, 5},
 		{"NOT_FOUND, live OK", trailersOnlyRecording("5", "no such thing"), liveAnswer("0", true), false, false, 5, 0},
 		{"OK, live NOT_FOUND", trailersOnlyRecording("0", ""), liveAnswer("5", true), false, false, 0, 5},
 		{"OK, live none", trailersOnlyRecording("0", ""), liveAnswer("", false), false, true, 0, -1},
@@ -347,13 +359,13 @@ func TestMatch_SwitchOffReadsARecordingsStatusAsAClientDoes(t *testing.T) {
 		wantExp, wantAct int
 	}{
 		{"Trailers-Only NOT_FOUND, live OK", trailersOnlyRecording("5", "no such thing"), liveAnswer("0", true), false, 5, 0},
-		{"Trailers-Only NOT_FOUND, live NOT_FOUND", trailersOnlyRecording("5", "no such thing"), liveAnswer("5", true), true, 5, 5},
+		{"Trailers-Only NOT_FOUND, live NOT_FOUND", trailersOnlyRecording("5", "no such thing"), liveAnswerSaying("5", "no such thing", nil), true, 5, 5},
 		{"Trailers-Only OK, live NOT_FOUND", trailersOnlyRecording("0", ""), liveAnswer("5", true), false, 0, 5},
 		{"Trailers-Only OK, live OK", trailersOnlyRecording("0", ""), liveAnswer("0", true), true, 0, 0},
-		{"trailers lacking the status, NOT_FOUND in the headers, live OK", lacking, liveAnswer("0", true), true, 0, 0},
+		{"trailers lacking the status, NOT_FOUND in the headers, live OK", lacking, liveAnswerSaying("0", "", map[string]string{"x-done": "yes"}), true, 0, 0},
 		{"trailers lacking the status, NOT_FOUND in the headers, live NOT_FOUND", lacking, liveAnswer("5", true), false, 0, 5},
 		{"kept as headers and trailers, NOT_FOUND, live OK", both, liveAnswer("0", true), false, 5, 0},
-		{"kept as headers and trailers, NOT_FOUND, live NOT_FOUND", both, liveAnswer("5", true), true, 5, 5},
+		{"kept as headers and trailers, NOT_FOUND, live NOT_FOUND", both, liveAnswerSaying("5", "no such thing", nil), true, 5, 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ok, res := Match(&models.TestCase{Name: "trailers-only", GrpcResp: c.recorded}, c.live, nil, false, zap.NewNop(), false)

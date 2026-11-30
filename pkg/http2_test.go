@@ -560,3 +560,25 @@ func TestStreamManagerHandsOnNoStreamBeforeItsAnswerIsTaken(t *testing.T) {
 	sm.Drop(1)
 	assert.Empty(t, sm.GetCompleteStreams(), "a dropped stream was handed on")
 }
+
+// A metadata name an answer sends more than once (gRPC metadata with several
+// values, one header field each) is recorded with every value, joined in the
+// order sent, as a gRPC client reads it: keeping the last one only, the
+// recording read "b" where every replay read "a, b".
+func TestProcessHeadersKeepsEveryValueOfARepeatedName(t *testing.T) {
+	h := ProcessHeaders([]hpack.HeaderField{
+		{Name: ":status", Value: "200"},
+		{Name: "x-shard", Value: "a"},
+		{Name: "content-type", Value: "application/grpc"},
+		{Name: "x-shard", Value: "b"},
+	})
+	if got := h.OrdinaryHeaders["x-shard"]; got != "a, b" {
+		t.Fatalf("x-shard recorded as %q, want %q", got, "a, b")
+	}
+	if got := h.OrdinaryHeaders["content-type"]; got != "application/grpc" {
+		t.Fatalf("content-type recorded as %q", got)
+	}
+	if got := h.PseudoHeaders[":status"]; got != "200" {
+		t.Fatalf(":status recorded as %q", got)
+	}
+}

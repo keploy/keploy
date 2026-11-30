@@ -125,10 +125,11 @@ func (fr *MockFileReader) Next() (MockFileDoc, error) {
 // skipReason is why the decoders (decodeMocks, decodeMocksJSON) took no mock
 // from a document of kind that parsed and decoded without error: they skip
 // only a document with no kind, a kind they have no decoder for, a
-// connection failure they cannot replay, a document of kind HttpFault with
-// no fault, and a document whose spec holds a fault (fault, found as the
-// decoders find it: docSpecFault) of any kind but HTTP, of kind Http, or
-// that they cannot enact (faultKindSupported). Of an NDJSON
+// connection failure they cannot replay, a fault kind's document (HttpFault,
+// GrpcFault) with no fault, and a document whose spec holds a fault (fault,
+// found as the decoders find it: docSpecFault) of any kind but HTTP and gRPC,
+// under its own kind (Http, gRPC), or that this build cannot enact
+// (faultKindSupported). Of an NDJSON
 // document (json), a kind with a "-" in it, or one a registered mapper
 // decodes, is one decodeMocksJSON skips in every build: only the YAML
 // decoder reads it, and a "-" kind only with keploy enterprise's mapper.
@@ -140,7 +141,7 @@ func skipReason(kind models.Kind, json, fault bool) models.MockSkip {
 		return models.MockSkipNoKind
 	case kind == models.ConnectionFailure:
 		return models.MockSkipConnFailure
-	case kind == models.HTTPFault:
+	case kind == models.HTTPFault, kind == models.GRPCFault:
 		return models.MockSkipFault
 	case json && (strings.Contains(string(kind), "-") || hasMapperForKind(kind)):
 		return models.MockSkipYAMLOnlyKind
@@ -195,7 +196,7 @@ func (ys *MockYaml) SkippedMocks(ctx context.Context, testSetID string) (string,
 			if mock.Kind == models.ConnectionFailure && mock.Name != "" && !connFailureSupported(mock, zap.NewNop(), false) {
 				out[mock.Name] = models.SkippedMock{Name: mock.Name, Kind: mock.Kind, Why: models.MockSkipConnFailure}
 			}
-			if mock.Name != "" && (mock.Kind == models.HTTPFault || mock.Spec.Fault != nil && !faultSupported(mock, zap.NewNop(), false)) {
+			if mock.Name != "" && (isFaultDiskKind(mock.Kind) || mock.Spec.Fault != nil && !faultSupported(mock, zap.NewNop(), false)) {
 				out[mock.Name] = models.SkippedMock{Name: mock.Name, Kind: mock.Kind, Why: models.MockSkipFault}
 			}
 		}

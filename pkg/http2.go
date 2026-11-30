@@ -7,6 +7,8 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -837,7 +840,12 @@ func fieldsHeader(fields []hpack.HeaderField) http.Header {
 	return h
 }
 
-// ProcessHeaders converts HPACK header fields to a map
+// ProcessHeaders converts HPACK header fields to a map. A name the block
+// carries more than once (gRPC metadata with several values, sent one field
+// each) keeps every value, joined with ", " in the order sent, as a gRPC
+// client reads it (grpc-go appends one value per field) and as keploy's
+// replay client joins it (grpcHeadersOf): keeping the last one only, a
+// recording read "b" where the answer read "a, b", every time.
 func ProcessHeaders(fields []hpack.HeaderField) *models.GrpcHeaders {
 	headers := &models.GrpcHeaders{
 		PseudoHeaders:   make(map[string]string),
@@ -847,9 +855,13 @@ func ProcessHeaders(fields []hpack.HeaderField) *models.GrpcHeaders {
 	for _, field := range fields {
 		if len(field.Name) > 0 && field.Name[0] == ':' {
 			headers.PseudoHeaders[field.Name] = field.Value
-		} else {
-			headers.OrdinaryHeaders[field.Name] = field.Value
+			continue
 		}
+		if prev, ok := headers.OrdinaryHeaders[field.Name]; ok {
+			headers.OrdinaryHeaders[field.Name] = prev + ", " + field.Value
+			continue
+		}
+		headers.OrdinaryHeaders[field.Name] = field.Value
 	}
 
 	return headers
@@ -1022,6 +1034,47 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 			logger.Error("failed to close connection", zap.Error(cerr))
 		}
 	}()
+
+	// A call recorded over TLS (:scheme https) is replayed over TLS, as an
+	// HTTP test case whose URL is https:// is (SimulateHTTP): the app on its
+	// port serves TLS only. The handshake is keploy's own, on the connection
+	// it dialed, so what follows reads the app's HTTP/2 frames, not its
+	// ciphertext (pingWatch, answerWatch). The certificate is verified, as an
+	// HTTP replay's is: against the system's roots, or the replay's own TLS
+	// configuration when it has one (SimulationConfig.TLSConfig, a cluster
+	// replay's pinned certificate).
+	//
+	// :scheme is what the app's client said, and a client behind a TLS
+	// terminator (a load balancer's TLS listener, a gateway) says https while
+	// the app itself serves cleartext: an answer that is not TLS at all (the
+	// first record is no TLS handshake) is such an app, and the call is sent
+	// to it again in cleartext, on a new connection, as recorded. The
+	// handshake is bounded as the call is (APITimeout, else
+	// defaultGrpcCallTimeout): an app that accepts and then says nothing
+	// cannot hang the test set.
+	if strings.EqualFold(grpcReq.Headers.PseudoHeaders[":scheme"], "https") {
+		hsTimeout := time.Duration(cfg.APITimeout) * time.Second
+		if hsTimeout <= 0 {
+			hsTimeout = defaultGrpcCallTimeout
+		}
+		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
+		tlsConn, err := grpcTLSHandshake(hsCtx, conn, recorded, cfg.TLSConfig)
+		cancelHS()
+		var notTLS tls.RecordHeaderError
+		switch {
+		case err == nil:
+			conn = tlsConn
+		case errors.As(err, &notTLS):
+			logger.Debug("the app answered a call recorded with :scheme https in cleartext: its TLS ends before it; replaying in cleartext",
+				zap.String("testcase", tc.Name))
+			_ = conn.Close()
+			if conn, err = dialTCPWithConnRefusedRetry(ctx, logger, authority, cfg.AppPortReachability, tc.AppPort); err != nil {
+				return nil, fmt.Errorf("failed to dial: %w", err)
+			}
+		default:
+			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
+		}
+	}
 
 	// Create gRPC client connection using the TCP connection. Under the
 	// proven switch the app's frames are watched (pingWatch): a stream it
@@ -1335,7 +1388,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 
 	// Convert trailers
 	for k, v := range trailers {
-		val := strings.Join(v, ", ")
+		val := metadataValue(k, v)
 		if strings.HasPrefix(k, ":") {
 			grpcResp.Trailers.PseudoHeaders[k] = val
 		} else {
@@ -1385,13 +1438,66 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	return grpcResp, nil
 }
 
+// grpcTLSHandshake is conn with keploy's TLS client handshake done on it, for
+// a call recorded over TLS. The server name is the host the call was
+// recorded to (its :authority), not the address the replay dialed, which a
+// port mapping or a host override may have made another: the certificate
+// names the service, not where keploy reaches it. HTTP/2 is asked for by
+// ALPN, as a gRPC client asks. base, when set, is the replay's TLS
+// configuration (its roots, a pinned certificate); its server name, when it
+// has one, stands.
+func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config) (net.Conn, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if base != nil {
+		cfg = base.Clone()
+	}
+	if cfg.ServerName == "" {
+		host := recordedAuthority
+		if h, _, err := net.SplitHostPort(recordedAuthority); err == nil {
+			host = h
+		}
+		// An IPv6 literal with no port keeps its brackets ("[::1]").
+		cfg.ServerName = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	if !slices.Contains(cfg.NextProtos, "h2") {
+		cfg.NextProtos = append([]string{"h2"}, cfg.NextProtos...)
+	}
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	if p := tlsConn.ConnectionState().NegotiatedProtocol; p != "" && p != "h2" {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("the app negotiated %q, not HTTP/2", p)
+	}
+	return tlsConn, nil
+}
+
+// metadataValue is one metadata name's values as a GrpcResp holds them, in
+// the form a recording holds them (pkg.ProcessHeaders, off the wire): joined
+// with ", " in the order sent. A binary value ("-bin") is written as the wire
+// carries it, base64 (unpadded, as grpc-go sends it): grpc-go hands its
+// caller the decoded bytes, which may hold ", " themselves (a google.rpc.Status
+// in grpc-status-details-bin whose message does), and joined raw they could
+// not be told apart again.
+func metadataValue(name string, vals []string) string {
+	if !strings.HasSuffix(name, "-bin") {
+		return strings.Join(vals, ", ")
+	}
+	enc := make([]string, len(vals))
+	for i, v := range vals {
+		enc[i] = base64.RawStdEncoding.EncodeToString([]byte(v))
+	}
+	return strings.Join(enc, ", ")
+}
+
 // grpcHeadersOf is the response headers respHeaders as a GrpcResp holds them:
 // with :status 200 and content-type application/grpc when the app sent none
 // (the gRPC client hides :status; a successful call's is always 200).
 func grpcHeadersOf(respHeaders metadata.MD) models.GrpcHeaders {
 	h := models.GrpcHeaders{PseudoHeaders: make(map[string]string), OrdinaryHeaders: make(map[string]string)}
 	for k, v := range respHeaders {
-		val := strings.Join(v, ", ")
+		val := metadataValue(k, v)
 		if strings.HasPrefix(k, ":") {
 			h.PseudoHeaders[k] = val
 		} else {

@@ -31,12 +31,16 @@ import (
 // This passthrough approach is compatible with cmux and any other listener wrapper
 // because it forwards the client's original HTTP/2 handshake directly to the app
 // without creating a separate gRPC session.
-func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destConn net.Conn, t chan *models.TestCase, appPort uint16, _ string, synchronous, mapping bool, loadOpts func() models.IncomingOptions) error {
+//
+// sample, when set, is the recording's sampling (--enable-sampling): each
+// call takes a slot of it as it opens, without waiting, and one that finds
+// none is forwarded and not recorded (callWindows).
+func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destConn net.Conn, t chan *models.TestCase, appPort uint16, _ string, synchronous, mapping bool, loadOpts func() models.IncomingOptions, sample func() (release func(), ok bool)) error {
 	// Each call's window, on the manager its capture resolves on, from
 	// before the app can read its request until its capture decides it
 	// (callWindows). Whatever is left open when the connection's calls are
 	// all handled ends then: a call with no answer, or cut off.
-	calls := newCallWindows(syncMock.FromContextOrGlobal(ctx), synchronous)
+	calls := newCallWindows(syncMock.FromContextOrGlobal(ctx), synchronous, sample)
 	defer calls.stop()
 
 	// Close connections on ctx cancellation to unblock all goroutines.
@@ -110,6 +114,13 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 	captureStream := func(stream *pkg.HTTP2Stream) {
 		win := calls.take(stream.ID)
 		defer win.Close()
+		// Its sampling slot is free once its capture is done.
+		defer calls.release(stream.ID)
+		if calls.unsampled(stream.ID) {
+			// Sampled out: forwarded, never recorded, as an HTTP/1.x
+			// connection that found no slot is.
+			return
+		}
 		// The recording's ingress options as they are when the call is
 		// captured, as an HTTP request reads them: a gRPC connection lasts
 		// hours, across a recorder reconnecting with other filters.
@@ -609,6 +620,7 @@ func leaveOutAnswers(logger *zap.Logger, sm *pkg.DefaultStreamManager, calls *ca
 		}
 		sm.Drop(a.ID)
 		calls.take(a.ID).Close()
+		calls.release(a.ID)
 	}
 }
 

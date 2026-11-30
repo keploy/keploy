@@ -4658,7 +4658,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var heldOpen string
 			if loopErr != nil && errors.Is(loopErr, pkg.ErrStreamHeldOpen) {
 				if g, ok := resp.(*models.GrpcResp); ok && g != nil {
-					g.Trailers = sent.GrpcResp.TrailersAsRead()
+					g.Trailers = grpcMatcher.AsClientReads(sent.GrpcResp.TrailersAsRead())
 					heldOpen, loopErr = loopErr.Error(), nil
 				}
 			}
@@ -5037,7 +5037,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// comparison's pass line.
 				templateFailures = reportFailures(r.grpcTemplateFailures(tmplRun, &tmplCheck, &sent, grpcResp, testSetID))
 				// The protos never decide the verdict (grpc_proto_view.go).
-				testPass, testResult = r.compareGRPCWithSchemas(grpcExpected, &respCopy, testSetID, emitFailureLogs, len(templateFailures) > 0 || noPassLine)
+				testPass, testResult = r.compareGRPCWithSchemas(grpcExpected, &respCopy, testSetID, emitFailureLogs, len(templateFailures) > 0 || noPassLine, len(templateFailures) > 0 || failedOnItsOwn)
 				if len(templateFailures) > 0 {
 					testPass = false
 					markTemplateFailures(testResult)
@@ -9719,12 +9719,46 @@ func (r *Replayer) compareGRPCResp(tc *models.TestCase, actualResp *models.GrpcR
 		noiseConfig = LeftJoinNoise(r.config.Test.GlobalNoise.Global, tsNoise)
 	}
 
-	opts := []grpcMatcher.MatchOption{grpcMatcher.WithConsole(r.console)}
+	opts := []grpcMatcher.MatchOption{grpcMatcher.WithConsole(r.console), grpcMatcher.WithAutoHeaderNoise(!r.config.Test.DisableAutoHeaderNoise)}
 	if failedElsewhere {
 		opts = append(opts, grpcMatcher.WithoutPassLine())
 	}
 	opts = append(opts, extra...)
 	return grpcMatcher.Match(tc, actualResp, noiseConfig, r.config.Test.IgnoreOrdering, r.logger, emitFailureLogs, opts...)
+}
+
+// autoPassGRPCResponseSchemaAddition passes a gRPC test case that failed only
+// because the answer added fields to its messages, as an HTTP one is passed
+// (autoPassHTTPResponseSchemaAddition): every recorded field, status, header
+// and trailer as recorded, at least one field more (grpcMatcher.
+// AddedFieldsOnly). Never in auto-replay (the binary it just recorded cannot
+// have grown a field) or under the proven switch (every field is asserted),
+// and never under --schema-match, which already passes it.
+func (r *Replayer) autoPassGRPCResponseSchemaAddition(tc *models.TestCase, actual *models.GrpcResp, testSetID string, result *models.Result, opts ...grpcMatcher.MatchOption) bool {
+	if r.additiveAutoPassOff() || r.schemaMatch() || grpcMatcher.AssertionsReplaceComparison(tc) {
+		return false
+	}
+	noiseConfig := r.config.Test.GlobalNoise.Global
+	if tsNoise, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok {
+		noiseConfig = LeftJoinNoise(r.config.Test.GlobalNoise.Global, tsNoise)
+	}
+	added, ok := grpcMatcher.AddedFieldsOnly(tc, actual, noiseConfig, result, r.config.Test.IgnoreOrdering, opts...)
+	if !ok || !r.fieldsNewSinceRecording(tc, testSetID, added) {
+		return false
+	}
+	names := make([]string, len(added))
+	for i, f := range added {
+		names[i] = f.String()
+	}
+	r.logger.Info(
+		"Additive response schema change detected. Passing testcase by default because only new response fields were added. Verify downstream consumers are not affected by the schema expansion.",
+		zap.String("protocol", "grpc"),
+		zap.String("testcase", tc.Name),
+		zap.String("testset", testSetID),
+		zap.Strings("added_fields", names),
+	)
+	normalizePassingHTTPResult(result)
+	return true
 }
 
 func (r *Replayer) printSummary(_ context.Context, _ bool) {
@@ -10221,7 +10255,9 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 		respCopy := *actualResponse
 
 		// The protos never decide the verdict (grpc_proto_view.go).
-		_, result = r.compareGRPCWithSchemas(testCase, &respCopy, testSetID, true, false)
+		// The test has failed (no answer): no pass line and no auto-pass, as
+		// HTTP's compare beside it.
+		_, result = r.compareGRPCWithSchemas(testCase, &respCopy, testSetID, true, true, true)
 
 		testCaseResult.GrpcReq = testCase.GrpcReq
 		testCaseResult.GrpcRes = *actualResponse

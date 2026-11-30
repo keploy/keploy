@@ -12,11 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/protocolbuffers/protoscope"
+	"github.com/stretchr/testify/assert"
+
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/ids"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
@@ -59,7 +63,7 @@ func TestPairCasesMatchesByCallWithinTheTestAndReportsTheUnseen(t *testing.T) {
 	compare := func(tc *models.TestCase, resp *models.HTTPResp) (bool, *models.Result) {
 		return tc.HTTPResp.StatusCode == resp.StatusCode, &models.Result{StatusCode: models.IntResult{Expected: tc.HTTPResp.StatusCode, Actual: resp.StatusCode}}
 	}
-	out := pairCases(replayWindows, recorded, actual, compare)
+	out := pairCases(replayWindows, recorded, actual, compare, nil)
 	require.Len(t, out, 3)
 	require.Equal(t, "post-orders-1", out[0].Case.Name)
 	require.True(t, out[0].Passed)
@@ -70,7 +74,7 @@ func TestPairCasesMatchesByCallWithinTheTestAndReportsTheUnseen(t *testing.T) {
 	require.False(t, out[2].Passed)
 	require.Equal(t, 500, out[2].Result.StatusCode.Actual)
 
-	unseen := pairCases(replayWindows, recorded, nil, compare)
+	unseen := pairCases(replayWindows, recorded, nil, compare, nil)
 	require.Len(t, unseen, 3)
 	require.Nil(t, unseen[0].Actual)
 	require.False(t, unseen[0].Passed)
@@ -159,7 +163,7 @@ func TestPairCasesAndAttributeMocksPickTheInnermostWindow(t *testing.T) {
 	compare := func(tc *models.TestCase, resp *models.HTTPResp) (bool, *models.Result) {
 		return tc.HTTPResp.StatusCode == resp.StatusCode, &models.Result{}
 	}
-	for _, o := range pairCases(windows, recorded, actual, compare) {
+	for _, o := range pairCases(windows, recorded, actual, compare, nil) {
 		require.NotNil(t, o.Actual, "%s was not paired in its own window", o.Case.Name)
 		require.True(t, o.Passed, o.Case.Name)
 	}
@@ -344,7 +348,7 @@ func TestPairCasesDoesNotCompareGRPCAsHTTP(t *testing.T) {
 		httpCase("", "GET", "/orders", 200, `[]`, runnerT0.Add(30*time.Millisecond)),
 	}
 	calls := 0
-	out := pairCases(replayWindows, recorded, actual, func(*models.TestCase, *models.HTTPResp) (bool, *models.Result) { calls++; return true, nil })
+	out := pairCases(replayWindows, recorded, actual, func(*models.TestCase, *models.HTTPResp) (bool, *models.Result) { calls++; return true, nil }, nil)
 	require.Len(t, out, 2)
 	require.True(t, out[0].Skipped)
 	require.False(t, out[0].Passed)
@@ -372,7 +376,7 @@ func TestPairCasesFindsSubtestRequestsUnderTheTopLevelFlow(t *testing.T) {
 	}
 	out := pairCases(windows, recorded, actual, func(tc *models.TestCase, resp *models.HTTPResp) (bool, *models.Result) {
 		return tc.HTTPResp.Body == resp.Body, nil
-	})
+	}, nil)
 	require.Len(t, out, 2)
 	for _, o := range out {
 		require.NotNil(t, o.Actual, "%s was made in its subtest and must be paired", o.Case.Name)
@@ -396,7 +400,7 @@ func TestPairCasesPrefersTheSameQueryWhenACallIsNotMade(t *testing.T) {
 	compare := func(tc *models.TestCase, resp *models.HTTPResp) (bool, *models.Result) {
 		return tc.HTTPResp.Body == resp.Body, nil
 	}
-	out := pairCases(replayWindows, recorded, actual, compare)
+	out := pairCases(replayWindows, recorded, actual, compare, nil)
 	require.Len(t, out, 2)
 	require.Nil(t, out[0].Actual, "the call that was not made is reported as not made")
 	require.True(t, out[1].Passed, "the call that was made is compared with its own recording")
@@ -1252,4 +1256,142 @@ func TestCapturedCallsAreAppendedOnlyWhenTheSetCanBeNumbered(t *testing.T) {
 			require.Contains(t, errs[0].Message, "could not be read to number them")
 		})
 	}
+}
+
+func grpcCase(name, method, reqBody, respBody string, at time.Time) *models.TestCase {
+	tc := &models.TestCase{Name: name, Kind: models.GRPC_EXPORT,
+		GrpcReq: models.GrpcReq{Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": method}}, Timestamp: at},
+		GrpcResp: models.GrpcResp{
+			Headers:   models.GrpcHeaders{PseudoHeaders: map[string]string{":status": "200"}, OrdinaryHeaders: map[string]string{"content-type": "application/grpc"}},
+			Trailers:  models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}},
+			Timestamp: at.Add(time.Millisecond),
+		}}
+	tc.GrpcReq.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: reqBody}})
+	tc.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: respBody}})
+	return tc
+}
+
+// A gRPC case a test recorded is checked as an HTTP one is: the call the
+// runner made this run, by its method and what it sent, then by its method
+// alone, compared with the recording; one the runner did not make is unseen.
+func TestPairCasesChecksGRPCCases(t *testing.T) {
+	recorded := map[string][]*models.TestCase{
+		"pkg.TestA": {
+			grpcCase("get-order-1", "/shop.Orders/Get", `1: {"o-1"}`, `1: {"o-1"}`, runnerT0),
+			grpcCase("get-order-2", "/shop.Orders/Get", `1: {"o-2"}`, `1: {"o-2"}`, runnerT0),
+			httpCase("post-orders-1", "POST", "/orders", 201, `{"id":"a"}`, runnerT0),
+		},
+		"pkg.TestB": {grpcCase("list-1", "/shop.Orders/List", ``, `1: 3`, runnerT0)},
+	}
+	actual := []*models.TestCase{
+		// o-2 first: paired by what it sent, not by its order.
+		grpcCase("", "/shop.Orders/Get", `1: {"o-2"}`, `1: {"o-2"}`, runnerT0.Add(10*time.Millisecond)),
+		grpcCase("", "/shop.Orders/Get", `1: {"o-1"}`, `1: {"o-9"}`, runnerT0.Add(20*time.Millisecond)),
+		httpCase("", "POST", "/orders", 201, `{"id":"a"}`, runnerT0.Add(30*time.Millisecond)),
+	}
+	var compared []string
+	compareGRPC := func(tc *models.TestCase, resp *models.GrpcResp) (bool, *models.Result) {
+		compared = append(compared, tc.Name)
+		return tc.GrpcResp.Body.DecodedData == resp.Body.DecodedData, &models.Result{}
+	}
+	compareHTTP := func(tc *models.TestCase, resp *models.HTTPResp) (bool, *models.Result) { return true, nil }
+	out := pairCases(replayWindows, recorded, actual, compareHTTP, compareGRPC)
+	require.Len(t, out, 4)
+	byName := map[string]CaseOutcome{}
+	for _, o := range out {
+		byName[o.Case.Name] = o
+	}
+	require.NotNil(t, byName["get-order-1"].ActualGrpc)
+	require.False(t, byName["get-order-1"].Passed, "o-1 answered o-9")
+	require.True(t, byName["get-order-2"].Passed, "o-2 was paired with the call that sent o-2")
+	require.True(t, byName["post-orders-1"].Passed)
+	require.Nil(t, byName["post-orders-1"].ActualGrpc)
+	require.Nil(t, byName["list-1"].ActualGrpc, "List was not called this run")
+	require.False(t, byName["list-1"].Skipped)
+	require.ElementsMatch(t, []string{"get-order-1", "get-order-2"}, compared)
+
+	// With no gRPC comparison a gRPC case is skipped, as before.
+	for _, o := range pairCases(replayWindows, recorded, actual, compareHTTP, nil) {
+		if o.Case.Kind == models.GRPC_EXPORT {
+			require.True(t, o.Skipped)
+			require.Nil(t, o.ActualGrpc)
+		}
+	}
+}
+
+// A gRPC case's recorded answer holds the ids this run issued where the
+// recording's stood, in its messages and its metadata, before it is compared:
+// the app answers with this run's ids, as an HTTP case's does.
+func TestCompareGRPCCaseReadsTheRecordingWithThisRunsIDs(t *testing.T) {
+	m := &mockService{logger: zap.NewNop(), config: &config.Config{}, ids: ids.New(map[string]string{"ord_rec_0001": "ord_run_0042"})}
+	rec := grpcCase("get-order-1", "/shop.Orders/Get", `1: {"x"}`, `1: {"ord_rec_0001"}`, runnerT0)
+	rec.GrpcResp.Trailers.OrdinaryHeaders["x-order"] = "ord_rec_0001"
+	live := grpcCase("", "/shop.Orders/Get", `1: {"x"}`, `1: {"ord_run_0042"}`, runnerT0)
+	live.GrpcResp.Trailers.OrdinaryHeaders["x-order"] = "ord_run_0042"
+	if pass, res := m.compareGRPCCase(rec, &live.GrpcResp); !pass {
+		t.Fatalf("the answer with this run's id failed: %+v", res)
+	}
+	if rec.GrpcResp.Body.DecodedData != `1: {"ord_rec_0001"}` {
+		t.Fatal("the recorded case was changed")
+	}
+	other := grpcCase("", "/shop.Orders/Get", `1: {"x"}`, `1: {"ord_other"}`, runnerT0)
+	other.GrpcResp.Trailers.OrdinaryHeaders["x-order"] = "ord_run_0042"
+	if pass, _ := m.compareGRPCCase(rec, &other.GrpcResp); pass {
+		t.Fatal("an answer with another id passed")
+	}
+}
+
+// A run's id is rewritten in a gRPC answer whichever way protoscope wrote
+// the string holding it: quoted, in pieces (a long one), as hex (one with a
+// control byte), or inside a nested message; the message stays valid.
+func TestRewriteProtoscopeFindsTheIdInEveryForm(t *testing.T) {
+	rewrite := func(s string) string { return strings.ReplaceAll(s, "REC-1", "RUN-2") }
+	write := func(text string) string {
+		w, err := utils.ProtoTextToWire(text)
+		require.NoError(t, err)
+		return protoscope.Write(w, protoscope.WriterOptions{})
+	}
+	long := strings.Repeat("x", 90) + "REC-1"
+	for name, c := range map[string]struct{ in, want string }{
+		"quoted":         {write(`1: {"id REC-1"}`), write(`1: {"id RUN-2"}`)},
+		"in pieces":      {write(`1: {"` + long + `"}`), write(`1: {"` + strings.ReplaceAll(long, "REC-1", "RUN-2") + `"}`)},
+		"as hex":         {write("1: {`015245432d31`}"), write("1: {`0152554e2d32`}")},
+		"nested message": {write(`1: {2: {"REC-1"} 3: 7}`), write(`1: {2: {"RUN-2"} 3: 7}`)},
+		"no id":          {write(`1: {"other"}`), write(`1: {"other"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, c.want, rewriteProtoscope(c.in, rewrite))
+		})
+	}
+}
+
+// The run's ids reach a gRPC answer's message however protoscope wrote it:
+// here as hex, which a text rewrite cannot see.
+func TestWithRunIDsRewritesAGRPCMessageOnTheWire(t *testing.T) {
+	m := &mockService{ids: ids.New(map[string]string{"REC-1": "RUN-2"})}
+	w, err := utils.ProtoTextToWire("1: {`015245432d31`}")
+	require.NoError(t, err)
+	tc := &models.TestCase{Kind: models.GRPC_EXPORT}
+	tc.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: protoscope.Write(w, protoscope.WriterOptions{})}})
+	got := m.withRunIDs(tc).GrpcResp.AllMessages()[0].DecodedData
+	want, _ := utils.ProtoTextToWire("1: {`0152554e2d32`}")
+	gotWire, err := utils.ProtoTextToWire(got)
+	require.NoError(t, err)
+	assert.Equal(t, want, gotWire, "rewritten as %q", got)
+}
+
+// A string whose bytes happen to read as a message ("J " is field 9 of 32
+// bytes) is rewritten as the string it is, not field by field: rewritten
+// inside, its inner length would change and the string with it.
+func TestRewriteProtoscopeRewritesAStringThatReadsAsAMessageAsText(t *testing.T) {
+	rewrite := func(s string) string { return strings.ReplaceAll(s, "REC-1", "RUN-22") }
+	content := "REC-1" + strings.Repeat("x", 27)
+	write := func(text string) string {
+		w, err := utils.ProtoTextToWire(text)
+		require.NoError(t, err)
+		return protoscope.Write(w, protoscope.WriterOptions{})
+	}
+	in := write(`1: {"J ` + content + `"}`)
+	want := write(`1: {"J ` + strings.ReplaceAll(content, "REC-1", "RUN-22") + `"}`)
+	assert.Equal(t, want, rewriteProtoscope(in, rewrite))
 }

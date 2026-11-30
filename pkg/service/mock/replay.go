@@ -3128,7 +3128,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 				Loaded:   loaded,
 				Consumed: len(consumed),
 				Missed:   len(misses),
-				Cases:    pairCases(detail.windows, detail.recorded, detail.actual, m.compareCase),
+				Cases:    pairCases(detail.windows, detail.recorded, detail.actual, m.compareCase, m.compareGRPCCase),
 				Mocks:    flows,
 				Starts:   startsByTest(detail.windows, detail.starts),
 				Sets:     ranSets(detail.windows),

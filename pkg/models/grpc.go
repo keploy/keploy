@@ -14,6 +14,10 @@ type GrpcSpec struct {
 	Assertions       map[AssertionType]interface{} `json:"assertions" yaml:"assertions"`
 	ReqTimestampMock time.Time                     `json:"reqTimestampMock" yaml:"reqTimestampMock,omitempty"`
 	ResTimestampMock time.Time                     `json:"resTimestampMock" yaml:"resTimestampMock,omitempty"`
+	// Fault, on a mock, is how the call ended without its whole answer
+	// (Mock.Spec.Fault): a reset, a timeout or a delay, written by hand or
+	// by a tool, which the mock server enacts. A test case has none.
+	Fault *Fault `json:"fault,omitempty" yaml:"fault,omitempty"`
 }
 
 type GrpcHeaders struct {
@@ -46,6 +50,56 @@ type GrpcLengthPrefixedMessage struct {
 	CompressionFlag uint   `json:"compression_flag" yaml:"compression_flag"`
 	MessageLength   uint32 `json:"message_length" yaml:"message_length"`
 	DecodedData     string `json:"decoded_data" yaml:"decoded_data"`
+	// Seq is the message's place in the call, counting both directions
+	// from 1: the order its request and response messages crossed in. A
+	// recorder writes it only for a call whose answer began before its
+	// request ended (a bidi chat, server reflection), the one order a replay
+	// must keep: the server answers message 1 before the client sends
+	// message 2, which waits on that answer. 0 (absent) is a call whose
+	// whole request came before its answer, every recording made before
+	// Seq existed among them. Added, never retyped: gob and every file
+	// written before it read on.
+	Seq uint32 `json:"seq,omitempty" yaml:"seq,omitempty" bson:"seq,omitempty"`
+}
+
+// Interleaved reports whether a recorded call's messages carry the order
+// they crossed in (Seq): its answer began before its request ended.
+func Interleaved(req *GrpcReq, resp *GrpcResp) bool {
+	if req == nil || resp == nil {
+		return false
+	}
+	for _, m := range req.AllMessages() {
+		if m.Seq == 0 {
+			return false
+		}
+	}
+	for _, m := range resp.AllMessages() {
+		if m.Seq == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// AnswersAfter is, for each response message of an interleaved call
+// (Interleaved), how many request messages had crossed before it: the
+// number the replay must have read before it sends that message.
+func AnswersAfter(req *GrpcReq, resp *GrpcResp) []int {
+	if req == nil || resp == nil {
+		return nil
+	}
+	reqs := req.AllMessages()
+	out := make([]int, 0, len(resp.AllMessages()))
+	for _, r := range resp.AllMessages() {
+		n := 0
+		for _, q := range reqs {
+			if q.Seq < r.Seq {
+				n++
+			}
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // A gRPC direction carries a SEQUENCE of length-prefixed messages, not one.
