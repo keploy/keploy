@@ -165,6 +165,7 @@ func TestTierKeyKeepsEveryFieldButTheID(t *testing.T) {
 			Lifetime:        models.LifetimeSession,
 			LifetimeDerived: true,
 			IsStartup:       true,
+			IsAsyncLane:     true,
 			Consume:         models.ConsumeCursorSaturate,
 			ServedIn:        3,
 			StagedSet:       5,

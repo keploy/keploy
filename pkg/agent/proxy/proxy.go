@@ -1249,6 +1249,13 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 	// how the overflow warning became invisible on customer runs.
 	if mgr := syncMock.Get(); mgr != nil {
 		mgr.SetLogger(logger)
+		if proxy.asyncEngine != nil {
+			engine := proxy.asyncEngine
+			mgr.SetAsyncMatcher(func(m *models.Mock) bool {
+				_, ok := engine.LaneFor(m)
+				return ok
+			})
+		}
 	}
 
 	// Channel-binding shim: opt-in BPF-backed feature. Gate by the
