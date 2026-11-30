@@ -12,10 +12,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// testDrainIdle keeps the real-TCP liveness/FIN tests quick. The multi-window
-// survivor drain and prompt-return tests below run inside testing/synctest on
-// RelayDrainIdle directly over in-memory half-closable conns, so none of them
-// race wall-clock sleeps against this value.
+// testDrainIdle keeps the real-TCP write-error tests quick. The survivor
+// drain, break-liveness, and prompt-return tests run inside testing/synctest
+// on RelayDrainIdle directly over in-memory half-closable conns, so none of
+// them race wall-clock sleeps or OS loopback SO_LINGER reset quirks.
 const testDrainIdle = 400 * time.Millisecond
 
 func tcpPair(t *testing.T, ln net.Listener) (dialed, accepted net.Conn) {
@@ -430,40 +430,77 @@ func TestRelayDrainIdleLeavesRoomForARealUpstream(t *testing.T) {
 // timeout releases it. What it costs meanwhile is the CALLER: the
 // abandoned copier itself exits as soon as handleConnection's defer closes
 // the real sockets, so nothing lingers past the return.
+//
+// Runs inside testing/synctest over memconn.Pair on the exported
+// RelayRawPassthrough entry point and production RelayDrainIdle rather than
+// relying on loopback SO_LINGER(0) resets (which macOS 26 / XNU can drop on
+// quiet loopback sockets, leaving the peer stuck in ESTABLISHED).
 func TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer func() { _ = ln.Close() }()
+	for _, tc := range []struct {
+		name      string
+		resetDest bool
+	}{
+		{"destination resets while app stays open and silent", true},
+		{"app resets while destination stays open and silent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				appSide, appPeer := memconn.Pair()
+				destSide, destPeer := memconn.Pair()
+				defer func() {
+					_ = appSide.Close()
+					_ = appPeer.Close()
+					_ = destSide.Close()
+					_ = destPeer.Close()
+				}()
 
-	appSide, appPeer := tcpPair(t, ln)
-	destSide, destPeer := tcpPair(t, ln)
-	defer func() { _ = appSide.Close(); _ = appPeer.Close(); _ = destSide.Close() }()
+				returned := make(chan struct{})
+				go func() {
+					RelayRawPassthrough(NewSafeConn(appSide, zap.NewNop()), NewSafeConn(destSide, zap.NewNop()))
+					close(returned)
+				}()
 
-	// The app peer stays open and silent, so app->dest can only end by a FIN.
-	go func() { _, _ = appPeer.Write([]byte("hello")) }()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		if tc, ok := destPeer.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = destPeer.Close()
-	}()
+				// Establish traffic in the direction that will stay open and
+				// silent, then reset the opposite peer so only one copy
+				// direction errors.
+				sender, receiver := appPeer, destPeer
+				if !tc.resetDest {
+					sender, receiver = destPeer, appPeer
+				}
+				if _, err := sender.Write([]byte("hello")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				buf := make([]byte, len("hello"))
+				if _, err := io.ReadFull(receiver, buf); err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(buf) != "hello" {
+					t.Fatalf("got %q, want %q", buf, "hello")
+				}
 
-	returned := make(chan struct{})
-	go func() {
-		relayRawPassthrough(NewSafeConn(appSide, zap.NewNop()), NewSafeConn(destSide, zap.NewNop()), testDrainIdle)
-		close(returned)
-	}()
+				synctest.Wait()
+				resetAt := time.Now()
+				receiver.Reset()
 
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("relayRawPassthrough did not return after one direction was reset. keploy " +
-			"cannot wake the surviving io.Copy before session teardown — SafeConn's Close and " +
-			"deadline setters are no-ops — so this holds a goroutine and both fds until the " +
-			"surviving peer gives up, on the one path that runs only under memory pressure.")
+				select {
+				case <-returned:
+				case <-time.After(2 * RelayDrainIdle):
+					t.Fatal("RelayRawPassthrough did not return after one direction was reset. keploy " +
+						"cannot wake the surviving io.Copy before session teardown — SafeConn's Close and " +
+						"deadline setters are no-ops — so this holds a goroutine and both fds until the " +
+						"surviving peer gives up, on the one path that runs only under memory pressure.")
+				}
+				if wait := time.Since(resetAt); wait != RelayDrainIdle {
+					t.Fatalf("RelayRawPassthrough returned after %v of silence, want %v", wait, RelayDrainIdle)
+				}
+
+				// Model handleConnection closing the real sockets on return;
+				// synctest verifies the abandoned copier exits cleanly too.
+				_ = appSide.Close()
+				_ = destSide.Close()
+				synctest.Wait()
+			})
+		})
 	}
 }
 
@@ -472,8 +509,8 @@ func TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks(t *testing.T) {
 // reply that was already complete.
 //
 // This calls the exported RelayRawPassthrough entry point directly on real TCP
-// sockets, complementing the in-memory synctest drain tests and the
-// parameterised liveness/write-error tests.
+// sockets, complementing the in-memory synctest drain/liveness tests and the
+// parameterised write-error tests.
 func TestRelayRawPassthrough_ForwardsFINOnCleanEOF(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
