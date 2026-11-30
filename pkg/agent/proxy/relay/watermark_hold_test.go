@@ -261,10 +261,15 @@ func TestWatermark_AChunkNotYetToldOfHoldsItsWindow(t *testing.T) {
 	defer w.Track(h.r, "conn-1")()
 
 	first, _, mid := sendAndConsumeAcrossWindow(t, h)
-	<-inOnCarried
+	select {
+	case <-inOnCarried:
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnCarried never ran for the request chunk")
+	}
 	start := first.ReadAt.Add(-time.Second)
 	if !w.PendingBefore(mid) || w.Settled("", "", start, mid) {
-		t.Fatalf("window settled while the request chunk's OnCarried had not returned")
+		t.Fatalf("window settled while the request chunk's OnCarried had not returned (pending=%v heldBy=%v)",
+			w.PendingOn(mid), w.HeldBy("", "", start, mid, 0))
 	}
 	close(releaseOnCarried)
 	released = true

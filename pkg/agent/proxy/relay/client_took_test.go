@@ -596,17 +596,22 @@ func TestAChunkSetAsideIsToldOfBeforeItLeavesAwaiting(t *testing.T) {
 		awaitingLen int
 		firstOK     bool
 		firstReadAt time.Time
+		oldestAt    int64
+		oldestOK    bool
 	}
 	var obsMu sync.Mutex
 	var observations []observation
 	h.r.cfg.OnCarried = func(_ fakeconn.Direction, _ time.Time, _ bool, _ int64) {
 		first, ok := h.t.firstAwaiting()
 		n := h.t.awaitingLen()
+		oldestAt, _, oldestOK := h.t.oldestUnconsumed(unstampedInAnyWindow)
 		obsMu.Lock()
 		observations = append(observations, observation{
 			awaitingLen: n,
 			firstOK:     ok,
 			firstReadAt: first.ReadAt,
+			oldestAt:    oldestAt,
+			oldestOK:    oldestOK,
 		})
 		obsMu.Unlock()
 	}
@@ -624,9 +629,9 @@ func TestAChunkSetAsideIsToldOfBeforeItLeavesAwaiting(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("OnCarried ran %d times, want 1", len(got))
 	}
-	if !got[0].firstOK || got[0].awaitingLen != 1 || !got[0].firstReadAt.Equal(stamp) {
-		t.Fatalf("during OnCarried: awaitingLen=%d firstOK=%v firstReadAt=%v, want chunk %v still in awaiting",
-			got[0].awaitingLen, got[0].firstOK, got[0].firstReadAt, stamp)
+	if !got[0].firstOK || got[0].awaitingLen != 1 || !got[0].firstReadAt.Equal(stamp) || !got[0].oldestOK || got[0].oldestAt != stamp.UnixNano() {
+		t.Fatalf("during OnCarried: awaitingLen=%d firstOK=%v firstReadAt=%v oldest=(%d,%v), want chunk %v still in awaiting",
+			got[0].awaitingLen, got[0].firstOK, got[0].firstReadAt, got[0].oldestAt, got[0].oldestOK, stamp)
 	}
 	if n := h.t.awaitingLen(); n != 0 {
 		t.Fatalf("awaitingLen after settle = %d, want 0", n)
