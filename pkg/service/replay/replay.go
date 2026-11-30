@@ -7824,16 +7824,41 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		preserveFailedMocks: r.config.Test.PreserveFailedMocks,
 	}
 	prune, pruneRefusal := shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
-	// A prune that runs past tests that got no answer keeps each one's own
-	// mocks (holdNoAnswerMocks), read only now that nothing else refuses it.
-	// When they cannot be read, the whole set is held for them, as before.
-	var noAnswerHeld []noAnswerHold
-	var noAnswerHoldErr error
-	if prune && len(noAnswerTests) > 0 {
-		noAnswerHeld, noAnswerHoldErr = r.holdNoAnswerMocks(runTestSetCtx, testSetID, noAnswerTests, testCases, carryAttr, r.agentMockWindow(), expectedTestMockMappings, consumers, passingTotalConsumedMocks)
-		if noAnswerHoldErr != nil {
-			pruneIn.noAnswerUnheld = true
+	// A prune that runs past tests that got no answer, or past failing/obsolete
+	// tests on the PreserveFailedMocks=false path, keeps each one's own mocks
+	// (holdNoAnswerAndFailedMocks), read only now that nothing else refuses it.
+	// On the PreserveFailedMocks=false path, lax mock-window mode cannot safely
+	// name out-of-window unstated mocks promoted to the session pool, so pruning
+	// refuses with "failed_unheld". When any hold cannot be built, the whole set
+	// is preserved.
+	var noAnswerHeld, failedHeld []noAnswerHold
+	var noAnswerHoldErr, failedHoldErr error
+	var failedHoldTests []string
+	if prune {
+		var identifiableFailed int
+		var unaccountedFailures bool
+		if failure > 0 || obsolete > 0 {
+			failedHoldTests, identifiableFailed, unaccountedFailures = failedTestsExcludingNoAnswer(testCaseResults, noAnswerTests, failure, obsolete)
+		}
+		agentWin := r.agentMockWindow()
+		switch {
+		case unaccountedFailures:
+			failedHoldErr = fmt.Errorf("failed/obsolete count (%d) exceeds identifiable tests to hold (%d)", failure+obsolete, identifiableFailed)
+			pruneIn.failedUnheld = true
 			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
+		case len(failedHoldTests) > 0 && !agentWin.Strict:
+			failedHoldErr = fmt.Errorf("agent ran in lax mock-window mode, so unstated out-of-window mocks served to failing/obsolete tests cannot be named by per-test window holds")
+			pruneIn.failedUnheld = true
+			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
+		case len(noAnswerTests) > 0 || len(failedHoldTests) > 0:
+			noAnswerHeld, failedHeld, noAnswerHoldErr, failedHoldErr = r.holdNoAnswerAndFailedMocks(runTestSetCtx, testSetID, noAnswerTests, failedHoldTests, testCases, carryAttr, agentWin, expectedTestMockMappings, consumers, passingTotalConsumedMocks)
+			if noAnswerHoldErr != nil {
+				pruneIn.noAnswerUnheld = true
+				prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
+			} else if failedHoldErr != nil {
+				pruneIn.failedUnheld = true
+				prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
+			}
 		}
 	}
 	if prune && len(noAnswerHeld) > 0 {
@@ -7846,6 +7871,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			zap.String("testSetID", testSetID),
 			zap.Int("noAnswerCount", len(noAnswerHeld)),
 			zap.Strings("noAnswerTests", names),
+			zap.Ints("keptMocks", kept))
+	}
+	if prune && len(failedHeld) > 0 {
+		names, kept := make([]string, 0, min(len(failedHeld), 20)), make([]int, 0, min(len(failedHeld), 20))
+		for _, h := range failedHeld[:min(len(failedHeld), 20)] {
+			names, kept = append(names, h.test), append(kept, h.kept)
+		}
+		// Capped so a broad regression does not log every test.
+		r.logger.Info("pruning unused mocks around failing/obsolete tests: each one keeps its mapping entry's mocks, the mocks of its recorded window (placed in it, in flight when it began, or released first at it: a carry-over mock or a server push), and what it consumed",
+			zap.String("testSetID", testSetID),
+			zap.Int("failedHoldCount", len(failedHeld)),
+			zap.Strings("failedHoldTests", names),
 			zap.Ints("keptMocks", kept))
 	}
 	if pruneEnabled && !prune {
@@ -7865,7 +7902,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// an outage does not log every test.
 			fields = append(fields, zap.Int("noAnswerCount", n), zap.Strings("noAnswerTests", noAnswerTests[:min(n, 20)]))
 		}
+		if n := len(failedHoldTests); n > 0 && pruneRefusal == "failed_unheld" {
+			fields = append(fields, zap.Int("failedHoldCount", n), zap.Strings("failedHoldTests", failedHoldTests[:min(n, 20)]))
+		}
 		switch {
+		case pruneRefusal == "failed_unheld" && failedHoldErr != nil:
+			fields = append(fields, zap.String("failedHold", "failing/obsolete tests' own mocks could not be held safely, so the whole set is preserved"), zap.NamedError("failedHoldError", failedHoldErr))
 		case pruneRefusal != "no_answer":
 		case noAnswerCanceled:
 			// A stop's cancel says nothing of each test: the whole set is held.
@@ -10092,6 +10134,10 @@ func pruneInputUntrustworthy(success int, appUnreachable bool) bool {
 //     It is no evidence of a loss, so it comes after the rules that name what
 //     did go wrong: an agent stopped mid-run loses the count too, and the
 //     stop (not_every_test_got_a_verdict) is what the line must say.
+//   - failed_unheld: PreserveFailedMocks is false, at least one test failed or
+//     was obsolete, and its mocks could not be held safely (lax mock-window
+//     mode, an unaccounted failure, a missing recorded window, or an unreadable
+//     mock file).
 //   - app_unreachable, no_test_passed, preserve_failed_mocks: shouldSkipPruning.
 //
 // It exists as one function because the data-loss bug lives in this conjunction,
@@ -10120,6 +10166,9 @@ func shouldPrune(removeUnusedMocks, instrument bool, run pruneRun) (bool, string
 	case run.captureUnverified:
 		return false, "capture_unverified"
 	case !shouldSkipPruning(run.success, run.failure, run.obsolete, run.preserveFailedMocks, run.appUnreachable):
+		if run.failedUnheld && (run.failure > 0 || run.obsolete > 0) {
+			return false, "failed_unheld"
+		}
 		return true, ""
 	case run.appUnreachable:
 		return false, "app_unreachable"
@@ -10137,6 +10186,7 @@ type pruneRun struct {
 	noAnswer                   bool // a request got no answer (pkg.IsAppNoAnswer)
 	noAnswerCanceled           bool // a cancel ended one (pkg.IsNoAnswerCanceled): a stop's
 	noAnswerUnheld             bool // the unanswered tests' own mocks could not be read (holdNoAnswerMocks)
+	failedUnheld               bool // failing/obsolete tests' own mocks could not be held safely (lax mode or missing window/read error)
 	appUnreachable             bool // anyAppConnectionError over the results read back
 	captureIncomplete          bool // the agent could not track a process (pidMapCaptureIncomplete), or lost a call (proven switch)
 	captureUnverified          bool // the agent counts, but its count could not be read (pidMapVerdict)

@@ -10,8 +10,8 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// noAnswerHold is what the mock prune kept for one test whose request got no
-// answer (pkg.IsAppNoAnswer): the test, and how many of the set's mocks it
+// noAnswerHold is what the mock prune kept for one held test (unanswered,
+// failing, or obsolete): the test name, and how many of the set's mocks it
 // holds.
 type noAnswerHold struct {
 	test string
@@ -54,8 +54,16 @@ type noAnswerHold struct {
 // strict mock window mode and whether its load ran the carry-over lookahead
 // (serveWindowOf).
 func (r *Replayer) holdNoAnswerMocks(ctx context.Context, testSetID string, unanswered []string, testCases []*models.TestCase, carry *carryOverAttribution, agent models.MockWindowsSaid, mapped map[string][]models.MockEntry, consumers map[string][]string, keep map[string]models.MockState) ([]noAnswerHold, error) {
+	return r.holdTestMocks(ctx, testSetID, unanswered, testCases, carry, agent, mapped, consumers, keep, "unanswered")
+}
+
+// holdTestMocks adds to keep the mocks each test in tests is served on its next
+// replay (recorded window, in-flight, carry-over/server-push release, expected
+// mapping entry, and mocks consumed before failing), in a single mock-file walk.
+// label names the held class in error messages ("unanswered" or "failing/obsolete").
+func (r *Replayer) holdTestMocks(ctx context.Context, testSetID string, tests []string, testCases []*models.TestCase, carry *carryOverAttribution, agent models.MockWindowsSaid, mapped map[string][]models.MockEntry, consumers map[string][]string, keep map[string]models.MockState, label string) ([]noAnswerHold, error) {
 	if carry == nil {
-		return nil, fmt.Errorf("no recorded windows to hold the unanswered tests' mocks by")
+		return nil, fmt.Errorf("no recorded windows to hold the %s tests' mocks by", label)
 	}
 	byName := make(map[string]*models.TestCase, len(testCases))
 	for _, tc := range testCases {
@@ -63,9 +71,9 @@ func (r *Replayer) holdNoAnswerMocks(ctx context.Context, testSetID string, unan
 			byName[tc.Name] = tc
 		}
 	}
-	windows := make([]models.TestWindow, 0, len(unanswered))
-	seen := make(map[string]struct{}, len(unanswered))
-	for _, name := range unanswered {
+	windows := make([]models.TestWindow, 0, len(tests))
+	seen := make(map[string]struct{}, len(tests))
+	for _, name := range tests {
 		if _, dup := seen[name]; dup {
 			continue
 		}
@@ -113,12 +121,12 @@ func (r *Replayer) holdNoAnswerMocks(ctx context.Context, testSetID string, unan
 		}
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read the set's mocks to hold the unanswered tests' own: %w", err)
+		return nil, fmt.Errorf("read the set's mocks to hold the %s tests' own: %w", label, err)
 	}
 
 	consumedBy := map[string][]string{}
-	for mock, tests := range consumers {
-		for _, test := range tests {
+	for mock, consumersOfMock := range consumers {
+		for _, test := range consumersOfMock {
 			consumedBy[test] = append(consumedBy[test], mock)
 		}
 	}
@@ -137,6 +145,114 @@ func (r *Replayer) holdNoAnswerMocks(ctx context.Context, testSetID string, unan
 		keep[name] = st
 	}
 	return held, nil
+}
+
+// holdNoAnswerAndFailedMocks holds both unanswered tests and failing/obsolete
+// tests in a single mock-file walk when both are present, while preserving
+// distinct error attribution: a missing recorded window on an unanswered test
+// reports noAnswerErr; a missing window on a failing/obsolete test reports
+// failedErr.
+func (r *Replayer) holdNoAnswerAndFailedMocks(
+	ctx context.Context,
+	testSetID string,
+	noAnswerTests, failedTests []string,
+	testCases []*models.TestCase,
+	carry *carryOverAttribution,
+	agent models.MockWindowsSaid,
+	mapped map[string][]models.MockEntry,
+	consumers map[string][]string,
+	keep map[string]models.MockState,
+) (noAnswerHeld, failedHeld []noAnswerHold, noAnswerErr, failedErr error) {
+	if len(noAnswerTests) == 0 && len(failedTests) == 0 {
+		return nil, nil, nil, nil
+	}
+	if len(failedTests) == 0 {
+		noAnswerHeld, noAnswerErr = r.holdTestMocks(ctx, testSetID, noAnswerTests, testCases, carry, agent, mapped, consumers, keep, "unanswered")
+		return noAnswerHeld, nil, noAnswerErr, nil
+	}
+	if len(noAnswerTests) == 0 {
+		failedHeld, failedErr = r.holdTestMocks(ctx, testSetID, failedTests, testCases, carry, agent, mapped, consumers, keep, "failing/obsolete")
+		return nil, failedHeld, nil, failedErr
+	}
+	// Validate windows per group before running one combined mock-file walk so
+	// missing-window errors attribute cleanly to no_answer vs failed_unheld.
+	if carry == nil {
+		return nil, nil, fmt.Errorf("no recorded windows to hold the unanswered tests' mocks by"), nil
+	}
+	byName := make(map[string]*models.TestCase, len(testCases))
+	for _, tc := range testCases {
+		if tc != nil {
+			byName[tc.Name] = tc
+		}
+	}
+	noAnsSet := make(map[string]struct{}, len(noAnswerTests))
+	for _, name := range noAnswerTests {
+		if _, dup := noAnsSet[name]; dup {
+			continue
+		}
+		noAnsSet[name] = struct{}{}
+		start, end := testWindowOf(byName[name])
+		if start.IsZero() || end.IsZero() {
+			return nil, nil, fmt.Errorf("test %q has no recorded window to hold its mocks by", name), nil
+		}
+	}
+	for _, name := range failedTests {
+		start, end := testWindowOf(byName[name])
+		if start.IsZero() || end.IsZero() {
+			return nil, nil, nil, fmt.Errorf("test %q has no recorded window to hold its mocks by", name)
+		}
+	}
+	combined := make([]string, 0, len(noAnswerTests)+len(failedTests))
+	combined = append(combined, noAnswerTests...)
+	combined = append(combined, failedTests...)
+	allHeld, err := r.holdTestMocks(ctx, testSetID, combined, testCases, carry, agent, mapped, consumers, keep, "unanswered and failing/obsolete")
+	if err != nil {
+		return nil, nil, err, nil
+	}
+	for _, h := range allHeld {
+		if _, isNoAns := noAnsSet[h.test]; isNoAns {
+			noAnswerHeld = append(noAnswerHeld, h)
+		} else {
+			failedHeld = append(failedHeld, h)
+		}
+	}
+	return noAnswerHeld, failedHeld, nil, nil
+}
+
+// failedTestsExcludingNoAnswer collects unique FAILED and OBSOLETE test case
+// IDs from results that are not already in noAnswerTests, plus the total count
+// of identifiable FAILED/OBSOLETE tests (including those in noAnswerTests) and
+// whether (failure+obsolete) exceeds that identifiable count.
+func failedTestsExcludingNoAnswer(results []models.TestResult, noAnswerTests []string, failure, obsolete int) ([]string, int, bool) {
+	unanswered := make(map[string]struct{}, len(noAnswerTests))
+	for _, name := range noAnswerTests {
+		if name != "" {
+			unanswered[name] = struct{}{}
+		}
+	}
+	unansweredFailed := make(map[string]struct{}, len(unanswered))
+	seen := make(map[string]struct{})
+	var out []string
+	for _, tr := range results {
+		if tr.Status != models.TestStatusFailed && tr.Status != models.TestStatusObsolete {
+			continue
+		}
+		if tr.TestCaseID == "" {
+			continue
+		}
+		if _, isNoAns := unanswered[tr.TestCaseID]; isNoAns {
+			unansweredFailed[tr.TestCaseID] = struct{}{}
+			continue
+		}
+		if _, dup := seen[tr.TestCaseID]; dup {
+			continue
+		}
+		seen[tr.TestCaseID] = struct{}{}
+		out = append(out, tr.TestCaseID)
+	}
+	identifiable := len(unansweredFailed) + len(out)
+	unaccounted := (failure + obsolete) > identifiable
+	return out, identifiable, unaccounted
 }
 
 // heldFor reports whether the hold keeps m, a mock of the set's per-test pool
