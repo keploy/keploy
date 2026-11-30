@@ -1944,10 +1944,12 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 		return sent()
 	}
 	// The bound is on what waits behind another: a mock with nothing before
-	// it (no mock queued or in the drainer's hand: inHand) is queued whatever
-	// its size (the parser holds it already), else a mock past the bound, or
-	// one sized at it (mockSize's cap), could never wait at all. A drainer's
-	// mock in hand is not counted: it is out of the queue.
+	// it (no mock queued, in hand, spilled, in flight, or in the tail) is the
+	// drainer's next in-hand mock, and in-hand mocks are outside
+	// processOutQueued by design. It is queued whatever its size and charged 0
+	// bytes to processOutQueued so an oversized first mock waiting for the
+	// drainer to pick it up cannot exhaust the process bound and force
+	// concurrent sends to drop (whether spill is on, off, or declined).
 	// A test's own mock leaves the last outQueueSharedRoom of the bound to
 	// the mocks any test may need (queueBound).
 	lane := m.out
@@ -2039,17 +2041,25 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 				// Spill declined (e.g. disk budget or metadata bound exhausted):
 				// keep using RAM up to bound so spilling never drops worse than
 				// no spill, placing behind any active spill in lane.tail for FIFO.
-				if processOutQueued.Load()+size > bound {
+				// If the lane drained completely while Put was running, this mock
+				// is now the lone next in-hand mock: admit it uncharged (0 bytes)
+				// matching the empty-lane invariant.
+				laneNonEmpty := len(lane.queue) > 0 || lane.inHand || lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0
+				if laneNonEmpty && processOutQueued.Load()+size > bound {
 					return dropFullLocked()
 				}
-				if lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
-					lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: size, done: done})
-					lane.tailBytes += size
-				} else {
-					lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
-					lane.bytes += size
+				charged := size
+				if !laneNonEmpty {
+					charged = 0
 				}
-				processOutQueued.Add(size)
+				if lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
+					lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+					lane.tailBytes += charged
+				} else {
+					lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+					lane.bytes += charged
+				}
+				processOutQueued.Add(charged)
 				startDrainerLocked()
 				m.outQueueMu.Unlock()
 				m.outChanMu.RUnlock()
@@ -2069,9 +2079,13 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 			return MockTaken
 		}
 	}
-	lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
-	lane.bytes += size
-	processOutQueued.Add(size)
+	charged := size
+	if len(lane.queue) == 0 && !lane.inHand && !alreadySpilled {
+		charged = 0
+	}
+	lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+	lane.bytes += charged
+	processOutQueued.Add(charged)
 	startDrainerLocked()
 	m.outQueueMu.Unlock()
 	m.outChanMu.RUnlock()
