@@ -375,7 +375,10 @@ func TestLateStartupClaimHorizonNotTightened(t *testing.T) {
 	mgr := lateMockTestManager(out, maps, true)
 	mgr.SetWindowsOpenLate()
 
-	start := time.Now().Add(-StaleHorizon + 1500*time.Millisecond)
+	now := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	mgr.clock = func() time.Time { return now }
+
+	start := now.Add(-StaleHorizon + 1500*time.Millisecond)
 	m := httpMockAt(start.Add(10 * time.Millisecond))
 	mgr.AddMock(m)
 	mgr.FlushOwnedWindows() // rescue + note
@@ -399,8 +402,12 @@ func TestLateStartupClaimNotesAgeOut(t *testing.T) {
 	mgr := lateMockTestManager(out, maps, true)
 	mgr.SetWindowsOpenLate()
 
-	// Just inside StaleHorizon now; outside it 300 ms later.
-	old := time.Now().Add(-StaleHorizon + 200*time.Millisecond)
+	now := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	mgr.clock = func() time.Time { return now }
+
+	// All 2000 mocks sit inside StaleHorizon at t=now; advancing the clock by
+	// 300 ms moves every one past StaleHorizon without wall-clock sleeps.
+	old := now.Add(-StaleHorizon + 200*time.Millisecond)
 	for i := 0; i < 2000; i++ {
 		mgr.AddMock(httpMockAt(old.Add(time.Duration(i) * time.Microsecond)))
 	}
@@ -408,7 +415,7 @@ func TestLateStartupClaimNotesAgeOut(t *testing.T) {
 	if n := sentClaimCount(mgr); n != 2000 {
 		t.Fatalf("fixture: %d notes, want 2000", n)
 	}
-	time.Sleep(300 * time.Millisecond)
+	now = now.Add(300 * time.Millisecond)
 	mgr.FlushOwnedWindows()
 	if n := sentClaimCount(mgr); n != 0 {
 		t.Fatalf("%d notes left past StaleHorizon, want 0", n)
