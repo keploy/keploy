@@ -230,6 +230,22 @@ func (p *carryOverPool) size() (count, bytes int) {
 	return len(p.byKey), p.bytes
 }
 
+// hasName reports whether the carry-over tier currently holds a mock with
+// the given name.
+func (p *carryOverPool) hasName(name string) bool {
+	if name == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, mk := range p.ordered {
+		if mk.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // matchEvicted returns the exact evicted mock ID from the carry-over tier when
 // r.ClosestMock is present in the eviction record and r is not a payload diff.
 //

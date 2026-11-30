@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -134,5 +135,281 @@ func TestProxyNonExactGapMissAfterWindowCloseMarkedBetweenNotBlamedOnNextTest(t 
 	}
 	if c, ok := bySummary["GET /own-t2"]; !ok || c.Between || c.Late {
 		t.Fatalf("test-2 own miss = %+v (ok=%v); want unmarked own miss", c, ok)
+	}
+}
+
+func TestMockManagerCloseActiveTestWindowFilesCarryOverImmediately(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	const pulsarKind models.Kind = "PulsarTestCloseCarry"
+	t.Cleanup(models.RegisterCarryOver(pulsarKind, func(m *models.Mock) bool {
+		return m.Spec.Metadata["commandType"] == "SEND"
+	}))
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+
+	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base, End: base.Add(5 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+	}
+	mm.SeedRecordedWindows(windows)
+	mm.SeedStartupCutoff(base)
+
+	sendInT1 := &models.Mock{
+		Kind:         pulsarKind,
+		Name:         "mock-send-t1",
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"commandType": "SEND", "topic": "persistent://public/default/followup"},
+			ReqTimestampMock: base.Add(1 * time.Second),
+			ResTimestampMock: base.Add(1100 * time.Millisecond),
+		},
+	}
+	mongoInT1 := &models.Mock{
+		Kind:         models.Mongo,
+		Name:         "mock-mongo-t1",
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(2 * time.Second),
+			ResTimestampMock: base.Add(2100 * time.Millisecond),
+		},
+	}
+	mongoInT2 := &models.Mock{
+		Kind:         models.Mongo,
+		Name:         "mock-mongo-t2",
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(11 * time.Second),
+			ResTimestampMock: base.Add(11100 * time.Millisecond),
+		},
+	}
+
+	all := []*models.Mock{sendInT1, mongoInT1, mongoInT2}
+	mm.SetMocksWithWindow(all, nil, models.BaseTime, base.Add(20*time.Second))
+	mm.SetMocksWithWindow(all, nil, windows[0].Start, windows[0].End)
+
+	if carried, err := mm.GetCarryOverMocksByKind(pulsarKind); err != nil || len(carried) != 0 {
+		t.Fatalf("carry-over during test-1 = %d (err %v); want 0 while mock lives in filtered", len(carried), err)
+	}
+
+	// Closing test-1's window must immediately expose its unconsumed carry-over
+	// mock in m.carry during the gap before test-2 opens, while emptying the
+	// per-test pool.
+	mm.CloseActiveTestWindow()
+
+	if filtered, err := mm.GetFilteredMocks(); err != nil || len(filtered) != 0 {
+		t.Fatalf("filtered after CloseActiveTestWindow = %d (err %v); want 0", len(filtered), err)
+	}
+	carried, err := mm.GetCarryOverMocksByKind(pulsarKind)
+	if err != nil {
+		t.Fatalf("GetCarryOverMocksByKind: %v", err)
+	}
+	if len(carried) != 1 || carried[0].Name != "mock-send-t1" {
+		t.Fatalf("carry-over immediately after CloseActiveTestWindow = %+v; want [mock-send-t1]", carried)
+	}
+
+	// Consuming the carry-over mock during the gap must mark it deleted and
+	// never resurrect it when test-2 opens.
+	if !mm.DeleteFilteredMock(*carried[0]) {
+		t.Fatal("DeleteFilteredMock failed to consume mock-send-t1 from carry-over during gap")
+	}
+	st, ok := mm.GetPersistentConsumed()["mock-send-t1"]
+	if !ok || st.Usage != models.Deleted || !st.CarryOver {
+		t.Fatalf("persistent consumed state = %+v (ok=%v); want Deleted+CarryOver", st, ok)
+	}
+	if afterConsume, err := mm.GetCarryOverMocksByKind(pulsarKind); err != nil || len(afterConsume) != 0 {
+		t.Fatalf("carry-over after gap consume = %d (err %v); want 0", len(afterConsume), err)
+	}
+
+	// Open test-2 with remaining unconsumed mocks (same as agent filterOutDeleted).
+	mm.SetMocksWithWindow([]*models.Mock{mongoInT1, mongoInT2}, nil, windows[1].Start, windows[1].End)
+	if afterT2, err := mm.GetCarryOverMocksByKind(pulsarKind); err != nil || len(afterT2) != 0 {
+		t.Fatalf("carry-over after test-2 opened = %+v (err %v); consumed gap mock must not resurrect", afterT2, err)
+	}
+}
+
+func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) {
+	const pulsarKind models.Kind = "PulsarTestGapAttr"
+	t.Cleanup(models.RegisterCarryOver(pulsarKind, func(m *models.Mock) bool {
+		return m.Spec.Metadata["commandType"] == "SEND"
+	}))
+
+	for _, tc := range []struct {
+		name          string
+		consumeInGap  bool
+		proven        string
+		wantCarryBetw bool
+		wantTailBetw  bool
+	}{
+		{
+			name:          "non-exact drift follow-up stays on running test while post-response tail stays Between",
+			consumeInGap:  false,
+			proven:        "",
+			wantCarryBetw: false,
+			wantTailBetw:  true,
+		},
+		{
+			name:          "non-exact extra follow-up followed immediately by recorded consume stays on running test",
+			consumeInGap:  true,
+			proven:        "",
+			wantCarryBetw: false,
+			wantTailBetw:  true,
+		},
+		{
+			name:          "proven mode still marks outside-test misses Between",
+			consumeInGap:  false,
+			proven:        "1",
+			wantCarryBetw: true,
+			wantTailBetw:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+
+			base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+			windows := []models.TestWindow{
+				{TestCase: "test-1", Start: base, End: base.Add(1 * time.Second)},
+				{TestCase: "test-2", Start: base.Add(2 * time.Second), End: base.Add(3 * time.Second)},
+				{TestCase: "test-3", Start: base.Add(4 * time.Second), End: base.Add(5 * time.Second)},
+			}
+			mm.SeedRecordedWindows(windows)
+			mm.SeedStartupCutoff(base)
+
+			// k07: recorded in the gap after test-1 (like /kick 300ms follow-up).
+			k07 := &models.Mock{
+				Kind:         pulsarKind,
+				Name:         "mock-followup-k07",
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"commandType": "SEND", "topic": "persistent://public/default/keploy-window-followup"},
+					ReqTimestampMock: base.Add(1300 * time.Millisecond),
+					ResTimestampMock: base.Add(1350 * time.Millisecond),
+				},
+			}
+			// k13: recorded inside test-2's own window (like /kick-now follow-up).
+			k13 := &models.Mock{
+				Kind:         pulsarKind,
+				Name:         "mock-followup-k13",
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"commandType": "SEND", "topic": "persistent://public/default/keploy-window-followup"},
+					ReqTimestampMock: base.Add(2100 * time.Millisecond),
+					ResTimestampMock: base.Add(2150 * time.Millisecond),
+				},
+			}
+
+			all := []*models.Mock{k07, k13}
+			mm.SetMocksWithWindow(all, nil, models.BaseTime, base.Add(10*time.Second))
+
+			p := &Proxy{
+				logger:      zap.NewNop(),
+				errChannel:  make(chan error, 32),
+				mockManager: mm,
+			}
+			drainCtx, cancelDrain := context.WithCancel(context.Background())
+			defer cancelDrain()
+			p.StartErrorDrain(drainCtx)
+
+			// test-1 opens, closes, drains.
+			p.BeginTestErrorCapture()
+			mm.SetMocksWithWindow(all, nil, windows[0].Start, windows[0].End)
+			p.CloseActiveTestWindow("test-1")
+			if got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-1")); err != nil || len(got) != 0 {
+				t.Fatalf("test-1 read = %+v (err %v); want empty", got, err)
+			}
+
+			// test-2 opens, closes, drains (k13 moves from test-2's filtered pool to m.carry).
+			p.ContinueTestErrorCapture()
+			mm.SetMocksWithWindow(all, nil, windows[1].Start, windows[1].End)
+			p.CloseActiveTestWindow("test-2")
+			if got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-2")); err != nil || len(got) != 0 {
+				t.Fatalf("test-2 read = %+v (err %v); want empty", got, err)
+			}
+
+			// GAP between test-2 and test-3: asynchronous carry-over SENDs for k07 and k13
+			// miss against their carry-over candidates, and a non-carry-over MongoDB tail
+			// also misses in the same gap.
+			sendCarryMiss := func(summary, closest string) {
+				rep := &models.MockMismatchReport{
+					Protocol:      string(pulsarKind),
+					ActualSummary: summary,
+					ClosestMock:   closest,
+					MatchPhase:    models.MatchPhaseBody,
+					NextSteps:     "The closest recorded mock (" + closest + ") is from another window, and is still unconsumed: a SEND published while the app handled a pushed MESSAGE that no longer matches.",
+				}
+				if tc.proven == "1" {
+					rep.Mark = models.RoundMarkedSettled
+					rep.MissKind = models.MissOutsideTest
+				}
+				err := models.NewMockMismatchError(errors.New("pulsar payload mismatch"), rep)
+				p.sendMockNotFoundErrorFrom(context.Background(), err, 0, 0, nil)
+			}
+			sendCarryMiss("SEND topic=persistent://public/default/keploy-window-followup#k07", "mock-followup-k07")
+			sendCarryMiss("SEND topic=persistent://public/default/keploy-window-followup#k13", "mock-followup-k13")
+			if tc.consumeInGap {
+				// Simulate PROBE_FOLLOWUP=extra: immediately after the extra SEND misses,
+				// the recorded follow-up SEND consumes its carry-over mock before test-3 opens.
+				if !mm.DeleteFilteredMock(*k07) {
+					t.Fatal("failed to consume k07 from carry-over in gap")
+				}
+				if !mm.DeleteFilteredMock(*k13) {
+					t.Fatal("failed to consume k13 from carry-over in gap")
+				}
+			}
+
+			// Non-carry-over post-response tail in the same gap (MongoDB).
+			tailRep := &models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "insert on eventsV2",
+				ClosestMock:   "",
+			}
+			if tc.proven == "1" {
+				tailRep.Mark = models.RoundMarkedSettled
+				tailRep.MissKind = models.MissOutsideTest
+			}
+			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("no mock matched"), tailRep), 0, 0, nil)
+
+			// test-3 opens, receives an in-window carry-over miss too, and reads its errors.
+			p.ContinueTestErrorCapture()
+			mm.SetMocksWithWindow(nil, nil, windows[2].Start, windows[2].End)
+			inWinRep := &models.MockMismatchReport{
+				Protocol:      string(pulsarKind),
+				ActualSummary: "SEND topic=persistent://public/default/keploy-window-followup#in-window",
+				ClosestMock:   "mock-followup-k07",
+				MatchPhase:    models.MatchPhaseBody,
+			}
+			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("pulsar payload mismatch"), inWinRep), 0, 0, nil)
+			got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-3"))
+			if err != nil {
+				t.Fatalf("GetMockErrors(test-3): %v", err)
+			}
+
+			bySummary := map[string]models.UnmatchedCall{}
+			for _, c := range got {
+				bySummary[c.ActualSummary] = c
+			}
+			if c, ok := bySummary["SEND topic=persistent://public/default/keploy-window-followup#in-window"]; !ok || c.Between || c.Late {
+				t.Fatalf("in-window carry-over miss = %+v (ok=%v); want unmarked own miss", c, ok)
+			}
+			for _, summary := range []string{
+				"SEND topic=persistent://public/default/keploy-window-followup#k07",
+				"SEND topic=persistent://public/default/keploy-window-followup#k13",
+			} {
+				c, ok := bySummary[summary]
+				if !ok {
+					t.Fatalf("carry-over miss %q missing from test-3 read: %+v", summary, got)
+				}
+				if c.Between != tc.wantCarryBetw || c.Late {
+					t.Fatalf("carry-over miss %q = %+v; want Between=%v, Late=false", summary, c, tc.wantCarryBetw)
+				}
+			}
+			if c, ok := bySummary["insert on eventsV2"]; !ok || c.Between != tc.wantTailBetw {
+				t.Fatalf("post-response tail miss = %+v (ok=%v); want Between=%v", c, ok, tc.wantTailBetw)
+			}
+		})
 	}
 }
