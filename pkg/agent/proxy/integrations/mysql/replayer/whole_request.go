@@ -7,7 +7,7 @@ package replayer
 
 import (
 	"fmt"
-	"hash/maphash"
+	"regexp"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -20,47 +20,47 @@ import (
 // multi-row statement cannot flood the report: the statement is cut at
 // maxRenderedStatement bytes (the HTTP view's bound on a body), at most
 // maxRenderedParams bound values are shown, each cut at maxRenderedValue
-// bytes, and a query attribute's name is cut at maxRenderedName.
+// bytes, and a query attribute's name is cut at maxRenderedName. A value is
+// read no further than maxScannedValue bytes, so a large one is never copied
+// or scanned whole.
 const (
 	maxRenderedStatement = 4096
 	maxRenderedParams    = 64
 	maxRenderedValue     = 256
 	maxRenderedName      = 64
+	maxScannedValue      = 4 * maxRenderedValue
 )
-
-// differsMark ends the live line of a value that differs from the
-// recording's where the view does not show the difference (hiddenDiffs).
-const differsMark = " (differs from the recording)"
 
 // shownCommand is a MySQL command as the view takes it: its type, its
 // statement, and its bound values (an EXECUTE's) or query attributes (a
 // COM_QUERY's). A recorded command keeps no query attribute's value
-// (recordedShown): attrSums holds, by position, the fingerprint of each one
-// that is not NULL.
+// (keepParams): the view never shows one.
 type shownCommand struct {
 	cmdType   string
 	statement string
 	params    []mysql.Parameter
-	attrSums  map[int]uint64
 }
 
-// sameValue reports whether v is c's i-th value: by its fingerprint for a
-// query attribute, whose value c does not keep.
-func (c shownCommand) sameValue(i int, v any) bool {
-	if sum, ok := c.attrSums[i]; ok {
-		return v != nil && sum == attrSum(v)
+// namedForView is the recording the view shows beside the live command, of
+// those a miss names, and the statement the scan resolved for it: the
+// partial match (partial, with query), else the first recording the strict
+// gate rejected (rejected, with rejectedQuery), else the nearest recorded
+// statement (nearest, with query). None when the gate rejected a recording
+// other than the partial match: the report's field diffs are that
+// recording's, and under a view of the partial match they would name fields
+// of a recording the view does not show.
+func namedForView(partial *models.Mock, query string, rejected *models.Mock, rejectedQuery string, nearest *models.Mock) (*models.Mock, string) {
+	switch {
+	case partial != nil && rejected != nil && rejected != partial:
+		return nil, ""
+	case partial != nil:
+		return partial, query
+	case rejected != nil:
+		return rejected, rejectedQuery
+	default:
+		return nearest, query
 	}
-	return valueText(c.params[i].Value) == valueText(v)
 }
-
-// attrSeed keys the fingerprints of recorded query attributes' values. A
-// miss never keeps such a value, as its name may be what makes it a secret
-// (executeForLog), and its fingerprint cannot be read back without the seed,
-// which this process alone holds and never writes.
-var attrSeed = maphash.MakeSeed()
-
-// attrSum is the fingerprint of a query attribute's value v.
-func attrSum(v any) uint64 { return maphash.String(attrSeed, valueText(v)) }
 
 // wholeRequests is the pair the view shows: the recorded command of the
 // recording the report names (closest) beside the live command req
@@ -70,10 +70,10 @@ func attrSum(v any) uint64 { return maphash.String(attrSeed, valueText(v)) }
 //
 // received is "" for a command the view does not show (liveShown). closest
 // is "" when the report names no recording, or none the view can show
-// (recordedShown, which matchCommand took it by), or when the two render
-// alike: what differs is then
-// something the view does not show (the window the call fell in, the test
-// that owns the recording), and the report's Diff and FieldDiffs name it.
+// (namedForView, recordedShown, which matchCommand took it by), or when the
+// two render alike: what differs is then something the view does not show
+// (a value past what is shown of it, a query attribute, the window the call
+// fell in), and the report's Diff and FieldDiffs name it.
 func (m *mockMiss) wholeRequests(req mysql.Request, decodeCtx *wire.DecodeContext) (closest, received string) {
 	live, ok := liveShown(req, decodeCtx)
 	if !ok {
@@ -90,11 +90,19 @@ func (m *mockMiss) wholeRequests(req mysql.Request, decodeCtx *wire.DecodeContex
 			places.statement = true
 		}
 	}
-	if !recOK {
-		return "", places.rendered(live, hiddenDiff{})
+	// A value bound to a column whose name marks a credential is redacted
+	// on both sides when either side's statement binds it so.
+	sensitive := sensitiveMarkers(live.statement)
+	if recOK {
+		for i := range sensitiveMarkers(recorded.statement) {
+			sensitive[i] = true
+		}
 	}
-	received = places.rendered(live, hiddenDiffs(places, recorded, live.params))
-	closest = places.rendered(recorded, hiddenDiff{})
+	received = places.rendered(live, sensitive)
+	if !recOK {
+		return "", received
+	}
+	closest = places.rendered(recorded, sensitive)
 	if closest == received {
 		return "", received
 	}
@@ -137,9 +145,13 @@ func liveShown(req mysql.Request, decodeCtx *wire.DecodeContext) (shownCommand, 
 // EXECUTE (StoredQuery), is shown. ok is false when mock is nil, shows
 // nothing, or holds several commands of that type (or several of others and
 // none of it): which of them the scan compared is not kept, and one's
-// statement shown with another's values would be a command no one sent.
+// statement shown with another's values would be a command no one sent. It
+// is false too for a recording an older keploy made of a query sending
+// attributes (legacyRecordedMock): it holds an attribute's value glued to
+// its statement, and the matcher compares it with the live query as that
+// keploy read it, not as the view would show it.
 func recordedShown(mock *models.Mock, statement, liveType string) (shownCommand, bool) {
-	if mock == nil {
+	if mock == nil || legacyRecordedMock(mock) {
 		return shownCommand{}, false
 	}
 	reqs := mock.Spec.MySQLRequests
@@ -188,19 +200,15 @@ func recordedShown(mock *models.Mock, statement, liveType string) (shownCommand,
 }
 
 // keepParams keeps a copy of the recorded values params on c, each query
-// attribute's value masked and fingerprinted (attrSums).
+// attribute's value masked: its name, not its value's shape, may be what
+// makes it a secret (executeForLog), and a miss is printed in logs.
 func (c *shownCommand) keepParams(params []mysql.Parameter) {
 	c.params = make([]mysql.Parameter, len(params))
 	copy(c.params, params)
 	for i := range c.params {
-		if c.params[i].Name == "" || c.params[i].Value == nil {
-			continue
+		if c.params[i].Name != "" && c.params[i].Value != nil {
+			c.params[i].Value = maskedAttributeValue
 		}
-		if c.attrSums == nil {
-			c.attrSums = make(map[int]uint64)
-		}
-		c.attrSums[i] = attrSum(c.params[i].Value)
-		c.params[i].Value = maskedAttributeValue
 	}
 }
 
@@ -220,36 +228,39 @@ func statementTemplate(sql string) string {
 // or the value that differs is the one it marks, and the CLI reads the first
 // line as a request line and the others as its fields (parseRenderedRequest).
 // So no line break is kept: a statement's are its layout, shown as spaces; a
-// value's are data, shown as \n. A value the recording redacted, or one that
-// looks like a credential (mismatch.LooksLikeSecretValue), reads (redacted),
-// and so does a credential written into the statement. hidden marks the
-// values that differ from the recording's where the view does not show it.
-func (p redactedPlaces) rendered(c shownCommand, hidden hiddenDiff) string {
+// value's are data, shown as \n. A value reads (redacted) when the recording
+// redacted it, when it is bound to a column whose name marks a credential
+// (sensitive, by position), or when it looks like one
+// (mismatch.LooksLikeSecretValue); so does such a literal of the statement.
+func (p redactedPlaces) rendered(c shownCommand, sensitive map[int]bool) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(c.cmdType + " " + p.shownSQL(c.statement)))
 	shown := p.liveParams(c.params)
 	for i, prm := range shown {
 		if i == maxRenderedParams {
 			fmt.Fprintf(&b, "\nparams not shown: %d", len(shown)-i)
-			if hidden.beyond {
-				b.WriteString(differsMark)
-			}
 			break
 		}
-		b.WriteString("\n" + paramLine(i, prm))
-		if hidden.at[i] {
-			b.WriteString(differsMark)
+		if sensitive[i] && prm.Name == "" && prm.Value != nil {
+			prm.Value = valueRedacted
 		}
+		b.WriteString("\n" + paramLine(i, prm))
 	}
 	return b.String()
 }
 
-// shownSQL is the statement sql as the view shows it: redacted by p, with
-// any credential written into it redacted, on one line, and cut at
-// maxRenderedStatement bytes.
+// shownSQL is the statement sql as the view shows it: redacted by p, each
+// literal bound to a column whose name marks a credential redacted, cut at
+// maxRenderedStatement bytes, with any credential written into it redacted,
+// on one line.
 func (p redactedPlaces) shownSQL(sql string) string {
-	s := mismatch.ScrubSecretsInText(p.liveStatement(sqlStatementIdentity(sql)))
-	return truncate(layoutBreaks.Replace(s), maxRenderedStatement)
+	s := redactSensitiveLiterals(p.liveStatement(sqlStatementIdentity(sql)))
+	if len(s) > maxRenderedStatement+maxRenderedValue {
+		// Scanned no further than a little past the cut, so a credential
+		// that straddles the cut is still scanned whole.
+		s = s[:maxRenderedStatement+maxRenderedValue]
+	}
+	return truncate(layoutBreaks.Replace(mismatch.ScrubSecretsInText(s)), maxRenderedStatement)
 }
 
 // layoutBreaks turns a statement's line breaks into spaces, valueBreaks a
@@ -263,8 +274,6 @@ var (
 // attribute prm.
 func paramLine(i int, prm mysql.Parameter) string {
 	if prm.Name != "" {
-		// A query attribute: its name, not its value's shape, may be what
-		// makes it a secret (executeForLog), so its value is never shown.
 		v := "NULL"
 		if prm.Value != nil {
 			v = maskedAttributeValue
@@ -283,19 +292,33 @@ func paramLine(i int, prm mysql.Parameter) string {
 // shownValue is a bound value as the view shows it: NULL for none, (redacted)
 // for one that looks like a credential, its line breaks written out, cut at
 // maxRenderedValue bytes. size is the value's length when it is cut, else 0.
+// A value is read no further than maxScannedValue bytes.
 func shownValue(v any) (shown string, size int) {
 	if v == nil {
 		return "NULL", 0
 	}
-	s := fmt.Sprintf("%v", v)
+	var s string
+	switch v := v.(type) {
+	case string:
+		s, size = v, len(v)
+	case []byte:
+		size = len(v)
+		s = string(v[:min(len(v), maxScannedValue)])
+	default:
+		s = fmt.Sprintf("%v", v)
+		size = len(s)
+	}
+	if len(s) > maxScannedValue {
+		s = s[:maxScannedValue]
+	}
 	if s != valueRedacted && mismatch.LooksLikeSecretValue(s) {
 		return valueRedacted, 0
 	}
 	s = valueBreaks.Replace(s)
-	if len(s) > maxRenderedValue {
-		return truncate(s, maxRenderedValue), len(s)
+	if size <= maxRenderedValue && len(s) <= maxRenderedValue {
+		return s, 0
 	}
-	return s, 0
+	return truncate(s, maxRenderedValue), size
 }
 
 // paramTypeName is the MySQL type a value is bound as, and whether it is
@@ -344,48 +367,197 @@ var fieldTypeNames = map[mysql.FieldType]string{
 	mysql.FieldTypeGeometry:   "GEOMETRY",
 }
 
-// hiddenDiff marks the live values that differ from the recording's where
-// the view does not show the difference: at, by position, a query
-// attribute's value (shown masked) or a value differing past the bytes shown
-// of it; beyond, one past the values shown.
-type hiddenDiff struct {
-	at     map[int]bool
-	beyond bool
+// Which column a value is bound to is read off the statement before it, the
+// way the HTTP view reads a key name (mismatch.IsSensitiveKey), within
+// columnWindow bytes:
+//   - comparedTo: `col = ?`, the other comparisons and LIKE, which also reads
+//     SET col = ? of an UPDATE;
+//   - comparedToCall: the values of a call compared so, `col = SHA2(?, 256)`;
+//   - inList: the values of `col IN (?, ?, …)`;
+//   - insertColumns: the column list of an INSERT or a REPLACE, whose VALUES
+//     tuples bind their values to the columns by position.
+const columnWindow = 256
+
+var (
+	comparedTo     = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\blike)\\s*$")
+	comparedToCall = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\blike)\\s*[a-z_][a-z0-9_.]*\\s*$")
+	inList         = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s+in\\s*$")
+	insertColumns  = regexp.MustCompile(`(?is)^\s*(?:insert|replace)\b[^(]*\(([^()]*)\)\s*values?\s*`)
+)
+
+// boundSlot is a place of a statement a value is bound to: a ? marker, the
+// marker'th of the statement, or a literal written there (marker -1).
+type boundSlot struct {
+	start, end int
+	marker     int
 }
 
-// hiddenDiffs is the hiddenDiff of the live values against the recorded
-// command's, by p. A place the recording redacted is never marked: the live
-// value there always differs from the placeholder the recording holds, and
-// is no difference.
-func hiddenDiffs(p redactedPlaces, recorded shownCommand, live []mysql.Parameter) hiddenDiff {
-	var h hiddenDiff
-	for i := 0; i < len(recorded.params) && i < len(live); i++ {
-		if p.everyParam || p.params[i] {
-			continue
-		}
-		r, l := recorded.params[i], live[i]
-		if recorded.sameValue(i, l.Value) {
-			continue
-		}
-		if i >= maxRenderedParams {
-			h.beyond = true
-			continue
-		}
-		if paramLine(i, r) != paramLine(i, l) {
-			continue // the view shows this difference
-		}
-		if h.at == nil {
-			h.at = make(map[int]bool)
-		}
-		h.at[i] = true
+// boundSlots are the ? markers and the literals of sql, in order, and the
+// text the columns before them are read from: sql with its literals and
+// comments blanked out, so a marker or a name written inside one is never
+// read. ok is false when sql cannot be read (readSQLLiterals).
+func boundSlots(sql string) (slots []boundSlot, blank string, ok bool) {
+	lits, ok := readSQLLiterals(sql)
+	if !ok {
+		return nil, "", false
 	}
-	return h
+	b := []byte(sql)
+	var literals []boundSlot
+	for _, t := range lits.tokens {
+		for i := t.start; i < t.end; i++ {
+			b[i] = ' '
+		}
+		if !t.comment {
+			literals = append(literals, boundSlot{start: t.start, end: t.end, marker: -1})
+		}
+	}
+	blank = string(b)
+	marker := 0
+	for i := 0; i < len(blank); i++ {
+		for len(literals) > 0 && literals[0].start <= i {
+			slots = append(slots, literals[0])
+			literals = literals[1:]
+		}
+		if blank[i] == '?' {
+			slots = append(slots, boundSlot{start: i, end: i + 1, marker: marker})
+			marker++
+		}
+	}
+	return append(slots, literals...), blank, true
 }
 
-// valueText is a bound value whole, as two of them are compared.
-func valueText(v any) string {
-	if v == nil {
-		return "NULL"
+// sensitiveSlots are the slots of sql bound to a column whose name marks a
+// credential, of those the view shows: the literals of its first
+// maxRenderedStatement bytes (and a little past them, as shownSQL scans) and
+// its first maxRenderedParams markers. sql is read once, left to right,
+// keeping which column each open parenthesis binds its values to: an
+// INSERT's VALUES tuple, by position; an IN list, or a call compared with a
+// column, that column; a call within one, the column of the one around it.
+func sensitiveSlots(sql string) []boundSlot {
+	slots, blank, ok := boundSlots(sql)
+	if !ok || len(slots) == 0 {
+		return nil
 	}
-	return fmt.Sprintf("%v", v)
+	var columns []string
+	valuesAt := -1
+	if m := insertColumns.FindStringSubmatchIndex(blank); m != nil {
+		for _, c := range strings.Split(blank[m[2]:m[3]], ",") {
+			columns = append(columns, strings.Trim(strings.TrimSpace(c), "`"))
+		}
+		valuesAt = m[1]
+	}
+	type frame struct {
+		column string // the column the values within bind to, if known
+		tuple  bool   // a tuple of an INSERT's VALUES: pos says the column
+		pos    int
+		// call is set for the arguments of a call bound to column: a number
+		// written there is an argument of the call (SHA2(?, 256)), not the
+		// value.
+		call bool
+	}
+	var (
+		stack []frame
+		out   []boundSlot
+		next  int
+	)
+	window := func(i int) string { return blank[max(0, i-columnWindow):i] }
+	shownSQL := maxRenderedStatement + maxRenderedValue
+	for i := 0; i < len(blank) && next < len(slots); i++ {
+		if s := slots[next]; s.start == i {
+			next++
+			if s.start > shownSQL && (s.marker < 0 || s.marker >= maxRenderedParams) {
+				if s.marker >= maxRenderedParams {
+					break // nothing after it is shown
+				}
+				continue
+			}
+			col := ""
+			if m := comparedTo.FindStringSubmatch(window(i)); m != nil {
+				col = m[1]
+			} else if n := len(stack); n > 0 {
+				top := stack[n-1]
+				switch {
+				case top.tuple:
+					if top.pos < len(columns) {
+						col = columns[top.pos]
+					}
+				case top.call && s.marker < 0 && numberAt(sql, s.start):
+				default:
+					col = top.column
+				}
+			}
+			if col != "" && mismatch.IsSensitiveKey(col) {
+				out = append(out, s)
+			}
+			continue
+		}
+		switch blank[i] {
+		case '(':
+			var f frame
+			n := len(stack)
+			switch {
+			case valuesAt >= 0 && i >= valuesAt && n == 0:
+				f.tuple = true
+			case n > 0 && stack[n-1].tuple:
+				if p := stack[n-1].pos; p < len(columns) {
+					f.column, f.call = columns[p], true
+				}
+			default:
+				if m := inList.FindStringSubmatch(window(i)); m != nil {
+					f.column = m[1]
+				} else if m := comparedToCall.FindStringSubmatch(window(i)); m != nil {
+					f.column, f.call = m[1], true
+				} else if n > 0 {
+					f.column, f.call = stack[n-1].column, stack[n-1].column != ""
+				}
+			}
+			stack = append(stack, f)
+		case ')':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case ',':
+			if n := len(stack); n > 0 && stack[n-1].tuple {
+				stack[n-1].pos++
+			}
+		}
+	}
+	return out
+}
+
+// numberAt reports whether the literal of sql at start is a number.
+func numberAt(sql string, start int) bool {
+	return start < len(sql) && strings.IndexByte("0123456789.-+", sql[start]) >= 0
+}
+
+// sensitiveMarkers are the positions of sql's ? markers bound to a column
+// whose name marks a credential: the bound values an EXECUTE of sql sends
+// there.
+func sensitiveMarkers(sql string) map[int]bool {
+	out := map[int]bool{}
+	for _, s := range sensitiveSlots(sql) {
+		if s.marker >= 0 {
+			out[s.marker] = true
+		}
+	}
+	return out
+}
+
+// redactSensitiveLiterals is sql with each literal bound to a column whose
+// name marks a credential redacted.
+func redactSensitiveLiterals(sql string) string {
+	var b strings.Builder
+	last := 0
+	for _, s := range sensitiveSlots(sql) {
+		if s.marker >= 0 {
+			continue
+		}
+		b.WriteString(sql[last:s.start] + "'" + valueRedacted + "'")
+		last = s.end
+	}
+	if last == 0 {
+		return sql
+	}
+	b.WriteString(sql[last:])
+	return b.String()
 }

@@ -171,6 +171,13 @@ func TestPrintMismatchReport_NamesTheFieldPathsBesideTheRequestDiff(t *testing.T
 	if !strings.Contains(out, "k2") {
 		t.Errorf("the request diff lost the value that differs:\n%s", out)
 	}
+
+	// An HTTP or a MongoDB request diff shows its field paths itself.
+	r.Protocol = "HTTP"
+	out = printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if strings.Contains(out, "Fields that differ") {
+		t.Errorf("an HTTP request diff repeats its field paths:\n%s", out)
+	}
 }
 
 // The likely-causes paragraph is identical for every out-of-scope miss and an

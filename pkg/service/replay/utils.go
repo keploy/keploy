@@ -2760,10 +2760,12 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
 	case r.ClosestMockReq != "" && r.ReceivedReq != "":
 		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
-		// The request diff shows the values, not the noise paths a hint
-		// tells the reader to mark ("mark the listed field as noise, written
-		// as listed"): name them, or the hint points at nothing.
-		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 {
+		// A MySQL request diff shows the bound values, not the noise paths
+		// a hint tells the reader to mark ("mark the listed field as noise,
+		// written as listed"): name them, or the hint points at nothing.
+		// The MySQL parser shows a request diff only of the recording its
+		// field diffs are of. An HTTP or a MongoDB diff shows its paths.
+		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 && r.Protocol == "MySQL" {
 			_, _ = fmt.Fprintf(w, "  Fields that differ: %s\n", strings.Join(paths, ", "))
 		}
 	case len(r.FieldDiffs) > 0:
