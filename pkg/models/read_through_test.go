@@ -181,7 +181,7 @@ func TestReadThroughKey_MongoReadOnlyAndExactShape(t *testing.T) {
 	validFindReq := `{ SectionSingle msg: {"find":"service_configs","filter":{"serviceId":"svc-alpha"},"$db":"appdb"} }`
 	spilled := mongoFindSectionMock(validFindReq)
 	spilled.Spec.MongoResponses = nil
-	spilled.responseHydrator = func() (*HTTPResp, []MongoResponse, error) { return nil, nil, nil }
+	spilled.SetResponseHydrator(func() (*HTTPResp, []MongoResponse, error) { return nil, nil, nil })
 	if !spilled.HasSpilledResponse() {
 		t.Fatal("expected spilled fixture to report HasSpilledResponse() == true")
 	}
