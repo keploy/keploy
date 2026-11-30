@@ -191,3 +191,100 @@ func TestEnsureHomeDir_SudoHandsBackWhatItMakes(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteKeployConfig_RootRefusesHardLinkAndDifferentMount(t *testing.T) {
+	setupDir := func(t *testing.T) (dir, cfgPath string) {
+		t.Helper()
+		withTempHome(t)
+		dir = HomeDir()
+		cfgPath = filepath.Join(dir, "keploy.yaml")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		return dir, cfgPath
+	}
+
+	for _, tc := range []struct {
+		name     string
+		uid, gid string
+	}{
+		{name: "hard-link-refused-under-sudo", uid: "4242", gid: "4343"},
+		{name: "hard-link-refused-as-plain-root", uid: "", gid: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cfgPath := setupDir(t)
+			const orig = "root ALL=(ALL) ALL\n"
+			target := filepath.Join(t.TempDir(), "sudoers")
+			if err := os.WriteFile(target, []byte(orig), 0o640); err != nil {
+				t.Fatalf("write target: %v", err)
+			}
+			if err := os.Chmod(target, 0o640); err != nil {
+				t.Fatalf("chmod target: %v", err)
+			}
+			if err := os.Link(target, cfgPath); err != nil {
+				t.Skipf("hard link not supported: %v", err)
+			}
+
+			got := withSudo(t, 0, tc.uid, tc.gid)
+			err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+			if err == nil || !strings.Contains(err.Error(), "hard link") {
+				t.Fatalf("WriteKeployConfig err = %v, want hard link refusal", err)
+			}
+			if len(*got) != 0 {
+				t.Fatalf("hand-backs = %q, want none", *got)
+			}
+			fi, err := os.Lstat(target)
+			if err != nil {
+				t.Fatalf("lstat target: %v", err)
+			}
+			if fi.Mode().Perm() != 0o640 {
+				t.Fatalf("target mode = %04o, want untouched 0640", fi.Mode().Perm())
+			}
+			data, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatalf("read target: %v", err)
+			}
+			if string(data) != orig {
+				t.Fatalf("target content = %q, want untouched %q", string(data), orig)
+			}
+		})
+	}
+
+	t.Run("different-mount-refused-as-root", func(t *testing.T) {
+		_, cfgPath := setupDir(t)
+		const orig = "installationID: original\n"
+		if err := os.WriteFile(cfgPath, []byte(orig), 0o640); err != nil {
+			t.Fatalf("write keploy.yaml: %v", err)
+		}
+		if err := os.Chmod(cfgPath, 0o640); err != nil {
+			t.Fatalf("chmod keploy.yaml: %v", err)
+		}
+
+		oldSameMount := isSameMount
+		t.Cleanup(func() { isSameMount = oldSameMount })
+		isSameMount = func(_, _ int) bool { return false }
+
+		got := withSudo(t, 0, "4242", "4343")
+		err := New(zap.NewNop(), nil).WriteKeployConfig(&KeployConfig{InstallationID: "abc"})
+		if err == nil || !strings.Contains(err.Error(), "different mount") {
+			t.Fatalf("WriteKeployConfig err = %v, want different mount refusal", err)
+		}
+		if len(*got) != 0 {
+			t.Fatalf("hand-backs = %q, want none", *got)
+		}
+		fi, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatalf("lstat cfgPath: %v", err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Fatalf("cfgPath mode = %04o, want untouched 0640", fi.Mode().Perm())
+		}
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("read cfgPath: %v", err)
+		}
+		if string(data) != orig {
+			t.Fatalf("cfgPath content = %q, want untouched %q", string(data), orig)
+		}
+	})
+}

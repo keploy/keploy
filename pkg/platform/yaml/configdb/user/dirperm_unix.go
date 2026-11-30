@@ -19,11 +19,12 @@ var fchmodFile = func(f *os.File, mode os.FileMode) error {
 	return f.Chmod(mode)
 }
 
-// geteuid and fchownFile are what handBack reads and does; swappable in unit
-// tests, which run unprivileged.
+// geteuid, fchownFile, and isSameMount are swappable in unit tests, which run
+// unprivileged.
 var (
-	geteuid    = os.Geteuid
-	fchownFile = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+	geteuid     = os.Geteuid
+	fchownFile  = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+	isSameMount = sameMount
 )
 
 // EnsureHomeDir ensures dir (typically ~/.keploy or a directory under it)
@@ -191,6 +192,12 @@ func openKeployConfig(dir, name string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing to write non-regular keploy config file %s", path)
 	}
+	if geteuid() == 0 {
+		if err := checkRootConfigTarget(d, f, path); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		tight := perm & 0o600
 		if cerr := fchmodFile(f, tight); cerr != nil {
@@ -202,6 +209,27 @@ func openKeployConfig(dir, name string) (*os.File, error) {
 		handBack(f)
 	}
 	return f, nil
+}
+
+// checkRootConfigTarget refuses, when running as root (euid 0), to chmod,
+// chown, or write a config file that has extra hard links (st_nlink != 1) or
+// sits on a different mount than its parent directory. Both descriptors are
+// fstat'ed directly; any stat or mount-check failure refuses closed.
+func checkRootConfigTarget(dir, file *os.File, path string) error {
+	var ds, fs unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &ds); err != nil {
+		return fmt.Errorf("refusing to write keploy config file %s as root: failed to stat directory: %w", path, err)
+	}
+	if err := unix.Fstat(int(file.Fd()), &fs); err != nil {
+		return fmt.Errorf("refusing to write keploy config file %s as root: failed to stat file: %w", path, err)
+	}
+	if fs.Nlink != 1 {
+		return fmt.Errorf("refusing to write keploy config file %s as root: unexpected hard link count %d", path, fs.Nlink)
+	}
+	if ds.Dev != fs.Dev || !isSameMount(int(dir.Fd()), int(file.Fd())) {
+		return fmt.Errorf("refusing to write keploy config file %s as root: file is on a different mount than its directory", path)
+	}
+	return nil
 }
 
 // invokingUser is the user and group sudo runs keploy for (SUDO_UID,
