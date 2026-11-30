@@ -252,6 +252,13 @@ func StatInRecording(root, path string) (fs.FileInfo, error) {
 	return inRecording(root, path, (*os.Root).Stat)
 }
 
+// LstatInRecording is os.Lstat inside root (see above): a link at path is
+// described, not followed; a link on the way to it that leads out of root is
+// an error.
+func LstatInRecording(root, path string) (fs.FileInfo, error) {
+	return inRecording(root, path, (*os.Root).Lstat)
+}
+
 // WriteFileInRecording is os.WriteFile inside root (see above).
 func WriteFileInRecording(root, path string, data []byte, perm fs.FileMode) error {
 	return changeInRecording(root, path, func(r *os.Root, rel string) error {
