@@ -1791,30 +1791,14 @@ func (m *MockManager) CloseActiveTestWindow() {
 	defer m.swapMu.Unlock()
 	m.treesMu.RLock()
 	oldFiltered := m.filtered
+	touched := make(map[models.Kind]struct{}, len(m.filteredByKind))
+	for k := range m.filteredByKind {
+		touched[k] = struct{}{}
+	}
 	m.treesMu.RUnlock()
 	m.windowMu.RLock()
-	prevStart := m.windowStart
+	prevStart, prevEnd := m.windowStart, m.windowEnd
 	m.windowMu.RUnlock()
-	var carryChanged map[models.Kind]struct{}
-	if models.CarryOverRegistered() && oldFiltered != nil {
-		if !prevStart.IsZero() {
-			sched := m.recordedWindows.Load()
-			oldFiltered.rangeValues(func(v interface{}) bool {
-				if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) && !carryReachable(sched, mk.Spec.ReqTimestampMock, prevStart) {
-					m.closedCarryOver = append(m.closedCarryOver, mk)
-				}
-				return true
-			})
-			carryChanged = m.fileCarryOver(oldFiltered, nil, nil, prevStart)
-		} else {
-			oldFiltered.rangeValues(func(v interface{}) bool {
-				if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) {
-					m.closedCarryOver = append(m.closedCarryOver, mk)
-				}
-				return true
-			})
-		}
-	}
 	m.stageRunTest(nil)
 	m.windowMu.Lock()
 	wasActive := m.windowActiveLocked()
@@ -1822,13 +1806,44 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
 	m.windowMu.Unlock()
-	m.publishFiltered(m.buildTier(nil, true), true)
-	if len(carryChanged) > 0 {
-		for k := range carryChanged {
-			m.bumpRevisionKind(k)
+	// Publish the empty per-test tier before filing carry-over mocks (matching
+	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
+	// once and kind revisions bump once after both tiers settle.
+	m.publishFiltered(m.buildTier(nil, true), false)
+	if models.CarryOverRegistered() && oldFiltered != nil {
+		var carried []*models.Mock
+		oldFiltered.rangeValues(func(v interface{}) bool {
+			if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) {
+				carried = append(carried, mk)
+			}
+			return true
+		})
+		sched := m.recordedWindows.Load()
+		carryOn := !prevStart.IsZero() && !prevEnd.IsZero() && sched.Len() > 0
+		var toFile []*models.Mock
+		for _, mk := range carried {
+			// Atomically claim each mock out of oldFiltered so a concurrent
+			// non-exact DeleteFilteredMock holding the old tree reference
+			// cannot consume the same mock that we file or park.
+			if !oldFiltered.deleteMock(mk.TestModeInfo, *mk) {
+				continue
+			}
+			if carryOn && carryReachable(sched, mk.Spec.ReqTimestampMock, prevStart) {
+				toFile = append(toFile, mk)
+			} else {
+				m.closedCarryOver = append(m.closedCarryOver, mk)
+			}
 		}
-		m.bumpRevisionAll()
+		if carryOn && len(toFile) > 0 {
+			for k := range m.fileCarryOver(nil, toFile, nil, prevStart) {
+				touched[k] = struct{}{}
+			}
+		}
 	}
+	for k := range touched {
+		m.bumpRevisionKind(k)
+	}
+	m.bumpRevisionAll()
 	m.letDerivedGo()
 	signaled = wasActive
 }
@@ -6875,44 +6890,19 @@ func (m *MockManager) findEvictedCarryOver(r *models.MockMismatchReport) string 
 }
 
 // isCarryOverCandidate reports whether a mock mismatch report's closest
-// candidate is a carry-over mock (currently held in the carry-over tier,
-// already consumed from it, or still in the per-test tree as a registered
-// carry-over mock). In non-exact mode, an asynchronous carry-over publish
-// (such as a Pulsar follow-up SEND triggered by a pushed MESSAGE) that misses
-// in the gap after CloseActiveTestWindow stays attributed to the next running
-// test rather than being reclassified as a cut-off post-response tail.
+// candidate is a carry-over mock currently held in the carry-over tier or
+// already consumed from it via carry.take in the current staging epoch.
+// Because only mocks satisfying models.IsCarryOver enter the carry-over tier,
+// this is strictly mock-level (unlike kind-level MockState.CarryOver). In
+// non-exact mode, an asynchronous carry-over publish (such as a Pulsar
+// follow-up SEND triggered by a pushed MESSAGE) that misses in the gap after
+// CloseActiveTestWindow stays attributed to the next running test rather than
+// being reclassified as a cut-off post-response tail.
 func (m *MockManager) isCarryOverCandidate(r *models.MockMismatchReport) bool {
-	if m == nil || r == nil || r.ClosestMock == "" || !models.CarryOverRegistered() {
+	if m == nil || r == nil || r.ClosestMock == "" || !models.CarryOverRegistered() || m.carry == nil {
 		return false
 	}
-	if m.carry != nil && m.carry.hasName(r.ClosestMock) {
-		return true
-	}
-	m.consumedMu.Lock()
-	st, ok := m.consumedPersistent[r.ClosestMock]
-	m.consumedMu.Unlock()
-	if ok && st.CarryOver {
-		return true
-	}
-	if kind := models.Kind(r.Protocol); kind != "" && models.CarryOverKind(kind) {
-		m.treesMu.RLock()
-		flt := m.filteredByKind[kind]
-		m.treesMu.RUnlock()
-		if flt != nil {
-			found := false
-			flt.rangeValues(func(v interface{}) bool {
-				if mk, ok := v.(*models.Mock); ok && mk != nil && mk.Name == r.ClosestMock && models.IsCarryOver(mk) {
-					found = true
-					return false
-				}
-				return true
-			})
-			if found {
-				return true
-			}
-		}
-	}
-	return false
+	return m.carry.hasOrTakenName(r.ClosestMock)
 }
 
 // ArmSetFence tells the manager that the session ResetForReplaySession just
