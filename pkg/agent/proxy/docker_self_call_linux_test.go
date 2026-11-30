@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const pongHelperEnv = "KEPLOY_PROXY_TEST_PONG_FD3"
@@ -111,6 +114,8 @@ func TestDockerProvenRelaysTheAppsOwnListener(t *testing.T) {
 func TestDockerProvenMocksSidecarOutsideAppCgroup(t *testing.T) {
 	t.Run("sidecar-outside-app-cgroup-stays-mocked", func(t *testing.T) {
 		p, _ := provenTreeProxy(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+		p.logger = zap.New(core)
 		p.IsDocker, p.appPID = true, 1
 		port, sidecarPID := childPongServer(t)
 		var asked []int
@@ -118,6 +123,7 @@ func TestDockerProvenMocksSidecarOutsideAppCgroup(t *testing.T) {
 			asked = append(asked, got)
 			return false
 		})
+		p.SetRunMemberReporterReady(func() bool { return true })
 		served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
 		if served || outside == nil {
 			t.Fatalf("sidecar listener (pid %d): served=%v outside=%+v, want mocked and listed", sidecarPID, served, outside)
@@ -125,15 +131,44 @@ func TestDockerProvenMocksSidecarOutsideAppCgroup(t *testing.T) {
 		if len(asked) == 0 || asked[0] != sidecarPID {
 			t.Fatalf("run-member checker asked %v, want sidecar pid %d", asked, sidecarPID)
 		}
+		if n := logs.FilterLevelExact(zapcore.WarnLevel).Len(); n != 0 {
+			t.Fatalf("sidecar refusal with active reporter emitted %d WARN lines: %v", n, logs.All())
+		}
 	})
 
-	t.Run("no-membership-checker-fails-closed", func(t *testing.T) {
+	t.Run("no-membership-checker-fails-closed-and-warns-once", func(t *testing.T) {
 		p, _ := provenTreeProxy(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+		p.logger = zap.New(core)
 		p.IsDocker, p.appPID = true, 1
 		port, _ := childPongServer(t)
-		served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
-		if served || outside == nil {
-			t.Fatalf("without run-member checker: served=%v outside=%+v, want fail-closed mock path", served, outside)
+		for i := 0; i < 2; i++ {
+			served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
+			if served || outside == nil {
+				t.Fatalf("call %d without run-member checker: served=%v outside=%+v, want fail-closed mock path", i, served, outside)
+			}
+		}
+		if n := logs.FilterMessageSnippet("no app-container cgroup membership reporter").Len(); n != 1 {
+			t.Fatalf("expected exactly 1 WARN across repeated fail-closed calls, got %d: %v", n, logs.All())
+		}
+	})
+
+	t.Run("reporter-not-ready-fails-closed-and-warns-once", func(t *testing.T) {
+		p, _ := provenTreeProxy(t)
+		core, logs := observer.New(zapcore.WarnLevel)
+		p.logger = zap.New(core)
+		p.IsDocker, p.appPID = true, 1
+		port, _ := childPongServer(t)
+		p.SetRunMemberChecker(func(_ context.Context, _ int) bool { return false })
+		p.SetRunMemberReporterReady(func() bool { return false })
+		for i := 0; i < 2; i++ {
+			served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
+			if served || outside == nil {
+				t.Fatalf("call %d with unready reporter: served=%v outside=%+v, want fail-closed mock path", i, served, outside)
+			}
+		}
+		if n := logs.FilterMessageSnippet("no app-container cgroup membership reporter").Len(); n != 1 {
+			t.Fatalf("expected exactly 1 WARN when reporter/registration did not answer, got %d: %v", n, logs.All())
 		}
 	})
 }

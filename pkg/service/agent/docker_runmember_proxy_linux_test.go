@@ -15,10 +15,15 @@ import (
 type runMemberCaptureProxy struct {
 	startedProxy
 	check func(ctx context.Context, pid int) bool
+	ready func() bool
 }
 
 func (p *runMemberCaptureProxy) SetRunMemberChecker(fn func(ctx context.Context, pid int) bool) {
 	p.check = fn
+}
+
+func (p *runMemberCaptureProxy) SetRunMemberReporterReady(fn func() bool) {
+	p.ready = fn
 }
 
 type dockerCtxRunMemberHooks struct {
@@ -43,12 +48,14 @@ func TestDockerAgentWiresRunMemberCheckerToProxy(t *testing.T) {
 	p := &runMemberCaptureProxy{}
 	_ = New(zap.NewNop(), nil, p, nil, nil, nil)
 	require.NotNil(t, p.check, "agent.New must install SetRunMemberChecker on proxy")
+	require.NotNil(t, p.ready, "agent.New must install SetRunMemberReporterReady on proxy")
 
 	orig := ActiveHooks
 	t.Cleanup(func() { ActiveHooks = orig })
 
-	// No G1 reporter registered: fails closed.
+	// No G1 reporter registered: fails closed and reports not ready.
 	ActiveHooks = &AgentHook{}
+	require.False(t, p.ready())
 	require.False(t, p.check(context.Background(), appPID))
 
 	// G1 context reporter on ActiveHooks holds only the app container's PID,
@@ -56,6 +63,7 @@ func TestDockerAgentWiresRunMemberCheckerToProxy(t *testing.T) {
 	ActiveHooks = &dockerCtxRunMemberHooks{
 		held: map[int]uint64{appPID: appStart},
 	}
+	require.True(t, p.ready())
 	require.True(t, p.check(context.Background(), appPID), "app container process in G1 cgroup must pass")
 	require.False(t, p.check(context.Background(), sidecarPID), "sidecar outside app cgroup must fail closed")
 	require.False(t, p.check(context.Background(), 0), "pid 0 must fail closed")

@@ -474,8 +474,12 @@ type Proxy struct {
 	topology atomic.Pointer[topologyBox]
 	// runMember checks, in Docker mock mode, whether a local listener's owning
 	// PID belongs to the app container's run membership (G1 cgroup check), set
-	// via SetRunMemberChecker.
-	runMember atomic.Pointer[runMemberBox]
+	// via SetRunMemberChecker. runMemberReady reports whether a reporter or
+	// registration is active so Docker proven mode can warn once on fail-closed
+	// absence without warning on sidecar refusals.
+	runMember             atomic.Pointer[runMemberBox]
+	runMemberReady        atomic.Pointer[runMemberReadyBox]
+	dockerRunMemberWarned atomic.Bool
 
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at
@@ -7756,6 +7760,36 @@ func (p *Proxy) SetRunMemberChecker(fn func(ctx context.Context, pid int) bool) 
 	p.runMember.Store(&runMemberBox{check: fn})
 }
 
+// runMemberReadyBox holds the optional predicate reporting whether a G1
+// run-membership reporter/registration is available.
+type runMemberReadyBox struct {
+	ready func() bool
+}
+
+// SetRunMemberReporterReady installs a predicate reporting whether a
+// run-membership reporter or container registration is available. Passing nil
+// clears it.
+func (p *Proxy) SetRunMemberReporterReady(fn func() bool) {
+	if fn == nil {
+		p.runMemberReady.Store(nil)
+		return
+	}
+	p.runMemberReady.Store(&runMemberReadyBox{ready: fn})
+}
+
+// runMemberReporterReady reports whether a run-membership reporter is present
+// to answer Docker self-call checks. False when no checker is installed, or
+// when the installed readiness predicate says no reporter/registration answered.
+func (p *Proxy) runMemberReporterReady() bool {
+	if b := p.runMember.Load(); b == nil || b.check == nil {
+		return false
+	}
+	if r := p.runMemberReady.Load(); r != nil && r.ready != nil {
+		return r.ready()
+	}
+	return true
+}
+
 // isRunMember reports whether the checker SetRunMemberChecker installed holds
 // process pid in the app container's run; false when none is installed.
 func (p *Proxy) isRunMember(ctx context.Context, pid int) bool {
@@ -7827,6 +7861,10 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 		inTree = owner != 0 && owner != os.Getpid() && p.isRunMember(ctx, owner)
 	}
 	if !inTree {
+		if p.IsDocker && proven && owner != 0 && owner != os.Getpid() && !p.runMemberReporterReady() && p.dockerRunMemberWarned.CompareAndSwap(false, true) {
+			p.logger.Warn("local listener in proven Docker mode was mocked because no app-container cgroup membership reporter or registration answered; self-call relay requires G1 run-container registration",
+				zap.String("destination", dstAddr), zap.Int("owner", owner))
+		}
 		p.logger.Debug("the destination is not a process the test command started", zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Bool("listening", listening))
 		if proven && (listening || recorded.has(dest.Port)) {
 			// Listed whether or not anything listens there now: a
