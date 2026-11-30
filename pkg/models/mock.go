@@ -360,7 +360,15 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	m.spilled = nil
+	if s := m.spilled; s != nil && s.hasMeta {
+		m.spilled = &spilledResp{
+			bytes:   s.bytes,
+			digest:  s.digest,
+			hasMeta: true,
+		}
+	} else {
+		m.spilled = nil
+	}
 	return nil
 }
 

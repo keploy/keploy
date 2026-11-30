@@ -1,0 +1,85 @@
+package http
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"net"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// startupWireDigestMinBytes omits SHA-256 digests at INFO for responses
+// smaller than 1 KiB to avoid creating a confirmation oracle for short
+// tokens, OTPs, or auth responses. Byte lengths are always logged.
+const startupWireDigestMinBytes int64 = 1024
+
+// startupWireTee wraps clientConn.Write for a single claimed startup HTTP/1
+// response so the actual wire bytes delivered to the application (post
+// correlation rendering, header rewriting, and Content-Encoding compression)
+// are counted and hashed — including partial writes before a client reset.
+type startupWireTee struct {
+	net.Conn
+	tracker integrations.StartupServeTracker
+	name    string
+	kind    string
+	phase   string
+	h       hash.Hash
+	written int64
+	done    bool
+}
+
+// beginStartupWireTee claims the once-per-(staging epoch, mock name) wire log
+// slot when db implements integrations.StartupServeTracker and stub is a
+// startup serve. When not claimed (non-startup mock, already logged in this
+// staging epoch, or INFO disabled), returns (nil, conn) with zero allocations.
+func beginStartupWireTee(db integrations.MockMemDb, conn net.Conn, stub *models.Mock) (*startupWireTee, net.Conn) {
+	if db == nil || stub == nil || stub.Name == "" {
+		return nil, conn
+	}
+	tracker, ok := db.(integrations.StartupServeTracker)
+	if !ok {
+		return nil, conn
+	}
+	phase, shouldLog := tracker.ClaimStartupWireLog(stub.Name)
+	if !shouldLog {
+		return nil, conn
+	}
+	kind := string(stub.Kind)
+	if kind == "" {
+		kind = string(models.HTTP)
+	}
+	tee := &startupWireTee{
+		Conn:    conn,
+		tracker: tracker,
+		name:    stub.Name,
+		kind:    kind,
+		phase:   phase,
+		h:       sha256.New(),
+	}
+	return tee, tee
+}
+
+func (t *startupWireTee) Write(p []byte) (int, error) {
+	n, err := t.Conn.Write(p)
+	if n > 0 {
+		_, _ = t.h.Write(p[:n])
+		t.written += int64(n)
+	}
+	return n, err
+}
+
+func (t *startupWireTee) finish(complete bool) {
+	if t == nil || t.done {
+		return
+	}
+	t.done = true
+	var digest string
+	if t.written >= startupWireDigestMinBytes {
+		var sum [sha256.Size]byte
+		t.h.Sum(sum[:0])
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	t.tracker.LogStartupWireServed(t.name, t.kind, t.phase, t.written, digest, complete)
+}

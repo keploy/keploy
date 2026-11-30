@@ -134,9 +134,16 @@ type MockManager struct {
 	startupNames atomic.Pointer[map[string]struct{}]
 	// bootPhase is true while the manager has staged a set's initial
 	// pre-first-test boot pool and no test or scope has fired yet in this set.
-	// Read lock-free alongside startupNames in observeServed/observeServedCopy
-	// so every startup mock served emits one structured INFO log line.
+	// Read lock-free alongside startupNames so startup mock logging classifies
+	// serves into "startup_section" vs "boot" phase.
 	bootPhase atomic.Bool
+	// startupLoggedMu is a LEAF lock guarding startupLogged (keyed by
+	// stagingEpoch, also cleared on ResetForReplaySession) so both HTTP wire
+	// logging ("startup mock served") and non-HTTP consume logging ("startup
+	// mock matched") emit at most one INFO line per (staging epoch, mock name).
+	startupLoggedMu    sync.Mutex
+	startupLoggedEpoch uint64
+	startupLogged      map[string]struct{}
 	// startupShared is set while the startup tier may hold the session tier's
 	// own mocks — after a staging that filed them in both (see mirrorStartup)
 	// — and clear otherwise, so session updates pay for mirroring only then.
@@ -940,6 +947,9 @@ func (m *MockManager) IsClosed() bool {
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
 	m.bootPhase.Store(false)
+	m.startupLoggedMu.Lock()
+	m.startupLogged = nil
+	m.startupLoggedMu.Unlock()
 	m.unfilteredStaged.Store(false)
 	m.unfilteredDeleted.Store(false)
 	m.treesMu.Lock()
@@ -6301,7 +6311,7 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	if mock == nil || mock.Name == "" {
 		return
 	}
-	m.logStartupMockServed(mock)
+	m.logStartupMockMatched(mock)
 	m.noteServe(mock)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
@@ -6318,45 +6328,182 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	}
 }
 
-// isStartupServeName reports whether a serve of the named mock belongs to the
-// startup pool/section or occurred during the pre-first-test boot window (under
-// both KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1). Lock-free (atomic loads only), so
-// it is safe to call from observeServed/observeServedCopy even while exact
-// serving holds roundLock.
-func (m *MockManager) isStartupServeName(name string) bool {
+const (
+	startupPhaseSection = "startup_section"
+	startupPhaseBoot    = "boot"
+	// startupDigestMinBytes omits SHA-256 digests at INFO for small payloads
+	// (< 1 KiB) to avoid creating a confirmation oracle for tokens, OTPs, DNS
+	// answers, or auth payloads. Byte lengths are always logged.
+	startupDigestMinBytes int64 = 1024
+)
+
+// startupServePhase reports whether a serve of the named mock belongs to the
+// staged startup section ("startup_section") or occurred during the
+// pre-first-test boot window ("boot"), under both KEPLOY_PROVEN=0 and
+// KEPLOY_PROVEN=1. Lock-free (atomic loads only), so it is safe to call even
+// while exact serving holds roundLock.
+func (m *MockManager) startupServePhase(name string) (string, bool) {
 	if m == nil || name == "" {
-		return false
+		return "", false
 	}
 	if names := m.startupNames.Load(); names != nil {
 		if _, ok := (*names)[name]; ok {
-			return true
+			return startupPhaseSection, true
 		}
 	}
 	if v := m.exactView(); v != nil {
-		return !m.exact.fired.Load()
+		if !m.exact.fired.Load() {
+			return startupPhaseBoot, true
+		}
+		return "", false
 	}
-	return m.bootPhase.Load()
+	if m.bootPhase.Load() {
+		return startupPhaseBoot, true
+	}
+	return "", false
 }
 
-// logStartupMockServed emits one structured INFO line per startup mock served
-// carrying name, kind, exact served_bytes, and sha256 digest of the served
-// response body (never plaintext).
-func (m *MockManager) logStartupMockServed(mock *models.Mock) {
-	if m == nil || m.logger == nil || mock == nil || !m.isStartupServeName(mock.Name) {
+// claimStartupLog atomically claims the once-per-(staging epoch, name) INFO
+// log slot when name is a startup serve. Uses startupLoggedMu (a pure leaf
+// lock) so it is safe to invoke from observeServed/observeServedCopy even while
+// exact serving holds roundLock.
+func (m *MockManager) claimStartupLog(name string) (string, bool) {
+	phase, isStartup := m.startupServePhase(name)
+	if !isStartup {
+		return "", false
+	}
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	defer m.startupLoggedMu.Unlock()
+	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
+		m.startupLogged = make(map[string]struct{})
+		m.startupLoggedEpoch = epoch
+	}
+	if _, already := m.startupLogged[name]; already {
+		return "", false
+	}
+	m.startupLogged[name] = struct{}{}
+	return phase, true
+}
+
+// ClaimStartupWireLog implements integrations.StartupServeTracker: atomically
+// checks whether name is a startup serve in the current staging epoch and
+// claims the once-per-(staging epoch, name) logging slot for wire-writing
+// parsers (HTTP/1, HTTP/2).
+func (m *MockManager) ClaimStartupWireLog(name string) (string, bool) {
+	if m == nil || m.logger == nil || !m.logger.Core().Enabled(zap.InfoLevel) {
+		return "", false
+	}
+	return m.claimStartupLog(name)
+}
+
+// LogStartupWireServed implements integrations.StartupServeTracker: emits the
+// structured INFO line "startup mock served" at response write completion with
+// exact wire byte count, completion status, and (when writtenBytes >= 1 KiB)
+// the wire SHA-256 digest.
+func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
+	if m == nil || m.logger == nil || name == "" {
 		return
 	}
 	ce := m.logger.Check(zap.InfoLevel, "startup mock served")
 	if ce == nil {
 		return
 	}
-	servedBytes, sum := models.ResponsePayloadDigest(mock)
+	if writtenBytes >= startupDigestMinBytes && wireDigest != "" {
+		ce.Write(
+			zap.String("name", name),
+			zap.String("kind", kind),
+			zap.String("phase", phase),
+			zap.Int64("written_bytes", writtenBytes),
+			zap.String("wire_digest", wireDigest),
+			zap.Bool("complete", complete),
+		)
+		return
+	}
 	ce.Write(
-		zap.String("name", mock.Name),
-		zap.String("kind", string(mock.Kind)),
-		zap.Int64("served_bytes", servedBytes),
-		zap.String("digest", "sha256:"+hex.EncodeToString(sum[:])),
+		zap.String("name", name),
+		zap.String("kind", kind),
+		zap.String("phase", phase),
+		zap.Int64("written_bytes", writtenBytes),
+		zap.Bool("complete", complete),
 	)
 }
+
+// logStartupMockMatched emits at most one structured INFO line ("startup mock
+// matched") per (staging epoch, mock name) for non-HTTP-1 startup mocks when
+// consumed. HTTP/1 mocks (models.HTTP) are skipped here because the HTTP/1
+// parser tees the actual response bytes written to clientConn and logs
+// "startup mock served" via StartupServeTracker at write completion.
+//
+// Never computes SHA-256 or marshals payloads on the serve path: only
+// precomputed metadata attached before disk spill (ResponseDigest) is emitted,
+// and digests are omitted below startupDigestMinBytes (1 KiB).
+func (m *MockManager) logStartupMockMatched(mock *models.Mock) {
+	if m == nil || m.logger == nil || mock == nil || mock.Name == "" || mock.Kind == models.HTTP {
+		return
+	}
+	if !m.logger.Core().Enabled(zap.InfoLevel) {
+		return
+	}
+	phase, ok := m.claimStartupLog(mock.Name)
+	if !ok {
+		return
+	}
+	m.emitStartupMockMatched(mock, phase)
+}
+
+func (m *MockManager) emitStartupMockMatched(mock *models.Mock, phase string) {
+	ce := m.logger.Check(zap.InfoLevel, "startup mock matched")
+	if ce == nil {
+		return
+	}
+	if recordedBytes, sum, hasMeta := mock.ResponseDigest(); hasMeta {
+		if recordedBytes >= startupDigestMinBytes {
+			ce.Write(
+				zap.String("name", mock.Name),
+				zap.String("kind", string(mock.Kind)),
+				zap.String("phase", phase),
+				zap.Int64("recorded_body_bytes", recordedBytes),
+				zap.String("recorded_body_digest", "sha256:"+hex.EncodeToString(sum[:])),
+			)
+			return
+		}
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+		)
+		return
+	}
+	recordedBytes, known := models.RecordedResponseBytes(mock)
+	switch {
+	case known && recordedBytes < startupDigestMinBytes:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+		)
+	case known:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+			zap.Bool("digest_pending", true),
+		)
+	default:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Bool("digest_pending", true),
+		)
+	}
+}
+
+var _ integrations.StartupServeTracker = (*MockManager)(nil)
 
 // SetServeClock makes m note every serve to c from now on (nil: none),
 // with the proven switch off: a call's span for the background check
@@ -6384,16 +6531,10 @@ func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
 	}
-	if m.logger != nil && m.isStartupServeName(mock.Name) {
-		if ce := m.logger.Check(zap.InfoLevel, "startup mock served"); ce != nil {
+	if m.logger != nil && mock.Kind != models.HTTP && m.logger.Core().Enabled(zap.InfoLevel) {
+		if phase, ok := m.claimStartupLog(mock.Name); ok {
 			cp := mock
-			servedBytes, sum := models.ResponsePayloadDigest(&cp)
-			ce.Write(
-				zap.String("name", cp.Name),
-				zap.String("kind", string(cp.Kind)),
-				zap.Int64("served_bytes", servedBytes),
-				zap.String("digest", "sha256:"+hex.EncodeToString(sum[:])),
-			)
+			m.emitStartupMockMatched(&cp, phase)
 		}
 	}
 	// The serve clock (the switch off) reads a copy of its own, made only

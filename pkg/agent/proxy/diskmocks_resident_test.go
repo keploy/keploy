@@ -148,9 +148,10 @@ func servedRead(t *testing.T, d *DiskMocks, name string) *models.Mock {
 	return got[0]
 }
 
-// freshAsStored is m as a new decoder reads it, with the bytes the store d
-// keeps it in, its record and its parked response together, as the
-// StoredSize every read of it from d carries: no decoder carries that count.
+// freshAsStored is m as a new decoder reads it, with the unexported store
+// metadata every read of it from d carries — StoredSize and, for spilled
+// responses, the pre-computed response digest that survives HydrateResponse:
+// no decoder carries either.
 func freshAsStored(t *testing.T, d *DiskMocks, m *models.Mock) *models.Mock {
 	t.Helper()
 	e, ok := d.byName[m.Name]
@@ -159,6 +160,9 @@ func freshAsStored(t *testing.T, d *DiskMocks, m *models.Mock) *models.Mock {
 	}
 	want := freshRead(t, m)
 	want.SetStoredSize(int64(e.length + e.respLen))
+	if e.respMeta != nil {
+		want.SetResponseDigest(e.respMeta.bytes, e.respMeta.digest)
+	}
 	return want
 }
 
