@@ -2477,6 +2477,10 @@ func extractProjectFlags(cmd string) []string {
 	return flags
 }
 
+// agentSessionToken is token.Session: a variable for the tests, which cannot
+// reset the process's session.
+var agentSessionToken = token.Session
+
 // withAgentToken returns the app command as it must run, and what it needs in
 // its environment on top of what it inherits from keploy.
 //
@@ -2498,11 +2502,6 @@ func extractProjectFlags(cmd string) []string {
 // (token.RecordLaunch), once for every run: a docker compose `keploy test`
 // runs the app again for each test-set, and with it a new agent at the same
 // address, which the client's check that its agent enforces the token has to
-
-// agentSessionToken is token.Session: a variable for the tests, which cannot
-// reset the process's session.
-var agentSessionToken = token.Session
-
 // see as the new agent it is.
 func (a *App) withAgentToken(cmd string) (string, []string) {
 	var mock []string
