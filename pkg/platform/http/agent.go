@@ -2743,6 +2743,8 @@ func (a *AgentClient) Run(ctx context.Context, opts models.RunOptions) (ret mode
 
 	runAppErrGrp.Go(func() error {
 		defer utils.Recover(a.logger)
+		app.SetBeforeComposeStop(opts.BeforeComposeStop)
+		defer app.SetBeforeComposeStop(nil)
 		appErr := app.Run(runAppCtx)
 		stopKilled = appErr.StopKilled
 		// The application's command exited on its own, and what it left runs

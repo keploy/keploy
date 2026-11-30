@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/config"
@@ -252,7 +253,31 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	//
 	//    Without this the run dialled an agent that was never started and
 	//    failed before serving a single mock.
-	composeAppExit, err := m.startComposeApp(ctx, errGrp, "replay", nil)
+	var composeAppExited chan struct{}
+	var composeEpilogueDone chan struct{}
+	var composeReleaseOnce sync.Once
+	releaseCompose := func() {
+		if composeEpilogueDone != nil {
+			composeReleaseOnce.Do(func() { close(composeEpilogueDone) })
+		}
+	}
+	defer releaseCompose()
+	m.composeAgentLive = false
+	defer func() { m.composeAgentLive = false }()
+	var beforeComposeStop func(context.Context)
+	if m.isDockerCompose() && provenswitch.On() {
+		composeAppExited = make(chan struct{})
+		composeEpilogueDone = make(chan struct{})
+		beforeComposeStop = func(stopCtx context.Context) {
+			close(composeAppExited)
+			select {
+			case <-composeEpilogueDone:
+			case <-stopCtx.Done():
+			case <-ctx.Done():
+			}
+		}
+	}
+	composeAppExit, err := m.startComposeApp(ctx, errGrp, "replay", nil, beforeComposeStop)
 	if err != nil {
 		if parent.Err() != nil {
 			// The user's Ctrl+C. An errgroup-derived cancel is NOT that: the
@@ -442,12 +467,22 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	//    A plain receive is the same wait the native branch does: Run returns
 	//    only once the app is fully down (its errgroup Wait is deferred), and
 	//    the sender is the goroutine running exactly that Run.
+	composeAgentLive := false
 	var appErr models.AppError
 	// run is the test command's run (replayDetail.run): measured only where
 	// keploy starts the command itself.
 	var run commandRun
 	if composeAppExit != nil {
-		appErr = <-composeAppExit
+		if composeAppExited != nil {
+			select {
+			case <-composeAppExited:
+				composeAgentLive = true
+				m.composeAgentLive = true
+			case appErr = <-composeAppExit:
+			}
+		} else {
+			appErr = <-composeAppExit
+		}
 	} else {
 		opts := models.RunOptions{AppCommand: m.config.Command}
 		if provenswitch.On() && len(m.series) > 0 {
@@ -461,6 +496,31 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		// application it started lived longer (models.MockEntry.Due).
 		run.ended = commandClock()
 	}
+	finalizeAppErr := func() {
+		if cause := m.composeAgentFailure(); cause != nil {
+			appErr = models.AppError{AppErrorType: models.ErrInternal, Err: cause}
+		} else if ctx.Err() != nil && (appErr.AppErrorType == models.ErrCtxCanceled || appErr.AppErrorType == "") {
+			appErr = models.AppError{AppErrorType: models.ErrInternal, Err: context.Cause(ctx)}
+		}
+		ran = new(int)
+		switch appErr.AppErrorType {
+		case models.ErrAppStopped, models.ErrCtxCanceled, "":
+		case models.ErrUnExpected, models.ErrCommandError:
+			*ran = max(appErr.ExitCode, 1)
+		default:
+			*ran = -1
+		}
+	}
+	finishCompose := func() {
+		if !composeAgentLive {
+			return
+		}
+		releaseCompose()
+		appErr = <-composeAppExit
+		composeAgentLive = false
+		m.composeAgentLive = false
+		finalizeAppErr()
+	}
 
 	if parent.Err() != nil { // user Ctrl+C / a signal interrupted the replay
 		// Stopped before it finished: not judged, 128+N (the deferred rule
@@ -468,31 +528,8 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		// it returns 0 from its own path, not here.
 		return nil
 	}
-	// Either way the cause is returned as keploy's own failure (see
-	// keployFailure below), and logged once, by the caller that receives it.
-	if cause := m.composeAgentFailure(); cause != nil {
-		// The agent died under the test command. Under compose that stops the
-		// whole project, test command included, and the exit that arrived
-		// above is compose's stop, not the suite's verdict: mirrored, it
-		// failed a suite that never finished, in the suite's name.
-		appErr = models.AppError{AppErrorType: models.ErrInternal, Err: cause}
-	} else if ctx.Err() != nil && (appErr.AppErrorType == models.ErrCtxCanceled || appErr.AppErrorType == "") {
-		// Not the user: something in the run's own errgroup failed while the
-		// test command ran -- the agent died under it -- and the runner was
-		// stopped with it. That is keploy not completing the run. Left as a
-		// cancellation it mirrored nothing, and the replay exited 0 on a
-		// suite that never finished.
-		appErr = models.AppError{AppErrorType: models.ErrInternal, Err: context.Cause(ctx)}
-	}
-	ran = new(int)
-	switch appErr.AppErrorType {
-	case models.ErrAppStopped, models.ErrCtxCanceled, "":
-	case models.ErrUnExpected, models.ErrCommandError:
-		*ran = max(appErr.ExitCode, 1)
-	default:
-		// Keploy's own failure under the test command: it has no exit of
-		// its own to report.
-		*ran = -1
+	if !composeAgentLive {
+		finalizeAppErr()
 	}
 	stoppedNow := false
 	// requestsShort says why the requests this run compares are short of
@@ -533,7 +570,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			// judged: a stop that reached the agent too ends its stream (a
 			// replay's agent does not hold its stop for the watch), and the
 			// run ends unjudged, 128+N.
-			ownAgent := !m.isDockerCompose() && startedAgent(m.instrumentation)
+			ownAgent := (!m.isDockerCompose() || composeAgentLive) && startedAgent(m.instrumentation)
 			strict := func() bool { return ownAgent && !utils.Interrupted() }
 			var refused error
 			lost, refused = m.endRound(watchRound, strict, []roundStream{{kind: models.TestCaseStream, done: actual.done}}, replayDrainWords)
@@ -638,6 +675,18 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	}
 	counts := m.reportOutcome(ctx, loaded, detail, func() bool { return parent.Err() != nil })
 	missesKnown := counts.missed >= 0
+	var (
+		preReadComposeChecks bool
+		pidCheck             pidMapCheck
+		lostAll              models.CaptureLosses
+		lostErr              error
+	)
+	if composeAgentLive {
+		pidCheck = m.pidMapRefusedDuring(ctx, pidBase, "replay")
+		lostAll, lostErr = m.captureLossesDuring(ctx, lossesBase)
+		preReadComposeChecks = true
+		finishCompose()
+	}
 
 	// 11. Exit code: mirror the runner; with --strict also fail on a miss
 	//     that counts against a test.
@@ -794,7 +843,9 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// incompleteLosses are captureIncomplete's losses as data, for the
 	// receipt (Receipt.CaptureIncomplete).
 	var incompleteLosses models.CaptureLosses
-	pidCheck := m.pidMapRefusedDuring(ctx, pidBase, "replay")
+	if !preReadComposeChecks {
+		pidCheck = m.pidMapRefusedDuring(ctx, pidBase, "replay")
+	}
 	if refused := pidCheck.refused; pidCheck.known && refused.Any() {
 		captureIncomplete = refused.CaptureIncomplete()
 		captureIncompleteLog = captureIncomplete // names no host
@@ -816,7 +867,9 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// fails it the same way: the test running at it already failed with it
 	// (and each later one, but for a failed TLS handshake), and this covers
 	// a loss outside every test too.
-	lostAll, lostErr := m.captureLossesDuring(ctx, lossesBase)
+	if !preReadComposeChecks {
+		lostAll, lostErr = m.captureLossesDuring(ctx, lossesBase)
+	}
 	if parent.Err() != nil {
 		// The user's Ctrl+C came while keploy read the agent's counts (what
 		// it served and missed, its PID maps, its capture losses): a read it
@@ -2368,7 +2421,7 @@ func testBegins(mapping *models.Mapping) map[string]time.Time {
 // switch: they carry the begins keploy refused, which fail the run, so a
 // read that failed is never "no tests".
 func (m *mockService) replayWindows(ctx context.Context) ([]models.ScopeWindow, error) {
-	if r, ok := m.instrumentation.(ComposeOutcomeReader); ok && m.isDockerCompose() {
+	if r, ok := m.instrumentation.(ComposeOutcomeReader); ok && m.isDockerCompose() && !m.composeAgentLive {
 		outcome, err := r.ComposeAgentOutcome()
 		if err != nil {
 			return nil, err
@@ -2951,7 +3004,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	// says what it served and missed as it is stopped, and that account is
 	// read here instead.
 	composeOutcome, fromCompose := m.instrumentation.(ComposeOutcomeReader)
-	fromCompose = fromCompose && m.isDockerCompose()
+	fromCompose = fromCompose && m.isDockerCompose() && !m.composeAgentLive
 	if fromCompose {
 		outcome, err := composeOutcome.ComposeAgentOutcome()
 		// The account is the run's end's read, added to what the run read

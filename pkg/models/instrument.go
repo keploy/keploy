@@ -637,6 +637,12 @@ type RunOptions struct {
 	// the run is stopped (the user's interrupt). The run's stop waits for it
 	// to return; it holds no call the application makes.
 	BeforeStop func(ctx context.Context, running func() bool)
+	// BeforeComposeStop, when set, is called when a compose run's application
+	// container exits on its own while keploy's agent container is still live,
+	// before keploy stops the compose project (and the agent with it). Used by
+	// proven docker compose mock record/replay to drain mocks and read final
+	// scope windows, capture losses, and outcomes from the live agent.
+	BeforeComposeStop func(ctx context.Context)
 }
 
 //For test bench

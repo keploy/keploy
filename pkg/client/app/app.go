@@ -117,8 +117,9 @@ type App struct {
 	agentBlindSince time.Time
 	// setEndKill is why the latest stop at a test set's end had to kill the
 	// app (setend_stop.go), until run reports it; nil when it did not.
-	setEndKill     atomic.Pointer[string]
-	logger         *zap.Logger
+	setEndKill        atomic.Pointer[string]
+	beforeComposeStop atomic.Pointer[func(context.Context)]
+	logger            *zap.Logger
 	docker         docker.Client
 	cmd            utils.AppCommand
 	kind           utils.CmdType

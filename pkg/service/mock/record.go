@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -202,7 +203,29 @@ func (m *mockService) Record(ctx context.Context) error {
 	//    Without this the run dialled an agent that was never started, failed
 	//    to arm the capture, and ended having recorded nothing — while the app
 	//    itself never came up at all.
-	composeAppExit, err := m.startComposeApp(ctx, errGrp, "record", parent)
+	var composeAppExited chan struct{}
+	var composeEpilogueDone chan struct{}
+	var composeReleaseOnce sync.Once
+	releaseCompose := func() {
+		if composeEpilogueDone != nil {
+			composeReleaseOnce.Do(func() { close(composeEpilogueDone) })
+		}
+	}
+	defer releaseCompose()
+	var beforeComposeStop func(context.Context)
+	if m.isDockerCompose() && provenswitch.On() {
+		composeAppExited = make(chan struct{})
+		composeEpilogueDone = make(chan struct{})
+		beforeComposeStop = func(stopCtx context.Context) {
+			close(composeAppExited)
+			select {
+			case <-composeEpilogueDone:
+			case <-stopCtx.Done():
+			case <-ctx.Done():
+			}
+		}
+	}
+	composeAppExit, err := m.startComposeApp(ctx, errGrp, "record", parent, beforeComposeStop)
 	if err != nil {
 		if parent.Err() != nil {
 			return nil
@@ -463,11 +486,28 @@ func (m *mockService) Record(ctx context.Context) error {
 	//    A plain receive is the same wait the native branch does: Run returns
 	//    only once the app is fully down (its errgroup Wait is deferred), and
 	//    the sender is the goroutine running exactly that Run.
+	composeAgentLive := false
 	var appErr models.AppError
 	if composeAppExit != nil {
-		appErr = <-composeAppExit
+		if composeAppExited != nil {
+			select {
+			case <-composeAppExited:
+				composeAgentLive = true
+			case appErr = <-composeAppExit:
+			}
+		} else {
+			appErr = <-composeAppExit
+		}
 	} else {
 		appErr = m.runStopNoted(parent, ctx)
+	}
+	finishCompose := func() {
+		if !composeAgentLive {
+			return
+		}
+		releaseCompose()
+		appErr = <-composeAppExit
+		composeAgentLive = false
 	}
 
 	// 8. Drain the trailing mocks, THEN stop capturing.
@@ -535,7 +575,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		if capture != nil {
 			streams = append(streams, roundStream{kind: models.TestCaseStream, done: capture.done})
 		}
-		strict := agentHolds && startedAgent(m.instrumentation)
+		strict := (agentHolds || composeAgentLive) && startedAgent(m.instrumentation)
 		var refused error
 		lost, refused = m.endRound(round, func() bool { return strict }, streams, recordDrainWords)
 		if refused != nil {
@@ -598,6 +638,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// code first, keploy's 1 when it passed or the user stopped it (as 8a
 	// below). keploy mock propagates the test command's exit code.
 	failRun := func() {
+		finishCompose()
 		if parent.Err() == nil {
 			m.propagateExit(appErr, "record")
 		}
@@ -755,13 +796,15 @@ func (m *mockService) Record(ctx context.Context) error {
 	// stop and not its verdict -- and only the agent's container says so.
 	// Under compose the test command may also never have run, whatever
 	// compose reported: its container says so, and nothing was recorded.
-	if cause := m.runFailure(ctx, appErr); cause != nil {
-		if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
-			m.logger.Debug("failed to discard staging set after an incomplete recording", zap.String("staging", staging), zap.Error(derr))
+	if !composeAgentLive {
+		if cause := m.runFailure(ctx, appErr); cause != nil {
+			if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
+				m.logger.Debug("failed to discard staging set after an incomplete recording", zap.String("staging", staging), zap.Error(derr))
+			}
+			stopReason = "the recording did not finish"
+			utils.LogError(m.logger, cause, stopReason, zap.Int("mocks", mockCount), zap.String("mock-set", name))
+			return fmt.Errorf("%s: %w", stopReason, cause)
 		}
-		stopReason = "the recording did not finish"
-		utils.LogError(m.logger, cause, stopReason, zap.Int("mocks", mockCount), zap.String("mock-set", name))
-		return fmt.Errorf("%s: %w", stopReason, cause)
 	}
 
 	// 9. Correlate per-test scope windows into mappings.yaml (best-effort).
@@ -773,6 +816,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		// process exiting, ends it.
 		var werr error
 		if windows, werr = m.readWindows(ctx); werr != nil {
+			finishCompose()
 			m.propagateExit(appErr, "record")
 			stopReason = "keploy could not read what each test did from its agent, so nothing was kept"
 			if parent.Err() != nil {
@@ -787,6 +831,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		// windows, and as strictly read.
 		var rerr error
 		if recordReal, rerr = m.realRun(ctx); rerr != nil {
+			finishCompose()
 			m.propagateExit(appErr, "record")
 			stopReason = "keploy could not read the run's mock.real destinations from its agent, so nothing was kept"
 			utils.LogError(m.logger, rerr, stopReason, zap.String("mock-set", name),
@@ -821,6 +866,17 @@ func (m *mockService) Record(ctx context.Context) error {
 		}
 	} else if m.mappingDB != nil {
 		windows = m.agentWindows(persistCtx)
+	}
+	if composeAgentLive {
+		finishCompose()
+		if cause := m.runFailure(ctx, appErr); cause != nil {
+			if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
+				m.logger.Debug("failed to discard staging set after an incomplete recording", zap.String("staging", staging), zap.Error(derr))
+			}
+			stopReason = "the recording did not finish"
+			utils.LogError(m.logger, cause, stopReason, zap.Int("mocks", mockCount), zap.String("mock-set", name))
+			return fmt.Errorf("%s: %w", stopReason, cause)
+		}
 	}
 	if len(windows) > 0 {
 		root := gitTop()

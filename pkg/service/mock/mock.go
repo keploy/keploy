@@ -97,7 +97,8 @@ type mockService struct {
 	placed map[string]seriesDue
 	// repeats is what the run's end read of how many calls in tests each
 	// series answered past its recorded count (readSeriesRepeats).
-	repeats seriesRepeats
+	repeats          seriesRepeats
+	composeAgentLive bool
 	// consumed is what the agent consumed, as every read of the run read it
 	// (the wait for the series the run owes, awaitRequiredSeries, then the
 	// run's end, reportOutcome), each recording once.
@@ -250,9 +251,13 @@ func (m *mockService) isDockerCompose() bool {
 // the project then runs on runUntilStopNoted's context, so the user's stop is
 // told to the agent before the project is torn down, as the native command's
 // is. A replay passes nil: it records nothing, and the project runs on ctx.
-func (m *mockService) startComposeApp(ctx context.Context, errGrp *errgroup.Group, phase string, stopNoticeFrom context.Context) (chan models.AppError, error) {
+func (m *mockService) startComposeApp(ctx context.Context, errGrp *errgroup.Group, phase string, stopNoticeFrom context.Context, beforeComposeStop ...func(context.Context)) (chan models.AppError, error) {
 	if !m.isDockerCompose() {
 		return nil, nil
+	}
+	var beforeStop func(context.Context)
+	if len(beforeComposeStop) > 0 {
+		beforeStop = beforeComposeStop[0]
 	}
 
 	appExit := make(chan models.AppError, 1)
@@ -274,9 +279,9 @@ func (m *mockService) startComposeApp(ctx context.Context, errGrp *errgroup.Grou
 		defer utils.Recover(m.logger)
 		defer func() { appExit <- exit }()
 		if stopNoticeFrom != nil {
-			exit = m.runStopNoted(stopNoticeFrom, ctx)
+			exit = m.runStopNoted(stopNoticeFrom, ctx, beforeStop)
 		} else {
-			exit = m.instrumentation.Run(ctx, models.RunOptions{AppCommand: m.config.Command})
+			exit = m.instrumentation.Run(ctx, models.RunOptions{AppCommand: m.config.Command, BeforeComposeStop: beforeStop})
 		}
 		return nil
 	})
@@ -428,10 +433,14 @@ func (m *mockService) runUntilStopNoted(parent, ctx context.Context) (runCtx con
 // runUntilStopNoted's context (parent: the user's; ctx: the recording's), and
 // releases that context once the run has returned, so a stop of the user's
 // after it tells the agent nothing: no call of the command's is left to cut.
-func (m *mockService) runStopNoted(parent, ctx context.Context) models.AppError {
+func (m *mockService) runStopNoted(parent, ctx context.Context, beforeComposeStop ...func(context.Context)) models.AppError {
 	runCtx, ran := m.runUntilStopNoted(parent, ctx)
 	defer ran()
-	return m.instrumentation.Run(runCtx, models.RunOptions{AppCommand: m.config.Command})
+	var beforeStop func(context.Context)
+	if len(beforeComposeStop) > 0 {
+		beforeStop = beforeComposeStop[0]
+	}
+	return m.instrumentation.Run(runCtx, models.RunOptions{AppCommand: m.config.Command, BeforeComposeStop: beforeStop})
 }
 
 // notifyStopBegun tells the agent the recording's stop has begun, bounded so
