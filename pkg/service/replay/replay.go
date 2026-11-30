@@ -992,15 +992,13 @@ func (r *Replayer) SetConsole(w io.Writer) {
 // isK8sPlatformReplay reports whether this replayer runs on the embedded
 // Kubernetes/platform auto-replay path rather than the local keploy test CLI.
 // CLI runs set Replayer.console (os.Stdout) and never show Recordings-page UI
-// instructions.
+// instructions; embedded Kubernetes auto-replay leaves console nil and runs
+// inside a pod where kubelet sets KUBERNETES_SERVICE_HOST.
 func (r *Replayer) isK8sPlatformReplay() bool {
 	if r == nil || r.console != nil {
 		return false
 	}
-	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
-		return true
-	}
-	return !r.instrument && !r.noAgent
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
 // out is the run's console (Replayer.console), io.Discard when none is set:

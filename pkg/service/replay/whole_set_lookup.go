@@ -305,9 +305,25 @@ func sanitizeDestinationHost(dest string) string {
 
 const workerMockUIAction = "in Keploy's Recordings page, open this failed test and click 'Mark as worker mock' on this call (tick 'Also save as a rule' so later recordings mark it too), or open the test set ⋮ menu -> 'Worker mocks'"
 
-func hasRepeatedPollGuidance(nextSteps string) bool {
-	return strings.Contains(nextSteps, "Mark as worker mock") ||
-		strings.Contains(nextSteps, "repeated background poll")
+// extraRepeatedPollHint returns the repeated-poll / worker-mock guidance to
+// append to c.NextSteps without duplicating either the CLI guidance
+// (sessionCalls / re-record) or the Recordings-page UI action:
+//   - If "Mark as worker mock" is already present, returns "".
+//   - If c.NextSteps already carries CLI guidance ("repeated background poll"
+//     or "sessionCalls:"), appends only the Recordings-page UI clause when
+//     idx.includeUI is true, and returns "" on CLI runs.
+//   - Otherwise returns the full repeatedPollHint for this runner mode.
+func (idx *wholeSetMockIndex) extraRepeatedPollHint(c models.UnmatchedCall) string {
+	if strings.Contains(c.NextSteps, "Mark as worker mock") {
+		return ""
+	}
+	if strings.Contains(c.NextSteps, "repeated background poll") || strings.Contains(c.NextSteps, "sessionCalls:") {
+		if idx != nil && idx.includeUI {
+			return repeatedPollUIOnlyHint(c)
+		}
+		return ""
+	}
+	return idx.repeatedPollHint(c)
 }
 
 // literalSessionCallPathPrefix returns a literal segment-boundary pathPrefix
@@ -368,23 +384,41 @@ func repeatedPollNextStep(c models.UnmatchedCall) string {
 	return repeatedPollNextStepFor(c, true)
 }
 
-func repeatedPollNextStepFor(c models.UnmatchedCall, includeUI bool) string {
+func callHintLabel(c models.UnmatchedCall) (callLabel, method, host, cleanPath string, ok bool) {
 	if !isHTTPOrHTTP2Protocol(c.Protocol) {
-		return ""
+		return "", "", "", "", false
 	}
-	method, rawPath, ok := normalizeCallSignature(c.Protocol, c.ActualSummary)
+	var rawPath string
+	method, rawPath, ok = normalizeCallSignature(c.Protocol, c.ActualSummary)
 	if !ok {
-		return ""
+		return "", "", "", "", false
 	}
-	cleanPath, _, _ := strings.Cut(rawPath, ";")
+	cleanPath, _, _ = strings.Cut(rawPath, ";")
 	shape := models.PathShape(cleanPath)
 	if shape == "" {
 		shape = "/"
 	}
-	host := sanitizeDestinationHost(c.Destination)
-	callLabel := method + " " + shape
+	host = sanitizeDestinationHost(c.Destination)
+	callLabel = method + " " + shape
 	if host != "" {
 		callLabel = method + " " + host + " " + shape
+	}
+	return callLabel, method, host, cleanPath, true
+}
+
+func repeatedPollUIOnlyHint(c models.UnmatchedCall) string {
+	callLabel, _, _, _, ok := callHintLabel(c)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("If %s is a repeated background poll or shared call recorded per-test, %s.",
+		callLabel, workerMockUIAction)
+}
+
+func repeatedPollNextStepFor(c models.UnmatchedCall, includeUI bool) string {
+	callLabel, method, host, cleanPath, ok := callHintLabel(c)
+	if !ok {
+		return ""
 	}
 
 	if provenswitch.On() {
@@ -527,14 +561,12 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 			continue
 		}
 		if c.Kind == models.MissExtraCall {
-			if !hasRepeatedPollGuidance(c.NextSteps) {
-				if hint := idx.repeatedPollHint(*c); hint != "" {
-					c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
-					if c.Whole != nil {
-						w := *c.Whole
-						w.NextStep = c.NextSteps
-						c.Whole = &w
-					}
+			if hint := idx.extraRepeatedPollHint(*c); hint != "" {
+				c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
+				if c.Whole != nil {
+					w := *c.Whole
+					w.NextStep = c.NextSteps
+					c.Whole = &w
 				}
 			}
 			continue
@@ -550,10 +582,8 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 			c.RecordedIn = recordedIn
 		}
 		c.NextSteps = formatWholeSetNextStep(c.NextSteps, mockName, recordedIn, outsideAnyTest, exactOwner)
-		if !hasRepeatedPollGuidance(c.NextSteps) && (idx.includeUI || !strings.Contains(c.NextSteps, "sessionCalls:")) {
-			if hint := idx.repeatedPollHint(*c); hint != "" {
-				c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
-			}
+		if hint := idx.extraRepeatedPollHint(*c); hint != "" {
+			c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
 		}
 		if c.Whole != nil {
 			w := *c.Whole
