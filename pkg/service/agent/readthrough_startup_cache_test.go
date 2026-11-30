@@ -212,10 +212,10 @@ func runScaleMeasure(t *testing.T, rtCount, startupCount, rtPad, startupPad, num
 }
 
 // TestPR0_ScaleInvariance_ReadThroughAndStartupCache is row (a) from Plan Rev 4:
-// 1. Quadrupling readThrough & startup payload sizes keeps per-UMP allocs flat
-//    (ratio <= 1.20x vs ~4.0x on main), proving zero payload re-parse / re-decode.
-// 2. Doubling readThrough & startup counts (120 -> 240) stays under 1 MiB/UMP
-//    (vs ~41.5 MiB/UMP on main).
+//  1. Quadrupling readThrough & startup payload sizes keeps per-UMP allocs flat
+//     (ratio <= 1.20x vs ~4.0x on main), proving zero payload re-parse / re-decode.
+//  2. Doubling readThrough & startup counts (120 -> 240) stays under 1 MiB/UMP
+//     (vs ~41.5 MiB/UMP on main).
 func TestPR0_ScaleInvariance_ReadThroughAndStartupCache(t *testing.T) {
 	for _, proven := range []string{"0", "1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
