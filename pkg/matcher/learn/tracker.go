@@ -3047,9 +3047,14 @@ func (lc liveClock) runFrom(bound, arrival time.Time) time.Time {
 // from is the app's clock's span from the real instant from to arrival, ok
 // where the app's clock ran as one between them: the span its clock reads
 // must be the real time between them, exactly, or what it bounds is no run
-// of one clock.
+// of one clock. The clock reads an instant by a constant offset, which keeps
+// the instant's monotonic reading, so the comparison of the two spans is one
+// of monotonic durations and cannot see the wall clock step between from and
+// arrival (NTP, a VM's time sync, a suspend): false where it stepped
+// (wallStepped), so a backward step bounds no span that misses what the app
+// read, and a forward one none wider than what it showed.
 func (lc liveClock) from(from, arrival time.Time) (Span, bool) {
-	if from.IsZero() || from.After(arrival) {
+	if from.IsZero() || from.After(arrival) || wallStepped(from, arrival) {
 		return Span{}, false
 	}
 	fFrom, ok := lc.clock(from)
@@ -3061,6 +3066,32 @@ func (lc liveClock) from(from, arrival time.Time) (Span, bool) {
 		return Span{}, false
 	}
 	return Span{From: fFrom, To: fTo}, true
+}
+
+// wallStepTolerance is how far the wall clock's time between two instants
+// may differ from their monotonic time before wallStepped calls it a step:
+// time.Now reads the two clocks one after the other, so the thread can be
+// preempted between the reads, and NTP's slewing moves both clocks alike.
+const wallStepTolerance = 2 * time.Millisecond
+
+// wallStepped reports whether the wall clock stepped between the instants
+// from and to: both carry a monotonic reading (time.Now's), and the wall
+// time between them is not their monotonic time within wallStepTolerance.
+// Without a monotonic reading on both, Sub itself compares wall clocks and
+// no step can be told, so false, as before.
+func wallStepped(from, to time.Time) bool {
+	if !hasMonotonicReading(from) || !hasMonotonicReading(to) {
+		return false
+	}
+	return wallStepOf(to.Round(0).Sub(from.Round(0)), to.Sub(from))
+}
+
+// wallStepOf reports whether wall, the wall clock's time between two
+// instants, and mono, their monotonic time, differ by more than
+// wallStepTolerance.
+func wallStepOf(wall, mono time.Duration) bool {
+	d := wall - mono
+	return d > wallStepTolerance || d < -wallStepTolerance
 }
 
 type trackerKey struct{}
