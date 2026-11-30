@@ -73,6 +73,17 @@ func (c *streamClients) wait() {
 	<-gone
 }
 
+// activeDone atomically reports whether at least one stream is currently open
+// and, if so, returns the channel that closes once the open count reaches zero.
+func (c *streamClients) activeDone() (<-chan struct{}, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == 0 {
+		return nil, false
+	}
+	return c.gone, true
+}
+
 // recordingClients are the streams whose client drains them after its stop
 // and stops the agent itself (models.DrainsAfterStopHeader); noticeClients,
 // those whose client drains them once the agent says a stop reached it,
@@ -220,10 +231,12 @@ func AnnounceStop() {
 // then the request stays open; it ends unanswered if the client goes, or the
 // agent stops without waiting for it.
 func (a *Agent) HandleStopNotice(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
 	select {
 	case <-stopNotice.announced:
 		w.WriteHeader(http.StatusNoContent)
-	case <-r.Context().Done():
+	case <-ctx.Done():
 	}
 }
 

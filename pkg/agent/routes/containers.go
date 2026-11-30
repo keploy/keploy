@@ -61,7 +61,9 @@ func (a *Agent) HandleSettleContainers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid after: %v", err), http.StatusBadRequest)
 		return
 	}
-	ask, err := containerkey.AwaitSettleAsk(r.Context(), q.Get("boot"), after)
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
+	ask, err := containerkey.AwaitSettleAsk(ctx, q.Get("boot"), after)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, containerkey.ErrNotPushed) {
@@ -70,8 +72,8 @@ func (a *Agent) HandleSettleContainers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	if r.Context().Err() != nil {
-		return // the CLI went away
+	if ctx.Err() != nil {
+		return // the CLI went away or the agent is shutting down
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ask)

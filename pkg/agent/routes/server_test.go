@@ -2,8 +2,13 @@ package routes
 
 import (
 	"context"
+	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/netnames"
+	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/plaintcp/plaintcptest"
@@ -179,7 +187,6 @@ func TestStartAgentServer_ServesAfterTransientPortConflict(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// Release the port after the server has already started retrying.
 	go func() {
@@ -187,7 +194,15 @@ func TestStartAgentServer_ServesAfterTransientPortConflict(t *testing.T) {
 		_ = holder.Close()
 	}()
 
-	go StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+	serverDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-serverDone
+	}()
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+	}()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
 	client := &http.Client{Timeout: 500 * time.Millisecond}
@@ -333,4 +348,1204 @@ func TestTheServersStartLineNamesTheAgentProcessUnderTheSwitch(t *testing.T) {
 	if processInstance == "" {
 		t.Fatal("the agent process has no instance")
 	}
+}
+
+// waitAgentServerListening waits until StartAgentServer has bound 127.0.0.1:port.
+func waitAgentServerListening(t *testing.T, port int) {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent HTTP server never started listening on %s (last err: %v)", addr, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+// TestStartAgentServer_CancelsLongLivedHandlersOnShutdown reproduces the
+// SIGTERM shutdown timeout seen when a long-lived stream (such as
+// GET /agent/dns/names/ask held open by a live CLI process during compose
+// teardown) stays open while the agent stops. Cancelling StartAgentServer's
+// ctx must cancel active request contexts before Shutdown so those handlers
+// exit promptly and Shutdown completes without hitting its 10s deadline.
+func TestStartAgentServer_CancelsLongLivedHandlersOnShutdown(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(entered, exited chan struct{}) http.Handler
+		path  string
+	}{
+		{
+			name: "streaming handler blocked on r.Context().Done()",
+			path: "/stream",
+			build: func(entered, exited chan struct{}) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(http.StatusOK)
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					close(entered)
+					defer close(exited)
+					<-r.Context().Done()
+				})
+			},
+		},
+		{
+			name: "real HandleNetworkNamesAsk (/agent/dns/names/ask)",
+			path: "/agent/dns/names/ask?after=0",
+			build: func(entered, exited chan struct{}) http.Handler {
+				agent := &Agent{netNames: netnames.New()}
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(entered)
+					defer close(exited)
+					agent.HandleNetworkNamesAsk(w, r)
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			holder, port, _ := grabPort(t)
+			_ = holder.Close()
+
+			entered := make(chan struct{})
+			exited := make(chan struct{})
+			core, logs := observer.New(zap.InfoLevel)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				StartAgentServer(ctx, zap.New(core), port, false, tc.build(entered, exited))
+			}()
+
+			waitAgentServerListening(t, port)
+
+			// Client opens the long-lived stream and intentionally keeps the TCP
+			// connection open while the agent receives SIGTERM (ctx cancel).
+			tr := &http.Transport{}
+			t.Cleanup(tr.CloseIdleConnections)
+			client := &http.Client{Transport: tr}
+			resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, tc.path))
+			if err != nil {
+				t.Fatalf("GET %s: %v", tc.path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler never entered")
+			}
+
+			cancel()
+
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("long-lived handler did not exit via r.Context().Done() on shutdown")
+			}
+
+			select {
+			case <-serverDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("StartAgentServer did not return promptly after handler exited")
+			}
+
+			if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+				t.Fatalf("unexpected error logs on clean shutdown: %v", errs)
+			}
+		})
+	}
+}
+
+// TestStartAgentServer_StopHandlerCompletesResponseOnShutdown verifies that a
+// handler mimicking POST /agent/stop (which cancels the server ctx synchronously
+// and then writes its 200 OK response) still delivers its full response before
+// Shutdown finishes.
+func TestStartAgentServer_StopHandlerCompletesResponseOnShutdown(t *testing.T) {
+	holder, port, _ := grabPort(t)
+	_ = holder.Close()
+
+	core, logs := observer.New(zap.InfoLevel)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reqCancelled := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		// Deterministically wait until the shutdown goroutine cancels active
+		// request contexts before writing the response, proving POST /agent/stop
+		// still delivers its full 200 OK reply during Shutdown.
+		select {
+		case <-r.Context().Done():
+			close(reqCancelled)
+		case <-time.After(2 * time.Second):
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("Agent stopped successfully\n"))
+	})
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.New(core), port, false, handler)
+	}()
+
+	waitAgentServerListening(t, port)
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(
+		fmt.Sprintf("http://127.0.0.1:%d/agent/stop", port),
+		"application/json",
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("POST /agent/stop: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	select {
+	case <-reqCancelled:
+	default:
+		t.Fatal("handler did not observe r.Context().Done() before writing /agent/stop reply")
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /agent/stop body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "Agent stopped successfully\n" {
+		t.Fatalf("got status=%d body=%q, want 200 \"Agent stopped successfully\\n\"", resp.StatusCode, string(body))
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartAgentServer did not return after /agent/stop completed")
+	}
+
+	if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+		t.Fatalf("unexpected error logs on /agent/stop shutdown: %v", errs)
+	}
+}
+
+// TestStartAgentServer_ShutdownTimeoutLogsErrorAndForceCloses verifies that
+// when a misbehaving handler ignores r.Context().Done(), StartAgentServer
+// logs the shutdown timeout error after shutdownTimeout and force-closes the
+// stalled connection via srv.Close() instead of leaking it.
+func TestStartAgentServer_ShutdownTimeoutLogsErrorAndForceCloses(t *testing.T) {
+	orig := shutdownTimeout
+	shutdownTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { shutdownTimeout = orig })
+
+	holder, port, _ := grabPort(t)
+	_ = holder.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(entered)
+		// Deliberately ignore r.Context().Done() to exercise the timeout + Close fallback.
+		<-release
+	})
+
+	core, logs := observer.New(zap.InfoLevel)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.New(core), port, false, handler)
+	}()
+
+	waitAgentServerListening(t, port)
+
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/stuck", port))
+	if err != nil {
+		t.Fatalf("GET /stuck: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		_ = resp.Body.Close()
+		t.Fatal("stuck handler never entered")
+	}
+
+	cancel()
+
+	select {
+	case <-serverDone:
+	case <-time.After(2 * time.Second):
+		_ = resp.Body.Close()
+		t.Fatal("StartAgentServer did not return after shutdownTimeout expired")
+	}
+
+	errs := logs.FilterMessageSnippet("HTTP server shutdown did not complete").All()
+	if len(errs) != 1 {
+		_ = resp.Body.Close()
+		t.Fatalf("got %d shutdown timeout error logs, want 1: %v", len(errs), logs.All())
+	}
+
+	// Because srv.Close() force-closed the stalled connection, reading from the
+	// open response body must unblock promptly rather than hanging forever.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.ReadAll(resp.Body)
+	}()
+	select {
+	case <-readDone:
+		_ = resp.Body.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("client response body stayed open after shutdown timeout; expected srv.Close() to close it")
+	}
+}
+
+// TestStartAgentServer_UnheldFrameStreamsDrainAndEmitEndMarkerOnShutdown proves
+// that cancelling StartAgentServer's ctx never cuts unheld recording frame
+// streams (HandleOutgoing, HandleMappings, HandleIncoming) prematurely:
+//   - open unheld frame streams stay alive until their producer closes the
+//     channel (including teardown-tail mocks handed over >2s after cancel),
+//     bounded by shutdownTimeout - frameStreamDrainMargin;
+//   - when the producer never closes its channel (such as HandleMappings),
+//     reaching shutdownTimeout - frameStreamDrainMargin closes lc.frameEnding
+//     so the stream drains, emits its end marker, and Shutdown completes
+//     cleanly with zero error logs;
+//   - lc.frameEnding closes unconditionally before cancelReqs() even when no
+//     frame stream was active at the initial check;
+//   - non-capture long-polls such as /agent/dns/names/ask still exit
+//     immediately on shutdown even while an unheld frame stream is open.
+func TestStartAgentServer_UnheldFrameStreamsDrainAndEmitEndMarkerOnShutdown(t *testing.T) {
+	t.Run("HandleOutgoing drains buffered and post-cancel mocks then emits StreamEndKind", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 1400*time.Millisecond, 700*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 16)
+		mocks <- &models.Mock{Name: "buffered-before-stop", Kind: models.HTTP}
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		type outRes struct {
+			names    []string
+			sawEnd   bool
+			endedErr error
+		}
+		got := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.endedErr = derr
+					}
+					got <- res
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					res.sawEnd = true
+					continue
+				}
+				res.names = append(res.names, m.Name)
+			}
+		}()
+
+		cancel() // SIGTERM to an unheld agent; mocks channel is never closed
+		time.Sleep(50 * time.Millisecond)
+		mocks <- &models.Mock{Name: "flushed-at-teardown", Kind: models.HTTP}
+
+		select {
+		case res := <-got:
+			if res.endedErr != nil {
+				t.Fatalf("outgoing decode error: %v", res.endedErr)
+			}
+			want := []string{"buffered-before-stop", "flushed-at-teardown"}
+			if !reflect.DeepEqual(res.names, want) {
+				t.Fatalf("received mocks %v, want %v", res.names, want)
+			}
+			if !res.sawEnd {
+				t.Fatal("expected models.StreamEndKind end marker before stream EOF")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("outgoing stream never ended on shutdown")
+		}
+
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return after outgoing stream ended")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("HandleOutgoing delivers post-cancel mock and exits early when producer closes channel", func(t *testing.T) {
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 16)
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		got := make(chan []string, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var names []string
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					got <- names
+					return
+				}
+				names = append(names, m.Name)
+			}
+		}()
+
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		mocks <- &models.Mock{Name: "flushed-at-teardown", Kind: models.HTTP}
+		time.Sleep(50 * time.Millisecond)
+		close(mocks)
+
+		select {
+		case names := <-got:
+			if !reflect.DeepEqual(names, []string{"flushed-at-teardown"}) {
+				t.Fatalf("received mocks %v, want [flushed-at-teardown]", names)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("outgoing stream never ended after producer closed channel")
+		}
+
+		// Should exit well before the default 9s frame wait budget because the
+		// producer closed the channel and the stream finished naturally.
+		select {
+		case <-serverDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("StartAgentServer waited out frame wait budget after stream already closed")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("HandleOutgoing delivers late teardown mock 2.5s after cancel under default shutdown budget", func(t *testing.T) {
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 16)
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		type outRes struct {
+			names    []string
+			endedErr error
+		}
+		got := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.endedErr = derr
+					}
+					got <- res
+					return
+				}
+				if m.Kind != models.StreamEndKind {
+					res.names = append(res.names, m.Name)
+				}
+			}
+		}()
+
+		cancel()
+		time.Sleep(2500 * time.Millisecond)
+		mocks <- &models.Mock{Name: "parser-finished-in-drainGrace", Kind: models.HTTP}
+		time.Sleep(200 * time.Millisecond)
+		close(mocks)
+
+		select {
+		case res := <-got:
+			if res.endedErr != nil {
+				t.Fatalf("outgoing decode error: %v", res.endedErr)
+			}
+			want := []string{"parser-finished-in-drainGrace"}
+			if !reflect.DeepEqual(res.names, want) {
+				t.Fatalf("received non-marker mocks %v, want %v", res.names, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("outgoing stream never ended after late teardown mock")
+		}
+
+		// Producer closed mocks well before the 9s frame wait budget, so
+		// StartAgentServer must return promptly.
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return promptly after late teardown mock stream closed")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("HandleMappings drains buffered and post-cancel mappings then emits StreamEnd", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 1400*time.Millisecond, 700*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		maps := make(chan models.TestMockMapping, 16)
+		maps <- models.TestMockMapping{TestName: "buffered-map"}
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleMappings))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+			"application/json",
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/mappings: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		type mapRes struct {
+			names    []string
+			sawEnd   bool
+			endedErr error
+		}
+		got := make(chan mapRes, 1)
+		go func() {
+			dec := json.NewDecoder(resp.Body)
+			var res mapRes
+			for {
+				var m models.TestMockMapping
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.endedErr = derr
+					}
+					got <- res
+					return
+				}
+				if m.StreamEnd {
+					res.sawEnd = true
+					continue
+				}
+				res.names = append(res.names, m.TestName)
+			}
+		}()
+
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		maps <- models.TestMockMapping{TestName: "flushed-map"}
+
+		select {
+		case res := <-got:
+			if res.endedErr != nil {
+				t.Fatalf("mappings decode error: %v", res.endedErr)
+			}
+			want := []string{"buffered-map", "flushed-map"}
+			if !reflect.DeepEqual(res.names, want) {
+				t.Fatalf("received mappings %v, want %v", res.names, want)
+			}
+			if !res.sawEnd {
+				t.Fatal("expected TestMockMapping{StreamEnd: true} marker before EOF")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("mappings stream never ended on shutdown")
+		}
+
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return after mappings stream ended")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("HandleIncoming drains buffered and post-cancel test cases then emits StreamEndPart", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 1400*time.Millisecond, 700*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		origWM := syncmgr.Get().Watermark()
+		syncmgr.Get().SetWatermark(nil)
+		t.Cleanup(func() { syncmgr.Get().SetWatermark(origWM) })
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		tcs := make(chan *models.TestCase, 16)
+		tcs <- windowedNow("buffered-tc")
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{tc: tcs}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleIncoming))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/incoming", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/incoming: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil {
+			t.Fatalf("parse incoming Content-Type: %v", err)
+		}
+		mr := multipart.NewReader(resp.Body, params["boundary"])
+
+		type inRes struct {
+			names    []string
+			summary  *models.StreamEndSummary
+			endedErr error
+		}
+		got := make(chan inRes, 1)
+		go func() {
+			var res inRes
+			for {
+				part, perr := mr.NextPart()
+				if perr != nil {
+					if !errors.Is(perr, io.EOF) {
+						res.endedErr = perr
+					}
+					got <- res
+					return
+				}
+				switch part.FormName() {
+				case models.StreamEndPart:
+					var s models.StreamEndSummary
+					if derr := json.NewDecoder(part).Decode(&s); derr != nil {
+						res.endedErr = derr
+						got <- res
+						return
+					}
+					res.summary = &s
+				case "metadata":
+					var tc models.TestCase
+					if derr := json.NewDecoder(part).Decode(&tc); derr != nil {
+						res.endedErr = derr
+						got <- res
+						return
+					}
+					res.names = append(res.names, tc.Name)
+				}
+				_ = part.Close()
+			}
+		}()
+
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		tcs <- windowedNow("flushed-tc")
+
+		select {
+		case res := <-got:
+			if res.endedErr != nil {
+				t.Fatalf("incoming multipart read error: %v", res.endedErr)
+			}
+			want := []string{"buffered-tc", "flushed-tc"}
+			if !reflect.DeepEqual(res.names, want) {
+				t.Fatalf("received test cases %v, want %v", res.names, want)
+			}
+			if res.summary == nil || res.summary.TestCasesSent != 2 {
+				t.Fatalf("expected StreamEndSummary with TestCasesSent=2, got %+v", res.summary)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("incoming stream never ended on shutdown")
+		}
+
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return after incoming stream ended")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("HandleIncoming with closed tc and unsettled hold exits cleanly on shutdownEnding", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 1400*time.Millisecond, 700*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		origWM := syncmgr.Get().Watermark()
+		syncmgr.Get().SetWatermark(neverSettledWatermark{})
+		t.Cleanup(func() { syncmgr.Get().SetWatermark(origWM) })
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		tcs := make(chan *models.TestCase, 4)
+		tcs <- windowedNow("unsettled-tc")
+		close(tcs)
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{tc: tcs}}
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleIncoming))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/incoming", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/incoming: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil {
+			t.Fatalf("parse incoming Content-Type: %v", err)
+		}
+		mr := multipart.NewReader(resp.Body, params["boundary"])
+
+		gotEnd := make(chan bool, 1)
+		go func() {
+			sawEnd := false
+			for {
+				part, perr := mr.NextPart()
+				if perr != nil {
+					gotEnd <- sawEnd
+					return
+				}
+				if part.FormName() == models.StreamEndPart {
+					sawEnd = true
+				}
+				_ = part.Close()
+			}
+		}()
+
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		select {
+		case sawEnd := <-gotEnd:
+			if !sawEnd {
+				t.Fatal("expected StreamEndPart when shutdownEnding fired while hold had unsettled test cases")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("HandleIncoming stuck in closed-tc hold loop instead of exiting on shutdownEnding")
+		}
+
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return after HandleIncoming exited")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("non-capture names/ask exits immediately while concurrent unheld HandleOutgoing drains", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 1600*time.Millisecond, 750*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 16)
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}, netNames: netnames.New()}
+
+		askEntered := make(chan struct{})
+		askExited := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/agent/outgoing", a.HandleOutgoing)
+		mux.HandleFunc("/agent/dns/names/ask", func(w http.ResponseWriter, r *http.Request) {
+			close(askEntered)
+			defer close(askExited)
+			a.HandleNetworkNamesAsk(w, r)
+		})
+
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, mux)
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		client := &http.Client{Transport: tr}
+
+		askResp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/agent/dns/names/ask?after=0", port))
+		if err != nil {
+			t.Fatalf("GET /agent/dns/names/ask: %v", err)
+		}
+		defer func() { _ = askResp.Body.Close() }()
+		<-askEntered
+
+		outResp, err := client.Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = outResp.Body.Close() }()
+
+		type outRes struct {
+			names  []string
+			sawEnd bool
+		}
+		got := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(outResp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					got <- res
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					res.sawEnd = true
+					continue
+				}
+				res.names = append(res.names, m.Name)
+			}
+		}()
+
+		cancel()
+
+		// names/ask must exit right away (well before the 850ms frame wait budget).
+		select {
+		case <-askExited:
+		case <-time.After(400 * time.Millisecond):
+			t.Fatal("names/ask waited for frame wait budget instead of exiting immediately on shutdown")
+		}
+
+		// Meanwhile HandleOutgoing stays alive during the wait budget and delivers a post-cancel mock.
+		time.Sleep(50 * time.Millisecond)
+		mocks <- &models.Mock{Name: "post-cancel-with-ask-closed", Kind: models.HTTP}
+
+		select {
+		case res := <-got:
+			if !reflect.DeepEqual(res.names, []string{"post-cancel-with-ask-closed"}) || !res.sawEnd {
+				t.Fatalf("got %+v, want names=[post-cancel-with-ask-closed] sawEnd=true", res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("outgoing stream never ended")
+		}
+
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+
+	t.Run("frameEnding closes unconditionally before cancelReqs when no frame stream is active", func(t *testing.T) {
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		entered := make(chan struct{})
+		frameEndingClosedAtCancel := make(chan bool, 1)
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(entered)
+			// Do not call attachFrameStream: phase 2's initial activeDone()
+			// check sees no active frame streams. frameEnding must still be
+			// closed before reqCtx is cancelled so any late-attaching stream
+			// reaches drain+marker instead of being cut without a marker.
+			<-r.Context().Done()
+			ending := serverFrameEnding(r.Context())
+			select {
+			case <-ending:
+				frameEndingClosedAtCancel <- true
+			default:
+				frameEndingClosedAtCancel <- false
+			}
+		})
+
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, handler)
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Get(fmt.Sprintf("http://127.0.0.1:%d/late", port))
+		if err != nil {
+			t.Fatalf("GET /late: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		<-entered
+
+		cancel()
+
+		select {
+		case closed := <-frameEndingClosedAtCancel:
+			if !closed {
+				t.Fatal("serverFrameEnding was not closed before reqCtx was cancelled when no frame stream was active")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not observe r.Context().Done() on shutdown")
+		}
+
+		// With no active frame streams, StartAgentServer must return promptly
+		// rather than waiting out the default 9s frame wait budget.
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return promptly with no active frame streams")
+		}
+		if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected error logs: %v", errs)
+		}
+	})
+}
+
+// TestFrameStreamsDrainQueuedBacklogAtFrameEnding verifies that when a stream
+// handler is blocked writing to a client that has not read yet and frameEnding
+// closes while items remain queued in the channel, phase 2's post-close wait
+// holds off cancelReqs so the handler drains every queued item and emits its
+// StreamEnd marker before shutting down.
+func TestFrameStreamsDrainQueuedBacklogAtFrameEnding(t *testing.T) {
+	t.Run("mappings", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 3*time.Second, 1500*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		const n = 24
+		maps := make(chan models.TestMockMapping, 64)
+		big := strings.Repeat("x", 512<<10)
+		for i := 0; i < n; i++ {
+			maps <- models.TestMockMapping{TestName: big}
+		}
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, http.HandlerFunc(a.HandleMappings))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/mappings: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		// Leave the client unread until after frameEnding (~1.5s) so the
+		// handler is blocked on the full socket with items still queued.
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		time.Sleep(1700 * time.Millisecond)
+		queued := len(maps)
+		if queued == 0 {
+			t.Fatal("test setup: expected mappings still queued in channel at frameEnding")
+		}
+
+		type mapRes struct {
+			real   int
+			marker bool
+			err    error
+		}
+		got := make(chan mapRes, 1)
+		go func() {
+			dec := json.NewDecoder(resp.Body)
+			var res mapRes
+			for {
+				var m models.TestMockMapping
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.err = derr
+					}
+					got <- res
+					return
+				}
+				if m.StreamEnd {
+					res.marker = true
+				} else {
+					res.real++
+				}
+			}
+		}()
+
+		select {
+		case res := <-got:
+			if res.err != nil {
+				t.Fatalf("mapping decode error: %v", res.err)
+			}
+			if res.real != n || !res.marker {
+				t.Fatalf("got %d of %d mappings (queued at frameEnding: %d) marker=%v", res.real, n, queued, res.marker)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("mapping stream never ended")
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("StartAgentServer never returned")
+		}
+	})
+
+	t.Run("outgoing", func(t *testing.T) {
+		origTimeout, origMargin := shutdownTimeout, frameStreamDrainMargin
+		shutdownTimeout, frameStreamDrainMargin = 3*time.Second, 1500*time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin = origTimeout, origMargin
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		const n = 24
+		mocks := make(chan *models.Mock, 64)
+		big := strings.Repeat("x", 512<<10)
+		for i := 0; i < n; i++ {
+			mocks <- &models.Mock{Name: big, Kind: models.HTTP}
+		}
+
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		time.Sleep(1700 * time.Millisecond)
+		queued := len(mocks)
+		if queued == 0 {
+			t.Fatal("test setup: expected mocks still queued in channel at frameEnding")
+		}
+
+		type outRes struct {
+			real   int
+			marker bool
+			err    error
+		}
+		got := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.err = derr
+					}
+					got <- res
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					res.marker = true
+				} else {
+					res.real++
+				}
+			}
+		}()
+
+		select {
+		case res := <-got:
+			if res.err != nil {
+				t.Fatalf("outgoing decode error: %v", res.err)
+			}
+			if res.real != n || !res.marker {
+				t.Fatalf("got %d of %d mocks (queued at frameEnding: %d) marker=%v", res.real, n, queued, res.marker)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("outgoing stream never ended")
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("StartAgentServer never returned")
+		}
+	})
 }
