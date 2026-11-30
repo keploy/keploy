@@ -6225,9 +6225,11 @@ func markedInATest(err error) bool {
 // test's call (earlierSetMiss), which is no call of this set's: a read
 // unwraps one wrap alone.
 func asBeforeSet(err error) error {
-	switch err.(type) {
+	switch e := err.(type) {
 	case beforeSetMiss, earlierSetMiss:
 		return err
+	case carryOverMiss:
+		return beforeSetMiss(e)
 	}
 	return beforeSetMiss{err}
 }
@@ -6247,9 +6249,22 @@ func asEarlierSet(err error) error {
 		return earlierSetMiss(e)
 	case lateInTestMiss:
 		return earlierSetMiss(e)
+	case carryOverMiss:
+		return earlierSetMiss(e)
 	}
 	return earlierSetMiss{err}
 }
+
+// carryOverMiss marks a non-exact-mode miss whose closest candidate is a
+// carry-over mock (such as a push-driven Pulsar follow-up SEND). Unlike an
+// unbound post-response tail cut off by CloseActiveTestWindow, a carry-over
+// publish is evaluated against the live carry-over tier across windows and
+// must remain attributed to the next running test when it lands in the gap
+// between two tests.
+type carryOverMiss struct{ error }
+
+// Unwrap is the miss itself, for errors.As.
+func (c carryOverMiss) Unwrap() error { return c.error }
 
 // earlierSetMiss is a miss whose call was marked in an earlier test set, in
 // the view of one of its tests (models.MockMismatchReport.MarkedTest), or
@@ -6721,16 +6736,25 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			// read unwraps one alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
+			carryOver, isCarryOver := err.(carryOverMiss)
 			switch {
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
 			case provenswitch.On() && madeOutsideEveryTest(err):
+				if isCarryOver {
+					err = carryOver.error
+				}
 				err = betweenTestsMiss{err}
 			case provenswitch.On() && madeInATestView(err):
+				if isCarryOver {
+					err = carryOver.error
+				}
 				err = lateInTestMiss{err}
 			case !provenswitch.On() && closedAfter != "":
-				if madeInATestView(err) {
+				if isCarryOver {
+					err = carryOver.error
+				} else if madeInATestView(err) {
 					err = lateInTestMiss{err}
 				} else {
 					err = betweenTestsMiss{err}
@@ -7053,6 +7077,9 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		late, isLate := err.(lateInTestMiss)
 		if isLate {
 			err = late.error
+		}
+		if co, isCarry := err.(carryOverMiss); isCarry {
+			err = co.error
 		}
 		if !isBefore && !isEarlier && !isBetween && !isLate && w.markedBeforeFirstTest(err) {
 			isBefore = true
@@ -7554,6 +7581,8 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
+		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+			toSend = carryOverMiss{proxyErr}
 		}
 	}
 	p.SendError(toSend)
