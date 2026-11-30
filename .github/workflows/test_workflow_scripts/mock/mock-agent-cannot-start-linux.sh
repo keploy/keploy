@@ -36,8 +36,9 @@
 # An agent with no control-plane token refuses to start, before it checks
 # or changes anything:
 #   agent-no-token `keploy agent` run alone with no token, natively and as
-#                  a pod's agent (--is-docker, KUBERNETES_SERVICE_HOST),
-#                  each saying how to start it with one              -> 1
+#                  a pod's agent (--is-docker, KUBERNETES_SERVICE_HOST,
+#                  KEPLOY_AGENT_REQUIRE_TOKEN=true), each saying how to
+#                  start it with one                                   -> 1
 #                  (and again with the switch on, as agent-no-token-proven:
 #                  an agent takes it only from its --proven flag)
 # The docker-* cases run keploy's docker mode with a stand-in `docker` whose
@@ -145,7 +146,7 @@ case "$BASE" in
     # Everything the agent would need to start but its token: it must
     # refuse before it gets that far.
     mount -t tracefs nodev /sys/kernel/tracing || exit 1
-    unset KEPLOY_AGENT_TOKEN KEPLOY_AGENT_INSECURE_NO_AUTH
+    unset KEPLOY_AGENT_TOKEN KEPLOY_AGENT_REQUIRE_TOKEN KEPLOY_AGENT_INSECURE_NO_AUTH
     PROVEN=""
     [ "$CASE" != "$BASE" ] && PROVEN="--proven"
     # shellcheck disable=SC2086 # $PROVEN is a flag or nothing
@@ -153,7 +154,7 @@ case "$BASE" in
     echo $? > "$D/agent-native.exit"
     echo "agent-native" >> "$D/runs"
     # shellcheck disable=SC2086 # $PROVEN is a flag or nothing
-    KUBERNETES_SERVICE_HOST=10.96.0.1 bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --is-docker --mode record $PROVEN > "$D/agent-in-cluster.log" 2>&1
+    KUBERNETES_SERVICE_HOST=10.96.0.1 KEPLOY_AGENT_REQUIRE_TOKEN=true bash /work/hang_guard.sh -s INT -k 30 120 /work/keploy agent --is-docker --mode record $PROVEN > "$D/agent-in-cluster.log" 2>&1
     echo $? > "$D/agent-in-cluster.exit"
     echo "agent-in-cluster" >> "$D/runs"
     exit 0

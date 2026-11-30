@@ -52,7 +52,8 @@ func isAuthExempt(path string) bool {
 // So: a bearer token on every route, compared in constant time. An empty
 // sessionToken matches no request, so an agent that has no token serves
 // /agent/health and nothing else; the only guard that serves without a token
-// is serveWithoutToken, which Guard picks only for the explicit opt-out.
+// is serveWithoutToken, which Guard picks only for the explicit opt-out or the
+// unadvertised in-cluster upgrade-skew bridge.
 //
 // The Origin check is not redundant with the token. A browser cannot read a
 // cross-origin response without CORS, but it CAN send a simple POST — no
@@ -115,9 +116,10 @@ func refuseBrowser(logger *zap.Logger, w http.ResponseWriter, r *http.Request) b
 }
 
 // serveWithoutToken is the guard of an agent started with no control-plane
-// token and the explicit opt-out (token.InsecureNoAuthEnv): every route is
-// served to any caller, and a request sent by a browser is still refused.
-// Guard is the only thing that returns it.
+// token under either the explicit opt-out (token.InsecureNoAuthEnv) or the
+// in-cluster upgrade-skew bridge (when an older k8s-proxy did not advertise
+// token.RequireTokenEnv): every route is served to any caller, and a request
+// sent by a browser is still refused. Guard is the only thing that returns it.
 func serveWithoutToken(logger *zap.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,12 +136,26 @@ func serveWithoutToken(logger *zap.Logger) func(http.Handler) http.Handler {
 var ErrNoToken = errors.New("no control-plane token")
 
 // Guard resolves this agent's control-plane token (consumeSessionToken) and
-// returns the middleware that guards its API with it: Authenticate with the
-// token, or, for an agent with no token at all (ErrNoToken) whose operator set
-// the explicit opt-out, serveWithoutToken, said at WARN. It is the one place
-// the opt-out is read. Anything else is an error, and the agent must not
-// start: a token file that cannot be read is refused whatever the opt-out
-// says.
+// returns the middleware that guards its API with it:
+//
+//   - When a token is present (--token-file or KEPLOY_AGENT_TOKEN), Authenticate
+//     enforces it unconditionally (any opt-out is ignored with a WARN).
+//   - Anything other than ErrNoToken (such as an unreadable --token-file)
+//     refuses to start unconditionally.
+//   - On ErrNoToken:
+//   - If KEPLOY_AGENT_REQUIRE_TOKEN is set to "true", the agent fails closed
+//     even if KEPLOY_AGENT_INSECURE_NO_AUTH=true is also set (any other
+//     non-empty value is also refused so a typo never fails open).
+//   - If KEPLOY_AGENT_INSECURE_NO_AUTH is set to "true" (and
+//     KEPLOY_AGENT_REQUIRE_TOKEN is unset), serveWithoutToken is returned with
+//     a single WARN (any other non-empty value is refused).
+//   - For an in-cluster agent (inClusterAgent(isDocker)) with neither
+//     KEPLOY_AGENT_REQUIRE_TOKEN nor KEPLOY_AGENT_INSECURE_NO_AUTH set, the
+//     agent warns once naming the k8s-proxy upgrade and returns
+//     serveWithoutToken so an agent image upgrade under an older k8s-proxy
+//     (<= v3.8.30) does not crash-loop pods.
+//   - For every local / CLI / Docker agent (!inClusterAgent(isDocker)), the
+//     agent fails closed.
 func Guard(logger *zap.Logger, tokenFile string, isDocker bool) (func(http.Handler) http.Handler, error) {
 	tok, err := consumeSessionToken(logger, tokenFile, isDocker)
 	if err == nil {
@@ -152,19 +168,50 @@ func Guard(logger *zap.Logger, tokenFile string, isDocker bool) (func(http.Handl
 	if !errors.Is(err, ErrNoToken) {
 		return nil, err
 	}
+	reqTok, reqErr := requireTokenAdvertised(os.Getenv)
+	if reqErr != nil {
+		return nil, fmt.Errorf("%w; %v", err, reqErr)
+	}
 	optOut, optErr := insecureNoAuth(os.Getenv)
 	if optErr != nil {
 		// Both: what to do about the missing token, and why the opt-out
 		// did not count.
 		return nil, fmt.Errorf("%w; %v", err, optErr)
 	}
-	if !optOut {
+	if reqTok {
+		if optOut {
+			return nil, fmt.Errorf("%w; %s=true requires a control-plane token and cannot be overridden by %s=true",
+				err, token.RequireTokenEnv, token.InsecureNoAuthEnv)
+		}
 		return nil, err
 	}
-	logger.Warn("the agent serves its control-plane API to any caller that can reach its port, without a token, because " +
-		token.InsecureNoAuthEnv + "=true and it was started with no " + token.Env + " and no --token-file; unset " +
-		token.InsecureNoAuthEnv + " and start the agent through keploy (or k8s-proxy) to have it require one")
-	return serveWithoutToken(logger), nil
+	if optOut {
+		logger.Warn("the agent serves its control-plane API to any caller that can reach its port, without a token, because " +
+			token.InsecureNoAuthEnv + "=true and it was started with no " + token.Env + " and no --token-file; unset " +
+			token.InsecureNoAuthEnv + " and start the agent through keploy (or k8s-proxy) to have it require one")
+		return serveWithoutToken(logger), nil
+	}
+	if inClusterAgent(isDocker) {
+		logger.Warn("the in-cluster agent serves its control-plane API without a token because neither " +
+			token.Env + " nor " + token.RequireTokenEnv + "=true was set by k8s-proxy; " +
+			"upgrade k8s-proxy to v3.8.31 or later so every in-cluster agent receives its own Secret-backed control-plane token and enforces it by default")
+		return serveWithoutToken(logger), nil
+	}
+	return nil, err
+}
+
+// requireTokenAdvertised reports whether the launcher advertised token
+// enforcement via token.RequireTokenEnv="true". Any other non-empty value is
+// an error rather than a quiet "no", so a misspelt value fails closed.
+func requireTokenAdvertised(getenv func(string) string) (bool, error) {
+	switch v := getenv(token.RequireTokenEnv); v {
+	case "":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s is set to %q; only \"true\" is recognized", token.RequireTokenEnv, v)
+	}
 }
 
 // insecureNoAuth reports whether the explicit opt-out is set:
@@ -251,9 +298,11 @@ func tokenMatches(header, sessionToken string) bool {
 // client does not hold.
 //
 // No token at all is an error too (ErrNoToken): every keploy launcher hands
-// its agent one, and so does k8s-proxy for every agent it starts. The agent
-// does not start, unless its operator set the explicit opt-out, which only
-// Guard reads.
+// its agent one, and so does k8s-proxy v3.8.31+ for every agent it starts.
+// Guard decides whether ErrNoToken refuses to start (always for local/CLI,
+// and in-cluster once KEPLOY_AGENT_REQUIRE_TOKEN=true is advertised) or falls
+// back to serveWithoutToken (explicit opt-out, or unadvertised in-cluster
+// upgrade-skew bridge).
 //
 // isDocker is the agent's --is-docker: whether it runs in a container, which is
 // what tells an in-cluster agent apart (see inClusterAgent).
@@ -288,8 +337,9 @@ func consumeSessionToken(logger *zap.Logger, tokenFile string, isDocker bool) (s
 // inClusterAgent reports whether this agent is one Kubernetes runs, as a
 // sidecar or in a replay pod: a container (--is-docker) with
 // KUBERNETES_SERVICE_HOST set, which the kubelet puts in every container it
-// starts. It decides only what an agent with no token is told to do about it:
-// in a pod, only k8s-proxy hands an agent its token.
+// starts. Guard uses it both to select the in-cluster refusal message and to
+// allow the warn-only upgrade-skew bridge when an older k8s-proxy did not
+// advertise token.RequireTokenEnv.
 //
 // Both, not the variable alone. keploy run natively as root inside a CI pod
 // starts its agent without sudo, so that agent inherits the variable too — and
