@@ -537,9 +537,11 @@ func (m *MockManager) ClaimOnce(key string) bool {
 }
 
 var (
-	_ integrations.MockMemDb = (*MockManager)(nil)
-	_ integrations.MockMemDb = (*roundScope)(nil)
-	_ integrations.MockMemDb = (*heldScope)(nil)
+	_ integrations.MockMemDb           = (*MockManager)(nil)
+	_ integrations.MockMemDb           = (*roundScope)(nil)
+	_ integrations.MockMemDb           = (*heldScope)(nil)
+	_ integrations.StartupServeTracker = (*roundScope)(nil)
+	_ integrations.StartupServeTracker = (*heldScope)(nil)
 )
 
 // roundGuard is a take checked against a snapshot's round (at): refused, and

@@ -91,29 +91,106 @@ func TestResponsePayloadDigest(t *testing.T) {
 		}
 	})
 
-	t.Run("spilled response uses precomputed digest without hydrating", func(t *testing.T) {
+	t.Run("SetSpilled attaches hydrator and meta in one call and survives HydrateResponse", func(t *testing.T) {
 		raw := []byte("large-spilled-payload-bytes")
 		wantSum := sha256.Sum256(raw)
-		hydrated := false
+		hydrateCalls := 0
 		m := &Mock{Name: "mock-spilled", Kind: HTTP}
-		m.SetResponseHydrator(func() (*HTTPResp, []MongoResponse, error) {
-			hydrated = true
+		m.SetSpilled(func() (*HTTPResp, []MongoResponse, error) {
+			hydrateCalls++
 			return &HTTPResp{StatusCode: 200, Body: string(raw)}, nil, nil
-		})
-		m.SetResponseDigest(int64(len(raw)), wantSum)
+		}, int64(len(raw)), wantSum)
 
 		for label, target := range map[string]*Mock{
 			"original":    m,
 			"shallowCopy": m.ShallowCopy(),
 			"deepCopy":    m.DeepCopy(),
 		} {
-			n, sum := ResponsePayloadDigest(target)
-			if hydrated {
+			if !target.HasSpilledResponse() {
+				t.Fatalf("%s: expected HasSpilledResponse=true", label)
+			}
+			n, sum, ok := target.ResponseDigest()
+			if !ok || n != int64(len(raw)) || sum != wantSum {
+				t.Fatalf("%s: ResponseDigest() = (%d, %x, %v), want (%d, %x, true)", label, n, sum, ok, len(raw), wantSum)
+			}
+			n2, sum2 := ResponsePayloadDigest(target)
+			if hydrateCalls != 0 {
 				t.Fatalf("%s: ResponsePayloadDigest invoked hydrator", label)
 			}
-			if n != int64(len(raw)) || sum != wantSum {
-				t.Fatalf("%s: got (%d, %x), want (%d, %x)", label, n, sum, len(raw), wantSum)
+			if n2 != int64(len(raw)) || sum2 != wantSum {
+				t.Fatalf("%s: ResponsePayloadDigest() = (%d, %x), want (%d, %x)", label, n2, sum2, len(raw), wantSum)
 			}
+		}
+
+		// Hydrating a ShallowCopy must clear its hydrator while preserving
+		// precomputed metadata (S2) and leaving the original sibling untouched.
+		cp := m.ShallowCopy()
+		if err := cp.HydrateResponse(); err != nil {
+			t.Fatalf("HydrateResponse: %v", err)
+		}
+		if hydrateCalls != 1 {
+			t.Fatalf("hydrateCalls = %d, want 1", hydrateCalls)
+		}
+		if cp.HasSpilledResponse() {
+			t.Fatal("hydrated copy still reports HasSpilledResponse=true")
+		}
+		if !m.HasSpilledResponse() {
+			t.Fatal("hydrating a ShallowCopy mutated the original mock's spilled state")
+		}
+		if n, sum, ok := cp.ResponseDigest(); !ok || n != int64(len(raw)) || sum != wantSum {
+			t.Fatalf("hydrated copy lost precomputed ResponseDigest: got (%d, %x, %v), want (%d, %x, true)",
+				n, sum, ok, len(raw), wantSum)
+		}
+		if n, sum := ResponsePayloadDigest(cp); n != int64(len(raw)) || sum != wantSum {
+			t.Fatalf("ResponsePayloadDigest on hydrated copy = (%d, %x), want (%d, %x)", n, sum, len(raw), wantSum)
+		}
+	})
+}
+
+func TestRecordedResponseBytes(t *testing.T) {
+	t.Run("http and http2", func(t *testing.T) {
+		m1 := &Mock{Kind: HTTP, Spec: MockSpec{HTTPResp: &HTTPResp{Body: "abcdef"}}}
+		if n, ok := RecordedResponseBytes(m1); !ok || n != 6 {
+			t.Fatalf("HTTP RecordedResponseBytes = (%d, %v), want (6, true)", n, ok)
+		}
+		m2 := &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Resp: &HTTP2Resp{Body: "123456789"}}}
+		if n, ok := RecordedResponseBytes(m2); !ok || n != 9 {
+			t.Fatalf("HTTP2 RecordedResponseBytes = (%d, %v), want (9, true)", n, ok)
+		}
+	})
+
+	t.Run("generic utf8 and binary padding variants", func(t *testing.T) {
+		for _, bin := range [][]byte{{1}, {1, 2}, {1, 2, 3}, {1, 2, 3, 4}} {
+			m := &Mock{
+				Kind: GENERIC,
+				Spec: MockSpec{
+					GenericResponses: []Payload{
+						{Origin: FromServer, Message: []OutputBinary{
+							{Type: String, Data: "OK"},
+							{Type: "binary", Data: base64.StdEncoding.EncodeToString(bin)},
+						}},
+					},
+				},
+			}
+			want := int64(2 + len(bin))
+			if n, ok := RecordedResponseBytes(m); !ok || n != want {
+				t.Fatalf("bin len %d: RecordedResponseBytes = (%d, %v), want (%d, true)", len(bin), n, ok, want)
+			}
+		}
+	})
+
+	t.Run("resident mongo returns unknown without marshaling; spilled returns precomputed", func(t *testing.T) {
+		resident := &Mock{
+			Kind: Mongo,
+			Spec: MockSpec{MongoResponses: []MongoResponse{{}}},
+		}
+		if _, ok := RecordedResponseBytes(resident); ok {
+			t.Fatal("resident Mongo should return known=false without json.Marshal")
+		}
+		spilled := &Mock{Kind: Mongo}
+		spilled.SetResponseDigest(4096, sha256.Sum256([]byte("mongo")))
+		if n, ok := RecordedResponseBytes(spilled); !ok || n != 4096 {
+			t.Fatalf("spilled Mongo RecordedResponseBytes = (%d, %v), want (4096, true)", n, ok)
 		}
 	})
 }
