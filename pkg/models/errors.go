@@ -384,14 +384,17 @@ type MockMismatchReport struct {
 	// (integrations.SetEndFiler). Such a call may have been made in a test
 	// or between two (UnmatchedCall.Held).
 	HeldPastWindow bool
-	// Background says, under either switch, the parser found the call the
-	// same request as one of the set's background recordings (the set's
-	// worker: or startup: mocks in mappings.yaml), apart from the places its
-	// matcher reads as noise or as a read of the application's clock: one
-	// more run of the application's own background work, a poll on a timer,
-	// that no recording was left to answer. Its miss is listed, and counts
-	// against no test (UnmatchedCall.Background).
+	// Background says, under either switch, the call is background work that
+	// counts against no test (UnmatchedCall.Background): either the parser
+	// found it the same request as one of the set's background recordings
+	// (mappings.yaml worker: or startup:, BackgroundRule == ""), or a
+	// declared keploy.yml mock.rules kind: background match spec classified
+	// it when no recording answered it (BackgroundRule names that rule ID).
 	Background bool
+	// BackgroundRule names the keploy.yml mock.rules (kind: background) rule
+	// ID that classified this miss when no background recording answered it;
+	// "" for a recording-matched background miss or a non-background miss.
+	BackgroundRule string
 	// BackgroundBound, of a Background miss, names each place at which the
 	// call differs from its background recording only by a value the call's
 	// own test bound before it (BackgroundBinding). Empty when the call is

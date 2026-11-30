@@ -251,8 +251,8 @@ type Proxy struct {
 	// SetBackgroundMissClassifier (e.g. declared kind: background match specs
 	// that captured 0 recordings at record time). Consulted in
 	// sendMockNotFoundErrorFrom only on misses not already classified as
-	// Background.
-	bgMissClassifier atomic.Pointer[func(*models.MockMismatchReport) bool]
+	// Background; returns the matching rule ID ("" = not background).
+	bgMissClassifier atomic.Pointer[func(*models.MockMismatchReport) string]
 	// captureMu serializes the drain goroutine's routing decision (read
 	// activeTestErrors, then add) against BeginTestErrorCapture / GetMockErrors
 	// opening or closing the window. Without it, the goroutine could add a miss
@@ -7101,9 +7101,11 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 					Given:                 parserErr.MismatchReport.Given,
 					VariableWhy:           parserErr.MismatchReport.VariableWhy,
 					NotOwned:              parserErr.MismatchReport.NotOwned,
-					// The same request as a set background recording:
-					// listed, counted against no test.
-					Background: parserErr.MismatchReport.Background,
+					// The same request as a set background recording or a
+					// declared kind: background rule: listed, counted against
+					// no test.
+					Background:     parserErr.MismatchReport.Background,
+					BackgroundRule: parserErr.MismatchReport.BackgroundRule,
 					// Of a background miss, the places it differs from
 					// its recording only by its test's bound values.
 					BackgroundBound: slices.Clone(parserErr.MismatchReport.BackgroundBound),
@@ -7497,19 +7499,35 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	// Background by a recorded worker:/startup: mock, consult the registered
 	// classifier (e.g. declared kind: background rules with 0 recordings).
 	// Never overrides answered calls, trailing calls, another test's owned
-	// recording, an open test's own extra call, or empty no-request closes.
+	// recording, an open test's own extra call, empty no-request closes, or a
+	// miss whose closest mock is the open test's own recording (Row A).
 	if r := proxyErr.MismatchReport; r != nil &&
 		r.Answer == "" &&
 		!r.Background &&
 		r.TrailsOf == "" &&
 		!r.NotOwned &&
 		r.MatchPhase != models.MatchPhaseNoRequest &&
-		proxyErr.MissKind != models.MissExtraCall &&
 		r.MissKind != models.MissExtraCall {
-		if p.classifyDeclaredBackground(r) {
-			stamped := *r
-			stamped.Background = true
-			proxyErr.MismatchReport = &stamped
+		closestIsOwnTest := r.ClosestMock != "" && !r.ClosestOnAnotherRoute && (m == nil || !m.isBackgroundMockName(r.ClosestMock))
+		if !closestIsOwnTest {
+			forMatch := *r
+			if forMatch.ClosestMock != "" && !forMatch.ClosestOnAnotherRoute {
+				// ClosestMock is a background recording (verified above);
+				// clear it on the classifier input copy so the classifier's
+				// own Row-A guard allows it while the stamped report keeps
+				// ClosestMock intact.
+				forMatch.ClosestMock = ""
+			}
+			if ruleID := p.classifyDeclaredBackground(&forMatch); ruleID != "" {
+				stamped := *r
+				stamped.Background = true
+				stamped.BackgroundRule = ruleID
+				proxyErr.MismatchReport = &stamped
+			} else if forMatch.NextSteps != r.NextSteps {
+				stamped := *r
+				stamped.NextSteps = forMatch.NextSteps
+				proxyErr.MismatchReport = &stamped
+			}
 		}
 	}
 	// Single, protocol-agnostic mock-mismatch log. EVERY parser's MockOutgoing
@@ -7565,6 +7583,9 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		// "not established", which is the truth.
 		if r.DestinationScope != models.DestinationScopeUnknown {
 			fields = append(fields, zap.String("destination_scope", r.DestinationScope))
+		}
+		if r.BackgroundRule != "" {
+			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
 		}
 		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {

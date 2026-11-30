@@ -319,3 +319,49 @@ func TestRenderUnmatchedCalls_NamesTheTrailedTestThatBoundAPlace(t *testing.T) {
 		}
 	}
 }
+
+// A miss classified by a declared keploy.yml mock.rules entry (BackgroundRule != "")
+// is rendered apart from recording-matched background misses, naming the rule ID
+// and never claiming it matched a recording in mappings.yaml.
+func TestRenderUnmatchedCalls_DeclaredBackgroundRuleRenderedApart(t *testing.T) {
+	declared := models.UnmatchedCall{
+		Protocol:       "MongoDB",
+		ActualSummary:  "listIndexes on uiTestSetJoins",
+		MatchPhase:     models.MatchPhaseNoMocks,
+		Background:     true,
+		BackgroundRule: "ui-join-backfill-list-indexes",
+	}
+	var sb strings.Builder
+	renderUnmatchedCalls(&sb, models.TestResult{FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{declared}}})
+	out := sb.String()
+	wantLine := "  listIndexes on uiTestSetJoins: classified by keploy.yml mock.rules ui-join-backfill-list-indexes (kind: background; no recording answered it)\n"
+	if !strings.Contains(out, "=== 1 DECLARED BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===") {
+		t.Fatalf("missing declared background heading:\n%s", out)
+	}
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("missing declared rule attribution line %q:\n%s", wantLine, out)
+	}
+	if strings.Contains(out, "same request as a recording of the set's background") || strings.Contains(out, "likely root cause") {
+		t.Fatalf("declared background miss must not print mappings.yaml recording text or root-cause heading:\n%s", out)
+	}
+
+	// Sanitized() preserves BackgroundRule so evidence reports render the rule ID too.
+	sb.Reset()
+	renderUnmatchedCalls(&sb, models.TestResult{FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{declared.Sanitized()}}})
+	if sanOut := sb.String(); !strings.Contains(sanOut, "classified by keploy.yml mock.rules ui-join-backfill-list-indexes (kind: background; no recording answered it)") {
+		t.Fatalf("sanitized declared background miss lost rule attribution:\n%s", sanOut)
+	}
+
+	// Mixed own, recorded background, and declared background render in three distinct blocks.
+	own := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "find on users", MatchPhase: models.MatchPhaseBody}
+	recorded := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "findAndModify ptw_endpoints", MatchPhase: models.MatchPhaseBody, Background: true}
+	sb.Reset()
+	renderUnmatchedCalls(&sb, models.TestResult{FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{declared, own, recorded}}})
+	mixed := sb.String()
+	idxOwn := strings.Index(mixed, "likely root cause")
+	idxRec := strings.Index(mixed, "=== 1 BACKGROUND CALL(S)")
+	idxDec := strings.Index(mixed, "=== 1 DECLARED BACKGROUND CALL(S)")
+	if idxOwn < 0 || idxRec < 0 || idxDec < 0 || idxOwn >= idxRec || idxRec >= idxDec {
+		t.Fatalf("expected own -> recorded background -> declared background blocks:\n%s", mixed)
+	}
+}
