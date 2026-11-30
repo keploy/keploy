@@ -7830,9 +7830,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	prune, pruneRefusal := shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 	// A prune that runs past tests that got no answer, or past failing/obsolete
-	// tests on the PreserveFailedMocks=false path, keeps each one's own mocks
+	// tests (whether PreserveFailedMocks is false or a hook marked a passing
+	// test FAILED/OBSOLETE after the loop), keeps each one's own mocks
 	// (holdNoAnswerAndFailedMocks), read only now that nothing else refuses it.
-	// On the PreserveFailedMocks=false path, lax or unsaid mock-window modes
+	// When failing/obsolete tests need holding, lax or unsaid mock-window modes
 	// cannot safely name out-of-window unstated mocks promoted to the session
 	// pool, so pruning refuses with "failed_unheld". When any hold cannot be
 	// built, the whole set is preserved.
@@ -7853,7 +7854,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			} else {
 				failedHoldErr = fmt.Errorf("found an unnamed failing/obsolete test result row without a TestCaseID")
 			}
-			failedHoldNextStep = "an unnamed test failure or hook relabel could not be matched to a test case ID; inspect BeforeTestResult hooks or test result rows and re-run"
+			failedHoldNextStep = "the run counted a failing or obsolete test without a matching named result row; inspect the test report for missing or unnamed test case entries, or re-run once the failure is resolved"
 			pruneIn.failedUnheld = true
 			prune, pruneRefusal = shouldPrune(r.removeUnusedMocks(), r.instrument, pruneIn)
 		case len(failedHoldTests) > 0 && !agentWinKnown:
@@ -10157,10 +10158,11 @@ func pruneInputUntrustworthy(success int, appUnreachable bool) bool {
 //     It is no evidence of a loss, so it comes after the rules that name what
 //     did go wrong: an agent stopped mid-run loses the count too, and the
 //     stop (not_every_test_got_a_verdict) is what the line must say.
-//   - failed_unheld: PreserveFailedMocks is false, at least one test failed or
-//     was obsolete, and its mocks could not be held safely (lax mock-window
-//     mode, an unaccounted failure, a missing recorded window, or an unreadable
-//     mock file).
+//   - failed_unheld: pruning was not otherwise skipped (e.g. PreserveFailedMocks
+//     is false, or a post-loop hook marked a passing row FAILED/OBSOLETE), at
+//     least one failing or obsolete test needed holding, and its mocks could not
+//     be held safely (lax or unsaid mock-window mode, an unaccounted failure, a
+//     missing recorded window, or an unreadable mock file).
 //   - app_unreachable, no_test_passed, preserve_failed_mocks: shouldSkipPruning.
 //
 // It exists as one function because the data-loss bug lives in this conjunction,

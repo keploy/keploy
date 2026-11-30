@@ -50,7 +50,7 @@ type testHold struct {
 //
 // carry is the run's carryOverAttribution, over testCases' recorded windows:
 // its schedule places the calls in flight and the carry-over mocks. agent is
-// how the agent said it served the set's windows (agentMockWindow): its
+// how the agent said it served the set's windows (agentMockWindowWithKnown): its
 // strict mock window mode and whether its load ran the carry-over lookahead
 // (serveWindowOf).
 func (r *Replayer) holdNoAnswerMocks(ctx context.Context, testSetID string, unanswered []string, testCases []*models.TestCase, carry *carryOverAttribution, agent models.MockWindowsSaid, mapped map[string][]models.MockEntry, consumers map[string][]string, keep map[string]models.MockState) ([]testHold, error) {
@@ -315,7 +315,7 @@ func heldFor(m *models.Mock, session bool, w pkg.ServeWindow) bool {
 // w's start says which calls were in flight, and the filter is not strict
 // per call, the mock manager filtering what it is handed.
 //
-// The window mode is the agent's, as it said it (agent, agentMockWindow),
+// The window mode is the agent's, as it said it (agent, agentMockWindowWithKnown),
 // with its own KEPLOY_STRICT_MOCK_WINDOW folded in (pkg.ServeWindow.Resolved),
 // never this process's env, which the agent's need not share. Its load runs
 // the carry-over lookahead (pkg.ServeWindow.Lookahead) when it said a load by
@@ -342,24 +342,20 @@ func serveWindowOf(sched *models.WindowSchedule, w models.TestWindow, agent mode
 	return sw
 }
 
-// agentMockWindow is how the agent said it served the set's windows
-// (pkg.MockWindowReader, models.MockWindowHeader): its strict mock window mode,
-// its own KEPLOY_STRICT_MOCK_WINDOW folded in, and whether its per-test load
-// ran the carry-over lookahead. Where it has not said, as an agent older than
-// the header, or an instrumentation that cannot ask, the mode that holds the
-// most: strict, with the lookahead. Never this process's env: sudo drops it on
+// agentMockWindowWithKnown returns how the agent said it served the set's
+// windows (pkg.MockWindowReader, models.MockWindowHeader): its strict mock
+// window mode (with its own KEPLOY_STRICT_MOCK_WINDOW folded in), whether its
+// per-test load ran the carry-over lookahead, and whether the agent actually
+// reported the header (ok == true). Never this process's env: sudo drops it on
 // the way to a native agent, a docker agent's container is not given it, and a
 // k8s-proxy agent runs in its own pod.
-func (r *Replayer) agentMockWindow() models.MockWindowsSaid {
-	said, _ := r.agentMockWindowWithKnown()
-	return said
-}
-
-// agentMockWindowWithKnown is agentMockWindow together with whether the agent
-// actually reported its mock-window mode (ok == true). On the failed-test hold
-// path, an unsaid mode (ok == false) must fail closed rather than assume strict
-// because a lax agent that did not send the header would otherwise lose
-// lax-promoted out-of-window mocks.
+//
+// Where the agent has not said (ok == false, as an agent older than the header
+// or an instrumentation that cannot ask), it returns the mode that holds the
+// most for unanswered tests (strict with lookahead), while the failed-test hold
+// path checks ok == false and fails closed rather than assuming strict so a lax
+// agent that did not send the header cannot lose lax-promoted out-of-window
+// mocks.
 func (r *Replayer) agentMockWindowWithKnown() (models.MockWindowsSaid, bool) {
 	if mr, ok := r.instrumentation.(pkg.MockWindowReader); ok {
 		if said, ok := mr.AgentMockWindow(); ok {
