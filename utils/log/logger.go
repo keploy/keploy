@@ -44,7 +44,30 @@ var Emoji = "\U0001F430" + " Keploy:"
 var (
 	primarySinkMu sync.Mutex
 	primarySink   *os.File
+	debugSampling debugSamplingConfig
 )
+
+type debugSamplingConfig struct {
+	tick       time.Duration
+	first      int
+	thereafter int
+}
+
+func (c debugSamplingConfig) enabled() bool {
+	return c.tick > 0 && c.first > 0
+}
+
+func loadDebugSampling() debugSamplingConfig {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	return debugSampling
+}
+
+func setDebugSampling(cfg debugSamplingConfig) {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	debugSampling = cfg
+}
 
 // setPrimarySink records the console destination for subsequent logger
 // rebuilds. Not exported: the sink must only ever move as a side effect of a
@@ -99,6 +122,7 @@ func TestOnlyResetSink() {
 	primarySinkMu.Lock()
 	defer primarySinkMu.Unlock()
 	primarySink = nil
+	debugSampling = debugSamplingConfig{}
 	LogCfg = defaultLogCfg()
 }
 
@@ -452,6 +476,90 @@ func defaultLogCfg() zap.Config {
 	return cfg
 }
 
+// debugSamplingCore wraps a zapcore.Core so that only DebugLevel entries pass
+// through zap's per-message sampler; InfoLevel and above always go straight to
+// the underlying core unsampled. Wrapping outside redactingCore means dropped
+// hot-path Debug lines skip both redaction and encoding completely.
+type debugSamplingCore struct {
+	raw     zapcore.Core
+	sampled zapcore.Core
+}
+
+// WrapDebugSampling returns a core that samples DebugLevel entries (first per
+// tick, then 1 in thereafter; thereafter == 0 drops all further Debug entries
+// in the tick) while passing InfoLevel and above unsampled. Non-positive tick
+// or first returns core unchanged.
+func WrapDebugSampling(core zapcore.Core, tick time.Duration, first, thereafter int) zapcore.Core {
+	if core == nil || tick <= 0 || first <= 0 {
+		return core
+	}
+	if thereafter < 0 {
+		thereafter = 0
+	}
+	return &debugSamplingCore{
+		raw:     core,
+		sampled: zapcore.NewSamplerWithOptions(core, tick, first, thereafter),
+	}
+}
+
+func (c *debugSamplingCore) Enabled(lvl zapcore.Level) bool {
+	return c.raw.Enabled(lvl)
+}
+
+func (c *debugSamplingCore) With(fields []zapcore.Field) zapcore.Core {
+	return &debugSamplingCore{
+		raw:     c.raw.With(fields),
+		sampled: c.sampled.With(fields),
+	}
+}
+
+func (c *debugSamplingCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if ent.Level == zapcore.DebugLevel {
+		return c.sampled.Check(ent, ce)
+	}
+	return c.raw.Check(ent, ce)
+}
+
+func (c *debugSamplingCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	return c.raw.Write(ent, fields)
+}
+
+func (c *debugSamplingCore) Sync() error {
+	return c.raw.Sync()
+}
+
+// wrapPrimaryCore wraps a console core with redaction and, when configured via
+// EnableDebugSampling, Debug-only sampling outside redaction so dropped Debug
+// entries pay neither redaction nor encoding cost. The debug file sink uses
+// newRedactingCore directly so file capture remains unsampled up to its cap.
+func wrapPrimaryCore(core zapcore.Core) zapcore.Core {
+	rc := newRedactingCore(core)
+	cfg := loadDebugSampling()
+	if !cfg.enabled() {
+		return rc
+	}
+	return WrapDebugSampling(rc, cfg.tick, cfg.first, cfg.thereafter)
+}
+
+// EnableDebugSampling configures per-message sampling for DebugLevel entries on
+// the console core and rebuilds the logger. InfoLevel and above are never
+// sampled. Passing tick <= 0 or first <= 0 disables sampling. The setting is
+// preserved across subsequent logger rebuilds (ChangeLogLevel, AddMode,
+// RedirectToStderr, ChangeColorEncoding).
+func EnableDebugSampling(tick time.Duration, first, thereafter int) (*zap.Logger, error) {
+	ensureLogCfg()
+	if tick <= 0 || first <= 0 {
+		setDebugSampling(debugSamplingConfig{})
+	} else {
+		if thereafter < 0 {
+			thereafter = 0
+		}
+		setDebugSampling(debugSamplingConfig{tick: tick, first: first, thereafter: thereafter})
+	}
+	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
+	return reattachDebugFileSink(zap.New(wrapPrimaryCore(core))), nil
+}
+
 // consoleCore builds the core of every logger this package makes: the console
 // encoder cfg asks for — the plain one once ChangeColorEncoding has set
 // --disable-ansi's "console" encoding, the ANSI one otherwise — writing to ws
@@ -537,7 +645,7 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 	// Build the core with our custom encoder
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	if refused != nil && logFile != nil {
 		logger.Info("this agent keeps a log of its own", zap.String("logs", logFile.Name()))
 	}
@@ -586,7 +694,7 @@ func ChangeLogLevel(level zapcore.Level) (*zap.Logger, error) {
 	// Use our custom encoder when building
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := reattachDebugFileSink(zap.New(newRedactingCore(core)))
+	logger := reattachDebugFileSink(zap.New(wrapPrimaryCore(core)))
 	if level == zap.DebugLevel {
 		for _, n := range takeLogFileNotes() {
 			logger.Debug(n.msg, zap.String("reason", n.reason))
@@ -636,7 +744,7 @@ func RedirectToStderr() (*zap.Logger, error) {
 	setPrimarySink(os.Stderr)
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	return reattachDebugFileSink(logger), nil
 }
 
@@ -647,7 +755,7 @@ func AddMode(mode string) (*zap.Logger, error) {
 
 	core := consoleCoreWithPrefix(cfg, primarySyncer(), cfg.Level, prefix)
 
-	logger := zap.New(newRedactingCore(core))
+	logger := zap.New(wrapPrimaryCore(core))
 	return reattachDebugFileSinkWithPrefix(logger, prefix), nil
 }
 
@@ -666,7 +774,7 @@ func ChangeColorEncoding() (*zap.Logger, error) {
 	// --disable-ansi mode and non-string zap fields (Any/Binary/Reflect)
 	// would leak from that path.
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
-	return reattachDebugFileSink(zap.New(newRedactingCore(core))), nil
+	return reattachDebugFileSink(zap.New(wrapPrimaryCore(core))), nil
 }
 
 // cappedWriteSyncer wraps a WriteSyncer and stops accepting bytes once
