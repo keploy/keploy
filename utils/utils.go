@@ -3153,6 +3153,46 @@ func AddToGitIgnore(logger *zap.Logger, path string, ignoreString string) error 
 	return nil
 }
 
+// gitRepoEnvVars are git environment variables that override repository
+// discovery even when `-C dir` is passed (for example when keploy runs
+// inside a git hook such as pre-commit or pre-push, which exports GIT_DIR).
+var gitRepoEnvVars = []string{
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_CEILING_DIRECTORIES",
+	"GIT_NAMESPACE",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+}
+
+// stripGitRepoEnv returns a copy of env with gitRepoEnvVars removed
+// (case-insensitively on the variable name) so `git -C dir` always discovers
+// the repository containing dir rather than an unrelated repo from the
+// caller's environment.
+func stripGitRepoEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if ok && isGitRepoEnvVar(name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func isGitRepoEnvVar(name string) bool {
+	for _, v := range gitRepoEnvVars {
+		if strings.EqualFold(name, v) {
+			return true
+		}
+	}
+	return false
+}
+
 // GitIgnores reports whether git ignores path, a path inside dir (relative
 // to dir, or absolute), as `git add` would read it: by every .gitignore that
 // applies, a later entry that un-ignores it (a "!*.yaml") included, the
@@ -3172,6 +3212,7 @@ func GitIgnores(dir, path string) (ignored, known bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, git, "-C", dir, "check-ignore", "-q", "--", path)
+	cmd.Env = stripGitRepoEnv(os.Environ())
 	cmd.SysProcAttr = asInvokingUser()
 	err = cmd.Run()
 	if err == nil {
