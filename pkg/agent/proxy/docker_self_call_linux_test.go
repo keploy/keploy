@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net"
 	"os"
@@ -82,14 +83,16 @@ func childPongServer(t *testing.T) (port uint32, pid int) {
 
 // In a proven Docker mock run the app shares the agent's network and PID
 // namespaces, and the CLI's pid (appPID) is not one of that namespace: a
-// local listener of a process other than the agent is the app's own, and a
-// call to it is the app calling itself, relayed live, never mocked. Before,
-// the Docker agent never looked (refusesLocal), so a readiness probe to the
-// app's own port was served the recording's answer before the app listened.
+// local listener of a process in the app container's cgroup (G1 run
+// membership, and not the agent) is the app's own, and a call to it is the
+// app calling itself, relayed live, never mocked. Before, the Docker agent
+// never looked (refusesLocal), so a readiness probe to the app's own port was
+// served the recording's answer before the app listened.
 func TestDockerProvenRelaysTheAppsOwnListener(t *testing.T) {
 	p, _ := provenTreeProxy(t)
 	p.IsDocker, p.appPID = true, 1 // the CLI's pid, of another namespace
 	port, pid := childPongServer(t)
+	p.SetRunMemberChecker(func(_ context.Context, got int) bool { return got == pid })
 	if got := p.treeListenerAt(ipv4Dest(t, "127.0.0.1:"+itoa(port))); got != (treeListener{owner: pid, found: true}) {
 		t.Fatalf("treeListenerAt = %+v, want the app's process %d", got, pid)
 	}
@@ -99,11 +102,48 @@ func TestDockerProvenRelaysTheAppsOwnListener(t *testing.T) {
 	}
 }
 
+// A compose sidecar sharing the app container's network and PID namespaces
+// (network_mode: service:<app> + pid: service:<app>) is not the agent, but its
+// process sits outside the app container's cgroup (G1 membership says false):
+// it must stay on the mock path and be listed as a dependency rather than
+// relayed live. When no membership checker is installed, Docker mode likewise
+// fails closed.
+func TestDockerProvenMocksSidecarOutsideAppCgroup(t *testing.T) {
+	t.Run("sidecar-outside-app-cgroup-stays-mocked", func(t *testing.T) {
+		p, _ := provenTreeProxy(t)
+		p.IsDocker, p.appPID = true, 1
+		port, sidecarPID := childPongServer(t)
+		var asked []int
+		p.SetRunMemberChecker(func(_ context.Context, got int) bool {
+			asked = append(asked, got)
+			return false
+		})
+		served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
+		if served || outside == nil {
+			t.Fatalf("sidecar listener (pid %d): served=%v outside=%+v, want mocked and listed", sidecarPID, served, outside)
+		}
+		if len(asked) == 0 || asked[0] != sidecarPID {
+			t.Fatalf("run-member checker asked %v, want sidecar pid %d", asked, sidecarPID)
+		}
+	})
+
+	t.Run("no-membership-checker-fails-closed", func(t *testing.T) {
+		p, _ := provenTreeProxy(t)
+		p.IsDocker, p.appPID = true, 1
+		port, _ := childPongServer(t)
+		served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
+		if served || outside == nil {
+			t.Fatalf("without run-member checker: served=%v outside=%+v, want fail-closed mock path", served, outside)
+		}
+	})
+}
+
 // The agent's own listener is not the app's: listed and mocked as a
 // dependency, as natively a listener outside the run's tree is.
 func TestDockerProvenMocksTheAgentsOwnListener(t *testing.T) {
 	p, _ := provenTreeProxy(t)
 	p.IsDocker, p.appPID = true, 1
+	p.SetRunMemberChecker(func(_ context.Context, _ int) bool { return true })
 	port := pingServer(t) // held by this process: the agent
 	served, _, outside := callTree(t, p, port, uint32(os.Getpid()))
 	if served || outside == nil {

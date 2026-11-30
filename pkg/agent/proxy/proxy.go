@@ -472,6 +472,10 @@ type Proxy struct {
 	// topology is told, under the proven switch, where the run's calls to
 	// local listeners went (SetTopologySink).
 	topology atomic.Pointer[topologyBox]
+	// runMember checks, in Docker mock mode, whether a local listener's owning
+	// PID belongs to the app container's run membership (G1 cgroup check), set
+	// via SetRunMemberChecker.
+	runMember atomic.Pointer[runMemberBox]
 
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at
@@ -7752,6 +7756,31 @@ func (p *Proxy) closeDependencyConns() {
 // accepted pre, failed writing to it (a Gradle daemon to its test worker:
 // "Broken pipe"); dialed again, the listener saw a connection the caller
 // never made.
+// runMemberBox holds the Docker run-membership predicate in an atomic.Pointer.
+type runMemberBox struct {
+	check func(ctx context.Context, pid int) bool
+}
+
+// SetRunMemberChecker installs the predicate used in Docker mock mode to verify
+// that a local listener's owning PID belongs to the app container's cgroup
+// (G1 run membership), rather than a compose sidecar sharing netns and pidns.
+// Passing nil removes the checker (failing closed).
+func (p *Proxy) SetRunMemberChecker(fn func(ctx context.Context, pid int) bool) {
+	if fn == nil {
+		p.runMember.Store(nil)
+		return
+	}
+	p.runMember.Store(&runMemberBox{check: fn})
+}
+
+func (p *Proxy) isRunMember(ctx context.Context, pid int) bool {
+	b := p.runMember.Load()
+	if b == nil || b.check == nil {
+		return false
+	}
+	return b.check(ctx, pid)
+}
+
 func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *agent.NetworkAddress, dstAddr string, conn string, pre *util.Predialed, held treeListener) (served bool, outside *models.MockedRow, err error) {
 	if !p.refusesLocal() {
 		return false, nil, nil
@@ -7788,10 +7817,12 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 	inTree := owner != 0 && descends(owner, int(p.appPID))
 	if p.IsDocker {
 		// In Docker mock mode the app container shares the agent's PID and
-		// network namespaces; any local listener owned by a process other than
-		// the agent itself belongs to the app container (e.g. a dev server
-		// started by the test runner).
-		inTree = owner != 0 && owner != os.Getpid()
+		// network namespaces, and a compose sidecar may share them too
+		// (network_mode: service:<app> + pid: service:<app>). Relay live
+		// only when the listener's owner is not the agent and belongs to the
+		// app container's cgroup (G1 run membership); fail closed otherwise
+		// so sidecars stay mocked as dependencies.
+		inTree = owner != 0 && owner != os.Getpid() && p.isRunMember(ctx, owner)
 	}
 	if !inTree {
 		p.logger.Debug("the destination is not a process the test command started", zap.String("destination", dstAddr), zap.Int("owner", owner), zap.Bool("listening", listening))

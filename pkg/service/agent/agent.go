@@ -329,6 +329,12 @@ func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client
 	if s, ok := proxy.(topologySinkSetter); ok {
 		s.SetTopologySink(instrumentation)
 	}
+	// In Docker mock mode, require a local listener's owning PID to belong to
+	// the app container's run membership (G1 cgroup check) before relaying
+	// self-calls live, so compose sidecars sharing netns+pid stay mocked.
+	if s, ok := proxy.(runMemberCheckerSetter); ok {
+		s.SetRunMemberChecker(instrumentation.holdsProcessInRun)
+	}
 	coreAgent.RegisterIncomingProxy(ip)
 	// Propagate the connection-pool idle retention from config into
 	// the MockManager package default. Reset unconditionally — whether
