@@ -34,12 +34,20 @@ const (
 // shownCommand is a MySQL command as the view takes it: its type, its
 // statement, and its bound values (an EXECUTE's) or query attributes (a
 // COM_QUERY's). A recorded command keeps no query attribute's value
-// (keepParams): the view never shows one.
+// (keepParams): the view never shows one. unknown is what the view shows in
+// place of the statement of an EXECUTE whose statement is not known: the
+// live connection never prepared it here (a statement cached by the driver
+// across a reconnect), or the recording lost its PREPARE.
 type shownCommand struct {
 	cmdType   string
 	statement string
+	unknown   string
 	params    []mysql.Parameter
 }
+
+// pastCutMark ends the live statement line when the two statements differ
+// only past the bytes the view shows of them.
+const pastCutMark = " (differs past what is shown)"
 
 // namedForView is the recording the view shows beside the live command, of
 // those a miss names, and the statement the scan resolved for it: the
@@ -98,11 +106,16 @@ func (m *mockMiss) wholeRequests(req mysql.Request, decodeCtx *wire.DecodeContex
 			sensitive[i] = true
 		}
 	}
-	received = places.rendered(live, sensitive)
+	liveSQL, liveWhole := places.statementLine(live)
 	if !recOK {
-		return "", received
+		return "", places.rendered(live, liveSQL, sensitive)
 	}
-	closest = places.rendered(recorded, sensitive)
+	recSQL, recWhole := places.statementLine(recorded)
+	if liveSQL == recSQL && liveWhole != recWhole {
+		liveSQL += pastCutMark
+	}
+	received = places.rendered(live, liveSQL, sensitive)
+	closest = places.rendered(recorded, recSQL, sensitive)
 	if closest == received {
 		return "", received
 	}
@@ -131,6 +144,9 @@ func liveShown(req mysql.Request, decodeCtx *wire.DecodeContext) (shownCommand, 
 		if msg != nil {
 			if decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
 				c.statement = decodeCtx.StmtIDToQuery[msg.StatementID]
+			}
+			if c.statement == "" {
+				c.unknown = fmt.Sprintf("(statement not known: id %d)", msg.StatementID)
 			}
 			c.params = msg.Parameters
 		}
@@ -194,6 +210,9 @@ func recordedShown(mock *models.Mock, statement, liveType string) (shownCommand,
 		if statement == "" {
 			statement = req.StoredQuery()
 		}
+		if statement == "" {
+			c.unknown = "(statement not known)"
+		}
 	}
 	c.statement = statement
 	return c, c.statement != "" || len(c.params) > 0
@@ -221,8 +240,8 @@ func statementTemplate(sql string) string {
 	return extractQueryShape(sqlStatementIdentity(sql)).template
 }
 
-// rendered is c as the view shows it, by p: its type and statement on the
-// first line, then each bound value or query attribute on a line of its own,
+// rendered is c as the view shows it, by p: its type and statement (its
+// statementLine) on the first line, then each bound value or query attribute on a line of its own,
 // "param N: value (TYPE)" and "attribute NAME: [masked] (TYPE)". The view
 // lays the recorded command beside the live one line by line, so the clause
 // or the value that differs is the one it marks, and the CLI reads the first
@@ -232,9 +251,9 @@ func statementTemplate(sql string) string {
 // redacted it, when it is bound to a column whose name marks a credential
 // (sensitive, by position), or when it looks like one
 // (mismatch.LooksLikeSecretValue); so does such a literal of the statement.
-func (p redactedPlaces) rendered(c shownCommand, sensitive map[int]bool) string {
+func (p redactedPlaces) rendered(c shownCommand, statement string, sensitive map[int]bool) string {
 	var b strings.Builder
-	b.WriteString(strings.TrimSpace(c.cmdType + " " + p.shownSQL(c.statement)))
+	b.WriteString(strings.TrimSpace(c.cmdType + " " + statement))
 	shown := p.liveParams(c.params)
 	for i, prm := range shown {
 		if i == maxRenderedParams {
@@ -249,18 +268,24 @@ func (p redactedPlaces) rendered(c shownCommand, sensitive map[int]bool) string 
 	return b.String()
 }
 
-// shownSQL is the statement sql as the view shows it: redacted by p, each
-// literal bound to a column whose name marks a credential redacted, cut at
+// statementLine is c's statement as the view shows it (shown), and as it
+// reads uncut (whole), for telling two statements apart past the cut: its
+// note when the statement is not known, else redacted by p, each literal
+// bound to a column whose name marks a credential redacted, cut at
 // maxRenderedStatement bytes, with any credential written into it redacted,
 // on one line.
-func (p redactedPlaces) shownSQL(sql string) string {
-	s := redactSensitiveLiterals(p.liveStatement(sqlStatementIdentity(sql)))
+func (p redactedPlaces) statementLine(c shownCommand) (shown, whole string) {
+	if c.statement == "" {
+		return c.unknown, c.unknown
+	}
+	whole = redactSensitiveLiterals(p.liveStatement(sqlStatementIdentity(c.statement)))
+	s := whole
 	if len(s) > maxRenderedStatement+maxRenderedValue {
 		// Scanned no further than a little past the cut, so a credential
 		// that straddles the cut is still scanned whole.
 		s = s[:maxRenderedStatement+maxRenderedValue]
 	}
-	return truncate(layoutBreaks.Replace(mismatch.ScrubSecretsInText(s)), maxRenderedStatement)
+	return truncate(layoutBreaks.Replace(mismatch.ScrubSecretsInText(s)), maxRenderedStatement), whole
 }
 
 // layoutBreaks turns a statement's line breaks into spaces, valueBreaks a
@@ -428,7 +453,7 @@ func boundSlots(sql string) (slots []boundSlot, blank string, ok bool) {
 
 // sensitiveSlots are the slots of sql bound to a column whose name marks a
 // credential, of those the view shows: the literals of its first
-// maxRenderedStatement bytes (and a little past them, as shownSQL scans) and
+// maxRenderedStatement bytes (and a little past them, as statementLine scans) and
 // its first maxRenderedParams markers. sql is read once, left to right,
 // keeping which column each open parenthesis binds its values to: an
 // INSERT's VALUES tuple, by position; an IN list, or a call compared with a
@@ -461,11 +486,11 @@ func sensitiveSlots(sql string) []boundSlot {
 		next  int
 	)
 	window := func(i int) string { return blank[max(0, i-columnWindow):i] }
-	shownSQL := maxRenderedStatement + maxRenderedValue
+	scanned := maxRenderedStatement + maxRenderedValue
 	for i := 0; i < len(blank) && next < len(slots); i++ {
 		if s := slots[next]; s.start == i {
 			next++
-			if s.start > shownSQL && (s.marker < 0 || s.marker >= maxRenderedParams) {
+			if s.start > scanned && (s.marker < 0 || s.marker >= maxRenderedParams) {
 				if s.marker >= maxRenderedParams {
 					break // nothing after it is shown
 				}

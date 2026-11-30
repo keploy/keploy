@@ -2758,16 +2758,24 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 		// a request diff against it would mislead. The diff names the
 		// variable, the value it has in this test and the one the call sent.
 		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
-	case r.ClosestMockReq != "" && r.ReceivedReq != "":
-		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
-		// A MySQL request diff shows the bound values, not the noise paths
-		// a hint tells the reader to mark ("mark the listed field as noise,
+	case r.Protocol == "MySQL" && r.ClosestMockReq != "" && r.ReceivedReq != "":
+		// A MySQL command has its own renderer: the request-line one built
+		// for HTTP labels a statement "url" and wraps it, losing the word at
+		// the wrap, and a statement nearly always has spaces and runs long.
+		if !printCommandDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq) {
+			printFieldDiffsOrDiff(w, r)
+			break
+		}
+		// The command diff shows the bound values, not the noise paths a
+		// hint tells the reader to mark ("mark the listed field as noise,
 		// written as listed"): name them, or the hint points at nothing.
-		// The MySQL parser shows a request diff only of the recording its
-		// field diffs are of. An HTTP or a MongoDB diff shows its paths.
-		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 && r.Protocol == "MySQL" {
+		// The MySQL parser shows a command diff only of the recording its
+		// field diffs are of.
+		if paths := fieldDiffPaths(r.FieldDiffs); len(paths) > 0 {
 			_, _ = fmt.Fprintf(w, "  Fields that differ: %s\n", strings.Join(paths, ", "))
 		}
+	case r.ClosestMockReq != "" && r.ReceivedReq != "":
+		printRequestDiff(w, r.ClosestMock, r.ClosestMockReq, r.ReceivedReq)
 	case len(r.FieldDiffs) > 0:
 		printFieldDiffTable(w, r.FieldDiffs)
 	case r.Diff != "":
@@ -2777,6 +2785,110 @@ func printMismatchReport(w io.Writer, r *models.MockMismatchReport) {
 	if r.NextSteps != "" {
 		_, _ = fmt.Fprintf(w, "  Hint: %s\n", strings.ReplaceAll(r.NextSteps, "\n", " "))
 	}
+}
+
+// printFieldDiffsOrDiff prints r's field table, else its Diff: what a
+// report whose command diff reads alike still says about its miss.
+func printFieldDiffsOrDiff(w io.Writer, r *models.MockMismatchReport) {
+	switch {
+	case len(r.FieldDiffs) > 0:
+		printFieldDiffTable(w, r.FieldDiffs)
+	case r.Diff != "":
+		_, _ = fmt.Fprintf(w, "  Diff: %s\n", strings.ReplaceAll(r.Diff, "\n", " "))
+	}
+}
+
+// commandLines is a MySQL command as the MySQL parser renders it for a miss
+// report: "<TYPE> <statement>", then a "key: value" line per bound value
+// ("param N") or query attribute ("attribute NAME").
+type commandLines struct {
+	cmd, statement string
+	fields         []commandField
+}
+
+type commandField struct{ key, value string }
+
+// parseCommand reads a MySQL command as the MySQL parser renders it.
+func parseCommand(s string) commandLines {
+	lines := strings.Split(s, "\n")
+	var c commandLines
+	c.cmd, c.statement, _ = strings.Cut(lines[0], " ")
+	c.statement = strings.TrimSpace(c.statement)
+	for _, l := range lines[1:] {
+		k, v, _ := strings.Cut(l, ": ")
+		c.fields = append(c.fields, commandField{key: k, value: v})
+	}
+	return c
+}
+
+// printCommandDiff prints a MySQL miss's command diff: each line of the
+// recorded command (recorded, the report's ClosestMockReq) that differs from
+// the live one's (live, its ReceivedReq), whole, above it, under the label
+// of what it is: the command's type, its statement, a bound value or a query
+// attribute. A line is never wrapped (a word lost at a wrap may be the very
+// drift), lines keep their order (param 2 before param 10), and fields of
+// the same name are paired by their order, so none is lost. It reports
+// whether it printed any line: false when the two read alike.
+func printCommandDiff(w io.Writer, mockName, recorded, live string) bool {
+	rec, cur := parseCommand(recorded), parseCommand(live)
+	type row struct{ label, recorded, live string }
+	var rows []row
+	if rec.cmd != cur.cmd {
+		rows = append(rows, row{"command", rec.cmd, cur.cmd})
+	}
+	if rec.statement != cur.statement {
+		rows = append(rows, row{"statement", rec.statement, cur.statement})
+	}
+	byKey := func(fields []commandField) map[string][]string {
+		m := make(map[string][]string, len(fields))
+		for _, f := range fields {
+			m[f.key] = append(m[f.key], f.value)
+		}
+		return m
+	}
+	recBy, curBy := byKey(rec.fields), byKey(cur.fields)
+	var keys []string
+	seen := map[string]bool{}
+	for _, f := range append(append([]commandField{}, cur.fields...), rec.fields...) {
+		if !seen[f.key] {
+			seen[f.key] = true
+			keys = append(keys, f.key)
+		}
+	}
+	nth := func(vals []string, i int) string {
+		if i < len(vals) {
+			return vals[i]
+		}
+		return "(none)"
+	}
+	for _, k := range keys {
+		rv, cv := recBy[k], curBy[k]
+		for i := 0; i < max(len(rv), len(cv)); i++ {
+			if r, c := nth(rv, i), nth(cv, i); r != c {
+				label := k
+				if len(rv) > 1 || len(cv) > 1 {
+					label = fmt.Sprintf("%s (#%d)", k, i+1)
+				}
+				rows = append(rows, row{label, r, c})
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return false
+	}
+	if mockName == "" {
+		mockName = "the closest mock"
+	}
+	width := 0
+	for _, r := range rows {
+		width = max(width, len(r.label))
+	}
+	_, _ = fmt.Fprintf(w, "  Command diff against %s (- recorded, + this run):\n", mockName)
+	for _, r := range rows {
+		_, _ = fmt.Fprintf(w, "    %-*s  - %s\n", width, r.label, r.recorded)
+		_, _ = fmt.Fprintf(w, "    %-*s  + %s\n", width, "", r.live)
+	}
+	return true
 }
 
 // fieldDiffPaths are the paths of diffs, each once, in their order.

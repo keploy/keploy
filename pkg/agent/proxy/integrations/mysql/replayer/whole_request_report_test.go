@@ -389,3 +389,37 @@ func TestWholeRequestsShowEachValuesType(t *testing.T) {
 	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: 41 (LONGLONG unsigned)", closest)
 	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: NULL (NULL)", received)
 }
+
+// An EXECUTE whose statement is not known reads so, never as one that sent
+// no SQL: a live one the connection did not prepare here (a statement cached
+// by the driver across a reconnect), and a recording that lost its PREPARE.
+func TestWholeRequestsNameAStatementThatIsNotKnown(t *testing.T) {
+	miss := missNaming(mockOf(executeCmd(str("1"))), stmtByID, "COM_STMT_EXECUTE", redactedPlaces{})
+	closest, received := miss.wholeRequests(executeCmd(str("1")), &wire.DecodeContext{})
+	assert.Equal(t, "COM_STMT_EXECUTE (statement not known: id 7)\nparam 1: 1 (VAR_STRING)", received)
+	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: 1 (VAR_STRING)", closest)
+
+	miss = missNaming(mockOf(executeCmd(str("1"))), "", "COM_STMT_EXECUTE", redactedPlaces{})
+	closest, received = miss.wholeRequests(executeCmd(str("1")), execOf(stmtByID))
+	assert.Equal(t, "COM_STMT_EXECUTE (statement not known)\nparam 1: 1 (VAR_STRING)", closest)
+	assert.Equal(t, "COM_STMT_EXECUTE "+stmtByID+"\nparam 1: 1 (VAR_STRING)", received)
+}
+
+// Two statements that differ only past the bytes shown of them read alike
+// on the view's first line: the live one is marked, so a value that also
+// differs is not taken for the only difference.
+func TestWholeRequestsMarkAStatementThatDiffersPastTheCut(t *testing.T) {
+	head := "SELECT * FROM notes WHERE id = ? AND body = '" + strings.Repeat("x", maxRenderedStatement+maxRenderedValue)
+	recStmt, liveStmt := head+"a'", head+"b'"
+	miss := missNaming(mockOf(executeCmd(str("1"))), recStmt, "COM_STMT_EXECUTE", redactedPlaces{})
+	closest, received := miss.wholeRequests(executeCmd(str("2")), execOf(liveStmt))
+	recFirst, liveFirst := strings.Split(closest, "\n")[0], strings.Split(received, "\n")[0]
+	assert.True(t, strings.HasSuffix(liveFirst, pastCutMark), liveFirst[len(liveFirst)-60:])
+	assert.False(t, strings.HasSuffix(recFirst, pastCutMark))
+	assert.Equal(t, recFirst+pastCutMark, liveFirst)
+
+	// Statements that are the same carry no mark.
+	miss = missNaming(mockOf(executeCmd(str("1"))), recStmt, "COM_STMT_EXECUTE", redactedPlaces{})
+	_, received = miss.wholeRequests(executeCmd(str("2")), execOf(recStmt))
+	assert.NotContains(t, received, pastCutMark)
+}
