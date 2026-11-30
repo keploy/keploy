@@ -3102,21 +3102,27 @@ func (m *SyncMockManager) saySharedLoss(fields []zap.Field, left leftOut) {
 }
 
 // sayDrop says the n-th drop of its cause, naming the mock and why: the first
-// and every sendDropSampleRate-th aloud, the rest at Debug, an unread answer's
-// always at Debug, as it costs no test case. Stays terse so a stuck consumer's
-// goroutine does not drown in its own logging: a drainer can give up a whole
-// queue at once, so the fields are built only for a line that is logged. A
-// closed output is said at WARN, which a recording's stop is free to log, where
-// an overflow is an ERROR. Never called under outChanMu: a log write blocked on
-// I/O would hold up every path through it.
+// and every sendDropSampleRate-th aloud; unsampled drops (and unread answers,
+// n == 0) are counted only and write no log line at any level, so a --debug
+// agent under drop pressure does not flood its log with per-drop lines. Stays
+// terse so a stuck consumer's goroutine does not drown in its own logging: a
+// drainer can give up a whole queue at once, so the fields are built only for
+// a line that is logged. A closed output is said at WARN, which a recording's
+// stop is free to log, where an overflow is an ERROR. Never called under
+// outChanMu: a log write blocked on I/O would hold up every path through it.
 func (m *SyncMockManager) sayDrop(mock *models.Mock, why string, n uint64) {
+	if !sampled(n) {
+		return
+	}
 	const closedMsg = "syncMock: a mock was handed on after the recording's mock output had closed, or while none was set, and dropped: the recording does not hold it"
 	closed := why == string(MockDroppedOutputClosed)
-	level, msg := zapcore.DebugLevel, "syncMock: mock dropped on its way out of the agent"
+	var (
+		level zapcore.Level
+		msg   string
+	)
 	switch {
-	case !sampled(n):
 	case closed && n == 1:
-		level, msg = zapcore.WarnLevel, closedMsg+"; the session's first such drop: later ones are said at Debug except for the per-1024 sampled line"
+		level, msg = zapcore.WarnLevel, closedMsg+"; the session's first such drop: later ones are silent except for the per-1024 sampled line"
 	case closed:
 		level, msg = zapcore.WarnLevel, closedMsg
 	case n == 1:
