@@ -179,6 +179,17 @@ type mockMiss struct {
 	extraCall int
 }
 
+// String formats m's diagnostics without its ephemeral memoization pointers so
+// equal misses format identically regardless of whether slotCache or sensitive
+// has been populated.
+func (m mockMiss) String() string {
+	type missView mockMiss
+	v := missView(m)
+	v.sensitive = nil
+	v.slotCache = nil
+	return fmt.Sprintf("%+v", v)
+}
+
 // liveCommand is the live command msg as the miss's report shows it, by
 // its places and its sensitive values (sensitiveFor): its statement (an EXECUTE's prepared one, by decodeCtx) and
 // an EXECUTE's bound values, or a COM_STMT_SEND_LONG_DATA's parameter and
@@ -249,7 +260,8 @@ func unknownStatementsMiss(unknown []*models.Mock, instead *models.Mock, candida
 
 // formatExecParams renders bound parameter values for mismatch reports,
 // bounded per-value and overall so a blob param can't flood the report.
-// Credential-shaped values are redacted before the 48-byte display cut.
+// Credential-shaped values and JSON documents holding credential keys are
+// redacted before the 48-byte display cut.
 func formatExecParams(params []mysql.Parameter) string {
 	if len(params) == 0 {
 		return ""
@@ -262,9 +274,13 @@ func formatExecParams(params []mysql.Parameter) string {
 			// what makes it a secret (executeForLog).
 			v = maskedAttributeValue
 		}
-		s := boundedParamText(v)
+		s, truncated := boundedParamText(v)
 		if s != valueRedacted && mismatch.LooksLikeSecretValue(s) {
 			s = valueRedacted
+		} else if s != valueRedacted {
+			if redacted, changed := redactJSONValueIfSensitive(s, truncated); changed {
+				s = redacted
+			}
 		}
 		vals = append(vals, truncate(s, 48))
 	}

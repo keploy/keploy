@@ -681,9 +681,11 @@ func TestWholeRequestsFailClosedOnUnattributableAndUnparseableSQLShapes(t *testi
 	}
 }
 
-// SQL column sensitivity matches on word boundaries so non-credential columns
-// whose names happen to contain "auth" or "key" remain readable in diffs,
-// while actual credential columns are still redacted.
+// SQL column sensitivity uses a hybrid rule: unambiguous credential stems
+// match as substrings (catching compound, mixed-case and digit-suffixed names),
+// while short ambiguous tokens match on word boundaries (including camelCase
+// and digit boundaries), so non-credential columns such as author_id, keyword,
+// monkey and idempotency_key stay readable.
 func TestWholeRequestsUseWordBoundaryColumnMatching(t *testing.T) {
 	for _, stmt := range []string{
 		"SELECT id FROM posts WHERE author_id = ?",
@@ -703,11 +705,14 @@ func TestWholeRequestsUseWordBoundaryColumnMatching(t *testing.T) {
 	}
 
 	for _, col := range []string{
-		"password", "passwd", "pwd", "secret", "token", "api_key", "apiKey",
-		"access_key", "private_key", "auth_token", "auth_header", "authorization",
+		"password", "PassWord", "PASSword", "newpassword", "userpassword",
+		"passwordhash", "password2", "passwd", "pwd", "pwd2", "userPwd",
+		"secret", "token", "apitoken", "api_key", "apiKey", "`api-key`",
+		"`x-api-key`", "`user password`", "access_key", "private_key",
+		"webhookKey", "auth_token", "auth_header", "userAuth", "authorization",
 		"credential", "session_id", "session_token", "refresh_token",
-		"client_secret", "bearer", "cookie", "jwt", "otp", "pin", "ssn", "cvv",
-		"salt", "hash", "signature",
+		"client_secret", "bearer", "cookie", "jwt", "otp", "userOTPCode",
+		"pin", "pin1", "ssn", "cvv", "salt", "hash", "signature",
 	} {
 		t.Run("redacted/"+col, func(t *testing.T) {
 			stmt := "SELECT id FROM t WHERE " + col + " = ?"
@@ -718,6 +723,25 @@ func TestWholeRequestsUseWordBoundaryColumnMatching(t *testing.T) {
 			assert.NotContains(t, received, "val2")
 			assert.Contains(t, diff, valueRedacted)
 			assert.NotContains(t, diff, "val2")
+		})
+	}
+
+	// Mixed-case, compound, and backticked hyphenated column names in COM_QUERY
+	// and unattributed fail-closed shapes.
+	for _, q := range []string{
+		"uPdAtE users sEt PassWord = 'secretval' wHeRe id = 1",
+		"UPDATE users SET userpassword = 'secretval' WHERE id = 1",
+		"UPDATE `users` SET `api-key` = 'secretval' WHERE `id` = 1",
+		"UPDATE `users` SET `api-key` = BINARY 'secretval' WHERE `id` = 1",
+	} {
+		t.Run("query/"+q, func(t *testing.T) {
+			miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+			_, received := miss.wholeRequests(queryCmd(q), nil)
+			diff := miss.liveCommand(queryCmd(q).Message, nil)
+			assert.NotContains(t, received, "secretval")
+			assert.NotContains(t, diff, "secretval")
+			assert.Contains(t, received, valueRedacted)
+			assert.Contains(t, diff, valueRedacted)
 		})
 	}
 }
@@ -776,7 +800,10 @@ func TestWholeRequestsRecordedPlacesCutBoundaryAndDriftedTemplate(t *testing.T) 
 		tok := "ghp_" + strings.Repeat("A", 36)
 		prefix := "SELECT * FROM notes WHERE body = '"
 		padLen := maxRenderedStatement - len(prefix) - 16
-		q := prefix + strings.Repeat("x", padLen) + " " + tok + "'"
+		// Total length exceeds maxRenderedStatement+maxRenderedValue (4352 B) so
+		// the scan window cut is exercised with the token straddling 4096.
+		q := prefix + strings.Repeat("x", padLen) + " " + tok + " " + strings.Repeat("z", 512) + "'"
+		require.Greater(t, len(q), maxRenderedStatement+maxRenderedValue)
 		miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
 		_, received := miss.wholeRequests(queryCmd(q), nil)
 		assert.Contains(t, received, valueRedacted)
@@ -794,4 +821,298 @@ func TestWholeRequestsRecordedPlacesCutBoundaryAndDriftedTemplate(t *testing.T) 
 		assert.Contains(t, received, "param 1: "+valueRedacted+" (VAR_STRING)")
 		assert.NotContains(t, closest, "oldpass1")
 	})
+
+	t.Run("readable IN list beside a credential column and fail-closed NOT IN", func(t *testing.T) {
+		const stmtIn = "SELECT name FROM users WHERE password = ? AND id IN (?, ?)"
+		miss := missNaming(mockOf(executeCmd(str("oldpw"), str("101"), str("202"))), stmtIn, "COM_STMT_EXECUTE", redactedPlaces{})
+		_, received := miss.wholeRequests(executeCmd(str("livepw"), str("101"), str("303")), execOf(stmtIn))
+		assert.Contains(t, received, "param 1: "+valueRedacted)
+		assert.NotContains(t, received, "livepw")
+		assert.Contains(t, received, "param 2: 101")
+		assert.Contains(t, received, "param 3: 303")
+
+		const stmtNotIn = "SELECT id FROM users WHERE password NOT IN (?)"
+		missNotIn := missNaming(mockOf(executeCmd(str("oldpw"))), stmtNotIn, "COM_STMT_EXECUTE", redactedPlaces{})
+		_, recNotIn := missNotIn.wholeRequests(executeCmd(str("livepw")), execOf(stmtNotIn))
+		diffNotIn := missNotIn.liveCommand(executeCmd(str("livepw")).Message, execOf(stmtNotIn))
+		assert.NotContains(t, recNotIn, "livepw")
+		assert.NotContains(t, diffNotIn, "livepw")
+		assert.Contains(t, recNotIn, valueRedacted)
+	})
+
+	t.Run("unparseable multi-statement with double-quoted or backslash-escaped credential", func(t *testing.T) {
+		for _, tc := range []struct {
+			q     string
+			leaks []string
+		}{
+			{`UPDATE users SET password = "secretval" WHERE id = 1; SELECT 1`, []string{"secretval"}},
+			{`UPDATE users SET password = 'sec\'retval' WHERE id = 1; SELECT 1`, []string{"sec", "retval"}},
+		} {
+			miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+			_, received := miss.wholeRequests(queryCmd(tc.q), nil)
+			diff := miss.liveCommand(queryCmd(tc.q).Message, nil)
+			for _, leak := range tc.leaks {
+				assert.NotContains(t, received, leak)
+				assert.NotContains(t, diff, leak)
+			}
+			assert.Contains(t, received, valueRedacted)
+		}
+	})
+
+	t.Run("JSON path literal stays readable while its bound secret is redacted", func(t *testing.T) {
+		const q = "UPDATE users SET data = JSON_SET(data, '$.password', 'secretval') WHERE id = 1"
+		miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+		_, received := miss.wholeRequests(queryCmd(q), nil)
+		assert.Contains(t, received, "'$.password'")
+		assert.Contains(t, received, valueRedacted)
+		assert.NotContains(t, received, "secretval")
+	})
+
+	t.Run("string value scanning stops at maxScannedValue", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("A", 36)
+		val := strings.Repeat("x", maxScannedValue+64) + " " + tok
+		shown, size := shownValue(val)
+		assert.Equal(t, len(val), size)
+		assert.NotEqual(t, valueRedacted, shown)
+		assert.NotContains(t, shown, "ghp_")
+		assert.True(t, strings.HasPrefix(shown, strings.Repeat("x", 32)))
+	})
+
+	t.Run("versioned comment makes literal indices unmatched and fails closed", func(t *testing.T) {
+		const q = "SELECT /*!50000 SQL_NO_CACHE */ id FROM users WHERE password = ? AND id = 1"
+		st := analyzeSensitiveSlots(q)
+		assert.True(t, st.allLiterals)
+		miss := missNaming(mockOf(executeCmd(str("oldpw"))), q, "COM_STMT_EXECUTE", redactedPlaces{})
+		sv := miss.sensitiveFor(executeCmd(str("livepw")).Message, execOf(q))
+		diffs := sv.fieldDiffs([]models.MockFieldDiff{
+			{Path: "body.query.literals.0", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"},
+		})
+		assert.Equal(t, valueRedacted, diffs[0].Expected)
+		assert.Equal(t, valueRedacted, diffs[0].Actual)
+	})
+}
+
+// JSON documents carrying credential-named keys bound to a non-sensitive column
+// or written as COM_QUERY literals are redacted across every report surface,
+// failing closed when a document is truncated at the scan bound.
+func TestMySQLMissReportRedactsJSONDocumentCredentials(t *testing.T) {
+	const (
+		recSecret  = "OldRecPwZQ"
+		liveSecret = "Hunt3rLiveZQ"
+	)
+
+	t.Run("EXECUTE bound JSON object, nested object, array, and truncated JSON", func(t *testing.T) {
+		const stmt = "INSERT INTO prefs (id, data) VALUES (?, ?)"
+		for _, tc := range []struct {
+			name      string
+			rec       string
+			live      string
+			keepInReq string
+		}{
+			{
+				name:      "top-level credential key with readable sibling",
+				rec:       `{"user":"alice","password":"` + recSecret + `"}`,
+				live:      `{"user":"alice","password":"` + liveSecret + `"}`,
+				keepInReq: `"user":"alice"`,
+			},
+			{
+				name: "nested hyphenated credential key",
+				rec:  `{"nested":{"api-key":"` + recSecret + `"}}`,
+				live: `{"nested":{"api-key":"` + liveSecret + `"}}`,
+			},
+			{
+				name: "array of objects with credential key",
+				rec:  `[{"token":"` + recSecret + `"}]`,
+				live: `[{"token":"` + liveSecret + `"}]`,
+			},
+			{
+				name: "truncated JSON over maxScannedValue fails closed",
+				rec:  `{"password":"` + recSecret + `","pad":"` + strings.Repeat("a", maxScannedValue+128) + `"}`,
+				live: `{"password":"` + liveSecret + `","pad":"` + strings.Repeat("b", maxScannedValue+128) + `"}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db := &fakeMockDb{session: []*models.Mock{
+					nativeHandshake(),
+					preparedMock("mock-prepare", "0", 1, stmt, stmtT0),
+					executedMock("mock-execute", 1, stmtT0.Add(time.Millisecond), "row", "", "1", tc.rec),
+				}}
+				rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, prepareAndExecute(stmt, "1", tc.live))
+				text, logged := reportText(rep), logText(logs)
+				for _, s := range []string{recSecret, liveSecret} {
+					assert.NotContains(t, text, s, "report leaked %q", s)
+					assert.NotContains(t, logged, s, "logs leaked %q", s)
+				}
+				assert.Contains(t, rep.ReceivedReq, valueRedacted)
+				assert.Contains(t, rep.Diff, valueRedacted)
+				assert.Contains(t, rep.ActualSummary, valueRedacted)
+				require.NotEmpty(t, rep.FieldDiffs)
+				for _, d := range rep.FieldDiffs {
+					assert.Equal(t, valueRedacted, d.Expected, d.Path)
+					assert.Equal(t, valueRedacted, d.Actual, d.Path)
+				}
+				if tc.keepInReq != "" {
+					assert.Contains(t, rep.ReceivedReq, tc.keepInReq)
+				}
+			})
+		}
+	})
+
+	t.Run("non-sensitive JSON stays readable", func(t *testing.T) {
+		const stmt = "INSERT INTO prefs (id, data) VALUES (?, ?)"
+		val := `{"author_id":42,"keyword":"go","idempotency_key":"k1"}`
+		miss := missNaming(mockOf(executeCmd(str("1"), str(val))), stmt, "COM_STMT_EXECUTE", redactedPlaces{})
+		_, received := miss.wholeRequests(executeCmd(str("2"), str(val)), execOf(stmt))
+		diff := miss.liveCommand(executeCmd(str("2"), str(val)).Message, execOf(stmt))
+		assert.Contains(t, received, val)
+		assert.NotContains(t, received+diff, valueRedacted)
+	})
+
+	t.Run("COM_QUERY JSON literals (parseable and unparseable multi-statement)", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			recSQL   string
+			liveSQL  string
+			keepText string
+		}{
+			{
+				name:     "parseable JSON literal",
+				recSQL:   `INSERT INTO prefs (id, data) VALUES (1, '{"password":"` + recSecret + `"}')`,
+				liveSQL:  `INSERT INTO prefs (id, data) VALUES (1, '{"password":"` + liveSecret + `"}')`,
+				keepText: "(1, ",
+			},
+			{
+				name:    "nested JSON literal",
+				recSQL:  `UPDATE prefs SET data = '{"meta":{"api_key":"` + recSecret + `"}}' WHERE id = 1`,
+				liveSQL: `UPDATE prefs SET data = '{"meta":{"api_key":"` + liveSecret + `"}}' WHERE id = 1`,
+			},
+			{
+				name:    "unparseable multi-statement JSON literal with hyphenated key",
+				recSQL:  `INSERT INTO prefs (id, data) VALUES (1, '{"api-key":"` + recSecret + `"}'); SELECT 1`,
+				liveSQL: `INSERT INTO prefs (id, data) VALUES (1, '{"api-key":"` + liveSecret + `"}'); SELECT 1`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db := &fakeMockDb{session: []*models.Mock{
+					nativeHandshake(),
+					queryRecorded("mock-json-q", tc.recSQL, nil),
+				}}
+				rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, func(c mysqlClient) {
+					c.send(0, append([]byte{mysql.COM_QUERY}, tc.liveSQL...))
+				})
+				text, logged := reportText(rep), logText(logs)
+				for _, s := range []string{recSecret, liveSecret} {
+					assert.NotContains(t, text, s, "report leaked %q", s)
+					assert.NotContains(t, logged, s, "logs leaked %q", s)
+				}
+				assert.Contains(t, rep.ReceivedReq, valueRedacted)
+				if tc.keepText != "" {
+					assert.Contains(t, rep.ReceivedReq, tc.keepText)
+				}
+			})
+		}
+	})
+}
+
+// PREPARE ... FROM literals are analyzed recursively so credentials inside the
+// inner SQL (or unreadable/dynamic FROM expressions) fail closed on every
+// report surface, while clean non-sensitive PREPARE statements stay readable.
+func TestMySQLMissReportRedactsPrepareFromCredentials(t *testing.T) {
+	const (
+		recSecret  = "OldRecPwZQ"
+		liveSecret = "Hunt3rLiveZQ"
+	)
+
+	for _, tc := range []struct {
+		name    string
+		recSQL  string
+		liveSQL string
+	}{
+		{
+			name:    "sensitive column inside PREPARE FROM literal",
+			recSQL:  "PREPARE s FROM 'UPDATE users SET password = ''" + recSecret + "'' WHERE id = 1'",
+			liveSQL: "PREPARE s FROM 'UPDATE users SET password = ''" + liveSecret + "'' WHERE id = 1'",
+		},
+		{
+			name:    "JSON document credential inside PREPARE FROM literal",
+			recSQL:  `PREPARE s FROM 'INSERT INTO prefs (id, data) VALUES (1, ''{"password":"` + recSecret + `"}'')'`,
+			liveSQL: `PREPARE s FROM 'INSERT INTO prefs (id, data) VALUES (1, ''{"password":"` + liveSecret + `"}'')'`,
+		},
+		{
+			name:    "unparseable inner SQL fails closed",
+			recSQL:  "PREPARE s FROM 'ALTER USER ''app''@''%'' IDENTIFIED BY ''" + recSecret + "'''",
+			liveSQL: "PREPARE s FROM 'ALTER USER ''app''@''%'' IDENTIFIED BY ''" + liveSecret + "'''",
+		},
+		{
+			name:    "dynamic CONCAT FROM expression fails closed",
+			recSQL:  "PREPARE s FROM CONCAT('UPDATE users SET password = ', '''" + recSecret + "''')",
+			liveSQL: "PREPARE s FROM CONCAT('UPDATE users SET password = ', '''" + liveSecret + "''')",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeMockDb{session: []*models.Mock{
+				nativeHandshake(),
+				queryRecorded("mock-prep", tc.recSQL, nil),
+			}}
+			rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, func(c mysqlClient) {
+				c.send(0, append([]byte{mysql.COM_QUERY}, tc.liveSQL...))
+			})
+			text, logged := reportText(rep), logText(logs)
+			for _, s := range []string{recSecret, liveSecret} {
+				assert.NotContains(t, text, s, "report leaked %q", s)
+				assert.NotContains(t, logged, s, "logs leaked %q", s)
+			}
+			assert.Contains(t, rep.ReceivedReq, valueRedacted)
+			assert.Contains(t, rep.Diff, valueRedacted)
+			assert.Contains(t, rep.ActualSummary, valueRedacted)
+			for _, d := range rep.FieldDiffs {
+				assert.Equal(t, valueRedacted, d.Expected, d.Path)
+				assert.Equal(t, valueRedacted, d.Actual, d.Path)
+			}
+		})
+	}
+
+	t.Run("clean non-sensitive PREPARE FROM stays readable", func(t *testing.T) {
+		const q = "PREPARE s FROM 'SELECT id FROM users WHERE id = 1'"
+		miss := missNaming(mockOf(queryCmd("SELECT 1")), "", "COM_QUERY", redactedPlaces{})
+		_, received := miss.wholeRequests(queryCmd(q), nil)
+		assert.Contains(t, received, "SELECT id FROM users WHERE id = 1")
+		assert.NotContains(t, received, valueRedacted)
+	})
+}
+
+// Multi-line SQL statements are flattened to single lines in Diff and
+// ActualSummary so statement continuations never mimic extra note lines.
+func TestMySQLMissReportFlattensMultilineSQLInDiff(t *testing.T) {
+	db := &fakeMockDb{session: []*models.Mock{
+		nativeHandshake(),
+		queryRecorded("mock-users", "SELECT name\nFROM users\nWHERE id = 1", nil),
+	}}
+	rep, _ := missOf(t, db, models.OutgoingOptions{}, func(c mysqlClient) {
+		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email\nFROM users\nWHERE id = 1"...))
+	})
+	assert.Equal(t, "actual: SELECT name, email FROM users WHERE id = 1\nclosest: SELECT name FROM users WHERE id = 1", rep.Diff)
+	assert.NotContains(t, rep.ActualSummary, "\n")
+}
+
+// Sharing one missSlotCache between strictGate.reportDiffsWithCache and
+// mockMiss populates cache entries once and reuses them across report surfaces.
+func TestMissSlotCacheSharedBetweenGateAndMockMiss(t *testing.T) {
+	const (
+		recSQL  = "UPDATE users SET password = 'old' WHERE id = 1"
+		liveSQL = "UPDATE users SET password = 'new' WHERE id = 1"
+	)
+	cache := newMissSlotCache()
+	_ = sensitiveDiffValueRedactor(liveSQL, recSQL, cache)
+	require.Len(t, cache.entries, 2)
+	_, okLive := cache.entries[liveSQL]
+	_, okRec := cache.entries[recSQL]
+	assert.True(t, okLive)
+	assert.True(t, okRec)
+
+	miss := missNaming(mockOf(queryCmd(recSQL)), recSQL, "COM_QUERY", redactedPlaces{})
+	miss.slotCache = cache
+	_ = miss.sensitiveFor(queryCmd(liveSQL).Message, nil)
+	_, _ = miss.wholeRequests(queryCmd(liveSQL), nil)
+	assert.Len(t, cache.entries, 2)
 }

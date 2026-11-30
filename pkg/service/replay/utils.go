@@ -2916,9 +2916,10 @@ func fieldDiffPaths(diffs []models.MockFieldDiff) []string {
 	return paths
 }
 
-// mysqlDiffWhy returns the explanation lines of a MySQL mismatch report's Diff
-// past its short "actual:" / "closest:" lines (for example, the unknown
-// statement explanation naming EXECUTE mocks whose PREPARE is gone).
+// mysqlDiffWhy returns the structured "note:" explanation lines carried in a
+// MySQL mismatch report's Diff (for example, the unknown-statement explanation
+// naming EXECUTE mocks whose PREPARE is gone). Reading only explicit "note:"
+// lines ensures multi-line SQL in actual:/closest: never leaks into Note.
 func mysqlDiffWhy(diff string) string {
 	if diff == "" {
 		return ""
@@ -2926,10 +2927,11 @@ func mysqlDiffWhy(diff string) string {
 	var extra []string
 	for _, line := range strings.Split(diff, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "actual:") || strings.HasPrefix(trimmed, "closest:") {
-			continue
+		if note, ok := strings.CutPrefix(trimmed, "note:"); ok {
+			if note = strings.TrimSpace(note); note != "" {
+				extra = append(extra, note)
+			}
 		}
-		extra = append(extra, trimmed)
 	}
 	return strings.Join(extra, " ")
 }

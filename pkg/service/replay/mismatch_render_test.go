@@ -404,17 +404,18 @@ func TestPrintMismatchReport_FallsBackWhenTheMySQLCommandsReadAlike(t *testing.T
 	}
 }
 
-// When a MySQL report carries both whole requests and an explanation in Diff
-// beyond the short actual:/closest: lines (such as the list of EXECUTE mocks
-// whose PREPARE is missing), the CLI prints that explanation under the command
-// diff so the hint below never points at an omitted list.
+// When a MySQL report carries both whole requests and an explicit "note:"
+// explanation in Diff beyond the short actual:/closest: lines (such as the
+// list of EXECUTE mocks whose PREPARE is missing), the CLI prints that
+// explanation under the command diff so the hint below never points at an
+// omitted list.
 func TestPrintMismatchReport_PrintsMySQLDiffNoteAlongsideCommandDiff(t *testing.T) {
 	const why = "this test's recording holds COM_STMT_EXECUTE mocks whose statement keploy cannot tell (mock-exec-1, mock-exec-2): the mock does not record its query"
 	r := &models.MockMismatchReport{
 		Protocol:       "MySQL",
 		ActualSummary:  "COM_STMT_EXECUTE SELECT id FROM users WHERE id = ? params=[7]",
 		ClosestMock:    "mock-exec-1",
-		Diff:           "actual: SELECT id FROM users WHERE id = ? params=[7]\nclosest: \n" + why,
+		Diff:           "actual: SELECT id FROM users WHERE id = ? params=[7]\nclosest: \nnote: " + why,
 		ClosestMockReq: "COM_STMT_EXECUTE (statement not known)\nparam 1: 7 (VAR_STRING)",
 		ReceivedReq:    "COM_STMT_EXECUTE SELECT id FROM users WHERE id = ?\nparam 1: 7 (VAR_STRING)",
 		NextSteps:      "The COM_STMT_PREPARE mocks these EXECUTEs need were most likely deleted.",
@@ -436,6 +437,70 @@ func TestPrintMismatchReport_PrintsMySQLDiffNoteAlongsideCommandDiff(t *testing.
 	out = printedTo(func(w io.Writer) { printMismatchReport(w, r) })
 	if !strings.Contains(out, "  Note: "+why+"\n") {
 		t.Errorf("expected Diff explanation under fallback field table:\n%s", out)
+	}
+}
+
+// Multi-line SQL in a MySQL report's Diff must never be misread as a Note
+// line under either the command diff or the field-table fallback.
+func TestPrintMismatchReport_MultilineMySQLDiffEmitsNoSpuriousNote(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    models.MockMismatchReport
+	}{
+		{
+			name: "command diff with raw multi-line SQL in Diff",
+			r: models.MockMismatchReport{
+				Protocol:       "MySQL",
+				ClosestMock:    "mock-users",
+				ClosestMockReq: "COM_QUERY SELECT name FROM users WHERE id = 1",
+				ReceivedReq:    "COM_QUERY SELECT name, email FROM users WHERE id = 1",
+				Diff:           "actual: SELECT name, email\nFROM users\nWHERE id = 1\nclosest: SELECT name\nFROM users\nWHERE id = 1",
+			},
+		},
+		{
+			name: "field-table fallback with raw multi-line SQL in Diff",
+			r: models.MockMismatchReport{
+				Protocol:       "MySQL",
+				ClosestMock:    "mock-users",
+				ClosestMockReq: "COM_QUERY SELECT name FROM users WHERE id = 1",
+				ReceivedReq:    "COM_QUERY SELECT name FROM users WHERE id = 1",
+				FieldDiffs:     []models.MockFieldDiff{{Path: "body.query.literals.0", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+				Diff:           "actual: SELECT name\nFROM users\nWHERE id = 2\nclosest: SELECT name\nFROM users\nWHERE id = 1",
+			},
+		},
+		{
+			name: "command diff with flattened single-line SQL in Diff",
+			r: models.MockMismatchReport{
+				Protocol:       "MySQL",
+				ClosestMock:    "mock-users",
+				ClosestMockReq: "COM_QUERY SELECT name FROM users WHERE id = 1",
+				ReceivedReq:    "COM_QUERY SELECT name, email FROM users WHERE id = 1",
+				Diff:           "actual: SELECT name, email FROM users WHERE id = 1\nclosest: SELECT name FROM users WHERE id = 1",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := printedTo(func(w io.Writer) { printMismatchReport(w, &tc.r) })
+			if strings.Contains(out, "Note:") {
+				t.Errorf("multi-line SQL in Diff must not produce a Note line:\n%s", out)
+			}
+		})
+	}
+
+	// Explicit note line alongside multi-line SQL prints ONLY the real note.
+	r := &models.MockMismatchReport{
+		Protocol:       "MySQL",
+		ClosestMock:    "mock-users",
+		ClosestMockReq: "COM_QUERY SELECT name FROM users WHERE id = 1",
+		ReceivedReq:    "COM_QUERY SELECT name, email FROM users WHERE id = 1",
+		Diff:           "actual: SELECT name, email\nFROM users\nWHERE id = 1\nclosest: SELECT name\nFROM users\nWHERE id = 1\nnote: missing prepare mock-prep-1",
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if !strings.Contains(out, "  Note: missing prepare mock-prep-1\n") {
+		t.Errorf("expected explicit Note line:\n%s", out)
+	}
+	if strings.Contains(out, "Note: FROM users") {
+		t.Errorf("SQL continuation leaked into Note:\n%s", out)
 	}
 }
 

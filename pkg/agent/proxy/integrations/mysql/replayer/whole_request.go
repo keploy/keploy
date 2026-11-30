@@ -6,7 +6,10 @@
 package replayer
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -318,8 +321,10 @@ func paramLine(i int, prm mysql.Parameter) string {
 }
 
 // shownValue is a bound value as the view shows it: NULL for none, (redacted)
-// for one that looks like a credential, its line breaks written out, cut at
-// maxRenderedValue bytes. size is the value's length when it is cut, else 0.
+// for one that looks like a credential or a truncated JSON document with a
+// credential key, its line breaks written out, cut at maxRenderedValue bytes.
+// Valid JSON documents within maxScannedValue bytes have credential-keyed
+// values redacted in place. size is the value's length when it is cut, else 0.
 // A value is read no further than maxScannedValue bytes.
 func shownValue(v any) (shown string, size int) {
 	if v == nil {
@@ -336,11 +341,24 @@ func shownValue(v any) (shown string, size int) {
 		s = fmt.Sprintf("%v", v)
 		size = len(s)
 	}
+	truncated := size > maxScannedValue
 	if len(s) > maxScannedValue {
 		s = s[:maxScannedValue]
+		truncated = true
 	}
 	if s != valueRedacted && mismatch.LooksLikeSecretValue(s) {
 		return valueRedacted, 0
+	}
+	if s != valueRedacted {
+		if redacted, changed := redactJSONValueIfSensitive(s, truncated); changed {
+			if redacted == valueRedacted {
+				return valueRedacted, 0
+			}
+			s = redacted
+			if !truncated {
+				size = len(s)
+			}
+		}
 	}
 	s = valueBreaks.Replace(s)
 	if size <= maxRenderedValue && len(s) <= maxRenderedValue {
@@ -351,22 +369,26 @@ func shownValue(v any) (shown string, size int) {
 
 // boundedParamText renders a parameter value as text bounded to
 // maxScannedValue bytes so secret-shape scanning and formatting never copy a
-// multi-megabyte blob whole.
-func boundedParamText(v any) string {
+// multi-megabyte blob whole, also reporting whether the value exceeded the
+// scan bound.
+func boundedParamText(v any) (string, bool) {
 	switch x := v.(type) {
 	case string:
 		if len(x) > maxScannedValue {
-			return x[:maxScannedValue]
+			return x[:maxScannedValue], true
 		}
-		return x
+		return x, false
 	case []byte:
-		return string(x[:min(len(x), maxScannedValue)])
+		if len(x) > maxScannedValue {
+			return string(x[:maxScannedValue]), true
+		}
+		return string(x), false
 	default:
 		s := fmt.Sprintf("%v", v)
 		if len(s) > maxScannedValue {
-			return s[:maxScannedValue]
+			return s[:maxScannedValue], true
 		}
-		return s
+		return s, false
 	}
 }
 
@@ -417,8 +439,7 @@ var fieldTypeNames = map[mysql.FieldType]string{
 }
 
 // Which column a value is bound to is read off the statement before it, using
-// word-boundary SQL column matching (isSensitiveSQLColumn), within
-// columnWindow bytes:
+// hybrid SQL column matching (isSensitiveSQLColumn), within columnWindow bytes:
 //   - comparedTo: `col = ?`, the other comparisons, LIKE and NOT LIKE, which
 //     also reads SET col = ? of an UPDATE;
 //   - comparedToCall: the values of a call compared so, `col = SHA2(?, 256)`;
@@ -428,65 +449,73 @@ var fieldTypeNames = map[mysql.FieldType]string{
 const columnWindow = 256
 
 var (
-	comparedTo     = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\b(?:not\\s+)?like)\\s*$")
-	comparedToCall = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\b(?:not\\s+)?like)\\s*[a-z_][a-z0-9_.]*\\s*$")
-	inList         = regexp.MustCompile("(?i)`?([a-z_][a-z0-9_$]*)`?\\s+in\\s*$")
-	insertColumns  = regexp.MustCompile(`(?is)^\s*(?:insert|replace)\b[^(]*\(([^()]*)\)\s*values?\s*`)
+	comparedTo        = regexp.MustCompile("(?i)(?:`((?:[^`]|``)+)`|\\b([a-z_][a-z0-9_$]*))\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\b(?:not\\s+)?like)\\s*$")
+	comparedToCall    = regexp.MustCompile("(?i)(?:`((?:[^`]|``)+)`|\\b([a-z_][a-z0-9_$]*))\\s*(?:<=>|!=|<>|<=|>=|=|<|>|\\b(?:not\\s+)?like)\\s*[a-z_][a-z0-9_.]*\\s*$")
+	inList            = regexp.MustCompile("(?i)(?:`((?:[^`]|``)+)`|\\b([a-z_][a-z0-9_$]*))\\s+in\\s*$")
+	insertColumns     = regexp.MustCompile(`(?is)^\s*(?:insert|replace)\b[^(]*\(([^()]*)\)\s*values?\s*`)
+	prepareFromPrefix = regexp.MustCompile("(?i)^\\s*prepare\\s+(?:`(?:[^`]|``)+`|[a-z_][a-z0-9_$]*)\\s+from\\b\\s*")
 )
 
-// sensitiveSQLWords are whole word-boundary tokens (after splitting a SQL
-// column name on underscores, non-alphanumeric separators and camelCase
-// transitions) that mark a credential column. Matching on whole words keeps
-// columns such as author_id, keyword, monkey and idempotency_key readable.
+// matchedIdent returns the SQL identifier captured by comparedTo,
+// comparedToCall, or inList, unescaping doubled backticks when backtick-quoted.
+func matchedIdent(m []string) string {
+	if len(m) < 3 {
+		return ""
+	}
+	if m[1] != "" {
+		return strings.ReplaceAll(m[1], "``", "`")
+	}
+	return m[2]
+}
+
+// sensitiveSQLStems are unambiguous credential stems matched as case-insensitive
+// substrings of the whole column name (catching compound, mixed-case, and
+// digit-suffixed names such as PassWord, newpassword, userpassword,
+// passwordhash, apitoken, and password2). None of these stems occur inside
+// non-credential names such as author_id, keyword, monkey, or idempotency_key.
+var sensitiveSQLStems = []string{
+	"password",
+	"passwd",
+	"passphrase",
+	"passcode",
+	"passkey",
+	"secret",
+	"token",
+	"credential",
+	"authorization",
+	"oauth",
+	"bearer",
+	"cookie",
+	"signature",
+	"apikey",
+	"accesskey",
+	"privatekey",
+	"signingkey",
+	"encryptionkey",
+	"masterkey",
+	"authkey",
+	"clientkey",
+	"sshkey",
+	"sessionkey",
+	"sessionid",
+	"authheader",
+}
+
+// sensitiveSQLWords are short or ambiguous credential tokens matched only on
+// word boundaries (after splitting on non-alphanumeric separators, letter/digit
+// transitions, and camelCase transitions) so non-credential columns such as
+// author_id, keyword, monkey and idempotency_key stay readable.
 var sensitiveSQLWords = map[string]bool{
-	"password":      true,
-	"passwords":     true,
-	"passwd":        true,
-	"pwd":           true,
-	"passphrase":    true,
-	"passcode":      true,
-	"passkey":       true,
-	"secret":        true,
-	"secrets":       true,
-	"token":         true,
-	"tokens":        true,
-	"auth":          true,
-	"authorization": true,
-	"oauth":         true,
-	"credential":    true,
-	"credentials":   true,
-	"bearer":        true,
-	"cookie":        true,
-	"cookies":       true,
-	"signature":     true,
-	"signatures":    true,
-	"jwt":           true,
-	"otp":           true,
-	"pin":           true,
-	"ssn":           true,
-	"cvv":           true,
-	"cvc":           true,
-	"salt":          true,
-	"hash":          true,
-	// Common unseparated compound column names.
-	"apikey":        true,
-	"accesskey":     true,
-	"privatekey":    true,
-	"secretkey":     true,
-	"signingkey":    true,
-	"encryptionkey": true,
-	"masterkey":     true,
-	"authkey":       true,
-	"clientkey":     true,
-	"sshkey":        true,
-	"sessionkey":    true,
-	"authtoken":     true,
-	"accesstoken":   true,
-	"refreshtoken":  true,
-	"sessiontoken":  true,
-	"sessionid":     true,
-	"clientsecret":  true,
-	"authheader":    true,
+	"auth": true,
+	"pwd":  true,
+	"jwt":  true,
+	"otp":  true,
+	"pin":  true,
+	"ssn":  true,
+	"cvv":  true,
+	"cvc":  true,
+	"salt": true,
+	"hash": true,
 }
 
 // sensitiveKeyQualifiers are words that make a compound *_key / key_* column
@@ -605,12 +634,24 @@ var sqlClauseKeywords = map[string]bool{
 }
 
 // isSensitiveSQLColumn reports whether a SQL column or identifier name marks a
-// credential, splitting on non-alphanumeric separators (_, -, ., $) and
-// camelCase boundaries so non-sensitive names like author_id, keyword, monkey
-// and idempotency_key are not falsely matched.
+// credential using a hybrid rule: unambiguous stems (password, secret, token,
+// credential, apikey, …) match anywhere in the lowercased name, while short or
+// ambiguous tokens (auth, key, pin, otp, hash, salt, jwt, cvv, pwd, ssn) match
+// on word boundaries after splitting on non-alphanumeric separators (_, -, .,
+// $), letter/digit transitions, and camelCase transitions. This catches
+// compound, mixed-case, digit-suffixed and hyphenated names (PassWord,
+// newpassword, userpassword, passwordhash, apitoken, password2, api-key,
+// userPwd) while keeping author_id, keyword, monkey and idempotency_key
+// readable.
 func isSensitiveSQLColumn(name string) bool {
 	if name == "" {
 		return false
+	}
+	lower := strings.ToLower(name)
+	for _, stem := range sensitiveSQLStems {
+		if strings.Contains(lower, stem) {
+			return true
+		}
 	}
 	var (
 		hasKey          bool
@@ -634,8 +675,13 @@ func isSensitiveSQLColumn(name string) bool {
 		for i < n && isASCIIAlnum(name[i]) {
 			prev := name[i-1]
 			cur := name[i]
-			// Split on camelCase transitions: lower/digit -> Upper, or
-			// Upper -> Upper followed by lower (APIKey -> API | Key).
+			// Split on letter <-> digit boundaries (e.g. pwd2 -> pwd | 2).
+			if isASCIIDigit(prev) != isASCIIDigit(cur) {
+				break
+			}
+			// Split on camelCase transitions as an extra match path:
+			// lower -> Upper, or Upper -> Upper followed by lower
+			// (userOTPCode -> user | OTP | Code).
 			if isASCIIUpper(cur) {
 				if !isASCIIUpper(prev) || (i+1 < n && isASCIILower(name[i+1])) {
 					break
@@ -720,10 +766,41 @@ func jsonLiteralNamesSensitive(val string) bool {
 }
 
 // sqlTextNamesSensitive reports whether text names any sensitive SQL column
-// identifier or contains `IDENTIFIED BY` (case-insensitive).
+// identifier (reading backtick-quoted identifiers whole so names such as
+// `api-key` and `x-api-key` are checked intact) or contains `IDENTIFIED BY`
+// (case-insensitive).
 func sqlTextNamesSensitive(text string) bool {
 	var prev string
-	for i := 0; i < len(text); {
+	n := len(text)
+	for i := 0; i < n; {
+		if text[i] == '`' {
+			i++
+			start := i
+			hasEscaped := false
+			for i < n {
+				if text[i] == '`' {
+					if i+1 < n && text[i+1] == '`' {
+						hasEscaped = true
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			ident := text[start:i]
+			if hasEscaped {
+				ident = strings.ReplaceAll(ident, "``", "`")
+			}
+			if i < n && text[i] == '`' {
+				i++
+			}
+			if isSensitiveSQLColumn(ident) {
+				return true
+			}
+			prev = ident
+			continue
+		}
 		if !isIdentStart(text[i]) {
 			if text[i] != ' ' && text[i] != '\t' && text[i] != '\n' && text[i] != '\r' {
 				prev = ""
@@ -733,7 +810,7 @@ func sqlTextNamesSensitive(text string) bool {
 		}
 		start := i
 		i++
-		for i < len(text) && isIdentCont(text[i]) {
+		for i < n && isIdentCont(text[i]) {
 			i++
 		}
 		ident := text[start:i]
@@ -746,6 +823,246 @@ func sqlTextNamesSensitive(text string) bool {
 		prev = ident
 	}
 	return false
+}
+
+// jsonTextHasSensitiveKey reports whether s (bounded to maxScan bytes) begins
+// as a JSON object or array containing any object key that names a credential
+// under isSensitiveSQLColumn. When the document is truncated or malformed, it
+// scans quoted "<key>": pairs and fails closed if any key names a credential.
+func jsonTextHasSensitiveKey(s string, maxScan int) bool {
+	if s == "" {
+		return false
+	}
+	truncated := false
+	if maxScan > 0 && len(s) > maxScan {
+		s = s[:maxScan]
+		truncated = true
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	if !truncated {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err == nil {
+			if err2 := dec.Decode(&struct{}{}); err2 == io.EOF {
+				return jsonDocHasSensitiveKey(doc)
+			}
+		}
+	}
+	return scanJSONSensitiveKey(trimmed)
+}
+
+func jsonDocHasSensitiveKey(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if isSensitiveSQLColumn(k) || jsonDocHasSensitiveKey(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range t {
+			if jsonDocHasSensitiveKey(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// redactJSONValueIfSensitive redacts any sensitive-keyed fields (or
+// credential-shaped string scalars) inside a JSON object or array value s.
+// When s is complete JSON within the scan bound and contains sensitive fields,
+// it returns compact JSON with those values replaced by valueRedacted. When s
+// is truncated or malformed JSON containing a quoted credential key followed
+// by ':', it fails closed and returns valueRedacted.
+func redactJSONValueIfSensitive(s string, truncated bool) (string, bool) {
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return s, false
+	}
+	if !truncated {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err == nil {
+			if err2 := dec.Decode(&struct{}{}); err2 == io.EOF {
+				if !redactJSONDoc(doc) {
+					return s, false
+				}
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				enc.SetEscapeHTML(false)
+				if err := enc.Encode(doc); err != nil {
+					return valueRedacted, true
+				}
+				return strings.TrimSuffix(buf.String(), "\n"), true
+			}
+		}
+	}
+	if scanJSONSensitiveKey(trimmed) {
+		return valueRedacted, true
+	}
+	return s, false
+}
+
+func redactJSONDoc(v any) bool {
+	changed := false
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if isSensitiveSQLColumn(k) {
+				t[k] = valueRedacted
+				changed = true
+				continue
+			}
+			if sv, ok := val.(string); ok {
+				if sv != valueRedacted && mismatch.LooksLikeSecretValue(sv) {
+					t[k] = valueRedacted
+					changed = true
+				}
+				continue
+			}
+			if redactJSONDoc(val) {
+				changed = true
+			}
+		}
+	case []any:
+		for i, elem := range t {
+			if sv, ok := elem.(string); ok {
+				if sv != valueRedacted && mismatch.LooksLikeSecretValue(sv) {
+					t[i] = valueRedacted
+					changed = true
+				}
+				continue
+			}
+			if redactJSONDoc(elem) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// scanJSONSensitiveKey scans a (possibly truncated or malformed) JSON document
+// for any double-quoted key followed by optional whitespace and ':' whose name
+// satisfies isSensitiveSQLColumn.
+func scanJSONSensitiveKey(s string) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] != '"' {
+			i++
+			continue
+		}
+		start := i
+		i++
+		hasEscape := false
+		closed := false
+		for i < n {
+			if s[i] == '\\' {
+				hasEscape = true
+				if i+1 >= n {
+					i = n
+					break
+				}
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				i++
+				closed = true
+				break
+			}
+			i++
+		}
+		if !closed {
+			return false
+		}
+		end := i
+		j := i
+		for j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+			j++
+		}
+		if j < n && s[j] == ':' {
+			var key string
+			if !hasEscape {
+				key = s[start+1 : end-1]
+			} else if err := json.Unmarshal([]byte(s[start:end]), &key); err != nil {
+				key = s[start+1 : end-1]
+			}
+			if isSensitiveSQLColumn(key) {
+				return true
+			}
+			i = j + 1
+		}
+	}
+	return false
+}
+
+// looksLikeSecretOrSensitiveJSON reports whether raw is credential-shaped or a
+// JSON document (complete or truncated within maxScannedValue) containing a
+// credential-named key.
+func looksLikeSecretOrSensitiveJSON(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	return mismatch.LooksLikeSecretValue(raw) || jsonTextHasSensitiveKey(raw, maxScannedValue)
+}
+
+// sqlRawLiteralsHaveSensitiveJSON reports whether any quoted string literal in
+// an unparseable SQL statement contains a JSON document with a sensitive key.
+func sqlRawLiteralsHaveSensitiveJSON(sql string) bool {
+	if !strings.ContainsAny(sql, "{[") {
+		return false
+	}
+	for _, s := range scanRawSQLSlots(sql) {
+		if s.marker >= 0 || s.end-s.start < 4 {
+			continue
+		}
+		raw := sql[s.start:s.end]
+		quote := raw[0]
+		if quote != '\'' && quote != '"' {
+			continue
+		}
+		inner := raw[1:]
+		if len(inner) > 0 && inner[len(inner)-1] == quote {
+			inner = inner[:len(inner)-1]
+		}
+		inner = unescapeRawSQLString(inner, quote)
+		if jsonTextHasSensitiveKey(inner, maxRenderedStatement+maxRenderedValue) {
+			return true
+		}
+	}
+	return false
+}
+
+// unescapeRawSQLString unescapes backslash-escaped quotes/backslashes and
+// doubled quotes inside a raw SQL string literal so JSON scanning sees clean
+// JSON keys.
+func unescapeRawSQLString(s string, quote byte) string {
+	if !strings.ContainsAny(s, `'"\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; i++ {
+		if s[i] == '\\' && i+1 < n {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if s[i] == quote && i+1 < n && s[i+1] == quote {
+			b.WriteByte(quote)
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // sqlTextHasSensitiveFunction reports whether text invokes a sensitive crypto
@@ -860,7 +1177,7 @@ func boundSlots(sql string) (slots []boundSlot, blank string, lits sqlLiterals, 
 		return nil, "", sqlLiterals{}, false
 	}
 	b := []byte(sql)
-	var literals []boundSlot
+	literals := make([]boundSlot, 0, len(lits.tokens))
 	litIdx := 0
 	for _, t := range lits.tokens {
 		for i := t.start; i < t.end; i++ {
@@ -872,6 +1189,7 @@ func boundSlots(sql string) (slots []boundSlot, blank string, lits sqlLiterals, 
 		}
 	}
 	blank = string(b)
+	slots = make([]boundSlot, 0, len(literals))
 	marker := 0
 	for i := 0; i < len(blank); i++ {
 		for len(literals) > 0 && literals[0].start <= i {
@@ -1014,17 +1332,47 @@ func scanQuotedEnd(sql string, start int, quote byte) int {
 	return n
 }
 
+const maxPrepareDepth = 4
+
+// innerSQLNeedsRedaction reports whether the SQL text inside a PREPARE ... FROM
+// literal carries or names any credential, or cannot be parsed cleanly (fail closed).
+func innerSQLNeedsRedaction(inner string, depth int) bool {
+	if inner == "" {
+		return false
+	}
+	if depth >= maxPrepareDepth {
+		return true
+	}
+	if mismatch.LooksLikeSecretValue(inner) {
+		return true
+	}
+	_, innerBlank, _, ok := boundSlots(inner)
+	if !ok {
+		return true
+	}
+	if sqlTextNamesSensitive(innerBlank) || sqlTextHasSensitiveFunction(innerBlank) {
+		return true
+	}
+	st := analyzeSensitiveSlotsDepth(inner, depth)
+	return len(st.slots) > 0 || st.allMarkers || st.allLiterals || st.unparseable
+}
+
 // analyzeSensitiveSlots finds all sensitive parameter markers and literals of
-// sql, failing closed when sql cannot be parsed or when a statement naming a
+// sql, failing closed when sql cannot be parsed, when a PREPARE ... FROM
+// literal names a credential or cannot be parsed, or when a statement naming a
 // sensitive identifier contains slots not positively attributed to a
 // non-sensitive column.
 func analyzeSensitiveSlots(sql string) statementSlots {
+	return analyzeSensitiveSlotsDepth(sql, 0)
+}
+
+func analyzeSensitiveSlotsDepth(sql string, depth int) statementSlots {
 	if sql == "" {
 		return statementSlots{}
 	}
 	slots, blank, lits, ok := boundSlots(sql)
 	if !ok {
-		if sqlTextNamesSensitive(sql) || sqlTextHasSensitiveFunction(sql) {
+		if sqlTextNamesSensitive(sql) || sqlTextHasSensitiveFunction(sql) || sqlRawLiteralsHaveSensitiveJSON(sql) || prepareFromPrefix.MatchString(sql) {
 			return statementSlots{
 				slots:       scanRawSQLSlots(sql),
 				allMarkers:  true,
@@ -1038,6 +1386,75 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 		return statementSlots{}
 	}
 
+	var st statementSlots
+	recordLiteral := func(s boundSlot) {
+		if s.val != "" {
+			st.literalVals = append(st.literalVals, s.val)
+		}
+		raw := sql[s.start:s.end]
+		st.literalVals = append(st.literalVals, raw, strings.Trim(raw, `'"`))
+		if !lits.matched {
+			st.allLiterals = true
+			return
+		}
+		if st.literalIdxs == nil {
+			st.literalIdxs = make(map[int]bool)
+		}
+		if s.litIdx >= 0 && s.litIdx < len(lits.parsed) && lits.parsed[s.litIdx] == s.val {
+			st.literalIdxs[s.litIdx] = true
+			return
+		}
+		for idx, pv := range lits.parsed {
+			if pv == s.val {
+				st.literalIdxs[idx] = true
+			}
+		}
+	}
+
+	// PREPARE <stmt> FROM <expr>: analyze a literal expression's inner SQL and
+	// fail closed when the inner SQL names a credential, cannot be read, or the
+	// FROM expression is dynamic/non-literal.
+	if m := prepareFromPrefix.FindStringIndex(blank); m != nil {
+		rest := strings.TrimRight(blank[m[1]:], " \t\r\n;")
+		allLit := true
+		for _, s := range slots {
+			if s.marker >= 0 {
+				allLit = false
+				break
+			}
+		}
+		redactAll := false
+		if rest == "" && allLit {
+			var inner string
+			if len(slots) == 1 {
+				inner = slots[0].val
+			} else {
+				var b strings.Builder
+				for _, s := range slots {
+					b.WriteString(s.val)
+				}
+				inner = b.String()
+			}
+			redactAll = innerSQLNeedsRedaction(inner, depth+1)
+		} else {
+			redactAll = true
+		}
+		if redactAll {
+			for _, s := range slots {
+				st.slots = append(st.slots, s)
+				if s.marker >= 0 {
+					st.allMarkers = true
+				} else {
+					recordLiteral(s)
+				}
+			}
+			if !lits.matched {
+				st.allLiterals = true
+			}
+		}
+		return st
+	}
+
 	hasSensitive := sqlTextNamesSensitive(blank)
 	if !hasSensitive {
 		for _, s := range slots {
@@ -1047,7 +1464,14 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 			}
 		}
 	}
-	if !hasSensitive && !sqlTextHasSensitiveFunction(blank) {
+	hasJSONDocSecret := false
+	for _, s := range slots {
+		if s.marker < 0 && jsonTextHasSensitiveKey(s.val, maxRenderedStatement+maxRenderedValue) {
+			hasJSONDocSecret = true
+			break
+		}
+	}
+	if !hasSensitive && !sqlTextHasSensitiveFunction(blank) && !hasJSONDocSecret {
 		return statementSlots{}
 	}
 
@@ -1076,41 +1500,19 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 	}
 	var (
 		stack []frame
-		st    statementSlots
 		next  int
 	)
-	recordLiteral := func(s boundSlot) {
-		if s.val != "" {
-			st.literalVals = append(st.literalVals, s.val)
-		}
-		raw := sql[s.start:s.end]
-		st.literalVals = append(st.literalVals, raw, strings.Trim(raw, `'"`))
-		if !lits.matched {
-			st.allLiterals = true
-			return
-		}
-		if st.literalIdxs == nil {
-			st.literalIdxs = make(map[int]bool)
-		}
-		if s.litIdx >= 0 && s.litIdx < len(lits.parsed) && lits.parsed[s.litIdx] == s.val {
-			st.literalIdxs[s.litIdx] = true
-			return
-		}
-		for idx, pv := range lits.parsed {
-			if pv == s.val {
-				st.literalIdxs[idx] = true
-			}
-		}
-	}
 	window := func(i int) string { return blank[max(0, i-columnWindow):i] }
 	for i := 0; i < len(blank) && next < len(slots); i++ {
 		if s := slots[next]; s.start == i {
 			next++
 			var attributed, isSens bool
 			if endsWithComparisonOp(blank, i) {
-				if m := comparedTo.FindStringSubmatch(window(i)); m != nil && !isSQLClauseKeyword(m[1]) {
-					attributed = true
-					isSens = isSensitiveSQLColumn(m[1])
+				if m := comparedTo.FindStringSubmatch(window(i)); m != nil {
+					if col := matchedIdent(m); col != "" && !isSQLClauseKeyword(col) {
+						attributed = true
+						isSens = isSensitiveSQLColumn(col)
+					}
 				}
 			}
 			if !attributed {
@@ -1139,9 +1541,10 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 					}
 				}
 			}
+			isJSONDoc := hasJSONDocSecret && s.marker < 0 && jsonTextHasSensitiveKey(s.val, maxRenderedStatement+maxRenderedValue)
 			// Fail closed: in a statement that names a sensitive column anywhere,
 			// any slot not positively attributed to a non-sensitive column is redacted.
-			if (attributed && isSens) || (!attributed && hasSensitive) {
+			if (attributed && isSens) || (!attributed && hasSensitive) || isJSONDoc {
 				st.slots = append(st.slots, s)
 				if s.marker < 0 {
 					recordLiteral(s)
@@ -1173,8 +1576,10 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 						if p := stack[n-1].pos; p < len(columns) {
 							f.column, f.sensitive = columns[p], colSensitive[p]
 						}
-					} else if m := comparedToCall.FindStringSubmatch(window(i)); m != nil && !isSQLClauseKeyword(m[1]) {
-						f.column, f.sensitive = m[1], isSensitiveSQLColumn(m[1])
+					} else if m := comparedToCall.FindStringSubmatch(window(i)); m != nil {
+						if col := matchedIdent(m); col != "" && !isSQLClauseKeyword(col) {
+							f.column, f.sensitive = col, isSensitiveSQLColumn(col)
+						}
 					} else if n > 0 {
 						f.column, f.sensitive = stack[n-1].column, stack[n-1].sensitive
 					}
@@ -1185,13 +1590,17 @@ func analyzeSensitiveSlots(sql string) statementSlots {
 				}
 			default:
 				if endsWithIn(blank, i) {
-					if m := inList.FindStringSubmatch(window(i)); m != nil && !isSQLClauseKeyword(m[1]) {
-						f.column, f.sensitive = m[1], isSensitiveSQLColumn(m[1])
+					if m := inList.FindStringSubmatch(window(i)); m != nil {
+						if col := matchedIdent(m); col != "" && !isSQLClauseKeyword(col) {
+							f.column, f.sensitive = col, isSensitiveSQLColumn(col)
+						}
 					}
 				}
 				if f.column == "" && fn != "" {
-					if m := comparedToCall.FindStringSubmatch(window(i)); m != nil && !isSQLClauseKeyword(m[1]) {
-						f.column, f.sensitive, f.call = m[1], isSensitiveSQLColumn(m[1]), true
+					if m := comparedToCall.FindStringSubmatch(window(i)); m != nil {
+						if col := matchedIdent(m); col != "" && !isSQLClauseKeyword(col) {
+							f.column, f.sensitive, f.call = col, isSensitiveSQLColumn(col), true
+						}
 					}
 				}
 				if f.column == "" && n > 0 {
@@ -1399,13 +1808,13 @@ func sensitiveDiffValueRedactor(liveRaw, recRaw string, cache *missSlotCache) fu
 		}
 	}
 	if len(sensitiveLits) == 0 && len(unparseableQueries) == 0 {
-		return mismatch.LooksLikeSecretValue
+		return looksLikeSecretOrSensitiveJSON
 	}
 	return func(raw string) bool {
 		if raw == "" {
 			return false
 		}
-		if mismatch.LooksLikeSecretValue(raw) {
+		if looksLikeSecretOrSensitiveJSON(raw) {
 			return true
 		}
 		if unparseableQueries[raw] {
@@ -1484,10 +1893,10 @@ func (sv sensitiveValues) fieldDiffs(diffs []models.MockFieldDiff) []models.Mock
 				redactBoth(d)
 			}
 		}
-		// Value-shape backstop (also applied pre-cut via JSONFieldDiffsWithTypeStrictRedacted).
+		// Value-shape and JSON-key backstop (also applied pre-cut via JSONFieldDiffsWithTypeStrictRedacted).
 		isTypeChanged := d.Kind == models.DiffKindTypeChanged
-		d.Expected = mismatch.RedactDiffValue(d.Expected, isTypeChanged, false, mismatch.LooksLikeSecretValue)
-		d.Actual = mismatch.RedactDiffValue(d.Actual, isTypeChanged, false, mismatch.LooksLikeSecretValue)
+		d.Expected = mismatch.RedactDiffValue(d.Expected, isTypeChanged, false, looksLikeSecretOrSensitiveJSON)
+		d.Actual = mismatch.RedactDiffValue(d.Actual, isTypeChanged, false, looksLikeSecretOrSensitiveJSON)
 	}
 	return diffs
 }

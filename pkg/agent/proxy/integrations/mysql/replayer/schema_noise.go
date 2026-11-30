@@ -624,12 +624,21 @@ func (g *strictGate) fieldDiffsWith(redactValue func(string) bool) []models.Mock
 // them), redacting credential-shaped values and sensitive SQL literals before
 // truncation.
 func (g *strictGate) reportDiffs(places redactedPlaces) []models.MockFieldDiff {
+	return g.reportDiffsWithCache(places, nil)
+}
+
+// reportDiffsWithCache is reportDiffs sharing cache with the caller's mockMiss
+// so live and recorded statements are analyzed at most once per miss.
+func (g *strictGate) reportDiffsWithCache(places redactedPlaces, cache *missSlotCache) []models.MockFieldDiff {
 	if g.closestDiff.mock == nil || g.closestDiff.live == nil {
 		return nil
 	}
+	if cache == nil {
+		cache = newMissSlotCache()
+	}
 	liveRaw := liveStatementOf(g.live, g.liveQuery)
 	recRaw := recordedStatementOf(g.closestDiff.mock, g.queries[g.closestDiff.mock])
-	redact := sensitiveDiffValueRedactor(liveRaw, recRaw, newMissSlotCache())
+	redact := sensitiveDiffValueRedactor(liveRaw, recRaw, cache)
 	return places.fieldDiffs(g.fieldDiffsWith(redact), liveRaw)
 }
 

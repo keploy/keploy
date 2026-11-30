@@ -2713,9 +2713,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				// the recordings the report names, the chunks they redacted
 				// among them.
 				places := logged.places().or(placesOf(sldClosest)).or(gate.closestPlaces)
+				slotCache := newMissSlotCache()
 				return nil, false, &mockMiss{
 					closestMock:    sldClosest.Name,
-					fieldDiffs:     gate.reportDiffs(places),
+					fieldDiffs:     gate.reportDiffsWithCache(places, slotCache),
+					slotCache:      slotCache,
 					places:         places,
 					strictRejected: gate.rejected,
 					// Candidates existed and strict rejected them; leaving the
@@ -2940,10 +2942,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		named, namedQuery := namedForView(bestPartialMock, closestQuery, rejected, gate.queries[rejected], nearestMock)
 		closestCmd, closestOK := recordedShown(named, namedQuery, req.Header.Type)
+		slotCache := newMissSlotCache()
 		miss := &mockMiss{
 			closestQuery:   closestQuery,
 			closestMock:    bestPartialMockName,
-			fieldDiffs:     gate.reportDiffs(places),
+			fieldDiffs:     gate.reportDiffsWithCache(places, slotCache),
+			slotCache:      slotCache,
 			strictRejected: gate.rejected,
 			candidateCount: mysqlCandidates,
 			matchPhase:     phase,
