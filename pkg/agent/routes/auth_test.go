@@ -440,11 +440,11 @@ func TestGuard_CapabilityMatrix(t *testing.T) {
 	}{
 		// --- Local / CLI / Docker / CI-pod native (always fail closed without token unless opt-out) ---
 		{
-			name: "local native: valid token enforces",
+			name:   "local native: valid token enforces",
 			tokEnv: testToken, want: wantEnforce,
 		},
 		{
-			name: "local native: unreadable token file refuses even with opt-out",
+			name:       "local native: unreadable token file refuses even with opt-out",
 			badTokFile: true, optOutEnv: "true", want: wantRefuse,
 			wantErrSub: []string{"will not start"},
 		},
@@ -453,86 +453,86 @@ func TestGuard_CapabilityMatrix(t *testing.T) {
 			want: wantRefuse, wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "local docker (outside k8s): no token fails closed even with require unset",
+			name:     "local docker (outside k8s): no token fails closed even with require unset",
 			isDocker: true, want: wantRefuse,
 			wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "native inside CI pod (KUBERNETES_SERVICE_HOST set, !isDocker): no token fails closed",
+			name:     "native inside CI pod (KUBERNETES_SERVICE_HOST set, !isDocker): no token fails closed",
 			isDocker: false, k8sHost: "10.96.0.1", want: wantRefuse,
 			wantErrSub: []string{"no control-plane token", token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "local native: no token + opt-out serves open with WARN",
+			name:      "local native: no token + opt-out serves open with WARN",
 			optOutEnv: "true", want: wantOpen,
 			wantWarnSub: []string{token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "local native: no token + require=true + opt-out=true fails closed",
+			name:   "local native: no token + require=true + opt-out=true fails closed",
 			reqEnv: "true", optOutEnv: "true", want: wantRefuse,
 			wantErrSub: []string{token.RequireTokenEnv + "=true", token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "local native: no token + malformed require fails closed",
+			name:   "local native: no token + malformed require fails closed",
 			reqEnv: "1", optOutEnv: "true", want: wantRefuse,
 			wantErrSub: []string{token.RequireTokenEnv + ` is set to "1"`},
 		},
 
 		// --- In-cluster (--is-docker + KUBERNETES_SERVICE_HOST) ---
 		{
-			name: "in-cluster: valid token without require enforces silently",
+			name:     "in-cluster: valid token without require enforces silently",
 			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken,
 			want: wantEnforce,
 		},
 		{
-			name: "in-cluster: valid token with require=true enforces silently",
+			name:     "in-cluster: valid token with require=true enforces silently",
 			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken, reqEnv: "true",
 			want: wantEnforce,
 		},
 		{
-			name: "in-cluster: valid token ignores opt-out with WARN",
+			name:     "in-cluster: valid token ignores opt-out with WARN",
 			isDocker: true, k8sHost: "10.96.0.1", tokEnv: testToken, reqEnv: "true", optOutEnv: "true",
 			want: wantEnforce, wantWarnSub: []string{token.InsecureNoAuthEnv + `="true" is ignored`},
 		},
 		{
-			name: "in-cluster: unreadable token file refuses even when unadvertised",
+			name:     "in-cluster: unreadable token file refuses even when unadvertised",
 			isDocker: true, k8sHost: "10.96.0.1", badTokFile: true,
 			want: wantRefuse, wantErrSub: []string{"will not start"},
 		},
 		{
-			name: "in-cluster: no token + require=true (k8s-proxy v3.8.31+) fails closed",
+			name:     "in-cluster: no token + require=true (k8s-proxy v3.8.31+) fails closed",
 			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "true",
 			want: wantRefuse, wantErrSub: []string{"this in-cluster agent was started without " + token.Env, "upgrade k8s-proxy"},
 		},
 		{
-			name: "in-cluster: no token + require=true + opt-out=true fails closed",
+			name:     "in-cluster: no token + require=true + opt-out=true fails closed",
 			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "true", optOutEnv: "true",
 			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + "=true", token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "in-cluster: no token + malformed require=false fails closed (never fails open)",
+			name:     "in-cluster: no token + malformed require=false fails closed (never fails open)",
 			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "false",
 			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + ` is set to "false"`},
 		},
 		{
-			name: "in-cluster: no token + malformed require=TRUE fails closed",
+			name:     "in-cluster: no token + malformed require=TRUE fails closed",
 			isDocker: true, k8sHost: "10.96.0.1", reqEnv: "TRUE",
 			want: wantRefuse, wantErrSub: []string{token.RequireTokenEnv + ` is set to "TRUE"`},
 		},
 		{
-			name: "in-cluster: no token + unadvertised (older k8s-proxy <= v3.8.30) warns and serves open",
+			name:     "in-cluster: no token + unadvertised (older k8s-proxy <= v3.8.30) warns and serves open",
 			isDocker: true, k8sHost: "10.96.0.1",
-			want: wantOpen,
+			want:        wantOpen,
 			wantWarnSub: []string{token.Env, token.RequireTokenEnv + "=true", "upgrade k8s-proxy to v3.8.31"},
 		},
 		{
-			name: "in-cluster: no token + unadvertised + explicit opt-out=true serves open with opt-out WARN",
+			name:     "in-cluster: no token + unadvertised + explicit opt-out=true serves open with opt-out WARN",
 			isDocker: true, k8sHost: "10.96.0.1", optOutEnv: "true",
-			want: wantOpen,
+			want:        wantOpen,
 			wantWarnSub: []string{token.InsecureNoAuthEnv + "=true"},
 		},
 		{
-			name: "in-cluster: no token + unadvertised + malformed opt-out=1 fails closed",
+			name:     "in-cluster: no token + unadvertised + malformed opt-out=1 fails closed",
 			isDocker: true, k8sHost: "10.96.0.1", optOutEnv: "1",
 			want: wantRefuse, wantErrSub: []string{token.InsecureNoAuthEnv + ` is set to "1"`},
 		},
