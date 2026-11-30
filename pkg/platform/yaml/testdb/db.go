@@ -1083,16 +1083,31 @@ func (e *PartialDeleteError) FailedTestCases() []string {
 	return append([]string(nil), e.Failed...)
 }
 
-// DeleteTests deletes the test cases testCaseIDs from the test set testSetID.
-// A test case whose file is already gone is deleted (the set does not hold
-// it), so asking again for one a prior call removed is not an error.
-// When one or more test cases cannot be deleted, DeleteTests keeps deleting
-// the remaining requested test cases and returns a *PartialDeleteError whose
-// Err joins every failure and whose Deleted slice lists every test case that
-// was removed (or already absent), so callers can update counts for exactly
-// those.
+// isSinglePathSegment reports whether name is a single clean path segment with
+// no directory separators, traversal segments, or volume prefix.
+func isSinglePathSegment(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\") || filepath.VolumeName(name) != "" {
+		return false
+	}
+	return filepath.Base(name) == name
+}
+
+// DeleteTests deletes the test cases testCaseIDs and their per-case asset
+// directories (<set>/assets/<name>/) from the test set testSetID.
+// A test case whose file is already gone still has any leftover asset
+// directory removed; once both are absent it counts as deleted, so asking
+// again for one a prior call removed is not an error.
+// When one or more test cases (or their assets) cannot be deleted, DeleteTests
+// keeps deleting the remaining requested test cases and returns a
+// *PartialDeleteError whose Err joins every failure and whose Deleted slice
+// lists every test case that was removed (or already absent), so callers can
+// update counts for exactly those.
 func (ts *TestYaml) DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error {
 	path := filepath.Join(ts.TcsPath, testSetID, "tests")
+	assetsPath := filepath.Join(ts.TcsPath, testSetID, "assets")
 	seen := make(map[string]struct{}, len(testCaseIDs))
 	var deleted []string
 	var failed []string
@@ -1102,20 +1117,35 @@ func (ts *TestYaml) DeleteTests(ctx context.Context, testSetID string, testCaseI
 			continue
 		}
 		seen[testCaseID] = struct{}{}
-		err := yaml.DeleteRecordingFileF(ts.logger, ts.TcsPath, path, testCaseID, ts.Format)
-		if errors.Is(err, fs.ErrNotExist) {
-			if ts.logger != nil {
-				ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
-			}
-			deleted = append(deleted, testCaseID)
-			continue
-		}
-		if err != nil {
+		if !isSinglePathSegment(testCaseID) {
+			err := fmt.Errorf("invalid testcase id %q", testCaseID)
 			if ts.logger != nil {
 				ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.Error(err))
 			}
 			failed = append(failed, testCaseID)
 			errs = append(errs, fmt.Errorf("delete testcase %q: %w", testCaseID, err))
+			continue
+		}
+		err := yaml.DeleteRecordingFileF(ts.logger, ts.TcsPath, path, testCaseID, ts.Format)
+		if errors.Is(err, fs.ErrNotExist) {
+			if ts.logger != nil {
+				ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
+			}
+		} else if err != nil {
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.Error(err))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q: %w", testCaseID, err))
+			continue
+		}
+		assetDir := filepath.Join(assetsPath, testCaseID)
+		if assetErr := yaml.RemoveAllInRecording(ts.TcsPath, assetDir); assetErr != nil && !errors.Is(assetErr, fs.ErrNotExist) {
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase assets", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.String("path", assetDir), zap.Error(assetErr))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q assets: %w", testCaseID, assetErr))
 			continue
 		}
 		deleted = append(deleted, testCaseID)
