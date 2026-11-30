@@ -67,7 +67,9 @@ func TestADropSaysWhenAndWhichQuestion(t *testing.T) {
 		t.Fatalf("the session names %q, want it to start %q", named, want)
 	}
 	plain := addMockTo("conn-7", false)
-	m.dropOut(plain, "", 0, string(MockDroppedOutputClosed))
+	// Use a distinct drop cause so this mock is the first (sampled) drop of
+	// its cause and emits a log line without dns_question.
+	m.dropOut(plain, "", 0, string(MockDroppedOutputFull))
 	if f := logs.All()[logs.Len()-1].ContextMap(); f["dns_question"] != nil {
 		t.Fatalf("a mock with no question was said with dns_question %v", f["dns_question"])
 	}
