@@ -28,7 +28,7 @@ import (
 // The first of each kind and every 1024th after it are said at WARN, the rest
 // at Debug. It runs before AddMock takes mu.
 func (m *SyncMockManager) warnNoRequestTime(mock *models.Mock) {
-	if !mock.Spec.ReqTimestampMock.IsZero() || mock.IsUndelivered() || attributedReusable(mock) {
+	if !mock.Spec.ReqTimestampMock.IsZero() || mock.IsUndelivered() || attributedReusable(mock) || mock.TestModeInfo.IsAsyncLane {
 		return
 	}
 	c, _ := m.noRequestTime.LoadOrStore(mock.Kind, new(atomic.Uint64))

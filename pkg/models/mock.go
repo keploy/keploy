@@ -448,6 +448,18 @@ type TestModeInfo struct {
 	// padding so Mock stays in the 640 B size class.
 	messageDeliveryState uint8
 
+	// IsAsyncLane marks an egress mock matched by a configured async lane
+	// (SyncMockManager.SetAsyncMatcher) at record ingest in AddMock.
+	// Record-side syncMock reapers preserve and emit these mocks across
+	// StaleHorizon, static-dedup pruning, and memory pressure without stamping
+	// Spec.Async early (downstream AsyncRecorder.BeforeMockInsert still owns
+	// Seq/AnchorAfter/AnchorPos assignment and unchanged-poll collapsing).
+	// Runtime-only, like IsStartup: excluded from YAML/JSON/BSON by struct
+	// tags and zeroed on gob encode/decode by clearRuntimeOnly. Sits in
+	// messageDeliveryState's trailing padding byte so Mock stays in the 640 B
+	// size class.
+	IsAsyncLane bool `json:"-" yaml:"-" bson:"-"`
+
 	// ServedIn is, on a copy exact serving serves an open test
 	// (KEPLOY_PROVEN), the number of that test's view; zero on every other mock. A
 	// consume of a copy an earlier view served (a previous attempt of the

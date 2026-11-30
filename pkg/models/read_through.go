@@ -147,7 +147,7 @@ func ReadThroughKey(m *Mock) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	if m.IsUndelivered() || m.Kind == ConnectionFailure || m.Kind == RevokedTests || m.IsAsync() || m.Spec.Fault != nil {
+	if m.IsUndelivered() || m.Kind == ConnectionFailure || m.Kind == RevokedTests || m.IsAsync() || m.TestModeInfo.IsAsyncLane || m.Spec.Fault != nil {
 		return "", false
 	}
 	if m.RecordedAsState() {
@@ -171,7 +171,7 @@ func ReadThroughRequestKey(m *Mock) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	if m.Kind == ConnectionFailure || m.Kind == RevokedTests || m.IsAsync() || m.Spec.Fault != nil {
+	if m.Kind == ConnectionFailure || m.Kind == RevokedTests || m.IsAsync() || m.TestModeInfo.IsAsyncLane || m.Spec.Fault != nil {
 		return "", false
 	}
 	switch m.Kind {
