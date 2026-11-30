@@ -498,11 +498,14 @@ func TestReplayALPNWholeSetH2AndHTTP1OnlyDestinations(t *testing.T) {
 		if p.replayOffersH2("never-h2.example", "never-h2.example", nil, 8443) {
 			t.Fatal("boot: unrecorded CONNECT host must not be offered h2")
 		}
-		if p.replayOffersH2("", "never-recorded.example", nil, 8443) {
-			t.Fatal("boot: unrecorded SNI host on a port with recorded HTTP/1 destinations must stay HTTP/1")
+		if !p.replayOffersH2("", "never-recorded.example", nil, 8443) {
+			t.Fatal("boot: unrecorded SNI host on a port with recorded h2 must keep boot port fallback even when another host spoke HTTP/1")
 		}
 		if p.replayOffersH2("", "", net.ParseIP("10.0.0.5"), 8443) {
 			t.Fatal("boot: IP-literal client to HTTP/1-only destination must stay HTTP/1")
+		}
+		if p.replayOffersH2("", "", net.ParseIP("10.0.0.99"), 8443) || p.replayOffersH2("", "", nil, 8443) {
+			t.Fatal("boot: unrecorded IP-literal or no-SNI client on a mixed port with HTTP/1 destinations must stay HTTP/1")
 		}
 		if !p.replayOffersH2("", "", net.ParseIP("10.0.0.6"), 8443) {
 			t.Fatal("boot: IP-literal client to HTTP/2 destination must be offered h2")
@@ -602,6 +605,178 @@ func TestReplayALPNWholeSetH2AndHTTP1OnlyDestinations(t *testing.T) {
 		}
 		if p2.replayOffersH2("", "", nil, 8443) {
 			t.Fatal("mid-set: no-SNI client must not be offered h2 when open window has no live h2")
+		}
+
+		// Phase 6: realistic recorded HTTP/1 shapes (Host without port, path-only
+		// URL, recorder metadata with "tls":"true" only on TLS exchanges) and
+		// load-balancer unrecorded SNI on :443.
+		recordedH1Mock := func(name, host, urlStr string, tls bool, at int64) *models.Mock {
+			meta := map[string]string{
+				"name":      "Http",
+				"type":      models.HTTPClient,
+				"operation": "GET",
+				"connID":    "0",
+			}
+			if tls {
+				meta["tls"] = "true"
+			}
+			m := h1Mock(name, host, urlStr, at)
+			m.Spec.Metadata = meta
+			return m
+		}
+		h2At8443 := h2Mock("h2-8443", "config.example:8443", 300)
+		h2At80 := &models.Mock{
+			Name: "h2-80",
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				HTTP2Req:         &models.HTTP2Req{Scheme: "http", Authority: "config.example:80", Method: models.Method("GET"), URL: "/v1/config"},
+				ReqTimestampMock: time.Unix(306, 0).UTC(),
+				ResTimestampMock: time.Unix(307, 0).UTC(),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+
+		for _, tc := range []struct {
+			name                  string
+			h2Authority           string
+			h1Host, h1Path        string
+			h1TLS                 bool
+			wantH1Port            uint32
+			wantOtherDefaultPort  uint32
+			wantIPLitBootOn443    bool
+			wantIPLitBootOn80     bool
+			wantH1HostStaysH1Port uint32
+		}{
+			{
+				name:                  "plaintext_user_svc_with_scheme_default_h2",
+				h2Authority:           "api-lb.example",
+				h1Host:                "user-svc",
+				h1Path:                "/health",
+				h1TLS:                 false,
+				wantH1Port:            80,
+				wantOtherDefaultPort:  443,
+				wantIPLitBootOn443:    true,
+				wantIPLitBootOn80:     false,
+				wantH1HostStaysH1Port: 80,
+			},
+			{
+				name:                  "plaintext_user_svc_with_explicit_443_h2",
+				h2Authority:           "api-lb.example:443",
+				h1Host:                "user-svc",
+				h1Path:                "/health",
+				h1TLS:                 false,
+				wantH1Port:            80,
+				wantOtherDefaultPort:  443,
+				wantIPLitBootOn443:    true,
+				wantIPLitBootOn80:     false,
+				wantH1HostStaysH1Port: 80,
+			},
+			{
+				name:                  "tls_other_host_on_443",
+				h2Authority:           "api-lb.example",
+				h1Host:                "auth.example",
+				h1Path:                "/token",
+				h1TLS:                 true,
+				wantH1Port:            443,
+				wantOtherDefaultPort:  80,
+				wantIPLitBootOn443:    false,
+				wantIPLitBootOn80:     true,
+				wantH1HostStaysH1Port: 443,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p3 := testProxy(t)
+				lbH2 := h2Mock("lb-h2", tc.h2Authority, 300)
+				recH1 := recordedH1Mock("rec-h1", tc.h1Host, tc.h1Path, tc.h1TLS, 310)
+				all := []*models.Mock{lbH2, h2At8443, h2At80, recH1}
+				s3, err := NewDiskMocks(zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s3.Close() })
+				for _, m := range all {
+					if err := s3.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				dests3, err := s3.LoadDestinations()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h1Dests3, err := s3.LoadHTTP1Destinations()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p3.SeedRecordedDestinations(dests3)
+				p3.SeedRecordedHTTP1Destinations(h1Dests3)
+				if err := p3.Mock(ctx, models.OutgoingOptions{}); err != nil {
+					t.Fatalf("Mock: %v", err)
+				}
+
+				if !p3.recordedH1.has(tc.h1Host, tc.wantH1Port) {
+					t.Fatalf("recordedH1 must index %s on port %d", tc.h1Host, tc.wantH1Port)
+				}
+				if p3.recordedH1.has(tc.h1Host, tc.wantOtherDefaultPort) || p3.recordedH1.hasAnyOnPort(tc.wantOtherDefaultPort) {
+					t.Fatalf("recordedH1 must not index %s on port %d", tc.h1Host, tc.wantOtherDefaultPort)
+				}
+				if p3.recordedH1.has(tc.h1Host, 8443) || p3.recordedH1.hasAnyOnPort(8443) {
+					t.Fatalf("recordedH1 must not wildcard non-default port 8443 for %s", tc.h1Host)
+				}
+
+				// Boot with empty staging and boot with the set staged: unrecorded LB
+				// SNI on :443 must get h2, named h1 host stays HTTP/1 on its port, and
+				// IP-literal/no-SNI fallback obeys port ambiguity.
+				for _, stage := range []struct {
+					label string
+					mocks []*models.Mock
+				}{
+					{"boot-empty-staging", nil},
+					{"boot-staged", all},
+				} {
+					if err := p3.SetMocksWithWindow(ctx, stage.mocks, nil, models.BaseTime, time.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if !p3.replayOffersH2("", "edge.example", nil, 443) {
+						t.Fatalf("%s: unrecorded LB SNI edge.example:443 must be offered h2 at boot", stage.label)
+					}
+					if !p3.replayOffersH2("", "api-lb.example", nil, 443) {
+						t.Fatalf("%s: recorded h2 host api-lb.example:443 must be offered h2", stage.label)
+					}
+					if p3.replayOffersH2("", tc.h1Host, nil, tc.wantH1HostStaysH1Port) {
+						t.Fatalf("%s: recorded HTTP/1 host %s:%d must stay HTTP/1", stage.label, tc.h1Host, tc.wantH1HostStaysH1Port)
+					}
+					if got := p3.replayOffersH2("", "", net.ParseIP("10.0.0.99"), 443); got != tc.wantIPLitBootOn443 {
+						t.Fatalf("%s: unrecorded IP-literal on :443 = %v, want %v", stage.label, got, tc.wantIPLitBootOn443)
+					}
+					if got := p3.replayOffersH2("", "", nil, 443); got != tc.wantIPLitBootOn443 {
+						t.Fatalf("%s: no-SNI no-IP on :443 = %v, want %v", stage.label, got, tc.wantIPLitBootOn443)
+					}
+					if got := p3.replayOffersH2("", "", net.ParseIP("10.0.0.99"), 80); got != tc.wantIPLitBootOn80 {
+						t.Fatalf("%s: unrecorded IP-literal on :80 = %v, want %v", stage.label, got, tc.wantIPLitBootOn80)
+					}
+					if !p3.replayOffersH2("", "", net.ParseIP("10.0.0.99"), 8443) {
+						t.Fatalf("%s: unrecorded IP-literal on unambiguous :8443 must get h2 at boot", stage.label)
+					}
+				}
+
+				// Mid-set with no live h2 mocks: recorded h2 host still gets h2, while
+				// unrecorded LB SNI and IP-literal clients stay HTTP/1.
+				if err := p3.SetMocksWithWindow(ctx, nil, nil, time.Unix(100, 0).UTC(), time.Unix(110, 0).UTC()); err != nil {
+					t.Fatal(err)
+				}
+				if p3.replayOffersH2("", "edge.example", nil, 443) {
+					t.Fatal("mid-set: unrecorded LB SNI edge.example:443 must stay HTTP/1 when open window has no live h2")
+				}
+				if p3.replayOffersH2("", tc.h1Host, nil, tc.wantH1HostStaysH1Port) {
+					t.Fatalf("mid-set: recorded HTTP/1 host %s:%d must stay HTTP/1", tc.h1Host, tc.wantH1HostStaysH1Port)
+				}
+				if p3.replayOffersH2("", "", net.ParseIP("10.0.0.99"), 443) {
+					t.Fatal("mid-set: unrecorded IP-literal on :443 must stay HTTP/1")
+				}
+				if !p3.replayOffersH2("", "api-lb.example", nil, 443) {
+					t.Fatal("mid-set: recorded h2 host api-lb.example:443 must still be offered h2")
+				}
+			})
 		}
 	})
 }

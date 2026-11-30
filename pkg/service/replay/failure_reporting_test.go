@@ -651,9 +651,56 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 			if !strings.Contains(got, "'Mark as worker mock'") || !strings.Contains(got, "sessionCalls") || !strings.Contains(got, "config.example:8443") {
 				t.Fatalf("%s NextSteps = %q; want worker-mock mark, sessionCalls, and host", summary, got)
 			}
-			if strings.Contains(got, `pathPrefix: "/"`) || strings.Contains(got, "secret=abc") || strings.Contains(got, "987654") {
-				t.Fatalf("%s NextSteps = %q; must guard root pathPrefix and strip query/ID", summary, got)
+			if strings.Contains(got, `pathPrefix: "/"`) || strings.Contains(got, "pathPrefix:") || strings.Contains(got, "secret=abc") || strings.Contains(got, "987654") {
+				t.Fatalf("%s NextSteps = %q; must omit pathPrefix snippet on root/variable-first path and strip query/ID", summary, got)
 			}
+		}
+	})
+
+	t.Run("MissExtraCall with redacted path segment cuts prefix before redaction marker", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		calls := []models.UnmatchedCall{{
+			Protocol:      "HTTP2",
+			ActualSummary: "GET /v1/tokens/REDACTED/status",
+			Destination:   "config.example:8443",
+			Kind:          models.MissExtraCall,
+			Recorded:      1,
+			MatchPhase:    models.MatchPhaseNoMocks,
+		}}
+		idx.enrichCalls(calls, "tc-1")
+		got := calls[0].NextSteps
+		m := regexp.MustCompile(`sessionCalls: \[\{host: "([^"]*)", method: "([^"]*)", pathPrefix: "([^"]*)"\}\]`).FindStringSubmatch(got)
+		if m == nil {
+			t.Fatalf("redacted-segment NextSteps = %q; want parseable sessionCalls snippet", got)
+		}
+		if m[3] != "/v1/tokens/" {
+			t.Fatalf("redacted-segment pathPrefix = %q; want %q (cut before REDACTED)", m[3], "/v1/tokens/")
+		}
+		models.SetSessionCalls([]models.SessionCallRule{{Host: m[1], Method: m[2], PathPrefix: m[3]}})
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+		for _, p := range []string{"/v1/tokens/REDACTED/status", "/v1/tokens/live-secret/status"} {
+			if covered, _ := models.SessionCallDeclared("GET", "config.example:8443", p); !covered {
+				t.Fatalf("suggested rule {host:%q method:%q pathPrefix:%q} does not cover %s", m[1], m[2], m[3], p)
+			}
+		}
+	})
+
+	t.Run("cross-test call with existing sessionCalls keeps UI clause without duplicating sessionCalls", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		calls := []models.UnmatchedCall{{
+			Protocol:      "HTTP",
+			ActualSummary: "POST /v1/orders",
+			Destination:   "orders.internal:8080",
+			MatchPhase:    models.MatchPhaseSchema,
+			NextSteps:     `If another test recorded this call and every test may make it, declare it in keploy.yaml (sessionCalls: [{host: "orders.internal:8080", method: "POST", pathPrefix: "/v1/orders"}]).`,
+		}}
+		idx.enrichCalls(calls, "tc-1")
+		got := calls[0].NextSteps
+		if !strings.Contains(got, "'Mark as worker mock'") {
+			t.Fatalf("NextSteps = %q; want Recordings UI clause", got)
+		}
+		if cnt := strings.Count(got, "sessionCalls:"); cnt != 1 {
+			t.Fatalf("NextSteps = %q; want exactly 1 sessionCalls snippet, got %d", got, cnt)
 		}
 	})
 
@@ -693,4 +740,190 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 			t.Fatalf("k8s/platform failedMismatchNextStep = %q; want real Recordings UI action", uiSummary)
 		}
 	})
+
+	t.Run("MissExtraCall with CLI-only HTTP/2 parser hint appends UI only when includeUI is true", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			proven           string
+			parserHint       string
+			wantSessionCount int
+		}{
+			{
+				name:             "proven_off",
+				proven:           "",
+				parserHint:       `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: "config.example:8443", method: "GET", pathPrefix: "/v1/items/"}]).`,
+				wantSessionCount: 1,
+			},
+			{
+				name:             "proven_on",
+				proven:           "1",
+				parserHint:       `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`,
+				wantSessionCount: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("KEPLOY_PROVEN", tc.proven)
+				for _, includeUI := range []bool{false, true} {
+					t.Run(fmt.Sprintf("includeUI=%v", includeUI), func(t *testing.T) {
+						uiIdx := newWholeSetMockIndex(lookup, mappings, nil, cases)
+						uiIdx.setUIHint(includeUI)
+						calls := []models.UnmatchedCall{{
+							Protocol:      "HTTP2",
+							ActualSummary: "GET /v1/items/12345/values",
+							Destination:   "config.example:8443",
+							Kind:          models.MissExtraCall,
+							Recorded:      1,
+							MatchPhase:    models.MatchPhaseNoMocks,
+							NextSteps:     tc.parserHint,
+							Whole:         &models.WholeCall{NextStep: tc.parserHint},
+						}}
+						uiIdx.enrichCalls(calls, "tc-1")
+						got := calls[0].NextSteps
+						hasUI := strings.Contains(got, "Recordings page") && strings.Contains(got, "'Mark as worker mock'")
+						if hasUI != includeUI {
+							t.Fatalf("NextSteps UI=%v, want %v; got %q", hasUI, includeUI, got)
+						}
+						if cnt := strings.Count(got, "sessionCalls:"); cnt != tc.wantSessionCount {
+							t.Fatalf("NextSteps sessionCalls count=%d, want %d; got %q", cnt, tc.wantSessionCount, got)
+						}
+						if calls[0].Whole == nil || calls[0].Whole.NextStep != got {
+							t.Fatalf("Whole.NextStep = %v; want %q", calls[0].Whole, got)
+						}
+						// Second pass must be idempotent.
+						uiIdx.enrichCalls(calls, "tc-1")
+						if calls[0].NextSteps != got {
+							t.Fatalf("second enrichCalls mutated NextSteps: got %q, want %q", calls[0].NextSteps, got)
+						}
+					})
+				}
+			})
+		}
+	})
+}
+
+// Replayer.isK8sPlatformReplay gates Recordings-page UI guidance in both
+// RunTestSet (per-call hints via wholeSetIdx.setUIHint) and Start (end-of-run
+// next_step via failedMismatchNextStepFor): CLI runs with a console omit the
+// UI guidance even inside a Kubernetes pod, while embedded Kubernetes
+// auto-replay (no console, KUBERNETES_SERVICE_HOST set) includes it.
+func TestK8sPlatformReplayUIGateWiring(t *testing.T) {
+	t.Run("isK8sPlatformReplay", func(t *testing.T) {
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+		cli := &Replayer{console: stdoutConsole{}}
+		if cli.isK8sPlatformReplay() {
+			t.Fatal("CLI replayer with console set must report isK8sPlatformReplay=false even with KUBERNETES_SERVICE_HOST set")
+		}
+		embedded := &Replayer{}
+		if !embedded.isK8sPlatformReplay() {
+			t.Fatal("embedded replayer with no console and KUBERNETES_SERVICE_HOST set must report isK8sPlatformReplay=true")
+		}
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+		if embedded.isK8sPlatformReplay() {
+			t.Fatal("embedded replayer outside Kubernetes (KUBERNETES_SERVICE_HOST unset) must report isK8sPlatformReplay=false")
+		}
+	})
+
+	for _, mode := range []struct {
+		name    string
+		console bool
+		wantUI  bool
+	}{
+		{name: "CLI_in_pod_omits_UI", console: true, wantUI: false},
+		{name: "embedded_k8s_includes_UI", console: false, wantUI: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+			for _, proven := range []bool{false, true} {
+				t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
+					provenOn(t, proven)
+					cliParserHint := `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: "config.example:8443", method: "GET", pathPrefix: "/v1/items/"}]).`
+					wantSessionCount := 1
+					if proven {
+						cliParserHint = `The test made one more call than recorded. If GET config.example:8443 /v1/items/{}/values is a repeated background poll or shared call recorded per-test, re-record with 'keploy record' so this test captures every call it makes.`
+						wantSessionCount = 0
+					}
+					for _, seed := range []struct {
+						label     string
+						nextSteps string
+					}{
+						{
+							label:     "generic_miss",
+							nextSteps: "The test made one more call than recorded.",
+						},
+						{
+							label:     "cli_only_h2_parser_hint",
+							nextSteps: cliParserHint,
+						},
+					} {
+						t.Run(seed.label, func(t *testing.T) {
+							h := newPartialRunHarness(t, 1, 0)
+							h.cases[0].Name = "tc-1"
+							h.cases[0].HTTPResp.StatusCode = 200
+							h.cases[0].HTTPResp.Body = `{"ok":true}`
+							h.replayer.hookImpl = statusHooks{
+								respByTest: map[string]*models.HTTPResp{
+									"tc-1": {StatusCode: 500, Body: `{"error":"miss"}`},
+								},
+							}
+							h.replayer.config.Command = "./app"
+							h.replayer.config.CommandType = string(utils.Native)
+							h.replayer.config.Test.MaxFlakyChecks = 1
+							if mode.console {
+								h.replayer.SetConsole(stdoutConsole{})
+							} else {
+								h.replayer.SetConsole(nil)
+							}
+
+							miss := models.UnmatchedCall{
+								Protocol:      "HTTP2",
+								ActualSummary: "GET /v1/items/12345/values",
+								Destination:   "config.example:8443",
+								Kind:          models.MissExtraCall,
+								Recorded:      1,
+								MatchPhase:    models.MatchPhaseNoMocks,
+								NextSteps:     seed.nextSteps,
+							}
+							h.instr.mockErrorsFor = misses(reads(miss))
+
+							core, logs := observer.New(zapcore.InfoLevel)
+							h.replayer.logger = zap.New(core)
+							saved := utils.ErrCode
+							utils.ErrCode = 0
+							t.Cleanup(func() { utils.ErrCode = saved })
+
+							ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+							defer cancel()
+							_ = h.replayer.Start(ctx)
+
+							if len(h.report.results) == 0 || len(h.report.results[0].FailureInfo.UnmatchedCalls) == 0 {
+								t.Fatalf("missing UnmatchedCalls on tc-1 result: %+v", h.report.results)
+							}
+							perCall := h.report.results[0].FailureInfo.UnmatchedCalls[0].NextSteps
+							hasPerCallUI := strings.Contains(perCall, "Recordings page") && strings.Contains(perCall, "'Mark as worker mock'")
+							if hasPerCallUI != mode.wantUI {
+								t.Errorf("per-call NextSteps UI=%v, want %v; got %q", hasPerCallUI, mode.wantUI, perCall)
+							}
+							if seed.label == "cli_only_h2_parser_hint" && strings.Count(perCall, "sessionCalls:") != wantSessionCount {
+								t.Errorf("per-call NextSteps sessionCalls count=%d, want %d; got %q", strings.Count(perCall, "sessionCalls:"), wantSessionCount, perCall)
+							}
+
+							wantSummaryMsg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
+							if proven {
+								wantSummaryMsg = "Some testsets failed due to mock differences."
+							}
+							summaryLines := logs.FilterMessage(wantSummaryMsg).All()
+							if len(summaryLines) != 1 {
+								t.Fatalf("expected 1 end-of-run mock-differences line (%q), got %d: %v", wantSummaryMsg, len(summaryLines), logs.All())
+							}
+							endStep := fmt.Sprint(summaryLines[0].ContextMap()["next_step"])
+							hasEndUI := strings.Contains(endStep, "Recordings page") && strings.Contains(endStep, "'Mark as worker mock'")
+							if hasEndUI != mode.wantUI {
+								t.Errorf("end-of-run next_step UI=%v, want %v; got %q", hasEndUI, mode.wantUI, endStep)
+							}
+						})
+					}
+				})
+			}
+		})
+	}
 }

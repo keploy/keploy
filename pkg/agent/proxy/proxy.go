@@ -1971,16 +1971,27 @@ func (p *Proxy) replayLiveHasHTTP2MockAtPort(host string, port uint32) bool {
 	})
 }
 
-// replayPortFallbackHasHTTP2Mock decides the port-level h2 fallback when a
-// client names no host (or names an unrecorded SNI with no CONNECT host).
-// The fallback is allowed only when the port is unambiguous (no recorded HTTP/1
-// destination exists on that port in the set), and reads the whole-set HTTP/2
-// index only before the first test fires; once tests are running, live mocks
-// decide the fallback.
+// replayPortFallbackHasHTTP2Mock decides the port-level h2 fallback for a
+// client that names no host (no CONNECT host, no SNI). The fallback is allowed
+// only when the port is unambiguous (no recorded HTTP/1 destination exists on
+// that port in the set), and reads the whole-set HTTP/2 index only before the
+// first test fires; once tests are running, live mocks decide the fallback.
 func (p *Proxy) replayPortFallbackHasHTTP2Mock(port uint32) bool {
 	if p.recordedH1.hasAnyOnPort(port) {
 		return false
 	}
+	return p.replayUnrecordedSNIPortFallbackHasHTTP2Mock(port)
+}
+
+// replayUnrecordedSNIPortFallbackHasHTTP2Mock decides the port-level h2
+// fallback for a client whose SNI names an unrecorded host (for example behind
+// a load balancer whose TLS SNI differs from the recorded :authority) with no
+// CONNECT host. Hosts recorded speaking HTTP/1-only have already been rejected
+// before reaching this fallback, so another host speaking HTTP/1 on the same
+// port does not block boot-time h2 for the LB client. Whole-set port fallback
+// applies only before the first test fires; once tests are running, live mocks
+// decide.
+func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 	if p.replayLiveHasHTTP2Mock("", port) {
 		return true
 	}
@@ -2004,12 +2015,13 @@ func (p *Proxy) replayPortFallbackHasHTTP2Mock(port uint32) bool {
 //     (keeps an HTTP/1-only host on HTTP/1 even when another host shares the
 //     same port over HTTP/2).
 //  6. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
-//     only when no HTTP/1 destination was recorded on that port (and whole-set
-//     port fallback only before the first test fires).
+//     for an unrecorded SNI (live h2 on port, or whole-set h2 on port before
+//     the first test fires) so clients behind a load balancer keep h2 at boot
+//     even when another host on that port spoke HTTP/1.
 //
 // When no host is named (IP-literal dial: no CONNECT host, no SNI), decide by
 // dstIP against both whole-set indexes and live mocks before the port-level
-// fallback.
+// fallback, which stays off when any HTTP/1 destination was recorded on port.
 func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, port uint32) bool {
 	host := connectHost
 	if host == "" {
@@ -2036,7 +2048,7 @@ func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, por
 		if connectHost != "" {
 			return false
 		}
-		return p.replayPortFallbackHasHTTP2Mock(port)
+		return p.replayUnrecordedSNIPortFallbackHasHTTP2Mock(port)
 	}
 	if dstIP != nil {
 		ipStr := dstIP.String()

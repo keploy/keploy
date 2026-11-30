@@ -84,6 +84,22 @@ func defaultPortReached(m *models.Mock) (uint32, bool) {
 	return port, ok && isMysqlPort(port, nil)
 }
 
+// http1MockPort returns the concrete TCP port an HTTP/1 mock recorded
+// reaching. An explicit port in authority or the scheme default of HTTPReq.URL
+// wins; when neither names a port (the normal http.ReadRequest shape: Host
+// without port and path-only URL), Metadata["tls"] == "true" selects 443 and
+// otherwise the mock is plaintext HTTP on port 80 (the HTTP/1 recorder writes
+// tls: "true" on TLS exchanges and omits the key on plaintext).
+func http1MockPort(mk *models.Mock, authority string) int {
+	if pt := httpMockPort(authority, mk.Spec.HTTPReq.URL); pt > 0 {
+		return pt
+	}
+	if mk.Spec.Metadata != nil && strings.EqualFold(mk.Spec.Metadata["tls"], "true") {
+		return 443
+	}
+	return 80
+}
+
 // http1DestinationKey identifies a recorded HTTP/1 destination (host and port)
 // so the replay ALPN decision knows which hosts spoke HTTP/1 across the whole
 // test set without changing destinationKey or DiskMocks.LoadDestinations.
@@ -99,8 +115,7 @@ func http1DestinationKey(m *models.Mock) string {
 	if host == "" {
 		return ""
 	}
-	pt := httpMockPort(authority, m.Spec.HTTPReq.URL)
-	return host + "\x00" + strconv.Itoa(pt)
+	return host + "\x00" + strconv.Itoa(http1MockPort(m, authority))
 }
 
 // SelectRecordedDestinations returns, in recorded order, the earliest mock from
@@ -180,7 +195,7 @@ func uniqueSortedMocks(byKey map[string]*models.Mock) []*models.Mock {
 }
 
 // recordedH1 is one destination a recording reached speaking HTTP/1: its
-// recorded host (lower case, trailing dot trimmed) and port (0 when unknown).
+// recorded host (lower case, trailing dot trimmed) and concrete port (> 0).
 type recordedH1 struct {
 	host string
 	port int
@@ -207,7 +222,7 @@ func (r *recordedHTTP1) seed(mocks []*models.Mock) {
 		if host == "" {
 			continue
 		}
-		entry := recordedH1{host: host, port: httpMockPort(authority, mk.Spec.HTTPReq.URL)}
+		entry := recordedH1{host: host, port: http1MockPort(mk, authority)}
 		if _, dup := seen[entry]; dup {
 			continue
 		}
@@ -219,7 +234,9 @@ func (r *recordedHTTP1) seed(mocks []*models.Mock) {
 
 // lookup reports whether the HTTP/1 destination index has been seeded (seeded)
 // and whether the stored set's recording reached host:port speaking HTTP/1
-// (matched), by the rule httpMockCalled applies to staged HTTP/1 mocks.
+// (matched). Every seeded entry carries a concrete port (explicit, scheme
+// default, TLS metadata 443, or plaintext default 80), so matching is exact on
+// port.
 func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) {
 	d := r.dests.Load()
 	if d == nil {
@@ -229,7 +246,7 @@ func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) 
 		return true, false
 	}
 	for _, h := range *d {
-		if sameHostName(h.host, host) && (h.port == 0 || int64(h.port) == int64(port)) {
+		if sameHostName(h.host, host) && int64(h.port) == int64(port) {
 			return true, true
 		}
 	}
@@ -237,21 +254,23 @@ func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) 
 }
 
 // has reports whether the stored set's recording reached host:port speaking
-// HTTP/1, by the rule httpMockCalled applies to staged HTTP/1 mocks.
+// HTTP/1.
 func (r *recordedHTTP1) has(host string, port uint32) bool {
 	_, matched := r.lookup(host, port)
 	return matched
 }
 
 // hasAnyOnPort reports whether the stored set's recording reached any HTTP/1
-// destination at port (or at an unspecified port 0, which may match any port).
+// destination at port. Portless HTTP/1 mocks resolve to port 443 when tagged
+// with tls="true" (or https://) and port 80 otherwise, rather than matching
+// every port.
 func (r *recordedHTTP1) hasAnyOnPort(port uint32) bool {
 	d := r.dests.Load()
 	if d == nil {
 		return false
 	}
 	for _, h := range *d {
-		if h.port == 0 || int64(h.port) == int64(port) {
+		if int64(h.port) == int64(port) {
 			return true
 		}
 	}
