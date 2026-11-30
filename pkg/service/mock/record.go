@@ -281,7 +281,6 @@ func (m *mockService) Record(ctx context.Context) error {
 		}
 	}()
 	m.mockDB.ResetCounterID()
-	m.deleteMappings(persistCtx, name)
 	if requests {
 		// The old cases stay until the run has ended so the new ones are numbered after them: a flow
 		// re-recorded on its own must not reuse the names of the flows the set carries.
@@ -743,6 +742,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			utils.SetExitCodeOnce(utils.ExitKeployError)
 			return fmt.Errorf("the recording was not saved: %w", err)
 		}
+		m.deleteMappings(persistCtx, name)
 		m.logger.Info("recording stopped; captured mocks saved", zap.Int("mocks", mockCount), zap.String("mock-set", name))
 		sayUnconfirmed()
 		return nil
@@ -901,6 +901,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			utils.LogError(m.logger, err, stopReason, zap.String("mock-set", name))
 			return fmt.Errorf("%s: %w", stopReason, err)
 		}
+		m.deleteMappings(persistCtx, name)
 		sayUnconfirmed()
 	}
 	if keep && m.mappingDB != nil {
