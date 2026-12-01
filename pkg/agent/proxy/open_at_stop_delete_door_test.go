@@ -344,8 +344,8 @@ func TestUnsetScopedBackgroundStartupDeleteRemovesFromStartupTier(t *testing.T) 
 				mm.windowMu.Unlock()
 			}
 			bg, exact := mm.servedBackground(nil)
-			if bg == nil || exact {
-				t.Fatalf("premise: want non-exact armed background (bg=%v exact=%v)", bg != nil, exact)
+			if bg == nil || exact != scopeOpen {
+				t.Fatalf("premise: want armed background with exact=%v (bg=%v exact=%v)", scopeOpen, bg != nil, exact)
 			}
 			stp, _ := mm.GetStartupMocks()
 			var target *models.Mock
