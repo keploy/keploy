@@ -74,8 +74,8 @@ func TestAFaultRoundTrips(t *testing.T) {
 		if err != nil || len(out) != 1 || out[0].Spec.Fault == nil || *out[0].Spec.Fault != want || out[0].Kind != models.HTTP {
 			t.Fatalf("yaml round-trip: err=%v %+v, want an HTTP mock with %+v", err, out, want)
 		}
-		if ip, ok := encodeMockInPlace(m); !ok || ip.(*inPlaceDoc).Kind != models.HTTPFault {
-			t.Fatalf("the in-place encoder writes a fault mock as %+v, want kind HttpFault", ip)
+		if ip, ok, err := encodeMockInPlace(m); err != nil || !ok || ip.(*inPlaceDoc).Kind != models.HTTPFault {
+			t.Fatalf("the in-place encoder writes a fault mock as %+v (err=%v), want kind HttpFault", ip, err)
 		}
 
 		jsonBytes, err := yaml.MarshalDoc(yaml.FormatJSON, doc)

@@ -16,11 +16,13 @@
 # listeners in its namespace and hands the agent their ports in place of
 # marker ports the CLI was given. The app reaches its dependency by its
 # compose service name, so every call needs an answer of keploy's DNS server,
-# and its HTTP calls go through keploy's proxy. Each leg records three calls
-# and replays them:
-#   1. the proxy on the resolver's TCP port and the DNS server on its UDP
-#      port: both move;
-#   2. the DNS server on the resolver's TCP port: it moves.
+# Each leg records three calls and replays them:
+#   1. the proxy on the resolver's TCP port (moves) and the DNS server on the
+#      resolver's UDP port on 127.0.0.11 (does NOT move because UDP DNS binds
+#      the agent's exact redirect target IP, never 0.0.0.0; DNS still works);
+#   2. the DNS server on a UDP port taken on the agent's own target IP
+#      (moves, logs the new port, and eBPF DNS redirect follows the new port);
+#   3. the DNS server on the resolver's TCP port (moves).
 # Each fails on a keploy whose agent fails its start on a taken port, and on
 # one that moves a server without telling its hooks (the app's calls, or
 # its lookups, then reach nothing).
@@ -55,7 +57,8 @@ PORT=$(free_port) || exit 1
 M_PROXY_TCP=$(free_port "$PORT") || exit 1
 M_DNS_TCP=$(free_port "$PORT" "$M_PROXY_TCP") || exit 1
 M_DNS_UDP=$(free_port "$PORT" "$M_PROXY_TCP" "$M_DNS_TCP") || exit 1
-FREE_PROXY=$(free_port "$PORT" "$M_PROXY_TCP" "$M_DNS_TCP" "$M_DNS_UDP") || exit 1
+M_DNS_UDP_TARGET=$(free_port "$PORT" "$M_PROXY_TCP" "$M_DNS_TCP" "$M_DNS_UDP") || exit 1
+FREE_PROXY=$(free_port "$PORT" "$M_PROXY_TCP" "$M_DNS_TCP" "$M_DNS_UDP" "$M_DNS_UDP_TARGET") || exit 1
 
 cleanup() {
   [ -f docker-compose.yml ] && sudo docker compose down --remove-orphans -t 2 >/dev/null 2>&1
@@ -82,6 +85,9 @@ sudo docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 ||
 # /proc/net's little-endian hex) and hands the agent their ports where the
 # CLI handed it a marker: --proxy-port M_PROXY_TCP -> the TCP port,
 # --dns-port M_DNS_TCP -> the TCP port, --dns-port M_DNS_UDP -> the UDP port.
+# When given --dns-port M_DNS_UDP_TARGET, it holds a UDP socket on the agent's
+# own non-loopback target IP at M_DNS_UDP_TARGET so exact-target UDP DNS must
+# detect the collision and move.
 mkdir -p img
 cat > img/port-taken-entry.sh <<'SH'
 #!/bin/bash
@@ -93,6 +99,7 @@ if [ -z "$tcp" ] || [ -z "$udp" ]; then
 fi
 tcp=$((16#$tcp)); udp=$((16#$udp))
 echo "port-taken: Docker's resolver listens on tcp 127.0.0.11:$tcp and udp 127.0.0.11:$udp here" >&2
+hold_target=0
 args=(); prev=
 for a in "$@"; do
   new=$a
@@ -100,21 +107,48 @@ for a in "$@"; do
     --proxy-port:"$M_PROXY_TCP") new=$tcp ;;
     --dns-port:"$M_DNS_TCP") new=$tcp ;;
     --dns-port:"$M_DNS_UDP") new=$udp ;;
+    --dns-port:"$M_DNS_UDP_TARGET") hold_target=1 ;;
   esac
   case "$a" in
     --proxy-port="$M_PROXY_TCP") new=--proxy-port=$tcp ;;
     --dns-port="$M_DNS_TCP") new=--dns-port=$tcp ;;
     --dns-port="$M_DNS_UDP") new=--dns-port=$udp ;;
+    --dns-port="$M_DNS_UDP_TARGET") hold_target=1 ;;
   esac
   [ "$new" != "$a" ] && echo "port-taken: ${prev:+$prev }$a -> $new" >&2
   args+=("$new"); prev=$a
 done
+if [ "$hold_target" -eq 1 ]; then
+  agent_ip=$(awk '/\|-- [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{ip=$2} /\/32 host LOCAL/{if (ip != "" && ip !~ /^127\./) {print ip; exit}}' /proc/net/fib_trie)
+  agent_ip=${agent_ip:-127.0.0.1}
+  ready_file=/tmp/port-taken-udp.ready
+  rm -f "$ready_file"
+  perl -MSocket -e '
+    my ($ip, $port, $rf) = @ARGV;
+    socket(my $s, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
+    bind($s, pack_sockaddr_in($port, inet_aton($ip))) or die "bind $ip:$port: $!";
+    open(my $fh, ">", $rf) or die "ready: $!";
+    print $fh "ok\n";
+    close($fh);
+    select(undef, undef, undef, undef);
+  ' "$agent_ip" "$M_DNS_UDP_TARGET" "$ready_file" &
+  i=0
+  while [ ! -f "$ready_file" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [ ! -f "$ready_file" ]; then
+    echo "port-taken: failed to bind UDP holder on $agent_ip:$M_DNS_UDP_TARGET" >&2
+    exit 98
+  fi
+  echo "port-taken: holding UDP on agent target $agent_ip:$M_DNS_UDP_TARGET" >&2
+fi
 exec /app/entrypoint.sh "${args[@]}"
 SH
 sudo docker tag "$AGENT_IMAGE" "$ORIG" || { echo "FAIL: cannot keep the loaded agent image"; exit 1; }
 cat > img/Dockerfile <<DOCKERFILE
 FROM $ORIG
-ENV M_PROXY_TCP=$M_PROXY_TCP M_DNS_TCP=$M_DNS_TCP M_DNS_UDP=$M_DNS_UDP
+ENV M_PROXY_TCP=$M_PROXY_TCP M_DNS_TCP=$M_DNS_TCP M_DNS_UDP=$M_DNS_UDP M_DNS_UDP_TARGET=$M_DNS_UDP_TARGET
 COPY port-taken-entry.sh /app/port-taken-entry.sh
 RUN chmod +x /app/port-taken-entry.sh
 ENTRYPOINT ["/app/port-taken-entry.sh", "/app/keploy", "agent", "--is-docker"]
@@ -180,16 +214,28 @@ with open(log, "rb") as f:
 PY
 }
 
-# moved LOG LEG SERVER...: each SERVER ("proxy", "DNS server") said its port
-# was taken and where it listens instead.
+# moved LOG LEG SPEC...: each SPEC is either "SERVER" (must move) or
+# "!SERVER" (must NOT move).
 moved() {
   local log=$1 leg=$2 s
   shift 2
   grep -q "port-taken: Docker's resolver listens" "$log" ||
     { echo "FAIL: $leg: the wrapper did not find the resolver's sockets"; grep -a "port-taken:" "$log" | head -5; FAIL=$((FAIL + 1)); return; }
   for s in "$@"; do
-    grep -aqE "the $s's port [0-9]+ is taken.*the $s listens on port [0-9]+ instead" "$log" ||
-      { echo "FAIL: $leg: the $s did not move off the resolver's port"; grep -aE "port-taken:|is taken|failed to start" "$log" | head -8; FAIL=$((FAIL + 1)); }
+    case "$s" in
+      !*)
+        s=${s#!}
+        if grep -aqE "the $s's port [0-9]+ is taken.*the $s listens on port [0-9]+ instead" "$log"; then
+          echo "FAIL: $leg: the $s moved unexpectedly when only 127.0.0.11 held the UDP port"
+          grep -aE "port-taken:|is taken|failed to start" "$log" | head -8
+          FAIL=$((FAIL + 1))
+        fi
+        ;;
+      *)
+        grep -aqE "the $s's port [0-9]+ is taken.*the $s listens on port [0-9]+ instead" "$log" ||
+          { echo "FAIL: $leg: the $s did not move off the taken port"; grep -aE "port-taken:|is taken|failed to start" "$log" | head -8; FAIL=$((FAIL + 1)); }
+        ;;
+    esac
   done
 }
 
@@ -254,10 +300,13 @@ leg() {
   [ "$FAIL" -eq "$before" ] || tail -40 "$tlog"
 }
 
-echo "== 1. the proxy on the resolver's TCP port, the DNS server on its UDP port =="
-leg both "$M_PROXY_TCP" "$M_DNS_UDP" proxy "DNS server"
+echo "== 1. proxy on resolver TCP (moves), DNS on resolver UDP 127.0.0.11 (must NOT move; exact target bind avoids collision) =="
+leg both "$M_PROXY_TCP" "$M_DNS_UDP" proxy "!DNS server"
 
-echo "== 2. the DNS server on the resolver's TCP port =="
+echo "== 2. DNS UDP port taken on agent's own target IP (moves and eBPF redirect follows) =="
+leg dns-udp-target "$FREE_PROXY" "$M_DNS_UDP_TARGET" "DNS server"
+
+echo "== 3. the DNS server on the resolver's TCP port (moves) =="
 leg dns-tcp "$FREE_PROXY" "$M_DNS_TCP" "DNS server"
 
 if [ "$FAIL" -ne 0 ]; then

@@ -87,6 +87,9 @@ func recordedParts(m *models.Mock) httpParts {
 // recordedBody is r's body as the parts read it: the recorded body's own
 // bytes, never a copy (parseRecordedParts).
 func recordedBody(r *models.HTTPReq) []byte {
+	if r.BodyUndecoded {
+		return []byte(r.BodyRaw)
+	}
 	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
 }
 

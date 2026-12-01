@@ -58,6 +58,13 @@ type DiskMocks struct {
 	// (LoadDestinations). One entry per destination and port, resident.
 	destinations map[string]diskEntry
 
+	// http1Destinations is, for each recorded HTTP/1 destination a mock on
+	// disk reached (http1DestinationKey), the entry of the first one recorded
+	// (LoadHTTP1Destinations). Kept separate from destinations so
+	// LoadDestinations stays unchanged while the ALPN decision knows every
+	// HTTP/1-only host in the set across all test windows.
+	http1Destinations map[string]diskEntry
+
 	// statements is the statement catalog: for each statement a mock on disk
 	// records (its kind and models.StatementKey), the entry of the first one
 	// recorded (LoadStatements). One entry per statement, resident.
@@ -125,6 +132,16 @@ type DiskMocks struct {
 	startupCacheBudget int64
 	beforeCache        beforeBandCache
 	beforeDecodes      atomic.Int64
+	loadBeforeCalls    atomic.Int64
+	loadAllCalls       atomic.Int64
+}
+
+// spilledRespMeta holds the immutable pre-computed recorded response byte
+// length and SHA-256 digest for a spilled response blob, attached directly to
+// its diskEntry so readAt needs no secondary map or lock.
+type spilledRespMeta struct {
+	bytes  int64
+	digest [32]byte
 }
 
 // defaultStartupBandCacheBytes caps the decoded startup-band cache kept by
@@ -158,6 +175,9 @@ type diskEntry struct {
 	length      int
 	respOff     int64
 	respLen     int
+	// respMeta carries immutable (bytes, sha256) computed above d.mu.Lock for
+	// spilled responses; nil for inline responses.
+	respMeta *spilledRespMeta
 	// messageDelivery records models.IsMessageDelivery(m) before a large HTTP
 	// response is elided to disk, so readAt restores it via MarkMessageDelivery.
 	messageDelivery bool
@@ -258,6 +278,16 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// large response bodies because the HTTP matcher hydrates on serve.
 	spill := EligibleForResponseSpill(m) || (m != nil && m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes)
 
+	// Capture IsMessageDelivery and response body digest BEFORE taking d.mu so
+	// hashing large bodies (e.g. 88 MB) never stalls concurrent DiskMocks readers.
+	isDelivery := models.IsMessageDelivery(m)
+	var spillMeta *spilledRespMeta
+	if spill {
+		var meta spilledRespMeta
+		meta.bytes, meta.digest = models.ResponsePayloadDigest(m)
+		spillMeta = &meta
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -272,12 +302,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		respBlob = b
 		if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
-			spill, respBlob = false, nil
+			spill, respBlob, spillMeta = false, nil, nil
 		}
 	}
-
-	// Capture IsMessageDelivery before eliding a spilled response body.
-	isDelivery := models.IsMessageDelivery(m)
 
 	// Elide a spilled response for encoding, then restore (caller drops m anyway).
 	httpResp, mongoResp := m.Spec.HTTPResp, m.Spec.MongoResponses
@@ -305,7 +332,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
-		messageDelivery: isDelivery}
+		respMeta: spillMeta, messageDelivery: isDelivery}
 	d.byName[m.Name] = e
 	d.entries = append(d.entries, e)
 	// Listed by kind (RangeKind) for the kinds diskListsKind names.
@@ -365,6 +392,14 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 				d.destinations = make(map[string]diskEntry)
 			}
 			d.destinations[k] = e
+		}
+	}
+	if k := http1DestinationKey(m); k != "" {
+		if first, ok := d.http1Destinations[k]; !ok || e.reqTsNano < first.reqTsNano {
+			if d.http1Destinations == nil {
+				d.http1Destinations = make(map[string]diskEntry)
+			}
+			d.http1Destinations[k] = e
 		}
 	}
 	if k := models.StatementKey(m); k != "" {
@@ -552,9 +587,14 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen
-		m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		hydrate := func() (*models.HTTPResp, []models.MongoResponse, error) {
 			return d.loadResponse(respOff, respLen)
-		})
+		}
+		if e.respMeta != nil {
+			m.SetSpilled(hydrate, e.respMeta.bytes, e.respMeta.digest)
+		} else {
+			m.SetResponseHydrator(hydrate)
+		}
 	}
 	return m, nil
 }
@@ -775,6 +815,7 @@ func (d *DiskMocks) LoadAnswerPlaced(from, to time.Time) ([]*models.Mock, error)
 // demand. A consumer's poll sent as the app boots and answered in a test is
 // placed at its answer, and is that test's, not start-up traffic.
 func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
+	d.loadBeforeCalls.Add(1)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -889,6 +930,17 @@ func (d *DiskMocks) SetStartupCacheBudget(budget int64) {
 // BeforeDecodes returns how many records LoadBefore has decoded from storage
 // (diagnostics/tests).
 func (d *DiskMocks) BeforeDecodes() int64 { return d.beforeDecodes.Load() }
+
+// LoadBeforeCalls returns how many times LoadBefore has been invoked
+// (diagnostics/tests).
+func (d *DiskMocks) LoadBeforeCalls() int64 { return d.loadBeforeCalls.Load() }
+
+// LoadAllCalls returns how many times LoadAll has been invoked
+// (diagnostics/tests).
+func (d *DiskMocks) LoadAllCalls() int64 { return d.loadAllCalls.Load() }
+
+// LoadGen returns the current SetOnLoad generation counter.
+func (d *DiskMocks) LoadGen() uint64 { return d.loadGen.Load() }
 
 // RangeRecordedBefore visits the mocks recorded before t, or at t's own
 // instant (integrations.RecordedBeforeReader), by request time (wherever they are placed: one placed at its answer may sit
@@ -1031,6 +1083,28 @@ func (d *DiskMocks) LoadDestinations() ([]*models.Mock, error) {
 	seen := make(map[int64]bool, len(d.destinations))
 	for _, e := range d.destinations {
 		// One mock may be the first of a destination and of a port.
+		if !seen[e.off] {
+			seen[e.off] = true
+			sel = append(sel, e)
+		}
+	}
+	d.mu.Unlock()
+	sortRecorded(sel, entryRequest)
+	return d.decodeAll(sel)
+}
+
+// LoadHTTP1Destinations returns, in recorded order, the first mock on disk of
+// each recorded HTTP/1 destination (http1DestinationKey), each mock once, for
+// the replay ALPN decision (Proxy.SeedRecordedHTTP1Destinations).
+func (d *DiskMocks) LoadHTTP1Destinations() ([]*models.Mock, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("disk mocks: store closed")
+	}
+	sel := make([]diskEntry, 0, len(d.http1Destinations))
+	seen := make(map[int64]bool, len(d.http1Destinations))
+	for _, e := range d.http1Destinations {
 		if !seen[e.off] {
 			seen[e.off] = true
 			sel = append(sel, e)
@@ -1235,6 +1309,7 @@ func diskKey(kind models.Kind, key string) string { return string(kind) + "\x00"
 
 // LoadAll returns every on-disk mock (lax mode needs the full per-test set).
 func (d *DiskMocks) LoadAll() ([]*models.Mock, error) {
+	d.loadAllCalls.Add(1)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()

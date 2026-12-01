@@ -113,3 +113,61 @@ func TestHoldsSessionIsTheSignalAHoldTakes(t *testing.T) {
 		t.Fatal("the re-record's signal is not the one its holds take")
 	}
 }
+
+func TestRecordingStopSignal(t *testing.T) {
+	var nilMgr *SyncMockManager
+	if nilMgr.RecordingStop(time.Now()) != nil {
+		t.Fatal("nil manager returned non-nil RecordingStop channel")
+	}
+
+	m := New(zap.NewNop())
+	m.SetOutputChannel(make(chan *models.Mock, 1))
+	t0 := time.Unix(6000, 0)
+
+	sig := m.RecordingStop(t0)
+	if sig == nil || closed(sig) {
+		t.Fatal("RecordingStop must return an open channel before NoteStop")
+	}
+
+	stopAt := t0.Add(5 * time.Second)
+	m.NoteStop(stopAt)
+	if !closed(sig) {
+		t.Fatal("NoteStop did not close RecordingStop channel")
+	}
+
+	// A request started before stopAt sees the closed channel immediately.
+	if before := m.RecordingStop(t0.Add(time.Second)); before == nil || !closed(before) {
+		t.Fatal("request started before stopAt should see closed RecordingStop")
+	}
+	// A shutdown-time request started after stopAt gets nil so it waits for
+	// its real answer or EOF instead of waking prematurely.
+	if after := m.RecordingStop(stopAt.Add(time.Second)); after != nil {
+		t.Fatal("request started after stopAt must get nil RecordingStop")
+	}
+
+	// Starting a new recording resets the signal to a fresh open channel.
+	m.SetOutputChannel(make(chan *models.Mock, 1))
+	next := m.RecordingStop(stopAt.Add(10 * time.Second))
+	if next == nil || closed(next) {
+		t.Fatal("SetOutputChannel did not reset RecordingStop for the next recording")
+	}
+	if !closed(sig) {
+		t.Fatal("previous recording's signal lost its closed state")
+	}
+
+	// A stale NoteStop older than endedStopAt must not fire the new session.
+	m.EndStoppedRecording()
+	m.StartRecordSession()
+	fresh := m.RecordingStop(stopAt.Add(20 * time.Second))
+	if fresh == nil || closed(fresh) {
+		t.Fatal("StartRecordSession did not arm a fresh RecordingStop channel")
+	}
+	m.NoteStop(stopAt) // older/equal to endedStopAt
+	if closed(fresh) {
+		t.Fatal("stale NoteStop fired the new recording's stop signal")
+	}
+	m.NoteStop(stopAt.Add(30 * time.Second))
+	if !closed(fresh) {
+		t.Fatal("new recording's NoteStop did not close its RecordingStop channel")
+	}
+}

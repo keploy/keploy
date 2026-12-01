@@ -118,6 +118,7 @@ type Hooks struct {
 	udp6Sendmsg link.Link
 	udp6Recvmsg link.Link
 	gp6         link.Link
+	dnsEgress   link.Link
 	objects     bpfObjects
 	cgBind4     link.Link
 	cgBind6     link.Link
@@ -174,6 +175,19 @@ type Hooks struct {
 	shmSrc *recordingStartSource
 	// steerTableWarn says once that the steer table could not be kept.
 	steerTableWarn sync.Once
+
+	// dnsOverflowWarned gates the once-per-run live WARN when UDP DNS queries
+	// exceed the 16-nameserver slot pool; dnsOverflowCarryV4/V6 keep per-family
+	// counts monotonic in CaptureLosses if ClearDNSSlotPorts resets BPF maps.
+	dnsOverflowWarned  atomic.Bool
+	dnsOverflowCarryV4 atomic.Uint64
+	dnsOverflowCarryV6 atomic.Uint64
+}
+
+// hooksLoadFn is swapped in tests to exercise Hooks.Load background watcher
+// wiring against an isolated BPF object without attaching to the root cgroup.
+var hooksLoadFn = func(h *Hooks, ctx context.Context, opts agent.HookCfg, setupOpts config.Agent) error {
+	return h.load(ctx, opts, setupOpts)
 }
 
 func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.Agent) error {
@@ -181,7 +195,7 @@ func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	h.sess.Set(uint64(0), &agent.Session{
 		ID: uint64(0), // need to check this one
 	})
-	err := h.load(ctx, opts, setupOpts)
+	err := hooksLoadFn(h, ctx, opts, setupOpts)
 	if err != nil {
 		if h.instanceLock != nil {
 			_ = h.instanceLock.Release()
@@ -229,6 +243,17 @@ func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		}
 	})
 
+	// Poll DNS slot overflow counters live while hooks are loaded so the first
+	// refused query beyond 16 distinct nameservers logs a WARN immediately
+	// (before shutdown).
+	dnsWatched := make(chan struct{})
+	g.Go(func() error {
+		defer close(dnsWatched)
+		defer utils.Recover(h.logger)
+		watchDNSSlotOverflow(ctx, h.logger, h.DNSSlotOverflowCounts, &h.dnsOverflowWarned, dnsSlotOverflowPollInterval)
+		return nil
+	})
+
 	// The application's AF_UNIX connects to sockets no member of it owns
 	// (unixconn.go): calls keploy's proxy never sees.
 	h.startUnixConn(ctx)
@@ -238,6 +263,7 @@ func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 		<-ctx.Done()
 		<-watched
 		<-swept
+		<-dnsWatched
 		h.unLoad(ctx, opts)
 
 		// deleting in order to free the memory on shutdown.
@@ -784,6 +810,17 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.gp6 = gp6
 
+	dnsEg, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupInetEgress,
+		Program: objs.K_dnsEgress,
+	})
+	if err != nil {
+		utils.LogError(h.logger, err, "failed to attach the DNS egress credit cgroup hook")
+		return err
+	}
+	h.dnsEgress = dnsEg
+
 	h.logger.Debug("keploy initialized and probes added to the kernel.")
 
 	var agentInfo = structs.AgentInfo{}
@@ -886,10 +923,28 @@ func (h *Hooks) ProxyIPv4() string {
 	return h.proxyIP4
 }
 
+// ProxyIPv6 is the native IPv6 address the application reaches the proxy at,
+// once Load has returned, or "" when the proxy uses an IPv4-mapped or unset
+// IPv6 address (in which case IPv6 DNS slots fall back to ::1).
+func (h *Hooks) ProxyIPv6() string {
+	var b [16]byte
+	for i := 0; i < 4; i++ {
+		binary.BigEndian.PutUint32(b[i*4:], h.proxyIP6[i])
+	}
+	ip := net.IP(b[:])
+	if ip.IsUnspecified() || ip.To4() != nil {
+		return ""
+	}
+	return ip.String()
+}
+
 // Compile-time proof that the Linux hooks report where the proxy is reached:
 // were the method renamed, the agent's type assertion would stop matching
 // and an --is-docker agent's DNS server would silently answer loopback.
-var _ agent.ProxyAddressReporter = (*Hooks)(nil)
+var (
+	_ agent.ProxyAddressReporter     = (*Hooks)(nil)
+	_ agent.ProxyIPv6AddressReporter = (*Hooks)(nil)
+)
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
 	// closing all events
@@ -952,6 +1007,11 @@ func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
 			utils.LogError(h.logger, err, "failed to close the gp6")
 		}
 	}
+	if h.dnsEgress != nil {
+		if err := h.dnsEgress.Close(); err != nil {
+			utils.LogError(h.logger, err, "failed to close the DNS egress credit hook")
+		}
+	}
 
 	if h.sockops != nil {
 		h.sockops.Close()
@@ -1000,6 +1060,7 @@ func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
 
 	// Close eBPF objects with proper synchronization
 	h.objectsMutex.Lock()
+	h.checkDNSSlotOverflowLocked()
 	h.stopAppConns()
 	if err := h.closeInstanceFork(); err != nil {
 		utils.LogError(h.logger, err, "failed to close the sched_process_fork hook that keeps keploy instances")

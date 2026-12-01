@@ -133,20 +133,22 @@ func TestSplitGrpcMessagesKeepsEachMessageUncompressed(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrUndecodableGrpcMessage), "a message that does not inflate: %v", err)
 }
 
-// The first message of a call's side, as the proxy-mode ingress records it:
-// inflated when compressed, and a compressed one cut short or not inflating
-// is ErrUndecodableGrpcMessage.
+// A call's side's message, as the proxy-mode ingress records it: inflated
+// when compressed, and a compressed one cut short or not inflating is
+// ErrUndecodableGrpcMessage.
 func TestIngressMessageInflatesACompressedMessage(t *testing.T) {
 	plain := order()
-	m, err := ingressMessage(framedMsg(1, compressed(t, "gzip", plain)), "gzip")
+	msgs, err := ingressMessages(framedMsg(1, compressed(t, "gzip", plain)), "gzip")
 	require.NoError(t, err)
-	assert.Equal(t, uint(0), m.CompressionFlag)
-	assert.Equal(t, orderText, m.DecodedData)
-	m, err = ingressMessage(framedMsg(0, plain), "")
+	require.Len(t, msgs, 1)
+	assert.Equal(t, uint(0), msgs[0].CompressionFlag)
+	assert.Equal(t, orderText, msgs[0].DecodedData)
+	msgs, err = ingressMessages(framedMsg(0, plain), "")
 	require.NoError(t, err)
-	assert.Equal(t, orderText, m.DecodedData)
+	require.Len(t, msgs, 1)
+	assert.Equal(t, orderText, msgs[0].DecodedData)
 	whole := framedMsg(1, compressed(t, "gzip", plain))
-	_, err = ingressMessage(whole[:len(whole)-3], "gzip")
+	_, err = ingressMessages(whole[:len(whole)-3], "gzip")
 	assert.True(t, errors.Is(err, ErrUndecodableGrpcMessage), "cut short: %v", err)
 }
 
@@ -163,7 +165,7 @@ func TestSplitGrpcMessagesBoundsADirectionAsAWhole(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrDecompressedTooLarge), "two that add up past it: %v", err)
 	bomb := framedMsg(1, compressed(t, "gzip", bytes.Repeat([]byte{0}, 64<<20)))
 	require.Less(t, len(bomb), 256<<10, "a small compressed message")
-	_, err = ingressMessage(bomb, "gzip")
+	_, err = ingressMessages(bomb, "gzip")
 	assert.True(t, errors.Is(err, ErrDecompressedTooLarge), "a zip bomb: %v", err)
 }
 

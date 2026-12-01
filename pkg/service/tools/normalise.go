@@ -203,7 +203,7 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 					t.logger.Info("not normalizing a test case that failed on a template variable",
 						zap.String("test-case-id", testCase.Name), zap.String("test-set-id", testSetID),
 						zap.String("where", models.AdviceLogText(f.Where)), zap.String("placeholder", f.Placeholder), zap.String("why", models.AdviceLogText(f.Why)),
-						zap.String("next_step", "if the app issues this value anew each run, make the place that issues it a {{capture ...}}; if the value changed on purpose, edit the expected value or re-record the test case. --allow-high-risk writes this run's value over the placeholder, and the next run fails on it"))
+						zap.String("next_step", "if the app issues this value anew each run, make the place that issues it a {{capture ...}}; if the value may have changed on purpose, ask the developer whether the change is intended, and only on their yes edit the expected value or re-record the test case. --allow-high-risk writes this run's value over the placeholder, and the next run fails on it"))
 				}
 				continue
 			}

@@ -147,16 +147,21 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 			// A compressed message keploy cannot inflate: recorded, it
 			// would be bytes no app reads as its message, and replay would
 			// send them uncompressed. Skipped, as the egress recorder skips
-			// such a call; one that inflates past the test-case size limit
-			// is skipped as one past it on the wire. Told unless the
+			// such a call; one whose messages come to more than the
+			// test-case size limit (inflated, a stream's together) is
+			// skipped as one past it on the wire. Told unless the
 			// recording's filters leave the call out anyway.
 			if Utils.IsGrpcFiltered(logger, stream.GRPCReq, opts) {
 				return
 			}
 			method := zap.String("method", stream.GRPCReq.Headers.PseudoHeaders[":path"])
 			if errors.Is(stream.MessageErr, pkg.ErrDecompressedTooLarge) {
-				logger.Error("gRPC test case data exceeds the test-case size limit once inflated, skipping capture",
+				logger.Error("gRPC test case data exceeds the test-case size limit, skipping capture",
 					method, zap.Error(stream.MessageErr))
+				// Counted and told as a call over the limit is
+				// (CaptureGRPC): its messages, inflated or not, a
+				// stream's together, came to more than a test case holds.
+				Utils.NoteGRPCOverSizeLimit(ctx, logger, stream.GRPCReq.Headers.PseudoHeaders[":path"], Utils.TestCaseLimit)
 				return
 			}
 			logger.Warn("Not recording a gRPC call whose compressed message keploy cannot inflate",

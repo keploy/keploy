@@ -106,7 +106,10 @@ type IdleMarker interface {
 // The parser marks once it has chosen the answer and consumed what answers
 // with it, and releases the mark before it writes the answer: from the release
 // to its next read its handler is not blocked reading, so a test's end waits
-// for the answer as for any other. The mark covers only the handler: bytes the
+// for the answer as for any other. A no-answer hold (such as an open-at-stop
+// HTTP/2 stream that holds until the application cancels or closes without
+// writing a response) marks idle across the hold and releases only when the
+// hold ends. The mark covers only the handler: bytes the
 // application sent meanwhile, and a request the parser holds (HoldRequest),
 // still keep the connection pending, so a parser that holds the request it
 // waits on releases that hold for the wait. The holder WithRequestHolder

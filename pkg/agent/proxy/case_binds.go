@@ -84,21 +84,49 @@ func (c *caseBinds) pair(live *models.HTTPReq, body bool) (test string, rec lear
 	return c.test, c.cases[i], c.binds[i], true
 }
 
+// requestTakerCheckBox wraps the ingress request-taker check for atomic storage.
+type requestTakerCheckBox struct{ has func() bool }
+
+// SetRequestTakerCheck installs a check reporting whether the agent's ingress
+// proxy has a request taker wired. When installed and returning false,
+// setCaseBinds notes unbound request-bound variables as missing a request taker
+// rather than claiming no request of the test reached the application.
+func (p *Proxy) SetRequestTakerCheck(fn func() bool) {
+	if fn == nil {
+		p.requestTakerCheck.Store(nil)
+		return
+	}
+	p.requestTakerCheck.Store(&requestTakerCheckBox{has: fn})
+}
+
+func (p *Proxy) hasRequestTaker() bool {
+	if b := p.requestTakerCheck.Load(); b != nil && b.has != nil {
+		return b.has()
+	}
+	return true
+}
+
 // setCaseBinds gives the requests that reach the application from now
 // test's recorded requests to pair with (caseBinds), and notes each
 // variable bound at one as not bound until its request pairs, in test's
 // scope as it begins (MockManager.NoteExactTestAtOpen: the agent gives a
 // test's cases before it opens the test's view): one whose request never
-// comes misses saying so.
+// comes misses saying so. When the agent's ingress proxy has no request taker
+// wired, the note says so instead of blaming the test.
 func (p *Proxy) setCaseBinds(test string, cases []models.ClientCase) {
 	p.caseBinds.set(test, cases)
 	m := p.getMockManager()
 	if m == nil {
 		return
 	}
+	hasTaker := p.hasRequestTaker()
 	notes := map[string]string{}
 	for _, c := range cases {
 		for _, b := range c.Binds {
+			if !hasTaker {
+				notes[b.Name] = fmt.Sprintf("the test binds it at test case %s's request, at %s, and this agent has no request taker wired to read the test's requests", c.Name, b.Place)
+				continue
+			}
 			notes[b.Name] = fmt.Sprintf("the test binds it at test case %s's request, at %s, and no request of the test reached the application in that test case's place before this call", c.Name, b.Place)
 		}
 	}

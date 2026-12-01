@@ -745,7 +745,7 @@ func TestADecodeRefusedRoomStopsAndHoldsNothing(t *testing.T) {
 		}
 	}
 	// What it does not decode, it does not reserve for.
-	for _, enc := range []string{"", "identity", "zstd"} {
+	for _, enc := range []string{"", "identity", "deflate"} {
 		l := reserveLedger{room: 1}
 		if out, err := DecompressReserving(zap.NewNop(), enc, body, 5<<20, l.reserve); err != nil || len(out) != len(body) || l.calls != 0 {
 			t.Errorf("encoding %q: %d bytes, err %v, %d reserve calls; want the body as is and none", enc, len(out), err, l.calls)

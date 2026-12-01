@@ -1326,32 +1326,53 @@ func TestRolloverStartupCarryBoundedAcrossMultipleCuts(t *testing.T) {
 		waitForSavedTest(t, rr.dir, lastSet, "test-1")
 		rr.stop()
 
-		// Total startup bytes carried into the test's set from all earlier sets
-		// must stay within sr.limit, and the earliest startup mock must be present.
+		// Find the index of lastSet (the set that received test-1). Under load,
+		// a trailing startup mock written into lastSet after resolveStartup
+		// backfilled mock-0 can legitimately push lastSet past sr.limit and
+		// roll over to a further set before rr.stop(); measure carried bytes
+		// strictly against sets preceding each set, never including the set
+		// itself.
+		rr.ro.mu.Lock()
+		allSets := append([]string(nil), rr.ro.sets...)
+		rr.ro.mu.Unlock()
+		testIdx := -1
+		for i, id := range allSets {
+			if id == lastSet {
+				testIdx = i
+				break
+			}
+		}
+		if testIdx <= 0 {
+			t.Fatalf("lastSet %s not found after s0 in %v", lastSet, allSets)
+		}
+
+		// Every set from test-1's set onward must carry mock-0 and stay within
+		// sr.limit bytes of startup mocks copied from earlier sets.
 		earlier := map[string]struct{}{}
-		for _, id := range rr.ro.sets[:len(rr.ro.sets)-1] {
-			s := readSet(t, rr.dir, id)
-			for name := range s.mocks {
+		for i, id := range allSets {
+			disk := readSet(t, rr.dir, id)
+			if i >= testIdx {
+				if _, ok := disk.mocks["mock-0"]; !ok {
+					t.Fatalf("set %s missing earliest startup mock-0", id)
+				}
+				var totalCarried int64
+				for name, doc := range disk.mocks {
+					if _, fromEarlier := earlier[name]; fromEarlier {
+						totalCarried += int64(len(doc))
+					}
+				}
+				if totalCarried > limit {
+					t.Fatalf("set %s carried %d startup bytes from earlier sets; want <= %d", id, totalCarried, limit)
+				}
+			}
+			for name := range disk.mocks {
 				earlier[name] = struct{}{}
 			}
-		}
-		lastDisk := readSet(t, rr.dir, lastSet)
-		if _, ok := lastDisk.mocks["mock-0"]; !ok {
-			t.Fatalf("last set %s missing earliest startup mock-0", lastSet)
-		}
-		var totalCarried int64
-		for name, doc := range lastDisk.mocks {
-			if _, fromEarlier := earlier[name]; fromEarlier {
-				totalCarried += int64(len(doc))
-			}
-		}
-		if totalCarried > limit {
-			t.Fatalf("last set %s carried %d startup bytes from earlier sets; want <= %d", lastSet, totalCarried, limit)
 		}
 
 		// Sets before firstTest that never receive a test (s1, s2, ...) are
 		// not backfilled with mock-0.
-		for _, id := range rr.ro.sets[1 : len(rr.ro.sets)-1] {
+		for _, id := range allSets[1:testIdx] {
 			s := readSet(t, rr.dir, id)
 			if _, wrong := s.mocks["mock-0"]; wrong {
 				t.Fatalf("set %s (never received a test) was unnecessarily backfilled with mock-0", id)
@@ -1366,6 +1387,78 @@ func TestRolloverStartupCarryBoundedAcrossMultipleCuts(t *testing.T) {
 				if _, ok := entry.ContextMap()["next_step"]; !ok {
 					t.Fatalf("startup cap Warn missing next_step field: %+v", entry.ContextMap())
 				}
+			}
+		}
+		if capWarns != 1 {
+			t.Fatalf("startup carry budget Warn count = %d; want 1", capWarns)
+		}
+	})
+
+	t.Run("rollover triggered right after startup backfill keeps carry bounded", func(t *testing.T) {
+		const limit = 4096
+		core, logs := observer.New(zapcore.WarnLevel)
+		ro := &countRoller{limit: limit}
+		rr := startRollRecWithLogger(t, ro, zap.New(core))
+		// Deterministic 3 cuts before test-1: 2 mocks (~2080 B each) per set.
+		rr.mock(rollMock("boot-00", rollT0, 1500))
+		rr.mock(rollMock("boot-01", rollT0.Add(1*time.Millisecond), 1500))
+		rr.rolledTo(1)
+		rr.mock(rollMock("boot-02", rollT0.Add(2*time.Millisecond), 1500))
+		rr.mock(rollMock("boot-03", rollT0.Add(3*time.Millisecond), 1500))
+		rr.rolledTo(2)
+		rr.mock(rollMock("boot-04", rollT0.Add(4*time.Millisecond), 1500))
+		rr.mock(rollMock("boot-05", rollT0.Add(5*time.Millisecond), 1500))
+		rr.rolledTo(3)
+		// test-1 lands in s3 and triggers startup backfill of mock-0 (~2076 B).
+		t1 := rollT0.Add(50 * time.Millisecond)
+		rr.test(rollTest("test-1", t1, t1.Add(2*time.Millisecond)))
+		rr.ro.mu.Lock()
+		testSet := rr.ro.sets[3]
+		rr.ro.mu.Unlock()
+		waitForSavedTest(t, rr.dir, testSet, "test-1")
+		// A trailing pre-test mock (~2083 B) lands in s3 after backfill,
+		// pushing s3 past limit (2076+2083=4159 >= 4096, own 2083 >= 2048)
+		// and legitimately rolling over to s4.
+		rr.mock(rollMock("boot-06", rollT0.Add(6*time.Millisecond), 1500))
+		rr.rolledTo(4)
+		rr.stop()
+
+		rr.ro.mu.Lock()
+		allSets := append([]string(nil), rr.ro.sets...)
+		rr.ro.mu.Unlock()
+		if len(allSets) < 5 {
+			t.Fatalf("expected at least 5 sets after s3->s4 rollover, got %v", allSets)
+		}
+		earlier := map[string]struct{}{}
+		for i, id := range allSets {
+			disk := readSet(t, rr.dir, id)
+			if i >= 3 {
+				if _, ok := disk.mocks["mock-0"]; !ok {
+					t.Fatalf("set %s missing earliest startup mock-0", id)
+				}
+				var totalCarried int64
+				for name, doc := range disk.mocks {
+					if _, fromEarlier := earlier[name]; fromEarlier {
+						totalCarried += int64(len(doc))
+					}
+				}
+				if totalCarried > limit {
+					t.Fatalf("set %s carried %d startup bytes from earlier sets; want <= %d", id, totalCarried, limit)
+				}
+			}
+			for name := range disk.mocks {
+				earlier[name] = struct{}{}
+			}
+		}
+		for _, id := range allSets[1:3] {
+			if _, wrong := readSet(t, rr.dir, id).mocks["mock-0"]; wrong {
+				t.Fatalf("set %s (never received a test) was unnecessarily backfilled with mock-0", id)
+			}
+		}
+		var capWarns int
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, "rollover carry budget") {
+				capWarns++
 			}
 		}
 		if capWarns != 1 {

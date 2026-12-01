@@ -463,7 +463,8 @@ func TestRecordV2_FaultTimeoutAfterTheAnswerInFlightWhenTheCaptureJoined(t *test
 	}
 }
 
-// Neither side ending it: the recording stopped with the call unanswered.
+// Neither side ending it: the recording stopped with the call still waiting for
+// its first answer byte, so it is recorded with OpenAtStop so replay holds it.
 func TestRecordV2_FaultNotRecordedWhenTheRecordingStops(t *testing.T) {
 	c := newRelayedConn(t)
 	c.start(t)
@@ -477,9 +478,7 @@ func TestRecordV2_FaultNotRecordedWhenTheRecordingStops(t *testing.T) {
 		t.Errorf("the application read %q, %v; want nothing, then EOF", got, rerr)
 	}
 	mocks, err := c.finish(t)
-	if err != nil || len(mocks) != 0 {
-		t.Errorf("recorded %d mocks, %v; want none: the call was cut by the recording's stop, not by a side of it", len(mocks), err)
-	}
+	wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
 }
 
 // The capture lost part of the destination's stream: its end is not known
@@ -651,9 +650,9 @@ func TestRecordV2_FaultOnAPassthroughCallIsNotRecorded(t *testing.T) {
 	}
 }
 
-// A faulted call whose request does not decode is reported, as any is.
+// A faulted call whose request cannot be parsed is reported, as any is.
 func TestRecordV2_FaultOnARequestThatDoesNotDecodeIsAnError(t *testing.T) {
-	const req = "POST /charge HTTP/1.1\r\nHost: pay.example\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"
+	const req = "POST /charge HTTP/a.b\r\nHost: pay.example\r\nContent-Length: 3\r\n\r\nabc"
 	c := newRelayedConn(t)
 	c.start(t)
 	write(t, c.app, c.src, req)
@@ -691,10 +690,10 @@ func TestBuildHTTPMock_FaultOnlyOnAnUnfinishedAnswer(t *testing.T) {
 }
 
 // keploy record tells the agent it is stopping before it stops the
-// application (Session.MarkPeerEndedBy, EndAtStop): a call the application
-// had in flight, closed by that stop, ended in no fault of the upstream's or
-// of the application's own client, and records none. Before the answer and
-// after its head alike.
+// application (Session.MarkPeerEndedBy, EndAtStop): a call waiting for its
+// first answer byte when the stop closed the application is recorded with
+// OpenAtStop so replay holds it open; one cut partway through its answer is
+// still left out with no fault recorded.
 func TestRecordV2_FaultNotRecordedWhenTheAppIsStoppedMidCall(t *testing.T) {
 	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
 	for _, afterHead := range []bool{false, true} {
@@ -708,7 +707,11 @@ func TestRecordV2_FaultNotRecordedWhenTheAppIsStoppedMidCall(t *testing.T) {
 		}
 		c.stopBegun.Store(true)
 		appClosed(t, c)
-		mocks, _ := c.finish(t)
+		mocks, err := c.finish(t)
+		if !afterHead {
+			wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+			continue
+		}
 		for _, m := range mocks {
 			if m.Spec.Fault != nil {
 				t.Errorf("after the head %v: recorded fault %v, want none: the recording's stop closed the application, which did not give up on the call", afterHead, m.Spec.Fault)
@@ -717,20 +720,20 @@ func TestRecordV2_FaultNotRecordedWhenTheAppIsStoppedMidCall(t *testing.T) {
 	}
 }
 
-// A call that got no answer, whose first end is the client's and records no
-// fault: the hooks cannot judge the client's end (the macOS and Windows
-// hooks: nothing tells its giving up from its exit), its process exited on
-// its own, or the recording's stop closed the application. No fault is
-// recorded, and the call is not recorded at all, as before faults were
-// recorded. Nor is it left out: there is no answer to lose.
+// A call that got no answer, whose first end is the client's: when the hooks
+// cannot judge the client's end (EndUnjudged: macOS and Windows hooks), nothing
+// is recorded; when the recording's stop closed the application (EndAtStop) or
+// its process exited (EndAtExit), it is recorded with OpenAtStop so replay
+// holds it open. None of them is left out.
 func TestRecordV2_NoAnswerNotRecordedWhenTheClientsEndRecordsNoFault(t *testing.T) {
 	for _, e := range []struct {
-		name string
-		why  supervisor.NoFaultEnd
+		name       string
+		why        supervisor.NoFaultEnd
+		openAtStop bool
 	}{
-		{"the hooks cannot judge the client's end", supervisor.EndUnjudged},
-		{"the client's process exited on its own", supervisor.EndAtExit},
-		{"the recording's stop closed the application", supervisor.EndAtStop},
+		{"the hooks cannot judge the client's end", supervisor.EndUnjudged, false},
+		{"the client's process exited on its own", supervisor.EndAtExit, true},
+		{"the recording's stop closed the application", supervisor.EndAtStop, true},
 	} {
 		t.Run(e.name, func(t *testing.T) {
 			c := newRelayedConn(t)
@@ -747,8 +750,12 @@ func TestRecordV2_NoAnswerNotRecordedWhenTheClientsEndRecordsNoFault(t *testing.
 			if err != nil {
 				t.Fatalf("recordV2 = %v, want nil", err)
 			}
-			for _, m := range mocks {
-				t.Errorf("recorded a mock, fault %v; want nothing: the call got no answer, and its end records no fault", m.Spec.Fault)
+			if e.openAtStop {
+				wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+			} else {
+				for _, m := range mocks {
+					t.Errorf("recorded a mock, fault %v; want nothing: the call got no answer, and its end is unjudged", m.Spec.Fault)
+				}
 			}
 			if n := c.mgr.MocksLeftOut(); n != 0 || len(c.spans.all()) != 0 {
 				t.Fatalf("%d mocks left out, spans %v; want none: there was no answer to lose", n, c.spans.all())
@@ -916,10 +923,9 @@ func TestRecordV2_FaultTimeoutRecordedWhenTheAppGaveUpBeforeTheStop(t *testing.T
 }
 
 // An upstream end the relay reads once the recording's stop has begun is the
-// stop's too (Session.EndFollowedStop): keploy stops the application and its
-// dependencies' fixtures alike, and an upstream that closes or resets then
-// gave no fault the application met. No fault is recorded, by a close or a
-// reset, before the answer or after its head.
+// stop's too (Session.EndFollowedStop): before any answer byte, the call was
+// still open at the stop and is recorded with OpenAtStop (not the upstream's
+// close or reset); after the head, no fault is recorded.
 func TestRecordV2_FaultNotRecordedWhenTheUpstreamEndsAfterTheStopBegan(t *testing.T) {
 	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
 	for _, tc := range []struct {
@@ -947,7 +953,11 @@ func TestRecordV2_FaultNotRecordedWhenTheUpstreamEndsAfterTheStopBegan(t *testin
 				_ = c.dest.Close()
 			}
 			awaitPeerEnd(t, c, fakeconn.FromDest)
-			mocks, _ := c.finish(t)
+			mocks, err := c.finish(t)
+			if !tc.afterHead {
+				wantFault(t, oneMock(t, mocks, err), models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+				return
+			}
 			for _, m := range mocks {
 				if m.Spec.Fault != nil {
 					t.Errorf("recorded fault %v, want none: the upstream's end came after the recording's stop began", m.Spec.Fault)

@@ -5581,9 +5581,11 @@ func (a *AgentClient) WatchAgentStop(ctx context.Context) <-chan struct{} {
 	return stopping
 }
 
-// awaitStopNotice makes one request of models.StopNoticePath: answered when
-// the agent said a stop reached it; neither answered nor an error from an
-// agent without the route.
+// awaitStopNotice makes one request of models.StopNoticePath: answered only
+// when the agent explicitly signals AnnounceStop with 204 No Content; neither
+// answered nor an error from an agent without the route (404). Any other status
+// (including 503 during unannounced shutdown or an accidental 200 OK) returns
+// an error so WatchAgentStop retries instead of draining prematurely.
 func (a *AgentClient) awaitStopNotice(ctx context.Context) (answered bool, err error) {
 	req, err := newAgentRequest(ctx, http.MethodGet, a.conf.AgentURI()+models.StopNoticePath, nil)
 	if err != nil {
@@ -5601,7 +5603,7 @@ func (a *AgentClient) awaitStopNotice(ctx context.Context) (answered bool, err e
 		_ = resp.Body.Close()
 	}()
 	switch resp.StatusCode {
-	case http.StatusNoContent, http.StatusOK:
+	case http.StatusNoContent:
 		return true, nil
 	case http.StatusNotFound:
 		return false, nil

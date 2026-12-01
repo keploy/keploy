@@ -1101,32 +1101,16 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// copyOutcome reports WHICH copy direction ended, and how.
-//
-// The index is not bookkeeping, it is the correctness of the drain. A
-// bare error says that a direction broke but not which one, and the
-// survivor to watch is always the other one. Assuming the first result
-// must have come from the first goroutine is wrong half the time, and
-// wrong in a way that looks like it works: it watches the counter of the
-// direction that just died, which never advances again, so the drain
-// sees "stalled" on its very first tick and returns after a single idle
-// window. That is precisely the fixed wall clock this mechanism exists
-// to avoid, reintroduced for half the failure orientations — and it is
-// the more common half, because the upstream read is where a reset or a
-// TLS alert surfaces first.
-type copyOutcome struct {
-	idx int
-	err error
-}
-
 // WaitForSurvivor blocks until the surviving copy direction finishes or
 // stalls, whichever comes first.
 //
-// Receiving anything on finished means that direction's copy is over, so
-// there is nothing left to wait for. delivered reports how many bytes it
-// has handed on so far; it is polled once per window, and any change at
-// all counts as progress and buys another full window. Only a window
-// that passes with the count unmoved ends the wait.
+// Callers invoke it after the first copy direction has ended (whether by a
+// clean EOF or by an error). Receiving anything on finished means the
+// surviving direction's copy is over too, so there is nothing left to wait
+// for. delivered reports how many bytes the survivor has handed on so far; it
+// is polled once per window, and any change at all counts as progress and buys
+// another full window. Only a window that passes with the count unmoved ends
+// the wait.
 func WaitForSurvivor[T any](finished <-chan T, delivered func() int64, idle time.Duration) {
 	last := delivered()
 	t := time.NewTimer(idle)
@@ -1147,9 +1131,9 @@ func WaitForSurvivor[T any](finished <-chan T, delivered func() int64, idle time
 }
 
 // RelayRawPassthrough relays bytes both ways between two connections and
-// returns once the exchange is over. Nothing is captured — it is the
-// memory-pressure fallback, used when a parser stops recording but the
-// user's traffic must keep flowing.
+// returns once the exchange is over. Nothing is captured — it is the raw
+// passthrough path used by declined parsers, kill switches, and memory-
+// pressure fallbacks so the user's traffic keeps flowing.
 //
 // Two rules, and the second is the one that is easy to get wrong.
 //
@@ -1160,15 +1144,18 @@ func WaitForSurvivor[T any](finished <-chan T, delivered func() int64, idle time
 // same way for all of these, so err is the only thing that separates
 // them.
 //
-// WHEN ONE DIRECTION BREAKS, LET THE OTHER KEEP GOING WHILE IT IS STILL
-// MAKING PROGRESS, and abandon it only once it stalls.
+// WHEN ONE DIRECTION ENDS (CLEANLY OR BY ERROR), LET THE OTHER KEEP GOING
+// WHILE IT IS STILL MAKING PROGRESS, and abandon it only once it stalls.
 //
-// Waiting unconditionally wedges the CALLER, and that is the cost worth
-// naming. The survivor is blocked reading a socket whose peer will never
-// be told the stream ended, and keploy cannot wake it before session
-// teardown (SafeConn's Close and all three deadline setters are no-ops).
-// It is not literally forever — the surviving peer's own close or timeout
-// releases it — but handleConnection cannot proceed until this returns.
+// Waiting unconditionally after either a break or a clean EOF wedges the
+// CALLER, and that is the cost worth naming. The survivor can be blocked
+// reading a socket whose peer stays open and silent (including a reset the OS
+// surfaces as EOF), and keploy cannot wake it before session teardown
+// (SafeConn's Close and all three deadline setters are no-ops). Bounding the
+// survivor with WaitForSurvivor keeps legitimate half-closed exchanges alive
+// as long as the survivor delivers bytes within each idle window, while
+// ensuring a silent survivor is abandoned after RelayDrainIdle (30 s) instead
+// of holding goroutines and both fds indefinitely.
 //
 // Note what it is NOT: the goroutines do not linger past the return.
 // handleConnection's defer closes the real srcConn/dstConn directly and
@@ -1192,7 +1179,10 @@ func RelayRawPassthrough(clientConn, destConn net.Conn) {
 // production window. Production has exactly one caller, above, and it
 // always passes RelayDrainIdle.
 func relayRawPassthrough(clientConn, destConn net.Conn, idle time.Duration) {
-	done := make(chan copyOutcome, 2)
+	// Each copier sends its own direction index (0 or 1) when io.Copy exits.
+	// The index is the correctness of the drain: the survivor to watch is
+	// always the direction (1-idx) that did NOT report first.
+	done := make(chan int, 2)
 	// counters[i] counts what direction i has delivered to its destination.
 	// Both are built before either goroutine starts.
 	counters := [2]*countingWriter{{w: destConn}, {w: clientConn}}
@@ -1201,25 +1191,14 @@ func relayRawPassthrough(clientConn, destConn net.Conn, idle time.Duration) {
 		if err == nil {
 			_ = CloseWriteIfPossible(dst)
 		}
-		done <- copyOutcome{idx: idx, err: err}
+		done <- idx
 	}
 	go cp(0, destConn, clientConn)
 	go cp(1, clientConn, destConn)
 
-	for i := 0; i < 2; i++ {
-		res := <-done
-		if res.err == nil {
-			continue
-		}
-		// Both results are already in hand — nothing is left to drain, and
-		// waiting would just hold the caller for the full idle window on
-		// the very common "one side ends cleanly, the other resets".
-		if i == 1 {
-			return
-		}
-		// Let the survivor run while it is still delivering. The survivor
-		// is the direction that did NOT just report.
-		WaitForSurvivor(done, counters[1-res.idx].n.Load, idle)
-		return
-	}
+	// Whichever way the first direction ended (clean EOF or error), let the
+	// survivor run while it is delivering and abandon it once it stalls for
+	// idle; never wait on the second direction without a bound.
+	firstIdx := <-done
+	WaitForSurvivor(done, counters[1-firstIdx].n.Load, idle)
 }

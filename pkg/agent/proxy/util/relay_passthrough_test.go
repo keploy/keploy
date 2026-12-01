@@ -12,10 +12,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// testDrainIdle keeps the real-TCP liveness/FIN tests quick. The multi-window
-// survivor drain and prompt-return tests below run inside testing/synctest on
-// RelayDrainIdle directly over in-memory half-closable conns, so none of them
-// race wall-clock sleeps against this value.
+// testDrainIdle keeps the real-TCP liveness and write-error tests quick. The
+// synctest drain, liveness, half-close, and prompt-return tests below run
+// inside testing/synctest on RelayDrainIdle directly over in-memory
+// half-closable conns, so none of them race wall-clock sleeps against this
+// value.
 const testDrainIdle = 400 * time.Millisecond
 
 func tcpPair(t *testing.T, ln net.Listener) (dialed, accepted net.Conn) {
@@ -424,13 +425,81 @@ func TestRelayDrainIdleLeavesRoomForARealUpstream(t *testing.T) {
 }
 
 // TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks is the liveness
-// half: a broken pair must not wedge the caller indefinitely.
+// half for resets: a broken pair must not wedge the caller indefinitely.
 //
-// The bound is real but not "forever" — the surviving peer's own close or
-// timeout releases it. What it costs meanwhile is the CALLER: the
-// abandoned copier itself exits as soon as handleConnection's defer closes
-// the real sockets, so nothing lingers past the return.
+// Runs inside testing/synctest over memconn.Pair on the exported
+// RelayRawPassthrough entry point and production RelayDrainIdle in both
+// orientations, asserting both the RelayDrainIdle bound and clean copier exit.
 func TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		resetDest bool
+	}{
+		{"destination resets while app stays open and silent", true},
+		{"app resets while destination stays open and silent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				appSide, appPeer := memconn.Pair()
+				destSide, destPeer := memconn.Pair()
+				defer func() {
+					_ = appSide.Close()
+					_ = appPeer.Close()
+					_ = destSide.Close()
+					_ = destPeer.Close()
+				}()
+
+				returned := make(chan struct{})
+				go func() {
+					RelayRawPassthrough(NewSafeConn(appSide, zap.NewNop()), NewSafeConn(destSide, zap.NewNop()))
+					close(returned)
+				}()
+
+				sender, receiver := appPeer, destPeer
+				if !tc.resetDest {
+					sender, receiver = destPeer, appPeer
+				}
+				if _, err := sender.Write([]byte("hello")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				buf := make([]byte, len("hello"))
+				if _, err := io.ReadFull(receiver, buf); err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(buf) != "hello" {
+					t.Fatalf("got %q, want %q", buf, "hello")
+				}
+
+				synctest.Wait()
+				resetAt := time.Now()
+				receiver.Reset()
+
+				select {
+				case <-returned:
+				case <-time.After(2 * RelayDrainIdle):
+					t.Fatal("RelayRawPassthrough did not return after one direction was reset. keploy " +
+						"cannot wake the surviving io.Copy before session teardown — SafeConn's Close and " +
+						"deadline setters are no-ops — so this holds a goroutine and both fds until the " +
+						"surviving peer gives up.")
+				}
+				if wait := time.Since(resetAt); wait != RelayDrainIdle {
+					t.Fatalf("RelayRawPassthrough returned after %v of silence, want %v", wait, RelayDrainIdle)
+				}
+
+				_ = appSide.Close()
+				_ = destSide.Close()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// TestRelayRawPassthrough_ReturnsWhenOneDirectionEndsCleanly_TCP checks the
+// real-TCP clean-EOF path: the destination drains what it got and closes
+// normally (sending a FIN), while the app stays open and silent. The FIN must
+// still be forwarded to the app and the relay must return once the silent
+// survivor stalls rather than waiting without a bound.
+func TestRelayRawPassthrough_ReturnsWhenOneDirectionEndsCleanly_TCP(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -439,17 +508,7 @@ func TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks(t *testing.T) {
 
 	appSide, appPeer := tcpPair(t, ln)
 	destSide, destPeer := tcpPair(t, ln)
-	defer func() { _ = appSide.Close(); _ = appPeer.Close(); _ = destSide.Close() }()
-
-	// The app peer stays open and silent, so app->dest can only end by a FIN.
-	go func() { _, _ = appPeer.Write([]byte("hello")) }()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		if tc, ok := destPeer.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = destPeer.Close()
-	}()
+	defer func() { _ = appSide.Close(); _ = appPeer.Close(); _ = destSide.Close(); _ = destPeer.Close() }()
 
 	returned := make(chan struct{})
 	go func() {
@@ -457,13 +516,182 @@ func TestRelayRawPassthrough_ReturnsWhenOneDirectionBreaks(t *testing.T) {
 		close(returned)
 	}()
 
+	if _, err := appPeer.Write([]byte("hello")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(destPeer, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	_ = destPeer.Close() // clean FIN
+
+	_ = appPeer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if b, err := io.ReadAll(appPeer); err != nil || len(b) != 0 {
+		t.Fatalf("app did not get a clean forwarded FIN: %q %v", b, err)
+	}
+
 	select {
 	case <-returned:
 	case <-time.After(5 * time.Second):
-		t.Fatal("relayRawPassthrough did not return after one direction was reset. keploy " +
-			"cannot wake the surviving io.Copy before session teardown — SafeConn's Close and " +
-			"deadline setters are no-ops — so this holds a goroutine and both fds until the " +
-			"surviving peer gives up, on the one path that runs only under memory pressure.")
+		t.Fatal("relayRawPassthrough never returned after one direction ended with a clean EOF while the other stayed open and silent")
+	}
+}
+
+// TestRelayRawPassthrough_CleanEOFBoundsSilentSurvivor runs on the exported
+// RelayRawPassthrough entry point and production RelayDrainIdle in both
+// orientations: the first direction ends cleanly (CloseWrite) while the other
+// stays open and silent. The FIN must be forwarded and the relay must return
+// after RelayDrainIdle (neither early nor unbounded).
+func TestRelayRawPassthrough_CleanEOFBoundsSilentSurvivor(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		destEnds bool
+	}{
+		{"destination FINs while app stays open and silent", true},
+		{"app half-closes while destination stays open and silent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				appSide, appPeer := memconn.Pair()
+				destSide, destPeer := memconn.Pair()
+				defer func() { _ = appSide.Close(); _ = appPeer.Close(); _ = destSide.Close(); _ = destPeer.Close() }()
+
+				returned := make(chan struct{})
+				go func() {
+					RelayRawPassthrough(NewSafeConn(appSide, zap.NewNop()), NewSafeConn(destSide, zap.NewNop()))
+					close(returned)
+				}()
+
+				ender, endee := destPeer, appPeer
+				if !tc.destEnds {
+					ender, endee = appPeer, destPeer
+				}
+				if _, err := ender.Write([]byte("hello")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				buf := make([]byte, 5)
+				if _, err := io.ReadFull(endee, buf); err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				synctest.Wait()
+				endedAt := time.Now()
+				_ = ender.CloseWrite()
+				if b, err := io.ReadAll(endee); err != nil || len(b) != 0 {
+					t.Fatalf("FIN not forwarded cleanly: %q %v", b, err)
+				}
+
+				select {
+				case <-returned:
+				case <-time.After(3 * RelayDrainIdle):
+					t.Fatalf("RelayRawPassthrough still waiting %v after one direction ended cleanly and the other went silent",
+						3*RelayDrainIdle)
+				}
+				if wait := time.Since(endedAt); wait != RelayDrainIdle {
+					t.Fatalf("returned after %v, want RelayDrainIdle (%v)", wait, RelayDrainIdle)
+				}
+				_ = appSide.Close()
+				_ = destSide.Close()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// TestRelayRawPassthrough_HalfCloseStillGetsSlowAnswer guards legitimate
+// half-closed exchanges in both orientations: after one side half-closes, the
+// survivor thinks for 2/3 of RelayDrainIdle and then streams chunks separated
+// by 2/3 of RelayDrainIdle before ending cleanly. Every byte and the trailing
+// FIN must arrive, and the relay must return once both sides finish.
+func TestRelayRawPassthrough_HalfCloseStillGetsSlowAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		clientFirst bool
+	}{
+		{"client shuts down its write side then reads a slow streamed response", true},
+		{"server FINs first then the client keeps uploading slowly", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				appSide, appPeer := memconn.Pair()
+				destSide, destPeer := memconn.Pair()
+				defer func() { _ = appSide.Close(); _ = appPeer.Close(); _ = destSide.Close(); _ = destPeer.Close() }()
+
+				returned := make(chan struct{})
+				go func() {
+					RelayRawPassthrough(NewSafeConn(appSide, zap.NewNop()), NewSafeConn(destSide, zap.NewNop()))
+					// Model handleConnection closing the real proxy-side
+					// sockets as soon as RelayRawPassthrough returns: an early
+					// return must actually truncate the survivor here.
+					_ = appSide.Close()
+					_ = destSide.Close()
+					close(returned)
+				}()
+
+				first, firstPeerOut := appPeer, destPeer
+				answerer, answerReader := destPeer, appPeer
+				if !tc.clientFirst {
+					first, firstPeerOut = destPeer, appPeer
+					answerer, answerReader = appPeer, destPeer
+				}
+
+				if _, err := first.Write([]byte("request")); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				_ = first.CloseWrite()
+				got, err := io.ReadAll(firstPeerOut)
+				if err != nil || string(got) != "request" {
+					t.Fatalf("first half: %q %v", got, err)
+				}
+
+				chunks := [][]byte{[]byte("part-1;"), []byte("part-2;"), []byte("part-3")}
+				want := bytes.Join(chunks, nil)
+				answer := make(chan []byte, 1)
+				go func() {
+					b, _ := io.ReadAll(answerReader)
+					answer <- b
+				}()
+				gap := RelayDrainIdle * 2 / 3
+				for i, c := range chunks {
+					time.Sleep(gap)
+					synctest.Wait()
+					select {
+					case <-returned:
+						t.Fatalf("RelayRawPassthrough returned early before chunk %d of %d", i+1, len(chunks))
+					default:
+					}
+					if _, err := answerer.Write(c); err != nil {
+						t.Fatalf("answer write: %v", err)
+					}
+				}
+				time.Sleep(gap)
+				synctest.Wait()
+				select {
+				case <-returned:
+					t.Fatal("RelayRawPassthrough returned early before survivor CloseWrite")
+				default:
+				}
+				finAt := time.Now()
+				_ = answerer.CloseWrite()
+
+				select {
+				case b := <-answer:
+					if !bytes.Equal(b, want) {
+						t.Fatalf("half-closed exchange truncated: got %q, want %q", b, want)
+					}
+				case <-time.After(3 * RelayDrainIdle):
+					t.Fatal("answer never completed")
+				}
+				select {
+				case <-returned:
+				case <-time.After(3 * RelayDrainIdle):
+					t.Fatal("relay did not return after both directions ended cleanly")
+				}
+				if waitAfterFIN := time.Since(finAt); waitAfterFIN != 0 {
+					t.Fatalf("RelayRawPassthrough waited %v after survivor FIN, want 0", waitAfterFIN)
+				}
+				synctest.Wait()
+			})
+		})
 	}
 }
 
@@ -787,15 +1015,14 @@ func TestRelayRawPassthrough_ReplySurvivesTheClientFIN(t *testing.T) {
 	}
 }
 
-// TestRelayRawPassthrough_CleanThenResetReturnsPromptly guards the early
-// return for the case the code calls "very common": one side ends
-// cleanly, the other resets.
+// TestRelayRawPassthrough_CleanThenResetReturnsPromptly guards prompt return
+// when one side ends cleanly and the other then resets.
 //
-// Both results are already in hand there, so there is nothing left to
-// drain and no reason to wait. Running inside testing/synctest ensures the
+// Once the first outcome puts RelayRawPassthrough into WaitForSurvivor, the
+// second outcome arriving on done must end the wait immediately without
+// sitting out RelayDrainIdle. Running inside testing/synctest ensures the
 // first clean outcome is consumed before the peer resets and asserts exact
-// zero fake elapsed time on return, catching both a missing early return
-// and any fixed grace/sleep on that branch without wall-clock flakiness.
+// zero fake elapsed time on return.
 func TestRelayRawPassthrough_CleanThenResetReturnsPromptly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		appSide, appPeer := memconn.Pair()
@@ -827,9 +1054,9 @@ func TestRelayRawPassthrough_CleanThenResetReturnsPromptly(t *testing.T) {
 			t.Fatalf("dest got %q, want %q", got, "hello")
 		}
 
-		// Ensure the clean app->dest outcome has already been consumed by the
-		// relay loop (i == 0) before the destination resets, so the reset is
-		// guaranteed to land on i == 1.
+		// Ensure the clean app->dest outcome has already entered
+		// WaitForSurvivor before the destination resets, so the reset lands on
+		// WaitForSurvivor's finished channel.
 		synctest.Wait()
 
 		start := time.Now()

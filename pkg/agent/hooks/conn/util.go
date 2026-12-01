@@ -198,6 +198,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	defer decodes.giveBack()
 
 	var reqBody []byte
+	var reqBodyUndecoded bool
 	if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
@@ -207,8 +208,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			logger.Debug("failed to read the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)), zap.Int64("of size", int64(len(reqBody))), zap.Error(err))
 		}
 
-		if req.Header.Get("Content-Encoding") != "" {
-			reqBody, err = pkg.DecompressReserving(logger, req.Header.Get("Content-Encoding"), reqBody, MaxTestCaseSize, decodes.reserve())
+		if enc := req.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			reqBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, reqBody, MaxTestCaseSize, decodes.reserve())
 			if err != nil {
 				if errors.Is(err, pkg.ErrDecodeRefused) {
 					// The caller's DecodeReserveFunc refused room for the
@@ -228,6 +230,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 				utils.LogError(logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 				return
 			}
+			reqBodyUndecoded = undecoded
 		}
 	}
 
@@ -246,25 +249,29 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	reqDecoded := len(reqBody)
 	var formData []models.FormData
 	sent := false // the test case was handed on t
-	if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, ";")
-		if len(parts) > 1 {
-			req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
-		}
-		formData = ExtractFormData(logger, reqBody, contentType)
-		reqBody = []byte{}
-		// The files the parts were written to are the test case's: the
-		// stream it is sent on deletes them (routes/record.go). One left out
-		// below is sent nowhere, and nothing else knows of its files.
-		defer func() {
-			if !sent {
-				RemoveFormFiles(logger, formData)
+	if !reqBodyUndecoded {
+		if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
+			parts := strings.Split(contentType, ";")
+			if len(parts) > 1 {
+				req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
 			}
-		}()
+			formData = ExtractFormData(logger, reqBody, contentType)
+			reqBody = []byte{}
+			// The files the parts were written to are the test case's: the
+			// stream it is sent on deletes them (routes/record.go). One left out
+			// below is sent nowhere, and nothing else knows of its files.
+			defer func() {
+				if !sent {
+					RemoveFormFiles(logger, formData)
+				}
+			}()
+		}
 	}
 
-	if resp.Header.Get("Content-Encoding") != "" {
-		respBody, err = pkg.DecompressReserving(logger, resp.Header.Get("Content-Encoding"), respBody, MaxTestCaseSize, decodes.reserve())
+	var respBodyUndecoded bool
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" {
+		var undecoded bool
+		respBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, respBody, MaxTestCaseSize, decodes.reserve())
 		if err != nil {
 			if errors.Is(err, pkg.ErrDecodeRefused) {
 				return // the caller that refused counts it, as above
@@ -280,6 +287,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			utils.LogError(logger, err, "failed to decompress the response body")
 			return
 		}
+		respBodyUndecoded = undecoded
 	}
 
 	// Check if combined request and response size exceeds 5MB limit (after decompression)
@@ -326,6 +334,23 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		}
 	}
 
+	var reqBodyText string
+	var reqBodyRaw models.BinaryBytes
+	if reqBodyUndecoded {
+		reqBodyRaw = models.BinaryBytes(reqBody)
+	} else {
+		reqBodyText = string(reqBody)
+	}
+	var respBodyText string
+	var respBodyRaw models.BinaryBytes
+	if respBodyUndecoded {
+		if !respBodySkipped {
+			respBodyRaw = models.BinaryBytes(respBody)
+		}
+	} else {
+		respBodyText = string(respBody)
+	}
+
 	testCase := &models.TestCase{
 		Version:       models.GetVersion(),
 		Name:          pkg.ToYamlHTTPHeader(req.Header)["Keploy-Test-Name"],
@@ -334,15 +359,17 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		SourcePod:     SourcePodFromContext(ctx),
 		HasBinaryFile: hasBinaryFile,
 		HTTPReq: models.HTTPReq{
-			Method:     models.Method(req.Method),
-			ProtoMajor: req.ProtoMajor,
-			ProtoMinor: req.ProtoMinor,
-			URL:        fmt.Sprintf("http://%s%s", req.Host, req.URL.RequestURI()),
-			Form:       formData,
-			Header:     pkg.ToYamlHTTPHeader(req.Header),
-			Body:       string(reqBody),
-			URLParams:  pkg.URLParams(req),
-			Timestamp:  reqTimeTest,
+			Method:        models.Method(req.Method),
+			ProtoMajor:    req.ProtoMajor,
+			ProtoMinor:    req.ProtoMinor,
+			URL:           fmt.Sprintf("http://%s%s", req.Host, req.URL.RequestURI()),
+			Form:          formData,
+			Header:        pkg.ToYamlHTTPHeader(req.Header),
+			Body:          reqBodyText,
+			BodyRaw:       reqBodyRaw,
+			BodyUndecoded: reqBodyUndecoded,
+			URLParams:     pkg.URLParams(req),
+			Timestamp:     reqTimeTest,
 
 			// Replay sends this request again: keep what it takes to
 			// send a repeated header on its own lines.
@@ -351,12 +378,14 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			// Mark exact "application/x-www-form-urlencoded" recordings whose
 			// body is kept raw on the wire so PairCase can distinguish them
 			// from legacy pre-decoded recordings.
-			RawFormBody: req.Header.Get("Content-Type") == "application/x-www-form-urlencoded",
+			RawFormBody: !reqBodyUndecoded && req.Header.Get("Content-Type") == "application/x-www-form-urlencoded",
 		},
 		HTTPResp: models.HTTPResp{
 			StatusCode:    resp.StatusCode,
 			Header:        pkg.ToYamlHTTPHeader(resp.Header),
-			Body:          string(respBody),
+			Body:          respBodyText,
+			BodyRaw:       respBodyRaw,
+			BodyUndecoded: respBodyUndecoded,
 			BodySkipped:   respBodySkipped,
 			BodySize:      respBodySize,
 			Timestamp:     resTimeTest,
@@ -893,7 +922,15 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
 	// representation of the binary payload — large protobuf messages can
 	// easily exceed this threshold.
-	totalSize := len(http2Stream.GRPCReq.Body.DecodedData) + len(http2Stream.GRPCResp.Body.DecodedData)
+	// Every message of each side counts, a stream's as a unary call's: Body
+	// alone let a stream of many messages through at any size.
+	totalSize := 0
+	for _, m := range http2Stream.GRPCReq.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	for _, m := range http2Stream.GRPCResp.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
 	if totalSize > MaxTestCaseSize {
 		// The method by its path's shape and per-session tag, as an HTTP call
 		// over the limit is named by its request's: the path is the app's.

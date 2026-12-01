@@ -109,6 +109,7 @@ type Agent struct {
 	nextStorageID atomic.Uint64
 	stagedUnfMu   sync.Mutex
 	stagedUnf     stagedUnfilteredState
+	stagedStartup stagedStartupState
 	Ip            string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
@@ -312,6 +313,14 @@ type Agent struct {
 	spanMgr    *syncMock.SyncMockManager
 }
 
+type requestTakerCheckSetter interface {
+	SetRequestTakerCheck(func() bool)
+}
+
+type requestTakerChecker interface {
+	HasRequestTaker() bool
+}
+
 func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client kdocker.Client, ip coreAgent.IncomingProxy, config *config.Config) *Agent {
 	instrumentation := &Agent{
 		logger:        logger,
@@ -328,6 +337,14 @@ func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client
 	// under the proven switch only (topology_proven.go).
 	if s, ok := proxy.(topologySinkSetter); ok {
 		s.SetTopologySink(instrumentation)
+	}
+	// Let the proxy know whether this agent's ingress has a request taker
+	// wired so unbound request-bound variables report that honestly instead
+	// of claiming no request reached the application.
+	if s, ok := proxy.(requestTakerCheckSetter); ok {
+		if chk, ok := ip.(requestTakerChecker); ok {
+			s.SetRequestTakerCheck(chk.HasRequestTaker)
+		}
 	}
 	coreAgent.RegisterIncomingProxy(ip)
 	// Propagate the connection-pool idle retention from config into
@@ -1905,9 +1922,26 @@ type stagedUnfilteredState struct {
 	keptGen   uint64
 }
 
+type stagedStartupState struct {
+	valid            bool
+	storageID        uint64
+	keptGen          uint64
+	diskLoadGen      uint64
+	firstWindowStart time.Time
+	consumedRewinds  uint64
+}
+
+type stageRetainPlan struct {
+	retainUnfiltered bool
+	retainStartup    bool
+	stagedUnf        stagedUnfilteredState
+	stagedStartup    stagedStartupState
+}
+
 func (a *Agent) invalidateStagedUnfiltered() {
 	a.stagedUnfMu.Lock()
 	a.stagedUnf = stagedUnfilteredState{}
+	a.stagedStartup = stagedStartupState{}
 	a.stagedUnfMu.Unlock()
 }
 
@@ -1917,24 +1951,40 @@ func (a *Agent) setStagedUnfiltered(s stagedUnfilteredState) {
 	a.stagedUnfMu.Unlock()
 }
 
+func (a *Agent) setStagedStartup(s stagedStartupState) {
+	a.stagedUnfMu.Lock()
+	a.stagedStartup = s
+	a.stagedUnfMu.Unlock()
+}
+
 func (a *Agent) matchesStagedUnfiltered(storageID, keptGen uint64) bool {
 	a.stagedUnfMu.Lock()
 	defer a.stagedUnfMu.Unlock()
 	return a.stagedUnf.valid && a.stagedUnf.storageID == storageID && a.stagedUnf.keptGen == keptGen
 }
 
+func (a *Agent) matchesStagedStartup(storageID, keptGen, diskLoadGen uint64, firstWindowStart time.Time, consumedRewinds uint64) bool {
+	a.stagedUnfMu.Lock()
+	defer a.stagedUnfMu.Unlock()
+	return a.stagedStartup.valid &&
+		a.stagedStartup.storageID == storageID &&
+		a.stagedStartup.keptGen == keptGen &&
+		a.stagedStartup.diskLoadGen == diskLoadGen &&
+		a.stagedStartup.firstWindowStart.Equal(firstWindowStart) &&
+		a.stagedStartup.consumedRewinds == consumedRewinds
+}
+
 // isUnfilteredWindowSensitive reports whether m's FilterConfigMocksTierAware
-// routing can vary across test windows. Timed non-WindowBound mocks with
-// LifetimeSession or LifetimeConnection always route to ruleSessionLifetime
-// with IsFiltered=false regardless of window bounds.
+// routing can vary across test windows. Non-WindowBound mocks with
+// LifetimeSession or LifetimeConnection have window-independent routing
+// (timed mocks take ruleSessionLifetime and untimed mocks always take
+// ruleUntimed regardless of window bounds), so they never move between
+// filtered and unfiltered across test windows.
 func isUnfilteredWindowSensitive(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
 	if models.WindowBound(m.Kind) {
-		return true
-	}
-	if m.Spec.ReqTimestampMock.IsZero() || m.Spec.ResTimestampMock.IsZero() {
 		return true
 	}
 	lt := m.TestModeInfo.Lifetime
@@ -2032,6 +2082,16 @@ func (a *Agent) inFlightFrom(params models.MockFilterParams) (time.Time, bool) {
 // those the mode's own load has not read already, nor holds resident, so
 // none is decoded twice. The staging call says how many it read (poolMocks).
 func (a *Agent) loadPerTestMocks(resident []*models.Mock, disk *proxyPkg.DiskMocks, params models.MockFilterParams, firstWindowStart time.Time, pool ...string) ([]*models.Mock, error) {
+	return a.loadPerTestMocksWithStartup(resident, disk, params, firstWindowStart, time.Time{}, false, pool...)
+}
+
+func (a *Agent) loadPerTestMocksWithStartup(resident []*models.Mock, disk *proxyPkg.DiskMocks, params models.MockFilterParams, firstWindowStart, knownStartupCutoff time.Time, skipStartupBand bool, pool ...string) ([]*models.Mock, error) {
+	mode := perTestLoadMode(params)
+	if mode == loadModeStrictWindow {
+		if cutoff, ok := stagingStartupCutoff(params); ok {
+			resident = filterResidentForStartup(resident, cutoff, params.BeforeTime, pool)
+		}
+	}
 	if disk == nil {
 		return resident, nil
 	}
@@ -2064,7 +2124,6 @@ func (a *Agent) loadPerTestMocks(resident []*models.Mock, disk *proxyPkg.DiskMoc
 		}
 		return disk.LoadByNames(want)
 	}
-	mode := perTestLoadMode(params)
 	switch mode {
 	case loadModeMapping:
 		loaded, err = disk.LoadByNames(params.MockMapping)
@@ -2077,6 +2136,15 @@ func (a *Agent) loadPerTestMocks(resident []*models.Mock, disk *proxyPkg.DiskMoc
 			var placed []*models.Mock
 			if placed, err = disk.LoadAnswerPlaced(params.AfterTime, params.BeforeTime); err == nil {
 				loaded = append(loaded, placed...)
+			}
+		}
+		// Keep app-startup mocks recorded before the first test available as
+		// startup mocks during mapped test windows as well (not exact scope
+		// stagings, whose mapping is the test's whole recording).
+		if err == nil && !params.ExactMapping && pkg.IsTestWindow(params.AfterTime, params.BeforeTime) && !knownStartupCutoff.IsZero() {
+			var startup []*models.Mock
+			if startup, err = disk.LoadBefore(knownStartupCutoff); err == nil {
+				loaded = append(loaded, startup...)
 			}
 		}
 	case loadModeStrictWindow:
@@ -2142,7 +2210,7 @@ func (a *Agent) loadPerTestMocks(resident []*models.Mock, disk *proxyPkg.DiskMoc
 		if err == nil && widen {
 			loaded = edgeMargin(loaded, edgeWindows, params.AfterTime, params.BeforeTime)
 		}
-		if err == nil && !firstWindowStart.IsZero() {
+		if err == nil && !firstWindowStart.IsZero() && !skipStartupBand {
 			var startup []*models.Mock
 			startup, err = disk.LoadBefore(firstWindowStart)
 			if err == nil {
@@ -2178,6 +2246,88 @@ func (a *Agent) loadPerTestMocks(resident []*models.Mock, disk *proxyPkg.DiskMoc
 		zap.Int("loadedFromDisk", len(loaded)),
 		zap.Int("residentIneligible", len(resident)))
 	return dedupByName(resident, loaded), nil
+}
+
+// filterResidentForStartup applies the initial-staging startup cutoff to
+// resident per-test mocks: mocks placed before cutoff (or with no recorded
+// timestamp), explicitly requested pool mocks, and parser-declared staged mocks
+// within [cutoff, beforeTime] are kept; post-cutoff per-test mocks stay out of
+// the boot startup tier.
+func filterResidentForStartup(resident []*models.Mock, cutoff, beforeTime time.Time, pool []string) []*models.Mock {
+	if len(resident) == 0 {
+		return resident
+	}
+	var poolSet map[string]struct{}
+	if len(pool) > 0 {
+		poolSet = make(map[string]struct{}, len(pool))
+		for _, name := range pool {
+			poolSet[name] = struct{}{}
+		}
+	}
+	declaredRegistered := models.StagedAtStagingRegistered()
+	out := make([]*models.Mock, 0, len(resident))
+	for _, m := range resident {
+		if m == nil {
+			continue
+		}
+		place := models.PlaceOf(m)
+		if place.IsZero() || place.Before(cutoff) {
+			out = append(out, m)
+			continue
+		}
+		if _, ok := poolSet[m.Name]; ok {
+			out = append(out, m)
+			continue
+		}
+		if declaredRegistered && models.IsStagedAtStaging(m) {
+			req := m.Spec.ReqTimestampMock
+			if !req.Before(cutoff) && (beforeTime.IsZero() || !req.After(beforeTime)) {
+				out = append(out, m)
+				continue
+			}
+		}
+	}
+	return out
+}
+
+// appendStartupMocks preserves pre-first-test boot-time mocks alongside a
+// mapped test's own mocks so MockManager keeps them in the startup tier on
+// every test without pulling in post-cutoff per-test mocks.
+func appendStartupMocks(mapped, candidates []*models.Mock, cutoff time.Time, owned bool) []*models.Mock {
+	if cutoff.IsZero() || len(candidates) == 0 {
+		return mapped
+	}
+	have := make(map[string]struct{}, len(mapped))
+	for _, m := range mapped {
+		if m != nil && m.Name != "" {
+			have[m.Name] = struct{}{}
+		}
+	}
+	var added []*models.Mock
+	for _, m := range candidates {
+		if m == nil {
+			continue
+		}
+		place := models.PlaceOf(m)
+		if place.IsZero() || !place.Before(cutoff) {
+			continue
+		}
+		if m.Name != "" {
+			if _, ok := have[m.Name]; ok {
+				continue
+			}
+			have[m.Name] = struct{}{}
+		}
+		if owned {
+			added = append(added, m)
+		} else {
+			added = append(added, m.ShallowCopy())
+		}
+	}
+	if len(added) == 0 {
+		return mapped
+	}
+	return append(mapped, added...)
 }
 
 // edgeMargin is loaded, a read of the window [start, end] widened by
@@ -2230,52 +2380,62 @@ func (a *Agent) seedStatementCatalog(storage *ClientMockStorage) {
 }
 
 // seedRecordedDestinations hands the proxy the stored set's recorded
-// destinations: the first mock its on-disk store holds of each
-// (DiskMocks.LoadDestinations). A set's staging reads only what was recorded
-// before its first test, so a destination whose per-test mocks all lie inside
-// tests would be unknown to the proxy's destination rules while the app
-// starts: a non-default MySQL port would not be routed to the MySQL parser,
-// a default one (3306, 4000) the recording reached an HTTP or gRPC service at
-// would be greeted as MySQL, and a TLS client would not be offered h2 for a
-// destination recorded speaking HTTP/2; and, under the proven switch, where
-// keploy mock replay stages so too (keploy #4970), a local dependency reached
-// only inside tests would not be a recorded port, so keploy mock would refuse
-// its connect while it is stopped. They are seeded once per store, when it is published, and
-// replace the previous store's; the proxy keeps them, and every staging
-// derives from them beside what it stages. A store with no on-disk store
-// seeds none: its per-test mocks are all resident, so its staging reaches
-// them. A read failure seeds none and is logged; the rules then read what is
-// staged, as before.
+// destinations (both HTTP/2/MySQL/default-port and HTTP/1): the first mock of
+// each across resident mocks and the on-disk store (SelectRecordedDestinations,
+// SelectRecordedHTTP1Destinations, DiskMocks.LoadDestinations,
+// DiskMocks.LoadHTTP1Destinations). A set's staging reads only what was
+// recorded before its first test, so a destination whose per-test mocks all
+// lie inside tests would otherwise be unknown to the proxy's destination rules
+// while the app starts and during unrelated test windows. They are seeded once
+// per store, when it is published, and replace the previous store's (an empty
+// store clears them); the proxy keeps them, and every staging derives from
+// them beside what it stages. A read failure is logged; the rules then read
+// what is staged, as before.
 func (a *Agent) seedRecordedDestinations(storage *ClientMockStorage) {
-	seeder, ok := a.Proxy.(coreAgent.RecordedDestinationsSeeder)
-	if !ok {
-		return
+	if seeder, ok := a.Proxy.(coreAgent.RecordedDestinationsSeeder); ok {
+		mocks := proxyPkg.SelectRecordedDestinations(storage.filtered, storage.unfiltered)
+		for _, d := range []*proxyPkg.DiskMocks{storage.diskMocks, storage.unfilteredDisk} {
+			if d == nil {
+				continue
+			}
+			loaded, err := d.LoadDestinations()
+			if err != nil {
+				utils.LogError(a.logger, err, "failed to read the set's recorded destinations from the on-disk store; the proxy reads them from what is staged")
+				continue
+			}
+			if len(loaded) > 0 {
+				mocks = dedupByName(mocks, loaded)
+			}
+		}
+		seeder.SeedRecordedDestinations(mocks)
+		if storage.diskMocks != nil || storage.unfilteredDisk != nil || len(mocks) > 0 {
+			onDisk := 0
+			if storage.diskMocks != nil {
+				onDisk += storage.diskMocks.Len()
+			}
+			if storage.unfilteredDisk != nil {
+				onDisk += storage.unfilteredDisk.Len()
+			}
+			a.logger.Debug("seeded the set's recorded destinations from the stored set",
+				zap.Int("destinations", len(mocks)), zap.Int("onDisk", onDisk))
+		}
 	}
-	var mocks []*models.Mock
-	for _, d := range []*proxyPkg.DiskMocks{storage.diskMocks, storage.unfilteredDisk} {
-		if d == nil {
-			continue
+	if h1Seeder, ok := a.Proxy.(coreAgent.RecordedHTTP1DestinationsSeeder); ok {
+		h1Mocks := proxyPkg.SelectRecordedHTTP1Destinations(storage.filtered, storage.unfiltered)
+		for _, d := range []*proxyPkg.DiskMocks{storage.diskMocks, storage.unfilteredDisk} {
+			if d == nil {
+				continue
+			}
+			loaded, err := d.LoadHTTP1Destinations()
+			if err != nil {
+				utils.LogError(a.logger, err, "failed to read the set's recorded HTTP/1 destinations from the on-disk store; the proxy reads them from what is staged")
+				continue
+			}
+			if len(loaded) > 0 {
+				h1Mocks = dedupByName(h1Mocks, loaded)
+			}
 		}
-		loaded, err := d.LoadDestinations()
-		if err != nil {
-			utils.LogError(a.logger, err, "failed to read the set's recorded destinations from the on-disk store; the proxy reads them from what is staged")
-			continue
-		}
-		if len(loaded) > 0 {
-			mocks = dedupByName(mocks, loaded)
-		}
-	}
-	seeder.SeedRecordedDestinations(mocks)
-	if storage.diskMocks != nil || storage.unfilteredDisk != nil {
-		onDisk := 0
-		if storage.diskMocks != nil {
-			onDisk += storage.diskMocks.Len()
-		}
-		if storage.unfilteredDisk != nil {
-			onDisk += storage.unfilteredDisk.Len()
-		}
-		a.logger.Debug("seeded the set's recorded destinations from the on-disk store",
-			zap.Int("destinations", len(mocks)), zap.Int("onDisk", onDisk))
+		h1Seeder.SeedRecordedHTTP1Destinations(h1Mocks)
 	}
 }
 
@@ -2569,10 +2729,13 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 		}
 	}
 	retainer, canRetainProxy := a.Proxy.(coreAgent.UnfilteredRetainingWindowedProxy)
-	allowRetain := windowed && canRetainProxy && retainer.CanRetainUnfiltered() &&
+	allowRetainUnf := windowed && canRetainProxy && retainer.CanRetainUnfiltered() &&
+		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
+	startupRetainer, canRetainStartupProxy := a.Proxy.(coreAgent.StartupRetainingWindowedProxy)
+	allowRetainStartup := windowed && canRetainStartupProxy && perTestLoadMode(params) == loadModeStrictWindow &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
 
-	filteredMocks, unfilteredMocks, retained, stagedSnap, err := a.mocksForParamsWithRetain(ctx, params, allowRetain, alsoLoad...)
+	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetain(ctx, params, allowRetainUnf, allowRetainStartup, alsoLoad...)
 	if err != nil {
 		return err
 	}
@@ -2586,7 +2749,36 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// stable SetMocks contract — third-party proxies without window
 	// support keep working in legacy lax mode.
 	if windowed {
-		if retained {
+		if plan.retainStartup {
+			var retainErr error
+			if open != nil && opensInOneStep {
+				retainErr = startupRetainer.OpenTestWithWindowRetainingStartup(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime, open.given, plan.retainUnfiltered)
+			} else {
+				retainErr = startupRetainer.SetMocksWithWindowRetainingStartup(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime, plan.retainUnfiltered)
+			}
+			if retainErr == nil {
+				if !plan.retainUnfiltered {
+					a.setStagedUnfiltered(plan.stagedUnf)
+				}
+				return nil
+			}
+			if !errors.Is(retainErr, coreAgent.ErrUnfilteredNotRetained) && !errors.Is(retainErr, coreAgent.ErrStartupNotRetained) {
+				if open != nil && opensInOneStep {
+					utils.LogError(a.logger, retainErr, "failed to stage the test case's window on the proxy and begin its variables")
+				} else {
+					utils.LogError(a.logger, retainErr, "failed to set mocks and test window on proxy while retaining startup")
+				}
+				return retainErr
+			}
+			// Retention was invalidated concurrently. The proxy left its trees
+			// untouched; fall back cleanly to a full load and full stage.
+			a.invalidateStagedUnfiltered()
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
+			if err != nil {
+				return err
+			}
+			a.readKindFromDisk()
+		} else if plan.retainUnfiltered {
 			var retainErr error
 			if open != nil && opensInOneStep {
 				retainErr = retainer.OpenTestFilteredWithWindow(ctx, filteredMocks, params.AfterTime, params.BeforeTime, open.given)
@@ -2594,6 +2786,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				retainErr = retainer.SetFilteredMocksWithWindow(ctx, filteredMocks, params.AfterTime, params.BeforeTime)
 			}
 			if retainErr == nil {
+				a.setStagedStartup(plan.stagedStartup)
 				return nil
 			}
 			if !errors.Is(retainErr, coreAgent.ErrUnfilteredNotRetained) {
@@ -2609,7 +2802,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			// CanRetainUnfiltered). The proxy left its trees untouched; fall back
 			// cleanly to loading the unfiltered pool and performing a full stage.
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, _, stagedSnap, err = a.mocksForParamsWithRetain(ctx, params, false, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -2620,14 +2813,16 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				utils.LogError(a.logger, err, "failed to stage the test case's window on the proxy and begin its variables")
 				return err
 			}
-			a.setStagedUnfiltered(stagedSnap)
+			a.setStagedUnfiltered(plan.stagedUnf)
+			a.setStagedStartup(plan.stagedStartup)
 			return nil
 		}
 		if err := wp.SetMocksWithWindow(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime); err != nil {
 			utils.LogError(a.logger, err, "failed to set mocks and test window on proxy; verify the proxy implements WindowedProxy and the agent/proxy versions are in sync, or retry via the plain SetMocks fallback path")
 			return err
 		}
-		a.setStagedUnfiltered(stagedSnap)
+		a.setStagedUnfiltered(plan.stagedUnf)
+		a.setStagedStartup(plan.stagedStartup)
 	} else {
 		a.invalidateStagedUnfiltered()
 		if err := a.Proxy.SetMocks(ctx, filteredMocks, unfilteredMocks); err != nil {
@@ -2683,11 +2878,11 @@ func (a *Agent) seedConsumedRewinds(params models.MockFilterParams) {
 // alsoLoad names per-test mocks the on-disk store holds to read as well,
 // beside what params' own load reads.
 func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterParams, alsoLoad ...string) ([]*models.Mock, []*models.Mock, error) {
-	filtered, unfiltered, _, _, err := a.mocksForParamsWithRetain(ctx, params, false, alsoLoad...)
+	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
 	return filtered, unfiltered, err
 }
 
-func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetain bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, bool, stagedUnfilteredState, error) {
+func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
 	// test fires FIRST, so a --test-sets selection, an ignored test or the
@@ -2779,7 +2974,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// Get stored mocks for the client
 	storageInterface, exists := a.clientMocks.Load(uint64(0))
 	if !exists {
-		return nil, nil, false, stagedUnfilteredState{}, fmt.Errorf("no mocks stored for client ID")
+		return nil, nil, stageRetainPlan{}, fmt.Errorf("no mocks stored for client ID")
 	}
 	storage := storageInterface.(*ClientMockStorage)
 
@@ -2817,22 +3012,37 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	_, isWindowedProxy := a.Proxy.(coreAgent.WindowedProxy)
 	agentStrict := params.StrictMockWindow && !isWindowedProxy
 
-	var firstWindowStart time.Time
+	var knownStartupCutoff time.Time
 	if reader, ok := a.Proxy.(coreAgent.FirstWindowStartReader); ok {
-		firstWindowStart = reader.FirstTestWindowStart()
+		knownStartupCutoff = reader.FirstTestWindowStart()
 	}
-	firstWindowStart = effectiveFirstWindowStart(isWindowedProxy, firstWindowStart, params.AfterTime)
+	if knownStartupCutoff.IsZero() && !params.FirstRecordedTestStart.IsZero() {
+		knownStartupCutoff = params.FirstRecordedTestStart
+	}
+	firstWindowStart := effectiveFirstWindowStart(isWindowedProxy, knownStartupCutoff, params.AfterTime)
+
+	// Decide whether the already-staged startup tier can be retained across
+	// this per-test window in legacy strict-window mode so disk.LoadBefore is
+	// skipped instead of reloaded on every test.
+	retainStartup := false
+	if allowRetainStartup && disk != nil && !firstWindowStart.IsZero() && !params.AfterTime.Before(firstWindowStart) {
+		if sr, ok := a.Proxy.(coreAgent.StartupRetainingWindowedProxy); ok &&
+			a.matchesStagedStartup(storageID, keptGen, disk.LoadGen(), firstWindowStart, params.ConsumedRewinds) &&
+			sr.CanRetainStartup(firstWindowStart, params.AgentOwnsConsumed, params.TotalConsumedMocks) {
+			retainStartup = true
+		}
+	}
 
 	// Load only what the filter will keep for this call (see loadPerTestMocks).
-	originalFiltered, err := a.loadPerTestMocks(residentFiltered, disk, params, firstWindowStart, alsoLoad...)
+	originalFiltered, err := a.loadPerTestMocksWithStartup(residentFiltered, disk, params, firstWindowStart, knownStartupCutoff, retainStartup, alsoLoad...)
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to load this test's per-test mocks from the agent's on-disk store; the temp file may be unreadable or the pool was superseded mid-test")
-		return nil, nil, false, stagedUnfilteredState{}, err
+		return nil, nil, stageRetainPlan{}, err
 	}
 	carryOver, err := a.loadCarryOverLookahead(disk, params)
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to load the carry-over mocks for this test from the agent's on-disk store; the temp file may be unreadable or the pool was superseded mid-test")
-		return nil, nil, false, stagedUnfilteredState{}, err
+		return nil, nil, stageRetainPlan{}, err
 	}
 
 	filteredOwned := len(residentFiltered) == 0 && disk != nil
@@ -2841,6 +3051,9 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	var filteredMocks, promotedToSession []*models.Mock
 	if mapped {
 		filteredMocks = pkg.FilterTcsMocksMappingInWindowNoDeepCopy(ctx, a.logger, originalFiltered, params.MockMapping, params.AfterTime, params.BeforeTime, filteredOwned)
+		if !params.ExactMapping && pkg.IsTestWindow(params.AfterTime, params.BeforeTime) && !knownStartupCutoff.IsZero() {
+			filteredMocks = appendStartupMocks(filteredMocks, originalFiltered, knownStartupCutoff, filteredOwned)
+		}
 	} else {
 		inFlightFrom, _ := a.inFlightFrom(params)
 		var edgeWindows *models.WindowSchedule
@@ -2867,13 +3080,31 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			}
 		}
 		replaced = models.ReplacedBy(own)
+		if retainStartup && len(replaced) > 0 {
+			// A derived mock in this window may replace a source in the startup
+			// band; reload startup so WithoutReplaced omits it cleanly.
+			startupReload, loadErr := disk.LoadBefore(firstWindowStart)
+			if loadErr != nil {
+				utils.LogError(a.logger, loadErr, "failed to reload startup band for derived replacement")
+				return nil, nil, stageRetainPlan{}, loadErr
+			}
+			inFlightFrom, _ := a.inFlightFrom(params)
+			var edgeWindows *models.WindowSchedule
+			if r, ok := a.Proxy.(interface{ EdgeWindows() *models.WindowSchedule }); ok {
+				edgeWindows = r.EdgeWindows()
+			}
+			stFiltered, stPromoted := pkg.FilterPerTestAndLaxPromotedWithWindowsNoDeepCopy(ctx, a.logger, startupReload, params.AfterTime, params.BeforeTime, agentStrict, firstWindowStart, inFlightFrom, params.StrictMockWindow, edgeWindows, true)
+			filteredMocks = dedupByName(filteredMocks, stFiltered)
+			promotedToSession = append(promotedToSession, stPromoted...)
+			retainStartup = false
+		}
 		filteredMocks = models.WithoutReplaced(filteredMocks, replaced)
 	}
 
 	// Retain the already-staged unfiltered tier in place whenever the unfiltered
 	// pool is window-invariant and unchanged for this test — zero disk decode,
 	// zero copy, and zero unfiltered tree rebuild.
-	retainUnfiltered := allowRetain && !mapped && !unfSensitive &&
+	retainUnfiltered := allowRetainUnf && !mapped && !unfSensitive &&
 		len(promotedToSession) == 0 && len(replaced) == 0 &&
 		a.matchesStagedUnfiltered(storageID, keptGen)
 
@@ -2886,7 +3117,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			loadedUnf, loadErr := unfDisk.LoadAll()
 			if loadErr != nil {
 				utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
-				return nil, nil, false, stagedUnfilteredState{}, loadErr
+				return nil, nil, stageRetainPlan{}, loadErr
 			}
 			if len(residentUnfiltered) == 0 {
 				originalUnfiltered = loadedUnf
@@ -2939,6 +3170,33 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		}
 	}
 
+	var stagedStartupSnap stagedStartupState
+	if !retainStartup && disk != nil && perTestLoadMode(params) == loadModeStrictWindow && len(replaced) == 0 {
+		if cutoff, ok := stagingStartupCutoff(params); ok {
+			stagedStartupSnap = stagedStartupState{
+				valid:            true,
+				storageID:        storageID,
+				keptGen:          keptGen,
+				diskLoadGen:      disk.LoadGen(),
+				firstWindowStart: cutoff,
+				consumedRewinds:  params.ConsumedRewinds,
+			}
+		} else if !firstWindowStart.IsZero() && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
+			effectiveCut := firstWindowStart
+			if params.AfterTime.Before(effectiveCut) {
+				effectiveCut = params.AfterTime
+			}
+			stagedStartupSnap = stagedStartupState{
+				valid:            true,
+				storageID:        storageID,
+				keptGen:          keptGen,
+				diskLoadGen:      disk.LoadGen(),
+				firstWindowStart: effectiveCut,
+				consumedRewinds:  params.ConsumedRewinds,
+			}
+		}
+	}
+
 	// The carry-over lookahead bypasses the filter on purpose: on a windowed
 	// proxy the filter runs lax and would make these session mocks, reachable in
 	// every window and never consumed out of the manager's carry-over tier.
@@ -2959,7 +3217,12 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		filteredMocks = a.filterOutDeleted(filteredMocks, params.TotalConsumedMocks)
 	}
 
-	return filteredMocks, unfilteredMocks, retainUnfiltered, stagedSnap, nil
+	return filteredMocks, unfilteredMocks, stageRetainPlan{
+		retainUnfiltered: retainUnfiltered,
+		retainStartup:    retainStartup,
+		stagedUnf:        stagedSnap,
+		stagedStartup:    stagedStartupSnap,
+	}, nil
 }
 
 // ServedMocks reports the mocks served so far this session, keyed by mock name.

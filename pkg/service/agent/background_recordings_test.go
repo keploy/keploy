@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -271,5 +273,41 @@ func TestStagingWithoutBackgroundMocksDerivesOutsideWindowBackgroundRecordings(t
 	a.seedBackgroundRecordings(derivedStaging, [][]*models.Mock{{inTest1, pollBetween}}, closedDisk)
 	if len(p.bgSeen) != 5 || p.bgSeen[4] != nil {
 		t.Fatalf("disk error during derivation must fall back to nil; got %+v", p.bgSeen[4])
+	}
+}
+
+func TestBackgroundRecordingsOf_PreservesAllExplicitRecordingsOver32MiB(t *testing.T) {
+	mk := func(name string, bodyBytes int, offset time.Duration) *models.Mock {
+		ts := bgT0.Add(offset)
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc.local/" + name},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("b", bodyBytes)},
+			},
+		}
+	}
+
+	mocks := make([]*models.Mock, 0, 21)
+	names := make([]string, 0, 21)
+	mocks = append(mocks, mk("bg-boot-big", 40<<20, 0))
+	names = append(names, "bg-boot-big")
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("bg-worker-%d", i)
+		mocks = append(mocks, mk(name, 2<<20, time.Duration(i+1)*time.Second))
+		names = append(names, name)
+	}
+
+	recs, err := backgroundRecordingsOf(names, []string{"bg-boot-big"}, [][]*models.Mock{mocks})
+	if err != nil {
+		t.Fatalf("backgroundRecordingsOf: %v", err)
+	}
+	if len(recs) != len(names) {
+		t.Fatalf("retained %d explicit background recordings out of %d; declared recordings must never be dropped", len(recs), len(names))
 	}
 }

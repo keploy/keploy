@@ -364,8 +364,14 @@ func TestRoundTrip_MultipleMocksAppend(t *testing.T) {
 	t.Setenv("KEPLOY_MOCK_FORMAT", "gob")
 	dir := t.TempDir()
 	ys := New(zap.NewNop(), dir, "mocks")
-	a := &models.Mock{Version: "v1", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://a"}}}
-	b := &models.Mock{Version: "v1", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://b"}}}
+	a := &models.Mock{Version: "v1", Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://a"},
+		HTTPResp: &models.HTTPResp{StatusCode: 200},
+	}}
+	b := &models.Mock{Version: "v1", Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://b"},
+		HTTPResp: &models.HTTPResp{StatusCode: 200},
+	}}
 	for _, m := range []*models.Mock{a, b} {
 		if err := ys.InsertMock(context.Background(), m, "set-0"); err != nil {
 			t.Fatalf("InsertMock: %v", err)

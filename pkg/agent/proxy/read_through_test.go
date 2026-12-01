@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -589,5 +590,140 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 				t.Fatal("expected restaged() == true after reading old heldScope post-SetMocksWithWindow")
 			}
 		})
+	}
+}
+
+// TestReadThroughStore_PreservesAllServableMocksOver32MiB verifies that
+// readThroughStore never evicts or refuses servable read-through mocks by byte
+// size (even when total payload exceeds 32 MiB), while readThroughMemo bounds
+// its recomputable anchor cache at maxReadThroughMemoBytes.
+func TestReadThroughStore_PreservesAllServableMocksOver32MiB(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			defer mm.Close()
+
+			t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+			big := strings.Repeat("x", 7<<20) // 6 x 7 MiB = 42 MiB > 32 MiB
+			var rts []*models.Mock
+			for i := 0; i < 6; i++ {
+				mk := mongoFindMock(fmt.Sprintf("rt-%d", i), fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0.Add(-time.Duration(30-i)*time.Second))
+				mk.Spec.MongoResponses[0].Message.(*models.MongoOpMessage).Sections[0] = `{ SectionSingle msg: {"cursor":{"firstBatch":[{"_id":"` + big + `"}],"id":{"$numberLong":"0"},"ns":"appdb.service_configs"},"ok":{"$numberDouble":"1.0"}} }`
+				if !models.MarkReadThrough(mk) {
+					t.Fatalf("MarkReadThrough failed for rt-%d", i)
+				}
+				rts = append(rts, mk)
+			}
+
+			mm.SetMocksWithWindow(rts, nil, t0, t0.Add(time.Minute))
+
+			// Every staged read-through mock must remain servable.
+			for i := 0; i < 6; i++ {
+				live := mongoFindMock("live", fmt.Sprintf("svc-%d", i), 1, "owner.id", "o", t0)
+				if got, ok := mm.MatchReadThrough(live); !ok || got == nil {
+					t.Fatalf("staged read-through mock rt-%d missed (must never be evicted)", i)
+				}
+			}
+
+			// The derived memo cache stays bounded at <= maxReadThroughMemoBytes.
+			mm.readThrough.memo.mu.Lock()
+			memoBytes := mm.readThrough.memo.totalBytes
+			memoEntries := len(mm.readThrough.memo.entries)
+			mm.readThrough.memo.mu.Unlock()
+			if memoBytes > maxReadThroughMemoBytes {
+				t.Fatalf("readThrough.memo.totalBytes = %d (> %d = maxReadThroughMemoBytes)",
+					memoBytes, maxReadThroughMemoBytes)
+			}
+			if memoEntries >= 6 {
+				t.Fatalf("readThrough.memo pinned %d entries of 7 MiB each; expected FIFO memo eviction under 32 MiB cap", memoEntries)
+			}
+		})
+	}
+}
+
+func TestReadThroughMemo_EnforcesMaxBytesCapWithoutDroppingMocks(t *testing.T) {
+	logger := zap.NewNop()
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
+	defer mm.Close()
+
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	const (
+		totalMocks = 500
+		bodyBytes  = 128 << 10 // 500 x 128 KiB = 64 MiB > 32 MiB memo cap
+	)
+	pad := strings.Repeat("r", bodyBytes)
+	mocks := make([]*models.Mock, 0, totalMocks)
+	for i := 0; i < totalMocks; i++ {
+		ts := base.Add(-time.Hour + time.Duration(i)*time.Millisecond)
+		mk := &models.Mock{
+			Version: models.Version("api.keploy.io/v1beta2"),
+			Name:    fmt.Sprintf("rt-big-%04d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "mocks",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"destAddr":                 "cfg.internal:8080",
+				},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    fmt.Sprintf("http://cfg.internal:8080/v1/blob/%04d", i),
+					Header: map[string]string{"Host": "cfg.internal:8080"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       fmt.Sprintf(`{"idx":%d,"pad":%q}`, i, pad),
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+		if !models.MarkReadThrough(mk) {
+			t.Fatalf("MarkReadThrough failed for mock %d", i)
+		}
+		mocks = append(mocks, mk)
+	}
+
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, base.Add(time.Hour))
+
+	mm.treesMu.RLock()
+	retainedEntries := len(mm.readThrough.byKey)
+	mm.treesMu.RUnlock()
+	if retainedEntries != totalMocks {
+		t.Fatalf("readThrough.byKey len = %d, want all %d servable mocks preserved", retainedEntries, totalMocks)
+	}
+
+	mm.readThrough.memo.mu.Lock()
+	memoBytes := mm.readThrough.memo.totalBytes
+	memoEntries := len(mm.readThrough.memo.entries)
+	mm.readThrough.memo.mu.Unlock()
+	if memoBytes > maxReadThroughMemoBytes {
+		t.Fatalf("readThrough.memo.totalBytes = %d (> %d = maxReadThroughMemoBytes)",
+			memoBytes, maxReadThroughMemoBytes)
+	}
+	if memoEntries >= totalMocks {
+		t.Fatalf("readThrough.memo pinned %d entries out of %d; expected FIFO byte-cap eviction",
+			memoEntries, totalMocks)
+	}
+
+	// Both oldest (0) and newest (totalMocks-1) must remain servable.
+	for _, idx := range []int{0, totalMocks - 1} {
+		live := &models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"destAddr": "cfg.internal:8080"},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("GET"),
+					URL:    fmt.Sprintf("http://cfg.internal:8080/v1/blob/%04d", idx),
+					Header: map[string]string{"Host": "cfg.internal:8080"},
+				},
+			},
+		}
+		served, ok := mm.MatchReadThrough(live)
+		if !ok || served == nil || served.Spec.HTTPResp == nil || len(served.Spec.HTTPResp.Body) < bodyBytes {
+			t.Fatalf("expected entry %d to match cleanly, got ok=%v", idx, ok)
+		}
 	}
 }

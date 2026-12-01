@@ -19,3 +19,19 @@ func logFaultsServed(logger *zap.Logger, testSetID string, consumed map[string]m
 		logger.Info("served a mock's fault", zap.String("testSet", testSetID), zap.String("fault", line))
 	}
 }
+
+// mergeFaultConsumed combines boot-time per-test mocks served before the first
+// test (withheld from totalConsumedMocks to keep them re-armed, e.g. a startup
+// watch held open across all tests) with mocks consumed during the test cycles.
+// Later test-cycle states win on duplicate names so each fault mock is named
+// once.
+func mergeFaultConsumed(rearmed []models.MockState, acrossCycles map[string]models.MockState) map[string]models.MockState {
+	out := make(map[string]models.MockState, len(acrossCycles)+len(rearmed))
+	for _, m := range rearmed {
+		out[m.Name] = m
+	}
+	for k, v := range acrossCycles {
+		out[k] = v
+	}
+	return out
+}

@@ -1,8 +1,6 @@
 package http
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"net"
 	"net/http"
@@ -11,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andybalholm/brotli"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -149,7 +146,7 @@ func (h *HTTP) planHeld(stub *models.Mock, call *http.Request) (*heldAnswer, err
 		method = string(req.Method)
 	}
 	http11 := call != nil && call.ProtoAtLeast(1, 1)
-	if !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
+	if resp.BodyUndecoded || !http11 || wentOutWhole(marks) || !marksFit(marks, len(resp.Body)) || responseHasNoBody(method, resp.StatusCode) {
 		whole, err := h.buildMockResponseBytes(stub)
 		if err != nil {
 			return nil, err
@@ -242,41 +239,11 @@ func (h *HTTP) chunkedAnswer(stub *models.Mock, marks *models.HTTPAnswerMarks) (
 // and wire all of them. An encoding keploy does not compress (pkg.Compress)
 // is sent as it is.
 func encodeParts(encoding, body string, writes []models.HTTPAnswerWrite) (parts [][]byte, wire []byte, err error) {
-	var buf bytes.Buffer
-	var w interface {
-		Write([]byte) (int, error)
-		Flush() error
-		Close() error
-	}
-	switch encoding {
-	case "gzip":
-		w = gzip.NewWriter(&buf)
-	case "br":
-		w = brotli.NewWriter(&buf)
-	}
-	prev, cut := 0, 0
+	offsets := make([]int, len(writes))
 	for i, wr := range writes {
-		piece := body[prev:wr.Offset]
-		prev = wr.Offset
-		if w == nil {
-			buf.WriteString(piece)
-		} else {
-			if _, err := w.Write([]byte(piece)); err != nil {
-				return nil, nil, err
-			}
-			if i == len(writes)-1 {
-				err = w.Close()
-			} else {
-				err = w.Flush()
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		parts = append(parts, buf.Bytes()[cut:buf.Len():buf.Len()])
-		cut = buf.Len()
+		offsets[i] = wr.Offset
 	}
-	return parts, buf.Bytes(), nil
+	return pkg.CompressParts(encoding, body, offsets)
 }
 
 // writeHeld writes a to conn as the run's place makes each part due: the

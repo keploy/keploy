@@ -52,6 +52,14 @@ type ProxyAddressReporter interface {
 	ProxyIPv4() string
 }
 
+// ProxyIPv6AddressReporter is the optional extension implemented by hooks that
+// know a native IPv6 address the application reaches the proxy at (single-stack
+// IPv6 pods). Returns "" when the proxy has no native IPv6 address.
+type ProxyIPv6AddressReporter interface {
+	// ProxyIPv6 is only meaningful once Load has returned.
+	ProxyIPv6() string
+}
+
 // ProxyPortsSetter is the optional extension implemented by hooks that can be
 // told, once loaded, that the proxy listens on another port than the one they
 // loaded with, or its DNS server does: the proxy moved off a port another
@@ -59,6 +67,33 @@ type ProxyAddressReporter interface {
 // taken port a failed start.
 type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
+}
+
+// DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
+// receive dedicated slot ports per agent lifetime. Must match
+// KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by
+// pkg/agent/hooks/linux/mirrors_test.go).
+const DNSMaxSlots = 16
+
+// DNSSlotPortsSetter is the optional extension implemented by hooks that route
+// each distinct UDP DNS nameserver to its own dedicated slot port (slot 0 =
+// main DNSPort on the exact redirect target, slots 1..15 = auxiliary ports
+// over a fixed contiguous port range) so concurrent multi-nameserver queries
+// on one shared UDP socket (e.g. Netty DnsNameResolver) never clobber each
+// other's SNAT target while single-nameserver pods stay on DNSPort alone.
+// Implementations MUST also implement DNSSlotFilterAttacher; otherwise the
+// proxy refuses to open auxiliary slot listeners (fail closed).
+type DNSSlotPortsSetter interface {
+	SetDNSSlotPorts(v4Ports, v6Ports []uint32) error
+	ClearDNSSlotPorts()
+}
+
+// DNSSlotFilterAttacher is implemented by hooks that attach a kernel socket
+// filter (SO_ATTACH_BPF) inside ListenConfig.Control before bind() on every
+// UDP DNS listener (slot 0 and auxiliary slots) so unsolicited peers are
+// dropped silently in the kernel before reaching user space.
+type DNSSlotFilterAttacher interface {
+	AttachDNSSlotFilter(rc syscall.RawConn) error
 }
 
 // PIDMapReporter is the optional extension implemented by hooks that count
@@ -890,6 +925,15 @@ type RecordedDestinationsSeeder interface {
 	SeedRecordedDestinations(mocks []*models.Mock)
 }
 
+// RecordedHTTP1DestinationsSeeder is the optional extension implemented by
+// proxies whose ALPN decision can be told the stored set's recorded HTTP/1
+// destinations (first mock per host+port across the whole set) so an
+// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1 across
+// every window of the set.
+type RecordedHTTP1DestinationsSeeder interface {
+	SeedRecordedHTTP1Destinations(mocks []*models.Mock)
+}
+
 // RecordedWindowsSeeder is the optional extension implemented by proxies whose
 // mock manager can be told the recorded window of every test of the set being
 // staged (models.MockFilterParams.RecordedWindows). Optional in the same style
@@ -1511,6 +1555,24 @@ type UnfilteredRetainingWindowedProxy interface {
 	SetFilteredMocksWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time) error
 	OpenTestFilteredWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
 	CanRetainUnfiltered() bool
+}
+
+// ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods
+// when the proxy cannot safely retain its already-staged startup tier under
+// its staging lock (for example, a set boundary, cutoff change, or worker
+// manager invalidation raced after CanRetainStartup). The proxy leaves its
+// trees, window, and variable state untouched so the caller can fall back to
+// reloading the startup band.
+var ErrStartupNotRetained = errors.New("startup tier cannot be retained")
+
+// StartupRetainingWindowedProxy is an optional WindowedProxy extension that
+// retains the already-staged startup tier across per-test windows under strict
+// timestamp filtering when firstWindowStart is unchanged, avoiding repeated
+// disk.LoadBefore reads and startup tree rebuilds on every test.
+type StartupRetainingWindowedProxy interface {
+	CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool
+	SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error
+	OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error
 }
 
 // AsyncMockLoader is an optional Proxy capability. The agent hands the proxy

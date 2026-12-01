@@ -80,22 +80,34 @@ func (h *HTTP) encodeAnswer(stub *models.Mock, rewrite answerRewrite, held *mode
 		protoMajor, protoMinor = stub.Spec.HTTPReq.ProtoMajor, stub.Spec.HTTPReq.ProtoMinor
 		method = string(stub.Spec.HTTPReq.Method)
 	}
-	body := resp.Body
 	header := pkg.ToWireHTTPHeader(resp.Header, resp.HeaderLineLengths)
-	if rewrite != nil {
-		header, body = rewrite(header, body)
-	}
-	respBody := body
-	if encoding, ok := header["Content-Encoding"]; ok && len(encoding) > 0 {
-		compress := pkg.Compress
-		if held != nil {
-			compress = pkg.CompressWithoutEnd
+	var body, respBody string
+	if resp.BodyUndecoded {
+		// Stored as exact raw wire bytes when decoding failed or was
+		// unsupported: serve verbatim without rewriting or double-compressing.
+		raw := resp.BodyRaw
+		if held != nil && held.BodyBytes >= 0 && held.BodyBytes < int64(len(raw)) {
+			raw = raw[:held.BodyBytes]
 		}
-		compressed, err := compress(h.Logger, encoding[0], []byte(body))
-		if err != nil {
-			return nil, err
+		respBody = string(raw)
+		body = respBody
+	} else {
+		body = resp.Body
+		if rewrite != nil {
+			header, body = rewrite(header, body)
 		}
-		respBody = string(compressed)
+		respBody = body
+		if encoding, ok := header["Content-Encoding"]; ok && len(encoding) > 0 {
+			compress := pkg.Compress
+			if held != nil {
+				compress = pkg.CompressWithoutEnd
+			}
+			compressed, err := compress(h.Logger, encoding[0], []byte(body))
+			if err != nil {
+				return nil, err
+			}
+			respBody = string(compressed)
+		}
 	}
 	// The digests the recorded body matched as its server sent it, over the
 	// bytes sent now (models.MetadataBodyDigestsKey): obfuscation, encryption

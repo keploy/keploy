@@ -501,7 +501,47 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 	// Assertions replace the comparison: their GrpcData row is their verdict,
 	// not a comparison of the messages.
 	r.showGrpcBodiesDecoded(res, view, tc.GrpcResp.AllMessages(), actual.AllMessages(), !grpcMatcher.AssertionsReplaceComparison(compared))
+	if !pass && emitFailureLogs {
+		r.printGrpcDecodedDiff(tc.Name, res)
+	}
 	return pass, res
+}
+
+// printGrpcDecodedDiff shows a failed gRPC test's differing message with
+// field names on the console, after the comparison's own diff, which shows
+// the bodies as recorded (protoscope, by field number). Without it a run with
+// protos printed field numbers while triage and the report showed the same
+// change by name (keploy/enterprise#3689). It is printed only when the
+// messages are what failed (a GrpcData row that is not normal): a test that
+// failed on its status or headers alone, its messages matching (a noised
+// field may still differ), shows no message diff. Nor when the bodies were
+// not decoded, or decode to the same JSON.
+func (r *Replayer) printGrpcDecodedDiff(testCase string, res *models.Result) {
+	if r.console == nil || res == nil || res.GrpcDecode == nil {
+		return
+	}
+	bodyFailed := false
+	for _, b := range res.BodyResult {
+		// A row an assertion judged (NotCompared) compared no messages.
+		bodyFailed = bodyFailed || (b.Type == models.GrpcData && !b.Normal && !b.NotCompared)
+	}
+	d := res.GrpcDecode
+	if !bodyFailed || d.ExpectedJSON == "" || d.ActualJSON == "" || sameJSON([]byte(d.ExpectedJSON), []byte(d.ActualJSON)) {
+		return
+	}
+	_, _ = fmt.Fprintf(r.console, "\nThe same difference with field names (message %d; recorded side read with %s, new side with %s):\n", d.MessageIndex+1, orUnnamed(d.Expected), orUnnamed(d.Actual))
+	logDiffs := matcher.NewDiffsPrinterOut(r.console, testCase)
+	logDiffs.PushBodyDiff(d.ExpectedJSON, d.ActualJSON, nil)
+	if err := logDiffs.Render(); err != nil {
+		r.logger.Debug("could not print the decoded gRPC diff", zap.String("testcase", testCase), zap.Error(err))
+	}
+}
+
+func orUnnamed(label string) string {
+	if strings.TrimSpace(label) == "" {
+		return "its schema"
+	}
+	return label
 }
 
 // schemaWalk is what one walk of a method's response type finds.

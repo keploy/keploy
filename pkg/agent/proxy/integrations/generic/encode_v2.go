@@ -979,6 +979,21 @@ func readStream(fc *fakeconn.FakeConn, dir fakeconn.Direction, out chan<- chunkE
 		}
 	}
 	consume := func() bool {
+		// If the main loop already finished this chunk and signaled taken
+		// before stop closed, finish taking it off fc so fc.Consumed() reflects
+		// the chunks the loop actually processed; still stop afterwards if
+		// stop is closed so no further chunk is peeked.
+		select {
+		case <-taken:
+			_, _ = fc.ReadChunk()
+			select {
+			case <-stop:
+				return false
+			default:
+				return true
+			}
+		default:
+		}
 		select {
 		case <-taken:
 		case <-stop:

@@ -52,3 +52,32 @@ func TestLogFaultsServedNamesEachFaultTheSetServed(t *testing.T) {
 		t.Fatalf("the summary named %q, want %q", got, want)
 	}
 }
+
+func TestLogFaultsServedIncludesBootRearmedOpenAtStopWatch(t *testing.T) {
+	lookup := map[string]mockDisplayInfo{}
+	addMockDisplayInfo(lookup, []*models.Mock{
+		{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{Fault: &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true}}},
+		{Name: "mock-2", Kind: models.HTTP, Spec: models.MockSpec{Fault: &models.Fault{Kind: models.FaultReset}}},
+	})
+	rearmed := []models.MockState{
+		{Name: "mock-1", Timestamp: 5},
+		{Name: "mock-2", Timestamp: 7},
+	}
+	acrossCycles := map[string]models.MockState{
+		"mock-2": {Name: "mock-2", Timestamp: 20},
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	logFaultsServed(zap.New(core), "test-set-0", mergeFaultConsumed(rearmed, acrossCycles), lookup)
+
+	var got []string
+	for _, e := range logs.All() {
+		got = append(got, e.ContextMap()["fault"].(string))
+	}
+	want := []string{
+		"mock-1: open when the recording stopped: no answer, held until the application closed, as recorded",
+		"mock-2: upstream reset after 0 bytes, as recorded",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the summary named %q, want %q", got, want)
+	}
+}
