@@ -99,6 +99,19 @@ func (m *SyncMockManager) RecordingStop(reqAt time.Time) <-chan struct{} {
 	return m.stopSignal
 }
 
+// RecordingStopAt reports the stop instant passed to NoteStop for the current
+// recording and whether NoteStop has fired. Parsers woken by RecordingStop use
+// this instant to judge open-at-stop by capture time (chunk ReadAt vs stopAt)
+// rather than wake time. Nil-safe.
+func (m *SyncMockManager) RecordingStopAt() (time.Time, bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	m.holdsMu.Lock()
+	defer m.holdsMu.Unlock()
+	return m.stopSignalAt, m.stopSignaled
+}
+
 // signalRecordingStop closes stopSignal once for the current recording.
 func (m *SyncMockManager) signalRecordingStop(at time.Time) {
 	m.holdsMu.Lock()

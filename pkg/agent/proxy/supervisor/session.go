@@ -975,6 +975,21 @@ func (s *Session) RecordingStop(reqAt time.Time) <-chan struct{} {
 	return nil
 }
 
+// RecordingStopAt reports the stop instant of this session's sync-mock manager
+// (SyncMockManager.RecordingStopAt) and whether NoteStop has fired. Nil-safe.
+func (s *Session) RecordingStopAt() (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
+	if s.Mgr != nil {
+		return s.Mgr.RecordingStopAt()
+	}
+	if s.RouteMocksViaSyncMock {
+		return syncMock.Get().RecordingStopAt()
+	}
+	return time.Time{}, false
+}
+
 // OrphanSpans is where a Session's unrecordable spans go instead of its manager
 // (Session.Orphans). *syncMock.Spans is one.
 type OrphanSpans interface {

@@ -15,7 +15,10 @@ func makeOpenAtStopHTTP1Mock(name string, reqAt time.Time) *models.Mock {
 		Name:    name,
 		Kind:    models.HTTP,
 		Spec: models.MockSpec{
-			Metadata: map[string]string{"type": "Http"},
+			Metadata: map[string]string{
+				"type":                     "Http",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
 			HTTPReq: &models.HTTPReq{
 				Method: models.Method("GET"),
 				URL:    "http://config.internal/v1/watch?watch=true",
@@ -38,7 +41,10 @@ func makeOpenAtStopHTTP2Mock(name string, reqAt time.Time) *models.Mock {
 		Name:    name,
 		Kind:    models.HTTP2,
 		Spec: models.MockSpec{
-			Metadata: map[string]string{"type": "Http2"},
+			Metadata: map[string]string{
+				"type":                     "Http2",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
 			HTTP2Req: &models.HTTP2Req{
 				Method:    "GET",
 				URL:       "/v1/buckets/app/values?watch=true",
@@ -255,5 +261,175 @@ func TestOpenAtStopBootWatchReachesStreamPastStartupWindow(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestOpenAtStopMocksUnboundReapersAndPressure verifies that when OpenAtStop
+// mocks are buffered in SyncMockManager with the output channel unbound:
+//   - a duplicate (keep=false) ResolveRange does NOT reap them;
+//   - DeleteMocksStrictlyBefore does NOT prune them;
+//   - SetMemoryPressure does NOT discard them via lostToPressureLocked.
+func TestOpenAtStopMocksUnboundReapersAndPressure(t *testing.T) {
+	drainAll := func(ch <-chan *models.Mock) map[string]bool {
+		names := map[string]bool{}
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case m, ok := <-ch:
+				if !ok {
+					return names
+				}
+				if m != nil {
+					names[m.Name] = true
+				}
+			case <-deadline:
+				return names
+			}
+		}
+	}
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			t.Run("unbound-duplicate-ResolveRange", func(t *testing.T) {
+				mgr := New(nil)
+				t.Cleanup(func() { mgr.CloseOutChan() })
+				base := time.Now().Add(-30 * time.Second).Truncate(time.Millisecond)
+				mgr.SetFirstRequestSignaled()
+				for i := 1; i <= models.StartupMockTestCaseWindow+1; i++ {
+					wStart := base.Add(time.Duration(i*2) * time.Second)
+					mgr.ResolveRange(wStart, wStart.Add(500*time.Millisecond), fmt.Sprintf("kept-%d", i), true, true)
+				}
+
+				dupStart := base.Add(20 * time.Second)
+				dupEnd := dupStart.Add(time.Second)
+				inDup := makeOpenAtStopHTTP1Mock("open-unbound-dup", dupStart.Add(200*time.Millisecond))
+				ordinaryDup := &models.Mock{
+					Version: models.GetVersion(),
+					Name:    "ordinary-dup",
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "Http",
+							models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+						},
+						ReqTimestampMock: dupStart.Add(300 * time.Millisecond),
+						ResTimestampMock: dupStart.Add(350 * time.Millisecond),
+						HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/dup"},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				}
+				mgr.AddMock(inDup)
+				mgr.AddMock(ordinaryDup)
+				mgr.ResolveRange(dupStart, dupEnd, "dup-unbound", false, false)
+
+				outCh := make(chan *models.Mock, 32)
+				mgr.SetOutputChannel(outCh)
+				mgr.EndRecording()
+				mgr.CloseOutChan()
+				names := drainAll(outCh)
+				if !names["open-unbound-dup"] {
+					t.Fatalf("open-unbound-dup was reaped by duplicate ResolveRange; got=%v", names)
+				}
+				if names["ordinary-dup"] {
+					t.Fatalf("ordinary-dup was not reaped by duplicate ResolveRange; got=%v", names)
+				}
+			})
+
+			t.Run("unbound-DeleteMocksStrictlyBefore", func(t *testing.T) {
+				mgr := New(nil)
+				t.Cleanup(func() { mgr.CloseOutChan() })
+				base := time.Now().Add(-30 * time.Second).Truncate(time.Millisecond)
+				mgr.SetFirstRequestSignaled()
+				for i := 1; i <= models.StartupMockTestCaseWindow+1; i++ {
+					wStart := base.Add(time.Duration(i*2) * time.Second)
+					mgr.ResolveRange(wStart, wStart.Add(500*time.Millisecond), fmt.Sprintf("kept-%d", i), true, true)
+				}
+
+				beforeCutoff := makeOpenAtStopHTTP2Mock("open-unbound-cutoff", base.Add(15*time.Second))
+				ordinaryOld := &models.Mock{
+					Version: models.GetVersion(),
+					Name:    "ordinary-old",
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "Http",
+							models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+						},
+						ReqTimestampMock: base.Add(15*time.Second + 100*time.Millisecond),
+						ResTimestampMock: base.Add(15*time.Second + 150*time.Millisecond),
+						HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/old"},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				}
+				mgr.AddMock(beforeCutoff)
+				mgr.AddMock(ordinaryOld)
+				mgr.DeleteMocksStrictlyBefore(base.Add(20 * time.Second))
+
+				outCh := make(chan *models.Mock, 32)
+				mgr.SetOutputChannel(outCh)
+				mgr.EndRecording()
+				mgr.CloseOutChan()
+				names := drainAll(outCh)
+				if !names["open-unbound-cutoff"] {
+					t.Fatalf("open-unbound-cutoff was pruned by DeleteMocksStrictlyBefore; got=%v", names)
+				}
+				if names["ordinary-old"] {
+					t.Fatalf("ordinary-old was not pruned by DeleteMocksStrictlyBefore; got=%v", names)
+				}
+			})
+
+			t.Run("unbound-memory-pressure", func(t *testing.T) {
+				mgr := New(nil)
+				t.Cleanup(func() { mgr.CloseOutChan() })
+				base := time.Now().Add(-30 * time.Second).Truncate(time.Millisecond)
+				mgr.SetFirstRequestSignaled()
+				for i := 1; i <= models.StartupMockTestCaseWindow+1; i++ {
+					wStart := base.Add(time.Duration(i*2) * time.Second)
+					mgr.ResolveRange(wStart, wStart.Add(500*time.Millisecond), fmt.Sprintf("kept-%d", i), true, true)
+				}
+				mgr.SetMemoryPressure(true)
+				now := time.Now()
+				duringPressure := makeOpenAtStopHTTP1Mock("open-during-pressure", now)
+				ordinaryPressure := &models.Mock{
+					Version: models.GetVersion(),
+					Name:    "ordinary-during-pressure",
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "Http",
+							models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+						},
+						ReqTimestampMock: now,
+						ResTimestampMock: now.Add(time.Millisecond),
+						HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/p"},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				}
+				if drop := mgr.AddMock(duringPressure); drop != MockTaken {
+					t.Fatalf("open-during-pressure was rejected during pressure: %q", drop)
+				}
+				if drop := mgr.AddMock(ordinaryPressure); drop != MockDroppedUnderPressure {
+					t.Fatalf("ordinary-during-pressure drop=%q, want MockDroppedUnderPressure", drop)
+				}
+				mgr.SetMemoryPressure(false)
+
+				outCh := make(chan *models.Mock, 32)
+				mgr.SetOutputChannel(outCh)
+				mgr.EndRecording()
+				mgr.CloseOutChan()
+				names := drainAll(outCh)
+				if !names["open-during-pressure"] {
+					t.Fatalf("open-during-pressure was dropped by memory pressure; got=%v", names)
+				}
+				if names["ordinary-during-pressure"] {
+					t.Fatalf("ordinary-during-pressure was not dropped during memory pressure; got=%v", names)
+				}
+			})
+		})
 	}
 }
