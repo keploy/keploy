@@ -155,7 +155,7 @@ setup_again() { grep -q 'started again by docker compose; set it up again' "$1.l
 
 # record CASE COMMAND: record three requests through a dependency crash.
 record() {
-  local name=$1 cmd=$2 tests mocks how rc before=$FAIL
+  local name=$1 cmd=$2 test_sets tests mocks how rc before=$FAIL
   local debug_args=()
   # verify_ran inspects keploy/agent-debug.log when compose attaches only to app;
   # the agent writes that file only when asked (--debug).
@@ -183,14 +183,16 @@ record() {
     tail -60 "$name.log"
     return
   fi
+  test_sets=$( (sudo find keploy -maxdepth 1 -mindepth 1 -type d -name 'test-set-*' 2>/dev/null || true) | wc -l)
   tests=$( (sudo find keploy -path '*/tests/*.yaml' 2>/dev/null || true) | wc -l)
   mocks=$(http_mock_count <(sudo cat keploy/test-set-0/mocks.yaml 2>/dev/null))
+  [ "$test_sets" -eq 1 ] || fail "$name: $test_sets test-set(s) recorded after the retry, want 1"
   [ "$tests" -ge 3 ] || fail "$name: $tests test case(s) recorded after the retry, want at least 3"
   [ "$mocks" -ge 3 ] || fail "$name: $mocks HTTP mock(s) of the app's calls to its dependency, want at least 3"
   if [ "$FAIL" -ne "$before" ]; then
     tail -60 "$name.log"
   else
-    echo "ok: $name: $how; $tests test cases and $mocks mocks recorded"
+    echo "ok: $name: $how; $test_sets test-set, $tests test cases and $mocks mocks recorded"
   fi
 }
 

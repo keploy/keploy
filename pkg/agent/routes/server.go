@@ -111,17 +111,69 @@ func nonCaptureContext(ctx context.Context) (context.Context, context.CancelFunc
 	}
 }
 
-// attachFrameStream registers an open recording frame stream (HandleIncoming,
-// HandleOutgoing, HandleMappings) with its StartAgentServer so shutdown lets it
-// stay open until its producer closes its channel (bounded by
-// shutdownTimeout - frameStreamDrainMargin) and otherwise finishes it through
-// its drain+end-marker path instead of cutting r.Context() immediately.
-func attachFrameStream(ctx context.Context) func() {
+// serverStopping returns the channel that closes as soon as StartAgentServer
+// begins shutting down (Phase 1). Nil outside StartAgentServer.
+func serverStopping(ctx context.Context) <-chan struct{} {
 	lc := lifecycleFromContext(ctx)
+	if lc == nil {
+		return nil
+	}
+	return lc.stopping
+}
+
+// isServerStopping reports whether StartAgentServer has begun shutting down
+// for ctx. Unlike checking r.Context().Err() == nil, this stays true even
+// after Phase 3 cancels BaseContext while the client TCP connection is still
+// open, so handlers cannot race into returning an implicit 200 OK.
+func isServerStopping(ctx context.Context) bool {
+	stopping := serverStopping(ctx)
+	if stopping == nil {
+		return false
+	}
+	select {
+	case <-stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// attachFrameStream registers an open unheld recording frame stream
+// (HandleIncoming, HandleOutgoing, HandleMappings) with its StartAgentServer
+// so shutdown lets it stay open until its producer closes its channel (bounded
+// by shutdownTimeout - frameStreamDrainMargin) and otherwise finishes it
+// through its drain+end-marker path instead of cutting r.Context() immediately.
+//
+// Managed-drain clients (DrainsAfterStopHeader / DrainsOnAgentStopHeader) are
+// held for by HoldStop when the agent has captured data to hand over; if
+// StartAgentServer is shutting down while one is still open, the stop is
+// unannounced (e.g. docker compose recreating an idle agent before the app
+// ran) or forced, so the stream must exit in Phase 1 without pinning Phase 2
+// or fabricating a StreamEnd marker.
+func attachFrameStream(r *http.Request) func() {
+	if isManagedDrainClient(r) {
+		return func() {}
+	}
+	lc := lifecycleFromContext(r.Context())
 	if lc == nil {
 		return func() {}
 	}
 	return lc.frameStreams.attach()
+}
+
+// frameShutdownChannels returns the StartAgentServer shutdown signals for a
+// recording frame stream:
+//   - abort closes in Phase 1 for managed-drain streams so they exit promptly
+//     WITHOUT writing a StreamEnd marker (allowing the CLI's resumeStream loop
+//     to reconnect to a recreated compose agent);
+//   - drainEnd closes in Phase 2 (at shutdownTimeout - frameStreamDrainMargin)
+//     for unheld streams so they drain buffered frames, write their StreamEnd
+//     marker, flush, and return.
+func frameShutdownChannels(r *http.Request) (abort, drainEnd <-chan struct{}) {
+	if isManagedDrainClient(r) {
+		return serverStopping(r.Context()), nil
+	}
+	return nil, serverFrameEnding(r.Context())
 }
 
 // serverFrameEnding returns the channel that closes before reqCtx is cancelled
