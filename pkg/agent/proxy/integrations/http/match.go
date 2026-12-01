@@ -175,6 +175,65 @@ type ownedKey struct{}
 // (storeOf), for a debug line of a pass that is handed the pool alone.
 type storeKey struct{}
 
+// openAtStopOnlyKey marks, on a match's context, decodeHTTP's last-resort
+// fallback pass that considers only HTTP mocks recorded with Fault.OpenAtStop.
+// When unset (every primary match), OpenAtStop mocks are left out of the
+// candidate set so they never compete with or shadow answered mocks.
+type openAtStopOnlyKey struct{}
+
+func openAtStopOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(openAtStopOnlyKey{}).(bool)
+	return v
+}
+
+// isOpenAtStop reports whether m is a recording of a call still waiting for
+// its first answer byte when the recording stopped.
+func isOpenAtStop(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	f := m.FaultOf()
+	return f != nil && f.OpenAtStop
+}
+
+// filterOpenAtStop keeps only elements of mocks whose OpenAtStop state matches
+// wantOpen.
+func filterOpenAtStop(mocks []*models.Mock, wantOpen bool) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m != nil && isOpenAtStop(m) == wantOpen {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// filterHTTPPrimary keeps only HTTP mocks that are not OpenAtStop: the primary
+// candidate set for matching.
+func filterHTTPPrimary(mocks []*models.Mock) []*models.Mock {
+	var httpMocks []*models.Mock
+	for _, mock := range mocks {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) {
+			continue
+		}
+		httpMocks = append(httpMocks, mock)
+	}
+	return httpMocks
+}
+
+// filterHTTPOpenAtStop keeps only HTTP mocks recorded with Fault.OpenAtStop:
+// the last-resort fallback candidate set when no primary mock matches.
+func filterHTTPOpenAtStop(mocks []*models.Mock) []*models.Mock {
+	var httpMocks []*models.Mock
+	for _, mock := range mocks {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || !isOpenAtStop(mock) {
+			continue
+		}
+		httpMocks = append(httpMocks, mock)
+	}
+	return httpMocks
+}
+
 // storeOf is the store ctx's match reads; nil for none.
 func storeOf(ctx context.Context) integrations.MockMemDb {
 	db, _ := ctx.Value(storeKey{}).(integrations.MockMemDb)
@@ -249,6 +308,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// on, so a recording the index still lists and the store no longer hands
 	// out is never chosen again.
 	reread := false
+	openOnly := openAtStopOnly(ctx)
 	// endTurn ends the call's turn (admit), taken once, before the first pass
 	// that reads every recording's body.
 	var endTurn func()
@@ -267,7 +327,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// it, as from the read below (strictIndexed); a miss, and a call a
 		// recording with variables answers but cannot serve (an answered
 		// stateful walk, a refused render or bind), reads the store.
-		if provenswitch.On() && base != nil && !reread {
+		if !openOnly && provenswitch.On() && base != nil && !reread {
 			served, retry, err := h.strictIndexed(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 			if err != nil {
 				return false, nil, nil, err
@@ -285,19 +345,21 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool.
-		kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
-		if kh.end != nil {
-			endTurn = kh.end
-		}
-		ctx = kh.ctx
-		if err != nil {
-			return false, nil, nil, err
-		}
-		if kh.found {
-			if kh.served == nil {
-				continue
+		if !openOnly {
+			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
+			if kh.end != nil {
+				endTurn = kh.end
 			}
-			return true, kh.served, nil, nil
+			ctx = kh.ctx
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if kh.found {
+				if kh.served == nil {
+					continue
+				}
+				return true, kh.served, nil, nil
+			}
 		}
 
 		// With KEPLOY_PROVEN unset on a set carrying background rules
@@ -310,7 +372,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
 			var bgMocks []*models.Mock
 			if !provenswitch.On() && integrations.S12Background(mockDb) {
-				bgMocks = integrations.Background(mockDb, models.HTTP)
+				bgMocks = filterOpenAtStop(integrations.Background(mockDb, models.HTTP), openOnly)
 			}
 			if len(bgMocks) == 0 {
 				return false, nil, ownDiag, false, nil
@@ -342,23 +404,25 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// With the switch off any other call is compared with the
 		// recordings of its own method and path (keyedLaxRead), as the
 		// passes below compare the whole pool.
-		if rd, own, ok := h.keyedLaxRead(input, mockDb, urlNoise); ok {
-			kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
-			matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
-			if err != nil {
-				return false, nil, nil, err
+		if !openOnly {
+			if rd, own, ok := h.keyedLaxRead(input, mockDb, urlNoise); ok {
+				kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag)
+				if retryBg {
+					continue
+				}
+				return okBg, servedBg, diagBg, errBg
 			}
-			if retry {
-				continue
-			}
-			if matched {
-				return true, served, nil, nil
-			}
-			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag)
-			if retryBg {
-				continue
-			}
-			return okBg, servedBg, diagBg, errBg
 		}
 
 		// The variables' scope this attempt checks against is read before
@@ -373,15 +437,17 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// the recordings that may be it (keyedStrictRead), as the
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
-			served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
-			if err != nil {
-				return false, nil, nil, err
-			}
-			if retry {
-				continue
-			}
-			if served != nil {
-				return true, served, nil, nil
+			if !openOnly {
+				served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+				if err != nil {
+					return false, nil, nil, err
+				}
+				if retry {
+					continue
+				}
+				if served != nil {
+					return true, served, nil, nil
+				}
 			}
 		}
 
@@ -426,7 +492,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		combined = append(combined, sessionMocks...)
 		// Less what a test kept for its repeats and is over with.
 		combined = integrations.WithoutSpent(mockDb, combined)
-		unfilteredMocks := FilterHTTPMocks(combined)
+		var unfilteredMocks []*models.Mock
+		if openOnly {
+			unfilteredMocks = filterHTTPOpenAtStop(combined)
+		} else {
+			unfilteredMocks = filterHTTPPrimary(combined)
+		}
 
 		if debugOn(h.Logger) {
 			// Log all mock names in a single line for better readability
@@ -948,8 +1019,9 @@ func stagedGroup(mockDb integrations.MockMemDb, live []*models.Mock, member func
 	for _, m := range live {
 		seen[m.Name] = true
 	}
+	wantOpenAtStop := len(live) > 0 && isOpenAtStop(live[0])
 	for _, m := range stagedOf(mockDb) {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || seen[m.Name] || !member(m) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || isOpenAtStop(m) != wantOpenAtStop || seen[m.Name] || !member(m) {
 			continue
 		}
 		seen[m.Name] = true
@@ -1058,6 +1130,7 @@ func sameCursorRequest(m, want *models.Mock) bool {
 	return m.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
 		m.TestModeInfo.Consume == want.TestModeInfo.Consume &&
 		m.TestModeInfo.Lifetime == want.TestModeInfo.Lifetime &&
+		isOpenAtStop(m) == isOpenAtStop(want) &&
 		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
 		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
 		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
@@ -2234,6 +2307,19 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		lifetime == models.LifetimeConnection ||
 		(lifetime == models.LifetimePerTest && rawConfig)
 
+	if isOpenAtStop(matchedMock) {
+		// An open-at-stop hold mock is never evicted when served so a watch
+		// that times out and re-arms during the same test or a later test
+		// still matches and holds; MarkMockAsUsed / UpdateUnFilteredMock still
+		// records consumption so --remove-unused-mocks keeps it and
+		// FaultsServed reports it.
+		used := *matchedMock
+		attach(&used.Spec)
+		if mockDb.MarkMockAsUsed(used) {
+			return true
+		}
+		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+	}
 	if isSessionOrConnection {
 		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
 	}

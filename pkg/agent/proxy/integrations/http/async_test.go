@@ -32,17 +32,6 @@ func TestMatchesLaneHostPathGlob(t *testing.T) {
 	}
 }
 
-func TestEmptyResponseIs204(t *testing.T) {
-	h := newHTTP()
-	b, err := h.EmptyResponse(laneNotify())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := string(b); got[:12] != "HTTP/1.1 204" {
-		t.Fatalf("keep-alive should be 204, got %q", got[:20])
-	}
-}
-
 func TestMatchRequestShapeVolatileParamIgnored(t *testing.T) {
 	h := newHTTP()
 	recorded := httpMock("rec", "GET", "http://notify.internal.svc/v1/poll?cursor=1")

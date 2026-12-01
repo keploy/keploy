@@ -38,16 +38,16 @@ func TestServesCurrentEpochByCompleted(t *testing.T) {
 	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10} // keep the suite fast; default is 1s
 
 	// completed=0 (boot) -> V0
-	if rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
+	if rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("boot: want V0, got %v", rec)
 	}
 	e.AdvanceWindow() // windowSeen, completed=0
 	e.AdvanceWindow() // completed=1 (after test-1)
-	if rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
+	if rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("after test-1: want V0 (change not received), got %v", rec)
 	}
 	e.AdvanceWindow() // completed=2 (after test-2)
-	if rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V1" {
+	if rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V1" {
 		t.Fatalf("after test-2: want V1, got %v", rec)
 	}
 }
@@ -57,19 +57,20 @@ func TestEpochIsReselectableNotConsumed(t *testing.T) {
 	e.Load([]*models.Mock{asyncMock("L", 1, 0, "V0")})
 	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10} // keep the suite fast; default is 1s
 	for i := 0; i < 3; i++ {
-		if rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
+		if rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 			t.Fatalf("poll %d: epoch must be re-selectable, got %v", i, rec)
 		}
 	}
 }
 
-func TestKeepAliveWhenNoEpochEffective(t *testing.T) {
+func TestNotHandledWhenNoEpochEffective(t *testing.T) {
 	e := newTestEngine(&fakeParser{matches: true, shapeOK: true, empty: []byte("KA")})
-	e.Load([]*models.Mock{asyncMock("L", 1, 5, "late")})               // first epoch at pos 5
-	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}  // keep the suite fast; default is 1s
-	rec, ka, _ := e.Decide(context.Background(), lane, &models.Mock{}) // completed=0 < 5
-	if rec != nil || string(ka) != "KA" {
-		t.Fatalf("no epoch effective yet: want keep-alive, got rec=%v ka=%q", rec, ka)
+	e.Load([]*models.Mock{asyncMock("L", 1, 5, "late")})                                     // first epoch at pos 5
+	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}                        // keep the suite fast; default is 1s
+	rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{}) // completed=0 < 5
+	if err != nil || rec != nil || handled || !streamPresent {
+		t.Fatalf("no epoch effective yet: want not-handled with streamPresent=true, got rec=%v handled=%v streamPresent=%v err=%v",
+			rec, handled, streamPresent, err)
 	}
 }
 
@@ -78,21 +79,23 @@ func TestGatedByAnchorPosition(t *testing.T) {
 	e.Load([]*models.Mock{asyncMock("L", 1, 1, "after-T1")})          // anchorPos=1
 	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10} // keep the suite fast; default is 1s
 
-	rec, ka, _ := e.Decide(context.Background(), lane, &models.Mock{}) // completed=0 -> not armed
-	if rec != nil || string(ka) != "KA" {
-		t.Fatalf("before anchor: want keep-alive, got rec=%v ka=%q", rec, ka)
+	rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{}) // completed=0 -> not armed
+	if err != nil || rec != nil || handled || !streamPresent {
+		t.Fatalf("before anchor: want not-handled with streamPresent=true, got rec=%v handled=%v streamPresent=%v err=%v",
+			rec, handled, streamPresent, err)
 	}
 	e.OnTestComplete() // completed=1
-	rec, ka, _ = e.Decide(context.Background(), lane, &models.Mock{})
-	if rec == nil || rec.Spec.HTTPResp.Body != "after-T1" {
-		t.Fatalf("after anchor: want the mock, got rec=%v ka=%q", rec, ka)
+	rec, handled, streamPresent, err = e.Decide(context.Background(), lane, &models.Mock{})
+	if err != nil || !handled || !streamPresent || rec == nil || rec.Spec.HTTPResp.Body != "after-T1" {
+		t.Fatalf("after anchor: want the mock, got rec=%v handled=%v streamPresent=%v err=%v",
+			rec, handled, streamPresent, err)
 	}
 }
 
 func TestStartupArmedImmediately(t *testing.T) {
 	e := newTestEngine(&fakeParser{matches: true, shapeOK: true, empty: []byte("KA")})
-	e.Load([]*models.Mock{asyncMock("L", 1, 0, "boot")})                                                                   // anchorPos=0 (startup)
-	rec, _, _ := e.Decide(context.Background(), models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}, &models.Mock{}) // small throttle: keep the suite fast
+	e.Load([]*models.Mock{asyncMock("L", 1, 0, "boot")})                                                                      // anchorPos=0 (startup)
+	rec, _, _, _ := e.Decide(context.Background(), models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}, &models.Mock{}) // small throttle: keep the suite fast
 	if rec == nil || rec.Spec.HTTPResp.Body != "boot" {
 		t.Fatalf("startup mock should be armed immediately, got %v", rec)
 	}
@@ -101,7 +104,7 @@ func TestStartupArmedImmediately(t *testing.T) {
 func TestShapeMismatchServesAndFlags(t *testing.T) {
 	e := newTestEngine(&fakeParser{matches: true, shapeOK: false, empty: []byte("KA")})
 	e.Load([]*models.Mock{asyncMock("L", 1, 0, "a")})
-	rec, _, _ := e.Decide(context.Background(), models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}, &models.Mock{}) // small throttle: keep the suite fast
+	rec, _, _, _ := e.Decide(context.Background(), models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}, &models.Mock{}) // small throttle: keep the suite fast
 	if rec == nil {
 		t.Fatal("mismatch must still serve the recorded mock")
 	}
@@ -119,7 +122,7 @@ func TestPluggableSecondTransport(t *testing.T) {
 	e := NewEngine(zap.NewNop(), []models.AsyncLane{lane},
 		map[string]AsyncParser{"other": &otherFake{fakeParser{matches: true, shapeOK: true, empty: []byte("EK")}}})
 	e.Load([]*models.Mock{asyncMock("K", 1, 0, "kafka-ish")})
-	rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil || rec.Spec.HTTPResp.Body != "kafka-ish" {
 		t.Fatalf("engine must serve any transport unchanged, got %v", rec)
 	}
@@ -150,7 +153,6 @@ func (holdStub) MatchesLane(*models.Mock, models.AsyncLane) bool { return true }
 func (holdStub) MatchRequestShape(_ context.Context, _, _ *models.Mock, _ models.AsyncLane) (bool, string) {
 	return true, ""
 }
-func (holdStub) EmptyResponse(models.AsyncLane) ([]byte, error)         { return []byte("204"), nil }
 func (holdStub) ResponseValueKey(*models.Mock, models.AsyncLane) string { return "" }
 
 // TestLaneForResolvesByBaseType proves LaneFor routes a "httpPoll" lane's live
@@ -184,16 +186,16 @@ func TestNonPollServesReselectableCurrentEpoch(t *testing.T) {
 	// completed=0: current epoch is A, served on EVERY request (re-selectable,
 	// never consumed, never keep-alived on "drain").
 	for i := 0; i < 3; i++ {
-		rec, ka, _ := e.Decide(context.Background(), lane, &models.Mock{})
-		if rec == nil || rec.Spec.HTTPResp.Body != "A" {
-			t.Fatalf("req %d @completed=0: want re-selectable A, got rec=%v ka=%q", i, rec, ka)
+		rec, handled, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+		if !handled || rec == nil || rec.Spec.HTTPResp.Body != "A" {
+			t.Fatalf("req %d @completed=0: want re-selectable A, got rec=%v handled=%v", i, rec, handled)
 		}
 	}
 	// advance to completed=1: current epoch becomes B, also re-selectable.
 	e.AdvanceWindow() // windowSeen; completed stays 0
 	e.AdvanceWindow() // completed=1
 	for i := 0; i < 3; i++ {
-		rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+		rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 		if rec == nil || rec.Spec.HTTPResp.Body != "B" {
 			t.Fatalf("req %d @completed=1: want re-selectable B, got %v", i, rec)
 		}
@@ -212,23 +214,20 @@ func TestLoadReplacesThePreviousTestSetsCorpus(t *testing.T) {
 	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 10}
 
 	e.Load([]*models.Mock{asyncMock("L", 1, 0, "SET-A")})
-	if rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "SET-A" {
+	if rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "SET-A" {
 		t.Fatalf("precondition: set A must serve SET-A, got %v", rec)
 	}
 
 	// Set B's timeline starts at position 2 — nothing is effective at boot.
 	e.Load([]*models.Mock{asyncMock("L", 2, 2, "SET-B")})
 
-	rec, keepAlive, err := e.Decide(context.Background(), lane, &models.Mock{})
+	rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{})
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
-	if rec != nil {
-		t.Fatalf("set B boot served %q, want a keep-alive: set A's corpus survived "+
-			"the new set's Load and is answering for it", rec.Spec.HTTPResp.Body)
-	}
-	if string(keepAlive) != "KA" {
-		t.Fatalf("want the parser's keep-alive, got %q", keepAlive)
+	if rec != nil || handled || !streamPresent {
+		t.Fatalf("set B boot served rec=%v handled=%v streamPresent=%v, want not-handled with streamPresent=true: set A's corpus survived "+
+			"the new set's Load and is answering for it", rec, handled, streamPresent)
 	}
 }
 
@@ -250,7 +249,7 @@ func TestLoadRewindsTheEpochCursor(t *testing.T) {
 	})
 	e.AdvanceWindow() // set B's FIRST window must not count as a completed test
 
-	rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil {
 		t.Fatal("set B: nothing served at boot")
 	}
@@ -276,13 +275,15 @@ func TestPollParkedAcrossLoadDoesNotServeThePreviousCorpus(t *testing.T) {
 	e.Load([]*models.Mock{asyncMock("L", 1, 0, "SET-A-BOOT")})
 
 	type res struct {
-		rec *models.Mock
-		ka  []byte
+		rec           *models.Mock
+		handled       bool
+		streamPresent bool
+		err           error
 	}
 	done := make(chan res, 1)
 	go func() {
-		rec, ka, _ := e.Decide(context.Background(), lane, &models.Mock{})
-		done <- res{rec, ka}
+		rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{})
+		done <- res{rec, handled, streamPresent, err}
 	}()
 
 	// Let the poll reach the hold, then swap in a set with nothing at boot.
@@ -299,14 +300,91 @@ func TestPollParkedAcrossLoadDoesNotServeThePreviousCorpus(t *testing.T) {
 			t.Fatalf("poll took %v to return: it timed out on the throttle rather than "+
 				"being woken by Load's broadcast, so this test proved nothing", waited)
 		}
-		if r.rec != nil {
-			t.Fatalf("parked poll served %q from the previous test-set's stream after "+
-				"Load replaced it; want a keep-alive", r.rec.Spec.HTTPResp.Body)
-		}
-		if string(r.ka) != "KA" {
-			t.Fatalf("want the parser's keep-alive, got %q", r.ka)
+		if r.err != nil || r.rec != nil || r.handled || !r.streamPresent {
+			t.Fatalf("parked poll returned rec=%v handled=%v streamPresent=%v err=%v from the previous test-set's stream after "+
+				"Load replaced it; want not-handled with streamPresent=true", r.rec, r.handled, r.streamPresent, r.err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("parked poll never returned; the Load broadcast did not wake it")
+	}
+}
+
+// A lane with no recorded stream NEVER fabricates an answer: Decide returns
+// handled=false, streamPresent=false (pacing poll lanes with holdThrottle so
+// tight retry loops cannot flood the fallback path) and lets the caller fall
+// through to standard mock matching / open-at-stop hold / 502 miss.
+func TestNotHandledWhenNoStream(t *testing.T) {
+	t.Run("non-poll lane returns immediately with not-handled and streamPresent=false", func(t *testing.T) {
+		lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 5000}
+		e := NewEngine(zap.NewNop(), []models.AsyncLane{lane},
+			map[string]AsyncParser{"fake": &fakeParser{matches: true, shapeOK: true}})
+
+		start := time.Now()
+		rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{})
+		elapsed := time.Since(start)
+		if err != nil || rec != nil || handled || streamPresent {
+			t.Fatalf("Decide with no stream: got rec=%v handled=%v streamPresent=%v err=%v; want nil, false, false, nil",
+				rec, handled, streamPresent, err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("non-poll lane with no stream should not wait on throttle, took %v", elapsed)
+		}
+	})
+
+	t.Run("httpPoll lane paces via holdThrottle then returns not-handled and streamPresent=false", func(t *testing.T) {
+		lane := models.AsyncLane{Name: "config-watch", Type: "httpPoll", ThrottleMs: 80}
+		e := NewEngine(zap.NewNop(), []models.AsyncLane{lane},
+			map[string]AsyncParser{"http": &fakeParser{matches: true, shapeOK: true}})
+
+		start := time.Now()
+		rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{})
+		elapsed := time.Since(start)
+		if err != nil || rec != nil || handled || streamPresent {
+			t.Fatalf("Decide with no stream: got rec=%v handled=%v streamPresent=%v err=%v; want nil, false, false, nil",
+				rec, handled, streamPresent, err)
+		}
+		if elapsed < 60*time.Millisecond {
+			t.Fatalf("httpPoll lane with no stream must be paced by holdThrottle (~80ms), returned in %v", elapsed)
+		}
+	})
+}
+
+// A poll parked in holdThrottle whose next test-set's Load swaps in an empty
+// corpus (no stream for the lane) wakes promptly and returns handled=false,
+// streamPresent=false instead of serving the previous set's epoch or making up
+// a synthetic 204.
+func TestPollParkedAcrossLoadWithEmptyCorpusReturnsNotHandled(t *testing.T) {
+	e := newTestEngine(&fakeParser{matches: true, shapeOK: true})
+	lane := models.AsyncLane{Name: "L", Type: "fakePoll", ThrottleMs: 5000}
+
+	e.Load([]*models.Mock{asyncMock("L", 1, 0, "SET-A-BOOT")})
+
+	type res struct {
+		rec           *models.Mock
+		handled       bool
+		streamPresent bool
+		err           error
+	}
+	done := make(chan res, 1)
+	go func() {
+		rec, handled, streamPresent, err := e.Decide(context.Background(), lane, &models.Mock{})
+		done <- res{rec, handled, streamPresent, err}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	swapped := time.Now()
+	e.Load(nil)
+
+	select {
+	case r := <-done:
+		if waited := time.Since(swapped); waited > time.Second {
+			t.Fatalf("poll took %v to return after empty Load; expected prompt wake", waited)
+		}
+		if r.err != nil || r.rec != nil || r.handled || r.streamPresent {
+			t.Fatalf("parked poll after empty Load: got rec=%v handled=%v streamPresent=%v err=%v; want nil, false, false, nil",
+				r.rec, r.handled, r.streamPresent, r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("parked poll never returned; empty Load did not wake it")
 	}
 }

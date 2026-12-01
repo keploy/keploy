@@ -108,7 +108,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if err := sr.RangeSessionMocksWithKey(requestIndex, key, add); err != nil {
 		return hit, nil
 	}
-	pool := FilterHTTPMocks(integrations.WithoutSpent(mockDb, keyed))
+	pool := filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed))
 	if len(pool) == 0 {
 		return hit, nil
 	}

@@ -958,6 +958,23 @@ func (s *Session) manager() *syncMock.SyncMockManager {
 	return syncMock.Get()
 }
 
+// RecordingStop returns the stop signal of this session's sync-mock manager
+// (SyncMockManager.RecordingStop) for a call requested at reqAt, or nil when
+// the session has no manager (a direct-channel test session with Mgr == nil).
+// Nil-safe.
+func (s *Session) RecordingStop(reqAt time.Time) <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	if s.Mgr != nil {
+		return s.Mgr.RecordingStop(reqAt)
+	}
+	if s.RouteMocksViaSyncMock {
+		return syncMock.Get().RecordingStop(reqAt)
+	}
+	return nil
+}
+
 // OrphanSpans is where a Session's unrecordable spans go instead of its manager
 // (Session.Orphans). *syncMock.Spans is one.
 type OrphanSpans interface {

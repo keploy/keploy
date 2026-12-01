@@ -64,6 +64,65 @@ func (m *SyncMockManager) newHoldsSession() {
 		m.holdsStopped = false
 		m.holdsStopping = make(chan struct{})
 	}
+	if m.stopSignaled {
+		m.stopSignaled = false
+		m.stopSignalAt = time.Time{}
+		m.stopSignal = make(chan struct{})
+	}
+}
+
+// RecordingStop returns a channel that is closed when NoteStop records the
+// current recording's stop, so parsers blocked waiting for the first byte of
+// an answer on a live connection (such as a long-poll or watch in k8s
+// auto-record where the application keeps running across the recording's end)
+// can wake and emit an OpenAtStop mock while the drain stream is still open.
+//
+// If NoteStop has already fired for the current recording and reqAt is after
+// the stop instant (a call started during shutdown), RecordingStop returns nil
+// so the caller waits for its real answer or stream EOF instead of waking
+// prematurely. Nil-safe.
+func (m *SyncMockManager) RecordingStop(reqAt time.Time) <-chan struct{} {
+	if m == nil {
+		return nil
+	}
+	m.holdsMu.Lock()
+	defer m.holdsMu.Unlock()
+	if m.stopSignaled {
+		if !reqAt.IsZero() && !m.stopSignalAt.IsZero() && reqAt.After(m.stopSignalAt) {
+			return nil
+		}
+		return m.stopSignal
+	}
+	if m.stopSignal == nil {
+		m.stopSignal = make(chan struct{})
+	}
+	return m.stopSignal
+}
+
+// signalRecordingStop closes stopSignal once for the current recording.
+func (m *SyncMockManager) signalRecordingStop(at time.Time) {
+	m.holdsMu.Lock()
+	defer m.holdsMu.Unlock()
+	if m.stopSignaled {
+		return
+	}
+	m.stopSignaled = true
+	m.stopSignalAt = at
+	if m.stopSignal == nil {
+		m.stopSignal = make(chan struct{})
+	}
+	close(m.stopSignal)
+}
+
+// resetRecordingStop arms a fresh stopSignal for a new recording session.
+func (m *SyncMockManager) resetRecordingStop() {
+	m.holdsMu.Lock()
+	defer m.holdsMu.Unlock()
+	if m.stopSignaled {
+		m.stopSignaled = false
+		m.stopSignalAt = time.Time{}
+		m.stopSignal = make(chan struct{})
+	}
 }
 
 // HoldsSession is the signal the holds of the current recording are told its

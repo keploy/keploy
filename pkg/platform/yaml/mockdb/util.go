@@ -849,7 +849,7 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				return nil, fmt.Errorf("mock %q (%s): %w", m.Name, m.Kind, err)
 			}
 			mock.Spec = *mockSpec
-		case models.HTTP2:
+		case models.HTTP2, models.HTTP2Fault:
 			http2Spec := models.HTTP2Schema{}
 			err := m.Spec.Decode(&http2Spec)
 			if err != nil {
@@ -864,6 +864,11 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				Created:          http2Spec.Created,
 				ReqTimestampMock: http2Spec.ReqTimestampMock,
 				ResTimestampMock: http2Spec.ResTimestampMock,
+				Fault:            http2Spec.Fault,
+			}
+			mock.Kind = models.HTTP2
+			if !faultKindSupported(m.Kind, &mock, logger, rewrite) {
+				continue
 			}
 		case models.PostgresV3:
 			var spec postgresV3YamlSpec
@@ -1874,7 +1879,7 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 				ReqTimestampMock: s.ReqTimestampMock,
 				ResTimestampMock: s.ResTimestampMock,
 			}
-		case models.HTTP2:
+		case models.HTTP2, models.HTTP2Fault:
 			var s models.HTTP2Schema
 			if err := json.Unmarshal(m.Spec, &s); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal http2 mock %q: %w", m.Name, err)
@@ -1886,6 +1891,11 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 				Created:          s.Created,
 				ReqTimestampMock: s.ReqTimestampMock,
 				ResTimestampMock: s.ResTimestampMock,
+				Fault:            s.Fault,
+			}
+			mock.Kind = models.HTTP2
+			if !faultKindSupported(m.Kind, &mock, logger, rewrite) {
+				continue
 			}
 		case models.PostgresV2:
 			type pgRequest struct {

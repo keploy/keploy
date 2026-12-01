@@ -43,7 +43,6 @@ type ReportSnapshot struct {
 	Pass         int
 	Flag         int
 	NotExercised int
-	Held         int
 	Flags        []string
 }
 
@@ -61,8 +60,9 @@ type Engine struct {
 	completed  int                    // number of testcases completed
 	windowSeen bool                   // AdvanceWindow: first window doesn't count as a completed test
 
-	// pass/flag are CUMULATIVE for this Engine's lifetime and are deliberately
-	// never reset. CI parses the emitted verdict line with `tail -n1`
+	// pass/flag are CUMULATIVE for this Engine's lifetime and are
+	// deliberately never reset. CI parses the emitted verdict line with
+	// `tail -n1`
 	// (.github/workflows/test_workflow_scripts/java/async_config_poll/java-linux.sh),
 	// so the LAST line has to describe the whole run. Per-set deltas would
 	// quietly narrow that gate from "no drift anywhere in the run" to "no drift
@@ -85,11 +85,11 @@ type Engine struct {
 	// logOnce removed but the slice retained, every flush would re-log the
 	// whole backlog.
 	flags []string
-	// lastPass/lastFlag are the tallies as of the last emitted line. LogReport
-	// emits only when the cumulative counts have MOVED since then, which is
-	// what keeps record mode silent (it never increments) and what suppresses a
-	// duplicate identical line when the run-level flush follows a per-set flush
-	// with no traffic in between.
+	// lastPass/lastFlag are the tallies as of the last emitted line.
+	// LogReport emits only when the cumulative counts have MOVED since then,
+	// which is what keeps record mode silent (it never increments) and what
+	// suppresses a duplicate identical line when the run-level flush follows a
+	// per-set flush with no traffic in between.
 	lastPass, lastFlag int
 
 	// emitMu serialises drain-and-log as one unit. drainReport returns under
@@ -303,8 +303,13 @@ func (e *Engine) LaneFor(m *models.Mock) (models.AsyncLane, bool) {
 
 // Decide returns the recorded response currently in effect for the lane — the
 // last epoch with effectiveFromPos (Spec.Async.AnchorPos on disk) <= completed,
-// re-selectable — or a keep-alive when no epoch is effective yet / the lane is
-// unknown. It never blocks on an anchor.
+// re-selectable. The async lane NEVER synthesizes an answer (such as a 204):
+// when the lane has no recorded stream or no epoch is effective yet, Decide
+// returns handled=false (still pacing poll lanes with holdThrottle so tight
+// retry loops cannot flood the fallback path) and the caller falls through to
+// normal mock matching: (a) any recorded mock that answers, (b) the Part 1
+// open-at-stop hold, or (c) the standard 502 miss. streamPresent reports
+// whether a recorded epoch stream existed for lane at decision time.
 //
 // Scope note: this current-epoch SELECTION applies to EVERY async lane — poll
 // AND non-poll — not only poll lanes. It replaces the old consume-once cursor
@@ -315,31 +320,32 @@ func (e *Engine) LaneFor(m *models.Mock) (models.AsyncLane, bool) {
 // today (config-watch) is a value the client re-reads, for which current-epoch
 // is the correct model — TestNonPollServesReselectableCurrentEpoch pins this so a
 // future change can't regress it silently. Only the throttle hold below is gated
-// to poll lanes; unchanged in scope from the pre-value-epoch engine is nothing.
-func (e *Engine) Decide(ctx context.Context, lane models.AsyncLane, live *models.Mock) (*models.Mock, []byte, error) {
+// to poll lanes.
+func (e *Engine) Decide(ctx context.Context, lane models.AsyncLane, live *models.Mock) (recorded *models.Mock, handled bool, streamPresent bool, err error) {
 	e.mu.Lock()
 	p := e.parsers[lane.BaseType()]
-	s := e.streams[lane.Name]
-	if s == nil || len(s.epochs) == 0 {
-		e.mu.Unlock()
-		return e.keepAlive(p, lane)
-	}
 	if lane.IsPoll() {
 		e.holdThrottle(ctx, lane.ThrottleDuration()) // pace + wake-early; holds e.mu
+		if ctx.Err() != nil {
+			s := e.streams[lane.Name]
+			streamPresent = s != nil && len(s.epochs) > 0
+			e.mu.Unlock()
+			return nil, false, streamPresent, ctx.Err()
+		}
 	}
-	// Re-read the stream: holdThrottle released e.mu, and a Load for the next
-	// test-set may have replaced e.streams while this poll was parked. The
-	// captured pointer would serve the PREVIOUS set's timeline against the
-	// rewound counter — i.e. its boot value — instead of keep-aliving.
-	s = e.streams[lane.Name]
-	if s == nil || len(s.epochs) == 0 {
+	// Read the stream after holdThrottle: holdThrottle released e.mu, and a Load
+	// for the next test-set may have replaced e.streams while this poll was
+	// parked.
+	s := e.streams[lane.Name]
+	streamPresent = s != nil && len(s.epochs) > 0
+	if !streamPresent {
 		e.mu.Unlock()
-		return e.keepAlive(p, lane)
+		return nil, false, false, nil
 	}
 	cur := s.currentEpoch(e.completed)
 	e.mu.Unlock()
 	if cur == nil {
-		return e.keepAlive(p, lane)
+		return nil, false, true, nil
 	}
 	return e.decideServe(ctx, p, lane, cur.mock, live)
 }
@@ -377,30 +383,19 @@ func (e *Engine) holdThrottle(ctx context.Context, d time.Duration) {
 	e.cond.Wait() // releases e.mu; wakes on timer, broadcast, or ctx
 }
 
-// keepAlive returns the parser's "no data yet" payload for lane. Nil-safe:
-// when no parser is registered for the lane's base type, it returns a bare
-// (nil, nil, nil) rather than panicking.
-func (e *Engine) keepAlive(p AsyncParser, lane models.AsyncLane) (*models.Mock, []byte, error) {
-	if p == nil {
-		return nil, nil, nil
-	}
-	ka, err := p.EmptyResponse(lane)
-	return nil, ka, err
-}
-
 // decideServe runs the shape-match/verdict for the epoch Decide selected as
 // current — after Decide's throttle hold (holdThrottle), if any, has elapsed
 // or been woken early — and is about to be served. It takes no ctx: the match
 // itself is synchronous and unlocked except for the pass/flag tally update, so
 // it never serializes unrelated lanes' Load/Report/advance.
-func (e *Engine) decideServe(ctx context.Context, p AsyncParser, lane models.AsyncLane, recorded, live *models.Mock) (*models.Mock, []byte, error) {
+func (e *Engine) decideServe(ctx context.Context, p AsyncParser, lane models.AsyncLane, recorded, live *models.Mock) (*models.Mock, bool, bool, error) {
 	if p == nil {
 		if e.logger != nil {
 			e.logger.Debug("async: no parser registered for lane type; serving recorded mock unverified — "+
 				"check async.lanes[].type matches a registered integration that implements AsyncParser",
 				zap.String("lane", lane.Name), zap.String("type", lane.Type))
 		}
-		return recorded, nil, nil // serve recorded even without a shape verdict
+		return recorded, true, true, nil // serve recorded even without a shape verdict
 	}
 
 	ok, detail := p.MatchRequestShape(ctx, live, recorded, lane) // unlocked — may parse/compare
@@ -412,12 +407,11 @@ func (e *Engine) decideServe(ctx context.Context, p AsyncParser, lane models.Asy
 		e.flags = append(e.flags, lane.Name+": "+detail)
 	}
 	e.mu.Unlock()
-	return recorded, nil, nil // serve recorded either way
+	return recorded, true, true, nil // serve recorded either way
 }
 
 // Report snapshots verdict tallies. Under the epoch model every epoch is
-// always serveable (re-selectable, never consumed), so there is no
-// not-exercised or held count to compute.
+// always serveable (re-selectable, never consumed), so NotExercised is 0.
 func (e *Engine) Report() ReportSnapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -434,7 +428,7 @@ func (e *Engine) Report() ReportSnapshot {
 // Report would therefore re-log the whole backlog on every call — the
 // quadratic-output bug the drain exists to prevent.
 func (e *Engine) reportLocked() ReportSnapshot {
-	return ReportSnapshot{Pass: e.pass, Flag: e.flag, NotExercised: 0, Held: 0}
+	return ReportSnapshot{Pass: e.pass, Flag: e.flag, NotExercised: 0}
 }
 
 // drainTestHook, when non-nil, runs between drainReport's snapshot and its
@@ -485,13 +479,10 @@ func (e *Engine) drainReport() (ReportSnapshot, []string, bool) {
 
 // LogReport emits the async verdict tally so it is visible in keploy's output
 // at end of replay: served-and-shape-matched (served) and shape-flags (served
-// despite request drift). The not_exercised and held fields stay in the
-// emitted log line for output-format stability (CI greps them) but are always
-// 0 under the value-epoch model: every epoch is always serveable/re-
-// selectable, so nothing arms-but-never-gets-exercised, and Decide no longer
-// holds a lane's connection open — a poll lane is merely paced by throttle
-// (holdThrottle), served lanes serve immediately. Each shape flag is logged at
-// Info with a remediation hint.
+// despite request drift). The not_exercised field stays in the emitted log line
+// for output-format stability (CI greps it) and is 0 under the value-epoch
+// model because every epoch is re-selectable. Each shape flag is logged at Info
+// with a remediation hint.
 func (e *Engine) LogReport(logger *zap.Logger) {
 	e.emitMu.Lock()
 	defer e.emitMu.Unlock()
@@ -506,8 +497,7 @@ func (e *Engine) LogReport(logger *zap.Logger) {
 		zap.Int("served", s.Pass),
 		zap.Int("shape_flags", s.Flag),
 		zap.Int("not_exercised", s.NotExercised),
-		zap.Int("held", s.Held),
-		// Appended AFTER held so the three fields CI greps stay contiguous.
+		// Appended AFTER not_exercised so the three fields CI greps stay contiguous.
 		// The boundary flush runs inside RunTestSet, which the replayer has
 		// already announced as the NEXT test-set, so without this a reader
 		// attributes the previous set's verdict to the one just announced.

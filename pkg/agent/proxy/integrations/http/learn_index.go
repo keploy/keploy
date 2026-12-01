@@ -323,7 +323,7 @@ func buildLearnIndex(key learnIndexKey, perTest, session []*models.Mock, n learn
 	learnIndexBuilds.Add(1)
 	ix := &learnIndex{store: key.store, gen: key.gen, url: key.url, urlPats: n.url, byPath: map[string][]int{}, wild: map[string][]int{}, bodies: newBodyFilings(&learnBodyFilings)}
 	add := func(mocks []*models.Mock, perTest bool) {
-		for _, m := range inRecordedOrder(FilterHTTPMocks(mocks)) {
+		for _, m := range inRecordedOrder(filterHTTPPrimary(mocks)) {
 			if m == nil || m.Spec.HTTPReq == nil {
 				continue
 			}

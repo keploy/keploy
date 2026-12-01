@@ -95,7 +95,7 @@ func servedAt(set map[string]*models.Mock, lane string, completed int) string {
 	for i := 0; i < completed; i++ {
 		e.OnTestComplete()
 	}
-	rec, _, _ := e.Decide(context.Background(), l, &models.Mock{})
+	rec, _, _, _ := e.Decide(context.Background(), l, &models.Mock{})
 	if rec == nil {
 		return "<none>"
 	}

@@ -68,7 +68,7 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 		if i == 1 {
 			ix.split, ix.varSplit = len(ix.entries), len(ix.vars)
 		}
-		for _, m := range FilterHTTPMocks(mocks) {
+		for _, m := range filterHTTPPrimary(mocks) {
 			if hasVariables(m) {
 				ix.vars = append(ix.vars, m)
 				continue
@@ -281,7 +281,7 @@ func strictPool(db integrations.MockMemDb) (perTest, session, pool []*models.Moc
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return perTest, session, FilterHTTPMocks(integrations.WithoutSpent(db, combined)), nil
+	return perTest, session, filterHTTPPrimary(integrations.WithoutSpent(db, combined)), nil
 }
 
 // storeReads are db's per-test and session reads, as matchCascade reads

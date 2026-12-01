@@ -159,7 +159,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, urlNoise 
 			utils.LogError(h.Logger, err, "failed to get session mocks")
 			return nil, nil, errKeyedRead
 		}
-		return FilterHTTPMocks(integrations.WithoutSpent(mockDb, keyed)), perTest, nil
+		return filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed)), perTest, nil
 	}
 	method, path := input.method, input.url.Path
 	ix, key := pathIndex, pathKey(method, path)
@@ -186,7 +186,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, urlNoise 
 		combined := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
 		combined = append(combined, perTestMocks...)
 		combined = append(combined, sessionMocks...)
-		return FilterHTTPMocks(integrations.WithoutSpent(mockDb, combined)), nil
+		return filterHTTPPrimary(integrations.WithoutSpent(mockDb, combined)), nil
 	}
 	rd := laxRead{
 		pass1: pass1,

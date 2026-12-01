@@ -145,28 +145,61 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// Shown, not taken, as the request's first chunk is: readResponseV2
 		// takes the response's bytes of it, and leaves the next response's
 		// for the next request.
-		firstRespChunk, err := sess.DestStream.Peek()
+		//
+		// PeekOrStop also wakes on the recording's stop signal (NoteStop) when
+		// the application and TCP socket stay alive across the recording's end
+		// (k8s auto-record sidecar and DaemonSet), so an open long-poll or
+		// watch emits its OpenAtStop mock while the drain stream is still open
+		// without closing or desynchronising the live connection.
+		var firstRespChunk fakeconn.Chunk
+		var stopChecked, emittedOpenAtStop bool
+		for {
+			var stopCh <-chan struct{}
+			if !stopChecked {
+				stopCh = sess.RecordingStop(reqTs)
+			}
+			firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
+			if errors.Is(err, fakeconn.ErrStopped) {
+				stopChecked = true
+				if fault := openAtStopOnSignal(sess); fault != nil {
+					if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+						Req:              finalReq,
+						ReqTimestampMock: reqTs,
+						ResTimestampMock: reqTs,
+						ReqClock:         reqClock,
+						Fault:            fault,
+					}, destPort, reqTs); recErr != nil {
+						return recErr
+					}
+					emittedOpenAtStop = true
+				}
+				continue
+			}
+			break
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				// The stream ended with nothing of a response. A side of the
 				// connection ended it (the relay's read found its FIN or its
-				// reset), and the call is recorded with that fault
-				// (noAnswerFault), so replay gives the application what the
-				// upstream gave it, or holds the call unanswered until the
-				// application gives up again: the client gave up and closed
-				// (a call a Go http.Client timed out ends so, where the relay
-				// kept from the parser a late answer the closed client
-				// refused: Session.EndedWhereClientStopped), or the upstream
-				// reset or closed the connection on its first request.
+				// reset), or the recording's stop cut an open call before any
+				// answer byte arrived, and the call is recorded with that
+				// fault (noAnswerFault), so replay gives the application what
+				// the upstream gave it, or holds the call unanswered until the
+				// application closes: the client gave up and closed (a call a
+				// Go http.Client timed out ends so, where the relay kept from
+				// the parser a late answer the closed client refused:
+				// Session.EndedWhereClientStopped), the call was still open
+				// when the recording ended (OpenAtStop), or the upstream reset
+				// or closed the connection on its first request.
 				//
 				// Else there is no mock to lose and nothing is reported. The
 				// server closed without answering a later request, or after
 				// bytes no request asked for (its 408): the keep-alive
-				// idle-close race, in which the app's HTTP client retries
-				// the request on a new connection, where it is recorded. Or
-				// the session closed the stream: the supervisor's abort,
-				// whose fallthrough leaves out the rest of the connection,
-				// or the recording's stop.
+				// idle-close race, in which the app's HTTP client retries the
+				// request on a new connection, where it is recorded. Or the
+				// session closed the stream: the supervisor's abort, whose
+				// fallthrough leaves out the rest of the connection, or a
+				// client end the hooks cannot judge (EndUnjudged).
 				//
 				// A mark on the incomplete-mock flag does not make it a loss
 				// either. Response bytes the capture lost stopped this
@@ -177,14 +210,16 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// make (write_error) is a request the server never got:
 				// the same race, when the app writes its request in more
 				// than one piece.
-				if fault := noAnswerFault(sess, err, exchanges); fault != nil {
-					return h.recordFault(ctx, sess, logger, &FinalHTTP{
-						Req:              finalReq,
-						ReqTimestampMock: reqTs,
-						ResTimestampMock: reqTs,
-						ReqClock:         reqClock,
-						Fault:            fault,
-					}, destPort, reqTs)
+				if !emittedOpenAtStop {
+					if fault := noAnswerFault(sess, err, exchanges); fault != nil {
+						return h.recordFault(ctx, sess, logger, &FinalHTTP{
+							Req:              finalReq,
+							ReqTimestampMock: reqTs,
+							ResTimestampMock: reqTs,
+							ReqClock:         reqClock,
+							Fault:            fault,
+						}, destPort, reqTs)
+					}
 				}
 				if sess.EndedWhereClientStopped() {
 					// Said apart, as the one way this ends that can hide a
@@ -450,9 +485,46 @@ func passUpgradeThrough(sess *supervisor.Session) {
 	<-dest
 }
 
+// openAtStopFault is the fault of a call still waiting for its first answer
+// byte when the recording ended (the stop, the relay's teardown at the stop,
+// or the application's own exit): replay holds the call unanswered until the
+// application closes or the run ends, matching it only as a last resort when
+// no answered recording matches. AppEndedFirst stays false: the application
+// did not give up, so its FIN ends the hold at replay.
+func openAtStopFault() *models.Fault {
+	return &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"}
+}
+
+// openAtStopOnSignal returns openAtStopFault when a recording's stop signal
+// woke PeekOrStop while the connection was still open with no response bytes,
+// unless a capture hole, an unasked server message, or a pre-stop peer end
+// already owns the exchange (which noAnswerFault judges when EOF arrives).
+func openAtStopOnSignal(sess *supervisor.Session) *models.Fault {
+	if _, hole := sess.EndedAtHole(fakeconn.FromDest); hole {
+		return nil
+	}
+	if sess.ServerSpokeUnasked() {
+		return nil
+	}
+	if clientEndJudges(sess) {
+		switch sess.ClientEndNoFault() {
+		case supervisor.EndAtStop, supervisor.EndAtExit:
+			return openAtStopFault()
+		}
+		return nil
+	}
+	if _, ok := sess.FirstPeerEnded(); !ok || sess.EndFollowedStop() {
+		return openAtStopFault()
+	}
+	return nil
+}
+
 // noAnswerFault is the fault a call ended in that got no byte of an answer, as
 // the relay saw the connection end (Session.FirstPeerEnded), or nil when the
-// call is recorded as nothing, as before:
+// call is recorded as nothing:
+//   - the session closed the stream (err is not io.EOF: the supervisor's
+//     abort), or the capture lost part of it (Session.EndedAtHole): nothing
+//     is recorded;
 //   - the server sent bytes no request asked for before this request
 //     (Session.ServerSpokeUnasked: its 408 on a keep-alive connection that
 //     idled out as the client sent it): the end that follows is its idle
@@ -461,27 +533,27 @@ func passUpgradeThrough(sess *supervisor.Session) {
 //   - the client's own end judges it (clientEndJudges: it came before the
 //     destination's end reached the client, whichever end the relay read
 //     first):
-//     the application gave up on the call (its client's timeout) and closed,
-//     with no answer (FaultTimeout), on any request of the connection, unless
-//     that end records no fault (Session.ClientEndNoFault, below);
-//   - the destination's side ended first: it reset the connection
-//     (FaultReset) or closed it (FaultEOF), on the connection's first request
-//     only. On a later one that is the keep-alive idle-close race (the
-//     server's close met the request), and the client retries as above; and
-//     a capture that joined the connection partway
-//     (Session.JoinedMidConnection) does not know its first request;
-//   - neither side ended it: the relay ended the stream (the recording's
-//     stop), the session closed it (err is not io.EOF: the supervisor's
-//     abort), or the capture lost part of it (Session.EndedAtHole);
-//   - the client's own end, or else the first end, was the application's
-//     stop (Session.ClientEndNoFault, Session.EndFollowedStop): read after
-//     the recording's stop began (keploy stops the application),
-//     or the client's end as its process exited (the command's own exit
-//     included). The close of a call it had in flight is the stop's, not its
-//     client's timeout. So is a client's end the hooks cannot tell from its
-//     process's exit (the macOS and Windows hooks): no fault is recorded on
-//     an end nothing says was the application's giving up. One partway
-//     through the answer is left out (partAnswerLeftOut).
+//   - EndMayBeFault: the application gave up on the call (its client's
+//     timeout) and closed, with no answer (FaultTimeout, AppEndedFirst), on
+//     any request of the connection;
+//   - EndAtStop or EndAtExit: the recording's stop closed the application
+//     or its process exited while the call (such as a long-poll watch) was
+//     still waiting for its first answer byte: recorded with OpenAtStop so
+//     replay holds it open instead of failing with a 502;
+//   - EndUnjudged (the macOS and Windows hooks, where nothing distinguishes
+//     the client's giving up from its exit): nothing is recorded;
+//   - neither side ended it (the relay ended the stream at its teardown when
+//     the recording stopped) or the first end followed the stop
+//     (Session.EndFollowedStop): recorded with OpenAtStop for the same reason;
+//   - the destination's side ended first before any stop: it reset the
+//     connection (FaultReset) or closed it (FaultEOF), on the connection's
+//     first request only. On a later one that is the keep-alive idle-close
+//     race (the server's close met the request), and the client retries as
+//     above; and a capture that joined the connection partway
+//     (Session.JoinedMidConnection) does not know its first request.
+//
+// A call cut partway through its answer at the stop is left out instead
+// (partAnswerLeftOut).
 func noAnswerFault(sess *supervisor.Session, err error, exchanges int) *models.Fault {
 	if !errors.Is(err, io.EOF) {
 		return nil
@@ -493,13 +565,16 @@ func noAnswerFault(sess *supervisor.Session, err error, exchanges int) *models.F
 		return nil
 	}
 	if clientEndJudges(sess) {
-		if sess.ClientEndNoFault() != supervisor.EndMayBeFault {
-			return nil
+		switch sess.ClientEndNoFault() {
+		case supervisor.EndMayBeFault:
+			return &models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true, Observed: "the application closed the connection with no answer"}
+		case supervisor.EndAtStop, supervisor.EndAtExit:
+			return openAtStopFault()
 		}
-		return &models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true, Observed: "the application closed the connection with no answer"}
+		return nil
 	}
 	if _, ok := sess.FirstPeerEnded(); !ok || sess.EndFollowedStop() {
-		return nil
+		return openAtStopFault()
 	}
 	if exchanges != 1 || sess.JoinedMidConnection {
 		return nil

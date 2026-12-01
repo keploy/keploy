@@ -71,7 +71,7 @@ func (h *HTTP) tryReadThrough(ctx context.Context, input *req, mockDb integratio
 		},
 	}
 	matched, ok := integrations.MatchReadThrough(mockDb, live)
-	if !ok || matched == nil {
+	if !ok || matched == nil || isOpenAtStop(matched) {
 		return nil, false
 	}
 	if h.Logger != nil {

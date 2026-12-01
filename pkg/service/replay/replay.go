@@ -8551,7 +8551,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		r.consumedMockNames[name] = struct{}{}
 	}
 	r.completeTestReportMu.Unlock()
-	logFaultsServed(r.logger, testSetID, allConsumedAcrossCycles, mockLookup)
+	logFaultsServed(r.logger, testSetID, mergeFaultConsumed(rearmedConsumed, allConsumedAcrossCycles), mockLookup)
 
 	return testSetStatus, nil
 }

@@ -25,10 +25,6 @@ type AsyncParser interface {
 	// under the session ctx carries.
 	MatchRequestShape(ctx context.Context, live, recorded *models.Mock, lane models.AsyncLane) (ok bool, detail string)
 
-	// EmptyResponse returns the parser's "no data yet" keep-alive payload for
-	// the lane, served when no async mock is armed. Always synthesizable.
-	EmptyResponse(lane models.AsyncLane) ([]byte, error)
-
 	// ResponseValueKey returns a stable fingerprint of the VALUE a recorded
 	// async response conveys, so the recorder can detect when the value changes
 	// across poll cycles (identical value => identical key). Volatile/no-signal

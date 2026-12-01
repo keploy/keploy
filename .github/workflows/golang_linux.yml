@@ -571,6 +571,84 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # An HTTP long-poll watch still open when keploy record stops is recorded as
+  # an open-at-stop timeout fault and held on replay instead of returning 502
+  # (without a lane) or a synthetic 204 (with an httpPoll async lane). Covers
+  # E1-E7: no-lane record/replay and summary line, httpPoll unstamped record
+  # and replay, old recording without watch mock (passes with httpPoll lane,
+  # 502 negative control without lane), KEPLOY_PROVEN=1 replay,
+  # --remove-unused-mocks retention and re-replay, verdict/teardown timing and
+  # clean process exit, and answered vs open-at-stop twin fallback rule.
+  # record_build_replay_build only: the released recorder drops stop-cut calls
+  # and the released httpPoll lane answers an empty stream with 204 (E3 tests
+  # an old recording directly against the built replayer).
+  watch_open_at_stop:
+    timeout-minutes: 30
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - job: record_build_replay_build
+            record_src: build
+            replay_src: build
+    name: long-poll watch open at record stop (${{ matrix.config.job }})
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure yq
+        run: |
+          # The script reads mocks and reports with yq, which the runner image
+          # ships; install it only if a future image drops it.
+          if command -v yq >/dev/null 2>&1; then
+            echo "using preinstalled $(yq --version)"
+            exit 0
+          fi
+          echo "yq not present on this image; installing"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o yq
+          chmod +x yq
+          sudo mv yq /usr/bin/
+
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: ${{ matrix.config.record_src }}
+
+      - id: replay
+        uses: ./.github/actions/download-binary
+        with:
+          src: ${{ matrix.config.replay_src }}
+
+      - name: Record and replay long-poll watch open at stop (E1-E7)
+        env:
+          RECORD_BIN: ${{ steps.record.outputs.path }}
+          REPLAY_BIN: ${{ steps.replay.outputs.path }}
+          WORK: ${{ runner.temp }}/watch_open_at_stop
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/golang-linux.sh"
+
+      - name: Upload watch_open_at_stop recordings and keploy logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-open-at-stop-${{ matrix.config.job }}
+          path: |
+            ${{ runner.temp }}/watch_open_at_stop/*/keploy/
+            ${{ runner.temp }}/watch_open_at_stop/*/*.log
+            ${{ runner.temp }}/watch_open_at_stop/*/mocks.before-prune.yaml
+          if-no-files-found: warn
+          retention-days: 7
+
   golang_linux_replay:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
     # The longest healthy job in this repo runs ~32 min, so this is ~2x
