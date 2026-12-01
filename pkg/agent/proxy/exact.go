@@ -4061,8 +4061,9 @@ func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard
 		(*f)(mk.Name)
 	}
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
-		if v != nil && mk != nil && (evicts || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
-			if _, own := v.index[mk.Name]; !own {
+		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
+		if v != nil && mk != nil && (openAtStop || evicts || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.On() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
 				// round lock: it reads the staging under swapMu.
@@ -4145,11 +4146,19 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 	}
 	// An open-at-stop hold mock is never evicted or spent by exact views so a
 	// watch that times out and re-arms during the same test or a later test
-	// still matches and holds; returning exactPass lets MarkMockAsUsed /
-	// UpdateUnFilteredMock record consumption (for --remove-unused-mocks and
-	// FaultsServed) without dropping the mock from the serving view.
+	// still matches and holds. Non-evicting doors (MarkMockAsUsed /
+	// UpdateUnFilteredMock) pass to their own tier; evicting doors
+	// (DeleteFilteredMock / DeleteUnFilteredMock / DeleteStartupMock) record
+	// consumption via markUsedTier (for --remove-unused-mocks and FaultsServed)
+	// without evicting the mock or running a delete tier under round.mu.
 	if f := mk.FaultOf(); f != nil && f.OpenAtStop {
-		return exactPass, nil, nil
+		if !evicts {
+			return exactPass, nil, nil
+		}
+		if !m.markUsedTier(*mk) {
+			return exactRefused, nil, nil
+		}
+		return exactServed, nil, nil
 	}
 	// The open test's mocks, or a pool view's ahead (the next test's mocks
 	// in flight when it began): each answers once.
@@ -4380,6 +4389,13 @@ func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuar
 			tell = func() { m.observeServedCopy(mk, g.flight()) }
 		}
 		return m.exactConsumeAt(&mk, evicts, g, func() bool { return tier(mk) }, tell) != exactRefused
+	}
+	// An open-at-stop hold mock is never evicted even when exact serving is off
+	// and a parser reaches it through a delete door: record usage as
+	// MarkMockAsUsed does and keep it in its tier.
+	if evicts && mock.FaultOf() != nil && mock.FaultOf().OpenAtStop {
+		evicts = false
+		tier = m.markUsedTier
 	}
 	var tell func()
 	if observe {
