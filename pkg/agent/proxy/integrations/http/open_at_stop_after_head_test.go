@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -1124,5 +1126,182 @@ func TestDecodeHTTP_AsyncPollLaneDefersWatchToOpenAtStopAfterHead(t *testing.T) 
 		}
 		_ = app.Close()
 		<-done
+	})
+}
+
+// perConnView wraps a shared *mockMemDb as a distinct per-connection MockMemDb
+// (like scopedMockDb) delegating ClaimOnce to the shared backing store.
+type perConnView struct {
+	*mockMemDb
+}
+
+// TestDecodeHTTP_PartialBodyOpenAtStopUsesClaimOnce verifies that HTTP/1
+// partial-body open-at-stop delivery uses MockMemDb.ClaimOnce:
+//   - two distinct per-connection views over the same store share the claim
+//     (conn 1 gets head+BodyBytes, conn 2 gets head-only even with a DeepCopy
+//     mock of the same Name);
+//   - a pass/staging reset (ClaimOnce cleared, as across test sets or retry
+//     cycles) allows the same mock to deliver its partial body once again;
+//   - concurrent first serves across two connections deliver the partial body
+//     to strictly one connection and head-only to the other.
+func TestDecodeHTTP_PartialBodyOpenAtStopUsesClaimOnce(t *testing.T) {
+	const rawBody = "5\r\n{\"v\":\r\n"
+	const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+
+	mkPartialMock := func(name string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HTTP_CLIENT"},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.example/v1/buckets/app?watch=true",
+					URLParams:  map[string]string{"watch": "true"},
+					Header:     map[string]string{"Host": "cfg.example"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode:    200,
+					StatusMessage: "OK",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header: map[string]string{
+						"Content-Type":      "application/json",
+						"Transfer-Encoding": "chunked",
+					},
+					Body: rawBody,
+				},
+				Fault: &models.Fault{
+					Kind:       models.FaultTimeout,
+					OpenAtStop: true,
+					AfterHead:  true,
+					BodyBytes:  int64(len(rawBody)),
+				},
+			},
+		}
+	}
+
+	serveOnce := func(t *testing.T, h *HTTP, db integrations.MockMemDb, wantTail string) string {
+		t.Helper()
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		if _, err := app.Write([]byte(watchReq)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy, len(watchReq)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx, []byte(watchReq), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+		got, rerr := readsThenNothing(app, wantTail, 200*time.Millisecond)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, wantTail) || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("decodeHTTP got %q (err=%v); want 200 ending in %q then held", got, rerr, wantTail)
+		}
+		_ = app.Close()
+		<-done
+		return got
+	}
+
+	t.Run("shared across per-connection views and DeepCopy, resets across passes", func(t *testing.T) {
+		h := &HTTP{Logger: zap.NewNop()}
+		m := mkPartialMock("mock-partial-1")
+		backing := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
+
+		// Connection 1 on view 1 receives head + rawBody once.
+		got1 := serveOnce(t, h, perConnView{mockMemDb: backing}, "\r\n\r\n"+rawBody)
+		if !strings.Contains(got1, rawBody) {
+			t.Fatalf("conn 1 got %q; want partial body %q", got1, rawBody)
+		}
+
+		// Connection 2 on a distinct per-connection view with a DeepCopy mock
+		// of the same Name must receive head-only (no duplicate body bytes).
+		backing.mocks = []*models.Mock{m.DeepCopy()}
+		got2 := serveOnce(t, h, perConnView{mockMemDb: backing}, "\r\n\r\n")
+		if strings.Contains(got2, rawBody) {
+			t.Fatalf("conn 2 replayed partial body %q in %q; want head-only hold", rawBody, got2)
+		}
+
+		// Next pass (staging / retry cycle resets ClaimOnce): the same mock
+		// name delivers its recorded partial body once again, then head-only.
+		backing.resetClaims()
+		got3 := serveOnce(t, h, perConnView{mockMemDb: backing}, "\r\n\r\n"+rawBody)
+		if !strings.Contains(got3, rawBody) {
+			t.Fatalf("new pass conn 1 got %q; want partial body %q after ClaimOnce reset", got3, rawBody)
+		}
+		got4 := serveOnce(t, h, perConnView{mockMemDb: backing}, "\r\n\r\n")
+		if strings.Contains(got4, rawBody) {
+			t.Fatalf("new pass conn 2 replayed partial body %q in %q; want head-only hold", rawBody, got4)
+		}
+	})
+
+	t.Run("concurrent first serve delivers partial body to strictly one connection", func(t *testing.T) {
+		h := &HTTP{Logger: zap.NewNop()}
+		m := mkPartialMock("mock-partial-concurrent")
+		backing := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
+
+		const n = 2
+		results := make([]string, n)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(n)
+		for i := 0; i < n; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				view := perConnView{mockMemDb: backing}
+				app, proxy := tcpPair(t)
+				defer func() { _ = app.Close() }()
+				if _, err := app.Write([]byte(watchReq)); err != nil {
+					t.Errorf("write req: %v", err)
+					return
+				}
+				if _, err := readFullConn(proxy, len(watchReq)); err != nil {
+					t.Errorf("read req: %v", err)
+					return
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				done := make(chan error, 1)
+				<-start
+				go func() {
+					err := h.decodeHTTP(ctx, []byte(watchReq), proxy, nil, view, models.OutgoingOptions{})
+					_ = proxy.Close()
+					done <- err
+				}()
+				// Read until header end, then wait briefly for any partial body bytes.
+				got, _ := readsThenNothing(app, "\r\n\r\n", 250*time.Millisecond)
+				results[idx] = got
+				_ = app.Close()
+				<-done
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		withBody := 0
+		headOnly := 0
+		for _, r := range results {
+			if !strings.HasPrefix(r, "HTTP/1.1 200 ") {
+				t.Fatalf("unexpected response: %q", r)
+			}
+			if strings.HasSuffix(r, "\r\n\r\n"+rawBody) {
+				withBody++
+			} else if strings.HasSuffix(r, "\r\n\r\n") {
+				headOnly++
+			} else {
+				t.Fatalf("unexpected wire bytes: %q", r)
+			}
+		}
+		if withBody != 1 || headOnly != 1 {
+			t.Fatalf("concurrent serves: withBody=%d headOnly=%d, want 1 and 1 (results=%q)", withBody, headOnly, results)
+		}
 	})
 }
