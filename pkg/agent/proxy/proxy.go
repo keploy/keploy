@@ -459,6 +459,8 @@ type Proxy struct {
 	tcpDNS, udpDNS, udp6DNS *dnsServer
 	auxUDPDNSMu             sync.Mutex
 	auxUDPDNS               []*dnsServer
+	// listenDNSPacket overrides listenFilteredDNSPacket when non-nil (tests only).
+	listenDNSPacket func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error)
 
 	//to store the nsswitch.conf file data
 	nsSwitchMutex             sync.Mutex
