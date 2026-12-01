@@ -4,12 +4,16 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
@@ -310,5 +314,527 @@ exit 0
 				t.Fatalf("said at WARN the volumes %v left, want %s first", left, want)
 			}
 		})
+	}
+}
+
+// outlivingAppDaemon simulates a Docker daemon where a shared-PID-namespace
+// app container cannot finish auto-removal until AFTER the agent container
+// exits (e.g., when cgroup.kill is unsupported and a leftover child is
+// reparented to the agent). ContainerInspect on the app blocks until the
+// agent container has been removed; the app container's removal finishes
+// appRemoveLag later; VolumeRemove returns Conflict while the app still mounts
+// the run's volumes.
+type outlivingAppDaemon struct {
+	kdocker.Client
+	agentName         string
+	appName           string
+	appID             string
+	agentStillRunning bool
+	holderInfo        container.InspectResponse
+	heldVolumes       map[string]bool
+	otherRunVol       string
+	agentRemoved      chan struct{}
+	appRemoved        chan struct{}
+	agentOnce         sync.Once
+
+	mu                    sync.Mutex
+	removed               []string
+	forced                bool
+	appInspectBeforeAgent atomic.Bool
+	appInspectCount       atomic.Int32
+	listCalls             atomic.Int32
+	conflictCount         atomic.Int32
+	waitCalls             []string
+}
+
+func (d *outlivingAppDaemon) markAgentRemoved() {
+	d.agentOnce.Do(func() { close(d.agentRemoved) })
+}
+
+func (d *outlivingAppDaemon) isAppRemoved() bool {
+	select {
+	case <-d.appRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *outlivingAppDaemon) ContainerWait(ctx context.Context, id string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+	d.mu.Lock()
+	d.waitCalls = append(d.waitCalls, id)
+	d.mu.Unlock()
+	said := make(chan container.WaitResponse, 1)
+	failed := make(chan error, 1)
+	switch id {
+	case d.agentName:
+		go func() {
+			select {
+			case <-d.agentRemoved:
+				said <- container.WaitResponse{}
+			case <-ctx.Done():
+				failed <- ctx.Err()
+			}
+		}()
+	case d.appName, d.appID:
+		go func() {
+			select {
+			case <-d.appRemoved:
+				said <- container.WaitResponse{}
+			case <-ctx.Done():
+				failed <- ctx.Err()
+			}
+		}()
+	default:
+		go func() {
+			<-ctx.Done()
+			failed <- ctx.Err()
+		}()
+	}
+	return said, failed
+}
+
+func (d *outlivingAppDaemon) ContainerInspect(ctx context.Context, id string) (container.InspectResponse, error) {
+	if id == d.agentName {
+		status := "exited"
+		if d.agentStillRunning {
+			status = "running"
+		}
+		return container.InspectResponse{
+			ContainerJSONBase: &container.ContainerJSONBase{
+				ID:    "agent-id",
+				Name:  "/" + d.agentName,
+				State: &container.State{Status: status, Running: d.agentStillRunning},
+			},
+		}, nil
+	}
+	if id == d.appName || id == d.appID {
+		d.appInspectCount.Add(1)
+		select {
+		case <-d.agentRemoved:
+		default:
+			d.appInspectBeforeAgent.Store(true)
+			select {
+			case <-d.agentRemoved:
+			case <-ctx.Done():
+				return container.InspectResponse{}, ctx.Err()
+			}
+		}
+		if d.isAppRemoved() {
+			return container.InspectResponse{}, cerrdefs.ErrNotFound
+		}
+		return d.holderInfo, nil
+	}
+	return container.InspectResponse{}, cerrdefs.ErrNotFound
+}
+
+func (d *outlivingAppDaemon) ContainerList(_ context.Context, opts container.ListOptions) ([]container.Summary, error) {
+	d.listCalls.Add(1)
+	vols := opts.Filters.Get("volume")
+	if len(vols) == 0 || d.isAppRemoved() || !d.heldVolumes[vols[0]] {
+		return nil, nil
+	}
+	return []container.Summary{{ID: d.appID}}, nil
+}
+
+func (d *outlivingAppDaemon) VolumeRemove(_ context.Context, name string, force bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.forced = d.forced || force
+	if name == d.otherRunVol {
+		return fmt.Errorf("remove %s: volume is in use: %w", name, cerrdefs.ErrConflict)
+	}
+	if d.heldVolumes[name] && !d.isAppRemoved() {
+		d.conflictCount.Add(1)
+		return fmt.Errorf("remove %s: volume is in use - [%s]: %w", name, d.appID, cerrdefs.ErrConflict)
+	}
+	d.removed = append(d.removed, name)
+	return nil
+}
+
+// TestDockerRunVolumesRemovedWhenAppContainerOutlivesAgent verifies both
+// layers of the run-volume teardown fix under a fake engine reproducing the
+// shared-PID-namespace race:
+//   - Fix 1: appRemoval handed off via registerAppRemoval waits AFTER the
+//     agent container is removed and before RemoveRunVolumes.
+//   - Fix 2: even without appRemoval hand-off, RemoveRunVolumes inspects
+//     in-use holders, waits for run-owned --rm containers, and retries
+//     unforced within run.engine.
+//   - Foreign holders are never waited on or forced and log WARN with the
+//     exact `<cli> volume rm <name>` command; another live run's volume is
+//     never touched.
+func TestDockerRunVolumesRemovedWhenAppContainerOutlivesAgent(t *testing.T) {
+	prevRunVols := kdocker.DockerConfig.RunVolumes
+	kdocker.DockerConfig.RunVolumes = []kdocker.RunVolume{{Base: "keploy-sockets-vol", Target: "/tmp"}}
+	t.Cleanup(func() { kdocker.DockerConfig.RunVolumes = prevRunVols })
+
+	tlsVol := kdocker.RunVolumeFor(kdocker.KeployTLSVolumeName, engineWaitContainer)
+	sockVol := kdocker.RunVolumeFor("keploy-sockets-vol", engineWaitContainer)
+	const (
+		appName     = "two-runs-app-A"
+		appID       = "57ba43320dd700000000000000000000"
+		otherRunVol = "keploy-sockets-vol-1111222233334444"
+	)
+
+	runFakeTeardown := func(t *testing.T, daemon *outlivingAppDaemon, handOff bool, releaseAppAfterAgent bool) (*observer.ObservedLogs, error) {
+		t.Helper()
+		dir := t.TempDir()
+		answer := filepath.Join(dir, "answer")
+		fakeEngineForStartInDocker(t, dir, `#!/bin/sh
+case "$1 $2" in
+"container run")
+  : > "`+dir+`/running"
+  while [ -d "`+dir+`" ] && [ ! -e "`+answer+`" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
+  exit 0 ;;
+esac
+case "$1" in
+kill)
+  : > "`+answer+`"
+  exit 0 ;;
+cp) exit 1 ;;
+wait)
+  echo 0
+  exit 0 ;;
+esac
+exit 0
+`)
+		core, logs := observer.New(zapcore.DebugLevel)
+		a := &AgentClient{
+			logger:       zap.New(core),
+			conf:         &config.Config{InstallationID: "install-id"},
+			dockerClient: daemon,
+		}
+		grp, gctx := errgroup.WithContext(context.Background())
+		ctx, stop := context.WithCancel(context.WithValue(gctx, models.ErrGroupKey, grp))
+		t.Cleanup(stop)
+
+		exited, err := a.startAgent(ctx, true, models.SetupOptions{
+			KeployContainer: engineWaitContainer, Mode: models.MODE_TEST, AgentPort: 43904, ProxyPort: 16793, DnsPort: 26793,
+		})
+		if err != nil {
+			t.Fatalf("startAgent: %v", err)
+		}
+		awaitFile(t, "the agent's docker run", filepath.Join(dir, "running"))
+
+		if handOff {
+			w := kdocker.NewRemovalWatch(daemon, appName)
+			if !a.registerAppRemoval(w) {
+				t.Fatal("registerAppRemoval returned false while docker agent run was active")
+			}
+			if !w.Watch(context.Background()) {
+				t.Fatal("appRemoval.Watch returned false")
+			}
+		}
+
+		// Simulate the agent finishing removal shortly after stop, and the
+		// shared-PID-ns app container finishing auto-removal 50ms AFTER the
+		// agent's removal.
+		go func() {
+			for {
+				if _, err := os.Stat(answer); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(15 * time.Millisecond)
+			daemon.markAgentRemoved()
+			if releaseAppAfterAgent {
+				time.Sleep(50 * time.Millisecond)
+				close(daemon.appRemoved)
+			}
+		}()
+
+		stop()
+		var runErr error
+		within(t, "agent teardown", func() { runErr = <-exited })
+		return logs, runErr
+	}
+
+	runOwnedInfo := container.InspectResponse{
+		ContainerJSONBase: &container.ContainerJSONBase{
+			ID:    appID,
+			Name:  "/" + appName,
+			State: &container.State{Status: "exited", Running: false},
+			HostConfig: &container.HostConfig{
+				PidMode:     container.PidMode("container:" + engineWaitContainer),
+				NetworkMode: container.NetworkMode("container:" + engineWaitContainer),
+				AutoRemove:  true,
+			},
+		},
+	}
+
+	t.Run("handed-off appRemoval waits after agent stop and removes both run volumes", func(t *testing.T) {
+		daemon := &outlivingAppDaemon{
+			agentName:    engineWaitContainer,
+			appName:      appName,
+			appID:        appID,
+			holderInfo:   runOwnedInfo,
+			heldVolumes:  map[string]bool{tlsVol: true, sockVol: true},
+			otherRunVol:  otherRunVol,
+			agentRemoved: make(chan struct{}),
+			appRemoved:   make(chan struct{}),
+		}
+		logs, _ := runFakeTeardown(t, daemon, true, true)
+
+		if daemon.forced {
+			t.Fatal("VolumeRemove was forced")
+		}
+		if daemon.appInspectBeforeAgent.Load() {
+			t.Fatal("app ContainerInspect ran before agent container removal")
+		}
+		if got := daemon.conflictCount.Load(); got != 0 {
+			t.Fatalf("VolumeRemove hit %d Conflict(s) despite handed-off appRemoval; appRemoval.Wait should finish before RemoveRunVolumes", got)
+		}
+		if got := daemon.listCalls.Load(); got != 0 {
+			t.Fatalf("ContainerList called %d time(s) despite handed-off appRemoval", got)
+		}
+		got := strings.Join(daemon.removed, ",")
+		want := tlsVol + "," + sockVol
+		if got != want {
+			t.Fatalf("removed volumes = %q, want %q", got, want)
+		}
+		for _, e := range logs.FilterLevelExact(zapcore.WarnLevel).All() {
+			if _, ok := e.ContextMap()["volume"]; ok {
+				t.Fatalf("unexpected volume WARN when app removal succeeded: %s", e.Message)
+			}
+		}
+	})
+
+	t.Run("RemoveRunVolumes waits on run-owned holder even without appRemoval hand-off", func(t *testing.T) {
+		daemon := &outlivingAppDaemon{
+			agentName:    engineWaitContainer,
+			appName:      appName,
+			appID:        appID,
+			holderInfo:   runOwnedInfo,
+			heldVolumes:  map[string]bool{tlsVol: true, sockVol: true},
+			otherRunVol:  otherRunVol,
+			agentRemoved: make(chan struct{}),
+			appRemoved:   make(chan struct{}),
+		}
+		logs, _ := runFakeTeardown(t, daemon, false, true)
+
+		if daemon.forced {
+			t.Fatal("VolumeRemove was forced")
+		}
+		if daemon.conflictCount.Load() == 0 || daemon.listCalls.Load() == 0 {
+			t.Fatalf("expected Conflict holder recovery path (conflicts=%d, listCalls=%d)", daemon.conflictCount.Load(), daemon.listCalls.Load())
+		}
+		got := strings.Join(daemon.removed, ",")
+		want := tlsVol + "," + sockVol
+		if got != want {
+			t.Fatalf("removed volumes = %q, want %q", got, want)
+		}
+		for _, e := range logs.FilterLevelExact(zapcore.WarnLevel).All() {
+			if _, ok := e.ContextMap()["volume"]; ok {
+				t.Fatalf("unexpected volume WARN when Conflict holder retry succeeded: %s", e.Message)
+			}
+		}
+	})
+
+	t.Run("foreign holder leaves volumes unforced and logs WARN with volume rm command", func(t *testing.T) {
+		foreignInfo := container.InspectResponse{
+			ContainerJSONBase: &container.ContainerJSONBase{
+				ID:    appID,
+				Name:  "/foreign-container",
+				State: &container.State{Status: "running", Running: true},
+				HostConfig: &container.HostConfig{
+					PidMode:     "",
+					NetworkMode: "bridge",
+					AutoRemove:  true,
+				},
+			},
+		}
+		daemon := &outlivingAppDaemon{
+			agentName:    engineWaitContainer,
+			appName:      appName,
+			appID:        appID,
+			holderInfo:   foreignInfo,
+			heldVolumes:  map[string]bool{tlsVol: true, sockVol: true},
+			otherRunVol:  otherRunVol,
+			agentRemoved: make(chan struct{}),
+			appRemoved:   make(chan struct{}),
+		}
+		logs, _ := runFakeTeardown(t, daemon, false, false)
+
+		if daemon.forced {
+			t.Fatal("VolumeRemove was forced for a foreign holder")
+		}
+		if len(daemon.removed) != 0 {
+			t.Fatalf("removed volumes = %v, want none while foreign holder mounts them", daemon.removed)
+		}
+		for _, id := range daemon.waitCalls {
+			if id == appID || id == appName {
+				t.Fatalf("ContainerWait called for foreign container %q", id)
+			}
+		}
+		var warned []string
+		for _, e := range logs.FilterLevelExact(zapcore.WarnLevel).All() {
+			vol, ok := e.ContextMap()["volume"].(string)
+			if !ok {
+				continue
+			}
+			if wantSuffix := "volume rm " + vol; !strings.HasSuffix(e.Message, wantSuffix) {
+				t.Errorf("WARN %q does not end with %q", e.Message, wantSuffix)
+			}
+			warned = append(warned, vol)
+		}
+		if got, want := strings.Join(warned, ","), tlsVol+","+sockVol; got != want {
+			t.Fatalf("warned volumes = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("agent still running skips handed-off app waits", func(t *testing.T) {
+		daemon := &outlivingAppDaemon{
+			agentName:         engineWaitContainer,
+			appName:           appName,
+			appID:             appID,
+			agentStillRunning: true,
+			holderInfo:        runOwnedInfo,
+			heldVolumes:       map[string]bool{},
+			otherRunVol:       otherRunVol,
+			agentRemoved:      make(chan struct{}),
+			appRemoved:        make(chan struct{}),
+		}
+		// Neither agentRemoved nor appRemoved ever closes; teardown must skip
+		// waiting on the handed-off appRemoval because the agent inspect said
+		// State.Running == true.
+		_, _ = runFakeTeardown(t, daemon, true, false)
+		if got := daemon.appInspectCount.Load(); got != 0 {
+			t.Fatalf("app ContainerInspect called %d time(s) while agent still runs; expected 0", got)
+		}
+	})
+}
+
+type registerAppWiringDaemon struct {
+	kdocker.Client
+	exited      atomic.Bool
+	watchCalled chan string
+	removed     chan container.WaitResponse
+}
+
+func (d *registerAppWiringDaemon) ContainerInspect(_ context.Context, _ string) (container.InspectResponse, error) {
+	if !d.exited.Load() {
+		return container.InspectResponse{}, cerrdefs.ErrNotFound
+	}
+	return container.InspectResponse{
+		ContainerJSONBase: &container.ContainerJSONBase{
+			State: &container.State{Status: "exited", Running: false},
+		},
+	}, nil
+}
+
+func (d *registerAppWiringDaemon) ContainerRemove(_ context.Context, _ string, _ container.RemoveOptions) error {
+	return cerrdefs.ErrNotFound
+}
+
+func (d *registerAppWiringDaemon) ContainerList(_ context.Context, _ container.ListOptions) ([]container.Summary, error) {
+	return nil, nil
+}
+
+func (d *registerAppWiringDaemon) ContainerKill(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (d *registerAppWiringDaemon) ContainerWait(ctx context.Context, name string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+	select {
+	case d.watchCalled <- name:
+	default:
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		errCh <- ctx.Err()
+	}()
+	return d.removed, errCh
+}
+
+// TestRegisterAppWiresAppRemovalWatchToDockerAgentRun verifies the production
+// wiring in AgentClient.registerApp: a --rm docker-run App created by
+// registerApp hands its RemovalWatch to the active docker agentRun so App.Run
+// returns without burning its pre-stop wait and agent teardown receives the
+// armed watch via run.takeAppRemovals().
+func TestRegisterAppWiresAppRemovalWatchToDockerAgentRun(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	bin := filepath.Join(dir, "docker")
+	script := `#!/bin/sh
+: > "` + started + `"
+trap 'exit 0' INT TERM
+while [ -d "` + dir + `" ]; do sleep 0.02; done
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	daemon := &registerAppWiringDaemon{
+		watchCalled: make(chan string, 4),
+		removed:     make(chan container.WaitResponse, 1),
+	}
+	run := &agentRun{}
+	run.openAppRemovals(engineWaitContainer)
+	a := &AgentClient{
+		logger:       zap.NewNop(),
+		conf:         &config.Config{InstallationID: "install-id"},
+		dockerClient: daemon,
+		run:          run,
+	}
+
+	usrApp := a.registerApp("docker run --rm --name app-wired-test busybox:1.37", models.SetupOptions{
+		Container:   "app-wired-test",
+		CommandType: string(utils.DockerRun),
+	})
+
+	appCtx, appCancel := context.WithCancel(context.Background())
+	done := make(chan models.AppError, 1)
+	go func() { done <- usrApp.Run(appCtx) }()
+
+	awaitFile(t, "fake docker start", started)
+	daemon.exited.Store(true)
+	appCancel()
+
+	select {
+	case gotName := <-daemon.watchCalled:
+		if gotName != "app-wired-test" {
+			t.Fatalf("ContainerWait container = %q, want app-wired-test", gotName)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("App.Run did not arm RemovalWatch on cancel")
+	}
+
+	// daemon.removed is NOT sent yet: if registerApp did not wire
+	// SetOnAppRemovalWatch, App.Run would block for the 8s appRemovalWaitBudget
+	// and run.takeAppRemovals() would be empty.
+	select {
+	case appErr := <-done:
+		if appErr.AppErrorType != models.ErrCtxCanceled {
+			t.Fatalf("App.Run error type = %v (err=%v), want ErrCtxCanceled", appErr.AppErrorType, appErr.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("App.Run blocked on pre-stop appRemoval wait; registerApp did not wire SetOnAppRemovalWatch")
+	}
+
+	watches := run.takeAppRemovals()
+	if len(watches) != 1 || watches[0] == nil {
+		t.Fatalf("run.takeAppRemovals() = %d watches, want 1 (registerApp must wire SetOnAppRemovalWatch)", len(watches))
+	}
+
+	// Confirm the handed-off watch is still armed for agent teardown.
+	waitDone := make(chan struct{})
+	go func() {
+		watches[0].Wait(context.Background(), zap.NewNop())
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("handed-off RemovalWatch.Wait returned before engine reported removal")
+	case <-time.After(150 * time.Millisecond):
+	}
+	daemon.removed <- container.WaitResponse{}
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handed-off RemovalWatch.Wait did not return after engine reported removal")
 	}
 }

@@ -34,9 +34,32 @@ type RemovalWatch struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	said   <-chan container.WaitResponse
-	failed <-chan error
+	mu           sync.Mutex
+	said         <-chan container.WaitResponse
+	failed       <-chan error
+	containerID  string
+	stillRunning bool
+}
+
+// ContainerID returns the container's engine ID if Wait observed it via
+// ContainerInspect, or empty otherwise.
+func (w *RemovalWatch) ContainerID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.containerID
+}
+
+// StillRunning reports whether Wait returned early because ContainerInspect
+// showed the container still running (the stop did not reach it).
+func (w *RemovalWatch) StillRunning() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stillRunning
+}
+
+// Cancel withdraws any in-flight ContainerWait without waiting for removal.
+func (w *RemovalWatch) Cancel() {
+	w.cancel()
 }
 
 // NewRemovalWatch is a watch of the removal of the container named name.
@@ -83,9 +106,19 @@ func (w *RemovalWatch) Wait(ctx context.Context, logger *zap.Logger) {
 	if said == nil || w.ctx.Err() != nil {
 		return
 	}
-	if info, err := w.api.ContainerInspect(ctx, w.name); err == nil && info.ContainerJSONBase != nil && info.State != nil && info.State.Running {
-		logger.Debug("the container still runs; not waiting for its removal", zap.String("container", w.name))
-		return
+	if info, err := w.api.ContainerInspect(ctx, w.name); err == nil && info.ContainerJSONBase != nil {
+		if info.ID != "" {
+			w.mu.Lock()
+			w.containerID = info.ID
+			w.mu.Unlock()
+		}
+		if info.State != nil && info.State.Running {
+			w.mu.Lock()
+			w.stillRunning = true
+			w.mu.Unlock()
+			logger.Debug("the container still runs; not waiting for its removal", zap.String("container", w.name))
+			return
+		}
 	}
 	select {
 	case <-said:
