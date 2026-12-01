@@ -761,7 +761,7 @@ func TestAMySQLStatementNoMockMatchesIsAnsweredAndAMissOfItsTest(t *testing.T) {
 		if len(misses) != 2 {
 			t.Fatalf("the test read %d misses; want one for each unmatched statement, each once: %+v", len(misses), misses)
 		}
-		for i, want := range []string{"COM_QUERY SELECT ? AS drifted_one", "COM_QUERY SELECT ? AS drifted_two"} {
+		for i, want := range []string{"COM_QUERY SELECT <num> AS drifted_one", "COM_QUERY SELECT <num> AS drifted_two"} {
 			if m := misses[i]; m.Protocol != "MySQL" || m.ActualSummary != want || m.Destination != "10.0.0.5:3306" {
 				t.Fatalf("miss %d is %+v; want a MySQL miss of %q at 10.0.0.5:3306", i, m, want)
 			}
@@ -813,7 +813,7 @@ func TestAMySQLMissWhoseAnswerCannotBeWrittenIsOneMiss(t *testing.T) {
 				t.Errorf("the application read %q, %v after its query; want its connection closed unanswered", got, err)
 			}
 		})
-		requireOneMySQLMiss(t, misses, "COM_QUERY SELECT ? AS drifted")
+		requireOneMySQLMiss(t, misses, "COM_QUERY SELECT <num> AS drifted")
 	})
 }
 

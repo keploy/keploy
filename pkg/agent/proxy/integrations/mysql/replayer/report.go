@@ -207,7 +207,7 @@ func (m *mockMiss) liveCommand(msg any, decodeCtx *wire.DecodeContext) string {
 		}
 	case *mysql.StmtSendLongDataPacket:
 		if msg != nil {
-			return fmt.Sprintf("(param %d, %d streamed bytes)", msg.ParameterID, len(msg.Data))
+			return fmt.Sprintf("(param %d, %d streamed bytes)", int(msg.ParameterID)+1, len(msg.Data))
 		}
 	}
 	return ""

@@ -703,6 +703,10 @@ func computeQueryShape(sql string) (shape *queryShape) {
 		}
 	}()
 
+	if hasDialectExecutableComment(sql) {
+		return shape
+	}
+
 	parser, err := sqlparser.New(sqlparser.Options{})
 	if err != nil {
 		return shape

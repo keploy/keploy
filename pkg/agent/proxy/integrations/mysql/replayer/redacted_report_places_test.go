@@ -176,7 +176,7 @@ func TestMySQLMissRedactsByThePoolWhenItNamesAPlainRecording(t *testing.T) {
 	if strings.Contains(reportText(rep), liveSecret) {
 		t.Errorf("the report naming %q shows the live value another recording of the pool redacted: %q", rep.ClosestMock, rep.ActualSummary)
 	}
-	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE api_key = ?" {
+	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE api_key = <str>" {
 		t.Errorf("unexpected masked summary: %q", rep.ActualSummary)
 	}
 	if strings.Contains(logText(logs), liveSecret) {

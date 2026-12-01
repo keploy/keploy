@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"gopkg.in/yaml.v3"
 )
@@ -28,7 +29,7 @@ func TestMySQLMissReportCarriesBothWholeCommands(t *testing.T) {
 	const (
 		byID         = "SELECT id, name FROM products WHERE id = ?"
 		byIDDrifted  = "SELECT id, name FROM products WHERE id = ? AND stock >= 0 LIMIT 1"
-		byIDShape    = "SELECT id, name FROM products WHERE id = ? AND stock >= ? LIMIT ?"
+		byIDShape    = "SELECT id, name FROM products WHERE id = ? AND stock >= <num> LIMIT <num>"
 		usersByOrg   = "SELECT name FROM users WHERE id = ? AND org = ?"
 		usersByKey   = "SELECT name FROM users WHERE id = ? AND api_key = ?"
 		recordedRead = "SELECT name FROM users WHERE id = 1"
@@ -61,8 +62,8 @@ func TestMySQLMissReportCarriesBothWholeCommands(t *testing.T) {
 		send: func(c mysqlClient) {
 			c.send(0, append([]byte{mysql.COM_QUERY}, driftedRead...))
 		},
-		wantClosest:  "COM_QUERY SELECT name FROM users WHERE id = ?\nliteral 1: <num> (1 bytes)",
-		wantReceived: "COM_QUERY SELECT name, email FROM users WHERE id = ?\nliteral 1: <num> (1 bytes)",
+		wantClosest:  "COM_QUERY SELECT name FROM users WHERE id = <num>\nliteral 1: <num> (1 bytes)",
+		wantReceived: "COM_QUERY SELECT name, email FROM users WHERE id = <num>\nliteral 1: <num> (1 bytes)",
 	}, {
 		name: "a text query written on several lines that drifted",
 		db: func() *fakeMockDb {
@@ -71,8 +72,8 @@ func TestMySQLMissReportCarriesBothWholeCommands(t *testing.T) {
 		send: func(c mysqlClient) {
 			c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email\nFROM users\nWHERE id = 1"...))
 		},
-		wantClosest:  "COM_QUERY SELECT name FROM users WHERE id = ?\nliteral 1: <num> (1 bytes)",
-		wantReceived: "COM_QUERY SELECT name, email FROM users WHERE id = ?\nliteral 1: <num> (1 bytes)",
+		wantClosest:  "COM_QUERY SELECT name FROM users WHERE id = <num>\nliteral 1: <num> (1 bytes)",
+		wantReceived: "COM_QUERY SELECT name, email FROM users WHERE id = <num>\nliteral 1: <num> (1 bytes)",
 	}, {
 		name: "an execute whose bound value drifted, under the strict gate",
 		db: func() *fakeMockDb {
@@ -94,8 +95,8 @@ func TestMySQLMissReportCarriesBothWholeCommands(t *testing.T) {
 		},
 		strict:       true,
 		send:         prepareAndExecute(usersByKey, "val-42-secret", liveSecret),
-		wantClosest:  "COM_STMT_EXECUTE " + usersByKey + "\nparam 1: <masked> (VAR_STRING, 13 bytes)\nparam 2: <masked> (VAR_STRING, 14 bytes)",
-		wantReceived: "COM_STMT_EXECUTE " + usersByKey + "\nparam 1: <masked> (VAR_STRING, 13 bytes, differs from recorded)\nparam 2: <masked> (VAR_STRING, 15 bytes, differs from recorded)",
+		wantClosest:  "COM_STMT_EXECUTE " + usersByKey + "\nparam 1: <masked> (VAR_STRING, 13 bytes)\nparam 2: <masked> (VAR_STRING, redacted in the recording)",
+		wantReceived: "COM_STMT_EXECUTE " + usersByKey + "\nparam 1: <masked> (VAR_STRING, 13 bytes, differs from recorded)\nparam 2: <masked> (VAR_STRING, redacted in the recording)",
 		forbidden:    []string{"val-41-secret", "val-42-secret", liveSecret, redactedPlaceholder},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -447,21 +448,21 @@ func TestMySQLMissReportJSONDocumentsMaskAllValues(t *testing.T) {
 				name:        "parseable JSON literal",
 				recSQL:      `INSERT INTO prefs (id, data) VALUES (1, '{"user":"alice","password":"` + recSecret + `"}')`,
 				liveSQL:     `INSERT INTO prefs (id, data) VALUES (1, '{"user":"alice","password":"` + liveSecret + `"}')`,
-				wantLiveSub: []string{"INSERT INTO prefs (id, data) VALUES (?, ?)", "literal 1: <num> (1 bytes, same as recorded)", "password: <str len=12, differs>", "user: <str len=5, same>"},
+				wantLiveSub: []string{"INSERT INTO prefs (id, data) VALUES (<num>, <str>)", "literal 1: <num> (1 bytes, same as recorded)", "password: <str len=12, differs>", "user: <str len=5, same>"},
 				forbid:      []string{"alice", recSecret, liveSecret},
 			},
 			{
 				name:        "double-encoded JSON literal",
 				recSQL:      `INSERT INTO events (id, payload) VALUES (1, '{"payload":"{\\"password\\":\\"` + recSecret + `\\"}"}')`,
 				liveSQL:     `INSERT INTO events (id, payload) VALUES (1, '{"payload":"{\\"password\\":\\"` + liveSecret + `\\"}"}')`,
-				wantLiveSub: []string{"INSERT INTO events (id, payload) VALUES (?, ?)", "payload: <str len=27, differs>"},
+				wantLiveSub: []string{"INSERT INTO events (id, payload) VALUES (<num>, <str>)", "payload: <str len=27, differs>"},
 				forbid:      []string{recSecret, liveSecret},
 			},
 			{
 				name:        "unparseable multi-statement JSON literal",
 				recSQL:      `INSERT INTO prefs (id, data) VALUES (1, '{"api-key":"` + recSecret + `"}'); SELECT 1`,
 				liveSQL:     `INSERT INTO prefs (id, data) VALUES (1, '{"api-key":"` + liveSecret + `"}'); SELECT 1`,
-				wantLiveSub: []string{"INSERT INTO prefs (id, data) VALUES (?, ?); SELECT ?", "api-key: <str len=12, differs>"},
+				wantLiveSub: []string{"INSERT INTO prefs (id, data) VALUES (<num>, <str>); SELECT <num>", "api-key: <str len=12, differs>"},
 				forbid:      []string{recSecret, liveSecret},
 			},
 		} {
@@ -584,6 +585,13 @@ func TestMySQLMissReportPrintsZeroValuesAcrossAllSurfaces(t *testing.T) {
 		{"exec_comment_whole", "UPDATE users SET name = 'n' /*!50000 , password = '" + rec + "' */ WHERE id = 1", "UPDATE users SET name = 'n' /*!50000 , password = '" + live + "' */ WHERE id = 1", []string{rec, live}},
 		{"exec_comment_kw", "UPDATE users SET name = 'n' WHERE id = 1 /*!50000 AND password = '" + rec + "' */", "UPDATE users SET name = 'n' WHERE id = 1 /*!50000 AND password = '" + live + "' */", []string{rec, live}},
 		{"exec_comment_nested_close_token", "SELECT /*!50000 '*/' , '" + rec + "' */ FROM t", "SELECT /*!50000 '*/' , '" + live + "' */ FROM t", []string{rec, live}},
+		{"mariadb_exec_comment_nested_close", "UPDATE users SET name = 'n' /*M!100100 , note = 'a*/', password = '" + rec + "' */ WHERE id = 1", "UPDATE users SET name = 'n' /*M!100100 , note = 'a*/', password = '" + live + "' */ WHERE id = 1", []string{rec, live}},
+		{"mariadb_exec_comment_plain", "UPDATE users SET name = 'n' /*M!100100 , password = '" + rec + "' */ WHERE id = 1", "UPDATE users SET name = 'n' /*M!100100 , password = '" + live + "' */ WHERE id = 1", []string{rec, live}},
+		{"tidb_exec_comment_nested_close", "UPDATE users SET name = 'n' /*T![x] , note = 'a*/', password = '" + rec + "' */ WHERE id = 1", "UPDATE users SET name = 'n' /*T![x] , note = 'a*/', password = '" + live + "' */ WHERE id = 1", []string{rec, live}},
+		{"dashdash_double_unary_minus_newline", "UPDATE users SET n = 5--'a\n', password = '" + rec + "' WHERE id = 1", "UPDATE users SET n = 5--'a\n', password = '" + live + "' WHERE id = 1", []string{rec, live}},
+		{"dashdash_double_unary_minus_inline", "UPDATE users SET n = n--'x', password = '" + rec + "'\nWHERE id = 1", "UPDATE users SET n = n--'x', password = '" + live + "'\nWHERE id = 1", []string{rec, live}},
+		{"dashdash_formfeed_comment", "SELECT id FROM t WHERE id = 1 --\f" + rec + "\nAND k = '" + rec + "'", "SELECT id FROM t WHERE id = 2 --\f" + live + "\nAND k = '" + live + "'", []string{rec, live}},
+		{"dashdash_vtab_comment", "SELECT id FROM t WHERE id = 1 --\v" + rec + "\nAND k = '" + rec + "'", "SELECT id FROM t WHERE id = 2 --\v" + live + "\nAND k = '" + live + "'", []string{rec, live}},
 		{"no_backslash_escapes_json_key_injection", `SELECT '{"a":"x\' ","` + rec + `":"y"}' AND b = 'z'`, `SELECT '{"a":"x\' ","` + live + `":"y"}' AND b = 'z'`, []string{rec, live}},
 		{"plain_comment_secret", "SELECT /* password=" + rec + " */ id FROM t WHERE id = 1", "SELECT /* password=" + live + " */ id FROM t WHERE id = 2", []string{rec, live}},
 		{"line_comment_secret", "SELECT id FROM t WHERE id = 1 -- " + rec, "SELECT id FROM t WHERE id = 2 # " + live, []string{rec, live}},
@@ -625,6 +633,7 @@ func TestMySQLMissReportPrintsZeroValuesAcrossAllSurfaces(t *testing.T) {
 // literals, comments, data chunks, and unknown paths) while preserving
 // parameter type/unsigned metadata and masked SQL templates.
 func TestMaskMySQLFieldDiffsAllowlist(t *testing.T) {
+	secretKey := "ghp_" + strings.Repeat("B", 36)
 	diffs := maskMySQLFieldDiffs([]models.MockFieldDiff{
 		{Path: "body.parameters.1.value.$bin", Kind: models.DiffKindValueChanged, Expected: "b2xk", Actual: "bmV3"},
 		{Path: "body.parameters.1.value.$ts", Kind: models.DiffKindValueChanged, Expected: "2026-01-01T00:00:00Z", Actual: "2026-01-02T00:00:00Z"},
@@ -637,6 +646,9 @@ func TestMaskMySQLFieldDiffsAllowlist(t *testing.T) {
 		{Path: "body.query.template", Kind: models.DiffKindValueChanged, Expected: "SELECT a INTO OUTFILE '/tmp/s1'", Actual: "SELECT a INTO OUTFILE '/tmp/s2'"},
 		{Path: "body.data.password", Kind: models.DiffKindValueChanged, Expected: "s1", Actual: "s2"},
 		{Path: "body.unknown.future", Kind: models.DiffKindValueChanged, Expected: "raw1", Actual: "raw2"},
+		{Path: "body.data." + secretKey, Kind: models.DiffKindValueChanged, Expected: "s1", Actual: "s2"},
+		{Path: "body.parameters.1.value." + secretKey, Kind: models.DiffKindValueChanged, Expected: "s1", Actual: "s2"},
+		{Path: "body.attributes." + secretKey + ".value", Kind: models.DiffKindValueChanged, Expected: "s1", Actual: "s2"},
 	})
 	assert.Equal(t, valueRedacted, diffs[0].Expected)
 	assert.Equal(t, valueRedacted, diffs[0].Actual)
@@ -652,14 +664,19 @@ func TestMaskMySQLFieldDiffsAllowlist(t *testing.T) {
 	assert.Equal(t, valueRedacted, diffs[5].Actual)
 	assert.Equal(t, valueRedacted, diffs[6].Expected)
 	assert.Equal(t, valueRedacted, diffs[6].Actual)
-	assert.Equal(t, "UPDATE t SET p = ?", diffs[7].Expected)
-	assert.Equal(t, "UPDATE t SET p = ?", diffs[7].Actual)
-	assert.Equal(t, "SELECT a INTO OUTFILE ?", diffs[8].Expected)
-	assert.Equal(t, "SELECT a INTO OUTFILE ?", diffs[8].Actual)
+	assert.Equal(t, "UPDATE t SET p = <str>", diffs[7].Expected)
+	assert.Equal(t, "UPDATE t SET p = <str>", diffs[7].Actual)
+	assert.Equal(t, "SELECT a INTO OUTFILE <str>", diffs[8].Expected)
+	assert.Equal(t, "SELECT a INTO OUTFILE <str>", diffs[8].Actual)
+	assert.Equal(t, "body.data.password", diffs[9].Path)
 	assert.Equal(t, valueRedacted, diffs[9].Expected)
 	assert.Equal(t, valueRedacted, diffs[9].Actual)
 	assert.Equal(t, valueRedacted, diffs[10].Expected)
 	assert.Equal(t, valueRedacted, diffs[10].Actual)
+	assert.Equal(t, "body.data."+valueRedacted, diffs[11].Path)
+	assert.NotContains(t, diffs[11].Path, secretKey)
+	assert.Equal(t, "body.parameters.1.value."+valueRedacted, diffs[12].Path)
+	assert.Equal(t, "body.attributes."+valueRedacted+".value", diffs[13].Path)
 }
 
 // COM_STMT_SEND_LONG_DATA misses show chunk type, byte length, JSON keys (when
@@ -686,7 +703,7 @@ func TestMySQLMissReportFlattensMultilineSQLInDiff(t *testing.T) {
 	rep, _ := missOf(t, db, models.OutgoingOptions{}, func(c mysqlClient) {
 		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email\nFROM users\nWHERE id = 1"...))
 	})
-	assert.Equal(t, "actual: SELECT name, email FROM users WHERE id = ?\nclosest: SELECT name FROM users WHERE id = ?", rep.Diff)
+	assert.Equal(t, "actual: SELECT name, email FROM users WHERE id = <num>\nclosest: SELECT name FROM users WHERE id = <num>", rep.Diff)
 	assert.NotContains(t, rep.ActualSummary, "\n")
 }
 
@@ -715,4 +732,106 @@ func TestRenderMaskedJSONMarksRemainingShownEntriesDiff(t *testing.T) {
 	assert.Contains(t, out, "more (differs)")
 	assert.NotContains(t, out, "rec_secret")
 	assert.NotContains(t, out, "live_secret")
+}
+
+// Dialect executable comments (MariaDB /*M!...*/, TiDB /*T!...*/) are kept in
+// statement identity and are never silently discarded by AST/shape matching:
+// differing bodies are rejected in both strict and non-strict modes, while an
+// identical executable comment body still matches.
+func TestDialectExecutableCommentsArePreservedAndNotCrossServed(t *testing.T) {
+	assert.Equal(t, "UPDATE users SET n = 5--'a'", stripInertSQLComments("UPDATE users SET n = 5--'a'"))
+	assert.Equal(t, "SELECT 1 FROM dual", stripInertSQLComments("SELECT 1 --\fhidden\nFROM dual"))
+	assert.Equal(t, "SELECT 1 FROM dual", stripInertSQLComments("SELECT 1 --\vhidden\nFROM dual"))
+	assert.Contains(t, stripInertSQLComments("UPDATE users SET name = 'n' /*M!100100 , password = 'x' */ WHERE id = 1"), "/*M!100100")
+	assert.Contains(t, stripInertSQLComments("UPDATE users SET name = 'n' /*T![x] , password = 'x' */ WHERE id = 1"), "/*T![x]")
+
+	for _, tc := range []struct {
+		name    string
+		recSQL  string
+		liveSQL string
+	}{
+		{
+			name:    "mariadb executable comment body differs",
+			recSQL:  "UPDATE users SET name = 'n' /*M!100100 , password = 'OldRecPwZQ' */ WHERE id = 1",
+			liveSQL: "UPDATE users SET name = 'n' /*M!100100 , password = 'Hunt3rLiveZQ' */ WHERE id = 1",
+		},
+		{
+			name:    "tidb executable comment body differs",
+			recSQL:  "UPDATE users SET name = 'n' /*T![x] , password = 'OldRecPwZQ' */ WHERE id = 1",
+			liveSQL: "UPDATE users SET name = 'n' /*T![x] , password = 'Hunt3rLiveZQ' */ WHERE id = 1",
+		},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/strict=%v", tc.name, strict), func(t *testing.T) {
+				db := &fakeMockDb{session: []*models.Mock{
+					nativeHandshake(),
+					queryRecorded("mock-dialect", tc.recSQL, nil),
+				}}
+				rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: strict}, func(c mysqlClient) {
+					c.send(0, append([]byte{mysql.COM_QUERY}, tc.liveSQL...))
+				})
+				assertNoReportLeaks(t, rep, logs, "OldRecPwZQ", "Hunt3rLiveZQ")
+				assert.Contains(t, rep.ReceivedReq, "/*?*/...")
+			})
+		}
+	}
+
+	// Identical MariaDB executable comment body still matches via exact identity.
+	const sameSQL = "UPDATE users SET name = 'n' /*M!100100 , password = 'same' */ WHERE id = 1"
+	ok, score, _ := matchQueryLive(zap.NewNop(), queryBundle(sameSQL), queryBundle(sameSQL), &liveQuery{}, queryPacketText)
+	assert.True(t, ok)
+	assert.Equal(t, scoreQueryExact, score)
+}
+
+// Inline literals in maskSQLShape use value-free kind tokens (<str>, <num>,
+// <hex>, <bit>) distinct from prepared-statement ? placeholders so an EXECUTE
+// mixing both never makes inline literals look like extra bound parameters.
+func TestMaskSQLShapeDistinguishesInlineLiteralsFromPlaceholders(t *testing.T) {
+	const stmt = "UPDATE settings SET value = ?, flags = 0x1f, bits = b'101', retries = 3 WHERE name = 'smtp_password' AND tenant_id = ?"
+	got := maskSQLForReport(stmt, maxRenderedStatement)
+	assert.Equal(t, "UPDATE settings SET value = ?, flags = <hex>, bits = <bit>, retries = <num> WHERE name = <str> AND tenant_id = ?", got)
+	assert.Equal(t, 2, strings.Count(got, "?"))
+}
+
+// Recording-redacted inline literals and SEND_LONG_DATA chunks label those
+// places "redacted in the recording" on both sides without a misleading
+// differs-from-recorded marker, while non-redacted siblings keep their diff.
+func TestWholeRequestsMarkRecordingRedactedLiteralsAndLongData(t *testing.T) {
+	t.Run("COM_QUERY redacted literal beside drifted literal", func(t *testing.T) {
+		db := &fakeMockDb{session: []*models.Mock{
+			nativeHandshake(),
+			queryRecorded("mock-users", "SELECT name FROM users WHERE api_key = '"+redactedPlaceholder+"' AND org = 'acme'", redactedNoise),
+		}}
+		rep, logs := missOf(t, db, models.OutgoingOptions{MockNoiseStrict: true}, func(c mysqlClient) {
+			c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name FROM users WHERE api_key = '"+liveSecret+"' AND org = 'globex'"...))
+		})
+		assertNoReportLeaks(t, rep, logs, liveSecret, redactedPlaceholder, "acme", "globex")
+		assert.Contains(t, rep.ClosestMockReq, "literal 1: <str> (redacted in the recording)")
+		assert.Contains(t, rep.ReceivedReq, "literal 1: <str> (redacted in the recording)")
+		assert.Contains(t, rep.ClosestMockReq, "literal 2: <str> (4 bytes)")
+		assert.Contains(t, rep.ReceivedReq, "literal 2: <str> (6 bytes, differs from recorded)")
+	})
+
+	t.Run("COM_STMT_SEND_LONG_DATA redacted chunk", func(t *testing.T) {
+		rec := sldMockOf("sld-rec", []byte(redactedPlaceholder))
+		rec.Noise = redactedNoise
+		miss := missNaming(rec, "", "COM_STMT_SEND_LONG_DATA", placesOf(rec))
+		closest, received := miss.wholeRequests(sldReq([]byte(liveSecret)), nil)
+		assert.Empty(t, closest, "identical redacted sides omit ClosestMockReq")
+		assert.Contains(t, received, "param 2: <masked> (LONG_DATA, redacted in the recording)")
+		assert.NotContains(t, received, differsFromRecorded)
+		assert.NotContains(t, received, liveSecret)
+	})
+}
+
+// COM_STMT_SEND_LONG_DATA parameter numbering is consistently 1-based across
+// whole-request view, liveCommand (ActualSummary/Diff), and liveCommandShape.
+func TestSendLongDataUsesConsistentOneBasedParamNumbering(t *testing.T) {
+	req := sldReq([]byte("chunk-bytes"))
+	miss := missNaming(sldMockOf("sld-rec", []byte("other-bytes")), "", "COM_STMT_SEND_LONG_DATA", redactedPlaces{})
+	closest, received := miss.wholeRequests(req, nil)
+	assert.Contains(t, closest, "param 2:")
+	assert.Contains(t, received, "param 2:")
+	assert.Equal(t, "(param 2, 11 streamed bytes)", miss.liveCommand(req.Message, nil))
+	assert.Equal(t, "(param 2, 11 streamed bytes)", liveCommandShape(req.Message, nil))
 }

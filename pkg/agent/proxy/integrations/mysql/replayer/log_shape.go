@@ -56,7 +56,7 @@ func sqlLogShape(sql string) string {
 			}
 			i = j
 		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
-			if i+2 < len(sql) && sql[i+2] == '!' {
+			if isExecutableSQLCommentAt(sql, i) {
 				// Executable comments may hold quoted strings containing "*/",
 				// so fail closed rather than splitting at strings.Index("*/").
 				b.WriteString("/*?*/...")
@@ -69,7 +69,7 @@ func sqlLogShape(sql string) string {
 				i = len(sql)
 			}
 			b.WriteString("/*?*/")
-		case c == '#' || c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+		case isLineCommentAt(sql, i):
 			if end := strings.IndexByte(sql[i:], '\n'); end >= 0 {
 				i += end
 			} else {
@@ -129,7 +129,7 @@ func liveCommandShape(msg any, decodeCtx *wire.DecodeContext) string {
 		}
 	case *mysql.StmtSendLongDataPacket:
 		if msg != nil {
-			return fmt.Sprintf("(param %d, %d streamed bytes)", msg.ParameterID, len(msg.Data))
+			return fmt.Sprintf("(param %d, %d streamed bytes)", int(msg.ParameterID)+1, len(msg.Data))
 		}
 	}
 	return ""

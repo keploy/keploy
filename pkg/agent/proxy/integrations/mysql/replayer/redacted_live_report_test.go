@@ -167,7 +167,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 		send: func(c mysqlClient) {
 			c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name FROM users WHERE api_key = '"+liveSecret+"' AND org = 'globex'"...))
 		},
-		kept:   "org = ?",
+		kept:   "org = <str>",
 		strict: true,
 	}, {
 		name: "an execute whose bound value the recording redacted",
@@ -205,7 +205,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			}
 			c.send(0, executeBytes(binary.LittleEndian.Uint32(ok[1:5])))
 		},
-		kept:   "org = ?",
+		kept:   "org = <str>",
 		strict: true,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,7 +217,7 @@ func TestMySQLMissRedactsTheLiveValueAtARedactedPlace(t *testing.T) {
 			if strings.Contains(logged, liveSecret) {
 				t.Errorf("the replay logged the live value at a redacted place:\n%s", logged)
 			}
-			if !strings.Contains(rep.ActualSummary, "?") {
+			if !strings.Contains(rep.ActualSummary, "<str>") && !strings.Contains(rep.ActualSummary, "?") {
 				t.Errorf("the summary does not mask literals/placeholders: %q", rep.ActualSummary)
 			}
 			if !strings.Contains(rep.ActualSummary, tc.kept) {
@@ -243,7 +243,7 @@ func TestMySQLMissKeepsTheLiveValueTheRecordingDidNotRedact(t *testing.T) {
 	if strings.Contains(reportText(rep), liveSecret) || strings.Contains(reportText(rep), "k1") {
 		t.Errorf("the report leaked a literal value: %+v", rep)
 	}
-	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE ref = ?" {
+	if rep.ActualSummary != "COM_QUERY SELECT name, email FROM users WHERE ref = <str>" {
 		t.Errorf("unexpected summary: %q", rep.ActualSummary)
 	}
 }

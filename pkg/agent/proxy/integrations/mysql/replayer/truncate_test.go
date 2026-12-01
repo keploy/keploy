@@ -116,7 +116,7 @@ func TestTruncate_Cases(t *testing.T) {
 // before byte 157, so the cut lands at each offset inside a 3-byte (Hindi) and
 // a 4-byte (emoji) character.
 func TestMySQLMissSummaryNeverSplitsACharacter(t *testing.T) {
-	const prefix = "SELECT id FROM reviews WHERE product_id = ? AND `"
+	const prefix = "SELECT id FROM reviews WHERE product_id = <num> AND `"
 	const livePrefix = "SELECT id FROM reviews WHERE product_id = 42 AND `"
 	const cutAt = 160 - len("...")
 	for name, text := range map[string]string{

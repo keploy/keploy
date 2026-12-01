@@ -60,6 +60,7 @@ const (
 	maskedValueToken    = "<masked>"
 	sameAsRecorded      = "same as recorded"
 	differsFromRecorded = "differs from recorded"
+	redactedInRecording = "redacted in the recording"
 )
 
 // layoutBreaks turns a statement's line breaks into spaces, valueBreaks a
@@ -149,6 +150,127 @@ func namedForView(partial *models.Mock, query string, rejected *models.Mock, rej
 	}
 }
 
+// renderRedaction identifies the places of a command that the recording
+// obfuscated, so the whole-request view labels them "redacted in the
+// recording" without a misleading same/differs marker.
+type renderRedaction struct {
+	whole      bool
+	allLits    bool
+	lits       map[int]bool
+	everyParam bool
+	params     map[int]bool
+	data       bool
+}
+
+func (r renderRedaction) literalRedacted(i int) bool {
+	return r.allLits || r.lits[i]
+}
+
+func (r renderRedaction) hasRedactedLitPast(limit int) bool {
+	if r.allLits {
+		return true
+	}
+	for idx := range r.lits {
+		if idx >= limit {
+			return true
+		}
+	}
+	return false
+}
+
+func (r renderRedaction) paramRedacted(prm shownParam, posIdx int) bool {
+	if prm.isLongData {
+		return r.data
+	}
+	if prm.name != "" {
+		return false
+	}
+	return r.everyParam || r.params[posIdx]
+}
+
+func (r renderRedaction) hasRedactedParamPast(limit int) bool {
+	if r.everyParam {
+		return true
+	}
+	for idx := range r.params {
+		if idx >= limit {
+			return true
+		}
+	}
+	return false
+}
+
+func buildRenderRedaction(places redactedPlaces, req mysql.Request, live shownCommand) renderRedaction {
+	r := renderRedaction{
+		whole:      places.whole,
+		allLits:    places.statement,
+		everyParam: places.everyParam,
+		params:     places.params,
+		data:       places.data,
+	}
+	if r.whole || r.allLits || len(places.literals) == 0 {
+		return r
+	}
+	var rawSQL string
+	switch msg := req.Message.(type) {
+	case *mysql.QueryPacket:
+		if msg != nil {
+			rawSQL = msg.Query
+		}
+	case *mysql.StmtPreparePacket:
+		if msg != nil {
+			rawSQL = msg.Query
+		}
+	}
+	if rawSQL == "" {
+		return r
+	}
+	id := sqlStatementIdentity(rawSQL)
+	if extractQueryShape(id).template != places.template {
+		r.allLits = true
+		return r
+	}
+	lits, ok := readSQLLiterals(id)
+	if !ok || !lits.matched {
+		r.allLits = true
+		return r
+	}
+	written := make([]sqlToken, 0, len(lits.parsed))
+	for _, tok := range lits.tokens {
+		if !tok.comment {
+			written = append(written, tok)
+		}
+	}
+	if len(written) != len(lits.parsed) || len(written) != len(live.literals)+live.extraLiterals {
+		r.allLits = true
+		return r
+	}
+	inOrder := true
+	for i, tok := range written {
+		if tok.val != lits.parsed[i] {
+			inOrder = false
+			break
+		}
+	}
+	if inOrder {
+		r.lits = places.literals
+		return r
+	}
+	hidden := make(map[string]bool, len(places.literals))
+	for i, v := range lits.parsed {
+		if places.literals[i] {
+			hidden[v] = true
+		}
+	}
+	r.lits = make(map[int]bool, len(places.literals))
+	for i, tok := range written {
+		if hidden[tok.val] {
+			r.lits[i] = true
+		}
+	}
+	return r
+}
+
 // wholeRequests renders the recorded command of the recording the report names
 // (closest) beside the live command req (received), without printing any SQL
 // literal or parameter value.
@@ -161,13 +283,13 @@ func (m *mockMiss) wholeRequests(req mysql.Request, decodeCtx *wire.DecodeContex
 	if !ok {
 		return "", ""
 	}
-	wholeRedacted := m.places.whole
+	red := buildRenderRedaction(m.places, req, live)
 	if !m.closestOK {
-		return "", renderShownCommand(live, nil, true, wholeRedacted)
+		return "", renderShownCommand(live, nil, true, red)
 	}
 	rec := m.closest
-	received = renderShownCommand(live, &rec, true, wholeRedacted)
-	closest = renderShownCommand(rec, &live, false, wholeRedacted)
+	received = renderShownCommand(live, &rec, true, red)
+	closest = renderShownCommand(rec, &live, false, red)
 	if closest == received {
 		return "", received
 	}
@@ -374,8 +496,8 @@ func sanitizeMetaName(name string) string {
 // both sides so CLI printCommandDiff omits them; changed fields carry the
 // differs marker on the live side so they always appear in the diff even when
 // type and byte length match.
-func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, wholeRedacted bool) string {
-	if wholeRedacted {
+func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, red renderRedaction) string {
+	if red.whole {
 		return strings.TrimSpace(cmd.cmdType + " " + valueRedacted)
 	}
 	var b strings.Builder
@@ -395,11 +517,13 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 				otherLit = &other.literals[i]
 			}
 			b.WriteByte('\n')
-			b.WriteString(formatLiteralLine(i, lit, otherLit, aligned, isLive))
+			b.WriteString(formatLiteralLine(i, lit, otherLit, aligned, isLive, red.literalRedacted(i)))
 		}
 		if cmd.extraLiterals > 0 {
 			b.WriteByte('\n')
 			switch {
+			case red.hasRedactedLitPast(len(cmd.literals)):
+				fmt.Fprintf(&b, "literals not shown: %d (%s)", cmd.extraLiterals, redactedInRecording)
 			case aligned && other.extraLiterals == cmd.extraLiterals && cmd.extraLitHash == other.extraLitHash:
 				fmt.Fprintf(&b, "literals not shown: %d (%s)", cmd.extraLiterals, sameAsRecorded)
 			case isLive && aligned:
@@ -410,9 +534,12 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 		}
 		if !cmd.literalsSafe && other != nil && cmd.shapeHash == other.shapeHash && cmd.rawSQLHash != other.rawSQLHash {
 			b.WriteByte('\n')
-			if isLive {
+			switch {
+			case red.allLits:
+				fmt.Fprintf(&b, "literals: %s (%s)", maskedValueToken, redactedInRecording)
+			case isLive:
 				fmt.Fprintf(&b, "literals: %s (%s)", maskedValueToken, differsFromRecorded)
-			} else {
+			default:
 				fmt.Fprintf(&b, "literals: %s", maskedValueToken)
 			}
 		}
@@ -439,6 +566,7 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 	for _, prm := range cmd.params {
 		var op *shownParam
 		var label string
+		prmRedacted := false
 		if prm.name != "" {
 			occ := attrSeen[prm.name]
 			attrSeen[prm.name] = occ + 1
@@ -447,6 +575,7 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 				op = &list[occ]
 			}
 		} else {
+			prmRedacted = red.paramRedacted(prm, posIdx)
 			if prm.isLongData {
 				label = fmt.Sprintf("param %d", int(prm.paramID)+1)
 				if other != nil {
@@ -466,11 +595,13 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 			posIdx++
 		}
 		b.WriteByte('\n')
-		b.WriteString(formatParamLine(label, prm, op, other != nil, isLive))
+		b.WriteString(formatParamLine(label, prm, op, other != nil, isLive, prmRedacted))
 	}
 	if cmd.extraParams > 0 {
 		b.WriteByte('\n')
 		switch {
+		case red.hasRedactedParamPast(posIdx):
+			fmt.Fprintf(&b, "params not shown: %d (%s)", cmd.extraParams, redactedInRecording)
 		case other != nil && other.extraParams == cmd.extraParams && cmd.extraPrmHash == other.extraPrmHash:
 			fmt.Fprintf(&b, "params not shown: %d (%s)", cmd.extraParams, sameAsRecorded)
 		case isLive && other != nil:
@@ -482,7 +613,10 @@ func renderShownCommand(cmd shownCommand, other *shownCommand, isLive bool, whol
 	return b.String()
 }
 
-func formatLiteralLine(i int, lit shownLiteral, other *shownLiteral, aligned bool, isLive bool) string {
+func formatLiteralLine(i int, lit shownLiteral, other *shownLiteral, aligned bool, isLive bool, redacted bool) string {
+	if redacted {
+		return fmt.Sprintf("literal %d: <%s> (%s)", i+1, lit.kind, redactedInRecording)
+	}
 	same := aligned && other != nil && lit.kind == other.kind && lit.digest == other.digest
 	var valTok string
 	if lit.json != nil {
@@ -505,9 +639,15 @@ func formatLiteralLine(i int, lit shownLiteral, other *shownLiteral, aligned boo
 	return fmt.Sprintf("literal %d: %s (%s)", i+1, valTok, meta)
 }
 
-func formatParamLine(label string, prm shownParam, other *shownParam, hasOther bool, isLive bool) string {
-	same := hasOther && other != nil && paramsMatch(prm, *other)
+func formatParamLine(label string, prm shownParam, other *shownParam, hasOther bool, isLive bool, redacted bool) string {
 	kind := paramKindLabel(prm)
+	if redacted {
+		if prm.isNull {
+			return fmt.Sprintf("%s: NULL (%s, %s)", label, kind, redactedInRecording)
+		}
+		return fmt.Sprintf("%s: %s (%s, %s)", label, maskedValueToken, kind, redactedInRecording)
+	}
+	same := hasOther && other != nil && paramsMatch(prm, *other)
 	var valTok string
 	var meta string
 	if prm.isNull {
@@ -602,10 +742,12 @@ var fieldTypeNames = map[mysql.FieldType]string{
 }
 
 // maskSQLShape renders sql's lexical shape on a single line with every literal
-// replaced by "?" and every comment (including /*!50000 ... */ executable
-// comments) masked, bounded to maxLen bytes. It never calls a SQL parser, so
-// unparseable, multi-statement, DDL, PREPARE ... FROM, CALL, and adversarial
-// SQL all fail closed in O(len(sql)) time with zero literal leakage.
+// replaced by a value-free kind token (<str>, <num>, <hex>, <bit>, distinct
+// from prepared-statement ? placeholders) and every comment (including
+// executable comments /*! ... */, /*M! ... */, /*T! ... */) masked, bounded to
+// maxLen bytes. It never calls a SQL parser, so unparseable, multi-statement,
+// DDL, PREPARE ... FROM, CALL, and adversarial SQL all fail closed in
+// O(len(sql)) time with zero literal leakage.
 func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32]byte) {
 	if sql == "" {
 		return "", false, sha256String("")
@@ -646,7 +788,14 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 		case (c == 'x' || c == 'X' || c == 'b' || c == 'B' || c == 'n' || c == 'N') &&
 			i+1 < n && sql[i+1] == '\'' && (i == 0 || !isIdentByte(sql[i-1])):
 			end, hasBSQuote, closed := scanQuotedDetailed(sql, i+1, '\'')
-			write("?")
+			tok := "<str>"
+			switch c {
+			case 'x', 'X':
+				tok = "<hex>"
+			case 'b', 'B':
+				tok = "<bit>"
+			}
+			write(tok)
 			if hasBSQuote || !closed {
 				if hasBSQuote {
 					write("...")
@@ -660,7 +809,7 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 		// string literals; masking both fails closed regardless of ANSI_QUOTES.
 		case c == '\'' || c == '"':
 			end, hasBSQuote, closed := scanQuotedDetailed(sql, i, c)
-			write("?")
+			write("<str>")
 			if hasBSQuote || !closed {
 				// Backslash before quote is ambiguous across NO_BACKSLASH_ESCAPES:
 				// fail closed and withhold the rest of the statement.
@@ -672,12 +821,13 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 			}
 			i = end
 
-		// Block comment /* ... */, including /*!50000 ... */ executable comments
-		// and /*+ ... */ hints. Executable comments are parsed by MySQL and may
-		// hold string literals containing "*/", so fail closed immediately on
-		// "/*!" rather than trusting strings.Index("*/").
+		// Block comment /* ... */, including executable comments (/*! ... */,
+		// /*M! ... */, /*T! ... */) and /*+ ... */ hints. Executable comments
+		// are parsed by MySQL/MariaDB/TiDB and may hold string literals
+		// containing "*/", so fail closed immediately rather than trusting
+		// strings.Index("*/").
 		case c == '/' && i+1 < n && sql[i+1] == '*':
-			if i+2 < n && sql[i+2] == '!' {
+			if isExecutableSQLCommentAt(sql, i) {
 				write("/*?*/...")
 				i = n
 				continue
@@ -689,8 +839,8 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 			}
 			write("/*?*/")
 
-		// Line comment: #... or --...
-		case c == '#' || (c == '-' && i+1 < n && sql[i+1] == '-'):
+		// Line comment: #... or MySQL-exact --<ws|ctrl|eof>...
+		case isLineCommentAt(sql, i):
 			if end := strings.IndexByte(sql[i:], '\n'); end >= 0 {
 				i += end
 			} else {
@@ -700,7 +850,16 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 		// Numeric, hex (0x...), or bit (0b...) literal.
 		case isNumericLiteralStart(sql, i):
 			j := scanNumericOrPrefixed(sql, i)
-			write("?")
+			tok := "<num>"
+			if sql[i] == '0' && i+1 < n {
+				switch sql[i+1] {
+				case 'x', 'X':
+					tok = "<hex>"
+				case 'b', 'B':
+					tok = "<bit>"
+				}
+			}
+			write(tok)
 			i = j
 
 		// Leading-dot decimal literal (.5).
@@ -709,7 +868,7 @@ func maskSQLShape(sql string, maxLen int) (shown string, cut bool, shapeHash [32
 			for j < n && isIdentByte(sql[j]) {
 				j++
 			}
-			write("?")
+			write("<num>")
 			i = j
 
 		// Collapse layout line breaks into a single space.
@@ -888,7 +1047,7 @@ func extractShownLiterals(sql string) (lits []shownLiteral, extra int, extraHash
 			i = end
 
 		case c == '/' && i+1 < n && sql[i+1] == '*':
-			if i+2 < n && sql[i+2] == '!' {
+			if isExecutableSQLCommentAt(sql, i) {
 				// Executable comment may contain literals: stop positional
 				// extraction so indices never misalign.
 				safe = false
@@ -902,7 +1061,7 @@ func extractShownLiterals(sql string) (lits []shownLiteral, extra int, extraHash
 				i = n
 			}
 
-		case c == '#' || (c == '-' && i+1 < n && sql[i+1] == '-'):
+		case isLineCommentAt(sql, i):
 			if end := strings.IndexByte(sql[i:], '\n'); end >= 0 {
 				i += end
 			} else {
@@ -1322,6 +1481,7 @@ func maskMySQLFieldDiffs(diffs []models.MockFieldDiff) []models.MockFieldDiff {
 	copy(out, diffs)
 	for i := range out {
 		d := &out[i]
+		d.Path = sanitizeFieldDiffPath(d.Path)
 		p := d.Path
 		switch {
 		case p == "body.query" || p == "body.query.template":
@@ -1420,22 +1580,55 @@ func maskDiffSide(val string, isTypeChanged bool, maskToken string) string {
 	return maskToken
 }
 
-// liveSQLOf returns the SQL statement carried by msg (a QUERY's or PREPARE's
-// own, or an EXECUTE's prepared statement from decodeCtx).
-func liveSQLOf(msg any, decodeCtx *wire.DecodeContext) string {
-	switch msg := msg.(type) {
-	case *mysql.QueryPacket:
-		if msg != nil {
-			return msg.Query
+// sanitizeFieldDiffPath scrubs secret-shaped key segments in JSON/attribute
+// FieldDiffs paths (body.data.<key>, body.parameters.<N>.value.<key>,
+// body.attributes.<name>) while keeping fixed path prefixes and array indices
+// intact.
+func sanitizeFieldDiffPath(path string) string {
+	var prefix, rest string
+	switch {
+	case strings.HasPrefix(path, "body.data."):
+		prefix = "body.data."
+		rest = path[len(prefix):]
+	case strings.HasPrefix(path, "body.attributes."):
+		prefix = "body.attributes."
+		rest = path[len(prefix):]
+	case strings.HasPrefix(path, "body.parameters."):
+		after := path[len("body.parameters."):]
+		idx, tail, ok := strings.Cut(after, ".value.")
+		if !ok {
+			return path
 		}
-	case *mysql.StmtPreparePacket:
-		if msg != nil {
-			return msg.Query
+		if _, err := strconv.Atoi(idx); err != nil {
+			return path
 		}
-	case *mysql.StmtExecutePacket:
-		if msg != nil && decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
-			return decodeCtx.StmtIDToQuery[msg.StatementID]
+		prefix = "body.parameters." + idx + ".value."
+		rest = tail
+	default:
+		return path
+	}
+	parts := strings.Split(rest, ".")
+	changed := false
+	for i, part := range parts {
+		if part == "$bin" || part == "$ts" || (prefix == "body.attributes." && i == len(parts)-1 && (part == "type" || part == "unsigned" || part == "value")) {
+			continue
+		}
+		key, bracket, hasBracket := strings.Cut(part, "[")
+		if key == "" {
+			continue
+		}
+		clean := sanitizeMetaName(key)
+		if clean != key {
+			if hasBracket {
+				parts[i] = clean + "[" + bracket
+			} else {
+				parts[i] = clean
+			}
+			changed = true
 		}
 	}
-	return ""
+	if !changed {
+		return path
+	}
+	return prefix + strings.Join(parts, ".")
 }

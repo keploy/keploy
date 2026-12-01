@@ -152,6 +152,8 @@ func hasPrefixFold(s, p string) bool {
 	return strings.EqualFold(s[:len(p)], p)
 }
 
+var errDialectExecutableComment = errors.New("statement contains dialect executable comment")
+
 // getQueryStructureCached is getQueryStructure memoized in querySigCache,
 // the signature as querySigOf keeps it. A signature is only compared with
 // another (and written by a debug line, a long one as its digest), so a
@@ -159,6 +161,9 @@ func hasPrefixFold(s, p string) bool {
 // compared with, and its entry still takes at most memoMaxBytes. A text
 // over half of it is hashed for each lookup.
 func getQueryStructureCached(sql string) (string, error) {
+	if hasDialectExecutableComment(sql) {
+		return "", errDialectExecutableComment
+	}
 	key := querySigKey(sql)
 	if v, ok := querySigCache.Get(key); ok {
 		return v, nil
@@ -4460,7 +4465,7 @@ func stripInertSQLComments(sql string) string {
 			// let the generic rules loose on the interior, and a "--" or "#" in
 			// there would run past the closing "*/" and swallow the rest of the
 			// statement.
-			if i+2 < len(sql) && (sql[i+2] == '!' || sql[i+2] == '+') {
+			if isExecutableSQLCommentAt(sql, i) || (i+2 < len(sql) && sql[i+2] == '+') {
 				if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
 					end := i + 2 + closeAt + 2
 					b.WriteString(sql[i:end])
@@ -4709,9 +4714,10 @@ func isSessionControlStatement(sql string) bool {
 
 // isLineCommentAt reports whether a MySQL line comment starts at sql[i].
 //
-// "#" always starts one. "--" starts one only when followed by whitespace or
-// end-of-input — bare "--x" is the double unary minus operator, so treating it
-// as a comment would silently delete half an expression.
+// "#" always starts one. "--" starts one only when followed by a space or
+// control character (byte <= 0x20 or 0x7f) or end-of-input — bare "--x" or
+// "5--'a'" is the double unary minus operator, so treating it as a comment
+// would drop part of an expression or flip quote parity.
 func isLineCommentAt(sql string, i int) bool {
 	if sql[i] == '#' {
 		return true
@@ -4719,7 +4725,63 @@ func isLineCommentAt(sql string, i int) bool {
 	if sql[i] != '-' || i+1 >= len(sql) || sql[i+1] != '-' {
 		return false
 	}
-	return i+2 >= len(sql) || strings.ContainsRune(sqlWhitespace, rune(sql[i+2]))
+	return i+2 >= len(sql) || sql[i+2] <= 0x20 || sql[i+2] == 0x7f
+}
+
+// isDialectExecutableSQLCommentAt reports whether sql[i:] starts a dialect
+// conditional executable comment of the form "/*<ASCII-letter>!...*/", such as
+// MariaDB's "/*M!...*/" or TiDB's "/*T!...*/". Vitess parses MySQL's "/*!...*/"
+// as SQL, but silently discards dialect forms as inert comments.
+func isDialectExecutableSQLCommentAt(sql string, i int) bool {
+	if i+3 >= len(sql) || sql[i] != '/' || sql[i+1] != '*' || sql[i+3] != '!' {
+		return false
+	}
+	c := sql[i+2]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// isExecutableSQLCommentAt reports whether sql[i:] starts any conditional
+// executable comment: MySQL's "/*!...*/" or a dialect form "/*<letter>!...*/".
+func isExecutableSQLCommentAt(sql string, i int) bool {
+	if i+2 >= len(sql) || sql[i] != '/' || sql[i+1] != '*' {
+		return false
+	}
+	return sql[i+2] == '!' || isDialectExecutableSQLCommentAt(sql, i)
+}
+
+// hasDialectExecutableComment reports whether sql contains a dialect executable
+// comment ("/*<letter>!") outside quoted strings, backtick identifiers, and
+// inert comments.
+func hasDialectExecutableComment(sql string) bool {
+	if !strings.Contains(sql, "/*") {
+		return false
+	}
+	n := len(sql)
+	for i := 0; i < n; {
+		c := sql[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			i = scanQuoted(sql, i, c)
+		case c == '/' && i+1 < n && sql[i+1] == '*':
+			if isDialectExecutableSQLCommentAt(sql, i) {
+				return true
+			}
+			if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
+				i += 2 + closeAt + 2
+			} else {
+				return false
+			}
+		case isLineCommentAt(sql, i):
+			if nl := strings.IndexByte(sql[i:], '\n'); nl >= 0 {
+				i += nl + 1
+			} else {
+				return false
+			}
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 func skipSQLWhitespace(sql string, i int) int {

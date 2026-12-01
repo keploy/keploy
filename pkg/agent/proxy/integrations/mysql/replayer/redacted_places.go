@@ -577,7 +577,7 @@ func scanSQLLiterals(sql string, kinds sqlTokenKinds) (out sqlLiterals, ok bool)
 			}
 			return out, true
 		case typ == sqlparser.COMMENT:
-			special = special || strings.HasPrefix(sql[at:], "/*!")
+			special = special || isExecutableSQLCommentAt(sql, at)
 			out.tokens = append(out.tokens, sqlToken{start: at, end: tkn.Pos, comment: true})
 		case kinds.literal[typ]:
 			if typ == sqlparser.BIT_LITERAL {

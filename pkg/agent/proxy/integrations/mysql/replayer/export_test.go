@@ -59,6 +59,26 @@ func MatchWithEngineForTest(ctx context.Context, logger *zap.Logger, req mysql.R
 	return resp, ok, missText, err
 }
 
+// liveSQLOf returns the SQL statement carried by msg (a QUERY's or PREPARE's
+// own, or an EXECUTE's prepared statement from decodeCtx).
+func liveSQLOf(msg any, decodeCtx *wire.DecodeContext) string {
+	switch msg := msg.(type) {
+	case *mysql.QueryPacket:
+		if msg != nil {
+			return msg.Query
+		}
+	case *mysql.StmtPreparePacket:
+		if msg != nil {
+			return msg.Query
+		}
+	case *mysql.StmtExecutePacket:
+		if msg != nil && decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
+			return decodeCtx.StmtIDToQuery[msg.StatementID]
+		}
+	}
+	return ""
+}
+
 // MatchShownForTest is MatchForTest that also returns the live statement
 // redacted by the miss's recorded places (miss.places.liveStatement), "" with
 // no miss, so external redacted-places tests can verify store/test isolation.

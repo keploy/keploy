@@ -30,6 +30,10 @@ func TestSQLLogShapeShowsNoLiteral(t *testing.T) {
 		{"SELECT '" + s, "SELECT ?"},
 		{"SELECT * FROM `users WHERE token = '" + s + "'", "SELECT * FROM `?"},
 		{`SELECT * FROM files WHERE dir = 'C:\' OR token = '` + s + `'`, "SELECT * FROM files WHERE dir = ?..."},
+		{"UPDATE users SET n = 5--'a\n', password = '" + s + "' WHERE id = 1", "UPDATE users SET n = ?--?, password = ? WHERE id = ?"},
+		{"SELECT 1 --\f" + s + "\nFROM dual --\v" + s, "SELECT ? -- ?\nFROM dual -- ?"},
+		{"UPDATE users SET name = 'n' /*M!100100 , note = 'a*/', password = '" + s + "' */ WHERE id = 1", "UPDATE users SET name = ? /*?*/..."},
+		{"UPDATE users SET name = 'n' /*T![x] , note = 'a*/', password = '" + s + "' */ WHERE id = 1", "UPDATE users SET name = ? /*?*/..."},
 	} {
 		if got := sqlLogShape(tc.sql); got != tc.want {
 			t.Errorf("sqlLogShape = %q, want %q", got, tc.want)
@@ -81,7 +85,7 @@ func TestLiveCommandShapeShowsNoBoundValue(t *testing.T) {
 		{&mysql.QueryPacket{Query: "DELETE FROM sessions WHERE token = '" + s + "'"}, "DELETE FROM sessions WHERE token = ?"},
 		{&mysql.StmtPreparePacket{Query: "UPDATE users SET pw = '" + s + "' WHERE id = ?"}, "UPDATE users SET pw = ? WHERE id = ?"},
 		{exec, "SELECT name FROM users WHERE api_key = ? AND org = ? (1 bound values)"},
-		{&mysql.StmtSendLongDataPacket{ParameterID: 0, Data: []byte(s)}, "(param 0, 21 streamed bytes)"},
+		{&mysql.StmtSendLongDataPacket{ParameterID: 0, Data: []byte(s)}, "(param 1, 21 streamed bytes)"},
 	} {
 		if got := liveCommandShape(tc.msg, dctx); got != tc.want {
 			t.Errorf("liveCommandShape = %q, want %q", got, tc.want)
