@@ -504,6 +504,22 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 5},
 			}},
 		},
+		{
+			name: "gRPC request content-type",
+			mock: &Mock{Name: "m-grpc-req", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("POST"), Headers: map[string]string{"content-type": "application/grpc"}},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "text/event-stream"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "gRPC response content-type with subtype",
+			mock: &Mock{Name: "m-grpc-resp", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("POST")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"Content-Type": "application/grpc+proto; charset=utf-8"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.mock.ValidateFault()
@@ -514,6 +530,16 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.wantErr)
 			}
 		})
+	}
+
+	// application/grpc-web is ordinary HTTP/2 framing, not gRPC, and remains allowed.
+	grpcWebMock := &Mock{Name: "m-grpc-web", Kind: HTTP2, Spec: MockSpec{
+		HTTP2Req:  &HTTP2Req{Method: Method("POST"), Headers: map[string]string{"content-type": "application/grpc-web+proto"}},
+		HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "application/grpc-web+proto"}},
+		Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+	}}
+	if err := grpcWebMock.ValidateFault(); err != nil {
+		t.Fatalf("grpc-web HTTP/2 after_head mock unexpectedly rejected: %v", err)
 	}
 }
 
