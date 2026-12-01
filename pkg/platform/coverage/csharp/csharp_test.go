@@ -14,28 +14,25 @@ func TestBuildCsharpCoverageCmd(t *testing.T) {
 		name       string
 		cmd        string
 		executable string
-		goos       string
 		want       string
 	}{
 		{
-			name:       "posix quotes output path with TESTSETID",
+			name:       "quotes output path with TESTSETID",
 			cmd:        "dotnet-coverage dotnet MyApp.dll",
 			executable: "dotnet-coverage",
-			goos:       "linux",
 			want:       `dotnet-coverage collect --output "target/${TESTSETID}.cobertura" --output-format cobertura dotnet MyApp.dll`,
 		},
 		{
-			name:       "windows avoids embedded double quotes for cmd /C",
-			cmd:        "dotnet-coverage dotnet MyApp.dll",
+			name:       "preserves quoted Windows app path with spaces",
+			cmd:        `dotnet-coverage dotnet "C:\My App\My App.dll"`,
 			executable: "dotnet-coverage",
-			goos:       "windows",
-			want:       `dotnet-coverage collect --output target/${TESTSETID}.cobertura --output-format cobertura dotnet MyApp.dll`,
+			want:       `dotnet-coverage collect --output "target/${TESTSETID}.cobertura" --output-format cobertura dotnet "C:\My App\My App.dll"`,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildCsharpCoverageCmd(tc.cmd, tc.executable, tc.goos)
+			got := buildCsharpCoverageCmd(tc.cmd, tc.executable)
 			if got != tc.want {
 				t.Fatalf("buildCsharpCoverageCmd() =\n  %q\nwant:\n  %q", got, tc.want)
 			}
@@ -67,7 +64,7 @@ func TestBuildCsharpCoverageCmdPOSIXShellSplitting(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmdStr := buildCsharpCoverageCmd("printargs dotnet MyApp.dll", "printargs", "linux")
+			cmdStr := buildCsharpCoverageCmd("printargs dotnet MyApp.dll", "printargs")
 			script := "printargs() { printf '%s\\n' \"$@\"; }; " + cmdStr
 			cmd := exec.Command("sh", "-c", script)
 			cmd.Dir = tmpDir

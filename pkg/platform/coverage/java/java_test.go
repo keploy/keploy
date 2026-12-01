@@ -35,12 +35,28 @@ func TestBuildJavaCoverageCmd(t *testing.T) {
 			want:            `java "-javaagent:/tmp/my dir/\$HOME/\"quoted\"` + "\\`cmd\\`" + `\\end/agent.jar=destfile=target/${TESTSETID}.exec" -jar app.jar`,
 		},
 		{
-			name:            "windows avoids embedded double quotes for cmd /C",
+			name:            "windows quotes javaagent with single backslashes",
 			cmd:             "java -jar app.jar",
 			executable:      "java",
 			jacocoAgentPath: `C:\jacoco\agent.jar`,
 			goos:            "windows",
-			want:            `java -javaagent:C:\jacoco\agent.jar=destfile=target/${TESTSETID}.exec -jar app.jar`,
+			want:            `java "-javaagent:C:\jacoco\agent.jar=destfile=target/${TESTSETID}.exec" -jar app.jar`,
+		},
+		{
+			name:            "windows quotes javaagent path with spaces without POSIX escapes",
+			cmd:             "java -jar app.jar",
+			executable:      "java",
+			jacocoAgentPath: `C:\Users\John Doe\My $Tools\jacoco agent.jar`,
+			goos:            "windows",
+			want:            `java "-javaagent:C:\Users\John Doe\My $Tools\jacoco agent.jar=destfile=target/${TESTSETID}.exec" -jar app.jar`,
+		},
+		{
+			name:            "windows strips stray double quotes from jacocoAgentPath",
+			cmd:             "java -jar app.jar",
+			executable:      "java",
+			jacocoAgentPath: `C:\Users\John "Doe"\agent.jar`,
+			goos:            "windows",
+			want:            `java "-javaagent:C:\Users\John Doe\agent.jar=destfile=target/${TESTSETID}.exec" -jar app.jar`,
 		},
 	}
 

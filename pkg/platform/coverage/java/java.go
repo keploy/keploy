@@ -73,10 +73,13 @@ func (j *Java) PreProcess(_ bool) (string, error) {
 func buildJavaCoverageCmd(cmd, executable, jacocoAgentPath, goos string) string {
 	var agentArg string
 	if goos == "windows" {
-		// On Windows, commands run via `cmd /C <userCmd>` without SysProcAttr.CmdLine,
-		// so Go escapes embedded double quotes as `\"`, which java.exe parses as literal
-		// quotes. Keep the argument unquoted on Windows to avoid breaking execution.
-		agentArg = fmt.Sprintf("-javaagent:%s=destfile=target/${TESTSETID}.exec", jacocoAgentPath)
+		// On Windows, ExecuteCommand runs userCmd via `cmd /S /C` with
+		// SysProcAttr.CmdLine, so double-quoted arguments reach java.exe verbatim.
+		// Avoid POSIX backslash escaping (`\\`, `\$`, `\``) because cmd.exe treats
+		// backslashes in Windows paths literally; strip any stray double quote
+		// since `"` is invalid in Windows file paths and would close the argument.
+		cleanPath := strings.ReplaceAll(jacocoAgentPath, `"`, "")
+		agentArg = fmt.Sprintf(`"-javaagent:%s=destfile=target/${TESTSETID}.exec"`, cleanPath)
 	} else {
 		agentArg = fmt.Sprintf(`"-javaagent:%s=destfile=target/${TESTSETID}.exec"`, escapePOSIXDoubleQuote(jacocoAgentPath))
 	}

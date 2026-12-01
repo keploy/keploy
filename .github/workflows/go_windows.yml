@@ -188,6 +188,13 @@ jobs:
         run: go test -count=1 -v -run "^(TestWindowsCmdLine|TestWindowsCmdArgsStillRedactSecrets|TestWindowsExecuteCommandPreservesQuotedArgv|TestWindowsExecuteCommandGoTestSkipRegex)$" ./utils/
         shell: cmd
 
+      # Java and C# coverage command quoting on Windows: both packages quote
+      # paths cleanly for cmd /S /C (including spaces in jacocoAgentPath and
+      # application paths) and verify argv round-tripping via utils.ExecuteCommand.
+      - name: Test Windows coverage command quoting (amd64)
+        run: go test -count=1 -v ./pkg/platform/coverage/java/ ./pkg/platform/coverage/csharp/
+        shell: cmd
+
       # The agent's start on Windows, which has no PTY: what the command
       # prints reaches the tee the CLI reads a failed start's reason from, and
       # with no tee the command prints to keploy's own console.
