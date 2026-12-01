@@ -3662,3 +3662,144 @@ func TestOutcomeContainsAnswersAsAScanOfTheText(t *testing.T) {
 	}
 	x.release()
 }
+
+// A coarse (>1ms) read of the application's clock made earlier in a client
+// test, where the previous test ended in the same second this test began and
+// its answer holds that second:
+//   - when this test proved the clock read in-scope — either Step 3 stepped
+//     aside on ownRead (an in-scope answer reading back an earlier in-scope
+//     coarse clock send) or an earlier in-scope send learned the coarse cut
+//     as its own clock read — Step 7 (SinceTestBegin) still decides the plain
+//     read from this test's begin instead of letting the prior test's
+//     same-second answer preempt it as another-scope;
+//   - negative guards MUST stay refused as another-scope (fail closed):
+//     (a) a non-clock value from the prior test's answer;
+//     (b) a coarse timestamp outside this test's [Began, At] window;
+//     (c) a fine (microsecond) timestamp from the prior test's answer;
+//     (d) a 1-millisecond timestamp (not coarser than 1ms);
+//     (e) a coarse timestamp with no in-scope answer/clock-read proof
+//     (either no earlier in-scope send, or one that was not a clock read).
+func TestOutcomeCoarseClockSinceBeginSurvivesSameSecondOutsideAnswer(t *testing.T) {
+	const p = "body.docs.msgs.0.delta.created_at.$numberLong"
+	secs := func(tm time.Time) string { return strconv.FormatInt(tm.Unix(), 10) }
+
+	// Prior test (test-1) ends in the same second that test-2 begins in both runs.
+	// Use non-round seconds (09:00:06 and 09:01:15) so neither falls on a minute
+	// or hour boundary.
+	r0 := oAt.Add(6300 * time.Millisecond)
+	f0 := oAt.Add(61*time.Second + 14800*time.Millisecond)
+	rAt, fAt := r0.Add(1900*time.Millisecond), f0.Add(2400*time.Millisecond)
+	rec, live := secs(r0.Add(50*time.Millisecond)), secs(f0.Add(50*time.Millisecond))
+
+	baseWin := func() *Window {
+		w := iWin(rAt, fAt, 100*time.Millisecond)
+		w.Rec.Began, w.F.Began = r0, f0
+		return w
+	}
+	scopeOf := func(m string) Scope {
+		if m == "mock-700" {
+			return ScopeTest("test-1")
+		}
+		return ScopeTest("test-2")
+	}
+	outsideAns := func(rVal, fVal string) Raw {
+		// Recorded 200ms before test-2 began (still inside the same 1s epoch).
+		before := oAt.Sub(r0.Add(-200 * time.Millisecond))
+		return oAnswer("mock-700", before, rVal).ServedAs(1).ServedLive(oAnswer("mock-700", before, fVal))
+	}
+	inScopeAns := func(rVal, fVal string) Raw {
+		// Recorded after mock-826 (r0+100ms) and before mock-857 (r0+1900ms).
+		before := oAt.Sub(r0.Add(800 * time.Millisecond))
+		return oAnswer("mock-855", before, rVal).ServedAs(2).ServedLive(oAnswer("mock-855", before, fVal))
+	}
+	inScopeSend := func(rVal, fVal string, typ Type, clock bool) Earlier {
+		e := iSent("mock-826", r0.Add(100*time.Millisecond), "body.docs.msgs.0.testsuite.created_at.$numberLong", typ, rVal, fVal)
+		e.Seen[0].Clock = clock
+		return e
+	}
+	makeCall := func(typ Type, rVal, fVal string, w *Window, sent []Earlier, raws []Raw) Decision {
+		t.Helper()
+		in := iCall(p, typ, rVal, fVal, rAt, fAt, w, sent, raws)
+		in.Drifts = oClientDrifts()
+		in.Scope = scopeOf
+		return oWord(t, Decide(in), rVal, fVal)
+	}
+
+	// Positive row 1: ownRead (in-scope answer mock-855 reading back earlier
+	// in-scope coarse clock send mock-826) beside same-second outside answer mock-700.
+	d := makeCall(Number, rec, live, baseWin(),
+		[]Earlier{inScopeSend(rec, live, Number, true)},
+		[]Raw{outsideAns(rec, live), inScopeAns(rec, live)})
+	iClock(t, "ownRead coarse second beside same-second outside answer", d)
+	if d.Clock == nil || d.Clock.Since != models.SinceTestBegin {
+		t.Errorf("ownRead coarse second: clock=%+v line=%q; want SinceTestBegin", d.Clock, d.Line)
+	}
+
+	// Positive row 2: earlier in-scope coarse clock send mock-826 without
+	// in-scope readback answer, beside same-second outside answer mock-700.
+	d = makeCall(Number, rec, live, baseWin(),
+		[]Earlier{inScopeSend(rec, live, Number, true)},
+		[]Raw{outsideAns(rec, live)})
+	iClock(t, "in-scope coarse clock send beside same-second outside answer", d)
+	if d.Clock == nil || d.Clock.Since != models.SinceTestBegin {
+		t.Errorf("in-scope coarse clock send: clock=%+v; want SinceTestBegin", d.Clock)
+	}
+
+	// Positive row 3: cutOnly ownRead (typed second beside an in-scope answer
+	// holding a finer UnixNano of the same second inside a name, with no
+	// earlier coarse send) beside same-second outside answer mock-700.
+	rName := "[E2E] x-" + iEpochNs(r0.Add(50*time.Millisecond))
+	fName := "[E2E] x-" + iEpochNs(f0.Add(50*time.Millisecond))
+	rTyped := InstantLeaf(p, p, r0.Add(50*time.Millisecond), time.Second).Value
+	fTyped := InstantLeaf(p, p, f0.Add(50*time.Millisecond), time.Second).Value
+	d = makeCall(Instant, rTyped, fTyped, baseWin(),
+		nil,
+		[]Raw{outsideAns(rec, live), inScopeAns(rName, fName)})
+	iClock(t, "cutOnly ownRead coarse second beside same-second outside answer", d)
+	if d.Clock == nil || d.Clock.Since != models.SinceTestBegin {
+		t.Errorf("cutOnly ownRead coarse second: clock=%+v line=%q; want SinceTestBegin", d.Clock, d.Line)
+	}
+
+	// Negative guard (a): non-clock value from prior test's answer stays another-scope.
+	d = makeCall(String, "7a91c2b0", "9f02d4e1", baseWin(),
+		nil,
+		[]Raw{outsideAns("7a91c2b0", "9f02d4e1")})
+	oRefused(t, "non-clock value from prior test's answer", d, RefusalAnotherScope, "mock-700")
+
+	// Negative guard (b): coarse timestamp outside test-2's [Began, At] window stays another-scope.
+	lateBegin := baseWin()
+	lateBegin.F.Began = f0.Add(time.Second)
+	d = makeCall(Number, rec, live, lateBegin,
+		[]Earlier{inScopeSend(rec, live, Number, true)},
+		[]Raw{outsideAns(rec, live)})
+	oRefused(t, "coarse second before round F's test begin", d, RefusalAnotherScope, "mock-700")
+
+	// Negative guard (c): fine (microsecond) timestamp from prior test's answer stays another-scope.
+	rMicro, fMicro := iMicro(r0.Add(50*time.Millisecond)), iMicro(f0.Add(50*time.Millisecond))
+	d = makeCall(String, rMicro, fMicro, baseWin(),
+		nil,
+		[]Raw{outsideAns(rMicro, fMicro)})
+	oRefused(t, "fine microsecond timestamp from prior test's answer", d, RefusalAnotherScope, "mock-700")
+
+	// Negative guard (d): 1-millisecond timestamp (not >1ms) stays another-scope
+	// even with an earlier in-scope clock send.
+	rMs, fMs := iEpochMs(r0.Add(50*time.Millisecond)), iEpochMs(f0.Add(50*time.Millisecond))
+	d = makeCall(Number, rMs, fMs, baseWin(),
+		[]Earlier{inScopeSend(rMs, fMs, Number, true)},
+		[]Raw{outsideAns(rMs, fMs)})
+	oRefused(t, "1-millisecond timestamp beside outside answer", d, RefusalAnotherScope, "mock-700")
+
+	// Negative guard (e1): coarse timestamp with NO in-scope answer and NO
+	// earlier in-scope send stays another-scope even in the same second.
+	d = makeCall(Number, rec, live, baseWin(),
+		nil,
+		[]Raw{outsideAns(rec, live)})
+	oRefused(t, "coarse second with no in-scope proof", d, RefusalAnotherScope, "mock-700")
+
+	// Negative guard (e2): coarse timestamp whose earlier in-scope send was
+	// NOT a clock read (and no ownRead) stays another-scope.
+	d = makeCall(Number, rec, live, baseWin(),
+		[]Earlier{inScopeSend(rec, live, Number, false)},
+		[]Raw{outsideAns(rec, live)})
+	oRefused(t, "coarse second with non-clock earlier send", d, RefusalAnotherScope, "mock-700")
+}

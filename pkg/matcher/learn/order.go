@@ -2893,7 +2893,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// source keploy can bind, and where the call's own window holds the
 	// read, it is that read (5), as main reads it; so is a client test's
 	// read since its begin (7).
-	cutOnly := len(heldWhere(hs, func(h instantHold) bool {
+	cutOnly := len(answers) > 0 && len(heldWhere(hs, func(h instantHold) bool {
 		return answer(h) && !h.fr && c.rm != nil && dc.cutOfFinerOnly(h.p.t.rec, h.p.t.live, r, *c.rm)
 	})) == len(answers)
 	ownRead := cutOnly && windowRead()
@@ -3145,7 +3145,51 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	if inWindow {
 		return dc.clock(path, at, n, *c, off, "a read of the application's clock its call's window holds in both runs", copies(false) != nil)
 	}
+
+	// Step 7 helper: plain read since the test's begin (client tests).
+	trySinceBegin := func(hasOutside bool) (Decision, bool) {
+		if !dc.dr.clientTests || c.rm == nil || c.lm == nil || cutWhy != "" {
+			return Decision{}, false
+		}
+		wb := dc.in.Window.sinceBegin()
+		if wb == nil || !wb.holdsRead(*c.rm, *c.lm, zone) {
+			return Decision{}, false
+		}
+		enc := max(c.rm.res, c.lm.res)
+		off := models.ClockOffset{Res: enc}
+		ln, sok := clockSinceBegin(Learned{Kind: KindClockOffset, Offset: &off})
+		if !sok || ln.Offset == nil {
+			return Decision{}, false
+		}
+		switch g, uncompared := dc.offsetGuard(path, *ln.Offset, enc, wb); {
+		case uncompared:
+			if hasOutside {
+				return Decision{}, false
+			}
+			return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path))), true
+		case g == "":
+			return dc.clock(path, at, n, *c, *ln.Offset, "a read of the application's clock made since its test began in both runs, before its call's window", false), true
+		}
+		return Decision{}, false
+	}
+
+	coarse := copies(false)
+	clockSrc := func(src []evPlace) bool {
+		return earliest(src).clock && (c.rm == nil || c.lm == nil || max(c.rm.res, c.lm.res) > time.Millisecond)
+	}
+	// A coarse (>1ms) gaveRefusal from another test's answer may be a
+	// same-second collision when the prior test ended in the same second this
+	// test began. Where this scope already proved the read in-scope — either
+	// step 3 stepped aside on ownRead (expecting steps 5 or 7) or an earlier
+	// in-scope send learned this coarse cut as its own clock read (clockSrc) —
+	// let step 7 (SinceTestBegin) decide the plain read from this test's begin
+	// before falling back to gaveRefusal.
 	if gaveRefusal != nil {
+		if (ownRead || len(coarse) > 0 && clockSrc(coarse)) && c.rm != nil && c.lm != nil && max(c.rm.res, c.lm.res) > time.Millisecond {
+			if d, ok := trySinceBegin(true); ok {
+				return d
+			}
+		}
 		return *gaveRefusal
 	}
 
@@ -3160,7 +3204,6 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// first (a BSON date's place holds its raw milliseconds, not the text
 	// its leaf writes), and with none it goes on to step 7 too; a text or
 	// number is held by its text alone.
-	coarse := copies(false)
 	const copiedWhy = ": the same moment, at a millisecond or coarser, was sent before the call in both runs and its own window does not hold it: one read, copied"
 	exact := func(h, m moment) bool { return h.key == m.key && h.res == m.res }
 	sameText := slices.DeleteFunc(slices.Clone(coarse), func(p evPlace) bool {
@@ -3169,9 +3212,6 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		}
 		return !asText(p.t.rec, r) || !asText(p.t.live, l)
 	})
-	clockSrc := func(src []evPlace) bool {
-		return earliest(src).clock && (c.rm == nil || c.lm == nil || max(c.rm.res, c.lm.res) > time.Millisecond)
-	}
 	if len(sameText) > 0 && !clockSrc(sameText) {
 		return dc.copied(path, at, n, *c, sameText, copiedWhy)
 	}
@@ -3186,19 +3226,8 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// or dropped, within that span, so main's learn step takes only a plain
 	// read there. A reading or guard that declines it leaves step 8 as it
 	// was.
-	if dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
-		if wb := dc.in.Window.sinceBegin(); wb != nil && wb.holdsRead(*c.rm, *c.lm, zone) {
-			enc := max(c.rm.res, c.lm.res)
-			off := models.ClockOffset{Res: enc}
-			if ln, sok := clockSinceBegin(Learned{Kind: KindClockOffset, Offset: &off}); sok && ln.Offset != nil {
-				switch g, uncompared := dc.offsetGuard(path, *ln.Offset, enc, wb); {
-				case uncompared:
-					return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path)))
-				case g == "":
-					return dc.clock(path, at, n, *c, *ln.Offset, "a read of the application's clock made since its test began in both runs, before its call's window", false)
-				}
-			}
-		}
+	if d, ok := trySinceBegin(false); ok {
+		return d
 	}
 
 	if !provedClock && !dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
