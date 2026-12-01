@@ -173,10 +173,14 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
 			}
 			if h.takeOpenAtStopSlot(openAtStopKey) {
+				stopAt, _ := sess.RecordingStopAt()
+				if stopAt.IsZero() {
+					stopAt, _ = streamEndedStopAt(sess)
+				}
 				if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
 					Req:              finalReq,
 					ReqTimestampMock: reqTs,
-					ResTimestampMock: reqTs,
+					ResTimestampMock: openAtStopResTimestamp(reqTs, reqTs, stopAt),
 					ReqClock:         reqClock,
 					Fault:            fault,
 				}, destPort, reqTs); recErr != nil {
@@ -303,10 +307,18 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 								return nil
 							}
 						}
+						resAt := reqTs
+						if fault.OpenAtStop {
+							stopAt, _ := streamEndedStopAt(sess)
+							if stopAt.IsZero() {
+								stopAt, _ = sess.RecordingStopAt()
+							}
+							resAt = openAtStopResTimestamp(reqTs, reqTs, stopAt)
+						}
 						return h.recordFault(ctx, sess, logger, &FinalHTTP{
 							Req:              finalReq,
 							ReqTimestampMock: reqTs,
-							ResTimestampMock: reqTs,
+							ResTimestampMock: resAt,
 							ReqClock:         reqClock,
 							Fault:            fault,
 						}, destPort, reqTs)
@@ -375,6 +387,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 						if !gotLastWritten.IsZero() {
 							resAt = gotLastWritten
 						}
+						resAt = openAtStopResTimestamp(reqTs, resAt, stopAt)
 						if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
 							Req:              finalReq,
 							Resp:             append([]byte(nil), finalResp...),
@@ -522,6 +535,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					openAtStopSkipped++
 					return nil
 				}
+				if !gotLastWritten.IsZero() {
+					resTs = gotLastWritten
+				}
+				resTs = openAtStopResTimestamp(reqTs, resTs, stopAt)
 				fault = f
 			}
 		}
@@ -911,6 +928,24 @@ func streamEndedByStop(sess *supervisor.Session) bool {
 // EndAtStop with no earlier NoteStop instant (for example, an application that
 // exited on its own before NotifyGracefulShutdown), the capture instant of the
 // client's end (Session.ClientEndAt) is used — never the parser's wall clock.
+// openAtStopResTimestamp returns the response timestamp for an OpenAtStop mock.
+// Because the exchange was still open when the recording stopped, its response
+// had not ended before stopAt (or before the last response write or the
+// request). Keeping ResTimestampMock >= max(lastResTs, stopAt, reqTs) reflects
+// the true open span and prevents Res < Req inversions (which
+// pkg.LeaveOutAnsweredBeforeAsked drops at replay) if the request timestamp is
+// clamped forward by supervisor.Session.enforceReqMonotonic.
+func openAtStopResTimestamp(reqTs, lastResTs, stopAt time.Time) time.Time {
+	res := lastResTs
+	if res.IsZero() || (!reqTs.IsZero() && res.Before(reqTs)) {
+		res = reqTs
+	}
+	if !stopAt.IsZero() && (res.IsZero() || res.Before(stopAt)) {
+		res = stopAt
+	}
+	return res
+}
+
 func streamEndedStopAt(sess *supervisor.Session) (time.Time, bool) {
 	if !streamEndedByStop(sess) {
 		return time.Time{}, false
