@@ -252,7 +252,7 @@ jobs:
       # serveTreeListener live routing (including IPV6_V6ONLY non-match and
       # unnamed-caller warnings). Runs with no elevation.
       - name: Test Windows listener ownership, lineage, and shared winproc helpers (amd64)
-        run: go test -count=1 ./pkg/agent/winproc/ && go test -count=1 -run "^(TestWindowsListenerOwnerFindsThisProcessPassively|TestWindowsListenerOwnerRespectsIPv6Only|TestWindowsDescendsChildGrandchildAndProgramOf|TestWindowsServeTreeListenerRoutesChildAppToLiveHandler|TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest)$" ./pkg/agent/proxy/
+        run: go test -count=1 ./pkg/agent/winproc/ && go test -count=1 -run "^(TestWindowsListenerOwnerFindsThisProcessPassively|TestWindowsListenerOwnerRespectsIPv6Only|TestWindowsDescendsChildGrandchildAndProgramOf|TestWindowsServeTreeListenerRoutesChildAppToLiveHandler|TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest|TestUnnamedCallerGuidancePerOS)$" ./pkg/agent/proxy/
         shell: cmd
 
       # The proxy's count of its accepts on Windows. listenerDrops is 0 here:
