@@ -85,9 +85,11 @@ func ctrlBreakFromItsConsole(pid uint32) error {
 
 func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kind CmdType, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration, stdin []byte, extraEnv []string, opts ...ExecOption) CmdError {
 	o := execOptionsOf(opts)
-	// On Windows, commands are typically executed via 'cmd /C' or 'powershell -Command'
-	// to handle complex shell-like logic in 'userCmd'. 'cmd /C' is the most robust default.
-	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
+	// On Windows, commands are executed via 'cmd /S /C' with SysProcAttr.CmdLine
+	// so Go's os/exec does not backslash-escape embedded double quotes in userCmd.
+	// cmd.exe does not unescape \", which would otherwise pass literal quote
+	// characters to the child process (breaking flags like `go test -skip "^(A|B)$"`).
+	cmd := exec.CommandContext(ctx, "cmd", "/S", "/C", userCmd)
 
 	// Set the custom cancel function for the command
 	cmd.Cancel = cancel(cmd)
@@ -105,11 +107,15 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// Use Windows-specific system call attributes.
 	// CREATE_NEW_PROCESS_GROUP helps ensure that when the process is terminated
 	// (usually via a job object managed by the Go runtime on context cancellation),
-	// the entire process tree started by 'cmd /C' is terminated, mimicking the
+	// the entire process tree started by 'cmd /S /C' is terminated, mimicking the
 	// effect of Setpgid on Linux.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	// CmdLine bypasses os/exec's Windows argv quoting so cmd.exe's /S /C strips
+	// only the outer quotes and preserves all inner quotes in userCmd verbatim.
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
+	cmd.SysProcAttr.CmdLine = windowsCmdLine(userCmd)
 
 	// When in-memory compose content is provided, pipe it via stdin.
 	if len(stdin) > 0 {
