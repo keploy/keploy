@@ -514,6 +514,17 @@ func HTTP2AfterHeadFaultEnacted() bool {
 	return ok
 }
 
+// isGRPCContentType reports whether ct identifies gRPC framing
+// ("application/grpc" or "application/grpc+...", ignoring case, surrounding
+// whitespace, and ";"-parameters; deliberately excluding "application/grpc-web").
+func isGRPCContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return ct == "application/grpc" || strings.HasPrefix(ct, "application/grpc+")
+}
+
 // validateHTTP2AfterHeadFault validates the recorded HTTP/2 head and optional
 // partial body bytes on an open_at_stop after_head mock, matching the replay
 // server's contract so malformed mocks fail closed on load.
@@ -530,6 +541,16 @@ func (m *Mock) validateHTTP2AfterHeadFault() error {
 		method := string(m.Spec.HTTP2Req.Method)
 		if strings.EqualFold(method, "HEAD") || strings.EqualFold(method, "CONNECT") {
 			return fmt.Errorf("HTTP/2 open_at_stop after_head cannot hold a body stream for %s requests", method)
+		}
+		for k, v := range m.Spec.HTTP2Req.Headers {
+			if strings.EqualFold(k, "content-type") && isGRPCContentType(v) {
+				return fmt.Errorf("HTTP/2 open_at_stop after_head rejects gRPC request content-type %q", v)
+			}
+		}
+	}
+	for k, v := range resp.Headers {
+		if strings.EqualFold(k, "content-type") && isGRPCContentType(v) {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head rejects gRPC response content-type %q", v)
 		}
 	}
 	if f.BodyBytes < 0 {
