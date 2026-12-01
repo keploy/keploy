@@ -30,10 +30,13 @@ type startupWireTee struct {
 	done    bool
 }
 
-// beginStartupWireTee claims the once-per-(staging epoch, mock name) wire log
-// slot when db implements integrations.StartupServeTracker and stub is a
-// startup serve. When not claimed (non-startup mock, already logged in this
-// staging epoch, or INFO disabled), returns (nil, conn) with zero allocations.
+// beginStartupWireTee claims the active wire log slot for stub when db
+// implements integrations.StartupServeTracker and stub is a startup serve not
+// yet completely logged (or currently in flight) in this staging epoch. When
+// not claimed (non-startup mock, already completely logged in this epoch,
+// already in flight, or INFO disabled), returns (nil, conn) with zero
+// allocations. Callers must call finish(complete) once the write finishes or
+// fails so incomplete writes release the claim for subsequent retries.
 func beginStartupWireTee(db integrations.MockMemDb, conn net.Conn, stub *models.Mock) (*startupWireTee, net.Conn) {
 	if db == nil || stub == nil || stub.Name == "" {
 		return nil, conn

@@ -137,13 +137,23 @@ type MockManager struct {
 	// Read lock-free alongside startupNames so startup mock logging classifies
 	// serves into "startup_section" vs "boot" phase.
 	bootPhase atomic.Bool
-	// startupLoggedMu is a LEAF lock guarding startupLogged (keyed by
-	// stagingEpoch, also cleared on ResetForReplaySession) so both HTTP wire
-	// logging ("startup mock served") and non-HTTP consume logging ("startup
-	// mock matched") emit at most one INFO line per (staging epoch, mock name).
-	startupLoggedMu    sync.Mutex
-	startupLoggedEpoch uint64
-	startupLogged      map[string]struct{}
+	// startupLoggedMu is a LEAF lock guarding startup log deduplication state
+	// (keyed by stagingEpoch, also cleared on ResetForReplaySession):
+	//   - startupLogged: mocks permanently logged in this epoch (a non-HTTP
+	//     "startup mock matched" line, or an HTTP/1 "startup mock served" write
+	//     that finished with complete=true).
+	//   - startupWireInFlight: HTTP/1 mock names currently being written by a
+	//     claimed startupWireTee (prevents concurrent duplicate wire logs and
+	//     is released in LogStartupWireServed).
+	//   - startupWireIncomplete: count of incomplete (complete=false) HTTP/1
+	//     wire logs emitted per mock name in this epoch, capped at
+	//     startupWireIncompleteMax so a reset storm cannot flood INFO logs
+	//     while still allowing a subsequent retry to claim and log complete=true.
+	startupLoggedMu       sync.Mutex
+	startupLoggedEpoch    uint64
+	startupLogged         map[string]struct{}
+	startupWireInFlight   map[string]struct{}
+	startupWireIncomplete map[string]int
 	// startupShared is set while the startup tier may hold the session tier's
 	// own mocks — after a staging that filed them in both (see mirrorStartup)
 	// — and clear otherwise, so session updates pay for mirroring only then.
@@ -949,6 +959,8 @@ func (m *MockManager) ResetForReplaySession() {
 	m.bootPhase.Store(false)
 	m.startupLoggedMu.Lock()
 	m.startupLogged = nil
+	m.startupWireInFlight = nil
+	m.startupWireIncomplete = nil
 	m.startupLoggedMu.Unlock()
 	m.unfilteredStaged.Store(false)
 	m.unfilteredDeleted.Store(false)
@@ -6335,6 +6347,11 @@ const (
 	// (< 1 KiB) to avoid creating a confirmation oracle for tokens, OTPs, DNS
 	// answers, or auth payloads. Byte lengths are always logged.
 	startupDigestMinBytes int64 = 1024
+	// startupWireIncompleteMax caps how many incomplete (complete=false) HTTP/1
+	// wire logs are emitted per (staging epoch, mock name) so a client reset
+	// storm cannot flood INFO logs while still allowing a later complete=true
+	// retry to claim and log.
+	startupWireIncompleteMax = 3
 )
 
 // startupServePhase reports whether a serve of the named mock belongs to the
@@ -6363,10 +6380,20 @@ func (m *MockManager) startupServePhase(name string) (string, bool) {
 	return "", false
 }
 
+// resetStartupLogStateLocked initializes or resets the per-epoch startup log
+// maps when the staging epoch advances or after ResetForReplaySession. Caller
+// must hold m.startupLoggedMu.
+func (m *MockManager) resetStartupLogStateLocked(epoch uint64) {
+	m.startupLoggedEpoch = epoch
+	m.startupLogged = make(map[string]struct{})
+	m.startupWireInFlight = make(map[string]struct{})
+	m.startupWireIncomplete = make(map[string]int)
+}
+
 // claimStartupLog atomically claims the once-per-(staging epoch, name) INFO
-// log slot when name is a startup serve. Uses startupLoggedMu (a pure leaf
-// lock) so it is safe to invoke from observeServed/observeServedCopy even while
-// exact serving holds roundLock.
+// log slot when name is a startup serve for non-HTTP/1 mocks ("startup mock
+// matched"). Uses startupLoggedMu (a pure leaf lock) so it is safe to invoke
+// from observeServed/observeServedCopy even while exact serving holds roundLock.
 func (m *MockManager) claimStartupLog(name string) (string, bool) {
 	phase, isStartup := m.startupServePhase(name)
 	if !isStartup {
@@ -6376,8 +6403,7 @@ func (m *MockManager) claimStartupLog(name string) (string, bool) {
 	m.startupLoggedMu.Lock()
 	defer m.startupLoggedMu.Unlock()
 	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
-		m.startupLogged = make(map[string]struct{})
-		m.startupLoggedEpoch = epoch
+		m.resetStartupLogStateLocked(epoch)
 	}
 	if _, already := m.startupLogged[name]; already {
 		return "", false
@@ -6387,22 +6413,63 @@ func (m *MockManager) claimStartupLog(name string) (string, bool) {
 }
 
 // ClaimStartupWireLog implements integrations.StartupServeTracker: atomically
-// checks whether name is a startup serve in the current staging epoch and
-// claims the once-per-(staging epoch, name) logging slot for wire-writing
-// parsers (HTTP/1, HTTP/2).
+// checks whether name is a startup serve in the current staging epoch and, if
+// no complete write has been logged yet and no wire write for name is currently
+// in flight, claims the active wire logging slot for the HTTP/1 parser.
 func (m *MockManager) ClaimStartupWireLog(name string) (string, bool) {
 	if m == nil || m.logger == nil || !m.logger.Core().Enabled(zap.InfoLevel) {
 		return "", false
 	}
-	return m.claimStartupLog(name)
+	phase, isStartup := m.startupServePhase(name)
+	if !isStartup {
+		return "", false
+	}
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	defer m.startupLoggedMu.Unlock()
+	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
+		m.resetStartupLogStateLocked(epoch)
+	}
+	if _, already := m.startupLogged[name]; already {
+		return "", false
+	}
+	if _, active := m.startupWireInFlight[name]; active {
+		return "", false
+	}
+	m.startupWireInFlight[name] = struct{}{}
+	return phase, true
 }
 
-// LogStartupWireServed implements integrations.StartupServeTracker: emits the
-// structured INFO line "startup mock served" at response write completion with
-// exact wire byte count, completion status, and (when writtenBytes >= 1 KiB)
-// the wire SHA-256 digest.
+// LogStartupWireServed implements integrations.StartupServeTracker: releases
+// the active in-flight claim for name and emits the structured INFO line
+// "startup mock served" at HTTP/1 response write completion with exact wire
+// byte count, completion status, and (when writtenBytes >= 1 KiB) the wire
+// SHA-256 digest. A complete=true write permanently seals name for the current
+// staging epoch; a complete=false write (client reset / write error) releases
+// the claim so a subsequent retry can still claim and log the first
+// complete=true write, while bounding incomplete INFO emissions to
+// startupWireIncompleteMax per (epoch, name).
 func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
-	if m == nil || m.logger == nil || name == "" {
+	if m == nil || name == "" {
+		return
+	}
+	shouldEmit := true
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	if m.startupLogged != nil && m.startupLoggedEpoch == epoch {
+		delete(m.startupWireInFlight, name)
+		if complete {
+			m.startupLogged[name] = struct{}{}
+		} else {
+			if m.startupWireIncomplete[name] < startupWireIncompleteMax {
+				m.startupWireIncomplete[name]++
+			} else {
+				shouldEmit = false
+			}
+		}
+	}
+	m.startupLoggedMu.Unlock()
+	if !shouldEmit || m.logger == nil {
 		return
 	}
 	ce := m.logger.Check(zap.InfoLevel, "startup mock served")

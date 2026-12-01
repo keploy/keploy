@@ -1017,3 +1017,291 @@ func TestStartupMockServedInfoLog_BareManagerAndRefusedConsumeSilent(t *testing.
 		t.Fatal("HoldToRound wrapper does not implement integrations.StartupServeTracker")
 	}
 }
+
+// sendHTTPThroughPartialFail drives one HTTP/1 serve against db through a
+// partialFailConn that cuts the response at cutAt bytes with a reset error,
+// returning the partial wire bytes delivered to the client.
+func sendHTTPThroughPartialFail(t *testing.T, logger *zap.Logger, db integrations.MockMemDb, rawReq string, cutAt int) []byte {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	pfc := &partialFailConn{Conn: serverConn, maxWrite: cutAt, failErr: errors.New("connection reset by peer")}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	h := httpint.New(logger)
+	done := make(chan error, 1)
+	go func() {
+		defer func() { _ = serverConn.Close() }()
+		done <- h.MockOutgoing(ctx, pfc, &models.ConditionalDstCfg{Addr: "127.0.0.1:80"}, db, models.OutgoingOptions{})
+	}()
+
+	if _, err := io.WriteString(clientConn, rawReq); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	gotPartial, _ := io.ReadAll(clientConn)
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("MockOutgoing did not return after write error")
+	}
+	if len(gotPartial) != cutAt {
+		t.Fatalf("client read %d partial bytes, want %d", len(gotPartial), cutAt)
+	}
+	return gotPartial
+}
+
+func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	tTest1 := t0.Add(2 * time.Minute)
+	bigBody := strings.Repeat("retry-boot-config-payload-", 400) // ~10.4 KiB
+	const (
+		cutAt  = 2048
+		rawReq = "GET /v1/config HTTP/1.1\r\nHost: cfg.internal\r\n\r\n"
+	)
+
+	newBootMock := func(name string) *models.Mock {
+		m := &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(2 * time.Second),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.internal/v1/config",
+					Header:     map[string]string{"Host": "cfg.internal"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header: map[string]string{
+						"Content-Type":   "text/plain",
+						"Content-Length": strconv.Itoa(len(bigBody)),
+					},
+					Body: bigBody,
+				},
+			},
+		}
+		m.DeriveLifetime()
+		return m
+	}
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			t.Run("reset_then_good_retry_then_third_silent", func(t *testing.T) {
+				core, logs := observer.New(zap.InfoLevel)
+				logger := zap.New(core)
+
+				m := newBootMock("mock-boot-retry-once")
+				mm := NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SeedStartupCutoff(tTest1)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
+				if proven == "1" {
+					mm.ServeExactPool("boot", []string{m.Name})
+				}
+
+				partialWire := sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+				fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+
+				entries := logs.FilterMessage("startup mock served").All()
+				if len(entries) != 2 {
+					t.Fatalf("got %d 'startup mock served' INFO logs, want 2 (1 complete=false + 1 complete=true): %+v", len(entries), entries)
+				}
+				c0 := entries[0].ContextMap()
+				if c0["name"] != m.Name || c0["phase"] != "boot" || c0["complete"] != false ||
+					c0["written_bytes"] != int64(cutAt) || c0["wire_digest"] != sha256Prefixed(partialWire) {
+					t.Fatalf("first (reset) log mismatch: got %+v, want complete=false written_bytes=%d digest=%s",
+						c0, cutAt, sha256Prefixed(partialWire))
+				}
+				c1 := entries[1].ContextMap()
+				if c1["name"] != m.Name || c1["phase"] != "boot" || c1["complete"] != true ||
+					c1["written_bytes"] != int64(len(fullWire)) || c1["wire_digest"] != sha256Prefixed(fullWire) {
+					t.Fatalf("second (retry) log mismatch: got %+v, want complete=true written_bytes=%d digest=%s",
+						c1, len(fullWire), sha256Prefixed(fullWire))
+				}
+			})
+
+			t.Run("five_resets_bounded_to_three_then_good_retry_logs", func(t *testing.T) {
+				core, logs := observer.New(zap.InfoLevel)
+				logger := zap.New(core)
+
+				m := newBootMock("mock-boot-reset-storm")
+				mm := NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SeedStartupCutoff(tTest1)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, tTest1.Add(time.Hour))
+				if proven == "1" {
+					mm.ServeExactPool("boot", []string{m.Name})
+				}
+
+				var partialWire []byte
+				for i := 0; i < 5; i++ {
+					partialWire = sendHTTPThroughPartialFail(t, logger, mm, rawReq, cutAt)
+				}
+				if got := logs.FilterMessage("startup mock served").All(); len(got) != 3 {
+					t.Fatalf("5 consecutive resets emitted %d INFO logs, want 3 (bounded)", len(got))
+				}
+
+				fullWire := sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+				_ = sendHTTPThroughMockOutgoing(t, logger, mm, rawReq)
+
+				entries := logs.FilterMessage("startup mock served").All()
+				if len(entries) != 4 {
+					t.Fatalf("got %d total 'startup mock served' INFO logs, want 4 (3 complete=false + 1 complete=true): %+v", len(entries), entries)
+				}
+				for i := 0; i < 3; i++ {
+					c := entries[i].ContextMap()
+					if c["name"] != m.Name || c["complete"] != false ||
+						c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(partialWire) {
+						t.Fatalf("incomplete log[%d] mismatch: %+v", i, c)
+					}
+				}
+				cFinal := entries[3].ContextMap()
+				if cFinal["name"] != m.Name || cFinal["phase"] != "boot" || cFinal["complete"] != true ||
+					cFinal["written_bytes"] != int64(len(fullWire)) || cFinal["wire_digest"] != sha256Prefixed(fullWire) {
+					t.Fatalf("final complete log mismatch: got %+v, want complete=true written_bytes=%d digest=%s",
+						cFinal, len(fullWire), sha256Prefixed(fullWire))
+				}
+			})
+		})
+	}
+
+	t.Run("concurrent_inflight_dedup_and_reset_clears_state", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.bootPhase.Store(true)
+
+		phase, ok := mm.ClaimStartupWireLog("mock-conc")
+		if !ok || phase != startupPhaseBoot {
+			t.Fatalf("initial ClaimStartupWireLog got (%q, %v), want (%q, true)", phase, ok, startupPhaseBoot)
+		}
+		// Second concurrent claim while first write is in flight must be rejected.
+		if _, ok2 := mm.ClaimStartupWireLog("mock-conc"); ok2 {
+			t.Fatal("concurrent ClaimStartupWireLog succeeded while first write was in flight")
+		}
+		// Failing the first write releases the in-flight claim.
+		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phase, 2048, "sha256:part", false)
+		phase2, okRetry := mm.ClaimStartupWireLog("mock-conc")
+		if !okRetry || phase2 != startupPhaseBoot {
+			t.Fatalf("retry ClaimStartupWireLog after incomplete finish got (%q, %v), want (%q, true)", phase2, okRetry, startupPhaseBoot)
+		}
+		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phase2, 4096, "sha256:full", true)
+		if _, okAfter := mm.ClaimStartupWireLog("mock-conc"); okAfter {
+			t.Fatal("ClaimStartupWireLog succeeded after complete=true in same epoch")
+		}
+		if got := logs.FilterMessage("startup mock served").All(); len(got) != 2 {
+			t.Fatalf("got %d INFO logs, want 2", len(got))
+		}
+
+		// ResetForReplaySession clears completed, inFlight, and incompleteCount.
+		logs.TakeAll()
+		mm.ResetForReplaySession()
+		mm.bootPhase.Store(true)
+		if _, okReset := mm.ClaimStartupWireLog("mock-conc"); !okReset {
+			t.Fatal("ClaimStartupWireLog did not succeed after ResetForReplaySession")
+		}
+		mm.LogStartupWireServed("mock-conc", string(models.HTTP), startupPhaseBoot, 4096, "sha256:full2", true)
+		if got := logs.FilterMessage("startup mock served").All(); len(got) != 1 {
+			t.Fatalf("post-reset got %d INFO logs, want 1", len(got))
+		}
+	})
+}
+
+func TestStartupMockMatched_ResidentBigBodyNeverHashesOnServe(t *testing.T) {
+	// Allocate one 64 MiB resident payload and reuse it across 20 emitting
+	// serves for both HTTP/2 and Generic mocks. Without serve-time hashing,
+	// 20 emitting serves take <1 ms (<< 100 ms even under -race); hashing
+	// 20 x 64 MiB = 1.28 GiB of SHA-256 takes >400 ms (>2 s under -race),
+	// killing any hash-on-serve regression deterministically.
+	const (
+		bodySize = 64 * 1024 * 1024
+		serves   = 20
+		maxDur   = 100 * time.Millisecond
+	)
+	bigBody := strings.Repeat("X", bodySize)
+
+	cases := []struct {
+		name string
+		mock *models.Mock
+	}{
+		{
+			name: "HTTP2",
+			mock: &models.Mock{
+				Name: "mock-resident-big-http2",
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					HTTP2Resp: &models.HTTP2Resp{
+						StatusCode: 200,
+						Body:       bigBody,
+					},
+				},
+			},
+		},
+		{
+			name: "Generic",
+			mock: &models.Mock{
+				Name: "mock-resident-big-generic",
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					GenericResponses: []models.Payload{{
+						Origin: models.FromServer,
+						Message: []models.OutputBinary{{
+							Type: models.String,
+							Data: bigBody,
+						}},
+					}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			logger := zap.New(core)
+
+			mm := NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.bootPhase.Store(true)
+
+			start := time.Now()
+			for i := 0; i < serves; i++ {
+				mm.stagingEpoch.Add(1)
+				mm.observeServed(tc.mock, nil)
+			}
+			elapsed := time.Since(start)
+
+			entries := logs.FilterMessage("startup mock matched").All()
+			if len(entries) != serves {
+				t.Fatalf("got %d 'startup mock matched' INFO logs, want %d", len(entries), serves)
+			}
+			for i, e := range entries {
+				c := e.ContextMap()
+				if c["recorded_body_bytes"] != int64(bodySize) || c["digest_pending"] != true {
+					t.Fatalf("entry[%d] mismatch: %+v", i, c)
+				}
+				if _, hasDigest := c["recorded_body_digest"]; hasDigest {
+					t.Fatalf("entry[%d] unexpectedly emitted recorded_body_digest on resident mock: %+v", i, c)
+				}
+			}
+			t.Logf("PERF resident 64MiB %s: %d emitting serves in %v (%v/serve)", tc.name, serves, elapsed, elapsed/serves)
+			if elapsed > maxDur {
+				t.Fatalf("resident 64 MiB %s serve logging took %v for %d serves (> %v): serve path must never hash or copy payload",
+					tc.name, elapsed, serves, maxDur)
+			}
+		})
+	}
+}

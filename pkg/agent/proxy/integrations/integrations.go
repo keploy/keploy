@@ -291,22 +291,38 @@ type MockMemDb interface {
 }
 
 // StartupServeTracker is an optional MockMemDb capability implemented by the
-// agent's MockManager (and forwarded through per-connection and round-held
-// wrappers) so wire-writing parsers (HTTP/1, HTTP/2) can emit an honest
-// wire-level INFO log ("startup mock served") at response write completion —
-// after correlation rendering, header rewriting, and Content-Encoding
-// compression — at most once per (staging epoch, mock name).
+// agent's MockManager (and forwarded through every MockMemDb wrapper:
+// scopedMockDb, roundScope, and heldScope) so the HTTP/1 replay parser can
+// emit an honest wire-level INFO log ("startup mock served") at response write
+// completion — after correlation rendering, header rewriting, and
+// Content-Encoding compression.
+//
+// Only HTTP/1 (models.HTTP) uses StartupServeTracker. HTTP/2 and all other
+// non-HTTP/1 mock kinds are logged at consume time by MockManager as
+// "startup mock matched" with recorded_body_bytes / recorded_body_digest (not
+// a wire-write integrity check).
+//
+// Every MockMemDb wrapper MUST forward StartupServeTracker and assert it at
+// compile time: because MockManager skips "startup mock matched" for
+// models.HTTP, a wrapper that drops StartupServeTracker makes HTTP/1 startup
+// serves silent with no matched fallback.
 type StartupServeTracker interface {
 	// ClaimStartupWireLog atomically checks whether name is a startup serve in
 	// the current staging epoch (in the staged startup section or during the
-	// pre-first-test boot phase) and, if so, claims the once-per-(staging
-	// epoch, name) logging slot. Callers that receive shouldLog == true must
-	// call LogStartupWireServed once the response write finishes or fails.
+	// pre-first-test boot phase) and, if no complete write has been logged yet
+	// and no wire write for name is currently in flight, claims the active wire
+	// logging slot. Callers that receive shouldLog == true must call
+	// LogStartupWireServed once the response write finishes or fails.
 	ClaimStartupWireLog(name string) (phase string, shouldLog bool)
-	// LogStartupWireServed emits the structured INFO line "startup mock served"
-	// with the exact wire bytes written to the client connection, whether the
-	// write completed cleanly, and (for responses >= 1 KiB) the wire SHA-256
-	// digest.
+	// LogStartupWireServed releases the in-flight claim for name and emits the
+	// structured INFO line "startup mock served" with the exact wire bytes
+	// written to the client connection, whether the write completed cleanly,
+	// and (for responses >= 1 KiB) the wire SHA-256 digest. When complete is
+	// true, name is marked permanently logged for the current staging epoch.
+	// When complete is false (client reset / write error), the claim is
+	// released so a subsequent retry can still claim and log the first
+	// complete=true write, while incomplete log emission is bounded per
+	// (staging epoch, name) so a reset storm cannot flood INFO logs.
 	LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool)
 }
 
