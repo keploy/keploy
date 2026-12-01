@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -356,10 +357,11 @@ func TestDeclaredBackgroundMissClassifier_ConcurrentRace(t *testing.T) {
 }
 
 // TestDeclaredBackgroundMissClassifier_MatchBodyDroppedAndNotPersisted proves:
-//   - MatchBody is delivered to the in-process classifier when ReceivedReq is empty.
-//   - The proxy immediately clears MatchBody on the stored/emitted report copy on
-//     every path (classified, unclassified, guarded, and no classifier), without
-//     mutating the parser's original report.
+//   - MatchBody is delivered to the in-process classifier when ReceivedReq is empty
+//     on both shallow-copied and in-place report paths.
+//   - The proxy immediately clears MatchBody on both the emitted report copy and
+//     the parser's original report (reachable via ParserError.Err) on every path
+//     (classified, unclassified, guarded, and no classifier).
 //   - Neither UnmatchedCall nor marshaled JSON/YAML of MockMismatchReport or
 //     UnmatchedCall ever persists a live value from MatchBody.
 func TestDeclaredBackgroundMissClassifier_MatchBodyDroppedAndNotPersisted(t *testing.T) {
@@ -407,7 +409,19 @@ func TestDeclaredBackgroundMissClassifier_MatchBodyDroppedAndNotPersisted(t *tes
 		"insert on janitor_leases", "mock-own-1",
 		`{"cmd":{"insert":"janitor_leases","$db":"api-server"},"docs":{"identifier":"documents","msgs":{"0":{"_id":"ui-app-data-sweep:lease","owner":"`+secret+`"}}}}`,
 	)
-	for _, r := range []*models.MockMismatchReport{origClassified, origUnclassified, origGuarded} {
+	// In-place report: At, Destination, PathTag, and HostTag are already set
+	// (with pid == 0) so no earlier shallow-copy stamping fires (origReport == r).
+	origInPlaceClassified := &models.MockMismatchReport{
+		Protocol:      "MongoDB",
+		ActualSummary: "insert on janitor_leases",
+		MatchPhase:    models.MatchPhaseNoMocks,
+		At:            time.Now(),
+		Destination:   "127.0.0.1:27017",
+		PathTag:       "mongo",
+		HostTag:       "mongo",
+	}
+	origInPlaceClassified.SetMatchBody(`{"cmd":{"insert":"janitor_leases","$db":"api-server"},"docs":{"identifier":"documents","msgs":{"0":{"_id":"ui-app-data-sweep:lease","owner":"` + secret + `"}}}}`)
+	for _, r := range []*models.MockMismatchReport{origClassified, origUnclassified, origGuarded, origInPlaceClassified} {
 		p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(fmt.Errorf("%w: %s", models.ErrNoMockMatched, r.ActualSummary), r), 0, 0, nil)
 	}
 
@@ -432,10 +446,17 @@ func TestDeclaredBackgroundMissClassifier_MatchBodyDroppedAndNotPersisted(t *tes
 		if pe.MismatchReport.GetMatchBody() != "" {
 			t.Errorf("emitted report %d still retains MatchBody=%q; proxy must clear it immediately", len(emitted), pe.MismatchReport.GetMatchBody())
 		}
+		var rep mismatchReporter
+		if !errors.As(pe.Err, &rep) || rep == nil || rep.MismatchReport() == nil {
+			t.Fatalf("emitted ParserError %d missing wrapped mismatchReporter", len(emitted))
+		}
+		if rep.MismatchReport().GetMatchBody() != "" {
+			t.Errorf("emitted ParserError %d wrapped report still retains MatchBody=%q", len(emitted), rep.MismatchReport().GetMatchBody())
+		}
 		emitted = append(emitted, pe)
 	}
-	if len(emitted) != 4 {
-		t.Fatalf("emitted %d errors, want 4", len(emitted))
+	if len(emitted) != 5 {
+		t.Fatalf("emitted %d errors, want 5", len(emitted))
 	}
 	// Re-enqueue so GetMockErrors produces UnmatchedCalls from the exact emitted reports.
 	for _, pe := range emitted {
@@ -446,38 +467,47 @@ func TestDeclaredBackgroundMissClassifier_MatchBodyDroppedAndNotPersisted(t *tes
 	if err != nil {
 		t.Fatalf("GetMockErrors: %v", err)
 	}
-	if len(got) != 4 {
-		t.Fatalf("got %d misses, want 4", len(got))
+	if len(got) != 5 {
+		t.Fatalf("got %d misses, want 5", len(got))
 	}
-	if len(classifierSaw) != 2 || !strings.Contains(classifierSaw[0], secret) || !strings.Contains(classifierSaw[1], secret) {
-		t.Fatalf("classifier did not receive MatchBody on the 2 unguarded misses: %v", classifierSaw)
+	if len(classifierSaw) != 3 || !strings.Contains(classifierSaw[0], secret) || !strings.Contains(classifierSaw[1], secret) || !strings.Contains(classifierSaw[2], secret) {
+		t.Fatalf("classifier did not receive MatchBody on all 3 unguarded misses (incl. in-place): %v", classifierSaw)
 	}
-	if !got[0].Background || got[0].BackgroundRule != "ui-data-sweep-lease" {
-		t.Errorf("classified miss = %+v; want Background=true BackgroundRule=ui-data-sweep-lease", got[0])
+	for _, idx := range []int{0, 3} {
+		if !got[idx].Background || got[idx].BackgroundRule != "ui-data-sweep-lease" {
+			t.Errorf("classified miss[%d] = %+v; want Background=true BackgroundRule=ui-data-sweep-lease", idx, got[idx])
+		}
 	}
-	for i := 1; i < 4; i++ {
-		if got[i].Background || got[i].BackgroundRule != "" {
-			t.Errorf("miss[%d] = %+v; want Background=false BackgroundRule=\"\"", i, got[i])
+	for _, idx := range []int{1, 2, 4} {
+		if got[idx].Background || got[idx].BackgroundRule != "" {
+			t.Errorf("miss[%d] = %+v; want Background=false BackgroundRule=\"\"", idx, got[idx])
 		}
 	}
 
-	// Verify parser's original reports were not mutated, yet marshaling them
-	// (JSON or YAML) NEVER serializes MatchBody.
-	for i, orig := range []*models.MockMismatchReport{origClassified, origUnclassified, origGuarded, origNoClassifier} {
-		if !strings.Contains(orig.GetMatchBody(), secret) {
-			t.Errorf("parser original report %d MatchBody was mutated to %q", i, orig.GetMatchBody())
+	// Verify MatchBody was cleared on the parser's original reports too so
+	// ParserError.Err never retains live request bodies in miss accumulators.
+	for i, orig := range []*models.MockMismatchReport{origClassified, origUnclassified, origGuarded, origInPlaceClassified, origNoClassifier} {
+		if orig.GetMatchBody() != "" {
+			t.Errorf("parser original report %d still retains MatchBody = %q, want empty", i, orig.GetMatchBody())
 		}
-		jb, err := json.Marshal(orig)
-		if err != nil {
-			t.Fatalf("json.Marshal(orig[%d]): %v", i, err)
-		}
-		yb, err := yamlLib.Marshal(orig)
-		if err != nil {
-			t.Fatalf("yaml.Marshal(orig[%d]): %v", i, err)
-		}
-		if strings.Contains(string(jb), secret) || strings.Contains(string(yb), secret) {
-			t.Errorf("MockMismatchReport[%d] serialized MatchBody secret:\njson=%s\nyaml=%s", i, jb, yb)
-		}
+	}
+	// Verify marshaling a report carrying MatchBody (JSON or YAML) NEVER
+	// serializes MatchBody.
+	freshWithSecret := &models.MockMismatchReport{
+		Protocol:  "mongo",
+		Operation: "insert on janitor_leases",
+		MatchBody: `{"insert":"janitor_leases","$db":"keploy-cloud","secret":"` + secret + `"}`,
+	}
+	jb, err := json.Marshal(freshWithSecret)
+	if err != nil {
+		t.Fatalf("json.Marshal(freshWithSecret): %v", err)
+	}
+	yb, err := yamlLib.Marshal(freshWithSecret)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(freshWithSecret): %v", err)
+	}
+	if strings.Contains(string(jb), secret) || strings.Contains(string(yb), secret) {
+		t.Errorf("MockMismatchReport serialized MatchBody secret:\njson=%s\nyaml=%s", jb, yb)
 	}
 
 	// Verify UnmatchedCalls carry no ReceivedReq and no live value in JSON/YAML.

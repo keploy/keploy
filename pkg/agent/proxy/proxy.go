@@ -7601,9 +7601,11 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	}
 	// Extract diff report from the error chain if available.
 	// Use errors.As to traverse wrapped errors.
+	var origReport *models.MockMismatchReport
 	var reporter mismatchReporter
 	if errors.As(err, &reporter) && reporter != nil {
-		proxyErr.MismatchReport = reporter.MismatchReport()
+		origReport = reporter.MismatchReport()
+		proxyErr.MismatchReport = origReport
 	}
 	// Every miss says when it happened: `keploy mock` files it under the test
 	// it was made in by that time, and drops one without it. A parser that
@@ -7708,9 +7710,10 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	// Never overrides answered calls, trailing calls, another test's owned
 	// recording, an open test's own extra call, empty no-request closes, or a
 	// miss whose closest mock is the open test's own recording (Row A).
-	// MatchBody is always cleared on the stored copy immediately after
-	// classification (whether classified, unclassified, or guarded) so live
-	// request bodies are never retained or forwarded past the classifier.
+	// MatchBody is always cleared on both the stored copy and the parser's
+	// original report immediately after classification (whether classified,
+	// unclassified, or guarded) so live request bodies are never retained in
+	// miss accumulators or forwarded past the classifier.
 	if r := proxyErr.MismatchReport; r != nil {
 		var ruleID string
 		var nextStepsChanged bool
@@ -7750,6 +7753,12 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 			}
 			proxyErr.MismatchReport = &stamped
 		}
+	}
+	if origReport != nil && origReport.MatchBody != "" {
+		// Clear MatchBody on the parser's original report (even when earlier
+		// stamping steps copied proxyErr.MismatchReport) so ParserError.Err
+		// never retains up to 64 KiB x 512 misses (~32 MiB/accumulator).
+		origReport.SetMatchBody("")
 	}
 	// Single, protocol-agnostic mock-mismatch log. EVERY parser's MockOutgoing
 	// miss funnels through here, so this one line covers HTTP, generic, MySQL,
