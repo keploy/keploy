@@ -154,23 +154,21 @@ func heavyDB(t *testing.T, n, size int) *mockMemDb {
 func takeTurns(t *testing.T, n int) (giveBack func()) {
 	t.Helper()
 	turns := heavyTurns()
-	for i := 0; i < n; i++ {
-		select {
-		case turns <- struct{}{}:
-		case <-time.After(5 * time.Second):
-			t.Fatal("a heavy turn was still held by another call")
-		}
-	}
-	given := false
+	taken := 0
 	giveBack = func() {
-		if !given {
-			given = true
-			for i := 0; i < n; i++ {
-				<-turns
-			}
+		for ; taken > 0; taken-- {
+			<-turns
 		}
 	}
 	t.Cleanup(giveBack)
+	for i := 0; i < n; i++ {
+		select {
+		case turns <- struct{}{}:
+			taken++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a heavy turn was still held by another call (acquired %d of %d)", taken, n)
+		}
+	}
 	return giveBack
 }
 
@@ -601,21 +599,60 @@ func TestAdmit(t *testing.T) {
 	}
 }
 
+// currentGoroutineID returns the calling goroutine's numeric ID from its stack
+// header ("goroutine N ...").
+func currentGoroutineID(t *testing.T) int64 {
+	t.Helper()
+	var buf [64]byte
+	s := strings.TrimPrefix(string(buf[:runtime.Stack(buf[:], false)]), "goroutine ")
+	i := strings.IndexByte(s, ' ')
+	if i < 0 {
+		t.Fatalf("unexpected stack header %q", s)
+	}
+	id, err := strconv.ParseInt(s[:i], 10, 64)
+	if err != nil {
+		t.Fatalf("parse goroutine id from %q: %v", s, err)
+	}
+	return id
+}
+
+// clientWatchesBy counts live watchClient goroutines started by goroutine gid.
+func clientWatchesBy(gid int64) int {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+	suffix := ".watchClient in goroutine " + strconv.FormatInt(gid, 10)
+	count := 0
+	for _, line := range strings.Split(string(buf), "\n") {
+		if strings.HasPrefix(line, "created by ") && strings.HasSuffix(line, suffix) {
+			count++
+		}
+	}
+	return count
+}
+
 // A turn given back leaves no watch of its client running.
 func TestATurnEndsItsWatch(t *testing.T) {
 	_, proxy := tcpPair(t)
-	base := runtime.NumGoroutine()
+	gid := currentGoroutineID(t)
 	_, end, err := admit(context.Background(), proxy, heavyCallBytes+1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.NumGoroutine() <= base {
-		t.Fatal("a heavy call with a client has no watch")
+	defer end()
+	if got := clientWatchesBy(gid); got != 1 {
+		t.Fatalf("expected 1 active watchClient goroutine for this turn, got %d", got)
 	}
 	end()
-	for start := time.Now(); runtime.NumGoroutine() > base; time.Sleep(time.Millisecond) {
+	for start := time.Now(); clientWatchesBy(gid) > 0; time.Sleep(time.Millisecond) {
 		if time.Since(start) > 5*time.Second {
-			t.Fatalf("%d goroutines after the turn ended, %d before it", runtime.NumGoroutine(), base)
+			t.Fatalf("%d watchClient goroutines still running after the turn ended", clientWatchesBy(gid))
 		}
 	}
 }
