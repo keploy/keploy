@@ -37,7 +37,7 @@
 #                            10 B sent) -> recorded head-only (no body_bytes,
 #                            empty body), replayed head-only with no synthetic Date.
 #
-# Version gating (E9_FIXED_IN, default 3.7.42, independent of E8_FIXED_IN):
+# Version gating (E9_FIXED_IN, defaulting to E8_FIXED_IN=3.7.42; overridable independently):
 #   - Both sides >= E9_FIXED_IN (or dev/CI build): full E9a-E9e assertions.
 #   - Either side is a release < E9_FIXED_IN: asserts the exact pre-E9_FIXED_IN
 #     behaviour across E9a, E9b, E9c, E9c-proven, and E9e (exact recorded mock
@@ -264,7 +264,7 @@ e9_check_http2_capability() {
         return 1
     fi
 
-    echo "::notice::E9: private Http2 parser missing in $missing_desc (OSS-only build without private parsers); skipping E9a-E9d (and E9e)"
+    echo "::notice::E9: private Http2 parser missing in $missing_desc (OSS-only build without private parsers); skipping E9a-E9e"
     return 2
 }
 
@@ -370,7 +370,7 @@ h2_record_scenario() {
 h2_assert_after_head_replay_pass() {
     local label="$1" log_prefix="$2" app_cmd="$3" proven="$4"
     local want_mode="${5:-h2-after-head}" want_summary="${6:-$E8_SUMMARY}" want_partial="${7:-0}"
-    local before rc end_epoch
+    local before rc end_epoch fail_before="$FAIL"
     before="$(newest_run)"
     if [ "$proven" = "1" ]; then
         bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
@@ -450,7 +450,7 @@ h2_assert_after_head_replay_pass() {
     fi
     leftover_agent="$(pgrep -af -- ' agent --port [0-9]+ --proxy-port [0-9]+ ' 2>/dev/null || true)"
     [ -z "$leftover_agent" ] || fail "$label: leftover agent process after keploy test: $leftover_agent"
-    return 0
+    [ "$FAIL" -eq "$fail_before" ]
 }
 
 # h2_assert_known_old_replay <label> <log_prefix> <app_cmd> <proven_0_or_1>
@@ -781,11 +781,14 @@ run_http2_after_head_legs() {
                 echo "== E9d-replay: replay E9d set (204/CL:0 served as recorded; cancel/short-quiet miss 502; watch held) =="
                 local neg_rep_cmd="$h2c_app_rep -replay-negatives"
                 if h2_assert_after_head_replay_pass "E9d-replay" "e9d-replay" "$neg_rep_cmd" 0; then
+                    local e9d_fail_before="$FAIL"
                     grep -qF "APP: replay neg-204 OK" e9d-replay.log || fail "E9d-replay: missing neg-204 replay confirmation"
                     grep -qF "APP: replay neg-cl0 OK" e9d-replay.log || fail "E9d-replay: missing neg-cl0 replay confirmation"
                     grep -qF "APP: replay neg-client-cancel miss as expected (status=502)" e9d-replay.log || fail "E9d-replay: missing neg-client-cancel 502 miss confirmation"
                     grep -qF "APP: replay neg-short-quiet miss as expected (status=502)" e9d-replay.log || fail "E9d-replay: missing neg-short-quiet 502 miss confirmation"
-                    echo "E9d-replay: PASS (204 and CL:0 served as recorded; client-cancel and <2s quiet returned 502 miss; watch held)"
+                    if [ "$FAIL" -eq "$e9d_fail_before" ]; then
+                        echo "E9d-replay: PASS (204 and CL:0 served as recorded; client-cancel and <2s quiet returned 502 miss; watch held)"
+                    fi
                 fi
             else
                 echo "::notice::E9d-replay: replayer (${REPLAY_VER:-unknown}) is before $E9_FIXED_IN; skipping E9d negative replay"

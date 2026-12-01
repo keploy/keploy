@@ -48,6 +48,11 @@ name: Linux CI scripts
 # kind whole: an Http2 or HttpFault mock is not an Http one, though a
 # `^kind: Http` prefix counts it.
 #
+# And watch-open-at-stop-scripts (http2-after-head.tests.sh): tests the shared
+# version-gate.sh helper (E8_FIXED_IN / E9_FIXED_IN), the dual-binary HTTP/2
+# capability gate, partial-body mock contract assertions, and CI wiring for the
+# watch_open_at_stop E9 suite.
+#
 # And keploy-start-wait.tests.sh: await_agent_ready, the wait of a lane that
 # starts keploy record for its agent's ready line, after which the app's wait
 # starts with its full budget: the line ends it, a keploy that exits first or

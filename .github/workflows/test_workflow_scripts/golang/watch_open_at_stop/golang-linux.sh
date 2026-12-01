@@ -899,8 +899,8 @@ fi
 check_no_race "E7"
 
 # ---------------------------------------------------------------------------
-# E9: HTTP/2 (h2c + TLS) watch held after its head + negatives (version-gated
-#     by E8_FIXED_IN=3.7.42).
+# E9: HTTP/2 (h2c + TLS) watch held after its head + negatives + partial body
+#     (version-gated by E9_FIXED_IN, defaulting to E8_FIXED_IN=3.7.42).
 # ---------------------------------------------------------------------------
 # shellcheck source=./http2-after-head.sh
 source "$SRC/http2-after-head.sh" || exit 1
@@ -911,8 +911,8 @@ if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL check(s) failed"
     exit 1
 fi
-if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
+if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ] && [ "${E9_REC_FIXED:-1}" -eq 1 ] && [ "${E9_REP_FIXED:-1}" -eq 1 ]; then
     echo "all E1-E9 checks passed"
 else
-    echo "all E1-E9 checks passed (E8/E9 asserted known behaviour for release before $E8_FIXED_IN)"
+    echo "all E1-E9 checks passed (E8/E9 asserted known behaviour for release before E8=$E8_FIXED_IN / E9=${E9_FIXED_IN:-$E8_FIXED_IN})"
 fi

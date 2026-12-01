@@ -321,8 +321,29 @@ YAML
     else
         fail "mock contract: wrong partial body bytes not rejected"
     fi
+
+    sed 's/body_bytes: 17/body_bytes: 16/' "$TMP/mocks-partial.yaml" >"$TMP/mocks-partial-bad-len.yaml"
+    if (
+        cd "$TMP" || exit 1
+        load_h2_helpers
+        E9_REC_FIXED=1
+        h2_check_recorded_partial_mock "partial-bad-len" "$TMP/mocks-partial-bad-len.yaml" "http" "7b226576656e74223a22696e6974227d0a" 17 >/dev/null 2>&1
+        [ "$FAIL" -ge 1 ]
+    ); then
+        pass "mock contract: body_bytes != len(body) with matching body rejected"
+    else
+        fail "mock contract: mismatched body_bytes not rejected"
+    fi
 else
     echo "NOTE: yq not installed locally; skipping yq mock-contract subtests"
+fi
+
+rc=0
+bash -c 'source "$1/version-gate.sh"; version_at_least "3.7.42" "not-a-version"' _ "$HERE" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 2 ]; then
+    pass "version gate: invalid min_ver returns rc=2"
+else
+    fail "version gate: invalid min_ver did not return rc=2 (got $rc)"
 fi
 
 # 3. Workflow wiring checks (fail-closed E9_REQUIRE_HTTP2 + CI test wiring)

@@ -270,6 +270,15 @@ func watch(client *http.Client, cfgURL string, cancelAfter time.Duration, expect
 }
 
 func runNegatives(client *http.Client, depBase string) {
+	// Open the negative streams only after the watch response head is received,
+	// so every negative stream deterministically starts after the open-at-stop
+	// watch on the multiplexed HTTP/2 connection.
+	select {
+	case <-watchCh:
+	case <-time.After(5 * time.Second):
+		log.Fatalf("FATAL: watch head not received before negatives")
+	}
+	log.Printf("APP: negatives start after watch head")
 	// Negative 1: bodyless 204 No Content response.
 	resp204, err := client.Get(depBase + "/v1/buckets/neg-204?watch=true")
 	if err != nil {
