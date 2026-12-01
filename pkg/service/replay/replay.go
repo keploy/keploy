@@ -3027,11 +3027,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// an owner this run runs (returnStaleMoves).
 		var s12Background bool
 		var returnedMoves map[string]string
+		var partialMapping bool
 		if r.exactServing() {
 			// Under the proven switch the mapping decides what each test
 			// case owns, and a mapping that cannot be read refuses the set.
 			var recordedWith []string
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
+			if expectedTestMockMappings, workerScope, conc, recordedWith, partialMapping, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
@@ -3056,6 +3057,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					r.logReturnedMoves(testSetID, returnedMoves)
 				}
 			}
+		} else if useMappingBased {
+			partialMapping = r.mappingCoveragePartial(ctx, testSetID)
 		}
 		mocksThatHaveMappings := make(map[string]bool)
 		mocksWeNeed := make(map[string]bool)
@@ -3077,7 +3080,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			}
 
-			if len(selectedTests) > 0 {
+			// When a mapping is marked coverage=partial or any selected test has
+			// no entry in mappings.yaml, that test will fall back to its recorded
+			// time window. Keep all mapped mocks in mocksWeNeed so mockdb does not
+			// prune a mock that also falls within an unmapped test's window.
+			unmappedSelected := false
+			for testID := range selectedTests {
+				if _, ok := expectedTestMockMappings[testID]; !ok {
+					unmappedSelected = true
+					break
+				}
+			}
+			if len(selectedTests) > 0 && !partialMapping && !unmappedSelected {
 				for testID := range selectedTests {
 					if mocks, ok := expectedTestMockMappings[testID]; ok {
 						for _, m := range mocks {
@@ -3112,6 +3126,24 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		filtered, unfiltered = models.ServeAsSession(filtered, unfiltered, workerMocks)
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
+		} else if r.exactServing() && partialMapping {
+			unmapped := false
+			for _, tc := range testCases {
+				if tc != nil {
+					if _, ok := expectedTestMockMappings[tc.Name]; !ok {
+						unmapped = true
+						break
+					}
+				}
+			}
+			if unmapped {
+				derived, _, _ := r.windowOwnershipOf(testSetID, testCases, "the test set's mappings.yaml is marked coverage=partial", skipped.windowed, filtered, unfiltered)
+				filledTests, filledMocks := fillUnmappedFromWindows(expectedTestMockMappings, workerScope, startupMockNames, derived, testCases)
+				r.logger.Info("mappings.yaml is marked coverage=partial: derived time-window ownership for unmapped tests",
+					zap.String("testSetID", testSetID),
+					zap.Int("unmappedTests", filledTests),
+					zap.Int("windowMocks", filledMocks))
+			}
 		}
 		mockLookup = lookup
 		if !useMappingBased && r.instrument {
@@ -4577,7 +4609,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.exact != nil {
 				err = r.serveExactTest(runTestSetCtx, r.exact, testCase.Name, opening)
 			} else {
-				err = r.SendMockFilterParamsToAgent(runTestSetCtx, expectedNames, reqTime, respTime, totalConsumedMocks, perTestRegion, useMappingBased, recordedSetShape{}, &opening)
+				err = r.SendMockFilterParamsToAgent(runTestSetCtx, expectedNames, reqTime, respTime, totalConsumedMocks, perTestRegion, useMappingBased && len(expectedNames) > 0, recordedSetShape{}, &opening)
 			}
 			if err != nil {
 				if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), err); ok {
@@ -5783,7 +5815,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.exact != nil {
 				err = r.serveExactTest(runTestSetCtx, r.exact, tc.Name, opening)
 			} else {
-				err = r.SendMockFilterParamsToAgent(runTestSetCtx, streamExpected, streamReqTime, streamRespTime, totalConsumedMocks, perTestRegion, useMappingBased, recordedSetShape{}, &opening)
+				err = r.SendMockFilterParamsToAgent(runTestSetCtx, streamExpected, streamReqTime, streamRespTime, totalConsumedMocks, perTestRegion, useMappingBased && len(streamExpected) > 0, recordedSetShape{}, &opening)
 			}
 			if err != nil {
 				utils.LogError(r.logger, err, "failed to update mock parameters for streaming test")
@@ -9014,6 +9046,20 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 		}
 	}
 	return all, startup, derive
+}
+
+// mappingCoveragePartial reports whether testSetID's mappings.yaml carries
+// models.MappingCoveragePartial.
+func (r *Replayer) mappingCoveragePartial(ctx context.Context, testSetID string) bool {
+	mr, ok := r.mappingDB.(mappingReader)
+	if !ok {
+		return false
+	}
+	m, err := mr.GetMapping(ctx, testSetID)
+	if err != nil || m == nil {
+		return false
+	}
+	return m.IsPartial()
 }
 
 // workerRuleMockNames is the names of the mocks testSetID's worker-mock rules

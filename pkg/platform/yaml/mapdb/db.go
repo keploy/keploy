@@ -67,6 +67,7 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	var existingStartup, existingWorker, existingShared []models.MockEntry
 	var existingGroups []models.ConcurrencyGroup
 	var existingSource string
+	var existingCoverage string
 	var existingRecordedWith []string
 	var existingConfig models.Mapping
 	var old []byte
@@ -102,6 +103,7 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 		existingWorker = existingConfig.Worker
 		existingGroups, existingShared = existingConfig.Groups, existingConfig.Shared
 		existingSource = existingConfig.Source
+		existingCoverage = existingConfig.Coverage
 		existingRecordedWith = existingConfig.RecordedWith
 	}
 
@@ -162,6 +164,13 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	newMapping.Source = existingSource
 	if mapping.Source != "" {
 		newMapping.Source = mapping.Source
+	}
+	// Coverage marker (models.Mapping.Coverage, e.g. MappingCoveragePartial):
+	// replace-or-keep like Source so partial inserts (such as startup backfill)
+	// never drop an existing coverage=partial marker.
+	newMapping.Coverage = existingCoverage
+	if mapping.Coverage != "" {
+		newMapping.Coverage = mapping.Coverage
 	}
 	// What keploy record recorded the set with (models.Mapping.RecordedWith):
 	// the set's, as the worker scope is, so replace-or-keep, whatever the

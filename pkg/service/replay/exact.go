@@ -369,32 +369,32 @@ func (r *Replayer) exactServing() bool {
 // mappings.yaml with no source is trusted as recorded: one keploy test wrote
 // before it said so cannot be told from keploy record's.
 func (r *Replayer) provenMappings(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, string, error) {
-	mappings, worker, _, _, why, err := r.provenMappingsOf(ctx, testSetID)
+	mappings, worker, _, _, _, why, err := r.provenMappingsOf(ctx, testSetID)
 	return mappings, worker, why, err
 }
 
 // provenMappingsOf is provenMappings, the set's concurrency as its
 // mappings.yaml states it (models.Mapping.Groups, Shared: nil for none),
-// and what it says keploy record recorded the set with
-// (models.Mapping.RecordedWith): none for a set with no such mark, and for
-// one whose ownership its test windows give.
-func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, error) {
+// what it says keploy record recorded the set with (models.Mapping.RecordedWith),
+// and whether the document is marked coverage=partial (models.Mapping.IsPartial).
+func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, bool, string, error) {
 	const absent = "the test set has no mappings.yaml"
 	if r.mappingDB == nil {
-		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, false, absent, nil
 	}
 	if mr, ok := r.mappingDB.(mappingReader); ok {
 		m, err := mr.GetMapping(ctx, testSetID)
 		if err != nil {
-			return nil, nil, nil, nil, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
+			return nil, nil, nil, nil, false, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
 		}
 		if m != nil && m.Source == models.MappingSourceKeployTest {
-			return map[string][]models.MockEntry{}, nil, nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", nil
+			return map[string][]models.MockEntry{}, nil, nil, nil, false, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", nil
 		}
 		mappings := map[string][]models.MockEntry{}
 		var worker []models.MockEntry
 		var conc *setConcurrency
 		var recordedWith []string
+		partial := false
 		if m != nil {
 			for _, tc := range m.TestCases {
 				mappings[tc.ID] = tc.Mocks
@@ -404,17 +404,72 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			worker = models.WithoutWorkerRuleEntries(m.Worker)
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
+			partial = m.IsPartial()
 		}
-		return mappings, worker, conc, recordedWith, absent, nil
+		return mappings, worker, conc, recordedWith, partial, absent, nil
 	}
 	mappings, _, err := r.mappingDB.Get(ctx, testSetID)
 	if err != nil {
-		return nil, nil, nil, nil, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
+		return nil, nil, nil, nil, false, "", fmt.Errorf("keploy cannot judge each test case of %s: its mappings.yaml cannot be read: %w; record the set again", testSetID, err)
 	}
 	if mappings == nil {
 		mappings = map[string][]models.MockEntry{}
 	}
-	return mappings, nil, nil, nil, absent, nil
+	return mappings, nil, nil, nil, false, absent, nil
+}
+
+// fillUnmappedFromWindows populates expected[tc.Name] from derived[tc.Name] for
+// every test case in cases that has no entry in expected (used when
+// mappings.yaml carries models.MappingCoveragePartial).
+//
+// Mapped tests keep their recorded entries untouched, and explicit empty entries
+// (a test present in expected with zero mocks) remain empty. Mocks already
+// claimed by a mapped test, the worker scope, or the startup section are never
+// reassigned to an unmapped test.
+func fillUnmappedFromWindows(expected map[string][]models.MockEntry, worker []models.MockEntry, startup []string, derived map[string][]models.MockEntry, cases []*models.TestCase) (filledTests, filledMocks int) {
+	if expected == nil || len(derived) == 0 {
+		return 0, 0
+	}
+	claimed := make(map[string]bool)
+	for _, entries := range expected {
+		for _, e := range entries {
+			if e.Name != "" {
+				claimed[e.Name] = true
+			}
+		}
+	}
+	for _, e := range worker {
+		if e.Name != "" {
+			claimed[e.Name] = true
+		}
+	}
+	for _, n := range startup {
+		if n != "" {
+			claimed[n] = true
+		}
+	}
+	for _, tc := range cases {
+		if tc == nil {
+			continue
+		}
+		if _, hasEntry := expected[tc.Name]; hasEntry {
+			continue
+		}
+		var own []models.MockEntry
+		for _, e := range derived[tc.Name] {
+			if e.Name == "" || claimed[e.Name] {
+				continue
+			}
+			claimed[e.Name] = true
+			own = append(own, e)
+		}
+		if len(own) > 0 {
+			expected[tc.Name] = own
+			filledTests++
+			filledMocks += len(own)
+		}
+	}
+	return filledTests, filledMocks
 }
 
 // s12Serves reports, under the proven switch (the caller's), whether background

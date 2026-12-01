@@ -18,6 +18,14 @@ const MappingKind = "TestMocksMapping"
 // Under the proven switch it does not say what a test owns.
 const MappingSourceKeployTest = "keploy test"
 
+// MappingCoveragePartial is the Mapping.Coverage value of a mappings.yaml
+// whose per-test entries do not cover every recorded test case in the set
+// (for example, a record-time mapping written when some tests ran before
+// per-test attribution settled). Mapping-based replay readers serve any test
+// absent from TestCases from its recorded time window rather than an empty or
+// startup-only mock pool.
+const MappingCoveragePartial = "partial"
+
 // MockEntry represents a single mock entry with its name and kind.
 type MockEntry struct {
 	Name             string `json:"name" yaml:"name" bson:"name"`
@@ -353,6 +361,11 @@ type Mapping struct {
 	// only keploy record wrote, in one keploy test wrote before it said so,
 	// and in one a cloud store handed back (which keeps no source).
 	Source string `json:"source,omitempty" yaml:"source,omitempty" bson:"source,omitempty"`
+	// Coverage marks whether TestCases covers every test case recorded in the
+	// set. Empty means complete (the historical default, omitted on wire and
+	// disk). MappingCoveragePartial ("partial") marks a mapping where some
+	// tests lack entries and must be served from their recorded time window.
+	Coverage string `json:"coverage,omitempty" yaml:"coverage,omitempty" bson:"coverage,omitempty"`
 	// Groups are, under the proven switch, the concurrency groups the
 	// entries name (MockEntry.Group): the sets of tests whose requests were
 	// open together while a mock was recorded. Omitted for a set recorded
@@ -381,6 +394,13 @@ type Mapping struct {
 	// set recorded with none. Read and kept by each rewrite, whatever the
 	// switch.
 	Rules string `json:"rules,omitempty" yaml:"rules,omitempty" bson:"rules,omitempty"`
+}
+
+// IsPartial reports whether m is explicitly marked as partial coverage
+// (MappingCoveragePartial), meaning unmapped tests must fall back to their
+// recorded time window.
+func (m *Mapping) IsPartial() bool {
+	return m != nil && m.Coverage == MappingCoveragePartial
 }
 
 // Group is the concurrency group id names, nil when there is none.

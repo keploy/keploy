@@ -765,7 +765,7 @@ func (r *Runner) sendPerTestParams(ctx context.Context, setup *testSetSetup, exp
 	params := models.MockFilterParams{
 		AfterTime:          tcReqTime,
 		BeforeTime:         tcRespTime,
-		UseMappingBased:    setup.useMappingBased,
+		UseMappingBased:    setup.useMappingBased && len(expected) > 0,
 		MockMapping:        expected,
 		TotalConsumedMocks: setup.snapshotConsumed(r.agentReadsConsumedPerTestOnly()),
 		StrictMockWindow:   r.strictMockWindow(),
