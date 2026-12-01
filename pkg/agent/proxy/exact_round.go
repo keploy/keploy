@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -52,9 +53,70 @@ import (
 // consume the view passes goes through its tier inside the step, since the
 // tier decides whether it is a serve at all.
 
+// roundMutex wraps sync.Mutex for roundState and panics loudly if the
+// goroutine already holding it tries to lock it again, preventing silent
+// single-goroutine self-deadlocks on round.mu.
+type roundMutex struct {
+	mu    sync.Mutex
+	owner atomic.Int64
+}
+
+func (l *roundMutex) Lock() {
+	gid := currentGoroutineID()
+	if gid != 0 && l.owner.Load() == gid {
+		panic("proxy: MockManager round lock re-entered by the goroutine already holding it")
+	}
+	l.mu.Lock()
+	l.owner.Store(gid)
+}
+
+func (l *roundMutex) TryLock() bool {
+	if !l.mu.TryLock() {
+		return false
+	}
+	l.owner.Store(currentGoroutineID())
+	return true
+}
+
+func (l *roundMutex) Unlock() {
+	l.owner.Store(0)
+	l.mu.Unlock()
+}
+
+// currentGoroutineID parses the calling goroutine's ID from runtime.Stack
+// into a stack-allocated buffer (zero heap allocations). Returns 0 if the
+// header does not match the expected "goroutine <id> " prefix.
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	for i := 0; i < len(prefix); i++ {
+		if buf[i] != prefix[i] {
+			return 0
+		}
+	}
+	var id int64
+	parsed := false
+	for i := len(prefix); i < n; i++ {
+		c := buf[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + int64(c-'0')
+		parsed = true
+	}
+	if !parsed {
+		return 0
+	}
+	return id
+}
+
 // roundState is the round's state that changes holding mu alone.
 type roundState struct {
-	mu sync.Mutex
+	mu roundMutex
 	// gen is the round's generation (integrations.RoundAt.Gen), and moved
 	// what moved it last; bounds its boundary count
 	// (integrations.RoundAt.Bounds), which moves with gen at a view's
