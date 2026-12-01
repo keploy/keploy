@@ -336,7 +336,66 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// readResponseWrites notes each write it takes bytes of, the first too.
 		var respWrites []respWrite
 
-		gotLastWritten, err := h.readResponseWrites(sess.DestStream, &finalResp, requestMethod(finalReq), &respWrites)
+		// The rest of the response. A long-poll (a config watch) whose
+		// upstream sent the head, and perhaps part of the body, and holds the
+		// rest until something changes is still unfinished when the
+		// recording stops, and its connection can stay open across the stop
+		// (the application is not stopped): the read wakes on the stop
+		// signal, as the wait for the first byte does, and the call is
+		// recorded open at the stop after its head (openAtStopAfterHead).
+		frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}}
+		var bodyStop <-chan struct{}
+		if !handledOpenAtStop {
+			bodyStop = sess.RecordingStop(reqTs)
+		}
+		gotLastWritten, err := readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, bodyStop)
+		for errors.Is(err, fakeconn.ErrStopped) {
+			lastHeard := resTs
+			if !gotLastWritten.IsZero() {
+				lastHeard = gotLastWritten
+			}
+			stopAt, held, herr := bodyHeldAtStop(sess)
+			var lw time.Time
+			switch {
+			case herr != nil:
+				// The stream ended or failed while the capture caught up
+				// with the stop: judged below, as any end.
+				err = herr
+				continue
+			case !held:
+				// Bytes captured before the stop are still to come: read on
+				// to the stop's mark.
+				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, closedStopCh)
+			default:
+				if fault := openAtStopAfterHead(sess, finalReq, finalResp, lastHeard, stopAt); fault != nil {
+					if openAtStopKey == nil {
+						openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+					}
+					if h.takeOpenAtStopSlot(openAtStopKey) {
+						if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+							Req:              finalReq,
+							Resp:             append([]byte(nil), finalResp...),
+							ReqTimestampMock: reqTs,
+							ResTimestampMock: lastHeard,
+							ReqClock:         reqClock,
+							Fault:            fault,
+						}, destPort, reqTs); recErr != nil {
+							return recErr
+						}
+					} else {
+						openAtStopSkipped++
+					}
+					handledOpenAtStop = true
+				}
+				// The rest, if it ever comes, is read for the connection's
+				// framing only once the call is recorded open at the stop
+				// (handledOpenAtStop, below), and as before when it is not.
+				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, nil)
+			}
+			if !lw.IsZero() {
+				gotLastWritten = lw
+			}
+		}
 		// A 101 (Switching Protocols) is the connection's last HTTP message:
 		// the protocol it switched to carries the rest (passUpgradeThrough).
 		_, _, status, _ := messageHead(finalResp, true)
@@ -429,7 +488,32 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 		// Build and emit the mock. Identical shape to the legacy path.
 		var fault *models.Fault
-		if streamEnded {
+		if streamEnded && !upgraded {
+			// The recording's stop ended the stream of a long-poll whose
+			// upstream sent the head and held the rest (the application was
+			// stopped, or the relay ended the stream at its teardown):
+			// recorded open at the stop after its head, as above, where it
+			// was left out.
+			lastHeard := resTs
+			stopAt, stopped := sess.RecordingStopAt()
+			if !stopped || stopAt.IsZero() {
+				stopAt, stopped = time.Now(), streamEndedByStop(sess)
+			}
+			// An observe-only capture whose stream ended with its connection
+			// holds what the client read (RespReadInPart), recorded as such.
+			readInPart := sess.Opts.SkipTLSMITM && sess.EndedWithConnection(fakeconn.FromDest)
+			if f := openAtStopAfterHead(sess, finalReq, finalResp, lastHeard, stopAt); stopped && !readInPart && f != nil {
+				if openAtStopKey == nil {
+					openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+				}
+				if !h.takeOpenAtStopSlot(openAtStopKey) {
+					openAtStopSkipped++
+					return nil
+				}
+				fault = f
+			}
+		}
+		if streamEnded && fault == nil {
 			if reason, ok := partAnswerLeftOut(sess); ok {
 				// The client's own end, partway through the response, records
 				// no fault: the response is not known to be
@@ -722,6 +806,105 @@ func openAtStopOnSignal(sess *supervisor.Session) *models.Fault {
 		return openAtStopFault()
 	}
 	return nil
+}
+
+// openAtStopAfterHeadQuiet is how long the upstream must have sent nothing
+// before the recording's stop for openAtStopAfterHead to record its answer as
+// held: a long-poll's upstream sent its head when the call came and holds
+// the rest until something changes, while an answer still arriving at the
+// stop (a download) is not one it holds. A variable for the tests.
+var openAtStopAfterHeadQuiet = 10 * time.Second
+
+// openAtStopAfterHead is the fault of a call whose upstream had sent the
+// answer's head (and perhaps part of its body) and was holding the rest when
+// the recording ended: a long-poll that answers its head at once (a config
+// watch). Recorded as a timeout open at the stop after the head
+// (buildFaultAfterHead keeps the head and the body bytes as sent), replay
+// sends those and holds the call until the application closes it or the run
+// ends (serveFault, holdAnswer), and matches it, as every open-at-stop
+// recording, only when no answered recording matches. Left as nothing
+// records it otherwise, before (partAnswerLeftOut: the exchange left out), a
+// replay of the same call had no mock and failed at once (a 502) where the
+// upstream held it.
+//
+// nil unless the head is whole and frames a body (a Content-Length or chunked:
+// a body the upstream's close ends is not known to be cut by the stop), no
+// chunk of the call was lost (Session.IsMockIncomplete), the stop or the
+// application's exit, not a side's giving up, ended the call
+// (openAtStopOnSignal), and the upstream had sent nothing for
+// openAtStopAfterHeadQuiet by the stop (lastHeard, stopAt).
+func openAtStopAfterHead(sess *supervisor.Session, req, resp []byte, lastHeard, stopAt time.Time) *models.Fault {
+	_, _, status, headWhole := messageHead(resp, true)
+	if !headWhole || status == http.StatusSwitchingProtocols {
+		return nil
+	}
+	method := requestMethod(req)
+	if framedHeadOnly(method, status) || tunnelFollows(method, status) || bodyEndsAtClose(resp, method) {
+		return nil
+	}
+	if sess.IsMockIncomplete() || openAtStopOnSignal(sess) == nil {
+		return nil
+	}
+	if lastHeard.IsZero() || stopAt.Sub(lastHeard) < openAtStopAfterHeadQuiet {
+		return nil
+	}
+	f := openAtStopFault()
+	f.AfterHead = true
+	f.Observed = "the head and part of the answer, then no more by the recording's end"
+	return f
+}
+
+// streamEndedByStop reports, for a stream that ended with no stop instant
+// noted (Session.RecordingStopAt), whether the recording's stop or the
+// application's exit is known to have ended it: the recording's context is
+// done (Session.RecordingStopping), or an end was read as the stop's or the
+// exit's: the client's own (ClientEndNoFault EndAtStop or EndAtExit), or the
+// upstream's, read first, which records no fault only at the stop
+// (EndFollowedStop). A stream that ended with no such sign is not taken for
+// one the stop held open.
+func streamEndedByStop(sess *supervisor.Session) bool {
+	if sess.RecordingStopping() {
+		return true
+	}
+	switch sess.ClientEndNoFault() {
+	case supervisor.EndAtStop, supervisor.EndAtExit:
+		return true
+	}
+	first, ended := sess.FirstPeerEnded()
+	return ended && first == fakeconn.FromDest && sess.EndFollowedStop()
+}
+
+// bodyHeldAtStop decides, once the recording's stop woke the read of a
+// response's body, whether the upstream was holding the rest at the stop:
+// held is true once the stream's capture is past the stop's instant
+// (fakeconn.FakeConn.CapturedPast) with no chunk captured before it left to
+// read, and false while one is (it is read on first). The decision goes by
+// capture time, as the first byte's does: a parser behind its capture can be
+// woken before a body chunk captured before the stop reaches it. err is the
+// stream's end or failure met while waiting.
+func bodyHeldAtStop(sess *supervisor.Session) (stopAt time.Time, held bool, err error) {
+	stopAt, ok := sess.RecordingStopAt()
+	if !ok || stopAt.IsZero() {
+		return time.Now(), true, nil
+	}
+	for {
+		past, wakeCh := sess.DestStream.CapturedPast(stopAt)
+		stop := wakeCh
+		if past {
+			stop = closedStopCh
+		}
+		c, perr := sess.DestStream.PeekOrStop(stop)
+		if errors.Is(perr, fakeconn.ErrStopped) {
+			if past {
+				return stopAt, true, nil
+			}
+			continue
+		}
+		if perr != nil {
+			return stopAt, false, perr
+		}
+		return stopAt, c.ReadAt.IsZero() || c.ReadAt.After(stopAt), nil
+	}
 }
 
 // noAnswerFault is the fault a call ended in that got no byte of an answer, as
@@ -1126,12 +1309,20 @@ func (h *HTTP) readResponseWrites(stream *fakeconn.FakeConn, finalResp *[]byte, 
 // the last chunk it took bytes of (zero when none carried one), and frame's
 // error or the stream's, the message unfinished.
 func readMessageV2(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite) (time.Time, error) {
+	return readMessageV2OrStop(stream, msg, frame, writes, nil)
+}
+
+// readMessageV2OrStop is readMessageV2 that returns fakeconn.ErrStopped, with
+// the message unfinished and nothing of it lost, once stop is closed while no
+// chunk is pending on the stream (fakeconn.FakeConn.PeekOrStop): a call that
+// read on there resumes with the same frame and msg. A nil stop never stops.
+func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}) (time.Time, error) {
 	var lastWr time.Time
 	_, done, err := frame.end(*msg)
 	for !done && err == nil {
 		// The chunk is looked at before it is taken: only the end of the
 		// message, framed with it, says how much of it is the message's.
-		c, perr := stream.Peek()
+		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
 		}
