@@ -187,7 +187,9 @@ func openAtStopOnly(ctx context.Context) bool {
 }
 
 // isOpenAtStop reports whether m is a recording of a call still waiting for
-// its first answer byte when the recording stopped.
+// its answer when the recording stopped: for its first byte, or, with
+// Fault.AfterHead, for the rest of an answer whose head (and BodyBytes of its
+// body) had come, which m's response holds.
 func isOpenAtStop(m *models.Mock) bool {
 	if m == nil {
 		return false

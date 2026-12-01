@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -114,7 +115,10 @@ func TestRecordV2_OpenAtStopAfterHeadWhenTheStopClosesTheApp(t *testing.T) {
 			relayed(t, c.app, a.head+a.body)
 			time.Sleep(200 * time.Millisecond)
 
+			// keploy record's stop (Proxy.SetGracefulShutdown): the stop
+			// begins and its instant is noted, then the application stops.
 			c.stopBegun.Store(true)
+			c.mgr.NoteStop(time.Now())
 			_ = c.app.Close()
 			if strings.Contains(a.head, "chunked") {
 				awaitFIN(t, c.dest)
@@ -200,10 +204,34 @@ func TestRecordV2_AnAnswerStillArrivingAtTheStopIsNotOpenAtStop(t *testing.T) {
 		write(t, c.dest, c.dst, head+"01234")
 		relayed(t, c.app, head+"01234")
 		c.stopBegun.Store(true)
+		c.mgr.NoteStop(time.Now())
 		_ = c.app.Close()
 		for _, m := range c.end(t) {
 			if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
 				t.Errorf("recorded %v; want no open-at-stop mock for an answer still arriving", m.Spec.Fault)
+			}
+		}
+	})
+	// The parser runs behind its capture: it reads the stream's end long
+	// after the stop. The quiet is judged at the stop's instant, not when the
+	// parser reads the end, so an answer still arriving at the stop is not
+	// taken for one the upstream held.
+	t.Run("the stop closes the app, the parser reads it late", func(t *testing.T) {
+		quietFor(t, 100*time.Millisecond)
+		c := newRelayedConn(t)
+		c.startRelay(t)
+		write(t, c.app, c.src, ahWatchReq)
+		relayed(t, c.dest, ahWatchReq)
+		write(t, c.dest, c.dst, head+"01234")
+		relayed(t, c.app, head+"01234")
+		c.stopBegun.Store(true)
+		c.mgr.NoteStop(time.Now())
+		_ = c.app.Close()
+		time.Sleep(400 * time.Millisecond)
+		c.startParser(t)
+		for _, m := range c.end(t) {
+			if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+				t.Errorf("recorded %v; want no open-at-stop mock: the answer was still arriving at the stop", m.Spec.Fault)
 			}
 		}
 	})
@@ -259,4 +287,57 @@ func TestFault_OpenAtStopAfterHeadValidates(t *testing.T) {
 	if got := f.String(); !strings.Contains(got, "open when the recording stopped") || !strings.Contains(got, "the head and 5 body bytes") {
 		t.Errorf("String = %q; want it to say the call was open at the stop after the head and 5 body bytes", got)
 	}
+}
+
+// The upstream closed partway through the answer before the stop: its end is
+// the upstream's, not the stop's, though the stop is noted before the parser
+// reads it. It stays the truncate it was, never open at the stop.
+func TestRecordV2_AnUpstreamCloseBeforeTheStopIsNotOpenAtStop(t *testing.T) {
+	quietFor(t, 50*time.Millisecond)
+	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
+	c := newRelayedConn(t)
+	c.startRelay(t)
+	write(t, c.app, c.src, ahWatchReq)
+	relayed(t, c.dest, ahWatchReq)
+	write(t, c.dest, c.dst, head+"01234")
+	relayed(t, c.app, head+"01234")
+	time.Sleep(200 * time.Millisecond)
+	_ = c.dest.Close()
+	awaitPeerEnd(t, c, fakeconn.FromDest)
+	c.stopBegun.Store(true)
+	c.mgr.NoteStop(time.Now())
+	c.startParser(t)
+	mocks := c.end(t)
+	if len(mocks) != 1 || mocks[0].Spec.Fault == nil || mocks[0].Spec.Fault.OpenAtStop || mocks[0].Spec.Fault.Kind != models.FaultTruncate {
+		var f *models.Fault
+		if len(mocks) == 1 {
+			f = mocks[0].Spec.Fault
+		}
+		t.Fatalf("recorded %d mocks, fault %v; want the upstream's truncate, not open at the stop", len(mocks), f)
+	}
+}
+
+// Under the default quiet (openAtStopAfterHeadQuiet), a watch re-armed a few
+// seconds before the stop, its head sent and its body held since, is
+// recorded open at the stop.
+func TestRecordV2_AWatchReArmedShortlyBeforeTheStopIsOpenAtStop(t *testing.T) {
+	if openAtStopAfterHeadQuiet > 2*time.Second {
+		t.Fatalf("openAtStopAfterHeadQuiet = %s; want at most 2s, so a watch re-armed seconds before the stop is held", openAtStopAfterHeadQuiet)
+	}
+	a := ahAnswers[0]
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, ahWatchReq)
+	relayed(t, c.dest, ahWatchReq)
+	write(t, c.dest, c.dst, a.head)
+	relayed(t, c.app, a.head)
+	time.Sleep(openAtStopAfterHeadQuiet + 500*time.Millisecond)
+	c.mgr.NoteStop(time.Now())
+	select {
+	case m := <-c.mocks:
+		wantOpenAfterHead(t, m, a)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no mock within 5s of the stop; want the re-armed watch recorded open at the stop")
+	}
+	_ = c.end(t)
 }
