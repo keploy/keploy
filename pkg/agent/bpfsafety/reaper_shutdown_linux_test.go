@@ -688,3 +688,300 @@ func TestGraceReaper_TimedOutRetryAnchorsRetainedOnShutdown(t *testing.T) {
 		t.Fatalf("retainedAnchorLinks = %v (len=%d), want [%p]", retained, len(retained), stub)
 	}
 }
+
+type cancelOnFirstWriteStore struct {
+	stateStore
+	onFirstWrite func()
+	once         sync.Once
+}
+
+func (s *cancelOnFirstWriteStore) writeState(dir string, st reaperState) error {
+	err := s.stateStore.writeState(dir, st)
+	s.once.Do(func() {
+		if s.onFirstWrite != nil {
+			s.onFirstWrite()
+		}
+	})
+	return err
+}
+
+func TestGraceReaper_BetweenDirsCancelLeavesUnreachedDirsUntouched(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+
+	// Seed N fresh dead-owner dirs with NO reaper state so Pass 1 writes
+	// stateDeadPass1 and returns without hitting any in-processDeadDir ctx
+	// check — exercising ONLY the between-dirs ctx check in roundWithContext.
+	// Hold LOCK_EX on dir 1 (simulating a live sibling agent) so removing the
+	// between-dirs loop ctx checks cannot silently fall back to processDeadDir's
+	// entry check on dir 1: the loop would skip locked dir 1 via Flock and
+	// under-report deferredDirs (N-2 instead of N-1).
+	const numDirs = 6
+	deadDirs := make([]string, 0, numDirs)
+	for i := 0; i < numDirs; i++ {
+		dir := filepath.Join(root, fmt.Sprintf("%spass1-%02d", GraceDirPrefix, i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "000001-p"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		deadDirs = append(deadDirs, dir)
+	}
+	lockFD, err := unix.Open(deadDirs[1], unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(lockFD)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(lockFD) })
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	logger := zap.New(core)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan struct{})
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, logger)
+	r.store = &cancelOnFirstWriteStore{
+		stateStore: autoStateStore{},
+		onFirstWrite: func() {
+			cancel()
+			close(cancelled)
+		},
+	}
+
+	r.start(ctx)
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Pass 1 writeState on dir 0")
+	}
+
+	if !r.stopAndWait(cancel) {
+		t.Fatal("stopAndWait returned false on between-dirs cancel")
+	}
+
+	// Dir 0 finished Pass 1; dirs 1..N-1 must be byte-for-byte untouched:
+	// pins still present and NO reaper state written.
+	baseStore := autoStateStore{}
+	if st, ok, err := baseStore.readState(deadDirs[0]); err != nil || !ok || st.Flags&stateDeadPass1 == 0 {
+		t.Fatalf("dir 0 state = (%+v, %v, %v), want stateDeadPass1", st, ok, err)
+	}
+	for i := 1; i < numDirs; i++ {
+		pinData, err := os.ReadFile(filepath.Join(deadDirs[i], "000001-p"))
+		if err != nil {
+			t.Fatalf("unreached dir %d (%s) pin missing: %v", i, deadDirs[i], err)
+		}
+		if string(pinData) != "x" {
+			t.Fatalf("unreached dir %d pin content = %q, want %q", i, string(pinData), "x")
+		}
+		if st, ok, err := baseStore.readState(deadDirs[i]); err != nil || ok {
+			t.Fatalf("unreached dir %d unexpectedly got reaper state (%+v, ok=%v, err=%v)", i, st, ok, err)
+		}
+	}
+
+	deferredLogs := filterDeferredLogs(logs)
+	if len(deferredLogs) != 1 {
+		t.Fatalf("got %d deferred logs, want 1 (all logs: %v)", len(deferredLogs), logs.All())
+	}
+	gotDeferred, ok := deferredLogs[0].ContextMap()["deferredDirs"].(int64)
+	if !ok || gotDeferred != numDirs-1 {
+		t.Fatalf("deferredDirs = %v (ok=%v), want %d", deferredLogs[0].ContextMap()["deferredDirs"], ok, numDirs-1)
+	}
+}
+
+func TestGraceReaper_StatsFallbackMultiTargetCancelsPromptly(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+
+	deadDirs := seedPass1DeadGraceDirs(t, root, 1)
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	logger := zap.New(core)
+
+	const numTargets = 8
+	const rebuildDur = 150 * time.Millisecond
+	keyToFunc := make(map[uint64]string, numTargets)
+	for i := uint64(1); i <= numTargets; i++ {
+		keyToFunc[i] = fmt.Sprintf("stats_fallback_fn_%d", i)
+	}
+
+	var rebuildCalls atomic.Int32
+	var enableStatsCalls atomic.Int32
+	firstRebuild := make(chan struct{})
+	var firstOnce sync.Once
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, logger)
+	r.statsProbeWait = time.Millisecond
+	r.kallsymsSysctlFn = func() bool { return false }
+	r.inspectTargetsFn = func(string) (dirTargets, error) {
+		return dirTargets{keyToFunc: keyToFunc}, nil
+	}
+	r.rebuildTargetFn = func(string) error {
+		rebuildCalls.Add(1)
+		firstOnce.Do(func() { close(firstRebuild) })
+		time.Sleep(rebuildDur)
+		return nil
+	}
+	r.enableStatsFn = func() (io.Closer, error) {
+		enableStatsCalls.Add(1)
+		return nil, unix.EPERM
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.start(ctx)
+
+	select {
+	case <-firstRebuild:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first stats-fallback rebuild")
+	}
+
+	start := time.Now()
+	exited := r.stopAndWait(cancel)
+	elapsed := time.Since(start)
+
+	if !exited {
+		t.Fatalf("stopAndWait returned false (elapsed=%v)", elapsed)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("stopAndWait took %v across %d targets (uncancelled=%v), want <= 600ms",
+			elapsed, numTargets, numTargets*rebuildDur)
+	}
+	if got := rebuildCalls.Load(); got > 2 {
+		t.Fatalf("rebuildCalls = %d after cancel, want <= 2", got)
+	}
+	if got := enableStatsCalls.Load(); got != 0 {
+		t.Fatalf("enableStatsCalls = %d after mid-rebuild cancel, want 0", got)
+	}
+	if _, err := os.Stat(filepath.Join(deadDirs[0], "000001-p")); err != nil {
+		t.Fatalf("grace dir missing after stats-fallback multi-target cancel: %v", err)
+	}
+	deferredLogs := filterDeferredLogs(logs)
+	if len(deferredLogs) != 1 {
+		t.Fatalf("got %d deferred logs, want 1", len(deferredLogs))
+	}
+	if got, ok := deferredLogs[0].ContextMap()["deferredDirs"].(int64); !ok || got != 1 {
+		t.Fatalf("deferredDirs = %v, want 1", deferredLogs[0].ContextMap()["deferredDirs"])
+	}
+}
+
+func TestGraceReaper_Case2StuckFuncsRebuildLoopCancelsPromptly(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+
+	const numTargets = 8
+	const rebuildDur = 150 * time.Millisecond
+	keyToFunc := make(map[uint64]string, numTargets)
+	tramps := make(map[uint64][]uint64, numTargets)
+	snap := make([]trampImageRef, 0, numTargets)
+	for i := uint64(1); i <= numTargets; i++ {
+		addr := uint64(0xffffffffc0400000) + i*0x100
+		keyToFunc[i] = fmt.Sprintf("stuck_case2_fn_%d", i)
+		tramps[i] = []uint64{addr}
+		snap = append(snap, trampImageRef{Key: i, Addr: addr})
+	}
+
+	dir := filepath.Join(root, GraceDirPrefix+"case2-stuck-00")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "000001-p"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := autoStateStore{}
+	if err := store.writeSnapshot(dir, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.writeState(dir, reaperState{
+		Flags:           stateCleanSnapshot,
+		FirstSeenBootNs: 1,
+		SnapshotCount:   uint64(len(snap)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	logger := zap.New(core)
+
+	var rebuildCalls atomic.Int32
+	firstRebuild := make(chan struct{})
+	var firstOnce sync.Once
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, logger)
+	r.bootNowNs = func() uint64 { return uint64(10 * time.Second) }
+	r.dynamicTrampImageFn = func() bool { return true }
+	r.kallsymsSysctlFn = func() bool { return true }
+	r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return tramps, true, nil }
+	r.inspectTargetsFn = func(string) (dirTargets, error) {
+		return dirTargets{keyToFunc: keyToFunc}, nil
+	}
+	r.rebuildTargetFn = func(string) error {
+		rebuildCalls.Add(1)
+		firstOnce.Do(func() { close(firstRebuild) })
+		time.Sleep(rebuildDur)
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.start(ctx)
+
+	select {
+	case <-firstRebuild:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first case-2 stuckFuncs rebuild")
+	}
+
+	start := time.Now()
+	exited := r.stopAndWait(cancel)
+	elapsed := time.Since(start)
+
+	if !exited {
+		t.Fatalf("stopAndWait returned false (elapsed=%v)", elapsed)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("stopAndWait took %v across %d stuckFuncs targets (uncancelled=%v), want <= 600ms",
+			elapsed, numTargets, numTargets*rebuildDur)
+	}
+	if got := rebuildCalls.Load(); got > 2 {
+		t.Fatalf("rebuildCalls = %d after cancel, want <= 2", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "000001-p")); err != nil {
+		t.Fatalf("grace dir missing after case-2 stuckFuncs cancel: %v", err)
+	}
+	st, ok, serr := store.readState(dir)
+	if serr != nil || !ok {
+		t.Fatalf("readState after cancel = (%+v, %v, %v), want stateCleanSnapshot preserved", st, ok, serr)
+	}
+	if st.Flags&stateForcedRebuild != 0 {
+		t.Fatalf("stateForcedRebuild set despite cancelled case-2 stuckFuncs loop: flags=%#x", st.Flags)
+	}
+	deferredLogs := filterDeferredLogs(logs)
+	if len(deferredLogs) != 1 {
+		t.Fatalf("got %d deferred logs, want 1", len(deferredLogs))
+	}
+	if got, ok := deferredLogs[0].ContextMap()["deferredDirs"].(int64); !ok || got != 1 {
+		t.Fatalf("deferredDirs = %v, want 1", deferredLogs[0].ContextMap()["deferredDirs"])
+	}
+}
+
+func TestGraceReaper_DefaultStopWaitTimeoutConstraint(t *testing.T) {
+	resetStateForTest(t)
+	r := newGraceReaper(t.TempDir(), GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	if r.stopWaitTimeout != DefaultStopWaitTimeout {
+		t.Fatalf("newGraceReaper().stopWaitTimeout = %v, want DefaultStopWaitTimeout (%v)",
+			r.stopWaitTimeout, DefaultStopWaitTimeout)
+	}
+	// DefaultStopWaitTimeout must stay well under Docker/Compose's default 10s
+	// SIGTERM stop timeout so GracefulShutdown always finishes disarming,
+	// detaching, and persisting snapshots before Compose SIGKILLs the agent.
+	const maxAllowedStopWait = 5 * time.Second
+	if DefaultStopWaitTimeout <= 0 || DefaultStopWaitTimeout > maxAllowedStopWait {
+		t.Fatalf("DefaultStopWaitTimeout = %v, want in (0, %v] (well under 10s Docker stop timeout)",
+			DefaultStopWaitTimeout, maxAllowedStopWait)
+	}
+}
