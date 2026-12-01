@@ -66,9 +66,12 @@ func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Contex
 	ctx, stop := watchClient(ctx, client)
 	select {
 	case heavyTurns() <- struct{}{}:
+		var once sync.Once
 		return ctx, func() {
-			<-heavyTurns()
-			stop()
+			once.Do(func() {
+				<-heavyTurns()
+				stop()
+			})
 		}, nil
 	case <-ctx.Done():
 		stop()

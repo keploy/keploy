@@ -29,15 +29,20 @@ func tcpPair(t *testing.T) (app, proxy net.Conn) {
 	}
 	defer ln.Close()
 	accepted := make(chan net.Conn, 1)
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		c, _ := ln.Accept()
 		accepted <- c
 	}()
 	app, err = net.Dial("tcp", ln.Addr().String())
 	if err != nil {
+		_ = ln.Close()
+		<-acceptDone
 		t.Fatal(err)
 	}
 	proxy = <-accepted
+	<-acceptDone
 	if proxy == nil {
 		t.Fatal("accept failed")
 	}
