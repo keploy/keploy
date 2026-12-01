@@ -664,8 +664,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 				}
 				// Last-resort fallback for calls recorded as still waiting for
-				// their first answer byte when the recording stopped
-				// (Fault.OpenAtStop). Excluded from every primary pass so an
+				// their answer (its first byte, or the rest after its head)
+				// when the recording stopped (Fault.OpenAtStop). Excluded from every primary pass so an
 				// open-at-stop copy can never shadow an answered recording of
 				// the same request; matched here under the same noise,
 				// provenswitch, and window rules. On a hit, matchOf has
