@@ -2480,6 +2480,26 @@ func (m *SyncMockManager) OutQueuedTo(ch chan<- *models.Mock) bool {
 	return false
 }
 
+// OutDrainedTo returns a channel that is closed once an active output drainer
+// for ch has finished delivering or giving up its queued mocks and run each
+// send's done callback, or nil when no drainer is active for ch.
+func (m *SyncMockManager) OutDrainedTo(ch chan<- *models.Mock) <-chan struct{} {
+	if m == nil || ch == nil {
+		return nil
+	}
+	m.outQueueMu.Lock()
+	defer m.outQueueMu.Unlock()
+	if m.out != nil && m.out.ch == ch && m.out.draining {
+		return m.out.drained
+	}
+	for l := range m.outOld {
+		if l.ch == ch {
+			return l.drained
+		}
+	}
+	return nil
+}
+
 // outStallBound is the drainer's stall bound: outChanStall unless a test set
 // outStall.
 func (m *SyncMockManager) outStallBound() time.Duration {

@@ -185,6 +185,16 @@ func pooledRun(t *testing.T, viaSyncMock bool, after []byte) (m *models.Mock, pe
 			end()
 			awaitParser(mocks, done)
 		}
+		if viaSyncMock {
+			drained := make(chan struct{})
+			go func() {
+				defer close(drained)
+				for range mocks {
+				}
+			}()
+			mgr.CloseOutChan()
+			<-drained
+		}
 	})
 	for i := 0; i < 2; i++ {
 		select {
@@ -218,6 +228,17 @@ func pooledRun(t *testing.T, viaSyncMock bool, after []byte) (m *models.Mock, pe
 	end()
 	if n := endOfParser(t, mocks, done); n != 0 {
 		t.Fatalf("handed on %d more mocks after the one the stop decided", n)
+	}
+	// On the syncMock path, AddMock may have queued the mock onto the
+	// manager's async output drainer (because mocks is unbuffered and read
+	// only after BacklogBefore begins the stop) and returned to the parser
+	// before the drainer finished its post-delivery sentID callback (which
+	// clears m.sending). Wait on OutDrainedTo until the drainer exits before
+	// asking BacklogBefore whether anything is still pending.
+	if viaSyncMock {
+		if n := drainSyncMockOut(t, mgr, mocks); n != 0 {
+			t.Fatalf("handed on %d more mocks after the one the stop decided", n)
+		}
 	}
 	if st := mgr.BacklogBefore(stop); st.Pending {
 		t.Fatalf("handed on, the stop still finds it pending: %+v", st)
@@ -383,6 +404,27 @@ func awaitParser(mocks <-chan *models.Mock, done <-chan error) {
 		case <-mocks:
 		case <-done:
 			return
+		}
+	}
+}
+
+// drainSyncMockOut waits for mgr's output drainer on mocks to finish its
+// post-delivery bookkeeping (sentID clearing m.sending) and exit, taking and
+// counting any unexpected extra mock so a queued second mock cannot block it.
+func drainSyncMockOut(t *testing.T, mgr *syncMock.SyncMockManager, mocks chan *models.Mock) (more int) {
+	t.Helper()
+	deadline := time.After(waitBound)
+	for {
+		drained := mgr.OutDrainedTo(mocks)
+		if drained == nil {
+			return more
+		}
+		select {
+		case <-mocks:
+			more++
+		case <-drained:
+		case <-deadline:
+			t.Fatal("the manager's output drainer did not finish after its mock was taken")
 		}
 	}
 }
