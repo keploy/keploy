@@ -2742,7 +2742,7 @@ func (m *SyncMockManager) SendingTestCase(name string, start, end time.Time) boo
 	return !out
 }
 
-// sendingTestCaseOfMu is held by SendTestCaseOf while it holds its
+// sendingTestCaseOfMu is held by SendTestCaseOfDests while it holds its
 // managers' sharedLossMu: every other path takes one manager's alone, so no
 // two callers can each hold one the other waits for.
 var sendingTestCaseOfMu sync.Mutex
@@ -2762,6 +2762,14 @@ func SendingTestCaseOf(mgrs []*SyncMockManager, name string, start, end time.Tim
 	return SendTestCaseOf(mgrs, "", name, start, end, nil)
 }
 
+// SendTestCaseDest pairs a SyncMockManager with the destination key under which
+// it notes a sent test case in SendTestCaseOfDests (matching the key its
+// SetDestinationOf callback returns for mocks).
+type SendTestCaseDest struct {
+	Mgr  *SyncMockManager
+	Dest string
+}
+
 // SendTestCaseOf is SendingTestCaseOf for a test case sent to the recording
 // of dest, by a stream that may refuse it: when each of mgrs may send it, it
 // calls send, under their locks, and notes the test case sent in each only
@@ -2773,39 +2781,59 @@ func SendingTestCaseOf(mgrs []*SyncMockManager, name string, start, end time.Tim
 // the test case was sent, false when one of mgrs left it out (send is then
 // not called) or send refused it. A nil send queues it.
 func SendTestCaseOf(mgrs []*SyncMockManager, dest, name string, start, end time.Time, send func() bool) bool {
-	ms := make([]*SyncMockManager, 0, len(mgrs))
+	targets := make([]SendTestCaseDest, 0, len(mgrs))
 	for _, m := range mgrs {
-		if m != nil && !slices.Contains(ms, m) {
-			ms = append(ms, m)
+		targets = append(targets, SendTestCaseDest{Mgr: m, Dest: dest})
+	}
+	return SendTestCaseOfDests(targets, name, start, end, send)
+}
+
+// SendTestCaseOfDests is SendTestCaseOf when each manager keys its destinations
+// under a different namespace — for example, a DaemonSet per-app manager keyed
+// by bare pod name alongside the node-default manager keyed by recording key.
+// It acquires all managers' sharedLossMu locks atomically under
+// sendingTestCaseOfMu, checks every manager before calling send, and notes the
+// test case sent on each manager under its paired Dest only when send queues it.
+// Callers must not pass the same manager twice with different Dest values:
+// nil managers and repeated entries for an already-seen manager are skipped
+// (keeping the first entry's Dest).
+func SendTestCaseOfDests(targets []SendTestCaseDest, name string, start, end time.Time, send func() bool) bool {
+	ts := make([]SendTestCaseDest, 0, len(targets))
+	seen := make([]*SyncMockManager, 0, len(targets))
+	for _, t := range targets {
+		if t.Mgr == nil || slices.Contains(seen, t.Mgr) {
+			continue
 		}
+		seen = append(seen, t.Mgr)
+		ts = append(ts, t)
 	}
 	w := sendingWindow(start, end)
-	sent, cutBy := sendTestCaseOfLocked(ms, dest, name, start, w, send)
+	sent, cutBy := sendTestCaseOfDestsLocked(ts, name, start, w, send)
 	if cutBy != nil {
 		cutBy.sayCutLeftOut(name, w)
 	}
 	return sent
 }
 
-// sendTestCaseOfLocked is SendTestCaseOf under its managers' locks, which it
-// takes and lets go of. cutBy is the manager whose stale cutoff's loss
-// (cutLost) left the test case out, for the line that names it once the
-// locks are let go of; nil when none did.
-func sendTestCaseOfLocked(ms []*SyncMockManager, dest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager) {
+// sendTestCaseOfDestsLocked is SendTestCaseOfDests under its managers' locks,
+// which it takes and lets go of. cutBy is the manager whose stale cutoff's loss
+// (cutLost) left the test case out, for the line that names it once the locks
+// are let go of; nil when none did.
+func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager) {
 	sendingTestCaseOfMu.Lock()
 	defer sendingTestCaseOfMu.Unlock()
-	for _, m := range ms {
-		m.sharedLossMu.Lock()
+	for _, t := range ts {
+		t.Mgr.sharedLossMu.Lock()
 	}
 	defer func() {
-		for _, m := range ms {
-			m.sharedLossMu.Unlock()
+		for _, t := range ts {
+			t.Mgr.sharedLossMu.Unlock()
 		}
 	}()
-	for _, m := range ms {
-		if out, cut := m.leavesOutLocked(w); out {
+	for _, t := range ts {
+		if out, cut := t.Mgr.leavesOutLocked(w); out {
 			if cut {
-				cutBy = m
+				cutBy = t.Mgr
 			}
 			return false, cutBy
 		}
@@ -2813,8 +2841,8 @@ func sendTestCaseOfLocked(ms []*SyncMockManager, dest, name string, rawStart tim
 	if send != nil && !send() {
 		return false, nil
 	}
-	for _, m := range ms {
-		m.noteSentLocked(m.destKey(dest), m.sentName(name, rawStart), w)
+	for _, t := range ts {
+		t.Mgr.noteSentLocked(t.Mgr.destKey(t.Dest), t.Mgr.sentName(name, rawStart), w)
 	}
 	return true, nil
 }
