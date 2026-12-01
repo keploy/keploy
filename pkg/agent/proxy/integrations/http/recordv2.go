@@ -289,7 +289,11 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			// stop ended its stream partway. Recorded as a timeout after the
 			// head, replay sends what the upstream sent and holds the call,
 			// as the upstream did (pendingAtStopFault).
-			if _, _, _, headWhole := messageHead(finalResp, true); headWhole {
+			// A body its head frames (a Content-Length, chunked): one that
+			// ends at the upstream's close is not known to be cut by the
+			// stop, and is left out as before (LeftOutCloseNotRead).
+			_, _, _, headWhole := messageHead(finalResp, true)
+			if headWhole && !bodyEndsAtClose(finalResp, requestMethod(finalReq)) {
 				fault = pendingAtStopFault(sess, resTs, true)
 			}
 		}
@@ -495,7 +499,7 @@ var pendingAtStopMin = 10 * time.Second
 //
 // lastHeard is when the upstream last sent anything for the call: the
 // request's time when nothing of the answer came, else the last write of the
-// answer. nil unless the recording was stopping (Session.RecordingStopping),
+// answer. nil unless the recording's stop had begun (stopBegan),
 // the upstream had sent nothing for pendingAtStopMin by the stop
 // (Session.StoppedAt), and nothing but the stop ended the connection: no end
 // before it (Session.FirstPeerEnded), or a first end that was the stop's or
@@ -503,21 +507,40 @@ var pendingAtStopMin = 10 * time.Second
 // application's end before the stop is judged as before (noAnswerFault,
 // partAnswerFault), and a capture hole or a chunk the capture lost, a server
 // that spoke unasked (its idle close) or a client the relay says stopped
-// taking the stream leave the call as it was recorded before.
+// taking the stream, other than at the stop, leave the call as it was
+// recorded before.
 func pendingAtStopFault(sess *supervisor.Session, lastHeard time.Time, afterHead bool) *models.Fault {
-	if lastHeard.IsZero() || !sess.RecordingStopping() {
+	if lastHeard.IsZero() || !stopBegan(sess) {
 		return nil
 	}
 	if _, hole := sess.EndedAtHole(fakeconn.FromDest); hole || sess.IsMockIncomplete() {
 		return nil
 	}
-	if sess.ServerSpokeUnasked() || sess.EndedWhereClientStopped() {
+	if sess.ServerSpokeUnasked() {
+		return nil
+	}
+	// The relay ended the upstream's stream where the client stopped taking
+	// it: the upstream wrote after the client's close. Where the stop closed
+	// the client (EndAtStop), that write is the upstream's reply to the
+	// close (a Go server's long-poll handler returns as its request's
+	// context ends, and ends its chunked body), which the application never
+	// saw: the call was held until the stop. Otherwise the application may
+	// have stopped reading on its own, and the call is left as before.
+	if sess.EndedWhereClientStopped() && sess.ClientEndNoFault() != supervisor.EndAtStop {
 		return nil
 	}
 	if _, ended := sess.FirstPeerEnded(); ended && !sess.EndFollowedStop() {
 		return nil
 	}
-	waited := sess.StoppedAt().Sub(lastHeard)
+	// The stop's instant once the recording's context is done; before it
+	// (an end read once the stop began: the stop's first step, which stops
+	// the application), now, as the end was just read. StoppedAt is not
+	// asked then: its stamp stops the session's capture (OnStop).
+	stop := time.Now()
+	if sess.RecordingStopping() {
+		stop = sess.StoppedAt()
+	}
+	waited := stop.Sub(lastHeard)
 	if waited < pendingAtStopMin {
 		return nil
 	}
@@ -526,6 +549,21 @@ func pendingAtStopFault(sess *supervisor.Session, lastHeard time.Time, afterHead
 		observed = "no more of the answer by the recording's stop, " + waited.Round(time.Second).String() + " after its last bytes (a long-poll)"
 	}
 	return &models.Fault{Kind: models.FaultTimeout, AfterHead: afterHead, Observed: observed}
+}
+
+// stopBegan reports whether the recording's stop has begun for sess: its
+// context is done (Session.RecordingStopping), or a side's end was read once
+// the stop began (Proxy.StopBegun, which keploy sets before it stops the
+// application, so the ends it causes are read before the context is done):
+// the client's own end (ClientEndNoFault EndAtStop), or the upstream's, read
+// first, which records no fault only so (EndFollowedStop: no exit is the
+// upstream's).
+func stopBegan(sess *supervisor.Session) bool {
+	if sess.RecordingStopping() || sess.ClientEndNoFault() == supervisor.EndAtStop {
+		return true
+	}
+	first, ended := sess.FirstPeerEnded()
+	return ended && first == fakeconn.FromDest && sess.EndFollowedStop()
 }
 
 // noAnswerFault is the fault a call ended in that got no byte of an answer, as

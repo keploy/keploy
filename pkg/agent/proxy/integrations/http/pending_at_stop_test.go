@@ -101,6 +101,17 @@ func TestPendingAtStopFault(t *testing.T) {
 			reqTs: longAgo,
 		},
 		{
+			name: "the stop closed the client and the upstream wrote after its close",
+			session: func() *supervisor.Session {
+				s := stoppingSession()
+				s.MarkPeerEndedBy(fakeconn.FromClient, false, supervisor.EndAtStop)
+				s.MarkEndedWhereClientStopped()
+				return s
+			},
+			reqTs: longAgo,
+			want:  true,
+		},
+		{
 			name: "the relay says the client stopped taking the stream",
 			session: func() *supervisor.Session {
 				s := stoppingSession()
