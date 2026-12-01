@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 )
 
@@ -78,6 +79,10 @@ func TestTheDestinationMirrorsMatchTheObjects(t *testing.T) {
 		"redirect_proxy_map":  binary.Size(structs.DestInfo{}),
 		"orig_dst_by_cookie":  binary.Size(structs.DestInfo{}),
 		"proxy_listener_mark": binary.Size(proxyConnMark{}),
+		"dns_slot_alloc4":     binary.Size(dnsSlotAlloc{}),
+		"dns_slot_alloc6":     binary.Size(dnsSlotAlloc{}),
+		"dns_port4_to_ns":     binary.Size(dnsNS4Key{}),
+		"dns_port6_to_ns":     binary.Size(dnsNS6Key{}),
 	} {
 		m, ok := spec.Maps[name]
 		if !ok {
@@ -86,6 +91,37 @@ func TestTheDestinationMirrorsMatchTheObjects(t *testing.T) {
 		}
 		if int(m.ValueSize) != want {
 			t.Errorf("%s holds %d-byte values, its Go mirror is %d bytes", name, m.ValueSize, want)
+		}
+	}
+
+	// Verify agent.DNSMaxSlots matches KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h.
+	sameLayout(t, btfStruct(t, spec, "dns_slot_alloc_t"), dnsSlotAlloc{})
+	sameLayout(t, btfStruct(t, spec, "dns_ns4_key_t"), dnsNS4Key{})
+	sameLayout(t, btfStruct(t, spec, "dns_ns6_key_t"), dnsNS6Key{})
+	sameLayout(t, btfStruct(t, spec, "dns_slot_credit_key_t"), dnsSlotCreditKey{})
+	if m, ok := spec.Maps["dns_slot_credits"]; !ok {
+		t.Errorf("the object has no map dns_slot_credits")
+	} else {
+		if want := uint32(binary.Size(dnsSlotCreditKey{})); m.KeySize != want {
+			t.Errorf("dns_slot_credits holds %d-byte keys, its Go mirror is %d bytes", m.KeySize, want)
+		}
+		if m.ValueSize != 1 {
+			t.Errorf("dns_slot_credits holds %d-byte values, want 1", m.ValueSize)
+		}
+	}
+	if m, ok := spec.Maps["dns_redirected_cookies"]; !ok {
+		t.Errorf("the object has no map dns_redirected_cookies")
+	} else if m.KeySize != 8 || m.ValueSize != 1 {
+		t.Errorf("dns_redirected_cookies has key=%d val=%d, want key=8 val=1", m.KeySize, m.ValueSize)
+	}
+	for _, name := range []string{"dns_slot_ports4", "dns_slot_ports6"} {
+		m, ok := spec.Maps[name]
+		if !ok {
+			t.Errorf("the object has no map %s", name)
+			continue
+		}
+		if m.MaxEntries != agent.DNSMaxSlots {
+			t.Errorf("%s has max_entries %d, want agent.DNSMaxSlots (%d)", name, m.MaxEntries, agent.DNSMaxSlots)
 		}
 	}
 }

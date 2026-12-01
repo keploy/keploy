@@ -26,6 +26,16 @@ const (
 	bpfMapAppPortBinds                = "app_port_binds"
 	bpfMapAppPortInfo                 = "app_port_info"
 	bpfMapBindEvents                  = "bind_events"
+	bpfMapDnsNs4ToPort                = "dns_ns4_to_port"
+	bpfMapDnsNs6ToPort                = "dns_ns6_to_port"
+	bpfMapDnsPort4ToNs                = "dns_port4_to_ns"
+	bpfMapDnsPort6ToNs                = "dns_port6_to_ns"
+	bpfMapDnsRedirectedCookies        = "dns_redirected_cookies"
+	bpfMapDnsSlotAlloc4               = "dns_slot_alloc4"
+	bpfMapDnsSlotAlloc6               = "dns_slot_alloc6"
+	bpfMapDnsSlotCredits              = "dns_slot_credits"
+	bpfMapDnsSlotPorts4               = "dns_slot_ports4"
+	bpfMapDnsSlotPorts6               = "dns_slot_ports6"
 	bpfMapExcludedPids                = "excluded_pids"
 	bpfMapInstanceLost                = "instance_lost"
 	bpfMapInstanceOfTgid              = "instance_of_tgid"
@@ -69,6 +79,8 @@ const (
 	bpfProgK_bind6                    = "k_bind6"
 	bpfProgK_connect4                 = "k_connect4"
 	bpfProgK_connect6                 = "k_connect6"
+	bpfProgK_dnsEgress                = "k_dns_egress"
+	bpfProgK_dnsSlotFilter            = "k_dns_slot_filter"
 	bpfProgK_getpeername4             = "k_getpeername4"
 	bpfProgK_getpeername6             = "k_getpeername6"
 	bpfProgK_instanceFork             = "k_instance_fork"
@@ -144,6 +156,8 @@ type bpfProgramSpecs struct {
 	K_bind6                 *ebpf.ProgramSpec `ebpf:"k_bind6"`
 	K_connect4              *ebpf.ProgramSpec `ebpf:"k_connect4"`
 	K_connect6              *ebpf.ProgramSpec `ebpf:"k_connect6"`
+	K_dnsEgress             *ebpf.ProgramSpec `ebpf:"k_dns_egress"`
+	K_dnsSlotFilter         *ebpf.ProgramSpec `ebpf:"k_dns_slot_filter"`
 	K_getpeername4          *ebpf.ProgramSpec `ebpf:"k_getpeername4"`
 	K_getpeername6          *ebpf.ProgramSpec `ebpf:"k_getpeername6"`
 	K_instanceFork          *ebpf.ProgramSpec `ebpf:"k_instance_fork"`
@@ -186,6 +200,16 @@ type bpfMapSpecs struct {
 	AppPortBinds                *ebpf.MapSpec `ebpf:"app_port_binds"`
 	AppPortInfo                 *ebpf.MapSpec `ebpf:"app_port_info"`
 	BindEvents                  *ebpf.MapSpec `ebpf:"bind_events"`
+	DnsNs4ToPort                *ebpf.MapSpec `ebpf:"dns_ns4_to_port"`
+	DnsNs6ToPort                *ebpf.MapSpec `ebpf:"dns_ns6_to_port"`
+	DnsPort4ToNs                *ebpf.MapSpec `ebpf:"dns_port4_to_ns"`
+	DnsPort6ToNs                *ebpf.MapSpec `ebpf:"dns_port6_to_ns"`
+	DnsRedirectedCookies        *ebpf.MapSpec `ebpf:"dns_redirected_cookies"`
+	DnsSlotAlloc4               *ebpf.MapSpec `ebpf:"dns_slot_alloc4"`
+	DnsSlotAlloc6               *ebpf.MapSpec `ebpf:"dns_slot_alloc6"`
+	DnsSlotCredits              *ebpf.MapSpec `ebpf:"dns_slot_credits"`
+	DnsSlotPorts4               *ebpf.MapSpec `ebpf:"dns_slot_ports4"`
+	DnsSlotPorts6               *ebpf.MapSpec `ebpf:"dns_slot_ports6"`
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
 	InstanceLost                *ebpf.MapSpec `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.MapSpec `ebpf:"instance_of_tgid"`
@@ -262,6 +286,16 @@ type bpfMaps struct {
 	AppPortBinds                *ebpf.Map `ebpf:"app_port_binds"`
 	AppPortInfo                 *ebpf.Map `ebpf:"app_port_info"`
 	BindEvents                  *ebpf.Map `ebpf:"bind_events"`
+	DnsNs4ToPort                *ebpf.Map `ebpf:"dns_ns4_to_port"`
+	DnsNs6ToPort                *ebpf.Map `ebpf:"dns_ns6_to_port"`
+	DnsPort4ToNs                *ebpf.Map `ebpf:"dns_port4_to_ns"`
+	DnsPort6ToNs                *ebpf.Map `ebpf:"dns_port6_to_ns"`
+	DnsRedirectedCookies        *ebpf.Map `ebpf:"dns_redirected_cookies"`
+	DnsSlotAlloc4               *ebpf.Map `ebpf:"dns_slot_alloc4"`
+	DnsSlotAlloc6               *ebpf.Map `ebpf:"dns_slot_alloc6"`
+	DnsSlotCredits              *ebpf.Map `ebpf:"dns_slot_credits"`
+	DnsSlotPorts4               *ebpf.Map `ebpf:"dns_slot_ports4"`
+	DnsSlotPorts6               *ebpf.Map `ebpf:"dns_slot_ports6"`
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
 	InstanceLost                *ebpf.Map `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.Map `ebpf:"instance_of_tgid"`
@@ -314,6 +348,16 @@ func (m *bpfMaps) Close() error {
 		m.AppPortBinds,
 		m.AppPortInfo,
 		m.BindEvents,
+		m.DnsNs4ToPort,
+		m.DnsNs6ToPort,
+		m.DnsPort4ToNs,
+		m.DnsPort6ToNs,
+		m.DnsRedirectedCookies,
+		m.DnsSlotAlloc4,
+		m.DnsSlotAlloc6,
+		m.DnsSlotCredits,
+		m.DnsSlotPorts4,
+		m.DnsSlotPorts6,
 		m.ExcludedPids,
 		m.InstanceLost,
 		m.InstanceOfTgid,
@@ -370,6 +414,8 @@ type bpfPrograms struct {
 	K_bind6                 *ebpf.Program `ebpf:"k_bind6"`
 	K_connect4              *ebpf.Program `ebpf:"k_connect4"`
 	K_connect6              *ebpf.Program `ebpf:"k_connect6"`
+	K_dnsEgress             *ebpf.Program `ebpf:"k_dns_egress"`
+	K_dnsSlotFilter         *ebpf.Program `ebpf:"k_dns_slot_filter"`
 	K_getpeername4          *ebpf.Program `ebpf:"k_getpeername4"`
 	K_getpeername6          *ebpf.Program `ebpf:"k_getpeername6"`
 	K_instanceFork          *ebpf.Program `ebpf:"k_instance_fork"`
@@ -405,6 +451,8 @@ func (p *bpfPrograms) Close() error {
 		p.K_bind6,
 		p.K_connect4,
 		p.K_connect6,
+		p.K_dnsEgress,
+		p.K_dnsSlotFilter,
 		p.K_getpeername4,
 		p.K_getpeername6,
 		p.K_instanceFork,
