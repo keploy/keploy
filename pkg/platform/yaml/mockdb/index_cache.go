@@ -134,10 +134,11 @@ func (c *indexCache) on() bool {
 }
 
 // evictLocked drops the least recently used indexes until what is held fits
-// the budget. The caller holds mu.
+// the budget, or drops everything when the budget is 0 (cache off). The
+// caller holds mu.
 func (c *indexCache) evictLocked() {
 	var evicted uint64
-	for c.used > c.budget && c.lru.Len() > 0 {
+	for (c.budget == 0 || c.used > c.budget) && c.lru.Len() > 0 {
 		f := c.lru.Remove(c.lru.Back()).(*indexedFile)
 		c.used -= f.bytes
 		evicted++
@@ -398,7 +399,7 @@ func (c *indexCache) keep(f *indexedFile, p *fileProbe) {
 	f.seen = []seenFile{{info: p.info, mod: p.info.ModTime()}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if f.bytes > c.budget {
+	if c.budget == 0 || f.bytes > c.budget {
 		return
 	}
 	for e := c.lru.Front(); e != nil; e = e.Next() {
@@ -425,11 +426,18 @@ type indexBuilder struct {
 }
 
 func newIndexBuilder(budget int64) *indexBuilder {
-	return &indexBuilder{budget: budget, logs: &logSink{}}
+	b := &indexBuilder{budget: budget, logs: &logSink{}}
+	b.f.bytes = fileOverhead
+	if b.f.bytes > b.budget {
+		b.full = true
+	}
+	return b
 }
 
-// docOverhead is an indexedDoc's own heap, and a skippedDoc's.
+// fileOverhead, docOverhead, and skippedOverhead estimate the fixed heap of
+// an indexedFile entry, an indexedDoc, and a skippedEntry.
 var (
+	fileOverhead    = int64(unsafe.Sizeof(indexedFile{})) + int64(unsafe.Sizeof(seenFile{})) + int64(unsafe.Sizeof(list.Element{}))
 	docOverhead     = int64(unsafe.Sizeof(indexedDoc{})) + int64(unsafe.Sizeof([]*models.Mock{}))
 	skippedOverhead = int64(unsafe.Sizeof(skippedEntry{}))
 )
