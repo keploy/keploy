@@ -163,8 +163,9 @@ func TestNormalizeTestCases_ADigestETagHoldsOnTheRunsAfterIt(t *testing.T) {
 // A TEST CASE THAT FAILED ON A TEMPLATE VARIABLE is HIGH risk: keploy
 // normalize leaves it, and says why for each place and what to do instead,
 // both cases: a value the app issues anew each run wants a capture where it
-// is issued; a value that changed on purpose wants the expected value edited
-// or the case re-recorded. --allow-high-risk would write this run's value
+// is issued; a value that changed on purpose wants the developer asked
+// whether the change is intended, and only on their yes the expected value
+// edited or the case re-recorded. --allow-high-risk would write this run's value
 // over the placeholder, which the next run fails on.
 func TestNormalizeTestCases_SaysWhyItLeavesATemplateFailure(t *testing.T) {
 	read := tcase("test-2", "GET", "http://h/users/{{string .id}}", nil, "", 200, nil, `{"id":"{{string .id}}"}`)
@@ -182,7 +183,7 @@ func TestNormalizeTestCases_SaysWhyItLeavesATemplateFailure(t *testing.T) {
 	said := logs.FilterMessageSnippet("not normalizing a test case that failed on a template variable").All()
 	require.Len(t, said, 1)
 	next := fmt.Sprint(said[0].ContextMap()["next_step"])
-	for _, want := range []string{"{{capture ...}}", "edit the expected value or re-record", "--allow-high-risk writes this run's value over the placeholder"} {
+	for _, want := range []string{"{{capture ...}}", "ask the developer whether the change is intended, and only on their yes edit the expected value or re-record", "--allow-high-risk writes this run's value over the placeholder"} {
 		assert.Contains(t, next, want)
 	}
 	assert.Equal(t, "body.id", said[0].ContextMap()["where"])

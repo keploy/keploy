@@ -58,14 +58,14 @@ func TestEveryProgramIsInTheSkipCoverageMap(t *testing.T) {
 	}
 }
 
-// A program's class agrees with its type: the kernel runs a cgroup or
-// sock_ops program for every event, and every other type keploy uses has the
-// recursion guard. A covered program's backstop is named, and is made of
-// programs and maps the objects have; a program a backstop counts on is
+// A program's class agrees with its type: the kernel runs a cgroup, sock_ops,
+// or socket-filter program for every event, and every other type keploy uses
+// has the recursion guard. A covered program's backstop is named, and is made
+// of programs and maps the objects have; a program a backstop counts on is
 // guard-free itself.
 func TestTheSkipCoverageMapAgreesWithTheProgramTypes(t *testing.T) {
 	guardFreeTypes := map[ebpf.ProgramType]bool{
-		ebpf.CGroupSockAddr: true, ebpf.CGroupSock: true, ebpf.CGroupSKB: true, ebpf.SockOps: true,
+		ebpf.CGroupSockAddr: true, ebpf.CGroupSock: true, ebpf.CGroupSKB: true, ebpf.SockOps: true, ebpf.SocketFilter: true,
 	}
 	guardedTypes := map[ebpf.ProgramType]bool{
 		ebpf.TracePoint: true, ebpf.RawTracepoint: true, ebpf.Tracing: true, ebpf.Kprobe: true,
