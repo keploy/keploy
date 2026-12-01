@@ -518,17 +518,98 @@ func (p *Proxy) startAuxDNSServers(ctx context.Context, g *errgroup.Group, sette
 	p.logger.Info("registered per-nameserver UDP DNS slot listeners", fields...)
 }
 
+// ephemeralDNSBindAttempts bounds how many OS-assigned ephemeral ports
+// bindEphemeralDNS probes when p.DNSPort == 0 before failing with an error.
+const ephemeralDNSBindAttempts = 16
+
+func (p *Proxy) listenDNSUDP(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+	if p.listenDNSPacket != nil {
+		return p.listenDNSPacket(ctx, network, addr, filterAttacher)
+	}
+	return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+}
+
+// bindEphemeralDNS picks an OS-assigned port free for both UDP (on the exact
+// redirect target bindIP4, and bindIP6 when needV6 is true) and TCP, retrying
+// a bounded number of times on address-in-use/bind-excluded conflicts while
+// holding rejected UDP sockets open until return so the OS advances past them.
+func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, needV6 bool, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, net.PacketConn, net.Listener, error) {
+	var discard []net.PacketConn
+	defer func() {
+		for _, d := range discard {
+			_ = d.Close()
+		}
+	}()
+
+	var lastErr error
+	for attempt := 0; attempt < ephemeralDNSBindAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		pc, err := p.listenDNSUDP(ctx, "udp4", net.JoinHostPort(bindIP4, "0"), filterAttacher)
+		if err != nil {
+			if errors.Is(err, errDNSFilterAttach) {
+				return nil, nil, nil, err
+			}
+			if neterr.IsAddrInUse(err) || neterr.IsBindExcluded(err) {
+				lastErr = err
+				continue
+			}
+			return nil, nil, nil, err
+		}
+		ua, ok := pc.LocalAddr().(*net.UDPAddr)
+		if !ok || ua.Port <= 0 {
+			_ = pc.Close()
+			return nil, nil, nil, fmt.Errorf("ephemeral DNS UDP socket returned invalid local address %v", pc.LocalAddr())
+		}
+		actualPort := uint32(ua.Port)
+		if (p.Port != 0 && actualPort == p.Port) || (p.agentPort != 0 && actualPort == p.agentPort) {
+			discard = append(discard, pc)
+			lastErr = fmt.Errorf("ephemeral DNS port %d conflicts with proxy/agent port", actualPort)
+			continue
+		}
+		actualPortStr := strconv.FormatUint(uint64(actualPort), 10)
+		ln, err := plaintcp.Listen(context.Background(), "tcp", fmt.Sprintf(":%v", actualPort))
+		if err != nil {
+			if neterr.IsAddrInUse(err) || neterr.IsBindExcluded(err) {
+				discard = append(discard, pc)
+				lastErr = err
+				continue
+			}
+			_ = pc.Close()
+			return nil, nil, nil, err
+		}
+		var pc6 net.PacketConn
+		if c6, err6 := p.listenDNSUDP(ctx, "udp6", net.JoinHostPort(bindIP6, actualPortStr), filterAttacher); err6 == nil {
+			pc6 = c6
+		} else if errors.Is(err6, errDNSFilterAttach) {
+			_ = pc.Close()
+			_ = ln.Close()
+			return nil, nil, nil, err6
+		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+			_ = ln.Close()
+			discard = append(discard, pc)
+			lastErr = err6
+			continue
+		}
+		p.DNSPort = actualPort
+		return pc, pc6, ln, nil
+	}
+	return nil, nil, nil, fmt.Errorf("failed to bind an ephemeral DNS port for both UDP and TCP after %d attempts: %w", ephemeralDNSBindAttempts, lastErr)
+}
+
 // bindDNS binds the DNS servers' UDP and TCP sockets on one port: p.DNSPort,
-// or, where another socket holds it and the port may move (SetPortMover), a
-// free one. They bind it alone (no SO_REUSEPORT): with it, a second agent
-// bound the same port beside the first, and the kernel then shared each one's
-// DNS queries between the two. The UDP listeners always bind the exact redirect
-// target addresses (never 0.0.0.0 or [::]) and, when DestInfo implements
-// DNSSlotFilterAttacher, attach SO_ATTACH_BPF inside ListenConfig.Control
-// before bind() so slot 0 has zero unfiltered receive window. The bind is a
-// stage of the agent's start of its own, on the calling goroutine
-// (utils.BeginBootWork), so that a bind that stalls is named as the one in
-// progress.
+// or, when p.DNSPort is 0, an OS-assigned ephemeral port free for both UDP and
+// TCP; or, where another socket holds a configured port and the port may move
+// (SetPortMover), a free one. They bind it alone (no SO_REUSEPORT): with it, a
+// second agent bound the same port beside the first, and the kernel then shared
+// each one's DNS queries between the two. The UDP listeners always bind the
+// exact redirect target addresses (never 0.0.0.0 or [::]) and, when DestInfo
+// implements DNSSlotFilterAttacher, attach SO_ATTACH_BPF inside
+// ListenConfig.Control before bind() so slot 0 has zero unfiltered receive
+// window. The bind is a stage of the agent's start of its own, on the calling
+// goroutine (utils.BeginBootWork), so that a bind that stalls is named as the
+// one in progress.
 func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn net.PacketConn, tcpLn net.Listener, err error) {
 	defer beginBootWork("the DNS servers' bind")()
 	filterAttacher, hasFilter := p.DestInfo.(agent.DNSSlotFilterAttacher)
@@ -565,26 +646,23 @@ func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn n
 	bindIP4, bindIP6 := p.resolveAuxDNSBindTargets()
 	needV6 := p.shouldBindIPv6DNSSlots()
 
+	if p.DNSPort == 0 {
+		return p.bindEphemeralDNS(ctx, bindIP4, bindIP6, needV6, filterAttacher)
+	}
+
 	err = p.bindOrMove("DNS server", &p.DNSPort, func(port uint32) error {
 		portStr := strconv.FormatUint(uint64(port), 10)
-		pc, err := listenFilteredDNSPacket(ctx, "udp4", net.JoinHostPort(bindIP4, portStr), filterAttacher)
+		pc, err := p.listenDNSUDP(ctx, "udp4", net.JoinHostPort(bindIP4, portStr), filterAttacher)
 		if err != nil {
 			return err
 		}
-		actualPort := port
-		if actualPort == 0 {
-			if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
-				actualPort = uint32(ua.Port)
-			}
-		}
-		actualPortStr := strconv.FormatUint(uint64(actualPort), 10)
-		ln, err := plaintcp.Listen(context.Background(), "tcp", fmt.Sprintf(":%v", actualPort))
+		ln, err := plaintcp.Listen(context.Background(), "tcp", fmt.Sprintf(":%v", port))
 		if err != nil {
 			_ = pc.Close()
 			return err
 		}
 		var pc6 net.PacketConn
-		if c6, err6 := listenFilteredDNSPacket(ctx, "udp6", net.JoinHostPort(bindIP6, actualPortStr), filterAttacher); err6 == nil {
+		if c6, err6 := p.listenDNSUDP(ctx, "udp6", net.JoinHostPort(bindIP6, portStr), filterAttacher); err6 == nil {
 			pc6 = c6
 		} else if errors.Is(err6, errDNSFilterAttach) {
 			_ = pc.Close()
@@ -608,11 +686,6 @@ func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn n
 			_ = tcpLn.Close()
 		}
 	})
-	if err == nil && p.DNSPort == 0 && udpConn != nil {
-		if ua, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
-			p.DNSPort = uint32(ua.Port)
-		}
-	}
 	return udpConn, udp6Conn, tcpLn, err
 }
 

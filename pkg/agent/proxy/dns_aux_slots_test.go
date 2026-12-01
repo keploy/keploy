@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/neterr"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
@@ -365,5 +368,253 @@ func TestStartAuxDNSServers_MidRunListenerDeathClearsSlotPoolAndReturnsNil(t *te
 	}
 	if !foundWarn {
 		t.Fatalf("expected WARN log on mid-run aux listener death, got %d logs", logs.Len())
+	}
+}
+
+// holdTCPWithFreeUDP4 holds a TCP listener on an OS-assigned port whose
+// 127.0.0.1 UDP port is free at the moment of selection, so tests can
+// deterministically trigger a UDP-free/TCP-busy collision on that port.
+func holdTCPWithFreeUDP4(t *testing.T) uint32 {
+	t.Helper()
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	for i := 0; i < 32; i++ {
+		ln, err := net.Listen("tcp", ":0")
+		if err != nil {
+			t.Fatalf("listen tcp :0: %v", err)
+		}
+		port := uint32(ln.Addr().(*net.TCPAddr).Port)
+		pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			_ = pc.Close()
+			t.Cleanup(func() { _ = ln.Close() })
+			return port
+		}
+		held = append(held, ln)
+	}
+	t.Fatalf("could not allocate a TCP-held port with free 127.0.0.1 UDP after 32 tries")
+	return 0
+}
+
+func TestStartProxy_EphemeralDNSPortRetriesTCPConflict(t *testing.T) {
+	takenPort := holdTCPWithFreeUDP4(t)
+
+	prevSkipCA := SkipCAForTest
+	SkipCAForTest = true
+	t.Cleanup(func() { SkipCAForTest = prevSkipCA })
+
+	cfg := config.New()
+	cfg.Agent.Mode = models.MODE_TEST
+	cfg.ProxyPort = 0
+	cfg.DNSPort = 0
+
+	setter := &fakeFilteredDestInfo{
+		fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"},
+	}
+	p := New(zap.NewNop(), setter, cfg)
+
+	var udp4Calls atomic.Int32
+	p.listenDNSPacket = func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+		if network == "udp4" {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("split host port %q: %w", addr, err)
+			}
+			if host != "127.0.0.1" {
+				return nil, fmt.Errorf("ephemeral DNS UDP4 bind must target exact IP 127.0.0.1, got %q", host)
+			}
+			if udp4Calls.Add(1) == 1 {
+				// Simulate the kernel handing out a UDP port whose TCP side is
+				// already held by another process.
+				addr = fmt.Sprintf("127.0.0.1:%d", takenPort)
+			}
+		}
+		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+	}
+
+	g, gctx := errgroup.WithContext(context.Background())
+	ctx, cancel := context.WithCancel(gctx)
+	ctx = context.WithValue(ctx, models.ErrGroupKey, g)
+	defer func() {
+		cancel()
+		_ = g.Wait()
+	}()
+
+	if err := p.StartProxy(ctx, agent.ProxyOptions{DNSIPv4Addr: "127.0.0.1"}); err != nil {
+		t.Fatalf("StartProxy with ephemeral DNSPort=0 failed on TCP conflict at port %d: %v", takenPort, err)
+	}
+
+	if got := udp4Calls.Load(); got < 2 {
+		t.Fatalf("expected at least 2 UDP4 bind attempts after TCP conflict, got %d", got)
+	}
+	if p.DNSPort == 0 || p.DNSPort == takenPort {
+		t.Fatalf("StartProxy resolved DNSPort=%d, want non-zero port != %d", p.DNSPort, takenPort)
+	}
+
+	// Slot 0 in the BPF slot pool must match the winning ephemeral DNSPort,
+	// and the socket filter must have been attached before bind().
+	setter.mu.Lock()
+	v4Slots := append([]uint32(nil), setter.v4Ports...)
+	setter.mu.Unlock()
+	if len(v4Slots) == 0 || v4Slots[0] != p.DNSPort {
+		t.Fatalf("expected v4 slot 0 = %d, got %v", p.DNSPort, v4Slots)
+	}
+	if setter.attachCalls.Load() < 2 {
+		t.Fatalf("expected filter attach on every UDP bind attempt, got %d", setter.attachCalls.Load())
+	}
+
+	// Both UDP and TCP must serve DNS on the chosen port.
+	for _, network := range []string{"udp", "tcp"} {
+		c := &dns.Client{Net: network, Timeout: 2 * time.Second}
+		m := new(dns.Msg)
+		m.SetQuestion("localhost.", dns.TypeA)
+		resp, _, err := c.Exchange(m, fmt.Sprintf("127.0.0.1:%d", p.DNSPort))
+		if err != nil {
+			t.Fatalf("%s DNS query on ephemeral port %d failed: %v", network, p.DNSPort, err)
+		}
+		if resp.Rcode != dns.RcodeSuccess {
+			t.Fatalf("%s DNS query on ephemeral port %d returned rcode %d, want NOERROR", network, p.DNSPort, resp.Rcode)
+		}
+	}
+
+	// The rejected attempt-1 UDP socket must have been released.
+	checkPC, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", takenPort))
+	if err != nil {
+		t.Fatalf("expected rejected UDP4 socket on conflicting port %d to be closed, got %v", takenPort, err)
+	}
+	_ = checkPC.Close()
+}
+
+func TestBindDNS_EphemeralRetriesExhaustedReturnsClearErrorAndReleasesSockets(t *testing.T) {
+	taken := make([]uint32, ephemeralDNSBindAttempts)
+	for i := range taken {
+		taken[i] = holdTCPWithFreeUDP4(t)
+	}
+
+	cfg := config.New()
+	cfg.DNSPort = 0
+	p := New(zap.NewNop(), &fakeFilteredDestInfo{
+		fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"},
+	}, cfg)
+
+	var udp4Calls atomic.Int32
+	p.listenDNSPacket = func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+		if network == "udp4" {
+			idx := int(udp4Calls.Add(1)) - 1
+			if idx < len(taken) {
+				addr = fmt.Sprintf("127.0.0.1:%d", taken[idx])
+			}
+		}
+		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+	}
+
+	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	if err == nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		t.Fatalf("expected bindDNS to fail after exhausting %d TCP-conflicting ports", ephemeralDNSBindAttempts)
+	}
+	if !neterr.IsAddrInUse(err) {
+		t.Fatalf("expected exhausted ephemeral bind error to wrap EADDRINUSE, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("%d attempts", ephemeralDNSBindAttempts)) {
+		t.Fatalf("expected exhausted ephemeral bind error to report bounded attempt count, got: %v", err)
+	}
+	if got := int(udp4Calls.Load()); got != ephemeralDNSBindAttempts {
+		t.Fatalf("expected exactly %d UDP4 attempts, got %d", ephemeralDNSBindAttempts, got)
+	}
+	if p.DNSPort != 0 {
+		t.Fatalf("expected p.DNSPort to remain 0 on failure, got %d", p.DNSPort)
+	}
+	for _, port := range taken {
+		pc, lerr := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if lerr != nil {
+			t.Fatalf("expected rejected UDP4 socket on port %d to be closed after exhaustion, got %v", port, lerr)
+		}
+		_ = pc.Close()
+	}
+}
+
+func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
+	v6Holder, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer func() { _ = v6Holder.Close() }()
+	takenV6Port := uint32(v6Holder.LocalAddr().(*net.UDPAddr).Port)
+
+	// Confirm 127.0.0.1 UDP and TCP on takenV6Port are free so only udp6 conflicts.
+	if pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", takenV6Port)); err != nil {
+		t.Skipf("udp4 port %d busy: %v", takenV6Port, err)
+	} else {
+		_ = pc.Close()
+	}
+	if ln, err := net.Listen("tcp", fmt.Sprintf(":%d", takenV6Port)); err != nil {
+		t.Skipf("tcp port %d busy: %v", takenV6Port, err)
+	} else {
+		_ = ln.Close()
+	}
+
+	cfg := config.New()
+	cfg.DNSPort = 0
+	p := New(zap.NewNop(), &fakeFilteredDestInfo{
+		fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1", ip6: "::1"},
+	}, cfg)
+	p.dnsUpstreamServers = []string{"fd00::10"}
+
+	var udp4Calls atomic.Int32
+	p.listenDNSPacket = func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+		if network == "udp4" && udp4Calls.Add(1) == 1 {
+			addr = fmt.Sprintf("127.0.0.1:%d", takenV6Port)
+		}
+		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+	}
+
+	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	if err != nil {
+		t.Fatalf("bindDNS with ephemeral DNSPort=0 failed on udp6 conflict at port %d: %v", takenV6Port, err)
+	}
+	defer func() {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+	}()
+
+	if got := udp4Calls.Load(); got < 2 {
+		t.Fatalf("expected retry after udp6 conflict, got %d udp4 attempts", got)
+	}
+	if p.DNSPort == 0 || p.DNSPort == takenV6Port {
+		t.Fatalf("expected winning DNSPort != %d, got %d", takenV6Port, p.DNSPort)
+	}
+	if udp6Conn == nil {
+		t.Fatalf("expected non-nil udp6Conn on winning port %d", p.DNSPort)
+	}
+	// Rejected attempt-1 UDP4 and TCP sockets must both be closed.
+	if pc, lerr := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", takenV6Port)); lerr != nil {
+		t.Fatalf("rejected udp4 socket on %d leaked: %v", takenV6Port, lerr)
+	} else {
+		_ = pc.Close()
+	}
+	if ln, lerr := net.Listen("tcp", fmt.Sprintf(":%d", takenV6Port)); lerr != nil {
+		t.Fatalf("rejected tcp socket on %d leaked: %v", takenV6Port, lerr)
+	} else {
+		_ = ln.Close()
 	}
 }
