@@ -1100,13 +1100,13 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 		htons16 := func(p uint16) uint16 { return (p << 8) | (p >> 8) }
 		leaked := 0
 		for j := 0; j < 512; j++ {
-			ck := dnsSlotCreditKey{
-				SlotPort:   htons16(uint16(v4Slots[0])),
-				AppSrcPort: htons16(uint16(fixedPort)),
-				TxID:       htons16(uint16(0x8000 + j)),
-				Family:     4,
-			}
-			var val uint8
+			var ck dnsSlotCreditKey
+			copy(ck.SAddr[:4], []byte{127, 0, 0, 1})
+			ck.SlotPort = htons16(uint16(v4Slots[0]))
+			ck.AppSrcPort = htons16(uint16(fixedPort))
+			ck.TxID = htons16(uint16(0x8000 + j))
+			ck.Family = 4
+			var val uint64
 			if err := h.objects.DnsSlotCredits.Lookup(ck, &val); err == nil {
 				leaked++
 			}
@@ -1159,10 +1159,10 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 
 	t.Run("ConcurrentSingleCreditRace_AtMostOneAccepted", func(t *testing.T) {
 		// Proves atomic one-shot consumption (bpf_map_delete_elem in
-		// k_dns_slot_filter) under lockless multi-CPU UDP receive: 4 senders on
-		// distinct loopback source IPs (127.0.0.1..4) sharing one source port
-		// spin on a per-round barrier across 4000 rounds while ONE credit is
-		// seeded per round. Every round must accept AT MOST ONE datagram.
+		// k_dns_slot_filter) under lockless multi-CPU UDP receive: 4 senders
+		// bound to 127.0.0.1 sharing one source port (SO_REUSEADDR) spin on a
+		// per-round barrier across 4000 rounds while ONE credit is seeded per
+		// round. Every round must accept AT MOST ONE datagram.
 		const rounds = 4000
 		const senders = 4
 		htons16 := func(p uint16) uint16 { return (p << 8) | (p >> 8) }
@@ -1225,7 +1225,7 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-			if err := unix.Bind(fd, &unix.SockaddrInet4{Port: sport, Addr: [4]byte{127, 0, 0, byte(1 + s)}}); err != nil {
+			if err := unix.Bind(fd, &unix.SockaddrInet4{Port: sport, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
 				_ = unix.Close(fd)
 				t.Fatalf("bind race sender %d: %v", s, err)
 			}
@@ -1268,13 +1268,17 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 		}
 
 		for r := 0; r < rounds; r++ {
-			ck := dnsSlotCreditKey{
-				SlotPort:   htons16(srvPort),
-				AppSrcPort: htons16(uint16(sport)),
-				TxID:       htons16(uint16(r)),
-				Family:     4,
+			var ck dnsSlotCreditKey
+			copy(ck.SAddr[:4], []byte{127, 0, 0, 1})
+			ck.SlotPort = htons16(srvPort)
+			ck.AppSrcPort = htons16(uint16(sport))
+			ck.TxID = htons16(uint16(r))
+			ck.Family = 4
+			var nowTS unix.Timespec
+			if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &nowTS); err != nil {
+				t.Fatalf("clock_gettime round %d: %v", r, err)
 			}
-			if err := h.objects.DnsSlotCredits.Update(ck, uint8(1), ebpf.UpdateAny); err != nil {
+			if err := h.objects.DnsSlotCredits.Update(ck, uint64(nowTS.Nano()), ebpf.UpdateAny); err != nil {
 				t.Fatalf("seed single credit round %d: %v", r, err)
 			}
 			round.Store(int64(r))

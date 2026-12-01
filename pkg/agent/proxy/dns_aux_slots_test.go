@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +75,11 @@ func (f *fakeProxyAddrDestInfo) ProxyIPv6() string { return f.ip6 }
 type fakeFilteredDestInfo struct {
 	fakeProxyAddrDestInfo
 	fakeFilteredDNSSlotSetter
+	allowTCPDNS bool
+}
+
+func (f *fakeFilteredDestInfo) ConsumeTCPDNSCredit(_ netip.AddrPort) (bool, error) {
+	return f.allowTCPDNS, nil
 }
 
 func TestStartAuxDNSServers_IPv6NameserverBindsExactIPv6Target(t *testing.T) {
@@ -178,7 +184,7 @@ func TestBindDNS_SetterWithoutFilterAttacherFailsClosed(t *testing.T) {
 		fakeDNSSlotSetter:     &fakeDNSSlotSetter{},
 	}, cfg)
 	p.DNSPort = 27920
-	if _, _, _, err := p.bindDNS(context.Background()); !errors.Is(err, errDNSFilterAttach) {
+	if _, _, _, _, err := p.bindDNS(context.Background()); !errors.Is(err, errDNSFilterAttach) {
 		t.Fatalf("bindDNS error = %v, want errDNSFilterAttach when DestInfo implements DNSSlotPortsSetter without DNSSlotFilterAttacher", err)
 	}
 }
@@ -324,6 +330,7 @@ func TestStartProxy_EphemeralDNSPortRetriesTCPConflict(t *testing.T) {
 
 	setter := &fakeFilteredDestInfo{
 		fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"},
+		allowTCPDNS:           true,
 	}
 	p := New(zap.NewNop(), setter, cfg)
 
@@ -422,7 +429,7 @@ func TestBindDNS_EphemeralRetriesExhaustedReturnsClearErrorAndReleasesSockets(t 
 		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
 	}
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 	if err == nil {
 		if udpConn != nil {
 			_ = udpConn.Close()
@@ -432,6 +439,9 @@ func TestBindDNS_EphemeralRetriesExhaustedReturnsClearErrorAndReleasesSockets(t 
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 		t.Fatalf("expected bindDNS to fail after exhausting %d TCP-conflicting ports", ephemeralDNSBindAttempts)
 	}
@@ -491,7 +501,7 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
 	}
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 	if err != nil {
 		t.Fatalf("bindDNS with ephemeral DNSPort=0 failed on udp6 conflict at port %d: %v", takenV6Port, err)
 	}
@@ -504,6 +514,9 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 	}()
 
@@ -536,7 +549,7 @@ func TestBindDNS_EphemeralFilterAttachErrorFailsClosedAtOnce(t *testing.T) {
 	di.attachErr = errors.New("socket filter attach failed")
 	p := New(zap.NewNop(), di, cfg)
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 	if err == nil {
 		if udpConn != nil {
 			_ = udpConn.Close()
@@ -546,6 +559,9 @@ func TestBindDNS_EphemeralFilterAttachErrorFailsClosedAtOnce(t *testing.T) {
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 		t.Fatalf("expected bindDNS to fail closed on filter attach error")
 	}
@@ -598,7 +614,7 @@ func TestBindDNS_EphemeralSkipsProxyAndAgentPorts(t *testing.T) {
 				return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
 			}
 
-			udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+			udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 			if err != nil {
 				t.Fatalf("bindDNS failed skipping %s %d: %v", tc.name, ownPort, err)
 			}
@@ -611,6 +627,9 @@ func TestBindDNS_EphemeralSkipsProxyAndAgentPorts(t *testing.T) {
 				}
 				if tcpLn != nil {
 					_ = tcpLn.Close()
+				}
+				if tcp6Ln != nil {
+					_ = tcp6Ln.Close()
 				}
 			}()
 
@@ -639,7 +658,7 @@ func TestBindDNS_EphemeralCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(ctx)
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(ctx)
 	if err == nil {
 		if udpConn != nil {
 			_ = udpConn.Close()
@@ -649,6 +668,9 @@ func TestBindDNS_EphemeralCancelledContext(t *testing.T) {
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 		t.Fatalf("expected bindDNS to fail immediately on cancelled context")
 	}

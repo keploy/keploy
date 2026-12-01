@@ -96,6 +96,15 @@ type DNSSlotFilterAttacher interface {
 	AttachDNSSlotFilter(rc syscall.RawConn) error
 }
 
+// TCPDNSCreditVerifier is the optional extension implemented by hooks that
+// record one-shot, timestamped TCP SYN credits (dns_tcp_credits) for
+// redirected TCP DNS connections. The TCP DNS accept loop consumes the credit
+// before serving any bytes and closes unsolicited or stale connections
+// immediately (fail closed).
+type TCPDNSCreditVerifier interface {
+	ConsumeTCPDNSCredit(peer netip.AddrPort) (bool, error)
+}
+
 // PIDMapReporter is the optional extension implemented by hooks that count
 // the inserts into their per-process maps the kernel refused, each of them a
 // process they could not track (models.PIDMapRefusals). The agent
