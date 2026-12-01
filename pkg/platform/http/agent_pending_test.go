@@ -255,3 +255,42 @@ func TestWatchAgentStopClosesOnTheAgentsWord(t *testing.T) {
 		t.Fatalf("an agent without the route was asked %d times, want once", n)
 	}
 }
+
+// WatchAgentStop treats only 204 No Content as an announced stop: a 503 from
+// an unannounced server shutdown or an accidental 200 OK must be retried rather
+// than triggering a premature compose drain.
+func TestWatchAgentStopAcceptsOnly204AndRetries503And200(t *testing.T) {
+	saved := agentStopNoticeRetry
+	agentStopNoticeRetry = time.Millisecond
+	defer func() { agentStopNoticeRetry = saved }()
+
+	var asks atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != models.StopNoticePath {
+			http.NotFound(w, r)
+			return
+		}
+		switch asks.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			// Implicit or explicit 200 OK must never count as AnnounceStop.
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	a := &AgentClient{logger: zap.NewNop(), client: http.Client{}, conf: &config.Config{Agent: config.Agent{AgentURI: srv.URL}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	select {
+	case <-a.WatchAgentStop(ctx):
+	case <-time.After(30 * time.Second):
+		t.Fatal("the watch did not close after the agent answered 204")
+	}
+	if n := asks.Load(); n != 3 {
+		t.Fatalf("asked %d times, want 3 (503 retry, 200 retry, 204 close)", n)
+	}
+}
