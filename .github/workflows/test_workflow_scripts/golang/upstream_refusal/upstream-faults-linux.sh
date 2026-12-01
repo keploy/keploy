@@ -380,21 +380,20 @@ else
 fi
 grep -q "served a mock's fault.*open when the recording stopped: no answer, held until the application closed, as recorded" held_test.log || \
     fail "5: keploy test did not report serving the open_at_stop fault for /held"
-if grep -q 'held call: answered' held_test.log; then
-    fail "5: replay answered /held (e.g. 502) instead of holding it open"
-fi
-if grep -q 'held call: timeout' held_test.log; then
-    fail "5: /held timed out during short replay"
+if grep -q 'held call:' held_test.log; then
+    fail "5: the application's held call ended during replay ($(grep -m1 'held call:' held_test.log)): replay must hold /held open until the application closes"
 fi
 [ "$FAIL" -eq "$before" ] || { grep -n -A 8 'fault:' keploy/test-set-0/mocks.yaml | head -30; tail -40 held_record.log; tail -40 held_test.log; }
 cp held_upstream.log held_record.log held_test.log "$WORK/" 2>/dev/null
 cd "$WORK" || exit 1
 
 # mock_record_held LEG HOW [graceful]: keploy mock record of the application
-# with a call held open, ended HOW (sigint, timer or exit), and what it wrote
-# checked. graceful: the application closes the held call itself on the stop
-# signal while it still runs, then exits (GRACEFUL=1), so only keploy's notice
-# that the stop began keeps that close from being recorded as a fault.
+# with a call held open, ended HOW (sigint, timer or exit), and verifies the
+# held no-head call is recorded as a single HttpFault (kind timeout,
+# open_at_stop true). graceful: the application closes the held call itself on
+# the stop signal while it still runs, then exits (GRACEFUL=1), so keploy's
+# notice that the stop began classifies that close as open_at_stop rather than
+# an application-initiated timeout (app_ended_first).
 mock_record_held() {
     local leg="$1" how="$2" graceful="${3:-}" extra=() held=0 mocks dir="mock-$2"
     [ -n "$graceful" ] && dir="mock-$how-graceful"
