@@ -307,22 +307,24 @@ type MockMemDb interface {
 // models.HTTP, a wrapper that drops StartupServeTracker makes HTTP/1 startup
 // serves silent with no matched fallback.
 type StartupServeTracker interface {
-	// ClaimStartupWireLog atomically checks whether name is a startup serve in
-	// the current staging epoch (in the staged startup section or during the
-	// pre-first-test boot phase) and, if no complete write has been logged yet
-	// and no wire write for name is currently in flight, claims the active wire
-	// logging slot. Callers that receive shouldLog == true must call
-	// LogStartupWireServed once the response write finishes or fails.
+	// ClaimStartupWireLog checks whether name is a startup serve in the current
+	// staging epoch (in the staged startup section or during the pre-first-test
+	// boot phase) and has not yet been sealed by a complete=true write.
+	// Concurrent serves of the same unsealed mock all receive shouldLog == true
+	// so an overlapping good write is still logged if an earlier write resets;
+	// LogStartupWireServed serializes the seal so only one complete=true line is
+	// emitted per (staging epoch, name). Callers that receive shouldLog == true
+	// must call LogStartupWireServed once the response write finishes or fails.
 	ClaimStartupWireLog(name string) (phase string, shouldLog bool)
-	// LogStartupWireServed releases the in-flight claim for name and emits the
-	// structured INFO line "startup mock served" with the exact wire bytes
-	// written to the client connection, whether the write completed cleanly,
-	// and (for responses >= 1 KiB) the wire SHA-256 digest. When complete is
-	// true, name is marked permanently logged for the current staging epoch.
-	// When complete is false (client reset / write error), the claim is
-	// released so a subsequent retry can still claim and log the first
-	// complete=true write, while incomplete log emission is bounded per
-	// (staging epoch, name) so a reset storm cannot flood INFO logs.
+	// LogStartupWireServed emits the structured INFO line "startup mock served"
+	// with the exact wire bytes written to the client connection, whether the
+	// write completed cleanly, and (for responses >= 1 KiB) the wire SHA-256
+	// digest. The first complete=true write permanently seals name for the
+	// current staging epoch (suppressing any concurrent or later finishes) and
+	// reports the total incomplete_attempts observed before sealing when > 0.
+	// Incomplete (complete=false) writes leave the slot unsealed and bound INFO
+	// emission per (staging epoch, name) with further_incomplete_suppressed=true
+	// on the cap line while continuing to count suppressed failures.
 	LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool)
 }
 
