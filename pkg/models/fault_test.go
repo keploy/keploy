@@ -324,7 +324,11 @@ func TestAGRPCFaultNeedsAnEnactor(t *testing.T) {
 func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 	m := &Mock{Name: "h2-watch", Kind: HTTP2, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true}}}
 	faultEnactors.Delete(HTTP2)
-	t.Cleanup(func() { faultEnactors.Delete(HTTP2) })
+	UnregisterHTTP2AfterHeadFaultEnactor()
+	t.Cleanup(func() {
+		faultEnactors.Delete(HTTP2)
+		UnregisterHTTP2AfterHeadFaultEnactor()
+	})
 	if err := m.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
 		t.Fatalf("no enactor: %v; want ErrFaultUnsupported", err)
 	}
@@ -341,14 +345,175 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 		{Kind: FaultReset},
 		{Kind: FaultEOF},
 		{Kind: FaultDelay, Delay: time.Second},
-		// The HTTP/2 mock server holds a call with no answer only: it sends
-		// no recorded HEADERS before the hold.
-		{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
 	} {
 		unsupported := &Mock{Name: "h2-other", Kind: HTTP2, Spec: MockSpec{Fault: f}}
 		if err := unsupported.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
 			t.Fatalf("HTTP2 fault %+v: got %v, want ErrFaultUnsupported", f, err)
 		}
+	}
+
+	// Without RegisterHTTP2AfterHeadFaultEnactor, even well-formed HTTP/2
+	// open_at_stop after_head mocks (head-only and partial-body) must fail
+	// closed with ErrFaultUnsupported and clear upgrade guidance so an older
+	// integrations build skips only that mock instead of serving a no-head hold.
+	validHeadOnly := &Mock{
+		Name: "h2-watch-after-head",
+		Kind: HTTP2,
+		Spec: MockSpec{
+			HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+			HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "text/event-stream"}},
+			Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+		},
+	}
+	validPartialBody := &Mock{
+		Name: "h2-watch-partial-body",
+		Kind: HTTP2,
+		Spec: MockSpec{
+			HTTP2Req: &HTTP2Req{Method: Method("GET")},
+			HTTP2Resp: &HTTP2Resp{
+				StatusCode: 200,
+				Headers:    map[string]string{"content-type": "text/event-stream", "content-length": "100"},
+				Body:       "data: initial\n\n",
+			},
+			Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 15},
+		},
+	}
+	for _, m := range []*Mock{validHeadOnly, validPartialBody} {
+		err := m.ValidateFault()
+		if !errors.Is(err, ErrFaultUnsupported) {
+			t.Fatalf("unregistered %s: got %v, want ErrFaultUnsupported", m.Name, err)
+		}
+		if !strings.Contains(err.Error(), "this keploy cannot enact") || !strings.Contains(err.Error(), "upgrade") {
+			t.Fatalf("unregistered %s error = %q, want 'this keploy cannot enact' and 'upgrade'", m.Name, err.Error())
+		}
+	}
+
+	RegisterHTTP2AfterHeadFaultEnactor()
+	t.Cleanup(UnregisterHTTP2AfterHeadFaultEnactor)
+	if !HTTP2AfterHeadFaultEnacted() {
+		t.Fatal("expected HTTP2AfterHeadFaultEnacted() to be true")
+	}
+	if err := validHeadOnly.ValidateFault(); err != nil {
+		t.Fatalf("valid HTTP2 head-only after_head mock rejected: %v", err)
+	}
+	if got, want := validHeadOnly.FaultServed(), "h2-watch-after-head: open when the recording stopped: upstream sent the head and 0 body bytes, held until the application closed, as recorded"; got != want {
+		t.Fatalf("head-only FaultServed() = %q, want %q", got, want)
+	}
+	if err := validPartialBody.ValidateFault(); err != nil {
+		t.Fatalf("valid HTTP2 partial-body after_head mock rejected: %v", err)
+	}
+	if got, want := validPartialBody.FaultServed(), "h2-watch-partial-body: open when the recording stopped: upstream sent the head and 15 body bytes, held until the application closed, as recorded"; got != want {
+		t.Fatalf("partial-body FaultServed() = %q, want %q", got, want)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		mock    *Mock
+		wantErr error
+	}{
+		{
+			name: "chunked unsupported on HTTP2",
+			mock: &Mock{Name: "m-chunked", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, Chunked: true},
+			}},
+			wantErr: ErrFaultUnsupported,
+		},
+		{
+			name: "missing HTTP2Resp",
+			mock: &Mock{Name: "m-noresp", Kind: HTTP2, Spec: MockSpec{
+				Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "informational 100 status",
+			mock: &Mock{Name: "m-100", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 100},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "204 No Content bodyless status",
+			mock: &Mock{Name: "m-204", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 204},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "304 Not Modified bodyless status",
+			mock: &Mock{Name: "m-304", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 304},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "HEAD request method",
+			mock: &Mock{Name: "m-head", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("HEAD")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "CONNECT request method",
+			mock: &Mock{Name: "m-connect", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("CONNECT")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "zero body_bytes with non-empty recorded body",
+			mock: &Mock{Name: "m-uncounted-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Body: "data"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 0},
+			}},
+		},
+		{
+			name: "body_bytes exceeds recorded body length",
+			mock: &Mock{Name: "m-overflow-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Body: "abc"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 5},
+			}},
+		},
+		{
+			name: "negative body_bytes",
+			mock: &Mock{Name: "m-neg-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: -1},
+			}},
+		},
+		{
+			name: "Content-Length zero",
+			mock: &Mock{Name: "m-cl0", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"Content-Length": "0"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "invalid Content-Length",
+			mock: &Mock{Name: "m-cl-bad", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "not-a-num"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "body_bytes meets Content-Length (already complete)",
+			mock: &Mock{Name: "m-cl-done", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "5"}, Body: "hello"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 5},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.mock.ValidateFault()
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }
 
