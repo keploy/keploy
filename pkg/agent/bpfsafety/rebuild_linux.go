@@ -3,6 +3,7 @@
 package bpfsafety
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -520,12 +521,21 @@ func defaultEnableStats() (io.Closer, error) {
 //  3. Enables BPF_ENABLE_STATS(BPF_STATS_RUN_TIME) for r.statsProbeWait (~2s)
 //     and verifies cumulative run_cnt across all pinned programs stays flat.
 //  4. If BPF_ENABLE_STATS fails or run_cnt increases, fails closed (keeps pins).
-func (r *graceReaper) checkReapViaStatsFallback(dirPath string, targets dirTargets) (safeToUnpin bool, permanentEBUSY bool, ebusyFunc string, err error) {
+func (r *graceReaper) checkReapViaStatsFallback(ctx context.Context, dirPath string, targets dirTargets) (safeToUnpin bool, permanentEBUSY bool, ebusyFunc string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, false, "", err
+	}
 	fnSet := targets.allFuncs()
 	if len(fnSet) == 0 {
 		return false, false, "", errors.New("cannot run stats fallback with 0 resolved trampoline targets (failing closed)")
 	}
 	for fnName := range fnSet {
+		if err := ctx.Err(); err != nil {
+			return false, false, "", err
+		}
 		if rerr := r.rebuildTargetFn(fnName); rerr != nil {
 			if errors.Is(rerr, unix.EBUSY) {
 				return false, true, fnName, rerr
@@ -533,12 +543,18 @@ func (r *graceReaper) checkReapViaStatsFallback(dirPath string, targets dirTarge
 			return false, false, "", rerr
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return false, false, "", err
+	}
 	closer, serr := r.enableStatsFn()
 	if serr != nil {
 		return false, false, "", fmt.Errorf("BPF_ENABLE_STATS unavailable (failing closed, keeping pins): %w", serr)
 	}
 	defer func() { _ = closer.Close() }()
 
+	if err := ctx.Err(); err != nil {
+		return false, false, "", err
+	}
 	c1, err := r.runCntFn(dirPath)
 	if err != nil {
 		return false, false, "", err
@@ -547,7 +563,21 @@ func (r *graceReaper) checkReapViaStatsFallback(dirPath string, targets dirTarge
 	if wait <= 0 {
 		wait = defaultStatsProbeWait
 	}
-	time.Sleep(wait)
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false, false, "", ctx.Err()
+	case <-timer.C:
+	}
+	if err := ctx.Err(); err != nil {
+		return false, false, "", err
+	}
 	c2, err := r.runCntFn(dirPath)
 	if err != nil {
 		return false, false, "", err

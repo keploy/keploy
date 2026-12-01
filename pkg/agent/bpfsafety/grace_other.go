@@ -31,6 +31,7 @@ const (
 	LegacyGraceDirPrefix                = "grace-"
 	GraceTestDirPrefix                  = "grace2-test-"
 	DefaultReapInterval                 = 15 * time.Second
+	DefaultStopWaitTimeout              = 2 * time.Second
 )
 
 var (
