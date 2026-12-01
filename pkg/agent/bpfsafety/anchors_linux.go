@@ -236,6 +236,17 @@ func (g *graceOwner) retryUnpinnedAnchors() {
 
 	if len(remaining) > 0 {
 		g.anchorMu.Lock()
+		if shuttingDown.Load() {
+			g.anchorMu.Unlock()
+			stateMu.Lock()
+			for _, p := range remaining {
+				if p.lnk != nil {
+					retainedAnchorLinks = append(retainedAnchorLinks, p.lnk)
+				}
+			}
+			stateMu.Unlock()
+			return
+		}
 		g.unpinnedAnchors = append(remaining, g.unpinnedAnchors...)
 		g.anchorMu.Unlock()
 	}
