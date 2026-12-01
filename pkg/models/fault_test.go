@@ -520,6 +520,22 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
 			}},
 		},
+		{
+			name: "response trailers present",
+			mock: &Mock{Name: "m-trailers", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Trailers: map[string]string{"x-checksum": "abc"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "conflicting Content-Length headers",
+			mock: &Mock{Name: "m-cl-conflict", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "6", "Content-Length": "9"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.mock.ValidateFault()
@@ -540,6 +556,16 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 	}}
 	if err := grpcWebMock.ValidateFault(); err != nil {
 		t.Fatalf("grpc-web HTTP/2 after_head mock unexpectedly rejected: %v", err)
+	}
+
+	// Agreeing duplicate-case Content-Length headers remain allowed.
+	agreeingCLMock := &Mock{Name: "m-cl-agree", Kind: HTTP2, Spec: MockSpec{
+		HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+		HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "10", "Content-Length": " 10 "}},
+		Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+	}}
+	if err := agreeingCLMock.ValidateFault(); err != nil {
+		t.Fatalf("agreeing Content-Length HTTP/2 after_head mock unexpectedly rejected: %v", err)
 	}
 }
 
