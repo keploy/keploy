@@ -38,6 +38,8 @@
 # switches a workflow sets for keploy, each only while it is set.
 # shellcheck source=../../sudo_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../sudo_env.sh" || exit 1
+# shellcheck source=../../hang_guard.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../hang_guard.sh" || exit 1
 
 set -uo pipefail
 
@@ -250,7 +252,7 @@ replay_expect_pass() {
     local label="$1" log_prefix="$2" app_cmd="$3" before
     shift 3
     before="$(newest_run)"
-    timeout 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
+    bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
         -c "$app_cmd" --delay 3 --api-timeout 10 \
         --generateGithubActions=false --disable-tele "$@" >"${log_prefix}.log" 2>&1 </dev/null
     RC=$?
@@ -372,7 +374,7 @@ remaining_watch="$(count_mocks keploy/test-set-0/mocks.yaml '(.spec.req.url // "
 [ "$remaining_watch" -eq 0 ] || fail "E3a: failed to delete watch=true mock from copied mocks.yaml"
 write_httppoll_lane
 
-timeout 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
     -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
     --generateGithubActions=false --disable-tele >e3-lane-replay.log 2>&1 </dev/null
 E3A_RC=$?
@@ -403,7 +405,7 @@ yq -i 'select((.spec.req.url // "") | test("watch=true") | not)' keploy/test-set
 remaining_watch="$(count_mocks keploy/test-set-0/mocks.yaml '(.spec.req.url // "") | test("watch=true")')"
 [ "$remaining_watch" -eq 0 ] || fail "E3b: failed to delete watch=true mock from copied mocks.yaml"
 
-timeout 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
     -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
     --generateGithubActions=false --disable-tele >e3-nolane-replay.log 2>&1 </dev/null
 E3B_RC=$?
@@ -428,7 +430,7 @@ cp -a "$WORK/e1/keploy" ./keploy
 rm -rf keploy/reports
 
 before="$(newest_run)"
-timeout 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
     -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
     --generateGithubActions=false --disable-tele >e4-replay.log 2>&1 </dev/null
 E4_RC=$?
