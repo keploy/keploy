@@ -62,10 +62,13 @@ type Fault struct {
 	// it) ends the hold at the application's FIN, unless its socket says
 	// that FIN was in before the answer was written.
 	AppEndedFirst bool `json:"app_ended_first,omitempty" yaml:"app_ended_first,omitempty" bson:"app_ended_first,omitempty"`
-	// OpenAtStop, for timeout: the call was still waiting for its first answer
-	// byte when the recording ended (the stop, or the application's own exit),
-	// so no answer was ever seen. Replay holds the connection until the
-	// application closes it or the run ends.
+	// OpenAtStop, for timeout: the call was still waiting for its answer when
+	// the recording ended (the stop, or the application's own exit): for its
+	// first byte, or, with AfterHead, for the rest of an answer whose head
+	// (and BodyBytes of its body) the upstream had sent and was holding the
+	// rest of (a long-poll that answers its head at once). Replay sends what
+	// was sent and holds the connection until the application closes it or
+	// the run ends.
 	OpenAtStop bool `json:"open_at_stop,omitempty" yaml:"open_at_stop,omitempty" bson:"open_at_stop,omitempty"`
 	// Delay, for a delay, is how long the whole answer is held before it is
 	// sent, bounded by the run. Only a delay takes one.
@@ -187,9 +190,6 @@ func (f *Fault) Validate() error {
 		if f.Kind != FaultTimeout {
 			return fmt.Errorf("fault %s with open_at_stop: only kind timeout takes it", f.Kind)
 		}
-		if f.AfterHead {
-			return fmt.Errorf("fault timeout with open_at_stop and after_head: open_at_stop marks a call that had no answer byte yet")
-		}
 		if f.AppEndedFirst {
 			return fmt.Errorf("fault timeout with open_at_stop and app_ended_first: the recording's end cut the call, not the application giving up")
 		}
@@ -220,6 +220,9 @@ func (f *Fault) String() string {
 	case FaultEOF:
 		return "upstream closed with no answer"
 	case FaultTimeout:
+		if f.AfterHead && f.OpenAtStop {
+			return "open when the recording stopped: upstream sent " + sent + ", held until the application closed"
+		}
 		if f.AfterHead {
 			return "upstream sent " + sent + ", then nothing until the application closed"
 		}
