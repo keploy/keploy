@@ -566,7 +566,11 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				}, reason)
 				return nil
 			}
-			logger.Debug("V2 HTTP record: the client stopped reading the response partway; it is recorded as far as the client read it")
+			if fault.OpenAtStop {
+				logger.Debug("V2 HTTP record: the recording's stop ended a call whose upstream sent the head and held the body; it is recorded open at the stop after its head")
+			} else {
+				logger.Debug("V2 HTTP record: the client stopped reading the response partway; it is recorded as far as the client read it")
+			}
 		}
 		method := requestMethod(finalReq)
 		if fault == nil && bodyEndsAtClose(finalResp, method) && !closeEnded(sess, streamEnded) {
@@ -830,28 +834,33 @@ func openAtStopOnSignal(sess *supervisor.Session) *models.Fault {
 var openAtStopAfterHeadQuiet = 2 * time.Second
 
 // openAtStopAfterHead is the fault of a call whose upstream had sent the
-// answer's head (and perhaps part of its body) and was holding the rest when
-// the recording ended: a long-poll that answers its head at once (a config
+// answer's head, and none of its body, and was holding the body when the
+// recording ended: a long-poll that answers its head at once (a config
 // watch). Recorded as a timeout open at the stop after the head
-// (buildFaultAfterHead keeps the head and the body bytes as sent), replay
-// sends those and holds the call until the application closes it or the run
-// ends (serveFault, holdAnswer), and matches it, as every open-at-stop
-// recording, only when no answered recording matches. Left as nothing
+// (buildFaultAfterHead keeps the head as sent), replay sends the head and
+// holds the call until the application closes it or the run ends
+// (serveFault, holdAnswer), and matches it, as every open-at-stop recording,
+// only when no answered recording matches. Left as nothing
 // records it otherwise, before (partAnswerLeftOut: the exchange left out), a
 // replay of the same call had no mock and failed at once (a 502) where the
 // upstream held it.
 //
 // nil unless the head is whole and frames a body (a Content-Length or chunked:
 // a body the upstream's close ends is not known to be cut by the stop), no
-// chunk of the call was lost (Session.IsMockIncomplete), the stop or the
-// application's exit, not a side's giving up, ended the call
-// (openAtStopOnSignal), and the upstream had sent nothing for
+// byte of the body came: an answer that had sent part of its body (an event
+// stream that went quiet, a download that stalled) is not recorded so, as an
+// open-at-stop mock is never spent and would serve those bytes again to every
+// later call that falls back to it (an event stream's events again on each
+// reconnect). Also nil unless no chunk of the call was lost
+// (Session.IsMockIncomplete), the stop or the application's exit, not a
+// side's giving up, ended the call (openAtStopOnSignal), a stop instant is
+// noted (stopAt), and the upstream had sent nothing for
 // openAtStopAfterHeadQuiet by the stop: lastHeard is the capture time
 // (ReadAt) of the last chunk of the answer, and stopAt the stop's instant,
 // the clock the capture-time decisions of the stop read (bodyHeldAtStop).
 func openAtStopAfterHead(sess *supervisor.Session, req, resp []byte, lastHeard, stopAt time.Time) *models.Fault {
-	_, _, status, headWhole := messageHead(resp, true)
-	if !headWhole || status == http.StatusSwitchingProtocols {
+	_, bodyStart, status, headWhole := messageHead(resp, true)
+	if !headWhole || status == http.StatusSwitchingProtocols || len(resp) > bodyStart {
 		return nil
 	}
 	method := requestMethod(req)
@@ -861,12 +870,12 @@ func openAtStopAfterHead(sess *supervisor.Session, req, resp []byte, lastHeard, 
 	if sess.IsMockIncomplete() || openAtStopOnSignal(sess) == nil {
 		return nil
 	}
-	if lastHeard.IsZero() || stopAt.Sub(lastHeard) < openAtStopAfterHeadQuiet {
+	if lastHeard.IsZero() || stopAt.IsZero() || stopAt.Sub(lastHeard) < openAtStopAfterHeadQuiet {
 		return nil
 	}
 	f := openAtStopFault()
 	f.AfterHead = true
-	f.Observed = "the head and part of the answer, then no more by the recording's end"
+	f.Observed = "the head, then no more of the answer by the recording's end"
 	return f
 }
 
@@ -898,11 +907,13 @@ func streamEndedByStop(sess *supervisor.Session) bool {
 // read, and false while one is (it is read on first). The decision goes by
 // capture time, as the first byte's does: a parser behind its capture can be
 // woken before a body chunk captured before the stop reaches it. err is the
-// stream's end or failure met while waiting.
+// stream's end or failure met while waiting. With no stop instant noted, stopAt
+// is zero, and openAtStopAfterHead records nothing: the wake time is not the
+// stop's instant, so no quiet before the stop can be measured.
 func bodyHeldAtStop(sess *supervisor.Session) (stopAt time.Time, held bool, err error) {
 	stopAt, ok := sess.RecordingStopAt()
 	if !ok || stopAt.IsZero() {
-		return time.Now(), true, nil
+		return time.Time{}, true, nil
 	}
 	for {
 		past, wakeCh := sess.DestStream.CapturedPast(stopAt)
