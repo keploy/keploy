@@ -29,6 +29,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -131,8 +132,19 @@ func main() {
 	serverName := flag.String("server-name", "localhost", "TLS leaf certificate DNS name (tls mode)")
 	caOut := flag.String("ca-out", "", "path to write the ephemeral CA PEM certificate (tls mode)")
 	watchSendsHead := flag.Bool("watch-sends-head", true, "send the watch response head at once and hold the body")
-	watchSendsPartial := flag.Bool("watch-sends-partial", false, "send the watch response head plus a 17-byte initial body chunk, then hold the rest (E9e)")
+	watchSendsPartial := flag.Bool("watch-sends-partial", false, "send the watch response head plus an initial body prefix, then hold the rest")
+	payloadHex := flag.String("partial-payload-hex", "", "hex-encoded initial body bytes sent before the hold (defaults to 17-byte JSON line)")
+	frames := flag.Int("partial-frames", 1, "split the partial payload over N flushed DATA frames, 150ms apart")
 	flag.Parse()
+
+	partial := "{\"event\":\"init\"}\n"
+	if *payloadHex != "" {
+		b, err := hex.DecodeString(*payloadHex)
+		if err != nil {
+			log.Fatalf("h2dep: bad -partial-payload-hex: %v", err)
+		}
+		partial = string(b)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/buckets/app-config", func(w http.ResponseWriter, r *http.Request) {
@@ -149,13 +161,31 @@ func main() {
 					w.Header().Set("X-Watch-Mode", "h2-after-head")
 				}
 				w.WriteHeader(http.StatusOK)
+				f, hasFlusher := w.(http.Flusher)
 				if *watchSendsPartial {
-					_, _ = fmt.Fprint(w, "{\"event\":\"init\"}\n")
-				}
-				if f, ok := w.(http.Flusher); ok {
+					n := *frames
+					if n < 1 {
+						n = 1
+					}
+					step := (len(partial) + n - 1) / n
+					for i := 0; i < len(partial); i += step {
+						j := i + step
+						if j > len(partial) {
+							j = len(partial)
+						}
+						_, _ = fmt.Fprint(w, partial[i:j])
+						if hasFlusher {
+							f.Flush()
+						}
+						log.Printf("h2dep: partial DATA frame %d..%d flushed", i, j)
+						if j < len(partial) {
+							time.Sleep(150 * time.Millisecond)
+						}
+					}
+				} else if hasFlusher {
 					f.Flush()
 				}
-				log.Printf("h2dep: watch head sent proto=%s to %s (partial=%v)", r.Proto, r.RemoteAddr, *watchSendsPartial)
+				log.Printf("h2dep: watch head sent proto=%s to %s (partial=%v frames=%d bytes=%d)", r.Proto, r.RemoteAddr, *watchSendsPartial, *frames, len(partial))
 			}
 			log.Printf("h2dep: watch open proto=%s from %s", r.Proto, r.RemoteAddr)
 			<-r.Context().Done()

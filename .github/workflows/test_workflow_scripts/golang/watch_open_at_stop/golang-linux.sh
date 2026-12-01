@@ -3,7 +3,7 @@
 # as an open-at-stop timeout fault and held on replay instead of returning 502
 # (without a lane) or a synthetic 204 (with an httpPoll async lane).
 #
-# Scenarios (E1-E7):
+# Scenarios (E1-E9):
 #   E1: No async lane. Record 2x GET /hello while GET /v1/buckets/app-config?watch=true
 #       stays open until SIGINT. Assert mocks.yaml has the watch mock with
 #       fault {kind: timeout, open_at_stop: true} and no response. Replay with
@@ -28,8 +28,8 @@
 #       more than openAtStopAfterHeadQuiet (2s) before the stop. Assert
 #       mocks.yaml has the watch mock with fault {kind: timeout, open_at_stop:
 #       true, after_head: true} and the 200 head. Replay with dep down (plain,
-#       KEPLOY_PROVEN=1 in E8b, narrow httpPoll lane in E8c, and broad httpPoll
-#       lane matching both plain fetch and watch=true in E8d): both tests PASS,
+#       KEPLOY_PROVEN=1 in E8b, narrow httpPoll lane in E8c, broad httpPoll
+#       lane in E8d, and partial-body chunked watch in E8e): both tests PASS,
 #       no FATAL, and replay logs the after-head open-at-stop fault line.
 #       Before, the half-answered watch was left out and replay failed with 502.
 #   E7: Answered + open-at-stop twin: app also polls GET /status every 200ms;
@@ -38,13 +38,17 @@
 #       /status mocks with the identical request. Replay with dep down: every
 #       /status poll is answered 200 (never held by the open-at-stop mock) and
 #       both /hello tests PASS.
+#   E9: HTTP/2 (h2c and TLS ALPN h2) after-head open-at-stop legs (E9a-E9e,
+#       sourced from http2-after-head.sh): head-only plain/PROVEN, negatives
+#       recorded + replayed, stripped-mock 502 controls, and lossless partial
+#       body (single frame, multi-frame, two-set once-per-pass, TLS, and a
+#       DATA frame split across the stop).
 #
-# Matrix: E1-E8 run in every record/replay pairing. E8/E8b/E8c/E8d need
-# after-head support on both sides (introduced in E8_FIXED_IN=3.7.42). A side
-# that is a release before E8_FIXED_IN is asserted to do what that release does
-# (recorder leaves the watch out; replayer skips the after-head mock; watch
-# fails with 502), with a ::notice::; once latest carries E8_FIXED_IN, the full
-# E8/E8b/E8c/E8d assertions hold in all three pairings.
+# Matrix: E1-E9 run in every record/replay pairing. E8/E8b-E8e need HTTP/1
+# after-head support (E8_FIXED_IN=3.7.42) and E9a-E9e need HTTP/2 after-head
+# support (E9_FIXED_IN=3.7.42) plus the private HTTP/2 parser in both binaries.
+# Older releases are asserted for their known behaviour with ::notice:: lines;
+# once latest carries the fix, full assertions hold across all pairings.
 #
 # Ports: 8099 (app), 9099 (dep), overridable via APP_PORT / DEP_PORT.
 # Env: RECORD_BIN, REPLAY_BIN, WORK.
@@ -144,10 +148,27 @@ wait_grep() {
 own() { sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null || true; }
 
 stop_pid() {
-    local sudo_pid="$1" child
+    local sudo_pid="$1" child n=0
     child="$(pgrep -P "$sudo_pid" 2>/dev/null | head -n1)"
-    [ -n "$child" ] && sudo kill -INT "$child" 2>/dev/null
-    wait "$sudo_pid" 2>/dev/null
+    [ -n "$child" ] && sudo kill -INT "$child" 2>/dev/null || true
+    while pid_running "$sudo_pid" && [ "$n" -lt 150 ]; do
+        sleep 0.2
+        n=$((n + 1))
+    done
+    if pid_running "$sudo_pid"; then
+        [ -n "$child" ] && sudo kill -TERM "$child" 2>/dev/null || true
+        sudo kill -TERM "$sudo_pid" 2>/dev/null || true
+        n=0
+        while pid_running "$sudo_pid" && [ "$n" -lt 25 ]; do
+            sleep 0.2
+            n=$((n + 1))
+        done
+    fi
+    if pid_running "$sudo_pid"; then
+        [ -n "$child" ] && sudo kill -KILL "$child" 2>/dev/null || true
+        sudo kill -KILL "$sudo_pid" 2>/dev/null || true
+    fi
+    wait "$sudo_pid" 2>/dev/null || true
 }
 
 newest_run() { find keploy/reports -maxdepth 1 -type d -name 'test-run-*' 2>/dev/null | sort -t- -k3 -n | tail -n1; }
@@ -198,44 +219,10 @@ async:
 YML
 }
 
-# bin_version <bin>: prints the version token from `<bin> --version` (the token
-# after `Keploy `). Fails if the binary cannot execute or prints no version.
-bin_version() {
-    local out ver
-    out="$("$1" --version 2>/dev/null)" || return 1
-    ver="$(printf '%s\n' "$out" | sed -nE 's/^Keploy[[:space:]]+v?([^[:space:]]+).*/\1/p' | tail -n1)"
-    [ -n "$ver" ] || return 1
-    printf '%s\n' "$ver"
-}
-
-# version_supports_after_head <ver>:
-#   0 -> dev build ("3-dev"), CI SHA build (7..64 hex chars), or release >= 3.7.42
-#   1 -> released semver < 3.7.42 (does not carry after-head open-at-stop)
-#   2 -> unrecognized version string (caller must fail closed)
-version_supports_after_head() {
-    local ver="$1" maj min pat rest
-    if [[ "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(.*)$ ]]; then
-        maj="${BASH_REMATCH[1]}"
-        min="${BASH_REMATCH[2]}"
-        pat="${BASH_REMATCH[3]}"
-        rest="${BASH_REMATCH[4]}"
-        if (( 10#$maj != 3 )); then
-            (( 10#$maj > 3 )) && return 0 || return 1
-        fi
-        if (( 10#$min != 7 )); then
-            (( 10#$min > 7 )) && return 0 || return 1
-        fi
-        if (( 10#$pat != 42 )); then
-            (( 10#$pat > 42 )) && return 0 || return 1
-        fi
-        # Exact 3.7.42: pre-release suffix (e.g. 3.7.42-rc1) sorts below release.
-        [[ "$rest" != -* ]] && return 0 || return 1
-    fi
-    if [[ "$ver" =~ ^[0-9]+-dev$ ]] || [[ "$ver" =~ ^[0-9a-fA-F]{7,64}(-dirty)?$ ]]; then
-        return 0
-    fi
-    return 2
-}
+# Shared E8/E9 version-gating helpers (bin_version, version_at_least,
+# version_supports_after_head, version_supports_h2_after_head).
+# shellcheck source=./version-gate.sh
+source "$SRC/version-gate.sh" || exit 1
 
 # count_mocks <file> <yq-select-expr>: count matching YAML documents in a
 # multi-document mocks.yaml.
@@ -277,10 +264,11 @@ record_scenario() {
     if ! wait_listen "$APP" "$REC_PID"; then
         fail "$label: app did not start under keploy record"
         tail -40 record.log
+        stop_pid "$REC_PID"
+        REC_PID=""
         kill "$DEP_PID" 2>/dev/null || true
         wait "$DEP_PID" 2>/dev/null || true
         DEP_PID=""
-        REC_PID=""
         return 1
     fi
 

@@ -116,6 +116,11 @@ on:
       - '.github/workflows/test_workflow_scripts/go-test-shard.tests.sh'
       - '.github/workflows/go-test.yaml'
       - '.github/actions/go-test-setup/action.yml'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/version-gate.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/http2-after-head.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/http2-after-head.tests.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/golang-linux.sh'
+      - '.github/workflows/golang_linux.yml'
       - '.github/workflows/linux-ci-scripts.yml'
   pull_request:
     paths:
@@ -151,6 +156,11 @@ on:
       - '.github/workflows/test_workflow_scripts/go-test-shard.tests.sh'
       - '.github/workflows/go-test.yaml'
       - '.github/actions/go-test-setup/action.yml'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/version-gate.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/http2-after-head.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/http2-after-head.tests.sh'
+      - '.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/golang-linux.sh'
+      - '.github/workflows/golang_linux.yml'
       - '.github/workflows/linux-ci-scripts.yml'
 
 permissions:
@@ -357,3 +367,14 @@ jobs:
 
       - name: Test go-test-shard.sh and go-test.yaml invariants
         run: bash .github/workflows/test_workflow_scripts/go-test-shard.tests.sh
+
+  watch-open-at-stop-scripts:
+    # Hermetic version-gate, private HTTP/2 parser capability-gate, and mock
+    # contract unit tests for watch_open_at_stop; under a second.
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test watch_open_at_stop version-gate and http2-after-head.sh
+        run: bash .github/workflows/test_workflow_scripts/golang/watch_open_at_stop/http2-after-head.tests.sh

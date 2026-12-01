@@ -574,22 +574,21 @@ jobs:
   # An HTTP long-poll watch still open when keploy record stops is recorded as
   # an open-at-stop timeout fault and held on replay instead of returning 502
   # (without a lane) or a synthetic 204 (with an httpPoll async lane). Covers
-  # E1-E8: no-lane record/replay and summary line, httpPoll unstamped record
+  # E1-E9: no-lane record/replay and summary line, httpPoll unstamped record
   # and replay, old recording without watch mock (passes with httpPoll lane,
   # 502 negative control without lane), KEPLOY_PROVEN=1 replay,
   # --remove-unused-mocks retention and re-replay, verdict/teardown timing and
-  # clean process exit, answered vs open-at-stop twin fallback rule, and (E8)
-  # a watch whose upstream sent its head and held the body, recorded open at
-  # the stop after its head and held on replay.
+  # clean process exit, answered vs open-at-stop twin fallback rule, (E8)
+  # HTTP/1 watch held after its head (plain, KEPLOY_PROVEN=1, narrow/broad
+  # httpPoll lanes, partial-body chunked), and (E9) HTTP/2 (h2c and TLS ALPN
+  # h2) after-head open-at-stop legs, negatives, and partial-body coverage.
   # All three record/replay pairings, as the other lanes: the released
   # recorder and replayer (v3.7.39 on) carry open-at-stop for a call with no
-  # answer yet (E1-E7). E8/E8b/E8c/E8d (a watch held after its head, plain,
-  # under KEPLOY_PROVEN=1, and with narrow/broad httpPoll lanes) inspect
-  # --version on both sides: releases before v3.7.42 are explicitly asserted
-  # against their known behaviour (recorder leaves watch out; replayer skips
-  # the after-head mock; watch fails with 502) with a ::notice::, while dev/CI
-  # builds and releases >= v3.7.42 run the full after-head assertions across
-  # all three pairings automatically once v3.7.42 ships.
+  # answer yet (E1-E7). E8/E8b-E8e (E8_FIXED_IN=3.7.42) and E9a-E9e
+  # (E9_FIXED_IN=3.7.42) inspect --version on both sides: releases before the
+  # fixed version are explicitly asserted against their known behaviour with
+  # ::notice:: lines, while dev/CI builds and fixed releases run full
+  # after-head assertions across all three pairings automatically.
   watch_open_at_stop:
     timeout-minutes: 30
     if: ${{ inputs.jobs_to_run == 'all' }}
@@ -648,7 +647,7 @@ jobs:
           RECORD_BIN: ${{ steps.record.outputs.path }}
           REPLAY_BIN: ${{ steps.replay.outputs.path }}
           WORK: ${{ runner.temp }}/watch_open_at_stop
-          E9_REQUIRE_HTTP2: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          E9_REQUIRE_HTTP2: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && '1' || '0' }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/golang-linux.sh"
 

@@ -29,6 +29,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -38,6 +39,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -130,9 +132,29 @@ type readResult struct {
 	err error
 }
 
-const partialWatchPayload = "{\"event\":\"init\"}\n"
+var partialWatchPayload = "{\"event\":\"init\"}\n"
 
-func watch(client *http.Client, cfgURL string, cancelAfter time.Duration, expectPartial bool) {
+func verifyWatchHeaders(attempt int, hdr http.Header, wantMode string, forbidDate bool) {
+	ver := hdr.Get("X-Config-Bucket-Version")
+	mode := hdr.Get("X-Watch-Mode")
+	ct := hdr.Get("Content-Type")
+	if ver != "1" || mode != wantMode || ct != "application/json" {
+		log.Fatalf("FATAL: h2 watch #%d missing recorded headers (Content-Type=%q X-Config-Bucket-Version=%q X-Watch-Mode=%q wantMode=%q)",
+			attempt, ct, ver, mode, wantMode)
+	}
+	if forbidDate && hdr.Get("Date") != "" {
+		log.Fatalf("FATAL: h2 watch #%d synthesized unexpected Date header %q", attempt, hdr.Get("Date"))
+	}
+	for k := range hdr {
+		switch strings.ToLower(k) {
+		case "content-type", "date", "x-config-bucket-version", "x-watch-mode":
+		default:
+			log.Fatalf("FATAL: h2 watch #%d received unexpected response header %q=%v", attempt, k, hdr[k])
+		}
+	}
+}
+
+func watch(client *http.Client, cfgURL string, cancelAfter time.Duration, expectPartial bool, forbidDate bool) {
 	wantMode := "h2-after-head"
 	wantPartial := ""
 	if expectPartial {
@@ -167,17 +189,13 @@ func watch(client *http.Client, cfgURL string, cancelAfter time.Duration, expect
 			cancel()
 			log.Fatalf("FATAL: h2 config watch failed: %d %q", resp.StatusCode, body)
 		}
+		verifyWatchHeaders(attempt, resp.Header, wantMode, forbidDate)
 		ver := resp.Header.Get("X-Config-Bucket-Version")
 		mode := resp.Header.Get("X-Watch-Mode")
-		if ver != "1" || mode != wantMode {
+		if headDur > 2*time.Second {
 			resp.Body.Close()
 			cancel()
-			log.Fatalf("FATAL: h2 watch #%d missing recorded headers (X-Config-Bucket-Version=%q X-Watch-Mode=%q wantMode=%q)", attempt, ver, mode, wantMode)
-		}
-		if headDur > 5*time.Second {
-			resp.Body.Close()
-			cancel()
-			log.Fatalf("FATAL: h2 watch #%d head arrived too slowly (%s > 5s)", attempt, headDur)
+			log.Fatalf("FATAL: h2 watch #%d head arrived too slowly (%s > 2s)", attempt, headDur)
 		}
 		log.Printf("APP: h2 watch #%d head received in %s: proto=%s status=%d version=%s mode=%s",
 			attempt, headDur, resp.Proto, resp.StatusCode, ver, mode)
@@ -317,22 +335,92 @@ func runNegatives(client *http.Client, depBase string) {
 	}()
 }
 
+func replayNegatives(client *http.Client, depBase string) {
+	// Negative 1: 204 No Content must replay cleanly as recorded (status 204, 0 bytes).
+	resp204, err := client.Get(depBase + "/v1/buckets/neg-204?watch=true")
+	if err != nil {
+		log.Fatalf("FATAL: replay neg-204 failed: %v", err)
+	}
+	b204, _ := io.ReadAll(resp204.Body)
+	resp204.Body.Close()
+	if resp204.ProtoMajor != 2 || resp204.StatusCode != http.StatusNoContent || len(b204) != 0 {
+		log.Fatalf("FATAL: replay neg-204 unexpected response proto=%s status=%d bytes=%d", resp204.Proto, resp204.StatusCode, len(b204))
+	}
+	log.Printf("APP: replay neg-204 OK (proto=%s status=%d bytes=0)", resp204.Proto, resp204.StatusCode)
+
+	// Negative 2: 200 Content-Length: 0 must replay cleanly as recorded (status 200, 0 bytes).
+	respCL0, err := client.Get(depBase + "/v1/buckets/neg-cl0?watch=true")
+	if err != nil {
+		log.Fatalf("FATAL: replay neg-cl0 failed: %v", err)
+	}
+	bCL0, _ := io.ReadAll(respCL0.Body)
+	respCL0.Body.Close()
+	if respCL0.ProtoMajor != 2 || respCL0.StatusCode != http.StatusOK || len(bCL0) != 0 {
+		log.Fatalf("FATAL: replay neg-cl0 unexpected response proto=%s status=%d cl=%d bytes=%d", respCL0.Proto, respCL0.StatusCode, respCL0.ContentLength, len(bCL0))
+	}
+	log.Printf("APP: replay neg-cl0 OK (proto=%s status=%d cl=%d bytes=0)", respCL0.Proto, respCL0.StatusCode, respCL0.ContentLength)
+
+	// Negatives 3 & 4: client-cancelled and <2s short-quiet streams were NOT
+	// recorded as open-at-stop, so replay must NOT hold them and must return a
+	// clear miss/502 promptly.
+	for _, name := range []string{"neg-client-cancel", "neg-short-quiet"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, depBase+"/v1/buckets/"+name+"?watch=true", nil)
+		if err != nil {
+			cancel()
+			log.Fatalf("FATAL: replay %s build req: %v", name, err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			log.Fatalf("FATAL: replay %s timed out or errored (want prompt 502 miss, not hold): %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode != http.StatusBadGateway {
+			log.Fatalf("FATAL: replay %s returned status=%d body=%q (want 502 miss)", name, resp.StatusCode, body)
+		}
+		log.Printf("APP: replay %s miss as expected (status=%d)", name, resp.StatusCode)
+	}
+}
+
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8199", "address to listen on")
 	depBase := flag.String("dep", "http://127.0.0.1:9199", "base URL of h2dep")
 	depMode := flag.String("dep-mode", "h2c", "dependency transport mode: h2c or tls")
 	caCert := flag.String("ca-cert", "", "CA PEM file to trust in tls mode (added to system roots)")
 	verifyCancelAfter := flag.Duration("verify-cancel-after", 0, "if > 0, verify watch #1 body stays blocked for this duration then unblocks on client cancel and re-arms")
-	expectPartial := flag.Bool("watch-expect-partial", false, "expect watch #1 to deliver the exact 17-byte initial body prefix before holding, and watch #2 to deliver 0 body bytes (E9e)")
+	expectPartial := flag.Bool("watch-expect-partial", false, "expect watch #1 to deliver the exact initial body prefix before holding, and watch #2 to deliver 0 body bytes")
+	payloadHex := flag.String("partial-payload-hex", "", "hex-encoded expected partial body prefix on watch #1")
+	forbidDate := flag.Bool("forbid-date-header", false, "fail if the watch response contains a synthesized Date header")
 	negatives := flag.Bool("run-negatives", false, "run negative HTTP/2 streams during recording")
+	verifyNegatives := flag.Bool("replay-negatives", false, "verify negative HTTP/2 streams during replay")
+	pidFile := flag.String("pid-file", "", "if set, write this process PID to the given file before starting")
 	flag.Parse()
+
+	if *payloadHex != "" {
+		b, err := hex.DecodeString(*payloadHex)
+		if err != nil {
+			log.Fatalf("FATAL: bad -partial-payload-hex: %v", err)
+		}
+		partialWatchPayload = string(b)
+	}
+	if *pidFile != "" {
+		if err := os.WriteFile(*pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
+			log.Fatalf("FATAL: write pid file %s: %v", *pidFile, err)
+		}
+	}
 
 	client := newH2Client(*depMode, *caCert)
 	cfgURL := *depBase + "/v1/buckets/app-config"
 	load(client, cfgURL)
-	go watch(client, cfgURL, *verifyCancelAfter, *expectPartial)
+	go watch(client, cfgURL, *verifyCancelAfter, *expectPartial, *forbidDate)
 	if *negatives {
 		runNegatives(client, *depBase)
+	}
+	if *verifyNegatives {
+		replayNegatives(client, *depBase)
 	}
 
 	mux := http.NewServeMux()
