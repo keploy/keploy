@@ -2615,6 +2615,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if droppedSnapshot > 0 {
 				r.logger.Warn("recording finished with mocks dropped; the tests that owned them were revoked rather than recorded with a short mock pool",
 					zap.Int("mocksDropped", droppedSnapshot),
+					zap.Int("ofWhichMalformed", malformedSnapshot),
 					zap.Any("byKind", droppedKindSnapshot),
 					zap.String("testSetID", newTestSetID),
 					zap.String("next_step", "check byKind: an unencodable payload is a parser/encoder bug worth reporting; drops during shutdown are usually I/O and re-recording recovers them"))
@@ -3331,12 +3332,37 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					// consequences are identical — the owning test would otherwise be
 					// persisted with a short pool, invisible to both the teardown
 					// Warn and the telemetry. Nothing is being made non-fatal: teardown is already
-					// under way.
+					// under way. Still classify ErrMockMalformed so late-arriving
+					// malformed frames are counted in MalformedMockCount, summary,
+					// and telemetry.
+					malformed := errors.Is(err, models.ErrMockMalformed)
 					mockCountMapMu.Lock()
 					droppedMockCount++
 					droppedMockKinds[mock.GetKind()]++
+					var malformedCount int
+					if malformed {
+						malformedMockCount++
+						malformedMockKinds[mock.GetKind()]++
+						malformedCount = malformedMockCount
+					}
 					mockCountMapMu.Unlock()
-					dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						r.malformedMockCount.Add(1)
+					}
+					tracked := dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						if malformedCount == 1 || malformedCount%100 == 0 {
+							r.logger.Warn("refusing malformed mock during shutdown; the test that owns it is revoked",
+								zap.String("warningCode", models.CaptureWarningMalformedMock),
+								zap.Int("count", malformedCount),
+								zap.String("mockName", mock.Name),
+								zap.String("mockKind", mock.GetKind()),
+								zap.String("testSetID", set.id),
+								zap.Bool("ownerRevocable", tracked),
+								zap.Error(err))
+						}
+						return
+					}
 					utils.LogError(r.logger, err, "failed to record mock during shutdown",
 						zap.String("mockName", mock.Name),
 						zap.String("mockKind", mock.GetKind()),

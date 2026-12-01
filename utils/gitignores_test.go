@@ -36,7 +36,7 @@ func TestStripGitRepoEnv(t *testing.T) {
 		"HOME=/tmp/home",
 	}
 	got := stripGitRepoEnv(in)
-	want := []string{"PATH=/usr/bin", "GIT_AUTHOR_NAME=tester", "HOME=/tmp/home"}
+	want := []string{"PATH=/usr/bin", "GIT_DISCOVERY_ACROSS_FILESYSTEM=1", "GIT_AUTHOR_NAME=tester", "HOME=/tmp/home"}
 	if len(got) != len(want) {
 		t.Fatalf("stripGitRepoEnv() = %v, want %v", got, want)
 	}
@@ -61,7 +61,7 @@ func TestGitIgnoresIgnoresCallerGitRepoEnv(t *testing.T) {
 		t.Setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", filepath.Join(unrelated, ".git", "objects"))
 		t.Setenv("GIT_CEILING_DIRECTORIES", ceiling)
 		t.Setenv("GIT_NAMESPACE", "unrelated")
-		t.Setenv("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+		t.Setenv("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
 	}
 
 	t.Run("non-repo directory stays unknown despite unrelated GIT_DIR", func(t *testing.T) {

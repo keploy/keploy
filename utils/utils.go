@@ -3156,6 +3156,8 @@ func AddToGitIgnore(logger *zap.Logger, path string, ignoreString string) error 
 // gitRepoEnvVars are git environment variables that override repository
 // discovery even when `-C dir` is passed (for example when keploy runs
 // inside a git hook such as pre-commit or pre-push, which exports GIT_DIR).
+// GIT_DISCOVERY_ACROSS_FILESYSTEM is intentionally preserved because it only
+// allows discovery upward across mount boundaries (e.g. bind-mounted repos).
 var gitRepoEnvVars = []string{
 	"GIT_DIR",
 	"GIT_WORK_TREE",
@@ -3165,7 +3167,6 @@ var gitRepoEnvVars = []string{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_CEILING_DIRECTORIES",
 	"GIT_NAMESPACE",
-	"GIT_DISCOVERY_ACROSS_FILESYSTEM",
 }
 
 // stripGitRepoEnv returns a copy of env with gitRepoEnvVars removed

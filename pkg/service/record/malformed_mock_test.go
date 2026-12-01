@@ -232,3 +232,123 @@ func TestRecorderRefusesMalformedMockWithCountedWarning(t *testing.T) {
 		})
 	}
 }
+
+// A malformed mock arriving after context cancellation (during shutdown drain)
+// must still be classified as malformed in MalformedMockCount, teardown
+// summary logs, and telemetry rather than counted only as a generic shutdown drop.
+func TestRecorderCountsMalformedMockArrivingDuringShutdown(t *testing.T) {
+	for _, proven := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			t.Setenv("KEPLOY_MOCK_FORMAT", "yaml")
+			keepExitCode(t)
+
+			core, logs := observer.New(zapcore.WarnLevel)
+			logger := zap.New(core)
+			dir := t.TempDir()
+			mdb := mockdb.NewWithFormat(logger, dir, "mocks", yaml.FormatYAML)
+			t.Cleanup(func() { _ = mdb.Close() })
+
+			f := &fakeInstr{
+				mappings: make(chan models.TestMockMapping, 4),
+				incoming: make(chan *models.TestCase, 4),
+				outgoing: make(chan *models.Mock, 8),
+			}
+			tdb := &recTestDB{}
+			mapDB := &recMappingDB{}
+			tele := &recTelemetry{}
+			r := &Recorder{
+				logger:          logger,
+				testDB:          tdb,
+				mockDB:          mdb,
+				mappingDb:       mapDB,
+				telemetry:       tele,
+				instrumentation: &blockingInstr{f},
+				testSetConf:     recTestSetConf{},
+				hooks:           BaseRecordHooks{},
+				config:          &config.Config{},
+				frameQuiet:      100 * time.Millisecond,
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- r.Start(ctx) }()
+
+			// Wait until Start has wired the recording loop by sending a healthy mock + test first.
+			f.outgoing <- &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "temp-good-before-cancel",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1, URL: "http://dep/ok"},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+					ReqTimestampMock: winAt(1010),
+					ResTimestampMock: winAt(1020),
+				},
+			}
+			f.incoming <- winTest("test-good-before-cancel", 1000, 1100)
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				tdb.mu.Lock()
+				n := len(tdb.inserted)
+				tdb.mu.Unlock()
+				if n >= 1 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// Cancel context so ctx.Err() != nil, then deliver a malformed mock during shutdown drain.
+			cancel()
+			f.outgoing <- &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "temp-bad-after-cancel",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					ReqTimestampMock: winAt(2010),
+					ResTimestampMock: winAt(2020),
+				},
+			}
+			close(f.incoming)
+			close(f.outgoing)
+			close(f.mappings)
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Recorder.Start returned error: %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("Recorder.Start did not finish")
+			}
+
+			if got := r.MalformedMockCount(); got != 1 {
+				t.Fatalf("MalformedMockCount() after shutdown malformed mock = %d, want 1", got)
+			}
+			var sawShutdownWarn, sawSummary bool
+			for _, entry := range logs.All() {
+				fields := entry.ContextMap()
+				if fields["warningCode"] == models.CaptureWarningMalformedMock {
+					if c, ok := fields["count"].(int64); ok && c == 1 {
+						switch entry.Message {
+						case "refusing malformed mock during shutdown; the test that owns it is revoked":
+							sawShutdownWarn = true
+						case "recording refused malformed mocks; the tests that owned them were revoked":
+							sawSummary = true
+						}
+					}
+				}
+			}
+			if !sawShutdownWarn || !sawSummary {
+				t.Fatalf("missing shutdown warn (%v) or teardown malformed_mock summary (%v) with count=1; logs=%+v", sawShutdownWarn, sawSummary, logs.All())
+			}
+			tele.mu.Lock()
+			metaCount := tele.suite["capture-warning-"+models.CaptureWarningMalformedMock]
+			tele.mu.Unlock()
+			if metaCount != 1 {
+				t.Fatalf("telemetry capture-warning-%s = %v, want 1", models.CaptureWarningMalformedMock, metaCount)
+			}
+		})
+	}
+}
