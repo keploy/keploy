@@ -920,14 +920,6 @@ func streamEndedByStop(sess *supervisor.Session) bool {
 	return first == fakeconn.FromDest && sess.EndFollowedStop()
 }
 
-// streamEndedStopAt reports whether a response stream that ended partway is
-// known to have been ended by the recording's stop or the application's exit
-// (streamEndedByStop), together with the capture-time instant at which
-// openAtStopAfterHead judges the upstream's quiet. When NoteStop recorded a
-// stop instant, that instant is used; when the client's end was EndAtExit or
-// EndAtStop with no earlier NoteStop instant (for example, an application that
-// exited on its own before NotifyGracefulShutdown), the capture instant of the
-// client's end (Session.ClientEndAt) is used — never the parser's wall clock.
 // openAtStopResTimestamp returns the response timestamp for an OpenAtStop mock.
 // Because the exchange was still open when the recording stopped, its response
 // had not ended before stopAt (or before the last response write or the
@@ -946,6 +938,14 @@ func openAtStopResTimestamp(reqTs, lastResTs, stopAt time.Time) time.Time {
 	return res
 }
 
+// streamEndedStopAt reports whether a response stream that ended partway is
+// known to have been ended by the recording's stop or the application's exit
+// (streamEndedByStop), together with the capture-time instant at which
+// openAtStopAfterHead judges the upstream's quiet. When NoteStop recorded a
+// stop instant, that instant is used; when the client's end was EndAtExit or
+// EndAtStop with no earlier NoteStop instant (for example, an application that
+// exited on its own before NotifyGracefulShutdown), the capture instant of the
+// client's end (Session.ClientEndAt) is used — never the parser's wall clock.
 func streamEndedStopAt(sess *supervisor.Session) (time.Time, bool) {
 	if !streamEndedByStop(sess) {
 		return time.Time{}, false

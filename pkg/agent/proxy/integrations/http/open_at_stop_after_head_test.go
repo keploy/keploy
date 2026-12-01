@@ -1703,4 +1703,30 @@ func TestRecordV2_OpenAtStopResTimestampAtLeastStopAtSurvivesMonotonicClamp(t *t
 			t.Fatal("no after-head stream-ended OpenAtStop mock emitted")
 		}
 	})
+
+	t.Run("pre-head stream ended with zero stop instant falls back to reqTs", func(t *testing.T) {
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		sess, sendReq, closeReq, _, closeResp, mocks := newTestSession(t)
+		recDone := make(chan struct{})
+		close(recDone)
+		sess.RecordingDone = recDone
+		// Neither NoteStop nor ClientEndAt supplies a stop instant (stopAt is zero).
+		sendReq([]byte(ahWatchReq), watchReqAt, watchReqAt.Add(time.Millisecond))
+		closeReq()
+		closeResp()
+		if err := h.recordV2(context.Background(), sess); err != nil {
+			t.Fatalf("recordV2: %v", err)
+		}
+		select {
+		case got := <-mocks:
+			if got.Spec.Fault == nil || !got.Spec.Fault.OpenAtStop {
+				t.Fatalf("expected OpenAtStop fault, got %+v", got.Spec.Fault)
+			}
+			if got.Spec.ResTimestampMock.IsZero() || !got.Spec.ResTimestampMock.Equal(got.Spec.ReqTimestampMock) {
+				t.Fatalf("ResTimestampMock = %v, want non-zero == ReqTimestampMock (%v)", got.Spec.ResTimestampMock, got.Spec.ReqTimestampMock)
+			}
+		default:
+			t.Fatal("no pre-head zero-stop OpenAtStop mock emitted")
+		}
+	})
 }
