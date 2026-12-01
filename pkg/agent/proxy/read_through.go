@@ -1,6 +1,10 @@
 package proxy
 
 import (
+	"reflect"
+	"sync"
+	"unsafe"
+
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -10,16 +14,153 @@ var _ integrations.ReadThroughMatcher = (*MockManager)(nil)
 var _ integrations.ReadThroughMatcher = (*heldScope)(nil)
 var _ integrations.ReadThroughMatcher = (*scopedMockDb)(nil)
 
+// maxReadThroughMemoEntries bounds the side-table memo on MockManager so an
+// adversarial or unusually large recording never grows the memo unboundedly.
+const maxReadThroughMemoEntries = 4 * models.DefaultReadThroughMaxEntries
+
 // readThroughStaged carries a validated read-through mock along with its
-// precomputed canonical key so setMocksWithWindowLocked never recomputes
-// ReadThroughKey under treesMu.Lock.
+// precomputed canonical key and response digest so setMocksWithWindowLocked
+// never recomputes ReadThroughKey or ReadThroughResponseDigest under
+// treesMu.Lock.
 type readThroughStaged struct {
-	mock *models.Mock
-	key  string
+	mock   *models.Mock
+	key    string
+	digest string
+}
+
+// readThroughMemoKey identifies an immutable read-through mock payload across
+// ShallowCopy stagings without adding any field to models.Mock (which stays in
+// the 640 B size class). Because ShallowCopy copies Spec by value, every
+// per-test copy of one resident recording shares the exact same slice backing
+// arrays and pointer addresses for its request/response payloads and metadata
+// map, whereas a separately decoded recording (including a same-named conflict
+// in another list) has distinct addresses.
+type readThroughMemoKey struct {
+	kind       models.Kind
+	metaPtr    uintptr
+	metaLen    int
+	reqPtr     uintptr
+	reqLen     int
+	respPtr    uintptr
+	respLen    int
+	httpStatus int
+	lifetime   models.Lifetime
+}
+
+type readThroughMemoEntry struct {
+	anchor *models.Mock // keeps backing slice/map/struct addresses pinned against GC reuse
+	key    string
+	digest string
+	valid  bool
+}
+
+// readThroughMemo caches (ReadThroughKey, ReadThroughResponseDigest) by
+// immutable payload identity under its own lock so extractReadThrough can run
+// before treesMu.Lock. Cleared on set boundaries and ResetForReplaySession.
+type readThroughMemo struct {
+	mu      sync.Mutex
+	entries map[readThroughMemoKey]readThroughMemoEntry
+}
+
+func (m *readThroughMemo) clear() {
+	m.mu.Lock()
+	m.entries = nil
+	m.mu.Unlock()
+}
+
+func makeReadThroughMemoKey(mk *models.Mock) (readThroughMemoKey, bool) {
+	if mk == nil || mk.HasSpilledResponse() || mk.Spec.Fault != nil ||
+		mk.IsUndelivered() || mk.IsAsync() || mk.RecordedAsState() {
+		return readThroughMemoKey{}, false
+	}
+	k := readThroughMemoKey{
+		kind:     mk.Kind,
+		metaLen:  len(mk.Spec.Metadata),
+		lifetime: mk.TestModeInfo.Lifetime,
+	}
+	if mk.Spec.Metadata != nil {
+		k.metaPtr = reflect.ValueOf(mk.Spec.Metadata).Pointer()
+	}
+	switch mk.Kind {
+	case models.Mongo:
+		if len(mk.Spec.MongoRequests) == 0 || len(mk.Spec.MongoResponses) == 0 {
+			return readThroughMemoKey{}, false
+		}
+		k.reqPtr = uintptr(unsafe.Pointer(unsafe.SliceData(mk.Spec.MongoRequests)))
+		k.reqLen = len(mk.Spec.MongoRequests)
+		k.respPtr = uintptr(unsafe.Pointer(unsafe.SliceData(mk.Spec.MongoResponses)))
+		k.respLen = len(mk.Spec.MongoResponses)
+	case models.HTTP:
+		if mk.Spec.HTTPReq == nil || mk.Spec.HTTPResp == nil {
+			return readThroughMemoKey{}, false
+		}
+		k.reqPtr = uintptr(unsafe.Pointer(mk.Spec.HTTPReq))
+		k.reqLen = len(mk.Spec.HTTPReq.Body)
+		k.respPtr = uintptr(unsafe.Pointer(mk.Spec.HTTPResp))
+		k.respLen = len(mk.Spec.HTTPResp.Body)
+		k.httpStatus = mk.Spec.HTTPResp.StatusCode
+	case models.MySQL:
+		if len(mk.Spec.MySQLRequests) == 0 || len(mk.Spec.MySQLResponses) == 0 {
+			return readThroughMemoKey{}, false
+		}
+		k.reqPtr = uintptr(unsafe.Pointer(unsafe.SliceData(mk.Spec.MySQLRequests)))
+		k.reqLen = len(mk.Spec.MySQLRequests)
+		k.respPtr = uintptr(unsafe.Pointer(unsafe.SliceData(mk.Spec.MySQLResponses)))
+		k.respLen = len(mk.Spec.MySQLResponses)
+	default:
+		return readThroughMemoKey{}, false
+	}
+	return k, true
+}
+
+func (m *readThroughMemo) lookupOrCompute(mk *models.Mock) (string, string, bool) {
+	if m == nil {
+		key, ok := models.ReadThroughKey(mk)
+		if !ok {
+			return "", "", false
+		}
+		return key, models.ReadThroughResponseDigest(mk), true
+	}
+	memoKey, memoizable := makeReadThroughMemoKey(mk)
+	if !memoizable {
+		key, ok := models.ReadThroughKey(mk)
+		if !ok {
+			return "", "", false
+		}
+		return key, models.ReadThroughResponseDigest(mk), true
+	}
+	m.mu.Lock()
+	if e, hit := m.entries[memoKey]; hit {
+		m.mu.Unlock()
+		return e.key, e.digest, e.valid
+	}
+	m.mu.Unlock()
+
+	key, ok := models.ReadThroughKey(mk)
+	var digest string
+	if ok {
+		digest = models.ReadThroughResponseDigest(mk)
+	}
+
+	m.mu.Lock()
+	if m.entries == nil {
+		m.entries = make(map[readThroughMemoKey]readThroughMemoEntry, 64)
+	}
+	if _, exists := m.entries[memoKey]; !exists && len(m.entries) < maxReadThroughMemoEntries {
+		m.entries[memoKey] = readThroughMemoEntry{
+			anchor: mk,
+			key:    key,
+			digest: digest,
+			valid:  ok,
+		}
+	}
+	m.mu.Unlock()
+	return key, digest, ok
 }
 
 // readThroughStore holds the deduplicated, bounded session read-through tier
-// on MockManager. Guarded by MockManager.treesMu.
+// on MockManager. Guarded by MockManager.treesMu (except memo, which has its
+// own lock so extractReadThrough can run before treesMu.Lock).
 type readThroughStore struct {
 	byKey      map[string]*models.Mock
 	byName     map[string]*models.Mock
@@ -27,9 +168,10 @@ type readThroughStore struct {
 	conflicted map[string]struct{}
 	order      []*models.Mock
 	warnedCap  bool
+	memo       readThroughMemo
 }
 
-func (s *readThroughStore) clear() {
+func (s *readThroughStore) clearTables() {
 	s.byKey = nil
 	s.byName = nil
 	s.respDigest = nil
@@ -38,7 +180,19 @@ func (s *readThroughStore) clear() {
 	s.warnedCap = false
 }
 
+func (s *readThroughStore) clear() {
+	s.clearTables()
+	s.memo.clear()
+}
+
 func (s *readThroughStore) upsertKey(mk *models.Mock, key string, capEntries int, logger *zap.Logger) {
+	if mk == nil || key == "" {
+		return
+	}
+	s.upsertKeyWithDigest(mk, key, models.ReadThroughResponseDigest(mk), capEntries, logger)
+}
+
+func (s *readThroughStore) upsertKeyWithDigest(mk *models.Mock, key, digest string, capEntries int, logger *zap.Logger) {
 	if mk == nil || key == "" {
 		return
 	}
@@ -51,7 +205,9 @@ func (s *readThroughStore) upsertKey(mk *models.Mock, key string, capEntries int
 	if _, poisoned := s.conflicted[key]; poisoned {
 		return
 	}
-	digest := models.ReadThroughResponseDigest(mk)
+	if digest == "" {
+		digest = models.ReadThroughResponseDigest(mk)
+	}
 	if existing, exists := s.byKey[key]; exists {
 		if s.respDigest[key] != digest {
 			// Conflicting responses recorded for the same canonical key: fail
@@ -100,12 +256,13 @@ func hasReadThroughTag(mk *models.Mock) bool {
 
 // extractReadThrough partitions out read-through-tagged mocks from slice in,
 // returning the remaining non-read-through mocks and appending valid
-// read-through mocks (with precomputed canonical keys) to out. Any mock tagged
+// read-through mocks (with precomputed canonical keys and response digests,
+// memoized by payload identity in memo) to out. Any mock tagged
 // readThrough="true" that fails ReadThroughKey (e.g. a hand-corrupted write
 // mock) is dropped fail-closed rather than leaking into filtered/startup trees.
 // Read-through mocks never enter per-test or session/config trees so per-test
 // precedence and handshake pools stay intact.
-func extractReadThrough(in []*models.Mock, out *[]readThroughStaged) []*models.Mock {
+func extractReadThrough(in []*models.Mock, out *[]readThroughStaged, memo *readThroughMemo) []*models.Mock {
 	if len(in) == 0 {
 		return in
 	}
@@ -122,8 +279,8 @@ func extractReadThrough(in []*models.Mock, out *[]readThroughStaged) []*models.M
 	rest := make([]*models.Mock, 0, len(in))
 	for _, mk := range in {
 		if hasReadThroughTag(mk) {
-			if key, ok := models.ReadThroughKey(mk); ok {
-				*out = append(*out, readThroughStaged{mock: mk, key: key})
+			if key, digest, ok := memo.lookupOrCompute(mk); ok {
+				*out = append(*out, readThroughStaged{mock: mk, key: key, digest: digest})
 			}
 			continue
 		}

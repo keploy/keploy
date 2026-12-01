@@ -2216,10 +2216,13 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// Partition deduplicated session read-through mocks out of the per-test,
 	// session, and explicit-startup inputs so they live exclusively in
 	// m.readThrough and never pollute per-test pools or handshake trees.
+	if setBoundary || fenced {
+		m.readThrough.memo.clear()
+	}
 	var readThroughIn []readThroughStaged
-	filtered = extractReadThrough(filtered, &readThroughIn)
-	unfiltered = extractReadThrough(unfiltered, &readThroughIn)
-	explicitStartup = extractReadThrough(explicitStartup, &readThroughIn)
+	filtered = extractReadThrough(filtered, &readThroughIn, &m.readThrough.memo)
+	unfiltered = extractReadThrough(unfiltered, &readThroughIn, &m.readThrough.memo)
+	explicitStartup = extractReadThrough(explicitStartup, &readThroughIn, &m.readThrough.memo)
 	for _, rt := range readThroughIn {
 		rt.mock.MarkPooled()
 	}
@@ -2637,10 +2640,10 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 				outgoingKinds[prev.Kind] = struct{}{}
 			}
 		}
-		m.readThrough.clear()
+		m.readThrough.clearTables()
 	}
 	for _, rt := range readThroughIn {
-		m.readThrough.upsertKey(rt.mock, rt.key, models.DefaultReadThroughMaxEntries, m.logger)
+		m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
 	m.treesMu.Unlock()

@@ -409,17 +409,14 @@ jobs:
           cd samples-go/http-pokeapi
           source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/client_mock_memory/golang-linux.sh
 
-  # Decision 27: keploy test --remove-unused-mocks keeps a stateful dependency's
-  # recordings whole. The app (test_workflow_scripts/golang/stateful_prune)
-  # answers GET /tick with a counter's next value; eight are recorded, test 6
-  # is made to fail in a pruning run (its mocks are not kept), then put back.
-  # A recording that states no lifetimes (record_latest while the release
-  # states none, and always record_build_strip_lifetimes, whose lifetimes are
-  # removed) replays GET /next as one sequence across tests: the prune used to
-  # drop the failed test's recording, and every later test was answered with
-  # the one after its own. A recording that states lifetimes (record_build)
-  # serves each test its own: the later tests must still be answered with
-  # theirs.
+  # Decision 27 + failed-test hold: keploy test --remove-unused-mocks holds a
+  # failing test's own mocks and keeps a stateful dependency's recordings whole.
+  # The app (test_workflow_scripts/golang/stateful_prune) answers GET /tick with
+  # a counter's next value; eight are recorded. First, test 6 is made to fail in
+  # a pruning run (its mock is held and restoring test 6 passes 8/8). Second,
+  # test 8 is removed so its mock is genuinely unused: a recording that states
+  # no lifetimes keeps all 8 via keptAsDependency=1; one that states per-test
+  # lifetimes prunes it to 7 while tests 1..7 keep their own recordings.
   stateful_prune:
     timeout-minutes: 30
     if: ${{ inputs.jobs_to_run == 'all' }}
