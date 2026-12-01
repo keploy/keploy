@@ -1502,3 +1502,95 @@ func TestStartupMockMatched_ResidentBigBodyNeverHashesOnServe(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupServedLog_RetainStartupClearsBootPhase(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core)
+
+	mm := NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	bootMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "boot-retain-0",
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			GenericResponses: []models.Payload{{
+				Origin:  models.FromServer,
+				Message: []models.OutputBinary{{Type: models.String, Data: "ok"}},
+			}},
+			ReqTimestampMock: base.Add(-10 * time.Second),
+			ResTimestampMock: base.Add(-9 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:        models.LifetimePerTest,
+			LifetimeDerived: true,
+			IsFiltered:      true,
+		},
+	}
+
+	mm.SeedStartupCutoff(base)
+	mm.SetMocksWithWindow([]*models.Mock{bootMock}, nil, models.BaseTime, base.Add(time.Hour))
+	if !mm.bootPhase.Load() {
+		t.Fatal("initial staging must enter bootPhase")
+	}
+
+	if !mm.CanRetainStartup(base, true, nil) {
+		t.Fatal("expected CanRetainStartup=true after initial staging with SeedStartupCutoff")
+	}
+	testMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "per-test-mock-1",
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			GenericResponses: []models.Payload{{
+				Origin:  models.FromServer,
+				Message: []models.OutputBinary{{Type: models.String, Data: "test-ok"}},
+			}},
+			ReqTimestampMock: base.Add(time.Second),
+			ResTimestampMock: base.Add(2 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:        models.LifetimePerTest,
+			LifetimeDerived: true,
+			IsFiltered:      true,
+		},
+	}
+	if err := mm.SetMocksWithWindowRetainingStartup([]*models.Mock{testMock}, nil, base, base.Add(5*time.Second), false); err != nil {
+		t.Fatalf("SetMocksWithWindowRetainingStartup: %v", err)
+	}
+
+	// Intent 1 (startup retention): bootMock remains staged in m.startup and
+	// m.startupNames in place.
+	st, _ := mm.GetStartupMocks()
+	found := false
+	for _, m := range st {
+		if m.Name == bootMock.Name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("startup tier lost %q after SetMocksWithWindowRetainingStartup", bootMock.Name)
+	}
+	if phase, ok := mm.startupServePhase(bootMock.Name); !ok || phase != startupPhaseSection {
+		t.Fatalf("retained boot mock phase=(%q,%v), want (%q,true)", phase, ok, startupPhaseSection)
+	}
+
+	// Intent 2 (startup serve logging): retaining startup in place for a per-test
+	// window must still clear bootPhase so subsequent per-test mocks are not
+	// misclassified as boot-phase startup serves.
+	if mm.bootPhase.Load() {
+		t.Fatal("bootPhase must be false after SetMocksWithWindowRetainingStartup opens a test window")
+	}
+	if phase, ok := mm.startupServePhase(testMock.Name); ok {
+		t.Fatalf("per-test mock %q misclassified as startup phase=%q", testMock.Name, phase)
+	}
+	mm.observeServed(testMock, nil)
+	if got := logs.FilterMessage("startup mock matched").Len(); got != 0 {
+		t.Fatalf("got %d boot-phase 'startup mock matched' logs for per-test mock, want 0", got)
+	}
+}
