@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1735,6 +1736,41 @@ func TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate(t *testing
 		}
 	})
 
+	t.Run("HandleStopNotice returns 204 when AnnounceStop races with lc.stopping mid-wait", func(t *testing.T) {
+		// Trigger AnnounceStop inside nonCaptureContext's Value lookup (after
+		// the entry fast path has fallen through) while lc.stopping is already
+		// closed, so both stopNotice.announced and ctx.Done() are closed when
+		// HandleStopNotice reaches its wait select. Over 64 iterations Go's
+		// pseudo-random select hits case <-ctx.Done() with probability
+		// 1 - 2^-64, exercising the second announced check inside ctx.Done().
+		for i := 0; i < 64; i++ {
+			freshStopNotice(t)
+			lc := &serverLifecycle{
+				stopping:     make(chan struct{}),
+				frameEnding:  make(chan struct{}),
+				frameStreams: newStreamClients(),
+			}
+			close(lc.stopping)
+			base := context.WithValue(context.Background(), serverLifecycleKey{}, lc)
+			ctx := &lifecycleLookupHookCtx{
+				Context: base,
+				onLookup: func() {
+					AnnounceStop()
+				},
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+models.StopNoticePath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := &Agent{logger: zap.NewNop()}
+			rec := newFlushableRecorder()
+			a.HandleStopNotice(rec, req)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("iter %d: HandleStopNotice answered %d when AnnounceStop raced lc.stopping, want 204", i, rec.Code)
+			}
+		}
+	})
+
 	t.Run("HandleSettleContainers returns 503 on server shutdown instead of implicit 200", func(t *testing.T) {
 		saved := containerkey.Default
 		t.Cleanup(func() { containerkey.Default = saved })
@@ -1808,149 +1844,333 @@ func TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate(t *testing
 		}
 	})
 
-	t.Run("managed-drain compose streams exit promptly without StreamEnd marker on unannounced shutdown", func(t *testing.T) {
-		freshStopNotice(t)
-		origTimeout := shutdownTimeout
-		origMargin := frameStreamDrainMargin
-		// Deliberately long Phase-2 wait: if managed-drain streams mistakenly
-		// attached to lc.frameStreams, shutdown would wait 4.5s instead of
-		// exiting immediately in Phase 1.
-		shutdownTimeout = 5 * time.Second
-		frameStreamDrainMargin = 500 * time.Millisecond
-		defer func() {
-			shutdownTimeout = origTimeout
-			frameStreamDrainMargin = origMargin
-		}()
+	for _, drainHeader := range []string{models.DrainsOnAgentStopHeader, models.DrainsAfterStopHeader} {
+		t.Run("managed-drain streams ("+drainHeader+") exit promptly without StreamEnd marker on unannounced shutdown", func(t *testing.T) {
+			freshStopNotice(t)
+			origTimeout := shutdownTimeout
+			origMargin := frameStreamDrainMargin
+			// Deliberately long Phase-2 wait: if managed-drain streams mistakenly
+			// attached to lc.frameStreams, shutdown would wait 4.5s instead of
+			// exiting immediately in Phase 1.
+			shutdownTimeout = 5 * time.Second
+			frameStreamDrainMargin = 500 * time.Millisecond
+			defer func() {
+				shutdownTimeout = origTimeout
+				frameStreamDrainMargin = origMargin
+			}()
 
-		holder, port, _ := grabPort(t)
-		_ = holder.Close()
+			holder, port, _ := grabPort(t)
+			_ = holder.Close()
 
-		tcCh := make(chan *models.TestCase)
-		mockCh := make(chan *models.Mock)
-		mapCh := make(chan models.TestMockMapping)
-		a := &Agent{
-			logger: zap.NewNop(),
-			svc:    streamsSvc{tc: tcCh, mocks: mockCh, maps: mapCh},
-		}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/incoming", a.HandleIncoming)
-		mux.HandleFunc("/outgoing", a.HandleOutgoing)
-		mux.HandleFunc("/mappings", a.HandleMappings)
-
-		core, logs := observer.New(zap.InfoLevel)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		serverDone := make(chan struct{})
-		go func() {
-			defer close(serverDone)
-			StartAgentServer(ctx, zap.New(core), port, false, mux)
-		}()
-		waitAgentServerListening(t, port)
-
-		tr := &http.Transport{}
-		t.Cleanup(tr.CloseIdleConnections)
-		client := &http.Client{Transport: tr}
-		openStream := func(path, body string) *http.Response {
-			req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), strings.NewReader(body))
-			if err != nil {
-				t.Fatalf("new request %s: %v", path, err)
+			tcCh := make(chan *models.TestCase)
+			mockCh := make(chan *models.Mock)
+			mapCh := make(chan models.TestMockMapping)
+			a := &Agent{
+				logger: zap.NewNop(),
+				svc:    streamsSvc{tc: tcCh, mocks: mockCh, maps: mapCh},
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set(models.DrainsOnAgentStopHeader, "true")
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatalf("POST %s: %v", path, err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				_ = resp.Body.Close()
-				t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
-			}
-			return resp
-		}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/incoming", a.HandleIncoming)
+			mux.HandleFunc("/outgoing", a.HandleOutgoing)
+			mux.HandleFunc("/mappings", a.HandleMappings)
 
-		inResp := openStream("/incoming", `{}`)
-		defer func() { _ = inResp.Body.Close() }()
-		outResp := openStream("/outgoing", `{}`)
-		defer func() { _ = outResp.Body.Close() }()
-		mapResp := openStream("/mappings", `{}`)
-		defer func() { _ = mapResp.Body.Close() }()
+			core, logs := observer.New(zap.InfoLevel)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				StartAgentServer(ctx, zap.New(core), port, false, mux)
+			}()
+			waitAgentServerListening(t, port)
 
-		inMarker := make(chan bool, 1)
-		go func() {
-			_, params, err := mime.ParseMediaType(inResp.Header.Get("Content-Type"))
-			if err != nil {
-				inMarker <- true
-				return
-			}
-			mr := multipart.NewReader(inResp.Body, params["boundary"])
-			for {
-				part, err := mr.NextPart()
+			tr := &http.Transport{}
+			t.Cleanup(tr.CloseIdleConnections)
+			client := &http.Client{Transport: tr}
+			openStream := func(path, body string) *http.Response {
+				req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), strings.NewReader(body))
 				if err != nil {
-					inMarker <- false
-					return
+					t.Fatalf("new request %s: %v", path, err)
 				}
-				if part.FormName() == models.StreamEndPart {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(drainHeader, "true")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("POST %s: %v", path, err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					_ = resp.Body.Close()
+					t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
+				}
+				return resp
+			}
+
+			inResp := openStream("/incoming", `{}`)
+			defer func() { _ = inResp.Body.Close() }()
+			outResp := openStream("/outgoing", `{}`)
+			defer func() { _ = outResp.Body.Close() }()
+			mapResp := openStream("/mappings", `{}`)
+			defer func() { _ = mapResp.Body.Close() }()
+
+			inMarker := make(chan bool, 1)
+			go func() {
+				_, params, err := mime.ParseMediaType(inResp.Header.Get("Content-Type"))
+				if err != nil {
 					inMarker <- true
 					return
 				}
-			}
-		}()
+				mr := multipart.NewReader(inResp.Body, params["boundary"])
+				for {
+					part, err := mr.NextPart()
+					if err != nil {
+						inMarker <- false
+						return
+					}
+					if part.FormName() == models.StreamEndPart {
+						inMarker <- true
+						return
+					}
+				}
+			}()
 
-		outMarker := make(chan bool, 1)
+			outMarker := make(chan bool, 1)
+			go func() {
+				dec := gob.NewDecoder(outResp.Body)
+				for {
+					var m models.Mock
+					if err := dec.Decode(&m); err != nil {
+						outMarker <- false
+						return
+					}
+					if m.Kind == models.StreamEndKind {
+						outMarker <- true
+						return
+					}
+				}
+			}()
+
+			mapMarker := make(chan bool, 1)
+			go func() {
+				dec := json.NewDecoder(mapResp.Body)
+				for {
+					var m models.TestMockMapping
+					if err := dec.Decode(&m); err != nil {
+						mapMarker <- false
+						return
+					}
+					if m.StreamEnd {
+						mapMarker <- true
+						return
+					}
+				}
+			}()
+
+			// Cancel StartAgentServer without AnnounceStop or EndRecordingStreams.
+			start := time.Now()
+			cancel()
+
+			if got := <-inMarker; got {
+				t.Fatal("HandleIncoming emitted StreamEndPart on unannounced shutdown; would prevent resumeStream")
+			}
+			if got := <-outMarker; got {
+				t.Fatal("HandleOutgoing emitted StreamEndKind on unannounced shutdown; would prevent resumeStream")
+			}
+			if got := <-mapMarker; got {
+				t.Fatal("HandleMappings emitted StreamEnd on unannounced shutdown; would prevent resumeStream")
+			}
+			select {
+			case <-serverDone:
+				if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+					t.Fatalf("StartAgentServer took %v to shut down managed-drain streams; expected immediate Phase-1 exit", elapsed)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("StartAgentServer stalled waiting on managed-drain streams")
+			}
+			if logs.FilterMessage("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout").Len() > 0 {
+				t.Fatalf("unexpected shutdown timeout error: %v", logs.All())
+			}
+		})
+	}
+
+	t.Run("attachFrameStream skips managed-drain clients and tracks unheld streams", func(t *testing.T) {
+		for _, drainHeader := range []string{models.DrainsOnAgentStopHeader, models.DrainsAfterStopHeader} {
+			lc := &serverLifecycle{
+				stopping:     make(chan struct{}),
+				frameEnding:  make(chan struct{}),
+				frameStreams: newStreamClients(),
+			}
+			ctx := context.WithValue(context.Background(), serverLifecycleKey{}, lc)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/incoming", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(drainHeader, "true")
+
+			detach := attachFrameStream(req)
+			lc.frameStreams.mu.Lock()
+			active := lc.frameStreams.n
+			gone := lc.frameStreams.gone
+			lc.frameStreams.mu.Unlock()
+			if active != 0 {
+				t.Fatalf("attachFrameStream(%s) incremented frameStreams.n to %d, want 0", drainHeader, active)
+			}
+			select {
+			case <-gone:
+			default:
+				t.Fatalf("attachFrameStream(%s) opened frameStreams.gone; managed stream must not pin Phase 2", drainHeader)
+			}
+			detach()
+		}
+
+		// Control: an unheld stream (no managed-drain header) MUST attach until detached.
+		lc := &serverLifecycle{
+			stopping:     make(chan struct{}),
+			frameEnding:  make(chan struct{}),
+			frameStreams: newStreamClients(),
+		}
+		ctx := context.WithValue(context.Background(), serverLifecycleKey{}, lc)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/incoming", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detach := attachFrameStream(req)
+		lc.frameStreams.mu.Lock()
+		active := lc.frameStreams.n
+		lc.frameStreams.mu.Unlock()
+		if active != 1 {
+			t.Fatalf("unheld attachFrameStream frameStreams.n = %d, want 1", active)
+		}
+		detach()
+		lc.frameStreams.mu.Lock()
+		activeAfter := lc.frameStreams.n
+		lc.frameStreams.mu.Unlock()
+		if activeAfter != 0 {
+			t.Fatalf("after detach frameStreams.n = %d, want 0", activeAfter)
+		}
+	})
+
+	t.Run("HandleIncoming aborts on shutdownAbort alone without waiting for reqCtx or frameEnding", func(t *testing.T) {
+		freshStopNotice(t)
+		syncmgr.Get().SetWatermark(nil)
+
+		lc := &serverLifecycle{
+			stopping:     make(chan struct{}),
+			frameEnding:  make(chan struct{}),
+			frameStreams: newStreamClients(),
+		}
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+		ctx := context.WithValue(reqCtx, serverLifecycleKey{}, lc)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/incoming", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(models.DrainsOnAgentStopHeader, "true")
+
+		tcCh := make(chan *models.TestCase)
+		defer close(tcCh)
+		a := &Agent{
+			logger: zap.NewNop(),
+			svc:    streamsSvc{tc: tcCh},
+		}
+		rec := newFlushableRecorder()
+		done := make(chan struct{})
 		go func() {
-			dec := gob.NewDecoder(outResp.Body)
-			for {
-				var m models.Mock
-				if err := dec.Decode(&m); err != nil {
-					outMarker <- false
-					return
-				}
-				if m.Kind == models.StreamEndKind {
-					outMarker <- true
-					return
-				}
-			}
+			defer close(done)
+			a.HandleIncoming(rec, req)
 		}()
 
-		mapMarker := make(chan bool, 1)
-		go func() {
-			dec := json.NewDecoder(mapResp.Body)
-			for {
-				var m models.TestMockMapping
-				if err := dec.Decode(&m); err != nil {
-					mapMarker <- false
-					return
-				}
-				if m.StreamEnd {
-					mapMarker <- true
-					return
-				}
-			}
-		}()
-
-		// Cancel StartAgentServer without AnnounceStop or EndRecordingStreams.
-		start := time.Now()
-		cancel()
-
-		if got := <-inMarker; got {
-			t.Fatal("HandleIncoming emitted StreamEndPart on unannounced compose shutdown; would prevent resumeStream")
-		}
-		if got := <-outMarker; got {
-			t.Fatal("HandleOutgoing emitted StreamEndKind on unannounced compose shutdown; would prevent resumeStream")
-		}
-		if got := <-mapMarker; got {
-			t.Fatal("HandleMappings emitted StreamEnd on unannounced compose shutdown; would prevent resumeStream")
-		}
 		select {
-		case <-serverDone:
-			if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-				t.Fatalf("StartAgentServer took %v to shut down managed-drain streams; expected immediate Phase-1 exit", elapsed)
-			}
+		case <-rec.flushed:
 		case <-time.After(2 * time.Second):
-			t.Fatal("StartAgentServer stalled waiting on managed-drain compose streams")
+			t.Fatal("HandleIncoming did not flush headers and enter main loop")
 		}
-		if logs.FilterMessage("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout").Len() > 0 {
-			t.Fatalf("unexpected shutdown timeout error: %v", logs.All())
+
+		// Close ONLY lc.stopping (leaving req.Context() and lc.frameEnding open).
+		close(lc.stopping)
+
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("HandleIncoming did not exit on shutdownAbort while req.Context() and frameEnding stayed open")
+		}
+		if strings.Contains(rec.buf.String(), models.StreamEndPart) {
+			t.Fatal("HandleIncoming wrote StreamEndPart on shutdownAbort")
+		}
+	})
+
+	t.Run("HandleIncoming aborts on shutdownAbort while draining held test cases after tc closes", func(t *testing.T) {
+		freshStopNotice(t)
+		origMax := testCaseHoldMax
+		testCaseHoldMax = 10 * time.Second
+		t.Cleanup(func() { testCaseHoldMax = origMax })
+
+		w := &switchWatermark{}
+		syncmgr.Get().SetWatermark(w)
+		t.Cleanup(func() { syncmgr.Get().SetWatermark(nil) })
+
+		lc := &serverLifecycle{
+			stopping:     make(chan struct{}),
+			frameEnding:  make(chan struct{}),
+			frameStreams: newStreamClients(),
+		}
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+		ctx := context.WithValue(reqCtx, serverLifecycleKey{}, lc)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/incoming", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(models.DrainsOnAgentStopHeader, "true")
+
+		tcCh := make(chan *models.TestCase, 1)
+		a := &Agent{
+			logger: zap.NewNop(),
+			svc:    streamsSvc{tc: tcCh},
+		}
+		rec := newFlushableRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.HandleIncoming(rec, req)
+		}()
+
+		select {
+		case <-rec.flushed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HandleIncoming did not flush headers")
+		}
+
+		// Feed one unsettled test case and close tcCh so HandleIncoming enters
+		// its inner `for hold != nil && hold.Len() > 0` settle loop.
+		start := newStretch()
+		tcCh <- &models.TestCase{
+			Name:     "held-tc",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://example.local/held", Timestamp: start},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Timestamp: start.Add(time.Millisecond)},
+		}
+		close(tcCh)
+
+		// Wait until HandleIncoming has consumed tcCh and entered the held-drain loop.
+		deadline := time.Now().Add(2 * time.Second)
+		for len(tcCh) > 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		// Close ONLY lc.stopping (leaving req.Context(), frameEnding, and watermark unsettled).
+		close(lc.stopping)
+
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("HandleIncoming did not abort inner held-test-case drain loop on shutdownAbort")
+		}
+		if strings.Contains(rec.buf.String(), models.StreamEndPart) {
+			t.Fatal("HandleIncoming wrote StreamEndPart while aborting held-test-case drain")
 		}
 	})
 
@@ -1989,16 +2209,37 @@ func TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate(t *testing
 }
 
 type flushableRecorder struct {
-	header http.Header
-	Code   int
-	buf    strings.Builder
+	header    http.Header
+	Code      int
+	buf       strings.Builder
+	flushOnce sync.Once
+	flushed   chan struct{}
 }
 
 func newFlushableRecorder() *flushableRecorder {
-	return &flushableRecorder{header: make(http.Header)}
+	return &flushableRecorder{
+		header:  make(http.Header),
+		flushed: make(chan struct{}),
+	}
 }
 
 func (f *flushableRecorder) Header() http.Header         { return f.header }
 func (f *flushableRecorder) WriteHeader(code int)        { f.Code = code }
 func (f *flushableRecorder) Write(p []byte) (int, error) { return f.buf.Write(p) }
-func (f *flushableRecorder) Flush()                      {}
+func (f *flushableRecorder) Flush()                      { f.flushOnce.Do(func() { close(f.flushed) }) }
+
+// lifecycleLookupHookCtx fires onLookup once on the first serverLifecycleKey
+// lookup (inside nonCaptureContext), letting tests deterministically place an
+// event between HandleStopNotice's entry fast path and its wait select.
+type lifecycleLookupHookCtx struct {
+	context.Context
+	once     sync.Once
+	onLookup func()
+}
+
+func (c *lifecycleLookupHookCtx) Value(key any) any {
+	if key == (serverLifecycleKey{}) && c.onLookup != nil {
+		c.once.Do(c.onLookup)
+	}
+	return c.Context.Value(key)
+}

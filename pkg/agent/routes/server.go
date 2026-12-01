@@ -124,7 +124,10 @@ func serverStopping(ctx context.Context) <-chan struct{} {
 // isServerStopping reports whether StartAgentServer has begun shutting down
 // for ctx. Unlike checking r.Context().Err() == nil, this stays true even
 // after Phase 3 cancels BaseContext while the client TCP connection is still
-// open, so handlers cannot race into returning an implicit 200 OK.
+// open, so post-wait handlers (HandleStopNotice, HandleSettleContainers) never
+// race into returning an implicit 200 OK and streaming handlers
+// (HandleNetworkNamesAsk, HandlePcapStream, HandleKeylogStream) reject late
+// requests at entry with 503.
 func isServerStopping(ctx context.Context) bool {
 	stopping := serverStopping(ctx)
 	if stopping == nil {
