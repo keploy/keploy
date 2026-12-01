@@ -4,14 +4,22 @@ package http
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
+	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
+	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // A long-poll (a config watch) whose upstream sends the answer's head at once
@@ -21,9 +29,9 @@ import (
 // (its close ends the stream), and the k8s auto-record stop leaves both
 // sockets open (NoteStop wakes the read). Each records one mock, a timeout
 // open at the stop after the head with the bytes the upstream sent, which
-// replay sends before it holds the call. Before, the call was left out and its
-// replay failed at once (a 502) where the upstream held it. An answer that had
-// sent part of its body is not recorded so (TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop).
+// replay sends before it holds the call (delivering any partial body bytes
+// once, then head-only on subsequent fallbacks). Before, the call was left out
+// and its replay failed at once (a 502) where the upstream held it.
 
 const ahWatchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 
@@ -199,8 +207,9 @@ func TestRecordV2_OpenAtStopAfterHeadWhileSocketsStayOpen(t *testing.T) {
 }
 
 // An answer still arriving at the stop is not one its upstream holds: with the
-// upstream's last bytes newer than openAtStopAfterHeadQuiet it is not recorded
-// open at the stop, whichever way the recording stops.
+// upstream's head captured newer than openAtStopAfterHeadQuiet (0 body bytes so
+// the quiet and stop-instant checks are exercised, not the partial-body reject)
+// it is not recorded open at the stop, whichever way the recording stops.
 func TestRecordV2_AnAnswerStillArrivingAtTheStopIsNotOpenAtStop(t *testing.T) {
 	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
 	t.Run("the stop closes the app", func(t *testing.T) {
@@ -208,8 +217,8 @@ func TestRecordV2_AnAnswerStillArrivingAtTheStopIsNotOpenAtStop(t *testing.T) {
 		c.start(t)
 		write(t, c.app, c.src, ahWatchReq)
 		relayed(t, c.dest, ahWatchReq)
-		write(t, c.dest, c.dst, head+"01234")
-		relayed(t, c.app, head+"01234")
+		write(t, c.dest, c.dst, head)
+		relayed(t, c.app, head)
 		c.stopBegun.Store(true)
 		c.mgr.NoteStop(time.Now())
 		_ = c.app.Close()
@@ -221,16 +230,16 @@ func TestRecordV2_AnAnswerStillArrivingAtTheStopIsNotOpenAtStop(t *testing.T) {
 	})
 	// The parser runs behind its capture: it reads the stream's end long
 	// after the stop. The quiet is judged at the stop's instant, not when the
-	// parser reads the end, so an answer still arriving at the stop is not
-	// taken for one the upstream held.
+	// parser reads the end, so an answer whose head arrived right before the
+	// stop is not taken for one the upstream held.
 	t.Run("the stop closes the app, the parser reads it late", func(t *testing.T) {
 		quietFor(t, 100*time.Millisecond)
 		c := newRelayedConn(t)
 		c.startRelay(t)
 		write(t, c.app, c.src, ahWatchReq)
 		relayed(t, c.dest, ahWatchReq)
-		write(t, c.dest, c.dst, head+"01234")
-		relayed(t, c.app, head+"01234")
+		write(t, c.dest, c.dst, head)
+		relayed(t, c.app, head)
 		c.stopBegun.Store(true)
 		c.mgr.NoteStop(time.Now())
 		_ = c.app.Close()
@@ -247,42 +256,75 @@ func TestRecordV2_AnAnswerStillArrivingAtTheStopIsNotOpenAtStop(t *testing.T) {
 		c.start(t)
 		write(t, c.app, c.src, ahWatchReq)
 		relayed(t, c.dest, ahWatchReq)
-		write(t, c.dest, c.dst, head+"01234")
-		relayed(t, c.app, head+"01234")
+		write(t, c.dest, c.dst, head)
+		relayed(t, c.app, head)
 		c.mgr.NoteStop(time.Now())
 		select {
 		case m := <-c.mocks:
 			t.Fatalf("recorded %v at the stop; want the read to go on for an answer still arriving", m.Spec.Fault)
 		case <-time.After(300 * time.Millisecond):
 		}
-		write(t, c.dest, c.dst, "567890123456789")
-		relayed(t, c.app, "567890123456789")
+		write(t, c.dest, c.dst, "01234567890123456789")
+		relayed(t, c.app, "01234567890123456789")
 		mocks := c.end(t)
 		if len(mocks) != 1 || mocks[0].Spec.Fault != nil || mocks[0].Spec.HTTPResp == nil || mocks[0].Spec.HTTPResp.Body != "01234567890123456789" {
 			t.Fatalf("recorded %d mocks (%+v); want the whole answer, no fault", len(mocks), mocks)
 		}
 	})
+	t.Run("head arrived long ago but body chunk arrived just before the stop", func(t *testing.T) {
+		quietFor(t, 200*time.Millisecond)
+		c := newRelayedConn(t)
+		c.start(t)
+		write(t, c.app, c.src, ahWatchReq)
+		relayed(t, c.dest, ahWatchReq)
+		write(t, c.dest, c.dst, head)
+		relayed(t, c.app, head)
+		time.Sleep(400 * time.Millisecond)
+		// Body chunk arrives right before the stop: lastRead must advance to
+		// this chunk's ReadAt so the call is NOT treated as quiet.
+		write(t, c.dest, c.dst, "01234")
+		relayed(t, c.app, "01234")
+		c.stopBegun.Store(true)
+		c.mgr.NoteStop(time.Now())
+		_ = c.app.Close()
+		for _, m := range c.end(t) {
+			if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+				t.Errorf("recorded %v; want no open-at-stop mock: a body chunk arrived just before the stop", m.Spec.Fault)
+			}
+		}
+	})
 }
 
 // A body its head does not frame ends only at the upstream's close, so a stop
-// partway through it is not known to cut it: it is not recorded open at the
-// stop.
+// after its head (with or without partial body bytes) is not known to cut it:
+// it is not recorded open at the stop.
 func TestRecordV2_ACloseDelimitedBodyIsNotOpenAtStop(t *testing.T) {
-	quietFor(t, 50*time.Millisecond)
-	const head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
-	c := newRelayedConn(t)
-	c.start(t)
-	write(t, c.app, c.src, ahWatchReq)
-	relayed(t, c.dest, ahWatchReq)
-	write(t, c.dest, c.dst, head+"part")
-	relayed(t, c.app, head+"part")
-	time.Sleep(200 * time.Millisecond)
-	c.stopBegun.Store(true)
-	_ = c.app.Close()
-	for _, m := range c.end(t) {
-		if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
-			t.Errorf("recorded %v; want a close-delimited body left as before", m.Spec.Fault)
-		}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"head only", ""},
+		{"partial body", "part"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quietFor(t, 50*time.Millisecond)
+			const head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, ahWatchReq)
+			relayed(t, c.dest, ahWatchReq)
+			write(t, c.dest, c.dst, head+tc.body)
+			relayed(t, c.app, head+tc.body)
+			time.Sleep(200 * time.Millisecond)
+			c.stopBegun.Store(true)
+			c.mgr.NoteStop(time.Now())
+			_ = c.app.Close()
+			for _, m := range c.end(t) {
+				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+					t.Errorf("recorded %v; want a close-delimited body left as before", m.Spec.Fault)
+				}
+			}
+		})
 	}
 }
 
@@ -296,9 +338,9 @@ func TestFault_OpenAtStopAfterHeadValidates(t *testing.T) {
 	}
 }
 
-// The upstream closed partway through the answer before the stop: its end is
-// the upstream's, not the stop's, though the stop is noted before the parser
-// reads it. It stays the truncate it was, never open at the stop.
+// The upstream closed after sending the head (0 body bytes) before the stop:
+// its end is the upstream's, not the stop's, though the stop is noted before
+// the parser reads it. It stays the truncate it was, never open at the stop.
 func TestRecordV2_AnUpstreamCloseBeforeTheStopIsNotOpenAtStop(t *testing.T) {
 	quietFor(t, 50*time.Millisecond)
 	const head = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
@@ -306,8 +348,8 @@ func TestRecordV2_AnUpstreamCloseBeforeTheStopIsNotOpenAtStop(t *testing.T) {
 	c.startRelay(t)
 	write(t, c.app, c.src, ahWatchReq)
 	relayed(t, c.dest, ahWatchReq)
-	write(t, c.dest, c.dst, head+"01234")
-	relayed(t, c.app, head+"01234")
+	write(t, c.dest, c.dst, head)
+	relayed(t, c.app, head)
 	time.Sleep(200 * time.Millisecond)
 	_ = c.dest.Close()
 	awaitPeerEnd(t, c, fakeconn.FromDest)
@@ -349,14 +391,48 @@ func TestRecordV2_AWatchReArmedShortlyBeforeTheStopIsOpenAtStop(t *testing.T) {
 	_ = c.end(t)
 }
 
-// An answer whose upstream had sent part of its body before it went quiet (an
-// event stream between events, a stalled download) is not recorded open at
-// the stop, whichever way the recording stops: an open-at-stop mock is never
-// spent, and would serve those bytes again to every later call that falls
-// back to it.
-func TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop(t *testing.T) {
+// An answer whose upstream sent its head and part of its body before going
+// quiet at the stop (for example an event stream between events or a watch
+// that sent an initial chunk) is recorded open at the stop with those exact
+// body bytes. Replay delivers the recorded body bytes ONCE to the first
+// caller that falls back to the mock, then holds; every subsequent fallback
+// (such as a reconnect) receives the head only (0 body bytes) and is held so
+// initial events are never replayed twice. A fresh mock instance (next test
+// set) starts clean, and non-open-at-stop after-head timeouts keep serving
+// their full BodyBytes on every serve.
+func TestRecordV2_PartialBodyHeldAtStopRecordedAndServedOnceThenHeadOnly(t *testing.T) {
+	assertServe := func(t *testing.T, h *HTTP, m *models.Mock, wantTail string, forbidSubstr string) {
+		t.Helper()
+		app, served := loopback(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		returned := make(chan error, 1)
+		go func() { _, err := h.EnactFault(ctx, served, m); returned <- err }()
+		got, rerr := readsThenNothing(app, wantTail, 250*time.Millisecond)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, wantTail) || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("serve got %q (err=%v); want 200 ending in %q then held", got, rerr, wantTail)
+		}
+		if forbidSubstr != "" && strings.Contains(got, forbidSubstr) {
+			t.Fatalf("second serve replayed partial body %q in %q; want head-only hold", forbidSubstr, got)
+		}
+		select {
+		case err := <-returned:
+			t.Fatalf("EnactFault returned (%v) while application still waited", err)
+		default:
+		}
+		_ = app.Close()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Fatalf("EnactFault = %v after application closed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hold did not end within 5s of application close")
+		}
+	}
+
 	for _, a := range ahPartial {
-		t.Run(a.name+", the stop closes the app", func(t *testing.T) {
+		t.Run(a.name+", stop closes app, serve once then head-only", func(t *testing.T) {
 			quietFor(t, 50*time.Millisecond)
 			c := newRelayedConn(t)
 			c.start(t)
@@ -368,13 +444,36 @@ func TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop(t *testing.T) {
 			c.stopBegun.Store(true)
 			c.mgr.NoteStop(time.Now())
 			_ = c.app.Close()
-			for _, m := range c.end(t) {
-				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
-					t.Errorf("recorded %v; want no open-at-stop mock for an answer that sent part of its body", m.Spec.Fault)
-				}
+			if strings.Contains(a.head, "chunked") {
+				awaitFIN(t, c.dest)
+				_, _ = c.dest.Write([]byte("0\r\n\r\n"))
 			}
+			mocks := c.end(t)
+			if len(mocks) != 1 {
+				t.Fatalf("recorded %d mocks; want 1 partial-body open-at-stop mock", len(mocks))
+			}
+			m := mocks[0]
+			wantFault(t, m, models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: int64(len(a.body))})
+			if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.Body != a.body {
+				t.Fatalf("recorded body = %+v; want %q", m.Spec.HTTPResp, a.body)
+			}
+
+			// One HTTP handler serving the same mock twice: first serve gets
+			// head + recorded body bytes and holds; second serve (reconnect)
+			// gets head-only (0 body bytes) and holds.
+			h := &HTTP{Logger: zap.NewNop()}
+			assertServe(t, h, m, "\r\n\r\n"+a.body, "")
+			assertServe(t, h, m, "\r\n\r\n", a.body)
+			assertServe(t, h, m, "\r\n\r\n", a.body)
+
+			// A fresh mock instance (as loaded for the next test set) delivers
+			// its recorded body bytes once again, then head-only.
+			fresh := m.DeepCopy()
+			assertServe(t, h, fresh, "\r\n\r\n"+a.body, "")
+			assertServe(t, h, fresh, "\r\n\r\n", a.body)
 		})
-		t.Run(a.name+", the sockets stay open", func(t *testing.T) {
+
+		t.Run(a.name+", sockets stay open", func(t *testing.T) {
 			quietFor(t, 50*time.Millisecond)
 			c := newRelayedConn(t)
 			c.start(t)
@@ -386,18 +485,311 @@ func TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop(t *testing.T) {
 			c.mgr.NoteStop(time.Now())
 			select {
 			case m := <-c.mocks:
-				t.Fatalf("recorded %v at the stop; want the read to go on for an answer that sent part of its body", m.Spec.Fault)
-			case <-time.After(300 * time.Millisecond):
+				wantOpenAfterHead(t, m, a)
+			case <-time.After(5 * time.Second):
+				t.Fatal("no mock within 5s of NoteStop; want partial-body open-at-stop mock")
 			}
 			_ = c.end(t)
 		})
+
+		t.Run(a.name+", process exit without NoteStop", func(t *testing.T) {
+			quietFor(t, 50*time.Millisecond)
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, ahWatchReq)
+			relayed(t, c.dest, ahWatchReq)
+			write(t, c.dest, c.dst, a.head+a.body)
+			relayed(t, c.app, a.head+a.body)
+			time.Sleep(200 * time.Millisecond)
+			c.clientEnd.Store(uint32(supervisor.EndAtExit))
+			_ = c.app.Close()
+			if strings.Contains(a.head, "chunked") {
+				awaitFIN(t, c.dest)
+				_, _ = c.dest.Write([]byte("0\r\n\r\n"))
+			}
+			mocks := c.end(t)
+			if len(mocks) != 1 {
+				t.Fatalf("recorded %d mocks; want 1 partial-body open-at-stop mock at process exit", len(mocks))
+			}
+			wantOpenAfterHead(t, mocks[0], a)
+		})
+	}
+
+	t.Run("non-open-at-stop after-head timeout still serves BodyBytes on every serve", func(t *testing.T) {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    "manual-after-head-timeout",
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: models.Method("GET"), ProtoMajor: 1, ProtoMinor: 1, URL: "http://cfg.example/stream"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode:    200,
+					StatusMessage: "OK",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header:        map[string]string{"Content-Length": "20"},
+					Body:          "01234",
+				},
+				Fault: &models.Fault{Kind: models.FaultTimeout, AfterHead: true, BodyBytes: 5},
+			},
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		assertServe(t, h, m, "\r\n\r\n01234", "")
+		assertServe(t, h, m, "\r\n\r\n01234", "")
+	})
+}
+
+// A stop with no stop instant noted gives no instant to measure the upstream's
+// quiet against (its wake time is not the stop's): bodyHeldAtStop returns a
+// zero stopAt and openAtStopAfterHead records nothing on both path A and path B.
+func TestRecordV2_NoStopInstantRecordsNoOpenAtStopAfterHead(t *testing.T) {
+	t.Run("bodyHeldAtStop returns zero stopAt when NoteStop has not fired", func(t *testing.T) {
+		quietFor(t, 50*time.Millisecond)
+		sess, _, _, _, _, _ := newTestSession(t)
+		sess.Mgr = syncMock.New(nil)
+		stopAt, held, err := bodyHeldAtStop(sess)
+		if err != nil || !held || !stopAt.IsZero() {
+			t.Fatalf("bodyHeldAtStop(no NoteStop) = (stopAt=%v, held=%v, err=%v); want (zero, true, nil)", stopAt, held, err)
+		}
+		head := []byte(ahAnswers[0].head)
+		if f := openAtStopAfterHead(sess, []byte(ahWatchReq), head, time.Now().Add(-time.Second), stopAt); f != nil {
+			t.Fatalf("openAtStopAfterHead with zero stopAt = %v; want nil", f)
+		}
+	})
+
+	t.Run("relay teardown without NoteStop or client end records no open-at-stop after-head mock", func(t *testing.T) {
+		quietFor(t, 50*time.Millisecond)
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+		sess.Mgr = syncMock.New(nil)
+		recDone := make(chan struct{})
+		close(recDone)
+		sess.RecordingDone = recDone
+		t0 := time.Now().Add(-time.Second)
+		sendReq([]byte(ahWatchReq), t0, t0.Add(time.Millisecond))
+		sendResp([]byte(ahAnswers[0].head), t0.Add(10*time.Millisecond), t0.Add(11*time.Millisecond))
+		closeReq()
+		closeResp()
+		// Without a stop instant the incomplete chunked body is left out
+		// (unexpected EOF), never recorded open at the stop.
+		_ = h.recordV2(context.Background(), sess)
+		select {
+		case m := <-mocks:
+			if m.Spec.Fault != nil && m.Spec.Fault.AfterHead {
+				t.Fatalf("recorded %v with no stop instant; want no open-at-stop mock after the head", m.Spec.Fault)
+			}
+		default:
+		}
+	})
+}
+
+// When the application's process exits on its own (EndAtExit) while a watch is
+// held after its head, the stop instant may be noted only afterwards (keploy
+// record's NotifyGracefulShutdown) or never. The quiet is judged at the capture
+// instant of the client's end (Session.ClientEndAt), never the parser's wall
+// clock, so a long-held watch is recorded open at the stop after its head while
+// an answer whose head just arrived before the exit is not.
+func TestRecordV2_OpenAtStopAfterHeadAtProcessExit(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		for _, a := range ahAnswers {
+			name := a.name + ", no NoteStop"
+			if late {
+				name = a.name + ", NoteStop after end"
+			}
+			t.Run(name, func(t *testing.T) {
+				quietFor(t, 50*time.Millisecond)
+				c := newRelayedConn(t)
+				c.start(t)
+				write(t, c.app, c.src, ahWatchReq)
+				relayed(t, c.dest, ahWatchReq)
+				write(t, c.dest, c.dst, a.head)
+				relayed(t, c.app, a.head)
+				time.Sleep(200 * time.Millisecond)
+				c.clientEnd.Store(uint32(supervisor.EndAtExit))
+				_ = c.app.Close()
+				if strings.Contains(a.head, "chunked") {
+					awaitFIN(t, c.dest)
+					_, _ = c.dest.Write([]byte("0\r\n\r\n"))
+				}
+				if late {
+					time.Sleep(300 * time.Millisecond)
+					c.mgr.NoteStop(time.Now())
+				}
+				mocks := c.end(t)
+				if len(mocks) != 1 {
+					t.Fatalf("recorded %d mocks (left out: %d); want the watch once, open at the stop after its head", len(mocks), c.mgr.MocksLeftOut())
+				}
+				wantOpenAfterHead(t, mocks[0], a)
+			})
+		}
+	}
+
+	t.Run("process exit immediately after head with parser starting late is not open at stop", func(t *testing.T) {
+		quietFor(t, time.Second)
+		a := ahAnswers[0]
+		c := newRelayedConn(t)
+		c.startRelay(t)
+		write(t, c.app, c.src, ahWatchReq)
+		relayed(t, c.dest, ahWatchReq)
+		write(t, c.dest, c.dst, a.head)
+		relayed(t, c.app, a.head)
+		c.clientEnd.Store(uint32(supervisor.EndAtExit))
+		_ = c.app.Close()
+		awaitFIN(t, c.dest)
+		_, _ = c.dest.Write([]byte("0\r\n\r\n"))
+		time.Sleep(1500 * time.Millisecond)
+		c.startParser(t)
+		for _, m := range c.end(t) {
+			if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+				t.Fatalf("recorded %v; want no open-at-stop mock: the head arrived right before process exit", m.Spec.Fault)
+			}
+		}
+	})
+}
+
+// The relay tearing down the stream when the recording stops (RecordingDone
+// closed, neither peer's end read, NoteStop noted) records a quiet head-only
+// watch as open at the stop after its head.
+func TestRecordV2_OpenAtStopAfterHeadAtRelayTeardown(t *testing.T) {
+	quietFor(t, 50*time.Millisecond)
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+	mgr := syncMock.New(nil)
+	sess.Mgr = mgr
+	recDone := make(chan struct{})
+	close(recDone)
+	sess.RecordingDone = recDone
+	t0 := time.Now().Add(-3 * time.Second)
+	stopAt := t0.Add(2 * time.Second)
+	mgr.NoteStop(stopAt)
+	sendReq([]byte(ahWatchReq), t0, t0.Add(time.Millisecond))
+	sendResp([]byte(ahAnswers[0].head), t0.Add(10*time.Millisecond), t0.Add(11*time.Millisecond))
+	closeReq()
+	closeResp()
+	if err := h.recordV2(context.Background(), sess); err != nil {
+		t.Fatalf("recordV2 = %v", err)
+	}
+	select {
+	case m := <-mocks:
+		wantOpenAfterHead(t, m, ahAnswers[0])
+	default:
+		t.Fatal("expected open-at-stop after-head mock on relay teardown, got none")
 	}
 }
 
-// A stop signal with no stop instant noted gives no instant to measure the
-// upstream's quiet against (its wake time is not the stop's): the call is not
-// recorded open at the stop after its head, and its read goes on.
-func TestRecordV2_NoStopInstantRecordsNoOpenAtStopAfterHead(t *testing.T) {
+// A response stream closed without a peer end while the recording is NOT
+// stopping (RecordingDone still open) must not be recorded open at the stop
+// even if NoteStop has been noted.
+func TestRecordV2_NonStopStreamAbortIsNotOpenAtStop(t *testing.T) {
+	quietFor(t, 50*time.Millisecond)
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+	mgr := syncMock.New(nil)
+	sess.Mgr = mgr
+	sess.RecordingDone = make(chan struct{}) // open: recording is not stopping
+	t0 := time.Now().Add(-3 * time.Second)
+	stopAt := t0.Add(2 * time.Second)
+	mgr.NoteStop(stopAt)
+	sendReq([]byte(ahWatchReq), t0, t0.Add(time.Millisecond))
+	sendResp([]byte(ahAnswers[0].head), t0.Add(10*time.Millisecond), t0.Add(11*time.Millisecond))
+	closeReq()
+	closeResp()
+	_ = h.recordV2(context.Background(), sess)
+	select {
+	case m := <-mocks:
+		if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+			t.Fatalf("recorded %v when RecordingDone was open and no peer ended; want no open-at-stop mock", m.Spec.Fault)
+		}
+	default:
+	}
+}
+
+// If the application gave up and closed before the stop (EndMayBeFault) while
+// the upstream kept its side open, NoteStop waking the body read must not
+// record the call as open at the stop.
+func TestRecordV2_AppGaveUpBeforeTheStopIsNotOpenAtStop(t *testing.T) {
+	quietFor(t, 50*time.Millisecond)
+	a := ahAnswers[1]
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, ahWatchReq)
+	relayed(t, c.dest, ahWatchReq)
+	write(t, c.dest, c.dst, a.head)
+	relayed(t, c.app, a.head)
+	time.Sleep(200 * time.Millisecond)
+	appClosed(t, c)
+	time.Sleep(100 * time.Millisecond)
+	c.mgr.NoteStop(time.Now())
+	select {
+	case m := <-c.mocks:
+		if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+			t.Fatalf("recorded %v; want no open-at-stop mock: the application gave up before the stop", m.Spec.Fault)
+		}
+	case <-time.After(400 * time.Millisecond):
+	}
+	for _, m := range c.end(t) {
+		if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+			t.Fatalf("recorded %v; want no open-at-stop mock: the application gave up before the stop", m.Spec.Fault)
+		}
+	}
+}
+
+// A body chunk captured BEFORE NoteStop (ReadAt <= stopAt) while the parser is
+// behind capture must still be read before judging the stop: when it completes
+// the body, the call is recorded as a whole answered mock with no fault.
+func TestRecordV2_PreStopBodyChunkCompletesAnswerInsteadOfOpenAtStop(t *testing.T) {
+	quietFor(t, 100*time.Millisecond)
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	sess, sendReq, closeReq, sendResp, closeResp, mocks := newTestSession(t)
+	mgr := syncMock.New(nil)
+	sess.Mgr = mgr
+	t0 := time.Now().Add(-3 * time.Second)
+	stopAt := t0.Add(2 * time.Second)
+	head := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+	sendReq([]byte(ahWatchReq), t0, t0.Add(time.Millisecond))
+	sendResp([]byte(head), t0.Add(10*time.Millisecond), t0.Add(11*time.Millisecond))
+	done := make(chan error, 1)
+	go func() { done <- h.recordV2(context.Background(), sess) }()
+	for limit := time.Now().Add(5 * time.Second); ; {
+		if w, _ := sess.DestStream.Waiting(); w {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("recordV2 never waited on DestStream")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sess.DestStream.NoteCapturedThrough(stopAt.Add(-time.Second))
+	mgr.NoteStop(stopAt)
+	select {
+	case m := <-mocks:
+		t.Fatalf("emitted %v while the capture was behind the stop", m.Spec.Fault)
+	case <-time.After(200 * time.Millisecond):
+	}
+	sendResp([]byte("2\r\n{}\r\n0\r\n\r\n"), stopAt.Add(-500*time.Millisecond), stopAt.Add(-499*time.Millisecond))
+	select {
+	case m := <-mocks:
+		if m.Spec.Fault != nil {
+			t.Fatalf("recorded fault %v; want the whole answer: its rest was captured before the stop", m.Spec.Fault)
+		}
+		if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.Body != "{}" {
+			t.Fatalf("recorded response %+v; want the body {}", m.Spec.HTTPResp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no mock within 5s")
+	}
+	closeReq()
+	closeResp()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recordV2 did not return")
+	}
+}
+
+// If a capture lost a chunk on the exchange (IsMockIncomplete), openAtStopAfterHead
+// must refuse to emit an open-at-stop after-head mock.
+func TestRecordV2_IncompleteCaptureAfterHeadIsNotOpenAtStop(t *testing.T) {
 	quietFor(t, 50*time.Millisecond)
 	a := ahAnswers[0]
 	c := newRelayedConn(t)
@@ -406,14 +798,331 @@ func TestRecordV2_NoStopInstantRecordsNoOpenAtStopAfterHead(t *testing.T) {
 	relayed(t, c.dest, ahWatchReq)
 	write(t, c.dest, c.dst, a.head)
 	relayed(t, c.app, a.head)
-	time.Sleep(200 * time.Millisecond)
-	c.mgr.NoteStop(time.Time{})
+	time.Sleep(150 * time.Millisecond)
+	c.sess.MarkMockIncomplete("dropped test chunk")
+	c.mgr.NoteStop(time.Now())
 	select {
 	case m := <-c.mocks:
-		if m.Spec.Fault != nil && m.Spec.Fault.AfterHead {
-			t.Fatalf("recorded %v with no stop instant; want no open-at-stop mock after the head", m.Spec.Fault)
+		if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+			t.Fatalf("recorded %v despite IsMockIncomplete; want nil", m.Spec.Fault)
 		}
 	case <-time.After(300 * time.Millisecond):
 	}
 	_ = c.end(t)
+}
+
+// TestDecodeHTTP_AsyncPollLaneDefersWatchToOpenAtStopAfterHead verifies that an
+// httpPoll async lane with active answered epochs does not hijack a distinct
+// watch request whose recorded mock is open_at_stop (+ after_head), while still
+// serving answered polls and identical answered twins.
+func TestDecodeHTTP_AsyncPollLaneDefersWatchToOpenAtStopAfterHead(t *testing.T) {
+	mkResp := func(body string) *models.HTTPResp {
+		return &models.HTTPResp{
+			StatusCode:    200,
+			StatusMessage: "OK",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header: map[string]string{
+				"Content-Type":   "application/json",
+				"Content-Length": "13",
+			},
+			Body: body,
+		}
+	}
+	mkAfterHeadWatch := func(name, rawURL string, params map[string]string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HTTP_CLIENT"},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        rawURL,
+					URLParams:  params,
+					Header:     map[string]string{"Host": "cfg.example"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode:    200,
+					StatusMessage: "OK",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header: map[string]string{
+						"Content-Type":      "application/json",
+						"Transfer-Encoding": "chunked",
+					},
+				},
+				Fault: &models.Fault{
+					Kind:       models.FaultTimeout,
+					OpenAtStop: true,
+					AfterHead:  true,
+					Observed:   "the head, then no more of the answer by the recording's end",
+				},
+			},
+		}
+	}
+
+	t.Run("broad httpPoll lane defers ?watch=true to after-head hold while serving non-watch poll", func(t *testing.T) {
+		core, logs := observer.New(zapcore.InfoLevel)
+		h := &HTTP{Logger: zap.New(core)}
+		pollEpoch := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    "poll-epoch-0",
+			Spec: models.MockSpec{
+				Async: &models.AsyncMeta{Lane: "config-watch", Seq: 1, AnchorPos: 0, Poll: true},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.example/v1/buckets/app",
+					Header:     map[string]string{"Host": "cfg.example"},
+				},
+				HTTPResp: mkResp(`{"version":1}`),
+			},
+		}
+		eng := async.NewEngine(
+			h.Logger,
+			[]models.AsyncLane{{
+				Name:       "config-watch",
+				Type:       "httpPoll",
+				ThrottleMs: 10,
+				Match:      map[string]string{"pathRegex": "^/v1/buckets/.*$"},
+			}},
+			map[string]async.AsyncParser{"http": h},
+		)
+		eng.Load([]*models.Mock{pollEpoch})
+		h.SetAsyncEngine(eng)
+
+		watchMock := mkAfterHeadWatch("watch-after-head", "http://cfg.example/v1/buckets/app?watch=true", map[string]string{"watch": "true"})
+		db := &mockMemDb{mocks: []*models.Mock{watchMock}, updateUnFilteredReturn: true}
+
+		// 1) The ?watch=true request must receive the 200 head and then HOLD
+		//    (never receive the poll epoch's complete body {"version":1}).
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		if _, err := app.Write([]byte(ahWatchReq)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy, len(ahWatchReq)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), models.ClientConnectionIDKey, "conn-watch"))
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx, []byte(ahWatchReq), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+
+		got, rerr := readsThenNothing(app, "\r\n\r\n", 200*time.Millisecond)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, "\r\n\r\n") || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("watch got %q (err=%v); want 200 head held open, never poll body", got, rerr)
+		}
+		if strings.Contains(got, `"version":1`) {
+			t.Fatalf("watch was hijacked by httpPoll epoch: %q", got)
+		}
+		_ = app.Close()
+		<-done
+
+		// Async lane must not have flagged a bogus shape mismatch and must log fallthrough_open_at_stop.
+		if rep := eng.Report(); rep.Flag != 0 {
+			t.Fatalf("async engine flagged %d unexpected drift(s): %v", rep.Flag, rep.Flags)
+		}
+		foundFallthrough := false
+		for _, e := range logs.FilterMessage("async lane decision").All() {
+			if e.ContextMap()["decision"] == "fallthrough_open_at_stop" {
+				foundFallthrough = true
+				break
+			}
+		}
+		if !foundFallthrough {
+			t.Fatalf("expected async lane decision=fallthrough_open_at_stop log")
+		}
+
+		// 2) The non-watch poll GET /v1/buckets/app must still be served by the httpPoll lane.
+		const pollReq = "GET /v1/buckets/app HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+		app2, proxy2 := tcpPair(t)
+		t.Cleanup(func() { _ = app2.Close() })
+		if _, err := app2.Write([]byte(pollReq)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy2, len(pollReq)); err != nil {
+			t.Fatal(err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.WithValue(context.Background(), models.ClientConnectionIDKey, "conn-poll"))
+		t.Cleanup(cancel2)
+		done2 := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx2, []byte(pollReq), proxy2, nil, db, models.OutgoingOptions{})
+			_ = proxy2.Close()
+			done2 <- err
+		}()
+		_ = app2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := app2.Read(buf)
+		if err != nil {
+			t.Fatalf("read poll response: %v", err)
+		}
+		if !strings.Contains(string(buf[:n]), `{"version":1}`) {
+			t.Fatalf("non-watch poll got %q; want httpPoll epoch body", string(buf[:n]))
+		}
+		_ = app2.Close()
+		<-done2
+	})
+
+	t.Run("versioned watch re-arm defers to open-at-stop while identical answered twin still wins", func(t *testing.T) {
+		h := &HTTP{Logger: zap.NewNop()}
+		v1Epoch := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    "watch-v1-epoch",
+			Spec: models.MockSpec{
+				Async: &models.AsyncMeta{Lane: "config-watch", Seq: 1, AnchorPos: 0, Poll: true},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.example/v1/buckets/app?watch=true&version=1",
+					URLParams:  map[string]string{"watch": "true", "version": "1"},
+					Header:     map[string]string{"Host": "cfg.example"},
+				},
+				HTTPResp: mkResp(`{"version":1}`),
+			},
+		}
+		eng := async.NewEngine(
+			h.Logger,
+			[]models.AsyncLane{{
+				Name:       "config-watch",
+				Type:       "httpPoll",
+				ThrottleMs: 10,
+				Match:      map[string]string{"pathRegex": "^/v1/buckets/.*$"},
+				MatchQuery: map[string]string{"watch": "true"},
+			}},
+			map[string]async.AsyncParser{"http": h},
+		)
+		eng.Load([]*models.Mock{v1Epoch})
+		h.SetAsyncEngine(eng)
+
+		v2Watch := mkAfterHeadWatch("watch-v2-open", "http://cfg.example/v1/buckets/app?watch=true&version=2", map[string]string{"watch": "true", "version": "2"})
+		v1Twin := mkAfterHeadWatch("watch-v1-twin", "http://cfg.example/v1/buckets/app?watch=true&version=1", map[string]string{"watch": "true", "version": "1"})
+		db := &mockMemDb{mocks: []*models.Mock{v2Watch, v1Twin}, updateUnFilteredReturn: true}
+
+		// version=2 must defer to the open-at-stop after-head hold.
+		const reqV2 = "GET /v1/buckets/app?watch=true&version=2 HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		if _, err := app.Write([]byte(reqV2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy, len(reqV2)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx, []byte(reqV2), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+		got, rerr := readsThenNothing(app, "\r\n\r\n", 200*time.Millisecond)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, "\r\n\r\n") || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("version=2 watch got %q (err=%v); want 200 head held open", got, rerr)
+		}
+		_ = app.Close()
+		<-done
+
+		// version=1 has an identical answered epoch twin, so the answered epoch must still win.
+		const reqV1 = "GET /v1/buckets/app?watch=true&version=1 HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+		app1, proxy1 := tcpPair(t)
+		t.Cleanup(func() { _ = app1.Close() })
+		if _, err := app1.Write([]byte(reqV1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy1, len(reqV1)); err != nil {
+			t.Fatal(err)
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		t.Cleanup(cancel1)
+		done1 := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx1, []byte(reqV1), proxy1, nil, db, models.OutgoingOptions{})
+			_ = proxy1.Close()
+			done1 <- err
+		}()
+		_ = app1.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := app1.Read(buf)
+		if err != nil {
+			t.Fatalf("read version=1 response: %v", err)
+		}
+		if !strings.Contains(string(buf[:n]), `{"version":1}`) {
+			t.Fatalf("version=1 twin got %q; want answered epoch body", string(buf[:n]))
+		}
+		_ = app1.Close()
+		<-done1
+	})
+
+	t.Run("broad httpPoll lane with epoch on another path still defers distinct watch path to open-at-stop", func(t *testing.T) {
+		h := &HTTP{Logger: zap.NewNop()}
+		otherEpoch := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    "other-bucket-epoch",
+			Spec: models.MockSpec{
+				Async: &models.AsyncMeta{Lane: "buckets-poll", Seq: 1, AnchorPos: 0, Poll: true},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://cfg.example/v1/buckets/other",
+					Header:     map[string]string{"Host": "cfg.example"},
+				},
+				HTTPResp: mkResp(`{"bucket":"other"}`),
+			},
+		}
+		eng := async.NewEngine(
+			h.Logger,
+			[]models.AsyncLane{{
+				Name:       "buckets-poll",
+				Type:       "httpPoll",
+				ThrottleMs: 10,
+				Match:      map[string]string{"pathRegex": "^/v1/buckets/.*$"},
+			}},
+			map[string]async.AsyncParser{"http": h},
+		)
+		eng.Load([]*models.Mock{otherEpoch})
+		h.SetAsyncEngine(eng)
+
+		watchOpen := mkAfterHeadWatch("watch-app-open", "http://cfg.example/v1/buckets/app?watch=true", map[string]string{"watch": "true"})
+		db := &mockMemDb{mocks: []*models.Mock{watchOpen}, updateUnFilteredReturn: true}
+
+		const watchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
+		app, proxy := tcpPair(t)
+		t.Cleanup(func() { _ = app.Close() })
+		if _, err := app.Write([]byte(watchReq)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFullConn(proxy, len(watchReq)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			err := h.decodeHTTP(ctx, []byte(watchReq), proxy, nil, db, models.OutgoingOptions{})
+			_ = proxy.Close()
+			done <- err
+		}()
+		got, rerr := readsThenNothing(app, "\r\n\r\n", 200*time.Millisecond)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.HasSuffix(got, "\r\n\r\n") || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("watch on distinct path got %q (err=%v); want 200 head held open", got, rerr)
+		}
+		_ = app.Close()
+		<-done
+	})
 }

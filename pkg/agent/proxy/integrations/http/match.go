@@ -188,8 +188,8 @@ func openAtStopOnly(ctx context.Context) bool {
 
 // isOpenAtStop reports whether m is a recording of a call still waiting for
 // its answer when the recording stopped: for its first byte, or, with
-// Fault.AfterHead, for the rest of an answer whose head (and BodyBytes of its
-// body) had come, which m's response holds.
+// Fault.AfterHead, for the rest of its body after the head (and any BodyBytes
+// delivered before the upstream went quiet), which m's response holds.
 func isOpenAtStop(m *models.Mock) bool {
 	if m == nil {
 		return false
@@ -263,6 +263,107 @@ func (h *HTTP) hasOpenAtStopHTTPMocks(mockDb integrations.MockMemDb) bool {
 		}
 	}
 	return false
+}
+
+// openAtStopHTTPMocks returns all HTTP mocks recorded with Fault.OpenAtStop
+// currently visible in mockDb, using openAtStopIndex when supported.
+func (h *HTTP) openAtStopHTTPMocks(mockDb integrations.MockMemDb) []*models.Mock {
+	if mockDb == nil {
+		return nil
+	}
+	var out []*models.Mock
+	if pr, ok1 := mockDb.(integrations.PerTestKeyRanger); ok1 {
+		if sr, ok2 := mockDb.(integrations.SessionKeyReader); ok2 {
+			collect := func(m *models.Mock) bool {
+				if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+					out = append(out, m)
+				}
+				return true
+			}
+			if err := pr.RangePerTestMocksWithKey(openAtStopIndex, "1", collect); err == nil {
+				if err := sr.RangeSessionMocksWithKey(openAtStopIndex, "1", collect); err == nil {
+					return out
+				}
+			}
+			out = nil
+		}
+	}
+	if filtered, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range filtered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				out = append(out, m)
+			}
+		}
+	}
+	//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+	if unfiltered, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range unfiltered {
+			if m != nil && m.Kind == models.HTTP && isOpenAtStop(m) {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// openAtStopOutranksAsyncEpoch reports whether mockDb holds an open-at-stop
+// HTTP mock that specifically matches input better than an async poll lane's
+// currently effective epochMock — either because epochMock is for a different
+// method/path while an open-at-stop mock matches input's exact method, path,
+// and non-keploy query parameters, or because both share method+path and the
+// open-at-stop mock strictly outranks epochMock on at least one non-noise
+// header, query parameter, or body. Identical answered twins keep winning
+// (returns false).
+func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, mockDb integrations.MockMemDb, headerNoise map[string][]string) bool {
+	if input == nil || input.url == nil || epochMock == nil || epochMock.Spec.HTTPReq == nil || !h.hasOpenAtStopHTTPMocks(mockDb) {
+		return false
+	}
+	openMocks := h.openAtStopHTTPMocks(mockDb)
+	if len(openMocks) == 0 {
+		return false
+	}
+	epochReq := epochMock.Spec.HTTPReq
+	epochURL, err := parseRecordedURL(epochReq.URL)
+	if err == nil && string(epochReq.Method) == input.method && epochURL.Path == input.url.Path {
+		cands := make([]*models.Mock, 0, len(openMocks)+1)
+		cands = append(cands, openMocks...)
+		cands = append(cands, epochMock)
+		return shouldHoldOpenAtStopRearmFrom(input, cands, headerNoise)
+	}
+	liveQ := input.url.Query()
+	for _, op := range openMocks {
+		if op.Spec.HTTPReq == nil || string(op.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		opURL, uerr := parseRecordedURL(op.Spec.HTTPReq.URL)
+		if uerr != nil || opURL.Path != input.url.Path {
+			continue
+		}
+		if nonKeployQueryEqual(liveQ, queryOf(op.Spec.HTTPReq)) && op.Spec.HTTPReq.Body == string(input.body) {
+			return true
+		}
+	}
+	return false
+}
+
+func nonKeployQueryEqual(a, b url.Values) bool {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seen[k] = struct{}{}
+		}
+	}
+	for k := range b {
+		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
+			seen[k] = struct{}{}
+		}
+	}
+	for k := range seen {
+		if a.Get(k) != b.Get(k) {
+			return false
+		}
+	}
+	return true
 }
 
 // shouldHoldOpenAtStopRearmFrom reports whether an open-at-stop HTTP recording

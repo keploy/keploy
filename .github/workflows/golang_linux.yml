@@ -583,9 +583,13 @@ jobs:
   # the stop after its head and held on replay.
   # All three record/replay pairings, as the other lanes: the released
   # recorder and replayer (v3.7.39 on) carry open-at-stop for a call with no
-  # answer yet (E1-E7). E8 (a watch held after its head) runs in every
-  # pairing too, and fails with a release that lacks the after-head fix (its
-  # recorder leaves the watch out; v3.7.39's replayer refuses the mock).
+  # answer yet (E1-E7). E8/E8b/E8c/E8d (a watch held after its head, plain,
+  # under KEPLOY_PROVEN=1, and with narrow/broad httpPoll lanes) inspect
+  # --version on both sides: releases before v3.7.42 are explicitly asserted
+  # against their known behaviour (recorder leaves watch out; replayer skips
+  # the after-head mock; watch fails with 502) with a ::notice::, while dev/CI
+  # builds and releases >= v3.7.42 run the full after-head assertions across
+  # all three pairings automatically once v3.7.42 ships.
   watch_open_at_stop:
     timeout-minutes: 30
     if: ${{ inputs.jobs_to_run == 'all' }}

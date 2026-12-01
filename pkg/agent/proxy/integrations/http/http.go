@@ -90,6 +90,10 @@ type HTTP struct {
 	// openAtStop caps open-at-stop mocks emitted per recording session across
 	// concurrent V2 HTTP recorder goroutines.
 	openAtStop openAtStopBudget
+	// openAtStopBody tracks which after-head open-at-stop mocks with
+	// BodyBytes > 0 have already delivered their recorded body bytes once in
+	// the current replay session, so subsequent fallbacks serve head-only.
+	openAtStopBody openAtStopBodyOnce
 }
 
 // verifying is whether h's reads run in the exact view's verify mode: each
