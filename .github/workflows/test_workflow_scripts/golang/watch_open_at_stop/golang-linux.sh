@@ -757,7 +757,12 @@ if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
     mkdir -p "$WORK/e8e" && cd "$WORK/e8e" || exit 1
     rm -f keploy.yml
     DEP_CMD="$DEP_CMD_PLAIN -watch-sends-partial-chunk"
-    record_scenario "E8e" "$APP_BASE_CMD" 0 4
+    # Each /hello loads the config again, so every test window has recordings
+    # of its own and replay stages each window's mocks anew (copies, in the
+    # default mode): the re-arm legs below then check the serve-once across
+    # those stagings, not only across one window's.
+    E8E_APP_CMD="$APP_BASE_CMD -fetch-on-hello"
+    record_scenario "E8e" "$E8E_APP_CMD" 0 4
     DEP_CMD="$DEP_CMD_PLAIN"
     grep -q 'dep: watch head sent' dep.log 2>/dev/null || fail "E8e: dep never sent a watch head + partial chunk"
 
@@ -773,7 +778,7 @@ if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
             cat "$E8E_MOCKS"
         }
     fi
-    if replay_expect_pass "E8e" "e8e-replay" "$APP_BASE_CMD"; then
+    if replay_expect_pass "E8e" "e8e-replay" "$E8E_APP_CMD"; then
         e8e_summary="open when the recording stopped: upstream sent the head and ${e8e_bytes:-0} body bytes, held until the application closed"
         if ! grep -qF "$e8e_summary" e8e-replay.log; then
             fail "E8e: replay log missing partial-body after-head summary line: '$e8e_summary'"
@@ -783,8 +788,80 @@ if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
         fi
     fi
     check_no_race "E8e"
+
+    # E8e re-arm: the recorded body bytes are served ONCE. The app re-arms its
+    # watch on each /hello (a new connection in a later test window), so the
+    # startup watch gets the head and the recorded body bytes, and every
+    # re-armed watch, which falls back to the same mock, gets the head only and
+    # is held: the same initial events are never delivered twice. In the
+    # default mode (each test window stages copies of the set's mocks) and
+    # with KEPLOY_PROVEN=1.
+    for e8e_mode in default proven; do
+        rm -rf keploy/reports
+        e8e_env=()
+        [ "$e8e_mode" = proven ] && e8e_env=(KEPLOY_PROVEN=1)
+        before="$(newest_run)"
+        bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "${e8e_env[@]}" "$REPLAY_BIN" test \
+            -c "$E8E_APP_CMD -rearm-on-hello" --delay 3 --api-timeout 10 \
+            --generateGithubActions=false --disable-tele >"e8e-rearm-$e8e_mode.log" 2>&1 </dev/null
+        e8e_rc=$?
+        own
+        if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ] || [ "$e8e_rc" -ne 0 ] || [ "$(set_status)" != PASSED ] || [ "$(set_success)" != 2 ] || grep -q 'FATAL:' "e8e-rearm-$e8e_mode.log"; then
+            fail "E8e re-arm ($e8e_mode): expected PASS with 2/2 tests (rc=$e8e_rc, status=$(set_status), success=$(set_success))"
+            tail -40 "e8e-rearm-$e8e_mode.log"
+            continue
+        fi
+        e8e_full="$(grep -cE "served a mock's fault.*\"mock\": \"[^\"]*\", \"fault\": \"open when the recording stopped: upstream sent the head and ${e8e_bytes:-0} body bytes" "e8e-rearm-$e8e_mode.log" || true)"
+        e8e_head="$(grep -c 'body_bytes_already_delivered' "e8e-rearm-$e8e_mode.log" || true)"
+        e8e_rearmed="$(grep -cE 'APP: watch#[0-9]+ re-armed after' "e8e-rearm-$e8e_mode.log" || true)"
+        e8e_first="$(sed -nE 's/.*APP: watch#1 re-armed after .*read ([0-9]+) body bytes.*/\1/p' "e8e-rearm-$e8e_mode.log" | head -n1)"
+        e8e_later="$(sed -nE 's/.*APP: watch#([2-9]|[1-9][0-9]+) re-armed after .*read ([0-9]+) body bytes.*/\2/p' "e8e-rearm-$e8e_mode.log" | sort -u | tr '\n' ' ')"
+        echo "E8e re-arm ($e8e_mode): body served=$e8e_full head-only=$e8e_head re-armed=$e8e_rearmed watch#1 read=${e8e_first:-?} later reads=[${e8e_later}]"
+        if [ "$e8e_full" -ne 1 ] || [ "$e8e_head" -lt 2 ] || [ "$e8e_rearmed" -lt 2 ] || [ "${e8e_first:-0}" -le 0 ] || [ "$e8e_later" != "0 " ]; then
+            fail "E8e re-arm ($e8e_mode): want the recorded body bytes served once (to watch#1), then head-only and held on every re-arm"
+            grep -nE "served a mock's fault|APP: watch" "e8e-rearm-$e8e_mode.log" | tail -20
+        else
+            echo "E8e re-arm ($e8e_mode): PASS (body bytes served once; re-arms head-only and held)"
+        fi
+    done
+    check_no_race "E8e re-arm"
 else
-    echo "::notice::E8c/E8d/E8e: httpPoll and partial-body after-head watch checks require both RECORD_BIN ($RECORD_VER) and REPLAY_BIN ($REPLAY_VER) >= $E8_FIXED_IN (or dev/CI build)"
+    # A release before E8_FIXED_IN on either side: E8c/E8d/E8e are held to what
+    # that release does, as E8 is, never skipped. Its recorder leaves the
+    # after-head watch out (with or without a lane, with or without a first
+    # chunk); its replayer skips the after-head mock, a partial body's too
+    # (skipping a mock whose fault this keploy cannot enact); the watch gets
+    # the 502 either way.
+    e8_old_leg() { # e8_old_leg LABEL DIR DEP_FLAG LANE(none|narrow|broad)
+        local label="$1" dir="$2" depflag="$3" lane="$4" n rc
+        echo "== $label (release before $E8_FIXED_IN: record=$RECORD_VER, replay=$REPLAY_VER) =="
+        mkdir -p "$WORK/$dir" && cd "$WORK/$dir" || exit 1
+        rm -f keploy.yml
+        case "$lane" in narrow) write_httppoll_lane ;; broad) write_broad_httppoll_lane ;; esac
+        DEP_CMD="$DEP_CMD_PLAIN $depflag"
+        record_scenario "$label" "$APP_BASE_CMD" 0 4
+        DEP_CMD="$DEP_CMD_PLAIN"
+        n="$(count_mocks keploy/test-set-0/mocks.yaml '((.spec.req.url // "") | test("watch=true")) and .spec.fault.kind == "timeout" and .spec.fault.open_at_stop == true and .spec.fault.after_head == true')"
+        if [ "$E8_REC_FIXED" -eq 1 ]; then
+            [ "$n" -ge 1 ] || fail "$label: recorder ($RECORD_VER) did not record the after-head watch"
+        else
+            echo "::notice::$label: recorder ($RECORD_VER) is before $E8_FIXED_IN: asserting it leaves the after-head watch out"
+            [ "$n" -eq 0 ] || fail "$label: recorder ($RECORD_VER < $E8_FIXED_IN) recorded an after-head watch; check E8_FIXED_IN"
+            grep -qF "$E8_LEFT_OUT" record.log || fail "$label: recorder ($RECORD_VER < $E8_FIXED_IN) missing '$E8_LEFT_OUT' line for the watch"
+        fi
+        echo "::notice::$label: pairing includes a release before $E8_FIXED_IN: asserting replay fails on watch 502"
+        bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test \
+            -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
+            --generateGithubActions=false --disable-tele >"$dir-replay.log" 2>&1 </dev/null
+        rc=$?
+        own
+        e8_replay_known_old "$label" "$dir-replay.log" "$rc"
+        echo "$label: known behaviour of release before $E8_FIXED_IN asserted (rc=$rc)"
+        check_no_race "$label"
+    }
+    e8_old_leg E8c e8c -watch-sends-head narrow
+    e8_old_leg E8d e8d -watch-sends-head broad
+    e8_old_leg E8e e8e -watch-sends-partial-chunk none
 fi
 
 # ---------------------------------------------------------------------------

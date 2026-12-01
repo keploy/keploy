@@ -72,28 +72,6 @@ func (h *HTTP) EnactFault(ctx context.Context, clientConn net.Conn, stub *models
 // long as the relay waits at record.
 const faultResetGrace = relay.DefaultHalfCloseGrace
 
-// serveFault enacts fault, the way stub's call ended, on the application's
-// connection, as the upstream gave it at record:
-//   - reset: the head and BodyBytes of the body when the fault came after the
-//     head, then a reset (SO_LINGER 0, once the application acknowledged
-//     every byte, relay.ResetClientOnClose);
-//   - eof: nothing, then the connection's close;
-//   - truncate: the head as recorded, with its Content-Length, and BodyBytes
-//     of the body, then the close;
-//   - timeout: the head and BodyBytes when after the head, then nothing more,
-//     the connection held (holdAnswer) until the application closes it or
-//     ctx ends: its own client's timeout ends it, never a clock here;
-//   - stopped_reading: the head and BodyBytes of the body, framed without
-//     the end (serveStoppedReading), then nothing more, the connection held
-//     as for a timeout;
-//   - delay: the whole answer once Delay has passed, or nothing when ctx ends
-//     first.
-//
-// It reports whether the call is over, the connection to be closed: every
-// kind but a delay that ran its course, after which the caller serves the
-// whole answer. A fault this keploy cannot enact, or a mock whose answer
-// cannot carry it, is an error naming why, and nothing is served: never the
-// head as a whole answer.
 // openAtStopBodyClaimKey names stub's recorded partial body among mockDb's
 // once-claims (integrations.MockMemDb.ClaimOnce). Keyed by stub.Name when
 // named so a DeepCopy promotion replaces the pointer without re-delivering
@@ -139,6 +117,28 @@ func (o *openAtStopBodyOnce) claimFirst(stub *models.Mock) bool {
 	return true
 }
 
+// serveFault enacts fault, the way stub's call ended, on the application's
+// connection, as the upstream gave it at record:
+//   - reset: the head and BodyBytes of the body when the fault came after the
+//     head, then a reset (SO_LINGER 0, once the application acknowledged
+//     every byte, relay.ResetClientOnClose);
+//   - eof: nothing, then the connection's close;
+//   - truncate: the head as recorded, with its Content-Length, and BodyBytes
+//     of the body, then the close;
+//   - timeout: the head and BodyBytes when after the head, then nothing more,
+//     the connection held (holdAnswer) until the application closes it or
+//     ctx ends: its own client's timeout ends it, never a clock here;
+//   - stopped_reading: the head and BodyBytes of the body, framed without
+//     the end (serveStoppedReading), then nothing more, the connection held
+//     as for a timeout;
+//   - delay: the whole answer once Delay has passed, or nothing when ctx ends
+//     first.
+//
+// It reports whether the call is over, the connection to be closed: every
+// kind but a delay that ran its course, after which the caller serves the
+// whole answer. A fault this keploy cannot enact, or a mock whose answer
+// cannot carry it, is an error naming why, and nothing is served: never the
+// head as a whole answer.
 func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
 	if err := fault.Validate(); err != nil {
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
