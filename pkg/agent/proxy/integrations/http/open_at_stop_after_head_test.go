@@ -14,15 +14,16 @@ import (
 	"go.uber.org/zap"
 )
 
-// A long-poll (a config watch) whose upstream sends the answer's head, and
-// perhaps part of its body, at once and holds the rest until something
-// changes is still held when the recording stops. Through the relay on real
+// A long-poll (a config watch) whose upstream sends the answer's head at once
+// and holds the body until something changes is still held when the
+// recording stops. Through the relay on real
 // sockets, both ways a recording stops: keploy record stops the application
 // (its close ends the stream), and the k8s auto-record stop leaves both
 // sockets open (NoteStop wakes the read). Each records one mock, a timeout
 // open at the stop after the head with the bytes the upstream sent, which
 // replay sends before it holds the call. Before, the call was left out and its
-// replay failed at once (a 502) where the upstream held it.
+// replay failed at once (a 502) where the upstream held it. An answer that had
+// sent part of its body is not recorded so (TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop).
 
 const ahWatchReq = "GET /v1/buckets/app?watch=true HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 
@@ -30,8 +31,15 @@ type ahAnswer struct {
 	name, head, body string
 }
 
+// ahAnswers are the heads a long-poll's upstream sends at once, with no byte
+// of the body.
 var ahAnswers = []ahAnswer{
-	{"chunked, no body yet", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n", ""},
+	{"chunked", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n", ""},
+	{"a Content-Length", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n", ""},
+}
+
+// ahPartial are answers whose upstream had sent part of the body too.
+var ahPartial = []ahAnswer{
 	{"chunked, a first chunk sent", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\n{\"v\":\r\n"},
 	{"a Content-Length, part of the body sent", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "01234"},
 }
@@ -141,9 +149,8 @@ func TestRecordV2_OpenAtStopAfterHeadWhileSocketsStayOpen(t *testing.T) {
 	const nextReq = "GET /v1/buckets/app HTTP/1.1\r\nHost: cfg.example\r\n\r\n"
 	const nextResp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"
 	rest := map[string]string{
-		"chunked, no body yet":                    "2\r\n{}\r\n0\r\n\r\n",
-		"chunked, a first chunk sent":             "4\r\n\"1\"}\r\n0\r\n\r\n",
-		"a Content-Length, part of the body sent": "567890123456789",
+		"chunked":          "2\r\n{}\r\n0\r\n\r\n",
+		"a Content-Length": "01234567890123456789",
 	}
 	for _, a := range ahAnswers {
 		t.Run(a.name, func(t *testing.T) {
@@ -338,6 +345,75 @@ func TestRecordV2_AWatchReArmedShortlyBeforeTheStopIsOpenAtStop(t *testing.T) {
 		wantOpenAfterHead(t, m, a)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no mock within 5s of the stop; want the re-armed watch recorded open at the stop")
+	}
+	_ = c.end(t)
+}
+
+// An answer whose upstream had sent part of its body before it went quiet (an
+// event stream between events, a stalled download) is not recorded open at
+// the stop, whichever way the recording stops: an open-at-stop mock is never
+// spent, and would serve those bytes again to every later call that falls
+// back to it.
+func TestRecordV2_AnAnswerThatSentPartOfItsBodyIsNotOpenAtStop(t *testing.T) {
+	for _, a := range ahPartial {
+		t.Run(a.name+", the stop closes the app", func(t *testing.T) {
+			quietFor(t, 50*time.Millisecond)
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, ahWatchReq)
+			relayed(t, c.dest, ahWatchReq)
+			write(t, c.dest, c.dst, a.head+a.body)
+			relayed(t, c.app, a.head+a.body)
+			time.Sleep(200 * time.Millisecond)
+			c.stopBegun.Store(true)
+			c.mgr.NoteStop(time.Now())
+			_ = c.app.Close()
+			for _, m := range c.end(t) {
+				if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+					t.Errorf("recorded %v; want no open-at-stop mock for an answer that sent part of its body", m.Spec.Fault)
+				}
+			}
+		})
+		t.Run(a.name+", the sockets stay open", func(t *testing.T) {
+			quietFor(t, 50*time.Millisecond)
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, ahWatchReq)
+			relayed(t, c.dest, ahWatchReq)
+			write(t, c.dest, c.dst, a.head+a.body)
+			relayed(t, c.app, a.head+a.body)
+			time.Sleep(200 * time.Millisecond)
+			c.mgr.NoteStop(time.Now())
+			select {
+			case m := <-c.mocks:
+				t.Fatalf("recorded %v at the stop; want the read to go on for an answer that sent part of its body", m.Spec.Fault)
+			case <-time.After(300 * time.Millisecond):
+			}
+			_ = c.end(t)
+		})
+	}
+}
+
+// A stop signal with no stop instant noted gives no instant to measure the
+// upstream's quiet against (its wake time is not the stop's): the call is not
+// recorded open at the stop after its head, and its read goes on.
+func TestRecordV2_NoStopInstantRecordsNoOpenAtStopAfterHead(t *testing.T) {
+	quietFor(t, 50*time.Millisecond)
+	a := ahAnswers[0]
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, ahWatchReq)
+	relayed(t, c.dest, ahWatchReq)
+	write(t, c.dest, c.dst, a.head)
+	relayed(t, c.app, a.head)
+	time.Sleep(200 * time.Millisecond)
+	c.mgr.NoteStop(time.Time{})
+	select {
+	case m := <-c.mocks:
+		if m.Spec.Fault != nil && m.Spec.Fault.AfterHead {
+			t.Fatalf("recorded %v with no stop instant; want no open-at-stop mock after the head", m.Spec.Fault)
+		}
+	case <-time.After(300 * time.Millisecond):
 	}
 	_ = c.end(t)
 }
