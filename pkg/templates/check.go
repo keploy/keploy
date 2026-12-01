@@ -1376,7 +1376,8 @@ func captureForValue(p Placeholder, bare bool, recorded string) string {
 // answer does not satisfy in testCase, said for both things it can mean: the
 // app issues the value anew each run, so the place that issues it must
 // capture it (named, with the edit); or the value changed on purpose, so the
-// expected value is edited or the test case re-recorded. It never says "run
+// developer is asked whether the change is intended, and only on their yes
+// is the expected value edited or the test case re-recorded. It never says "run
 // keploy normalize": normalize skips a HIGH-risk failure, and with
 // --allow-high-risk writes this run's value over the placeholder, which the
 // next run fails on. canCapture is false for a test case that cannot capture
@@ -1391,7 +1392,7 @@ func (c CheckResult) NextStep(testCase string, f Failure, canCapture bool) strin
 	if at != nil {
 		here = testCase + "/" + at.Where
 	}
-	changed := "if the value changed on purpose, edit the expected value at " + here + " or re-record the test case"
+	changed := "if the value may have changed on purpose, ask the developer whether the change is intended, and only on their yes edit the expected value at " + here + " or re-record the test case"
 	ps := Find(f.Placeholder)
 	if len(ps) != 1 {
 		return changed

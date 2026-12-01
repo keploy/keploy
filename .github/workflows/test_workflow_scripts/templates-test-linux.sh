@@ -44,7 +44,8 @@
 #      keploy report, keploy report --full, keploy report --format junit and
 #      keploy report --format json each name the place (body.id) and the
 #      reason; the logged next step says where the run's value came from and
-#      what to do if the value changed on purpose, never keploy normalize, and
+#      what to do if the value changed on purpose (ask the developer, and
+#      only on their yes edit it), never keploy normalize, and
 #      (the read-back's own request sent the id) never offers a capture there;
 #      the warning over the create's capture says to keep it.
 #   8. --update-template is ignored: the run passes and config.yaml keeps the
@@ -409,6 +410,9 @@ grep -q '"template_failures":\[{"where":"body.id","placeholder":"{{string .id}}"
 NEXT=$(grep "a template variable's place does not hold what it must" noise.log)
 echo "$NEXT" | grep "this run's value of id is what" >/dev/null || fail "the template failure's next step does not say where the run's value came from: $NEXT"
 echo "$NEXT" | grep "re-record" >/dev/null || fail "the template failure's next step does not say what to do when the value changed on purpose: $NEXT"
+# Whether a change was on purpose is the developer's call: the step asks them
+# before an expected value is edited (keploy/enterprise#3685).
+echo "$NEXT" | grep "ask the developer whether the change is intended" >/dev/null || fail "the template failure's next step edits the expected value without asking the developer: $NEXT"
 echo "$NEXT" | grep "keploy normalize" >/dev/null && fail "the template failure's next step points at keploy normalize: $NEXT"
 # The read-back's own request sent the id: a capture there would accept any
 # id and send the wrong one on, so its next step never offers one.

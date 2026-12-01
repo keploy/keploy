@@ -739,8 +739,11 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 		httpCeiling = time.Until(deadline)
 	}
 
-	if !probe.ok || probe.tcpOnly || httpCeiling <= 0 {
+	if !probe.ok || httpCeiling <= 0 {
 		return true
+	}
+	if probe.tcpOnly {
+		return gateOnGRPCServing(ctx, logger, label, ceiling, httpCeiling, probe)
 	}
 
 	hctx, cancel := context.WithTimeout(ctx, httpCeiling)
@@ -769,6 +772,141 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 			return ctx.Err() == nil
 		}
 	}
+}
+
+// gateOnGRPCServing is the second stage of the readiness gate for a gRPC test
+// set: the application answers on the address, not only something accepting
+// for it. In a Docker or compose replay, Docker's userland proxy accepts on a
+// published port before the application listens behind it, and closes each
+// connection it cannot pass on: an accept proves nothing there, and tests fired
+// on it fail with "Unavailable … broken pipe" (keploy/enterprise#3693). Past
+// its ceiling the gate warns and fires the tests, as the HTTP stage does.
+// Returns false only on context cancellation.
+func gateOnGRPCServing(ctx context.Context, logger *zap.Logger, label string, ceiling, stage time.Duration, probe httpProbeTarget) bool {
+	gctx, cancel := context.WithTimeout(ctx, stage)
+	defer cancel()
+	if err := waitForGRPCServing(gctx, probe.host, probe.port); err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		logger.Warn("app address accepted TCP but never answered an HTTP/2 connection preface within --health-poll-timeout; firing tests anyway (gRPC tests may fail with Unavailable)",
+			zap.String("gate", label),
+			zap.String("probeHost", models.HostLogName(ctx, probe.host)),
+			zap.String("probePort", probe.port),
+			zap.Duration("ceiling", ceiling),
+			zap.Error(err))
+		return true
+	}
+	logger.Debug("app readiness confirmed by an answer to an HTTP/2 connection preface",
+		zap.String("gate", label),
+		zap.String("probeHost", models.HostLogName(ctx, probe.host)),
+		zap.String("probePort", probe.port))
+	return true
+}
+
+// grpcReadinessPreface is what a gRPC client sends first: the HTTP/2
+// connection preface and an empty SETTINGS frame.
+var grpcReadinessPreface = append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 0, 0, 0x4, 0, 0, 0, 0, 0)
+
+// grpcProbeTry bounds one try of waitForGRPCServing: its dial, and its wait
+// for the first byte back.
+const grpcProbeTry = time.Second
+
+// waitForGRPCServing tries, until ctx ends, to open a connection to host:port,
+// send it the HTTP/2 connection preface, and read a byte back, or, failing
+// that, complete or be refused a TLS handshake (grpcAnswers). Any answer is
+// the application: a gRPC server answers the preface with its SETTINGS
+// frame, and one serving TLS its handshake, while Docker's userland proxy,
+// with nothing listening behind it, closes the connection without a word. It returns nil on the first
+// answer, and the last try's error when ctx ends first.
+func waitForGRPCServing(ctx context.Context, host, port string) error {
+	addr := net.JoinHostPort(host, port)
+	wait := 100 * time.Millisecond
+	var last error
+	for {
+		last = grpcAnswers(ctx, addr)
+		if last == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last try: %v)", ctx.Err(), last)
+		case <-time.After(wait):
+		}
+		if wait < time.Second {
+			wait *= 2
+		}
+	}
+}
+
+// grpcAnswers is one try of waitForGRPCServing: the plaintext preface (h2c),
+// then, when that brings no byte back, a TLS handshake, since a gRPC server
+// serving TLS (grpc-go's credentials) closes a plaintext connection
+// unanswered. So a TLS application is probed with two connections a try
+// until it answers.
+func grpcAnswers(ctx context.Context, addr string) error {
+	plainErr := grpcAnswersPlain(ctx, addr)
+	if plainErr == nil {
+		return nil
+	}
+	if err := grpcAnswersTLS(ctx, addr); err != nil {
+		return fmt.Errorf("%w; over TLS: %w", plainErr, err)
+	}
+	return nil
+}
+
+// grpcAnswersTLS opens a TLS connection to addr. A handshake that completes,
+// an alert the server sends (crypto/tls reports one received as a
+// *net.OpError whose Op is "remote error": a server that requires a client
+// certificate under TLS 1.2 refuses the handshake so), or a reply that is no
+// TLS record at all is a server answering; a connection closed or reset with
+// nothing said (Docker's userland proxy with nothing listening behind it) is
+// not. The certificate is not verified: this is a readiness probe, it sends
+// no data.
+func grpcAnswersTLS(ctx context.Context, addr string) error {
+	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	conn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}) //nolint:gosec // readiness probe: no data is sent, only whether the server answers
+	defer func() { _ = conn.Close() }()
+	err = conn.HandshakeContext(dctx)
+	var alert *net.OpError
+	var notTLS tls.RecordHeaderError
+	switch {
+	case err == nil, errors.As(err, &alert) && alert.Op == "remote error", errors.As(err, &notTLS):
+		return nil
+	}
+	return err
+}
+
+// grpcAnswersPlain sends the plaintext HTTP/2 preface and waits for a byte.
+func grpcAnswersPlain(ctx context.Context, addr string) error {
+	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	// ctx's end (keploy stopped, the application exited) ends the read at
+	// once, not at the try's deadline.
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	deadline := time.Now().Add(grpcProbeTry)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write(grpcReadinessPreface); err != nil {
+		return fmt.Errorf("send the HTTP/2 preface: %w", err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
+		return fmt.Errorf("no answer to the HTTP/2 preface: %w", err)
+	}
+	return nil
 }
 
 // waitForAccept blocks until host:port accepts a TCP connection, or ctx ends
@@ -825,7 +963,7 @@ func healthProbePathForLog(configured string) string {
 
 // httpProbeTarget is the address a recorded test case actually dials, used as
 // the target of the readiness gate (an HTTP round-trip for HTTP sets, or
-// TCP-accept only when tcpOnly is true for non-HTTP sets such as gRPC).
+// an HTTP/2-preface answer when tcpOnly is true for non-HTTP sets such as gRPC).
 type httpProbeTarget struct {
 	scheme, host, port string
 	// appPort is the app's port the test was recorded on, which port leads
@@ -833,8 +971,9 @@ type httpProbeTarget struct {
 	appPort uint16
 	ok      bool
 	// tcpOnly marks an address the set's tests dial whose kind has no
-	// HTTP round-trip to gate on (a gRPC test set): the TCP-accept stage
-	// is the whole gate.
+	// HTTP round-trip to gate on (a gRPC test set): after the TCP accept,
+	// the gate waits for an answer to an HTTP/2 connection preface
+	// (gateOnGRPCServing) instead.
 	tcpOnly bool
 	// src, when set, is where the target came from: the gate asks it again
 	// while probing, and takes the set's next target from it when the host
@@ -886,7 +1025,8 @@ func resolveTestSetProbeTarget(ctx context.Context, testCfg config.Test, testCas
 // probeTargetForSet is the readiness gate's target for a test set: the
 // round-trip probe an HTTP set's resolved target allows, or, when no reachable
 // HTTP test resolves, the first reachable non-HTTP (gRPC) target, which is
-// gated on its accepting a connection (tcpOnly).
+// gated on its accepting a connection and answering an HTTP/2 connection
+// preface (tcpOnly, gateOnGRPCServing).
 //
 // A gRPC test set has no HTTP round-trip to gate on, so resolveTestSetProbeTarget
 // answers ok=false for it and the first test would otherwise fire when --delay

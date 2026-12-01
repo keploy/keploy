@@ -912,3 +912,33 @@ func TestTheGRPCInflateBoundIsTheTestCaseSizeLimit(t *testing.T) {
 		t.Fatalf("pkg.MaxGrpcInflateBytes %d, MaxTestCaseSize %d: want one limit", pkg.MaxGrpcInflateBytes, MaxTestCaseSize)
 	}
 }
+
+// A streaming call's every message counts toward the test-case size limit,
+// on both sides: only Body was counted, so a stream of many messages, each
+// small, was captured at any size (keploy/enterprise#3692 review). A stream
+// under the limit is captured. Mutation: count Body alone again.
+func TestCaptureGRPC_CountsEveryMessageOfAStreamTowardTheLimit(t *testing.T) {
+	origHook := GRPCCaptureHook
+	defer func() { GRPCCaptureHook = origHook }()
+	GRPCCaptureHook = nil
+	chunk := strings.Repeat("a", MaxTestCaseSize/4+1)
+	stream := func(n int) *pkg.HTTP2Stream {
+		req, resp := &models.GrpcReq{}, &models.GrpcResp{}
+		var msgs []models.GrpcLengthPrefixedMessage
+		for range n {
+			msgs = append(msgs, models.GrpcLengthPrefixedMessage{MessageLength: uint32(len(chunk)), DecodedData: chunk})
+		}
+		req.SetMessages(msgs[:1])
+		resp.SetMessages(msgs)
+		return &pkg.HTTP2Stream{GRPCReq: req, GRPCResp: resp}
+	}
+	tChan := make(chan *models.TestCase, 1)
+	CaptureGRPC(context.Background(), zap.NewNop(), tChan, stream(4), 9090, false, false, models.IncomingOptions{})
+	if len(tChan) != 0 {
+		t.Fatal("a stream whose messages come to more than the test-case limit was captured")
+	}
+	CaptureGRPC(context.Background(), zap.NewNop(), tChan, stream(2), 9090, false, false, models.IncomingOptions{})
+	if len(tChan) != 1 {
+		t.Fatal("a stream under the test-case limit was not captured")
+	}
+}

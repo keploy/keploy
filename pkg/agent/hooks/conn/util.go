@@ -893,7 +893,15 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
 	// representation of the binary payload — large protobuf messages can
 	// easily exceed this threshold.
-	totalSize := len(http2Stream.GRPCReq.Body.DecodedData) + len(http2Stream.GRPCResp.Body.DecodedData)
+	// Every message of each side counts, a stream's as a unary call's: Body
+	// alone let a stream of many messages through at any size.
+	totalSize := 0
+	for _, m := range http2Stream.GRPCReq.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	for _, m := range http2Stream.GRPCResp.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
 	if totalSize > MaxTestCaseSize {
 		// The method by its path's shape and per-session tag, as an HTTP call
 		// over the limit is named by its request's: the path is the app's.
