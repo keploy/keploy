@@ -618,3 +618,134 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		_ = ln.Close()
 	}
 }
+
+func TestBindDNS_EphemeralFilterAttachErrorFailsClosedAtOnce(t *testing.T) {
+	cfg := config.New()
+	cfg.DNSPort = 0
+	di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+	di.attachErr = errors.New("socket filter attach failed")
+	p := New(zap.NewNop(), di, cfg)
+
+	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	if err == nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		t.Fatalf("expected bindDNS to fail closed on filter attach error")
+	}
+	if !errors.Is(err, errDNSFilterAttach) {
+		t.Fatalf("expected errDNSFilterAttach, got: %v", err)
+	}
+	if got := di.attachCalls.Load(); got != 1 {
+		t.Fatalf("expected filter attach error to fail on attempt 1 without retry, got %d attach calls", got)
+	}
+	if p.DNSPort != 0 {
+		t.Fatalf("expected p.DNSPort to remain 0 on filter attach error, got %d", p.DNSPort)
+	}
+}
+
+func TestBindDNS_EphemeralSkipsProxyAndAgentPorts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		assignOwn func(p *Proxy, port uint32)
+	}{
+		{
+			name:      "proxy_port",
+			assignOwn: func(p *Proxy, port uint32) { p.Port = port },
+		},
+		{
+			name:      "agent_port",
+			assignOwn: func(p *Proxy, port uint32) { p.agentPort = port },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Allocate and immediately release a port so its TCP side is FREE:
+			// only the p.Port / p.agentPort conflict guard rejects attempt 1.
+			ln, err := net.Listen("tcp", ":0")
+			if err != nil {
+				t.Fatalf("listen tcp :0: %v", err)
+			}
+			ownPort := uint32(ln.Addr().(*net.TCPAddr).Port)
+			_ = ln.Close()
+
+			cfg := config.New()
+			cfg.DNSPort = 0
+			di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+			p := New(zap.NewNop(), di, cfg)
+			tc.assignOwn(p, ownPort)
+
+			var udp4Calls atomic.Int32
+			p.listenDNSPacket = func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+				if network == "udp4" && udp4Calls.Add(1) == 1 {
+					addr = fmt.Sprintf("127.0.0.1:%d", ownPort)
+				}
+				return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+			}
+
+			udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+			if err != nil {
+				t.Fatalf("bindDNS failed skipping %s %d: %v", tc.name, ownPort, err)
+			}
+			defer func() {
+				if udpConn != nil {
+					_ = udpConn.Close()
+				}
+				if udp6Conn != nil {
+					_ = udp6Conn.Close()
+				}
+				if tcpLn != nil {
+					_ = tcpLn.Close()
+				}
+			}()
+
+			if p.DNSPort == 0 || p.DNSPort == ownPort {
+				t.Fatalf("expected ephemeral DNSPort != %d, got %d", ownPort, p.DNSPort)
+			}
+			if got := udp4Calls.Load(); got < 2 {
+				t.Fatalf("expected retry past %s %d, got %d udp4 attempts", tc.name, ownPort, got)
+			}
+			// Rejected attempt-1 UDP socket must have been closed.
+			checkPC, lerr := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", ownPort))
+			if lerr != nil {
+				t.Fatalf("rejected udp4 socket on %s %d leaked: %v", tc.name, ownPort, lerr)
+			}
+			_ = checkPC.Close()
+		})
+	}
+}
+
+func TestBindDNS_EphemeralCancelledContext(t *testing.T) {
+	cfg := config.New()
+	cfg.DNSPort = 0
+	di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+	p := New(zap.NewNop(), di, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	udpConn, udp6Conn, tcpLn, err := p.bindDNS(ctx)
+	if err == nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		t.Fatalf("expected bindDNS to fail immediately on cancelled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if got := di.attachCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 attach calls on cancelled context, got %d", got)
+	}
+}

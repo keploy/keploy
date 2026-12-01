@@ -600,7 +600,8 @@ func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, n
 
 // bindDNS binds the DNS servers' UDP and TCP sockets on one port: p.DNSPort,
 // or, when p.DNSPort is 0, an OS-assigned ephemeral port free for both UDP and
-// TCP; or, where another socket holds a configured port and the port may move
+// TCP (SetPortMover applies only to a configured, non-zero p.DNSPort); or,
+// where another socket holds a configured port and the port may move
 // (SetPortMover), a free one. They bind it alone (no SO_REUSEPORT): with it, a
 // second agent bound the same port beside the first, and the kernel then shared
 // each one's DNS queries between the two. The UDP listeners always bind the
