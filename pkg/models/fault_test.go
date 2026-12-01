@@ -37,6 +37,8 @@ func TestFaultValidate(t *testing.T) {
 		{"timeout of an app that ended its side first", Fault{Kind: FaultTimeout, AppEndedFirst: true}, ""},
 		{"timeout after the head, of an app that ended its side first", Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 3, AppEndedFirst: true}, ""},
 		{"timeout open at stop", Fault{Kind: FaultTimeout, OpenAtStop: true}, ""},
+		{"timeout open at stop after the head", Fault{Kind: FaultTimeout, AfterHead: true, OpenAtStop: true}, ""},
+		{"timeout open at stop after the head and part of the body", Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 5, OpenAtStop: true}, ""},
 
 		{"no kind", Fault{}, "no kind"},
 		{"unknown kind", Fault{Kind: "tls_alert"}, "upgrade keploy"},
@@ -71,7 +73,6 @@ func TestFaultValidate(t *testing.T) {
 		{"truncate open at stop", Fault{Kind: FaultTruncate, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
 		{"stopped reading open at stop", Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
 		{"delay open at stop", Fault{Kind: FaultDelay, Delay: time.Second, OpenAtStop: true}, "open_at_stop"},
-		{"timeout open at stop after the head", Fault{Kind: FaultTimeout, AfterHead: true, OpenAtStop: true}, "open_at_stop"},
 		{"timeout open at stop and app ended first", Fault{Kind: FaultTimeout, AppEndedFirst: true, OpenAtStop: true}, "open_at_stop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
