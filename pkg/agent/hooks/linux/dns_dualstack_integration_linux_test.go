@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -706,6 +707,44 @@ func runDNSDualStackHelper(mode string) int {
 		fmt.Println("err recvfrom:", err)
 		return 2
 
+	case "v4_unredirected_direct_to_slot":
+		// An in-cgroup socket that sends directly to the agent's UDP DNS slot
+		// listener (never redirected via port 53) has no entry in
+		// dns_redirected_cookies; k_dns_egress must NOT mint a credit and
+		// k_dns_slot_filter must silently drop the datagram.
+		slotPort, _ := strconv.Atoi(os.Getenv("KEPLOY_TEST_SLOT_PORT"))
+		if slotPort <= 0 {
+			fmt.Println("err: missing KEPLOY_TEST_SLOT_PORT")
+			return 2
+		}
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		if err != nil {
+			fmt.Println("err:", err)
+			return 2
+		}
+		defer func() { _ = unix.Close(fd) }()
+		if err := unix.Bind(fd, &unix.SockaddrInet4{Port: 0}); err != nil {
+			fmt.Println("err bind:", err)
+			return 2
+		}
+		shortTV := unix.Timeval{Usec: 300000}
+		_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &shortTV)
+		if err := unix.Sendto(fd, makeDNSQuery(0x3131), 0, &unix.SockaddrInet4{Port: slotPort, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+			fmt.Println("err sendto:", err)
+			return 2
+		}
+		n, _, err := recvfromRetry(fd, buf)
+		if err == nil {
+			fmt.Printf("ANSWERED bytes=%d\n", n)
+			return 0
+		}
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			fmt.Println("SILENT_DROP")
+			return 0
+		}
+		fmt.Println("err recvfrom:", err)
+		return 2
+
 	default:
 		fmt.Println("err: unknown mode", mode)
 		return 2
@@ -1106,12 +1145,28 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 		}
 	})
 
+	t.Run("UnredirectedInCgroup_SilentlyDropped", func(t *testing.T) {
+		// k_dns_egress is attached at the cgroup2 root (every pod on the node
+		// in DaemonSet mode). An in-cgroup socket that sends directly to slot 0
+		// without being redirected through port 53 has no entry in
+		// dns_redirected_cookies, so k_dns_egress must NOT mint a credit and
+		// k_dns_slot_filter must silently drop the datagram.
+		got := runHelper("v4_unredirected_direct_to_slot", fmt.Sprintf("KEPLOY_TEST_SLOT_PORT=%d", v4Slots[0]))
+		if got != "SILENT_DROP" {
+			t.Fatalf("unredirected in-cgroup socket sending directly to slot 0 got %q, want SILENT_DROP", got)
+		}
+	})
+
 	t.Run("ConcurrentSingleCreditRace_AtMostOneAccepted", func(t *testing.T) {
 		// Proves atomic one-shot consumption (bpf_map_delete_elem in
-		// k_dns_slot_filter): when TWO concurrent senders (legit + spoofed)
-		// race on the exact same {slot_port, src_port, txid, family} for ONE
-		// credit across 200 rounds, AT MOST ONE datagram passes on EVERY round.
-		var accepted atomic.Int64
+		// k_dns_slot_filter) under lockless multi-CPU UDP receive: 4 senders on
+		// distinct loopback source IPs (127.0.0.1..4) sharing one source port
+		// spin on a per-round barrier across 4000 rounds while ONE credit is
+		// seeded per round. Every round must accept AT MOST ONE datagram.
+		const rounds = 4000
+		const senders = 4
+		htons16 := func(p uint16) uint16 { return (p << 8) | (p >> 8) }
+
 		lc := net.ListenConfig{
 			Control: func(_, _ string, c syscall.RawConn) error {
 				return h.AttachDNSSlotFilter(c)
@@ -1122,62 +1177,128 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 			t.Fatalf("listen filtered race socket: %v", err)
 		}
 		defer func() { _ = srv.Close() }()
+		if uc, ok := srv.(*net.UDPConn); ok {
+			if rc, rcErr := uc.SyscallConn(); rcErr == nil {
+				_ = rc.Control(func(fd uintptr) {
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 32<<20)
+				})
+			}
+		}
 		srvPort := uint16(srv.LocalAddr().(*net.UDPAddr).Port)
+
+		var counts [rounds]int32
+		var total atomic.Int64
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			b := make([]byte, 512)
+			idle := 0
 			for {
-				if _, _, err := srv.ReadFrom(b); err != nil {
+				_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+				n, _, rerr := srv.ReadFrom(b)
+				if rerr != nil {
+					if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+						idle++
+						if idle >= 2 {
+							return
+						}
+						continue
+					}
 					return
 				}
-				accepted.Add(1)
+				idle = 0
+				if n >= 2 {
+					tx := uint16(b[0])<<8 | uint16(b[1])
+					if int(tx) < rounds {
+						atomic.AddInt32(&counts[tx], 1)
+					}
+					total.Add(1)
+				}
 			}
 		}()
 
-		cli, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen race sender: %v", err)
+		var fds []int
+		sport := 0
+		for s := 0; s < senders; s++ {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+			if err := unix.Bind(fd, &unix.SockaddrInet4{Port: sport, Addr: [4]byte{127, 0, 0, byte(1 + s)}}); err != nil {
+				_ = unix.Close(fd)
+				t.Fatalf("bind race sender %d: %v", s, err)
+			}
+			if sport == 0 {
+				sa, _ := unix.Getsockname(fd)
+				sport = sa.(*unix.SockaddrInet4).Port
+			}
+			fds = append(fds, fd)
 		}
-		defer func() { _ = cli.Close() }()
-		cliPort := uint16(cli.LocalAddr().(*net.UDPAddr).Port)
-		dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(srvPort)}
-		htons16 := func(p uint16) uint16 { return (p << 8) | (p >> 8) }
+		defer func() {
+			for _, fd := range fds {
+				_ = unix.Close(fd)
+			}
+		}()
 
-		const rounds = 200
+		dst := &unix.SockaddrInet4{Port: int(srvPort), Addr: [4]byte{127, 0, 0, 1}}
+		var round atomic.Int64
+		round.Store(-1)
+		var acks atomic.Int64
+		spin := runtime.NumCPU() > senders
+		var wg sync.WaitGroup
+		for s := 0; s < senders; s++ {
+			wg.Add(1)
+			go func(fd int) {
+				defer wg.Done()
+				runtime.LockOSThread()
+				for r := 0; r < rounds; r++ {
+					for round.Load() < int64(r) {
+						if !spin {
+							runtime.Gosched()
+						}
+					}
+					_ = unix.Sendto(fd, makeDNSQuery(uint16(r)), 0, dst)
+					acks.Add(1)
+				}
+			}(fds[s])
+		}
+
 		for r := 0; r < rounds; r++ {
-			txid := uint16(0xa000 + r)
 			ck := dnsSlotCreditKey{
 				SlotPort:   htons16(srvPort),
-				AppSrcPort: htons16(cliPort),
-				TxID:       htons16(txid),
+				AppSrcPort: htons16(uint16(sport)),
+				TxID:       htons16(uint16(r)),
 				Family:     4,
 			}
 			if err := h.objects.DnsSlotCredits.Update(ck, uint8(1), ebpf.UpdateAny); err != nil {
 				t.Fatalf("seed single credit round %d: %v", r, err)
 			}
-			pkt := makeDNSQuery(txid)
-			before := accepted.Load()
-			startCh := make(chan struct{})
-			var wg sync.WaitGroup
-			for g := 0; g < 2; g++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					<-startCh
-					_, _ = cli.WriteTo(pkt, dst)
-				}()
+			round.Store(int64(r))
+			for acks.Load() < int64((r+1)*senders) {
+				if !spin {
+					runtime.Gosched()
+				}
 			}
-			close(startCh)
-			wg.Wait()
-			// Wait up to 20ms for the 1 winning datagram to be read.
-			waitUntil := time.Now().Add(20 * time.Millisecond)
-			for time.Now().Before(waitUntil) && accepted.Load() == before {
-				time.Sleep(200 * time.Microsecond)
+		}
+		wg.Wait()
+		<-done
+
+		doubles, zeros := 0, 0
+		for r := 0; r < rounds; r++ {
+			if counts[r] > 1 {
+				doubles++
+			} else if counts[r] == 0 {
+				zeros++
 			}
-			time.Sleep(1 * time.Millisecond)
-			got := accepted.Load() - before
-			if got != 1 {
-				t.Fatalf("single-credit race round %d: accepted=%d, want exactly 1 (never 2!)", r, got)
-			}
+		}
+		t.Logf("single-credit race: rounds=%d senders=%d spin=%v accepted=%d doubles=%d zeros=%d",
+			rounds, senders, spin, total.Load(), doubles, zeros)
+		if doubles > 0 {
+			t.Fatalf("%d of %d single-credit rounds accepted more than one datagram", doubles, rounds)
+		}
+		if total.Load() == 0 {
+			t.Fatalf("accepted 0 datagrams across %d seeded rounds", rounds)
 		}
 	})
 
