@@ -23,8 +23,7 @@
 #   E4: Replay E1's set under KEPLOY_PROVEN=1: both tests PASS.
 #   E5: Replay E1's set with --remove-unused-mocks: both tests PASS and the
 #       open-at-stop watch mock is kept; a second plain replay also PASSes.
-#   E8: (both binaries this checkout's build) The watch's upstream sends its
-#       response head at once (200, chunked)
+#   E8: The watch's upstream sends its response head at once (200, chunked)
 #       and holds the body (dep -watch-sends-head). The watch stays held for
 #       more than openAtStopAfterHeadQuiet (2s) before the stop. Assert
 #       mocks.yaml has the watch mock with fault {kind: timeout, open_at_stop:
@@ -39,10 +38,11 @@
 #       /status poll is answered 200 (never held by the open-at-stop mock) and
 #       both /hello tests PASS.
 #
-# Matrix: E1-E7 run in every record/replay pairing. E8 runs only when both
-# binaries are this checkout's build: a released recorder before the fix does
-# not record a watch held after its head, and a released replayer before it
-# (v3.7.39) refuses its open_at_stop + after_head mock.
+# Matrix: E1-E8 run in every record/replay pairing. E8 needs the fix on both
+# sides, so it fails with a release that lacks it: a released recorder before
+# the fix leaves the watch out (no after-head mock), and a released replayer
+# before it (v3.7.39) refuses its open_at_stop + after_head mock (the watch is
+# a 502 and the app exits).
 #
 # Ports: 8099 (app), 9099 (dep), overridable via APP_PORT / DEP_PORT.
 # Env: RECORD_BIN, REPLAY_BIN, WORK.
@@ -72,14 +72,6 @@ fail() {
     FAIL=$((FAIL + 1))
 }
 
-# built_here <bin>: whether bin is this checkout's build (download-binary's
-# build or build-no-race), not a release.
-built_here() {
-    case "$1" in
-        */build/keploy | */build-no-race/keploy) return 0 ;;
-    esac
-    return 1
-}
 
 WORK_OWNED=0
 if [ -z "${WORK:-}" ]; then
@@ -508,67 +500,63 @@ check_no_race "E5"
 # E8: The watch's upstream sends its head at once and holds the body:
 #     recorded open at the stop after its head, held on replay
 # ---------------------------------------------------------------------------
-if ! built_here "$RECORD_BIN" || ! built_here "$REPLAY_BIN"; then
-    echo "::notice::E8: skipped: it needs this checkout's build to record and to replay a watch held after its head (record: $RECORD_BIN, replay: $REPLAY_BIN)"
+echo "== E8: watch head sent, body held at stop (open_at_stop + after_head) =="
+mkdir -p "$WORK/e8" && cd "$WORK/e8" || exit 1
+rm -f keploy.yml
+DEP_CMD_PLAIN="$DEP_CMD"
+DEP_CMD="$DEP_CMD_PLAIN -watch-sends-head"
+# Hold the watch well past openAtStopAfterHeadQuiet (2s) before the stop.
+record_scenario "E8" "$APP_BASE_CMD" 0 4
+DEP_CMD="$DEP_CMD_PLAIN"
+grep -q 'dep: watch head sent' dep.log 2>/dev/null || fail "E8: dep never sent a watch head (is -watch-sends-head wired?)"
+
+E8_MOCKS="keploy/test-set-0/mocks.yaml"
+E8_SUMMARY="open when the recording stopped: upstream sent the head and 0 body bytes, held until the application closed, as recorded"
+if [ ! -f "$E8_MOCKS" ]; then
+    fail "E8: mocks.yaml not found after recording"
 else
-    echo "== E8: watch head sent, body held at stop (open_at_stop + after_head) =="
-    mkdir -p "$WORK/e8" && cd "$WORK/e8" || exit 1
-    rm -f keploy.yml
-    DEP_CMD_PLAIN="$DEP_CMD"
-    DEP_CMD="$DEP_CMD_PLAIN -watch-sends-head"
-    # Hold the watch well past openAtStopAfterHeadQuiet (2s) before the stop.
-    record_scenario "E8" "$APP_BASE_CMD" 0 4
-    DEP_CMD="$DEP_CMD_PLAIN"
-    grep -q 'dep: watch head sent' dep.log 2>/dev/null || fail "E8: dep never sent a watch head (is -watch-sends-head wired?)"
-
-    E8_MOCKS="keploy/test-set-0/mocks.yaml"
-    E8_SUMMARY="open when the recording stopped: upstream sent the head and 0 body bytes, held until the application closed, as recorded"
-    if [ ! -f "$E8_MOCKS" ]; then
-        fail "E8: mocks.yaml not found after recording"
-    else
-        e8_watch="$(count_mocks "$E8_MOCKS" '((.spec.req.url // "") | test("watch=true")) and .spec.fault.kind == "timeout" and .spec.fault.open_at_stop == true and .spec.fault.after_head == true and (.spec.resp.status_code // 0) == 200')"
-        echo "E8: recorded watch=true open-at-stop after-head mocks: $e8_watch"
-        [ "$e8_watch" -ge 1 ] || {
-            fail "E8: mocks.yaml missing watch=true mock with fault {kind: timeout, open_at_stop: true, after_head: true} and a 200 head"
-            grep -nE 'left out|not recorded as a mock' record.log | tail -10
-            cat "$E8_MOCKS"
-        }
-    fi
-
-    if replay_expect_pass "E8" "e8-replay" "$APP_BASE_CMD"; then
-        if ! grep -qF "$E8_SUMMARY" e8-replay.log; then
-            fail "E8: replay log missing after-head open-at-stop summary line: '$E8_SUMMARY'"
-            grep -nE 'fault|open when|served a mock' e8-replay.log | tail -20
-        else
-            echo "E8: PASS (watch head replayed, then held)"
-        fi
-    fi
-    check_no_race "E8"
-
-    echo "== E8b: replay E8's set with KEPLOY_PROVEN=1 =="
-    mkdir -p "$WORK/e8-proven" && cd "$WORK/e8-proven" || exit 1
-    rm -rf keploy keploy.yml
-    cp -a "$WORK/e8/keploy" ./keploy
-    rm -rf keploy/reports
-    before="$(newest_run)"
-    bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
-        -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
-        --generateGithubActions=false --disable-tele >e8-proven-replay.log 2>&1 </dev/null
-    E8B_RC=$?
-    own
-    if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
-        fail "E8b: keploy test wrote no report (rc=$E8B_RC)"
-        tail -40 e8-proven-replay.log
-    elif [ "$E8B_RC" -ne 0 ] || [ "$(set_status)" != PASSED ] || [ "$(set_success)" != 2 ] || [ "$(set_failure)" != 0 ]; then
-        fail "E8b: KEPLOY_PROVEN=1 replay failed (rc=$E8B_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
-        tail -40 e8-proven-replay.log
-    elif grep -q 'FATAL:' e8-proven-replay.log; then
-        fail "E8b: app logged FATAL under KEPLOY_PROVEN=1"
-    else
-        echo "E8b: PASS (KEPLOY_PROVEN=1 replay passed 2/2)"
-    fi
-    check_no_race "E8b"
+    e8_watch="$(count_mocks "$E8_MOCKS" '((.spec.req.url // "") | test("watch=true")) and .spec.fault.kind == "timeout" and .spec.fault.open_at_stop == true and .spec.fault.after_head == true and (.spec.resp.status_code // 0) == 200')"
+    echo "E8: recorded watch=true open-at-stop after-head mocks: $e8_watch"
+    [ "$e8_watch" -ge 1 ] || {
+        fail "E8: mocks.yaml missing watch=true mock with fault {kind: timeout, open_at_stop: true, after_head: true} and a 200 head"
+        grep -nE 'left out|not recorded as a mock' record.log | tail -10
+        cat "$E8_MOCKS"
+    }
 fi
+
+if replay_expect_pass "E8" "e8-replay" "$APP_BASE_CMD"; then
+    if ! grep -qF "$E8_SUMMARY" e8-replay.log; then
+        fail "E8: replay log missing after-head open-at-stop summary line: '$E8_SUMMARY'"
+        grep -nE 'fault|open when|served a mock' e8-replay.log | tail -20
+    else
+        echo "E8: PASS (watch head replayed, then held)"
+    fi
+fi
+check_no_race "E8"
+
+echo "== E8b: replay E8's set with KEPLOY_PROVEN=1 =="
+mkdir -p "$WORK/e8-proven" && cd "$WORK/e8-proven" || exit 1
+rm -rf keploy keploy.yml
+cp -a "$WORK/e8/keploy" ./keploy
+rm -rf keploy/reports
+before="$(newest_run)"
+bounded 180 sudo env PATH="$PATH" "${SUDO_ENV[@]}" KEPLOY_PROVEN=1 "$REPLAY_BIN" test \
+    -c "$APP_BASE_CMD" --delay 3 --api-timeout 10 \
+    --generateGithubActions=false --disable-tele >e8-proven-replay.log 2>&1 </dev/null
+E8B_RC=$?
+own
+if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
+    fail "E8b: keploy test wrote no report (rc=$E8B_RC)"
+    tail -40 e8-proven-replay.log
+elif [ "$E8B_RC" -ne 0 ] || [ "$(set_status)" != PASSED ] || [ "$(set_success)" != 2 ] || [ "$(set_failure)" != 0 ]; then
+    fail "E8b: KEPLOY_PROVEN=1 replay failed (rc=$E8B_RC, status=$(set_status), success=$(set_success), failure=$(set_failure))"
+    tail -40 e8-proven-replay.log
+elif grep -q 'FATAL:' e8-proven-replay.log; then
+    fail "E8b: app logged FATAL under KEPLOY_PROVEN=1"
+else
+    echo "E8b: PASS (KEPLOY_PROVEN=1 replay passed 2/2)"
+fi
+check_no_race "E8b"
 
 # ---------------------------------------------------------------------------
 # E7: Answered + open-at-stop twin (GET /status every 200ms)
