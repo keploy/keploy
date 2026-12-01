@@ -15,25 +15,27 @@ import (
 )
 
 type wireLogEvent struct {
-	name         string
-	kind         string
-	phase        string
-	writtenBytes int64
-	wireDigest   string
-	complete     bool
+	name               string
+	kind               string
+	phase              string
+	writtenBytes       int64
+	wireDigest         string
+	complete           bool
+	incompleteAttempts int
+	furtherSuppressed  bool
 }
 
 // stubStartupTracker mirrors MockManager's StartupServeTracker contract
-// (in-flight claim, permanent seal on complete=true, bounded incomplete logs
-// up to maxIncomplete while releasing in-flight so a later retry can log
-// complete=true).
+// (concurrent unsealed tees allowed, first complete=true permanently seals
+// while reporting total incomplete_attempts, bounded incomplete logs up to
+// maxIncomplete with further_incomplete_suppressed on the cap line while
+// continuing to count suppressed failures).
 type stubStartupTracker struct {
 	integrations.MockMemDb
 	mu            sync.Mutex
 	phase         string
 	maxIncomplete int
 	completed     map[string]struct{}
-	inFlight      map[string]struct{}
 	incomplete    map[string]int
 	events        []wireLogEvent
 }
@@ -43,7 +45,6 @@ func newStubStartupTracker(phase string, maxIncomplete int) *stubStartupTracker 
 		phase:         phase,
 		maxIncomplete: maxIncomplete,
 		completed:     make(map[string]struct{}),
-		inFlight:      make(map[string]struct{}),
 		incomplete:    make(map[string]int),
 	}
 }
@@ -54,32 +55,39 @@ func (s *stubStartupTracker) ClaimStartupWireLog(name string) (string, bool) {
 	if _, done := s.completed[name]; done {
 		return "", false
 	}
-	if _, active := s.inFlight[name]; active {
-		return "", false
-	}
-	s.inFlight[name] = struct{}{}
 	return s.phase, true
 }
 
 func (s *stubStartupTracker) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.inFlight, name)
+	if _, done := s.completed[name]; done {
+		return
+	}
+	incompleteAttempts := 0
+	furtherSuppressed := false
 	if complete {
 		s.completed[name] = struct{}{}
+		incompleteAttempts = s.incomplete[name]
 	} else {
-		if s.incomplete[name] >= s.maxIncomplete {
+		n := s.incomplete[name] + 1
+		s.incomplete[name] = n
+		incompleteAttempts = n
+		if n == s.maxIncomplete {
+			furtherSuppressed = true
+		} else if n > s.maxIncomplete {
 			return
 		}
-		s.incomplete[name]++
 	}
 	s.events = append(s.events, wireLogEvent{
-		name:         name,
-		kind:         kind,
-		phase:        phase,
-		writtenBytes: writtenBytes,
-		wireDigest:   wireDigest,
-		complete:     complete,
+		name:               name,
+		kind:               kind,
+		phase:              phase,
+		writtenBytes:       writtenBytes,
+		wireDigest:         wireDigest,
+		complete:           complete,
+		incompleteAttempts: incompleteAttempts,
+		furtherSuppressed:  furtherSuppressed,
 	})
 }
 
@@ -156,10 +164,12 @@ func TestStartupWireTee_IncompleteReleaseAndBoundedRetry(t *testing.T) {
 			t.Fatalf("got %d wire log events, want 2: %+v", len(tracker.events), tracker.events)
 		}
 		ev0, ev1 := tracker.events[0], tracker.events[1]
-		if ev0.complete || ev0.writtenBytes != 1500 || ev0.wireDigest != testWireDigest(payload[:1500]) {
+		if ev0.complete || ev0.writtenBytes != 1500 || ev0.wireDigest != testWireDigest(payload[:1500]) ||
+			ev0.incompleteAttempts != 1 || ev0.furtherSuppressed {
 			t.Fatalf("event[0] mismatch: %+v", ev0)
 		}
-		if !ev1.complete || ev1.writtenBytes != int64(len(payload)) || ev1.wireDigest != testWireDigest(payload) {
+		if !ev1.complete || ev1.writtenBytes != int64(len(payload)) || ev1.wireDigest != testWireDigest(payload) ||
+			ev1.incompleteAttempts != 1 || ev1.furtherSuppressed {
 			t.Fatalf("event[1] mismatch: %+v", ev1)
 		}
 	})
@@ -180,7 +190,7 @@ func TestStartupWireTee_IncompleteReleaseAndBoundedRetry(t *testing.T) {
 			t.Fatalf("5 consecutive resets emitted %d events, want 3", len(tracker.events))
 		}
 
-		// 6th serve succeeds -> must claim and emit complete=true!
+		// 6th serve succeeds -> must claim and emit complete=true with full count 5!
 		cGood := &stubWriteConn{}
 		teeGood, wGood := beginStartupWireTee(tracker, cGood, stub)
 		if teeGood == nil {
@@ -201,13 +211,56 @@ func TestStartupWireTee_IncompleteReleaseAndBoundedRetry(t *testing.T) {
 			t.Fatalf("got %d total events, want 4 (3 incomplete + 1 complete): %+v", len(tracker.events), tracker.events)
 		}
 		for i := 0; i < 3; i++ {
-			if tracker.events[i].complete || tracker.events[i].writtenBytes != 1200 {
-				t.Fatalf("event[%d] mismatch: %+v", i, tracker.events[i])
+			ev := tracker.events[i]
+			wantSuppressed := i == 2
+			if ev.complete || ev.writtenBytes != 1200 || ev.incompleteAttempts != i+1 || ev.furtherSuppressed != wantSuppressed {
+				t.Fatalf("event[%d] mismatch: %+v", i, ev)
 			}
 		}
 		last := tracker.events[3]
-		if !last.complete || last.writtenBytes != int64(len(payload)) || last.wireDigest != testWireDigest(payload) {
+		if !last.complete || last.writtenBytes != int64(len(payload)) || last.wireDigest != testWireDigest(payload) ||
+			last.incompleteAttempts != 5 || last.furtherSuppressed {
 			t.Fatalf("final complete event mismatch: %+v", last)
+		}
+	})
+
+	t.Run("overlap_fail_then_concurrent_success_logs_and_seals", func(t *testing.T) {
+		tracker := newStubStartupTracker("boot", 3)
+
+		cA := &stubWriteConn{maxWrite: 1500, failErr: errors.New("connection reset by peer")}
+		cB := &stubWriteConn{}
+		cC := &stubWriteConn{}
+
+		teeA, wA := beginStartupWireTee(tracker, cA, stub)
+		teeB, wB := beginStartupWireTee(tracker, cB, stub)
+		teeC, wC := beginStartupWireTee(tracker, cC, stub)
+		if teeA == nil || teeB == nil || teeC == nil {
+			t.Fatalf("expected all concurrent unsealed serves to tee: A=%v B=%v C=%v", teeA != nil, teeB != nil, teeC != nil)
+		}
+
+		_, _ = wA.Write(payload)
+		teeA.finish(false)
+
+		if _, err := wB.Write(payload); err != nil {
+			t.Fatalf("B write failed: %v", err)
+		}
+		teeB.finish(true)
+
+		// C finishes after B sealed: must emit zero duplicate events.
+		if _, err := wC.Write(payload); err != nil {
+			t.Fatalf("C write failed: %v", err)
+		}
+		teeC.finish(true)
+
+		if len(tracker.events) != 2 {
+			t.Fatalf("got %d events, want 2 (A incomplete + B complete): %+v", len(tracker.events), tracker.events)
+		}
+		if tracker.events[0].complete || tracker.events[0].incompleteAttempts != 1 {
+			t.Fatalf("event[0] mismatch: %+v", tracker.events[0])
+		}
+		if !tracker.events[1].complete || tracker.events[1].incompleteAttempts != 1 ||
+			tracker.events[1].writtenBytes != int64(len(payload)) || tracker.events[1].wireDigest != testWireDigest(payload) {
+			t.Fatalf("event[1] mismatch: %+v", tracker.events[1])
 		}
 	})
 }

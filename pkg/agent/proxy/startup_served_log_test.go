@@ -794,9 +794,13 @@ func TestStartupWireLog_HTTP1_PartialWriteResetLogsCompleteFalse(t *testing.T) {
 	}
 	c := entries[0].ContextMap()
 	if c["name"] != "mock-boot-reset" || c["complete"] != false ||
-		c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(gotPartial) {
-		t.Fatalf("partial reset log mismatch: got %+v, want complete=false written_bytes=%d wire_digest=%s",
+		c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(gotPartial) ||
+		c["incomplete_attempts"] != int64(1) {
+		t.Fatalf("partial reset log mismatch: got %+v, want complete=false written_bytes=%d wire_digest=%s incomplete_attempts=1",
 			c, cutAt, sha256Prefixed(gotPartial))
+	}
+	if _, hasSuppressed := c["further_incomplete_suppressed"]; hasSuppressed {
+		t.Fatalf("first incomplete write unexpectedly set further_incomplete_suppressed: %+v", c)
 	}
 }
 
@@ -1119,14 +1123,19 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 				}
 				c0 := entries[0].ContextMap()
 				if c0["name"] != m.Name || c0["phase"] != "boot" || c0["complete"] != false ||
-					c0["written_bytes"] != int64(cutAt) || c0["wire_digest"] != sha256Prefixed(partialWire) {
-					t.Fatalf("first (reset) log mismatch: got %+v, want complete=false written_bytes=%d digest=%s",
+					c0["written_bytes"] != int64(cutAt) || c0["wire_digest"] != sha256Prefixed(partialWire) ||
+					c0["incomplete_attempts"] != int64(1) {
+					t.Fatalf("first (reset) log mismatch: got %+v, want complete=false written_bytes=%d digest=%s incomplete_attempts=1",
 						c0, cutAt, sha256Prefixed(partialWire))
+				}
+				if _, hasSuppressed := c0["further_incomplete_suppressed"]; hasSuppressed {
+					t.Fatalf("first (reset) log unexpectedly set further_incomplete_suppressed: %+v", c0)
 				}
 				c1 := entries[1].ContextMap()
 				if c1["name"] != m.Name || c1["phase"] != "boot" || c1["complete"] != true ||
-					c1["written_bytes"] != int64(len(fullWire)) || c1["wire_digest"] != sha256Prefixed(fullWire) {
-					t.Fatalf("second (retry) log mismatch: got %+v, want complete=true written_bytes=%d digest=%s",
+					c1["written_bytes"] != int64(len(fullWire)) || c1["wire_digest"] != sha256Prefixed(fullWire) ||
+					c1["incomplete_attempts"] != int64(1) {
+					t.Fatalf("second (retry) log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=1",
 						c1, len(fullWire), sha256Prefixed(fullWire))
 				}
 			})
@@ -1162,21 +1171,30 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 				for i := 0; i < 3; i++ {
 					c := entries[i].ContextMap()
 					if c["name"] != m.Name || c["complete"] != false ||
-						c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(partialWire) {
+						c["written_bytes"] != int64(cutAt) || c["wire_digest"] != sha256Prefixed(partialWire) ||
+						c["incomplete_attempts"] != int64(i+1) {
 						t.Fatalf("incomplete log[%d] mismatch: %+v", i, c)
+					}
+					if i == 2 {
+						if c["further_incomplete_suppressed"] != true {
+							t.Fatalf("cap incomplete log[%d] missing further_incomplete_suppressed=true: %+v", i, c)
+						}
+					} else if _, hasSuppressed := c["further_incomplete_suppressed"]; hasSuppressed {
+						t.Fatalf("pre-cap incomplete log[%d] unexpectedly set further_incomplete_suppressed: %+v", i, c)
 					}
 				}
 				cFinal := entries[3].ContextMap()
 				if cFinal["name"] != m.Name || cFinal["phase"] != "boot" || cFinal["complete"] != true ||
-					cFinal["written_bytes"] != int64(len(fullWire)) || cFinal["wire_digest"] != sha256Prefixed(fullWire) {
-					t.Fatalf("final complete log mismatch: got %+v, want complete=true written_bytes=%d digest=%s",
+					cFinal["written_bytes"] != int64(len(fullWire)) || cFinal["wire_digest"] != sha256Prefixed(fullWire) ||
+					cFinal["incomplete_attempts"] != int64(5) {
+					t.Fatalf("final complete log mismatch: got %+v, want complete=true written_bytes=%d digest=%s incomplete_attempts=5",
 						cFinal, len(fullWire), sha256Prefixed(fullWire))
 				}
 			})
 		})
 	}
 
-	t.Run("concurrent_inflight_dedup_and_reset_clears_state", func(t *testing.T) {
+	t.Run("concurrent_unsealed_overlap_and_reset_clears_state", func(t *testing.T) {
 		core, logs := observer.New(zap.InfoLevel)
 		logger := zap.New(core)
 
@@ -1184,29 +1202,35 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 		t.Cleanup(mm.Close)
 		mm.bootPhase.Store(true)
 
-		phase, ok := mm.ClaimStartupWireLog("mock-conc")
-		if !ok || phase != startupPhaseBoot {
-			t.Fatalf("initial ClaimStartupWireLog got (%q, %v), want (%q, true)", phase, ok, startupPhaseBoot)
+		phaseA, okA := mm.ClaimStartupWireLog("mock-conc")
+		if !okA || phaseA != startupPhaseBoot {
+			t.Fatalf("first ClaimStartupWireLog got (%q, %v), want (%q, true)", phaseA, okA, startupPhaseBoot)
 		}
-		// Second concurrent claim while first write is in flight must be rejected.
-		if _, ok2 := mm.ClaimStartupWireLog("mock-conc"); ok2 {
-			t.Fatal("concurrent ClaimStartupWireLog succeeded while first write was in flight")
+		// Second concurrent claim while first write is still in flight must also
+		// tee so an overlapping good write is logged if the first resets.
+		phaseB, okB := mm.ClaimStartupWireLog("mock-conc")
+		if !okB || phaseB != startupPhaseBoot {
+			t.Fatalf("concurrent ClaimStartupWireLog got (%q, %v), want (%q, true)", phaseB, okB, startupPhaseBoot)
 		}
-		// Failing the first write releases the in-flight claim.
-		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phase, 2048, "sha256:part", false)
-		phase2, okRetry := mm.ClaimStartupWireLog("mock-conc")
-		if !okRetry || phase2 != startupPhaseBoot {
-			t.Fatalf("retry ClaimStartupWireLog after incomplete finish got (%q, %v), want (%q, true)", phase2, okRetry, startupPhaseBoot)
-		}
-		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phase2, 4096, "sha256:full", true)
+		// First write fails; second concurrent write succeeds and seals the slot.
+		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phaseA, 2048, "sha256:part", false)
+		mm.LogStartupWireServed("mock-conc", string(models.HTTP), phaseB, 4096, "sha256:full", true)
 		if _, okAfter := mm.ClaimStartupWireLog("mock-conc"); okAfter {
 			t.Fatal("ClaimStartupWireLog succeeded after complete=true in same epoch")
 		}
-		if got := logs.FilterMessage("startup mock served").All(); len(got) != 2 {
+		got := logs.FilterMessage("startup mock served").All()
+		if len(got) != 2 {
 			t.Fatalf("got %d INFO logs, want 2", len(got))
 		}
+		if got[0].ContextMap()["complete"] != false || got[0].ContextMap()["incomplete_attempts"] != int64(1) {
+			t.Fatalf("first log mismatch: %+v", got[0].ContextMap())
+		}
+		if got[1].ContextMap()["complete"] != true || got[1].ContextMap()["incomplete_attempts"] != int64(1) {
+			t.Fatalf("second log mismatch: %+v", got[1].ContextMap())
+		}
 
-		// ResetForReplaySession clears completed, inFlight, and incompleteCount.
+		// ResetForReplaySession clears completed and incompleteCount so the next
+		// epoch starts clean with no stale incomplete_attempts.
 		logs.TakeAll()
 		mm.ResetForReplaySession()
 		mm.bootPhase.Store(true)
@@ -1214,8 +1238,181 @@ func TestStartupWireLog_HTTP1_IncompleteDoesNotBurnEpochSlot(t *testing.T) {
 			t.Fatal("ClaimStartupWireLog did not succeed after ResetForReplaySession")
 		}
 		mm.LogStartupWireServed("mock-conc", string(models.HTTP), startupPhaseBoot, 4096, "sha256:full2", true)
-		if got := logs.FilterMessage("startup mock served").All(); len(got) != 1 {
-			t.Fatalf("post-reset got %d INFO logs, want 1", len(got))
+		postReset := logs.FilterMessage("startup mock served").All()
+		if len(postReset) != 1 {
+			t.Fatalf("post-reset got %d INFO logs, want 1", len(postReset))
+		}
+		if _, hasInc := postReset[0].ContextMap()["incomplete_attempts"]; hasInc {
+			t.Fatalf("post-reset clean complete log carried stale incomplete_attempts: %+v", postReset[0].ContextMap())
+		}
+	})
+}
+
+func TestStartupWireLog_StormPastCapReportsFullIncompleteCount(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core)
+
+	mm := NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.bootPhase.Store(true)
+
+	const totalResets = 1000
+	for i := 0; i < totalResets; i++ {
+		ph, ok := mm.ClaimStartupWireLog("mock-storm")
+		if !ok || ph != startupPhaseBoot {
+			t.Fatalf("reset claim %d got (%q, %v), want (%q, true)", i+1, ph, ok, startupPhaseBoot)
+		}
+		mm.LogStartupWireServed("mock-storm", string(models.HTTP), ph, 512, "", false)
+	}
+
+	// Only the first startupWireIncompleteMax incomplete lines should be emitted.
+	preComplete := logs.FilterMessage("startup mock served").All()
+	if len(preComplete) != startupWireIncompleteMax {
+		t.Fatalf("%d resets emitted %d INFO logs, want %d", totalResets, len(preComplete), startupWireIncompleteMax)
+	}
+
+	ph, ok := mm.ClaimStartupWireLog("mock-storm")
+	if !ok || ph != startupPhaseBoot {
+		t.Fatalf("complete claim after storm got (%q, %v), want (%q, true)", ph, ok, startupPhaseBoot)
+	}
+	mm.LogStartupWireServed("mock-storm", string(models.HTTP), ph, 4096, "sha256:good", true)
+
+	// Post-seal claim must be refused.
+	if _, okAfter := mm.ClaimStartupWireLog("mock-storm"); okAfter {
+		t.Fatal("ClaimStartupWireLog succeeded after complete=true")
+	}
+
+	all := logs.FilterMessage("startup mock served").All()
+	if len(all) != startupWireIncompleteMax+1 {
+		t.Fatalf("got %d total INFO logs, want %d", len(all), startupWireIncompleteMax+1)
+	}
+	for i := 0; i < startupWireIncompleteMax; i++ {
+		c := all[i].ContextMap()
+		if c["complete"] != false || c["incomplete_attempts"] != int64(i+1) {
+			t.Fatalf("incomplete line[%d] mismatch: got %+v, want complete=false incomplete_attempts=%d", i, c, i+1)
+		}
+		if i == startupWireIncompleteMax-1 {
+			if c["further_incomplete_suppressed"] != true {
+				t.Fatalf("cap line[%d] missing further_incomplete_suppressed=true: %+v", i, c)
+			}
+		} else if _, hasSup := c["further_incomplete_suppressed"]; hasSup {
+			t.Fatalf("line[%d] before cap unexpectedly set further_incomplete_suppressed: %+v", i, c)
+		}
+	}
+	last := all[len(all)-1].ContextMap()
+	if last["complete"] != true || last["incomplete_attempts"] != int64(totalResets) {
+		t.Fatalf("complete line mismatch: got %+v, want complete=true incomplete_attempts=%d", last, totalResets)
+	}
+	if _, hasSup := last["further_incomplete_suppressed"]; hasSup {
+		t.Fatalf("complete line unexpectedly set further_incomplete_suppressed: %+v", last)
+	}
+
+	// A clean serve with zero prior failures omits incomplete_attempts.
+	logs.TakeAll()
+	phClean, okClean := mm.ClaimStartupWireLog("mock-clean")
+	if !okClean {
+		t.Fatal("clean mock claim failed")
+	}
+	mm.LogStartupWireServed("mock-clean", string(models.HTTP), phClean, 2048, "sha256:clean", true)
+	cleanLogs := logs.FilterMessage("startup mock served").All()
+	if len(cleanLogs) != 1 {
+		t.Fatalf("clean serve emitted %d logs, want 1", len(cleanLogs))
+	}
+	if _, hasInc := cleanLogs[0].ContextMap()["incomplete_attempts"]; hasInc {
+		t.Fatalf("clean serve unexpectedly emitted incomplete_attempts: %+v", cleanLogs[0].ContextMap())
+	}
+}
+
+func TestStartupWireLog_OverlapFailThenConcurrentSuccess(t *testing.T) {
+	t.Run("overlapping_A_fails_B_succeeds_C_D_suppressed", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.bootPhase.Store(true)
+
+		const name = "mock-overlap"
+		phA, okA := mm.ClaimStartupWireLog(name)
+		phB, okB := mm.ClaimStartupWireLog(name)
+		phC, okC := mm.ClaimStartupWireLog(name)
+		phD, okD := mm.ClaimStartupWireLog(name)
+		if !okA || !okB || !okC || !okD {
+			t.Fatalf("expected all overlapping unsealed claims to succeed: A=%v B=%v C=%v D=%v", okA, okB, okC, okD)
+		}
+
+		// A resets; B completes concurrently and seals; C (complete) and D (fail)
+		// finish after B sealed and must emit zero extra lines.
+		mm.LogStartupWireServed(name, string(models.HTTP), phA, 512, "", false)
+		mm.LogStartupWireServed(name, string(models.HTTP), phB, 2048, "sha256:b", true)
+		mm.LogStartupWireServed(name, string(models.HTTP), phC, 2048, "sha256:c", true)
+		mm.LogStartupWireServed(name, string(models.HTTP), phD, 128, "", false)
+
+		if _, okAfter := mm.ClaimStartupWireLog(name); okAfter {
+			t.Fatal("ClaimStartupWireLog succeeded after concurrent serve sealed epoch")
+		}
+
+		all := logs.FilterMessage("startup mock served").All()
+		if len(all) != 2 {
+			t.Fatalf("got %d logs, want 2 (A incomplete + B complete): %+v", len(all), all)
+		}
+		c0 := all[0].ContextMap()
+		if c0["complete"] != false || c0["written_bytes"] != int64(512) || c0["incomplete_attempts"] != int64(1) {
+			t.Fatalf("log[0] mismatch: %+v", c0)
+		}
+		c1 := all[1].ContextMap()
+		if c1["complete"] != true || c1["written_bytes"] != int64(2048) ||
+			c1["wire_digest"] != "sha256:b" || c1["incomplete_attempts"] != int64(1) {
+			t.Fatalf("log[1] mismatch: %+v", c1)
+		}
+	})
+
+	t.Run("high_concurrency_mixed_outcomes_single_seal_no_race", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		mm := NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.bootPhase.Store(true)
+
+		const name = "mock-race-overlap"
+		var wg sync.WaitGroup
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					if ph, ok := mm.ClaimStartupWireLog(name); ok {
+						mm.LogStartupWireServed(name, string(models.HTTP), ph, 256, "", (i+j)%7 == 0)
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+
+		var completeCount, incompleteCount int
+		var completeFields map[string]any
+		for _, e := range logs.FilterMessage("startup mock served").All() {
+			c := e.ContextMap()
+			if c["complete"] == true {
+				completeCount++
+				completeFields = c
+			} else {
+				incompleteCount++
+			}
+		}
+		if completeCount != 1 || incompleteCount > startupWireIncompleteMax {
+			t.Fatalf("got complete=%d incomplete=%d, want complete=1 incomplete<=%d",
+				completeCount, incompleteCount, startupWireIncompleteMax)
+		}
+		if incompleteCount > 0 {
+			gotInc, ok := completeFields["incomplete_attempts"].(int64)
+			if !ok || gotInc < int64(incompleteCount) {
+				t.Fatalf("complete line incomplete_attempts=%v (ok=%v), want >= %d", completeFields["incomplete_attempts"], ok, incompleteCount)
+			}
+		}
+		if _, ok := mm.ClaimStartupWireLog(name); ok {
+			t.Fatal("ClaimStartupWireLog succeeded after concurrent completion")
 		}
 	})
 }
