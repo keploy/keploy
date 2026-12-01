@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
+	"weak"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -92,6 +94,42 @@ const faultResetGrace = relay.DefaultHalfCloseGrace
 // whole answer. A fault this keploy cannot enact, or a mock whose answer
 // cannot carry it, is an error naming why, and nothing is served: never the
 // head as a whole answer.
+// openAtStopBodyOnce records which open-at-stop after-head mocks with
+// BodyBytes > 0 have already delivered their recorded partial body once.
+// Because an open-at-stop mock is never spent, a second fallback (for example
+// a reconnecting SSE or watch stream) receives only the recorded head and is
+// held, rather than replaying the same initial events twice. Keys are weak
+// pointers to *models.Mock so each freshly loaded test-set starts clean and
+// previous sets' mocks are never retained in memory.
+type openAtStopBodyOnce struct {
+	mu   sync.Mutex
+	seen map[weak.Pointer[models.Mock]]struct{}
+}
+
+func (o *openAtStopBodyOnce) claimFirst(stub *models.Mock) bool {
+	if stub == nil {
+		return true
+	}
+	wp := weak.Make(stub)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.seen == nil {
+		o.seen = make(map[weak.Pointer[models.Mock]]struct{})
+	}
+	if _, ok := o.seen[wp]; ok {
+		return false
+	}
+	if len(o.seen) >= 64 {
+		for k := range o.seen {
+			if k.Value() == nil {
+				delete(o.seen, k)
+			}
+		}
+	}
+	o.seen[wp] = struct{}{}
+	return true
+}
+
 func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
 	if err := fault.Validate(); err != nil {
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
@@ -110,9 +148,19 @@ func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models
 	if fault.Kind == models.FaultStoppedReading {
 		return h.serveStoppedReading(ctx, clientConn, stub, fault)
 	}
-	pastFIN := heldPastFIN(clientConn, fault)
-	if fault.SendsHead() {
-		head, err := h.faultHead(stub, fault)
+	effective := fault
+	bodyAlreadyDelivered := false
+	if fault.Kind == models.FaultTimeout && fault.OpenAtStop && fault.AfterHead && fault.BodyBytes > 0 {
+		if !h.openAtStopBody.claimFirst(stub) {
+			cp := *fault
+			cp.BodyBytes = 0
+			effective = &cp
+			bodyAlreadyDelivered = true
+		}
+	}
+	pastFIN := heldPastFIN(clientConn, effective)
+	if effective.SendsHead() {
+		head, err := h.faultHead(stub, effective)
 		if err != nil {
 			return true, err
 		}
@@ -123,8 +171,15 @@ func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models
 			return true, fmt.Errorf("http: write the head of mock %q, cut short: %w", stub.Name, err)
 		}
 	}
-	h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", fault.String()))
-	switch fault.Kind {
+	if bodyAlreadyDelivered {
+		h.Logger.Info("served a mock's fault",
+			zap.String("mock", stub.Name),
+			zap.String("fault", effective.String()),
+			zap.Bool("body_bytes_already_delivered", true))
+	} else {
+		h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", effective.String()))
+	}
+	switch effective.Kind {
 	case models.FaultReset:
 		if !relay.ResetClientOnClose(ctx, clientConn, faultResetGrace) && ctx.Err() == nil {
 			h.Logger.Warn("the mock's recorded reset was served as a close: the application did not acknowledge what it was sent before it, or this platform cannot reset the socket",

@@ -350,6 +350,23 @@ func (e *Engine) Decide(ctx context.Context, lane models.AsyncLane, live *models
 	return e.decideServe(ctx, p, lane, cur.mock, live)
 }
 
+// CurrentEpochMock returns the lane's currently effective epoch mock without
+// waiting on holdThrottle or mutating verdict counters, along with whether the
+// lane has any recorded stream.
+func (e *Engine) CurrentEpochMock(lane models.AsyncLane) (*models.Mock, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.streams[lane.Name]
+	if s == nil || len(s.epochs) == 0 {
+		return nil, false
+	}
+	cur := s.currentEpoch(e.completed)
+	if cur == nil {
+		return nil, true
+	}
+	return cur.mock, true
+}
+
 // holdThrottle blocks up to d, or until an AdvanceWindow/OnTestComplete
 // broadcast or ctx cancel, whichever comes first. Caller holds e.mu; it is
 // released while parked and re-held on return.

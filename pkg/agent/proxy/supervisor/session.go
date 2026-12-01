@@ -303,6 +303,12 @@ type sessionStops struct {
 	// Unix nanoseconds: 0 until StoppedAt first reads the clock. The call
 	// that stores it tells OnStop.
 	at atomic.Int64
+	// clientEndAt is the wall-clock UnixNano captured when MarkPeerEndedBy
+	// first marked the client's end (FromClient) as EndAtStop or EndAtExit,
+	// published before peerEnds records FromClient so readers of
+	// ClientEndNoFault observe it race-free. Kept out of line here so Session
+	// stays in the 640 B size class.
+	clientEndAt atomic.Int64
 }
 
 // madeStops is the session's sessionStops, made by the first call that needs
@@ -636,6 +642,9 @@ func (s *Session) MarkPeerEndedBy(dir fakeconn.Direction, reset bool, why NoFaul
 		end = PeerReset
 	}
 	shift := 2 * uint32(dir)
+	if dir == fakeconn.FromClient && (why == EndAtStop || why == EndAtExit) && (s.peerEnds.Load()>>shift)&3 == 0 {
+		s.madeStops().clientEndAt.CompareAndSwap(0, time.Now().UnixNano())
+	}
 	for {
 		old := s.peerEnds.Load()
 		if (old>>shift)&3 != 0 {
@@ -655,6 +664,24 @@ func (s *Session) MarkPeerEndedBy(dir fakeconn.Direction, reset bool, why NoFaul
 			return
 		}
 	}
+}
+
+// ClientEndAt reports the capture instant when MarkPeerEndedBy first marked
+// the client's end (FromClient) as EndAtStop or EndAtExit, or the zero time if
+// not marked. Nil-safe.
+func (s *Session) ClientEndAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	st := s.stops.Load()
+	if st == nil {
+		return time.Time{}
+	}
+	ns := st.clientEndAt.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // PeerEnded reports how dir's side of the connection ended (MarkPeerEnded):

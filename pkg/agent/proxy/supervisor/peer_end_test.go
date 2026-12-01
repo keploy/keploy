@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 )
@@ -261,5 +262,32 @@ func TestClientEndedBeforeDestIsAMarkOfItsOwn(t *testing.T) {
 	nilSess.MarkClientEndedBeforeDest()
 	if nilSess.ClientEndedBeforeDest() {
 		t.Fatal("a nil session says the client ended its side first")
+	}
+}
+
+func TestClientEndAtRecordsFirstClientEndInstant(t *testing.T) {
+	var nilSess *Session
+	if !nilSess.ClientEndAt().IsZero() {
+		t.Fatal("nil session returned non-zero ClientEndAt")
+	}
+	s := &Session{}
+	if !s.ClientEndAt().IsZero() {
+		t.Fatal("fresh session returned non-zero ClientEndAt")
+	}
+	s.MarkPeerEndedBy(fakeconn.FromDest, false, EndAtStop)
+	if !s.ClientEndAt().IsZero() {
+		t.Fatal("destination end set ClientEndAt")
+	}
+	before := time.Now()
+	s.MarkPeerEndedBy(fakeconn.FromClient, false, EndAtExit)
+	after := time.Now()
+	first := s.ClientEndAt()
+	if first.IsZero() || first.Before(before) || first.After(after) {
+		t.Fatalf("ClientEndAt = %v, want within [%v, %v]", first, before, after)
+	}
+	time.Sleep(5 * time.Millisecond)
+	s.MarkPeerEndedBy(fakeconn.FromClient, true, EndAtStop)
+	if got := s.ClientEndAt(); !got.Equal(first) {
+		t.Fatalf("second FromClient mark changed ClientEndAt from %v to %v", first, got)
 	}
 }

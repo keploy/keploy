@@ -339,77 +339,93 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			if h.asyncEngine != nil {
 				live := liveReqToMock(input)
 				if lane, laneOK := h.asyncEngine.LaneFor(live); laneOK {
-					// failAsync reports err via errCh unless the context is
-					// already cancelled; the caller returns right after.
-					failAsync := func(e error, msg string) {
-						if ctx.Err() != nil {
-							return
+					logAsyncDecision := func(streamPresent bool, decision string) {
+						decisionKey := lane.Name + ":" + decision
+						if decisionKey != lastAsyncDecision {
+							lastAsyncDecision = decisionKey
+							h.Logger.Info("async lane decision",
+								zap.String("lane", lane.Name),
+								zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
+								zap.Bool("stream_present", streamPresent),
+								zap.String("decision", decision),
+							)
+						} else if ce := h.Logger.Check(zap.DebugLevel, "async lane decision"); ce != nil {
+							ce.Write(
+								zap.String("lane", lane.Name),
+								zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
+								zap.Bool("stream_present", streamPresent),
+								zap.String("decision", decision),
+							)
 						}
-						utils.LogError(h.Logger, e, msg, zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-						errCh <- e
 					}
-					recorded, handled, streamPresent, derr := h.asyncEngine.Decide(ctx, lane, live)
-					if derr != nil {
-						failAsync(derr, "async: engine decide failed")
-						return
+					// If an HTTP async lane matches both answered polls and a
+					// distinct open-at-stop watch (no-head or after-head),
+					// defer to standard HTTP matching without pacing or
+					// flagging the lane so the watch reaches its open-at-stop
+					// hold instead of receiving an answered epoch. Identical
+					// answered twins still win.
+					deferToOpenAtStop := false
+					if curMock, hasStream := h.asyncEngine.CurrentEpochMock(lane); hasStream && curMock != nil && h.openAtStopOutranksAsyncEpoch(input, curMock, mockDb, headerNoise) {
+						deferToOpenAtStop = true
+						logAsyncDecision(true, "fallthrough_open_at_stop")
 					}
-					decision := "fallthrough_no_stream"
-					if handled && recorded != nil {
-						decision = "served"
-					} else if streamPresent {
-						decision = "fallthrough_no_epoch"
-					}
-					decisionKey := lane.Name + ":" + decision
-					if decisionKey != lastAsyncDecision {
-						lastAsyncDecision = decisionKey
-						h.Logger.Info("async lane decision",
-							zap.String("lane", lane.Name),
-							zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
-							zap.Bool("stream_present", streamPresent),
-							zap.String("decision", decision),
-						)
-					} else if ce := h.Logger.Check(zap.DebugLevel, "async lane decision"); ce != nil {
-						ce.Write(
-							zap.String("lane", lane.Name),
-							zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
-							zap.Bool("stream_present", streamPresent),
-							zap.String("decision", decision),
-						)
-					}
-					if handled && recorded != nil {
-						if fault := h.answerFault(ctx, recorded); fault != nil {
-							over, ferr := h.serveFault(ctx, clientConn, recorded, fault)
-							if ferr != nil {
-								failAsync(ferr, "async: failed to serve the recorded delivery's fault")
+					if !deferToOpenAtStop {
+						// failAsync reports err via errCh unless the context is
+						// already cancelled; the caller returns right after.
+						failAsync := func(e error, msg string) {
+							if ctx.Err() != nil {
 								return
 							}
-							if over {
+							utils.LogError(h.Logger, e, msg, zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+							errCh <- e
+						}
+						recorded, handled, streamPresent, derr := h.asyncEngine.Decide(ctx, lane, live)
+						if derr != nil {
+							failAsync(derr, "async: engine decide failed")
+							return
+						}
+						decision := "fallthrough_no_stream"
+						if handled && recorded != nil {
+							decision = "served"
+						} else if streamPresent {
+							decision = "fallthrough_no_epoch"
+						}
+						logAsyncDecision(streamPresent, decision)
+						if handled && recorded != nil {
+							if fault := h.answerFault(ctx, recorded); fault != nil {
+								over, ferr := h.serveFault(ctx, clientConn, recorded, fault)
+								if ferr != nil {
+									failAsync(ferr, "async: failed to serve the recorded delivery's fault")
+									return
+								}
+								if over {
+									errCh <- nil
+									return
+								}
+							}
+							wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, recorded)
+							out, serr := h.buildMockResponseBytes(recorded)
+							if serr != nil {
+								wireTee.finish(false)
+								failAsync(serr, "async: failed to serialize recorded delivery")
+								return
+							}
+							nWritten, werr := writeConn.Write(out)
+							wireTee.finish(werr == nil && nWritten == len(out))
+							if werr != nil {
+								failAsync(werr, "async: failed to write delivery to client")
+								return
+							}
+							// Read the next poll on this keep-alive connection and loop,
+							// mirroring the telemetry short-circuit and matched-response paths.
+							reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
+							if err != nil {
+								h.Logger.Debug("async: client closed connection after delivery", zap.Error(err))
 								errCh <- nil
 								return
 							}
+							continue
 						}
-						wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, recorded)
-						out, serr := h.buildMockResponseBytes(recorded)
-						if serr != nil {
-							wireTee.finish(false)
-							failAsync(serr, "async: failed to serialize recorded delivery")
-							return
-						}
-						nWritten, werr := writeConn.Write(out)
-						wireTee.finish(werr == nil && nWritten == len(out))
-						if werr != nil {
-							failAsync(werr, "async: failed to write delivery to client")
-							return
-						}
-						// Read the next poll on this keep-alive connection and loop,
-						// mirroring the telemetry short-circuit and matched-response paths.
-						reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
-						if err != nil {
-							h.Logger.Debug("async: client closed connection after delivery", zap.Error(err))
-							errCh <- nil
-							return
-						}
-						continue
 					}
 				}
 			}

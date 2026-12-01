@@ -25,6 +25,7 @@ import (
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:9099", "address to listen on")
 	watchSendsHead := flag.Bool("watch-sends-head", false, "send the watch's response head at once and hold its body (E8)")
+	watchSendsPartialChunk := flag.Bool("watch-sends-partial-chunk", false, "send the watch's response head and a first body chunk, then hold the rest (E8e)")
 	flag.Parse()
 
 	var (
@@ -35,12 +36,15 @@ func main() {
 
 	http.HandleFunc("/v1/buckets/app-config", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("watch") == "true" {
-			if *watchSendsHead {
+			if *watchSendsHead || *watchSendsPartialChunk {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Config-Bucket-Version", "1")
 				w.WriteHeader(http.StatusOK)
+				if *watchSendsPartialChunk {
+					_, _ = fmt.Fprint(w, `{"event":"init"}`+"\n")
+				}
 				if f, ok := w.(http.Flusher); ok {
-					f.Flush() // the head now; the body only on a change, which never comes
+					f.Flush() // the head (and optional initial chunk) now; the rest never comes
 				}
 				log.Printf("dep: watch head sent to %s", r.RemoteAddr)
 			}

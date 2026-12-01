@@ -37,8 +37,13 @@ func (h *HTTP) MatchesLane(m *models.Mock, lane models.AsyncLane) bool {
 	}
 	// pathRegex, when set, is the path check (a regex alternative to the glob
 	// match.path — for URLs a glob can't express, e.g. numeric-id segments).
-	// Reuses pkg/matcher's cached, fail-closed regex helper.
-	if pr := lane.Match["pathRegex"]; pr != "" {
+	// Viper lowercases map keys from YAML (pathRegex -> pathregex), so accept
+	// both spellings. Reuses pkg/matcher's cached, fail-closed regex helper.
+	pr := lane.Match["pathRegex"]
+	if pr == "" {
+		pr = lane.Match["pathregex"]
+	}
+	if pr != "" {
 		matched = true
 		if ok, _ := matcher.MatchesAnyRegex(p, []string{pr}); !ok {
 			return false
