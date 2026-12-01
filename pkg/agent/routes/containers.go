@@ -73,7 +73,13 @@ func (a *Agent) HandleSettleContainers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ctx.Err() != nil {
-		return // the CLI went away or the agent is shutting down
+		if isServerStopping(r.Context()) {
+			// The agent HTTP server is shutting down. Write 503 explicitly
+			// instead of letting net/http send an implicit 200 OK with an
+			// empty body.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ask)

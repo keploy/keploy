@@ -646,7 +646,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
-	defer attachFrameStream(r.Context())()
+	defer attachFrameStream(r)()
 	a.logger.Debug("Received request to handle incoming test cases")
 
 	// Flush headers to ensure the client gets the response immediately
@@ -1385,7 +1385,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		hold.Add(t, "", "")
 		return true
 	}
-	shutdownEnding := serverFrameEnding(r.Context())
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
 	drainAndEnd := func() {
 		// What the ingress already queued goes first, and what the hold
 		// lets go, then the marker: the client ends its drain on it, not
@@ -1472,6 +1472,8 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		case <-ending:
 			drainAndEnd()
 			return
+		case <-shutdownAbort:
+			return
 		case <-shutdownEnding:
 			drainAndEnd()
 			return
@@ -1497,6 +1499,8 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 					}
 					select {
 					case <-r.Context().Done():
+						return
+					case <-shutdownAbort:
 						return
 					case <-shutdownEnding:
 						drainAndEnd()
@@ -1617,7 +1621,7 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
-	defer attachFrameStream(r.Context())()
+	defer attachFrameStream(r)()
 
 	a.logger.Debug("Received request to handle outgoing mocks")
 
@@ -1713,7 +1717,7 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-	shutdownEnding := serverFrameEnding(r.Context())
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
 	drainAndEnd := func() {
 		// What the channel already holds goes first, then the marker:
 		// the client ends its drain on the marker, not on a quiet bound
@@ -1745,6 +1749,8 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 		case <-ending:
 			drainAndEnd()
 			return
+		case <-shutdownAbort:
+			return
 		case <-shutdownEnding:
 			drainAndEnd()
 			return
@@ -1763,7 +1769,7 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
-	defer attachFrameStream(r.Context())()
+	defer attachFrameStream(r)()
 	a.logger.Debug("Received request to handle mappings stream")
 	w.Header().Set("Content-Type", "application/json")
 	flusher, ok := w.(http.Flusher)
@@ -1795,7 +1801,7 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 
 	enc := json.NewEncoder(w)
 
-	shutdownEnding := serverFrameEnding(r.Context())
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
 	drainAndEnd := func() {
 		// What the channel already holds goes first, then the marker:
 		// the client ends its mapping drain on it, not on a quiet bound
@@ -1826,6 +1832,8 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ending:
 			drainAndEnd()
+			return
+		case <-shutdownAbort:
 			return
 		case <-shutdownEnding:
 			drainAndEnd()

@@ -19,9 +19,12 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/netnames"
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
+	httpclient "go.keploy.io/server/v3/pkg/platform/http"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/plaintcp/plaintcptest"
@@ -1546,6 +1549,408 @@ func TestFrameStreamsDrainQueuedBacklogAtFrameEnding(t *testing.T) {
 		case <-serverDone:
 		case <-time.After(5 * time.Second):
 			t.Fatal("StartAgentServer never returned")
+		}
+	})
+}
+
+// TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate reproduces
+// the compose dependency-retry recreate failure where docker compose stops and
+// recreates an idle agent container before the application has ever started
+// (NoticeClientsHold == false, so AnnounceStop is never called).
+//
+// During that unannounced shutdown:
+//  1. HandleStopNotice must answer 503 Service Unavailable — never an implicit
+//     200 OK — so WatchAgentStop retries against the recreated agent instead
+//     of triggering a false compose drain and deadlocking teardown.
+//  2. HandleSettleContainers must answer 503 Service Unavailable rather than
+//     an implicit 200 OK with an empty body.
+//  3. Managed-drain recording frame streams (DrainsOnAgentStopHeader: true)
+//     must exit promptly in Phase 1 WITHOUT emitting a StreamEnd marker so the
+//     CLI's resumeStream loop reconnects to the recreated agent instead of
+//     closing the channels permanently.
+func TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate(t *testing.T) {
+	t.Run("HandleStopNotice returns 503 on unannounced shutdown and WatchAgentStop stays open across recreate", func(t *testing.T) {
+		freshStopNotice(t)
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		a := &Agent{logger: zap.NewNop()}
+		entered := make(chan struct{}, 4)
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != models.StopNoticePath {
+				http.NotFound(w, r)
+				return
+			}
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			a.HandleStopNotice(w, r)
+		})
+
+		core1, logs1 := observer.New(zap.InfoLevel)
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		server1Done := make(chan struct{})
+		go func() {
+			defer close(server1Done)
+			StartAgentServer(ctx1, zap.New(core1), port, false, handler)
+		}()
+		waitAgentServerListening(t, port)
+
+		// Start both a direct raw GET and a real AgentClient.WatchAgentStop.
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		rawClient := &http.Client{Transport: tr}
+		rawStatus := make(chan int, 1)
+		rawErr := make(chan error, 1)
+		go func() {
+			resp, err := rawClient.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, models.StopNoticePath))
+			if err != nil {
+				rawErr <- err
+				return
+			}
+			_ = resp.Body.Close()
+			rawStatus <- resp.StatusCode
+		}()
+
+		cfg := &config.Config{}
+		cfg.Agent.AgentURI = fmt.Sprintf("http://127.0.0.1:%d", port)
+		watchCtx, cancelWatch := context.WithCancel(context.Background())
+		defer cancelWatch()
+		agentClient := httpclient.New(zap.NewNop(), nil, cfg)
+		stopping := agentClient.WatchAgentStop(watchCtx)
+
+		// Wait until both the direct poll and WatchAgentStop have reached HandleStopNotice.
+		for i := 0; i < 2; i++ {
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for stop-notice poll %d to reach handler", i+1)
+			}
+		}
+
+		// Shut down the first agent WITHOUT calling AnnounceStop (idle compose recreate).
+		cancel1()
+
+		select {
+		case err := <-rawErr:
+			t.Fatalf("raw HandleStopNotice request failed: %v", err)
+		case code := <-rawStatus:
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("unannounced shutdown HandleStopNotice status = %d, want 503", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("raw HandleStopNotice did not return on server shutdown")
+		}
+
+		select {
+		case <-server1Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first StartAgentServer did not return promptly on unannounced shutdown")
+		}
+		if logs1.FilterMessage("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout").Len() > 0 {
+			t.Fatalf("unexpected shutdown timeout error: %v", logs1.All())
+		}
+
+		// WatchAgentStop must NOT close on the unannounced 503 shutdown.
+		select {
+		case <-stopping:
+			t.Fatal("WatchAgentStop closed on unannounced agent shutdown (false AnnounceStop)")
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		// Start the recreated agent on the same port and wait for WatchAgentStop to reconnect.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		server2Done := make(chan struct{})
+		go func() {
+			defer close(server2Done)
+			StartAgentServer(ctx2, zap.NewNop(), port, false, handler)
+		}()
+		waitAgentServerListening(t, port)
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("WatchAgentStop did not reconnect to recreated agent")
+		}
+
+		// Still open until the recreated agent genuinely announces a stop.
+		select {
+		case <-stopping:
+			t.Fatal("WatchAgentStop closed before recreated agent called AnnounceStop")
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		AnnounceStop()
+
+		select {
+		case <-stopping:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WatchAgentStop did not close after recreated agent called AnnounceStop")
+		}
+
+		cancel2()
+		select {
+		case <-server2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second StartAgentServer did not return")
+		}
+	})
+
+	t.Run("HandleStopNotice still returns 204 when stop was announced", func(t *testing.T) {
+		freshStopNotice(t)
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		a := &Agent{logger: zap.NewNop()}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, http.HandlerFunc(a.HandleStopNotice))
+		}()
+		waitAgentServerListening(t, port)
+
+		AnnounceStop()
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, models.StopNoticePath))
+		if err != nil {
+			t.Fatalf("GET %s: %v", models.StopNoticePath, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("announced HandleStopNotice status = %d, want 204", resp.StatusCode)
+		}
+
+		cancel()
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return")
+		}
+	})
+
+	t.Run("HandleSettleContainers returns 503 on server shutdown instead of implicit 200", func(t *testing.T) {
+		saved := containerkey.Default
+		t.Cleanup(func() { containerkey.Default = saved })
+		containerkey.UsePushed()
+		if err := containerkey.ApplySnapshot(containerkey.Snapshot{
+			Source:     "cli",
+			Seq:        1,
+			Settles:    true,
+			Containers: []containerkey.SnapshotContainer{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		a := &Agent{logger: zap.NewNop()}
+		entered := make(chan struct{})
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			a.HandleSettleContainers(w, r)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		statusCh := make(chan int, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := (&http.Client{Transport: tr}).Get(fmt.Sprintf("http://127.0.0.1:%d/agent/containers/settle?after=0", port))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_ = resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HandleSettleContainers never entered")
+		}
+		// Give AwaitSettleAsk a moment to park on ctx.Done().
+		time.Sleep(25 * time.Millisecond)
+
+		cancel()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("GET /agent/containers/settle failed: %v", err)
+		case code := <-statusCh:
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("HandleSettleContainers shutdown status = %d, want 503", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("HandleSettleContainers did not return on server shutdown")
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer did not return promptly")
+		}
+	})
+
+	t.Run("managed-drain compose streams exit promptly without StreamEnd marker on unannounced shutdown", func(t *testing.T) {
+		freshStopNotice(t)
+		origTimeout := shutdownTimeout
+		origMargin := frameStreamDrainMargin
+		// Deliberately long Phase-2 wait: if managed-drain streams mistakenly
+		// attached to lc.frameStreams, shutdown would wait 4.5s instead of
+		// exiting immediately in Phase 1.
+		shutdownTimeout = 5 * time.Second
+		frameStreamDrainMargin = 500 * time.Millisecond
+		defer func() {
+			shutdownTimeout = origTimeout
+			frameStreamDrainMargin = origMargin
+		}()
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		tcCh := make(chan *models.TestCase)
+		mockCh := make(chan *models.Mock)
+		mapCh := make(chan models.TestMockMapping)
+		a := &Agent{
+			logger: zap.NewNop(),
+			svc:    streamsSvc{tc: tcCh, mocks: mockCh, maps: mapCh},
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/incoming", a.HandleIncoming)
+		mux.HandleFunc("/outgoing", a.HandleOutgoing)
+		mux.HandleFunc("/mappings", a.HandleMappings)
+
+		core, logs := observer.New(zap.InfoLevel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, mux)
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		client := &http.Client{Transport: tr}
+		openStream := func(path, body string) *http.Response {
+			req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("new request %s: %v", path, err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(models.DrainsOnAgentStopHeader, "true")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
+			}
+			return resp
+		}
+
+		inResp := openStream("/incoming", `{}`)
+		defer func() { _ = inResp.Body.Close() }()
+		outResp := openStream("/outgoing", `{}`)
+		defer func() { _ = outResp.Body.Close() }()
+		mapResp := openStream("/mappings", `{}`)
+		defer func() { _ = mapResp.Body.Close() }()
+
+		inMarker := make(chan bool, 1)
+		go func() {
+			_, params, err := mime.ParseMediaType(inResp.Header.Get("Content-Type"))
+			if err != nil {
+				inMarker <- true
+				return
+			}
+			mr := multipart.NewReader(inResp.Body, params["boundary"])
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					inMarker <- false
+					return
+				}
+				if part.FormName() == models.StreamEndPart {
+					inMarker <- true
+					return
+				}
+			}
+		}()
+
+		outMarker := make(chan bool, 1)
+		go func() {
+			dec := gob.NewDecoder(outResp.Body)
+			for {
+				var m models.Mock
+				if err := dec.Decode(&m); err != nil {
+					outMarker <- false
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					outMarker <- true
+					return
+				}
+			}
+		}()
+
+		mapMarker := make(chan bool, 1)
+		go func() {
+			dec := json.NewDecoder(mapResp.Body)
+			for {
+				var m models.TestMockMapping
+				if err := dec.Decode(&m); err != nil {
+					mapMarker <- false
+					return
+				}
+				if m.StreamEnd {
+					mapMarker <- true
+					return
+				}
+			}
+		}()
+
+		// Cancel StartAgentServer without AnnounceStop or EndRecordingStreams.
+		start := time.Now()
+		cancel()
+
+		if got := <-inMarker; got {
+			t.Fatal("HandleIncoming emitted StreamEndPart on unannounced compose shutdown; would prevent resumeStream")
+		}
+		if got := <-outMarker; got {
+			t.Fatal("HandleOutgoing emitted StreamEndKind on unannounced compose shutdown; would prevent resumeStream")
+		}
+		if got := <-mapMarker; got {
+			t.Fatal("HandleMappings emitted StreamEnd on unannounced compose shutdown; would prevent resumeStream")
+		}
+		select {
+		case <-serverDone:
+			if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+				t.Fatalf("StartAgentServer took %v to shut down managed-drain streams; expected immediate Phase-1 exit", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartAgentServer stalled waiting on managed-drain compose streams")
+		}
+		if logs.FilterMessage("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout").Len() > 0 {
+			t.Fatalf("unexpected shutdown timeout error: %v", logs.All())
 		}
 	})
 }
