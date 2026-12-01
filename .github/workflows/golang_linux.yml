@@ -583,10 +583,9 @@ jobs:
   # the stop after its head and held on replay.
   # All three record/replay pairings, as the other lanes: the released
   # recorder and replayer (v3.7.39 on) carry open-at-stop for a call with no
-  # answer yet (E1-E7). E8 (a watch held after its head) passes with this
-  # branch's build on both sides; with a release that lacks the fix it
-  # asserts the bug instead (the watch left out or its mock refused, the
-  # replay failing on a 502), so the pipeline reproduces it.
+  # answer yet (E1-E7). E8 (a watch held after its head) runs only in
+  # record_build_replay_build: a release before the fix neither records nor
+  # replays it.
   watch_open_at_stop:
     timeout-minutes: 30
     if: ${{ inputs.jobs_to_run == 'all' }}
