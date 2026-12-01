@@ -344,6 +344,11 @@ func (m *Mock) ValidateFault() error {
 		if m.Spec.Fault.Kind != FaultTimeout || !m.Spec.Fault.OpenAtStop {
 			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, m.Spec.Fault)
 		}
+		if m.Spec.Fault.AfterHead {
+			// The HTTP/2 mock server holds a stream that had no answer yet; it
+			// sends no recorded HEADERS before the hold.
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server holds a call with no answer only, not one after its head", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+		}
 	case GRPC_EXPORT:
 		if !FaultEnacted(GRPC_EXPORT) {
 			return fmt.Errorf("%w: mock %q is a gRPC call with a fault (%s), and this build's gRPC mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault.GRPCString())

@@ -341,6 +341,9 @@ func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
 		{Kind: FaultReset},
 		{Kind: FaultEOF},
 		{Kind: FaultDelay, Delay: time.Second},
+		// The HTTP/2 mock server holds a call with no answer only: it sends
+		// no recorded HEADERS before the hold.
+		{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
 	} {
 		unsupported := &Mock{Name: "h2-other", Kind: HTTP2, Spec: MockSpec{Fault: f}}
 		if err := unsupported.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
