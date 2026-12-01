@@ -393,7 +393,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						logAsyncDecision(streamPresent, decision)
 						if handled && recorded != nil {
 							if fault := h.answerFault(ctx, recorded); fault != nil {
-								over, ferr := h.serveFault(ctx, clientConn, recorded, fault)
+								over, ferr := h.serveFault(ctx, mockDb, clientConn, recorded, fault)
 								if ferr != nil {
 									failAsync(ferr, "async: failed to serve the recorded delivery's fault")
 									return
@@ -1000,7 +1000,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// A mock whose call ended in a fault gets the fault, as the
 			// upstream gave it (serveFault), not its head as a whole answer.
 			if fault := h.answerFault(ctx, stub); fault != nil {
-				over, ferr := h.serveFault(ctx, clientConn, stub, fault)
+				over, ferr := h.serveFault(ctx, mockDb, clientConn, stub, fault)
 				if ferr != nil {
 					if ctx.Err() != nil {
 						return

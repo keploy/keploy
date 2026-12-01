@@ -90,9 +90,9 @@ type HTTP struct {
 	// openAtStop caps open-at-stop mocks emitted per recording session across
 	// concurrent V2 HTTP recorder goroutines.
 	openAtStop openAtStopBudget
-	// openAtStopBody tracks which after-head open-at-stop mocks with
-	// BodyBytes > 0 have already delivered their recorded body bytes once in
-	// the current replay session, so subsequent fallbacks serve head-only.
+	// openAtStopBody is the fallback partial-body once-tracker used only when
+	// serveFault runs without a mockDb (direct EnactFault callers); decodeHTTP
+	// delegates to mockDb.ClaimOnce so claims reset with each replay pass.
 	openAtStopBody openAtStopBodyOnce
 }
 
