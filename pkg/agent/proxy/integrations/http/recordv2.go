@@ -160,6 +160,30 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// without closing or desynchronising the live connection.
 		var firstRespChunk fakeconn.Chunk
 		var stopChecked, handledOpenAtStop bool
+		emitOpenAtStop := func() error {
+			fault := openAtStopOnSignal(sess)
+			if fault == nil {
+				return nil
+			}
+			if openAtStopKey == nil {
+				openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+			}
+			if h.takeOpenAtStopSlot(openAtStopKey) {
+				if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+					Req:              finalReq,
+					ReqTimestampMock: reqTs,
+					ResTimestampMock: reqTs,
+					ReqClock:         reqClock,
+					Fault:            fault,
+				}, destPort, reqTs); recErr != nil {
+					return recErr
+				}
+			} else {
+				openAtStopSkipped++
+			}
+			handledOpenAtStop = true
+			return nil
+		}
 		for {
 			var stopCh <-chan struct{}
 			if !stopChecked {
@@ -168,33 +192,66 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
 			if errors.Is(err, fakeconn.ErrStopped) {
 				stopChecked = true
-				// Non-blocking re-check: if a response chunk is already queued
-				// on DestStream, treat the exchange as answered rather than
-				// emitting an OpenAtStop fault.
-				if c, rerr := sess.DestStream.PeekOrStop(stopCh); !errors.Is(rerr, fakeconn.ErrStopped) {
-					firstRespChunk, err = c, rerr
-					break
-				}
-				if fault := openAtStopOnSignal(sess); fault != nil {
-					if openAtStopKey == nil {
-						openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+				stopAt, hasStopAt := sess.RecordingStopAt()
+				if !hasStopAt || stopAt.IsZero() {
+					if recErr := emitOpenAtStop(); recErr != nil {
+						return recErr
 					}
-					if h.takeOpenAtStopSlot(openAtStopKey) {
-						if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
-							Req:              finalReq,
-							ReqTimestampMock: reqTs,
-							ResTimestampMock: reqTs,
-							ReqClock:         reqClock,
-							Fault:            fault,
-						}, destPort, reqTs); recErr != nil {
+					continue
+				}
+				// Decide open-at-stop by CAPTURE time (chunk ReadAt vs stopAt),
+				// not wake time: a parser running behind its capture (such as
+				// DaemonSet) may receive a pre-stop answer after NoteStop wakes
+				// it. Wait until a chunk arrives, the stream ends, or the
+				// producer's capture watermark proves no pre-stop chunk remains.
+				emittedOnWatermark := false
+				for {
+					past, wakeCh := sess.DestStream.CapturedPast(stopAt)
+					if past {
+						c, rerr := sess.DestStream.PeekOrStop(closedStopCh)
+						if errors.Is(rerr, fakeconn.ErrStopped) {
+							if recErr := emitOpenAtStop(); recErr != nil {
+								return recErr
+							}
+							emittedOnWatermark = true
+							break
+						}
+						if rerr != nil {
+							firstRespChunk, err = c, rerr
+							break
+						}
+						if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
+							firstRespChunk, err = c, nil
+							break
+						}
+						if recErr := emitOpenAtStop(); recErr != nil {
 							return recErr
 						}
-					} else {
-						openAtStopSkipped++
+						firstRespChunk, err = c, nil
+						break
 					}
-					handledOpenAtStop = true
+					c, rerr := sess.DestStream.PeekOrStop(wakeCh)
+					if errors.Is(rerr, fakeconn.ErrStopped) {
+						continue
+					}
+					if rerr != nil {
+						firstRespChunk, err = c, rerr
+						break
+					}
+					if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
+						firstRespChunk, err = c, nil
+						break
+					}
+					if recErr := emitOpenAtStop(); recErr != nil {
+						return recErr
+					}
+					firstRespChunk, err = c, nil
+					break
 				}
-				continue
+				if emittedOnWatermark {
+					continue
+				}
+				break
 			}
 			break
 		}
@@ -558,10 +615,17 @@ type openAtStopBudget struct {
 	order    []any
 }
 
+// closedStopCh is an already-closed channel used for non-blocking PeekOrStop
+// probes after CapturedPast confirms no pre-stop chunk remains in flight.
+var closedStopCh = func() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 type openAtStopCounts struct {
 	emitted int
 	skipped int
-	logged  bool
 }
 
 func openAtStopSessionKey(sess *supervisor.Session) (key any, perConn bool) {
@@ -599,13 +663,10 @@ func (h *HTTP) finishOpenAtStopSession(key any, perConn bool, logger *zap.Logger
 	if key == nil || (localSkipped == 0 && !perConn) {
 		return
 	}
-	var toLog int
+	var sessionSkipped int
 	h.openAtStop.mu.Lock()
 	if c, ok := h.openAtStop.sessions[key]; ok {
-		if localSkipped > 0 && !c.logged {
-			c.logged = true
-			toLog = c.skipped
-		}
+		sessionSkipped = c.skipped
 		if perConn {
 			delete(h.openAtStop.sessions, key)
 			for i, k := range h.openAtStop.order {
@@ -617,10 +678,11 @@ func (h *HTTP) finishOpenAtStopSession(key any, perConn bool, logger *zap.Logger
 		}
 	}
 	h.openAtStop.mu.Unlock()
-	if toLog > 0 && logger != nil {
+	if localSkipped > 0 && logger != nil {
 		logger.Warn("V2 HTTP record: per-session open-at-stop mock cap reached; excess open-at-stop exchanges skipped",
 			zap.Int("cap", maxOpenAtStopMocksPerSession),
-			zap.Int("skipped", toLog))
+			zap.Int("skipped_on_conn", localSkipped),
+			zap.Int("session_skipped", sessionSkipped))
 	}
 }
 

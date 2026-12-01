@@ -361,6 +361,7 @@ func New(cfg Config, src, dst net.Conn) *Relay {
 		destRemote = dst.RemoteAddr()
 	}
 	r.destStream = fakeconn.New(r.teeD2C.readCh(), destLocal, destRemote)
+	r.destStream.SetCapturedPast(r.destCapturedPast)
 	r.teeD2C.consumed, r.teeD2C.readerLag = r.destStream.Consumed, cfg.ReaderLag
 	r.teeD2C.start(r.destStream.Done())
 
