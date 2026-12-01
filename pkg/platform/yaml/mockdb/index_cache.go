@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 	"unsafe"
@@ -175,8 +176,36 @@ type indexedFile struct {
 
 // seenFile is a file a read found the content of an indexedFile in.
 type seenFile struct {
-	info os.FileInfo
-	mod  time.Time
+	info  os.FileInfo
+	mod   time.Time
+	bytes int64
+}
+
+// fileInfoSize returns the heap size of the concrete value behind info
+// (e.g., *os.fileStat), or 0 when info is nil.
+func fileInfoSize(info os.FileInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	t := reflect.TypeOf(info)
+	if t.Kind() == reflect.Pointer {
+		return int64(t.Elem().Size())
+	}
+	return int64(t.Size())
+}
+
+// seenFileExtraBytes estimates the heap pinned by one seenFile entry beyond
+// the seenFile slice element itself: the os.FileInfo struct behind its
+// interface and the path backing string retained by os.fileStat.name.
+func seenFileExtraBytes(p *fileProbe) int64 {
+	if p == nil {
+		return 0
+	}
+	return fileInfoSize(p.info) + int64(len(p.path))
+}
+
+func seenFileBytes(p *fileProbe) int64 {
+	return int64(unsafe.Sizeof(seenFile{})) + seenFileExtraBytes(p)
 }
 
 const maxSeenFiles = 4
@@ -382,9 +411,21 @@ func (c *indexCache) use(f *indexedFile, seen *fileProbe) bool {
 		}
 		c.lru.MoveToFront(e)
 		if seen != nil {
-			f.seen = append(f.seen, seenFile{info: seen.info, mod: seen.info.ModTime()})
-			if len(f.seen) > maxSeenFiles {
-				f.seen = append(f.seen[:0], f.seen[len(f.seen)-maxSeenFiles:]...)
+			sb := seenFileBytes(seen)
+			if len(f.seen) < maxSeenFiles {
+				f.seen = append(f.seen, seenFile{info: seen.info, mod: seen.info.ModTime(), bytes: sb})
+				f.bytes += sb
+				c.used += sb
+				c.evictLocked()
+			} else {
+				delta := sb - f.seen[0].bytes
+				copy(f.seen, f.seen[1:])
+				f.seen[len(f.seen)-1] = seenFile{info: seen.info, mod: seen.info.ModTime(), bytes: sb}
+				f.bytes += delta
+				c.used += delta
+				if delta > 0 {
+					c.evictLocked()
+				}
 			}
 		}
 		return true
@@ -396,7 +437,7 @@ func (c *indexCache) use(f *indexedFile, seen *fileProbe) bool {
 // recently used for room. An index bigger than the whole budget is not kept.
 func (c *indexCache) keep(f *indexedFile, p *fileProbe) {
 	f.format, f.size, f.gen, f.sum, f.edges = p.format, p.info.Size(), p.gen, p.sum, p.edges
-	f.seen = []seenFile{{info: p.info, mod: p.info.ModTime()}}
+	f.seen = []seenFile{{info: p.info, mod: p.info.ModTime(), bytes: seenFileBytes(p)}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.budget == 0 || f.bytes > c.budget {
@@ -435,9 +476,11 @@ func newIndexBuilder(budget int64) *indexBuilder {
 }
 
 // fileOverhead, docOverhead, and skippedOverhead estimate the fixed heap of
-// an indexedFile entry, an indexedDoc, and a skippedEntry.
+// an indexCache entry (keep retains &b.f, which keeps the enclosing
+// indexBuilder and its logSink live alongside the cache's list.Element and
+// initial seenFile slot), an indexedDoc, and a skippedEntry.
 var (
-	fileOverhead    = int64(unsafe.Sizeof(indexedFile{})) + int64(unsafe.Sizeof(seenFile{})) + int64(unsafe.Sizeof(list.Element{}))
+	fileOverhead    = int64(unsafe.Sizeof(indexBuilder{})) + int64(unsafe.Sizeof(logSink{})) + int64(unsafe.Sizeof(list.Element{})) + int64(unsafe.Sizeof(seenFile{}))
 	docOverhead     = int64(unsafe.Sizeof(indexedDoc{})) + int64(unsafe.Sizeof([]*models.Mock{}))
 	skippedOverhead = int64(unsafe.Sizeof(skippedEntry{}))
 )
@@ -484,7 +527,7 @@ func (b *indexBuilder) finish(p *fileProbe, hasContent bool, connFailures int, u
 	b.f.unmet = append([]models.UnmetRequirement(nil), unmet...)
 	b.f.bytes += int64(len(unmet)) * int64(unsafe.Sizeof(models.UnmetRequirement{}))
 	b.f.logs, b.f.logsDropped = b.logs.take()
-	b.f.bytes += b.logs.bytes
+	b.f.bytes += b.logs.bytes + seenFileExtraBytes(p)
 	mockIndexCache.keep(&b.f, p)
 }
 
