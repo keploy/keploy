@@ -326,9 +326,16 @@ func TestRecorderCountsMalformedMockArrivingDuringShutdown(t *testing.T) {
 			if got := r.MalformedMockCount(); got != 1 {
 				t.Fatalf("MalformedMockCount() after shutdown malformed mock = %d, want 1", got)
 			}
-			var sawShutdownWarn, sawSummary bool
+			var sawShutdownWarn, sawSummary, sawDroppedSummary bool
 			for _, entry := range logs.All() {
 				fields := entry.ContextMap()
+				if entry.Message == "recording finished with mocks dropped; the tests that owned them were revoked rather than recorded with a short mock pool" {
+					dropped, okDropped := fields["mocksDropped"].(int64)
+					ofWhich, okOfWhich := fields["ofWhichMalformed"].(int64)
+					if okDropped && okOfWhich && dropped == 1 && ofWhich == 1 {
+						sawDroppedSummary = true
+					}
+				}
 				if fields["warningCode"] == models.CaptureWarningMalformedMock {
 					if c, ok := fields["count"].(int64); ok && c == 1 {
 						switch entry.Message {
@@ -340,14 +347,18 @@ func TestRecorderCountsMalformedMockArrivingDuringShutdown(t *testing.T) {
 					}
 				}
 			}
-			if !sawShutdownWarn || !sawSummary {
-				t.Fatalf("missing shutdown warn (%v) or teardown malformed_mock summary (%v) with count=1; logs=%+v", sawShutdownWarn, sawSummary, logs.All())
+			if !sawShutdownWarn || !sawSummary || !sawDroppedSummary {
+				t.Fatalf("missing shutdown warn (%v), malformed summary (%v), or dropped summary with mocksDropped=1 & ofWhichMalformed=1 (%v); logs=%+v", sawShutdownWarn, sawSummary, sawDroppedSummary, logs.All())
 			}
 			tele.mu.Lock()
 			metaCount := tele.suite["capture-warning-"+models.CaptureWarningMalformedMock]
+			droppedMeta := tele.suite["mocks-dropped"]
 			tele.mu.Unlock()
 			if metaCount != 1 {
 				t.Fatalf("telemetry capture-warning-%s = %v, want 1", models.CaptureWarningMalformedMock, metaCount)
+			}
+			if droppedMeta != 1 {
+				t.Fatalf("telemetry mocks-dropped = %v, want 1", droppedMeta)
 			}
 		})
 	}
