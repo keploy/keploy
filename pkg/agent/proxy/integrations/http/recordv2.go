@@ -156,9 +156,12 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		//
 		// PeekOrStop also wakes on the recording's stop signal (NoteStop) when
 		// the application and TCP socket stay alive across the recording's end
-		// (k8s auto-record sidecar and DaemonSet), so an open long-poll or
-		// watch emits its OpenAtStop mock while the drain stream is still open
-		// without closing or desynchronising the live connection.
+		// and the stream's producer reports its capture watermark via
+		// SetCapturedPast / NoteCapturedThrough (wired by relay on proxy and
+		// sidecar paths; proxyless/DaemonSet producers wire their own capture
+		// watermark), so an open long-poll or watch emits its OpenAtStop mock
+		// while the drain stream is still open without closing or
+		// desynchronising the live connection.
 		var firstRespChunk fakeconn.Chunk
 		var stopChecked, handledOpenAtStop bool
 		emitOpenAtStop := func() error {
