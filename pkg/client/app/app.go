@@ -76,6 +76,12 @@ type App struct {
 	// onAgentRestart, when set, sets keploy's agent up again after the
 	// compose retry's `up` started it again; see SetOnAgentRestart.
 	onAgentRestart func(ctx context.Context) error
+	// onAppRemovalWatch, when set by the agent client (SetOnAppRemovalWatch),
+	// takes ownership of waiting on a --rm docker-run app container's
+	// RemovalWatch after the agent container stops and before RemoveRunVolumes
+	// runs. Returning true skips App.run's pre-agent-stop appRemoval.Wait,
+	// which cannot succeed when leftovers live in the agent's PID namespace.
+	onAppRemovalWatch func(w *docker.RemovalWatch) bool
 	// agentAddressOf, when set, is where the agent's address is read
 	// (SetAgentAddress); onAgentPortRefused, when set, moves the agent off a
 	// port compose could not publish (SetOnAgentPortRefused), and upSaid
@@ -275,6 +281,16 @@ func (a *App) SetupDocker(ctx context.Context) error {
 // one before. The agent client puts that setup back.
 func (a *App) SetOnAgentRestart(f func(ctx context.Context) error) {
 	a.onAgentRestart = f
+}
+
+// SetOnAppRemovalWatch registers a sink that takes ownership of a docker-run
+// --rm application container's RemovalWatch. When the callback returns true,
+// the agent teardown waits for the app container's removal AFTER stopping the
+// agent container (inside its engine-wait bound) and before RemoveRunVolumes,
+// so App.run skips its pre-agent-stop wait (which cannot succeed when a
+// leftover child lives in the agent's shared PID namespace).
+func (a *App) SetOnAppRemovalWatch(f func(w *docker.RemovalWatch) bool) {
+	a.onAppRemovalWatch = f
 }
 
 // SetAgentReleaseHold sets what holds the releases of the app (the agent's
@@ -2584,11 +2600,16 @@ func (a *App) run(ctx context.Context) models.AppError {
 	// post-run container-name-conflict retry below.
 	var dockerRunName string
 	// appRemoval watches the engine's removal of a --rm docker-run application
-	// container so that when teardown kills its `docker run` client, App.run
-	// waits for the engine to finish removing the container and releasing its
-	// per-run volumes (keploy-sockets-vol-<id>, keploy-tls-certs-<id>) before
-	// agent teardown calls RemoveRunVolumes.
+	// container so that when teardown kills its `docker run` client, the engine
+	// is waited on to finish removing the container and releasing its per-run
+	// volumes (keploy-sockets-vol-<id>, keploy-tls-certs-<id>) before
+	// RemoveRunVolumes runs. When an agent client takes ownership via
+	// onAppRemovalWatch (appRemovalHandedOff), that wait runs AFTER the agent
+	// container stops — necessary whenever a shared-PID-ns leftover process
+	// keeps the app container alive until the agent (PID 1 of the namespace)
+	// exits.
 	var appRemoval *docker.RemovalWatch
+	var appRemovalHandedOff bool
 	if a.kind == utils.DockerRun {
 		userCmd = utils.EnsureRmBeforeName(userCmd)
 		// Clear any container left over from a prior run with the same --name
@@ -2609,6 +2630,9 @@ func (a *App) run(ctx context.Context) models.AppError {
 		a.ensureContainerNameFreeWithin(dockerRunName, preRunRemoveBudget)
 		if a.docker != nil && dockerRunName != "" && utils.DockerRunHasRm(userCmd) {
 			appRemoval = docker.NewRemovalWatch(a.docker, dockerRunName)
+			if a.onAppRemovalWatch != nil {
+				appRemovalHandedOff = a.onAppRemovalWatch(appRemoval)
+			}
 		}
 	}
 
@@ -2906,7 +2930,7 @@ func (a *App) run(ctx context.Context) models.AppError {
 	// to the teardown and risk overrunning the drain budget.
 	if utils.IsDockerCmd(a.kind) && a.kind != utils.DockerCompose {
 		a.waitTillExit()
-		if appRemoval != nil {
+		if appRemoval != nil && !appRemovalHandedOff {
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), appRemovalWaitBudget)
 			appRemoval.Wait(rmCtx, a.logger)
 			rmCancel()
