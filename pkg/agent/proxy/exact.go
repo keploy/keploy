@@ -4143,6 +4143,14 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 	if v == nil || mk == nil {
 		return exactPass, nil, nil
 	}
+	// An open-at-stop hold mock is never evicted or spent by exact views so a
+	// watch that times out and re-arms during the same test or a later test
+	// still matches and holds; returning exactPass lets MarkMockAsUsed /
+	// UpdateUnFilteredMock record consumption (for --remove-unused-mocks and
+	// FaultsServed) without dropping the mock from the serving view.
+	if f := mk.FaultOf(); f != nil && f.OpenAtStop {
+		return exactPass, nil, nil
+	}
 	// The open test's mocks, or a pool view's ahead (the next test's mocks
 	// in flight when it began): each answers once.
 	if len(v.owned) > 0 {

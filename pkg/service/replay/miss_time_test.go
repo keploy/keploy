@@ -1,7 +1,10 @@
 package replay
 
 import (
+	"bytes"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +131,7 @@ var notFromTheMiss = map[string]string{
 	"MarkReads":             "part of the parser's round mark (Mark), never on the wire",
 	"MarkedTest":            "part of the parser's round mark (Mark), never on the wire",
 	"MarkedBeforeFirstTest": "part of the parser's round mark (Mark), never on the wire",
+	"MatchBody":             "ephemeral canonical live request body for in-process declared-background classification only, cleared by proxy immediately after classification and never on the wire (json:\"-\")",
 }
 
 // A call a parser held past its window for a later test's recording, which
@@ -193,14 +197,67 @@ func TestTheMismatchReportCopiesTheBoundPlacesOfTheMiss(t *testing.T) {
 	bound := []models.BackgroundBinding{{Recording: "mock-469", Place: "body.docs.msgs.0.q.app_id", BoundMock: "mock-326", BoundPlace: "body.docs.msgs.0.appId", BoundTest: "TestAppCRUD"}}
 	want := bound[0]
 	s := NewTestFailureStore()
-	s.AddUnmatchedCallForTest("test-set-0", "test-1", models.UnmatchedCall{Protocol: "Redis", Command: "GET", Background: true, BackgroundBound: bound})
+	s.AddUnmatchedCallForTest("test-set-0", "test-1", models.UnmatchedCall{Protocol: "Redis", Command: "GET", Background: true, BackgroundRule: "redis-bg-poll", BackgroundBound: bound})
 	bound[0].Place = "body.rewritten"
 
 	report := s.GetFailures()[0].MismatchReport
 	if report.Command != "GET" {
 		t.Errorf("the report names the call %q, want GET", report.Command)
 	}
+	if report.BackgroundRule != "redis-bg-poll" {
+		t.Errorf("the report's BackgroundRule is %q, want redis-bg-poll", report.BackgroundRule)
+	}
 	if len(report.BackgroundBound) != 1 || report.BackgroundBound[0] != want {
 		t.Errorf("the report's bound places are %+v, want its own copy of %+v", report.BackgroundBound, want)
+	}
+}
+
+// Five 0-recording Mongo misses with different live MatchBody documents and no
+// closest recording (ReceivedReq == "") must fold into a single CLI mismatch
+// block with (occurred x5), never leaking live document values and never
+// altering MissShape.
+func TestPrintFailuresTableRows_ZeroRecordingMatchBodyFoldsIntoSingleBlock(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=off"
+		if proven == "1" {
+			mode = "proven=on"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			s := NewTestFailureStore()
+			rows := make([]TestFailure, 0, 5)
+			for i := 0; i < 5; i++ {
+				rep := &models.MockMismatchReport{
+					Protocol:      "MongoDB",
+					ActualSummary: "insert on audit_logs",
+					MatchPhase:    models.MatchPhaseNoMocks,
+					NextSteps:     "No recorded MongoDB mock matched this insert.",
+				}
+				rep.SetMatchBody(fmt.Sprintf(`{"cmd":{"insert":"audit_logs","$db":"api-server"},"docs":{"identifier":"documents","msgs":{"0":{"_id":"audit-%d","secret":"pod-S3CR3T-%d"}}}}`, i, i))
+				rows = append(rows, TestFailure{
+					TestSetID:      "test-set-0",
+					TestID:         "test-1",
+					FailureReason:  models.ErrMockNotFound,
+					MismatchReport: rep,
+				})
+			}
+			var buf bytes.Buffer
+			s.PrintFailuresTableRows(&buf, rows)
+			out := buf.String()
+			if n := strings.Count(out, "Mock mismatch: [MongoDB] insert on audit_logs"); n != 1 {
+				t.Fatalf("expected 5 no-closest misses with distinct MatchBody to fold into 1 block, got %d:\n%s", n, out)
+			}
+			if !strings.Contains(out, "(occurred x5)") {
+				t.Fatalf("expected (occurred x5) in folded mismatch block:\n%s", out)
+			}
+			if strings.Contains(out, "pod-S3CR3T-") || strings.Contains(out, "audit-0") {
+				t.Fatalf("live MatchBody value leaked into CLI mismatch output:\n%s", out)
+			}
+			// MissShape stays unchanged when ReceivedReq is empty.
+			uc := models.UnmatchedCall{Protocol: "MongoDB", ActualSummary: "insert on audit_logs", MatchPhase: models.MatchPhaseNoMocks}
+			if got := models.MissShape(uc); got != "insert on audit_logs" {
+				t.Fatalf("MissShape = %q, want %q", got, "insert on audit_logs")
+			}
+		})
 	}
 }

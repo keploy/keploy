@@ -19,7 +19,16 @@ import (
 // gets its span.
 func emitAtStopMock(name string) *models.Mock {
 	at := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
-	return &models.Mock{Kind: models.HTTP, Name: name, Spec: models.MockSpec{ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond)}}
+	return &models.Mock{
+		Kind: models.HTTP,
+		Name: name,
+		Spec: models.MockSpec{
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://example.com/"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200},
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(time.Millisecond),
+		},
+	}
 }
 
 // emitAtStopLeftOutReasons is the reason of each mock the session's log

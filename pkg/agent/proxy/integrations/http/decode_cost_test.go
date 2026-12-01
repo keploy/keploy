@@ -357,12 +357,13 @@ func TestTheRequestIsLoggedByItsShapeOnly(t *testing.T) {
 		core, logs := observer.New(zapcore.DebugLevel)
 		h := &HTTP{Logger: zap.New(core)}
 		_, ended := start(t, req, &mockMemDb{}, models.OutgoingOptions{}, h, nil)
-		if err := ended(); err == nil {
-			t.Fatalf("decodeHTTP = nil, want the body's decode error")
-		}
-		failed := logs.FilterMessage("failed to decode the http request body").All()
-		if len(failed) != 1 || failed[0].Level != zapcore.ErrorLevel || !reflect.DeepEqual(metadataOf(failed[0]), reqMeta("/{}")) {
-			t.Errorf("logged the failure as %v, want one error entry with the request's method, host, path and query keys", failed)
+		// Undecodable live request bodies now fall back to raw bytes for
+		// matching (symmetric with record) instead of aborting decodeHTTP, so
+		// with an empty mock DB the call reaches matching and returns a miss.
+		_ = ended()
+		warned := logs.FilterMessage("failed to decode live HTTP request body; keeping raw bytes for matching").All()
+		if len(warned) != 1 || warned[0].Level != zapcore.WarnLevel || !reflect.DeepEqual(metadataOf(warned[0]), reqMeta("/{}")) {
+			t.Errorf("logged the fallback as %v, want one warn entry with the request's method, host, path and query keys", warned)
 		}
 		noValueLogged(t, logs, shapeValues("live"))
 	})

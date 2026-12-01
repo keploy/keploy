@@ -190,9 +190,9 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesAnAnswerItStoppedTakingWhich
 // The same with no byte of the answer read: the app closed before the
 // upstream answered, and the upstream sent its whole answer after the FIN,
 // which the relay refused for the app, and closed. An app that gave up has
-// the call recorded as a timeout, either order, never as the upstream's close
-// with no answer; one whose process exited, or that the stop closed, records
-// nothing.
+// the call recorded as a timeout (AppEndedFirst), either order, never as the
+// upstream's close with no answer; one whose process exited, or that the stop
+// closed, records OpenAtStop, either order.
 func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallItClosedUnansweredWhicheverEndIsReadFirst(t *testing.T) {
 	for _, end := range ownEnds {
 		for _, proven := range []string{"", "1"} {
@@ -203,15 +203,12 @@ func TestRecordV2_ThroughTheRelayTheAppsOwnEndJudgesACallItClosedUnansweredWhich
 					c.clientEnd.Store(uint32(end.client))
 					mocks := endsAfterTheAppsFIN(t, c, order.appFirst, end.atStop, "",
 						"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
-					if end.leftOut != "" {
-						if len(mocks) != 0 {
-							t.Fatalf("%s: recorded %d mocks (fault %+v), want none: the app's own end records no fault",
-								order.name, len(mocks), mocks[0].Spec.Fault)
-						}
-						continue
-					}
 					if len(mocks) != 1 {
-						t.Fatalf("%s: recorded %d mocks, want the call the app gave up on", order.name, len(mocks))
+						t.Fatalf("%s: recorded %d mocks, want 1", order.name, len(mocks))
+					}
+					if end.leftOut != "" {
+						wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+						continue
 					}
 					wantFault(t, mocks[0], models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true})
 				}

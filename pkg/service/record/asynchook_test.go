@@ -21,7 +21,6 @@ func (laneStub) MatchesLane(m *models.Mock, _ models.AsyncLane) bool {
 func (laneStub) MatchRequestShape(_ context.Context, _, _ *models.Mock, _ models.AsyncLane) (bool, string) {
 	return true, ""
 }
-func (laneStub) EmptyResponse(_ models.AsyncLane) ([]byte, error) { return nil, nil }
 
 // ResponseValueKey fingerprints status+body, mirroring the real HTTP parser
 // (pkg/agent/proxy/integrations/http/async.go) — a nil guard plus
@@ -342,5 +341,150 @@ func TestPollChangeIsNewEpochAtResponsePos(t *testing.T) {
 	}
 	if a := changed.Spec.Async; a == nil || a.AnchorPos != 2 {
 		t.Fatalf("change received after test-2: want AnchorPos=2, got %+v", a)
+	}
+}
+
+// openAtStopPollMock builds a poll-lane mock whose call was still waiting for
+// its first answer byte when the recording stopped (no HTTPResp, timeout fault
+// with OpenAtStop).
+func openAtStopPollMock(t *testing.T, tsUnixSec int64) *models.Mock {
+	t.Helper()
+	return &models.Mock{
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"kind": "lane"},
+			HTTPReq: &models.HTTPReq{
+				Method:    "GET",
+				URL:       "http://svc/v1/buckets/feature_flags?watch=true",
+				URLParams: map[string]string{"watch": "true"},
+			},
+			Fault:            &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"},
+			ReqTimestampMock: time.Unix(tsUnixSec, 0),
+			ResTimestampMock: time.Unix(tsUnixSec, 0),
+		},
+	}
+}
+
+// An OpenAtStop mock matching a poll lane must be left unstamped (no Spec.Async
+// and no Skip) and must not mutate the lane's value/epoch state — neither when
+// it is the only mock for the lane nor when a value epoch was recorded before it.
+func TestPollOpenAtStopMockLeftUnstamped(t *testing.T) {
+	t.Run("no prior epoch", func(t *testing.T) {
+		rec := newPollRecorderForTest(t)
+		open := openAtStopPollMock(t, 100)
+		info := &MockContext{Mock: open}
+		if err := rec.BeforeMockInsert(context.Background(), info); err != nil {
+			t.Fatalf("BeforeMockInsert: %v", err)
+		}
+		if info.Skip {
+			t.Fatal("OpenAtStop mock must not be skipped")
+		}
+		if open.Spec.Async != nil {
+			t.Fatalf("OpenAtStop mock must be left unstamped, got Spec.Async=%+v", open.Spec.Async)
+		}
+
+		// A real response arriving afterwards must still become epoch-0 (seq 1),
+		// proving the OpenAtStop mock did not seed lastKey or advance seq.
+		first := pollRespMockAt(t, 200, `{"version":1}`, 150)
+		firstInfo := &MockContext{Mock: first}
+		if err := rec.BeforeMockInsert(context.Background(), firstInfo); err != nil {
+			t.Fatalf("BeforeMockInsert(first): %v", err)
+		}
+		if firstInfo.Skip {
+			t.Fatal("first real response must not be skipped")
+		}
+		if a := first.Spec.Async; a == nil || a.AnchorPos != 0 || a.Seq != 1 || !a.Poll {
+			t.Fatalf("first real response: want epoch-0 seq=1 poll, got %+v", a)
+		}
+	})
+
+	t.Run("after an existing value epoch", func(t *testing.T) {
+		rec := newPollRecorderForTest(t)
+		_ = rec.AfterTestCaseInsert(context.Background(), testCtxAt(t, "test-1", 100))
+
+		first := pollRespMockAt(t, 200, `{"version":1}`, 50)
+		firstInfo := &MockContext{Mock: first}
+		if err := rec.BeforeMockInsert(context.Background(), firstInfo); err != nil {
+			t.Fatalf("BeforeMockInsert(first): %v", err)
+		}
+		wantFirst := *first.Spec.Async
+
+		open := openAtStopPollMock(t, 120)
+		openInfo := &MockContext{Mock: open}
+		if err := rec.BeforeMockInsert(context.Background(), openInfo); err != nil {
+			t.Fatalf("BeforeMockInsert(open): %v", err)
+		}
+		if openInfo.Skip {
+			t.Fatal("OpenAtStop mock must not be skipped")
+		}
+		if open.Spec.Async != nil {
+			t.Fatalf("OpenAtStop mock must be left unstamped, got Spec.Async=%+v", open.Spec.Async)
+		}
+		if first.Spec.Async == nil || *first.Spec.Async != wantFirst {
+			t.Fatalf("prior value epoch mutated: got %+v, want %+v", first.Spec.Async, wantFirst)
+		}
+
+		// A duplicate of the prior value is still collapsed (lastKey stayed {"version":1}).
+		dup := pollRespMockAt(t, 200, `{"version":1}`, 130)
+		dupInfo := &MockContext{Mock: dup}
+		if err := rec.BeforeMockInsert(context.Background(), dupInfo); err != nil {
+			t.Fatalf("BeforeMockInsert(dup): %v", err)
+		}
+		if !dupInfo.Skip {
+			t.Fatal("duplicate of prior value after OpenAtStop must still be collapsed")
+		}
+
+		// A genuinely new value gets seq=2 (seq was not incremented by OpenAtStop).
+		changed := pollRespMockAt(t, 200, `{"version":2}`, 140)
+		changedInfo := &MockContext{Mock: changed}
+		if err := rec.BeforeMockInsert(context.Background(), changedInfo); err != nil {
+			t.Fatalf("BeforeMockInsert(changed): %v", err)
+		}
+		if changedInfo.Skip {
+			t.Fatal("changed response must not be skipped")
+		}
+		if a := changed.Spec.Async; a == nil || a.Seq != 2 || a.AnchorPos != 1 || !a.Poll {
+			t.Fatalf("changed response after OpenAtStop: want seq=2 AnchorPos=1 poll, got %+v", a)
+		}
+	})
+
+	t.Run("non-poll lane", func(t *testing.T) {
+		rec := newAsyncRec()
+		open := egress("lane", time.Unix(100, 0))
+		open.Spec.Fault = &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true}
+		info := &MockContext{Mock: open}
+		if err := rec.BeforeMockInsert(context.Background(), info); err != nil {
+			t.Fatalf("BeforeMockInsert(non-poll): %v", err)
+		}
+		if info.Skip || open.Spec.Async != nil {
+			t.Fatalf("non-poll OpenAtStop mock must stay unstamped and unskipped: skip=%v async=%+v", info.Skip, open.Spec.Async)
+		}
+	})
+}
+
+// TestInitWatchAnsweredAtOnceRecordedAsBootEpoch verifies that an init watch
+// answered immediately during record (before any test case) is stamped as an
+// epoch-0 poll mock (AnchorPos=0, Seq=1, Poll=true) and served immediately at
+// boot on replay with its real 200 response (never a 204).
+func TestInitWatchAnsweredAtOnceRecordedAsBootEpoch(t *testing.T) {
+	rec := newPollRecorderForTest(t)
+	initWatch := pollRespMockAt(t, 200, `{"init":"ok"}`, 10)
+	info := &MockContext{Mock: initWatch}
+	if err := rec.BeforeMockInsert(context.Background(), info); err != nil {
+		t.Fatalf("BeforeMockInsert: %v", err)
+	}
+	if info.Skip {
+		t.Fatal("init watch answered at once must not be skipped")
+	}
+	if a := initWatch.Spec.Async; a == nil || a.Lane != "config-watch" || a.AnchorPos != 0 || a.Seq != 1 || !a.Poll {
+		t.Fatalf("init watch Spec.Async = %+v, want lane=config-watch AnchorPos=0 Seq=1 Poll=true", a)
+	}
+
+	lane := models.AsyncLane{Name: "config-watch", Type: "httpPoll", ThrottleMs: 10}
+	eng := async.NewEngine(zap.NewNop(), []models.AsyncLane{lane}, map[string]async.AsyncParser{"http": laneStub{}})
+	eng.Load([]*models.Mock{initWatch})
+	got, handled, streamPresent, err := eng.Decide(context.Background(), lane, &models.Mock{})
+	if err != nil || !handled || !streamPresent || got == nil || got.Spec.HTTPResp == nil || got.Spec.HTTPResp.Body != `{"init":"ok"}` {
+		t.Fatalf("boot Decide = (rec=%v, handled=%v, streamPresent=%v, err=%v), want init watch body served at boot", got, handled, streamPresent, err)
 	}
 }

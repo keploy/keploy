@@ -1200,7 +1200,7 @@ func TestCompressDecompress_AllEncodings_555(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, originalData, out)
 		// A genuinely unknown encoding does hit the fallback, at debug level.
-		_, err = Decompress(obsLogger, "zstd", originalData, MaxDecompressedSize)
+		_, err = Decompress(obsLogger, "deflate", originalData, MaxDecompressedSize)
 		require.NoError(t, err)
 		require.Equal(t, 1, logs.FilterMessageSnippet("unsupported Content-Encoding").Len())
 		assert.Equal(t, zap.DebugLevel, logs.FilterMessageSnippet("unsupported Content-Encoding").All()[0].Level)

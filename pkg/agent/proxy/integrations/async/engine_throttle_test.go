@@ -16,7 +16,7 @@ func TestDecideHeldUpToThrottle(t *testing.T) {
 	// the parser newTestEngine registered under that key.
 	lane := models.AsyncLane{Name: "L", Type: "fakePoll", ThrottleMs: 80}
 	start := time.Now()
-	rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 	elapsed := time.Since(start)
 	if rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("want V0, got %v", rec)
@@ -36,7 +36,7 @@ func TestDecideNonPollLaneSkipsThrottle(t *testing.T) {
 	e.Load([]*models.Mock{asyncMock("L", 1, 0, "V0")})
 	lane := models.AsyncLane{Name: "L", Type: "fake", ThrottleMs: 5000} // non-poll: large throttle must be ignored
 	start := time.Now()
-	rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 	elapsed := time.Since(start)
 	if rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("want V0, got %v", rec)
@@ -54,7 +54,7 @@ func TestDecideWakesEarlyOnAdvance(t *testing.T) {
 	got := make(chan string, 1)
 	start := time.Now()
 	go func() {
-		rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+		rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 		got <- rec.Spec.HTTPResp.Body
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -79,7 +79,7 @@ func TestDecideReturnsOnCtxCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
 	start := time.Now()
-	_, _, _ = e.Decide(ctx, lane, &models.Mock{})
+	_, _, _, _ = e.Decide(ctx, lane, &models.Mock{})
 	if time.Since(start) > 1*time.Second {
 		t.Fatalf("ctx cancel should end the hold promptly, took %v", time.Since(start))
 	}

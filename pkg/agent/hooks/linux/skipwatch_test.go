@@ -460,7 +460,7 @@ func TestAnUnreadableSkipCountIsNoVerdict(t *testing.T) {
 // a per-program recursion guard to skip a run by, and bpf_prog_info has no
 // recursion_misses) leaves every run judged as it would be without the
 // watch: no program is read, nothing is charged, nothing is unknown, and one
-// INFO line says so. The Flipkart hosts run 5.10.
+// INFO line says so (for example, production hosts on kernel 5.10).
 func TestAKernelThatCountsNoSkipsJudgesTheRunNormally(t *testing.T) {
 	provenswitch.Pin(true)
 	t.Cleanup(provenswitch.Unpin)

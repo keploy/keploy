@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -16,23 +15,21 @@ type appStartNotifier interface {
 	AppStartsAnew(ctx context.Context, testSetID string, first time.Time) error
 }
 
-// tellAppStartsAnew tells the agent, under the proven switch, that keploy
-// starts the application anew for the test set testSetID, whose test cases
-// are tcs, once its mocks are stored and before the application starts
-// (appStartsAnew reported it starts anew). A new process has read no
-// instant, so on a clock only the application reads, the agent drops what
-// the earlier application read and the set's first case begins at its own
-// recorded instant. On a clock other processes share (a docker or compose
-// stack's, which every service that preloads keploy's time shim reads), the
-// clock still never moves back: the set's first case begins at its recorded
-// instant, or after it where the clock already showed a later one. A notice
-// the agent cannot take is said, and the set runs on: its clock then never
-// moves back past what the earlier application read, and a test that checks
-// a recorded token's age can fail for it.
+// tellAppStartsAnew tells the agent that keploy starts the application anew
+// for the test set testSetID, whose test cases are tcs, once its mocks are
+// stored and before the application starts (appStartsAnew reported it starts
+// anew). It reports a fact about the application process regardless of the
+// proven switch, because the agent keeps the wall clock from stepping back
+// across test cases in both switch modes. A new application process has read
+// no earlier instant — whether its clock file is per-run or shared with a
+// docker/compose app container, since keploy injects the time shim into the
+// application service alone and sends this notice only when no process of the
+// earlier application runs on — so the agent drops the previous application's
+// timeline and starts the set at its own recorded instant. A notice the agent
+// cannot take is said, and the set runs on: its clock then never moves back
+// past what the earlier application read, and a test that checks a recorded
+// token's age can fail for it.
 func (r *Replayer) tellAppStartsAnew(ctx context.Context, testSetID string, tcs []*models.TestCase) {
-	if !provenswitch.On() {
-		return
-	}
 	n, ok := r.instrumentation.(appStartNotifier)
 	if !ok {
 		return

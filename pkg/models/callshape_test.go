@@ -317,6 +317,9 @@ func TestMockURLShape(t *testing.T) {
 		{"a path that starts //, read as a place reads it", mock("//orders/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[2]"}}}), "//orders/{}"},
 		{"an encoded slash before a place", mock("http://store/files/a%2Fb/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[2]"}}}), "store/files/{}/{}"},
 		{"a relative URL, counted as a place counts it", mock("orders/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[1]"}}}), "orders/{}"},
+		{"HTTP/2 with authority and query", &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", Authority: "config.internal:8443", URL: "/v1/buckets/app?watch=true&token=supersecret123"}}}, "config.internal:8443/v1/buckets/app?watch={}&token={}"},
+		{"HTTP/2 fault with path only", &Mock{Kind: HTTP2Fault, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", URL: "/v1/items/507f1f77bcf86cd799439011?token=supersecret123"}}}, "/v1/items/{}?token={}"},
+		{"HTTP/2 with invalid URL", &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", Authority: "config.internal:8443", URL: "/bad%zz?token=supersecret123"}}}, "{}"},
 		{"no HTTP request", &Mock{Kind: HTTP}, ""},
 		{"no mock", nil, ""},
 	}

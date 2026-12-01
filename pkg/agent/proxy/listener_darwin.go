@@ -133,7 +133,12 @@ func refused(ip net.IP, port uint32) bool {
 
 // callerOf is the process that made a redirected connection, by the number
 // the agent's process table names it by: macOS has no PID namespaces, so the
-// kernel's number (KernelPid) is that number. unnamed is never true.
+// kernel's number (KernelPid) is that number. unnamed is true when no sender
+// PID was supplied (dest == nil or KernelPid == 0), so serveTreeListener emits
+// the unnamed-caller warning and count rather than relaying silently.
 func callerOf(dest *agent.NetworkAddress) (caller int, unnamed bool) {
+	if dest == nil || dest.KernelPid == 0 {
+		return 0, true
+	}
 	return int(dest.KernelPid), false
 }

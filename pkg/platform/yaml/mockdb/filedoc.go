@@ -141,7 +141,7 @@ func skipReason(kind models.Kind, json, fault bool) models.MockSkip {
 		return models.MockSkipNoKind
 	case kind == models.ConnectionFailure:
 		return models.MockSkipConnFailure
-	case kind == models.HTTPFault, kind == models.GRPCFault:
+	case kind == models.HTTPFault, kind == models.HTTP2Fault, kind == models.GRPCFault:
 		return models.MockSkipFault
 	case json && (strings.Contains(string(kind), "-") || hasMapperForKind(kind)):
 		return models.MockSkipYAMLOnlyKind

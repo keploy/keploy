@@ -86,6 +86,7 @@ func TestKeployColoursAreByteIdentical(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			LogCfg = defaultLogCfg()
+			setPrimaryPrefix("")
 			setPrimarySink(createForTest(t, strings.NewReplacer(" ", "-", "(", "", ")", "", ",", "").Replace(tc.name)+".console"))
 
 			logger, err := tc.build(t)

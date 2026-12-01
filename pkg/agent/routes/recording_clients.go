@@ -73,6 +73,17 @@ func (c *streamClients) wait() {
 	<-gone
 }
 
+// activeDone atomically reports whether at least one stream is currently open
+// and, if so, returns the channel that closes once the open count reaches zero.
+func (c *streamClients) activeDone() (<-chan struct{}, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == 0 {
+		return nil, false
+	}
+	return c.gone, true
+}
+
 // recordingClients are the streams whose client drains them after its stop
 // and stops the agent itself (models.DrainsAfterStopHeader); noticeClients,
 // those whose client drains them once the agent says a stop reached it,
@@ -100,6 +111,14 @@ func holdForDrain(r *http.Request) (detach func()) {
 		return noticeClients.attach()
 	}
 	return func() {}
+}
+
+// isManagedDrainClient reports whether r was opened by a recording client that
+// runs its own end-of-recording drain protocol (EndRecordingStreams) and is
+// held for by HoldStop when the agent has captured data to hand over.
+func isManagedDrainClient(r *http.Request) bool {
+	return r.Header.Get(models.DrainsAfterStopHeader) == "true" ||
+		r.Header.Get(models.DrainsOnAgentStopHeader) == "true"
 }
 
 // attachRecordingClient notes a frame stream a recording's client holds open,
@@ -217,13 +236,37 @@ func AnnounceStop() {
 // HandleStopNotice answers a recording's client (GET models.StopNoticePath)
 // once a stop signal has reached this agent and it waits for the client to
 // drain its streams (AnnounceStop): 204, at once if it has already. Until
-// then the request stays open; it ends unanswered if the client goes, or the
-// agent stops without waiting for it.
+// then the request stays open; it ends unanswered if the client goes, or with
+// 503 if the agent stops without waiting for it.
 func (a *Agent) HandleStopNotice(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-stopNotice.announced:
 		w.WriteHeader(http.StatusNoContent)
-	case <-r.Context().Done():
+		return
+	default:
+	}
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
+	select {
+	case <-stopNotice.announced:
+		w.WriteHeader(http.StatusNoContent)
+	case <-ctx.Done():
+		// Re-check announced in case AnnounceStop raced with server shutdown.
+		select {
+		case <-stopNotice.announced:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		default:
+		}
+		if isServerStopping(r.Context()) {
+			// The agent HTTP server is shutting down without announcing a stop
+			// (for example, docker compose recreating an idle agent before the
+			// application ran). Write 503 explicitly: returning without
+			// WriteHeader makes net/http send an implicit 200 OK, which the
+			// client treats as AnnounceStop and would prematurely drain the
+			// recreated agent and deadlock teardown.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
 	}
 }
 

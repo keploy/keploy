@@ -18,6 +18,7 @@ func (r *HTTPReq) clone() *HTTPReq {
 	c := *r
 	c.URLParams = maps.Clone(r.URLParams)
 	c.Header = maps.Clone(r.Header)
+	c.BodyRaw = slices.Clone(r.BodyRaw)
 	c.Form = cloneForm(r.Form)
 	c.HeaderLineLengths = r.HeaderLineLengths.clone()
 	return &c
@@ -31,6 +32,7 @@ func (r *HTTPResp) clone() *HTTPResp {
 	}
 	c := *r
 	c.Header = maps.Clone(r.Header)
+	c.BodyRaw = slices.Clone(r.BodyRaw)
 	if r.StreamBody != nil {
 		c.StreamBody = make([]HTTPStreamChunk, len(r.StreamBody))
 		for i, chunk := range r.StreamBody {

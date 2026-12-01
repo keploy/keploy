@@ -44,7 +44,9 @@ func TestAMocksOriginRoundTrips(t *testing.T) {
 			if !strings.Contains(node.String(), "\norigin:\n    clock: proxy:run-1\n    comm: sqs\n    exe: ./sqs\n") {
 				t.Fatalf("the YAML document holds no origin block:\n%s", node.String())
 			}
-			if inPlace, ok := encodeMockInPlace(m); ok {
+			if inPlace, ok, err := encodeMockInPlace(m); err != nil {
+				t.Fatal(err)
+			} else if ok {
 				var got bytes.Buffer
 				enc := yamlLib.NewEncoder(&got)
 				if err := enc.Encode(inPlace); err != nil {

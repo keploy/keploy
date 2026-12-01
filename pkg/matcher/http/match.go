@@ -2,6 +2,8 @@
 package http
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -135,7 +137,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	var bodySizeResult models.IntResult
 	receivedBody := actualResponse.Body
 	if tc.HTTPResp.BodySkipped {
-		actualBodySize := int64(len(actualResponse.Body))
+		actualBodySize := int64(len(actualResponse.EffectiveBodyBytes()))
 		bodySizeMatch := tc.HTTPResp.BodySize == actualBodySize
 
 		// Said only by a comparison that emits its logs and judges by the
@@ -152,7 +154,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// user's data among it.
 		logger.Debug("actual response body (skipped during recording)",
 			zap.String("testcase", tc.Name),
-			zap.Int("body_bytes", len(actualResponse.Body)))
+			zap.Int64("body_bytes", actualBodySize))
 
 		bodySizeResult = models.IntResult{
 			Normal:   bodySizeMatch,
@@ -162,11 +164,24 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 
 		// Clear actual body so body comparison below runs as empty vs empty
 		actualResponse.Body = ""
+		actualResponse.BodyRaw = nil
 	}
 
+	undecodedBody := tc.HTTPResp.BodyUndecoded || actualResponse.BodyUndecoded
 	bodyType := models.Plain
-	if jsonValid234([]byte(actualResponse.Body)) {
+	if undecodedBody {
+		bodyType = models.Binary
+	} else if jsonValid234([]byte(actualResponse.Body)) {
 		bodyType = models.JSON
+	}
+
+	expDisplay := tc.HTTPResp.Body
+	if tc.HTTPResp.BodyUndecoded {
+		expDisplay = base64.StdEncoding.EncodeToString(tc.HTTPResp.BodyRaw)
+	}
+	actDisplay := actualResponse.Body
+	if actualResponse.BodyUndecoded {
+		actDisplay = base64.StdEncoding.EncodeToString(actualResponse.BodyRaw)
 	}
 
 	pass := true
@@ -180,8 +195,8 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		BodyResult: []models.BodyResult{{
 			Normal:   false,
 			Type:     bodyType,
-			Expected: tc.HTTPResp.Body,
-			Actual:   actualResponse.Body,
+			Expected: expDisplay,
+			Actual:   actDisplay,
 		}},
 		BodySizeResult: bodySizeResult,
 	}
@@ -244,7 +259,14 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
-	if !skipBody && bodyType == models.JSON && expectedJSON {
+	if undecodedBody {
+		if !skipBody && !tc.HTTPResp.BodySkipped {
+			bodyActuallyCompared = true
+			if tc.HTTPResp.BodyUndecoded != actualResponse.BodyUndecoded || !bytes.Equal(tc.HTTPResp.EffectiveBodyBytes(), actualResponse.EffectiveBodyBytes()) {
+				pass = false
+			}
+		}
+	} else if !skipBody && bodyType == models.JSON && expectedJSON {
 		bodyActuallyCompared = true
 		//validate the stored json
 		validatedJSON, err := matcherUtils.ValidateAndMarshalJSON(logger, &cleanExp, &cleanAct)
@@ -524,47 +546,52 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		expRespBodyType := pkg.GuessContentType([]byte(tc.HTTPResp.Body))
 
 		if !res.BodyResult[0].Normal {
-			if actRespBodyType != expRespBodyType {
-				actRespBodyType = models.UnknownType
-			}
-
-			switch actRespBodyType {
-			case models.JSON:
-				// Only explains the verdict already reached above: what differs,
-				// as written. Nothing here is matched by value, and nothing here
-				// changes pass.
-				validatedJSON, err := matcherUtils.ValidateAndMarshalJSON(logger, &cleanExp, &cleanAct)
-				if err != nil {
-					return false, res
+			if undecodedBody {
+				isBodyMismatch = true
+				logDiffs.PushBodyDiff(fmtSprint234(expDisplay), fmtSprint234(actDisplay), bodyNoise)
+			} else {
+				if actRespBodyType != expRespBodyType {
+					actRespBodyType = models.UnknownType
 				}
-				isBodyMismatch = false
-				if validatedJSON.IsIdentical() {
-					jsonComparisonResult, err = matcherUtils.JSONDiffWithNoiseControl(validatedJSON, bodyNoise, ignoreOrdering, logger)
+
+				switch actRespBodyType {
+				case models.JSON:
+					// Only explains the verdict already reached above: what differs,
+					// as written. Nothing here is matched by value, and nothing here
+					// changes pass.
+					validatedJSON, err := matcherUtils.ValidateAndMarshalJSON(logger, &cleanExp, &cleanAct)
 					if err != nil {
 						return false, res
 					}
-					if !jsonComparisonResult.IsExact() {
+					isBodyMismatch = false
+					if validatedJSON.IsIdentical() {
+						jsonComparisonResult, err = matcherUtils.JSONDiffWithNoiseControl(validatedJSON, bodyNoise, ignoreOrdering, logger)
+						if err != nil {
+							return false, res
+						}
+						if !jsonComparisonResult.IsExact() {
+							isBodyMismatch = true
+						}
+					} else {
 						isBodyMismatch = true
 					}
-				} else {
-					isBodyMismatch = true
-				}
-				patch, err := jsondiff.Compare(cleanExp, cleanAct)
-				if err != nil {
-					logger.Debug("failed to compute json diff", zap.Error(err))
-				}
-				for _, op := range patch {
-					if jsonComparisonResult.Matches() {
-						logDiffs.SetHasarrayIndexMismatch(true)
-						logDiffs.PushFooterDiff(strings.Join(jsonComparisonResult.Differences(), ", "))
+					patch, err := jsondiff.Compare(cleanExp, cleanAct)
+					if err != nil {
+						logger.Debug("failed to compute json diff", zap.Error(err))
 					}
-					logDiffs.PushBodyDiff(fmtSprint234(op.OldValue), fmtSprint234(op.Value), bodyNoise)
+					for _, op := range patch {
+						if jsonComparisonResult.Matches() {
+							logDiffs.SetHasarrayIndexMismatch(true)
+							logDiffs.PushFooterDiff(strings.Join(jsonComparisonResult.Differences(), ", "))
+						}
+						logDiffs.PushBodyDiff(fmtSprint234(op.OldValue), fmtSprint234(op.Value), bodyNoise)
+					}
+				default: // right now for every other type we would do a simple comparison, till we don't have dedicated logic for other types.
+					if tc.HTTPResp.Body != actualResponse.Body {
+						isBodyMismatch = true
+					}
+					logDiffs.PushBodyDiff(fmtSprint234(tc.HTTPResp.Body), fmtSprint234(actualResponse.Body), bodyNoise)
 				}
-			default: // right now for every other type we would do a simple comparison, till we don't have dedicated logic for other types.
-				if tc.HTTPResp.Body != actualResponse.Body {
-					isBodyMismatch = true
-				}
-				logDiffs.PushBodyDiff(fmtSprint234(tc.HTTPResp.Body), fmtSprint234(actualResponse.Body), bodyNoise)
 			}
 		}
 

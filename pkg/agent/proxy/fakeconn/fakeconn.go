@@ -48,6 +48,11 @@ func (deadlineError) Temporary() bool { return true }
 // ErrDeadlineExceeded is the sentinel returned when a read deadline passes.
 var ErrDeadlineExceeded net.Error = deadlineError{}
 
+// ErrStopped is returned by PeekOrStop when the caller's stop channel closes
+// while no chunk is buffered on the stream and the stream itself is still open.
+// The FakeConn stays open and usable for subsequent reads.
+var ErrStopped = errors.New("fakeconn: wait stopped")
+
 // ErrUnnumbered is what a reader that orders a connection's two directions
 // gets for a chunk its producer did not number (Chunk.ConnSeq 0): a broken
 // producer contract, never a state of the traffic. Ordering by a number that
@@ -143,31 +148,33 @@ type FakeConn struct {
 	// some of whose bytes have left the FakeConn (read, or swallowed for the
 	// reader): the reader's next byte does not start a chunk
 	// (AtChunkBoundary). In the same padding.
-	partial         bool
+	partial bool
+	// closed sits in the same 8-byte word as waiting..partial so first and
+	// lastReadSeq pack into a single 8-byte word, leaving room for watermark
+	// without growing FakeConn past 312 bytes.
+	closed          atomic.Bool
 	lastReadNano    atomic.Int64
 	lastWrittenNano atomic.Int64
 	// heldNano is HoldFrom's: the capture time (ReadAt, UnixNano) of the
 	// first chunk of the earliest call the parser holds parsed with its mock
 	// not handed on, 0 while it holds none.
 	heldNano atomic.Int64
-	closed   atomic.Bool
 	// first is the first floor DropBefore was given (guarded by mu), 0 until
-	// then: the stream's start is what was captured before it (started). In
-	// the padding after closed.
+	// then: the stream's start is what was captured before it (started).
 	first uint32
 	// lastReadSeq is the ConnSeq of the chunk the reader was last handed
-	// bytes of (LastReadConnSeq), 0 until one with a number was. In the
-	// padding after first.
+	// bytes of (LastReadConnSeq), 0 until one with a number was. Packed with
+	// first into one 8-byte word.
 	lastReadSeq atomic.Uint32
 	closeCh     chan struct{}
 	// endCh is closed (under mu) as the reader is first handed io.EOF: it has
 	// read the stream to the end its producer gave it (ReadToEnd).
 	endCh chan struct{}
 
-	deadlineMu        sync.Mutex
-	deadlineCh        chan struct{}
-	deadlineT         *time.Timer
-	deadlineChangedCh chan struct{} // closed each time SetReadDeadline updates state
+	// deadlineMu guards aux (lazily allocated read-deadline and producer
+	// capture-watermark state), keeping FakeConn within its 312-byte budget.
+	deadlineMu sync.Mutex
+	aux        *fakeConnAux
 
 	local  net.Addr
 	remote net.Addr
@@ -234,7 +241,7 @@ func (f *FakeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := f.fill(); err != nil {
+	if err := f.fill(nil); err != nil {
 		return 0, err
 	}
 	f.mu.Lock()
@@ -261,7 +268,7 @@ func (f *FakeConn) Read(p []byte) (int, error) {
 // that chunk, with its times and numbers. Callers should typically use
 // Read XOR ReadChunk on a single FakeConn to avoid mixing the two.
 func (f *FakeConn) ReadChunk() (Chunk, error) {
-	if err := f.fill(); err != nil {
+	if err := f.fill(nil); err != nil {
 		return Chunk{}, err
 	}
 	f.mu.Lock()
@@ -277,7 +284,15 @@ func (f *FakeConn) ReadChunk() (Chunk, error) {
 // Bytes are the FakeConn's: the caller must not change them. A peeked chunk is
 // not delivered: it moves neither LastReadTime nor Consumed.
 func (f *FakeConn) Peek() (Chunk, error) {
-	if err := f.fill(); err != nil {
+	return f.PeekOrStop(nil)
+}
+
+// PeekOrStop behaves like Peek, except that if stop is closed while no chunk
+// is pending or buffered on the stream and the stream itself is still open, it
+// returns ErrStopped without closing the FakeConn. Any chunk already buffered
+// or pending on the stream, and any stream end (io.EOF), is returned first.
+func (f *FakeConn) PeekOrStop(stop <-chan struct{}) (Chunk, error) {
+	if err := f.fill(stop); err != nil {
 		return Chunk{}, err
 	}
 	f.mu.Lock()
@@ -348,7 +363,7 @@ func (f *FakeConn) deliverLocked(c Chunk, n int) {
 // It returns io.EOF at the end of the stream (Close or not), ErrClosed after
 // Close once nothing already on the channel is left while the stream has not
 // ended, and the deadline's error.
-func (f *FakeConn) next() error {
+func (f *FakeConn) next(stop <-chan struct{}) error {
 	for {
 		f.mu.Lock()
 		if n := min(f.discardTo.Load()-f.consumed.Load(), int64(len(f.pending.Bytes))); n > 0 {
@@ -361,7 +376,7 @@ func (f *FakeConn) next() error {
 		}
 		f.mu.Unlock()
 
-		c, err := f.receive()
+		c, err := f.receive(stop)
 		if err != nil {
 			return err
 		}
@@ -378,9 +393,9 @@ func (f *FakeConn) next() error {
 // stream's next bytes (next), and drops the chunks the floor covers
 // (DropBefore). It returns next's errors, and ErrUnnumbered for an unnumbered
 // chunk under a floor.
-func (f *FakeConn) fill() error {
+func (f *FakeConn) fill(stop <-chan struct{}) error {
 	for {
-		if err := f.next(); err != nil {
+		if err := f.next(stop); err != nil {
 			f.endRunAt(err)
 			return err
 		}
@@ -524,7 +539,7 @@ func (f *FakeConn) SkipThrough(t time.Time) (n int64, last time.Time, err error)
 			}
 		}
 		f.mu.Unlock()
-		if err := f.next(); err != nil {
+		if err := f.next(nil); err != nil {
 			f.endRunAt(err)
 			return n, last, err
 		}
@@ -613,7 +628,7 @@ func SetCloseHookForTest(f func(*FakeConn)) (restore func()) {
 // waits: a reader that found ch empty can be delivered a chunk and closed
 // before it waits, and then waits with both ready, so the wait goes back to
 // take what ch holds.
-func (f *FakeConn) receive() (Chunk, error) {
+func (f *FakeConn) receive(stop <-chan struct{}) (Chunk, error) {
 	// Re-fetch the deadline channel on each iteration so concurrent
 	// SetReadDeadline calls take effect on this in-flight read. The
 	// changed-notification channel (closed by SetReadDeadline) wakes
@@ -662,6 +677,18 @@ func (f *FakeConn) receive() (Chunk, error) {
 		case <-changedCh:
 			// deadline changed; loop and re-fetch.
 			f.waiting.Store(false)
+		case <-stop:
+			f.waiting.Store(false)
+			// Any chunk or EOF already on ch wins over ErrStopped.
+			select {
+			case c, ok := <-f.ch:
+				if !ok {
+					return Chunk{}, f.readEnd()
+				}
+				return c, nil
+			default:
+			}
+			return Chunk{}, ErrStopped
 		}
 	}
 }
@@ -804,7 +831,7 @@ func (f *FakeConn) SettleStart() {
 		if done {
 			return
 		}
-		if err := f.next(); err != nil {
+		if err := f.next(nil); err != nil {
 			f.endRunAt(err)
 			return
 		}
@@ -997,12 +1024,137 @@ func (f *FakeConn) Close() error {
 	}
 	close(f.closeCh)
 	f.deadlineMu.Lock()
-	if f.deadlineT != nil {
-		f.deadlineT.Stop()
-		f.deadlineT = nil
+	if f.aux != nil {
+		if f.aux.deadlineT != nil {
+			f.aux.deadlineT.Stop()
+			f.aux.deadlineT = nil
+		}
+		if f.aux.watermarkCh != nil {
+			close(f.aux.watermarkCh)
+			f.aux.watermarkCh = nil
+		}
 	}
 	f.deadlineMu.Unlock()
 	return nil
+}
+
+// fakeConnAux stores lazily-allocated read-deadline and producer
+// capture-watermark state behind a single pointer guarded by deadlineMu.
+type fakeConnAux struct {
+	deadlineCh        chan struct{}
+	deadlineT         *time.Timer
+	deadlineChangedCh chan struct{} // closed each time SetReadDeadline updates state
+	capturedThrough   int64
+	watermarkCh       chan struct{}
+	pastFn            func(time.Time) (bool, <-chan struct{})
+}
+
+func (f *FakeConn) ensureAuxLocked() *fakeConnAux {
+	if f.aux == nil {
+		f.aux = &fakeConnAux{}
+	}
+	return f.aux
+}
+
+// NoteCapturedThrough advances this stream's producer capture watermark to at
+// (monotonic; zero or backwards values are ignored) and wakes any reader
+// waiting in CapturedPast. A producer calls this once every chunk captured at
+// or before at has already been handed onto the stream.
+func (f *FakeConn) NoteCapturedThrough(at time.Time) {
+	if f == nil || at.IsZero() {
+		return
+	}
+	ns := at.UnixNano()
+	f.deadlineMu.Lock()
+	aux := f.ensureAuxLocked()
+	if ns > aux.capturedThrough {
+		aux.capturedThrough = ns
+		if aux.watermarkCh != nil {
+			close(aux.watermarkCh)
+			aux.watermarkCh = nil
+		}
+	}
+	f.deadlineMu.Unlock()
+}
+
+// CapturedThrough returns the newest producer capture watermark recorded via
+// NoteCapturedThrough, or the zero time if none has been set.
+func (f *FakeConn) CapturedThrough() time.Time {
+	if f == nil {
+		return time.Time{}
+	}
+	f.deadlineMu.Lock()
+	var ns int64
+	if f.aux != nil {
+		ns = f.aux.capturedThrough
+	}
+	f.deadlineMu.Unlock()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// SetCapturedPast installs a live producer check used by CapturedPast when
+// NoteCapturedThrough has not explicitly passed target (for example, relay's
+// in-flight capture-progress inspection on an open sidecar socket).
+func (f *FakeConn) SetCapturedPast(fn func(time.Time) (bool, <-chan struct{})) {
+	if f == nil {
+		return
+	}
+	f.deadlineMu.Lock()
+	aux := f.ensureAuxLocked()
+	aux.pastFn = fn
+	if aux.watermarkCh != nil {
+		close(aux.watermarkCh)
+		aux.watermarkCh = nil
+	}
+	f.deadlineMu.Unlock()
+}
+
+// CapturedPast reports whether the producer guarantees no future chunk with
+// ReadAt <= target can still arrive on this stream. When false, wakeCh is
+// closed once the watermark advances (or the stream closes), so a parser can
+// pass wakeCh to PeekOrStop and wait without polling.
+func (f *FakeConn) CapturedPast(target time.Time) (bool, <-chan struct{}) {
+	if f == nil || target.IsZero() {
+		return true, nil
+	}
+	if f.closed.Load() {
+		return true, nil
+	}
+	f.deadlineMu.Lock()
+	aux := f.ensureAuxLocked()
+	if aux.capturedThrough >= target.UnixNano() || f.closed.Load() {
+		f.deadlineMu.Unlock()
+		return true, nil
+	}
+	fn := aux.pastFn
+	if fn == nil {
+		if aux.watermarkCh == nil {
+			aux.watermarkCh = make(chan struct{})
+		}
+		ch := aux.watermarkCh
+		f.deadlineMu.Unlock()
+		return false, ch
+	}
+	f.deadlineMu.Unlock()
+	if past, wake := fn(target); past {
+		return true, nil
+	} else if wake != nil {
+		return false, wake
+	}
+	f.deadlineMu.Lock()
+	if aux.capturedThrough >= target.UnixNano() || f.closed.Load() {
+		f.deadlineMu.Unlock()
+		return true, nil
+	}
+	if aux.watermarkCh == nil {
+		aux.watermarkCh = make(chan struct{})
+	}
+	ch := aux.watermarkCh
+	f.deadlineMu.Unlock()
+	return false, ch
 }
 
 // Done returns a channel closed when this FakeConn is closed: by the
@@ -1041,34 +1193,35 @@ func (f *FakeConn) SetDeadline(t time.Time) error {
 func (f *FakeConn) SetReadDeadline(t time.Time) error {
 	f.deadlineMu.Lock()
 	defer f.deadlineMu.Unlock()
+	aux := f.ensureAuxLocked()
 
-	if f.deadlineT != nil {
-		f.deadlineT.Stop()
-		f.deadlineT = nil
+	if aux.deadlineT != nil {
+		aux.deadlineT.Stop()
+		aux.deadlineT = nil
 	}
 
 	// Notify any in-flight Read/ReadChunk that the deadline changed
 	// so it can re-fetch deadlineCh on the next loop iteration. The
 	// previous channel is closed (not nil'd) to atomically unblock
 	// every waiter; a fresh channel replaces it for subsequent waiters.
-	if f.deadlineChangedCh != nil {
-		close(f.deadlineChangedCh)
+	if aux.deadlineChangedCh != nil {
+		close(aux.deadlineChangedCh)
 	}
-	f.deadlineChangedCh = make(chan struct{})
+	aux.deadlineChangedCh = make(chan struct{})
 
 	if t.IsZero() {
-		f.deadlineCh = nil
+		aux.deadlineCh = nil
 		return nil
 	}
 
 	ch := make(chan struct{})
-	f.deadlineCh = ch
+	aux.deadlineCh = ch
 	d := time.Until(t)
 	if d <= 0 {
 		close(ch)
 		return nil
 	}
-	f.deadlineT = time.AfterFunc(d, func() { close(ch) })
+	aux.deadlineT = time.AfterFunc(d, func() { close(ch) })
 	return nil
 }
 
@@ -1083,10 +1236,11 @@ func (f *FakeConn) SetWriteDeadline(_ time.Time) error { return nil }
 func (f *FakeConn) currentDeadlineChans() (deadline, changed <-chan struct{}) {
 	f.deadlineMu.Lock()
 	defer f.deadlineMu.Unlock()
-	if f.deadlineChangedCh == nil {
-		f.deadlineChangedCh = make(chan struct{})
+	aux := f.ensureAuxLocked()
+	if aux.deadlineChangedCh == nil {
+		aux.deadlineChangedCh = make(chan struct{})
 	}
-	return f.deadlineCh, f.deadlineChangedCh
+	return aux.deadlineCh, aux.deadlineChangedCh
 }
 
 // placeholderAddr is returned from LocalAddr/RemoteAddr when no

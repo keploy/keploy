@@ -43,11 +43,17 @@ func (a *Agent) HandleNetworkNamesAsk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the agent cannot stream its asks for a name list", http.StatusInternalServerError)
 		return
 	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
 	enc := json.NewEncoder(w)
-	a.networkNames().Serve(r.Context(), after, func(ask netnames.Ask) error {
+	a.networkNames().Serve(ctx, after, func(ask netnames.Ask) error {
 		if err := enc.Encode(ask); err != nil {
 			return err
 		}

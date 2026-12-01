@@ -270,6 +270,13 @@ func (db *TreeDb) update(oldKey interface{}, newKey interface{}, newObj interfac
 // one the tree held, which is not always the caller's (the ID-index fallback
 // finds the caller's recording under a newer copy).
 func (db *TreeDb) updateReplacing(oldKey interface{}, newKey interface{}, newObj interface{}, want models.Mock) (bool, *models.Mock) {
+	ok, replaced, _ := db.updateReplacingWithKey(oldKey, newKey, newObj, want)
+	return ok, replaced
+}
+
+// updateReplacingWithKey is updateReplacing, also returning the TestModeInfo
+// key under which the replaced mock was stored prior to the update.
+func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{}, newObj interface{}, want models.Mock) (bool, *models.Mock, models.TestModeInfo) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -298,17 +305,17 @@ func (db *TreeDb) updateReplacing(oldKey interface{}, newKey interface{}, newObj
 			db.idIndex[newInfo.ID] = newInfo
 		}
 		replaced, _ := cur.(*models.Mock)
-		return true, replaced
+		return true, replaced, oldInfo
 	}
 
 	// If exact match fails, use ID index for O(1) lookup
 	if !okOld {
-		return false, nil
+		return false, nil, models.TestModeInfo{}
 	}
 
 	currentKey, exists := db.idIndex[oldInfo.ID]
 	if !exists {
-		return false, nil
+		return false, nil, models.TestModeInfo{}
 	}
 
 	// The ID index is keyed on ID ALONE, and ID is stamped from zero per tier,
@@ -324,7 +331,7 @@ func (db *TreeDb) updateReplacing(oldKey interface{}, newKey interface{}, newObj
 	// injecting a foreign tier's mock rather than merely rewriting one.
 	cur, curFound := db.rbt.Get(currentKey)
 	if !curFound || !sameMock(cur, want) {
-		return false, nil
+		return false, nil, models.TestModeInfo{}
 	}
 
 	// Found by ID, update it
@@ -338,7 +345,7 @@ func (db *TreeDb) updateReplacing(oldKey interface{}, newKey interface{}, newObj
 		db.idIndex[newInfo.ID] = newInfo
 	}
 	replaced, _ := cur.(*models.Mock)
-	return true, replaced
+	return true, replaced, currentKey
 }
 
 func (db *TreeDb) deleteAll() {

@@ -286,9 +286,26 @@ func keepAlivePaths(depAddr string, depPort uint) []keepAlivePath {
 			call:   "GET /w HTTP/1.1\r\nHost: cfg.local\r\n\r\n",
 			method: "GET",
 			setup: func(t *testing.T, h *HTTP) {
-				h.SetAsyncEngine(async.NewEngine(zap.NewNop(),
+				e := async.NewEngine(zap.NewNop(),
 					[]models.AsyncLane{{Name: "w", Type: "http", Match: map[string]string{"pathRegex": "^/w$"}}},
-					map[string]async.AsyncParser{"http": h}))
+					map[string]async.AsyncParser{"http": h})
+				// Load an epoch effective at boot so the async lane serves a
+				// recorded delivery on the keep-alive connection.
+				e.Load([]*models.Mock{{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{
+						Async:   &models.AsyncMeta{Lane: "w", Seq: 1, AnchorPos: 0},
+						HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1, URL: "http://cfg.local/w"},
+						HTTPResp: &models.HTTPResp{
+							StatusCode:    200,
+							StatusMessage: "OK",
+							ProtoMajor:    1,
+							ProtoMinor:    1,
+							Header:        map[string]string{"Content-Length": "0"},
+						},
+					},
+				}})
+				h.SetAsyncEngine(e)
 			},
 		},
 		{

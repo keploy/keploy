@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 	"go.keploy.io/server/v3/pkg"
@@ -78,6 +79,14 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 	// upstream's end before any answer is recorded on its first one only
 	// (noAnswerFault).
 	exchanges := 0
+	var (
+		openAtStopKey     any
+		openAtStopPerConn bool
+		openAtStopSkipped int
+	)
+	defer func() {
+		h.finishOpenAtStopSession(openAtStopKey, openAtStopPerConn, logger, openAtStopSkipped)
+	}()
 
 	// The loop does not end on the context's end. The recording's stop ends
 	// it (and the supervisor's abort, which closes the streams), and a
@@ -144,28 +153,135 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// Shown, not taken, as the request's first chunk is: readResponseV2
 		// takes the response's bytes of it, and leaves the next response's
 		// for the next request.
-		firstRespChunk, err := sess.DestStream.Peek()
+		//
+		// PeekOrStop also wakes on the recording's stop signal (NoteStop) when
+		// the application and TCP socket stay alive across the recording's end
+		// and the stream's producer reports its capture watermark via
+		// SetCapturedPast / NoteCapturedThrough (wired by relay on proxy and
+		// sidecar paths; proxyless/DaemonSet producers wire their own capture
+		// watermark), so an open long-poll or watch emits its OpenAtStop mock
+		// while the drain stream is still open without closing or
+		// desynchronising the live connection.
+		var firstRespChunk fakeconn.Chunk
+		var stopChecked, handledOpenAtStop bool
+		emitOpenAtStop := func() error {
+			fault := openAtStopOnSignal(sess)
+			if fault == nil {
+				return nil
+			}
+			if openAtStopKey == nil {
+				openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+			}
+			if h.takeOpenAtStopSlot(openAtStopKey) {
+				if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+					Req:              finalReq,
+					ReqTimestampMock: reqTs,
+					ResTimestampMock: reqTs,
+					ReqClock:         reqClock,
+					Fault:            fault,
+				}, destPort, reqTs); recErr != nil {
+					return recErr
+				}
+			} else {
+				openAtStopSkipped++
+			}
+			handledOpenAtStop = true
+			return nil
+		}
+		for {
+			var stopCh <-chan struct{}
+			if !stopChecked {
+				stopCh = sess.RecordingStop(reqTs)
+			}
+			firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
+			if errors.Is(err, fakeconn.ErrStopped) {
+				stopChecked = true
+				stopAt, hasStopAt := sess.RecordingStopAt()
+				if !hasStopAt || stopAt.IsZero() {
+					if recErr := emitOpenAtStop(); recErr != nil {
+						return recErr
+					}
+					continue
+				}
+				// Decide open-at-stop by CAPTURE time (chunk ReadAt vs stopAt),
+				// not wake time: a parser running behind its capture (such as
+				// DaemonSet) may receive a pre-stop answer after NoteStop wakes
+				// it. Wait until a chunk arrives, the stream ends, or the
+				// producer's capture watermark proves no pre-stop chunk remains.
+				emittedOnWatermark := false
+				for {
+					past, wakeCh := sess.DestStream.CapturedPast(stopAt)
+					if past {
+						c, rerr := sess.DestStream.PeekOrStop(closedStopCh)
+						if errors.Is(rerr, fakeconn.ErrStopped) {
+							if recErr := emitOpenAtStop(); recErr != nil {
+								return recErr
+							}
+							emittedOnWatermark = true
+							break
+						}
+						if rerr != nil {
+							firstRespChunk, err = c, rerr
+							break
+						}
+						if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
+							firstRespChunk, err = c, nil
+							break
+						}
+						if recErr := emitOpenAtStop(); recErr != nil {
+							return recErr
+						}
+						firstRespChunk, err = c, nil
+						break
+					}
+					c, rerr := sess.DestStream.PeekOrStop(wakeCh)
+					if errors.Is(rerr, fakeconn.ErrStopped) {
+						continue
+					}
+					if rerr != nil {
+						firstRespChunk, err = c, rerr
+						break
+					}
+					if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
+						firstRespChunk, err = c, nil
+						break
+					}
+					if recErr := emitOpenAtStop(); recErr != nil {
+						return recErr
+					}
+					firstRespChunk, err = c, nil
+					break
+				}
+				if emittedOnWatermark {
+					continue
+				}
+				break
+			}
+			break
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				// The stream ended with nothing of a response. A side of the
 				// connection ended it (the relay's read found its FIN or its
-				// reset), and the call is recorded with that fault
-				// (noAnswerFault), so replay gives the application what the
-				// upstream gave it, or holds the call unanswered until the
-				// application gives up again: the client gave up and closed
-				// (a call a Go http.Client timed out ends so, where the relay
-				// kept from the parser a late answer the closed client
-				// refused: Session.EndedWhereClientStopped), or the upstream
-				// reset or closed the connection on its first request.
+				// reset), or the recording's stop cut an open call before any
+				// answer byte arrived, and the call is recorded with that
+				// fault (noAnswerFault), so replay gives the application what
+				// the upstream gave it, or holds the call unanswered until the
+				// application closes: the client gave up and closed (a call a
+				// Go http.Client timed out ends so, where the relay kept from
+				// the parser a late answer the closed client refused:
+				// Session.EndedWhereClientStopped), the call was still open
+				// when the recording ended (OpenAtStop), or the upstream reset
+				// or closed the connection on its first request.
 				//
 				// Else there is no mock to lose and nothing is reported. The
 				// server closed without answering a later request, or after
 				// bytes no request asked for (its 408): the keep-alive
-				// idle-close race, in which the app's HTTP client retries
-				// the request on a new connection, where it is recorded. Or
-				// the session closed the stream: the supervisor's abort,
-				// whose fallthrough leaves out the rest of the connection,
-				// or the recording's stop.
+				// idle-close race, in which the app's HTTP client retries the
+				// request on a new connection, where it is recorded. Or the
+				// session closed the stream: the supervisor's abort, whose
+				// fallthrough leaves out the rest of the connection, or a
+				// client end the hooks cannot judge (EndUnjudged).
 				//
 				// A mark on the incomplete-mock flag does not make it a loss
 				// either. Response bytes the capture lost stopped this
@@ -176,14 +292,25 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// make (write_error) is a request the server never got:
 				// the same race, when the app writes its request in more
 				// than one piece.
-				if fault := noAnswerFault(sess, err, exchanges); fault != nil {
-					return h.recordFault(ctx, sess, logger, &FinalHTTP{
-						Req:              finalReq,
-						ReqTimestampMock: reqTs,
-						ResTimestampMock: reqTs,
-						ReqClock:         reqClock,
-						Fault:            fault,
-					}, destPort, reqTs)
+				if !handledOpenAtStop {
+					if fault := noAnswerFault(sess, err, exchanges); fault != nil {
+						if fault.OpenAtStop {
+							if openAtStopKey == nil {
+								openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+							}
+							if !h.takeOpenAtStopSlot(openAtStopKey) {
+								openAtStopSkipped++
+								return nil
+							}
+						}
+						return h.recordFault(ctx, sess, logger, &FinalHTTP{
+							Req:              finalReq,
+							ReqTimestampMock: reqTs,
+							ResTimestampMock: reqTs,
+							ReqClock:         reqClock,
+							Fault:            fault,
+						}, destPort, reqTs)
+					}
 				}
 				if sess.EndedWhereClientStopped() {
 					// Said apart, as the one way this ends that can hide a
@@ -214,6 +341,34 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// the protocol it switched to carries the rest (passUpgradeThrough).
 		_, _, status, _ := messageHead(finalResp, true)
 		upgraded := status == http.StatusSwitchingProtocols
+		if handledOpenAtStop {
+			// This exchange was already recorded as OpenAtStop (or skipped by
+			// the per-session OpenAtStop cap) when the recording stopped. The
+			// late response was read solely to keep HTTP/1 keep-alive framing
+			// synchronized for any subsequent post-stop requests on this
+			// connection; emit nothing for this exchange.
+			if err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
+					logger.Debug("V2 HTTP record: dest stream ended while draining late response after open-at-stop", zap.Error(err))
+					return nil
+				}
+				err = utils.WithholdInput(err)
+				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+err.Error())
+				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
+				return err
+			}
+			sess.MarkMockComplete()
+			exchanges++
+			if upgraded {
+				passUpgradeThrough(sess)
+				return nil
+			}
+			if tunnelFollows(requestMethod(finalReq), status) {
+				sess.ReportTunnel(requestTarget(finalReq))
+				return nil
+			}
+			continue
+		}
 		// The stream ended before readResponseV2 found the response's end.
 		// Where keploy relays the connection it has read all the server sent,
 		// so that is the server's doing (its reset or its close), unless the
@@ -449,9 +604,132 @@ func passUpgradeThrough(sess *supervisor.Session) {
 	<-dest
 }
 
+// maxOpenAtStopMocksPerSession bounds the number of open-at-stop mocks emitted
+// per recording session so a busy stop with many concurrent in-flight calls
+// cannot flood the recording with unbounded hold mocks.
+const maxOpenAtStopMocksPerSession = 64
+
+const maxTrackedOpenAtStopSessions = 128
+
+// openAtStopBudget tracks open-at-stop mock counts per recording session across
+// concurrent recordV2 goroutines sharing one HTTP parser instance.
+type openAtStopBudget struct {
+	mu       sync.Mutex
+	sessions map[any]*openAtStopCounts
+	order    []any
+}
+
+// closedStopCh is an already-closed channel used for non-blocking PeekOrStop
+// probes after CapturedPast confirms no pre-stop chunk remains in flight.
+var closedStopCh = func() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+type openAtStopCounts struct {
+	emitted int
+	skipped int
+}
+
+func openAtStopSessionKey(sess *supervisor.Session) (key any, perConn bool) {
+	if stopCh := sess.RecordingStop(time.Time{}); stopCh != nil {
+		return stopCh, false
+	}
+	return sess, true
+}
+
+func (h *HTTP) takeOpenAtStopSlot(key any) bool {
+	h.openAtStop.mu.Lock()
+	defer h.openAtStop.mu.Unlock()
+	if h.openAtStop.sessions == nil {
+		h.openAtStop.sessions = make(map[any]*openAtStopCounts)
+	}
+	c, ok := h.openAtStop.sessions[key]
+	if !ok {
+		if len(h.openAtStop.order) >= maxTrackedOpenAtStopSessions {
+			delete(h.openAtStop.sessions, h.openAtStop.order[0])
+			h.openAtStop.order = h.openAtStop.order[1:]
+		}
+		c = &openAtStopCounts{}
+		h.openAtStop.sessions[key] = c
+		h.openAtStop.order = append(h.openAtStop.order, key)
+	}
+	if c.emitted < maxOpenAtStopMocksPerSession {
+		c.emitted++
+		return true
+	}
+	c.skipped++
+	return false
+}
+
+func (h *HTTP) finishOpenAtStopSession(key any, perConn bool, logger *zap.Logger, localSkipped int) {
+	if key == nil || (localSkipped == 0 && !perConn) {
+		return
+	}
+	var sessionSkipped int
+	h.openAtStop.mu.Lock()
+	if c, ok := h.openAtStop.sessions[key]; ok {
+		sessionSkipped = c.skipped
+		if perConn {
+			delete(h.openAtStop.sessions, key)
+			for i, k := range h.openAtStop.order {
+				if k == key {
+					h.openAtStop.order = append(h.openAtStop.order[:i], h.openAtStop.order[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	h.openAtStop.mu.Unlock()
+	if localSkipped > 0 && logger != nil {
+		logger.Warn("V2 HTTP record: per-session open-at-stop mock cap reached; excess open-at-stop exchanges skipped",
+			zap.Int("cap", maxOpenAtStopMocksPerSession),
+			zap.Int("skipped_on_conn", localSkipped),
+			zap.Int("session_skipped", sessionSkipped))
+	}
+}
+
+// openAtStopFault is the fault of a call still waiting for its first answer
+// byte when the recording ended (the stop, the relay's teardown at the stop,
+// or the application's own exit): replay holds the call unanswered until the
+// application closes or the run ends, matching it only as a last resort when
+// no answered recording matches. AppEndedFirst stays false: the application
+// did not give up, so its FIN ends the hold at replay.
+func openAtStopFault() *models.Fault {
+	return &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Observed: "no answer by the recording's end"}
+}
+
+// openAtStopOnSignal returns openAtStopFault when a recording's stop signal
+// woke PeekOrStop while the connection was still open with no response bytes,
+// unless a capture hole, an unasked server message, or a pre-stop peer end
+// already owns the exchange (which noAnswerFault judges when EOF arrives).
+func openAtStopOnSignal(sess *supervisor.Session) *models.Fault {
+	if _, hole := sess.EndedAtHole(fakeconn.FromDest); hole {
+		return nil
+	}
+	if sess.ServerSpokeUnasked() {
+		return nil
+	}
+	if clientEndJudges(sess) {
+		switch sess.ClientEndNoFault() {
+		case supervisor.EndAtStop, supervisor.EndAtExit:
+			return openAtStopFault()
+		}
+		return nil
+	}
+	if _, ok := sess.FirstPeerEnded(); !ok || sess.EndFollowedStop() {
+		return openAtStopFault()
+	}
+	return nil
+}
+
 // noAnswerFault is the fault a call ended in that got no byte of an answer, as
 // the relay saw the connection end (Session.FirstPeerEnded), or nil when the
-// call is recorded as nothing, as before:
+// call is recorded as nothing:
+//   - the session closed the stream (err is not io.EOF: the supervisor's
+//     abort), or the capture lost part of it (Session.EndedAtHole): nothing
+//     is recorded;
 //   - the server sent bytes no request asked for before this request
 //     (Session.ServerSpokeUnasked: its 408 on a keep-alive connection that
 //     idled out as the client sent it): the end that follows is its idle
@@ -460,27 +738,27 @@ func passUpgradeThrough(sess *supervisor.Session) {
 //   - the client's own end judges it (clientEndJudges: it came before the
 //     destination's end reached the client, whichever end the relay read
 //     first):
-//     the application gave up on the call (its client's timeout) and closed,
-//     with no answer (FaultTimeout), on any request of the connection, unless
-//     that end records no fault (Session.ClientEndNoFault, below);
-//   - the destination's side ended first: it reset the connection
-//     (FaultReset) or closed it (FaultEOF), on the connection's first request
-//     only. On a later one that is the keep-alive idle-close race (the
-//     server's close met the request), and the client retries as above; and
-//     a capture that joined the connection partway
-//     (Session.JoinedMidConnection) does not know its first request;
-//   - neither side ended it: the relay ended the stream (the recording's
-//     stop), the session closed it (err is not io.EOF: the supervisor's
-//     abort), or the capture lost part of it (Session.EndedAtHole);
-//   - the client's own end, or else the first end, was the application's
-//     stop (Session.ClientEndNoFault, Session.EndFollowedStop): read after
-//     the recording's stop began (keploy stops the application),
-//     or the client's end as its process exited (the command's own exit
-//     included). The close of a call it had in flight is the stop's, not its
-//     client's timeout. So is a client's end the hooks cannot tell from its
-//     process's exit (the macOS and Windows hooks): no fault is recorded on
-//     an end nothing says was the application's giving up. One partway
-//     through the answer is left out (partAnswerLeftOut).
+//   - EndMayBeFault: the application gave up on the call (its client's
+//     timeout) and closed, with no answer (FaultTimeout, AppEndedFirst), on
+//     any request of the connection;
+//   - EndAtStop or EndAtExit: the recording's stop closed the application
+//     or its process exited while the call (such as a long-poll watch) was
+//     still waiting for its first answer byte: recorded with OpenAtStop so
+//     replay holds it open instead of failing with a 502;
+//   - EndUnjudged (the macOS and Windows hooks, where nothing distinguishes
+//     the client's giving up from its exit): nothing is recorded;
+//   - neither side ended it (the relay ended the stream at its teardown when
+//     the recording stopped) or the first end followed the stop
+//     (Session.EndFollowedStop): recorded with OpenAtStop for the same reason;
+//   - the destination's side ended first before any stop: it reset the
+//     connection (FaultReset) or closed it (FaultEOF), on the connection's
+//     first request only. On a later one that is the keep-alive idle-close
+//     race (the server's close met the request), and the client retries as
+//     above; and a capture that joined the connection partway
+//     (Session.JoinedMidConnection) does not know its first request.
+//
+// A call cut partway through its answer at the stop is left out instead
+// (partAnswerLeftOut).
 func noAnswerFault(sess *supervisor.Session, err error, exchanges int) *models.Fault {
 	if !errors.Is(err, io.EOF) {
 		return nil
@@ -492,13 +770,16 @@ func noAnswerFault(sess *supervisor.Session, err error, exchanges int) *models.F
 		return nil
 	}
 	if clientEndJudges(sess) {
-		if sess.ClientEndNoFault() != supervisor.EndMayBeFault {
-			return nil
+		switch sess.ClientEndNoFault() {
+		case supervisor.EndMayBeFault:
+			return &models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true, Observed: "the application closed the connection with no answer"}
+		case supervisor.EndAtStop, supervisor.EndAtExit:
+			return openAtStopFault()
 		}
-		return &models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true, Observed: "the application closed the connection with no answer"}
+		return nil
 	}
 	if _, ok := sess.FirstPeerEnded(); !ok || sess.EndFollowedStop() {
-		return nil
+		return openAtStopFault()
 	}
 	if exchanges != 1 || sess.JoinedMidConnection {
 		return nil
@@ -726,6 +1007,15 @@ const leftOutRefusedAtStop = supervisor.LeftOutRefusedAtStop
 // handed over (EmitMockOutcome), which counted it. A recordOne representative
 // lost so is not one: its caller gives its mark back (ptMark.giveBack).
 func emitV2(sess *supervisor.Session, logger *zap.Logger, m *models.Mock) (lost bool) {
+	if err := m.ValidateSpec(); err != nil {
+		if logger != nil {
+			logger.Warn("V2 HTTP record: refusing to emit malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.Error(err))
+		}
+		sess.ReportLeftOut(m, "malformed HTTP mock: "+err.Error())
+		return true
+	}
 	if c := sess.Ctx; sess.RouteMocksViaSyncMock || (c != nil && c.Err() != nil) {
 		lost, _ = sess.EmitMockOutcome(m, true)
 		return lost
@@ -1149,38 +1439,51 @@ func parseFinalResponse(m *FinalHTTP, req *http.Request) (resp *http.Response, c
 
 // decompressReadInPart is pkg.Decompress for a body its client read only in
 // part: what decodes before the cut, which is as much as the client could
-// decode. A body cut before any of it decodes (in the gzip header, or none of
-// it read) decodes to nothing. The cut is expected here, so it is not logged as
-// a failure. An encoding it does not decode is kept as it is, as Decompress
-// keeps it.
-func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, error) {
+// decode. A body cut before any of it decodes (in the gzip/zstd header, or none
+// of it read) decodes to nothing. The cut is expected here, so it is not logged
+// as a failure. When decoding fails (corrupt stream, zstd window > 8 MiB) or
+// the encoding is unsupported and the bytes are not valid UTF-8, undecoded is
+// true and the exact raw bytes are returned so callers store them as binary
+// rather than text. Valid UTF-8 bodies under an unsupported encoding stay text
+// (undecoded=false). Over-limit bombs still return pkg.ErrDecompressedTooLarge.
+func decompressReadInPart(encoding string, data []byte, limit int64) ([]byte, bool, string, error) {
 	var r io.Reader
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "gzip":
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return []byte{}, nil // cut in its header
+			return []byte{}, false, "", nil // cut in its header
 		}
 		if err != nil {
-			return nil, err
+			return data, true, pkg.BodyDecodeErrorReason(err), nil
 		}
 		defer zr.Close()
 		r = zr
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(data))
+	case "zstd":
+		zr, err := pkg.NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			return data, true, pkg.BodyDecodeErrorReason(err), nil
+		}
+		defer zr.Close()
+		r = zr
 	case "", "identity":
-		return data, nil
+		return data, false, "", nil
 	default:
-		return data, nil
+		if utf8.Valid(data) {
+			return data, false, "", nil
+		}
+		return data, true, "unsupported_encoding", nil
 	}
 	out, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(out)) > limit {
-		return nil, fmt.Errorf("%w of %d bytes (possible decompression bomb)", pkg.ErrDecompressedTooLarge, limit)
+		return nil, false, "", fmt.Errorf("%w of %d bytes (possible decompression bomb)", pkg.ErrDecompressedTooLarge, limit)
 	}
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, err
+		return data, true, pkg.BodyDecodeErrorReason(err), nil
 	}
-	return out, nil
+	return out, false, "", nil
 }
 
 // recordedDestPort is the destination port a call is recorded and its
@@ -1271,15 +1574,23 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	req.Header.Set("Host", req.Host)
 
 	var reqBody []byte
+	var reqBodyUndecoded bool
+	var bodyDecodeErr string
 	if req.Body != nil {
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read request body: %w", err)
 		}
-		if req.Header.Get("Content-Encoding") != "" {
-			reqBody, err = pkg.Decompress(h.Logger, req.Header.Get("Content-Encoding"), reqBody, pkg.MaxDecompressedSize)
+		if enc := req.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			var reason string
+			reqBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, reqBody, pkg.MaxDecompressedSize)
 			if err != nil {
 				return nil, fmt.Errorf("decompress request body: %w", err)
+			}
+			if undecoded {
+				reqBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 	}
@@ -1299,6 +1610,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	}
 
 	var respBody []byte
+	var respBodyUndecoded bool
 	// wire is the body as the server sent it, encoded (respBody once decoded):
 	// what a digest over the encoded bytes was computed over.
 	var wire []byte
@@ -1350,13 +1662,25 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			// Not a response with no body by rule (to a HEAD, a 204, a 304):
 			// its encoding describes a body it does not carry, and it is
 			// recorded, or not, as a whole one is.
+			var undecoded bool
+			var reason string
 			if (cut || m.RespReadInPart) && !responseHasNoBody(req.Method, respParsed.StatusCode) {
-				respBody, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
+				respBody, undecoded, reason, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
+				if undecoded {
+					h.Logger.Warn("failed to decode partial HTTP response body; storing raw bytes as binary",
+						zap.String("encoding", enc),
+						zap.String("reason", reason),
+						zap.Int("raw_bytes", len(respBody)))
+				}
 			} else {
-				respBody, err = pkg.Decompress(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
+				respBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("decompress response body: %w", err)
+			}
+			if undecoded {
+				respBodyUndecoded = true
+				bodyDecodeErr = reason
 			}
 		}
 		// A response with no body by rule (to a HEAD, a 1xx, 204 or 304)
@@ -1382,7 +1706,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// part (the only answer cut short that is recorded) has no place for the
 	// rest it did not read.
 	var marks *models.HTTPAnswerMarks
-	if fault == nil && !m.RespReadInPart {
+	if fault == nil && !m.RespReadInPart && !respBodyUndecoded {
 		marks = answerMarks(m.Resp, m.RespWrites, respParsed.Header.Get("Content-Encoding"), len(respBody))
 	}
 
@@ -1391,6 +1715,12 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		"type":      models.HTTPClient,
 		"operation": req.Method,
 		"connID":    connID,
+	}
+	if reqBodyUndecoded || respBodyUndecoded {
+		meta[models.MetadataBodyUndecoded] = "true"
+		if bodyDecodeErr != "" {
+			meta[models.MetadataBodyDecodeError] = bodyDecodeErr
+		}
 	}
 	if isHTTPExchangeTLS(opts.DstCfg, nil, opts.TLS || m.TLS, req.URL) {
 		meta["tls"] = "true"
@@ -1430,7 +1760,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// replay recomputes over the body it sends (models.MetadataBodyDigestsKey),
 	// once the exchange is known to be recorded: passthrough traffic is not.
 	// Not of a body its client read only in part: no digest is of a part.
-	if !cut && !m.RespReadInPart {
+	if !cut && !m.RespReadInPart && !respBodyUndecoded {
 		if note := bodydigest.Note(pkg.ToYamlHTTPHeader(respParsed.Header), respBody, wire); note != "" {
 			meta[models.MetadataBodyDigestsKey] = note
 		}
@@ -1446,6 +1776,20 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		ptLifetime = models.LifetimeSession
 		meta[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
 	}
+	var reqBodyText string
+	var reqBodyRaw models.BinaryBytes
+	if reqBodyUndecoded {
+		reqBodyRaw = models.BinaryBytes(reqBody)
+	} else {
+		reqBodyText = string(reqBody)
+	}
+	var respBodyText string
+	var respBodyRaw models.BinaryBytes
+	if respBodyUndecoded {
+		respBodyRaw = models.BinaryBytes(respBody)
+	} else {
+		respBodyText = string(respBody)
+	}
 	mock := &models.Mock{
 		Version: models.GetVersion(),
 		Name:    "mocks",
@@ -1453,19 +1797,23 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		Spec: models.MockSpec{
 			Metadata: meta,
 			HTTPReq: &models.HTTPReq{
-				Method:     models.Method(req.Method),
-				ProtoMajor: req.ProtoMajor,
-				ProtoMinor: req.ProtoMinor,
-				URL:        req.URL.String(),
-				Header:     pkg.ToYamlHTTPHeader(req.Header),
-				Body:       string(reqBody),
-				URLParams:  pkg.URLParams(req),
+				Method:        models.Method(req.Method),
+				ProtoMajor:    req.ProtoMajor,
+				ProtoMinor:    req.ProtoMinor,
+				URL:           req.URL.String(),
+				Header:        pkg.ToYamlHTTPHeader(req.Header),
+				Body:          reqBodyText,
+				BodyRaw:       reqBodyRaw,
+				BodyUndecoded: reqBodyUndecoded,
+				URLParams:     pkg.URLParams(req),
 			},
 			HTTPResp: &models.HTTPResp{
 				StatusCode:    respParsed.StatusCode,
 				StatusMessage: customReason(respParsed),
 				Header:        pkg.ToYamlHTTPHeader(respParsed.Header),
-				Body:          string(respBody),
+				Body:          respBodyText,
+				BodyRaw:       respBodyRaw,
+				BodyUndecoded: respBodyUndecoded,
 
 				// Replay serves this response: keep what it takes to serve a
 				// repeated header (Set-Cookie) on its own lines.

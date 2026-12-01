@@ -326,7 +326,7 @@ func (m *Mock) IndexEntryFrom(src PayloadSource) *Mock {
 	}
 	c := *m
 	c.pooled = false
-	c.responseHydrator = nil
+	c.spilled = nil
 	d := *m.onDisk
 	d.src = src
 	c.onDisk = &d

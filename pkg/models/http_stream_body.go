@@ -88,42 +88,48 @@ func (c HTTPStreamChunk) ValueByKey(key string) (string, bool) {
 func (h HTTPResp) MarshalYAML() (interface{}, error) {
 	bodyNode := &yamlLib.Node{}
 	marks := h.Marks
-	if chunks, ok := streamChunksForYAML(h); ok {
-		// Streaming response — encode as a YAML sequence of chunks. A fresh
-		// recording's frames are split from its body here: each takes the
-		// time of the write that completed it, and the marks move to the
-		// body the frames read back as. A response read back from frames
-		// (StreamBody) has both already.
-		if marks != nil && len(h.StreamBody) == 0 {
-			chunks, marks = marksOnFrames(h, chunks)
+	if !h.BodyUndecoded {
+		if chunks, ok := streamChunksForYAML(h); ok {
+			// Streaming response — encode as a YAML sequence of chunks. A fresh
+			// recording's frames are split from its body here: each takes the
+			// time of the write that completed it, and the marks move to the
+			// body the frames read back as. A response read back from frames
+			// (StreamBody) has both already.
+			if marks != nil && len(h.StreamBody) == 0 {
+				chunks, marks = marksOnFrames(h, chunks)
+			}
+			bodyNode = encodeStreamChunksNode(chunks)
+		} else {
+			// Non-streaming response, OR a stream whose bytes cannot survive the
+			// chunked representation — encode the body as a plain string scalar
+			// (yaml.v3 auto-promotes an untagged non-UTF-8 scalar to !!binary).
+			//
+			// Reconstruct the flat body from the chunks when the chunk form was
+			// rejected and Body is empty: StreamBody travels independently of Body
+			// over the transport, so a producer that populated only the chunk form
+			// would otherwise have its entire body silently written as "".
+			body := h.Body
+			if body == "" && len(h.StreamBody) > 0 {
+				body = streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
+			}
+			if YAMLBlockScalarUnsafe(body) {
+				// Node.Encode writes it as a block scalar and parses that
+				// back, which fails (YAMLBlockScalarUnsafe): the mock was lost.
+				bodyNode = &yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: body, Style: yamlLib.DoubleQuotedStyle}
+			} else if err := bodyNode.Encode(body); err != nil {
+				return nil, err
+			}
 		}
-		bodyNode = encodeStreamChunksNode(chunks)
-	} else {
-		// Non-streaming response, OR a stream whose bytes cannot survive the
-		// chunked representation — encode the body as a plain string scalar
-		// (yaml.v3 auto-promotes an untagged non-UTF-8 scalar to !!binary).
-		//
-		// Reconstruct the flat body from the chunks when the chunk form was
-		// rejected and Body is empty: StreamBody travels independently of Body
-		// over the transport, so a producer that populated only the chunk form
-		// would otherwise have its entire body silently written as "".
-		body := h.Body
-		if body == "" && len(h.StreamBody) > 0 {
-			body = streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
-		}
-		if YAMLBlockScalarUnsafe(body) {
-			// Node.Encode writes it as a block scalar and parses that
-			// back, which fails (YAMLBlockScalarUnsafe): the mock was lost.
-			bodyNode = &yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: body, Style: yamlLib.DoubleQuotedStyle}
-		} else if err := bodyNode.Encode(body); err != nil {
-			return nil, err
-		}
+	} else if err := bodyNode.Encode(""); err != nil {
+		return nil, err
 	}
 
 	type httpRespYAML struct {
 		StatusCode    int               `yaml:"status_code"`
 		Header        map[string]string `yaml:"header"`
 		Body          *yamlLib.Node     `yaml:"body"`
+		BodyRaw       BinaryBytes       `yaml:"body_raw,omitempty"`
+		BodyUndecoded bool              `yaml:"body_undecoded,omitempty"`
 		BodySkipped   bool              `yaml:"body_skipped,omitempty"`
 		BodySize      int64             `yaml:"body_size,omitempty"`
 		StatusMessage string            `yaml:"status_message"`
@@ -140,6 +146,8 @@ func (h HTTPResp) MarshalYAML() (interface{}, error) {
 		StatusCode:    h.StatusCode,
 		Header:        h.Header,
 		Body:          bodyNode,
+		BodyRaw:       h.BodyRaw,
+		BodyUndecoded: h.BodyUndecoded,
 		BodySkipped:   h.BodySkipped,
 		BodySize:      h.BodySize,
 		StatusMessage: h.StatusMessage,
@@ -161,6 +169,8 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 		StatusCode    int               `yaml:"status_code"`
 		Header        map[string]string `yaml:"header"`
 		Body          yamlLib.Node      `yaml:"body"`
+		BodyRaw       BinaryBytes       `yaml:"body_raw,omitempty"`
+		BodyUndecoded bool              `yaml:"body_undecoded,omitempty"`
 		BodySkipped   bool              `yaml:"body_skipped,omitempty"`
 		BodySize      int64             `yaml:"body_size,omitempty"`
 		StatusMessage string            `yaml:"status_message"`
@@ -180,6 +190,8 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 
 	h.StatusCode = raw.StatusCode
 	h.Header = raw.Header
+	h.BodyRaw = raw.BodyRaw
+	h.BodyUndecoded = raw.BodyUndecoded
 	h.BodySkipped = raw.BodySkipped
 	h.BodySize = raw.BodySize
 	h.StatusMessage = raw.StatusMessage

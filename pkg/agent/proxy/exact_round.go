@@ -537,9 +537,10 @@ func (m *MockManager) ClaimOnce(key string) bool {
 }
 
 var (
-	_ integrations.MockMemDb = (*MockManager)(nil)
-	_ integrations.MockMemDb = (*roundScope)(nil)
-	_ integrations.MockMemDb = (*heldScope)(nil)
+	_ integrations.MockMemDb           = (*MockManager)(nil)
+	_ integrations.MockMemDb           = (*roundScope)(nil)
+	_ integrations.MockMemDb           = (*heldScope)(nil)
+	_ integrations.StartupServeTracker = (*MockManager)(nil)
 )
 
 // roundGuard is a take checked against a snapshot's round (at): refused, and
@@ -1176,7 +1177,10 @@ func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 	return s.markMockAsUsed(mock, &s.g)
 }
 
-var _ integrations.RoundScope = (*roundScope)(nil)
+var (
+	_ integrations.RoundScope          = (*roundScope)(nil)
+	_ integrations.StartupServeTracker = (*roundScope)(nil)
+)
 
 // ServingFor implements integrations.ServeTeller: the manager, whose consume
 // doors tell the served observer that what they serve is served in the
@@ -1339,8 +1343,9 @@ func (v *exactView) testName() string {
 }
 
 var (
-	_ integrations.CallViewDiagnoser  = (*heldScope)(nil)
-	_ integrations.CallViewGoneTeller = (*heldScope)(nil)
+	_ integrations.CallViewDiagnoser   = (*heldScope)(nil)
+	_ integrations.CallViewGoneTeller  = (*heldScope)(nil)
+	_ integrations.StartupServeTracker = (*heldScope)(nil)
 )
 
 // SequenceView implements integrations.SequenceViewer: the sequence view of

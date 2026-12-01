@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/models/postgres"
@@ -35,6 +36,9 @@ import (
 // Postgres) still go through the legacy YAML path because their specs
 // contain pre-encoded yaml.Node fields (req.Message).
 func EncodeMockJSON(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDocJSON, bool, error) {
+	if err := mock.ValidateSpec(); err != nil {
+		return nil, true, err
+	}
 	if err := faultDropped(mock); err != nil {
 		return nil, false, err
 	}
@@ -71,65 +75,27 @@ func EncodeMockJSON(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTraffic
 	var spec any
 	switch mock.Kind {
 	case models.HTTP:
-		spec = models.HTTPSchema{
-			Metadata:         mock.Spec.Metadata,
-			Request:          *mock.Spec.HTTPReq,
-			Response:         *mock.Spec.HTTPResp,
-			Created:          mock.Spec.Created,
-			ReqTimestampMock: mock.Spec.ReqTimestampMock,
-			ResTimestampMock: mock.Spec.ResTimestampMock,
-			Fault:            mock.Spec.Fault,
+		s, err := httpSpecOf(mock)
+		if err != nil {
+			return nil, true, err
 		}
+		spec = s
 	case models.DNS:
-		var dnsReq models.DNSReq
-		if mock.Spec.DNSReq != nil {
-			dnsReq = *mock.Spec.DNSReq
-		}
-		var dnsResp models.DNSResp
-		if mock.Spec.DNSResp != nil {
-			dnsResp = *mock.Spec.DNSResp
-		}
-		spec = models.DNSSchema{
-			Metadata:         mock.Spec.Metadata,
-			Request:          dnsReq,
-			Response:         dnsResp,
-			ReqTimestampMock: mock.Spec.ReqTimestampMock,
-			ResTimestampMock: mock.Spec.ResTimestampMock,
-		}
+		spec = dnsSpecOf(mock)
 	case models.GENERIC:
-		spec = models.GenericSchema{
-			Metadata:         mock.Spec.Metadata,
-			GenericRequests:  mock.Spec.GenericRequests,
-			GenericResponses: mock.Spec.GenericResponses,
-			ReqTimestampMock: mock.Spec.ReqTimestampMock,
-			ResTimestampMock: mock.Spec.ResTimestampMock,
-		}
+		spec = genericSpecOf(mock)
 	case models.HTTP2:
-		var http2Req models.HTTP2Req
-		if mock.Spec.HTTP2Req != nil {
-			http2Req = *mock.Spec.HTTP2Req
+		s, err := http2SpecOf(mock)
+		if err != nil {
+			return nil, true, err
 		}
-		var http2Resp models.HTTP2Resp
-		if mock.Spec.HTTP2Resp != nil {
-			http2Resp = *mock.Spec.HTTP2Resp
-		}
-		spec = models.HTTP2Schema{
-			Metadata:         mock.Spec.Metadata,
-			Request:          http2Req,
-			Response:         http2Resp,
-			Created:          mock.Spec.Created,
-			ReqTimestampMock: mock.Spec.ReqTimestampMock,
-			ResTimestampMock: mock.Spec.ResTimestampMock,
-		}
+		spec = s
 	case models.GRPC_EXPORT:
-		spec = models.GrpcSpec{
-			Metadata:         mock.Spec.Metadata,
-			GrpcReq:          *mock.Spec.GRPCReq,
-			GrpcResp:         *mock.Spec.GRPCResp,
-			ReqTimestampMock: mock.Spec.ReqTimestampMock,
-			ResTimestampMock: mock.Spec.ResTimestampMock,
-			Fault:            mock.Spec.Fault,
+		s, err := grpcSpecOf(mock)
+		if err != nil {
+			return nil, true, err
 		}
+		spec = s
 	case models.ConnectionFailure:
 		s, err := connFailureSchemaOf(mock, logger)
 		if err != nil {
@@ -317,7 +283,9 @@ func firstNonUTF8Body(mock *models.Mock) (string, bool) {
 var errMapperEncode = errors.New("mock encode mapper failure")
 
 func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc, error) {
-
+	if err := mock.ValidateSpec(); err != nil {
+		return nil, err
+	}
 	if err := faultDropped(mock); err != nil {
 		return nil, err
 	}
@@ -413,7 +381,11 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 		}
 
 	case models.HTTP:
-		err := yaml.EncodeNode(&yamlDoc.Spec, httpSpecOf(mock))
+		spec, err := httpSpecOf(mock)
+		if err != nil {
+			return nil, err
+		}
+		err = yaml.EncodeNode(&yamlDoc.Spec, spec)
 		if err != nil {
 			utils.LogError(logger, err, "failed to marshal the http input-output as yaml")
 			return nil, err
@@ -468,7 +440,11 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 			return nil, err
 		}
 	case models.GRPC_EXPORT:
-		err := yaml.EncodeNode(&yamlDoc.Spec, grpcSpecOf(mock))
+		spec, err := grpcSpecOf(mock)
+		if err != nil {
+			return nil, err
+		}
+		err = yaml.EncodeNode(&yamlDoc.Spec, spec)
 		if err != nil {
 			utils.LogError(logger, err, "failed to marshal gRPC of external call into yaml")
 			return nil, err
@@ -517,7 +493,11 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 			return nil, err
 		}
 	case models.HTTP2:
-		err := yaml.EncodeNode(&yamlDoc.Spec, http2SpecOf(mock))
+		spec, err := http2SpecOf(mock)
+		if err != nil {
+			return nil, err
+		}
+		err = yaml.EncodeNode(&yamlDoc.Spec, spec)
 		if err != nil {
 			utils.LogError(logger, err, "failed to marshal the HTTP/2 input-output as yaml")
 			return nil, err
@@ -756,6 +736,9 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				return nil, err
 			}
 
+			pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+			pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
+
 			mock.Spec = models.MockSpec{
 				Metadata: httpSpec.Metadata,
 
@@ -866,7 +849,7 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				return nil, fmt.Errorf("mock %q (%s): %w", m.Name, m.Kind, err)
 			}
 			mock.Spec = *mockSpec
-		case models.HTTP2:
+		case models.HTTP2, models.HTTP2Fault:
 			http2Spec := models.HTTP2Schema{}
 			err := m.Spec.Decode(&http2Spec)
 			if err != nil {
@@ -881,6 +864,11 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 				Created:          http2Spec.Created,
 				ReqTimestampMock: http2Spec.ReqTimestampMock,
 				ResTimestampMock: http2Spec.ResTimestampMock,
+				Fault:            http2Spec.Fault,
+			}
+			mock.Kind = models.HTTP2
+			if !faultKindSupported(m.Kind, &mock, logger, rewrite) {
+				continue
 			}
 		case models.PostgresV3:
 			var spec postgresV3YamlSpec
@@ -1169,6 +1157,9 @@ func connFailureSupported(mock *models.Mock, logger *zap.Logger, rewrite bool) b
 // gRPC mock's fault is written as it is (kind HttpFault, GrpcFault), for the
 // reader to enact or refuse.
 func faultDropped(mock *models.Mock) error {
+	if mock == nil {
+		return nil
+	}
 	if mock.Kind == models.HTTP || mock.Kind == models.GRPC_EXPORT {
 		return nil
 	}
@@ -1828,6 +1819,8 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 			if err := json.Unmarshal(m.Spec, &s); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal http mock %q: %w", m.Name, err)
 			}
+			pkg.NormalizeLegacyZstdReq(logger, &s.Request)
+			pkg.NormalizeLegacyZstdResp(logger, &s.Response)
 			mock.Spec = models.MockSpec{
 				Metadata:         s.Metadata,
 				HTTPReq:          &s.Request,
@@ -1886,7 +1879,7 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 				ReqTimestampMock: s.ReqTimestampMock,
 				ResTimestampMock: s.ResTimestampMock,
 			}
-		case models.HTTP2:
+		case models.HTTP2, models.HTTP2Fault:
 			var s models.HTTP2Schema
 			if err := json.Unmarshal(m.Spec, &s); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal http2 mock %q: %w", m.Name, err)
@@ -1898,6 +1891,11 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 				Created:          s.Created,
 				ReqTimestampMock: s.ReqTimestampMock,
 				ResTimestampMock: s.ResTimestampMock,
+				Fault:            s.Fault,
+			}
+			mock.Kind = models.HTTP2
+			if !faultKindSupported(m.Kind, &mock, logger, rewrite) {
+				continue
 			}
 		case models.PostgresV2:
 			type pgRequest struct {

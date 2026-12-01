@@ -181,7 +181,7 @@ func TestReadThroughKey_MongoReadOnlyAndExactShape(t *testing.T) {
 	validFindReq := `{ SectionSingle msg: {"find":"service_configs","filter":{"serviceId":"svc-alpha"},"$db":"appdb"} }`
 	spilled := mongoFindSectionMock(validFindReq)
 	spilled.Spec.MongoResponses = nil
-	spilled.responseHydrator = func() (*HTTPResp, []MongoResponse, error) { return nil, nil, nil }
+	spilled.SetResponseHydrator(func() (*HTTPResp, []MongoResponse, error) { return nil, nil, nil })
 	if !spilled.HasSpilledResponse() {
 		t.Fatal("expected spilled fixture to report HasSpilledResponse() == true")
 	}
@@ -998,5 +998,37 @@ func TestReadThroughResponseDigest_IgnoresVolatileMetadata(t *testing.T) {
 	}
 	if ReadThroughResponseDigest(h1) == ReadThroughResponseDigest(hDiff) {
 		t.Fatal("HTTP responses with different bodies must produce distinct digests")
+	}
+}
+
+func TestReadThroughExcludesAsyncLaneMocks(t *testing.T) {
+	base := httpTestMock("GET", "http://config.internal/v1/flags?watch=true", nil, 200)
+	base.Spec.HTTPResp.Body = `{"v":1}`
+
+	if key, ok := ReadThroughKey(base); !ok || key == "" {
+		t.Fatalf("baseline HTTP GET should be read-through eligible, got (%q, %v)", key, ok)
+	}
+	if key, ok := ReadThroughRequestKey(base); !ok || key == "" {
+		t.Fatalf("baseline HTTP GET request key should be eligible, got (%q, %v)", key, ok)
+	}
+
+	// Tagging IsAsyncLane (as syncMock does before downstream AsyncRecorder
+	// stamps Spec.Async) must exclude the mock from both read-through keys and
+	// MarkReadThrough so async-lane mocks never enter the read-through cache.
+	asyncLane := httpTestMock("GET", "http://config.internal/v1/flags?watch=true", nil, 200)
+	asyncLane.Spec.HTTPResp.Body = `{"v":1}`
+	asyncLane.TestModeInfo.IsAsyncLane = true
+	if asyncLane.IsAsync() {
+		t.Fatalf("fixture should keep Spec.Async nil to isolate TestModeInfo.IsAsyncLane")
+	}
+
+	if key, ok := ReadThroughKey(asyncLane); ok || key != "" {
+		t.Fatalf("ReadThroughKey(IsAsyncLane=true) = (%q, %v), want (\"\", false)", key, ok)
+	}
+	if key, ok := ReadThroughRequestKey(asyncLane); ok || key != "" {
+		t.Fatalf("ReadThroughRequestKey(IsAsyncLane=true) = (%q, %v), want (\"\", false)", key, ok)
+	}
+	if MarkReadThrough(asyncLane) {
+		t.Fatalf("MarkReadThrough(IsAsyncLane=true) = true, want false")
 	}
 }

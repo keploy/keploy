@@ -88,6 +88,9 @@ func TestWatermark_HoldsWhatAParserHasNotGotTo(t *testing.T) {
 
 	readChunk(t, h.r.ClientStream())
 	blockInRead(t, h.r.ClientStream())
+	awaitState(t, "the forwarder to let go of the request", func() bool {
+		return h.r.teeC2D.progress.held.Load() == 0
+	})
 	if w.PendingBefore(after) {
 		t.Fatalf("PendingBefore: true once the parser had taken everything and waited for more: %v", w.PendingOn(after))
 	}

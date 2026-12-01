@@ -90,3 +90,115 @@ func TestSendTestCaseOfAsksTheStreamUnderTheManagersLocks(t *testing.T) {
 		return true
 	})
 }
+
+// SendTestCaseOfDests holds every manager's lock atomically while asking the
+// stream, and notes each manager under its own destination key (e.g. bare pod
+// name on a per-app manager vs recording key on the node-default manager).
+func TestSendTestCaseOfDestsLocksAtomicallyAndKeysPerManager(t *testing.T) {
+	own, node := New(zap.NewNop()), New(zap.NewNop())
+	own.SetDestinationOf(appOf, nil)
+	node.SetDestinationOf(appOf, nil)
+	fullLane(t, own)
+	fullLane(t, node)
+	queueAt(t, outQueueMaxBytes)
+
+	t0 := time.Now().Add(-time.Minute)
+	targets := []SendTestCaseDest{
+		{Mgr: own, Dest: "pod-a"},
+		{Mgr: nil, Dest: "ignored"},
+		{Mgr: node, Dest: "rec-app-1"},
+		{Mgr: own, Dest: "duplicate-ignored"},
+	}
+
+	var locksHeld bool
+	if !SendTestCaseOfDests(targets, "tc-pod-a-1", t0.Add(10*time.Second), t0.Add(11*time.Second), func() bool {
+		if own.sharedLossMu.TryLock() {
+			own.sharedLossMu.Unlock()
+			t.Error("own.sharedLossMu was unlocked during send callback")
+		}
+		if node.sharedLossMu.TryLock() {
+			node.sharedLossMu.Unlock()
+			t.Error("node.sharedLossMu was unlocked during send callback")
+		}
+		locksHeld = true
+		return true
+	}) {
+		t.Fatal("SendTestCaseOfDests refused tc-pod-a-1 unexpectedly")
+	}
+	if !locksHeld {
+		t.Fatal("send callback did not run")
+	}
+
+	if got := own.firstSentOf("pod-a"); got == nil || !got.Equal(t0.Add(10*time.Second)) {
+		t.Fatalf("own.firstSentOf(pod-a) = %v, want %v", got, t0.Add(10*time.Second))
+	}
+	if got := own.firstSentOf("rec-app-1"); got != nil {
+		t.Fatalf("own must not record under node's key rec-app-1, got %v", *got)
+	}
+	if got := node.firstSentOf("rec-app-1"); got == nil || !got.Equal(t0.Add(10*time.Second)) {
+		t.Fatalf("node.firstSentOf(rec-app-1) = %v, want %v", got, t0.Add(10*time.Second))
+	}
+	if got := node.firstSentOf("pod-a"); got != nil {
+		t.Fatalf("node must not record under own's key pod-a, got %v", *got)
+	}
+
+	// A startup mock lost for pod-b (which has sent no test case yet on own)
+	// after pod-a's first test case is still a startup loss for pod-b, so
+	// subsequent pod-b test cases are left out while pod-a's earlier startup
+	// window is tracked independently under pod-a.
+	if got := sendNow(own, appStartupAt("boot-b", "pod-b", t0.Add(12*time.Second)), ""); got != MockDroppedOutputFull {
+		t.Fatalf("startup mock drop for pod-b = %q, want %q", got, MockDroppedOutputFull)
+	}
+	asked := 0
+	if SendTestCaseOfDests([]SendTestCaseDest{{Mgr: own, Dest: "pod-b"}, {Mgr: node, Dest: "rec-app-1"}},
+		"tc-pod-b-1", t0.Add(20*time.Second), t0.Add(21*time.Second), func() bool {
+			asked++
+			return true
+		}) {
+		t.Fatal("pod-b test case after pod-b startup mock loss must be left out")
+	}
+	if asked != 0 {
+		t.Fatalf("send callback ran %d times when own left test case out, want 0", asked)
+	}
+	node.sharedLossMu.Lock()
+	var nodeSent []string
+	for _, tc := range node.sentTCs.of("rec-app-1").tcs {
+		nodeSent = append(nodeSent, tc.name)
+	}
+	node.sharedLossMu.Unlock()
+	if got := fmt.Sprint(nodeSent); got != "[tc-pod-a-1]" {
+		t.Fatalf("node must not note tc-pod-b-1 when own left it out: sent=%s", got)
+	}
+}
+
+// Per-Dest keying differs in behaviour from one shared dest: after pod-a's
+// first test case, a lost pod-a start-up mock on the per-app manager is a
+// test's (pod-a has a first) with the per-pod key, so a later pod-a test case
+// outside its request is sent; with the shared recording key, pod-a has no
+// first and the loss leaves the later test case out.
+func TestSendTestCaseOfDestsPerDestKeyingDiffersFromSharedDest(t *testing.T) {
+	for _, perPod := range []bool{true, false} {
+		own, node := New(zap.NewNop()), New(zap.NewNop())
+		own.SetDestinationOf(appOf, nil)
+		node.SetDestinationOf(appOf, nil)
+		fullLane(t, own)
+		fullLane(t, node)
+		queueAt(t, outQueueMaxBytes)
+		t0 := time.Now().Add(-time.Minute)
+		ownDest := "rec-app-1"
+		if perPod {
+			ownDest = "pod-a"
+		}
+		if !SendTestCaseOfDests([]SendTestCaseDest{{Mgr: own, Dest: ownDest}, {Mgr: node, Dest: "rec-app-1"}}, "tc1", t0.Add(10*time.Second), t0.Add(11*time.Second), nil) {
+			t.Fatalf("perPod=%v: tc1 not sent", perPod)
+		}
+		d := sendNow(own, appStartupAt("boot-a2", "pod-a", t0.Add(12*time.Second)), "")
+		if d != MockDroppedOutputFull {
+			t.Fatalf("perPod=%v: drop = %q, want %q", perPod, d, MockDroppedOutputFull)
+		}
+		got := SendTestCaseOfDests([]SendTestCaseDest{{Mgr: own, Dest: ownDest}, {Mgr: node, Dest: "rec-app-1"}}, "tc2", t0.Add(20*time.Second), t0.Add(21*time.Second), nil)
+		if got != perPod {
+			t.Errorf("perPod=%v: tc2 sent=%v, want %v", perPod, got, perPod)
+		}
+	}
+}

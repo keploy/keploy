@@ -30,4 +30,5 @@ type HTTP2Schema struct {
 	Created          int64             `json:"created" yaml:"created,omitempty"`
 	ReqTimestampMock time.Time         `json:"reqTimestampMock" yaml:"reqTimestampMock,omitempty"`
 	ResTimestampMock time.Time         `json:"resTimestampMock" yaml:"resTimestampMock,omitempty"`
+	Fault            *Fault            `json:"fault,omitempty" yaml:"fault,omitempty"`
 }

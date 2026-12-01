@@ -52,6 +52,10 @@ func (pm *IngressProxyManager) SetRequestTaker(t RequestTaker) { pm.requestTaker
 // (SetRequestTaker): nil where none.
 func (pm *IngressProxyManager) RequestTaker() RequestTaker { return pm.requestTaker }
 
+// HasRequestTaker reports whether the ingress has a request taker wired
+// (SetRequestTaker).
+func (pm *IngressProxyManager) HasRequestTaker() bool { return pm != nil && pm.requestTaker != nil }
+
 // maxTakenBody is the largest request body the ingress reads before the
 // application is given it, for the learn step: a recording keeps a larger
 // one apart from its test case (hooksUtils.LargeBodyThreshold), which the
@@ -151,7 +155,7 @@ var tooLarge = fmt.Sprintf("its body is larger than the %d bytes keploy reads of
 func readTakenBody(live *models.HTTPReq, h http.Header, body []byte) string {
 	if enc := strings.TrimSpace(h.Get("Content-Encoding")); enc != "" {
 		switch strings.ToLower(enc) {
-		case "gzip", "br":
+		case "gzip", "br", "zstd":
 			decoded, err := pkg.Decompress(zap.NewNop(), enc, body, maxTakenBody)
 			switch {
 			case errors.Is(err, pkg.ErrDecompressedTooLarge):

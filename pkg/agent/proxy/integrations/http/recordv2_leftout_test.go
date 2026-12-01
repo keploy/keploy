@@ -3,11 +3,13 @@ package http
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -175,9 +177,11 @@ func TestRecordV2_ReportsAnExchangeItStopsOn(t *testing.T) {
 		{
 			name: "its mock cannot be built",
 			feed: func(_ *supervisor.Session, sendReq, sendResp func([]byte, time.Time, time.Time), closeResp func()) {
-				// A gzip body that is not gzip: the request frames, and
-				// does not decompress.
-				sendReq([]byte("POST /x HTTP/1.1\r\nHost: ex\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"), reqAt, reqAt)
+				// A zstd bomb inflating past MaxDecompressedSize: the request
+				// frames cleanly and buildHTTPMock rejects it at decompress.
+				bomb := zstdCompressTest(t, pkg.ZstdHTTPMaxWindow, make([]byte, pkg.MaxDecompressedSize+1))
+				head := fmt.Sprintf("POST /x HTTP/1.1\r\nHost: ex\r\nContent-Encoding: zstd\r\nContent-Length: %d\r\n\r\n", len(bomb))
+				sendReq(append([]byte(head), bomb...), reqAt, reqAt)
 				sendResp(canonicalResponse, respAt, respAt)
 				closeResp()
 			},
@@ -296,7 +300,13 @@ func TestRecordV2_ReportsNothingWhenTheServersStreamEndsWithoutAResponse(t *test
 		name string
 		end  func(sess *supervisor.Session, sendResp func([]byte, time.Time, time.Time), closeResp func())
 	}{
-		{"the server closed", func(_ *supervisor.Session, _ func([]byte, time.Time, time.Time), closeResp func()) { closeResp() }},
+		{"the server closed", func(sess *supervisor.Session, _ func([]byte, time.Time, time.Time), closeResp func()) {
+			// Idle-close race on a pooled/mid-connection session: the server's
+			// close records no fault and reports nothing left out.
+			sess.JoinedMidConnection = true
+			sess.MarkPeerEnded(fakeconn.FromDest, false)
+			closeResp()
+		}},
 		{"its session closed the stream", func(sess *supervisor.Session, _ func([]byte, time.Time, time.Time), _ func()) {
 			_ = sess.DestStream.Close()
 		}},
@@ -345,6 +355,10 @@ func TestRecordV2_AtARecordingStopReportsTheExchangeItCut(t *testing.T) {
 		blocked  func(sess *supervisor.Session) *fakeconn.FakeConn
 		wake     func(l *leftOutSession)
 		reported bool
+		// exactReason: when set, the left-out reason equals the bare mark
+		// ("per_conn_cap") because LeaveOutIfIncomplete left out the
+		// OpenAtStop mock directly, rather than ReportStoppedOn prefixing it.
+		exactReason bool
 		// fails: recordV2 returns the read's own error, with nothing
 		// captured to report.
 		fails bool
@@ -381,10 +395,12 @@ func TestRecordV2_AtARecordingStopReportsTheExchangeItCut(t *testing.T) {
 			reported: true,
 		},
 		{
-			name:    "the server's stream ends before its response",
-			feed:    func(l *leftOutSession) { l.sendReq(canonicalRequest, reqAt, reqAt) },
-			blocked: func(sess *supervisor.Session) *fakeconn.FakeConn { return sess.DestStream },
-			wake:    func(l *leftOutSession) { l.closeResp() },
+			name:        "the server's stream ends before its response",
+			feed:        func(l *leftOutSession) { l.sendReq(canonicalRequest, reqAt, reqAt) },
+			blocked:     func(sess *supervisor.Session) *fakeconn.FakeConn { return sess.DestStream },
+			wake:        func(l *leftOutSession) { l.closeResp() },
+			reported:    true,
+			exactReason: true,
 		},
 		{
 			name: "its response's body is still to come",
@@ -469,7 +485,12 @@ func TestRecordV2_AtARecordingStopReportsTheExchangeItCut(t *testing.T) {
 			if len(w) != 1 {
 				t.Fatalf("%d left-out WARNs, want the cut exchange's", len(w))
 			}
-			if reason, _ := w[0].ContextMap()["reason"].(string); !strings.HasPrefix(reason, "per_conn_cap: ") {
+			reason, _ := w[0].ContextMap()["reason"].(string)
+			if tc.exactReason {
+				if reason != "per_conn_cap" {
+					t.Fatalf("left out for %q, want %q", reason, "per_conn_cap")
+				}
+			} else if !strings.HasPrefix(reason, "per_conn_cap: ") {
 				t.Fatalf("left out for %q, want it under the relay's mark", reason)
 			}
 		})
