@@ -1245,7 +1245,10 @@ func TestUDPDNS_DualStackAFInet6_IPv4MappedSNAT(t *testing.T) {
 		var round atomic.Int64
 		round.Store(-1)
 		var acks atomic.Int64
-		spin := runtime.NumCPU() > senders
+		// Use GOMAXPROCS(0) (cgroup CPU-quota aware since Go 1.25) rather than
+		// runtime.NumCPU() so spinning sender threads do not get CFS-throttled
+		// inside CPU-limited CI containers.
+		spin := runtime.GOMAXPROCS(0) > senders
 		var wg sync.WaitGroup
 		for s := 0; s < senders; s++ {
 			wg.Add(1)
