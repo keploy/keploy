@@ -7754,9 +7754,29 @@ func (p *Proxy) logSelfCalls() {
 		zap.String("reason", models.ReasonLoopbackOutsideRun))
 }
 
-// unnamedCallerWarning is what the agent says of a connection to a listener
-// of the run's own tree whose caller it cannot name in its PID namespace.
-const unnamedCallerWarning = "a connection to the run's own listener came from a process keploy cannot name in its PID namespace, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case"
+// unnamedCallerGuidance returns the per-connection warning, end-of-run summary
+// warning, and next_step advice for the given GOOS when callerOf cannot name a
+// redirected connection's sending process.
+func unnamedCallerGuidance(goos string) (warning, summary, nextStep string) {
+	switch goos {
+	case "windows":
+		return "a connection to the run's own listener came from a process keploy could not identify, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy could not identify; none of the calls they carried was recorded as a test case",
+			"the Windows redirector shim did not report the sending process PID over its control pipe; check the Windows interception shim or update the keploy agent"
+	case "darwin":
+		return "a connection to the run's own listener came from a process keploy could not identify, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy could not identify; none of the calls they carried was recorded as a test case",
+			"the macOS native hooks did not report the sending process PID; check the macOS native interception hooks and ingress wiring or update the keploy agent"
+	default:
+		return "a connection to the run's own listener came from a process keploy cannot name in its PID namespace, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy cannot name in its PID namespace; none of the calls they carried was recorded as a test case",
+			"run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"
+	}
+}
+
+// unnamedCallerWarning, unnamedCallerSummaryWarning, and unnamedCallerNextStep
+// hold the OS-appropriate messages for the active runtime.
+var unnamedCallerWarning, unnamedCallerSummaryWarning, unnamedCallerNextStep = unnamedCallerGuidance(runtime.GOOS)
 
 // logUnnamedConns logs, when the run ends, how many connections to the run's
 // own listeners came from a process the agent could not name (callerOf),
@@ -7776,9 +7796,9 @@ func (p *Proxy) logUnnamedConns() {
 			break
 		}
 	}
-	p.logger.Warn("connections to the run's own listeners came from processes keploy cannot name in its PID namespace; none of the calls they carried was recorded as a test case",
+	p.logger.Warn(unnamedCallerSummaryWarning,
 		zap.Int64("connections", n),
-		zap.String("next_step", "run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"))
+		zap.String("next_step", unnamedCallerNextStep))
 }
 
 func (p *Proxy) closeDependencyConns() {
@@ -7928,7 +7948,7 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 			p.logger.Warn(unnamedCallerWarning,
 				zap.String("destination", dstAddr), zap.Int("owner", owner),
 				zap.Uint32("caller_kernel_pid", dest.KernelPid),
-				zap.String("next_step", "run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"),
+				zap.String("next_step", unnamedCallerNextStep),
 				zap.String("note", "further such connections are counted at the end of a run that finishes"))
 		}
 	}

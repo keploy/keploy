@@ -63,6 +63,55 @@ func TestWindowsProcStartAndDescends(t *testing.T) {
 	}
 }
 
+// TestWindowsProcStartAndDescendsRejectExitedProcess verifies that an exited
+// process is treated as gone even while an open handle keeps its kernel object
+// (and PID/creation time) readable.
+func TestWindowsProcStartAndDescendsRejectExitedProcess(t *testing.T) {
+	self := os.Getpid()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWindowsWinprocHolderHelper$")
+	cmd.Env = append(os.Environ(), envWinprocHold+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	child := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	// Hold an open handle so Windows keeps the process object alive after exit.
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(child))
+	if err != nil {
+		t.Fatalf("OpenProcess(child %d): %v", child, err)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	if _, ok := ProcStart(child); !ok {
+		t.Fatalf("running child %d must be alive", child)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill child %d: %v", child, err)
+	}
+	if ev, err := windows.WaitForSingleObject(h, 10_000); err != nil || ev != windows.WAIT_OBJECT_0 {
+		t.Fatalf("child %d did not exit: ev=%d err=%v", child, ev, err)
+	}
+
+	if start, ok := ProcStart(child); ok {
+		t.Fatalf("ProcStart(exited child %d) = (%d, true), want (0, false)", child, start)
+	}
+	if Descends(child, self) {
+		t.Fatalf("Descends(exited child %d, self %d) = true, want false", child, self)
+	}
+	if start, ok := DirectChildStart(child, self); ok {
+		t.Fatalf("DirectChildStart(exited child %d, self %d) = (%d, true), want (0, false)", child, self, start)
+	}
+}
+
 func TestWindowsTCPTableReadsListenerFromOneByteBuffer(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

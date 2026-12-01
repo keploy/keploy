@@ -458,6 +458,13 @@ func TestWindowsServeTreeListenerRoutesChildAppToLiveHandler(t *testing.T) {
 		if len(warns) != 1 {
 			t.Fatalf("expected 1 unnamed caller warning, got %v", logs.All())
 		}
+		nextStep, _ := warns[0].ContextMap()["next_step"].(string)
+		if strings.Contains(nextStep, "PID namespace") || strings.Contains(nextStep, "--pid=host") || strings.Contains(nextStep, "hostPID") {
+			t.Fatalf("Windows unnamed-caller warning must not mention Linux PID namespaces: next_step=%q", nextStep)
+		}
+		if !strings.Contains(nextStep, "Windows") || !strings.Contains(nextStep, "control pipe") {
+			t.Fatalf("Windows unnamed-caller warning next_step = %q, want Windows control pipe guidance", nextStep)
+		}
 	})
 
 	// Verify a listener outside appPID's tree is NOT routed to p.live and is
