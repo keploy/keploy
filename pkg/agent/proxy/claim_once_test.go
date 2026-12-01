@@ -230,3 +230,46 @@ func TestMockManager_ClaimOnce_EachRetryCycleIsANewPass(t *testing.T) {
 		t.Fatal("the next set's first retry cycle ClaimOnce = false, want true: the last set's count held it back")
 	}
 }
+
+// The default replay mode stages each test window's mocks again, as copies
+// (SetMocksWithWindow / SetMocksWithWindowRetainingStartup with the test's
+// window): a once-claim, such as HTTP/1's open-at-stop partial body keyed by
+// the mock's name, holds across those within one set, and starts over at the
+// next set.
+func TestMockManager_ClaimOnce_HoldsAcrossPerTestStagingsOfCopies(t *testing.T) {
+	m := newTestClaimManager()
+	const key = "http/open-at-stop/after-head-body\x00mock-5"
+	mk := &models.Mock{
+		Kind: models.HTTP,
+		Name: "mock-5",
+		Spec: models.MockSpec{
+			ReqTimestampMock: time.Now().Add(-time.Hour),
+			Fault:            &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 18},
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://cfg/v1?watch=true"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "d\r\n{\"version\":2,\r\n"},
+		},
+	}
+	m.SetMocksWithWindow([]*models.Mock{mk}, nil, models.BaseTime, time.Now())
+	if !m.ClaimOnce(key) {
+		t.Fatal("the startup serve's ClaimOnce = false, want true")
+	}
+	base := time.Now()
+	for i := 0; i < 3; i++ {
+		start := base.Add(time.Duration(i) * time.Second)
+		m.SetMocksWithWindow([]*models.Mock{mk.ShallowCopy()}, nil, start, start.Add(500*time.Millisecond))
+		if m.ClaimOnce(key) {
+			t.Fatalf("test %d's staging (a copy of the same recording) reset the once-claim: the partial body would be served again", i+1)
+		}
+		if err := m.SetMocksWithWindowRetainingStartup([]*models.Mock{mk.ShallowCopy()}, nil, start, start.Add(500*time.Millisecond), true); err != nil {
+			t.Fatal(err)
+		}
+		if m.ClaimOnce(key) {
+			t.Fatalf("test %d's retaining staging reset the once-claim", i+1)
+		}
+	}
+	m.ResetForReplaySession()
+	m.SetMocksWithWindow([]*models.Mock{mk.ShallowCopy()}, nil, models.BaseTime, time.Now())
+	if !m.ClaimOnce(key) {
+		t.Fatal("the next set's first serve ClaimOnce = false, want true")
+	}
+}
