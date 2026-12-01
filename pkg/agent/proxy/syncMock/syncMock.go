@@ -4446,7 +4446,8 @@ func withLate(late map[string][]string, test string, mock *models.Mock) map[stri
 }
 
 // isOpenAtStopMock reports whether mock records a call still waiting for its
-// first response byte when recording stopped (Fault.OpenAtStop). Such mocks
+// answer when recording stopped (Fault.OpenAtStop): for its first response
+// byte, or for the rest after its head (Fault.AfterHead). Such mocks
 // are owned by the stop rather than any single test window: syncMock flushes
 // them verbatim even after StartupMockTestCaseWindow has elapsed and preserves
 // them across per-test reapers, without triggering shared leave-outs if one is
