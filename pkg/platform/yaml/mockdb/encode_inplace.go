@@ -73,8 +73,11 @@ type mysqlSpecInPlace struct {
 // encoder marshals in one pass; false (with nil error) for a kind it leaves to
 // EncodeMock. A malformed spec returns a non-nil error rather than panicking.
 func encodeMockInPlace(mock *models.Mock) (any, bool, error) {
-	if mock == nil {
-		return nil, false, fmt.Errorf("%w: mock is nil", models.ErrMockMalformed)
+	if err := mock.ValidateSpec(); err != nil {
+		return nil, false, err
+	}
+	if err := faultDropped(mock); err != nil {
+		return nil, false, err
 	}
 	if hasMapperForKind(mock.Kind) {
 		return nil, false, nil
