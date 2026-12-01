@@ -64,7 +64,7 @@ func (h *HTTP) EnactFault(ctx context.Context, clientConn net.Conn, stub *models
 	if fault == nil {
 		return false, nil
 	}
-	return h.serveFault(ctx, clientConn, stub, fault)
+	return h.serveFault(ctx, nil, clientConn, stub, fault)
 }
 
 // faultResetGrace bounds how long replay waits for the application to
@@ -94,13 +94,22 @@ const faultResetGrace = relay.DefaultHalfCloseGrace
 // whole answer. A fault this keploy cannot enact, or a mock whose answer
 // cannot carry it, is an error naming why, and nothing is served: never the
 // head as a whole answer.
-// openAtStopBodyOnce records which open-at-stop after-head mocks with
-// BodyBytes > 0 have already delivered their recorded partial body once.
-// Because an open-at-stop mock is never spent, a second fallback (for example
-// a reconnecting SSE or watch stream) receives only the recorded head and is
-// held, rather than replaying the same initial events twice. Keys are weak
-// pointers to *models.Mock so each freshly loaded test-set starts clean and
-// previous sets' mocks are never retained in memory.
+// openAtStopBodyClaimKey names stub's recorded partial body among mockDb's
+// once-claims (integrations.MockMemDb.ClaimOnce). Keyed by stub.Name when
+// named so a DeepCopy promotion replaces the pointer without re-delivering
+// the partial body; pointer fallback covers unnamed synthetic mocks.
+func openAtStopBodyClaimKey(stub *models.Mock) string {
+	if stub.Name != "" {
+		return "http/open-at-stop/after-head-body\x00" + stub.Name
+	}
+	return fmt.Sprintf("http/open-at-stop/after-head-body\x00%p", stub)
+}
+
+// openAtStopBodyOnce is the fallback tracker used only when serveFault runs
+// without a mockDb (direct EnactFault callers). When a mockDb is present,
+// serveFault uses mockDb.ClaimOnce so partial-body delivery is scoped to the
+// store's current pass (resets across test sets and retry cycles, and is
+// shared across per-connection wrappers).
 type openAtStopBodyOnce struct {
 	mu   sync.Mutex
 	seen map[weak.Pointer[models.Mock]]struct{}
@@ -130,7 +139,7 @@ func (o *openAtStopBodyOnce) claimFirst(stub *models.Mock) bool {
 	return true
 }
 
-func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
+func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
 	if err := fault.Validate(); err != nil {
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
 	}
@@ -151,7 +160,13 @@ func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models
 	effective := fault
 	bodyAlreadyDelivered := false
 	if fault.Kind == models.FaultTimeout && fault.OpenAtStop && fault.AfterHead && fault.BodyBytes > 0 {
-		if !h.openAtStopBody.claimFirst(stub) {
+		var first bool
+		if mockDb != nil {
+			first = mockDb.ClaimOnce(openAtStopBodyClaimKey(stub))
+		} else {
+			first = h.openAtStopBody.claimFirst(stub)
+		}
+		if !first {
 			cp := *fault
 			cp.BodyBytes = 0
 			effective = &cp
