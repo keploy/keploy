@@ -170,16 +170,13 @@ func (db *MappingDb) Insert(ctx context.Context, mapping *models.Mapping) error 
 	if len(mapping.RecordedWith) > 0 {
 		newMapping.RecordedWith = mapping.RecordedWith
 	}
-	// The recorded IANA time zone (models.Mapping.Timezone) uses "" to mean
-	// unknown, never "keep". When merging into an existing mapping file, keep
-	// the timezone only when existing and incoming agree; any disagreement
-	// (including either side being "") clears the field so a merge never
-	// preserves a stale zone.
-	if exists {
-		if existingConfig.Timezone == mapping.Timezone {
-			newMapping.Timezone = mapping.Timezone
-		}
-	} else {
+	// The recorded IANA time zone (models.Mapping.Timezone): carry the
+	// existing zone through when the caller did not supply one (as
+	// RecordedWith does), so writers that never read a zone (such as
+	// replay.backfillStartupSection and StoreMappings) do not wipe a recorded
+	// zone. Explicit sets and clears go through SetTimezone.
+	newMapping.Timezone = existingConfig.Timezone
+	if mapping.Timezone != "" {
 		newMapping.Timezone = mapping.Timezone
 	}
 	// The rebuild loses no field keploy writes that it does not write itself,

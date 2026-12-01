@@ -16,10 +16,11 @@ import (
 
 // SetTimezone persists models.Mapping.Timezone in YAML and JSON (with or
 // without the proven switch), and section-specific rewrites (UpsertBatch,
-// UpsertCases, UpsertBoots, UpsertWorker, MarkRecordedWith) as well as a
-// merging Insert that agrees on the same zone preserve it. A merging Insert
-// whose incoming timezone is "" (unknown) or disagrees clears the field.
-func TestSetTimezoneSurvivesRewritesAndClearsOnDisagreement(t *testing.T) {
+// UpsertCases, UpsertBoots, UpsertWorker, MarkRecordedWith) as well as Insert
+// callers that do not read a zone (incoming Timezone == "") preserve it.
+// Explicit updates and clears go through SetTimezone (or Insert with an
+// explicit non-empty Timezone).
+func TestSetTimezoneSurvivesRewritesAndStartupOnlyInsert(t *testing.T) {
 	for _, sw := range []string{"1", ""} {
 		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
@@ -51,11 +52,11 @@ func TestSetTimezoneSurvivesRewritesAndClearsOnDisagreement(t *testing.T) {
 				if err := db.MarkRecordedWith(ctx, "test-set-0", "feature-x"); err != nil {
 					t.Fatal(err)
 				}
-				// Insert agreeing on the same Timezone keeps it.
+				// Startup-only Insert (replay.backfillStartupSection / StoreMappings
+				// shape, incoming Timezone == "") keeps the existing recorded zone.
 				if err := db.Insert(ctx, &models.Mapping{
 					TestSetID: "test-set-0",
-					Timezone:  "Asia/Kolkata",
-					TestCases: []models.MappedTestCase{{ID: "post-url-2", Mocks: []models.MockEntry{{Name: "mock-9", Kind: "Http"}}}},
+					Startup:   []models.MockEntry{{Name: "boot", Kind: "Http"}},
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -64,27 +65,13 @@ func TestSetTimezoneSurvivesRewritesAndClearsOnDisagreement(t *testing.T) {
 					t.Fatal(err)
 				}
 				if got.Timezone != "Asia/Kolkata" {
-					t.Fatalf("timezone after agreeing rewrites = %q; want Asia/Kolkata", got.Timezone)
+					t.Fatalf("timezone after startup-only Insert = %q; want Asia/Kolkata", got.Timezone)
 				}
-				// Insert with empty Timezone (unknown) clears stale zone (S3).
-				if err := db.Insert(ctx, &models.Mapping{
-					TestSetID: "test-set-0",
-					TestCases: []models.MappedTestCase{{ID: "post-url-3", Mocks: []models.MockEntry{{Name: "mock-10", Kind: "Http"}}}},
-				}); err != nil {
-					t.Fatal(err)
-				}
-				got, err = db.GetMapping(ctx, "test-set-0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got.Timezone != "" {
-					t.Fatalf("timezone after Insert with unknown '' = %q; want empty", got.Timezone)
-				}
-				// Insert with UTC over existing unknown '' stays empty (disagreement).
+				// Insert with an explicit Timezone updates it.
 				if err := db.Insert(ctx, &models.Mapping{
 					TestSetID: "test-set-0",
 					Timezone:  "UTC",
-					TestCases: []models.MappedTestCase{{ID: "post-url-4", Mocks: []models.MockEntry{{Name: "mock-11", Kind: "Http"}}}},
+					TestCases: []models.MappedTestCase{{ID: "post-url-2", Mocks: []models.MockEntry{{Name: "mock-9", Kind: "Http"}}}},
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -92,18 +79,11 @@ func TestSetTimezoneSurvivesRewritesAndClearsOnDisagreement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got.Timezone != "" {
-					t.Fatalf("timezone after Insert UTC over unknown '' = %q; want empty", got.Timezone)
+				if got.Timezone != "UTC" {
+					t.Fatalf("timezone after explicit Insert = %q; want UTC", got.Timezone)
 				}
-				// SetTimezone explicitly sets UTC, then Insert with disagreeing Asia/Kolkata clears it.
-				if err := db.SetTimezone(ctx, "test-set-0", "UTC"); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.Insert(ctx, &models.Mapping{
-					TestSetID: "test-set-0",
-					Timezone:  "Asia/Kolkata",
-					TestCases: []models.MappedTestCase{{ID: "post-url-5", Mocks: []models.MockEntry{{Name: "mock-12", Kind: "Http"}}}},
-				}); err != nil {
+				// Explicit SetTimezone(ctx, id, "") clears it.
+				if err := db.SetTimezone(ctx, "test-set-0", ""); err != nil {
 					t.Fatal(err)
 				}
 				got, err = db.GetMapping(ctx, "test-set-0")
@@ -111,10 +91,42 @@ func TestSetTimezoneSurvivesRewritesAndClearsOnDisagreement(t *testing.T) {
 					t.Fatal(err)
 				}
 				if got.Timezone != "" {
-					t.Fatalf("timezone after disagreeing Insert = %q; want empty", got.Timezone)
+					t.Fatalf("timezone after SetTimezone('') = %q; want empty", got.Timezone)
 				}
 			})
 		}
+	}
+}
+
+// Regression test matching replay.backfillStartupSection's shape (S1):
+// a startup-only Insert with empty Timezone keeps an existing recorded zone,
+// while an explicit SetTimezone(ctx, id, "") clears it.
+func TestStartupOnlyInsertKeepsZoneAndSetTimezoneClears(t *testing.T) {
+	ctx := context.Background()
+	db := New(zap.NewNop(), t.TempDir(), "")
+	tc := []models.MappedTestCase{{ID: "a", Mocks: []models.MockEntry{{Name: "m", Kind: "Http"}}}}
+	if err := db.Insert(ctx, &models.Mapping{TestSetID: "s", Timezone: "Asia/Kolkata", TestCases: tc}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Insert(ctx, &models.Mapping{TestSetID: "s", Startup: []models.MockEntry{{Name: "boot", Kind: "Http"}}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetMapping(ctx, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Timezone != "Asia/Kolkata" {
+		t.Fatalf("startup-only Insert wiped recorded timezone: got %q, want Asia/Kolkata", got.Timezone)
+	}
+	if err := db.SetTimezone(ctx, "s", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.GetMapping(ctx, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Timezone != "" {
+		t.Fatalf("SetTimezone('') failed to clear timezone: got %q, want empty", got.Timezone)
 	}
 }
 

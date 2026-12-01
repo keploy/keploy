@@ -99,23 +99,99 @@ func (m *mockService) replayCommandKind() utils.CmdType {
 	return utils.FindDockerCmd(cmd)
 }
 
+func (m *mockService) replayCommandString() string {
+	if cmd := m.userCommand.WholeUnredacted(); cmd != "" {
+		return cmd
+	}
+	if m.config != nil {
+		return m.config.Command
+	}
+	return ""
+}
+
+// commandStartsContainer reports whether cmd invokes a docker/podman container
+// command even when preceded by shell environment assignments or `env` /
+// `sudo` / `doas` prefixes (e.g. `env X=1 docker run ...`, `FOO=1 docker run ...`).
+func commandStartsContainer(cmd string) bool {
+	if utils.IsDockerCmd(utils.FindDockerCmd(cmd)) {
+		return true
+	}
+	fields := strings.Fields(cmd)
+	for len(fields) > 0 {
+		if utils.IsDockerCmd(utils.FindDockerCmd(strings.Join(fields, " "))) {
+			return true
+		}
+		w := fields[0]
+		switch {
+		case w == "env" || w == "/usr/bin/env":
+			fields = fields[1:]
+			for len(fields) > 0 {
+				arg := fields[0]
+				if arg == "--" {
+					fields = fields[1:]
+					break
+				}
+				if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+					if len(fields) >= 2 {
+						fields = fields[2:]
+						continue
+					}
+					return false
+				}
+				if strings.HasPrefix(arg, "-") {
+					fields = fields[1:]
+					continue
+				}
+				if k, _, ok := strings.Cut(arg, "="); ok && k != "" {
+					fields = fields[1:]
+					continue
+				}
+				break
+			}
+		case w == "sudo" || w == "doas":
+			fields = fields[1:]
+			for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+				arg := fields[0]
+				if arg == "--" {
+					fields = fields[1:]
+					break
+				}
+				fields = fields[1:]
+				if arg == "-u" || arg == "-g" || arg == "-C" || arg == "-D" || arg == "--user" || arg == "--group" {
+					if len(fields) > 0 {
+						fields = fields[1:]
+					}
+				}
+			}
+		case strings.Contains(w, "=") && !strings.HasPrefix(w, "=") && !strings.HasPrefix(w, "-"):
+			fields = fields[1:]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // replayTimezoneEnv decides whether local replay should inject TZ=<recordedTZ>
 // into the app child process and logs truthfully what time zone replay uses:
 //   - Empty/unknown or invalid recorded timezone: injects nothing.
-//   - DockerRun / DockerStart / DockerCompose / FromContainer: injects nothing
-//     and logs plainly that container/compose replays use the container's own
-//     time zone (never claiming "replaying under the recorded time zone").
+//   - DockerRun / DockerStart / DockerCompose / FromContainer (including
+//     `env X=1 docker run ...` and `FOO=1 docker run ...` forms): injects
+//     nothing and logs plainly that container/compose replays run in the
+//     container's own time zone.
 //   - Windows native: injects nothing and logs one clear WARN explaining that
 //     Windows replays keep the host time zone (Go and the JVM read the Windows
 //     registry and the MSVC CRT parses IANA TZ names as UTC).
-//   - Unix native (Linux/macOS): injects TZ=<recordedTZ> and logs the recorded
-//     and host time zones.
+//   - Unix native (Linux/macOS): injects TZ=<recordedTZ> into the replayed
+//     command and notes that wrapper commands launching containers still run
+//     those containers in their own time zone.
 func (m *mockService) replayTimezoneEnv(ctx context.Context, name, goos string) []string {
 	recordedTZ := m.recordedTimezone(ctx, name)
 	if recordedTZ == "" {
 		return nil
 	}
-	if kind := m.replayCommandKind(); utils.IsDockerCmd(kind) {
+	kind := m.replayCommandKind()
+	if utils.IsDockerCmd(kind) || commandStartsContainer(m.replayCommandString()) {
 		m.logger.Info(
 			fmt.Sprintf("mock set was recorded in time zone %s; container/compose replays run in the container's own time zone", recordedTZ),
 			zap.String("mock-set", name),
@@ -135,14 +211,14 @@ func (m *mockService) replayTimezoneEnv(ctx context.Context, name, goos string) 
 	hostTZ := resolveHostTimezone()
 	if hostTZ != "" {
 		m.logger.Info(
-			fmt.Sprintf("replaying under the recorded time zone %s (host is %s)", recordedTZ, hostTZ),
+			fmt.Sprintf("passing TZ=%s to the replayed command (host is %s; wrapper commands that launch containers still run those containers in their own time zone)", recordedTZ, hostTZ),
 			zap.String("mock-set", name),
 			zap.String("recorded_timezone", recordedTZ),
 			zap.String("host_timezone", hostTZ),
 		)
 	} else {
 		m.logger.Info(
-			fmt.Sprintf("replaying under the recorded time zone %s", recordedTZ),
+			fmt.Sprintf("passing TZ=%s to the replayed command (wrapper commands that launch containers still run those containers in their own time zone)", recordedTZ),
 			zap.String("mock-set", name),
 			zap.String("recorded_timezone", recordedTZ),
 		)

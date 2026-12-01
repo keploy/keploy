@@ -384,13 +384,15 @@ type Mapping struct {
 	// Timezone is the IANA time zone name (e.g. "UTC", "Asia/Kolkata",
 	// "America/New_York") observed from the application processes (or
 	// container) that made the recorded calls during `keploy mock record`.
-	// Empty ("") means unknown — never "keep" — including legacy sets, sets
-	// whose processes disagreed or could not be read, and JVM -Duser.timezone=
-	// overrides. Merging writers must clear Timezone on any disagreement
-	// (including when either side is ""). Local native Unix replay injects
-	// TZ=<Timezone> into the replayed command so wall-clock formatting matches
-	// the recording regardless of the host's local time zone. Never a fixed
-	// numeric offset such as "+05:30".
+	// Empty ("") means unknown, including legacy sets, sets whose processes
+	// disagreed or could not be read, and JVM -Duser.timezone= overrides.
+	// Explicit set/clear operations use MappingDb.SetTimezone; MappingDb.Insert
+	// carries an existing Timezone through when the caller leaves it empty (so
+	// writers that never read a zone do not wipe a recorded one), while merges
+	// of two independently read zones clear on any disagreement. Local native
+	// Unix replay injects TZ=<Timezone> into the replayed command so wall-clock
+	// formatting matches the recording regardless of the host's local time
+	// zone. Never a fixed numeric offset such as "+05:30".
 	Timezone string `json:"timezone,omitempty" yaml:"timezone,omitempty" bson:"timezone,omitempty"`
 }
 

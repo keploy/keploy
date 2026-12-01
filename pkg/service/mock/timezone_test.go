@@ -54,6 +54,14 @@ func TestRecordedAppTimezone(t *testing.T) {
 		require.Equal(t, "", got)
 	})
 
+	t.Run("unknown zone first followed by readable UTC -> empty (N1)", func(t *testing.T) {
+		got := recordedAppTimezone([]capturedMock{
+			{name: "mock-0", kind: string(models.HTTP), tz: ""},
+			{name: "mock-1", kind: string(models.HTTP), tz: "UTC"},
+		})
+		require.Equal(t, "", got)
+	})
+
 	t.Run("all unknown (e.g. Windows, macOS, JVM -Duser.timezone=) -> empty", func(t *testing.T) {
 		got := recordedAppTimezone([]capturedMock{
 			{name: "mock-0", kind: string(models.HTTP), tz: ""},
@@ -163,15 +171,18 @@ func TestReplay_TimezoneHandling(t *testing.T) {
 
 		var matched []observer.LoggedEntry
 		for _, e := range logs.FilterLevelExact(zapcore.InfoLevel).All() {
-			if strings.Contains(e.Message, "replaying under the recorded time zone") {
+			if strings.Contains(e.Message, "passing TZ=") {
 				matched = append(matched, e)
 			}
 		}
 		require.Len(t, matched, 1)
-		require.Equal(t, "replaying under the recorded time zone UTC (host is Asia/Kolkata)", matched[0].Message)
+		require.Equal(t, "passing TZ=UTC to the replayed command (host is Asia/Kolkata; wrapper commands that launch containers still run those containers in their own time zone)", matched[0].Message)
+		for _, e := range logs.All() {
+			require.NotContains(t, e.Message, "replaying under the recorded time zone")
+		}
 	})
 
-	t.Run("docker run, docker start, docker compose, and --from-container never inject TZ or log false claim (B2)", func(t *testing.T) {
+	t.Run("docker run, docker start, docker compose, env-prefixed docker, and --from-container never inject TZ or log false claim (B2, N5)", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
 		t.Setenv("TZ", "Asia/Kolkata")
 		cases := []struct {
@@ -186,6 +197,9 @@ func TestReplay_TimezoneHandling(t *testing.T) {
 			{"from-container", utils.FromContainer, "", "running-app"},
 			{"auto-detected docker run", "", "docker run --rm myimg go test ./...", ""},
 			{"auto-detected docker compose", "", "docker compose up", ""},
+			{"env-prefixed docker run", utils.Native, "env X=1 docker run --rm myimg go test ./...", ""},
+			{"inline-env docker run", utils.Native, "FOO=1 docker run --rm myimg go test ./...", ""},
+			{"sudo env docker compose", utils.Native, "sudo env -u BAR X=1 podman compose up", ""},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -212,6 +226,8 @@ func TestReplay_TimezoneHandling(t *testing.T) {
 				for _, e := range logs.All() {
 					require.NotContains(t, e.Message, "replaying under the recorded time zone",
 						"container/compose replay must never claim TZ was applied")
+					require.NotContains(t, e.Message, "passing TZ=",
+						"container/compose replay must never claim TZ was passed")
 				}
 				infoLogs := logs.FilterLevelExact(zapcore.InfoLevel).FilterMessageSnippet("container's own time zone").All()
 				require.Len(t, infoLogs, 1)
@@ -273,6 +289,7 @@ func TestReplay_TimezoneHandling(t *testing.T) {
 		require.Empty(t, instr.setupOpts.ExtraEnv)
 		for _, e := range logs.All() {
 			require.NotContains(t, e.Message, "replaying under the recorded time zone")
+			require.NotContains(t, e.Message, "passing TZ=")
 		}
 	})
 
@@ -411,6 +428,7 @@ func TestRecord_PersistsAppZoneNotKeploys(t *testing.T) {
 		}{
 			{"UTC and Asia/Kolkata", []string{"UTC", "Asia/Kolkata"}},
 			{"UTC and unknown", []string{"UTC", ""}},
+			{"unknown first then UTC (N1)", []string{"", "UTC"}},
 			{"JVM -Duser.timezone= (unknown)", []string{""}},
 		}
 		for _, tc := range cases {
@@ -466,6 +484,9 @@ func TestRecord_WithoutScopesTimezone(t *testing.T) {
 		require.Equal(t, "UTC", warns[0].ContextMap()["timezone"])
 	})
 
+	// Note (N3): production deleteMappings removes mappings.yaml before every
+	// record, so scopeless production records take the WARN path above. This
+	// subtest exercises a custom non-deleting MappingDB with an existing file.
 	t.Run("no windows with existing mappings.yaml persists app timezone at set level (S1)", func(t *testing.T) {
 		dir := t.TempDir()
 		const setName = "tz-noscope-keep"
@@ -487,4 +508,31 @@ func TestRecord_WithoutScopesTimezone(t *testing.T) {
 		require.Equal(t, "UTC", got.Timezone)
 		require.Empty(t, logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("recorded time zone was not kept").All())
 	})
+}
+
+func TestSetTimezone_EmptyClearsStaleZone(t *testing.T) {
+	dir := t.TempDir()
+	const setName = "tz-stale-clear"
+	mdb := mapdb.New(zap.NewNop(), dir, "")
+	require.NoError(t, mdb.Insert(context.Background(), &models.Mapping{
+		TestSetID: setName,
+		Timezone:  "UTC",
+		TestCases: []models.MappedTestCase{{ID: "pkg::TestA", Mocks: []models.MockEntry{{Name: "mock-0", Kind: "Http"}}}},
+	}))
+
+	cfg := &config.Config{Command: "go test ./...", Path: dir}
+	cfg.Mock.Name = setName
+	core, logs := observer.New(zapcore.DebugLevel)
+	svc := New(zap.New(core), nil, &recordingMockDB{}, mdb, FileStore{}, nil, cfg).(*mockService)
+
+	// Calling setTimezone with "" explicitly clears a previously recorded zone (N4).
+	svc.setTimezone(context.Background(), setName, "")
+	got, err := mdb.GetMapping(context.Background(), setName)
+	require.NoError(t, err)
+	require.Equal(t, "", got.Timezone, "setTimezone('') must clear a stale recorded timezone")
+	require.Empty(t, logs.FilterLevelExact(zapcore.WarnLevel).All())
+
+	// Calling setTimezone with "" on a set with no mappings.yaml is a silent no-op.
+	svc.setTimezone(context.Background(), "missing-set", "")
+	require.Empty(t, logs.FilterLevelExact(zapcore.WarnLevel).All())
 }

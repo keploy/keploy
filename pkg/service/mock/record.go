@@ -1326,6 +1326,17 @@ func (m *mockService) upsertBoots(ctx context.Context, name string, boots []mode
 
 func (m *mockService) setTimezone(ctx context.Context, name, tz string) {
 	if tz == "" {
+		if m.mappingDB == nil {
+			return
+		}
+		mapper, ok := m.mappingDB.(TimezoneMapper)
+		if !ok {
+			return
+		}
+		if err := mapper.SetTimezone(ctx, name, ""); err != nil && !strings.Contains(err.Error(), "no mappings file") {
+			m.logger.Warn("failed to clear stale time zone in mappings.yaml",
+				zap.String("mock-set", name), zap.Error(err))
+		}
 		return
 	}
 	if m.mappingDB == nil {
