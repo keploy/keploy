@@ -125,7 +125,7 @@ func (r *Replayer) streamTemplateFailures(run *templates.Run, check *templates.C
 // its previous value for the test cases after it.
 func (r *Replayer) logTemplateFailures(testCase, testSetID string, fs []templates.Failure, check *templates.CheckResult, canCapture bool) {
 	for _, f := range fs {
-		next := "if the value changed on purpose, edit the expected value or re-record the test case"
+		next := "if the value may have changed on purpose, ask the developer whether the change is intended, and only on their yes edit the expected value or re-record the test case"
 		if check != nil {
 			next = check.NextStep(testCase, f, canCapture)
 		}

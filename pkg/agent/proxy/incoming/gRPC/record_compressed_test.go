@@ -113,14 +113,19 @@ func TestRecordIncoming_EachSideIsInflatedWithItsOwnCodec(t *testing.T) {
 
 // An answer that inflates past the test-case size limit (a zip bomb: a
 // small compressed message) is no test case, skipped as one past the limit
-// on the wire is, and is not inflated past it.
+// on the wire is, and is not inflated past it. It is counted in the
+// recording's summary as such a call is (CaptureGRPC), not dropped
+// silently. Mutation: drop the NoteGRPCOverSizeLimit call.
 func TestRecordIncoming_AGRPCCallInflatingPastTheLimitIsNotRecorded(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	g := startGRPCIngressLogged(t, zap.New(core), nil, nil)
+	tally := g.m.OpenOverSizeTally()
+	t.Cleanup(tally.Close)
 	sidedCall(t, g, "gzip", func(b []byte) []byte { return squeezed(t, "gzip", b) },
 		"gzip", func(b []byte) []byte { return squeezed(t, "gzip", b) }, bytes.Repeat([]byte{0}, 64<<20))
 	g.noneRecorded(t)
-	require.Equal(t, 1, logs.FilterMessage("gRPC test case data exceeds the test-case size limit once inflated, skipping capture").Len(), "logs: %v", logs.All())
+	require.Equal(t, 1, logs.FilterMessage("gRPC test case data exceeds the test-case size limit, skipping capture").Len(), "logs: %v", logs.All())
+	require.Equal(t, uint64(1), uint64(tally.Read().Total), "the recording's summary does not count the call")
 }
 
 // A call the recording's filters leave out is skipped quietly, though its

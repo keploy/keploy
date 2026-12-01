@@ -12,6 +12,9 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 // noPublishedPort is a published-port reader for a set nothing publishes: the
@@ -190,10 +193,11 @@ func TestTheProbeTargetOfASetIsItsDialledAddressWhateverItsTestsKind(t *testing.
 	})
 }
 
-// The wait before a gRPC set's first test ends when the app's address accepts a
-// connection, not before: a listener that opens late is what the wait is for,
+// The wait before a gRPC set's first test ends when the app at its address
+// answers, not before: a listener that opens late is what the wait is for,
 // and a run that fires into the closed port reports connection errors as test
-// failures. Exercises Replayer.appReady end-to-end with KEPLOY_PROVEN off so
+// failures. The app is a gRPC server, as a listener that accepts and never
+// answers is no app (keploy/enterprise#3693: Docker's port proxy). Exercises Replayer.appReady end-to-end with KEPLOY_PROVEN off so
 // the wiring through probeTargetForSet and gateOnAppAddress is pinned too.
 func TestAGRPCSetWaitsForItsRecordedAddressToAccept(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "")
@@ -226,14 +230,17 @@ func TestAGRPCSetWaitsForItsRecordedAddressToAccept(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	testnet.ListenShared(t, "tcp", addr)
+	srv := grpc.NewServer()
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	go func() { _ = srv.Serve(testnet.ListenShared(t, "tcp", addr)) }()
+	t.Cleanup(srv.Stop)
 
 	select {
 	case ok := <-ready:
 		if !ok {
-			t.Fatal("the wait reported a stopped run once the address accepted a connection")
+			t.Fatal("the wait reported a stopped run once the gRPC server at the address answered")
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the wait did not end once the address accepted a connection")
+		t.Fatal("the wait did not end once the gRPC server at the address answered")
 	}
 }
