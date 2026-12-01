@@ -48,6 +48,11 @@ func (deadlineError) Temporary() bool { return true }
 // ErrDeadlineExceeded is the sentinel returned when a read deadline passes.
 var ErrDeadlineExceeded net.Error = deadlineError{}
 
+// ErrStopped is returned by PeekOrStop when the caller's stop channel closes
+// while no chunk is buffered on the stream and the stream itself is still open.
+// The FakeConn stays open and usable for subsequent reads.
+var ErrStopped = errors.New("fakeconn: wait stopped")
+
 // ErrUnnumbered is what a reader that orders a connection's two directions
 // gets for a chunk its producer did not number (Chunk.ConnSeq 0): a broken
 // producer contract, never a state of the traffic. Ordering by a number that
@@ -234,7 +239,7 @@ func (f *FakeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := f.fill(); err != nil {
+	if err := f.fill(nil); err != nil {
 		return 0, err
 	}
 	f.mu.Lock()
@@ -261,7 +266,7 @@ func (f *FakeConn) Read(p []byte) (int, error) {
 // that chunk, with its times and numbers. Callers should typically use
 // Read XOR ReadChunk on a single FakeConn to avoid mixing the two.
 func (f *FakeConn) ReadChunk() (Chunk, error) {
-	if err := f.fill(); err != nil {
+	if err := f.fill(nil); err != nil {
 		return Chunk{}, err
 	}
 	f.mu.Lock()
@@ -277,7 +282,15 @@ func (f *FakeConn) ReadChunk() (Chunk, error) {
 // Bytes are the FakeConn's: the caller must not change them. A peeked chunk is
 // not delivered: it moves neither LastReadTime nor Consumed.
 func (f *FakeConn) Peek() (Chunk, error) {
-	if err := f.fill(); err != nil {
+	return f.PeekOrStop(nil)
+}
+
+// PeekOrStop behaves like Peek, except that if stop is closed while no chunk
+// is pending or buffered on the stream and the stream itself is still open, it
+// returns ErrStopped without closing the FakeConn. Any chunk already buffered
+// or pending on the stream, and any stream end (io.EOF), is returned first.
+func (f *FakeConn) PeekOrStop(stop <-chan struct{}) (Chunk, error) {
+	if err := f.fill(stop); err != nil {
 		return Chunk{}, err
 	}
 	f.mu.Lock()
@@ -348,7 +361,7 @@ func (f *FakeConn) deliverLocked(c Chunk, n int) {
 // It returns io.EOF at the end of the stream (Close or not), ErrClosed after
 // Close once nothing already on the channel is left while the stream has not
 // ended, and the deadline's error.
-func (f *FakeConn) next() error {
+func (f *FakeConn) next(stop <-chan struct{}) error {
 	for {
 		f.mu.Lock()
 		if n := min(f.discardTo.Load()-f.consumed.Load(), int64(len(f.pending.Bytes))); n > 0 {
@@ -361,7 +374,7 @@ func (f *FakeConn) next() error {
 		}
 		f.mu.Unlock()
 
-		c, err := f.receive()
+		c, err := f.receive(stop)
 		if err != nil {
 			return err
 		}
@@ -378,9 +391,9 @@ func (f *FakeConn) next() error {
 // stream's next bytes (next), and drops the chunks the floor covers
 // (DropBefore). It returns next's errors, and ErrUnnumbered for an unnumbered
 // chunk under a floor.
-func (f *FakeConn) fill() error {
+func (f *FakeConn) fill(stop <-chan struct{}) error {
 	for {
-		if err := f.next(); err != nil {
+		if err := f.next(stop); err != nil {
 			f.endRunAt(err)
 			return err
 		}
@@ -524,7 +537,7 @@ func (f *FakeConn) SkipThrough(t time.Time) (n int64, last time.Time, err error)
 			}
 		}
 		f.mu.Unlock()
-		if err := f.next(); err != nil {
+		if err := f.next(nil); err != nil {
 			f.endRunAt(err)
 			return n, last, err
 		}
@@ -613,7 +626,7 @@ func SetCloseHookForTest(f func(*FakeConn)) (restore func()) {
 // waits: a reader that found ch empty can be delivered a chunk and closed
 // before it waits, and then waits with both ready, so the wait goes back to
 // take what ch holds.
-func (f *FakeConn) receive() (Chunk, error) {
+func (f *FakeConn) receive(stop <-chan struct{}) (Chunk, error) {
 	// Re-fetch the deadline channel on each iteration so concurrent
 	// SetReadDeadline calls take effect on this in-flight read. The
 	// changed-notification channel (closed by SetReadDeadline) wakes
@@ -662,6 +675,18 @@ func (f *FakeConn) receive() (Chunk, error) {
 		case <-changedCh:
 			// deadline changed; loop and re-fetch.
 			f.waiting.Store(false)
+		case <-stop:
+			f.waiting.Store(false)
+			// Any chunk or EOF already on ch wins over ErrStopped.
+			select {
+			case c, ok := <-f.ch:
+				if !ok {
+					return Chunk{}, f.readEnd()
+				}
+				return c, nil
+			default:
+			}
+			return Chunk{}, ErrStopped
 		}
 	}
 }
@@ -804,7 +829,7 @@ func (f *FakeConn) SettleStart() {
 		if done {
 			return
 		}
-		if err := f.next(); err != nil {
+		if err := f.next(nil); err != nil {
 			f.endRunAt(err)
 			return
 		}

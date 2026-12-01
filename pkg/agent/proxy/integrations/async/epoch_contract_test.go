@@ -27,20 +27,20 @@ func TestBootAnsweredThenChangeAtAnchor(t *testing.T) {
 	// (the boot deadlock); the value-epoch engine MUST answer it now with the
 	// startup epoch (V0).
 	ctx := context.Background()
-	if rec, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
+	if rec, _, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec == nil || rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("boot poll must be answered with V0, got %v", rec)
 	}
 
 	// test-1 and test-2 windows still serve V0 (change not received yet).
 	e.AdvanceWindow() // windowSeen, completed=0 (test-1 running)
 	e.AdvanceWindow() // completed=1 (test-2 running)
-	if rec, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec.Spec.HTTPResp.Body != "V0" {
+	if rec, _, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec.Spec.HTTPResp.Body != "V0" {
 		t.Fatalf("test-2 must still see V0, got %q", rec.Spec.HTTPResp.Body)
 	}
 
 	// After test-2 completes, V1 is effective.
 	e.AdvanceWindow() // completed=2 (test-3 running)
-	if rec, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec.Spec.HTTPResp.Body != "V1" {
+	if rec, _, _, _ := e.Decide(ctx, lane, &models.Mock{}); rec.Spec.HTTPResp.Body != "V1" {
 		t.Fatalf("test-3 must see V1, got %q", rec.Spec.HTTPResp.Body)
 	}
 }
@@ -57,7 +57,7 @@ func TestStableConfigNeverBlocks(t *testing.T) {
 	e.Load([]*models.Mock{asyncMock("cfg", 1, 0, "NOT_MODIFIED")})
 	for i := 0; i < 5; i++ {
 		start := time.Now()
-		rec, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
+		rec, _, _, _ := e.Decide(context.Background(), lane, &models.Mock{})
 		if rec == nil || rec.Spec.HTTPResp.Body != "NOT_MODIFIED" {
 			t.Fatalf("poll %d: want NOT_MODIFIED, got %v", i, rec)
 		}

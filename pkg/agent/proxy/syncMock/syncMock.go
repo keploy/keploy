@@ -394,6 +394,14 @@ type SyncMockManager struct {
 	exchangeHoldsNext uint64
 	holdsStopping     chan struct{}
 	holdsStopped      bool
+	// stopSignal is closed (stopSignaled, at stopSignalAt) when NoteStop notes
+	// the recording's stop, so parsers waiting on open long-poll/watch streams
+	// whose sockets stay open across the recording's end (k8s auto-record) wake
+	// up to emit an OpenAtStop mock while the drain stream is still open. Reset
+	// on SetOutputChannel / StartRecordSession. Guarded by holdsMu.
+	stopSignal   chan struct{}
+	stopSignaled bool
+	stopSignalAt time.Time
 	// held is the per-test mocks a reaper would have dropped (past the stale
 	// horizon, or a duplicate's leftovers) while a window still open may own
 	// them: no resolved window owns them, and every one is requested at or
@@ -5632,6 +5640,7 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.recordingFrom.Store(time.Now().UnixNano())
 	m.mu.Unlock()
 	m.EndStoppedRecording()
+	m.resetRecordingStop()
 	// A recording that ended (EndRecording) is over: this one captures.
 	m.ResumeRecording()
 }
@@ -5665,8 +5674,8 @@ func (m *SyncMockManager) NoteStop(at time.Time) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !at.After(m.endedStopAt) {
+		m.mu.Unlock()
 		return
 	}
 	if at.After(m.stopAt) {
@@ -5681,6 +5690,8 @@ func (m *SyncMockManager) NoteStop(at time.Time) {
 		}
 		m.stopFound[w] = struct{}{}
 	}
+	m.mu.Unlock()
+	m.signalRecordingStop(at)
 }
 
 // TakeLeftovers returns the request times (Unix nanoseconds) of the requests

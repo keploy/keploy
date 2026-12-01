@@ -127,7 +127,7 @@ func (h *HTTP) pairExactlyIn(ctx context.Context, input *req, n strictNoise, can
 	fits := func(ms []*models.Mock) []*models.Mock {
 		var out []*models.Mock
 		for _, m := range ms {
-			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.IsProtocolPhase() || m.IsAsync() || hasVariables(m) {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.IsProtocolPhase() || m.IsAsync() || hasVariables(m) || isOpenAtStop(m) {
 				continue
 			}
 			if len(strictDiff(ctx, input, live, m, n)) == 0 {

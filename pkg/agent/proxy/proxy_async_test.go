@@ -29,7 +29,7 @@ func TestSetMocksWithWindowCountsTestWindowsOnly(t *testing.T) {
 	afterTest1.Spec.Async.AnchorPos = 1
 	p.LoadAsyncMocks([]*models.Mock{asyncMock("L", 1, "boot"), afterTest1})
 	served := func() string {
-		rec, _, _ := eng.Decide(ctx, lane, &models.Mock{})
+		rec, _, _, _ := eng.Decide(ctx, lane, &models.Mock{})
 		if rec == nil {
 			return "<keep-alive>"
 		}
@@ -80,7 +80,6 @@ func (fakeAsyncParser) MatchesLane(_ *models.Mock, _ models.AsyncLane) bool { re
 func (fakeAsyncParser) MatchRequestShape(_ context.Context, _, _ *models.Mock, _ models.AsyncLane) (bool, string) {
 	return true, ""
 }
-func (fakeAsyncParser) EmptyResponse(_ models.AsyncLane) ([]byte, error)           { return []byte("KA"), nil }
 func (fakeAsyncParser) ResponseValueKey(_ *models.Mock, _ models.AsyncLane) string { return "" }
 
 func asyncMock(lane string, seq int, body string) *models.Mock {
@@ -105,7 +104,7 @@ func TestLoadAsyncMocksForwardsToEngine(t *testing.T) {
 	nonAsync := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{}}}
 	p.LoadAsyncMocks([]*models.Mock{asyncMock("L", 1, "a"), nonAsync, asyncMock("L", 2, "b")})
 
-	rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil || rec.Spec.HTTPResp.Body != "b" {
 		t.Fatalf("want newest same-AnchorPos epoch 'b', got %v", rec)
 	}
@@ -138,7 +137,7 @@ func TestLoadAsyncMocksFlushesTheVerdictAtTheBoundary(t *testing.T) {
 		t.Fatalf("loading the first set emitted %d verdict lines, want 0", got)
 	}
 
-	if rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{}); rec == nil {
+	if rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{}); rec == nil {
 		t.Fatal("precondition: set A must serve")
 	}
 
@@ -161,7 +160,7 @@ func TestLoadAsyncMocksFlushesTheVerdictAtTheBoundary(t *testing.T) {
 	}
 
 	// The flush must not have skipped or reordered the Load itself.
-	rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil || rec.Spec.HTTPResp.Body != "SET-B" {
 		t.Fatalf("after the boundary the engine served %v, want SET-B: the flush "+
 			"displaced the corpus replacement", rec)
@@ -212,7 +211,7 @@ func TestExactServingAdvancesTheAsyncLanesAsPerTestWindowsDid(t *testing.T) {
 			at := t0.Add(time.Duration(i) * time.Minute)
 			require.NoError(t, p.SetMocksWithWindow(ctx, nil, nil, at, at.Add(time.Second)))
 		}
-		rec, _, _ := eng.Decide(ctx, lane, &models.Mock{})
+		rec, _, _, _ := eng.Decide(ctx, lane, &models.Mock{})
 		body := "<keep-alive>"
 		if rec != nil {
 			body = rec.Spec.HTTPResp.Body

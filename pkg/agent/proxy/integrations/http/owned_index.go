@@ -124,7 +124,7 @@ type strictOwned struct {
 func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 	ix := &strictOwned{byKey: map[string][]int{}, byURL: map[string][]int{}, bodies: newBodyFilings(&strictBodyFilings)}
 	for p, m := range owned {
-		if m == nil || m.Kind != models.HTTP {
+		if m == nil || m.Kind != models.HTTP || isOpenAtStop(m) {
 			continue
 		}
 		if hasVariables(m) {
@@ -202,7 +202,7 @@ type learnOwned struct {
 func buildLearnOwned(owned []*models.Mock, n learnNoise) *learnOwned {
 	ix := &learnOwned{url: n.url, byPath: map[string][]int{}, wild: map[string][]int{}, bodies: newBodyFilings(&learnBodyFilings)}
 	for p, m := range owned {
-		if m != nil && m.Kind == models.HTTP && m.Spec.HTTPReq != nil && !hasVariables(m) {
+		if m != nil && m.Kind == models.HTTP && m.Spec.HTTPReq != nil && !hasVariables(m) && !isOpenAtStop(m) {
 			ix.pos = append(ix.pos, p)
 		}
 	}

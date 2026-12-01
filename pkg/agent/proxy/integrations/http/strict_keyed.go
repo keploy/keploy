@@ -157,8 +157,8 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 			utils.LogError(h.Logger, err, "failed to get session mocks")
 			return tiers, false
 		}
-		tiers[0] = FilterHTTPMocks(integrations.WithoutSpent(mockDb, keyed[:split:split]))
-		tiers[1] = FilterHTTPMocks(integrations.WithoutSpent(mockDb, keyed[split:]))
+		tiers[0] = filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed[:split:split]))
+		tiers[1] = filterHTTPPrimary(integrations.WithoutSpent(mockDb, keyed[split:]))
 		return tiers, true
 	}
 	sieve := newStrictSieve(input, n)

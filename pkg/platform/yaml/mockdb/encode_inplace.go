@@ -189,6 +189,7 @@ func http2SpecOf(mock *models.Mock) models.HTTP2Schema {
 		Created:          mock.Spec.Created,
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
+		Fault:            mock.Spec.Fault,
 	}
 }
 

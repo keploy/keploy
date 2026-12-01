@@ -1144,7 +1144,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 	var sc scope
 	perTest, session, open := r.perTest, r.session, r.open
 	sc.visible = append(append(make([]*models.Mock, 0, len(perTest)+len(session)), perTest...), session...)
-	httpPerTest, httpSession := inRecordedOrder(FilterHTTPMocks(perTest)), inRecordedOrder(FilterHTTPMocks(session))
+	httpPerTest, httpSession := inRecordedOrder(filterHTTPPrimary(perTest)), inRecordedOrder(filterHTTPPrimary(session))
 	sc.http = append(append(make([]*models.Mock, 0, len(httpPerTest)+len(httpSession)), httpPerTest...), httpSession...)
 
 	inScope := map[string]bool{}
@@ -1178,7 +1178,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 	if open {
 		var gone []*models.Mock
 		for _, m := range r.answeredMocks() {
-			if !inScope[m.Name] && m.Spec.HTTPReq != nil {
+			if !inScope[m.Name] && m.Spec.HTTPReq != nil && !isOpenAtStop(m) {
 				gone = append(gone, m)
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"gopkg.in/yaml.v3"
 )
 
 // Each fault the format has, spelled the one way it has for it, validates;
@@ -35,6 +36,7 @@ func TestFaultValidate(t *testing.T) {
 		{"stopped reading of an app that ended its side first", Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5, AppEndedFirst: true}, ""},
 		{"timeout of an app that ended its side first", Fault{Kind: FaultTimeout, AppEndedFirst: true}, ""},
 		{"timeout after the head, of an app that ended its side first", Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 3, AppEndedFirst: true}, ""},
+		{"timeout open at stop", Fault{Kind: FaultTimeout, OpenAtStop: true}, ""},
 
 		{"no kind", Fault{}, "no kind"},
 		{"unknown kind", Fault{Kind: "tls_alert"}, "upgrade keploy"},
@@ -64,6 +66,13 @@ func TestFaultValidate(t *testing.T) {
 		{"eof of an app that ended its side first", Fault{Kind: FaultEOF, AppEndedFirst: true}, "only kinds stopped_reading and timeout"},
 		{"truncate of an app that ended its side first", Fault{Kind: FaultTruncate, BodyBytes: 5, AppEndedFirst: true}, "only kinds stopped_reading and timeout"},
 		{"delay of an app that ended its side first", Fault{Kind: FaultDelay, Delay: time.Second, AppEndedFirst: true}, "a delay sends the whole answer"},
+		{"reset open at stop", Fault{Kind: FaultReset, OpenAtStop: true}, "open_at_stop"},
+		{"eof open at stop", Fault{Kind: FaultEOF, OpenAtStop: true}, "open_at_stop"},
+		{"truncate open at stop", Fault{Kind: FaultTruncate, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
+		{"stopped reading open at stop", Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
+		{"delay open at stop", Fault{Kind: FaultDelay, Delay: time.Second, OpenAtStop: true}, "open_at_stop"},
+		{"timeout open at stop after the head", Fault{Kind: FaultTimeout, AfterHead: true, OpenAtStop: true}, "open_at_stop"},
+		{"timeout open at stop and app ended first", Fault{Kind: FaultTimeout, AppEndedFirst: true, OpenAtStop: true}, "open_at_stop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.f.Validate()
@@ -96,6 +105,7 @@ func TestFaultString(t *testing.T) {
 		{&Fault{Kind: FaultReset, AfterHead: true, BodyBytes: 12}, "upstream reset after the head and 12 body bytes"},
 		{&Fault{Kind: FaultEOF}, "upstream closed with no answer"},
 		{&Fault{Kind: FaultTimeout}, "no answer until the application closed"},
+		{&Fault{Kind: FaultTimeout, OpenAtStop: true}, "open when the recording stopped: no answer, held until the application closed"},
 		{&Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 3}, "upstream sent the head and 3 body bytes, then nothing until the application closed"},
 		{&Fault{Kind: FaultTruncate, BodyBytes: 10}, "upstream sent the head and 10 body bytes, then closed"},
 		{&Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5}, "the application read the head and 5 body bytes, then stopped reading and closed"},
@@ -109,8 +119,8 @@ func TestFaultString(t *testing.T) {
 	}
 }
 
-// A fault is enacted on HTTP and gRPC calls only: on any other call it is
-// refused, never served as the recorded answer; on an HTTP call it is
+// A fault is enacted on HTTP, HTTP/2 and gRPC calls only: on any other call it
+// is refused, never served as the recorded answer; on an HTTP call it is
 // validated (a gRPC call's: TestAGRPCMocksFaultIsValidated).
 func TestMockValidateFault(t *testing.T) {
 	if err := (&Mock{Kind: Postgres}).ValidateFault(); err != nil {
@@ -121,7 +131,7 @@ func TestMockValidateFault(t *testing.T) {
 	}
 	pg := &Mock{Name: "mock-3", Kind: Postgres, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}
 	err := pg.ValidateFault()
-	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP and gRPC calls only") {
+	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP, HTTP/2 and gRPC calls only") {
 		t.Fatalf("a fault on a Postgres call: %v, want it refused, naming the mock and why", err)
 	}
 	h := &Mock{Name: "mock-4", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTruncate, BodyBytes: 2}}}
@@ -159,6 +169,7 @@ func TestFaultServedNamesTheMockAndItsFault(t *testing.T) {
 		{&Mock{Name: "mock-1", Kind: HTTP}, ""},
 		{&Mock{Name: "mock-12", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}, "mock-12: upstream reset after 0 bytes, as recorded"},
 		{&Mock{Name: "mock-7", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout}}}, "mock-7: no answer until the application closed, as recorded"},
+		{&Mock{Name: "mock-3", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true}}}, "mock-3: open when the recording stopped: no answer, held until the application closed, as recorded"},
 	} {
 		if got := c.mock.FaultServed(); got != c.want {
 			t.Errorf("FaultServed() = %q, want %q", got, c.want)
@@ -242,6 +253,8 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 	}{
 		{Mock{Kind: HTTP, Spec: MockSpec{Fault: f}}, HTTPFault},
 		{Mock{Kind: HTTP}, HTTP},
+		{Mock{Kind: HTTP2, Spec: MockSpec{Fault: f}}, HTTP2Fault},
+		{Mock{Kind: HTTP2}, HTTP2},
 		{Mock{Kind: DNS, Spec: MockSpec{Fault: f}}, DNS},
 		{Mock{Kind: GRPC_EXPORT, Spec: MockSpec{Fault: f}}, GRPCFault},
 		{Mock{Kind: GRPC_EXPORT}, GRPC_EXPORT},
@@ -256,6 +269,7 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 		bad  bool
 	}{
 		{HTTP, f, true}, {HTTPFault, nil, true}, {HTTPFault, f, false}, {HTTP, nil, false}, {DNS, f, false},
+		{HTTP2, f, true}, {HTTP2Fault, nil, true}, {HTTP2Fault, f, false}, {HTTP2, nil, false},
 		{GRPC_EXPORT, f, true}, {GRPCFault, nil, true}, {GRPCFault, f, false}, {GRPC_EXPORT, nil, false},
 	} {
 		if got := FaultKindMismatch(tc.kind, tc.f) != ""; got != tc.bad {
@@ -306,6 +320,23 @@ func TestAGRPCFaultNeedsAnEnactor(t *testing.T) {
 	}
 }
 
+func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
+	m := &Mock{Name: "h2-watch", Kind: HTTP2, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true}}}
+	faultEnactors.Delete(HTTP2)
+	t.Cleanup(func() { faultEnactors.Delete(HTTP2) })
+	if err := m.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+		t.Fatalf("no enactor: %v; want ErrFaultUnsupported", err)
+	}
+	RegisterFaultEnactor(HTTP2)
+	if err := m.ValidateFault(); err != nil {
+		t.Fatalf("with an enactor: %v", err)
+	}
+	bad := &Mock{Name: "h2-bad", Kind: HTTP2, Spec: MockSpec{Fault: &Fault{Kind: FaultReset, AfterHead: true, Messages: 1}}}
+	if err := bad.ValidateFault(); err == nil {
+		t.Fatal("expected error for fault messages on HTTP2 mock")
+	}
+}
+
 func TestFaultGRPCString(t *testing.T) {
 	for _, tc := range []struct {
 		f    *Fault
@@ -349,5 +380,87 @@ func TestFaultKindMismatchWording(t *testing.T) {
 	}
 	if got, want := FaultKindMismatch(GRPC_EXPORT, f), "a gRPC mock with a fault is written as kind GrpcFault, not gRPC, so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"; got != want {
 		t.Errorf("gRPC: %q\nwant %q", got, want)
+	}
+}
+
+// OpenAtStop round-trips through YAML and BSON, is omitted when false, survives
+// LeavePayloadOnDisk, and is tolerated by a legacy YAML reader whose Fault
+// struct has no open_at_stop field.
+func TestFaultOpenAtStopRoundTripAndLegacyReader(t *testing.T) {
+	want := Fault{
+		Kind:       FaultTimeout,
+		OpenAtStop: true,
+		Observed:   "no answer by the recording's end",
+	}
+	raw, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), "open_at_stop: true") {
+		t.Fatalf("yaml missing open_at_stop: true:\n%s", raw)
+	}
+	var got Fault
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if got != want {
+		t.Fatalf("yaml round trip = %+v, want %+v", got, want)
+	}
+
+	plainRaw, err := yaml.Marshal(Fault{Kind: FaultTimeout})
+	if err != nil {
+		t.Fatalf("yaml.Marshal plain: %v", err)
+	}
+	if strings.Contains(string(plainRaw), "open_at_stop") {
+		t.Fatalf("plain timeout fault unexpectedly wrote open_at_stop:\n%s", plainRaw)
+	}
+
+	// Legacy reader: a Fault struct without OpenAtStop decodes leniently and
+	// sees a plain timeout fault.
+	type legacyFault struct {
+		Kind          FaultKind     `yaml:"kind"`
+		AfterHead     bool          `yaml:"after_head,omitempty"`
+		BodyBytes     int64         `yaml:"body_bytes,omitempty"`
+		ContentLength int64         `yaml:"content_length,omitempty"`
+		Chunked       bool          `yaml:"chunked,omitempty"`
+		AppEndedFirst bool          `yaml:"app_ended_first,omitempty"`
+		Delay         time.Duration `yaml:"delay,omitempty"`
+		Observed      string        `yaml:"observed,omitempty"`
+		Messages      int           `yaml:"messages,omitempty"`
+	}
+	var old legacyFault
+	if err := yaml.Unmarshal(raw, &old); err != nil {
+		t.Fatalf("legacy yaml.Unmarshal failed: %v", err)
+	}
+	if old.Kind != FaultTimeout || old.AfterHead || old.AppEndedFirst || old.Observed != want.Observed {
+		t.Fatalf("legacy decode = %+v, want Kind=timeout without AfterHead/AppEndedFirst", old)
+	}
+
+	// BSON round trip.
+	b, err := bson.Marshal(want)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	var gotBSON Fault
+	if err := bson.Unmarshal(b, &gotBSON); err != nil || gotBSON != want {
+		t.Fatalf("bson round trip = %+v (%v), want %+v", gotBSON, err, want)
+	}
+	if _, err := bson.Raw(b).LookupErr("open_at_stop"); err != nil {
+		t.Fatalf("bson missing open_at_stop key: %v", err)
+	}
+
+	// Lazy payload copy (LeavePayloadOnDisk) preserves OpenAtStop and FaultServed.
+	recorded := payloadMocks()
+	src := &fileSource{recorded: recorded}
+	m := recorded["http"]()
+	m.Name = "mock-3"
+	m.Spec.Fault = &want
+	m.DeriveLifetime()
+	m.LeavePayloadOnDisk(src, PayloadAt{Name: "http"})
+	if got := m.FaultOf(); got == nil || *got != want {
+		t.Fatalf("on-disk FaultOf() = %+v, want %+v", got, want)
+	}
+	if got, wantLine := m.FaultServed(), "mock-3: open when the recording stopped: no answer, held until the application closed, as recorded"; got != wantLine {
+		t.Fatalf("on-disk FaultServed() = %q, want %q", got, wantLine)
 	}
 }

@@ -65,6 +65,10 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 		// The client's bytes are read through client, which gives the
 		// bytes a read ended with before its error (heldErrConn).
 		client := &heldErrConn{Conn: clientConn}
+		// lastAsyncDecision tracks the last async lane decision logged at INFO
+		// for this connection so each connection logs its lane decision once
+		// (and again if the lane switches between fallthrough and served).
+		var lastAsyncDecision string
 		for {
 			// The whole header section first: only then is it known whether
 			// the client is waiting for a 100 (Continue) before its body.
@@ -302,11 +306,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			}
 
 			// Async serving short-circuit. When this outgoing request routes to
-			// a configured async lane, the transport-agnostic engine — not the
-			// normal mock matcher — decides what to serve: either a recorded
-			// delivery (once its anchor position has been reached) or a
-			// keep-alive payload to keep the client polling. Mirrors the
-			// telemetry short-circuit above: write, read the next poll, continue.
+			// a configured async lane, the transport-agnostic engine decides
+			// whether an epoch is currently in effect. The lane NEVER fabricates
+			// a synthetic response (such as a 204): when no stream or no active
+			// epoch exists, Decide returns handled=false (paced by holdThrottle
+			// for poll lanes) and decodeHTTP falls through to standard HTTP
+			// matching: (a) any recorded mock that answers, (b) the Part 1
+			// open_at_stop hold, or (c) the standard 502 miss.
 			if h.asyncEngine != nil {
 				live := liveReqToMock(input)
 				if lane, laneOK := h.asyncEngine.LaneFor(live); laneOK {
@@ -319,13 +325,35 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						utils.LogError(h.Logger, e, msg, zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- e
 					}
-					recorded, keepAlive, derr := h.asyncEngine.Decide(ctx, lane, live)
+					recorded, handled, streamPresent, derr := h.asyncEngine.Decide(ctx, lane, live)
 					if derr != nil {
 						failAsync(derr, "async: engine decide failed")
 						return
 					}
-					out := keepAlive
-					if recorded != nil {
+					decision := "fallthrough_no_stream"
+					if handled && recorded != nil {
+						decision = "served"
+					} else if streamPresent {
+						decision = "fallthrough_no_epoch"
+					}
+					decisionKey := lane.Name + ":" + decision
+					if decisionKey != lastAsyncDecision {
+						lastAsyncDecision = decisionKey
+						h.Logger.Info("async lane decision",
+							zap.String("lane", lane.Name),
+							zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
+							zap.Bool("stream_present", streamPresent),
+							zap.String("decision", decision),
+						)
+					} else if ce := h.Logger.Check(zap.DebugLevel, "async lane decision"); ce != nil {
+						ce.Write(
+							zap.String("lane", lane.Name),
+							zap.Any("conn_id", ctx.Value(models.ClientConnectionIDKey)),
+							zap.Bool("stream_present", streamPresent),
+							zap.String("decision", decision),
+						)
+					}
+					if handled && recorded != nil {
 						if fault := h.answerFault(ctx, recorded); fault != nil {
 							over, ferr := h.serveFault(ctx, clientConn, recorded, fault)
 							if ferr != nil {
@@ -337,24 +365,25 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								return
 							}
 						}
-						if out, derr = h.buildMockResponseBytes(recorded); derr != nil {
-							failAsync(derr, "async: failed to serialize recorded delivery")
+						out, serr := h.buildMockResponseBytes(recorded)
+						if serr != nil {
+							failAsync(serr, "async: failed to serialize recorded delivery")
 							return
 						}
+						if _, werr := clientConn.Write(out); werr != nil {
+							failAsync(werr, "async: failed to write delivery to client")
+							return
+						}
+						// Read the next poll on this keep-alive connection and loop,
+						// mirroring the telemetry short-circuit and matched-response paths.
+						reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
+						if err != nil {
+							h.Logger.Debug("async: client closed connection after delivery", zap.Error(err))
+							errCh <- nil
+							return
+						}
+						continue
 					}
-					if _, werr := clientConn.Write(out); werr != nil {
-						failAsync(werr, "async: failed to write delivery/keep-alive to client")
-						return
-					}
-					// Read the next poll on this keep-alive connection and loop,
-					// mirroring the telemetry short-circuit and matched-response paths.
-					reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
-					if err != nil {
-						h.Logger.Debug("async: client closed connection after delivery/keep-alive", zap.Error(err))
-						errCh <- nil
-						return
-					}
-					continue
 				}
 			}
 
@@ -605,6 +634,35 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if rt, hit := h.tryReadThrough(reqCtx, input, db, diag, lmiss); hit {
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
+					}
+				}
+				// Last-resort fallback for calls recorded as still waiting for
+				// their first answer byte when the recording stopped
+				// (Fault.OpenAtStop). Excluded from every primary pass so an
+				// open-at-stop copy can never shadow an answered recording of
+				// the same request; matched here under the same noise,
+				// provenswitch, and window rules. On a hit, matchOf has
+				// already marked/consumed the mock and it flows into the
+				// normal matched path (answerFault -> serveFault -> hold).
+				if !ok && (lmiss == nil || !lmiss.moved) {
+					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
+					if provenswitch.On() {
+						detect, correlate = false, true
+					}
+					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
+					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+					if errors.Is(oErr, errClientGone) {
+						h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- io.EOF
+						return
+					}
+					if oErr != nil {
+						utils.LogError(h.Logger, oErr, "error while matching open-at-stop http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- oErr
+						return
+					}
+					if oOK && oStub != nil {
+						stub, ok, diag, lmiss = oStub, true, nil, nil
 					}
 				}
 			}

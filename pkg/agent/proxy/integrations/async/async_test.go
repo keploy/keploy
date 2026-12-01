@@ -21,7 +21,6 @@ func (f *fakeParser) MatchRequestShape(_ context.Context, _, _ *models.Mock, _ m
 	}
 	return false, "shape drift"
 }
-func (f *fakeParser) EmptyResponse(_ models.AsyncLane) ([]byte, error)       { return f.empty, nil }
 func (f *fakeParser) ResponseValueKey(*models.Mock, models.AsyncLane) string { return string(f.empty) }
 
 // compile-time assertion the fake satisfies the interface.
@@ -35,8 +34,7 @@ func TestFakeParserSatisfiesInterface(t *testing.T) {
 	if ok, _ := p.MatchRequestShape(context.Background(), nil, nil, models.AsyncLane{}); !ok {
 		t.Fatal("MatchRequestShape should be ok")
 	}
-	b, _ := p.EmptyResponse(models.AsyncLane{})
-	if string(b) != "empty" {
-		t.Fatalf("EmptyResponse = %q", b)
+	if got := p.ResponseValueKey(nil, models.AsyncLane{}); got != "empty" {
+		t.Fatalf("ResponseValueKey = %q", got)
 	}
 }

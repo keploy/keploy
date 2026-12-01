@@ -129,11 +129,6 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 	return true, ""
 }
 
-// EmptyResponse is a minimal 204 keep-alive.
-func (h *HTTP) EmptyResponse(_ models.AsyncLane) ([]byte, error) {
-	return []byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"), nil
-}
-
 // ResponseValueKey fingerprints the value the client consumes: response status
 // + body. Volatile response headers (Date, etc.) are not part of the value; the
 // body carries the config version/data, so a real change materially alters it.
