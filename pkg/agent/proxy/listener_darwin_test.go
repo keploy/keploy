@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/listeners"
 )
 
@@ -167,5 +168,18 @@ func TestOwnerListensReadsOnlyTheOwnersTable(t *testing.T) {
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	if ownerListens(cmd.Process.Pid, net.ParseIP("127.0.0.1"), port) {
 		t.Fatal("ownerListens found the listener in a process that does not hold it")
+	}
+}
+
+func TestCallerOfOnMacMarksMissingPIDUnnamed(t *testing.T) {
+	self := os.Getpid()
+	if caller, unnamed := callerOf(&agent.NetworkAddress{KernelPid: uint32(self)}); caller != self || unnamed {
+		t.Fatalf("callerOf(KernelPid=%d) = (%d, %v), want (%d, false)", self, caller, unnamed, self)
+	}
+	if caller, unnamed := callerOf(&agent.NetworkAddress{}); caller != 0 || !unnamed {
+		t.Fatalf("callerOf(KernelPid=0) = (%d, %v), want (0, true)", caller, unnamed)
+	}
+	if caller, unnamed := callerOf(nil); caller != 0 || !unnamed {
+		t.Fatalf("callerOf(nil) = (%d, %v), want (0, true)", caller, unnamed)
 	}
 }

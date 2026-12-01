@@ -118,6 +118,7 @@ const (
 	spillFlagReusable       uint8 = 1 << 2
 	spillFlagHasMetaConnID  uint8 = 1 << 3
 	spillFlagConnIDFromMeta uint8 = 1 << 4
+	spillFlagAsyncLane      uint8 = 1 << 5
 )
 
 const spillMetaConnIDKey = "connID"
@@ -272,6 +273,7 @@ func (im spillItemMeta) undeliv() bool        { return im.flags&spillFlagUndeliv
 func (im spillItemMeta) reusable() bool       { return im.flags&spillFlagReusable != 0 }
 func (im spillItemMeta) hasMetaConnID() bool  { return im.flags&spillFlagHasMetaConnID != 0 }
 func (im spillItemMeta) connIDFromMeta() bool { return im.flags&spillFlagConnIDFromMeta != 0 }
+func (im spillItemMeta) isAsyncLane() bool    { return im.flags&spillFlagAsyncLane != 0 }
 
 func buildSpillItemMeta(mock *models.Mock, owner string, done func(delivered bool, epoch uint64), md *spillInternedMap, itemBytes int64) spillItemMeta {
 	meta := spillItemMeta{
@@ -301,6 +303,9 @@ func buildSpillItemMeta(mock *models.Mock, owner string, done func(delivered boo
 		}
 		if attributedReusable(mock) {
 			meta.flags |= spillFlagReusable
+		}
+		if mock.TestModeInfo.IsAsyncLane {
+			meta.flags |= spillFlagAsyncLane
 		}
 		if mock.Spec.Async != nil {
 			a := *mock.Spec.Async
@@ -340,8 +345,9 @@ func (im spillItemMeta) stubMock() *models.Mock {
 			Async:            async,
 		},
 		TestModeInfo: models.TestModeInfo{
-			Lifetime:  im.lifetime,
-			IsStartup: im.isStartup(),
+			Lifetime:    im.lifetime,
+			IsStartup:   im.isStartup(),
+			IsAsyncLane: im.isAsyncLane(),
 		},
 	}
 	if im.undeliv() {

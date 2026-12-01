@@ -8,11 +8,10 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 )
 
-// heldCallAcrossAWindow puts a connection in the state a parser that holds a
-// call reads on in: the call's request, captured before mid, is taken; the
-// next chunk, the reply captured after mid, is taken too. By its reads alone
-// the parser is past mid.
-func heldCallAcrossAWindow(t *testing.T, h *relayHarness) (first, next fakeconn.Chunk, mid time.Time) {
+// sendAndConsumeAcrossWindow sends a request before mid and a reply after mid
+// and reads both off the FakeConns without waiting for the forwarders to
+// finish Config.OnCarried and clear their held stamps.
+func sendAndConsumeAcrossWindow(t *testing.T, h *relayHarness) (first, next fakeconn.Chunk, mid time.Time) {
 	t.Helper()
 	h.writeClient([]byte("req"))
 	h.readDest(3)
@@ -30,6 +29,24 @@ func heldCallAcrossAWindow(t *testing.T, h *relayHarness) (first, next fakeconn.
 	if !first.ReadAt.Before(mid) || !next.ReadAt.After(mid) {
 		t.Fatalf("setup: chunks stamped %v and %v, not either side of %v", first.ReadAt, next.ReadAt, mid)
 	}
+	return first, next, mid
+}
+
+// heldCallAcrossAWindow puts a connection in the state a parser that holds a
+// call reads on in: the call's request, captured before mid, is taken; the
+// next chunk, the reply captured after mid, is taken too; and both forwarders
+// have told of their chunks and cleared their held stamps. By its reads alone
+// the parser is past mid.
+func heldCallAcrossAWindow(t *testing.T, h *relayHarness) (first, next fakeconn.Chunk, mid time.Time) {
+	t.Helper()
+	first, next, mid = sendAndConsumeAcrossWindow(t, h)
+	// The forwarders let go of a chunk once they have told of it
+	// (Config.OnCarried), past the push (progress.go held); until then it
+	// holds its window. Wait for that, as the watermark tests that read a
+	// chunk and then look do.
+	awaitState(t, "the forwarders to let go of the request and the reply", func() bool {
+		return h.r.teeC2D.progress.held.Load() == 0 && h.r.teeD2C.progress.held.Load() == 0
+	})
 	return first, next, mid
 }
 
@@ -103,6 +120,9 @@ func TestWatermark_AParserWaitingWithACallHeldIsNotDone(t *testing.T) {
 	h.writeClient([]byte("req"))
 	h.readDest(3)
 	first := readChunk(t, client)
+	awaitState(t, "the forwarder to let go of the request", func() bool {
+		return h.r.teeC2D.progress.held.Load() == 0
+	})
 	client.HoldFrom(first.ReadAt)
 	blockInRead(t, client)
 	after := time.Now()
@@ -134,8 +154,10 @@ func TestWatermark_AHoldSetAsALookReadsItIsSeenWithTheReadPastIt(t *testing.T) {
 	waitClockPast(t, mid) // the reply is stamped after mid
 	h.writeDest([]byte("ans"))
 	h.readClient(3)
-	awaitState(t, "the reply to reach the parser's stream", func() bool {
-		return h.r.teeD2C.acceptedBytes() == 3
+	awaitState(t, "the reply to reach the parser's stream and both forwarders to let go", func() bool {
+		return h.r.teeD2C.acceptedBytes() == 3 &&
+			h.r.teeC2D.progress.held.Load() == 0 &&
+			h.r.teeD2C.progress.held.Load() == 0
 	})
 
 	fired := false
@@ -180,8 +202,10 @@ func TestWatermark_AHoldSetBetweenLookAndCaughtUpIsStillSeen(t *testing.T) {
 	waitClockPast(t, mid) // the reply is stamped after mid
 	h.writeDest([]byte("ans"))
 	h.readClient(3)
-	awaitState(t, "the reply to reach the parser's stream", func() bool {
-		return h.r.teeD2C.acceptedBytes() == 3
+	awaitState(t, "the reply to reach the parser's stream and both forwarders to let go", func() bool {
+		return h.r.teeD2C.acceptedBytes() == 3 &&
+			h.r.teeC2D.progress.held.Load() == 0 &&
+			h.r.teeD2C.progress.held.Load() == 0
 	})
 
 	fired := false
@@ -206,5 +230,53 @@ func TestWatermark_AHoldSetBetweenLookAndCaughtUpIsStillSeen(t *testing.T) {
 	client.HoldFrom(time.Time{})
 	if w.PendingBefore(mid) {
 		t.Errorf("PendingBefore(mid): true after clearing the hold: %v", w.PendingOn(mid))
+	}
+}
+
+// Config.OnCarried (production: parserReads.carried -> UnrecordedConn.Note,
+// which opens the orphan span of a stopped connection's traffic) must have
+// returned for a chunk before the watermark calls a window holding that chunk
+// settled; otherwise a test case can be judged final before the span that
+// leaves it out exists.
+func TestWatermark_AChunkNotYetToldOfHoldsItsWindow(t *testing.T) {
+	inOnCarried := make(chan struct{})
+	releaseOnCarried := make(chan struct{})
+	var blockedOnce bool
+	h := newHarness(t, Config{
+		OnCarried: func(dir fakeconn.Direction, _ time.Time, _ bool, _ int64) {
+			if dir == fakeconn.FromClient && !blockedOnce {
+				blockedOnce = true
+				close(inOnCarried)
+				<-releaseOnCarried
+			}
+		},
+	})
+	released := false
+	defer func() {
+		if !released {
+			close(releaseOnCarried)
+		}
+	}()
+	w := NewWatermark()
+	defer w.Track(h.r, "conn-1")()
+
+	first, _, mid := sendAndConsumeAcrossWindow(t, h)
+	select {
+	case <-inOnCarried:
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnCarried never ran for the request chunk")
+	}
+	start := first.ReadAt.Add(-time.Second)
+	if !w.PendingBefore(mid) || w.Settled("", "", start, mid) {
+		t.Fatalf("window settled while the request chunk's OnCarried had not returned (pending=%v heldBy=%v)",
+			w.PendingOn(mid), w.HeldBy("", "", start, mid, 0))
+	}
+	close(releaseOnCarried)
+	released = true
+	awaitState(t, "the forwarders to let go", func() bool {
+		return h.r.teeC2D.progress.held.Load() == 0 && h.r.teeD2C.progress.held.Load() == 0
+	})
+	if w.PendingBefore(mid) || !w.Settled("", "", start, mid) {
+		t.Fatalf("window held once the chunk was told of and released: %v", w.PendingOn(mid))
 	}
 }

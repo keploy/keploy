@@ -506,6 +506,8 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 			utils.LogError(logger, err, "failed to decode HTTP JSON spec")
 			return nil, err
 		}
+		pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+		pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response
@@ -610,6 +612,8 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 			utils.LogError(logger, err, "failed to decode HTTP JSON spec")
 			return nil, err
 		}
+		pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+		pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response

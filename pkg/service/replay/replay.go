@@ -989,6 +989,18 @@ func (r *Replayer) SetConsole(w io.Writer) {
 	r.console = w
 }
 
+// isK8sPlatformReplay reports whether this replayer runs on the embedded
+// Kubernetes/platform auto-replay path rather than the local keploy test CLI.
+// CLI runs set Replayer.console (os.Stdout) and never show Recordings-page UI
+// instructions; embedded Kubernetes auto-replay leaves console nil and runs
+// inside a pod where kubelet sets KUBERNETES_SERVICE_HOST.
+func (r *Replayer) isK8sPlatformReplay() bool {
+	if r == nil || r.console != nil {
+		return false
+	}
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+}
+
 // out is the run's console (Replayer.console), io.Discard when none is set:
 // every line the replayer prints for a person (each test's pass or failure,
 // a failure's diff, the summaries) goes there, so one built with defaults
@@ -2028,7 +2040,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				}
 				r.logger.Info(msg,
 					zap.String("test_sets", joinSortedTestSets(failedRows)),
-					zap.String("next_step", failedMismatchNextStep(failedRows)))
+					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())))
 				r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
 			}
 			unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
@@ -4127,6 +4139,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		mockLookup = r.readMockLookup(runTestSetCtx, testSetID)
 	}
 	r.wholeSetIdx = newWholeSetMockIndex(mockLookup, expectedTestMockMappings, r.exact.ownersOf(), testCases)
+	r.wholeSetIdx.setUIHint(r.isK8sPlatformReplay())
 	r.unexercisedMocksByTest = map[string][]string{}
 	defer func() {
 		r.wholeSetIdx = nil
@@ -5216,16 +5229,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						// The request as it was sent: each placeholder at
 						// the value it carried.
 						Req: models.HTTPReq{
-							Method:     sent.HTTPReq.Method,
-							ProtoMajor: sent.HTTPReq.ProtoMajor,
-							ProtoMinor: sent.HTTPReq.ProtoMinor,
-							URL:        sent.HTTPReq.URL,
-							URLParams:  sent.HTTPReq.URLParams,
-							Header:     sent.HTTPReq.Header,
-							Body:       sent.HTTPReq.Body,
-							Binary:     sent.HTTPReq.Binary,
-							Form:       sent.HTTPReq.Form,
-							Timestamp:  sent.HTTPReq.Timestamp,
+							Method:        sent.HTTPReq.Method,
+							ProtoMajor:    sent.HTTPReq.ProtoMajor,
+							ProtoMinor:    sent.HTTPReq.ProtoMinor,
+							URL:           sent.HTTPReq.URL,
+							URLParams:     sent.HTTPReq.URLParams,
+							Header:        sent.HTTPReq.Header,
+							Body:          sent.HTTPReq.Body,
+							BodyRaw:       sent.HTTPReq.BodyRaw,
+							BodyUndecoded: sent.HTTPReq.BodyUndecoded,
+							Binary:        sent.HTTPReq.Binary,
+							Form:          sent.HTTPReq.Form,
+							Timestamp:     sent.HTTPReq.Timestamp,
 
 							HeaderLineLengths: sent.HTTPReq.HeaderLineLengths,
 							RawFormBody:       sent.HTTPReq.RawFormBody,
@@ -6403,16 +6418,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					TestCaseID: tc.Name,
 					// The request as it was sent.
 					Req: models.HTTPReq{
-						Method:     sent.HTTPReq.Method,
-						ProtoMajor: sent.HTTPReq.ProtoMajor,
-						ProtoMinor: sent.HTTPReq.ProtoMinor,
-						URL:        sent.HTTPReq.URL,
-						URLParams:  sent.HTTPReq.URLParams,
-						Header:     sent.HTTPReq.Header,
-						Body:       sent.HTTPReq.Body,
-						Binary:     sent.HTTPReq.Binary,
-						Form:       sent.HTTPReq.Form,
-						Timestamp:  sent.HTTPReq.Timestamp,
+						Method:        sent.HTTPReq.Method,
+						ProtoMajor:    sent.HTTPReq.ProtoMajor,
+						ProtoMinor:    sent.HTTPReq.ProtoMinor,
+						URL:           sent.HTTPReq.URL,
+						URLParams:     sent.HTTPReq.URLParams,
+						Header:        sent.HTTPReq.Header,
+						Body:          sent.HTTPReq.Body,
+						BodyRaw:       sent.HTTPReq.BodyRaw,
+						BodyUndecoded: sent.HTTPReq.BodyUndecoded,
+						Binary:        sent.HTTPReq.Binary,
+						Form:          sent.HTTPReq.Form,
+						Timestamp:     sent.HTTPReq.Timestamp,
 
 						HeaderLineLengths: sent.HTTPReq.HeaderLineLengths,
 						RawFormBody:       sent.HTTPReq.RawFormBody,
@@ -8534,7 +8551,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		r.consumedMockNames[name] = struct{}{}
 	}
 	r.completeTestReportMu.Unlock()
-	logFaultsServed(r.logger, testSetID, allConsumedAcrossCycles, mockLookup)
+	logFaultsServed(r.logger, testSetID, mergeFaultConsumed(rearmedConsumed, allConsumedAcrossCycles), mockLookup)
 
 	return testSetStatus, nil
 }
@@ -9573,7 +9590,7 @@ func originalHTTPRespBodySize(tc *models.TestCase, actualResponse *models.HTTPRe
 		return 0
 	}
 
-	return int64(len(actualResponse.Body))
+	return int64(len(actualResponse.EffectiveBodyBytes()))
 }
 
 func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTPResp, originalBodySize int64) {
@@ -9584,6 +9601,7 @@ func normalizeHTTPRespForReport(tc *models.TestCase, actualResponse *models.HTTP
 	actualResponse.BodySize = originalBodySize
 	actualResponse.BodySkipped = true
 	actualResponse.Body = ""
+	actualResponse.BodyRaw = nil
 }
 
 func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, noiseConfig map[string]map[string][]string, result *models.Result) bool {
@@ -10296,16 +10314,18 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 		_, result = r.compareHTTPResp(testCase, actualResponse, testSetID, true, httpMatcher.WithoutPassLine())
 
 		testCaseResult.Req = models.HTTPReq{
-			Method:     testCase.HTTPReq.Method,
-			ProtoMajor: testCase.HTTPReq.ProtoMajor,
-			ProtoMinor: testCase.HTTPReq.ProtoMinor,
-			URL:        testCase.HTTPReq.URL,
-			URLParams:  testCase.HTTPReq.URLParams,
-			Header:     testCase.HTTPReq.Header,
-			Body:       testCase.HTTPReq.Body,
-			Binary:     testCase.HTTPReq.Binary,
-			Form:       testCase.HTTPReq.Form,
-			Timestamp:  testCase.HTTPReq.Timestamp,
+			Method:        testCase.HTTPReq.Method,
+			ProtoMajor:    testCase.HTTPReq.ProtoMajor,
+			ProtoMinor:    testCase.HTTPReq.ProtoMinor,
+			URL:           testCase.HTTPReq.URL,
+			URLParams:     testCase.HTTPReq.URLParams,
+			Header:        testCase.HTTPReq.Header,
+			Body:          testCase.HTTPReq.Body,
+			BodyRaw:       testCase.HTTPReq.BodyRaw,
+			BodyUndecoded: testCase.HTTPReq.BodyUndecoded,
+			Binary:        testCase.HTTPReq.Binary,
+			Form:          testCase.HTTPReq.Form,
+			Timestamp:     testCase.HTTPReq.Timestamp,
 
 			HeaderLineLengths: testCase.HTTPReq.HeaderLineLengths,
 			RawFormBody:       testCase.HTTPReq.RawFormBody,

@@ -159,8 +159,13 @@ type Proxy struct {
 
 	// recordedH2 is the stored set's recorded HTTP/2 destinations, seeded
 	// from the whole recording (SeedRecordedDestinations), for the ALPN a
-	// TLS client is offered while the app starts (replayTargetHasHTTP2Mock).
+	// TLS client is offered across the set (replayTargetHasHTTP2Mock).
 	recordedH2 recordedHTTP2
+	// recordedH1 is the stored set's recorded HTTP/1 destinations, seeded
+	// from the whole recording (SeedRecordedHTTP1Destinations), so an
+	// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1
+	// across every window of the set.
+	recordedH1 recordedHTTP1
 	// seededDests is the stored set's seeded recorded destinations, which
 	// every staging derives the MySQL ports from beside what it stages.
 	seededDests atomic.Pointer[[]*models.Mock]
@@ -247,6 +252,12 @@ type Proxy struct {
 	// Reset on every Proxy.Mock session start so `keploy mock` and agent-only
 	// sessions with no end-of-run table reader still emit a Warn line.
 	hasTestCaptureReader atomic.Bool
+	// bgMissClassifier is an optional miss classifier installed via
+	// SetBackgroundMissClassifier (e.g. declared kind: background match specs
+	// that captured 0 recordings at record time). Consulted in
+	// sendMockNotFoundErrorFrom only on misses not already classified as
+	// Background; returns the matching rule ID ("" = not background).
+	bgMissClassifier atomic.Pointer[func(*models.MockMismatchReport) string]
 	// captureMu serializes the drain goroutine's routing decision (read
 	// activeTestErrors, then add) against BeginTestErrorCapture / GetMockErrors
 	// opening or closing the window. Without it, the goroutine could add a miss
@@ -480,6 +491,9 @@ type Proxy struct {
 	// topology is told, under the proven switch, where the run's calls to
 	// local listeners went (SetTopologySink).
 	topology atomic.Pointer[topologyBox]
+	// requestTakerCheck reports whether the agent's ingress proxy has a
+	// request taker wired (SetRequestTakerCheck); nil means unchecked.
+	requestTakerCheck atomic.Pointer[requestTakerCheckBox]
 
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at
@@ -1249,6 +1263,13 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 	// how the overflow warning became invisible on customer runs.
 	if mgr := syncMock.Get(); mgr != nil {
 		mgr.SetLogger(logger)
+		if proxy.asyncEngine != nil {
+			engine := proxy.asyncEngine
+			mgr.SetAsyncMatcher(func(m *models.Mock) bool {
+				_, ok := engine.LaneFor(m)
+				return ok
+			})
+		}
 	}
 
 	// Channel-binding shim: opt-in BPF-backed feature. Gate by the
@@ -1922,18 +1943,21 @@ func (p *Proxy) getMockManager() *MockManager {
 // load after it was built and carry a destination's h2 preference into a later
 // test-set where that destination is HTTP/1.1-only.
 func (p *Proxy) replayTargetHasHTTP2Mock(sniHost string, port uint32) bool {
-	m := p.getMockManager()
-	// While the app starts, before the set's first test, the stored set's
-	// recording, read whole when it was stored: a destination whose HTTP/2
-	// mocks are all inside tests is known then, before any of them is
-	// staged, as when a staging held the whole recording until the first
-	// test (before keploy #4819). From the first test on, what the manager
-	// serves decides, per window: its live trees, or under exact serving
-	// the open view, which holds the open test's own mocks
-	// (HasMocksByKind).
-	if (m == nil || !m.HasFirstTestFired()) && p.recordedH2.has(sniHost, port) {
+	if sniHost == "" {
+		return p.replayPortFallbackHasHTTP2Mock(port)
+	}
+	// Decide from the stored set's whole HTTP/2 destination index across every
+	// phase of the set (before the first test, during any test window, between
+	// tests, and after the last test), falling back to live mocks for sets
+	// staged directly without a store seed.
+	if p.recordedH2.has(sniHost, port) {
 		return true
 	}
+	return p.replayLiveHasHTTP2Mock(sniHost, port)
+}
+
+func (p *Proxy) replayLiveHasHTTP2Mock(sniHost string, port uint32) bool {
+	m := p.getMockManager()
 	if m == nil {
 		return false
 	}
@@ -1946,35 +1970,123 @@ func (p *Proxy) replayTargetHasHTTP2Mock(sniHost string, port uint32) bool {
 	})
 }
 
+func (p *Proxy) replayLiveHasHTTP2MockAtPort(host string, port uint32) bool {
+	if host == "" || port == 0 {
+		return false
+	}
+	m := p.getMockManager()
+	if m == nil {
+		return false
+	}
+	return m.HasMocksByKind(models.HTTP2, func(mk *models.Mock) bool {
+		if mk.Spec.HTTP2Req == nil {
+			return false
+		}
+		h, pt := hostPortFromAuthority(mk.Spec.HTTP2Req.Authority, mk.Spec.HTTP2Req.Scheme)
+		return h != "" && pt > 0 && pt <= math.MaxUint16 && int64(pt) == int64(port) && sameHostName(h, host)
+	})
+}
+
+// replayPortFallbackHasHTTP2Mock decides the port-level h2 fallback for a
+// client that names no host (no CONNECT host, no SNI). The fallback is allowed
+// only when the port is unambiguous (no recorded HTTP/1 destination exists on
+// that port in the set), and reads the whole-set HTTP/2 index only before the
+// first test fires; once tests are running, live mocks decide the fallback.
+func (p *Proxy) replayPortFallbackHasHTTP2Mock(port uint32) bool {
+	if p.recordedH1.hasAnyOnPort(port) {
+		return false
+	}
+	return p.replayUnrecordedSNIPortFallbackHasHTTP2Mock(port)
+}
+
+// replayUnrecordedSNIPortFallbackHasHTTP2Mock decides the port-level h2
+// fallback for a client whose SNI names an unrecorded host (for example behind
+// a load balancer whose TLS SNI differs from the recorded :authority) with no
+// CONNECT host. Hosts recorded speaking HTTP/1-only have already been rejected
+// before reaching this fallback, so another host speaking HTTP/1 on the same
+// port does not block boot-time h2 for the LB client. Whole-set port fallback
+// applies only before the first test fires; once tests are running, live mocks
+// decide.
+func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
+	if p.replayLiveHasHTTP2Mock("", port) {
+		return true
+	}
+	m := p.getMockManager()
+	return (m == nil || !m.HasFirstTestFired()) && p.recordedH2.has("", port)
+}
+
 // replayOffersH2 reports whether the replay MITM offers h2 to a client that
 // offers it, on a connection to port at dstIP (nil when the destination is no
 // IP) whose CONNECT request named connectHost, or whose ClientHello named
 // serverName (SNI); "" when it named none.
 //
-// It differs from the decision made before the handshake (by the
-// connection's CONNECT host and port, else by its port alone) in two ways
-// only. A host the connection names that was recorded speaking HTTP/2 is
-// offered h2: recorded under that name (but for case and a trailing dot), or
-// under the connection's own IP. And a host it names that was recorded
-// speaking HTTP/1.1 only, at that port, is not: its recorded http/1.1 mocks
-// would never match an HTTP/2 request. Every other connection is decided as
-// before, so a client that names no host, or one the recording does not (its
-// requests carry another Host, as behind a load balancer), keeps the offer it
-// had.
+// Decision order for a named host:
+//  1. Whole-set h2-only fast path (recordedH2 has host/dstIP and seeded
+//     recordedH1 does not) -> h2 without walking live HTTP/1 mocks.
+//  2. Live HTTP/2 mock for this host (or dstIP) in the open test/window -> h2.
+//  3. Live HTTP/1 mock for this host in the open test/window -> http/1.1
+//     (preserves a dual-protocol host whose open test recorded HTTP/1.1).
+//  4. Whole-set HTTP/2 destination index for this host (or dstIP) -> h2.
+//  5. Whole-set HTTP/1 destination index for this host -> http/1.1
+//     (keeps an HTTP/1-only host on HTTP/1 even when another host shares the
+//     same port over HTTP/2).
+//  6. Reject an unrecorded CONNECT host; otherwise fall back to port-level h2
+//     for an unrecorded SNI (live h2 on port, or whole-set h2 on port before
+//     the first test fires) so clients behind a load balancer keep h2 at boot
+//     even when another host on that port spoke HTTP/1.
+//
+// When no host is named (IP-literal dial: no CONNECT host, no SNI), decide by
+// dstIP against both whole-set indexes and live mocks before the port-level
+// fallback, which stays off when any HTTP/1 destination was recorded on port.
 func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, port uint32) bool {
 	host := connectHost
 	if host == "" {
 		host = serverName
 	}
-	switch {
-	case host == "":
-	case p.replayTargetHasHTTP2Mock(host, port),
-		dstIP != nil && p.replayTargetHasHTTP2Mock(dstIP.String(), port):
-		return true
-	case p.replayTargetHasHTTPMock(host, port):
-		return false
+	if host != "" {
+		h2InSet := p.recordedH2.has(host, port) || (dstIP != nil && p.recordedH2.has(dstIP.String(), port))
+		h1Seeded, h1InSet := p.recordedH1.lookup(host, port)
+		if h2InSet && h1Seeded && !h1InSet {
+			return true
+		}
+		if p.replayLiveHasHTTP2Mock(host, port) || (dstIP != nil && p.replayLiveHasHTTP2Mock(dstIP.String(), port)) {
+			return true
+		}
+		if p.replayTargetHasHTTPMock(host, port) {
+			return false
+		}
+		if h2InSet {
+			return true
+		}
+		if h1InSet {
+			return false
+		}
+		if connectHost != "" {
+			return false
+		}
+		return p.replayUnrecordedSNIPortFallbackHasHTTP2Mock(port)
 	}
-	return p.replayTargetHasHTTP2Mock(connectHost, port)
+	if dstIP != nil {
+		ipStr := dstIP.String()
+		h2InSet := p.recordedH2.has(ipStr, port)
+		h1Seeded, h1InSet := p.recordedH1.lookup(ipStr, port)
+		if h2InSet && h1Seeded && !h1InSet {
+			return true
+		}
+		if p.replayLiveHasHTTP2MockAtPort(ipStr, port) {
+			return true
+		}
+		if p.replayTargetHasHTTPMock(ipStr, port) {
+			return false
+		}
+		if h2InSet {
+			return true
+		}
+		if h1InSet {
+			return false
+		}
+	}
+	return p.replayPortFallbackHasHTTP2Mock(port)
 }
 
 // replayTargetHasHTTPMock reports whether an Http (HTTP/1.x) mock was
@@ -1994,11 +2106,12 @@ func (p *Proxy) replayTargetHasHTTPMock(host string, port uint32) bool {
 // httpMockCalled reports whether an Http mock was recorded calling host: its
 // recorded destination (models.Mock.RecordedDestination) names host
 // (sameHostName), at port or at a port the recording does not say
-// (httpMockPort). It is asked of every Http mock served, on every handshake
-// that names a host not recorded speaking HTTP/2, so it compares the host
-// first and parses the mock's URL for its scheme only for a mock that names
-// host. (RecordedDestination parses the URL for the host of a mock that has
-// no Host header, as a forward proxy's client may record.)
+// (httpMockPort). It is asked of every Http mock served on handshakes for
+// hosts not already decided as HTTP/2-only by the set's destination indexes
+// (dual-protocol hosts, HTTP/1 hosts, and unseeded sets), so it compares the
+// host first and parses the mock's URL for its scheme only for a mock that
+// names host. (RecordedDestination parses the URL for the host of a mock that
+// has no Host header, as a forward proxy's client may record.)
 func httpMockCalled(mk *models.Mock, host string, port uint32) bool {
 	authority, ok := mk.RecordedDestination()
 	if !ok || !sameHostName(authorityHost(authority), host) {
@@ -5098,6 +5211,78 @@ func (p *Proxy) OpenTestFilteredWithWindow(ctx context.Context, filtered []*mode
 	return nil
 }
 
+// CanRetainStartup reports whether the proxy's mock manager holds an intact
+// startup band for firstWindowStart that can be retained across per-test
+// window updates without multi-worker instance managers active.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool {
+	m := p.getMockManager()
+	if m == nil || !m.CanRetainStartup(firstWindowStart, agentOwnsConsumed, clientConsumed) {
+		return false
+	}
+	s := &p.instances
+	s.mu.RLock()
+	hasWorkers := len(s.mgrs) > 0
+	s.mu.RUnlock()
+	return !hasWorkers
+}
+
+// SetMocksWithWindowRetainingStartup stages a new per-test window while
+// retaining the already-staged startup tier (and optionally the unfiltered
+// tier). Returns agent.ErrStartupNotRetained or agent.ErrUnfilteredNotRetained
+// without mutating trees or window state if retention can no longer be honored.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error {
+	m := p.getMockManager()
+	if m == nil {
+		return agent.ErrStartupNotRetained
+	}
+	if err := p.stageRetainingStartup(m, "mocksWindowRetainingStartup", func(mm *MockManager) error {
+		return mm.SetMocksWithWindowRetainingStartup(filtered, unFiltered, start, end, retainUnfiltered)
+	}); err != nil {
+		return err
+	}
+	p.deriveMysqlPorts(filtered, unFiltered, p.seededDestinations())
+	recorded.add(filtered, unFiltered)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
+// OpenTestWithWindowRetainingStartup stages a test's per-test window while
+// retaining the already-staged startup tier (and optionally the unfiltered
+// tier) and begins its variables in one step.
+// Satisfies agent.StartupRetainingWindowedProxy.
+func (p *Proxy) OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error {
+	m := p.getMockManager()
+	if m == nil {
+		if len(given) > 0 {
+			return errNoMockManager
+		}
+		return agent.ErrStartupNotRetained
+	}
+	if err := p.stageRetainingStartup(m, "", func(mm *MockManager) error {
+		return mm.OpenTestWithWindowRetainingStartup(filtered, unFiltered, start, end, given, retainUnfiltered)
+	}); err != nil {
+		return err
+	}
+	p.deriveMysqlPorts(filtered, unFiltered, p.seededDestinations())
+	recorded.add(filtered, unFiltered)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
 // stageWithWindow is SetMocksWithWindow, the mock manager's part staged by
 // stage.
 func (p *Proxy) stageWithWindow(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, key string, stage func(*MockManager)) {
@@ -5172,6 +5357,7 @@ var (
 	_ agent.ScopeStager                      = (*Proxy)(nil)
 	_ agent.ScopeReplacedStager              = (*Proxy)(nil)
 	_ agent.UnfilteredRetainingWindowedProxy = (*Proxy)(nil)
+	_ agent.StartupRetainingWindowedProxy    = (*Proxy)(nil)
 )
 
 // FirstTestWindowStart returns the earliest test window start observed
@@ -6225,9 +6411,11 @@ func markedInATest(err error) bool {
 // test's call (earlierSetMiss), which is no call of this set's: a read
 // unwraps one wrap alone.
 func asBeforeSet(err error) error {
-	switch err.(type) {
+	switch e := err.(type) {
 	case beforeSetMiss, earlierSetMiss:
 		return err
+	case carryOverMiss:
+		return beforeSetMiss(e)
 	}
 	return beforeSetMiss{err}
 }
@@ -6247,9 +6435,22 @@ func asEarlierSet(err error) error {
 		return earlierSetMiss(e)
 	case lateInTestMiss:
 		return earlierSetMiss(e)
+	case carryOverMiss:
+		return earlierSetMiss(e)
 	}
 	return earlierSetMiss{err}
 }
+
+// carryOverMiss marks a non-exact-mode miss whose closest candidate is a
+// carry-over mock (such as a push-driven Pulsar follow-up SEND). Unlike an
+// unbound post-response tail cut off by CloseActiveTestWindow, a carry-over
+// publish is evaluated against the live carry-over tier across windows and
+// must remain attributed to the next running test when it lands in the gap
+// between two tests.
+type carryOverMiss struct{ error }
+
+// Unwrap is the miss itself, for errors.As.
+func (c carryOverMiss) Unwrap() error { return c.error }
 
 // earlierSetMiss is a miss whose call was marked in an earlier test set, in
 // the view of one of its tests (models.MockMismatchReport.MarkedTest), or
@@ -6721,16 +6922,25 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			// read unwraps one alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
+			carryOver, isCarryOver := err.(carryOverMiss)
 			switch {
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
 			case provenswitch.On() && madeOutsideEveryTest(err):
+				if isCarryOver {
+					err = carryOver.error
+				}
 				err = betweenTestsMiss{err}
 			case provenswitch.On() && madeInATestView(err):
+				if isCarryOver {
+					err = carryOver.error
+				}
 				err = lateInTestMiss{err}
 			case !provenswitch.On() && closedAfter != "":
-				if madeInATestView(err) {
+				if isCarryOver {
+					err = carryOver.error
+				} else if madeInATestView(err) {
 					err = lateInTestMiss{err}
 				} else {
 					err = betweenTestsMiss{err}
@@ -7054,6 +7264,9 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		if isLate {
 			err = late.error
 		}
+		if co, isCarry := err.(carryOverMiss); isCarry {
+			err = co.error
+		}
 		if !isBefore && !isEarlier && !isBetween && !isLate && w.markedBeforeFirstTest(err) {
 			isBefore = true
 		}
@@ -7095,9 +7308,11 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 					Given:                 parserErr.MismatchReport.Given,
 					VariableWhy:           parserErr.MismatchReport.VariableWhy,
 					NotOwned:              parserErr.MismatchReport.NotOwned,
-					// The same request as a set background recording:
-					// listed, counted against no test.
-					Background: parserErr.MismatchReport.Background,
+					// The same request as a set background recording or a
+					// declared kind: background rule: listed, counted against
+					// no test.
+					Background:     parserErr.MismatchReport.Background,
+					BackgroundRule: parserErr.MismatchReport.BackgroundRule,
 					// Of a background miss, the places it differs from
 					// its recording only by its test's bound values.
 					BackgroundBound: slices.Clone(parserErr.MismatchReport.BackgroundBound),
@@ -7386,9 +7601,11 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	}
 	// Extract diff report from the error chain if available.
 	// Use errors.As to traverse wrapped errors.
+	var origReport *models.MockMismatchReport
 	var reporter mismatchReporter
 	if errors.As(err, &reporter) && reporter != nil {
-		proxyErr.MismatchReport = reporter.MismatchReport()
+		origReport = reporter.MismatchReport()
+		proxyErr.MismatchReport = origReport
 	}
 	// Every miss says when it happened: `keploy mock` files it under the test
 	// it was made in by that time, and drops one without it. A parser that
@@ -7486,6 +7703,63 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		what, hosts := stoppedWorkerMissWhat(ctx, proxyErr.MismatchReport, dst, pid, inst)
 		p.losses.Add(models.CaptureLossUnattributed, what, hosts...)
 	}
+	// Declared background miss classifier hook (SetBackgroundMissClassifier):
+	// when a call missed with no matching recording and was not already marked
+	// Background by a recorded worker:/startup: mock, consult the registered
+	// classifier (e.g. declared kind: background rules with 0 recordings).
+	// Never overrides answered calls, trailing calls, another test's owned
+	// recording, an open test's own extra call, empty no-request closes, or a
+	// miss whose closest mock is the open test's own recording (Row A).
+	// MatchBody is always cleared on both the stored copy and the parser's
+	// original report immediately after classification (whether classified,
+	// unclassified, or guarded) so live request bodies are never retained in
+	// miss accumulators or forwarded past the classifier.
+	if r := proxyErr.MismatchReport; r != nil {
+		var ruleID string
+		var nextStepsChanged bool
+		var newNextSteps string
+		if r.Answer == "" &&
+			!r.Background &&
+			r.TrailsOf == "" &&
+			!r.NotOwned &&
+			r.MatchPhase != models.MatchPhaseNoRequest &&
+			r.MissKind != models.MissExtraCall {
+			closestIsOwnTest := r.ClosestMock != "" && !r.ClosestOnAnotherRoute && (m == nil || !m.isBackgroundMockName(r.ClosestMock))
+			if !closestIsOwnTest {
+				forMatch := *r
+				if forMatch.ClosestMock != "" && !forMatch.ClosestOnAnotherRoute {
+					// ClosestMock is a background recording (verified above);
+					// clear it on the classifier input copy so the classifier's
+					// own Row-A guard allows it while the stamped report keeps
+					// ClosestMock intact.
+					forMatch.ClosestMock = ""
+				}
+				if id := p.classifyDeclaredBackground(&forMatch); id != "" {
+					ruleID = id
+				} else if forMatch.NextSteps != r.NextSteps {
+					nextStepsChanged = true
+					newNextSteps = forMatch.NextSteps
+				}
+			}
+		}
+		if ruleID != "" || nextStepsChanged || r.MatchBody != "" {
+			stamped := *r
+			stamped.MatchBody = ""
+			if ruleID != "" {
+				stamped.Background = true
+				stamped.BackgroundRule = ruleID
+			} else if nextStepsChanged {
+				stamped.NextSteps = newNextSteps
+			}
+			proxyErr.MismatchReport = &stamped
+		}
+	}
+	if origReport != nil && origReport.MatchBody != "" {
+		// Clear MatchBody on the parser's original report (even when earlier
+		// stamping steps copied proxyErr.MismatchReport) so ParserError.Err
+		// never retains up to 64 KiB x 512 misses (~32 MiB/accumulator).
+		origReport.SetMatchBody("")
+	}
 	// Single, protocol-agnostic mock-mismatch log. EVERY parser's MockOutgoing
 	// miss funnels through here, so this one line covers HTTP, generic, MySQL,
 	// gRPC, etc. uniformly — it names WHICH upstream missed and how far matching
@@ -7540,6 +7814,9 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		if r.DestinationScope != models.DestinationScopeUnknown {
 			fields = append(fields, zap.String("destination_scope", r.DestinationScope))
 		}
+		if r.BackgroundRule != "" {
+			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
+		}
 		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {
 		// The error's kind and size, never its text: a parser that built
@@ -7554,6 +7831,8 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
+		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+			toSend = carryOverMiss{proxyErr}
 		}
 	}
 	p.SendError(toSend)
@@ -7751,9 +8030,29 @@ func (p *Proxy) logSelfCalls() {
 		zap.String("reason", models.ReasonLoopbackOutsideRun))
 }
 
-// unnamedCallerWarning is what the agent says of a connection to a listener
-// of the run's own tree whose caller it cannot name in its PID namespace.
-const unnamedCallerWarning = "a connection to the run's own listener came from a process keploy cannot name in its PID namespace, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case"
+// unnamedCallerGuidance returns the per-connection warning, end-of-run summary
+// warning, and next_step advice for the given GOOS when callerOf cannot name a
+// redirected connection's sending process.
+func unnamedCallerGuidance(goos string) (warning, summary, nextStep string) {
+	switch goos {
+	case "windows":
+		return "a connection to the run's own listener came from a process keploy could not identify, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy could not identify; none of the calls they carried was recorded as a test case",
+			"the Windows redirector shim did not report the sending process PID over its control pipe; check the Windows interception shim or update the keploy agent"
+	case "darwin":
+		return "a connection to the run's own listener came from a process keploy could not identify, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy could not identify; none of the calls they carried was recorded as a test case",
+			"the macOS native hooks did not report the sending process PID; check the macOS native interception hooks and ingress wiring or update the keploy agent"
+	default:
+		return "a connection to the run's own listener came from a process keploy cannot name in its PID namespace, so keploy cannot tell whether a test made its calls: it was passed to the listener and NONE of its calls was recorded as a test case",
+			"connections to the run's own listeners came from processes keploy cannot name in its PID namespace; none of the calls they carried was recorded as a test case",
+			"run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"
+	}
+}
+
+// unnamedCallerWarning, unnamedCallerSummaryWarning, and unnamedCallerNextStep
+// hold the OS-appropriate messages for the active runtime.
+var unnamedCallerWarning, unnamedCallerSummaryWarning, unnamedCallerNextStep = unnamedCallerGuidance(runtime.GOOS)
 
 // logUnnamedConns logs, when the run ends, how many connections to the run's
 // own listeners came from a process the agent could not name (callerOf),
@@ -7773,9 +8072,9 @@ func (p *Proxy) logUnnamedConns() {
 			break
 		}
 	}
-	p.logger.Warn("connections to the run's own listeners came from processes keploy cannot name in its PID namespace; none of the calls they carried was recorded as a test case",
+	p.logger.Warn(unnamedCallerSummaryWarning,
 		zap.Int64("connections", n),
-		zap.String("next_step", "run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"))
+		zap.String("next_step", unnamedCallerNextStep))
 }
 
 func (p *Proxy) closeDependencyConns() {
@@ -7925,7 +8224,7 @@ func (p *Proxy) serveTreeListener(ctx context.Context, srcConn net.Conn, dest *a
 			p.logger.Warn(unnamedCallerWarning,
 				zap.String("destination", dstAddr), zap.Int("owner", owner),
 				zap.Uint32("caller_kernel_pid", dest.KernelPid),
-				zap.String("next_step", "run keploy in the PID namespace of the app's tests, or in the host's (--pid=host, or hostPID in Kubernetes)"),
+				zap.String("next_step", unnamedCallerNextStep),
 				zap.String("note", "further such connections are counted at the end of a run that finishes"))
 		}
 	}

@@ -371,7 +371,14 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		}
 		exp := *view
 		exp.HTTPResp.Header = r.startHeaders(run, sent, view, got)
-		start := models.HTTPResp{StatusCode: got.StatusCode, StatusMessage: got.StatusMessage, Header: got.Header, Body: exp.HTTPResp.Body}
+		start := models.HTTPResp{
+			StatusCode:    got.StatusCode,
+			StatusMessage: got.StatusMessage,
+			Header:        got.Header,
+			Body:          exp.HTTPResp.Body,
+			BodyRaw:       exp.HTTPResp.BodyRaw,
+			BodyUndecoded: exp.HTTPResp.BodyUndecoded,
+		}
 		probe := start
 		if same, _ := r.compareHTTPResp(&exp, &probe, testSetID, false); same {
 			return nil, false
@@ -384,7 +391,14 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		}
 		tr := row(result)
 		tr.Req = view.HTTPReq
-		tr.Res = models.HTTPResp{StatusCode: got.StatusCode, StatusMessage: got.StatusMessage, Header: got.Header, Body: got.Body}
+		tr.Res = models.HTTPResp{
+			StatusCode:    got.StatusCode,
+			StatusMessage: got.StatusMessage,
+			Header:        got.Header,
+			Body:          got.Body,
+			BodyRaw:       got.BodyRaw,
+			BodyUndecoded: got.BodyUndecoded,
+		}
 		return tr, true
 	case *models.GrpcResp:
 		if got == nil {

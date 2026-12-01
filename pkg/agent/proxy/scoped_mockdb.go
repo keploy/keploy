@@ -1361,7 +1361,28 @@ func (s *scopedMockDb) ClaimOnce(key string) bool {
 	return s.MockMemDb.ClaimOnce(key)
 }
 
-var _ integrations.MockMemDb = (*scopedMockDb)(nil)
+// ClaimStartupWireLog forwards integrations.StartupServeTracker to the
+// underlying MockManager so scoped connections share its once-per-(staging
+// epoch, name) startup wire logging.
+func (s *scopedMockDb) ClaimStartupWireLog(name string) (string, bool) {
+	if st, ok := s.MockMemDb.(integrations.StartupServeTracker); ok {
+		return st.ClaimStartupWireLog(name)
+	}
+	return "", false
+}
+
+// LogStartupWireServed forwards integrations.StartupServeTracker to the
+// underlying MockManager.
+func (s *scopedMockDb) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
+	if st, ok := s.MockMemDb.(integrations.StartupServeTracker); ok {
+		st.LogStartupWireServed(name, kind, phase, writtenBytes, wireDigest, complete)
+	}
+}
+
+var (
+	_ integrations.MockMemDb           = (*scopedMockDb)(nil)
+	_ integrations.StartupServeTracker = (*scopedMockDb)(nil)
+)
 
 func (s *scopedMockDb) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	if bk, ok := s.MockMemDb.(interface {

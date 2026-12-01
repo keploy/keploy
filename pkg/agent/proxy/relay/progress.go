@@ -277,6 +277,29 @@ func (t *tee) trimDeliveredLocked() {
 	t.progress.delivered = t.progress.delivered[i:]
 }
 
+// destCapturedPast reports whether the destination-to-client direction has
+// already delivered every chunk captured at or before target onto destStream
+// and cannot capture any new chunk at or before target (its clock has reached
+// target and no pre-target chunk remains in layer, hand, awaiting, queue, or
+// unconsumed delivered state). Used by FakeConn.CapturedPast so parsers waiting
+// on an open watch socket emit OpenAtStop immediately once the capture has
+// passed the stop instant without dropping pre-stop chunks still in flight.
+func (r *Relay) destCapturedPast(target time.Time) (bool, <-chan struct{}) {
+	if r == nil || r.teeD2C == nil || target.IsZero() {
+		return true, nil
+	}
+	changed := r.teeD2C.progress.changed.wait()
+	if oldestAt, unstamped, ok := r.teeD2C.oldestUnconsumed(unstampedInAnyWindow); unstamped || (ok && oldestAt <= target.UnixNano()) {
+		return false, changed
+	}
+	if wait := time.Until(target); wait > 0 {
+		ch := make(chan struct{})
+		time.AfterFunc(wait, func() { close(ch) })
+		return false, ch
+	}
+	return true, nil
+}
+
 // oldestUnconsumed is the stamp of the oldest chunk of this direction that its
 // parser has not consumed whole: delivered, queued, waiting for the client's
 // answer (tee.awaiting), in the forwarder's hand, or in the layer it reads

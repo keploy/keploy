@@ -133,6 +133,37 @@ func (p *Proxy) stageRetaining(m *MockManager, key string, apply func(*MockManag
 	return true
 }
 
+// stageRetainingStartup applies a startup-retaining (and optionally
+// unfiltered-retaining) staging to m when no multi-worker instance managers
+// are active. On decline it mutates nothing, records nothing in s.staged, and
+// returns the specific decline error so the caller falls back cleanly.
+func (p *Proxy) stageRetainingStartup(m *MockManager, key string, apply func(*MockManager) error) error {
+	s := &p.instances
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	s.mu.RLock()
+	hasWorkers := len(s.mgrs) > 0
+	s.mu.RUnlock()
+	if hasWorkers {
+		return agent.ErrStartupNotRetained
+	}
+	if err := apply(m); err != nil {
+		return err
+	}
+	if key != "" {
+		dst := s.staged[:0]
+		for _, st := range s.staged {
+			if st.key == key {
+				continue
+			}
+			dst = append(dst, st)
+		}
+		clear(s.staged[len(dst):])
+		s.staged = append(dst, staging{key: key, apply: func(mm *MockManager) { _ = apply(mm) }})
+	}
+	return nil
+}
+
 // stageOn is stage on the run's current manager; errNoMockManager when
 // there is none.
 func (p *Proxy) stageOn(key string, apply func(*MockManager)) error {

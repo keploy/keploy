@@ -146,7 +146,10 @@ func TestEncodeMockInPlaceWritesTheVariables(t *testing.T) {
 	for _, m := range inPlaceCorpus(t) {
 		m.Name = "mock-x"
 		m.Spec.Variables = models.MockVariables{"v": {Recorded: "1", Use: []string{"body.a"}}}
-		inPlace, ok := encodeMockInPlace(m)
+		inPlace, ok, err := encodeMockInPlace(m)
+		if err != nil {
+			t.Fatalf("%s: encodeMockInPlace: %v", m.Kind, err)
+		}
 		if !ok {
 			continue
 		}
@@ -209,7 +212,10 @@ func TestDeclaredVariablesStrippedOnDiskWriteBack(t *testing.T) {
 			"learned":  {Recorded: "1", Use: []string{"body.a"}},
 			"declared": {Recorded: "2", Use: []string{"header.Authorization"}, Source: models.VariableSourceDeclared},
 		}
-		inPlace, ok := encodeMockInPlace(im)
+		inPlace, ok, err := encodeMockInPlace(im)
+		if err != nil {
+			t.Fatalf("%s: encodeMockInPlace: %v", im.Kind, err)
+		}
 		if !ok {
 			continue
 		}

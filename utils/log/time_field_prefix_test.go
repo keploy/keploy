@@ -31,6 +31,7 @@ func TestZapTimeFieldHasNoLinePrefix(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			LogCfg = defaultLogCfg()
+			setPrimaryPrefix("")
 			sinkFile := createForTest(t, strings.NewReplacer(" ", "-", "(", "", ")", "").Replace(tc.name)+".log")
 			setPrimarySink(sinkFile)
 

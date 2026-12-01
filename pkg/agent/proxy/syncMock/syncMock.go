@@ -394,6 +394,14 @@ type SyncMockManager struct {
 	exchangeHoldsNext uint64
 	holdsStopping     chan struct{}
 	holdsStopped      bool
+	// stopSignal is closed (stopSignaled, at stopSignalAt) when NoteStop notes
+	// the recording's stop, so parsers waiting on open long-poll/watch streams
+	// whose sockets stay open across the recording's end (k8s auto-record) wake
+	// up to emit an OpenAtStop mock while the drain stream is still open. Reset
+	// on SetOutputChannel / StartRecordSession. Guarded by holdsMu.
+	stopSignal   chan struct{}
+	stopSignaled bool
+	stopSignalAt time.Time
 	// held is the per-test mocks a reaper would have dropped (past the stale
 	// horizon, or a duplicate's leftovers) while a window still open may own
 	// them: no resolved window owns them, and every one is requested at or
@@ -861,6 +869,10 @@ type SyncMockManager struct {
 	// onDrop is told of each mock dropped on the way to outChan, but an
 	// answer the client never read (OnDrop, toldDropped).
 	onDrop atomic.Pointer[func(*models.Mock)]
+	// asyncMatcher identifies egress mocks belonging to a configured async
+	// lane (SetAsyncMatcher). Evaluated once per mock in AddMock (outside mu)
+	// to tag TestModeInfo.IsAsyncLane without mutating Spec.Async.
+	asyncMatcher atomic.Pointer[func(*models.Mock) bool]
 	// sending holds the request time of each mock taken out of the buffer
 	// (or handed straight on) whose send to outChan has not finished. Keyed by
 	// a monotonic uint64 token (sendingSeq) rather than *models.Mock so a mock
@@ -1341,6 +1353,39 @@ func (m *SyncMockManager) SetLogger(l *zap.Logger) {
 	m.logger = l
 }
 
+// SetAsyncMatcher installs a predicate that identifies egress mocks belonging
+// to a configured async lane (models.AsyncLane). AddMock runs the predicate
+// once at ingest (outside m.mu) and tags matching mocks with
+// TestModeInfo.IsAsyncLane so syncMock's per-test reapers (StaleHorizon cutoff,
+// static-dedup keep=false windows, DeleteMocksStrictlyBefore, memory-pressure
+// drops) preserve and emit them without stamping Spec.Async (which downstream
+// AsyncRecorder.BeforeMockInsert still owns). Passing nil clears the matcher.
+// proxy.New installs a matcher on the process-global manager only when
+// Async.Lanes is non-empty, preserving any matcher an embedder previously
+// installed when constructed without configured lanes.
+// Safe for concurrent use and nil-safe on the receiver.
+func (m *SyncMockManager) SetAsyncMatcher(fn func(*models.Mock) bool) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.asyncMatcher.Store(nil)
+		return
+	}
+	m.asyncMatcher.Store(&fn)
+}
+
+func (m *SyncMockManager) matchesAsync(mock *models.Mock) bool {
+	if m == nil || mock == nil {
+		return false
+	}
+	p := m.asyncMatcher.Load()
+	if p == nil || *p == nil {
+		return false
+	}
+	return (*p)(mock)
+}
+
 // dropLogger returns the active logger for the drop path, falling
 // back to the shared Nop so callers never have to nil-check and an
 // unwired manager is still safe to report against.
@@ -1372,6 +1417,41 @@ const outQueueMaxBytes int64 = 64 << 20
 // of theirs costs one test. The process's bound is the same either way.
 const outQueueSharedRoom int64 = 16 << 20
 
+// outQueueMaxBytesOverride optionally raises the process-wide output queue
+// byte bound above the 64 MiB default (outQueueMaxBytes). A zero value means
+// use the default.
+var outQueueMaxBytesOverride atomic.Int64
+
+// SetOutQueueMaxBytes sets the process-wide byte bound for queued output mocks
+// across all SyncMockManager instances. Passing n <= 0 resets to the default
+// (64 MiB). Positive values below the 64 MiB floor are clamped up to 64 MiB.
+func SetOutQueueMaxBytes(n int64) {
+	if n <= 0 {
+		outQueueMaxBytesOverride.Store(0)
+		return
+	}
+	if n < outQueueMaxBytes {
+		n = outQueueMaxBytes
+	}
+	outQueueMaxBytesOverride.Store(n)
+}
+
+// OutQueueMaxBytes returns the effective process-wide byte bound for queued
+// output mocks (at least 64 MiB).
+func OutQueueMaxBytes() int64 {
+	if v := outQueueMaxBytesOverride.Load(); v >= outQueueMaxBytes {
+		return v
+	}
+	return outQueueMaxBytes
+}
+
+// outQueueSharedReserve returns the portion of maxBytes reserved for mocks any
+// test may need: one quarter of maxBytes (16 MiB at the 64 MiB floor, scaling
+// proportionally when the bound is raised).
+func outQueueSharedReserve(maxBytes int64) int64 {
+	return maxBytes / 4
+}
+
 // servedToAnyTest reports whether mock, sent for owner, is one no test owns
 // and a replay may serve to any test of its recording: a session's or a
 // connection's (attributedReusable), one with no request time, which no
@@ -1391,7 +1471,10 @@ const outQueueSharedRoom int64 = 16 << 20
 // any destination's, a new one's too, so it counts as before the first. An
 // answer the client never read serves no test.
 func (m *SyncMockManager) servedToAnyTest(mock *models.Mock, owner string) bool {
-	if owner != "" || mock.IsUndelivered() {
+	// Defence in depth: async-lane and open-at-stop mocks are excluded from
+	// per-test leave-out spans even if tagged IsStartup, and do not claim
+	// outQueueSharedRoom.
+	if owner != "" || mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane {
 		return false
 	}
 	req := mock.Spec.ReqTimestampMock
@@ -1545,14 +1628,15 @@ func (m *SyncMockManager) destKey(dest string) string {
 }
 
 // queueBound is the bytes the out queue may hold with mock, sent for owner,
-// queued on the channel of epoch: outQueueMaxBytes for a mock any test may
-// need, less outQueueSharedRoom for any other, and for one the recording's
+// queued on the channel of epoch: OutQueueMaxBytes() for a mock any test may
+// need, less outQueueSharedReserve for any other, and for one the recording's
 // consumer took a copy of already (neededByNone): no test needs it.
 func (m *SyncMockManager) queueBound(mock *models.Mock, owner string, epoch uint64) int64 {
+	maxB := OutQueueMaxBytes()
 	if m.servedToAnyTest(mock, owner) && !m.neededByNone(mock, epoch) {
-		return outQueueMaxBytes
+		return maxB
 	}
-	return outQueueMaxBytes - outQueueSharedRoom
+	return maxB - outQueueSharedReserve(maxB)
 }
 
 // sharedLoss is a recording's span of left-out test cases since it lost a
@@ -1896,10 +1980,12 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 		return sent()
 	}
 	// The bound is on what waits behind another: a mock with nothing before
-	// it (no mock queued or in the drainer's hand: inHand) is queued whatever
-	// its size (the parser holds it already), else a mock past the bound, or
-	// one sized at it (mockSize's cap), could never wait at all. A drainer's
-	// mock in hand is not counted: it is out of the queue.
+	// it (no mock queued, in hand, spilled, in flight, or in the tail) is the
+	// drainer's next in-hand mock, and in-hand mocks are outside
+	// processOutQueued by design. It is queued whatever its size and charged 0
+	// bytes to processOutQueued so an oversized first mock waiting for the
+	// drainer to pick it up cannot exhaust the process bound and force
+	// concurrent sends to drop (whether spill is on, off, or declined).
 	// A test's own mock leaves the last outQueueSharedRoom of the bound to
 	// the mocks any test may need (queueBound).
 	lane := m.out
@@ -1911,7 +1997,8 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 		// mock so a shared/startup RAM head can never consume the owned mocks'
 		// metadata reserve while keeping metadata checked against each mock's
 		// own queueBound.
-		ramCap = spillRAMCap(outQueueMaxBytes-outQueueSharedRoom, spillFactory.RAMLimit())
+		maxB := OutQueueMaxBytes()
+		ramCap = spillRAMCap(maxB-outQueueSharedReserve(maxB), spillFactory.RAMLimit())
 	}
 	dropFullLocked := func() MockDrop {
 		epoch := lane.epoch
@@ -1991,17 +2078,25 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 				// Spill declined (e.g. disk budget or metadata bound exhausted):
 				// keep using RAM up to bound so spilling never drops worse than
 				// no spill, placing behind any active spill in lane.tail for FIFO.
-				if processOutQueued.Load()+size > bound {
+				// If the lane drained completely while Put was running, this mock
+				// is now the lone next in-hand mock: admit it uncharged (0 bytes)
+				// matching the empty-lane invariant.
+				laneNonEmpty := len(lane.queue) > 0 || lane.inHand || lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0
+				if laneNonEmpty && processOutQueued.Load()+size > bound {
 					return dropFullLocked()
 				}
-				if lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
-					lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: size, done: done})
-					lane.tailBytes += size
-				} else {
-					lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
-					lane.bytes += size
+				charged := size
+				if !laneNonEmpty {
+					charged = 0
 				}
-				processOutQueued.Add(size)
+				if lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
+					lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+					lane.tailBytes += charged
+				} else {
+					lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+					lane.bytes += charged
+				}
+				processOutQueued.Add(charged)
 				startDrainerLocked()
 				m.outQueueMu.Unlock()
 				m.outChanMu.RUnlock()
@@ -2021,9 +2116,13 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 			return MockTaken
 		}
 	}
-	lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
-	lane.bytes += size
-	processOutQueued.Add(size)
+	charged := size
+	if len(lane.queue) == 0 && !lane.inHand && !alreadySpilled {
+		charged = 0
+	}
+	lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: charged, done: done})
+	lane.bytes += charged
+	processOutQueued.Add(charged)
 	startDrainerLocked()
 	m.outQueueMu.Unlock()
 	m.outChanMu.RUnlock()
@@ -2110,6 +2209,9 @@ func (m *SyncMockManager) drainOutQueue(lane *outLane, closing <-chan struct{}) 
 			if sOwner == "" {
 				sOwner = meta.owner
 			}
+			if meta.isAsyncLane() && sm != nil {
+				sm.TestModeInfo.IsAsyncLane = true
+			}
 			q = queuedMock{mock: sm, owner: sOwner, size: sSize, done: meta.done}
 		case lane.spillInFlight > 0:
 			waitCh := lane.spillWaitChLocked()
@@ -2192,7 +2294,9 @@ func (m *SyncMockManager) dropCorruptSpill(lostMeta []spillItemMeta, lostCount i
 		// session-reusable command whose protocol payload was not retained in
 		// meta) and stubMock() could not reconstruct that predicate, still
 		// open the shared leave-out span fail-closed from its request time.
-		if meta.owner == "" && !meta.undeliv() && meta.reusable() && !attributedReusable(stub) {
+		// Defence in depth: !meta.isAsyncLane() ensures a corrupt-spilled
+		// async-lane mock never opens a shared span even if reusable is set.
+		if meta.owner == "" && !meta.undeliv() && !meta.isAsyncLane() && meta.reusable() && !attributedReusable(stub) {
 			from := meta.reqTime
 			if from.IsZero() {
 				from = beforeAnyRequest
@@ -2310,6 +2414,9 @@ func (m *SyncMockManager) dropSpilledLane(detached OutQueueSpillLane, meta []spi
 		}
 		if sOwner == "" {
 			sOwner = im.owner
+		}
+		if im.isAsyncLane() && sm != nil {
+			sm.TestModeInfo.IsAsyncLane = true
 		}
 		m.dropOut(sm, sOwner, epoch, why)
 		m.toldDropped(sm)
@@ -2463,7 +2570,11 @@ func (m *SyncMockManager) countDrop(mock *models.Mock, owner string, epoch uint6
 // the test's whose window it was requested in: leaveOutOver leaves out those
 // whose window holds its request instead.
 func (m *SyncMockManager) leaveOutAfter(mock *models.Mock, owner string, epoch uint64, why string) leftOut {
-	if why == string(MockDroppedOutputClosed) || owner != "" || mock.IsUndelivered() || m.neededByNone(mock, epoch) {
+	// An async-lane or open-at-stop egress mock is excluded from per-test
+	// mappings and drop revocations (matching record.go settleMock
+	// fateExcluded): losing one must never open the shared leave-out span or
+	// revoke overlapping tests.
+	if why == string(MockDroppedOutputClosed) || owner != "" || mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
 		return leftOut{}
 	}
 	if !m.servedToAnyTest(mock, owner) {
@@ -2602,7 +2713,10 @@ const staleCutoffWhy = "the buffer's stale cutoff: a per-test mock more than 7 s
 // an unread answer, or one no test needs (neededByNone), leaves out none.
 // shared says it was one any test may need.
 func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named func(string)) (left leftOut, shared bool) {
-	if mock.IsUndelivered() || m.neededByNone(mock, epoch) {
+	// Defence in depth: callers preserve async-lane and open-at-stop mocks
+	// before stale-cut eviction, so keep the invariant here that one never
+	// leaves out tests.
+	if mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
 		return leftOut{}, false
 	}
 	if m.servedToAnyTest(mock, "") {
@@ -2690,7 +2804,7 @@ func (m *SyncMockManager) SendingTestCase(name string, start, end time.Time) boo
 	return !out
 }
 
-// sendingTestCaseOfMu is held by SendTestCaseOf while it holds its
+// sendingTestCaseOfMu is held by SendTestCaseOfDests while it holds its
 // managers' sharedLossMu: every other path takes one manager's alone, so no
 // two callers can each hold one the other waits for.
 var sendingTestCaseOfMu sync.Mutex
@@ -2710,6 +2824,14 @@ func SendingTestCaseOf(mgrs []*SyncMockManager, name string, start, end time.Tim
 	return SendTestCaseOf(mgrs, "", name, start, end, nil)
 }
 
+// SendTestCaseDest pairs a SyncMockManager with the destination key under which
+// it notes a sent test case in SendTestCaseOfDests (matching the key its
+// SetDestinationOf callback returns for mocks).
+type SendTestCaseDest struct {
+	Mgr  *SyncMockManager
+	Dest string
+}
+
 // SendTestCaseOf is SendingTestCaseOf for a test case sent to the recording
 // of dest, by a stream that may refuse it: when each of mgrs may send it, it
 // calls send, under their locks, and notes the test case sent in each only
@@ -2721,39 +2843,59 @@ func SendingTestCaseOf(mgrs []*SyncMockManager, name string, start, end time.Tim
 // the test case was sent, false when one of mgrs left it out (send is then
 // not called) or send refused it. A nil send queues it.
 func SendTestCaseOf(mgrs []*SyncMockManager, dest, name string, start, end time.Time, send func() bool) bool {
-	ms := make([]*SyncMockManager, 0, len(mgrs))
+	targets := make([]SendTestCaseDest, 0, len(mgrs))
 	for _, m := range mgrs {
-		if m != nil && !slices.Contains(ms, m) {
-			ms = append(ms, m)
+		targets = append(targets, SendTestCaseDest{Mgr: m, Dest: dest})
+	}
+	return SendTestCaseOfDests(targets, name, start, end, send)
+}
+
+// SendTestCaseOfDests is SendTestCaseOf when each manager keys its destinations
+// under a different namespace — for example, a DaemonSet per-app manager keyed
+// by bare pod name alongside the node-default manager keyed by recording key.
+// It acquires all managers' sharedLossMu locks atomically under
+// sendingTestCaseOfMu, checks every manager before calling send, and notes the
+// test case sent on each manager under its paired Dest only when send queues it.
+// Callers must not pass the same manager twice with different Dest values:
+// nil managers and repeated entries for an already-seen manager are skipped
+// (keeping the first entry's Dest).
+func SendTestCaseOfDests(targets []SendTestCaseDest, name string, start, end time.Time, send func() bool) bool {
+	ts := make([]SendTestCaseDest, 0, len(targets))
+	seen := make([]*SyncMockManager, 0, len(targets))
+	for _, t := range targets {
+		if t.Mgr == nil || slices.Contains(seen, t.Mgr) {
+			continue
 		}
+		seen = append(seen, t.Mgr)
+		ts = append(ts, t)
 	}
 	w := sendingWindow(start, end)
-	sent, cutBy := sendTestCaseOfLocked(ms, dest, name, start, w, send)
+	sent, cutBy := sendTestCaseOfDestsLocked(ts, name, start, w, send)
 	if cutBy != nil {
 		cutBy.sayCutLeftOut(name, w)
 	}
 	return sent
 }
 
-// sendTestCaseOfLocked is SendTestCaseOf under its managers' locks, which it
-// takes and lets go of. cutBy is the manager whose stale cutoff's loss
-// (cutLost) left the test case out, for the line that names it once the
-// locks are let go of; nil when none did.
-func sendTestCaseOfLocked(ms []*SyncMockManager, dest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager) {
+// sendTestCaseOfDestsLocked is SendTestCaseOfDests under its managers' locks,
+// which it takes and lets go of. cutBy is the manager whose stale cutoff's loss
+// (cutLost) left the test case out, for the line that names it once the locks
+// are let go of; nil when none did.
+func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager) {
 	sendingTestCaseOfMu.Lock()
 	defer sendingTestCaseOfMu.Unlock()
-	for _, m := range ms {
-		m.sharedLossMu.Lock()
+	for _, t := range ts {
+		t.Mgr.sharedLossMu.Lock()
 	}
 	defer func() {
-		for _, m := range ms {
-			m.sharedLossMu.Unlock()
+		for _, t := range ts {
+			t.Mgr.sharedLossMu.Unlock()
 		}
 	}()
-	for _, m := range ms {
-		if out, cut := m.leavesOutLocked(w); out {
+	for _, t := range ts {
+		if out, cut := t.Mgr.leavesOutLocked(w); out {
 			if cut {
-				cutBy = m
+				cutBy = t.Mgr
 			}
 			return false, cutBy
 		}
@@ -2761,8 +2903,8 @@ func sendTestCaseOfLocked(ms []*SyncMockManager, dest, name string, rawStart tim
 	if send != nil && !send() {
 		return false, nil
 	}
-	for _, m := range ms {
-		m.noteSentLocked(m.destKey(dest), m.sentName(name, rawStart), w)
+	for _, t := range ts {
+		t.Mgr.noteSentLocked(t.Mgr.destKey(t.Dest), t.Mgr.sentName(name, rawStart), w)
 	}
 	return true, nil
 }
@@ -3136,7 +3278,7 @@ func (m *SyncMockManager) sayDrop(mock *models.Mock, why string, n uint64) {
 	}
 	ce.Write(append(dropFields(mock, n, why),
 		zap.Duration("stall_bound", m.outStallBound()),
-		zap.Int64("queue_bound_bytes", outQueueMaxBytes),
+		zap.Int64("queue_bound_bytes", OutQueueMaxBytes()),
 	)...)
 }
 
@@ -3971,6 +4113,9 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// downstream code to call DeriveLifetime defensively.
 	if mock != nil {
 		mock.DeriveLifetime()
+		if m.matchesAsync(mock) {
+			mock.TestModeInfo.IsAsyncLane = true
+		}
 		m.warnNoRequestTime(mock)
 		// The proven model's container key of the connection the mock came
 		// from (containerkey). Stamped here, as the parser hands the mock
@@ -4234,6 +4379,16 @@ const (
 	flushGone
 )
 
+// isAsyncPreserved reports whether mock is an async-lane egress mock that
+// syncMock's per-test reapers must preserve across windowing, StaleHorizon,
+// static-dedup pruning, and memory-pressure drops — tagged at AddMock via
+// SetAsyncMatcher (Spec.Async still nil for downstream AsyncRecorder), or
+// defensively already carrying Spec.Async. Kept separate from
+// attributedReusable so dropping a lane mock never triggers shared leave-outs.
+func isAsyncPreserved(mock *models.Mock) bool {
+	return mock != nil && (mock.TestModeInfo.IsAsyncLane || mock.IsAsync())
+}
+
 // attributedReusable reports whether mock is attributed as a reusable mock,
 // owned by no test window: a session or connection mock, but for one reusable
 // only by its recorder's statement (a MySQL SET, BEGIN or COMMIT;
@@ -4290,6 +4445,16 @@ func withLate(late map[string][]string, test string, mock *models.Mock) map[stri
 	return late
 }
 
+// isOpenAtStopMock reports whether mock records a call still waiting for its
+// first response byte when recording stopped (Fault.OpenAtStop). Such mocks
+// are owned by the stop rather than any single test window: syncMock flushes
+// them verbatim even after StartupMockTestCaseWindow has elapsed and preserves
+// them across per-test reapers, without triggering shared leave-outs if one is
+// dropped under output pressure.
+func isOpenAtStopMock(mock *models.Mock) bool {
+	return mock != nil && mock.Spec.Fault != nil && mock.Spec.Fault.OpenAtStop
+}
+
 // flushTakeLocked is what the next FlushOwnedWindows does with mock, and the
 // windows it does it by (ownerOrSharedLocked). BacklogBefore asks it too: what
 // a flush will take is still to be handed on. Caller holds m.mu.
@@ -4297,7 +4462,7 @@ func (m *SyncMockManager) flushTakeLocked(mock *models.Mock) (take flushTake, w 
 	// A mock reusable only by its recorder's statement (a MySQL SET, BEGIN or
 	// COMMIT; models.Mock.ReusableByStatementOnly) is attributed as a per-test
 	// mock is: owned by its window, pruned with a duplicate's.
-	if attributedReusable(mock) {
+	if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 		return flushReusable, w, shared, false
 	}
 	w, ok, shared, behind := m.ownerOrSharedLocked(mock.Spec.ReqTimestampMock)
@@ -5632,6 +5797,7 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.recordingFrom.Store(time.Now().UnixNano())
 	m.mu.Unlock()
 	m.EndStoppedRecording()
+	m.resetRecordingStop()
 	// A recording that ended (EndRecording) is over: this one captures.
 	m.ResumeRecording()
 }
@@ -5665,8 +5831,8 @@ func (m *SyncMockManager) NoteStop(at time.Time) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !at.After(m.endedStopAt) {
+		m.mu.Unlock()
 		return
 	}
 	if at.After(m.stopAt) {
@@ -5681,6 +5847,8 @@ func (m *SyncMockManager) NoteStop(at time.Time) {
 		}
 		m.stopFound[w] = struct{}{}
 	}
+	m.mu.Unlock()
+	m.signalRecordingStop(at)
 }
 
 // TakeLeftovers returns the request times (Unix nanoseconds) of the requests
@@ -6034,7 +6202,7 @@ func (m *SyncMockManager) pressureActiveAtLocked(t time.Time) bool {
 // serves after the pause are recorded, and they need it. Nil and an unknown
 // request time keep the mock. Caller holds m.mu.
 func (m *SyncMockManager) lostToPressureLocked(mock *models.Mock) bool {
-	if mock == nil || mock.TestModeInfo.Lifetime != models.LifetimePerTest {
+	if mock == nil || mock.TestModeInfo.Lifetime != models.LifetimePerTest || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 		return false
 	}
 	return m.pressureActiveAtLocked(mock.Spec.ReqTimestampMock)
@@ -6789,7 +6957,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// as a per-test mock is: owned by its window and mapped to its test,
 		// and pruned with a duplicate's window, as before lifetimes were
 		// stated. The statement decides how a replay serves it.
-		if attributedReusable(mock) {
+		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 			if !outChanBound {
 				m.buffer[keepIdx] = mock
 				keepIdx++
@@ -7279,7 +7447,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// otherwise retain for a later drain. Owned by no specific test →
 		// owner "". One reusable only by its recorder's statement is the
 		// duplicate's debris like its per-test mocks (ReusableByStatementOnly).
-		if attributedReusable(mock) {
+		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
 			if outChanBound {
 				mocksToSend = append(mocksToSend, ownedMock{mock: mock})
 				continue

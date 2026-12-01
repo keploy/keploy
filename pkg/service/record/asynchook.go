@@ -62,6 +62,13 @@ func (r *AsyncRecorder) BeforeMockInsert(_ context.Context, info *MockContext) e
 		return nil
 	}
 	m := info.Mock
+	// A call still waiting for its first answer byte when the recording stopped
+	// carries no response value. Leave it unstamped so it neither seeds a bogus
+	// empty epoch nor gets collapsed as a duplicate: with a lane configured the
+	// lane decides at replay, and without one the fallback hold matches it.
+	if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+		return nil
+	}
 	for _, lane := range r.lanes {
 		p := r.parsers[lane.BaseType()]
 		if p == nil {

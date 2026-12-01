@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,19 +16,21 @@ import (
 // the mocks it is staged with: the MySQL ports it routes to the MySQL parser
 // (deriveMysqlPorts), whether a built-in default MySQL port held another
 // dependency, which a replay then serves on its client's bytes
-// (recordedNotMysql), and which destinations were recorded speaking HTTP/2
-// (replayTargetHasHTTP2Mock, for the ALPN a TLS client is offered while the
-// app starts). Since a set's staging reads only what was recorded before its
-// first test (keploy #4819), a destination whose mocks are all per-test and
-// recorded inside tests is unknown while the app starts.
+// (recordedNotMysql), and which destinations were recorded speaking HTTP/2 or
+// HTTP/1 (replayOffersH2 / replayTargetHasHTTP2Mock, for the ALPN a TLS client
+// is offered across the set). Since a set's staging reads only what was
+// recorded before its first test (keploy #4819), a destination whose mocks are
+// all per-test and recorded inside tests would otherwise be unknown while the
+// app starts and during unrelated test windows.
 //
-// So the agent's on-disk store keeps, as it stores the set, the first mock it
-// holds of each recorded destination those rules read (destinationKey), and
-// the agent seeds them on the proxy when the store is published
-// (SeedRecordedDestinations). The proxy keeps them, and every staging derives
-// from them as from the mocks it stages: what the recording says of its
-// destinations is known from the start, read from the whole recording,
-// bounded by its distinct destinations.
+// So the agent keeps, as it stores the set (from resident mocks and from its
+// on-disk store), the first mock it holds of each recorded destination those
+// rules read (destinationKey, http1DestinationKey), and seeds them on the
+// proxy when the store is published (SeedRecordedDestinations,
+// SeedRecordedHTTP1Destinations). The proxy keeps them, and every staging
+// derives from them as from the mocks it stages: what the recording says of
+// its destinations is known across the whole set, read from the whole
+// recording, bounded by its distinct destinations.
 //
 // The ports a recording reached, which keploy mock's loopback rules read
 // (recordedPorts), are seeded the same way under the proven switch, where
@@ -80,6 +84,199 @@ func defaultPortReached(m *models.Mock) (uint32, bool) {
 	return port, ok && isMysqlPort(port, nil)
 }
 
+// http1MockPort returns the concrete TCP port an HTTP/1 mock recorded
+// reaching. An explicit port in authority or the scheme default of HTTPReq.URL
+// wins; when neither names a port (the normal http.ReadRequest shape: Host
+// without port and path-only URL), Metadata["tls"] == "true" selects 443 and
+// otherwise the mock is plaintext HTTP on port 80 (the HTTP/1 recorder writes
+// tls: "true" on TLS exchanges and omits the key on plaintext).
+func http1MockPort(mk *models.Mock, authority string) int {
+	if pt := httpMockPort(authority, mk.Spec.HTTPReq.URL); pt > 0 {
+		return pt
+	}
+	if mk.Spec.Metadata != nil && strings.EqualFold(mk.Spec.Metadata["tls"], "true") {
+		return 443
+	}
+	return 80
+}
+
+// http1DestinationKey identifies a recorded HTTP/1 destination (host and port)
+// so the replay ALPN decision knows which hosts spoke HTTP/1 across the whole
+// test set without changing destinationKey or DiskMocks.LoadDestinations.
+func http1DestinationKey(m *models.Mock) string {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+		return ""
+	}
+	authority, ok := m.RecordedDestination()
+	if !ok {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(authorityHost(authority), "."))
+	if host == "" {
+		return ""
+	}
+	return host + "\x00" + strconv.Itoa(http1MockPort(m, authority))
+}
+
+// SelectRecordedDestinations returns, in recorded order, the earliest mock from
+// lists for each recorded destination (destinationKey) and, under the proven
+// switch, each port reached (reachedPortKey). Used to seed resident mock sets
+// alongside DiskMocks.LoadDestinations. Returns nil when none match.
+func SelectRecordedDestinations(lists ...[]*models.Mock) []*models.Mock {
+	proven := provenswitch.On()
+	firstByKey := map[string]*models.Mock{}
+	for _, list := range lists {
+		for _, m := range list {
+			if m == nil {
+				continue
+			}
+			keys := [2]string{destinationKey(m), ""}
+			n := 1
+			if proven {
+				keys[1] = reachedPortKey(m)
+				n = 2
+			}
+			reqTs := placeNano(m.Spec.ReqTimestampMock)
+			for i := 0; i < n; i++ {
+				k := keys[i]
+				if k == "" {
+					continue
+				}
+				if prev, ok := firstByKey[k]; !ok || reqTs < placeNano(prev.Spec.ReqTimestampMock) {
+					firstByKey[k] = m
+				}
+			}
+		}
+	}
+	return uniqueSortedMocks(firstByKey)
+}
+
+// SelectRecordedHTTP1Destinations returns, in recorded order, the earliest
+// HTTP/1 mock from lists for each HTTP/1 destination (http1DestinationKey).
+// Used to seed resident mock sets alongside DiskMocks.LoadHTTP1Destinations.
+// Returns nil when none match.
+func SelectRecordedHTTP1Destinations(lists ...[]*models.Mock) []*models.Mock {
+	firstByKey := map[string]*models.Mock{}
+	for _, list := range lists {
+		for _, m := range list {
+			k := http1DestinationKey(m)
+			if k == "" {
+				continue
+			}
+			reqTs := placeNano(m.Spec.ReqTimestampMock)
+			if prev, ok := firstByKey[k]; !ok || reqTs < placeNano(prev.Spec.ReqTimestampMock) {
+				firstByKey[k] = m
+			}
+		}
+	}
+	return uniqueSortedMocks(firstByKey)
+}
+
+func uniqueSortedMocks(byKey map[string]*models.Mock) []*models.Mock {
+	if len(byKey) == 0 {
+		return nil
+	}
+	seen := make(map[*models.Mock]struct{}, len(byKey))
+	out := make([]*models.Mock, 0, len(byKey))
+	for _, m := range byKey {
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b *models.Mock) int {
+		if c := cmp.Compare(placeNano(a.Spec.ReqTimestampMock), placeNano(b.Spec.ReqTimestampMock)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// recordedH1 is one destination a recording reached speaking HTTP/1: its
+// recorded host (lower case, trailing dot trimmed) and concrete port (> 0).
+type recordedH1 struct {
+	host string
+	port int
+}
+
+// recordedHTTP1 holds the HTTP/1 destinations of the stored set's recording
+// (SeedRecordedHTTP1Destinations), replaced whole with each store.
+type recordedHTTP1 struct {
+	dests atomic.Pointer[[]recordedH1]
+}
+
+func (r *recordedHTTP1) seed(mocks []*models.Mock) {
+	var out []recordedH1
+	seen := map[recordedH1]struct{}{}
+	for _, mk := range mocks {
+		if mk == nil || mk.Kind != models.HTTP || mk.Spec.HTTPReq == nil {
+			continue
+		}
+		authority, ok := mk.RecordedDestination()
+		if !ok {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(authorityHost(authority), "."))
+		if host == "" {
+			continue
+		}
+		entry := recordedH1{host: host, port: http1MockPort(mk, authority)}
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	r.dests.Store(&out)
+}
+
+// lookup reports whether the HTTP/1 destination index has been seeded (seeded)
+// and whether the stored set's recording reached host:port speaking HTTP/1
+// (matched). Every seeded entry carries a concrete port (explicit, scheme
+// default, TLS metadata 443, or plaintext default 80), so matching is exact on
+// port.
+func (r *recordedHTTP1) lookup(host string, port uint32) (seeded, matched bool) {
+	d := r.dests.Load()
+	if d == nil {
+		return false, false
+	}
+	if host == "" {
+		return true, false
+	}
+	for _, h := range *d {
+		if sameHostName(h.host, host) && int64(h.port) == int64(port) {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+// has reports whether the stored set's recording reached host:port speaking
+// HTTP/1.
+func (r *recordedHTTP1) has(host string, port uint32) bool {
+	_, matched := r.lookup(host, port)
+	return matched
+}
+
+// hasAnyOnPort reports whether the stored set's recording reached any HTTP/1
+// destination at port. Portless HTTP/1 mocks resolve to port 443 when tagged
+// with tls="true" (or https://) and port 80 otherwise, rather than matching
+// every port.
+func (r *recordedHTTP1) hasAnyOnPort(port uint32) bool {
+	d := r.dests.Load()
+	if d == nil {
+		return false
+	}
+	for _, h := range *d {
+		if int64(h.port) == int64(port) {
+			return true
+		}
+	}
+	return false
+}
+
 // recordedH2 is one destination a recording reached speaking HTTP/2: its
 // authority's host (lower case) and port.
 type recordedH2 struct {
@@ -122,15 +319,15 @@ func (r *recordedHTTP2) has(sniHost string, port uint32) bool {
 }
 
 // SeedRecordedDestinations tells the proxy the stored set's recorded
-// destinations, the first mock of each that the agent's on-disk store holds
-// (DiskMocks.LoadDestinations). Each store's seed replaces the previous
-// store's; a set with no on-disk store seeds none (its per-test mocks are all
-// resident, so its staging reaches them). Nothing is derived here: every
-// staging derives the MySQL ports, and what the default ports held, from the
-// seed beside what it stages
+// destinations, the first mock of each from the agent's resident mocks and
+// on-disk store (SelectRecordedDestinations, DiskMocks.LoadDestinations). Each
+// store's seed replaces the previous store's, and an empty store clears it.
+// Nothing is derived here: every staging derives the MySQL ports, and what the
+// default ports held, from the seed beside what it stages
 // (seededDestinations), so a session's reset of what was derived (Mock marks
 // the MySQL ports stale) never loses it, whichever comes first. The HTTP/2
-// destinations are read while the app starts (replayTargetHasHTTP2Mock).
+// destinations are read across every phase of the set alongside
+// SeedRecordedHTTP1Destinations (replayOffersH2 / replayTargetHasHTTP2Mock).
 // Satisfies the agent's optional RecordedDestinationsSeeder.
 func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	// Kept is what a staging's derivation reads of each mock, not the mock,
@@ -166,6 +363,15 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	} else {
 		recorded.seed(nil)
 	}
+}
+
+// SeedRecordedHTTP1Destinations tells the proxy the stored set's recorded
+// HTTP/1 destinations across the whole recording so an HTTP/1-only host on a
+// port shared with HTTP/2 mocks stays on HTTP/1 across every test window. Each
+// store's seed replaces the previous store's.
+// Satisfies the agent's optional RecordedHTTP1DestinationsSeeder.
+func (p *Proxy) SeedRecordedHTTP1Destinations(mocks []*models.Mock) {
+	p.recordedH1.seed(mocks)
 }
 
 // seededDestinations is the stored set's seeded recorded destinations

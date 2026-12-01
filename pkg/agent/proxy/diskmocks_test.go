@@ -3,13 +3,16 @@ package proxy
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -788,5 +791,113 @@ func TestDiskMocks_EarliestReqTsIgnoresUntimedMocks(t *testing.T) {
 	mixed.Finalize()
 	if got := mixed.EarliestReqTs(); !got.Equal(wantTS) {
 		t.Fatalf("mixed EarliestReqTs() = %v, want %v", got, wantTS)
+	}
+}
+
+func TestDiskMocks_HTTP2StaysInlineAcrossDiskRoundTrip(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	body := strings.Repeat("2", 16<<10)
+	makeH2 := func(name string, lifetime models.Lifetime, offset time.Duration) *models.Mock {
+		ts := base.Add(offset)
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP2,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"destAddr": "h2.internal:8443"},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+				HTTP2Req: &models.HTTP2Req{
+					Method:    "GET",
+					Scheme:    "https",
+					Authority: "h2.internal:8443",
+					URL:       "/" + name,
+				},
+				HTTP2Resp: &models.HTTP2Resp{
+					StatusCode: 200,
+					Headers:    map[string]string{"content-type": "application/json"},
+					Body:       body,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: lifetime, LifetimeDerived: true},
+		}
+	}
+
+	ptBig := makeH2("h2-pt-big", models.LifetimePerTest, time.Second)
+	sessBig := makeH2("h2-sess-big", models.LifetimeSession, 2*time.Second)
+
+	if EligibleForResponseSpill(ptBig) {
+		t.Fatal("EligibleForResponseSpill(HTTP2) = true, want false (HTTP/2 responses stay inline)")
+	}
+
+	for _, budget := range []int64{residentBudgetBytes, 0} {
+		d := newStoreWith(t, budget, ptBig, sessBig)
+		if got := d.SpilledResponses(); got != 0 {
+			t.Fatalf("budget %d: SpilledResponses = %d, want 0 for HTTP/2 mocks", budget, got)
+		}
+		all, err := d.LoadAll()
+		if err != nil {
+			t.Fatalf("budget %d: LoadAll: %v", budget, err)
+		}
+		if len(all) != 2 {
+			t.Fatalf("budget %d: LoadAll len = %d, want 2", budget, len(all))
+		}
+		for _, m := range all {
+			if m.HasSpilledResponse() || m.Spec.HTTP2Resp == nil || m.Spec.HTTP2Resp.Body != body {
+				t.Fatalf("budget %d: mock %s HTTP/2 response must remain inline (spilled=%v resp=%v)", budget, m.Name, m.HasSpilledResponse(), m.Spec.HTTP2Resp != nil)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDiskMocks_HTTP1SpilledResponseServedThroughParser(t *testing.T) {
+	ts := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	body := `{"items":"` + strings.Repeat("x", 16<<10) + `"}`
+	req := "GET /orders HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\n\r\n"
+
+	for _, proven := range []string{"", "1"} {
+		name := "default"
+		if proven == "1" {
+			name = "proven"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			src := r3Mock("http1-spilled", ts, "GET", "/orders", "", body)
+			src.TestModeInfo.Lifetime = models.LifetimeSession
+			src.TestModeInfo.LifetimeDerived = true
+
+			d := newStoreWith(t, 0, src)
+			defer func() { _ = d.Close() }()
+			if got := d.SpilledResponses(); got != 1 {
+				t.Fatalf("SpilledResponses = %d, want 1", got)
+			}
+
+			all, err := d.LoadAll()
+			if err != nil {
+				t.Fatalf("LoadAll: %v", err)
+			}
+			if len(all) != 1 || !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
+				t.Fatalf("expected 1 spilled HTTP/1 mock after LoadAll, got len=%d spilled=%v resp=%v", len(all), len(all) > 0 && all[0].HasSpilledResponse(), len(all) > 0 && all[0].Spec.HTTPResp != nil)
+			}
+
+			p := startedDrainProxy(t, 10)
+			p.learnTracker = learn.NewTracker()
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
+
+			code, gotBody := r3Send(t, p, mm, models.OutgoingOptions{}, req)
+			if code != http.StatusOK || gotBody != body {
+				t.Fatalf("parser served code=%d len=%d, want 200 len=%d", code, len(gotBody), len(body))
+			}
+			// Pooled mock remains spilled in place (parser hydrates a shallow copy).
+			if !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
+				t.Fatalf("pooled HTTP/1 mock was hydrated in place instead of on a copy")
+			}
+		})
 	}
 }

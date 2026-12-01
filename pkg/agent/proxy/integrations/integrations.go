@@ -290,6 +290,44 @@ type MockMemDb interface {
 	ClaimOnce(key string) bool
 }
 
+// StartupServeTracker is an optional MockMemDb capability implemented by the
+// agent's MockManager (and forwarded through every MockMemDb wrapper:
+// scopedMockDb, roundScope, and heldScope) so the HTTP/1 replay parser can
+// emit an honest wire-level INFO log ("startup mock served") at response write
+// completion — after correlation rendering, header rewriting, and
+// Content-Encoding compression.
+//
+// Only HTTP/1 (models.HTTP) uses StartupServeTracker. HTTP/2 and all other
+// non-HTTP/1 mock kinds are logged at consume time by MockManager as
+// "startup mock matched" with recorded_body_bytes / recorded_body_digest (not
+// a wire-write integrity check).
+//
+// Every MockMemDb wrapper MUST forward StartupServeTracker and assert it at
+// compile time: because MockManager skips "startup mock matched" for
+// models.HTTP, a wrapper that drops StartupServeTracker makes HTTP/1 startup
+// serves silent with no matched fallback.
+type StartupServeTracker interface {
+	// ClaimStartupWireLog checks whether name is a startup serve in the current
+	// staging epoch (in the staged startup section or during the pre-first-test
+	// boot phase) and has not yet been sealed by a complete=true write.
+	// Concurrent serves of the same unsealed mock all receive shouldLog == true
+	// so an overlapping good write is still logged if an earlier write resets;
+	// LogStartupWireServed serializes the seal so only one complete=true line is
+	// emitted per (staging epoch, name). Callers that receive shouldLog == true
+	// must call LogStartupWireServed once the response write finishes or fails.
+	ClaimStartupWireLog(name string) (phase string, shouldLog bool)
+	// LogStartupWireServed emits the structured INFO line "startup mock served"
+	// with the exact wire bytes written to the client connection, whether the
+	// write completed cleanly, and (for responses >= 1 KiB) the wire SHA-256
+	// digest. The first complete=true write permanently seals name for the
+	// current staging epoch (suppressing any concurrent or later finishes) and
+	// reports the total incomplete_attempts observed before sealing when > 0.
+	// Incomplete (complete=false) writes leave the slot unsealed and bound INFO
+	// emission per (staging epoch, name) with further_incomplete_suppressed=true
+	// on the cap line while continuing to count suppressed failures.
+	LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool)
+}
+
 // MockCursor is an optional MockMemDb capability that serves stateful
 // dependencies: repeated identical requests answered with successive recorded
 // responses in record order, then the last one again. MockCursorIndex returns

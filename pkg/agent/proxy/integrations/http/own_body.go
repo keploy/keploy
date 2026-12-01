@@ -238,7 +238,7 @@ func (o *ownBodies) read(m *models.Mock) (*ownRead, bool) {
 	if m.Spec.HTTPReq == nil {
 		return noRead, false
 	}
-	body, key := m.Spec.HTTPReq.Body, weak.Make(m)
+	body, key := m.Spec.HTTPReq.EffectiveBody(), weak.Make(m)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	b, kept := o.of[key]

@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -47,6 +49,16 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 	}
 
 	pass := true
+	undecodedBody := tc.HTTPResp.BodyUndecoded || actualResponse.BodyUndecoded
+	expDisplay := tc.HTTPResp.Body
+	if tc.HTTPResp.BodyUndecoded {
+		expDisplay = base64.StdEncoding.EncodeToString(tc.HTTPResp.BodyRaw)
+	}
+	actDisplay := actualResponse.Body
+	if actualResponse.BodyUndecoded {
+		actDisplay = base64.StdEncoding.EncodeToString(actualResponse.BodyRaw)
+	}
+
 	result := &models.Result{
 		StatusCode: models.IntResult{
 			Normal:   false,
@@ -55,8 +67,8 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		},
 		BodyResult: []models.BodyResult{{
 			Normal:   false,
-			Expected: tc.HTTPResp.Body,
-			Actual:   actualResponse.Body,
+			Expected: expDisplay,
+			Actual:   actDisplay,
 		}},
 		BodySizeResult: bodySizeResult,
 	}
@@ -73,36 +85,49 @@ func MatchSchema(tc *models.TestCase, actualResponse *models.HTTPResp, logger *z
 		pass = false
 	}
 
-	// Body Schema Match
-	var expObj, actObj interface{}
-	errExp := json.Unmarshal([]byte(tc.HTTPResp.Body), &expObj)
-	errAct := json.Unmarshal([]byte(actualResponse.Body), &actObj)
-
 	var schemaErrors []matcher.SchemaError
 
-	if errExp == nil && errAct == nil {
-		result.BodyResult[0].Type = models.JSON
-		schemaErrors = schemaMatchRecursive(expObj, actObj, "body", logger)
-		if len(schemaErrors) > 0 {
+	if undecodedBody {
+		result.BodyResult[0].Type = models.Binary
+		bodyMatch := tc.HTTPResp.BodyUndecoded == actualResponse.BodyUndecoded &&
+			bytes.Equal(tc.HTTPResp.EffectiveBodyBytes(), actualResponse.EffectiveBodyBytes())
+		result.BodyResult[0].Normal = bodyMatch
+		if !bodyMatch {
 			pass = false
-		}
-		result.BodyResult[0].Normal = len(schemaErrors) == 0
-	} else {
-		if (errExp == nil) != (errAct == nil) {
-			pass = false
-			result.BodyResult[0].Normal = false
 			schemaErrors = append(schemaErrors, matcher.SchemaError{
-				Reason: "One of the body is json and other is not",
+				Reason: "Body mismatch (undecoded binary)",
 			})
-		} else {
-			// Both non-JSON: fallback to strict equality.
-			bodyMatch := tc.HTTPResp.Body == actualResponse.Body
-			result.BodyResult[0].Normal = bodyMatch
-			if !bodyMatch {
+		}
+	} else {
+		// Body Schema Match
+		var expObj, actObj interface{}
+		errExp := json.Unmarshal([]byte(tc.HTTPResp.Body), &expObj)
+		errAct := json.Unmarshal([]byte(actualResponse.Body), &actObj)
+
+		if errExp == nil && errAct == nil {
+			result.BodyResult[0].Type = models.JSON
+			schemaErrors = schemaMatchRecursive(expObj, actObj, "body", logger)
+			if len(schemaErrors) > 0 {
 				pass = false
+			}
+			result.BodyResult[0].Normal = len(schemaErrors) == 0
+		} else {
+			if (errExp == nil) != (errAct == nil) {
+				pass = false
+				result.BodyResult[0].Normal = false
 				schemaErrors = append(schemaErrors, matcher.SchemaError{
-					Reason: "Body mismatch (non-JSON)",
+					Reason: "One of the body is json and other is not",
 				})
+			} else {
+				// Both non-JSON: fallback to strict equality.
+				bodyMatch := tc.HTTPResp.Body == actualResponse.Body
+				result.BodyResult[0].Normal = bodyMatch
+				if !bodyMatch {
+					pass = false
+					schemaErrors = append(schemaErrors, matcher.SchemaError{
+						Reason: "Body mismatch (non-JSON)",
+					})
+				}
 			}
 		}
 	}

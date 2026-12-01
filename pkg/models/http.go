@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -9,7 +10,70 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	yamlLib "gopkg.in/yaml.v3"
 )
+
+const (
+	// MetadataBodyUndecoded is stamped on an HTTP mock's Spec.Metadata ("true")
+	// when a Content-Encoding body could not be decoded (unsupported encoding,
+	// decoder window exceeded, or corrupt stream) and its exact wire bytes were
+	// preserved in BodyRaw instead of text.
+	MetadataBodyUndecoded = "body_undecoded"
+	// MetadataBodyDecodeError names the short cause alongside
+	// MetadataBodyUndecoded (e.g. "unsupported_encoding", "window_exceeded",
+	// "decode_failed").
+	MetadataBodyDecodeError = "body_decode_error"
+)
+
+// BinaryBytes holds raw, potentially non-UTF-8 wire bytes on HTTPReq/HTTPResp.
+// JSON marshals it as base64 (never substituting U+FFFD), BSON stores it as
+// native binary, gob copies raw bytes, and YAML writes a standard ASCII base64
+// string scalar so both YAML and yaml.Node->JSON (DocToJSON) round-trip
+// identically without yaml.v3 decoding !!binary into non-UTF-8 Go strings.
+type BinaryBytes []byte
+
+// MarshalYAML emits BinaryBytes as a standard base64 string scalar.
+func (b BinaryBytes) MarshalYAML() (interface{}, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	return &yamlLib.Node{
+		Kind:  yamlLib.ScalarNode,
+		Tag:   "!!str",
+		Value: base64.StdEncoding.EncodeToString(b),
+	}, nil
+}
+
+// UnmarshalYAML reads a YAML !!binary (base64) scalar or byte sequence back
+// into exact bytes.
+func (b *BinaryBytes) UnmarshalYAML(node *yamlLib.Node) error {
+	if node == nil || node.Tag == "!!null" {
+		*b = nil
+		return nil
+	}
+	switch node.Kind {
+	case yamlLib.ScalarNode:
+		if node.Value == "" {
+			*b = nil
+			return nil
+		}
+		raw, err := base64.StdEncoding.DecodeString(stripBase64Whitespace(node.Value))
+		if err != nil {
+			return fmt.Errorf("decode binary body: %w", err)
+		}
+		*b = raw
+		return nil
+	case yamlLib.SequenceNode:
+		var raw []byte
+		if err := node.Decode(&raw); err != nil {
+			return err
+		}
+		*b = raw
+		return nil
+	default:
+		return fmt.Errorf("unexpected YAML node kind %d for binary body", node.Kind)
+	}
+}
 
 type Method string
 
@@ -38,17 +102,19 @@ type BodyRef struct {
 type HeaderLineLengths map[string][]int
 
 type HTTPReq struct {
-	Method     Method            `json:"method" yaml:"method"`
-	ProtoMajor int               `json:"proto_major" yaml:"proto_major"` // e.g. 1
-	ProtoMinor int               `json:"proto_minor" yaml:"proto_minor"` // e.g. 0
-	URL        string            `json:"url" yaml:"url"`
-	URLParams  map[string]string `json:"url_params" yaml:"url_params,omitempty"`
-	Header     map[string]string `json:"header" yaml:"header"`
-	Body       string            `json:"body" yaml:"body"`
-	BodyRef    BodyRef           `json:"body_ref,omitempty" yaml:"body_ref,omitempty"` // set when body is offloaded to assets (>1MB)
-	Binary     string            `json:"binary" yaml:"binary,omitempty"`
-	Form       []FormData        `json:"form" yaml:"form,omitempty"`
-	Timestamp  time.Time         `json:"timestamp" yaml:"timestamp"`
+	Method        Method            `json:"method" yaml:"method"`
+	ProtoMajor    int               `json:"proto_major" yaml:"proto_major"` // e.g. 1
+	ProtoMinor    int               `json:"proto_minor" yaml:"proto_minor"` // e.g. 0
+	URL           string            `json:"url" yaml:"url"`
+	URLParams     map[string]string `json:"url_params" yaml:"url_params,omitempty"`
+	Header        map[string]string `json:"header" yaml:"header"`
+	Body          string            `json:"body" yaml:"body"`
+	BodyRaw       BinaryBytes       `json:"body_raw,omitempty" yaml:"body_raw,omitempty"`
+	BodyUndecoded bool              `json:"body_undecoded,omitempty" yaml:"body_undecoded,omitempty"`
+	BodyRef       BodyRef           `json:"body_ref,omitempty" yaml:"body_ref,omitempty"` // set when body is offloaded to assets (>1MB)
+	Binary        string            `json:"binary" yaml:"binary,omitempty"`
+	Form          []FormData        `json:"form" yaml:"form,omitempty"`
+	Timestamp     time.Time         `json:"timestamp" yaml:"timestamp"`
 
 	// HeaderLineLengths holds the wire lines behind a Header value that arrived
 	// on more than one line (see the type). Absent for every other request, so
@@ -233,6 +299,8 @@ type HTTPResp struct {
 	StatusCode    int               `json:"status_code" yaml:"status_code"` // e.g. 200
 	Header        map[string]string `json:"header" yaml:"header"`
 	Body          string            `json:"body" yaml:"body"`
+	BodyRaw       BinaryBytes       `json:"body_raw,omitempty" yaml:"body_raw,omitempty"`
+	BodyUndecoded bool              `json:"body_undecoded,omitempty" yaml:"body_undecoded,omitempty"`
 	StreamBody    []HTTPStreamChunk `json:"-" yaml:"-"`
 	BodySkipped   bool              `json:"body_skipped,omitempty" yaml:"body_skipped,omitempty"` // true when body was >1MB and not saved
 	BodySize      int64             `json:"body_size,omitempty" yaml:"body_size,omitempty"`       // original body size in bytes when BodySkipped is true
@@ -255,6 +323,38 @@ type HTTPResp struct {
 	// (HTTPAnswerMarks). Replay writes each part at its recorded place. Nil
 	// in a recording older than the marks, whose answer is written at once.
 	Marks *HTTPAnswerMarks `json:"marks,omitempty" yaml:"marks,omitempty"`
+}
+
+// EffectiveBody returns BodyRaw as a string when BodyUndecoded is set, else Body.
+func (h HTTPReq) EffectiveBody() string {
+	if h.BodyUndecoded {
+		return string(h.BodyRaw)
+	}
+	return h.Body
+}
+
+// EffectiveBodyBytes returns BodyRaw when BodyUndecoded is set, else []byte(Body).
+func (h HTTPReq) EffectiveBodyBytes() []byte {
+	if h.BodyUndecoded {
+		return []byte(h.BodyRaw)
+	}
+	return []byte(h.Body)
+}
+
+// EffectiveBody returns BodyRaw as a string when BodyUndecoded is set, else Body.
+func (h HTTPResp) EffectiveBody() string {
+	if h.BodyUndecoded {
+		return string(h.BodyRaw)
+	}
+	return h.Body
+}
+
+// EffectiveBodyBytes returns BodyRaw when BodyUndecoded is set, else []byte(Body).
+func (h HTTPResp) EffectiveBodyBytes() []byte {
+	if h.BodyUndecoded {
+		return []byte(h.BodyRaw)
+	}
+	return []byte(h.Body)
 }
 
 // HTTPResponseHasNoBody reports whether a response carries no body whatever
@@ -293,34 +393,38 @@ func IsInterimHTTPStatus(code int) bool {
 // before this change continue to decode.
 
 type httpReqBSON struct {
-	Method     Method            `bson:"method"`
-	ProtoMajor int               `bson:"protomajor"`
-	ProtoMinor int               `bson:"protominor"`
-	URL        string            `bson:"url"`
-	URLParams  map[string]string `bson:"urlparams"`
-	Header     map[string]string `bson:"header"`
-	Body       string            `bson:"body"`
-	BodyRef    BodyRef           `bson:"bodyref"`
-	Binary     string            `bson:"binary"`
-	Form       []FormData        `bson:"form"`
-	Timestamp  string            `bson:"timestamp"`
+	Method        Method            `bson:"method"`
+	ProtoMajor    int               `bson:"protomajor"`
+	ProtoMinor    int               `bson:"protominor"`
+	URL           string            `bson:"url"`
+	URLParams     map[string]string `bson:"urlparams"`
+	Header        map[string]string `bson:"header"`
+	Body          string            `bson:"body"`
+	BodyRaw       BinaryBytes       `bson:"bodyraw,omitempty"`
+	BodyUndecoded bool              `bson:"bodyundecoded,omitempty"`
+	BodyRef       BodyRef           `bson:"bodyref"`
+	Binary        string            `bson:"binary"`
+	Form          []FormData        `bson:"form"`
+	Timestamp     string            `bson:"timestamp"`
 
 	HeaderLineLengths HeaderLineLengths `bson:"headerlinelengths,omitempty"`
 	RawFormBody       bool              `bson:"rawformbody,omitempty"`
 }
 
 type httpReqBSONReader struct {
-	Method     Method            `bson:"method"`
-	ProtoMajor int               `bson:"protomajor"`
-	ProtoMinor int               `bson:"protominor"`
-	URL        string            `bson:"url"`
-	URLParams  map[string]string `bson:"urlparams"`
-	Header     map[string]string `bson:"header"`
-	Body       string            `bson:"body"`
-	BodyRef    BodyRef           `bson:"bodyref"`
-	Binary     string            `bson:"binary"`
-	Form       []FormData        `bson:"form"`
-	Timestamp  bson.RawValue     `bson:"timestamp"`
+	Method        Method            `bson:"method"`
+	ProtoMajor    int               `bson:"protomajor"`
+	ProtoMinor    int               `bson:"protominor"`
+	URL           string            `bson:"url"`
+	URLParams     map[string]string `bson:"urlparams"`
+	Header        map[string]string `bson:"header"`
+	Body          string            `bson:"body"`
+	BodyRaw       BinaryBytes       `bson:"bodyraw,omitempty"`
+	BodyUndecoded bool              `bson:"bodyundecoded,omitempty"`
+	BodyRef       BodyRef           `bson:"bodyref"`
+	Binary        string            `bson:"binary"`
+	Form          []FormData        `bson:"form"`
+	Timestamp     bson.RawValue     `bson:"timestamp"`
 
 	HeaderLineLengths HeaderLineLengths `bson:"headerlinelengths,omitempty"`
 	RawFormBody       bool              `bson:"rawformbody,omitempty"`
@@ -331,17 +435,19 @@ type httpReqBSONReader struct {
 // it.
 func (h HTTPReq) MarshalBSON() ([]byte, error) {
 	return bson.Marshal(httpReqBSON{
-		Method:     h.Method,
-		ProtoMajor: h.ProtoMajor,
-		ProtoMinor: h.ProtoMinor,
-		URL:        h.URL,
-		URLParams:  h.URLParams,
-		Header:     h.Header,
-		Body:       h.Body,
-		BodyRef:    h.BodyRef,
-		Binary:     h.Binary,
-		Form:       h.Form,
-		Timestamp:  FormatMockTimestamp(h.Timestamp),
+		Method:        h.Method,
+		ProtoMajor:    h.ProtoMajor,
+		ProtoMinor:    h.ProtoMinor,
+		URL:           h.URL,
+		URLParams:     h.URLParams,
+		Header:        h.Header,
+		Body:          h.Body,
+		BodyRaw:       h.BodyRaw,
+		BodyUndecoded: h.BodyUndecoded,
+		BodyRef:       h.BodyRef,
+		Binary:        h.Binary,
+		Form:          h.Form,
+		Timestamp:     FormatMockTimestamp(h.Timestamp),
 
 		HeaderLineLengths: h.HeaderLineLengths,
 		RawFormBody:       h.RawFormBody,
@@ -369,17 +475,19 @@ func (h *HTTPReq) UnmarshalBSON(data []byte) error {
 	}
 
 	*h = HTTPReq{
-		Method:     raw.Method,
-		ProtoMajor: raw.ProtoMajor,
-		ProtoMinor: raw.ProtoMinor,
-		URL:        raw.URL,
-		URLParams:  raw.URLParams,
-		Header:     raw.Header,
-		Body:       raw.Body,
-		BodyRef:    raw.BodyRef,
-		Binary:     raw.Binary,
-		Form:       raw.Form,
-		Timestamp:  ts,
+		Method:        raw.Method,
+		ProtoMajor:    raw.ProtoMajor,
+		ProtoMinor:    raw.ProtoMinor,
+		URL:           raw.URL,
+		URLParams:     raw.URLParams,
+		Header:        raw.Header,
+		Body:          raw.Body,
+		BodyRaw:       raw.BodyRaw,
+		BodyUndecoded: raw.BodyUndecoded,
+		BodyRef:       raw.BodyRef,
+		Binary:        raw.Binary,
+		Form:          raw.Form,
+		Timestamp:     ts,
 
 		HeaderLineLengths: raw.HeaderLineLengths,
 		RawFormBody:       raw.RawFormBody,
@@ -391,6 +499,8 @@ type httpRespBSON struct {
 	StatusCode    int               `bson:"statuscode"`
 	Header        map[string]string `bson:"header"`
 	Body          string            `bson:"body"`
+	BodyRaw       BinaryBytes       `bson:"bodyraw,omitempty"`
+	BodyUndecoded bool              `bson:"bodyundecoded,omitempty"`
 	StreamBody    []HTTPStreamChunk `bson:"streambody"`
 	BodySkipped   bool              `bson:"bodyskipped"`
 	BodySize      int64             `bson:"bodysize"`
@@ -408,6 +518,8 @@ type httpRespBSONReader struct {
 	StatusCode    int               `bson:"statuscode"`
 	Header        map[string]string `bson:"header"`
 	Body          string            `bson:"body"`
+	BodyRaw       BinaryBytes       `bson:"bodyraw,omitempty"`
+	BodyUndecoded bool              `bson:"bodyundecoded,omitempty"`
 	StreamBody    []HTTPStreamChunk `bson:"streambody"`
 	BodySkipped   bool              `bson:"bodyskipped"`
 	BodySize      int64             `bson:"bodysize"`
@@ -427,6 +539,8 @@ func (h HTTPResp) MarshalBSON() ([]byte, error) {
 		StatusCode:    h.StatusCode,
 		Header:        h.Header,
 		Body:          h.Body,
+		BodyRaw:       h.BodyRaw,
+		BodyUndecoded: h.BodyUndecoded,
 		StreamBody:    h.StreamBody,
 		BodySkipped:   h.BodySkipped,
 		BodySize:      h.BodySize,
@@ -462,6 +576,8 @@ func (h *HTTPResp) UnmarshalBSON(data []byte) error {
 		StatusCode:    raw.StatusCode,
 		Header:        raw.Header,
 		Body:          raw.Body,
+		BodyRaw:       raw.BodyRaw,
+		BodyUndecoded: raw.BodyUndecoded,
 		StreamBody:    raw.StreamBody,
 		BodySkipped:   raw.BodySkipped,
 		BodySize:      raw.BodySize,

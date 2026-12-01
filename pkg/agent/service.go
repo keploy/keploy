@@ -890,6 +890,15 @@ type RecordedDestinationsSeeder interface {
 	SeedRecordedDestinations(mocks []*models.Mock)
 }
 
+// RecordedHTTP1DestinationsSeeder is the optional extension implemented by
+// proxies whose ALPN decision can be told the stored set's recorded HTTP/1
+// destinations (first mock per host+port across the whole set) so an
+// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1 across
+// every window of the set.
+type RecordedHTTP1DestinationsSeeder interface {
+	SeedRecordedHTTP1Destinations(mocks []*models.Mock)
+}
+
 // RecordedWindowsSeeder is the optional extension implemented by proxies whose
 // mock manager can be told the recorded window of every test of the set being
 // staged (models.MockFilterParams.RecordedWindows). Optional in the same style
@@ -1511,6 +1520,24 @@ type UnfilteredRetainingWindowedProxy interface {
 	SetFilteredMocksWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time) error
 	OpenTestFilteredWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
 	CanRetainUnfiltered() bool
+}
+
+// ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods
+// when the proxy cannot safely retain its already-staged startup tier under
+// its staging lock (for example, a set boundary, cutoff change, or worker
+// manager invalidation raced after CanRetainStartup). The proxy leaves its
+// trees, window, and variable state untouched so the caller can fall back to
+// reloading the startup band.
+var ErrStartupNotRetained = errors.New("startup tier cannot be retained")
+
+// StartupRetainingWindowedProxy is an optional WindowedProxy extension that
+// retains the already-staged startup tier across per-test windows under strict
+// timestamp filtering when firstWindowStart is unchanged, avoiding repeated
+// disk.LoadBefore reads and startup tree rebuilds on every test.
+type StartupRetainingWindowedProxy interface {
+	CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool
+	SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error
+	OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error
 }
 
 // AsyncMockLoader is an optional Proxy capability. The agent hands the proxy

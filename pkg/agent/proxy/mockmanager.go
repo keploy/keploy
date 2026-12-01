@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -131,6 +133,26 @@ type MockManager struct {
 	// lock). A name DeleteStartupMock removed stays until the next staging:
 	// that recording is never served again.
 	startupNames atomic.Pointer[map[string]struct{}]
+	// bootPhase is true while the manager has staged a set's initial
+	// pre-first-test boot pool and no test or scope has fired yet in this set.
+	// Read lock-free alongside startupNames so startup mock logging classifies
+	// serves into "startup_section" vs "boot" phase.
+	bootPhase atomic.Bool
+	// startupLoggedMu is a LEAF lock guarding startup log deduplication state
+	// (keyed by stagingEpoch, also cleared on ResetForReplaySession):
+	//   - startupLogged: mocks permanently logged in this epoch (a non-HTTP
+	//     "startup mock matched" line, or an HTTP/1 "startup mock served" write
+	//     that finished with complete=true).
+	//   - startupWireIncomplete: total count of incomplete (complete=false)
+	//     HTTP/1 wire writes observed per mock name in this epoch before the
+	//     mock is sealed. Emission of complete=false INFO lines is capped at
+	//     startupWireIncompleteMax (with further_incomplete_suppressed=true on
+	//     the cap line), while the full count continues to accumulate so the
+	//     first complete=true write reports the exact incomplete_attempts total.
+	startupLoggedMu       sync.Mutex
+	startupLoggedEpoch    uint64
+	startupLogged         map[string]struct{}
+	startupWireIncomplete map[string]int
 	// startupShared is set while the startup tier may hold the session tier's
 	// own mocks — after a staging that filed them in both (see mirrorStartup)
 	// — and clear otherwise, so session updates pay for mirroring only then.
@@ -734,6 +756,26 @@ type MockManager struct {
 	// contents without reloading the full pool. Guarded by treesMu.
 	retainedDirty map[*models.Mock]*models.Mock
 
+	// startupBandCutoff is the firstWindowStart cutoff for which m.startup
+	// holds the complete startup band of the current test set. Guarded by
+	// swapMu. Zero when no retainable startup band is staged.
+	startupBandCutoff time.Time
+	// startupBootFilteredCount is the number of filtered mocks placed at the
+	// front of m.startup during initial BaseTime staging (key.ID < count),
+	// separating them from session/unfiltered mocks (key.ID >= count) when
+	// transitioning from initial staging to the first real test window.
+	// Guarded by swapMu.
+	startupBootFilteredCount int
+	// startupDeleted is set when DeleteStartupMock permanently removes a
+	// single-consume boot mock (usage == models.Deleted).
+	startupDeleted atomic.Bool
+	// startupRestorable tracks reusable startup mocks removed during a test
+	// via DeleteStartupMock (usage == models.Updated) so the next retained
+	// window restores them in O(touched) without reloading from DiskMocks.
+	// Guarded by startupRestorableMu (leaf lock; never takes any other lock).
+	startupRestorableMu sync.Mutex
+	startupRestorable   []startupRemovedEntry
+
 	// reclaim tracks unconsumed equivalent alternatives recorded inside active
 	// overlapping windows so a later overlapping window can reclaim a consumed
 	// mock by consuming a still-unconsumed alternative instead (WindowReclaim).
@@ -748,6 +790,12 @@ type MockManager struct {
 	// lock that recorded consumes (recordConsumes) is left: where a drain
 	// can come between two. Nil outside tests.
 	consumeRecorded func()
+}
+
+type startupRemovedEntry struct {
+	tree *TreeDb
+	key  models.TestModeInfo
+	mock *models.Mock
 }
 
 // defaultConnectionIdleRetention is the baseline for how long a
@@ -933,6 +981,11 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.bootPhase.Store(false)
+	m.startupLoggedMu.Lock()
+	m.startupLogged = nil
+	m.startupWireIncomplete = nil
+	m.startupLoggedMu.Unlock()
 	m.unfilteredStaged.Store(false)
 	m.unfilteredDeleted.Store(false)
 	m.treesMu.Lock()
@@ -1083,6 +1136,10 @@ func (m *MockManager) ResetForReplaySession() {
 	m.testWindowsSeeded = nil
 	m.placeWindowsSeeded = nil
 	m.backgroundSeeded = nil
+	m.startupBandCutoff = time.Time{}
+	m.startupBootFilteredCount = 0
+	m.startupDeleted.Store(false)
+	m.clearStartupRestorable()
 	m.swapMu.Unlock()
 
 	// NOTE: the window bits and the startup-init cutoff are deliberately NOT
@@ -1397,6 +1454,9 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.scopeOpen = false
 	m.noteWindowStartLocked(start)
 	m.windowMu.Unlock()
+	if !start.IsZero() && !start.Equal(models.BaseTime) {
+		m.bootPhase.Store(false)
+	}
 	atomic.StoreUint64(&m.droppedOutOfWindow, 0)
 	m.signalWindowChange()
 }
@@ -1755,6 +1815,104 @@ func (m *MockManager) CanRetainUnfiltered() bool {
 	return !m.boundaryPending && m.unfilteredStaged.Load() && !m.unfilteredDeleted.Load()
 }
 
+func (m *MockManager) clearStartupRestorable() {
+	m.startupRestorableMu.Lock()
+	m.startupRestorable = nil
+	m.startupRestorableMu.Unlock()
+}
+
+// restoreStartupRestorableLocked re-inserts reusable startup mocks removed via
+// DeleteStartupMock (usage == models.Updated) during the previous test back
+// into m.startup so driver reconnects in the next test can replay bootstrap
+// queries. Permanent single-consume deletions (usage == models.Deleted) are
+// never placed in startupRestorable and stay removed. Caller holds swapMu.
+func (m *MockManager) restoreStartupRestorableLocked() {
+	m.startupRestorableMu.Lock()
+	entries := m.startupRestorable
+	m.startupRestorable = nil
+	m.startupRestorableMu.Unlock()
+	if len(entries) == 0 {
+		return
+	}
+	m.treesMu.RLock()
+	tree := m.startup
+	m.treesMu.RUnlock()
+	if tree == nil {
+		return
+	}
+	for _, e := range entries {
+		if e.tree == tree && e.mock != nil {
+			tree.insert(e.key, e.mock)
+		}
+	}
+}
+
+// CanRetainStartup reports whether m already holds the complete startup band
+// for firstWindowStart so the caller can skip disk.LoadBefore and retain
+// m.startup across per-test windows.
+func (m *MockManager) CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool {
+	if firstWindowStart.IsZero() {
+		return false
+	}
+	m.swapMu.RLock()
+	defer m.swapMu.RUnlock()
+	if m.boundaryPending || !m.startupBandCutoff.Equal(firstWindowStart) {
+		return false
+	}
+	if !agentOwnsConsumed {
+		if m.startupDeleted.Load() {
+			return false
+		}
+		if len(clientConsumed) > 0 {
+			m.treesMu.RLock()
+			tree := m.startup
+			keys := m.startupKeys
+			shared := m.startupShared.Load()
+			bootCnt := m.startupBootFilteredCount
+			m.treesMu.RUnlock()
+			if tree != nil {
+				needsSync := false
+				tree.rangeValues(func(v interface{}) bool {
+					mk, ok := v.(*models.Mock)
+					if !ok || mk == nil || mk.Name == "" {
+						return true
+					}
+					if shared {
+						if k, has := keys[mk]; !has || k.ID >= bootCnt {
+							return true
+						}
+					}
+					if st, exists := clientConsumed[mk.Name]; exists {
+						if st.Usage == models.Deleted || mk.TestModeInfo.IsFiltered != st.IsFiltered || mk.TestModeInfo.SortOrder != st.SortOrder {
+							needsSync = true
+							return false
+						}
+					}
+					return true
+				})
+				if needsSync {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// SetMocksWithWindowRetainingStartup atomically updates the per-test window
+// while retaining the already-staged startup tier (and optionally the
+// unfiltered tier). Returns nil, agent.ErrUnfilteredNotRetained, or
+// agent.ErrStartupNotRetained without mutating trees or window state on decline.
+func (m *MockManager) SetMocksWithWindowRetainingStartup(filtered, unfiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error {
+	m.rearmMu.Lock()
+	defer m.rearmMu.Unlock()
+	err := m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, retainUnfiltered, true)
+	if err == nil {
+		m.placeWindowAt(start)
+	}
+	return err
+}
+
 // SetFilteredMocksWithWindow atomically updates the per-test and startup tiers
 // and the active test window while retaining the already-staged unfiltered
 // (session/connection) tier in place. Returns false without mutating trees or
@@ -1764,7 +1922,7 @@ func (m *MockManager) CanRetainUnfiltered() bool {
 func (m *MockManager) SetFilteredMocksWithWindow(filtered []*models.Mock, start, end time.Time) bool {
 	m.rearmMu.Lock()
 	defer m.rearmMu.Unlock()
-	if !m.setMocksWithWindowRetaining(filtered, nil, start, end, true) {
+	if m.setMocksWithWindowRetainingOptions(filtered, nil, start, end, true, false) != nil {
 		return false
 	}
 	m.placeWindowAt(start)
@@ -1789,19 +1947,16 @@ func (m *MockManager) CloseActiveTestWindow() {
 	}()
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
-	if models.CarryOverRegistered() {
-		m.treesMu.RLock()
-		oldFiltered := m.filtered
-		m.treesMu.RUnlock()
-		if oldFiltered != nil {
-			oldFiltered.rangeValues(func(v interface{}) bool {
-				if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) {
-					m.closedCarryOver = append(m.closedCarryOver, mk)
-				}
-				return true
-			})
-		}
+	m.treesMu.RLock()
+	oldFiltered := m.filtered
+	touched := make(map[models.Kind]struct{}, len(m.filteredByKind))
+	for k := range m.filteredByKind {
+		touched[k] = struct{}{}
 	}
+	m.treesMu.RUnlock()
+	m.windowMu.RLock()
+	prevStart, prevEnd := m.windowStart, m.windowEnd
+	m.windowMu.RUnlock()
 	m.stageRunTest(nil)
 	m.windowMu.Lock()
 	wasActive := m.windowActiveLocked()
@@ -1809,17 +1964,58 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
 	m.windowMu.Unlock()
-	m.publishFiltered(m.buildTier(nil, true), true)
+	// Publish the empty per-test tier before filing carry-over mocks (matching
+	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
+	// once and kind revisions bump once after both tiers settle.
+	m.publishFiltered(m.buildTier(nil, true), false)
+	if models.CarryOverRegistered() && oldFiltered != nil {
+		var carried []*models.Mock
+		oldFiltered.rangeValues(func(v interface{}) bool {
+			if mk, ok := v.(*models.Mock); ok && mk != nil && models.IsCarryOver(mk) {
+				carried = append(carried, mk)
+			}
+			return true
+		})
+		sched := m.recordedWindows.Load()
+		carryOn := !prevStart.IsZero() && !prevEnd.IsZero() && sched.Len() > 0
+		var toFile []*models.Mock
+		for _, mk := range carried {
+			// Atomically claim each mock out of oldFiltered so a concurrent
+			// non-exact DeleteFilteredMock holding the old tree reference
+			// cannot consume the same mock that we file or park.
+			if !oldFiltered.deleteMock(mk.TestModeInfo, *mk) {
+				continue
+			}
+			if carryOn && carryReachable(sched, mk.Spec.ReqTimestampMock, prevStart) {
+				toFile = append(toFile, mk)
+			} else {
+				m.closedCarryOver = append(m.closedCarryOver, mk)
+			}
+		}
+		if carryOn && len(toFile) > 0 {
+			for k := range m.fileCarryOver(nil, toFile, nil, prevStart) {
+				touched[k] = struct{}{}
+			}
+		}
+	}
+	for k := range touched {
+		m.bumpRevisionKind(k)
+	}
+	m.bumpRevisionAll()
 	m.letDerivedGo()
 	signaled = wasActive
 }
 
 // setMocksWithWindow is SetMocksWithWindow but for the run's (KeepNoRun).
 func (m *MockManager) setMocksWithWindow(filtered, unfiltered []*models.Mock, start, end time.Time) {
-	_ = m.setMocksWithWindowRetaining(filtered, unfiltered, start, end, false)
+	_ = m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, false, false)
 }
 
 func (m *MockManager) setMocksWithWindowRetaining(filtered, unfiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) bool {
+	return m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, retainUnfiltered, false) == nil
+}
+
+func (m *MockManager) setMocksWithWindowRetainingOptions(filtered, unfiltered []*models.Mock, start, end time.Time, retainUnfiltered, retainStartup bool) error {
 	// Signal once the new trees and window are visible: the deferred calls
 	// run last in, first out, so swapMu is released first.
 	applied := false
@@ -1832,14 +2028,53 @@ func (m *MockManager) setMocksWithWindowRetaining(filtered, unfiltered []*models
 	defer m.swapMu.Unlock()
 	if retainUnfiltered {
 		if !m.canRetainUnfilteredLocked(filtered, start, end, false) {
-			return false
+			return agent.ErrUnfilteredNotRetained
 		}
+	}
+	if retainStartup {
+		if !m.canRetainStartupLocked(filtered, start, end, false) {
+			return agent.ErrStartupNotRetained
+		}
+	}
+	if retainUnfiltered {
 		ownForStaging(&filtered)
 	} else {
 		ownForStaging(&filtered, &unfiltered)
 	}
-	applied = m.setMocksWithWindowLockedRetaining(filtered, unfiltered, nil, start, end, false, retainUnfiltered)
-	return applied
+	err := m.setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, nil, start, end, false, retainUnfiltered, retainStartup)
+	applied = err == nil
+	return err
+}
+
+// canRetainStartupLocked checks under swapMu whether a retained-startup staging
+// can proceed without mutating any manager state.
+func (m *MockManager) canRetainStartupLocked(filtered []*models.Mock, start, end time.Time, scope bool) bool {
+	if start.Equal(models.BaseTime) || scope || m.boundaryPending || start.IsZero() || end.IsZero() {
+		return false
+	}
+	firstStart := m.firstWindowStart
+	if firstStart.IsZero() || start.Before(firstStart) {
+		firstStart = start
+	}
+	if firstStart.IsZero() || !m.startupBandCutoff.Equal(firstStart) {
+		return false
+	}
+	sw := pkg.ServeWindow{Start: start, End: end, FirstStart: firstStart, StrictPerCall: true, StrictWindow: true}
+	if m.exactView() == nil {
+		sw.Windows = m.testWindows.Load()
+	}
+	if gapFrom, hasGap := m.testWindows.Load().GapBefore(start); hasGap {
+		sw.InFlightFrom = gapFrom
+	}
+	for _, mock := range filtered {
+		if mock == nil || hasReadThroughTag(mock) || m.isReclaimConsumed(mock.Name) {
+			continue
+		}
+		if serve, _ := pkg.StageInWindow(nil, mock, sw); serve == pkg.ServedStartup {
+			return false
+		}
+	}
+	return true
 }
 
 // canRetainUnfilteredLocked checks under swapMu whether a retained-unfiltered
@@ -1862,7 +2097,7 @@ func (m *MockManager) canRetainUnfilteredLocked(filtered []*models.Mock, start, 
 			sw.InFlightFrom = gapFrom
 		}
 		for _, mock := range filtered {
-			if mock == nil || m.isReclaimConsumed(mock.Name) {
+			if mock == nil || hasReadThroughTag(mock) || m.isReclaimConsumed(mock.Name) {
 				continue
 			}
 			if serve, _ := pkg.StageInWindow(nil, mock, sw); serve == pkg.ServedSession {
@@ -2107,19 +2342,26 @@ func bootPlaced(mk *models.Mock, cutoff time.Time) bool {
 // scope opens a test with no time bounds (SetScopeMocks); it is published
 // with the window, and every other staging closes one.
 func (m *MockManager) setMocksWithWindowLocked(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope bool) {
-	_ = m.setMocksWithWindowLockedRetaining(filtered, unfiltered, explicitStartup, start, end, scope, false)
+	_ = m.setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup, start, end, scope, false, false)
 }
 
 func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered bool) bool {
+	return m.setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup, start, end, scope, retainUnfiltered, false) == nil
+}
+
+func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup bool) error {
 	if retainUnfiltered && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
-		return false
+		return agent.ErrUnfilteredNotRetained
+	}
+	if retainStartup && !m.canRetainStartupLocked(filtered, start, end, scope) {
+		return agent.ErrStartupNotRetained
 	}
 	var restoredKinds map[models.Kind]struct{}
 	if retainUnfiltered {
 		var ok bool
 		restoredKinds, ok = m.restoreRetainedUnfilteredLocked()
 		if !ok {
-			return false
+			return agent.ErrUnfilteredNotRetained
 		}
 	}
 	// Every staging starts the per-test stateful cursors over: a test's own
@@ -2154,6 +2396,8 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// GetSessionMocks returns startup+session so pre-wave-2 parsers
 	// don't notice the split.
 	var startupInit []*models.Mock
+	var bootCutoff time.Time
+	var bootFilteredCount int
 	// startupHeld is what the startup tier this staging builds stores but
 	// does not serve without exact serving (TreeDb.held).
 	startupHeld := map[*models.Mock]struct{}{}
@@ -2308,16 +2552,24 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		// until a window holds the answer. Exact serving shows it where its
 		// view places it, and every reader of the staged set (the teardown
 		// bound, the views, HasUnservedRecording) still finds it.
-		cutoff := m.firstRecordedStartLocked()
-		for _, list := range [][]*models.Mock{filtered, unfiltered} {
-			for _, mk := range list {
-				if mk == nil {
-					continue
-				}
-				startupInit = append(startupInit, mk)
-				if !bootPlaced(mk, cutoff) {
-					startupHeld[mk] = struct{}{}
-				}
+		bootCutoff = m.firstRecordedStartLocked()
+		for _, mk := range filtered {
+			if mk == nil {
+				continue
+			}
+			startupInit = append(startupInit, mk)
+			if !bootPlaced(mk, bootCutoff) {
+				startupHeld[mk] = struct{}{}
+			}
+		}
+		bootFilteredCount = len(startupInit)
+		for _, mk := range unfiltered {
+			if mk == nil {
+				continue
+			}
+			startupInit = append(startupInit, mk)
+			if !bootPlaced(mk, bootCutoff) {
+				startupHeld[mk] = struct{}{}
 			}
 		}
 	}
@@ -2464,48 +2716,66 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	if len(sessionIn) > 0 {
 		unfilteredForTree = append(append(make([]*models.Mock, 0, len(unfiltered)+len(sessionIn)), unfiltered...), sessionIn...)
 	}
-	newStartup := NewTreeDb(customComparator)
-	newStartup.bootBuilt = !m.testFiredThisSet && !m.scopeFiredThisSet
-	newStartup.hold(startupHeld)
-	newStartupKeys := make(map[*models.Mock]models.TestModeInfo, len(startupInit)+len(explicitStartup))
-	// H4 round-2: use a TIER-LOCAL TestModeInfo copy as the startup tree
-	// key rather than mutating mk.TestModeInfo.ID in place. The same
-	// *models.Mock pointer can appear in BOTH startupInit and
-	// unfilteredForTree during initial staging (see the BaseTime branch
-	// above that copies unfiltered→startupInit); the session tier's build
-	// below stamps mk.TestModeInfo.ID with its index in the unfiltered
-	// slice, which would invalidate any startup-tier
-	// reference that relied on the original stamp. A mock pointer's
-	// .ID then no longer matches the startup tree's idIndex, so a later
-	// (currently hypothetical but structurally reachable — e.g. future
-	// UpdateStartupMock / DeleteStartupMock paths, or any parser that
-	// indexes startup mocks by mock.TestModeInfo.ID for its own cache)
-	// lookup that derives the key from the live mock's state would
-	// miss. By keying the startup tree off a local copy of
-	// TestModeInfo, we keep the startup tree internally consistent
-	// (idIndex matches the inserted key) while leaving the shared
-	// mock's .ID free to be stamped by the session tier's build without
-	// corrupting the startup index.
-	for idx, mk := range startupInit {
-		if mk == nil {
-			continue
-		}
-		// Stamp a SortOrder on the shared mock if missing so the mock
-		// has a deterministic comparator field in every tier it lives
-		// in. SortOrder is derived from the recording and doesn't
-		// collide across re-stampings the way ID does.
-		if mk.TestModeInfo.SortOrder == 0 {
-			mk.TestModeInfo.SortOrder = int64(idx) + 1
-		}
-		// Tier-local key: copy TestModeInfo and stamp the startup-tree
-		// ID on the copy. mk.TestModeInfo.ID is left untouched so the
-		// session tier's build, which stamps the same mock during
-		// BaseTime staging, does not corrupt the startup tree's idIndex.
-		key := tierKey(mk, idx)
-		newStartup.insert(key, mk)
-		newStartupKeys[mk] = key
+
+	keepStartupInPlace := retainStartup && !m.startupShared.Load()
+	transitionBootStartup := retainStartup && m.startupShared.Load()
+	if retainStartup {
+		// Restore any reusable startup mocks removed during the previous test
+		// via DeleteStartupMock (usage == models.Updated) while leaving
+		// permanently deleted single-consume boot mocks (usage == models.Deleted)
+		// removed.
+		m.restoreStartupRestorableLocked()
 	}
-	// Harvest the kinds present BEFORE any tier is swapped.
+	if transitionBootStartup {
+		// Initial staging -> first real test window transition with the same
+		// startup cutoff: extract the surviving startup-band mocks directly
+		// from initial staging's startup tree (excluding unfiltered mocks at
+		// key.ID >= startupBootFilteredCount) without calling disk.LoadBefore.
+		type bootItem struct {
+			id int
+			mk *models.Mock
+		}
+		var items []bootItem
+		sw := pkg.ServeWindow{Start: start, End: end, FirstStart: firstStart, StrictPerCall: true, StrictWindow: true}
+		if edgeOn {
+			sw.Windows = m.testWindows.Load()
+		}
+		if gapFrom, hasGap := m.testWindows.Load().GapBefore(start); hasGap {
+			sw.InFlightFrom = gapFrom
+		}
+		m.treesMu.RLock()
+		bootTree := m.startup
+		bootKeys := m.startupKeys
+		m.treesMu.RUnlock()
+		if bootTree != nil {
+			bootTree.rangeValues(func(v interface{}) bool {
+				mk, ok := v.(*models.Mock)
+				if !ok || mk == nil {
+					return true
+				}
+				k, has := bootKeys[mk]
+				if !has || k.ID >= m.startupBootFilteredCount {
+					return true
+				}
+				if m.isReclaimConsumed(mk.Name) {
+					return true
+				}
+				if serve, _ := pkg.StageInWindow(m.logger, mk, sw); serve == pkg.ServedStartup {
+					items = append(items, bootItem{id: k.ID, mk: mk})
+				}
+				return true
+			})
+		}
+		slices.SortFunc(items, func(a, b bootItem) int { return a.id - b.id })
+		if len(items) > 0 {
+			startupInit = make([]*models.Mock, len(items))
+			for i, it := range items {
+				startupInit[i] = it.mk
+			}
+		}
+	}
+
+	// Harvest the kinds present BEFORE any tier is cleared or swapped.
 	//
 	// A kind that LEAVES the pool has to bump its own per-kind revision, or a
 	// consumer caching an index under RevisionByKind never learns its mocks are
@@ -2514,10 +2784,10 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// redundant with walking the new input slices and departing kinds are
 	// published nowhere.
 	//
-	// The old startup tree is walked too: during BaseTime staging
-	// filteredForTree is nil, so a kind whose mocks all live in the startup tier
-	// never appears in filteredByKind either, and reading only the two by-kind
-	// maps misses it in both directions.
+	// The old startup tree is walked too when it is being replaced: during
+	// BaseTime staging filteredForTree is nil, so a kind whose mocks all live
+	// in the startup tier never appears in filteredByKind either, and reading
+	// only the two by-kind maps misses it in both directions.
 	outgoingKinds := map[models.Kind]struct{}{}
 	m.treesMu.RLock()
 	for k := range m.filteredByKind {
@@ -2529,7 +2799,7 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	oldStartup := m.startup
 	oldPerTest := m.filtered
 	m.treesMu.RUnlock()
-	if oldStartup != nil {
+	if !keepStartupInPlace && oldStartup != nil {
 		oldStartup.rangeValues(func(v interface{}) bool {
 			if mk, ok := v.(*models.Mock); ok && mk != nil {
 				outgoingKinds[mk.Kind] = struct{}{}
@@ -2545,7 +2815,9 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// Drop our local reference to oldStartup before building replacements, and
 	// on initial/boundary staging (before any test runs) release the previous
 	// set's startup and unfiltered trees before allocating replacements so old
-	// and new large trees never coexist simultaneously in RAM.
+	// and new large trees never coexist simultaneously in RAM. Per-test
+	// stagings build replacements first and swap them atomically under treesMu
+	// so concurrent readers never observe empty tiers.
 	oldStartup = nil
 	if !retainUnfiltered && (isInitialStaging || setBoundary) {
 		m.treesMu.Lock()
@@ -2554,7 +2826,28 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		m.unfiltered = NewTreeDb(customComparator)
 		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
 		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
+		m.retainedDirty = nil
 		m.treesMu.Unlock()
+	}
+
+	var newStartup *TreeDb
+	var newStartupKeys map[*models.Mock]models.TestModeInfo
+	if !keepStartupInPlace {
+		newStartup = NewTreeDb(customComparator)
+		newStartup.bootBuilt = !m.testFiredThisSet && !m.scopeFiredThisSet
+		newStartup.hold(startupHeld)
+		newStartupKeys = make(map[*models.Mock]models.TestModeInfo, len(startupInit)+len(explicitStartup))
+		for idx, mk := range startupInit {
+			if mk == nil {
+				continue
+			}
+			if mk.TestModeInfo.SortOrder == 0 {
+				mk.TestModeInfo.SortOrder = int64(idx) + 1
+			}
+			key := tierKey(mk, idx)
+			newStartup.insert(key, mk)
+			newStartupKeys[mk] = key
+		}
 	}
 
 	// Build remaining tiers before publishing anything: building stamps
@@ -2569,18 +2862,20 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// The explicit startup slice of a three-tier staging joins the startup
 	// tier, stamped after every other tier, as the three-tier call has always
 	// stamped it.
-	for idx, mk := range explicitStartup {
-		if mk == nil {
-			continue
+	if !keepStartupInPlace {
+		for idx, mk := range explicitStartup {
+			if mk == nil {
+				continue
+			}
+			if mk.TestModeInfo.SortOrder == 0 {
+				mk.TestModeInfo.SortOrder = int64(idx) + 1
+			}
+			// Tier-local key with an ID offset by a large constant so it cannot
+			// collide with the startup IDs above (0..N).
+			key := tierKey(mk, 1_000_000+idx)
+			newStartup.insert(key, mk)
+			newStartupKeys[mk] = key
 		}
-		if mk.TestModeInfo.SortOrder == 0 {
-			mk.TestModeInfo.SortOrder = int64(idx) + 1
-		}
-		// Tier-local key with an ID offset by a large constant so it cannot
-		// collide with the startup IDs above (0..N).
-		key := tierKey(mk, 1_000_000+idx)
-		newStartup.insert(key, mk)
-		newStartupKeys[mk] = key
 	}
 
 	if fenced {
@@ -2589,19 +2884,22 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		// parser that is refused reads the new pool on its next try.
 		m.dropPreviousSetConsumes()
 	}
-	// The initial staging files every recording in the startup tier, so its
-	// startup-init slice names none as the start-up's (startupNames).
-	startupNames := make(map[string]struct{}, len(newStartupKeys))
-	if !isInitialStaging {
-		for _, mk := range startupInit {
+	var startupNames map[string]struct{}
+	if !keepStartupInPlace {
+		// The initial staging files every recording in the startup tier, so its
+		// startup-init slice names none as the start-up's (startupNames).
+		startupNames = make(map[string]struct{}, len(newStartupKeys))
+		if !isInitialStaging {
+			for _, mk := range startupInit {
+				if mk != nil && mk.Name != "" {
+					startupNames[mk.Name] = struct{}{}
+				}
+			}
+		}
+		for _, mk := range explicitStartup {
 			if mk != nil && mk.Name != "" {
 				startupNames[mk.Name] = struct{}{}
 			}
-		}
-	}
-	for _, mk := range explicitStartup {
-		if mk != nil && mk.Name != "" {
-			startupNames[mk.Name] = struct{}{}
 		}
 	}
 	var newStagedStartup map[models.Kind][]*models.Mock
@@ -2624,16 +2922,19 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		}
 	}
 	m.treesMu.Lock()
-	m.startup = newStartup
-	m.startupKeys = newStartupKeys
-	m.startupNames.Store(&startupNames)
+	if !keepStartupInPlace {
+		m.startup = newStartup
+		m.startupKeys = newStartupKeys
+		m.startupNames.Store(&startupNames)
+		// Initial staging files the session pool in the startup tier too; an
+		// explicit startup slice may share mocks with it as well.
+		m.startupShared.Store(isInitialStaging || len(explicitStartup) > 0)
+	}
+	m.bootPhase.Store(isInitialStaging && !m.testFiredThisSet && !m.scopeFiredThisSet)
 	if isInitialStaging {
 		m.stagedStartupByKind = newStagedStartup
 		m.stagedStartupGen++
 	}
-	// Initial staging files the session pool in the startup tier too; an
-	// explicit startup slice may share mocks with it as well.
-	m.startupShared.Store(isInitialStaging || len(explicitStartup) > 0)
 	if setBoundary || fenced {
 		for _, prev := range m.readThrough.order {
 			if prev != nil {
@@ -2647,6 +2948,32 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
 	m.treesMu.Unlock()
+	if !keepStartupInPlace {
+		m.clearStartupRestorable()
+		if !transitionBootStartup {
+			m.startupDeleted.Store(false)
+		}
+		switch {
+		case isInitialStaging:
+			if !scope && len(explicitStartup) == 0 && !bootCutoff.IsZero() {
+				m.startupBandCutoff = bootCutoff
+				m.startupBootFilteredCount = bootFilteredCount
+			} else {
+				m.startupBandCutoff = time.Time{}
+				m.startupBootFilteredCount = 0
+			}
+		case transitionBootStartup:
+			m.startupBandCutoff = firstStart
+			m.startupBootFilteredCount = 0
+		default:
+			if !scope && len(explicitStartup) == 0 && !start.IsZero() && !end.IsZero() && !firstStart.IsZero() {
+				m.startupBandCutoff = firstStart
+			} else {
+				m.startupBandCutoff = time.Time{}
+			}
+			m.startupBootFilteredCount = 0
+		}
+	}
 	if m.logger != nil && len(startupInit) > 0 {
 		m.logger.Debug("routed startup-init mocks into startup tree",
 			zap.Int("count", len(startupInit)),
@@ -2747,9 +3074,23 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 	// startup during BaseTime staging are already covered via unfilteredForTree;
 	// the ones that miss are those the startup tier alone holds.
 	if retainUnfiltered {
-		m.updatePerTestHitIndex(startupInit, filteredForTree, explicitStartup)
+		m.updatePerTestHitIndex(keepStartupInPlace, startupInit, filteredForTree, explicitStartup)
 	} else {
-		m.rebuildHitIndex(setBoundary, startupInit, filteredForTree, unfilteredForTree, explicitStartup)
+		startupForHit := startupInit
+		if keepStartupInPlace {
+			m.treesMu.RLock()
+			stTree := m.startup
+			m.treesMu.RUnlock()
+			if stTree != nil {
+				stTree.rangeValues(func(v interface{}) bool {
+					if mk, ok := v.(*models.Mock); ok && mk != nil {
+						startupForHit = append(startupForHit, mk)
+					}
+					return true
+				})
+			}
+		}
+		m.rebuildHitIndex(setBoundary, startupForHit, filteredForTree, unfilteredForTree, explicitStartup)
 		// Seed prevPerTestHitNames with per-test/startup-only names (excluding
 		// unfilteredForTree) so the next retained staging evicts stale per-test
 		// entries from hitIdx without allocating an O(U) unfiltered name map.
@@ -2770,7 +3111,7 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 				}
 			}
 		} else {
-			for _, mk := range startupInit {
+			for _, mk := range startupForHit {
 				if mk != nil && mk.Name != "" {
 					perTestCandidates[mk.Name] = struct{}{}
 				}
@@ -2842,7 +3183,7 @@ func (m *MockManager) setMocksWithWindowLockedRetaining(filtered, unfiltered, ex
 			zap.Time("windowStart", start),
 			zap.Time("windowEnd", end))
 	}
-	return true
+	return nil
 }
 
 func (m *MockManager) GetUnFilteredMocks() ([]*models.Mock, error) {
@@ -3508,13 +3849,32 @@ func (m *MockManager) OpenTestFilteredWithWindow(filtered []*models.Mock, start,
 	defer m.rearmMu.Unlock()
 	carry := m.carriedInto(m.exactView())
 	opened := m.vars.TryStartOpening(func() bool {
-		return m.setMocksWithWindowRetaining(filtered, nil, start, end, true)
+		return m.setMocksWithWindowRetainingOptions(filtered, nil, start, end, true, false) == nil
 	}, given, carry)
 	if !opened {
 		return false
 	}
 	m.aheadVars.Reset()
 	return true
+}
+
+// OpenTestWithWindowRetainingStartup stages a test's per-test window while
+// retaining the already-staged startup tier (and optionally the unfiltered
+// tier) and begins its variables in one step.
+func (m *MockManager) OpenTestWithWindowRetainingStartup(filtered, unfiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error {
+	m.rearmMu.Lock()
+	defer m.rearmMu.Unlock()
+	carry := m.carriedInto(m.exactView())
+	retErr := agent.ErrStartupNotRetained
+	opened := m.vars.TryStartOpening(func() bool {
+		retErr = m.setMocksWithWindowRetainingOptions(filtered, unfiltered, start, end, retainUnfiltered, true)
+		return retErr == nil
+	}, given, carry)
+	if !opened {
+		return retErr
+	}
+	m.aheadVars.Reset()
+	return nil
 }
 
 // BoundVariables is the test variables the current test (or the one that just
@@ -4632,12 +4992,48 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) {
 	}
 }
 
+func dnsStatelessKey(mk *models.Mock) string {
+	if mk == nil {
+		return ""
+	}
+	if mk.Spec.DNSReq != nil {
+		return strings.ToLower(dns.Fqdn(mk.Spec.DNSReq.Name))
+	}
+	return mk.Name
+}
+
+// swapStatelessDNSLocked replaces from with to in m.statelessUnfiltered[models.DNS]
+// under m.treesMu.Lock(). Returns false if the DNS lookup key changed or from is
+// not found in the stateless slice.
+func (m *MockManager) swapStatelessDNSLocked(from, to *models.Mock) bool {
+	if from == nil || to == nil {
+		return false
+	}
+	fromKey := dnsStatelessKey(from)
+	toKey := dnsStatelessKey(to)
+	if fromKey == "" || fromKey != toKey {
+		return false
+	}
+	km := m.statelessUnfiltered[models.DNS]
+	if km == nil {
+		return false
+	}
+	list := km[fromKey]
+	for i, cur := range list {
+		if cur == from {
+			list[i] = to
+			return true
+		}
+	}
+	return false
+}
+
 // restoreRetainedUnfilteredLocked restores every unfiltered mock modified via
 // UpdateUnFilteredMock since the last full unfiltered staging back to its
-// original freshly-staged pointer and SortOrder in both m.unfiltered and
-// m.unfilteredByKind. Returns false (marking unfilteredDeleted so the caller
-// falls back to full staging) if a concurrent update/delete raced with any
-// tracked entry. Caller holds swapMu.
+// original freshly-staged pointer and SortOrder in m.unfiltered,
+// m.unfilteredByKind, and m.statelessUnfiltered (for DNS). Returns false
+// (marking unfilteredDeleted so the caller falls back to full staging) if a
+// concurrent update/delete raced with any tracked entry. Caller holds swapMu.
 func (m *MockManager) restoreRetainedUnfilteredLocked() (map[models.Kind]struct{}, bool) {
 	m.treesMu.Lock()
 	defer m.treesMu.Unlock()
@@ -4660,6 +5056,13 @@ func (m *MockManager) restoreRetainedUnfilteredLocked() (map[models.Kind]struct{
 		}
 		if unf := m.unfilteredByKind[orig.Kind]; unf != nil {
 			if !unf.update(cur.TestModeInfo, orig.TestModeInfo, orig, *cur) {
+				m.unfilteredDeleted.Store(true)
+				m.retainedDirty = nil
+				return nil, false
+			}
+		}
+		if orig.Kind == models.DNS {
+			if !m.swapStatelessDNSLocked(cur, orig) {
 				m.unfilteredDeleted.Store(true)
 				m.retainedDirty = nil
 				return nil, false
@@ -4753,7 +5156,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	}
 	// Update legacy/global tree first (it keeps its window index right; see
 	// TreeDb.update)
-	updatedGlobal, replaced := globalTree.updateReplacing(old.TestModeInfo, new.TestModeInfo, new, *old)
+	updatedGlobal, replaced, replacedKey := globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
 	if updatedGlobal && replaced != nil && provenswitch.On() && m.exactView() != nil {
 		// What the staging put in the trees, before this staging's first
 		// filing of a copy of it: the base its retry cycles are served
@@ -4808,10 +5211,22 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 		} else if updatedGlobal {
 			// Track O(touched) rollback back to the original staged entry so
 			// SetFilteredMocksWithWindow restores exact staged order between
-			// tests. Non-restorable mutations (same-pointer in-place edits,
-			// renames, or DNS entries indexed in statelessUnfiltered) force a
-			// full reload.
-			if replaced == nil || replaced == new || replaced.Name != new.Name || oldK == models.DNS {
+			// tests. Same-pointer updates whose SortOrder and IsFiltered did
+			// not change are no-ops and keep retention intact; DNS updates
+			// with the same lookup key update statelessUnfiltered in place and
+			// roll back via retainedDirty. Non-restorable mutations (in-place
+			// key edits, renames, or DNS key changes) force a full reload.
+			samePtrNoOp := replaced == new &&
+				replacedKey.SortOrder == new.TestModeInfo.SortOrder &&
+				replacedKey.IsFiltered == new.TestModeInfo.IsFiltered &&
+				old.TestModeInfo.SortOrder == new.TestModeInfo.SortOrder &&
+				old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered
+			if samePtrNoOp {
+				// No pointer, SortOrder, or IsFiltered change; keep retention intact.
+			} else if replaced == nil || replaced == new || replaced.Name != new.Name {
+				m.unfilteredDeleted.Store(true)
+				m.retainedDirty = nil
+			} else if oldK == models.DNS && !m.swapStatelessDNSLocked(replaced, new) {
 				m.unfilteredDeleted.Store(true)
 				m.retainedDirty = nil
 			} else if m.unfilteredStaged.Load() {
@@ -5292,6 +5707,11 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 			} else if m.bootConsumed(mk) {
 				return false
 			}
+			m.startupDeleted.Store(true)
+		} else if info, ok := key.(models.TestModeInfo); ok {
+			m.startupRestorableMu.Lock()
+			m.startupRestorable = append(m.startupRestorable, startupRemovedEntry{tree: tree, key: info, mock: mk})
+			m.startupRestorableMu.Unlock()
 		}
 		if err := m.flagMockAsUsed(models.MockState{
 			Name:             mk.Name,
@@ -6123,15 +6543,22 @@ func (m *MockManager) rebuildHitIndex(setBoundary bool, slices ...[]*models.Mock
 
 // updatePerTestHitIndex updates hitIdx in place for the newly staged per-test
 // and startup slices while keeping every counter belonging to the retained
-// unfiltered tier untouched, avoiding an O(U) map rebuild on every test.
+// unfiltered tier (and retained startup tier, when retainStartup is true)
+// untouched, avoiding an O(U) map rebuild on every test.
 // Caller holds swapMu; hitMu is taken as a leaf lock.
-func (m *MockManager) updatePerTestHitIndex(slices ...[]*models.Mock) {
+func (m *MockManager) updatePerTestHitIndex(retainStartup bool, slices ...[]*models.Mock) {
 	want := make(map[string]struct{})
 	for _, s := range slices {
 		for _, mk := range s {
 			if mk != nil && mk.Name != "" {
 				want[mk.Name] = struct{}{}
 			}
+		}
+	}
+	var keepStartup map[string]struct{}
+	if retainStartup {
+		if sn := m.startupNames.Load(); sn != nil {
+			keepStartup = *sn
 		}
 	}
 	nextPerTest := make(map[string]struct{}, len(want))
@@ -6141,10 +6568,12 @@ func (m *MockManager) updatePerTestHitIndex(slices ...[]*models.Mock) {
 		m.hitIdx = make(map[string]*atomic.Uint64, len(want))
 	}
 	for name := range m.prevPerTestHitNames {
-		if _, keep := want[name]; !keep {
-			delete(m.hitIdx, name)
-		} else {
+		if _, keep := want[name]; keep {
 			nextPerTest[name] = struct{}{}
+		} else if _, keep := keepStartup[name]; keep {
+			nextPerTest[name] = struct{}{}
+		} else {
+			delete(m.hitIdx, name)
 		}
 	}
 	for name := range want {
@@ -6290,6 +6719,7 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	if mock == nil || mock.Name == "" {
 		return
 	}
+	m.logStartupMockMatched(mock)
 	m.noteServe(mock)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
@@ -6305,6 +6735,250 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 		v.hear(mock)
 	}
 }
+
+const (
+	startupPhaseSection = "startup_section"
+	startupPhaseBoot    = "boot"
+	// startupDigestMinBytes omits SHA-256 digests at INFO for small payloads
+	// (< 1 KiB) to avoid creating a confirmation oracle for tokens, OTPs, DNS
+	// answers, or auth payloads. Byte lengths are always logged.
+	startupDigestMinBytes int64 = 1024
+	// startupWireIncompleteMax caps how many incomplete (complete=false) HTTP/1
+	// wire logs are emitted per (staging epoch, mock name) so a client reset
+	// storm cannot flood INFO logs while still allowing a later complete=true
+	// retry to claim and log.
+	startupWireIncompleteMax = 3
+)
+
+// startupServePhase reports whether a serve of the named mock belongs to the
+// staged startup section ("startup_section") or occurred during the
+// pre-first-test boot window ("boot"), under both KEPLOY_PROVEN=0 and
+// KEPLOY_PROVEN=1. Lock-free (atomic loads only), so it is safe to call even
+// while exact serving holds roundLock.
+func (m *MockManager) startupServePhase(name string) (string, bool) {
+	if m == nil || name == "" {
+		return "", false
+	}
+	if names := m.startupNames.Load(); names != nil {
+		if _, ok := (*names)[name]; ok {
+			return startupPhaseSection, true
+		}
+	}
+	if v := m.exactView(); v != nil {
+		if !m.exact.fired.Load() {
+			return startupPhaseBoot, true
+		}
+		return "", false
+	}
+	if m.bootPhase.Load() {
+		return startupPhaseBoot, true
+	}
+	return "", false
+}
+
+// resetStartupLogStateLocked initializes or resets the per-epoch startup log
+// maps when the staging epoch advances or after ResetForReplaySession. Caller
+// must hold m.startupLoggedMu.
+func (m *MockManager) resetStartupLogStateLocked(epoch uint64) {
+	m.startupLoggedEpoch = epoch
+	m.startupLogged = make(map[string]struct{})
+	m.startupWireIncomplete = make(map[string]int)
+}
+
+// claimStartupLog atomically claims the once-per-(staging epoch, name) INFO
+// log slot when name is a startup serve for non-HTTP/1 mocks ("startup mock
+// matched"). Uses startupLoggedMu (a pure leaf lock) so it is safe to invoke
+// from observeServed/observeServedCopy even while exact serving holds roundLock.
+func (m *MockManager) claimStartupLog(name string) (string, bool) {
+	phase, isStartup := m.startupServePhase(name)
+	if !isStartup {
+		return "", false
+	}
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	defer m.startupLoggedMu.Unlock()
+	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
+		m.resetStartupLogStateLocked(epoch)
+	}
+	if _, already := m.startupLogged[name]; already {
+		return "", false
+	}
+	m.startupLogged[name] = struct{}{}
+	return phase, true
+}
+
+// ClaimStartupWireLog implements integrations.StartupServeTracker: checks
+// whether name is a startup serve in the current staging epoch and has not yet
+// been sealed by a complete=true write. Concurrent serves of the same unsealed
+// mock all receive (phase, true) so an overlapping complete write is still
+// observed even if an earlier in-flight write resets; LogStartupWireServed
+// serializes the seal under startupLoggedMu so only one complete=true line is
+// ever emitted per (epoch, name).
+func (m *MockManager) ClaimStartupWireLog(name string) (string, bool) {
+	if m == nil || m.logger == nil || !m.logger.Core().Enabled(zap.InfoLevel) {
+		return "", false
+	}
+	phase, isStartup := m.startupServePhase(name)
+	if !isStartup {
+		return "", false
+	}
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	defer m.startupLoggedMu.Unlock()
+	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
+		m.resetStartupLogStateLocked(epoch)
+	}
+	if _, already := m.startupLogged[name]; already {
+		return "", false
+	}
+	return phase, true
+}
+
+// LogStartupWireServed implements integrations.StartupServeTracker: emits the
+// structured INFO line "startup mock served" at HTTP/1 response write
+// completion with exact wire byte count, completion status, and (when
+// writtenBytes >= 1 KiB) the wire SHA-256 digest. The first complete=true write
+// permanently seals name for the current staging epoch (suppressing any
+// concurrent or later finishes) and includes incomplete_attempts when prior
+// incomplete writes occurred in this epoch. Incomplete (complete=false) writes
+// leave the slot unsealed and emit at most startupWireIncompleteMax lines
+// (carrying incomplete_attempts and, on the cap line,
+// further_incomplete_suppressed=true) while continuing to count every
+// suppressed failure so the eventual complete=true line reports the full count.
+func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
+	if m == nil || name == "" {
+		return
+	}
+	shouldEmit := true
+	incompleteAttempts := 0
+	furtherSuppressed := false
+	epoch := m.stagingEpoch.Load()
+	m.startupLoggedMu.Lock()
+	if m.startupLogged != nil && m.startupLoggedEpoch == epoch {
+		if _, already := m.startupLogged[name]; already {
+			shouldEmit = false
+		} else if complete {
+			m.startupLogged[name] = struct{}{}
+			incompleteAttempts = m.startupWireIncomplete[name]
+		} else {
+			n := m.startupWireIncomplete[name] + 1
+			m.startupWireIncomplete[name] = n
+			incompleteAttempts = n
+			if n == startupWireIncompleteMax {
+				furtherSuppressed = true
+			} else if n > startupWireIncompleteMax {
+				shouldEmit = false
+			}
+		}
+	} else if !complete {
+		incompleteAttempts = 1
+	}
+	m.startupLoggedMu.Unlock()
+	if !shouldEmit || m.logger == nil {
+		return
+	}
+	ce := m.logger.Check(zap.InfoLevel, "startup mock served")
+	if ce == nil {
+		return
+	}
+	var fields [8]zap.Field
+	nFields := 0
+	add := func(f zap.Field) {
+		fields[nFields] = f
+		nFields++
+	}
+	add(zap.String("name", name))
+	add(zap.String("kind", kind))
+	add(zap.String("phase", phase))
+	add(zap.Int64("written_bytes", writtenBytes))
+	if writtenBytes >= startupDigestMinBytes && wireDigest != "" {
+		add(zap.String("wire_digest", wireDigest))
+	}
+	add(zap.Bool("complete", complete))
+	if incompleteAttempts > 0 {
+		add(zap.Int("incomplete_attempts", incompleteAttempts))
+	}
+	if furtherSuppressed {
+		add(zap.Bool("further_incomplete_suppressed", true))
+	}
+	ce.Write(fields[:nFields]...)
+}
+
+// logStartupMockMatched emits at most one structured INFO line ("startup mock
+// matched") per (staging epoch, mock name) for non-HTTP-1 startup mocks when
+// consumed. HTTP/1 mocks (models.HTTP) are skipped here because the HTTP/1
+// parser tees the actual response bytes written to clientConn and logs
+// "startup mock served" via StartupServeTracker at write completion.
+//
+// Never computes SHA-256 or marshals payloads on the serve path: only
+// precomputed metadata attached before disk spill (ResponseDigest) is emitted,
+// and digests are omitted below startupDigestMinBytes (1 KiB).
+func (m *MockManager) logStartupMockMatched(mock *models.Mock) {
+	if m == nil || m.logger == nil || mock == nil || mock.Name == "" || mock.Kind == models.HTTP {
+		return
+	}
+	if !m.logger.Core().Enabled(zap.InfoLevel) {
+		return
+	}
+	phase, ok := m.claimStartupLog(mock.Name)
+	if !ok {
+		return
+	}
+	m.emitStartupMockMatched(mock, phase)
+}
+
+func (m *MockManager) emitStartupMockMatched(mock *models.Mock, phase string) {
+	ce := m.logger.Check(zap.InfoLevel, "startup mock matched")
+	if ce == nil {
+		return
+	}
+	if recordedBytes, sum, hasMeta := mock.ResponseDigest(); hasMeta {
+		if recordedBytes >= startupDigestMinBytes {
+			ce.Write(
+				zap.String("name", mock.Name),
+				zap.String("kind", string(mock.Kind)),
+				zap.String("phase", phase),
+				zap.Int64("recorded_body_bytes", recordedBytes),
+				zap.String("recorded_body_digest", "sha256:"+hex.EncodeToString(sum[:])),
+			)
+			return
+		}
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+		)
+		return
+	}
+	recordedBytes, known := models.RecordedResponseBytes(mock)
+	switch {
+	case known && recordedBytes < startupDigestMinBytes:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+		)
+	case known:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Int64("recorded_body_bytes", recordedBytes),
+			zap.Bool("digest_pending", true),
+		)
+	default:
+		ce.Write(
+			zap.String("name", mock.Name),
+			zap.String("kind", string(mock.Kind)),
+			zap.String("phase", phase),
+			zap.Bool("digest_pending", true),
+		)
+	}
+}
+
+var _ integrations.StartupServeTracker = (*MockManager)(nil)
 
 // SetServeClock makes m note every serve to c from now on (nil: none),
 // with the proven switch off: a call's span for the background check
@@ -6331,6 +7005,12 @@ func (m *MockManager) noteServe(mock *models.Mock) {
 func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
+	}
+	if m.logger != nil && mock.Kind != models.HTTP && m.logger.Core().Enabled(zap.InfoLevel) {
+		if phase, ok := m.claimStartupLog(mock.Name); ok {
+			cp := mock
+			m.emitStartupMockMatched(&cp, phase)
+		}
 	}
 	// The serve clock (the switch off) reads a copy of its own, made only
 	// when it is set: reading the door's mock would move it to the heap.
@@ -6853,6 +7533,22 @@ func (m *MockManager) findEvictedCarryOver(r *models.MockMismatchReport) string 
 		return ""
 	}
 	return m.carry.matchEvicted(r)
+}
+
+// isCarryOverCandidate reports whether a mock mismatch report's closest
+// candidate is a carry-over mock currently held in the carry-over tier or
+// already consumed from it via carry.take in the current staging epoch.
+// Because only mocks satisfying models.IsCarryOver enter the carry-over tier,
+// this is strictly mock-level (unlike kind-level MockState.CarryOver). In
+// non-exact mode, an asynchronous carry-over publish (such as a Pulsar
+// follow-up SEND triggered by a pushed MESSAGE) that misses in the gap after
+// CloseActiveTestWindow stays attributed to the next running test rather than
+// being reclassified as a cut-off post-response tail.
+func (m *MockManager) isCarryOverCandidate(r *models.MockMismatchReport) bool {
+	if m == nil || r == nil || r.ClosestMock == "" || !models.CarryOverRegistered() || m.carry == nil {
+		return false
+	}
+	return m.carry.hasOrTakenName(r.ClosestMock)
 }
 
 // ArmSetFence tells the manager that the session ResetForReplaySession just

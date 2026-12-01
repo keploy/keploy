@@ -525,8 +525,8 @@ func (h *HTTP) buildRetakePool(
 			}
 		}
 	}
-	httpPerTest := inRecordedOrder(FilterHTTPMocks(perTest))
-	httpSession := inRecordedOrder(FilterHTTPMocks(session))
+	httpPerTest := inRecordedOrder(filterHTTPPrimary(perTest))
+	httpSession := inRecordedOrder(filterHTTPPrimary(session))
 	return append(append(make([]*models.Mock, 0, len(httpPerTest)+len(httpSession)), httpPerTest...), httpSession...)
 }
 

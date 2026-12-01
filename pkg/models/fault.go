@@ -62,6 +62,11 @@ type Fault struct {
 	// it) ends the hold at the application's FIN, unless its socket says
 	// that FIN was in before the answer was written.
 	AppEndedFirst bool `json:"app_ended_first,omitempty" yaml:"app_ended_first,omitempty" bson:"app_ended_first,omitempty"`
+	// OpenAtStop, for timeout: the call was still waiting for its first answer
+	// byte when the recording ended (the stop, or the application's own exit),
+	// so no answer was ever seen. Replay holds the connection until the
+	// application closes it or the run ends.
+	OpenAtStop bool `json:"open_at_stop,omitempty" yaml:"open_at_stop,omitempty" bson:"open_at_stop,omitempty"`
 	// Delay, for a delay, is how long the whole answer is held before it is
 	// sent, bounded by the run. Only a delay takes one.
 	Delay time.Duration `json:"delay,omitempty" yaml:"delay,omitempty" bson:"delay,omitempty"`
@@ -160,8 +165,8 @@ func (f *Fault) Validate() error {
 		if f.Delay <= 0 {
 			return fmt.Errorf("fault delay of %s: a delay holds the answer for a positive duration", f.Delay)
 		}
-		if f.AfterHead || f.BodyBytes != 0 || f.ContentLength != 0 || f.Chunked || f.AppEndedFirst {
-			return fmt.Errorf("fault delay with after_head, body_bytes, content_length, chunked or app_ended_first: a delay sends the whole answer")
+		if f.AfterHead || f.BodyBytes != 0 || f.ContentLength != 0 || f.Chunked || f.AppEndedFirst || f.OpenAtStop {
+			return fmt.Errorf("fault delay with after_head, body_bytes, content_length, chunked, app_ended_first or open_at_stop: a delay sends the whole answer")
 		}
 		return nil
 	case "":
@@ -177,6 +182,17 @@ func (f *Fault) Validate() error {
 	}
 	if f.AppEndedFirst && f.Kind != FaultStoppedReading && f.Kind != FaultTimeout {
 		return fmt.Errorf("fault %s with app_ended_first: only kinds stopped_reading and timeout take it; the upstream's end judged this call", f.Kind)
+	}
+	if f.OpenAtStop {
+		if f.Kind != FaultTimeout {
+			return fmt.Errorf("fault %s with open_at_stop: only kind timeout takes it", f.Kind)
+		}
+		if f.AfterHead {
+			return fmt.Errorf("fault timeout with open_at_stop and after_head: open_at_stop marks a call that had no answer byte yet")
+		}
+		if f.AppEndedFirst {
+			return fmt.Errorf("fault timeout with open_at_stop and app_ended_first: the recording's end cut the call, not the application giving up")
+		}
 	}
 	if f.BodyBytes < 0 {
 		return fmt.Errorf("fault %s with body_bytes %d: a count of bytes sent is not negative", f.Kind, f.BodyBytes)
@@ -207,6 +223,9 @@ func (f *Fault) String() string {
 		if f.AfterHead {
 			return "upstream sent " + sent + ", then nothing until the application closed"
 		}
+		if f.OpenAtStop {
+			return "open when the recording stopped: no answer, held until the application closed"
+		}
 		return "no answer until the application closed"
 	case FaultTruncate:
 		return "upstream sent " + sent + ", then closed"
@@ -236,9 +255,16 @@ const HTTPFault Kind = "HttpFault"
 // server enacts faults (FaultEnacted).
 const GRPCFault Kind = "GrpcFault"
 
+// HTTP2Fault is HTTPFault for an HTTP/2 mock: the kind an HTTP/2 mock whose
+// answer ends in a fault (such as an open-at-stop long-poll stream) is written
+// under, on disk only. Read back, it is an HTTP/2 mock (HTTP2) with its
+// Spec.Fault. A keploy older than HTTP/2 faults skips this kind instead of
+// serving a missing or partial response as a whole answer.
+const HTTP2Fault Kind = "Http2Fault"
+
 // faultDiskKinds maps a kind whose faults keploy enacts to the kind a mock
 // of it with a fault is written under.
-var faultDiskKinds = map[Kind]Kind{HTTP: HTTPFault, GRPC_EXPORT: GRPCFault}
+var faultDiskKinds = map[Kind]Kind{HTTP: HTTPFault, HTTP2: HTTP2Fault, GRPC_EXPORT: GRPCFault}
 
 // FaultBaseKind is the kind a fault kind's document is read as (HTTP for
 // HTTPFault, GRPC_EXPORT for GRPCFault); ok is false for another kind.
@@ -279,6 +305,8 @@ func FaultKindMismatch(docKind Kind, f *Fault) string {
 	switch {
 	case docKind == HTTP && f != nil:
 		return "an HTTP mock with a fault is written as kind " + string(HTTPFault) + ", not " + string(HTTP) + ", so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"
+	case docKind == HTTP2 && f != nil:
+		return "an HTTP/2 mock with a fault is written as kind " + string(HTTP2Fault) + ", not " + string(HTTP2) + ", so that a keploy that knows no HTTP/2 faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"
 	case docKind == GRPC_EXPORT && f != nil:
 		return "a gRPC mock with a fault is written as kind " + string(GRPCFault) + ", not " + string(GRPC_EXPORT) + ", so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"
 	}
@@ -290,9 +318,10 @@ func FaultKindMismatch(docKind Kind, f *Fault) string {
 
 // ValidateFault checks the mock's fault, if it has one: a fault this keploy
 // can enact (Fault.Validate), on a call of a protocol it enacts faults for.
-// HTTP's are enacted, and gRPC's where this build's gRPC mock server enacts
-// them (FaultEnacted); a fault on any other call fails closed, never served
-// as its recorded answer.
+// HTTP's are enacted, gRPC's where this build's gRPC mock server enacts them
+// (FaultEnacted), and HTTP/2's open-at-stop timeout holds where this build's
+// HTTP/2 mock server enacts them; a fault on any other call fails closed,
+// never served as its recorded answer.
 func (m *Mock) ValidateFault() error {
 	if m == nil || m.Spec.Fault == nil {
 		return nil
@@ -302,6 +331,16 @@ func (m *Mock) ValidateFault() error {
 		if m.Spec.Fault.Messages != 0 {
 			return fmt.Errorf("mock %q: fault messages on an HTTP call: an HTTP answer is counted in bytes; write body_bytes", m.Name)
 		}
+	case HTTP2:
+		if !FaultEnacted(HTTP2) {
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with a fault (%s), and this build's HTTP/2 mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+		}
+		if m.Spec.Fault.Messages != 0 {
+			return fmt.Errorf("mock %q: fault messages on an HTTP/2 call: an HTTP/2 answer is counted in bytes; write body_bytes", m.Name)
+		}
+		if m.Spec.Fault.Kind != FaultTimeout || !m.Spec.Fault.OpenAtStop {
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+		}
 	case GRPC_EXPORT:
 		if !FaultEnacted(GRPC_EXPORT) {
 			return fmt.Errorf("%w: mock %q is a gRPC call with a fault (%s), and this build's gRPC mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault.GRPCString())
@@ -310,7 +349,7 @@ func (m *Mock) ValidateFault() error {
 			return fmt.Errorf("mock %q: %w", m.Name, err)
 		}
 	default:
-		return fmt.Errorf("%w: mock %q is a %s call with a fault (%s); this keploy enacts faults on HTTP and gRPC calls only", ErrFaultUnsupported, m.Name, m.Kind, m.Spec.Fault)
+		return fmt.Errorf("%w: mock %q is a %s call with a fault (%s); this keploy enacts faults on HTTP, HTTP/2 and gRPC calls only", ErrFaultUnsupported, m.Name, m.Kind, m.Spec.Fault)
 	}
 	if err := m.Spec.Fault.Validate(); err != nil {
 		return fmt.Errorf("mock %q: %w", m.Name, err)
@@ -455,6 +494,9 @@ func (f *Fault) GRPCString() string {
 	case FaultTimeout:
 		if f.AfterHead {
 			return "upstream sent " + sent + ", then nothing until the application closed"
+		}
+		if f.OpenAtStop {
+			return "open when the recording stopped: no answer, held until the application closed"
 		}
 		return "no answer until the application closed"
 	case FaultDelay:
