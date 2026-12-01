@@ -113,6 +113,81 @@ check_gate "dev + 3.7.41 -> 1/0" "$TMP/k-dev" "$TMP/k-3741" 0 1 0
 check_gate "3.7.42-rc1 sorts below 3.7.42 -> 0/1" "$TMP/k-3742-rc1" "$TMP/k-3742" 0 0 1
 check_gate "unrecognized version fails closed" "$TMP/k-bogus" "$TMP/k-dev" 1
 
+# 1b. HTTP/2 parser capability gate matrix (both RECORD_BIN and REPLAY_BIN)
+make_fake_keploy_h2() {
+    local path="$1" ver_line="$2" has_h2="$3"
+    {
+        echo "#!/usr/bin/env bash"
+        if [ "$has_h2" = "1" ]; then
+            echo "# github.com/keploy/integrations/pkg/http2"
+        fi
+        cat <<EOF
+if [ "\${1:-}" = "--version" ]; then
+    printf '%s\n' "$ver_line"
+    exit 0
+fi
+exit 1
+EOF
+    } >"$path"
+    chmod +x "$path"
+}
+
+make_fake_keploy_h2 "$TMP/k-h2-rec" "Keploy 3.7.41" 1
+make_fake_keploy_h2 "$TMP/k-h2-rep" "Keploy 3-dev" 1
+make_fake_keploy_h2 "$TMP/k-oss-rec" "Keploy 3-dev" 0
+make_fake_keploy_h2 "$TMP/k-oss-rep" "Keploy 3-dev" 0
+
+check_cap() {
+    local name="$1" rbin="$2" pbin="$3" req="$4" gh_act="$5" gh_ev="$6" want_rc="$7" want_substr="$8"
+    local out rc
+    out="$(
+        load_h2_helpers
+        # shellcheck disable=SC2034 # read by e9_check_http2_capability
+        RECORD_BIN="$rbin"
+        # shellcheck disable=SC2034 # read by e9_check_http2_capability
+        REPLAY_BIN="$pbin"
+        # shellcheck disable=SC2034 # read by e9_check_http2_capability
+        RECORD_VER="3.7.41"
+        # shellcheck disable=SC2034 # read by e9_check_http2_capability
+        REPLAY_VER="3-dev"
+        # shellcheck disable=SC2034 # read by e9_check_http2_capability
+        E9_REQUIRE_HTTP2="$req"
+        GITHUB_ACTIONS="$gh_act"
+        GITHUB_EVENT_NAME="$gh_ev"
+        e9_check_http2_capability
+        c_rc=$?
+        printf '\n__CAP_RC=%d __FAIL=%d __LAST_FAIL=%s\n' "$c_rc" "$FAIL" "${_LAST_FAIL:-}"
+    )"
+    rc="$(printf '%s\n' "$out" | sed -n 's/^__CAP_RC=\([0-9]*\).*/\1/p' | tail -n1)"
+    if [ "$rc" != "$want_rc" ]; then
+        fail "capability gate: $name (got rc=$rc, want $want_rc; out=$out)"
+        return
+    fi
+    if [ -n "$want_substr" ] && ! printf '%s\n' "$out" | grep -qF "$want_substr"; then
+        fail "capability gate: $name (output missing '$want_substr'; out=$out)"
+        return
+    fi
+    if [ "$want_rc" = "1" ] && ! printf '%s\n' "$out" | grep -q '__FAIL=1'; then
+        fail "capability gate: $name (expected fail() to increment FAIL; out=$out)"
+        return
+    fi
+    if [ "$want_rc" = "2" ] && ! printf '%s\n' "$out" | grep -q '__FAIL=0'; then
+        fail "capability gate: $name (skip unexpectedly incremented FAIL; out=$out)"
+        return
+    fi
+    pass "capability gate: $name"
+}
+
+check_cap "both have Http2 (req=0) -> run (rc=0)" "$TMP/k-h2-rec" "$TMP/k-h2-rep" 0 "" "" 0 ""
+check_cap "both have Http2 (req=1) -> run (rc=0)" "$TMP/k-h2-rec" "$TMP/k-h2-rep" 1 "" "" 0 ""
+check_cap "latest/build: REPLAY_BIN lacks Http2 (req=0) -> notice naming REPLAY_BIN + skip" "$TMP/k-h2-rec" "$TMP/k-oss-rep" 0 "" "" 2 "::notice::E9: private Http2 parser missing in REPLAY_BIN"
+check_cap "build/latest: RECORD_BIN lacks Http2 (req=0) -> notice naming RECORD_BIN + skip" "$TMP/k-oss-rec" "$TMP/k-h2-rep" 0 "" "" 2 "::notice::E9: private Http2 parser missing in RECORD_BIN"
+check_cap "build/build: both lack Http2 (req=0) -> notice naming both + skip" "$TMP/k-oss-rec" "$TMP/k-oss-rep" 0 "" "" 2 "::notice::E9: private Http2 parser missing in both RECORD_BIN"
+check_cap "REPLAY_BIN lacks Http2 (req=1) -> fail closed naming REPLAY_BIN" "$TMP/k-h2-rec" "$TMP/k-oss-rep" 1 "" "" 1 "missing in REPLAY_BIN"
+check_cap "RECORD_BIN lacks Http2 (req=1) -> fail closed naming RECORD_BIN" "$TMP/k-oss-rec" "$TMP/k-h2-rep" 1 "" "" 1 "missing in RECORD_BIN"
+check_cap "both lack Http2 (req=1) -> fail closed naming both" "$TMP/k-oss-rec" "$TMP/k-oss-rep" 1 "" "" 1 "missing in both RECORD_BIN"
+check_cap "REPLAY_BIN lacks Http2 on push (req=0) -> fail closed" "$TMP/k-h2-rec" "$TMP/k-oss-rep" 0 "true" "push" 1 "missing in REPLAY_BIN"
+
 # 2. Mock contract checks (fixed vs old recorder, and fake-3.7.42 negative)
 if command -v yq >/dev/null 2>&1; then
     cat >"$TMP/mocks-fixed.yaml" <<'YAML'
@@ -162,23 +237,31 @@ spec:
 YAML
     printf 'WARN a captured exchange was not recorded as a mock\n' >"$TMP/record.log"
 
-    (
+    if (
         cd "$TMP" || exit 1
         load_h2_helpers
         E8_REC_FIXED=1
         h2_check_recorded_watch_mock "fixed-ok" "$TMP/mocks-fixed.yaml" "http" >/dev/null 2>&1
         [ "$FAIL" -eq 0 ]
-    ) && pass "mock contract: fixed recorder accepts valid Http2 + Http2Fault" || fail "mock contract: fixed recorder rejected valid mocks"
+    ); then
+        pass "mock contract: fixed recorder accepts valid Http2 + Http2Fault"
+    else
+        fail "mock contract: fixed recorder rejected valid mocks"
+    fi
 
-    (
+    if (
         cd "$TMP" || exit 1
         load_h2_helpers
         E8_REC_FIXED=1
         h2_check_recorded_watch_mock "fake-3742-neg" "$TMP/mocks-old.yaml" "http" >/dev/null 2>&1
         [ "$FAIL" -ge 1 ]
-    ) && pass "mock contract: fake-3.7.42 (claims fixed, emits 0 after-head mocks) fails RED" || fail "mock contract: fake-3.7.42 did not fail"
+    ); then
+        pass "mock contract: fake-3.7.42 (claims fixed, emits 0 after-head mocks) fails RED"
+    else
+        fail "mock contract: fake-3.7.42 did not fail"
+    fi
 
-    (
+    if (
         cd "$TMP" || exit 1
         load_h2_helpers
         E8_REC_FIXED=0
@@ -186,9 +269,13 @@ YAML
         RECORD_VER="3.7.41"
         h2_check_recorded_watch_mock "old-ok" "$TMP/mocks-old.yaml" "http" >/dev/null 2>&1
         [ "$FAIL" -eq 0 ]
-    ) && pass "mock contract: pre-3.7.42 recorder asserts plain Http2 present and 0 after-head mocks" || fail "mock contract: pre-3.7.42 recorder failed unexpectedly"
+    ); then
+        pass "mock contract: pre-3.7.42 recorder asserts plain Http2 present and 0 after-head mocks"
+    else
+        fail "mock contract: pre-3.7.42 recorder failed unexpectedly"
+    fi
 
-    (
+    if (
         cd "$TMP" || exit 1
         load_h2_helpers
         E8_REC_FIXED=0
@@ -196,7 +283,11 @@ YAML
         RECORD_VER="3.7.41"
         h2_check_recorded_watch_mock "old-wrong-fixed-in" "$TMP/mocks-fixed.yaml" "http" >/dev/null 2>&1
         [ "$FAIL" -ge 1 ]
-    ) && pass "mock contract: pre-3.7.42 recorder emitting after-head fails RED (bad E8_FIXED_IN)" || fail "mock contract: bad E8_FIXED_IN did not fail"
+    ); then
+        pass "mock contract: pre-3.7.42 recorder emitting after-head fails RED (bad E8_FIXED_IN)"
+    else
+        fail "mock contract: bad E8_FIXED_IN did not fail"
+    fi
 else
     echo "NOTE: yq not installed locally; skipping yq mock-contract subtests"
 fi

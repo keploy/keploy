@@ -643,11 +643,12 @@ jobs:
         with:
           src: ${{ matrix.config.replay_src }}
 
-      - name: Record and replay long-poll watch open at stop (E1-E8)
+      - name: Record and replay long-poll watch open at stop (E1-E9)
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}
           REPLAY_BIN: ${{ steps.replay.outputs.path }}
           WORK: ${{ runner.temp }}/watch_open_at_stop
+          E9_REQUIRE_HTTP2: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/watch_open_at_stop/golang-linux.sh"
 

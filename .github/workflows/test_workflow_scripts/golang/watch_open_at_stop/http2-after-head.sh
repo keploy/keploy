@@ -215,6 +215,58 @@ e9_resolve_version_gate() {
     return 0
 }
 
+# bin_has_http2_parser <binary_path>
+# Returns 0 if the binary has the private keploy/integrations Http2 parser
+# compiled in, 1 otherwise (e.g. an OSS-only build without private parsers).
+bin_has_http2_parser() {
+    local bin="$1"
+    [ -r "$bin" ] || return 1
+    if command -v go >/dev/null 2>&1; then
+        local modinfo=""
+        if modinfo="$(go version -m "$bin" 2>/dev/null)"; then
+            printf '%s\n' "$modinfo" | grep -Eq '^[[:space:]]*(dep|=>)[[:space:]]+github\.com/keploy/integrations([[:space:]]|$)' || return 1
+            grep -aFq 'github.com/keploy/integrations/pkg/http2' "$bin"
+            return $?
+        fi
+    fi
+    grep -aFq 'github.com/keploy/integrations/pkg/http2' "$bin"
+}
+
+# e9_check_http2_capability
+# Checks BOTH RECORD_BIN and REPLAY_BIN for the private Http2 parser before
+# running any E9 HTTP/2 leg.
+#   returns 0 -> both binaries have the Http2 parser; run E9a-E9e
+#   returns 2 -> at least one binary lacks it and E9_REQUIRE_HTTP2=0 (non-push);
+#                emits ::notice:: naming which binary lacks it, skip E9a-E9e
+#   returns 1 -> at least one binary lacks it and E9_REQUIRE_HTTP2=1 (or push);
+#                calls fail() so the lane fails closed
+e9_check_http2_capability() {
+    local rec_has=0 rep_has=0
+    bin_has_http2_parser "$RECORD_BIN" && rec_has=1
+    bin_has_http2_parser "$REPLAY_BIN" && rep_has=1
+
+    if [ "$rec_has" -eq 1 ] && [ "$rep_has" -eq 1 ]; then
+        return 0
+    fi
+
+    local missing_desc=""
+    if [ "$rec_has" -eq 0 ] && [ "$rep_has" -eq 0 ]; then
+        missing_desc="both RECORD_BIN ($RECORD_BIN, version=${RECORD_VER:-unknown}) and REPLAY_BIN ($REPLAY_BIN, version=${REPLAY_VER:-unknown})"
+    elif [ "$rec_has" -eq 0 ]; then
+        missing_desc="RECORD_BIN ($RECORD_BIN, version=${RECORD_VER:-unknown})"
+    else
+        missing_desc="REPLAY_BIN ($REPLAY_BIN, version=${REPLAY_VER:-unknown})"
+    fi
+
+    if [ "$E9_REQUIRE_HTTP2" = "1" ] || { [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ]; }; then
+        fail "E9: private Http2 parser required (E9_REQUIRE_HTTP2=$E9_REQUIRE_HTTP2) but missing in $missing_desc"
+        return 1
+    fi
+
+    echo "::notice::E9: private Http2 parser missing in $missing_desc (OSS-only build without private parsers); skipping E9a-E9d (and E9e)"
+    return 2
+}
+
 h2_check_hello_record() {
     local label="$1" i got
     for i in 1 2; do
@@ -455,6 +507,14 @@ run_http2_after_head_legs() {
         return 1
     }
 
+    local h2_cap_rc=0
+    e9_check_http2_capability || h2_cap_rc=$?
+    if [ "$h2_cap_rc" -eq 2 ]; then
+        return 0
+    elif [ "$h2_cap_rc" -ne 0 ]; then
+        return 1
+    fi
+
     local p
     for p in "$H2_APP" "$H2C_DEP" "$H2_TLS_DEP"; do
         if listening "$p"; then
@@ -481,17 +541,12 @@ run_http2_after_head_legs() {
     h2_record_scenario "E9a" "$H2C_DEP" "$h2c_dep_cmd" "$h2c_app_rec" 4 0
     local e9a_mocks="keploy/test-set-0/mocks.yaml"
 
-    # Detect an OSS-only build without keploy/integrations' HTTP/2 parser
-    # (e.g., fork PRs where setup-private-parsers is skipped). Never silently
-    # skip on push/main or when E9_REQUIRE_HTTP2=1.
+    # Both binaries passed e9_check_http2_capability above, so missing
+    # kind: Http2 mocks here is always a real recording regression.
     if [ -f "$e9a_mocks" ] && ! grep -qs '^kind: Http2' "$e9a_mocks"; then
-        if [ "$E9_REQUIRE_HTTP2" = "1" ] || { [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ]; }; then
-            fail "E9a: no kind: Http2 mock recorded — private HTTP/2 parser missing in this build"
-            cat "$e9a_mocks"
-            return 1
-        fi
-        echo "::notice::E9: recorder has no Http2 parser compiled in (OSS-only build without private parsers); skipping E9a-E9d"
-        return 0
+        fail "E9a: no kind: Http2 mock recorded despite private HTTP/2 parser compiled into RECORD_BIN"
+        cat "$e9a_mocks"
+        return 1
     fi
 
     h2_check_recorded_watch_mock "E9a" "$e9a_mocks" "http"
