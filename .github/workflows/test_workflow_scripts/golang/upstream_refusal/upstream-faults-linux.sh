@@ -19,19 +19,23 @@
 #      HttpFault mock, naming the kind, and the four fault tests fail; none is
 #      served the recorded head as a whole answer.
 #   5. keploy record stopped while the application holds a call open (a long
-#      poll the upstream never answers, its client's timeout far off): the
-#      stop closes it, which is no fault, so none is recorded and no fault
-#      note is said, while the /ok call made before it is recorded.
+#      poll the upstream never answers, its client's timeout far off): keploy
+#      records the /ok call and records the held call as one HttpFault mock
+#      with fault {kind: timeout, open_at_stop: true} (no app_ended_first, no
+#      after_head, no body_bytes, no response) and says its fault note once;
+#      keploy test with the upstream gone then passes /call/ok while holding
+#      /held open (never answering 502) and names the open-at-stop fault.
 #   6-8. keploy mock record, the same held call, ended three ways: stopped by
 #      SIGINT, stopped by --record-timer, and the command exiting on its own
-#      (its /exit) with the call still open. Each is the run's end, not the
-#      application giving up: no fault is recorded and no note is said, and
-#      the /ok call is recorded. A stop's leg also fails if keploy could not
-#      tell the agent the stop had begun.
+#      (its /exit) with the call still open. Each records /ok and one
+#      open_at_stop timeout HttpFault mock (no app_ended_first, no after_head,
+#      no body_bytes, no response) and says the fault note once. A stop's leg
+#      also fails if keploy could not tell the agent the stop had begun.
 #   9-10. As 6 and 7, with a graceful application: the stop signal cancels
 #      its held call, so its client closes the connection while the process
 #      still runs, then it exits. Only keploy's notice that the stop began
-#      tells the agent that close is the stop's: no fault is recorded.
+#      tells the agent that close is the stop's rather than the application
+#      giving up: recorded with open_at_stop: true (and no app_ended_first).
 #   11-13. keploy mock record of a command whose client gives up on calls the
 #      upstream never answers while the command runs on: curl --max-time 1
 #      (curl closes the connection, then exits at once), a Go client that
@@ -239,6 +243,92 @@ if [ -n "$OLD_BIN" ]; then
     [ "$FAIL" -eq "$before" ] || show old.log
 fi
 
+# check_open_at_stop_mock LEG MOCKS LOG: asserts MOCKS holds exactly one
+# HttpFault mock for /held with fault {kind: timeout, open_at_stop: true} and
+# no app_ended_first, after_head, body_bytes, or recorded response, and LOG
+# logged the fault note once with the open-at-stop description.
+check_open_at_stop_mock() {
+    local leg="$1" mocks="$2" log="$3" err got
+    err="$(python3 - "$mocks" <<'PY'
+import re, sys
+
+path = sys.argv[1]
+try:
+    text = open(path).read()
+except OSError as exc:
+    print(f"cannot read {path}: {exc}")
+    sys.exit(1)
+
+docs = [d for d in re.split(r"(?m)^---\s*$", text) if d.strip()]
+fault_docs = [d for d in docs if re.search(r"(?m)^kind:\s*HttpFault\s*$", d)]
+if len(fault_docs) != 1:
+    print(f"wrote {len(fault_docs)} HttpFault mocks, want exactly 1")
+    sys.exit(1)
+
+doc = fault_docs[0]
+
+def extract_section(doc_text, parent_key):
+    lines = doc_text.splitlines()
+    out = {}
+    in_sec = False
+    sec_ind = None
+    for line in lines:
+        if not in_sec:
+            m = re.match(rf"^(\s*){re.escape(parent_key)}:\s*$", line)
+            if m:
+                in_sec = True
+                sec_ind = len(m.group(1))
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        if ind <= sec_ind:
+            break
+        m = re.match(r"^\s*([A-Za-z0-9_]+):\s*(.*)$", line)
+        if m and ind == sec_ind + 4 or (m and m.group(1) not in out):
+            # Capture direct children (at minimum indent inside this block).
+            out.setdefault("_min_ind", ind)
+            if ind == out["_min_ind"]:
+                out[m.group(1)] = m.group(2).strip().strip("'\"")
+    out.pop("_min_ind", None)
+    return out
+
+req = extract_section(doc, "req")
+resp = extract_section(doc, "resp")
+fault = extract_section(doc, "fault")
+
+problems = []
+if "/held" not in req.get("url", ""):
+    problems.append(f"req.url={req.get('url', '')!r}, want /held")
+if fault.get("kind") != "timeout":
+    problems.append(f"fault.kind={fault.get('kind')!r}, want 'timeout'")
+if fault.get("open_at_stop") != "true":
+    problems.append(f"fault.open_at_stop={fault.get('open_at_stop')!r}, want 'true'")
+if fault.get("app_ended_first") in ("true", "True"):
+    problems.append("fault.app_ended_first is true, want absent/false")
+if fault.get("after_head") in ("true", "True"):
+    problems.append("fault.after_head is true, want absent/false")
+if "body_bytes" in fault and fault["body_bytes"] not in ("", "0"):
+    problems.append(f"fault.body_bytes={fault['body_bytes']!r}, want absent")
+if "body_bytes" in fault:
+    problems.append(f"unexpected fault.body_bytes={fault['body_bytes']!r} on no-head open_at_stop mock")
+if resp.get("status_code") not in (None, "", "0"):
+    problems.append(f"resp.status_code={resp.get('status_code')!r}, want absent/0")
+if resp.get("body") not in (None, ""):
+    problems.append(f"resp.body={resp.get('body')!r}, want absent/empty")
+
+if problems:
+    print("; ".join(problems))
+    sys.exit(1)
+PY
+    )" || fail "$leg: open_at_stop HttpFault mock shape mismatch: $err"
+
+    got=$(grep -c 'keploy now records a call that ended in a fault' "$log" 2>/dev/null)
+    [ "${got:-0}" = 1 ] || fail "$leg: keploy said its fault note ${got:-0} times for an open-at-stop call, want once"
+    grep -q 'open when the recording stopped: no answer, held until the application closed' "$log" 2>/dev/null || \
+        fail "$leg: log does not name the open-at-stop fault description"
+}
+
 echo "== 5. keploy record stopped with a call in flight =="
 before=$FAIL
 mkdir -p "$WORK/stop" && cd "$WORK/stop" || exit 1
@@ -251,6 +341,12 @@ sudo env PATH="$PATH" "${SUDO_ENV[@]}" HELD_CALL=1 "$RECORD_BIN" record -c "$WOR
 REC_PID=$!
 wait_listen "$APP" "$REC_PID" || { echo "::error::the app did not start under keploy record"; tail -30 held_record.log; exit 1; }
 curl -s --max-time 30 "http://$APP/call/ok" > /dev/null
+n=0
+for _ in $(seq 1 300); do
+    n=$(find keploy/test-set-0/tests -maxdepth 1 -name '*.yaml' -size +0c 2>/dev/null | wc -l)
+    [ "$n" -ge 1 ] && break
+    sleep 0.1
+done
 held=0
 for _ in $(seq 1 300); do
     grep -q 'upstream: holding /held' held_upstream.log && held=1 && break
@@ -264,14 +360,34 @@ sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null
 if grep -q 'held call: timeout' held_record.log; then
     fail "5: the application's own client gave up on the held call, so this proves nothing"
 fi
-grep -q '/ok' keploy/test-set-0/mocks.yaml 2>/dev/null || fail "5: keploy record did not record the /ok call, so a recording with no fault proves nothing"
-got=$(grep -c '^kind: HttpFault$' keploy/test-set-0/mocks.yaml 2>/dev/null)
-[ "${got:-0}" = 0 ] || fail "5: keploy record wrote $got fault mocks for a call its own stop cut, want none"
-if grep -q 'keploy now records a call that ended in a fault' held_record.log; then
-    fail "5: keploy record said its fault note for a call its own stop cut"
+[ "$n" -eq 1 ] || fail "5: keploy record wrote $n test cases, want 1 (/call/ok)"
+grep -q '/ok' keploy/test-set-0/mocks.yaml 2>/dev/null || fail "5: keploy record did not record the /ok call, so this proves nothing"
+check_open_at_stop_mock 5 keploy/test-set-0/mocks.yaml held_record.log
+# Replay with the upstream gone: /call/ok must pass and /held must be held open
+# via the open_at_stop fault mock rather than answered with 502.
+runs=$(find keploy/reports -maxdepth 1 -name 'test-run-*' 2>/dev/null | wc -l)
+# shellcheck disable=SC2024
+sudo env PATH="$PATH" "${SUDO_ENV[@]}" HELD_CALL=1 "$REPLAY_BIN" test -c "$WORK/faults -app $APP $UP" --delay 3 \
+    --generateGithubActions=false --disable-tele > held_test.log 2>&1 < /dev/null
+sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null
+if [ "$(find keploy/reports -maxdepth 1 -name 'test-run-*' 2>/dev/null | wc -l)" -le "$runs" ]; then
+    fail "5: keploy test wrote no report when replaying open-at-stop recording"
+else
+    held_report="$(ls -1d keploy/reports/test-run-* | sort -V | tail -n1)/test-set-0-report.yaml"
+    if ! grep -q 'status: PASSED' "$held_report" 2>/dev/null; then
+        fail "5: keploy test of /call/ok did not pass alongside held open_at_stop call"
+    fi
 fi
-[ "$FAIL" -eq "$before" ] || { grep -n 'fault' keploy/test-set-0/mocks.yaml | head -20; tail -40 held_record.log; }
-cp held_upstream.log held_record.log "$WORK/" 2>/dev/null
+grep -q "served a mock's fault.*open when the recording stopped: no answer, held until the application closed, as recorded" held_test.log || \
+    fail "5: keploy test did not report serving the open_at_stop fault for /held"
+if grep -q 'held call: answered' held_test.log; then
+    fail "5: replay answered /held (e.g. 502) instead of holding it open"
+fi
+if grep -q 'held call: timeout' held_test.log; then
+    fail "5: /held timed out during short replay"
+fi
+[ "$FAIL" -eq "$before" ] || { grep -n -A 8 'fault:' keploy/test-set-0/mocks.yaml | head -30; tail -40 held_record.log; tail -40 held_test.log; }
+cp held_upstream.log held_record.log held_test.log "$WORK/" 2>/dev/null
 cd "$WORK" || exit 1
 
 # mock_record_held LEG HOW [graceful]: keploy mock record of the application
@@ -326,13 +442,9 @@ mock_record_held() {
         fail "$leg: keploy mock record could not tell the agent its stop had begun"
     fi
     mocks=keploy/held/mocks.yaml
-    grep -q '/ok' "$mocks" 2>/dev/null || fail "$leg: keploy mock record did not record the /ok call, so a recording with no fault proves nothing"
-    got=$(grep -c '^kind: HttpFault$' "$mocks" 2>/dev/null)
-    [ "${got:-0}" = 0 ] || fail "$leg: keploy mock record wrote $got fault mocks for a call the run's end cut, want none"
-    if grep -q 'keploy now records a call that ended in a fault' record.log; then
-        fail "$leg: keploy mock record said its fault note for a call the run's end cut"
-    fi
-    [ "$FAIL" -eq "$before" ] || { grep -n 'fault' "$mocks" | head -20; tail -40 record.log; }
+    grep -q '/ok' "$mocks" 2>/dev/null || fail "$leg: keploy mock record did not record the /ok call, so this proves nothing"
+    check_open_at_stop_mock "$leg" "$mocks" record.log
+    [ "$FAIL" -eq "$before" ] || { grep -n -A 8 'fault:' "$mocks" | head -30; tail -40 record.log; }
     cp upstream.log "$WORK/$dir-upstream.log" 2>/dev/null
     cp record.log "$WORK/$dir-record.log" 2>/dev/null
     cd "$WORK" || exit 1
@@ -351,7 +463,9 @@ mock_record_held 10 timer graceful
 # however soon the client exits after.
 GAVE_UP=8
 # mock_kind MOCKS TAG: the kind of the mock whose request names TAG, with
-# "/timeout" when its fault is a timeout, or "-" when no mock names TAG.
+# "/timeout" when its fault is a timeout (and "/open_at_stop" if open_at_stop
+# is set, so gave-up legs fail if misclassified as open_at_stop), or "-" when
+# no mock names TAG.
 mock_kind() {
     [ -f "$1" ] || { printf '%s\n' -; return; }
     awk -v tag="$2" 'BEGIN { RS = "\n---\n"; out = "-" }
@@ -359,6 +473,7 @@ mock_kind() {
             out = "?"
             if (match($0, /(^|\n)kind: [A-Za-z]+/)) { out = substr($0, RSTART, RLENGTH); sub(/^\n?kind: /, "", out) }
             if ($0 ~ /\n +kind: timeout(\n|$)/) out = out "/timeout"
+            if ($0 ~ /\n +open_at_stop: true(\n|$)/) out = out "/open_at_stop"
             exit
         }
         END { print out }' "$1"
