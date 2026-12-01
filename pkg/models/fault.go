@@ -550,6 +550,9 @@ func (m *Mock) validateHTTP2AfterHeadFault() error {
 			return fmt.Errorf("HTTP/2 open_at_stop after_head rejects gRPC response content-type %q", v)
 		}
 	}
+	if len(resp.Trailers) > 0 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head cannot carry response trailers")
+	}
 	if f.BodyBytes < 0 {
 		return fmt.Errorf("HTTP/2 open_at_stop after_head body_bytes %d cannot be negative", f.BodyBytes)
 	}
@@ -559,6 +562,8 @@ func (m *Mock) validateHTTP2AfterHeadFault() error {
 	if f.BodyBytes == 0 && len(resp.Body) > 0 {
 		return fmt.Errorf("HTTP/2 open_at_stop after_head with body_bytes 0 must carry zero recorded body bytes, got %d", len(resp.Body))
 	}
+	var seenCL bool
+	var clVal int64
 	for k, v := range resp.Headers {
 		if !strings.EqualFold(k, "content-length") {
 			continue
@@ -567,6 +572,11 @@ func (m *Mock) validateHTTP2AfterHeadFault() error {
 		if err != nil || cl <= 0 {
 			return fmt.Errorf("HTTP/2 open_at_stop after_head has non-positive or invalid Content-Length %q", v)
 		}
+		if seenCL && cl != clVal {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head has conflicting Content-Length headers (%d vs %d)", clVal, cl)
+		}
+		seenCL = true
+		clVal = cl
 		if f.BodyBytes >= cl {
 			return fmt.Errorf("HTTP/2 open_at_stop after_head body_bytes %d meets or exceeds Content-Length %d", f.BodyBytes, cl)
 		}
