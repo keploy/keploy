@@ -119,12 +119,12 @@ func TestWaitForGRPCServing_AGRPCServerOverTLSAnswers(t *testing.T) {
 	}
 }
 
-// A TLS 1.2 server that requires a client certificate refuses the probe's
-// handshake with an alert: it answered, it is listening. Mutation: drop the
-// "remote error" arm of grpcAnswersTLS.
+// A server that refuses the probe's handshake with an alert before it sends
+// a certificate (here: it speaks no h2, so ALPN fails) answered: it is
+// listening. Mutation: drop the "remote error" arm of grpcAnswersTLS.
 func TestGRPCAnswersTLS_AnAlertIsAnAnswer(t *testing.T) {
 	srv := httptest.NewUnstartedServer(nil)
-	srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, MaxVersion: tls.VersionTLS12, NextProtos: []string{"h2"}}
+	srv.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	if err := grpcAnswersTLS(context.Background(), srv.Listener.Addr().String()); err != nil {
@@ -134,6 +134,20 @@ func TestGRPCAnswersTLS_AnAlertIsAnAnswer(t *testing.T) {
 	host, port := acceptOnlyListener(t)
 	if err := grpcAnswersTLS(context.Background(), net.JoinHostPort(host, port)); err == nil {
 		t.Fatal("a connection closed unanswered counted as a TLS answer")
+	}
+}
+
+// A server whose certificate the probe cannot verify (self-signed, as a
+// replay's app often is) sent one: it answered. The probe verifies, it does
+// not skip verification, and an untrusted certificate is still an answer.
+// Mutation: drop the CertificateVerificationError arm.
+func TestGRPCAnswersTLS_AnUnverifiableCertificateIsAnAnswer(t *testing.T) {
+	srv := httptest.NewUnstartedServer(nil)
+	srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	if err := grpcAnswersTLS(context.Background(), srv.Listener.Addr().String()); err != nil {
+		t.Fatalf("a server with a self-signed certificate is not counted as answering: %v", err)
 	}
 }
 

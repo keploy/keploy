@@ -856,13 +856,15 @@ func grpcAnswers(ctx context.Context, addr string) error {
 }
 
 // grpcAnswersTLS opens a TLS connection to addr. A handshake that completes,
-// an alert the server sends (crypto/tls reports one received as a
-// *net.OpError whose Op is "remote error": a server that requires a client
-// certificate under TLS 1.2 refuses the handshake so), or a reply that is no
-// TLS record at all is a server answering; a connection closed or reset with
-// nothing said (Docker's userland proxy with nothing listening behind it) is
-// not. The certificate is not verified: this is a readiness probe, it sends
-// no data.
+// a certificate it cannot verify (the server sent one: it is listening; a
+// replay's app commonly serves a self-signed or private-CA certificate), an
+// alert the server sends (crypto/tls reports one received as a *net.OpError
+// whose Op is "remote error": a server that requires a client certificate
+// under TLS 1.2 refuses the handshake so), or a reply that is no TLS record
+// at all is a server answering; a connection closed or reset with nothing
+// said (Docker's userland proxy with nothing listening behind it) is not.
+// Verification stays on: the probe sends no data, and whether the
+// certificate is trusted is not what it asks.
 func grpcAnswersTLS(ctx context.Context, addr string) error {
 	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
 	defer cancel()
@@ -870,13 +872,15 @@ func grpcAnswersTLS(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	conn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}) //nolint:gosec // readiness probe: no data is sent, only whether the server answers
+	host, _, _ := net.SplitHostPort(addr)
+	conn := tls.Client(raw, &tls.Config{ServerName: host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
 	defer func() { _ = conn.Close() }()
 	err = conn.HandshakeContext(dctx)
 	var alert *net.OpError
 	var notTLS tls.RecordHeaderError
+	var unverified *tls.CertificateVerificationError
 	switch {
-	case err == nil, errors.As(err, &alert) && alert.Op == "remote error", errors.As(err, &notTLS):
+	case err == nil, errors.As(err, &unverified), errors.As(err, &alert) && alert.Op == "remote error", errors.As(err, &notTLS):
 		return nil
 	}
 	return err
