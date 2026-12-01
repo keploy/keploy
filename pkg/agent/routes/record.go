@@ -514,6 +514,10 @@ func (a *Agent) HandlePcapStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming not supported by transport", http.StatusInternalServerError)
 		return
 	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -544,6 +548,10 @@ func (a *Agent) HandleKeylogStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported by transport", http.StatusInternalServerError)
+		return
+	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

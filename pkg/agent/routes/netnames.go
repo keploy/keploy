@@ -43,6 +43,10 @@ func (a *Agent) HandleNetworkNamesAsk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the agent cannot stream its asks for a name list", http.StatusInternalServerError)
 		return
 	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()

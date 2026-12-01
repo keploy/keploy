@@ -1953,4 +1953,52 @@ func TestStartAgentServer_UnannouncedShutdownPreservesComposeRecreate(t *testing
 			t.Fatalf("unexpected shutdown timeout error: %v", logs.All())
 		}
 	})
+
+	t.Run("streaming nonCaptureContext handlers reject late requests with 503 once stopping", func(t *testing.T) {
+		lc := &serverLifecycle{
+			stopping:     make(chan struct{}),
+			frameEnding:  make(chan struct{}),
+			frameStreams: newStreamClients(),
+		}
+		close(lc.stopping)
+		stoppingCtx := context.WithValue(context.Background(), serverLifecycleKey{}, lc)
+
+		a := &Agent{logger: zap.NewNop(), netNames: netnames.New()}
+		for _, tc := range []struct {
+			name    string
+			path    string
+			handler http.HandlerFunc
+		}{
+			{"HandleNetworkNamesAsk", "/agent/dns/names/ask?after=0", a.HandleNetworkNamesAsk},
+			{"HandlePcapStream", "/agent/pcap/traffic", a.HandlePcapStream},
+			{"HandleKeylogStream", "/agent/pcap/keylog", a.HandleKeylogStream},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req, err := http.NewRequestWithContext(stoppingCtx, http.MethodGet, "http://127.0.0.1"+tc.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := newFlushableRecorder()
+				tc.handler(rec, req)
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("%s on stopping server answered %d, want 503", tc.name, rec.Code)
+				}
+			})
+		}
+	})
 }
+
+type flushableRecorder struct {
+	header http.Header
+	Code   int
+	buf    strings.Builder
+}
+
+func newFlushableRecorder() *flushableRecorder {
+	return &flushableRecorder{header: make(http.Header)}
+}
+
+func (f *flushableRecorder) Header() http.Header         { return f.header }
+func (f *flushableRecorder) WriteHeader(code int)        { f.Code = code }
+func (f *flushableRecorder) Write(p []byte) (int, error) { return f.buf.Write(p) }
+func (f *flushableRecorder) Flush()                      {}
