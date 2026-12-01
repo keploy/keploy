@@ -191,7 +191,8 @@ func (h *Hooks) CaptureLosses() models.CaptureLosses {
 	out := append(h.appConnLosses(), h.unixLosses()...)
 	out = append(out, h.udpLosses()...)
 	out = append(out, h.unseenLosses()...)
-	return append(out, h.skipLosses()...)
+	out = append(out, h.skipLosses()...)
+	return append(out, h.dnsSlotOverflowLosses()...)
 }
 
 // appConnLosses are the application connections lost before the proxy got

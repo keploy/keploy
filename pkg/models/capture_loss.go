@@ -295,6 +295,11 @@ const (
 	// any more). What names the latest such connection by its ports and its
 	// peer's address.
 	CaptureLossUnseenConnection CaptureLossKind = "connection_unseen"
+	// CaptureLossDNSSlotOverflow: UDP DNS queries were refused (EPERM) by the
+	// eBPF hook because more than 16 distinct nameservers were queried during
+	// the agent's lifetime (the bounded per-nameserver slot pool fails closed
+	// rather than SNATing replies to a wrong nameserver).
+	CaptureLossDNSSlotOverflow CaptureLossKind = "dns_slot_overflow"
 )
 
 // AppBytesUntoldRemedy is what to do about a close of the proxy's that
@@ -1066,7 +1071,7 @@ func (k CaptureLossKind) namesNoHost() bool {
 		CaptureLossUnclassified, CaptureLossAppSubtreeUntracked, CaptureLossProcessUnshimmed, CaptureLossAgentStartedAgain,
 		CaptureLossUnixSocket, CaptureLossUnixUnseen, CaptureLossListenerDropped,
 		CaptureLossAppConnLost, CaptureLossUnpairedConn, CaptureLossAppBytesLost, CaptureLossAppBytesUntold, CaptureLossUDPReply, CaptureLossSTARTTLS,
-		CaptureLossParserStall, CaptureLossDropped, CaptureLossUnseenConnection:
+		CaptureLossParserStall, CaptureLossDropped, CaptureLossUnseenConnection, CaptureLossDNSSlotOverflow:
 		return true
 	}
 	return false
@@ -1103,6 +1108,8 @@ func captureLossText(c CaptureLoss) string {
 		return fmt.Sprintf("keploy's proxy closed %d connection(s) this test used, and keploy cannot tell whether bytes the application had written to them were still on their way, so whether a call of this test was lost cannot be told", c.Count)
 	case CaptureLossAppConnLost:
 		return fmt.Sprintf("%d connection(s) of the application's to keploy's proxy closed before the proxy received them, so what they carried was neither recorded nor mocked", c.Count)
+	case CaptureLossDNSSlotOverflow:
+		return fmt.Sprintf("%d DNS queries refused: more than 16 distinct nameservers", c.Count)
 	case CaptureLossRealUncaptured:
 		return fmt.Sprintf("keploy could neither capture nor relay as real %d connection(s) to a mock.real destination's address", c.Count)
 	case CaptureLossTLSAbandoned:
