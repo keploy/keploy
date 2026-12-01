@@ -395,6 +395,12 @@ type MockMismatchReport struct {
 	// ID that classified this miss when no background recording answered it;
 	// "" for a recording-matched background miss or a non-background miss.
 	BackgroundRule string
+	// MatchBody carries the live request's bounded canonical body (and $db for
+	// MongoDB) solely for in-process declared-background miss classification
+	// (SetBackgroundMissClassifier). Never serialized, never copied to
+	// UnmatchedCall, never part of CLI dedupe keys, and cleared by the proxy
+	// immediately after classification.
+	MatchBody string `json:"-" yaml:"-" bson:"-"`
 	// BackgroundBound, of a Background miss, names each place at which the
 	// call differs from its background recording only by a value the call's
 	// own test bound before it (BackgroundBinding). Empty when the call is
@@ -511,6 +517,23 @@ type MockMismatchReport struct {
 	// ClosestMock is the recording that answered, and the note names the
 	// earlier one, for information only.
 	Repeat *RepeatNote
+}
+
+// SetMatchBody sets the ephemeral canonical request body used solely for
+// in-process declared-background miss classification.
+func (r *MockMismatchReport) SetMatchBody(body string) {
+	if r != nil {
+		r.MatchBody = body
+	}
+}
+
+// GetMatchBody returns the ephemeral canonical request body attached for
+// in-process declared-background miss classification.
+func (r *MockMismatchReport) GetMatchBody() string {
+	if r == nil {
+		return ""
+	}
+	return r.MatchBody
 }
 
 // RoundMark is where a call was when its first read of the round was made

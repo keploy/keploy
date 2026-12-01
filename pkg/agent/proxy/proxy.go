@@ -7501,33 +7501,47 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	// Never overrides answered calls, trailing calls, another test's owned
 	// recording, an open test's own extra call, empty no-request closes, or a
 	// miss whose closest mock is the open test's own recording (Row A).
-	if r := proxyErr.MismatchReport; r != nil &&
-		r.Answer == "" &&
-		!r.Background &&
-		r.TrailsOf == "" &&
-		!r.NotOwned &&
-		r.MatchPhase != models.MatchPhaseNoRequest &&
-		r.MissKind != models.MissExtraCall {
-		closestIsOwnTest := r.ClosestMock != "" && !r.ClosestOnAnotherRoute && (m == nil || !m.isBackgroundMockName(r.ClosestMock))
-		if !closestIsOwnTest {
-			forMatch := *r
-			if forMatch.ClosestMock != "" && !forMatch.ClosestOnAnotherRoute {
-				// ClosestMock is a background recording (verified above);
-				// clear it on the classifier input copy so the classifier's
-				// own Row-A guard allows it while the stamped report keeps
-				// ClosestMock intact.
-				forMatch.ClosestMock = ""
+	// MatchBody is always cleared on the stored copy immediately after
+	// classification (whether classified, unclassified, or guarded) so live
+	// request bodies are never retained or forwarded past the classifier.
+	if r := proxyErr.MismatchReport; r != nil {
+		var ruleID string
+		var nextStepsChanged bool
+		var newNextSteps string
+		if r.Answer == "" &&
+			!r.Background &&
+			r.TrailsOf == "" &&
+			!r.NotOwned &&
+			r.MatchPhase != models.MatchPhaseNoRequest &&
+			r.MissKind != models.MissExtraCall {
+			closestIsOwnTest := r.ClosestMock != "" && !r.ClosestOnAnotherRoute && (m == nil || !m.isBackgroundMockName(r.ClosestMock))
+			if !closestIsOwnTest {
+				forMatch := *r
+				if forMatch.ClosestMock != "" && !forMatch.ClosestOnAnotherRoute {
+					// ClosestMock is a background recording (verified above);
+					// clear it on the classifier input copy so the classifier's
+					// own Row-A guard allows it while the stamped report keeps
+					// ClosestMock intact.
+					forMatch.ClosestMock = ""
+				}
+				if id := p.classifyDeclaredBackground(&forMatch); id != "" {
+					ruleID = id
+				} else if forMatch.NextSteps != r.NextSteps {
+					nextStepsChanged = true
+					newNextSteps = forMatch.NextSteps
+				}
 			}
-			if ruleID := p.classifyDeclaredBackground(&forMatch); ruleID != "" {
-				stamped := *r
+		}
+		if ruleID != "" || nextStepsChanged || r.MatchBody != "" {
+			stamped := *r
+			stamped.MatchBody = ""
+			if ruleID != "" {
 				stamped.Background = true
 				stamped.BackgroundRule = ruleID
-				proxyErr.MismatchReport = &stamped
-			} else if forMatch.NextSteps != r.NextSteps {
-				stamped := *r
-				stamped.NextSteps = forMatch.NextSteps
-				proxyErr.MismatchReport = &stamped
+			} else if nextStepsChanged {
+				stamped.NextSteps = newNextSteps
 			}
+			proxyErr.MismatchReport = &stamped
 		}
 	}
 	// Single, protocol-agnostic mock-mismatch log. EVERY parser's MockOutgoing
