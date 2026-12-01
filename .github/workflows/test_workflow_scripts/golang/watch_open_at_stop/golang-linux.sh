@@ -910,13 +910,21 @@ if replay_expect_pass "E7" "e7-replay" "$E7_APP_CMD"; then
 fi
 check_no_race "E7"
 
+# ---------------------------------------------------------------------------
+# E9: HTTP/2 (h2c + TLS) watch held after its head + negatives (version-gated
+#     by E8_FIXED_IN=3.7.42).
+# ---------------------------------------------------------------------------
+# shellcheck source=./http2-after-head.sh
+source "$SRC/http2-after-head.sh" || exit 1
+run_http2_after_head_legs
+
 cd "$WORK" || true
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL check(s) failed"
     exit 1
 fi
 if [ "$E8_REC_FIXED" -eq 1 ] && [ "$E8_REP_FIXED" -eq 1 ]; then
-    echo "all E1-E8 checks passed"
+    echo "all E1-E9 checks passed"
 else
-    echo "all E1-E8 checks passed (E8/E8b asserted known behaviour for release before $E8_FIXED_IN)"
+    echo "all E1-E9 checks passed (E8/E9 asserted known behaviour for release before $E8_FIXED_IN)"
 fi
