@@ -59,6 +59,9 @@ func TestMain(m *testing.M) {
 	if arg := os.Getenv(bindMoveHelperEnv); arg != "" {
 		os.Exit(runBindMoveHelper(arg))
 	}
+	if arg := os.Getenv(dnsDualStackHelperEnv); arg != "" {
+		os.Exit(runDNSDualStackHelper(arg))
+	}
 	if os.Getenv(socketHelperEnv) == "1" {
 		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
 		if err != nil {

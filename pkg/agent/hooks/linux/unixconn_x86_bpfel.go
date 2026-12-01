@@ -24,6 +24,16 @@ const (
 	unixconnMapAppConnsOn                  = "app_conns_on"
 	unixconnMapAppPortInfo                 = "app_port_info"
 	unixconnMapBindEvents                  = "bind_events"
+	unixconnMapDnsNs4ToPort                = "dns_ns4_to_port"
+	unixconnMapDnsNs6ToPort                = "dns_ns6_to_port"
+	unixconnMapDnsPort4ToNs                = "dns_port4_to_ns"
+	unixconnMapDnsPort6ToNs                = "dns_port6_to_ns"
+	unixconnMapDnsRedirectedCookies        = "dns_redirected_cookies"
+	unixconnMapDnsSlotAlloc4               = "dns_slot_alloc4"
+	unixconnMapDnsSlotAlloc6               = "dns_slot_alloc6"
+	unixconnMapDnsSlotCredits              = "dns_slot_credits"
+	unixconnMapDnsSlotPorts4               = "dns_slot_ports4"
+	unixconnMapDnsSlotPorts6               = "dns_slot_ports6"
 	unixconnMapExcludedPids                = "excluded_pids"
 	unixconnMapKeployAgentExeMap           = "keploy_agent_exe_map"
 	unixconnMapKeployAgentKernelPidMap     = "keploy_agent_kernel_pid_map"
@@ -120,6 +130,16 @@ type unixconnMapSpecs struct {
 	AppConnsOn                  *ebpf.MapSpec `ebpf:"app_conns_on"`
 	AppPortInfo                 *ebpf.MapSpec `ebpf:"app_port_info"`
 	BindEvents                  *ebpf.MapSpec `ebpf:"bind_events"`
+	DnsNs4ToPort                *ebpf.MapSpec `ebpf:"dns_ns4_to_port"`
+	DnsNs6ToPort                *ebpf.MapSpec `ebpf:"dns_ns6_to_port"`
+	DnsPort4ToNs                *ebpf.MapSpec `ebpf:"dns_port4_to_ns"`
+	DnsPort6ToNs                *ebpf.MapSpec `ebpf:"dns_port6_to_ns"`
+	DnsRedirectedCookies        *ebpf.MapSpec `ebpf:"dns_redirected_cookies"`
+	DnsSlotAlloc4               *ebpf.MapSpec `ebpf:"dns_slot_alloc4"`
+	DnsSlotAlloc6               *ebpf.MapSpec `ebpf:"dns_slot_alloc6"`
+	DnsSlotCredits              *ebpf.MapSpec `ebpf:"dns_slot_credits"`
+	DnsSlotPorts4               *ebpf.MapSpec `ebpf:"dns_slot_ports4"`
+	DnsSlotPorts6               *ebpf.MapSpec `ebpf:"dns_slot_ports6"`
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
 	KeployAgentExeMap           *ebpf.MapSpec `ebpf:"keploy_agent_exe_map"`
 	KeployAgentKernelPidMap     *ebpf.MapSpec `ebpf:"keploy_agent_kernel_pid_map"`
@@ -176,6 +196,16 @@ type unixconnMaps struct {
 	AppConnsOn                  *ebpf.Map `ebpf:"app_conns_on"`
 	AppPortInfo                 *ebpf.Map `ebpf:"app_port_info"`
 	BindEvents                  *ebpf.Map `ebpf:"bind_events"`
+	DnsNs4ToPort                *ebpf.Map `ebpf:"dns_ns4_to_port"`
+	DnsNs6ToPort                *ebpf.Map `ebpf:"dns_ns6_to_port"`
+	DnsPort4ToNs                *ebpf.Map `ebpf:"dns_port4_to_ns"`
+	DnsPort6ToNs                *ebpf.Map `ebpf:"dns_port6_to_ns"`
+	DnsRedirectedCookies        *ebpf.Map `ebpf:"dns_redirected_cookies"`
+	DnsSlotAlloc4               *ebpf.Map `ebpf:"dns_slot_alloc4"`
+	DnsSlotAlloc6               *ebpf.Map `ebpf:"dns_slot_alloc6"`
+	DnsSlotCredits              *ebpf.Map `ebpf:"dns_slot_credits"`
+	DnsSlotPorts4               *ebpf.Map `ebpf:"dns_slot_ports4"`
+	DnsSlotPorts6               *ebpf.Map `ebpf:"dns_slot_ports6"`
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
 	KeployAgentExeMap           *ebpf.Map `ebpf:"keploy_agent_exe_map"`
 	KeployAgentKernelPidMap     *ebpf.Map `ebpf:"keploy_agent_kernel_pid_map"`
@@ -208,6 +238,16 @@ func (m *unixconnMaps) Close() error {
 		m.AppConnsOn,
 		m.AppPortInfo,
 		m.BindEvents,
+		m.DnsNs4ToPort,
+		m.DnsNs6ToPort,
+		m.DnsPort4ToNs,
+		m.DnsPort6ToNs,
+		m.DnsRedirectedCookies,
+		m.DnsSlotAlloc4,
+		m.DnsSlotAlloc6,
+		m.DnsSlotCredits,
+		m.DnsSlotPorts4,
+		m.DnsSlotPorts6,
 		m.ExcludedPids,
 		m.KeployAgentExeMap,
 		m.KeployAgentKernelPidMap,
