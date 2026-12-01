@@ -2899,7 +2899,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 
 	if r.config.CommandType == string(utils.DockerCompose) {
 
-		r.logger.Info("Waiting for keploy-agent to be ready for docker compose...", zap.String("Agent-uri", pkg.ShownAgentURI(r.config.AgentURI())))
+		r.logger.Info("Waiting for keploy-agent to be ready...", zap.String("Agent-uri", pkg.ShownAgentURI(r.config.AgentURI())))
 
 		runAppErrGrp.Go(func() error {
 			runAppError = r.instrumentation.Run(runAppCtx, models.RunOptions{})
@@ -2933,7 +2933,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			stopReason = "the keploy-agent docker compose started did not come up"
+			stopReason = "the keploy-agent did not come up"
 			utils.LogError(r.logger, err, stopReason)
 			return fmt.Errorf("%s: %w", stopReason, err)
 		case appErr := <-appErrChan:

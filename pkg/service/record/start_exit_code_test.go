@@ -292,7 +292,7 @@ func TestStart_AComposeAgentWhoseStartStoppedFailsTheRun(t *testing.T) {
 	r := exitCodeRecorder(instr)
 	r.config.CommandType = string(utils.DockerCompose)
 	r.config.Agent.AgentURI = "http://" + addr + "/agent"
-	core, logs := observer.New(zapcore.ErrorLevel)
+	core, logs := observer.New(zapcore.InfoLevel)
 	r.logger = zap.New(core)
 
 	err, code := startForExitCode(t, ctx, r)
@@ -302,8 +302,16 @@ func TestStart_AComposeAgentWhoseStartStoppedFailsTheRun(t *testing.T) {
 	if instr.watched.Load() != 1 {
 		t.Fatalf("the agent's start was watched %d times, want once", instr.watched.Load())
 	}
-	if said := logs.FilterMessage("the keploy-agent docker compose started did not come up").Len(); said != 1 {
+	if waited := logs.FilterMessage("Waiting for keploy-agent to be ready...").Len(); waited != 1 {
+		t.Fatalf("waiting message said %d times; want mode-neutral message once", waited)
+	}
+	if said := logs.FilterMessage("the keploy-agent did not come up").Len(); said != 1 {
 		t.Fatalf("said %d times; want the stop's reason said once", said)
+	}
+	for _, entry := range logs.All() {
+		if strings.Contains(strings.ToLower(entry.Message), "docker compose") {
+			t.Fatalf("mode-neutral agent boot log must not mention docker compose: %q", entry.Message)
+		}
 	}
 	if refused := logs.FilterMessage("failed stopping keploy").Len(); refused != 0 {
 		t.Fatalf("the stop was refused %d times: it was given no reason", refused)
