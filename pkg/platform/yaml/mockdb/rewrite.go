@@ -91,7 +91,7 @@ type fileDoc struct {
 // the error decoding a parsed one. Either fails the whole test set, except for
 // the file's last document when the file ends part-way through a line
 // (yaml.MockReader.Unterminated): a write that was interrupted (the recorder
-// killed, the disk full; appendMock writes a large document in pieces) leaves
+// killed, the disk full; writeMockDoc writes a large document in pieces) leaves
 // exactly that, and losing that one mock must not fail every test in the set.
 //
 // Such a YAML document is never served. That it parses, or even decodes,
@@ -263,6 +263,13 @@ func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneB
 		// variables bound at this mock by others were written by
 		// PersistLearned, before any prune.
 		mergeLearned(mock, st, nil)
+		return true
+	}
+	// Session read-through mocks (deduplicated read-only cache-warming calls)
+	// may not be consumed in every batch or subset replay, so RemoveUnusedMocks
+	// must retain them for future cold-cache replays. Checked AFTER mergeLearned
+	// so noise learned on a consumed read-through mock is still persisted.
+	if mock.IsReadThrough() {
 		return true
 	}
 	// Preserve mocks written after replay start.
@@ -583,11 +590,11 @@ func forEachGobMockCut(root, path string, fn func(*models.Mock) error) (cut bool
 		// Clearing on READ (not just on write) also repairs the recordings
 		// already on disk (clearRuntimeOnly).
 		clearRuntimeOnly(&m)
-		// A fault mock is held as models.HTTPFault (gobKinded); it is an
-		// HTTP mock. One with no fault stays of that kind, which no parser
-		// takes: never served as a whole answer.
-		if m.Kind == models.HTTPFault && m.Spec.Fault != nil {
-			m.Kind = models.HTTP
+		// A fault mock is held under its fault kind (gobKinded): HttpFault
+		// is an HTTP mock, GrpcFault a gRPC one. One with no fault stays of
+		// that kind, which no parser takes: never served as a whole answer.
+		if base, ok := models.FaultBaseKind(m.Kind); ok && m.Spec.Fault != nil {
+			m.Kind = base
 		}
 		if err := fn(&m); err != nil {
 			return false, err
@@ -643,7 +650,7 @@ func newGobFileRewriter(root, gobPath string) (*gobFileRewriter, error) {
 }
 
 func (rw *gobFileRewriter) write(mock *models.Mock) error {
-	if err := rw.enc.Encode(gobKinded(mock)); err != nil {
+	if err := rw.enc.Encode(gobKinded(persisted(mock))); err != nil {
 		return fmt.Errorf("encode mock during gob rewrite: %w", err)
 	}
 	return nil

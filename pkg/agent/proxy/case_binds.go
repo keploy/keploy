@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -110,9 +111,9 @@ func (p *Proxy) setCaseBinds(test string, cases []models.ClientCase) {
 // read live's body, which then binds nothing at a place in it. A variable
 // it cannot bind is noted with why in the test's scope
 // (MockManager.NoteExactTest).
-func (p *Proxy) bindCase(live *models.HTTPReq, unread string) {
+func (p *Proxy) bindCase(live *models.HTTPReq, unread string, at time.Time) {
 	if bind := p.pairCase(live, unread); bind != nil {
-		bind(live, unread)
+		bind(live, unread, at)
 	}
 }
 
@@ -134,13 +135,13 @@ func atHead(rec *models.HTTPReq, place string) bool {
 // still coming, it binds the variables bound in its URL and headers
 // (atHead) and notes the others; called again once keploy has the body, it
 // binds those, and leaves the ones it bound.
-func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPReq, string) {
+func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPReq, string, time.Time) {
 	test, rec, binds, ok := p.caseBinds.pair(live, unread == "")
 	if !ok {
 		return nil
 	}
 	bound := make([]bool, len(binds))
-	return func(live *models.HTTPReq, unread string) {
+	return func(live *models.HTTPReq, unread string, at time.Time) {
 		m := p.getMockManager()
 		if m == nil {
 			return
@@ -150,12 +151,18 @@ func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPR
 				continue
 			}
 			value, why := "", "keploy could not read it: "+unread
+			var recLeaf, liveLeaf learn.Leaf
+			var whole bool
 			if unread == "" || atHead(rec.Req, b.Place) {
-				value, why = httpint.RequestPlace(rec.Req, live, b.Place, b.Recorded)
+				value, recLeaf, liveLeaf, whole, why = httpint.RequestPlaceLeaf(rec.Req, live, b.Place, b.Recorded)
 			}
 			if why == "" {
 				bound[i] = true
-				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place}
+				clockForm := ""
+				if whole && rec.Req != nil {
+					clockForm = p.learnTracker.TestClockBindForm(recLeaf, liveLeaf, rec.Req.Timestamp, at)
+				}
+				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place, ClockForm: clockForm}
 				if err := m.GiveExactTest(test, binding); err != nil {
 					p.warnCaseBind(test, rec.Name, b, err.Error())
 				}

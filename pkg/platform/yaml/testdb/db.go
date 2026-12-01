@@ -1035,21 +1035,231 @@ func (ts *TestYaml) claimName(tcsPath string, tc *models.TestCase) (string, erro
 	return "", fmt.Errorf("failed to allocate a unique testcase name after %d attempts (last candidate %q)", maxNameClaimAttempts, lastName)
 }
 
-// DeleteTests deletes the test cases testCaseIDs from the test set testSetID.
-// A test case whose file is already gone is deleted (the set does not hold
-// it), so asking again for one a call deleted before it failed part way is
-// not an error. It stops at the first test case it cannot delete.
-func (ts *TestYaml) DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error {
-	path := filepath.Join(ts.TcsPath, testSetID, "tests")
-	for _, testCaseID := range testCaseIDs {
-		err := yaml.DeleteRecordingFileF(ts.logger, ts.TcsPath, path, testCaseID, ts.Format)
+// PartialDeleteError is returned by DeleteTests when one or more test cases
+// could not be deleted. DeleteTests still attempts every requested test case:
+// Deleted holds the unique IDs that were removed (or were already absent),
+// Failed holds the unique IDs that could not be deleted, and Err joins every
+// underlying deletion error in input order.
+type PartialDeleteError struct {
+	Deleted []string
+	Failed  []string
+	Err     error
+}
+
+// Error returns the joined error string for every test case that could not be
+// deleted.
+func (e *PartialDeleteError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the joined underlying deletion errors so errors.Is and
+// errors.As match any individual failure.
+func (e *PartialDeleteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// DeletedTestCases returns a copy of the test case IDs deleted despite the
+// failure, allowing callers without a testdb import to inspect partial
+// deletions via errors.As on an interface.
+func (e *PartialDeleteError) DeletedTestCases() []string {
+	if e == nil || len(e.Deleted) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.Deleted...)
+}
+
+// FailedTestCases returns a copy of the test case IDs that could not be
+// deleted.
+func (e *PartialDeleteError) FailedTestCases() []string {
+	if e == nil || len(e.Failed) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.Failed...)
+}
+
+// isSinglePathSegment reports whether name is a single clean path segment with
+// no directory separators, traversal segments, or volume prefix, and the same
+// name on every OS: one that ends in a dot or a space is not, as Windows drops
+// those from a path's last element. There "test-1." names test-1's assets
+// folder (its file, test-1..yaml, stays another name), and "..." the set's
+// whole assets folder.
+func isSinglePathSegment(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\") || filepath.VolumeName(name) != "" {
+		return false
+	}
+	if last := name[len(name)-1]; last == '.' || last == ' ' {
+		return false
+	}
+	return filepath.Base(name) == name
+}
+
+// caseAssetsFolder says whether DeleteTests removes deleted test cases'
+// assets from assetsPath, a test set's assets folder, or why it deletes none
+// of the set's test cases. A folder there is removed from; none, or a file in
+// its place, holds no test case's assets. Anything else there (a link, a
+// Windows junction) is refused, wherever it leads: os.Root follows a link
+// that stays inside the recording, so a set's assets folder linked to another
+// set's would have the delete remove the assets of that set's test cases
+// while their files stay. Refused before any file is removed, so no test case
+// is left with its file gone and its assets kept.
+func (ts *TestYaml) caseAssetsFolder(assetsPath string) (bool, error) {
+	info, err := yaml.LstatInRecording(ts.TcsPath, assetsPath)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	case info.Mode().IsRegular():
+		return false, nil
+	case info.Mode().Type() == fs.ModeDir:
+		return true, nil
+	}
+	// A link that leads out of the recording is said as the recording says one.
+	if _, statErr := yaml.StatInRecording(ts.TcsPath, assetsPath); statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return false, statErr
+	}
+	kind := "a link"
+	if info.Mode()&fs.ModeSymlink == 0 {
+		kind = "neither a folder nor a file (" + info.Mode().Type().String() + ")"
+	}
+	return false, fmt.Errorf("the test set's assets folder %q is %s: keploy removes a deleted test case's assets only from the set's own assets folder, so it deletes no test case of the set; put a folder there in its place (a copy of what it leads to) and delete again", assetsPath, kind)
+}
+
+// caseFileFormats are the formats a set's test case file is read in, the
+// store's own first: the reader loads tests/<name>.yaml and tests/<name>.json
+// alike (a set mid-migration, or one a normalize wrote in the other format).
+func (ts *TestYaml) caseFileFormats() []yaml.Format {
+	if ts.Format == yaml.FormatJSON {
+		return []yaml.Format{yaml.FormatJSON, yaml.FormatYAML}
+	}
+	return []yaml.Format{yaml.FormatYAML, yaml.FormatJSON}
+}
+
+// deleteCaseFiles removes test case name's file from dir, a set's tests
+// folder, in every format the reader loads it from, so a deleted test case is
+// gone from the set whatever format it was kept in. It is fs.ErrNotExist when
+// there was none; the first other failure stops it, and the test case stays
+// (in the file that is left), so the caller keeps its assets.
+func (ts *TestYaml) deleteCaseFiles(dir, name string) error {
+	removed := false
+	for _, f := range ts.caseFileFormats() {
+		err := yaml.DeleteRecordingFileF(ts.logger, ts.TcsPath, dir, name, f)
 		if errors.Is(err, fs.ErrNotExist) {
-			ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
 			continue
 		}
 		if err != nil {
-			ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
 			return err
+		}
+		removed = true
+	}
+	if !removed {
+		return fmt.Errorf("failed to delete the file: %w", fs.ErrNotExist)
+	}
+	return nil
+}
+
+// DeleteTests deletes the test cases testCaseIDs and their per-case asset
+// directories (<set>/assets/<name>/) from the test set testSetID: a test
+// case's file goes in each format the set may keep it in (.yaml and .json),
+// then its assets, so no test case left in the set loses its assets.
+// A test case whose file is already gone still has any leftover asset
+// directory removed; once both are absent it counts as deleted, so asking
+// again for one a prior call removed is not an error.
+// A testSetID that is not one folder of the recording, or a set whose assets
+// folder is a link, deletes none of the test cases: each is in Failed.
+// When one or more test cases (or their assets) cannot be deleted, DeleteTests
+// keeps deleting the remaining requested test cases and returns a
+// *PartialDeleteError whose Err joins every failure and whose Deleted slice
+// lists every test case that was removed (or already absent), so callers can
+// update counts for exactly those.
+func (ts *TestYaml) DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error {
+	path := filepath.Join(ts.TcsPath, testSetID, "tests")
+	assetsPath := filepath.Join(ts.TcsPath, testSetID, "assets")
+	seen := make(map[string]struct{}, len(testCaseIDs))
+	var deleted []string
+	var failed []string
+	var errs []error
+	// The set is one folder of the recording, as every write takes it: a path
+	// ("set-1/.backup/<time>", "set-1/..", "") is refused, not cleaned onto
+	// another folder, whose test cases and assets would go. A refusal of the
+	// set deletes none of its test cases, and is said once.
+	removeAssets, refused := false, error(nil)
+	if !isSinglePathSegment(testSetID) {
+		refused = fmt.Errorf("invalid testset id %q: a test set is one folder of the recording", testSetID)
+	} else {
+		removeAssets, refused = ts.caseAssetsFolder(assetsPath)
+	}
+	if refused != nil {
+		for _, testCaseID := range testCaseIDs {
+			if _, dup := seen[testCaseID]; !dup {
+				seen[testCaseID] = struct{}{}
+				failed = append(failed, testCaseID)
+			}
+		}
+		if len(failed) == 0 {
+			return nil
+		}
+		if ts.logger != nil {
+			ts.logger.Error("failed to delete the testcases", zap.String("testset id", testSetID), zap.Int("count", len(failed)), zap.Error(refused))
+		}
+		return &PartialDeleteError{Failed: failed, Err: fmt.Errorf("delete testcases of test set %q: %w", testSetID, refused)}
+	}
+	for _, testCaseID := range testCaseIDs {
+		if _, dup := seen[testCaseID]; dup {
+			continue
+		}
+		seen[testCaseID] = struct{}{}
+		if !isSinglePathSegment(testCaseID) {
+			err := fmt.Errorf("invalid testcase id %q", testCaseID)
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.Error(err))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q: %w", testCaseID, err))
+			continue
+		}
+		err := ts.deleteCaseFiles(path, testCaseID)
+		if errors.Is(err, fs.ErrNotExist) {
+			if ts.logger != nil {
+				ts.logger.Debug("the testcase to delete is already gone", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID))
+			}
+		} else if err != nil {
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.Error(err))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q: %w", testCaseID, err))
+			continue
+		}
+		assetDir := filepath.Join(assetsPath, testCaseID)
+		if !removeAssets {
+			deleted = append(deleted, testCaseID)
+			continue
+		}
+		if assetErr := yaml.RemoveAllInRecording(ts.TcsPath, assetDir); assetErr != nil && !errors.Is(assetErr, fs.ErrNotExist) {
+			if ts.logger != nil {
+				ts.logger.Error("failed to delete the testcase assets", zap.String("testcase id", testCaseID), zap.String("testset id", testSetID), zap.String("path", assetDir), zap.Error(assetErr))
+			}
+			failed = append(failed, testCaseID)
+			errs = append(errs, fmt.Errorf("delete testcase %q assets: %w", testCaseID, assetErr))
+			continue
+		}
+		deleted = append(deleted, testCaseID)
+	}
+	if len(errs) > 0 {
+		return &PartialDeleteError{
+			Deleted: deleted,
+			Failed:  failed,
+			Err:     errors.Join(errs...),
 		}
 	}
 	return nil
@@ -1136,7 +1346,17 @@ func (ts *TestYaml) updateAssertions(ctx context.Context, testCaseID string, tes
 		utils.LogError(ts.logger, err, "failed to decode the testcase")
 		return err
 	}
-	tc.Assertions = assertions
+	// The assertions given replace the case's, its noise among them when
+	// they name it: tc.Noise is what the encoders write noise from, so it is
+	// set from them too, or a noise given here would be dropped (none before)
+	// or ignored (some before).
+	// Noise is replaced only when the assertions given name it: an edit of
+	// the others keeps the case's noise.
+	tc.Assertions = map[models.AssertionType]interface{}{}
+	if _, names := assertions[models.NoiseAssertion]; names {
+		tc.Noise = map[string][]string{}
+	}
+	expandAssertionsJSON(tc, assertions)
 
 	// Re-encode in the same format we read.
 	if detected == yaml.FormatJSON {

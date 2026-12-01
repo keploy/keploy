@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/captureloss"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -120,7 +121,7 @@ type unixConn struct {
 	lost   *ebpf.Map
 	losses captureloss.Counter
 	// fallback: the syscall tracepoints report, not fexit (no trampoline);
-	// why is the attach error that chose it.
+	// why is the attach or preflight detail.
 	fallback bool
 	why      string
 	// self is keploy's agent's TGID: a socket it holds is keploy's own.
@@ -242,15 +243,35 @@ func loadUnixConnWith(logger *zap.Logger, objs *bpfObjects, fallback bool) (*uni
 			u.links = append(u.links, l)
 		}
 	} else {
+		// Arm host-bpffs trampoline grace pinning BEFORE attaching any fexit
+		// program (CVE-2026-98800 defense on Linux 5.10..7.2.9).
+		//
+		// Where host bpffs is unavailable, bpfsafety.Init degrades honestly to
+		// unprotected mode (logs one cause-specific WARN, sets
+		// UnprotectedTrampolinesActive) without failing startup: dynamic-
+		// trampoline kernels (5.10.28+, 5.11.11+, 5.12+) keep fexit's in-kernel
+		// peer filter, while static-trampoline kernels (5.10.0–5.10.27 and
+		// 5.11.0–5.11.10) fail closed with ErrAnchorUnpinned and fall back to
+		// the syscall tracepoints below unless
+		// KEPLOY_ALLOW_UNPROTECTED_TRAMPOLINES=1 is set (which keeps fexit).
+		mode := bpfsafety.DetectMode(false)
+		if initErr := bpfsafety.Init(context.Background(), logger, mode); initErr != nil {
+			u.close()
+			return nil, fmt.Errorf("arm trampoline grace pinning for unixconn fexit: %w", initErr)
+		}
 		for _, name := range unixFexitPrograms {
+			targetFunc := unixFexitAttachTarget(spec, name)
 			var l link.Link
-			err := watchedCall(logger, "attach of fexit program "+name+" via link.AttachTracing", func() error {
-				var err error
-				l, err = link.AttachTracing(link.TracingOptions{Program: coll.Programs[name]})
-				return err
+			err := watchedCall(logger, "attach of fexit program "+name+" via bpfsafety", func() error {
+				var aerr error
+				l, aerr = bpfsafety.AttachTracing(coll.Programs[name], "unixconn", targetFunc, "p")
+				return aerr
 			})
 			if err != nil {
 				u.close()
+				if errors.Is(err, bpfsafety.ErrAnchorUnpinned) {
+					return nil, fmt.Errorf("attach %s: %w", name, err)
+				}
 				return nil, fmt.Errorf("attach %s (a kernel without BPF trampolines?): %w", name, err)
 			}
 			u.links = append(u.links, l)
@@ -320,7 +341,7 @@ func (u *unixConn) watch(logger *zap.Logger, member func(tgid uint32) bool) {
 			fields := []zap.Field{zap.String("socket", unixWhat(e)), zap.Uint32("tgid", e.TGID),
 				zap.String("next_step", "reach that dependency over a TCP address (mocked, or listed in mock.real)")}
 			if u.fallback {
-				fields = append(fields, zap.String("seen_by", "the syscall tracepoints: this kernel ("+kernelName()+") has no BPF trampoline"))
+				fields = append(fields, zap.String("seen_by", unixFallbackReason(u.why)))
 			}
 			logger.Warn("the application called a Unix socket keploy cannot capture: the test open at the time and every later one are not judged", fields...)
 		}
@@ -495,7 +516,8 @@ func (h *Hooks) startUnixConn(ctx context.Context) {
 		return
 	}
 	if u.fallback {
-		h.logger.Info("keploy sees the application's calls over Unix sockets at the syscall tracepoints: this kernel has no BPF trampoline",
+		h.logger.Warn("keploy sees the application's calls over Unix sockets at the syscall tracepoints",
+			zap.String("reason", unixFallbackReason(u.why)),
 			zap.String("kernel", kernelName()), zap.String("fexit", u.why))
 	}
 	h.unixMu.Lock()
@@ -508,11 +530,77 @@ func (h *Hooks) startUnixConn(ctx context.Context) {
 	// Its programs' skipped runs are read with the hooks' (skipwatch.go):
 	// the counts as it closes stay counted.
 	h.skipsWatch(u.coll.Programs)
+	disarm := func() {
+		h.objectsMutex.RLock()
+		mapsToClear := []*ebpf.Map{
+			h.objects.TargetNamespacePids,
+			h.objects.KeployClientKernelPidMap,
+			h.objects.KeployAgentKernelPidMap,
+			h.objects.KeployClientRegistrationMap,
+			h.objects.KeployAgentRegistrationMap,
+		}
+		h.objectsMutex.RUnlock()
+		for _, m := range mapsToClear {
+			clearBPFMapAllKeys(m)
+		}
+	}
+	var closeOnce sync.Once
+	detach := func() {
+		closeOnce.Do(func() {
+			disarm()
+			h.skipsForget(u.coll.Programs)
+			u.close()
+		})
+	}
+	if !u.fallback {
+		bpfsafety.RegisterDisarmHook(disarm)
+		bpfsafety.RegisterDetachHook(detach)
+	}
 	go func() {
 		<-ctx.Done()
-		h.skipsForget(u.coll.Programs)
-		u.close()
+		detach()
 	}()
+}
+
+func unixFexitAttachTarget(spec *ebpf.CollectionSpec, name string) string {
+	if spec != nil {
+		if ps := spec.Programs[name]; ps != nil && ps.AttachTo != "" {
+			return ps.AttachTo
+		}
+	}
+	return name
+}
+
+func clearBPFMapAllKeys(m *ebpf.Map) {
+	if m == nil {
+		return
+	}
+	info, err := m.Info()
+	if err != nil || info.KeySize == 0 || info.ValueSize == 0 {
+		return
+	}
+	keyBuf := make([]byte, info.KeySize)
+	valBuf := make([]byte, info.ValueSize)
+	var keys [][]byte
+	iter := m.Iterate()
+	for iter.Next(&keyBuf, &valBuf) {
+		kcopy := make([]byte, len(keyBuf))
+		copy(kcopy, keyBuf)
+		keys = append(keys, kcopy)
+	}
+	for _, k := range keys {
+		_ = m.Delete(k)
+	}
+}
+
+func unixFallbackReason(why string) string {
+	if why != "" && strings.Contains(why, bpfsafety.ErrAnchorUnpinned.Error()) {
+		return "the syscall tracepoints: trampoline anchor not pinned on host bpffs (static-trampoline kernel); fexit withheld for this run"
+	}
+	if why != "" && (strings.Contains(why, "shutting down") || strings.Contains(why, "safety gate") || strings.Contains(why, "trampoline grace")) {
+		return "the syscall tracepoints: " + why
+	}
+	return "the syscall tracepoints: this kernel (" + kernelName() + ") has no BPF trampoline"
 }
 
 // kernelName is this kernel's release and architecture, as uname gives them.

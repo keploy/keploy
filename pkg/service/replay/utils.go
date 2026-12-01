@@ -15,8 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
 	"sync"
+	"text/tabwriter"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -38,7 +38,10 @@ import (
 // healthPollInterval is how often the --health-url probe is retried while waiting for 2xx.
 const healthPollInterval = 500 * time.Millisecond
 
-// healthProbeTimeout bounds a single GET attempt to --health-url.
+// healthProbeTimeout bounds TCP dial and TLS handshake on a single GET attempt
+// to --health-url. Once connected, the request inherits the caller's poll
+// context instead of aborting after 1s, so a slow-booting server never ends up
+// with abandoned concurrent health requests still running when test-1 starts.
 const healthProbeTimeout = 1 * time.Second
 
 // healthPoller is swapped out in tests; production wires to net/http via httpHealthPoll.
@@ -49,19 +52,52 @@ var healthPoller = httpHealthPoll
 // it would be one more of keploy's connections the app holds as it stops, and
 // an app that waits for its open connections then (Python's ThreadingTCPServer
 // joins each one's thread) could not stop.
-var healthClient = &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+var healthClient = newHealthClient()
 
-// httpHealthPoll issues a single GET to url with a short per-request timeout and reports
-// whether it returned a 2xx status. Non-2xx, transport errors, and timeouts all report false;
-// the caller decides whether to retry.
+func newHealthClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2: true,
+		}
+	}
+	tr.DialContext = (&net.Dialer{
+		Timeout:   healthProbeTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = healthProbeTimeout
+	return &http.Client{Transport: tr}
+}
+
+// httpHealthPoll issues a single GET to url and reports whether it returned a
+// 2xx status. Non-2xx, transport errors, and dial/TLS/context timeouts all
+// report false; the caller decides whether to retry.
 //
-// The response body is fully drained (io.Copy to io.Discard) before Close so the underlying
+// TCP dial and TLS handshake are bounded by healthProbeTimeout so an
+// unreachable port or stalled handshake fails fast. Once connected, the
+// request waits on ctx (the overall poll ceiling / cancellation) rather than
+// canceling after 1s: servers such as Dropwizard/Jetty or Spring/Tomcat open
+// their listen socket before servlet initialization completes, and canceling
+// connected probes every second queues multiple abandoned GETs in the server
+// that then race with the first replayed tests (polluting per-test dedup
+// coverage and consuming per-test mocks).
+//
+// The response body is drained (io.Copy to io.Discard) before Close so the underlying
 // TCP connection can be returned to healthClient's keep-alive pool and reused by the
 // next poll iteration. Without the drain, net/http treats the connection as dirty and opens
 // a new socket every 500ms, which is pure overhead against an endpoint we are going to hit
-// many times in a row.
+// many times in a row. The drain begins once the app has answered (its status line and
+// headers are in), so it is bounded by healthProbeTimeout: a body that never ends or
+// trickles (a streamed answer, an HTTP/1.1 answer with no length on a connection the
+// server keeps open) cannot hold the poll to its ceiling, and a body cut there only costs
+// the connection, never a request still waiting for its answer.
 func httpHealthPoll(ctx context.Context, url string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	if ctx.Err() != nil {
+		return false
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
@@ -71,11 +107,10 @@ func httpHealthPoll(ctx context.Context, url string) bool {
 	if err != nil {
 		return false
 	}
-	defer func() {
-		// Drain first, then close — enables HTTP keep-alive reuse across poll iterations.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	drainBound := time.AfterFunc(healthProbeTimeout, cancel)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	drainBound.Stop()
+	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
@@ -1035,8 +1070,10 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 // waited for however long it takes, and one that exits before it accepts
 // fires no test.
 //
-// With Test.HealthURL set we poll it every healthPollInterval (with a
-// per-request cap of healthProbeTimeout); the first 2xx unblocks at once. If
+// With Test.HealthURL set we poll it every healthPollInterval (dial and TLS
+// handshakes are bounded by healthProbeTimeout, while a connected request
+// waits for the poll ceiling so no abandoned health probe runs alongside
+// test-1); the first 2xx unblocks at once. If
 // HealthPollTimeout passes with no 2xx, keploy says so and waits instead for
 // the application to accept a connection on its port (gateOnAppAddresses),
 // or, with probing the address disabled, for the health URL's 2xx, saying
@@ -1664,6 +1701,16 @@ func getFailedTCs(results []models.TestResult) []string {
 	return ids
 }
 
+func getPassedTCs(results []models.TestResult) []string {
+	ids := make([]string, 0, len(results))
+	for _, r := range results {
+		if r.Status == models.TestStatusPassed {
+			ids = append(ids, r.TestCaseID)
+		}
+	}
+	return ids
+}
+
 // retainNoisyTestCaseMocks injects mocks used by noisy test cases into the
 // consumed-mocks set used for pruning so those mocks are not deleted.
 func retainNoisyTestCaseMocks(noisyTestCaseNames []string, mapping *models.Mapping, consumed map[string]models.MockState) int {
@@ -1769,6 +1816,25 @@ func recordReqResTimestamps(tc *models.TestCase) (time.Time, time.Time) {
 	return req, resp
 }
 
+// mockEntryOf is the mapping entry of a consumed mock: its name, kind and
+// recorded times, and its Timestamp, the request time's second when it has
+// one, else when it was first served.
+func mockEntryOf(m models.MockState) models.MockEntry {
+	timestamp := m.Timestamp
+	if m.ReqTimestampMock != "" {
+		if t, err := time.Parse(time.RFC3339Nano, m.ReqTimestampMock); err == nil {
+			timestamp = t.Unix()
+		}
+	}
+	return models.MockEntry{
+		Name:             m.Name,
+		Kind:             string(m.Kind),
+		Timestamp:        timestamp,
+		ReqTimestampMock: m.ReqTimestampMock,
+		ResTimestampMock: m.ResTimestampMock,
+	}
+}
+
 // upsertActualTestMockMapping updates the actual test-to-mock mappings with the mocks
 // consumed during the replay of a specific test case.
 //
@@ -1790,12 +1856,10 @@ func upsertActualTestMockMapping(actualTestMockMappings *models.Mapping, testCas
 
 	newMocks := make([]models.MockEntry, 0, len(consumedMocks))
 	for _, m := range consumedMocks {
-		timestamp := m.Timestamp
 		var parsedReqTime, parsedResTime time.Time
 		if m.ReqTimestampMock != "" {
 			if t, err := time.Parse(time.RFC3339Nano, m.ReqTimestampMock); err == nil {
 				parsedReqTime = t
-				timestamp = t.Unix()
 			}
 		}
 		if m.ResTimestampMock != "" {
@@ -1846,13 +1910,7 @@ func upsertActualTestMockMapping(actualTestMockMappings *models.Mapping, testCas
 			}
 		}
 
-		newMocks = append(newMocks, models.MockEntry{
-			Name:             m.Name,
-			Kind:             string(m.Kind),
-			Timestamp:        timestamp,
-			ReqTimestampMock: m.ReqTimestampMock,
-			ResTimestampMock: m.ResTimestampMock,
-		})
+		newMocks = append(newMocks, mockEntryOf(m))
 	}
 
 	if len(newMocks) == 0 {
@@ -1938,13 +1996,15 @@ type TestFailure struct {
 }
 
 type TestFailureStore struct {
-	mu       sync.Mutex
-	failures []TestFailure
+	mu          sync.Mutex
+	failures    []TestFailure
+	unmadeCalls map[[2]string][]TestFailure
 }
 
 func NewTestFailureStore() *TestFailureStore {
 	return &TestFailureStore{
-		failures: make([]TestFailure, 0),
+		failures:    make([]TestFailure, 0),
+		unmadeCalls: make(map[[2]string][]TestFailure),
 	}
 }
 
@@ -1991,35 +2051,36 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 			// Carried across so the CLI rendering can tell an out-of-scope
 			// destination from a drifted request; the two need different
 			// artifacts, not just different hints.
-			DestinationScope: call.DestinationScope,
-			CandidateCount:   call.CandidateCount,
-			FieldDiffs:       call.FieldDiffs,
-			ClosestMockReq:   call.ClosestMockReq,
-			ReceivedReq:      call.ReceivedReq,
-			MissKind:         call.Kind,
-			Recorded:         call.Recorded,
-			SkippedReads:     call.SkippedReads,
-			Differs:          call.Differs,
-			FieldReasons:     call.FieldReasons,
-			VariablePlaces:   call.VariablePlaces,
-			BoundIn:          slices.Clone(call.BoundIn),
-			Given:            call.Given,
-			VariableWhy:      call.VariableWhy,
-			NotOwned:         call.NotOwned,
-			HeldPastWindow:   call.Held, // the proxy's copy of the parser's HeldPastWindow
-			Background:       call.Background,
-			BackgroundBound:  slices.Clone(call.BackgroundBound), // a copy, as the proxy's: the report shares no slice with the miss
-			Reason:           call.Reason,
-			Concurrent:       call.Concurrent,
-			Answer:           call.Answer,
-			Drift:            call.Drift,
-			Reused:           call.Reused,
-			WriteKind:        call.WriteKind,
-			Source:           call.Source,
-			RecordedIn:       call.RecordedIn,
-			Earlier:          call.Earlier,
-			TrailsOf:         call.TrailsOf,
-			Repeat:           call.Repeat.Clone(),
+			DestinationScope:      call.DestinationScope,
+			ClosestOnAnotherRoute: call.ClosestOnAnotherRoute,
+			CandidateCount:        call.CandidateCount,
+			FieldDiffs:            call.FieldDiffs,
+			ClosestMockReq:        call.ClosestMockReq,
+			ReceivedReq:           call.ReceivedReq,
+			MissKind:              call.Kind,
+			Recorded:              call.Recorded,
+			SkippedReads:          call.SkippedReads,
+			Differs:               call.Differs,
+			FieldReasons:          call.FieldReasons,
+			VariablePlaces:        call.VariablePlaces,
+			BoundIn:               slices.Clone(call.BoundIn),
+			Given:                 call.Given,
+			VariableWhy:           call.VariableWhy,
+			NotOwned:              call.NotOwned,
+			HeldPastWindow:        call.Held, // the proxy's copy of the parser's HeldPastWindow
+			Background:            call.Background,
+			BackgroundBound:       slices.Clone(call.BackgroundBound), // a copy, as the proxy's: the report shares no slice with the miss
+			Reason:                call.Reason,
+			Concurrent:            call.Concurrent,
+			Answer:                call.Answer,
+			Drift:                 call.Drift,
+			Reused:                call.Reused,
+			WriteKind:             call.WriteKind,
+			Source:                call.Source,
+			RecordedIn:            call.RecordedIn,
+			Earlier:               call.Earlier,
+			TrailsOf:              call.TrailsOf,
+			Repeat:                call.Repeat.Clone(),
 		},
 	}
 	tfs.failures = append(tfs.failures, failure)
@@ -2097,9 +2158,371 @@ func CompareMockSlices(expected, actual []string) []MockDifference {
 	return differences
 }
 
+// partitionPassingMismatches splits passing-test mismatch rows into actionable
+// unmatched outgoing calls (which render in the TEST/CALL/COUNT/FIELDS table)
+// and mapping-only divergence rows (so passing runs with mapping diffs still
+// print them and never emit a warning followed by empty output).
+func partitionPassingMismatches(rows []TestFailure) (unmatched, mapping []TestFailure) {
+	for _, f := range rows {
+		if f.FailureReason == models.ErrMockNotFound {
+			if f.MismatchReport != nil && !f.MismatchReport.CountsAgainstTest() {
+				continue
+			}
+			unmatched = append(unmatched, f)
+			continue
+		}
+		if len(f.ExpectedMocks) > 0 || len(f.ActualMocks) > 0 {
+			mapping = append(mapping, f)
+		}
+	}
+	return unmatched, mapping
+}
+
+// diffsNameADestination reports whether diffs hold a destination field (host,
+// container): the recording compared went elsewhere.
+func diffsNameADestination(diffs []models.MockFieldDiff) bool {
+	for _, d := range diffs {
+		if d.Path == "host" || d.Path == "container" {
+			return true
+		}
+	}
+	return false
+}
+
+// isPayloadDiffRow reports whether f is an outgoing-call payload/body diff
+// against a compared candidate mock (as opposed to a no-candidate upstream
+// miss or a mapping-only row). In default mode, payload diffs do not fail a
+// test and stay in the deduplicated OUTGOING CALL DIFFS table. A miss whose
+// closest mock is on another route (ClosestOnAnotherRoute, the parser's
+// verdict) is none, whatever field diffs it carries: they say which
+// recording was nearest (a GET /config/boot for a POST /oauth/token only
+// another test recorded), not what drifted. It is the test's own miss,
+// printed in the failed test's MOCK MISMATCH block with its heading and Hint
+// (for a call another test recorded, the sessionCalls advice), which the
+// table's one row does not carry. An out-of-scope miss with diffs stays a
+// table row, merged with its repeats across tests: a sidecar's egress makes
+// many.
+func isPayloadDiffRow(f TestFailure) bool {
+	if f.FailureReason != models.ErrMockNotFound || f.MismatchReport == nil {
+		return false
+	}
+	r := f.MismatchReport
+	if r.ClosestOnAnotherRoute && r.DestinationScope != models.DestinationScopeNotInComparedSet {
+		return false
+	}
+	if len(r.FieldDiffs) > 0 || len(r.Differs) > 0 {
+		return true
+	}
+	switch r.MatchPhase {
+	case models.MatchPhaseBody, models.MatchPhaseStrict, models.MatchPhaseVariable:
+		return true
+	}
+	return false
+}
+
+// outgoingDiffTableWarnMessage chooses an accurate headline above the
+// OUTGOING CALL DIFFS table: only labels rows as "Passing tests" when every
+// row belongs to a confirmed PASSED test (never for failed tests' payload
+// diffs, OBSOLETE tests, or sets whose results could not be read).
+func outgoingDiffTableWarnMessage(rows []TestFailure, passedTests map[[2]string]bool, testRunResult bool, failedTestCount int) string {
+	hasUnmade, hasDrifted := false, false
+	for _, f := range rows {
+		if f.FailureReason == unmadeCallReason {
+			hasUnmade = true
+		} else {
+			hasDrifted = true
+		}
+	}
+	if hasUnmade && !hasDrifted {
+		if testRunResult {
+			return "Tests passed, but some recorded outgoing calls were not seen in their test window (an outgoing call made after the response is written is not attributable to this test's window)."
+		}
+		return "Some recorded outgoing calls were not seen in their test window (an outgoing call made after the response is written is not attributable to this test's window)."
+	}
+	if hasUnmade && hasDrifted && testRunResult {
+		return "Tests passed, but some outgoing calls differed from or were not seen against the recorded mocks."
+	}
+	if testRunResult {
+		return "Tests passed, but some outgoing calls did not match the recorded mocks."
+	}
+	allPassed := len(rows) > 0
+	for _, f := range rows {
+		if !passedTests[[2]string{f.TestSetID, f.TestID}] {
+			allPassed = false
+			break
+		}
+	}
+	if allPassed {
+		return "Passing tests had outgoing calls that did not match the recorded mocks."
+	}
+	if failedTestCount > 0 {
+		return "Outgoing calls did not match the recorded mocks (see each failed test's response diff for why it failed)."
+	}
+	return "Some outgoing calls did not match the recorded mocks."
+}
+
+// partitionRunMismatches separates the run's recorded mismatch rows into:
+//   - failedRows: actionable mock/mapping rows printed in verbose MOCK
+//     MISMATCH blocks for FAILED tests. In default mode (!mocksFailTests),
+//     failed tests' payload-diff rows stay in tableUnmatched instead so they
+//     render as concise table rows and never blame mocks for response failures.
+//   - tableUnmatched: actionable outgoing-call diffs printed in the single
+//     deduplicated OUTGOING CALL DIFFS table (passing tests' diffs, plus
+//     default-mode failed tests' payload diffs, even under --disable-mapping).
+//   - mappingOnly: mapping-only divergence rows on non-failed tests (suppressed
+//     when disableMapping is true).
+func partitionRunMismatches(rows []TestFailure, failedTests map[[2]string]bool, testRunResult, disableMapping, mocksFailTests bool) (failedRows, tableUnmatched, mappingOnly []TestFailure) {
+	var tableRows []TestFailure
+	for _, f := range rows {
+		if f.FailureReason == models.ErrMockNotFound && f.MismatchReport != nil && !f.MismatchReport.CountsAgainstTest() {
+			continue
+		}
+		isFailedTest := failedTests[[2]string{f.TestSetID, f.TestID}] || (f.TestID == "" && !testRunResult)
+		if isFailedTest {
+			if !mocksFailTests && isPayloadDiffRow(f) {
+				tableRows = append(tableRows, f)
+				continue
+			}
+			if f.FailureReason != models.ErrMockNotFound && disableMapping {
+				continue
+			}
+			if f.FailureReason == models.ErrMockNotFound || len(f.ExpectedMocks) > 0 || len(f.ActualMocks) > 0 {
+				failedRows = append(failedRows, f)
+			}
+			continue
+		}
+		tableRows = append(tableRows, f)
+	}
+	tableUnmatched, mappingOnly = partitionPassingMismatches(tableRows)
+	if disableMapping {
+		mappingOnly = nil
+	}
+	return failedRows, tableUnmatched, mappingOnly
+}
+
+// joinSortedTestSets returns a deterministic comma-separated list of distinct
+// TestSetIDs present in rows.
+func joinSortedTestSets(rows []TestFailure) string {
+	seen := make(map[string]struct{}, len(rows))
+	ids := make([]string, 0, len(rows))
+	for _, f := range rows {
+		if _, ok := seen[f.TestSetID]; ok {
+			continue
+		}
+		seen[f.TestSetID] = struct{}{}
+		ids = append(ids, f.TestSetID)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ", ")
+}
+
+// sanitizeTableCell keeps tabwriter columns aligned even when a call summary
+// or diff contains tabs or newlines.
+func sanitizeTableCell(s string) string {
+	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
+const maxOutgoingDiffFieldsLen = 120
+
+// capTableCell bounds a table cell to maxLen runes so a raw body diff never
+// blows up console table width, pointing the reader to the report when capped.
+func capTableCell(s string, maxLen int) string {
+	s = strings.TrimSpace(sanitizeTableCell(s))
+	runes := []rune(s)
+	if maxLen <= 0 || len(runes) <= maxLen {
+		return s
+	}
+	return strings.TrimRight(string(runes[:maxLen]), " ") + "... (see report)"
+}
+
+func formatOutgoingCallText(r *models.MockMismatchReport) (text string, emptySummary bool) {
+	if r == nil {
+		return "(no structured report)", true
+	}
+	summary := strings.TrimSpace(r.ActualSummary)
+	proto := strings.TrimSpace(r.Protocol)
+	if summary == "" {
+		switch {
+		case proto != "":
+			text = fmt.Sprintf("[%s] (no summary)", proto)
+		default:
+			text = "(no structured report)"
+		}
+		if r.Destination != "" {
+			text += " -> " + r.Destination
+		}
+		return text, true
+	}
+	text = fmt.Sprintf("[%s] %s", proto, models.WithHTTPOperation(summary, r.Operation))
+	if r.Destination != "" && !strings.Contains(summary, r.Destination) {
+		text += " -> " + r.Destination
+	}
+	return text, false
+}
+
+// PrintMappingDiffs prints mapping-only divergence notes on w for rows that
+// have no outgoing-call MismatchReport.
+func (tfs *TestFailureStore) PrintMappingDiffs(w io.Writer, rows []TestFailure) {
+	if w == nil || len(rows) == 0 {
+		return
+	}
+	headerPrinted := false
+	for _, f := range rows {
+		diffs := CompareMockSlices(f.ExpectedMocks, f.ActualMocks)
+		var missingMocks, extraMocks []string
+		for _, d := range diffs {
+			switch d.DiffType {
+			case "missing":
+				missingMocks = append(missingMocks, d.Key)
+			case "extra":
+				extraMocks = append(extraMocks, d.Key)
+			}
+		}
+		if len(missingMocks) == 0 && len(extraMocks) == 0 {
+			continue
+		}
+		if !headerPrinted {
+			_, _ = fmt.Fprintln(w, "\n=========================== MOCK MAPPING DIFFS ===========================")
+			headerPrinted = true
+		}
+		_, _ = fmt.Fprintf(w, "Test: %s / %s\n", f.TestSetID, f.TestID)
+		if len(missingMocks) > 0 {
+			_, _ = fmt.Fprintf(w, "  Expected mocks not consumed: %s\n", strings.Join(missingMocks, ", "))
+		}
+		if len(extraMocks) > 0 {
+			_, _ = fmt.Fprintf(w, "  Unexpected mocks consumed: %s\n", strings.Join(extraMocks, ", "))
+		}
+	}
+	if headerPrinted {
+		_, _ = fmt.Fprintln(w)
+	}
+}
+
+// PrintOutgoingDiffTable prints a single deduplicated summary table of
+// outgoing-call payload diffs (TEST | CALL | COUNT | FIELDS) on w for passing
+// tests' outgoing diffs, so each unique diff is printed once with its xN count
+// without duplicate lines or verbose boxes. Rows with empty call summaries are
+// never merged together.
+func (tfs *TestFailureStore) PrintOutgoingDiffTable(w io.Writer, rows []TestFailure) {
+	if w == nil {
+		return
+	}
+	type diffKey struct {
+		test   string
+		call   string
+		fields string
+	}
+	type diffRow struct {
+		test   string
+		call   string
+		fields string
+		count  int
+	}
+	seen := map[diffKey]int{}
+	out := make([]diffRow, 0, len(rows))
+	for _, f := range rows {
+		if f.FailureReason != models.ErrMockNotFound && f.FailureReason != unmadeCallReason {
+			continue
+		}
+		r := f.MismatchReport
+		if f.FailureReason == models.ErrMockNotFound && r != nil && !r.CountsAgainstTest() {
+			continue
+		}
+		testName := f.TestID
+		if f.TestSetID != "" {
+			testName = f.TestSetID + " / " + f.TestID
+		}
+		callText, emptySummary := formatOutgoingCallText(r)
+		fieldsText := "no matching mock"
+		if f.FailureReason == unmadeCallReason {
+			fieldsText = unmadeCallFieldsText
+		} else if r != nil {
+			fieldsText = summarizeChangedFields(r)
+		}
+		uncappedFields := strings.TrimSpace(sanitizeTableCell(fieldsText))
+		row := diffRow{
+			test:   sanitizeTableCell(testName),
+			call:   sanitizeTableCell(callText),
+			fields: capTableCell(fieldsText, maxOutgoingDiffFieldsLen),
+			count:  1,
+		}
+		if emptySummary {
+			out = append(out, row)
+			continue
+		}
+		key := diffKey{test: row.test, call: row.call, fields: uncappedFields}
+		if idx, dup := seen[key]; dup {
+			out[idx].count++
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, row)
+	}
+	if len(out) == 0 {
+		return
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].test != out[j].test {
+			return out[i].test < out[j].test
+		}
+		if out[i].call != out[j].call {
+			return out[i].call < out[j].call
+		}
+		return out[i].fields < out[j].fields
+	})
+	_, _ = fmt.Fprintln(w, "\n=========================== OUTGOING CALL DIFFS ===========================")
+	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TEST\tCALL\tCOUNT\tFIELDS")
+	for _, row := range out {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\tx%d\t%s\n", row.test, row.call, row.count, row.fields)
+	}
+	_ = tw.Flush()
+	_, _ = fmt.Fprintln(w)
+}
+
+func summarizeChangedFields(r *models.MockMismatchReport) string {
+	if r == nil {
+		return ""
+	}
+	var fields []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			fields = append(fields, p)
+		}
+	}
+	for _, fd := range r.FieldDiffs {
+		add(fd.Path)
+	}
+	if len(fields) == 0 {
+		for _, d := range r.Differs {
+			add(d)
+		}
+	}
+	if len(fields) > 0 {
+		sort.Strings(fields)
+		return strings.Join(fields, ", ")
+	}
+	if d := strings.TrimSpace(strings.ReplaceAll(r.Diff, "\n", " ")); d != "" {
+		return d
+	}
+	if r.DestinationScope == models.DestinationScopeNotInComparedSet {
+		return "no recorded mock for destination"
+	}
+	if r.RecordedIn != "" {
+		return fmt.Sprintf("no matching mock (recorded in %s)", r.RecordedIn)
+	}
+	return "no matching mock"
+}
+
 // PrintFailuresTable prints all failures on w, keploy's console, one block
-// per failed test case: a "Mock mismatch" heading for each unmatched outgoing
-// call followed by the same Expect/Actual diff used for HTTP test-case
+// per failed test case: a "Mock mismatch" heading for each unique unmatched
+// outgoing call followed by the same Expect/Actual diff used for HTTP test-case
 // mismatches, and the hint. The console only, never a log: it names each call
 // whole (Replayer.console). Nothing for a nil w.
 func (tfs *TestFailureStore) PrintFailuresTable(w io.Writer) {
@@ -2107,17 +2530,81 @@ func (tfs *TestFailureStore) PrintFailuresTable(w io.Writer) {
 		return
 	}
 	tfs.mu.Lock()
-	defer tfs.mu.Unlock()
-
-	if len(tfs.failures) == 0 {
+	rows := append([]TestFailure(nil), tfs.failures...)
+	tfs.mu.Unlock()
+	if len(rows) == 0 {
 		_, _ = fmt.Fprintln(w, "No test failures recorded.")
+		return
+	}
+	tfs.PrintFailuresTableRows(w, rows)
+}
+
+// failedMissDedupKey builds an exact dedup key for a failed test's verbose
+// mock-mismatch block: distinct field values, raw diffs, or hints (such as
+// eviction notes or RecordedIn) produce distinct keys so evidence is never
+// collapsed onto the first occurrence, while truly identical repeats still
+// dedup with (occurred xN).
+func failedMissDedupKey(callText string, r *models.MockMismatchReport) string {
+	var b strings.Builder
+	writeField := func(s string) {
+		_, _ = fmt.Fprintf(&b, "%d:%s|", len(s), s)
+	}
+	writeField(callText)
+	if r == nil {
+		return b.String()
+	}
+	writeField(r.ClosestMock)
+	writeField(string(r.MatchPhase))
+	writeField(string(r.DestinationScope))
+	writeField(r.RecordedIn)
+	writeField(r.NextSteps)
+	if len(r.FieldDiffs) > 0 {
+		fds := append([]models.MockFieldDiff(nil), r.FieldDiffs...)
+		sort.Slice(fds, func(i, j int) bool {
+			if fds[i].Path != fds[j].Path {
+				return fds[i].Path < fds[j].Path
+			}
+			if fds[i].Kind != fds[j].Kind {
+				return fds[i].Kind < fds[j].Kind
+			}
+			if fds[i].Expected != fds[j].Expected {
+				return fds[i].Expected < fds[j].Expected
+			}
+			return fds[i].Actual < fds[j].Actual
+		})
+		for _, fd := range fds {
+			writeField(fd.Path)
+			writeField(string(fd.Kind))
+			writeField(fd.Expected)
+			writeField(fd.Actual)
+		}
+	}
+	if len(r.Differs) > 0 {
+		differs := append([]string(nil), r.Differs...)
+		sort.Strings(differs)
+		for _, d := range differs {
+			writeField(d)
+		}
+	}
+	writeField(r.Diff)
+	writeField(r.ClosestMockReq)
+	writeField(r.ReceivedReq)
+	return b.String()
+}
+
+// PrintFailuresTableRows prints verbose mock-mismatch failure blocks for rows
+// only (so a mixed run prints verbose blocks only for FAILED tests' own rows),
+// deduplicating repeated identical (test, call, field values, hint) misses
+// within a test while preserving every distinct value or hint.
+func (tfs *TestFailureStore) PrintFailuresTableRows(w io.Writer, rows []TestFailure) {
+	if w == nil || len(rows) == 0 {
 		return
 	}
 
 	_, _ = fmt.Fprintln(w, "\n=========================== MOCK MISMATCH ===========================")
 
 	testSetGroups := make(map[string][]TestFailure)
-	for _, failure := range tfs.failures {
+	for _, failure := range rows {
 		testSetGroups[failure.TestSetID] = append(testSetGroups[failure.TestSetID], failure)
 	}
 	var testSetIDs []string
@@ -2140,14 +2627,33 @@ func (tfs *TestFailureStore) PrintFailuresTable(w io.Writer) {
 		for _, testID := range testIDs {
 			_, _ = fmt.Fprintf(w, "\nTest: %s / %s\n", testSetID, testID)
 
+			type missEntry struct {
+				report *models.MockMismatchReport
+				count  int
+			}
+			var dedupedMisses []missEntry
+			seenMiss := map[string]int{}
 			var mappingNotes []string
+			seenNotes := map[string]struct{}{}
 			var anyOutOfScope bool
+
 			for _, failure := range testIDGroups[testID] {
 				if failure.FailureReason == models.ErrMockNotFound {
-					printMismatchReport(w, failure.MismatchReport)
-					if failure.MismatchReport != nil &&
-						failure.MismatchReport.DestinationScope == models.DestinationScopeNotInComparedSet {
+					r := failure.MismatchReport
+					if r != nil && r.DestinationScope == models.DestinationScopeNotInComparedSet {
 						anyOutOfScope = true
+					}
+					callText, emptySummary := formatOutgoingCallText(r)
+					if emptySummary {
+						dedupedMisses = append(dedupedMisses, missEntry{report: r, count: 1})
+					} else {
+						k := failedMissDedupKey(callText, r)
+						if idx, ok := seenMiss[k]; ok {
+							dedupedMisses[idx].count++
+						} else {
+							seenMiss[k] = len(dedupedMisses)
+							dedupedMisses = append(dedupedMisses, missEntry{report: r, count: 1})
+						}
 					}
 				}
 				if len(failure.ExpectedMocks) > 0 || len(failure.ActualMocks) > 0 {
@@ -2162,11 +2668,25 @@ func (tfs *TestFailureStore) PrintFailuresTable(w io.Writer) {
 						}
 					}
 					if len(missingMocks) > 0 {
-						mappingNotes = append(mappingNotes, fmt.Sprintf("Expected mocks not consumed: %s", strings.Join(missingMocks, ", ")))
+						note := fmt.Sprintf("Expected mocks not consumed: %s", strings.Join(missingMocks, ", "))
+						if _, ok := seenNotes[note]; !ok {
+							seenNotes[note] = struct{}{}
+							mappingNotes = append(mappingNotes, note)
+						}
 					}
 					if len(extraMocks) > 0 {
-						mappingNotes = append(mappingNotes, fmt.Sprintf("Unexpected mocks consumed: %s", strings.Join(extraMocks, ", ")))
+						note := fmt.Sprintf("Unexpected mocks consumed: %s", strings.Join(extraMocks, ", "))
+						if _, ok := seenNotes[note]; !ok {
+							seenNotes[note] = struct{}{}
+							mappingNotes = append(mappingNotes, note)
+						}
 					}
+				}
+			}
+			for _, m := range dedupedMisses {
+				printMismatchReport(w, m.report)
+				if m.count > 1 {
+					_, _ = fmt.Fprintf(w, "  (occurred x%d)\n", m.count)
 				}
 			}
 			for _, note := range mappingNotes {

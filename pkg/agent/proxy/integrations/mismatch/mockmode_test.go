@@ -242,8 +242,12 @@ func TestHintNamesTheNoiseBucket(t *testing.T) {
 		// none is said to be unread.
 		{name: "a header path outside HTTP", protocol: ProtocolGeneric, diffs: []models.MockFieldDiff{drift("header.referer")},
 			want: "Only values drifted (header.referer). " + expected + "%[1]s."},
-		{name: "a body field and another outside HTTP", protocol: ProtocolGRPC, diffs: []models.MockFieldDiff{drift("body.qty"), drift("payload")},
-			want: "Only values drifted (body.qty, payload). keploy's gRPC mock matcher reads no keploy.yml noise for body.qty, payload. " + expected + "%[1]s."},
+		{name: "a body field and another outside HTTP", protocol: ProtocolGeneric, diffs: []models.MockFieldDiff{drift("body.qty"), drift("payload")},
+			want: "Only values drifted (body.qty, payload). keploy's Generic mock matcher reads no keploy.yml noise for body.qty, payload. " + expected + "%[1]s."},
+		// gRPC's matcher reads request-body noise by field-number path, quoted
+		// so YAML reads it as written ("1.10", not 1.1).
+		{name: "a body field of a gRPC call by number", protocol: ProtocolGRPC, diffs: []models.MockFieldDiff{drift("body.1.10")},
+			want: "Only values drifted (body.1.10). " + dynamic + `the request-body fields under test.globalNoise.global.requestbody by field-number path (e.g. requestbody: {"1.10": []}), which keploy's gRPC mock matcher reads with --mock-noise-strict (test.mockNoiseStrict), not when it serves mocks exactly; otherwise %[1]s.`},
 		// A request-body field is offered under the bucket its protocol's
 		// matcher reads, one row per protocol: requestbody for HTTP, MySQL,
 		// MongoDB and HBase, body for Pulsar, and none for the rest.
@@ -257,8 +261,8 @@ func TestHintNamesTheNoiseBucket(t *testing.T) {
 			want: "Only values drifted (body.qty). " + dynamic + bodyQty + "; otherwise %[1]s."},
 		{name: "a body field of a Pulsar call", protocol: ProtocolPulsar, diffs: []models.MockFieldDiff{drift("body.qty")},
 			want: "Only values drifted (body.qty). " + dynamic + "the message payload fields under test.globalNoise.global.body with root-relative keys (e.g. body: {qty: []}), the bucket that also stops keploy test asserting those fields in HTTP response bodies; otherwise %[1]s."},
-		{name: "a body field of a gRPC call", protocol: ProtocolGRPC, diffs: []models.MockFieldDiff{drift("body.qty")},
-			want: "Only values drifted (body.qty). keploy's gRPC mock matcher reads no keploy.yml noise for body.qty. " + expected + "%[1]s."},
+		{name: "a body field of a gRPC call", protocol: ProtocolGRPC, diffs: []models.MockFieldDiff{drift("body.3")},
+			want: "Only values drifted (body.3). " + dynamic + "the request-body fields under test.globalNoise.global.requestbody by field-number path (e.g. requestbody: {\"3\": []}), which keploy's gRPC mock matcher reads with --mock-noise-strict (test.mockNoiseStrict), not when it serves mocks exactly; otherwise %[1]s."},
 		{name: "a body field of an HTTP/2 call", protocol: ProtocolHTTP2, diffs: []models.MockFieldDiff{drift("body.qty")},
 			want: "Only values drifted (body.qty). keploy's HTTP/2 mock matcher reads no keploy.yml noise for body.qty. " + expected + "%[1]s."},
 		{name: "a body field of a PostgreSQL call", protocol: ProtocolPostgres, diffs: []models.MockFieldDiff{drift("body.qty")},

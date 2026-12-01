@@ -108,13 +108,37 @@ type DiskMocks struct {
 	// (residentBudgetBytes); the first records up to it stay there, in mem by
 	// offset, and once one does not fit, it and every record after it go to
 	// the file, at their offset less memEnd.
-	budget int64
-	mem    map[int64][]byte
-	memEnd int64
+	budget     int64
+	mem        map[int64][]byte
+	memEnd     int64
+	fileBuf    []byte // buffered disk writes flushed in chunks or before read-back
+	fileBufOff int64  // file offset corresponding to fileBuf[0]
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
 	records gobRecords
+
+	// beforeCache holds decoded startup-band mocks for one (loadGen, cut,
+	// entryCount) tuple so repeated strict-mode LoadBefore calls decode the
+	// startup band once per test set (bounded by startupCacheBudget, cleared
+	// on Add, SetOnLoad, and Close). Guarded by mu.
+	startupCacheBudget int64
+	beforeCache        beforeBandCache
+	beforeDecodes      atomic.Int64
+}
+
+// defaultStartupBandCacheBytes caps the decoded startup-band cache kept by
+// DiskMocks.LoadBefore (estimated as 2*recordLen + decodedOverhead per entry,
+// matching recordedAt). A 3,581-mock startup band including a 14.69 MB request
+// and 7.85 MB getMore fits under 128 MiB; entries past the cap decode on demand.
+const defaultStartupBandCacheBytes int64 = 128 << 20
+
+type beforeBandCache struct {
+	valid      bool
+	gen        uint64
+	cut        int64
+	entryCount int
+	mocks      []*models.Mock
 }
 
 // diskEntry locates one stored mock: 48 B, held in entries and byName and in
@@ -134,6 +158,9 @@ type diskEntry struct {
 	length      int
 	respOff     int64
 	respLen     int
+	// messageDelivery records models.IsMessageDelivery(m) before a large HTTP
+	// response is elided to disk, so readAt restores it via MarkMessageDelivery.
+	messageDelivery bool
 }
 
 // responseSpillMinBytes: only answers at least this big are kept apart from
@@ -159,6 +186,12 @@ func NewDiskMocks(logger *zap.Logger) (*DiskMocks, error) {
 	return newDiskMocks(logger, residentBudgetBytes)
 }
 
+// NewDiskMocksWithBudget creates a DiskMocks store keeping up to budget bytes
+// of encoded records in memory and spilling the rest to its unlinked temp file.
+func NewDiskMocksWithBudget(logger *zap.Logger, budget int64) (*DiskMocks, error) {
+	return newDiskMocks(logger, budget)
+}
+
 // newDiskMocks is NewDiskMocks keeping up to budget bytes of records in
 // memory.
 func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
@@ -171,13 +204,14 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 		path = ""
 	}
 	return &DiskMocks{
-		id:      diskStores.Add(1),
-		f:       f,
-		path:    path,
-		byName:  make(map[string]diskEntry),
-		logger:  logger,
-		budget:  budget,
-		records: newGobRecords(),
+		id:                 diskStores.Add(1),
+		f:                  f,
+		path:               path,
+		byName:             make(map[string]diskEntry),
+		logger:             logger,
+		budget:             budget,
+		records:            newGobRecords(),
+		startupCacheBudget: defaultStartupBandCacheBytes,
 	}, nil
 }
 
@@ -185,7 +219,7 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 // valid timestamps. Reusable/config and missing-timestamp mocks stay resident
 // (the filter routes them without a window check). Call DeriveLifetime first.
 func EligibleForDisk(m *models.Mock) bool {
-	if m == nil || m.TestModeInfo.Lifetime != models.LifetimePerTest {
+	if m == nil || m.TestModeInfo.Lifetime != models.LifetimePerTest || m.IsReadThrough() {
 		return false
 	}
 	req := m.Spec.ReqTimestampMock
@@ -219,7 +253,10 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 // written as a separate blob and the record encoded with it elided. Called
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
-	spill := EligibleForResponseSpill(m)
+	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
+	// HTTP session/config mocks stored in an unfiltered DiskMocks also spill
+	// large response bodies because the HTTP matcher hydrates on serve.
+	spill := EligibleForResponseSpill(m) || (m != nil && m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -238,6 +275,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			spill, respBlob = false, nil
 		}
 	}
+
+	// Capture IsMessageDelivery before eliding a spilled response body.
+	isDelivery := models.IsMessageDelivery(m)
 
 	// Elide a spilled response for encoding, then restore (caller drops m anyway).
 	httpResp, mongoResp := m.Spec.HTTPResp, m.Spec.MongoResponses
@@ -263,8 +303,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if err != nil {
 		return fmt.Errorf("disk mocks: write %q: %w", m.Name, err)
 	}
-	e := diskEntry{reqTsNano: m.Spec.ReqTimestampMock.UnixNano(), resTsNano: m.Spec.ResTimestampMock.UnixNano(),
-		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen}
+	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
+		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
+		messageDelivery: isDelivery}
 	d.byName[m.Name] = e
 	d.entries = append(d.entries, e)
 	// Listed by kind (RangeKind) for the kinds diskListsKind names.
@@ -336,13 +377,41 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 	}
 	d.finalize = false
+	d.beforeCache = beforeBandCache{}
 	return nil
 }
 
+// diskWriteBufSize batches sequential disk appends into larger WriteAt calls
+// to minimize per-mock write syscalls while keeping buffering bounded.
+const diskWriteBufSize = 256 << 10
+
+// flushFileBufLocked writes any buffered disk bytes to d.f. Caller holds d.mu.
+func (d *DiskMocks) flushFileBufLocked() error {
+	if len(d.fileBuf) == 0 {
+		return nil
+	}
+	if _, err := d.f.WriteAt(d.fileBuf, d.fileBufOff); err != nil {
+		return err
+	}
+	d.fileBuf = d.fileBuf[:0]
+	return nil
+}
+
+// Flush flushes any buffered disk writes to the backing file.
+func (d *DiskMocks) Flush() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return fmt.Errorf("disk mocks: store closed")
+	}
+	return d.flushFileBufLocked()
+}
+
 // writeLocked appends b at the running offset and advances it: in memory
-// while the records so far and b fit the budget, else to the file, and so is
-// every record after it, as the offset only grows. The store keeps b, which
-// nothing may change after. Caller holds mu.
+// while the records so far and b fit the budget, else to the file (buffered
+// in up to diskWriteBufSize chunks), and so is every record after it, as the
+// offset only grows. The store keeps b, which nothing may change after.
+// Caller holds mu.
 func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 	off := d.offset
 	if off+int64(len(b)) <= d.budget {
@@ -354,12 +423,27 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 		d.memEnd = d.offset
 		return off, len(b), nil
 	}
-	n, err := d.f.WriteAt(b, off-d.memEnd)
-	if err != nil {
-		return 0, 0, err
+	fileOff := off - d.memEnd
+	if len(d.fileBuf) == 0 {
+		d.fileBufOff = fileOff
 	}
-	d.offset += int64(n)
-	return off, n, nil
+	if len(d.fileBuf)+len(b) > diskWriteBufSize {
+		if err := d.flushFileBufLocked(); err != nil {
+			return 0, 0, err
+		}
+		if len(b) >= diskWriteBufSize {
+			n, err := d.f.WriteAt(b, fileOff)
+			if err != nil {
+				return 0, 0, err
+			}
+			d.offset += int64(n)
+			return off, n, nil
+		}
+		d.fileBufOff = fileOff
+	}
+	d.fileBuf = append(d.fileBuf, b...)
+	d.offset += int64(len(b))
+	return off, len(b), nil
 }
 
 // bytesAt returns the n bytes stored at off: the record itself while it is
@@ -379,6 +463,12 @@ func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 		}
 		return b, nil
 	}
+	if len(d.fileBuf) > 0 {
+		if err := d.flushFileBufLocked(); err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+	}
 	f, fileOff := d.f, off-d.memEnd
 	d.mu.Unlock()
 	buf := make([]byte, n)
@@ -388,18 +478,24 @@ func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 	return buf, nil
 }
 
-// Finalize sorts the index and the answer-placed one by place
-// (models.PlaceOf: the request timestamp, or the answer's for a mock placed
-// at its answer) for binary search, and the carry-over and staged indexes by
-// request timestamp, which their loads search by, the mocks of one time in
-// the order they were added (sortRecorded). A carry-over or staged mock is
-// never placed at its answer (models.IsAnswerPlaced, held so by
+// Finalize flushes any buffered disk writes and sorts the index and the
+// answer-placed one by place (models.PlaceOf: the request timestamp, or the
+// answer's for a mock placed at its answer) for binary search, and the
+// carry-over and staged indexes by request timestamp, which their loads search
+// by, the mocks of one time in the order they were added (sortRecorded). A
+// carry-over or staged mock is never placed at its answer
+// (models.IsAnswerPlaced, held so by
 // models.TestPlaceOfIsTheAnswerForAMockPlacedAtItsAnswer), so its place is
 // its request time, and a sort of those two by place would order them
 // alike. Idempotent.
 func (d *DiskMocks) Finalize() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if len(d.fileBuf) > 0 {
+		if err := d.flushFileBufLocked(); err != nil && d.logger != nil {
+			d.logger.Warn("disk mocks: flush buffered writes during finalize failed", zap.Error(err))
+		}
+	}
 	if d.finalize {
 		return
 	}
@@ -451,6 +547,9 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 		(*f)(m)
 	}
 	m.SetStoredSize(int64(e.length + e.respLen))
+	if e.messageDelivery {
+		m.MarkMessageDelivery()
+	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen
 		m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
@@ -464,18 +563,28 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 // what it holds (gobRecords; diagnostics/tests).
 func (d *DiskMocks) DecodersBuilt() int64 { return d.records.built.Load() }
 
+// Encodes returns how many gob encode calls the store has performed
+// (gobRecords; diagnostics/tests).
+func (d *DiskMocks) Encodes() int64 { return d.records.encodes.Load() }
+
 // SetOnLoad has f applied to every mock the store reads from now on, as it is
 // decoded, before any caller holds it: the agent puts on them what a test
 // set's first cycle learned, for its retry cycles (learn.KeptLearning.Into).
 // A mock read before keeps what it was read with.
 func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
-	// The generation the keeper's keys name (recordedAt) moves only after
-	// the Store, deferred. Moved before it, a read in between would take
-	// the new generation's key, decode with the old onLoad, and the keeper
-	// would hand that stale recording to every later read of the set. In
-	// this order a read in between keys its recording by the old generation,
-	// which no read after the bump asks again.
-	defer d.loadGen.Add(1)
+	// The generation the keeper's keys name (recordedAt) and beforeCache
+	// validate against moves only after the Store, deferred. Moved before it,
+	// a read in between would take the new generation's key, decode with the
+	// old onLoad, and the keeper or beforeCache would hand that stale
+	// recording to every later read of the set. In this order a read in
+	// between keys its recording by the old generation, which no read after
+	// the bump asks again.
+	defer func() {
+		d.loadGen.Add(1)
+		d.mu.Lock()
+		d.beforeCache = beforeBandCache{}
+		d.mu.Unlock()
+	}()
 	if f == nil {
 		d.onLoad.Store(nil)
 		return
@@ -659,8 +768,11 @@ func (d *DiskMocks) LoadAnswerPlaced(from, to time.Time) ([]*models.Mock, error)
 }
 
 // LoadBefore returns mocks placed strictly before t (models.PlaceOf) — the
-// startup band routed to the startup tree; loaded once, kept resident by
-// caller. A consumer's poll sent as the app boots and answered in a test is
+// startup band routed to the startup tree. Repeated calls for the same
+// (loadGen, t) reuse a bounded decoded band cache and hand out ShallowCopy
+// instances so filter TestModeInfo mutations and serve-time HydrateResponse
+// never alias cached originals; entries past startupCacheBudget decode on
+// demand. A consumer's poll sent as the app boots and answered in a test is
 // placed at its answer, and is that test's, not start-up traffic.
 func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 	d.mu.Lock()
@@ -672,13 +784,111 @@ func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 		d.mu.Unlock()
 		d.Finalize()
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("disk mocks: store closed")
+		}
 	}
+	// Capture loadGen before any readAt/onLoad read so a concurrent SetOnLoad
+	// cannot cause a stale decode to be cached under the new generation.
+	gen := d.loadGen.Load()
 	cut := t.UnixNano()
-	i := sort.Search(len(d.entries), func(k int) bool { return d.entries[k].placeTsNano >= cut })
+	entryCount := len(d.entries)
+	if d.beforeCache.valid && d.beforeCache.gen == gen && d.beforeCache.cut == cut && d.beforeCache.entryCount == entryCount {
+		cached := d.beforeCache.mocks
+		var uncachedIdx []int
+		var uncachedEntries []diskEntry
+		for k, m := range cached {
+			if m == nil {
+				uncachedIdx = append(uncachedIdx, k)
+				uncachedEntries = append(uncachedEntries, d.entries[k])
+			}
+		}
+		d.mu.Unlock()
+		out := make([]*models.Mock, len(cached))
+		for k, m := range cached {
+			if m != nil {
+				out[k] = m.ShallowCopy()
+			}
+		}
+		for j, e := range uncachedEntries {
+			d.beforeDecodes.Add(1)
+			m, err := d.readAt(e)
+			if err != nil {
+				return nil, err
+			}
+			out[uncachedIdx[j]] = m
+		}
+		return out, nil
+	}
+	i := sort.Search(entryCount, func(k int) bool { return d.entries[k].placeTsNano >= cut })
+	if i == 0 {
+		if d.beforeCache.valid && d.beforeCache.cut != cut {
+			d.beforeCache = beforeBandCache{}
+		}
+		d.mu.Unlock()
+		return nil, nil
+	}
 	sel := append([]diskEntry(nil), d.entries[:i]...)
+	budget := d.startupCacheBudget
 	d.mu.Unlock()
-	return d.decodeAll(sel)
+
+	decoded := make([]*models.Mock, len(sel))
+	for k, e := range sel {
+		d.beforeDecodes.Add(1)
+		m, err := d.readAt(e)
+		if err != nil {
+			return nil, err
+		}
+		decoded[k] = m
+	}
+
+	if budget > 0 && d.loadGen.Load() == gen {
+		cached := make([]*models.Mock, len(sel))
+		var used int64
+		for k, e := range sel {
+			est := 2*int64(e.length) + decodedOverhead
+			if used+est <= budget {
+				cached[k] = decoded[k]
+				used += est
+			}
+		}
+		d.mu.Lock()
+		if !d.closed && d.finalize && len(d.entries) == entryCount && d.startupCacheBudget == budget && d.loadGen.Load() == gen {
+			d.beforeCache = beforeBandCache{
+				valid:      true,
+				gen:        gen,
+				cut:        cut,
+				entryCount: entryCount,
+				mocks:      cached,
+			}
+		}
+		d.mu.Unlock()
+		out := make([]*models.Mock, len(decoded))
+		for k, m := range decoded {
+			if cached[k] != nil {
+				out[k] = m.ShallowCopy()
+			} else {
+				out[k] = m
+			}
+		}
+		return out, nil
+	}
+	return decoded, nil
 }
+
+// SetStartupCacheBudget sets the byte budget for LoadBefore's decoded startup
+// band cache (0 disables caching) and clears any cached band.
+func (d *DiskMocks) SetStartupCacheBudget(budget int64) {
+	d.mu.Lock()
+	d.startupCacheBudget = budget
+	d.beforeCache = beforeBandCache{}
+	d.mu.Unlock()
+}
+
+// BeforeDecodes returns how many records LoadBefore has decoded from storage
+// (diagnostics/tests).
+func (d *DiskMocks) BeforeDecodes() int64 { return d.beforeDecodes.Load() }
 
 // RangeRecordedBefore visits the mocks recorded before t, or at t's own
 // instant (integrations.RecordedBeforeReader), by request time (wherever they are placed: one placed at its answer may sit
@@ -704,6 +914,32 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 	keep := d.keeper.Load()
 	for _, e := range sel {
 		m, err := d.recordedAt(e, keep)
+		if err != nil {
+			return err
+		}
+		if !visit(m) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// StreamRecorded visits every mock in the store in recorded request-time order
+// (tie-broken by store offset), decoding one mock at a time directly without
+// caching into the learn RecordingKeeper. Each decoded mock is eligible for GC
+// as soon as visit returns unless visit retains it.
+func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fmt.Errorf("disk mocks: store closed")
+	}
+	sel := append([]diskEntry(nil), d.entries...)
+	d.mu.Unlock()
+	sortRecorded(sel, entryRequest)
+	for _, e := range sel {
+		d.recordedReads.Add(1)
+		m, err := d.readAt(e)
 		if err != nil {
 			return err
 		}
@@ -1021,21 +1257,28 @@ func (d *DiskMocks) decodeAll(sel []diskEntry) ([]*models.Mock, error) {
 	return out, nil
 }
 
-// EarliestReqTs returns the earliest on-disk request timestamp (zero if empty);
-// folded into the replay freeze anchor since boot mocks often live on disk.
+// EarliestReqTs returns the earliest non-zero on-disk request timestamp (zero
+// if empty or if every entry is untimed); folded into the replay freeze anchor
+// since boot mocks often live on disk.
 func (d *DiskMocks) EarliestReqTs() time.Time {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if len(d.entries) == 0 {
-		return time.Time{}
-	}
 	// entries are sorted by place once finalized, and a mock placed at its
-	// answer may be the earliest asked: the minimum is read either way.
-	min := d.entries[0].reqTsNano
-	for _, e := range d.entries[1:] {
-		if e.reqTsNano < min {
-			min = e.reqTsNano
+	// answer may be the earliest asked: the minimum is read either way,
+	// skipping untimed entries (reqTsNano == 0).
+	var min int64
+	found := false
+	for _, e := range d.entries {
+		if e.reqTsNano == 0 {
+			continue
 		}
+		if !found || e.reqTsNano < min {
+			min = e.reqTsNano
+			found = true
+		}
+	}
+	if !found {
+		return time.Time{}
 	}
 	return time.Unix(0, min)
 }
@@ -1085,6 +1328,8 @@ func (d *DiskMocks) Close() error {
 	}
 	d.closed = true
 	d.mem = nil
+	d.fileBuf = nil
+	d.beforeCache = beforeBandCache{}
 	var firstErr error
 	if d.f != nil {
 		if err := d.f.Close(); err != nil {

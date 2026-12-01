@@ -160,7 +160,7 @@ func (v *exactView) oneFewerLocked() map[int]bool {
 	for _, at := range v.repeats {
 		var unmade []int
 		for _, i := range at {
-			if !v.consumed[i] {
+			if !v.consumed[i] && (i >= len(v.stood) || !v.stood[i]) {
 				unmade = append(unmade, i)
 			}
 		}

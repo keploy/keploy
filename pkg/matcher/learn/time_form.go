@@ -22,8 +22,11 @@ import (
 //   - a value learning read as the application's clock: a Clock it
 //     learned; a read it refused as one it cannot check (cannot-check: an
 //     offset the replay does not compare, or a read the call's own answer
-//     holds); or a moment sent at two places, each its own call's read of
-//     the clock (two-sources).
+//     holds); a read whose offset or span learning proved in both runs but
+//     refused as no-clock-read (strict clock-offset bounds, a fine or wide
+//     window, or a server-test read since its test began) with no earlier
+//     place holding it; or a moment sent at two places, each its own call's
+//     read of the clock (two-sources).
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under
@@ -169,7 +172,10 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 		off.Word = c.word
 	}
 	rule := "a time, checked by its form alone (" + off.Forms() + ", keploy.yml's times setting at its default); the clock checks would refuse it " + string(d.Refusal.Kind) + ": " + d.Refusal.Why
-	nd := dc.learned(path, at, n, c.r, c.l, OutcomeClock, rule, nil)
+	if len(c.clientAside) > 0 && !strings.Contains(rule, "keploy.yml's rule "+c.clientRule) {
+		rule += "; set aside " + strings.Join(c.clientAside, ", ") + " under keploy.yml's rule " + c.clientRule
+	}
+	nd := dc.learned(path, at, n, c.r, c.l, OutcomeClock, rule, c.clientAside)
 	off.Why = nd.Line
 	nd.Clock = &off
 	return nd
@@ -220,6 +226,9 @@ func boundTime(path string, rec, live Leaf, from Place, declared bool) string {
 	case declared:
 		return "a field a clock rule in keploy.yml declares"
 	case from.Clock:
+		if from.Client {
+			return "bound to " + placeAt(from) + ", where keploy saw a read of the test's patched clock"
+		}
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock"
 	case from.Offset != nil:
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock plus an offset"

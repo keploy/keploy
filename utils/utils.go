@@ -1039,6 +1039,19 @@ func FindDockerCmd(cmd string) CmdType {
 			return DockerCompose
 		}
 	}
+	// Leading shell NAME=value assignments directly before a compose command
+	// (`COMPOSE_COMPATIBILITY=true docker compose up`, `APP_CONTAINER=x docker
+	// compose up`) are applied by `sh -c` to compose and read into keploy's
+	// compose scope. Assignments before `sudo` are deliberately excluded
+	// because `sudo`'s default env_reset strips them before compose starts.
+	if _, rest, err := LeadingEnvAssignments(cmd); err == nil && rest != cmd {
+		restLower := strings.Join(strings.Fields(strings.ToLower(rest)), " ")
+		for _, pattern := range []string{"docker-compose", "docker compose", "podman-compose", "podman compose"} {
+			if strings.HasPrefix(restLower, pattern) {
+				return DockerCompose
+			}
+		}
+	}
 	// Check for Docker start command patterns
 	for _, pattern := range dockerStartPatterns {
 		if strings.HasPrefix(cmdLower, pattern) {
@@ -1052,6 +1065,318 @@ func FindDockerCmd(cmd string) CmdType {
 		}
 	}
 	return Native
+}
+
+// ErrUnsupportedInlineEnvExpansion is returned by LeadingEnvAssignments when
+// an inline assignment value contains command substitution (`$(...)`,
+// backticks) or shell parameter expansion keploy cannot evaluate statically.
+var ErrUnsupportedInlineEnvExpansion = errors.New("inline environment assignment in the compose command uses command substitution or shell parameter expansion that keploy cannot evaluate; export the variable or put it in an env file")
+
+// LeadingEnvAssignments reads every leading shell NAME=value assignment from
+// cmd before the first non-assignment word (the program), handling single
+// quotes, double quotes (with sh's \" \\ \$ \` escapes), unquoted backslash
+// escapes, unquoted tilde expansion (~ at start of value or after :), and
+// $VAR / ${VAR} / ${VAR:-default} / ${VAR-default} expansion against earlier
+// inline assignments overlaid on keploy's environment. It returns the parsed
+// assignments (nil when there are none), the remainder of cmd starting at the
+// first non-assignment word (or cmd unchanged when no leading assignments
+// apply), and ErrUnsupportedInlineEnvExpansion when an assignment uses command
+// substitution, unquoted ANSI-C/locale quoting ($'...'/$"..."), ~user tilde
+// expansion, quotes/backslashes/unquoted tildes inside a ${...} default, or any
+// other shell parameter expansion keploy cannot evaluate statically. If the leading assignments end
+// at a command separator (;, &, |, \n) with no program word, they belong to a
+// separate shell command and are not passed to the following command's
+// environment, so (nil, cmd, nil) is returned.
+func LeadingEnvAssignments(cmd string) (map[string]string, string, error) {
+	var env map[string]string
+	var expandErr error
+	i, n := 0, len(cmd)
+	for i < n {
+		for i < n && (cmd[i] == ' ' || cmd[i] == '\t' || cmd[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if cmd[i] == ';' || cmd[i] == '&' || cmd[i] == '|' || cmd[i] == '\n' {
+			return nil, cmd, nil
+		}
+		start := i
+		for i < n && isShellVarNameByte(cmd[i], i == start) {
+			i++
+		}
+		if i == start || i >= n || cmd[i] != '=' {
+			if expandErr != nil {
+				return nil, cmd[start:], expandErr
+			}
+			if env == nil {
+				return nil, cmd, nil
+			}
+			return env, cmd[start:], nil
+		}
+		name := cmd[start:i]
+		i++ // skip '='
+		var val strings.Builder
+		var quote byte
+		canExpandTilde := true
+		for i < n {
+			c := cmd[i]
+			switch quote {
+			case 0:
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+					c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' {
+					goto endWord
+				}
+				if c == '\'' || c == '"' {
+					quote = c
+					canExpandTilde = false
+					i++
+					continue
+				}
+				if c == '\\' && i+1 < n {
+					if cmd[i+1] == '\n' {
+						i += 2
+						continue
+					}
+					val.WriteByte(cmd[i+1])
+					canExpandTilde = false
+					i += 2
+					continue
+				}
+				if c == '~' && canExpandTilde {
+					canExpandTilde = false
+					if i+1 >= n || isTildeBoundary(cmd[i+1]) {
+						if home, ok := lookupInlineEnv("HOME", env); ok {
+							val.WriteString(home)
+						} else {
+							val.WriteByte('~')
+						}
+						i++
+						continue
+					}
+					expandErr = ErrUnsupportedInlineEnvExpansion
+					i++
+					continue
+				}
+				if c == '`' {
+					expandErr = ErrUnsupportedInlineEnvExpansion
+					i = skipBacktick(cmd, i)
+					canExpandTilde = false
+					continue
+				}
+				if c == '$' {
+					expanded, nextIdx, err := expandShellVar(cmd, i, env, false)
+					if err != nil {
+						expandErr = err
+					} else {
+						val.WriteString(expanded)
+					}
+					canExpandTilde = false
+					i = nextIdx
+					continue
+				}
+				val.WriteByte(c)
+				canExpandTilde = (c == ':')
+				i++
+			case '\'':
+				if c == '\'' {
+					quote = 0
+				} else {
+					val.WriteByte(c)
+				}
+				i++
+			case '"':
+				if c == '"' {
+					quote = 0
+					i++
+					continue
+				}
+				if c == '\\' && i+1 < n {
+					next := cmd[i+1]
+					if next == '\n' {
+						i += 2
+						continue
+					}
+					if next == '"' || next == '\\' || next == '$' || next == '`' {
+						val.WriteByte(next)
+						i += 2
+						continue
+					}
+				}
+				if c == '`' {
+					expandErr = ErrUnsupportedInlineEnvExpansion
+					i = skipBacktick(cmd, i)
+					continue
+				}
+				if c == '$' {
+					expanded, nextIdx, err := expandShellVar(cmd, i, env, true)
+					if err != nil {
+						expandErr = err
+					} else {
+						val.WriteString(expanded)
+					}
+					i = nextIdx
+					continue
+				}
+				val.WriteByte(c)
+				i++
+			}
+		}
+	endWord:
+		if quote != 0 {
+			if expandErr != nil {
+				return nil, cmd, expandErr
+			}
+			return nil, cmd, nil
+		}
+		if env == nil {
+			env = make(map[string]string)
+		}
+		env[name] = val.String()
+	}
+	if expandErr != nil {
+		return nil, "", expandErr
+	}
+	if env == nil {
+		return nil, cmd, nil
+	}
+	return env, "", nil
+}
+
+func skipBacktick(cmd string, i int) int {
+	for j := i + 1; j < len(cmd); j++ {
+		if cmd[j] == '\\' && j+1 < len(cmd) {
+			j++
+			continue
+		}
+		if cmd[j] == '`' {
+			return j + 1
+		}
+	}
+	return len(cmd)
+}
+
+func skipBalancedGroup(cmd string, i int, open, close byte) int {
+	depth := 0
+	for j := i; j < len(cmd); j++ {
+		if cmd[j] == '\\' && j+1 < len(cmd) {
+			j++
+			continue
+		}
+		switch cmd[j] {
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return j + 1
+			}
+		}
+	}
+	return len(cmd)
+}
+
+func isTildeBoundary(c byte) bool {
+	return c == '/' || c == ':' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+		c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>'
+}
+
+func lookupInlineEnv(name string, inline map[string]string) (string, bool) {
+	if inline != nil {
+		if v, ok := inline[name]; ok {
+			return v, true
+		}
+	}
+	return os.LookupEnv(name)
+}
+
+// expandShellVar expands a `$` expression starting at cmd[i] against inline
+// assignments parsed so far overlaid on keploy's process environment: $VAR,
+// ${VAR}, ${VAR:-default}, and ${VAR-default}. Command substitution ($(...)),
+// deprecated bash arithmetic ($[...]), unquoted ANSI-C/locale quoting
+// ($'...'/$"..."), defaults containing quotes, backslashes, nested expansions,
+// or unquoted tildes, and other parameter expansions return
+// ErrUnsupportedInlineEnvExpansion.
+func expandShellVar(cmd string, i int, inline map[string]string, inDoubleQuote bool) (string, int, error) {
+	n := len(cmd)
+	if i+1 >= n {
+		return "$", i + 1, nil
+	}
+	next := cmd[i+1]
+	if next == '(' {
+		return "", skipBalancedGroup(cmd, i+1, '(', ')'), ErrUnsupportedInlineEnvExpansion
+	}
+	if next == '[' {
+		return "", skipBalancedGroup(cmd, i+1, '[', ']'), ErrUnsupportedInlineEnvExpansion
+	}
+	if !inDoubleQuote && (next == '\'' || next == '"') {
+		return "", i + 1, ErrUnsupportedInlineEnvExpansion
+	}
+	if next == '{' {
+		closeIdx := strings.IndexByte(cmd[i+2:], '}')
+		if closeIdx < 0 {
+			return "", n, ErrUnsupportedInlineEnvExpansion
+		}
+		expr := cmd[i+2 : i+2+closeIdx]
+		j := 0
+		for j < len(expr) && isShellVarNameByte(expr[j], j == 0) {
+			j++
+		}
+		if j == 0 {
+			return "", i + 2 + closeIdx + 1, ErrUnsupportedInlineEnvExpansion
+		}
+		varName := expr[:j]
+		tail := expr[j:]
+		end := i + 2 + closeIdx + 1
+		badDefaultChars := "$`\"'\\"
+		if !inDoubleQuote {
+			badDefaultChars = "$`\"'\\~"
+		}
+		switch {
+		case tail == "":
+			v, _ := lookupInlineEnv(varName, inline)
+			return v, end, nil
+		case strings.HasPrefix(tail, ":-"):
+			dflt := tail[2:]
+			if strings.ContainsAny(dflt, badDefaultChars) {
+				return "", end, ErrUnsupportedInlineEnvExpansion
+			}
+			if v, ok := lookupInlineEnv(varName, inline); ok && v != "" {
+				return v, end, nil
+			}
+			return dflt, end, nil
+		case strings.HasPrefix(tail, "-"):
+			dflt := tail[1:]
+			if strings.ContainsAny(dflt, badDefaultChars) {
+				return "", end, ErrUnsupportedInlineEnvExpansion
+			}
+			if v, ok := lookupInlineEnv(varName, inline); ok {
+				return v, end, nil
+			}
+			return dflt, end, nil
+		default:
+			return "", end, ErrUnsupportedInlineEnvExpansion
+		}
+	}
+	if isShellVarNameByte(next, true) {
+		j := i + 1
+		for j < n && isShellVarNameByte(cmd[j], j == i+1) {
+			j++
+		}
+		v, _ := lookupInlineEnv(cmd[i+1:j], inline)
+		return v, j, nil
+	}
+	if strings.ContainsRune("?$!@*#-0123456789", rune(next)) {
+		return "", i + 2, ErrUnsupportedInlineEnvExpansion
+	}
+	return "$", i + 1, nil
+}
+
+func isShellVarNameByte(c byte, first bool) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+		return true
+	}
+	return !first && c >= '0' && c <= '9'
 }
 
 // RunSubcommandEnd is the offset in cmd just past the run subcommand of a
@@ -1927,49 +2252,10 @@ func availablePortAbove(ephemeral func() (lo, hi uint32, known bool), floor uint
 		top = ephemeralHi
 	}
 	if top > 0 {
-		lo := top + 1
-		span := 65536 - lo // inclusive of 65535
-		// Candidates drawn at random, each on its own (randomProbes of them),
-		// then every port from a random start. Not a scan from the bottom:
-		// it returns the LOWEST free port every time, so two keploy processes
-		// started moments apart — the ordinary CI pattern — are handed an
-		// identical number, each having verified it free; whichever binds
-		// second loses. Nor a scan from a random start alone: every start
-		// inside a run of held ports leads it to the first free port after
-		// the run, so beside such a run (a process holding a block of ports
-		// above the range) the draws of processes started together met there.
-		for i := 0; i < randomProbes; i++ {
-			off, ok := portOffset(span)
-			if !ok {
-				break
-			}
-			if slices.Contains(exclude, lo+off) {
-				continue
-			}
-			free, err := portProbe(lo+off, udp)
-			if err != nil {
-				return 0, err
-			}
-			if free {
-				return lo + off, nil
-			}
-		}
-		start := lo
-		if off, ok := portOffset(span); ok {
-			start = lo + off
-		}
-		for i := uint32(0); i < span; i++ {
-			port := lo + ((start - lo + i) % span)
-			if slices.Contains(exclude, port) {
-				continue
-			}
-			free, err := portProbe(port, udp)
-			if err != nil {
-				return 0, err
-			}
-			if free {
-				return port, nil
-			}
+		if port, found, err := probeRange(top+1, 65535, udp, exclude); err != nil {
+			return 0, err
+		} else if found {
+			return port, nil
 		}
 	}
 
@@ -1982,14 +2268,65 @@ func availablePortAbove(ephemeral func() (lo, hi uint32, known bool), floor uint
 	return osAssignedPort(exclude, udp)
 }
 
+// probeRange searches [lo, hi] for a port outside exclude that portProbe
+// reports free (over TCP, and with udp, over UDP too).
+//
+// Candidates are drawn at random first (randomProbes of them), then every port
+// in [lo, hi] is scanned from a random start. Not a scan from the bottom:
+// that returns the LOWEST free port every time, so two keploy processes
+// started moments apart — the ordinary CI pattern — are handed an identical
+// number, each having verified it free; whichever binds second loses. Nor a
+// scan from a random start alone: every start inside a run of held ports leads
+// it to the first free port after the run, so beside such a run (a process
+// holding a block of ports) the draws of processes started together met there.
+func probeRange(lo, hi uint32, udp bool, exclude []uint32) (uint32, bool, error) {
+	if lo == 0 || hi < lo {
+		return 0, false, nil
+	}
+	span := hi - lo + 1
+	for i := 0; i < randomProbes; i++ {
+		off, ok := portOffset(span)
+		if !ok {
+			break
+		}
+		if slices.Contains(exclude, lo+off) {
+			continue
+		}
+		free, err := portProbe(lo+off, udp)
+		if err != nil {
+			return 0, false, err
+		}
+		if free {
+			return lo + off, true, nil
+		}
+	}
+	start := lo
+	if off, ok := portOffset(span); ok {
+		start = lo + off
+	}
+	for i := uint32(0); i < span; i++ {
+		port := lo + ((start - lo + i) % span)
+		if slices.Contains(exclude, port) {
+			continue
+		}
+		free, err := portProbe(port, udp)
+		if err != nil {
+			return 0, false, err
+		}
+		if free {
+			return port, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
 // osAssignedPort is a port the OS assigns (a listener on ":0", let go before
-// it returns) other than exclude, and, with udp, one a UDP socket binds too.
-// A pick in exclude, or one a UDP socket holds, stays held while the OS is
-// asked again, so the OS cannot hand it back: len(exclude)+1 asks always reach
-// a port outside exclude, and udpHeldPicks more pass over as many picks held
-// over UDP, the OS's picks being its own ephemeral ports, which a UDP socket
-// seldom holds.
+// it returns) other than exclude, and, with udp, one free over both UDP and
+// TCP (osAssignedDNSPort).
 func osAssignedPort(exclude []uint32, udp bool) (uint32, error) {
+	if udp {
+		return osAssignedDNSPort(exclude)
+	}
 	var held []net.Listener
 	defer func() {
 		for _, ln := range held {
@@ -1997,9 +2334,6 @@ func osAssignedPort(exclude []uint32, udp bool) (uint32, error) {
 		}
 	}()
 	asks := len(exclude) + 1
-	if udp {
-		asks += udpHeldPicks
-	}
 	for i := 0; i < asks; i++ {
 		ln, err := portListen(context.Background(), "tcp", ":0")
 		if err != nil {
@@ -2010,26 +2344,152 @@ func osAssignedPort(exclude []uint32, udp bool) (uint32, error) {
 		if slices.Contains(exclude, port) {
 			continue
 		}
-		if !udp {
-			return port, nil
-		}
-		free, err := udpFree(port)
-		if err != nil {
-			return 0, err
-		}
-		if free {
-			return port, nil
-		}
-	}
-	if udp {
-		return 0, fmt.Errorf("failed to find a port other than %v that is free over UDP and TCP, in %d of the OS's picks", exclude, asks)
+		return port, nil
 	}
 	return 0, fmt.Errorf("failed to find a port other than %v", exclude)
 }
 
-// udpHeldPicks is how many of the OS's picks held over UDP osAssignedPort
-// passes over for a DNS server's port before it fails.
+type osPickOutcome struct {
+	port      uint32
+	found     bool
+	picks     int
+	listenErr error
+}
+
+// osAssignedDNSPort finds a port outside exclude that is free over both UDP
+// and TCP on platforms where the ephemeral range is unknown (Windows, macOS)
+// or exhausted above its ceiling.
+//
+// Windows allocates TCP ":0" and UDP ":0" strictly sequentially from separate
+// cursors inside 49152-65535, and Hyper-V / WinNAT / WSL dynamically reserve
+// 100-port contiguous excluded blocks independently per protocol. Asking only
+// TCP ":0" a handful of times fails whenever the sequential TCP cursor enters
+// a 100-port UDP-excluded or UDP-held run — even with thousands of free ports
+// elsewhere.
+//
+// Strategy:
+//  1. Ask the OS for UDP ":0" first (skipping UDP excluded ranges and busy UDP
+//     sockets natively) and verify TCP on that exact port while holding the
+//     UDP socket.
+//  2. If the UDP cursor is stuck in a TCP-excluded/TCP-held block, try the
+//     independent TCP ":0" cursor and verify UDP while holding the TCP socket.
+//  3. If both sequential cursors sit inside excluded/held runs simultaneously,
+//     jump out via random probes (and random-start scan) across the dynamic
+//     range 49152-65535, then ports 16384-49151.
+func osAssignedDNSPort(exclude []uint32) (uint32, error) {
+	asks := len(exclude) + 1 + udpHeldPicks
+	udpRes, err := osAssignedUDPFirst(exclude, asks)
+	if err != nil {
+		return 0, err
+	}
+	if udpRes.found {
+		return udpRes.port, nil
+	}
+	tcpRes, err := osAssignedTCPFirst(exclude, asks)
+	if err != nil {
+		return 0, err
+	}
+	if tcpRes.found {
+		return tcpRes.port, nil
+	}
+	if port, found, err := probeRange(dynamicPortLo, 65535, true, exclude); err != nil {
+		return 0, err
+	} else if found {
+		return port, nil
+	}
+	if port, found, err := probeRange(unprivilegedPortLo, dynamicPortLo-1, true, exclude); err != nil {
+		return 0, err
+	} else if found {
+		return port, nil
+	}
+	var listenErrs []error
+	if udpRes.listenErr != nil {
+		listenErrs = append(listenErrs, fmt.Errorf("udp :0: %w", udpRes.listenErr))
+	}
+	if tcpRes.listenErr != nil {
+		listenErrs = append(listenErrs, fmt.Errorf("tcp :0: %w", tcpRes.listenErr))
+	}
+	base := fmt.Sprintf("failed to find a port other than %v that is free over UDP and TCP, after %d UDP and %d TCP OS picks and scanning ports %d-65535", exclude, udpRes.picks, tcpRes.picks, unprivilegedPortLo)
+	if len(listenErrs) > 0 {
+		return 0, fmt.Errorf("%s (%w)", base, errors.Join(listenErrs...))
+	}
+	return 0, errors.New(base)
+}
+
+func osAssignedUDPFirst(exclude []uint32, asks int) (osPickOutcome, error) {
+	var held []net.PacketConn
+	defer func() {
+		for _, pc := range held {
+			_ = pc.Close()
+		}
+	}()
+	for i := 0; i < asks; i++ {
+		pc, err := udpListen("udp", ":0")
+		if err != nil {
+			return osPickOutcome{picks: i, listenErr: err}, nil
+		}
+		held = append(held, pc)
+		port := uint32(pc.LocalAddr().(*net.UDPAddr).Port)
+		if slices.Contains(exclude, port) {
+			continue
+		}
+		free, err := tcpFree(port)
+		if err != nil {
+			return osPickOutcome{picks: i + 1}, err
+		}
+		if free {
+			held = held[:len(held)-1]
+			if err := pc.Close(); err != nil {
+				return osPickOutcome{picks: i + 1}, fmt.Errorf("failed to release probe socket on UDP port %d: %w", port, err)
+			}
+			return osPickOutcome{port: port, found: true, picks: i + 1}, nil
+		}
+	}
+	return osPickOutcome{picks: asks}, nil
+}
+
+func osAssignedTCPFirst(exclude []uint32, asks int) (osPickOutcome, error) {
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	for i := 0; i < asks; i++ {
+		ln, err := portListen(context.Background(), "tcp", ":0")
+		if err != nil {
+			return osPickOutcome{picks: i, listenErr: err}, nil
+		}
+		held = append(held, ln)
+		port := uint32(ln.Addr().(*net.TCPAddr).Port)
+		if slices.Contains(exclude, port) {
+			continue
+		}
+		free, err := udpFree(port)
+		if err != nil {
+			return osPickOutcome{picks: i + 1}, err
+		}
+		if free {
+			held = held[:len(held)-1]
+			if err := ln.Close(); err != nil {
+				return osPickOutcome{picks: i + 1}, fmt.Errorf("failed to release probe listener on port %d: %w", port, err)
+			}
+			return osPickOutcome{port: port, found: true, picks: i + 1}, nil
+		}
+	}
+	return osPickOutcome{picks: asks}, nil
+}
+
+// udpHeldPicks is how many OS ":0" picks blocked on the opposite protocol each
+// sequential pass in osAssignedDNSPort passes over before switching strategy.
 const udpHeldPicks = 8
+
+// dynamicPortLo and unprivilegedPortLo bound the fallback probe ranges used
+// when both sequential OS ":0" cursors sit inside excluded or held runs.
+const (
+	dynamicPortLo      uint32 = 49152
+	unprivilegedPortLo uint32 = 16384
+)
 
 // randomProbes is how many candidates availablePortAbove draws at random
 // before it scans: with half the ports held, all 32 miss about once in four
@@ -2090,6 +2550,19 @@ func udpFree(port uint32) (bool, error) {
 	}
 	if err := pc.Close(); err != nil {
 		return false, fmt.Errorf("failed to release probe socket on UDP port %d: %w", port, err)
+	}
+	return true, nil
+}
+
+// tcpFree says whether a plain TCP listener binds port, which it then lets go;
+// a failed Close is an error, as probePort's.
+func tcpFree(port uint32) (bool, error) {
+	ln, err := portListen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return false, nil
+	}
+	if err := ln.Close(); err != nil {
+		return false, fmt.Errorf("failed to release probe listener on port %d: %w", port, err)
 	}
 	return true, nil
 }
@@ -2453,6 +2926,44 @@ func EnsureRmBeforeName(cmd string) string {
 		return cmd[:nameStart] + "--rm " + cmd[nameStart:]
 	}
 	return cmd
+}
+
+// DockerRunHasRm reports whether cmd is a `docker run` (or `docker container
+// run`) command whose run options enable auto-removal (--rm, --rm=true,
+// --rm=1). Options after the image name or `--` belong to the container
+// command and are ignored; when `--rm` appears more than once, the last value
+// wins, matching Docker CLI's flag parser.
+func DockerRunHasRm(cmd string) bool {
+	words, ok := scanShellWords(cmd)
+	if !ok {
+		return false
+	}
+	optStart := dockerRunOptionsStart(words)
+	if optStart < 0 {
+		return false
+	}
+	rm := false
+	for i := optStart; i < len(words); i++ {
+		w := words[i].value
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			break
+		}
+		if w == "--rm" {
+			rm = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(w, "--rm="); ok {
+			b, err := strconv.ParseBool(val)
+			if err == nil {
+				rm = b
+			}
+			continue
+		}
+		if dockerRunFlagTakesNext(w) {
+			i++
+		}
+	}
+	return rm
 }
 
 // dockerLongFlagValue returns the value of the first occurrence of any of

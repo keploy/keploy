@@ -675,7 +675,7 @@ func TestModifyDockerRunRefusesAStart(t *testing.T) {
 func childStackOf(t *testing.T, project string) *docker.ComposeChildOutput {
 	t.Helper()
 	out, err := docker.StartComposeChildOutput(context.Background(),
-		[]byte("services:\n  app:\n    image: app\n"), project, t.TempDir(), nil)
+		[]byte("services:\n  app:\n    image: app\n"), docker.ComposeScope{ProjectName: project, ProjectDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("start compose child output: %v", err)
 	}
@@ -832,6 +832,44 @@ func TestRecentAppLogsKeepsDockerLogsForAUsersOwnDockerCommand(t *testing.T) {
 		a.composeChildOut.Store(stack)
 		if got := a.recentAppLogs(context.Background()); got != "from docker logs" || len(d.asked) != 1 || d.asked[0] != "app" {
 			t.Errorf("%s: recentAppLogs = %q, asking docker logs of %v; want docker logs of app", kind, got, d.asked)
+		}
+	}
+}
+
+// secretLogsDaemon answers ContainerLogs with an app line holding
+// plantedAppValue on stdout and stderr, framed as the daemon frames it.
+type secretLogsDaemon struct{ docker.Client }
+
+func (secretLogsDaemon) ContainerLogs(context.Context, string, container.LogsOptions) (io.ReadCloser, error) {
+	var b bytes.Buffer
+	_, _ = stdcopy.NewStdWriter(&b, stdcopy.Stdout).Write([]byte("token " + plantedAppValue + "\n"))
+	_, _ = stdcopy.NewStdWriter(&b, stdcopy.Stderr).Write([]byte("err " + plantedAppValue + "\n"))
+	return io.NopCloser(&b), nil
+}
+
+// ttyAppCutter cuts child output kept in a persisted sink but not keploy's
+// console's (CutsChildOutput false, as on a terminal).
+type ttyAppCutter struct{ appCutter }
+
+func (ttyAppCutter) CutsChildOutput() bool          { return false }
+func (ttyAppCutter) CutsPersistedChildOutput() bool { return true }
+
+// What `docker logs` kept of a user's own container reaches an AppError's
+// AppLogs and the report's app_logs, persisted: it is cut as an app tail is,
+// also when keploy runs on a terminal, and is as docker kept it with nothing
+// to cut.
+func TestRecentAppLogsCutsWhatDockerLogsKept(t *testing.T) {
+	t.Cleanup(func() { keployLog.SetRedactor(nil) })
+	a := &App{logger: zap.NewNop(), kind: utils.DockerRun, container: "app", docker: secretLogsDaemon{}}
+
+	keployLog.SetRedactor(nil)
+	if got, want := a.recentAppLogs(context.Background()), "token "+plantedAppValue+"\nerr "+plantedAppValue; got != want {
+		t.Fatalf("with no redactor, recentAppLogs = %q, want %q", got, want)
+	}
+	for _, r := range []keployLog.Redactor{appCutter{}, ttyAppCutter{}} {
+		keployLog.SetRedactor(r)
+		if got, want := a.recentAppLogs(context.Background()), "token ***\nerr ***"; got != want {
+			t.Errorf("%T: recentAppLogs = %q, want %q", r, got, want)
 		}
 	}
 }

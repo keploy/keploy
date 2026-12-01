@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -55,8 +57,17 @@ func New(logger *zap.Logger, cfg *config.Config, reportDB ReportDB, testDB TestD
 		reportDB: reportDB,
 		testDB:   testDB,
 	}
-	// 1MB buffered writer
-	r.out = bufio.NewWriterSize(os.Stdout, 1<<20)
+	// 1MB buffered writer. Suppressed only when the caller (the enterprise
+	// CLI's cloud replay) has raised the global log level above Info.
+	// The OSS CLI and CI keep InfoLevel, so their report output stays.
+	// Every output path writes through r.out, the machine formats too
+	// (--format junit/ndjson, --json): a caller that raises the level before
+	// building a Report gets none of them. `keploy report` never does.
+	out := io.Writer(os.Stdout)
+	if log.IsQuietMode() {
+		out = io.Discard
+	}
+	r.out = bufio.NewWriterSize(out, 1<<20)
 	// Reuse one pretty printer
 	pr := pp.New()
 	pr.WithLineInfo = false
@@ -1576,22 +1587,32 @@ func notJudgedLines(test models.TestResult) string {
 
 // addStatusCodeDiffs adds status code differences to the diff printer
 func (r *Report) addStatusCodeDiffs(test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
-	if !test.Result.StatusCode.Normal {
-		logDiffs.PushStatusDiff(
-			fmt.Sprint(test.Result.StatusCode.Expected),
-			fmt.Sprint(test.Result.StatusCode.Actual),
-		)
+	if statusChangeShown(test) {
+		// As the compact table and JUnit show it (statusTexts).
+		expected, actual := statusTexts(test)
+		logDiffs.PushStatusDiff(expected, actual)
 	}
 	return nil
 }
 
-// addHeaderDiffs adds header differences to the diff printer
+// addHeaderDiffs adds header differences to the diff printer: an answer's
+// headers, and a gRPC answer's trailers (grpc-message among them), named
+// "trailer <name>" so the two blocks cannot be confused.
 func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
 	for _, headerResult := range test.Result.HeadersResult {
 		if !headerResult.Normal {
 			actualValue := strings.Join(headerResult.Actual.Value, ", ")
 			expectedValue := strings.Join(headerResult.Expected.Value, ", ")
 			logDiffs.PushHeaderDiff(expectedValue, actualValue, headerResult.Actual.Key, nil)
+		}
+	}
+	for _, tr := range test.Result.TrailerResult {
+		if !tr.Normal {
+			key := tr.Expected.Key
+			if key == "" {
+				key = tr.Actual.Key
+			}
+			logDiffs.PushHeaderDiff(strings.Join(tr.Expected.Value, ", "), strings.Join(tr.Actual.Value, ", "), "trailer "+key, nil)
 		}
 	}
 	return nil
@@ -1626,9 +1647,11 @@ func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiff
 // so no answer was compared. So is a test set refused whole, which is no
 // placeholder's refusal (wholeSetRefusal).
 func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
-	var failed, refused, set []models.TemplateFailure
+	var failed, refused, set, tcRefused []models.TemplateFailure
 	for _, f := range fs {
 		switch {
+		case testCaseRefusalFailure(f):
+			tcRefused = append(tcRefused, f)
 		case wholeSetRefusal(f):
 			set = append(set, f)
 		case f.Refused:
@@ -1644,6 +1667,7 @@ func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
 		{"=== TEMPLATE VARIABLES THE ANSWER DID NOT SATISFY ===", failed},
 		{"=== TEMPLATE PLACEHOLDERS REFUSED WHEN THE TEST SET LOADED (THE TEST CASE WAS NOT SENT) ===", refused},
 		{"=== TEST SET REFUSED WHEN IT LOADED (THE TEST CASE WAS NOT SENT) ===", set},
+		{"=== TEST CASE REFUSED BEFORE SEND (NOT SENT) ===", tcRefused},
 	} {
 		if len(s.fs) == 0 {
 			continue
@@ -1722,12 +1746,17 @@ func (r *Report) printDefaultBodyDiff(bodyResult models.BodyResult) error {
 
 // uncheckedLines is test's line for the background writes its window, or the
 // gap before it, answered by their kind, unchecked (models.UncheckedLine),
-// indented under its status and newline-ended; "" for a test with
-// none, as every report written without the proven switch has.
+// then a line for each read it answered from before a write the replay had
+// not made yet (models.BeforeWriteLines), each indented under its status and
+// newline-ended; "" for a test with none, as every report written without
+// the proven switch has.
 func uncheckedLines(test models.TestResult) string {
-	line := models.UncheckedLine(test.TestCaseID, test.Answers)
-	if line == "" {
-		return ""
+	var sb strings.Builder
+	if line := models.UncheckedLine(test.TestCaseID, test.Answers); line != "" {
+		sb.WriteString("  " + line + "\n")
 	}
-	return "  " + line + "\n"
+	for _, line := range models.BeforeWriteLines(test.TestCaseID, test.Answers) {
+		sb.WriteString("  " + line + "\n")
+	}
+	return sb.String()
 }

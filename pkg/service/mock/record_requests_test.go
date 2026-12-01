@@ -832,7 +832,7 @@ func TestRecordAndReplayPutASetupCallInTheParentTest(t *testing.T) {
 
 	recorded := map[string][]*models.TestCase{"e2e/orders.TestFlow": {httpCase("test-1", "POST", "/apps", 201, "{}", setup)}}
 	actual := []*models.TestCase{httpCase("", "POST", "/apps", 201, "{}", setup.Add(time.Millisecond))}
-	out := pairCases(flowMarks(), recorded, actual, func(*models.TestCase, *models.HTTPResp) (bool, *models.Result) { return true, nil })
+	out := pairCases(flowMarks(), recorded, actual, func(*models.TestCase, *models.HTTPResp) (bool, *models.Result) { return true, nil }, nil)
 	require.Len(t, out, 1)
 	require.NotNil(t, out[0].Actual, "replay sees the request where record put it")
 	require.True(t, out[0].Passed)
@@ -1442,4 +1442,99 @@ func TestAMappingListsNoAnswerTheClientNeverRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// interruptRunnerInstr embeds *runnerInstr (which implements GetIncoming so
+// --record-requests stays enabled) and invokes onRun as Run begins.
+type interruptRunnerInstr struct {
+	*runnerInstr
+	onRun func()
+}
+
+func (r *interruptRunnerInstr) Run(ctx context.Context, opts models.RunOptions) models.AppError {
+	if r.onRun != nil {
+		r.onRun()
+	}
+	return r.runnerInstr.Run(ctx, opts)
+}
+
+// An unkept re-record (interrupted with nothing captured, zero calls captured,
+// or a failing runner) must never delete the existing mock set's old test
+// cases. Previously, Record deferred deleteCases unconditionally, so even an
+// interrupt that logged "existing mock set was left unchanged" wiped the set's
+// old test cases (and in judged-record mode or with a non-disk TestDB, saveSet
+// did not restore them).
+func TestUnkeptReRecordKeepsOldTestCases(t *testing.T) {
+	t.Run("interrupted-nothing-captured", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		r := newRunnerInstr(t)
+		instr := &interruptRunnerInstr{runnerInstr: r, onRun: cancel}
+		cfg := instrConfig(r.composeInstr, utils.Native, "./shop.test -test.v")
+		cfg.Path = t.TempDir()
+		withRequests(cfg)
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		core, logs := observer.New(zapcore.InfoLevel)
+		db := &memTestDB{existing: []*models.TestCase{caseAt("test-1", runnerT0), caseAt("test-2", runnerT0)}}
+		svc := New(zap.New(core), instr, stubMockDB{}, nil, nil, nil, cfg)
+		svc.(TestDBSetter).SetTestDB(db)
+
+		require.NoError(t, svc.Record(ctx))
+		require.Empty(t, db.deleted, "interrupted re-record with nothing captured must not delete old test cases")
+		require.NotEmpty(t, logs.FilterMessageSnippet("existing mock set was left unchanged").All())
+	})
+
+	t.Run("interrupted-nothing-captured-real-disk-judged", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		judgedBuild(t)
+
+		dir := t.TempDir()
+		set := filepath.Join(dir, "set")
+		require.NoError(t, os.MkdirAll(filepath.Join(set, "tests"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(set, "assets", "test-1"), 0o755))
+		caseFile := filepath.Join(set, "tests", "test-1.yaml")
+		assetFile := filepath.Join(set, "assets", "test-1", "body.txt")
+		require.NoError(t, os.WriteFile(caseFile, []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: test-1\n"), 0o600))
+		require.NoError(t, os.WriteFile(assetFile, []byte("keep-body"), 0o600))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		r := newRunnerInstr(t)
+		instr := &interruptRunnerInstr{runnerInstr: r, onRun: cancel}
+		cfg := instrConfig(r.composeInstr, utils.Native, "./shop.test -test.v")
+		cfg.Path = dir
+		withRequests(cfg)
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		svc := New(zap.NewNop(), instr, mockdb.New(zap.NewNop(), dir, ""), mapdb.New(zap.NewNop(), dir, ""), nil, nil, cfg)
+		svc.(TestDBSetter).SetTestDB(testdb.New(zap.NewNop(), dir))
+
+		require.NoError(t, svc.Record(ctx))
+		_, err := os.Stat(caseFile)
+		require.NoError(t, err, "interrupted judged re-record deleted old test-1.yaml from disk")
+		_, err = os.Stat(assetFile)
+		require.NoError(t, err, "interrupted judged re-record deleted old test-1 assets from disk")
+	})
+
+	t.Run("zero-captured-calls", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := newRunnerInstr(t)
+		db := &memTestDB{existing: []*models.TestCase{caseAt("test-9", runnerT0)}}
+		require.NoError(t, recordSetWith(t, zap.NewNop(), instr, nil, db, withRequests))
+		require.Empty(t, db.deleted, "zero-capture re-record must not delete old test cases")
+	})
+
+	t.Run("runner-failed", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		base := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrUnExpected, Err: errors.New("exit status 1")})
+		instr := &runnerInstr{composeInstr: base, mocks: []*models.Mock{mockAt("mock-0", runnerT0.Add(5*time.Millisecond))}}
+		db := &memTestDB{existing: []*models.TestCase{caseAt("test-9", runnerT0)}}
+		_ = recordSetWith(t, zap.NewNop(), instr, nil, db, withRequests)
+		require.Empty(t, db.deleted, "failed re-record must not delete old test cases")
+	})
 }

@@ -66,11 +66,11 @@ func SetChildConsoleTee(cmd *exec.Cmd, tee func() io.Writer) (*ChildConsole, err
 	return setChildConsole(cmd, tee, false)
 }
 
-// SetAgentConsole is SetChildConsole for a keploy agent, whose lines go, while
-// a run log is open, to the run log or to keploy's own by their level
-// (keployLog.RunLogWriter).
-func SetAgentConsole(cmd *exec.Cmd) (*ChildConsole, error) {
-	return setChildConsole(cmd, nil, true)
+// SetAgentConsole is SetChildConsoleTee for a keploy agent, whose lines go,
+// while a run log is open, to the run log or to keploy's own by their level
+// (keployLog.RunLogWriter). A nil tee copies them nowhere else.
+func SetAgentConsole(cmd *exec.Cmd, tee func() io.Writer) (*ChildConsole, error) {
+	return setChildConsole(cmd, tee, true)
 }
 
 func setChildConsole(cmd *exec.Cmd, tee func() io.Writer, runLog bool) (*ChildConsole, error) {
@@ -187,7 +187,12 @@ type ChildOutputCopy struct {
 // copy is waited on (Done) before it is closed, and ends at EIO, once the
 // kernel has moved to it all the command wrote.
 func StartChildOutputCopy(dst io.Writer, src *os.File, keep bool) *ChildOutputCopy {
-	cw := keployLog.NewChildOutputWriter(dropErrors{dst})
+	var cw *keployLog.ChildOutputWriter
+	if _, isTee := dst.(teeWriter); isTee {
+		cw = keployLog.NewPersistedChildOutputWriter(dropErrors{dst})
+	} else {
+		cw = keployLog.NewChildOutputWriter(dropErrors{dst})
+	}
 	c := &ChildOutputCopy{
 		src:      src,
 		dst:      cw,

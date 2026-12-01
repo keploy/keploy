@@ -53,6 +53,10 @@ type Config struct {
 	// a recording made outside every test (in TestMain or at start-up), of
 	// a call it names exactly: its method, and the whole path as pathPrefix.
 	SessionCalls []models.SessionCallRule `json:"sessionCalls,omitempty" yaml:"sessionCalls,omitempty" mapstructure:"sessionCalls"`
+	// Redis declares, for a Redis the app writes in the run, the key shapes
+	// that hold a word the app drew itself, such as a job's uuid.
+	// Enterprise-only: consumed by the enterprise Redis parser; ignored in OSS builds.
+	Redis RedisConfig `json:"redis,omitempty" yaml:"redis,omitempty" mapstructure:"redis"`
 	// MysqlPorts pins destination ports to the MySQL parser, skipping
 	// auto-detection for them; a non-empty list replaces the built-in
 	// defaults (3306, 4000). The defaults are only a hint (a client that
@@ -485,6 +489,29 @@ type Normalize struct {
 // otherwise pass.
 const DefaultHealthPollTimeout = 3 * time.Minute
 
+// RedisConfig is keploy.yaml's redis block (enterprise-only: parsed here and
+// forwarded to the enterprise Redis parser; ignored in OSS builds).
+type RedisConfig struct {
+	Drawn []RedisDrawnPlace `json:"drawn,omitempty" yaml:"drawn,omitempty" mapstructure:"drawn"`
+}
+
+// RedisDrawnPlace is one enterprise-only Redis key shape: literal text, {draw}
+// where a word the app drew stands (32 or 24 hex digits, or a dashed uuid) and
+// {same} where a word must equal the recording's, as in rq:job:{draw}. Ignored
+// in OSS builds.
+type RedisDrawnPlace struct {
+	Key string `json:"key" yaml:"key" mapstructure:"key"`
+}
+
+// DrawnKeys is the declared key shapes.
+func (c RedisConfig) DrawnKeys() []string {
+	keys := make([]string, 0, len(c.Drawn))
+	for _, p := range c.Drawn {
+		keys = append(keys, p.Key)
+	}
+	return keys
+}
+
 type Test struct {
 	SelectedTests     map[string][]string `json:"selectedTests" yaml:"selectedTests" mapstructure:"selectedTests"`
 	GlobalNoise       Globalnoise         `json:"globalNoise" yaml:"globalNoise" mapstructure:"globalNoise"`
@@ -714,8 +741,16 @@ type Report struct {
 }
 
 type Globalnoise struct {
-	Global   GlobalNoise  `json:"global" yaml:"global" mapstructure:"global"`
-	Testsets TestsetNoise `json:"test-sets" yaml:"test-sets" mapstructure:"test-sets"`
+	Global    GlobalNoise     `json:"global" yaml:"global" mapstructure:"global"`
+	Testsets  TestsetNoise    `json:"test-sets" yaml:"test-sets" mapstructure:"test-sets"`
+	Endpoints []EndpointNoise `json:"endpoints,omitempty" yaml:"endpoints,omitempty" mapstructure:"endpoints"`
+}
+
+type EndpointNoise struct {
+	Method string `json:"method,omitempty" yaml:"method,omitempty" mapstructure:"method"`
+	Path   string `json:"path" yaml:"path" mapstructure:"path"`
+	Body   Noise  `json:"body,omitempty" yaml:"body,omitempty" mapstructure:"body"`
+	Header Noise  `json:"header,omitempty" yaml:"header,omitempty" mapstructure:"header"`
 }
 
 type ReplaceWith struct {

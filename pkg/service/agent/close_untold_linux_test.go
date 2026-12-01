@@ -69,6 +69,8 @@ func TestAnUntoldCloseBesideASeenMiss(t *testing.T) {
 			if during {
 				require.Contains(t, stock.Evidence.Reason, "keploy also cannot tell whether bytes the application wrote to 1 connection(s) this test used")
 				require.True(t, strings.HasSuffix(stock.Evidence.Reason, "the call keploy saw miss fails the test whatever they held."), "nothing is left to say after the untold close: %q", stock.Evidence.Reason)
+				// The reason states what keploy saw: it names no command.
+				require.Empty(t, commandsIn(t, stock.Evidence.Reason), stock.Evidence.Reason)
 			} else {
 				require.NotContains(t, stock.Evidence.Reason, "keploy also cannot tell")
 			}

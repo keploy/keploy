@@ -133,11 +133,12 @@ func ExcludedFromDependencyAssertion(kind Kind) bool {
 // dependency. index is the dependency's position in the test's RECORDED
 // (filtered) dependency list — never its position among the emitted rows,
 // which would make the name depend on what else went missing in that run —
-// depType the normalised protocol family (see DepTypeForKind), and target a
-// human-meaningful destination (method + host/path, host:port, request
-// summary, …). depType and target are both optional: the mock pool does not
-// always carry them and a row must stay readable without them rather than
-// degrade to "deps[0]  (presence)".
+// depType the normalised protocol family (see DepTypeForKind), and target the
+// call's shape and destination, never a value it sent ("POST /{} ->
+// payments:8080", "SELECT ? -> db:5432": the name reaches the report, JUnit
+// and NDJSON; the replayer's depTargetsFor). depType and target are both
+// optional: the mock pool does not always carry them and a row must stay
+// readable without them rather than degrade to "deps[0]  (presence)".
 func DepRowName(index int, depType, target string) string {
 	return depRowName(strconv.Itoa(index), depType, target)
 }

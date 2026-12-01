@@ -267,6 +267,22 @@ func isMongoCall(protocol string) bool {
 // shape says "…".
 const mongoMaxKeys = 8
 
+// isMongoWireOpCode reports whether tok is a MongoDB wire-protocol opcode
+// prefix written by the recorder (e.g. "OP_MSG", "OP_QUERY", "OP_GET_MORE"):
+// "OP_" followed by one or more uppercase ASCII letters or '_'.
+func isMongoWireOpCode(tok string) bool {
+	if !strings.HasPrefix(tok, "OP_") || len(tok) <= 3 {
+		return false
+	}
+	for i := 3; i < len(tok); i++ {
+		c := tok[i]
+		if (c < 'A' || c > 'Z') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // mongoShape is a MongoDB miss's summary in its shape: "<command>", or
 // "<command> on <namespace>", then "filter <key>,<key>" when the summary
 // names its filter's keys, as a shape of one does (mongoMissShape). The
@@ -280,6 +296,22 @@ func mongoShape(summary string) string {
 	f := strings.Fields(summary)
 	if len(f) == 0 {
 		return ""
+	}
+	if isMongoWireOpCode(f[0]) && len(f) >= 2 && f[1] != "on" && f[1] != "filter" {
+		// Reshape the recorder's "OP_<code> <cmd> [<ns>]" (e.g.
+		// "OP_MSG insert app.users") into "<cmd> [on <ns>]" before shaping so
+		// collection commands and $cmd queries preserve their command and
+		// shaped namespace while non-collection commands drop any argument
+		// token (keeping mongoShape idempotent).
+		f = f[1:]
+		if len(f) >= 2 && f[1] != "on" && f[1] != "filter" && !strings.HasPrefix(f[1], "{") && !strings.HasPrefix(f[1], "[") {
+			if mongoNamesCollection(f[0]) || f[1] == "$cmd" || strings.HasSuffix(f[1], ".$cmd") {
+				reshaped := make([]string, 0, len(f)+1)
+				reshaped = append(reshaped, f[0], "on")
+				reshaped = append(reshaped, f[1:]...)
+				f = reshaped
+			}
+		}
 	}
 	out := KeyShape(f[0])
 	i := 1

@@ -179,3 +179,24 @@ func TestHookFailsOnATakenProxyPortAsATakenPort(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentBoundProxyPorts(t *testing.T) {
+	var nilAgent *Agent
+	if p, d := nilAgent.BoundProxyPorts(); p != 0 || d != 0 {
+		t.Fatalf("nil agent BoundProxyPorts = (%d, %d), want (0, 0)", p, d)
+	}
+	if p, d := (&Agent{}).BoundProxyPorts(); p != 0 || d != 0 {
+		t.Fatalf("nil config BoundProxyPorts = (%d, %d), want (0, 0)", p, d)
+	}
+
+	cfg := &config.Config{ProxyPort: 16789, DNSPort: 26789}
+	a := &Agent{config: cfg}
+	if p, d := a.BoundProxyPorts(); p != 16789 || d != 26789 {
+		t.Fatalf("fallback root config BoundProxyPorts = (%d, %d), want (16789, 26789)", p, d)
+	}
+
+	cfg.Agent.ProxyPort, cfg.Agent.DnsPort = 61201, 61202
+	if p, d := a.BoundProxyPorts(); p != 61201 || d != 61202 {
+		t.Fatalf("agent config BoundProxyPorts = (%d, %d), want (61201, 61202)", p, d)
+	}
+}

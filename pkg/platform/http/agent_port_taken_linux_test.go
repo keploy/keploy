@@ -135,3 +135,60 @@ func nativeAgentsTakenPortEndsItsWait(t *testing.T, onPTY, exitsFirst bool) {
 		t.Fatalf("waitForAgent = %v; want utils.ErrPortTaken saying %q", err, failure)
 	}
 }
+
+// A native agent that exits 1 before writing a boot report (e.g. early stderr
+// failure, panic, or Windows sharing error) must surface its last stderr lines
+// in waitForAgent's error, on both non-PTY and PTY starts.
+func TestANativeAgentExitingEarlySurfacesItsStderr(t *testing.T) {
+	for _, onPTY := range []bool{false, true} {
+		name := "non-pty"
+		if onPTY {
+			name = "pty"
+		}
+		t.Run(name, func(t *testing.T) {
+			cmdFn, ptyCmdFn, cachedFn, ptyFn, look := newNativeAgentCommand, newNativeAgentPTYCommand, sudoCredentialsCached, needsAgentPTY, bootLook
+			t.Cleanup(func() {
+				newNativeAgentCommand, newNativeAgentPTYCommand, sudoCredentialsCached, needsAgentPTY, bootLook = cmdFn, ptyCmdFn, cachedFn, ptyFn, look
+			})
+			bootLook = time.Hour
+			const stderrLine = "fatal: failed to replace keploy_winshim.dll: sharing violation"
+			standIn := func(attr *syscall.SysProcAttr) *exec.Cmd {
+				c := exec.Command("sh", "-c", `printf '%s\n' "$1" >&2; exit 1`, "sh", stderrLine)
+				c.SysProcAttr = attr
+				return c
+			}
+			newNativeAgentCommand = func(string, []string, bool) *exec.Cmd {
+				return standIn(&syscall.SysProcAttr{Setpgid: true})
+			}
+			newNativeAgentPTYCommand = func(string, []string) *exec.Cmd {
+				return standIn(&syscall.SysProcAttr{Setsid: true})
+			}
+			sudoCredentialsCached = func() bool { return !onPTY }
+			needsAgentPTY = func() bool { return onPTY }
+
+			a := clientFor(newStandIn(t, drops).url)
+			a.conf.Agent.AgentURI = ""
+			a.agentCancel = func() {}
+			run := newAgentRun()
+			a.run = run
+			grp, gctx := errgroup.WithContext(context.Background())
+			ctx, cancel := context.WithCancel(context.WithValue(gctx, models.ErrGroupKey, grp))
+			exited := make(chan error, 1)
+			if err := a.startNativeAgent(ctx, models.SetupOptions{AgentPort: 26795, ProxyPort: 16789, DnsPort: 26797}, exited, run); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cancel()
+				_ = grp.Wait()
+			})
+			err := waitWithin(t, a, ctx, exited)
+			if err == nil || !strings.Contains(err.Error(), stderrLine) {
+				t.Fatalf("waitForAgent = %v; want error containing %q", err, stderrLine)
+			}
+			var ee interface{ ExitCode() int }
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+				t.Fatalf("waitForAgent = %v; want wrapped exit status 1", err)
+			}
+		})
+	}
+}

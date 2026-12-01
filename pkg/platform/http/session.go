@@ -739,6 +739,7 @@ func (a *AgentClient) setUpRestartedAgent(ctx context.Context) error {
 	instancesAt(agentHost(a.conf.AgentURI())).startedBeforeApp()
 	// A docker-mode agent that restarted holds no container list, nor the
 	// names its networks answer.
+	a.notifyAgentReady(ctx)
 	a.pushContainers(ctx)
 	forgetNetworkNames(a.conf.AgentURI())
 	a.pushNetworkNames(ctx)

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -24,6 +25,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -115,12 +117,41 @@ func TestAnAppConnectToAUnixSocketNoMemberOwnsIsACaptureLoss(t *testing.T) {
 	t.Cleanup(cancel)
 	// The report runs under the proven switch only.
 	t.Setenv(provenswitch.Env, "1")
+	bpfsafety.AllowShortGraceForTest(t)
+	bpfsafety.ResetShutdownForTest(t)
 	h.startUnixConn(ctx)
 	h.unixMu.Lock()
 	loaded := h.unix != nil
+	fallback := h.unix != nil && h.unix.fallback
 	h.unixMu.Unlock()
 	if !loaded {
 		t.Fatal("the AF_UNIX report did not load (the agent's WARN says why)")
+	}
+	if !fallback {
+		graceDir := bpfsafety.ActiveGraceDir()
+		if graceDir == "" {
+			t.Fatal("unixconn attached fexit trampolines without an active bpfsafety grace directory")
+		}
+		entries, err := os.ReadDir(graceDir)
+		if err != nil {
+			t.Fatalf("read unixconn grace dir %s: %v", graceDir, err)
+		}
+		pinned := 0
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "-unixconn-") {
+				pinned++
+			}
+		}
+		if !strings.Contains(graceDir, "/"+bpfsafety.GraceRootSubdir+"/") {
+			t.Fatalf("unixconn grace dir %s must live under /%s/", graceDir, bpfsafety.GraceRootSubdir)
+		}
+		if pinned < len(unixFexitPrograms) {
+			t.Fatalf("expected >= %d pinned unixconn fexit progs in %s, got %d", len(unixFexitPrograms), graceDir, pinned)
+		}
+		t.Cleanup(func() {
+			bpfsafety.GracefulShutdown(context.Background(), zap.NewNop())
+			_ = os.RemoveAll(graceDir)
+		})
 	}
 
 	// A member's own socket first, then the outsider's: the reports come in
@@ -240,5 +271,118 @@ func TestAReadWaitsForTheUnixReportsTheKernelMadeBeforeIt(t *testing.T) {
 	}
 	if len(r.losses) != 1 || r.losses[0].Kind != models.CaptureLossUnixSocket || r.losses[0].What != outside || r.losses[0].Count != 1 {
 		t.Fatalf("the read after the connect: %+v, want the outsider's socket, once", r.losses)
+	}
+}
+
+// TestUnixConnNoHostBPFFSEntersHonestUnprotectedMode proves on a real kernel
+// inside a container PID namespace that when host bpffs is unavailable (e.g.
+// DinD or a plain classic container without /run/keploy/host-bpffs), unixconn
+// keeps recording with its fexit in-kernel peer filter, enters honest
+// unprotected mode (UnprotectedTrampolinesActive() == true,
+// ActiveGraceMode() == GraceModeUnprotected), and returns from GracefulShutdown
+// immediately without spawning a detached holder or blocking exit.
+func TestUnixConnNoHostBPFFSEntersHonestUnprotectedMode(t *testing.T) {
+	if !inOwnPIDNamespace(t) {
+		return
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatal(err)
+	}
+	// Point host bpffs at a non-bpffs temp dir so bpfsafety.Init degrades honestly.
+	t.Setenv(bpfsafety.EnvHostBPFFS, t.TempDir())
+	t.Setenv(bpfsafety.EnvAllowUnprotectedTrampolines, "")
+	t.Setenv(provenswitch.Env, "1")
+	bpfsafety.AllowShortGraceForTest(t)
+	bpfsafety.ResetShutdownForTest(t)
+
+	dir := testnet.SocketDir(t)
+	outside, own := filepath.Join(dir, "outside.sock"), filepath.Join(dir, "member.sock")
+	startUnixHelper(t, "listen "+outside)
+
+	h := unixReportAgent(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.startUnixConn(ctx)
+
+	h.unixMu.Lock()
+	u := h.unix
+	h.unixMu.Unlock()
+	if u == nil {
+		t.Fatal("unixconn failed to load without host bpffs")
+	}
+	if u.fallback {
+		t.Fatalf("unixconn wrongly degraded to tracepoint fallback without host bpffs (why=%q)", u.why)
+	}
+	if !bpfsafety.UnprotectedTrampolinesActive() {
+		t.Fatal("expected bpfsafety.UnprotectedTrampolinesActive()=true when host bpffs is unavailable")
+	}
+	if got := bpfsafety.ActiveGraceMode(); got != bpfsafety.GraceModeUnprotected {
+		t.Fatalf("bpfsafety.ActiveGraceMode() = %q, want %q", got, bpfsafety.GraceModeUnprotected)
+	}
+
+	startUnixHelper(t, "listen "+own)
+	startUnixHelper(t, "connect "+own)
+	startUnixHelper(t, "connect "+outside)
+	if err := h.DrainCaptureLosses(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := h.CaptureLosses()
+	if len(got) != 1 || got[0].What != outside || got[0].Kind != models.CaptureLossUnixSocket || got[0].Count != 1 {
+		t.Fatalf("capture losses %+v, want only outsider socket (in-kernel peer filter intact in PID namespace)", got)
+	}
+
+	detached := false
+	bpfsafety.RegisterDetachHook(func() {
+		detached = true
+	})
+
+	start := time.Now()
+	bpfsafety.GracefulShutdown(context.Background(), zap.NewNop())
+	elapsed := time.Since(start)
+	if !detached {
+		t.Fatal("GracefulShutdown did not run detach hooks synchronously")
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("GracefulShutdown blocked for %v (>= 5s); must not hold exit", elapsed)
+	}
+}
+
+// TestOnKernelUnixConnDisarmClearsFilterMaps proves clearBPFMapAllKeys empties
+// a populated real kernel BPF hash map (killing M11).
+func TestOnKernelUnixConnDisarmClearsFilterMaps(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Name:       "disarm_test_map",
+		Type:       ebpf.Hash,
+		KeySize:    4,
+		ValueSize:  1,
+		MaxEntries: 16,
+	})
+	if err != nil {
+		t.Fatalf("create hash map: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+
+	for _, k := range []uint32{101, 202, 303} {
+		if err := m.Put(k, uint8(1)); err != nil {
+			t.Fatalf("Put(%d): %v", k, err)
+		}
+	}
+	clearBPFMapAllKeys(m)
+
+	var key uint32
+	var val uint8
+	remaining := 0
+	iter := m.Iterate()
+	for iter.Next(&key, &val) {
+		remaining++
+	}
+	if remaining != 0 {
+		t.Fatalf("clearBPFMapAllKeys left %d entries in BPF hash map, want 0 (M11!)", remaining)
 	}
 }

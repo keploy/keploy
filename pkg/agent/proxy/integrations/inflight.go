@@ -124,6 +124,29 @@ func MarkIdle(ctx context.Context) (release func()) {
 	return func() {}
 }
 
+// PastFINHolder is a connection whose handler can register a hold that
+// outlasts the application's FIN (such as an HTTP or SQS fault answer held
+// past FIN in case it was a half-close), so the proxy's teardown drain can
+// end that hold once the application has stopped.
+type PastFINHolder interface {
+	// HoldPastFIN registers cancel to end a hold past the application's FIN
+	// when the proxy drains the connection's close. If a drain has already
+	// begun for the connection, cancel is invoked immediately. The returned
+	// release unregisters cancel once the hold ends.
+	HoldPastFIN(cancel func()) (release func())
+}
+
+// HoldPastFIN registers cancel on ctx's connection holder (WithRequestHolder)
+// so that a teardown drain of the connection's close ends a hold past the
+// application's FIN instead of waiting for ctx. For a holder that is not a
+// PastFINHolder (or nil), it returns a no-op release.
+func HoldPastFIN(ctx context.Context, cancel func()) (release func()) {
+	if h, ok := ctx.Value(requestHolderKey{}).(PastFINHolder); ok && h != nil {
+		return h.HoldPastFIN(cancel)
+	}
+	return func() {}
+}
+
 // RequestHolding is the optional capability of a parser that marks every
 // request it holds (HoldRequest). The proxy type-asserts the parser it
 // serves a connection with, as it does GapResyncCapable.

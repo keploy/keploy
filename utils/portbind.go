@@ -53,7 +53,7 @@ func bindFreePortAbove(ephemeral func() (lo, hi uint32, known bool), bind func(p
 		if err == nil {
 			return port, nil
 		}
-		if !neterr.IsAddrInUse(err) {
+		if !neterr.IsAddrInUse(err) && !neterr.IsBindExcluded(err) {
 			return 0, fmt.Errorf("bind port %d: %w", port, err)
 		}
 		last = err

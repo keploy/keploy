@@ -44,11 +44,11 @@ func recordLaunch(t *testing.T, agentURI string) {
 	t.Cleanup(func() { token.ForgetLaunch(agentURI, launch) })
 }
 
-// TestVerifyControlPlaneGuarded is what makes a broken token handoff loud.
-// Every step between minting the token and the agent enforcing it fails OPEN —
-// the agent serves everything and this process's requests all succeed — so
-// without this check the whole feature can regress to a no-op with every test
-// and every CI lane still green.
+// TestVerifyControlPlaneGuarded is what makes a broken token handoff loud. An
+// agent of this release with no token refuses to start, but an older agent
+// image (or a regression) serves everything while this process's requests all
+// succeed — so without this check the whole feature can regress to a no-op
+// with every test and every CI lane still green.
 func TestVerifyControlPlaneGuarded(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -147,7 +147,8 @@ func TestVerifyControlPlaneGuarded_DoesNotReportAProbeThatCouldNotComplete(t *te
 // else started — a sidecar k8s-proxy injected, a pinned agent image that
 // predates the token — made no token handoff of its own, and the check
 // reported a broken handoff at ERROR, which keploy's CI lanes treat as fatal.
-// A sidecar with no token says for itself that it runs unauthenticated.
+// An agent of this release with no token refuses to start, and says so for
+// itself.
 func TestVerifyControlPlaneGuarded_LeavesAgentsItNeverStartedAlone(t *testing.T) {
 	resetProbeOnce(t)
 
@@ -333,4 +334,25 @@ func TestAgentHealthTicker_ReadinessDoesNotWaitOnTheCheck(t *testing.T) {
 	// so that it cannot dial after this test, when a later test's server
 	// may have this one's port.
 	<-probed
+}
+
+// An agent started under the explicit opt-out serves without a token on
+// purpose: it is not probed, and no failed handoff is reported.
+func TestVerifyControlPlaneGuarded_SkipsAnOptedOutAgent(t *testing.T) {
+	resetProbeOnce(t)
+	prev := optedOutOfAgentAuth
+	optedOutOfAgentAuth = func() bool { return true }
+	t.Cleanup(func() { optedOutOfAgentAuth = prev })
+
+	probed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probed = true
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	core, logs := observer.New(zap.ErrorLevel)
+	recordLaunch(t, srv.URL+"/agent")
+	verifyControlPlaneGuarded(context.Background(), zap.New(core), srv.URL+"/agent")
+	require.False(t, probed, "an opted-out agent was probed")
+	require.Zero(t, logs.Len(), "an opted-out agent was reported as a failed token handoff")
 }

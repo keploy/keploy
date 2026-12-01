@@ -1070,6 +1070,11 @@ func TestRunTestSetOrdinaryFailureStillPrunes(t *testing.T) {
 			h.cases[1].HTTPResp.BodySkipped = tc.bodySkipped
 			h.replayer.hookImpl = prHooks{simErr: map[string]error{"test-2": tc.err}}
 			h.replayer.config.Test.RemoveUnusedMocks = true
+			h.replayer.instrumentation = sayingInstr{
+				prInstr: h.instr,
+				said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+				ok:      true,
+			}
 			_ = h.run(t)
 
 			rep := h.report.report

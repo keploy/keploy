@@ -790,6 +790,9 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 			return integrations.RoundSnapshot{}, false
 		}
 		epoch := m.stagingEpoch.Load()
+		// Phase stays zero (not RoundStartUp) because no exact view is
+		// installed here (unset background serving, e.g. inside an open
+		// keploy-mock scope), so CallRound().BeforeFirstTest() stays false.
 		s := integrations.RoundSnapshot{
 			At:               integrations.RoundAt{Epoch: epoch, Gen: r.gen, Bounds: r.bounds},
 			Reads:            m.windowReads.Load(),
@@ -1553,6 +1556,16 @@ func (h *heldScope) GetStartupMocks() ([]*models.Mock, error) {
 func (h *heldScope) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	return h.held(h.getStartupMocksByKindIn(h.readView(), kind))
 }
+
+func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	return h.held(h.MockManager.GetStagedStartupMocksByKind(kind))
+}
+
+func (h *heldScope) StagedStartupGeneration() uint64 {
+	return h.generation(h.MockManager.StagedStartupGeneration())
+}
+
+var _ integrations.StagedStartupReader = (*heldScope)(nil)
 
 // RangeSessionMocksWithKey is the manager's keyed walk of the session tier
 // (integrations.SessionKeyReader), each mock checked after it is read: the

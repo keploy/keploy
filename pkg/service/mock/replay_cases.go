@@ -8,7 +8,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/protocolbuffers/protoscope"
+	"google.golang.org/protobuf/encoding/protowire"
+
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	httpMatcher "go.keploy.io/server/v3/pkg/matcher/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
@@ -18,12 +24,34 @@ import (
 
 // CaseOutcome is one recorded request replayed: what the app answered this run, compared with the recording.
 type CaseOutcome struct {
-	Flow    string
-	Case    *models.TestCase
-	Actual  *models.HTTPResp // nil when the runner did not make this request
-	Passed  bool
-	Result  *models.Result
-	Skipped bool
+	Flow string
+	Case *models.TestCase
+	// Actual is an HTTP case's answer this run, ActualGrpc a gRPC case's;
+	// both nil when the runner did not make the request.
+	Actual     *models.HTTPResp
+	ActualGrpc *models.GrpcResp
+	Passed     bool
+	Result     *models.Result
+	Skipped    bool
+}
+
+// answered reports whether the runner made the case's request this run.
+func (o CaseOutcome) answered() bool { return o.Actual != nil || o.ActualGrpc != nil }
+
+// grpcKeys pair a gRPC call with a recorded one, as exactKey and requestKey
+// pair an HTTP request: first by its method and every message it sent, then
+// by its method alone.
+var grpcKeys = []func(models.GrpcReq) string{
+	func(r models.GrpcReq) string {
+		var b strings.Builder
+		b.WriteString(r.Headers.PseudoHeaders[":path"])
+		for _, m := range r.AllMessages() {
+			b.WriteString("\x00")
+			b.WriteString(m.DecodedData)
+		}
+		return b.String()
+	},
+	func(r models.GrpcReq) string { return r.Headers.PseudoHeaders[":path"] },
 }
 
 // FlowMocks is what one test used and missed this run, next to what its recording lists.
@@ -151,14 +179,15 @@ func flowAt[V any](windows []models.ScopeWindow, at time.Time, known map[string]
 	return windows[best].Name, true
 }
 
-// pairCases matches the requests the runner made this run with the cases each flow recorded, in order within the flow.
-func pairCases(windows []models.ScopeWindow, recorded map[string][]*models.TestCase, actual []*models.TestCase, compare func(*models.TestCase, *models.HTTPResp) (bool, *models.Result)) []CaseOutcome {
+// pairCases matches the requests the runner made this run with the cases each flow recorded, in order within the flow:
+// an HTTP request with an HTTP case, compared by compare, a gRPC call with a gRPC case, compared by compareGRPC.
+func pairCases(windows []models.ScopeWindow, recorded map[string][]*models.TestCase, actual []*models.TestCase, compare func(*models.TestCase, *models.HTTPResp) (bool, *models.Result), compareGRPC func(*models.TestCase, *models.GrpcResp) (bool, *models.Result)) []CaseOutcome {
 	if len(windows) == 0 {
 		return nil
 	}
 	byFlow := make(map[string][]*models.TestCase)
 	for _, a := range actual {
-		if a.Kind == models.GRPC_EXPORT {
+		if a.Kind == models.GRPC_EXPORT && compareGRPC == nil {
 			continue
 		}
 		if flow, ok := flowAt(windows, caseTime(a), recorded); ok {
@@ -178,16 +207,34 @@ func pairCases(windows []models.ScopeWindow, recorded map[string][]*models.TestC
 		cases := recorded[flow]
 		outs := make([]CaseOutcome, len(cases))
 		for i, rc := range cases {
-			outs[i] = CaseOutcome{Flow: flow, Case: rc, Skipped: rc.Kind == models.GRPC_EXPORT}
+			outs[i] = CaseOutcome{Flow: flow, Case: rc, Skipped: rc.Kind == models.GRPC_EXPORT && compareGRPC == nil}
+		}
+		for _, key := range grpcKeys {
+			for i, rc := range cases {
+				if outs[i].Skipped || outs[i].answered() || rc.Kind != models.GRPC_EXPORT {
+					continue
+				}
+				want := key(rc.GrpcReq)
+				for j, a := range seen {
+					if used[j] || a.Kind != models.GRPC_EXPORT || key(a.GrpcReq) != want {
+						continue
+					}
+					used[j] = true
+					resp := a.GrpcResp
+					outs[i].ActualGrpc = &resp
+					outs[i].Passed, outs[i].Result = compareGRPC(rc, &resp)
+					break
+				}
+			}
 		}
 		for _, key := range []func(method, rawURL string) string{exactKey, requestKey} {
 			for i, rc := range cases {
-				if outs[i].Skipped || outs[i].Actual != nil {
+				if outs[i].Skipped || outs[i].answered() || rc.Kind == models.GRPC_EXPORT {
 					continue
 				}
 				want := key(string(rc.HTTPReq.Method), rc.HTTPReq.URL)
 				for j, a := range seen {
-					if used[j] || key(string(a.HTTPReq.Method), a.HTTPReq.URL) != want {
+					if used[j] || a.Kind == models.GRPC_EXPORT || key(string(a.HTTPReq.Method), a.HTTPReq.URL) != want {
 						continue
 					}
 					used[j] = true
@@ -296,10 +343,20 @@ func attributeMocks(windows []models.ScopeWindow, expected map[string][]models.M
 	return out
 }
 
+// compareGRPCCase checks the app's gRPC answer against the recorded one, as
+// compareCase an HTTP one: the case's own noise and the global noise
+// forgiven, and the metadata a server mints per call (models.
+// IsVolatileResponseHeader).
+func (m *mockService) compareGRPCCase(tc *models.TestCase, actual *models.GrpcResp) (bool, *models.Result) {
+	tc = m.withRunIDs(tc)
+	return grpcMatcher.Match(tc, actual, m.config.Test.GlobalNoise.Global, m.config.Test.IgnoreOrdering, m.logger, false, grpcMatcher.WithAutoHeaderNoise(true))
+}
+
 // compareCase checks the app's answer against the recorded one, forgiving the case's own noise and volatile headers.
 func (m *mockService) compareCase(tc *models.TestCase, actual *models.HTTPResp) (bool, *models.Result) {
 	tc = m.withRunIDs(tc)
-	return httpMatcher.Match(tc, actual, m.config.Test.GlobalNoise.Global, m.config.Test.IgnoreOrdering, m.config.Test.CompareAll, m.logger, false, httpMatcher.WithAutoHeaderNoise(true))
+	noise := httpMatcher.AddEndpointNoise(m.config.Test.GlobalNoise.Global, m.config.Test.GlobalNoise.Endpoints, tc)
+	return httpMatcher.Match(tc, actual, noise, m.config.Test.IgnoreOrdering, m.config.Test.CompareAll, m.logger, false, httpMatcher.WithAutoHeaderNoise(true))
 }
 
 // recordedCases loads the cases each flow recorded, keyed by flow, in recorded order.
@@ -358,5 +415,109 @@ func (m *mockService) withRunIDs(tc *models.TestCase) *models.TestCase {
 			out.HTTPResp.Header[k] = m.ids.Rewrite(v)
 		}
 	}
+	if tc.Kind == models.GRPC_EXPORT {
+		// A gRPC answer holds this run's ids where an HTTP one does: in its
+		// messages and its metadata.
+		msgs := tc.GrpcResp.AllMessages()
+		for i := range msgs {
+			msgs[i].DecodedData = rewriteProtoscope(msgs[i].DecodedData, m.ids.Rewrite)
+		}
+		noMsgs := tc.GrpcResp.NoMessages
+		out.GrpcResp.SetMessages(msgs)
+		out.GrpcResp.NoMessages = noMsgs
+		rewrite := func(h map[string]string) map[string]string {
+			if h == nil {
+				return nil
+			}
+			c := make(map[string]string, len(h))
+			for k, v := range h {
+				c[k] = m.ids.Rewrite(v)
+			}
+			return c
+		}
+		out.GrpcResp.Headers.OrdinaryHeaders = rewrite(tc.GrpcResp.Headers.OrdinaryHeaders)
+		out.GrpcResp.Trailers.OrdinaryHeaders = rewrite(tc.GrpcResp.Trailers.OrdinaryHeaders)
+	}
 	return &out
+}
+
+// rewriteProtoscope is a protoscope message with rewrite applied to each of
+// its strings, read from its bytes: protoscope writes a string quoted, in
+// pieces, as hex, or as a message its bytes parse as, so the text alone
+// does not show every string. A length-delimited field that is a message is
+// rewritten field by field (its lengths stay right); one that is not, or one
+// whose id only shows whole, is rewritten as bytes. Text that does not
+// encode is rewritten as text.
+func rewriteProtoscope(text string, rewrite func(string) string) string {
+	wire, err := utils.ProtoTextToWire(text)
+	if err != nil {
+		return rewrite(text)
+	}
+	out, changed := rewriteWire(wire, rewrite, 0)
+	if !changed {
+		return text
+	}
+	return protoscope.Write(out, protoscope.WriterOptions{})
+}
+
+func rewriteWire(b []byte, rewrite func(string) string, depth int) ([]byte, bool) {
+	if depth > 64 {
+		return b, false
+	}
+	var out []byte
+	changed := false
+	for rest := b; len(rest) > 0; {
+		num, typ, n := protowire.ConsumeTag(rest)
+		if n < 0 {
+			return b, false
+		}
+		m := protowire.ConsumeFieldValue(num, typ, rest[n:])
+		if m < 0 {
+			return b, false
+		}
+		field := rest[:n+m]
+		rest = rest[n+m:]
+		if typ != protowire.BytesType {
+			out = append(out, field...)
+			continue
+		}
+		val, _ := protowire.ConsumeBytes(field[n:])
+		var nv []byte
+		inner := false
+		if !printableText(val) {
+			// Not text: a nested message, rewritten field by field so its
+			// lengths stay right.
+			nv, inner = rewriteWire(val, rewrite, depth+1)
+		}
+		if !inner {
+			// Not a message, or one whose fields do not show the id: its
+			// bytes as a whole.
+			if s := rewrite(string(val)); s != string(val) {
+				nv, inner = []byte(s), true
+			}
+		}
+		if !inner {
+			out = append(out, field...)
+			continue
+		}
+		changed = true
+		out = protowire.AppendTag(out, num, protowire.BytesType)
+		out = protowire.AppendBytes(out, nv)
+	}
+	return out, changed
+}
+
+// printableText reports whether b is UTF-8 text of printable characters: a
+// string, whatever protoscope's writer made of it (it may read it as a
+// message).
+func printableText(b []byte) bool {
+	if len(b) == 0 || !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if !unicode.IsPrint(r) && r != '\n' && r != '\t' {
+			return false
+		}
+	}
+	return true
 }

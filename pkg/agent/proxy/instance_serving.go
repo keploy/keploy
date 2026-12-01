@@ -60,6 +60,10 @@ type instanceServing struct {
 	mgrs map[uint32]*MockManager
 	// misses is each served worker's misses window (missWindowOf).
 	misses map[uint32]*missWindow
+	// retiredServed preserves the TotalServed counts of test workers stopped
+	// within the current replay session so MockActivity().Consumed stays
+	// monotonic across worker exits until the session resets.
+	retiredServed int
 }
 
 // stage applies a staging of kind key to the run's manager m and every
@@ -69,6 +73,20 @@ func (p *Proxy) stage(m *MockManager, key string, apply func(*MockManager)) {
 	s := &p.instances
 	s.stageMu.Lock()
 	defer s.stageMu.Unlock()
+	// Release any prior closure for key (and any retained-unfiltered overlay
+	// when a full mocksWindow staging supersedes it) BEFORE apply runs, so
+	// previous-set slices referenced by the old closure are eligible for GC
+	// before replacement trees are built.
+	dst := s.staged[:0]
+	for _, st := range s.staged {
+		if st.key == key || (key == "mocksWindow" && st.key == "mocksWindowFiltered") {
+			continue
+		}
+		dst = append(dst, st)
+	}
+	clear(s.staged[len(dst):])
+	s.staged = dst
+
 	apply(m)
 	s.mu.RLock()
 	mgrs := make([]*MockManager, 0, len(s.mgrs))
@@ -79,13 +97,40 @@ func (p *Proxy) stage(m *MockManager, key string, apply func(*MockManager)) {
 	for _, wm := range mgrs {
 		apply(wm)
 	}
-	for i, st := range s.staged {
-		if st.key == key {
-			s.staged = append(s.staged[:i], s.staged[i+1:]...)
-			break
-		}
-	}
 	s.staged = append(s.staged, staging{key: key, apply: apply})
+}
+
+// stageRetaining applies a retained-unfiltered staging to m when no
+// multi-worker instance managers are active and m can still retain its
+// unfiltered tier. When multi-worker managers exist (len(s.mgrs) > 0), or
+// when m declines retention (returning false), it mutates nothing, records
+// nothing in s.staged, and returns false so the caller falls back cleanly to
+// a full staging.
+func (p *Proxy) stageRetaining(m *MockManager, key string, apply func(*MockManager) bool) bool {
+	s := &p.instances
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	s.mu.RLock()
+	hasWorkers := len(s.mgrs) > 0
+	s.mu.RUnlock()
+	if hasWorkers || !m.CanRetainUnfiltered() {
+		return false
+	}
+	if !apply(m) {
+		return false
+	}
+	if key != "" {
+		dst := s.staged[:0]
+		for _, st := range s.staged {
+			if st.key == key {
+				continue
+			}
+			dst = append(dst, st)
+		}
+		clear(s.staged[len(dst):])
+		s.staged = append(dst, staging{key: key, apply: func(mm *MockManager) { _ = apply(mm) }})
+	}
+	return true
 }
 
 // stageOn is stage on the run's current manager; errNoMockManager when
@@ -107,7 +152,7 @@ func (p *Proxy) endInstances() {
 	s.staged = nil
 	s.mu.Lock()
 	mgrs := s.mgrs
-	s.mgrs, s.misses, s.on = nil, nil, false
+	s.mgrs, s.misses, s.on, s.retiredServed = nil, nil, false, 0
 	s.mu.Unlock()
 	s.stageMu.Unlock()
 	for _, wm := range mgrs {
@@ -165,6 +210,7 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 		return nil, fmt.Errorf("test worker instance %s is served already", agent.InstanceLabel(inst))
 	}
 	wm := p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger.With(zap.Uint32("workerInstance", inst))))
+	wm.shareCarryOverOverflow(run)
 	// No set's end read asks a worker's manager (Proxy.FileAtSetEnd).
 	wm.notAtSetEnd.Store(true)
 	for _, st := range s.staged {
@@ -201,6 +247,9 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	s.stageMu.Lock()
 	s.mu.Lock()
 	wm := s.mgrs[inst]
+	if wm != nil {
+		s.retiredServed += wm.TotalServed()
+	}
 	delete(s.mgrs, inst)
 	delete(s.misses, inst)
 	s.mu.Unlock()
@@ -210,6 +259,23 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	}
 	wm.Close()
 	return nil
+}
+
+// totalConsumed returns the total mocks served across the run's mock manager
+// and every live or retired test worker manager in the current replay session.
+func (p *Proxy) totalConsumed() int {
+	var consumed int
+	if m := p.getMockManager(); m != nil {
+		consumed = m.TotalServed()
+	}
+	s := &p.instances
+	s.mu.RLock()
+	consumed += s.retiredServed
+	for _, wm := range s.mgrs {
+		consumed += wm.TotalServed()
+	}
+	s.mu.RUnlock()
+	return consumed
 }
 
 var _ agent.InstanceServer = (*Proxy)(nil)

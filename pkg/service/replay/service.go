@@ -121,7 +121,8 @@ type TestDB interface {
 // k8s-proxy's auto-replay deletes a round's test cases from the recording's set
 // once they are written back, and keeps adding to the same mock file. The next
 // round's first test is then a late one, everything recorded before it counts
-// as startup traffic, and the agent stages most of the recording.
+// as startup traffic, the agent stages most of the recording, and mock pruning
+// exempts every historical mock from deletion.
 type RecordedStartReader interface {
 	RecordedFirstTestStart(ctx context.Context, testSetID string) (time.Time, error)
 }
@@ -189,6 +190,15 @@ type TestCaseMutator interface {
 	BeforeTestCaseRun(ctx context.Context, tc *models.TestCase, testSetID string) error
 }
 
+// OpeningVariablesProvider is an optional extension to TestHooks.
+// RunTestSet detects it via type assertion when building a test case's opening
+// after BeforeTestCaseRun, and merges any returned VariableBindings into the
+// opening's Variables (FilterParams.Variables) under the proven switch,
+// keeping existing template bindings intact.
+type OpeningVariablesProvider interface {
+	OpeningVariables(testSetID, testCaseName string) []models.VariableBinding
+}
+
 // TestCaseReporter is an optional extension to TestHooks.
 // RunTestSet detects it via type assertion once a test case has its FINAL
 // verdict; implementations that do not need per-case reporting can safely omit
@@ -241,6 +251,15 @@ type TestCaseReporter interface {
 // the payload as recorded.
 type MockPayloadMutator interface {
 	MutateMockPayload(ctx context.Context, m *models.Mock) error
+}
+
+// MockPayloadBatchPrefetcher is an optional extension to TestHooks: when a
+// replay loads mock payloads in batches (models.BatchPayloadMutatorSource) or
+// holds mocks in memory, PrefetchMocks is called once per batch before
+// MutateMockPayload runs on each mock in that batch (for example, to batch
+// decryption round trips across mocks).
+type MockPayloadBatchPrefetcher interface {
+	PrefetchMocks(ctx context.Context, mocks []*models.Mock) error
 }
 
 // wholeSetMockMutator is the hook a replay called with a test set's mocks

@@ -237,6 +237,7 @@ type roundHeader struct {
 	at         RoundAt
 	reads      uint64
 	test       string
+	fired      bool
 	phase      RoundPhase
 	ended      string
 	background bool
@@ -301,7 +302,7 @@ func (h roundHeader) callRound(holds func(string) bool) CallRound {
 		// tracker's test's, never the test whose view is in force.
 		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).InStoreView(h.scope.view).AfterReads(h.reads)
 	}
-	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads)
+	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads).WithBeforeFirstTest(h.phase == RoundStartUp && !h.fired && h.test == "")
 }
 
 func (h roundHeader) inBackground(name string, owned bool) bool {
@@ -399,6 +400,42 @@ func (p roundScopeParts) RecordedWindowIndex(t time.Time) (index int, known bool
 		return -1, false
 	}
 	return p.windows.CurrentIndex(t), true
+}
+
+// OwnerTestWindow implements WindowOwnership over the staging's recorded test
+// windows, as the store's own does (MockManager's).
+func (p roundScopeParts) OwnerTestWindow(t time.Time) (owner models.TestWindow, inside, owned bool) {
+	if p.windows.Len() == 0 || t.IsZero() {
+		return models.TestWindow{}, false, false
+	}
+	idx, in, ok := p.windows.OwnerOf(t, models.MockWindowEdgeSkew)
+	if !ok {
+		return models.TestWindow{}, false, false
+	}
+	return p.windows.Window(idx), in, true
+}
+
+// OwnerTestWindowSpan implements WindowOwnership over the staging's recorded
+// test windows, as the store's own does (MockManager's).
+func (p roundScopeParts) OwnerTestWindowSpan(start, end time.Time) (owner models.TestWindow, owned bool) {
+	if p.windows.Len() == 0 || start.IsZero() {
+		return models.TestWindow{}, false
+	}
+	idx, ok := p.windows.OwnerOfSpan(start, end)
+	if !ok {
+		return models.TestWindow{}, false
+	}
+	return p.windows.Window(idx), true
+}
+
+// EdgeOwnerWindow implements WindowOwnership over the staging's recorded test
+// windows, as the store's own does (MockManager's).
+func (p roundScopeParts) EdgeOwnerWindow(m *models.Mock) (owner models.TestWindow, owned bool) {
+	idx, ok := p.windows.EdgeOwner(m)
+	if !ok {
+		return models.TestWindow{}, false
+	}
+	return p.windows.Window(idx), true
 }
 
 // InPool is the store's PoolMembership (the replay's scope table).
@@ -504,7 +541,7 @@ type RoundSnapshot struct {
 
 func (s RoundSnapshot) header() roundHeader {
 	return roundHeader{
-		at: s.At, reads: s.Reads, test: s.Test, phase: s.Phase,
+		at: s.At, reads: s.Reads, test: s.Test, fired: s.Fired, phase: s.Phase,
 		ended: s.Ended, background: s.Background, staging: s.Staging,
 		learn: s.Learn, scope: s.roundScopeParts,
 	}
@@ -740,6 +777,7 @@ func (s RoundSnapshot) BeforeTestWindow(t time.Time) (before, known bool) {
 var (
 	_ RecordedTests       = RoundSnapshot{}
 	_ RecordedWindowIndex = RoundSnapshot{}
+	_ WindowOwnership     = RoundSnapshot{}
 )
 
 // InBackground implements BackgroundMember: name is one of the background's
@@ -1102,7 +1140,7 @@ type RoundMeta struct {
 
 func (m RoundMeta) header() roundHeader {
 	return roundHeader{
-		at: m.At, reads: m.Reads, test: m.Test, phase: m.Phase,
+		at: m.At, reads: m.Reads, test: m.Test, fired: m.Fired, phase: m.Phase,
 		ended: m.Ended, background: m.Background, staging: m.Staging,
 		learn: m.Learn, scope: m.roundScopeParts,
 	}
@@ -1225,6 +1263,7 @@ var (
 	_ RecordedTests       = RoundMeta{}
 	_ RecordedTestBegins  = RoundMeta{}
 	_ RecordedWindowIndex = RoundMeta{}
+	_ WindowOwnership     = RoundMeta{}
 )
 
 // ExactRoundReader is an optional RoundReader capability that reads round

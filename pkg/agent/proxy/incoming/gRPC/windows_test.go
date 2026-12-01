@@ -97,7 +97,7 @@ func TestRecordIncoming_ACallsWindowHoldsItsMocksPastTheStaleHorizon(t *testing.
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, &heldWriteConn{Conn: appProxy, held: looked}, tcCh, 50051, "", sync, true)
+				_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, &heldWriteConn{Conn: appProxy, held: looked}, tcCh, 50051, "", sync, true, nil, nil)
 			}()
 			defer func() {
 				cancel()
@@ -245,7 +245,7 @@ func parse(sm *pkg.DefaultStreamManager, calls *callWindows, outgoing bool, chun
 // capture's: a reset after it ends nothing.
 func TestParseFramesFromChan_AResetEndsOnlyAnIncompleteCallsWindow(t *testing.T) {
 	m := syncMock.New(zap.NewNop())
-	calls := newCallWindows(m, false)
+	calls := newCallWindows(m, false, nil)
 	req1, resp1 := pingCallOn(t, 1, true)
 	req3 := headersFrameBytes(t, 3, reqFields, false)
 	req5 := headersFrameBytes(t, 5, reqFields, false)
@@ -285,7 +285,7 @@ func TestParseFramesFromChan_AParserThatGivesUpEndsTheConnectionsWindows(t *test
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := syncMock.New(zap.NewNop())
-			calls := newCallWindows(m, false)
+			calls := newCallWindows(m, false, nil)
 			req, _ := pingCallOn(t, 1, true)
 			calls.started(req, time.Now(), false)
 			parse(pkg.NewStreamManager(zap.NewNop()), calls, c.outgoing, c.bytes)
@@ -327,7 +327,7 @@ func TestRecordIncoming_AGRPCOnlySyncRecordingMapsEachCallsMocksToItsTestCase(t 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, appProxy, tcCh, 50051, "", true, true)
+		_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, appProxy, tcCh, 50051, "", true, true, nil, nil)
 	}()
 	defer func() {
 		cancel()
@@ -423,7 +423,7 @@ func TestRecordIncoming_ASyncCallReadDuringAPauseSignalsNoFirstRequest(t *testin
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, appProxy, tcCh, 50051, "", true, true)
+		_ = RecordIncoming(ctx, zap.NewNop(), cliProxy, appProxy, tcCh, 50051, "", true, true, nil, nil)
 	}()
 	defer func() {
 		cancel()
@@ -458,7 +458,7 @@ func TestRecordIncoming_ASyncCallReadDuringAPauseSignalsNoFirstRequest(t *testin
 // them would grow without bound.
 func TestCallWindowsLetGoOfAWindowItsCaptureTook(t *testing.T) {
 	m := syncMock.New(zap.NewNop())
-	c := newCallWindows(m, false)
+	c := newCallWindows(m, false, nil)
 	defer c.stop()
 	req, _ := pingCall(t)
 	c.started(req, time.Now(), false)
@@ -483,7 +483,7 @@ func TestCallWindowsSignalTheFirstRequestOnlyForARecordableSyncCall(t *testing.T
 	later := headersFrameBytes(t, 3, reqFields, false)
 	t.Run("sync", func(t *testing.T) {
 		m := syncMock.New(zap.NewNop())
-		c := newCallWindows(m, true)
+		c := newCallWindows(m, true, nil)
 		defer c.stop()
 		c.started(req, time.Now(), true)
 		if m.GetFirstReqSeen() {
@@ -496,7 +496,7 @@ func TestCallWindowsSignalTheFirstRequestOnlyForARecordableSyncCall(t *testing.T
 	})
 	t.Run("async", func(t *testing.T) {
 		m := syncMock.New(zap.NewNop())
-		c := newCallWindows(m, false)
+		c := newCallWindows(m, false, nil)
 		defer c.stop()
 		c.started(req, time.Now(), false)
 		if m.GetFirstReqSeen() {
@@ -505,11 +505,47 @@ func TestCallWindowsSignalTheFirstRequestOnlyForARecordableSyncCall(t *testing.T
 	})
 	t.Run("stopped", func(t *testing.T) {
 		m := syncMock.New(zap.NewNop())
-		c := newCallWindows(m, true)
+		c := newCallWindows(m, true, nil)
 		c.stop()
 		c.started(req, time.Now(), false)
 		if m.GetFirstReqSeen() || m.OpenWindows() != 0 {
 			t.Fatal("a call on a connection whose calls are all handled opened a window or signalled the first request")
 		}
 	})
+}
+
+// A call's sampling slot is given back however the call ends: reset before it
+// was complete, or still open when the connection's calls are all handled. A
+// slot kept by a call that never reached its capture would starve every later
+// call of the recording's capture.
+func TestCallWindowsGiveBackASamplingSlotHoweverTheCallEnds(t *testing.T) {
+	sem := make(chan struct{}, 2)
+	sample := func() (func(), bool) {
+		select {
+		case sem <- struct{}{}:
+			return func() { <-sem }, true
+		default:
+			return nil, false
+		}
+	}
+	m := syncMock.New(zap.NewNop())
+	c := newCallWindows(m, false, sample)
+	first, _ := pingCallOn(t, 1, true)
+	c.started(first, time.Now(), false)
+	c.started(headersFrameBytes(t, 3, reqFields, false), time.Now(), false)
+	c.started(headersFrameBytes(t, 5, reqFields, false), time.Now(), false)
+	if len(sem) != 2 {
+		t.Fatalf("three calls on two slots hold %d", len(sem))
+	}
+	if !c.unsampled(5) || c.unsampled(1) {
+		t.Fatal("the call that found no slot is not the one sampled out")
+	}
+	c.reset(1)
+	if len(sem) != 1 {
+		t.Fatalf("a reset call kept its slot: %d held", len(sem))
+	}
+	c.stop()
+	if len(sem) != 0 {
+		t.Fatalf("a call still open when the connection's calls were handled kept its slot: %d held", len(sem))
+	}
 }

@@ -98,6 +98,17 @@ type AppClockShownReader interface {
 	AppClockShown(from, to time.Time) ([]learn.Span, bool)
 }
 
+// TestClockShownReader is an optional AgentHooks capability, beside
+// AppClockShownReader: TestClockShown is what the test process's patched clock
+// showed between the real instants from and to, as the hooks moved it; false
+// where the test binary does not run on keploy's patched clock or the clock
+// cannot be read between those instants. The agent hands it to the proxy
+// (coreAgent.TestClockShownSetter) so values a client test read from its
+// patched clock become clock places (T2 type and format check).
+type TestClockShownReader interface {
+	TestClockShown(from, to time.Time) ([]learn.Span, bool)
+}
+
 // BackgroundClockReader is an optional AgentHooks capability, for the
 // check that a call no recording answered is one more run of the set's
 // background work with the proven switch off (learn.CallSpanOf):
@@ -159,6 +170,15 @@ func (h *StartupHooks) GetArgs(ctx context.Context) []string { return nil }
 // timeline answers 501, and the client takes that as nothing to hand.
 type ClockRunStarter interface {
 	ClockRun(ctx context.Context) string
+}
+
+// AgentReadyNotifier is an optional StartupHook capability: AgentReady is
+// called with the agent's base URI whenever the client finishes setting up an
+// agent (initially, at session start, and after a compose agent restart), so
+// downstream hooks can deliver per-run state such as the app container ID to
+// that agent.
+type AgentReadyNotifier interface {
+	AgentReady(ctx context.Context, agentURI string)
 }
 
 var StartupAgentHook StartupHook = &StartupHooks{}

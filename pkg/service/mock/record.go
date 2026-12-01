@@ -285,7 +285,14 @@ func (m *mockService) Record(ctx context.Context) error {
 	if requests {
 		// The old cases stay until the run has ended so the new ones are numbered after them: a flow
 		// re-recorded on its own must not reuse the names of the flows the set carries.
-		defer m.deleteCases(persistCtx, name, m.caseNames(persistCtx, name))
+		// Delete them only when this re-record is actually kept; an interrupted, empty, or failed
+		// run must leave the existing set's old test cases intact.
+		oldCases := m.caseNames(persistCtx, name)
+		defer func() {
+			if keep {
+				m.deleteCases(persistCtx, name, oldCases)
+			}
+		}()
 	}
 
 	// The run's mock.real (proven switch only), before the capture arms:

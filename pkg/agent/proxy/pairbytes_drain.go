@@ -25,7 +25,10 @@ import (
 // with it: once no connection the drain waits for is held, every loss of its
 // close is counted, in the counts or owned. A connection the application
 // still holds open (it wrote no FIN, and its socket is there) is not waited
-// for: no close of it has begun.
+// for: no close of it has begun. A handler intentionally holding a closing
+// connection past the application's FIN (integrations.HoldPastFIN, such as an
+// HTTP/SQS fault answer held in AwaitPeerReset) is released so it closes the
+// connection cleanly and its close is still counted and awaited.
 //
 // The wait is bounded by progress: it looks again at each removal and on
 // looks of its own (stall.Meter's), and the bound starts again whenever a
@@ -48,6 +51,9 @@ func (p *Proxy) PairedBytesDrain(ctx context.Context) error {
 		closing, changed := p.closingConns()
 		if len(closing) == 0 {
 			return nil
+		}
+		for _, pc := range closing {
+			pc.releasePastFIN()
 		}
 		if drainMoved(waited, closing) {
 			meter.Reset()

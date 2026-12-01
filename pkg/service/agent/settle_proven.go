@@ -173,15 +173,75 @@ func (a *Agent) settle(ctx context.Context, answers bool) (models.ListenDrops, e
 	return a.settleKeeping(ctx, answers, 0, nil)
 }
 
-// settleKeeping is settle; keep, when set, is given the scope the settle
-// cuts (coreAgent.InFlightScope) as it cuts it: what a window's end owned
-// (settledSince), which the next begin waits for (settleBegin). The scope is
-// worker's connections' (inFlightScope): a test worker's end waits for its
-// own worker's calls, never another worker's. Under the
-// proven switch a settle that fails before its cut cuts as it fails: the
-// work its connections then held is still the window's, and a call of it
-// answered later is never the next test's.
+// settleWindowClose settles calls already in flight when a non-exact test
+// window closes (CloseActiveTestWindow), snapshotting an InFlightScope when
+// the proxy supports it so periodic background traffic started afterwards
+// cannot hold the close open indefinitely.
+func (a *Agent) settleWindowClose(ctx context.Context) (models.ListenDrops, error) {
+	return a.settleInternal(ctx, true, 0, nil, true)
+}
+
+// waitProxyInFlight drains requests already accepted by the proxy when kernel
+// connection counting is unavailable (non-Linux or uncounted test proxies),
+// guarded by the same stall watchdog as settleInternal so a stuck connection
+// cannot wedge non-exact replay indefinitely.
+func (a *Agent) waitProxyInFlight(ctx context.Context, ir coreAgent.InFlightReader) error {
+	var view inFlightView = ir
+	var sc *coreAgent.InFlightScope
+	if sr, ok := a.Proxy.(coreAgent.InFlightScoper); ok {
+		s := inFlightScope(sr, 0)
+		sc = &s
+		view = scopeView{s}
+	}
+	wctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := a.watchSettle(wctx, cancel, func() map[string]uint64 {
+		pp := ir.InFlightPendingProgress
+		if sc != nil {
+			pp = (*sc).PendingProgress
+		}
+		out := map[string]uint64{}
+		for id, n := range pp(true) {
+			out[strconv.FormatUint(id, 10)] = n
+		}
+		return out
+	})
+	defer stop()
+	for {
+		changed := ir.InFlightChanged()
+		pending, _ := view.InFlightState(true)
+		if pending == 0 {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-wctx.Done():
+			cause := context.Cause(wctx)
+			var np noProgress
+			if sc != nil && errors.As(cause, &np) {
+				ids := make([]uint64, 0, len(np.stalled))
+				for _, k := range np.stalled {
+					if id, err := strconv.ParseUint(k, 10, 64); err == nil {
+						ids = append(ids, id)
+					}
+				}
+				if held := (*sc).GiveUp(ids, true); len(held) > 0 {
+					return gaveUp{held: held}
+				}
+			}
+			if cause != nil {
+				return cause
+			}
+			return wctx.Err()
+		}
+	}
+}
+
 func (a *Agent) settleKeeping(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope)) (models.ListenDrops, error) {
+	return a.settleInternal(ctx, answers, worker, keep, provenswitch.On())
+}
+
+func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope), useScope bool) (models.ListenDrops, error) {
 	none := models.ListenDrops{}
 	// Once the settle is done, whatever its outcome, the bytes the proxy
 	// moved on worker's connections since its bytes wait began are the
@@ -252,7 +312,7 @@ func (a *Agent) settleKeeping(ctx context.Context, answers bool, worker uint32, 
 				return nil
 			}
 			v := c.Accepted + c.AppSettled
-			if proven {
+			if proven || useScope {
 				v = min(c.AppSettled, counts.AppConns) + min(c.Accepted, accepts.Load())
 			}
 			if pb, ok := a.Proxy.(coreAgent.PairedBytesWaiter); ok {
@@ -284,7 +344,7 @@ func (a *Agent) settleKeeping(ctx context.Context, answers bool, worker uint32, 
 	// here on, are not this wait's: an application that keeps calling (a
 	// timer's call, its miss, a new connection, the next call on a pooled
 	// one) cannot hold it.
-	if sr, ok := a.Proxy.(coreAgent.InFlightScoper); ok && proven {
+	if sr, ok := a.Proxy.(coreAgent.InFlightScoper); ok && useScope {
 		sc := inFlightScope(sr, worker)
 		scoped.Store(&sc)
 		view = scopeView{sc}

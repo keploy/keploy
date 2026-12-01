@@ -232,6 +232,32 @@ type TestResult struct {
 	// (TestCase.ExpectedRewrite), each with its recorded value and why: the
 	// comparison read the rewritten value there. Absent when there is none.
 	Rewritten []RewrittenPlace `json:"rewritten,omitempty" yaml:"rewritten,omitempty"`
+	// AppliedTransforms records the declarative transforms applied for this
+	// test case (on its request or matched mock answers). Absent when none ran.
+	AppliedTransforms []AppliedTransform `json:"applied_transforms,omitempty" yaml:"applied_transforms,omitempty"`
+	// ClockFreeze reports whether clock freeze was active for this test case
+	// and, when active, the instant the application's clock was frozen to.
+	// Absent when not recorded.
+	ClockFreeze *ClockFreezeInfo `json:"clock_freeze,omitempty" yaml:"clock_freeze,omitempty"`
+}
+
+// AppliedTransform records one declarative replay transform applied during a
+// test case, carrying metadata only (never raw recorded or live values).
+type AppliedTransform struct {
+	Name        string `json:"name" yaml:"name"`
+	At          string `json:"at" yaml:"at"`
+	Place       string `json:"place" yaml:"place"`
+	Function    string `json:"function" yaml:"function"`
+	SigningMode string `json:"signing_mode,omitempty" yaml:"signing_mode,omitempty"`
+	SecretRef   string `json:"secret_ref,omitempty" yaml:"secret_ref,omitempty"`
+	Summary     string `json:"summary,omitempty" yaml:"summary,omitempty"`
+}
+
+// ClockFreezeInfo reports whether clock freeze was active for a test case and
+// the instant it was frozen to.
+type ClockFreezeInfo struct {
+	Active  bool       `json:"active" yaml:"active"`
+	Instant *time.Time `json:"instant,omitempty" yaml:"instant,omitempty"`
 }
 
 // TemplateFailure is one template variable place a test case failed on, or
@@ -603,9 +629,12 @@ type UnmatchedCall struct {
 	// cascade stopped. Omitted when empty — the protocol supplied no
 	// destination evidence, and an absent field is the only honest rendering
 	// of "we did not check".
-	DestinationScope string          `json:"destination_scope,omitempty" yaml:"destination_scope,omitempty"`
-	CandidateCount   int             `json:"candidate_count,omitempty" yaml:"candidate_count,omitempty"`
-	FieldDiffs       []MockFieldDiff `json:"field_diffs,omitempty" yaml:"field_diffs,omitempty"`
+	DestinationScope string `json:"destination_scope,omitempty" yaml:"destination_scope,omitempty"`
+	// ClosestOnAnotherRoute mirrors MockMismatchReport.ClosestOnAnotherRoute:
+	// the closest mock named is a recording of another route than the call's.
+	ClosestOnAnotherRoute bool            `json:"closest_on_another_route,omitempty" yaml:"closest_on_another_route,omitempty"`
+	CandidateCount        int             `json:"candidate_count,omitempty" yaml:"candidate_count,omitempty"`
+	FieldDiffs            []MockFieldDiff `json:"field_diffs,omitempty" yaml:"field_diffs,omitempty"`
 	// ClosestMockReq / ReceivedReq carry the FULL rendered requests for the CLI
 	// side-by-side whole-mock diff (left = mock, right = live request).
 	ClosestMockReq string `json:"closest_mock_req,omitempty" yaml:"closest_mock_req,omitempty"`
@@ -823,7 +852,10 @@ type UnmatchedCall struct {
 	// judging reads ClosestMock's owner off mappings.yaml. Drift says it
 	// drifted, Differs naming the leaves learned as noise.
 	// AnswerByKind: a background write answered by its kind, unchecked;
-	// Reused says the kind's recordings were used up. An answer never counts
+	// Reused says the kind's recordings were used up.
+	// AnswerBeforeUnmadeWrite: a read made before a write of its test the
+	// replay had not made yet, answered with ClosestMock, recorded before
+	// that write; NextSteps names the write. An answer never counts
 	// against a test and never lands in a miss list.
 	Answer    string `json:"answer,omitempty" yaml:"answer,omitempty"`
 	Drift     bool   `json:"drift,omitempty" yaml:"drift,omitempty"`
@@ -989,7 +1021,7 @@ const (
 )
 
 // The answers an answered call reports (UnmatchedCall.Answer,
-// MockMismatchReport.Answer, ReportAnswer): the first two under the proven
+// MockMismatchReport.Answer, ReportAnswer): the first three under the proven
 // switch, the last two with it off.
 const (
 	// AnswerProvisional: record's full round paired the call with a recording
@@ -997,6 +1029,13 @@ const (
 	AnswerProvisional = "provisional"
 	// AnswerByKind: a background write answered by its write kind, unchecked.
 	AnswerByKind = "by_kind"
+	// AnswerBeforeUnmadeWrite: a read the replay made before a write of its
+	// test it had not made yet, that the test recorded only after that
+	// write (an application's cached copy expired at replay where it was
+	// fresh at record), answered with the newest recording of the same
+	// request made before the write, consuming nothing. Nothing is learned
+	// from it; the report names it (BeforeWriteLines).
+	AnswerBeforeUnmadeWrite = "before_unmade_write"
 	// AnswerOtherID: with the proven switch off, no recording had the call's
 	// URL, and the call was answered with the recording of a URL that
 	// differs from it only at path segments or query values that look like
@@ -1355,6 +1394,11 @@ const (
 	// a content regression. The synthetic status_code=0 such a failure records
 	// must not be read as a STATUS_CODE_CHANGED regression.
 	AppConnectionError FailureCategory = "APP_CONNECTION_ERROR"
+	// AppTimeout means the app did not answer within test.apiTimeout — a
+	// timeout failure, not a content regression. The synthetic status_code=0
+	// such a failure records must not be read as STATUS_CODE_CHANGED or
+	// SCHEMA_BROKEN.
+	AppTimeout FailureCategory = "APP_TIMEOUT"
 	// DependencyMissing means a per-test dependency the recording says this
 	// test exercised (a mapped, non-reusable-tier mock) went unconsumed during
 	// replay — the app stopped making an outgoing call it used to make. Set by
@@ -1384,6 +1428,11 @@ const (
 	// failure reason, and the test case's refusal in
 	// TestResult.TemplateFailures, say which files or which mock, and why.
 	TestSetRefused FailureCategory = "TEST_SET_REFUSED"
+	// TestCaseRefused means a replay hook (BeforeTestCaseRun) refused this
+	// single test case before sending it (models.TestCaseRefusal), leaving
+	// the rest of the test set to run. TestResult.TemplateFailures names the
+	// test case and why.
+	TestCaseRefused FailureCategory = "TEST_CASE_REFUSED"
 	// TestCaseNotFound means the run selected the test case by name and its
 	// test set holds none of that name: it failed unsent, and
 	// FailureInfo.NotFound says which.
@@ -1395,9 +1444,10 @@ const (
 type RejectionReason string
 
 const (
-	RejectionObsolete       RejectionReason = "OBSOLETE"          // mock mapping mismatch — mocks changed between recordings
-	RejectionHighRisk       RejectionReason = "HIGH_RISK_FAILURE" // response structure changed (status code, schema, headers)
-	RejectionLowRiskNoNoise RejectionReason = "LOW_RISK_NO_NOISE" // minor diffs that can't be auto-suppressed as noise
+	RejectionObsolete              RejectionReason = "OBSOLETE"                // mock mapping mismatch — mocks changed between recordings
+	RejectionHighRisk              RejectionReason = "HIGH_RISK_FAILURE"       // response structure changed (status code, schema, headers)
+	RejectionLowRiskNoNoise        RejectionReason = "LOW_RISK_NO_NOISE"       // minor diffs that can't be auto-suppressed as noise
+	RejectionWarmRecordingUnmocked RejectionReason = "WARM_RECORDING_UNMOCKED" // read-only first-use call unrecorded because recording pod started before recording began
 )
 
 // ReasonLoopbackOutsideRun is the reason the agent logs when keploy passes a
@@ -1464,6 +1514,11 @@ type Result struct {
 	HeadersResult  []HeaderResult `json:"headers_result" bson:"headers_result" yaml:"headers_result"`
 	BodyResult     []BodyResult   `json:"body_result" bson:"body_result" yaml:"body_result"`
 	BodySizeResult IntResult      `json:"body_size_result,omitempty" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB)
+	// GrpcDecode says how a gRPC test's bodies are shown: which schema
+	// decoded each side, or why a side is shown as recorded. Display only:
+	// the verdict is always the field-number comparison. Nil for HTTP and for
+	// a run given no protos at all.
+	GrpcDecode *GrpcDecodeInfo `json:"grpc_decode,omitempty" bson:"grpc_decode,omitempty" yaml:"grpc_decode,omitempty"`
 	// DepResult carries per-test DEPENDENCY assertions: ONE ROW PER OUTGOING
 	// DEPENDENCY THAT WENT MISSING — a call the recording says this test
 	// exercised that was NOT observed during the test's window
@@ -1565,6 +1620,11 @@ type IntResult struct {
 	Normal   bool `json:"normal" bson:"normal" yaml:"normal"`
 	Expected int  `json:"expected" bson:"expected" yaml:"expected"`
 	Actual   int  `json:"actual" bson:"actual" yaml:"actual"`
+	// ExpectedText is what the test's failed status assertions asked for
+	// ("201", "one of 200, 201", "4xx", an unreadable value; several joined by
+	// "; "): a report shows it as the expected status. Expected is always the
+	// recorded status, which readers take it for.
+	ExpectedText string `json:"expected_text,omitempty" bson:"expected_text,omitempty" yaml:"expected_text,omitempty"`
 }
 
 type HeaderResult struct {
@@ -1583,6 +1643,11 @@ type BodyResult struct {
 	Type     BodyType `json:"type" bson:"type" yaml:"type"`
 	Expected string   `json:"expected" bson:"expected" yaml:"expected"`
 	Actual   string   `json:"actual" bson:"actual" yaml:"actual"`
+	// NotCompared marks a row that is not a comparison of the bodies: a
+	// gRPC test case's assertions replaced the comparison, and this row is
+	// their verdict. A learner of noise learns nothing from it. In-process
+	// only.
+	NotCompared bool `json:"-" bson:"-" yaml:"-"`
 }
 
 type TestStatus string
@@ -1611,4 +1676,42 @@ type (
 type TeachingWindow struct {
 	Test string    `json:"test,omitempty" yaml:"test,omitempty"`
 	At   time.Time `json:"at" yaml:"at"`
+}
+
+// GrpcDecodeInfo describes the decoded view of a gRPC test's bodies.
+type GrpcDecodeInfo struct {
+	// Expected and Actual name the schema each side was decoded with:
+	// "release:<image ref>" (uploaded for that release), "main" (the app's
+	// own proto, main's, read in place of a release with none: the new side
+	// only; the recorded side is read with its release's own or none),
+	// "local" (the run's --proto-dir), or "" when that side is shown as
+	// recorded.
+	Expected string `json:"expected,omitempty" bson:"expected,omitempty" yaml:"expected,omitempty"`
+	Actual   string `json:"actual,omitempty" bson:"actual,omitempty" yaml:"actual,omitempty"`
+	// ExpectedJSON and ActualJSON are one message of each side with field
+	// names: the first differing one, else (a passed test, one that failed on
+	// its status, headers or message count, or one whose assertions replaced
+	// the comparison) the first. MessageIndex says which message of a stream.
+	// Display only; BodyResult keeps the recorded protoscope the verdict read.
+	ExpectedJSON string `json:"expected_json,omitempty" bson:"expected_json,omitempty" yaml:"expected_json,omitempty"`
+	ActualJSON   string `json:"actual_json,omitempty" bson:"actual_json,omitempty" yaml:"actual_json,omitempty"`
+	MessageIndex int    `json:"message_index,omitempty" bson:"message_index,omitempty" yaml:"message_index,omitempty"`
+	// ExpectedUnknownFields and ActualUnknownFields count the fields each
+	// side carries that its schema does not define (shown as "#<number>").
+	ExpectedUnknownFields int `json:"expected_unknown_fields,omitempty" bson:"expected_unknown_fields,omitempty" yaml:"expected_unknown_fields,omitempty"`
+	ActualUnknownFields   int `json:"actual_unknown_fields,omitempty" bson:"actual_unknown_fields,omitempty" yaml:"actual_unknown_fields,omitempty"`
+	// Note says why the bodies are not decoded, or what to look at: a schema
+	// not uploaded for the recorded release, a method no schema defines, or
+	// a difference only in encoding.
+	Note string `json:"note,omitempty" bson:"note,omitempty" yaml:"note,omitempty"`
+	// OpaqueFields are the field-name paths (ExpectedJSON's keys, with no list
+	// indices) of fields a noise path can name whole but not step past: maps,
+	// whose JSON keys are entry keys, and google.protobuf.Struct, Value,
+	// ListValue and Any, whose JSON is not their fields. OpaqueFieldsComplete
+	// says the list covers every field of the message; a recursive or very
+	// large schema's may not, and a learner then cannot tell a path it may
+	// learn. In-process only, for a noise learner reading the decoded diff;
+	// never stored or sent.
+	OpaqueFields         []string `json:"-" bson:"-" yaml:"-"`
+	OpaqueFieldsComplete bool     `json:"-" bson:"-" yaml:"-"`
 }

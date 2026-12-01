@@ -80,6 +80,18 @@ func (b *backgroundState) trySpend(name string) bool {
 	return true
 }
 
+// forgetSpends forgets every unset-mode spend (trySpend): a new instance of
+// the application starts the set's start again (RearmAppStart), and what the
+// earlier one consumed as it started is not spent for the new one.
+func (b *backgroundState) forgetSpends() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	clear(b.spent)
+}
+
 // inWorker reports whether name is one of the background's worker entries.
 func (b *backgroundState) inWorker(name string) bool {
 	if b == nil {
@@ -456,7 +468,8 @@ func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *ro
 		if tier == nil || !tier() {
 			return true, false
 		}
-		if (evicts && bg.inPool(mk.Name)) || answersOnce(&m.exact.poolTrails, m.exact.poolSeries.Load(), mk.Name) {
+		series := m.exact.poolSeries.Load()
+		if (evicts && bg.inPool(mk.Name)) || answersOnce(&m.exact.poolTrails, series, mk.Name) || (!series.has(mk.Name) && models.IsMessageDelivery(mk)) {
 			bg.trySpend(mk.Name)
 		}
 		if observe != nil {

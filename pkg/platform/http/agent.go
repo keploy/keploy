@@ -47,6 +47,7 @@ import (
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	agentUtils "go.keploy.io/server/v3/pkg/platform/http/utils"
+	"go.keploy.io/server/v3/pkg/platform/telemetry"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
@@ -159,7 +160,16 @@ type AgentClient struct {
 	// run is the agent's current start (startAgent); guarded by mu. A stop
 	// reads how to end the agent from the run it stops, never from a later one.
 	run *agentRun
+
+	// storeMocksPrelude is an optional callback run inside StoreMocks right
+	// after AgentBound filtering and before uploading mocks to the agent.
+	storeMocksPrelude atomic.Pointer[models.StoreMocksPrelude]
 }
+
+var (
+	_ models.AgentCaller             = (*AgentClient)(nil)
+	_ models.StoreMocksPreludeSetter = (*AgentClient)(nil)
+)
 
 // agentRun is one start of the agent.
 //
@@ -202,6 +212,11 @@ type agentRun struct {
 	// what waits for its exit waits no more.
 	letGo     chan struct{}
 	letGoOnce sync.Once
+	// engine is a docker agent's run's wait on the container engine at its
+	// stop and end (engineWait): begun by the stop (dockerAgentCancel), or
+	// by the run's end, and ended once the run's volumes have been asked to
+	// go.
+	engine engineWait
 	// bootReport is the file a native agent reports its start's progress in
 	// (utils.BootProgressFileName, next to its teardown progress file), set
 	// before it starts; "" for a containerised one, whose report is read out
@@ -212,12 +227,16 @@ type agentRun struct {
 	bootReport string
 	bootPrompt bool
 	sudoPid    atomic.Int64
-	// portTaken is the failure a native agent's last report said its start
-	// failed with, where that was a port another socket took
-	// (utils.BootProgress.PortTaken): read as it exits (noteBootEnd), before
-	// its report is removed, since the exit can reach waitForAgent before the
-	// watch has read the report.
-	portTaken atomic.Pointer[string]
+	// bootEnd is the native agent's last failed boot report
+	// (utils.BootProgress.Failed): read as it exits (noteBootEnd), before its
+	// report is removed, since the exit can reach waitForAgent before the watch
+	// has read the report. Keeping the whole report preserves both PortTaken
+	// (which triggers RetryAgentSetup) and any other boot failure reason.
+	bootEnd atomic.Pointer[utils.BootProgress]
+	// said keeps the last bytes the native agent wrote to stdout/stderr, so an
+	// agent that exits before writing a boot failure still surfaces its own
+	// exit reason instead of a bare "exit status 1".
+	said *outputTail
 	// agentComm is the agent's process name as the kernel keeps it (its
 	// binary's, cut to 15 bytes), which sudoRanAgent looks for.
 	agentComm string
@@ -239,12 +258,21 @@ func (r *agentRun) watchBoot(progress string, prompts bool, bin string) {
 }
 
 // noteBootEnd reads the native agent's last report of its start (bootReport)
-// as it exits, before the report is removed: a start that failed on a taken
-// port (utils.BootProgress.PortTaken) is kept as r.portTaken.
+// as it exits, before the report is removed: any failed boot report is kept as
+// r.bootEnd so waitForAgent surfaces its exact failure (and retries when
+// PortTaken is set).
 func (r *agentRun) noteBootEnd() {
-	if p, ok := readBootFile(r.bootReport)(context.Background()); ok && p.Failed && p.PortTaken {
-		r.portTaken.Store(&p.Failure)
+	if p, ok := readBootFile(r.bootReport)(context.Background()); ok && p.Failed {
+		cp := p
+		r.bootEnd.Store(&cp)
 	}
+}
+
+// bootPortTaken reports whether the native agent exited before ready with a
+// PortTaken boot failure report (which RetryAgentSetup retries).
+func (r *agentRun) bootPortTaken() bool {
+	p := r.bootEnd.Load()
+	return p != nil && p.PortTaken
 }
 
 // sudoMayPrompt reports whether the sudo keploy starts a native agent with may
@@ -438,6 +466,74 @@ func New(logger *zap.Logger, client kdocker.Client, c *config.Config) *AgentClie
 // written from. nil says nothing.
 func (a *AgentClient) SetConsole(w io.Writer) {
 	a.console = w
+}
+
+// maxAgentCallRespBody bounds the response body read by AgentClient.Call.
+const maxAgentCallRespBody = 1 << 20
+
+// SetStoreMocksPrelude registers p to run inside StoreMocks right after
+// filtering mocks to AgentBound and before uploading them to the agent.
+// Passing nil clears any previously registered prelude.
+func (a *AgentClient) SetStoreMocksPrelude(p models.StoreMocksPrelude) {
+	if p == nil {
+		a.storeMocksPrelude.Store(nil)
+		return
+	}
+	a.storeMocksPrelude.Store(&p)
+}
+
+func (a *AgentClient) runStoreMocksPrelude(ctx context.Context, filtered, unFiltered []*models.Mock) error {
+	p := a.storeMocksPrelude.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	return (*p)(ctx, a, filtered, unFiltered)
+}
+
+// Call implements models.AgentCaller: it sends an HTTP request to path under
+// this client's configured agent base URI using the same request builder,
+// transport, and bearer token as StoreMocks.
+func (a *AgentClient) Call(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	if a.conf == nil || a.conf.AgentURI() == "" {
+		return 0, nil, errors.New("agent URI is not configured")
+	}
+	base := strings.TrimRight(a.conf.AgentURI(), "/")
+	if path != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	endpoint := base + path
+
+	hctx, stop := a.whileAgentRuns(ctx)
+	defer stop()
+
+	var reqBody io.Reader
+	if len(body) > 0 {
+		reqBody = bytes.NewReader(body)
+	}
+	req, err := newAgentRequest(hctx, method, endpoint, reqBody)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+		_ = res.Body.Close()
+	}()
+	respBody, err := io.ReadAll(io.LimitReader(res.Body, maxAgentCallRespBody+1))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	if len(respBody) > maxAgentCallRespBody {
+		return res.StatusCode, nil, fmt.Errorf("agent call %s %s: response body exceeds %d bytes", method, path, maxAgentCallRespBody)
+	}
+	return res.StatusCode, respBody, nil
 }
 
 // markDrainsAfterStop says, on a frame stream's request, that its client
@@ -652,6 +748,21 @@ func (a *AgentClient) sayAgentSummary(s models.StreamEndSummary) {
 		a.logger.Warn(models.MocksDroppedSaid,
 			zap.Int64("by_memory_pressure", d.ByPressure), zap.Uint64("for_the_output", d.Capacity),
 			zap.Strings("first_dropped", d.Named))
+	}
+	if o := s.NotRecordedOverSizeLimit; o.Requests > 0 {
+		// The calls by their shape and path tag, as the agent's log names
+		// them: the console named each by its path beside the same tag as
+		// it came (models.NotRecordedPart).
+		a.logger.Warn(models.OverSizeLimitSaid,
+			zap.Uint64("requests", o.Requests),
+			zap.Int("limit_bytes", o.LimitBytes), zap.Int("body_limit_bytes", o.BodyLimitBytes),
+			zap.Strings("calls_most", o.Calls),
+			zap.String("next_step", models.OverSizeLimitNextStep))
+	}
+	if s.InvertedResponseBeforeRequest > 0 {
+		a.logger.Warn(models.InvertedLeftOutSaid,
+			zap.Uint64("test_cases", s.InvertedResponseBeforeRequest),
+			zap.String("next_step", models.InvertedLeftOutNextStep))
 	}
 	if s.MassSuppressed {
 		a.logger.Warn("the keploy agent left out a large share of this recording's test cases: it could not capture their mocks",
@@ -996,6 +1107,7 @@ func handOff[T any](ctx context.Context, ch chan<- T, m T, clk stall.Clock, grac
 func (a *AgentClient) GetOutgoing(ctx context.Context, opts models.OutgoingOptions) (<-chan *models.Mock, error) {
 
 	a.logger.Debug("Connecting to outgoing mocks stream...")
+	a.notifyAgentReady(ctx)
 	a.pushContainers(ctx)
 
 	// Mirror the mock-noise pair onto BOTH spellings before the struct is
@@ -1271,6 +1383,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 			})
 		}
 	}()
+	a.notifyAgentReady(ctx)
 	a.pushContainers(ctx)
 	a.pushNetworkNames(ctx)
 	// Only a successful answer that says so (models.ClientTestsReadHeader)
@@ -1446,6 +1559,7 @@ func (a *AgentClient) BeforeTestSetCompose(ctx context.Context, testRunID string
 	// and to one that replaced it (replay's repair): the agent is handed
 	// the run id before it.
 	a.handClockRun(ctx)
+	a.notifyAgentReady(ctx)
 	return a.callHook(ctx, "/hooks/before-test-set-compose", models.BeforeTestSetCompose{
 		TestRunID: testRunID,
 		TestSetID: testSetID,
@@ -1714,9 +1828,17 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 			a.session().record(stepStoreMocks, func(c context.Context) error { return a.StoreMocks(c, filtered, unFiltered) })
 		}
 	}()
+	if err := a.runStoreMocksPrelude(ctx, filtered, unFiltered); err != nil {
+		return err
+	}
 	a.consumedPerTest.Store(false)
 	a.concurrentServing.Store(false)
 	a.mockWindows.reset()
+	caps := a.probeStoreMocksCaps(ctx)
+	if caps.batched {
+		return a.storeMocksBatched(ctx, filtered, unFiltered, caps)
+	}
+
 	// A dedicated cancelable context for the stream request: cancelling it tears
 	// down the transport's read of the io.Pipe body, which unblocks the encoder
 	// goroutine's pw.Write if the agent responded before consuming the whole
@@ -1724,7 +1846,7 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
-	encoding := a.storeMocksEncoding(ctx)
+	encoding := caps.encoding
 	start := time.Now()
 	res, sent, err := a.storeMocksStream(streamCtx, filtered, unFiltered, encoding)
 	if err != nil {
@@ -1757,36 +1879,12 @@ func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, u
 }
 
 // storeMocksEncodingProbeTimeout bounds the /health request that asks the agent
-// whether its /storemocks takes a compressed stream. Running out of it is not an
-// error: the mocks then go uncompressed, as to an agent that cannot decompress.
-// It is long because the agent can be a port-forward away over a slow link,
-// where a new connection alone costs several round trips.
+// which /storemocks protocol and encoding it supports. Running out of it is not
+// an error: the mocks then go uncompressed over the legacy stream, as to an
+// agent that cannot decompress. It is long because the agent can be a
+// port-forward away over a slow link, where a new connection alone costs
+// several round trips.
 const storeMocksEncodingProbeTimeout = 30 * time.Second
-
-// storeMocksEncoding returns the Content-Encoding to send the mock stream with:
-// zstd when the agent's /health advertises it (Accept-Encoding, RFC 7694), and
-// "" (uncompressed) otherwise, including when the agent cannot be asked. An
-// agent that predates compression has no such header, so it keeps getting the
-// stream it can read.
-func (a *AgentClient) storeMocksEncoding(ctx context.Context) string {
-	ctx, cancel := context.WithTimeout(ctx, storeMocksEncodingProbeTimeout)
-	defer cancel()
-	req, err := newAgentRequest(ctx, http.MethodGet, fmt.Sprintf("%s/health", a.conf.AgentURI()), nil)
-	if err != nil {
-		return ""
-	}
-	res, err := doAgent(&a.client, req)
-	if err != nil {
-		a.logger.Debug("could not ask the agent whether it takes compressed mocks; sending them uncompressed", zap.Error(err))
-		return ""
-	}
-	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, res.Body)
-	if res.StatusCode == http.StatusOK && acceptsEncoding(res.Header.Values("Accept-Encoding"), models.MockStreamEncodingZstd) {
-		return models.MockStreamEncodingZstd
-	}
-	return ""
-}
 
 // acceptsEncoding reports whether Accept-Encoding header values list coding,
 // ignoring case, spaces and parameters. A coding listed with q=0 is refused
@@ -1899,19 +1997,16 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 			fail(err)
 			return
 		}
-		i := 0
 		encodeAll := func(mocks []*models.Mock) error {
-			for _, m := range mocks {
-				if i%1024 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+			for pos := 0; pos < len(mocks); {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				i++
-				if m.PayloadOnDisk() {
-					sent.readBack.Add(1)
+				chunk := nextStoreMocksBatch(mocks[pos:])
+				hydrated, rb, err := models.WithPayloads(ctx, chunk)
+				if rb > 0 {
+					sent.readBack.Add(rb)
 				}
-				whole, err := m.WithPayload(ctx)
 				if err != nil {
 					// Kept for the caller: the agent sees only a stream that
 					// ended early.
@@ -1919,9 +2014,12 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 					sent.err.Store(&err)
 					return err
 				}
-				if err := enc.Encode(whole); err != nil {
-					return err
+				for _, whole := range hydrated {
+					if err := enc.Encode(whole); err != nil {
+						return err
+					}
 				}
+				pos += len(chunk)
 			}
 			return nil
 		}
@@ -2038,6 +2136,33 @@ func gobUint(b []byte) (uint64, []byte, bool) {
 	return x, b[1+n:], true
 }
 
+// mockRefusedBody is the 422 JSON response returned by an agent's /storemocks
+// or /storemocks/batch route when a mock-admission hook refuses a mock.
+type mockRefusedBody struct {
+	Mock  string `json:"mock"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func decodeMockRefusal(body []byte) (*models.MockPayloadRefusal, bool) {
+	var p mockRefusedBody
+	if err := json.Unmarshal(body, &p); err != nil {
+		return nil, false
+	}
+	if p.Mock == "" && p.Code == "" && p.Error == "" {
+		return nil, false
+	}
+	msg := p.Error
+	if msg == "" {
+		msg = "mock refused by agent"
+	}
+	return &models.MockPayloadRefusal{
+		Mock: p.Mock,
+		Code: p.Code,
+		Err:  errors.New(msg),
+	}, true
+}
+
 // decodeStoreMocksResp reads the agent's single AgentResp gob reply.
 func decodeStoreMocksResp(res *http.Response) error {
 	// Non-2xx? Try to decode anyway; if that fails, return status text.
@@ -2065,6 +2190,11 @@ func decodeStoreMocksResp(res *http.Response) error {
 	// reads zstd (v3.6.99 on).
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, maxStoreMocksFailBody+1))
+		if res.StatusCode == http.StatusUnprocessableEntity && readErr == nil {
+			if refusal, ok := decodeMockRefusal(body); ok {
+				return refusal
+			}
+		}
 		var fail models.AgentResp
 		// The decode goes on past the bound, so a reason of any length is
 		// still read; the bytes past it are not judged.
@@ -2866,15 +2996,21 @@ func (a *AgentClient) startAgent(ctx context.Context, isDockerCmd bool, opts mod
 			// The run's own volumes (its CA's, and an embedder's) go with its
 			// agent, once the engine has removed the agent's container. The engine keeps it while a
 			// container still mounts it: an agent the stop could not reach,
-			// or an application container run without --rm.
-			rmCtx, cancelRm := daemonAsk()
+			// or an application container run without --rm. Asked within
+			// the run's wait on the engine, begun by the stop or now, which
+			// holds the drains until they have been asked, within its bound
+			// (engineWait).
+			rmCtx := run.engine.begin(a.logger, opts.KeployContainer, run.scope)
 			removal.Wait(rmCtx, a.logger)
 			kdocker.RemoveRunVolumes(rmCtx, a.logger, a.dockerClient, opts.KeployContainer)
-			cancelRm()
+			run.engine.end()
 			// `docker run` exits with the agent's own status, so this carries
 			// the reason an agent that could not start gave for it.
 			exited <- err
 			if err != nil && !errors.Is(agentCtx.Err(), context.Canceled) {
+				if !run.ready.Load() && errors.Is(err, utils.ErrPortTaken) {
+					return nil
+				}
 				a.logger.Error("failed to start Docker agent", zap.Error(err))
 				return err
 			}
@@ -2903,7 +3039,7 @@ func (a *AgentClient) startAgent(ctx context.Context, isDockerCmd bool, opts mod
 // nativeAgentArgs builds the `keploy agent` argv for a natively spawned agent,
 // the control-plane token file included, and records the launch
 // (token.RecordLaunch) so the client holds that agent to the token.
-func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) []string {
+func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error) {
 	// Build args (binary is passed separately to utils)
 	args := []string{
 		"agent",
@@ -2975,6 +3111,10 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) []string {
 	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
 	// the agent, so it travels as a flag.
 	args = append(args, provenswitch.AgentArgs()...)
+	// Whether the run is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
+	// repository), which sudo drops too, so the agent's telemetry is not
+	// counted as a user's.
+	args = append(args, telemetry.AgentArgs()...)
 	// And the Docker endpoint the tests' containers run on, which sudo drops
 	// too, so the agent can name container destinations (containerkey).
 	args = append(args, containerkey.AgentArgs()...)
@@ -3027,11 +3167,22 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) []string {
 		args = append(args, "--config-path", opts.ConfigPath)
 	}
 
-	// Recorded apart from the handoff, so an agent that did not get its token
-	// is still one this process launched, and still checked for it.
+	args, err := appendTokenFileArg(args)
+	if err != nil {
+		return nil, err
+	}
 	token.RecordLaunch(opts.AgentURI)
-	return appendTokenFileArg(a.logger, args)
+	return args, nil
 }
+
+// nativeAgentBinary and nativeAgentElevates are what startNativeAgent starts
+// the agent as: this keploy binary, through sudo where the platform needs
+// it. Variables so that a test of a start that must fail before either is
+// used can make a regression harmless.
+var (
+	nativeAgentBinary   = utils.GetCurrentBinaryPath
+	nativeAgentElevates = agentUtils.AgentNeedsElevation
+)
 
 // startNativeAgent starts the keploy agent as a native process. The process's
 // exit is sent on exited.
@@ -3043,13 +3194,17 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		return fmt.Errorf("failed to get errorgroup from the context")
 	}
 
-	keployBin, err := utils.GetCurrentBinaryPath()
+	keployBin, err := nativeAgentBinary()
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to get current keploy binary path")
 		return err
 	}
 
-	args, progress, removeProgress := a.nativeAgentLaunch(opts)
+	args, progress, removeProgress, err := a.nativeAgentLaunch(opts)
+	if err != nil {
+		utils.LogError(a.logger, err, "failed to start the keploy agent")
+		return err
+	}
 
 	// The PTY and the cached-credentials probe both exist for one reason: sudo
 	// may prompt for a password. On a platform where the agent is never
@@ -3057,7 +3212,7 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 	// pure cost — startNativeAgentWithPTY puts the user's real terminal into
 	// raw mode for the whole run and swallows their keystrokes into a pty
 	// nothing reads.
-	elevates := agentUtils.AgentNeedsElevation(runtime.GOOS)
+	elevates := nativeAgentElevates(runtime.GOOS)
 
 	sudoCached := false
 	if elevates {
@@ -3065,9 +3220,11 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		sudoCached = sudoCredentialsCached()
 	}
 	run.watchBoot(progress, sudoMayPrompt(elevates, sudoCached, os.Geteuid()), keployBin)
+	said := &outputTail{}
+	run.said = said
 
 	if elevates && needsAgentPTY() && !sudoCached {
-		err := a.startNativeAgentWithPTY(ctx, keployBin, args, grp, exited, run, progress, removeProgress)
+		err := a.startNativeAgentWithPTY(ctx, keployBin, args, grp, exited, run, said, progress, removeProgress)
 		if err != nil {
 			removeProgress()
 		}
@@ -3082,8 +3239,9 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 	a.agentCmd = cmd // this has been set for proper stopping of the native agent
 	a.mu.Unlock()
 	// Start (OS-specific tweaks happen inside utils.StartCommand), its lines
-	// reaching keploy's console cut (startWithConsole)
-	console, err := startWithConsole(cmd, agentUtils.StartCommand)
+	// reaching keploy's console cut (startWithConsoleTee) and tailed into said
+	// so an early exit before readiness reports what the agent printed.
+	console, err := startWithConsoleTee(cmd, agentUtils.StartCommand, func() io.Writer { return said })
 	if err != nil {
 		removeProgress()
 		utils.LogError(a.logger, err, "failed to start keploy agent")
@@ -3118,8 +3276,14 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 		if !ok {
 			return nil
 		}
-		// If ctx wasn't cancelled, bubble up unexpected exits
+		// If ctx wasn't cancelled, bubble up unexpected exits.
+		// A pre-ready taken-port exit is delivered through exited ->
+		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
+		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
+			if !run.ready.Load() && run.bootPortTaken() {
+				return nil
+			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
 			return err
 		}
@@ -3151,13 +3315,16 @@ func (a *AgentClient) startNativeAgent(ctx context.Context, opts models.SetupOpt
 // (nativeAgentArgs), telling it where to report its teardown's progress once
 // it is stopped, which its stop reads (endAgent); and that path, with how to
 // remove it once the agent has exited.
-func (a *AgentClient) nativeAgentLaunch(opts models.SetupOptions) (args []string, progress string, removeProgress func()) {
-	args = a.nativeAgentArgs(opts)
+func (a *AgentClient) nativeAgentLaunch(opts models.SetupOptions) (args []string, progress string, removeProgress func(), err error) {
+	args, err = a.nativeAgentArgs(opts)
+	if err != nil {
+		return nil, "", func() {}, err
+	}
 	progress, removeProgress = teardownProgressPath(a.logger)
 	if progress != "" {
 		args = append(args, "--teardown-progress-file", progress)
 	}
-	return args, progress, removeProgress
+	return args, progress, removeProgress, nil
 }
 
 // teardownProgressPath returns where a native agent this client starts
@@ -3211,14 +3378,14 @@ func agentGoingAway(err error) bool {
 }
 
 // startNativeAgentWithPTY starts the agent with PTY support for interactive input (e.g., sudo password)
-func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin string, args []string, grp *errgroup.Group, exited chan<- error, run *agentRun, progress string, removeProgress func()) error {
+func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin string, args []string, grp *errgroup.Group, exited chan<- error, run *agentRun, said *outputTail, progress string, removeProgress func()) error {
 	// Create command configured for PTY
 	cmd := newNativeAgentPTYCommand(keployBin, args)
 
 	a.logger.Debug("Starting native agent with PTY for interactive input")
 
-	// Start with PTY
-	ptyHandle, err := agentUtils.StartCommandWithPTY(cmd, a.logger)
+	// Start with PTY, keeping the output tail for early-exit diagnostics.
+	ptyHandle, err := agentUtils.StartCommandWithPTYTee(cmd, a.logger, said)
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to start keploy agent with PTY")
 		return err
@@ -3252,8 +3419,14 @@ func (a *AgentClient) startNativeAgentWithPTY(ctx context.Context, keployBin str
 		if !ok {
 			return nil
 		}
-		// If ctx wasn't cancelled, bubble up unexpected exits
+		// If ctx wasn't cancelled, bubble up unexpected exits.
+		// A pre-ready taken-port exit is delivered through exited ->
+		// waitForAgent as utils.ErrPortTaken so RetryAgentSetup can start a
+		// fresh agent without cancelling the caller's errgroup first.
 		if err != nil && ctx.Err() == nil {
+			if !run.ready.Load() && run.bootPortTaken() {
+				return nil
+			}
 			a.logger.Error("agent process exited with error", zap.Error(err))
 			return err
 		}
@@ -3594,6 +3767,14 @@ func (a *AgentClient) monitorAgent(clientCtx context.Context, agentCtx context.C
 // same bare failure -- and before this wait watched the process at all, with
 // a readiness timeout five and a half minutes later.
 func (a *AgentClient) agentStoppedBeforeReady(exitErr error, isDockerCmd bool) error {
+	return a.agentStoppedBeforeReadyWithDetail(exitErr, isDockerCmd, 0, "", "")
+}
+
+// agentStoppedBeforeReadyWithDetail is agentStoppedBeforeReady enriched with
+// the agent's own reported boot failure (failure) or last console output lines
+// (said), keeping exitErr wrapped so callers inspecting the exit status still
+// match it.
+func (a *AgentClient) agentStoppedBeforeReadyWithDetail(exitErr error, isDockerCmd bool, bootExitCode int, failure, said string) error {
 	var cause error
 	// An *exec.ExitError for an agent keploy started itself, an
 	// *agentContainerExit for one compose started.
@@ -3601,14 +3782,34 @@ func (a *AgentClient) agentStoppedBeforeReady(exitErr error, isDockerCmd bool) e
 	if errors.As(exitErr, &ee) {
 		cause = agentExitCause(ee.ExitCode())
 	}
+	if cause == nil && bootExitCode != 0 {
+		cause = agentExitCause(bootExitCode)
+	}
+	detail := strings.TrimSpace(failure)
+	if detail == "" {
+		if tail := lastAgentOutputLines(said, 6, 1024); tail != "" {
+			detail = "agent output: " + tail
+		}
+	} else {
+		detail = keployLog.RedactText(detail)
+	}
 	if cause == nil {
 		if exitErr == nil {
+			if detail != "" {
+				return fmt.Errorf("the keploy agent exited before it became ready (%s)", detail)
+			}
 			return errors.New("the keploy agent exited before it became ready")
+		}
+		if detail != "" {
+			return fmt.Errorf("the keploy agent exited before it became ready: %w (%s)", exitErr, detail)
 		}
 		return fmt.Errorf("the keploy agent exited before it became ready: %w", exitErr)
 	}
 	a.armAgentStartCause(cause, isDockerCmd)
-	return fmt.Errorf("%w: the keploy agent could not start (%v)", cause, exitErr)
+	if detail != "" {
+		return fmt.Errorf("%w: the keploy agent could not start (%w; %s)", cause, exitErr, detail)
+	}
+	return fmt.Errorf("%w: the keploy agent could not start (%w)", cause, exitErr)
 }
 
 // agentReportedStartFailure is Setup's error for an agent whose report p says
@@ -3760,6 +3961,7 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 				a.stopAgent()
 				return err
 			}
+			a.recordBoundProxyPorts(answer)
 			return nil
 		case <-ctx.Done():
 			// The caller's Ctrl+C -- or a goroutine in the caller's errgroup
@@ -3819,7 +4021,19 @@ func (a *AgentClient) agentReady(ctx context.Context, exited <-chan error, isDoc
 		return err
 	}
 	a.handClockRun(ctx)
+	a.notifyAgentReady(ctx)
 	return nil
+}
+
+// notifyAgentReady tells StartupAgentHook (when it implements
+// agent.AgentReadyNotifier) the base URI of the agent that is now ready, so
+// downstream hooks can deliver per-run state such as the app container ID.
+func (a *AgentClient) notifyAgentReady(ctx context.Context) {
+	n, ok := agent.StartupAgentHook.(agent.AgentReadyNotifier)
+	if !ok || a.conf == nil || a.conf.AgentURI() == "" {
+		return
+	}
+	n.AgentReady(ctx, a.conf.AgentURI())
 }
 
 // readAgentSwitch reads the agent's report of its proven switch from /health:
@@ -4044,69 +4258,49 @@ func (a *AgentClient) composeExcludedPorts(cmd string, opts models.SetupOptions)
 	return kdocker.ComposePublishedHostPortsFromFiles(a.logger, kdocker.FindComposeFiles(cmd))
 }
 
-// agentRunsOnLinux says whether a native agent, one Setup starts as a process
-// on this host, runs on Linux.
-var agentRunsOnLinux = runtime.GOOS == "linux"
-
-// proxyPorts picks the ports Setup hands a new agent's proxy and DNS server:
-// the configured ones (--proxy-port, --dns-port), as they are.
+// proxyPorts returns the configured proxy and DNS ports (--proxy-port,
+// --dns-port) unchecked for every platform and mode:
 //
-// A Linux agent, native or in its Docker container, binds them itself and
-// moves off one another socket holds, naming the holder, before it says it is
-// ready (agent.letProxyPortsMove): that bind is the only check nothing can
-// overtake. The CLI used to check them first, with a TCP listener it opened
-// and closed, and draw others when it could not bind one, saying so only at
-// Debug. Two records started together then each found the other's check
-// holding a port for a moment, and handed their agents moved ports with no
-// line; the check could not see a port held over UDP only, which the DNS
-// server binds too, nor, for a Docker agent, the container's network
-// namespace, where the agent binds.
+//   - On Linux (native and Docker), the agent binds them itself during
+//     StartProxy and moves off a taken port via ProxyPortsSetter.
+//   - On macOS and Windows (native), the agent pre-binds and holds the real
+//     proxy TCP listener and DNS UDP+TCP sockets before constructing its hooks
+//     (proxy.PreBindPorts), moving atomically via utils.BindFreePort if a port
+//     is taken or excluded, and reports the actual bound ports back on
+//     /agent/health (recordBoundProxyPorts).
 //
-// A native agent elsewhere (macOS, Windows) cannot move a port once its hooks
-// are loaded, and a taken port would fail its start: there the CLI still
-// draws another for a port it finds taken, and says so.
-func (a *AgentClient) proxyPorts(docker bool, agentPort uint32) (proxyPort, dnsPort uint32, err error) {
-	proxyPort, dnsPort = a.conf.ProxyPort, a.conf.DNSPort
-	if docker || agentRunsOnLinux {
-		return proxyPort, dnsPort, nil
-	}
-	// Exclude the ports already handed out in this setup: none of them is
-	// bound yet, so a later draw could otherwise return one of them. The
-	// proxy's draw skips the configured DNS server's port too: a free one is
-	// the DNS server's, and a proxy moved onto it moved the DNS server off it,
-	// with a line saying that a port nothing held was taken.
-	proxyExclude := []uint32{agentPort}
-	if dnsPort != proxyPort {
-		proxyExclude = append(proxyExclude, dnsPort)
-	}
-	if proxyPort, err = a.portOrMove("proxy", availablePort, proxyPort, proxyExclude...); err != nil {
-		return 0, 0, err
-	}
-	if dnsPort, err = a.portOrMove("DNS server", availableDNSPort, dnsPort, agentPort, proxyPort); err != nil {
-		return 0, 0, err
-	}
-	return proxyPort, dnsPort, nil
+// Probing and closing ports in the CLI ahead of time left a check-then-bind
+// window where concurrent native runs could both probe the default ports free
+// and collide when their agents later bound them.
+func (a *AgentClient) proxyPorts(_ bool, _ uint32) (proxyPort, dnsPort uint32, err error) {
+	return a.conf.ProxyPort, a.conf.DNSPort, nil
 }
 
-// availablePort and availableDNSPort are utils.EnsureAvailablePorts and
-// utils.EnsureAvailableDNSPort, for portOrMove: the proxy's port is checked
-// over TCP, the DNS server's over UDP and TCP, the sockets each binds. The
-// DNS server's was checked over TCP alone: a port a UDP socket held was kept,
-// the agent's start failed on it, and each start again was handed it again.
-var availablePort, availableDNSPort = utils.EnsureAvailablePorts, utils.EnsureAvailableDNSPort
+// recordBoundProxyPorts updates the client's config with the actual proxy and
+// DNS ports reported by the agent's /agent/health headers.
+func (a *AgentClient) recordBoundProxyPorts(h http.Header) {
+	if a.conf == nil || h == nil {
+		return
+	}
+	if p := parsePortHeader(h.Get(models.AgentProxyPortHeader)); p != 0 {
+		a.conf.Agent.ProxyPort = p
+		a.conf.ProxyPort = p
+	}
+	if d := parsePortHeader(h.Get(models.AgentDNSPortHeader)); d != 0 {
+		a.conf.Agent.DnsPort = d
+		a.conf.DNSPort = d
+	}
+}
 
-// portOrMove is port where the CLI can bind it, and otherwise a free port
-// other than exclude, as available says (availablePort, availableDNSPort),
-// with the move said as the agent says its own.
-func (a *AgentClient) portOrMove(server string, available func(port uint32, exclude ...uint32) (uint32, error), port uint32, exclude ...uint32) (uint32, error) {
-	moved, err := available(port, exclude...)
-	if err != nil {
-		return 0, fmt.Errorf("failed to find a port for the %s: %w", server, err)
+func parsePortHeader(raw string) uint32 {
+	if raw == "" {
+		return 0
 	}
-	if moved != port {
-		a.logger.Warn(fmt.Sprintf("the %s's %s; the %s listens on port %d instead", server, utils.PortTaken(port), server, moved))
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 16)
+	if err != nil || v == 0 {
+		return 0
 	}
-	return moved, nil
+	return uint32(v)
 }
 
 // addressAgent makes uri the address keploy reaches its agent at
@@ -4300,6 +4494,8 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		if err = a.agentReady(ctx, agentExited, isDockerCmd, opts); err != nil {
 			return err
 		}
+		opts.ProxyPort = a.conf.ProxyPort
+		opts.DnsPort = a.conf.DNSPort
 	}
 
 	// Continue with app setup and registration as per normal flow
@@ -4628,7 +4824,7 @@ func (a *AgentClient) startInDocker(ctx context.Context, logger *zap.Logger, opt
 		return a.startInDockerWithPTY(ctx, logger, cmd, said, opts.AgentPort)
 	}
 
-	// As the native agent's (startWithConsole), its output kept too.
+	// As the native agent's (startWithConsoleTee), its output kept too.
 	console, err := utils.SetChildConsoleTee(cmd, func() io.Writer { return said })
 	if err == nil {
 		err = cmd.Start()
@@ -4656,23 +4852,45 @@ func (a *AgentClient) startInDocker(ctx context.Context, logger *zap.Logger, opt
 }
 
 // dockerAgentCancel is the `docker run` command's Cancel: it stops the agent's
-// container (stopAgentContainerFor) and then kills the client -- through
-// cmd.Process, not its raw pid, which cmd.Wait may have reaped already. The
-// client was waiting for the container's removal (--rm), so the engine is
-// asked first to say when it is removed (removal), within keploy's bound on
-// an answer from its daemon (daemonAsk): a daemon that does not take that
-// question does not hold the stop, nor one that does not answer the stop's
-// signals (engineCLI.ask).
+// container by its name (stopAgentContainerFor) and then kills the command
+// whole: the client, and every process of the command still in the process
+// group of its own it runs in (kdocker.PrepareDockerCommand starts it in a
+// session of its own, whose group it leads), through cmd.Process, not its raw
+// pid, which cmd.Wait may have reaped already (agentUtils.KillOwnProcessGroup).
+// Killing its first process alone (sh, or the sudo or docker sh ran in its
+// place) left any other running after the stop: one the client started, or
+// one sh ran beside it. A process of the group keploy may not signal (the
+// docker that sudo runs as root) is left to end by itself, once the engine
+// has removed the container it stopped. Its output goes on to keploy's
+// console; the wait for a command started with one (startWithConsoleTee) is for
+// its first process alone (utils.ChildConsole). The client was
+// waiting for the container's removal (--rm), so the engine is asked first to
+// say when it is removed (removal), within keploy's bound on an answer from
+// its daemon (daemonAsk): a daemon that does not take that question does not
+// hold the stop, nor one that does not answer the stop's signals
+// (engineCLI.ask). The stop begins the run's wait on the engine (engineWait),
+// which holds the drains until the run's volumes have been asked to go
+// (startAgent). The stop's signals and its wait for the container's exit
+// end at that wait's bound too (engineCLI.wait), and the question of the
+// removal, asked as the wait begins, at a bound of the same length of its
+// own: a daemon that answers none of them holds the stop for that one bound,
+// not one bound a question.
 func dockerAgentCancel(logger *zap.Logger, cmd *exec.Cmd, run *agentRun, name string, removal *kdocker.RemovalWatch) func() error {
 	return func() error {
+		wait := run.engine.begin(logger, name, run.scope)
 		ask, release := daemonAsk()
-		removal.Watch(ask)
+		ctx, unhook := withinEngineWait(ask, wait)
+		taken := removal.Watch(ctx)
+		unhook()
 		release()
+		if !taken {
+			run.engine.expireIfStalled(logger, name)
+		}
 		stopAgentContainerFor(logger, run, name)
 		if cmd.Process == nil {
 			return nil
 		}
-		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		if err := agentUtils.KillOwnProcessGroup(cmd); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return err
 		}
 		return nil
@@ -4689,7 +4907,12 @@ func dockerAgentCancel(logger *zap.Logger, cmd *exec.Cmd, run *agentRun, name st
 // (resendSIGTERM).
 func stopAgentContainerFor(logger *zap.Logger, run *agentRun, name string) {
 	logger.Debug("Context cancelled. Stopping the keploy agent container and waiting for it to exit.")
-	if stopAgentContainer(logger, name, !run.ready.Load(), run.scope) {
+	logger = logger.With(zap.String("container", name))
+	cli := newEngineCLI(logger)
+	// Every question of the stop to the engine ends at the run's wait on it
+	// too, once the stop has begun that (engineWait).
+	cli.wait = run.engine.begun()
+	if signalAndAwaitAgentContainer(logger, cli, name, !run.ready.Load(), run.scope) {
 		run.stoppedAtOnce()
 	}
 }
@@ -4765,6 +4988,10 @@ func runEngine(ctx context.Context, c *exec.Cmd, unsignalled <-chan struct{}, ou
 type engineCLI struct {
 	logger *zap.Logger
 	mode   atomic.Int32 // engineUndecided, engineDirect or engineSudo
+	// wait, when set, is the run's wait on the engine (engineWait): every
+	// question of the stop (ask, and the wait for the container's exit)
+	// ends at its end too.
+	wait context.Context
 }
 
 const (
@@ -4856,8 +5083,10 @@ var daemonAsk = func() (context.Context, func()) {
 // question the bound ended is said at WARN: what it asked may not have been
 // done, and the agent's container may still run.
 func (e *engineCLI) ask(args ...string) ([]byte, error) {
-	ctx, release := daemonAsk()
+	ask, release := daemonAsk()
 	defer release()
+	ctx, unhook := withinEngineWait(ask, e.wait)
+	defer unhook()
 	out, err := e.combined(ctx, args...)
 	if err != nil && ctx.Err() != nil {
 		if cause := context.Cause(ctx); !errors.Is(err, cause) {
@@ -4902,7 +5131,12 @@ var dockerStopPoll = time.Second
 // teardown (resendSIGTERM).
 func stopAgentContainer(logger *zap.Logger, name string, unanswered bool, moved *utils.TeardownScope) (killedAtOnce bool) {
 	logger = logger.With(zap.String("container", name))
-	cli := newEngineCLI(logger)
+	return signalAndAwaitAgentContainer(logger, newEngineCLI(logger), name, unanswered, moved)
+}
+
+// signalAndAwaitAgentContainer is stopAgentContainer through cli, whose
+// logger is logger, which names the container.
+func signalAndAwaitAgentContainer(logger *zap.Logger, cli *engineCLI, name string, unanswered bool, moved *utils.TeardownScope) (killedAtOnce bool) {
 	if out, err := cli.ask("kill", "--signal", "SIGTERM", name); err != nil {
 		logger.Debug("Could not signal the agent container. It may have already stopped.",
 			zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
@@ -4935,8 +5169,10 @@ func awaitAgentContainer(logger *zap.Logger, cli *engineCLI, name string, unansw
 		return err
 	}
 	// The wait returns when the container has stopped; at once, with an
-	// error, when it is already gone (--rm removed it).
-	waitCtx, stopWaiting := context.WithCancel(context.Background())
+	// error, when it is already gone (--rm removed it); and when the run's
+	// wait on the engine ends at its bound (cli.wait, engineWait), the
+	// daemon not having said by then that the container has exited.
+	waitCtx, stopWaiting := withinEngineWait(context.Background(), cli.wait)
 	defer stopWaiting()
 	gone := make(chan struct{})
 	go func() {
@@ -5155,6 +5391,40 @@ func (a *AgentClient) BeginTestErrorCapture(ctx context.Context) error {
 // as Begin does.
 func (a *AgentClient) ContinueTestErrorCapture(ctx context.Context) error {
 	return a.openTestErrorCapture(ctx, true)
+}
+
+// CloseActiveTestWindow asks the agent to close the active per-test mock window
+// in non-exact mode once testName's simulated request returns, settling
+// in-flight calls before the next test opens. An older agent without the route
+// returns 404 and is treated as a no-op.
+func (a *AgentClient) CloseActiveTestWindow(ctx context.Context, testName string) error {
+	endpoint := fmt.Sprintf("%s/test-window/close", a.conf.AgentURI())
+	if testName != "" {
+		endpoint += "?test=" + neturl.QueryEscape(testName)
+	}
+	req, err := newAgentRequest(ctx, "POST", endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %s", err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return fmt.Errorf("failed to close active test window: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil {
+			utils.LogError(a.logger, closeErr, "failed to close response body for close-active-test-window; safe to ignore once")
+		}
+	}()
+	if res.StatusCode == http.StatusNotFound {
+		return nil // older agent without the endpoint
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("close active test window returned status %d: %s", res.StatusCode, string(body))
+	}
+	return nil
 }
 
 func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) error {
@@ -6931,14 +7201,16 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 	return out.Variables, nil
 }
 
-// startWithConsole starts an agent's cmd through start, its output going to
-// keploy's console through a utils.ChildConsole: so the agent's lines are cut
-// of the values the log redactor holds, when it holds any, and under a run
+// startWithConsoleTee starts an agent's cmd through start, its output going
+// to keploy's console through a utils.ChildConsole: so the agent's lines are
+// cut of the values the log redactor holds, when it holds any, and under a run
 // log (keploy mock replay) its info lines go to the run's keploy.log, its
-// warnings and errors to the console (utils.SetAgentConsole). Call the
-// console's Exited once cmd.Wait has returned.
-func startWithConsole(cmd *exec.Cmd, start func(*exec.Cmd) error) (*utils.ChildConsole, error) {
-	console, err := utils.SetAgentConsole(cmd)
+// warnings and errors to the console (utils.SetAgentConsole). Each stream is
+// also copied to tee (nil: none), which keeps the agent's last lines for one
+// that exits before it is ready. Call the console's Exited once cmd.Wait has
+// returned.
+func startWithConsoleTee(cmd *exec.Cmd, start func(*exec.Cmd) error, tee func() io.Writer) (*utils.ChildConsole, error) {
+	console, err := utils.SetAgentConsole(cmd, tee)
 	if err != nil {
 		return nil, err
 	}

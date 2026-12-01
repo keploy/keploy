@@ -361,9 +361,65 @@ func ReportBootProgress(ctx context.Context, logger *zap.Logger, path string) (e
 // startBootReporting starts a boot reporter on sink that StopTeardownReporting
 // ends, and returns the channel it closes once it has returned.
 func startBootReporting(ctx context.Context, logger *zap.Logger, sink progressSink) <-chan struct{} {
-	return trackReporter(func(stop <-chan struct{}) <-chan struct{} {
+	done := trackReporter(func(stop <-chan struct{}) <-chan struct{} {
 		return reportBootProgress(ctx, logger, sink, stop)
 	})
+	bootReporters.mu.Lock()
+	defer bootReporters.mu.Unlock()
+	kept := bootReporters.done[:0]
+	for _, d := range bootReporters.done {
+		select {
+		case <-d:
+		default:
+			kept = append(kept, d)
+		}
+	}
+	bootReporters.done = append(kept, done)
+	return done
+}
+
+// bootReporters are the boot reporters startBootReporting started that may
+// still run, by the channel each closes once it has returned
+// (AwaitBootReport).
+var bootReporters struct {
+	mu   sync.Mutex
+	done []<-chan struct{}
+}
+
+// BootReportWait bounds the agent command's wait for its boot report
+// (AwaitBootReport): what it waits for is one write of a small file in the
+// agent's own directory.
+const BootReportWait = 5 * time.Second
+
+// AwaitBootReport returns once every boot reporter startBootReporting started
+// has returned, when the agent's start is over (FailBoot, MarkBootReady): a
+// reporter returns only once it has written the report that says how the
+// start ended, so an agent whose start failed exits after the CLI that waits
+// for it can read why, not only its bare exit status. While the start is not
+// over it returns at once and the reporters run on. It waits at most bound.
+// It ends no reporter, unlike StopTeardownReporting (tests only): the
+// teardown reporter goes on reporting what main tears down once the agent
+// command has returned, through to MarkDetachDone, which the CLI that stops
+// the agent judges.
+func AwaitBootReport(bound time.Duration) {
+	if !bootEnded() {
+		return
+	}
+	bootReporters.mu.Lock()
+	done := append([]<-chan struct{}(nil), bootReporters.done...)
+	bootReporters.mu.Unlock()
+	if len(done) == 0 {
+		return
+	}
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	for _, d := range done {
+		select {
+		case <-d:
+		case <-t.C:
+			return
+		}
+	}
 }
 
 // ReportBootProgressTo writes the agent's start's progress next to the
@@ -416,6 +472,20 @@ func reportBootProgress(ctx context.Context, logger *zap.Logger, sink progressSi
 		quietSeq := bootSeq.Load()
 		var next <-chan time.Time // the meter's pending look
 		logged := false
+		// endReport writes the report that says how the start ended, when it
+		// has ended (FailBoot, MarkBootReady) but the loop has not written
+		// that yet: a reporter that returns on ctx or stop as the start ends
+		// still leaves its last report, which AwaitBootReport relies on.
+		endReport := func() {
+			if !bootEnded() {
+				return
+			}
+			p := snapshotBoot(beat, busy)
+			p.Quiet, p.CountsQuiet, p.Stages = quiet, true, stages
+			if b, err := json.Marshal(p); err == nil {
+				_ = sink.write(b)
+			}
+		}
 		for {
 			if s := bootSeq.Load(); s != quietSeq {
 				quiet, quietSeq = 0, s // a step: progress
@@ -458,8 +528,10 @@ func reportBootProgress(ctx context.Context, logger *zap.Logger, sink progressSi
 				case <-bootKick:
 					waiting = false
 				case <-ctx.Done():
+					endReport()
 					return
 				case <-stop:
+					endReport()
 					return
 				}
 			}

@@ -341,6 +341,10 @@ type SyncMockManager struct {
 	lastWindowEnd   time.Time
 	givenUpInFlight int
 	windowsOpenLate bool
+	// clock returns the current wall time for StaleHorizon expiry checks;
+	// nil uses time.Now. Set only by tests for deterministic expiry without
+	// wall-clock sleeps.
+	clock func() time.Time
 	// stopFound is the windows of the requests in flight that began by the
 	// instant a recording stops at (NoteStop), less those that ended since:
 	// the requests its stop found in flight. They stay the stopping
@@ -462,6 +466,11 @@ type SyncMockManager struct {
 	lossTallies []*LossTally
 	lossEpoch   uint64
 
+	// readThrough retains deduplicated, bounded read-only mocks rescued from
+	// sampled-out, static-deduped, or out-of-window requests (read_through.go).
+	// Guarded by mu.
+	readThrough readThroughCache
+
 	// outChanMu guards outChan and outChanClosed together. Senders
 	// RLock across the whole read+send; the closer Locks across the
 	// close. This is the only lock protecting outChan — see commit
@@ -501,6 +510,9 @@ type SyncMockManager struct {
 	outQueueMu sync.Mutex
 	out        *outLane
 	outOld     map[*outLane]struct{}
+	// outSpill optionally overrides the process-wide defaultOutQueueSpill for
+	// this manager (SetOutQueueSpill).
+	outSpill atomic.Pointer[OutQueueSpill]
 	// outClock, outStall and outCloseStall measure the drainer's stall
 	// (outChanStall, outCloseStall): the process's own runnable clock and
 	// those bounds unless a test sets them.
@@ -600,6 +612,10 @@ type SyncMockManager struct {
 	// notRecorded counts the requests an ingress did not record because the
 	// memory guard had paused recording (NoteNotRecordedUnderPressure).
 	notRecorded notRecordedUnderPressure
+	// overSize counts the requests an ingress served and did not record as
+	// test cases because each was over keploy's size limit for a test case
+	// (NoteOverSizeLimit).
+	overSize overSizeLimit
 
 	// leftOut counts the mocks a session routed here left out
 	// because a parser could not record them (NoteMockLeftOut): their capture
@@ -614,6 +630,13 @@ type SyncMockManager struct {
 	// whose test case never reached the recording's queue: the ingress
 	// stopped first (NoteNotHandedOn).
 	notHandedOn atomic.Uint64
+
+	// invertedTestCases counts test cases left out fail-closed because their
+	// response timestamp preceded their request timestamp (noteInverted).
+	invertedTestCases atomic.Uint64
+	// invertedMu guards invertedTallies for per-session counting.
+	invertedMu      sync.Mutex
+	invertedTallies []*InvertedTally
 	// unnamedCallerConns counts the connections to a listener of the run's
 	// own process tree whose caller the agent could not name in its PID
 	// namespace, so that none of the calls they carried was recorded as a
@@ -839,12 +862,17 @@ type SyncMockManager struct {
 	// answer the client never read (OnDrop, toldDropped).
 	onDrop atomic.Pointer[func(*models.Mock)]
 	// sending holds the request time of each mock taken out of the buffer
-	// (or handed straight on) whose send to outChan has not finished. A mock
-	// leaving the buffer is added under mu, so it is always either buffered
-	// or here until it is sent or dropped (PendingIn). sendingMu is a leaf:
-	// taken under mu, or alone.
-	sendingMu sync.Mutex
-	sending   map[*models.Mock]time.Time
+	// (or handed straight on) whose send to outChan has not finished. Keyed by
+	// a monotonic uint64 token (sendingSeq) rather than *models.Mock so a mock
+	// spilled to disk by OutQueueSpill is not pinned on heap until delivery.
+	// A mock leaving the buffer is added under mu, so it is always either
+	// buffered or here until it is sent or dropped (PendingIn). sendingMu is a
+	// leaf: taken under mu, or alone.
+	sendingMu    sync.Mutex
+	sendingSeq   uint64
+	sendingPeak  int
+	sending      map[uint64]time.Time
+	sendingByPtr map[*models.Mock]uint64
 
 	// loggerMu guards logger so SetLogger and the drop path can run
 	// concurrently without a data race. The read lock is taken only
@@ -869,9 +897,10 @@ type pressureRange struct {
 // startup mock sent for a claim (noteSentClaimedLocked), whose send's end is
 // told to its note (sentClaimDone): the test that takes it is its owner.
 type ownedMock struct {
-	mock  *models.Mock
-	owner string
-	noted bool
+	mock   *models.Mock
+	owner  string
+	noted  bool
+	sendID uint64
 }
 
 // mergeByRequestTime merges sorted, which is in request order, into arrived,
@@ -1590,7 +1619,10 @@ type rereadLoss struct {
 }
 
 // processOutQueued is what every manager of the process holds queued
-// (outQueueBytes, summed): moved under each manager's outQueueMu with its own.
+// (outQueueBytes plus spilled-item metadata bytes, summed). RAM queue and
+// tail bytes move under each manager's outQueueMu; spilled-item per-item
+// reservations move under outQueueMu and their refunds / interned-map
+// adjustments run atomically under lane.spillMu.
 var processOutQueued atomic.Int64
 
 // outChanStall is how long the queue's drainer waits for outChan's consumer
@@ -1643,16 +1675,102 @@ type queuedMock struct {
 // drainer gives up on a consumer that stopped sooner (outCloseStall).
 // Guarded by the manager's outQueueMu.
 type outLane struct {
-	ch       chan<- *models.Mock
-	queue    []queuedMock
-	bytes    int64
-	draining bool
-	inHand   bool
-	drained  chan struct{}
+	ch    chan<- *models.Mock
+	queue []queuedMock
+	bytes int64
+	// tail holds mocks buffered in RAM behind an active spill when Put
+	// declines (e.g. shared disk budget exhausted) so Stage 2 keeps its full
+	// RAM queueBound in strict FIFO order (queue -> spill -> tail).
+	tail      []queuedMock
+	tailBytes int64
+	// spillMu serializes lane.spill, lane.spillMeta, lane.spillMetaBytes, and
+	// lane.metaPool outside outQueueMu so spill Put/Peek I/O never blocks RAM
+	// operations or OutQueued. Never nested with outQueueMu.
+	spillMu        sync.Mutex
+	spill          OutQueueSpillLane
+	spillMeta      []spillItemMeta
+	spillMetaBytes int64
+	metaPool       map[string]*spillInternedMap
+	// spillCount mirrors len(spillMeta) (updated under spillMu); spillInFlight
+	// and spillWait are guarded by outQueueMu so drainOutQueue never exits
+	// while a Put is in progress outside outQueueMu.
+	spillCount    atomic.Int64
+	spillInFlight int
+	spillWait     chan struct{}
+	draining      bool
+	inHand        bool
+	drained       chan struct{}
 	// closing is nil once CloseOutChan has closed it.
 	closing chan struct{}
 	// epoch is the revokeEpoch it was last the current channel's in.
 	epoch uint64
+}
+
+func (l *outLane) wakeSpillLocked() {
+	if l.spillWait != nil {
+		close(l.spillWait)
+		l.spillWait = nil
+	}
+}
+
+func (l *outLane) spillWaitChLocked() <-chan struct{} {
+	if l.spillWait == nil {
+		l.spillWait = make(chan struct{})
+	}
+	return l.spillWait
+}
+
+// acquireSpillMapLocked returns an interned (or unpooled) copy of md (without
+// per-connection connID, which lives on spillItemMeta) under lane.spillMu,
+// charging its bytes to processOutQueued and lane.spillMetaBytes on a pool
+// miss only if they fit within bound. Returns (nil, true) when no internable
+// keys remain, and (nil, false) if a new map would exceed bound.
+func (l *outLane) acquireSpillMapLocked(md map[string]string, omitConnID bool, bound int64) (*spillInternedMap, bool) {
+	if spillMetadataInternedCount(md, omitConnID) == 0 {
+		return nil, true
+	}
+	key := spillMetadataKey(md, omitConnID)
+	if existing, ok := l.metaPool[key]; ok {
+		existing.refs++
+		return existing, true
+	}
+	mapBytes := spillMetadataMapBytesOpt(md, omitConnID)
+	if processOutQueued.Load()+mapBytes > bound {
+		return nil, false
+	}
+	processOutQueued.Add(mapBytes)
+	l.spillMetaBytes += mapBytes
+	entry := &spillInternedMap{
+		m:     cloneSpillMetadata(md, omitConnID),
+		bytes: mapBytes,
+		refs:  1,
+	}
+	if len(l.metaPool) < maxSpillInternedMaps {
+		if l.metaPool == nil {
+			l.metaPool = make(map[string]*spillInternedMap)
+		}
+		entry.key = key
+		entry.pooled = true
+		l.metaPool[key] = entry
+	}
+	return entry, true
+}
+
+// releaseSpillMapLocked decrements the refcount of im under lane.spillMu and
+// refunds its bytes once no spilled item references it.
+func (l *outLane) releaseSpillMapLocked(im *spillInternedMap) {
+	if im == nil {
+		return
+	}
+	im.refs--
+	if im.refs > 0 {
+		return
+	}
+	if im.pooled && l.metaPool != nil {
+		delete(l.metaPool, im.key)
+	}
+	l.spillMetaBytes -= im.bytes
+	processOutQueued.Add(-im.bytes)
 }
 
 // HandOnProgress is a count that moves whenever the manager hands a mock on
@@ -1785,7 +1903,17 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 	// A test's own mock leaves the last outQueueSharedRoom of the bound to
 	// the mocks any test may need (queueBound).
 	lane := m.out
-	if (len(lane.queue) > 0 || lane.inHand) && processOutQueued.Load()+size > m.queueBound(mock, owner, lane.epoch) {
+	bound := m.queueBound(mock, owner, lane.epoch)
+	spillFactory := m.activeOutSpill()
+	ramCap := bound
+	if spillFactory != nil {
+		// Derive the RAM head cap from the smaller per-test bound for EVERY
+		// mock so a shared/startup RAM head can never consume the owned mocks'
+		// metadata reserve while keeping metadata checked against each mock's
+		// own queueBound.
+		ramCap = spillRAMCap(outQueueMaxBytes-outQueueSharedRoom, spillFactory.RAMLimit())
+	}
+	dropFullLocked := func() MockDrop {
 		epoch := lane.epoch
 		m.outQueueMu.Unlock()
 		n, left := m.countDrop(mock, owner, epoch, string(MockDroppedOutputFull))
@@ -1796,14 +1924,107 @@ func (m *SyncMockManager) sendFor(mock *models.Mock, owner string, done func(del
 		tell(false, epoch)
 		return MockDroppedOutputFull
 	}
+	startDrainerLocked := func() {
+		if !lane.draining {
+			lane.draining = true
+			lane.drained = make(chan struct{})
+			go m.drainOutQueue(lane, lane.closing)
+		}
+	}
+	// If a RAM tail is already queued behind the spill (because the spill
+	// filled), keep appending to the tail up to bound so newer mocks never
+	// overtake the tail into the spill.
+	if len(lane.tail) > 0 {
+		if processOutQueued.Load()+size > bound {
+			return dropFullLocked()
+		}
+		lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: size, done: done})
+		lane.tailBytes += size
+		processOutQueued.Add(size)
+		startDrainerLocked()
+		m.outQueueMu.Unlock()
+		m.outChanMu.RUnlock()
+		return MockTaken
+	}
+	alreadySpilled := lane.spillCount.Load() > 0 || lane.spillInFlight > 0
+	overRAM := (len(lane.queue) > 0 || lane.inHand) && processOutQueued.Load()+size > ramCap
+	if alreadySpilled || overRAM {
+		if spillFactory != nil {
+			itemBytes := spillItemBaseRamBytes(mock, owner, done)
+			if processOutQueued.Load()+itemBytes <= bound {
+				// Reserve this spilled item's compact per-item RAM bytes under
+				// outQueueMu before releasing it (without cloning metadata maps
+				// under the hot lock); map interning/cloning and Put run under
+				// lane.spillMu outside outQueueMu.
+				processOutQueued.Add(itemBytes)
+				lane.spillInFlight++
+				startDrainerLocked()
+				m.outQueueMu.Unlock()
+
+				lane.spillMu.Lock()
+				spilled := false
+				if im, ok := lane.acquireSpillMapLocked(mock.Spec.Metadata, spillOmitMetaConnID(mock), bound); ok {
+					meta := buildSpillItemMeta(mock, owner, done, im, itemBytes)
+					if lane.spill == nil {
+						lane.spill = spillFactory.NewLane()
+					}
+					spilled = lane.spill != nil && lane.spill.Put(mock, owner, size)
+					if spilled {
+						lane.spillMeta = append(lane.spillMeta, meta)
+						lane.spillMetaBytes += itemBytes
+						lane.spillCount.Add(1)
+					} else {
+						lane.releaseSpillMapLocked(im)
+					}
+				}
+				lane.spillMu.Unlock()
+
+				m.outQueueMu.Lock()
+				lane.spillInFlight--
+				lane.wakeSpillLocked()
+				if spilled {
+					m.outQueueMu.Unlock()
+					m.outChanMu.RUnlock()
+					return MockTaken
+				}
+				processOutQueued.Add(-itemBytes)
+				// Spill declined (e.g. disk budget or metadata bound exhausted):
+				// keep using RAM up to bound so spilling never drops worse than
+				// no spill, placing behind any active spill in lane.tail for FIFO.
+				if processOutQueued.Load()+size > bound {
+					return dropFullLocked()
+				}
+				if lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
+					lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: size, done: done})
+					lane.tailBytes += size
+				} else {
+					lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
+					lane.bytes += size
+				}
+				processOutQueued.Add(size)
+				startDrainerLocked()
+				m.outQueueMu.Unlock()
+				m.outChanMu.RUnlock()
+				return MockTaken
+			}
+		}
+		if processOutQueued.Load()+size > bound {
+			return dropFullLocked()
+		}
+		if alreadySpilled {
+			lane.tail = append(lane.tail, queuedMock{mock: mock, owner: owner, size: size, done: done})
+			lane.tailBytes += size
+			processOutQueued.Add(size)
+			startDrainerLocked()
+			m.outQueueMu.Unlock()
+			m.outChanMu.RUnlock()
+			return MockTaken
+		}
+	}
 	lane.queue = append(lane.queue, queuedMock{mock: mock, owner: owner, size: size, done: done})
 	lane.bytes += size
 	processOutQueued.Add(size)
-	if !lane.draining {
-		lane.draining = true
-		lane.drained = make(chan struct{})
-		go m.drainOutQueue(lane, lane.closing)
-	}
+	startDrainerLocked()
 	m.outQueueMu.Unlock()
 	m.outChanMu.RUnlock()
 	return MockTaken
@@ -1831,20 +2052,118 @@ func (m *SyncMockManager) drainOutQueue(lane *outLane, closing <-chan struct{}) 
 	for {
 		m.outQueueMu.Lock()
 		lane.inHand = false
-		if len(lane.queue) == 0 {
-			lane.queue, lane.draining = nil, false // do not keep a burst's backing array
+		var q queuedMock
+		var epoch uint64
+		switch {
+		case len(lane.queue) > 0:
+			q = lane.queue[0]
+			lane.queue[0] = queuedMock{}
+			lane.queue = lane.queue[1:]
+			lane.bytes -= q.size
+			lane.inHand = true
+			processOutQueued.Add(-q.size)
+			epoch = lane.epoch
+			m.outQueueMu.Unlock()
+		case lane.spillCount.Load() > 0:
+			lane.inHand = true
+			epoch = lane.epoch
+			m.outQueueMu.Unlock()
+
+			// Read from spill outside outQueueMu (serialized by lane.spillMu).
+			lane.spillMu.Lock()
+			if lane.spill == nil || lane.spill.Len() == 0 {
+				lane.spillMu.Unlock()
+				continue
+			}
+			sm, sOwner, sSize, err := lane.spill.Peek()
+			if err != nil {
+				lostCount := lane.spill.Discard()
+				lane.spill = nil
+				lostMeta := lane.spillMeta
+				lane.spillMeta = nil
+				lane.metaPool = nil
+				if lane.spillMetaBytes > 0 {
+					processOutQueued.Add(-lane.spillMetaBytes)
+					lane.spillMetaBytes = 0
+				}
+				lane.spillCount.Store(0)
+				lane.spillMu.Unlock()
+				m.dropCorruptSpill(lostMeta, lostCount, epoch, err)
+				continue
+			}
+			lane.spill.Pop()
+			var meta spillItemMeta
+			if len(lane.spillMeta) > 0 {
+				meta = lane.spillMeta[0]
+				lane.spillMeta[0] = spillItemMeta{}
+				lane.spillMeta = lane.spillMeta[1:]
+				lane.spillMetaBytes -= meta.metaBytes
+				processOutQueued.Add(-meta.metaBytes)
+				lane.releaseSpillMapLocked(meta.md)
+				if len(lane.spillMeta) == 0 {
+					lane.spillMeta = nil
+					lane.metaPool = nil
+				}
+			}
+			lane.spillCount.Add(-1)
+			lane.spillMu.Unlock()
+			if sOwner == "" {
+				sOwner = meta.owner
+			}
+			q = queuedMock{mock: sm, owner: sOwner, size: sSize, done: meta.done}
+		case lane.spillInFlight > 0:
+			waitCh := lane.spillWaitChLocked()
+			m.outQueueMu.Unlock()
+			<-waitCh
+			continue
+		case len(lane.tail) > 0:
+			// RAM head and spill are empty: promote the RAM tail to RAM head
+			// so subsequent bursts can spill again as disk budget frees up.
+			lane.queue, lane.bytes = lane.tail, lane.tailBytes
+			lane.tail, lane.tailBytes = nil, 0
+			q = lane.queue[0]
+			lane.queue[0] = queuedMock{}
+			lane.queue = lane.queue[1:]
+			lane.bytes -= q.size
+			lane.inHand = true
+			processOutQueued.Add(-q.size)
+			epoch = lane.epoch
+			m.outQueueMu.Unlock()
+		default:
+			// Discard any empty spill handle outside outQueueMu, then re-check
+			// before ending draining so no concurrent send is stranded.
+			m.outQueueMu.Unlock()
+			lane.spillMu.Lock()
+			var residualMetaBytes int64
+			if lane.spill != nil && lane.spill.Len() == 0 {
+				lane.spill.Discard()
+				lane.spill = nil
+				lane.spillMeta = nil
+				lane.metaPool = nil
+				if lane.spillMetaBytes != 0 {
+					residualMetaBytes = lane.spillMetaBytes
+					if lane.spillMetaBytes > 0 {
+						processOutQueued.Add(-lane.spillMetaBytes)
+					}
+					lane.spillMetaBytes = 0
+				}
+			}
+			lane.spillMu.Unlock()
+			if residualMetaBytes != 0 {
+				m.dropLogger().Warn("out-queue spill lane emptied with residual metadata bytes; refunding",
+					zap.Int64("bytes", residualMetaBytes))
+			}
+
+			m.outQueueMu.Lock()
+			if len(lane.queue) > 0 || lane.spillCount.Load() > 0 || lane.spillInFlight > 0 || len(lane.tail) > 0 {
+				m.outQueueMu.Unlock()
+				continue
+			}
+			lane.queue, lane.tail, lane.draining = nil, nil, false // do not keep a burst's backing array
 			delete(m.outOld, lane)
 			m.outQueueMu.Unlock()
 			return
 		}
-		q := lane.queue[0]
-		lane.queue[0] = queuedMock{}
-		lane.queue = lane.queue[1:]
-		lane.bytes -= q.size
-		lane.inHand = true
-		processOutQueued.Add(-q.size)
-		epoch := lane.epoch
-		m.outQueueMu.Unlock()
 
 		note := noteOf(q.mock) // before the hand-over (deliveryNote)
 		if !m.deliverQueued(lane.ch, q.mock, &meter, &closing) {
@@ -1857,6 +2176,37 @@ func (m *SyncMockManager) drainOutQueue(lane *outLane, closing <-chan struct{}) 
 		m.handedOn.Add(1)
 		if q.done != nil {
 			q.done(true, 0)
+		}
+	}
+}
+
+func (m *SyncMockManager) dropCorruptSpill(lostMeta []spillItemMeta, lostCount int, epoch uint64, err error) {
+	if lg := m.dropLogger(); lg != nil {
+		lg.Warn("syncMock out-queue spill unreadable; dropping spilled mocks and failing closed for affected tests",
+			zap.Int("spilledCount", lostCount), zap.Int("trackedMeta", len(lostMeta)), zap.Error(err))
+	}
+	for _, meta := range lostMeta {
+		stub := meta.stubMock()
+		m.dropOut(stub, meta.owner, epoch, "out-queue spill unreadable")
+		// If the real mock was attributedReusable (for example, a MySQL
+		// session-reusable command whose protocol payload was not retained in
+		// meta) and stubMock() could not reconstruct that predicate, still
+		// open the shared leave-out span fail-closed from its request time.
+		if meta.owner == "" && !meta.undeliv() && meta.reusable() && !attributedReusable(stub) {
+			from := meta.reqTime
+			if from.IsZero() {
+				from = beforeAnyRequest
+			}
+			m.sharedLossMu.Lock()
+			if epoch == m.revokeEpoch.Load() {
+				m.openSharedLocked(from, epoch)
+			}
+			m.sharedLossMu.Unlock()
+		}
+		m.toldDropped(stub)
+		m.handedOn.Add(1)
+		if meta.done != nil {
+			meta.done(false, epoch)
 		}
 	}
 }
@@ -1902,12 +2252,72 @@ func (m *SyncMockManager) deliverQueued(out chan<- *models.Mock, mock *models.Mo
 // session's stream is not the one the revoke would go on.
 func (m *SyncMockManager) giveUpOutQueue(lane *outLane, hand queuedMock, why string) {
 	m.outQueueMu.Lock()
-	lost := append([]queuedMock{hand}, lane.queue...)
-	processOutQueued.Add(-lane.bytes)
-	lane.queue, lane.bytes, lane.inHand = nil, 0, false
+	headLost := append([]queuedMock{hand}, lane.queue...)
+	tailLost := lane.tail
+	processOutQueued.Add(-(lane.bytes + lane.tailBytes))
+	lane.queue, lane.bytes, lane.tail, lane.tailBytes, lane.inHand = nil, 0, nil, 0, false
 	epoch := lane.epoch
 	m.outQueueMu.Unlock()
-	m.dropQueued(lost, epoch, why)
+
+	var detached OutQueueSpillLane
+	var detachedMeta []spillItemMeta
+	lane.spillMu.Lock()
+	if lane.spill != nil {
+		if lane.spill.Len() > 0 {
+			detached = lane.spill.Detach()
+			detachedMeta = lane.spillMeta
+			lane.spillMeta = nil
+		} else {
+			lane.spill.Discard()
+			lane.spillMeta = nil
+		}
+		lane.metaPool = nil
+		if lane.spillMetaBytes > 0 {
+			processOutQueued.Add(-lane.spillMetaBytes)
+			lane.spillMetaBytes = 0
+		}
+		lane.spill = nil
+		lane.spillCount.Store(0)
+	}
+	lane.spillMu.Unlock()
+
+	m.dropQueued(headLost, epoch, why)
+	if detached != nil {
+		m.dropSpilledLane(detached, detachedMeta, epoch, why)
+	}
+	if len(tailLost) > 0 {
+		m.dropQueued(tailLost, epoch, why)
+	}
+}
+
+// dropSpilledLane streams a detached spill lane one mock at a time, reporting
+// every mock as dropped without slurping the spill into memory.
+func (m *SyncMockManager) dropSpilledLane(detached OutQueueSpillLane, meta []spillItemMeta, epoch uint64, why string) {
+	defer detached.Discard()
+	idx := 0
+	for detached.Len() > 0 {
+		sm, sOwner, _, err := detached.Peek()
+		if err != nil {
+			n := detached.Discard()
+			m.dropCorruptSpill(meta[min(idx, len(meta)):], n, epoch, err)
+			return
+		}
+		detached.Pop()
+		var im spillItemMeta
+		if idx < len(meta) {
+			im = meta[idx]
+			idx++
+		}
+		if sOwner == "" {
+			sOwner = im.owner
+		}
+		m.dropOut(sm, sOwner, epoch, why)
+		m.toldDropped(sm)
+		m.handedOn.Add(1)
+		if im.done != nil {
+			im.done(false, epoch)
+		}
+	}
 }
 
 // dropQueued drops mocks taken out of a lane's queue, of revokeEpoch epoch,
@@ -2692,21 +3102,27 @@ func (m *SyncMockManager) saySharedLoss(fields []zap.Field, left leftOut) {
 }
 
 // sayDrop says the n-th drop of its cause, naming the mock and why: the first
-// and every sendDropSampleRate-th aloud, the rest at Debug, an unread answer's
-// always at Debug, as it costs no test case. Stays terse so a stuck consumer's
-// goroutine does not drown in its own logging: a drainer can give up a whole
-// queue at once, so the fields are built only for a line that is logged. A
-// closed output is said at WARN, which a recording's stop is free to log, where
-// an overflow is an ERROR. Never called under outChanMu: a log write blocked on
-// I/O would hold up every path through it.
+// and every sendDropSampleRate-th aloud; unsampled drops (and unread answers,
+// n == 0) are counted only and write no log line at any level, so a --debug
+// agent under drop pressure does not flood its log with per-drop lines. Stays
+// terse so a stuck consumer's goroutine does not drown in its own logging: a
+// drainer can give up a whole queue at once, so the fields are built only for
+// a line that is logged. A closed output is said at WARN, which a recording's
+// stop is free to log, where an overflow is an ERROR. Never called under
+// outChanMu: a log write blocked on I/O would hold up every path through it.
 func (m *SyncMockManager) sayDrop(mock *models.Mock, why string, n uint64) {
+	if !sampled(n) {
+		return
+	}
 	const closedMsg = "syncMock: a mock was handed on after the recording's mock output had closed, or while none was set, and dropped: the recording does not hold it"
 	closed := why == string(MockDroppedOutputClosed)
-	level, msg := zapcore.DebugLevel, "syncMock: mock dropped on its way out of the agent"
+	var (
+		level zapcore.Level
+		msg   string
+	)
 	switch {
-	case !sampled(n):
 	case closed && n == 1:
-		level, msg = zapcore.WarnLevel, closedMsg+"; the session's first such drop: later ones are said at Debug except for the per-1024 sampled line"
+		level, msg = zapcore.WarnLevel, closedMsg+"; the session's first such drop: later ones are silent except for the per-1024 sampled line"
 	case closed:
 		level, msg = zapcore.WarnLevel, closedMsg
 	case n == 1:
@@ -2812,6 +3228,45 @@ func (m *SyncMockManager) trySendControlFrameFor(mock *models.Mock, epoch uint64
 	}
 }
 
+// sendingShrinkThreshold is the peak in-flight sending-map size past which
+// emptying the map releases its backing table for GC (Go maps never shrink on
+// delete, so a 100k+ spill burst would otherwise retain ~11-16 MiB uncharged).
+const sendingShrinkThreshold = 4096
+
+// noteSendingAt records a mock's request time on its way to outChan (PendingIn)
+// without retaining the *models.Mock pointer, returning the token for sentID.
+func (m *SyncMockManager) noteSendingAt(at time.Time) uint64 {
+	m.sendingMu.Lock()
+	defer m.sendingMu.Unlock()
+	if m.sending == nil {
+		m.sending = make(map[uint64]time.Time)
+	}
+	m.sendingSeq++
+	id := m.sendingSeq
+	m.sending[id] = at
+	if n := len(m.sending); n > m.sendingPeak {
+		m.sendingPeak = n
+	}
+	return id
+}
+
+// sentID marks the send identified by id (from noteSendingAt) finished.
+func (m *SyncMockManager) sentID(id uint64) {
+	if id == 0 {
+		return
+	}
+	m.sendingMu.Lock()
+	delete(m.sending, id)
+	if len(m.sending) == 0 && m.sendingPeak >= sendingShrinkThreshold {
+		m.sending = nil
+		if len(m.sendingByPtr) == 0 {
+			m.sendingByPtr = nil
+		}
+		m.sendingPeak = 0
+	}
+	m.sendingMu.Unlock()
+}
+
 // noteSending records mocks on their way to outChan (PendingIn). Callers
 // that take them out of the buffer hold mu.
 func (m *SyncMockManager) noteSending(mocks ...*models.Mock) {
@@ -2821,30 +3276,63 @@ func (m *SyncMockManager) noteSending(mocks ...*models.Mock) {
 	m.sendingMu.Lock()
 	defer m.sendingMu.Unlock()
 	if m.sending == nil {
-		m.sending = make(map[*models.Mock]time.Time)
+		m.sending = make(map[uint64]time.Time)
+	}
+	if m.sendingByPtr == nil {
+		m.sendingByPtr = make(map[*models.Mock]uint64)
 	}
 	for _, mk := range mocks {
 		if mk != nil {
-			m.sending[mk] = mk.Spec.ReqTimestampMock
+			m.sendingSeq++
+			id := m.sendingSeq
+			m.sending[id] = mk.Spec.ReqTimestampMock
+			m.sendingByPtr[mk] = id
 		}
+	}
+	if n := len(m.sending); n > m.sendingPeak {
+		m.sendingPeak = n
 	}
 }
 
 // sent says a mock's send has finished: delivered, or dropped and told.
 func (m *SyncMockManager) sent(mk *models.Mock) {
 	m.sendingMu.Lock()
-	delete(m.sending, mk)
+	if id, ok := m.sendingByPtr[mk]; ok {
+		delete(m.sendingByPtr, mk)
+		delete(m.sending, id)
+	}
+	if len(m.sending) == 0 && m.sendingPeak >= sendingShrinkThreshold {
+		m.sending = nil
+		if len(m.sendingByPtr) == 0 {
+			m.sendingByPtr = nil
+		}
+		m.sendingPeak = 0
+	}
 	m.sendingMu.Unlock()
 }
 
 // noteTaken is noteSending for a batch taken out of the buffer. Caller holds
-// mu.
+// mu. Records each mock by token (without pinning *models.Mock in m.sending).
 func (m *SyncMockManager) noteTaken(batch []ownedMock) {
-	mocks := make([]*models.Mock, 0, len(batch))
-	for _, om := range batch {
-		mocks = append(mocks, om.mock)
+	if len(batch) == 0 {
+		return
 	}
-	m.noteSending(mocks...)
+	m.sendingMu.Lock()
+	defer m.sendingMu.Unlock()
+	if m.sending == nil {
+		m.sending = make(map[uint64]time.Time)
+	}
+	for i := range batch {
+		if batch[i].mock != nil {
+			m.sendingSeq++
+			id := m.sendingSeq
+			m.sending[id] = batch[i].mock.Spec.ReqTimestampMock
+			batch[i].sendID = id
+		}
+	}
+	if n := len(m.sending); n > m.sendingPeak {
+		m.sendingPeak = n
+	}
 }
 
 // sendTaken sends mocks taken out of the buffer (noteTaken), and says each is
@@ -2852,14 +3340,16 @@ func (m *SyncMockManager) noteTaken(batch []ownedMock) {
 // startup mock sent for a claim (ownedMock.noted), before it stops being
 // pending, so the test that takes it is told of a drop before it is let go.
 func (m *SyncMockManager) sendTaken(batch []ownedMock) {
-	for _, om := range batch {
-		// Read before the send: once delivered, the mock is the consumer's.
-		name, at, noted, mk := om.mock.Name, om.mock.Spec.ReqTimestampMock, om.noted, om.mock
+	for i := range batch {
+		om := batch[i]
+		// Read before the send: once delivered or spilled, the mock must not be
+		// pinned on heap by the done closure.
+		name, at, noted, sendID := om.mock.Name, om.mock.Spec.ReqTimestampMock, om.noted, om.sendID
 		m.sendFor(om.mock, om.owner, func(delivered bool, epoch uint64) {
 			if noted {
 				m.sentClaimDoneFor(name, at, delivered, epoch)
 			}
-			m.sent(mk)
+			m.sentID(sendID)
 		})
 	}
 }
@@ -2904,10 +3394,8 @@ func (m *SyncMockManager) PendingIn(start, end time.Time) bool {
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(start) && !t.After(end) }
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, mk := range m.buffer {
-		if mk != nil && in(mk.Spec.ReqTimestampMock) {
-			return true
-		}
+	if m.bufferPendingInLocked(start, end) {
+		return true
 	}
 	if m.heldShared > 0 {
 		lo, hi := m.heldRangeLocked(start, end)
@@ -2936,6 +3424,124 @@ func (m *SyncMockManager) PendingIn(start, end time.Time) bool {
 		}
 	}
 	return false
+}
+
+// invertedWarning is logged when a test case whose response timestamp precedes
+// its request timestamp is left out fail-closed (noteInverted).
+const invertedWarning = "syncMock: a test case's response is dated before its request, so it was left out fail-closed without claiming mocks"
+
+// InvertedMeta carries diagnostic context logged when an inverted test case is
+// left out fail-closed (NoteInvertedTestCaseWithMeta).
+type InvertedMeta struct {
+	Protocol string
+	Ingress  string
+	Clock    string
+}
+
+// InvertedTally counts test cases left out fail-closed because their response
+// timestamp preceded their request timestamp (noteInverted) while the tally is
+// open. Like LossTally and OverSizeTally, every open tally on the manager
+// observes drops noted during its open interval; drops before OpenInvertedTally
+// or after Close are excluded.
+type InvertedTally struct {
+	m     *SyncMockManager
+	count uint64 // guarded by m.invertedMu
+}
+
+// OpenInvertedTally opens a tally of inverted test cases noted from now on
+// while the tally stays open. Close it when the session ends. Nil for a nil
+// manager.
+func (m *SyncMockManager) OpenInvertedTally() *InvertedTally {
+	if m == nil {
+		return nil
+	}
+	m.invertedMu.Lock()
+	defer m.invertedMu.Unlock()
+	t := &InvertedTally{m: m}
+	m.invertedTallies = append(m.invertedTallies, t)
+	return t
+}
+
+// Read returns how many inverted test cases were noted while t was open.
+// Zero for a nil tally.
+func (t *InvertedTally) Read() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.m.invertedMu.Lock()
+	defer t.m.invertedMu.Unlock()
+	return t.count
+}
+
+// Close ends t so it stops counting new drops while keeping its recorded total
+// readable via Read. Idempotent and nil-safe.
+func (t *InvertedTally) Close() {
+	if t == nil {
+		return
+	}
+	t.m.invertedMu.Lock()
+	defer t.m.invertedMu.Unlock()
+	if i := slices.Index(t.m.invertedTallies, t); i >= 0 {
+		t.m.invertedTallies = slices.Delete(t.m.invertedTallies, i, i+1)
+	}
+}
+
+// noteInverted counts a test case left out fail-closed because its response
+// timestamp precedes its request timestamp, updates every open InvertedTally,
+// and logs the first and every sendDropSampleRate-th with capture diagnostics
+// and an actionable next_step.
+func (m *SyncMockManager) noteInverted(testName string, request, response time.Time, meta InvertedMeta) {
+	if m == nil {
+		return
+	}
+	n := m.invertedTestCases.Add(1)
+	m.invertedMu.Lock()
+	for _, t := range m.invertedTallies {
+		t.count++
+	}
+	m.invertedMu.Unlock()
+	if n == 1 || n%sendDropSampleRate == 0 {
+		fields := []zap.Field{
+			zap.String("test", testName),
+			zap.Time("request", request),
+			zap.Time("response", response),
+			zap.Duration("by", request.Sub(response)),
+			zap.Uint64("inverted_so_far", n),
+			zap.String("next_step", models.InvertedLeftOutNextStep),
+		}
+		if meta.Protocol != "" {
+			fields = append(fields, zap.String("protocol", meta.Protocol))
+		}
+		if meta.Ingress != "" {
+			fields = append(fields, zap.String("ingress", meta.Ingress))
+		}
+		if meta.Clock != "" {
+			fields = append(fields, zap.String("clock", meta.Clock))
+		}
+		m.dropLogger().Warn(invertedWarning, fields...)
+	}
+}
+
+// NoteInvertedTestCase counts a test case left out fail-closed because its
+// response timestamp precedes its request timestamp. Nil-safe.
+func (m *SyncMockManager) NoteInvertedTestCase(testName string, request, response time.Time) {
+	m.noteInverted(testName, request, response, InvertedMeta{})
+}
+
+// NoteInvertedTestCaseWithMeta is NoteInvertedTestCase with capture
+// diagnostics (protocol, ingress path, clock origin).
+func (m *SyncMockManager) NoteInvertedTestCaseWithMeta(testName string, request, response time.Time, meta InvertedMeta) {
+	m.noteInverted(testName, request, response, meta)
+}
+
+// InvertedTestCases is how many test cases were left out fail-closed because
+// their response timestamp preceded their request timestamp (noteInverted)
+// since the manager was created.
+func (m *SyncMockManager) InvertedTestCases() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.invertedTestCases.Load()
 }
 
 // drainPendingRevokes emits a revoke control frame for every test case queued
@@ -3462,12 +4068,15 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		m.toldDropped(mock)
 		return MockDroppedOutputClosed
 	case bound && !m.firstReqSeen:
-		m.noteSending(mock) // under mu: it leaves no gap for PendingIn
+		var sendID uint64
+		if mock != nil {
+			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
+		}
 		m.mu.Unlock()
 		// Dropped at once (the output closed since outChanStatus, or the
 		// byte bound) or taken: delivered, or queued for the drainer, whose
 		// drop of it later is said there (dropOut), not here.
-		return m.send(mock, "", func(bool) { m.sent(mock) })
+		return m.send(mock, "", func(bool) { m.sentID(sendID) })
 	default:
 		m.buffer = append(m.buffer, mock)
 		m.mu.Unlock()
@@ -3514,8 +4123,11 @@ func (m *SyncMockManager) SendConfigMock(mock *models.Mock) MockDrop {
 		return MockDroppedNoRecording
 	}
 	m.totalAdded.Add(1)
-	m.noteSending(mock)
-	return m.send(mock, "", func(bool) { m.sent(mock) })
+	var sendID uint64
+	if mock != nil {
+		sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock)
+	}
+	return m.send(mock, "", func(bool) { m.sentID(sendID) })
 }
 
 // CloseOutChan flushes any still-attributable buffered mocks and then
@@ -3551,6 +4163,10 @@ func (m *SyncMockManager) CloseOutChan() {
 	// earlier in shutdown, so a late-decoded teardown mock would otherwise be
 	// discarded here and orphan its test case.
 	m.FlushOwnedWindows()
+	// Rescue any remaining unowned read-only mocks (e.g. from sampled-out
+	// requests within StaleHorizon of shutdown) into the deduplicated session
+	// read-through tier before sealing outChan.
+	m.flushUnownedReadThrough()
 
 	// Closed to senders first: what comes after is dropped as closed. What
 	// is queued already goes on to a consumer that still reads (an older
@@ -3810,7 +4426,9 @@ func (m *SyncMockManager) flushLocked(outChanBound bool, tally *dropTally) (mock
 				noted := m.noteSentClaimedLocked(mock, nil, refs.of(shared, behind))
 				mocksToSend = append(mocksToSend, ownedMock{mock: mock, noted: noted})
 			} else {
-				m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, tally, refs.of(shared, behind))
+				if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, tally, refs.of(shared, behind)) {
+					m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+				}
 			}
 			continue
 		case flushOwned:
@@ -3855,6 +4473,7 @@ func (m *SyncMockManager) flushLocked(outChanBound bool, tally *dropTally) (mock
 	m.pruneSentClaimedLocked(&lateMappings)
 	gaveUp = m.fitHoldLocked(tally)
 	m.handOwedLocked(outChanBound, &mocksToSend, &lateMappings)
+	m.drainReadThroughPendingLocked(outChanBound, &mocksToSend)
 	return mocksToSend, lateMappings, gaveUp
 }
 
@@ -4422,6 +5041,9 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 			m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
 			continue
 		}
+		if !givenUp {
+			m.queueReadThroughLocked(h.mock)
+		}
 		if h.why == droppedOutsideAnyWindow {
 			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch})
 			m.letGo.Store(true)
@@ -4722,11 +5344,13 @@ func (m *SyncMockManager) unholdLocked(lo, hi int) {
 }
 
 // heldRangeLocked returns the bounds [lo, hi) of the held mocks requested
-// within [start, end]. Caller holds mu.
+// within [start, end]: an empty range, lo == hi, for a window that ends
+// before it starts (a test case whose response is dated before its request),
+// which holds no time. Caller holds mu.
 func (m *SyncMockManager) heldRangeLocked(start, end time.Time) (lo, hi int) {
 	lo = sort.Search(len(m.held), func(i int) bool { return !m.held[i].mock.Spec.ReqTimestampMock.Before(start) })
 	hi = sort.Search(len(m.held), func(i int) bool { return m.held[i].mock.Spec.ReqTimestampMock.After(end) })
-	return lo, hi
+	return lo, max(lo, hi)
 }
 
 // takeHeldLocked removes and returns the held mocks requested within
@@ -5004,6 +5628,7 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.firstReqSeen = false
 	m.resolvedTestCount = 0
 	m.destTCs = nil
+	m.readThrough.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
 	m.mu.Unlock()
 	m.EndStoppedRecording()
@@ -5637,6 +6262,15 @@ const (
 	claimDropped
 )
 
+// now is the wall time StaleHorizon expiry is read against: m.clock when a
+// test set one, else time.Now.
+func (m *SyncMockManager) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
+	}
+	return time.Now()
+}
+
 // maxSentClaimed bounds sentClaimed. Past it the oldest eighth is forgotten at
 // once (so a note at the bound costs a copy of the list once per eighth of it,
 // not at every note), and said (evictSentClaimedLocked): their mocks were
@@ -5664,7 +6298,7 @@ func (m *SyncMockManager) startupClaimedLocked(mk *models.Mock, self *Window, ow
 			return true
 		}
 	}
-	return owner == nil && m.windowsOpenLate && !at.Before(time.Now().Add(-StaleHorizon))
+	return owner == nil && m.windowsOpenLate && !at.Before(m.now().Add(-StaleHorizon))
 }
 
 // noteSentClaimedLocked is told of a startup mock a rescue sends with no owner,
@@ -5780,11 +6414,12 @@ func (m *SyncMockManager) settleLetGo() {
 }
 
 // sentClaimRangeLocked returns the notes requested within [start, end]:
-// sentClaimed[lo:hi]. Caller holds m.mu.
+// sentClaimed[lo:hi], empty (lo == hi) for a window that ends before it
+// starts, as heldRangeLocked's. Caller holds m.mu.
 func (m *SyncMockManager) sentClaimRangeLocked(start, end time.Time) (lo, hi int) {
 	lo = sort.Search(len(m.sentClaimed), func(i int) bool { return !m.sentClaimed[i].at.Before(start) })
 	hi = sort.Search(len(m.sentClaimed), func(i int) bool { return m.sentClaimed[i].at.After(end) })
-	return lo, hi
+	return lo, max(lo, hi)
 }
 
 // takeSentClaimedLocked is a kept resolve of [start, end], for testName,
@@ -5881,7 +6516,7 @@ func (m *SyncMockManager) sentClaimDoneFor(name string, at time.Time, delivered 
 func (m *SyncMockManager) pruneSentClaimedLocked(late *map[string][]string) {
 	var cutoff time.Time
 	if m.windowsOpenLate && len(m.sentClaimed) > 0 {
-		cutoff = time.Now().Add(-StaleHorizon)
+		cutoff = m.now().Add(-StaleHorizon)
 	}
 	k := 0
 	for _, c := range m.sentClaimed {
@@ -5945,7 +6580,41 @@ func (m *SyncMockManager) ResolveKept(w *Window, start, end time.Time, testName 
 	m.resolveRange(start, end, testName, true, mapping, w)
 }
 
+// SweepStaleMocks sweeps stale out-of-window mocks and flushes reusable
+// session/connection mocks from the buffer over an empty window without
+// claiming mocks for a test case, emitting mappings, recording a resolved
+// window, or advancing the startup-window counter. Nil-safe.
+func (m *SyncMockManager) SweepStaleMocks() {
+	if m == nil {
+		return
+	}
+	m.resolveRangeInternal(time.Time{}, time.Time{}, "", false, false, nil, true)
+}
+
 func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, keep bool, mapping bool, w *Window) {
+	if keep && models.IsInvertedWindow(start, end) {
+		// Refuse mocks for an inverted kept window without incrementing the
+		// inverted-drop tally: resolveRange does not drop the test case itself,
+		// so counting here would double-count when the caller hands it on to
+		// the stream backstop (routes/record.go). Revoke by name so the test
+		// case is left out even if its own times differ from [start, end], and
+		// sweep stale mocks over an empty window so buffer growth stays bounded.
+		m.dropLogger().Debug("syncMock: refusing mocks for inverted test window",
+			zap.String("test", testName),
+			zap.Time("request", start),
+			zap.Time("response", end),
+			zap.Duration("by", start.Sub(end)))
+		w.Close()
+		if testName != "" {
+			m.RevokeTestCase(testName)
+		}
+		m.SweepStaleMocks()
+		return
+	}
+	m.resolveRangeInternal(start, end, testName, keep, mapping, w, false)
+}
+
+func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName string, keep bool, mapping bool, w *Window, sweepOnly bool) {
 	// Collect mocks and mapping data under the lock, then send to the
 	// outgoing channels AFTER releasing it. Holding m.mu across a
 	// channel send can deadlock on ordering: a buffer-full outChan
@@ -6066,7 +6735,7 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 	//      is bound at ingest time, so this branch only fires for mocks
 	//      that landed in the buffer during the brief unbound startup
 	//      window before SetOutputChannel.
-	now := time.Now()
+	now := m.now()
 	cutoffTime := now.Add(-StaleHorizon)
 
 	// The recentWindows ring is intentionally NOT age-pruned. The retro-bin below
@@ -6094,7 +6763,7 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 	for i := 0; i < len(m.buffer); i++ {
 		mock := m.buffer[i]
 		if i < settled {
-			if t := at[i]; (t.Before(start) || t.After(end)) && !t.Before(cutoffTime) {
+			if t := at[i]; (sweepOnly || t.Before(start) || t.After(end)) && !t.Before(cutoffTime) {
 				m.buffer[keepIdx] = mock
 				at[keepIdx] = t
 				keepIdx++
@@ -6141,7 +6810,7 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 		// so a long-running test's per-test mocks aren't pre-empted by
 		// the stale-buffer cutoff. A mock another request claims after this
 		// one yielded is not in this window (see sharedFrom).
-		inWindow := !mockTime.Before(start) && !mockTime.After(end)
+		inWindow := !sweepOnly && !mockTime.Before(start) && !mockTime.After(end)
 		claimedAway := false // left to a request that claims it (see sharedFrom)
 		if inWindow && len(others) > 0 && mockTime.After(sharedFrom) && others.covers(mockTime) {
 			inWindow, claimedAway = false, true
@@ -6212,8 +6881,11 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 			} else {
 				// A duplicate's debris — unless a concurrent request still in
 				// flight may own it (a duplicate's window says nothing about
-				// whose it is): then it is held for that request.
-				m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind))
+				// whose it is): then it is held for that request. Otherwise
+				// offer read-only calls to the deduplicated read-through tier.
+				if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
+					m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+				}
 			}
 			// We successfully matched and handled this mock.
 			// We discard it from the buffer so it doesn't get processed again.
@@ -6273,7 +6945,9 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 					noted := m.noteSentClaimedLocked(mock, w, refs.of(shared, behind))
 					mocksToSend = append(mocksToSend, ownedMock{mock: mock, noted: noted})
 				} else {
-					m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind))
+					if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
+						m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+					}
 				}
 				continue
 			}
@@ -6343,6 +7017,10 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 			if m.holdOrDropLocked(mock, droppedOutsideAnyWindow, openFrom, open, &tally, nil) {
 				continue
 			}
+			// Sampled-out / out-of-window read-only calls (e.g. cold cache
+			// warmers) are copied once per canonical key into the session
+			// read-through tier while preserving original cut/loss accounting.
+			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
 			// Collected, and said, told and left out for after mu
 			// (cutDropped): a request in flight with no window open
 			// for it may still be decided with this mock inside its
@@ -6406,6 +7084,7 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 	}
 	gaveUp := m.fitHoldLocked(&tally)
 	lateBinned += m.handOwedLocked(outChanBound, &mocksToSend, &lateMappings)
+	m.drainReadThroughPendingLocked(outChanBound, &mocksToSend)
 	hold := m.holdStateLocked()
 
 	// The startup mocks sent while this request was in flight, which it
@@ -6428,15 +7107,17 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 	// the direct [start,end] path above, never the ring. Skipped for the
 	// no-keep / unbound cases is unnecessary — an empty-but-recorded
 	// window is harmless and aged out by the count cap (addRecentWindowLocked).
-	m.addRecentWindowLocked(resolvedWindow{
-		start:      start,
-		end:        end,
-		testName:   testName,
-		mapping:    mapping,
-		keep:       keep,
-		sharedFrom: unixNanoOrZero(sharedFrom),
-		recording:  m.recording,
-	})
+	if !sweepOnly {
+		m.addRecentWindowLocked(resolvedWindow{
+			start:      start,
+			end:        end,
+			testName:   testName,
+			mapping:    mapping,
+			keep:       keep,
+			sharedFrom: unixNanoOrZero(sharedFrom),
+			recording:  m.recording,
+		})
+	}
 	// With the output bound, every mock the walk left in the buffer it kept
 	// at the retention (or stepped over as settled): settled, whatever this
 	// window held. Unbound, it kept some for the output, which the next pass
@@ -6662,8 +7343,10 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// Owns no kept window and is before the horizon → the skipped
 		// duplicate's own debris, unless a request still in flight started
 		// before it: then it may be that request's, and is held for it.
-		// Drop it (fall through without keeping), or hold it.
-		m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind))
+		// Otherwise offer read-only calls to the deduplicated read-through tier.
+		if !m.holdOrDropLocked(mock, droppedDuplicateLeftover, openFrom, open, &tally, refs.of(shared, behind)) {
+			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
+		}
 	}
 
 	// Memory Cleanup: Nil out the deleted entries to allow GC to reclaim the memory
@@ -6675,6 +7358,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 	m.keepSettledLocked(stillSettled, at)
 	gaveUp := m.fitHoldLocked(&tally)
 	m.handOwedLocked(outChanBound, &mocksToSend, &lateMappings)
+	m.drainReadThroughPendingLocked(outChanBound, &mocksToSend)
 	bufferLenAfter, hold := len(m.buffer), m.holdStateLocked()
 	m.noteTaken(mocksToSend)
 	// Owed before the mocks go (mappings_owed.go).

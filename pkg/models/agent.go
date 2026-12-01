@@ -727,6 +727,19 @@ type MockStats struct {
 	Loaded   int `json:"loaded"`
 	Consumed int `json:"consumed"`
 	Missed   int `json:"missed"`
+	// InFlight is the number of outbound dependency calls currently in flight
+	// in the proxy when this snapshot was read. Only populated when
+	// InFlightCounted is true; zero when InFlightCounted is false means
+	// in-flight calls are not tracked, not that none are in flight.
+	InFlight int `json:"inFlight,omitempty"`
+	// ActivityCounted says this agent populates Consumed and Missed on
+	// /agent/mock/stats. False from an older agent that reports Loaded only.
+	ActivityCounted bool `json:"activityCounted,omitempty"`
+	// InFlightCounted says this agent tracks in-flight outbound calls and
+	// populates InFlight on /agent/mock/stats. False when the proxy does not
+	// retain accepted connections for in-flight tracking (for example, default
+	// replay with KEPLOY_PROVEN unset and settle-reads off).
+	InFlightCounted bool `json:"inFlightCounted,omitempty"`
 	// SeriesCounted says the agent counts the calls in tests each series of
 	// a declared rule (ScopeTableReq.Series) answered past its recorded
 	// count, in SeriesRepeats. False from an agent that does not: its
@@ -785,6 +798,58 @@ type MockStreamHeader struct {
 	UnfilteredCount int `json:"unfilteredCount"`
 }
 
+// StoreMocksProtocolHeader is advertised on GET /agent/health to negotiate
+// chunked, resumable mock uploads. Clients fall back to legacy single-stream
+// POST /agent/storemocks when an older agent omits this header.
+const (
+	StoreMocksProtocolHeader    = "X-Keploy-StoreMocks-Protocol"
+	StoreMocksProtocolBatchedV1 = "batched-v1"
+)
+
+// AgentProxyPortHeader and AgentDNSPortHeader report the proxy TCP port and
+// DNS TCP/UDP port the agent actually bound on GET /agent/health. Because the
+// agent binds and holds these sockets itself and moves off a taken port
+// atomically, the CLI learns the final ports from the health response without
+// ever probing and releasing ports ahead of time.
+const (
+	AgentProxyPortHeader = "X-Keploy-Proxy-Port"
+	AgentDNSPortHeader   = "X-Keploy-DNS-Port"
+)
+
+// StoreMocksBeginReq opens a staged batched mock upload session on the agent.
+type StoreMocksBeginReq struct {
+	FilteredCount   int    `json:"filteredCount"`
+	UnfilteredCount int    `json:"unfilteredCount"`
+	AppID           uint64 `json:"appId,omitempty"`
+}
+
+// StoreMocksBeginResp is the agent's JSON reply to POST /agent/storemocks/begin.
+// Fields are declared explicitly (rather than embedding AgentResp) so
+// AgentResp's custom UnmarshalJSON does not swallow StagingID.
+type StoreMocksBeginResp struct {
+	ErrorMsg  string `json:"error,omitempty"`
+	IsSuccess bool   `json:"isSuccess"`
+	StagingID string `json:"stagingId,omitempty"`
+}
+
+// MockBatchHeader is the first gob value on a POST /agent/storemocks/batch
+// body, identifying the batch sequence number and how many gob Mock frames
+// follow it.
+type MockBatchHeader struct {
+	Seq   int
+	Count int
+}
+
+// StoreMocksBatchResp is the agent's JSON reply to POST /agent/storemocks/batch.
+type StoreMocksBatchResp struct {
+	ErrorMsg    string `json:"error,omitempty"`
+	IsSuccess   bool   `json:"isSuccess"`
+	StagingID   string `json:"stagingId,omitempty"`
+	Seq         int    `json:"seq"`
+	ExpectedSeq int    `json:"expectedSeq,omitempty"`
+	Ingested    int    `json:"ingested,omitempty"`
+}
+
 type MockFilterParams struct {
 	AfterTime time.Time `json:"afterTime,omitempty"`
 	// ExactMapping makes MockMapping the test's whole recording even when
@@ -826,6 +891,16 @@ type MockFilterParams struct {
 	// is served differently for it. Empty: the set has none, and every miss
 	// stays its test's.
 	BackgroundMocks []string `json:"backgroundMocks,omitempty"`
+	// DeriveBackgroundFromWindows, when true alongside empty BackgroundMocks
+	// and non-empty RecordedWindows (outside ExactStaging), tells the agent to
+	// derive outside-window recordings from RecordedWindows via
+	// DeriveWindowMappings as the set's background recordings. Set explicitly
+	// by the replayer only when mappings.yaml does not exist (GetMapping
+	// returned nil, nil) and no CLI exact plan was built — for example round-1
+	// DaemonSet auto-replay before mappings.yaml is written. False when an
+	// explicit mappings.yaml exists (even with empty worker:/startup:) or
+	// under an exact plan, so explicit files are never overridden.
+	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy
@@ -969,6 +1044,11 @@ type TestRequest struct {
 	// Zero where the recording holds none, or from a keploy older than its
 	// agent: the windows then start at each call's previous call alone.
 	RecordedAt time.Time `json:"recordedAt,omitzero"`
+	// RawFormBody carries HTTPReq.RawFormBody for the recorded request: true
+	// when an exact "application/x-www-form-urlencoded" recording was captured
+	// raw on the wire, false for legacy pre-decoded recordings and non-exact-CT
+	// requests.
+	RawFormBody bool `json:"rawFormBody,omitempty"`
 }
 
 // TestRequestPart is one part of a test case's request, as recorded and as
@@ -1536,7 +1616,13 @@ type NotRecordedCall struct {
 // compose, which can drop its last lines as the stack stops: the client tears
 // the stack down once its drains end at the markers.
 type StreamEndSummary struct {
-	TestCasesSent       int `json:"tcs_sent_to_cli"`
+	TestCasesSent int `json:"tcs_sent_to_cli"`
+	// TestCasesSuppressed counts test cases suppressed on the stream
+	// (pressure/orphan overlap, capacity-dropped mock, or inverted
+	// response-before-request timestamps) plus capture-level inverted-window
+	// drops (InvertedResponseBeforeRequest). Other capture-level skips
+	// (such as over-size-limit, pressure-paused, and left-out-in-flight) are
+	// reported in their own fields rather than here.
 	TestCasesSuppressed int `json:"tcs_suppressed_total"`
 	// LeftOutInFlight: test cases left out because each stayed in flight
 	// while mocks it may have made had to be let go.
@@ -1567,6 +1653,45 @@ type StreamEndSummary struct {
 	// MocksDropped: mocks the agent dropped as their parsers handed them over
 	// or after, which the recording does not hold.
 	MocksDropped MockDropSummary `json:"mocks_dropped,omitzero"`
+	// NotRecordedOverSizeLimit: requests the app served that were not
+	// recorded as test cases because each was over keploy's size limit for
+	// a test case.
+	NotRecordedOverSizeLimit OverSizeSkipSummary `json:"not_recorded_over_size_limit,omitzero"`
+	// InvertedResponseBeforeRequest: test cases whose response timestamp
+	// preceded their request timestamp and were left out fail-closed.
+	InvertedResponseBeforeRequest uint64 `json:"tcs_response_dated_before_request,omitempty"`
+}
+
+// InvertedLeftOutSaid is what the agent's summary and its client say of test
+// cases left out fail-closed because their response timestamp preceded their
+// request timestamp.
+const InvertedLeftOutSaid = "the keploy agent left some test cases out fail-closed: their response timestamp preceded their request timestamp"
+
+// InvertedLeftOutNextStep is what the user can do when InvertedLeftOutSaid fires.
+const InvertedLeftOutNextStep = "affected test cases were left out rather than saved without guaranteed mocks; re-run with --debug to inspect per-test timestamps, protocol, and ingress clock origin, and check agent logs for capture ring-buffer drops or stream desyncs"
+
+// OverSizeLimitSaid is what the agent's summary and its client say of the
+// requests a session did not record as test cases because each was over
+// keploy's size limit for one (OverSizeSkipSummary).
+const OverSizeLimitSaid = "the keploy agent did not record some requests the app served as test cases: each was over keploy's size limit for a test case (limit_bytes, body_limit_bytes); the console named up to 50 not-recorded calls per recording as they came, then counted the rest"
+
+// OverSizeLimitNextStep is what the user can do about the requests
+// OverSizeLimitSaid counts.
+const OverSizeLimitNextStep = "these limits are fixed: no flag or setting raises them. While recording, call these endpoints with payloads under the limits, so that their test cases are recorded"
+
+// OverSizeSkipSummary is how many requests a recording did not record as test
+// cases because each was over keploy's size limit for one, the calls with the
+// most of them, each named by its method, its path's shape and its path tag
+// (the console printed its path beside the same tag), and the agent's limits
+// (StreamEndSummary).
+type OverSizeSkipSummary struct {
+	Requests uint64   `json:"requests"`
+	Calls    []string `json:"calls_most,omitempty"`
+	// LimitBytes is the most a request and its response together may hold
+	// to be recorded as a test case; BodyLimitBytes the most either body
+	// may, as the agent reads it.
+	LimitBytes     int `json:"limit_bytes,omitempty"`
+	BodyLimitBytes int `json:"body_limit_bytes,omitempty"`
 }
 
 // MocksDroppedSaid is what the agent's summary and its client say of the mocks

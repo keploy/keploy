@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -74,12 +75,46 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 	}
 }
 
+// pingInterval bounds how often a long-running process (for example keploy
+// agent) emits Ping heartbeats. Rate-limited to once per hour and deduplicated
+// process-wide so multiple GetService calls never spawn duplicate Ping loops.
+var (
+	pingInterval = time.Hour
+	nowFunc      = time.Now
+	pingGateMu   sync.Mutex
+	lastPingAt   time.Time
+)
+
+func currentPingInterval() time.Duration {
+	pingGateMu.Lock()
+	defer pingGateMu.Unlock()
+	return pingInterval
+}
+
+func currentNow() time.Time {
+	pingGateMu.Lock()
+	fn := nowFunc
+	pingGateMu.Unlock()
+	return fn()
+}
+
+func allowPing(now time.Time) bool {
+	pingGateMu.Lock()
+	defer pingGateMu.Unlock()
+	if !lastPingAt.IsZero() && now.Sub(lastPingAt) < pingInterval {
+		return false
+	}
+	lastPingAt = now
+	return true
+}
+
 func (tel *Telemetry) Ping(ctx context.Context) {
 	if !tel.Enabled {
 		return
 	}
+	interval := currentPingInterval()
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		select {
 		case <-ctx.Done():
@@ -88,7 +123,9 @@ func (tel *Telemetry) Ping(ctx context.Context) {
 			if tel.closed.Load() {
 				return
 			}
-			tel.SendTelemetry("Ping")
+			if allowPing(currentNow().UTC()) {
+				tel.SendTelemetry("Ping")
+			}
 		}
 		for {
 			if tel.closed.Load() {
@@ -98,7 +135,9 @@ func (tel *Telemetry) Ping(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				tel.SendTelemetry("Ping")
+				if allowPing(currentNow().UTC()) {
+					tel.SendTelemetry("Ping")
+				}
 			}
 		}
 	}()
@@ -258,7 +297,7 @@ func (tel *Telemetry) sendTracked(eventType string, output ...map[string]interfa
 }
 
 func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[string]interface{}) {
-	if !tel.Enabled {
+	if !tel.Enabled || !sendsTo(teleURL) {
 		return
 	}
 
@@ -277,7 +316,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 
 	event := models.TeleEvent{
 		EventType: eventType,
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: currentNow().UTC().Unix(),
 	}
 	if len(output) > 0 && output[0] != nil {
 		event.Meta = output[0]
@@ -291,6 +330,20 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 		}
 		return true
 	})
+	// keploy's own run (InternalWhy) says so on every event, as the
+	// enterprise CLI's and the VS Code extension's do, so the daily analysis
+	// leaves it out of the users' numbers. Here, before the goroutine: Meta
+	// may be the caller's map.
+	if why := InternalWhy(tel.KeployVersion); why != "" {
+		event.Meta["internal"] = true
+		event.Meta["internal_why"] = why
+	}
+	if bpfsafety.UnprotectedTrampolinesActive() {
+		event.Meta["bpf_unprotected_trampolines"] = true
+	}
+	if bpfsafety.StaleTrampolineDetected() {
+		event.Meta["bpf_stale_trampoline"] = true
+	}
 
 	event.InstallationID = tel.InstallationID
 	event.OS = runtime.GOOS
@@ -307,9 +360,11 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 
 		func() {
 			defer func() { _ = recover() }()
-			event.IsCI, event.CIProvider = detectCI()
+			event.IsCI, event.CIProvider = detectCIOrInvoker()
 			event.GitRepo = detectGitRepo()
 		}()
+
+		event.SentAt = currentNow().UTC().Format(time.RFC3339)
 
 		bin, err := marshalEvent(event)
 		if err != nil {

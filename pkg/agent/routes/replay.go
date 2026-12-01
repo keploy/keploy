@@ -164,6 +164,23 @@ func (a *Agent) BeginTestErrorCapture(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]string{"status": "ok"})
 }
 
+// CloseActiveTestWindow closes the currently active per-test mock window on the
+// proxy in non-exact mode once a test's simulated request returns, and settles
+// in-flight calls before the next test opens.
+func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if c, ok := a.svc.(interface {
+		CloseActiveTestWindow(context.Context, string) error
+	}); ok {
+		if err := c.CloseActiveTestWindow(r.Context(), r.URL.Query().Get("test")); err != nil {
+			respondAgent(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]string{"status": "ok"})
+}
+
 // storeMocksBody is a /storemocks body with its Content-Encoding undone: the
 // body itself when there is none, a streaming zstd reader for "zstd". Any other
 // encoding is an error, since reading it as gob would only fail later and less
@@ -231,6 +248,10 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := streamer.StoreMocksStream(r.Context(), header, dec); err != nil {
+		if refused, ok := mockRefusedPayload(err); ok {
+			writeBatchedJSON(w, r, http.StatusUnprocessableEntity, refused)
+			return
+		}
 		writeErr(http.StatusInternalServerError, err)
 		return
 	}

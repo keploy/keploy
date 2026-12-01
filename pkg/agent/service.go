@@ -395,22 +395,36 @@ type ShimReporter interface {
 
 // RunMemberReporter is the optional extension implemented by hooks that hold
 // the run's processes themselves: Windows's, whose job object every process
-// the run's command starts joins, with no breakaway. A claim is the run's when
-// its process descends from keploy's client. On Linux the client, as the
-// run's child subreaper, adopts a process whose parent exited, so its chain
-// stays whole; on Windows that process keeps its exited parent's number,
-// which names no process or a later one, and descends from no one. The agent
-// then asks these hooks: a process they hold is the run's, wherever its chain
-// was cut. With hooks that do not implement it, nothing is asked.
+// the run's command starts joins, with no breakaway, or a Docker-mode agent's
+// container membership hook. A claim is the run's when its process descends
+// from keploy's client. On Linux the client, as the run's child subreaper,
+// adopts a process whose parent exited, so its chain stays whole; on Windows
+// that process keeps its exited parent's number, which names no process or a
+// later one, and descends from no one. In Docker mode the client runs in
+// another pid namespace, so its pid names nothing in the agent's namespace.
+// The agent then asks these hooks: a process they hold is the run's, wherever
+// its chain was cut. With hooks that do not implement it, nothing is asked.
 type RunMemberReporter interface {
 	// HoldsInRun reports whether process pid, created at start (its
 	// creation time as the agent read it for the claim: on Windows, FILETIME
-	// ticks), is one of the run's processes now. It never waits. It is also
-	// asked about the child a claim names (models.InstanceReq.Child), which
-	// may have been created a moment ago, suspended, and run nothing yet: it
-	// answers from the run's membership itself, not from what the process
-	// has said or anything the hooks have been told of it so far.
+	// ticks; on Linux, /proc/<pid>/stat field 22 ticks), is one of the run's
+	// processes now. It never waits. It is also asked about the child a claim
+	// names (models.InstanceReq.Child), which may have been created a moment
+	// ago, suspended, and run nothing yet: it answers from the run's
+	// membership itself, not from what the process has said or anything the
+	// hooks have been told of it so far.
 	HoldsInRun(pid int, start uint64) bool
+}
+
+// RunMemberContextReporter is the optional context-aware extension of
+// RunMemberReporter, implemented by hooks whose membership check may perform a
+// bounded wait for per-run registration (for example, a Docker-mode agent
+// waiting briefly for its CLI to report the app container ID). When
+// implemented, the agent calls HoldsInRunContext in place of HoldsInRun so the
+// wait ends immediately if the claim request is cancelled. Implementations
+// must fail closed on any error or context cancellation.
+type RunMemberContextReporter interface {
+	HoldsInRunContext(ctx context.Context, pid int, start uint64) bool
 }
 
 // CallerSocketReporter is the optional extension implemented by hooks that
@@ -975,6 +989,15 @@ type TestRequestTaker interface {
 	TakeTestRequest(req *models.TestRequest)
 }
 
+// ActiveWindowCloser is the optional extension implemented by proxies that can
+// close the currently active per-test mock window in non-exact mode as soon as
+// a test's simulated request returns, emptying the per-test pool while keeping
+// session/connection and startup pools intact so post-response tails cannot
+// consume test N's mocks or bleed into test N+1.
+type ActiveWindowCloser interface {
+	CloseActiveTestWindow(testName string)
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which
@@ -1139,6 +1162,14 @@ type RecordingKeeper interface {
 	KeepRecording(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error)
 }
 
+// RecordingsReadableMarker is implemented by a proxy whose parsers read the
+// whole staged set (integrations.SetFollower): MarkRecordingsReadable, called
+// once the agent has set where the set's on-disk recordings are read, says they
+// can all be read now.
+type RecordingsReadableMarker interface {
+	MarkRecordingsReadable() error
+}
+
 // LearnSetWarmer is implemented by a proxy whose learn step reads the staged
 // set's recordings before its tests' calls do: WarmLearnSet, called once the
 // set is staged and its on-disk recordings are set (RecordedBeforeSetter),
@@ -1287,6 +1318,15 @@ type AppClockShownSetter interface {
 	SetAppClockShown(f func(from, to time.Time) ([]learn.Span, bool))
 }
 
+// TestClockShownSetter is an optional proxy capability, beside
+// AppClockShownSetter: SetTestClockShown makes the learn tracker read,
+// through f, what the test process's patched clock showed between two real
+// instants (learn.Tracker.SetTestClockShown); nil where the test binary does
+// not run on keploy's patched clock.
+type TestClockShownSetter interface {
+	SetTestClockShown(f func(from, to time.Time) ([]learn.Span, bool))
+}
+
 // PoolNamesSetter is an optional ExactServer capability: SetPoolNames hands the
 // proxy the names the replay's scope table puts in a pool slice, of every key,
 // so that the parsers' learn steps can tell the pool's mocks from a test's
@@ -1351,6 +1391,14 @@ type PoolTimeFormSetter interface {
 // series' recorded count (models.MockStats.SeriesRepeats).
 type SeriesRepeatReader interface {
 	SeriesRepeats() (map[string]int64, error)
+}
+
+// MockActivityReader is implemented by a proxy that reports a non-draining
+// live snapshot of outbound mock activity for /agent/mock/stats: total mocks
+// served (consumed), total mock misses observed (missed), and outbound calls
+// currently in flight (inFlight) when inFlightCounted is true.
+type MockActivityReader interface {
+	MockActivity() (consumed, missed, inFlight int, inFlightCounted bool)
 }
 
 // ExactAheadServer is an optional ExactServer capability: ServeExactPoolAhead
@@ -1444,6 +1492,25 @@ type WindowedProxy interface {
 // ExactTestOpener opens a test under exact serving.
 type WindowedTestOpener interface {
 	OpenTestWithWindow(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
+}
+
+// ErrUnfilteredNotRetained is returned by UnfilteredRetainingWindowedProxy
+// methods when the proxy cannot safely retain its already-staged unfiltered
+// tier under its staging lock (for example, a concurrent DeleteUnFilteredMock,
+// ResetForReplaySession, worker manager invalidation, or lax session promotion
+// raced after CanRetainUnfiltered). The proxy leaves its trees, window, and
+// variable state untouched so the caller can fall back to full staging.
+var ErrUnfilteredNotRetained = errors.New("unfiltered tier cannot be retained")
+
+// UnfilteredRetainingWindowedProxy is an optional WindowedProxy extension that
+// replaces the per-test and startup tiers for a new test window while keeping
+// the already-staged unfiltered (session/connection) tier in place, avoiding
+// reloading, copying, and rebuilding the unfiltered trees on every test when
+// the unfiltered pool has not changed across windows.
+type UnfilteredRetainingWindowedProxy interface {
+	SetFilteredMocksWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time) error
+	OpenTestFilteredWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
+	CanRetainUnfiltered() bool
 }
 
 // AsyncMockLoader is an optional Proxy capability. The agent hands the proxy

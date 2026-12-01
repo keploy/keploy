@@ -47,6 +47,49 @@ func (p *Proxy) listen(ctx context.Context, addr string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.noteMark(ln, markErr)
+	return ln, nil
+}
+
+// adoptListener takes ln, the proxy's listener its agent bound and held before
+// the hooks were made (PreBindPorts: a native macOS or Windows agent's), as
+// listen's own: with a counter, the hooks mark it now (markListening), so its
+// connections are counted as those of a listener the proxy bound itself. The
+// mark comes after the socket's listen() here, which on those platforms loses
+// nothing: their hooks number the connections themselves, from the shim's
+// reports and the proxy's accepts, and only note the mark; no application is
+// started before the agent says it is ready; and the canary proves the count
+// before then (an unmarked or uncounted listener reads as unknown, never as
+// settled). A mark that fails leaves it as listen's does: unmarked, its counts
+// unknown, the proxy listening all the same, with a WARN.
+func (p *Proxy) adoptListener(ln net.Listener) net.Listener {
+	if p.listenerCounter == nil {
+		return ln
+	}
+	p.noteMark(ln, markListening(ln, p.listenerCounter.MarkProxyListener))
+	return ln
+}
+
+// markListening hands ln's socket, already listening, to mark, and turns off
+// TCP Fast Open on it, as ListenMarked does for the socket it opens.
+func markListening(ln net.Listener, mark func(rc syscall.RawConn) error) error {
+	tl, ok := ln.(*net.TCPListener)
+	if !ok {
+		return fmt.Errorf("the proxy's listener is not TCP (%T)", ln)
+	}
+	rc, err := tl.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("reach the proxy's listener: %w", err)
+	}
+	if err := mark(rc); err != nil {
+		return fmt.Errorf("marking it failed: %w", err)
+	}
+	return noFastOpen(ln)
+}
+
+// noteMark keeps ln as the marked listener whose accepts are counted, or, when
+// its mark failed (markErr), why its counts are unknown, said with a WARN.
+func (p *Proxy) noteMark(ln net.Listener, markErr error) {
 	p.acceptsMu.Lock()
 	if markErr != nil {
 		p.acceptsErr = fmt.Errorf("%w: %v", models.ErrProxyConnsUnsupported, markErr)
@@ -57,7 +100,6 @@ func (p *Proxy) listen(ctx context.Context, addr string) (net.Listener, error) {
 	if markErr != nil {
 		p.warnUncounted(markErr)
 	}
-	return ln, nil
 }
 
 // decideCounted records, once the canary has run and before the proxy says it

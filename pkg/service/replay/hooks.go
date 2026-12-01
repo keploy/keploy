@@ -241,6 +241,9 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		}
 
 		resp, err := pkg.SimulateGRPC(ctx, tc, testSetID, h.logger, pkg.SimulationConfig{
+			// A call recorded over TLS is replayed over TLS, verified as
+			// an HTTPS test case is (SetReplayTLSConfig).
+			TLSConfig: h.tlsConfig,
 			// Bounds the response drain. Without it a bidi stream the server
 			// holds open hangs the whole test set instead of failing one case.
 			APITimeout: h.cfg.Test.APITimeout,
@@ -502,6 +505,32 @@ func WithSetHaltAppLogs(ctx context.Context, appLogs string) context.Context {
 func SetHaltAppLogs(ctx context.Context) string {
 	appLogs, _ := ctx.Value(setHaltAppLogsKey{}).(string)
 	return appLogs
+}
+
+// setRefusalKey marks the context AfterTestSetRun is called with for a set
+// that failSetRefusedMock refused (WithSetRefusal).
+type setRefusalKey struct{}
+
+// WithSetRefusal is ctx for AfterTestSetRun of a set that failed unrun because
+// one of its mocks was refused (models.MockPayloadRefusal). The replayer calls
+// it; a TestHooks implementation's tests call it to build the context that end
+// is told with. Passing a nil refusal returns ctx unchanged.
+func WithSetRefusal(ctx context.Context, refusal *models.MockPayloadRefusal) context.Context {
+	if refusal == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, setRefusalKey{}, refusal)
+}
+
+// SetRefusal reports whether ctx, the context a TestHooks' AfterTestSetRun is
+// called with, says that set was refused unrun because one of its mocks was
+// refused (models.MockPayloadRefusal). When ok is true, refusal is non-nil.
+func SetRefusal(ctx context.Context) (refusal *models.MockPayloadRefusal, ok bool) {
+	refusal, ok = ctx.Value(setRefusalKey{}).(*models.MockPayloadRefusal)
+	if !ok || refusal == nil {
+		return nil, false
+	}
+	return refusal, true
 }
 
 // agentGoneKey marks a context whose run has no agent left to call

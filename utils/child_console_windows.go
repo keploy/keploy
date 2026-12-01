@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// SurviveClosedConsole does nothing on Windows: a write to a pipe no one reads
+// fails there, and kills no process.
+func SurviveClosedConsole() {}
+
 var procPeekNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
 
 // childConsolePipeSecurityAttributes builds an owner-only protected DACL

@@ -524,3 +524,44 @@ func panicOf(f func()) (p any) {
 	f()
 	return nil
 }
+
+// A gRPC test case is written with the time-shaped noise an HTTP one gets,
+// with the proven switch off only, in YAML and JSON: a body field by its
+// field-number path, a Timestamp message whole, a dated trailer by name. The
+// user's own entries stay as they were, a pattern one included, and the
+// caller's map is not written to.
+func TestGrpcTimeShapedNoiseIsWrittenOnlyWithTheProvenSwitchOff(t *testing.T) {
+	now := time.Now()
+	mk := func() models.TestCase {
+		tc := grpcTestCase()
+		// The user's own entry on a time-shaped field: its pattern stays.
+		tc.Noise = map[string][]string{"body.4": {"^x"}, "body.9": {"^v"}}
+		tc.GrpcResp = models.GrpcResp{
+			Headers:  models.GrpcHeaders{PseudoHeaders: map[string]string{":status": "200"}, OrdinaryHeaders: map[string]string{"content-type": "application/grpc"}},
+			Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0", "x-served-at": now.UTC().Format(time.RFC3339)}},
+		}
+		tc.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: fmt.Sprintf("1: {\"o-1\"}\n4: {\n  1: %d\n  2: 7\n}\n9: {\"v1\"}", now.Unix())}})
+		return tc
+	}
+	for _, format := range []string{"yaml", "json"} {
+		t.Run(format+", switch off", func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			tc := mk()
+			back := writeAndReadBack(t, tc, format)
+			want := map[string][]string{"body.9": {"^v"}, "body.4": {"^x"}, "header.x-served-at": {}}
+			if !reflect.DeepEqual(back.Noise, want) {
+				t.Fatalf("written with noise %v, want %v", back.Noise, want)
+			}
+			if len(tc.Noise) != 2 {
+				t.Fatalf("encoding added to the caller's noise: %v", tc.Noise)
+			}
+		})
+		t.Run(format+", switch on", func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "1")
+			back := writeAndReadBack(t, mk(), format)
+			if want := map[string][]string{"body.4": {"^x"}, "body.9": {"^v"}}; !reflect.DeepEqual(back.Noise, want) {
+				t.Fatalf("under the switch written with noise %v, want only the user's %v", back.Noise, want)
+			}
+		})
+	}
+}

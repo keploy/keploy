@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/keploy/shlex"
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
@@ -3023,6 +3024,46 @@ func (p *shownProxy) SetAppClockShown(f func(from, to time.Time) ([]learn.Span, 
 	p.set, p.shown = true, f
 }
 
+type testClockHook struct {
+	shownClockHook
+}
+
+func (h *testClockHook) TestClockShown(from, to time.Time) ([]learn.Span, bool) {
+	return []learn.Span{{From: from.Add(h.offset), To: to.Add(h.offset)}}, true
+}
+
+type testClockProxy struct {
+	*shownProxy
+	testSet   bool
+	testShown func(from, to time.Time) ([]learn.Span, bool)
+}
+
+func (p *testClockProxy) SetTestClockShown(f func(from, to time.Time) ([]learn.Span, bool)) {
+	p.testSet, p.testShown = true, f
+}
+
+func TestStoredMocksHandTheProxyWhatTheTestsPatchedClockShowed(t *testing.T) {
+	prev := ActiveHooks
+	t.Cleanup(func() { ActiveHooks = prev })
+	t.Setenv(provenswitch.Env, "1")
+	at := time.Date(2026, 11, 28, 16, 23, 41, 0, time.UTC)
+
+	ActiveHooks = &testClockHook{shownClockHook{runClockHook{clockHook: clockHook{offset: time.Second}, began: at}}}
+	a, wp := wireAgent(t, models.MODE_TEST)
+	p := &testClockProxy{shownProxy: &shownProxy{wireProxy: wp}}
+	a.Proxy = p
+	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
+	require.True(t, p.testSet)
+	require.NotNil(t, p.testShown, "hooks implementing TestClockShownReader must wire SetTestClockShown")
+	got, ok := p.testShown(at, at.Add(time.Minute))
+	require.True(t, ok)
+	require.Equal(t, []learn.Span{{From: at.Add(time.Second), To: at.Add(time.Minute + time.Second)}}, got)
+
+	ActiveHooks = &AgentHook{}
+	a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
+	require.Nil(t, p.testShown, "default AgentHook without patched test clock must clear SetTestClockShown")
+}
+
 // Once the mocks are stored, the proxy is handed what the app's clock
 // showed, from hooks that report the app's clock and tell it; hooks that do
 // not tell it, or report no app clock, hand it none, replacing any handed
@@ -3413,8 +3454,9 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 	require.Contains(t, only, `authored call POST pay.internal/charge (mock-12) was never made ("card declined")`)
 	require.Contains(t, only, `authored call POST pay.internal/charge (mock-13) was never made ("payments hangs")`, "a fault mock is named by its request too")
 	require.NotContains(t, only, "recorded call")
-	require.Contains(t, only, "A re-record keeps an authored mock. If the test no longer makes its call, remove it: "+
-		"keploy mock derive --remove checkout::TestCheckoutDeclined/mock-12; keploy mock derive --remove checkout::TestCheckoutDeclined/mock-13. "+
+	require.Contains(t, only, "A re-record keeps an authored mock. If the test no longer makes its call, remove it:\n"+
+		"keploy mock derive --remove checkout::TestCheckoutDeclined/mock-12\n"+
+		"keploy mock derive --remove checkout::TestCheckoutDeclined/mock-13\n"+
 		"If the call changed, derive or generate it again into this test.")
 	require.NotContains(t, only, "re-record it", "a re-record keeps the authored mocks, so it cannot clear this test")
 	require.NotContains(t, only, "quarantine")
@@ -3422,8 +3464,8 @@ func TestANeverMadeAuthoredMockIsGivenItsRemoveCommand(t *testing.T) {
 	mixed := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{}, "")
 	require.Contains(t, mixed, "recorded call GET pay.internal/rates (mock-2) was never made")
 	require.NotContains(t, mixed, "re-record it", "a failed test's reason states what keploy saw")
-	require.Contains(t, mixed, "keploy mock derive --remove checkout::TestCheckoutDeclined/mock-12. If the call changed")
-	require.NotContains(t, mixed, "mock-2. If the call changed", "a recorded mock is not authored")
+	require.Contains(t, mixed, "\nkeploy mock derive --remove checkout::TestCheckoutDeclined/mock-12\nIf the call changed")
+	require.NotContains(t, mixed, "derive --remove checkout::TestCheckoutDeclined/mock-2", "a recorded mock is not authored")
 
 	missed := evidenceReason("checkout::TestCheckoutDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"},
 		Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}}, mocks, time.Time{}, nil, scopeSet{}, "")
@@ -3472,13 +3514,13 @@ func TestAFailedTestsCommandsCarryTheSetsFlags(t *testing.T) {
 	const named = ` --local --name checkout --path '/srv/my app'`
 
 	only := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{flags: flags}, "")
-	require.Contains(t, only, "remove it: keploy mock derive --remove checkout::TestDeclined/mock-12"+named+". If the call changed")
+	require.Contains(t, only, "remove it:\nkeploy mock derive --remove checkout::TestDeclined/mock-12"+named+"\nIf the call changed")
 
 	mixed := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, mocks, time.Time{}, nil, scopeSet{flags: flags}, "")
-	require.Contains(t, mixed, "keploy mock derive --remove checkout::TestDeclined/mock-12"+named+". If the call changed")
+	require.Contains(t, mixed, "\nkeploy mock derive --remove checkout::TestDeclined/mock-12"+named+"\nIf the call changed")
 
 	none := evidenceReason("checkout::TestDeclined", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{}, "")
-	require.Contains(t, none, "keploy mock derive --remove checkout::TestDeclined/mock-12. If the call changed")
+	require.Contains(t, none, "\nkeploy mock derive --remove checkout::TestDeclined/mock-12\nIf the call changed")
 
 	// An ID a shell would split is quoted in the command.
 	split := evidenceReason("tests/a.py::test_x[1-2] y", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, mocks, time.Time{}, nil, scopeSet{}, "")
@@ -3496,6 +3538,99 @@ func TestAFailedTestsCommandsCarryTheSetsFlags(t *testing.T) {
 		require.Contains(t, r, "A re-record keeps an authored mock, and keploy mock derive takes one out only of a set on disk, not of Keploy Cloud's recordings.", unmade)
 		require.NotContains(t, r, "quarantine", unmade)
 	}
+}
+
+// Each command a failed test's reason names is read by a shell, pasted as
+// printed, as exactly its words: the set's last flag value is the set's
+// name, with no period, semicolon or other punctuation of the sentence
+// around it. Before, the remove commands were joined by "; " and ended the
+// sentence's period ("--name t2-go." named set "t2-go."). A reason states
+// what keploy saw, so the only command it names is an authored mock's remove.
+func TestAFailedTestsCommandsParseAsPrinted(t *testing.T) {
+	authored := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://pay.internal/charge"},
+		Authored: &models.Authored{How: models.AuthoredDerived, Reason: "card declined"}}}
+	recorded := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://pay.internal/rates"}}}
+	mocks := map[string]*models.Mock{"mock-12": authored, "mock-13": authored, "mock-2": recorded}
+	const id = "checkout::TestDeclined"
+	flags := []string{"--local", "--path", "/srv/my app", "--branch", "it's", "--name", "t2-go"}
+	cmd := func(words ...string) []string { return append(words, flags...) }
+	remove := func(n string) []string { return cmd("keploy", "mock", "derive", "--remove", id+"/"+n) }
+
+	for _, c := range []struct {
+		name string
+		ev   *models.ScopeEvidence
+		set  scopeSet
+		want [][]string
+	}{
+		{"authored mocks only", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-13"}}, scopeSet{flags: flags},
+			[][]string{remove("mock-12"), remove("mock-13")}},
+		{"authored and recorded", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, scopeSet{flags: flags},
+			[][]string{remove("mock-12")}},
+		{"a call with no answer", &models.ScopeEvidence{Misses: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}}, scopeSet{flags: flags},
+			nil},
+		{"Keploy Cloud's set", &models.ScopeEvidence{Unconsumed: []string{"mock-12"}}, scopeSet{flags: flags, cloud: true},
+			nil},
+		{"no set named", &models.ScopeEvidence{Unconsumed: []string{"mock-12", "mock-2"}}, scopeSet{},
+			[][]string{{"keploy", "mock", "derive", "--remove", id + "/mock-12"}}},
+	} {
+		r := evidenceReason(id, c.ev, mocks, time.Time{}, nil, c.set, "")
+		require.Equal(t, c.want, commandsIn(t, r), "%s:\n%s", c.name, r)
+
+		// What keploy could not judge, said after the reason, goes on a
+		// line of its own: the reason's last command keeps its words.
+		ev := &models.ScopeEvidence{Reason: r}
+		ev.ChargeNotJudged(models.CaptureLosses{{Kind: models.CaptureLossUnattributed, Count: 1, What: "the latest: mock m3, from process 9"}})
+		require.Contains(t, ev.Reason, "\nAlso not judged: ", c.name)
+		require.Equal(t, c.want, commandsIn(t, ev.Reason), "%s, a loss not judged added:\n%s", c.name, ev.Reason)
+	}
+}
+
+// A test keploy saw miss a call, beside a call over a Unix socket that
+// keploy cannot capture, stays failed, and its reason says the call it could
+// not judge on a line of its own, and names no command: it states what keploy saw.
+func TestAFailedTestsCommandsKeepTheirWordsBesideALossNotJudged(t *testing.T) {
+	a, p := wireAgent(t, models.MODE_TEST)
+	a.Hooks = unixHooks{losses: models.CaptureLosses{{Kind: models.CaptureLossUnixSocket, Count: 1, What: "/var/run/postgresql/.s.PGSQL.5432"}}}
+	require.NoError(t, a.SetScopeSkips(context.Background(), nil, nil, []string{"--local", "--name", "t2-go"}, false, ""))
+	claimSelf(t, a)
+	ctx := context.Background()
+	_, serr := a.ProvenBegin(ctx, begin("TestA"))
+	require.Nil(t, serr)
+	p.misses = []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Destination: "pay.internal"}}
+	e, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestA", Outcome: "passed"})
+	require.Nil(t, serr)
+	require.Equal(t, models.ScopeActionFail, e.Action)
+	r := windowOf(t, a, "o::TestA").Evidence.Reason
+	require.Contains(t, r, "\nAlso not judged: ", r)
+	require.Empty(t, commandsIn(t, r), r)
+}
+
+// commandsIn is each keploy mock command in text, as a shell splits it,
+// where a command starts: at the start of a line, or after a word that ends
+// in ":" and a blank ("quarantine it: keploy mock ..."), as a build that
+// rewrites the commands finds them (RunnableText). A command runs to the end
+// of its line, which is how a developer copies it. "keploy mock" in prose
+// ("and keploy mock derive takes ...") is no command.
+func commandsIn(t *testing.T, text string) [][]string {
+	t.Helper()
+	const name = "keploy mock "
+	var out [][]string
+	for _, line := range strings.Split(text, "\n") {
+		i := -1
+		if strings.HasPrefix(line, name) {
+			i = 0
+		} else if j := strings.Index(line, ": "+name); j >= 0 {
+			i = j + 2
+		}
+		if i < 0 {
+			continue
+		}
+		words, err := shlex.Split(line[i:])
+		require.NoError(t, err, line)
+		out = append(out, words)
+	}
+	return out
 }
 
 // The flags the replay's gate names its set with (SetScopeSkips) are the
@@ -3533,6 +3668,11 @@ func TestTheReplaysSetFlagsReachEachFailedTestsReason(t *testing.T) {
 	require.Equal(t, scopeSet{}, a.scopeSetFlags(), "the flags belong to the session whose gate named them")
 	claimSelf(t, a)
 	require.NotContains(t, fail("TestC"), "Details:", "the report belongs to the session whose gate named it")
+	require.Equal(t, scopeSet{}, a.scopeSetFlags(), "a new session forgets the set")
+
+	// A gate that names a set of Keploy Cloud's recordings: the agent keeps that it is Keploy Cloud's.
+	require.NoError(t, a.SetScopeSkips(ctx, nil, nil, []string{"--name", "checkout", "--app", "pay"}, true, ""))
+	require.Equal(t, scopeSet{flags: []string{"--name", "checkout", "--app", "pay"}, cloud: true}, a.scopeSetFlags())
 }
 
 // noPayloadSource is a PayloadSource that reads nothing back.

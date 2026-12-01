@@ -156,6 +156,7 @@ func TestNilAndUnrelatedErrors(t *testing.T) {
 		{"IsBrokenPipe", IsBrokenPipe},
 		{"IsConnRefused", IsConnRefused},
 		{"IsAddrInUse", IsAddrInUse},
+		{"IsBindExcluded", IsBindExcluded},
 	} {
 		if fn.f(nil) {
 			t.Errorf("%s(nil) = true, want false", fn.name)

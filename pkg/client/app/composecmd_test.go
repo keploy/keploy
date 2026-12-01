@@ -311,22 +311,29 @@ func TestSetupComposeWrapperDoesNotLeakComposeFileEnvAcrossTestSets(t *testing.T
 			t.Fatalf("SetupCompose leaked COMPOSE_FILE=%q into keploy's own process env", got)
 		}
 
-		// The wrapper child's env carries COMPOSE_FILE pointing at the generated file.
+		// The wrapper child's env carries COMPOSE_FILE pointing at the generated
+		// file alongside docker-compose.override.yml so sidecar/override
+		// definitions are not dropped when compose runs with COMPOSE_FILE set.
 		wantGenerated, err := filepath.Abs("docker-compose-tmp.yaml")
 		if err != nil {
 			t.Fatal(err)
 		}
+		wantOverride, err := filepath.Abs("docker-compose.override.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantComposeFile := wantGenerated + string(filepath.ListSeparator) + wantOverride
 		setEffectiveUID(t, 1000)
 		_, env1 := a1.withAgentToken(a1.cmd.WholeUnredacted())
-		if !slices.Contains(env1, "COMPOSE_FILE="+wantGenerated) {
-			t.Fatalf("wrapper runEnv = %v, want COMPOSE_FILE=%s", env1, wantGenerated)
+		if !slices.Contains(env1, "COMPOSE_FILE="+wantComposeFile) {
+			t.Fatalf("wrapper runEnv = %v, want COMPOSE_FILE=%s", env1, wantComposeFile)
 		}
 		gotSudoCmd, envSudo := a1.withAgentToken("sudo make up")
 		if wantSudo := "sudo --preserve-env=" + token.Env + ",COMPOSE_FILE make up"; gotSudoCmd != wantSudo {
 			t.Fatalf("sudo wrapper cmd = %q, want %q", gotSudoCmd, wantSudo)
 		}
-		if !slices.Contains(envSudo, "COMPOSE_FILE="+wantGenerated) {
-			t.Fatalf("sudo wrapper runEnv = %v, want COMPOSE_FILE=%s", envSudo, wantGenerated)
+		if !slices.Contains(envSudo, "COMPOSE_FILE="+wantComposeFile) {
+			t.Fatalf("sudo wrapper runEnv = %v, want COMPOSE_FILE=%s", envSudo, wantComposeFile)
 		}
 
 		// Next test set's FindComposeFiles and port exclusion still see the user's
@@ -378,4 +385,25 @@ func TestSetupComposeWrapperDoesNotLeakComposeFileEnvAcrossTestSets(t *testing.T
 			t.Fatalf("test set 2 FindComposeFiles = %v, want [%s]", gotPaths, customPath)
 		}
 	})
+}
+
+// TestWithAgentTokenKeepsTheOptOutThroughSudoWithoutAToken: with no token to
+// hand over, the compose agent starts only under the operator's explicit
+// opt-out, which a sudo in front of compose must keep; with a token it is not
+// kept (the token is what the agent enforces).
+func TestWithAgentTokenKeepsTheOptOutThroughSudoWithoutAToken(t *testing.T) {
+	setEffectiveUID(t, 1000)
+	prev := agentSessionToken
+	t.Cleanup(func() { agentSessionToken = prev })
+
+	agentSessionToken = func() string { return "" }
+	gotCmd, _ := (&App{kind: utils.DockerCompose}).withAgentToken("sudo docker compose up")
+	if want := "sudo --preserve-env=" + token.Env + "," + token.InsecureNoAuthEnv + " docker compose up"; gotCmd != want {
+		t.Errorf("no token: compose command = %q, want %q", gotCmd, want)
+	}
+	agentSessionToken = func() string { return "the-token" }
+	gotCmd, _ = (&App{kind: utils.DockerCompose}).withAgentToken("sudo docker compose up")
+	if strings.Contains(gotCmd, token.InsecureNoAuthEnv) {
+		t.Errorf("with a token the opt-out was kept: %q", gotCmd)
+	}
 }

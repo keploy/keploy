@@ -21,9 +21,10 @@ import (
 // swallow their errors at the build site, so a lookup miss is normal and
 // consumers must degrade rather than assume a hit.
 type mockDisplayInfo struct {
-	summary  string
-	protocol string
-	target   string
+	summary     string
+	protocol    string
+	target      string
+	destination string
 	// request is the mock's models.Mock.RequestFingerprint and recordedAt
 	// its request's time at record, for a mock whose payload is in memory.
 	request    string
@@ -41,7 +42,16 @@ type mockDisplayInfo struct {
 	// asynchronous output, placed at place (models.PlaceOf), which the release
 	// rule gives to the test whose window or gap after it holds it.
 	carryOver bool
-	place     time.Time
+	// messageDelivery: a broker message delivery (models.IsMessageDelivery,
+	// e.g. SQS ReceiveMessage with Messages, Kafka Fetch with records) that is
+	// spent once and never re-armed by the readiness gate.
+	messageDelivery bool
+	// testDriven: true when the mock represents a test-driven outgoing call
+	// suitable for default-mode unmade-call reporting (excludes reusable,
+	// carry-over, message deliveries, idle/undelivered mocks, and Kafka
+	// consumer-group / broker coordination calls such as OffsetFetch).
+	testDriven bool
+	place      time.Time
 	// fault is the mock's models.Mock.FaultServed: the line the set's
 	// summary says of it when the replay served it (logFaultsServed), "" for
 	// a mock whose answer ends in no fault.
@@ -177,6 +187,17 @@ func eligibleExpectedEntries(
 // read as unconsumed. Only the excluded kinds and the recorder-tagged
 // protocol-phase mocks are left out.
 func consumedOutsideAssertion(m models.MockState) bool {
+	// A mock a window reclaim credits to another test's call (CreditTo) is
+	// that test's consumption, not the one whose drain caught it.
+	if m.CreditTo != "" {
+		return true
+	}
+	// Session read-through mocks are reusable cache-warming reads shared across
+	// tests on cold replay pods; serving one must never mark a test OBSOLETE or
+	// count as an unexpected per-test dependency mismatch.
+	if m.ReadThrough {
+		return true
+	}
 	if provenswitch.On() {
 		return models.ExcludedFromDependencyAssertion(m.Kind) || ((m.Type == "config" || m.Type == "connection") && !m.DataPlane)
 	}
@@ -268,13 +289,14 @@ func buildDepResults(
 
 	consumedNames := make(map[string]bool, len(consumed))
 	for _, m := range consumed {
-		if consumedOutsideAssertion(m) {
+		if consumedOutsideAssertion(m) || reusableMockNames[m.Name] {
 			continue
 		}
 		consumedNames[m.Name] = true
 	}
 
 	var out []models.DepResult
+	var logNames []string
 	var missing []models.UnconsumedMock
 	consumedCount := 0
 	// missingOverflow counts the missing dependencies past depMissingRowCap.
@@ -331,8 +353,10 @@ func buildDepResults(
 		}
 
 		depType := depTypeFor(m, mockKindByName, lookup)
+		target, logTarget := depTargetsFor(m, depKindFor(m, mockKindByName, lookup), lookup)
+		logNames = append(logNames, models.DepRowName(i, depType, logTarget))
 		out = append(out, models.DepResult{
-			Name: models.DepRowName(i, depType, depTargetFor(m, lookup)),
+			Name: models.DepRowName(i, depType, target),
 			Type: depType,
 			Meta: []models.DepMetaResult{{
 				Normal:   false,
@@ -382,10 +406,12 @@ func buildDepResults(
 	}
 
 	if missingOverflow > 0 {
-		out = append(out, models.DepMissingOverflowRow(missingOverflow))
+		overflow := models.DepMissingOverflowRow(missingOverflow)
+		out = append(out, overflow)
+		logNames = append(logNames, overflow.Name)
 	}
 
-	return depAssertion{Checked: true, Consumed: consumedCount, Rows: out, Missing: missing}
+	return depAssertion{Checked: true, Consumed: consumedCount, Rows: out, LogNames: logNames, Missing: missing}
 }
 
 // depAssertion is the complete per-test dependency verdict buildDepResults
@@ -412,6 +438,11 @@ type depAssertion struct {
 	// Rows carries one presence row per dependency that went missing, plus at
 	// most one models.DepMissingOverflowRow. Nil when nothing went missing.
 	Rows []models.DepResult
+	// LogNames is Rows' names as a log line writes them: the same rows, in
+	// the same order, with each destination host in its shape
+	// (models.HostShape; depTargetsFor). The per-test Debug and
+	// --assert-dependencies Error lines log these, never Rows' names.
+	LogNames []string
 	// Missing names every dependency that went missing, by its mock's name
 	// and kind, in recorded order: Rows caps its rows and names a display
 	// target, not the mock.
@@ -465,6 +496,16 @@ func mockMismatchesFor(consumedKnown bool, expected, actual []models.MockMismatc
 // preferring the entry's own Kind and falling back to the loaded-mock lookup
 // for entries recorded without one.
 func depTypeFor(m models.MockEntry, mockKindByName map[string]models.Kind, lookup map[string]mockDisplayInfo) string {
+	kind := depKindFor(m, mockKindByName, lookup)
+	if kind == "" {
+		return ""
+	}
+	return models.DepTypeForKind(models.Kind(kind))
+}
+
+// depKindFor is a mapping entry's mock Kind: the entry's own, else the
+// loaded-mock registry's, else the display lookup's.
+func depKindFor(m models.MockEntry, mockKindByName map[string]models.Kind, lookup map[string]mockDisplayInfo) string {
 	kind := m.Kind
 	if kind == "" {
 		if k, ok := mockKindByName[m.Name]; ok {
@@ -474,17 +515,42 @@ func depTypeFor(m models.MockEntry, mockKindByName map[string]models.Kind, looku
 	if kind == "" {
 		kind = lookup[m.Name].protocol
 	}
-	if kind == "" {
-		return ""
-	}
-	return models.DepTypeForKind(models.Kind(kind))
+	return kind
 }
 
-// depTargetFor resolves the human-meaningful destination of a mapping entry.
-// Empty is a legitimate answer (r.mockDB may be nil, or the mock carries
-// nothing identifying); DepRowName renders correctly without it.
-func depTargetFor(m models.MockEntry, lookup map[string]mockDisplayInfo) string {
-	return lookup[m.Name].targetOf()
+// depTargetsFor resolves a mapping entry's target as its row's name holds it
+// (report) and as a log line names it (log).
+//
+// A row's name reaches the report file, `keploy report`, the JUnit file (a CI
+// artifact), --format json / NDJSON and the fleet report, and a recorded
+// target (models.MockTargetFromSpec) can hold what the call sent: a URL's
+// userinfo, query or path token when it does not parse, a SQL statement's
+// literals, a Redis AUTH password, a gRPC metadata value. So the name holds
+// the call's shape and its destination, never a value: the shape and the
+// destination the console's OUTGOING CALL DIFFS row gives an unmade call
+// (shapeUnmadeSummary, unmadeDestination), "POST /{} -> payments:8080",
+// "SELECT ? -> db:5432". The log form writes the destination's host in its
+// shape too (models.HostShape), as every log line names a host.
+//
+// kind is the entry's resolved mock Kind (depKindFor), the protocol its call
+// is shaped by when the lookup names none. Both are empty for an entry the
+// lookup lacks (r.mockDB may be nil) or a mock that carries nothing
+// identifying; DepRowName renders correctly without it.
+func depTargetsFor(m models.MockEntry, kind string, lookup map[string]mockDisplayInfo) (report, log string) {
+	info, ok := lookup[m.Name]
+	if !ok || strings.TrimSpace(info.targetOf()) == "" {
+		return "", ""
+	}
+	proto := strings.TrimSpace(info.protocol)
+	if proto == "" {
+		proto = strings.TrimSpace(kind)
+	}
+	summary := shapeUnmadeSummary(proto, info.summaryOf(), m.Name)
+	dest := unmadeDestination(info)
+	if dest == "" {
+		return summary, summary
+	}
+	return joinDepLogSummaryAndHost(summary, dest), joinDepLogSummaryAndHost(summary, models.HostShape(dest))
 }
 
 // isUnassertedMockEntry reports whether a mapping entry refers to a mock of a
@@ -1018,21 +1084,19 @@ func (r *Replayer) warnDependencyAssertionInert(testSetID string, useMappingBase
 		zap.String("reason", reason))
 }
 
-// unexercisedSummary splits the collected tests into a sorted name list, a
-// capped sample and the count whose RESPONSE still matched.
-//
-// The passed count is the one that matters and the one the wording has to be
-// careful about: for a PASSED test the response really did match, which is the
-// silent-green case; for an OBSOLETE test it did not — that is why it was
-// demoted — so a blanket "the response still matched" would be wrong for
-// exactly the subset a user is most likely to investigate.
+// unexercisedSummary collects ONLY the PASSED tests whose recorded
+// dependencies were not observed — the exact subset --assert-dependencies
+// would flip from PASS to FAIL. FAILED and OBSOLETE tests already failed or
+// were demoted and are excluded so they never produce noisy "not failed for
+// it" warnings.
 func unexercisedSummary(tests map[string]models.TestStatus) (names, sample []string, passed int) {
 	names = make([]string, 0, len(tests))
 	for name, status := range tests {
-		names = append(names, name)
-		if status == models.TestStatusPassed {
-			passed++
+		if status != models.TestStatusPassed {
+			continue
 		}
+		names = append(names, name)
+		passed++
 	}
 	sort.Strings(names)
 	sample = names
@@ -1042,27 +1106,99 @@ func unexercisedSummary(tests map[string]models.TestStatus) (names, sample []str
 	return names, sample, passed
 }
 
-// warnUnexercisedDependencies emits the single per-test-set summary for
-// dependencies that were recorded but not observed while the knob is off.
-// Under --assert-dependencies the per-test Error already fired and the run is
-// red, so this stays quiet.
-//
-// "not observed during the test's own window" is deliberate wording, not
-// hedging: GetConsumedMocks is drained immediately after the response comes
-// back, so an outgoing call the app makes AFTER writing its response (an audit
-// write, an analytics POST, a cache set) is attributed to the next test, not
-// this one. The data supports "keploy did not see this call inside this test's
-// window"; it does not support "the app never made this call".
+// recordUnexercisedMocks records the unexercised mock names for a test on the
+// current set (and clears them on a clean retry), so warnUnexercisedDependencies
+// folds a PASSED test into the outgoing-call diff table only when every
+// unexercised mock matches a missed call's ClosestMock.
+func recordUnexercisedMocks(byTest map[string][]string, testName string, missing []models.UnconsumedMock, level depLogLevel) {
+	if byTest == nil {
+		return
+	}
+	if level != depLogDebug || len(missing) == 0 {
+		delete(byTest, testName)
+		return
+	}
+	names := make([]string, 0, len(missing))
+	for _, m := range missing {
+		if m.Name != "" {
+			names = append(names, m.Name)
+		}
+	}
+	if len(names) == 0 {
+		delete(byTest, testName)
+		return
+	}
+	byTest[testName] = names
+}
+
+// warnUnexercisedDependencies emits a single per-test-set WARN for PASSED
+// tests whose recorded dependencies were not observed while
+// --assert-dependencies is off. Tests that already failed or were marked
+// OBSOLETE are ignored, nothing is emitted when 0 PASSED tests remain, and a
+// PASSED test is folded into the outgoing-call diff table only when every
+// unexercised mock matches a missed call's ClosestMock (never hiding an
+// unexercised dependency on a different mock in the same test).
 func (r *Replayer) warnUnexercisedDependencies(testSetID string, tests map[string]models.TestStatus) {
 	if len(tests) == 0 {
 		return
 	}
-	names, sample, passed := unexercisedSummary(tests)
+	filtered := tests
+	if r.mockMismatchFailures != nil {
+		missedClosest := map[string]map[string]bool{}
+		for _, f := range r.mockMismatchFailures.GetFailures() {
+			if f.TestSetID == testSetID && f.FailureReason == models.ErrMockNotFound && f.MismatchReport != nil && f.MismatchReport.CountsAgainstTest() && f.MismatchReport.ClosestMock != "" {
+				if missedClosest[f.TestID] == nil {
+					missedClosest[f.TestID] = map[string]bool{}
+				}
+				missedClosest[f.TestID][f.MismatchReport.ClosestMock] = true
+			}
+		}
+		for _, f := range r.mockMismatchFailures.GetUnmadeOutgoingCalls() {
+			if f.TestSetID == testSetID && f.MismatchReport != nil && f.MismatchReport.ClosestMock != "" {
+				if missedClosest[f.TestID] == nil {
+					missedClosest[f.TestID] = map[string]bool{}
+				}
+				missedClosest[f.TestID][f.MismatchReport.ClosestMock] = true
+			}
+		}
+		if len(missedClosest) > 0 {
+			filtered = make(map[string]models.TestStatus, len(tests))
+			for name, status := range tests {
+				closest := missedClosest[name]
+				if len(closest) > 0 && allUnexercisedCovered(r.unexercisedMocksByTest, name, closest) {
+					continue
+				}
+				filtered[name] = status
+			}
+		}
+	}
+	names, sample, passed := unexercisedSummary(filtered)
+	if passed == 0 {
+		return
+	}
 	r.logger.Warn("some tests did not exercise a dependency their recording says they use, and were not failed for it (run with --assert-dependencies to fail on this). Note that an outgoing call made AFTER the response is written is not attributable to this test's window",
 		zap.String("testset", testSetID),
 		zap.Int("tests", len(names)),
 		zap.Int("responseStillMatched", passed),
 		zap.Strings("sample", sample))
+}
+
+func allUnexercisedCovered(byTest map[string][]string, testName string, missedClosest map[string]bool) bool {
+	unexercised, known := byTest[testName]
+	if !known {
+		// Direct unit callers without per-mock breakdown: fold only when the
+		// test has a missed call naming a ClosestMock.
+		return len(missedClosest) > 0
+	}
+	if len(unexercised) == 0 {
+		return false
+	}
+	for _, m := range unexercised {
+		if !missedClosest[m] {
+			return false
+		}
+	}
+	return true
 }
 
 // depWarnSampleSize caps the per-test-set sample so a fully-drifted suite
