@@ -6,7 +6,7 @@
 #       Looks the major version up in jdks.txt and writes to $GITHUB_OUTPUT
 #       the build (version) and where it comes from (source):
 #       - image: the runner image's tool cache holds exactly that build
-#         ($RUNNER_TOOL_CACHE/Java_Temurin-Hotspot_jdk/<build>/x64, complete,
+#         ($RUNNER_TOOL_CACHE/Java_Temurin-Hotspot_jdk/<build>/<x64|arm64>, complete,
 #         and its release file has one IMPLEMENTOR line, "Eclipse Adoptium",
 #         and one SEMANTIC_VERSION line, "<build>", as every Temurin build's).
 #         actions/setup-java, asked for that exact build, takes it from there
@@ -21,8 +21,8 @@
 #       path, one per digest), the archive in it (file) and the Actions cache
 #       key (key), which names the build and its sha256, so that a moved pin
 #       is a new entry. It fails, saying why, on a java-version that is not a
-#       major version, on one jdks.txt has no line for (or two), and on a
-#       runner that is not Linux X64 (jdks.txt pins Linux x64 builds).
+#       major version, on one jdks.txt has no line for on the runner's
+#       architecture (or two), and on a runner that is not Linux.
 #   JDK_JAVA_VERSION=17 JDK_CACHE_HIT=true|... bash jdk.sh fetch
 #       The archive source. JDK_CACHE_HIT is the cache restore's cache-hit.
 #       On a hit it checks the archive the cache restored against the pinned
@@ -61,31 +61,33 @@ fail() {
 
 # lookup: build, sha, url, dir, file and key of JDK_JAVA_VERSION's pin.
 lookup() {
-  local want=${JDK_JAVA_VERSION:-} major b s u rest pinned=''
+  local want=${JDK_JAVA_VERSION:-} arch=${RUNNER_ARCH:-} major a b s u rest pinned=''
   want=${want#"${want%%[![:space:]]*}"}
   want=${want%"${want##*[![:space:]]}"}
   [ -f "$pins" ] || fail "JDK pin" "$pins is not a file"
   build=''
-  while read -r major b s u rest; do
+  while read -r major a b s u rest; do
     case $major in '' | '#'*) continue ;; esac
-    pinned="$pinned${pinned:+, }$major"
+    [ "$a" != "$arch" ] || pinned="$pinned${pinned:+, }$major"
     [ "$major" = "$want" ] || continue
-    [ -z "$build" ] || fail "JDK pin" "$pins has two lines for java-version $major"
-    if ! { [ -z "$rest" ] && [ -n "$b" ] && [[ $s =~ ^[0-9a-f]{64}$ ]] && [[ $u == http*://*.tar.gz ]]; }; then
-      fail "JDK pin" "the line of java-version $major in $pins is not 'MAJOR BUILD SHA256 URL.tar.gz'"
+    if ! { [ -z "$rest" ] && [[ $a =~ ^(X64|ARM64)$ ]] && [ -n "$b" ] && [[ $s =~ ^[0-9a-f]{64}$ ]] && [[ $u == http*://*.tar.gz ]]; }; then
+      fail "JDK pin" "the line of java-version $major in $pins is not 'MAJOR ARCH BUILD SHA256 URL.tar.gz'"
     fi
+    [ "$a" = "$arch" ] || continue
+    [ -z "$build" ] || fail "JDK pin" "$pins has two lines for java-version $major on $arch"
     build=$b sha=$s url=$u
   done <"$pins"
   case $want in
-    '' | *[!0-9]*) fail "JDK pin" "java-version '$want' is not a major version: $pins pins each major version ($pinned) to one Temurin build" ;;
+    '' | *[!0-9]*) fail "JDK pin" "java-version '$want' is not a major version: $pins pins each major version ($pinned on ${arch:-?}) to one Temurin build per architecture" ;;
   esac
-  [ -n "$build" ] || fail "JDK pin" "no JDK is pinned for java-version $want in $pins (it pins $pinned); add its line there"
-  if [ "${RUNNER_OS:-}" != Linux ] || [ "${RUNNER_ARCH:-}" != X64 ]; then
-    fail "JDK pin" "$pins pins Linux X64 builds only, and this runner is ${RUNNER_OS:-?} ${RUNNER_ARCH:-?}"
+  if [ "${RUNNER_OS:-}" != Linux ]; then
+    fail "JDK pin" "$pins pins Linux builds only, and this runner is ${RUNNER_OS:-?} ${RUNNER_ARCH:-?}"
   fi
+  [ -n "$build" ] || fail "JDK pin" "no JDK is pinned for java-version $want on ${arch:-?} in $pins (it pins ${pinned:-nothing} there); add its line there"
+  tcarch=$(tr '[:upper:]' '[:lower:]' <<<"$arch")
   dir="${HOME:?HOME is not set}/.cache/setup-java-maven-jdk/$sha"
   file="$dir/${url##*/}"
-  key="setup-java-maven-jdk-Linux-X64-temurin-$build-$sha"
+  key="setup-java-maven-jdk-Linux-$arch-temurin-$build-$sha"
 }
 
 # image: sets image (the tool cache's copy of the pinned build) and returns 0
@@ -96,16 +98,16 @@ lookup() {
 # archive until jdks.txt follows), it warns in the job's summary.
 image() {
   local tc=${RUNNER_TOOL_CACHE:-} rel have='' same='' d v r=''
-  image="$tc/Java_Temurin-Hotspot_jdk/${build//+/-}/x64"
+  image="$tc/Java_Temurin-Hotspot_jdk/${build//+/-}/$tcarch"
   [ ! -f "$image/release" ] || r=$image/release
   if [ -n "$tc" ] && [ -f "$image.complete" ] && [ -n "$r" ] &&
     [ "$(grep -c '^IMPLEMENTOR=' "$r")" = 1 ] && grep -qx 'IMPLEMENTOR="Eclipse Adoptium"' "$r" &&
     [ "$(grep -c '^SEMANTIC_VERSION=' "$r")" = 1 ] && grep -qxF "SEMANTIC_VERSION=\"$build\"" "$r"; then
     return 0
   fi
-  for d in "$tc"/Java_Temurin-Hotspot_jdk/*/x64; do
+  for d in "$tc"/Java_Temurin-Hotspot_jdk/*/"$tcarch"; do
     [ -d "$d" ] || continue
-    d=${d%/x64}
+    d=${d%/"$tcarch"}
     d=${d##*/}
     have="$have${have:+ }$d"
     v=${d/-/+}

@@ -11,14 +11,17 @@
 # action.yml: its steps in order, each under its if: (the image's setup-java
 # for source image; restore, fetch with cache-hit, save on a miss on main only
 # and the jdkfile setup-java for source archive).
-# jdks.txt: every line pins a major version to a build, a sha256 and that
-# build's Temurin x64 Linux archive on Adoptium's GitHub release (https), and
-# no major version has two lines.
+# jdks.txt: every line pins a major version on an architecture (X64, ARM64) to
+# a build, a sha256 and that build's Temurin x64 or aarch64 Linux archive on
+# Adoptium's GitHub release (https), and no major version has two lines on one
+# architecture.
 # pin: 8 and 17 (spaces around them too) give the build, source archive, the
 # archive's directory (one per digest) and file, and a key that names the
 # build and the digest; a version jdks.txt has no line for (or two), one that
-# is not a major version or empty, a runner that is not Linux X64, a pins file
-# that is not there and a malformed line each fail, saying so.
+# is not a major version or empty, one pinned on another architecture only, a
+# runner that is not Linux, a pins file that is not there and a malformed line
+# (one without ARCH too) each fail, saying so. ARM64 17 has its own archive,
+# key and tool cache directory (arm64).
 # pin's source, against a tool cache laid out as the runner image's: image
 # when it holds exactly the pinned build (8 and 17), complete, and its release
 # file says Eclipse Adoptium and that SEMANTIC_VERSION; archive, saying what
@@ -63,26 +66,27 @@ ok() { n=$((n + 1)); echo "ok   $1"; }
 bad() { n=$((n + 1)); fails=$((fails + 1)); echo "FAIL $1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/    /'; }
 
 # The real pins.
-want_url() { # MAJOR BUILD: the Temurin x64 Linux archive of BUILD on Adoptium's release
-  local v=${2%%+*} b=${2#*+}
+want_url() { # MAJOR ARCH BUILD: the Temurin Linux archive of BUILD for ARCH on Adoptium's release
+  local v=${3%%+*} b=${3#*+} a=x64
+  [ "$2" != ARM64 ] || a=aarch64
   if [ "$1" = 8 ]; then
     local u=${v#8.0.}
-    printf 'https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u%s-b%02d/OpenJDK8U-jdk_x64_linux_hotspot_8u%sb%02d.tar.gz' "$u" "$b" "$u" "$b"
+    printf 'https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u%s-b%02d/OpenJDK8U-jdk_%s_linux_hotspot_8u%sb%02d.tar.gz' "$u" "$b" "$a" "$u" "$b"
   else
-    printf 'https://github.com/adoptium/temurin%s-binaries/releases/download/jdk-%s%%2B%s/OpenJDK%sU-jdk_x64_linux_hotspot_%s_%s.tar.gz' "$1" "$v" "$b" "$1" "$v" "$b"
+    printf 'https://github.com/adoptium/temurin%s-binaries/releases/download/jdk-%s%%2B%s/OpenJDK%sU-jdk_%s_linux_hotspot_%s_%s.tar.gz' "$1" "$v" "$b" "$1" "$a" "$v" "$b"
   fi
 }
 lines=0 wrong='' seen=' '
-while read -r major build sum url rest; do
+while read -r major arch build sum url rest; do
   case $major in '' | '#'*) continue ;; esac
   lines=$((lines + 1))
-  [[ $seen != *" $major "* ]] || wrong="$wrong$major: a second line"$'\n'
-  seen="$seen$major "
-  [[ $major =~ ^[0-9]+$ && $build == "$major".* && $sum =~ ^[0-9a-f]{64}$ && -z $rest &&
-    $url == "$(want_url "$major" "$build")" ]] || wrong="$wrong$major $build $sum $url $rest"$'\n'
+  [[ $seen != *" $major/$arch "* ]] || wrong="$wrong$major $arch: a second line"$'\n'
+  seen="$seen$major/$arch "
+  [[ $major =~ ^[0-9]+$ && $arch =~ ^(X64|ARM64)$ && $build == "$major".* && $sum =~ ^[0-9a-f]{64}$ && -z $rest &&
+    $url == "$(want_url "$major" "$arch" "$build")" ]] || wrong="$wrong$major $arch $build $sum $url $rest"$'\n'
 done <"$dir/jdks.txt"
-if [ "$lines" -ge 2 ] && [ -z "$wrong" ]; then ok "jdks.txt: $lines pins, one per major version, each its build's Temurin archive (https) and a sha256"; else
-  bad "jdks.txt: $lines pins; these are not MAJOR BUILD SHA256 and that build's Temurin archive:" "$wrong"
+if [ "$lines" -ge 3 ] && [ -z "$wrong" ]; then ok "jdks.txt: $lines pins, one per major version and architecture, each its build's Temurin archive (https) and a sha256"; else
+  bad "jdks.txt: $lines pins; these are not MAJOR ARCH BUILD SHA256 and that build's Temurin archive:" "$wrong"
 fi
 
 # run NAME ENV... -- ARGS: jdk.sh with a fresh GITHUB_OUTPUT and the runner's
@@ -141,17 +145,18 @@ if [ "$steps" = "$want_steps" ] && [ "$hitenv" = 1 ]; then ok "action.yml: pin; 
 fi
 
 # pin, on the real jdks.txt.
-for v in 8 ' 17 '; do
-  read -r major build sum url _ < <(grep -E "^${v// /} " "$dir/jdks.txt")
-  run "pin$major" JDK_JAVA_VERSION="$v" -- pin
+for va in 8:X64 ' 17 ':X64 17:ARM64; do
+  v=${va%:*} a=${va##*:}
+  read -r major _ build sum url _ < <(grep -E "^${v// /} +$a " "$dir/jdks.txt")
+  run "pin$major$a" JDK_JAVA_VERSION="$v" RUNNER_ARCH="$a" -- pin
   d="$tmp/home/.cache/setup-java-maven-jdk/$sum"
   want="version=$build
 source=archive
 dir=$d
 file=$d/${url##*/}
-key=setup-java-maven-jdk-Linux-X64-temurin-$build-$sum"
-  if [ "$rc" -eq 0 ] && [ "$outputs" = "$want" ]; then ok "pin '$v': $build from its archive (no image copy), its dir and file, a key naming build and digest"; else
-    bad "pin '$v': rc $rc, outputs:" "$outputs"$'\n'"want:"$'\n'"$want"$'\n'"$out"
+key=setup-java-maven-jdk-Linux-$a-temurin-$build-$sum"
+  if [ "$rc" -eq 0 ] && [ "$outputs" = "$want" ] && [ -n "$build" ]; then ok "pin '$v' on $a: $build from its archive (no image copy), its dir and file, a key naming arch, build and digest"; else
+    bad "pin '$v' on $a: rc $rc, outputs:" "$outputs"$'\n'"want:"$'\n'"$want"$'\n'"$out"
   fi
 done
 pin_fails() { # NAME TEXT ENV...: pin fails, saying TEXT, and writes no output
@@ -162,17 +167,19 @@ pin_fails() { # NAME TEXT ENV...: pin fails, saying TEXT, and writes no output
     bad "pin $name: rc $rc, outputs '$outputs'" "$out"
   fi
 }
-pin_fails unpinned "no JDK is pinned for java-version 11 in $dir/jdks.txt (it pins 8, 17)" JDK_JAVA_VERSION=11
+pin_fails unpinned "no JDK is pinned for java-version 11 on X64 in $dir/jdks.txt (it pins 8, 17 there)" JDK_JAVA_VERSION=11
 pin_fails not-major "java-version '17.0.21' is not a major version" JDK_JAVA_VERSION=17.0.21
 pin_fails empty "java-version '' is not a major version" JDK_JAVA_VERSION=
-pin_fails arm "pins Linux X64 builds only, and this runner is Linux ARM64" JDK_JAVA_VERSION=17 RUNNER_ARCH=ARM64
-pin_fails macos "pins Linux X64 builds only, and this runner is macOS X64" JDK_JAVA_VERSION=17 RUNNER_OS=macOS
+pin_fails arm8 "no JDK is pinned for java-version 8 on ARM64 in $dir/jdks.txt (it pins 17 there)" JDK_JAVA_VERSION=8 RUNNER_ARCH=ARM64
+pin_fails macos "pins Linux builds only, and this runner is macOS X64" JDK_JAVA_VERSION=17 RUNNER_OS=macOS
 pin_fails no-pins "$tmp/none.txt is not a file" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/none.txt"
-printf '17 17.0.1+1 abc https://x/y.tar.gz\n' >"$tmp/short.txt"
-pin_fails short-sum "the line of java-version 17 in $tmp/short.txt is not 'MAJOR BUILD SHA256 URL.tar.gz'" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/short.txt"
-grep -E '^17 ' "$dir/jdks.txt" >"$tmp/twice.txt"
-grep -E '^17 ' "$dir/jdks.txt" >>"$tmp/twice.txt"
-pin_fails twice "$tmp/twice.txt has two lines for java-version 17" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/twice.txt"
+printf '17 X64 17.0.1+1 abc https://x/y.tar.gz\n' >"$tmp/short.txt"
+pin_fails short-sum "the line of java-version 17 in $tmp/short.txt is not 'MAJOR ARCH BUILD SHA256 URL.tar.gz'" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/short.txt"
+printf '17 17.0.1+1 %s https://x/y.tar.gz\n' "$(printf 'a%.0s' {1..64})" >"$tmp/noarch.txt"
+pin_fails no-arch "the line of java-version 17 in $tmp/noarch.txt is not 'MAJOR ARCH BUILD SHA256 URL.tar.gz'" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/noarch.txt"
+grep -E '^17 +X64 ' "$dir/jdks.txt" >"$tmp/twice.txt"
+grep -E '^17 +X64 ' "$dir/jdks.txt" >>"$tmp/twice.txt"
+pin_fails twice "$tmp/twice.txt has two lines for java-version 17 on X64" JDK_JAVA_VERSION=17 JDK_PINS="$tmp/twice.txt"
 
 # pin's source, against a tool cache laid out as the runner image's.
 # toolcache NAME DIR IMPLEMENTOR SEMVER [complete]: $tmp/tc-NAME holding
@@ -225,6 +232,21 @@ source_is twovendors 17 archive warn "IMPLEMENTOR=\"Oracle Corporation\""
 toolcache twoversions 17.0.21-9 "Eclipse Adoptium" 17.0.21+9 complete
 printf 'SEMANTIC_VERSION="17.0.22+7"\n' >>"$tmp/tc-twoversions/Java_Temurin-Hotspot_jdk/17.0.21-9/x64/release"
 source_is twoversions 17 archive warn "SEMANTIC_VERSION=\"17.0.22+7\""
+# On ARM64 the image's copy is the arm64 directory; an x64 one is not it.
+d="$tmp/tc-arm/Java_Temurin-Hotspot_jdk/17.0.21-9"
+mkdir -p "$d/arm64/bin" "$d/x64/bin"
+printf 'IMPLEMENTOR="Eclipse Adoptium"\nSEMANTIC_VERSION="17.0.21+9"\n' | tee "$d/arm64/release" >"$d/x64/release"
+: >"$d/arm64.complete"
+: >"$d/x64.complete"
+run src-arm JDK_JAVA_VERSION=17 RUNNER_ARCH=ARM64 RUNNER_TOOL_CACHE="$tmp/tc-arm" -- pin
+if [ "$rc" -eq 0 ] && [[ $'\n'$outputs$'\n' == *$'\n'"source=image"$'\n'* ]]; then has src-arm "($d/arm64)" && ok "pin's source: arm64 image copy on ARM64 -> image"; else
+  bad "pin's source arm: rc $rc, outputs:" "$outputs"$'\n'"$out"
+fi
+rm -rf "$d/arm64" "$d/arm64.complete"
+run src-x64-on-arm JDK_JAVA_VERSION=17 RUNNER_ARCH=ARM64 RUNNER_TOOL_CACHE="$tmp/tc-arm" -- pin
+if [ "$rc" -eq 0 ] && [[ $'\n'$outputs$'\n' == *$'\n'"source=archive"$'\n'* ]]; then ok "pin's source: only an x64 image copy on ARM64 -> archive"; else
+  bad "pin's source x64-on-arm: rc $rc, outputs:" "$outputs"$'\n'"$out"
+fi
 
 # fetch, against a local server.
 mkdir -p "$tmp/jdk/jdk-test/bin"
@@ -293,7 +315,7 @@ fetch_case() {
   local name=$1 path=$2
   HOME_T="$tmp/h-$name"
   mkdir -p "$HOME_T"
-  printf '8 8.0.1+2 %s %s\n' "$sum" "$path" >"$tmp/pins-$name"
+  printf '8 X64 8.0.1+2 %s %s\n' "$sum" "$path" >"$tmp/pins-$name"
   cdir="$HOME_T/.cache/setup-java-maven-jdk/$sum"
   cfile="$cdir/${path##*/}"
   if [ -n "${3:-}" ]; then mkdir -p "$cdir" && cp "$3" "$cfile"; fi
