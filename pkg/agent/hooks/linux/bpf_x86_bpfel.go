@@ -36,6 +36,7 @@ const (
 	bpfMapDnsSlotCredits              = "dns_slot_credits"
 	bpfMapDnsSlotPorts4               = "dns_slot_ports4"
 	bpfMapDnsSlotPorts6               = "dns_slot_ports6"
+	bpfMapDnsTcpCredits               = "dns_tcp_credits"
 	bpfMapExcludedPids                = "excluded_pids"
 	bpfMapInstanceLost                = "instance_lost"
 	bpfMapInstanceOfTgid              = "instance_of_tgid"
@@ -210,6 +211,7 @@ type bpfMapSpecs struct {
 	DnsSlotCredits              *ebpf.MapSpec `ebpf:"dns_slot_credits"`
 	DnsSlotPorts4               *ebpf.MapSpec `ebpf:"dns_slot_ports4"`
 	DnsSlotPorts6               *ebpf.MapSpec `ebpf:"dns_slot_ports6"`
+	DnsTcpCredits               *ebpf.MapSpec `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
 	InstanceLost                *ebpf.MapSpec `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.MapSpec `ebpf:"instance_of_tgid"`
@@ -296,6 +298,7 @@ type bpfMaps struct {
 	DnsSlotCredits              *ebpf.Map `ebpf:"dns_slot_credits"`
 	DnsSlotPorts4               *ebpf.Map `ebpf:"dns_slot_ports4"`
 	DnsSlotPorts6               *ebpf.Map `ebpf:"dns_slot_ports6"`
+	DnsTcpCredits               *ebpf.Map `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
 	InstanceLost                *ebpf.Map `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.Map `ebpf:"instance_of_tgid"`
@@ -358,6 +361,7 @@ func (m *bpfMaps) Close() error {
 		m.DnsSlotCredits,
 		m.DnsSlotPorts4,
 		m.DnsSlotPorts6,
+		m.DnsTcpCredits,
 		m.ExcludedPids,
 		m.InstanceLost,
 		m.InstanceOfTgid,

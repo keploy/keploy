@@ -105,8 +105,19 @@ func TestTheDestinationMirrorsMatchTheObjects(t *testing.T) {
 		if want := uint32(binary.Size(dnsSlotCreditKey{})); m.KeySize != want {
 			t.Errorf("dns_slot_credits holds %d-byte keys, its Go mirror is %d bytes", m.KeySize, want)
 		}
-		if m.ValueSize != 1 {
-			t.Errorf("dns_slot_credits holds %d-byte values, want 1", m.ValueSize)
+		if m.ValueSize != 8 {
+			t.Errorf("dns_slot_credits holds %d-byte values, want 8", m.ValueSize)
+		}
+	}
+	sameLayout(t, btfStruct(t, spec, "dns_tcp_credit_key_t"), dnsTCPCreditKey{})
+	if m, ok := spec.Maps["dns_tcp_credits"]; !ok {
+		t.Errorf("the object has no map dns_tcp_credits")
+	} else {
+		if want := uint32(binary.Size(dnsTCPCreditKey{})); m.KeySize != want {
+			t.Errorf("dns_tcp_credits holds %d-byte keys, its Go mirror is %d bytes", m.KeySize, want)
+		}
+		if m.ValueSize != 8 {
+			t.Errorf("dns_tcp_credits holds %d-byte values, want 8", m.ValueSize)
 		}
 	}
 	if m, ok := spec.Maps["dns_redirected_cookies"]; !ok {

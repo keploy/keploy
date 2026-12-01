@@ -4,7 +4,9 @@ package linux
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/netip"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -15,6 +17,15 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
+)
+
+// dnsCreditTTL matches KEPLOY_DNS_CREDIT_TTL_NS (2 s) in keploy/ebpf
+// headers/k_tcpv4.h. dnsCreditMaxClockSkew is a small defensive tolerance
+// between kernel bpf_ktime_get_ns() and userspace CLOCK_MONOTONIC while still
+// failing closed on non-root time-namespace offsets.
+const (
+	dnsCreditTTL          = 2 * time.Second
+	dnsCreditMaxClockSkew = 50 * time.Millisecond
 )
 
 // dnsSlotAlloc mirrors struct dns_slot_alloc_t in keploy/ebpf headers/k_maps.h.
@@ -40,16 +51,88 @@ type dnsNS6Key struct {
 
 // dnsSlotCreditKey mirrors struct dns_slot_credit_key_t in keploy/ebpf headers/k_structs.h.
 type dnsSlotCreditKey struct {
+	SAddr      [16]byte
 	SlotPort   uint16
 	AppSrcPort uint16
 	TxID       uint16
 	Family     uint16
 }
 
+// dnsTCPCreditKey mirrors struct dns_tcp_credit_key_t in keploy/ebpf headers/k_structs.h.
+type dnsTCPCreditKey struct {
+	SAddr  [16]byte
+	Sport  uint16
+	Family uint16
+}
+
 var (
 	_ agent.DNSSlotPortsSetter    = (*Hooks)(nil)
 	_ agent.DNSSlotFilterAttacher = (*Hooks)(nil)
+	_ agent.TCPDNSCreditVerifier  = (*Hooks)(nil)
 )
+
+// ConsumeTCPDNSCredit looks up and atomically consumes (deletes) the one-shot
+// TCP SYN credit recorded by k_dns_egress in dns_tcp_credits for peer, and
+// returns true only if the credit existed and is younger than dnsCreditTTL
+// (2 s on CLOCK_MONOTONIC). Missing, already-consumed, or stale entries fail
+// closed (stale entries are deleted before returning false).
+//
+// Note: k_dns_egress stamps credits with bpf_ktime_get_ns() (root time
+// namespace CLOCK_MONOTONIC) while this check reads userspace CLOCK_MONOTONIC;
+// under a non-root time namespace with a monotonic offset, credits fail closed.
+func (h *Hooks) ConsumeTCPDNSCredit(peer netip.AddrPort) (bool, error) {
+	if !peer.IsValid() {
+		return false, nil
+	}
+	addr := peer.Addr().Unmap()
+	var tk dnsTCPCreditKey
+	if addr.Is4() {
+		a4 := addr.As4()
+		copy(tk.SAddr[:4], a4[:])
+		tk.Family = 4
+	} else {
+		tk.SAddr = addr.As16()
+		tk.Family = 6
+	}
+	p := peer.Port()
+	tk.Sport = (p << 8) | (p >> 8)
+
+	h.objectsMutex.RLock()
+	m := h.objects.DnsTcpCredits
+	h.objectsMutex.RUnlock()
+	if m == nil {
+		return false, fmt.Errorf("dns_tcp_credits map is not loaded")
+	}
+
+	var ts uint64
+	if err := m.Lookup(tk, &ts); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := m.Delete(tk); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var nowTS unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &nowTS); err != nil {
+		return false, err
+	}
+	nowNs := uint64(nowTS.Nano())
+	if nowNs < ts {
+		if ts-nowNs > uint64(dnsCreditMaxClockSkew.Nanoseconds()) {
+			return false, nil
+		}
+		return true, nil
+	}
+	if nowNs-ts >= uint64(dnsCreditTTL.Nanoseconds()) {
+		return false, nil
+	}
+	return true, nil
+}
 
 // dnsSlotOverflowPollInterval is how often Hooks.Load polls the BPF DNS slot
 // overflow counters so the first overflow logs a live WARN while the agent is
@@ -156,7 +239,8 @@ func (h *Hooks) clearDNSSlotMapsLocked() {
 	clearHashMap[uint32, dnsNS4Key](h.objects.DnsPort4ToNs)
 	clearHashMap[dnsNS6Key, uint32](h.objects.DnsNs6ToPort)
 	clearHashMap[uint32, dnsNS6Key](h.objects.DnsPort6ToNs)
-	clearHashMap[dnsSlotCreditKey, uint8](h.objects.DnsSlotCredits)
+	clearHashMap[dnsSlotCreditKey, uint64](h.objects.DnsSlotCredits)
+	clearHashMap[dnsTCPCreditKey, uint64](h.objects.DnsTcpCredits)
 	// Keep DnsRedirectedCookies intact across mid-run ClearDNSSlotPorts():
 	// slot 0 (DNSPort) remains live with k_dns_slot_filter attached, so any
 	// already-connected UDP DNS socket must keep earning credits on write().

@@ -9,8 +9,30 @@ import (
 	"syscall"
 
 	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/utils/plaintcp"
 	"golang.org/x/sys/unix"
 )
+
+// listenExactDNSTCP binds a plain-TCP (non-MPTCP) DNS listener on the exact
+// redirect target address. For tcp6 it explicitly sets IPV6_V6ONLY=1 so IPv6
+// listeners never conflict with IPv4 listeners sharing DNSPort or accept IPv4
+// traffic.
+func listenExactDNSTCP(ctx context.Context, network, addr string) (net.Listener, error) {
+	var control func(string, string, syscall.RawConn) error
+	if network == "tcp6" {
+		control = func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		}
+	}
+	lc := plaintcp.Config(control)
+	return lc.Listen(ctx, network, addr)
+}
 
 // listenFilteredDNSPacket binds a UDP socket on the exact redirect target
 // address. For udp6 it explicitly sets IPV6_V6ONLY=1 so IPv6 listeners never

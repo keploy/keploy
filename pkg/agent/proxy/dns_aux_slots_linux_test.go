@@ -126,6 +126,67 @@ func TestStartDNSServers_AttachesFilterBeforeBindAndNeverBindsWildcard(t *testin
 	p.auxUDPDNSMu.Unlock()
 
 	assertNoWildcardInProcNetUDP(t, inodes)
+
+	// Verify TCP DNS listener(s) also bind exact targets (never 0.0.0.0 or [::])
+	// via both LocalAddr() and /proc/net/tcp{,6}.
+	tcpInodes := map[string]string{}
+	checkTCP := func(label string, ln net.Listener) {
+		t.Helper()
+		if ln == nil {
+			return
+		}
+		ta, ok := ln.Addr().(*net.TCPAddr)
+		if !ok || ta.IP.IsUnspecified() {
+			t.Fatalf("%s bound wildcard address %v", label, ln.Addr())
+		}
+		if sc, ok := ln.(syscall.Conn); ok {
+			if rc, err := sc.SyscallConn(); err == nil {
+				_ = rc.Control(func(fd uintptr) {
+					var st unix.Stat_t
+					if unix.Fstat(int(fd), &st) == nil {
+						tcpInodes[fmt.Sprintf("%d", st.Ino)] = fmt.Sprintf("%s (%s)", label, ta.String())
+					}
+				})
+			}
+		}
+	}
+	checkTCP("main-tcp4", p.tcpDNS.srv.Listener)
+	if p.tcp6DNS != nil {
+		checkTCP("main-tcp6", p.tcp6DNS.srv.Listener)
+	}
+	assertNoWildcardInProcNetTCP(t, tcpInodes)
+}
+
+func assertNoWildcardInProcNetTCP(t *testing.T, trackedInodes map[string]string) {
+	t.Helper()
+	for _, procFile := range []struct {
+		path     string
+		wildcard string
+	}{
+		{"/proc/net/tcp", "00000000:"},
+		{"/proc/net/tcp6", "00000000000000000000000000000000:"},
+	} {
+		f, err := os.Open(filepath.Clean(procFile.path))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		_ = sc.Scan() // header
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 10 {
+				continue
+			}
+			ino := fields[9]
+			if label, tracked := trackedInodes[ino]; tracked {
+				if strings.HasPrefix(fields[1], procFile.wildcard) {
+					_ = f.Close()
+					t.Fatalf("%s bound wildcard in %s: %s", label, procFile.path, sc.Text())
+				}
+			}
+		}
+		_ = f.Close()
+	}
 }
 
 func assertNoWildcardInProcNetUDP(t *testing.T, trackedInodes map[string]string) {

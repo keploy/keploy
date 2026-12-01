@@ -5,7 +5,6 @@ package linux
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -452,10 +451,11 @@ func TestProxyStartStop_WiresDNSSlotPortsToBPF(t *testing.T) {
 		t.Fatalf("StartProxy: %v", err)
 	}
 
-	// Verify ZERO wildcard UDP sockets (0.0.0.0:* or [::]:*) are held by this
-	// PID after StartProxy (both main DNSPort and all auxiliary slots must bind
-	// exact target addresses).
+	// Verify ZERO wildcard UDP or TCP DNS sockets (0.0.0.0:* or [::]:*) are held
+	// by this PID after StartProxy (both main DNSPort and all auxiliary slots
+	// must bind exact target addresses).
 	assertSelfHasNoWildcardUDPSockets(t)
+	assertSelfHasNoWildcardTCPDNSSockets(t, px.DNSPort)
 
 	// Verify all 16 BPF dns_slot_ports4 entries are populated with live ports
 	// and slot 0 is the main DNSPort.
@@ -505,12 +505,20 @@ func TestProxyStartStop_WiresDNSSlotPortsToBPF(t *testing.T) {
 	}
 	defer func() { _ = cliConn.Close() }()
 	cliPort := uint16(cliConn.LocalAddr().(*net.UDPAddr).Port)
-	var keyBytes [8]byte
-	binary.BigEndian.PutUint16(keyBytes[0:2], uint16(firstPort))
-	binary.BigEndian.PutUint16(keyBytes[2:4], cliPort)
-	binary.BigEndian.PutUint16(keyBytes[4:6], m.Id)
-	binary.LittleEndian.PutUint16(keyBytes[6:8], 4) // IPv4 family
-	if err := h.objects.DnsSlotCredits.Update(keyBytes, uint8(1), ebpf.UpdateAny); err != nil {
+	htons16 := func(p uint16) uint16 { return (p << 8) | (p >> 8) }
+	var ck dnsSlotCreditKey
+	copy(ck.SAddr[:4], []byte{127, 0, 0, 1})
+	ck.SlotPort = htons16(uint16(firstPort))
+	ck.AppSrcPort = htons16(cliPort)
+	ck.TxID = htons16(m.Id)
+	ck.Family = 4
+	var nowTS unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &nowTS); err != nil {
+		cancel()
+		_ = g.Wait()
+		t.Fatalf("clock_gettime: %v", err)
+	}
+	if err := h.objects.DnsSlotCredits.Update(ck, uint64(nowTS.Nano()), ebpf.UpdateAny); err != nil {
 		cancel()
 		_ = g.Wait()
 		t.Fatalf("seed dns_slot_credits: %v", err)
@@ -627,6 +635,7 @@ func TestProxyStartStop_WiresDNSSlotPortsToBPF(t *testing.T) {
 			t.Fatalf("StartProxy on 10.201.0.1: %v", err)
 		}
 		assertSelfHasNoWildcardUDPSockets(t)
+		assertSelfHasNoWildcardTCPDNSSockets(t, px2.DNSPort)
 
 		var slot0 uint32
 		if err := h.objects.DnsSlotPorts4.Lookup(uint32(0), &slot0); err != nil || slot0 == 0 || slot0 != px2.DNSPort {

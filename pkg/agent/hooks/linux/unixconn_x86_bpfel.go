@@ -34,6 +34,7 @@ const (
 	unixconnMapDnsSlotCredits              = "dns_slot_credits"
 	unixconnMapDnsSlotPorts4               = "dns_slot_ports4"
 	unixconnMapDnsSlotPorts6               = "dns_slot_ports6"
+	unixconnMapDnsTcpCredits               = "dns_tcp_credits"
 	unixconnMapExcludedPids                = "excluded_pids"
 	unixconnMapKeployAgentExeMap           = "keploy_agent_exe_map"
 	unixconnMapKeployAgentKernelPidMap     = "keploy_agent_kernel_pid_map"
@@ -140,6 +141,7 @@ type unixconnMapSpecs struct {
 	DnsSlotCredits              *ebpf.MapSpec `ebpf:"dns_slot_credits"`
 	DnsSlotPorts4               *ebpf.MapSpec `ebpf:"dns_slot_ports4"`
 	DnsSlotPorts6               *ebpf.MapSpec `ebpf:"dns_slot_ports6"`
+	DnsTcpCredits               *ebpf.MapSpec `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
 	KeployAgentExeMap           *ebpf.MapSpec `ebpf:"keploy_agent_exe_map"`
 	KeployAgentKernelPidMap     *ebpf.MapSpec `ebpf:"keploy_agent_kernel_pid_map"`
@@ -206,6 +208,7 @@ type unixconnMaps struct {
 	DnsSlotCredits              *ebpf.Map `ebpf:"dns_slot_credits"`
 	DnsSlotPorts4               *ebpf.Map `ebpf:"dns_slot_ports4"`
 	DnsSlotPorts6               *ebpf.Map `ebpf:"dns_slot_ports6"`
+	DnsTcpCredits               *ebpf.Map `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
 	KeployAgentExeMap           *ebpf.Map `ebpf:"keploy_agent_exe_map"`
 	KeployAgentKernelPidMap     *ebpf.Map `ebpf:"keploy_agent_kernel_pid_map"`
@@ -248,6 +251,7 @@ func (m *unixconnMaps) Close() error {
 		m.DnsSlotCredits,
 		m.DnsSlotPorts4,
 		m.DnsSlotPorts6,
+		m.DnsTcpCredits,
 		m.ExcludedPids,
 		m.KeployAgentExeMap,
 		m.KeployAgentKernelPidMap,
