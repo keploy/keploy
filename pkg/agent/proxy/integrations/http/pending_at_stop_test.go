@@ -111,7 +111,7 @@ func TestPendingAtStopFault(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := pendingAtStopFault(tc.session(), tc.reqTs())
+			f := pendingAtStopFault(tc.session(), tc.reqTs(), false)
 			if !tc.want {
 				if f != nil {
 					t.Fatalf("recorded fault %+v, want none", f)

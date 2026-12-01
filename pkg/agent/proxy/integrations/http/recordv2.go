@@ -182,7 +182,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					// holding when the recording stopped: recorded as a
 					// call with no answer, which replay holds open, as
 					// the upstream did (pendingAtStopFault).
-					fault = pendingAtStopFault(sess, reqTs)
+					fault = pendingAtStopFault(sess, reqTs, false)
 				}
 				if fault != nil {
 					return h.recordFault(ctx, sess, logger, &FinalHTTP{
@@ -282,7 +282,18 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 		// Build and emit the mock. Identical shape to the legacy path.
 		var fault *models.Fault
-		if streamEnded {
+		if streamEnded && !upgraded {
+			// A long-poll that sent its head (and perhaps part of its body)
+			// and then held the rest until something changed, which nothing
+			// did while the recording ran (a config watch): the recording's
+			// stop ended its stream partway. Recorded as a timeout after the
+			// head, replay sends what the upstream sent and holds the call,
+			// as the upstream did (pendingAtStopFault).
+			if _, _, _, headWhole := messageHead(finalResp, true); headWhole {
+				fault = pendingAtStopFault(sess, resTs, true)
+			}
+		}
+		if streamEnded && fault == nil {
 			if reason, ok := partAnswerLeftOut(sess); ok {
 				// The client's own end, partway through the response, records
 				// no fault: the response is not known to be
@@ -457,39 +468,47 @@ func passUpgradeThrough(sess *supervisor.Session) {
 	<-dest
 }
 
-// pendingAtStopMin is how long a call must have waited, with no byte of an
-// answer, by the recording's stop for pendingAtStopFault to record it. An
-// ordinary call the stop cuts short was sent moments before it; a long-poll
-// (a config watch, `?watch=true`) has waited for as long as nothing changed.
-const pendingAtStopMin = 10 * time.Second
+// pendingAtStopMin is how long the upstream must have sent nothing by the
+// recording's stop for pendingAtStopFault to record the call it holds. An
+// ordinary call the stop cuts short was sent, or was being answered, moments
+// before it; a long-poll (a config watch, `?watch=true`) has waited for as
+// long as nothing changed. A variable for the tests.
+var pendingAtStopMin = 10 * time.Second
 
 // pendingAtStopFault is the fault of a call still waiting for its answer when
 // the recording stopped: a long-poll the upstream holds open until something
-// changes, which nothing did while the recording ran. noAnswerFault records
-// such a call as nothing (the stop, not the upstream or the application,
-// ended it), so replay had no mock for it and answered the application's
+// changes, which nothing did while the recording ran. Some upstreams send
+// nothing until then; others send the answer's head (and perhaps part of its
+// body) at once and hold the rest. Either way the stop, not the upstream or
+// the application, ended the call, so it was recorded as nothing (no answer:
+// noAnswerFault; a head and a body cut short: a decode error, the exchange
+// left out), and replay had no mock for it and answered the application's
 // same call at once (a miss's 502, or an async lane's 204), where the
-// upstream had held it; a client that loads its configuration at startup
+// upstream had held it. A client that loads its configuration at startup
 // failed on that answer and the application never started.
 //
-// Recorded as a timeout (no answer until the application closed), replay
-// holds the call (serveFault, holdAnswer) until the application gives up or
-// the run ends, as the upstream did. AppEndedFirst is not set: the
+// Recorded as a timeout, replay sends what the upstream sent (nothing, or
+// the head and the body bytes that came: afterHead, buildFaultAfterHead) and
+// then holds the call (serveFault, holdAnswer) until the application gives up
+// or the run ends, as the upstream did. AppEndedFirst is not set: the
 // application did not end it at record, and its FIN ends the hold at replay.
 //
-// nil unless the recording was stopping (Session.RecordingStopping), the call
-// had waited pendingAtStopMin by the stop (Session.StoppedAt), and nothing but
-// the stop ended the connection: no end before it (Session.FirstPeerEnded),
-// or a first end that was the stop's or the client's exit
-// (Session.EndFollowedStop). An upstream's or application's end before the
-// stop is noAnswerFault's to judge, and a capture hole, a server that spoke
-// unasked (its idle close) or a client the relay says stopped taking the
-// stream leave the call recorded as nothing, as before.
-func pendingAtStopFault(sess *supervisor.Session, reqTs time.Time) *models.Fault {
-	if reqTs.IsZero() || !sess.RecordingStopping() {
+// lastHeard is when the upstream last sent anything for the call: the
+// request's time when nothing of the answer came, else the last write of the
+// answer. nil unless the recording was stopping (Session.RecordingStopping),
+// the upstream had sent nothing for pendingAtStopMin by the stop
+// (Session.StoppedAt), and nothing but the stop ended the connection: no end
+// before it (Session.FirstPeerEnded), or a first end that was the stop's or
+// the client's exit (Session.EndFollowedStop). An upstream's or
+// application's end before the stop is judged as before (noAnswerFault,
+// partAnswerFault), and a capture hole or a chunk the capture lost, a server
+// that spoke unasked (its idle close) or a client the relay says stopped
+// taking the stream leave the call as it was recorded before.
+func pendingAtStopFault(sess *supervisor.Session, lastHeard time.Time, afterHead bool) *models.Fault {
+	if lastHeard.IsZero() || !sess.RecordingStopping() {
 		return nil
 	}
-	if _, hole := sess.EndedAtHole(fakeconn.FromDest); hole {
+	if _, hole := sess.EndedAtHole(fakeconn.FromDest); hole || sess.IsMockIncomplete() {
 		return nil
 	}
 	if sess.ServerSpokeUnasked() || sess.EndedWhereClientStopped() {
@@ -498,14 +517,15 @@ func pendingAtStopFault(sess *supervisor.Session, reqTs time.Time) *models.Fault
 	if _, ended := sess.FirstPeerEnded(); ended && !sess.EndFollowedStop() {
 		return nil
 	}
-	waited := sess.StoppedAt().Sub(reqTs)
+	waited := sess.StoppedAt().Sub(lastHeard)
 	if waited < pendingAtStopMin {
 		return nil
 	}
-	return &models.Fault{
-		Kind:     models.FaultTimeout,
-		Observed: "no answer by the recording's stop, " + waited.Round(time.Second).String() + " after the request (a long-poll)",
+	observed := "no answer by the recording's stop, " + waited.Round(time.Second).String() + " after the request (a long-poll)"
+	if afterHead {
+		observed = "no more of the answer by the recording's stop, " + waited.Round(time.Second).String() + " after its last bytes (a long-poll)"
 	}
+	return &models.Fault{Kind: models.FaultTimeout, AfterHead: afterHead, Observed: observed}
 }
 
 // noAnswerFault is the fault a call ended in that got no byte of an answer, as
