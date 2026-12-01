@@ -858,9 +858,12 @@ func grpcAnswers(ctx context.Context, addr string) error {
 // grpcAnswersTLS opens a TLS connection to addr. A handshake that completes,
 // a certificate it cannot verify (the server sent one: it is listening; a
 // replay's app commonly serves a self-signed or private-CA certificate), an
-// alert the server sends (crypto/tls reports one received as a *net.OpError
-// whose Op is "remote error": a server that requires a client certificate
-// under TLS 1.2 refuses the handshake so), or a reply that is no TLS record
+// alert the server sends, whenever in the handshake it comes (crypto/tls
+// reports one received as a *net.OpError whose Op is "remote error": a
+// server that speaks no h2 refuses ALPN so, one that speaks only TLS 1.0/1.1
+// refuses the version, one with a trusted certificate that requires a
+// client certificate under TLS 1.2 refuses the probe's empty one), or a
+// reply that is no TLS record
 // at all is a server answering; a connection closed or reset with nothing
 // said (Docker's userland proxy with nothing listening behind it) is not.
 // Verification stays on: the probe sends no data, and whether the
@@ -872,7 +875,13 @@ func grpcAnswersTLS(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
+	// A name to verify against, which verification needs: the address's
+	// host, or localhost for one that names none (":port"). A mismatch is
+	// an unverifiable certificate, an answer all the same.
 	host, _, _ := net.SplitHostPort(addr)
+	if host == "" {
+		host = "localhost"
+	}
 	conn := tls.Client(raw, &tls.Config{ServerName: host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
 	defer func() { _ = conn.Close() }()
 	err = conn.HandshakeContext(dctx)

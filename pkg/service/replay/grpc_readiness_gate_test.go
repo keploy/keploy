@@ -149,6 +149,13 @@ func TestGRPCAnswersTLS_AnUnverifiableCertificateIsAnAnswer(t *testing.T) {
 	if err := grpcAnswersTLS(context.Background(), srv.Listener.Addr().String()); err != nil {
 		t.Fatalf("a server with a self-signed certificate is not counted as answering: %v", err)
 	}
+	// An address that names no host: verification still has a name, so the
+	// server is reached and its certificate read. Mutation: drop the
+	// localhost default (the handshake fails before it is sent).
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	if err := grpcAnswersTLS(context.Background(), ":"+port); err != nil {
+		t.Fatalf("an address with no host is not probed: %v", err)
+	}
 }
 
 // A stopped wait ends a try at once, not at its one-second deadline.
