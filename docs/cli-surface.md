@@ -55,9 +55,10 @@ mock is session-tier, and a non-canonical tag such as `mocks` is too
 disk-load fallback turns off only when `KEPLOY_STRICT_MOCK_WINDOW` is
 `1`, `true`, `yes`, or `on` at process start. `test.strictMockWindow:
 true` does not turn it off. A mock whose recorder stated a lifetime
-is kept as stated. With the fallback on, this flag cannot fail a test
-in an HTTP, MySQL, Postgres, or Generic suite. It can reach a checked
-result for Mongo, Redis, and gRPC-style recordings.
+is kept as stated, including a stated per-test lifetime, and that
+mock can be checked. A metadata tag alone does not. Mongo, Redis, and
+gRPC-style kinds are outside that fallback, so their per-test mocks
+can be checked too.
 
 Set-wide, it does not run for `--base-path`, for `--disable-mapping`,
 or for a test set with no usable `mappings.yaml`. Every test in that
