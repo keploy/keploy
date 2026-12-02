@@ -47,13 +47,25 @@ test set, and a non-zero exit. It is not the same as
 `--strict-failure`, which only promotes a test whose response also
 failed.
 
-Only per-test-tier mocks are eligible. Untagged HTTP, Postgres, and
-MySQL egress is session-tier and is not asserted. For a recording
-with nothing eligible, every test reports `dependencies_checked=false`
-(not checked, not clean), and keploy logs one warning per test set
-naming why. The full contract is the `assertDependencies` comment on
-`config.Test` in `config/config.go`. The same field in `keploy.yml`
-is `test.assertDependencies`.
+Only per-test-tier mocks are eligible. DNS is excluded. Under the
+default lax classification, no tag value makes an HTTP, HTTP2,
+Postgres, PostgresV2, MySQL, or Generic mock per-test: an untagged
+mock is session-tier, and a non-canonical tag such as `mocks` is too
+(`DeriveLifetime` rules 4 and 5 in `pkg/models/lifetime.go`). That
+disk-load fallback turns off only when `KEPLOY_STRICT_MOCK_WINDOW` is
+`1`, `true`, `yes`, or `on` at process start. `test.strictMockWindow:
+true` does not turn it off. A mock whose recorder stated a lifetime
+is kept as stated. With the fallback on, this flag cannot fail a test
+in an HTTP, MySQL, Postgres, or Generic suite. It can reach a checked
+result for Mongo, Redis, and gRPC-style recordings.
+
+It also does not run for `--base-path`, for `--disable-mapping`, for a
+test set with no usable `mappings.yaml`, when the consumed-mock fetch
+fails, or for a streaming test case. Then every test reports
+`dependencies_checked=false` (not checked, not clean), and keploy logs
+one warning per test set naming why. The full contract is the
+`assertDependencies` comment on `config.Test` in `config/config.go`.
+The same field in `keploy.yml` is `test.assertDependencies`.
 
 ## Not a command
 
