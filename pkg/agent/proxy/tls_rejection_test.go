@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/directive"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -754,6 +753,7 @@ func TestASpareIdleConnectionClosedOutsideItsTestIsNoLoss(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.URL.Path)
 	}))
+	isolateGlobalSyncMock(t)
 	t.Cleanup(upstream.Close)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
@@ -761,7 +761,6 @@ func TestASpareIdleConnectionClosedOutsideItsTestIsNoLoss(t *testing.T) {
 	if err := p.InitIntegrations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	mocks := make(chan *models.Mock, 64)
 	go func() {
 		for range mocks {

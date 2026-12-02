@@ -9,7 +9,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/config"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -17,7 +16,7 @@ import (
 // (NoteStopBegun) or keploy record's graceful-shutdown notice arrives, and a
 // new recording or mocking session starts with it not begun.
 func TestStopBegunIsSetByEitherNoticeAndClearedByTheNextSession(t *testing.T) {
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
+	isolateGlobalSyncMock(t)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
 	p := New(zap.NewNop(), fakeDestInfo{}, cfg)

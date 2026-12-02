@@ -5,8 +5,16 @@ import (
 	"testing"
 	"time"
 
+	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.uber.org/zap"
 )
+
+// IsolateGlobalSyncMock exposes isolateGlobalSyncMock for external package
+// proxy_test tests that drive the process-global syncMock manager.
+func IsolateGlobalSyncMock(t *testing.T) *syncMock.SyncMockManager {
+	t.Helper()
+	return isolateGlobalSyncMock(t)
+}
 
 // StopCutWarnMsg is the WARN the record path logs when the recording's stop
 // cuts a parser short (warnStopCut), for the rows of package proxy_test.

@@ -25,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -38,7 +37,7 @@ import (
 // residue left by an earlier test sharing the process-global singleton.
 func seedLateOwnedMock(t *testing.T, connID string) chan *models.Mock {
 	t.Helper()
-	mgr := syncMock.Get()
+	mgr := isolateGlobalSyncMock(t)
 
 	ch := make(chan *models.Mock, 16)
 	mgr.SetOutputChannel(ch)

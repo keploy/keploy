@@ -12,7 +12,6 @@ import (
 
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -151,8 +150,8 @@ func TestOnWindowsTheRecordingAsksTheMachinesResolvers(t *testing.T) {
 		t.Log("no name on this machine that only its resolvers answer; the row checked the resolver list alone")
 		return
 	}
+	isolateGlobalSyncMock(t)
 	mc := make(chan *models.Mock, 8)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	session := &agent.Session{Mode: models.MODE_RECORD, MC: mc}
 	recorded := p.resolveUncachedDNSResponse(*q, models.MODE_RECORD, true, time.Now(), session)
 	if got := answerOf(recorded.Msg); got != mine {

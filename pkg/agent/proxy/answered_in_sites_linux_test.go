@@ -147,6 +147,7 @@ func TestEachManagerAProxyMakesServesUnderTheWindowsTheAgentHoldsOpen(t *testing
 			})
 			t.Run("a recording session's manager a replay reuses", func(t *testing.T) {
 				t.Setenv(provenswitch.Env, sw)
+				isolateGlobalSyncMock(t)
 				p, ap := answeringProxy(t, ipv4Dest(t, "127.0.0.1:50072"))
 				require.Nil(t, p.getMockManager())
 				require.NoError(t, p.Record(ctx, make(chan *models.Mock, 16), opts))

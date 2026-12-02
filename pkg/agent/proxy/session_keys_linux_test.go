@@ -53,6 +53,7 @@ func TestEachSessionsConnectionsAreTaggedUnderItsOwnKey(t *testing.T) {
 			t.Fatalf("the session's connection was served under key %p, want its session's, %p", got, s)
 		}
 	}
+	isolateGlobalSyncMock(t)
 	rec := models.NewLogKeySession()
 	if err := p.Record(models.WithLogKeySession(context.Background(), rec), make(chan *models.Mock, 4), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
 		t.Fatal(err)

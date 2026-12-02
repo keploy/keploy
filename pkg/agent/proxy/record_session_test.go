@@ -10,7 +10,6 @@ import (
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/config"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -23,9 +22,8 @@ import (
 // that never came, and its mock never reached the recording.
 func TestARecordingAfterAnotherStartsBeforeItsFirstRequest(t *testing.T) {
 	// The earlier recording's state, as its first request left it.
-	mgr := syncMock.Get()
+	mgr := isolateGlobalSyncMock(t)
 	mgr.SetFirstRequestSignaled()
-	t.Cleanup(func() { mgr.SetOutputChannel(nil) })
 
 	upstream := keepAliveHTTPUpstream(t)
 	cfg := config.New()
@@ -72,14 +70,8 @@ func TestARecordingAfterAnotherStartsBeforeItsFirstRequest(t *testing.T) {
 // one before. Still open, it held every leftover of the next recording's
 // requests, and kept in it, it was recorded there with them.
 func TestARequestInFlightAcrossAStopIsGivenUpAsTheNextRecordingStarts(t *testing.T) {
-	mgr := syncMock.Get()
+	mgr := isolateGlobalSyncMock(t)
 	mgr.StartRecordSession() // what an earlier test's recording left
-	t.Cleanup(func() {
-		// A new recording's holds session, then none: the stop's ask below
-		// is not left stopping the next test's holds.
-		mgr.SetOutputChannel(make(chan *models.Mock))
-		mgr.SetOutputChannel(nil)
-	})
 	inFlight := mgr.OpenWindow(time.Now().Add(-time.Second), nil)
 	t.Cleanup(inFlight.Close)
 
@@ -109,8 +101,7 @@ func TestARequestInFlightAcrossAStopIsGivenUpAsTheNextRecordingStarts(t *testing
 // so post-reconnect mocks reach the new recording instead of leaking onto the
 // previous session's dead channel.
 func TestARecordingAfterReconnectDeliversMocksFromAnExistingConnection(t *testing.T) {
-	mgr := syncMock.Get()
-	t.Cleanup(func() { mgr.SetOutputChannel(nil) })
+	isolateGlobalSyncMock(t)
 
 	upstream := keepAliveHTTPUpstream(t)
 	cfg := config.New()

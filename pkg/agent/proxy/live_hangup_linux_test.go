@@ -40,6 +40,7 @@ import (
 // to fill. The exchange its client left is not recorded: the client did not
 // take the answer.
 func TestALiveClientsHangUpMidAnswerReachesTheAppAndSettles(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, tc := range []struct {
 		name string
 		// again: the app writes once more after the client hung up.
@@ -102,6 +103,7 @@ func TestALiveClientsHangUpMidAnswerReachesTheAppAndSettles(t *testing.T) {
 // nothing: in a proven run, the flow that left its test not judged, the app
 // never learned its client had gone.
 func TestALiveClientsHangUpReachesTheAppThroughTheProxysChain(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, tc := range []struct {
 		name string
 		sync bool
@@ -155,6 +157,7 @@ func TestALiveClientsHangUpReachesTheAppThroughTheProxysChain(t *testing.T) {
 // good, and the settle's watchdog gave up on it, leaving the round not
 // judged.
 func TestALiveCallsAppDeafToItsClientsGoingDoesNotHoldTheTestsEnd(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, tc := range []struct {
 		name string
 		sync bool
@@ -170,6 +173,7 @@ func TestALiveCallsAppDeafToItsClientsGoingDoesNotHoldTheTestsEnd(t *testing.T) 
 // on the hang-up, and its telling, reach the call's tracked conn through the
 // wrappers the proxy puts around a live call (liveReader, treeRealConn).
 func TestALiveCallsAppDeafToItsClientsGoingDoesNotHoldTheTestsEndThroughTheProxysChain(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, tc := range []struct {
 		name       string
 		sync, real bool
@@ -273,6 +277,7 @@ func TestEachWrapperOfALiveCallGivesItsSocket(t *testing.T) {
 // hangs up before the answer's first byte. The app is told, as it would be
 // without keploy.
 func TestALiveClientsHangUpBeforeTheAnswerReachesTheApp(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, synchronous := range []bool{false, true} {
 		t.Run(fmt.Sprintf("synchronous %v", synchronous), func(t *testing.T) {
 			t.Parallel()
@@ -304,6 +309,7 @@ func TestALiveClientsHangUpBeforeTheAnswerReachesTheApp(t *testing.T) {
 // ends with no answer (a stale keep-alive), which here would be a second
 // side effect of a request its client gave up on.
 func TestALiveClientsHangUpBeforeTheAnswerIsNotSentAgain(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	for _, synchronous := range []bool{false, true} {
 		t.Run(fmt.Sprintf("synchronous %v", synchronous), func(t *testing.T) {
 			t.Parallel()

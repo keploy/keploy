@@ -29,7 +29,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/connseq"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -494,6 +493,7 @@ func TestHandleConnectionClosesTheTunnelWhenTheAppLeavesBeforeUsingIt(t *testing
 		_, _ = io.Copy(io.Discard, c)
 	}()
 
+	isolateGlobalSyncMock(t)
 	app, src := acceptedConn(t)
 	p := &Proxy{
 		logger:     zap.NewNop(),
@@ -505,7 +505,6 @@ func TestHandleConnectionClosesTheTunnelWhenTheAppLeavesBeforeUsingIt(t *testing
 		MC:              make(chan *models.Mock, 1),
 		OutgoingOptions: models.OutgoingOptions{DisableMysqlAutoDetect: true},
 	})
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	tunnel := predialedTo(t, p, src, corp.Addr().String())
 
 	req := "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"
@@ -610,6 +609,7 @@ func TestHandleConnectionNamesAContainerDestination(t *testing.T) {
 
 			cfg := config.New()
 			cfg.Agent.Mode = mode
+			isolateGlobalSyncMock(t)
 			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 			probe := ctxProbe{saw: make(chan probeSaw, 1)}
 			p.Integrations = map[integrations.IntegrationType]integrations.Integrations{"probe": probe}
@@ -619,7 +619,6 @@ func TestHandleConnectionNamesAContainerDestination(t *testing.T) {
 				if err := p.Record(context.Background(), make(chan *models.Mock, 16), opts); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			} else {
 				// Mock can fail last, at its nsswitch setup (root's), with
 				// the session already set up.
@@ -701,10 +700,10 @@ func TestContainerKeysStartOnlyUnderTheSwitch(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 
+			isolateGlobalSyncMock(t)
 			cfg := config.New()
 			p := New(zap.NewNop(), fakeDestInfo{}, cfg)
 			p.bindContainerKeys(ctx)
-			t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			sessions := map[string]func(){
 				"Record": func() {
 					_ = p.Record(ctx, make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true})
@@ -1286,14 +1285,8 @@ func goroutineID() uint64 {
 // So is a start that cannot listen.
 func TestTheProxyListenersStartIsAStageOfTheAgentsStart(t *testing.T) {
 	t.Run("it listens", func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		begun := recordBootWork(t)
-		// The shutdown closes the shared mock manager's channel: a new one,
-		// then none, for the next test.
-		mgr := syncMock.Get()
-		t.Cleanup(func() {
-			mgr.SetOutputChannel(make(chan *models.Mock))
-			mgr.SetOutputChannel(nil)
-		})
 		p := &Proxy{logger: zap.NewNop()}
 		ctx, cancel := context.WithCancel(context.Background())
 		readyChan := make(chan error, 1)
