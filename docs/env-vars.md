@@ -13,8 +13,9 @@ invocation that shell spawns.
 
 Viper also binds config keys with the prefix `KEPLOY_` (`AutomaticEnv`
 in `cli/provider/cmd.go`). A flat key such as `appName` is
-`KEPLOY_APPNAME`, and `inCi` is `KEPLOY_INCI`. An explicit flag still
-wins over that binding. Those keys are the fields of `keploy.yml`.
+`KEPLOY_APPNAME`. An explicit flag still wins over that binding. Those
+keys are the fields of `keploy.yml`. A deleted key is not one of them:
+`KEPLOY_INCI` is listed under removed names below.
 The sections below list variables the process reads with `os.Getenv`
 on top of that binding, plus names that are still recognised only so
 a stale value can warn.
@@ -276,12 +277,10 @@ set (`config.RecordBuffer`, resolved in `cli/provider/cmd.go`):
 ### PostgreSQL v3 time-slice fallback
 
 `disablePgTimeSliceCohort: true` in `keploy.yml` turns the fallback off
-for the project. The config comments also name
-`KEPLOY_PG_V3_TIMESLICE_COHORT=0` as the process-wide equivalent. This
-tree has no `os.Getenv` of that name; the field that is read is
-`disablePgTimeSliceCohort`. Either one off is enough, and under
-`KEPLOY_PROVEN=1` the fallback serves only the recording of the live
-values (`config/config.go`).
+for the project. That is the setting replay reads (`config/config.go`).
+`KEPLOY_PG_V3_TIMESLICE_COHORT` is not read; see removed names below.
+Under `KEPLOY_PROVEN=1` the fallback, when it is left on, serves only
+the recording of the live values.
 
 `~~KEPLOY_PG_NULL~~` is a legacy on-disk sentinel for SQL NULL in old
 Postgres recordings (`pkg/models/postgres_v3_cell.go`). It is not an
@@ -491,6 +490,7 @@ Do not set them.
 | `KEPLOY_AGENT_READY_TIMEOUT` | Nothing reads it. If it is set, keploy warns that the wait follows the agent's start progress instead of a wall-clock timeout (`cli/provider/agent_ready.go`). |
 | `KEPLOY_NEW_RELAY` | Removed. If it is set, the proxy warns and ignores it. A stale value does not select an old parser. To skip parsing, use `KEPLOY_DISABLE_PARSING=1` (`pkg/agent/proxy/proxy.go`). |
 | `KEPLOY_INCI` | Deleted config key `inCi`. Under the proven switch a value from the environment is ignored and named once. Nothing reads it (`cli/provider/deleted.go`). |
+| `KEPLOY_PG_V3_TIMESLICE_COHORT` | Old comments called `=0` a process-wide off switch for the PostgreSQL v3 time-slice fallback. Nothing reads the name, so setting it leaves the fallback on. Set `disablePgTimeSliceCohort: true` in `keploy.yml`. |
 
 ## Names that are not environment variables
 

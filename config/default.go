@@ -195,7 +195,6 @@ disableMysqlEndpointDrift: false
 # time-slice fallback, which checks only how many parameters it has and
 # their formats). Set to true to make such a query a miss instead, when a
 # query recorded with other values could get another call's rows.
-# KEPLOY_PG_V3_TIMESLICE_COHORT=0 turns it off too; either one does.
 disablePgTimeSliceCohort: false
 disableMapping: false
 mock:
