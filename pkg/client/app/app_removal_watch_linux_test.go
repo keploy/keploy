@@ -325,4 +325,110 @@ func TestDockerRunWaitsForRmContainerRemoval(t *testing.T) {
 			t.Fatal("App.Run hung when daemon did not answer ContainerWait")
 		}
 	})
+
+	t.Run("handed-off removal watch skips pre-stop wait and stays armed for agent teardown", func(t *testing.T) {
+		prevWait := appRemovalWaitBudget
+		appRemovalWaitBudget = 5 * time.Second
+		t.Cleanup(func() { appRemovalWaitBudget = prevWait })
+
+		dir := t.TempDir()
+		started := filepath.Join(dir, "started")
+		exited := filepath.Join(dir, "exited")
+		writeFakeDockerCLI(t, dir, started, exited)
+
+		dc := &removalWatchDocker{
+			watchCalled:    make(chan container.WaitCondition, 4),
+			exitedInspects: make(chan struct{}, 8),
+			removed:        make(chan container.WaitResponse, 1),
+		}
+		a := NewApp(zap.NewNop(), "docker run --rm --name app-handoff-test busybox:1.37", dc, models.SetupOptions{
+			Container:   "app-handoff-test",
+			CommandType: string(utils.DockerRun),
+		})
+		var (
+			handedMu sync.Mutex
+			handed   []*docker.RemovalWatch
+		)
+		a.SetOnAppRemovalWatch(func(w *docker.RemovalWatch) bool {
+			handedMu.Lock()
+			handed = append(handed, w)
+			handedMu.Unlock()
+			return true
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan models.AppError, 1)
+		go func() { done <- a.Run(ctx) }()
+
+		deadline := time.After(5 * time.Second)
+		for {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			select {
+			case appErr := <-done:
+				t.Fatalf("App.Run exited before fake docker started: %+v", appErr)
+			case <-deadline:
+				t.Fatal("timed out waiting for fake docker to start")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+
+		dc.exited.Store(true)
+		start := time.Now()
+		cancel()
+
+		select {
+		case cond := <-dc.watchCalled:
+			if cond != container.WaitConditionRemoved {
+				t.Fatalf("ContainerWait condition = %q, want %q", cond, container.WaitConditionRemoved)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("App.Run did not subscribe to ContainerWait(removed) on cancel")
+		}
+
+		// dc.removed is NOT sent yet (simulating a shared-PID-ns app that
+		// cannot finish removal until the agent stops). With
+		// appRemovalWaitBudget=5s and waitTillExit taking ~2s, returning
+		// within 4s proves App.Run skipped the pre-stop appRemoval.Wait
+		// instead of burning appRemovalWaitBudget.
+		select {
+		case appErr := <-done:
+			if appErr.AppErrorType != models.ErrCtxCanceled {
+				t.Fatalf("App.Run error type = %v (err=%v), want ErrCtxCanceled", appErr.AppErrorType, appErr.Err)
+			}
+			if elapsed := time.Since(start); elapsed >= 4*time.Second {
+				t.Fatalf("App.Run took %v with handed-off watch; appears to have burned appRemovalWaitBudget", elapsed)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("App.Run waited on handed-off appRemoval instead of letting agent teardown wait")
+		}
+
+		handedMu.Lock()
+		watches := append([]*docker.RemovalWatch(nil), handed...)
+		handedMu.Unlock()
+		if len(watches) != 1 || watches[0] == nil {
+			t.Fatalf("handed-off watches = %d, want 1", len(watches))
+		}
+
+		// The handed-off watch must still be armed: calling Wait now (as
+		// startAgent's docker teardown does after stopping the agent) must
+		// block until dc.removed fires.
+		waitDone := make(chan struct{})
+		go func() {
+			watches[0].Wait(context.Background(), zap.NewNop())
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+			t.Fatal("handed-off RemovalWatch.Wait returned before engine reported container removal")
+		case <-time.After(150 * time.Millisecond):
+		}
+		dc.removed <- container.WaitResponse{}
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handed-off RemovalWatch.Wait did not return after engine reported container removal")
+		}
+	})
 }

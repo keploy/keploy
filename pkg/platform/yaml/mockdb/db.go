@@ -1210,7 +1210,7 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 			if hasMapperForKind(mock.Kind) {
 				return fmt.Errorf("%w: mockdb: kind %q has a registered MockYAMLMapper but the json format cannot encode it; record with storageFormat yaml", errMapperEncode, mock.Kind)
 			}
-			return fmt.Errorf("%w (json): unsupported mock kind %q", models.ErrMockEncode, mock.Kind)
+			return fmt.Errorf("%w (json): %w: %q", models.ErrMockEncode, models.ErrMockInvalidKind, mock.Kind)
 		}
 		if err := json.NewEncoder(buf).Encode(jsonDoc); err != nil {
 			return fmt.Errorf("failed to encode mock json: %w", err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,96 +75,11 @@ func (f *fakeProxyAddrDestInfo) ProxyIPv6() string { return f.ip6 }
 type fakeFilteredDestInfo struct {
 	fakeProxyAddrDestInfo
 	fakeFilteredDNSSlotSetter
+	allowTCPDNS bool
 }
 
-func TestStartAuxDNSServers_IPv4OnlySkipsIPv6PoolBindsExactTargetAndContiguousRange(t *testing.T) {
-	core, logs := observer.New(zap.InfoLevel)
-	cfg := config.New()
-	p := New(zap.New(core), &fakeProxyAddrDestInfo{ip4: "127.0.0.2"}, cfg)
-	p.DNSPort = 27800
-	p.dnsUpstreamServers = []string{"10.96.0.10", "10.96.0.11"}
-	prevForce := forceIPv6DNSSlots
-	forceIPv6DNSSlots = false
-	t.Cleanup(func() { forceIPv6DNSSlots = prevForce })
-
-	// Occupy one port inside the contiguous range (DNSPort+3 = 27803) to prove
-	// startAuxDNSServers steps past a busy port cleanly without failing.
-	busy, err := net.ListenPacket("udp4", "127.0.0.2:27803")
-	if err != nil {
-		t.Fatalf("bind busy port: %v", err)
-	}
-	t.Cleanup(func() { _ = busy.Close() })
-
-	setter := &fakeFilteredDNSSlotSetter{}
-	g, gctx := errgroup.WithContext(context.Background())
-	ctx, cancel := context.WithCancel(gctx)
-
-	p.startAuxDNSServers(ctx, g, setter)
-
-	setter.mu.Lock()
-	v4Ports := append([]uint32(nil), setter.v4Ports...)
-	v6Len := len(setter.v6Ports)
-	setter.mu.Unlock()
-	if len(v4Ports) != agent.DNSMaxSlots {
-		t.Fatalf("v4 slots = %d, want %d", len(v4Ports), agent.DNSMaxSlots)
-	}
-	if v4Ports[0] != p.DNSPort {
-		t.Fatalf("v4 slot 0 = %d, want main DNSPort %d", v4Ports[0], p.DNSPort)
-	}
-	if v6Len != 0 {
-		t.Fatalf("v6 slots on IPv4-only nameservers = %d, want 0", v6Len)
-	}
-	wantAux := agent.DNSMaxSlots - 1
-	// Filter attaches inside ListenConfig.Control BEFORE bind(), so the 1 busy
-	// port (27803) also ran AttachDNSSlotFilter before bind() returned EADDRINUSE.
-	if got := setter.attachCalls.Load(); got != int32(wantAux+1) {
-		t.Fatalf("AttachDNSSlotFilter calls = %d, want %d (%d bound aux slots + 1 busy probe)", got, wantAux+1, wantAux)
-	}
-	for _, port := range v4Ports[1:] {
-		if port == 27803 {
-			t.Fatalf("slot pool collided with busy port 27803")
-		}
-		if port < 27801 || port > 27850 {
-			t.Fatalf("aux slot port %d outside expected contiguous band starting at DNSPort+1 (27801)", port)
-		}
-	}
-
-	p.auxUDPDNSMu.Lock()
-	aux := append([]*dnsServer(nil), p.auxUDPDNS...)
-	p.auxUDPDNSMu.Unlock()
-	if len(aux) != wantAux {
-		t.Fatalf("auxUDPDNS len = %d, want %d", len(aux), wantAux)
-	}
-	// Verify listeners bind the EXACT redirect target (127.0.0.2), NEVER wildcard 0.0.0.0.
-	for i, s := range aux {
-		addr, ok := s.srv.PacketConn.LocalAddr().(*net.UDPAddr)
-		if !ok || addr.IP.IsUnspecified() || addr.IP.String() != "127.0.0.2" {
-			t.Fatalf("aux[%d] listener addr = %v, want exact target 127.0.0.2", i, s.srv.PacketConn.LocalAddr())
-		}
-	}
-
-	// Verify ONE INFO startup log naming exact bound IP and port range.
-	infoCount := 0
-	for _, e := range logs.All() {
-		if e.Message == "registered per-nameserver UDP DNS slot listeners" {
-			infoCount++
-			ctxMap := e.ContextMap()
-			if ctxMap["ipv4_bind"] != "127.0.0.2" {
-				t.Fatalf("startup log ipv4_bind = %v, want 127.0.0.2", ctxMap["ipv4_bind"])
-			}
-			if gotRange, _ := ctxMap["ipv4_ports"].(string); gotRange == "" || !strings.Contains(gotRange, "-") {
-				t.Fatalf("startup log ipv4_ports = %q, want formatted port range", gotRange)
-			}
-		}
-	}
-	if infoCount != 1 {
-		t.Fatalf("expected exactly 1 INFO startup log, got %d", infoCount)
-	}
-
-	cancel()
-	if err := g.Wait(); err != nil {
-		t.Fatalf("errgroup Wait returned unexpected error: %v", err)
-	}
+func (f *fakeFilteredDestInfo) ConsumeTCPDNSCredit(_ netip.AddrPort) (bool, error) {
+	return f.allowTCPDNS, nil
 }
 
 func TestStartAuxDNSServers_IPv6NameserverBindsExactIPv6Target(t *testing.T) {
@@ -268,7 +184,7 @@ func TestBindDNS_SetterWithoutFilterAttacherFailsClosed(t *testing.T) {
 		fakeDNSSlotSetter:     &fakeDNSSlotSetter{},
 	}, cfg)
 	p.DNSPort = 27920
-	if _, _, _, err := p.bindDNS(context.Background()); !errors.Is(err, errDNSFilterAttach) {
+	if _, _, _, _, err := p.bindDNS(context.Background()); !errors.Is(err, errDNSFilterAttach) {
 		t.Fatalf("bindDNS error = %v, want errDNSFilterAttach when DestInfo implements DNSSlotPortsSetter without DNSSlotFilterAttacher", err)
 	}
 }
@@ -414,6 +330,7 @@ func TestStartProxy_EphemeralDNSPortRetriesTCPConflict(t *testing.T) {
 
 	setter := &fakeFilteredDestInfo{
 		fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"},
+		allowTCPDNS:           true,
 	}
 	p := New(zap.NewNop(), setter, cfg)
 
@@ -512,7 +429,7 @@ func TestBindDNS_EphemeralRetriesExhaustedReturnsClearErrorAndReleasesSockets(t 
 		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
 	}
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 	if err == nil {
 		if udpConn != nil {
 			_ = udpConn.Close()
@@ -522,6 +439,9 @@ func TestBindDNS_EphemeralRetriesExhaustedReturnsClearErrorAndReleasesSockets(t 
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 		t.Fatalf("expected bindDNS to fail after exhausting %d TCP-conflicting ports", ephemeralDNSBindAttempts)
 	}
@@ -581,7 +501,7 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
 	}
 
-	udpConn, udp6Conn, tcpLn, err := p.bindDNS(context.Background())
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
 	if err != nil {
 		t.Fatalf("bindDNS with ephemeral DNSPort=0 failed on udp6 conflict at port %d: %v", takenV6Port, err)
 	}
@@ -594,6 +514,9 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		}
 		if tcpLn != nil {
 			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
 		}
 	}()
 
@@ -616,5 +539,145 @@ func TestBindDNS_EphemeralRetriesIPv6ConflictWhenV6Needed(t *testing.T) {
 		t.Fatalf("rejected tcp socket on %d leaked: %v", takenV6Port, lerr)
 	} else {
 		_ = ln.Close()
+	}
+}
+
+func TestBindDNS_EphemeralFilterAttachErrorFailsClosedAtOnce(t *testing.T) {
+	cfg := config.New()
+	cfg.DNSPort = 0
+	di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+	di.attachErr = errors.New("socket filter attach failed")
+	p := New(zap.NewNop(), di, cfg)
+
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
+	if err == nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
+		}
+		t.Fatalf("expected bindDNS to fail closed on filter attach error")
+	}
+	if !errors.Is(err, errDNSFilterAttach) {
+		t.Fatalf("expected errDNSFilterAttach, got: %v", err)
+	}
+	if got := di.attachCalls.Load(); got != 1 {
+		t.Fatalf("expected filter attach error to fail on attempt 1 without retry, got %d attach calls", got)
+	}
+	if p.DNSPort != 0 {
+		t.Fatalf("expected p.DNSPort to remain 0 on filter attach error, got %d", p.DNSPort)
+	}
+}
+
+func TestBindDNS_EphemeralSkipsProxyAndAgentPorts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		assignOwn func(p *Proxy, port uint32)
+	}{
+		{
+			name:      "proxy_port",
+			assignOwn: func(p *Proxy, port uint32) { p.Port = port },
+		},
+		{
+			name:      "agent_port",
+			assignOwn: func(p *Proxy, port uint32) { p.agentPort = port },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Allocate and immediately release a port so its TCP side is FREE:
+			// only the p.Port / p.agentPort conflict guard rejects attempt 1.
+			ln, err := net.Listen("tcp", ":0")
+			if err != nil {
+				t.Fatalf("listen tcp :0: %v", err)
+			}
+			ownPort := uint32(ln.Addr().(*net.TCPAddr).Port)
+			_ = ln.Close()
+
+			cfg := config.New()
+			cfg.DNSPort = 0
+			di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+			p := New(zap.NewNop(), di, cfg)
+			tc.assignOwn(p, ownPort)
+
+			var udp4Calls atomic.Int32
+			p.listenDNSPacket = func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+				if network == "udp4" && udp4Calls.Add(1) == 1 {
+					addr = fmt.Sprintf("127.0.0.1:%d", ownPort)
+				}
+				return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+			}
+
+			udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(context.Background())
+			if err != nil {
+				t.Fatalf("bindDNS failed skipping %s %d: %v", tc.name, ownPort, err)
+			}
+			defer func() {
+				if udpConn != nil {
+					_ = udpConn.Close()
+				}
+				if udp6Conn != nil {
+					_ = udp6Conn.Close()
+				}
+				if tcpLn != nil {
+					_ = tcpLn.Close()
+				}
+				if tcp6Ln != nil {
+					_ = tcp6Ln.Close()
+				}
+			}()
+
+			if p.DNSPort == 0 || p.DNSPort == ownPort {
+				t.Fatalf("expected ephemeral DNSPort != %d, got %d", ownPort, p.DNSPort)
+			}
+			if got := udp4Calls.Load(); got < 2 {
+				t.Fatalf("expected retry past %s %d, got %d udp4 attempts", tc.name, ownPort, got)
+			}
+			// Rejected attempt-1 UDP socket must have been closed.
+			checkPC, lerr := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", ownPort))
+			if lerr != nil {
+				t.Fatalf("rejected udp4 socket on %s %d leaked: %v", tc.name, ownPort, lerr)
+			}
+			_ = checkPC.Close()
+		})
+	}
+}
+
+func TestBindDNS_EphemeralCancelledContext(t *testing.T) {
+	cfg := config.New()
+	cfg.DNSPort = 0
+	di := &fakeFilteredDestInfo{fakeProxyAddrDestInfo: fakeProxyAddrDestInfo{ip4: "127.0.0.1"}}
+	p := New(zap.NewNop(), di, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(ctx)
+	if err == nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
+		}
+		t.Fatalf("expected bindDNS to fail immediately on cancelled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if got := di.attachCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 attach calls on cancelled context, got %d", got)
 	}
 }

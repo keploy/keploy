@@ -451,14 +451,19 @@ type Proxy struct {
 	unansweredForwardLogged *lru.Expirable[string, bool] // keyed by generateCacheKey
 
 	// The DNS servers, set by startDNSServers before anything serves or
-	// stops them. udpDNS (exact IPv4 target, slot 0) and udp6DNS (exact IPv6
-	// target with IPV6_V6ONLY=1, IPv6 slot 0) serve DNSPort, and auxUDPDNS
-	// holds the 15 auxiliary IPv4 slot listeners (DNSPort+1..DNSPort+15) plus
-	// 15 auxiliary IPv6 slot listeners (DNSPort+16..DNSPort+30) when IPv6
-	// nameservers are configured, all filtered by SO_ATTACH_BPF before bind().
-	tcpDNS, udpDNS, udp6DNS *dnsServer
-	auxUDPDNSMu             sync.Mutex
-	auxUDPDNS               []*dnsServer
+	// stops them. On Linux, tcpDNS/udpDNS (exact IPv4 target, slot 0) and
+	// tcp6DNS/udp6DNS (exact IPv6 target with IPV6_V6ONLY=1, IPv6 slot 0)
+	// serve DNSPort; on non-Linux, tcpDNS binds the dual-stack wildcard
+	// ":DNSPort" and tcp6DNS is nil. auxUDPDNS holds the 15 auxiliary IPv4
+	// slot listeners (DNSPort+1..DNSPort+15) plus 15 auxiliary IPv6 slot
+	// listeners (DNSPort+16..DNSPort+30) when IPv6 nameservers are
+	// configured, all filtered by SO_ATTACH_BPF before bind().
+	tcpDNS, tcp6DNS, udpDNS, udp6DNS *dnsServer
+	auxUDPDNSMu                      sync.Mutex
+	auxUDPDNS                        []*dnsServer
+	rejectedTCPDNSConns              atomic.Uint64
+	rejectedTCPDNSMu                 sync.Mutex
+	rejectedTCPDNSPeers              *lru.Expirable[string, struct{}]
 	// listenDNSPacket overrides listenFilteredDNSPacket when non-nil (tests only).
 	listenDNSPacket func(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error)
 

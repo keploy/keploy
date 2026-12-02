@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -62,10 +64,13 @@ type Fault struct {
 	// it) ends the hold at the application's FIN, unless its socket says
 	// that FIN was in before the answer was written.
 	AppEndedFirst bool `json:"app_ended_first,omitempty" yaml:"app_ended_first,omitempty" bson:"app_ended_first,omitempty"`
-	// OpenAtStop, for timeout: the call was still waiting for its first answer
-	// byte when the recording ended (the stop, or the application's own exit),
-	// so no answer was ever seen. Replay holds the connection until the
-	// application closes it or the run ends.
+	// OpenAtStop, for timeout: the call was still waiting for its answer when
+	// the recording ended (the stop, or the application's own exit): for its
+	// first byte, or, with AfterHead, for the rest of an answer whose head
+	// (and BodyBytes of its body) the upstream had sent and was holding the
+	// rest of (a long-poll that answers its head at once). Replay sends what
+	// was sent and holds the connection until the application closes it or
+	// the run ends.
 	OpenAtStop bool `json:"open_at_stop,omitempty" yaml:"open_at_stop,omitempty" bson:"open_at_stop,omitempty"`
 	// Delay, for a delay, is how long the whole answer is held before it is
 	// sent, bounded by the run. Only a delay takes one.
@@ -187,9 +192,6 @@ func (f *Fault) Validate() error {
 		if f.Kind != FaultTimeout {
 			return fmt.Errorf("fault %s with open_at_stop: only kind timeout takes it", f.Kind)
 		}
-		if f.AfterHead {
-			return fmt.Errorf("fault timeout with open_at_stop and after_head: open_at_stop marks a call that had no answer byte yet")
-		}
 		if f.AppEndedFirst {
 			return fmt.Errorf("fault timeout with open_at_stop and app_ended_first: the recording's end cut the call, not the application giving up")
 		}
@@ -220,6 +222,9 @@ func (f *Fault) String() string {
 	case FaultEOF:
 		return "upstream closed with no answer"
 	case FaultTimeout:
+		if f.AfterHead && f.OpenAtStop {
+			return "open when the recording stopped: upstream sent " + sent + ", held until the application closed"
+		}
 		if f.AfterHead {
 			return "upstream sent " + sent + ", then nothing until the application closed"
 		}
@@ -340,6 +345,19 @@ func (m *Mock) ValidateFault() error {
 		}
 		if m.Spec.Fault.Kind != FaultTimeout || !m.Spec.Fault.OpenAtStop {
 			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+		}
+		if m.Spec.Fault.AfterHead {
+			if !HTTP2AfterHeadFaultEnacted() {
+				// Older integrations' HTTP/2 mock server holds a stream with no
+				// answer only; it sends no recorded HEADERS before the hold.
+				return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this keploy cannot enact HTTP/2 open_at_stop after_head holds (an older integrations): skipped, not served as a no-head hold; upgrade keploy", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+			}
+			if m.Spec.Fault.Chunked {
+				return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; HTTP/2 has no chunked transfer encoding", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+			}
+			if err := m.validateHTTP2AfterHeadFault(); err != nil {
+				return fmt.Errorf("mock %q: %w", m.Name, err)
+			}
 		}
 	case GRPC_EXPORT:
 		if !FaultEnacted(GRPC_EXPORT) {
@@ -471,6 +489,102 @@ func FaultEnacted(kind Kind) bool {
 	}
 	_, ok := faultEnactors.Load(kind)
 	return ok
+}
+
+// http2AfterHeadEnactorKey is stored in faultEnactors once this build's HTTP/2
+// mock server registers support for open_at_stop after_head holds. Older
+// integrations binaries never call RegisterHTTP2AfterHeadFaultEnactor, so
+// Mock.ValidateFault fails closed with ErrFaultUnsupported rather than letting
+// an older replay serve an after_head mock as a no-head hold.
+const http2AfterHeadEnactorKey Kind = "http2:after_head"
+
+// RegisterHTTP2AfterHeadFaultEnactor declares that this build's HTTP/2 mock
+// server enacts open_at_stop after_head holds (emitting the recorded HEADERS
+// and any recorded partial body bytes without END_STREAM before holding).
+func RegisterHTTP2AfterHeadFaultEnactor() { faultEnactors.Store(http2AfterHeadEnactorKey, true) }
+
+// UnregisterHTTP2AfterHeadFaultEnactor undoes RegisterHTTP2AfterHeadFaultEnactor
+// for tests covering builds paired with an older integrations package.
+func UnregisterHTTP2AfterHeadFaultEnactor() { faultEnactors.Delete(http2AfterHeadEnactorKey) }
+
+// HTTP2AfterHeadFaultEnacted reports whether this build's HTTP/2 mock server
+// enacts open_at_stop after_head holds.
+func HTTP2AfterHeadFaultEnacted() bool {
+	_, ok := faultEnactors.Load(http2AfterHeadEnactorKey)
+	return ok
+}
+
+// isGRPCContentType reports whether ct identifies gRPC framing
+// ("application/grpc" or "application/grpc+...", ignoring case, surrounding
+// whitespace, and ";"-parameters; deliberately excluding "application/grpc-web").
+func isGRPCContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return ct == "application/grpc" || strings.HasPrefix(ct, "application/grpc+")
+}
+
+// validateHTTP2AfterHeadFault validates the recorded HTTP/2 head and optional
+// partial body bytes on an open_at_stop after_head mock, matching the replay
+// server's contract so malformed mocks fail closed on load.
+func (m *Mock) validateHTTP2AfterHeadFault() error {
+	f := m.Spec.Fault
+	resp := m.Spec.HTTP2Resp
+	if resp == nil || resp.StatusCode < 200 || resp.StatusCode > 599 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head requires a recorded response head with status 200-599")
+	}
+	if resp.StatusCode == 204 || resp.StatusCode == 304 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head cannot hold a body stream after status %d", resp.StatusCode)
+	}
+	if m.Spec.HTTP2Req != nil {
+		method := string(m.Spec.HTTP2Req.Method)
+		if strings.EqualFold(method, "HEAD") || strings.EqualFold(method, "CONNECT") {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head cannot hold a body stream for %s requests", method)
+		}
+		for k, v := range m.Spec.HTTP2Req.Headers {
+			if strings.EqualFold(k, "content-type") && isGRPCContentType(v) {
+				return fmt.Errorf("HTTP/2 open_at_stop after_head rejects gRPC request content-type %q", v)
+			}
+		}
+	}
+	for k, v := range resp.Headers {
+		if strings.EqualFold(k, "content-type") && isGRPCContentType(v) {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head rejects gRPC response content-type %q", v)
+		}
+	}
+	if len(resp.Trailers) > 0 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head cannot carry response trailers")
+	}
+	if f.BodyBytes < 0 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head body_bytes %d cannot be negative", f.BodyBytes)
+	}
+	if f.BodyBytes > int64(len(resp.Body)) {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head declares %d body_bytes but recorded body holds %d", f.BodyBytes, len(resp.Body))
+	}
+	if f.BodyBytes == 0 && len(resp.Body) > 0 {
+		return fmt.Errorf("HTTP/2 open_at_stop after_head with body_bytes 0 must carry zero recorded body bytes, got %d", len(resp.Body))
+	}
+	var seenCL bool
+	var clVal int64
+	for k, v := range resp.Headers {
+		if !strings.EqualFold(k, "content-length") {
+			continue
+		}
+		cl, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || cl <= 0 {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head has non-positive or invalid Content-Length %q", v)
+		}
+		if seenCL && cl != clVal {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head has conflicting Content-Length headers (%d vs %d)", clVal, cl)
+		}
+		seenCL = true
+		clVal = cl
+		if f.BodyBytes >= cl {
+			return fmt.Errorf("HTTP/2 open_at_stop after_head body_bytes %d meets or exceeds Content-Length %d", f.BodyBytes, cl)
+		}
+	}
+	return nil
 }
 
 // GRPCString is String for a gRPC call's fault, counted in messages:

@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/volume"
 	"go.keploy.io/server/v3/pkg/platform/engine"
@@ -84,26 +87,201 @@ type VolumeRemover interface {
 	VolumeRemove(ctx context.Context, volumeID string, force bool) error
 }
 
+// runVolumeHolderInspector is the subset of the container engine API that
+// RemoveRunVolumes uses when a volume removal is refused as in use: list
+// containers mounting the volume, verify whether every holder belongs to this
+// run (the agent container or an AutoRemove container sharing its PID/network
+// namespace), and wait for those run-owned holders to finish removal before
+// retrying within ctx.
+type runVolumeHolderInspector interface {
+	ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error)
+	ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error)
+	ContainerWait(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error)
+}
+
+const (
+	// maxUnlistedVolumeRetries bounds retries of a Conflict when ContainerList
+	// returns 0 holders (the brief window after Docker removes a container from
+	// its list while finishing its volume unmount).
+	maxUnlistedVolumeRetries = 10
+	// maxHolderWaitAttempts caps repeated ContainerWait calls on the same
+	// holder ID so a misbehaving engine cannot spin indefinitely.
+	maxHolderWaitAttempts = 3
+)
+
+// unlistedVolumeRetryDelay is the pause between retries when a volume is in
+// use with no listed holders yet; a var so unit tests keep fast execution.
+var unlistedVolumeRetryDelay = 50 * time.Millisecond
+
 // RemoveRunVolumes removes a run's own volumes once its agent's container is
 // gone. Never forced: the engine refuses to remove a volume a container still
-// mounts (an application container a run's own `docker run` keeps, without
-// --rm), and that one is left for SweepRunVolumes. A volume left because ctx
-// ended before the engine answered (keploy's bound on its daemon's answers)
-// stays on the host until a later docker-mode run removes it: it is said at
-// WARN, with its name and the command that removes it.
-func RemoveRunVolumes(ctx context.Context, logger *zap.Logger, api VolumeRemover, agentContainer string) {
+// mounts (an application container run without --rm, or another container).
+// When the engine refuses with Conflict (in use) and api supports container
+// inspection, RemoveRunVolumes checks the mounting containers: if every holder
+// is a --rm container of this run (sharing the agent's PID/network namespace),
+// it waits for their removal and retries within ctx. Any volume still left at
+// the end is reported at WARN with its name and the exact removal command,
+// never silently dropped at DEBUG.
+func RemoveRunVolumes(ctx context.Context, logger *zap.Logger, api VolumeRemover, agentContainer string, agentIDs ...string) {
 	for _, base := range runVolumeBases() {
 		name := RunVolumeFor(base, agentContainer)
-		if err := api.VolumeRemove(ctx, name, false); err != nil {
-			if ctx.Err() != nil {
-				logger.Warn("Could not remove the run's volume: the container engine's daemon did not answer within keploy's bound. Remove it once no container mounts it: "+engine.Active().CLI+" volume rm "+name,
-					zap.String("volume", name), zap.NamedError("cause", context.Cause(ctx)), zap.Error(err))
-				continue
+		removeOneRunVolume(ctx, logger, api, agentContainer, agentIDs, name)
+	}
+}
+
+func removeOneRunVolume(ctx context.Context, logger *zap.Logger, api VolumeRemover, agentContainer string, agentIDs []string, name string) {
+	err := api.VolumeRemove(ctx, name, false)
+	if err == nil || isNotFoundErr(err) {
+		return
+	}
+	if ctx.Err() == nil && isVolumeInUseErr(err) {
+		if inspector, ok := api.(runVolumeHolderInspector); ok {
+			err = waitHoldersAndRetryVolumeRemove(ctx, api, inspector, agentContainer, agentIDs, name, err)
+			if err == nil || isNotFoundErr(err) {
+				return
 			}
-			logger.Debug("left the run's volume; a later docker-mode run removes it once no container mounts it",
-				zap.String("volume", name), zap.Error(err))
 		}
 	}
+	if ctx.Err() != nil {
+		logger.Warn("Could not remove the run's volume: the container engine's daemon did not answer within keploy's bound. Remove it once no container mounts it: "+engine.Active().CLI+" volume rm "+name,
+			zap.String("volume", name), zap.NamedError("cause", context.Cause(ctx)), zap.Error(err))
+		return
+	}
+	if isVolumeInUseErr(err) {
+		logger.Warn("Could not remove the run's volume; a container still mounts it (a later docker-mode run sweeps it once unmounted). Remove it manually once no container mounts it: "+engine.Active().CLI+" volume rm "+name,
+			zap.String("volume", name), zap.Error(err))
+		return
+	}
+	logger.Warn("Could not remove the run's volume (a later docker-mode run sweeps it once removable). Remove it manually: "+engine.Active().CLI+" volume rm "+name,
+		zap.String("volume", name), zap.Error(err))
+}
+
+func waitHoldersAndRetryVolumeRemove(ctx context.Context, api VolumeRemover, inspector runVolumeHolderInspector, agentContainer string, agentIDs []string, name string, lastErr error) error {
+	unlistedRetries := 0
+	waited := make(map[string]int)
+	for ctx.Err() == nil {
+		args := filters.NewArgs(filters.Arg("volume", name))
+		holders, lerr := inspector.ContainerList(ctx, container.ListOptions{All: true, Filters: args})
+		if lerr != nil {
+			return lastErr
+		}
+		if len(holders) == 0 {
+			if unlistedRetries >= maxUnlistedVolumeRetries {
+				return lastErr
+			}
+			unlistedRetries++
+			timer := time.NewTimer(unlistedVolumeRetryDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return lastErr
+			}
+			lastErr = api.VolumeRemove(ctx, name, false)
+			if lastErr == nil || isNotFoundErr(lastErr) {
+				return nil
+			}
+			if !isVolumeInUseErr(lastErr) {
+				return lastErr
+			}
+			continue
+		}
+		unlistedRetries = 0
+		var runHolders []string
+		for _, h := range holders {
+			info, ierr := inspector.ContainerInspect(ctx, h.ID)
+			if isNotFoundErr(ierr) {
+				continue
+			}
+			if ierr != nil {
+				return lastErr
+			}
+			if !containerBelongsToRun(info, agentContainer, agentIDs) {
+				return lastErr
+			}
+			// A non---rm (--rm=false) container will never be auto-removed by
+			// the engine, so waiting on WaitConditionRemoved would burn ctx.
+			if info.HostConfig != nil && !info.HostConfig.AutoRemove {
+				return lastErr
+			}
+			runHolders = append(runHolders, h.ID)
+		}
+		for _, id := range runHolders {
+			waited[id]++
+			if waited[id] > maxHolderWaitAttempts {
+				return lastErr
+			}
+			said, failed := inspector.ContainerWait(ctx, id, container.WaitConditionRemoved)
+			select {
+			case <-said:
+			case werr := <-failed:
+				if werr != nil && !isNotFoundErr(werr) {
+					return lastErr
+				}
+			case <-ctx.Done():
+				return lastErr
+			}
+		}
+		lastErr = api.VolumeRemove(ctx, name, false)
+		if lastErr == nil || isNotFoundErr(lastErr) {
+			return nil
+		}
+		if !isVolumeInUseErr(lastErr) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func containerBelongsToRun(info container.InspectResponse, agentContainer string, agentIDs []string) bool {
+	if agentContainer == "" && len(agentIDs) == 0 {
+		return false
+	}
+	if info.ContainerJSONBase != nil {
+		if agentContainer != "" && strings.TrimPrefix(info.Name, "/") == agentContainer {
+			return true
+		}
+		for _, id := range agentIDs {
+			if id != "" && info.ID == id {
+				return true
+			}
+		}
+	}
+	if info.HostConfig == nil {
+		return false
+	}
+	pidMode := string(info.HostConfig.PidMode)
+	netMode := string(info.HostConfig.NetworkMode)
+	matchesRef := func(ref string) bool {
+		if ref == "" {
+			return false
+		}
+		want := "container:" + ref
+		return pidMode == want || netMode == want
+	}
+	if matchesRef(agentContainer) {
+		return true
+	}
+	for _, id := range agentIDs {
+		if matchesRef(id) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVolumeInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if cerrdefs.IsConflict(err) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "volume is in use")
+}
+
+func isNotFoundErr(err error) bool {
+	return err != nil && cerrdefs.IsNotFound(err)
 }
 
 // SweepRunVolumes removes the volumes earlier runs left (a run that was

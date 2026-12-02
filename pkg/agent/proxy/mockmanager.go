@@ -5428,7 +5428,13 @@ func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
 	// Returning true here keeps the caller contract ("consumed, stop looping")
 	// exactly as it was, while the mock that actually gets consumed is now the
 	// one the caller matched instead of whatever shared its key.
-	if m.deleteStartupMock(mock, nil, false) {
+	//
+	// Call the tier-level deleteStartupTier directly rather than the public
+	// deleteStartupMock door: deleteFilteredTier may run under exactConsumeAt's
+	// round lock, where re-entering consumeValueAt -> exactConsumeAt -> lockRound
+	// would self-deadlock on round.mu. The outer consumeValueAt already ran
+	// exact-view / background settlement and invokes observeServed once on return.
+	if mock.Name != "" && m.deleteStartupTier(mock) {
 		return true
 	}
 	// Last, the carry-over tier (models.CarryOverKind kinds only): a mock
@@ -6333,6 +6339,9 @@ func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
 // never gets here, so a test's own mock, which the staging does not hold, is
 // never read against the staging.
 func (m *MockManager) markUsedTier(mock models.Mock) bool {
+	if mock.Name == "" {
+		return false
+	}
 	if m.stalePooled(&mock) {
 		return false
 	}

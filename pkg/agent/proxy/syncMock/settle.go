@@ -522,25 +522,13 @@ func (m *SyncMockManager) BacklogBefore(before time.Time) BacklogState {
 			st.Pending, st.WaitingOn = true, why
 		}
 	}
-	if h := m.heldOldest.Load(); h != 0 && h <= before.UnixNano() {
-		pending("a test case held for its verdict ended before it")
-	}
-	if why := m.incoming.pendingBefore(before); why != "" {
-		pending(why)
-	}
-	if !st.Pending {
-		if why := m.handOnPendingBefore(before); why != "" {
-			pending(why)
-		}
-	}
-	if !st.Pending {
-		if why := m.holdsPendingBefore(before); why != "" {
-			pending(why)
-		}
-	}
-	if !st.Pending && m.mappingOwedBefore(before) {
-		pending("a test's mapping from before it is not yet on the agent's mapping stream")
-	}
+	// Check stages in upstream-to-downstream handover order so work moving
+	// between stages concurrently (capture reader -> held exchange ->
+	// buffered/sending mock, or ingress building/queue -> held test case ->
+	// flush/mapping) cannot slip between two checks and make BacklogBefore
+	// report Pending: false while an exchange from before `before` is still
+	// undelivered. Always call incoming.pendingBefore so StopAsked records
+	// `before` even when an upstream stage already set Pending.
 	for _, b := range backlogs {
 		if st.Pending {
 			break
@@ -554,6 +542,27 @@ func (m *SyncMockManager) BacklogBefore(before time.Time) BacklogState {
 		if b.PendingBefore(before) {
 			pending("the capture has not got past it")
 		}
+	}
+	if !st.Pending {
+		if why := m.holdsPendingBefore(before); why != "" {
+			pending(why)
+		}
+	}
+	if why := m.incoming.pendingBefore(before); why != "" {
+		pending(why)
+	}
+	if !st.Pending {
+		if h := m.heldOldest.Load(); h != 0 && h <= before.UnixNano() {
+			pending("a test case held for its verdict ended before it")
+		}
+	}
+	if !st.Pending {
+		if why := m.handOnPendingBefore(before); why != "" {
+			pending(why)
+		}
+	}
+	if !st.Pending && m.mappingOwedBefore(before) {
+		pending("a test's mapping from before it is not yet on the agent's mapping stream")
 	}
 	return st
 }
