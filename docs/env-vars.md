@@ -249,16 +249,22 @@ does the admin endpoint. User traffic keeps flowing. Also named in
 
 ### Report format
 
-`keploy report --format` wins when it is passed. Otherwise the value is
-`report.format` in `keploy.yml` (and the override file beside it).
-Accepted values are `text` (default), `junit`, and `json`. It applies
-only to `keploy report`.
+Only `keploy report` uses this. Accepted values are `text` (the
+default), `junit`, and `json`.
+
+Precedence:
+
+1. `--format`, when it is passed.
+2. `REPORT_FORMAT`, when it is set. `BindFlagsToViper` binds the flag
+   to that name (`utils/utils.go`), and viper reads a bound variable
+   before the config file.
+3. `report.format` in `keploy.yml`, then the override file beside the
+   application.
+4. `text`.
 
 `KEPLOY_REPORT_FORMAT` is not read. AutomaticEnv has no key replacer, so
 the nested key `report.format` is looked up as `KEPLOY_REPORT.FORMAT`,
-which is not a usable variable name. `BindFlagsToViper` binds that
-flag to `REPORT_FORMAT` (`utils/utils.go`). Comments that name
-`KEPLOY_REPORT_FORMAT` as the config source are ahead of the code.
+which is not a usable variable name.
 
 ### `KEPLOY_APPNAME`
 
