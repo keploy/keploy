@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
+	"weak"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -62,13 +64,58 @@ func (h *HTTP) EnactFault(ctx context.Context, clientConn net.Conn, stub *models
 	if fault == nil {
 		return false, nil
 	}
-	return h.serveFault(ctx, clientConn, stub, fault)
+	return h.serveFault(ctx, nil, clientConn, stub, fault)
 }
 
 // faultResetGrace bounds how long replay waits for the application to
 // acknowledge the bytes sent before a reset (relay.ResetClientOnClose): as
 // long as the relay waits at record.
 const faultResetGrace = relay.DefaultHalfCloseGrace
+
+// openAtStopBodyClaimKey names stub's recorded partial body among mockDb's
+// once-claims (integrations.MockMemDb.ClaimOnce). Keyed by stub.Name when
+// named so a DeepCopy promotion replaces the pointer without re-delivering
+// the partial body; pointer fallback covers unnamed synthetic mocks.
+func openAtStopBodyClaimKey(stub *models.Mock) string {
+	if stub.Name != "" {
+		return "http/open-at-stop/after-head-body\x00" + stub.Name
+	}
+	return fmt.Sprintf("http/open-at-stop/after-head-body\x00%p", stub)
+}
+
+// openAtStopBodyOnce is the fallback tracker used only when serveFault runs
+// without a mockDb (direct EnactFault callers). When a mockDb is present,
+// serveFault uses mockDb.ClaimOnce so partial-body delivery is scoped to the
+// store's current pass (resets across test sets and retry cycles, and is
+// shared across per-connection wrappers).
+type openAtStopBodyOnce struct {
+	mu   sync.Mutex
+	seen map[weak.Pointer[models.Mock]]struct{}
+}
+
+func (o *openAtStopBodyOnce) claimFirst(stub *models.Mock) bool {
+	if stub == nil {
+		return true
+	}
+	wp := weak.Make(stub)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.seen == nil {
+		o.seen = make(map[weak.Pointer[models.Mock]]struct{})
+	}
+	if _, ok := o.seen[wp]; ok {
+		return false
+	}
+	if len(o.seen) >= 64 {
+		for k := range o.seen {
+			if k.Value() == nil {
+				delete(o.seen, k)
+			}
+		}
+	}
+	o.seen[wp] = struct{}{}
+	return true
+}
 
 // serveFault enacts fault, the way stub's call ended, on the application's
 // connection, as the upstream gave it at record:
@@ -92,7 +139,7 @@ const faultResetGrace = relay.DefaultHalfCloseGrace
 // whole answer. A fault this keploy cannot enact, or a mock whose answer
 // cannot carry it, is an error naming why, and nothing is served: never the
 // head as a whole answer.
-func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
+func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, clientConn net.Conn, stub *models.Mock, fault *models.Fault) (bool, error) {
 	if err := fault.Validate(); err != nil {
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
 	}
@@ -110,9 +157,25 @@ func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models
 	if fault.Kind == models.FaultStoppedReading {
 		return h.serveStoppedReading(ctx, clientConn, stub, fault)
 	}
-	pastFIN := heldPastFIN(clientConn, fault)
-	if fault.SendsHead() {
-		head, err := h.faultHead(stub, fault)
+	effective := fault
+	bodyAlreadyDelivered := false
+	if fault.Kind == models.FaultTimeout && fault.OpenAtStop && fault.AfterHead && fault.BodyBytes > 0 {
+		var first bool
+		if mockDb != nil {
+			first = mockDb.ClaimOnce(openAtStopBodyClaimKey(stub))
+		} else {
+			first = h.openAtStopBody.claimFirst(stub)
+		}
+		if !first {
+			cp := *fault
+			cp.BodyBytes = 0
+			effective = &cp
+			bodyAlreadyDelivered = true
+		}
+	}
+	pastFIN := heldPastFIN(clientConn, effective)
+	if effective.SendsHead() {
+		head, err := h.faultHead(stub, effective)
 		if err != nil {
 			return true, err
 		}
@@ -123,8 +186,15 @@ func (h *HTTP) serveFault(ctx context.Context, clientConn net.Conn, stub *models
 			return true, fmt.Errorf("http: write the head of mock %q, cut short: %w", stub.Name, err)
 		}
 	}
-	h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", fault.String()))
-	switch fault.Kind {
+	if bodyAlreadyDelivered {
+		h.Logger.Info("served a mock's fault",
+			zap.String("mock", stub.Name),
+			zap.String("fault", effective.String()),
+			zap.Bool("body_bytes_already_delivered", true))
+	} else {
+		h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", effective.String()))
+	}
+	switch effective.Kind {
 	case models.FaultReset:
 		if !relay.ResetClientOnClose(ctx, clientConn, faultResetGrace) && ctx.Err() == nil {
 			h.Logger.Warn("the mock's recorded reset was served as a close: the application did not acknowledge what it was sent before it, or this platform cannot reset the socket",

@@ -161,6 +161,9 @@ func (l AsyncLane) BaseType() string {
 func laneSlug(l AsyncLane) string {
 	src := l.Match["pathRegex"]
 	if src == "" {
+		src = l.Match["pathregex"]
+	}
+	if src == "" {
 		src = l.Match["path"]
 	}
 	if src == "" {

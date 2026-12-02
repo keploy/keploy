@@ -377,8 +377,9 @@ func TestCheck_RefusesAURLCaptureOfAValueItsPartCannotHold(t *testing.T) {
 
 // THE NEXT STEP OF A TEMPLATE FAILURE names both things it can mean: the app
 // issues the value anew each run (the place that issues it must capture it,
-// named with its edit), or the value changed on purpose (edit the expected
-// value, or re-record). It never says to run keploy normalize.
+// named with its edit), or the value changed on purpose (ask the developer
+// whether the change is intended; only on their yes edit the expected value,
+// or re-record). It never says to run keploy normalize.
 func TestCheckResult_NextStepNamesBothCases(t *testing.T) {
 	r := newRun(t, map[string]interface{}{"id": "usr_1", "n": "7", "tok": "T0"})
 	res := r.Check([]*models.TestCase{
@@ -386,7 +387,7 @@ func TestCheckResult_NextStepNamesBothCases(t *testing.T) {
 		httpCase("test-2", models.HTTPReq{URL: "http://h/users/{{string .id}}"}, models.HTTPResp{Body: `{"id":"{{string .id}}","tok":"{{capture string .tok}}"}`}),
 		httpCase("test-3", models.HTTPReq{}, models.HTTPResp{Body: `{"tok":"{{string .tok}}","n":"{{int .n}}"}`}),
 	}, CheckOptions{})
-	changed := "if the value changed on purpose, edit the expected value at "
+	changed := "if the value may have changed on purpose, ask the developer whether the change is intended, and only on their yes edit the expected value at "
 	for _, c := range []struct {
 		name, testCase string
 		f              Failure

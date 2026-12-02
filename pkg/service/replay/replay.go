@@ -836,6 +836,10 @@ type Replayer struct {
 	// reused across test sets is marked by the first test set that reaches
 	// its agent, whichever that is (a first test set can end before it).
 	pidMarked bool
+	// dnsOverflowMark tracks the last reported CaptureLossDNSSlotOverflow count
+	// when running without the proven switch so each test set reports only new
+	// refused DNS queries beyond the 16-nameserver slot cap.
+	dnsOverflowMark uint64
 	// lossMark is, under the proven switch, where the next test set's tests
 	// count the agent's capture losses from (pidmaps.go); lossMarked is
 	// whether this run has taken one yet; lossLast is the latest per-test
@@ -7428,6 +7432,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// set nothing shows is complete is no basis for deleting recorded mocks.
 	pidVerdict := r.pidMapCaptureIncomplete(ctx, testSetID)
 	captureIncomplete, captureUnverified := pidVerdict.incomplete, pidVerdict.unverified
+	var captureWarnings []string
+	if dnsNotice := r.dnsSlotOverflowNotice(ctx, testSetID); dnsNotice != "" {
+		captureWarnings = append(captureWarnings, dnsNotice)
+	}
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
 	// loss's hosts by their shape (models.CaptureLosses.NotJudgedLogText).
 	captureUnverifiedLog := captureUnverified
@@ -7762,6 +7770,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		CmdUsed:       r.config.Test.CmdUsed,
 
 		CaptureVerification: captureVerification,
+		CaptureWarnings:     captureWarnings,
 		Real:                realRun,
 		RealListed:          realListed,
 		RealFailure:         realWhy,

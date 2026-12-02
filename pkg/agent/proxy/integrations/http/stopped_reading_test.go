@@ -674,7 +674,7 @@ func serveFrom(t *testing.T, m *models.Mock) (*http.Response, []byte, error) {
 	if m.Spec.Fault != nil {
 		c, ctx := newWireConn(t)
 		var err error
-		if over, err = h.serveFault(ctx, c, m, m.Spec.Fault); err != nil {
+		if over, err = h.serveFault(ctx, nil, c, m, m.Spec.Fault); err != nil {
 			t.Fatal(err)
 		}
 		wire = c.out.Bytes()

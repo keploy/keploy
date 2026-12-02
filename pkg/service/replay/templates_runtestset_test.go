@@ -2647,8 +2647,9 @@ func TestRunTestSet_AStreamedCaseAnsweredWholeIsAssertedFrameByFrame(t *testing.
 // EVERY TEMPLATE FAILURE IS SAVED, and each is logged with the next step for
 // both things it can mean (RF1): a read-back answering another id in its body
 // and in a header saves both places; the next step says which test case's
-// capture gave the run its value, and to edit the expected value or
-// re-record when the value changed on purpose, never to run keploy normalize
+// capture gave the run its value, and, when the value may have changed on
+// purpose, to ask the developer whether the change is intended and only on
+// their yes edit the expected value or re-record, never to run keploy normalize
 // (which skips a HIGH-risk failure).
 func TestRunTestSet_EveryTemplateFailureIsSavedWithItsNextStep(t *testing.T) {
 	const live = "usr_LIVE001"
@@ -2699,7 +2700,7 @@ func TestRunTestSet_EveryTemplateFailureIsSavedWithItsNextStep(t *testing.T) {
 	for _, e := range logged {
 		next := fmt.Sprint(e.ContextMap()["next_step"])
 		tc := fmt.Sprint(e.ContextMap()["testcase"])
-		for _, want := range []string{"this run's value of id is what test-1/response body.id captured", "if the value changed on purpose, edit the expected value at " + tc + "/response " + fmt.Sprint(e.ContextMap()["where"]), "re-record"} {
+		for _, want := range []string{"this run's value of id is what test-1/response body.id captured", "if the value may have changed on purpose, ask the developer whether the change is intended, and only on their yes edit the expected value at " + tc + "/response " + fmt.Sprint(e.ContextMap()["where"]), "re-record"} {
 			if !strings.Contains(next, want) {
 				t.Errorf("the next step %q does not say %q", next, want)
 			}

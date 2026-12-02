@@ -192,6 +192,49 @@ func (r *Replayer) pidMapReadFailed(err error, established bool) error {
 	return err
 }
 
+// dnsSlotOverflowNotice reads CaptureLossDNSSlotOverflow when running without
+// the proven switch (under the proven switch endCaptureLosses already reports
+// it) so replay reports always carry "N DNS queries refused: more than 16
+// distinct nameservers" whenever the bounded per-nameserver slot pool fails
+// closed.
+func (r *Replayer) dnsSlotOverflowNotice(ctx context.Context, testSetID string) string {
+	if provenswitch.On() || !r.mocksDependencies() || r.noAgent {
+		return ""
+	}
+	reader, ok := r.instrumentation.(CaptureLossReader)
+	if !ok {
+		return ""
+	}
+	losses, err := reader.GetCaptureLosses(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, l := range losses {
+		if l.Kind != models.CaptureLossDNSSlotOverflow || l.Count == 0 {
+			continue
+		}
+		delta := l.Count
+		if l.Count >= r.dnsOverflowMark {
+			delta = l.Count - r.dnsOverflowMark
+		}
+		r.dnsOverflowMark = l.Count
+		if delta == 0 {
+			return ""
+		}
+		notice := models.CaptureLosses{{
+			Kind:  models.CaptureLossDNSSlotOverflow,
+			Count: delta,
+			What:  l.What,
+		}}.Text()
+		r.logger.Warn("DNS queries refused: exceeded 16 distinct nameserver slots",
+			zap.String("test-set", testSetID),
+			zap.Uint64("refused_queries", delta),
+			zap.String("reason", notice))
+		return notice
+	}
+	return ""
+}
+
 // withCaptureIncomplete puts a test set's capture-incomplete reason ahead of
 // the failure reason its status gives.
 func withCaptureIncomplete(captureIncomplete, reason string) string {

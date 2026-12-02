@@ -20,8 +20,8 @@ import (
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/lru"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
-	"go.keploy.io/server/v3/utils/plaintcp"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -31,6 +31,7 @@ import (
 type dnsServer struct {
 	srv    *dns.Server
 	logger *zap.Logger
+	quiet  bool
 
 	// settled is closed once srv serves on its socket, or once its serve call
 	// has returned without serving. serving says which, and err why a serve
@@ -88,7 +89,11 @@ func (s *dnsServer) serve() (err error) {
 	if sock := preBound(s.srv); sock != nil {
 		defer func() { _ = sock.Close() }()
 	}
-	s.logger.Info(fmt.Sprintf("starting %s DNS server at addr %v", s.name(), s.srv.Addr))
+	if s.quiet {
+		s.logger.Debug(fmt.Sprintf("starting %s DNS server at addr %v", s.name(), s.srv.Addr))
+	} else {
+		s.logger.Info(fmt.Sprintf("starting %s DNS server at addr %v", s.name(), s.srv.Addr))
+	}
 	if err = preBoundReady(s.srv); err == nil {
 		err = s.srv.ActivateAndServe()
 	}
@@ -136,14 +141,48 @@ func (s *dnsServer) stop() error {
 //
 // p.tcpDNS and p.udpDNS are set here, before the goroutines that serve and
 // stop them start, and each goroutine is handed its server.
+// errDNSFilterAttach tags errors returned by DNSSlotFilterAttacher inside
+// ListenConfig.Control so callers always fail closed instead of treating them
+// as busy-port or IPv6-unavailable bind errors.
+var errDNSFilterAttach = errors.New("attach DNS socket filter")
+
 func (p *Proxy) startDNSServers(ctx context.Context, g *errgroup.Group) error {
-	udpConn, tcpLn, err := p.bindDNS(ctx)
+	udpConn, udp6Conn, tcpLn, tcp6Ln, err := p.bindDNS(ctx)
 	if err != nil {
 		return fmt.Errorf("DNS server failed to start: %w", err)
 	}
 	p.tcpDNS, p.udpDNS = p.newDNSServer("tcp"), p.newDNSServer("udp")
-	p.tcpDNS.srv.Listener, p.udpDNS.srv.PacketConn = tcpLn, udpConn
-	for _, s := range []*dnsServer{p.tcpDNS, p.udpDNS} {
+	p.tcpDNS.srv.Listener, p.udpDNS.srv.PacketConn = p.gateTCPDNSListener(ctx, tcpLn), udpConn
+	if ta := tcpLn.Addr(); ta != nil {
+		p.tcpDNS.srv.Addr = ta.String()
+	}
+	if ua := udpConn.LocalAddr(); ua != nil {
+		p.udpDNS.srv.Addr = ua.String()
+	}
+	servers := []*dnsServer{p.tcpDNS, p.udpDNS}
+	if tcp6Ln != nil {
+		p.tcp6DNS = p.newDNSServer("tcp")
+		p.tcp6DNS.quiet = true
+		p.tcp6DNS.srv.Listener = p.gateTCPDNSListener(ctx, tcp6Ln)
+		if ta := tcp6Ln.Addr(); ta != nil {
+			p.tcp6DNS.srv.Addr = ta.String()
+		}
+		servers = append(servers, p.tcp6DNS)
+	} else {
+		p.tcp6DNS = nil
+	}
+	if udp6Conn != nil {
+		p.udp6DNS = p.newDNSServer("udp")
+		p.udp6DNS.quiet = true
+		p.udp6DNS.srv.PacketConn = udp6Conn
+		if ua := udp6Conn.LocalAddr(); ua != nil {
+			p.udp6DNS.srv.Addr = ua.String()
+		}
+		servers = append(servers, p.udp6DNS)
+	} else {
+		p.udp6DNS = nil
+	}
+	for _, s := range servers {
 		g.Go(func() error {
 			defer utils.Recover(p.logger)
 			return p.serveDNS(ctx, s)
@@ -151,7 +190,7 @@ func (p *Proxy) startDNSServers(ctx context.Context, g *errgroup.Group) error {
 	}
 
 	deadline := time.After(dnsBindTimeout)
-	for _, s := range []*dnsServer{p.udpDNS, p.tcpDNS} {
+	for _, s := range servers {
 		select {
 		case <-s.settled:
 			if !s.serving {
@@ -163,39 +202,535 @@ func (p *Proxy) startDNSServers(ctx context.Context, g *errgroup.Group) error {
 			return fmt.Errorf("%s DNS server did not report listening within %s", s.name(), dnsBindTimeout)
 		}
 	}
+
+	if setter, ok := p.DestInfo.(agent.DNSSlotPortsSetter); ok {
+		p.startAuxDNSServers(ctx, g, setter)
+	}
 	return nil
 }
 
-// bindDNS binds the DNS servers' UDP and TCP sockets on one port: p.DNSPort,
-// or, where another socket holds it and the port may move (SetPortMover), a
-// free one. They bind it alone (no SO_REUSEPORT): with it, a second agent
-// bound the same port beside the first, and the kernel then shared each one's
-// DNS queries between the two. The bind is a stage of the agent's start of its
-// own, on the calling goroutine (utils.BeginBootWork), so that a bind that
-// stalls is named as the one in progress.
-func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, tcpLn net.Listener, err error) {
-	defer beginBootWork("the DNS servers' bind")()
-	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
-		if pc, ln := pb.TakeDNSSockets(); pc != nil && ln != nil {
-			p.DNSPort = pb.DNSPort
-			return pc, ln, nil
+// forceIPv6DNSSlots is a package-level test seam that forces binding the
+// optional 16-slot IPv6 UDP DNS pool even when no IPv6 upstream nameserver is
+// configured.
+var forceIPv6DNSSlots bool
+
+// shouldBindIPv6DNSSlots reports whether the optional IPv6 per-nameserver UDP
+// DNS slot pool (bound on the exact IPv6 redirect target with IPV6_V6ONLY=1)
+// should be bound. By default it is bound ONLY when an IPv6 nameserver is
+// configured in dnsUpstreamServers, keeping the UDP port footprint on
+// IPv4-only pods to 16 ports instead of 32.
+func (p *Proxy) shouldBindIPv6DNSSlots() bool {
+	if forceIPv6DNSSlots {
+		return true
+	}
+	for _, srv := range p.dnsUpstreamServers {
+		host := srv
+		if h, _, err := net.SplitHostPort(srv); err == nil {
+			host = h
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip != nil && ip.To4() == nil {
+			return true
 		}
 	}
+	return false
+}
+
+// resolveAuxDNSBindTargets returns the exact IPv4 and IPv6 addresses auxiliary
+// DNS slot listeners must bind — never wildcard 0.0.0.0 or [::].
+//   - IPv4: ProxyAddressReporter.ProxyIPv4() (or p.IP4), falling back to 127.0.0.1.
+//   - IPv6: ProxyIPv6AddressReporter.ProxyIPv6() when native IPv6 (not ::ffff:),
+//     else ::1.
+func (p *Proxy) resolveAuxDNSBindTargets() (bindIP4, bindIP6 string) {
+	bindIP4 = "127.0.0.1"
+	if rep, ok := p.DestInfo.(agent.ProxyAddressReporter); ok {
+		if ip := net.ParseIP(strings.TrimSpace(rep.ProxyIPv4())); ip != nil && ip.To4() != nil && !ip.IsUnspecified() {
+			bindIP4 = ip.To4().String()
+		}
+	} else if ip := net.ParseIP(strings.TrimSpace(p.IP4)); ip != nil && ip.To4() != nil && !ip.IsUnspecified() {
+		bindIP4 = ip.To4().String()
+	}
+
+	bindIP6 = "::1"
+	if rep, ok := p.DestInfo.(agent.ProxyIPv6AddressReporter); ok {
+		if ip := net.ParseIP(strings.TrimSpace(rep.ProxyIPv6())); ip != nil && ip.To4() == nil && !ip.IsUnspecified() {
+			bindIP6 = ip.String()
+		}
+	}
+	return bindIP4, bindIP6
+}
+
+// auxDNSBasePort returns the base DNS port (slot 0, default 26789) from which
+// auxiliary contiguous slot ranges start:
+//   - IPv4: slot 0 = DNSPort, auxiliary slots 1..15 = DNSPort+1..DNSPort+15 (default 26790-26804)
+//   - IPv6: slot 0 = DNSPort (IPV6_V6ONLY=1), auxiliary slots 1..15 = DNSPort+16..DNSPort+30 (default 26805-26819)
+func (p *Proxy) auxDNSBasePort() uint32 {
+	if p.DNSPort > 0 && p.DNSPort <= 65535 {
+		return p.DNSPort
+	}
+	if p.udpDNS != nil && p.udpDNS.srv != nil && p.udpDNS.srv.PacketConn != nil {
+		if ua, ok := p.udpDNS.srv.PacketConn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 && ua.Port <= 65535 {
+			return uint32(ua.Port)
+		}
+	}
+	return 26789
+}
+
+// nextAuxDNSPort advances candidate port within 1024..65535, wrapping to the
+// default slot base (26790) if past 65535.
+func nextAuxDNSPort(port uint32) uint32 {
+	if port < 1024 || port > 65535 {
+		return 26790
+	}
+	return port
+}
+
+// formatPortRanges formats a list of bound ports into compact contiguous
+// ranges (e.g. "26790-26805" or "26790-26794,26796-26806") for startup logs.
+func formatPortRanges(ports []uint32) string {
+	if len(ports) == 0 {
+		return ""
+	}
+	sorted := append([]uint32(nil), ports...)
+	slices.Sort(sorted)
+	var parts []string
+	start, prev := sorted[0], sorted[0]
+	for _, p := range sorted[1:] {
+		if p == prev+1 {
+			prev = p
+			continue
+		}
+		if start == prev {
+			parts = append(parts, strconv.FormatUint(uint64(start), 10))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d-%d", start, prev))
+		}
+		start, prev = p, p
+	}
+	if start == prev {
+		parts = append(parts, strconv.FormatUint(uint64(start), 10))
+	} else {
+		parts = append(parts, fmt.Sprintf("%d-%d", start, prev))
+	}
+	return strings.Join(parts, ",")
+}
+
+// startAuxDNSServers publishes a bounded per-nameserver UDP DNS slot pool of
+// up to agent.DNSMaxSlots (16) slots per active family where:
+//   - Slot 0 is the main DNSPort (default 26789) already bound on the exact
+//     redirect target by bindDNS, so single-nameserver pods use ONLY DNSPort
+//     with zero additional ports.
+//   - Slots 1..15 (15 auxiliary ports) are bound on the exact IPv4 redirect
+//     target over DNSPort+1..DNSPort+15 (default 26790-26804), stepping past
+//     busy ports cleanly.
+//   - When shouldBindIPv6DNSSlots() is true, IPv6 slot 0 is DNSPort on the
+//     exact IPv6 redirect target with IPV6_V6ONLY=1 and IPv6 slots 1..15 (15
+//     auxiliary ports) are bound over DNSPort+16..DNSPort+30 (default
+//     26805-26819).
+//
+// DNSSlotFilterAttacher is MANDATORY: if setter does not implement it, or if
+// SO_ATTACH_BPF inside ListenConfig.Control (before bind()) fails on any
+// socket, the pool fails closed (0 slots published, ClearDNSSlotPorts called)
+// so unfiltered auxiliary listeners are never served.
+//
+// Scope note: IPv4 and dual-stack IPv4-mapped nameservers work across
+// same-netns and cross-netns topologies (native, sidecar, compose, DaemonSet).
+// Native IPv6 nameservers work in same-netns and single-stack IPv6 pods, not
+// across an IPv4-only cross-netns DaemonSet/compose boundary.
+//
+// Any filter-attach failure, startup failure, or mid-run listener death clears
+// the BPF slot pool via setter.ClearDNSSlotPorts() so BPF never routes queries
+// to an unfiltered or closed port, and returns nil to g so proxy shutdown does
+// not report a spurious stop error.
+func (p *Proxy) startAuxDNSServers(ctx context.Context, g *errgroup.Group, setter agent.DNSSlotPortsSetter) {
+	filterAttacher, ok := setter.(agent.DNSSlotFilterAttacher)
+	if !ok {
+		p.logger.Warn("DNS slot setter does not implement DNSSlotFilterAttacher; disabling per-nameserver UDP DNS slot pool")
+		setter.ClearDNSSlotPorts()
+		return
+	}
+
+	bindIP4, bindIP6 := p.resolveAuxDNSBindTargets()
+	basePort := p.auxDNSBasePort()
+
+	skipPorts := map[uint32]struct{}{}
+	for _, reserved := range []uint32{p.agentPort, p.Port, p.DNSPort, basePort} {
+		if reserved != 0 {
+			skipPorts[reserved] = struct{}{}
+		}
+	}
+
+	var (
+		servers  []*dnsServer
+		v4Aux    []uint32
+		v6Aux    []uint32
+		v4Ports  []uint32
+		v6Ports  []uint32
+		auxSlots = agent.DNSMaxSlots - 1
+	)
+	closeAll := func() {
+		for _, s := range servers {
+			if s.srv != nil && s.srv.PacketConn != nil {
+				_ = s.srv.PacketConn.Close()
+			}
+		}
+		servers = nil
+	}
+
+	bindPool := func(network, bindIP string, startPort uint32, want int, outPorts *[]uint32) error {
+		const maxProbes = 256
+		candidate := nextAuxDNSPort(startPort)
+		probes := 0
+		for len(*outPorts) < want && probes < maxProbes {
+			probes++
+			port := candidate
+			candidate = nextAuxDNSPort(candidate + 1)
+			if _, skip := skipPorts[port]; skip {
+				continue
+			}
+			addr := net.JoinHostPort(bindIP, strconv.FormatUint(uint64(port), 10))
+			// Attach SO_ATTACH_BPF inside ListenConfig.Control BEFORE bind() so
+			// there is zero unfiltered receive window.
+			pc, err := listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+			if err != nil {
+				if errors.Is(err, errDNSFilterAttach) {
+					return fmt.Errorf("attach DNS slot socket filter on %s: %w", addr, err)
+				}
+				if neterr.IsAddrInUse(err) || neterr.IsBindExcluded(err) {
+					continue
+				}
+				p.logger.Debug("stopping auxiliary DNS slot pool bind",
+					zap.String("network", network), zap.String("bind_ip", bindIP), zap.Int("bound", len(*outPorts)), zap.Error(err))
+				return nil
+			}
+			udpAddr, ok := pc.LocalAddr().(*net.UDPAddr)
+			if !ok || udpAddr.Port <= 0 || udpAddr.Port > 65535 {
+				_ = pc.Close()
+				return nil
+			}
+			boundPort := uint32(udpAddr.Port)
+			skipPorts[boundPort] = struct{}{}
+			s := &dnsServer{logger: p.logger, settled: make(chan struct{}), quiet: true}
+			s.srv = &dns.Server{
+				Addr:              udpAddr.String(),
+				Net:               "udp",
+				PacketConn:        pc,
+				Handler:           p,
+				NotifyStartedFunc: func() { s.settleAs(true, nil) },
+			}
+			servers = append(servers, s)
+			*outPorts = append(*outPorts, boundPort)
+		}
+		return nil
+	}
+
+	if err := bindPool("udp4", bindIP4, basePort+1, auxSlots, &v4Aux); err != nil {
+		p.logger.Warn("failed to secure auxiliary IPv4 DNS slot listeners; disabling per-nameserver slot pool",
+			zap.String("ipv4_bind", bindIP4), zap.Error(err))
+		closeAll()
+		setter.ClearDNSSlotPorts()
+		return
+	}
+	if len(v4Aux) > 0 {
+		v4Ports = append([]uint32{basePort}, v4Aux...)
+	}
+
+	if p.shouldBindIPv6DNSSlots() && (p.udp6DNS != nil || p.udpDNS == nil) {
+		if err := bindPool("udp6", bindIP6, basePort+agent.DNSMaxSlots, auxSlots, &v6Aux); err != nil {
+			p.logger.Warn("failed to secure auxiliary IPv6 DNS slot listeners; disabling per-nameserver slot pool",
+				zap.String("ipv6_bind", bindIP6), zap.Error(err))
+			closeAll()
+			setter.ClearDNSSlotPorts()
+			return
+		}
+		if len(v6Aux) > 0 {
+			v6Ports = append([]uint32{basePort}, v6Aux...)
+		}
+	}
+	if len(servers) == 0 {
+		return
+	}
+
+	var disableOnce sync.Once
+	disablePool := func() {
+		disableOnce.Do(func() {
+			setter.ClearDNSSlotPorts()
+			p.auxUDPDNSMu.Lock()
+			p.auxUDPDNS = nil
+			p.auxUDPDNSMu.Unlock()
+			for _, srv := range servers {
+				_ = srv.stop()
+			}
+		})
+	}
+
+	for _, s := range servers {
+		g.Go(func() error {
+			defer utils.Recover(p.logger)
+			if err := s.serve(); err != nil && ctx.Err() == nil {
+				p.logger.Warn("auxiliary DNS slot listener stopped unexpectedly; disabling per-nameserver slot pool",
+					zap.String("addr", s.srv.Addr), zap.Error(err))
+				disablePool()
+			}
+			return nil
+		})
+	}
+
+	deadline := time.After(dnsBindTimeout)
+	for _, s := range servers {
+		select {
+		case <-s.settled:
+			if !s.serving {
+				p.logger.Warn("auxiliary DNS slot server failed to start; disabling per-nameserver slot pool",
+					zap.String("addr", s.srv.Addr), zap.Error(s.err))
+				disablePool()
+				return
+			}
+		case <-ctx.Done():
+			disablePool()
+			return
+		case <-deadline:
+			p.logger.Warn("auxiliary DNS slot servers timed out starting; disabling per-nameserver slot pool")
+			disablePool()
+			return
+		}
+	}
+
+	if err := setter.SetDNSSlotPorts(v4Ports, v6Ports); err != nil {
+		p.logger.Warn("failed to register auxiliary DNS slot ports with hooks; falling back to single DNS listener",
+			zap.Error(err))
+		disablePool()
+		return
+	}
+	p.auxUDPDNSMu.Lock()
+	p.auxUDPDNS = servers
+	p.auxUDPDNSMu.Unlock()
+	// Clear BPF slot mappings BEFORE closing auxiliary listeners on ctx shutdown
+	// so in-flight packets are never routed to a closed port during teardown.
+	g.Go(func() error {
+		defer utils.Recover(p.logger)
+		<-ctx.Done()
+		disablePool()
+		return nil
+	})
+	fields := []zap.Field{
+		zap.String("ipv4_bind", bindIP4),
+		zap.Uint32("slot0_port", basePort),
+		zap.String("ipv4_ports", formatPortRanges(v4Ports)),
+		zap.String("ipv4_aux_ports", formatPortRanges(v4Aux)),
+		zap.Int("ipv4_slots", len(v4Ports)),
+	}
+	if len(v6Ports) > 0 {
+		fields = append(fields,
+			zap.String("ipv6_bind", bindIP6),
+			zap.String("ipv6_ports", formatPortRanges(v6Ports)),
+			zap.String("ipv6_aux_ports", formatPortRanges(v6Aux)),
+			zap.Int("ipv6_slots", len(v6Ports)),
+		)
+	}
+	p.logger.Info("registered per-nameserver UDP DNS slot listeners", fields...)
+}
+
+// ephemeralDNSBindAttempts bounds how many OS-assigned ephemeral ports
+// bindEphemeralDNS probes when p.DNSPort == 0 before failing with an error.
+const ephemeralDNSBindAttempts = 16
+
+func (p *Proxy) listenDNSUDP(ctx context.Context, network, addr string, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+	if p.listenDNSPacket != nil {
+		return p.listenDNSPacket(ctx, network, addr, filterAttacher)
+	}
+	return listenFilteredDNSPacket(ctx, network, addr, filterAttacher)
+}
+
+// bindEphemeralDNS picks an OS-assigned port free for both UDP and TCP on the
+// exact redirect targets (bindIP4, and bindIP6 when needV6 is true), retrying
+// a bounded number of times on address-in-use/bind-excluded conflicts while
+// holding rejected UDP sockets open until return so the OS advances past them.
+func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, needV6 bool, filterAttacher agent.DNSSlotFilterAttacher) (net.PacketConn, net.PacketConn, net.Listener, net.Listener, error) {
+	var discard []net.PacketConn
+	defer func() {
+		for _, d := range discard {
+			_ = d.Close()
+		}
+	}()
+
+	var lastErr error
+	for attempt := 0; attempt < ephemeralDNSBindAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		pc, err := p.listenDNSUDP(ctx, "udp4", net.JoinHostPort(bindIP4, "0"), filterAttacher)
+		if err != nil {
+			if errors.Is(err, errDNSFilterAttach) {
+				return nil, nil, nil, nil, err
+			}
+			if neterr.IsAddrInUse(err) || neterr.IsBindExcluded(err) {
+				lastErr = err
+				continue
+			}
+			return nil, nil, nil, nil, err
+		}
+		ua, ok := pc.LocalAddr().(*net.UDPAddr)
+		if !ok || ua.Port <= 0 {
+			_ = pc.Close()
+			return nil, nil, nil, nil, fmt.Errorf("ephemeral DNS UDP socket returned invalid local address %v", pc.LocalAddr())
+		}
+		actualPort := uint32(ua.Port)
+		if (p.Port != 0 && actualPort == p.Port) || (p.agentPort != 0 && actualPort == p.agentPort) {
+			discard = append(discard, pc)
+			lastErr = fmt.Errorf("ephemeral DNS port %d conflicts with proxy/agent port", actualPort)
+			continue
+		}
+		actualPortStr := strconv.FormatUint(uint64(actualPort), 10)
+		ln, err := listenExactDNSTCP(context.Background(), "tcp4", net.JoinHostPort(bindIP4, actualPortStr))
+		if err != nil {
+			if neterr.IsAddrInUse(err) || neterr.IsBindExcluded(err) {
+				discard = append(discard, pc)
+				lastErr = err
+				continue
+			}
+			_ = pc.Close()
+			return nil, nil, nil, nil, err
+		}
+		var pc6 net.PacketConn
+		if c6, err6 := p.listenDNSUDP(ctx, "udp6", net.JoinHostPort(bindIP6, actualPortStr), filterAttacher); err6 == nil {
+			pc6 = c6
+		} else if errors.Is(err6, errDNSFilterAttach) {
+			_ = pc.Close()
+			_ = ln.Close()
+			return nil, nil, nil, nil, err6
+		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+			_ = ln.Close()
+			discard = append(discard, pc)
+			lastErr = err6
+			continue
+		}
+		var ln6 net.Listener
+		if t6, err6 := listenExactDNSTCP(context.Background(), "tcp6", net.JoinHostPort(bindIP6, actualPortStr)); err6 == nil {
+			ln6 = t6
+		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+			if pc6 != nil {
+				_ = pc6.Close()
+			}
+			_ = ln.Close()
+			discard = append(discard, pc)
+			lastErr = err6
+			continue
+		}
+		p.DNSPort = actualPort
+		return pc, pc6, ln, ln6, nil
+	}
+	return nil, nil, nil, nil, fmt.Errorf("failed to bind an ephemeral DNS port for both UDP and TCP after %d attempts: %w", ephemeralDNSBindAttempts, lastErr)
+}
+
+// bindDNS binds the DNS servers' UDP and TCP sockets on one port: p.DNSPort,
+// or, when p.DNSPort is 0, an OS-assigned ephemeral port free for both UDP and
+// TCP (SetPortMover applies only to a configured, non-zero p.DNSPort); or,
+// where another socket holds a configured port and the port may move
+// (SetPortMover), a free one. They bind it alone (no SO_REUSEPORT): with it, a
+// second agent bound the same port beside the first, and the kernel then shared
+// each one's DNS queries between the two. On Linux both UDP and TCP listeners
+// bind the exact redirect target addresses (never 0.0.0.0 or [::]); on
+// non-Linux platforms TCP binds the wildcard port so taken-port checks match
+// the OS contract. When DestInfo implements DNSSlotFilterAttacher, UDP sockets
+// attach SO_ATTACH_BPF inside ListenConfig.Control before bind() so slot 0 has
+// zero unfiltered receive window. The bind is a stage of the agent's start of
+// its own, on the calling goroutine (utils.BeginBootWork), so that a bind that
+// stalls is named as the one in progress.
+func (p *Proxy) bindDNS(ctx context.Context) (udpConn net.PacketConn, udp6Conn net.PacketConn, tcpLn net.Listener, tcp6Ln net.Listener, err error) {
+	defer beginBootWork("the DNS servers' bind")()
+	filterAttacher, hasFilter := p.DestInfo.(agent.DNSSlotFilterAttacher)
+	if _, hasSlots := p.DestInfo.(agent.DNSSlotPortsSetter); hasSlots {
+		if !hasFilter {
+			return nil, nil, nil, nil, fmt.Errorf("%w: DestInfo implements DNSSlotPortsSetter without DNSSlotFilterAttacher", errDNSFilterAttach)
+		}
+		if _, hasTCPGate := p.DestInfo.(agent.TCPDNSCreditVerifier); !hasTCPGate {
+			return nil, nil, nil, nil, fmt.Errorf("%w: DestInfo implements DNSSlotPortsSetter without TCPDNSCreditVerifier", errTCPDNSGateMissing)
+		}
+	}
+	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
+		if pc, ln := pb.TakeDNSSockets(); pc != nil && ln != nil {
+			if filterAttacher != nil {
+				sc, ok := pc.(syscall.Conn)
+				if !ok {
+					_ = pc.Close()
+					_ = ln.Close()
+					return nil, nil, nil, nil, fmt.Errorf("%w: pre-bound DNS UDP socket does not expose syscall.Conn", errDNSFilterAttach)
+				}
+				rc, rcErr := sc.SyscallConn()
+				if rcErr != nil {
+					_ = pc.Close()
+					_ = ln.Close()
+					return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, rcErr)
+				}
+				if attErr := filterAttacher.AttachDNSSlotFilter(rc); attErr != nil {
+					_ = pc.Close()
+					_ = ln.Close()
+					return nil, nil, nil, nil, fmt.Errorf("%w: %w", errDNSFilterAttach, attErr)
+				}
+			}
+			p.DNSPort = pb.DNSPort
+			return pc, nil, ln, nil, nil
+		}
+	}
+	bindIP4, bindIP6 := p.resolveAuxDNSBindTargets()
+	needV6 := p.shouldBindIPv6DNSSlots()
+
+	if p.DNSPort == 0 {
+		return p.bindEphemeralDNS(ctx, bindIP4, bindIP6, needV6, filterAttacher)
+	}
+
 	err = p.bindOrMove("DNS server", &p.DNSPort, func(port uint32) error {
-		addr := fmt.Sprintf(":%v", port)
-		pc, err := net.ListenPacket("udp", addr)
+		portStr := strconv.FormatUint(uint64(port), 10)
+		pc, err := p.listenDNSUDP(ctx, "udp4", net.JoinHostPort(bindIP4, portStr), filterAttacher)
 		if err != nil {
 			return err
 		}
-		ln, err := plaintcp.Listen(context.Background(), "tcp", addr)
+		ln, err := listenExactDNSTCP(context.Background(), "tcp4", net.JoinHostPort(bindIP4, portStr))
 		if err != nil {
 			_ = pc.Close()
 			return err
 		}
-		udpConn, tcpLn = pc, ln
+		var pc6 net.PacketConn
+		if c6, err6 := p.listenDNSUDP(ctx, "udp6", net.JoinHostPort(bindIP6, portStr), filterAttacher); err6 == nil {
+			pc6 = c6
+		} else if errors.Is(err6, errDNSFilterAttach) {
+			_ = pc.Close()
+			_ = ln.Close()
+			return err6
+		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+			_ = pc.Close()
+			_ = ln.Close()
+			return err6
+		}
+		var ln6 net.Listener
+		if t6, err6 := listenExactDNSTCP(context.Background(), "tcp6", net.JoinHostPort(bindIP6, portStr)); err6 == nil {
+			ln6 = t6
+		} else if needV6 && (neterr.IsAddrInUse(err6) || neterr.IsBindExcluded(err6)) {
+			if pc6 != nil {
+				_ = pc6.Close()
+			}
+			_ = pc.Close()
+			_ = ln.Close()
+			return err6
+		}
+		udpConn, udp6Conn, tcpLn, tcp6Ln = pc, pc6, ln, ln6
 		return nil
-	}, func() { _ = udpConn.Close(); _ = tcpLn.Close() })
-	return udpConn, tcpLn, err
+	}, func() {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if udp6Conn != nil {
+			_ = udp6Conn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		if tcp6Ln != nil {
+			_ = tcp6Ln.Close()
+		}
+	})
+	return udpConn, udp6Conn, tcpLn, tcp6Ln, err
 }
 
 // serveDNS serves s until ctx ends, and then stops it.
@@ -1588,7 +2123,19 @@ func (p *Proxy) recordDNSMock(question dns.Question, reqTime time.Time, session 
 // nothing to stop.
 func (p *Proxy) stopDNSServers() error {
 	var errs []error
-	for _, s := range []*dnsServer{p.tcpDNS, p.udpDNS} {
+	if setter, ok := p.DestInfo.(agent.DNSSlotPortsSetter); ok {
+		setter.ClearDNSSlotPorts()
+	}
+	p.auxUDPDNSMu.Lock()
+	aux := p.auxUDPDNS
+	p.auxUDPDNS = nil
+	p.auxUDPDNSMu.Unlock()
+	for _, s := range aux {
+		if s != nil {
+			errs = append(errs, s.stop())
+		}
+	}
+	for _, s := range []*dnsServer{p.tcpDNS, p.tcp6DNS, p.udpDNS, p.udp6DNS} {
 		if s != nil {
 			errs = append(errs, s.stop())
 		}

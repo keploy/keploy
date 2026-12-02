@@ -319,11 +319,12 @@ func TestAFaultThisKeployCannotEnactIsSkippedAndNamed(t *testing.T) {
 
 	t.Run("json mock form", func(t *testing.T) {
 		m := variablesMock()
-		m.Spec.Fault = &models.Fault{Kind: "explode"}
+		m.Spec.Fault = &models.Fault{Kind: models.FaultEOF}
 		jm, ok, err := EncodeMockJSON(m, zap.NewNop())
 		if err != nil || !ok {
 			t.Fatalf("EncodeMockJSON: ok=%v err=%v", ok, err)
 		}
+		jm.Spec = bytes.Replace(jm.Spec, []byte(`"kind":"eof"`), []byte(`"kind":"explode"`), 1)
 		out, err := DecodeMocksJSON([]*yaml.NetworkTrafficDocJSON{jm}, zap.NewNop())
 		if err != nil || len(out) != 0 {
 			t.Fatalf("DecodeMocksJSON = %d mocks, %v; want the mock skipped", len(out), err)
@@ -462,9 +463,19 @@ func TestAFaultIsWrittenOnlyOnAnHTTPCall(t *testing.T) {
 			t.Errorf("EncodeMockJSON = %v; want the fault refused", err)
 		}
 		h := variablesMock()
-		h.Spec.Fault = &models.Fault{Kind: "explode"} // newer than this keploy: written, for the reader to refuse
+		h.Spec.Fault = &models.Fault{Kind: "explode"} // unknown fault kind: refused on encode
+		if _, err := EncodeMock(h, zap.NewNop()); !errors.Is(err, models.ErrFaultUnsupported) {
+			t.Errorf("EncodeMock(an HTTP mock with unknown fault kind) = %v; want ErrFaultUnsupported", err)
+		}
+		if _, _, err := EncodeMockJSON(h, zap.NewNop()); !errors.Is(err, models.ErrFaultUnsupported) {
+			t.Errorf("EncodeMockJSON(an HTTP mock with unknown fault kind) = %v; want ErrFaultUnsupported", err)
+		}
+		if _, _, err := encodeMockInPlace(h); !errors.Is(err, models.ErrFaultUnsupported) {
+			t.Errorf("encodeMockInPlace(an HTTP mock with unknown fault kind) = %v; want ErrFaultUnsupported", err)
+		}
+		h.Spec.Fault = &models.Fault{Kind: models.FaultEOF}
 		if _, err := EncodeMock(h, zap.NewNop()); err != nil {
-			t.Errorf("EncodeMock(an HTTP mock with a fault) = %v; want it written as it is", err)
+			t.Errorf("EncodeMock(an HTTP mock with a valid fault) = %v; want nil", err)
 		}
 	})
 }

@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,7 +53,7 @@ import (
 
 // roundState is the round's state that changes holding mu alone.
 type roundState struct {
-	mu sync.Mutex
+	mu roundMutex
 	// gen is the round's generation (integrations.RoundAt.Gen), and moved
 	// what moved it last; bounds its boundary count
 	// (integrations.RoundAt.Bounds), which moves with gen at a view's

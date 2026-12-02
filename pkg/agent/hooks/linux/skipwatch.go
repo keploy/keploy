@@ -111,11 +111,13 @@ const readinessBackstop = "the readiness watch calls a start ready only at a mem
 // programSkips is the coverage map: every program of keploy's objects (the
 // main object's and unixconn's), by name.
 var programSkips = map[string]programSkip{
-	// cgroup and sock_ops programs: the kernel runs them for every event.
+	// cgroup, sock_ops, and socket filter programs: the kernel runs them for every event.
 	"k_bind4":            guardFree,
 	"k_bind6":            guardFree,
 	"k_connect4":         guardFree,
 	"k_connect6":         guardFree,
+	"k_dns_egress":       guardFree,
+	"k_dns_slot_filter":  guardFree,
 	"k_getpeername4":     guardFree,
 	"k_getpeername6":     guardFree,
 	"k_post_bind4":       guardFree,

@@ -52,6 +52,14 @@ type ProxyAddressReporter interface {
 	ProxyIPv4() string
 }
 
+// ProxyIPv6AddressReporter is the optional extension implemented by hooks that
+// know a native IPv6 address the application reaches the proxy at (single-stack
+// IPv6 pods). Returns "" when the proxy has no native IPv6 address.
+type ProxyIPv6AddressReporter interface {
+	// ProxyIPv6 is only meaningful once Load has returned.
+	ProxyIPv6() string
+}
+
 // ProxyPortsSetter is the optional extension implemented by hooks that can be
 // told, once loaded, that the proxy listens on another port than the one they
 // loaded with, or its DNS server does: the proxy moved off a port another
@@ -59,6 +67,42 @@ type ProxyAddressReporter interface {
 // taken port a failed start.
 type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
+}
+
+// DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
+// receive dedicated slot ports per agent lifetime. Must match
+// KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by
+// pkg/agent/hooks/linux/mirrors_test.go).
+const DNSMaxSlots = 16
+
+// DNSSlotPortsSetter is the optional extension implemented by hooks that route
+// each distinct UDP DNS nameserver to its own dedicated slot port (slot 0 =
+// main DNSPort on the exact redirect target, slots 1..15 = auxiliary ports
+// over a fixed contiguous port range) so concurrent multi-nameserver queries
+// on one shared UDP socket (e.g. Netty DnsNameResolver) never clobber each
+// other's SNAT target while single-nameserver pods stay on DNSPort alone.
+// Implementations MUST also implement DNSSlotFilterAttacher; otherwise the
+// proxy refuses to open auxiliary slot listeners (fail closed).
+type DNSSlotPortsSetter interface {
+	SetDNSSlotPorts(v4Ports, v6Ports []uint32) error
+	ClearDNSSlotPorts()
+}
+
+// DNSSlotFilterAttacher is implemented by hooks that attach a kernel socket
+// filter (SO_ATTACH_BPF) inside ListenConfig.Control before bind() on every
+// UDP DNS listener (slot 0 and auxiliary slots) so unsolicited peers are
+// dropped silently in the kernel before reaching user space.
+type DNSSlotFilterAttacher interface {
+	AttachDNSSlotFilter(rc syscall.RawConn) error
+}
+
+// TCPDNSCreditVerifier is the optional extension implemented by hooks that
+// record one-shot, timestamped TCP SYN credits (dns_tcp_credits) for
+// redirected TCP DNS connections. The TCP DNS accept loop consumes the credit
+// before serving any bytes and closes unsolicited or stale connections
+// immediately (fail closed).
+type TCPDNSCreditVerifier interface {
+	ConsumeTCPDNSCredit(peer netip.AddrPort) (bool, error)
 }
 
 // PIDMapReporter is the optional extension implemented by hooks that count

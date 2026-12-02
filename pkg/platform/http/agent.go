@@ -217,6 +217,16 @@ type agentRun struct {
 	// by the run's end, and ended once the run's volumes have been asked to
 	// go.
 	engine engineWait
+	// appRemovals holds RemovalWatch(es) handed off by App.run for --rm
+	// docker-run app containers that share this agent container's PID/network
+	// namespace. Accepts watches only on a docker agent run until teardown
+	// drains them after the agent container exits, before RemoveRunVolumes.
+	appRemovalsMu     sync.Mutex
+	appRemovalsOpen   bool
+	appRemovalsClosed bool
+	appRemovals       []*kdocker.RemovalWatch
+	agentContainer    string
+	agentContainerID  string
 	// bootReport is the file a native agent reports its start's progress in
 	// (utils.BootProgressFileName, next to its teardown progress file), set
 	// before it starts; "" for a containerised one, whose report is read out
@@ -2972,6 +2982,7 @@ func (a *AgentClient) startAgent(ctx context.Context, isDockerCmd bool, opts mod
 		// Start the agent in Docker container using errgroup
 		// Asked when the stop begins (dockerAgentCancel): the run's CA
 		// volume is freed only once the engine has removed the container.
+		run.openAppRemovals(opts.KeployContainer)
 		removal := kdocker.NewRemovalWatch(a.dockerClient, opts.KeployContainer)
 		grp.Go(func() error {
 			defer cancel() // Cancel agent context when Docker agent stops
@@ -2981,15 +2992,32 @@ func (a *AgentClient) startAgent(ctx context.Context, isDockerCmd bool, opts mod
 			// in which case cmd.Cancel killed the client and it may still run.
 			run.exited()
 			// The run's own volumes (its CA's, and an embedder's) go with its
-			// agent, once the engine has removed the agent's container. The engine keeps it while a
-			// container still mounts it: an agent the stop could not reach,
-			// or an application container run without --rm. Asked within
-			// the run's wait on the engine, begun by the stop or now, which
-			// holds the drains until they have been asked, within its bound
-			// (engineWait).
+			// agent, once the engine has removed both the agent's container and
+			// any --rm application containers of this run whose leftovers lived
+			// in the agent's PID namespace (and therefore could not finish
+			// auto-removal until the agent exited). Asked within the run's wait
+			// on the engine, begun by the stop or now, which holds the drains
+			// until they have been asked, within its bound (engineWait).
 			rmCtx := run.engine.begin(a.logger, opts.KeployContainer, run.scope)
 			removal.Wait(rmCtx, a.logger)
-			kdocker.RemoveRunVolumes(rmCtx, a.logger, a.dockerClient, opts.KeployContainer)
+			appRemovals := run.takeAppRemovals()
+			if removal.StillRunning() {
+				// The agent container still runs (e.g. kill was refused);
+				// shared-PID-ns app containers cannot finish removal until it
+				// exits, so cancel their watches rather than burning rmCtx.
+				for _, appRemoval := range appRemovals {
+					appRemoval.Cancel()
+				}
+			} else {
+				for _, appRemoval := range appRemovals {
+					appRemoval.Wait(rmCtx, a.logger)
+				}
+			}
+			agentID := removal.ContainerID()
+			if agentID == "" {
+				agentID = run.getAgentContainerID()
+			}
+			kdocker.RemoveRunVolumes(rmCtx, a.logger, a.dockerClient, opts.KeployContainer, agentID)
 			run.engine.end()
 			// `docker run` exits with the agent's own status, so this carries
 			// the reason an agent that could not start gave for it.
@@ -4487,6 +4515,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 
 	// Continue with app setup and registration as per normal flow
 	usrApp := a.registerApp(cmd, opts)
+	a.captureAgentContainerID(ctx)
 
 	// Set up cleanup on failure
 	defer func() {
@@ -5713,7 +5742,90 @@ func (a *AgentClient) registerApp(cmd string, opts models.SetupOptions) *app.App
 	// session puts back what the run set up on it (see agentSession).
 	a.session().configure(utils.CmdType(opts.CommandType) == utils.DockerCompose)
 	a.handRestartHooks(usrApp)
+	usrApp.SetOnAppRemovalWatch(a.registerAppRemoval)
 	return usrApp
+}
+
+// captureAgentContainerID records the active docker agent container's 64-char
+// engine ID while the agent is alive, so RemoveRunVolumes can still match
+// dependent app containers whose HostConfig.PidMode/NetworkMode Docker
+// resolved from "container:<name>" to "container:<id>" even if the agent
+// container is already gone by teardown inspect time.
+func (a *AgentClient) captureAgentContainerID(ctx context.Context) {
+	if a.dockerClient == nil || ctx.Err() != nil {
+		return
+	}
+	a.mu.Lock()
+	run := a.run
+	a.mu.Unlock()
+	if run == nil {
+		return
+	}
+	run.appRemovalsMu.Lock()
+	name := run.agentContainer
+	already := run.agentContainerID != ""
+	run.appRemovalsMu.Unlock()
+	if name == "" || already {
+		return
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if info, err := a.dockerClient.ContainerInspect(inspectCtx, name); err == nil && info.ContainerJSONBase != nil && info.ID != "" {
+		run.appRemovalsMu.Lock()
+		if run.agentContainerID == "" {
+			run.agentContainerID = info.ID
+		}
+		run.appRemovalsMu.Unlock()
+	}
+}
+
+// registerAppRemoval hands a --rm docker-run application container's
+// RemovalWatch to the active docker agent run so teardown waits on it after
+// the agent stops and before RemoveRunVolumes. Returns false when no docker
+// agent run is active or its teardown has already drained watches.
+func (a *AgentClient) registerAppRemoval(w *kdocker.RemovalWatch) bool {
+	if w == nil {
+		return false
+	}
+	a.mu.Lock()
+	run := a.run
+	a.mu.Unlock()
+	if run == nil {
+		return false
+	}
+	return run.addAppRemoval(w)
+}
+
+func (r *agentRun) openAppRemovals(agentContainer string) {
+	r.appRemovalsMu.Lock()
+	r.appRemovalsOpen = true
+	r.agentContainer = agentContainer
+	r.appRemovalsMu.Unlock()
+}
+
+func (r *agentRun) getAgentContainerID() string {
+	r.appRemovalsMu.Lock()
+	defer r.appRemovalsMu.Unlock()
+	return r.agentContainerID
+}
+
+func (r *agentRun) addAppRemoval(w *kdocker.RemovalWatch) bool {
+	r.appRemovalsMu.Lock()
+	defer r.appRemovalsMu.Unlock()
+	if !r.appRemovalsOpen || r.appRemovalsClosed {
+		return false
+	}
+	r.appRemovals = append(r.appRemovals, w)
+	return true
+}
+
+func (r *agentRun) takeAppRemovals() []*kdocker.RemovalWatch {
+	r.appRemovalsMu.Lock()
+	defer r.appRemovalsMu.Unlock()
+	r.appRemovalsClosed = true
+	out := r.appRemovals
+	r.appRemovals = nil
+	return out
 }
 
 // handRestartHooks gives app what sets up again, through this client's

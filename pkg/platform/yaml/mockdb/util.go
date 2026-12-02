@@ -562,7 +562,7 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 		sanitizeYAMLStringNodes(&yamlDoc.Spec)
 	default:
 		utils.LogError(logger, nil, "failed to marshal the recorded mock into yaml due to invalid kind of mock")
-		return nil, errors.New("type of mock is invalid")
+		return nil, fmt.Errorf("%w: %q", models.ErrMockInvalidKind, mock.Kind)
 	}
 
 	return &yamlDoc, nil
@@ -1150,20 +1150,15 @@ func connFailureSupported(mock *models.Mock, logger *zap.Logger, rewrite bool) b
 	return false
 }
 
-// faultDropped is why mock is not written: a fault on a call of a kind other
-// than HTTP and gRPC (Mock.ValidateFault). No such kind's document has a
-// place for one, so the write would drop the fault and leave the recorded
-// answer for a replay to serve whole. nil for every other mock: an HTTP or a
-// gRPC mock's fault is written as it is (kind HttpFault, GrpcFault), for the
-// reader to enact or refuse.
+// faultDropped is why mock cannot be written because of its fault: an invalid
+// or unsupported fault on an HTTP, gRPC or HTTP/2 call, or any fault on a call
+// of another kind whose document has no place for one (which would drop the
+// fault and leave the recorded answer for a replay to serve whole).
 func faultDropped(mock *models.Mock) error {
 	if mock == nil {
 		return nil
 	}
-	if mock.Kind == models.HTTP || mock.Kind == models.GRPC_EXPORT {
-		return nil
-	}
-	return mock.ValidateFault()
+	return mock.ValidateFaultForEncode()
 }
 
 // yamlSpecFault is the fault under a document spec's `fault:` key, found

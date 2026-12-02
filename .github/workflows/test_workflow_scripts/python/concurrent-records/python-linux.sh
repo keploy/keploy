@@ -103,7 +103,7 @@ moved_off() {
 own_ports() {
     local name=$1 run=$2 log="record_logs_$2_$1.txt" proxy dns p
     proxy=$(agent_lines "$log" | grep -a -o -E 'Proxy started at port:[0-9]+' | sed 's/.*://' | sort -u)
-    dns=$(agent_lines "$log" | grep -a -o -E 'starting (UDP|TCP) DNS server at addr :[0-9]+' | sed 's/.*://' | sort -u)
+    dns=$(agent_lines "$log" | grep -a -o -E 'starting (UDP|TCP) DNS server at addr [^ ]*:[0-9]+' | sed 's/.*://' | sort -u)
     echo "round $name run $run: proxy on ${proxy:-none}, DNS server on ${dns:-none}"
     if [ -z "$proxy" ] || [ -z "$dns" ]; then
         echo "::error::round $name run $run: its agent did not say on which ports its proxy and DNS server listen"

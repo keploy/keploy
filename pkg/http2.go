@@ -217,8 +217,9 @@ type HTTP2Stream struct {
 	HTTPResp          *http.Response
 	ReqTime, RespTime time.Time
 	// MessageErr, when set, says a gRPC call's compressed message cannot be
-	// inflated (ErrUndecodableGrpcMessage), or inflates past the test-case
-	// size limit (ErrDecompressedTooLarge): the call is no test case.
+	// inflated (ErrUndecodableGrpcMessage), or a side's messages, inflated
+	// and together, come to more than the test-case size limit
+	// (ErrDecompressedTooLarge): the call is no test case.
 	MessageErr error
 }
 
@@ -576,16 +577,22 @@ func (sm *DefaultStreamManager) GetCompleteStreams() []*HTTP2Stream {
 				// Its messages, from each side's bytes, inflated with the
 				// side's grpc-encoding when compressed; a side with none (an
 				// error answer's) keeps no body.
+				// Every message of a side, in wire order: a streaming
+				// call's are all its test (Body, then AdditionalMessages).
 				if len(stream.reqRaw) > 0 {
-					msg, err := ingressMessage(stream.reqRaw, stream.grpcReq.Headers.OrdinaryHeaders["grpc-encoding"])
-					stream.grpcReq.Body = msg
+					msgs, err := ingressMessages(stream.reqRaw, stream.grpcReq.Headers.OrdinaryHeaders["grpc-encoding"])
+					if len(msgs) > 0 {
+						stream.grpcReq.SetMessages(msgs)
+					}
 					if err != nil {
 						http2Stream.MessageErr = fmt.Errorf("request: %w", err)
 					}
 				}
 				if len(stream.respRaw) > 0 {
-					msg, err := ingressMessage(stream.respRaw, stream.grpcResp.Headers.OrdinaryHeaders["grpc-encoding"])
-					stream.grpcResp.Body = msg
+					msgs, err := ingressMessages(stream.respRaw, stream.grpcResp.Headers.OrdinaryHeaders["grpc-encoding"])
+					if len(msgs) > 0 {
+						stream.grpcResp.SetMessages(msgs)
+					}
 					if err != nil && http2Stream.MessageErr == nil {
 						http2Stream.MessageErr = fmt.Errorf("response: %w", err)
 					}
@@ -1617,25 +1624,61 @@ func CreateLengthPrefixedMessageFromPayload(data []byte) models.GrpcLengthPrefix
 	return msg
 }
 
-// ingressMessage is the message a call's side carries, from its bytes
-// (CreateLengthPrefixedMessageFromPayload), inflated with the side's
-// grpc-encoding when compressed (inflatedGrpcMessage). A compressed message cut
-// short, or one that does not inflate, is ErrUndecodableGrpcMessage; one that
-// inflates past MaxGrpcInflateBytes is ErrDecompressedTooLarge.
-func ingressMessage(raw []byte, encoding string) (models.GrpcLengthPrefixedMessage, error) {
-	// Only its first message is recorded: it is bounded alone.
-	if len(raw) < 5 || raw[0] == 0 {
-		return CreateLengthPrefixedMessageFromPayload(raw), nil
+// ingressMessages is every message a call's side carries, in wire order,
+// from its bytes (length-prefixed: a DATA frame may hold several messages, or
+// part of one). An uncompressed message is read as
+// CreateLengthPrefixedMessageFromPayload reads it, so a unary call is
+// recorded exactly as it always was; a compressed one is inflated with the
+// side's grpc-encoding and kept uncompressed (inflatedGrpcMessage). The
+// side's messages together, compressed ones as they inflate, come to at most
+// MaxGrpcInflateBytes: past it is ErrDecompressedTooLarge, with the messages
+// before it (a stream of many small messages is bounded as one large one
+// is). A compressed message cut short, or one that does not inflate, is
+// ErrUndecodableGrpcMessage, with the messages before it; an uncompressed
+// one cut short is kept as the bytes that came, as it always was. Bytes too
+// few for a prefix (1 to 4) are kept as the side's one message when they
+// are all it carries, as they always were, and dropped after a message: a
+// fragment no message prefix covers is no message of the call.
+func ingressMessages(raw []byte, encoding string) ([]models.GrpcLengthPrefixedMessage, error) {
+	var msgs []models.GrpcLengthPrefixedMessage
+	left := int64(MaxGrpcInflateBytes)
+	for off := 0; off < len(raw); {
+		rest := raw[off:]
+		if len(rest) < 5 && off > 0 {
+			break
+		}
+		end := len(rest)
+		if len(rest) >= 5 {
+			if e := 5 + int(binary.BigEndian.Uint32(rest[1:5])); e >= 5 && e <= len(rest) {
+				end = e
+			} else if rest[0] != 0 {
+				return msgs, fmt.Errorf("%w: cut short", ErrUndecodableGrpcMessage)
+			}
+		}
+		if len(rest) < 5 || rest[0] == 0 {
+			// Uncompressed (or too short for a prefix): as it always was.
+			if n := int64(max(end-5, 0)); n > left {
+				return msgs, fmt.Errorf("gRPC messages come to more than %d bytes: %w", MaxGrpcInflateBytes, ErrDecompressedTooLarge)
+			} else {
+				left -= n
+			}
+			msgs = append(msgs, CreateLengthPrefixedMessageFromPayload(rest[:end]))
+			off += end
+			continue
+		}
+		msg, err := inflatedGrpcMessage(rest[0], rest[5:end], encoding, left)
+		if err != nil {
+			return msgs, err
+		}
+		left -= int64(msg.MessageLength)
+		msgs = append(msgs, msg)
+		off += end
 	}
-	end := 5 + int(binary.BigEndian.Uint32(raw[1:5]))
-	if end < 5 || end > len(raw) {
-		return models.GrpcLengthPrefixedMessage{}, fmt.Errorf("%w: cut short", ErrUndecodableGrpcMessage)
-	}
-	return inflatedGrpcMessage(raw[0], raw[5:end], encoding, MaxGrpcInflateBytes)
+	return msgs, nil
 }
 
 // MaxGrpcInflateBytes bounds what one side of a gRPC call inflates to, all
-// its messages together (SplitGrpcMessages, ingressMessage): the test-case
+// its messages together (SplitGrpcMessages, ingressMessages): the test-case
 // size limit (hooks/conn MaxTestCaseSize, which imports this package), as
 // the HTTP capture bounds a body it decompresses. A call whose messages
 // inflate past it is no test case, as one past it on the wire is not; the

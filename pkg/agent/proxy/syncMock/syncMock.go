@@ -2480,6 +2480,26 @@ func (m *SyncMockManager) OutQueuedTo(ch chan<- *models.Mock) bool {
 	return false
 }
 
+// OutDrainedTo returns a channel that is closed once an active output drainer
+// for ch has finished delivering or giving up its queued mocks and run each
+// send's done callback, or nil when no drainer is active for ch.
+func (m *SyncMockManager) OutDrainedTo(ch chan<- *models.Mock) <-chan struct{} {
+	if m == nil || ch == nil {
+		return nil
+	}
+	m.outQueueMu.Lock()
+	defer m.outQueueMu.Unlock()
+	if m.out != nil && m.out.ch == ch && m.out.draining {
+		return m.out.drained
+	}
+	for l := range m.outOld {
+		if l.ch == ch {
+			return l.drained
+		}
+	}
+	return nil
+}
+
 // outStallBound is the drainer's stall bound: outChanStall unless a test set
 // outStall.
 func (m *SyncMockManager) outStallBound() time.Duration {
@@ -4446,7 +4466,8 @@ func withLate(late map[string][]string, test string, mock *models.Mock) map[stri
 }
 
 // isOpenAtStopMock reports whether mock records a call still waiting for its
-// first response byte when recording stopped (Fault.OpenAtStop). Such mocks
+// answer when recording stopped (Fault.OpenAtStop): for its first response
+// byte, or for the rest after its head (Fault.AfterHead). Such mocks
 // are owned by the stop rather than any single test window: syncMock flushes
 // them verbatim even after StartupMockTestCaseWindow has elapsed and preserves
 // them across per-test reapers, without triggering shared leave-outs if one is
