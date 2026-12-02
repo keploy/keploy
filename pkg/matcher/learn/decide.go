@@ -67,6 +67,7 @@ const (
 	EditNoiseAtWord   EditKind = "noise-at-word"
 	EditNoiseAtField  EditKind = "noise-at-field"
 	EditGive          EditKind = "give"
+	EditDeclareClock  EditKind = "declare-clock"
 	EditReRecord      EditKind = "re-record"
 	EditFixApp        EditKind = "fix-app"
 	EditNone          EditKind = "none"

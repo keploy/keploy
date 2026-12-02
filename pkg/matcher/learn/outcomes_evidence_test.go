@@ -923,14 +923,17 @@ func TestOutcomeASecondAnotherTestsAnswerAlsoHoldsIsTheCallsOwnRead(t *testing.T
 // A coarse clock read (1 s) that another test's answer also holds, made earlier
 // in the test before the call's own window (for example, when round F's insert
 // crossed a second boundary after two intervening DB calls):
-//   - under the time default (TimeForm), learning proves the value a read of
-//     the app's clock since its test began in both runs (sinceBegin for client
-//     tests, fromTestBegin for server tests, or an uncompared offset in the
-//     call's own window) and settles it by form alone, naming another-scope
-//     and the other test's mock;
+//   - under the time default (TimeForm), learning proves the value a plain read
+//     of the app's clock since its test began in both runs (sinceBegin for
+//     client tests, fromTestBegin for server tests, in UTC or the app's zone,
+//     with no cut-level or carried refusal) and settles it by form alone,
+//     naming another-scope and the other test's mock;
 //   - under strict times (TimeForm off), when the moment was made before the
-//     test began, at a fine cut (microseconds), or at a key place (_id), it
-//     stays refused as another-scope.
+//     test began, at a fine cut (microseconds), at a key place (_id), or for a
+//     carried offset/time-to-live (whether offsets are compared or not), it
+//     stays refused as another-scope;
+//   - coarse another-scope refusals that stand offer declaring kind: clock in
+//     keploy.yml first (fine-cut picks keep move-to-mocks/startup).
 func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderTheTimeDefault(t *testing.T) {
 	const p = "body.docs.msgs.0.payload.created_at"
 	const lead = 111 * time.Second
@@ -956,9 +959,22 @@ func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderT
 			t.Fatalf("%s: learned line %q must name another-scope and mock-842", what, d.Line)
 		}
 	}
+	assertDeclareClockFirst := func(what string, d Decision, field string) {
+		t.Helper()
+		if d.Refusal == nil || len(d.Refusal.Edits) == 0 || d.Refusal.Edits[0] != (Edit{Kind: EditDeclareClock, Field: field}) {
+			t.Fatalf("%s: edits = %+v; want EditDeclareClock for %s first", what, d.Refusal.Edits, field)
+		}
+		if want := "declare " + field + " as kind: clock in keploy.yml"; !strings.Contains(d.Line, want) {
+			t.Fatalf("%s: line %q must contain %q", what, d.Line, want)
+		}
+		if back, ok := ParseRefusal(d.Line); !ok || len(back.Edits) == 0 || back.Edits[0] != d.Refusal.Edits[0] {
+			t.Fatalf("%s: ParseRefusal(%q) failed round-trip: ok=%v back=%+v", what, d.Line, ok, back)
+		}
+	}
 
 	makeClientInput := func(path string, typ Type, rec, live string, rBegan, fBegan time.Time, timeForm bool) Input {
 		w := iWin(oAt, fCallAt, 100*time.Millisecond)
+		w.offsets = true
 		w.Rec.Began = rBegan
 		w.F.Began = fBegan
 		in := iCall(path, typ, rec, live, oAt, fCallAt, w, nil, []Raw{otherAns(rec, live)})
@@ -974,18 +990,23 @@ func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderT
 	d := oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rBegan, fBegan, true)), recSec, liveSec)
 	assertSettled("client test TimeForm on, read since begin", d, recSec, liveSec)
 
-	// 2. Client test, TimeForm off (strict): stays refused another-scope.
+	// 2. Client test, TimeForm off (strict): stays refused another-scope and offers declare-clock first.
 	d = oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rBegan, fBegan, false)), recSec, liveSec)
 	oRefused(t, "client test TimeForm off (strict)", d, RefusalAnotherScope, "mock-842")
+	assertDeclareClockFirst("client test TimeForm off (strict)", d, p)
 
 	// 3. Client test, TimeForm on, Began 2 s AFTER the reads (made before test began): refused.
 	d = oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rRead.Add(2*time.Second), fRead.Add(2*time.Second), true)), recSec, liveSec)
 	oRefused(t, "client test read before test began", d, RefusalAnotherScope, "mock-842")
+	assertDeclareClockFirst("client test read before test began", d, p)
 
-	// 4. Client test, TimeForm on, microsecond values (fine pick): refused.
+	// 4. Client test, TimeForm on, microsecond values (fine pick): refused, no declare-clock edit.
 	recMicro, liveMicro := iMicro(rRead), iMicro(fRead)
 	d = oWord(t, Decide(makeClientInput(p, String, recMicro, liveMicro, rBegan, fBegan, true)), recMicro, liveMicro)
 	oRefused(t, "client test microsecond fine cut", d, RefusalAnotherScope, "mock-842")
+	if oEdits(d.Refusal, EditDeclareClock) {
+		t.Fatalf("fine-cut microsecond refusal must not offer declare-clock: edits=%+v", d.Refusal.Edits)
+	}
 
 	// 5. Key place (_id), TimeForm on, read since test began: keys are never settled by form.
 	d = oWord(t, Decide(makeClientInput("body.docs.msgs.0._id", Number, recSec, liveSec, rBegan, fBegan, true)), recSec, liveSec)
@@ -993,6 +1014,7 @@ func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderT
 
 	// 6. Server test (!clientTests), TimeForm on, TestFrom before reads: settled by form.
 	wSrv := iWin(oAt, fCallAt, 100*time.Millisecond)
+	wSrv.offsets = true
 	wSrv.Rec.TestFrom = rBegan
 	wSrv.F.TestFrom = fBegan
 	inSrv := iCall(p, Number, recSec, liveSec, oAt, fCallAt, wSrv, nil, []Raw{otherAns(recSec, liveSec)})
@@ -1002,6 +1024,7 @@ func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderT
 
 	// 7. Server test (!clientTests), TimeForm on, TestFrom after reads: stays refused.
 	wSrvLate := iWin(oAt, fCallAt, 100*time.Millisecond)
+	wSrvLate.offsets = true
 	wSrvLate.Rec.TestFrom = oAt
 	wSrvLate.F.TestFrom = fCallAt
 	inSrvLate := iCall(p, Number, recSec, liveSec, oAt, fCallAt, wSrvLate, nil, []Raw{otherAns(recSec, liveSec)})
@@ -1009,19 +1032,89 @@ func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderT
 	d = oWord(t, Decide(inSrvLate), recSec, liveSec)
 	oRefused(t, "server test read before TestFrom", d, RefusalAnotherScope, "mock-842")
 
-	// 8. Uncompared offset in the call's own window (w.offsets == false) with
-	//    coarse another-scope answer: settled under TimeForm on, refused under strict.
+	// 8. Carried 5 m TTL in the call's own window with coarse another-scope answer:
+	//    must stay refused under TimeForm on and off, whether offsets are compared or not.
 	const ttl = 5 * time.Minute
 	rTTL, fTTL := sec(rRead.Add(ttl)), sec(fRead.Add(ttl))
-	wUncomp := iWin(oAt, fAt, 100*time.Millisecond)
-	wUncomp.offsets = false
-	inUncomp := iCall(p, Number, rTTL, fTTL, oAt, fAt, wUncomp, nil, []Raw{otherAns(rTTL, fTTL)})
-	inUncomp.TimeForm = true
-	d = oWord(t, Decide(inUncomp), rTTL, fTTL)
-	assertSettled("uncompared offset in own window, TimeForm on", d, rTTL, fTTL)
-	inUncomp.TimeForm = false
-	d = oWord(t, Decide(inUncomp), rTTL, fTTL)
-	oRefused(t, "uncompared offset in own window, TimeForm off", d, RefusalAnotherScope, "mock-842")
+	for _, offsets := range []bool{true, false} {
+		for _, timeForm := range []bool{true, false} {
+			wTTL := iWin(oAt, fAt, 100*time.Millisecond)
+			wTTL.offsets = offsets
+			inTTL := iCall(p, Number, rTTL, fTTL, oAt, fAt, wTTL, nil, []Raw{otherAns(rTTL, fTTL)})
+			inTTL.TimeForm = timeForm
+			d = oWord(t, Decide(inTTL), rTTL, fTTL)
+			oRefused(t, fmt.Sprintf("carried 5m TTL offsets=%v TimeForm=%v", offsets, timeForm), d, RefusalAnotherScope, "mock-842")
+		}
+	}
+
+	// 9. Pre-begin millisecond epoch copy with identical look-back gap in both runs
+	//    (offsets compared): clockInWindow refuses it as a fine look-back (cutWhy),
+	//    and it must NOT be settled via provedClock.
+	rMsStamp := oAt.Add(-1307 * time.Millisecond)
+	fMsStamp := fAt.Add(-1307 * time.Millisecond)
+	rMsBegan := rMsStamp.Add(200 * time.Millisecond)
+	fMsBegan := fMsStamp.Add(200 * time.Millisecond)
+	recMs, liveMs := iEpochMs(rMsStamp), iEpochMs(fMsStamp)
+	wMs := iWin(oAt, fAt, 100*time.Millisecond)
+	wMs.offsets = true
+	wMs.Rec.Began = rMsBegan
+	wMs.F.Began = fMsBegan
+	inMs := iCall(p, Number, recMs, liveMs, oAt, fAt, wMs, nil, []Raw{otherAns(recMs, liveMs)})
+	inMs.Drifts.clientTests = true
+	inMs.TimeForm = true
+	d = oWord(t, Decide(inMs), recMs, liveMs)
+	oRefused(t, "pre-begin ms epoch copy at same look-back (offsets compared)", d, RefusalAnotherScope, "mock-842")
+
+	// 10. Pre-begin 1 s copy with offsets uncompared: stamped 3.7 s before call,
+	//     test began 1.2 s after stamp; must stay refused another-scope.
+	rPreStamp := oAt.Add(-3700 * time.Millisecond)
+	fPreStamp := fAt.Add(-3700 * time.Millisecond)
+	recPre, livePre := sec(rPreStamp), sec(fPreStamp)
+	wPre := iWin(oAt, fAt, 100*time.Millisecond)
+	wPre.offsets = false
+	wPre.Rec.Began = rPreStamp.Add(1200 * time.Millisecond)
+	wPre.F.Began = fPreStamp.Add(1200 * time.Millisecond)
+	inPre := iCall(p, Number, recPre, livePre, oAt, fAt, wPre, nil, []Raw{otherAns(recPre, livePre)})
+	inPre.Drifts.clientTests = true
+	inPre.TimeForm = true
+	d = oWord(t, Decide(inPre), recPre, livePre)
+	oRefused(t, "pre-begin 1s copy (offsets uncompared)", d, RefusalAnotherScope, "mock-842")
+
+	// 11. Carried 59 s TTL from another test's answer stamped 65 s before call
+	//     (expiry lands 6 s before call, inside the test's begin span): step 5
+	//     refuses it as a carried look-back (cutWhy != ""), so provedSinceBegin
+	//     must respect cutWhy and keep it refused another-scope.
+	rCarryStamp := oAt.Add(-65 * time.Second)
+	fCarryStamp := fAt.Add(-65 * time.Second)
+	rCarryExp, fCarryExp := sec(rCarryStamp.Add(59*time.Second)), sec(fCarryStamp.Add(59*time.Second))
+	wCarry := iWin(oAt, fAt, 100*time.Millisecond)
+	wCarry.offsets = true
+	wCarry.Rec.Began = rCarryStamp.Add(1200 * time.Millisecond)
+	wCarry.F.Began = fCarryStamp.Add(1200 * time.Millisecond)
+	inCarry := iCall(p, Number, rCarryExp, fCarryExp, oAt, fAt, wCarry, nil, []Raw{otherAns(rCarryExp, fCarryExp)})
+	inCarry.Drifts.clientTests = true
+	inCarry.TimeForm = true
+	d = oWord(t, Decide(inCarry), rCarryExp, fCarryExp)
+	oRefused(t, "carried 59s TTL inside begin span (cutWhy guard)", d, RefusalAnotherScope, "mock-842")
+
+	// 12. Wall-clock timestamp of no zone written in the application's non-UTC
+	//     zone (IST +05:30), read since test began: provedSinceBegin must pass
+	//     the app zone to holdsRead so it settles under TimeForm on.
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	wall := func(x time.Time) string { return x.In(ist).Format("2006-01-02 15:04:05") }
+	recWall, liveWall := wall(rRead), wall(fRead)
+	wZone := iWin(oAt, fCallAt, 100*time.Millisecond)
+	wZone.offsets = true
+	wZone.Rec.Began = rBegan
+	wZone.F.Began = fBegan
+	wZone.Rec.Zone = ist
+	wZone.F.Zone = ist
+	inZone := iCall(p, String, recWall, liveWall, oAt, fCallAt, wZone, nil, []Raw{otherAns(recWall, liveWall)})
+	inZone.Drifts.clientTests = true
+	inZone.Drifts.zone = ist
+	inZone.TimeForm = true
+	d = oWord(t, Decide(inZone), recWall, liveWall)
+	assertSettled("wall-clock in app zone (IST) read since begin", d, recWall, liveWall)
 }
 
 // A start-up answer round F served as recorded, asked in a session of its

@@ -46,6 +46,7 @@ var editForms = map[EditKind]string{
 	EditNoiseAtWord:   "%k",
 	EditNoiseAtField:  "%k",
 	EditGive:          "give it in the test: keploytest.Given(t, %n, v)",
+	EditDeclareClock:  "declare %f as kind: clock in keploy.yml",
 	EditReRecord:      "re-record",
 	EditFixApp:        "the app changed: fix it",
 	EditNone:          "none, this is the guard",
