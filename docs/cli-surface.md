@@ -51,10 +51,13 @@ Only per-test-tier mocks are eligible. DNS is excluded. Under the
 default lax classification, no tag value makes an HTTP, HTTP2,
 Postgres, PostgresV2, MySQL, or Generic mock per-test: an untagged
 mock is session-tier, and a non-canonical tag such as `mocks` is too
-(`DeriveLifetime` rules 4 and 5 in `pkg/models/lifetime.go`). That
-disk-load fallback turns off only when `KEPLOY_STRICT_MOCK_WINDOW` is
-`1`, `true`, `yes`, or `on` at process start. `test.strictMockWindow:
-true` does not turn it off. A mock whose recorder stated a lifetime
+(`DeriveLifetime` rules 4 and 5 in `pkg/models/lifetime.go`). Setting
+`KEPLOY_STRICT_MOCK_WINDOW` to `1`, `true`, `yes`, or `on` at process
+start turns off only the second half: a non-canonical, non-empty tag
+is then kept per-test. A mock with no type tag at all stays
+session-tier either way, so strict-window mode alone does not make it
+checkable. `test.strictMockWindow: true` turns off neither half at
+disk-load time. A mock whose recorder stated a lifetime
 is kept as stated, including a stated per-test lifetime, and that
 mock can be checked. A metadata tag alone does not. Mongo, Redis, and
 gRPC-style kinds are outside that fallback, so their per-test mocks
