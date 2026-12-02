@@ -627,6 +627,7 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 			pauseCounted = true
 			if lostToPause || reqCapture.LostToPause() || respCapture.LostToPause() {
 				syncMock.FromContextOrGlobal(ctx).NoteNotRecordedUnderPressure(connName)
+				noteHTTP1IngressDrop(ctx, logger, req, pm.loadIncomingOpts())
 			}
 		}
 		// The exchange may be captured: open its window before the request
@@ -1031,6 +1032,7 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 			// was found): a stop's drain waits for that note, so the
 			// summary it lets be read holds the count.
 			hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			noteHTTP1IngressDrop(ctx, logger, req, pm.loadIncomingOpts())
 			shouldCapture = false
 		}
 
@@ -1100,6 +1102,7 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 				// Counted and told before the deferred window close and
 				// note's end let a stop's drain read the summary.
 				hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+				noteHTTP1IngressDrop(ctx, logger, capturedReq, pm.loadIncomingOpts())
 				return
 			}
 
@@ -1578,6 +1581,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		paused := isIngressRecordingPaused()
 		if paused && connCapture && !isHTTPUpgrade(req) {
 			notRecordedUnderPressure()
+			noteHTTP1IngressDrop(ctx, logger, req, pm.loadIncomingOpts())
 		}
 		if forceCloseActive && paused {
 			demoteToBypass()
@@ -1766,6 +1770,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			cutCounted = true
 			if reqCapture.LostToPause() || respCapture.LostToPause() {
 				notRecordedUnderPressure()
+				noteHTTP1IngressDrop(ctx, logger, req, pm.loadIncomingOpts())
 			}
 		}
 		if captureEligible && preBufferedReqBody == nil && req.Body != nil && req.Body != http.NoBody {
@@ -2144,6 +2149,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				zap.Any("metadata", utils.GetReqMeta(ctx, req)),
 				zap.Int("status_code", resp.StatusCode))
 			hooksUtils.NoteOverSizeLimit(ctx, logger, req, pm.loadIncomingOpts(), hooksUtils.BodyLimit)
+			noteHTTP1IngressDrop(ctx, logger, req, pm.loadIncomingOpts())
 		}
 		if captureEligible && !reqTeeTruncated && !respTeeTruncated {
 			// Noted as the answer's end was found (markEnd), before the
@@ -2207,6 +2213,7 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 						zap.Any("metadata", utils.GetReqMeta(ctx, capturedReq)),
 						zap.Int("status_code", capturedResp.StatusCode))
 					hooksUtils.NoteOverSizeLimit(ctx, logger, capturedReq, pm.loadIncomingOpts(), hooksUtils.TestCaseLimit)
+					noteHTTP1IngressDrop(ctx, logger, capturedReq, pm.loadIncomingOpts())
 					return
 				}
 
@@ -2254,6 +2261,32 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			return
 		}
 	}
+}
+
+// noteHTTP1IngressDrop records a non-filtered HTTP/1.x exchange dropped before
+// CaptureHook during an active recording (memory-guard pause or capture-budget
+// limit) so sidecar zero-capture diagnostics see it as observed and dropped.
+func noteHTTP1IngressDrop(ctx context.Context, logger *zap.Logger, req *http.Request, opts models.IncomingOptions) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	if !syncMock.FromContextOrGlobal(ctx).Recording() {
+		return
+	}
+	filtered := req
+	if len(opts.Filters) > 0 && req.Host != "" && req.Header.Get("Host") == "" {
+		withHost := *req
+		withHost.Header = req.Header.Clone()
+		if withHost.Header == nil {
+			withHost.Header = http.Header{}
+		}
+		withHost.Header.Set("Host", req.Host)
+		filtered = &withHost
+	}
+	if hooksUtils.IsFiltered(logger, filtered, opts) {
+		return
+	}
+	hooksUtils.NoteIngressStats(true, true)
 }
 
 // ingressConnName names an ingress connection, its client's address and the

@@ -67,10 +67,11 @@ var CaptureHook CaptureFunc = Capture
 var GRPCCaptureHook func(req *models.GrpcReq, resp *models.GrpcResp) (isDuplicate bool, schemaKey string)
 
 // IngressStatsObserver, when set, is notified for non-filtered incoming
-// exchanges observed on the gRPC/HTTP2 capture paths during an active
-// recording — including calls dropped before GRPCCaptureHook/CaptureHook by
-// a memory-guard pause, an inverted capture window, or size/inflate limits —
-// so sidecar zero-capture diagnostics never miss gRPC-only traffic.
+// exchanges dropped before CaptureHook/GRPCCaptureHook during an active
+// recording — including HTTP/1.x, HTTP/2 (h2c), and gRPC calls dropped by a
+// memory-guard pause, an inverted capture window, or size/inflate limits — as
+// well as normal gRPC calls when GRPCCaptureHook is nil and post-hook gRPC
+// over-size drops.
 //   - seen:    count one non-filtered exchange observed by the agent
 //   - dropped: count one non-filtered exchange dropped without capture
 var IngressStatsObserver func(seen, dropped bool)
