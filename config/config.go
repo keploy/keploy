@@ -888,13 +888,19 @@ func TestSetNames(values []string) []string {
 	return out
 }
 
+// SetSelectedServices selects the services named by --services. Like -t, a
+// comma-separated flag keeps the space after each comma ("svc-a, svc-b" gives
+// " svc-b"), so each name is trimmed and a blank one is no name; an untrimmed
+// name matches no mapping and its schema is skipped.
 func SetSelectedServices(conf *Config, services []string) {
-	// string is "s1,s2" so i want to get s1,s2
-	conf.Contract.Services = services
+	conf.Contract.Services = TestSetNames(services)
 }
 
+// SetSelectedContractTests selects the test sets named by --tests, trimmed as
+// SetSelectedServices trims them: an untrimmed name matches no recorded test
+// set, so its schema is never generated.
 func SetSelectedContractTests(conf *Config, tests []string) {
-	conf.Contract.Tests = tests
+	conf.Contract.Tests = TestSetNames(tests)
 }
 
 // SetSelectedTestSets selects the test sets testSets names for a report,
