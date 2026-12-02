@@ -135,7 +135,13 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 			// HTTP/1.x request is (incoming/http.go). A pause of the memory
 			// guard as its request was read costs it, as it costs an
 			// HTTP/1.x request read then (pausedAtRequest): its mocks went.
+			if Utils.SkipEndedRecording(ctx, stream.HTTPReq, stream.HTTPResp) {
+				return
+			}
 			if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
+				if !Utils.IsFiltered(logger, stream.HTTPReq, opts) {
+					Utils.NoteIngressStats(true, true)
+				}
 				_ = stream.HTTPReq.Body.Close()
 				_ = stream.HTTPResp.Body.Close()
 				return
@@ -151,9 +157,13 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 			// test-case size limit (inflated, a stream's together) is
 			// skipped as one past it on the wire. Told unless the
 			// recording's filters leave the call out anyway.
+			if Utils.SkipEndedRecording(ctx, nil, nil) {
+				return
+			}
 			if Utils.IsGrpcFiltered(logger, stream.GRPCReq, opts) {
 				return
 			}
+			Utils.NoteIngressStats(true, true)
 			method := zap.String("method", stream.GRPCReq.Headers.PseudoHeaders[":path"])
 			if errors.Is(stream.MessageErr, pkg.ErrDecompressedTooLarge) {
 				logger.Error("gRPC test case data exceeds the test-case size limit, skipping capture",

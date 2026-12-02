@@ -66,6 +66,23 @@ var CaptureHook CaptureFunc = Capture
 // nil means no dedup.
 var GRPCCaptureHook func(req *models.GrpcReq, resp *models.GrpcResp) (isDuplicate bool, schemaKey string)
 
+// IngressStatsObserver, when set, is notified for non-filtered incoming
+// exchanges observed on the gRPC/HTTP2 capture paths during an active
+// recording — including calls dropped before GRPCCaptureHook/CaptureHook by
+// a memory-guard pause, an inverted capture window, or size/inflate limits —
+// so sidecar zero-capture diagnostics never miss gRPC-only traffic.
+//   - seen:    count one non-filtered exchange observed by the agent
+//   - dropped: count one non-filtered exchange dropped without capture
+var IngressStatsObserver func(seen, dropped bool)
+
+// NoteIngressStats forwards a non-filtered ingress observation to
+// IngressStatsObserver when installed.
+func NoteIngressStats(seen, dropped bool) {
+	if fn := IngressStatsObserver; fn != nil {
+		fn(seen, dropped)
+	}
+}
+
 // MaxTestCaseSize is the maximum combined size of HTTP/gRPC request and
 // response (5 MiB). An exchange over it is not recorded as a test case, and is
 // counted for the recording's summary (NoteOverSizeLimit, TestCaseLimit).
@@ -854,7 +871,13 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 
-	if SkipEndedRecording(ctx, nil, nil) || SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
+	if SkipEndedRecording(ctx, nil, nil) {
+		return
+	}
+	if SkipGRPCUnderPressure(ctx, http2Stream.RequestPaused) {
+		if !IsGrpcFiltered(logger, http2Stream.GRPCReq, opts) {
+			NoteIngressStats(true, true)
+		}
 		return
 	}
 
@@ -873,6 +896,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	// Fail closed BEFORE GRPCCaptureHook (static dedup) and NextTestID so an
 	// inverted first call never marks a schema as seen or burns a test ID.
 	if models.IsInvertedWindow(reqTime, resTime) {
+		NoteIngressStats(true, true)
 		win.Close()
 		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
 		invName := utils.URLPathShape(u)
@@ -903,6 +927,8 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	var schemaKey string
 	if GRPCCaptureHook != nil {
 		isDuplicate, schemaKey = GRPCCaptureHook(http2Stream.GRPCReq, http2Stream.GRPCResp)
+	} else {
+		NoteIngressStats(true, false)
 	}
 
 	if synchronous {
@@ -940,6 +966,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 			zap.String("path", utils.URLPathShape(u)),
 			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
 		// Counted and told as an HTTP call over the limit is (Capture).
+		NoteIngressStats(false, true)
 		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
 		return
 	}
