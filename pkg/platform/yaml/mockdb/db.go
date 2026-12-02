@@ -162,6 +162,12 @@ type MockYaml struct {
 	// so the gob hot path looks at a set's files once, not on every insert.
 	// Forgotten at Close and when a set's files are deleted.
 	gobSets sync.Map
+
+	// mockCache caches decoded mocks per (path, mockFileName) so repeated
+	// replay/report reads of the same test set avoid re-parsing the mock file.
+	mockCache    map[string]*cachedMockFile
+	mockCacheGen map[string]uint64
+	mockCacheMu  sync.RWMutex
 }
 
 // gobFileWriter is the gob file as the writer's buffer writes to it. Each
@@ -270,12 +276,113 @@ func New(Logger *zap.Logger, mockPath string, mockName string) *MockYaml {
 
 func NewWithFormat(Logger *zap.Logger, mockPath string, mockName string, format yaml.Format) *MockYaml {
 	return &MockYaml{
-		MockPath:  mockPath,
-		MockName:  mockName,
-		Logger:    Logger,
-		idCounter: -1,
-		Format:    format,
+		MockPath:     mockPath,
+		MockName:     mockName,
+		Logger:       Logger,
+		idCounter:    -1,
+		Format:       format,
+		mockCache:    make(map[string]*cachedMockFile),
+		mockCacheGen: make(map[string]uint64),
 	}
+}
+
+type cachedMockFile struct {
+	mocks        []*models.Mock
+	fromGob      bool
+	cut          bool
+	hasContent   bool
+	connFailures int
+	unmet        []models.UnmetRequirement
+	skipped      []*skippedEntry
+	readAt       os.FileInfo
+	mockFilePath string
+	statSize     int64
+	statModTime  time.Time
+	rulesGen     uint64
+}
+
+func (ys *MockYaml) invalidateCache(path, mockFileName string) {
+	cacheKey := filepath.Join(path, mockFileName)
+	ys.mockCacheMu.Lock()
+	defer ys.mockCacheMu.Unlock()
+	if ys.mockCacheGen == nil {
+		ys.mockCacheGen = make(map[string]uint64)
+	}
+	ys.mockCacheGen[cacheKey]++
+	if ys.mockCache != nil {
+		delete(ys.mockCache, cacheKey)
+	}
+}
+
+func (ys *MockYaml) invalidateAllCache() {
+	ys.mockCacheMu.Lock()
+	defer ys.mockCacheMu.Unlock()
+	if ys.mockCacheGen == nil {
+		ys.mockCacheGen = make(map[string]uint64)
+	}
+	for k := range ys.mockCacheGen {
+		ys.mockCacheGen[k]++
+	}
+	if ys.mockCache != nil {
+		for k := range ys.mockCache {
+			ys.mockCacheGen[k]++
+		}
+		clear(ys.mockCache)
+	}
+}
+
+func (ys *MockYaml) cacheGeneration(path, mockFileName string) uint64 {
+	cacheKey := filepath.Join(path, mockFileName)
+	ys.mockCacheMu.RLock()
+	defer ys.mockCacheMu.RUnlock()
+	if ys.mockCacheGen == nil {
+		return 0
+	}
+	return ys.mockCacheGen[cacheKey]
+}
+
+func (ys *MockYaml) lookupCache(path, mockFileName string) (*cachedMockFile, bool) {
+	cacheKey := filepath.Join(path, mockFileName)
+	ys.mockCacheMu.RLock()
+	var cached *cachedMockFile
+	var hit bool
+	if ys.mockCache != nil {
+		cached, hit = ys.mockCache[cacheKey]
+	}
+	ys.mockCacheMu.RUnlock()
+	if !hit || cached == nil {
+		return nil, false
+	}
+	if cached.rulesGen != models.MockRulesGeneration() {
+		return nil, false
+	}
+	if !cached.fromGob {
+		gobPath := filepath.Join(path, mockFileName+".gob")
+		if _, err := os.Stat(gobPath); err == nil {
+			return nil, false
+		}
+	}
+	fi, err := os.Stat(cached.mockFilePath)
+	if err != nil || fi.Size() != cached.statSize || !fi.ModTime().Equal(cached.statModTime) {
+		return nil, false
+	}
+	return cached, true
+}
+
+func (ys *MockYaml) storeCache(path, mockFileName string, gen uint64, entry *cachedMockFile) {
+	if entry == nil {
+		return
+	}
+	cacheKey := filepath.Join(path, mockFileName)
+	ys.mockCacheMu.Lock()
+	defer ys.mockCacheMu.Unlock()
+	if ys.mockCacheGen != nil && ys.mockCacheGen[cacheKey] != gen {
+		return
+	}
+	if ys.mockCache == nil {
+		ys.mockCache = make(map[string]*cachedMockFile)
+	}
+	ys.mockCache[cacheKey] = entry
 }
 
 func mockFileLockKey(path, fileName string, format yaml.Format) string {
@@ -341,6 +448,7 @@ func (ys *MockYaml) UpdateMocks(ctx context.Context, testSetID string, mockNames
 		mockFileName = ys.MockName
 	}
 	path := filepath.Join(ys.MockPath, testSetID)
+	defer ys.invalidateCache(path, mockFileName)
 	// The file's appends are held only while the prune notes how far it reads
 	// and while it puts its result in place (see live_pass.go): a recording
 	// that a round prunes while it records goes on appending meanwhile.
@@ -695,6 +803,7 @@ func (ys *MockYaml) persistLearned(ctx context.Context, testSetID string, mockSt
 		mockFileName = ys.MockName
 	}
 	path := filepath.Join(ys.MockPath, testSetID)
+	defer ys.invalidateCache(path, mockFileName)
 	// As the prune, the write-back holds the file's appends only while it
 	// notes how far it reads and while it puts its result in place (see
 	// live_pass.go).
@@ -1062,6 +1171,7 @@ func (ys *MockYaml) WritePrepared(ctx context.Context, p *PreparedMock) error {
 	if p.err != nil {
 		return p.err
 	}
+	defer ys.invalidateCache(p.mockPath, p.mockFileName)
 	mock := p.mock
 	if p.useGob {
 		// gob writes the struct as it is, with no per-kind encoder to refuse
@@ -1800,6 +1910,7 @@ func (ys *MockYaml) Close() error { return ys.CloseUnless(nil) }
 func (ys *MockYaml) CloseUnless(stop <-chan struct{}) error {
 	// The next session looks at its sets' files again (insertFormat).
 	ys.gobSets.Clear()
+	defer ys.invalidateAllCache()
 	// Hold the lifecycle lock for the entire teardown. While we wait
 	// for the writer goroutine to drain, no concurrent InsertMock
 	// can start a new writer — ys.gobRunning stays true and
@@ -2238,6 +2349,39 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	}
 
 	path := filepath.Join(ys.MockPath, testSetID)
+	useCache := visit == nil && want&payloadsOnDisk == 0
+	if useCache {
+		if cached, ok := ys.lookupCache(path, mockFileName); ok {
+			if cached.readAt != nil {
+				ys.noteRead(path, mockFileName, cached.readAt)
+			}
+			for _, s := range cached.skipped {
+				s.addTo(&out)
+			}
+			for _, m := range cached.mocks {
+				r.route(m.DeepCopy(), cached.fromGob)
+			}
+			logger := ys.Logger.With(zap.String("mock_file", cached.mockFilePath))
+			if cached.fromGob {
+				if cached.cut {
+					logger.Warn("the mock file ends part-way through its last mock, probably because a write was interrupted (the recorder stopped, or the disk filled), and that mock was not read",
+						zap.String("next_step", "re-record the test set"))
+				}
+				warnConnFailuresNotReplayed(logger, testSetID, cached.connFailures)
+				warnUnmetRequirements(logger, testSetID, cached.mockFilePath, cached.unmet)
+				return ys.finishGobMockPools(ctx, logger, r, want, afterTime, beforeTime, out)
+			}
+			warnConnFailuresNotReplayed(logger, testSetID, cached.connFailures)
+			warnUnmetRequirements(logger, testSetID, cached.mockFilePath, cached.unmet)
+			return ys.finishMockPools(ctx, r, want, cached.hasContent, path, afterTime, beforeTime, out)
+		}
+	}
+
+	var cacheGen uint64
+	if useCache {
+		cacheGen = ys.cacheGeneration(path, mockFileName)
+	}
+	rulesGen := models.MockRulesGeneration()
 
 	// No lock is held for the read (see live_pass.go): a text file is read up
 	// to its length when it is pinned, which a recording appending to it
@@ -2248,7 +2392,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	// gob is mutually exclusive with the yaml/json text formats, so we
 	// short-circuit and return before the auto-detect reader runs.
 	gobPath := filepath.Join(path, mockFileName+".gob")
-	if _, err := os.Stat(gobPath); err == nil {
+	if beforeInfo, err := os.Stat(gobPath); err == nil {
 		logger := ys.Logger.With(zap.String("mock_file", gobPath))
 		if visit != nil {
 			logger = zap.NewNop()
@@ -2263,6 +2407,8 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		}
 		connFailures := 0
 		var deps models.MockDepsCheck
+		var rawMocks []*models.Mock
+		var skipped []*skippedEntry
 		// One mock at a time: a visiting read keeps none of them.
 		cut, err := forEachGobMockCut(ys.MockPath, gobPath, func(mock *models.Mock) error {
 			if mock.Kind == models.ConnectionFailure {
@@ -2270,7 +2416,11 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 				// validated here, as DecodeMocks and DecodeMocksJSON validate
 				// theirs.
 				if !connFailureSupported(mock, logger, false) {
-					addSkipped(&out, mock.Name, mock.Kind)
+					s := &skippedEntry{name: mock.Name, kind: mock.Kind}
+					s.addTo(&out)
+					if useCache {
+						skipped = append(skipped, s)
+					}
 					return nil
 				}
 				connFailures++
@@ -2280,8 +2430,16 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 			// forEachGobMockCut left of a fault kind has no fault.
 			if (isFaultDiskKind(mock.Kind) && !faultKindSupported(mock.Kind, mock, logger, false)) ||
 				(mock.Spec.Fault != nil && !faultSupported(mock, logger, false)) {
-				addSkipped(&out, mock.Name, mock.Kind)
+				s := &skippedEntry{name: mock.Name, kind: mock.Kind}
+				s.addTo(&out)
+				if useCache {
+					skipped = append(skipped, s)
+				}
 				return nil
+			}
+			if useCache {
+				rawMocks = append(rawMocks, mock.DeepCopy())
+				mock = mock.DeepCopy()
 			}
 			r.route(mock, true)
 			if visit == nil {
@@ -2298,33 +2456,31 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		if visit != nil {
 			return out, nil
 		}
+		unmet := deps.Unmet()
+		if useCache {
+			if fi, statErr := os.Stat(gobPath); statErr == nil &&
+				fi.Size() == beforeInfo.Size() && fi.ModTime().Equal(beforeInfo.ModTime()) {
+				ys.storeCache(path, mockFileName, cacheGen, &cachedMockFile{
+					mocks:        rawMocks,
+					fromGob:      true,
+					cut:          cut,
+					connFailures: connFailures,
+					unmet:        unmet,
+					skipped:      skipped,
+					mockFilePath: gobPath,
+					statSize:     fi.Size(),
+					statModTime:  fi.ModTime(),
+					rulesGen:     rulesGen,
+				})
+			}
+		}
 		if cut {
 			logger.Warn("the mock file ends part-way through its last mock, probably because a write was interrupted (the recorder stopped, or the disk filled), and that mock was not read",
 				zap.String("next_step", "re-record the test set"))
 		}
 		warnConnFailuresNotReplayed(logger, testSetID, connFailures)
-		warnUnmetRequirements(logger, testSetID, gobPath, deps.Unmet())
-		if want&poolPerTest != 0 {
-			if provenswitch.On() {
-				// Under the proven switch a test owns the mocks its mapping
-				// lists, whatever their recorded times say, so the per-test
-				// pool is read whole, as a yaml or json file's is, for the
-				// agent to serve by mapping. The window filter left out a mock
-				// whose response is stamped before its request (a recorder's
-				// bad stamp, not a bad answer) before the agent saw it: the
-				// test that owns it was judged for a recorded call it did not
-				// make, and its call to that dependency missed.
-				out.Filtered = r.perTest
-			} else {
-				out.Filtered = pkg.FilterTcsMocks(ctx, logger, r.perTest, afterTime, beforeTime, false)
-			}
-		}
-		if err := r.separateSharedMocks(out.Filtered); err != nil {
-			return models.TestSetMocks{}, err
-		}
-		r.sessionPools(ctx, ys.Logger, afterTime, beforeTime, &out)
-		out.AllPerTest = r.allPerTest
-		return out, nil
+		warnUnmetRequirements(logger, testSetID, gobPath, unmet)
+		return ys.finishGobMockPools(ctx, logger, r, want, afterTime, beforeTime, out)
 	}
 
 	// Auto-detect the mocks file's format (may be yaml or json regardless
@@ -2412,11 +2568,30 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		}
 		hasContent, connFailures, unmet = kept.hasContent, kept.connFailures, kept.unmet
 	} else {
-		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, r, &out, path); err != nil {
+		var cacheEntry *cachedMockFile
+		if useCache {
+			cacheEntry = &cachedMockFile{
+				readAt:       pinned,
+				mockFilePath: reader.Path(),
+				rulesGen:     rulesGen,
+			}
+		}
+		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, cacheEntry, r, &out, path); err != nil {
 			return models.TestSetMocks{}, err
 		}
 		if builder != nil {
 			builder.finish(probe, hasContent, connFailures, unmet)
+		}
+		if cacheEntry != nil && pinned != nil {
+			if fi, statErr := os.Stat(reader.Path()); statErr == nil &&
+				fi.Size() == pinned.Size() && fi.ModTime().Equal(pinned.ModTime()) {
+				cacheEntry.hasContent = hasContent
+				cacheEntry.connFailures = connFailures
+				cacheEntry.unmet = unmet
+				cacheEntry.statSize = fi.Size()
+				cacheEntry.statModTime = fi.ModTime()
+				ys.storeCache(path, mockFileName, cacheGen, cacheEntry)
+			}
 		}
 	}
 	if visit != nil {
@@ -2427,13 +2602,37 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	return ys.finishMockPools(ctx, r, want, hasContent, path, afterTime, beforeTime, out)
 }
 
+func (ys *MockYaml) finishGobMockPools(ctx context.Context, logger *zap.Logger, r *mockRouter, want mockPools, afterTime, beforeTime time.Time, out models.TestSetMocks) (models.TestSetMocks, error) {
+	if want&poolPerTest != 0 {
+		if provenswitch.On() {
+			// Under the proven switch a test owns the mocks its mapping
+			// lists, whatever their recorded times say, so the per-test
+			// pool is read whole, as a yaml or json file's is, for the
+			// agent to serve by mapping. The window filter left out a mock
+			// whose response is stamped before its request (a recorder's
+			// bad stamp, not a bad answer) before the agent saw it: the
+			// test that owns it was judged for a recorded call it did not
+			// make, and its call to that dependency missed.
+			out.Filtered = r.perTest
+		} else {
+			out.Filtered = pkg.FilterTcsMocks(ctx, logger, r.perTest, afterTime, beforeTime, false)
+		}
+	}
+	if err := r.separateSharedMocks(out.Filtered); err != nil {
+		return models.TestSetMocks{}, err
+	}
+	r.sessionPools(ctx, ys.Logger, afterTime, beforeTime, &out)
+	out.AllPerTest = r.allPerTest
+	return out, nil
+}
+
 // decodeMockDocs decodes every document of a yaml or json mock file, routing
 // each mock it decodes (r) and listing the documents it skips in out. With
 // src, each mock's payload is left in the file; with builder, each document
 // is recorded for the index cache, and what the decoders log through it. It
 // returns the requirements no mock of the file meets, whether the file holds
 // any document, and how many connection failures it holds.
-func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, r *mockRouter, out *models.TestSetMocks, path string) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
+func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, cacheEntry *cachedMockFile, r *mockRouter, out *models.TestSetMocks, path string) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
 	// When the mocks file is JSON we go through ReadNextDocJSON +
 	// DecodeMocksJSON, skipping the yaml.Node bridge entirely. YAML files
 	// keep the original path for full backwards compatibility with
@@ -2467,10 +2666,17 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 		if len(doc.mocks) == 0 {
 			skipped = skippedDocOf(doc.raw, readerIsJSON, doc.incomplete, doc.name, doc.kind)
 			skipped.addTo(out)
+			if cacheEntry != nil {
+				cacheEntry.skipped = append(cacheEntry.skipped, skipped)
+			}
 		}
 		for _, mock := range doc.mocks {
 			if mock.Kind == models.ConnectionFailure {
 				connFailures++
+			}
+			if cacheEntry != nil {
+				cacheEntry.mocks = append(cacheEntry.mocks, mock.DeepCopy())
+				mock = mock.DeepCopy()
 			}
 			r.route(mock, false)
 			if r.visit == nil {
@@ -2617,6 +2823,7 @@ func (ys *MockYaml) DeleteMocksForSet(ctx context.Context, testSetID string) err
 		return fmt.Errorf("rejecting DeleteMocksForSet: testSetID %q must be a non-empty single-segment name (no separators, no drive/volume prefix, not '.' or '..') under the mocks output directory: %w", testSetID, err)
 	}
 	path := filepath.Join(ys.MockPath, testSetID)
+	defer ys.invalidateCache(path, mockFileName)
 
 	// Delete all three mock-file variants for this test set:
 	//   - mocks.yaml / mocks.json (text formats — either may be present
@@ -2697,6 +2904,14 @@ func (ys *MockYaml) PromoteStagedSet(ctx context.Context, stagingID, targetID st
 
 	stagingDir := filepath.Join(ys.MockPath, stagingID)
 	targetDir := filepath.Join(ys.MockPath, targetID)
+	mockFileName := "mocks"
+	if ys.MockName != "" {
+		mockFileName = ys.MockName
+	}
+	defer func() {
+		ys.invalidateCache(stagingDir, mockFileName)
+		ys.invalidateCache(targetDir, mockFileName)
+	}()
 	stagingVariants := ys.mockFileVariants(stagingDir)
 	targetVariants := ys.mockFileVariants(targetDir)
 
@@ -2788,6 +3003,11 @@ func (ys *MockYaml) DiscardStagedSet(ctx context.Context, stagingID string) erro
 	// the discard (so the record) is refused with why. No keploy folder yet
 	// is nothing to discard.
 	stagingDir := filepath.Join(ys.MockPath, stagingID)
+	mockFileName := "mocks"
+	if ys.MockName != "" {
+		mockFileName = ys.MockName
+	}
+	defer ys.invalidateCache(stagingDir, mockFileName)
 	if err := yaml.RemoveAllInRecording(ys.MockPath, stagingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("discarding staged set %q: %w", stagingID, err)
 	}

@@ -1466,10 +1466,7 @@ func (m *Mock) DeepCopy() *Mock {
 	c.OutsideRequests = m.OutsideRequests
 
 	// Deep copy the Noise slice so mutations to one copy don't affect the other.
-	if len(m.Noise) > 0 {
-		c.Noise = make([]string, len(m.Noise))
-		copy(c.Noise, m.Noise)
-	}
+	c.Noise = slices.Clone(m.Noise)
 
 	// 2. Deep copy the map by creating a new one and copying key-value pairs.
 	if m.Spec.Metadata != nil {
@@ -1515,23 +1512,12 @@ func (m *Mock) DeepCopy() *Mock {
 	c.Spec.GenericRequests = clonePayloads(m.Spec.GenericRequests)
 	c.Spec.GenericResponses = clonePayloads(m.Spec.GenericResponses)
 
-	c.Spec.MongoRequests = make([]MongoRequest, len(m.Spec.MongoRequests))
-	copy(c.Spec.MongoRequests, m.Spec.MongoRequests)
-
-	c.Spec.MongoResponses = make([]MongoResponse, len(m.Spec.MongoResponses))
-	copy(c.Spec.MongoResponses, m.Spec.MongoResponses)
-
-	c.Spec.MySQLRequests = make([]mysql.Request, len(m.Spec.MySQLRequests))
-	copy(c.Spec.MySQLRequests, m.Spec.MySQLRequests)
-
-	c.Spec.MySQLResponses = make([]mysql.Response, len(m.Spec.MySQLResponses))
-	copy(c.Spec.MySQLResponses, m.Spec.MySQLResponses)
-
-	c.Spec.PostgresRequestsV2 = make([]postgres.Request, len(m.Spec.PostgresRequestsV2))
-	copy(c.Spec.PostgresRequestsV2, m.Spec.PostgresRequestsV2)
-
-	c.Spec.PostgresResponsesV2 = make([]postgres.Response, len(m.Spec.PostgresResponsesV2))
-	copy(c.Spec.PostgresResponsesV2, m.Spec.PostgresResponsesV2)
+	c.Spec.MongoRequests = slices.Clone(m.Spec.MongoRequests)
+	c.Spec.MongoResponses = slices.Clone(m.Spec.MongoResponses)
+	c.Spec.MySQLRequests = slices.Clone(m.Spec.MySQLRequests)
+	c.Spec.MySQLResponses = slices.Clone(m.Spec.MySQLResponses)
+	c.Spec.PostgresRequestsV2 = slices.Clone(m.Spec.PostgresRequestsV2)
+	c.Spec.PostgresResponsesV2 = slices.Clone(m.Spec.PostgresResponsesV2)
 
 	// 4. Deep copy all pointers by creating a new object and copying the value.
 	c.Spec.HTTPReq = m.Spec.HTTPReq.clone()

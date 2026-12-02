@@ -33,11 +33,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -946,5 +948,252 @@ func TestMockDBDirectoryAndGobModesUnderZeroUmask(t *testing.T) {
 		t.Fatalf("stat targetDir: %v", err)
 	} else if got := info.Mode().Perm(); got != 0o755 {
 		t.Errorf("PromoteStagedSet targetDir mode = %o, want 0o755", got)
+	}
+}
+
+func TestMockYaml_Caching(t *testing.T) {
+	dir := t.TempDir()
+	ys := New(zap.NewNop(), dir, "mocks")
+	ctx := context.Background()
+
+	// 1. Missing file returns empty without poisoning cache.
+	mocks, err := ys.GetUnFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks empty: %v", err)
+	}
+	if len(mocks) != 0 {
+		t.Fatalf("expected 0 mocks, got %d", len(mocks))
+	}
+
+	// 2. Insert a session mock and a per-test mock.
+	sessionMock := &models.Mock{
+		Version: "api.keploy.io/v1beta1",
+		Kind:    models.HTTP,
+		Name:    "mock-session",
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "config"},
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://example.com/cfg"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200},
+		},
+	}
+	perTestMock := &models.Mock{
+		Version: "api.keploy.io/v1beta1",
+		Kind:    models.HTTP,
+		Name:    "mock-per-test",
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://example.com/test"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200},
+		},
+	}
+	if err := ys.InsertMock(ctx, sessionMock, "set-0"); err != nil {
+		t.Fatalf("InsertMock session: %v", err)
+	}
+	if err := ys.InsertMock(ctx, perTestMock, "set-0"); err != nil {
+		t.Fatalf("InsertMock per-test: %v", err)
+	}
+
+	// 3. Read populates cache; mutating returned mock must not affect subsequent reads.
+	origSessionName := sessionMock.Name
+	unfiltered1, err := ys.GetUnFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks: %v", err)
+	}
+	if len(unfiltered1) != 1 || unfiltered1[0].Name != origSessionName {
+		t.Fatalf("unexpected unfiltered1: %+v", unfiltered1)
+	}
+	unfiltered1[0].Name = "mutated-name"
+
+	unfiltered2, err := ys.GetUnFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks 2: %v", err)
+	}
+	if len(unfiltered2) != 1 || unfiltered2[0].Name != origSessionName {
+		t.Fatalf("deep-copy isolation failed, got: %+v", unfiltered2)
+	}
+
+	// 4. GetFilteredMocks and GetTestSetMocks also work from the populated cache.
+	filtered, err := ys.GetFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetFilteredMocks: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].Name != perTestMock.Name {
+		t.Fatalf("unexpected filtered mocks: %+v", filtered)
+	}
+	pools, err := ys.GetTestSetMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetTestSetMocks: %v", err)
+	}
+	if len(pools.Unfiltered) != 1 || len(pools.Filtered) != 1 {
+		t.Fatalf("unexpected GetTestSetMocks pools: unfiltered=%d filtered=%d", len(pools.Unfiltered), len(pools.Filtered))
+	}
+
+	// 5. UpdateMocks invalidates cache (pruning mock-per-test removes it on next read).
+	keepOnlySession := map[string]models.MockState{
+		origSessionName: {Name: origSessionName},
+	}
+	if err := ys.UpdateMocks(ctx, "set-0", keepOnlySession, time.Time{}, time.Time{}); err != nil {
+		t.Fatalf("UpdateMocks: %v", err)
+	}
+	filteredAfterPrune, err := ys.GetFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetFilteredMocks after prune: %v", err)
+	}
+	if len(filteredAfterPrune) != 0 {
+		t.Fatalf("expected 0 per-test mocks after prune, got %d", len(filteredAfterPrune))
+	}
+
+	// 6. External writer invalidates cache via file stat check.
+	ysOther := New(zap.NewNop(), dir, "mocks")
+	extraMock := &models.Mock{
+		Version: "api.keploy.io/v1beta1",
+		Kind:    models.HTTP,
+		Name:    "mock-external",
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://example.com/ext"},
+			HTTPResp: &models.HTTPResp{StatusCode: 201},
+		},
+	}
+	if err := ysOther.InsertMock(ctx, extraMock, "set-0"); err != nil {
+		t.Fatalf("ysOther.InsertMock: %v", err)
+	}
+	filteredAfterExt, err := ys.GetFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetFilteredMocks after external write: %v", err)
+	}
+	if len(filteredAfterExt) != 1 || filteredAfterExt[0].Name != extraMock.Name {
+		t.Fatalf("expected %s after external write, got %+v", extraMock.Name, filteredAfterExt)
+	}
+
+	// 7. PromoteStagedSet invalidates target cache.
+	stagedMock := &models.Mock{
+		Version: "api.keploy.io/v1beta1",
+		Kind:    models.HTTP,
+		Name:    "mock-promoted",
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://example.com/promoted"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200},
+		},
+	}
+	if err := ys.InsertMock(ctx, stagedMock, "staging-0"); err != nil {
+		t.Fatalf("InsertMock staging: %v", err)
+	}
+	if err := ys.PromoteStagedSet(ctx, "staging-0", "set-0"); err != nil {
+		t.Fatalf("PromoteStagedSet: %v", err)
+	}
+	filteredAfterPromote, err := ys.GetFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetFilteredMocks after promote: %v", err)
+	}
+	if len(filteredAfterPromote) != 1 || filteredAfterPromote[0].Name != stagedMock.Name {
+		t.Fatalf("expected %s after PromoteStagedSet, got %+v", stagedMock.Name, filteredAfterPromote)
+	}
+
+	// 8. DeleteMocksForSet invalidates cache.
+	if err := ys.DeleteMocksForSet(ctx, "set-0"); err != nil {
+		t.Fatalf("DeleteMocksForSet: %v", err)
+	}
+	filteredAfterDelete, err := ys.GetFilteredMocks(ctx, "set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetFilteredMocks after delete: %v", err)
+	}
+	if len(filteredAfterDelete) != 0 {
+		t.Fatalf("expected 0 mocks after DeleteMocksForSet, got %d", len(filteredAfterDelete))
+	}
+}
+
+func TestMockYaml_CacheConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	ys := New(zap.NewNop(), dir, "mocks")
+	ctx := context.Background()
+
+	for i := range 5 {
+		m := &models.Mock{
+			Version: "api.keploy.io/v1beta1",
+			Kind:    models.HTTP,
+			Name:    fmt.Sprintf("mock-%d", i),
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://example.com/%d", i)},
+				HTTPResp: &models.HTTPResp{StatusCode: 200},
+			},
+		}
+		if err := ys.InsertMock(ctx, m, "concurrent-set"); err != nil {
+			t.Fatalf("seed InsertMock %d: %v", i, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	// Concurrent readers (including callers that mutate returned mocks).
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 20 {
+				pools, err := ys.GetTestSetMocks(ctx, "concurrent-set", time.Time{}, time.Time{}, nil, nil)
+				if err != nil {
+					errCh <- fmt.Errorf("reader %d iter %d: %w", id, i, err)
+					return
+				}
+				for _, m := range pools.Filtered {
+					m.Name = "mutated-by-reader"
+				}
+				if _, err := ys.GetFilteredMocks(ctx, "concurrent-set", time.Time{}, time.Time{}, nil, nil); err != nil {
+					errCh <- fmt.Errorf("filtered reader %d iter %d: %w", id, i, err)
+					return
+				}
+				if _, err := ys.GetUnFilteredMocks(ctx, "concurrent-set", time.Time{}, time.Time{}, nil, nil); err != nil {
+					errCh <- fmt.Errorf("unfiltered reader %d iter %d: %w", id, i, err)
+					return
+				}
+			}
+		}(g)
+	}
+
+	// Concurrent writers that trigger cache invalidation.
+	for g := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 5 {
+				m := &models.Mock{
+					Version: "api.keploy.io/v1beta1",
+					Kind:    models.HTTP,
+					Name:    fmt.Sprintf("mock-w%d-%d", id, i),
+					Spec: models.MockSpec{
+						Metadata: map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+						HTTPReq:  &models.HTTPReq{Method: "POST", URL: fmt.Sprintf("http://example.com/w/%d/%d", id, i)},
+						HTTPResp: &models.HTTPResp{StatusCode: 201},
+					},
+				}
+				if err := ys.InsertMock(ctx, m, "concurrent-set"); err != nil {
+					errCh <- fmt.Errorf("writer %d iter %d: %w", id, i, err)
+					return
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	finalMocks, err := ys.GetFilteredMocks(ctx, "concurrent-set", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("final GetFilteredMocks: %v", err)
+	}
+	if len(finalMocks) != 15 {
+		t.Fatalf("expected 15 mocks after concurrent writes, got %d", len(finalMocks))
+	}
+	for _, m := range finalMocks {
+		if m.Name == "mutated-by-reader" {
+			t.Fatalf("cache was corrupted by reader mutation")
+		}
 	}
 }
