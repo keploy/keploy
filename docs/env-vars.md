@@ -6,19 +6,30 @@ please document it here so reviewers and operators have one place
 to find env-var knobs. Commands and flags that are easy to miss in
 `--help` are listed in [cli-surface.md](cli-surface.md).
 
-Config-file fields win over their env-var counterpart where both exist,
-except where a section below says the env var wins. Env vars are
-process-global: exporting one in a shell leaks it into every keploy
-invocation that shell spawns.
+For a key viper loads in `cli/provider/cmd.go`, the order is an explicit
+flag, then the environment variable, then `keploy.yml` and the override
+file, then the default. Exporting a variable is process-global: it leaks
+into every keploy invocation that shell spawns.
 
-Viper also binds config keys with the prefix `KEPLOY_` (`AutomaticEnv`
-in `cli/provider/cmd.go`). A flat key such as `appName` is
-`KEPLOY_APPNAME`. An explicit flag still wins over that binding. Those
-keys are the fields of `keploy.yml`. A deleted key is not one of them:
-`KEPLOY_INCI` is listed under removed names below.
-The sections below list variables the process reads with `os.Getenv`
-on top of that binding, plus names that are still recognised only so
-a stale value can warn.
+These do not follow that order:
+
+- The four `KEPLOY_RECORD_*` buffer variables overwrite an explicit flag
+  when they parse. See Record buffer overrides.
+- `KEPLOY_MOCK_FORMAT`, when set, wins over `record.mockFormat`.
+- `KEPLOY_STRICT_MOCK_WINDOW` is read once at process start. `0`,
+  `false`, `no`, or `off` forces strict containment off and wins over
+  `test.strictMockWindow`.
+- `KEPLOY_DISABLETELE` only turns telemetry off. A false value does
+  nothing.
+- A `KEPLOY_APPNAME` that is only whitespace is ignored. A name wins
+  over `keploy.yml`. `--app-name` wins when it names an app.
+
+Viper binds flat config keys with the prefix `KEPLOY_` (`AutomaticEnv`).
+`appName` is `KEPLOY_APPNAME`. Nested keys are not rewritten, so
+`report.format` is not `KEPLOY_REPORT_FORMAT`. A deleted key is not a
+binding: `KEPLOY_INCI` is under removed names. The sections below are
+the variables read with `os.Getenv` on top of that binding, plus names
+still recognised only so a stale value can warn.
 
 ## Recording
 

@@ -59,13 +59,18 @@ is kept as stated. With the fallback on, this flag cannot fail a test
 in an HTTP, MySQL, Postgres, or Generic suite. It can reach a checked
 result for Mongo, Redis, and gRPC-style recordings.
 
-It also does not run for `--base-path`, for `--disable-mapping`, for a
-test set with no usable `mappings.yaml`, when the consumed-mock fetch
-fails, or for a streaming test case. Then every test reports
-`dependencies_checked=false` (not checked, not clean), and keploy logs
-one warning per test set naming why. The full contract is the
-`assertDependencies` comment on `config.Test` in `config/config.go`.
-The same field in `keploy.yml` is `test.assertDependencies`.
+Set-wide, it does not run for `--base-path`, for `--disable-mapping`,
+or for a test set with no usable `mappings.yaml`. Every test in that
+set then reports `dependencies_checked=false` (not checked, not clean).
+Keploy logs one warning per test set naming that reason.
+
+A streaming test case is exempt on its own. An ordinary test in the
+same set is still checked when it is eligible. A failed consumed-mock
+fetch, a test the mapping records no dependency for, and a test whose
+mapped dependencies are all ineligible are unchecked one test at a
+time. The full contract is the `assertDependencies` comment on
+`config.Test` in `config/config.go`. The same field in `keploy.yml`
+is `test.assertDependencies`.
 
 ## Not a command
 
