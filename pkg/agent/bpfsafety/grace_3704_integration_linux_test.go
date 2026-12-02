@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -497,5 +499,174 @@ func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 	}
 	if finalNoops > maxNoops {
 		t.Fatalf("shared reaper-noops grew to %d entries for 1 function, want <= %d", finalNoops, maxNoops)
+	}
+}
+
+type stallInitialUniqueStateStore struct {
+	stateStore
+	once    sync.Once
+	stalled chan struct{}
+	release chan struct{}
+}
+
+func (s *stallInitialUniqueStateStore) writeState(dir string, st reaperState) error {
+	err := s.stateStore.writeState(dir, st)
+	if st.Flags == 0 && strings.Contains(dir, string(os.PathSeparator)+ReaperNoopsSubdir+string(os.PathSeparator)+uniqueNoopDirPrefix) {
+		s.once.Do(func() {
+			close(s.stalled)
+			<-s.release
+		})
+	}
+	return err
+}
+
+// TestOnKernel3704StalledLiveCreatorNotEvictedOrUnlinked proves on real Linux
+// kernels (both static-trampoline 5.10 VM and dynamic-trampoline 6.12 host)
+// using a private bpffs mount that a LIVE creator stalled > DefaultDeadOwnerSettle
+// between creating its unique no-op dir and attaching holds an exclusive flock
+// on its u- dir so concurrent evictors and reapers NEVER mark it evicted or
+// unlink its pin before attach/detach finish (NB5).
+func TestOnKernel3704StalledLiveCreatorNotEvictedOrUnlinked(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatal(err)
+	}
+	bpffsDir := t.TempDir()
+	if err := unix.Mount("bpf", bpffsDir, "bpf", 0, "mode=0700"); err != nil {
+		t.Skipf("mount private bpffs: %v", err)
+	}
+	t.Cleanup(func() {
+		time.Sleep(3 * time.Second)
+		_ = unix.Unmount(bpffsDir, unix.MNT_DETACH)
+	})
+	root := filepath.Join(bpffsDir, GraceRootSubdir)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetStateForTest(t)
+
+	const fn = "bpf_fentry_test1"
+	r0 := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	if err := r0.forceRebuildTarget(context.Background(), fn); err != nil {
+		t.Fatalf("seed shared noop: %v", err)
+	}
+	r0.closeNoopCache()
+
+	var held link.Link
+	if sp, err := ebpf.LoadPinnedProgram(r0.sharedNoopProgPath(fn), nil); err == nil {
+		hl, aerr := link.AttachTracing(link.TracingOptions{Program: sp})
+		_ = sp.Close()
+		if aerr == nil {
+			held = hl
+		} else if !errors.Is(aerr, unix.ENOENT) {
+			t.Fatalf("hold shared link: %v", aerr)
+		}
+	}
+
+	rA := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	rB := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	rC := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	t.Cleanup(func() { rA.closeNoopCache(); rB.closeNoopCache(); rC.closeNoopCache() })
+	rA.kallsymsSysctlFn = func() bool { return true }
+	rC.kallsymsSysctlFn = func() bool { return true }
+
+	st := &stallInitialUniqueStateStore{stateStore: rA.store, stalled: make(chan struct{}), release: make(chan struct{})}
+	rA.store = st
+
+	var (
+		ownDir      string
+		fresh       *ebpf.Program
+		xID         ebpf.ProgramID
+		pinAtAttach = -1
+	)
+	rA.newNoopProgFn = func(spec *ebpf.ProgramSpec) (*ebpf.Program, error) {
+		p, err := ebpf.NewProgram(spec)
+		fresh = p
+		return p, err
+	}
+	rA.attachNoopFn = func(p *ebpf.Program) (io.Closer, error) {
+		l, err := attachPinnedReaperNoop(p)
+		if err != nil || p != fresh {
+			return l, err
+		}
+		if info, ierr := p.Info(); ierr == nil {
+			xID, _ = info.ID()
+		}
+		if _, serr := os.Stat(filepath.Join(ownDir, uniqueNoopProgName)); serr == nil {
+			pinAtAttach = 1
+		} else {
+			pinAtAttach = 0
+		}
+		return l, nil
+	}
+
+	listUnique := func() []string {
+		ents, _ := os.ReadDir(filepath.Join(root, ReaperNoopsSubdir))
+		var out []string
+		for _, e := range ents {
+			if e.IsDir() && strings.HasPrefix(e.Name(), uniqueNoopDirPrefix) {
+				out = append(out, filepath.Join(root, ReaperNoopsSubdir, e.Name()))
+			}
+		}
+		return out
+	}
+
+	errA := make(chan error, 1)
+	go func() { errA <- rA.forceRebuildTarget(context.Background(), fn) }()
+	select {
+	case <-st.stalled:
+	case err := <-errA:
+		t.Fatalf("creator rebuild exited before stalling: %v", err)
+	}
+	uDirs := listUnique()
+	if len(uDirs) != 1 {
+		close(st.release)
+		t.Fatalf("expected 1 unique dir from stalled creator, got %v", uDirs)
+	}
+	ownDir = uDirs[0]
+	if held != nil {
+		_ = held.Close()
+	}
+
+	// Run one evictor rebuild before the settle window and a second one past
+	// DefaultDeadOwnerSettle while the creator still holds uDir's flock.
+	if err := rB.forceRebuildTarget(context.Background(), fn); err != nil {
+		close(st.release)
+		t.Fatalf("first evictor rebuild: %v", err)
+	}
+	time.Sleep(DefaultDeadOwnerSettle + time.Second)
+	if err := rB.forceRebuildTarget(context.Background(), fn); err != nil {
+		close(st.release)
+		t.Fatalf("second evictor rebuild: %v", err)
+	}
+	var flags uint64
+	if s, ok, _ := (autoStateStore{}).readState(ownDir); ok {
+		flags = s.Flags
+	}
+	rC.reapPendingUniqueNoops(context.Background())
+	_, goneErr := os.Stat(ownDir)
+
+	close(st.release)
+	if err := <-errA; err != nil {
+		t.Fatalf("creator rebuild: %v", err)
+	}
+	t.Logf("NB5(kernel): flags=%#x removedBeforeAttach=%v pinAtAttach=%d progID=%d", flags, os.IsNotExist(goneErr), pinAtAttach, xID)
+	if flags != 0 {
+		t.Fatalf("evictor mutated live creator's flocked u- dir state: flags=%#x, want 0", flags)
+	}
+	if os.IsNotExist(goneErr) {
+		t.Fatalf("third-agent reap removed live creator's flocked u- dir %s before attach", ownDir)
+	}
+	if pinAtAttach != 1 {
+		t.Fatalf("creator's unique no-op pin was absent at attach (pinAtAttach=%d)", pinAtAttach)
+	}
+	if xID != 0 {
+		p, err := ebpf.NewProgramFromID(xID)
+		if err != nil {
+			t.Fatalf("unique no-op prog id %d disappeared immediately after close (pin missing): %v", xID, err)
+		}
+		_ = p.Close()
 	}
 }

@@ -1811,8 +1811,67 @@ func TestOnKernelIdleTmpNoopENOMEMNeverPanics(t *testing.T) {
 	if noopCloses == 0 {
 		t.Fatal("expected cleanupAnchorsInRoot to run at least one rebuild no-op close")
 	}
-	if got := countPinnedProgs(filepath.Join(root, ReaperNoopsSubdir)); got == 0 {
-		t.Fatalf("cleanupAnchorsInRoot unpinned rebuild no-op in %s despite -ENOMEM on its close (would panic on next call!)", filepath.Join(root, ReaperNoopsSubdir))
+	noopsDir := filepath.Join(root, ReaperNoopsSubdir)
+	sharedPin := filepath.Join(noopsDir, sanitizeToken("unix_dgram_sendmsg")+reaperNoopProgSuffix)
+	if _, serr := os.Stat(sharedPin); serr != nil {
+		t.Fatalf("cleanupAnchorsInRoot unpinned shared rebuild no-op %s despite -ENOMEM on its close: %v", sharedPin, serr)
+	}
+
+	// Also force the unique fallback no-op path (automatic ENOENT on < 5.13;
+	// hold a link on the shared pin on >= 5.13 so reused attach returns EBUSY),
+	// failslab THAT unique no-op's close under idle traffic, and assert that
+	// exact unique no-op's pin survives reapPendingUniqueNoops (N-R3-2).
+	listUnique := func() map[string]struct{} {
+		out := make(map[string]struct{})
+		ents, _ := os.ReadDir(noopsDir)
+		for _, e := range ents {
+			if e.IsDir() && strings.HasPrefix(e.Name(), uniqueNoopDirPrefix) {
+				out[filepath.Join(noopsDir, e.Name())] = struct{}{}
+			}
+		}
+		return out
+	}
+	beforeUnique := listUnique()
+	var heldShared link.Link
+	if sp, lerr := ebpf.LoadPinnedProgram(sharedPin, nil); lerr == nil {
+		hl, aerr := link.AttachTracing(link.TracingOptions{Program: sp})
+		_ = sp.Close()
+		if aerr == nil {
+			heldShared = hl
+		}
+	}
+	r2 := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	defer r2.closeNoopCache()
+	uniqueClosed := false
+	r2.wrapNoopClose = func(closeFn func()) {
+		uniqueClosed = true
+		injectFailslabClose(t, closeFn)
+	}
+	if err := r2.forceRebuildTarget(context.Background(), "unix_dgram_sendmsg"); err != nil {
+		if heldShared != nil {
+			_ = heldShared.Close()
+		}
+		t.Fatalf("unique fallback rebuild under failslab: %v", err)
+	}
+	if heldShared != nil {
+		_ = heldShared.Close()
+	}
+	if !uniqueClosed {
+		t.Fatal("expected unique fallback rebuild to run a failslabbed no-op close")
+	}
+	var failslabbedUnique string
+	for d := range listUnique() {
+		if _, existed := beforeUnique[d]; !existed {
+			failslabbedUnique = d
+			break
+		}
+	}
+	if failslabbedUnique == "" {
+		t.Fatalf("expected a new unique fallback noop dir under %s", noopsDir)
+	}
+	r2.reapPendingUniqueNoops(context.Background())
+	if _, serr := os.Stat(filepath.Join(failslabbedUnique, uniqueNoopProgName)); serr != nil {
+		t.Fatalf("reapPendingUniqueNoops unlinked failslabbed unique no-op %s despite -ENOMEM on its close: %v", failslabbedUnique, serr)
 	}
 
 	time.Sleep(1 * time.Second)
