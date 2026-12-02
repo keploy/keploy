@@ -587,9 +587,8 @@ func (r *graceReaper) readFreshKallsyms() (map[uint64][]uint64, bool) {
 	return tramps, true
 }
 
-func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
-	tramps, visible := r.readFreshKallsyms()
-	if !visible {
+func (r *graceReaper) snapshotFuncTrampsFrom(funcName string, tramps map[uint64][]uint64) []trampImageRef {
+	if len(tramps) == 0 {
 		return nil
 	}
 	if r.funcKeysFn != nil {
@@ -610,6 +609,41 @@ func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
 		}
 	}
 	return snapshotKeysFromKallsyms(tramps, wantKeys, wantMod)
+}
+
+func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
+	tramps, visible := r.readFreshKallsyms()
+	if !visible {
+		return nil
+	}
+	return r.snapshotFuncTrampsFrom(funcName, tramps)
+}
+
+// captureDeadUniqueSnapshotFromLocked persists a kallsyms image snapshot for an
+// unlocked, undetached unique no-op dir (a creator killed before writing
+// stateUniqueDetached) so after settle and eviction Path 1 verifies the dead
+// creator's own trampoline images are gone before ever falling back to Path 2.
+func (r *graceReaper) captureDeadUniqueSnapshotFromLocked(uDir string, targets []string, tramps map[uint64][]uint64, st *reaperState) {
+	if r.store == nil || len(targets) == 0 || len(tramps) == 0 || st.SnapshotCount > 0 {
+		return
+	}
+	seen := make(map[trampImageRef]struct{})
+	var snap []trampImageRef
+	for _, fn := range targets {
+		for _, ref := range r.snapshotFuncTrampsFrom(fn, tramps) {
+			if _, dup := seen[ref]; dup {
+				continue
+			}
+			seen[ref] = struct{}{}
+			snap = append(snap, ref)
+		}
+	}
+	if len(snap) == 0 || len(snap) > maxSnapshotEntries {
+		return
+	}
+	if werr := r.store.writeSnapshot(uDir, snap); werr == nil {
+		st.SnapshotCount = uint64(len(snap))
+	}
 }
 
 func diffSnapshotRefs(after, before []trampImageRef) []trampImageRef {
@@ -704,9 +738,13 @@ func (r *graceReaper) markOneUniqueNoopEvictedLocked(otherDir, funcName string, 
 	}
 	// Undetached dir with free flock (creator killed before writing
 	// stateUniqueDetached): time the settle window from when an observer FIRST
-	// saw the dir unlocked, never from creation time.
+	// saw the dir unlocked, never from creation time, and snapshot the target's
+	// current kallsyms images so Path 1 checks image liveness before Path 2.
 	if st.FirstSeenBootNs == 0 {
 		st.FirstSeenBootNs = nowNs
+		if tramps, kOK := r.readFreshKallsyms(); kOK {
+			r.captureDeadUniqueSnapshotFromLocked(otherDir, targets, tramps, &st)
+		}
 		_ = r.store.writeState(otherDir, st)
 		if r.deadOwnerSettle > 0 {
 			return
@@ -796,8 +834,14 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 		st      reaperState
 	}
 	var detached []lockedUniqueDir
+	var newlySeenDead []lockedUniqueDir
 	defer func() {
 		for _, item := range detached {
+			if item.fd >= 0 {
+				_ = unix.Close(item.fd)
+			}
+		}
+		for _, item := range newlySeenDead {
 			if item.fd >= 0 {
 				_ = unix.Close(item.fd)
 			}
@@ -805,9 +849,11 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 	}()
 
 	// Pass 1: flock every candidate dir and read its state BEFORE reading
-	// /proc/kallsyms. Any dir still held by a live creator is skipped, and any
-	// unlocked undetached dir (dead creator) records its first-seen-unlocked
-	// timestamp for settle accounting without being reaped yet.
+	// /proc/kallsyms. Any dir still held by a live creator is skipped; an
+	// unlocked undetached dir (dead creator) seen for the first time stays
+	// locked into Pass 2 so its first-seen timestamp and kallsyms image
+	// snapshot are recorded from Pass 2's single fresh read without violating
+	// the lock-before-kallsyms ordering.
 	for _, uDir := range uniqueDirs {
 		if ctx.Err() != nil {
 			return pendingWork
@@ -844,25 +890,41 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 					continue
 				}
 			}
-			if st.FirstSeenBootNs == 0 {
-				st.FirstSeenBootNs = r.bootNowNs()
-				_ = r.store.writeState(uDir, st)
-			}
 			pendingWork = true
+			if st.FirstSeenBootNs == 0 {
+				newlySeenDead = append(newlySeenDead, lockedUniqueDir{dirPath: uDir, fd: fd, st: st})
+				continue
+			}
 			_ = unix.Close(fd)
 			continue
 		}
 		detached = append(detached, lockedUniqueDir{dirPath: uDir, fd: fd, st: st})
 	}
-	if len(detached) == 0 || ctx.Err() != nil {
+	if (len(detached) == 0 && len(newlySeenDead) == 0) || ctx.Err() != nil {
 		return pendingWork
 	}
 
 	// Pass 2: read /proc/kallsyms FRESH AFTER locking and reading state for
-	// every detached dir above so the snapshot strictly post-dates each dir's
-	// detach and postRefs capture.
+	// every candidate dir above so the snapshot strictly post-dates each dir's
+	// detach and postRefs capture (and each dead creator's death).
 	freshTramps, kOK := r.readFreshKallsyms()
 	nowNs := r.bootNowNs()
+
+	for i := range newlySeenDead {
+		item := &newlySeenDead[i]
+		item.st.FirstSeenBootNs = nowNs
+		if kOK {
+			if targets, terr := r.store.readTargets(item.dirPath); terr == nil && len(targets) > 0 {
+				r.captureDeadUniqueSnapshotFromLocked(item.dirPath, targets, freshTramps, &item.st)
+			}
+		}
+		_ = r.store.writeState(item.dirPath, item.st)
+		_ = unix.Close(item.fd)
+		item.fd = -1
+	}
+	if len(detached) == 0 || ctx.Err() != nil {
+		return pendingWork
+	}
 
 	type evictedUniqueItem struct {
 		dirPath string
@@ -881,20 +943,22 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 		// Path 1: fresh kallsyms image-liveness proof.
 		if kOK && st.SnapshotCount > 0 {
 			snap, rerr := r.store.readSnapshot(uDir, st.SnapshotCount)
-			if rerr == nil {
-				if len(survivingSnapshotKeys(snap, freshTramps)) == 0 {
-					if rmErr := os.RemoveAll(uDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-						pendingWork = true
-					}
-					continue
-				}
-				// Image still listed in fresh kallsyms. Only fall through to
-				// Path 2 if a subsequent rebuild evicted this no-op AND >= 2s
-				// have elapsed (6.12 bpf_prog_pack slot reuse).
-				if st.Flags&stateUniqueEvicted == 0 || (nowNs >= st.LastProbeBootNs && nowNs-st.LastProbeBootNs < evictedSlotReuseWaitNs) {
+			if rerr != nil {
+				pendingWork = true
+				continue
+			}
+			if len(survivingSnapshotKeys(snap, freshTramps)) == 0 {
+				if rmErr := os.RemoveAll(uDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 					pendingWork = true
-					continue
 				}
+				continue
+			}
+			// Image still listed in fresh kallsyms. Only fall through to
+			// Path 2 if a subsequent rebuild evicted this no-op AND >= 2s
+			// have elapsed (6.12 bpf_prog_pack slot reuse).
+			if st.Flags&stateUniqueEvicted == 0 || nowNs < st.LastProbeBootNs || nowNs-st.LastProbeBootNs < evictedSlotReuseWaitNs {
+				pendingWork = true
+				continue
 			}
 		}
 

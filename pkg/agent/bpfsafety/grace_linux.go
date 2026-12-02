@@ -2287,45 +2287,15 @@ func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundRe
 		res.pinnedProgs += countPinnedProgs(filepath.Join(r.root, name))
 	}
 
-	// Read /proc/kallsyms at most once per round when needed.
-	kallsymsChecked := false
-	kallsymsOK := false
-	var currentTramps map[uint64][]uint64
-	loadKallsyms := func() (map[uint64][]uint64, bool) {
-		if kallsymsChecked {
-			return currentTramps, kallsymsOK
-		}
-		kallsymsChecked = true
-		if r.dynamicTrampImageFn != nil && !r.dynamicTrampImageFn() {
-			kallsymsOK = false
-			return nil, false
-		}
-		if !r.kallsymsSysctlFn() {
-			kallsymsOK = false
-			return nil, false
-		}
-		tramps, visible, kerr := r.readKallsymsFn()
-		if kerr != nil || !visible {
-			kallsymsOK = false
-			return nil, false
-		}
-		currentTramps = tramps
-		kallsymsOK = true
-		return currentTramps, true
-	}
-
 	// Deduplicate forced trampoline rebuilds per kernel function within a single
 	// round so N dead grace directories targeting the same function only perform
-	// one trampoline update per round. Any forced rebuild creates a new
-	// trampoline image in /proc/kallsyms, so invalidate the round's cached
-	// kallsyms read whenever a rebuild executes.
+	// one trampoline update per round.
 	rebuiltThisRound := make(map[string]error)
 	rebuildOnce := func(fn string) error {
 		if err, done := rebuiltThisRound[fn]; done {
 			return err
 		}
 		err := r.rebuildTarget(ctx, fn)
-		kallsymsChecked = false
 		rebuiltThisRound[fn] = err
 		return err
 	}
@@ -2415,7 +2385,7 @@ func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundRe
 			return res
 		}
 
-		reaped, canceled, pending, stOut, statsItem := r.processDeadDir(ctx, dirPath, fd, nowNs, loadKallsyms, rebuildOnce)
+		reaped, canceled, pending, stOut, statsItem := r.processDeadDir(ctx, dirPath, fd, nowNs, rebuildOnce)
 		if statsItem != nil {
 			// Keep fd locked across the stats batch; flush if we reach the FD budget.
 			statsBatch = append(statsBatch, statsItem)
@@ -2482,7 +2452,7 @@ func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundRe
 	return res
 }
 
-func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int, nowNs uint64, loadKallsyms func() (map[uint64][]uint64, bool), rebuildOnce func(string) error) (reaped, canceled, pendingWork bool, stOut reaperState, statsItem *statsFallbackItem) {
+func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int, nowNs uint64, rebuildOnce func(string) error) (reaped, canceled, pendingWork bool, stOut reaperState, statsItem *statsFallbackItem) {
 	if ctx.Err() != nil {
 		return false, true, false, reaperState{}, nil
 	}
@@ -2525,9 +2495,13 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 		// snapshotting and rebuilding — even when a startup sweep polls every
 		// 200ms.
 		if !ok || st.Flags&stateDeadPass1 == 0 {
+			// Sample CLOCK_BOOTTIME at stamp time (after acquiring dirPath's
+			// flock), never from the round's start time: a long round (e.g.
+			// waiting on rebuild locks) must not backdate FirstSeenBootNs
+			// before the owner's death.
 			next := reaperState{
 				Flags:           stateDeadPass1,
-				FirstSeenBootNs: nowNs,
+				FirstSeenBootNs: r.bootNowNs(),
 			}
 			if werr := r.store.writeState(dirPath, next); werr != nil {
 				r.logger.Warn("bpf-safety: failed to write pass-1 dead state", zap.String("graceDir", dirPath), zap.Error(werr))
@@ -2535,7 +2509,12 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 			}
 			return false, false, true, next, nil
 		}
-		if r.deadOwnerSettle > 0 && nowNs >= st.FirstSeenBootNs && time.Duration(nowNs-st.FirstSeenBootNs) < r.deadOwnerSettle {
+		// Defer whenever the pass-1 stamp is newer than this round's nowNs
+		// (for example stamped mid-round by another agent's reaper) or within
+		// deadOwnerSettle. Note: under mismatched CLOCK_BOOTTIME time
+		// namespaces (not used by Docker/Kubernetes), a far-ahead peer clock
+		// only defers liveness (fail-closed).
+		if r.deadOwnerSettle > 0 && (nowNs < st.FirstSeenBootNs || time.Duration(nowNs-st.FirstSeenBootNs) < r.deadOwnerSettle) {
 			return false, false, true, st, nil
 		}
 
@@ -2557,7 +2536,11 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 			return r.reapDir(dirPath, progs, "no active trampoline targets"), false, false, st, nil
 		}
 
-		tramps, kOK := loadKallsyms()
+		// Read /proc/kallsyms FRESH after acquiring dirPath's flock and
+		// confirming deadOwnerSettle has elapsed so an owner that attached and
+		// died after the round began can never be judged against an earlier
+		// directory's read.
+		tramps, kOK := r.readFreshKallsyms()
 		if ctx.Err() != nil {
 			return false, true, false, st, nil
 		}
@@ -2600,7 +2583,7 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 			}
 			st.Flags |= stateDeadSnapshot | stateForcedRebuild
 			st.SnapshotCount = uint64(len(snap))
-			st.LastProbeBootNs = nowNs
+			st.LastProbeBootNs = r.bootNowNs()
 			if werr := r.store.writeState(dirPath, st); werr != nil {
 				r.logger.Warn("bpf-safety: failed to persist pass-2 reaper state", zap.String("graceDir", dirPath), zap.Error(werr))
 			}
@@ -2733,7 +2716,7 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 		}
 	}
 	st.Flags |= stateForcedRebuild
-	st.LastProbeBootNs = nowNs
+	st.LastProbeBootNs = r.bootNowNs()
 	_ = r.store.writeState(dirPath, st)
 	r.logger.Info("bpf-safety: forced trampoline rebuild for stuck image(s); waiting for old address(es) to clear from kallsyms",
 		zap.String("graceDir", dirPath), zap.Int("rebuiltFunctions", len(stuckFuncs)))

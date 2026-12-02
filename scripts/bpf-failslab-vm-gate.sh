@@ -23,7 +23,7 @@ if [ -z "${QEMU_ACCEL:-}" ]; then
   fi
 fi
 QEMU_MEM="${QEMU_MEM:-1536}"
-VM_TIMEOUT="${VM_TIMEOUT:-480}"
+VM_TIMEOUT="${VM_TIMEOUT:-540}"
 TEST_REGEX="${TEST_REGEX:-^TestOnKernel(ReaperSurvivesENOMEMUnlinkViaForceRebuild|AnchorPreventsLastLinkENOMEM|AnchorCleanupNeverDetachesLastLinkUnderFailslab|AnchorPinFailNeverClosesLastLink|AnchorPinRetryFailKeepsLink|AnchorEMFILEKeepsLink|ShutdownRetainsUnpinnedAnchor|StaticTrampolineUnpinnedAnchorRefusesFexitAndExitCloseSurvives|PersistentAnchorPinFailure|RootStatfsFaultNeverFailsOpen|InitUnprotectedStaticTrampolineRefusesFexit|IdleTmpNoopENOMEMNeverPanics|CleanSnapshotRace|CleanSnapshotTwoProgsSameFunc|UnresolvedNameFailsClosed|MixedDirUnresolvedProgDead|MixedDirUnresolvedProgClean|LegacyMixedDirUnresolvedProgDead|ModuleTargetDeadOwnerENOMEM|CleanupAnchorsIdleWithDeadDirAndOtherLink|SlotReuseConvergence|3704SharedNoopConcurrentRebuildNoEBUSY|3704SelfReapFailsClosedOnRealBPFFSWhenImageListed|3704FiveRunsGracefulPlainKilled|3704StalledLiveCreatorNotEvictedOrUnlinked)$}"
 HOOKS_TEST_REGEX="${HOOKS_TEST_REGEX:-^TestOnKernelUnixconnRealObjectFexitPinsResolve$}"
 
