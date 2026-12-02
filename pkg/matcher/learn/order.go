@@ -945,13 +945,18 @@ func evHolds(t *readerText, w string) bool {
 	return h
 }
 
-// unreadFloorBits is the wordBits under which a piece of a longer value
-// (pieceOfAnId) is no evidence at a recording round F never served: one or
-// two characters of any class (two of letters and digits carry 10.3 bits), or
-// three digits. A piece that short stands all over a set, so it names no
-// source. A 4-hex word there stays refused as unknown, as does a word of any
-// size that is the field's value, or stands beside words that stayed: that may
-// be the very value the recording gave ("50", "user-12").
+// unreadFloorBits is the wordBits floor (one or two characters of any class —
+// two of letters and digits carry 10.3 bits — or three digits) below which a
+// word stands all over a set and names no source in two places:
+//   - a piece of a longer value (pieceOfAnId) at a recording round F never
+//     served (wordBy's floor);
+//   - a single bare recorded word with no surrounding token (shortBareWord) at
+//     a disproven place whose round-F view already lacks F's word (heldWhole,
+//     bootMovedShortBare, and wordBy's serve-order check when no candidate
+//     could have given round F's word).
+//
+// A 4-digit or 3-hex word (12-13.3 bits) stays at or above the floor, as does
+// any word embedded in a longer token ("blue-17", "ab_3").
 const unreadFloorBits = 11
 
 // pieceOfAnId reports whether w is under chanceBits and another changed word of
@@ -1360,12 +1365,23 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	gs, oh := dc.outside().words, dc.held()
 	inR, inF := oh.holding(w.Rec), oh.holding(w.Live)
 	idChance, oneRun := dc.idChance(ps, w, long), dc.oneRun(ps, w, asked, held, inR, inF)
+	// anyF: whether any candidate in cand could have given round F's word
+	// (either its stated round-F text holds w.Live, or its evidence is not
+	// evDisproven — e.g. an unstated, unkept, or multi-view serve, an unknown
+	// answer time, or evShown). For a bare short recorded word where every
+	// candidate is evDisproven and lacks w.Live (so each candidate's stated
+	// view, by the adapter or the Order's told serves, lacks w.Live), a copy
+	// by position across cand cannot produce w.Live regardless of serve order.
+	anyF := false
 	for k, i32 := range asked {
 		i := int(i32)
 		p := *ps.at(i)
 		ev, _ := evidenceOf(p, held[k], w.Rec, w.Live, piece)
 		if ev == evNone || ev == evUnknown && idChance(i) && oneRun() == "" {
 			continue
+		}
+		if ev != evDisproven || held[k].hf {
+			anyF = true
 		}
 		cand[p.mock] = true
 		if ev == evShown {
@@ -1379,19 +1395,25 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			}
 		}
 	}
+	orderSkipped := ""
 	if !shown && ordered != nil {
-		*ordered = orderUnknown(dc.in, ps, cand)
+		if anyF || !shortBareWord(w) {
+			*ordered = orderUnknown(dc.in, ps, cand)
+		} else {
+			orderSkipped = orderProblem(dc.in, cand)
+		}
 	}
 	swapUnknown(dc.in, ps, w, asked, held)
 	// aside: places that held R's word where F's did not follow, too
-	// little to be a conflict; a fresh word's line names them. unserved:
-	// recordings round F never served, which say nothing of a piece.
-	// chance: places unknown for a piece of one id the call minted that
-	// show nothing of its long words (idChance) where one run at most
-	// holds its own piece (oneRun), named on a fresh word's line.
-	// cut: why oneRun found no place holds the piece as chance would, set
-	// where a place it left took it.
-	var src, outside, conflict, unknown, aside, unserved, chance []evPlace
+	// little to be a conflict; a fresh word's line names them. bootAside:
+	// moved in-scope before-test places set aside as chance for a bare short
+	// recorded word (bootMovedShortBare). unserved: recordings round F never
+	// served, which say nothing of a piece. chance: places unknown for a piece
+	// of one id the call minted that show nothing of its long words (idChance)
+	// where one run at most holds its own piece (oneRun), named on a fresh
+	// word's line. cut: why oneRun found no place holds the piece as chance
+	// would, set where a place it left took it.
+	var src, outside, conflict, unknown, aside, bootAside, unserved, chance []evPlace
 	cut := ""
 	lateHeld := map[string][2]int{}
 	for k, i32 := range asked {
@@ -1445,20 +1467,26 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			case tok != "":
 				p.why = strconv.Quote(tok) + " stood whole at " + p.name + " in both runs, and the value did not follow it: keploy cannot tell whether the value came from there"
 				conflict = append(conflict, p)
-			case p.outsideTest != "" && !piece:
+			case p.outsideTest != "" && !piece && !bootMovedShortBare(p, held[k], w):
 				// F gave it only before the call's test began, in an older
 				// test or before it: what F gave there shows nothing of
 				// what the application did with the word since, so it is no
 				// copy moved apart. A piece of a longer value (pieceOfAnId)
-				// is still set aside as chance: the ruling covers whole
-				// words.
+				// and a bare short recorded word at a moved start-up/in-scope
+				// before-test place (bootMovedShortBare) are set aside as
+				// chance; unchanged places, other tests' places, longer words,
+				// and words inside tokens stay unknown.
 				p.why = p.outsideTest
 				unknown = append(unknown, p)
 			case took != "":
 				p.why = took
 				unknown = append(unknown, p)
 			default:
-				aside = append(aside, p)
+				if !piece && p.outsideTest == beforeTestWhy {
+					bootAside = append(bootAside, p)
+				} else {
+					aside = append(aside, p)
+				}
 			}
 		case evUnknown:
 			if idChance(i) {
@@ -1581,13 +1609,20 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		p := aside[0]
 		rule += " (" + p.name + " held " + strconv.Quote(w.Rec) + " and round F gave " + gaveAt(p, w.Live) + " there: set aside, as a copy moves with its source)"
 	}
+	if len(bootAside) > 0 {
+		p := bootAside[0]
+		rule += " (" + p.name + " held " + strconv.Quote(w.Rec) + " and round F gave " + gaveAt(p, w.Live) + " there only before the call's test began: a short word under " + strconv.Itoa(unreadFloorBits) + " bits is set aside there as chance)"
+	}
+	if orderSkipped != "" {
+		rule += " (serve order was unknown, " + orderSkipped + ", but no candidate held round F's word)"
+	}
 	if len(unserved) > 0 {
 		rule += " (round F never served " + unserved[0].name + ", and a piece of a longer value under " + strconv.Itoa(unreadFloorBits) + " bits is no evidence at such a place)"
 	}
 	if len(chance) > 0 {
 		rule += " (" + chance[0].name + " holds " + strconv.Quote(w.Rec) + " or " + strconv.Quote(w.Live) + " as a piece of an id, and nothing of the id's words of " + strconv.Itoa(chanceBits) + " bits or more, which this call made anew: an id is made whole, so the piece there is chance)"
 	}
-	d := dc.learned(path, at, n, w.Rec, w.Live, OutcomeFresh, rule+"; bound at its first call"+answeredAt(echo, rec), names(append(append(aside, unserved...), chance...)))
+	d := dc.learned(path, at, n, w.Rec, w.Live, OutcomeFresh, rule+"; bound at its first call"+answeredAt(echo, rec), names(append(append(append(aside, bootAside...), unserved...), chance...)))
 	d.Echo = echo
 	return d
 }

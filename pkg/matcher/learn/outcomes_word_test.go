@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/wiremessage"
 )
 
 // Rows for the one entry's order on a word that is no instant (Decide): a
@@ -1817,19 +1818,24 @@ func TestOutcomeAPlaceServedOnlyInAnOlderTestSetsNoWordAside(t *testing.T) {
 	}
 }
 
-// No excuse from a place served only before the call's test began, as main's
-// late-call rule reads one (outsideTest, Earlier.outsideTest): a recording
-// F gave the application only at the set's start-up or between tests
-// (Raw.BeforeTheTest), an exchange F served only before the test
-// (Earlier.beforeTest). A word held there where F gave another text, too
-// little to be a conflict, is not set aside: the application may have kept
-// what it was given there, so the value is refused as unknown, naming the
-// place and why. Main
+// No excuse from an unchanged place served only before the call's test began,
+// as main's late-call rule reads one (outsideTest, Earlier.outsideTest): a
+// recording F gave the application only at the set's start-up or between tests
+// (Raw.BeforeTheTest), an exchange F served only before it
+// (Earlier.beforeTest). Under the 2026-11-02 rule, a word held there where F
+// gave another text (or the same text for F's word), too little to be a
+// conflict, is not set aside: the application may have kept what it was given
+// there, so the value is refused as unknown, naming the place and why. Main
 // refuses each (late_call_older_serve_test.go); where the recorded value
 // took no word of another place ("slot 83"), main learns noise, and this
-// refuses it too (fail closed). The same place in the call's own test, or
-// the start-up exchange read at the start-up, still sets the word aside,
-// and the value is fresh.
+// refuses it too (fail closed). By the 2026-12-03 relaxation, a bare short
+// recorded word under unreadFloorBits at a moved in-scope before-test place
+// whose round-F view lacks F's word is set aside as chance
+// (TestOutcomeABareShortWordAtAMovedBeforeTestPlaceIsChance), while unchanged
+// places, older-test places, other tests' places, longer words, and words
+// inside tokens stay refused. The same place in the call's own test, or the
+// start-up exchange read at the start-up, still sets the word aside, and the
+// value is fresh.
 func TestOutcomeAPlaceServedOnlyBeforeTheTestSetsNoWordAside(t *testing.T) {
 	b := eAnswer("mock-b", 200*time.Millisecond, "82").ServedAs(2).ServedAsRecorded()
 	a := eAnswer("mock-a", 300*time.Millisecond, "7").ServedAs(1).ServedAsRecorded()
@@ -2404,4 +2410,712 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 	if n := wordPasses.Load() - before; d.Refusal == nil || d.Refusal.Places[0] != "mock-x" || n != int64(len(ds)) {
 		t.Errorf("another test's answer kept the recorded word, one serve not numbered: %d decisions of %d words, %s; want one each, naming mock-x first", n, len(ds), oDescribe([]Decision{d}))
 	}
+}
+
+// A bare short recorded word under unreadFloorBits (such as an elapsed
+// time in ms going from "3" at record to "200", "1234", or "968291" in round
+// F, or a 2-character alphanumeric word) stands whole in some earlier in-test
+// recording's answer by chance, whether round F served that recording as
+// recorded or changed (a connectionId or local counter). Because round F's
+// view already shows the value did not follow the place, heldWhole sets the
+// place aside so the value is learned fresh rather than refused as a conflict.
+// Fail-closed guards stay intact: a moved field or own-test exchange that gave
+// the value in both runs binds as a Value; a test-given value that moved stays
+// a conflict; an earlier own-test request (exchange or recording) stays a
+// conflict; a recorded word at or above unreadFloorBits ("1234", "968291",
+// "abc", or a 52-bit bare word) stays a conflict; and a token around a short
+// word ("blue-17") stays a conflict.
+func TestOutcomeABareShortWordAtAChangedEarlierPlaceIsChance(t *testing.T) {
+	const path = "body.metrics.elapsed_ms"
+	recorded := func(n int, body, view func(i int) string) []Raw {
+		raw := make([]Raw, n)
+		for i := range raw {
+			name, at := fmt.Sprintf("mock-%d", i+3), eRecAt.Add(-time.Duration(900-10*i)*time.Millisecond)
+			answer := func(b string) *models.Mock {
+				return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+					// Use HTTP status 201 so status 200 does not collide with round F's "200".
+					HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: b},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}
+			}
+			r := RawOf(answer(body(i)), true).ServedAs(i + 1)
+			if view == nil {
+				raw[i] = r.ServedAsRecorded()
+			} else {
+				raw[i] = r.ServedLive(RawOf(answer(view(i)), true))
+			}
+		}
+		return raw
+	}
+	hello := func(conn int) string {
+		return fmt.Sprintf(`{"isWritablePrimary":true,"platform":"go1.25.3","connectionId":%d,"maxWireVersion":21,"ok":1}`, conn)
+	}
+	counter := func(n string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"isWritablePrimary":true,"n":%s,"connectionId":%d}`, n, 41+i) }
+	}
+	strField := func(v string) func(i int) string {
+		return func(i int) string {
+			return fmt.Sprintf(`{"isWritablePrimary":true,"n":"%s","connectionId":%d}`, v, 41+i)
+		}
+	}
+	decide := func(rec, live string, raw []Raw) Decision {
+		return oWord(t, Decide(costCall(clockedDrifts(), path, rec, live, eRecAt, nil, raw, nil, nil)), rec, live)
+	}
+
+	for _, c := range []struct {
+		what, rec, live string
+		n               int
+		body, view      func(i int) string
+	}{
+		{"earlier in-test recording served as recorded", "3", "200", 3, func(i int) string { return hello(41 + i) }, nil},
+		{"earlier in-test recording changed elsewhere (connectionId), 3 in a field it kept", "3", "200", 3, func(i int) string { return hello(41 + i) }, func(i int) string { return hello(57 + i) }},
+		{"earlier in-test recording changed the field that held 3 (3 to 9)", "3", "200", 3, counter("3"), counter("9")},
+		{"short recorded word 3 paired with 4-digit live word 1234 at a changed earlier place", "3", "1234", 1, counter("3"), counter("9")},
+		{"short recorded word 3 paired with 6-digit live word 968291 at a changed earlier place", "3", "968291", 1, counter("3"), counter("9")},
+		{"2-char hex-digit bare word (a1 to b2) at a changed earlier place", "a1", "b2", 1, strField("a1"), strField("c3")},
+		{"2-char alnum bare word (k1 to m2, 10.3 bits) at a changed earlier place", "k1", "m2", 1, strField("k1"), strField("p3")},
+	} {
+		d := decide(c.rec, c.live, recorded(c.n, c.body, c.view))
+		costFresh(t, c.what, d)
+		if d.Outcome == OutcomeFresh && (!strings.Contains(d.Line, "mock-3") || !strings.Contains(d.Line, "set aside")) {
+			t.Errorf("%s: line %q; want it to name mock-3 set aside", c.what, d.Line)
+		}
+	}
+
+	// Own-test exchange moved: an earlier response of the call's own test held
+	// "3" and round F moved it to "9" while the call went "3" to "200" -> fresh.
+	// Control: when the exchange followed ("3" to "200"), it binds to mock-0.
+	// By contrast, an earlier REQUEST of the call's own test (Side: Request,
+	// !StartUp) that sent "3" -> "9" stays a conflict so a fresh short word at
+	// its first send is still checked at later calls; a start-up request
+	// (StartUp: true) is still set aside as chance.
+	ownExchange := func(live string) Decision {
+		find := oServed("mock-0", false, false, Response, oText("body.n", "3"), live, time.Millisecond)
+		in := oInput("body.d", "3", "200", find, nil)
+		in.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+		return oWord(t, Decide(in), "3", "200")
+	}
+	costFresh(t, "own-test exchange response moved short bare word (3 to 9) while call went 3 to 200", ownExchange("9"))
+	if d := ownExchange("200"); d.Outcome != OutcomeValue || d.From.Mock != "mock-0" {
+		t.Errorf("own-test exchange followed (3 to 200): %s; want a value bound to mock-0", oDescribe([]Decision{d}))
+	}
+	ownReq := oServed("mock-0", false, false, Request, oText("body.n", "3"), "9", time.Millisecond)
+	inOwnReq := oInput("body.d", "3", "200", ownReq, nil)
+	inOwnReq.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+	costRefused(t, "own-test earlier request moved short bare word (3 to 9) while later call went 3 to 200",
+		oWord(t, Decide(inOwnReq), "3", "200"), costConflict, "mock-0")
+	startUpReq := oServed("mock-0", true, true, Request, oText("body.n", "3"), "9", time.Millisecond)
+	inStartUpReq := oInput("body.d", "3", "200", startUpReq, nil)
+	inStartUpReq.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+	costFresh(t, "start-up request moved short bare word (3 to 9) while call went 3 to 200",
+		oWord(t, Decide(inStartUpReq), "3", "200"))
+
+	// Fail-closed guard: a test-given short word that round F moved while the
+	// call did not follow stays a conflict (p.gave is its own disjunct, never
+	// chance). Control: when the given followed, it binds to given:n.
+	givenCall := func(live string) Decision {
+		given := Earlier{
+			Mock: "given:n", Given: true, Gave: true,
+			Seen: []Seen{{Side: Request, Leaf: oText("n", "3"), Live: live}},
+		}
+		in := oInput("body.d", "3", "200", []Earlier{given}, nil)
+		in.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+		return oWord(t, Decide(in), "3", "200")
+	}
+	costRefused(t, "test-given short word moved (3 to 9) while call went 3 to 200", givenCall("9"), costConflict, "given:n")
+	if d := givenCall("200"); d.Outcome != OutcomeValue || d.From.Mock != "given:n" {
+		t.Errorf("test-given short word followed (3 to 200): %s; want a value bound to given:n", oDescribe([]Decision{d}))
+	}
+
+	// Fail-closed guard: a changed earlier field that gave 3 in R and 200
+	// in F binds the call's value to mock-3.
+	if d := decide("3", "200", recorded(3, counter("3"), counter("200"))); d.Outcome != OutcomeValue || d.From.Mock != "mock-3" {
+		t.Errorf("3 to 200 where mock-3's field went 3 to 200: %s; want a value bound to mock-3", oDescribe([]Decision{d}))
+	}
+
+	// Fail-closed guard: a 52-bit bare word at a changed earlier place
+	// that did not follow it stays a conflict naming mock-3.
+	long := func(v string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"ref":"%s","connectionId":%d}`, v, 41+i) }
+	}
+	costRefused(t, "a 52-bit bare word at a changed earlier place that did not follow it",
+		decide("Q7K29QXMZ8LP", "R2M81LZ0XQ4V", recorded(1, long("Q7K29QXMZ8LP"), long("ZZ81LZ0XQ4VA"))), costConflict, "mock-3")
+
+	// Fail-closed guard: a whole token around a short word ("blue-17") at
+	// a changed earlier place that moved it refuses each word as a conflict.
+	tag := func(v string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"tag":"%s","connectionId":%d}`, v, 41+i) }
+	}
+	ds := Decide(costCall(clockedDrifts(), "body.note", "blue-17", "red-42", eRecAt, nil, recorded(1, tag("blue-17"), tag("green-9")), nil, nil))
+	for _, wd := range [][2]string{{"blue", "red"}, {"17", "42"}} {
+		costRefused(t, "a word of blue-17 at a changed earlier place that moved the token", oWord(t, ds, wd[0], wd[1]), costConflict, "mock-3")
+	}
+
+	// Fail-closed guard: R's word is the evidence held whole in R, so R at or
+	// above unreadFloorBits stays a conflict naming mock-3 even when round F's
+	// word is short: 4 digits (13.3 bits), 5 digits (16.6 bits), 6 digits
+	// (19.9 bits), 3 hex letters (12 bits), and 3 letters (14.1 bits).
+	for _, c := range []struct {
+		what, rec, live, held, moved string
+	}{
+		{"R-side 4 digits (13.3 bits) paired with 1-digit live word", "1234", "3", "1234", "9"},
+		{"R-side 4 digits (1000 to 7)", "1000", "7", "1000", "8"},
+		{"R-side 5 digits (12345 to 7)", "12345", "7", "12345", "8"},
+		{"R-side 6 digits (19.9 bits) paired with 1-digit live word", "968291", "3", "968291", "9"},
+		{"R-side 3 hex letters (12 bits) paired with 1-letter live word", "abc", "x", "abc", "zz"},
+		{"R-side 3 letters (14.1 bits)", "xkz", "jq", "xkz", "jj"},
+	} {
+		costRefused(t, c.what, decide(c.rec, c.live, recorded(1, strField(c.held), strField(c.moved))), costConflict, "mock-3")
+	}
+
+	// Digit and letter counts under unreadFloorBits (1-3 digits, 2 letters),
+	// with round F of any length, are learned fresh at a moved earlier place.
+	for _, c := range []struct {
+		what, rec, live string
+	}{
+		{"1-digit R (7 to 328)", "7", "328"},
+		{"2-digit R (42 to 328)", "42", "328"},
+		{"3-digit R (100 to 7)", "100", "7"},
+		{"3-digit R with 4-digit F (999 to 1234)", "999", "1234"},
+		{"1-digit R with 8-digit F (3 to 12345678)", "3", "12345678"},
+		{"2-letter R (qz to jx)", "qz", "jx"},
+	} {
+		d := decide(c.rec, c.live, recorded(1, strField(c.rec), strField("8")))
+		costFresh(t, c.what, d)
+		if d.Outcome == OutcomeFresh && (!strings.Contains(d.Line, "mock-3") || !strings.Contains(d.Line, "set aside")) {
+			t.Errorf("%s: line %q; want mock-3 named set aside", c.what, d.Line)
+		}
+	}
+
+	// Per-word floor: a bare short changed word inside a longer text
+	// ("took 3 ms" -> "took 200 ms") is set aside by w.Rec's bits, not the
+	// whole field text's bits.
+	dText := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "took 3 ms", "took 200 ms", eRecAt, nil, recorded(1, counter("3"), counter("9")), nil, nil)), "3", "200")
+	costFresh(t, "short bare word inside a longer text (took 3 ms -> took 200 ms)", dText)
+	if dText.Outcome == OutcomeFresh && (!strings.Contains(dText.Line, "mock-3") || !strings.Contains(dText.Line, "set aside")) {
+		t.Errorf("short bare word inside a longer text: line %q; want mock-3 named set aside", dText.Line)
+	}
+
+	// Fail-closed guard: an underscore-joined ID token ("ab_3" -> "ab_200")
+	// keeps w.Tokens non-empty and stays a conflict naming mock-3.
+	dTok := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "ab_3", "ab_200", eRecAt, nil, recorded(1, strField("ab_3"), strField("ab_9")), nil, nil)), "3", "200")
+	costRefused(t, "underscore token ab_3 moved to ab_9", dTok, costConflict, "mock-3")
+
+	// Fail-closed guard: a moved field that followed (mock-4: 200 -> 503)
+	// beside a chance earlier place (mock-3: 200 -> 8) binds as a Value to
+	// mock-4, never fresh.
+	statusView := func(i int) string {
+		if i == 0 {
+			return counter("8")(i)
+		}
+		return counter("503")(i)
+	}
+	if d := decide("200", "503", recorded(2, counter("200"), statusView)); d.Outcome != OutcomeValue || d.From.Mock != "mock-4" {
+		t.Errorf("200 to 503 where mock-4 followed beside mock-3 chance: %s; want a value bound to mock-4", oDescribe([]Decision{d}))
+	}
+}
+
+// A fresh short bare word sent in an earlier request of the call's own test
+// stays checked at later calls in the same test across every adapter — both
+// exchange leaves (Earlier with Side: Request) and recordings (Raw whose
+// request half holds the word, such as HTTP and Mongo). When the later call
+// sends the same round-F value it binds there; when it diverges it refuses as
+// a conflict rather than learning fresh. By contrast, an own-test recording
+// whose answer alone held the short word, or a start-up recording whose
+// request held it, is still set aside as chance.
+func TestOutcomeOwnTestSentShortBareWordStaysChecked(t *testing.T) {
+	sentRaw := func(kind models.Kind, sent, sentF string) Raw {
+		at := eRecAt.Add(-time.Second)
+		mk := func(v string) *models.Mock {
+			if kind == models.Mongo {
+				return &models.Mock{Name: "mock-299", Kind: models.Mongo, Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{Header: &models.MongoHeader{Opcode: wiremessage.OpMsg}, Message: &models.MongoOpMessage{Sections: []string{
+						`{ SectionSingle msg: {"insert":"events","documents":[{"ms":{"$numberLong":"` + v + `"}}],"$db":"app"} }`,
+					}}}},
+					MongoResponses: []models.MongoResponse{{Header: &models.MongoHeader{Opcode: wiremessage.OpMsg}, Message: &models.MongoOpMessage{Sections: []string{
+						`{ SectionSingle msg: {"n":{"$numberInt":"1"},"ok":{"$numberDouble":"1.0"}} }`,
+					}}}},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}
+			}
+			return &models.Mock{Name: "mock-299", Kind: models.HTTP, Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "/events", Body: `{"ms":` + v + `}`}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: `{"ok":true}`},
+				ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+			}}
+		}
+		return RawOf(mk(sent), true).ServedAs(1).ServedLive(RawOf(mk(sentF), true))
+	}
+	answeredRaw := func(kind models.Kind, ans, ansF string) Raw {
+		at := eRecAt.Add(-time.Second)
+		mk := func(v string) *models.Mock {
+			if kind == models.Mongo {
+				return &models.Mock{Name: "mock-299", Kind: models.Mongo, Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{Header: &models.MongoHeader{Opcode: wiremessage.OpMsg}, Message: &models.MongoOpMessage{Sections: []string{
+						`{ SectionSingle msg: {"find":"events","$db":"app"} }`,
+					}}}},
+					MongoResponses: []models.MongoResponse{{Header: &models.MongoHeader{Opcode: wiremessage.OpMsg}, Message: &models.MongoOpMessage{Sections: []string{
+						`{ SectionSingle msg: {"cursor":{"firstBatch":[{"ms":{"$numberLong":"` + v + `"}}]},"ok":{"$numberDouble":"1.0"}} }`,
+					}}}},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}
+			}
+			return &models.Mock{Name: "mock-299", Kind: models.HTTP, Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "GET", URL: "/events"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: `{"ms":` + v + `}`},
+				ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+			}}
+		}
+		return RawOf(mk(ans), true).ServedAs(1).ServedLive(RawOf(mk(ansF), true))
+	}
+	decide := func(rec, live string, earlier []Earlier, raw []Raw) Decision {
+		return oWord(t, Decide(costCall(clockedDrifts(), "body.ms", rec, live, eRecAt, earlier, raw, nil, nil)), rec, live)
+	}
+
+	for _, kind := range []models.Kind{models.HTTP, models.Mongo} {
+		follow := decide("50", "7", nil, []Raw{sentRaw(kind, "50", "7")})
+		if follow.Outcome != OutcomeValue || follow.From.Mock != "mock-299" {
+			t.Errorf("%s own-test raw request followed (50->7): %s; want Value from mock-299", kind, oDescribe([]Decision{follow}))
+		}
+		diverged := decide("50", "9", nil, []Raw{sentRaw(kind, "50", "7")})
+		costRefused(t, string(kind)+" own-test raw request diverged (50->7 then 50->9)", diverged, costConflict, "mock-299")
+		// Own-test recording whose answer alone held "50" -> "7" is still set
+		// aside when the later call sends "50" -> "9".
+		ansOnly := decide("50", "9", nil, []Raw{answeredRaw(kind, "50", "7")})
+		costFresh(t, string(kind)+" own-test raw answer moved (50->7 then 50->9)", ansOnly)
+		// Start-up recording whose request held "50" -> "7" is still set aside.
+		bootReq := decide("50", "9", nil, []Raw{sentRaw(kind, "50", "7").ServedBeforeTheTest()})
+		costFresh(t, string(kind)+" start-up raw request moved (50->7 then 50->9)", bootReq)
+	}
+	// Control: an Earlier Request leaf of the call's own test stays a conflict.
+	ex := Earlier{Mock: "mock-299", At: eRecAt.Add(-time.Second), Own: true,
+		Payload: RawOf(&models.Mock{Name: "mock-299", Spec: models.MockSpec{ReqTimestampMock: eRecAt.Add(-time.Second), ResTimestampMock: eRecAt.Add(-time.Second + time.Millisecond)}}, true).ServedAs(1),
+		Seen:    []Seen{{Side: Request, Leaf: oText("body.ms", "50"), Live: "7", Place: "body.ms"}}}
+	costRefused(t, "own-test earlier request leaf diverged (50->7 then 50->9)",
+		decide("50", "9", []Earlier{ex}, nil), costConflict, "mock-299")
+}
+
+// A bare short recorded word under unreadFloorBits at any moved in-scope place
+// round F served only before the call's test began (ServedBeforeTheTest —
+// whether a start-up recording or a non-start-up before-test recording mapped
+// to the call's own test) is set aside as chance and learned fresh, naming the
+// before-test chance reason rather than the in-test copy-move reason. All
+// tighter shapes stay refused:
+//   - an unchanged before-test place (ServedAsRecorded().ServedBeforeTheTest());
+//   - a recorded word at or above unreadFloorBits (whole -> conflict; inside
+//     another token -> unknown before-test);
+//   - a word inside a token ("blue-17", "ab_3") (whole -> conflict; inside
+//     another token -> unknown before-test);
+//   - a test-given value that moved (p.gave -> conflict);
+//   - another test's moved place (OfAnotherTest().ServedBeforeTheTest() or
+//     Scope mapped to another test -> unknown before-test);
+//   - an older test's moved place (ServedInAnOlderTest(), even when trailed ->
+//     unknown older-test).
+func TestOutcomeABareShortWordAtAMovedBeforeTestPlaceIsChance(t *testing.T) {
+	const path = "body.metrics.elapsed_ms"
+	recorded := func(n int, body, view func(i int) string) []Raw {
+		raw := make([]Raw, n)
+		for i := range raw {
+			name, at := fmt.Sprintf("mock-%d", i+3), eRecAt.Add(-time.Duration(900-10*i)*time.Millisecond)
+			answer := func(b string) *models.Mock {
+				return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: b},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}
+			}
+			r := RawOf(answer(body(i)), true).ServedAs(i + 1)
+			if view == nil {
+				raw[i] = r.ServedAsRecorded()
+			} else {
+				raw[i] = r.ServedLive(RawOf(answer(view(i)), true))
+			}
+		}
+		return raw
+	}
+	boot := func(rs []Raw) []Raw {
+		for i := range rs {
+			rs[i] = rs[i].ServedBeforeTheTest()
+		}
+		return rs
+	}
+	hello := func(conn int) func(i int) string {
+		return func(i int) string {
+			return fmt.Sprintf(`{"isWritablePrimary":true,"platform":"go1.25.3","connectionId":%d,"ok":1}`, conn+i)
+		}
+	}
+	num := func(v string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"isWritablePrimary":true,"n":%s,"connectionId":%d}`, v, 41+i) }
+	}
+	str := func(v string) func(i int) string {
+		return func(i int) string {
+			return fmt.Sprintf(`{"isWritablePrimary":true,"n":"%s","connectionId":%d}`, v, 41+i)
+		}
+	}
+	decide := func(rec, live string, raw []Raw) Decision {
+		return oWord(t, Decide(costCall(clockedDrifts(), path, rec, live, eRecAt, nil, raw, nil, nil)), rec, live)
+	}
+	checkBootFreshLine := func(what string, d Decision) {
+		t.Helper()
+		costFresh(t, what, d)
+		if d.Outcome != OutcomeFresh {
+			return
+		}
+		for _, want := range []string{"mock-3", "only before the call's test began", "short word under 11 bits", "set aside", "as chance"} {
+			if !strings.Contains(d.Line, want) {
+				t.Errorf("%s: line %q; want %q", what, d.Line, want)
+			}
+		}
+		if strings.Contains(d.Line, "as a copy moves with its source") {
+			t.Errorf("%s: line %q; must not claim in-test copy-move reason for before-test place", what, d.Line)
+		}
+		if strings.Contains(d.Line, "serve order was unknown") {
+			t.Errorf("%s: line %q; must not claim serve order was unknown when order matched", what, d.Line)
+		}
+	}
+
+	// Positive rows: moved before-test places with bare short R words learn
+	// fresh and state the before-test short-word chance reason.
+	for _, c := range []struct {
+		what, rec, live string
+		body, view      func(i int) string
+	}{
+		{"before-test moved elsewhere (connectionId), 3 to 200", "3", "200", hello(41), hello(57)},
+		{"before-test moved field (3 to 9), call 3 to 200", "3", "200", num("3"), num("9")},
+		{"before-test moved field (7 to 9), call 7 to 328", "7", "328", num("7"), num("9")},
+		{"before-test moved field (3 to 9), call 3 to 1234", "3", "1234", num("3"), num("9")},
+		{"before-test moved 2-alnum (k1 to p3), call k1 to m2", "k1", "m2", str("k1"), str("p3")},
+	} {
+		checkBootFreshLine(c.what, decide(c.rec, c.live, boot(recorded(3, c.body, c.view))))
+	}
+
+	// Non-start-up before-test place: mappings.yaml lists the recording in the
+	// call's own test (startUp is false, otherTest is false) while round F
+	// served it only before the test began (outsideTest == beforeTestWhy).
+	ownBeforeTest := costCall(clockedDrifts(), path, "7", "328", eRecAt, nil, boot(recorded(1, num("7"), num("9"))), nil, nil)
+	ownBeforeTest.Scope = func(string) Scope { return ScopeTest("test-1") }
+	checkBootFreshLine("non-start-up before-test recording mapped to call's own test (7 to 328)",
+		oWord(t, Decide(ownBeforeTest), "7", "328"))
+
+	// Client-test mode parity: moved before-test place learns fresh; unchanged
+	// before-test place stays refused unknown.
+	checkBootFreshLine("client test before-test moved field (7 to 9), call 7 to 328",
+		oWord(t, Decide(costCall(clientTestCache(), path, "7", "328", eRecAt, nil, boot(recorded(1, num("7"), num("9"))), nil, nil)), "7", "328"))
+	oRefused(t, "client test before-test unchanged (7 to 328)",
+		oWord(t, Decide(costCall(clientTestCache(), path, "7", "328", eRecAt, nil, boot(recorded(1, num("7"), nil)), nil, nil)), "7", "328"),
+		RefusalUnknown, "mock-3", "before the call's test began")
+
+	// Fail-closed guard: before-test UNCHANGED places stay refused unknown with
+	// the before-test reason.
+	for _, c := range []struct {
+		what, rec, live string
+	}{
+		{"before-test unchanged, 3 to 200", "3", "200"},
+		{"before-test unchanged, 7 to 328", "7", "328"},
+	} {
+		d := decide(c.rec, c.live, boot(recorded(3, num(c.rec), nil)))
+		oRefused(t, c.what, d, RefusalUnknown, "mock-3", "before the call's test began")
+	}
+
+	// Fail-closed guard: before-test moved places holding R words >= unreadFloorBits
+	// stay refused (conflict when held whole; unknown before-test when held
+	// only inside another token so heldWhole returns false).
+	for _, c := range []struct {
+		what, rec, live, held, moved string
+	}{
+		{"before-test moved 4-digit R (1000 to 7)", "1000", "7", "1000", "8"},
+		{"before-test moved 5-digit R (12345 to 7)", "12345", "7", "12345", "8"},
+		{"before-test moved 3-hex R (abc to x)", "abc", "x", "abc", "zz"},
+	} {
+		costRefused(t, c.what, decide(c.rec, c.live, boot(recorded(1, str(c.held), str(c.moved)))), costConflict, "mock-3")
+	}
+	oRefused(t, "before-test moved 4-digit R inside another token (x-1234 to x-9)",
+		decide("1234", "3", boot(recorded(1, str("x-1234"), str("x-9")))), RefusalUnknown, "mock-3", "before the call's test began")
+
+	// Fail-closed guard: before-test moved places with token-embedded short words
+	// stay refused (conflict when the whole token stood there; unknown
+	// before-test when only another token held the short word).
+	dAB := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "ab_3", "ab_200", eRecAt, nil, boot(recorded(1, str("ab_3"), str("ab_9"))), nil, nil)), "3", "200")
+	costRefused(t, "before-test moved ab_3 token", dAB, costConflict, "mock-3")
+	dBlue := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "blue-17", "red-42", eRecAt, nil, boot(recorded(1, str("blue-17"), str("green-9"))), nil, nil)), "17", "42")
+	costRefused(t, "before-test moved blue-17 token", dBlue, costConflict, "mock-3")
+	dSub := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "blue-17", "red-42", eRecAt, nil, boot(recorded(1, str("tag-17"), str("tag-9"))), nil, nil)), "17", "42")
+	oRefused(t, "before-test moved token-embedded 17 inside tag-17", dSub, RefusalUnknown, "mock-3", "before the call's test began")
+
+	// Fail-closed guard: another test's moved recording marked
+	// ServedBeforeTheTest (via OfAnotherTest or Scope) stays refused unknown.
+	otherBoot := boot(recorded(1, num("3"), num("9")))
+	otherBoot[0] = otherBoot[0].OfAnotherTest()
+	oRefused(t, "another test's moved recording marked before-test",
+		decide("3", "200", otherBoot), RefusalUnknown, "mock-3", "before the call's test began")
+	mappedOther := costCall(clockedDrifts(), path, "7", "328", eRecAt, nil, boot(recorded(1, num("7"), num("9"))), nil, nil)
+	mappedOther.Scope = func(string) Scope { return ScopeTest("test-9") }
+	oRefused(t, "before-test moved recording mapped to another test",
+		oWord(t, Decide(mappedOther), "7", "328"), RefusalUnknown, "mock-3", "before the call's test began")
+
+	// Fail-closed guard: an older test's moved recording (ServedInAnOlderTest)
+	// stays refused unknown, even when trailed or also marked before-test.
+	older := recorded(1, num("3"), num("9"))
+	older[0] = older[0].ServedInAnOlderTest()
+	oRefused(t, "older test's moved recording",
+		decide("3", "200", older), RefusalUnknown, "mock-3", "only in an older test")
+	inTrailed := costCall(clockedDrifts(), path, "3", "200", eRecAt, nil, older, nil, nil)
+	inTrailed.Trails = Trail{Test: "test-1", Mocks: []string{"mock-3"}}
+	oRefused(t, "trailed older test's moved recording",
+		oWord(t, Decide(inTrailed), "3", "200"), RefusalUnknown, "mock-3", "only in an older test")
+	bothOlder := recorded(1, num("7"), num("9"))
+	bothOlder[0] = bothOlder[0].ServedInAnOlderTest().ServedBeforeTheTest()
+	oRefused(t, "recording marked both older-test and before-test",
+		decide("7", "328", bothOlder), RefusalUnknown, "mock-3", "only in an older test")
+
+	// Fail-closed guard: a test-given short word moved stays a conflict.
+	given := Earlier{
+		Mock: "given:n", Given: true, Gave: true,
+		Seen: []Seen{{Side: Request, Leaf: oText("n", "3"), Live: "9"}},
+	}
+	inGiven := oInput("body.d", "3", "200", []Earlier{given}, nil)
+	inGiven.PlaceOf = func(l Leaf, answer bool) (string, bool) { return VarPlace(l, true) }
+	costRefused(t, "test-given short word moved beside before-test relaxation", oWord(t, Decide(inGiven), "3", "200"), costConflict, "given:n")
+
+	// Fail-closed guard: Mode Elsewhere learns nothing even for moved before-test.
+	elsewhere := costCall(clockedDrifts(), path, "7", "328", eRecAt, nil, boot(recorded(1, num("7"), num("9"))), nil, nil)
+	elsewhere.Mode, elsewhere.Landed = ModeElsewhere, Landed{Where: LandedBetween}
+	for _, d := range Decide(elsewhere) {
+		if d.Outcome != OutcomeRefused {
+			t.Errorf("mode elsewhere with moved before-test place: %s; want refused", oDescribe([]Decision{d}))
+		}
+	}
+
+	// Fail-closed guard: a moved before-test place that holds round F's word
+	// (unchanged, at another field, or inside a longer word) or lacks a single
+	// stated view stays refused.
+	acct := func(conn int) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"account":"123456","connectionId":%d}`, conn+i) }
+	}
+	oRefused(t, "before-test moved place holding F's 123456 unchanged (call 3->123456)",
+		decide("3", "123456", boot(recorded(1, acct(41), acct(57)))), RefusalUnknown, "mock-3", "before the call's test began")
+	oRefused(t, "before-test moved place holding F's 328 at another field",
+		decide("7", "328", boot(recorded(1, func(int) string { return `{"n":7,"m":1}` }, func(int) string { return `{"n":9,"m":328}` }))),
+		RefusalUnknown, "mock-3")
+	oRefused(t, "before-test moved place holding F's 328 inside a longer word",
+		decide("7", "328", boot(recorded(1, num("7"), func(int) string { return `{"n":9,"tag":"x1328"}` }))),
+		RefusalUnknown, "mock-3")
+	oRefused(t, "before-test unchanged place holding only F's 328",
+		decide("7", "328", boot(recorded(1, func(int) string { return `{"n":328,"c":41}` }, nil))),
+		RefusalUnknown, "mock-3", "before the call's test began")
+
+	mkSlot := func(name string, before time.Duration, serve int, body, view string) Raw {
+		at := eRecAt.Add(-before)
+		answer := func(b string) *models.Mock {
+			return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: b},
+				ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+			}}
+		}
+		r := RawOf(answer(body), true).ServedAs(serve)
+		if view == "" {
+			return r.ServedAsRecorded()
+		}
+		return r.ServedLive(RawOf(answer(view), true))
+	}
+	slotA := mkSlot("mock-a", 900*time.Millisecond, 1, `{"token":"7","connectionId":41}`, `{"token":"7","connectionId":57}`).ServedBeforeTheTest()
+	slotB := mkSlot("mock-b", 890*time.Millisecond, 2, `{"token":"82","connectionId":42}`, "")
+	dSlot := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "slot 82", "slot 7", eRecAt, nil, []Raw{slotA, slotB}, nil, nil)), "82", "7")
+	oRefused(t, "before-test moved mock-a holding F's 7 unchanged beside in-test mock-b holding 82 (slot 82 -> slot 7)",
+		dSlot, RefusalUnknown, "mock-a", "before the call's test began")
+
+	// A follower beside a chance before-test place still binds as a Value.
+	follow := decide("200", "503", []Raw{
+		mkSlot("mock-3", 900*time.Millisecond, 1, `{"n":200,"connectionId":41}`, `{"n":8,"connectionId":41}`).ServedBeforeTheTest(),
+		mkSlot("mock-4", 890*time.Millisecond, 2, `{"n":200,"connectionId":42}`, `{"n":503,"connectionId":42}`),
+	})
+	if follow.Outcome != OutcomeValue || follow.From.Mock != "mock-4" {
+		t.Errorf("before-test chance beside follower (200->503): %s; want Value from mock-4", oDescribe([]Decision{follow}))
+	}
+}
+
+// When every candidate place for a bare short recorded word under
+// unreadFloorBits is disproven (each candidate's stated view lacks round F's
+// word), no reordering or unknown serve position among those candidates could
+// have supplied round F's word, so serve order does not turn them into unknown
+// and the fresh line notes that serve order was unknown while no candidate
+// held round F's word. Whenever any candidate holds round F's word (copy by
+// position), has an unstated/unkept/multi-view serve, is otherwise unknown, or
+// the recorded word is >= unreadFloorBits or embedded in a token, serve order
+// still refuses fail-closed.
+func TestOutcomeBareShortWordServeOrderSkipsOnlyWhenNoCandidateCouldGiveF(t *testing.T) {
+	const path = "body.metrics.elapsed_ms"
+	mkRaw := func(i, serve int, body, view string) Raw {
+		name, at := fmt.Sprintf("mock-%d", i+3), eRecAt.Add(-time.Duration(900-10*i)*time.Millisecond)
+		answer := func(b string) *models.Mock {
+			return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: b},
+				ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+			}}
+		}
+		r := RawOf(answer(body), true)
+		if serve > 0 {
+			r = r.ServedAs(serve)
+		} else {
+			r = r.WithServed(true)
+		}
+		if view == "" {
+			return r.ServedAsRecorded()
+		}
+		return r.ServedLive(RawOf(answer(view), true))
+	}
+	numBody := func(v string, c int) string {
+		return fmt.Sprintf(`{"isWritablePrimary":true,"n":%s,"connectionId":%d}`, v, c)
+	}
+	strBody := func(v string, c int) string {
+		return fmt.Sprintf(`{"isWritablePrimary":true,"n":"%s","connectionId":%d}`, v, c)
+	}
+	decide := func(rec, live string, earlier []Earlier, raw []Raw) Decision {
+		return oWord(t, Decide(costCall(clockedDrifts(), path, rec, live, eRecAt, earlier, raw, nil, nil)), rec, live)
+	}
+	checkOrderSkippedLine := func(what string, d Decision, wantBoot bool) {
+		t.Helper()
+		costFresh(t, what, d)
+		if d.Outcome != OutcomeFresh {
+			return
+		}
+		for _, want := range []string{"serve order was unknown", "no candidate held round F's word"} {
+			if !strings.Contains(d.Line, want) {
+				t.Errorf("%s: line %q; want %q", what, d.Line, want)
+			}
+		}
+		if wantBoot {
+			if !strings.Contains(d.Line, "only before the call's test began") || strings.Contains(d.Line, "as a copy moves with its source") {
+				t.Errorf("%s: line %q; want before-test chance wording without copy-move wording", what, d.Line)
+			}
+		}
+	}
+
+	// Positive rows: all candidates are evDisproven and lack round F's word.
+	checkOrderSkippedLine("two moved earlier places holding 7->9, one unordered, call 7->328",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)),
+			mkRaw(1, 0, numBody("7", 42), numBody("9", 42)),
+		}), false)
+	checkOrderSkippedLine("two before-test moved places holding 7->9, one unordered, call 7->328",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)).ServedBeforeTheTest(),
+			mkRaw(1, 0, numBody("7", 42), numBody("9", 42)).ServedBeforeTheTest(),
+		}), true)
+	checkOrderSkippedLine("two moved earlier places in reversed serve order, neither holding F, call 7->328",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 2, numBody("7", 41), numBody("9", 41)),
+			mkRaw(1, 1, numBody("7", 42), numBody("9", 42)),
+		}), false)
+	// Single unordered candidate served once has no order problem, so no
+	// serve-order-unknown note is appended.
+	single := decide("7", "328", nil, []Raw{mkRaw(0, 0, numBody("7", 41), numBody("9", 41))})
+	costFresh(t, "single unordered moved place holding 7->9, call 7->328", single)
+	if strings.Contains(single.Line, "serve order was unknown") {
+		t.Errorf("single unordered moved place: line %q; want no serve-order-unknown note", single.Line)
+	}
+	// Static response header leaf holding "4" beside an unordered moved earlier
+	// recording holding "4" -> "9", call "4" -> "101": neither holds "101".
+	hdrAt := eRecAt.Add(-500 * time.Millisecond)
+	hdrMock := &models.Mock{Name: "mock-275", Spec: models.MockSpec{
+		ReqTimestampMock: hdrAt, ResTimestampMock: hdrAt.Add(time.Millisecond),
+	}}
+	hdr := []Earlier{{
+		Mock: "mock-275", At: hdrAt, Run: true, StartUp: true,
+		Payload: RawOf(hdrMock, true).ServedAs(1),
+		Seen:    []Seen{{Side: Response, Leaf: oText("header.server", "Server 4.0"), Live: "Server 4.0"}},
+	}}
+	checkOrderSkippedLine("unchanged header leaf holding 4 beside unordered moved earlier place holding 4->9, call 4->101",
+		decide("4", "101", hdr, []Raw{
+			mkRaw(0, 0, numBody("4", 41), numBody("9", 41)),
+		}), false)
+
+	// A moved candidate that followed (7->328) binds there regardless of
+	// another unordered candidate's serve position.
+	followed := decide("7", "328", nil, []Raw{
+		mkRaw(0, 1, numBody("7", 41), numBody("328", 41)),
+		mkRaw(1, 0, numBody("7", 42), numBody("9", 42)),
+	})
+	if followed.Outcome != OutcomeValue || followed.From.Mock != "mock-3" {
+		t.Errorf("one followed beside unordered (7->328): %s; want Value from mock-3", oDescribe([]Decision{followed}))
+	}
+
+	// Fail-closed guard: copy by position — mock-3 holds F's word "7" unchanged
+	// while mock-4 moved "82"->"9" and is unordered (or swapped). Because
+	// mock-3 holds F's word, serve order must still refuse unknown.
+	oRefused(t, "copy-by-position: mock-3 holds F's 7, mock-4 moved 82->9 unordered",
+		decide("82", "7", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), ""),
+			mkRaw(1, 0, numBody("82", 42), numBody("9", 42)),
+		}), RefusalUnknown, "mock-")
+	oRefused(t, "copy-by-position: mock-3 holds F's 7, mock-4 moved 82->9 reversed order",
+		decide("82", "7", nil, []Raw{
+			mkRaw(0, 2, numBody("7", 41), ""),
+			mkRaw(1, 1, numBody("82", 42), numBody("9", 42)),
+		}), RefusalUnknown, "mock-")
+	oRefused(t, "unchanged place holding F's 328 beside unordered moved places",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)),
+			mkRaw(1, 0, numBody("7", 42), numBody("9", 42)),
+			mkRaw(2, 3, `{"port":328}`, ""),
+		}), RefusalUnknown, "mock-")
+	oRefused(t, "before-test moved places where one holds F's 328 at another field",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)).ServedBeforeTheTest(),
+			mkRaw(1, 0, `{"n":7,"m":1}`, `{"n":9,"m":328}`).ServedBeforeTheTest(),
+		}), RefusalUnknown, "mock-")
+
+	// Fail-closed guard: an unordered candidate with an unstated, unkept, or
+	// multi-view serve (evUnknown) still refuses unknown.
+	unstatedMock := &models.Mock{Name: "mock-4", Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: numBody("7", 42)},
+		ReqTimestampMock: eRecAt.Add(-890 * time.Millisecond), ResTimestampMock: eRecAt.Add(-889 * time.Millisecond),
+	}}
+	oRefused(t, "unordered candidate with unstated view",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)),
+			RawOf(unstatedMock, true).WithServed(true),
+		}), RefusalUnknown, "mock-3", "among the other earlier answers")
+	oRefused(t, "unordered candidate with unkept view (ServedChanged empty)",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)),
+			RawOf(unstatedMock, true).WithServed(true).ServedChanged(),
+		}), RefusalUnknown, "mock-")
+	v1 := &models.Mock{Name: "mock-4", Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: numBody("9", 42)},
+		ReqTimestampMock: eRecAt.Add(-890 * time.Millisecond), ResTimestampMock: eRecAt.Add(-889 * time.Millisecond),
+	}}
+	v2 := &models.Mock{Name: "mock-4", Kind: models.HTTP, Spec: models.MockSpec{
+		HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: numBody("12", 42)},
+		ReqTimestampMock: eRecAt.Add(-890 * time.Millisecond), ResTimestampMock: eRecAt.Add(-889 * time.Millisecond),
+	}}
+	oRefused(t, "unordered candidate with multiple views (ServedChanged)",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), numBody("9", 41)),
+			RawOf(unstatedMock, true).WithServed(true).ServedChanged(RawOf(v1, true), RawOf(v2, true)),
+		}), RefusalUnknown, "mock-")
+
+	// Fail-closed guard: R >= unreadFloorBits ("1234" -> "3") at two unordered
+	// places where heldWhole is false ("x-1234" -> "x-9") still refuses unknown
+	// by serve order (proves shortBareWord gates the order check).
+	oRefused(t, "4-digit R inside another token at two unordered moved places",
+		decide("1234", "3", nil, []Raw{
+			mkRaw(0, 1, strBody("x-1234", 41), strBody("x-9", 41)),
+			mkRaw(1, 0, strBody("x-1234", 42), strBody("x-9", 42)),
+		}), RefusalUnknown, "mock-")
+
+	// Fail-closed guard: token-embedded short word ("blue-17" -> "red-88") at
+	// two unordered places where heldWhole is false ("tag-17" -> "tag-9") still
+	// refuses unknown by serve order (round F's word "88" does not collide with
+	// connectionId 41/42).
+	dTokOrder := oWord(t, Decide(costCall(clockedDrifts(), "body.note", "blue-17", "red-88", eRecAt, nil, []Raw{
+		mkRaw(0, 1, strBody("tag-17", 41), strBody("tag-9", 41)),
+		mkRaw(1, 0, strBody("tag-17", 42), strBody("tag-9", 42)),
+	}, nil, nil)), "17", "88")
+	oRefused(t, "token-embedded short word at two unordered moved places", dTokOrder, RefusalUnknown, "mock-")
+
+	// Fail-closed guard: before-test UNCHANGED unordered places still refuse
+	// unknown (before-test rule holds on unchanged places).
+	oRefused(t, "two before-test unchanged places, one unordered, call 7->328",
+		decide("7", "328", nil, []Raw{
+			mkRaw(0, 1, numBody("7", 41), "").ServedBeforeTheTest(),
+			mkRaw(1, 0, numBody("7", 42), "").ServedBeforeTheTest(),
+		}), RefusalUnknown, "mock-3", "before the call's test began")
 }

@@ -81,9 +81,13 @@ type evPlace struct {
 	// recording F gave only in an older test of the set than the call's
 	// (Raw.InAnOlderTest) or only before the test, at the set's start-up or
 	// between tests (Raw.BeforeTheTest); or an exchange F served only
-	// before it (Earlier.beforeTest). No whole word is set aside there (a
-	// founder ruling, 2026-11-02); a piece of a longer value still is, as
-	// chance. lateCall: why a request an older test's call left the run
+	// before it (Earlier.beforeTest). No whole word is set aside there by
+	// default (a founder ruling, 2026-11-02); a piece of a longer value still
+	// is, as chance, and by a 2026-12-03 relaxation a bare short recorded word
+	// under unreadFloorBits at a moved in-scope before-test place
+	// (bootMovedShortBare) is also set aside as chance (the copy-rule path in
+	// ClassifyFollowing keeps the 2026-11-02 rule fail-closed). lateCall: why a
+	// request an older test's call left the run
 	// (Earlier.ofEarlierTest) may be a late call's: a whole word there is
 	// set aside only where the value that lacks it took no word of another
 	// place (lateCallTook), as main's olderTook reads it.
@@ -686,6 +690,24 @@ func untimedAnswer(req, answered time.Time) bool {
 	return answered.IsZero() || answered.Before(req)
 }
 
+// orderProblem reports why the recording and round F gave the candidates in
+// cand their answers in another order, or why either order cannot be told
+// (follows.go's recordedOrder); "" when their order matches or cand has at
+// most one candidate served once.
+func orderProblem(in Input, cand map[string]bool) string {
+	if len(cand) == 0 || len(cand) == 1 && !servedAgain(in, cand) {
+		return ""
+	}
+	source := func(mock string) bool { return cand[mock] }
+	rec, _, untoldRec := recordedOrder(in.At, in.Earlier, in.Raw, source, func(Raw) string { return "" })
+	f, untoldF := servedOrder(in.Earlier, in.Raw, source)
+	why := cmp.Or(untoldRec, untoldF)
+	if d := orderDiff(rec, f, func(a, b string) bool { return a == b }); why == "" && d != "" {
+		why = "another order: " + d
+	}
+	return why
+}
+
 // orderUnknown marks every candidate place unknown where the recording and
 // round F gave the application their answers in another order, or either
 // order cannot be told (follows.go's recordedOrder). One candidate has an
@@ -696,16 +718,7 @@ func untimedAnswer(req, answered time.Time) bool {
 // unknown even where both hold the value's words at the same fields. It
 // reports whether it marked a place.
 func orderUnknown(in Input, ps *wordPlaces, cand map[string]bool) (marked bool) {
-	if len(cand) == 0 || len(cand) == 1 && !servedAgain(in, cand) {
-		return false
-	}
-	source := func(mock string) bool { return cand[mock] }
-	rec, _, untoldRec := recordedOrder(in.At, in.Earlier, in.Raw, source, func(Raw) string { return "" })
-	f, untoldF := servedOrder(in.Earlier, in.Raw, source)
-	why := cmp.Or(untoldRec, untoldF)
-	if d := orderDiff(rec, f, func(a, b string) bool { return a == b }); why == "" && d != "" {
-		why = "another order: " + d
-	}
+	why := orderProblem(in, cand)
 	if why == "" {
 		return false
 	}
@@ -884,14 +897,60 @@ func tokenIn(t *readerText, kind tokenKind, tok string) bool {
 	return h
 }
 
+// shortBareWord reports whether w is a single bare word with no surrounding
+// token (len(w.Tokens) == 0) whose recorded word carries fewer than
+// unreadFloorBits (one or two characters, or three digits).
+func shortBareWord(w readWord) bool {
+	return len(w.Tokens) == 0 && wordBits(w.Rec) < unreadFloorBits
+}
+
+// bootMovedShortBare reports whether p is any moved in-scope place that round F
+// served only before the call's test began — whether a start-up place
+// (p.startUp) or an earlier non-start-up before-test recording mapped to the
+// call's own test (!p.startUp && !p.otherTest) — holding only the recorded bare
+// short word under unreadFloorBits (h.hr && !h.hf). Round F's stated view there
+// already lacks F's word, so the short bare word in R is chance and set aside;
+// places that hold round F's word unchanged (!hr && unchangedFor), unchanged
+// places, other tests' places, older-test places, longer recorded words, and
+// words inside tokens stay refused.
+func bootMovedShortBare(p evPlace, h evHeld, w readWord) bool {
+	return !p.same() && !p.otherTest && p.outsideTest == beforeTestWhy && h.hr && !h.hf && shortBareWord(w)
+}
+
+// rawSentWord reports whether recording p's request half (requestPath) holds w
+// as a word, or its fields could not be read (fail closed).
+func rawSentWord(p evPlace, w string) bool {
+	if p.src == nil {
+		return false
+	}
+	at, ok := p.t.rec.fieldsWith(w)
+	return !ok || slices.ContainsFunc(at, func(f fieldAt) bool { return requestPath(f.path) })
+}
+
 // heldWhole reports whether p, a place F moved, held the recorded value's
 // whole token around w in R (a conflict in the call's scope
 // or the start-up).
 func heldWhole(p evPlace, w readWord, rec string) bool {
+	if p.same() {
+		return false
+	}
 	// No token around it: the word is a whole token of its own (no ID byte
-	// beside it).
-	return !p.same() && (tokenIn(p.t.rec, tokenID, rec) || len(w.Tokens) == 0 && tokenIn(p.t.rec, tokenID, w.Rec) ||
-		slices.ContainsFunc(w.Tokens, func(t wholeToken) bool { return tokenIn(p.t.rec, t.Kind, t.Rec) }))
+	// beside it). A recorded word under unreadFloorBits (one or two
+	// characters, three digits) stands whole all over a set's answers and
+	// start-up recordings, at places round F moved as at those it gave alike,
+	// so holding it in R names no source whatever round F's word is. An
+	// earlier request of the call's own test (!p.startUp and either an
+	// exchange's request leaf or a recording whose request half holds w.Rec)
+	// is excluded so a fresh short word sent at its first call stays checked
+	// at later uses in the same test across all adapters. Return false here so
+	// the arms after heldWhole in wordBy still decide: a test-given value
+	// (p.gave) stays a conflict, an unchanged or other-test before-test place
+	// stays unknown, and a moved in-test or before-test place falls to aside.
+	if shortBareWord(w) && (p.startUp || p.side != Request && !rawSentWord(p, w.Rec)) {
+		return false
+	}
+	return tokenIn(p.t.rec, tokenID, rec) || len(w.Tokens) == 0 && tokenIn(p.t.rec, tokenID, w.Rec) ||
+		slices.ContainsFunc(w.Tokens, func(t wholeToken) bool { return tokenIn(p.t.rec, t.Kind, t.Rec) })
 }
 
 // sameTokenAround is the recorded value's whole token around w, longer than
