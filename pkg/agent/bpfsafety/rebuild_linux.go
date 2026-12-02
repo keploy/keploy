@@ -765,8 +765,19 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 		}
 		// Clean up an unpublished staging dir left behind by a creator killed
 		// before os.Rename (never attached). Only touch if its flock is free.
+		// If the staging dir is still empty (no prog pinned yet) and younger
+		// than defaultEmptyDirMinAge, spare it so a creator between os.Mkdir
+		// and unix.Flock is not raced out of its staging lock.
 		if strings.HasPrefix(name, uniqueNoopStagePrefix+uniqueNoopDirPrefix) {
 			stagePath := filepath.Join(noopsDir, name)
+			if r.deadOwnerSettle > 0 {
+				if _, perr := os.Stat(filepath.Join(stagePath, uniqueNoopProgName)); errors.Is(perr, os.ErrNotExist) {
+					if fi, serr := os.Stat(stagePath); serr == nil && time.Since(fi.ModTime()) < defaultEmptyDirMinAge {
+						pendingWork = true
+						continue
+					}
+				}
+			}
 			if sfd, serr := unix.Open(stagePath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); serr == nil {
 				if unix.Flock(sfd, unix.LOCK_EX|unix.LOCK_NB) == nil {
 					_ = os.RemoveAll(stagePath)
@@ -776,7 +787,7 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 		}
 	}
 	if len(uniqueDirs) == 0 {
-		return false
+		return pendingWork
 	}
 
 	type lockedUniqueDir struct {
@@ -818,6 +829,21 @@ func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork b
 			st = reaperState{}
 		}
 		if st.Flags&stateUniqueDetached == 0 {
+			// If an unlocked unique dir holds no pinned prog at all, no live
+			// trampoline pin is at risk; once past defaultEmptyDirMinAge remove
+			// the leftover state-only dir so it does not keep pendingWork set.
+			if _, perr := os.Stat(filepath.Join(uDir, uniqueNoopProgName)); errors.Is(perr, os.ErrNotExist) {
+				if r.deadOwnerSettle <= 0 {
+					_ = os.RemoveAll(uDir)
+					_ = unix.Close(fd)
+					continue
+				}
+				if fi, serr := os.Stat(uDir); serr == nil && time.Since(fi.ModTime()) >= defaultEmptyDirMinAge {
+					_ = os.RemoveAll(uDir)
+					_ = unix.Close(fd)
+					continue
+				}
+			}
 			if st.FirstSeenBootNs == 0 {
 				st.FirstSeenBootNs = r.bootNowNs()
 				_ = r.store.writeState(uDir, st)

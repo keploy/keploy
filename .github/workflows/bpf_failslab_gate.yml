@@ -18,7 +18,7 @@ jobs:
   failslab-4kernel-vm:
     name: failslab-vm (5.10, 5.15, 5.19+tls.ko, 6.12)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

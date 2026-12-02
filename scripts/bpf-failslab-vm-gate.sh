@@ -23,8 +23,8 @@ if [ -z "${QEMU_ACCEL:-}" ]; then
   fi
 fi
 QEMU_MEM="${QEMU_MEM:-1536}"
-VM_TIMEOUT="${VM_TIMEOUT:-300}"
-TEST_REGEX="${TEST_REGEX:-^TestOnKernel(ReaperSurvivesENOMEMUnlinkViaForceRebuild|AnchorPreventsLastLinkENOMEM|AnchorCleanupNeverDetachesLastLinkUnderFailslab|AnchorPinFailNeverClosesLastLink|AnchorPinRetryFailKeepsLink|AnchorEMFILEKeepsLink|ShutdownRetainsUnpinnedAnchor|StaticTrampolineUnpinnedAnchorRefusesFexitAndExitCloseSurvives|PersistentAnchorPinFailure|RootStatfsFaultNeverFailsOpen|InitUnprotectedStaticTrampolineRefusesFexit|IdleTmpNoopENOMEMNeverPanics|CleanSnapshotRace|CleanSnapshotTwoProgsSameFunc|UnresolvedNameFailsClosed|MixedDirUnresolvedProgDead|MixedDirUnresolvedProgClean|LegacyMixedDirUnresolvedProgDead|ModuleTargetDeadOwnerENOMEM|CleanupAnchorsIdleWithDeadDirAndOtherLink|SlotReuseConvergence)$}"
+VM_TIMEOUT="${VM_TIMEOUT:-480}"
+TEST_REGEX="${TEST_REGEX:-^TestOnKernel(ReaperSurvivesENOMEMUnlinkViaForceRebuild|AnchorPreventsLastLinkENOMEM|AnchorCleanupNeverDetachesLastLinkUnderFailslab|AnchorPinFailNeverClosesLastLink|AnchorPinRetryFailKeepsLink|AnchorEMFILEKeepsLink|ShutdownRetainsUnpinnedAnchor|StaticTrampolineUnpinnedAnchorRefusesFexitAndExitCloseSurvives|PersistentAnchorPinFailure|RootStatfsFaultNeverFailsOpen|InitUnprotectedStaticTrampolineRefusesFexit|IdleTmpNoopENOMEMNeverPanics|CleanSnapshotRace|CleanSnapshotTwoProgsSameFunc|UnresolvedNameFailsClosed|MixedDirUnresolvedProgDead|MixedDirUnresolvedProgClean|LegacyMixedDirUnresolvedProgDead|ModuleTargetDeadOwnerENOMEM|CleanupAnchorsIdleWithDeadDirAndOtherLink|SlotReuseConvergence|3704SharedNoopConcurrentRebuildNoEBUSY|3704SelfReapFailsClosedOnRealBPFFSWhenImageListed|3704FiveRunsGracefulPlainKilled|3704StalledLiveCreatorNotEvictedOrUnlinked)$}"
 HOOKS_TEST_REGEX="${HOOKS_TEST_REGEX:-^TestOnKernelUnixconnRealObjectFexitPinsResolve$}"
 
 if [ "$#" -gt 0 ]; then
@@ -77,9 +77,9 @@ func main() {
 
 	regex := os.Getenv("TEST_REGEX")
 	if regex == "" {
-		regex = "^TestOnKernel(ReaperSurvivesENOMEMUnlinkViaForceRebuild|AnchorPreventsLastLinkENOMEM|AnchorCleanupNeverDetachesLastLinkUnderFailslab|AnchorPinFailNeverClosesLastLink|AnchorPinRetryFailKeepsLink|AnchorEMFILEKeepsLink|ShutdownRetainsUnpinnedAnchor|StaticTrampolineUnpinnedAnchorRefusesFexitAndExitCloseSurvives|PersistentAnchorPinFailure|RootStatfsFaultNeverFailsOpen|InitUnprotectedStaticTrampolineRefusesFexit|IdleTmpNoopENOMEMNeverPanics|CleanSnapshotRace|CleanSnapshotTwoProgsSameFunc|UnresolvedNameFailsClosed|MixedDirUnresolvedProgDead|MixedDirUnresolvedProgClean|LegacyMixedDirUnresolvedProgDead|ModuleTargetDeadOwnerENOMEM|CleanupAnchorsIdleWithDeadDirAndOtherLink|SlotReuseConvergence)$"
+		regex = "^TestOnKernel(ReaperSurvivesENOMEMUnlinkViaForceRebuild|AnchorPreventsLastLinkENOMEM|AnchorCleanupNeverDetachesLastLinkUnderFailslab|AnchorPinFailNeverClosesLastLink|AnchorPinRetryFailKeepsLink|AnchorEMFILEKeepsLink|ShutdownRetainsUnpinnedAnchor|StaticTrampolineUnpinnedAnchorRefusesFexitAndExitCloseSurvives|PersistentAnchorPinFailure|RootStatfsFaultNeverFailsOpen|InitUnprotectedStaticTrampolineRefusesFexit|IdleTmpNoopENOMEMNeverPanics|CleanSnapshotRace|CleanSnapshotTwoProgsSameFunc|UnresolvedNameFailsClosed|MixedDirUnresolvedProgDead|MixedDirUnresolvedProgClean|LegacyMixedDirUnresolvedProgDead|ModuleTargetDeadOwnerENOMEM|CleanupAnchorsIdleWithDeadDirAndOtherLink|SlotReuseConvergence|3704SharedNoopConcurrentRebuildNoEBUSY|3704SelfReapFailsClosedOnRealBPFFSWhenImageListed|3704FiveRunsGracefulPlainKilled|3704StalledLiveCreatorNotEvictedOrUnlinked)$"
 	}
-	cmd := exec.Command("/bpfsafety.test", "-test.v", "-test.count=1", "-test.timeout=240s", "-test.run="+regex)
+	cmd := exec.Command("/bpfsafety.test", "-test.v", "-test.count=1", "-test.timeout=420s", "-test.run="+regex)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	err := cmd.Run()
@@ -170,6 +170,10 @@ for K in "${KERNELS[@]}"; do
     TestOnKernelCleanSnapshotTwoProgsSameFunc
     TestOnKernelCleanupAnchorsIdleWithDeadDirAndOtherLink
     TestOnKernelSlotReuseConvergence
+    TestOnKernel3704SharedNoopConcurrentRebuildNoEBUSY
+    TestOnKernel3704SelfReapFailsClosedOnRealBPFFSWhenImageListed
+    TestOnKernel3704FiveRunsGracefulPlainKilled
+    TestOnKernel3704StalledLiveCreatorNotEvictedOrUnlinked
     TestOnKernelUnixconnRealObjectFexitPinsResolve
   )
   case "$K" in

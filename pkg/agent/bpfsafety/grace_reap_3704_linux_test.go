@@ -2325,3 +2325,346 @@ func TestUniqueReapSkipsFlockedUniqueDir(t *testing.T) {
 		t.Fatalf("expected uDir to be reaped once flock was released, err=%v", serr)
 	}
 }
+
+// TestMainReaperCase2NeverUnpinsOnStaleRoundKallsyms verifies that
+// processDeadDir Case 2 never judges a persisted clean-exit snapshot against a
+// round-cached /proc/kallsyms read taken while processing an earlier directory.
+// Dir A (dead, pass 2) triggers a kallsyms read at T0 and a forced rebuild that
+// builds a new trampoline image still calling live agent B's prog; B then shuts
+// down mid-round, persists its clean snapshot naming that image, and releases
+// its flock. When the same round reaches B, Case 2 must read kallsyms fresh
+// after acquiring B's flock and keep B pinned while its image is listed, even
+// when the monotonic clock does not advance between T0 and B's shutdown.
+func TestMainReaperCase2NeverUnpinsOnStaleRoundKallsyms(t *testing.T) {
+	const (
+		fn       = "unix_dgram_sendmsg"
+		key      = uint64(6442555249)
+		deadAddr = uint64(0xffffffffc0100000)
+		newAddr  = uint64(0xffffffffc0300000)
+	)
+	for _, tc := range []struct {
+		name         string
+		clockAdvance time.Duration
+	}{
+		{name: "clock_advances_mid_round", clockAdvance: 2500 * time.Millisecond},
+		{name: "zero_clock_advance_mid_round", clockAdvance: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetStateForTest(t)
+			root := t.TempDir()
+			var clock atomic.Uint64
+			clock.Store(uint64(1000 * time.Second))
+
+			var ksMu sync.Mutex
+			ksCur := map[uint64][]uint64{key: {deadAddr}}
+			readKS := func() map[uint64][]uint64 {
+				ksMu.Lock()
+				defer ksMu.Unlock()
+				out := make(map[uint64][]uint64, len(ksCur))
+				for k, v := range ksCur {
+					out[k] = append([]uint64(nil), v...)
+				}
+				return out
+			}
+
+			store := autoStateStore{}
+			mkDir := func(name string) string {
+				d := filepath.Join(root, name)
+				if err := os.Mkdir(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(d, "000001-p"), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			dirA := mkDir(GraceDirPrefix + "a-dead")
+			dirB := mkDir(GraceDirPrefix + "b-live")
+
+			if err := store.writeState(dirA, reaperState{
+				Flags:           stateDeadPass1,
+				FirstSeenBootNs: clock.Load() - uint64(10*time.Second),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			bfd, err := unix.Open(dirB, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Flock(bfd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				_ = unix.Close(bfd)
+				t.Fatal(err)
+			}
+
+			r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+			r.bootNowNs = clock.Load
+			r.dynamicTrampImageFn = func() bool { return true }
+			r.kallsymsSysctlFn = func() bool { return true }
+			var reads atomic.Int32
+			r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
+				reads.Add(1)
+				return readKS(), true, nil
+			}
+			r.inspectTargetsFn = func(string) (dirTargets, error) {
+				return dirTargets{
+					funcs:     map[string]struct{}{fn: {}},
+					keyToFunc: map[uint64]string{key: fn},
+				}, nil
+			}
+			var rebuilt atomic.Bool
+			r.rebuildTargetFn = func(string) error {
+				ksMu.Lock()
+				ksCur[key] = append(ksCur[key], newAddr)
+				ksMu.Unlock()
+				rebuilt.Store(true)
+				if tc.clockAdvance > 0 {
+					clock.Add(uint64(tc.clockAdvance))
+				}
+				if werr := store.writeSnapshot(dirB, []trampImageRef{{Key: key, Addr: newAddr}}); werr != nil {
+					t.Errorf("writeSnapshot(dirB): %v", werr)
+				}
+				if werr := store.writeState(dirB, reaperState{
+					Flags:           stateCleanSnapshot,
+					SnapshotCount:   1,
+					FirstSeenBootNs: clock.Load(),
+				}); werr != nil {
+					t.Errorf("writeState(dirB): %v", werr)
+				}
+				_ = unix.Close(bfd)
+				return nil
+			}
+
+			r.round()
+			if !rebuilt.Load() {
+				t.Fatal("expected dirA pass-2 forced rebuild to execute")
+			}
+			if reads.Load() < 2 {
+				t.Fatalf("expected Case 2 to perform a fresh kallsyms read after dirB flock (reads=%d)", reads.Load())
+			}
+			if _, serr := os.Stat(dirB); serr != nil {
+				t.Fatalf("dirB was unpinned while its snapshotted image is still listed in kallsyms: %v", serr)
+			}
+
+			// Once the snapshotted image leaves kallsyms, the next round reaps dirB cleanly.
+			ksMu.Lock()
+			ksCur[key] = nil
+			ksMu.Unlock()
+			clock.Add(uint64(3 * time.Second))
+			r.round()
+			if _, serr := os.Stat(dirB); !os.IsNotExist(serr) {
+				t.Fatalf("expected dirB to be reaped once its snapshotted image left kallsyms, err=%v", serr)
+			}
+		})
+	}
+
+	// Subtest 3: even when NO forced rebuild runs in this round (dir A reaps
+	// cleanly with an empty kallsyms match after loading the round cache, while
+	// an external agent creates newAddr and live agent B exits mid-round), Case
+	// 2 must still read kallsyms fresh after acquiring B's flock so B is never
+	// unpinned against A's earlier cached read.
+	t.Run("external_agent_no_rebuild_mid_round", func(t *testing.T) {
+		resetStateForTest(t)
+		root := t.TempDir()
+		var clock atomic.Uint64
+		clock.Store(uint64(1000 * time.Second))
+
+		var ksMu sync.Mutex
+		ksCur := map[uint64][]uint64{}
+		readKS := func() map[uint64][]uint64 {
+			ksMu.Lock()
+			defer ksMu.Unlock()
+			out := make(map[uint64][]uint64, len(ksCur))
+			for k, v := range ksCur {
+				out[k] = append([]uint64(nil), v...)
+			}
+			return out
+		}
+
+		store := autoStateStore{}
+		mkDir := func(name string) string {
+			d := filepath.Join(root, name)
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "000001-p"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+		dirA := mkDir(GraceDirPrefix + "a-dead")
+		dirB := mkDir(GraceDirPrefix + "b-live")
+
+		if err := store.writeState(dirA, reaperState{
+			Flags:           stateDeadPass1,
+			FirstSeenBootNs: clock.Load() - uint64(10*time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		bfd, err := unix.Open(dirB, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Flock(bfd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			_ = unix.Close(bfd)
+			t.Fatal(err)
+		}
+
+		r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+		r.bootNowNs = clock.Load
+		r.dynamicTrampImageFn = func() bool { return true }
+		r.kallsymsSysctlFn = func() bool { return true }
+		var reads atomic.Int32
+		r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
+			n := reads.Add(1)
+			snap := readKS()
+			if n == 1 {
+				// Simulate an external agent building newAddr and live agent B
+				// shutting down immediately after dirA's cached kallsyms read
+				// (with NO rebuildTargetFn call in this round).
+				ksMu.Lock()
+				ksCur[key] = []uint64{newAddr}
+				ksMu.Unlock()
+				if werr := store.writeSnapshot(dirB, []trampImageRef{{Key: key, Addr: newAddr}}); werr != nil {
+					t.Errorf("writeSnapshot(dirB): %v", werr)
+				}
+				if werr := store.writeState(dirB, reaperState{
+					Flags:           stateCleanSnapshot,
+					SnapshotCount:   1,
+					FirstSeenBootNs: clock.Load(),
+				}); werr != nil {
+					t.Errorf("writeState(dirB): %v", werr)
+				}
+				_ = unix.Close(bfd)
+			}
+			return snap, true, nil
+		}
+		r.inspectTargetsFn = func(string) (dirTargets, error) {
+			return dirTargets{
+				funcs:     map[string]struct{}{fn: {}},
+				keyToFunc: map[uint64]string{key: fn},
+			}, nil
+		}
+		r.rebuildTargetFn = func(string) error {
+			t.Error("unexpected rebuildTargetFn call in no-rebuild subtest")
+			return nil
+		}
+
+		r.round()
+		if reads.Load() < 2 {
+			t.Fatalf("expected Case 2 to perform a fresh kallsyms read even without a round rebuild (reads=%d)", reads.Load())
+		}
+		if _, serr := os.Stat(dirB); serr != nil {
+			t.Fatalf("dirB was unpinned against stale round cache while its snapshotted image is listed: %v", serr)
+		}
+	})
+}
+
+// TestUniqueReapKeepsFlockedStagingDirAndRemovesUnlocked verifies that:
+//   - a staging-u-* dir whose flock is held by a live creator survives
+//     reapPendingUniqueNoops (even when aged),
+//   - an unlocked staging-u-* dir with a pinned prog (creator crashed after pin
+//     and before rename) is removed immediately,
+//   - an empty brand-new unlocked staging-u-* dir (creator between Mkdir and
+//     Flock) is spared until defaultEmptyDirMinAge elapses, then removed once
+//     aged.
+func TestUniqueReapKeepsFlockedStagingDirAndRemovesUnlocked(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+	noops := filepath.Join(root, ReaperNoopsSubdir)
+	held := filepath.Join(noops, uniqueNoopStagePrefix+uniqueNoopDirPrefix+"fn-held")
+	dead := filepath.Join(noops, uniqueNoopStagePrefix+uniqueNoopDirPrefix+"fn-dead")
+	youngEmpty := filepath.Join(noops, uniqueNoopStagePrefix+uniqueNoopDirPrefix+"fn-young-empty")
+	for _, d := range []string{held, dead, youngEmpty} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{held, dead} {
+		if err := os.WriteFile(filepath.Join(d, uniqueNoopProgName), []byte("u"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aged := time.Now().Add(-defaultEmptyDirMinAge - 2*time.Second)
+	if err := os.Chtimes(held, aged, aged); err != nil {
+		t.Fatal(err)
+	}
+
+	hfd, err := unix.Open(held, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(hfd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(hfd)
+		t.Fatal(err)
+	}
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	pw := r.reapPendingUniqueNoops(context.Background())
+	if !pw {
+		t.Fatal("expected pendingWork=true while young empty staging dir is deferred")
+	}
+	if _, serr := os.Stat(held); serr != nil {
+		_ = unix.Close(hfd)
+		t.Fatalf("held staging dir was removed while creator held flock: %v", serr)
+	}
+	if _, serr := os.Stat(dead); !os.IsNotExist(serr) {
+		_ = unix.Close(hfd)
+		t.Fatalf("unlocked crashed staging dir with pinned prog was not removed: err=%v", serr)
+	}
+	if _, serr := os.Stat(youngEmpty); serr != nil {
+		_ = unix.Close(hfd)
+		t.Fatalf("brand-new empty staging dir was removed before defaultEmptyDirMinAge: %v", serr)
+	}
+
+	// Release held's flock and age youngEmpty past defaultEmptyDirMinAge: both
+	// must now be cleaned up.
+	_ = unix.Close(hfd)
+	if err := os.Chtimes(youngEmpty, aged, aged); err != nil {
+		t.Fatal(err)
+	}
+	r.reapPendingUniqueNoops(context.Background())
+	if _, serr := os.Stat(held); !os.IsNotExist(serr) {
+		t.Fatalf("expected released staging dir to be removed, err=%v", serr)
+	}
+	if _, serr := os.Stat(youngEmpty); !os.IsNotExist(serr) {
+		t.Fatalf("expected aged empty staging dir to be removed, err=%v", serr)
+	}
+}
+
+// TestUniqueReapCleansUnlockedProglessUniqueDir verifies that an unlocked u-*
+// dir containing no pinned prog (for example a state-only leftover) does not
+// keep pendingWork set forever once aged past defaultEmptyDirMinAge.
+func TestUniqueReapCleansUnlockedProglessUniqueDir(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+	uDir := filepath.Join(root, ReaperNoopsSubdir, uniqueNoopDirPrefix+"fn-orphan")
+	if err := os.MkdirAll(uDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := autoStateStore{}
+	if err := store.writeState(uDir, reaperState{FirstSeenBootNs: uint64(10 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	// Fresh dir: deferred while younger than defaultEmptyDirMinAge.
+	if pw := r.reapPendingUniqueNoops(context.Background()); !pw {
+		t.Fatal("expected pendingWork=true while young progless u-* dir is spared")
+	}
+	if _, serr := os.Stat(uDir); serr != nil {
+		t.Fatalf("young progless u-* dir removed before defaultEmptyDirMinAge: %v", serr)
+	}
+
+	aged := time.Now().Add(-defaultEmptyDirMinAge - 2*time.Second)
+	if err := os.Chtimes(uDir, aged, aged); err != nil {
+		t.Fatal(err)
+	}
+	if pw := r.reapPendingUniqueNoops(context.Background()); pw {
+		t.Fatal("expected pendingWork=false once aged progless u-* dir is removed")
+	}
+	if _, serr := os.Stat(uDir); !os.IsNotExist(serr) {
+		t.Fatalf("expected aged progless u-* dir to be removed, err=%v", serr)
+	}
+}

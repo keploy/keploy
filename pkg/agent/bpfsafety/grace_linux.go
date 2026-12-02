@@ -2316,13 +2316,16 @@ func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundRe
 
 	// Deduplicate forced trampoline rebuilds per kernel function within a single
 	// round so N dead grace directories targeting the same function only perform
-	// one trampoline update per round.
+	// one trampoline update per round. Any forced rebuild creates a new
+	// trampoline image in /proc/kallsyms, so invalidate the round's cached
+	// kallsyms read whenever a rebuild executes.
 	rebuiltThisRound := make(map[string]error)
 	rebuildOnce := func(fn string) error {
 		if err, done := rebuiltThisRound[fn]; done {
 			return err
 		}
 		err := r.rebuildTarget(ctx, fn)
+		kallsymsChecked = false
 		rebuiltThisRound[fn] = err
 		return err
 	}
@@ -2624,7 +2627,13 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 	if ctx.Err() != nil {
 		return false, true, false, st, nil
 	}
-	tramps, kOK := loadKallsyms()
+	// Always read /proc/kallsyms FRESH after acquiring dirPath's flock and
+	// reading st+snap. A round-cached read taken while processing an earlier
+	// directory can predate both a forced rebuild performed earlier in this
+	// round and a clean-exit snapshot persisted mid-round; judging snap
+	// against an older read could falsely conclude the snapshotted image is
+	// gone and unpin progs that are still callable.
+	tramps, kOK := r.readFreshKallsyms()
 	if ctx.Err() != nil {
 		return false, true, false, st, nil
 	}
@@ -2652,10 +2661,11 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 	}
 
 	// One or more snapshotted trampoline images are still present in /proc/kallsyms.
-	// On a fresh clean exit, give normal RCU-tasks teardown 2s before forcing a
-	// trampoline rebuild.
+	// On a fresh clean exit (including one persisted mid-round after nowNs was
+	// sampled), give normal RCU-tasks teardown 2s before forcing a trampoline
+	// rebuild.
 	const cleanSettleNs = uint64(2 * time.Second)
-	if st.Flags&stateCleanSnapshot != 0 && st.Flags&stateForcedRebuild == 0 && nowNs >= st.FirstSeenBootNs && nowNs-st.FirstSeenBootNs < cleanSettleNs {
+	if st.Flags&stateCleanSnapshot != 0 && st.Flags&stateForcedRebuild == 0 && (nowNs < st.FirstSeenBootNs || nowNs-st.FirstSeenBootNs < cleanSettleNs) {
 		return false, false, true, st, nil
 	}
 
@@ -2682,7 +2692,7 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 	//     slot-reuse livelock cleanly via the round's single batched forced-
 	//     rebuild + BPF_ENABLE_STATS flat run_cnt check.
 	if st.Flags&stateForcedRebuild != 0 {
-		if nowNs >= st.LastProbeBootNs && nowNs-st.LastProbeBootNs < cleanSettleNs {
+		if nowNs < st.LastProbeBootNs || nowNs-st.LastProbeBootNs < cleanSettleNs {
 			return false, false, true, st, nil
 		}
 		return false, false, false, st, &statsFallbackItem{
