@@ -1625,7 +1625,14 @@ func (g *graceOwner) trySelfReap(ctx context.Context, refs []trampImageRef, logg
 	if g == nil {
 		return false
 	}
-	progs := countPinnedProgs(g.dir)
+	progs, perr := countPinnedProgsChecked(g.dir)
+	if perr != nil {
+		if logger != nil {
+			logger.Warn("bpf-safety: failed to inspect grace directory for self-reap; failing closed and keeping pins",
+				zap.String("graceDir", g.dir), zap.Error(perr))
+		}
+		return false
+	}
 	if progs == 0 {
 		if err := os.RemoveAll(g.dir); err != nil {
 			if logger != nil {
@@ -1988,8 +1995,6 @@ type graceReaper struct {
 	retryAnchorsFn      func()
 	noopMu              sync.Mutex
 	noopCache           map[string]*ebpf.Program
-	pendingUniqueMu     sync.Mutex
-	pendingUniqueNoops  []pendingUniqueNoop
 	warnedMu            sync.Mutex
 	warnedUnresolved    map[string]bool
 	backlogWarnActive   bool
@@ -2444,7 +2449,9 @@ func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundRe
 	}
 
 	if ctx.Err() == nil {
-		r.reapPendingUniqueNoops(loadKallsyms)
+		if r.reapPendingUniqueNoops(ctx) {
+			res.pendingWork = true
+		}
 	}
 
 	r.remainingDirs.Store(0)
@@ -2488,7 +2495,12 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int
 		return false, false, false, st, nil
 	}
 
-	progs := countPinnedProgs(dirPath)
+	progs, perr := countPinnedProgsChecked(dirPath)
+	if perr != nil {
+		r.logger.Warn("bpf-safety: failed to inspect dead grace directory; failing closed and keeping pins",
+			zap.String("graceDir", dirPath), zap.Error(perr))
+		return false, false, false, st, nil
+	}
 	if progs == 0 {
 		// Belt-and-suspenders companion to atomic staging rename: on a
 		// filesystem that rejected directory rename, never reap a brand-new
@@ -2741,10 +2753,12 @@ func (r *graceReaper) reapDir(dirPath string, progs int, reason string) bool {
 	return true
 }
 
-func countPinnedProgs(dir string) int {
-	entries, err := os.ReadDir(dir)
+var readDirForCount = os.ReadDir
+
+func countPinnedProgsChecked(dir string) (int, error) {
+	entries, err := readDirForCount(dir)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	n := 0
 	for _, e := range entries {
@@ -2752,6 +2766,14 @@ func countPinnedProgs(dir string) int {
 			continue
 		}
 		n++
+	}
+	return n, nil
+}
+
+func countPinnedProgs(dir string) int {
+	n, err := countPinnedProgsChecked(dir)
+	if err != nil {
+		return 0
 	}
 	return n
 }

@@ -90,10 +90,14 @@ func TestOnKernel3704SubprocessHelper(t *testing.T) {
 		_ = l.Close()
 	})
 
-	fmt.Printf("READY %s\n", ActiveGraceDir())
-
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	// Announce readiness ONLY after the signal handler is installed so a fast
+	// parent SIGTERM on a slower debug kernel never hits Go's default action.
+	fmt.Printf("READY %s\n", ActiveGraceDir())
+
 	<-sigCh
 
 	GracefulShutdown(context.Background(), logger)
@@ -465,11 +469,33 @@ func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 	run3704Child(t, bpffsRoot, "plain", 0)
 	finalCount, finalNames := countManagedGraceDirsIn(t, graceRoot)
 	finalNoops := countSharedNoopsIn(t, graceRoot)
-	t.Logf("after post-burst plain sweep: remainingDirs=%d %v sharedNoops=%d", finalCount, finalNames, finalNoops)
+	uniqueDirs := 0
+	if entries, err := os.ReadDir(filepath.Join(graceRoot, ReaperNoopsSubdir)); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), uniqueNoopDirPrefix) {
+				uniqueDirs++
+			}
+		}
+	}
+	t.Logf("after post-burst plain sweep: remainingDirs=%d %v totalNoops=%d uniqueDirs=%d", finalCount, finalNames, finalNoops, uniqueDirs)
 	if finalCount != 0 {
 		t.Fatalf("post-burst plain sweep left %d dead dirs %v, want 0", finalCount, finalNames)
 	}
-	if finalNoops > 1 {
-		t.Fatalf("shared reaper-noops grew to %d pins for 1 function, want <= 1", finalNoops)
+	// On Linux >= 5.13 the single shared pin is reused in place (<= 1 total, 0
+	// unique). On Linux < 5.13 (e.g. 5.10 static trampoline), re-attaching a
+	// tracing prog returns ENOENT so each rebuild uses a persisted unique dir
+	// and evicts all older unique dirs (bounded to <= 1 unique dir + 1 shared
+	// pin = <= 2 total per function, never growing with run count).
+	maxNoops := 1
+	maxUnique := 0
+	if !kernelHasDynamicTrampImage() {
+		maxNoops = 2
+		maxUnique = 1
+	}
+	if uniqueDirs > maxUnique {
+		t.Fatalf("unique fallback noops grew to %d dirs for 1 function, want <= %d", uniqueDirs, maxUnique)
+	}
+	if finalNoops > maxNoops {
+		t.Fatalf("shared reaper-noops grew to %d entries for 1 function, want <= %d", finalNoops, maxNoops)
 	}
 }

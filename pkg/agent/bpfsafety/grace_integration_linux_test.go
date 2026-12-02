@@ -748,8 +748,15 @@ func TestOnKernelReaperSurvivesENOMEMUnlinkViaForceRebuild(t *testing.T) {
 		t.Fatalf("owner.dir reaped prematurely on pass 1: %v", err)
 	}
 
+	// Advance the reaper's monotonic clock past DefaultDeadOwnerSettle so Pass 2
+	// runs immediately in this test while preserving the real settle gate.
+	origNow := reaperOwner.reaper.bootNowNs
+	reaperOwner.reaper.bootNowNs = func() uint64 {
+		return origNow() + uint64(DefaultDeadOwnerSettle+time.Second)
+	}
+
 	// Pass 2: snapshots stuck stale address from kallsyms AND immediately forces
-	// trampoline rebuild via a pinned no-op in reaperOwner.dir (kills M3 & M5)!
+	// trampoline rebuild via the pinned no-op in reaper-noops/ (kills M3 & M5)!
 	// On dynamic-trampoline kernels (5.10.28+, 5.11.11+, 5.12+), owner.dir
 	// remains pinned until the old image clears from /proc/kallsyms; on
 	// static-trampoline kernels (5.10.0-5.10.27, 5.11.0-5.11.10), Pass 2 forces
@@ -761,8 +768,8 @@ func TestOnKernelReaperSurvivesENOMEMUnlinkViaForceRebuild(t *testing.T) {
 			t.Fatalf("owner.dir reaped prematurely while stale trampoline image was still live: %v", err)
 		}
 	}
-	if got := countPinnedProgs(reaperOwner.dir); got == 0 {
-		t.Fatalf("expected reaper's own no-op program pinned in %s after pass-2 rebuild (kills M3!), found 0", reaperOwner.dir)
+	if got := countPinnedProgs(filepath.Join(root, ReaperNoopsSubdir)); got == 0 {
+		t.Fatalf("expected reaper's own no-op program pinned in %s after pass-2 rebuild (kills M3!), found 0", filepath.Join(root, ReaperNoopsSubdir))
 	}
 	time.Sleep(500 * time.Millisecond)
 
@@ -990,9 +997,13 @@ func TestOnKernelAnchorPreventsLastLinkENOMEM(t *testing.T) {
 	}()
 
 	reaperOwner.reaper.round() // Pass 1
+	origNow := reaperOwner.reaper.bootNowNs
+	reaperOwner.reaper.bootNowNs = func() uint64 {
+		return origNow() + uint64(DefaultDeadOwnerSettle+time.Second)
+	}
 	reaperOwner.reaper.round() // Pass 2: snapshot + force-rebuild (succeeds, NO EBUSY!)
-	if got := countPinnedProgs(reaperOwner.dir); got == 0 {
-		t.Fatalf("expected reaper no-op pinned in %s, found 0", reaperOwner.dir)
+	if got := countPinnedProgs(filepath.Join(root, ReaperNoopsSubdir)); got == 0 {
+		t.Fatalf("expected reaper no-op pinned in %s, found 0", filepath.Join(root, ReaperNoopsSubdir))
 	}
 	time.Sleep(500 * time.Millisecond)
 
@@ -1800,8 +1811,8 @@ func TestOnKernelIdleTmpNoopENOMEMNeverPanics(t *testing.T) {
 	if noopCloses == 0 {
 		t.Fatal("expected cleanupAnchorsInRoot to run at least one rebuild no-op close")
 	}
-	if !hasAnyDeadGraceDir(root) {
-		t.Fatal("reapDeadDirsIdle unpinned tmp rebuild no-op despite -ENOMEM on its close (would panic on next call!)")
+	if got := countPinnedProgs(filepath.Join(root, ReaperNoopsSubdir)); got == 0 {
+		t.Fatalf("cleanupAnchorsInRoot unpinned rebuild no-op in %s despite -ENOMEM on its close (would panic on next call!)", filepath.Join(root, ReaperNoopsSubdir))
 	}
 
 	time.Sleep(1 * time.Second)
@@ -3848,9 +3859,13 @@ func TestOnKernelModuleTargetDeadOwnerENOMEM(t *testing.T) {
 	defer func() { ro.reaper.closeNoopCache(); _ = unix.Close(ro.lockFD) }()
 
 	ro.reaper.round() // Pass 1
+	origNow := ro.reaper.bootNowNs
+	ro.reaper.bootNowNs = func() uint64 {
+		return origNow() + uint64(DefaultDeadOwnerSettle+time.Second)
+	}
 	ro.reaper.round() // Pass 2: MUST match tls.ko module key in kallsyms + force-rebuild (NOT reap with 0 no-ops!)
-	if got := countPinnedProgs(ro.dir); got == 0 {
-		t.Fatalf("expected reaper no-op pinned in %s for tls_init module target, found 0", ro.dir)
+	if got := countPinnedProgs(filepath.Join(root, ReaperNoopsSubdir)); got == 0 {
+		t.Fatalf("expected reaper no-op pinned in %s for tls_init module target, found 0", filepath.Join(root, ReaperNoopsSubdir))
 	}
 	time.Sleep(300 * time.Millisecond)
 	callTLSInit(50)

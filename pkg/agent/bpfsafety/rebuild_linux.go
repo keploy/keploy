@@ -416,21 +416,18 @@ const (
 	// without creating a temporary grace2-* directory.
 	ReaperNoopsSubdir    = "reaper-noops"
 	reaperNoopProgSuffix = "-prog"
+	uniqueNoopDirPrefix  = "u-"
+	uniqueNoopProgName   = "prog"
 
 	sharedNoopLockPollInterval = 10 * time.Millisecond
 )
-
-type pendingUniqueNoop struct {
-	pinPath string
-	refs    []trampImageRef
-}
 
 func (r *graceReaper) sharedNoopProgPath(funcName string) string {
 	return filepath.Join(r.root, ReaperNoopsSubdir, sanitizeToken(funcName)+reaperNoopProgSuffix)
 }
 
-func (r *graceReaper) uniqueNoopProgPath(funcName string) string {
-	return filepath.Join(r.root, ReaperNoopsSubdir, fmt.Sprintf("%s-u-%s%s", sanitizeToken(funcName), randomNonce(), reaperNoopProgSuffix))
+func (r *graceReaper) uniqueNoopDirPath(funcName string) string {
+	return filepath.Join(r.root, ReaperNoopsSubdir, fmt.Sprintf("%s%s-%s", uniqueNoopDirPrefix, sanitizeToken(funcName), randomNonce()))
 }
 
 // lockSharedNoopsDir acquires an exclusive cross-process flock on
@@ -509,26 +506,35 @@ func (r *graceReaper) pinUniqueRebuildNoop(prog *ebpf.Program, funcName string) 
 	if r.root == "" {
 		return "", errors.New("reaper has no grace root to pin unique fallback no-op rebuild program")
 	}
-	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
-	if err := os.MkdirAll(noopsDir, 0o755); err != nil {
-		return "", fmt.Errorf("create shared reaper noops dir %s: %w", noopsDir, err)
+	uDir := r.uniqueNoopDirPath(funcName)
+	if err := os.MkdirAll(uDir, 0o755); err != nil {
+		return "", fmt.Errorf("create unique reaper noop dir %s: %w", uDir, err)
 	}
-	p := r.uniqueNoopProgPath(funcName)
+	p := filepath.Join(uDir, uniqueNoopProgName)
 	if err := prog.Pin(p); err != nil {
+		_ = os.RemoveAll(uDir)
 		return "", err
 	}
-	return p, nil
+	return uDir, nil
 }
 
-func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
+func (r *graceReaper) readFreshKallsyms() (map[uint64][]uint64, bool) {
 	if r.dynamicTrampImageFn != nil && !r.dynamicTrampImageFn() {
-		return nil
+		return nil, false
 	}
 	if r.kallsymsSysctlFn == nil || !r.kallsymsSysctlFn() || r.readKallsymsFn == nil {
-		return nil
+		return nil, false
 	}
 	tramps, visible, err := r.readKallsymsFn()
 	if err != nil || !visible {
+		return nil, false
+	}
+	return tramps, true
+}
+
+func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
+	tramps, visible := r.readFreshKallsyms()
+	if !visible {
 		return nil
 	}
 	if r.funcKeysFn != nil {
@@ -571,53 +577,233 @@ func diffSnapshotRefs(after, before []trampImageRef) []trampImageRef {
 	return added
 }
 
-func (r *graceReaper) recordPendingUniqueNoop(pinPath string, refs []trampImageRef) {
-	if pinPath == "" || len(refs) == 0 {
+// markOlderUniqueNoopsEvicted records that a subsequent trampoline attach on
+// funcName succeeded (kernel bpf_trampoline_update built a fresh image without
+// any earlier detached unique no-op). Must be called while holding the
+// reaper-noops flock so concurrent attaches cannot race.
+func (r *graceReaper) markOlderUniqueNoopsEvicted(funcName, skipBaseName string, nowNs uint64) {
+	if r.root == "" || r.store == nil {
 		return
 	}
-	r.pendingUniqueMu.Lock()
-	r.pendingUniqueNoops = append(r.pendingUniqueNoops, pendingUniqueNoop{
-		pinPath: pinPath,
-		refs:    refs,
-	})
-	r.pendingUniqueMu.Unlock()
-}
-
-// reapPendingUniqueNoops removes unique fallback no-op pins created on Linux
-// <5.13 (ENOENT re-attach) or busy-shared-noop fallback ONLY once /proc/kallsyms
-// proves every snapshotted trampoline image containing the fallback no-op is
-// gone. Never unlinks blindly; fails closed if kallsyms is unavailable.
-func (r *graceReaper) reapPendingUniqueNoops(loadKallsyms func() (map[uint64][]uint64, bool)) {
-	r.pendingUniqueMu.Lock()
-	if len(r.pendingUniqueNoops) == 0 {
-		r.pendingUniqueMu.Unlock()
+	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
+	entries, err := os.ReadDir(noopsDir)
+	if err != nil {
 		return
 	}
-	items := make([]pendingUniqueNoop, len(r.pendingUniqueNoops))
-	copy(items, r.pendingUniqueNoops)
-	r.pendingUniqueMu.Unlock()
-
-	tramps, kOK := loadKallsyms()
-	if !kOK {
-		return
-	}
-	var remaining []pendingUniqueNoop
-	for _, item := range items {
-		if len(survivingSnapshotKeys(item.refs, tramps)) == 0 {
-			if err := os.Remove(item.pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				remaining = append(remaining, item)
-			}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || !strings.HasPrefix(name, uniqueNoopDirPrefix) || name == skipBaseName {
 			continue
 		}
-		remaining = append(remaining, item)
+		otherDir := filepath.Join(noopsDir, name)
+		targets, terr := r.store.readTargets(otherDir)
+		if terr != nil {
+			continue
+		}
+		matched := false
+		for _, fn := range targets {
+			if fn == funcName {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		st, ok, serr := r.store.readState(otherDir)
+		if serr != nil || !ok || st.Flags&stateUniqueEvicted != 0 {
+			continue
+		}
+		if st.Flags&stateUniqueDetached != 0 {
+			st.Flags |= stateUniqueEvicted
+			st.LastProbeBootNs = nowNs
+			_ = r.store.writeState(otherDir, st)
+			continue
+		}
+		// A process killed mid-attach before setting stateUniqueDetached:
+		// wait at least r.deadOwnerSettle before trusting that do_exit closed
+		// its link FD prior to this attach.
+		if r.deadOwnerSettle == 0 || (nowNs >= st.FirstSeenBootNs && time.Duration(nowNs-st.FirstSeenBootNs) >= r.deadOwnerSettle) {
+			st.Flags |= stateUniqueDetached | stateUniqueEvicted
+			st.LastProbeBootNs = nowNs
+			_ = r.store.writeState(otherDir, st)
+		}
 	}
-	r.pendingUniqueMu.Lock()
-	// Preserve any new entries appended concurrently during the check.
-	if len(r.pendingUniqueNoops) > len(items) {
-		remaining = append(remaining, r.pendingUniqueNoops[len(items):]...)
+}
+
+// reapPendingUniqueNoops scans persisted unique fallback no-op directories
+// (<root>/reaper-noops/u-<fn>-<nonce>/) and removes each ONLY when proven safe:
+//   - Path 1 (dynamic trampoline + visible kallsyms): reads /proc/kallsyms
+//     FRESH (never using the round's pre-rebuild cache) and removes uDir once
+//     every snapshotted trampoline image ref has disappeared.
+//   - Path 2 (post-eviction BPF_ENABLE_STATS proof, for static-trampoline
+//     kernels like 5.10.23, hidden-kallsyms containers, or 6.12 slot reuse):
+//     only for uDirs already marked stateUniqueDetached|stateUniqueEvicted by a
+//     SUBSEQUENT successful attach on the same function, runs one batched
+//     BPF_ENABLE_STATS window and removes uDir only when its run_cnt is flat.
+//
+// An un-evicted unique pin on a static-trampoline or hidden-kallsyms host is
+// kept safely pinned (<= 1 latest pin per function) until a subsequent rebuild
+// evicts it; this never spawns a new pin to reap an old one and never unlinks a
+// pin whose close() hit -ENOMEM on an idle function.
+func (r *graceReaper) reapPendingUniqueNoops(ctx context.Context) (pendingWork bool) {
+	if r.root == "" || r.store == nil {
+		return false
 	}
-	r.pendingUniqueNoops = remaining
-	r.pendingUniqueMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
+	entries, err := os.ReadDir(noopsDir)
+	if err != nil {
+		return false
+	}
+	var uniqueDirs []string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), uniqueNoopDirPrefix) {
+			uniqueDirs = append(uniqueDirs, filepath.Join(noopsDir, e.Name()))
+		}
+	}
+	if len(uniqueDirs) == 0 {
+		return false
+	}
+
+	// Always read /proc/kallsyms FRESH after all rebuilds in the round have
+	// completed so a unique no-op created earlier in this round is never judged
+	// against a pre-rebuild snapshot.
+	freshTramps, kOK := r.readFreshKallsyms()
+	nowNs := r.bootNowNs()
+
+	type evictedUniqueItem struct {
+		dirPath string
+		fd      int
+	}
+	var evictedBatch []evictedUniqueItem
+	defer func() {
+		for _, item := range evictedBatch {
+			if item.fd >= 0 {
+				_ = unix.Close(item.fd)
+			}
+		}
+	}()
+
+	const evictedSlotReuseWaitNs = uint64(2 * time.Second)
+
+	for _, uDir := range uniqueDirs {
+		if ctx.Err() != nil {
+			return pendingWork
+		}
+		fd, oerr := unix.Open(uDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if oerr != nil {
+			continue
+		}
+		if ferr := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); ferr != nil {
+			_ = unix.Close(fd)
+			continue
+		}
+		st, ok, serr := r.store.readState(uDir)
+		if serr != nil || !ok || st.Flags&stateUniqueDetached == 0 {
+			_ = unix.Close(fd)
+			continue
+		}
+
+		// Path 1: fresh kallsyms image-liveness proof.
+		if kOK && st.SnapshotCount > 0 {
+			snap, rerr := r.store.readSnapshot(uDir, st.SnapshotCount)
+			if rerr == nil {
+				if len(survivingSnapshotKeys(snap, freshTramps)) == 0 {
+					if rmErr := os.RemoveAll(uDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						pendingWork = true
+					}
+					_ = unix.Close(fd)
+					continue
+				}
+				// Image still listed in fresh kallsyms. Only fall through to
+				// Path 2 if a subsequent rebuild evicted this no-op AND >= 2s
+				// have elapsed (6.12 bpf_prog_pack slot reuse).
+				if st.Flags&stateUniqueEvicted == 0 || (nowNs >= st.LastProbeBootNs && nowNs-st.LastProbeBootNs < evictedSlotReuseWaitNs) {
+					pendingWork = true
+					_ = unix.Close(fd)
+					continue
+				}
+			}
+		}
+
+		// Path 2: post-eviction BPF_ENABLE_STATS flat run_cnt proof.
+		if st.Flags&stateUniqueEvicted != 0 {
+			evictedBatch = append(evictedBatch, evictedUniqueItem{dirPath: uDir, fd: fd})
+			continue
+		}
+		_ = unix.Close(fd)
+	}
+
+	if len(evictedBatch) == 0 || ctx.Err() != nil {
+		return pendingWork
+	}
+
+	closer, serr := r.enableStatsFn()
+	if serr != nil {
+		return true
+	}
+	defer func() { _ = closer.Close() }()
+
+	type sampledUnique struct {
+		dirPath string
+		c1      uint64
+	}
+	samples := make([]sampledUnique, 0, len(evictedBatch))
+	for _, item := range evictedBatch {
+		if ctx.Err() != nil {
+			return true
+		}
+		c1, rerr := r.runCntFn(item.dirPath)
+		if rerr != nil {
+			pendingWork = true
+			continue
+		}
+		samples = append(samples, sampledUnique{dirPath: item.dirPath, c1: c1})
+	}
+	if len(samples) == 0 {
+		return pendingWork
+	}
+
+	wait := r.statsProbeWait
+	if wait <= 0 {
+		wait = defaultStatsProbeWait
+	}
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return true
+	case <-timer.C:
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+
+	for _, s := range samples {
+		if ctx.Err() != nil {
+			return true
+		}
+		c2, rerr := r.runCntFn(s.dirPath)
+		if rerr != nil || c2 > s.c1 {
+			pendingWork = true
+			continue
+		}
+		if rmErr := os.RemoveAll(s.dirPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			pendingWork = true
+		}
+	}
+	return pendingWork
 }
 
 // forceRebuildTarget attaches and immediately detaches a 2-instruction no-op
@@ -632,9 +818,9 @@ func (r *graceReaper) reapPendingUniqueNoops(loadKallsyms func() (map[uint64][]u
 // re-attaching a once-attached tracing prog) or EBUSY (e.g. a shared pin left
 // linked by an earlier unpatched agent or -ENOMEM close), forceRebuildTarget
 // evicts the cached FD (never unlinking the shared pin) and retries ONCE with
-// a freshly loaded no-op pinned under a unique name in reaper-noops/. Only an
-// EBUSY returned by that fresh unique no-op is propagated as a permanent stale
-// trampoline.
+// a freshly loaded no-op persisted in <root>/reaper-noops/u-<fn>-<nonce>/.
+// Only an EBUSY returned by that fresh unique no-op is propagated as a
+// permanent stale trampoline.
 func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -646,13 +832,21 @@ func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) e
 	r.noopMu.Lock()
 	defer r.noopMu.Unlock()
 
+	var unlockShared func()
 	if r.useSharedNoop {
-		unlock, lerr := r.lockSharedNoopsDir(ctx)
+		u, lerr := r.lockSharedNoopsDir(ctx)
 		if lerr != nil {
 			return fmt.Errorf("lock shared noop dir for fentry/%s: %w", funcName, lerr)
 		}
-		defer unlock()
+		unlockShared = u
 	}
+	releaseShared := func() {
+		if unlockShared != nil {
+			unlockShared()
+			unlockShared = nil
+		}
+	}
+	defer releaseShared()
 
 	newProg := ebpf.NewProgram
 	if r.newNoopProgFn != nil {
@@ -737,16 +931,41 @@ func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) e
 		if r.useSharedNoop && (errors.Is(err, unix.ENOENT) || (reused && errors.Is(err, unix.EBUSY))) {
 			delete(r.noopCache, funcName)
 			r.closeNoop(noop)
+			// Release the cross-process lock while verifying/loading and
+			// pinning the fresh program so concurrent reapers do not stall
+			// waiting behind BPF verifier work.
+			releaseShared()
 
 			fresh, ferr := newProg(noopSpec)
 			if ferr != nil {
 				return fmt.Errorf("load unique fallback noop fentry/%s: %w", funcName, ferr)
 			}
-			uniquePath, perr := r.pinUniqueRebuildNoop(fresh, funcName)
+			uDir, perr := r.pinUniqueRebuildNoop(fresh, funcName)
 			if perr != nil {
 				r.closeNoop(fresh)
 				return fmt.Errorf("pin unique fallback noop fentry/%s: %w", funcName, perr)
 			}
+			if r.store != nil {
+				if terr := r.store.writeTargets(uDir, []string{funcName}); terr != nil {
+					_ = os.RemoveAll(uDir)
+					r.closeNoop(fresh)
+					return fmt.Errorf("write unique fallback noop targets fentry/%s: %w", funcName, terr)
+				}
+				if serr := r.store.writeState(uDir, reaperState{FirstSeenBootNs: r.bootNowNs()}); serr != nil {
+					_ = os.RemoveAll(uDir)
+					r.closeNoop(fresh)
+					return fmt.Errorf("write unique fallback noop state fentry/%s: %w", funcName, serr)
+				}
+			}
+
+			u2, lerr2 := r.lockSharedNoopsDir(ctx)
+			if lerr2 != nil {
+				_ = os.RemoveAll(uDir)
+				r.closeNoop(fresh)
+				return fmt.Errorf("lock shared noop dir for unique fallback fentry/%s: %w", funcName, lerr2)
+			}
+			unlockShared = u2
+
 			preRefs := r.snapshotFuncTramps(funcName)
 			var fl io.Closer
 			var aerr error
@@ -756,8 +975,8 @@ func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) e
 				fl, aerr = attachPinnedReaperNoop(fresh)
 			}
 			if aerr != nil {
-				if uniquePath != "" {
-					_ = os.Remove(uniquePath)
+				if uDir != "" {
+					_ = os.RemoveAll(uDir)
 				}
 				r.closeNoop(fresh)
 				return fmt.Errorf("attach unique fallback noop fentry/%s: %w", funcName, aerr)
@@ -772,7 +991,23 @@ func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) e
 				_ = fl.Close()
 			}
 			r.closeNoop(fresh)
-			r.recordPendingUniqueNoop(uniquePath, diffSnapshotRefs(postRefs, preRefs))
+
+			nowNs := r.bootNowNs()
+			refs := diffSnapshotRefs(postRefs, preRefs)
+			if r.store != nil && uDir != "" {
+				snapCount := uint64(0)
+				if len(refs) > 0 {
+					if werr := r.store.writeSnapshot(uDir, refs); werr == nil {
+						snapCount = uint64(len(refs))
+					}
+				}
+				_ = r.store.writeState(uDir, reaperState{
+					Flags:           stateUniqueDetached,
+					FirstSeenBootNs: nowNs,
+					SnapshotCount:   snapCount,
+				})
+			}
+			r.markOlderUniqueNoopsEvicted(funcName, filepath.Base(uDir), nowNs)
 			return nil
 		}
 		return fmt.Errorf("attach noop fentry/%s: %w", funcName, err)
@@ -784,6 +1019,9 @@ func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) e
 		r.wrapNoopClose(func() { _ = l.Close() })
 	} else {
 		_ = l.Close()
+	}
+	if r.useSharedNoop {
+		r.markOlderUniqueNoopsEvicted(funcName, "", r.bootNowNs())
 	}
 	return nil
 }

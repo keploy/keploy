@@ -1041,8 +1041,11 @@ func TestForceRebuildTargetSharedNoopSerializesAndHandlesEBUSYAnd510ENOENT(t *te
 		r.newNoopProgFn = func(*ebpf.ProgramSpec) (*ebpf.Program, error) { return freshProg, nil }
 		r.closeNoopFn = func(*ebpf.Program) error { return nil }
 		r.pinUniqueNoopFn = func(_ *ebpf.Program, fn string) (string, error) {
-			p := r.uniqueNoopProgPath(fn)
-			return p, os.WriteFile(p, []byte("unique"), 0o600)
+			uDir := r.uniqueNoopDirPath(fn)
+			if err := os.MkdirAll(uDir, 0o755); err != nil {
+				return "", err
+			}
+			return uDir, os.WriteFile(filepath.Join(uDir, uniqueNoopProgName), []byte("unique"), 0o600)
 		}
 		r.attachNoopFn = func(p *ebpf.Program) (io.Closer, error) {
 			if p == sharedProg {
@@ -1094,9 +1097,12 @@ func TestForceRebuildTargetSharedNoopSerializesAndHandlesEBUSYAnd510ENOENT(t *te
 		r.newNoopProgFn = func(*ebpf.ProgramSpec) (*ebpf.Program, error) { return freshProg, nil }
 		r.closeNoopFn = func(*ebpf.Program) error { return nil }
 		r.pinUniqueNoopFn = func(_ *ebpf.Program, fn string) (string, error) {
-			p := r.uniqueNoopProgPath(fn)
-			uniquePinnedPath = p
-			return p, os.WriteFile(p, []byte("unique510"), 0o600)
+			uDir := r.uniqueNoopDirPath(fn)
+			if err := os.MkdirAll(uDir, 0o755); err != nil {
+				return "", err
+			}
+			uniquePinnedPath = uDir
+			return uDir, os.WriteFile(filepath.Join(uDir, uniqueNoopProgName), []byte("unique510"), 0o600)
 		}
 		r.dynamicTrampImageFn = func() bool { return true }
 		r.kallsymsSysctlFn = func() bool { return true }
@@ -1336,5 +1342,413 @@ func TestReaperStatsBatchChunksAtFDBudget(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected all %d chunked dirs reaped, %d remain", numDirs, len(entries))
+	}
+}
+
+// TestRoundReapUniqueNoopReadsFreshKallsymsNotPreRebuildCache proves NB1 is
+// closed across all three unique-fallback triggers inside a real reaper round:
+// a unique fallback no-op created during pass-2 / case-2 rebuild MUST NOT be
+// unlinked at the end of that same round while its post-attach trampoline image
+// is still listed in /proc/kallsyms, and IS reaped by a later round (even by a
+// fresh graceReaper instance) once kallsyms proves the image is gone.
+func TestRoundReapUniqueNoopReadsFreshKallsymsNotPreRebuildCache(t *testing.T) {
+	const (
+		fn         = "unix_dgram_sendmsg"
+		key        = uint64(6442555249)
+		deadAddr   = uint64(0xffffffffc0100000)
+		uniqueAddr = uint64(0xffffffffc0200000)
+	)
+	cases := []struct {
+		name      string
+		cleanSnap bool
+		sharedErr error
+	}{
+		{"sigkill_dir_510_enoent", false, unix.ENOENT},
+		{"sigkill_dir_reused_ebusy", false, unix.EBUSY},
+		{"clean_snapshot_510_enoent", true, unix.ENOENT},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetStateForTest(t)
+			root := t.TempDir()
+			deadDir := filepath.Join(root, GraceDirPrefix+"dead-nb1")
+			if err := os.Mkdir(deadDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(deadDir, "000001-p"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := autoStateStore{}
+			nowNs := uint64(100 * time.Second)
+			if tc.cleanSnap {
+				if err := store.writeSnapshot(deadDir, []trampImageRef{{Key: key, Addr: deadAddr}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.writeState(deadDir, reaperState{
+					Flags:           stateCleanSnapshot,
+					SnapshotCount:   1,
+					FirstSeenBootNs: nowNs - uint64(10*time.Second),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := store.writeState(deadDir, reaperState{
+					Flags:           stateDeadPass1,
+					FirstSeenBootNs: nowNs - uint64(10*time.Second),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sharedProg := &ebpf.Program{}
+			freshProg := &ebpf.Program{}
+			sharedPath := filepath.Join(root, ReaperNoopsSubdir, sanitizeToken(fn)+reaperNoopProgSuffix)
+			if err := os.MkdirAll(filepath.Dir(sharedPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sharedPath, []byte("shared"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			curTramps := map[uint64][]uint64{key: {deadAddr}}
+			var createdUniqueDir string
+			wireReaper := func() *graceReaper {
+				r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+				r.deadOwnerSettle = DefaultDeadOwnerSettle
+				r.bootNowNs = func() uint64 { return nowNs }
+				r.dynamicTrampImageFn = func() bool { return true }
+				r.kallsymsSysctlFn = func() bool { return true }
+				r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return curTramps, true, nil }
+				r.funcKeysFn = func(string) (map[uint64]struct{}, map[uint32]struct{}) {
+					return map[uint64]struct{}{key: {}}, nil
+				}
+				r.inspectTargetsFn = func(string) (dirTargets, error) {
+					return dirTargets{keyToFunc: map[uint64]string{key: fn}}, nil
+				}
+				r.loadNoop = func(string) (*ebpf.Program, error) { return sharedProg, nil }
+				r.newNoopProgFn = func(*ebpf.ProgramSpec) (*ebpf.Program, error) { return freshProg, nil }
+				r.closeNoopFn = func(*ebpf.Program) error { return nil }
+				r.pinUniqueNoopFn = func(_ *ebpf.Program, target string) (string, error) {
+					uDir := r.uniqueNoopDirPath(target)
+					if err := os.MkdirAll(uDir, 0o755); err != nil {
+						return "", err
+					}
+					createdUniqueDir = uDir
+					return uDir, os.WriteFile(filepath.Join(uDir, uniqueNoopProgName), []byte("u"), 0o600)
+				}
+				r.attachNoopFn = func(p *ebpf.Program) (io.Closer, error) {
+					if p == sharedProg {
+						return nil, tc.sharedErr
+					}
+					// Attaching fresh unique no-op publishes uniqueAddr into kallsyms.
+					curTramps = map[uint64][]uint64{key: {deadAddr, uniqueAddr}}
+					return nopCloser{}, nil
+				}
+				return r
+			}
+
+			r1 := wireReaper()
+			res1 := r1.roundWithContextDetailed(context.Background())
+			if createdUniqueDir == "" {
+				t.Fatal("expected unique fallback no-op dir to be created during round")
+			}
+			// NB1: uniqueAddr is STILL listed in fresh kallsyms -> MUST NOT unlink!
+			if _, err := os.Stat(createdUniqueDir); err != nil {
+				t.Fatalf("unique no-op dir %s was unlinked while its image %#x is still listed in kallsyms: %v", createdUniqueDir, uniqueAddr, err)
+			}
+			if !res1.pendingWork {
+				t.Fatal("expected pendingWork=true while unique no-op image is still listed in kallsyms")
+			}
+
+			// NB2 cross-process persistence: a BRAND-NEW graceReaper instance
+			// (no shared memory with r1) sees uniqueAddr gone and reaps it!
+			curTramps = map[uint64][]uint64{}
+			r2 := wireReaper()
+			r2.round()
+			if _, err := os.Stat(createdUniqueDir); !os.IsNotExist(err) {
+				t.Fatalf("fresh graceReaper did not reap persisted unique no-op dir %s after image cleared: err=%v", createdUniqueDir, err)
+			}
+			if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
+				t.Fatalf("deadDir %s not reaped after kallsyms cleared: err=%v", deadDir, err)
+			}
+		})
+	}
+}
+
+// TestUniqueFallbackNoopPersistsAcrossReapersAndReapsBoundedOn510 proves NB2
+// is closed on Linux 5.10 / hidden-kallsyms containers:
+//  1. A single un-evicted unique no-op (no subsequent rebuild, e.g. failslab
+//     idle -ENOMEM) is NEVER reaped on flat run_cnt alone.
+//  2. Each subsequent rebuild on the same function marks older detached unique
+//     dirs evicted so batched BPF_ENABLE_STATS flat run_cnt reaps them across
+//     5 independent agent runs, bounding unique dirs to <= 1 forever.
+//  3. Rising run_cnt on an evicted unique dir still fails closed (keeps pin).
+func TestUniqueFallbackNoopPersistsAcrossReapersAndReapsBoundedOn510(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+	const fn = "unix_dgram_sendmsg"
+
+	sharedProg := &ebpf.Program{}
+	sharedPath := filepath.Join(root, ReaperNoopsSubdir, sanitizeToken(fn)+reaperNoopProgSuffix)
+	if err := os.MkdirAll(filepath.Dir(sharedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedPath, []byte("shared"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nowNs := uint64(100 * time.Second)
+	var risingDir string
+	var risingCalls atomic.Int32
+
+	makeReaper := func() *graceReaper {
+		r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+		r.deadOwnerSettle = 0
+		r.statsProbeWait = 5 * time.Millisecond
+		r.bootNowNs = func() uint64 { return nowNs }
+		r.dynamicTrampImageFn = func() bool { return false } // 5.10 static trampoline / hidden kallsyms
+		r.kallsymsSysctlFn = func() bool { return false }
+		r.inspectTargetsFn = func(string) (dirTargets, error) {
+			return dirTargets{funcs: map[string]struct{}{fn: {}}}, nil
+		}
+		r.loadNoop = func(string) (*ebpf.Program, error) { return sharedProg, nil }
+		r.newNoopProgFn = func(*ebpf.ProgramSpec) (*ebpf.Program, error) { return &ebpf.Program{}, nil }
+		r.closeNoopFn = func(*ebpf.Program) error { return nil }
+		r.pinUniqueNoopFn = func(_ *ebpf.Program, target string) (string, error) {
+			uDir := r.uniqueNoopDirPath(target)
+			if err := os.MkdirAll(uDir, 0o755); err != nil {
+				return "", err
+			}
+			return uDir, os.WriteFile(filepath.Join(uDir, uniqueNoopProgName), []byte("u"), 0o600)
+		}
+		r.attachNoopFn = func(p *ebpf.Program) (io.Closer, error) {
+			if p == sharedProg {
+				return nil, unix.ENOENT
+			}
+			return nopCloser{}, nil
+		}
+		r.enableStatsFn = func() (io.Closer, error) { return nopCloser{}, nil }
+		r.runCntFn = func(dirPath string) (uint64, error) {
+			if risingDir != "" && dirPath == risingDir {
+				return uint64(risingCalls.Add(1)), nil
+			}
+			return 7, nil
+		}
+		return r
+	}
+
+	listUniqueDirs := func() []string {
+		entries, err := os.ReadDir(filepath.Join(root, ReaperNoopsSubdir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), uniqueNoopDirPrefix) {
+				out = append(out, filepath.Join(root, ReaperNoopsSubdir, e.Name()))
+			}
+		}
+		return out
+	}
+
+	addDeadDir := func(tag string) {
+		d := filepath.Join(root, GraceDirPrefix+tag)
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "000001-p"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := (autoStateStore{}).writeState(d, reaperState{Flags: stateDeadPass1, FirstSeenBootNs: nowNs}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Run 1: creates u-1; NOT evicted yet -> must stay pinned even across another idle round!
+	addDeadDir("run1")
+	makeReaper().round()
+	u1 := listUniqueDirs()
+	if len(u1) != 1 {
+		t.Fatalf("after run 1 expected 1 un-evicted unique dir, got %d (%v)", len(u1), u1)
+	}
+	makeReaper().round()
+	if got := listUniqueDirs(); len(got) != 1 {
+		t.Fatalf("un-evicted unique dir must NEVER be reaped on flat run_cnt alone, got %d (%v)", len(got), got)
+	}
+
+	// Run 2 with rising run_cnt on u1: u1 is marked evicted, but rising run_cnt fails closed!
+	risingDir = u1[0]
+	addDeadDir("run2")
+	makeReaper().round()
+	if _, err := os.Stat(u1[0]); err != nil {
+		t.Fatalf("evicted unique dir with rising run_cnt was wrongly removed: %v", err)
+	}
+	risingDir = ""
+
+	// Runs 3..5 (brand-new reaper per run): all older evicted dirs are reaped; <= 1 remains!
+	for i := 3; i <= 5; i++ {
+		nowNs += uint64(5 * time.Second)
+		addDeadDir(fmt.Sprintf("run%d", i))
+		makeReaper().round()
+		if got := listUniqueDirs(); len(got) > 1 {
+			t.Fatalf("run %d leaked unique dirs: %d remain (%v), want <= 1", i, len(got), got)
+		}
+	}
+}
+
+// TestSelfReapFailClosedOnRebuildErrorAndCtxCancel deterministically closes
+// S-R2-1 (killing B1_rebuild_err_reaps and B1_ctxdone_reaps without timing
+// dependence).
+func TestSelfReapFailClosedOnRebuildErrorAndCtxCancel(t *testing.T) {
+	const (
+		fn   = "unix_dgram_sendmsg"
+		key  = uint64(6442555249)
+		addr = uint64(0xffffffffc0300000)
+	)
+	newFixture := func(t *testing.T) (*graceOwner, string) {
+		t.Helper()
+		resetStateForTest(t)
+		root := t.TempDir()
+		owner, err := openGraceOwnerInRoot(root, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(owner.lockFD) })
+		if err := os.WriteFile(filepath.Join(owner.dir, "000001-p"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		owner.attachedKeys = map[uint64]struct{}{key: {}}
+		owner.attachedFuncs = map[string]bool{fn: true}
+		owner.keyToAttachedFunc = map[uint64]string{key: fn}
+		owner.reaper.dynamicTrampImageFn = func() bool { return true }
+		owner.reaper.kallsymsSysctlFn = func() bool { return true }
+		owner.selfReapPollInterval = 5 * time.Millisecond
+		return owner, root
+	}
+
+	t.Run("rebuild_error_keeps_dir", func(t *testing.T) {
+		owner, _ := newFixture(t)
+		owner.anchoredFuncs = map[string]bool{fn: true}
+		owner.reaper.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
+			return map[uint64][]uint64{key: {addr}}, true, nil
+		}
+		var rebuildCalled atomic.Bool
+		owner.reaper.rebuildTargetFn = func(string) error {
+			rebuildCalled.Store(true)
+			return errors.New("injected rebuild failure")
+		}
+		if owner.trySelfReap(context.Background(), []trampImageRef{{Key: key, Addr: addr}}, zap.NewNop()) {
+			t.Fatal("trySelfReap returned true despite rebuild error")
+		}
+		if !rebuildCalled.Load() {
+			t.Fatal("expected trySelfReap to invoke rebuildTarget for anchored surviving func")
+		}
+		if _, err := os.Stat(owner.dir); err != nil {
+			t.Fatalf("grace dir removed after rebuild error: %v", err)
+		}
+	})
+
+	t.Run("ctx_canceled_mid_poll_keeps_dir", func(t *testing.T) {
+		owner, _ := newFixture(t)
+		owner.selfReapPollInterval = 2 * time.Second
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls atomic.Int32
+		owner.reaper.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
+			if calls.Add(1) == 1 {
+				// Cancel while trySelfReap is blocked inside select on <-reapCtx.Done().
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					cancel()
+				}()
+			}
+			return map[uint64][]uint64{key: {addr}}, true, nil
+		}
+		if owner.trySelfReap(ctx, []trampImageRef{{Key: key, Addr: addr}}, zap.NewNop()) {
+			t.Fatal("trySelfReap returned true after ctx cancellation")
+		}
+		if _, err := os.Stat(owner.dir); err != nil {
+			t.Fatalf("grace dir removed after ctx cancellation: %v", err)
+		}
+	})
+}
+
+// TestCountPinnedProgsReadDirErrorFailsClosed closes S-R2-2: a transient
+// ReadDir failure (e.g. ENOMEM/EMFILE) must NEVER be misread as 0 pinned progs
+// in either trySelfReap or processDeadDir.
+func TestCountPinnedProgsReadDirErrorFailsClosed(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+
+	owner, err := openGraceOwnerInRoot(root, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(owner.lockFD) }()
+	if err := os.WriteFile(filepath.Join(owner.dir, "000001-p"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	deadDir := filepath.Join(root, GraceDirPrefix+"dead-readdir-err")
+	if err := os.Mkdir(deadDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deadDir, "000001-p"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origReadDir := readDirForCount
+	t.Cleanup(func() { readDirForCount = origReadDir })
+	readDirForCount = func(dir string) ([]os.DirEntry, error) {
+		if dir == owner.dir || dir == deadDir {
+			return nil, unix.ENOMEM
+		}
+		return origReadDir(dir)
+	}
+
+	if owner.trySelfReap(context.Background(), nil, zap.NewNop()) {
+		t.Fatal("trySelfReap failed open on ReadDir ENOMEM")
+	}
+	if _, err := os.Stat(owner.dir); err != nil {
+		t.Fatalf("owner.dir was removed despite ReadDir ENOMEM: %v", err)
+	}
+
+	r := newGraceReaper(root, filepath.Base(owner.dir), DefaultReapInterval, zap.NewNop())
+	r.deadOwnerSettle = 0
+	r.round()
+	if _, err := os.Stat(deadDir); err != nil {
+		t.Fatalf("deadDir was removed as empty despite ReadDir ENOMEM: %v", err)
+	}
+}
+
+// TestEmptyGraceDirYoungGuardProtectsFreshEmptyDir closes S-R2-3 (killing
+// mutant S1_no_young_empty_guard): an unlocked brand-new empty grace dir is
+// spared until defaultEmptyDirMinAge elapses, then reaped once aged.
+func TestEmptyGraceDirYoungGuardProtectsFreshEmptyDir(t *testing.T) {
+	resetStateForTest(t)
+	root := t.TempDir()
+	freshEmpty := filepath.Join(root, GraceDirPrefix+"fresh-empty")
+	if err := os.Mkdir(freshEmpty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	r.deadOwnerSettle = DefaultDeadOwnerSettle
+
+	res := r.roundWithContextDetailed(context.Background())
+	if _, err := os.Stat(freshEmpty); err != nil {
+		t.Fatalf("brand-new empty grace dir was reaped prematurely before defaultEmptyDirMinAge: %v", err)
+	}
+	if !res.pendingWork {
+		t.Fatal("expected pendingWork=true while waiting on young empty dir guard")
+	}
+
+	old := time.Now().Add(-defaultEmptyDirMinAge - 2*time.Second)
+	if err := os.Chtimes(freshEmpty, old, old); err != nil {
+		t.Fatal(err)
+	}
+	r.round()
+	if _, err := os.Stat(freshEmpty); !os.IsNotExist(err) {
+		t.Fatalf("aged empty grace dir was not reaped after defaultEmptyDirMinAge: err=%v", err)
 	}
 }

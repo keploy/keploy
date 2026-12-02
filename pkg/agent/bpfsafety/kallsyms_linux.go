@@ -33,6 +33,8 @@ const (
 	stateDeadSnapshot   uint64 = 1 << 2
 	stateStalePermanent uint64 = 1 << 3
 	stateForcedRebuild  uint64 = 1 << 4
+	stateUniqueDetached uint64 = 1 << 5
+	stateUniqueEvicted  uint64 = 1 << 6
 )
 
 // trampolineKey computes Linux's 6.0+ bpf_trampoline_compute_key value for a
