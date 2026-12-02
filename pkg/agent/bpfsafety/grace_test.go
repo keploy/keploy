@@ -1151,6 +1151,7 @@ func TestTestTagBuildReapsOnlyOwnTestPrefix(t *testing.T) {
 		}
 	}
 
+	owner.reaper.deadOwnerSettle = 0
 	owner.reaper.dynamicTrampImageFn = func() bool { return true }
 	owner.reaper.kallsymsSysctlFn = func() bool { return true }
 	owner.reaper.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return map[uint64][]uint64{}, true, nil }
@@ -1344,6 +1345,7 @@ func TestReaperEBUSYMarksPermanentStaleTrampolineAndNeverUnpins(t *testing.T) {
 	SetMetricsObserver(func(_, _, _ int, _, stale bool) { obsStale = stale })
 
 	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.New(core))
+	r.deadOwnerSettle = 0
 	r.dynamicTrampImageFn = func() bool { return true }
 	r.kallsymsSysctlFn = func() bool { return true }
 	r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return map[uint64][]uint64{key: {stuckAddr}}, true, nil }
@@ -1398,6 +1400,7 @@ func TestReaperStatsFallbackAndFailClosedWithoutKallsyms(t *testing.T) {
 	runCntDelta := uint64(5) // still running on first check!
 
 	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	r.deadOwnerSettle = 0
 	r.statsProbeWait = time.Millisecond
 	r.kallsymsSysctlFn = func() bool { return false } // kallsyms hidden
 	r.inspectTargetsFn = func(string) (dirTargets, error) {
@@ -1676,6 +1679,7 @@ func TestMixedVersionGrace2IsolationAndLegacyReap(t *testing.T) {
 	t.Cleanup(func() { _ = unix.Close(liveFD) })
 
 	r := newGraceReaper(root, owner.self, DefaultReapInterval, zap.NewNop())
+	r.deadOwnerSettle = 0
 	r.dynamicTrampImageFn = func() bool { return true }
 	r.kallsymsSysctlFn = func() bool { return true }
 	r.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return map[uint64][]uint64{}, true, nil }
@@ -1716,6 +1720,7 @@ func TestReaperFailsClosedOnUnresolvedTargetsAndDeduplicatesRebuilds(t *testing.
 		t.Fatal(err)
 	}
 	rUnres := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	rUnres.deadOwnerSettle = 0
 	rUnres.dynamicTrampImageFn = func() bool { return true }
 	rUnres.kallsymsSysctlFn = func() bool { return true }
 	rUnres.readKallsymsFn = func() (map[uint64][]uint64, bool, error) { return map[uint64][]uint64{}, true, nil }
@@ -1744,6 +1749,7 @@ func TestReaperFailsClosedOnUnresolvedTargetsAndDeduplicatesRebuilds(t *testing.
 	const addr = uint64(0xffffffffc031a300)
 	rebuilds := 0
 	r2 := newGraceReaper(root2, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	r2.deadOwnerSettle = 0
 	r2.dynamicTrampImageFn = func() bool { return true }
 	r2.kallsymsSysctlFn = func() bool { return true }
 	r2.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
@@ -1898,6 +1904,7 @@ func TestGracefulShutdownDrainsReaperBeforeDetachAndSnapshotsPostDetach(t *testi
 	owner.selfReapTimeout = 20 * time.Millisecond
 	owner.selfReapPollInterval = 5 * time.Millisecond
 	owner.attachedKeys = map[uint64]struct{}{key: {}}
+	owner.reaper.deadOwnerSettle = 0
 	owner.reaper.dynamicTrampImageFn = func() bool { return true }
 	owner.reaper.kallsymsSysctlFn = func() bool { return true }
 	owner.reaper.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
@@ -1993,6 +2000,7 @@ func TestWarnOnceForUnresolvableDeadDir(t *testing.T) {
 
 	core, logs := observer.New(zapcore.WarnLevel)
 	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.New(core))
+	r.deadOwnerSettle = 0
 	r.dynamicTrampImageFn = func() bool { return true }
 	r.kallsymsSysctlFn = func() bool { return true }
 	r.inspectTargetsFn = func(string) (dirTargets, error) {
@@ -2089,6 +2097,7 @@ func TestReaperSlotReuseBreaksLivelockViaStatsFallback(t *testing.T) {
 	runCntDelta := uint64(3) // still running on first fallback -> MUST fail closed
 
 	r := newGraceReaper(root, GraceDirPrefix+"self", DefaultReapInterval, zap.NewNop())
+	r.deadOwnerSettle = 0
 	r.bootNowNs = func() uint64 { return now }
 	r.statsProbeWait = time.Millisecond
 	r.dynamicTrampImageFn = func() bool { return true }

@@ -5,6 +5,7 @@ package bpfsafety
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,7 +33,7 @@ const (
 // TestOnKernel3704FiveRunsGracefulPlainKilled. It runs inside an isolated host
 // bpffs mount (via EnvHostBPFFS) in one of three real modes:
 //   - "graceful": startup sweep + proven-mode Init + AttachTracing(fexit) +
-//     wait for SIGTERM -> GracefulShutdown (self-reap) -> exit 0.
+//     wait for SIGTERM -> GracefulShutdown -> exit 0.
 //   - "plain":    non-proven agent startup sweep ONLY (never calls Init) ->
 //     exit 0.
 //   - "killed":   startup sweep + proven-mode Init + AttachTracing(fexit) +
@@ -197,7 +198,7 @@ func run3704Child(t *testing.T, bpffsRoot, helperMode string, killSig syscall.Si
 			t.Fatalf("helper (%s) exited before READY\nstdout:\n%s\nstderr:\n%s", helperMode, snapshotOut(), stderr.String())
 		}
 		graceDir = gd
-	case <-time.After(15 * time.Second):
+	case <-time.After(35 * time.Second):
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		<-drainDone
@@ -224,17 +225,171 @@ func run3704Child(t *testing.T, bpffsRoot, helperMode string, killSig syscall.Si
 	return graceDir
 }
 
+// TestOnKernel3704SharedNoopConcurrentRebuildNoEBUSY verifies on a real bpffs
+// mount that overlapping forceRebuildTarget calls from two reapers targeting
+// the same function serialize cleanly under the reaper-noops flock and NEVER
+// collide with kernel EBUSY ("prog already linked").
+func TestOnKernel3704SharedNoopConcurrentRebuildNoEBUSY(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	var stfs unix.Statfs_t
+	if err := unix.Statfs(DefaultNativeBPFFSPath, &stfs); err != nil || stfs.Type != unix.BPF_FS_MAGIC {
+		t.Skipf("%s is not a bpffs mount", DefaultNativeBPFFSPath)
+	}
+	resetStateForTest(t)
+
+	root := filepath.Join(DefaultNativeBPFFSPath, "keploy-3704-noop-conc-"+randomNonce(), GraceRootSubdir)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", root, err)
+	}
+	t.Cleanup(func() {
+		time.Sleep(2 * time.Second)
+		_ = os.RemoveAll(filepath.Dir(root))
+	})
+
+	const fn = "bpf_fentry_test1"
+	r1 := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	r2 := newGraceReaper(root, "", DefaultReapInterval, zap.NewNop())
+	t.Cleanup(func() { r1.closeNoopCache(); r2.closeNoopCache() })
+
+	// Warm both reapers so both hold cached FDs to the same shared pinned prog.
+	if err := r1.forceRebuildTarget(context.Background(), fn); err != nil {
+		t.Fatalf("warm r1: %v", err)
+	}
+	if err := r2.forceRebuildTarget(context.Background(), fn); err != nil {
+		t.Fatalf("warm r2: %v", err)
+	}
+
+	// 1. Concurrent overlap across two goroutines: r1 holds its shared-noop link
+	//    open for 80ms while r2 attempts forceRebuildTarget on the same function.
+	//    The reaper-noops flock must serialize r2 until r1 closes its link so
+	//    BOTH succeed with nil error and ZERO EBUSY.
+	r1Holding := make(chan struct{})
+	r1.onBeforeNoopClose = func() {
+		close(r1Holding)
+		time.Sleep(80 * time.Millisecond)
+	}
+	r1ErrCh := make(chan error, 1)
+	go func() {
+		r1ErrCh <- r1.forceRebuildTarget(context.Background(), fn)
+	}()
+	<-r1Holding
+	if err := r2.forceRebuildTarget(context.Background(), fn); err != nil {
+		t.Fatalf("concurrent r2.forceRebuildTarget failed (EBUSY=%v): %v", errors.Is(err, unix.EBUSY), err)
+	}
+	if err := <-r1ErrCh; err != nil {
+		t.Fatalf("r1.forceRebuildTarget failed: %v", err)
+	}
+
+	// 2. Same-goroutine re-entrant overlap with bounded ctx: must time out on
+	//    non-blocking flock (never deadlock, never return unix.EBUSY).
+	var innerErr error
+	r1.onBeforeNoopClose = func() {
+		innerCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		innerErr = r2.forceRebuildTarget(innerCtx, fn)
+	}
+	if err := r1.forceRebuildTarget(context.Background(), fn); err != nil {
+		t.Fatalf("r1 re-entrant: %v", err)
+	}
+	if innerErr == nil {
+		t.Fatal("expected inner bounded call while r1 holds flock to fail with timeout")
+	}
+	if errors.Is(innerErr, unix.EBUSY) {
+		t.Fatalf("inner overlapping rebuild wrongly returned unix.EBUSY (would misclassify as permanent stale trampoline): %v", innerErr)
+	}
+}
+
+// TestOnKernel3704SelfReapFailsClosedOnRealBPFFSWhenImageListed verifies on a
+// real bpffs mount with a real pinned tracing program that clean-shutdown
+// self-reap NEVER unpins owner.dir while its snapshotted trampoline image is
+// still listed in /proc/kallsyms.
+func TestOnKernel3704SelfReapFailsClosedOnRealBPFFSWhenImageListed(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	var stfs unix.Statfs_t
+	if err := unix.Statfs(DefaultNativeBPFFSPath, &stfs); err != nil || stfs.Type != unix.BPF_FS_MAGIC {
+		t.Skipf("%s is not a bpffs mount", DefaultNativeBPFFSPath)
+	}
+	resetStateForTest(t)
+
+	root := filepath.Join(DefaultNativeBPFFSPath, "keploy-3704-selfreap-fc-"+randomNonce(), GraceRootSubdir)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", root, err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(filepath.Dir(root))
+	})
+
+	owner, err := openGraceOwnerInRoot(root, zap.NewNop())
+	if err != nil {
+		t.Fatalf("openGraceOwnerInRoot: %v", err)
+	}
+	t.Cleanup(func() {
+		owner.reaper.closeNoopCache()
+		_ = unix.Close(owner.lockFD)
+	})
+
+	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:       "kp_3704_fc",
+		Type:       ebpf.Tracing,
+		AttachType: ebpf.AttachTraceFExit,
+		AttachTo:   "bpf_fentry_test1",
+		License:    "GPL",
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("load fexit: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if err := owner.pinProgram(p, "test3704", "bpf_fentry_test1", "p"); err != nil {
+		t.Fatalf("pinProgram: %v", err)
+	}
+
+	const key, addr = uint64(6442555249), uint64(0xffffffffc031a300)
+	owner.keysMu.Lock()
+	owner.attachedKeys = map[uint64]struct{}{key: {}}
+	owner.keysMu.Unlock()
+	owner.selfReapTimeout = 150 * time.Millisecond
+	owner.selfReapPollInterval = 10 * time.Millisecond
+	owner.reaper.dynamicTrampImageFn = func() bool { return true }
+	owner.reaper.kallsymsSysctlFn = func() bool { return true }
+	owner.reaper.readKallsymsFn = func() (map[uint64][]uint64, bool, error) {
+		return map[uint64][]uint64{key: {addr}}, true, nil // never clears
+	}
+
+	ok := owner.trySelfReap(context.Background(), []trampImageRef{{Key: key, Addr: addr}}, zap.NewNop())
+	if ok {
+		t.Fatalf("trySelfReap returned true on real bpffs while snapshotted image stayed listed in kallsyms")
+	}
+	if _, statErr := os.Stat(owner.dir); statErr != nil {
+		t.Fatalf("owner.dir %s was removed despite persistent snapshotted image: %v", owner.dir, statErr)
+	}
+}
+
 // TestOnKernel3704FiveRunsGracefulPlainKilled verifies on a real host bpffs
 // mount with real BPF fexit trampolines and real subprocesses that:
-//  1. 5 runs of graceful (SIGTERM) proven agents each self-reap and leave 0
-//     grace directories behind.
-//  2. 5 runs of plain (non-proven) agents create 0 grace directories and sweep
-//     any dead directories left by earlier runs down to 0.
-//  3. 5 runs of killed (SIGKILL) proven agents each leave a dead grace
-//     directory (kernel safety: pins outlive the dead process), which the next
-//     agent start safely reaps back down to 0 (and a 5-run SIGKILL burst is
-//     safely reaped from 5 down to 0 in one plain startup sweep), with shared
-//     reaper-noops bounded to <= 1 pin per function.
+//  1. 5 runs of graceful (SIGTERM) proven agents stay bounded to <= 1 dir per
+//     run (0 when kallsyms is visible and clears in budget; at most 1 when
+//     kallsyms is hidden in a container netns, with each run's startup sweep
+//     reaping the prior run's dir) and end at 0 after a plain sweep.
+//  2. 5 runs of killed (SIGKILL) proven agents each leave 1 pinned dead dir
+//     (kernel safety: pins outlive the dead process), which the next plain
+//     (non-proven) agent start safely reaps back down to 0 after honoring
+//     DefaultDeadOwnerSettle.
+//  3. A 5-run SIGKILL burst leaves 5 dead dirs, which 1 plain startup sweep
+//     reaps safely down to 0 with shared reaper-noops bounded to <= 1 pin.
 func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root/CAP_BPF")
@@ -250,27 +405,35 @@ func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 	}
 	graceRoot := filepath.Join(bpffsRoot, GraceRootSubdir)
 	t.Cleanup(func() {
-		// Only remove bpffsRoot after confirming 0 grace dirs remain; never
-		// blindly unlink live/unresolved grace pins.
-		sweepDeadGraceDirsInRoot(context.Background(), graceRoot, 10*time.Second, 100*time.Millisecond, zap.NewNop(), nil)
+		sweepDeadGraceDirsInRoot(context.Background(), graceRoot, 15*time.Second, 200*time.Millisecond, zap.NewNop(), nil)
 		if n, _ := countManagedGraceDirsIn(t, graceRoot); n == 0 {
 			_ = os.RemoveAll(bpffsRoot)
 		}
 	})
 
-	// Phase 1: 5 graceful (SIGTERM) proven-mode agent runs -> 0 leftover dirs after every run.
+	// Phase 1: 5 graceful (SIGTERM) proven-mode agent runs.
+	// When kallsyms is visible and clears in budget -> 0 dirs immediately.
+	// Inside a non-init-net container (no net.core.bpf_jit_kallsyms) -> each
+	// run fails closed leaving its own dir (1), and the NEXT run's startup
+	// sweep reaps the previous run's dir so count stays <= 1 (never leaks).
 	for i := 1; i <= 5; i++ {
 		gd := run3704Child(t, bpffsRoot, "graceful", syscall.SIGTERM)
 		n, names := countManagedGraceDirsIn(t, graceRoot)
 		t.Logf("graceful run %d/5: graceDir=%s remainingDirs=%d %v sharedNoops=%d",
 			i, filepath.Base(gd), n, names, countSharedNoopsIn(t, graceRoot))
-		if n != 0 {
-			t.Fatalf("graceful run %d/5 left %d grace dirs %v, want 0", i, n, names)
+		if n > 1 {
+			t.Fatalf("graceful run %d/5 accumulated %d grace dirs %v, want <= 1", i, n, names)
 		}
 	}
+	// Plain sweep clears any fail-closed graceful dir down to 0.
+	run3704Child(t, bpffsRoot, "plain", 0)
+	if n, names := countManagedGraceDirsIn(t, graceRoot); n != 0 {
+		t.Fatalf("after 5 graceful runs + plain sweep: %d dirs remain (%v), want 0", n, names)
+	}
 
-	// Phase 2: 5 killed (SIGKILL) proven-mode agent runs (each leaves 1 dead dir;
-	// followed by a plain run that sweeps it back to 0).
+	// Phase 2: 5 killed (SIGKILL) proven-mode agent runs interleaved with 5
+	// plain (non-proven) agent runs. Each SIGKILL leaves 1 pinned dead dir;
+	// each plain run honors DefaultDeadOwnerSettle and sweeps it down to 0.
 	for i := 1; i <= 5; i++ {
 		gd := run3704Child(t, bpffsRoot, "killed", syscall.SIGKILL)
 		afterKill, killNames := countManagedGraceDirsIn(t, graceRoot)
@@ -279,7 +442,6 @@ func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 			t.Fatalf("killed run %d/5 expected 1 pinned dead grace dir right after SIGKILL, got %d (%v)", i, afterKill, killNames)
 		}
 
-		// Plain (non-proven) agent start sweeps the dead dir down to 0.
 		run3704Child(t, bpffsRoot, "plain", 0)
 		afterPlain, plainNames := countManagedGraceDirsIn(t, graceRoot)
 		t.Logf("plain run %d/5 (sweeping killed run %d): remainingDirs=%d %v sharedNoops=%d",
@@ -289,9 +451,8 @@ func TestOnKernel3704FiveRunsGracefulPlainKilled(t *testing.T) {
 		}
 	}
 
-	// Phase 3: 5 back-to-back SIGKILL runs (simulating 5 crashed agents before
-	// restart) leaving 5 dead dirs, then 1 plain startup sweep reaps all 5
-	// safely down to 0, with shared reaper-noops <= 1.
+	// Phase 3: 5 back-to-back SIGKILL runs leaving 5 dead dirs, then 1 plain
+	// startup sweep reaps all 5 safely down to 0, with shared reaper-noops <= 1.
 	for i := 1; i <= 5; i++ {
 		_ = run3704Child(t, bpffsRoot, "killed", syscall.SIGKILL, env3704SkipSweep+"=1")
 	}

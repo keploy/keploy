@@ -91,113 +91,6 @@ func queryProgInfo(fd int) (uapiProgInfo, error) {
 	return info, nil
 }
 
-type uapiLinkIDAttr struct {
-	ID        uint32
-	NextID    uint32
-	OpenFlags uint32
-}
-
-// uapiLinkInfo matches the stable leading fields of Linux UAPI struct
-// bpf_link_info (Linux 5.7+).
-type uapiLinkInfo struct {
-	Type   uint32
-	ID     uint32
-	ProgID uint32
-}
-
-// checkDirHasNoLiveLinks proves via the kernel BPF link table
-// (BPF_LINK_GET_NEXT_ID / BPF_LINK_GET_FD_BY_ID / BPF_OBJ_GET_INFO_BY_FD) that
-// ZERO live kernel BPF links currently attach any pinned program in dirPath.
-// Fails closed (returns false, err) on any non-ENOENT inspection error so
-// clean-shutdown self-reap NEVER unpins a program that still has a live link.
-func checkDirHasNoLiveLinks(dirPath string) (bool, error) {
-	if !autoStateStore.isBPFFS(autoStateStore{}, dirPath) {
-		return false, errors.New("grace dir is not on bpffs")
-	}
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return false, fmt.Errorf("read grace dir %s: %w", dirPath, err)
-	}
-	pinnedIDs := make(map[uint32]struct{}, len(entries))
-	for _, e := range entries {
-		if isMetadataFile(e.Name()) {
-			continue
-		}
-		pinPath := filepath.Join(dirPath, e.Name())
-		prog, lerr := ebpf.LoadPinnedProgram(pinPath, nil)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				continue
-			}
-			return false, fmt.Errorf("load pinned prog %s: %w", pinPath, lerr)
-		}
-		info, ierr := queryProgInfo(prog.FD())
-		_ = prog.Close()
-		if ierr != nil {
-			return false, fmt.Errorf("query prog info %s: %w", pinPath, ierr)
-		}
-		if info.ID == 0 {
-			return false, fmt.Errorf("pinned prog %s returned zero ID", pinPath)
-		}
-		pinnedIDs[info.ID] = struct{}{}
-	}
-	if len(pinnedIDs) == 0 {
-		return true, nil
-	}
-
-	var curID uint32
-	for {
-		nextAttr := uapiLinkIDAttr{ID: curID}
-		_, _, errno := unix.Syscall(
-			unix.SYS_BPF,
-			uintptr(unix.BPF_LINK_GET_NEXT_ID),
-			uintptr(unsafe.Pointer(&nextAttr)),
-			unsafe.Sizeof(nextAttr),
-		)
-		if errno == unix.ENOENT {
-			return true, nil
-		}
-		if errno != 0 {
-			return false, fmt.Errorf("BPF_LINK_GET_NEXT_ID(after=%d): %w", curID, errno)
-		}
-		curID = nextAttr.NextID
-
-		fdAttr := uapiLinkIDAttr{ID: curID}
-		fd, _, errno := unix.Syscall(
-			unix.SYS_BPF,
-			uintptr(unix.BPF_LINK_GET_FD_BY_ID),
-			uintptr(unsafe.Pointer(&fdAttr)),
-			unsafe.Sizeof(fdAttr),
-		)
-		if errno == unix.ENOENT {
-			// Link closed concurrently while walking the ID table.
-			continue
-		}
-		if errno != 0 {
-			return false, fmt.Errorf("BPF_LINK_GET_FD_BY_ID(%d): %w", curID, errno)
-		}
-		var linfo uapiLinkInfo
-		infoAttr := uapiObjGetInfoAttr{
-			BpfFD:   uint32(fd),
-			InfoLen: uint32(unsafe.Sizeof(linfo)),
-			Info:    uint64(uintptr(unsafe.Pointer(&linfo))),
-		}
-		_, _, ierrno := unix.Syscall(
-			unix.SYS_BPF,
-			uintptr(unix.BPF_OBJ_GET_INFO_BY_FD),
-			uintptr(unsafe.Pointer(&infoAttr)),
-			unsafe.Sizeof(infoAttr),
-		)
-		_ = unix.Close(int(fd))
-		if ierrno != 0 {
-			return false, fmt.Errorf("BPF_OBJ_GET_INFO_BY_FD(link %d): %w", curID, ierrno)
-		}
-		if _, attached := pinnedIDs[linfo.ProgID]; attached {
-			return false, nil
-		}
-	}
-}
-
 var (
 	kernelBTFOnce sync.Once
 	kernelBTFSpec *btf.Spec
@@ -523,29 +416,72 @@ const (
 	// without creating a temporary grace2-* directory.
 	ReaperNoopsSubdir    = "reaper-noops"
 	reaperNoopProgSuffix = "-prog"
+
+	sharedNoopLockPollInterval = 10 * time.Millisecond
 )
+
+type pendingUniqueNoop struct {
+	pinPath string
+	refs    []trampImageRef
+}
 
 func (r *graceReaper) sharedNoopProgPath(funcName string) string {
 	return filepath.Join(r.root, ReaperNoopsSubdir, sanitizeToken(funcName)+reaperNoopProgSuffix)
 }
 
-func (r *graceReaper) lockSharedNoopsDir() func() {
+func (r *graceReaper) uniqueNoopProgPath(funcName string) string {
+	return filepath.Join(r.root, ReaperNoopsSubdir, fmt.Sprintf("%s-u-%s%s", sanitizeToken(funcName), randomNonce(), reaperNoopProgSuffix))
+}
+
+// lockSharedNoopsDir acquires an exclusive cross-process flock on
+// <root>/reaper-noops using non-blocking LOCK_NB polled until ctx expires.
+// Never blocks past a shutdown or sweep deadline even if another process holds
+// the lock while paused or frozen.
+func (r *graceReaper) lockSharedNoopsDir(ctx context.Context) (func(), error) {
 	if r.root == "" {
-		return nil
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
 	if err := os.MkdirAll(noopsDir, 0o755); err != nil {
-		return nil
+		return nil, fmt.Errorf("create shared reaper noops dir %s: %w", noopsDir, err)
 	}
 	fd, err := unix.Open(noopsDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("open shared reaper noops dir %s: %w", noopsDir, err)
 	}
-	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
-		_ = unix.Close(fd)
-		return nil
+	for {
+		ferr := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if ferr == nil {
+			return func() { _ = unix.Close(fd) }, nil
+		}
+		if !errors.Is(ferr, unix.EWOULDBLOCK) && !errors.Is(ferr, unix.EAGAIN) && !errors.Is(ferr, unix.EINTR) {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("flock shared reaper noops dir %s: %w", noopsDir, ferr)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("shared reaper noops lock timed out: %w", err)
+		}
+		timer := time.NewTimer(sharedNoopLockPollInterval)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("shared reaper noops lock timed out: %w", ctx.Err())
+		case <-timer.C:
+		}
 	}
-	return func() { _ = unix.Close(fd) }
 }
 
 func (r *graceReaper) loadSharedRebuildNoop(funcName string) (*ebpf.Program, error) {
@@ -566,33 +502,184 @@ func (r *graceReaper) pinSharedRebuildNoop(prog *ebpf.Program, funcName string) 
 	return prog.Pin(r.sharedNoopProgPath(funcName))
 }
 
-// forceRebuildTarget attaches and immediately detaches a cached 2-instruction
-// no-op fentry program on funcName. The no-op program is pinned ONCE per
+func (r *graceReaper) pinUniqueRebuildNoop(prog *ebpf.Program, funcName string) (string, error) {
+	if r.pinUniqueNoopFn != nil {
+		return r.pinUniqueNoopFn(prog, funcName)
+	}
+	if r.root == "" {
+		return "", errors.New("reaper has no grace root to pin unique fallback no-op rebuild program")
+	}
+	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
+	if err := os.MkdirAll(noopsDir, 0o755); err != nil {
+		return "", fmt.Errorf("create shared reaper noops dir %s: %w", noopsDir, err)
+	}
+	p := r.uniqueNoopProgPath(funcName)
+	if err := prog.Pin(p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (r *graceReaper) snapshotFuncTramps(funcName string) []trampImageRef {
+	if r.dynamicTrampImageFn != nil && !r.dynamicTrampImageFn() {
+		return nil
+	}
+	if r.kallsymsSysctlFn == nil || !r.kallsymsSysctlFn() || r.readKallsymsFn == nil {
+		return nil
+	}
+	tramps, visible, err := r.readKallsymsFn()
+	if err != nil || !visible {
+		return nil
+	}
+	if r.funcKeysFn != nil {
+		keys, modIDs := r.funcKeysFn(funcName)
+		return snapshotKeysFromKallsyms(tramps, keys, modIDs)
+	}
+	bObjID, bID, isMod, ok, berr := resolveFuncNameInBTF(funcName)
+	if berr != nil || !ok {
+		return nil
+	}
+	wantKeys := make(map[uint64]struct{}, 4)
+	var wantMod map[uint32]struct{}
+	if isMod {
+		wantMod = map[uint32]struct{}{bID: {}}
+	} else {
+		for _, k := range trampolineCandidateKeys(bObjID, bID) {
+			wantKeys[k] = struct{}{}
+		}
+	}
+	return snapshotKeysFromKallsyms(tramps, wantKeys, wantMod)
+}
+
+func diffSnapshotRefs(after, before []trampImageRef) []trampImageRef {
+	if len(after) == 0 {
+		return nil
+	}
+	pre := make(map[trampImageRef]struct{}, len(before))
+	for _, ref := range before {
+		pre[ref] = struct{}{}
+	}
+	var added []trampImageRef
+	for _, ref := range after {
+		if _, existed := pre[ref]; !existed {
+			added = append(added, ref)
+		}
+	}
+	if len(added) == 0 {
+		return after
+	}
+	return added
+}
+
+func (r *graceReaper) recordPendingUniqueNoop(pinPath string, refs []trampImageRef) {
+	if pinPath == "" || len(refs) == 0 {
+		return
+	}
+	r.pendingUniqueMu.Lock()
+	r.pendingUniqueNoops = append(r.pendingUniqueNoops, pendingUniqueNoop{
+		pinPath: pinPath,
+		refs:    refs,
+	})
+	r.pendingUniqueMu.Unlock()
+}
+
+// reapPendingUniqueNoops removes unique fallback no-op pins created on Linux
+// <5.13 (ENOENT re-attach) or busy-shared-noop fallback ONLY once /proc/kallsyms
+// proves every snapshotted trampoline image containing the fallback no-op is
+// gone. Never unlinks blindly; fails closed if kallsyms is unavailable.
+func (r *graceReaper) reapPendingUniqueNoops(loadKallsyms func() (map[uint64][]uint64, bool)) {
+	r.pendingUniqueMu.Lock()
+	if len(r.pendingUniqueNoops) == 0 {
+		r.pendingUniqueMu.Unlock()
+		return
+	}
+	items := make([]pendingUniqueNoop, len(r.pendingUniqueNoops))
+	copy(items, r.pendingUniqueNoops)
+	r.pendingUniqueMu.Unlock()
+
+	tramps, kOK := loadKallsyms()
+	if !kOK {
+		return
+	}
+	var remaining []pendingUniqueNoop
+	for _, item := range items {
+		if len(survivingSnapshotKeys(item.refs, tramps)) == 0 {
+			if err := os.Remove(item.pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	r.pendingUniqueMu.Lock()
+	// Preserve any new entries appended concurrently during the check.
+	if len(r.pendingUniqueNoops) > len(items) {
+		remaining = append(remaining, r.pendingUniqueNoops[len(items):]...)
+	}
+	r.pendingUniqueNoops = remaining
+	r.pendingUniqueMu.Unlock()
+}
+
+// forceRebuildTarget attaches and immediately detaches a 2-instruction no-op
+// fentry program on funcName. The shared no-op program is pinned ONCE per
 // function under <host-bpffs>/keploy-grace/reaper-noops/<funcName>-prog (and
-// reused across runs via LoadPinnedProgram) BEFORE its first attach so that
-// even if its own detach hits -ENOMEM, it follows the exact same host-bpffs
-// grace-pin invariant and can never be freed while still referenced by a stale
-// image, without leaking a fresh pin on every agent run.
+// reused across runs via LoadPinnedProgram) BEFORE its first attach, and every
+// attach+detach of the shared no-op is serialized across processes under a
+// non-blocking, ctx-bounded flock on <root>/reaper-noops so concurrent sweeps
+// and reapers never collide with kernel EBUSY ("prog already linked").
 //
-// Returns wrapped unix.EBUSY when the kernel rejects the attach because a prior
-// last-link unlink failure left the ftrace direct entry orphaned until reboot.
-func (r *graceReaper) forceRebuildTarget(funcName string) error {
+// If attaching a reused shared no-op returns ENOENT (Linux <5.13 rejects
+// re-attaching a once-attached tracing prog) or EBUSY (e.g. a shared pin left
+// linked by an earlier unpatched agent or -ENOMEM close), forceRebuildTarget
+// evicts the cached FD (never unlinking the shared pin) and retries ONCE with
+// a freshly loaded no-op pinned under a unique name in reaper-noops/. Only an
+// EBUSY returned by that fresh unique no-op is propagated as a permanent stale
+// trampoline.
+func (r *graceReaper) forceRebuildTarget(ctx context.Context, funcName string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	r.noopMu.Lock()
 	defer r.noopMu.Unlock()
 
+	if r.useSharedNoop {
+		unlock, lerr := r.lockSharedNoopsDir(ctx)
+		if lerr != nil {
+			return fmt.Errorf("lock shared noop dir for fentry/%s: %w", funcName, lerr)
+		}
+		defer unlock()
+	}
+
+	newProg := ebpf.NewProgram
+	if r.newNoopProgFn != nil {
+		newProg = r.newNoopProgFn
+	}
+	noopSpec := &ebpf.ProgramSpec{
+		Name:       "kp_grace_rb",
+		Type:       ebpf.Tracing,
+		AttachType: ebpf.AttachTraceFEntry,
+		AttachTo:   funcName,
+		License:    "GPL",
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+	}
+
+	reused := false
 	noop := r.noopCache[funcName]
-	if noop == nil {
-		var unlock func()
-		if r.useSharedNoop {
-			unlock = r.lockSharedNoopsDir()
-		}
-		if unlock != nil {
-			defer unlock()
-		}
+	if noop != nil {
+		reused = true
+	} else {
 		if r.loadNoop != nil {
 			existing, lerr := r.loadNoop(funcName)
 			if lerr == nil && existing != nil {
 				noop = existing
+				reused = true
 			} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
 				// NEVER unlink an existing pinned no-op on EMFILE/ENOMEM/EACCES:
 				// it may still be referenced by a stale trampoline image.
@@ -603,33 +690,20 @@ func (r *graceReaper) forceRebuildTarget(funcName string) error {
 			if r.pinNoop == nil {
 				return errors.New("reaper has no active grace directory to pin no-op rebuild program")
 			}
-			newProg := ebpf.NewProgram
-			if r.newNoopProgFn != nil {
-				newProg = r.newNoopProgFn
-			}
-			p, err := newProg(&ebpf.ProgramSpec{
-				Name:       "kp_grace_rb",
-				Type:       ebpf.Tracing,
-				AttachType: ebpf.AttachTraceFEntry,
-				AttachTo:   funcName,
-				License:    "GPL",
-				Instructions: asm.Instructions{
-					asm.Mov.Imm(asm.R0, 0),
-					asm.Return(),
-				},
-			})
+			p, err := newProg(noopSpec)
 			if err != nil {
 				return fmt.Errorf("load noop fentry/%s: %w", funcName, err)
 			}
 			if err := r.pinNoop(p, funcName); err != nil {
 				if errors.Is(err, os.ErrExist) && r.loadNoop != nil {
 					if existing, lerr := r.loadNoop(funcName); lerr == nil && existing != nil {
-						_ = p.Close()
+						r.closeNoop(p)
 						noop = existing
+						reused = true
 					}
 				}
 				if noop == nil {
-					_ = p.Close()
+					r.closeNoop(p)
 					return fmt.Errorf("pin noop fentry/%s in reaper grace dir: %w", funcName, err)
 				}
 			} else {
@@ -655,6 +729,52 @@ func (r *graceReaper) forceRebuildTarget(funcName string) error {
 		l, err = attachPinnedReaperNoop(noop)
 	}
 	if err != nil {
+		// Linux 5.10-5.12 returns ENOENT when re-attaching a once-attached
+		// tracing prog; a reused shared pin can also return EBUSY if an
+		// unpatched caller or -ENOMEM close left it linked. Evict the cached
+		// FD (NEVER unlinking the shared pin) and retry once with a fresh
+		// uniquely-pinned no-op before classifying any EBUSY as permanent.
+		if r.useSharedNoop && (errors.Is(err, unix.ENOENT) || (reused && errors.Is(err, unix.EBUSY))) {
+			delete(r.noopCache, funcName)
+			r.closeNoop(noop)
+
+			fresh, ferr := newProg(noopSpec)
+			if ferr != nil {
+				return fmt.Errorf("load unique fallback noop fentry/%s: %w", funcName, ferr)
+			}
+			uniquePath, perr := r.pinUniqueRebuildNoop(fresh, funcName)
+			if perr != nil {
+				r.closeNoop(fresh)
+				return fmt.Errorf("pin unique fallback noop fentry/%s: %w", funcName, perr)
+			}
+			preRefs := r.snapshotFuncTramps(funcName)
+			var fl io.Closer
+			var aerr error
+			if r.attachNoopFn != nil {
+				fl, aerr = r.attachNoopFn(fresh)
+			} else {
+				fl, aerr = attachPinnedReaperNoop(fresh)
+			}
+			if aerr != nil {
+				if uniquePath != "" {
+					_ = os.Remove(uniquePath)
+				}
+				r.closeNoop(fresh)
+				return fmt.Errorf("attach unique fallback noop fentry/%s: %w", funcName, aerr)
+			}
+			postRefs := r.snapshotFuncTramps(funcName)
+			if r.onBeforeNoopClose != nil {
+				r.onBeforeNoopClose()
+			}
+			if r.wrapNoopClose != nil {
+				r.wrapNoopClose(func() { _ = fl.Close() })
+			} else {
+				_ = fl.Close()
+			}
+			r.closeNoop(fresh)
+			r.recordPendingUniqueNoop(uniquePath, diffSnapshotRefs(postRefs, preRefs))
+			return nil
+		}
 		return fmt.Errorf("attach noop fentry/%s: %w", funcName, err)
 	}
 	if r.onBeforeNoopClose != nil {
@@ -668,13 +788,24 @@ func (r *graceReaper) forceRebuildTarget(funcName string) error {
 	return nil
 }
 
+func (r *graceReaper) closeNoop(p *ebpf.Program) {
+	if p == nil {
+		return
+	}
+	if r.closeNoopFn != nil {
+		_ = r.closeNoopFn(p)
+		return
+	}
+	_ = p.Close()
+}
+
 func (r *graceReaper) closeNoopCache() {
 	r.noopMu.Lock()
 	cache := r.noopCache
 	r.noopCache = nil
 	r.noopMu.Unlock()
 	for _, p := range cache {
-		_ = p.Close()
+		r.closeNoop(p)
 	}
 }
 

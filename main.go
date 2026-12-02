@@ -119,9 +119,11 @@ func start(ctx context.Context) {
 
 	// Run bpfsafety.GracefulShutdown before utils.MarkDetachDone (and before the
 	// log file closes above) whenever this process armed host-bpffs grace pins
-	// or registered tracing detach hooks. GracefulShutdown NEVER blocks exit:
-	// with host bpffs it leaves the grace dir for the >= 15m cross-process
-	// reaper and returns immediately.
+	// or registered tracing detach hooks. GracefulShutdown runs within its
+	// bounded ~2s shutdown budget: it disarms and detaches tracing links first,
+	// self-reaps the run's grace dir if /proc/kallsyms proves all snapshotted
+	// trampoline images are freed within budget, and otherwise leaves the dir
+	// locked for the cross-process reaper / next agent's startup sweep.
 	defer func() {
 		if !bpfsafety.HasActiveWork() {
 			return
