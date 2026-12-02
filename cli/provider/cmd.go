@@ -652,7 +652,7 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		// response-failing one is demoted to OBSOLETE and reported not judged;
 		// with it on, that test is FAILED instead. See
 		// keploy-consumer-design-v2.md §5 (false-pass row 0) and §7 slice 4.
-		cmd.Flags().Bool("assert-dependencies", c.cfg.Test.AssertDependencies, "Fail a test whose recorded per-test dependency was NOT observed during that test's window (an expected, mapped, non-reusable-tier mock went unconsumed): FAILED status, failed test set, non-zero exit. Default false — such a test still passes when its response matched (a response-failing one is demoted to OBSOLETE and reported not judged). Unlike --strict-failure (which promotes only tests whose RESPONSE also failed) this catches the response-matched-but-dependency-vanished case. ELIGIBILITY: only per-test-tier mocks are asserted; untagged HTTP/Postgres/MySQL egress is session-tier and is excluded, so for such a recording nothing is eligible and every test reports dependencies_checked=false (NOT CHECKED, not clean). keploy logs one warning per test set naming the reason whenever the assertion cannot run. Full contract: the assertDependencies doc in config.")
+		cmd.Flags().Bool("assert-dependencies", c.cfg.Test.AssertDependencies, "Fail a test whose recorded per-test dependency was NOT observed during that test's window: FAILED status, failed test set, non-zero exit. Default false — such a test still passes when its response matched (a response-failing one is demoted to OBSOLETE and reported not judged). Unlike --strict-failure (which promotes only tests whose RESPONSE also failed). Only per-test-tier mocks are eligible. Under the default lax classification no tag makes HTTP, Postgres, MySQL, or Generic per-test, so those suites report dependencies_checked=false (NOT CHECKED, not clean) unless KEPLOY_STRICT_MOCK_WINDOW is 1, true, yes, or on. One warning per test set names why. Full contract: the assertDependencies doc in config.")
 		cmd.Flags().Bool("update-test-mapping", c.cfg.Test.UpdateTestMapping, "Update the mapping of the test cases that pass from what they consumed (a test case that does not pass keeps its recorded mapping)")
 		// Start the user app ONCE for the whole replay run instead of
 		// restarting it per test-set. Required to surface cross-test-set
@@ -1320,8 +1320,9 @@ const (
 	reportFormatFromNone reportFormatSource = iota
 	// reportFormatFromFlag: --format was explicitly passed.
 	reportFormatFromFlag
-	// reportFormatFromConfig: the value came from keploy.yml /
-	// KEPLOY_REPORT_FORMAT.
+	// reportFormatFromConfig: the value came from keploy.yml
+	// (report.format). KEPLOY_REPORT_FORMAT is not read; BindFlagsToViper
+	// binds this flag to REPORT_FORMAT.
 	reportFormatFromConfig
 	// reportFormatFromDefault: the flag's own default.
 	reportFormatFromDefault
@@ -1332,8 +1333,9 @@ const (
 // validated — together with where it came from.
 //
 // Precedence mirrors every other keploy setting: an explicitly passed flag
-// wins, otherwise the value PreProcessFlags already resolved from keploy.yml /
-// KEPLOY_REPORT_FORMAT, otherwise the flag's own default.
+// wins, otherwise the value PreProcessFlags already resolved from keploy.yml
+// (report.format; the flag's env binding is REPORT_FORMAT, not
+// KEPLOY_REPORT_FORMAT), otherwise the flag's own default.
 //
 // cfgFormat is the config-resolved value (c.cfg.Report.Format). It has to be
 // consulted HERE and not only in the report arm: the two decisions that keep

@@ -247,12 +247,18 @@ connections to raw passthrough and skips parser matching. On Unix, `SIGUSR1` tri
 does the admin endpoint. User traffic keeps flowing. Also named in
 `pkg/agent/proxy/README.md` and `docs/contributing/parser-migration-guide.md`.
 
-### `KEPLOY_REPORT_FORMAT`
+### Report format
 
-Value of `keploy report --format` when the flag is not passed: the
-config key `report.format`, which viper also takes from this variable.
-An explicit `--format` wins. Accepted values are `text` (default),
-`junit`, and `json`. It applies only to `keploy report`.
+`keploy report --format` wins when it is passed. Otherwise the value is
+`report.format` in `keploy.yml` (and the override file beside it).
+Accepted values are `text` (default), `junit`, and `json`. It applies
+only to `keploy report`.
+
+`KEPLOY_REPORT_FORMAT` is not read. AutomaticEnv has no key replacer, so
+the nested key `report.format` is looked up as `KEPLOY_REPORT.FORMAT`,
+which is not a usable variable name. `BindFlagsToViper` binds that
+flag to `REPORT_FORMAT` (`utils/utils.go`). Comments that name
+`KEPLOY_REPORT_FORMAT` as the config source are ahead of the code.
 
 ### `KEPLOY_APPNAME`
 
