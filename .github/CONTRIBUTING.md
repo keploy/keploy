@@ -2,7 +2,11 @@
 
 Thank you for your interest in Keploy and for taking the time to contribute to this project. 🙌 Keploy is a project by developers for developers and there are a lot of ways you can contribute.
 
-If you don't know where to start contributing, ask us on our [Slack channel](https://join.slack.com/t/keploy/shared_invite/zt-3zcnuqfgl-WYK1NMhslVHsCtNcA1ULwA).
+If you don't know where to start contributing, ask on [Slack](https://keploy.io/slack).
+
+The short checklist (CLA, DCO, Conventional Commits, and when to add an
+end-to-end test) is [HACKTOBERFEST_GUIDE.md](../HACKTOBERFEST_GUIDE.md).
+The filename is historical; the page is the first-contribution guide.
 
 ## Code of conduct
 
@@ -57,9 +61,29 @@ _~/.gitconfig_
   commit = commit -s
 ```
 
-# How to contribute ?
+# How to contribute
 
 We encourage contributions from the community.
+
+A pull request is mergeable only when all of the following are true:
+
+1. **DCO.** Every commit is created with `git commit -s`, so the message
+   ends with `Signed-off-by: Your Name <you@example.com>` using the name
+   and email from `git config`. See the section above.
+2. **CLA.** You comment on the pull request with
+   `I have read the CLA Document and I hereby sign the CLA.` (the period
+   is part of the sentence). The document is [CLA.md](CLA.md). The check
+   is [`.github/workflows/cla.yml`](workflows/cla.yml). Comment `recheck`
+   after you fix a failed signature.
+3. **Conventional Commits.** The subject is `type(scope): summary`
+   (`feat`, `fix`, `docs`, `test`, `refactor`, `chore`, …), then a blank
+   line and a short body saying why. `.cz.toml` pins
+   `cz_conventional_commits`.
+4. **Tests.** `go test` the packages you changed. When the change crosses
+   record, replay, the proxy, or a sample app, follow the `keploy-e2e-test`
+   skill (`.claude/skills/keploy-e2e-test/SKILL.md`) and extend an existing
+   end-to-end sample instead of inventing a new pipeline. Docs-only
+   changes do not need one; say so in the pull-request template.
 
 **Create a [GitHub issue](https://github.com/keploy/keploy/issues) for any changes beyond typos and small fixes.**
 
@@ -69,7 +93,7 @@ To ensure that each change is relevant and properly peer reviewed, please adhere
 This means that if you are outside the Keploy organization, you must fork the repository and create PRs from branches on your own fork.
 The README in GitHub's [first-contributions repo](https://github.com/firstcontributions/first-contributions) provides an example.
 
-## ## How to set up the docs website locally?
+## Clone the repository and make your change
 
 1. Fork the repository
 
@@ -86,7 +110,10 @@ git clone https://github.com/<GITHUB_USERNAME>/keploy.git
 3. Go into the directory containing the project and edit the changes.
 
 
-When we merge your PR, a new build automatically occurs and your changes publish to [https://keploy.io](https://github.com/keploy/keploy).
+Merging a pull request to this repository ships the CLI. Documentation
+site changes belong in
+[keploy/docs](https://github.com/keploy/docs) and publish to
+[https://keploy.io](https://keploy.io) from that repository.
 
 ## <a name="contributing-keploy">Keploy Contribution Flow</a>
 
@@ -119,4 +146,4 @@ Please refer to [Keploy Docs Contributing Guide](https://github.com/keploy/docs/
 
 # Contact
 
-Feel free to join [slack](https://join.slack.com/t/keploy/shared_invite/zt-3zcnuqfgl-WYK1NMhslVHsCtNcA1ULwA) to start a conversation with us.
+Feel free to join [Slack](https://keploy.io/slack) to start a conversation with us.
