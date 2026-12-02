@@ -139,7 +139,7 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 				return
 			}
 			if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
-				if !Utils.IsFiltered(logger, stream.HTTPReq, opts) {
+				if Utils.IngressStatsObserver != nil && !Utils.IsFiltered(logger, stream.HTTPReq, opts) {
 					Utils.NoteIngressStats(true, true)
 				}
 				_ = stream.HTTPReq.Body.Close()

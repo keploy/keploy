@@ -2267,23 +2267,13 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 // CaptureHook during an active recording (memory-guard pause or capture-budget
 // limit) so sidecar zero-capture diagnostics see it as observed and dropped.
 func noteHTTP1IngressDrop(ctx context.Context, logger *zap.Logger, req *http.Request, opts models.IncomingOptions) {
-	if req == nil || req.URL == nil {
+	if hooksUtils.IngressStatsObserver == nil || req == nil || req.URL == nil {
 		return
 	}
 	if !syncMock.FromContextOrGlobal(ctx).Recording() {
 		return
 	}
-	filtered := req
-	if len(opts.Filters) > 0 && req.Host != "" && req.Header.Get("Host") == "" {
-		withHost := *req
-		withHost.Header = req.Header.Clone()
-		if withHost.Header == nil {
-			withHost.Header = http.Header{}
-		}
-		withHost.Header.Set("Host", req.Host)
-		filtered = &withHost
-	}
-	if hooksUtils.IsFiltered(logger, filtered, opts) {
+	if hooksUtils.IsFilteredWithHost(logger, req, opts) {
 		return
 	}
 	hooksUtils.NoteIngressStats(true, true)
