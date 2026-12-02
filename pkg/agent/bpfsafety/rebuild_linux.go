@@ -91,6 +91,113 @@ func queryProgInfo(fd int) (uapiProgInfo, error) {
 	return info, nil
 }
 
+type uapiLinkIDAttr struct {
+	ID        uint32
+	NextID    uint32
+	OpenFlags uint32
+}
+
+// uapiLinkInfo matches the stable leading fields of Linux UAPI struct
+// bpf_link_info (Linux 5.7+).
+type uapiLinkInfo struct {
+	Type   uint32
+	ID     uint32
+	ProgID uint32
+}
+
+// checkDirHasNoLiveLinks proves via the kernel BPF link table
+// (BPF_LINK_GET_NEXT_ID / BPF_LINK_GET_FD_BY_ID / BPF_OBJ_GET_INFO_BY_FD) that
+// ZERO live kernel BPF links currently attach any pinned program in dirPath.
+// Fails closed (returns false, err) on any non-ENOENT inspection error so
+// clean-shutdown self-reap NEVER unpins a program that still has a live link.
+func checkDirHasNoLiveLinks(dirPath string) (bool, error) {
+	if !autoStateStore.isBPFFS(autoStateStore{}, dirPath) {
+		return false, errors.New("grace dir is not on bpffs")
+	}
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return false, fmt.Errorf("read grace dir %s: %w", dirPath, err)
+	}
+	pinnedIDs := make(map[uint32]struct{}, len(entries))
+	for _, e := range entries {
+		if isMetadataFile(e.Name()) {
+			continue
+		}
+		pinPath := filepath.Join(dirPath, e.Name())
+		prog, lerr := ebpf.LoadPinnedProgram(pinPath, nil)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return false, fmt.Errorf("load pinned prog %s: %w", pinPath, lerr)
+		}
+		info, ierr := queryProgInfo(prog.FD())
+		_ = prog.Close()
+		if ierr != nil {
+			return false, fmt.Errorf("query prog info %s: %w", pinPath, ierr)
+		}
+		if info.ID == 0 {
+			return false, fmt.Errorf("pinned prog %s returned zero ID", pinPath)
+		}
+		pinnedIDs[info.ID] = struct{}{}
+	}
+	if len(pinnedIDs) == 0 {
+		return true, nil
+	}
+
+	var curID uint32
+	for {
+		nextAttr := uapiLinkIDAttr{ID: curID}
+		_, _, errno := unix.Syscall(
+			unix.SYS_BPF,
+			uintptr(unix.BPF_LINK_GET_NEXT_ID),
+			uintptr(unsafe.Pointer(&nextAttr)),
+			unsafe.Sizeof(nextAttr),
+		)
+		if errno == unix.ENOENT {
+			return true, nil
+		}
+		if errno != 0 {
+			return false, fmt.Errorf("BPF_LINK_GET_NEXT_ID(after=%d): %w", curID, errno)
+		}
+		curID = nextAttr.NextID
+
+		fdAttr := uapiLinkIDAttr{ID: curID}
+		fd, _, errno := unix.Syscall(
+			unix.SYS_BPF,
+			uintptr(unix.BPF_LINK_GET_FD_BY_ID),
+			uintptr(unsafe.Pointer(&fdAttr)),
+			unsafe.Sizeof(fdAttr),
+		)
+		if errno == unix.ENOENT {
+			// Link closed concurrently while walking the ID table.
+			continue
+		}
+		if errno != 0 {
+			return false, fmt.Errorf("BPF_LINK_GET_FD_BY_ID(%d): %w", curID, errno)
+		}
+		var linfo uapiLinkInfo
+		infoAttr := uapiObjGetInfoAttr{
+			BpfFD:   uint32(fd),
+			InfoLen: uint32(unsafe.Sizeof(linfo)),
+			Info:    uint64(uintptr(unsafe.Pointer(&linfo))),
+		}
+		_, _, ierrno := unix.Syscall(
+			unix.SYS_BPF,
+			uintptr(unix.BPF_OBJ_GET_INFO_BY_FD),
+			uintptr(unsafe.Pointer(&infoAttr)),
+			unsafe.Sizeof(infoAttr),
+		)
+		_ = unix.Close(int(fd))
+		if ierrno != 0 {
+			return false, fmt.Errorf("BPF_OBJ_GET_INFO_BY_FD(link %d): %w", curID, ierrno)
+		}
+		if _, attached := pinnedIDs[linfo.ProgID]; attached {
+			return false, nil
+		}
+	}
+}
+
 var (
 	kernelBTFOnce sync.Once
 	kernelBTFSpec *btf.Spec
@@ -407,11 +514,65 @@ func (r *graceReaper) inspectDirTrampolineTargets(dirPath string) (dirTargets, e
 	return out, nil
 }
 
+const (
+	// ReaperNoopsSubdir holds once-per-function pinned 2-instruction no-op
+	// fentry programs under <host-bpffs>/keploy-grace/reaper-noops/ reused by
+	// forceRebuildTarget across agent runs. Pinning once per function avoids
+	// creating a new rebuild no-op pin in every run's grace directory and lets
+	// startup sweeps and `keploy agent cleanup` force trampoline rebuilds
+	// without creating a temporary grace2-* directory.
+	ReaperNoopsSubdir    = "reaper-noops"
+	reaperNoopProgSuffix = "-prog"
+)
+
+func (r *graceReaper) sharedNoopProgPath(funcName string) string {
+	return filepath.Join(r.root, ReaperNoopsSubdir, sanitizeToken(funcName)+reaperNoopProgSuffix)
+}
+
+func (r *graceReaper) lockSharedNoopsDir() func() {
+	if r.root == "" {
+		return nil
+	}
+	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
+	if err := os.MkdirAll(noopsDir, 0o755); err != nil {
+		return nil
+	}
+	fd, err := unix.Open(noopsDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+		_ = unix.Close(fd)
+		return nil
+	}
+	return func() { _ = unix.Close(fd) }
+}
+
+func (r *graceReaper) loadSharedRebuildNoop(funcName string) (*ebpf.Program, error) {
+	if r.root == "" {
+		return nil, os.ErrNotExist
+	}
+	return ebpf.LoadPinnedProgram(r.sharedNoopProgPath(funcName), nil)
+}
+
+func (r *graceReaper) pinSharedRebuildNoop(prog *ebpf.Program, funcName string) error {
+	if r.root == "" {
+		return errors.New("reaper has no grace root to pin shared no-op rebuild program")
+	}
+	noopsDir := filepath.Join(r.root, ReaperNoopsSubdir)
+	if err := os.MkdirAll(noopsDir, 0o755); err != nil {
+		return fmt.Errorf("create shared reaper noops dir %s: %w", noopsDir, err)
+	}
+	return prog.Pin(r.sharedNoopProgPath(funcName))
+}
+
 // forceRebuildTarget attaches and immediately detaches a cached 2-instruction
-// no-op fentry program on funcName. The no-op program is pinned into this
-// reaper's OWN active grace directory BEFORE its first attach so that even if
-// its own detach hits -ENOMEM, it follows the exact same host-bpffs grace-pin
-// invariant and can never be freed while still referenced by a stale image.
+// no-op fentry program on funcName. The no-op program is pinned ONCE per
+// function under <host-bpffs>/keploy-grace/reaper-noops/<funcName>-prog (and
+// reused across runs via LoadPinnedProgram) BEFORE its first attach so that
+// even if its own detach hits -ENOMEM, it follows the exact same host-bpffs
+// grace-pin invariant and can never be freed while still referenced by a stale
+// image, without leaking a fresh pin on every agent run.
 //
 // Returns wrapped unix.EBUSY when the kernel rejects the attach because a prior
 // last-link unlink failure left the ftrace direct entry orphaned until reboot.
@@ -421,38 +582,78 @@ func (r *graceReaper) forceRebuildTarget(funcName string) error {
 
 	noop := r.noopCache[funcName]
 	if noop == nil {
-		if r.pinNoop == nil {
-			return errors.New("reaper has no active grace directory to pin no-op rebuild program")
+		var unlock func()
+		if r.useSharedNoop {
+			unlock = r.lockSharedNoopsDir()
 		}
-		p, err := ebpf.NewProgram(&ebpf.ProgramSpec{
-			Name:       "kp_grace_rb",
-			Type:       ebpf.Tracing,
-			AttachType: ebpf.AttachTraceFEntry,
-			AttachTo:   funcName,
-			License:    "GPL",
-			Instructions: asm.Instructions{
-				asm.Mov.Imm(asm.R0, 0),
-				asm.Return(),
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("load noop fentry/%s: %w", funcName, err)
+		if unlock != nil {
+			defer unlock()
 		}
-		if err := r.pinNoop(p, funcName); err != nil {
-			_ = p.Close()
-			return fmt.Errorf("pin noop fentry/%s in reaper grace dir: %w", funcName, err)
+		if r.loadNoop != nil {
+			existing, lerr := r.loadNoop(funcName)
+			if lerr == nil && existing != nil {
+				noop = existing
+			} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+				// NEVER unlink an existing pinned no-op on EMFILE/ENOMEM/EACCES:
+				// it may still be referenced by a stale trampoline image.
+				return fmt.Errorf("load shared noop fentry/%s: %w", funcName, lerr)
+			}
+		}
+		if noop == nil {
+			if r.pinNoop == nil {
+				return errors.New("reaper has no active grace directory to pin no-op rebuild program")
+			}
+			newProg := ebpf.NewProgram
+			if r.newNoopProgFn != nil {
+				newProg = r.newNoopProgFn
+			}
+			p, err := newProg(&ebpf.ProgramSpec{
+				Name:       "kp_grace_rb",
+				Type:       ebpf.Tracing,
+				AttachType: ebpf.AttachTraceFEntry,
+				AttachTo:   funcName,
+				License:    "GPL",
+				Instructions: asm.Instructions{
+					asm.Mov.Imm(asm.R0, 0),
+					asm.Return(),
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("load noop fentry/%s: %w", funcName, err)
+			}
+			if err := r.pinNoop(p, funcName); err != nil {
+				if errors.Is(err, os.ErrExist) && r.loadNoop != nil {
+					if existing, lerr := r.loadNoop(funcName); lerr == nil && existing != nil {
+						_ = p.Close()
+						noop = existing
+					}
+				}
+				if noop == nil {
+					_ = p.Close()
+					return fmt.Errorf("pin noop fentry/%s in reaper grace dir: %w", funcName, err)
+				}
+			} else {
+				noop = p
+			}
 		}
 		if r.noopCache == nil {
 			r.noopCache = make(map[string]*ebpf.Program)
 		}
-		r.noopCache[funcName] = p
-		noop = p
+		r.noopCache[funcName] = noop
 	}
 
 	if r.onBeforeNoopAttach != nil {
 		r.onBeforeNoopAttach()
 	}
-	l, err := attachPinnedReaperNoop(noop)
+	var (
+		l   io.Closer
+		err error
+	)
+	if r.attachNoopFn != nil {
+		l, err = r.attachNoopFn(noop)
+	} else {
+		l, err = attachPinnedReaperNoop(noop)
+	}
 	if err != nil {
 		return fmt.Errorf("attach noop fentry/%s: %w", funcName, err)
 	}
@@ -512,53 +713,114 @@ func defaultEnableStats() (io.Closer, error) {
 	return ebpf.EnableStats(unix.BPF_STATS_RUN_TIME)
 }
 
-// checkReapViaStatsFallback is the fallback liveness verifier when
-// /proc/kallsyms addresses are unavailable (bpf_jit_kallsyms=0,
-// bpf_jit_harden!=0, or kptr_restrict hides addresses):
-//  1. Requires at least one resolved target function (failing closed if empty).
-//  2. Forces a trampoline rebuild for EVERY target function in targets.funcs
-//     (detecting permanent last-link EBUSY and failing closed on transient errors).
-//  3. Enables BPF_ENABLE_STATS(BPF_STATS_RUN_TIME) for r.statsProbeWait (~2s)
-//     and verifies cumulative run_cnt across all pinned programs stays flat.
-//  4. If BPF_ENABLE_STATS fails or run_cnt increases, fails closed (keeps pins).
-func (r *graceReaper) checkReapViaStatsFallback(ctx context.Context, dirPath string, targets dirTargets) (safeToUnpin bool, permanentEBUSY bool, ebusyFunc string, err error) {
+type statsFallbackItem struct {
+	dirPath    string
+	fd         int
+	progs      int
+	targets    dirTargets
+	st         reaperState
+	reaped     bool
+	needsRetry bool
+}
+
+// runStatsFallbackBatch processes all dead grace directories that fell through
+// to the BPF_ENABLE_STATS fallback in a single reaper round using ONE
+// BPF_ENABLE_STATS window (~2s) instead of one window per directory.
+//
+// Each item's directory flock FD stays held by the caller across the entire
+// batch so no concurrent process can modify or reap any batched directory while
+// its run_cnt is being sampled. Every resolved target function across the batch
+// is force-rebuilt (deduplicated via rebuildOnce) BEFORE the stats window
+// opens; any directory whose rebuild fails, whose run_cnt cannot be read, or
+// whose run_cnt increases during the window fails closed and keeps its pins.
+func (r *graceReaper) runStatsFallbackBatch(ctx context.Context, batch []*statsFallbackItem, nowNs uint64, rebuildOnce func(string) error) (canceled bool, deferred int) {
+	if len(batch) == 0 {
+		return false, 0
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return false, false, "", err
-	}
-	fnSet := targets.allFuncs()
-	if len(fnSet) == 0 {
-		return false, false, "", errors.New("cannot run stats fallback with 0 resolved trampoline targets (failing closed)")
-	}
-	for fnName := range fnSet {
-		if err := ctx.Err(); err != nil {
-			return false, false, "", err
+
+	ready := make([]*statsFallbackItem, 0, len(batch))
+	processed := 0
+	for _, item := range batch {
+		if ctx.Err() != nil {
+			return true, len(batch) - processed
 		}
-		if rerr := r.rebuildTargetFn(fnName); rerr != nil {
-			if errors.Is(rerr, unix.EBUSY) {
-				return false, true, fnName, rerr
+		fnSet := item.targets.allFuncs()
+		if len(fnSet) == 0 {
+			if r.logger != nil {
+				r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
+					zap.String("graceDir", item.dirPath),
+					zap.Error(errors.New("cannot run stats fallback with 0 resolved trampoline targets (failing closed)")))
 			}
-			return false, false, "", rerr
+			processed++
+			continue
 		}
+		rebuildFailed := false
+		for fnName := range fnSet {
+			if ctx.Err() != nil {
+				return true, len(batch) - processed
+			}
+			if rerr := rebuildOnce(fnName); rerr != nil {
+				if errors.Is(rerr, unix.EBUSY) {
+					r.markPermanentStale(item.dirPath, fnName, item.st, rerr)
+				} else if r.logger != nil {
+					r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
+						zap.String("graceDir", item.dirPath), zap.String("function", fnName), zap.Error(rerr))
+				}
+				rebuildFailed = true
+				break
+			}
+		}
+		if rebuildFailed {
+			processed++
+			continue
+		}
+		ready = append(ready, item)
 	}
-	if err := ctx.Err(); err != nil {
-		return false, false, "", err
+
+	if len(ready) == 0 {
+		return false, 0
 	}
+	if ctx.Err() != nil {
+		return true, len(ready)
+	}
+
 	closer, serr := r.enableStatsFn()
 	if serr != nil {
-		return false, false, "", fmt.Errorf("BPF_ENABLE_STATS unavailable (failing closed, keeping pins): %w", serr)
+		if r.logger != nil {
+			r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
+				zap.Int("dirs", len(ready)),
+				zap.Error(fmt.Errorf("BPF_ENABLE_STATS unavailable (failing closed, keeping pins): %w", serr)))
+		}
+		return false, 0
 	}
 	defer func() { _ = closer.Close() }()
 
-	if err := ctx.Err(); err != nil {
-		return false, false, "", err
+	type sampledItem struct {
+		item *statsFallbackItem
+		c1   uint64
 	}
-	c1, err := r.runCntFn(dirPath)
-	if err != nil {
-		return false, false, "", err
+	samples := make([]sampledItem, 0, len(ready))
+	for _, item := range ready {
+		if ctx.Err() != nil {
+			return true, len(ready)
+		}
+		c1, err := r.runCntFn(item.dirPath)
+		if err != nil {
+			if r.logger != nil {
+				r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
+					zap.String("graceDir", item.dirPath), zap.Error(err))
+			}
+			continue
+		}
+		samples = append(samples, sampledItem{item: item, c1: c1})
 	}
+	if len(samples) == 0 {
+		return false, 0
+	}
+
 	wait := r.statsProbeWait
 	if wait <= 0 {
 		wait = defaultStatsProbeWait
@@ -572,26 +834,42 @@ func (r *graceReaper) checkReapViaStatsFallback(ctx context.Context, dirPath str
 			default:
 			}
 		}
-		return false, false, "", ctx.Err()
+		return true, len(samples)
 	case <-timer.C:
 	}
-	if err := ctx.Err(); err != nil {
-		return false, false, "", err
+	if ctx.Err() != nil {
+		return true, len(samples)
 	}
-	c2, err := r.runCntFn(dirPath)
-	if err != nil {
-		return false, false, "", err
-	}
-	if c2 > c1 {
-		if r.logger != nil {
-			r.logger.Warn("bpf-safety: pinned program still executing during BPF_ENABLE_STATS check; keeping pins",
-				zap.String("graceDir", dirPath),
-				zap.Uint64("runCntBefore", c1),
-				zap.Uint64("runCntAfter", c2))
+
+	for idx, s := range samples {
+		if ctx.Err() != nil {
+			return true, len(samples) - idx
 		}
-		return false, false, "", nil
+		c2, err := r.runCntFn(s.item.dirPath)
+		if err != nil {
+			if r.logger != nil {
+				r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
+					zap.String("graceDir", s.item.dirPath), zap.Error(err))
+			}
+			continue
+		}
+		if c2 > s.c1 {
+			if r.logger != nil {
+				r.logger.Warn("bpf-safety: pinned program still executing during BPF_ENABLE_STATS check; keeping pins",
+					zap.String("graceDir", s.item.dirPath),
+					zap.Uint64("runCntBefore", s.c1),
+					zap.Uint64("runCntAfter", c2))
+			}
+			s.item.st.LastProbeBootNs = nowNs
+			_ = r.store.writeState(s.item.dirPath, s.item.st)
+			s.item.needsRetry = true
+			continue
+		}
+		if r.reapDir(s.item.dirPath, s.item.progs, "forced rebuild + BPF_ENABLE_STATS flat run_cnt") {
+			s.item.reaped = true
+		}
 	}
-	return true, false, "", nil
+	return false, 0
 }
 
 func (t dirTargets) allFuncs() map[string]struct{} {

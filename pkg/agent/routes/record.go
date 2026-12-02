@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	"go.keploy.io/server/v3/pkg/agent/memoryguard"
 	"go.keploy.io/server/v3/pkg/agent/netnames"
@@ -477,6 +478,9 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 		if dnsPort != 0 {
 			w.Header().Set(models.AgentDNSPortHeader, strconv.FormatUint(uint64(dnsPort), 10))
 		}
+	}
+	if dead := bpfsafety.DeadGraceDirCount(); dead > 0 {
+		w.Header().Set(models.AgentDeadGraceDirsHeader, strconv.Itoa(dead))
 	}
 	a.setCapabilities(w)
 	w.WriteHeader(http.StatusOK)

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/captureloss"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 
@@ -366,6 +367,10 @@ func New(logger *zap.Logger, hook coreAgent.Hooks, proxy coreAgent.Proxy, client
 var agentReadyFile = kdocker.AgentReadyFile
 
 // Setup will create a new app and store it in the map, all the setup will be done here
+// sweepDeadGraceDirsFn is swappable in unit tests so Setup tests can assert
+// the startup sweep runs regardless of proven mode without touching host bpffs.
+var sweepDeadGraceDirsFn = bpfsafety.SweepDeadGraceDirs
+
 func (a *Agent) Setup(ctx context.Context, startCh chan int) error {
 
 	// Remove stale readiness file from a previous run so the Docker
@@ -409,6 +414,15 @@ func (a *Agent) Setup(ctx context.Context, startCh chan int) error {
 	// StartIncomingProxy can keep the ingress listener alive across
 	// /agent/incoming HTTP stream closes.
 	a.setupCtx = ctx
+
+	// Sweep dead host-bpffs grace directories left behind by earlier runs at
+	// every agent start, whether proven mode is on or off. Live directories
+	// stay protected by their flock, and the sweep is bounded to ~30s and
+	// cancels cleanly with Setup's context so it never stalls startup or exit.
+	errGrp.Go(func() error {
+		sweepDeadGraceDirsFn(ctx, a.logger, bpfsafety.DetectMode(false))
+		return nil
+	})
 
 	passPortsUint := a.config.Agent.PassThroughPorts
 

@@ -328,15 +328,11 @@ func CountAnchorLinks(root string) int {
 // Safety invariants (identical on every Linux kernel):
 //  1. Refuses to run if ANY live grace-* / grace2-* directory currently holds
 //     flock(LOCK_EX) (an active Keploy agent is running on the node).
-//  2. Safely reaps dead map-bearing grace directories using the zero-timer
-//     image-liveness / BPF_ENABLE_STATS reaper. On dynamic-trampoline kernels
-//     (Linux 5.10.28+, 5.11.11+, 5.12+) with visible kallsyms, it also reaps
-//     its temporary rebuild no-op directory once /proc/kallsyms confirms the
-//     rebuild image is freed; on static-trampoline kernels (5.10.0–5.10.27,
-//     5.11.0–5.11.10), hidden kallsyms, or -ENOMEM during cleanup, it never
-//     reaps that temporary directory on BPF_ENABLE_STATS alone and leaves at
-//     most one tiny mapless 2-insn rebuild no-op directory pinned safely for
-//     the next agent's reaper or node reboot.
+//  2. Safely reaps dead map-bearing grace directories (including dead
+//     grace2-test-* and grace-test-* directories) using the zero-timer
+//     image-liveness / BPF_ENABLE_STATS reaper and shared once-per-function
+//     rebuild no-op programs pinned under <hostBPFFS>/keploy-grace/reaper-noops/,
+//     without creating any temporary grace2-* directory.
 //  3. NEVER removes or detaches an anchor's last link on ANY kernel. Anchors
 //     (mapless idle no-op fentry; at least one 4 KiB bpf_prog page per
 //     anchored function on every kernel plus bpf_prog_aux, JIT image, and
@@ -399,7 +395,9 @@ func cleanupAnchorsInRoot(ctx context.Context, logger *zap.Logger, root string, 
 
 // reapDeadDirsIdle safely reaps any dead grace directories left behind after
 // all Keploy agents have stopped (using the same zero-timer image-liveness /
-// BPF_ENABLE_STATS reaper with a real pinned no-op owner, never blind removal).
+// BPF_ENABLE_STATS reaper with shared once-per-function rebuild no-ops under
+// <root>/reaper-noops/, never creating a temporary grace2-* directory and
+// never performing blind removal).
 func reapDeadDirsIdle(ctx context.Context, logger *zap.Logger, root string, waitTimeout time.Duration, wrapNoopClose func(func())) {
 	if !autoStateStore.isBPFFS(autoStateStore{}, root) {
 		return
@@ -407,91 +405,11 @@ func reapDeadDirsIdle(ctx context.Context, logger *zap.Logger, root string, wait
 	if !hasAnyDeadGraceDir(root) {
 		return
 	}
-	tmpOwner, err := openGraceOwnerInRoot(root, logger)
-	if err != nil {
-		return
-	}
-	if wrapNoopClose != nil {
-		tmpOwner.reaper.wrapNoopClose = wrapNoopClose
-	}
-	var (
-		preAttachRefs    []trampImageRef
-		noopPreCloseRefs []trampImageRef
-	)
-	tmpOwner.reaper.onBeforeNoopAttach = func() {
-		preAttachRefs = tmpOwner.captureKallsymsSnapshot()
-	}
-	tmpOwner.reaper.onBeforeNoopClose = func() {
-		after := tmpOwner.captureKallsymsSnapshot()
-		// Exclude addresses already present before attachPinnedReaperNoop
-		// (which belong to the pre-existing anchor image and may be reused by
-		// bpf_prog_pack once freed); keep only the newly allocated image(s)
-		// that actually contain our rebuild no-op.
-		preSet := make(map[trampImageRef]struct{}, len(preAttachRefs))
-		for _, ref := range preAttachRefs {
-			preSet[ref] = struct{}{}
+	sweepDeadGraceDirsInRoot(ctx, root, waitTimeout, 300*time.Millisecond, logger, func(r *graceReaper) {
+		if wrapNoopClose != nil {
+			r.wrapNoopClose = wrapNoopClose
 		}
-		var added []trampImageRef
-		for _, ref := range after {
-			if _, existed := preSet[ref]; !existed {
-				added = append(added, ref)
-			}
-		}
-		if len(added) == 0 {
-			added = after
-		}
-		noopPreCloseRefs = mergeSnapshotRefs(noopPreCloseRefs, added)
-	}
-	deadline := time.Now().Add(waitTimeout)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			break
-		}
-		dirs, _ := tmpOwner.reaper.round()
-		// dirs includes tmpOwner.self (1) while tmpOwner holds flock.
-		if dirs <= 1 {
-			break
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	// Release tmpOwner cleanly: if tmpOwner pinned no rebuild no-op, remove
-	// tmpOwner.dir immediately.
-	tmpOwner.reaper.closeNoopCache()
-	if countPinnedProgs(tmpOwner.dir) == 0 {
-		_ = unix.Close(tmpOwner.lockFD)
-		_ = os.RemoveAll(tmpOwner.dir)
-		return
-	}
-	tmpOwner.persistCleanSnapshot(noopPreCloseRefs, logger)
-	_ = unix.Close(tmpOwner.lockFD)
-
-	// Reap tmpOwner.dir ONLY when /proc/kallsyms proves every snapshotted
-	// trampoline image containing our rebuild no-op has been freed.
-	// NEVER reap tmpOwner.dir on BPF_ENABLE_STATS run_cnt alone: if the
-	// rebuild no-op's own link close hit -ENOMEM, it stays in the current
-	// trampoline image and a flat run_cnt on an idle function would unpin
-	// live code and panic the node. On static-trampoline kernels
-	// (5.10.0–5.10.27, 5.11.0–5.11.10), hidden kallsyms, or -ENOMEM during
-	// cleanup, tmpOwner.dir (a tiny mapless 2-insn no-op) stays pinned safely
-	// for the next agent's reaper or node reboot.
-	if len(noopPreCloseRefs) == 0 {
-		return
-	}
-	cleaner := newGraceReaper(root, "", DefaultReapInterval, logger)
-	cleanDeadline := time.Now().Add(5 * time.Second)
-	if deadline.After(cleanDeadline) {
-		cleanDeadline = deadline
-	}
-	for time.Now().Before(cleanDeadline) {
-		if ctx.Err() != nil {
-			return
-		}
-		cleaner.round()
-		if _, serr := os.Stat(tmpOwner.dir); os.IsNotExist(serr) {
-			return
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
+	})
 }
 
 func hasAnyDeadGraceDir(root string) bool {

@@ -166,7 +166,25 @@ const (
 	// reaper rather than stalling SIGTERM teardown.
 	DefaultStopWaitTimeout = 2 * time.Second
 
-	defaultStatsProbeWait = 2 * time.Second
+	// DefaultStartupSweepTimeout bounds the startup dead-directory sweep run at
+	// every agent start (whether proven mode is on or off).
+	DefaultStartupSweepTimeout = 30 * time.Second
+
+	// DefaultSelfReapTimeout bounds how long GracefulShutdown waits for its own
+	// snapshotted trampoline images to clear from /proc/kallsyms before failing
+	// closed and leaving its grace directory for a later reaper.
+	DefaultSelfReapTimeout = 2 * time.Second
+
+	// DeadGraceDirWarnCount and DeadGraceDirWarnAge control when the reaper
+	// emits a loud WARN about leftover dead grace directories.
+	DeadGraceDirWarnCount = 16
+	DeadGraceDirWarnAge   = time.Hour
+
+	defaultStatsProbeWait       = 2 * time.Second
+	defaultSelfReapPollInterval = 50 * time.Millisecond
+	defaultSelfReapStatsWait    = 500 * time.Millisecond
+	defaultSweepPollInterval    = 200 * time.Millisecond
+	defaultMaxStatsBatchDirs    = 128
 )
 
 // Mode identifies the runtime environment so Init selects the right mount path.
@@ -236,8 +254,8 @@ var (
 	explicitUnprotectedOptOut atomic.Bool
 	unprotectedWarned         atomic.Bool
 	staleTrampolineDetected   atomic.Bool
+	deadGraceDirCount         atomic.Int64
 	shuttingDown              atomic.Bool
-	shortGraceTestMode        atomic.Bool
 	testBypassPin             atomic.Bool
 
 	// dynamicTrampImageCheckFn, validateHostBPFFSPathFn,
@@ -323,6 +341,17 @@ func UnprotectedTrampolinesActive() bool {
 // the node.
 func StaleTrampolineDetected() bool {
 	return staleTrampolineDetected.Load()
+}
+
+// DeadGraceDirCount returns the number of dead (unlocked) grace directories
+// observed remaining under <host-bpffs>/keploy-grace/ at the end of the most
+// recent reaper round or startup sweep.
+func DeadGraceDirCount() int {
+	n := deadGraceDirCount.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
 }
 
 // ReportStaleTrampoline records a permanent stale-trampoline condition (EBUSY
@@ -433,11 +462,16 @@ func SetBypassForTest(tb TestCleaner) {
 	tb.Cleanup(func() { testBypassPin.Store(prev) })
 }
 
-// AllowShortGraceForTest enables tagged test directory isolation in Go tests.
+// AllowShortGraceForTest registers a test cleanup that runs GracefulShutdown
+// (detaching any active tracing links and self-reaping the test's own grace
+// directory) when the test finishes so test helpers clean up after themselves.
 func AllowShortGraceForTest(tb TestCleaner) {
 	tb.Helper()
-	prev := shortGraceTestMode.Swap(true)
-	tb.Cleanup(func() { shortGraceTestMode.Store(prev) })
+	tb.Cleanup(func() {
+		if HasActiveWork() {
+			GracefulShutdown(context.Background(), zap.NewNop())
+		}
+	})
 }
 
 // ResetShutdownForTest explicitly re-arms the attach gate closed by
@@ -449,6 +483,14 @@ func ResetShutdownForTest(tb TestCleaner) {
 	tb.Cleanup(func() { shuttingDown.Store(prev) })
 }
 
+// SetDeadGraceDirCountForTest sets DeadGraceDirCount() for the duration of a
+// test and restores the prior value on cleanup.
+func SetDeadGraceDirCountForTest(tb TestCleaner, n int) {
+	tb.Helper()
+	prev := deadGraceDirCount.Swap(int64(n))
+	tb.Cleanup(func() { deadGraceDirCount.Store(prev) })
+}
+
 // ResetUnprotectedForTest resets the unprotected-mode, stale-trampoline,
 // stale-target set, and warn-once flags for the duration of a test and restores
 // them on cleanup.
@@ -458,6 +500,7 @@ func ResetUnprotectedForTest(tb TestCleaner) {
 	prevOptOut := explicitUnprotectedOptOut.Swap(false)
 	prevWarned := unprotectedWarned.Swap(false)
 	prevStale := staleTrampolineDetected.Swap(false)
+	prevDead := deadGraceDirCount.Swap(0)
 	stateMu.Lock()
 	prevTargets := staleTargets
 	staleTargets = map[string]bool{}
@@ -471,6 +514,7 @@ func ResetUnprotectedForTest(tb TestCleaner) {
 		explicitUnprotectedOptOut.Store(prevOptOut)
 		unprotectedWarned.Store(prevWarned)
 		staleTrampolineDetected.Store(prevStale)
+		deadGraceDirCount.Store(prevDead)
 		stateMu.Lock()
 		staleTargets = prevTargets
 		unprotectedLogger = prevLogger
@@ -742,8 +786,14 @@ func attachPinnedAnchorNoop(prog *ebpf.Program) (link.Link, error) {
 // trampoline image does nothing), closes all tracing links synchronously and
 // fast, snapshots live /proc/kallsyms `bpf_trampoline_<key>` addresses (the
 // union of before-detach and after-detach so images created during teardown
-// are never missed), and returns IMMEDIATELY without blocking process exit.
-func GracefulShutdown(_ context.Context, logger *zap.Logger) {
+// are never missed), and self-reaps this run's own grace directory within the
+// bounded shutdown budget ONLY once kallsyms proves all snapshotted images are
+// gone (failing closed and leaving the directory locked for a later reaper
+// otherwise).
+func GracefulShutdown(ctx context.Context, logger *zap.Logger) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
@@ -766,14 +816,14 @@ func GracefulShutdown(_ context.Context, logger *zap.Logger) {
 	//    stopAndWait is bounded by DefaultStopWaitTimeout so a slow kernel
 	//    probe never stalls process shutdown; if it times out, the reaper
 	//    goroutine closes its noop cache upon exit instead of blocking here on
-	//    noopMu, and step 5 skips persisting stateCleanSnapshot so the next
-	//    agent's reaper falls back to fail-closed dead-owner inspection.
+	//    noopMu, and step 5 skips self-reaping and persisting stateCleanSnapshot
+	//    so the next agent's reaper falls back to fail-closed dead-owner inspection.
 	reaperDrained := true
 	if owner != nil {
 		if owner.reaper != nil {
 			reaperDrained = owner.reaper.stopAndWait(owner.reaperCancel)
 			if reaperDrained {
-				owner.reaper.closeNoopCache()
+				defer owner.reaper.closeNoopCache()
 			}
 		} else if owner.reaperCancel != nil {
 			owner.reaperCancel()
@@ -799,20 +849,26 @@ func GracefulShutdown(_ context.Context, logger *zap.Logger) {
 	}
 
 	// 5. Capture post-detach trampoline image addresses AFTER all detach hooks
-	//    complete and persist the union (pre ∪ post). Any trampoline image built
+	//    complete and compute the union (pre ∪ post). Any trampoline image built
 	//    during teardown (by a concurrent agent, an earlier link close in this
 	//    process, etc.) that could still call one of our progs is guaranteed to
 	//    be present in postRefs, while preRefs preserves any image already in
 	//    RCU-tasks teardown.
-	//    If the reaper did not drain within DefaultStopWaitTimeout, skip
-	//    persisting stateCleanSnapshot so a late in-flight trampoline rebuild
-	//    cannot allocate an unsnapshotted image or pin a late noop program
-	//    after postRefs; the next agent's reaper will inspect owner.dir via the
-	//    fail-closed dead-owner path once this process exits and releases flock.
+	//    If the reaper drained cleanly, attempt bounded kallsyms-verified
+	//    self-reap of owner.dir so a clean shutdown leaves 0 directories behind.
+	//    If self-reap cannot prove all snapshotted images are freed within the
+	//    shutdown budget (or kallsyms is unavailable / reaper did not drain),
+	//    fail closed: persist stateCleanSnapshot (when drained) and keep
+	//    owner.lockFD open until process exit for the cross-process reaper.
 	if owner != nil {
 		if reaperDrained {
 			postRefs := owner.captureKallsymsSnapshot()
-			owner.persistCleanSnapshot(mergeSnapshotRefs(preRefs, postRefs), logger)
+			refs := mergeSnapshotRefs(preRefs, postRefs)
+			if owner.trySelfReap(ctx, refs, logger) {
+				utils.TeardownStep()
+				return
+			}
+			owner.persistCleanSnapshot(refs, logger)
 		}
 
 		// Keep owner.lockFD open until process exit so the kernel releases flock
@@ -824,6 +880,109 @@ func GracefulShutdown(_ context.Context, logger *zap.Logger) {
 			zap.String("graceDir", owner.dir))
 	}
 	utils.TeardownStep()
+}
+
+// SweepDeadGraceDirs safely sweeps dead (unlocked) grace directories under
+// <host-bpffs>/keploy-grace/ at agent start, whether proven mode is on or off.
+// Live directories are protected by their flock(LOCK_EX). Never mounts or
+// creates bpffs/keploy-grace if none exists, never creates a temporary grace2-*
+// directory, and bounds total runtime to DefaultStartupSweepTimeout (~30s).
+func SweepDeadGraceDirs(ctx context.Context, logger *zap.Logger, mode Mode) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	root, ok := findExistingGraceRoot(mode)
+	if !ok {
+		return
+	}
+	sweepDeadGraceDirsInRoot(ctx, root, DefaultStartupSweepTimeout, defaultSweepPollInterval, logger, nil)
+}
+
+func findExistingGraceRoot(mode Mode) (string, bool) {
+	inContainer := mode != ModeNative || runningInContainerFn()
+	candidates := make([]string, 0, 2)
+	if override := strings.TrimSpace(os.Getenv(EnvHostBPFFS)); override != "" {
+		candidates = append(candidates, override)
+	} else if mode != ModeNative {
+		candidates = append(candidates, DefaultHostBPFFSPath)
+	} else {
+		candidates = append(candidates, DefaultHostBPFFSPath, DefaultNativeBPFFSPath)
+	}
+	for _, mountPath := range candidates {
+		checkContainer := inContainer
+		if mountPath == DefaultHostBPFFSPath && mode != ModeNative {
+			checkContainer = true
+		}
+		if err := validateHostBPFFSPathFn(mountPath, checkContainer); err != nil {
+			continue
+		}
+		if mountPath == DefaultNativeBPFFSPath && inContainer {
+			ok, err := hasHostSharedBPFFSFn("/proc/self/mountinfo", mountPath)
+			if err != nil || !ok {
+				continue
+			}
+		}
+		root := filepath.Join(mountPath, GraceRootSubdir)
+		fi, err := os.Stat(root)
+		if err == nil && fi.IsDir() {
+			return root, true
+		}
+	}
+	return "", false
+}
+
+func sweepDeadGraceDirsInRoot(ctx context.Context, root string, timeout, pollInterval time.Duration, logger *zap.Logger, configure func(*graceReaper)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if timeout <= 0 {
+		timeout = DefaultStartupSweepTimeout
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultSweepPollInterval
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	r := newGraceReaper(root, "", DefaultReapInterval, logger)
+	if tag := sanitizeTag(strings.TrimSpace(os.Getenv(EnvGraceTestTag))); tag != "" {
+		r.reapPrefix = GraceTestDirPrefix + tag + "-"
+	}
+	if configure != nil {
+		configure(r)
+	}
+	defer r.closeNoopCache()
+
+	for {
+		if sweepCtx.Err() != nil {
+			return
+		}
+		res := r.roundWithContextDetailed(sweepCtx)
+		if res.canceled || res.deadRemaining == 0 || !res.pendingWork {
+			return
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-sweepCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // runningInContainerFn detects whether the current process is executing inside
@@ -1106,25 +1265,31 @@ func hasMountInfoBPFFS(mountinfoPath, target string) (bool, error) {
 }
 
 type graceOwner struct {
-	root               string
-	rootIsBPFFS        bool
-	dir                string
-	self               string
-	lockFD             int
-	seq                atomic.Uint64
-	keysMu             sync.Mutex
-	attachedKeys       map[uint64]struct{}
-	attachedModBTFIDs  map[uint32]struct{}
-	recordedPinTargets map[string]string
-	pinPaths           map[*ebpf.Program]string
-	anchorMu           sync.Mutex
-	anchoredFuncs      map[string]bool
-	warnedUnpinned     map[string]bool
-	unpinnedAnchors    []pendingAnchor
-	onBeforeAnchorPin  func()
-	logger             *zap.Logger
-	reaper             *graceReaper
-	reaperCancel       context.CancelFunc
+	root                 string
+	rootIsBPFFS          bool
+	dir                  string
+	self                 string
+	lockFD               int
+	seq                  atomic.Uint64
+	keysMu               sync.Mutex
+	attachedKeys         map[uint64]struct{}
+	attachedModBTFIDs    map[uint32]struct{}
+	attachedFuncs        map[string]bool
+	keyToAttachedFunc    map[uint64]string
+	recordedPinTargets   map[string]string
+	pinPaths             map[*ebpf.Program]string
+	anchorMu             sync.Mutex
+	anchoredFuncs        map[string]bool
+	warnedUnpinned       map[string]bool
+	unpinnedAnchors      []pendingAnchor
+	onBeforeAnchorPin    func()
+	selfReapTimeout      time.Duration
+	selfReapPollInterval time.Duration
+	selfReapStatsWait    time.Duration
+	checkNoLiveLinksFn   func(dirPath string) (bool, error)
+	logger               *zap.Logger
+	reaper               *graceReaper
+	reaperCancel         context.CancelFunc
 }
 
 func (g *graceOwner) unpinFailed(prog *ebpf.Program) {
@@ -1272,9 +1437,21 @@ func (g *graceOwner) pinProgram(prog *ebpf.Program, object, name, role string) e
 		if g.attachedKeys == nil {
 			g.attachedKeys = make(map[uint64]struct{})
 		}
+		if resolvedFunc != "" && g.keyToAttachedFunc == nil {
+			g.keyToAttachedFunc = make(map[uint64]string)
+		}
 		for _, k := range candKeys {
 			g.attachedKeys[k] = struct{}{}
+			if resolvedFunc != "" {
+				g.keyToAttachedFunc[k] = resolvedFunc
+			}
 		}
+	}
+	if resolvedFunc != "" {
+		if g.attachedFuncs == nil {
+			g.attachedFuncs = make(map[string]bool)
+		}
+		g.attachedFuncs[resolvedFunc] = true
 	}
 	if modBTFID != 0 {
 		if g.attachedModBTFIDs == nil {
@@ -1365,6 +1542,315 @@ func (g *graceOwner) persistCleanSnapshot(refs []trampImageRef, logger *zap.Logg
 	}
 }
 
+func (g *graceOwner) hasKallsymsMatchers() bool {
+	g.keysMu.Lock()
+	ok := len(g.attachedKeys) > 0 || len(g.attachedModBTFIDs) > 0
+	g.keysMu.Unlock()
+	return ok
+}
+
+func (g *graceOwner) snapshotFromTramps(tramps map[uint64][]uint64) []trampImageRef {
+	g.keysMu.Lock()
+	keys := make(map[uint64]struct{}, len(g.attachedKeys))
+	for k := range g.attachedKeys {
+		keys[k] = struct{}{}
+	}
+	modIDs := make(map[uint32]struct{}, len(g.attachedModBTFIDs))
+	for id := range g.attachedModBTFIDs {
+		modIDs[id] = struct{}{}
+	}
+	g.keysMu.Unlock()
+	return snapshotKeysFromKallsyms(tramps, keys, modIDs)
+}
+
+func (g *graceOwner) anchoredSurvivingFuncs(surviving []trampImageRef) []string {
+	g.anchorMu.Lock()
+	anchored := make(map[string]bool, len(g.anchoredFuncs))
+	for fn, ok := range g.anchoredFuncs {
+		if ok {
+			anchored[fn] = true
+		}
+	}
+	g.anchorMu.Unlock()
+	if len(anchored) == 0 {
+		return nil
+	}
+	g.keysMu.Lock()
+	defer g.keysMu.Unlock()
+	seen := make(map[string]bool)
+	var funcs []string
+	for _, ref := range surviving {
+		if fn := g.keyToAttachedFunc[ref.Key]; fn != "" && anchored[fn] && !seen[fn] {
+			seen[fn] = true
+			funcs = append(funcs, fn)
+		}
+	}
+	if len(funcs) == 0 {
+		for fn := range g.attachedFuncs {
+			if anchored[fn] && !seen[fn] {
+				seen[fn] = true
+				funcs = append(funcs, fn)
+			}
+		}
+	}
+	return funcs
+}
+
+// trySelfReap attempts to safely remove g.dir on a clean shutdown within the
+// bounded shutdown budget ONLY once proof is obtained that no kernel trampoline
+// image can still call any program pinned in g.dir:
+//  1. Empty dir (0 pinned progs): remove immediately.
+//  2. Fast path (dynamic-trampoline kernel + visible /proc/kallsyms): poll until
+//     every snapshotted trampoline image address disappears from /proc/kallsyms
+//     (performing one shared-noop rebuild for anchored targets).
+//  3. Container / hidden-kallsyms / Linux 6.12 bpf_prog_pack slot-reuse fallback
+//     (real bpffs or explicit test hook): prove via BPF_LINK_GET_NEXT_ID that
+//     ZERO live kernel BPF links reference any pinned program in g.dir, force a
+//     trampoline rebuild on every resolved target using shared reaper-noops/,
+//     and confirm flat run_cnt across a bounded BPF_ENABLE_STATS window.
+//
+// NEVER deletes pins on a timer: if proof cannot be obtained within budget,
+// returns false so GracefulShutdown fails closed and leaves g.dir locked for
+// the cross-process reaper.
+func (g *graceOwner) trySelfReap(ctx context.Context, refs []trampImageRef, logger *zap.Logger) bool {
+	if g == nil {
+		return false
+	}
+	progs := countPinnedProgs(g.dir)
+	if progs == 0 {
+		if err := os.RemoveAll(g.dir); err != nil {
+			if logger != nil {
+				logger.Warn("bpf-safety: failed to self-reap empty grace directory; leaving for reaper",
+					zap.String("graceDir", g.dir), zap.Error(err))
+			}
+			return false
+		}
+		_ = unix.Close(g.lockFD)
+		if logger != nil {
+			logger.Info("bpf-safety: self-reaped empty grace directory on clean shutdown",
+				zap.String("graceDir", g.dir))
+		}
+		return true
+	}
+	if ctx.Err() != nil || g.reaper == nil {
+		return false
+	}
+
+	removeOwnDir := func(reason string) bool {
+		if err := os.RemoveAll(g.dir); err != nil {
+			if logger != nil {
+				logger.Warn("bpf-safety: failed to self-reap grace directory; leaving for reaper",
+					zap.String("graceDir", g.dir), zap.Error(err))
+			}
+			return false
+		}
+		_ = unix.Close(g.lockFD)
+		if logger != nil {
+			logger.Info("bpf-safety: self-reaped grace directory on clean shutdown",
+				zap.String("graceDir", g.dir),
+				zap.Int("unpinnedProgs", progs),
+				zap.String("reason", reason))
+		}
+		return true
+	}
+
+	budget := g.selfReapTimeout
+	if budget <= 0 {
+		budget = DefaultSelfReapTimeout
+	}
+	deadline := time.Now().Add(budget)
+	statsEligible := g.rootIsBPFFS || g.checkNoLiveLinksFn != nil
+	rebuiltFuncs := make(map[string]bool)
+
+	// Path A: fast /proc/kallsyms image-liveness proof when kernel sysctls
+	// export JIT trampoline addresses and kernel has dynamic trampoline images.
+	if (g.reaper.dynamicTrampImageFn == nil || g.reaper.dynamicTrampImageFn()) &&
+		g.reaper.kallsymsSysctlFn() && g.hasKallsymsMatchers() {
+		allCleared := func(tramps map[uint64][]uint64) bool {
+			if len(refs) > 0 {
+				return len(survivingSnapshotKeys(refs, tramps)) == 0
+			}
+			return len(g.snapshotFromTramps(tramps)) == 0
+		}
+
+		tramps, visible, err := g.reaper.readKallsymsFn()
+		if err == nil && visible {
+			if allCleared(tramps) {
+				return removeOwnDir("all snapshotted trampoline images freed in kallsyms")
+			}
+
+			// When a trampoline anchor is pinned for a hooked function, the anchor
+			// keeps the post-detach trampoline image live in /proc/kallsyms until
+			// the next trampoline update. Perform one forced rebuild using the
+			// shared once-per-function no-op (<root>/reaper-noops/<fn>-prog).
+			rebuildOK := true
+			if len(refs) > 0 && g.reaper.rebuildTargetFn != nil {
+				surviving := survivingSnapshotKeys(refs, tramps)
+				for _, fn := range g.anchoredSurvivingFuncs(surviving) {
+					if ctx.Err() != nil {
+						return false
+					}
+					if rerr := g.reaper.rebuildTargetFn(fn); rerr != nil {
+						if errors.Is(rerr, unix.EBUSY) {
+							ReportStaleTrampoline(logger, fn, rerr)
+						} else if logger != nil {
+							logger.Debug("bpf-safety: clean-shutdown rebuild failed; leaving grace dir for reaper",
+								zap.String("graceDir", g.dir), zap.String("function", fn), zap.Error(rerr))
+						}
+						rebuildOK = false
+						break
+					}
+					rebuiltFuncs[fn] = true
+				}
+			}
+			if !rebuildOK {
+				return false
+			}
+
+			poll := g.selfReapPollInterval
+			if poll <= 0 {
+				poll = defaultSelfReapPollInterval
+			}
+			kallsymsDeadline := deadline
+			if statsEligible {
+				// Reserve enough budget for Path B if Linux 6.12+ bpf_prog_pack
+				// reuses the snapshotted 64-byte slot address across rebuild.
+				statsWait := g.selfReapStatsWait
+				if statsWait <= 0 {
+					statsWait = defaultSelfReapStatsWait
+				}
+				if capAt := deadline.Add(-(statsWait + 100*time.Millisecond)); capAt.Before(kallsymsDeadline) {
+					kallsymsDeadline = capAt
+				}
+			}
+			for {
+				rem := time.Until(kallsymsDeadline)
+				if rem <= 0 {
+					break
+				}
+				wait := poll
+				if rem < wait {
+					wait = rem
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return false
+				case <-timer.C:
+				}
+				utils.TeardownStep()
+				tramps, visible, err = g.reaper.readKallsymsFn()
+				if err != nil || !visible {
+					break
+				}
+				if allCleared(tramps) {
+					return removeOwnDir("all snapshotted trampoline images freed in kallsyms")
+				}
+			}
+		}
+	}
+
+	// Path B: container netns (no /proc/sys/net/core/bpf_jit_kallsyms), hidden
+	// kallsyms, static-trampoline kernel, or Linux 6.12 bpf_prog_pack slot reuse.
+	if !statsEligible || ctx.Err() != nil {
+		return false
+	}
+	checkNoLiveLinks := checkDirHasNoLiveLinks
+	if g.checkNoLiveLinksFn != nil {
+		checkNoLiveLinks = g.checkNoLiveLinksFn
+	}
+	noLiveLinks, lerr := checkNoLiveLinks(g.dir)
+	if lerr != nil || !noLiveLinks {
+		if logger != nil {
+			logger.Debug("bpf-safety: clean-shutdown self-reap deferred (live link check did not prove zero links)",
+				zap.String("graceDir", g.dir), zap.Bool("noLiveLinks", noLiveLinks), zap.Error(lerr))
+		}
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	targets, terr := g.reaper.inspectTargetsFn(g.dir)
+	if terr != nil {
+		if logger != nil {
+			logger.Debug("bpf-safety: clean-shutdown target inspection failed; leaving grace dir for reaper",
+				zap.String("graceDir", g.dir), zap.Error(terr))
+		}
+		return false
+	}
+	fnSet := targets.allFuncs()
+	if len(fnSet) == 0 {
+		return false
+	}
+	for fn := range fnSet {
+		if rebuiltFuncs[fn] {
+			continue
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if rerr := g.reaper.rebuildTargetFn(fn); rerr != nil {
+			if errors.Is(rerr, unix.EBUSY) {
+				ReportStaleTrampoline(logger, fn, rerr)
+			} else if logger != nil {
+				logger.Debug("bpf-safety: clean-shutdown forced rebuild failed; leaving grace dir for reaper",
+					zap.String("graceDir", g.dir), zap.String("function", fn), zap.Error(rerr))
+			}
+			return false
+		}
+		rebuiltFuncs[fn] = true
+	}
+
+	statsWait := g.selfReapStatsWait
+	if statsWait <= 0 {
+		statsWait = defaultSelfReapStatsWait
+	}
+	if time.Until(deadline) < statsWait {
+		return false
+	}
+	closer, serr := g.reaper.enableStatsFn()
+	if serr != nil {
+		if logger != nil {
+			logger.Debug("bpf-safety: clean-shutdown BPF_ENABLE_STATS unavailable; leaving grace dir for reaper",
+				zap.String("graceDir", g.dir), zap.Error(serr))
+		}
+		return false
+	}
+	defer func() { _ = closer.Close() }()
+
+	c1, cerr := g.reaper.runCntFn(g.dir)
+	if cerr != nil {
+		return false
+	}
+	timer := time.NewTimer(statsWait)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false
+	case <-timer.C:
+	}
+	utils.TeardownStep()
+	if ctx.Err() != nil {
+		return false
+	}
+	c2, cerr := g.reaper.runCntFn(g.dir)
+	if cerr != nil || c2 > c1 {
+		return false
+	}
+	return removeOwnDir("zero live links + forced rebuild + BPF_ENABLE_STATS flat run_cnt")
+}
+
 func sanitizeToken(s string) string {
 	if s == "" {
 		return "prog"
@@ -1429,12 +1915,7 @@ func openGraceOwnerInRoot(root string, logger *zap.Logger) (*graceOwner, error) 
 	}
 	reapPrefix := GraceDirPrefix
 	dirPrefix := GraceDirPrefix
-	tagRaw := strings.TrimSpace(os.Getenv(EnvGraceTestTag))
-	if tagRaw != "" || shortGraceTestMode.Load() || shortGraceBuildEnabled {
-		tag := sanitizeTag(tagRaw)
-		if tag == "" {
-			tag = randomNonce()[:8]
-		}
+	if tag := sanitizeTag(strings.TrimSpace(os.Getenv(EnvGraceTestTag))); tag != "" {
 		dirPrefix = GraceTestDirPrefix + tag + "-"
 		reapPrefix = dirPrefix
 	}
@@ -1482,9 +1963,6 @@ func openGraceOwnerInRoot(root string, logger *zap.Logger) (*graceOwner, error) 
 	}
 	reaper := newGraceReaper(root, self, DefaultReapInterval, logger)
 	reaper.reapPrefix = reapPrefix
-	reaper.pinNoop = func(prog *ebpf.Program, funcName string) error {
-		return owner.pinProgram(prog, "bpfsafety_reaper", funcName, "rb")
-	}
 	reaper.retryAnchorsFn = owner.retryUnpinnedAnchors
 	owner.reaper = reaper
 	return owner, nil
@@ -1518,10 +1996,15 @@ type graceReaper struct {
 	reapInterval        time.Duration
 	statsProbeWait      time.Duration
 	stopWaitTimeout     time.Duration
+	maxStatsBatchDirs   int
 	logger              *zap.Logger
 	bootNowNs           func() uint64
 	store               stateStore
+	useSharedNoop       bool
+	loadNoop            func(funcName string) (*ebpf.Program, error)
 	pinNoop             func(prog *ebpf.Program, funcName string) error
+	newNoopProgFn       func(*ebpf.ProgramSpec) (*ebpf.Program, error)
+	attachNoopFn        func(*ebpf.Program) (io.Closer, error)
 	inspectTargetsFn    func(dirPath string) (dirTargets, error)
 	rebuildTargetFn     func(funcName string) error
 	runCntFn            func(dirPath string) (uint64, error)
@@ -1568,6 +2051,9 @@ func newGraceReaper(root, self string, reapInterval time.Duration, logger *zap.L
 		readKallsymsFn:      func() (map[uint64][]uint64, bool, error) { return parseKallsymsTrampolines(kallsymsPath) },
 		warnedUnresolved:    make(map[string]bool),
 	}
+	r.useSharedNoop = true
+	r.loadNoop = r.loadSharedRebuildNoop
+	r.pinNoop = r.pinSharedRebuildNoop
 	r.inspectTargetsFn = r.inspectDirTrampolineTargets
 	r.rebuildTargetFn = r.forceRebuildTarget
 	r.runCntFn = r.sumDirRunCnt
@@ -1705,12 +2191,17 @@ func isManagedGraceDirName(name string) bool {
 
 func matchesReapScope(name, reapPrefix string) bool {
 	if reapPrefix == GraceDirPrefix {
-		if strings.HasPrefix(name, GraceTestDirPrefix) || strings.HasPrefix(name, "grace-test-") {
-			return false
-		}
 		return strings.HasPrefix(name, GraceDirPrefix) || strings.HasPrefix(name, LegacyGraceDirPrefix)
 	}
 	return strings.HasPrefix(name, reapPrefix)
+}
+
+type roundResult struct {
+	dirsPresent   int
+	pinnedProgs   int
+	deadRemaining int
+	pendingWork   bool
+	canceled      bool
 }
 
 // round executes one image-liveness reaper scan and notifies the metrics observer.
@@ -1723,6 +2214,23 @@ func (r *graceReaper) round() (dirsPresent, pinnedProgs int) {
 // cancelled. Any unfinished grace directories are left untouched on disk for
 // the next agent's reaper and logged once with the deferred count.
 func (r *graceReaper) roundWithContext(ctx context.Context) (dirsPresent, pinnedProgs int) {
+	res := r.roundWithContextDetailed(ctx)
+	return res.dirsPresent, res.pinnedProgs
+}
+
+func (r *graceReaper) deadDirAge(dirPath string, st reaperState, nowNs uint64) time.Duration {
+	if st.FirstSeenBootNs > 0 && nowNs >= st.FirstSeenBootNs {
+		return time.Duration(nowNs - st.FirstSeenBootNs)
+	}
+	if fi, err := os.Stat(dirPath); err == nil {
+		if age := time.Since(fi.ModTime()); age > 0 {
+			return age
+		}
+	}
+	return 0
+}
+
+func (r *graceReaper) roundWithContextDetailed(ctx context.Context) (res roundResult) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1731,7 +2239,7 @@ func (r *graceReaper) roundWithContext(ctx context.Context) (dirsPresent, pinned
 	}
 	entries, err := os.ReadDir(r.root)
 	if err != nil {
-		return 0, 0
+		return res
 	}
 	nowNs := r.bootNowNs()
 	prefix := r.reapPrefix
@@ -1756,12 +2264,13 @@ func (r *graceReaper) roundWithContext(ctx context.Context) (dirsPresent, pinned
 	r.remainingDirs.Store(int64(len(reapCandidates)))
 	if ctx.Err() != nil {
 		r.logDeferredOnShutdown(len(reapCandidates), false, 0)
-		return 0, 0
+		res.canceled = true
+		return res
 	}
 
 	for _, name := range otherDirs {
-		dirsPresent++
-		pinnedProgs += countPinnedProgs(filepath.Join(r.root, name))
+		res.dirsPresent++
+		res.pinnedProgs += countPinnedProgs(filepath.Join(r.root, name))
 	}
 
 	// Read /proc/kallsyms at most once per round when needed.
@@ -1804,12 +2313,70 @@ func (r *graceReaper) roundWithContext(ctx context.Context) (dirsPresent, pinned
 		return err
 	}
 
+	var (
+		statsBatch    []*statsFallbackItem
+		oldestDeadAge time.Duration
+	)
+	maxBatch := r.maxStatsBatchDirs
+	if maxBatch <= 0 {
+		maxBatch = defaultMaxStatsBatchDirs
+	}
+	closeStatsBatch := func() {
+		for _, item := range statsBatch {
+			if item.fd >= 0 {
+				_ = unix.Close(item.fd)
+				item.fd = -1
+			}
+		}
+		statsBatch = statsBatch[:0]
+	}
+	defer closeStatsBatch()
+
+	noteRemainingDead := func(dirPath string, st reaperState) {
+		res.dirsPresent++
+		res.pinnedProgs += countPinnedProgs(dirPath)
+		res.deadRemaining++
+		if age := r.deadDirAge(dirPath, st, nowNs); age > oldestDeadAge {
+			oldestDeadAge = age
+		}
+	}
+
+	flushStatsBatch := func(unscannedAfter int) bool {
+		if len(statsBatch) == 0 {
+			return false
+		}
+		r.remainingDirs.Store(int64(len(statsBatch) + unscannedAfter))
+		batchCanceled, batchDeferred := r.runStatsFallbackBatch(ctx, statsBatch, nowNs, rebuildOnce)
+		for _, item := range statsBatch {
+			if item.fd >= 0 {
+				_ = unix.Close(item.fd)
+				item.fd = -1
+			}
+			if !item.reaped {
+				noteRemainingDead(item.dirPath, item.st)
+				if item.needsRetry {
+					res.pendingWork = true
+				}
+			}
+		}
+		statsBatch = statsBatch[:0]
+		if batchCanceled {
+			totalDeferred := batchDeferred + unscannedAfter
+			r.remainingDirs.Store(int64(totalDeferred))
+			r.logDeferredOnShutdown(totalDeferred, false, 0)
+			res.canceled = true
+			return true
+		}
+		return false
+	}
+
 	for i, name := range reapCandidates {
-		remaining := len(reapCandidates) - i
+		remaining := len(reapCandidates) - i + len(statsBatch)
 		r.remainingDirs.Store(int64(remaining))
 		if ctx.Err() != nil {
 			r.logDeferredOnShutdown(remaining, false, 0)
-			return dirsPresent, pinnedProgs
+			res.canceled = true
+			return res
 		}
 
 		dirPath := filepath.Join(r.root, name)
@@ -1819,59 +2386,87 @@ func (r *graceReaper) roundWithContext(ctx context.Context) (dirsPresent, pinned
 		}
 		if ferr := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); ferr != nil {
 			_ = unix.Close(fd)
-			dirsPresent++
-			pinnedProgs += countPinnedProgs(dirPath)
+			res.dirsPresent++
+			res.pinnedProgs += countPinnedProgs(dirPath)
 			continue
 		}
 
 		if ctx.Err() != nil {
 			_ = unix.Close(fd)
 			r.logDeferredOnShutdown(remaining, false, 0)
-			return dirsPresent, pinnedProgs
+			res.canceled = true
+			return res
 		}
 
-		reaped, canceled := r.processDeadDir(ctx, dirPath, nowNs, loadKallsyms, rebuildOnce)
-		_ = unix.Close(fd)
+		reaped, canceled, pending, stOut, statsItem := r.processDeadDir(ctx, dirPath, fd, nowNs, loadKallsyms, rebuildOnce)
+		if statsItem != nil {
+			// Keep fd locked across the stats batch; flush if we reach the FD budget.
+			statsBatch = append(statsBatch, statsItem)
+		} else {
+			_ = unix.Close(fd)
+		}
 		if canceled {
 			r.logDeferredOnShutdown(remaining, false, 0)
-			return dirsPresent, pinnedProgs
+			res.canceled = true
+			return res
 		}
-		if !reaped {
-			dirsPresent++
-			pinnedProgs += countPinnedProgs(dirPath)
+		if pending {
+			res.pendingWork = true
+		}
+		if !reaped && statsItem == nil {
+			noteRemainingDead(dirPath, stOut)
 		}
 		if ctx.Err() != nil {
-			unfinished := len(reapCandidates) - i - 1
+			unfinished := len(reapCandidates) - i - 1 + len(statsBatch)
 			r.remainingDirs.Store(int64(unfinished))
 			r.logDeferredOnShutdown(unfinished, false, 0)
-			return dirsPresent, pinnedProgs
+			res.canceled = true
+			return res
+		}
+		if len(statsBatch) >= maxBatch {
+			if flushStatsBatch(len(reapCandidates) - i - 1) {
+				return res
+			}
 		}
 	}
 
+	if flushStatsBatch(0) {
+		return res
+	}
+
 	r.remainingDirs.Store(0)
-	notifyMetrics(dirsPresent, pinnedProgs, CountAnchorLinks(r.root))
-	return dirsPresent, pinnedProgs
+	deadGraceDirCount.Store(int64(res.deadRemaining))
+	if res.deadRemaining > DeadGraceDirWarnCount || oldestDeadAge > DeadGraceDirWarnAge {
+		r.logger.Warn("bpf-safety: dead grace directories are accumulating under host bpffs (run `keploy agent cleanup` while idle, or drain and reboot if a permanent stale trampoline is reported)",
+			zap.Int("deadGraceDirs", res.deadRemaining),
+			zap.Duration("oldestDeadAge", oldestDeadAge),
+			zap.Int("warnCountThreshold", DeadGraceDirWarnCount),
+			zap.Duration("warnAgeThreshold", DeadGraceDirWarnAge),
+			zap.String("graceRoot", r.root))
+	}
+	notifyMetrics(res.dirsPresent, res.pinnedProgs, CountAnchorLinks(r.root))
+	return res
 }
 
-func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs uint64, loadKallsyms func() (map[uint64][]uint64, bool), rebuildOnce func(string) error) (reaped, canceled bool) {
+func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, fd int, nowNs uint64, loadKallsyms func() (map[uint64][]uint64, bool), rebuildOnce func(string) error) (reaped, canceled, pendingWork bool, stOut reaperState, statsItem *statsFallbackItem) {
 	if ctx.Err() != nil {
-		return false, true
+		return false, true, false, reaperState{}, nil
 	}
 	st, ok, serr := r.store.readState(dirPath)
 	if serr != nil {
 		r.logger.Warn("bpf-safety: failed to read grace dir reaper state; keeping pins", zap.String("graceDir", dirPath), zap.Error(serr))
-		return false, false
+		return false, false, false, reaperState{}, nil
 	}
 
 	// Permanent last-link stale trampoline: NEVER unpin until reboot.
 	if ok && st.Flags&stateStalePermanent != 0 {
 		staleTrampolineDetected.Store(true)
-		return false, false
+		return false, false, false, st, nil
 	}
 
 	progs := countPinnedProgs(dirPath)
 	if progs == 0 {
-		return r.reapDir(dirPath, 0, "empty grace directory"), false
+		return r.reapDir(dirPath, 0, "empty grace directory"), false, false, st, nil
 	}
 
 	// Case 1: Dead owner with no snapshot yet (SIGKILL / OOM / legacy dir).
@@ -1880,36 +2475,38 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 		// do_exit -> close_files LIFO task_work link closes finish before
 		// snapshotting and rebuilding.
 		if !ok || st.Flags&stateDeadPass1 == 0 {
-			if werr := r.store.writeState(dirPath, reaperState{
+			next := reaperState{
 				Flags:           stateDeadPass1,
 				FirstSeenBootNs: nowNs,
-			}); werr != nil {
-				r.logger.Warn("bpf-safety: failed to write pass-1 dead state", zap.String("graceDir", dirPath), zap.Error(werr))
 			}
-			return false, false
+			if werr := r.store.writeState(dirPath, next); werr != nil {
+				r.logger.Warn("bpf-safety: failed to write pass-1 dead state", zap.String("graceDir", dirPath), zap.Error(werr))
+				return false, false, false, st, nil
+			}
+			return false, false, true, next, nil
 		}
 
 		// Pass 2+: dead owner is confirmed gone. Inspect pinned program targets
 		// (fails closed if any Tracing/LSM program has no resolvable target).
 		if ctx.Err() != nil {
-			return false, true
+			return false, true, false, st, nil
 		}
 		targets, terr := r.inspectTargetsFn(dirPath)
 		if terr != nil {
 			r.warnOnceUnresolved(dirPath, terr)
-			return false, false
+			return false, false, false, st, nil
 		}
 		if ctx.Err() != nil {
-			return false, true
+			return false, true, false, st, nil
 		}
 		fnSet := targets.allFuncs()
 		if len(fnSet) == 0 {
-			return r.reapDir(dirPath, progs, "no active trampoline targets"), false
+			return r.reapDir(dirPath, progs, "no active trampoline targets"), false, false, st, nil
 		}
 
 		tramps, kOK := loadKallsyms()
 		if ctx.Err() != nil {
-			return false, true
+			return false, true, false, st, nil
 		}
 		if kOK && targets.hasKallsymsMatchers() {
 			wantKeys := make(map[uint64]struct{}, len(targets.keyToFunc))
@@ -1920,32 +2517,32 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 			if len(snap) == 0 {
 				// Dead owner is gone and zero trampoline images for any of its
 				// hooked functions exist in /proc/kallsyms.
-				return r.reapDir(dirPath, progs, "all trampoline images already freed in kallsyms"), false
+				return r.reapDir(dirPath, progs, "all trampoline images already freed in kallsyms"), false, false, st, nil
 			}
 			if len(snap) > maxSnapshotEntries {
 				r.logger.Warn("bpf-safety: kallsyms snapshot exceeds cap; failing closed and keeping pins",
 					zap.String("graceDir", dirPath), zap.Int("entries", len(snap)))
-				return false, false
+				return false, false, false, st, nil
 			}
 			if werr := r.store.writeSnapshot(dirPath, snap); werr != nil {
 				r.logger.Warn("bpf-safety: failed to persist pass-2 kallsyms snapshot", zap.String("graceDir", dirPath), zap.Error(werr))
-				return false, false
+				return false, false, false, st, nil
 			}
 			// Force a trampoline rebuild for every target on pass 2 so any
 			// stale image left by a SIGKILL/-ENOMEM unlink is replaced immediately
 			// and its old address disappears from /proc/kallsyms before pass 3.
 			for fn := range fnSet {
 				if ctx.Err() != nil {
-					return false, true
+					return false, true, false, st, nil
 				}
 				if rerr := rebuildOnce(fn); rerr != nil {
 					if errors.Is(rerr, unix.EBUSY) {
 						r.markPermanentStale(dirPath, fn, st, rerr)
-						return false, false
+						return false, false, false, st, nil
 					}
 					r.logger.Warn("bpf-safety: pass-2 forced trampoline rebuild failed; keeping pins and retrying",
 						zap.String("graceDir", dirPath), zap.String("function", fn), zap.Error(rerr))
-					return false, false
+					return false, false, true, st, nil
 				}
 			}
 			st.Flags |= stateDeadSnapshot | stateForcedRebuild
@@ -1954,42 +2551,54 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 			if werr := r.store.writeState(dirPath, st); werr != nil {
 				r.logger.Warn("bpf-safety: failed to persist pass-2 reaper state", zap.String("graceDir", dirPath), zap.Error(werr))
 			}
-			return false, false
+			return false, false, true, st, nil
 		}
 
-		// Kallsyms unavailable or key mapping unavailable: fall back to forced
-		// rebuild on every resolved target + BPF_ENABLE_STATS (~2s) flat run_cnt.
-		return r.handleStatsFallback(ctx, dirPath, progs, targets, st, nowNs)
+		// Kallsyms unavailable or key mapping unavailable: enqueue for the
+		// round's single batched forced-rebuild + BPF_ENABLE_STATS (~2s) check.
+		return false, false, false, st, &statsFallbackItem{
+			dirPath: dirPath,
+			fd:      fd,
+			progs:   progs,
+			targets: targets,
+			st:      st,
+		}
 	}
 
 	// Case 2: Snapshot is persisted (either clean-exit or dead-owner pass-2).
 	snap, rerr := r.store.readSnapshot(dirPath, st.SnapshotCount)
 	if rerr != nil {
 		r.logger.Warn("bpf-safety: failed to read persisted kallsyms snapshot; keeping pins", zap.String("graceDir", dirPath), zap.Error(rerr))
-		return false, false
+		return false, false, false, st, nil
 	}
 	if ctx.Err() != nil {
-		return false, true
+		return false, true, false, st, nil
 	}
 	tramps, kOK := loadKallsyms()
 	if ctx.Err() != nil {
-		return false, true
+		return false, true, false, st, nil
 	}
 	if !kOK {
 		if ctx.Err() != nil {
-			return false, true
+			return false, true, false, st, nil
 		}
 		targets, terr := r.inspectTargetsFn(dirPath)
 		if terr != nil {
 			r.logger.Warn("bpf-safety: kallsyms unavailable and target inspection failed; keeping pins", zap.String("graceDir", dirPath), zap.Error(terr))
-			return false, false
+			return false, false, false, st, nil
 		}
-		return r.handleStatsFallback(ctx, dirPath, progs, targets, st, nowNs)
+		return false, false, false, st, &statsFallbackItem{
+			dirPath: dirPath,
+			fd:      fd,
+			progs:   progs,
+			targets: targets,
+			st:      st,
+		}
 	}
 
 	surviving := survivingSnapshotKeys(snap, tramps)
 	if len(surviving) == 0 {
-		return r.reapDir(dirPath, progs, "all snapshotted trampoline images freed in kallsyms"), false
+		return r.reapDir(dirPath, progs, "all snapshotted trampoline images freed in kallsyms"), false, false, st, nil
 	}
 
 	// One or more snapshotted trampoline images are still present in /proc/kallsyms.
@@ -1997,20 +2606,20 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 	// trampoline rebuild.
 	const cleanSettleNs = uint64(2 * time.Second)
 	if st.Flags&stateCleanSnapshot != 0 && st.Flags&stateForcedRebuild == 0 && nowNs >= st.FirstSeenBootNs && nowNs-st.FirstSeenBootNs < cleanSettleNs {
-		return false, false
+		return false, false, true, st, nil
 	}
 
 	// Inspect targets (per-program fail-closed!) before rebuilding.
 	if ctx.Err() != nil {
-		return false, true
+		return false, true, false, st, nil
 	}
 	targets, terr := r.inspectTargetsFn(dirPath)
 	if terr != nil {
 		r.warnOnceUnresolved(dirPath, terr)
-		return false, false
+		return false, false, false, st, nil
 	}
 	if ctx.Err() != nil {
-		return false, true
+		return false, true, false, st, nil
 	}
 
 	// On Linux 6.12+, bpf_prog_pack allocates trampoline images from first-fit
@@ -2020,13 +2629,19 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 	//   - wait calmly during the 2s RCU-tasks settle window (do not thrash
 	//     rebuilds or reset LastProbeBootNs), and
 	//   - if a snapshotted address is STILL listed after >= 2s, break potential
-	//     slot-reuse livelock cleanly via the fail-closed forced-rebuild +
-	//     BPF_ENABLE_STATS flat run_cnt check.
+	//     slot-reuse livelock cleanly via the round's single batched forced-
+	//     rebuild + BPF_ENABLE_STATS flat run_cnt check.
 	if st.Flags&stateForcedRebuild != 0 {
 		if nowNs >= st.LastProbeBootNs && nowNs-st.LastProbeBootNs < cleanSettleNs {
-			return false, false
+			return false, false, true, st, nil
 		}
-		return r.handleStatsFallback(ctx, dirPath, progs, targets, st, nowNs)
+		return false, false, false, st, &statsFallbackItem{
+			dirPath: dirPath,
+			fd:      fd,
+			progs:   progs,
+			targets: targets,
+			st:      st,
+		}
 	}
 
 	// Force a trampoline rebuild for every key whose image is still alive
@@ -2041,20 +2656,20 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 		// Surviving image key could not be mapped back to a function name: fail closed.
 		r.logger.Warn("bpf-safety: snapshotted trampoline image still alive in kallsyms with unresolved target; keeping pins",
 			zap.String("graceDir", dirPath), zap.Int("survivingImages", len(surviving)))
-		return false, false
+		return false, false, false, st, nil
 	}
 	for fn := range stuckFuncs {
 		if ctx.Err() != nil {
-			return false, true
+			return false, true, false, st, nil
 		}
 		if err := rebuildOnce(fn); err != nil {
 			if errors.Is(err, unix.EBUSY) {
 				r.markPermanentStale(dirPath, fn, st, err)
-				return false, false
+				return false, false, false, st, nil
 			}
 			r.logger.Warn("bpf-safety: forced trampoline rebuild failed for stuck image; keeping pins and retrying",
 				zap.String("graceDir", dirPath), zap.String("function", fn), zap.Error(err))
-			return false, false
+			return false, false, true, st, nil
 		}
 	}
 	st.Flags |= stateForcedRebuild
@@ -2062,29 +2677,7 @@ func (r *graceReaper) processDeadDir(ctx context.Context, dirPath string, nowNs 
 	_ = r.store.writeState(dirPath, st)
 	r.logger.Info("bpf-safety: forced trampoline rebuild for stuck image(s); waiting for old address(es) to clear from kallsyms",
 		zap.String("graceDir", dirPath), zap.Int("rebuiltFunctions", len(stuckFuncs)))
-	return false, false
-}
-
-func (r *graceReaper) handleStatsFallback(ctx context.Context, dirPath string, progs int, targets dirTargets, st reaperState, nowNs uint64) (reaped, canceled bool) {
-	safe, permanentEBUSY, ebusyFunc, err := r.checkReapViaStatsFallback(ctx, dirPath, targets)
-	if permanentEBUSY {
-		r.markPermanentStale(dirPath, ebusyFunc, st, err)
-		return false, false
-	}
-	if err != nil {
-		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return false, true
-		}
-		r.logger.Warn("bpf-safety: stats fallback failed; failing closed and keeping pins",
-			zap.String("graceDir", dirPath), zap.Error(err))
-		return false, false
-	}
-	if !safe {
-		st.LastProbeBootNs = nowNs
-		_ = r.store.writeState(dirPath, st)
-		return false, false
-	}
-	return r.reapDir(dirPath, progs, "forced rebuild + BPF_ENABLE_STATS flat run_cnt"), false
+	return false, false, true, st, nil
 }
 
 func (r *graceReaper) markPermanentStale(dirPath, funcName string, st reaperState, err error) {

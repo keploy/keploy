@@ -809,6 +809,9 @@ const (
 const (
 	AgentProxyPortHeader = "X-Keploy-Proxy-Port"
 	AgentDNSPortHeader   = "X-Keploy-DNS-Port"
+	// AgentDeadGraceDirsHeader reports the count of dead host-bpffs grace
+	// directories still present under <host-bpffs>/keploy-grace/ when > 0.
+	AgentDeadGraceDirsHeader = "X-Keploy-BPF-Dead-Grace-Dirs"
 )
 
 // StoreMocksBeginReq opens a staged batched mock upload session on the agent.

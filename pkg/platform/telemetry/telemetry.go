@@ -344,6 +344,9 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 	if bpfsafety.StaleTrampolineDetected() {
 		event.Meta["bpf_stale_trampoline"] = true
 	}
+	if dead := bpfsafety.DeadGraceDirCount(); dead > 0 {
+		event.Meta["bpf_dead_grace_dirs"] = dead
+	}
 
 	event.InstallationID = tel.InstallationID
 	event.OS = runtime.GOOS

@@ -15,6 +15,7 @@ const (
 	DefaultNativeBPFFSPath              = "/sys/fs/bpf"
 	GraceRootSubdir                     = "keploy-grace"
 	AnchorsSubdir                       = "anchors"
+	ReaperNoopsSubdir                   = "reaper-noops"
 	GraceModeHostBPFFS                  = "host-bpffs"
 	GraceModeUnprotected                = "unprotected"
 	UnprotectedWarnMessage              = "eBPF crash protection is OFF: mount the host's /sys/fs/bpf at /run/keploy/host-bpffs (see docs/kernel-safety.md)"
@@ -32,6 +33,10 @@ const (
 	GraceTestDirPrefix                  = "grace2-test-"
 	DefaultReapInterval                 = 15 * time.Second
 	DefaultStopWaitTimeout              = 2 * time.Second
+	DefaultStartupSweepTimeout          = 30 * time.Second
+	DefaultSelfReapTimeout              = 2 * time.Second
+	DeadGraceDirWarnCount               = 16
+	DeadGraceDirWarnAge                 = time.Hour
 )
 
 var (
@@ -63,6 +68,8 @@ func DetectMode(daemonSet bool) Mode                                            
 func SetMetricsObserver(fn MetricsObserver)                                     {}
 func UnprotectedTrampolinesActive() bool                                        { return false }
 func StaleTrampolineDetected() bool                                             { return false }
+func DeadGraceDirCount() int                                                    { return 0 }
+func SweepDeadGraceDirs(ctx context.Context, logger *zap.Logger, mode Mode)     {}
 func ReportStaleTrampoline(logger *zap.Logger, funcName string, err error)      {}
 func CountAnchorLinks(root string) int                                          { return 0 }
 func CleanupAnchors(ctx context.Context, logger *zap.Logger, path string) error { return nil }
@@ -75,6 +82,7 @@ func ValidateHostBPFFSPath(path string, checkContainerHostMount bool) error     
 func SetBypassForTest(tb TestCleaner)                                           {}
 func AllowShortGraceForTest(tb TestCleaner)                                     {}
 func ResetShutdownForTest(tb TestCleaner)                                       {}
+func SetDeadGraceDirCountForTest(tb TestCleaner, n int)                         {}
 func ResetUnprotectedForTest(tb TestCleaner)                                    {}
 func HasActiveWork() bool                                                       { return false }
 func Init(ctx context.Context, logger *zap.Logger, m Mode) error                { return nil }

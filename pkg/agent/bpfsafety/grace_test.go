@@ -1447,6 +1447,12 @@ func TestGracefulShutdown_RunsDisarmBeforeDetachAndLeavesPinForReaper(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed a pinned program with kallsyms unavailable so clean-shutdown
+	// self-reap fails closed and leaves owner.dir locked for the reaper.
+	if err := os.WriteFile(filepath.Join(owner.dir, "000001-p"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner.reaper.kallsymsSysctlFn = func() bool { return false }
 	reaperCancelled := false
 	owner.reaperCancel = func() { reaperCancelled = true }
 	stateMu.Lock()
@@ -1644,12 +1650,14 @@ func TestMixedVersionGrace2IsolationAndLegacyReap(t *testing.T) {
 		t.Fatalf("owner.self = %q MUST NOT match legacy prefix %q", owner.self, LegacyGraceDirPrefix)
 	}
 
-	// v3.7.28 reaper MUST safely reap BOTH grace2-* and legacy grace-* dead dirs
-	// while skipping grace-test-* / grace2-test-* dirs.
+	// v3.7.28+ reaper MUST safely reap dead grace2-*, legacy grace-*, and dead
+	// grace-test-* / grace2-test-* dirs, while NEVER touching any live flock-held
+	// directory.
 	newDead := filepath.Join(root, GraceDirPrefix+"dead-new")
 	legacyDead := filepath.Join(root, LegacyGraceDirPrefix+"dead-v3727")
 	testDead := filepath.Join(root, "grace-test-other")
-	for _, d := range []string{newDead, legacyDead, testDead} {
+	testLive := filepath.Join(root, GraceTestDirPrefix+"live")
+	for _, d := range []string{newDead, legacyDead, testDead, testLive} {
 		if err := os.Mkdir(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1657,6 +1665,15 @@ func TestMixedVersionGrace2IsolationAndLegacyReap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	liveFD, err := unix.Open(testLive, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(liveFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(liveFD)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(liveFD) })
 
 	r := newGraceReaper(root, owner.self, DefaultReapInterval, zap.NewNop())
 	r.dynamicTrampImageFn = func() bool { return true }
@@ -1670,7 +1687,7 @@ func TestMixedVersionGrace2IsolationAndLegacyReap(t *testing.T) {
 	}
 
 	r.round() // Pass 1
-	r.round() // Pass 2: kallsyms empty -> reaps both newDead and legacyDead
+	r.round() // Pass 2: kallsyms empty -> reaps dead prod, legacy, and test dirs
 
 	if _, err := os.Stat(newDead); !os.IsNotExist(err) {
 		t.Fatalf("newDead (%s) not reaped: err=%v", newDead, err)
@@ -1678,8 +1695,11 @@ func TestMixedVersionGrace2IsolationAndLegacyReap(t *testing.T) {
 	if _, err := os.Stat(legacyDead); !os.IsNotExist(err) {
 		t.Fatalf("legacyDead (%s) not reaped: err=%v", legacyDead, err)
 	}
-	if _, err := os.Stat(testDead); err != nil {
-		t.Fatalf("production reaper wrongly touched test dir %s: %v", testDead, err)
+	if _, err := os.Stat(testDead); !os.IsNotExist(err) {
+		t.Fatalf("dead test dir %s not reaped by production reaper: err=%v", testDead, err)
+	}
+	if _, err := os.Stat(testLive); err != nil {
+		t.Fatalf("production reaper wrongly touched live flock-held test dir %s: %v", testLive, err)
 	}
 }
 
@@ -1872,6 +1892,11 @@ func TestGracefulShutdownDrainsReaperBeforeDetachAndSnapshotsPostDetach(t *testi
 	const postAddr = uint64(0xffffffffc0200000)
 
 	curAddr := preAddr
+	if err := os.WriteFile(filepath.Join(owner.dir, "000001-p"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner.selfReapTimeout = 20 * time.Millisecond
+	owner.selfReapPollInterval = 5 * time.Millisecond
 	owner.attachedKeys = map[uint64]struct{}{key: {}}
 	owner.reaper.dynamicTrampImageFn = func() bool { return true }
 	owner.reaper.kallsymsSysctlFn = func() bool { return true }

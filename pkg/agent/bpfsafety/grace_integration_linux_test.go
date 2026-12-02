@@ -1193,7 +1193,11 @@ func TestOnKernelCleanSnapshotRace(t *testing.T) {
 	var c0 uint64
 	_ = hitMap.Lookup(uint32(0), &c0)
 
-	GracefulShutdown(context.Background(), zap.NewNop())
+	// Exhaust the shutdown self-reap budget so GracefulShutdown hands off
+	// stateCleanSnapshot (pre ∪ post) to the cross-process reaper below.
+	handoffCtx, handoffCancel := context.WithCancel(context.Background())
+	handoffCancel()
+	GracefulShutdown(handoffCtx, zap.NewNop())
 	_ = p.Close()
 	releaseShutdownLockFDs()
 
@@ -1301,7 +1305,11 @@ func TestOnKernelCleanSnapshotTwoProgsSameFunc(t *testing.T) {
 	var c0 uint64
 	_ = hitMap.Lookup(uint32(0), &c0)
 
-	GracefulShutdown(context.Background(), zap.NewNop())
+	// Exhaust the shutdown self-reap budget so GracefulShutdown hands off
+	// stateCleanSnapshot (pre ∪ post) to the cross-process reaper below.
+	handoffCtx, handoffCancel := context.WithCancel(context.Background())
+	handoffCancel()
+	GracefulShutdown(handoffCtx, zap.NewNop())
 	_ = p1.Close()
 	_ = p2.Close()
 	releaseShutdownLockFDs()
@@ -1569,7 +1577,11 @@ func runMixedDirUnresolvedProg(t *testing.T, clean bool) {
 	if clean {
 		RegisterDetachHook(func() { _ = la.Close() })
 		RegisterDetachHook(func() { injectFailslabClose(t, func() { _ = lb.Close() }) })
-		GracefulShutdown(context.Background(), zap.NewNop())
+		// Exhaust the shutdown self-reap budget so GracefulShutdown hands off
+		// stateCleanSnapshot (pre ∪ post) to the cross-process reaper below.
+		handoffCtx, handoffCancel := context.WithCancel(context.Background())
+		handoffCancel()
+		GracefulShutdown(handoffCtx, zap.NewNop())
 		releaseShutdownLockFDs()
 	} else {
 		_ = la.Close()
@@ -2095,6 +2107,9 @@ func TestOnKernelAnchorEMFILEKeepsLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = os.Remove(a.dir)
+	})
 
 	const fn = "bpf_fentry_test4"
 	a.ensureAnchor(fn, zap.NewNop())
@@ -2116,7 +2131,10 @@ func TestOnKernelAnchorEMFILEKeepsLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = unix.Close(b.lockFD) }()
+	defer func() {
+		_ = unix.Close(b.lockFD)
+		_ = os.Remove(b.dir)
+	}()
 
 	var old unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &old); err != nil {

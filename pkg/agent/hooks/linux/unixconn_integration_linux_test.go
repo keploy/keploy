@@ -150,7 +150,6 @@ func TestAnAppConnectToAUnixSocketNoMemberOwnsIsACaptureLoss(t *testing.T) {
 		}
 		t.Cleanup(func() {
 			bpfsafety.GracefulShutdown(context.Background(), zap.NewNop())
-			_ = os.RemoveAll(graceDir)
 		})
 	}
 
