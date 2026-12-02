@@ -3113,7 +3113,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 				off, cutWhy, inWindow = models.ClockOffset{}, g, false
 			case uncompared && copies(false) == nil:
 				if gaveRefusal != nil {
-					return *gaveRefusal
+					return dc.heldRead(*gaveRefusal)
 				}
 				return dc.heldRead(dc.refuse(path, at, n, r, l, RefusalCannotCheck, g, nil, dc.fieldNoise(path)))
 			case g != "":
@@ -3146,6 +3146,9 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		return dc.clock(path, at, n, *c, off, "a read of the application's clock its call's window holds in both runs", copies(false) != nil)
 	}
 	if gaveRefusal != nil {
+		if dc.provedSinceBegin(*c, cutWhy, provedClock, zone) {
+			return dc.heldRead(*gaveRefusal)
+		}
 		return *gaveRefusal
 	}
 
@@ -3279,6 +3282,28 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		return dc.heldRead(d)
 	}
 	return d
+}
+
+// provedSinceBegin reports whether learning proved c to be a read of the
+// application's clock in both runs: either step 5 proved an offset in the
+// call's own window before a guard refused it (provedClock), or with no
+// cut-level refusal (cutWhy == "") the span from each run's test begin
+// (sinceBegin for client tests, fromTestBegin for server tests) holds a plain
+// read of c in both runs.
+func (dc *decider) provedSinceBegin(c changedInstant, cutWhy string, provedClock bool, zone *time.Location) bool {
+	if provedClock {
+		return true
+	}
+	if c.rm == nil || c.lm == nil || cutWhy != "" {
+		return false
+	}
+	var wb *Window
+	if dc.dr.clientTests {
+		wb = dc.in.Window.sinceBegin()
+	} else {
+		wb = dc.in.Window.fromTestBegin()
+	}
+	return wb != nil && wb.holdsRead(*c.rm, *c.lm, zone)
 }
 
 // madeSinceBegin is why c, a changed instant of a client test's call that

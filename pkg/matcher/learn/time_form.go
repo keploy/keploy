@@ -25,8 +25,10 @@ import (
 //     holds); a read whose offset or span learning proved in both runs but
 //     refused as no-clock-read (strict clock-offset bounds, a fine or wide
 //     window, or a server-test read since its test began) with no earlier
-//     place holding it; or a moment sent at two places, each its own call's
-//     read of the clock (two-sources).
+//     place holding it; a coarse read whose offset or span from its test's
+//     begin learning proved in both runs but refused as another-scope
+//     because an earlier test's answer also held that cut; or a moment sent
+//     at two places, each its own call's read of the clock (two-sources).
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under

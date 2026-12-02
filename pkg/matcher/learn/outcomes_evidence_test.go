@@ -920,6 +920,110 @@ func TestOutcomeASecondAnotherTestsAnswerAlsoHoldsIsTheCallsOwnRead(t *testing.T
 	}
 }
 
+// A coarse clock read (1 s) that another test's answer also holds, made earlier
+// in the test before the call's own window (for example, when round F's insert
+// crossed a second boundary after two intervening DB calls):
+//   - under the time default (TimeForm), learning proves the value a read of
+//     the app's clock since its test began in both runs (sinceBegin for client
+//     tests, fromTestBegin for server tests, or an uncompared offset in the
+//     call's own window) and settles it by form alone, naming another-scope
+//     and the other test's mock;
+//   - under strict times (TimeForm off), when the moment was made before the
+//     test began, at a fine cut (microseconds), or at a key place (_id), it
+//     stays refused as another-scope.
+func TestOutcomeASecondAnotherTestsAnswerHoldsReadSinceTheTestBeganIsATimeUnderTheTimeDefault(t *testing.T) {
+	const p = "body.docs.msgs.0.payload.created_at"
+	const lead = 111 * time.Second
+	fAt := oAt.Add(lead)
+	rRead := oAt.Add(-40 * time.Millisecond)
+	fRead := rRead.Add(lead)
+	// In F, the call lands 1.5 s after the read so its own 100 ms window does
+	// not hold fRead, while the span from each run's test begin does.
+	fCallAt := fRead.Add(1500 * time.Millisecond)
+	sec := func(x time.Time) string { return strconv.FormatInt(x.Unix(), 10) }
+	ans := func(v string) Raw {
+		return oPg("mock-842", 30*time.Millisecond, "SELECT created_at", []models.PostgresV3Cells{{{Value: v}}}, "SELECT 1")
+	}
+	otherAns := func(rec, live string) Raw {
+		return ans(rec).ServedAs(3).ServedLive(ans(live)).OfAnotherTest()
+	}
+	assertSettled := func(what string, d Decision, rec, live string) {
+		t.Helper()
+		if d.Outcome != OutcomeClock || d.Clock == nil || d.Clock.Form == "" {
+			t.Fatalf("%s: got %s; want OutcomeClock with Clock.Form set", what, oDescribe([]Decision{d}))
+		}
+		if !strings.Contains(d.Line, "another-scope") || !strings.Contains(d.Line, "mock-842") {
+			t.Fatalf("%s: learned line %q must name another-scope and mock-842", what, d.Line)
+		}
+	}
+
+	makeClientInput := func(path string, typ Type, rec, live string, rBegan, fBegan time.Time, timeForm bool) Input {
+		w := iWin(oAt, fCallAt, 100*time.Millisecond)
+		w.Rec.Began = rBegan
+		w.F.Began = fBegan
+		in := iCall(path, typ, rec, live, oAt, fCallAt, w, nil, []Raw{otherAns(rec, live)})
+		in.Drifts.clientTests = true
+		in.TimeForm = timeForm
+		return in
+	}
+
+	recSec, liveSec := sec(rRead), sec(fRead)
+	rBegan, fBegan := rRead.Add(-150*time.Millisecond), fRead.Add(-150*time.Millisecond)
+
+	// 1. Client test, TimeForm on, read since test began: settled by form.
+	d := oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rBegan, fBegan, true)), recSec, liveSec)
+	assertSettled("client test TimeForm on, read since begin", d, recSec, liveSec)
+
+	// 2. Client test, TimeForm off (strict): stays refused another-scope.
+	d = oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rBegan, fBegan, false)), recSec, liveSec)
+	oRefused(t, "client test TimeForm off (strict)", d, RefusalAnotherScope, "mock-842")
+
+	// 3. Client test, TimeForm on, Began 2 s AFTER the reads (made before test began): refused.
+	d = oWord(t, Decide(makeClientInput(p, Number, recSec, liveSec, rRead.Add(2*time.Second), fRead.Add(2*time.Second), true)), recSec, liveSec)
+	oRefused(t, "client test read before test began", d, RefusalAnotherScope, "mock-842")
+
+	// 4. Client test, TimeForm on, microsecond values (fine pick): refused.
+	recMicro, liveMicro := iMicro(rRead), iMicro(fRead)
+	d = oWord(t, Decide(makeClientInput(p, String, recMicro, liveMicro, rBegan, fBegan, true)), recMicro, liveMicro)
+	oRefused(t, "client test microsecond fine cut", d, RefusalAnotherScope, "mock-842")
+
+	// 5. Key place (_id), TimeForm on, read since test began: keys are never settled by form.
+	d = oWord(t, Decide(makeClientInput("body.docs.msgs.0._id", Number, recSec, liveSec, rBegan, fBegan, true)), recSec, liveSec)
+	oRefused(t, "key place _id stays refused under TimeForm", d, RefusalAnotherScope, "mock-842")
+
+	// 6. Server test (!clientTests), TimeForm on, TestFrom before reads: settled by form.
+	wSrv := iWin(oAt, fCallAt, 100*time.Millisecond)
+	wSrv.Rec.TestFrom = rBegan
+	wSrv.F.TestFrom = fBegan
+	inSrv := iCall(p, Number, recSec, liveSec, oAt, fCallAt, wSrv, nil, []Raw{otherAns(recSec, liveSec)})
+	inSrv.TimeForm = true
+	d = oWord(t, Decide(inSrv), recSec, liveSec)
+	assertSettled("server test TimeForm on, read from test begin", d, recSec, liveSec)
+
+	// 7. Server test (!clientTests), TimeForm on, TestFrom after reads: stays refused.
+	wSrvLate := iWin(oAt, fCallAt, 100*time.Millisecond)
+	wSrvLate.Rec.TestFrom = oAt
+	wSrvLate.F.TestFrom = fCallAt
+	inSrvLate := iCall(p, Number, recSec, liveSec, oAt, fCallAt, wSrvLate, nil, []Raw{otherAns(recSec, liveSec)})
+	inSrvLate.TimeForm = true
+	d = oWord(t, Decide(inSrvLate), recSec, liveSec)
+	oRefused(t, "server test read before TestFrom", d, RefusalAnotherScope, "mock-842")
+
+	// 8. Uncompared offset in the call's own window (w.offsets == false) with
+	//    coarse another-scope answer: settled under TimeForm on, refused under strict.
+	const ttl = 5 * time.Minute
+	rTTL, fTTL := sec(rRead.Add(ttl)), sec(fRead.Add(ttl))
+	wUncomp := iWin(oAt, fAt, 100*time.Millisecond)
+	wUncomp.offsets = false
+	inUncomp := iCall(p, Number, rTTL, fTTL, oAt, fAt, wUncomp, nil, []Raw{otherAns(rTTL, fTTL)})
+	inUncomp.TimeForm = true
+	d = oWord(t, Decide(inUncomp), rTTL, fTTL)
+	assertSettled("uncompared offset in own window, TimeForm on", d, rTTL, fTTL)
+	inUncomp.TimeForm = false
+	d = oWord(t, Decide(inUncomp), rTTL, fTTL)
+	oRefused(t, "uncompared offset in own window, TimeForm off", d, RefusalAnotherScope, "mock-842")
+}
+
 // A start-up answer round F served as recorded, asked in a session of its
 // own (every driver opens one, so the request changed): a fresh id's 12-bit
 // group stands in one of its seeded ids by chance, about once in 38. At the
