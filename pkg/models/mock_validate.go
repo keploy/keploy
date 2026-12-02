@@ -53,7 +53,7 @@ func (m *Mock) ValidateSpec() error {
 		if m.Spec.GRPCResp == nil {
 			return fmt.Errorf("%w: %s mock %q has nil Spec.GRPCResp", ErrMockMalformed, m.Kind, m.Name)
 		}
-	case HTTP2:
+	case HTTP2, HTTP2Fault:
 		if m.Spec.HTTP2Req == nil {
 			return fmt.Errorf("%w: %s mock %q has nil Spec.HTTP2Req", ErrMockMalformed, m.Kind, m.Name)
 		}
@@ -68,14 +68,15 @@ func (m *Mock) ValidateSpec() error {
 //
 // Unlike ValidateFault (used at replay load time, which also requires a
 // registered fault enactor for gRPC and HTTP/2), ValidateFaultForEncode
-// validates HTTP and gRPC faults on their schema rules without requiring a
-// replay-time gRPC enactor so callers that only persist mocks (such as an API
-// server) still accept valid gRPC fault mocks while refusing unknown or
-// invalid faults (for example, fault.kind "bogus" or open_at_stop on a reset).
+// validates HTTP, HTTP/2, and gRPC faults on their schema rules without
+// requiring replay-time enactors so callers that only persist mocks (such as
+// k8s-proxy and api-server) still accept valid HTTP/2 and gRPC fault mocks
+// while refusing unknown or invalid faults (for example, fault.kind "bogus",
+// open_at_stop on a reset, or non-open_at_stop HTTP/2 faults).
 //
-// All other kinds (including HTTP/2, non-fault protocols such as Mongo/MySQL,
-// and disk-only *Fault kinds) delegate to ValidateFault. Every non-nil error
-// returned wraps either ErrFaultUnsupported or ErrFaultInvalid.
+// All other kinds (non-fault protocols such as Mongo/MySQL, and disk-only
+// *Fault kinds) delegate to ValidateFault. Every non-nil error returned wraps
+// either ErrFaultUnsupported or ErrFaultInvalid.
 func (m *Mock) ValidateFaultForEncode() error {
 	if m == nil || m.Spec.Fault == nil {
 		return nil
@@ -88,6 +89,8 @@ func (m *Mock) ValidateFaultForEncode() error {
 		} else if verr := m.Spec.Fault.Validate(); verr != nil {
 			err = fmt.Errorf("mock %q: %w", m.Name, verr)
 		}
+	case HTTP2:
+		err = m.validateHTTP2Fault(false)
 	case GRPC_EXPORT:
 		if gerr := m.validateGRPCFault(); gerr != nil {
 			err = fmt.Errorf("mock %q: %w", m.Name, gerr)

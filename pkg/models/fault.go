@@ -337,28 +337,10 @@ func (m *Mock) ValidateFault() error {
 			return fmt.Errorf("mock %q: fault messages on an HTTP call: an HTTP answer is counted in bytes; write body_bytes", m.Name)
 		}
 	case HTTP2:
-		if !FaultEnacted(HTTP2) {
-			return fmt.Errorf("%w: mock %q is an HTTP/2 call with a fault (%s), and this build's HTTP/2 mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+		if err := m.validateHTTP2Fault(true); err != nil {
+			return err
 		}
-		if m.Spec.Fault.Messages != 0 {
-			return fmt.Errorf("mock %q: fault messages on an HTTP/2 call: an HTTP/2 answer is counted in bytes; write body_bytes", m.Name)
-		}
-		if m.Spec.Fault.Kind != FaultTimeout || !m.Spec.Fault.OpenAtStop {
-			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, m.Spec.Fault)
-		}
-		if m.Spec.Fault.AfterHead {
-			if !HTTP2AfterHeadFaultEnacted() {
-				// Older integrations' HTTP/2 mock server holds a stream with no
-				// answer only; it sends no recorded HEADERS before the hold.
-				return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this keploy cannot enact HTTP/2 open_at_stop after_head holds (an older integrations): skipped, not served as a no-head hold; upgrade keploy", ErrFaultUnsupported, m.Name, m.Spec.Fault)
-			}
-			if m.Spec.Fault.Chunked {
-				return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; HTTP/2 has no chunked transfer encoding", ErrFaultUnsupported, m.Name, m.Spec.Fault)
-			}
-			if err := m.validateHTTP2AfterHeadFault(); err != nil {
-				return fmt.Errorf("mock %q: %w", m.Name, err)
-			}
-		}
+		return nil
 	case GRPC_EXPORT:
 		if !FaultEnacted(GRPC_EXPORT) {
 			return fmt.Errorf("%w: mock %q is a gRPC call with a fault (%s), and this build's gRPC mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault.GRPCString())
@@ -523,6 +505,58 @@ func isGRPCContentType(ct string) bool {
 		ct = strings.TrimSpace(ct[:i])
 	}
 	return ct == "application/grpc" || strings.HasPrefix(ct, "application/grpc+")
+}
+
+// validateHTTP2Fault checks an HTTP/2 call's fault against the schema rules for
+// HTTP/2 open-at-stop timeout holds (both no-head and after-head). When
+// requireEnactor is true (replay load via ValidateFault), it also requires this
+// build to have registered the HTTP/2 fault enactor (and after-head enactor
+// when AfterHead is set) so an older binary fails closed instead of serving a
+// faulted mock whole or holding without headers. When requireEnactor is false
+// (persistence via ValidateFaultForEncode), schema-valid HTTP/2 faults are
+// accepted by persistence-only callers (such as k8s-proxy and api-server) that
+// do not link the replay parser, while invalid or unsupported faults still fail.
+func (m *Mock) validateHTTP2Fault(requireEnactor bool) error {
+	if requireEnactor && !FaultEnacted(HTTP2) {
+		return fmt.Errorf("%w: mock %q is an HTTP/2 call with a fault (%s), and this build's HTTP/2 mock server enacts no faults (an older integrations): skipped, not served as a whole answer", ErrFaultUnsupported, m.Name, m.Spec.Fault)
+	}
+	f := m.Spec.Fault
+	if f.Messages != 0 {
+		return fmt.Errorf("mock %q: fault messages on an HTTP/2 call: an HTTP/2 answer is counted in bytes; write body_bytes", m.Name)
+	}
+	// For HTTP/2 open_at_stop after_head with Chunked set, validate all other
+	// fields first so invalid combinations (e.g. AppEndedFirst, Delay, negative
+	// BodyBytes) still return ErrFaultInvalid, while a otherwise-valid chunked
+	// HTTP/2 after_head fault returns ErrFaultUnsupported consistently with
+	// replay validation.
+	if f.Kind == FaultTimeout && f.OpenAtStop && f.AfterHead && f.Chunked {
+		fc := *f
+		fc.Chunked = false
+		if err := fc.Validate(); err != nil {
+			return fmt.Errorf("mock %q: %w", m.Name, err)
+		}
+		if requireEnactor && !HTTP2AfterHeadFaultEnacted() {
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this keploy cannot enact HTTP/2 open_at_stop after_head holds (an older integrations): skipped, not served as a no-head hold; upgrade keploy", ErrFaultUnsupported, m.Name, f)
+		}
+		return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; HTTP/2 has no chunked transfer encoding", ErrFaultUnsupported, m.Name, f)
+	}
+	if err := f.Validate(); err != nil {
+		return fmt.Errorf("mock %q: %w", m.Name, err)
+	}
+	if f.Kind != FaultTimeout || !f.OpenAtStop {
+		return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this build's HTTP/2 mock server enacts open_at_stop timeout holds only", ErrFaultUnsupported, m.Name, f)
+	}
+	if f.AfterHead {
+		if requireEnactor && !HTTP2AfterHeadFaultEnacted() {
+			// Older integrations' HTTP/2 mock server holds a stream with no
+			// answer only; it sends no recorded HEADERS before the hold.
+			return fmt.Errorf("%w: mock %q is an HTTP/2 call with fault %s; this keploy cannot enact HTTP/2 open_at_stop after_head holds (an older integrations): skipped, not served as a no-head hold; upgrade keploy", ErrFaultUnsupported, m.Name, f)
+		}
+		if err := m.validateHTTP2AfterHeadFault(); err != nil {
+			return fmt.Errorf("mock %q: %w", m.Name, err)
+		}
+	}
+	return nil
 }
 
 // validateHTTP2AfterHeadFault validates the recorded HTTP/2 head and optional
