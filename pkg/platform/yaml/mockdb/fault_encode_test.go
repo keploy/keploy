@@ -13,10 +13,10 @@ import (
 )
 
 // EncodeMock, EncodeMockJSON, encodeMockInPlace, and InsertMock validate faults
-// on HTTP and gRPC mocks (refusing unknown kinds such as "bogus" and invalid
-// combinations such as open_at_stop on reset) and return typed sentinels
-// (ErrFaultUnsupported, ErrFaultInvalid, ErrMockInvalidKind) so API routes can
-// answer 400 rather than 500.
+// on HTTP, HTTP/2, and gRPC mocks (refusing unknown kinds such as "bogus" and
+// invalid combinations such as open_at_stop on reset) and return typed
+// sentinels (ErrFaultUnsupported, ErrFaultInvalid, ErrMockInvalidKind) so API
+// routes can answer 400 rather than 500.
 func TestEncodeMockValidatesFaultsAndTagsInvalidKinds(t *testing.T) {
 	at := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
 	mkHTTP := func(name string, f *models.Fault) *models.Mock {
@@ -28,10 +28,15 @@ func TestEncodeMockValidatesFaultsAndTagsInvalidKinds(t *testing.T) {
 	for _, proven := range []string{"", "1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", proven)
-			// Exercise without a gRPC/HTTP2 enactor registered, matching api-server
-			// and plain OSS builds.
+			// Exercise without a gRPC/HTTP2 enactor registered, matching api-server,
+			// k8s-proxy, and plain OSS builds.
 			withoutGRPCEnactor(t)
 			models.UnregisterFaultEnactor(models.HTTP2)
+			models.UnregisterHTTP2AfterHeadFaultEnactor()
+			t.Cleanup(func() {
+				models.UnregisterFaultEnactor(models.HTTP2)
+				models.UnregisterHTTP2AfterHeadFaultEnactor()
+			})
 
 			t.Run("valid_grpc_fault_encodes_without_enactor", func(t *testing.T) {
 				m := grpcFaultMock("g-valid", &models.Fault{Kind: models.FaultReset})
@@ -49,6 +54,89 @@ func TestEncodeMockValidatesFaultsAndTagsInvalidKinds(t *testing.T) {
 				}
 			})
 
+			t.Run("valid_http2_fault_encodes_without_enactor", func(t *testing.T) {
+				cases := []struct {
+					name string
+					mock *models.Mock
+				}{
+					{
+						name: "no_head_open_at_stop",
+						mock: http2FaultMock("h2-oas", &models.Fault{
+							Kind:       models.FaultTimeout,
+							OpenAtStop: true,
+							Observed:   "no answer by the recording's end",
+						}),
+					},
+					{
+						name: "after_head_head_only",
+						mock: func() *models.Mock {
+							m := http2FaultMock("h2-oas-ah", &models.Fault{
+								Kind:       models.FaultTimeout,
+								OpenAtStop: true,
+								AfterHead:  true,
+							})
+							m.Spec.HTTP2Resp = &models.HTTP2Resp{
+								StatusCode: 200,
+								Headers:    map[string]string{"content-type": "text/event-stream"},
+							}
+							return m
+						}(),
+					},
+					{
+						name: "after_head_partial_body",
+						mock: func() *models.Mock {
+							m := http2FaultMock("h2-oas-ah-body", &models.Fault{
+								Kind:       models.FaultTimeout,
+								OpenAtStop: true,
+								AfterHead:  true,
+								BodyBytes:  15,
+							})
+							m.Spec.HTTP2Resp = &models.HTTP2Resp{
+								StatusCode: 200,
+								Headers:    map[string]string{"content-type": "text/event-stream", "content-length": "100"},
+								Body:       "data: initial\n\n",
+							}
+							return m
+						}(),
+					},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						doc, err := EncodeMock(tc.mock, zap.NewNop())
+						if err != nil || doc.Kind != models.HTTP2Fault {
+							t.Fatalf("EncodeMock(%s) = %+v, %v; want kind Http2Fault", tc.name, doc, err)
+						}
+						jdoc, ok, err := EncodeMockJSON(tc.mock, zap.NewNop())
+						if err != nil || !ok || jdoc.Kind != models.HTTP2Fault {
+							t.Fatalf("EncodeMockJSON(%s) = %+v, ok=%v, err=%v; want kind Http2Fault", tc.name, jdoc, ok, err)
+						}
+						ip, ok, err := encodeMockInPlace(tc.mock)
+						if err != nil || !ok || ip.(*inPlaceDoc).Kind != models.HTTP2Fault {
+							t.Fatalf("encodeMockInPlace(%s) = %+v, ok=%v, err=%v; want kind Http2Fault", tc.name, ip, ok, err)
+						}
+						for _, format := range []struct {
+							name string
+							f    yaml.Format
+							env  string
+						}{
+							{"yaml", yaml.FormatYAML, "yaml"},
+							{"json", yaml.FormatJSON, "json"},
+							{"gob", yaml.FormatYAML, "gob"},
+						} {
+							t.Run("InsertMock_"+format.name, func(t *testing.T) {
+								t.Setenv("KEPLOY_MOCK_FORMAT", format.env)
+								ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", format.f)
+								t.Cleanup(func() { _ = ys.Close() })
+								cp := *tc.mock
+								if err := ys.InsertMock(context.Background(), &cp, "ts-0"); err != nil {
+									t.Fatalf("InsertMock(%s, %s) without enactor = %v, want nil", format.name, tc.name, err)
+								}
+							})
+						}
+					})
+				}
+			})
+
 			faultCases := []struct {
 				name string
 				mock *models.Mock
@@ -61,7 +149,26 @@ func TestEncodeMockValidatesFaultsAndTagsInvalidKinds(t *testing.T) {
 				{"grpc_bogus_fault_kind", grpcFaultMock("g-bogus", &models.Fault{Kind: "bogus"}), models.ErrFaultUnsupported},
 				{"grpc_reset_open_at_stop", grpcFaultMock("g-oas", &models.Fault{Kind: models.FaultReset, OpenAtStop: true}), models.ErrFaultInvalid},
 				{"grpc_eof_rejected", grpcFaultMock("g-eof", &models.Fault{Kind: models.FaultEOF}), models.ErrFaultInvalid},
-				{"http2_fault_without_enactor", http2FaultMock("h2-f", &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true}), models.ErrFaultUnsupported},
+				{"http2_bogus_fault_kind", http2FaultMock("h2-bogus", &models.Fault{Kind: "bogus"}), models.ErrFaultUnsupported},
+				{"http2_empty_fault_kind", http2FaultMock("h2-empty", &models.Fault{}), models.ErrFaultInvalid},
+				{"http2_reset_open_at_stop", http2FaultMock("h2-reset-oas", &models.Fault{Kind: models.FaultReset, OpenAtStop: true}), models.ErrFaultInvalid},
+				{"http2_non_open_at_stop_timeout", http2FaultMock("h2-to", &models.Fault{Kind: models.FaultTimeout}), models.ErrFaultUnsupported},
+				{"http2_messages_rejected", http2FaultMock("h2-msgs", &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, Messages: 1}), models.ErrFaultInvalid},
+				{"http2_after_head_chunked", func() *models.Mock {
+					m := http2FaultMock("h2-ah-chunked", &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, AfterHead: true, Chunked: true})
+					m.Spec.HTTP2Resp = &models.HTTP2Resp{StatusCode: 200}
+					return m
+				}(), models.ErrFaultUnsupported},
+				{"http2_after_head_trailers", func() *models.Mock {
+					m := http2FaultMock("h2-ah-trailers", &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true, AfterHead: true})
+					m.Spec.HTTP2Resp = &models.HTTP2Resp{StatusCode: 200, Trailers: map[string]string{"x-t": "1"}}
+					return m
+				}(), models.ErrFaultInvalid},
+				{"disk_only_Http2Fault_with_fault", func() *models.Mock {
+					m := http2FaultMock("disk-h2f", &models.Fault{Kind: models.FaultTimeout, OpenAtStop: true})
+					m.Kind = models.HTTP2Fault
+					return m
+				}(), models.ErrFaultUnsupported},
 				{"mongo_fault_rejected", func() *models.Mock {
 					m := pruneMongoMock(0)
 					m.Spec.Fault = &models.Fault{Kind: models.FaultEOF}

@@ -79,3 +79,114 @@ func TestAnHTTP2MocksFaultRoundTrips(t *testing.T) {
 		})
 	}
 }
+
+// TestAnHTTP2MocksFaultPersistsWithoutEnactorAndRoundTrips proves that a
+// persistence-only writer (such as k8s-proxy or api-server, which does not
+// link integrations/pkg/http2) can persist both no-head and after-head
+// HTTP/2 open_at_stop mocks across yaml, json, and gob, and that a replay
+// reader with the enactors registered decodes them back intact.
+func TestAnHTTP2MocksFaultPersistsWithoutEnactorAndRoundTrips(t *testing.T) {
+	t.Cleanup(func() {
+		models.UnregisterFaultEnactor(models.HTTP2)
+		models.UnregisterHTTP2AfterHeadFaultEnactor()
+	})
+	cases := []struct {
+		name string
+		mock func() *models.Mock
+		want models.Fault
+	}{
+		{
+			name: "no_head",
+			mock: func() *models.Mock {
+				f := models.Fault{
+					Kind:       models.FaultTimeout,
+					OpenAtStop: true,
+					Observed:   "no answer by the recording's end",
+				}
+				return http2FaultMock("h2-no-head", &f)
+			},
+			want: models.Fault{
+				Kind:       models.FaultTimeout,
+				OpenAtStop: true,
+				Observed:   "no answer by the recording's end",
+			},
+		},
+		{
+			name: "after_head_head_only",
+			mock: func() *models.Mock {
+				f := models.Fault{
+					Kind:       models.FaultTimeout,
+					OpenAtStop: true,
+					AfterHead:  true,
+					Observed:   "no answer by the recording's end",
+				}
+				m := http2FaultMock("h2-after-head", &f)
+				m.Spec.HTTP2Resp = &models.HTTP2Resp{
+					StatusCode: 200,
+					Headers:    map[string]string{"content-type": "text/event-stream"},
+				}
+				return m
+			},
+			want: models.Fault{
+				Kind:       models.FaultTimeout,
+				OpenAtStop: true,
+				AfterHead:  true,
+				Observed:   "no answer by the recording's end",
+			},
+		},
+		{
+			name: "after_head_partial_body",
+			mock: func() *models.Mock {
+				f := models.Fault{
+					Kind:       models.FaultTimeout,
+					OpenAtStop: true,
+					AfterHead:  true,
+					BodyBytes:  15,
+					Observed:   "no answer by the recording's end",
+				}
+				m := http2FaultMock("h2-after-head-body", &f)
+				m.Spec.HTTP2Resp = &models.HTTP2Resp{
+					StatusCode: 200,
+					Headers:    map[string]string{"content-type": "text/event-stream", "content-length": "100"},
+					Body:       "data: initial\n\n",
+				}
+				return m
+			},
+			want: models.Fault{
+				Kind:       models.FaultTimeout,
+				OpenAtStop: true,
+				AfterHead:  true,
+				BodyBytes:  15,
+				Observed:   "no answer by the recording's end",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, format := range []string{"yaml", "json", "gob"} {
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				t.Setenv("KEPLOY_MOCK_FORMAT", format)
+				dir := t.TempDir()
+
+				// Write with NO HTTP/2 fault enactors registered (persistence-only caller).
+				models.UnregisterFaultEnactor(models.HTTP2)
+				models.UnregisterHTTP2AfterHeadFaultEnactor()
+				ys := New(zap.NewNop(), dir, "mocks")
+				if err := ys.InsertMock(context.Background(), tc.mock(), pruneSet); err != nil {
+					t.Fatalf("InsertMock(%s, %s) without enactor: %v", tc.name, format, err)
+				}
+				if err := ys.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Replay reader with enactors registered reads the mock back intact.
+				models.RegisterFaultEnactor(models.HTTP2)
+				models.RegisterHTTP2AfterHeadFaultEnactor()
+				got := readSet(t, zap.NewNop(), dir, format)
+				if len(got) != 1 || got[0].Kind != models.HTTP2 || got[0].FaultOf() == nil || *got[0].FaultOf() != tc.want {
+					t.Fatalf("read back %+v; want HTTP/2 mock with %+v", got, tc.want)
+				}
+			})
+		}
+	}
+}
