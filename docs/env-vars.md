@@ -269,8 +269,9 @@ Precedence:
 2. `REPORT_FORMAT`, when it is set. `BindFlagsToViper` binds the flag
    to that name (`utils/utils.go`), and viper reads a bound variable
    before the config file.
-3. `report.format` in `keploy.yml`, then the override file beside the
-   application.
+3. `report.format` in the override file beside the application, then
+   `report.format` in `keploy.yml`. The override is merged over the
+   base file, so it wins where both set the key.
 4. `text`.
 
 `KEPLOY_REPORT_FORMAT` is not read. AutomaticEnv has no key replacer, so
@@ -422,7 +423,9 @@ startup into `config.Config.Async.Lanes`.
 ### eBPF host bpffs
 
 `KEPLOY_HOST_BPFFS` overrides the host bpffs mount path.
-`KEPLOY_HOST_BPFFS_DEV` is the next candidate before `/sys/fs/bpf`.
+`KEPLOY_HOST_BPFFS_DEV` is a non-zero decimal `st_dev` identifier for
+the host bpffs that the supervisor captured, tried before `/sys/fs/bpf`
+(`CaptureHostBPFFSDev`); a path or any non-integer value is ignored.
 `KEPLOY_ALLOW_UNPROTECTED_TRAMPOLINES=1` turns crash protection off
 and warns. The messages and the mount layout are in
 [kernel-safety.md](kernel-safety.md).
