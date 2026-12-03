@@ -970,9 +970,9 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 			}
 			// Only plain reads of now whose interval straddles zero (such as
 			// [0, 0] or [-1s, 0s]) qualify for compressed-gap sharing under the
-			// time default; future/past offset rules (e.g. [+59m, +60m] or
-			// [-2h, -1h]) are recorded as false so they are never treated as now.
-			isNow := s.Clock == nil || (s.Clock.Min <= 0 && s.Clock.Max >= 0)
+			// time default; nil offsets and future/past offset rules (e.g.
+			// [+59m, +60m] or [-2h, -1h]) fail closed as false.
+			isNow := s.Clock != nil && s.Clock.Min <= 0 && s.Clock.Max >= 0
 			if raw, ok := learn.VarPlace(learn.Leaf{Path: s.Field}, jsonBody); ok {
 				if place, err := variables.Parse(raw); err == nil {
 					if declaredClocks == nil {
