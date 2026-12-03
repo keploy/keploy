@@ -221,6 +221,22 @@ func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedMetadata_BothModes(t *te
 					if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != fieldPrefix+"x-served-by" || res.EnvNoise[0].EnvKey != "HOSTNAME" {
 						t.Fatalf("EnvNoise = %+v, want single %sx-served-by hit (and grpc-encoding stripped)", res.EnvNoise, fieldPrefix)
 					}
+					rows := res.HeadersResult
+					if isTrailer {
+						rows = res.TrailerResult
+					}
+					foundRow := false
+					for _, hr := range rows {
+						if strings.EqualFold(hr.Expected.Key, "x-served-by") {
+							foundRow = true
+							if !hr.Normal {
+								t.Fatalf("env-excused %s x-served-by row MUST have Normal=true on passing test, got %+v", loc, hr)
+							}
+						}
+					}
+					if !foundRow {
+						t.Fatalf("expected %s x-served-by row in result, got %+v", loc, rows)
+					}
 				})
 
 				// Mixed protected + non-protected metadata: ensures ApplyGRPC is
@@ -424,6 +440,132 @@ func TestMatch_ExactHeaderNoiseKey_PerTestCase_BothModes(t *testing.T) {
 						}
 					})
 				}
+			}
+		})
+	}
+}
+
+// TestMatch_ExactHeaderNoiseKey_DottedMetadata_BothModes verifies that gRPC
+// metadata lookup resolves the full metadata key after the block prefix
+// ("headers.ordinary_headers." / "trailers.") rather than the last dot
+// segment, so:
+//   - header.=request-id excuses request-id and NEVER excuses dotted metadata
+//     keys such as x-auth.request-id, session.request-id, or x.request-id;
+//   - header.=x.request.id excuses x.request.id and NEVER excuses
+//     x-auth.x.request.id or x-session-id;
+//   - WithAutoHeaderNoise(true) never excuses a dotted protected key whose last
+//     dot segment happens to match a volatile header name.
+func TestMatch_ExactHeaderNoiseKey_DottedMetadata_BothModes(t *testing.T) {
+	const (
+		uuidRec = "11111111-2222-4333-8444-555555555555"
+		uuidAct = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		uuidPat = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	)
+
+	makeResp := func(headers, trailers map[string]string) models.GrpcResp {
+		hdrMap := map[string]string{}
+		for k, v := range headers {
+			hdrMap[k] = v
+		}
+		trlMap := map[string]string{"grpc-status": "0"}
+		for k, v := range trailers {
+			trlMap[k] = v
+		}
+		return models.GrpcResp{
+			Body: models.GrpcLengthPrefixedMessage{
+				DecodedData:   `{"ok":true}`,
+				MessageLength: uint32(len(`{"ok":true}`)),
+			},
+			Headers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{":status": "200"},
+				OrdinaryHeaders: hdrMap,
+			},
+			Trailers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{},
+				OrdinaryHeaders: trlMap,
+			},
+		}
+	}
+
+	reqIDNoise := map[string][]string{
+		matcher.ExactHeaderNoiseKey("request-id"): {uuidPat},
+	}
+	dottedNoise := map[string][]string{
+		matcher.ExactHeaderNoiseKey("x.request.id"): {uuidPat},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			for _, isTrailer := range []bool{false, true} {
+				loc := "ordinary_header"
+				if isTrailer {
+					loc = "trailer"
+				}
+
+				buildPair := func(name string) (models.GrpcResp, models.GrpcResp) {
+					if isTrailer {
+						return makeResp(nil, map[string]string{name: uuidRec}), makeResp(nil, map[string]string{name: uuidAct})
+					}
+					return makeResp(map[string]string{name: uuidRec}, nil), makeResp(map[string]string{name: uuidAct}, nil)
+				}
+
+				t.Run(loc+"/exact_request-id_excuses_only_request-id", func(t *testing.T) {
+					expResp, actResp := buildPair("request-id")
+					ctrlTC := &models.TestCase{Name: "grpc-ctrl-" + loc, GrpcResp: expResp}
+					if pass, res := Match(ctrlTC, &actResp, nil, false, zap.NewNop(), false); pass {
+						t.Fatalf("control without noise MUST fail on %s request-id, res=%+v", loc, res)
+					}
+					tc := &models.TestCase{Name: "grpc-reqid-" + loc, Noise: reqIDNoise, GrpcResp: expResp}
+					if pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false); !pass {
+						t.Fatalf("ExactHeaderNoiseKey(request-id) MUST excuse %s request-id, res=%+v", loc, res)
+					}
+				})
+
+				for _, dotted := range []string{"x-auth.request-id", "session.request-id", "x.request-id"} {
+					t.Run(loc+"/exact_request-id_never_excuses_"+dotted, func(t *testing.T) {
+						expResp, actResp := buildPair(dotted)
+						ctrlTC := &models.TestCase{Name: "grpc-ctrl-" + loc + "-" + dotted, GrpcResp: expResp}
+						if pass, res := Match(ctrlTC, &actResp, nil, false, zap.NewNop(), false); pass {
+							t.Fatalf("control without noise MUST fail on %s %s, res=%+v", loc, dotted, res)
+						}
+						tc := &models.TestCase{Name: "grpc-dotted-deny-" + loc + "-" + dotted, Noise: reqIDNoise, GrpcResp: expResp}
+						if pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false); pass {
+							t.Fatalf("ExactHeaderNoiseKey(request-id) MUST fail closed on %s %s, res=%+v", loc, dotted, res)
+						}
+					})
+				}
+
+				t.Run(loc+"/exact_dotted_key_excuses_x.request.id", func(t *testing.T) {
+					expResp, actResp := buildPair("x.request.id")
+					ctrlTC := &models.TestCase{Name: "grpc-dotted-ctrl-" + loc, GrpcResp: expResp}
+					if pass, res := Match(ctrlTC, &actResp, nil, false, zap.NewNop(), false); pass {
+						t.Fatalf("control without noise MUST fail on %s x.request.id, res=%+v", loc, res)
+					}
+					tc := &models.TestCase{Name: "grpc-dotted-allow-" + loc, Noise: dottedNoise, GrpcResp: expResp}
+					if pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false); !pass {
+						t.Fatalf("ExactHeaderNoiseKey(x.request.id) MUST excuse %s x.request.id, res=%+v", loc, res)
+					}
+				})
+
+				for _, other := range []string{"x-auth.x.request.id", "x-session-id"} {
+					t.Run(loc+"/exact_dotted_key_never_excuses_"+other, func(t *testing.T) {
+						expResp, actResp := buildPair(other)
+						tc := &models.TestCase{Name: "grpc-dotted-other-" + loc + "-" + other, Noise: dottedNoise, GrpcResp: expResp}
+						if pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false); pass {
+							t.Fatalf("ExactHeaderNoiseKey(x.request.id) MUST fail closed on %s %s, res=%+v", loc, other, res)
+						}
+					})
+				}
+
+				t.Run(loc+"/auto_header_noise_never_excuses_dotted_protected_key", func(t *testing.T) {
+					expResp, actResp := buildPair("x-auth.x-request-id")
+					tc := &models.TestCase{Name: "grpc-auto-dotted-" + loc, GrpcResp: expResp}
+					if pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false, WithAutoHeaderNoise(true)); pass {
+						t.Fatalf("WithAutoHeaderNoise(true) MUST NOT excuse dotted %s x-auth.x-request-id, res=%+v", loc, res)
+					}
+				})
 			}
 		})
 	}

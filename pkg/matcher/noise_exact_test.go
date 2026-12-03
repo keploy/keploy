@@ -238,3 +238,34 @@ func TestExactHeaderNoiseKey_YAMLAndBSONRoundTrip(t *testing.T) {
 		t.Fatalf("SplitNoise after BSON round-trip = %+v, want ExactKey(x-trace)", bsonHdrNoise)
 	}
 }
+
+func TestSplitNoise_RejectsEmptyTrailingDotAndNULHeaderKeys(t *testing.T) {
+	_, hdrNoise, _ := SplitNoise(map[string][]string{
+		"header.x.":             {},
+		"header.":               {},
+		"header.   ":            {},
+		"header.\x00.x-trace":   {},
+		"header.\x00x-trace":    {},
+		"header.=\x00x-trace":   {},
+		"header":                {"", "   ", "\x00.x-trace"},
+		"header.x-valid-header": {"^ok$"},
+	}, nil)
+
+	if len(hdrNoise) != 1 {
+		t.Fatalf("SplitNoise retained invalid header entries: got %+v, want only x-valid-header", hdrNoise)
+	}
+	if pats, ok := hdrNoise["x-valid-header"]; !ok || !slices.Equal(pats, []string{"^ok$"}) {
+		t.Fatalf("SplitNoise dropped valid header entry: got %+v", hdrNoise)
+	}
+	for _, target := range []string{"Authorization", "X-Trace-Token", "X-Trace"} {
+		if key, pats, ok := HeaderNoiseEntry(target, hdrNoise); ok {
+			t.Fatalf("invalid header noise entries MUST NOT excuse %q, got key=%q pats=%v", target, key, pats)
+		}
+	}
+	if name, ok := ParseExactHeaderNoiseKey("header.=\x00x-trace"); ok || name != "" {
+		t.Fatalf("ParseExactHeaderNoiseKey accepted NUL key: (%q, %v)", name, ok)
+	}
+	if HeaderKeyCovers("Authorization", "") {
+		t.Fatalf("HeaderKeyCovers MUST NOT match empty substring key")
+	}
+}

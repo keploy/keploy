@@ -441,7 +441,10 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			if !isMetadataDiffKey(path) || keptPaths[path] || diff.missing {
 				continue
 			}
-			name := path[strings.LastIndex(path, ".")+1:]
+			name, ok := grpcMetadataName(path)
+			if !ok {
+				continue
+			}
 			row, inRow := headerRows[path], true
 			rows := result.HeadersResult
 			if strings.HasPrefix(path, "trailers.") {
@@ -1014,7 +1017,10 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		// Resolved as the HTTP matcher resolves a header's entry
 		// (CompareHeaders: matcher.SubstringKeyMatch), so one global header
 		// entry names the same headers on an HTTP and a gRPC answer.
-		name := pathParts[len(pathParts)-1]
+		name, ok := grpcMetadataName(path)
+		if !ok {
+			return "", nil, false
+		}
 		pats, found := matcher.SubstringKeyMatch(name, headerNoise)
 		if !found {
 			// The whole-section entry (noise header: [] or "*") excuses every
@@ -1026,6 +1032,28 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		return "header." + name, pats, found
 	}
 	return "", nil, false
+}
+
+// grpcMetadataName extracts the full metadata key name from a gRPC difference
+// path by stripping its exact block prefix rather than taking the last dot
+// segment, so dotted metadata names are preserved intact.
+func grpcMetadataName(path string) (string, bool) {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		name := strings.TrimPrefix(path, "headers.ordinary_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		name := strings.TrimPrefix(path, "headers.pseudo_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "trailers."):
+		name := strings.TrimPrefix(path, "trailers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers."):
+		name := strings.TrimPrefix(path, "headers.")
+		return name, name != ""
+	default:
+		return "", false
+	}
 }
 
 // grpcPatternWhy is why a noise entry with patterns does not excuse the

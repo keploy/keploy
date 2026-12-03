@@ -3,11 +3,14 @@ package http
 import (
 	"context"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/variables"
@@ -42,29 +45,85 @@ import (
 //     moments (learn.EpochTrack) and holds on one of the call's own
 //     background spans (learn.EpochOffset.HoldsIn, learn.CallSpansOf).
 
+type bgEnvMatch struct {
+	mock           *models.Mock
+	headerExcusals []envrewrite.HeaderExcusal
+	fieldExcusals  []envrewrite.FieldExcusal
+}
+
+func collectStrictExcusals(ctx context.Context, input *req, m *models.Mock, n strictNoise, but map[string]bool) ([]envrewrite.HeaderExcusal, []envrewrite.FieldExcusal) {
+	if !envrewrite.Active(ctx) || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return nil, nil
+	}
+	k := newStrictKnown(m, n, but)
+	k.envCtx = ctx
+	recPath, recQuery := recordedStrictURL(m)
+	livePath := ""
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath, liveQuery = input.url.Path, input.url.Query()
+	}
+	var absentOK func(key, recVal string) bool
+	if k.n.absent != nil {
+		absentOK = k.n.absent.AbsentOK(m)
+	}
+	_, pathExc := k.pathDiffsWithExcusals(recPath, livePath)
+	_, queryExc := k.queryDiffsWithExcusals(recQuery, liveQuery)
+	_, hdrExc := k.headerDiffsWithExcusals(m.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
+	_, bodyExc := k.bodyDiffsWithExcusals(m.Spec.HTTPReq, input)
+	var fieldExc []envrewrite.FieldExcusal
+	fieldExc = append(fieldExc, pathExc...)
+	fieldExc = append(fieldExc, queryExc...)
+	fieldExc = append(fieldExc, bodyExc...)
+	return hdrExc, fieldExc
+}
+
 // markBackground marks report Background when the call (input) is the same
 // request as one of the HTTP background recordings of the set it was marked
 // in (mark: integrations.BackgroundRecordingsAt). heldDb is the call's held
 // store (for round-scoped declared clock rules when !restaged), and mockDb is
 // the underlying store that serves round-scoped background recordings and
-// bound values. It changes nothing else of the report.
+// bound values. When the match relies on admission env rewrites, the matching
+// recording's excusals are attached so the classification is explicitly visible;
+// otherwise nothing else of the report is changed.
 func (h *HTTP) markBackground(ctx context.Context, report *models.MockMismatchReport, input *req, heldDb, mockDb integrations.MockMemDb, mark integrations.CallRound, restaged bool, headerNoise, bodyNoise map[string][]string, urlNoise []string) {
 	if report == nil || input == nil {
 		return
 	}
-	if ok, bound := h.backgroundCall(ctx, input, heldDb, mockDb, mark, restaged, headerNoise, bodyNoise, urlNoise); ok {
-		report.Background, report.BackgroundBound = true, bound
+	ok, bound, envMatch := h.backgroundCall(ctx, input, heldDb, mockDb, mark, restaged, headerNoise, bodyNoise, urlNoise)
+	if !ok {
+		return
+	}
+	report.Background, report.BackgroundBound = true, bound
+	if envMatch == nil || envMatch.mock == nil {
+		return
+	}
+	exc := envrewrite.BuildFieldExcusalReport(mismatch.ProtocolHTTP, report.ActualSummary, report.Destination, envMatch.mock.Name, envMatch.headerExcusals, envMatch.fieldExcusals)
+	if exc == nil {
+		return
+	}
+	report.ClosestMock = envMatch.mock.Name
+	report.FieldDiffs = nil
+	report.Differs = exc.Differs
+	report.FieldReasons = exc.FieldReasons
+	report.Diff = exc.Diff
+	if envMatch.mock.Name != "" {
+		report.NextSteps = "Matched background recording " + envMatch.mock.Name + " modulo env rewrites; counts against no test."
+	} else {
+		report.NextSteps = "Matched a background recording modulo env rewrites; counts against no test."
 	}
 }
 
 // backgroundCall reports whether input is the same request as one of the HTTP
 // background recordings of the set it was marked in (mark), read any way the
 // comment above says, and, when it is so only by values its test bound, the
-// places that differ by them; false where the store hands none.
-func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb integrations.MockMemDb, mark integrations.CallRound, restaged bool, headerNoise, bodyNoise map[string][]string, urlNoise []string) (bool, []models.BackgroundBinding) {
+// places that differ by them; when env rewrites are active, a recording that
+// matches without env rewrites is preferred, and otherwise envMatch carries
+// the matching recording's excusals. Returns false where the store hands none.
+func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb integrations.MockMemDb, mark integrations.CallRound, restaged bool, headerNoise, bodyNoise map[string][]string, urlNoise []string) (bool, []models.BackgroundBinding, *bgEnvMatch) {
 	recs := integrations.BackgroundRecordingsAt(mockDb, mark, models.HTTP)
 	if len(recs) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	live := liveDestination(ctx, input)
 	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise)
@@ -83,6 +142,8 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 		bgSpans = spans
 	}
 
+	envActive := envrewrite.Active(ctx)
+	var envMatched *bgEnvMatch
 	firstDiffs := make([][]strictField, len(recs))
 	anyCandidate := false
 	for i, r := range recs {
@@ -90,18 +151,36 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 			continue
 		}
 		diffs := strictDiff(ctx, input, live, r.Mock, n)
-		if len(diffs) == 0 {
-			return true, nil
+		matched := len(diffs) == 0
+		if !matched && bgSpans != nil && allClockDiffs(diffs) && len(strictDiffWith(ctx, input, live, r.Mock, n, nil, bgSpans)) == 0 {
+			matched = true
 		}
-		if bgSpans != nil && allClockDiffs(diffs) && len(strictDiffWith(ctx, input, live, r.Mock, n, nil, bgSpans)) == 0 {
-			return true, nil
+		if matched {
+			if !envActive {
+				return true, nil, nil
+			}
+			he, fe := collectStrictExcusals(ctx, input, r.Mock, n, nil)
+			if len(he) == 0 && len(fe) == 0 {
+				return true, nil, nil
+			}
+			if envMatched == nil {
+				envMatched = &bgEnvMatch{
+					mock:           r.Mock,
+					headerExcusals: he,
+					fieldExcusals:  fe,
+				}
+			}
+			continue
 		}
 		firstDiffs[i] = diffs
 		anyCandidate = true
 	}
+	if envMatched != nil {
+		return true, nil, envMatched
+	}
 
 	if !anyCandidate || input.url == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	liveLeaves := bgLeavesOf(liveParts(ctx, input), n)
 	cachedRecLeaves := make([]*bgLeaves, len(recs))
@@ -115,6 +194,7 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 
 	if bv := integrations.BoundValuesAt(mockDb, mark); bv != nil {
 		own := bgHeldBy(bv.Own(), "")
+		var envBound []models.BackgroundBinding
 		for i, r := range recs {
 			if len(firstDiffs[i]) == 0 {
 				continue
@@ -126,25 +206,58 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 			if len(held) == 0 {
 				continue
 			}
-			if bound, ok := bgBoundOnly(ctx, r.Mock, input, live, n, firstDiffs[i], leavesOf(i), liveLeaves, held, bgSpans); ok {
-				return true, bound
+			if bound, but, ok := bgBoundOnly(ctx, r.Mock, input, live, n, firstDiffs[i], leavesOf(i), liveLeaves, held, bgSpans); ok {
+				if !envActive {
+					return true, bound, nil
+				}
+				he, fe := collectStrictExcusals(ctx, input, r.Mock, n, but)
+				if len(he) == 0 && len(fe) == 0 {
+					return true, bound, nil
+				}
+				if envMatched == nil {
+					envBound = bound
+					envMatched = &bgEnvMatch{
+						mock:           r.Mock,
+						headerExcusals: he,
+						fieldExcusals:  fe,
+					}
+				}
 			}
+		}
+		if envMatched != nil {
+			return true, envBound, envMatched
 		}
 	}
 
 	if bgSpans == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	tried := map[string]bool{}
 	for i := range recs {
 		if len(firstDiffs[i]) == 0 {
 			continue
 		}
-		if bgEpochsTrack(ctx, i, recs, input, live, n, firstDiffs[i], leavesOf, liveLeaves, bgSpans, tried) {
-			return true, nil
+		if but, ok := bgEpochsTrack(ctx, i, recs, input, live, n, firstDiffs[i], leavesOf, liveLeaves, bgSpans, tried); ok {
+			if !envActive {
+				return true, nil, nil
+			}
+			he, fe := collectStrictExcusals(ctx, input, recs[i].Mock, n, but)
+			if len(he) == 0 && len(fe) == 0 {
+				return true, nil, nil
+			}
+			if envMatched == nil {
+				envMatched = &bgEnvMatch{
+					mock:           recs[i].Mock,
+					headerExcusals: he,
+					fieldExcusals:  fe,
+				}
+			}
 		}
 	}
-	return false, nil
+	if envMatched != nil {
+		return true, nil, envMatched
+	}
+	return false, nil, nil
 }
 
 // bgSameShape is a cheap O(1) pre-filter before strictDiff: m must be a valid
@@ -431,10 +544,10 @@ func bgMadeAt(ended []variables.Binding, mocks []string) []variables.Binding {
 // but at named text leaves where m holds the recorded value of one of held
 // and input holds that binding's live value; returning each such place and
 // its binding.
-func bgBoundOnly(ctx context.Context, m *models.Mock, input *req, live destination, n strictNoise, diffs []strictField, recLeaves, liveLeaves bgLeaves, held []bgHeldBinding, bgSpans []learn.Span) ([]models.BackgroundBinding, bool) {
+func bgBoundOnly(ctx context.Context, m *models.Mock, input *req, live destination, n strictNoise, diffs []strictField, recLeaves, liveLeaves bgLeaves, held []bgHeldBinding, bgSpans []learn.Span) ([]models.BackgroundBinding, map[string]bool, bool) {
 	places, ok := differingHTTPPlaces(m, input, diffs, recLeaves, liveLeaves, n, bgLeafTextOnly)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	but := make(map[string]bool, len(places))
 	bound := make([]models.BackgroundBinding, 0, len(places))
@@ -442,14 +555,14 @@ func bgBoundOnly(ctx context.Context, m *models.Mock, input *req, live destinati
 		recorded, rok := bgRecordedLeafValue(m, recLeaves, p, bgLeafTextOnly)
 		ll, lok := liveLeaves.leafAt(p, bgLeafTextOnly)
 		if !rok || !lok {
-			return nil, false
+			return nil, nil, false
 		}
 		b, ok := bgBoundTo(held, recorded, ll.Value)
 		if !ok {
 			b, ok = bgWordsBoundTo(held, recorded, ll.Value)
 		}
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 		but[p] = true
 		bound = append(bound, models.BackgroundBinding{
@@ -462,9 +575,9 @@ func bgBoundOnly(ctx context.Context, m *models.Mock, input *req, live destinati
 		})
 	}
 	if len(strictDiffWith(ctx, input, live, m, n, but, bgSpans)) != 0 {
-		return nil, false
+		return nil, nil, false
 	}
-	return bound, true
+	return bound, but, true
 }
 
 // bgBoundTo returns the first whole-value binding in held whose Recorded
@@ -637,21 +750,21 @@ func bgWordsAlike(recorded, value string) (rec, live []string, ok bool) {
 // and each such leaf is a bare epoch read of the application's clock:
 // learn.EpochTrack learns it over those recordings and the call's value
 // holds on one of spans.
-func bgEpochsTrack(ctx context.Context, rIdx int, recs []models.BackgroundRecording, input *req, live destination, n strictNoise, diffs []strictField, leavesOf func(int) bgLeaves, liveLeaves bgLeaves, spans []learn.Span, tried map[string]bool) bool {
+func bgEpochsTrack(ctx context.Context, rIdx int, recs []models.BackgroundRecording, input *req, live destination, n strictNoise, diffs []strictField, leavesOf func(int) bgLeaves, liveLeaves bgLeaves, spans []learn.Span, tried map[string]bool) (map[string]bool, bool) {
 	places, ok := differingHTTPPlaces(recs[rIdx].Mock, input, diffs, leavesOf(rIdx), liveLeaves, n, bgLeafTextOrNumber)
 	if !ok {
-		return false
+		return nil, false
 	}
 	key := strings.Join(places, "\x00")
 	if tried[key] {
-		return false
+		return nil, false
 	}
 	but := make(map[string]bool, len(places))
 	for _, p := range places {
 		but[p] = true
 	}
 	if len(strictDiffWith(ctx, input, live, recs[rIdx].Mock, n, but, spans)) != 0 {
-		return false
+		return nil, false
 	}
 	tried[key] = true
 	groupIdx := make([]int, 0, len(recs))
@@ -673,7 +786,7 @@ func bgEpochsTrack(ctx context.Context, rIdx int, recs []models.BackgroundRecord
 		for _, j := range groupIdx {
 			qv, ok := bgRecordedLeafValue(recs[j].Mock, leavesOf(j), p, bgLeafTextOrNumber)
 			if !ok {
-				return false
+				return nil, false
 			}
 			reads = append(reads, learn.EpochRead{
 				Value: qv,
@@ -682,8 +795,8 @@ func bgEpochsTrack(ctx context.Context, rIdx int, recs []models.BackgroundRecord
 		}
 		off, ok := learn.EpochTrack(reads)
 		if !ok || !off.HoldsIn(lv.Value, spans) {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return but, true
 }

@@ -34,7 +34,7 @@ func ParseExactHeaderNoiseKey(key string) (name string, ok bool) {
 		return "", false
 	}
 	name = strings.ToLower(strings.TrimSpace(key[len(ExactHeaderNoisePrefix):]))
-	if name == "" {
+	if name == "" || strings.Contains(name, "\x00") {
 		return "", false
 	}
 	return name, true
@@ -85,7 +85,10 @@ func HeaderKeyCovers(name, key string) bool {
 
 func headerKeyCovers(nameLower, key string) bool {
 	if p, ok := strings.CutPrefix(key, ExactKeyPrefix); ok {
-		return nameLower == strings.ToLower(p)
+		return p != "" && nameLower == strings.ToLower(p)
+	}
+	if key == "" {
+		return false
 	}
 	return strings.Contains(nameLower, strings.ToLower(key))
 }

@@ -8,12 +8,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -976,5 +979,160 @@ func TestDecodeHTTP_BackgroundMissMark_RoundScoped(t *testing.T) {
 	r = missReportWithCtx(t, context.Background(), dbOther, addr, healthRaw, models.OutgoingOptions{})
 	if r.Background || !r.CountsAgainstTest() {
 		t.Fatalf("call marked in set 1 (without health poll) got Background=%v; want false", r.Background)
+	}
+}
+
+func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing.T) {
+	envrewrite.Register(stubFieldExcusalMatcher{}, nil)
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+	const addr, host = "127.0.0.1:8200", "worker.local:8200"
+	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	rewrites := []models.EnvRewrite{
+		{Key: "POD_NAME", Recorded: "pod-rec-zz", Replayed: "pod-rep-zz", Kind: models.EnvRewriteKindPod},
+	}
+	secrets := []string{"pod-rec-zz", "pod-rep-zz"}
+
+	cases := []struct {
+		name         string
+		mockName     string
+		rec          *models.Mock
+		liveRaw      string
+		wantDiffers  []string
+		wantFieldKey string
+	}{
+		{
+			name:         "body",
+			mockName:     "worker-poll-body",
+			rec:          httpMockAt("worker-poll-body", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at),
+			liveRaw:      rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`),
+			wantDiffers:  []string{"body"},
+			wantFieldKey: "body",
+		},
+		{
+			name:         "query",
+			mockName:     "worker-poll-query",
+			rec:          httpMockAt("worker-poll-query", "GET", host, "/v1/poll?pod=pod-rec-zz", nil, "", at),
+			liveRaw:      rawHTTP("GET", host, "/v1/poll?pod=pod-rep-zz", nil, ""),
+			wantDiffers:  []string{"query.pod"},
+			wantFieldKey: "query.pod",
+		},
+		{
+			name:         "header",
+			mockName:     "worker-poll-header",
+			rec:          httpMockAt("worker-poll-header", "GET", host, "/v1/poll", map[string]string{"X-Pod-Name": "pod-rec-zz"}, "", at),
+			liveRaw:      rawHTTP("GET", host, "/v1/poll", map[string]string{"X-Pod-Name": "pod-rep-zz"}, ""),
+			wantDiffers:  []string{"header.x-pod-name"},
+			wantFieldKey: "header.x-pod-name",
+		},
+		{
+			name:         "path",
+			mockName:     "worker-poll-path",
+			rec:          httpMockAt("worker-poll-path", "GET", host, "/v1/nodes/pod-rec-zz/health", nil, "", at),
+			liveRaw:      rawHTTP("GET", host, "/v1/nodes/pod-rep-zz/health", nil, ""),
+			wantDiffers:  []string{"path"},
+			wantFieldKey: "path",
+		},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=unset"
+		if proven == "1" {
+			mode = "proven=1"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					db := &bgTestDb{
+						mockMemDb: &mockMemDb{},
+						recs:      []models.BackgroundRecording{{Mock: tc.rec, From: at.Add(-5 * time.Second)}},
+					}
+
+					// Without env rewrites: must NOT be marked Background and must count against the test.
+					noEnv := missReportWithCtx(t, context.Background(), db, addr, tc.liveRaw, models.OutgoingOptions{})
+					if noEnv.Background || !noEnv.CountsAgainstTest() {
+						t.Fatalf("without rewrites got Background=%v CountsAgainstTest=%v; want false/true", noEnv.Background, noEnv.CountsAgainstTest())
+					}
+
+					// With env rewrites: marked Background AND explicitly reports the env excusals.
+					envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+					withEnv := missReportWithCtx(t, envCtx, db, addr, tc.liveRaw, models.OutgoingOptions{})
+					if !withEnv.Background || withEnv.CountsAgainstTest() {
+						t.Fatalf("with rewrites got Background=%v CountsAgainstTest=%v; want true/false", withEnv.Background, withEnv.CountsAgainstTest())
+					}
+					if withEnv.ClosestMock != tc.mockName {
+						t.Fatalf("ClosestMock = %q, want %q", withEnv.ClosestMock, tc.mockName)
+					}
+					if len(withEnv.FieldDiffs) != 0 {
+						t.Fatalf("FieldDiffs = %+v, want nil/empty", withEnv.FieldDiffs)
+					}
+					if !slices.Equal(withEnv.Differs, tc.wantDiffers) {
+						t.Fatalf("Differs = %v, want %v", withEnv.Differs, tc.wantDiffers)
+					}
+					reasons := fieldReasonMap(withEnv)
+					if why := reasons[tc.wantFieldKey]; !strings.Contains(why, "POD_NAME") {
+						t.Fatalf("FieldReasons[%q] = %q (all=%+v), want POD_NAME", tc.wantFieldKey, why, withEnv.FieldReasons)
+					}
+					if withEnv.Diff == "" {
+						t.Fatalf("Diff must be non-empty on env-rewrite background miss")
+					}
+					wantNext := "Matched background recording " + tc.mockName + " modulo env rewrites; counts against no test."
+					if withEnv.NextSteps != wantNext {
+						t.Fatalf("NextSteps = %q, want %q", withEnv.NextSteps, wantNext)
+					}
+					assertNoSecretValues(t, withEnv, secrets)
+				})
+			}
+
+			t.Run("byte_equal_preferred_over_env_equal", func(t *testing.T) {
+				envRec := httpMockAt("worker-poll-env", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
+				exactRec := httpMockAt("worker-poll-exact", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`, at.Add(time.Second))
+				liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
+
+				// Put the env-equal candidate FIRST to prove the byte-equal candidate is preferred.
+				db := &bgTestDb{
+					mockMemDb: &mockMemDb{},
+					recs: []models.BackgroundRecording{
+						{Mock: envRec, From: at.Add(-5 * time.Second)},
+						{Mock: exactRec, From: at.Add(-4 * time.Second)},
+					},
+				}
+				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+				if !r.Background || r.CountsAgainstTest() {
+					t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+				}
+				if r.ClosestMock != "" || len(r.Differs) != 0 || len(r.FieldReasons) != 0 || r.Diff != "" {
+					t.Fatalf("byte-equal background candidate MUST leave excusals empty, got ClosestMock=%q Differs=%v FieldReasons=%+v Diff=%q", r.ClosestMock, r.Differs, r.FieldReasons, r.Diff)
+				}
+			})
+
+			t.Run("clears_stale_field_diffs_and_handles_unnamed_mock", func(t *testing.T) {
+				otherMock := httpMockAt("unrelated-put", "PUT", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"completely-different"}`, at)
+				bgRec := httpMockAt("", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rec-zz"}`, at)
+				liveRaw := rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, `{"pod":"pod-rep-zz"}`)
+				db := &bgTestDb{
+					mockMemDb: &mockMemDb{mocks: []*models.Mock{otherMock}},
+					recs:      []models.BackgroundRecording{{Mock: bgRec, From: at.Add(-5 * time.Second)}},
+				}
+				envCtx := models.WithEnvRewrites(context.Background(), rewrites)
+				r := missReportWithCtx(t, envCtx, db, addr, liveRaw, models.OutgoingOptions{})
+				if !r.Background || r.CountsAgainstTest() {
+					t.Fatalf("got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+				}
+				if len(r.FieldDiffs) != 0 {
+					t.Fatalf("stale FieldDiffs MUST be cleared on env background match, got %+v", r.FieldDiffs)
+				}
+				if !slices.Equal(r.Differs, []string{"body"}) {
+					t.Fatalf("Differs = %v, want [body]", r.Differs)
+				}
+				wantNext := "Matched a background recording modulo env rewrites; counts against no test."
+				if r.NextSteps != wantNext {
+					t.Fatalf("NextSteps = %q, want %q", r.NextSteps, wantNext)
+				}
+			})
+		})
 	}
 }
