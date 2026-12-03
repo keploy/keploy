@@ -75,8 +75,10 @@ func TestHTTPTwoUUID4OfOneCallCollapsedIsRefused(t *testing.T) {
 		}), 1))
 	db := &varDb{perTest: []*models.Mock{m}}
 	db.table.Start(nil)
-	if ok, got, _ := matchVar(t, newHTTP(), db, liveReq("POST", "http://store/apps", `{"id":"`+guardLiveX+`","auditId":"`+guardLiveX+`"}`)); ok {
+	if ok, got, diag := matchVar(t, newHTTP(), db, liveReq("POST", "http://store/apps", `{"id":"`+guardLiveX+`","auditId":"`+guardLiveX+`"}`)); ok {
 		t.Errorf("one live id %s bound to two minted ids of one call (%s)", guardLiveX, got.Name)
+	} else if diag != nil && diag.variable != nil && strings.Contains(diag.variable.next, "keploy bug") {
+		t.Errorf("same-call uuid4 collapse reported as keploy bug: %q", diag.variable.next)
 	}
 	db2 := &varDb{perTest: []*models.Mock{guardStore(at(varMock("mock-create", "POST", "http://store/apps", `{"id":"`+guardRecA+`","auditId":"`+guardRecB+`"}`, 201, `{"ok":true}`,
 		models.MockVariables{
@@ -87,6 +89,40 @@ func TestHTTPTwoUUID4OfOneCallCollapsedIsRefused(t *testing.T) {
 	if ok, _, diag := matchVar(t, newHTTP(), db2, liveReq("POST", "http://store/apps", `{"id":"`+guardLiveX+`","auditId":"`+guardLiveY+`"}`)); !ok {
 		t.Fatalf("control: two distinct fresh ids were refused: %+v", diag)
 	}
+
+	// Same-call canonical case-variant collapse (bind + bind) and bind + echo
+	// collapse: TwoValues sees distinct strings or skips Echo, so takenOrder
+	// inside holdVariables must refuse mock-create-case before selection,
+	// letting a later valid candidate answer instead of selecting and failing
+	// in BindAll.
+	t.Run("same_call_case_variant_and_bind_echo_collapse_refused_via_takenOrder", func(t *testing.T) {
+		mCase := guardStore(at(varMock("mock-create-case", "POST", "http://store/apps", `{"id":"`+guardRecA+`","auditId":"`+guardRecB+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{
+				"appId":   {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4},
+				"auditId": {Recorded: guardRecB, Bind: "body.auditId", Format: models.VariableFormatUUID4},
+			}), 1))
+		mFallback := guardStore(at(varMock("mock-create-fallback", "POST", "http://store/apps", `{"id":"`+guardRecA+`","auditId":"`+guardRecA+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{
+				"appId":   {Recorded: guardRecA, Bind: "body.id"},
+				"auditId": {Recorded: guardRecA, Bind: "body.auditId"},
+			}), 2))
+		dbCase := &varDb{perTest: []*models.Mock{mCase, mFallback}}
+		dbCase.table.Start(nil)
+		if ok, got, diag := matchVar(t, newHTTP(), dbCase, liveReq("POST", "http://store/apps", `{"id":"`+guardLiveX+`","auditId":"`+strings.ToUpper(guardLiveX)+`"}`)); !ok || got == nil || got.Name != "mock-create-fallback" {
+			t.Errorf("case-variant same-call uuid4 collapse: ok=%v got=%v diag=%+v; want mock-create-case rejected in holdVariables so mock-create-fallback answers", ok, got, diag)
+		}
+
+		mEcho := guardStore(at(varMock("mock-create-echo", "POST", "http://store/apps", `{"id":"`+guardRecA+`","echoId":"`+guardRecB+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{
+				"appId":  {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4},
+				"echoId": {Recorded: guardRecB, Bind: "body.echoId", Echo: true, Format: models.VariableFormatUUID4},
+			}), 1))
+		dbEcho := &varDb{perTest: []*models.Mock{mEcho}}
+		dbEcho.table.Start(nil)
+		if ok, got, _ := matchVar(t, newHTTP(), dbEcho, liveReq("POST", "http://store/apps", `{"id":"`+guardLiveX+`","echoId":"`+guardLiveX+`"}`)); ok {
+			t.Errorf("bind+echo same-call uuid4 collapse was served by %s", got.Name)
+		}
+	})
 }
 
 // Collapsing a whole uuid4 entity onto another entity bound by words must be
@@ -484,7 +520,140 @@ func TestHTTPServeVariablesBy_NonRaceMintedRefusalIsFinalWithoutSpin(t *testing.
 			}
 			if problem == nil {
 				t.Errorf("serveVariablesBy returned nil problem for non-race refusal %s", tc.name)
+			} else if tc.name == "own_bad_shape" {
+				if !strings.Contains(problem.next, "keploy bug") {
+					t.Errorf("own_bad_shape disagreement next = %q; want keploy bug wording", problem.next)
+				}
+			} else {
+				if strings.Contains(problem.next, "keploy bug") {
+					t.Errorf("%s reported as keploy bug instead of app reuse: next=%q", tc.name, problem.next)
+				}
+				if !strings.Contains(problem.why, "minted value reused:") {
+					t.Errorf("%s why = %q; want minted value reused wording", tc.name, problem.why)
+				}
 			}
 		})
+	}
+}
+
+type servedLearnDb struct {
+	learnDb
+	table variables.Table
+}
+
+func (d *servedLearnDb) Variables() *variables.Table { return &d.table }
+
+// Served v4 UUIDs must be noted across every HTTP serve path — learned-noise
+// matches (learnedMatch), once-chain next matches (chainNext), and response
+// headers (Location) — while diagnostic non-consuming reads (ownCall) must not
+// note unserved ids.
+func TestHTTPServedUUIDs_LearnedNoiseChainNextHeaderAndDiagnosticSafety(t *testing.T) {
+	t.Run("learnedMatch notes served UUID", func(t *testing.T) {
+		h, n, _ := learnOn(t)
+		list := learnRecorded("mock-list", 0, "GET", "/apps", "", map[string]string{"X-Trace": "t1"}, `{"apps":[{"id":"`+guardSeeded+`","name":"seeded"}]}`)
+		list.Spec.ReqBodyNoise = map[string][]string{"header.x-trace": {}}
+		create := learnRecorded("mock-create", time.Second, "POST", "/apps", `{"id":"`+guardRecA+`","name":"new"}`, nil, `{"ok":true}`)
+		create.Spec.Variables = models.MockVariables{"appId": {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4}}
+		db := &servedLearnDb{learnDb: learnDb{perTest: []*models.Mock{list, create}}}
+		db.table.Start(nil)
+
+		served, err := h.learnedMatch(t.Context(), live("GET", "/apps", "", map[string]string{"X-Trace": "t9"}), db, n, models.OutgoingOptions{})
+		if err != nil || served == nil || served.Name != "mock-list" {
+			t.Fatalf("learnedMatch: served=%v err=%v; want mock-list", served, err)
+		}
+		if ok, got, _, err := h.match(t.Context(), live("POST", "/apps", `{"id":"`+guardSeeded+`","name":"new"}`, nil), db, nil, nil, nil, true, false, false, true, true); err != nil || ok {
+			t.Errorf("learnedMatch served id reused: ok=%v got=%v err=%v; want refused", ok, got, err)
+		}
+	})
+
+	t.Run("chainNext notes served UUID", func(t *testing.T) {
+		h, _, _ := learnOn(t)
+		nextMock := learnRecorded("mock-next", 0, "GET", "/poll", "", nil, `{"id":"`+guardSeeded+`"}`)
+		create := learnRecorded("mock-create", time.Second, "POST", "/apps", `{"id":"`+guardRecA+`"}`, nil, `{"ok":true}`)
+		create.Spec.Variables = models.MockVariables{"appId": {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4}}
+		db := &servedLearnDb{learnDb: learnDb{perTest: []*models.Mock{nextMock, create}}}
+		db.table.Start(nil)
+
+		served, err := h.chainNext(t.Context(), live("GET", "/poll", "", nil), db, chainCall{next: "mock-next", series: "s1"}, h.newStrictNoise(nil, nil, nil), func() bool { return false })
+		if err != nil || served == nil || served.Name != "mock-next" {
+			t.Fatalf("chainNext: served=%v err=%v; want mock-next", served, err)
+		}
+		if ok, got, _, err := h.match(t.Context(), live("POST", "/apps", `{"id":"`+guardSeeded+`"}`, nil), db, nil, nil, nil, true, false, false, true, true); err != nil || ok {
+			t.Errorf("chainNext served id reused: ok=%v got=%v err=%v; want refused", ok, got, err)
+		}
+	})
+
+	t.Run("Location response header notes served UUID", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		verifyOff(t)
+		redir := guardStore(at(varMock("mock-redirect", "POST", "http://store/redirect", "", 302, "", nil), 1))
+		redir.Spec.HTTPResp.Header = map[string]string{"Location": "http://store/apps/" + guardSeeded}
+		create := guardStore(at(varMock("mock-create", "POST", "http://store/apps", `{"id":"`+guardRecA+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{"appId": {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4}}), 2))
+		db := &varDb{perTest: []*models.Mock{redir, create}}
+		db.table.Start(nil)
+		h := newHTTP()
+		if ok, got, diag := matchVar(t, h, db, liveReq("POST", "http://store/redirect", "")); !ok || got == nil || got.Name != "mock-redirect" {
+			t.Fatalf("redirect: ok=%v got=%v diag=%+v", ok, got, diag)
+		}
+		ok, got, diag := matchVar(t, h, db, liveReq("POST", "http://store/apps", `{"id":"`+guardSeeded+`"}`))
+		if ok {
+			t.Errorf("Location header UUID reused: served by %s", got.Name)
+		}
+		wantProblem(t, ok, diag, "mock-redirect")
+	})
+
+	t.Run("diagnostic answeredMatch read does not note unserved UUID", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		verifyOff(t)
+		list := guardStore(at(varMock("mock-list", "GET", "http://store/apps", "", 200, `{"id":"`+guardSeeded+`"}`, nil), 1))
+		db := &varDb{perTest: []*models.Mock{list}}
+		db.table.Start(nil)
+		h := newHTTP()
+		if !h.answeredMatch(t.Context(), liveReq("GET", "http://store/apps", ""), db, nil, nil, nil, true, false, false, true)([]*models.Mock{list}) {
+			t.Fatal("answeredMatch returned false for exact matching mock")
+		}
+		b := variables.Binding{Name: "appId", Value: guardSeeded, Recorded: guardRecA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, _ := db.table.MintedWhy(b, nil); why != "" {
+			t.Errorf("diagnostic answeredMatch noted unserved UUID into table: %q", why)
+		}
+	})
+}
+
+// Day-wrapping clock reads, recordings with zero ReqTimestampMock, and
+// look-back cutoffs older than 2 minutes before ReqTimestampMock must never
+// qualify as plain reads of now under timeForm=true.
+func TestHTTPClockGap_DayZeroCallTimeAndLookbackBounds(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	verifyOff(t)
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	const recNow, recCut, live = "1796205600", "1796205300", "1796210000"
+
+	mDay := guardStore(varMock("mock-day", "POST", "http://store/day", `{"t":"10:00:00"}`, 201, `{"ok":true}`, nil))
+	mDay.Spec.ReqTimestampMock = t0
+	if isPlainNowClock(mDay, "body.t", []models.ClockRead{{At: t0, Res: time.Second, Day: true}}, nil) {
+		t.Errorf("day-wrapping clock read counted as plain read of now")
+	}
+
+	mNoCallAt := guardStore(varMock("mock-notime", "POST", "http://store/notime", `{"t":`+recNow+`}`, 201, `{"ok":true}`, nil))
+	if isPlainNowClock(mNoCallAt, "body.t", []models.ClockRead{{At: t0, Res: time.Second}}, nil) {
+		t.Errorf("recording with zero ReqTimestampMock counted as plain read of now")
+	}
+
+	// End-to-end look-back cutoff (5m before callAt) collapsed onto createdAt must be refused even under timeForm=true.
+	mCreate := guardStore(varMock("mock-create", "POST", "http://store/items", `{"createdAt":`+recNow+`}`, 201, `{"ok":true}`,
+		models.MockVariables{"createdAt": {Recorded: recNow, Bind: "body.createdAt", Clock: []models.ClockRead{{At: t0, Res: time.Second}}}}))
+	mCutoff := guardStore(varMock("mock-cutoff", "POST", "http://store/cutoff", `{"since":`+recCut+`}`, 201, `{"ok":true}`,
+		models.MockVariables{"since": {Recorded: recCut, Bind: "body.since", Clock: []models.ClockRead{{At: t0.Add(-5 * time.Minute), Res: time.Second}}}}))
+	mCreate.Spec.ReqTimestampMock, mCreate.Spec.ResTimestampMock = t0, t0.Add(time.Millisecond)
+	mCutoff.Spec.ReqTimestampMock, mCutoff.Spec.ResTimestampMock = t0.Add(2*time.Second), t0.Add(2*time.Second+time.Millisecond)
+	db := timedVarDb{varDb: &varDb{perTest: []*models.Mock{mCreate, mCutoff}}, timeForm: true}
+	db.table.Start(nil)
+	h := newHTTP()
+	if ok, _, _, err := h.match(t.Context(), liveReq("POST", "http://store/items", `{"createdAt":`+live+`}`), db, nil, nil, nil, true, false, false, true, true); err != nil || !ok {
+		t.Fatalf("create: ok=%v err=%v", ok, err)
+	}
+	if ok, got, _, err := h.match(t.Context(), liveReq("POST", "http://store/cutoff", `{"since":`+live+`}`), db, nil, nil, nil, true, false, false, true, true); err != nil || ok {
+		t.Errorf("5m look-back cutoff collapsed onto createdAt was accepted by %v (ok=%v err=%v)", got, ok, err)
 	}
 }

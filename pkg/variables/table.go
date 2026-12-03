@@ -93,12 +93,17 @@ type Table struct {
 	// replay process, one run, so it holds at most one entry per call of the
 	// run that made an id.
 	minted map[string]Binding
-	// served are canonical RFC 4122 v4 UUID literals (lowercased) seen in
-	// mock responses served earlier in the run, mapped to the first mock name
-	// that served each one (NoteServedUUIDs). Shared via ReadRunOf like
-	// minted: a freshly minted uuid4 bind must never reuse an existing id the
-	// replay itself handed to the application earlier.
+	// served are canonical RFC 4122 v4 UUID literals (lowercased 8-4-4-4-12)
+	// seen in mock responses served earlier in the run, mapped to the first
+	// mock name that served each one (NoteServedUUIDs / NoteServedSpec). Shared
+	// via ReadRunOf like minted: a freshly minted uuid4 or uuid4-base64 bind
+	// must never reuse an existing id the replay itself handed to the
+	// application earlier.
 	served map[string]string
+	// givenUUIDs remembers canonical v4 UUIDs passed as test givens in any
+	// scope of the run (including ended scopes), so a later test's freshly
+	// minted uuid4 or uuid4-base64 bind cannot reuse a prior test's given id.
+	givenUUIDs map[string]Binding
 }
 
 // endedScope is an ended scope's own bindings (Own as it ended), by name,
@@ -261,7 +266,7 @@ func (t *Table) Bind(b Binding) (Binding, bool) {
 	if with, ok := collides(inForce, beside, b, nil); ok {
 		return with, false
 	}
-	if with, bad := mintedBeside(t.mintedOf(from), inForce, beside, t.servedOf(from), b, nil); bad {
+	if with, bad := mintedBeside(t.mintedOf(from), inForce, beside, t.servedOf(from), t.givenUUIDsOf(from), b, nil); bad {
 		return with, false
 	}
 	t.put(b)
@@ -289,34 +294,55 @@ func (t *Table) servedOf(from *Table) map[string]string {
 	return t.served
 }
 
-// NoteServedUUIDs records every canonical RFC 4122 v4 UUID literal found in
-// text (the answer a replay served for mockName) so a later freshly minted
-// uuid4 variable cannot bind to an existing id the replay itself handed the
-// application. Safe for concurrent use; a nil Table is a no-op.
+// givenUUIDsOf returns the canonical v4 UUID givens seen across the run on t
+// and, if present, from. t is locked (lock), with from.
+func (t *Table) givenUUIDsOf(from *Table) [2]map[string]Binding {
+	if from != nil {
+		return [2]map[string]Binding{from.givenUUIDs, t.givenUUIDs}
+	}
+	return [2]map[string]Binding{t.givenUUIDs, nil}
+}
+
+func (t *Table) rememberGivenUUID(b Binding) {
+	if canon, ok := models.CanonicalUUIDv4(b.Value); ok {
+		if t.givenUUIDs == nil {
+			t.givenUUIDs = make(map[string]Binding)
+		}
+		if _, had := t.givenUUIDs[canon]; !had {
+			t.givenUUIDs[canon] = b
+		}
+	}
+}
+
+// NoteServedUUIDs records every RFC 4122 v4 UUID found in text (dashed in any
+// case, behind percent-escapes, or MongoDB Extended JSON $binary subtype "04")
+// as served by mockName so a later freshly minted uuid4 or uuid4-base64
+// variable cannot reuse it. Safe for concurrent use; a nil Table is a no-op.
 func (t *Table) NoteServedUUIDs(mockName, text string) {
-	if t == nil || mockName == "" || len(text) < 36 {
+	if t == nil || mockName == "" || len(text) < 24 {
 		return
 	}
-	var found []string
-	for i := 0; i+36 <= len(text); i++ {
-		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
-			continue
-		}
-		if i > 0 && isASCIIHex(text[i-1]) {
-			continue
-		}
-		if i+36 < len(text) && isASCIIHex(text[i+36]) {
-			continue
-		}
-		cand := text[i : i+36]
-		if models.IsUUIDv4(cand) {
-			found = append(found, strings.ToLower(cand))
-			i += 35
-		}
-	}
+	found := models.ExtractUUIDv4s(text)
 	if len(found) == 0 {
 		return
 	}
+	t.recordServedCanonical(mockName, found)
+}
+
+// NoteServedUUIDBytes records raw when it holds a 16-byte RFC 4122 v4 UUID
+// served by mockName. Safe for concurrent use; a nil Table is a no-op.
+func (t *Table) NoteServedUUIDBytes(mockName string, raw []byte) {
+	if t == nil || mockName == "" || len(raw) != 16 {
+		return
+	}
+	canon, ok := models.FormatUUIDv4Bytes(raw)
+	if !ok {
+		return
+	}
+	t.recordServedCanonical(mockName, []string{canon})
+}
+
+func (t *Table) recordServedCanonical(mockName string, found []string) {
 	from := t.lock()
 	defer t.unlock(from)
 	keep := t
@@ -333,14 +359,10 @@ func (t *Table) NoteServedUUIDs(mockName, text string) {
 	}
 }
 
-func isASCIIHex(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
 // keepMinted adds b, bound now, to the run's minted values where it is a
-// minted variable's binding (Binding.Minted or Binding.Format) whose value
-// the run has not bound at a minted place before: to from's, the table whose
-// run's t reads, else to t's. t is locked (lock), with from.
+// minted variable's binding (Binding.Minted or Binding.Format) whose canonical
+// value the run has not bound at a minted place before: to from's, the table
+// whose run's t reads, else to t's. t is locked (lock), with from.
 func (t *Table) keepMinted(from *Table, b Binding) {
 	if !isMintedBinding(b) {
 		return
@@ -349,13 +371,14 @@ func (t *Table) keepMinted(from *Table, b Binding) {
 	if from != nil {
 		keep = from
 	}
-	if _, had := keep.minted[b.Value]; had {
+	key := canonicalFreshKey(b.Value)
+	if _, had := keep.minted[key]; had {
 		return
 	}
 	if keep.minted == nil {
 		keep.minted = make(map[string]Binding)
 	}
-	keep.minted[b.Value] = b
+	keep.minted[key] = b
 }
 
 // MintedWhy is why BindAll would refuse b now, the binding a call is about
@@ -379,15 +402,16 @@ func (t *Table) MintedWhy(b Binding, earlier []Binding) (why string, with Bindin
 	var inForce map[string]Binding
 	var beside []Binding
 	var served map[string]string
+	var givenRun [2]map[string]Binding
 	if t != nil {
 		from := t.lock()
 		defer t.unlock(from)
 		if _, ok := t.lookup(from, b.Name); ok && !b.Call {
 			return "", Binding{}
 		}
-		minted, inForce, beside, served = t.mintedOf(from), t.all(from), t.readersScopes(), t.servedOf(from)
+		minted, inForce, beside, served, givenRun = t.mintedOf(from), t.all(from), t.readersScopes(), t.servedOf(from), t.givenUUIDsOf(from)
 	}
-	with, bad := mintedBeside(minted, inForce, beside, served, b, earlier)
+	with, bad := mintedBeside(minted, inForce, beside, served, givenRun, b, earlier)
 	if !bad {
 		return "", Binding{}
 	}
@@ -548,12 +572,12 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 	if gen != t.gen {
 		return Binding{}, Binding{}, true, false
 	}
-	inForce, beside, minted, served := t.all(from), t.readersScopes(), t.mintedOf(from), t.servedOf(from)
+	inForce, beside, minted, served, givenRun := t.all(from), t.readersScopes(), t.mintedOf(from), t.servedOf(from), t.givenUUIDsOf(from)
 	for i, b := range bs {
 		if b.Call {
 			// A binding of this call alone binds no name: its minted
 			// value is checked against the run's and is kept below.
-			if with, bad := mintedBeside(minted, inForce, beside, served, b, bs[:i]); bad {
+			if with, bad := mintedBeside(minted, inForce, beside, served, givenRun, b, bs[:i]); bad {
 				return b, with, false, false
 			}
 			continue
@@ -565,7 +589,7 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 		if with, bad := collides(inForce, beside, b, bs[:i]); bad {
 			return b, with, false, false
 		}
-		if with, bad := mintedBeside(minted, inForce, beside, served, b, bs[:i]); !bound && bad {
+		if with, bad := mintedBeside(minted, inForce, beside, served, givenRun, b, bs[:i]); !bound && bad {
 			return b, with, false, false
 		}
 	}
@@ -592,30 +616,38 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 // at b's own place of b's recording where either is a binding of the call
 // alone (Binding.Call) beside a test's variable there: one value at one
 // place is no reuse.
-func mintedBeside(minted map[string]Binding, inForce map[string]Binding, beside []Binding, served map[string]string, b Binding, earlier []Binding) (with Binding, bad bool) {
+func mintedBeside(minted map[string]Binding, inForce map[string]Binding, beside []Binding, served map[string]string, givenRun [2]map[string]Binding, b Binding, earlier []Binding) (with Binding, bad bool) {
 	if !isMintedBinding(b) {
 		return Binding{}, false
 	}
-	if had, ok := minted[b.Value]; ok {
+	key := canonicalFreshKey(b.Value)
+	if had, ok := minted[key]; ok {
 		return had, true
 	}
 	for _, other := range inForce {
-		if other.Given && other.Name != b.Name && other.Value == b.Value {
+		if other.Given && other.Name != b.Name && sameMintedValue(other.Value, b.Value) {
 			return other, true
 		}
 	}
 	for _, other := range beside {
-		if other.Given && other.Name != b.Name && other.Value == b.Value {
+		if other.Given && other.Name != b.Name && sameMintedValue(other.Value, b.Value) {
 			return other, true
 		}
 	}
-	if b.Format == models.VariableFormatUUID4 && len(served) > 0 {
-		if mockName, ok := served[strings.ToLower(b.Value)]; ok {
-			return Binding{Name: "served-uuid", Value: b.Value, Mock: mockName, Place: "served answer"}, true
+	if isUUIDv4Format(b.Format) {
+		for _, gm := range givenRun {
+			if had, ok := gm[key]; ok && had.Name != b.Name {
+				return had, true
+			}
+		}
+		if len(served) > 0 {
+			if mockName, ok := served[key]; ok {
+				return Binding{Name: "served-uuid", Value: b.Value, Mock: mockName, Place: "served answer"}, true
+			}
 		}
 	}
 	for _, e := range earlier {
-		if (!isMintedBinding(e) && !e.Given) || e.Value != b.Value || e.Name == b.Name {
+		if (!isMintedBinding(e) && !e.Given) || !sameMintedValue(e.Value, b.Value) || e.Name == b.Name {
 			continue
 		}
 		if (e.Call || b.Call) && e.Mock == b.Mock && e.Place == b.Place {
@@ -1187,6 +1219,7 @@ func (t *Table) start(test string, given, carried []Binding) {
 		if _, dup := t.vals[b.Name]; !dup {
 			t.vals[b.Name] = b
 		}
+		t.rememberGivenUUID(b)
 	}
 	for _, b := range carried {
 		if _, dup := t.vals[b.Name]; !dup {
@@ -1217,6 +1250,7 @@ func (t *Table) Give(b Binding) (Binding, bool) {
 		t.vals = make(map[string]Binding)
 	}
 	t.vals[b.Name] = b
+	t.rememberGivenUUID(b)
 	return b, true
 }
 

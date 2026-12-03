@@ -155,9 +155,6 @@ func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mock
 		live := liveDestination(ctx, input)
 		diag.live = &live
 	}
-	if ok && stub != nil && err == nil {
-		noteServedHTTP(mockDb, stub)
-	}
 	return ok, stub, diag, err
 }
 
@@ -2605,6 +2602,16 @@ func (h *HTTP) updateMock(ctx context.Context, matchedMock *models.Mock, mockDb 
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in F's order.
 func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, attach func(spec *models.MockSpec)) bool {
+	consumed := h.consumeWithInner(ctx, matchedMock, mockDb, attach)
+	if consumed && matchedMock != nil {
+		if t := variableTable(mockDb); t != nil {
+			t.NoteServedSpec(matchedMock.Name, &matchedMock.Spec)
+		}
+	}
+	return consumed
+}
+
+func (h *HTTP) consumeWithInner(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, attach func(spec *models.MockSpec)) bool {
 	mockDb = integrations.ServingIn(ctx, mockDb)
 	updatedMock := *matchedMock
 	updatedMock.TestModeInfo.IsFiltered = false

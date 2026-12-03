@@ -115,6 +115,339 @@ func IsUUIDv4Base64(s string) bool {
 	return raw[6]&0xf0 == 0x40 && raw[8]&0xc0 == 0x80
 }
 
+// FormatUUIDv4Bytes validates that raw holds a 16-byte RFC 4122 version-4 UUID
+// and returns its canonical lowercase 8-4-4-4-12 string form.
+func FormatUUIDv4Bytes(raw []byte) (string, bool) {
+	if len(raw) != 16 || raw[6]&0xf0 != 0x40 || raw[8]&0xc0 != 0x80 {
+		return "", false
+	}
+	const hexDigits = "0123456789abcdef"
+	var buf [36]byte
+	di := 0
+	for i, b := range raw {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			buf[di] = '-'
+			di++
+		}
+		buf[di] = hexDigits[b>>4]
+		buf[di+1] = hexDigits[b&0x0f]
+		di += 2
+	}
+	return string(buf[:]), true
+}
+
+// CanonicalUUIDv4 returns the canonical lowercase 8-4-4-4-12 representation of
+// s when s is either a dashed RFC 4122 v4 UUID (any case) or a 24-character
+// standard base64 encoding of 16 v4 UUID bytes. Comparing canonical forms
+// matches the underlying 16 UUID bytes across case and text/base64 spellings.
+func CanonicalUUIDv4(s string) (string, bool) {
+	if IsUUIDv4(s) {
+		return strings.ToLower(s), true
+	}
+	if len(s) == 24 {
+		raw, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			return "", false
+		}
+		return FormatUUIDv4Bytes(raw)
+	}
+	return "", false
+}
+
+// ExtractUUIDv4s scans text for RFC 4122 v4 UUIDs — dashed literals (any case,
+// including inside percent-escaped URLs/links such as %2F<id> or %3D<id>) and
+// MongoDB Extended JSON $binary subtype "04" UUIDs — returning each unique UUID
+// in its canonical lowercase dashed form. Returns nil with no heap allocations
+// when text holds no v4 UUID.
+func ExtractUUIDv4s(text string) []string {
+	if len(text) < 24 {
+		return nil
+	}
+	var found []string
+	add := func(canon string) {
+		if !slices.Contains(found, canon) {
+			found = append(found, canon)
+		}
+	}
+	scanDashedUUIDv4s(text, add)
+	if strings.IndexByte(text, '%') >= 0 {
+		cur := text
+		for pass := 0; pass < 2; pass++ {
+			dec, changed := percentDecodeBytes(cur)
+			if !changed {
+				break
+			}
+			scanDashedUUIDv4s(dec, add)
+			cur = dec
+			if strings.IndexByte(cur, '%') < 0 {
+				break
+			}
+		}
+	}
+	if strings.Contains(text, "$binary") {
+		scanBSONBinaryUUIDv4s(text, add)
+	}
+	return found
+}
+
+// ContainsUUIDv4 reports whether text holds want (a dashed or base64 RFC 4122
+// v4 UUID, in any case) as a dashed literal (including behind percent-escapes)
+// or as a MongoDB Extended JSON $binary subtype "04" UUID.
+func ContainsUUIDv4(text, want string) bool {
+	if len(text) < 24 {
+		return false
+	}
+	canon, ok := CanonicalUUIDv4(want)
+	if !ok {
+		return false
+	}
+	matched := false
+	check := func(found string) {
+		if found == canon {
+			matched = true
+		}
+	}
+	if hasDashedUUIDv4(text, canon) {
+		return true
+	}
+	if strings.IndexByte(text, '%') >= 0 {
+		cur := text
+		for pass := 0; pass < 2; pass++ {
+			dec, changed := percentDecodeBytes(cur)
+			if !changed {
+				break
+			}
+			if hasDashedUUIDv4(dec, canon) {
+				return true
+			}
+			cur = dec
+			if strings.IndexByte(cur, '%') < 0 {
+				break
+			}
+		}
+	}
+	if strings.Contains(text, "$binary") {
+		scanBSONBinaryUUIDv4s(text, check)
+	}
+	return matched
+}
+
+func isASCIIHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func asciiHexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func scanDashedUUIDv4s(text string, emit func(string)) {
+	for i := 0; i+36 <= len(text); i++ {
+		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+			continue
+		}
+		if i > 0 && isASCIIHexByte(text[i-1]) {
+			continue
+		}
+		if i+36 < len(text) && isASCIIHexByte(text[i+36]) {
+			continue
+		}
+		cand := text[i : i+36]
+		if IsUUIDv4(cand) {
+			emit(strings.ToLower(cand))
+			i += 35
+		}
+	}
+}
+
+func hasDashedUUIDv4(text, wantLower string) bool {
+	if len(text) < 36 || len(wantLower) != 36 {
+		return false
+	}
+	for i := 0; i+36 <= len(text); i++ {
+		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+			continue
+		}
+		if i > 0 && isASCIIHexByte(text[i-1]) {
+			continue
+		}
+		if i+36 < len(text) && isASCIIHexByte(text[i+36]) {
+			continue
+		}
+		if strings.EqualFold(text[i:i+36], wantLower) {
+			return true
+		}
+	}
+	return false
+}
+
+// percentDecodeBytes decodes valid %HH hex escapes in s without failing on
+// stray '%' bytes, returning (decoded, true) only when at least one escape was
+// decoded.
+func percentDecodeBytes(s string) (string, bool) {
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := asciiHexVal(s[i+1]); ok1 {
+				if lo, ok2 := asciiHexVal(s[i+2]); ok2 {
+					if !changed {
+						b.Grow(len(s))
+						b.WriteString(s[:i])
+						changed = true
+					}
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		if changed {
+			b.WriteByte(s[i])
+		}
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+// scanBSONBinaryUUIDv4s extracts RFC 4122 v4 UUIDs from MongoDB Extended JSON
+// $binary subtype "04" / "4" objects in both v2
+// ({"$binary":{"base64":"...","subType":"04"}}) and legacy v1
+// ({"$binary":"...","$type":"04"}) spellings.
+func scanBSONBinaryUUIDv4s(text string, emit func(string)) {
+	const marker = `"$binary"`
+	offset := 0
+	for {
+		rel := strings.Index(text[offset:], marker)
+		if rel < 0 {
+			return
+		}
+		pos := offset + rel
+		offset = pos + len(marker)
+		after := skipJSONSpace(text, offset)
+		if after >= len(text) || text[after] != ':' {
+			continue
+		}
+		valStart := skipJSONSpace(text, after+1)
+		if valStart >= len(text) {
+			continue
+		}
+		var b64, subType string
+		switch text[valStart] {
+		case '{':
+			// Extended JSON v2: {"$binary":{"base64":"...","subType":"04"}}
+			end := findClosingBrace(text, valStart, 256)
+			if end < 0 {
+				continue
+			}
+			obj := text[valStart : end+1]
+			b64 = extractJSONStringField(obj, "base64")
+			subType = extractJSONStringField(obj, "subType")
+			offset = end + 1
+		case '"':
+			// Legacy Extended JSON v1: {"$binary":"...","$type":"04"}
+			open := strings.LastIndexByte(text[:pos], '{')
+			if open < 0 || pos-open > 128 {
+				continue
+			}
+			end := findClosingBrace(text, open, 256)
+			if end < 0 {
+				continue
+			}
+			obj := text[open : end+1]
+			b64 = extractJSONStringField(obj, "$binary")
+			subType = extractJSONStringField(obj, "$type")
+			offset = end + 1
+		default:
+			continue
+		}
+		if subType != "04" && subType != "4" {
+			continue
+		}
+		if canon, ok := CanonicalUUIDv4(b64); ok {
+			emit(canon)
+		}
+	}
+}
+
+func skipJSONSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+func findClosingBrace(s string, start, maxLen int) int {
+	limit := min(len(s), start+maxLen)
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < limit; i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func extractJSONStringField(obj, key string) string {
+	needle := `"` + key + `"`
+	idx := strings.Index(obj, needle)
+	if idx < 0 {
+		return ""
+	}
+	i := skipJSONSpace(obj, idx+len(needle))
+	if i >= len(obj) || obj[i] != ':' {
+		return ""
+	}
+	i = skipJSONSpace(obj, i+1)
+	if i >= len(obj) || obj[i] != '"' {
+		return ""
+	}
+	start := i + 1
+	for j := start; j < len(obj); j++ {
+		if obj[j] == '\\' {
+			j++
+			continue
+		}
+		if obj[j] == '"' {
+			return obj[start:j]
+		}
+	}
+	return ""
+}
+
 // MockVariable is where one variable is in one call. A place is written in
 // the grammar of variables.Parse (body.<json path>, url.path[<n>],
 // url.query.<name>, header.<name>), or as a word address of one

@@ -6730,6 +6730,7 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	}
 	m.logStartupMockMatched(mock)
 	m.noteServe(mock)
+	m.vars.NoteServedSpec(mock.Name, &mock.Spec)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
 			v := m.exactView()
@@ -7015,6 +7016,7 @@ func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
 	}
+	m.vars.NoteServedSpec(mock.Name, &mock.Spec)
 	if m.logger != nil && mock.Kind != models.HTTP && m.logger.Core().Enabled(zap.InfoLevel) {
 		if phase, ok := m.claimStartupLog(mock.Name); ok {
 			cp := mock

@@ -391,6 +391,76 @@ func TestOneMintedID_DecodeStepScopeAndUnreadGuards(t *testing.T) {
 			t.Fatalf("oneMintedID with unread recording = (%+v, %v); want RefusalUnread", d, ok)
 		}
 	})
+
+	// Dashless 32-hex earlier answer must not be learned as minted fresh whole.
+	t.Run("dashless 32-hex earlier answer is not minted whole", func(t *testing.T) {
+		recDashless := strings.ReplaceAll(rec, "-", "")
+		liveDashless := strings.ReplaceAll(live, "-", "")
+		ds := Decide(oInput("body.id", rec, live,
+			oServed("mock-dashless", false, false, Response, oText("body.data.id", recDashless), liveDashless, time.Second), nil))
+		for _, d := range ds {
+			if d.Outcome == OutcomeFresh && d.At.Word < 0 {
+				t.Fatalf("UUID from dashless 32-hex earlier answer was learned as minted whole: %s", oDescribe(ds))
+			}
+		}
+	})
+
+	// Round F served views holding a middle group standalone in both runs must
+	// prevent whole-UUID minting, and an unread view must fail closed with
+	// RefusalUnread.
+	t.Run("served views standalone middle group and unread view fail closed", func(t *testing.T) {
+		recMid, liveMid := rec[9:13], live[9:13]
+		in := oInput("body.id", rec, live, nil, nil)
+		x := newReaderIndex(in.Drifts)
+		bare, _ := variables.ParseAddress("body.id")
+
+		dcStandalone := &decider{
+			in:        in,
+			x:         x,
+			dr:        in.Drifts,
+			pi:        &placeIndex{fs: &setFilters{}},
+			encoded:   func() (string, *evPlace) { return "", nil },
+			unchecked: func() string { return "" },
+			ps: []evPlace{{
+				mock:      "mock-view",
+				name:      "mock-view body.code",
+				state:     stateBefore,
+				otherTest: true,
+				t: &placeText{
+					rec:   &readerText{x: x, text: recMid + " note-" + liveMid},
+					live:  &readerText{x: x, text: "other"},
+					views: []*readerText{{x: x, text: liveMid}},
+				},
+			}},
+		}
+		if d, ok := dcStandalone.oneMintedID("body.id", bare, rec, live, textReading{At: bare, Rec: rec, Live: live}); ok && d.Outcome == OutcomeFresh {
+			t.Fatalf("served view holding standalone middle group in both runs was minted whole: %+v", d)
+		}
+
+		dcUnreadView := &decider{
+			in:        in,
+			x:         x,
+			dr:        in.Drifts,
+			pi:        &placeIndex{fs: &setFilters{}},
+			encoded:   func() (string, *evPlace) { return "", nil },
+			unchecked: func() string { return "" },
+			ps: []evPlace{{
+				mock:      "mock-view-unread",
+				name:      "mock-view-unread",
+				state:     stateBefore,
+				otherTest: true,
+				t: &placeText{
+					rec:   &readerText{x: x, text: "clean"},
+					live:  &readerText{x: x, text: "clean"},
+					views: []*readerText{x.textOf(Raw{mock: "mock-view-unread"})},
+				},
+			}},
+		}
+		d, ok := dcUnreadView.oneMintedID("body.id", bare, rec, live, textReading{At: bare, Rec: rec, Live: live})
+		if !ok || d.Outcome != OutcomeRefused || d.Refusal == nil || d.Refusal.Kind != RefusalUnread {
+			t.Fatalf("oneMintedID with unread view = (%+v, %v); want RefusalUnread", d, ok)
+		}
+	})
 }
 
 // MergeVariable preserves Format from the binding side.
