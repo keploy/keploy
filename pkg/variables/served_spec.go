@@ -17,6 +17,9 @@ func (t *Table) NoteServedSpec(mockName string, spec *models.MockSpec) {
 	if t == nil || mockName == "" || spec == nil {
 		return
 	}
+	if t.specAlreadyNoted(mockName) {
+		return
+	}
 	var found []string
 
 	if r := spec.HTTPResp; r != nil {
@@ -120,10 +123,7 @@ func (t *Table) NoteServedSpec(mockName string, spec *models.MockSpec) {
 			}
 		}
 	}
-	if len(found) == 0 {
-		return
-	}
-	t.recordServedCanonical(mockName, found)
+	t.markSpecNoted(mockName, found)
 }
 
 func addServedText(dst []string, text string) []string {

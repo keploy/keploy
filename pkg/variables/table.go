@@ -104,6 +104,10 @@ type Table struct {
 	// scope of the run (including ended scopes), so a later test's freshly
 	// minted uuid4 or uuid4-base64 bind cannot reuse a prior test's given id.
 	givenUUIDs map[string]Binding
+	// notedMocks remembers mock names whose response spec has already been
+	// scanned by NoteServedSpec in this run so repeated serves of reusable or
+	// startup mocks do not re-scan large payloads.
+	notedMocks map[string]struct{}
 }
 
 // endedScope is an ended scope's own bindings (Own as it ended), by name,
@@ -340,6 +344,41 @@ func (t *Table) NoteServedUUIDBytes(mockName string, raw []byte) {
 		return
 	}
 	t.recordServedCanonical(mockName, []string{canon})
+}
+
+func (t *Table) specAlreadyNoted(mockName string) bool {
+	from := t.lock()
+	defer t.unlock(from)
+	keep := t
+	if from != nil {
+		keep = from
+	}
+	_, done := keep.notedMocks[mockName]
+	return done
+}
+
+func (t *Table) markSpecNoted(mockName string, found []string) {
+	from := t.lock()
+	defer t.unlock(from)
+	keep := t
+	if from != nil {
+		keep = from
+	}
+	if keep.notedMocks == nil {
+		keep.notedMocks = map[string]struct{}{}
+	}
+	keep.notedMocks[mockName] = struct{}{}
+	if len(found) == 0 {
+		return
+	}
+	if keep.served == nil {
+		keep.served = make(map[string]string, len(found))
+	}
+	for _, u := range found {
+		if _, had := keep.served[u]; !had {
+			keep.served[u] = mockName
+		}
+	}
 }
 
 func (t *Table) recordServedCanonical(mockName string, found []string) {

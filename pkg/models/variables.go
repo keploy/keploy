@@ -250,41 +250,62 @@ func asciiHexVal(c byte) (byte, bool) {
 }
 
 func scanDashedUUIDv4s(text string, emit func(string)) {
-	for i := 0; i+36 <= len(text); i++ {
-		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+	n := len(text)
+	for pos := 0; pos+36 <= n; {
+		rel := strings.IndexByte(text[pos+8:n-27], '-')
+		if rel < 0 {
+			return
+		}
+		i := pos + rel
+		if text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+			pos = i + 1
 			continue
 		}
 		if i > 0 && isASCIIHexByte(text[i-1]) {
+			pos = i + 1
 			continue
 		}
-		if i+36 < len(text) && isASCIIHexByte(text[i+36]) {
+		if i+36 < n && isASCIIHexByte(text[i+36]) {
+			pos = i + 1
 			continue
 		}
 		cand := text[i : i+36]
 		if IsUUIDv4(cand) {
 			emit(strings.ToLower(cand))
-			i += 35
+			pos = i + 36
+			continue
 		}
+		pos = i + 1
 	}
 }
 
 func hasDashedUUIDv4(text, wantLower string) bool {
-	if len(text) < 36 || len(wantLower) != 36 {
+	n := len(text)
+	if n < 36 || len(wantLower) != 36 {
 		return false
 	}
-	for i := 0; i+36 <= len(text); i++ {
-		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+	for pos := 0; pos+36 <= n; {
+		rel := strings.IndexByte(text[pos+8:n-27], '-')
+		if rel < 0 {
+			return false
+		}
+		i := pos + rel
+		if text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+			pos = i + 1
 			continue
 		}
 		if i > 0 && isASCIIHexByte(text[i-1]) {
+			pos = i + 1
 			continue
 		}
-		if i+36 < len(text) && isASCIIHexByte(text[i+36]) {
+		if i+36 < n && isASCIIHexByte(text[i+36]) {
+			pos = i + 1
 			continue
 		}
 		if strings.EqualFold(text[i:i+36], wantLower) {
 			return true
 		}
+		pos = i + 1
 	}
 	return false
 }
@@ -399,9 +420,10 @@ func findClosingBrace(s string, start, maxLen int) int {
 				esc = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				esc = true
-			} else if c == '"' {
+			case '"':
 				inStr = false
 			}
 			continue
