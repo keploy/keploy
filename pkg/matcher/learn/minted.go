@@ -238,9 +238,228 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 			resFields = append(resFields, path)
 			continue
 		}
+		if len(group) == 1 && group[0].At.Word == -1 && group[0].Outcome == OutcomeFresh && group[0].Format != "" &&
+			slices.ContainsFunc(ms, func(m mintedValue) bool {
+				if !m.shownIn(rec.Value) {
+					return false
+				}
+				for _, w := range wordTexts(rec.Value) {
+					if !slices.Contains(m.rw, w) {
+						return false
+					}
+				}
+				return true
+			}) {
+			// A whole auto-minted id (such as a bare v4 UUID) whose every word
+			// appears as a word of a prefixed minted field in the same call is
+			// split back into its words here so mintedCopy turns each word into
+			// a use of (or conflict against) the minted field's corresponding
+			// word. Every expanded decision carries a legible line.
+			rw, lw := variables.Words(rec.Value), variables.Words(live.Value)
+			if len(rw) == len(lw) && len(rw) > 0 {
+				expanded := make([]Decision, 0, len(rw))
+				for k := range rw {
+					r, l := rec.Value[rw[k][0]:rw[k][1]], live.Value[lw[k][0]:lw[k][1]]
+					if r == l {
+						continue
+					}
+					wAt := at
+					wAt.Steps = nil
+					wAt.Word = k
+					wd := dc.learned(path, wAt, k, r, l, OutcomeFresh, "word "+strconv.Itoa(k)+" of "+dc.in.Mock+" "+path+", made anew here", nil)
+					wd.AnsweredAfter = group[0].AnsweredAfter
+					expanded = append(expanded, wd)
+				}
+				if len(expanded) > 0 {
+					group = expanded
+				}
+			}
+		}
 		var texts []string // copyTexts, read at the first word that asks
 		for _, d := range group {
 			if d.Outcome == OutcomeFresh {
+				d = mintedCopy(d, ms, func(m mintedValue) bool {
+					if texts == nil {
+						texts = copyTexts(rec.Value, group)
+					}
+					return slices.ContainsFunc(texts, m.shownIn)
+				}, func(m mintedValue, word int) Decision {
+					if word < 0 && m.live == d.Full || word >= 0 && m.lw[word] == d.Full {
+						return use(path, d.At, d.At.Word, d.Recorded, d.Full, m, word)
+					}
+					return twoValues(path, d.At, d.At.Word, d.Recorded, d.Full, m, word)
+				})
+			}
+			res = append(res, d)
+			resFields = append(resFields, path)
+		}
+	}
+	return res, resFields
+}
+
+// autoMintedUses links same-call copies of whole auto-minted values
+// (Decision.Format != "", such as a fresh RFC 4122 v4 UUID bound whole by
+// oneMintedID) with other fields of the same call that hold that value
+// embedded inside a longer text or behind a decode step (for example
+// "apps/<uuid>", "x<uuid>", or a JWT claim like token|jwt.sid):
+//   - If an earlier field in the call already holds every changed word of the
+//     whole auto-minted value as word-level OutcomeFresh decisions (for
+//     example _id = "apps/<uuid>" before ref = "<uuid>"), the later bare
+//     field is split back into its words so oneValue links each word to the
+//     earlier field's words rather than binding a separate variable at the
+//     copy.
+//   - Otherwise, the first whole auto-minted field binds whole and every
+//     later/other field's word-level OutcomeFresh copy of its words becomes
+//     OutcomeValue referencing that field's word (or RefusalTwoSources if
+//     round F sent a different value), never an independent variable and
+//     never mentioning keploy.yml.
+func (dc *decider) autoMintedUses(out []Decision, fields []string) ([]Decision, []string) {
+	hasAuto := false
+	for _, d := range out {
+		if d.Minted == nil && d.Format != "" && d.Outcome == OutcomeFresh && d.At.Word == -1 {
+			hasAuto = true
+			break
+		}
+	}
+	if !hasAuto {
+		return out, fields
+	}
+	// Pass 1: track word-level OutcomeFresh decisions per earlier field, and
+	// expand any later whole auto-minted field whose every changed word is
+	// already held by a single earlier word-level field.
+	fieldWords := map[string]map[string]bool{}
+	var expanded []Decision
+	var expandedFields []string
+	var ms []mintedValue
+	seenRec := map[string]bool{}
+	autoFields := map[string]bool{}
+	for i := 0; i < len(out); {
+		j := i
+		for j < len(out) && fields[j] == fields[i] {
+			j++
+		}
+		path, group := fields[i], out[i:j]
+		i = j
+		if len(group) == 1 && group[0].Minted == nil && group[0].Format != "" && group[0].Outcome == OutcomeFresh && group[0].At.Word == -1 {
+			d := group[0]
+			rw, lw := variables.Words(d.Recorded), variables.Words(d.Full)
+			allEarlier := false
+			if len(rw) > 0 && len(rw) == len(lw) {
+				for _, ws := range fieldWords {
+					ok := true
+					for k := range rw {
+						r, l := d.Recorded[rw[k][0]:rw[k][1]], d.Full[lw[k][0]:lw[k][1]]
+						if r == l {
+							continue
+						}
+						if !ws[r] {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						allEarlier = true
+						break
+					}
+				}
+			}
+			if allEarlier {
+				rec := dc.in.Rec.Leaves[path]
+				at := dc.in.AddressOf(rec, false)
+				for k := range rw {
+					r, l := d.Recorded[rw[k][0]:rw[k][1]], d.Full[lw[k][0]:lw[k][1]]
+					if r == l {
+						continue
+					}
+					wAt := at
+					wAt.Steps = nil
+					wAt.Word = k
+					wd := dc.learned(path, wAt, k, r, l, OutcomeFresh, "word "+strconv.Itoa(k)+" of "+dc.in.Mock+" "+path+", made anew here", nil)
+					wd.AnsweredAfter = d.AnsweredAfter
+					expanded = append(expanded, wd)
+					expandedFields = append(expandedFields, path)
+				}
+				continue
+			}
+			if !seenRec[d.Recorded] {
+				seenRec[d.Recorded] = true
+				autoFields[path] = true
+				ms = append(ms, mintedValue{
+					field: path,
+					at:    d.At,
+					rec:   d.Recorded,
+					live:  d.Full,
+					rw:    wordTexts(d.Recorded),
+					lw:    wordTexts(d.Full),
+				})
+			}
+		} else {
+			for _, d := range group {
+				if d.Outcome == OutcomeFresh && d.At.Word >= 0 {
+					if fieldWords[path] == nil {
+						fieldWords[path] = map[string]bool{}
+					}
+					fieldWords[path][d.Recorded] = true
+				}
+			}
+		}
+		expanded = append(expanded, group...)
+		for range group {
+			expandedFields = append(expandedFields, path)
+		}
+	}
+	if len(ms) == 0 {
+		return expanded, expandedFields
+	}
+	name := func(m mintedValue, word int) string {
+		if word >= 0 {
+			return dc.in.Mock + " " + m.field + " word " + strconv.Itoa(word)
+		}
+		return dc.in.Mock + " " + m.field
+	}
+	use := func(path string, at variables.Address, n int, r, f string, m mintedValue, word int) Decision {
+		from := m.at
+		from.Word = word
+		what := "the value bound at " + name(m, -1)
+		if word >= 0 {
+			what = "word " + strconv.Itoa(word) + " of the value bound at " + name(m, -1)
+		}
+		d := dc.learned(path, at, n, r, f, OutcomeValue,
+			"used "+what+", made anew in this call and sent at both places in both runs", []string{name(m, word)})
+		d.From = Place{Mock: dc.in.Mock, Side: Request, Path: m.field, Live: f, Whole: word < 0}
+		d.FromAt = from
+		d.AnsweredAfter = dc.answeredAfter(r)
+		return d
+	}
+	twoValues := func(path string, at variables.Address, n int, r, f string, m mintedValue, word int) Decision {
+		there := m.live
+		if word >= 0 {
+			there = m.lw[word]
+		}
+		return dc.refuse(path, at, n, r, f, RefusalTwoSources,
+			"the recorded value stands at "+name(m, word)+" and here, and round F sent "+strconv.Quote(f)+" here and "+strconv.Quote(there)+" there: two values, and keploy cannot tell which one the recording's is",
+			[]string{name(m, word)}, dc.fieldNoise(path))
+	}
+	res := make([]Decision, 0, len(expanded))
+	resFields := make([]string, 0, len(expandedFields))
+	for i := 0; i < len(expanded); {
+		j := i
+		for j < len(expanded) && expandedFields[j] == expandedFields[i] {
+			j++
+		}
+		path, group := expandedFields[i], expanded[i:j]
+		i = j
+		if autoFields[path] {
+			res = append(res, group...)
+			for range group {
+				resFields = append(resFields, path)
+			}
+			continue
+		}
+		rec := dc.in.Rec.Leaves[path]
+		var texts []string
+		for _, d := range group {
+			if d.Outcome == OutcomeFresh && d.At.Word >= 0 {
 				d = mintedCopy(d, ms, func(m mintedValue) bool {
 					if texts == nil {
 						texts = copyTexts(rec.Value, group)

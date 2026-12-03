@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -83,6 +84,9 @@ type varDecl struct {
 	// not hold the variable's value there (models.MockVariable.ByForm). Read
 	// at a use alone, never at the bind.
 	byForm map[string]models.ClockOffset
+	// format: required format on an auto-learned freshly minted bind
+	// (models.MockVariable.Format, e.g. models.VariableFormatUUID4).
+	format string
 }
 
 // requestPlaces is the variable's bind place (first) and uses.
@@ -165,7 +169,7 @@ func readDecls(m *models.Mock) ([]varDecl, string) {
 			// calls alone: unchecked here, it would pass as any value.
 			return nil, fmt.Sprintf("variable %s is declared minted by keploy.yml's rule %s, and keploy checks a minted value on MongoDB calls only: it cannot check this HTTP call's", name, mv.Minted.Rule)
 		}
-		d := varDecl{name: name, recorded: mv.Recorded, echo: mv.Echo, clock: mv.Clock, byForm: mv.ByForm}
+		d := varDecl{name: name, recorded: mv.Recorded, echo: mv.Echo, clock: mv.Clock, byForm: mv.ByForm, format: mv.Format}
 		if mv.Bind != "" {
 			p, why := parse(name, "bind", mv.Bind, false)
 			if why != "" {
@@ -958,7 +962,30 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, refuse)
+	var declaredNowClocks map[string]bool
+	if user.timeForm && rules.sources != nil {
+		for _, s := range rules.sources(m.Name) {
+			if s.Kind != models.DeclaredSourceClock {
+				continue
+			}
+			// Only plain reads of now (window containing 0, such as -1s..0s)
+			// qualify for compressed-gap exemption under the time default;
+			// offset expiry rules (e.g. +59m..+61m) must still be refused if
+			// collapsed onto a creation timestamp.
+			if !s.Clock.Plain() && (s.Clock.Min > 0 || s.Clock.Max < 0) {
+				continue
+			}
+			if raw, ok := learn.VarPlace(learn.Leaf{Path: s.Field}, jsonBody); ok {
+				if place, err := variables.Parse(raw); err == nil {
+					if declaredNowClocks == nil {
+						declaredNowClocks = map[string]bool{}
+					}
+					declaredNowClocks[place.String()] = true
+				}
+			}
+		}
+	}
+	return holdVariables(m, decls, liveAt, table, user.timeForm, declaredNowClocks, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -979,10 +1006,11 @@ func typeChanged(mock, name string, vp varPlace, expected, actual string) *varPr
 // (liveAt holds the call's values at m's places): it returns the hit and what
 // it binds, or the evidence why they do not hold, or neither when the call is
 // another test's.
-func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
+func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, declaredClocks map[string]bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
 	// 2. The variables hold.
 	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}}
 	taken := map[string]variables.Binding{} // this call's new bindings, by name
+	var takenOrder []variables.Binding
 	runOf := wordRunsOf(m, decls, liveAt)
 	for _, d := range decls {
 		places := d.requestPlaces()
@@ -994,7 +1022,15 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 				return nil, p
 			}
-			hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw}
+			b := variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Format: d.format, Call: d.format != ""}
+			if d.format != "" {
+				if why, with := table.MintedWhy(b, takenOrder); why != "" {
+					return nil, mintedFormatProblem(m.Name, d, v.value, with)
+				}
+				takenOrder = append(takenOrder, b)
+				hit.binds = append(hit.binds, b)
+			}
+			hit.local[d.name] = b
 			continue
 		}
 		if bound, ok := table.Lookup(d.name); ok {
@@ -1080,15 +1116,23 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		for _, b := range taken {
 			others = append(others, b)
 		}
-		for _, b := range others {
-			if variables.TwoValues(b, runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Clock: d.clock})) {
+		clockNow := timeForm && isPlainNowClock(m, d.bind.place.String(), d.clock, declaredClocks[d.bind.place.String()])
+		b := runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock, ClockNow: clockNow, Format: d.format})
+		for _, other := range others {
+			if variables.TwoValues(other, b) {
 				return nil, (&varProblem{
-					mock: m.Name, name: d.name, place: d.bind.raw, expected: "a value other than variable " + b.Name + "'s", actual: v.value,
-					next: fmt.Sprintf("the application sent %s's value where it sent %s's when the test was recorded: fix the application, or re-record the test if that is intended", b.Name, d.name),
-				}).say("this call binds variable %s at %s to %q, which is variable %s's value in this test (bound at %s %s); they were two values when the test was recorded", d.name, d.bind.raw, said{v.value, d.bind.place}, b.Name, b.Mock, b.Place).boundAt(b.Mock)
+					mock: m.Name, name: d.name, place: d.bind.raw, expected: "a value other than variable " + other.Name + "'s", actual: v.value,
+					next: fmt.Sprintf("the application sent %s's value where it sent %s's when the test was recorded: fix the application, or re-record the test if that is intended", other.Name, d.name),
+				}).say("this call binds variable %s at %s to %q, which is variable %s's value in this test (bound at %s %s); they were two values when the test was recorded", d.name, d.bind.raw, said{v.value, d.bind.place}, other.Name, other.Mock, other.Place).boundAt(other.Mock)
 			}
 		}
-		taken[d.name] = runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock})
+		if d.format != "" {
+			if why, with := table.MintedWhy(b, takenOrder); why != "" {
+				return nil, mintedFormatProblem(m.Name, d, v.value, with)
+			}
+		}
+		taken[d.name] = b
+		takenOrder = append(takenOrder, b)
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
@@ -1096,6 +1140,96 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		}
 	}
 	return hit, nil
+}
+
+// isPlainNowClock reports whether a variable bound at bindPlace on m is a
+// plain read of the current clock (declared plain, Spec.Clocks plain, or
+// recorded within [callAt - 2m - Res, callAt + 1s + Res], excluding future
+// offset expiries such as createdAt + 1h and older cutoffs). Callers gate this
+// on timeForm so strict times (mock.times: strict) always enforces
+// models.ReadInOneSecond.
+func isPlainNowClock(m *models.Mock, bindPlace string, clock []models.ClockRead, declaredNow bool) bool {
+	if declaredNow {
+		return true
+	}
+	if len(clock) == 0 || m == nil {
+		return false
+	}
+	if len(m.Spec.Clocks) > 0 {
+		if co, ok := m.Spec.Clocks[bindPlace]; ok {
+			return co.Plain()
+		}
+	}
+	callAt := m.Spec.ReqTimestampMock
+	if callAt.IsZero() {
+		return false
+	}
+	for _, r := range clock {
+		if r.Day || r.At.IsZero() {
+			return false
+		}
+		if r.At.After(callAt.Add(r.Res + time.Second)) {
+			return false
+		}
+		if callAt.Sub(r.At) > r.Res+2*time.Minute {
+			return false
+		}
+	}
+	return true
+}
+
+// noteServedHTTP records canonical v4 UUID literals from served HTTP responses
+// onto the active variables.Table so a subsequent fresh uuid4 variable cannot
+// reuse an existing entity id the replay itself served earlier.
+func noteServedHTTP(mockDb integrations.MockMemDb, m *models.Mock) {
+	if m == nil || m.Spec.HTTPResp == nil || mockDb == nil {
+		return
+	}
+	t := variableTable(mockDb)
+	if t == nil {
+		return
+	}
+	if m.Spec.HTTPResp.Body != "" {
+		t.NoteServedUUIDs(m.Name, m.Spec.HTTPResp.Body)
+	}
+	for _, v := range m.Spec.HTTPResp.Header {
+		if len(v) >= 36 {
+			t.NoteServedUUIDs(m.Name, v)
+		}
+	}
+}
+
+// mintedFormatProblem builds a secret-safe varProblem when an auto-learned
+// freshly minted variable (Format != "") fails replay shape or freshness checks.
+func mintedFormatProblem(mock string, d varDecl, live string, with variables.Binding) *varProblem {
+	p := &varProblem{
+		mock:     mock,
+		name:     d.name,
+		place:    d.bind.raw,
+		kind:     models.DiffKindVariable,
+		expected: "a fresh " + d.format + " value",
+		actual:   live,
+		next:     fmt.Sprintf("the application sent an invalid or reused %s value at %s: fix the application, or re-record the test if this value is no longer freshly minted", d.format, d.bind.raw),
+	}
+	if with.Mock != "" {
+		p.boundAt(with.Mock)
+	}
+	if live == d.recorded {
+		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends the value it was recorded with there, %q", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
+	}
+	if with.Mock != "" {
+		if with.Place == "served answer" {
+			return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, an id the replay served earlier in %s", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Mock)
+		}
+		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, the value variable %s was bound to earlier in this run, at %s of %s", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Name, with.Place, with.Mock)
+	}
+	if d.format == models.VariableFormatUUID4 {
+		return p.say("minted value of another shape: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, which is not an RFC 4122 v4 UUID", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
+	}
+	if d.format == models.VariableFormatUUID4Base64 {
+		return p.say("minted value of another shape: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, which is not a 16-byte base64 RFC 4122 v4 UUID", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
+	}
+	return p.say("minted value of another shape: variable %s bound as a fresh %s at %s of %s, whose format %q keploy cannot check", d.name, d.format, d.bind.raw, mock, d.format)
 }
 
 // wordRunsOf is, by name, the value span (variables.WordRuns) of each
@@ -1528,13 +1662,28 @@ func (h *HTTP) serveVariablesBy(hit *varHit, mockDb integrations.MockMemDb, cons
 		}
 	}
 	if bad, with, stale, ok := hit.table.BindAll(hit.gen, hit.binds); !ok {
-		if !stale && hit.read(with) {
+		nonRaceMinted := (bad.Minted != nil || bad.Format != "") &&
+			(with.Name == "" || with.Name == "served-uuid" ||
+				(with.Value == bad.Value && (with.Given || with.Minted != nil || with.Format != "")))
+		if !stale && (hit.read(with) || nonRaceMinted) {
 			// Not another connection's bind meanwhile: the check passed
-			// over a binding the table refuses it beside. Checking the call
-			// again would pass and be refused again, forever.
+			// over a binding the table refuses it beside, or over a minted
+			// binding whose value fails shape/freshness (against itself, a
+			// served answer, a test given, or a run-level minted value).
+			// Checking the call again would pass and be refused again, forever.
+			at, _ := variables.ParseAddress(bad.Place)
+			if nonRaceMinted {
+				p := (&varProblem{
+					mock: hit.mock.Name, name: bad.Name, place: bad.Place, expected: "a fresh " + bad.Format + " value", actual: bad.Value,
+					next: "the check of the call and its bind disagree, which is a keploy bug: report it with this test set",
+				}).say("this call binds minted variable %s at %s to %q, which the table refuses (%s), though the check of the call let it", bad.Name, bad.Place, said{bad.Value, at.Place}, variables.MintedWhy(bad, with))
+				if with.Mock != "" {
+					p.boundAt(with.Mock)
+				}
+				return nil, p, false, nil
+			}
 			// with holds bad's value (variables.TwoValues): both are the
 			// value this call sent at bad's place.
-			at, _ := variables.ParseAddress(bad.Place)
 			return nil, (&varProblem{
 				mock: hit.mock.Name, name: bad.Name, place: bad.Place, expected: "a value variable " + with.Name + " does not hold", actual: bad.Value,
 				next: "the check of the call and its bind disagree, which is a keploy bug: report it with this test set",

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -529,5 +530,54 @@ func TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest(t *testing.T) {
 	open()
 	if why := mm.vars.Unbound("key"); !strings.Contains(why, "no request of the test reached the application") {
 		t.Fatalf("nil check noted %q; want normal note", why)
+	}
+}
+
+// A test-case variable whose value is a patched-clock read sets ClockNow only
+// when the pool time default (TimeForm) is enabled; under strict times
+// (TimeForm == false), ClockNow stays false.
+func TestCaseBinds_ClockNowGatedOnPoolTimeForm(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	recBegan := time.Date(2026, 11, 9, 7, 1, 42, 0, time.UTC)
+	recAt := recBegan.Add(50 * time.Millisecond)
+	liveShown := recBegan.Add(90 * time.Second)
+	recSec := strconv.FormatInt(recBegan.Unix(), 10)
+	liveSec := strconv.FormatInt(liveShown.Unix(), 10)
+
+	for _, timeForm := range []bool{false, true} {
+		name := "strict_times"
+		if timeForm {
+			name = "time_default"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, mm, logs, open := caseBindsProxy(t)
+			mm.SetPoolTimeForm(timeForm)
+			p.learnTracker.SetTestClockShown(func(from, to time.Time) ([]learn.Span, bool) {
+				return []learn.Span{{From: liveShown, To: liveShown.Add(time.Second)}}, true
+			})
+			liveRealBegan := time.Now()
+			p.learnTracker.RecordedBegin(recBegan)
+			p.learnTracker.BeginAt(liveRealBegan)
+			liveAt := liveRealBegan.Add(50 * time.Millisecond)
+			cc := appsCase("post-ts-1", models.ClientCaseBind{Name: "ts", Recorded: recSec, Place: "body.ts"})
+			cc.Req.Timestamp = recAt
+			cc.Req.Body = `{"ts":` + recSec + `}`
+			p.TakeClientCases("test-1", []models.ClientCase{cc})
+			open()
+			live := liveApps(`{"ts":` + liveSec + `}`)
+			live.Timestamp = liveAt
+			p.TakeIncoming(live, "", nil, liveAt)
+
+			b, ok := mm.vars.Lookup("ts")
+			if !ok {
+				t.Fatalf("ts did not bind; logs=%+v", logs.All())
+			}
+			if b.ClockForm == "" {
+				t.Fatalf("expected non-empty ClockForm for patched-clock test-case timestamp, got %+v", b)
+			}
+			if b.ClockNow != timeForm {
+				t.Fatalf("timeForm=%v: bound ClockNow=%v, want %v (binding=%+v)", timeForm, b.ClockNow, timeForm, b)
+			}
+		})
 	}
 }

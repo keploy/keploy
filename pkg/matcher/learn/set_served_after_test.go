@@ -121,7 +121,7 @@ func arrivedAround(t *testing.T, m, view *models.Mock) []arrivedShape {
 func TestOutcomeASetRecordingServedOnlyAfterTheCallIsNoPlaceRoundFHad(t *testing.T) {
 	const (
 		path          = "body.docs.msgs.0._id"
-		rec, live     = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live     = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f          = "48d1", "4b8a"
 		field         = "body.cursor.firstBatch.0._id"
 		holdsR, noneF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
@@ -480,7 +480,7 @@ func TestOutcomeAnUntimedSetRecordingServedOnlyAfterTheCallSaysSo(t *testing.T) 
 func TestOutcomeRoundFsPieceInASetRecordingsOwnAnswerServedOnlyAfterTheCall(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f      = "48d1", "4b8a"
 		holdsF    = "c1ae4c69-77aa-4b8a-b2c3-d4e5f6071829"
 		chance    = `mock-31 holds "48d1" or "4b8a" as a piece of an id, and nothing of the id's words of 32 bits or more`

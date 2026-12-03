@@ -215,7 +215,10 @@ func (h *HTTP) readBackPlan(tracker *learn.Tracker, test uint64, answered *model
 		}
 		bv := b[name]
 		bv.Recorded, bv.Bind = a.Value, from.Var
-		bv.Clock = tracker.Drifts().ClockReads(a.Value, from.Live)
+		bv.Clock = tracker.Drifts().ClockReadsAt(from, a.Value, from.Live)
+		if from.Clock && len(bv.Clock) > 0 {
+			bv.Why = strings.TrimPrefix(bv.Why+"\na read of the app's clock (learned at "+from.Mock+" "+from.Path+"): another clock read may share its live value in a replay", "\n")
+		}
 		b[name] = bv
 		p.values[name] = variables.Binding{Name: name, Value: from.Live, Recorded: a.Value, Mock: from.Mock, Place: from.Var}
 	}

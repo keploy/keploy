@@ -230,6 +230,49 @@ func ClockReads(recorded, live string) []models.ClockRead {
 	return c.reads
 }
 
+// clockReadsFromRecorded parses the instants in recorded using the same
+// clockLayouts parser clockAt uses, raising each read's resolution to at least
+// minRes. Returns nil if no instant is found or if any word of recorded lies
+// outside the parsed instants.
+func clockReadsFromRecorded(recorded string, minRes time.Duration) []models.ClockRead {
+	taken := make([]bool, len(recorded))
+	covered := map[string]bool{}
+	var reads []models.ClockRead
+	var at []int
+	for _, lay := range clockLayouts {
+		for _, m := range clockMatches(lay, recorded, 0, len(recorded), taken) {
+			rs := recorded[m[0]:m[1]]
+			for i := m[0]; i < m[1]; i++ {
+				taken[i] = true
+			}
+			rt, rres, ok := lay.read(rs)
+			if !ok {
+				continue
+			}
+			if minRes > rres {
+				rres = minRes
+			}
+			reads = append(reads, models.ClockRead{At: rt.UTC(), Res: rres, Day: lay.wraps})
+			at = append(at, m[0])
+			for i, w := range wordsBy(rs, isWord) {
+				if lay.timeWord == nil || lay.timeWord(rs, i) {
+					covered[w] = true
+				}
+			}
+		}
+	}
+	if len(reads) == 0 {
+		return nil
+	}
+	for w := range tokensBy(recorded, isWord) {
+		if !covered[w] {
+			return nil
+		}
+	}
+	sort.Sort(byPlace{at, reads})
+	return reads
+}
+
 // Window is when one call's clock reads can have been made, in each run
 // (Tracker.CallWindow): in the recording (Rec) and in record's full round
 // (F), each on that run's app clock, after the run's previous data-plane call
