@@ -137,6 +137,7 @@ func (s *Storage) Upload(ctx context.Context, file io.Reader, mockName string, a
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+token)
+	utils.SetClientVersionHeaders(req.Header)
 
 	// Execute the HTTP request
 	resp, err := http.DefaultClient.Do(req)
@@ -189,6 +190,7 @@ func (s *Storage) Download(ctx context.Context, mockName string, appName string,
 	}
 
 	req.Header.Set("Authorization", "Bearer "+jwtToken)
+	utils.SetClientVersionHeaders(req.Header)
 
 	req.Header.Set("Accept-Encoding", "gzip") // Request gzip encoding
 

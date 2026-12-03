@@ -22,6 +22,7 @@ type TeleEvent struct {
 	TeleCheck      bool                   `json:"tele_check"`
 	OS             string                 `json:"os"`
 	KeployVersion  string                 `json:"keploy_version"`
+	Edition        string                 `json:"edition,omitempty"`
 	Arch           string                 `json:"arch"`
 	IsCI           bool                   `json:"is_ci"`
 	CIProvider     string                 `json:"ci_provider,omitempty"`
