@@ -499,6 +499,12 @@ func declaredClocksOf(learned []learn.Learned, sources func(mock string) []model
 			}
 			continue
 		}
+		if !timeForm {
+			if refused, ok := learn.DeclaredClaimClockStrictEchoRefusal(l, raw, drifts, answered); ok {
+				out = append(out, refused)
+				continue
+			}
+		}
 		if claims, ok := learn.DeclaredClaimClockLearned(l, raw, w, timeForm); ok {
 			out = append(out, claims...)
 			continue

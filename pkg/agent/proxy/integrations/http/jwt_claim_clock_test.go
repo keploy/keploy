@@ -164,5 +164,24 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		if len(gotBad) != 1 || gotBad[0].Kind != learn.KindUnaccounted {
 			t.Fatalf("declaredClocksOf(out-of-range) = %+v; want KindUnaccounted (never KindNoise)", gotBad)
 		}
+
+		// Under mock.times: strict (timeForm=false), if the call's own recorded answer
+		// echoes the JWT leaf (or the declared claim value), declaredClocksOf must
+		// refuse fail-closed with KindUnaccounted naming the rule.
+		answeredWhole := []learn.Leaf{{Path: "body.token", Noise: "body.token", Type: learn.String, Value: recTok}}
+		gotEchoWhole := declaredClocksOf(goodIn, srcs, m, w, false, nil, answeredWhole)
+		if len(gotEchoWhole) != 1 || gotEchoWhole[0].Kind != learn.KindUnaccounted || !strings.Contains(gotEchoWhole[0].Why, "session-exp@12345678") {
+			t.Fatalf("declaredClocksOf(strict whole-JWT echo) = %+v; want KindUnaccounted naming session-exp@12345678", gotEchoWhole)
+		}
+		answeredClaim := []learn.Leaf{{Path: "body.expires", Noise: "body.expires", Type: learn.Number, Value: strconv.FormatInt(recAt.Add(ttl).Unix(), 10)}}
+		gotEchoClaim := declaredClocksOf(goodIn, srcs, m, w, false, nil, answeredClaim)
+		if len(gotEchoClaim) != 1 || gotEchoClaim[0].Kind != learn.KindUnaccounted || !strings.Contains(gotEchoClaim[0].Why, "session-exp@12345678") {
+			t.Fatalf("declaredClocksOf(strict claim-value echo) = %+v; want KindUnaccounted naming session-exp@12345678", gotEchoClaim)
+		}
+		// Under default times (timeForm=true), the same echoed answer still learns the declared claim clock.
+		gotEchoDefault := declaredClocksOf(goodIn, srcs, m, w, true, nil, answeredWhole)
+		if len(gotEchoDefault) != 1 || gotEchoDefault[0].Kind != learn.KindClockRead || gotEchoDefault[0].Read == nil || gotEchoDefault[0].Read.Claim != "exp" {
+			t.Fatalf("declaredClocksOf(default whole-JWT echo) = %+v; want KindClockRead", gotEchoDefault)
+		}
 	})
 }

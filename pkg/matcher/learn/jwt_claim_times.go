@@ -261,28 +261,16 @@ func CheckClaimsClock(path string, offs []models.ClockOffset, rec, live string, 
 	return true, ""
 }
 
-// DeclaredClaimClockLearned decides ln, a drifted HTTP body leaf, when one or
-// more declared kind: clock sources name JWT claims inside ln.Recorded.Path
-// ("<leaf>|jwt.<claim>"). Returns (nil, false) when no declared claim clock
-// targets ln.Recorded.Path or when ln already has a non-settleable whole-leaf
-// outcome (such as a whole-token variable bind or echo). Otherwise fails closed
-// with KindUnaccounted whenever the leaf is not a JWT, any declared claim is
-// missing, duplicate, non-instant, in differing layouts, or outside its
-// declared range in either run, or any undeclared non-time claim / header /
-// signature form differs.
-func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *Window, timeForm bool) ([]Learned, bool) {
-	if len(sources) == 0 || models.CheckSources(sources) != nil {
-		return nil, false
+type declaredClaimRule struct {
+	claim string
+	src   models.DeclaredSource
+}
+
+func declaredClaimRulesFor(path string, sources []models.DeclaredSource) []declaredClaimRule {
+	if len(sources) == 0 || models.CheckSources(sources) != nil || path == "" || strings.Contains(path, "|") || !strings.HasPrefix(path, "body.") {
+		return nil
 	}
-	r, l := ln.Recorded, ln.Live
-	if r.Path == "" || strings.Contains(r.Path, "|") || !strings.HasPrefix(r.Path, "body.") {
-		return nil, false
-	}
-	type claimRule struct {
-		claim string
-		src   models.DeclaredSource
-	}
-	var rules []claimRule
+	var rules []declaredClaimRule
 	for _, s := range sources {
 		if s.Kind != models.DeclaredSourceClock {
 			continue
@@ -295,20 +283,62 @@ func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *W
 		if err != nil || p.Part != variables.PartBody {
 			continue
 		}
-		if leaf, ok := placeLeafPath(p); ok && leaf == r.Path {
-			rules = append(rules, claimRule{claim: claim, src: s})
+		if leaf, ok := placeLeafPath(p); ok && leaf == path {
+			rules = append(rules, declaredClaimRule{claim: claim, src: s})
 		}
 	}
-	if len(rules) == 0 {
-		return nil, false
-	}
-	settles := ln.Kind == KindNoise ||
+	sort.Slice(rules, func(i, j int) bool { return rules[i].claim < rules[j].claim })
+	return rules
+}
+
+func declaredClaimSettles(ln Learned) bool {
+	return ln.Kind == KindNoise ||
 		ln.Kind == KindVariable && ln.From.Echo ||
 		ln.Kind == KindUnaccounted && (unreadHeld(ln) || ln.sourceWhy != "" && ln.sourceWhy == ln.Why || ln.unreadWhy != "" && ln.unreadWhy == ln.Why)
-	if !settles {
+}
+
+// DeclaredClaimClockStrictEchoRefusal fails closed under mock.times: strict
+// when a body leaf targeted by one or more declared |jwt.<claim> clock rules
+// has its recorded JWT (or a declared claim's recorded value) echoed by the
+// call's own recorded answer (Echoes): replay would serve that recorded answer
+// verbatim, matching DeclaredClockStrictEchoRefusal for whole-leaf rules.
+func DeclaredClaimClockStrictEchoRefusal(ln Learned, sources []models.DeclaredSource, drifts *DriftCache, answered []Leaf) (Learned, bool) {
+	rules := declaredClaimRulesFor(ln.Recorded.Path, sources)
+	if len(rules) == 0 || !declaredClaimSettles(ln) {
+		return Learned{}, false
+	}
+	wholeEcho := len(Echoes(drifts, ln.Recorded, answered)) > 0
+	for _, cr := range rules {
+		claimEcho := false
+		if !wholeEcho && ln.Recorded.Type == String {
+			if rl, ok := claimLeafOf(ln.Recorded.Value, cr.claim); ok {
+				claimEcho = len(Echoes(drifts, rl, answered)) > 0
+			}
+		}
+		if wholeEcho || claimEcho {
+			key := ClaimClockKey(ln.Recorded.Path, cr.claim)
+			why := "keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, but the call's recorded answer echoes it, so under mock.times: strict keploy refuses to serve the recorded answer verbatim"
+			return Learned{Kind: KindUnaccounted, Recorded: ln.Recorded, Live: ln.Live, Why: why, Refuted: ln.Refuted}, true
+		}
+	}
+	return Learned{}, false
+}
+
+// DeclaredClaimClockLearned decides ln, a drifted HTTP body leaf, when one or
+// more declared kind: clock sources name JWT claims inside ln.Recorded.Path
+// ("<leaf>|jwt.<claim>"). Returns (nil, false) when no declared claim clock
+// targets ln.Recorded.Path or when ln already has a non-settleable whole-leaf
+// outcome (such as a non-echo variable bind or own-answer echo). Otherwise fails closed
+// with KindUnaccounted whenever the leaf is not a JWT, any declared claim is
+// missing, duplicate, non-instant, in differing layouts, or outside its
+// declared range in either run, or any undeclared non-time claim / header /
+// signature form differs.
+func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *Window, timeForm bool) ([]Learned, bool) {
+	r, l := ln.Recorded, ln.Live
+	rules := declaredClaimRulesFor(r.Path, sources)
+	if len(rules) == 0 || !declaredClaimSettles(ln) {
 		return nil, false
 	}
-	sort.Slice(rules, func(i, j int) bool { return rules[i].claim < rules[j].claim })
 	refuse := func(why string) ([]Learned, bool) {
 		return []Learned{{Kind: KindUnaccounted, Recorded: r, Live: l, Why: why}}, true
 	}
