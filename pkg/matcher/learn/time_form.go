@@ -244,15 +244,18 @@ func byFormRule(form, why string) string {
 
 // BoundTimeLearned is ln, a drifted leaf the classify path learned (the HTTP
 // adapter's learn step), with its time default's check by form
-// (Learned.ByForm) where it is a variable bound whole whose field is a time
-// (boundTime; declared: a clock rule keploy.yml declares names it), under
-// the time default (timeForm), and both runs write it as an instant
-// (timeForms: of one form, or of two, either of which a replay passes; an
-// epoch number near its call in its run, w), as Decide's valueByForm checks
-// one. ln as it is otherwise: the caller takes ByForm only where round F's
-// call does not carry the bound place's value.
+// (Learned.ByForm) where it is a variable bound whole (or matched whole in a
+// raw request of another protocol, From.Side == "", not set aside, and not
+// copied from a raw answer) whose field is a time (boundTime;
+// declared: a clock rule keploy.yml declares names it), under the time default
+// (timeForm), and both runs write it as an instant (timeForms: of one form, or
+// of two, either of which a replay passes; an epoch number near its call in
+// its run, w), as Decide's valueByForm checks one. ln as it is otherwise: the
+// caller takes ByForm only where round F's call does not carry the bound
+// place's value or the earlier raw place cannot be bound.
 func BoundTimeLearned(ln Learned, declared bool, w *Window, timeForm bool) Learned {
-	if !timeForm || ln.Kind != KindVariable || !ln.From.Whole || ln.From.Echo {
+	rawWhole := ln.From.Side == "" && !ln.From.givenWhole && ln.From.Held != "" && ln.From.Held == ln.Recorded.Value
+	if !timeForm || ln.Kind != KindVariable || ln.From.SetAside || (!ln.From.Whole && !rawWhole) || ln.From.Echo {
 		return ln
 	}
 	why := boundTime(ln.Recorded.Path, ln.Recorded, ln.Live, ln.From, declared)

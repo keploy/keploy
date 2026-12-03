@@ -2706,6 +2706,19 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 				if l.Why != "" {
 					why += "; " + l.Why
 				}
+				if l.ByForm != nil {
+					// A time whose earlier place is a raw recording of another
+					// protocol keploy cannot bind to: under the time default,
+					// check it by its form alone (learn.BoundTimeLearned), as
+					// the !SameValue branch below does.
+					o := *l.ByForm
+					o.Why += ": " + why
+					if p.clocks == nil {
+						p.clocks = map[string]models.ClockOffset{}
+					}
+					p.clocks[r.Path] = o
+					continue
+				}
 				return p, why
 			case from.Side != learn.Request:
 				why := r.Path + " carries a value " + from.Mock + " answered earlier in the test at " + from.Path + ", which keploy cannot follow from an answer"
