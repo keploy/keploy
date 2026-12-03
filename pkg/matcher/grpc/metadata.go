@@ -190,11 +190,20 @@ func sameMetadataValue(expected, actual string) bool {
 
 // binShown is a "-bin" header's value in the one form both sides are shown
 // and compared in: each of its values as unpadded base64. A recording holds
-// the wire's base64, padded or not; keploy's replay client the same, unpadded
-// (pkg.metadataValue): base64 holds no ", ", so the values split back apart.
+// the wire's base64, padded or not (or raw C-core NUL-prefixed true-binary
+// bytes from an older local YAML recording); keploy's replay client holds
+// unpadded base64 (pkg.metadataValue): base64 holds no ", ", so the values
+// split back apart.
 func binShown(v string) string {
 	if v == "" {
 		return v
+	}
+	if strings.HasPrefix(v, "\x00") {
+		parts := strings.Split(v[1:], ", \x00")
+		for i, p := range parts {
+			parts[i] = base64.RawStdEncoding.EncodeToString([]byte(p))
+		}
+		return strings.Join(parts, ", ")
 	}
 	parts := strings.Split(v, ", ")
 	for i, p := range parts {
