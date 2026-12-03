@@ -1,6 +1,7 @@
 package learn
 
 import (
+	"encoding/base64"
 	"strconv"
 	"strings"
 	"testing"
@@ -1182,11 +1183,13 @@ func TestTheTimeDefaultSettlesLeaseOffsetWithRecordedOnlyHold(t *testing.T) {
 	)
 	tStrictThenDefault(t, "lease until = clock + 30s with late answer served changed with views", leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{lateChangedViews}), RefusalNoClockRead, false, "")
 
-	// Negative 5: a refusing hold placed before a recorded-only hold must still
-	// refuse (guards against checking only the last hold or overwriting a loop
-	// verdict instead of returning on any refusing hold).
+	// Negative 5: a refusing hold placed before (or between) recorded-only
+	// holds must still refuse (guards against checking only the first or last
+	// hold, or overwriting a loop verdict instead of returning on any refusing
+	// hold).
 	unservedAfter := rawReq("mock-unserved-after", rBase.Add(-time.Second), recUntil, false)
 	tStrictThenDefault(t, "lease until = clock + 30s with round F only send before recorded-only send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{hlOnlyOwn, recOnlyOwn}, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "lease until = clock + 30s with round F only send between recorded-only sends", leaseCall(leasePath, recUntil, liveUntil, []Earlier{recOnlyOwn, hlOnlyOwn, recOnlyOther}, nil), RefusalNoClockRead, false, "")
 	tStrictThenDefault(t, "lease until = clock + 30s with stateUnknown send before recorded-only send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{unknownOwn, recOnlyOwn}, nil), RefusalNoClockRead, false, "")
 	tStrictThenDefault(t, "lease until = clock + 30s with round F only send before unserved recorded-only request", leaseCall(leasePath, recUntil, liveUntil, []Earlier{hlOnlyOwn}, []Raw{unservedAfter}), RefusalNoClockRead, false, "")
 	tStrictThenDefault(t, "lease until = clock + 30s with late answer served unstated before unserved recorded-only request", leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{lateUnstatedOwn, unservedAfter}), RefusalNoClockRead, false, "")
@@ -1220,5 +1223,341 @@ func TestHoldsLiveOrUnknownFailsClosedOnUnreadStates(t *testing.T) {
 		if holdsLiveOrUnknown([]instantHold{{p: evPlace{state: st}, hr: true}}) {
 			t.Errorf("state %d: recorded-only hold of a known state refused; want it to settle", st)
 		}
+		if holdsLiveOrUnknown([]instantHold{{p: evPlace{state: st}, hr: true, hl: true, coarseL: true}}) {
+			t.Errorf("state %d: coarser-only round F hold of a known state refused; want it to settle", st)
+		}
+		if !holdsLiveOrUnknown([]instantHold{{p: evPlace{state: st}, hr: true, hl: true, coarseL: false}}) {
+			t.Errorf("state %d: non-coarse round F hold of a known state settled; want it to refuse", st)
+		}
 	}
+	for _, st := range []placeState{0, stateUnknown, stateUnknown + 1, 255} {
+		if !holdsLiveOrUnknown([]instantHold{{p: evPlace{state: st}, hr: true, hl: true, coarseL: true}}) {
+			t.Errorf("state %d: coarser-only round F hold of an unread state settled; want it to fail closed", st)
+		}
+	}
+	if !holdsLiveOrUnknown([]instantHold{{p: evPlace{state: stateBefore, fUnstated: true, fGave: true}, hr: true, hl: true, coarseL: true}}) {
+		t.Errorf("coarser-only round F hold with unstated serve settled; want it to fail closed")
+	}
+	if !holdsLiveOrUnknown([]instantHold{
+		{p: evPlace{state: stateBefore}, hr: true, hl: true, coarseL: true},
+		{p: evPlace{state: stateBefore}, hr: true, hl: true, coarseL: false},
+	}) {
+		t.Errorf("coarser-only hold followed by non-coarse hold settled; want it to fail closed")
+	}
+	if !holdsLiveOrUnknown([]instantHold{
+		{p: evPlace{state: stateBefore}, hr: true, hl: true, coarseL: true},
+		{p: evPlace{state: stateUnknown}, hr: true},
+	}) {
+		t.Errorf("coarser-only hold followed by stateUnknown hold settled; want it to fail closed")
+	}
+}
+
+// A proven clock read refused as no-clock-read (such as a millisecond-epoch
+// 30s lease expiry) settles by form under the time default when an earlier
+// stated place holds round F's moment solely via a coarser unit covering it
+// (such as a 24h UTC date or a whole hour in a startup request). Strict times,
+// equal- or finer-resolution holds (including in another format or inside a
+// decoded/escaped form), unknown-state holds, unstated serves, unproved
+// offsets, and key fields all stay refused.
+func TestTheTimeDefaultSettlesLeaseOffsetWithCoarserLiveHold(t *testing.T) {
+	const (
+		leasePath = "body.docs.msgs.0.u.$set.until.$numberLong"
+		otherPath = "body.other.key"
+		msForm    = "number 9999999999999"
+		ttl       = 30 * time.Second
+	)
+	rBase := time.Date(2026, 12, 3, 12, 0, 10, 750e6, time.UTC)
+	fBase := rBase.Add(FullRoundLead + 75*time.Second)
+	rRead, fRead := rBase.Add(5*time.Millisecond), fBase.Add(5*time.Millisecond)
+	rTo, fTo := rBase.Add(20*time.Millisecond), fBase.Add(20*time.Millisecond)
+	rUntilAt, fUntilAt := rRead.Add(ttl), fRead.Add(ttl)
+	recUntil, liveUntil := iEpochMs(rUntilAt), iEpochMs(fUntilAt)
+	w := (&Window{
+		Rec: Span{From: rBase, To: rTo, Began: rBase.Add(-5 * time.Second)},
+		F:   Span{From: fBase, To: fTo, Began: fBase.Add(-5 * time.Second)},
+	}).ComparesOffsets()
+
+	leaseCall := func(path, rec, live string, earlier []Earlier, raw []Raw) Input {
+		in := iCall(path, Number, rec, live, rTo, fTo, w, earlier, raw)
+		in.Drifts.clientTests = true
+		return in
+	}
+	startupReq := func(name string, at time.Time, text string, stated bool) Raw {
+		r := RawOf(&models.Mock{Name: name, Kind: models.PostgresV3, Spec: models.MockSpec{
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(time.Millisecond),
+			PostgresV3: &models.PostgresV3Spec{Type: models.PostgresV3TypeQuery, Query: &models.PostgresV3QuerySpec{
+				SQLNormalized: "INSERT INTO locks (id) VALUES ('" + text + "')",
+				Response:      &models.PostgresV3Response{CommandComplete: "INSERT 1"},
+			}},
+		}}, false).ServedAs(1).ServedBeforeTheTest()
+		if stated {
+			r = r.ServedAsRecorded()
+		}
+		return r
+	}
+
+	// Positive 1: earlier stated startup request holds today's 24h UTC date
+	// inside a key string ("lease:2026-12-03T12"), which covers both R and F
+	// solely as a coarser unit (coarseL=true) -> strict refuses, default settles.
+	startupDate := startupReq("mock-startup-date", rBase.Add(-time.Minute), "lease:2026-12-03T12", true)
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with stated startup 24h date hold", leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{startupDate}), RefusalNoClockRead, true, msForm)
+
+	// Positive 2: earlier in-scope send holding a plain 24h date string in both
+	// runs -> strict refuses, default settles.
+	dateSend := iSent("mock-date", rBase.Add(-time.Second), otherPath, String, "2026-12-03", "2026-12-03")
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with in-scope 24h date send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateSend}, nil), RefusalNoClockRead, true, msForm)
+
+	// Positive 3: earlier stated startup request holding a whole UTC hour
+	// covering both R and F -> strict refuses, default settles.
+	startupHour := startupReq("mock-startup-hour", rBase.Add(-time.Minute), "2026-12-03T12:00:00Z", true)
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with stated startup 1h hold", leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{startupHour}), RefusalNoClockRead, true, msForm)
+
+	// Positive 4: earlier stated send holding a 24h date beside an unrelated
+	// small integer -> strict refuses, default settles.
+	dateWithUnrelated := iSent("mock-date-num", rBase.Add(-time.Second), otherPath, String, "day=2026-12-03 n=7", "day=2026-12-03 n=7")
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with 24h date and unrelated number", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateWithUnrelated}, nil), RefusalNoClockRead, true, msForm)
+
+	// Positive 5 & ordering negatives: two coarse date sends still settle, while
+	// any refusing hold (non-coarse live hold or unknown-state hold) positioned
+	// before, after, or between coarse holds still refuses.
+	dateSendEarlier := iSent("mock-date-early", rBase.Add(-3*time.Second), "body.other.day0", String, "2026-12-03", "2026-12-03")
+	dateSendMid := iSent("mock-date-mid", rBase.Add(-2*time.Second), "body.other.day1", String, "2026-12-03", "2026-12-03")
+	sameMsRFCLater := iSent("mock-same-ms-later", rBase.Add(-time.Second), "body.other.at", String, iMs(rBase.Add(-2*time.Second)), iMs(fUntilAt))
+	sameMsRFCEarlier := iSent("mock-same-ms-early", rBase.Add(-2*time.Second), "body.other.at", String, iMs(rBase.Add(-2*time.Second)), iMs(fUntilAt))
+	unknownDateOrder := iSent("mock-unk-date-order", rTo, "body.other.later", String, "2026-12-03", "2026-12-03")
+	tStrictThenDefault(t, "two coarse date sends settle", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateSendEarlier, dateSendMid}, nil), RefusalNoClockRead, true, msForm)
+	tStrictThenDefault(t, "coarse date send earlier than exact 1ms live send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateSendMid, sameMsRFCLater}, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "exact 1ms live send earlier than coarse date send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{sameMsRFCEarlier, dateSend}, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "coarse, exact, coarse sends", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateSendEarlier, sameMsRFCEarlier, dateSend}, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "coarse date send earlier than unknown-state coarse date send", leaseCall(leasePath, recUntil, liveUntil, []Earlier{dateSendMid, unknownDateOrder}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 1: earlier stated send holding round F's exact 1ms moment in
+	// another format (RFC3339, h.key == m.key -> coarseL=false) -> must refuse.
+	sameMsRFC := iSent("mock-same-ms", rBase.Add(-time.Second), otherPath, String, iMs(rBase.Add(-2*time.Second)), iMs(fUntilAt))
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with equal-resolution 1ms RFC3339 live hold", leaseCall(leasePath, recUntil, liveUntil, []Earlier{sameMsRFC}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 2 & 3: proven 1s-resolution offset (30d TTL via SinceTestBegin,
+	// fineV5Why) with equal-resolution 1s RFC3339 live hold (coarseL=false) and
+	// finer 1ms RFC3339 live hold (cuts via !finer -> coarseL=false) -> both
+	// must refuse.
+	rSecBase := rBase.Truncate(time.Second)
+	fSecBase := fBase.Truncate(time.Second)
+	rSecFrom, rSecTo := rSecBase.Add(1114*time.Millisecond), rSecBase.Add(1160*time.Millisecond)
+	fSecFrom, fSecTo := fSecBase.Add(150*time.Millisecond), fSecBase.Add(200*time.Millisecond)
+	wSec := (&Window{
+		Rec: Span{From: rSecFrom, To: rSecTo, Began: rSecBase},
+		F:   Span{From: fSecFrom, To: fSecTo, Began: fSecBase},
+	}).ComparesOffsets()
+	rExp := rSecBase.Add(900 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second)
+	fExp := fSecBase.Add(50 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second)
+	secCall := func(earlier []Earlier) Input {
+		in := iCall("body.docs.msgs.0.expiration.$numberLong", Number, strconv.FormatInt(rExp.Unix(), 10), strconv.FormatInt(fExp.Unix(), 10), rSecTo, fSecTo, wSec, earlier, nil)
+		in.Drifts.clientTests = true
+		return in
+	}
+	equalSecHold := iSent("mock-eq-sec", rSecBase.Add(10*time.Millisecond), otherPath, String, "2020-01-01T00:00:00Z", fExp.UTC().Format(time.RFC3339))
+	tStrictThenDefault(t, "1s offset with equal-resolution 1s RFC3339 live hold", secCall([]Earlier{equalSecHold}), RefusalNoClockRead, false, "")
+	finerMsHold := iSent("mock-finer-ms", rSecBase.Add(10*time.Millisecond), otherPath, String, "2020-01-01T00:00:00.000Z", iMs(fExp.Add(456*time.Millisecond)))
+	tStrictThenDefault(t, "1s offset with finer 1ms RFC3339 live hold", secCall([]Earlier{finerMsHold}), RefusalNoClockRead, false, "")
+	roundedMsHold := iSent("mock-round-ms", rSecBase.Add(10*time.Millisecond), otherPath, String, "2020-01-01T00:00:00.000Z", iMs(fExp.Add(-400*time.Millisecond)))
+	tStrictThenDefault(t, "1s offset with 1ms live hold rounding to it", secCall([]Earlier{roundedMsHold}), RefusalNoClockRead, false, "")
+	roundedMsWithDate := iSent("mock-round-ms-date", rSecBase.Add(10*time.Millisecond), otherPath, String, "day 2020-01-01", "day "+fExp.UTC().Format("2006-01-02")+" at "+iMs(fExp.Add(-400*time.Millisecond)))
+	tStrictThenDefault(t, "1s offset with 24h date plus 1ms live hold rounding to it", secCall([]Earlier{roundedMsWithDate}), RefusalNoClockRead, false, "")
+
+	// Negative 4: earlier stated send holding a 24h date AND a percent-escaped
+	// RFC3339 or JWT-encoded exact match of round F's 1ms moment (matched via
+	// rawExtra) -> coarseL must be false, must stay refused.
+	escapedLive := strings.ReplaceAll(iMs(fUntilAt), ":", "%3A")
+	mixedEscaped := iSent("mock-escaped-ms", rBase.Add(-time.Second), otherPath, String, "lease:2026-12-03T12", "lease:2026-12-03T12&at="+escapedLive)
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with 24h date plus escaped exact 1ms live hold", leaseCall(leasePath, recUntil, liveUntil, []Earlier{mixedEscaped}, nil), RefusalNoClockRead, false, "")
+	jwtLive := claimsToken(base64.RawURLEncoding, `{"until":`+liveUntil+`}`, claimSigA)
+	mixedJWT := iSent("mock-jwt-ms", rBase.Add(-time.Second), otherPath, String, "lease:2026-12-03T12", "lease:2026-12-03T12 "+jwtLive)
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with 24h date plus JWT exact 1ms live hold", leaseCall(leasePath, recUntil, liveUntil, []Earlier{mixedJWT}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 5: stateUnknown even when coarseL is true -> must refuse.
+	unknownDate := iSent("mock-unk-date", rTo, otherPath, String, "2026-12-03", "2026-12-03")
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with stateUnknown 24h date hold", leaseCall(leasePath, recUntil, liveUntil, []Earlier{unknownDate}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 6: fUnstated && fGave even when coarseL is true -> must refuse.
+	unstatedDate := startupReq("mock-unstated-date", rBase.Add(-time.Minute), "lease:2026-12-03T12", false)
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with unstated served startup 24h date hold", leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{unstatedDate}), RefusalNoClockRead, false, "")
+
+	// Negative 7: provedClock == false even with coarseL == true -> must refuse.
+	tStrictThenDefault(t, "unproved future ms timestamp with stated startup 24h date hold", leaseCall(leasePath, recUntil, iEpochMs(fRead.Add(90*time.Second)), nil, []Raw{startupDate}), RefusalNoClockRead, false, "")
+
+	// Negative 8: key fields (_id, url.path) stay refused even with coarseL == true.
+	tStrictThenDefault(t, "lease offset at _id key with stated startup 24h date hold", leaseCall("body.docs.msgs.0._id", recUntil, liveUntil, nil, []Raw{startupDate}), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "lease offset at url.path key with stated startup 24h date hold", leaseCall("url.path.2", recUntil, liveUntil, nil, []Raw{startupDate}), RefusalNoClockRead, false, "")
+
+	// Negative 9: partly-read exact holds — an earlier place (send or answer)
+	// whose live text holds round F's exact moment with only the date parsed as
+	// an instant and the sub-unit part written in an unparsed format, split
+	// across fields, compact digits, in the application's zone, or inside a
+	// decoded form -> must NOT be called coarser-only and must stay refused.
+	ansRow := func(name, word string) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.PostgresV3, Spec: models.MockSpec{
+			ReqTimestampMock: rBase.Add(-time.Second), ResTimestampMock: rBase.Add(-time.Second + time.Millisecond),
+			PostgresV3: &models.PostgresV3Spec{Type: models.PostgresV3TypeQuery, Query: &models.PostgresV3QuerySpec{
+				SQLNormalized: "SELECT lease FROM locks WHERE id = 7",
+				Response:      &models.PostgresV3Response{Rows: []models.PostgresV3Cells{{{Value: word}}}, CommandComplete: "SELECT 1"},
+			}},
+		}}, false)
+	}
+	otherAt := rBase.Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		what   string
+		layout string
+		answer bool
+	}{
+		{"send: date + 12h02m57s.300", "2006-01-02 15h04m05s.000", false},
+		{"answer: date + 12h02m57s.300", "2006-01-02 15h04m05s.000", true},
+		{"send: date + dotted time 12.02.57,300", "2006-01-02 15.04.05,000", false},
+		{"answer: date + dotted time 12.02.57,300", "2006-01-02 15.04.05,000", true},
+		{"send: JSON date and time fields", `{"day":"2006-01-02","time":"150405.000"}`, false},
+		{"answer: JSON date and time fields", `{"day":"2006-01-02","time":"150405.000"}`, true},
+		{"send: date + compact time", "2006-01-02 150405000", false},
+		{"send: date + time of day with comma fraction", "2006-01-02T15:04:05,000Z", false},
+	} {
+		rec := otherAt.UTC().Format(tc.layout)
+		live := fUntilAt.UTC().Format(tc.layout)
+		var in Input
+		if tc.answer {
+			in = leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{ansRow("mock-part-ans", rec).ServedAs(1).ServedLive(ansRow("mock-part-ans", live))})
+		} else {
+			in = leaseCall(leasePath, recUntil, liveUntil, []Earlier{iSent("mock-part-send", rBase.Add(-time.Second), otherPath, String, rec, live)}, nil)
+		}
+		tStrictThenDefault(t, tc.what, in, RefusalNoClockRead, false, "")
+	}
+	// Sub-unit time written in the application's zone (IST) beside a UTC date.
+	istUnparsed := iSent("mock-ist-part", rBase.Add(-time.Second), otherPath, String,
+		otherAt.In(ist).Format("2006-01-02 15h04m"), fUntilAt.In(ist).Format("2006-01-02 15h04m"))
+	inIST := leaseCall(leasePath, recUntil, liveUntil, []Earlier{istUnparsed}, nil)
+	inIST.Drifts.zone = ist
+	tStrictThenDefault(t, "send: date + app-zone unparsed hour/minute", inIST, RefusalNoClockRead, false, "")
+	// Wall clock of no zone read in the application's zone (IST): an earlier
+	// live send holding a 24h date plus round F's exact instant written in UTC
+	// is non-coarser via inZone -> must stay refused.
+	wall := func(at time.Time) string { return at.In(ist).Format("2006-01-02T15:04:05.000") }
+	utcBesideDate := iSent("mock-utc-beside-date", rBase.Add(-time.Second), otherPath, String,
+		"day=2026-12-03 at="+iMs(otherAt), "day=2026-12-03 at="+iMs(fUntilAt))
+	inWallUTC := iCall("body.docs.msgs.0.u.$set.untilLocal", String, wall(rUntilAt), wall(fUntilAt), rTo, fTo, w, []Earlier{utcBesideDate}, nil)
+	inWallUTC.Drifts.clientTests = true
+	inWallUTC.Drifts.zone = ist
+	tStrictThenDefault(t, "wall clock in app zone with 24h date plus UTC exact live hold", inWallUTC, RefusalNoClockRead, false, "")
+	// Unparsed time inside a base64-encoded form beside a raw 24h date.
+	b64Part := base64.StdEncoding.EncodeToString([]byte(fUntilAt.UTC().Format("15h04m05s.000")))
+	b64Other := base64.StdEncoding.EncodeToString([]byte(otherAt.UTC().Format("15h04m05s.000")))
+	inB64Part := leaseCall(leasePath, recUntil, liveUntil, []Earlier{
+		iSent("mock-b64-part", rBase.Add(-time.Second), otherPath, String, "day=2026-12-03 blob="+b64Other, "day=2026-12-03 blob="+b64Part),
+	}, nil)
+	tStrictThenDefault(t, "send: raw date + base64 unparsed sub-unit time", inB64Part, RefusalNoClockRead, false, "")
+	// Unpadded single-digit multi-part time ("1h2m3s") at 01:02:03.
+	rEarlyBase := time.Date(2026, 12, 3, 0, 59, 10, 750e6, time.UTC)
+	fEarlyBase := rEarlyBase.Add(FullRoundLead + 20*time.Second)
+	rEarlyRead, fEarlyRead := rEarlyBase.Add(5*time.Millisecond), fEarlyBase.Add(5*time.Millisecond)
+	rEarlyTo, fEarlyTo := rEarlyBase.Add(20*time.Millisecond), fEarlyBase.Add(20*time.Millisecond)
+	// Choose ttl so fEarlyUntil lands on 01:02:03.xxx UTC (all single-digit H/M/S).
+	earlyTTL := time.Date(2026, 12, 3, 1, 2, 3, 300e6, time.UTC).Sub(fEarlyRead)
+	rEarlyUntil, fEarlyUntil := rEarlyRead.Add(earlyTTL), fEarlyRead.Add(earlyTTL)
+	wEarly := (&Window{
+		Rec: Span{From: rEarlyBase, To: rEarlyTo, Began: rEarlyBase.Add(-5 * time.Second)},
+		F:   Span{From: fEarlyBase, To: fEarlyTo, Began: fEarlyBase.Add(-5 * time.Second)},
+	}).ComparesOffsets()
+	singleDigitTime := iSent("mock-single-digits", rEarlyBase.Add(-time.Second), otherPath, String, "2026-12-03 0h1m2s", "2026-12-03 1h2m3s")
+	inSingle := iCall(leasePath, Number, iEpochMs(rEarlyUntil), iEpochMs(fEarlyUntil), rEarlyTo, fEarlyTo, wEarly, []Earlier{singleDigitTime}, nil)
+	inSingle.Drifts.clientTests = true
+	tStrictThenDefault(t, "send: date + unpadded single-digit 1h2m3s", inSingle, RefusalNoClockRead, false, "")
+
+	// Negative 10: round F's value glued inside a token in raw text or in a
+	// declared decoded form beside a raw 24h date -> must stay refused.
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	for _, tc := range []struct{ what, rec, live string }{
+		{"raw date + base64 of lease_<value>", "day=2026-12-03 ref=" + b64("lease_1"), "day=2026-12-03 ref=" + b64("lease_"+liveUntil)},
+		{"raw date + base64 of v<value>x", "day=2026-12-03 ref=" + b64("v1x"), "day=2026-12-03 ref=" + b64("v"+liveUntil+"x")},
+		{"raw date + percent-escaped lease_<value>", "day=2026-12-03 ref=lease%5F1", "day=2026-12-03 ref=lease%5F" + liveUntil},
+		{"raw date + raw lease_<value>", "day=2026-12-03 ref=lease_1", "day=2026-12-03 ref=lease_" + liveUntil},
+		{"raw date + raw <value>ms", "day=2026-12-03 ttl=1ms", "day=2026-12-03 ttl=" + liveUntil + "ms"},
+	} {
+		in := leaseCall(leasePath, recUntil, liveUntil, []Earlier{
+			iSent("mock-glued", rBase.Add(-time.Second), otherPath, String, tc.rec, tc.live),
+		}, nil)
+		tStrictThenDefault(t, tc.what, in, RefusalNoClockRead, false, "")
+	}
+}
+
+// The coarser-only live hold checks must behave identically when every text
+// falls past readerBudget (the scanned path of formMomentIndex and scanForms).
+func TestCoarserLiveHoldScannedPathParity(t *testing.T) {
+	defer func(b, r int64) { bodyBudget, readerBudget = b, r }(bodyBudget, readerBudget)
+	bodyBudget, readerBudget = 0, 1
+	TestTheTimeDefaultSettlesLeaseOffsetWithCoarserLiveHold(t)
+}
+
+// Because coarserOnly is shared by coarseR (answer()), an earlier served answer
+// that holds the recorded moment inside a declared form (percent-escaped,
+// base64, or a JWT claim) beside a raw coarse date or hour is not coarser-only:
+// for a typed Instant value it binds the answer as the value's source in both
+// strict mode and under the time default (never falling through to settle by
+// form). Untyped String values keep requiring raw text match (byText), and an
+// answer holding only a coarse date beside an unrelated digit stays refused.
+func TestCoarserOnlyAnswerInDeclaredFormBindsTypedInstant(t *testing.T) {
+	rBase := time.Date(2026, 12, 3, 12, 0, 10, 750e6, time.UTC)
+	fBase := rBase.Add(FullRoundLead + 75*time.Second)
+	rRead, fRead := rBase.Add(5*time.Millisecond), fBase.Add(5*time.Millisecond)
+	rTo, fTo := rBase.Add(20*time.Millisecond), fBase.Add(20*time.Millisecond)
+	rUntilAt, fUntilAt := rRead.Add(30*time.Second), fRead.Add(30*time.Second)
+	w := (&Window{
+		Rec: Span{From: rBase, To: rTo, Began: rBase.Add(-5 * time.Second)},
+		F:   Span{From: fBase, To: fTo, Began: fBase.Add(-5 * time.Second)},
+	}).ComparesOffsets()
+	recV, liveV := iMs(rUntilAt), iMs(fUntilAt)
+	esc := func(s string) string { return strings.ReplaceAll(s, ":", "%3A") }
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(`{"at":"` + s + `"}`)) }
+	jwt := func(s string) string { return claimsToken(base64.RawURLEncoding, `{"until":"`+s+`"}`, claimSigA) }
+	ans := func(name, word string) Raw {
+		return RawOf(&models.Mock{Name: name, Kind: models.PostgresV3, Spec: models.MockSpec{
+			ReqTimestampMock: rBase.Add(-time.Second), ResTimestampMock: rBase.Add(-time.Second + time.Millisecond),
+			PostgresV3: &models.PostgresV3Spec{Type: models.PostgresV3TypeQuery, Query: &models.PostgresV3QuerySpec{
+				SQLNormalized: "SELECT link FROM leases WHERE id = 7",
+				Response:      &models.PostgresV3Response{Rows: []models.PostgresV3Cells{{{Value: word}}}, CommandComplete: "SELECT 1"},
+			}},
+		}}, false)
+	}
+	for _, tc := range []struct {
+		what      string
+		rec, live string
+		rawBind   bool
+	}{
+		{"escaped+date", "d=2026-12-03&at=" + esc(recV), "d=2026-12-03&at=" + esc(liveV), false},
+		{"escaped-only", "at=" + esc(recV), "at=" + esc(liveV), false},
+		{"base64+date", "d=2026-12-03 blob=" + b64(recV), "d=2026-12-03 blob=" + b64(liveV), false},
+		{"jwt+hour", "lease:2026-12-03T12 " + jwt(recV), "lease:2026-12-03T12 " + jwt(liveV), false},
+		{"raw+date", "d=2026-12-03&at=" + recV, "d=2026-12-03&at=" + liveV, true},
+	} {
+		name := "mock-ans-" + tc.what
+		a := ans(name, tc.rec).ServedAs(1).ServedLive(ans(name, tc.live))
+		for _, tf := range []bool{false, true} {
+			inTyped := iCall("body.docs.msgs.0.u.$set.untilTyped", Instant, recV, liveV, rTo, fTo, w, nil, []Raw{a})
+			inTyped.Drifts.clientTests = true
+			inTyped.TimeForm = tf
+			iValue(t, tc.what+" typed Instant (TimeForm="+strconv.FormatBool(tf)+")", oWord(t, Decide(inTyped), recV, liveV), name)
+
+			inStr := iCall("body.docs.msgs.0.u.$set.untilText", String, recV, liveV, rTo, fTo, w, nil, []Raw{a})
+			inStr.Drifts.clientTests = true
+			inStr.TimeForm = tf
+			if tc.rawBind {
+				iValue(t, tc.what+" untyped String (TimeForm="+strconv.FormatBool(tf)+")", oWord(t, Decide(inStr), recV, liveV), name)
+			} else {
+				oRefused(t, tc.what+" untyped String (TimeForm="+strconv.FormatBool(tf)+")", oWord(t, Decide(inStr), recV, liveV), RefusalNoClockRead)
+			}
+		}
+	}
+	// Control: an earlier changed answer holding only a 24h date beside an
+	// unrelated digit (even matching the hour "12") must stay coarseR=true so
+	// answer() does not bind it as a source.
+	coarseOnlyAns := ans("mock-ans-coarse-only", "d=2026-12-03&id=12").ServedAs(1).ServedLive(ans("mock-ans-coarse-only", "d=2026-12-03&id=13"))
+	inCoarse := iCall("body.docs.msgs.0.u.$set.untilText", String, recV, liveV, rTo, fTo, w, nil, []Raw{coarseOnlyAns})
+	inCoarse.Drifts.clientTests = true
+	oRefused(t, "coarse date answer with unrelated digit stays refused (not bound)", oWord(t, Decide(inCoarse), recV, liveV), RefusalNoClockRead)
 }

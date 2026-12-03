@@ -25,10 +25,10 @@ import (
 //     holds); a read whose offset or span learning proved in both runs but
 //     refused as no-clock-read (strict clock-offset bounds, a fine or wide
 //     window, or a server-test read since its test began) with no earlier
-//     place holding round F's moment, of a state keploy cannot read, or
-//     given by round F before the call with its view unstated; or a moment
-//     sent at two places, each its own call's read of the clock
-//     (two-sources).
+//     place holding round F's moment (other than solely via a coarser unit),
+//     of a state keploy cannot read, or given by round F before the call with
+//     its view unstated; or a moment sent at two places, each its own call's
+//     read of the clock (two-sources).
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under
@@ -119,8 +119,9 @@ func atKey(path string, declared bool) bool {
 
 // heldRead is d, a refusal of a value learning read as the application's
 // clock (see above; for no-clock-read, with no earlier place holding round F's
-// moment, of a state keploy cannot read, or given by round F before the call
-// with its view unstated), marked so for timeDefault.
+// moment other than solely via a coarser unit, of a state keploy cannot read,
+// or given by round F before the call with its view unstated), marked so for
+// timeDefault.
 func (dc *decider) heldRead(d Decision) Decision {
 	dc.readClock = true
 	return d

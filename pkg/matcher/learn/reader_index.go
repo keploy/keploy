@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"index/suffixarray"
 	"io"
+	"math/bits"
 	"runtime"
 	"slices"
 	"strconv"
@@ -453,6 +454,47 @@ func (t *readerText) contains(w string) (held, read bool) {
 		return held, ok
 	}
 	return w == "" || len(ix.Lookup([]byte(w), 1)) > 0, true
+}
+
+// scanForms runs check on the text and its declared decoded forms, sharing the
+// e.forms cache slot with wordIn within budget and falling back to textForms
+// past budget. read is false where the recording was not read.
+func (t *readerText) scanForms(check func(u string) bool) (matched, read bool) {
+	var text string
+	forms, scanned, ok := indexOnce(t, func(e *readerEntry) *answer[string] { return &e.forms },
+		uncapped(func(s string, _ []rawField) string { text = s; return t.formsOf(s) }), textBytes,
+		func(s string, _ []rawField) {
+			for _, f := range textForms(s) {
+				if check(f) {
+					matched = true
+					return
+				}
+			}
+		})
+	if scanned || !ok {
+		return matched, ok
+	}
+	if t.e != nil && t.e.forms.ok {
+		text = t.e.text
+	}
+	if check(text) {
+		return true, true
+	}
+	if forms != "" && check(forms) {
+		return true, true
+	}
+	return false, true
+}
+
+// containsInForms reports whether the text or any of its declared decoded forms
+// contains w as a substring (whole word or glued inside a longer token). read
+// is false where the recording was not read.
+func (t *readerText) containsInForms(w string) (held, read bool) {
+	in, ok := t.contains(w)
+	if !ok || in {
+		return in, ok
+	}
+	return t.scanForms(func(u string) bool { return strings.Contains(u, w) })
 }
 
 // suffixBytes is what the suffix array of an n-byte text holds, as the
@@ -1652,6 +1694,17 @@ func eachB64Run(s string, spans []instant, yield func(start, end int) bool) {
 	variables.EachToken(s, from, len(s), yield)
 }
 
+// formMomentIndex returns the cached momentIndex of t's text and its declared
+// forms (e.formSpans) using one shared form-span reader across holdsMoment and
+// coarserFormCheck. Past budget, scan is called on the form spans read now.
+func (t *readerText) formMomentIndex(scan func([]instant)) (ix momentIndex, scanned, ok bool) {
+	dc := t.x.dc
+	forms := func(s string) []instant { return slices.Concat(dc.spansOf(s), dc.spansOf(dc.rawExtra(s))) }
+	return indexOnce(t, func(e *readerEntry) *answer[momentIndex] { return &e.formSpans },
+		uncapped(func(s string, _ []rawField) momentIndex { return newMomentIndex(forms(s)) }), momentIndexBytes,
+		func(s string, _ []rawField) { scan(forms(s)) })
+}
+
 // holdsMoment reports whether an instant of the text names m by moment
 // (byMoment), and whether one does so at a fine cut, in the text or any of
 // its declared forms, the forms main reads an instant in (holdsExact(text)
@@ -1660,21 +1713,17 @@ func eachB64Run(s string, spans []instant, yield func(start, end int) bool) {
 // kept in the orders momentIndex looks them up by. Past the budget each
 // question asks of every instant of the text read now, and orders none.
 func (t *readerText) holdsMoment(m moment) (held, fine, read bool) {
-	dc := t.x.dc
 	asked := func() { t.x.momentAsks++ }
-	forms := func(s string) []instant { return slices.Concat(dc.spansOf(s), dc.spansOf(dc.rawExtra(s))) }
-	ix, scanned, ok := indexOnce(t, func(e *readerEntry) *answer[momentIndex] { return &e.formSpans },
-		uncapped(func(s string, _ []rawField) momentIndex { return newMomentIndex(forms(s)) }), momentIndexBytes,
-		func(s string, _ []rawField) {
-			for _, sp := range forms(s) {
-				if !sp.keyed {
-					continue
-				}
-				asked()
-				h, f := byMoment(sp.moment(), m)
-				held, fine = held || h, fine || f
+	ix, scanned, ok := t.formMomentIndex(func(spans []instant) {
+		for _, sp := range spans {
+			if !sp.keyed {
+				continue
 			}
-		})
+			asked()
+			h, f := byMoment(sp.moment(), m)
+			held, fine = held || h, fine || f
+		}
+	})
 	if !ok {
 		return false, false, false
 	}
@@ -1682,6 +1731,324 @@ func (t *readerText) holdsMoment(m moment) (held, fine, read bool) {
 		held, fine = ix.holds(m, asked)
 	}
 	return held, fine, true
+}
+
+// coarserFormCheck inspects every keyed instant of t's text and its declared
+// forms (the exact formSpans set holdsMoment reads) against ms. It reports
+// whether any instant holds any moment of ms at the same key or via a
+// non-finer cut (truncation or rounding), and otherwise the finest coarse unit
+// (cutsEach's finer rule) at which an instant covers any moment of ms. read is
+// false where the text could not be read.
+func (t *readerText) coarserFormCheck(ms []moment) (nonCoarser bool, coarseUnit time.Duration, read bool) {
+	check := func(h moment) bool {
+		t.x.momentAsks++
+		for _, mm := range ms {
+			if h.key == mm.key || cuts(h, mm, func(c cutRule) bool { return !c.finer }) {
+				nonCoarser = true
+				return true
+			}
+			cuts(h, mm, func(c cutRule) bool {
+				if c.finer && c.unit > 0 {
+					u := time.Duration(c.unit)
+					if coarseUnit == 0 || u < coarseUnit {
+						coarseUnit = u
+					}
+				}
+				return false
+			})
+		}
+		return false
+	}
+	ix, scanned, ok := t.formMomentIndex(func(spans []instant) {
+		for _, sp := range spans {
+			if sp.keyed && check(sp.moment()) {
+				return
+			}
+		}
+	})
+	if !ok {
+		return false, 0, false
+	}
+	if !scanned {
+		for _, h := range ix.moments {
+			if check(h) {
+				return true, 0, true
+			}
+		}
+	}
+	return nonCoarser, coarseUnit, true
+}
+
+// subUnitTarget holds one wall-clock reading of a moment below a coarse unit
+// (hour or day), used by hasSubUnitDigits to detect unparsed time components
+// standing outside the instants keploy read.
+type subUnitTarget struct {
+	checkHour bool
+	checkSec  bool
+	hh, mm    string
+	ss        string
+	h1, m1    string
+	s1        string
+	hhmm      string
+	mmss      string
+	ssfrac    string
+	frac      string
+	fracTrim  string
+	fracMs    string
+	sod       string
+	msod      string
+	slots     uint8
+}
+
+func twoDigits(v int) string {
+	return string([]byte{'0' + byte(v/10), '0' + byte(v%10)})
+}
+
+func fracWidth(res time.Duration) int {
+	if res <= 0 || res >= time.Second {
+		return 0
+	}
+	d := time.Second
+	fw := 0
+	for d > res && fw < 9 {
+		d /= 10
+		fw++
+	}
+	return fw
+}
+
+func newSubUnitTarget(h, m, s, ns int, res, coarseUnit time.Duration) subUnitTarget {
+	fw := fracWidth(res)
+	t := subUnitTarget{
+		checkHour: coarseUnit > time.Hour,
+		checkSec:  res <= time.Second,
+		hh:        twoDigits(h),
+		mm:        twoDigits(m),
+		ss:        twoDigits(s),
+		h1:        strconv.Itoa(h),
+		m1:        strconv.Itoa(m),
+		s1:        strconv.Itoa(s),
+	}
+	t.hhmm = t.hh + t.mm
+	t.mmss = t.mm + t.ss
+	if fw > 0 {
+		nnn := fmt.Sprintf("%09d", ns)
+		t.frac = nnn[:fw]
+		t.fracTrim = strings.TrimRight(t.frac, "0")
+		if fw > 3 {
+			t.fracMs = nnn[:3]
+		}
+		t.ssfrac = t.ss + t.frac
+	}
+	if t.checkHour {
+		if sod := h*3600 + m*60 + s; sod >= 10 {
+			t.sod = strconv.Itoa(sod)
+		}
+		if fw >= 3 {
+			if msod := (h*3600+m*60+s)*1000 + ns/int(time.Millisecond); msod >= 10 {
+				t.msod = strconv.Itoa(msod)
+			}
+		}
+	}
+	return t
+}
+
+func (tg *subUnitTarget) matchesRun(run string) bool {
+	if tg.checkHour {
+		if run == tg.hh || (len(run) >= 4 && strings.Contains(run, tg.hhmm)) ||
+			(tg.sod != "" && run == tg.sod) || (tg.msod != "" && run == tg.msod) {
+			return true
+		}
+	}
+	if run == tg.mm {
+		return true
+	}
+	if tg.checkSec && (run == tg.ss || (len(run) >= 4 && strings.Contains(run, tg.mmss))) {
+		return true
+	}
+	if tg.frac != "" {
+		if len(tg.frac) >= 2 && (run == tg.frac || (len(tg.frac) >= 3 && len(run) <= 9 && strings.HasPrefix(run, tg.frac))) {
+			return true
+		}
+		if len(tg.fracTrim) >= 2 && run == tg.fracTrim {
+			return true
+		}
+		if tg.fracMs != "" && run == tg.fracMs {
+			return true
+		}
+		if tg.checkSec && len(run) >= 3 && strings.Contains(run, tg.ssfrac) {
+			return true
+		}
+	}
+	// Single-digit unpadded component matching: each uncovered run may satisfy
+	// at most one unmatched slot so one unrelated digit (e.g. "1" or "7") never
+	// triggers on its own, while unpadded multi-part times (e.g. "1h2m3s") do.
+	switch {
+	case tg.checkHour && tg.slots&1 == 0 && run == tg.h1:
+		tg.slots |= 1
+	case tg.slots&2 == 0 && run == tg.m1:
+		tg.slots |= 2
+	case tg.checkSec && tg.slots&4 == 0 && run == tg.s1:
+		tg.slots |= 4
+	case tg.fracTrim != "" && tg.slots&8 == 0 && run == tg.fracTrim:
+		tg.slots |= 8
+	}
+	return bits.OnesCount8(tg.slots) >= 2
+}
+
+func subUnitTargets(ms []moment, coarseUnit time.Duration, appZone *time.Location) []subUnitTarget {
+	type key struct {
+		h, m, s, ns int
+		res         time.Duration
+	}
+	seen := map[key]bool{}
+	var out []subUnitTarget
+	add := func(h, m, s, ns int, res time.Duration) {
+		k := key{h, m, s, ns, res}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, newSubUnitTarget(h, m, s, ns, res, coarseUnit))
+	}
+	for _, mm := range ms {
+		w := mm.wall
+		if mm.key.day {
+			w = mm.key.at
+		}
+		if w >= 0 && w < nsPerDay {
+			add(int(w/int64(time.Hour)), int((w%int64(time.Hour))/int64(time.Minute)),
+				int((w%int64(time.Minute))/int64(time.Second)), int(w%int64(time.Second)), mm.res)
+		}
+		if !mm.key.day {
+			u := time.Unix(0, mm.key.at).UTC()
+			add(u.Hour(), u.Minute(), u.Second(), u.Nanosecond(), mm.res)
+			if appZone != nil {
+				loc := time.Unix(0, mm.key.at).In(appZone)
+				add(loc.Hour(), loc.Minute(), loc.Second(), loc.Nanosecond(), mm.res)
+			}
+		}
+	}
+	return out
+}
+
+// scanUncoveredDigits visits every maximal ASCII digit run in u that is not
+// completely contained inside a keyed instant span of spans.
+func scanUncoveredDigits(u string, spans []instant, visit func(run string) bool) bool {
+	type byteRange struct{ start, end int }
+	var cov []byteRange
+	for _, sp := range spans {
+		if sp.keyed && sp.start < sp.end {
+			cov = append(cov, byteRange{sp.start, sp.end})
+		}
+	}
+	if len(cov) > 1 {
+		slices.SortFunc(cov, func(a, b byteRange) int {
+			if c := cmp.Compare(a.start, b.start); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.end, a.end)
+		})
+		// Drop intervals nested inside an earlier span so both start and end
+		// are strictly increasing for a single-pass containment cursor.
+		n := 0
+		maxEnd := -1
+		for _, r := range cov {
+			if r.end > maxEnd {
+				cov[n] = r
+				n++
+				maxEnd = r.end
+			}
+		}
+		cov = cov[:n]
+	}
+	c := 0
+	for i := 0; i < len(u); {
+		if !isDigit(u[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(u) && isDigit(u[j]) {
+			j++
+		}
+		for c < len(cov) && cov[c].end < j {
+			c++
+		}
+		if c >= len(cov) || cov[c].start > i || j > cov[c].end {
+			if visit(u[i:j]) {
+				return true
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// blankKeyedSpans returns s with every keyed instant span replaced by ASCII
+// spaces (same byte length), so quoted-printable decoding cannot split a
+// query-separator "=20" at the start of a read 20xx date into bare digits.
+func blankKeyedSpans(s string, spans []instant) string {
+	var b []byte
+	for _, sp := range spans {
+		if !sp.keyed || sp.start >= sp.end || sp.end > len(s) {
+			continue
+		}
+		if b == nil {
+			b = []byte(s)
+		}
+		for i := sp.start; i < sp.end; i++ {
+			b[i] = ' '
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
+// hasSubUnitDigits reports whether t's text or any of its declared decoded
+// forms contains ASCII digit runs outside the instants keploy read that match
+// any moment of ms below coarseUnit (in UTC, the moment's own zone, or
+// appZone). read is false where the text could not be read.
+func (t *readerText) hasSubUnitDigits(ms []moment, coarseUnit time.Duration, appZone *time.Location) (matched, read bool) {
+	targets := subUnitTargets(ms, coarseUnit, appZone)
+	if len(targets) == 0 {
+		return false, true
+	}
+	s, ok := t.textNow()
+	if !ok {
+		return false, false
+	}
+	dc := t.x.dc
+	check := func(u string, spans []instant) bool {
+		return scanUncoveredDigits(u, spans, func(run string) bool {
+			for i := range targets {
+				if targets[i].matchesRun(run) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	d := decodeForms(s)
+	base := s
+	if d.hasDec {
+		base = d.dec
+	}
+	if check(base, dc.spansOf(base)) {
+		return true, true
+	}
+	if d.b != "" && check(d.b, dc.spansOf(d.b)) {
+		return true, true
+	}
+	if d.hasQ {
+		blanked := blankKeyedSpans(s, dc.spansOf(s))
+		if q := qpForm(blanked); q != blanked && check(q, dc.spansOf(q)) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // momentIndex is the moments of a text's instants that name one

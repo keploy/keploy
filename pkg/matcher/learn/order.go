@@ -1819,12 +1819,16 @@ func (dc *decider) textInstant(path string, bare variables.Address, rec, live st
 // text, and whether that hold is at a fine cut (fr, fl).
 type instantHold struct {
 	p evPlace
-	// coarseR: R's text holds R's value only as an instant of a coarser
-	// unit (a day, an hour) that the value, cut to it, is (coarserOnly).
+	// coarseR: R's text holds R's value only as an instant of a coarser unit
+	// (a day, an hour) that the value, cut to it, is (coarserOnly); governs
+	// whether an earlier answer is a source in answer().
+	// coarseL: F's text holds F's value only as such a coarser unit AND carries
+	// no unparsed sub-unit digits of F's moment outside the instants keploy
+	// read (coarserOnlyLive); governs holdsLiveOrUnknown.
 	// A recording's place is held in one of its halves: a moment F's view
 	// of it holds only in the request the application sent there is a
 	// send, which the send rules decide, never a pick from what F gave.
-	hr, hl, fr, fl, coarseR bool
+	hr, hl, fr, fl, coarseR, coarseL bool
 	// rank orders the places that name a value: by its exact text (0),
 	// else by the finest cut that gives it (its unit in nanoseconds).
 	rank int64
@@ -1868,14 +1872,15 @@ func heldWhere(hs []instantHold, keep func(instantHold) bool) []evPlace {
 	return out
 }
 
-// holdsLiveOrUnknown reports whether any hold in hs holds round F's moment,
-// has a state other than the two known states (stateBefore or stateNotBefore),
-// or was given by round F before the call with an unstated view so keploy
-// cannot rule out round F's moment standing there (fail closed).
+// holdsLiveOrUnknown reports whether any hold in hs holds round F's moment
+// (other than solely via a coarser unit covering it, coarseL), has a state
+// other than the two known states (stateBefore or stateNotBefore), or was
+// given by round F before the call with an unstated view so keploy cannot rule
+// out round F's moment standing there (fail closed).
 func holdsLiveOrUnknown(hs []instantHold) bool {
 	for _, h := range hs {
 		p := h.p
-		if h.hl || (p.state != stateBefore && p.state != stateNotBefore) || p.fUnstated && p.fGave {
+		if h.hl && !h.coarseL || (p.state != stateBefore && p.state != stateNotBefore) || p.fUnstated && p.fGave {
 			return true
 		}
 	}
@@ -2066,18 +2071,57 @@ func escapeMoves(text string, sp instant) bool {
 // longest time a percent-encoder writes twice over.
 const escapeReach = 128
 
-// coarserOnly reports whether t, which holds w (moment m), holds it only
+// coarserUnit reports whether t, which holds w (moment m), holds it only
 // as an instant of a coarser unit that m, cut to it, is (cutsEach's finer
-// rule: a served date beside the application's own time of day). Such a
-// place gives none of m's part below that unit, where its change lies, so
-// it is no answer's source: bound to it, a replay would check the date
-// alone and pass any time of that day. A wall clock of no zone is read in
-// the application's zone too (inZone).
+// rule: a served date beside the application's own time of day), returning
+// that finest coarse unit and the moment(s) checked (m and inZone(m)).
+//
+// It checks w as a substring (whole word or glued inside a longer token) in
+// the raw text and its declared decoded forms (containsInForms, via formsOf /
+// textForms), and checks every keyed instant of the raw text and its rawExtra
+// forms (coarserFormCheck, sharing holdsMoment's formSpans index) for an exact
+// key or non-finer cut (truncation or rounding). Failing to read the text
+// fails closed (ok == false).
+func (dc *decider) coarserUnit(t *readerText, w string, m moment) (time.Duration, []moment, bool) {
+	in, ok := t.containsInForms(w)
+	if !ok || in {
+		return 0, nil, false
+	}
+	ms := []moment{m}
+	if z, ok := dc.inZone(m); ok {
+		ms = append(ms, z)
+	}
+	nonCoarser, unit, read := t.coarserFormCheck(ms)
+	if !read || nonCoarser || unit == 0 {
+		return 0, nil, false
+	}
+	return unit, ms, true
+}
+
+// coarserOnly reports whether t holds w (moment m) solely as a coarser-unit
+// instant (coarserUnit). Shared by coarseR (answer()), so an earlier answer
+// holding the recorded moment inside a declared form (percent-escaped, base64,
+// JWT, or glued inside a longer token) is not treated as coarser-only and
+// binds a typed instant as its source.
 func (dc *decider) coarserOnly(t *readerText, w string, m moment) bool {
-	in, ok := t.contains(w)
-	return ok && !in && dc.namedBy(t, m, func(h, m moment) bool {
-		return h.key == m.key || cuts(h, m, func(c cutRule) bool { return !c.finer })
-	}) == 0
+	_, _, ok := dc.coarserUnit(t, w, m)
+	return ok
+}
+
+// coarserOnlyLive reports whether round F's text t holds w (moment m) solely
+// as a coarser-unit instant AND contains no unparsed sub-unit digits of m
+// (below the covering coarse unit, in UTC, m's own zone, or dc.dr.zone) outside
+// the instants keploy read across the text and its declared decoded forms.
+// Used for coarseL so a partly-read exact hold (an unreadable time format,
+// split date/time fields, or compact digits beside a readable date) fails
+// closed and never settles by form.
+func (dc *decider) coarserOnlyLive(t *readerText, w string, m moment) bool {
+	unit, ms, ok := dc.coarserUnit(t, w, m)
+	if !ok {
+		return false
+	}
+	sub, read := t.hasSubUnitDigits(ms, unit, dc.dr.zone)
+	return read && !sub
 }
 
 // cutOfFinerOnly reports whether t, which holds w (moment m), holds it only
@@ -2568,8 +2612,10 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 				return dc.refuse(path, at, n, r, l, RefusalUnread, dc.unreadWhy(), nil, Edit{Kind: EditReRecord}, dc.fieldNoise(path))
 			}
 			if hr || hl {
-				hs = append(hs, instantHold{p: p, hr: hr, hl: hl, fr: fr, fl: fl, coarseR: hr && c.rm != nil && dc.coarserOnly(p.t.rec, r, *c.rm),
-					rank: min(dc.rank(p.t.rec, r, c.rm, hr), dc.rank(p.t.live, l, c.lm, hl))})
+				hs = append(hs, instantHold{p: p, hr: hr, hl: hl, fr: fr, fl: fl,
+					coarseR: hr && c.rm != nil && dc.coarserOnly(p.t.rec, r, *c.rm),
+					coarseL: hl && c.lm != nil && dc.coarserOnlyLive(p.t.live, l, *c.lm),
+					rank:    min(dc.rank(p.t.rec, r, c.rm, hr), dc.rank(p.t.live, l, c.lm, hl))})
 			}
 			if hr && !hl && len(c.aside) < maxLinePlaces && !slices.Contains(c.aside, p.name) {
 				c.aside = append(c.aside, p.name)
@@ -3115,9 +3161,10 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		// below refuses an offset the window holds, or a server test's span
 		// from its begin holds a plain read: learning read the value as the
 		// application's clock, which the time default settles where no
-		// earlier place holds round F's moment, has a state keploy cannot
-		// read, or was given by round F before the call with its view
-		// unstated (heldRead at the no-clock-read refusal).
+		// earlier place holds round F's moment (other than solely via a
+		// coarser unit), has a state keploy cannot read, or was given by
+		// round F before the call with its view unstated (heldRead at the
+		// no-clock-read refusal).
 		if cutWhy != "" {
 			provedClock = true
 		}
