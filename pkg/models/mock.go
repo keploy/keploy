@@ -1334,6 +1334,10 @@ type MockState struct {
 	// (ExactServing.Concurrent), not as one of its own: whose call it was is
 	// settled at the set's end. An agent that predates it reports none.
 	Concurrent bool `json:"concurrent,omitempty"`
+	// ExcusedAbsentHeaders lists the sorted, deduplicated lowercased names of
+	// absent recorded outgoing headers that were excused when this mock was
+	// selected and served. Populated only on served mocks.
+	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
 	// LearnedAfterEnd says the parser that consumed the mock reported, after
 	// the test set's learn step ended (MockFilterParams.LearnEnded: a retry
 	// cycle, an out-of-order streaming pass), learning the copy exact serving

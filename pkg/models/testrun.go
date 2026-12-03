@@ -103,6 +103,38 @@ type TestReport struct {
 	// before its first test or after its last. They never fail
 	// the set, nor land in UnclaimedCalls. Absent when there is none.
 	SetAnswers []UnmatchedCall `json:"setAnswers,omitempty" yaml:"set_answers,omitempty"`
+	// DroppedJavaAgents lists the redacted -javaagent tokens Keploy stripped
+	// from the replay pod when DroppedJavaAgentsState is checked_dropped.
+	DroppedJavaAgents []string `json:"droppedJavaAgents,omitempty" yaml:"droppedJavaAgents,omitempty"`
+	// DroppedJavaAgentsState is the three-state result of checking whether
+	// Keploy dropped a customer -javaagent from the replay pod:
+	// checked_dropped, checked_none, or unknown.
+	DroppedJavaAgentsState string `json:"droppedJavaAgentsState,omitempty" yaml:"droppedJavaAgentsState,omitempty"`
+	// ExcusedAbsentHeaders summarizes the absent outgoing propagated headers
+	// that actually excused a served call in this run, with call counts.
+	ExcusedAbsentHeaders []ExcusedAbsentHeaderSummary `json:"excusedAbsentHeaders,omitempty" yaml:"excusedAbsentHeaders,omitempty"`
+	// AbsentHeadersNotApplied explains that absent propagated-header rules
+	// were sent by the client but not acknowledged by an older agent.
+	AbsentHeadersNotApplied string `json:"absentHeadersNotApplied,omitempty" yaml:"absentHeadersNotApplied,omitempty"`
+	// AbsentHeadersNotExcusedReason explains why absent propagated headers
+	// were not excused (e.g. no agent dropped, unknown state, or unstamped set).
+	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
+}
+
+// Three-state values for TestReport.DroppedJavaAgentsState.
+const (
+	DroppedJavaAgentsStateCheckedDropped = "checked_dropped"
+	DroppedJavaAgentsStateCheckedNone    = "checked_none"
+	DroppedJavaAgentsStateUnknown        = "unknown"
+)
+
+// ExcusedAbsentHeaderSummary records one absent header name that excused at
+// least one served call or test response during a test set run.
+type ExcusedAbsentHeaderSummary struct {
+	Name   string `json:"name" yaml:"name"`
+	Calls  int    `json:"calls" yaml:"calls"`
+	Rule   string `json:"rule,omitempty" yaml:"rule,omitempty" bson:"rule,omitempty"`
+	Reason string `json:"reason,omitempty" yaml:"reason,omitempty" bson:"reason,omitempty"`
 }
 
 // CaptureVerificationStatus is the outcome of checking that the agent tracked
@@ -1069,6 +1101,13 @@ const (
 	// and Differs the body fields the call differs from it at ("body.ts"),
 	// or "body" for bodies with no fields to compare.
 	AnswerClosestBody = "closest_body"
+	// AnswerHeaderExcused: the call was answered with its own recording after
+	// one or more outgoing request header differences were deterministically
+	// excused by a registered header-excusal rule (names/rules only, never
+	// values). ClosestMock names the recording, Differs names the excused
+	// header fields ("header.<name>"), FieldReasons gives each header's rule
+	// and reason, and Diff summarizes the excusals.
+	AnswerHeaderExcused = "header_excused"
 )
 
 // AnsweredAsAnother reports whether answer says the call was answered with
@@ -1523,6 +1562,10 @@ type Result struct {
 	HeadersResult  []HeaderResult `json:"headers_result" bson:"headers_result" yaml:"headers_result"`
 	BodyResult     []BodyResult   `json:"body_result" bson:"body_result" yaml:"body_result"`
 	BodySizeResult IntResult      `json:"body_size_result,omitempty" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB)
+	// EnvNoise lists response fields whose differences were explained strictly
+	// by admission-rewritten environment variables during auto-replay (names
+	// only, never values). Empty outside auto-replay or when no env rewrite hit.
+	EnvNoise []EnvNoiseHit `json:"env_noise,omitempty" bson:"env_noise,omitempty" yaml:"env_noise,omitempty"`
 	// GrpcDecode says how a gRPC test's bodies are shown: which schema
 	// decoded each side, or why a side is shown as recorded. Display only:
 	// the verdict is always the field-number comparison. Nil for HTTP and for

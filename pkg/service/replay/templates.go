@@ -759,21 +759,53 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 }
 
 // testOpening is what the mock filter that opens a test case carries for it
-// (proven switch): the values its request gives (requestVariables), and, in
-// record's full round, its request itself (testRequestOf), which the agent's
-// learn step reads.
+// (proven switch): the values its request gives (requestVariables), absent
+// agent-header excusal rules (both modes), and, in record's full round, its
+// request itself (testRequestOf), which the agent's learn step reads.
 type testOpening struct {
-	vars    []models.VariableBinding
-	request *models.TestRequest
+	vars             []models.VariableBinding
+	request          *models.TestRequest
+	absentPropagated map[string]string
+	absentHopMinted  map[string]string
+	absentMintedKeys []string
+	absentReasons    map[string]AbsentHeaderReason
 }
 
 // openingOf is tc's opening for testSetID. Under the proven switch (outside
 // record's learning round, so declared bindings are never learned onto disk)
 // it carries template request bindings plus any declared bindings from an
 // OpeningVariablesProvider hook, deduplicated by name so template bindings
-// stay intact.
+// stay intact. OpeningAbsentAgentHeadersProvider (or the fallback
+// OpeningAbsentPropagatedHeadersProvider) runs in both non-proven and proven
+// modes whenever tc is non-nil.
 func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.TestCase) testOpening {
 	o := testOpening{vars: requestVariables(run, tc)}
+	if tc != nil {
+		if prov, ok := r.hookImpl.(OpeningAbsentAgentHeadersProvider); ok {
+			ah := prov.AbsentAgentHeaders(testSetID, tc)
+			o.absentPropagated = ah.Propagated
+			o.absentHopMinted = ah.HopMinted
+			o.absentMintedKeys = ah.MintedKeys
+			o.absentReasons = ah.Reasons
+			r.absentExcused.recordReasons(ah.Reasons)
+		} else if prov, ok := r.hookImpl.(OpeningAbsentPropagatedHeadersProvider); ok {
+			o.absentPropagated = prov.AbsentPropagatedHeaders(testSetID, tc)
+			if len(o.absentPropagated) > 0 {
+				reasons := make(map[string]AbsentHeaderReason, len(o.absentPropagated))
+				for k := range o.absentPropagated {
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if lk != "" {
+						reasons[lk] = AbsentHeaderReason{
+							Rule:   "agent_headers",
+							Reason: "propagated from incoming request",
+						}
+					}
+				}
+				o.absentReasons = reasons
+				r.absentExcused.recordReasons(reasons)
+			}
+		}
+	}
 	if provenswitch.On() && !r.learning() && tc != nil {
 		if prov, ok := r.hookImpl.(OpeningVariablesProvider); ok {
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))

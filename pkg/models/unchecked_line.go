@@ -96,3 +96,36 @@ func BeforeWriteLines(test string, answers []UnmatchedCall) []string {
 	}
 	return out
 }
+
+// HeaderExcusedLines are the report's lines for test's outgoing calls answered
+// with one or more deterministically excused request headers
+// (AnswerHeaderExcused), one per call, in the order they were answered: the
+// call, the matched recording (when named), and the excusal summary (Diff, or
+// Differs when Diff is empty — names/rules only, never header values); nil
+// when answers holds none.
+func HeaderExcusedLines(test string, answers []UnmatchedCall) []string {
+	var out []string
+	for _, a := range answers {
+		if a.Answer != AnswerHeaderExcused {
+			continue
+		}
+		detail := a.Diff
+		if detail == "" && len(a.Differs) > 0 {
+			detail = strings.Join(a.Differs, ", ")
+		}
+		if detail == "" {
+			detail = "header difference excused"
+		}
+		line := test + ": "
+		if call := strings.TrimSpace(a.Protocol + " " + a.ActualSummary); call != "" {
+			line += call + ": "
+		}
+		if a.ClosestMock != "" {
+			line += "matched " + a.ClosestMock + " with excused headers: " + detail
+		} else {
+			line += "excused headers: " + detail
+		}
+		out = append(out, line)
+	}
+	return out
+}

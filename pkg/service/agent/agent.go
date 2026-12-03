@@ -2643,6 +2643,19 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
+// setOpenTestAbsentHeaders atomically replaces the active open-test absent
+// agent-header excusal sets (propagated, hop-minted, and minted agent keys) on
+// the proxy's mock manager. Passing all nil clears the active sets.
+func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+	if s, ok := a.Proxy.(coreAgent.AbsentAgentHeadersSetter); ok {
+		s.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
+		return
+	}
+	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
+		s.SetOpenTestAbsentPropagated(propagated)
+	}
+}
+
 // opening is a test's variables, begun as the mock filter that opens the test
 // applies (OpenTestCase): with given bound.
 type opening struct{ given []models.VariableBinding }
@@ -2743,6 +2756,14 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// so a read of the set as recorded (integrations.RecordedSetRanger)
 	// ranges one staging's trees and source, the last set's until then.
 	a.readKindFromDisk()
+
+	// Every accepted filter call replaces the active absent agent-header sets:
+	// a test-opening call installs all three atomically, and staging clears them.
+	if params.BeginsTestVariables() {
+		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
+	} else {
+		a.setOpenTestAbsentHeaders(nil, nil, nil)
+	}
 
 	// Atomically update mocks AND the active test window when the proxy
 	// supports the WindowedProxy extension. Otherwise fall back to the

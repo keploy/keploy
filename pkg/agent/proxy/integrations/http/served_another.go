@@ -15,6 +15,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -26,8 +27,9 @@ import (
 // body fields the call differs from that recording at
 // (bodyFieldsDiffering).
 type servedAs struct {
-	answer string
-	fields []string
+	answer   string
+	fields   []string
+	strictBg bool
 }
 
 // noteServedAs notes, in how when it is not nil, how matchCascade served
@@ -647,6 +649,52 @@ func reportServedAnother(ctx context.Context, input *req, x *models.Mock, how se
 			r.NextSteps += " If the fields it differs at (" + strings.Join(how.fields, ", ") + ") change on every run, mark them as noise in keploy.yml, under test.globalNoise.global.requestbody: {" + requestBodyNoiseEntries(how.fields) + "}; the call is then answered with this recording as its own."
 		}
 	}
+	integrations.StampMark(r, call)
+	models.ReportAnswer(ctx, r)
+}
+
+// collectWinningHeaderExcusals computes the deterministic outgoing header
+// excusals for the single winning mock x (pure read; zero side effects).
+// Called once after the winning mock has been selected so rejected candidate
+// mocks never emit AnswerHeaderExcused reports.
+func (h *HTTP) collectWinningHeaderExcusals(ctx context.Context, input *req, x *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string, mockDb integrations.MockMemDb, strictMode bool) []envrewrite.HeaderExcusal {
+	if !envrewrite.Active(ctx) || input == nil || x == nil || x.Spec.HTTPReq == nil {
+		return nil
+	}
+	absentOK := integrations.AbsentOKFor(mockDb, x)
+	if strictMode {
+		n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		k := newStrictKnown(x, n, nil)
+		k.envCtx = ctx
+		_, excusals := k.headerDiffsWithExcusals(x.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
+		return excusals
+	}
+	_, excusals := h.headersContainKeysCtx(ctx, x.Spec.HTTPReq.Header, input.header, headerNoise, x.Spec.Metadata, absentOK)
+	return excusals
+}
+
+// reportHeaderExcusals reports the winning mock's deterministically excused
+// outgoing request header differences via models.ReportAnswer, stamped with
+// the call's round (integrations.StampMark). Never includes header values.
+func reportHeaderExcusals(ctx context.Context, input *req, x *models.Mock, excusals []envrewrite.HeaderExcusal, call integrations.CallRound) {
+	if len(excusals) == 0 || input == nil || x == nil || x.Spec.HTTPReq == nil {
+		return
+	}
+	path, dest := "/", input.header.Get("Host")
+	if input.url != nil {
+		if escaped := input.url.EscapedPath(); escaped != "" {
+			path = escaped
+		}
+		if dest == "" {
+			dest = input.url.Host
+		}
+	}
+	liveCall := placesOf(x).summary(input.method, path)
+	r := envrewrite.BuildHeaderExcusalReport(mismatch.ProtocolHTTP, liveCall, dest, x.Name, excusals)
+	if r == nil {
+		return
+	}
+	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
 	integrations.StampMark(r, call)
 	models.ReportAnswer(ctx, r)
 }

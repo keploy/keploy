@@ -32,8 +32,9 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The test set keploy test starts the session for, beside the options
-	// (models.OutgoingReq.TestSet).
+	// (models.OutgoingReq.TestSet), plus any auto-replay admission env rewrites.
 	ctx := models.WithTestSetSession(r.Context(), OutgoingReq.TestSet)
+	ctx = models.WithEnvRewrites(ctx, OutgoingReq.EnvRewrites)
 	if err := a.svc.MockOutgoing(ctx, OutgoingReq.OutgoingOptions); err != nil {
 		utils.LogError(a.logger, err, "failed to mock outgoing")
 		respondAgent(w, r, http.StatusInternalServerError, err)
@@ -292,6 +293,14 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
 	}
+	if !updateParamsReq.FilterParams.BeginsTestVariables() && updateParamsReq.FilterParams.HasAbsentAgentHeaders() {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and cannot install absent agent headers"))
+		return
+	}
+	if err := updateParamsReq.FilterParams.ValidateAbsentAgentHeaders(); err != nil {
+		respondAgent(w, r, http.StatusUnprocessableEntity, err)
+		return
+	}
 	// Under the proven switch a test case's mock filter a client sends
 	// starts a test: keploy test sends one per test case, before the test
 	// case is sent, so a test case begins with none of the previous test
@@ -373,6 +382,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.svc.(mockWindowSayer); ok {
 		w.Header().Set(models.MockWindowHeader, s.MockWindowOf(updateParamsReq.FilterParams).String())
 	}
+	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

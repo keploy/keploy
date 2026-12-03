@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/k0kubun/pp/v3"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -38,6 +39,9 @@ type matchOptions struct {
 	// autoHeaderNoise forgives value drift on per-call volatile metadata
 	// (WithAutoHeaderNoise).
 	autoHeaderNoise bool
+	// envRewrites carries auto-replay admission-rewritten env var pairs
+	// (WithEnvRewrites); nil outside auto-replay.
+	envRewrites []models.EnvRewrite
 }
 
 // out is o's console, io.Discard for none.
@@ -117,6 +121,17 @@ func WithWarnOnce(first func(key string) bool) MatchOption {
 // Off unless the caller asks.
 func WithAutoHeaderNoise(enabled bool) MatchOption {
 	return func(o *matchOptions) { o.autoHeaderNoise = enabled }
+}
+
+// WithEnvRewrites supplies admission-rewritten environment variable pairs for
+// auto-replay gRPC response matching via the enterprise envrewrite hook. Never
+// set outside auto-replay.
+func WithEnvRewrites(rewrites []models.EnvRewrite) MatchOption {
+	return func(o *matchOptions) {
+		if len(rewrites) > 0 {
+			o.envRewrites = rewrites
+		}
+	}
 }
 
 // WithoutPassLine says the caller has already failed the test case on its
@@ -438,6 +453,74 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			}
 			delete(differences, path)
 			rows[row].Normal = true
+		}
+	}
+
+	if len(mo.envRewrites) > 0 && len(differences) > 0 {
+		var grpcDiffs []envrewrite.GRPCResponseDiff
+		for path, diff := range differences {
+			if keptPaths[path] {
+				continue
+			}
+			switch {
+			case isMetadataDiffKey(path):
+				var (
+					name   string
+					prefix string
+					row    int
+					inRow  bool
+					rows   []models.HeaderResult
+				)
+				if cut, ok := strings.CutPrefix(path, "trailers."); ok {
+					name, prefix = cut, "trailer."
+					row, inRow = trailerRows[path]
+					rows = result.TrailerResult
+				} else if cut, ok := strings.CutPrefix(path, "headers.ordinary_headers."); ok {
+					name, prefix = cut, "header."
+					row, inRow = headerRows[path]
+					rows = result.HeadersResult
+				} else {
+					continue
+				}
+				// Never excuse an unexpected header/trailer absent from the recording.
+				if !inRow || rows[row].Expected.Value == nil {
+					continue
+				}
+				grpcDiffs = append(grpcDiffs, envrewrite.GRPCResponseDiff{
+					Key:      path,
+					Field:    prefix + name,
+					Expected: diff.Expected,
+					Actual:   diff.Actual,
+					Missing:  diff.missing,
+				})
+			case strings.HasPrefix(path, "body.") && strings.HasSuffix(path, "decoded_data"):
+				d := envrewrite.GRPCResponseDiff{
+					Key:       path,
+					Field:     "body",
+					Expected:  diff.Expected,
+					Actual:    diff.Actual,
+					BodyNoise: bodyNoise,
+				}
+				if mo.decode != nil {
+					if ej, aj, ok := mo.decode(diff.Expected, diff.Actual); ok {
+						d.ExpJSON = ej
+						d.ActJSON = aj
+					}
+				}
+				grpcDiffs = append(grpcDiffs, d)
+			}
+		}
+		for _, path := range envrewrite.ApplyGRPCResponse(result, grpcDiffs, ignoreOrdering, mo.envRewrites) {
+			delete(differences, path)
+			if i, ok := bodyRows[path]; ok {
+				result.BodyResult[i].Normal = true
+			}
+			if i, ok := headerRows[path]; ok {
+				result.HeadersResult[i].Normal = true
+			}
+			if i, ok := trailerRows[path]; ok {
+				result.TrailerResult[i].Normal = true
+			}
 		}
 	}
 

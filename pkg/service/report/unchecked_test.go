@@ -118,3 +118,35 @@ func TestPrintTests_NamesAReadAnsweredFromBeforeAWrite(t *testing.T) {
 		t.Fatalf("the lines changed more than themselves:\n%s\nvs\n%s", got, bare)
 	}
 }
+
+func TestPrintTests_SurfacesHeaderExcusedAnswers(t *testing.T) {
+	render := func(tests ...models.TestResult) string {
+		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+		var buf bytes.Buffer
+		r.out = bufio.NewWriter(&buf)
+		if err := r.printTests(context.Background(), tests); err != nil {
+			t.Fatalf("printTests: %v", err)
+		}
+		return buf.String()
+	}
+	passed := models.TestResult{TestCaseID: "post-url-1", Name: "test-set-0", Status: models.TestStatusPassed}
+	bare := render(passed)
+	answered := passed
+	answered.Answers = []models.UnmatchedCall{{
+		Protocol:      "HTTP",
+		ActualSummary: "POST /v1/orders",
+		Answer:        models.AnswerHeaderExcused,
+		ClosestMock:   "mock-order-1",
+		Differs:       []string{"header.x-pod-name"},
+		Diff:          "header.x-pod-name (pod_identity_value: substituted by POD_NAME)",
+		Kind:          models.MissInTest,
+	}}
+	const want = "  post-url-1: HTTP POST /v1/orders: matched mock-order-1 with excused headers: header.x-pod-name (pod_identity_value: substituted by POD_NAME)\n"
+	got := render(answered)
+	if strings.Count(got, want) != 1 {
+		t.Fatalf("report did not print header_excused summary once:\n%s", got)
+	}
+	if strings.Replace(got, want, "", 1) != bare {
+		t.Fatalf("header_excused line changed more than itself:\n%s\nvs\n%s", got, bare)
+	}
+}

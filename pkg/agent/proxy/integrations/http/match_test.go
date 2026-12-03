@@ -308,7 +308,7 @@ func TestHeadersContainKeys_FlakyHeaderSkippedByNoise(t *testing.T) {
 		noise[hdr] = []string{}
 	}
 
-	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to succeed when flaky headers are in noise, but it failed")
 	}
 }
@@ -327,7 +327,7 @@ func TestHeadersContainKeys_StrictMode_FlakyHeaderCausesMismatch(t *testing.T) {
 	}
 
 	// No noise — strict matching
-	if h.HeadersContainKeys(mockHeaders, actualHeaders, nil) {
+	if h.HeadersContainKeys(mockHeaders, actualHeaders, nil, nil) {
 		t.Error("expected match to fail in strict mode when X-Amz-Security-Token is missing, but it succeeded")
 	}
 }
@@ -351,7 +351,7 @@ func TestHeadersContainKeys_NonFlakyHeaderStillRequired(t *testing.T) {
 		noise[hdr] = []string{}
 	}
 
-	if h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to fail when non-flaky header X-Custom-App is missing, but it succeeded")
 	}
 }
@@ -378,7 +378,7 @@ func TestHeadersContainKeys_UserNoisePreserved(t *testing.T) {
 		}
 	}
 
-	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to succeed when X-Custom-Nonce is in user noise, but it failed")
 	}
 }
