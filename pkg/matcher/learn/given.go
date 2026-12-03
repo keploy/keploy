@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"mime"
 	"net/url"
 	"slices"
@@ -76,10 +77,19 @@ func oneSlotEach(slots []evPlace) []evPlace {
 // read, and what the value's line adds; slots as they are, and "", where it
 // cannot (two sources). c's leaf is the changed field's whole text.
 //
-// (a) A slot whose whole text is the field's in both runs is its source: one
-// that holds only the moment's word in another text does not compete (a
-// suite renamed from "e2e-vh-<nanos>" to "e2e-vh-<nanos>-renamed", the name
-// written the second's).
+// (a) A slot whose whole text equals the field's in both runs is its source:
+// slots that hold only the moment's word (or embed the field inside a larger
+// text) do not compete (a suite renamed from "e2e-vh-<nanos>" to
+// "e2e-vh-<nanos>-renamed", or a refresh token sent whole in a request body
+// beside a Bearer logout header). When no slot equals the field exactly, a
+// slot that holds the field's whole text embedded at non-identifier boundaries
+// in both runs is its source (a refresh token inside a logout Cookie beside
+// earlier session cookies, or a redirect host inside a redirect URI beside
+// sibling hosts), only where embeddedWholeAllowed holds (a whole claim of a
+// signed JWT that also carries another changed non-instant claim, or a
+// non-bare instant with non-zero, differing sub-second remainders in both
+// runs): any field that holds no more than a clock second fails closed and
+// stays two sources.
 //
 // (b) Slots that hold one and the same whole text in both runs are one value
 // the client sent again (a name, a session cookie), its place the first
@@ -97,10 +107,23 @@ func oneSource(slots []evPlace, c changedInstant) ([]evPlace, string) {
 		return slots, ""
 	}
 	rec, live := c.leaf()
+	// Exact holders always take priority (main's rule (a)): if any slot equals
+	// the field's whole text in both runs, embedded holders do not compete.
 	src := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return p.rec != rec || p.live != live })
+	if len(src) == 0 && embeddedWholeAllowed(rec, live, c) {
+		src = slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool {
+			return !slotHoldsWhole(p.rec, rec) || !slotHoldsWhole(p.live, live)
+		})
+	}
+	dropped := ""
+	if len(src) > 0 && len(src) < len(slots) {
+		word := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool {
+			return slices.ContainsFunc(src, func(q evPlace) bool { return q.name == p.name })
+		})
+		dropped = "; " + strings.Join(names(word), ", ") + " held only its word"
+	}
 	if len(src) == 1 {
-		word := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return p.name == src[0].name })
-		return src, "; " + strings.Join(names(word), ", ") + " held only its word"
+		return src, dropped
 	}
 	if len(src) == 0 {
 		src = slots
@@ -112,7 +135,109 @@ func oneSource(slots []evPlace, c changedInstant) ([]evPlace, string) {
 		}
 	}
 	again := slices.DeleteFunc(slices.Clone(src), func(p evPlace) bool { return p.name == first.name })
-	return []evPlace{first}, "; sent again: " + strings.Join(names(again), ", ") + ", first sent at " + first.name
+	return []evPlace{first}, "; sent again: " + strings.Join(names(again), ", ") + ", first sent at " + first.name + dropped
+}
+
+// embeddedWholeAllowed reports whether oneSource may fall back to slots that
+// hold the field's whole text embedded inside a larger value. A bare instant
+// is never eligible. Beyond that, this guard is an allowlist of shapes where
+// holding the whole field carries evidence beyond a shared clock second:
+//
+//   - a whole claim of a signed JWT whose JOSE headers name a signing
+//     algorithm (not "none"), whose signatures differ across runs, and in
+//     which another claim changed to a non-instant value (such as a jti or
+//     nonce): deterministic signing algorithms (HS256, RS256, EdDSA) over
+//     moment-only claims carry no entropy beyond the second; or
+//   - an instant with non-zero sub-second remainders that differ between the
+//     two runs (subSecondMoment and differing nanosecond remainders): a
+//     constant fraction on a clock second (such as .999Z or +500ms) carries
+//     no entropy beyond the second.
+//
+// Any other shape (second-resolution values with constant or derived affixes,
+// repeated seconds, base64-encoded seconds, whole seconds or constant
+// fractions written as ms/us/ns, unsigned/alg-none/non-JOSE/moment-only JWTs,
+// or unread numbers with no parsed moment) fails closed.
+func embeddedWholeAllowed(rec, live string, c changedInstant) bool {
+	// leaf() returns (c.r, c.l) together whenever !c.text, and Decide refuses
+	// changed-shape before oneSource when only one side adds words around it.
+	if rec == c.r && live == c.l {
+		return false
+	}
+	if c.claim != "" && jwtCarriesMore(rec, live, c.claim) {
+		return true
+	}
+	return subSecondMoment(c.rm) && subSecondMoment(c.lm) && c.rm.key.at%int64(time.Second) != c.lm.key.at%int64(time.Second)
+}
+
+// jwtCarriesMore reports whether rec and live are JWTs whose JOSE headers name
+// a signing algorithm (not "none"), whose signatures differ, and in which a
+// claim other than claim changed to a value that holds no instant shape (a
+// jti, a nonce).
+func jwtCarriesMore(rec, live, claim string) bool {
+	if _, ok := jwtSigSpan(rec, live); !ok || !jwtSigningAlg(rec) || !jwtSigningAlg(live) {
+		return false
+	}
+	sp, ok := jwtSpan(rec, live)
+	return ok && slices.ContainsFunc(sp.Parts, func(p openedStep) bool {
+		return p.Step != variables.JWTClaim(claim) && !instantShaped(p.Rec) && !instantShaped(p.Live)
+	})
+}
+
+// jwtSigningAlg reports whether text's JOSE header is a JSON object whose alg
+// names a signing algorithm, not "none".
+func jwtSigningAlg(text string) bool {
+	h, _, ok := strings.Cut(text, ".")
+	if !ok {
+		return false
+	}
+	raw, ok := variables.Decode(variables.StepB64URL, h)
+	var hd struct {
+		Alg string `json:"alg"`
+	}
+	return ok && json.Unmarshal([]byte(raw), &hd) == nil && hd.Alg != "" && !strings.EqualFold(hd.Alg, "none")
+}
+
+// subSecondMoment reports whether m names an instant strictly finer than a
+// whole second (non-zero nanoseconds within the second, which also implies
+// m.res < time.Second).
+func subSecondMoment(m *moment) bool {
+	return m != nil && m.key.at%int64(time.Second) != 0
+}
+
+// slotHoldsWhole reports whether slot text s holds field value v whole without
+// being glued to identifier bytes (word bytes, '-', '_', or '.') on either
+// side: "refresh_token=<R>; ..." holds <R> and
+// "com.example.player://media.<host>/callback" holds "media.<host>", whereas
+// "e2e-vh-<n>-renamed-2" does not hold "e2e-vh-<n>-renamed",
+// "sub.media.<host>" does not hold "media.<host>", and "x<v>z" does not hold
+// <v>.
+func slotHoldsWhole(s, v string) bool {
+	if v == "" {
+		return false
+	}
+	if s == v {
+		return true
+	}
+	for i := 0; i <= len(s)-len(v); {
+		j := strings.Index(s[i:], v)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		beforeOK := at == 0 || !slotGlueByte(s[at-1])
+		afterOK := at+len(v) == len(s) || !slotGlueByte(s[at+len(v)])
+		if beforeOK && afterOK {
+			return true
+		}
+		i = at + 1
+	}
+	return false
+}
+
+// slotGlueByte reports whether c continues an identifier, slug, or dotted host
+// around a field value embedded inside a larger slot text.
+func slotGlueByte(c byte) bool {
+	return idByte(c) || c == '.'
 }
 
 // bareStamp reports whether t's text is, whole, one instant of a second or a
