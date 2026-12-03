@@ -1887,6 +1887,21 @@ func holdsLiveOrUnknown(hs []instantHold) bool {
 	return false
 }
 
+// subSecondVarying reports whether both runs' moments carry non-zero
+// sub-second remainders that differ between runs (which also implies
+// res < time.Second on both sides). A place holding round F's moment only
+// via a coarser unit (coarseL, such as a whole-hour second or a 24h date)
+// cannot supply those varying sub-second digits.
+func subSecondVarying(c changedInstant) bool {
+	if c.rm == nil || c.lm == nil {
+		return false
+	}
+	const sec = int64(time.Second)
+	rRem := ((c.rm.key.at % sec) + sec) % sec
+	lRem := ((c.lm.key.at % sec) + sec) % sec
+	return rRem != 0 && lRem != 0 && rRem != lRem
+}
+
 // changedInstant is one changed instant: its text in each run, its typed
 // reading for the window, its moments (nil for a number that does not
 // parse: matched by its exact text alone, byText).
@@ -2685,8 +2700,12 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	// 0. Conflict: a place before in both runs that held R's value whole
 	// at a fine cut (or by the text of a number that does not parse), or a
 	// given that held its text, where round F gave another value and this
-	// one did not follow. An answer whose view in round F still holds R's
-	// value (keploy served it as recorded for the moment) gave F's
+	// one did not follow. A round-F hold that matches F's moment only at a
+	// coarser unit while R was held exact (h.coarseL && !h.coarseR) is no
+	// fine round-F hold: the place supplied every digit of R's value, and a
+	// coincidental same-day date or whole-hour timestamp alongside it does
+	// not clear the conflict. An answer whose view in round F still holds
+	// R's value (keploy served it as recorded for the moment) gave F's
 	// application R's value, which the call did not carry: where a send of
 	// the scope shows the moment in both runs at a fine cut (a copy, 4),
 	// the call followed that send, never the answer, so the answer is no
@@ -2699,7 +2718,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	fineCopies := copies(true)
 	copied := len(fineCopies) > 0
 	conflict := heldWhere(hs, func(h instantHold) bool {
-		return before(h.p) && inScope(h.p) && h.hr && !h.hl && (h.fr || h.p.gave) && (!copied || !asRecorded(h))
+		return before(h.p) && inScope(h.p) && h.hr && (!h.hl || h.coarseL && !h.coarseR) && (h.fr || h.p.gave) && (!copied || !asRecorded(h))
 	})
 	if len(conflict) > 0 {
 		p := conflict[0]
@@ -2779,6 +2798,19 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		return dc.refuse(path, at, n, r, l, RefusalPick, "round F's moment stands in "+p.name+", which round F gave before the call but which was recorded after it", []string{p.name}, dc.fieldNoise(path))
 	}
 
+	// coarsePick reports whether h has a stated round-F view (!fUnstated) and
+	// holds round F's moment solely via a coarser unit (coarseL: e.g. a 1s
+	// whole-hour timestamp or a 24h date, checked across the text and its
+	// declared forms), while the call's value carries non-zero, differing
+	// sub-second remainders in both runs and falls within windowRead(). Such a
+	// place cannot supply the varying sub-second digits, and requiring
+	// !fUnstated and windowRead() keeps unstated views (fMay / ServedChanged),
+	// past dates combined with a clock time-of-day, and calls with no window
+	// refused (fail closed).
+	coarsePick := func(h instantHold) bool {
+		return !h.p.fUnstated && h.coarseL && subSecondVarying(*c) && windowRead()
+	}
+
 	// 1. Pick: (i) round F's moment stands at an answer or the test case's
 	// request as sent, which does not show it; (iii) the recorded moment
 	// stands at an answer whose state in round F keploy cannot tell; (ii)
@@ -2806,7 +2838,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			return c.lm != nil && dc.cutOfFinerOnly(p.t.live, p.t.rec, l, *c.lm) && dc.namedFiner(p.t.live, p.t.rec, *c.lm, finer)
 		}
 		switch {
-		case before(p) && h.hl && (!h.hr || p.same()) && !cut():
+		case before(p) && h.hl && (!h.hr || p.same()) && !cut() && !coarsePick(h):
 			why := "round F's moment stands unchanged in " + p.name
 			if !p.same() {
 				why = "round F's moment stands in " + p.name + ", which does not show it"
@@ -2816,7 +2848,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		// in round F the value may be a pick from it, as main reads it.
 		// Collect it here (after checking swappable) and defer the excuse
 		// check to the actual bind target in step 2, 3, or 4.
-		case p.fGave && p.state == stateNotBefore && p.side == Response && h.hl && !cut():
+		case p.fGave && p.state == stateNotBefore && p.side == Response && h.hl && !cut() && !coarsePick(h):
 			if h.hr && dc.swappable(p, *c) {
 				return untold(swapNote)
 			}
@@ -2988,7 +3020,10 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 			p := h.p
 			switch {
 			case late != "" || p.side != Response || p.given:
-			case p.fGave && p.state == stateNotBefore && h.hl:
+			// Defensively matches step 1's late-pick exemption (!coarsePick(h)):
+			// step 1 already collects non-exempt late holds into latePicks, so
+			// step 3 skips only the same coarse-only late holds.
+			case p.fGave && p.state == stateNotBefore && h.hl && !coarsePick(h):
 				step3Lates = append(step3Lates, h)
 			case !inScope(p) && p.state == stateBefore && p.fUnstated && h.hr && !h.hl:
 				late, why = p.name, "the recorded moment stands in "+p.name+", another test's answer given before the call, whose view in round F keploy cannot tell"
@@ -3075,7 +3110,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 	var gaveRefusal *Decision
 	fine := false
 	for _, h := range hs {
-		if p := h.p; p.side == Response && !p.given && !inScope(p) && p.state == stateBefore && h.hr && fGaveIt(h) {
+		if p := h.p; p.side == Response && !p.given && !inScope(p) && p.state == stateBefore && h.hr && (!h.coarseR || !coarsePick(h)) && fGaveIt(h) {
 			gaveOutside, fine = append(gaveOutside, p.mock), fine || h.fr || h.fl
 		}
 	}
