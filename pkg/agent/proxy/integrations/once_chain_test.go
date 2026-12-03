@@ -141,3 +141,31 @@ func TestDeclaredBackgroundIsTheBackgroundsAndAOnceSeriesNotTheOpenTestsOwn(t *t
 		t.Error("a nil recording is the background's")
 	}
 }
+
+type repeatableSeriesDB struct {
+	MockMemDb
+	names map[string]bool
+}
+
+func (d repeatableSeriesDB) InRepeatableBackgroundSeries(mock string) bool {
+	return d.names[mock]
+}
+
+func TestInRepeatableBackgroundSeriesFailsClosed(t *testing.T) {
+	db := repeatableSeriesDB{names: map[string]bool{"poll-1": true}}
+	if !InRepeatableBackgroundSeries(db, "poll-1") {
+		t.Fatal("expected poll-1 in repeatable background series")
+	}
+	if InRepeatableBackgroundSeries(db, "other") {
+		t.Fatal("expected unlisted recording to return false")
+	}
+	if InRepeatableBackgroundSeries(db, "") {
+		t.Fatal("expected empty mock name to return false")
+	}
+	if InRepeatableBackgroundSeries(nil, "poll-1") {
+		t.Fatal("expected nil db to return false")
+	}
+	if InRepeatableBackgroundSeries(struct{ MockMemDb }{}, "poll-1") {
+		t.Fatal("expected db without DeclaredBackgroundSeries capability to return false")
+	}
+}

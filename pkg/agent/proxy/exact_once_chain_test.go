@@ -521,3 +521,43 @@ func TestOnceLinkIsWhereARecordingStandsInItsOnceSeries(t *testing.T) {
 		t.Errorf("OnceLink with no series installed = %+v, true", got)
 	}
 }
+
+func TestInRepeatableBackgroundSeriesExcludesOnceTrailsAndUnlisted(t *testing.T) {
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+
+	// Before any series is installed, fails closed.
+	if mm.InRepeatableBackgroundSeries("poll-1") {
+		t.Fatal("expected false before SetPoolSeries")
+	}
+
+	mm.SetPoolOnce([]string{"once-rule/-/1"})
+	mm.SetPoolTrails(map[string]string{"trail-1": "test-a", "trail-empty": ""})
+	mm.SetPoolSeries(map[string][]string{
+		"poll-rule/-/1":  {"poll-1", "poll-2"},
+		"once-rule/-/1":  {"once-1"},
+		"trail-rule/-/1": {"trail-1", "trail-empty"},
+	})
+
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"poll-1", true},
+		{"poll-2", true},
+		{"once-1", false},
+		{"trail-1", false},
+		{"trail-empty", false},
+		{"unlisted", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := mm.InRepeatableBackgroundSeries(tc.name); got != tc.want {
+			t.Errorf("MockManager.InRepeatableBackgroundSeries(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+		scoped := &scopedMockDb{MockMemDb: mm}
+		if got := integrations.InRepeatableBackgroundSeries(scoped, tc.name); got != tc.want {
+			t.Errorf("scopedMockDb.InRepeatableBackgroundSeries(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

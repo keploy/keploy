@@ -36,6 +36,29 @@ func OnceLinkOf(db MockMemDb, mock string) (OnceLink, bool) {
 	return c.OnceLink(mock)
 }
 
+// DeclaredBackgroundSeries is an optional MockMemDb capability under the
+// proven switch: whether the recording named mock belongs to a repeatable
+// declared background series (SetPoolSeries, not marked once and not trailing
+// a test). Parsers use it to distinguish periodic declared background pollers
+// from incidental startup, between-tests, once, or trailing recordings.
+type DeclaredBackgroundSeries interface {
+	InRepeatableBackgroundSeries(mock string) bool
+}
+
+// InRepeatableBackgroundSeries reports whether db places mock in a repeatable
+// declared background series (DeclaredBackgroundSeries). Fails closed (false)
+// for a nil db, an empty name, or a store that does not expose the capability.
+func InRepeatableBackgroundSeries(db MockMemDb, mock string) bool {
+	if db == nil || mock == "" {
+		return false
+	}
+	s, ok := db.(DeclaredBackgroundSeries)
+	if !ok {
+		return false
+	}
+	return s.InRepeatableBackgroundSeries(mock)
+}
+
 // DeclaredBackground reports whether m, a recording of db, is one of the
 // background's that no learn step decided for the open test, so a replay
 // checks each field of it a clock rule of keploy.yml declares by that rule

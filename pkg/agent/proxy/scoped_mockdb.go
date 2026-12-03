@@ -1090,6 +1090,15 @@ func (s *scopedMockDb) SourcesOf(mock string) []models.DeclaredSource {
 
 var _ integrations.DeclaredSourcesOf = (*scopedMockDb)(nil)
 
+// InRepeatableBackgroundSeries forwards integrations.DeclaredBackgroundSeries:
+// whether mock belongs to a repeatable declared background series is the
+// store's, whatever view a worker reads.
+func (s *scopedMockDb) InRepeatableBackgroundSeries(mock string) bool {
+	return integrations.InRepeatableBackgroundSeries(s.MockMemDb, mock)
+}
+
+var _ integrations.DeclaredBackgroundSeries = (*scopedMockDb)(nil)
+
 // DeclaresSources forwards integrations.SourcesDeclarer: whether the
 // replay's scope table declares sources is the store's, whatever view a
 // worker reads; a store that cannot tell declares them.
