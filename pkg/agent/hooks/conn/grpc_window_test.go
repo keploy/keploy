@@ -249,6 +249,178 @@ func TestCaptureGRPCSynchronousResolvesNothingToACallOverTheSizeCap(t *testing.T
 	}
 }
 
+// A gRPC call whose request headers, response headers, or response trailers
+// exceed MaxTestCaseSize (for example a hostile repeated-header burst) is
+// dropped before recording, just like an oversized body.
+func TestCaptureGRPC_DropsOversizedHeaders(t *testing.T) {
+	cases := []struct {
+		name  string
+		apply func(call *pkg.HTTP2Stream)
+	}{
+		{
+			name: "request_headers",
+			apply: func(call *pkg.HTTP2Stream) {
+				call.GRPCReq.Headers.OrdinaryHeaders = map[string]string{
+					"x-repeat-bin": strings.Repeat("A", MaxTestCaseSize+1),
+				}
+			},
+		},
+		{
+			name: "response_headers",
+			apply: func(call *pkg.HTTP2Stream) {
+				call.GRPCResp.Headers.OrdinaryHeaders = map[string]string{
+					"x-resp-header": strings.Repeat("B", MaxTestCaseSize+1),
+				}
+			},
+		},
+		{
+			name: "response_trailers",
+			apply: func(call *pkg.HTTP2Stream) {
+				call.GRPCResp.Trailers.OrdinaryHeaders = map[string]string{
+					"x-resp-trailer": strings.Repeat("C", MaxTestCaseSize+1),
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, w, out, maps, start, mock := heldGRPCManager(t)
+			call := grpcCall(start, time.Now())
+			tc.apply(call)
+			tcChan := make(chan *models.TestCase, 1)
+			CaptureGRPC(syncMock.WithWindow(syncMock.NewContext(context.Background(), mgr), w), zap.NewNop(), tcChan, call, 50051, true, true, models.IncomingOptions{})
+			if len(tcChan) > 0 {
+				t.Fatalf("a gRPC call with oversized %s was recorded", tc.name)
+			}
+			if mgr.OverSizeLimitCount() != 1 {
+				t.Fatalf("OverSizeLimitCount() = %d, want 1", mgr.OverSizeLimitCount())
+			}
+			if ids, emitted := mappedTo(maps, out, "test-1", mock); emitted || len(ids) > 0 {
+				t.Fatalf("a call dropped for oversized %s had its mock emitted (%v) or mapped (%v)", tc.name, emitted, ids)
+			}
+		})
+	}
+}
+
+// A Trailers-Only gRPC response duplicates its single header block into both
+// GRPCResp.Headers and GRPCResp.Trailers; CaptureGRPC counts that block once so
+// a 3 MB Trailers-Only response is recorded while a >5 MB one is dropped.
+func TestCaptureGRPC_TrailersOnlyCountedOnce(t *testing.T) {
+	t.Run("under_limit_recorded", func(t *testing.T) {
+		mgr, w, _, _, start, _ := heldGRPCManager(t)
+		call := grpcCall(start, time.Now())
+		big := strings.Repeat("t", 3*1024*1024)
+		pseudo := map[string]string{":status": "200"}
+		ordinary := map[string]string{"grpc-status": "3", "x-detail": big}
+		call.GRPCResp.Headers = models.GrpcHeaders{
+			PseudoHeaders:   map[string]string{":status": pseudo[":status"]},
+			OrdinaryHeaders: map[string]string{"grpc-status": ordinary["grpc-status"], "x-detail": big},
+		}
+		call.GRPCResp.Trailers = models.GrpcHeaders{
+			PseudoHeaders:   map[string]string{":status": pseudo[":status"]},
+			OrdinaryHeaders: map[string]string{"grpc-status": ordinary["grpc-status"], "x-detail": big},
+		}
+		tcChan := make(chan *models.TestCase, 1)
+		CaptureGRPC(syncMock.WithWindow(syncMock.NewContext(context.Background(), mgr), w), zap.NewNop(), tcChan, call, 50051, false, false, models.IncomingOptions{})
+		if len(tcChan) != 1 {
+			t.Fatalf("3 MB Trailers-Only response recorded %d test cases, want 1", len(tcChan))
+		}
+		if mgr.OverSizeLimitCount() != 0 {
+			t.Fatalf("OverSizeLimitCount() = %d, want 0", mgr.OverSizeLimitCount())
+		}
+	})
+
+	t.Run("over_limit_dropped", func(t *testing.T) {
+		mgr, w, _, _, start, _ := heldGRPCManager(t)
+		call := grpcCall(start, time.Now())
+		huge := strings.Repeat("t", MaxTestCaseSize+1)
+		call.GRPCResp.Headers = models.GrpcHeaders{
+			PseudoHeaders:   map[string]string{":status": "200"},
+			OrdinaryHeaders: map[string]string{"grpc-status": "3", "x-detail": huge},
+		}
+		call.GRPCResp.Trailers = models.GrpcHeaders{
+			PseudoHeaders:   map[string]string{":status": "200"},
+			OrdinaryHeaders: map[string]string{"grpc-status": "3", "x-detail": huge},
+		}
+		tcChan := make(chan *models.TestCase, 1)
+		CaptureGRPC(syncMock.WithWindow(syncMock.NewContext(context.Background(), mgr), w), zap.NewNop(), tcChan, call, 50051, false, false, models.IncomingOptions{})
+		if len(tcChan) != 0 {
+			t.Fatalf(">5 MB Trailers-Only response recorded %d test cases, want 0", len(tcChan))
+		}
+		if mgr.OverSizeLimitCount() != 1 {
+			t.Fatalf("OverSizeLimitCount() = %d, want 1", mgr.OverSizeLimitCount())
+		}
+	})
+}
+
+// A gRPC call dropped for exceeding MaxTestCaseSize (in either headers or
+// message body) must be rejected before GRPCCaptureHook (static dedup) runs,
+// so a subsequent normal call of the same method and shape is still recorded.
+func TestCaptureGRPC_OversizedCallIsNotLearnedByDedup(t *testing.T) {
+	prev := GRPCCaptureHook
+	defer func() { GRPCCaptureHook = prev }()
+
+	for _, over := range []string{"headers", "body"} {
+		for _, synchronous := range []bool{false, true} {
+			mode := "async"
+			if synchronous {
+				mode = "sync"
+			}
+			t.Run(over+"/"+mode, func(t *testing.T) {
+				seen := map[string]bool{}
+				asked := 0
+				GRPCCaptureHook = func(req *models.GrpcReq, _ *models.GrpcResp) (bool, string) {
+					asked++
+					k := req.Headers.PseudoHeaders[":path"]
+					dup := seen[k]
+					seen[k] = true
+					return dup, k
+				}
+
+				mgr := syncMock.New(zap.NewNop())
+				ch := make(chan *models.TestCase, 4)
+				ctx := syncMock.NewContext(context.Background(), mgr)
+
+				big := grpcCall(time.Now().Add(-time.Second), time.Now())
+				if over == "headers" {
+					big.GRPCReq.Headers.OrdinaryHeaders = map[string]string{
+						"x-oversized": strings.Repeat("v", MaxTestCaseSize+1),
+					}
+				} else {
+					big.GRPCResp.Body.DecodedData = strings.Repeat("v", MaxTestCaseSize+1)
+				}
+
+				CaptureGRPC(ctx, zap.NewNop(), ch, big, 50051, synchronous, false, models.IncomingOptions{})
+				if len(ch) != 0 {
+					t.Fatal("oversized call was recorded, want dropped")
+				}
+				if asked != 0 {
+					t.Fatalf("GRPCCaptureHook called %d time(s) for oversized call, want 0", asked)
+				}
+				if mgr.OverSizeLimitCount() != 1 {
+					t.Fatalf("OverSizeLimitCount() = %d, want 1", mgr.OverSizeLimitCount())
+				}
+
+				// The next normal call of the same shape must be recorded.
+				CaptureGRPC(ctx, zap.NewNop(), ch, grpcCall(time.Now().Add(-time.Millisecond), time.Now()), 50051, synchronous, false, models.IncomingOptions{})
+				if len(ch) != 1 {
+					t.Fatalf("normal call after oversized drop recorded %d test cases, want 1", len(ch))
+				}
+				if asked != 1 {
+					t.Fatalf("GRPCCaptureHook called %d time(s) after first normal call, want 1", asked)
+				}
+
+				// A second identical normal call must be deduplicated, proving the hook is active.
+				CaptureGRPC(ctx, zap.NewNop(), ch, grpcCall(time.Now().Add(-time.Millisecond), time.Now()), 50051, synchronous, false, models.IncomingOptions{})
+				if len(ch) != 1 {
+					t.Fatalf("duplicate normal call recorded %d total test cases, want 1", len(ch))
+				}
+			})
+		}
+	}
+}
+
 // Without --sync a call in flight across its recording's stop is left out;
 // one whose window the hold's budget gave up is still recorded (nothing was
 // to be resolved to it), and a handed-on call's span is noted under the

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -896,6 +897,41 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 
+	// Before the static deduper, as an HTTP exchange over the limit is left
+	// out before it: shown to it, a call that is never recorded made every
+	// later call of its shape a duplicate.
+	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
+	// representation of the binary payload — large protobuf messages can
+	// easily exceed this threshold.
+	// Every message and header block of each side counts, a stream's as a unary
+	// call's: counting Body alone let repeated headers or multi-message streams
+	// through at any size.
+	totalSize := grpcHeadersSize(http2Stream.GRPCReq.Headers) +
+		grpcHeadersSize(http2Stream.GRPCResp.Headers)
+	// A Trailers-Only response copies its single header block into both
+	// GRPCResp.Headers and GRPCResp.Trailers; count that block once.
+	if !grpcRespIsTrailersOnly(*http2Stream.GRPCResp) {
+		totalSize += grpcHeadersSize(http2Stream.GRPCResp.Trailers)
+	}
+	for _, m := range http2Stream.GRPCReq.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	for _, m := range http2Stream.GRPCResp.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	if totalSize > MaxTestCaseSize {
+		// The method by its path's shape and per-session tag, as an HTTP call
+		// over the limit is named by its request's: the path is the app's.
+		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
+		logger.Error("gRPC test case data exceeds 5MB limit, skipping capture",
+			zap.Int("totalSize", totalSize),
+			zap.String("path", utils.URLPathShape(u)),
+			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
+		// Counted and told as an HTTP call over the limit is (Capture).
+		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
+		return
+	}
+
 	// Read whatever its case: a real call sends it lowercase, as HTTP/2 does
 	// every header name (GrpcHeaders.Ordinary).
 	testName := http2Stream.GRPCReq.Headers.Ordinary("Keploy-Test-Name")
@@ -916,31 +952,6 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if synchronous {
 			mgr.ResolveRange(reqTime, resTime, testName, false, mapping)
 		}
-		return
-	}
-
-	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
-	// representation of the binary payload — large protobuf messages can
-	// easily exceed this threshold.
-	// Every message of each side counts, a stream's as a unary call's: Body
-	// alone let a stream of many messages through at any size.
-	totalSize := 0
-	for _, m := range http2Stream.GRPCReq.AllMessages() {
-		totalSize += len(m.DecodedData)
-	}
-	for _, m := range http2Stream.GRPCResp.AllMessages() {
-		totalSize += len(m.DecodedData)
-	}
-	if totalSize > MaxTestCaseSize {
-		// The method by its path's shape and per-session tag, as an HTTP call
-		// over the limit is named by its request's: the path is the app's.
-		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
-		logger.Error("gRPC test case data exceeds 5MB limit, skipping capture",
-			zap.Int("totalSize", totalSize),
-			zap.String("path", utils.URLPathShape(u)),
-			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
-		// Counted and told as an HTTP call over the limit is (Capture).
-		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
 		return
 	}
 
@@ -988,4 +999,21 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 	win.Tested(reqTime, resTime)
+}
+
+func grpcHeadersSize(h models.GrpcHeaders) int {
+	n := 0
+	for k, v := range h.PseudoHeaders {
+		n += len(k) + len(v)
+	}
+	for k, v := range h.OrdinaryHeaders {
+		n += len(k) + len(v)
+	}
+	return n
+}
+
+func grpcRespIsTrailersOnly(resp models.GrpcResp) bool {
+	return resp.Trailers.PseudoHeaders[":status"] != "" &&
+		maps.Equal(resp.Headers.PseudoHeaders, resp.Trailers.PseudoHeaders) &&
+		maps.Equal(resp.Headers.OrdinaryHeaders, resp.Trailers.OrdinaryHeaders)
 }

@@ -848,28 +848,62 @@ func fieldsHeader(fields []hpack.HeaderField) http.Header {
 	return h
 }
 
+// normalizeCapturedGRPCHeaderValue converts C-core gRPC true-binary "-bin"
+// header values (proposal G1: a leading NUL byte followed by raw binary bytes)
+// into unpadded base64 at capture time so every recorded "-bin" header is valid
+// UTF-8 and survives JSON/YAML transport without losing non-UTF-8 octets to
+// U+FFFD replacement characters.
+func normalizeCapturedGRPCHeaderValue(name, value string) string {
+	if strings.HasSuffix(strings.ToLower(name), "-bin") && strings.HasPrefix(value, "\x00") {
+		return base64.RawStdEncoding.EncodeToString([]byte(value[1:]))
+	}
+	return value
+}
+
 // ProcessHeaders converts HPACK header fields to a map. A name the block
-// carries more than once (gRPC metadata with several values, sent one field
-// each) keeps every value, joined with ", " in the order sent, as a gRPC
-// client reads it (grpc-go appends one value per field) and as keploy's
-// replay client joins it (grpcHeadersOf): keeping the last one only, a
-// recording read "b" where the answer read "a, b", every time.
+// carries more than once keeps every value in wire order: split "cookie"
+// fields are joined with "; " (RFC 9113 §8.2.3), and all other repeated
+// metadata names are joined with ", ", as a gRPC client reads them (grpc-go
+// appends one value per field) and as keploy's replay client joins them
+// (grpcHeadersOf). Repeated values are collected in a slice and joined once so
+// many repeats stay O(N) instead of quadratic.
 func ProcessHeaders(fields []hpack.HeaderField) *models.GrpcHeaders {
 	headers := &models.GrpcHeaders{
 		PseudoHeaders:   make(map[string]string),
 		OrdinaryHeaders: make(map[string]string),
 	}
 
+	var multi map[string][]string
 	for _, field := range fields {
 		if len(field.Name) > 0 && field.Name[0] == ':' {
 			headers.PseudoHeaders[field.Name] = field.Value
 			continue
 		}
+		val := normalizeCapturedGRPCHeaderValue(field.Name, field.Value)
+		if multi != nil {
+			if vals, ok := multi[field.Name]; ok {
+				multi[field.Name] = append(vals, val)
+				continue
+			}
+		}
 		if prev, ok := headers.OrdinaryHeaders[field.Name]; ok {
-			headers.OrdinaryHeaders[field.Name] = prev + ", " + field.Value
+			if multi == nil {
+				multi = make(map[string][]string)
+			}
+			multi[field.Name] = []string{prev, val}
 			continue
 		}
-		headers.OrdinaryHeaders[field.Name] = field.Value
+		headers.OrdinaryHeaders[field.Name] = val
+	}
+	for name, vals := range multi {
+		sep := ", "
+		if strings.EqualFold(name, "cookie") && headers.PseudoHeaders[":method"] != "" {
+			// A request's only (its block carries :method): an answer's
+			// values are joined with ", ", as the replay client joins the
+			// answer it reads (metadataValue).
+			sep = "; "
+		}
+		headers.OrdinaryHeaders[name] = strings.Join(vals, sep)
 	}
 
 	return headers
@@ -1148,23 +1182,8 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 	}()
 
-	// Prepare metadata from ordinary headers (excluding pseudo headers)
-	md := metadata.New(nil)
-	for k, v := range grpcReq.Headers.OrdinaryHeaders {
-		// Skip pseudo-headers and certain internal headers
-		if strings.HasPrefix(k, ":") {
-			continue
-		}
-		// The codecs the recording's client could read are not the replay
-		// client's: forwarded, they had the app compress its answer with
-		// one the replay cannot read (deflate), and the test failed on
-		// "Decompressor is not installed". The replay client names its own,
-		// as gRPC negotiates them.
-		if strings.EqualFold(k, "grpc-accept-encoding") {
-			continue
-		}
-		md[k] = []string{v}
-	}
+	// Prepare metadata from ordinary headers (excluding pseudo headers).
+	md := outgoingGRPCMetadata(grpcReq.Headers.OrdinaryHeaders)
 
 	// Bound the whole call, because the drain below is now a loop.
 	//
@@ -1605,6 +1624,71 @@ func isHTTP2ServerPrefaceHeader(hdr [9]byte) bool {
 		streamID == 0 &&
 		length%6 == 0 &&
 		length <= DefaultMaxFrameSize
+}
+
+// outgoingGRPCMetadata converts recorded HTTP/2 ordinary headers into grpc-go
+// outgoing metadata.
+//
+// Two wire-vs-client rules apply:
+//   - grpc-accept-encoding is dropped because the codecs the recording's client
+//     could read are not the replay client's (forwarding deflate caused the app
+//     to compress its answer with a codec the replay cannot read).
+//   - "-bin" headers are stored as their HTTP/2 wire base64 values (joined with
+//     ", " by ProcessHeaders when repeated), whereas grpc-go expects raw binary
+//     bytes in metadata.MD and base64-encodes them itself on the wire. Without
+//     decoding here, every "-bin" header (such as grpc-trace-bin or custom
+//     binary metadata) is base64-encoded a second time on replay.
+func outgoingGRPCMetadata(ordinary map[string]string) metadata.MD {
+	md := metadata.New(nil)
+	for k, v := range ordinary {
+		if strings.HasPrefix(k, ":") {
+			continue
+		}
+		if strings.EqualFold(k, "grpc-accept-encoding") {
+			continue
+		}
+		key := strings.ToLower(k)
+		if strings.HasSuffix(key, "-bin") {
+			md.Append(key, decodeWireBinMetadata(v)...)
+			continue
+		}
+		md.Append(key, v)
+	}
+	return md
+}
+
+func decodeWireBinMetadata(v string) []string {
+	if v == "" {
+		return []string{""}
+	}
+	// C-core gRPC true-binary "-bin" values (proposal G1: leading NUL byte +
+	// raw bytes) saved in an older local YAML recording whose bytes were not
+	// normalized at capture time. Strip the NUL prefix directly instead of
+	// attempting base64 decoding (which would mis-decode valid ASCII like
+	// "abcd" or split raw bytes that contain commas).
+	if strings.HasPrefix(v, "\x00") {
+		return strings.Split(v[1:], ", \x00")
+	}
+	parts := strings.Split(v, ",")
+	decoded := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		var (
+			b   []byte
+			err error
+		)
+		if strings.Contains(token, "=") {
+			b, err = base64.StdEncoding.DecodeString(token)
+		} else {
+			b, err = base64.RawStdEncoding.DecodeString(token)
+		}
+		if err != nil {
+			// Fall back to raw bytes for non-base64 legacy/hand-crafted fixtures.
+			return []string{v}
+		}
+		decoded = append(decoded, string(b))
+	}
+	return decoded
 }
 
 // metadataValue is one metadata name's values as a GrpcResp holds them, in
