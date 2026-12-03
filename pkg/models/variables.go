@@ -2246,6 +2246,9 @@ func MergeVariables(a, b MockVariables) MockVariables {
 		if cur.Why == "" {
 			cur.Why = v.Why
 		}
+		// The first learned TokenForm is sticky: once set on a variable it is
+		// kept across later merges and only replaced by re-recording or
+		// editing the mock file.
 		if cur.TokenForm == nil && v.TokenForm != nil && cur.Bind == v.Bind {
 			cur.TokenForm = v.TokenForm.Clone()
 		}

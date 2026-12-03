@@ -1100,7 +1100,9 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
-			b.TokenForm = d.tokenForm
+			// d.tokenForm is already enforced above by tokenFormProblem; leave
+			// b.TokenForm nil here so BindAll in serveVariablesBy never returns
+			// an un-reported token-form retry.
 			hit.binds = append(hit.binds, b)
 		}
 	}

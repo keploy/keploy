@@ -17,7 +17,9 @@ const TokenCharsetBase64URL = "base64url"
 // as TokenCharsetBase64URL). Replay refuses any value that changes the prefix,
 // length (a variable-length generator fails closed when a later sample's length
 // differs), or tail alphabet, or that cannot be validated because the form
-// itself is malformed (fail closed).
+// itself is malformed (fail closed). The first learned TokenForm on a variable
+// is sticky across MergeVariables (an existing non-nil form is kept); replacing
+// a learned form requires re-recording or editing the mock file.
 type TokenForm struct {
 	Prefix  string `json:"prefix,omitempty" yaml:"prefix,omitempty" bson:"prefix,omitempty"`
 	Length  int    `json:"length" yaml:"length" bson:"length"`

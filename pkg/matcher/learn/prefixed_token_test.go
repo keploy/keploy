@@ -173,6 +173,53 @@ func TestPrefixedBase64URLTokenDecidedWhole(t *testing.T) {
 		wantPrefixedTokenForm(t, ds[0], "sk_live_", len(rec))
 	})
 
+	t.Run("hyphen-terminated prefix learns TokenForm with trailing hyphen", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, rec, live string
+		}{
+			{
+				"plain hyphen prefix",
+				"tok-UOaxmw8VCH6nUTz7W2XuDDQ-aB1cD2eF3gH4iJ5kL6m",
+				"tok-HP2TvGuf2Yg8_altIbSU8YB7xY9zW8vU7tS6rQ5pO4n",
+			},
+			{
+				"chance-shared leading hyphen after hyphen prefix",
+				"tok--Oaxmw8VCH6nUTz7W2XuDDQ-aB1cD2eF3gH4iJ5kL6m",
+				"tok--P2TvGuf2Yg8_altIbSU8YB7xY9zW8vU7tS6rQ5pO4n",
+			},
+			{
+				"chance-shared leading underscore after hyphen prefix",
+				"tok-_Oaxmw8VCH6nUTz7W2XuDDQ-aB1cD2eF3gH4iJ5kL6m",
+				"tok-_P2TvGuf2Yg8_altIbSU8YB7xY9zW8vU7tS6rQ5pO4n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ds := Decide(oInput("body.docs.msgs.0._id", tc.rec, tc.live, nil, nil))
+				if len(ds) != 1 || ds[0].Outcome != OutcomeFresh || ds[0].At.Word != -1 || ds[0].Recorded != tc.rec || ds[0].Full != tc.live {
+					t.Fatalf("%s: got %s; want 1 whole OutcomeFresh", tc.name, oDescribe(ds))
+				}
+				wantPrefixedTokenForm(t, ds[0], "tok-", len(tc.rec))
+			})
+		}
+	})
+
+	t.Run("short-segment prefixes learn TokenForm without refusal", func(t *testing.T) {
+		const (
+			tailR = "UOaxmw8VCH6nUTz7W2XuDDQ-aB1cD2eF3gH4iJ5kL6m"
+			tailL = "HP2TvGuf2Yg8_altIbSU8YB7xY9zW8vU7tS6rQ5pO4n"
+		)
+		for _, prefix := range []string{"sk_", "pk_", "re_", "sk_v1_", "xoxb-1-"} {
+			t.Run(prefix, func(t *testing.T) {
+				rec, live := prefix+tailR, prefix+tailL
+				ds := Decide(oInput("body.docs.msgs.0._id", rec, live, nil, nil))
+				if len(ds) != 1 || ds[0].Outcome != OutcomeFresh || ds[0].At.Word != -1 || ds[0].Recorded != rec || ds[0].Full != live {
+					t.Fatalf("prefix %q: got %s; want 1 whole OutcomeFresh", prefix, oDescribe(ds))
+				}
+				wantPrefixedTokenForm(t, ds[0], prefix, len(rec))
+			})
+		}
+	})
+
 	t.Run("fixed-seed generator pairs never learn a form refusing later fresh tokens", func(t *testing.T) {
 		rng := rand.New(rand.NewPCG(1, 2))
 		genTok := func() string {
