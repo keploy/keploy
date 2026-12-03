@@ -2941,12 +2941,38 @@ func DockerRunHasRm(cmd string) bool {
 	return rm
 }
 
+// dockerRunOptionWords are the words of docker run's options, each flag with
+// the value it takes, up to the image name or "--".
+func dockerRunOptionWords(words []shellWord) []string {
+	var out []string
+	for i := 0; i < len(words); i++ {
+		w := words[i].value
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			break
+		}
+		out = append(out, w)
+		if dockerRunFlagTakesNext(w) && i+1 < len(words) {
+			i++
+			out = append(out, words[i].value)
+		}
+	}
+	return out
+}
+
 // dockerLongFlagValue returns the value of the first occurrence of any of
 // names in cmd, accepting both "--flag value" and "--flag=value". Docker
 // accepts either spelling for every long flag, so a parser that understands
 // only one of them silently reads nothing from perfectly valid commands.
 func dockerLongFlagValue(cmd string, names ...string) string {
 	parts := strings.Fields(cmd)
+	// Only docker run's own options name the container: what follows the image
+	// (or "--") is the container's command, whose "--name" is the app's. A cmd
+	// that is no docker run keeps the whole-command scan.
+	if words, ok := scanShellWords(cmd); ok {
+		if start := dockerRunOptionsStart(words); start >= 0 {
+			parts = dockerRunOptionWords(words[start:])
+		}
+	}
 	for i, part := range parts {
 		for _, name := range names {
 			if part == name && i+1 < len(parts) {
