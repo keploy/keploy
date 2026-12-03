@@ -773,6 +773,15 @@ type SyncMockManager struct {
 	// sharedLossMu, as lostOver is, so a test case whose window holds one is
 	// left out or revoked, never sent between the two.
 	cutLost Spans
+
+	// discarded holds closed [start, end] spans of exchanges discarded by
+	// deduplication, size-limiting, or filtering (NoteDiscardedWindow). It
+	// never participates in retention, ownership, flushing, or recentWindows;
+	// it is consulted only at the stale cutoff (and when a held mock is let go)
+	// to classify leftovers of discarded exchanges as droppedDuplicateLeftover
+	// instead of reporting them as unexplained drops via OnDrop. Has its own
+	// leaf mutex, safe to acquire under m.mu.
+	discarded discardedSpans
 	// lostFrom is the earliest request the current recording recorded in
 	// lostOver or cutLost (leaveOutSpan), zero when none: the window of its
 	// test case with no request time (tcWindow.open) is read from it, so it
@@ -5230,7 +5239,11 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 		if !givenUp {
 			m.queueReadThroughLocked(h.mock)
 		}
-		if h.why == droppedOutsideAnyWindow {
+		why := h.why
+		if why == droppedOutsideAnyWindow && h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock) {
+			why = droppedDuplicateLeftover
+		}
+		if why == droppedOutsideAnyWindow {
 			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch})
 			m.letGo.Store(true)
 		}
@@ -5240,7 +5253,7 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 		case givenUp:
 			t.givenUpDrops++
 		default:
-			t.count(h.why)
+			t.count(why)
 		}
 	}
 	m.unholdLocked(0, n)
@@ -7203,19 +7216,25 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// are handled in the lifetime carve-out at the top of the loop
 		// and never reach this branch.)
 		if mockTime.Before(cutoffTime) {
-			if m.holdOrDropLocked(mock, droppedOutsideAnyWindow, openFrom, open, &tally, nil) {
+			why := droppedOutsideAnyWindow
+			if m.discarded.contains(mockTime) {
+				why = droppedDuplicateLeftover
+			}
+			if m.holdOrDropLocked(mock, why, openFrom, open, &tally, nil) {
 				continue
 			}
 			// Sampled-out / out-of-window read-only calls (e.g. cold cache
 			// warmers) are copied once per canonical key into the session
 			// read-through tier while preserving original cut/loss accounting.
 			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
-			// Collected, and said, told and left out for after mu
-			// (cutDropped): a request in flight with no window open
-			// for it may still be decided with this mock inside its
-			// window, and a line written here would hold mu once per
-			// mock.
-			cut = append(cut, mock)
+			if why == droppedOutsideAnyWindow {
+				// Collected, and said, told and left out for after mu
+				// (cutDropped): a request in flight with no window open
+				// for it may still be decided with this mock inside its
+				// window, and a line written here would hold mu once per
+				// mock.
+				cut = append(cut, mock)
+			}
 			continue
 		}
 
