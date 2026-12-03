@@ -2,7 +2,6 @@ package envrewrite_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -238,37 +237,19 @@ func TestMatchOutgoingHeader_FallbackLegacyRequestMatcher(t *testing.T) {
 	}
 }
 
-func TestReportHeaderExcusals_DedupeSortAndNoValues(t *testing.T) {
-	var got []*models.MockMismatchReport
-	ctx := models.WithMockMismatchReporter(context.Background(), func(err error) {
-		if !errors.Is(err, models.ErrAnswered) {
-			t.Errorf("expected models.ErrAnswered, got %v", err)
-		}
-		var carrier interface {
-			MismatchReport() *models.MockMismatchReport
-		}
-		if errors.As(err, &carrier) && carrier.MismatchReport() != nil {
-			got = append(got, carrier.MismatchReport())
-		}
-	})
-
-	// Empty excusals -> no-op returning false.
-	if envrewrite.ReportHeaderExcusals(ctx, "HTTP", "GET /items", "svc.local", "mock-1", nil) {
-		t.Fatal("expected false for empty excusals")
-	}
-	if len(got) != 0 {
-		t.Fatalf("expected 0 reports for empty excusals, got %d", len(got))
+func TestBuildFieldExcusalReport_HeaderOnlyDedupeSortAndNoValues(t *testing.T) {
+	if r := envrewrite.BuildFieldExcusalReport("HTTP", "GET /items", "svc.local", "mock-1", nil, nil); r != nil {
+		t.Fatalf("expected nil report for empty excusals, got %+v", r)
 	}
 
-	ok := envrewrite.ReportHeaderExcusals(ctx, "HTTP", "POST /v1/orders", "orders.local", "mock-orders-1", []envrewrite.HeaderExcusal{
+	r := envrewrite.BuildFieldExcusalReport("HTTP", "POST /v1/orders", "orders.local", "mock-orders-1", []envrewrite.HeaderExcusal{
 		{Header: "X-Pod-Name", Rule: "pod_identity_value", Reason: "substituted by POD_NAME"},
 		{Header: "x-app-id", Rule: "env_name_key", Reason: "recorded-only env key APP_ID"},
 		{Header: "x-pod-name", Rule: "pod_identity_value", Reason: "duplicate should be dropped"},
-	})
-	if !ok || len(got) != 1 {
-		t.Fatalf("ReportHeaderExcusals ok=%v reports=%d, want true, 1", ok, len(got))
+	}, nil)
+	if r == nil {
+		t.Fatal("BuildFieldExcusalReport returned nil, want non-nil report")
 	}
-	r := got[0]
 	if r.Protocol != "HTTP" || r.ActualSummary != "POST /v1/orders" || r.Destination != "orders.local" || r.ClosestMock != "mock-orders-1" || r.Answer != models.AnswerHeaderExcused {
 		t.Fatalf("unexpected report header fields: %+v", r)
 	}
@@ -289,7 +270,7 @@ func TestReportHeaderExcusals_DedupeSortAndNoValues(t *testing.T) {
 	}
 }
 
-func TestBuildAndReportFieldExcusals_MergeSortDedupeAndNoValues(t *testing.T) {
+func TestBuildFieldExcusalReport_MergeSortDedupeAndNoValues(t *testing.T) {
 	// Constructors sort and deduplicate env keys and handle empty key slices.
 	sub := envrewrite.SubstitutedFieldExcusal(" path ", []string{"POD_NAME", "CLOUD_VPC", "POD_NAME", " "})
 	if sub.Field != "path" || sub.Rule != "pod_identity_value" || sub.Reason != "substituted by CLOUD_VPC,POD_NAME" {
@@ -308,7 +289,7 @@ func TestBuildAndReportFieldExcusals_MergeSortDedupeAndNoValues(t *testing.T) {
 		t.Fatalf("EmptiedFieldExcusal(nil) = %+v", empEmpty)
 	}
 
-	// Empty or whitespace-only inputs produce nil and emit nothing.
+	// Empty or whitespace-only inputs produce nil.
 	if r := envrewrite.BuildFieldExcusalReport("HTTP", "GET /items", "svc.local", "mock-1", nil, nil); r != nil {
 		t.Fatalf("expected nil report for empty inputs, got %+v", r)
 	}
@@ -321,27 +302,8 @@ func TestBuildAndReportFieldExcusals_MergeSortDedupeAndNoValues(t *testing.T) {
 	for _, proven := range []string{"", "1"} {
 		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, proven)
-			var got []*models.MockMismatchReport
-			ctx := models.WithMockMismatchReporter(context.Background(), func(err error) {
-				if !errors.Is(err, models.ErrAnswered) {
-					t.Errorf("expected models.ErrAnswered, got %v", err)
-				}
-				var carrier interface {
-					MismatchReport() *models.MockMismatchReport
-				}
-				if errors.As(err, &carrier) && carrier.MismatchReport() != nil {
-					got = append(got, carrier.MismatchReport())
-				}
-			})
 
-			if envrewrite.ReportFieldExcusals(ctx, "HTTP", "GET /items", "svc.local", "mock-1", nil, nil) {
-				t.Fatal("expected false for empty field excusals")
-			}
-			if len(got) != 0 {
-				t.Fatalf("expected 0 reports for empty excusals, got %d", len(got))
-			}
-
-			ok := envrewrite.ReportFieldExcusals(ctx, "gRPC", "POST /svc.Orders/Create", "orders.local", "mock-orders-1",
+			r := envrewrite.BuildFieldExcusalReport("gRPC", "POST /svc.Orders/Create", "orders.local", "mock-orders-1",
 				[]envrewrite.HeaderExcusal{
 					{Header: "X-Pod-Name", Rule: "pod_identity_value", Reason: "substituted by POD_NAME"},
 				},
@@ -354,10 +316,9 @@ func TestBuildAndReportFieldExcusals_MergeSortDedupeAndNoValues(t *testing.T) {
 					envrewrite.EmptiedFieldExcusal("query.app", []string{"APP_HINT"}),
 				},
 			)
-			if !ok || len(got) != 1 {
-				t.Fatalf("ReportFieldExcusals ok=%v reports=%d, want true, 1", ok, len(got))
+			if r == nil {
+				t.Fatal("BuildFieldExcusalReport returned nil, want non-nil report")
 			}
-			r := got[0]
 			if r.Protocol != "gRPC" || r.ActualSummary != "POST /svc.Orders/Create" || r.Destination != "orders.local" || r.ClosestMock != "mock-orders-1" || r.Answer != models.AnswerHeaderExcused {
 				t.Fatalf("unexpected report fields: %+v", r)
 			}

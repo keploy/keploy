@@ -379,9 +379,11 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	//     response header.
 	//  3. envrewrite.ApplyHTTPResponse classifies remaining non-normal header
 	//     (and body) diffs explained by admission env rewrites, respecting
-	//     explicit user regex constraints in headerNoise. Protected headers on
-	//     the canonical protect list (models.IsProtectedHeader) are hard-denied
-	//     at this OSS seam regardless of the registered hook implementation.
+	//     explicit user regex constraints in headerNoise. Protected header rows
+	//     on the canonical protect list (models.IsProtectedHeader) are
+	//     snapshotted by key and value before the hook and restored (or
+	//     re-appended if dropped or renamed) afterward, and any EnvNoise
+	//     entries targeting protected headers are stripped.
 	//  4. autoHeaderNoise (volatile headers), Content-Length, and body digests.
 	headersMatched := matcherUtils.CompareHeaders(pkg.ToHTTPHeader(tc.HTTPResp.Header), pkg.ToHTTPHeader(actualResponse.Header), hRes, headerNoise)
 	res.HeadersResult = *hRes
@@ -421,41 +423,26 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 	}
 	if len(mo.envRewrites) > 0 {
-		// Hard-deny the canonical protect list at this OSS seam: snapshot each
-		// protected header row's Normal flag before calling the hook, restore
-		// it after, and drop any newly appended EnvNoise hit targeting a
-		// protected header.
-		var protectedNormal map[int]bool
-		for i := range res.HeadersResult {
-			hr := &res.HeadersResult[i]
-			key := hr.Expected.Key
-			if key == "" {
-				key = hr.Actual.Key
-			}
-			if models.IsProtectedHeader(key) {
-				if protectedNormal == nil {
-					protectedNormal = make(map[int]bool)
-				}
-				protectedNormal[i] = hr.Normal
-			}
-		}
-		prevEnvNoiseLen := len(res.EnvNoise)
+		// Hard-deny the canonical protect list at this OSS seam regardless of
+		// hook mutations: snapshot protected header rows by lowercased key and
+		// value before the hook, restore (or re-append if dropped/renamed) them
+		// afterward, and strip any EnvNoise entry targeting a protected header.
+		protectedSnap := snapshotProtectedHeaderRows(res.HeadersResult)
 		bodyResolved := envrewrite.ApplyHTTPResponse(res, bodyNoise, headerNoise, ignoreOrdering, mo.envRewrites)
-		for idx, wasNormal := range protectedNormal {
-			if idx < len(res.HeadersResult) {
-				res.HeadersResult[idx].Normal = wasNormal
-			}
-		}
-		if len(res.EnvNoise) > prevEnvNoiseLen {
-			kept := res.EnvNoise[:prevEnvNoiseLen]
-			for _, hit := range res.EnvNoise[prevEnvNoiseLen:] {
-				lowerField := strings.ToLower(strings.TrimSpace(hit.Field))
-				if hdrName, ok := strings.CutPrefix(lowerField, "header."); ok && models.IsProtectedHeader(hdrName) {
+		res.HeadersResult = restoreProtectedHeaderRows(res.HeadersResult, protectedSnap)
+		if len(res.EnvNoise) > 0 {
+			kept := res.EnvNoise[:0]
+			for _, hit := range res.EnvNoise {
+				if isProtectedHTTPEnvNoiseField(hit.Field) {
 					continue
 				}
 				kept = append(kept, hit)
 			}
-			res.EnvNoise = kept
+			if len(kept) == 0 {
+				res.EnvNoise = nil
+			} else {
+				res.EnvNoise = kept
+			}
 		}
 		if bodyResolved {
 			bodyActuallyCompared = true
@@ -1285,4 +1272,81 @@ func assertRenderedDigests(res *models.Result, recordedBody, answerBody string, 
 		logger.Debug("a digest header of a templated body is asserted over the answer's body",
 			zap.String("header", name), zap.Bool("normal", hr.Normal))
 	}
+}
+
+type protectedHeaderSnapshot struct {
+	order []string
+	rows  map[string]models.HeaderResult
+}
+
+func cloneHeaderResult(hr models.HeaderResult) models.HeaderResult {
+	out := hr
+	if hr.Expected.Value != nil {
+		out.Expected.Value = append([]string(nil), hr.Expected.Value...)
+	}
+	if hr.Actual.Value != nil {
+		out.Actual.Value = append([]string(nil), hr.Actual.Value...)
+	}
+	return out
+}
+
+func headerResultKeyLower(hr models.HeaderResult) string {
+	key := hr.Expected.Key
+	if key == "" {
+		key = hr.Actual.Key
+	}
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
+func snapshotProtectedHeaderRows(rows []models.HeaderResult) protectedHeaderSnapshot {
+	var snap protectedHeaderSnapshot
+	for _, hr := range rows {
+		lk := headerResultKeyLower(hr)
+		if lk == "" || !models.IsProtectedHeader(lk) {
+			continue
+		}
+		if snap.rows == nil {
+			snap.rows = make(map[string]models.HeaderResult)
+		}
+		if existing, exists := snap.rows[lk]; !exists {
+			snap.order = append(snap.order, lk)
+			snap.rows[lk] = cloneHeaderResult(hr)
+		} else if existing.Normal && !hr.Normal {
+			snap.rows[lk] = cloneHeaderResult(hr)
+		}
+	}
+	return snap
+}
+
+func restoreProtectedHeaderRows(rows []models.HeaderResult, snap protectedHeaderSnapshot) []models.HeaderResult {
+	if len(snap.rows) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(snap.rows))
+	for i := range rows {
+		lk := headerResultKeyLower(rows[i])
+		if orig, ok := snap.rows[lk]; ok {
+			rows[i] = cloneHeaderResult(orig)
+			seen[lk] = true
+		}
+	}
+	for _, lk := range snap.order {
+		if !seen[lk] {
+			rows = append(rows, cloneHeaderResult(snap.rows[lk]))
+		}
+	}
+	return rows
+}
+
+func isProtectedHTTPEnvNoiseField(field string) bool {
+	lower := strings.ToLower(strings.TrimSpace(field))
+	if hdrName, ok := strings.CutPrefix(lower, "header."); ok {
+		return models.IsProtectedHeader(hdrName)
+	}
+	if rest, ok := strings.CutPrefix(lower, "header["); ok {
+		if hdrName, ok := strings.CutSuffix(rest, "]"); ok {
+			return models.IsProtectedHeader(hdrName)
+		}
+	}
+	return false
 }

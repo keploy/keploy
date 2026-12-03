@@ -6615,21 +6615,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// The text report's line for each test's background writes answered by
 	// their kind, unchecked, from its last result as the set
 	// ends: once per test, whatever cycles it took.
-	for _, res := range lastResultOfEachTest(testCaseResults) {
-		if line := models.UncheckedLine(res.TestCaseID, res.Answers); line != "" {
-			_, _ = fmt.Fprintln(r.out(), line)
-		}
-		// Each read it answered from before a write the replay had not made
-		// yet, named with the write and the recording that answered.
-		for _, line := range models.BeforeWriteLines(res.TestCaseID, res.Answers) {
-			_, _ = fmt.Fprintln(r.out(), line)
-		}
-		for _, line := range models.HeaderExcusedLines(res.TestCaseID, res.Answers) {
-			_, _ = fmt.Fprintln(r.out(), line)
-		}
-		if line := models.ResponseEnvExcusedLine(res.TestCaseID, res.Result.EnvNoise); line != "" {
-			_, _ = fmt.Fprintln(r.out(), line)
-		}
+	for _, line := range testSetSummaryConsoleLines(testCaseResults) {
+		_, _ = fmt.Fprintln(r.out(), line)
 	}
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.
@@ -11731,4 +11718,25 @@ func (r *Replayer) strictMockWindow() bool {
 		return true
 	}
 	return r.config.Test.StrictMockWindow
+}
+
+// testSetSummaryConsoleLines builds the per-test console summary lines emitted
+// at the end of a test set run (unchecked background writes, before-write
+// answers, deterministically excused outgoing request fields, and response
+// env-rewrite excusals) from each test's last result.
+func testSetSummaryConsoleLines(testCaseResults []models.TestResult) []string {
+	var lines []string
+	for _, res := range lastResultOfEachTest(testCaseResults) {
+		if line := models.UncheckedLine(res.TestCaseID, res.Answers); line != "" {
+			lines = append(lines, line)
+		}
+		// Each read it answered from before a write the replay had not made
+		// yet, named with the write and the recording that answered.
+		lines = append(lines, models.BeforeWriteLines(res.TestCaseID, res.Answers)...)
+		lines = append(lines, models.HeaderExcusedLines(res.TestCaseID, res.Answers)...)
+		if line := models.ResponseEnvExcusedLine(res.TestCaseID, res.Result.EnvNoise); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }

@@ -7,8 +7,37 @@ import (
 
 const ExactKeyPrefix = "\x00."
 
+// ExactHeaderNoisePrefix is the printable, BSON- and YAML-safe prefix used in
+// per-test-case TestCase.Noise maps to mark an exact-name header noise entry
+// (for example "header.=x-trace-id"). Because "=" is invalid in RFC 7230 HTTP
+// header names, it can never collide with a real header name, and SplitNoise
+// translates it into ExactKey(name) for both HTTP and gRPC comparison without
+// storing NUL bytes in persisted YAML/BSON.
+const ExactHeaderNoisePrefix = "header.="
+
 func ExactKey(path string) string {
 	return ExactKeyPrefix + path
+}
+
+// ExactHeaderNoiseKey returns the persisted TestCase.Noise key for an
+// exact-name header noise entry (for example "header.=x-trace-id").
+func ExactHeaderNoiseKey(name string) string {
+	return ExactHeaderNoisePrefix + strings.ToLower(strings.TrimSpace(name))
+}
+
+// ParseExactHeaderNoiseKey parses a persisted per-test-case exact-name header
+// noise key (case-insensitive "header.=<name>") and returns the normalized
+// lowercased header name. Returns ("", false) when key is not an exact header
+// noise key or has an empty header name.
+func ParseExactHeaderNoiseKey(key string) (name string, ok bool) {
+	if len(key) <= len(ExactHeaderNoisePrefix) || !strings.EqualFold(key[:len(ExactHeaderNoisePrefix)], ExactHeaderNoisePrefix) {
+		return "", false
+	}
+	name = strings.ToLower(strings.TrimSpace(key[len(ExactHeaderNoisePrefix):]))
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 func ExactPath(path string) string {

@@ -2,7 +2,12 @@ package matcher
 
 import (
 	"slices"
+	"strings"
 	"testing"
+
+	"go.keploy.io/server/v3/pkg/models"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"gopkg.in/yaml.v3"
 )
 
 func TestJSONMatchKeyLeavesOutAnExactEntry(t *testing.T) {
@@ -130,5 +135,106 @@ func TestHeaderNoiseEntry_UserSubstringNoisePreservedAndExactKeyIsolates(t *test
 	}
 	if key, pats, ok := HeaderNoiseEntry("X-Idempotency-Key", exactNoise); ok {
 		t.Errorf("HeaderNoiseEntry(X-Idempotency-Key) = (%q, %v, true), want false", key, pats)
+	}
+}
+
+func TestExactHeaderNoiseKey_ParseAndSplitNoise(t *testing.T) {
+	key := ExactHeaderNoiseKey("  X-Trace  ")
+	if key != "header.=x-trace" {
+		t.Fatalf("ExactHeaderNoiseKey = %q, want %q", key, "header.=x-trace")
+	}
+	if strings.ContainsRune(key, '\x00') {
+		t.Fatalf("ExactHeaderNoiseKey must not contain NUL bytes: %q", key)
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] > 0x7e {
+			t.Fatalf("ExactHeaderNoiseKey must be printable ASCII, got byte 0x%02x in %q", key[i], key)
+		}
+	}
+
+	for _, c := range []struct {
+		in       string
+		wantName string
+		wantOK   bool
+	}{
+		{"header.=x-trace", "x-trace", true},
+		{"HEADER.=X-Trace-Id", "x-trace-id", true},
+		{"Header.=  x.dotted.hdr  ", "x.dotted.hdr", true},
+		{"header.x-trace", "", false},
+		{"header.=", "", false},
+		{"header.=   ", "", false},
+		{"body.=x-trace", "", false},
+		{"", "", false},
+	} {
+		gotName, gotOK := ParseExactHeaderNoiseKey(c.in)
+		if gotName != c.wantName || gotOK != c.wantOK {
+			t.Errorf("ParseExactHeaderNoiseKey(%q) = (%q, %v), want (%q, %v)", c.in, gotName, gotOK, c.wantName, c.wantOK)
+		}
+	}
+
+	_, hdrNoise, _ := SplitNoise(map[string][]string{
+		ExactHeaderNoiseKey("x-trace"):      {"^[0-9a-f]{32}$"},
+		ExactHeaderNoiseKey("x.dotted.hdr"): {"^v[0-9]+$"},
+		"header.x-plain":                    {"^p-[0-9]+$"},
+		"header.foo.bar":                    {"^b-[0-9]+$"},
+	}, nil)
+
+	if pats, ok := hdrNoise[ExactKey("x-trace")]; !ok || !slices.Equal(pats, []string{"^[0-9a-f]{32}$"}) {
+		t.Fatalf("SplitNoise missing ExactKey(x-trace): got %v (full=%v)", pats, hdrNoise)
+	}
+	if _, bareExists := hdrNoise["x-trace"]; bareExists {
+		t.Fatalf("SplitNoise must not emit bare substring key for exact header entry: %v", hdrNoise)
+	}
+	if pats, ok := hdrNoise[ExactKey("x.dotted.hdr")]; !ok || !slices.Equal(pats, []string{"^v[0-9]+$"}) {
+		t.Fatalf("SplitNoise must preserve dotted exact header name: got %v (full=%v)", pats, hdrNoise)
+	}
+	if pats, ok := hdrNoise["x-plain"]; !ok || !slices.Equal(pats, []string{"^p-[0-9]+$"}) {
+		t.Fatalf("SplitNoise must preserve plain header.<name> key: got %v (full=%v)", pats, hdrNoise)
+	}
+	if pats, ok := hdrNoise["bar"]; !ok || !slices.Equal(pats, []string{"^b-[0-9]+$"}) {
+		t.Fatalf("SplitNoise must preserve plain header.foo.bar last-segment semantics: got %v (full=%v)", pats, hdrNoise)
+	}
+}
+
+func TestExactHeaderNoiseKey_YAMLAndBSONRoundTrip(t *testing.T) {
+	exactKey := ExactHeaderNoiseKey("x-trace")
+	wantPats := []string{"^[0-9a-f]{32}$"}
+	orig := models.TestCase{
+		Name:  "tc-exact-header-noise",
+		Noise: map[string][]string{exactKey: wantPats},
+	}
+
+	// YAML round-trip.
+	yamlBytes, err := yaml.Marshal(&orig)
+	if err != nil {
+		t.Fatalf("yaml.Marshal failed: %v", err)
+	}
+	var fromYAML models.TestCase
+	if err := yaml.Unmarshal(yamlBytes, &fromYAML); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	if !slices.Equal(fromYAML.Noise[exactKey], wantPats) {
+		t.Fatalf("YAML round-trip lost exact noise entry: got %+v", fromYAML.Noise)
+	}
+	_, yamlHdrNoise, _ := SplitNoise(fromYAML.Noise, nil)
+	if !slices.Equal(yamlHdrNoise[ExactKey("x-trace")], wantPats) {
+		t.Fatalf("SplitNoise after YAML round-trip = %+v, want ExactKey(x-trace)", yamlHdrNoise)
+	}
+
+	// BSON round-trip (proves zero NUL bytes and full MongoDB/cloud compatibility).
+	bsonBytes, err := bson.Marshal(&orig)
+	if err != nil {
+		t.Fatalf("bson.Marshal failed: %v", err)
+	}
+	var fromBSON models.TestCase
+	if err := bson.Unmarshal(bsonBytes, &fromBSON); err != nil {
+		t.Fatalf("bson.Unmarshal failed: %v", err)
+	}
+	if !slices.Equal(fromBSON.Noise[exactKey], wantPats) {
+		t.Fatalf("BSON round-trip lost exact noise entry: got %+v", fromBSON.Noise)
+	}
+	_, bsonHdrNoise, _ := SplitNoise(fromBSON.Noise, nil)
+	if !slices.Equal(bsonHdrNoise[ExactKey("x-trace")], wantPats) {
+		t.Fatalf("SplitNoise after BSON round-trip = %+v, want ExactKey(x-trace)", bsonHdrNoise)
 	}
 }
