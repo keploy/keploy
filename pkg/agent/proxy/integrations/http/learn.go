@@ -1061,6 +1061,9 @@ func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 	if r.open {
 		r.background = func(name string) bool { return integrations.InBackground(mockDb, name) }
 	}
+	if mockDb != nil {
+		r.trail = func(name string) learn.Trail { return integrations.TrailOf(mockDb, name) }
+	}
 	return r
 }
 
@@ -1077,7 +1080,7 @@ func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 // test's own, in flight, or shared) that the round answered as a call in
 // flight of a test that did not open next (voided): each answered a call of
 // the round, and answers none again.
-func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liveShape learn.Shape, n learnNoise, pool bool) scope {
+func (h *HTTP) learnScopeInFor(mockDb integrations.MockMemDb, snap integrations.RoundSnapshot, live httpParts, liveShape learn.Shape, n learnNoise, pool bool) scope {
 	answered := map[string]*models.Mock{}
 	var order []*models.Mock
 	add := func(m *models.Mock) {
@@ -1099,11 +1102,16 @@ func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liv
 			add(m)
 		}
 	}
+	var trail func(string) learn.Trail
+	if mockDb != nil {
+		trail = func(name string) learn.Trail { return integrations.TrailOf(mockDb, name) }
+	}
 	r := scopeReads{
 		perTest: snap.PerTest, session: snap.Session, open: snap.Open,
 		windows: snap, inFlight: snap, pools: snap,
 		exactBackground: snap.ExactBackground(),
 		background:      snap.InBackground,
+		trail:           trail,
 		answered:        func(name string) bool { return answered[name] != nil },
 		answeredMocks:   func() []*models.Mock { return order },
 	}
@@ -1125,6 +1133,8 @@ type scopeReads struct {
 	// the view shows the open test (integrations.BackgroundMember); nil
 	// names none.
 	background func(name string) bool
+	// trail looks up the test a worker recording trails (integrations.TrailOf).
+	trail func(name string) learn.Trail
 	// answered reports whether one of the test's own answered a request of
 	// it; answeredMocks are those, as recorded, read after the scope's
 	// mocks.
@@ -1213,13 +1223,15 @@ func (r scopeReads) candidateOf(m *models.Mock, perTestTier bool, rp httpParts, 
 	// test's own: the pool's, answering any number of the test's
 	// requests (design §5.2), and never paired.
 	own = own && r.open && !m.IsProtocolPhase()
+	trailed := !m.IsProtocolPhase() && r.trail != nil && r.trail(m.Name).Test != ""
 	spent := own && r.answered(m.Name)
 	c := learn.Candidate{
 		Known:    n.known(m),
-		Pairable: !m.IsProtocolPhase() && (own || pool && poolsOwn && !r.exactBackground),
+		Pairable: !m.IsProtocolPhase() && (own || trailed || pool && poolsOwn && !r.exactBackground),
 		// The background's data-plane recordings (integrations.InBackground)
 		// never answer a call one more than the open test recorded
-		// (learn.Candidate.Background).
+		// (learn.Candidate.Background), even when marked trailing an earlier
+		// test.
 		Background: !own && r.open && !m.IsProtocolPhase() && r.background != nil && r.background(m.Name),
 	}
 	if r.sieve.shapes(m, masked, spent) {
@@ -1915,7 +1927,8 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 		// earlier places in serve order. why says what keploy's own store
 		// could not read ("" when it could): nothing is learned then.
 		classify := func(m *models.Mock, c learn.Candidate, own bool, drift []string) ([]learn.Learned, *models.Mock, []learn.Earlier, string) {
-			earlier := earlierThan(readEarlier, m)
+			tr := integrations.TrailOf(mockDb, m.Name)
+			earlier := trailEarlier(earlierThan(readEarlier, m), tr)
 			// The paired mock with its answer: one the agent parked on disk
 			// (diskmocks.go) holds none until it is read back, and an echo
 			// in an answer read as empty would be learned as noise, never
@@ -1935,7 +1948,15 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				prev.See(s)
 			}
 			given := ofPairedTest(before, m, windows, own)
-			raw, err := earlierRaw(tracker.DriftsOf(ctx), m, served, given, append(ofPairedTest(sc.visible, m, windows, own), ofPairedTest(staged, m, windows, own)...), order, recordedBeforeOf(mockDb, m, windows, own), earlier, prev)
+			recBefore := recordedBeforeOf(mockDb, m, windows, own)
+			if tr.Test != "" {
+				var trailWhy string
+				recBefore, trailWhy = trailRecordedOf(mockDb, m, tr)
+				if trailWhy != "" {
+					return nil, nil, nil, trailWhy
+				}
+			}
+			raw, err := earlierRaw(tracker.DriftsOf(ctx), m, served, given, append(ofPairedTest(sc.visible, m, windows, own), ofPairedTest(staged, m, windows, own)...), order, recBefore, earlier, prev)
 			if err != nil {
 				h.Logger.Warn("the learn step cannot read the recordings made before a pool call; learning nothing from this call",
 					zap.String("mock", m.Name), zap.Error(err))
@@ -2085,8 +2106,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			var plan pairing
 			var answered *models.Mock
 			if declared := learn.Compare(liveShape, rec, n.known(picked)).Declared; len(declared) > 0 {
+				tr := integrations.TrailOf(mockDb, picked.Name)
+				inOwnTrail := tr.Test != "" && read.open && read.round.view == tr.Test
 				learned, withAnswer, earlier, why := classify(picked, learn.Candidate{Shape: rec}, own, declared)
-				plan, answered = h.declaredPlan(tracker, test, picked, rec, own, mockDb, n, learned, withAnswer, earlier, why)
+				plan, answered = h.declaredPlan(tracker, test, picked, rec, own, tr, inOwnTrail, mockDb, n, learned, withAnswer, earlier, why)
 			}
 			if own && !tracker.Answer(test, picked) {
 				// Read again, held to the call's round: a test's own is
@@ -2194,8 +2217,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
-			givenVars := givenBindings(mockDb)
-			plan, why := learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+			tr := integrations.TrailOf(mockDb, m.Name)
+			inOwnTrail := tr.Test != "" && read.open && read.round.view == tr.Test
+			givenVars := givenBindingsFor(mockDb, tr)
+			plan, why := learnPlanWithTrail(tracker, test, answered, c.Shape, own, tr, inOwnTrail, learned, earlier, givenVars)
 			if why != "" {
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
@@ -2516,7 +2541,7 @@ func (h *HTTP) readLearnPass(mockDb integrations.MockMemDb, tracker *learn.Track
 	rev := storeRevision(mockDb)
 	if snap, ok := integrations.SnapshotRound(mockDb, integrations.RoundQuery{Tracker: tracker}); ok {
 		r := learnRead{
-			sc:       h.learnScopeIn(snap, live, liveShape, n, pool),
+			sc:       h.learnScopeInFor(mockDb, snap, live, liveShape, n, pool),
 			test:     snap.Learn.Number,
 			earlier:  snap.Learn.Earlier,
 			served:   snap.Learn.Served,
@@ -2608,6 +2633,11 @@ func newPairing() pairing {
 //     earlier than any call it makes. Its name is the key's alone in the
 //     test: no other variable takes it. A given's says why (learn.GivenWhy).
 func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (pairing, string) {
+	return learnPlanWithTrail(tracker, test, m, rec, own, learn.Trail{}, false, learned, earlier, given)
+}
+
+func learnPlanWithTrail(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, tr learn.Trail, inOwnTrail bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (pairing, string) {
+	canCarry := own || tr.Test != ""
 	p := newPairing()
 	jsonReq := rec.Fixed["body"] == "json"
 	reserved := make(map[string]bool, len(given))
@@ -2635,7 +2665,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			switch {
 			case !placeable:
 				return p, r.Path + " carries " + learn.GivenNamed(g.Name) + " at a place keploy cannot follow a variable to (a form or multipart field)"
-			case !own:
+			case !canCarry:
 				return p, r.Path + " carries " + learn.GivenNamed(g.Name) + ", and only a test's own calls carry its variables"
 			}
 			v := p.vars[g.Name]
@@ -2669,6 +2699,14 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			// place; one that held it inside a JWT claim, at the claim's
 			// word (learn.Place.Claim), and its live value is that word.
 			bindAt, bindLive, bindable := from.BindAt()
+			trailTokenIdx := -1
+			var trailRecTok, trailLiveTok string
+			if !bindable && tr.Test != "" && from.Side == learn.Request && from.Var != "" && !from.Whole && from.Word == "" && from.Claim == "" && from.CallBinds() && r.Type == learn.String {
+				if idx, rt, lt, ok := changedURLToken(r.Value, l.Live.Value); ok && sentText(earlier, from.Mock, from.Path) == rt && from.Live == lt {
+					bindAt, bindLive, bindable = from.Var, from.Live, true
+					trailTokenIdx, trailRecTok, trailLiveTok = idx, rt, lt
+				}
+			}
 			switch {
 			case from.Given && from.Gave:
 				// A value made from one the test gave keploy
@@ -2727,7 +2765,9 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 					why += "; " + l.Why
 				}
 				return p, why
-			case !own || !from.Client && !from.CallBinds():
+			case tr.Test != "" && !from.InStartUp && !slices.Contains(tr.Mocks, from.Mock) && (!inOwnTrail || !from.Client || !from.Given):
+				return p, r.Path + " carries a value " + from.Mock + " sent outside " + tr.Test + ", which " + m.Name + " trails"
+			case !canCarry || !from.Client && !from.CallBinds():
 				// A value the run made, sent by the set's start-up or an
 				// earlier test's own call (from.Run), is the run's variable:
 				// bound there, used here, under the proven switch; without
@@ -2744,7 +2784,11 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			// used at that word where r is longer than it. A replay reads a
 			// word only of a string.
 			u, uLive := r, l.Live.Value
-			if from.Word != "" {
+			if trailTokenIdx >= 0 {
+				pl, _ := variables.Parse(use)
+				u.Value, uLive = trailRecTok, trailLiveTok
+				use = variables.Address{Place: pl, Steps: []variables.Step{variables.URLToken(trailTokenIdx)}, Word: -1}.String()
+			} else if from.Word != "" {
 				pl, _ := variables.Parse(use)
 				k, _ := learn.ChangedWord(r.Value, l.Live.Value)
 				at := variables.Address{Place: pl, Word: k}
@@ -2794,7 +2838,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			lu.Recorded = u
 			v.Recorded, v.Use = u.Value, appendNew(v.Use, use)
 			v.Answer = appendNew(v.Answer, answers(lu, respLeavesOf(m))...)
-			if l.ByForm != nil && !learn.AnsweredWhole(earlier, from.Mock, r) {
+			if l.ByForm != nil && !learn.AnsweredWhole(earlier, from.Mock, u) {
 				// A time the application stamped, whose bind holds in round
 				// F: a replay checks the bind, and where it does not hold
 				// (two reads of the clock that fell in one second here, in
@@ -2987,7 +3031,7 @@ func appendNew(list []string, vs ...string) []string {
 // Nothing is learned where classify or learnPlan cannot follow one, nor
 // where the caller holds a leaf learned so (learnNoise.heldLearned), nor
 // noise at a declared field ever: the user's noise excuses it already.
-func (h *HTTP) declaredPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, mockDb integrations.MockMemDb, n learnNoise, learned []learn.Learned, answered *models.Mock, earlier []learn.Earlier, why string) (pairing, *models.Mock) {
+func (h *HTTP) declaredPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, tr learn.Trail, inOwnTrail bool, mockDb integrations.MockMemDb, n learnNoise, learned []learn.Learned, answered *models.Mock, earlier []learn.Earlier, why string) (pairing, *models.Mock) {
 	if why != "" {
 		return pairing{}, nil
 	}
@@ -3015,7 +3059,7 @@ func (h *HTTP) declaredPlan(tracker *learn.Tracker, test uint64, m *models.Mock,
 	if why := n.heldLearned(kept); why != "" {
 		return refuse(why)
 	}
-	plan, why := learnPlan(tracker, test, answered, rec, own, kept, earlier, givenBindings(mockDb))
+	plan, why := learnPlanWithTrail(tracker, test, answered, rec, own, tr, inOwnTrail, kept, earlier, givenBindingsFor(mockDb, tr))
 	if why != "" {
 		return refuse(why)
 	}

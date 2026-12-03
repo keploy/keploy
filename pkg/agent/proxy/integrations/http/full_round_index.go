@@ -309,7 +309,7 @@ func (h *HTTP) tryExactLearnMatch(
 			// Skip check if a concurrent call answered firstMatch between our
 			// lookup and SnapshotRound (tracker.Answer does not bump meta.At).
 			if !firstOwn || tracker == nil || !tracker.Answered(firstMatch.Name) {
-				refSc := h.learnScopeIn(snap, live, liveShape, n, opts.LearnPool)
+				refSc := h.learnScopeInFor(mockDb, snap, live, liveShape, n, opts.LearnPool)
 				refRes := learn.Pair(liveShape, refSc.cands)
 				if refRes.Outcome != learn.Exact || refSc.mocks[refRes.Index] != firstMatch || refSc.own[refRes.Index] != firstOwn {
 					var refName string
@@ -443,7 +443,7 @@ func (h *HTTP) buildRetakePool(
 	// When the store is still at meta.At, ask the full path's RoundSnapshot
 	// + learnScopeIn directly so the pool is identical by construction.
 	if snap, ok := integrations.SnapshotRound(mockDb, integrations.RoundQuery{Tracker: tracker}); ok && snap.At == meta.At {
-		return h.learnScopeIn(snap, live, liveShape, n, learnPool).http
+		return h.learnScopeInFor(mockDb, snap, live, liveShape, n, learnPool).http
 	}
 	// The round already moved under h.claim / tracker.Answer: reconstruct
 	// pass 1's perTest and session tiers (including recordings with variables
