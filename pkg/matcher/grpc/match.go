@@ -511,31 +511,38 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				grpcDiffs = append(grpcDiffs, d)
 			}
 		}
-		prevEnvNoiseLen := len(result.EnvNoise)
+		protectedHeaders := snapshotProtectedGRPCHeaderRows(result.HeadersResult)
+		protectedTrailers := snapshotProtectedGRPCHeaderRows(result.TrailerResult)
 		for _, path := range envrewrite.ApplyGRPCResponse(result, grpcDiffs, ignoreOrdering, mo.envRewrites) {
 			if isProtectedGRPCMetadataPath(path) {
 				continue
 			}
 			delete(differences, path)
-			if i, ok := bodyRows[path]; ok {
+			if i, ok := bodyRows[path]; ok && i < len(result.BodyResult) {
 				result.BodyResult[i].Normal = true
 			}
-			if i, ok := headerRows[path]; ok {
+			if i, ok := headerRows[path]; ok && i < len(result.HeadersResult) {
 				result.HeadersResult[i].Normal = true
 			}
-			if i, ok := trailerRows[path]; ok {
+			if i, ok := trailerRows[path]; ok && i < len(result.TrailerResult) {
 				result.TrailerResult[i].Normal = true
 			}
 		}
-		if len(result.EnvNoise) > prevEnvNoiseLen {
-			kept := result.EnvNoise[:prevEnvNoiseLen]
-			for _, hit := range result.EnvNoise[prevEnvNoiseLen:] {
+		result.HeadersResult = restoreProtectedGRPCHeaderRows(result.HeadersResult, protectedHeaders)
+		result.TrailerResult = restoreProtectedGRPCHeaderRows(result.TrailerResult, protectedTrailers)
+		if len(result.EnvNoise) > 0 {
+			kept := result.EnvNoise[:0]
+			for _, hit := range result.EnvNoise {
 				if isProtectedGRPCEnvNoiseField(hit.Field) {
 					continue
 				}
 				kept = append(kept, hit)
 			}
-			result.EnvNoise = kept
+			if len(kept) == 0 {
+				result.EnvNoise = nil
+			} else {
+				result.EnvNoise = kept
+			}
 		}
 	}
 
@@ -1345,8 +1352,6 @@ func isProtectedGRPCMetadataPath(path string) bool {
 		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.ordinary_headers."))
 	case strings.HasPrefix(path, "headers.pseudo_headers."):
 		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.pseudo_headers."))
-	case strings.HasPrefix(path, "trailers.ordinary_headers."):
-		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers.ordinary_headers."))
 	case strings.HasPrefix(path, "trailers."):
 		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers."))
 	default:
@@ -1356,11 +1361,81 @@ func isProtectedGRPCMetadataPath(path string) bool {
 
 func isProtectedGRPCEnvNoiseField(field string) bool {
 	lower := strings.ToLower(strings.TrimSpace(field))
-	if name, ok := strings.CutPrefix(lower, "header."); ok {
-		return models.IsProtectedHeader(name)
+	for _, prefix := range []string{"header.", "trailer."} {
+		if name, ok := strings.CutPrefix(lower, prefix); ok {
+			return models.IsProtectedHeader(name)
+		}
 	}
-	if name, ok := strings.CutPrefix(lower, "trailer."); ok {
-		return models.IsProtectedHeader(name)
+	for _, prefix := range []string{"header[", "trailer["} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			if name, ok := strings.CutSuffix(rest, "]"); ok {
+				return models.IsProtectedHeader(name)
+			}
+		}
 	}
 	return false
+}
+
+type protectedGRPCHeaderSnapshot struct {
+	order []string
+	rows  map[string]models.HeaderResult
+}
+
+func cloneGRPCHeaderResult(hr models.HeaderResult) models.HeaderResult {
+	out := hr
+	if hr.Expected.Value != nil {
+		out.Expected.Value = append([]string(nil), hr.Expected.Value...)
+	}
+	if hr.Actual.Value != nil {
+		out.Actual.Value = append([]string(nil), hr.Actual.Value...)
+	}
+	return out
+}
+
+func grpcHeaderResultKeyLower(hr models.HeaderResult) string {
+	key := hr.Expected.Key
+	if key == "" {
+		key = hr.Actual.Key
+	}
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
+func snapshotProtectedGRPCHeaderRows(rows []models.HeaderResult) protectedGRPCHeaderSnapshot {
+	var snap protectedGRPCHeaderSnapshot
+	for _, hr := range rows {
+		lk := grpcHeaderResultKeyLower(hr)
+		if lk == "" || !models.IsProtectedHeader(lk) {
+			continue
+		}
+		if snap.rows == nil {
+			snap.rows = make(map[string]models.HeaderResult)
+		}
+		if existing, exists := snap.rows[lk]; !exists {
+			snap.order = append(snap.order, lk)
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		} else if existing.Normal && !hr.Normal {
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		}
+	}
+	return snap
+}
+
+func restoreProtectedGRPCHeaderRows(rows []models.HeaderResult, snap protectedGRPCHeaderSnapshot) []models.HeaderResult {
+	if len(snap.rows) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(snap.rows))
+	for i := range rows {
+		lk := grpcHeaderResultKeyLower(rows[i])
+		if orig, ok := snap.rows[lk]; ok {
+			rows[i] = cloneGRPCHeaderResult(orig)
+			seen[lk] = true
+		}
+	}
+	for _, lk := range snap.order {
+		if !seen[lk] {
+			rows = append(rows, cloneGRPCHeaderResult(snap.rows[lk]))
+		}
+	}
+	return rows
 }

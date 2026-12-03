@@ -16,7 +16,7 @@ import (
 // GRPCResponseDiff describes one unresolved gRPC response difference handed to
 // the enterprise ResponseMatcher.
 type GRPCResponseDiff struct {
-	Key       string // e.g. "headers.ordinary_headers.x-vpc", "trailers.ordinary_headers.x-vpc", "body.decoded_data"
+	Key       string // e.g. "headers.ordinary_headers.x-vpc", "trailers.x-vpc", "body.decoded_data"
 	Field     string // display field name, e.g. "header.x-vpc" or "body"
 	Expected  string
 	Actual    string
@@ -316,33 +316,6 @@ func BuildFieldExcusalReport(protocol, actualSummary, destination, mockName stri
 		FieldReasons:  reasons,
 		Diff:          strings.Join(parts, "; "),
 	}
-}
-
-// BuildHeaderExcusalReport builds a MockMismatchReport (Answer:
-// models.AnswerHeaderExcused) summarizing excusals deduplicated by lowercased
-// header name in sorted order — naming only headers, rules, and deterministic
-// reasons, never header values. Returns nil when excusals has no valid entries.
-func BuildHeaderExcusalReport(protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) *models.MockMismatchReport {
-	return BuildFieldExcusalReport(protocol, actualSummary, destination, mockName, excusals, nil)
-}
-
-// ReportFieldExcusals reports the winning mock's deterministically excused
-// outgoing request header and non-header field differences via
-// models.ReportAnswer (never including raw values). It is a no-op returning
-// false when both slices have no valid entries.
-func ReportFieldExcusals(ctx context.Context, protocol, actualSummary, destination, mockName string, headerExcusals []HeaderExcusal, fieldExcusals []FieldExcusal) bool {
-	r := BuildFieldExcusalReport(protocol, actualSummary, destination, mockName, headerExcusals, fieldExcusals)
-	if r == nil {
-		return false
-	}
-	return models.ReportAnswer(ctx, r)
-}
-
-// ReportHeaderExcusals reports the winning mock's deterministically excused
-// outgoing request headers via models.ReportAnswer (never including header
-// values). It is a no-op returning false when excusals is empty.
-func ReportHeaderExcusals(ctx context.Context, protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) bool {
-	return ReportFieldExcusals(ctx, protocol, actualSummary, destination, mockName, excusals, nil)
 }
 
 func formatExcusalWhy(rule, reason string) string {

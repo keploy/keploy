@@ -371,6 +371,20 @@ func (stubPermissiveHTTPRespMatcher) ApplyGRPC(*models.Result, []envrewrite.GRPC
 	return nil
 }
 
+type stubRowDroppingHTTPRespMatcher struct {
+	extraEnvNoise []models.EnvNoiseHit
+}
+
+func (s stubRowDroppingHTTPRespMatcher) ApplyHTTP(res *models.Result, _, _ map[string][]string, _ bool, _ []models.EnvRewrite) bool {
+	res.HeadersResult = res.HeadersResult[:0]
+	res.EnvNoise = append(res.EnvNoise, s.extraEnvNoise...)
+	return false
+}
+
+func (stubRowDroppingHTTPRespMatcher) ApplyGRPC(*models.Result, []envrewrite.GRPCResponseDiff, bool, []models.EnvRewrite) []string {
+	return nil
+}
+
 // TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedHeaders_BothModes proves
 // that pkg/matcher/http/match.go restores protected header rows and drops
 // protected EnvNoise hits after envrewrite.ApplyHTTPResponse even when the
@@ -491,6 +505,91 @@ func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedHeaders_BothModes(t *tes
 				}
 				if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != "header.x-served-by" {
 					t.Fatalf("EnvNoise = %+v, want only header.x-served-by", res.EnvNoise)
+				}
+			})
+
+			t.Run("hook_dropping_all_rows_still_fails_closed_and_restores_protected_row", func(t *testing.T) {
+				envrewrite.Register(nil, stubRowDroppingHTTPRespMatcher{
+					extraEnvNoise: []models.EnvNoiseHit{
+						{Field: "header.Set-Cookie", EnvKey: "HOSTNAME"},
+						{Field: "Header.X-Api-Key", EnvKey: "HOSTNAME"},
+						{Field: "Header[Set-Cookie]", EnvKey: "HOSTNAME"},
+					},
+				})
+				t.Cleanup(func() { envrewrite.Register(nil, stubPermissiveHTTPRespMatcher{}) })
+
+				tc := &models.TestCase{
+					Name: "http-drop-only-protected-row",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Set-Cookie": "route=pod-a; Path=/"},
+						Body:       `{"ok":true}`,
+					},
+				}
+				actual := &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Set-Cookie": "route=pod-b; Path=/"},
+					Body:       `{"ok":true}`,
+				}
+				pass, res := Match(tc, actual, nil, false, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+				if pass {
+					t.Fatalf("hook dropping HeadersResult MUST STILL fail closed on Set-Cookie, res=%+v", res)
+				}
+				if len(res.EnvNoise) != 0 {
+					t.Fatalf("mixed-case protected EnvNoise entries MUST be stripped, got %+v", res.EnvNoise)
+				}
+				restored := false
+				for _, hr := range res.HeadersResult {
+					if strings.EqualFold(hr.Expected.Key, "Set-Cookie") {
+						if hr.Normal {
+							t.Fatalf("restored Set-Cookie row MUST remain Normal=false, got %+v", hr)
+						}
+						restored = true
+					}
+				}
+				if !restored {
+					t.Fatalf("dropped Set-Cookie row MUST be re-appended to HeadersResult, got %+v", res.HeadersResult)
+				}
+			})
+
+			t.Run("mixed_case_protected_env_noise_stripped_while_allowed_kept", func(t *testing.T) {
+				envrewrite.Register(nil, stubRowDroppingHTTPRespMatcher{
+					extraEnvNoise: []models.EnvNoiseHit{
+						{Field: "  Header.Set-Cookie  ", EnvKey: "HOSTNAME"},
+						{Field: "Header.X-Api-Key", EnvKey: "HOSTNAME"},
+						{Field: "Header[X-Auth.Token]", EnvKey: "HOSTNAME"},
+						{Field: "header.X-Served-By", EnvKey: "HOSTNAME"},
+					},
+				})
+				t.Cleanup(func() { envrewrite.Register(nil, stubPermissiveHTTPRespMatcher{}) })
+
+				tc := &models.TestCase{
+					Name: "http-mixed-case-env-noise",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header: map[string]string{
+							"Content-Type": "application/json",
+							"X-Served-By":  "pod-a",
+							"Set-Cookie":   "route=pod-a; Path=/",
+						},
+						Body: `{"ok":true}`,
+					},
+				}
+				actual := &models.HTTPResp{
+					StatusCode: 200,
+					Header: map[string]string{
+						"Content-Type": "application/json",
+						"X-Served-By":  "pod-b",
+						"Set-Cookie":   "route=pod-b; Path=/",
+					},
+					Body: `{"ok":true}`,
+				}
+				pass, res := Match(tc, actual, nil, false, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+				if pass {
+					t.Fatalf("response with differing Set-Cookie MUST fail closed, res=%+v", res)
+				}
+				if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != "header.X-Served-By" {
+					t.Fatalf("EnvNoise = %+v, want only header.X-Served-By (mixed-case protected entries stripped)", res.EnvNoise)
 				}
 			})
 		})
@@ -636,6 +735,52 @@ func TestMatch_UserNoiseUnchangedAndExactKeyIsolates_BothModes(t *testing.T) {
 				}
 				if pass, res := Match(tcShadow, actShadow, exactGlobal, false, false, zap.NewNop(), false); pass {
 					t.Fatalf("ExactKey(x-id) MUST NOT match X-Idempotency-Key, res=%+v", res)
+				}
+			})
+
+			t.Run("exact_header_noise_key_via_tc_noise_isolates_X-Trace_from_X-Trace-Token_and_X-Trace-Id", func(t *testing.T) {
+				hexRec := "0123456789abcdef0123456789abcdef"
+				hexAct := "fedcba9876543210fedcba9876543210"
+				tcNoise := map[string][]string{
+					matcher.ExactHeaderNoiseKey("x-trace"): {"^[0-9a-f]{32}$"},
+				}
+
+				tcExact := &models.TestCase{
+					Name:  "tc-noise-exact-x-trace",
+					Noise: tcNoise,
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "text/plain", "X-Trace": hexRec},
+						Body:       "ok",
+					},
+				}
+				actExact := &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "text/plain", "X-Trace": hexAct},
+					Body:       "ok",
+				}
+				if pass, res := Match(tcExact, actExact, nil, false, false, zap.NewNop(), false); !pass {
+					t.Fatalf("tc.Noise ExactHeaderNoiseKey(x-trace) MUST excuse X-Trace, res=%+v", res)
+				}
+
+				for _, shadowed := range []string{"X-Trace-Token", "X-Trace-Id"} {
+					tcShadow := &models.TestCase{
+						Name:  "tc-noise-exact-no-shadow-" + shadowed,
+						Noise: tcNoise,
+						HTTPResp: models.HTTPResp{
+							StatusCode: 200,
+							Header:     map[string]string{"Content-Type": "text/plain", shadowed: hexRec},
+							Body:       "ok",
+						},
+					}
+					actShadow := &models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "text/plain", shadowed: hexAct},
+						Body:       "ok",
+					}
+					if pass, res := Match(tcShadow, actShadow, nil, false, false, zap.NewNop(), false); pass {
+						t.Fatalf("tc.Noise ExactHeaderNoiseKey(x-trace) MUST fail closed on %s, res=%+v", shadowed, res)
+					}
 				}
 			})
 		})

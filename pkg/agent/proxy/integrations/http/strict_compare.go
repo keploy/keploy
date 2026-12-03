@@ -1052,10 +1052,12 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 	if len(r.segs) == len(l.segs) {
 		same, read := true, k.pathReadings(r)
 		var pathKeys []string
+		pathExcused := false
 		for i := range r.segs {
 			if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
 				if keys, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i]); ok {
 					if collect {
+						pathExcused = true
 						pathKeys = append(pathKeys, keys...)
 					}
 					continue
@@ -1065,7 +1067,7 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 			}
 		}
 		if same {
-			if collect && len(pathKeys) > 0 {
+			if collect && pathExcused {
 				return nil, []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("path", pathKeys)}
 			}
 			return nil, nil

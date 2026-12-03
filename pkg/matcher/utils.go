@@ -395,20 +395,24 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 	// order the entry kept, and with it the verdict, changed from call to call.
 	bodyFrom, headerFrom := map[string]string{}, map[string]string{}
 	for field, regexArr := range noise {
-		parts := strings.Split(field, ".")
-		if len(parts) < 2 {
-			continue
-		}
 		var dst string
 		var from map[string]string
 		var out map[string][]string
-		switch strings.ToLower(parts[0]) {
-		case "body":
-			dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
-		case "header":
-			dst, from, out = strings.ToLower(parts[len(parts)-1]), headerFrom, headerNoise
-		default:
-			continue
+		if name, ok := ParseExactHeaderNoiseKey(field); ok {
+			dst, from, out = ExactKey(name), headerFrom, headerNoise
+		} else {
+			parts := strings.Split(field, ".")
+			if len(parts) < 2 {
+				continue
+			}
+			switch strings.ToLower(parts[0]) {
+			case "body":
+				dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
+			case "header":
+				dst, from, out = strings.ToLower(parts[len(parts)-1]), headerFrom, headerNoise
+			default:
+				continue
+			}
 		}
 		if won, ok := from[dst]; ok && won < field {
 			continue
