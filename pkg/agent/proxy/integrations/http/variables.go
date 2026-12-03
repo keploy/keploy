@@ -962,30 +962,28 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	var declaredNowClocks map[string]bool
+	var declaredClocks map[string]bool
 	if user.timeForm && rules.sources != nil {
 		for _, s := range rules.sources(m.Name) {
 			if s.Kind != models.DeclaredSourceClock {
 				continue
 			}
-			// Only plain reads of now (window containing 0, such as -1s..0s)
-			// qualify for compressed-gap exemption under the time default;
-			// offset expiry rules (e.g. +59m..+61m) must still be refused if
-			// collapsed onto a creation timestamp.
-			if !s.Clock.Plain() && (s.Clock.Min > 0 || s.Clock.Max < 0) {
-				continue
-			}
+			// Only plain reads of now whose interval straddles zero (such as
+			// [0, 0] or [-1s, 0s]) qualify for compressed-gap sharing under the
+			// time default; future/past offset rules (e.g. [+59m, +60m] or
+			// [-2h, -1h]) are recorded as false so they are never treated as now.
+			isNow := s.Clock == nil || (s.Clock.Min <= 0 && s.Clock.Max >= 0)
 			if raw, ok := learn.VarPlace(learn.Leaf{Path: s.Field}, jsonBody); ok {
 				if place, err := variables.Parse(raw); err == nil {
-					if declaredNowClocks == nil {
-						declaredNowClocks = map[string]bool{}
+					if declaredClocks == nil {
+						declaredClocks = map[string]bool{}
 					}
-					declaredNowClocks[place.String()] = true
+					declaredClocks[place.String()] = isNow
 				}
 			}
 		}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, declaredNowClocks, refuse)
+	return holdVariables(m, decls, liveAt, table, user.timeForm, declaredClocks, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -1116,7 +1114,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		for _, b := range taken {
 			others = append(others, b)
 		}
-		clockNow := timeForm && isPlainNowClock(m, d.bind.place.String(), d.clock, declaredClocks[d.bind.place.String()])
+		clockNow := timeForm && isPlainNowClock(m, d.bind.place.String(), d.clock, declaredClocks)
 		b := runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock, ClockNow: clockNow, Format: d.format})
 		for _, other := range others {
 			if variables.TwoValues(other, b) {
@@ -1143,22 +1141,24 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 }
 
 // isPlainNowClock reports whether a variable bound at bindPlace on m is a
-// plain read of the current clock (declared plain, Spec.Clocks plain, or
-// recorded within [callAt - 2m - Res, callAt + 1s + Res], excluding future
-// offset expiries such as createdAt + 1h and older cutoffs). Callers gate this
-// on timeForm so strict times (mock.times: strict) always enforces
-// models.ReadInOneSecond.
-func isPlainNowClock(m *models.Mock, bindPlace string, clock []models.ClockRead, declaredNow bool) bool {
-	if declaredNow {
-		return true
+// plain read of the current clock (Spec.Clocks interval straddling zero such as
+// [0, 0] or [-1s, 0s], a declared plain-now clock rule, or recorded within
+// [callAt - 2m - Res, callAt + 1s + Res], excluding future/past offsets such as
+// [+59m, +60m] and [-2h, -1h]). Callers gate this on timeForm so strict times
+// (mock.times: strict) always enforces models.ReadInOneSecond.
+func isPlainNowClock(m *models.Mock, bindPlace string, clock []models.ClockRead, declaredClocks map[string]bool) bool {
+	if m != nil && len(m.Spec.Clocks) > 0 {
+		if co, ok := m.Spec.Clocks[bindPlace]; ok {
+			// Jittered plain-now clock rules (e.g. [-1s, 0s]) straddle zero;
+			// future (+59m..+60m) and past-only (-2h..-1h) offsets do not.
+			return co.Min <= 0 && co.Max >= 0
+		}
+	}
+	if isNow, ok := declaredClocks[bindPlace]; ok {
+		return isNow
 	}
 	if len(clock) == 0 || m == nil {
 		return false
-	}
-	if len(m.Spec.Clocks) > 0 {
-		if co, ok := m.Spec.Clocks[bindPlace]; ok {
-			return co.Plain()
-		}
 	}
 	callAt := m.Spec.ReqTimestampMock
 	if callAt.IsZero() {

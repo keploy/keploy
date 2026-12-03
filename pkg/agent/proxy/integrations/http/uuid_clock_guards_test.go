@@ -256,8 +256,113 @@ func TestHTTPClockGap_DeclaredAndSpecOffsetsAreNotPlainNow(t *testing.T) {
 		models.MockVariables{"expiresAt": {Recorded: recExp, Bind: "body.expiresAt", Clock: []models.ClockRead{{At: t0.Add(-time.Second), Res: time.Second}}}}))
 	mSpec.Spec.ReqTimestampMock = t0
 	mSpec.Spec.Clocks = map[string]models.ClockOffset{"body.expiresAt": {Min: 59 * time.Minute, Max: 61 * time.Minute, Res: time.Second}}
-	if isPlainNowClock(mSpec, "body.expiresAt", mSpec.Spec.Variables["expiresAt"].Clock, false) {
+	if isPlainNowClock(mSpec, "body.expiresAt", mSpec.Spec.Variables["expiresAt"].Clock, nil) {
 		t.Errorf("learned non-plain Spec.Clocks offset counted as a plain read of now")
+	}
+}
+
+// Spec.Clocks entries whose offset interval straddles zero (such as a jittered
+// plain-now rule [-1s, 0s]) must qualify as plain reads of now (with or without
+// MockVariable.Clock), while future offsets ([+59m, +60m]) and past-only
+// offsets ([-2h, -1h]) remain strictly refused — both in Spec.Clocks and via
+// DeclaredSourceClock even when MockVariable.Clock is near ReqTimestampMock.
+func TestHTTPClockGap_JitteredSpecClockStraddlingZeroIsPlainNow(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	verifyOff(t)
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	const rec1, rec2, recOff, live = "1796205600", "1796205605", "1796209200", "1796210000"
+
+	// 1. Direct isPlainNowClock matrix on Spec.Clocks (HTTP refuses fields
+	// carrying both Spec.Variables and Spec.Clocks simultaneously on a mock, so
+	// Spec.Clocks precedence is pinned directly here).
+	clockReads := []models.ClockRead{{At: t0, Res: time.Second}}
+	for _, tc := range []struct {
+		name      string
+		co        models.ClockOffset
+		clockRead []models.ClockRead
+		want      bool
+	}{
+		{name: "exact_zero_with_clock", co: models.ClockOffset{Res: time.Second}, clockRead: clockReads, want: true},
+		{name: "jitter_neg1s_to_0_with_clock", co: models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}, clockRead: clockReads, want: true},
+		{name: "jitter_neg1s_to_0_nil_clock", co: models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}, clockRead: nil, want: true},
+		{name: "jitter_neg2s_to_pos1s", co: models.ClockOffset{Min: -2 * time.Second, Max: time.Second, Res: time.Second}, clockRead: clockReads, want: true},
+		{name: "future_offset_59m_60m", co: models.ClockOffset{Min: 59 * time.Minute, Max: 60 * time.Minute, Res: time.Second}, clockRead: clockReads, want: false},
+		{name: "past_only_offset_neg2h_neg1h", co: models.ClockOffset{Min: -2 * time.Hour, Max: -time.Hour, Res: time.Second}, clockRead: clockReads, want: false},
+	} {
+		t.Run("spec_"+tc.name, func(t *testing.T) {
+			m := guardStore(varMock("mock-spec", "POST", "http://store/spec", `{"ts":`+rec1+`}`, 201, `{"ok":true}`, nil))
+			m.Spec.ReqTimestampMock = t0
+			m.Spec.Clocks = map[string]models.ClockOffset{"body.ts": tc.co}
+			if got := isPlainNowClock(m, "body.ts", tc.clockRead, nil); got != tc.want {
+				t.Errorf("isPlainNowClock(%+v, clockReads=%d) = %v, want %v", tc.co, len(tc.clockRead), got, tc.want)
+			}
+		})
+	}
+
+	// 2. End-to-end HTTP match with DeclaredSourceClock [-1s, 0s]:
+	// PASS under timeForm=true, REFUSED under strict times (timeForm=false).
+	h := newHTTP()
+	for _, timeForm := range []bool{true, false} {
+		mA := guardStore(varMock("mock-a", "POST", "http://store/a", `{"createdAt":`+rec1+`}`, 201, `{"ok":true}`,
+			models.MockVariables{"createdAt": {Recorded: rec1, Bind: "body.createdAt"}}))
+		mB := guardStore(varMock("mock-b", "POST", "http://store/b", `{"updatedAt":`+rec2+`}`, 201, `{"ok":true}`,
+			models.MockVariables{"updatedAt": {Recorded: rec2, Bind: "body.updatedAt"}}))
+		mA.Spec.ReqTimestampMock, mA.Spec.ResTimestampMock = t0, t0.Add(time.Millisecond)
+		mB.Spec.ReqTimestampMock, mB.Spec.ResTimestampMock = t0.Add(5*time.Second), t0.Add(5*time.Second+time.Millisecond)
+		db := sourcedVarDb{
+			varDb: &varDb{perTest: []*models.Mock{mA, mB}},
+			sources: map[string][]models.DeclaredSource{
+				"mock-a": {{Rule: "created-at", Kind: models.DeclaredSourceClock, Field: "body.createdAt", Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}}},
+				"mock-b": {{Rule: "updated-at", Kind: models.DeclaredSourceClock, Field: "body.updatedAt", Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}}},
+			},
+			timeForm: timeForm,
+		}
+		db.table.Start(nil)
+		if ok, _, _, err := h.match(t.Context(), liveReq("POST", "http://store/a", `{"createdAt":`+live+`}`), db, nil, nil, nil, true, false, false, true, true); err != nil || !ok {
+			t.Fatalf("timeForm=%v first call: ok=%v err=%v", timeForm, ok, err)
+		}
+		ok, _, _, err := h.match(t.Context(), liveReq("POST", "http://store/b", `{"updatedAt":`+live+`}`), db, nil, nil, nil, true, false, false, true, true)
+		if err != nil {
+			t.Fatalf("timeForm=%v second call err: %v", timeForm, err)
+		}
+		if ok != timeForm {
+			t.Errorf("DeclaredSourceClock [-1s, 0s] timeForm=%v: got ok=%v, want %v", timeForm, ok, timeForm)
+		}
+	}
+
+	// 3. Declared future [+59m, +60m] and past-only [-2h, -1h] offsets stay
+	// REFUSED even under timeForm=true AND even when MockVariable.Clock is near callAt.
+	for _, tc := range []struct {
+		name string
+		co   models.ClockOffset
+	}{
+		{name: "future_offset", co: models.ClockOffset{Min: 59 * time.Minute, Max: 60 * time.Minute, Res: time.Second}},
+		{name: "past_only_offset", co: models.ClockOffset{Min: -2 * time.Hour, Max: -time.Hour, Res: time.Second}},
+	} {
+		t.Run("declared_"+tc.name, func(t *testing.T) {
+			mD1 := guardStore(varMock("mock-d1", "POST", "http://store/d1", `{"createdAt":`+rec1+`}`, 201, `{"ok":true}`,
+				models.MockVariables{"createdAt": {Recorded: rec1, Bind: "body.createdAt", Clock: []models.ClockRead{{At: t0, Res: time.Second}}}}))
+			mD2 := guardStore(varMock("mock-d2", "POST", "http://store/d2", `{"offsetAt":`+recOff+`}`, 201, `{"ok":true}`,
+				models.MockVariables{"offsetAt": {Recorded: recOff, Bind: "body.offsetAt", Clock: []models.ClockRead{{At: t0.Add(5 * time.Second), Res: time.Second}}}}))
+			mD1.Spec.ReqTimestampMock, mD1.Spec.ResTimestampMock = t0, t0.Add(time.Millisecond)
+			mD2.Spec.ReqTimestampMock, mD2.Spec.ResTimestampMock = t0.Add(5*time.Second), t0.Add(5*time.Second+time.Millisecond)
+			off := tc.co
+			dbDecl := sourcedVarDb{
+				varDb: &varDb{perTest: []*models.Mock{mD1, mD2}},
+				sources: map[string][]models.DeclaredSource{
+					"mock-d1": {{Rule: "created-at", Kind: models.DeclaredSourceClock, Field: "body.createdAt", Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}}},
+					"mock-d2": {{Rule: "offset-at", Kind: models.DeclaredSourceClock, Field: "body.offsetAt", Clock: &off}},
+				},
+				timeForm: true,
+			}
+			dbDecl.table.Start(nil)
+			if ok, _, _, err := h.match(t.Context(), liveReq("POST", "http://store/d1", `{"createdAt":`+live+`}`), dbDecl, nil, nil, nil, true, false, false, true, true); err != nil || !ok {
+				t.Fatalf("declared plain first: ok=%v err=%v", ok, err)
+			}
+			if ok, got, _, err := h.match(t.Context(), liveReq("POST", "http://store/d2", `{"offsetAt":`+live+`}`), dbDecl, nil, nil, nil, true, false, false, true, true); err != nil || ok {
+				t.Errorf("DeclaredSourceClock %s collapsed onto createdAt: served by %v (ok=%v err=%v)", tc.name, got, ok, err)
+			}
+		})
 	}
 }
 
