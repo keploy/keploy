@@ -58,14 +58,15 @@ esac
 # this tree, which says 3-dev (utils.DevVersion) or a commit hash. Anything
 # else cannot be placed, and fails the lane before anything is set up.
 recorder_version=$("$RECORD_BIN" --version 2>/dev/null | awk '$1 == "Keploy" && v == "" {v = $NF} END {print v}')
-release=${recorder_version#v}
+recorder_base=${recorder_version%%+*}
+release=${recorder_base#v}
 if [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     if [ "$(printf '%s\n%s\n' "$release" 3.7.2 | sort -V | sed -n 1p)" != 3.7.2 ]; then
         streams_recorded=true
     else
         streams_recorded=false
     fi
-elif [ "$recorder_version" = 3-dev ] || [[ "$recorder_version" =~ ^[0-9a-f]{7,40}$ ]]; then
+elif [ "$recorder_base" = 3-dev ] || [[ "$recorder_base" =~ ^[0-9a-f]{7,40}$ ]]; then
     streams_recorded=false
 else
     echo "::error::the recorder ($RECORD_BIN) says its version is '$recorder_version': neither a release (x.y.z) nor a build of this tree (3-dev, a commit), so whether it records streams cannot be known"
