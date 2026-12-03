@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -107,30 +108,178 @@ func TestIsProtectedAbsentHeader(t *testing.T) {
 	}
 }
 
-func TestShadowsProtectedHeader(t *testing.T) {
-	for _, shadowing := range []string{
-		"",
-		"   ",
-		"key",
-		"token",
-		"x-id",
-		"auth",
-		"host",
-		"amz",
-		"secret",
+func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
+	// Literal table pinning ALL 4 prefixes, ALL 53 exact names, and ALL 18
+	// sensitive substrings (no iterating over package variables).
+	prefixExamples := []string{
+		":path",
+		"keploy-id",
+		"grpc-status",
+		"x-amz-date",
+	}
+	for _, hdr := range prefixExamples {
+		if !IsProtectedHeader(hdr) {
+			t.Errorf("prefix example IsProtectedHeader(%q) = false, want true", hdr)
+		}
+	}
+
+	exactNamesLiteral := []string{
+		"accept",
+		"accept-charset",
+		"accept-encoding",
+		"accept-language",
+		"api-key",
+		"authorization",
+		"cache-control",
+		"connection",
+		"content-digest",
+		"content-disposition",
+		"content-encoding",
+		"content-language",
+		"content-length",
+		"content-location",
+		"content-md5",
+		"content-range",
+		"content-type",
 		"cookie",
-	} {
-		if !ShadowsProtectedHeader(shadowing, nil) {
-			t.Errorf("ShadowsProtectedHeader(%q, nil) = false, want true", shadowing)
+		"digest",
+		"etag",
+		"expect",
+		"host",
+		"idempotency-key",
+		"if-match",
+		"if-modified-since",
+		"if-none-match",
+		"if-unmodified-since",
+		"keep-alive",
+		"origin",
+		"pragma",
+		"proxy-authorization",
+		"range",
+		"referer",
+		"set-cookie",
+		"soapaction",
+		"te",
+		"trailer",
+		"transfer-encoding",
+		"upgrade",
+		"user-agent",
+		"www-authenticate",
+		"x-access-token",
+		"x-api-key",
+		"x-auth-token",
+		"x-csrf-token",
+		"x-forwarded-authorization",
+		"x-forwarded-for",
+		"x-forwarded-host",
+		"x-forwarded-proto",
+		"x-goog-api-key",
+		"x-idempotency-key",
+		"x-rpc-method",
+		"x-xsrf-token",
+	}
+	if len(exactNamesLiteral) != 53 {
+		t.Fatalf("literal exactNames table len = %d, want 53", len(exactNamesLiteral))
+	}
+	for _, hdr := range exactNamesLiteral {
+		if !IsProtectedHeader(hdr) {
+			t.Errorf("exact name IsProtectedHeader(%q) = false, want true", hdr)
+		}
+		if !IsProtectedHeader(strings.ToUpper(hdr)) {
+			t.Errorf("uppercased exact name IsProtectedHeader(%q) = false, want true", strings.ToUpper(hdr))
 		}
 	}
-	if !ShadowsProtectedHeader("x-custom", []string{"X-Custom-Secret"}) {
-		t.Error("expected peer protected header X-Custom-Secret to be shadowed by x-custom")
+
+	substringExamples := []string{
+		"x-user-passwd",
+		"x-custom-apikey",
+		"x-custom-api-key",
+		"x-custom-secret",
+		"x-custom-password",
+		"x-custom-credential",
+		"x-custom-auth-token",
+		"x-custom-access-token",
+		"x-custom-private-key",
+		"x-custom-private",
+		"x-custom-session-token",
+		"x-custom-cookie",
+		"x-custom-token",
+		"x-custom-auth",
+		"x-custom-signature",
+		"x-custom-session",
+		"x-custom-jwt",
+		"x-custom-bearer",
 	}
-	for _, safe := range []string{"x-route-chain", "x-trace-id", "x-pod-name", "x-region"} {
-		if ShadowsProtectedHeader(safe, []string{"X-Api-Key", "Authorization", "X-Other"}) {
-			t.Errorf("ShadowsProtectedHeader(%q, peers) = true, want false", safe)
+	if len(substringExamples) != 18 {
+		t.Fatalf("literal substringExamples table len = %d, want 18", len(substringExamples))
+	}
+	for _, hdr := range substringExamples {
+		if !IsProtectedHeader(hdr) {
+			t.Errorf("substring example IsProtectedHeader(%q) = false, want true", hdr)
 		}
+	}
+
+	negativeControls := []string{
+		"x-request-id",
+		"x-trace-id",
+		"x-pod-name",
+		"x-route-chain",
+		"x-sampled",
+	}
+	for _, hdr := range negativeControls {
+		if IsProtectedHeader(hdr) {
+			t.Errorf("negative control IsProtectedHeader(%q) = true, want false", hdr)
+		}
+	}
+
+	// Verify ProtectedHeaderSpecs() returns exact sorted canonical specs
+	// (4, 53, 18) and defensive copies whose mutation has zero effect.
+	wantPrefixes := []string{":", "grpc-", "keploy", "x-amz-"}
+	wantSubstrings := []string{
+		"access-token",
+		"api-key",
+		"apikey",
+		"auth",
+		"auth-token",
+		"bearer",
+		"cookie",
+		"credential",
+		"jwt",
+		"passwd",
+		"password",
+		"private",
+		"private-key",
+		"secret",
+		"session",
+		"session-token",
+		"signature",
+		"token",
+	}
+
+	gotPrefixes, gotExact, gotSubstrings := ProtectedHeaderSpecs()
+	if len(gotPrefixes) != 4 || len(gotExact) != 53 || len(gotSubstrings) != 18 {
+		t.Fatalf("ProtectedHeaderSpecs() lengths = (%d, %d, %d), want (4, 53, 18)", len(gotPrefixes), len(gotExact), len(gotSubstrings))
+	}
+	if !slices.Equal(gotPrefixes, wantPrefixes) {
+		t.Fatalf("ProtectedHeaderSpecs prefixes = %v, want %v", gotPrefixes, wantPrefixes)
+	}
+	if !slices.Equal(gotExact, exactNamesLiteral) {
+		t.Fatalf("ProtectedHeaderSpecs exactNames = %v, want %v", gotExact, exactNamesLiteral)
+	}
+	if !slices.Equal(gotSubstrings, wantSubstrings) {
+		t.Fatalf("ProtectedHeaderSpecs sensitiveSubstrings = %v, want %v", gotSubstrings, wantSubstrings)
+	}
+
+	// Mutating returned slices MUST NOT affect IsProtectedHeader or future calls.
+	gotPrefixes[0] = "x-request-"
+	gotExact[0] = "x-request-id"
+	gotSubstrings[0] = "request"
+	if IsProtectedHeader("x-request-id") {
+		t.Fatal("mutating ProtectedHeaderSpecs() return slices affected IsProtectedHeader")
+	}
+	gotPrefixes2, gotExact2, gotSubstrings2 := ProtectedHeaderSpecs()
+	if !slices.Equal(gotPrefixes2, wantPrefixes) || !slices.Equal(gotExact2, exactNamesLiteral) || !slices.Equal(gotSubstrings2, wantSubstrings) {
+		t.Fatal("mutating ProtectedHeaderSpecs() return slices affected subsequent calls")
 	}
 }
 

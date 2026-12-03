@@ -6627,6 +6627,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, line := range models.HeaderExcusedLines(res.TestCaseID, res.Answers) {
 			_, _ = fmt.Fprintln(r.out(), line)
 		}
+		if line := models.ResponseEnvExcusedLine(res.TestCaseID, res.Result.EnvNoise); line != "" {
+			_, _ = fmt.Fprintln(r.out(), line)
+		}
 	}
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.

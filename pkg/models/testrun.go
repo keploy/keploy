@@ -1102,11 +1102,12 @@ const (
 	// or "body" for bodies with no fields to compare.
 	AnswerClosestBody = "closest_body"
 	// AnswerHeaderExcused: the call was answered with its own recording after
-	// one or more outgoing request header differences were deterministically
-	// excused by a registered header-excusal rule (names/rules only, never
-	// values). ClosestMock names the recording, Differs names the excused
-	// header fields ("header.<name>"), FieldReasons gives each header's rule
-	// and reason, and Diff summarizes the excusals.
+	// one or more outgoing request header or field differences ("header.<name>",
+	// "path", "query.<name>", "body", or "body.<n>") were deterministically
+	// excused by a registered excusal rule (names/rules only, never values).
+	// ClosestMock names the recording, Differs names the excused fields,
+	// FieldReasons gives each field's rule and reason, and Diff summarizes
+	// the excusals.
 	AnswerHeaderExcused = "header_excused"
 )
 

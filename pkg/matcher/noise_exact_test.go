@@ -93,46 +93,42 @@ func TestHeaderNoiseEntry(t *testing.T) {
 	}
 }
 
-func TestHeaderNoiseEntry_RefusesSubstringPatternShadowingProtectedHeaders(t *testing.T) {
-	hex32 := []string{"^[0-9a-f]{32}$"}
-	noise := map[string][]string{
-		"key":              hex32,
-		"token":            hex32,
-		"x-id":             hex32,
-		"secret":           {"^.*$"},
-		"etag":             {},
-		"x-amz-request-id": {},
-		"x-amz-":           {},
+func TestHeaderNoiseEntry_UserSubstringNoisePreservedAndExactKeyIsolates(t *testing.T) {
+	// Plain user noise keys continue to match by case-insensitive substring
+	// identically to legacy behavior (including against headers whose names
+	// contain those substrings).
+	userNoise := map[string][]string{
+		"token":   {"^[0-9a-f]{32}$"},
+		"cookie":  {"^sid=[a-z]+; Path=/$"},
+		"auth":    {"^Bearer [a-z]+$"},
+		"session": {"^[0-9]+$"},
+		"content": {"^text/plain; charset=[a-z]$"},
 	}
-
-	// Substring pattern entries MUST NOT shadow protected headers.
-	for _, prot := range []string{"X-Api-Key", "X-Auth-Token", "X-Idempotency-Key", "X-Client-Secret"} {
-		if key, pats, ok := HeaderNoiseEntry(prot, noise); ok {
-			t.Errorf("HeaderNoiseEntry(%q) = (%q, %v, true), want refused (false)", prot, key, pats)
+	for _, tc := range []struct {
+		header  string
+		wantKey string
+	}{
+		{"X-Auth-Token", "token"},
+		{"Set-Cookie", "cookie"},
+		{"Authorization", "auth"},
+		{"X-Session-Id", "session"},
+		{"Content-Type", "content"},
+	} {
+		key, pats, ok := HeaderNoiseEntry(tc.header, userNoise)
+		if !ok || key != tc.wantKey || len(pats) != 1 {
+			t.Errorf("HeaderNoiseEntry(%q) = (%q, %v, %v), want (%q, 1 pattern, true)", tc.header, key, pats, ok, tc.wantKey)
 		}
 	}
 
-	// User-stored unconditional (blank) entries on protected headers ARE preserved.
-	for _, hdr := range []string{"ETag", "X-Amz-Request-Id", "X-Amz-Trace-Id"} {
-		if _, pats, ok := HeaderNoiseEntry(hdr, noise); !ok || len(pats) != 0 {
-			t.Errorf("HeaderNoiseEntry(%q) = (pats=%v, ok=%v), want unconditional match (ok=true, len=0)", hdr, pats, ok)
-		}
-	}
-
-	// User-stored exact pattern entries on protected headers ARE preserved.
+	// ExactKey confines learned header patterns to exact header names:
+	// ExactKey("x-id") matches X-Id and NEVER matches X-Idempotency-Key.
 	exactNoise := map[string][]string{
-		"x-api-key":              {"^sk-"},
-		ExactKey("x-auth-token"): {"^tok-"},
+		ExactKey("x-id"): {"^[0-9a-f]{32}$"},
 	}
-	if _, pats, ok := HeaderNoiseEntry("X-Api-Key", exactNoise); !ok || !slices.Equal(pats, []string{"^sk-"}) {
-		t.Errorf("exact pattern on X-Api-Key = (%v, %v), want ([^sk-], true)", pats, ok)
+	if key, pats, ok := HeaderNoiseEntry("X-Id", exactNoise); !ok || key != ExactKey("x-id") || !slices.Equal(pats, []string{"^[0-9a-f]{32}$"}) {
+		t.Errorf("HeaderNoiseEntry(X-Id) = (%q, %v, %v), want exact match", key, pats, ok)
 	}
-	if _, pats, ok := HeaderNoiseEntry("X-Auth-Token", exactNoise); !ok || !slices.Equal(pats, []string{"^tok-"}) {
-		t.Errorf("ExactKey pattern on X-Auth-Token = (%v, %v), want ([^tok-], true)", pats, ok)
-	}
-
-	// Substring pattern on a non-protected header continues to match as before.
-	if key, pats, ok := HeaderNoiseEntry("X-Custom-Key", noise); !ok || key != "key" || !slices.Equal(pats, hex32) {
-		t.Errorf("HeaderNoiseEntry(X-Custom-Key) = (%q, %v, %v), want (key, %v, true)", key, pats, ok, hex32)
+	if key, pats, ok := HeaderNoiseEntry("X-Idempotency-Key", exactNoise); ok {
+		t.Errorf("HeaderNoiseEntry(X-Idempotency-Key) = (%q, %v, true), want false", key, pats)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -653,31 +654,218 @@ func reportServedAnother(ctx context.Context, input *req, x *models.Mock, how se
 	models.ReportAnswer(ctx, r)
 }
 
-// collectWinningHeaderExcusals computes the deterministic outgoing header
-// excusals for the single winning mock x (pure read; zero side effects).
-// Called once after the winning mock has been selected so rejected candidate
-// mocks never emit AnswerHeaderExcused reports.
-func (h *HTTP) collectWinningHeaderExcusals(ctx context.Context, input *req, x *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string, mockDb integrations.MockMemDb, strictMode bool) []envrewrite.HeaderExcusal {
+// collectWinningExcusals computes the deterministic outgoing header and
+// non-header field ("path", "query.<name>", "body") env-rewrite excusals for
+// the single winning mock x (pure read; zero side effects). Called once after
+// the winning mock has been selected so rejected candidate mocks never emit
+// AnswerHeaderExcused reports.
+func (h *HTTP) collectWinningExcusals(ctx context.Context, input *req, x *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string, mockDb integrations.MockMemDb, strictMode bool) ([]envrewrite.HeaderExcusal, []envrewrite.FieldExcusal) {
 	if !envrewrite.Active(ctx) || input == nil || x == nil || x.Spec.HTTPReq == nil {
-		return nil
+		return nil, nil
+	}
+	livePath := ""
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath, liveQuery = input.url.Path, input.url.Query()
 	}
 	absentOK := integrations.AbsentOKFor(mockDb, x)
 	if strictMode {
 		n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 		k := newStrictKnown(x, n, nil)
 		k.envCtx = ctx
-		_, excusals := k.headerDiffsWithExcusals(x.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
-		return excusals
+		recPath, recQuery := recordedStrictURL(x)
+		_, pathExc := k.pathDiffsWithExcusals(recPath, livePath)
+		_, queryExc := k.queryDiffsWithExcusals(recQuery, liveQuery)
+		_, hdrExc := k.headerDiffsWithExcusals(x.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
+		_, bodyExc := k.bodyDiffsWithExcusals(x.Spec.HTTPReq, input)
+		var fieldExc []envrewrite.FieldExcusal
+		fieldExc = append(fieldExc, pathExc...)
+		fieldExc = append(fieldExc, queryExc...)
+		fieldExc = append(fieldExc, bodyExc...)
+		return hdrExc, fieldExc
 	}
-	_, excusals := h.headersContainKeysCtx(ctx, x.Spec.HTTPReq.Header, input.header, headerNoise, x.Spec.Metadata, absentOK)
+	_, hdrExc := h.headersContainKeysCtx(ctx, x.Spec.HTTPReq.Header, input.header, headerNoise, x.Spec.Metadata, absentOK)
+	var fieldExc []envrewrite.FieldExcusal
+	if pathExc, ok := h.collectLaxPathExcusal(ctx, x.Spec.HTTPReq.URL, livePath, urlNoise); ok {
+		fieldExc = append(fieldExc, pathExc)
+	}
+	fieldExc = append(fieldExc, h.collectLaxQueryExcusals(ctx, x.Spec.HTTPReq.URLParams, liveQuery, urlNoise)...)
+	fieldExc = append(fieldExc, h.collectLaxBodyExcusals(ctx, x.Spec.HTTPReq.EffectiveBody(), input.body)...)
+	return hdrExc, fieldExc
+}
+
+func (h *HTTP) collectLaxPathExcusal(ctx context.Context, mockURL, livePath string, urlNoise []string) (envrewrite.FieldExcusal, bool) {
+	mockPath, ok := recordedURLPath(mockURL)
+	if !ok || mockPath == livePath {
+		return envrewrite.FieldExcusal{}, false
+	}
+	if len(urlNoise) > 0 {
+		noiseRes := compileURLNoise(h.Logger, urlNoise)
+		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(livePath, noiseRes) {
+			return envrewrite.FieldExcusal{}, false
+		}
+	}
+	if keys, matched := envrewrite.MatchValue(ctx, mockPath, livePath); matched {
+		return envrewrite.SubstitutedFieldExcusal("path", keys), true
+	}
+	return envrewrite.FieldExcusal{}, false
+}
+
+func (h *HTTP) collectLaxQueryExcusals(ctx context.Context, mockParams map[string]string, liveQuery url.Values, urlNoise []string) []envrewrite.FieldExcusal {
+	if len(mockParams) == 0 {
+		return nil
+	}
+	var (
+		excusals      []envrewrite.FieldExcusal
+		noiseRes      []*regexp.Regexp
+		noiseCompiled bool
+	)
+	for _, key := range slices.Sorted(maps.Keys(mockParams)) {
+		if strings.HasPrefix(strings.ToLower(key), "keploy") {
+			continue
+		}
+		recorded := mockParams[key]
+		liveVals, exists := liveQuery[key]
+		if !exists {
+			if keys, emptied := envrewrite.MatchEmptied(ctx, recorded); emptied {
+				excusals = append(excusals, envrewrite.EmptiedFieldExcusal("query."+key, keys))
+			}
+			continue
+		}
+		actual := strings.Join(liveVals, ", ")
+		if recorded == actual {
+			continue
+		}
+		if !noiseCompiled {
+			noiseRes, noiseCompiled = compileURLNoise(h.Logger, urlNoise), true
+		}
+		recVals := strings.Split(recorded, ", ")
+		if len(recVals) == len(liveVals) && slices.Equal(maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)) {
+			continue
+		}
+		if keys, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
+			excusals = append(excusals, envrewrite.SubstitutedFieldExcusal("query."+key, keys))
+			continue
+		}
+		if len(recVals) != len(liveVals) {
+			continue
+		}
+		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
+		var memberKeys []string
+		for i := range rv {
+			if rv[i] == av[i] {
+				continue
+			}
+			if keys, matched := envrewrite.MatchValue(ctx, rv[i], av[i]); matched {
+				memberKeys = append(memberKeys, keys...)
+			}
+		}
+		if len(memberKeys) > 0 {
+			excusals = append(excusals, envrewrite.SubstitutedFieldExcusal("query."+key, memberKeys))
+		}
+	}
 	return excusals
 }
 
-// reportHeaderExcusals reports the winning mock's deterministically excused
-// outgoing request header differences via models.ReportAnswer, stamped with
-// the call's round (integrations.StampMark). Never includes header values.
-func reportHeaderExcusals(ctx context.Context, input *req, x *models.Mock, excusals []envrewrite.HeaderExcusal, call integrations.CallRound) {
-	if len(excusals) == 0 || input == nil || x == nil || x.Spec.HTTPReq == nil {
+func (h *HTTP) collectLaxBodyExcusals(ctx context.Context, mockBody string, liveBody []byte) []envrewrite.FieldExcusal {
+	liveBodyStr := string(liveBody)
+	if mockBody == liveBodyStr {
+		return nil
+	}
+	if pkg.IsJSON(liveBody) && pkg.IsJSON([]byte(mockBody)) {
+		rv, rok := decodeJSONDoc([]byte(mockBody))
+		lv, lok := decodeJSONDoc(liveBody)
+		var track bodyEnvTracker
+		if rok && lok {
+			if !collectJSONEnvKeys(ctx, rv, lv, &track) {
+				return nil // semantically identical JSON (e.g., key order or whitespace)
+			}
+		}
+		if !envrewrite.MatchJSONBody(ctx, []byte(mockBody), liveBody) {
+			return nil
+		}
+		if !track.empty() {
+			return track.excusals()
+		}
+		if keys, matched := envrewrite.MatchValue(ctx, mockBody, liveBodyStr); matched {
+			return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("body", keys)}
+		}
+		return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("body", nil)}
+	}
+	if keys, matched := envrewrite.MatchValue(ctx, mockBody, liveBodyStr); matched {
+		return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("body", keys)}
+	}
+	return nil
+}
+
+func collectJSONEnvKeys(ctx context.Context, r, l interface{}, track *bodyEnvTracker) (differs bool) {
+	if jsonKind(r) != jsonKind(l) {
+		if l == nil {
+			if rs, ok := r.(string); ok {
+				if keys, matched := envrewrite.MatchEmptied(ctx, rs); matched {
+					track.addEmp(keys)
+				}
+			}
+		}
+		return true
+	}
+	switch rv := r.(type) {
+	case map[string]interface{}:
+		lv := l.(map[string]interface{})
+		for _, key := range slices.Sorted(maps.Keys(rv)) {
+			rc := rv[key]
+			lc, inLive := lv[key]
+			if !inLive {
+				differs = true
+				if rs, ok := rc.(string); ok {
+					if keys, matched := envrewrite.MatchEmptied(ctx, rs); matched {
+						track.addEmp(keys)
+					}
+				}
+				continue
+			}
+			if collectJSONEnvKeys(ctx, rc, lc, track) {
+				differs = true
+			}
+		}
+		for key := range lv {
+			if _, inRec := rv[key]; !inRec {
+				differs = true
+			}
+		}
+		return differs
+	case []interface{}:
+		lv := l.([]interface{})
+		if len(rv) != len(lv) {
+			return true
+		}
+		for i := range rv {
+			if collectJSONEnvKeys(ctx, rv[i], lv[i], track) {
+				differs = true
+			}
+		}
+		return differs
+	default:
+		if sameScalar(r, l) {
+			return false
+		}
+		rs, okR := r.(string)
+		ls, okL := l.(string)
+		if okR && okL {
+			if keys, matched := envrewrite.MatchValue(ctx, rs, ls); matched {
+				track.addSub(keys)
+			}
+		}
+		return true
+	}
+}
+
+// reportFieldExcusals reports the winning mock's deterministically excused
+// outgoing request header and non-header field differences via
+// models.ReportAnswer, stamped with the call's round (integrations.StampMark).
+// Never includes raw request or env values.
+func reportFieldExcusals(ctx context.Context, input *req, x *models.Mock, headerExcusals []envrewrite.HeaderExcusal, fieldExcusals []envrewrite.FieldExcusal, call integrations.CallRound) {
+	if (len(headerExcusals) == 0 && len(fieldExcusals) == 0) || input == nil || x == nil || x.Spec.HTTPReq == nil {
 		return
 	}
 	path, dest := "/", input.header.Get("Host")
@@ -690,7 +878,7 @@ func reportHeaderExcusals(ctx context.Context, input *req, x *models.Mock, excus
 		}
 	}
 	liveCall := placesOf(x).summary(input.method, path)
-	r := envrewrite.BuildHeaderExcusalReport(mismatch.ProtocolHTTP, liveCall, dest, x.Name, excusals)
+	r := envrewrite.BuildFieldExcusalReport(mismatch.ProtocolHTTP, liveCall, dest, x.Name, headerExcusals, fieldExcusals)
 	if r == nil {
 		return
 	}

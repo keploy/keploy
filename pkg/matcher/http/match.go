@@ -371,8 +371,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 
 	// Test-response header comparison order:
 	//  1. CompareHeaders applies user-configured and learned-value-shape header
-	//     noise patterns (refusing substring pattern noise against protected
-	//     headers via models.IsProtectedHeader).
+	//     noise patterns.
 	//  2. WithAbsentResponseHeaders excuses recorded response headers absent
 	//     from live (agent_headers) when not protected. Runs BEFORE
 	//     envrewrite.ApplyHTTPResponse so absent response headers take strict
@@ -380,7 +379,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	//     response header.
 	//  3. envrewrite.ApplyHTTPResponse classifies remaining non-normal header
 	//     (and body) diffs explained by admission env rewrites, respecting
-	//     explicit user regex constraints in headerNoise.
+	//     explicit user regex constraints in headerNoise. Protected headers on
+	//     the canonical protect list (models.IsProtectedHeader) are hard-denied
+	//     at this OSS seam regardless of the registered hook implementation.
 	//  4. autoHeaderNoise (volatile headers), Content-Length, and body digests.
 	headersMatched := matcherUtils.CompareHeaders(pkg.ToHTTPHeader(tc.HTTPResp.Header), pkg.ToHTTPHeader(actualResponse.Header), hRes, headerNoise)
 	res.HeadersResult = *hRes
@@ -420,20 +421,53 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 	}
 	if len(mo.envRewrites) > 0 {
+		// Hard-deny the canonical protect list at this OSS seam: snapshot each
+		// protected header row's Normal flag before calling the hook, restore
+		// it after, and drop any newly appended EnvNoise hit targeting a
+		// protected header.
+		var protectedNormal map[int]bool
+		for i := range res.HeadersResult {
+			hr := &res.HeadersResult[i]
+			key := hr.Expected.Key
+			if key == "" {
+				key = hr.Actual.Key
+			}
+			if models.IsProtectedHeader(key) {
+				if protectedNormal == nil {
+					protectedNormal = make(map[int]bool)
+				}
+				protectedNormal[i] = hr.Normal
+			}
+		}
+		prevEnvNoiseLen := len(res.EnvNoise)
 		bodyResolved := envrewrite.ApplyHTTPResponse(res, bodyNoise, headerNoise, ignoreOrdering, mo.envRewrites)
+		for idx, wasNormal := range protectedNormal {
+			if idx < len(res.HeadersResult) {
+				res.HeadersResult[idx].Normal = wasNormal
+			}
+		}
+		if len(res.EnvNoise) > prevEnvNoiseLen {
+			kept := res.EnvNoise[:prevEnvNoiseLen]
+			for _, hit := range res.EnvNoise[prevEnvNoiseLen:] {
+				lowerField := strings.ToLower(strings.TrimSpace(hit.Field))
+				if hdrName, ok := strings.CutPrefix(lowerField, "header."); ok && models.IsProtectedHeader(hdrName) {
+					continue
+				}
+				kept = append(kept, hit)
+			}
+			res.EnvNoise = kept
+		}
 		if bodyResolved {
 			bodyActuallyCompared = true
 			if !tc.HTTPResp.BodySkipped || bodySizeResult.Normal {
 				pass = true
 			}
 		}
-		if !headersMatched {
-			headersMatched = true
-			for _, hr := range res.HeadersResult {
-				if !hr.Normal {
-					headersMatched = false
-					break
-				}
+		headersMatched = true
+		for _, hr := range res.HeadersResult {
+			if !hr.Normal {
+				headersMatched = false
+				break
 			}
 		}
 	}

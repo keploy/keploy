@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 type noopReqMatcher struct{}
@@ -285,5 +286,99 @@ func TestReportHeaderExcusals_DedupeSortAndNoValues(t *testing.T) {
 	wantDiff := "header.x-app-id (env_name_key: recorded-only env key APP_ID); header.x-pod-name (pod_identity_value: substituted by POD_NAME)"
 	if r.Diff != wantDiff {
 		t.Fatalf("Diff = %q, want %q", r.Diff, wantDiff)
+	}
+}
+
+func TestBuildAndReportFieldExcusals_MergeSortDedupeAndNoValues(t *testing.T) {
+	// Constructors sort and deduplicate env keys and handle empty key slices.
+	sub := envrewrite.SubstitutedFieldExcusal(" path ", []string{"POD_NAME", "CLOUD_VPC", "POD_NAME", " "})
+	if sub.Field != "path" || sub.Rule != "pod_identity_value" || sub.Reason != "substituted by CLOUD_VPC,POD_NAME" {
+		t.Fatalf("SubstitutedFieldExcusal = %+v", sub)
+	}
+	subEmpty := envrewrite.SubstitutedFieldExcusal("body", nil)
+	if subEmpty.Field != "body" || subEmpty.Rule != "pod_identity_value" || subEmpty.Reason != "substituted by env rewrite" {
+		t.Fatalf("SubstitutedFieldExcusal(nil) = %+v", subEmpty)
+	}
+	emp := envrewrite.EmptiedFieldExcusal(" query.app ", []string{"APP_HINT", "APP_HINT"})
+	if emp.Field != "query.app" || emp.Rule != "pod_identity_value" || emp.Reason != "recorded value emptied on replay (APP_HINT)" {
+		t.Fatalf("EmptiedFieldExcusal = %+v", emp)
+	}
+	empEmpty := envrewrite.EmptiedFieldExcusal("query.opt", nil)
+	if empEmpty.Field != "query.opt" || empEmpty.Rule != "pod_identity_value" || empEmpty.Reason != "recorded value emptied on replay" {
+		t.Fatalf("EmptiedFieldExcusal(nil) = %+v", empEmpty)
+	}
+
+	// Empty or whitespace-only inputs produce nil and emit nothing.
+	if r := envrewrite.BuildFieldExcusalReport("HTTP", "GET /items", "svc.local", "mock-1", nil, nil); r != nil {
+		t.Fatalf("expected nil report for empty inputs, got %+v", r)
+	}
+	if r := envrewrite.BuildFieldExcusalReport("HTTP", "GET /items", "svc.local", "mock-1",
+		[]envrewrite.HeaderExcusal{{Header: "  ", Rule: "pod_identity_value"}},
+		[]envrewrite.FieldExcusal{{Field: " ", Rule: "pod_identity_value"}}); r != nil {
+		t.Fatalf("expected nil report for blank-only inputs, got %+v", r)
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			var got []*models.MockMismatchReport
+			ctx := models.WithMockMismatchReporter(context.Background(), func(err error) {
+				if !errors.Is(err, models.ErrAnswered) {
+					t.Errorf("expected models.ErrAnswered, got %v", err)
+				}
+				var carrier interface {
+					MismatchReport() *models.MockMismatchReport
+				}
+				if errors.As(err, &carrier) && carrier.MismatchReport() != nil {
+					got = append(got, carrier.MismatchReport())
+				}
+			})
+
+			if envrewrite.ReportFieldExcusals(ctx, "HTTP", "GET /items", "svc.local", "mock-1", nil, nil) {
+				t.Fatal("expected false for empty field excusals")
+			}
+			if len(got) != 0 {
+				t.Fatalf("expected 0 reports for empty excusals, got %d", len(got))
+			}
+
+			ok := envrewrite.ReportFieldExcusals(ctx, "gRPC", "POST /svc.Orders/Create", "orders.local", "mock-orders-1",
+				[]envrewrite.HeaderExcusal{
+					{Header: "X-Pod-Name", Rule: "pod_identity_value", Reason: "substituted by POD_NAME"},
+				},
+				[]envrewrite.FieldExcusal{
+					envrewrite.SubstitutedFieldExcusal("path", []string{"POD_NAME"}),
+					envrewrite.SubstitutedFieldExcusal("query.vpc", []string{"CLOUD_VPC"}),
+					envrewrite.SubstitutedFieldExcusal("body", []string{"POD_NAME", "CLOUD_VPC"}),
+					envrewrite.SubstitutedFieldExcusal("body.0", []string{"POD_NAME"}),
+					envrewrite.SubstitutedFieldExcusal("path", []string{"DUPLICATE_DROPPED"}),
+					envrewrite.EmptiedFieldExcusal("query.app", []string{"APP_HINT"}),
+				},
+			)
+			if !ok || len(got) != 1 {
+				t.Fatalf("ReportFieldExcusals ok=%v reports=%d, want true, 1", ok, len(got))
+			}
+			r := got[0]
+			if r.Protocol != "gRPC" || r.ActualSummary != "POST /svc.Orders/Create" || r.Destination != "orders.local" || r.ClosestMock != "mock-orders-1" || r.Answer != models.AnswerHeaderExcused {
+				t.Fatalf("unexpected report fields: %+v", r)
+			}
+			wantDiffers := []string{"body", "body.0", "header.x-pod-name", "path", "query.app", "query.vpc"}
+			if !slices.Equal(r.Differs, wantDiffers) {
+				t.Fatalf("Differs = %v, want %v", r.Differs, wantDiffers)
+			}
+			wantReasons := []models.FieldReason{
+				{Field: "body", Why: "pod_identity_value: substituted by CLOUD_VPC,POD_NAME"},
+				{Field: "body.0", Why: "pod_identity_value: substituted by POD_NAME"},
+				{Field: "header.x-pod-name", Why: "pod_identity_value: substituted by POD_NAME"},
+				{Field: "path", Why: "pod_identity_value: substituted by POD_NAME"},
+				{Field: "query.app", Why: "pod_identity_value: recorded value emptied on replay (APP_HINT)"},
+				{Field: "query.vpc", Why: "pod_identity_value: substituted by CLOUD_VPC"},
+			}
+			if !slices.Equal(r.FieldReasons, wantReasons) {
+				t.Fatalf("FieldReasons = %+v, want %+v", r.FieldReasons, wantReasons)
+			}
+			if strings.Contains(r.Diff, "DUPLICATE_DROPPED") {
+				t.Fatalf("duplicate field excusal was not dropped: %q", r.Diff)
+			}
+		})
 	}
 }
