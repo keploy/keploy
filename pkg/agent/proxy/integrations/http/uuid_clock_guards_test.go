@@ -335,6 +335,44 @@ func TestHTTPClockGap_JitteredSpecClockStraddlingZeroIsPlainNow(t *testing.T) {
 		})
 	}
 
+	// Spec.Clocks learned offset (+59m..+60m) must beat a declared plain rule on
+	// the same field.
+	t.Run("spec_clocks_offset_beats_declared_plain_rule", func(t *testing.T) {
+		m := guardStore(varMock("mock-spec-over-decl", "POST", "http://store/spec", `{"ts":`+recOff+`}`, 201, `{"ok":true}`, nil))
+		m.Spec.ReqTimestampMock = t0
+		m.Spec.Clocks = map[string]models.ClockOffset{
+			"body.ts": {Min: 59 * time.Minute, Max: 60 * time.Minute, Res: time.Second},
+		}
+		if isPlainNowClock(m, "body.ts", clockReads, map[string]bool{"body.ts": true}) {
+			t.Errorf("Spec.Clocks offset (+59m..+60m) was overridden by declared plain rule")
+		}
+	})
+
+	// A declared clock rule with nil *ClockOffset must not panic and must fail
+	// closed as NOT a plain read of now under timeForm=true.
+	t.Run("nil_declared_clock_fails_closed_without_panic", func(t *testing.T) {
+		hNil := newHTTP()
+		mA := guardStore(varMock("mock-a", "POST", "http://store/a", `{"createdAt":`+rec1+`}`, 201, `{"ok":true}`,
+			models.MockVariables{"createdAt": {Recorded: rec1, Bind: "body.createdAt"}}))
+		mB := guardStore(varMock("mock-b", "POST", "http://store/b", `{"updatedAt":`+rec2+`}`, 201, `{"ok":true}`,
+			models.MockVariables{"updatedAt": {Recorded: rec2, Bind: "body.updatedAt"}}))
+		dbNil := sourcedVarDb{
+			varDb: &varDb{perTest: []*models.Mock{mA, mB}},
+			sources: map[string][]models.DeclaredSource{
+				"mock-a": {{Rule: "created-at", Kind: models.DeclaredSourceClock, Field: "body.createdAt", Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second}}},
+				"mock-b": {{Rule: "updated-at", Kind: models.DeclaredSourceClock, Field: "body.updatedAt", Clock: nil}},
+			},
+			timeForm: true,
+		}
+		dbNil.table.Start(nil)
+		if ok, _, _, err := hNil.match(t.Context(), liveReq("POST", "http://store/a", `{"createdAt":`+live+`}`), dbNil, nil, nil, nil, true, false, false, true, true); err != nil || !ok {
+			t.Fatalf("first call failed: ok=%v err=%v", ok, err)
+		}
+		if ok, _, _, err := hNil.match(t.Context(), liveReq("POST", "http://store/b", `{"updatedAt":`+live+`}`), dbNil, nil, nil, nil, true, false, false, true, true); err != nil || ok {
+			t.Fatalf("nil DeclaredSource.Clock accepted compressed 5s gap: ok=%v err=%v; want refused fail-closed", ok, err)
+		}
+	})
+
 	// 2. End-to-end HTTP match with DeclaredSourceClock [-1s, 0s]:
 	// PASS under timeForm=true, REFUSED under strict times (timeForm=false).
 	h := newHTTP()

@@ -105,11 +105,19 @@ func TestMockManager_ConsumeDoorsNoteUUIDsAcrossProtocols(t *testing.T) {
 			if exact {
 				mm.SetScopeMocks([]*models.Mock{pgMock, httpHdrMock}, []*models.Mock{mongoBinMock}, true)
 				mm.ServeExactPool(models.PoolKeyNone, []string{mongoBinMock.Name})
+				mongoCopy := *mongoBinMock
+				if !mm.UpdateUnFilteredMock(mongoBinMock, &mongoCopy) {
+					t.Fatalf("%s: UpdateUnFilteredMock(mongoBinMock) returned false", mode)
+				}
 				mm.OpenExactTest("test-1", []*models.Mock{pgMock, httpHdrMock}, nil)
 			} else {
 				mm.SetFilteredMocks([]*models.Mock{pgMock, httpHdrMock})
 				mm.SetUnFilteredMocks([]*models.Mock{mongoBinMock})
 				mm.Variables().Start(nil)
+				mongoCopy := *mongoBinMock
+				if !mm.UpdateUnFilteredMock(mongoBinMock, &mongoCopy) {
+					t.Fatalf("%s: UpdateUnFilteredMock(mongoBinMock) returned false", mode)
+				}
 			}
 
 			if !mm.DeleteFilteredMock(*pgMock) {
@@ -117,10 +125,6 @@ func TestMockManager_ConsumeDoorsNoteUUIDsAcrossProtocols(t *testing.T) {
 			}
 			if !mm.DeleteFilteredMock(*httpHdrMock) {
 				t.Fatalf("%s: DeleteFilteredMock(httpHdrMock) returned false", mode)
-			}
-			mongoCopy := *mongoBinMock
-			if !mm.UpdateUnFilteredMock(mongoBinMock, &mongoCopy) {
-				t.Fatalf("%s: UpdateUnFilteredMock(mongoBinMock) returned false", mode)
 			}
 
 			for _, tc := range []struct {
