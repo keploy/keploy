@@ -199,6 +199,58 @@ type OpeningVariablesProvider interface {
 	OpeningVariables(testSetID, testCaseName string) []models.VariableBinding
 }
 
+// OpeningAbsentPropagatedHeadersProvider is an optional extension to TestHooks.
+// RunTestSet detects it via type assertion in openingOf (in both non-proven
+// and proven modes) and forwards any returned map on
+// MockFilterParams.AbsentPropagatedHeaders when opening a test case.
+type OpeningAbsentPropagatedHeadersProvider interface {
+	AbsentPropagatedHeaders(testSetID string, tc *models.TestCase) map[string]string
+}
+
+// AbsentHeaderReason describes the rule and human-readable reason for excusing
+// an absent header (carried into TestReport.ExcusedAbsentHeaders).
+type AbsentHeaderReason struct {
+	Rule   string
+	Reason string
+}
+
+// OpeningAbsentHeaders is the full per-test absent agent-header excusal bundle
+// returned by OpeningAbsentAgentHeadersProvider.
+type OpeningAbsentHeaders struct {
+	Propagated map[string]string             // propagated: value-checked against propagated_headers mark
+	HopMinted  map[string]string             // hop-minted: value-checked against hop_minted_headers mark
+	MintedKeys []string                      // minted agent keys: key-only (catalog + universal)
+	Reasons    map[string]AbsentHeaderReason // lowercased key -> {Rule, Reason} for report
+}
+
+// OpeningAbsentAgentHeadersProvider is an optional extension to TestHooks.
+// RunTestSet detects it via type assertion in openingOf (in both non-proven
+// and proven modes) ahead of OpeningAbsentPropagatedHeadersProvider and
+// forwards Propagated, HopMinted, and MintedKeys on MockFilterParams when
+// opening a test case.
+type OpeningAbsentAgentHeadersProvider interface {
+	AbsentAgentHeaders(testSetID string, tc *models.TestCase) OpeningAbsentHeaders
+}
+
+// TestResponseAbsentHeadersProvider is an optional extension to TestHooks.
+// When implemented, HTTP test-response header comparison excuses any recorded
+// response header key returned here that is ABSENT from the actual live
+// response (inRec && !inLive; never value mismatches or extra live headers)
+// and aggregates excused keys into TestReport.ExcusedAbsentHeaders with their
+// Rule and Reason.
+type TestResponseAbsentHeadersProvider interface {
+	AbsentResponseHeaders(testSetID string, tc *models.TestCase) map[string]AbsentHeaderReason
+}
+
+// TestReportAbsentHeadersFinalizer is an optional extension to TestHooks.
+// RunTestSet invokes FinalizeAbsentHeadersReport just before persisting the
+// set's TestReport (which already carries AbsentHeadersNotApplied and
+// ExcusedAbsentHeaders collected from the agent), allowing embedders to attach
+// placement dropped-agent state and stamp-based diagnostics.
+type TestReportAbsentHeadersFinalizer interface {
+	FinalizeAbsentHeadersReport(ctx context.Context, testSetID string, report *models.TestReport)
+}
+
 // TestCaseReporter is an optional extension to TestHooks.
 // RunTestSet detects it via type assertion once a test case has its FINAL
 // verdict; implementations that do not need per-case reporting can safely omit

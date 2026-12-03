@@ -1227,6 +1227,12 @@ func canonicalJSONNumber(v interface{}) (string, bool) {
 	return "", false
 }
 
+// EqualJSONNumbers reports whether two JSON numbers represent the exact same
+// decimal value without float64 precision loss.
+func EqualJSONNumbers(e, a interface{}) bool {
+	return equalJSONNumbers(e, a)
+}
+
 func equalJSONNumbers(e, a interface{}) bool {
 	if en, ok1 := e.(json.Number); ok1 {
 		if an, ok2 := a.(json.Number); ok2 && en == an {

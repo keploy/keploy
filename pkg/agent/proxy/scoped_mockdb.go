@@ -546,10 +546,27 @@ var _ integrations.StartupOwner = (*scopedMockDb)(nil)
 func (s *scopedMockDb) Unheld() string { return integrations.UnheldWhy(s.MockMemDb) }
 
 var (
-	_ integrations.RoundHolder  = (*scopedMockDb)(nil)
-	_ integrations.UnheldTeller = (*scopedMockDb)(nil)
-	_ integrations.TestOwner    = (*scopedMockDb)(nil)
+	_ integrations.RoundHolder             = (*scopedMockDb)(nil)
+	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
+	_ integrations.TestOwner               = (*scopedMockDb)(nil)
+	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
 )
+
+// AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentOK(m *models.Mock) func(key, recVal string) bool {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		return ap.AbsentOK(m)
+	}
+	return nil
+}
+
+// RecordServedAbsentExcused forwards integrations.AbsentPropagatedMatcher
+// through scopedMockDb.
+func (s *scopedMockDb) RecordServedAbsentExcused(m *models.Mock, keys []string) {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		ap.RecordServedAbsentExcused(m, keys)
+	}
+}
 
 // passThrough reports whether this view passes every read and consume
 // straight to the store it wraps: while the store serves each test exactly

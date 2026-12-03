@@ -479,6 +479,16 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 		return fmt.Errorf("failed to print the skipped tests in printSummary: %w", err)
 	}
 
+	names := make([]string, len(rows))
+	for i, rrow := range rows {
+		names[i] = rrow.name
+	}
+	if absentBlock := absentPropagatedHeadersBlock(names, reports); absentBlock != "" {
+		if _, err := r.out.WriteString(absentBlock); err != nil {
+			return fmt.Errorf("failed to print absent propagated header summary in printSummary: %w", err)
+		}
+	}
+
 	fmt.Fprintln(r.out, "<=========================================>")
 	err := r.out.Flush()
 	if err != nil {
@@ -519,6 +529,57 @@ func skippedTestsBlock(heading string, tests []skippedTest) string {
 		fmt.Fprintf(&b, "\t- %s/%s: %s\n", q.set, q.test, models.SkipReasonOneLine(q.reason))
 	}
 	return b.String()
+}
+
+// absentPropagatedHeadersBlock renders dropped-agent and absent propagated
+// header excusal notices for test sets that carry any such fields; returns ""
+// when none do so legacy report summaries stay byte-identical.
+func absentPropagatedHeadersBlock(names []string, reports map[string]*models.TestReport) string {
+	var b strings.Builder
+	for _, name := range names {
+		rep := reports[name]
+		if rep == nil {
+			continue
+		}
+		if len(rep.DroppedJavaAgents) == 0 && len(rep.ExcusedAbsentHeaders) == 0 &&
+			rep.AbsentHeadersNotApplied == "" && rep.AbsentHeadersNotExcusedReason == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\nPROPAGATED HEADER EXCUSAL:\n")
+		}
+		fmt.Fprintf(&b, "\t%s:\n", name)
+		if len(rep.DroppedJavaAgents) > 0 {
+			fmt.Fprintf(&b, "\t  Dropped Java agent(s): %s\n", strings.Join(rep.DroppedJavaAgents, ", "))
+		}
+		if len(rep.ExcusedAbsentHeaders) > 0 {
+			parts := make([]string, len(rep.ExcusedAbsentHeaders))
+			for i, h := range rep.ExcusedAbsentHeaders {
+				parts[i] = formatExcusedAbsentHeader(h)
+			}
+			fmt.Fprintf(&b, "\t  Excused absent headers: %s\n", strings.Join(parts, ", "))
+		}
+		if rep.AbsentHeadersNotApplied != "" {
+			fmt.Fprintf(&b, "\t  Notice: %s\n", rep.AbsentHeadersNotApplied)
+		}
+		if rep.AbsentHeadersNotExcusedReason != "" {
+			fmt.Fprintf(&b, "\t  Note: %s\n", rep.AbsentHeadersNotExcusedReason)
+		}
+	}
+	return b.String()
+}
+
+func formatExcusedAbsentHeader(h models.ExcusedAbsentHeaderSummary) string {
+	switch {
+	case h.Rule != "" && h.Reason != "":
+		return fmt.Sprintf("%s (%d call(s); rule=%s: %s)", h.Name, h.Calls, h.Rule, h.Reason)
+	case h.Rule != "":
+		return fmt.Sprintf("%s (%d call(s); rule=%s)", h.Name, h.Calls, h.Rule)
+	case h.Reason != "":
+		return fmt.Sprintf("%s (%d call(s); %s)", h.Name, h.Calls, h.Reason)
+	default:
+		return fmt.Sprintf("%s (%d call(s))", h.Name, h.Calls)
+	}
 }
 
 // skippedTests are the IGNORED tests of the reports that carry a skip reason,
@@ -1770,6 +1831,9 @@ func uncheckedLines(test models.TestResult) string {
 		sb.WriteString("  " + line + "\n")
 	}
 	for _, line := range models.BeforeWriteLines(test.TestCaseID, test.Answers) {
+		sb.WriteString("  " + line + "\n")
+	}
+	for _, line := range models.HeaderExcusedLines(test.TestCaseID, test.Answers) {
 		sb.WriteString("  " + line + "\n")
 	}
 	return sb.String()

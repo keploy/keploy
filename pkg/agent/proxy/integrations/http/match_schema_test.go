@@ -77,7 +77,7 @@ func (h *HTTP) mainSchemaMatch(ctx context.Context, input *req, unfilteredMocks 
 			continue
 		}
 
-		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise) {
+		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise, nil) {
 			h.Logger.Debug("headers missing required keys for mock name",
 				zap.String("mock name", mock.Name),
 				zap.Strings("expected header keys", headerNames(mock.Spec.HTTPReq.Header)),

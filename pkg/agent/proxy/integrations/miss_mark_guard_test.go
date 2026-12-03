@@ -35,6 +35,7 @@ var missMarkWaivers = map[string]missMarkWaiver{
 	"pkg/agent/proxy/integrations/mysql/replayer/report.go:newConnectionMiss": {ruleNoRound, "a connection-phase miss: the replayer stamps the connection's round on it with markConnectionMiss (replay.go) before it reaches the proxy"},
 	"pkg/agent/proxy/proxy.go:Proxy.sendMockNotFoundErrorFrom":                {ruleNoReport, "the sink every parser's reported miss goes through: its ParserError takes the report the parser built into the error (models.NewMockMismatchError), and each such site is checked here; an error that carries none is a miss built with no report, which the ErrNoMockMatched rule checks"},
 	"pkg/models/mock_mismatch_reporter.go:ReportAnswer":                       {ruleNoRound, "the sink every answer goes through: it sends a copy of the report its caller passed, and each caller is checked here for stamping that report"},
+	"pkg/envrewrite/hook.go:ReportHeaderExcusals":                             {ruleNoRound, "protocol-agnostic helper in pkg/envrewrite (cannot import integrations); parsers with a CallRound build via BuildHeaderExcusalReport, call integrations.StampMark, and report via models.ReportAnswer"},
 }
 
 // Every miss a parser reports carries the round its call was made in

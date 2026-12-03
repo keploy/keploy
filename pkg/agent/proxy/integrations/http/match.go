@@ -25,6 +25,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -623,6 +624,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			endTurn()
 		}
 	}()
+	envActive := envrewrite.Active(ctx)
 	for {
 		if ctx.Err() != nil {
 			return false, nil, nil, ctx.Err()
@@ -702,6 +704,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				return false, nil, nil, true, nil
 			}
 			if served != nil {
+				if how != nil {
+					how.strictBg = true
+				}
 				return true, served, nil, false, nil
 			}
 			if ownDiag != nil && ownDiag.phase != models.MatchPhaseNoMocks {
@@ -712,7 +717,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 
 		// With the switch off any other call is compared with the
 		// recordings of its own method and path (keyedLaxRead), as the
-		// passes below compare the whole pool.
+		// passes below compare the whole pool. When env rewrites are active
+		// and the keyed path misses, fall through to the full pool so mocks
+		// whose path/URL changed under an env rewrite can still match without
+		// disabling the keyed fast path for unaffected calls.
 		if !openOnly {
 			if rd, own, ok := h.keyedLaxRead(input, mockDb, headerNoise, urlNoise); ok {
 				if rd.holdRearm {
@@ -729,11 +737,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if matched {
 					return true, served, nil, nil
 				}
-				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag)
-				if retryBg {
-					continue
+				if !envActive {
+					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag)
+					if retryBg {
+						continue
+					}
+					return okBg, servedBg, diagBg, errBg
 				}
-				return okBg, servedBg, diagBg, errBg
 			}
 		}
 
@@ -993,7 +1003,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// Exact body match
 	// A value the obfuscator redacted is excused there, but one that
 	// keploy.yml's request-body patterns guard holds the live value.
-	ok, bestMatch := h.exactBodyMatch(input.body, schemaMatched, func(m *models.Mock) bool {
+	ok, bestMatch := h.exactBodyMatchCtx(ctx, input.body, schemaMatched, func(m *models.Mock) bool {
 		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 	})
 	if ok {
@@ -1018,6 +1028,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
 		// Advance the cursor only now the response is actually served, so a
 		// failed claim + retry does not skip a recorded response.
 		if commitCursor != nil {
@@ -1054,6 +1065,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestC, input.header, headerNoise, false)
 		noteServedAs(how, idVaried, false)
 		return true, served, nil, false, nil
 	}
@@ -1100,6 +1112,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
+			recordServedAbsentExcusedForHTTP(mockDb, bodyMatched[0], input.header, headerNoise, false)
 			// The one recording whose body keys the call's holds is
 			// another call's where a field only one of the two
 			// bodies holds is outside noise (noteFieldsOnOneSide).
@@ -1160,6 +1173,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
+		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
 		// The closest of several recordings, none of which is the
 		// call's outside noise (sameCall), is a guess between calls: it is
 		// another call's recording, and the report names the body
@@ -1556,6 +1570,10 @@ func recordedURLPath(mockURL string) (string, bool) {
 }
 
 func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathCtx(context.Background(), mockURL, reqPath, urlNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
 	mockPath, ok := recordedURLPath(mockURL)
 	if !ok {
 		return false
@@ -1568,6 +1586,9 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 		ce.Write(zap.Any("parsed URL", utils.URLPathShape(&url.URL{Path: mockPath})), zap.Any("req path", utils.URLPathShape(&url.URL{Path: reqPath})))
 	}
 	if mockPath == reqPath {
+		return true
+	}
+	if _, matched := envrewrite.MatchValue(ctx, mockPath, reqPath); matched {
 		return true
 	}
 	// URL-path noise (test.globalNoise.url): the only request field keploy
@@ -1782,8 +1803,15 @@ func urlSegmentTypeClass(s string) string {
 	return ""
 }
 
-// relaxed header key matcher (presence-only)
-func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string) bool {
+// relaxed header key matcher (presence-only). absentOK, when non-nil, may
+// excuse a recorded header key absent from actual when its recorded value
+// matches the open test's incoming value.
+func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool) bool {
+	ok, _ := h.headersContainKeysCtx(context.Background(), expected, actual, headerNoise, nil, absentOK)
+	return ok
+}
+
+func (h *HTTP) headersContainKeysCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentOK func(key, recVal string) bool) (bool, []envrewrite.HeaderExcusal) {
 	shouldIgnore := func(k string) bool {
 		lk := strings.ToLower(k)
 		// Ignore keploy headers
@@ -1805,19 +1833,92 @@ func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header
 		actualKeys[strings.ToLower(k)] = struct{}{}
 	}
 
+	var excusals []envrewrite.HeaderExcusal
 	// Ensure every non-ignored expected key exists in the request
-	for k := range expected {
+	for k, recVal := range expected {
 		if shouldIgnore(k) {
 			if ce := h.Logger.Check(zap.DebugLevel, "header key is ignored"); ce != nil {
 				ce.Write(zap.String("header key", k))
 			}
 			continue
 		}
-		if _, ok := actualKeys[strings.ToLower(k)]; !ok {
-			return false
+		lk := strings.ToLower(k)
+		if _, ok := actualKeys[lk]; !ok {
+			if absentOK != nil && absentOK(lk, recVal) {
+				continue
+			}
+			if ex, excused := envrewrite.MatchOutgoingHeader(ctx, k, recVal, "", true, false, mockMeta); excused {
+				excusals = append(excusals, ex)
+				continue
+			}
+			return false, nil
 		}
 	}
-	return true
+	return true, excusals
+}
+
+// recordServedAbsentExcusedForHTTP records the absent recorded headers that
+// were actually excused for the single winning mock that was claimed and served.
+func recordServedAbsentExcusedForHTTP(mockDb integrations.MockMemDb, mock *models.Mock, live http.Header, headerNoise map[string][]string, strict bool) {
+	ap, ok := mockDb.(integrations.AbsentPropagatedMatcher)
+	if !ok || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return
+	}
+	absentOK := ap.AbsentOK(mock)
+	if absentOK == nil {
+		return
+	}
+	keys := excusedAbsentHeadersForHTTP(mock, live, headerNoise, absentOK, strict)
+	if len(keys) > 0 {
+		ap.RecordServedAbsentExcused(mock, keys)
+	}
+}
+
+func excusedAbsentHeadersForHTTP(mock *models.Mock, live http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool, strict bool) []string {
+	if absentOK == nil || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var strictWhole map[string]bool
+	if strict && len(headerNoise) > 0 {
+		strictWhole = make(map[string]bool, len(headerNoise))
+		for k, v := range headerNoise {
+			if len(v) == 0 {
+				strictWhole[strings.ToLower(k)] = true
+			}
+		}
+	}
+	var excused []string
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if strict {
+			if lk == "host" || lk == "content-length" || strictWhole[lk] {
+				continue
+			}
+		} else if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		if absentOK(lk, mock.Spec.HTTPReq.Header[k]) {
+			excused = append(excused, lk)
+		}
+	}
+	return excused
 }
 
 // queryValueTypeClass classifies a query-param VALUE into the dynamic
@@ -1911,31 +2012,25 @@ func maskAndSort(vals []string, noiseRes []*regexp.Regexp) []string {
 // cross-type drift (a uuid vs a number) are never relaxed. Disable via
 // OutgoingOptions.DisableAutoURLDynamic.
 func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchCtx(context.Background(), mockParams, reqQuery, urlNoise, autoDynamic)
+}
+
+func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
 
-	// Enforce the same bidirectional key-set contract as MapsHaveSameKeys.
-	mockCount := 0
-	for key := range mockParams {
-		if !shouldIgnore(key) {
-			mockCount++
-		}
-	}
-	reqCount := 0
-	for key := range reqQuery {
-		if !shouldIgnore(key) {
-			reqCount++
-		}
-	}
-	if mockCount != reqCount {
-		return false
-	}
-	for key := range mockParams {
+	// Enforce the same bidirectional key-set contract as MapsHaveSameKeys,
+	// excusing a recorded query parameter omitted on replay only when its
+	// recorded value matches an admission-emptied env var.
+	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
 			continue
 		}
 		if _, exists := reqQuery[key]; !exists {
+			if _, emptied := envrewrite.MatchEmptied(ctx, recorded); emptied {
+				continue
+			}
 			return false
 		}
 	}
@@ -1957,9 +2052,16 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		if shouldIgnore(key) {
 			continue
 		}
-		actual := strings.Join(reqQuery[key], ", ")
+		liveVals, exists := reqQuery[key]
+		if !exists {
+			continue // already verified as admission-emptied above
+		}
+		actual := strings.Join(liveVals, ", ")
 		if recorded == actual {
 			continue // exact match — covers every single-value param
+		}
+		if _, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
+			continue
 		}
 		// Something drifted on this key: compile the noise patterns now (once
 		// per call, memoized process-wide) rather than on every candidate mock.
@@ -1971,13 +2073,15 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		// sort before comparing (mirrors CompareMultiValueHeaders). A reorder
 		// of the same values matches; a real difference still fails.
 		recVals := strings.Split(recorded, ", ")
-		liveVals := reqQuery[key]
 		if len(recVals) != len(liveVals) {
 			return false
 		}
 		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
 		for i := range rv {
 			if rv[i] == av[i] {
+				continue
+			}
+			if _, matched := envrewrite.MatchValue(ctx, rv[i], av[i]); matched {
 				continue
 			}
 			// Fallback only (pass 2): tolerate a member that looks
@@ -2032,6 +2136,11 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
 
+	var absentMatcher integrations.AbsentPropagatedMatcher
+	if db := storeOf(ctx); db != nil {
+		absentMatcher, _ = db.(integrations.AbsentPropagatedMatcher)
+	}
+
 	// Method and path are checked first. Each check below is a filter of its
 	// own, so their order changes no result, only which check a debug line
 	// names for a mock that fails several. These two cost a string compare
@@ -2054,7 +2163,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.MatchURLPath(mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
+		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -2109,7 +2218,11 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Header key match (presence-only; extra request headers allowed)
-		if !h.HeadersContainKeys(mock.Spec.HTTPReq.Header, input.header, headerNoise) {
+		var absentOK func(key, recVal string) bool
+		if absentMatcher != nil {
+			absentOK = absentMatcher.AbsentOK(mock)
+		}
+		if ok, _ := h.headersContainKeysCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentOK); !ok {
 			if ce := h.Logger.Check(zap.DebugLevel, "headers missing required keys for mock name"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name),
 					zap.Strings("expected header keys", headerNames(mock.Spec.HTTPReq.Header)),
@@ -2119,7 +2232,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Query parameter match (key set AND value; url noise aware)
-		if !h.QueryParamsMatch(mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
+		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -2167,6 +2280,10 @@ func (h *HTTP) ExactBodyMatch(body []byte, schemaMatched []*models.Mock) (bool, 
 // values the obfuscator redacted, matches a mock only when held allows it:
 // the replay holds keploy.yml's request-body patterns there (PatternDrift).
 func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
+	return h.exactBodyMatchCtx(context.Background(), body, schemaMatched, held)
+}
+
+func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
 	// Log all mock names in a single line for better readability
 	if ce := h.Logger.Check(zap.DebugLevel, "mocks under consideration for exact body match"); ce != nil {
 		ce.Write(zap.Strings("mock names", mockNamesOf(schemaMatched)), zap.Int("req body bytes", len(body)))
@@ -2175,6 +2292,31 @@ func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held fu
 	// First pass: exact string match (fastest path)
 	if mock := h.byteEqualBody(body, schemaMatched); mock != nil {
 		return true, mock
+	}
+
+	// Auto-replay admission-rewritten env pass: match a unique body whose only
+	// differences are exact admission env rewrites, before mocknoise learns.
+	if envrewrite.Active(ctx) {
+		reqBodyStr := string(body)
+		isJSON := pkg.IsJSON(body)
+		var envMatched *models.Mock
+		envMatches := 0
+		for _, mock := range schemaMatched {
+			mockBody := mock.Spec.HTTPReq.EffectiveBody()
+			matched := false
+			if isJSON && pkg.IsJSON([]byte(mockBody)) {
+				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), body)
+			} else {
+				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+			}
+			if matched && held(mock) {
+				envMatched = mock
+				envMatches++
+			}
+		}
+		if envMatches == 1 {
+			return true, envMatched
+		}
 	}
 
 	// Second pass: noise-aware match for mocks with obfuscated values.
@@ -3027,7 +3169,7 @@ func (h *HTTP) buildHTTPMismatchReportRouted(ctx context.Context, request *http.
 // repeat note keeps it (markRepeat), so the hint outlives the note's own
 // next step.
 func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (*models.MockMismatchReport, string) {
-	r, places := h.buildHTTPMismatchReportOf(request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
+	r, places := h.buildHTTPMismatchReportOf(ctx, request, liveBody, mockDb, httpMocks, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, diag)
 	if r != nil && request != nil {
 		// The call's path tag, of its method and the path it sent, in the
 		// session of ctx, the connection's: the summary may write a segment
@@ -3137,7 +3279,7 @@ func statesHTTPLifetimes(mockDb integrations.MockMemDb, compared []*models.Mock)
 // buildHTTPMismatchReport adds. When the pool cannot be read, the summary
 // names the call's path by its shape only (shapeSummary): keploy cannot tell
 // there which segment holds a secret.
-func (h *HTTP) buildHTTPMismatchReportOf(request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (r *models.MockMismatchReport, places redactedPlaces) {
+func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Request, liveBody []byte, mockDb integrations.MockMemDb, httpMocks []*models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, diag *matchDiag) (r *models.MockMismatchReport, places redactedPlaces) {
 	// Defensive: this diagnostic builder and its callees (pickClosestCandidate,
 	// renderLiveRequest) — plus decode.go's 502 error line — dereference
 	// request.URL throughout. http.ReadRequest always sets a non-nil URL on the
@@ -3324,7 +3466,29 @@ func (h *HTTP) buildHTTPMismatchReportOf(request *http.Request, liveBody []byte,
 		recordedQuery = mockQuery
 	}
 	fieldDiffs = append(fieldDiffs, mismatch.QueryParamDiffs(recordedQuery, diffReq.URL.Query())...)
-	fieldDiffs = append(fieldDiffs, mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise)...)
+	absentOK := integrations.AbsentOKFor(mockDb, closestMock)
+	for _, d := range mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise) {
+		if name, ok := strings.CutPrefix(d.Path, "header."); ok {
+			switch d.Kind {
+			case models.DiffKindMissingInLive:
+				if recVal, ok := mockReq.Header[name]; ok {
+					if absentOK != nil && absentOK(strings.ToLower(name), recVal) {
+						continue
+					}
+					if _, excused := envrewrite.MatchOutgoingHeader(ctx, name, recVal, "", true, false, closestMock.Spec.Metadata); excused {
+						continue
+					}
+				}
+			case models.DiffKindMissingInMock:
+				if liveVals, ok := diffReq.Header[name]; ok {
+					if _, excused := envrewrite.MatchOutgoingHeader(ctx, name, "", strings.Join(liveVals, ","), false, true, closestMock.Spec.Metadata); excused {
+						continue
+					}
+				}
+			}
+		}
+		fieldDiffs = append(fieldDiffs, d)
+	}
 	// Without the proven switch the schema phase also refuses a recording on
 	// its Content-Type's media type and its body's type, whatever keploy.yml's
 	// noise says: the miss names them, and the hint offers no noise for them.

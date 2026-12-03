@@ -104,9 +104,11 @@ func newSetSessionRun() string {
 }
 
 // withTestSetSession is ctx naming testSetID, of this run, as the set the
-// agent's session started under it serves (models.TestSetSession).
+// agent's session started under it serves (models.TestSetSession), together
+// with any auto-replay admission env rewrites.
 func (r *Replayer) withTestSetSession(ctx context.Context, testSetID string) context.Context {
-	return models.WithTestSetSession(ctx, models.TestSetSession{Run: r.setSessionRun, Set: testSetID})
+	ctx = models.WithTestSetSession(ctx, models.TestSetSession{Run: r.setSessionRun, Set: testSetID})
+	return models.WithEnvRewrites(ctx, r.EnvRewrites())
 }
 
 // takeEarlierSetLosses is owned, a take of readIn's, without the losses an

@@ -1245,7 +1245,8 @@ var (
 	_ integrations.TestOwner = (*heldScope)(nil)
 	// A call held to its round reads keyed only while the manager's
 	// replay declares no sources (the manager's, promoted).
-	_ integrations.SourcesDeclarer = (*heldScope)(nil)
+	_ integrations.SourcesDeclarer         = (*heldScope)(nil)
+	_ integrations.AbsentPropagatedMatcher = (*heldScope)(nil)
 )
 
 // heldScope is the manager held to one call's staging (HoldToRound): its
@@ -1432,6 +1433,24 @@ func (h *heldScope) StagingGenerationByKind(kind models.Kind) uint64 {
 }
 
 func (h *heldScope) Revision() uint64 { return h.generation(h.MockManager.Revision()) }
+
+// AbsentOK implements integrations.AbsentPropagatedMatcher on heldScope,
+// failing closed (returning nil) once the staging has moved.
+func (h *heldScope) AbsentOK(mk *models.Mock) func(key, recVal string) bool {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.AbsentOK(mk)
+}
+
+// RecordServedAbsentExcused implements integrations.AbsentPropagatedMatcher on
+// heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
+	if h.moved() {
+		return
+	}
+	h.MockManager.RecordServedAbsentExcused(mk, keys)
+}
 
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))

@@ -60,3 +60,49 @@ func TestBeforeWriteLinesNameEachReadAnsweredFromBeforeAWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderExcusedAnswerAndLines(t *testing.T) {
+	if AnsweredAsAnother(AnswerHeaderExcused) {
+		t.Fatalf("AnsweredAsAnother(%q) = true, want false", AnswerHeaderExcused)
+	}
+	if EnvRewriteKindEnv != "env" || EnvRewriteKindPod != "pod" {
+		t.Fatalf("unexpected EnvRewriteKind constants: env=%q pod=%q", EnvRewriteKindEnv, EnvRewriteKindPod)
+	}
+	for _, tc := range []struct {
+		answers []UnmatchedCall
+		want    []string
+	}{
+		{nil, nil},
+		{[]UnmatchedCall{{Answer: AnswerByKind, Protocol: "HTTP"}, {Answer: AnswerOtherID, Protocol: "HTTP"}}, nil},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /v1/orders",
+				Answer:        AnswerHeaderExcused,
+				ClosestMock:   "mock-order-1",
+				Differs:       []string{"header.x-pod-name"},
+				Diff:          "header.x-pod-name (pod_identity_value: substituted by POD_NAME)",
+			}},
+			[]string{"post-url-1: HTTP POST /v1/orders: matched mock-order-1 with excused headers: header.x-pod-name (pod_identity_value: substituted by POD_NAME)"},
+		},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "GET /health",
+				Answer:        AnswerHeaderExcused,
+				Differs:       []string{"header.x-vpc"},
+			}},
+			[]string{"post-url-1: HTTP GET /health: excused headers: header.x-vpc"},
+		},
+	} {
+		got := HeaderExcusedLines("post-url-1", tc.answers)
+		if len(got) != len(tc.want) {
+			t.Fatalf("HeaderExcusedLines(%+v) = %q, want %q", tc.answers, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("HeaderExcusedLines(%+v)[%d] =\n %q\nwant\n %q", tc.answers, i, got[i], tc.want[i])
+			}
+		}
+	}
+}

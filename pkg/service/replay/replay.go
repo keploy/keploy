@@ -672,7 +672,11 @@ type Replayer struct {
 	unattributedSets map[string]bool
 	// notJudgedSets are the test sets of this run that ended not judged
 	// (markNotJudged): INTERNAL_ERR that does not end the round.
-	notJudgedMu   sync.Mutex
+	notJudgedMu sync.Mutex
+	// envRewrites holds admission-rewritten environment variable pairs for
+	// auto-replay only (nil outside auto-replay). Guarded by atomic pointer so
+	// concurrent test executions read lock-free.
+	envRewrites   atomic.Pointer[[]models.EnvRewrite]
 	notJudgedSets map[string]bool
 	// neverReadySets are those of them not judged because their application
 	// never got ready (proven switch): they ran no test, and have no results.
@@ -935,6 +939,12 @@ type Replayer struct {
 	// whose request the agent did not say its learn step took
 	// (test_request_read.go).
 	requestsUnread requestsUnread
+	// absentNotApplied tracks whether the current test set sent non-empty
+	// absent agent-header rules to an agent that did not acknowledge them.
+	absentNotApplied absentNotAppliedState
+	// absentExcused tracks per-set absent header reasons and excused
+	// test-response headers for TestReport.ExcusedAbsentHeaders.
+	absentExcused absentExcusedState
 	// wholeSetIdx indexes the current test set's full mock lookup and test
 	// ownership so miss next steps and failure blame lines can name the
 	// recording test/mock across the whole set (whole_set_lookup.go).
@@ -3910,6 +3920,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.setCalls.reset()
 	r.setRunID = testRunID
 	r.requestsUnread.reset()
+	r.absentNotApplied.reset()
+	r.absentExcused.reset()
 	// Nor are the calls an earlier run of the set missed: a run that ends
 	// before its report is written leaves no misses file naming them as
 	// this run's (outsideTestMisses writes this run's). keploy mock replay's
@@ -6612,6 +6624,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, line := range models.BeforeWriteLines(res.TestCaseID, res.Answers) {
 			_, _ = fmt.Fprintln(r.out(), line)
 		}
+		for _, line := range models.HeaderExcusedLines(res.TestCaseID, res.Answers) {
+			_, _ = fmt.Fprintln(r.out(), line)
+		}
 	}
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.
@@ -7769,22 +7784,27 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		LowRisk:       riskLow,
 		CmdUsed:       r.config.Test.CmdUsed,
 
-		CaptureVerification: captureVerification,
-		CaptureWarnings:     captureWarnings,
-		Real:                realRun,
-		RealListed:          realListed,
-		RealFailure:         realWhy,
-		UnclaimedCalls:      unclaimed,
-		OutsideTestMisses:   outsideTest,
-		OutsideOnly:         outsideOnly,
-		AppNotStopped:       appNotStopped,
-		Proven:              provenswitch.On(),
-		SetAnswers:          setAnswers,
+		CaptureVerification:     captureVerification,
+		CaptureWarnings:         captureWarnings,
+		Real:                    realRun,
+		RealListed:              realListed,
+		RealFailure:             realWhy,
+		UnclaimedCalls:          unclaimed,
+		OutsideTestMisses:       outsideTest,
+		OutsideOnly:             outsideOnly,
+		AppNotStopped:           appNotStopped,
+		Proven:                  provenswitch.On(),
+		SetAnswers:              setAnswers,
+		ExcusedAbsentHeaders:    r.absentExcused.summarize(allConsumedAcrossCycles),
+		AbsentHeadersNotApplied: r.absentNotApplied.reason(),
+	}
+	reportCtx := context.WithoutCancel(runTestSetCtx)
+	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
+		fin.FinalizeAbsentHeadersReport(reportCtx, testSetID, testReport)
 	}
 	r.noteSetEnd(testReport)
 
 	// final report should have reason for sudden stop of the test run so this should get canceled
-	reportCtx := context.WithoutCancel(runTestSetCtx)
 	err = r.reportDB.InsertReport(reportCtx, testRunID, testSetID, testReport)
 	if err != nil {
 		utils.LogError(r.logger, err, "failed to insert report")
@@ -9123,10 +9143,14 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		ConsumedRegion:              region,
 		StrictMockWindow:            strictMockWindow,
 	}
-	// A test case's opening: the values its request gives, and in record's
-	// full round the request itself (testOpening). nil on the set's staging.
+	// A test case's opening: the values its request gives, its absent
+	// propagated headers, and in record's full round the request itself
+	// (testOpening). nil on the set's staging.
 	if open != nil {
 		params.Variables, params.TestRequest = open.vars, open.request
+		params.AbsentPropagatedHeaders = open.absentPropagated
+		params.AbsentHopMintedHeaders = open.absentHopMinted
+		params.AbsentMintedAgentKeys = open.absentMintedKeys
 	}
 	// Under the proven switch the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool
@@ -9465,11 +9489,42 @@ func (r *Replayer) schemaMatch() bool {
 	return true
 }
 
+// SetEnvRewrites sets the admission-rewritten environment variable pairs for
+// auto-replay sessions (nil clears). Never set on manual or local cloud replay.
+func (r *Replayer) SetEnvRewrites(rewrites []models.EnvRewrite) {
+	if len(rewrites) == 0 {
+		r.envRewrites.Store(nil)
+		return
+	}
+	cp := append([]models.EnvRewrite(nil), rewrites...)
+	r.envRewrites.Store(&cp)
+}
+
+// EnvRewrites returns the active auto-replay EnvRewrite list, or nil.
+func (r *Replayer) EnvRewrites() []models.EnvRewrite {
+	if r == nil {
+		return nil
+	}
+	p := r.envRewrites.Load()
+	if p == nil || len(*p) == 0 {
+		return nil
+	}
+	return *p
+}
+
 // compareHTTPResp is CompareHTTPResp with the matcher's options added.
 func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
 	// The matcher's lines, a failure's diff with both bodies among them, on
 	// the run's console alone (Replayer.console), none without one.
-	opts = append([]httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}, opts...)
+	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
+	if rw := r.EnvRewrites(); len(rw) > 0 {
+		baseOpts = append(baseOpts, httpMatcher.WithEnvRewrites(rw))
+	}
+	if absentOpt, commit := r.absentResponseHeadersOpt(testSetID, tc); absentOpt != nil {
+		baseOpts = append(baseOpts, absentOpt)
+		defer commit()
+	}
+	opts = append(baseOpts, opts...)
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
@@ -9487,7 +9542,15 @@ func (r *Replayer) compareHTTPResp(tc *models.TestCase, actualResponse *models.H
 
 func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse *models.HTTPResp, testSetID string, emitFailureLogs bool, opts ...httpMatcher.MatchOption) (bool, *models.Result) {
 	// On the run's console alone, as compareHTTPResp's.
-	opts = append([]httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}, opts...)
+	baseOpts := []httpMatcher.MatchOption{r.autoHeaderNoiseOpt(), httpMatcher.WithConsole(r.console)}
+	if rw := r.EnvRewrites(); len(rw) > 0 {
+		baseOpts = append(baseOpts, httpMatcher.WithEnvRewrites(rw))
+	}
+	if absentOpt, commit := r.absentResponseHeadersOpt(testSetID, tc); absentOpt != nil {
+		baseOpts = append(baseOpts, absentOpt)
+		defer commit()
+	}
+	opts = append(baseOpts, opts...)
 	noiseConfig := r.httpNoiseConfig(testSetID, tc)
 	originalBodySize := originalHTTPRespBodySize(tc, actualResponse)
 
@@ -9525,6 +9588,56 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 	}
 
 	return pass, result
+}
+
+// absentResponseHeadersOpt wires TestResponseAbsentHeadersProvider (when
+// implemented by r.hookImpl) into httpMatcher.Match. The returned commit
+// closure records any excused absent response headers into r.absentExcused
+// once per comparison so quiet pre-match + logging match never double-count.
+func (r *Replayer) absentResponseHeadersOpt(testSetID string, tc *models.TestCase) (httpMatcher.MatchOption, func()) {
+	if tc == nil {
+		return nil, nil
+	}
+	prov, ok := r.hookImpl.(TestResponseAbsentHeadersProvider)
+	if !ok {
+		return nil, nil
+	}
+	reasons := prov.AbsentResponseHeaders(testSetID, tc)
+	if len(reasons) == 0 {
+		if tc.Name != "" {
+			r.absentExcused.clearResponseExcused(tc.Name)
+		}
+		return nil, nil
+	}
+	keys := make(map[string]struct{}, len(reasons))
+	normReasons := make(map[string]AbsentHeaderReason, len(reasons))
+	for k, reason := range reasons {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || models.IsProtectedHeader(lk) {
+			continue
+		}
+		keys[lk] = struct{}{}
+		normReasons[lk] = reason
+	}
+	if len(keys) == 0 {
+		if tc.Name != "" {
+			r.absentExcused.clearResponseExcused(tc.Name)
+		}
+		return nil, nil
+	}
+	excused := make(map[string]struct{})
+	opt := httpMatcher.WithAbsentResponseHeaders(keys, func(k string) {
+		excused[k] = struct{}{}
+	})
+	testName := tc.Name
+	commit := func() {
+		if len(excused) > 0 {
+			r.absentExcused.recordResponseExcused(testName, excused, normReasons)
+		} else if testName != "" {
+			r.absentExcused.clearResponseExcused(testName)
+		}
+	}
+	return opt, commit
 }
 
 // autoHeaderNoiseOpt ignores response headers Keploy already treats as
@@ -9813,6 +9926,9 @@ func (r *Replayer) compareGRPCResp(tc *models.TestCase, actualResp *models.GrpcR
 	}
 
 	opts := []grpcMatcher.MatchOption{grpcMatcher.WithConsole(r.console), grpcMatcher.WithAutoHeaderNoise(!r.config.Test.DisableAutoHeaderNoise)}
+	if rw := r.EnvRewrites(); len(rw) > 0 {
+		opts = append(opts, grpcMatcher.WithEnvRewrites(rw))
+	}
 	if failedElsewhere {
 		opts = append(opts, grpcMatcher.WithoutPassLine())
 	}

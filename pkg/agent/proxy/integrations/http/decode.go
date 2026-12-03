@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -471,6 +472,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// the staging moved since the call's first read; never
 				// elsewhere.
 				restaged = func() bool { return false }
+				// how records how matchServing answered the call (for
+				// reportServedAnother and strict background header excusals).
+				how servedAs
 			)
 			switch {
 			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -619,7 +623,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// reported nothing. The report carries the call's
 					// round where the call was marked (call), as its miss
 					// would.
-					var how servedAs
+					how = servedAs{}
 					ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
 					reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
 					// A call that missed before the background could answer
@@ -989,6 +993,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				utils.LogError(h.Logger, nil, "matched mock is nil", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				errCh <- errors.New("matched mock is nil")
 				return
+			}
+
+			// Emit the deterministic header-excusal audit trail ONCE for the
+			// single winning mock (never during candidate evaluation), queued
+			// before writing the response to the client so the test's read
+			// never races the answer.
+			if envrewrite.Active(reqCtx) {
+				if excusals := h.collectWinningHeaderExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On() || how.strictBg); len(excusals) > 0 {
+					reportHeaderExcusals(reqCtx, input, stub, excusals, call)
+				}
 			}
 
 			// A once series' first recording begins its chain on this

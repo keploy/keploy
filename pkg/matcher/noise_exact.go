@@ -3,6 +3,8 @@ package matcher
 import (
 	"slices"
 	"strings"
+
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 const ExactKeyPrefix = "\x00."
@@ -63,14 +65,24 @@ func headerKeyCovers(nameLower, key string) bool {
 
 func HeaderNoiseEntry(name string, noise map[string][]string) (key string, patterns []string, ok bool) {
 	nameLower := strings.ToLower(name)
+	protected := models.IsProtectedHeader(nameLower)
 	var keys [2]string
 	var found [2]bool
-	for k := range noise {
+	for k, pats := range noise {
 		if !headerKeyCovers(nameLower, k) {
 			continue
 		}
+		isExactPrefix := strings.HasPrefix(k, ExactKeyPrefix)
+		// Hard-deny substring-only regex pattern noise from shadowing a
+		// protected header (e.g., a learned pattern keyed "key", "token", or
+		// "x-id" must never excuse X-Api-Key, X-Auth-Token, or
+		// X-Idempotency-Key). User-stored unconditional (blank) entries and
+		// exact-name entries (including ExactKey) are preserved.
+		if protected && !isExactPrefix && len(pats) > 0 && strings.ToLower(k) != nameLower {
+			continue
+		}
 		i := 0
-		if strings.HasPrefix(k, ExactKeyPrefix) {
+		if isExactPrefix {
 			i = 1
 		}
 		if !found[i] || len(k) > len(keys[i]) || (len(k) == len(keys[i]) && k < keys[i]) {
