@@ -1178,27 +1178,6 @@ func isPlainNowClock(m *models.Mock, bindPlace string, clock []models.ClockRead,
 	return true
 }
 
-// noteServedHTTP records canonical v4 UUID literals from served HTTP responses
-// onto the active variables.Table so a subsequent fresh uuid4 variable cannot
-// reuse an existing entity id the replay itself served earlier.
-func noteServedHTTP(mockDb integrations.MockMemDb, m *models.Mock) {
-	if m == nil || m.Spec.HTTPResp == nil || mockDb == nil {
-		return
-	}
-	t := variableTable(mockDb)
-	if t == nil {
-		return
-	}
-	if m.Spec.HTTPResp.Body != "" {
-		t.NoteServedUUIDs(m.Name, m.Spec.HTTPResp.Body)
-	}
-	for _, v := range m.Spec.HTTPResp.Header {
-		if len(v) >= 36 {
-			t.NoteServedUUIDs(m.Name, v)
-		}
-	}
-}
-
 // mintedFormatProblem builds a secret-safe varProblem when an auto-learned
 // freshly minted variable (Format != "") fails replay shape or freshness checks.
 func mintedFormatProblem(mock string, d varDecl, live string, with variables.Binding) *varProblem {
@@ -1662,9 +1641,17 @@ func (h *HTTP) serveVariablesBy(hit *varHit, mockDb integrations.MockMemDb, cons
 		}
 	}
 	if bad, with, stale, ok := hit.table.BindAll(hit.gen, hit.binds); !ok {
+		sameMintedVal := with.Value == bad.Value
+		if !sameMintedVal {
+			if cw, okW := models.CanonicalUUIDv4(with.Value); okW {
+				if cb, okB := models.CanonicalUUIDv4(bad.Value); okB && cw == cb {
+					sameMintedVal = true
+				}
+			}
+		}
 		nonRaceMinted := (bad.Minted != nil || bad.Format != "") &&
 			(with.Name == "" || with.Name == "served-uuid" ||
-				(with.Value == bad.Value && (with.Given || with.Minted != nil || with.Format != "")))
+				(sameMintedVal && (with.Given || with.Minted != nil || with.Format != "")))
 		if !stale && (hit.read(with) || nonRaceMinted) {
 			// Not another connection's bind meanwhile: the check passed
 			// over a binding the table refuses it beside, or over a minted
@@ -1673,13 +1660,32 @@ func (h *HTTP) serveVariablesBy(hit *varHit, mockDb integrations.MockMemDb, cons
 			// Checking the call again would pass and be refused again, forever.
 			at, _ := variables.ParseAddress(bad.Place)
 			if nonRaceMinted {
+				wantFmt := bad.Format
+				if wantFmt == "" {
+					wantFmt = "minted"
+				}
+				if with.Name != "" {
+					p := &varProblem{
+						mock:     hit.mock.Name,
+						name:     bad.Name,
+						place:    bad.Place,
+						kind:     models.DiffKindVariable,
+						expected: "a fresh " + wantFmt + " value",
+						actual:   bad.Value,
+						next:     fmt.Sprintf("the application sent an invalid or reused %s value at %s: fix the application, or re-record the test if this value is no longer freshly minted", wantFmt, bad.Place),
+					}
+					if with.Mock != "" {
+						p.boundAt(with.Mock)
+					}
+					if with.Place == "served answer" {
+						return nil, p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, an id the replay served earlier in %s", bad.Name, wantFmt, bad.Place, hit.mock.Name, said{bad.Value, at.Place}, with.Mock), false, nil
+					}
+					return nil, p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, the value variable %s was bound to earlier in this run, at %s of %s", bad.Name, wantFmt, bad.Place, hit.mock.Name, said{bad.Value, at.Place}, with.Name, with.Place, with.Mock), false, nil
+				}
 				p := (&varProblem{
-					mock: hit.mock.Name, name: bad.Name, place: bad.Place, expected: "a fresh " + bad.Format + " value", actual: bad.Value,
+					mock: hit.mock.Name, name: bad.Name, place: bad.Place, expected: "a fresh " + wantFmt + " value", actual: bad.Value,
 					next: "the check of the call and its bind disagree, which is a keploy bug: report it with this test set",
 				}).say("this call binds minted variable %s at %s to %q, which the table refuses (%s), though the check of the call let it", bad.Name, bad.Place, said{bad.Value, at.Place}, variables.MintedWhy(bad, with))
-				if with.Mock != "" {
-					p.boundAt(with.Mock)
-				}
 				return nil, p, false, nil
 			}
 			// with holds bad's value (variables.TwoValues): both are the

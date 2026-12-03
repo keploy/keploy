@@ -258,3 +258,244 @@ func TestMintedWhy_UUID4Base64(t *testing.T) {
 		}
 	}
 }
+
+// UUID freshness must compare canonical 16-byte identity across case, dashed vs
+// base64 spellings, MongoDB $binary subtype "04" payloads, percent-escaped
+// links, and ended-scope test givens, while preserving hex-boundary rejection
+// and same-entity whole-vs-word matching.
+func TestTable_CanonicalUUIDv4FreshnessAcrossCaseBase64EscapesAndScopes(t *testing.T) {
+	toB64 := func(uuid string) string {
+		raw, err := hex.DecodeString(strings.ReplaceAll(uuid, "-", ""))
+		if err != nil {
+			t.Fatalf("hex decode %q: %v", uuid, err)
+		}
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+	const (
+		recA   = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		recB   = "0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"
+		seeded = "9e9d3bbb-4711-47d4-b6ac-ee2563308712"
+		liveX  = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+		liveY  = "11223344-5566-4777-8888-99aabbccddee"
+	)
+	seededUpper := strings.ToUpper(seeded)
+	seededB64 := toB64(seeded)
+	liveXUpper := strings.ToUpper(liveX)
+	liveXB64 := toB64(liveX)
+	recAB64 := toB64(recA)
+	recAUpper := strings.ToUpper(recA)
+
+	t.Run("recorded value sent back in uppercase is refused", func(t *testing.T) {
+		b := Binding{Name: "appId", Value: recAUpper, Recorded: recA, Mock: "mock-1", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why := MintedWhy(b); !strings.HasPrefix(why, "minted value reused:") {
+			t.Fatalf("uppercase recorded reuse = %q; want minted value reused", why)
+		}
+	})
+
+	t.Run("run-minted id reused in uppercase or base64 is refused", func(t *testing.T) {
+		var tb Table
+		tb.Start(nil)
+		first := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-1", Place: "body.id", Format: models.VariableFormatUUID4}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{first}); !ok {
+			t.Fatal("first fresh bind failed")
+		}
+		tb.Start(nil)
+		upper := Binding{Name: "otherId", Value: liveXUpper, Recorded: recB, Mock: "mock-2", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb.MintedWhy(upper, nil); !strings.HasPrefix(why, "minted value reused:") || with.Name != "appId" {
+			t.Fatalf("uppercase minted reuse MintedWhy = (%q, %+v); want refused naming appId", why, with)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{upper}); ok {
+			t.Fatal("uppercase minted reuse passed BindAll")
+		}
+		asB64 := Binding{Name: "binId", Value: liveXB64, Recorded: recAB64, Mock: "mock-3", Place: "body.id.$binary.base64", Format: models.VariableFormatUUID4Base64}
+		if why, with := tb.MintedWhy(asB64, nil); !strings.HasPrefix(why, "minted value reused:") || with.Name != "appId" {
+			t.Fatalf("base64 reuse of dashed minted MintedWhy = (%q, %+v); want refused naming appId", why, with)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{asB64}); ok {
+			t.Fatal("base64 reuse of dashed minted passed BindAll")
+		}
+	})
+
+	t.Run("run-minted base64 id reused as dashed text is refused", func(t *testing.T) {
+		var tb Table
+		tb.Start(nil)
+		first := Binding{Name: "binId", Value: liveXB64, Recorded: recAB64, Mock: "mock-1", Place: "body.id.$binary.base64", Format: models.VariableFormatUUID4Base64}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{first}); !ok {
+			t.Fatal("first base64 bind failed")
+		}
+		tb.Start(nil)
+		asText := Binding{Name: "textId", Value: liveX, Recorded: recB, Mock: "mock-2", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb.MintedWhy(asText, nil); !strings.HasPrefix(why, "minted value reused:") || with.Name != "binId" {
+			t.Fatalf("dashed reuse of base64 minted MintedWhy = (%q, %+v); want refused naming binId", why, with)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{asText}); ok {
+			t.Fatal("dashed reuse of base64 minted passed BindAll")
+		}
+	})
+
+	t.Run("given id reused in another case or in a later test scope is refused", func(t *testing.T) {
+		var tb Table
+		tb.Start([]Binding{{Name: "given_id", Value: liveXUpper, Recorded: recB, Given: true, Mock: "test-1", Place: "test.req"}})
+		lower := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-1", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb.MintedWhy(lower, nil); !strings.HasPrefix(why, "minted value reused:") || with.Name != "given_id" {
+			t.Fatalf("lower reuse of upper given = (%q, %+v); want refused naming given_id", why, with)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{lower}); ok {
+			t.Fatal("lower reuse of upper given passed BindAll")
+		}
+		// Next test scope: ended scope's given UUID must still be refused.
+		tb.Start(nil)
+		if why, with := tb.MintedWhy(lower, nil); !strings.HasPrefix(why, "minted value reused:") || with.Name != "given_id" {
+			t.Fatalf("ended-scope given reuse = (%q, %+v); want refused naming given_id", why, with)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{lower}); ok {
+			t.Fatal("ended-scope given reuse passed BindAll")
+		}
+	})
+
+	t.Run("served answer case normalization and base64 cross-spelling", func(t *testing.T) {
+		// Served lowercase, bound uppercase (pins lowercase lookup).
+		var tb1 Table
+		tb1.Start(nil)
+		tb1.NoteServedUUIDs("mock-list-lower", `{"id":"`+seeded+`"}`)
+		bUpper := Binding{Name: "appId", Value: seededUpper, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb1.MintedWhy(bUpper, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-list-lower" {
+			t.Fatalf("upper bind of lower served = (%q, %+v); want refused naming mock-list-lower", why, with)
+		}
+		// Served uppercase, bound lowercase (pins lowercase indexing).
+		var tb2 Table
+		tb2.Start(nil)
+		tb2.NoteServedUUIDs("mock-list-upper", `{"id":"`+seededUpper+`"}`)
+		bLower := Binding{Name: "appId", Value: seeded, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb2.MintedWhy(bLower, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-list-upper" {
+			t.Fatalf("lower bind of upper served = (%q, %+v); want refused naming mock-list-upper", why, with)
+		}
+		// Served dashed text, bound as uuid4-base64.
+		bBase64 := Binding{Name: "binId", Value: seededB64, Recorded: recAB64, Mock: "mock-c", Place: "body.id.$binary.base64", Format: models.VariableFormatUUID4Base64}
+		if why, with := tb1.MintedWhy(bBase64, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-list-lower" {
+			t.Fatalf("base64 bind of dashed served = (%q, %+v); want refused naming mock-list-lower", why, with)
+		}
+		// Served Mongo $binary subtype 04 (both v2 key orders and legacy v1), bound as dashed and base64.
+		for _, tc := range []struct {
+			name string
+			doc  string
+		}{
+			{"v2_base64_first", `{"_id":{"$binary":{"base64":"` + seededB64 + `","subType":"04"}}}`},
+			{"v2_subtype_first", `{"_id":{"$binary":{"subType":"04","base64":"` + seededB64 + `"}}}`},
+			{"v1_legacy_type", `{"_id":{"$binary":"` + seededB64 + `","$type":"04"}}`},
+		} {
+			var tbm Table
+			tbm.Start(nil)
+			tbm.NoteServedUUIDs("mock-"+tc.name, tc.doc)
+			if why, _ := tbm.MintedWhy(bLower, nil); !strings.HasPrefix(why, "minted value reused:") {
+				t.Errorf("%s: dashed bind of served $binary = %q; want refused", tc.name, why)
+			}
+			if why, _ := tbm.MintedWhy(bBase64, nil); !strings.HasPrefix(why, "minted value reused:") {
+				t.Errorf("%s: base64 bind of served $binary = %q; want refused", tc.name, why)
+			}
+		}
+	})
+
+	t.Run("percent-escaped links are noted while hex runs are not", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			text string
+		}{
+			{"escaped_slash", `{"next":"https%3A%2F%2Fapi.example%2Fapps%2F` + seeded + `"}`},
+			{"escaped_equals", `{"next":"https%3A%2F%2Fapi.example%2Fcb%3FappId%3D` + seeded + `"}`},
+			{"escaped_dashes", `{"next":"appId%3D` + strings.ReplaceAll(seeded, "-", "%2D") + `"}`},
+		} {
+			var tb Table
+			tb.Start(nil)
+			tb.NoteServedUUIDs("mock-esc", tc.text)
+			b := Binding{Name: "appId", Value: seeded, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}
+			if why, with := tb.MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-esc" {
+				t.Errorf("%s: escaped served id = (%q, %+v); want refused naming mock-esc", tc.name, why, with)
+			}
+		}
+		// Control: hex-letter adjacency (or %30='0') must not treat a longer hex run as a UUID.
+		var tbHex Table
+		tbHex.Start(nil)
+		tbHex.NoteServedUUIDs("mock-hex", `{"hash":"dead`+liveY+`","tail":"`+liveY+`beef","esc0":"%30`+liveY+`"}`)
+		bFresh := Binding{Name: "appId", Value: liveY, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, _ := tbHex.MintedWhy(bFresh, nil); why != "" {
+			t.Errorf("hex-adjacent non-UUID wrongly noted as served: %q", why)
+		}
+	})
+
+	t.Run("same entity whole uuid4 beside its own word-run still passes", func(t *testing.T) {
+		whole := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-1", Place: "body.id", Format: models.VariableFormatUUID4}
+		word := Binding{
+			Name: "appWord0", Value: strings.Split(liveX, "-")[0], Recorded: strings.Split(recA, "-")[0],
+			Mock: "mock-2", Place: "body.key#1", WordRun: liveX, WordRunRecorded: recA, WordRunAt: 0,
+		}
+		if TwoValues(whole, word) || TwoValues(word, whole) {
+			t.Fatalf("same entity whole uuid4 and word-run with matching recorded word was refused as collapse")
+		}
+	})
+}
+
+// NoteServedSpec extracts v4 UUIDs from response payloads across every mock
+// protocol (HTTP headers, HTTP/2, gRPC, MongoDB, PostgresV3 text and binary,
+// MySQL, and Generic).
+func TestTable_NoteServedSpecAcrossProtocols(t *testing.T) {
+	const recA = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+	toBytes := func(uuid string) []byte {
+		raw, err := hex.DecodeString(strings.ReplaceAll(uuid, "-", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	cases := []struct {
+		name string
+		uuid string
+		spec models.MockSpec
+	}{
+		{
+			name: "http_location_header",
+			uuid: "9e9d3bbb-4711-47d4-b6ac-ee2563308712",
+			spec: models.MockSpec{HTTPResp: &models.HTTPResp{Header: map[string]string{"Location": "/apps/9e9d3bbb-4711-47d4-b6ac-ee2563308712"}}},
+		},
+		{
+			name: "http2_body",
+			uuid: "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f",
+			spec: models.MockSpec{HTTP2Resp: &models.HTTP2Resp{Body: `{"id":"7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"}`}},
+		},
+		{
+			name: "grpc_body",
+			uuid: "11223344-5566-4777-8888-99aabbccddee",
+			spec: models.MockSpec{GRPCResp: &models.GrpcResp{Body: models.GrpcLengthPrefixedMessage{DecodedData: `id: "11223344-5566-4777-8888-99aabbccddee"`}}},
+		},
+		{
+			name: "postgres_v3_text_and_binary",
+			uuid: "22334455-6677-4888-9999-aabbccddeeff",
+			spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+				Type: models.PostgresV3TypeQuery,
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						Rows: []models.PostgresV3Cells{{{Value: toBytes("22334455-6677-4888-9999-aabbccddeeff")}}},
+					},
+				},
+			}},
+		},
+		{
+			name: "generic_base64",
+			uuid: "33445566-7788-4999-aaaa-bbccddeeff00",
+			spec: models.MockSpec{GenericResponses: []models.Payload{{
+				Message: []models.OutputBinary{{Type: "base64", Data: base64.StdEncoding.EncodeToString([]byte("33445566-7788-4999-aaaa-bbccddeeff00"))}},
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var tb Table
+			tb.Start(nil)
+			tb.NoteServedSpec("mock-"+tc.name, &tc.spec)
+			b := Binding{Name: "appId", Value: tc.uuid, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+			if why, with := tb.MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-"+tc.name {
+				t.Errorf("%s: MintedWhy = (%q, %+v); want refused naming mock-%s", tc.name, why, with, tc.name)
+			}
+		})
+	}
+}

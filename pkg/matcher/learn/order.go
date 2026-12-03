@@ -717,9 +717,12 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 		return Decision{}, false
 	}
 	// Fresh whole UUID: verify no earlier place holds either high-entropy
-	// word (32-bit word 0 or 48-bit word 4) in R or F.
+	// word (32-bit word 0 or 48-bit word 4) or the dashless 32-hex form in R
+	// or F.
 	oh := dc.held()
-	for _, pair := range [2][2]string{{rec[0:8], live[0:8]}, {rec[24:36], live[24:36]}} {
+	recDashless := strings.ReplaceAll(rec, "-", "")
+	liveDashless := strings.ReplaceAll(live, "-", "")
+	for _, pair := range [3][2]string{{rec[0:8], live[0:8]}, {rec[24:36], live[24:36]}, {recDashless, liveDashless}} {
 		r, l := pair[0], pair[1]
 		if slices.ContainsFunc(dc.ps, func(p evPlace) bool {
 			return evHolds(p.t.rec, r) || evHolds(p.t.live, l) ||
