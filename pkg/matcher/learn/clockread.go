@@ -877,6 +877,16 @@ func CheckClockReadForm(path string, o models.ClockOffset, live Leaf, s Span, kn
 	if o.Form != "" {
 		learned = path + " was learned as a time written as " + o.Forms()
 	}
+	if o.Claim != "" {
+		if live.Type != String {
+			return false, learned + ", and the value this call carries is not a JWT string: it changed"
+		}
+		cl, ok := claimLeafOf(live.Value, o.Claim)
+		if !ok {
+			return false, learned + ", and the JWT this call carries holds no single " + o.Claim + " claim: it changed"
+		}
+		o.Claim, live = "", cl
+	}
 	if !o.Word.IsZero() {
 		word, why := wordIn(o.Word, live)
 		if why != "" {

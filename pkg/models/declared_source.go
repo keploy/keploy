@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,12 @@ func (s DeclaredSource) Check() error {
 	}
 	switch s.Kind {
 	case DeclaredSourceClock:
+		if strings.Contains(s.Field, "|") {
+			parent, claim, isJWT := splitDeclaredJWTClaim(s.Field)
+			if !isJWT || parent == "" || claim == "" || strings.Contains(parent, "|") || strings.ContainsAny(claim, "|#\\") {
+				return fmt.Errorf("rule %s declares %s with an invalid JWT claim path", s.Rule, s.Field)
+			}
+		}
 		var c ClockOffset // none: no cut
 		if s.Clock != nil {
 			c = *s.Clock
@@ -68,6 +75,9 @@ func (s DeclaredSource) Check() error {
 			return fmt.Errorf("rule %s declares %s a read of the clock with a minted form", s.Rule, s.Field)
 		}
 	case DeclaredSourceMinted:
+		if strings.Contains(s.Field, "|") {
+			return fmt.Errorf("rule %s declares %s minted on a part of a value", s.Rule, s.Field)
+		}
 		if s.Clock != nil {
 			return fmt.Errorf("rule %s declares %s minted with a clock range", s.Rule, s.Field)
 		}
@@ -87,6 +97,7 @@ func (s DeclaredSource) Check() error {
 // field's source to their order.
 func CheckSources(sources []DeclaredSource) error {
 	fields := make(map[string]string, len(sources))
+	claimParents := make(map[string]string)
 	for _, s := range sources {
 		if err := s.Check(); err != nil {
 			return err
@@ -94,7 +105,25 @@ func CheckSources(sources []DeclaredSource) error {
 		if other, ok := fields[s.Field]; ok {
 			return fmt.Errorf("rules %s and %s both declare the source of %s", other, s.Rule, s.Field)
 		}
+		if parent, _, isJWT := splitDeclaredJWTClaim(s.Field); isJWT {
+			if other, ok := fields[parent]; ok {
+				return fmt.Errorf("rules %s and %s declare both %s and a JWT claim inside it (%s)", other, s.Rule, parent, s.Field)
+			}
+			if _, ok := claimParents[parent]; !ok {
+				claimParents[parent] = s.Rule
+			}
+		} else if other, ok := claimParents[s.Field]; ok {
+			return fmt.Errorf("rules %s and %s declare both %s and a JWT claim inside it", s.Rule, other, s.Field)
+		}
 		fields[s.Field] = s.Rule
 	}
 	return nil
+}
+
+func splitDeclaredJWTClaim(field string) (parent, claim string, isJWT bool) {
+	i := strings.Index(field, "|jwt.")
+	if i < 0 {
+		return "", "", false
+	}
+	return field[:i], field[i+len("|jwt."):], true
 }

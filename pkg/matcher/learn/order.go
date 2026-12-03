@@ -2448,6 +2448,9 @@ func (dc *decider) namedIn(spans []instant, m moment, by func(h, m moment) bool)
 func (dc *decider) instant(path string, at variables.Address, n int, c changedInstant) Decision {
 	dc.readClock = false
 	src, declared := dc.source(path)
+	if (!declared || src.Kind != SourceClock) && c.claim != "" {
+		src, declared = dc.source(ClaimClockKey(path, c.claim))
+	}
 	declared = declared && src.Kind == SourceClock
 	d := dc.instantLearned(path, at, n, &c, src, declared)
 	if declared {
@@ -3422,7 +3425,15 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 		lay := models.ClockOffset{Layout: clockTextLayout(r)}.MeetLayout(clockTextLayout(l))
 		apart := lay == "" || lay == models.LayoutApart
 		if c.noWord != "" {
-			if form, formF := dc.claimForm(path, c); form != "" {
+			if off.Claim != "" && off.Claim == c.claim {
+				if !dc.in.Caps.ClaimByForm {
+					return dc.cannotCheck(path, at, n, r, l, "a replay checks a clock read inside a text only as one word of the text as recorded, and "+c.noWord)
+				}
+				if apart {
+					return dc.cannotCheck(path, at, n, r, l, "its two runs write it in different layouts")
+				}
+				off.Layout = lay
+			} else if form, formF := dc.claimForm(path, c); form != "" {
 				// The time default checks a time in a claim of a token the
 				// application signed by its form alone, at that claim: its
 				// claim's forms say how a run writes it, so one its two runs
@@ -3436,15 +3447,18 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 				off.Why = d.Line
 				d.Clock = &off
 				return d
+			} else {
+				if apart {
+					return dc.cannotCheck(path, at, n, r, l, "its two runs write it in different layouts")
+				}
+				return dc.cannotCheck(path, at, n, r, l, "a replay checks a clock read inside a text only as one word of the text as recorded, and "+c.noWord)
 			}
+		} else {
+			if apart {
+				return dc.cannotCheck(path, at, n, r, l, "its two runs write it in different layouts")
+			}
+			off.Layout, off.Word = lay, c.word
 		}
-		if apart {
-			return dc.cannotCheck(path, at, n, r, l, "its two runs write it in different layouts")
-		}
-		if c.noWord != "" {
-			return dc.cannotCheck(path, at, n, r, l, "a replay checks a clock read inside a text only as one word of the text as recorded, and "+c.noWord)
-		}
-		off.Layout, off.Word = lay, c.word
 	} else if off.Layout == "" {
 		off.Layout = models.LayoutTyped
 	}

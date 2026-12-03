@@ -192,6 +192,205 @@ func readInSpan(l Leaf, s Span) bool {
 	return at.Add(res).After(s.From) && !at.After(s.To)
 }
 
+// claimLeafOf extracts the single scalar (string or number) claim named claim
+// from token, a JWT. ok is false if token is not a JWT, lacks claim, holds
+// duplicate claim keys, or holds a non-scalar claim value.
+func claimLeafOf(token, claim string) (Leaf, bool) {
+	raw, ok := claimRawOf(token, claim)
+	if !ok {
+		return Leaf{}, false
+	}
+	return claimLeaf(json.RawMessage(raw))
+}
+
+// HasJWTClaimScalar reports whether token is a JWT whose payload holds a
+// single scalar (string or number) claim named claim.
+func HasJWTClaimScalar(token, claim string) bool {
+	if claim == "" || strings.ContainsAny(claim, "|#\\") {
+		return false
+	}
+	_, ok := claimLeafOf(token, claim)
+	return ok
+}
+
+// CheckClaimsClock verifies live, a replay call's value at path whose recorded
+// value rec is a JWT with learned or declared claim clock checks offs:
+//   - each form-checked entry (o.Form != "") requires timeForm and HoldsClaimByForm;
+//   - each range-checked entry (o.Form == "", from a declared kind: clock rule)
+//     requires checkClock to accept it against the call's span (fail closed when
+//     checkClock is nil);
+//   - with every checked claim's recorded JSON written back, live's header and
+//     payload must match rec byte for byte, and live's signature must match
+//     variables.SignatureForm(recSig, liveSig).
+func CheckClaimsClock(path string, offs []models.ClockOffset, rec, live string, checkClock func(shape string, o models.ClockOffset, live Leaf) (bool, string), timeForm bool) (bool, string) {
+	if len(offs) == 0 {
+		return false, "no time was learned in a claim of the JWT"
+	}
+	put := live
+	for _, o := range offs {
+		if o.Form != "" {
+			if !timeForm {
+				return false, "the times in the claims of its JWT were learned under the time default, checked by their form alone; re-record with mock.times: strict to check their range"
+			}
+			if !HoldsClaimByForm(o, live, timeForm) {
+				return false, "its JWT's " + o.Claim + " claim was learned as a time written as " + o.Forms() + ", and this call's is " + formWhy(ClaimTimeForm(live, o.Claim)) + ": it changed"
+			}
+		} else {
+			if checkClock == nil {
+				return false, "keploy cannot tell the application's clock at this call to check its JWT's " + o.Claim + " claim"
+			}
+			if ok, why := checkClock(ClaimClockKey(path, o.Claim), o, Leaf{Type: String, Value: live}); !ok {
+				return false, why
+			}
+		}
+		raw, ok := claimRawOf(rec, o.Claim)
+		if !ok {
+			return false, "the recorded JWT holds no one " + o.Claim + " claim"
+		}
+		if put, ok = claimPutBack(put, o.Claim, raw); !ok {
+			return false, "this call's JWT holds no one " + o.Claim + " claim"
+		}
+	}
+	rp, lp := strings.Split(rec, "."), strings.Split(put, ".")
+	switch {
+	case len(rp) != 3 || len(lp) != 3 || rp[0] != lp[0] || rp[1] != lp[1]:
+		return false, "its JWT differs from the recorded one outside the times learned in its claims: its header or another claim changed"
+	case !variables.SignatureForm(rp[2], lp[2]):
+		return false, "its JWT's signature is not of the recorded one's form (base64url of its length)"
+	}
+	return true, ""
+}
+
+// DeclaredClaimClockLearned decides ln, a drifted HTTP body leaf, when one or
+// more declared kind: clock sources name JWT claims inside ln.Recorded.Path
+// ("<leaf>|jwt.<claim>"). Returns (nil, false) when no declared claim clock
+// targets ln.Recorded.Path or when ln already has a non-settleable whole-leaf
+// outcome (such as a whole-token variable bind or echo). Otherwise fails closed
+// with KindUnaccounted whenever the leaf is not a JWT, any declared claim is
+// missing, duplicate, non-instant, in differing layouts, or outside its
+// declared range in either run, or any undeclared non-time claim / header /
+// signature form differs.
+func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *Window, timeForm bool) ([]Learned, bool) {
+	if len(sources) == 0 || models.CheckSources(sources) != nil {
+		return nil, false
+	}
+	r, l := ln.Recorded, ln.Live
+	if r.Path == "" || strings.Contains(r.Path, "|") || !strings.HasPrefix(r.Path, "body.") {
+		return nil, false
+	}
+	type claimRule struct {
+		claim string
+		src   models.DeclaredSource
+	}
+	var rules []claimRule
+	for _, s := range sources {
+		if s.Kind != models.DeclaredSourceClock {
+			continue
+		}
+		leafPlace, claim, isClaim := ParseClockClaimField(s.Field)
+		if !isClaim {
+			continue
+		}
+		p, err := variables.Parse(leafPlace)
+		if err != nil || p.Part != variables.PartBody {
+			continue
+		}
+		if leaf, ok := placeLeafPath(p); ok && leaf == r.Path {
+			rules = append(rules, claimRule{claim: claim, src: s})
+		}
+	}
+	if len(rules) == 0 {
+		return nil, false
+	}
+	settles := ln.Kind == KindNoise ||
+		ln.Kind == KindVariable && ln.From.Echo ||
+		ln.Kind == KindUnaccounted && (unreadHeld(ln) || ln.sourceWhy != "" && ln.sourceWhy == ln.Why || ln.unreadWhy != "" && ln.unreadWhy == ln.Why)
+	if !settles {
+		return nil, false
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].claim < rules[j].claim })
+	refuse := func(why string) ([]Learned, bool) {
+		return []Learned{{Kind: KindUnaccounted, Recorded: r, Live: l, Why: why}}, true
+	}
+	if r.Type != String || l.Type != String {
+		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares a JWT claim clock at " + r.Path + ", and a run's value is not a string")
+	}
+	_, rc, okR := jwtClaims(r.Value)
+	_, lc, okL := jwtClaims(l.Value)
+	if !okR || !okL {
+		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares a JWT claim clock at " + r.Path + ", and a run's value is not a valid JWT")
+	}
+	covered := make(map[string]bool, len(rules))
+	out := make([]Learned, 0, len(rules))
+	offs := make([]models.ClockOffset, 0, len(rules))
+	for _, cr := range rules {
+		key := ClaimClockKey(r.Path, cr.claim)
+		rl, okRL := claimLeafOf(r.Value, cr.claim)
+		ll, okLL := claimLeafOf(l.Value, cr.claim)
+		if !okRL || !okLL {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and a run's JWT holds no single scalar " + cr.claim + " claim")
+		}
+		off, okOff := declaredOffset(*cr.src.Clock)
+		if !okOff {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " with a range keploy does not check")
+		}
+		if w == nil {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and keploy knows no span of the call")
+		}
+		if !isInstant(rl) || !isInstant(ll) {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and keploy reads no moment in its value in a run")
+		}
+		lay := models.ClockOffset{Layout: leafLayout(rl)}.MeetLayout(leafLayout(ll))
+		if lay == "" || lay == models.LayoutApart {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and its two runs write it in different layouts")
+		}
+		off.Layout, off.Claim = lay, cr.claim
+		if recHeld, recNo := CheckClockRead(key, off, r, w.Rec, true); !recHeld {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and the recorded value is no such read: " + recNo)
+		}
+		if liveHeld, liveNo := CheckClockRead(key, off, l, w.F, true); !liveHeld {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and round F's value is no such read: " + liveNo)
+		}
+		off.Why = "keploy.yml's rule " + cr.src.Rule + " declares " + r.Path + "'s JWT " + cr.claim + " claim a read of the clock, and both runs' values are such reads in the call's span"
+		covered[cr.claim] = true
+		offs = append(offs, off)
+		rl.Path, ll.Path = key, key
+		read := off
+		out = append(out, Learned{Kind: KindClockRead, Recorded: rl, Live: ll, Read: &read})
+	}
+	var extra []string
+	for c, rv := range rc {
+		if covered[c] || sameJSON(rv, lc[c]) {
+			continue
+		}
+		extra = append(extra, c)
+	}
+	sort.Strings(extra)
+	for _, c := range extra {
+		if !timeForm || strings.ContainsAny(c, "|#\\") {
+			return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares JWT claim clocks at " + r.Path + ", and undeclared claim " + c + " also changed")
+		}
+		rl, ll, form, formF, why := claimTime(c, rc[c], lc[c], w)
+		if why == "" {
+			return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares JWT claim clocks at " + r.Path + ", and undeclared non-time claim " + c + " also changed")
+		}
+		o := models.ClockOffset{Form: form, FormF: formF, Claim: c}
+		o.Why = r.Path + " holds a JWT whose " + c + " claim is a time (" + why + "), checked by its form alone (" + o.Forms() +
+			", keploy.yml's times setting at its default); the token's header and every other claim are checked as recorded, its signature by its form"
+		offs = append(offs, o)
+		rl.Path, ll.Path = ClaimClockKey(r.Path, c), ClaimClockKey(r.Path, c)
+		read := o
+		out = append(out, Learned{Kind: KindClockRead, Recorded: rl, Live: ll, Read: &read})
+	}
+	checkF := func(shape string, o models.ClockOffset, live Leaf) (bool, string) {
+		return CheckClockRead(shape, o, live, w.F, true)
+	}
+	if ok, why := CheckClaimsClock(r.Path, offs, r.Value, l.Value, checkF, timeForm); !ok {
+		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares JWT claim clocks at " + r.Path + ": " + why)
+	}
+	return out, true
+}
+
 // HoldsClaimsByForm reports whether live, the value a replay's call carries
 // at a leaf whose recorded value rec is a JWT with times learned in its
 // claims (os, each a models.ClockOffset with its Claim: ClaimTimesLearned),

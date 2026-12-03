@@ -18,6 +18,42 @@ import (
 // (models.CheckSources; the agent refuses a table that holds such): the
 // learn step then reads no source, as today. A path placeOf cannot name,
 // or names a place no source does, has none.
+// ParseClockClaimField parses field as a declared clock target naming a single
+// top-level JWT claim inside a body leaf ("<body-leaf>|jwt.<claim>"). ok is
+// true only when field parses as a whole-claim address on a body leaf with
+// exactly one jwt.<claim> step, a non-empty claim holding no '|', '#' or '\',
+// and no '|' in the parent leaf place.
+func ParseClockClaimField(field string) (leafPlace, claim string, ok bool) {
+	if !strings.Contains(field, "|") {
+		return "", "", false
+	}
+	a, err := variables.ParseAddress(field)
+	if err != nil || a.Place.Part != variables.PartBody || a.Word >= 0 || len(a.Steps) != 1 {
+		return "", "", false
+	}
+	c, isJWT := strings.CutPrefix(string(a.Steps[0]), string(variables.JWTClaim("")))
+	parent := a.Place.String()
+	if !isJWT || c == "" || strings.ContainsAny(c, "|#\\") || strings.Contains(parent, "|") {
+		return "", "", false
+	}
+	return parent, c, true
+}
+
+// splitClaimClockPath splits a ClaimClockKey ("<leaf>|jwt.<claim>") into its
+// leaf path and claim name. ok is false for any other path.
+func splitClaimClockPath(path string) (leaf, claim string, ok bool) {
+	i := strings.Index(path, "|"+string(variables.JWTClaim("")))
+	if i <= 0 {
+		return "", "", false
+	}
+	leaf = path[:i]
+	claim = path[i+1+len(variables.JWTClaim("")):]
+	if claim == "" || strings.Contains(leaf, "|") || strings.ContainsAny(claim, "|#\\") {
+		return "", "", false
+	}
+	return leaf, claim, true
+}
+
 func DeclaredSources(sources []models.DeclaredSource, placeOf func(path string) (string, bool)) func(path string) (Source, bool) {
 	if len(sources) == 0 || placeOf == nil || models.CheckSources(sources) != nil {
 		return nil
@@ -27,12 +63,29 @@ func DeclaredSources(sources []models.DeclaredSource, placeOf func(path string) 
 		// CheckSources held: a clock source has its range, a minted one
 		// its form.
 		if s.Kind == models.DeclaredSourceClock {
-			by[s.Field] = Source{Kind: SourceClock, Rule: s.Rule, Clock: *cmp.Or(s.Clock, &models.ClockOffset{})}
+			key := s.Field
+			if leafPlace, claim, isClaim := ParseClockClaimField(s.Field); isClaim {
+				key = ClaimClockKey(leafPlace, claim)
+			} else if strings.Contains(s.Field, "|") {
+				return nil
+			}
+			by[key] = Source{Kind: SourceClock, Rule: s.Rule, Clock: *cmp.Or(s.Clock, &models.ClockOffset{})}
 		} else {
+			if strings.Contains(s.Field, "|") {
+				return nil
+			}
 			by[s.Field] = Source{Kind: SourceMinted, Rule: s.Rule, Minted: *cmp.Or(s.Minted, &models.MintedForm{})}
 		}
 	}
 	return func(path string) (Source, bool) {
+		if leaf, claim, isClaim := splitClaimClockPath(path); isClaim {
+			place, ok := placeOf(leaf)
+			if !ok {
+				return Source{}, false
+			}
+			src, ok := by[ClaimClockKey(place, claim)]
+			return src, ok
+		}
 		place, ok := placeOf(path)
 		if !ok {
 			return Source{}, false
@@ -66,12 +119,22 @@ func RangeNeverChecked(o models.ClockOffset) bool {
 func DeclaredBodySources(sources []models.DeclaredSource) func(path string) (Source, bool) {
 	fields := map[string]string{}
 	for _, s := range sources {
-		p, err := variables.Parse(s.Field)
+		raw := s.Field
+		if s.Kind == models.DeclaredSourceClock {
+			if leafPlace, _, isClaim := ParseClockClaimField(s.Field); isClaim {
+				raw = leafPlace
+			} else if strings.Contains(s.Field, "|") {
+				continue
+			}
+		} else if strings.Contains(s.Field, "|") {
+			continue
+		}
+		p, err := variables.Parse(raw)
 		if err != nil || p.Part != variables.PartBody {
 			continue
 		}
 		if leaf, ok := placeLeafPath(p); ok {
-			fields[leaf] = s.Field
+			fields[leaf] = raw
 		}
 	}
 	if len(fields) == 0 {
@@ -106,24 +169,37 @@ func DeclaredClocks(sources []models.DeclaredSource, learned map[string]models.C
 		if s.Kind != models.DeclaredSourceClock {
 			continue
 		}
-		p, err := variables.Parse(s.Field)
+		raw, claim := s.Field, ""
+		if leafPlace, c, isClaim := ParseClockClaimField(s.Field); isClaim {
+			raw, claim = leafPlace, c
+		} else if strings.Contains(s.Field, "|") {
+			continue
+		}
+		p, err := variables.Parse(raw)
 		if err != nil || p.Part != variables.PartBody {
 			continue
 		}
 		leaf, _ := placeLeafPath(p) // every body place has one
-		if _, has := learned[leaf]; has {
+		key := leaf
+		if claim != "" {
+			key = ClaimClockKey(leaf, claim)
+		}
+		if _, has := learned[key]; has {
 			continue
 		}
 		// CheckSources held each clock source's range: a cut above zero,
 		// its min at most its max (models.DeclaredSource.Check).
 		off, _ := declaredOffset(*s.Clock)
+		if claim != "" {
+			off.Claim = claim
+		}
 		if out == nil {
 			out = make(map[string]models.ClockOffset, len(learned)+1)
 			for k, v := range learned {
 				out[k] = v
 			}
 		}
-		out[leaf] = off
+		out[key] = off
 	}
 	if out == nil {
 		return learned
@@ -177,6 +253,27 @@ func ReplayClocks(sources []models.DeclaredSource, learned map[string]models.Clo
 	}
 	for k, off := range out {
 		if _, has := learned[k]; has {
+			continue
+		}
+		if off.Claim != "" {
+			leafPath, okF := ClaimClockField(k, off)
+			if !okF || recorded == nil {
+				delete(out, k)
+				continue
+			}
+			parent, okP := recorded(leafPath)
+			var rec Leaf
+			okC := false
+			if okP && parent.Type == String {
+				rec, okC = claimLeafOf(parent.Value, off.Claim)
+			}
+			switch {
+			case !okC || !isInstant(rec) || RangeNeverChecked(off):
+				delete(out, k)
+			default:
+				off.Layout = leafLayout(rec)
+				out[k] = off
+			}
 			continue
 		}
 		var rec Leaf

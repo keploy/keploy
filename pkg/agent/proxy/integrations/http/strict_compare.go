@@ -253,6 +253,19 @@ type strictKnown struct {
 	// (background_mark.go), read as learned noise is (never bypassing
 	// type/shape, pattern guards, or declared clock rules); nil otherwise.
 	but map[string]bool
+	// checkClock verifies a range-checked clock read (including declared JWT
+	// claim clocks) against the live call's span. Set by strictDiffWith when
+	// k.clocks is non-empty.
+	checkClock func(shape string, o models.ClockOffset, live learn.Leaf) (bool, string)
+}
+
+func hasClaimClock(clocks map[string]models.ClockOffset, exact string) bool {
+	for p, o := range clocks {
+		if field, ok := learn.ClaimClockField(p, o); ok && field == exact {
+			return true
+		}
+	}
+	return false
 }
 
 // clocksOf is what the learn step learned of m as reads of the
@@ -309,9 +322,18 @@ func declaredClockFields(m *models.Mock, d declaredRules) map[string]models.Cloc
 // (k.declared) at which nothing was learned as a read of the clock
 // (k.clocks): no learned noise excuses its value.
 func (k strictKnown) noiseBarred(exact string) bool {
-	_, declared := k.declared[exact]
-	_, clock := k.clocks[exact]
-	return declared && !clock
+	if _, declared := k.declared[exact]; declared {
+		_, clock := k.clocks[exact]
+		return !clock
+	}
+	for p, o := range k.declared {
+		if field, ok := learn.ClaimClockField(p, o); ok && field == exact {
+			if _, clock := k.clocks[p]; !clock {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // clockBarredWhy is, for a field at exact (named shape) that keploy.yml's
@@ -327,6 +349,20 @@ func (k strictKnown) clockBarredWhy(exact, shape string) string {
 	if src := learn.DeclaredBodySources(k.n.sources(k.mock)); src != nil {
 		if s, ok := src(exact); ok {
 			return shape + " is named by keploy.yml's clock rule " + s.Rule + " with no clock check on this recording, so it is compared as recorded"
+		}
+		var claimKeys []string
+		for p, o := range k.declared {
+			if field, ok := learn.ClaimClockField(p, o); ok && field == exact {
+				if _, clock := k.clocks[p]; !clock {
+					claimKeys = append(claimKeys, p)
+				}
+			}
+		}
+		sort.Strings(claimKeys)
+		for _, p := range claimKeys {
+			if s, ok := src(p); ok {
+				return shape + " is named by keploy.yml's clock rule " + s.Rule + " with no clock check on this recording, so it is compared as recorded"
+			}
 		}
 	}
 	return ""
@@ -350,7 +386,7 @@ func (k strictKnown) learnedAt(exact, legacy string) bool {
 	if _, clock := k.clocks[exact]; clock {
 		return true
 	}
-	if k.noiseBarred(exact) {
+	if k.noiseBarred(exact) || hasClaimClock(k.clocks, exact) {
 		return false
 	}
 	return k.learnedNoiseAt(exact, legacy)
@@ -412,7 +448,7 @@ func (k strictKnown) claimsHeld(exact, rec, live string) (learned, held bool, wh
 	if len(cs) == 0 {
 		return false, false, ""
 	}
-	held, why = learn.HoldsClaimsByForm(cs, rec, live, k.n.timeForm)
+	held, why = learn.CheckClaimsClock(exact, cs, rec, live, k.checkClock, k.n.timeForm)
 	return true, held, why
 }
 
@@ -552,6 +588,9 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	}
 	strictDiffs.Add(1)
 	k := newStrictKnown(m, n, but)
+	if len(k.clocks) > 0 {
+		k.checkClock = k.clockChecker(ctx, input, m, bgSpans)
+	}
 	var out []strictField
 	if string(r.Method) != input.method {
 		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
@@ -569,10 +608,33 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
 	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody())...)
 	out = append(out, k.bodyDiffs(r, input)...)
-	if bgSpans != nil {
-		return append(out, k.clockDiffsIn(ctx, input, m, bgSpans)...)
+	if len(k.clocks) == 0 {
+		return out
 	}
-	return append(out, k.clockDiffs(ctx, input, m)...)
+	return append(out, k.clockDiffsBy(ctx, input, m, k.checkClock)...)
+}
+
+func (k strictKnown) clockChecker(ctx context.Context, input *req, m *models.Mock, bgSpans []learn.Span) func(shape string, o models.ClockOffset, live learn.Leaf) (bool, string) {
+	if bgSpans != nil {
+		return func(shape string, o models.ClockOffset, live learn.Leaf) (bool, string) {
+			if len(bgSpans) == 0 {
+				return learn.CheckClockReadForm(shape, o, live, learn.Span{}, false, k.n.timeForm)
+			}
+			var lastWhy string
+			for _, s := range bgSpans {
+				ok, why := learn.CheckClockReadForm(shape, o, live, s, true, k.n.timeForm)
+				if ok {
+					return true, ""
+				}
+				lastWhy = why
+			}
+			return false, lastWhy
+		}
+	}
+	span, known := learn.ClockSpanOf(ctx, input.arrived, m)
+	return func(shape string, o models.ClockOffset, live learn.Leaf) (bool, string) {
+		return learn.CheckClockReadForm(shape, o, live, span, known, k.n.timeForm)
+	}
 }
 
 // strictDiffOffRoute compares an off-route recording m against input for
@@ -687,15 +749,22 @@ func (k strictKnown) clockDiffsBy(ctx context.Context, input *req, m *models.Moc
 	rec := k.urlPathOf(recPath)
 	read := k.pathReadings(rec)
 	places := make([]string, 0, len(k.clocks))
+	var claimPlaces []string
 	for p, o := range k.clocks {
 		if _, claim := learn.ClaimClockField(p, o); claim {
-			// A time in a claim of a JWT: the walk checks its token
-			// (claimsHeld), no leaf here.
+			// Form-only JWT claim clocks are checked by the walk (claimsHeld).
+			// Range-checked declared claim clocks (o.Form == "") must also be
+			// verified here when the live token equals the recorded token
+			// verbatim (or is excused by k.but), so a stale JWT never slips by.
+			if o.Form == "" {
+				claimPlaces = append(claimPlaces, p)
+			}
 			continue
 		}
 		places = append(places, p)
 	}
 	sort.Strings(places)
+	sort.Strings(claimPlaces)
 	var out []strictField
 	for _, p := range places {
 		// The reason names the field as a failed test's reason does (its
@@ -716,6 +785,26 @@ func (k strictKnown) clockDiffsBy(ctx context.Context, input *req, m *models.Moc
 			}
 		}
 		if f.clock {
+			out = append(out, f)
+		}
+	}
+	for _, p := range claimPlaces {
+		o := k.clocks[p]
+		field, _ := learn.ClaimClockField(p, o)
+		recLeaf := recLeaves[field]
+		liveLeaf, carried := leaves[field]
+		if !carried || k.userNoiseAt(field, recLeaf, liveLeaf) {
+			continue
+		}
+		// Only check here when the walk did not run claimsHeld on a changed
+		// string (verbatim stale JWT or temporarily excused by k.but).
+		verbatim := recLeaf.Type == learn.String && liveLeaf.Type == learn.String && recLeaf.Value == liveLeaf.Value
+		if !verbatim && !k.but[field] {
+			continue
+		}
+		f := clockField(field)
+		if ok, why := check(learn.ClaimClockKey(f.shape, o.Claim), o, liveLeaf); !ok {
+			f.why, f.clock = why, true
 			out = append(out, f)
 		}
 	}

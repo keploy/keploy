@@ -63,11 +63,19 @@ func declaredOffset(o models.ClockOffset) (models.ClockOffset, bool) {
 // refuses if the call's own answer echoes the moment.
 func (dc *decider) declaredClock(path string, at variables.Address, n int, c changedInstant, src Source, d Decision) Decision {
 	switch {
-	case d.Outcome == OutcomeValue || d.Outcome == OutcomeClock:
+	case d.Outcome == OutcomeValue:
 		return d
+	case d.Outcome == OutcomeClock:
+		if c.claim == "" || d.Clock == nil || d.Clock.Form == "" {
+			return d
+		}
+		// Under TimeForm, instantLearned emits a form-only claim clock; when a
+		// clock rule explicitly declares this JWT claim, enforce the declared
+		// range instead of relaxing to form-only.
 	case d.Refusal != nil && !clockSettles[d.Refusal.Kind]:
 		settleable := d.Refusal.Kind == RefusalCannotCheck || d.Refusal.Kind == RefusalNoClockRead
-		if !settleable || !dc.declaredClockDropOK(path, src, c) {
+		claimCannotCheck := c.claim != "" && d.Refusal.Kind == RefusalCannotCheck && declaredClockComparable(src, dc.in.Window)
+		if !settleable || !claimCannotCheck && !dc.declaredClockDropOK(path, src, c) {
 			return d
 		}
 	}
@@ -81,6 +89,9 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 		return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and keploy knows no span of the call", nil, dc.fieldNoise(path))
 	case c.rm == nil || c.lm == nil:
 		return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and keploy reads no moment in its value in a run (a number it matches by its text alone)", nil, dc.fieldNoise(path))
+	}
+	if c.claim != "" {
+		off.Claim = c.claim
 	}
 	cd := dc.clock(path, at, n, c, off, why, false)
 	if cd.Outcome != OutcomeClock {
@@ -120,6 +131,9 @@ func (dc *decider) declaredClockHolds(path string, src Source, c changedInstant)
 		off.Layout = lay
 	} else {
 		off.Layout = models.LayoutTyped
+	}
+	if c.claim != "" {
+		off.Claim = c.claim
 	}
 	recOK, _ := CheckClockRead(path, off, dc.in.Rec.Leaves[path], w.Rec, true)
 	if !recOK {

@@ -484,22 +484,28 @@ func declaredClocksOf(learned []learn.Learned, sources func(mock string) []model
 	if sources == nil {
 		return learned
 	}
-	src := learn.DeclaredBodySources(sources(m.Name))
+	raw := sources(m.Name)
+	src := learn.DeclaredBodySources(raw)
 	if src == nil {
 		return learned
 	}
-	for i, l := range learned {
-		s, ok := src(l.Recorded.Path)
-		if !ok {
+	out := make([]learn.Learned, 0, len(learned))
+	for _, l := range learned {
+		if s, ok := src(l.Recorded.Path); ok {
+			if timeForm || len(learn.Echoes(drifts, l.Recorded, answered)) == 0 {
+				out = append(out, learn.DeclaredClockLearned(l, s, w, timeForm))
+			} else {
+				out = append(out, learn.DeclaredClockStrictEchoRefusal(l, s, w))
+			}
 			continue
 		}
-		if timeForm || len(learn.Echoes(drifts, l.Recorded, answered)) == 0 {
-			learned[i] = learn.DeclaredClockLearned(l, s, w, timeForm)
-		} else {
-			learned[i] = learn.DeclaredClockStrictEchoRefusal(l, s, w)
+		if claims, ok := learn.DeclaredClaimClockLearned(l, raw, w, timeForm); ok {
+			out = append(out, claims...)
+			continue
 		}
+		out = append(out, l)
 	}
-	return learned
+	return out
 }
 
 // boundTimesOf is learned, the drifted leaves of a call paired with m, each
@@ -591,7 +597,9 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 	// noise learned there excuses a value its patterns refuse.
 	_, guarded := k.n.userPatterns(ref.Noise)
 	_, clock := k.clocks[ref.Path]
+	clock = clock || hasClaimClock(k.clocks, ref.Path)
 	_, declared := k.declared[ref.Path]
+	declared = declared || hasClaimClock(k.declared, ref.Path)
 	if !guarded && !clock && !declared && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
 		return true, true
 	}
