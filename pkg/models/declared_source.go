@@ -57,7 +57,7 @@ func (s DeclaredSource) Check() error {
 	case DeclaredSourceClock:
 		if strings.Contains(s.Field, "|") {
 			parent, claim, isJWT := splitDeclaredJWTClaim(s.Field)
-			if !isJWT || parent == "" || claim == "" || strings.Contains(parent, "|") || strings.ContainsAny(claim, "|#\\") {
+			if !isJWT || !strings.HasPrefix(parent, "body.") || len(parent) <= len("body.") || claim == "" || strings.ContainsAny(parent, "|#") || strings.ContainsAny(claim, "|#\\") {
 				return fmt.Errorf("rule %s declares %s with an invalid JWT claim path", s.Rule, s.Field)
 			}
 		}

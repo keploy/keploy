@@ -193,9 +193,14 @@ func readInSpan(l Leaf, s Span) bool {
 }
 
 // claimLeafOf extracts the single scalar (string or number) claim named claim
-// from token, a JWT. ok is false if token is not a JWT, lacks claim, holds
-// duplicate claim keys, or holds a non-scalar claim value.
+// from token, a bare signed JWT (no scheme prefix). ok is false if token is
+// not a signed JWT, lacks claim, holds duplicate claim keys, or holds a
+// non-scalar claim value.
 func claimLeafOf(token, claim string) (Leaf, bool) {
+	d1 := strings.IndexByte(token, '.')
+	if d1 <= 0 || !ValidJWTHeader(token[:d1]) {
+		return Leaf{}, false
+	}
 	raw, ok := claimRawOf(token, claim)
 	if !ok {
 		return Leaf{}, false
@@ -291,10 +296,28 @@ func declaredClaimRulesFor(path string, sources []models.DeclaredSource) []decla
 	return rules
 }
 
-func declaredClaimSettles(ln Learned) bool {
+func declaredClaimSettlesAny(ln Learned) bool {
 	return ln.Kind == KindNoise ||
 		ln.Kind == KindVariable && ln.From.Echo ||
 		ln.Kind == KindUnaccounted && (unreadHeld(ln) || ln.sourceWhy != "" && ln.sourceWhy == ln.Why || ln.unreadWhy != "" && ln.unreadWhy == ln.Why)
+}
+
+func declaredClaimSettles(ln Learned, rules []declaredClaimRule, w *Window) bool {
+	switch {
+	case ln.Kind == KindNoise,
+		ln.Kind == KindVariable && ln.From.Echo,
+		ln.Kind == KindUnaccounted && ln.sourceWhy != "" && ln.sourceWhy == ln.Why:
+		return true
+	case ln.Kind == KindUnaccounted && (unreadHeld(ln) || ln.unreadWhy != "" && ln.unreadWhy == ln.Why):
+		for _, cr := range rules {
+			if cr.src.Clock == nil || !declaredClockComparable(Source{Kind: SourceClock, Rule: cr.src.Rule, Clock: *cr.src.Clock}, w) {
+				return false
+			}
+		}
+		return len(rules) > 0
+	default:
+		return false
+	}
 }
 
 // DeclaredClaimClockStrictEchoRefusal fails closed under mock.times: strict
@@ -304,7 +327,7 @@ func declaredClaimSettles(ln Learned) bool {
 // verbatim, matching DeclaredClockStrictEchoRefusal for whole-leaf rules.
 func DeclaredClaimClockStrictEchoRefusal(ln Learned, sources []models.DeclaredSource, drifts *DriftCache, answered []Leaf) (Learned, bool) {
 	rules := declaredClaimRulesFor(ln.Recorded.Path, sources)
-	if len(rules) == 0 || !declaredClaimSettles(ln) {
+	if len(rules) == 0 || !declaredClaimSettlesAny(ln) {
 		return Learned{}, false
 	}
 	wholeEcho := len(Echoes(drifts, ln.Recorded, answered)) > 0
@@ -336,7 +359,7 @@ func DeclaredClaimClockStrictEchoRefusal(ln Learned, sources []models.DeclaredSo
 func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *Window, timeForm bool) ([]Learned, bool) {
 	r, l := ln.Recorded, ln.Live
 	rules := declaredClaimRulesFor(r.Path, sources)
-	if len(rules) == 0 || !declaredClaimSettles(ln) {
+	if len(rules) == 0 || !declaredClaimSettles(ln, rules, w) {
 		return nil, false
 	}
 	refuse := func(why string) ([]Learned, bool) {
@@ -495,12 +518,80 @@ func claimPutBack(token, claim, raw string) (string, bool) {
 	return strings.Join(parts, "."), true
 }
 
-// jwtPayload is the decoded payload of token, a JWT of three '.' parts,
-// and the base64url encoding its payload is written in; ok is false
-// otherwise.
+// ValidJWTHeader reports whether headerPart is a valid base64url-encoded JOSE
+// header JSON object for a signed JWS token: a single JSON object with a
+// non-empty string "alg" that is not "none" (case-insensitive), no duplicate
+// "alg" or "enc" keys, and no "enc" key (rejecting JWE-like headers).
+func ValidJWTHeader(headerPart string) bool {
+	if headerPart == "" {
+		return false
+	}
+	enc := base64.RawURLEncoding.Strict()
+	if strings.HasSuffix(headerPart, "=") {
+		enc = base64.URLEncoding.Strict()
+	}
+	raw, err := enc.DecodeString(headerPart)
+	if err != nil {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return false
+	}
+	sawAlg := false
+	alg := ""
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := t.(string)
+		if !ok {
+			return false
+		}
+		var v json.RawMessage
+		if err := d.Decode(&v); err != nil {
+			return false
+		}
+		switch key {
+		case "enc":
+			return false
+		case "alg":
+			if sawAlg {
+				return false
+			}
+			sawAlg = true
+			if err := json.Unmarshal(v, &alg); err != nil {
+				return false
+			}
+		}
+	}
+	if t, err := d.Token(); err != nil || t != json.Delim('}') {
+		return false
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return false
+	}
+	return sawAlg && alg != "" && !strings.EqualFold(alg, "none")
+}
+
+// jwtHeaderOf returns the JOSE header segment from the part before a JWT's
+// first '.', stripping any leading auth-scheme or cookie-name prefix (such as
+// "Bearer <hdr>" or "token=<hdr>").
+func jwtHeaderOf(part0 string) string {
+	if i := strings.LastIndexAny(part0, " \t="); i >= 0 {
+		return part0[i+1:]
+	}
+	return part0
+}
+
+// jwtPayload is the decoded payload of token, a signed JWT of three '.' parts
+// with a valid JOSE header (ValidJWTHeader, allowing a leading auth-scheme or
+// cookie prefix via jwtHeaderOf) and non-empty signature, and the base64url
+// encoding its payload is written in; ok is false otherwise.
 func jwtPayload(token string) ([]byte, *base64.Encoding, bool) {
 	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	if len(parts) != 3 || !ValidJWTHeader(jwtHeaderOf(parts[0])) || parts[2] == "" {
 		return nil, nil, false
 	}
 	enc := base64.RawURLEncoding

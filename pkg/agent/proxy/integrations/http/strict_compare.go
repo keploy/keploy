@@ -1944,8 +1944,9 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 	}
 	// keploy.yml's patterns decide a field they guard: no noise learned on
 	// it, or on a container holding it, excuses a value they refuse.
-	// Nor does any at a field a clock rule names (noiseBarred).
-	learned = !guarded && !k.noiseBarred(exact) && (learned || k.learnedAt(exact, name))
+	// Nor does any at a field a clock rule names (noiseBarred), or a leaf
+	// holding a JWT claim clock (hasClaimClock).
+	learned = !guarded && !k.noiseBarred(exact) && !hasClaimClock(k.clocks, exact) && (learned || k.learnedAt(exact, name))
 	if jsonKind(r) != jsonKind(l) {
 		f := shaped(name, shape, models.DiffKindTypeChanged, jsonKind(r), jsonKind(l))
 		refusal.refuse(&f, shape)

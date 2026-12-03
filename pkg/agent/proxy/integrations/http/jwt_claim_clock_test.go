@@ -183,5 +183,240 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		if len(gotEchoDefault) != 1 || gotEchoDefault[0].Kind != learn.KindClockRead || gotEchoDefault[0].Read == nil || gotEchoDefault[0].Read.Claim != "exp" {
 			t.Fatalf("declaredClocksOf(default whole-JWT echo) = %+v; want KindClockRead", gotEchoDefault)
 		}
+
+		// Unsigned / malformed JOSE headers are refused fail-closed in declaredClocksOf.
+		recPay := enc.EncodeToString([]byte(`{"sub":"user-1","exp":` + strconv.FormatInt(recAt.Add(ttl).Unix(), 10) + `}`))
+		livePay := enc.EncodeToString([]byte(`{"sub":"user-1","exp":` + strconv.FormatInt(liveAt.Add(ttl).Unix(), 10) + `}`))
+		rSig := enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+		fSig := enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+		for _, tc := range []struct {
+			name string
+			r, l string
+		}{
+			{"alg none empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + ".", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "."},
+			{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "." + fSig},
+			{"alg NONE uppercase", enc.EncodeToString([]byte(`{"alg":"NONE"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"NONE"}`)) + "." + livePay + "." + fSig},
+			{"non-JSON header", "not~a~header." + recPay + "." + rSig, "not~a~header." + livePay + "." + fSig},
+			{"missing alg header", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + livePay + "." + fSig},
+			{"JWE enc header", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + livePay + "." + fSig},
+			{"HS256 empty sig", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + recPay + ".", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + livePay + "."},
+		} {
+			for _, timeForm := range []bool{false, true} {
+				inBad := []learn.Learned{{
+					Kind:     learn.KindNoise,
+					Recorded: learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: tc.r},
+					Live:     learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: tc.l},
+				}}
+				got := declaredClocksOf(inBad, srcs, m, w, timeForm, nil, nil)
+				if len(got) != 1 || got[0].Kind != learn.KindUnaccounted {
+					t.Fatalf("declaredClocksOf(%s, timeForm=%v) = %+v; want KindUnaccounted", tc.name, timeForm, got)
+				}
+			}
+		}
+
+		// Background HTTP match also refuses unsigned / malformed JOSE headers even when both runs carry them.
+		for _, tc := range []struct {
+			name string
+			r, l string
+		}{
+			{"alg none empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + ".", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "."},
+			{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "." + fSig},
+			{"non-JSON header", "not~a~header." + recPay + "." + rSig, "not~a~header." + livePay + "." + fSig},
+			{"missing alg header", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + livePay + "." + fSig},
+			{"JWE enc header", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + livePay + "." + fSig},
+			{"HS256 empty sig", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + recPay + ".", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + livePay + "."},
+		} {
+			for _, timeForm := range []bool{false, true} {
+				bm := httpTokenMock("mock-jwt-bad-jose", tc.r, recAt)
+				in := httpTokenCall(`{"token":"`+tc.l+`"}`, liveAt)
+				db := sourcedDb{
+					mockMemDb:  &mockMemDb{mocks: []*models.Mock{bm}, updateUnFilteredReturn: true},
+					sources:    map[string][]models.DeclaredSource{"mock-jwt-bad-jose": {expRule}},
+					background: map[string]bool{"mock-jwt-bad-jose": true},
+					timeForm:   timeForm,
+				}
+				ok, _, _, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+				if err != nil {
+					t.Fatalf("match(%s): %v", tc.name, err)
+				}
+				if ok {
+					t.Fatalf("FALSE PASS (%s, timeForm=%v): background HTTP match accepted invalid JOSE JWT", tc.name, timeForm)
+				}
+			}
+		}
 	})
+
+	// 4. Container-level learned noise (depth-1 object and array container) must
+	// NEVER bypass a JWT claim clock on a descendant leaf, whether carried via
+	// background ReplayClocks or own-recording Spec.Clocks, under strict or default times.
+	t.Run("container learned noise never bypasses descendant JWT claim clock", func(t *testing.T) {
+		for _, container := range []struct {
+			name       string
+			noiseKey   string
+			claimField string
+			bodyOf     func(tok string) string
+		}{
+			{
+				name:       "depth1_object",
+				noiseKey:   "body.session",
+				claimField: "body.session.token|jwt.exp",
+				bodyOf:     func(tok string) string { return `{"session":{"token":"` + tok + `"}}` },
+			},
+			{
+				name:       "array_container",
+				noiseKey:   "body.items",
+				claimField: "body.items[0].token|jwt.exp",
+				bodyOf:     func(tok string) string { return `{"items":[{"token":"` + tok + `"}]}` },
+			},
+		} {
+			rule := models.DeclaredSource{
+				Rule:  "nested-exp@44444444",
+				Kind:  models.DeclaredSourceClock,
+				Field: container.claimField,
+				Clock: &models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second},
+			}
+			clockOff := models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second, Layout: "epoch-s", Claim: "exp"}
+
+			for _, bg := range []bool{true, false} {
+				origin := "own_recording"
+				if bg {
+					origin = "background"
+				}
+				for _, timeForm := range []bool{false, true} {
+					mode := "strict"
+					if timeForm {
+						mode = "default"
+					}
+					for _, tc := range []struct {
+						name string
+						tok  string
+						want bool
+					}{
+						{"in-range fresh JWT accepted", liveGood, true},
+						{"out-of-range exp refused", liveOutOfRange, false},
+						{"stale recorded JWT verbatim refused", recTok, false},
+						{"changed other claim refused", liveOtherSub, false},
+						{"wrong-length signature refused", liveBadSig, false},
+					} {
+						t.Run(container.name+"/"+origin+"/"+mode+"/"+tc.name, func(t *testing.T) {
+							m := httpTokenMock("mock-nested-jwt", recTok, recAt)
+							m.Spec.HTTPReq.Body = container.bodyOf(recTok)
+							m.Spec.ReqBodyNoise = map[string][]string{container.noiseKey: {}}
+							if !bg {
+								m.Spec.Clocks = map[string]models.ClockOffset{container.claimField: clockOff}
+							}
+							in := httpTokenCall(container.bodyOf(tc.tok), liveAt)
+							db := sourcedDb{
+								mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+								sources:    map[string][]models.DeclaredSource{"mock-nested-jwt": {rule}},
+								background: map[string]bool{"mock-nested-jwt": bg},
+								timeForm:   timeForm,
+							}
+							ok, _, diag, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+							if err != nil {
+								t.Fatalf("match: %v", err)
+							}
+							if ok != tc.want {
+								t.Fatalf("match=%v (differs=%v); want %v", ok, differs(diag), tc.want)
+							}
+						})
+					}
+				}
+			}
+		}
+
+		// Form-only claim clock on a descendant leaf is also not bypassed by container noise.
+		m := httpTokenMock("mock-nested-form-jwt", recTok, recAt)
+		m.Spec.HTTPReq.Body = `{"session":{"token":"` + recTok + `"}}`
+		m.Spec.ReqBodyNoise = map[string][]string{"body.session": {}}
+		m.Spec.Clocks = map[string]models.ClockOffset{
+			"body.session.token|jwt.exp": {Form: "number 9999999999", Claim: "exp"},
+		}
+		in := httpTokenCall(`{"session":{"token":"`+liveOtherSub+`"}}`, liveAt)
+		db := sourcedDb{
+			mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+			background: map[string]bool{"mock-nested-form-jwt": false},
+			timeForm:   true,
+		}
+		ok, _, _, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+		if err != nil {
+			t.Fatalf("match: %v", err)
+		}
+		if ok {
+			t.Fatal("FALSE PASS: container noise bypassed form-only JWT claim clock")
+		}
+	})
+
+	// 5. Header-level learned noise must not bypass a form-only JWT claim clock
+	// (pins strictKnown.learnedAt's hasClaimClock guard in end-to-end HTTP match).
+	t.Run("header learned noise does not bypass JWT claim clock", func(t *testing.T) {
+		m := httpTokenMock("mock-hdr-jwt", recTok, recAt)
+		m.Spec.HTTPReq.Body = `{"ok":true}`
+		m.Spec.HTTPReq.Header["X-Api-Token"] = recTok
+		m.Spec.ReqBodyNoise = map[string][]string{"header.x-api-token": {}}
+		m.Spec.Clocks = map[string]models.ClockOffset{
+			"header.x-api-token|jwt.exp": {Form: "number 9999999999", Claim: "exp"},
+		}
+		in := httpTokenCall(`{"ok":true}`, liveAt)
+		in.header.Set("X-Api-Token", liveOtherSub)
+		db := sourcedDb{
+			mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+			background: map[string]bool{"mock-hdr-jwt": false},
+			timeForm:   true,
+		}
+		ok, _, _, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+		if err != nil {
+			t.Fatalf("match: %v", err)
+		}
+		if ok {
+			t.Fatal("FALSE PASS: learned header noise bypassed header JWT claim clock")
+		}
+	})
+}
+
+// TestHTTPClaimClockLearnedAtAndExcusedPair runs in both KEPLOY_PROVEN modes
+// and pins the claim-clock guards on strictKnown.learnedAt and httpKnown.ExcusedPair.
+func TestHTTPClaimClockLearnedAtAndExcusedPair(t *testing.T) {
+	const ttl = 24 * time.Hour
+	rangeOff := models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second, Layout: "epoch-s", Claim: "exp"}
+	formOff := models.ClockOffset{Form: "number 9999999999", Claim: "exp"}
+
+	// strictKnown.learnedAt must return false when the leaf carries a JWT claim clock
+	// even if learned noise covers the leaf and no declared rule bars it.
+	sk := strictKnown{
+		learned: map[string][]string{"body.token": {}},
+		clocks:  map[string]models.ClockOffset{"body.token|jwt.exp": formOff},
+	}
+	if sk.learnedAt("body.token", "body.token") {
+		t.Fatal("strictKnown.learnedAt returned true on leaf with JWT claim clock")
+	}
+
+	leafRec := learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: "a"}
+	leafLive := learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: "b"}
+
+	// httpKnown.ExcusedPair must refuse learned noise when k.clocks holds a claim clock.
+	hkClock := httpKnown{
+		learned: map[string][]string{"body.token": {}},
+		clocks:  map[string]models.ClockOffset{"body.token|jwt.exp": rangeOff},
+	}
+	if excused, _ := hkClock.ExcusedPair(leafRec, leafLive, true, true); excused {
+		t.Fatal("httpKnown.ExcusedPair excused leaf carrying claim clock in k.clocks")
+	}
+
+	// httpKnown.ExcusedPair must refuse learned noise when k.declared holds a claim clock.
+	hkDecl := httpKnown{
+		learned:  map[string][]string{"body.token": {}},
+		declared: map[string]models.ClockOffset{"body.token|jwt.exp": rangeOff},
+	}
+	if excused, _ := hkDecl.ExcusedPair(leafRec, leafLive, true, true); excused {
+		t.Fatal("httpKnown.ExcusedPair excused leaf carrying claim clock in k.declared")
+	}
+
+	// Control: without clocks or declared claim clock, learned noise excuses the leaf.
+	hkPlain := httpKnown{
+		learned: map[string][]string{"body.token": {}},
+	}
+	if excused, _ := hkPlain.ExcusedPair(leafRec, leafLive, true, true); !excused {
+		t.Fatal("httpKnown.ExcusedPair control failed to excuse plain learned leaf")
+	}
 }

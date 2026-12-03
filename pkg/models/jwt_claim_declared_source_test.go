@@ -38,6 +38,11 @@ func TestDeclaredSourceJWTClaimCheck(t *testing.T) {
 		{"non-jwt step", clockAt("r7@77777777", "body.token|json.exp"), false},
 		{"backslash in claim", clockAt("r8@88888888", `body.token|jwt.a\b`), false},
 		{"pipe in parent", clockAt("r9@99999999", "body.a|b|jwt.exp"), false},
+		{"header parent rejected", clockAt("r10@10101010", "header.Authorization|jwt.exp"), false},
+		{"query parent rejected", clockAt("r11@11111110", "url.query.t|jwt.exp"), false},
+		{"path parent rejected", clockAt("r12@12121212", "url.path[0]|jwt.exp"), false},
+		{"empty body path rejected", clockAt("r13@13131313", "body.|jwt.exp"), false},
+		{"word index in parent rejected", clockAt("r14@14141414", "body.token#0|jwt.exp"), false},
 		{"minted rule on JWT claim rejected", mintedAt("m1@aaaaaaaa", "body.token|jwt.jti"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -200,6 +200,125 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		if len(clocksNonJWT) != 0 {
 			t.Fatalf("ReplayClocks on non-JWT = %+v; want empty", clocksNonJWT)
 		}
+
+		// Signed JWT whose recorded target claim is not an instant drops the
+		// claim clock entry (fail closed).
+		enc := base64.RawURLEncoding
+		nonInstantTok := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
+			enc.EncodeToString([]byte(`{"sub":"user-1","exp":"not-a-timestamp"}`)) + "." +
+			enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+		for _, timeForm := range []bool{false, true} {
+			clocksNonInstant := ReplayClocks(
+				[]models.DeclaredSource{expRule},
+				nil, true, timeForm,
+				func(leaf string) (Leaf, bool) {
+					return Leaf{Path: leaf, Type: String, Value: nonInstantTok}, true
+				},
+				Span{From: rAt.Add(-time.Second), To: rAt},
+			)
+			if len(clocksNonInstant) != 0 {
+				t.Fatalf("ReplayClocks(timeForm=%v) on non-instant claim = %+v; want empty", timeForm, clocksNonInstant)
+			}
+		}
+	})
+
+	t.Run("one-sided declared claim clock on non-offset window keeps RefusalCannotCheck", func(t *testing.T) {
+		in := iCall("body.token", String, rec, live, rAt, fAt, iWin(rAt, fAt, 900*time.Millisecond), nil, nil)
+		in.TimeForm = false
+		in.Caps.ClaimByForm = true
+		in.Source = DeclaredSources([]models.DeclaredSource{expRule}, placeOf)
+
+		ds := Decide(in)
+		dExp := oWord(t, ds, secs(rExp), secs(fExp))
+		if dExp.Outcome != OutcomeRefused || dExp.Refusal == nil || dExp.Refusal.Kind != RefusalCannotCheck {
+			t.Fatalf("one-sided claim rule on non-offset window: got %s; want RefusalCannotCheck", oDescribe([]Decision{dExp}))
+		}
+	})
+
+	t.Run("declared claim clock with mismatched layouts across runs refuses with RefusalCannotCheck", func(t *testing.T) {
+		enc := base64.RawURLEncoding
+		hdr := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		recEpoch := hdr + "." +
+			enc.EncodeToString([]byte(`{"sub":"user-1","exp":`+secs(rExp)+`}`)) + "." +
+			enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+		liveRFC3339 := hdr + "." +
+			enc.EncodeToString([]byte(`{"sub":"user-1","exp":"`+fExp.UTC().Format(time.RFC3339)+`"}`)) + "." +
+			enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+
+		in := iCall("body.token", String, recEpoch, liveRFC3339, rAt, fAt, iWin(rAt, fAt, 900*time.Millisecond).ComparesOffsets(), nil, nil)
+		in.TimeForm = false
+		in.Caps.ClaimByForm = true
+		in.Source = DeclaredSources([]models.DeclaredSource{expRule}, placeOf)
+
+		ds := Decide(in)
+		var dExp *Decision
+		for i := range ds {
+			if ds[i].Recorded == secs(rExp) || ds[i].Full == fExp.UTC().Format(time.RFC3339) {
+				dExp = &ds[i]
+				break
+			}
+		}
+		if dExp == nil || dExp.Outcome != OutcomeRefused || dExp.Refusal == nil || dExp.Refusal.Kind != RefusalCannotCheck {
+			t.Fatalf("mismatched claim layouts across runs: got %s; want RefusalCannotCheck", oDescribe(ds))
+		}
+	})
+
+	t.Run("DeclaredSources drops entire table if any claim field fails parse", func(t *testing.T) {
+		goodSibling := models.DeclaredSource{
+			Rule:  "created@11111111",
+			Kind:  models.DeclaredSourceClock,
+			Field: "body.created_at",
+			Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second},
+		}
+		malformedClaim := models.DeclaredSource{
+			Rule:  "bad-claim@22222222",
+			Kind:  models.DeclaredSourceClock,
+			Field: "body..token|jwt.exp",
+			Clock: &models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second},
+		}
+		if got := DeclaredSources([]models.DeclaredSource{goodSibling, malformedClaim}, placeOf); got != nil {
+			t.Fatal("DeclaredSources(valid sibling + malformed claim) != nil; want nil")
+		}
+	})
+
+	t.Run("Decide rejects unsigned and malformed JOSE headers on declared claim clock", func(t *testing.T) {
+		enc := base64.RawURLEncoding
+		recPay := enc.EncodeToString([]byte(`{"sub":"user-1","exp":` + secs(rExp) + `}`))
+		livePay := enc.EncodeToString([]byte(`{"sub":"user-1","exp":` + secs(fExp) + `}`))
+		rSig := enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+		fSig := enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+		hdrHS := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		hdrNone := enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+		hdrNONE := enc.EncodeToString([]byte(`{"alg":"NONE"}`))
+		hdrNoAlg := enc.EncodeToString([]byte(`{"typ":"JWT"}`))
+		hdrEnc := enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`))
+
+		for _, tc := range []struct {
+			name string
+			r    string
+			l    string
+		}{
+			{"alg none empty sig", hdrNone + "." + recPay + ".", hdrNone + "." + livePay + "."},
+			{"alg none non-empty sig", hdrNone + "." + recPay + "." + rSig, hdrNone + "." + livePay + "." + fSig},
+			{"alg NONE uppercase", hdrNONE + "." + recPay + "." + rSig, hdrNONE + "." + livePay + "." + fSig},
+			{"non-JSON header", "not~a~header." + recPay + "." + rSig, "not~a~header." + livePay + "." + fSig},
+			{"missing alg header", hdrNoAlg + "." + recPay + "." + rSig, hdrNoAlg + "." + livePay + "." + fSig},
+			{"JWE enc header", hdrEnc + "." + recPay + "." + rSig, hdrEnc + "." + livePay + "." + fSig},
+			{"HS256 empty sig", hdrHS + "." + recPay + ".", hdrHS + "." + livePay + "."},
+		} {
+			for _, timeForm := range []bool{false, true} {
+				in := iCall("body.token", String, tc.r, tc.l, rAt, fAt, iWin(rAt, fAt, 900*time.Millisecond).ComparesOffsets(), nil, nil)
+				in.TimeForm = timeForm
+				in.Caps.ClaimByForm = true
+				in.Source = DeclaredSources([]models.DeclaredSource{expRule}, placeOf)
+
+				for _, d := range Decide(in) {
+					if d.Outcome == OutcomeClock {
+						t.Fatalf("FALSE PASS (%s, timeForm=%v): Decide learned OutcomeClock %+v for invalid JWT", tc.name, timeForm, d)
+					}
+				}
+			}
+		}
 	})
 }
 
@@ -251,9 +370,63 @@ func TestParseClockClaimFieldAndHasJWTClaimScalar(t *testing.T) {
 		{"null claim", tok(`{"exp":null}`), "exp", false},
 		{"not a jwt", "plain-string", "exp", false},
 		{"empty claim", tok(`{"exp":1794406599}`), "", false},
+		{"alg none empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + ".", "exp", false},
+		{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig, "exp", false},
+		{"alg NONE uppercase", enc.EncodeToString([]byte(`{"alg":"NONE"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig, "exp", false},
+		{"non-JSON header", "not~a~header." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig, "exp", false},
+		{"header without alg", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig, "exp", false},
+		{"JWE header with enc", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig, "exp", false},
+		{"HS256 empty sig", hdr + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + ".", "exp", false},
+		{"Bearer prefixed token rejected for bare body claim", "Bearer " + tok(`{"exp":1794406599}`), "exp", false},
 	} {
 		if got := HasJWTClaimScalar(tc.tok, tc.claim); got != tc.want {
 			t.Errorf("HasJWTClaimScalar(%s) = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// jwtClaims accepts signed Bearer tokens and rejects unsigned / malformed JOSE headers.
+	if _, _, ok := jwtClaims("Bearer " + tok(`{"exp":1794406599}`)); !ok {
+		t.Error("jwtClaims(Bearer signed HS256) = false; want true")
+	}
+	for _, tc := range []struct {
+		name string
+		tok  string
+	}{
+		{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"Bearer alg none", "Bearer " + enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"non-JSON header", "not~a~header." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"missing alg", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"JWE enc header", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"HS256 empty sig", hdr + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "."},
+	} {
+		if _, _, ok := jwtClaims(tc.tok); ok {
+			t.Errorf("jwtClaims(%s) = true; want false", tc.name)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		hdr  string
+		want bool
+	}{
+		{"valid HS256", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)), true},
+		{"valid RS256 padded", base64.URLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`)), true},
+		{"empty header", "", false},
+		{"non-base64 header", "not~a~header", false},
+		{"non-JSON base64", enc.EncodeToString([]byte("not-json")), false},
+		{"JSON array header", enc.EncodeToString([]byte(`["HS256"]`)), false},
+		{"trailing JSON", enc.EncodeToString([]byte(`{"alg":"HS256"}{}`)), false},
+		{"missing alg", enc.EncodeToString([]byte(`{"typ":"JWT"}`)), false},
+		{"empty alg", enc.EncodeToString([]byte(`{"alg":""}`)), false},
+		{"numeric alg", enc.EncodeToString([]byte(`{"alg":256}`)), false},
+		{"duplicate alg", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"none"}`)), false},
+		{"alg none", enc.EncodeToString([]byte(`{"alg":"none"}`)), false},
+		{"alg NONE", enc.EncodeToString([]byte(`{"alg":"NONE"}`)), false},
+		{"alg None mixed case", enc.EncodeToString([]byte(`{"alg":"None","typ":"JWT"}`)), false},
+		{"JWE enc present", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)), false},
+	} {
+		if got := ValidJWTHeader(tc.hdr); got != tc.want {
+			t.Errorf("ValidJWTHeader(%s) = %v; want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -298,12 +471,92 @@ func TestDeclaredClaimClockLearnedAndCheckClaimsClock(t *testing.T) {
 		}
 	}
 
-	// Out-of-range exp fails closed as KindUnaccounted (never KindNoise!) in BOTH modes.
+	// Out-of-range exp in live (F) OR recorded (R) fails closed as KindUnaccounted (never KindNoise!) in BOTH modes.
+	rTokOutOfRange := makeTok("u-1", rRead, rRead.Add(2*time.Hour), "recorded-signature-bytes-32char!")
 	for _, tf := range []bool{false, true} {
 		ln := Learned{Kind: KindNoise, Recorded: oText("body.token", rTok), Live: oText("body.token", fTokOutOfRange)}
 		got, handled := DeclaredClaimClockLearned(ln, sources, w, tf)
 		if !handled || len(got) != 1 || got[0].Kind != KindUnaccounted {
-			t.Fatalf("out-of-range(timeForm=%v) = (%+v, %v); want KindUnaccounted", tf, got, handled)
+			t.Fatalf("live out-of-range(timeForm=%v) = (%+v, %v); want KindUnaccounted", tf, got, handled)
+		}
+		lnRecBad := Learned{Kind: KindNoise, Recorded: oText("body.token", rTokOutOfRange), Live: oText("body.token", fTokOnlyExp)}
+		gotRecBad, handledRecBad := DeclaredClaimClockLearned(lnRecBad, sources, w, tf)
+		if !handledRecBad || len(gotRecBad) != 1 || gotRecBad[0].Kind != KindUnaccounted {
+			t.Fatalf("recorded out-of-range(timeForm=%v) = (%+v, %v); want KindUnaccounted", tf, gotRecBad, handledRecBad)
+		}
+	}
+
+	// Non-echo variable bind must NOT be overridden by DeclaredClaimClockLearned.
+	lnVar := Learned{
+		Kind:     KindVariable,
+		Recorded: oText("body.token", rTok),
+		Live:     oText("body.token", fTokOnlyExp),
+		From:     Place{Mock: "mock-1", Path: "body.token", Echo: false},
+	}
+	if got, handled := DeclaredClaimClockLearned(lnVar, sources, w, false); handled || len(got) != 0 {
+		t.Fatalf("non-echo KindVariable = (%+v, %v); want (nil, false)", got, handled)
+	}
+
+	// Unread clock refusal on a !ComparesOffsets window with a one-sided rule
+	// keeps its unread refusal (matching whole-leaf DeclaredClockLearned),
+	// whereas a ComparesOffsets window or a plain 0-offset rule settles it.
+	wNoOffsets := &Window{Rec: w.Rec, F: w.F}
+	lnUnread := Learned{
+		Kind:      KindUnaccounted,
+		Recorded:  oText("body.token", rTok),
+		Live:      oText("body.token", fTokOnlyExp),
+		Why:       "value changed as an unread clock instant",
+		unreadWhy: "value changed as an unread clock instant",
+	}
+	if got, handled := DeclaredClaimClockLearned(lnUnread, sources, wNoOffsets, false); handled || len(got) != 0 {
+		t.Fatalf("unread refusal on !ComparesOffsets with one-sided rule = (%+v, %v); want (nil, false)", got, handled)
+	}
+	if got, handled := DeclaredClaimClockLearned(lnUnread, sources, w, false); !handled || len(got) != 1 || got[0].Kind != KindClockRead {
+		t.Fatalf("unread refusal on ComparesOffsets with one-sided rule = (%+v, %v); want 1 KindClockRead", got, handled)
+	}
+	plainIatRule := models.DeclaredSource{
+		Rule:  "tok-iat@55555555",
+		Kind:  models.DeclaredSourceClock,
+		Field: "body.token|jwt.iat",
+		Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second},
+	}
+	fTokOnlyIat := makeTok("u-1", fRead, rRead.Add(ttl), "this-run-signature-bytes-32char!")
+	lnUnreadPlain := Learned{
+		Kind:      KindUnaccounted,
+		Recorded:  oText("body.token", rTok),
+		Live:      oText("body.token", fTokOnlyIat),
+		Why:       "value changed as an unread clock instant",
+		unreadWhy: "value changed as an unread clock instant",
+	}
+	if got, handled := DeclaredClaimClockLearned(lnUnreadPlain, []models.DeclaredSource{plainIatRule}, wNoOffsets, false); !handled || len(got) != 1 || got[0].Kind != KindClockRead {
+		t.Fatalf("unread refusal on !ComparesOffsets with plain rule = (%+v, %v); want 1 KindClockRead", got, handled)
+	}
+
+	// Unsigned / malformed JOSE headers are refused fail-closed in DeclaredClaimClockLearned
+	// and CheckClaimsClock across both strict and default modes.
+	recPay := enc.EncodeToString([]byte(`{"sub":"u-1","exp":` + strconv.FormatInt(rRead.Add(ttl).Unix(), 10) + `}`))
+	livePay := enc.EncodeToString([]byte(`{"sub":"u-1","exp":` + strconv.FormatInt(fRead.Add(ttl).Unix(), 10) + `}`))
+	rSig := enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+	fSig := enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+	badJOSE := []struct {
+		name string
+		r, l string
+	}{
+		{"alg none empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + ".", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "."},
+		{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + livePay + "." + fSig},
+		{"alg NONE uppercase", enc.EncodeToString([]byte(`{"alg":"NONE"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"NONE"}`)) + "." + livePay + "." + fSig},
+		{"non-JSON header", "not~a~header." + recPay + "." + rSig, "not~a~header." + livePay + "." + fSig},
+		{"missing alg header", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + livePay + "." + fSig},
+		{"JWE enc header", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + recPay + "." + rSig, enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + livePay + "." + fSig},
+		{"HS256 empty sig", hdr + "." + recPay + ".", hdr + "." + livePay + "."},
+	}
+	for _, tc := range badJOSE {
+		for _, tf := range []bool{false, true} {
+			ln := Learned{Kind: KindNoise, Recorded: oText("body.token", tc.r), Live: oText("body.token", tc.l)}
+			got, handled := DeclaredClaimClockLearned(ln, sources, w, tf)
+			if !handled || len(got) != 1 || got[0].Kind != KindUnaccounted {
+				t.Fatalf("DeclaredClaimClockLearned(%s, timeForm=%v) = (%+v, %v); want KindUnaccounted", tc.name, tf, got, handled)
+			}
 		}
 	}
 
@@ -369,5 +622,13 @@ func TestDeclaredClaimClockLearnedAndCheckClaimsClock(t *testing.T) {
 	badSig := fTokOnlyExp[:strings.LastIndexByte(fTokOnlyExp, '.')+1] + "short"
 	if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, rTok, badSig, checkF, false); ok {
 		t.Fatal("FALSE PASS: CheckClaimsClock accepted wrong-length signature")
+	}
+	for _, tc := range badJOSE {
+		if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, tc.r, tc.l, checkF, false); ok {
+			t.Fatalf("FALSE PASS: CheckClaimsClock accepted invalid JOSE JWT (%s)", tc.name)
+		}
+		if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, tc.r, tc.r, checkF, false); ok {
+			t.Fatalf("FALSE PASS: CheckClaimsClock accepted verbatim invalid JOSE JWT (%s)", tc.name)
+		}
 	}
 }
