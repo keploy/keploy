@@ -202,6 +202,70 @@ func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedMetadata_BothModes(t *te
 						t.Fatalf("EnvNoise = %+v, want single %sx-served-by hit (and grpc-encoding stripped)", res.EnvNoise, fieldPrefix)
 					}
 				})
+
+				// Mixed protected + non-protected metadata: ensures ApplyGRPC is
+				// invoked (because x-served-by enters grpcDiffs) and verifies the
+				// post-hook isProtectedGRPCMetadataPath guard refuses a forced
+				// protected return key while preserving only x-served-by EnvNoise.
+				t.Run(loc+"/mixed_protected_and_allowed_fails_and_keeps_only_allowed_env_noise", func(t *testing.T) {
+					envrewrite.Register(nil, stubPermissiveGRPCRespMatcher{
+						forceReturnKeys: []string{
+							keyPrefix + "set-cookie",
+							keyPrefix + "authorization",
+						},
+						forceEnvNoise: []models.EnvNoiseHit{
+							{Field: fieldPrefix + "set-cookie", EnvKey: "HOSTNAME"},
+							{Field: fieldPrefix + "authorization", EnvKey: "HOSTNAME"},
+						},
+					})
+					t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+					recMeta := map[string]string{
+						"x-served-by":   "pod-a",
+						"set-cookie":    "route=pod-a; Path=/",
+						"authorization": "Bearer pod-a",
+					}
+					actMeta := map[string]string{
+						"x-served-by":   "pod-b",
+						"set-cookie":    "route=pod-b; Path=/",
+						"authorization": "Bearer pod-b",
+					}
+					var expResp, actResp models.GrpcResp
+					if isTrailer {
+						expResp = makeResp(nil, recMeta)
+						actResp = makeResp(nil, actMeta)
+					} else {
+						expResp = makeResp(recMeta, nil)
+						actResp = makeResp(actMeta, nil)
+					}
+					tc := &models.TestCase{Name: "grpc-mixed-" + loc, GrpcResp: expResp}
+					pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+					if pass {
+						t.Fatalf("mixed %s with protected set-cookie/authorization MUST fail closed even when hook forces return keys, res=%+v", loc, res)
+					}
+					if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != fieldPrefix+"x-served-by" || res.EnvNoise[0].EnvKey != "HOSTNAME" {
+						t.Fatalf("EnvNoise = %+v, want only %sx-served-by (protected entries stripped)", res.EnvNoise, fieldPrefix)
+					}
+					var gotHeaderRes []models.HeaderResult
+					if isTrailer {
+						gotHeaderRes = res.TrailerResult
+					} else {
+						gotHeaderRes = res.HeadersResult
+					}
+					seenProtectedFailed := map[string]bool{}
+					for _, hr := range gotHeaderRes {
+						k := strings.ToLower(strings.TrimSpace(hr.Expected.Key))
+						if k == "set-cookie" || k == "authorization" {
+							if hr.Normal {
+								t.Fatalf("protected %s %q must remain Normal=false, got %+v", loc, k, hr)
+							}
+							seenProtectedFailed[k] = true
+						}
+					}
+					if !seenProtectedFailed["set-cookie"] || !seenProtectedFailed["authorization"] {
+						t.Fatalf("expected set-cookie and authorization failures in %s result, saw %v (full=%+v)", loc, seenProtectedFailed, gotHeaderRes)
+					}
+				})
 			}
 		})
 	}
