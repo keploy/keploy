@@ -238,14 +238,18 @@ func (t *Table) Beside() []Binding {
 	return append(sorted(t.all(from)), t.readersScopes()...)
 }
 
-// Bind records b unless its name is already bound, or b's value is another
-// variable's that was recorded with another value (TwoValues, BindAll's rule,
-// the run's and Beside's included). It returns the binding in force afterwards
-// of b's name, or the one b's value is, and whether it is b. A call binds with
-// BindAll, a start-up's call too (its Gen is the table's before any scope
-// begins), which also refuses a call of a scope that ended since: Bind checks
-// no scope.
+// Bind records b unless b's TokenForm refuses it (TokenFormWhy, returning
+// Binding{}, false without modifying the table), its name is already bound, or
+// b's value is another variable's that was recorded with another value
+// (TwoValues, BindAll's rule, the run's and Beside's included). Otherwise it
+// returns the binding in force afterwards of b's name, or the one b's value
+// is, and whether it is b. A call binds with BindAll, a start-up's call too
+// (its Gen is the table's before any scope begins), which also refuses a call
+// of a scope that ended since: Bind checks no scope.
 func (t *Table) Bind(b Binding) (Binding, bool) {
+	if TokenFormWhy(b) != "" {
+		return Binding{}, false
+	}
 	from := t.lock()
 	defer t.unlock(from)
 	if have, ok := t.lookup(from, b.Name); ok {
@@ -476,6 +480,11 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 		}
 		if with, bad := mintedBeside(minted, b, bs[:i]); !bound && bad {
 			return b, with, false, false
+		}
+	}
+	for _, b := range bs {
+		if _, bound := inForce[b.Name]; (b.Call || !bound) && TokenFormWhy(b) != "" {
+			return b, Binding{}, false, false
 		}
 	}
 	for _, b := range bs {

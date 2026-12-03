@@ -69,9 +69,10 @@ func (vp varPlace) key() string { return vp.at.String() }
 
 // varDecl is one variable of a mock, read.
 type varDecl struct {
-	name     string
-	recorded string
-	echo     bool
+	name      string
+	recorded  string
+	echo      bool
+	tokenForm *models.TokenForm
 	// clock: the clock reads the learn step marked at the variable's bind
 	// (models.MockVariable.Clock). It is read only where the call binds the
 	// variable.
@@ -172,6 +173,7 @@ func readDecls(m *models.Mock) ([]varDecl, string) {
 				return nil, why
 			}
 			d.bind = &p
+			d.tokenForm = mv.TokenForm.Clone()
 		}
 		for _, raw := range mv.Use {
 			p, why := parse(name, "use", raw, false)
@@ -991,6 +993,9 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			if v.empty() {
 				return nil, emptyBind(m.Name, d, v)
 			}
+			if p := tokenFormProblem(m.Name, d, v.value); p != nil {
+				return nil, p
+			}
 			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 				return nil, p
 			}
@@ -1066,6 +1071,9 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		if v.empty() {
 			return nil, emptyBind(m.Name, d, v)
 		}
+		if p := tokenFormProblem(m.Name, d, v.value); p != nil {
+			return nil, p
+		}
 		if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 			return nil, p
 		}
@@ -1092,6 +1100,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
+			b.TokenForm = d.tokenForm
 			hit.binds = append(hit.binds, b)
 		}
 	}

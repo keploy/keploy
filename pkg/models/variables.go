@@ -128,6 +128,11 @@ type MockVariable struct {
 	// memory and on the wire, and stripped before any mock is written back
 	// to disk.
 	Source string `json:"source,omitempty" yaml:"source,omitempty" bson:"source,omitempty"`
+	// TokenForm is, for a whole auto-learned prefixed random token bound anew
+	// at Bind (such as "kepreq_" + base64url(32B)), the constant prefix, exact
+	// length, and tail alphabet replay must enforce at bind time
+	// (variables.TokenFormWhy).
+	TokenForm *TokenForm `json:"token_form,omitempty" yaml:"token_form,omitempty" bson:"token_form,omitempty"`
 }
 
 // MintedShape is what a minted rule decided of a variable's value
@@ -2104,6 +2109,7 @@ func (v MockVariables) Clone() MockVariables {
 		mv.Clock = append([]ClockRead(nil), mv.Clock...)
 		mv.Minted = mv.Minted.clone()
 		mv.ByForm = maps.Clone(mv.ByForm)
+		mv.TokenForm = mv.TokenForm.Clone()
 		out[name] = mv
 	}
 	return out
@@ -2240,6 +2246,9 @@ func MergeVariables(a, b MockVariables) MockVariables {
 		if cur.Why == "" {
 			cur.Why = v.Why
 		}
+		if cur.TokenForm == nil && v.TokenForm != nil && cur.Bind == v.Bind {
+			cur.TokenForm = v.TokenForm.Clone()
+		}
 		out[name] = cur
 	}
 	return out
@@ -2353,4 +2362,8 @@ type VariableBinding struct {
 	WordRun         string `json:"wordRun,omitempty" yaml:"wordRun,omitempty"`
 	WordRunRecorded string `json:"wordRunRecorded,omitempty" yaml:"wordRunRecorded,omitempty"`
 	WordRunAt       int    `json:"wordRunAt,omitempty" yaml:"wordRunAt,omitempty"`
+	// TokenForm is, for a binding of an auto-learned prefixed random token,
+	// the prefix, length, and alphabet enforced at bind time
+	// (MockVariable.TokenForm, variables.TokenFormWhy).
+	TokenForm *TokenForm `json:"tokenForm,omitempty" yaml:"token_form,omitempty"`
 }

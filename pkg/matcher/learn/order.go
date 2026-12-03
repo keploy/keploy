@@ -635,17 +635,21 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 		})
 	}
 	paired := !rd.ChangedShape && len(rd.Separators) == 0 && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 })
+	prefix, prefixed := prefixedRandomToken(rec, live, rd)
 	copied := false
-	if paired && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
+	if paired && !prefixed && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
 		if !shown {
 			return Decision{}, false
 		}
 		copied = true
 	}
-	if !shown && held(chanceBits) {
+	if !shown && !prefixed && held(chanceBits) {
 		return Decision{}, false
 	}
 	d := dc.word(path, bare, rec, live, rec, whole, false, nil)
+	if prefixed && d.Outcome == OutcomeRefused {
+		return d, true
+	}
 	if d.Outcome == OutcomeFresh {
 		// The reader's words and runs see no earlier place of it (a standard
 		// key behind escapes, "%2B" and "%2F" for its '+' and '/'), but a
@@ -654,6 +658,15 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 		// is never fresh: the rules after this decide it.
 		if own := slices.DeleteFunc(inText, func(p evPlace) bool { return !dc.allScope && p.otherTest }); len(own) > 0 {
 			d = dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, own, ", the earliest place before the call that shows it whole in both runs")
+		} else if prefixed {
+			if dc.prefixedTokenPieceHeld(rd, len(prefix)) {
+				return Decision{}, false
+			}
+			d.TokenForm = &models.TokenForm{
+				Prefix:  prefix,
+				Length:  len(rec),
+				Charset: models.TokenCharsetBase64URL,
+			}
 		}
 	}
 	if (copied || len(inText) > 0 || d.Outcome == OutcomeValue) && !dc.boundWhole(d, rec, live) {
@@ -885,6 +898,285 @@ func stdGroups(rec, live string) bool {
 	r, l := strings.TrimRight(rec, "="), strings.TrimRight(live, "=")
 	return len(rec)%4 == 0 && len(rec)-len(r) <= 2 && len(rec)-len(r) == len(live)-len(l) &&
 		strings.Trim(r, "+/"+letters) == "" && strings.Trim(l, "+/"+letters) == ""
+}
+
+const (
+	// prefixedTokenMinTailLen is the minimum length (in bytes) of the random
+	// base64url tail after the constant prefix (18 random bytes -> 24 base64url
+	// chars; a 32-byte token produces 43 chars).
+	prefixedTokenMinTailLen = 24
+	// prefixedTokenMinDistinct is the minimum number of distinct characters
+	// required in the random base64url tail of each run, rejecting repeated
+	// characters, counters, and low-entropy slugs.
+	prefixedTokenMinDistinct = 16
+)
+
+// hasUpperLowerDigit reports whether s contains at least one ASCII uppercase
+// letter, one ASCII lowercase letter, and one ASCII digit.
+func hasUpperLowerDigit(s string) bool {
+	var upper, lower, digit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		}
+	}
+	return upper && lower && digit
+}
+
+// randomBase64URLTail reports whether s looks like genuine high-entropy
+// URL-safe base64 randomness: at least prefixedTokenMinTailLen bytes, all
+// three alphanumeric classes (uppercase, lowercase, digit), and at least
+// prefixedTokenMinDistinct distinct ASCII characters.
+func randomBase64URLTail(s string) bool {
+	if len(s) < prefixedTokenMinTailLen || !hasUpperLowerDigit(s) {
+		return false
+	}
+	var seen [128]bool
+	distinct := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 128 && !seen[c] {
+			seen[c] = true
+			distinct++
+		}
+	}
+	return distinct >= prefixedTokenMinDistinct
+}
+
+// sameSepMask reports whether equal-length strings a and b have the exact same
+// '-' and '_' separator bytes at identical byte offsets.
+func sameSepMask(a, b string) bool {
+	for i := 0; i < len(a); i++ {
+		sa := a[i] == '-' || a[i] == '_'
+		sb := b[i] == '-' || b[i] == '_'
+		if sa != sb || sa && a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// prefixedRandomToken reports whether rec and live are a URL-safe base64
+// random token carrying an identical non-empty prefix ending in '_' or '-'
+// whose random tail is split into two or more words by '-' or '_' in at least
+// one run and changed at every word of the tail (for example "kepreq_" +
+// base64.RawURLEncoding of 32 random bytes). When ok is true, prefix is the
+// shortest constant shared prefix including its trailing '_' or '-' whose tail
+// satisfies every guard below (so a chance-shared leading '-' or '_' in the
+// random tail never joins the learned prefix, while multi-segment constant
+// prefixes such as "sk_live_" still resolve because earlier candidates leave
+// an unchanged word in the tail). randomToken(rec, live) already holds: equal
+// length, single base64 alphabet (never mixing '+'/'/'/'=' with '-'/'_'),
+// >= tokenBits on the changed part, and neither value decodes to UTF-8 text.
+//
+// Fail-closed guards:
+//   - The shared prefix before its trailing '_' or '-' must be non-empty and
+//     contain at least one ASCII letter or digit.
+//   - The random tail in both runs must be at least prefixedTokenMinTailLen
+//     bytes, contain uppercase + lowercase + digit classes and at least
+//     prefixedTokenMinDistinct distinct characters, and must not be hex/digit
+//     groups (rejects plain slugs, repeated chars, counters, and prefixed
+//     UUIDs/hex IDs even in mixed case).
+//   - At least one run's tail must split into two or more words on '-' or '_'
+//     (a paired prefix + single alphanumeric word keeps its prefix compared at
+//     word 1), and every word starting in the random tail must have changed
+//     (rejects composite values with a constant middle segment).
+//   - When both tails place '-'/'_' at identical byte offsets, every split
+//     segment of both tails must carry >= chanceBits and upper+lower+digit
+//     classes (rejects changed multi-segment prefixes with coinciding
+//     separators such as "acme_v1_<43-alnum>" -> "acme_v2_<43-alnum>").
+func prefixedRandomToken(rec, live string, rd textReading) (string, bool) {
+	head := 0
+	for head < min(len(rec), len(live)) && rec[head] == live[head] {
+		head++
+	}
+	for sep := 0; sep < head; sep++ {
+		if rec[sep] != '_' && rec[sep] != '-' {
+			continue
+		}
+		if p, ok := prefixedRandomTokenAt(rec, live, rd, sep); ok {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func prefixedRandomTokenAt(rec, live string, rd textReading, sep int) (string, bool) {
+	if sep < 0 || !strings.ContainsFunc(rec[:sep], func(r rune) bool { return r < 128 && isWord(byte(r)) }) {
+		return "", false
+	}
+	tailStart := sep + 1
+	tailR, tailL := rec[tailStart:], live[tailStart:]
+	hexGroups := func(s string) bool { return strings.Trim(strings.ToLower(s), "-_0123456789abcdef") == "" }
+	if hexGroups(tailR) || hexGroups(tailL) || !randomBase64URLTail(tailR) || !randomBase64URLTail(tailL) {
+		return "", false
+	}
+	recTailWords, liveTailWords := 0, 0
+	for _, at := range rd.RecWords {
+		if at[0] >= tailStart {
+			recTailWords++
+		}
+	}
+	for _, at := range rd.LiveWords {
+		if at[0] >= tailStart {
+			liveTailWords++
+		}
+	}
+	if recTailWords < 2 && liveTailWords < 2 {
+		return "", false
+	}
+	recChanged, liveChanged := 0, 0
+	for _, w := range rd.Words {
+		if w.RecIdx >= 0 && w.RecAt[0] >= tailStart {
+			recChanged++
+		}
+		if w.LiveIdx >= 0 && w.LiveAt[0] >= tailStart {
+			liveChanged++
+		}
+	}
+	if recChanged != recTailWords || liveChanged != liveTailWords {
+		return "", false
+	}
+	if sameSepMask(tailR, tailL) {
+		for _, w := range rd.Words {
+			if w.RecIdx >= 0 && w.RecAt[0] >= tailStart {
+				if wordBits(w.Rec) < chanceBits || wordBits(w.Live) < chanceBits ||
+					!hasUpperLowerDigit(w.Rec) || !hasUpperLowerDigit(w.Live) {
+					return "", false
+				}
+			}
+		}
+	}
+	return rec[:tailStart], true
+}
+
+// prefixedTokenPieceHeld reports whether any earlier place explains or may
+// have supplied a piece of a prefixed base64url random token, in which case
+// oneToken falls back to word/shape rules rather than learning the token whole
+// as fresh. Changed words starting at or after tailStart in R and F are
+// examined independently (including moved/asymmetric splits):
+//   - Long pieces (wordBits >= chanceBits): held in either run by any place in
+//     dc.ps (rec, live, or views) or by dc.outside().words.
+//   - Short pieces (wordBits < chanceBits):
+//     1. held by a test given (p.gave) or undeclared body (p.undeclared) in
+//     either run;
+//     2. held in an unstated place (p.fUnstated && !p.fMay) at >= unreadFloorBits;
+//     3. held as a whole id token in either run (rec, live, or views) by an
+//     unknown-state place (p.state == stateUnknown);
+//     4. derived across R and F at one place/field in dc.ps (unless embedded
+//     inside another randomToken leaf) or as standalone whole id tokens in
+//     both runs by one outside recording.
+//
+// Any unreadable text fails closed.
+func (dc *decider) prefixedTokenPieceHeld(rd textReading, tailStart int) bool {
+	var recLong, liveLong, recShort, liveShort []string
+	for _, w := range rd.Words {
+		if w.RecIdx >= 0 && w.RecAt[0] >= tailStart && w.Rec != "" {
+			if wordBits(w.Rec) >= chanceBits {
+				recLong = append(recLong, w.Rec)
+			} else {
+				recShort = append(recShort, w.Rec)
+			}
+		}
+		if w.LiveIdx >= 0 && w.LiveAt[0] >= tailStart && w.Live != "" {
+			if wordBits(w.Live) >= chanceBits {
+				liveLong = append(liveLong, w.Live)
+			} else {
+				liveShort = append(liveShort, w.Live)
+			}
+		}
+	}
+	oh := dc.held()
+	gs := dc.outside().words
+	holdsAnyText := func(p evPlace, s string) bool {
+		return evHolds(p.t.rec, s) || evHolds(p.t.live, s) ||
+			slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, s) })
+	}
+	for _, r := range recLong {
+		if slices.ContainsFunc(dc.ps, func(p evPlace) bool { return holdsAnyText(p, r) }) || len(oh.holding(r)) > 0 {
+			return true
+		}
+	}
+	for _, l := range liveLong {
+		if slices.ContainsFunc(dc.ps, func(p evPlace) bool { return holdsAnyText(p, l) }) || len(oh.holding(l)) > 0 {
+			return true
+		}
+	}
+	wholeOrUnread := func(t *readerText, w string) bool {
+		h, ok := t.holdsToken(tokenID, w)
+		return h || !ok
+	}
+	inOneOrUnread := func(p evPlace, f *readerText, r, l string) bool {
+		if p.raw == 0 {
+			return true
+		}
+		same, ok := inOneField(p.t.rec, r, f, l)
+		return same || !ok
+	}
+	shortDerived := func(p evPlace, f *readerText, r, l string, rWhole bool) bool {
+		if rWhole && wholeOrUnread(f, l) {
+			return inOneOrUnread(p, f, r, l)
+		}
+		if evHolds(p.t.rec, r) && evHolds(f, l) && !evHolds(f, r) && !evHolds(p.t.rec, l) {
+			if p.raw == 0 && randomToken(p.leaf.Value, p.live) {
+				return false
+			}
+			return inOneOrUnread(p, f, r, l)
+		}
+		return false
+	}
+	for _, r := range recShort {
+		for _, p := range dc.ps {
+			if (p.gave || p.undeclared) && evHolds(p.t.rec, r) {
+				return true
+			}
+			if p.fUnstated && !p.fMay && wordBits(r) >= unreadFloorBits && evHolds(p.t.rec, r) {
+				return true
+			}
+			if p.state == stateUnknown && wholeOrUnread(p.t.rec, r) {
+				return true
+			}
+		}
+	}
+	for _, l := range liveShort {
+		for _, p := range dc.ps {
+			if (p.gave || p.undeclared) && (evHolds(p.t.live, l) || slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, l) })) {
+				return true
+			}
+			if p.fUnstated && !p.fMay && wordBits(l) >= unreadFloorBits && slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, l) }) {
+				return true
+			}
+			if p.state == stateUnknown && (wholeOrUnread(p.t.live, l) || slices.ContainsFunc(p.t.views, func(v *readerText) bool { return wholeOrUnread(v, l) })) {
+				return true
+			}
+		}
+	}
+	for _, r := range recShort {
+		for _, l := range liveShort {
+			if r == l {
+				continue
+			}
+			for _, p := range dc.ps {
+				rWhole := wholeOrUnread(p.t.rec, r)
+				if shortDerived(p, p.t.live, r, l, rWhole) || slices.ContainsFunc(p.t.views, func(v *readerText) bool { return shortDerived(p, v, r, l, rWhole) }) {
+					return true
+				}
+			}
+			inR, inF := oh.holding(r), oh.holding(l)
+			for j := range inR {
+				if _, ok := inF[j]; ok && gs[j].holdsWholeID(r) && gs[j].holdsWholeID(l) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // wholeCopy decides a text whose two runs' words do not pair (a word was

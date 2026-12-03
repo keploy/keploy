@@ -304,6 +304,10 @@ type Decision struct {
 	// moment in another form, and a variable holds one text); nil
 	// otherwise, and where the time default is off (Input.TimeForm).
 	ByForm *models.ClockOffset
+	// TokenForm is set when learning decides a prefixed random token whole as
+	// OutcomeFresh without a keploy.yml minted rule: replay enforces the
+	// constant prefix, exact length, and tail alphabet at bind time.
+	TokenForm *models.TokenForm
 }
 
 // Decide is every changed word of in, decided (see above).

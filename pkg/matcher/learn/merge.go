@@ -222,6 +222,9 @@ func MergeVariable(a, b models.MockVariable) models.MockVariable {
 	if a.Why == "" {
 		a.Why = b.Why
 	}
+	if a.TokenForm == nil && b.TokenForm != nil && a.Bind == b.Bind {
+		a.TokenForm = b.TokenForm.Clone()
+	}
 	return a
 }
 
