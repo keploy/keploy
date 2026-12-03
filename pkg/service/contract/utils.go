@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -417,6 +418,10 @@ func ExtractURLPath(URL string) (string, string) {
 	if err != nil {
 		return "", ""
 	}
+	// A URL without a path (http://example.com) addresses the root.
+	if parsedURL.Path == "" {
+		return "/", parsedURL.Host
+	}
 	return parsedURL.Path, parsedURL.Host
 }
 
@@ -445,21 +450,29 @@ func isNumeric(s string) bool {
 	return false
 }
 
-// ExtractIdentifiers extracts numeric identifiers (integers or floats) from the path.
+// pathOf returns the path of rawURL, which may be a full URL or only a path.
+// Scheme, host, query and fragment are not part of the path, so a "/" in a
+// query (?next=/orders/12) is never read as a path segment.
+func pathOf(rawURL string) string {
+	if parsed, err := url.Parse(rawURL); err == nil {
+		return parsed.Path
+	}
+	// Not parsable as a URL: still cut a query or fragment off a bare path.
+	path, _, _ := strings.Cut(rawURL, "?")
+	path, _, _ = strings.Cut(path, "#")
+	return path
+}
+
+// ExtractIdentifiers extracts numeric identifiers (integers or floats) from the
+// path, in the order they appear. It accepts a full URL or only a path.
 func ExtractIdentifiers(path string) []string {
-	segments := strings.Split(path, "/")
-	segments2 := strings.Split(segments[len(segments)-1], "?")
-	segments = append(segments[:len(segments)-1], segments2[0])
 	var identifiers []string
-	for _, segment := range segments {
-		if segment != "" {
-			// Check if the segment is numeric (integer or float)
-			if isNumeric(segment) {
-				identifiers = append(identifiers, segment)
-			}
+	for _, segment := range strings.Split(pathOf(path), "/") {
+		// Check if the segment is numeric (integer or float)
+		if segment != "" && isNumeric(segment) {
+			identifiers = append(identifiers, segment)
 		}
 	}
-
 	return identifiers
 }
 
@@ -491,7 +504,8 @@ func GenerateDummyNamesForIdentifiers(identifiers []string) map[string]string {
 }
 func AppendInParameters(parameters []models.Parameter, inParameters map[string]string, paramType string) []models.Parameter {
 
-	for key, value := range inParameters {
+	for _, key := range sortedKeys(inParameters) {
+		value := inParameters[key]
 		parameters = append(parameters, models.Parameter{
 			Name:     key,
 			In:       paramType,
@@ -505,35 +519,85 @@ func AppendInParameters(parameters []models.Parameter, inParameters map[string]s
 }
 
 // ReplacePathIdentifiers replaces numeric identifiers in the path with their corresponding dummy names.
+//
+// Segments are visited in path order and each numeric segment takes the first
+// not-yet-used name (param1, param2, ... in numeric order) whose value is that
+// segment, so the result is the same on every run, including when two segments
+// have the same value (/users/1/posts/1 is /users/{param1}/posts/{param2}).
+// Only the path is read: a query or fragment in path is ignored.
 func ReplacePathIdentifiers(path string, dummyNames map[string]string) string {
-	segments := strings.Split(path, "/")
+	names := sortedKeys(dummyNames)
+	used := make(map[string]bool, len(names))
+
 	var replacedPath []string
-	for _, segment := range segments {
-		if segment != "" {
-			// Check if the segment is numeric (integer or float)
-			if isNumeric(segment) {
-				dummyName := ""
-				for key, value := range dummyNames {
-					if value == segment {
-						// i want to put '{' and '}' around the key
-						dummyName = "{" + key + "}"
-						break
-					}
+	for _, segment := range strings.Split(pathOf(path), "/") {
+		if segment == "" {
+			continue
+		}
+		// Check if the segment is numeric (integer or float)
+		if isNumeric(segment) {
+			for _, name := range names {
+				if !used[name] && dummyNames[name] == segment {
+					used[name] = true
+					segment = "{" + name + "}"
+					break
 				}
-				if dummyName != "" {
-					replacedPath = append(replacedPath, dummyName)
-				} else {
-					replacedPath = append(replacedPath, segment)
-				}
-			} else {
-				replacedPath = append(replacedPath, segment)
 			}
 		}
+		replacedPath = append(replacedPath, segment)
 	}
-	finalPath := strings.Join(replacedPath, "/")
 	// Add slash at the beginning of the path
-	finalPath = "/" + finalPath
-	return finalPath
+	return "/" + strings.Join(replacedPath, "/")
+}
+
+// sortedKeys returns the keys of m in natural order (param2 before param10), so
+// anything built from a map comes out the same on every run.
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if naturalLess(keys[i], keys[j]) {
+			return true
+		}
+		return !naturalLess(keys[j], keys[i]) && keys[i] < keys[j]
+	})
+	return keys
+}
+
+// naturalLess compares a and b, reading each run of digits as a number.
+func naturalLess(a, b string) bool {
+	for a != "" && b != "" {
+		if isDigit(a[0]) && isDigit(b[0]) {
+			ai, bi := digitRun(a), digitRun(b)
+			an, bn := strings.TrimLeft(a[:ai], "0"), strings.TrimLeft(b[:bi], "0")
+			if len(an) != len(bn) {
+				return len(an) < len(bn)
+			}
+			if an != bn {
+				return an < bn
+			}
+			a, b = a[ai:], b[bi:]
+			continue
+		}
+		if a[0] != b[0] {
+			return a[0] < b[0]
+		}
+		a, b = a[1:], b[1:]
+	}
+	return len(a) < len(b)
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// digitRun returns the length of the run of digits at the start of s.
+func digitRun(s string) int {
+	n := 0
+	for n < len(s) && isDigit(s[n]) {
+		n++
+	}
+	return n
 }
 
 func generateUniqueID() string {
