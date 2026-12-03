@@ -1388,7 +1388,7 @@ func (t *Table) NewSet() {
 
 // newSet is NewSet's step. t.mu is held.
 func (t *Table) newSet() {
-	t.vals, t.run, t.ended, t.notes, t.asRecorded = nil, nil, nil, nil, nil
+	t.vals, t.run, t.ended, t.notes, t.asRecorded, t.notedMocks = nil, nil, nil, nil, nil, nil
 	t.began, t.test = false, ""
 	t.gen++
 	t.scope++
