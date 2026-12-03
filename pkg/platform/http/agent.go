@@ -6255,21 +6255,27 @@ func (a *AgentClient) PushProvenTable(ctx context.Context, table, pool, worker m
 // (models.ScopeTableReq.StartupRules) set when the set carries a declared
 // startup-capable background rule.
 func (a *AgentClient) PushProvenTableWithStartupRules(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, timeForm, startupRules bool) (retErr error) {
+	return a.PushProvenTableWithChains(ctx, table, pool, worker, skippedReads, trails, windows, given, repeats, notRequired, background, series, sources, once, nil, timeForm, startupRules)
+}
+
+// PushProvenTableWithChains is PushProvenTableWithStartupRules with chains
+// (models.ScopeTableReq.Chains) naming the chained worker-scope series.
+func (a *AgentClient) PushProvenTableWithChains(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once, chains []string, timeForm, startupRules bool) (retErr error) {
 	if pool == nil {
 		pool = map[string][]string{}
 	}
 	defer func() {
 		if retErr == nil && a.session().recording() {
-			t, p, wk, sr, tr, w, g, r, nr, bg, se, so, on := maps.Clone(table), maps.Clone(pool), maps.Clone(worker), maps.Clone(skippedReads), maps.Clone(trails), slices.Clone(windows), maps.Clone(given), maps.Clone(repeats), maps.Clone(notRequired), slices.Clone(background), maps.Clone(series), maps.Clone(sources), slices.Clone(once)
+			t, p, wk, sr, tr, w, g, r, nr, bg, se, so, on, ch := maps.Clone(table), maps.Clone(pool), maps.Clone(worker), maps.Clone(skippedReads), maps.Clone(trails), slices.Clone(windows), maps.Clone(given), maps.Clone(repeats), maps.Clone(notRequired), slices.Clone(background), maps.Clone(series), maps.Clone(sources), slices.Clone(once), slices.Clone(chains)
 			a.session().record(stepScopeTable, func(c context.Context) error {
-				return a.PushProvenTableWithStartupRules(c, t, p, wk, sr, tr, w, g, r, nr, bg, se, so, on, timeForm, startupRules)
+				return a.PushProvenTableWithChains(c, t, p, wk, sr, tr, w, g, r, nr, bg, se, so, on, ch, timeForm, startupRules)
 			})
 		}
 	}()
 	// The session calls keploy.yaml declares go with the set: an agent
 	// container reads no keploy.yaml (models.DeclaredSessionCalls).
 	sessionCalls := models.DeclaredSessionCallsToHand()
-	body, err := json.Marshal(models.ScopeTableReq{Mappings: table, Pool: pool, Worker: worker, SkippedReads: skippedReads, Trails: trails, Windows: windows, Given: given, RepeatReads: repeats, NotRequired: notRequired, Background: background, Series: series, Sources: sources, Once: once, TimeForm: timeForm, StartupRules: startupRules, SessionCalls: sessionCalls})
+	body, err := json.Marshal(models.ScopeTableReq{Mappings: table, Pool: pool, Worker: worker, SkippedReads: skippedReads, Trails: trails, Windows: windows, Given: given, RepeatReads: repeats, NotRequired: notRequired, Background: background, Series: series, Sources: sources, Once: once, Chains: chains, TimeForm: timeForm, StartupRules: startupRules, SessionCalls: sessionCalls})
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)
 	}
@@ -6291,13 +6297,14 @@ func (a *AgentClient) PushProvenTableWithStartupRules(ctx context.Context, table
 		return fmt.Errorf("the agent refused the per-test table and pool slices (status %d): %s", res.StatusCode, strings.TrimSpace(string(b)))
 	}
 	declares := sessionCalls != nil && len(sessionCalls.Rules) > 0
-	if len(series) == 0 && len(sources) == 0 && len(once) == 0 && !declares {
+	if len(series) == 0 && len(sources) == 0 && len(once) == 0 && len(chains) == 0 && !declares {
 		return nil
 	}
 	// An older agent answers with no field named: it would serve a series'
 	// recordings once each, so a slower replay's repeat would miss, it
 	// would learn a declared field as if no rule declared it, it would
-	// answer a once series' request again and again, and it would neither
+	// answer a once series' request again and again, it would neither link
+	// nor repeat a chained series' earlier steps, and it would neither
 	// serve a declared session call nor tell it from a plain startup: one.
 	var ack models.ScopeTableResp
 	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&ack); err != nil {
@@ -6305,6 +6312,7 @@ func (a *AgentClient) PushProvenTableWithStartupRules(ctx context.Context, table
 	}
 	if len(series) > 0 && !slices.Contains(ack.Served, models.ScopeTableServedSeries) || len(sources) > 0 && !slices.Contains(ack.Served, models.ScopeTableServedSources) ||
 		len(once) > 0 && !slices.Contains(ack.Served, models.ScopeTableServedOnce) ||
+		len(chains) > 0 && !slices.Contains(ack.Served, models.ScopeTableServedChains) ||
 		declares && !slices.Contains(ack.Served, models.ScopeTableServedSessionCalls) {
 		return ErrAgentIgnoresRules
 	}

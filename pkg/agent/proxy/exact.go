@@ -425,6 +425,10 @@ type exactState struct {
 	// once on the index it builds (seriesMember.once). nil until a replay
 	// sent one.
 	poolOnce atomic.Pointer[map[string]bool]
+	// poolChains is, of the same scope table, the chained worker-scope series
+	// (SetPoolChains): what SetPoolSeries marks chained on the index it builds
+	// (seriesMember.chain). nil until a replay sent one.
+	poolChains atomic.Pointer[map[string]bool]
 	// teardownLast is keploy mock replay's teardown bound (teardownAfter),
 	// cached for one staging generation of the trees (StagingGeneration: an
 	// exact serve does not move it), one scope table, one recording's times
@@ -2162,6 +2166,11 @@ type seriesMember struct {
 	// answer-once check refuses a second consume, and hides the recording
 	// from the reads, before againIn is asked.
 	once bool
+	// chain is that the member's series is a declared call chain
+	// (SetPoolChains): its recordings link on a connection in placement order
+	// (OnceLink), and when once is false every member may repeat across test
+	// windows (againIn).
+	chain bool
 }
 
 // SetPoolSeries installs, of the replay's scope table, the series the
@@ -2181,6 +2190,10 @@ func (m *MockManager) SetPoolSeries(series map[string][]string) {
 	if p := m.exact.poolOnce.Load(); p != nil {
 		once = *p
 	}
+	var chains map[string]bool
+	if p := m.exact.poolChains.Load(); p != nil {
+		chains = *p
+	}
 	ids := make([]string, 0, len(series))
 	for id := range series {
 		ids = append(ids, id)
@@ -2192,13 +2205,13 @@ func (m *MockManager) SetPoolSeries(series map[string][]string) {
 			if _, dup := idx.of[n]; n == "" || dup {
 				continue
 			}
-			idx.of[n] = seriesMember{id: id, once: once[id]}
+			idx.of[n] = seriesMember{id: id, once: once[id], chain: chains[id]}
 			names = append(names, n)
 		}
 		if len(names) == 0 {
 			continue
 		}
-		idx.of[names[len(names)-1]] = seriesMember{id: id, last: true, once: once[id]}
+		idx.of[names[len(names)-1]] = seriesMember{id: id, last: true, once: once[id], chain: chains[id]}
 		idx.members[id] = names
 	}
 	m.exact.poolSeries.Store(idx)
@@ -2221,6 +2234,20 @@ func (m *MockManager) SetPoolOnce(once []string) {
 	m.exact.poolOnce.Store(&set)
 }
 
+// SetPoolChains installs, of the replay's scope table, the chained
+// worker-scope series (models.ScopeTableReq.Chains): the next SetPoolSeries
+// marks their members chained (seriesMember.chain), so the agent sends these
+// before SetPoolSeries. None leaves the set none, never the previous set's.
+func (m *MockManager) SetPoolChains(chains []string) {
+	set := make(map[string]bool, len(chains))
+	for _, id := range chains {
+		if id != "" {
+			set[id] = true
+		}
+	}
+	m.exact.poolChains.Store(&set)
+}
+
 // answersOnce reports whether name answers one call in the staging,
 // wherever it lands (outsideState.trailUsed): a recording a trail move put
 // in the worker scope that no declared rule's series holds, or a recording
@@ -2237,26 +2264,33 @@ func (s *seriesIndex) once(name string) bool {
 	return s != nil && s.of[name].once
 }
 
+// chained reports whether name is a recording of a chained series of s.
+func (s *seriesIndex) chained(name string) bool {
+	return s != nil && s.of[name].chain
+}
+
 var _ integrations.OnceChains = (*MockManager)(nil)
 
 // OnceLink implements integrations.OnceChains: where the recording named
-// name stands in its once series (SetPoolOnce, SetPoolSeries), in
-// placement order, which is a declared chain's order on its connection and
-// then the covered call's. false for a recording of no once series.
+// name stands in its once or chained series (SetPoolOnce, SetPoolChains,
+// SetPoolSeries), in placement order, which is a declared chain's order on its
+// connection and then the covered call's. false for a recording of no once or
+// chained series.
 func (m *MockManager) OnceLink(name string) (integrations.OnceLink, bool) {
 	return m.exact.poolSeries.Load().link(name)
 }
 
 // link is OnceLink of s.
 func (s *seriesIndex) link(name string) (integrations.OnceLink, bool) {
-	if !s.once(name) {
+	if !s.once(name) && !s.chained(name) {
 		return integrations.OnceLink{}, false
 	}
 	// SetPoolSeries files a name in of only with its series' members.
-	id := s.of[name].id
+	mem := s.of[name]
+	id := mem.id
 	names := s.members[id]
 	i := slices.Index(names, name)
-	l := integrations.OnceLink{Series: id, First: i == 0}
+	l := integrations.OnceLink{Series: id, First: i == 0, Repeatable: mem.chain && !mem.once}
 	if i+1 < len(names) {
 		l.Next = names[i+1]
 	}
@@ -2283,7 +2317,13 @@ func (s *seriesIndex) againIn(st *outsideState, name string) bool {
 	if s == nil || st == nil {
 		return false
 	}
-	mem := s.of[name] // a name of no series is the zero member, never the last
+	mem := s.of[name] // a name of no series is the zero member, never the last or chained
+	if mem.once {
+		return false
+	}
+	if mem.chain {
+		return true
+	}
 	if !mem.last {
 		return false
 	}

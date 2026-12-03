@@ -491,6 +491,9 @@ func scopeOfEntries(r scopeReads, entries []learnEntry, live httpParts, liveShap
 			continue
 		}
 		c, own := r.candidateOf(e.m, e.perTest, rp, d, e.masked, n, true)
+		if !own && r.hideFollower != nil && r.hideFollower(e.m.Name) {
+			continue
+		}
 		if own {
 			sc.cands, sc.mocks, sc.own = append(sc.cands, c), append(sc.mocks, e.m), append(sc.own, true)
 		} else {

@@ -346,7 +346,7 @@ func notYetDue(req map[string]seriesDue, tests []TestReceipt, consumed []models.
 // keploy's other RULE lines.
 func RuleNotDueLine(n RequiredNotMade, life appLife) string {
 	id, _, _ := strings.Cut(n.Rule, "@")
-	num := n.Series[strings.LastIndex(n.Series, "/")+1:]
+	num := strings.TrimSuffix(n.Series[strings.LastIndex(n.Series, "/")+1:], models.ChainSeriesSuffix)
 	ran := life.lived.Round(100 * time.Millisecond)
 	fields := map[string]string{"event": "not-due", "id": id, "series": n.Series, "due": n.Due, "lived": ran.String(), "from": life.from}
 	b, err := json.Marshal(fields)
@@ -404,7 +404,7 @@ func notMadeByName(notMade []RequiredNotMade) map[string]string {
 // (" rule={...}", keys sorted), as keploy's other RULE lines end.
 func RuleNotMadeLine(n RequiredNotMade) string {
 	id, _, _ := strings.Cut(n.Rule, "@")
-	num := n.Series[strings.LastIndex(n.Series, "/")+1:]
+	num := strings.TrimSuffix(n.Series[strings.LastIndex(n.Series, "/")+1:], models.ChainSeriesSuffix)
 	fields := map[string]string{"event": "not-made", "id": id, "series": n.Series}
 	var what string
 	if n.Trails != "" {

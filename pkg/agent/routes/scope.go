@@ -320,6 +320,13 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// Repeatable chained background series rely on the proven-mode HTTP
+		// matching path (chainNext and follower hiding); refuse them loudly
+		// when the proven switch is off rather than degrading to plain series.
+		if !provenswitch.On() && len(req.Chains) > 0 {
+			http.Error(w, fmt.Sprintf("repeatable chained background series require %s=1 on the agent", provenswitch.Env), http.StatusBadRequest)
+			return
+		}
 		// With the proven switch off, when the mock set carries @startup or
 		// worker: background recordings, wire ONLY the shared background
 		// serving engine (ServeExactBackground) without changing main's
@@ -344,6 +351,12 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 			}
 			if ons, ok := a.svc.(scopeOnceSetter); ok {
 				if err := ons.SetScopeOnce(r.Context(), req.Once); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if cs, ok := a.svc.(scopeChainsSetter); ok {
+				if err := cs.SetScopeChains(r.Context(), nil); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
@@ -444,6 +457,18 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 			served = append(served, models.ScopeTableServedOnce)
 		} else if len(req.Once) > 0 {
 			http.Error(w, "this keploy agent cannot serve a series of recordings once in a run", http.StatusNotImplemented)
+			return
+		}
+		// The chained series. Every table says them, an empty one too. An
+		// agent that cannot serve them refuses a table that has one.
+		if cs, ok := a.svc.(scopeChainsSetter); ok {
+			if err := cs.SetScopeChains(r.Context(), req.Chains); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			served = append(served, models.ScopeTableServedChains)
+		} else if len(req.Chains) > 0 {
+			http.Error(w, "this keploy agent cannot serve a chained series of recordings", http.StatusNotImplemented)
 			return
 		}
 		// The sources rules declared in keploy.yml give fields of the
@@ -563,6 +588,12 @@ type scopeSeriesSetter interface {
 // answer once in the run (models.ScopeTableReq.Once, proven wire).
 type scopeOnceSetter interface {
 	SetScopeOnce(ctx context.Context, once []string) error
+}
+
+// scopeChainsSetter installs the chained series of a replay
+// (models.ScopeTableReq.Chains, proven wire).
+type scopeChainsSetter interface {
+	SetScopeChains(ctx context.Context, chains []string) error
 }
 
 // scopeSourcesSetter installs, by recording name, the sources rules

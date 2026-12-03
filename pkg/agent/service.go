@@ -1421,6 +1421,13 @@ type PoolOnceSetter interface {
 	SetPoolOnce(once []string) error
 }
 
+// PoolChainsSetter is implemented by a proxy that serves chained worker-scope
+// series in order on a connection (models.ScopeTableReq.Chains): SetPoolChains
+// installs the chained series ids before SetPoolSeries builds the index.
+type PoolChainsSetter interface {
+	SetPoolChains(chains []string) error
+}
+
 // PoolSourcesSetter is implemented by a proxy whose learn step decides a
 // field by the source a rule declared in keploy.yml gives it
 // (integrations.DeclaredSourcesOf): SetPoolSources installs, of keploy mock

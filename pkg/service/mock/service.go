@@ -188,6 +188,14 @@ type ProvenTableWithStartupRulesPusher interface {
 	PushProvenTableWithStartupRules(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once []string, timeForm, startupRules bool) error
 }
 
+// ProvenTableWithChainsPusher is an optional extension of
+// ProvenTableWithStartupRulesPusher that also forwards
+// models.ScopeTableReq.Chains for chained worker-scope series.
+type ProvenTableWithChainsPusher interface {
+	ProvenTableWithStartupRulesPusher
+	PushProvenTableWithChains(ctx context.Context, table, pool, worker map[string][]string, skippedReads, trails map[string]string, windows []models.TestWindow, given map[string][]models.GivenValue, repeats map[string][]models.RepeatRead, notRequired map[string][]string, background []string, series map[string][]string, sources map[string][]models.DeclaredSource, once, chains []string, timeForm, startupRules bool) error
+}
+
 type MappingReader interface {
 	GetMapping(ctx context.Context, testSetID string) (*models.Mapping, error)
 }

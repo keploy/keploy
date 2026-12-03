@@ -5626,6 +5626,7 @@ func (p *Proxy) SetPoolTrails(trails map[string]string) error {
 
 var _ agent.PoolSeriesSetter = (*Proxy)(nil)
 var _ agent.PoolOnceSetter = (*Proxy)(nil)
+var _ agent.PoolChainsSetter = (*Proxy)(nil)
 
 // SetPoolOnce implements agent.PoolOnceSetter: the series whose recordings
 // each answer once in a run, on the mock manager (MockManager.SetPoolOnce).
@@ -5635,6 +5636,17 @@ func (p *Proxy) SetPoolOnce(once []string) error {
 		return errNoMockManager
 	}
 	m.SetPoolOnce(once)
+	return nil
+}
+
+// SetPoolChains implements agent.PoolChainsSetter: the chained worker-scope
+// series, on the mock manager (MockManager.SetPoolChains).
+func (p *Proxy) SetPoolChains(chains []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.SetPoolChains(chains)
 	return nil
 }
 

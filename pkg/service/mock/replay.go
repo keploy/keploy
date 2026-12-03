@@ -1370,6 +1370,15 @@ func (m *mockService) pushScopeTable(ctx context.Context, name string, filtered,
 	if m.mappingDB == nil {
 		return nil
 	}
+	var mp *models.Mapping
+	if reader, ok := m.mappingDB.(MappingReader); ok {
+		if loadedMP, mpErr := mockSetMapping(ctx, reader, name); mpErr == nil && loadedMP != nil {
+			mp = loadedMP
+			if chains := declaredChainSeries(mp); len(chains) > 0 {
+				return fmt.Errorf("mock set %q declares repeatable chained background series (%s), which require %s=1 to enforce chain order and follower hiding", name, strings.Join(chains, ", "), provenswitch.Env)
+			}
+		}
+	}
 	if m.pushSetTable(ctx, name) {
 		return nil
 	}
@@ -1399,17 +1408,15 @@ func (m *mockService) pushScopeTable(ctx context.Context, name string, filtered,
 		var pool, worker, series map[string][]string
 		var bg, once []string
 		var startupRules bool
-		if reader, ok := m.mappingDB.(MappingReader); ok {
-			if mp, mpErr := mockSetMapping(ctx, reader, name); mpErr == nil && mp != nil {
-				startupRules = hasDeclaredStartupRule(mp)
-				unsetMP := withoutSourceBoundWorkerSeries(mp)
-				loaded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
-				pool, _ = poolSlices(unsetMP, table, loaded, decoded)
-				worker = workerSlices(unsetMP, pool)
-				bg = backgroundNames(unsetMP, pool)
-				series = workerSeries(unsetMP, worker)
-				once = onceSeries(unsetMP, worker)
-			}
+		if mp != nil {
+			startupRules = hasDeclaredStartupRule(mp)
+			unsetMP := withoutSourceBoundWorkerSeries(mp)
+			loaded := append(append([]*models.Mock(nil), filtered...), unfiltered...)
+			pool, _ = poolSlices(unsetMP, table, loaded, decoded)
+			worker = workerSlices(unsetMP, pool)
+			bg = backgroundNames(unsetMP, pool)
+			series = workerSeries(unsetMP, worker)
+			once = onceSeries(unsetMP, worker)
 		}
 		if len(bg) > 0 || startupRules {
 			if err := bgPusher.PushScopeTableWithBackground(ctx, table, windows, pool, worker, bg, series, once, startupRules); err != nil {
@@ -1547,8 +1554,13 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 	worker := workerSlices(served, pool)
 	repeats := namedRepeatReads(name, httpint.NewRepeatReadNoise(m.matchNoise(name)), table, loaded)
 	startupRules := hasDeclaredStartupRule(mp)
+	chains := chainSeries(served, worker)
 	var pushErr error
-	if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
+	if pp3, ok := m.instrumentation.(ProvenTableWithChainsPusher); ok {
+		pushErr = pp3.PushProvenTableWithChains(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), chains, m.config.Mock.TimeForm, startupRules)
+	} else if len(chains) > 0 {
+		pushErr = errors.New("this keploy client cannot send chained background series to the agent")
+	} else if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
 		pushErr = pp2.PushProvenTableWithStartupRules(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm, startupRules)
 	} else {
 		pushErr = pp.PushProvenTable(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm)
@@ -2100,6 +2112,47 @@ func onceSeries(mp *models.Mapping, worker map[string][]string) []string {
 	var out []string
 	for _, e := range mp.Worker {
 		if e.Once && served[e.Name] && !slices.Contains(out, e.Series) {
+			out = append(out, e.Series)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// chainSeries is, of workerSeries(mp, worker), the declared-rule series whose
+// ID names a repeatable call chain (models.IsChainSeries), sorted. nil when
+// none.
+func chainSeries(mp *models.Mapping, worker map[string][]string) []string {
+	series := workerSeries(mp, worker)
+	if len(series) == 0 {
+		return nil
+	}
+	served := map[string]bool{}
+	for _, names := range series {
+		for _, n := range names {
+			served[n] = true
+		}
+	}
+	var out []string
+	for _, e := range mp.Worker {
+		if e.Rule != "" && models.IsChainSeries(e.Series) && served[e.Name] && !slices.Contains(out, e.Series) {
+			out = append(out, e.Series)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// declaredChainSeries is the sorted unique declared-rule Series IDs on
+// mp.Worker that carry models.ChainSeriesSuffix (independent of whether they
+// are served under the proven switch). nil when none.
+func declaredChainSeries(mp *models.Mapping) []string {
+	if mp == nil {
+		return nil
+	}
+	var out []string
+	for _, e := range mp.Worker {
+		if e.Rule != "" && models.IsChainSeries(e.Series) && !slices.Contains(out, e.Series) {
 			out = append(out, e.Series)
 		}
 	}

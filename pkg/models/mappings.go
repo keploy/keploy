@@ -13,6 +13,20 @@ import (
 
 const MappingKind = "TestMocksMapping"
 
+// ChainSeriesSuffix marks a declared rule's MockEntry.Series ID as a
+// repeatable call chain (e.g. "<rule>/-/<n>:chain"). Encoding this in the
+// opaque Series string both preserves MockEntry's struct layout for downstream
+// modules that convert MockEntry directly and survives round-trips through
+// already-deployed mapping servers without silently dropping an unknown YAML
+// field, while keploy mock replay extracts chained series via IsChainSeries
+// and forwards them on ScopeTableReq.Chains.
+const ChainSeriesSuffix = ":chain"
+
+// IsChainSeries reports whether series names a declared repeatable call chain.
+func IsChainSeries(series string) bool {
+	return len(series) > len(ChainSeriesSuffix) && strings.HasSuffix(series, ChainSeriesSuffix)
+}
+
 // MappingSourceKeployTest is the Mapping.Source of a mappings.yaml keploy test
 // wrote: what a replay's passing tests consumed, not what each test recorded.
 // Under the proven switch it does not say what a test owns.

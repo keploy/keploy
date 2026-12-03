@@ -493,6 +493,10 @@ const ScopeTableServedSessionCalls = "sessionCalls"
 // ScopeTableReq.Once.
 const ScopeTableServedOnce = "once"
 
+// ScopeTableServedChains is ScopeTableResp.Served's name for
+// ScopeTableReq.Chains.
+const ScopeTableServedChains = "chains"
+
 // ScopeTableReq is the body of POST /agent/scope/table — the replay CLI hands
 // the agent the per-test name→mock-names table (from mappings.yaml) so the
 // runner's /agent/scope/begin calls can restrict the served pool per test.
@@ -565,6 +569,17 @@ type ScopeTableReq struct {
 	// it serves it; the CLI refuses an agent that does not: an older agent
 	// would answer the request again and again.
 	Once []string `json:"once,omitempty"`
+	// Chains is, under the proven switch, the series of Series that are
+	// declared call chains (MockEntry.Chain): in placement order, the calls a
+	// background rule made on one connection before its covered call, followed
+	// by the covered call. A chained series not in Once repeats all of its
+	// members across test windows and links its calls on a connection in order,
+	// while hiding non-first members outside an active chain. Only ids Series
+	// holds. Absent when no series is chained. The agent's answer to the table
+	// names it (ScopeTableResp.Served) when it serves it; the CLI refuses an
+	// agent that does not: an older agent would neither link nor repeat the
+	// chain's earlier steps.
+	Chains []string `json:"chains,omitempty"`
 	// Sources is, under the proven switch, by recording name, the sources
 	// rules the user declared in keploy.yml give fields of the recording's
 	// request (MockEntry.Sources): only names the agent holds. The learn

@@ -1061,6 +1061,7 @@ func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 	if r.open {
 		r.background = func(name string) bool { return integrations.InBackground(mockDb, name) }
 	}
+	r.hideFollower = func(name string) bool { return integrations.RepeatableChainFollower(mockDb, name) }
 	return r
 }
 
@@ -1077,7 +1078,7 @@ func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 // test's own, in flight, or shared) that the round answered as a call in
 // flight of a test that did not open next (voided): each answered a call of
 // the round, and answers none again.
-func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liveShape learn.Shape, n learnNoise, pool bool) scope {
+func (h *HTTP) learnScopeIn(mockDb integrations.MockMemDb, snap integrations.RoundSnapshot, live httpParts, liveShape learn.Shape, n learnNoise, pool bool) scope {
 	answered := map[string]*models.Mock{}
 	var order []*models.Mock
 	add := func(m *models.Mock) {
@@ -1104,6 +1105,7 @@ func (h *HTTP) learnScopeIn(snap integrations.RoundSnapshot, live httpParts, liv
 		windows: snap, inFlight: snap, pools: snap,
 		exactBackground: snap.ExactBackground(),
 		background:      snap.InBackground,
+		hideFollower:    func(name string) bool { return integrations.RepeatableChainFollower(mockDb, name) },
 		answered:        func(name string) bool { return answered[name] != nil },
 		answeredMocks:   func() []*models.Mock { return order },
 	}
@@ -1125,6 +1127,10 @@ type scopeReads struct {
 	// the view shows the open test (integrations.BackgroundMember); nil
 	// names none.
 	background func(name string) bool
+	// hideFollower reports whether a non-owned recording is a follower of a
+	// repeatable chain (integrations.RepeatableChainFollower), which may only
+	// answer via chainNext on an active chain connection.
+	hideFollower func(name string) bool
 	// answered reports whether one of the test's own answered a request of
 	// it; answeredMocks are those, as recorded, read after the scope's
 	// mocks.
@@ -1166,6 +1172,9 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 			continue
 		}
 		c, own := r.candidateOf(m, i < len(httpPerTest), rp, d, masked, n, pool)
+		if !own && r.hideFollower != nil && r.hideFollower(m.Name) {
+			continue
+		}
 		inScope[m.Name] = true
 		if own {
 			sc.cands, sc.mocks, sc.own = append(sc.cands, c), append(sc.mocks, m), append(sc.own, true)
@@ -2516,7 +2525,7 @@ func (h *HTTP) readLearnPass(mockDb integrations.MockMemDb, tracker *learn.Track
 	rev := storeRevision(mockDb)
 	if snap, ok := integrations.SnapshotRound(mockDb, integrations.RoundQuery{Tracker: tracker}); ok {
 		r := learnRead{
-			sc:       h.learnScopeIn(snap, live, liveShape, n, pool),
+			sc:       h.learnScopeIn(mockDb, snap, live, liveShape, n, pool),
 			test:     snap.Learn.Number,
 			earlier:  snap.Learn.Earlier,
 			served:   snap.Learn.Served,

@@ -527,6 +527,28 @@ func (s *scopedMockDb) RefusesAnswer(mk *models.Mock) bool {
 
 var _ integrations.BackgroundHider = (*scopedMockDb)(nil)
 
+// HideRepeatableChainFollowers implements integrations.ChainFollowerHider:
+// forwards in place to the underlying held store.
+func (s *scopedMockDb) HideRepeatableChainFollowers() {
+	integrations.HideRepeatableChainFollowers(s.MockMemDb)
+}
+
+// InGapView implements integrations.ChainFollowerHider: forwards to the
+// underlying held store.
+func (s *scopedMockDb) InGapView() bool {
+	return integrations.InGapView(s.MockMemDb)
+}
+
+var _ integrations.ChainFollowerHider = (*scopedMockDb)(nil)
+
+// OnceLink implements integrations.OnceChains: forwards to the underlying
+// store so scoped connections resolve once and repeatable chain links.
+func (s *scopedMockDb) OnceLink(name string) (integrations.OnceLink, bool) {
+	return integrations.OnceLinkOf(s.MockMemDb, name)
+}
+
+var _ integrations.OnceChains = (*scopedMockDb)(nil)
+
 // InBackground implements integrations.BackgroundMember: the store's.
 func (s *scopedMockDb) InBackground(name string) bool {
 	return integrations.InBackground(s.MockMemDb, name)

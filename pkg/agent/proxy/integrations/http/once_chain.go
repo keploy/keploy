@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -56,6 +57,13 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 	served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, openTestOwner(db, perTest)), m, db, nil, nil)
 	if !claimed {
 		return nil, err
+	}
+	if t := learn.TrackerFrom(ctx); t != nil {
+		// chainNext answered with m's recorded answer whole: state its live
+		// view (as reportPairing does) so later calls in the full round read
+		// m's served request and answer instead of treating m as unstated.
+		view, key := servedLiveView(m, input)
+		t.ServedMockLive(m, key, view)
 	}
 	h.Logger.Info("a once series' chain answered a call: this connection made the series' earlier calls, so the series' next recording answered it ahead of any other recording of the call, the open test's own included",
 		zap.String("series", c.series), zap.String("mock", m.Name), zap.String("call", c.call), utils.PathTagField(c.tag), zap.Bool("the open test recorded this call too", owned()))

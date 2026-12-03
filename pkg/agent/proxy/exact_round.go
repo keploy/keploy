@@ -1274,6 +1274,10 @@ type heldScope struct {
 	// background is in none of h's reads but KindBackground's, and its doors
 	// refuse it (hides).
 	hideBg bool
+	// hideChainFollowers says non-first members of repeatable chains are
+	// hidden from h's reads and refused by its consume doors (used on the
+	// fallback path outside chainNext).
+	hideChainFollowers bool
 	// ownGen is the generation h reports while it reads elsewhere
 	// (elsewhereGen), 0 until then.
 	ownGen uint64

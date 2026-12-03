@@ -301,6 +301,18 @@ func (h *HTTP) tryExactLearnMatch(
 		firstMatch, firstRec, firstRP, firstOwn, hasDeclared, poolGroup = m, recShape, rp, false, decl, pg
 	}
 
+	// Non-first members of repeatable chains may only answer via chainNext on
+	// an active chain connection: fall back to readLearnPass/learnScopeIn so
+	// followers are filtered out cleanly before pairing.
+	if !firstOwn && integrations.RepeatableChainFollower(mockDb, firstMatch.Name) {
+		return fullRoundOutcome{step: fullRoundFallback}, nil
+	}
+	for _, gm := range poolGroup {
+		if integrations.RepeatableChainFollower(mockDb, gm.Name) {
+			return fullRoundOutcome{step: fullRoundFallback}, nil
+		}
+	}
+
 	// Verify mode cross-check: when ExactViewVerify is on, check our fast-path
 	// winner against a full reference readLearnPass + learn.Pair at the same
 	// round instant (snap.At == meta.At).
@@ -309,7 +321,7 @@ func (h *HTTP) tryExactLearnMatch(
 			// Skip check if a concurrent call answered firstMatch between our
 			// lookup and SnapshotRound (tracker.Answer does not bump meta.At).
 			if !firstOwn || tracker == nil || !tracker.Answered(firstMatch.Name) {
-				refSc := h.learnScopeIn(snap, live, liveShape, n, opts.LearnPool)
+				refSc := h.learnScopeIn(mockDb, snap, live, liveShape, n, opts.LearnPool)
 				refRes := learn.Pair(liveShape, refSc.cands)
 				if refRes.Outcome != learn.Exact || refSc.mocks[refRes.Index] != firstMatch || refSc.own[refRes.Index] != firstOwn {
 					var refName string
@@ -443,7 +455,7 @@ func (h *HTTP) buildRetakePool(
 	// When the store is still at meta.At, ask the full path's RoundSnapshot
 	// + learnScopeIn directly so the pool is identical by construction.
 	if snap, ok := integrations.SnapshotRound(mockDb, integrations.RoundQuery{Tracker: tracker}); ok && snap.At == meta.At {
-		return h.learnScopeIn(snap, live, liveShape, n, learnPool).http
+		return h.learnScopeIn(mockDb, snap, live, liveShape, n, learnPool).http
 	}
 	// The round already moved under h.claim / tracker.Answer: reconstruct
 	// pass 1's perTest and session tiers (including recordings with variables

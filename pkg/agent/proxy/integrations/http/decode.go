@@ -474,30 +474,60 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			)
 			switch {
 			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
-				// Record's full round: the learn step decides every request
-				// (design v14 §7.2), and its first pass is the request's
-				// first read of the round. Once the set's learn step ended
-				// (a retry cycle, integrations.LearnEnder) a request is
-				// served as a replay serves it, below: nothing is paired,
-				// nor learned.
-				stub, lmiss, err = h.learnMatchIn(reqCtx, input, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts, integrations.CallRound{}, &call)
-				ok = stub != nil
+				// Record's full round: on a connection whose repeatable chain is
+				// in progress, the chain's next recording answers first when it
+				// matches in the same view (or in a gap between tests). Otherwise
+				// the learn step decides the request (design v14 §7.2). Once the
+				// set's learn step ended (a retry cycle, integrations.LearnEnder)
+				// a request is served as a replay serves it, below: nothing is
+				// paired, nor learned.
+				var mark integrations.CallRound
+				if follow.Next != "" {
+					if l, linkOK := integrations.OnceLinkOf(mockDb, follow.Next); linkOK && l.Repeatable {
+						call = integrations.MarkCallRound(mockDb)
+						db, restaged = integrations.HoldToRound(mockDb, call)
+						followed = follow.For(call)
+						if followed == "" && integrations.InGapView(db) {
+							followed = follow.ForGap(call)
+						}
+						if followed == "" {
+							h.Logger.Info("a once series' chain ended: the replay's view moved since this connection's last call of the series (a test began or ended, or a test set was staged), so the series' next recording does not answer this call ahead of the open test's own; the call is answered as any call is",
+								zap.String("series", follow.Series), zap.String("next", follow.Next), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)))
+						} else {
+							stub, err = h.chainNext(reqCtx, input, db, chainCall{next: followed, series: follow.Series, call: shapeSummary(request), tag: models.URLPathTag(ctx, request.Method, request.URL)},
+								h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
+									return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
+								})
+							ok = stub != nil
+						}
+						if !ok && err == nil {
+							mark = call
+						}
+					}
+				}
+				if !ok && err == nil {
+					stub, lmiss, err = h.learnMatchIn(reqCtx, input, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts, mark, &call)
+					ok = stub != nil
+					if !ok {
+						// The call's one hold: the variable pass, the
+						// pairing's own-repeat count and repeat note, and the
+						// miss read it, held to the round the learn step's
+						// first pass read and to the view that pass read in
+						// (integrations.CallRound.InStoreView). So a view a
+						// test's begin or end installs after that read, before
+						// any of them or between two, is a move to all of them
+						// (integrations.CallViewMoved), and none of their
+						// verdicts joins a read of one view with a read of the
+						// next. A call whose view moved after its learn step
+						// decided it still reads the shared scopes (the pool,
+						// the worker scope, the start-up) in the view in
+						// force, but the hold never answers it from another
+						// test's own recordings: it misses, plainly.
+						db, restaged = integrations.HoldToRound(mockDb, call)
+					}
+				}
 				if !ok {
-					// The call's one hold: the variable pass, the
-					// pairing's own-repeat count and repeat note, and the
-					// miss read it, held to the round the learn step's
-					// first pass read and to the view that pass read in
-					// (integrations.CallRound.InStoreView). So a view a
-					// test's begin or end installs after that read, before
-					// any of them or between two, is a move to all of them
-					// (integrations.CallViewMoved), and none of their
-					// verdicts joins a read of one view with a read of the
-					// next. A call whose view moved after its learn step
-					// decided it still reads the shared scopes (the pool,
-					// the worker scope, the start-up) in the view in
-					// force, but the hold never answers it from another
-					// test's own recordings: it misses, plainly.
-					db, restaged = integrations.HoldToRound(mockDb, call)
+					integrations.HideRepeatableChainFollowers(db)
 				}
 				if !ok && err == nil && (lmiss == nil || !lmiss.moved) {
 					// The learn step neither serves nor learns onto a
@@ -569,6 +599,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// ended since its last call) ends here, said: the call
 					// is answered as any call is, the open test's own first.
 					followed = follow.For(call)
+					if followed == "" && follow.Next != "" && integrations.InGapView(db) {
+						if l, linkOK := integrations.OnceLinkOf(db, follow.Next); linkOK && l.Repeatable {
+							followed = follow.ForGap(call)
+						}
+					}
 					if follow.Next != "" && followed == "" {
 						h.Logger.Info("a once series' chain ended: the replay's view moved since this connection's last call of the series (a test began or ended, or a test set was staged), so the series' next recording does not answer this call ahead of the open test's own; the call is answered as any call is",
 							zap.String("series", follow.Series), zap.String("next", follow.Next), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)))
@@ -581,6 +616,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						ok = stub != nil
 					}
 					if !ok && err == nil {
+						// Non-first members of repeatable chains may only
+						// answer via chainNext above, never via fallback
+						// matchers when no chain is in progress on this
+						// connection.
+						integrations.HideRepeatableChainFollowers(db)
 						// A call one of the open test's own recordings is,
 						// answered or not (ownCall), is read with the set's
 						// background hidden once the background is about to

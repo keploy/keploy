@@ -24,16 +24,56 @@ type OnceLink struct {
 	First bool
 	// Next is the recording placed after it; "" for the series' last.
 	Next string
+	// Repeatable says the chain's series is repeatable (Chain without Once):
+	// its members repeat across test windows, and non-first members are hidden
+	// outside an active chain on a connection so out-of-chain calls cannot
+	// steal them.
+	Repeatable bool
 }
 
 // OnceLinkOf is db's OnceLink of the recording named mock (OnceChains);
-// false for a recording of no once series, and from a db that cannot tell.
+// false for a recording of no once or chained series, and from a db that
+// cannot tell.
 func OnceLinkOf(db MockMemDb, mock string) (OnceLink, bool) {
 	c, ok := db.(OnceChains)
 	if !ok {
 		return OnceLink{}, false
 	}
 	return c.OnceLink(mock)
+}
+
+// RepeatableChainFollower reports whether mock is a non-first member of a
+// repeatable chain in db: such recordings may only answer when followed via
+// chainNext on a connection whose chain began with the series' first call.
+func RepeatableChainFollower(db MockMemDb, mock string) bool {
+	l, ok := OnceLinkOf(db, mock)
+	return ok && l.Repeatable && !l.First
+}
+
+// ChainFollowerHider is an optional capability of a store HoldToRound
+// returned for one call: hiding non-first members of repeatable chains on the
+// fallback path (outside chainNext), and reporting whether the held view is a
+// gap between tests (no open test window).
+type ChainFollowerHider interface {
+	HideRepeatableChainFollowers()
+	InGapView() bool
+}
+
+// HideRepeatableChainFollowers hides non-first members of repeatable chains
+// from reads and consume doors of db in place, when db supports
+// ChainFollowerHider. Mutating in place preserves any wrapper around the
+// call's held store.
+func HideRepeatableChainFollowers(db MockMemDb) {
+	if h, ok := db.(ChainFollowerHider); ok {
+		h.HideRepeatableChainFollowers()
+	}
+}
+
+// InGapView reports whether db's held view is explicitly a pool/gap view
+// between tests (no test window is open). False when unknown (fail closed).
+func InGapView(db MockMemDb) bool {
+	h, ok := db.(ChainFollowerHider)
+	return ok && h.InGapView()
 }
 
 // DeclaredBackground reports whether m, a recording of db, is one of the
@@ -43,18 +83,18 @@ func OnceLinkOf(db MockMemDb, mock string) (OnceLink, bool) {
 //   - one of db's background recordings (InBackground): of a set the
 //     background rules serve, or, in a test under any rules, one of the
 //     worker scope the run reached that the view holds as no test's own;
-//   - a recording of a once series (OnceLinkOf), wherever its call lands, in
-//     a test or between tests, unless the open test owns it
-//     (OwnedByOpenTest, which a store that cannot tell answers yes): a
-//     declared background rule placed it in worker:, and it answers one
-//     call in the run wherever the application makes it.
+//   - a recording of a once or repeatable chained series (OnceLinkOf),
+//     wherever its call lands, in a test or between tests, unless the open
+//     test owns it (OwnedByOpenTest, which a store that cannot tell answers
+//     yes): a declared background rule placed it in worker:, and it answers
+//     its call in the run wherever the application makes it.
 //
 // Without the second, in a set the background rules do not serve (its
-// mappings.yaml carries no recordedWith mark), a once series' recording
-// answering a call between tests compared its declared clock fields as
-// recorded, so a credential's last-use touch made after its test's window
-// ended missed on the time it stamps. Any other worker: recording between
-// tests of such a set still compares as recorded. false for a nil m.
+// mappings.yaml carries no recordedWith mark), a once or repeatable chained
+// series' recording answering a call between tests compared its declared clock
+// fields as recorded, so a credential's last-use touch made after its test's
+// window ended missed on the time it stamps. Any other worker: recording
+// between tests of such a set still compares as recorded. false for a nil m.
 func DeclaredBackground(db MockMemDb, m *models.Mock) bool {
 	if m == nil {
 		return false
@@ -105,6 +145,29 @@ func (f OnceFollow) For(call CallRound) string {
 		return ""
 	}
 	return f.Next
+}
+
+// ForGap is f.Next when call was marked in the same staging epoch as f.at
+// (SameEpoch), "" otherwise: used only when a repeatable chain straddles a
+// test's end into a gap between tests (no open test window), so it can finish
+// on its connection without ever crossing a restaging or into an open test.
+func (f OnceFollow) ForGap(call CallRound) string {
+	if !SameEpoch(f.at, call) {
+		return ""
+	}
+	return f.Next
+}
+
+// SameEpoch reports whether a and b were marked in the same staging epoch
+// (RoundAt.Epoch, regardless of view boundary count). Fail closed when one is
+// read and the other is not, or either lacks a known round.
+func SameEpoch(a, b CallRound) bool {
+	if !a.Read() || !b.Read() {
+		return !a.Read() && !b.Read()
+	}
+	x, xKnown := a.Round()
+	y, yKnown := b.Round()
+	return xKnown && yKnown && x.Epoch == y.Epoch
 }
 
 // InOneView reports whether the calls marked a and b (MarkCallRound) were

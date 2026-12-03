@@ -1192,10 +1192,10 @@ func (a *Agent) diskRecordedBefore() func(t time.Time, visit func(*models.Mock) 
 // place it comes after every place the run reached (onceMembers).
 func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	a.provenMu.Lock()
-	once := onceMembers(a.proven.series, a.proven.once)
+	unplaced := onceMembers(a.proven.series, a.proven.once, a.proven.chains)
 	a.provenMu.Unlock()
 	a.scopeMu.Lock()
-	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
+	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, unplaced)
 	has := len(a.testWorker) > 0
 	a.scopeMu.Unlock()
 	ws, ok := es.(coreAgent.ExactWorkerServer)
@@ -1434,10 +1434,14 @@ func backgroundOf(worker []models.MockEntry, pool []string, byName map[string]*m
 // (proxy.MockManager.SetPoolSeries): a name two series hold belongs to the
 // first in series order, so it is a once member only when that series is
 // once, and an empty name is none.
-func onceMembers(series map[string][]string, once []string) map[string]bool {
-	isOnce := make(map[string]bool, len(once))
-	for _, id := range once {
-		isOnce[id] = true
+func onceMembers(series map[string][]string, groups ...[]string) map[string]bool {
+	isUnplaced := map[string]bool{}
+	for _, list := range groups {
+		for _, id := range list {
+			if id != "" {
+				isUnplaced[id] = true
+			}
+		}
 	}
 	held := map[string]bool{}
 	out := map[string]bool{}
@@ -1447,7 +1451,7 @@ func onceMembers(series map[string][]string, once []string) map[string]bool {
 				continue
 			}
 			held[n] = true
-			if isOnce[id] {
+			if isUnplaced[id] {
 				out[n] = true
 			}
 		}

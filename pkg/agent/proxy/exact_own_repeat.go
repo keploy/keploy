@@ -50,6 +50,29 @@ func (h *heldScope) HidesBackground() bool {
 }
 
 var _ integrations.BackgroundHider = (*heldScope)(nil)
+var _ integrations.ChainFollowerHider = (*heldScope)(nil)
+
+// HideRepeatableChainFollowers implements integrations.ChainFollowerHider:
+// hides non-first members of repeatable chains on h (one call's held store)
+// in place so fallback matchers outside chainNext cannot match or consume them.
+func (h *heldScope) HideRepeatableChainFollowers() {
+	h.hideChainFollowers = true
+}
+
+// InGapView implements integrations.ChainFollowerHider: reports whether h's
+// held view is explicitly a pool/gap view between tests (not a test window).
+func (h *heldScope) InGapView() bool {
+	v := h.readView()
+	return v != nil && v.test == ""
+}
+
+func (h *heldScope) repeatableChainFollower(name string) bool {
+	if h.MockManager == nil {
+		return false
+	}
+	l, ok := h.OnceLink(name)
+	return ok && l.Repeatable && !l.First && !h.heldIn.owns(name)
+}
 
 // RefusesAnswer implements integrations.BackgroundHider: refuses.
 func (h *heldScope) RefusesAnswer(mk *models.Mock) bool {
@@ -61,6 +84,9 @@ func (h *heldScope) RefusesAnswer(mk *models.Mock) bool {
 // test does not own (background), about to answer the call.
 func (h *heldScope) refuses(mk *models.Mock) bool {
 	if mk != nil && h.othersOwn(h.movedTo(), mk) {
+		return true
+	}
+	if mk != nil && h.hideChainFollowers && h.repeatableChainFollower(mk.Name) {
 		return true
 	}
 	if mk == nil || h.owns == nil && !h.hideBg || !h.background(mk.Name) {
@@ -81,6 +107,9 @@ func (h *heldScope) hides(mk *models.Mock) bool {
 // was decided in a view that did not own name, and the view in force that
 // replaced it does (othersOwn's, read by name alone, MockSpent's).
 func (h *heldScope) hidesName(name string) bool {
+	if h.hideChainFollowers && h.repeatableChainFollower(name) {
+		return true
+	}
 	if h.hideBg && h.background(name) {
 		return true
 	}
@@ -175,12 +204,12 @@ func (h *heldScope) background(name string) bool {
 // after the read); mocks itself when it hides nothing.
 func (h *heldScope) unhidden(mocks []*models.Mock) []*models.Mock {
 	moved := h.movedTo()
-	if !h.hideBg && moved == nil {
+	if !h.hideBg && !h.hideChainFollowers && moved == nil {
 		return mocks
 	}
 	out := mocks
 	for i, mk := range mocks {
-		hide := mk != nil && (h.hideBg && h.background(mk.Name) || h.othersOwn(moved, mk))
+		hide := mk != nil && (h.hideChainFollowers && h.repeatableChainFollower(mk.Name) || h.hideBg && h.background(mk.Name) || h.othersOwn(moved, mk))
 		if !hide {
 			if len(out) != len(mocks) {
 				out = append(out, mk)
