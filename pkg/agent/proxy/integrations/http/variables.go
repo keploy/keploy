@@ -623,6 +623,9 @@ type varHit struct {
 	// saw is every binding of table the check read, by name, with its value:
 	// a bind refused over one of them is no race (serveVariablesBy).
 	saw map[string]string
+	// lookup reads a variable's binding in this run for answer rendering
+	// (trailedLookup for a trailing recording, table.Lookup otherwise).
+	lookup func(string) (variables.Binding, bool)
 }
 
 // varScope is the scopes a call's variables are checked in, each read before
@@ -640,6 +643,8 @@ type varScope struct {
 	// a recording with variables is compared under, as the strict pass
 	// compares every other call.
 	rules declaredRules
+	// trail looks up the test a worker recording trails (integrations.TrailOf).
+	trail func(string) learn.Trail
 }
 
 // readVarScope reads the scopes of mockDb, before the pool is read: a scope
@@ -649,6 +654,9 @@ func readVarScope(mockDb integrations.MockMemDb) varScope {
 	var s varScope
 	s.table = variableTable(mockDb)
 	s.rules = declaredIn(mockDb)
+	if mockDb != nil {
+		s.trail = func(name string) learn.Trail { return integrations.TrailOf(mockDb, name) }
+	}
 	if s.table != nil {
 		s.gen = s.table.Gen()
 	}
@@ -659,6 +667,13 @@ func readVarScope(mockDb integrations.MockMemDb) varScope {
 		}
 	}
 	return s
+}
+
+func (s varScope) trailOf(name string) learn.Trail {
+	if s.trail == nil {
+		return learn.Trail{}
+	}
+	return s.trail(name)
 }
 
 // of is the table a call m answers binds in, and its scope when read.
@@ -690,7 +705,7 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 			return nil, nil, ctx.Err()
 		}
 		table, gen := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, live, m, table, scope.trailOf(m.Name), scope.rules, headerNoise, userBodyNoise, urlNoise)
 		switch {
 		case hit != nil:
 			hit.table, hit.gen = table, gen
@@ -711,6 +726,10 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 // evidence why a mock the call fits cannot answer it, or neither when the call
 // is not this mock's.
 func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, rules declaredRules, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
+	return h.fitVariablesIn(ctx, input, live, m, table, learn.Trail{}, rules, headerNoise, userBodyNoise, urlNoise)
+}
+
+func (h *HTTP) fitVariablesIn(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, tr learn.Trail, rules declaredRules, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
 	if m.Spec.HTTPReq == nil {
 		return nil, nil
 	}
@@ -958,7 +977,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, refuse)
+	return holdVariables(m, decls, liveAt, table, tr, user.timeForm, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -979,9 +998,10 @@ func typeChanged(mock, name string, vp varPlace, expected, actual string) *varPr
 // (liveAt holds the call's values at m's places): it returns the hit and what
 // it binds, or the evidence why they do not hold, or neither when the call is
 // another test's.
-func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
+func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, tr learn.Trail, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
 	// 2. The variables hold.
-	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}}
+	lookup, outside := trailedLookup(table, tr)
+	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}, lookup: lookup}
 	taken := map[string]variables.Binding{} // this call's new bindings, by name
 	runOf := wordRunsOf(m, decls, liveAt)
 	for _, d := range decls {
@@ -997,7 +1017,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw}
 			continue
 		}
-		if bound, ok := table.Lookup(d.name); ok {
+		if bound, ok := lookup(d.name); ok {
 			hit.saw[bound.Name] = bound.Value
 			if !variables.SameValue(bound.Recorded, d.recorded, false) {
 				if bound.Given && !models.IsGivenVariable(d.name) {
@@ -1005,6 +1025,13 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 					// set: a call that names it with another is no call of
 					// another test, but a declaration keploy cannot follow.
 					return refuse(fmt.Sprintf("it names variable %s after the template key the test case's request sends, but records it as %q where config.yaml records %q: the learn step and the templates disagree", d.name, d.recorded, bound.Recorded))
+				}
+				if outside(d.name) {
+					return nil, (&varProblem{
+						mock: m.Name, name: d.name, expected: d.recorded, actual: bound.Recorded,
+						why:  fmt.Sprintf("variable %s is recorded here with another value than where %s bound it (%s %s)", d.name, tr.Test, bound.Mock, bound.Place),
+						next: "re-record the test if the trailed test's value changed",
+					}).boundAt(bound.Mock)
 				}
 				// Recorded with another value than the one the test bound: a
 				// call of another test (reusable mocks are seen by every
@@ -1018,7 +1045,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			}
 			continue
 		}
-		if d.bind == nil && len(d.use) == 0 && table.AnsweredAsRecorded(d.name) {
+		if d.bind == nil && len(d.use) == 0 && answeredAsRecorded(table, tr, d.name) {
 			// A run's variable the test only receives, from an earlier test
 			// this replay did not run before it: its answers hold the value
 			// recorded, which no check of this call reads.
@@ -1032,6 +1059,13 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 				sent = liveAt[d.use[0].key()].value
 			} else {
 				place = d.answer[0].raw
+			}
+			if outside(d.name) {
+				return nil, &varProblem{
+					mock: m.Name, name: d.name, place: place, actual: sent,
+					why:  fmt.Sprintf("variable %s is used at %s, and is not bound in this run by %s, which %s trails", d.name, place, tr.Test, m.Name),
+					next: fmt.Sprintf("run %s before this trailing call, or re-record if %s no longer binds variable %s", tr.Test, tr.Test, d.name),
+				}
 			}
 			if models.IsGivenVariable(d.name) {
 				// No call binds a given: the test gives it.
@@ -1060,6 +1094,13 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 				mock: m.Name, name: d.name, place: place, actual: sent,
 				why:  why,
 				next: fmt.Sprintf("the call that first carries variable %s was not made, or not before this one: if the application now makes its calls in another order or no longer makes that call, re-record the test", d.name),
+			}
+		}
+		if outside(d.name) {
+			return nil, &varProblem{
+				mock: m.Name, name: d.name, place: d.bind.raw, actual: liveAt[d.bind.key()].value,
+				why:  fmt.Sprintf("variable %s is %s's, which %s trails, and that test's scope is not running: keploy binds none of its variables in another test's scope", d.name, tr.Test, m.Name),
+				next: "re-record the test so the variable is bound in the trailed test's own window",
 			}
 		}
 		v := liveAt[d.bind.key()]
@@ -1477,7 +1518,7 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 			live = &v
 		}
 		table, _ := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, *live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, *live, m, table, scope.trailOf(m.Name), scope.rules, headerNoise, userBodyNoise, urlNoise)
 		return hit != nil || problem != nil
 	}
 }
@@ -1604,6 +1645,9 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 			if b.Name == name {
 				return b, true
 			}
+		}
+		if hit.lookup != nil {
+			return hit.lookup(name)
 		}
 		return table.Lookup(name)
 	}
