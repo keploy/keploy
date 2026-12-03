@@ -482,8 +482,9 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				} else {
 					continue
 				}
-				// Never excuse an unexpected header/trailer absent from the recording.
-				if !inRow || rows[row].Expected.Value == nil {
+				// Never excuse a protected header/trailer or an unexpected
+				// header/trailer absent from the recording.
+				if models.IsProtectedHeader(name) || !inRow || rows[row].Expected.Value == nil {
 					continue
 				}
 				grpcDiffs = append(grpcDiffs, envrewrite.GRPCResponseDiff{
@@ -510,7 +511,11 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				grpcDiffs = append(grpcDiffs, d)
 			}
 		}
+		prevEnvNoiseLen := len(result.EnvNoise)
 		for _, path := range envrewrite.ApplyGRPCResponse(result, grpcDiffs, ignoreOrdering, mo.envRewrites) {
+			if isProtectedGRPCMetadataPath(path) {
+				continue
+			}
 			delete(differences, path)
 			if i, ok := bodyRows[path]; ok {
 				result.BodyResult[i].Normal = true
@@ -521,6 +526,16 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			if i, ok := trailerRows[path]; ok {
 				result.TrailerResult[i].Normal = true
 			}
+		}
+		if len(result.EnvNoise) > prevEnvNoiseLen {
+			kept := result.EnvNoise[:prevEnvNoiseLen]
+			for _, hit := range result.EnvNoise[prevEnvNoiseLen:] {
+				if isProtectedGRPCEnvNoiseField(hit.Field) {
+					continue
+				}
+				kept = append(kept, hit)
+			}
+			result.EnvNoise = kept
 		}
 	}
 
@@ -1322,4 +1337,30 @@ var invalidNoiseWarned sync.Map
 func firstInvalidNoiseWarning(key string) bool {
 	_, seen := invalidNoiseWarned.LoadOrStore(key, true)
 	return !seen
+}
+
+func isProtectedGRPCMetadataPath(path string) bool {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.ordinary_headers."))
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.pseudo_headers."))
+	case strings.HasPrefix(path, "trailers.ordinary_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers.ordinary_headers."))
+	case strings.HasPrefix(path, "trailers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers."))
+	default:
+		return false
+	}
+}
+
+func isProtectedGRPCEnvNoiseField(field string) bool {
+	lower := strings.ToLower(strings.TrimSpace(field))
+	if name, ok := strings.CutPrefix(lower, "header."); ok {
+		return models.IsProtectedHeader(name)
+	}
+	if name, ok := strings.CutPrefix(lower, "trailer."); ok {
+		return models.IsProtectedHeader(name)
+	}
+	return false
 }

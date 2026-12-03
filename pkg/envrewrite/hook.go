@@ -34,6 +34,69 @@ type HeaderExcusal struct {
 	Reason string // deterministic explanation naming the key/env fact, never values
 }
 
+// FieldExcusal records one deterministic env-rewrite excusal on a non-header
+// request field (for example "path", "query.<name>", "body", or "body.<n>")
+// for the winning mock's audit report. It names only the field, rule, and
+// deterministic reason (env keys), never raw request or env values.
+type FieldExcusal struct {
+	Field  string
+	Rule   string
+	Reason string
+}
+
+// SubstitutedFieldExcusal builds a value-free FieldExcusal for a non-header
+// request field whose recorded-vs-live difference was explained by one or more
+// admission-rewritten environment variable keys.
+func SubstitutedFieldExcusal(field string, envKeys []string) FieldExcusal {
+	keys := sortedUniqueKeys(envKeys)
+	reason := "substituted by env rewrite"
+	if len(keys) > 0 {
+		reason = "substituted by " + strings.Join(keys, ",")
+	}
+	return FieldExcusal{
+		Field:  strings.TrimSpace(field),
+		Rule:   "pod_identity_value",
+		Reason: reason,
+	}
+}
+
+// EmptiedFieldExcusal builds a value-free FieldExcusal for a non-header
+// request field whose recorded value was omitted on replay because the
+// corresponding environment variable was emptied by admission.
+func EmptiedFieldExcusal(field string, envKeys []string) FieldExcusal {
+	keys := sortedUniqueKeys(envKeys)
+	reason := "recorded value emptied on replay"
+	if len(keys) > 0 {
+		reason = "recorded value emptied on replay (" + strings.Join(keys, ",") + ")"
+	}
+	return FieldExcusal{
+		Field:  strings.TrimSpace(field),
+		Rule:   "pod_identity_value",
+		Reason: reason,
+	}
+}
+
+func sortedUniqueKeys(envKeys []string) []string {
+	if len(envKeys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(envKeys))
+	out := make([]string, 0, len(envKeys))
+	for _, k := range envKeys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // OutgoingHeaderMatcher is an optional interface implemented by enterprise's
 // registered RequestMatcher to evaluate deterministic outgoing request header
 // excusals (such as pod_identity_value and env_name_key) under the canonical
@@ -190,42 +253,58 @@ func MatchOutgoingHeader(ctx context.Context, headerName, recordedVal, liveVal s
 	return HeaderExcusal{}, false
 }
 
-// BuildHeaderExcusalReport builds a MockMismatchReport (Answer:
-// models.AnswerHeaderExcused) summarizing excusals deduplicated by lowercased
-// header name in sorted order — naming only headers, rules, and deterministic
-// reasons, never header values. Returns nil when excusals has no valid entries.
-func BuildHeaderExcusalReport(protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) *models.MockMismatchReport {
-	if len(excusals) == 0 {
+// BuildFieldExcusalReport builds a MockMismatchReport (Answer:
+// models.AnswerHeaderExcused) summarizing deterministic header and non-header
+// field excusals deduplicated by field name in sorted order — naming only
+// field names, rules, and deterministic reasons (env keys), never raw request
+// or env values. Returns nil when both slices have no valid entries.
+func BuildFieldExcusalReport(protocol, actualSummary, destination, mockName string, headerExcusals []HeaderExcusal, fieldExcusals []FieldExcusal) *models.MockMismatchReport {
+	if len(headerExcusals) == 0 && len(fieldExcusals) == 0 {
 		return nil
 	}
-	byHeader := make(map[string]HeaderExcusal, len(excusals))
-	headers := make([]string, 0, len(excusals))
-	for _, ex := range excusals {
+	byField := make(map[string]FieldExcusal, len(headerExcusals)+len(fieldExcusals))
+	fields := make([]string, 0, len(headerExcusals)+len(fieldExcusals))
+	for _, ex := range headerExcusals {
 		h := strings.ToLower(strings.TrimSpace(ex.Header))
 		if h == "" {
 			continue
 		}
-		if _, dup := byHeader[h]; dup {
+		f := "header." + h
+		if _, dup := byField[f]; dup {
 			continue
 		}
-		ex.Header = h
-		byHeader[h] = ex
-		headers = append(headers, h)
+		byField[f] = FieldExcusal{
+			Field:  f,
+			Rule:   ex.Rule,
+			Reason: ex.Reason,
+		}
+		fields = append(fields, f)
 	}
-	if len(headers) == 0 {
+	for _, ex := range fieldExcusals {
+		f := strings.TrimSpace(ex.Field)
+		if f == "" {
+			continue
+		}
+		if _, dup := byField[f]; dup {
+			continue
+		}
+		ex.Field = f
+		byField[f] = ex
+		fields = append(fields, f)
+	}
+	if len(fields) == 0 {
 		return nil
 	}
-	sort.Strings(headers)
-	differs := make([]string, 0, len(headers))
-	reasons := make([]models.FieldReason, 0, len(headers))
-	parts := make([]string, 0, len(headers))
-	for _, h := range headers {
-		ex := byHeader[h]
-		field := "header." + h
+	sort.Strings(fields)
+	differs := make([]string, 0, len(fields))
+	reasons := make([]models.FieldReason, 0, len(fields))
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		ex := byField[f]
 		why := formatExcusalWhy(ex.Rule, ex.Reason)
-		differs = append(differs, field)
-		reasons = append(reasons, models.FieldReason{Field: field, Why: why})
-		parts = append(parts, field+" ("+why+")")
+		differs = append(differs, f)
+		reasons = append(reasons, models.FieldReason{Field: f, Why: why})
+		parts = append(parts, f+" ("+why+")")
 	}
 	return &models.MockMismatchReport{
 		Protocol:      protocol,
@@ -239,15 +318,31 @@ func BuildHeaderExcusalReport(protocol, actualSummary, destination, mockName str
 	}
 }
 
-// ReportHeaderExcusals reports the winning mock's deterministically excused
-// outgoing request headers via models.ReportAnswer (never including header
-// values). It is a no-op returning false when excusals is empty.
-func ReportHeaderExcusals(ctx context.Context, protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) bool {
-	r := BuildHeaderExcusalReport(protocol, actualSummary, destination, mockName, excusals)
+// BuildHeaderExcusalReport builds a MockMismatchReport (Answer:
+// models.AnswerHeaderExcused) summarizing excusals deduplicated by lowercased
+// header name in sorted order — naming only headers, rules, and deterministic
+// reasons, never header values. Returns nil when excusals has no valid entries.
+func BuildHeaderExcusalReport(protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) *models.MockMismatchReport {
+	return BuildFieldExcusalReport(protocol, actualSummary, destination, mockName, excusals, nil)
+}
+
+// ReportFieldExcusals reports the winning mock's deterministically excused
+// outgoing request header and non-header field differences via
+// models.ReportAnswer (never including raw values). It is a no-op returning
+// false when both slices have no valid entries.
+func ReportFieldExcusals(ctx context.Context, protocol, actualSummary, destination, mockName string, headerExcusals []HeaderExcusal, fieldExcusals []FieldExcusal) bool {
+	r := BuildFieldExcusalReport(protocol, actualSummary, destination, mockName, headerExcusals, fieldExcusals)
 	if r == nil {
 		return false
 	}
 	return models.ReportAnswer(ctx, r)
+}
+
+// ReportHeaderExcusals reports the winning mock's deterministically excused
+// outgoing request headers via models.ReportAnswer (never including header
+// values). It is a no-op returning false when excusals is empty.
+func ReportHeaderExcusals(ctx context.Context, protocol, actualSummary, destination, mockName string, excusals []HeaderExcusal) bool {
+	return ReportFieldExcusals(ctx, protocol, actualSummary, destination, mockName, excusals, nil)
 }
 
 func formatExcusalWhy(rule, reason string) string {

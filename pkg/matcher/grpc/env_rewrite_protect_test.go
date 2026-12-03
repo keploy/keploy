@@ -1,0 +1,208 @@
+package grpc
+
+import (
+	"strings"
+	"testing"
+
+	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
+)
+
+// stubPermissiveGRPCRespMatcher intentionally performs ZERO protect-list checks
+// and also attempts to excuse and record EnvNoise for protected keys (including
+// forced protected return keys and EnvNoise hits) so tests prove the OSS seam
+// in pkg/matcher/grpc/match.go enforces models.IsProtectedHeader itself.
+type stubPermissiveGRPCRespMatcher struct {
+	forceReturnKeys []string
+	forceEnvNoise   []models.EnvNoiseHit
+}
+
+func (stubPermissiveGRPCRespMatcher) ApplyHTTP(*models.Result, map[string][]string, map[string][]string, bool, []models.EnvRewrite) bool {
+	return false
+}
+
+func (s stubPermissiveGRPCRespMatcher) ApplyGRPC(res *models.Result, diffs []envrewrite.GRPCResponseDiff, _ bool, rewrites []models.EnvRewrite) []string {
+	var excused []string
+	for _, d := range diffs {
+		if d.Missing {
+			for _, rw := range rewrites {
+				if rw.Recorded != "" && rw.Replayed == "" && d.Expected == rw.Recorded {
+					excused = append(excused, d.Key)
+					res.EnvNoise = append(res.EnvNoise, models.EnvNoiseHit{
+						Field:  d.Field,
+						EnvKey: rw.Key,
+					})
+					break
+				}
+			}
+			continue
+		}
+		for _, rw := range rewrites {
+			if rw.Recorded != "" && rw.Replayed != "" && strings.Contains(d.Expected, rw.Recorded) {
+				if strings.ReplaceAll(d.Expected, rw.Recorded, rw.Replayed) == d.Actual {
+					excused = append(excused, d.Key)
+					res.EnvNoise = append(res.EnvNoise, models.EnvNoiseHit{
+						Field:  d.Field,
+						EnvKey: rw.Key,
+					})
+					break
+				}
+			}
+		}
+	}
+	excused = append(excused, s.forceReturnKeys...)
+	res.EnvNoise = append(res.EnvNoise, s.forceEnvNoise...)
+	return excused
+}
+
+// TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedMetadata_BothModes verifies
+// that pkg/matcher/grpc/match.go enforces models.IsProtectedHeader on both
+// ordinary headers and trailers before and after envrewrite.ApplyGRPCResponse
+// even when the registered ResponseMatcher performs no protect checks.
+func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedMetadata_BothModes(t *testing.T) {
+	rewrites := []models.EnvRewrite{
+		{Key: "HOSTNAME", Recorded: "pod-a", Replayed: "pod-b", Kind: models.EnvRewriteKindPod},
+		{Key: "EMPTIED_POD", Recorded: "sess-pod-a", Replayed: "", Kind: models.EnvRewriteKindEnv},
+	}
+
+	makeResp := func(headers, trailers map[string]string) models.GrpcResp {
+		hdrMap := map[string]string{}
+		for k, v := range headers {
+			hdrMap[k] = v
+		}
+		trlMap := map[string]string{
+			"grpc-status": "0",
+		}
+		for k, v := range trailers {
+			trlMap[k] = v
+		}
+		return models.GrpcResp{
+			Body: models.GrpcLengthPrefixedMessage{
+				DecodedData:   `{"ok":true}`,
+				MessageLength: uint32(len(`{"ok":true}`)),
+			},
+			Headers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{":status": "200"},
+				OrdinaryHeaders: hdrMap,
+			},
+			Trailers: models.GrpcHeaders{
+				PseudoHeaders:   map[string]string{},
+				OrdinaryHeaders: trlMap,
+			},
+		}
+	}
+
+	protectedCases := []struct {
+		name      string
+		header    string
+		recVal    string
+		actVal    string
+		absentAct bool
+	}{
+		{"set-cookie_substituted", "set-cookie", "route=pod-a; Path=/", "route=pod-b; Path=/", false},
+		{"set-cookie_emptied", "set-cookie", "sess-pod-a", "", true},
+		{"authorization_substituted", "authorization", "Bearer pod-a", "Bearer pod-b", false},
+		{"authorization_emptied", "authorization", "sess-pod-a", "", true},
+		{"x-api-key_substituted", "x-api-key", "key-pod-a", "key-pod-b", false},
+		{"x-api-key_emptied", "x-api-key", "sess-pod-a", "", true},
+		{"x-session-id_substituted", "x-session-id", "pod-a", "pod-b", false},
+		{"x-session-id_emptied", "x-session-id", "sess-pod-a", "", true},
+		{"grpc-custom_substituted", "grpc-custom", "pod-a", "pod-b", false},
+		{"grpc-custom_emptied", "grpc-custom", "sess-pod-a", "", true},
+		{"x-amz-date_substituted", "x-amz-date", "pod-a", "pod-b", false},
+		{"x-amz-date_emptied", "x-amz-date", "sess-pod-a", "", true},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			for _, isTrailer := range []bool{false, true} {
+				loc := "ordinary_header"
+				keyPrefix := "headers.ordinary_headers."
+				fieldPrefix := "header."
+				if isTrailer {
+					loc = "trailer"
+					keyPrefix = "trailers."
+					fieldPrefix = "trailer."
+				}
+
+				for _, tcCase := range protectedCases {
+					t.Run(loc+"/"+tcCase.name, func(t *testing.T) {
+						// Even if the stub explicitly tries to return the
+						// protected diff key and append EnvNoise for it (and
+						// also injects grpc-encoding), the OSS seam MUST reject
+						// both the key and the EnvNoise entries.
+						envrewrite.Register(nil, stubPermissiveGRPCRespMatcher{
+							forceReturnKeys: []string{
+								keyPrefix + tcCase.header,
+								keyPrefix + "grpc-encoding",
+							},
+							forceEnvNoise: []models.EnvNoiseHit{
+								{Field: fieldPrefix + tcCase.header, EnvKey: "HOSTNAME"},
+								{Field: fieldPrefix + "grpc-encoding", EnvKey: "HOSTNAME"},
+							},
+						})
+						t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+						recMeta := map[string]string{tcCase.header: tcCase.recVal}
+						actMeta := map[string]string{}
+						if !tcCase.absentAct {
+							actMeta[tcCase.header] = tcCase.actVal
+						}
+
+						var expResp, actResp models.GrpcResp
+						if isTrailer {
+							expResp = makeResp(nil, recMeta)
+							actResp = makeResp(nil, actMeta)
+						} else {
+							expResp = makeResp(recMeta, nil)
+							actResp = makeResp(actMeta, nil)
+						}
+
+						tc := &models.TestCase{Name: "grpc-protect-" + loc + "-" + tcCase.name, GrpcResp: expResp}
+						pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+						if pass {
+							t.Fatalf("protected %s %q MUST fail closed even with permissive response hook, res=%+v", loc, tcCase.header, res)
+						}
+						if len(res.EnvNoise) != 0 {
+							t.Fatalf("protected %s %q MUST NOT retain EnvNoise hits, got %+v", loc, tcCase.header, res.EnvNoise)
+						}
+					})
+				}
+
+				// Positive control: non-protected x-served-by passes on both
+				// ordinary headers and trailers, while any bogus grpc-encoding
+				// EnvNoise injected by the hook is stripped.
+				t.Run(loc+"/positive_control_x-served-by", func(t *testing.T) {
+					envrewrite.Register(nil, stubPermissiveGRPCRespMatcher{
+						forceReturnKeys: []string{keyPrefix + "grpc-encoding"},
+						forceEnvNoise:   []models.EnvNoiseHit{{Field: fieldPrefix + "grpc-encoding", EnvKey: "HOSTNAME"}},
+					})
+					t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+					recMeta := map[string]string{"x-served-by": "pod-a"}
+					actMeta := map[string]string{"x-served-by": "pod-b"}
+					var expResp, actResp models.GrpcResp
+					if isTrailer {
+						expResp = makeResp(nil, recMeta)
+						actResp = makeResp(nil, actMeta)
+					} else {
+						expResp = makeResp(recMeta, nil)
+						actResp = makeResp(actMeta, nil)
+					}
+					tc := &models.TestCase{Name: "grpc-control-" + loc, GrpcResp: expResp}
+					pass, res := Match(tc, &actResp, nil, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+					if !pass {
+						t.Fatalf("positive control %s x-served-by should pass, res=%+v", loc, res)
+					}
+					if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != fieldPrefix+"x-served-by" || res.EnvNoise[0].EnvKey != "HOSTNAME" {
+						t.Fatalf("EnvNoise = %+v, want single %sx-served-by hit (and grpc-encoding stripped)", res.EnvNoise, fieldPrefix)
+					}
+				})
+			}
+		})
+	}
+}

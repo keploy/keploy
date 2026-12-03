@@ -1036,15 +1036,28 @@ func recordedURL(r *models.HTTPReq) (string, url.Values) {
 // noise is masked in both (urlPath); a segment the mock learned
 // (url.path.<i>) may differ (segmentMayDiffer).
 func (k strictKnown) pathDiffs(rec, live string) []strictField {
+	diffs, _ := k.pathDiffsInternal(rec, live, false)
+	return diffs
+}
+
+func (k strictKnown) pathDiffsWithExcusals(rec, live string) ([]strictField, []envrewrite.FieldExcusal) {
+	return k.pathDiffsInternal(rec, live, true)
+}
+
+func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
 	if rec == live {
-		return nil
+		return nil, nil
 	}
 	r, l := k.urlPathOf(rec), k.urlPathOf(live)
 	if len(r.segs) == len(l.segs) {
 		same, read := true, k.pathReadings(r)
+		var pathKeys []string
 		for i := range r.segs {
 			if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
-				if _, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i]); ok {
+				if keys, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i]); ok {
+					if collect {
+						pathKeys = append(pathKeys, keys...)
+					}
 					continue
 				}
 				same = false
@@ -1052,10 +1065,13 @@ func (k strictKnown) pathDiffs(rec, live string) []strictField {
 			}
 		}
 		if same {
-			return nil
+			if collect && len(pathKeys) > 0 {
+				return nil, []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("path", pathKeys)}
+			}
+			return nil, nil
 		}
 	}
-	return []strictField{field(valueDiff("path", rec, live))}
+	return []strictField{field(valueDiff("path", rec, live))}, nil
 }
 
 // segmentMayDiffer reports whether the path segment at i may differ from its
@@ -1316,6 +1332,15 @@ func marksAt(marks [][]bool, i int) []bool {
 // presigned URL's signing parameters are read by their grammar
 // (presignedDiffs).
 func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
+	diffs, _ := k.queryDiffsInternal(rec, live, false)
+	return diffs
+}
+
+func (k strictKnown) queryDiffsWithExcusals(rec, live url.Values) ([]strictField, []envrewrite.FieldExcusal) {
+	return k.queryDiffsInternal(rec, live, true)
+}
+
+func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
 	byGrammar, signing := presignedDiffs(rec, live)
 	names := map[string]bool{}
 	for name := range rec {
@@ -1325,6 +1350,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		names[name] = true
 	}
 	var out []strictField
+	var excusals []envrewrite.FieldExcusal
 	for _, name := range sortedNames(names) {
 		if strings.HasPrefix(strings.ToLower(name), "keploy") {
 			continue
@@ -1341,7 +1367,10 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		switch {
 		case !inLive:
 			if len(rv) == 1 {
-				if _, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+					if collect {
+						excusals = append(excusals, envrewrite.EmptiedFieldExcusal(path, keys))
+					}
 					continue
 				}
 			}
@@ -1355,7 +1384,10 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 			continue
 		}
 		if len(rv) == 1 && len(lv) == 1 {
-			if _, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+			if keys, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+				if collect {
+					excusals = append(excusals, envrewrite.SubstitutedFieldExcusal(path, keys))
+				}
 				continue
 			}
 		}
@@ -1364,7 +1396,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		}
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))
 	}
-	return out
+	return out, excusals
 }
 
 // headerDiffs compares two header sets: the same headers, each with the same
@@ -1624,10 +1656,64 @@ func maskValues(vals []string, noise []*regexp.Regexp) []string {
 	return out
 }
 
+// bodyEnvTracker collects value-free env-rewrite keys that excused request
+// body differences on a winning mock (nil during candidate evaluation so the
+// hot path allocates nothing).
+type bodyEnvTracker struct {
+	subKeys []string
+	empKeys []string
+}
+
+func (t *bodyEnvTracker) addSub(keys []string) {
+	if t != nil {
+		t.subKeys = append(t.subKeys, keys...)
+	}
+}
+
+func (t *bodyEnvTracker) addEmp(keys []string) {
+	if t != nil {
+		t.empKeys = append(t.empKeys, keys...)
+	}
+}
+
+func (t *bodyEnvTracker) empty() bool {
+	return t == nil || (len(t.subKeys) == 0 && len(t.empKeys) == 0)
+}
+
+func (t *bodyEnvTracker) excusals() []envrewrite.FieldExcusal {
+	if t.empty() {
+		return nil
+	}
+	switch {
+	case len(t.subKeys) > 0 && len(t.empKeys) > 0:
+		sub := envrewrite.SubstitutedFieldExcusal("body", t.subKeys)
+		emp := envrewrite.EmptiedFieldExcusal("body", t.empKeys)
+		return []envrewrite.FieldExcusal{{
+			Field:  "body",
+			Rule:   "pod_identity_value",
+			Reason: sub.Reason + "; " + emp.Reason,
+		}}
+	case len(t.subKeys) > 0:
+		return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("body", t.subKeys)}
+	default:
+		return []envrewrite.FieldExcusal{envrewrite.EmptiedFieldExcusal("body", t.empKeys)}
+	}
+}
+
 // bodyDiffs compares two bodies, by the recording's media type: a form or a
 // multipart form field by field, JSON field by field and element by element,
 // anything else byte for byte.
 func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
+	return k.bodyDiffsTracked(r, input, nil)
+}
+
+func (k strictKnown) bodyDiffsWithExcusals(r *models.HTTPReq, input *req) ([]strictField, []envrewrite.FieldExcusal) {
+	var track bodyEnvTracker
+	diffs := k.bodyDiffsTracked(r, input, &track)
+	return diffs, track.excusals()
+}
+
+func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *bodyEnvTracker) []strictField {
 	if r.BodyUndecoded {
 		if bytes.Equal(r.BodyRaw, input.body) {
 			return nil
@@ -1649,7 +1735,7 @@ func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
 	}
 	switch {
 	case form:
-		return k.formDiffs(r.Body, string(live))
+		return k.formDiffsTracked(r.Body, string(live), track)
 	case mediaTypeKey(recCT) == "multipart/form-data":
 		return k.multipartDiffs(recCT, r.Body, input.header.Get("Content-Type"), live)
 	}
@@ -1657,10 +1743,11 @@ func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
 	lv, lok := decodeJSONDoc(live)
 	if rok && lok {
 		var out []strictField
-		k.jsonDiffs(rv, lv, "body", "", "body", false, &out)
+		k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &out, track)
 		return out
 	}
-	if _, ok := envrewrite.MatchValue(k.envCtx, string(rec), string(live)); ok {
+	if keys, ok := envrewrite.MatchValue(k.envCtx, string(rec), string(live)); ok {
+		track.addSub(keys)
 		return nil
 	}
 	return []strictField{bodyChanged()}
@@ -1674,6 +1761,10 @@ func bodyChanged() strictField {
 // formDiffs compares two form bodies key by key: the same keys, each with the
 // same values, a repeated key's in any order, as the learn step reads them.
 func (k strictKnown) formDiffs(rec, live string) []strictField {
+	return k.formDiffsTracked(rec, live, nil)
+}
+
+func (k strictKnown) formDiffsTracked(rec, live string, track *bodyEnvTracker) []strictField {
 	rf, rerr := url.ParseQuery(rec)
 	lf, lerr := url.ParseQuery(live)
 	if rerr != nil || lerr != nil {
@@ -1701,7 +1792,8 @@ func (k strictKnown) formDiffs(rec, live string) []strictField {
 		switch {
 		case !inLive:
 			if len(rv) == 1 && !k.guards(key) {
-				if _, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+					track.addEmp(keys)
 					continue
 				}
 			}
@@ -1718,7 +1810,8 @@ func (k strictKnown) formDiffs(rec, live string) []strictField {
 			continue
 		}
 		if !guarded && len(rv) == 1 && len(lv) == 1 {
-			if _, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+			if keys, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+				track.addSub(keys)
 				continue
 			}
 		}
@@ -1941,6 +2034,10 @@ func decodeJSONDoc(b []byte) (interface{}, bool) {
 // scalar by value. learned: a container the mock learned holds this value, so
 // only its type is compared.
 func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField) {
+	k.jsonDiffsTracked(r, l, exact, risk, shape, learned, out, nil)
+}
+
+func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField, track *bodyEnvTracker) {
 	name := "body"
 	// refusal is, where keploy.yml's noise guards this field with patterns
 	// one side's value is outside of, why it is compared.
@@ -1976,7 +2073,8 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 	if jsonKind(r) != jsonKind(l) {
 		if !guarded && !k.noiseBarred(exact) && l == nil {
 			if rs, okR := r.(string); okR {
-				if _, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+					track.addEmp(keys)
 					return
 				}
 			}
@@ -2011,7 +2109,7 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 			lc, inLive := lv[key]
 			switch {
 			case inRec && inLive:
-				k.jsonDiffs(rc, lc, exact+"."+key, childRisk, childShape, learned, out)
+				k.jsonDiffsTracked(rc, lc, exact+"."+key, childRisk, childShape, learned, out, track)
 			// A member only the live body has is excused by an entry that
 			// does not name id keys (CoversAdded): one that does speaks for
 			// the recorded members, and a new id is none of them.
@@ -2020,7 +2118,8 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 			case !inLive:
 				if !k.guards(childRisk) {
 					if rs, okR := rc.(string); okR {
-						if _, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+						if empKeys, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+							track.addEmp(empKeys)
 							continue
 						}
 					}
@@ -2039,7 +2138,7 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 			return
 		}
 		for i := range rv {
-			k.jsonDiffs(rv[i], lv[i], exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out)
+			k.jsonDiffsTracked(rv[i], lv[i], exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out, track)
 		}
 	default:
 		if learned || sameScalar(r, l) {
@@ -2048,7 +2147,8 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 		rs, okR := r.(string)
 		ls, okL := l.(string)
 		if okR && okL && !guarded && !k.noiseBarred(exact) {
-			if _, ok := envrewrite.MatchValue(k.envCtx, rs, ls); ok {
+			if subKeys, ok := envrewrite.MatchValue(k.envCtx, rs, ls); ok {
+				track.addSub(subKeys)
 				return
 			}
 		}

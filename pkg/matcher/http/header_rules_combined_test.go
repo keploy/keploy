@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -92,10 +93,6 @@ func (stubCombinedRespMatcher) ApplyGRPC(*models.Result, []envrewrite.GRPCRespon
 //   - On present headers with value diffs, CompareHeaders headerNoise patterns
 //     run before envrewrite.ApplyHTTPResponse so pattern-matched headers are
 //     marked normal without duplicating EnvNoise.
-//   - Substring pattern noise ("key", "token", "x-id") NEVER excuses protected
-//     headers (X-Api-Key, X-Auth-Token, X-Idempotency-Key), while exact
-//     user-stored blank noise (header.etag: [], header.x-amz-request-id: [])
-//     remains honored.
 //   - Adding any unexplained diff (body or header) still FAILS.
 func TestMatch_CombinedEnvNoiseAndAbsentResponseHeaders_BothModes(t *testing.T) {
 	envrewrite.Register(nil, stubCombinedRespMatcher{})
@@ -244,70 +241,6 @@ func TestMatch_CombinedEnvNoiseAndAbsentResponseHeaders_BothModes(t *testing.T) 
 				}
 			})
 
-			t.Run("substring_pattern_noise_refuses_protected_headers_while_exact_blank_noise_passes", func(t *testing.T) {
-				hexRec := "0123456789abcdef0123456789abcdef"
-				hexAct := "fedcba9876543210fedcba9876543210"
-				for _, c := range []struct {
-					noiseKey string
-					hdrName  string
-				}{
-					{"header.key", "X-Api-Key"},
-					{"header.token", "X-Auth-Token"},
-					{"header.x-id", "X-Idempotency-Key"},
-				} {
-					tc := &models.TestCase{
-						Name: "shadow-" + c.hdrName,
-						Noise: map[string][]string{
-							c.noiseKey: {"^[0-9a-f]{32}$"},
-						},
-						HTTPResp: models.HTTPResp{
-							StatusCode: 200,
-							Header:     map[string]string{"Content-Type": "application/json", c.hdrName: hexRec},
-							Body:       `{"ok":true}`,
-						},
-					}
-					actual := &models.HTTPResp{
-						StatusCode: 200,
-						Header:     map[string]string{"Content-Type": "application/json", c.hdrName: hexAct},
-						Body:       `{"ok":true}`,
-					}
-					pass, _ := Match(tc, actual, nil, false, false, zap.NewNop(), false)
-					if pass {
-						t.Fatalf("substring pattern %q MUST NOT excuse protected response header %q", c.noiseKey, c.hdrName)
-					}
-				}
-
-				// Exact user-stored blank noise on protected headers (etag, x-amz-request-id) MUST still pass.
-				tcExactBlank := &models.TestCase{
-					Name: "exact-blank-protected",
-					Noise: map[string][]string{
-						"header.etag":             {},
-						"header.x-amz-request-id": {},
-					},
-					HTTPResp: models.HTTPResp{
-						StatusCode: 200,
-						Header: map[string]string{
-							"Content-Type":     "application/json",
-							"ETag":             `"v1"`,
-							"X-Amz-Request-Id": "req-1",
-						},
-						Body: `{"ok":true}`,
-					},
-				}
-				actualExactBlank := &models.HTTPResp{
-					StatusCode: 200,
-					Header: map[string]string{
-						"Content-Type":     "application/json",
-						"ETag":             `"v2"`,
-						"X-Amz-Request-Id": "req-2",
-					},
-					Body: `{"ok":true}`,
-				}
-				if pass, res := Match(tcExactBlank, actualExactBlank, nil, false, false, zap.NewNop(), false); !pass {
-					t.Fatalf("exact user-stored blank noise on ETag/X-Amz-Request-Id must still pass, res=%+v", res)
-				}
-			})
-
 			t.Run("unexplained_diff_still_fails", func(t *testing.T) {
 				tc := &models.TestCase{
 					Name: "combined-resp-unexplained",
@@ -379,6 +312,330 @@ func TestMatch_CombinedEnvNoiseAndAbsentResponseHeaders_BothModes(t *testing.T) 
 					if len(excusedAbsent) != 0 {
 						t.Fatalf("protected response header %q must not be recorded as excused, got %v", hdr, excusedAbsent)
 					}
+				}
+			})
+		})
+	}
+}
+
+// stubPermissiveHTTPRespMatcher intentionally performs ZERO protect-list checks
+// (excusing any header whose recorded->live diff is explained by substring
+// replacement or an emptied rewrite) so tests prove the OSS seam in
+// pkg/matcher/http/match.go enforces models.IsProtectedHeader itself.
+type stubPermissiveHTTPRespMatcher struct{}
+
+func (stubPermissiveHTTPRespMatcher) ApplyHTTP(res *models.Result, _, _ map[string][]string, _ bool, rewrites []models.EnvRewrite) bool {
+	for i := range res.HeadersResult {
+		hr := &res.HeadersResult[i]
+		if hr.Normal {
+			continue
+		}
+		expVal := strings.Join(hr.Expected.Value, ",")
+		actVal := strings.Join(hr.Actual.Value, ",")
+		key := hr.Expected.Key
+		if key == "" {
+			key = hr.Actual.Key
+		}
+		if hr.Expected.Value != nil && hr.Actual.Value == nil {
+			for _, rw := range rewrites {
+				if rw.Recorded != "" && rw.Replayed == "" && expVal == rw.Recorded {
+					hr.Normal = true
+					res.EnvNoise = append(res.EnvNoise, models.EnvNoiseHit{
+						Field:  "header." + strings.ToLower(key),
+						EnvKey: rw.Key,
+					})
+					break
+				}
+			}
+			continue
+		}
+		if hr.Expected.Value != nil && hr.Actual.Value != nil {
+			for _, rw := range rewrites {
+				if rw.Recorded != "" && rw.Replayed != "" && strings.Contains(expVal, rw.Recorded) {
+					if strings.ReplaceAll(expVal, rw.Recorded, rw.Replayed) == actVal {
+						hr.Normal = true
+						res.EnvNoise = append(res.EnvNoise, models.EnvNoiseHit{
+							Field:  "header." + strings.ToLower(key),
+							EnvKey: rw.Key,
+						})
+						break
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (stubPermissiveHTTPRespMatcher) ApplyGRPC(*models.Result, []envrewrite.GRPCResponseDiff, bool, []models.EnvRewrite) []string {
+	return nil
+}
+
+// TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedHeaders_BothModes proves
+// that pkg/matcher/http/match.go restores protected header rows and drops
+// protected EnvNoise hits after envrewrite.ApplyHTTPResponse even when the
+// registered ResponseMatcher has no protect-list check.
+func TestMatch_ResponseEnvRewriteSeamHardDeniesProtectedHeaders_BothModes(t *testing.T) {
+	envrewrite.Register(nil, stubPermissiveHTTPRespMatcher{})
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+	rewrites := []models.EnvRewrite{
+		{Key: "HOSTNAME", Recorded: "pod-a", Replayed: "pod-b", Kind: models.EnvRewriteKindPod},
+		{Key: "EMPTIED_POD", Recorded: "sess-pod-a", Replayed: "", Kind: models.EnvRewriteKindEnv},
+	}
+
+	protectedCases := []struct {
+		name      string
+		header    string
+		recVal    string
+		actVal    string
+		absentAct bool
+	}{
+		{"Set-Cookie_substituted", "Set-Cookie", "route=pod-a; Path=/", "route=pod-b; Path=/", false},
+		{"Set-Cookie_emptied", "Set-Cookie", "sess-pod-a", "", true},
+		{"Authorization_substituted", "Authorization", "Bearer pod-a", "Bearer pod-b", false},
+		{"Authorization_emptied", "Authorization", "sess-pod-a", "", true},
+		{"X-Api-Key_substituted", "X-Api-Key", "key-pod-a", "key-pod-b", false},
+		{"X-Api-Key_emptied", "X-Api-Key", "sess-pod-a", "", true},
+		{"X-Session-Id_substituted", "X-Session-Id", "pod-a", "pod-b", false},
+		{"X-Session-Id_emptied", "X-Session-Id", "sess-pod-a", "", true},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			for _, c := range protectedCases {
+				t.Run(c.name, func(t *testing.T) {
+					recHdrs := map[string]string{
+						"Content-Type": "application/json",
+						c.header:       c.recVal,
+					}
+					actHdrs := map[string]string{
+						"Content-Type": "application/json",
+					}
+					if !c.absentAct {
+						actHdrs[c.header] = c.actVal
+					}
+					tc := &models.TestCase{
+						Name: "http-protect-" + c.name,
+						HTTPResp: models.HTTPResp{
+							StatusCode: 200,
+							Header:     recHdrs,
+							Body:       `{"ok":true}`,
+						},
+					}
+					actual := &models.HTTPResp{
+						StatusCode: 200,
+						Header:     actHdrs,
+						Body:       `{"ok":true}`,
+					}
+					pass, res := Match(tc, actual, nil, false, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+					if pass {
+						t.Fatalf("protected response header %q MUST fail closed even with permissive hook, res=%+v", c.header, res)
+					}
+					if len(res.EnvNoise) != 0 {
+						t.Fatalf("protected response header %q MUST NOT record EnvNoise, got %+v", c.header, res.EnvNoise)
+					}
+				})
+			}
+
+			t.Run("positive_control_X-Served-By_passes", func(t *testing.T) {
+				tc := &models.TestCase{
+					Name: "http-control-served-by",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "application/json", "X-Served-By": "pod-a"},
+						Body:       `{"ok":true}`,
+					},
+				}
+				actual := &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json", "X-Served-By": "pod-b"},
+					Body:       `{"ok":true}`,
+				}
+				pass, res := Match(tc, actual, nil, false, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+				if !pass {
+					t.Fatalf("positive control X-Served-By should pass, res=%+v", res)
+				}
+				if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != "header.x-served-by" || res.EnvNoise[0].EnvKey != "HOSTNAME" {
+					t.Fatalf("EnvNoise = %+v, want single header.x-served-by hit", res.EnvNoise)
+				}
+			})
+
+			t.Run("mixed_protected_and_allowed_fails_and_keeps_only_allowed_env_noise", func(t *testing.T) {
+				tc := &models.TestCase{
+					Name: "http-mixed-protect",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header: map[string]string{
+							"Content-Type": "application/json",
+							"X-Served-By":  "pod-a",
+							"Set-Cookie":   "route=pod-a; Path=/",
+						},
+						Body: `{"ok":true}`,
+					},
+				}
+				actual := &models.HTTPResp{
+					StatusCode: 200,
+					Header: map[string]string{
+						"Content-Type": "application/json",
+						"X-Served-By":  "pod-b",
+						"Set-Cookie":   "route=pod-b; Path=/",
+					},
+					Body: `{"ok":true}`,
+				}
+				pass, res := Match(tc, actual, nil, false, false, zap.NewNop(), false, WithEnvRewrites(rewrites))
+				if pass {
+					t.Fatalf("mixed protected + allowed response MUST fail closed, res=%+v", res)
+				}
+				if len(res.EnvNoise) != 1 || res.EnvNoise[0].Field != "header.x-served-by" {
+					t.Fatalf("EnvNoise = %+v, want only header.x-served-by", res.EnvNoise)
+				}
+			})
+		})
+	}
+}
+
+// TestMatch_UserNoiseUnchangedAndExactKeyIsolates_BothModes verifies that:
+//  1. Plain user keploy.yml / test-case substring header noise patterns
+//     continue to behave identically to legacy OSS behavior in both scopes and
+//     both modes.
+//  2. matcher.ExactKey("x-id") matches X-Id and NEVER shadows X-Idempotency-Key.
+func TestMatch_UserNoiseUnchangedAndExactKeyIsolates_BothModes(t *testing.T) {
+	userCases := []struct {
+		name     string
+		noiseKey string
+		pattern  string
+		header   string
+		recVal   string
+		actVal   string
+	}{
+		{
+			name:     "token_pattern_on_X-Auth-Token",
+			noiseKey: "token",
+			pattern:  "^[0-9a-f]{32}$",
+			header:   "X-Auth-Token",
+			recVal:   "0123456789abcdef0123456789abcdef",
+			actVal:   "fedcba9876543210fedcba9876543210",
+		},
+		{
+			name:     "cookie_pattern_on_Set-Cookie",
+			noiseKey: "cookie",
+			pattern:  "^sid=[a-z]+; Path=/$",
+			header:   "Set-Cookie",
+			recVal:   "sid=abc; Path=/",
+			actVal:   "sid=def; Path=/",
+		},
+		{
+			name:     "auth_pattern_on_Authorization",
+			noiseKey: "auth",
+			pattern:  "^Bearer [a-z]+$",
+			header:   "Authorization",
+			recVal:   "Bearer alpha",
+			actVal:   "Bearer beta",
+		},
+		{
+			name:     "session_pattern_on_X-Session-Id",
+			noiseKey: "session",
+			pattern:  "^[0-9]+$",
+			header:   "X-Session-Id",
+			recVal:   "1001",
+			actVal:   "2002",
+		},
+		{
+			name:     "content_pattern_on_Content-Type",
+			noiseKey: "content",
+			pattern:  "^text/plain; charset=[a-z]$",
+			header:   "Content-Type",
+			recVal:   "text/plain; charset=a",
+			actVal:   "text/plain; charset=b",
+		},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			for _, c := range userCases {
+				for _, scope := range []string{"global", "testcase"} {
+					t.Run(c.name+"/"+scope, func(t *testing.T) {
+						recHdrs := map[string]string{c.header: c.recVal}
+						actHdrs := map[string]string{c.header: c.actVal}
+						if !strings.EqualFold(c.header, "Content-Type") {
+							recHdrs["Content-Type"] = "text/plain"
+							actHdrs["Content-Type"] = "text/plain"
+						}
+						tc := &models.TestCase{
+							Name: "user-noise-" + c.name + "-" + scope,
+							HTTPResp: models.HTTPResp{
+								StatusCode: 200,
+								Header:     recHdrs,
+								Body:       "ok",
+							},
+						}
+						actual := &models.HTTPResp{
+							StatusCode: 200,
+							Header:     actHdrs,
+							Body:       "ok",
+						}
+						var globalNoise map[string]map[string][]string
+						if scope == "global" {
+							globalNoise = map[string]map[string][]string{
+								"header": {c.noiseKey: {c.pattern}},
+							}
+						} else {
+							tc.Noise = map[string][]string{
+								"header." + c.noiseKey: {c.pattern},
+							}
+						}
+						pass, res := Match(tc, actual, globalNoise, false, false, zap.NewNop(), false)
+						if !pass {
+							t.Fatalf("plain user %s noise header.%s MUST continue to pass on %s, res=%+v", scope, c.noiseKey, c.header, res)
+						}
+					})
+				}
+			}
+
+			t.Run("exact_key_matches_X-Id_and_never_shadows_X-Idempotency-Key", func(t *testing.T) {
+				hexRec := "0123456789abcdef0123456789abcdef"
+				hexAct := "fedcba9876543210fedcba9876543210"
+				exactGlobal := map[string]map[string][]string{
+					"header": {matcher.ExactKey("x-id"): {"^[0-9a-f]{32}$"}},
+				}
+
+				tcExact := &models.TestCase{
+					Name: "exact-key-x-id",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "text/plain", "X-Id": hexRec},
+						Body:       "ok",
+					},
+				}
+				actExact := &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "text/plain", "X-Id": hexAct},
+					Body:       "ok",
+				}
+				if pass, res := Match(tcExact, actExact, exactGlobal, false, false, zap.NewNop(), false); !pass {
+					t.Fatalf("ExactKey(x-id) MUST match X-Id, res=%+v", res)
+				}
+
+				tcShadow := &models.TestCase{
+					Name: "exact-key-x-idempotency-key",
+					HTTPResp: models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "text/plain", "X-Idempotency-Key": hexRec},
+						Body:       "ok",
+					},
+				}
+				actShadow := &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "text/plain", "X-Idempotency-Key": hexAct},
+					Body:       "ok",
+				}
+				if pass, res := Match(tcShadow, actShadow, exactGlobal, false, false, zap.NewNop(), false); pass {
+					t.Fatalf("ExactKey(x-id) MUST NOT match X-Idempotency-Key, res=%+v", res)
 				}
 			})
 		})

@@ -150,3 +150,71 @@ func TestPrintTests_SurfacesHeaderExcusedAnswers(t *testing.T) {
 		t.Fatalf("header_excused line changed more than itself:\n%s\nvs\n%s", got, bare)
 	}
 }
+
+func TestPrintTests_SurfacesResponseEnvNoiseExcusals(t *testing.T) {
+	render := func(tests ...models.TestResult) string {
+		r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+		var buf bytes.Buffer
+		r.out = bufio.NewWriter(&buf)
+		if err := r.printTests(context.Background(), tests); err != nil {
+			t.Fatalf("printTests: %v", err)
+		}
+		return buf.String()
+	}
+
+	// Empty EnvNoise MUST keep console output byte-identical.
+	passed := models.TestResult{TestCaseID: "post-url-1", Name: "test-set-0", Status: models.TestStatusPassed}
+	bare := render(passed)
+	if strings.Contains(bare, "response fields excused") {
+		t.Fatalf("empty EnvNoise must not print response env-rewrite line:\n%s", bare)
+	}
+	emptySlice := passed
+	emptySlice.Result.EnvNoise = []models.EnvNoiseHit{}
+	if got := render(emptySlice); got != bare {
+		t.Fatalf("empty EnvNoise slice altered console output:\n%s\nvs\n%s", got, bare)
+	}
+
+	// Non-empty EnvNoise prints a single value-free line naming test case,
+	// fields, and env keys under the test's status, changing nothing else.
+	withEnv := passed
+	withEnv.Result.EnvNoise = []models.EnvNoiseHit{
+		{Field: "header.x-served-by", EnvKey: "HOSTNAME"},
+		{Field: "body", EnvKey: "CLUSTER_NAME"},
+	}
+	const want = "  post-url-1: response fields excused by env rewrite: body (CLUSTER_NAME), header.x-served-by (HOSTNAME)\n"
+	got := render(withEnv)
+	if strings.Count(got, want) != 1 {
+		t.Fatalf("report did not print response EnvNoise line once:\n%s", got)
+	}
+	if status := strings.Index(got, "PASSED"); status < 0 || status > strings.Index(got, want) {
+		t.Fatalf("response EnvNoise line is not under PASSED status:\n%s", got)
+	}
+	if strings.Replace(got, want, "", 1) != bare {
+		t.Fatalf("response EnvNoise line changed more than itself:\n%s\nvs\n%s", got, bare)
+	}
+
+	// Failed tests with EnvNoise also print the value-free line; without it, nothing extra is printed.
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+	failedBare := models.TestResult{
+		TestCaseID:  "post-url-1",
+		Name:        "test-set-0",
+		Status:      models.TestStatusFailed,
+		FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /pay", Kind: models.MissInTest}}},
+	}
+	var sbBare strings.Builder
+	if err := r.renderSingleFailedTest(context.Background(), &sbBare, failedBare); err != nil {
+		t.Fatalf("renderSingleFailedTest(bare): %v", err)
+	}
+	failedWithEnv := failedBare
+	failedWithEnv.Result.EnvNoise = withEnv.Result.EnvNoise
+	var sbEnv strings.Builder
+	if err := r.renderSingleFailedTest(context.Background(), &sbEnv, failedWithEnv); err != nil {
+		t.Fatalf("renderSingleFailedTest(env): %v", err)
+	}
+	if strings.Count(sbEnv.String(), want) != 1 {
+		t.Fatalf("failed test block did not print response EnvNoise line once:\n%s", sbEnv.String())
+	}
+	if strings.Replace(sbEnv.String(), want, "", 1) != sbBare.String() {
+		t.Fatalf("failed test response EnvNoise line changed more than itself:\n%s\nvs\n%s", sbEnv.String(), sbBare.String())
+	}
+}

@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -137,44 +138,23 @@ func IsProtectedAbsentHeader(key string) bool {
 	return IsProtectedHeader(key)
 }
 
-// ShadowsProtectedHeader reports whether learning a noise entry for headerName
-// could shadow a protected header at compare time via case-insensitive
-// substring resolution.
-//
-// It returns true when lower(headerName) is empty, is a substring of any
-// protected exact header name, protected prefix, or sensitive key substring,
-// OR when any protected header present in peerHeaderNames contains
-// lower(headerName).
-func ShadowsProtectedHeader(headerName string, peerHeaderNames []string) bool {
-	name := strings.ToLower(strings.TrimSpace(headerName))
-	if name == "" {
-		return true
+// ProtectedHeaderSpecs returns sorted defensive copies of Keploy's canonical
+// protect-list rules: lowercased header prefixes (4), exact header names (53),
+// and sensitive name substrings (18). Callers (including enterprise learn-time
+// checks) can use this as the single source of truth without duplicating tables.
+func ProtectedHeaderSpecs() (prefixes, exactNames, sensitiveSubstrings []string) {
+	prefixes = slices.Clone(protectedHeaderPrefixes)
+	slices.Sort(prefixes)
+
+	exactNames = make([]string, 0, len(protectedHeaderNames))
+	for name := range protectedHeaderNames {
+		exactNames = append(exactNames, name)
 	}
-	for prot := range protectedHeaderNames {
-		if strings.Contains(prot, name) {
-			return true
-		}
-	}
-	for _, prefix := range protectedHeaderPrefixes {
-		if strings.Contains(prefix, name) {
-			return true
-		}
-	}
-	for _, sub := range sensitiveHeaderSubstrings {
-		if strings.Contains(sub, name) {
-			return true
-		}
-	}
-	for _, peer := range peerHeaderNames {
-		peerLower := strings.ToLower(strings.TrimSpace(peer))
-		if peerLower == "" {
-			continue
-		}
-		if strings.Contains(peerLower, name) && IsProtectedHeader(peerLower) {
-			return true
-		}
-	}
-	return false
+	slices.Sort(exactNames)
+
+	sensitiveSubstrings = slices.Clone(sensitiveHeaderSubstrings)
+	slices.Sort(sensitiveSubstrings)
+	return prefixes, exactNames, sensitiveSubstrings
 }
 
 // IsValidAbsentHeaderName reports whether key is a non-empty RFC 7230 / 9110

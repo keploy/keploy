@@ -1836,5 +1836,8 @@ func uncheckedLines(test models.TestResult) string {
 	for _, line := range models.HeaderExcusedLines(test.TestCaseID, test.Answers) {
 		sb.WriteString("  " + line + "\n")
 	}
+	if line := models.ResponseEnvExcusedLine(test.TestCaseID, test.Result.EnvNoise); line != "" {
+		sb.WriteString("  " + line + "\n")
+	}
 	return sb.String()
 }

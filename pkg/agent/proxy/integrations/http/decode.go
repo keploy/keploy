@@ -995,13 +995,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				return
 			}
 
-			// Emit the deterministic header-excusal audit trail ONCE for the
-			// single winning mock (never during candidate evaluation), queued
-			// before writing the response to the client so the test's read
-			// never races the answer.
+			// Emit the deterministic excusal audit trail ONCE for the single
+			// winning mock (never during candidate evaluation), queued before
+			// writing the response to the client so the test's read never races
+			// the answer.
 			if envrewrite.Active(reqCtx) {
-				if excusals := h.collectWinningHeaderExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On() || how.strictBg); len(excusals) > 0 {
-					reportHeaderExcusals(reqCtx, input, stub, excusals, call)
+				if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On() || how.strictBg); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
+					reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
 				}
 			}
 

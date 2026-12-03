@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -98,34 +99,125 @@ func BeforeWriteLines(test string, answers []UnmatchedCall) []string {
 }
 
 // HeaderExcusedLines are the report's lines for test's outgoing calls answered
-// with one or more deterministically excused request headers
+// with one or more deterministically excused request headers or fields
 // (AnswerHeaderExcused), one per call, in the order they were answered: the
 // call, the matched recording (when named), and the excusal summary (Diff, or
-// Differs when Diff is empty — names/rules only, never header values); nil
-// when answers holds none.
+// FieldReasons / Differs when Diff is empty — names/rules only, never raw
+// values); nil when answers holds none.
 func HeaderExcusedLines(test string, answers []UnmatchedCall) []string {
 	var out []string
 	for _, a := range answers {
 		if a.Answer != AnswerHeaderExcused {
 			continue
 		}
+		hasNonHeader := false
+		for _, f := range a.Differs {
+			if f != "" && !strings.HasPrefix(f, "header.") {
+				hasNonHeader = true
+				break
+			}
+		}
+		if !hasNonHeader {
+			for _, fr := range a.FieldReasons {
+				if fr.Field != "" && !strings.HasPrefix(fr.Field, "header.") {
+					hasNonHeader = true
+					break
+				}
+			}
+		}
 		detail := a.Diff
+		if detail == "" && len(a.FieldReasons) > 0 {
+			parts := make([]string, 0, len(a.FieldReasons))
+			for _, fr := range a.FieldReasons {
+				if fr.Field == "" {
+					continue
+				}
+				if fr.Why != "" {
+					parts = append(parts, fr.Field+" ("+fr.Why+")")
+				} else {
+					parts = append(parts, fr.Field)
+				}
+			}
+			detail = strings.Join(parts, "; ")
+		}
 		if detail == "" && len(a.Differs) > 0 {
 			detail = strings.Join(a.Differs, ", ")
 		}
 		if detail == "" {
-			detail = "header difference excused"
+			if hasNonHeader {
+				detail = "field difference excused"
+			} else {
+				detail = "header difference excused"
+			}
+		}
+		label := "excused headers"
+		if hasNonHeader {
+			label = "excused fields"
 		}
 		line := test + ": "
 		if call := strings.TrimSpace(a.Protocol + " " + a.ActualSummary); call != "" {
 			line += call + ": "
 		}
 		if a.ClosestMock != "" {
-			line += "matched " + a.ClosestMock + " with excused headers: " + detail
+			line += "matched " + a.ClosestMock + " with " + label + ": " + detail
 		} else {
-			line += "excused headers: " + detail
+			line += label + ": " + detail
 		}
 		out = append(out, line)
 	}
 	return out
+}
+
+// ResponseEnvExcusedLine is the report's line for a test's response fields
+// whose recorded-vs-actual differences were explained strictly by
+// admission-rewritten environment variables (Result.EnvNoise): test case,
+// field names, and env variable names only — never raw values; "" when
+// envNoise holds no valid entries. keploy test prints it as each set ends,
+// and keploy report under the test's status, from TestResult.Result.EnvNoise.
+//
+//	post-url-1: response fields excused by env rewrite: body (CLUSTER_NAME), header.x-served-by (HOSTNAME)
+func ResponseEnvExcusedLine(test string, envNoise []EnvNoiseHit) string {
+	if len(envNoise) == 0 {
+		return ""
+	}
+	type entry struct {
+		field  string
+		envKey string
+	}
+	seen := make(map[entry]struct{}, len(envNoise))
+	entries := make([]entry, 0, len(envNoise))
+	for _, hit := range envNoise {
+		f := strings.TrimSpace(hit.Field)
+		if f == "" {
+			continue
+		}
+		e := entry{field: f, envKey: strings.TrimSpace(hit.EnvKey)}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		entries = append(entries, e)
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].field != entries[j].field {
+			return entries[i].field < entries[j].field
+		}
+		return entries[i].envKey < entries[j].envKey
+	})
+	parts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.envKey != "" {
+			parts = append(parts, e.field+" ("+e.envKey+")")
+		} else {
+			parts = append(parts, e.field)
+		}
+	}
+	prefix := ""
+	if test != "" {
+		prefix = test + ": "
+	}
+	return prefix + "response fields excused by env rewrite: " + strings.Join(parts, ", ")
 }
