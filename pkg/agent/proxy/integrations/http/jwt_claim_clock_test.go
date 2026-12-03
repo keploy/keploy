@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func httpClaimClockJWT(sub string, iat, exp time.Time, sig string) string {
@@ -41,7 +42,23 @@ func httpTokenCall(body string, arrived time.Time) *req {
 }
 
 func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
+	for _, proven := range []bool{false, true} {
+		sw := "switch_off"
+		if proven {
+			sw = "switch_on"
+		}
+		t.Run(sw, func(t *testing.T) {
+			if proven {
+				t.Setenv(provenswitch.Env, "1")
+			} else {
+				t.Setenv(provenswitch.Env, "")
+			}
+			testHTTPDeclaredClockRuleOnJWTClaim(t, proven)
+		})
+	}
+}
+
+func testHTTPDeclaredClockRuleOnJWTClaim(t *testing.T, proven bool) {
 	const ttl = 24 * time.Hour
 	recAt := time.Date(2026, 11, 11, 14, 0, 0, 0, time.UTC)
 	liveBase := recAt.Add(2 * time.Hour)
@@ -68,7 +85,9 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		Clock: &models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second},
 	}
 
-	// 1. Background HTTP mock with declared body.token|jwt.exp enforced in BOTH strict and default modes.
+	// 1. Background HTTP mock with declared body.token|jwt.exp: under default times
+	// checks form + signed JOSE + other claims + SignatureForm; under strict times
+	// enforces [min, max] range. Runs in the ambient KEPLOY_PROVEN mode.
 	for _, timeForm := range []bool{false, true} {
 		mode := "strict"
 		if timeForm {
@@ -80,8 +99,8 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			want bool
 		}{
 			{"fresh in-range JWT accepted", `{"token":"` + liveGood + `"}`, true},
-			{"out-of-range exp refused", `{"token":"` + liveOutOfRange + `"}`, false},
-			{"stale recorded JWT verbatim refused", `{"token":"` + recTok + `"}`, false},
+			{"out-of-range exp", `{"token":"` + liveOutOfRange + `"}`, timeForm},
+			{"stale recorded JWT verbatim", `{"token":"` + recTok + `"}`, timeForm},
 			{"changed other claim refused", `{"token":"` + liveOtherSub + `"}`, false},
 			{"changed header refused", `{"token":"` + liveBadHeader + `"}`, false},
 			{"wrong-length signature refused", `{"token":"` + liveBadSig + `"}`, false},
@@ -102,8 +121,12 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}
-				if ok != tc.want {
-					t.Fatalf("match=%v (differs=%v); want %v", ok, differs(diag), tc.want)
+				want := tc.want
+				if !proven {
+					want = true
+				}
+				if ok != want {
+					t.Fatalf("match=%v (proven=%v, differs=%v); want %v", ok, proven, differs(diag), want)
 				}
 			})
 		}
@@ -123,6 +146,12 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		ok, _, diag, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
 		if err != nil {
 			t.Fatalf("match: %v", err)
+		}
+		if !proven {
+			if !ok {
+				t.Fatal("switch-off legacy HTTP match unexpectedly refused")
+			}
+			return
 		}
 		if ok {
 			t.Fatal("FALSE PASS: learned noise bypassed declared JWT claim clock rule")
@@ -160,9 +189,13 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			Recorded: learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: recTok},
 			Live:     learn.Leaf{Path: "body.token", Noise: "body.token", Type: learn.String, Value: liveOutOfRange},
 		}}
-		gotBad := declaredClocksOf(badIn, srcs, m, w, true, nil, nil)
-		if len(gotBad) != 1 || gotBad[0].Kind != learn.KindUnaccounted {
-			t.Fatalf("declaredClocksOf(out-of-range) = %+v; want KindUnaccounted (never KindNoise)", gotBad)
+		gotBadStrict := declaredClocksOf(badIn, srcs, m, w, false, nil, nil)
+		if len(gotBadStrict) != 1 || gotBadStrict[0].Kind != learn.KindUnaccounted {
+			t.Fatalf("declaredClocksOf(out-of-range, strict) = %+v; want KindUnaccounted", gotBadStrict)
+		}
+		gotBadDefault := declaredClocksOf(badIn, srcs, m, w, true, nil, nil)
+		if len(gotBadDefault) != 1 || gotBadDefault[0].Kind != learn.KindClockRead || gotBadDefault[0].Read == nil || gotBadDefault[0].Read.Form == "" {
+			t.Fatalf("declaredClocksOf(out-of-range in-form, default) = %+v; want form-checked KindClockRead", gotBadDefault)
 		}
 
 		// Under mock.times: strict (timeForm=false), if the call's own recorded answer
@@ -239,8 +272,11 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 				if err != nil {
 					t.Fatalf("match(%s): %v", tc.name, err)
 				}
-				if ok {
+				if proven && ok {
 					t.Fatalf("FALSE PASS (%s, timeForm=%v): background HTTP match accepted invalid JOSE JWT", tc.name, timeForm)
+				}
+				if !proven && !ok {
+					t.Fatalf("switch-off legacy HTTP match(%s) unexpectedly refused", tc.name)
 				}
 			}
 		}
@@ -293,8 +329,8 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 						want bool
 					}{
 						{"in-range fresh JWT accepted", liveGood, true},
-						{"out-of-range exp refused", liveOutOfRange, false},
-						{"stale recorded JWT verbatim refused", recTok, false},
+						{"out-of-range exp", liveOutOfRange, bg && timeForm},
+						{"stale recorded JWT verbatim", recTok, bg && timeForm},
 						{"changed other claim refused", liveOtherSub, false},
 						{"wrong-length signature refused", liveBadSig, false},
 					} {
@@ -316,8 +352,12 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 							if err != nil {
 								t.Fatalf("match: %v", err)
 							}
-							if ok != tc.want {
-								t.Fatalf("match=%v (differs=%v); want %v", ok, differs(diag), tc.want)
+							want := tc.want
+							if !proven {
+								want = true
+							}
+							if ok != want {
+								t.Fatalf("match=%v (proven=%v, differs=%v); want %v", ok, proven, differs(diag), want)
 							}
 						})
 					}
@@ -342,8 +382,11 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}
-		if ok {
+		if proven && ok {
 			t.Fatal("FALSE PASS: container noise bypassed form-only JWT claim clock")
+		}
+		if !proven && !ok {
+			t.Fatal("switch-off legacy HTTP match unexpectedly refused")
 		}
 	})
 
@@ -368,8 +411,11 @@ func TestHTTPDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("match: %v", err)
 		}
-		if ok {
+		if proven && ok {
 			t.Fatal("FALSE PASS: learned header noise bypassed header JWT claim clock")
+		}
+		if !proven && !ok {
+			t.Fatal("switch-off legacy HTTP match unexpectedly refused")
 		}
 	})
 }
@@ -419,4 +465,120 @@ func TestHTTPClaimClockLearnedAtAndExcusedPair(t *testing.T) {
 	if excused, _ := hkPlain.ExcusedPair(leafRec, leafLive, true, true); !excused {
 		t.Fatal("httpKnown.ExcusedPair control failed to excuse plain learned leaf")
 	}
+}
+
+func TestHTTPDeclaredClaimClockDefaultTimeFormVsStrictAndFailClosed(t *testing.T) {
+	for _, proven := range []bool{false, true} {
+		sw := "switch_off"
+		if proven {
+			sw = "switch_on"
+		}
+		t.Run(sw, func(t *testing.T) {
+			if proven {
+				t.Setenv(provenswitch.Env, "1")
+			} else {
+				t.Setenv(provenswitch.Env, "")
+			}
+			testHTTPDeclaredClaimClockDefaultTimeFormVsStrictAndFailClosed(t, proven)
+		})
+	}
+}
+
+func testHTTPDeclaredClaimClockDefaultTimeFormVsStrictAndFailClosed(t *testing.T, proven bool) {
+	const ttl = 24 * time.Hour
+	recAt := time.Date(2026, 11, 11, 14, 0, 0, 0, time.UTC)
+	liveBase := recAt.Add(2 * time.Hour)
+	liveAt := liveBase.Add(500 * time.Millisecond)
+
+	recTok := httpClaimClockJWT("user-1", recAt, recAt.Add(ttl), "recorded-signature-bytes-32char!")
+	liveOutOfRange := httpClaimClockJWT("user-1", recAt, liveAt.Add(2*time.Hour), "this-run-signature-bytes-32char!")
+	enc := base64.RawURLEncoding
+	liveWrongForm := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
+		enc.EncodeToString([]byte(`{"sub":"user-1","iat":`+strconv.FormatInt(recAt.Unix(), 10)+`,"exp":"not-a-timestamp"}`)) + "." +
+		enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+	badRecAlgNone := enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + recTok[strings.IndexByte(recTok, '.'):]
+	badRecEmptySig := recTok[:strings.LastIndexByte(recTok, '.')+1]
+
+	expRule := models.DeclaredSource{
+		Rule:  "session-exp@12345678",
+		Kind:  models.DeclaredSourceClock,
+		Field: "body.token|jwt.exp",
+		Clock: &models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second},
+	}
+
+	t.Run("default timeForm accepts in-form out-of-range and refuses wrong form", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			timeForm bool
+			body     string
+			want     bool
+		}{
+			{"default accepts in-form call+2h", true, `{"token":"` + liveOutOfRange + `"}`, true},
+			{"default refuses non-timestamp claim", true, `{"token":"` + liveWrongForm + `"}`, false},
+			{"strict refuses out-of-range call+2h", false, `{"token":"` + liveOutOfRange + `"}`, false},
+			{"strict refuses stale verbatim", false, `{"token":"` + recTok + `"}`, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := httpTokenMock("mock-jwt-tf", recTok, recAt)
+				in := httpTokenCall(tc.body, liveAt)
+				db := sourcedDb{
+					mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+					sources:    map[string][]models.DeclaredSource{"mock-jwt-tf": {expRule}},
+					background: map[string]bool{"mock-jwt-tf": true},
+					timeForm:   tc.timeForm,
+				}
+				ok, _, diag, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+				if err != nil {
+					t.Fatalf("match: %v", err)
+				}
+				want := tc.want
+				if !proven {
+					want = true
+				}
+				if ok != want {
+					t.Fatalf("match=%v (proven=%v, differs=%v); want %v", ok, proven, differs(diag), want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid recorded JWT fails closed even for verbatim stale token on background and own", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rec  string
+		}{
+			{"alg none verbatim", badRecAlgNone},
+			{"empty sig verbatim", badRecEmptySig},
+			{"non-JWT verbatim", "not-a-jwt"},
+		} {
+			for _, bg := range []bool{false, true} {
+				for _, tf := range []bool{false, true} {
+					m := httpTokenMock("mock-jwt-invalid-rec", tc.rec, recAt)
+					in := httpTokenCall(`{"token":"`+tc.rec+`"}`, liveAt)
+					db := sourcedDb{
+						mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+						sources:    map[string][]models.DeclaredSource{"mock-jwt-invalid-rec": {expRule}},
+						background: map[string]bool{"mock-jwt-invalid-rec": bg},
+						timeForm:   tf,
+					}
+					ok, _, diag, err := newHTTP().match(clockConn(true, liveBase), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+					if err != nil {
+						t.Fatalf("match(%s, bg=%v, tf=%v): %v", tc.name, bg, tf, err)
+					}
+					if !proven {
+						if !ok {
+							t.Fatalf("switch-off legacy HTTP match(%s, bg=%v, tf=%v) unexpectedly refused", tc.name, bg, tf)
+						}
+						continue
+					}
+					if ok {
+						t.Fatalf("FALSE PASS (%s, bg=%v, tf=%v): verbatim invalid-header token was served", tc.name, bg, tf)
+					}
+					if len(diag.differs) == 0 || !strings.Contains(diag.differs[0].why, "session-exp@12345678") {
+						t.Fatalf("differs(%s, bg=%v, tf=%v) = %+v; want clear miss reason naming rule", tc.name, bg, tf, diag.differs)
+					}
+				}
+			}
+		}
+	})
 }

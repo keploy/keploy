@@ -192,13 +192,39 @@ func readInSpan(l Leaf, s Span) bool {
 	return at.Add(res).After(s.From) && !at.After(s.To)
 }
 
+// signedJWTParts splits token as a bare three-part signed JWS token whose
+// header passes ValidJWTHeader and whose signature segment is non-empty.
+func signedJWTParts(token string) (hdr, payload, sig string, ok bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || !ValidJWTHeader(parts[0]) || parts[2] == "" {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+// signedJWTClaims parses the top-level JSON claims of token, requiring a bare
+// three-part signed JWS token (ValidJWTHeader + non-empty signature). Used
+// strictly on declared claim-clock paths so undeclared paths keep main's
+// jwtClaims behavior.
+func signedJWTClaims(token string) (map[string]json.RawMessage, bool) {
+	_, payPart, _, ok := signedJWTParts(token)
+	if !ok {
+		return nil, false
+	}
+	payload, ok := variables.Decode(variables.StepB64URL, payPart)
+	var claims map[string]json.RawMessage
+	if !ok || json.Unmarshal([]byte(payload), &claims) != nil || claims == nil {
+		return nil, false
+	}
+	return claims, true
+}
+
 // claimLeafOf extracts the single scalar (string or number) claim named claim
 // from token, a bare signed JWT (no scheme prefix). ok is false if token is
-// not a signed JWT, lacks claim, holds duplicate claim keys, or holds a
-// non-scalar claim value.
+// not a signed JWT (ValidJWTHeader + non-empty signature), lacks claim, holds
+// duplicate claim keys, or holds a non-scalar claim value.
 func claimLeafOf(token, claim string) (Leaf, bool) {
-	d1 := strings.IndexByte(token, '.')
-	if d1 <= 0 || !ValidJWTHeader(token[:d1]) {
+	if _, _, _, ok := signedJWTParts(token); !ok {
 		return Leaf{}, false
 	}
 	raw, ok := claimRawOf(token, claim)
@@ -231,13 +257,52 @@ func CheckClaimsClock(path string, offs []models.ClockOffset, rec, live string, 
 	if len(offs) == 0 {
 		return false, "no time was learned in a claim of the JWT"
 	}
+	requireSigned := false
+	for _, o := range offs {
+		if o.Empty() {
+			if o.Declared && o.Why != "" {
+				return false, o.Why
+			}
+			return false, ClaimClockKey(path, o.Claim) + " has an invalid clock check"
+		}
+		if o.Declared || o.Form == "" {
+			requireSigned = true
+		}
+	}
+	if requireSigned {
+		if _, _, _, ok := signedJWTParts(rec); !ok {
+			return false, "the recorded value is not a signed JWT with a valid JOSE header"
+		}
+		if _, _, _, ok := signedJWTParts(live); !ok {
+			return false, "this call's value is not a signed JWT with a valid JOSE header"
+		}
+	}
 	put := live
 	for _, o := range offs {
 		if o.Form != "" {
 			if !timeForm {
-				return false, "the times in the claims of its JWT were learned under the time default, checked by their form alone; re-record with mock.times: strict to check their range"
-			}
-			if !HoldsClaimByForm(o, live, timeForm) {
+				if o.Declared && o.Res > 0 {
+					strictOff := o
+					strictOff.Form, strictOff.FormF = "", ""
+					if checkClock == nil {
+						return false, "keploy cannot tell the application's clock at this call to check its JWT's " + o.Claim + " claim"
+					}
+					if ok, why := checkClock(ClaimClockKey(path, o.Claim), strictOff, Leaf{Type: String, Value: live}); !ok {
+						return false, why
+					}
+				} else {
+					return false, "the times in the claims of its JWT were learned under the time default, checked by their form alone; re-record with mock.times: strict to check their range"
+				}
+			} else if o.Declared {
+				cl, ok := claimLeafOf(live, o.Claim)
+				if !ok || !o.WrittenAs(TimeForm(cl)) {
+					gotForm := ""
+					if ok {
+						gotForm = TimeForm(cl)
+					}
+					return false, "its JWT's " + o.Claim + " claim was declared a time written as " + o.Forms() + ", and this call's is " + formWhy(gotForm) + ": it changed"
+				}
+			} else if !HoldsClaimByForm(o, live, timeForm) {
 				return false, "its JWT's " + o.Claim + " claim was learned as a time written as " + o.Forms() + ", and this call's is " + formWhy(ClaimTimeForm(live, o.Claim)) + ": it changed"
 			}
 		} else {
@@ -272,7 +337,7 @@ type declaredClaimRule struct {
 }
 
 func declaredClaimRulesFor(path string, sources []models.DeclaredSource) []declaredClaimRule {
-	if len(sources) == 0 || models.CheckSources(sources) != nil || path == "" || strings.Contains(path, "|") || !strings.HasPrefix(path, "body.") {
+	if len(sources) == 0 || models.CheckSources(sources) != nil || path == "" || strings.Contains(path, "|") {
 		return nil
 	}
 	var rules []declaredClaimRule
@@ -368,11 +433,12 @@ func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *W
 	if r.Type != String || l.Type != String {
 		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares a JWT claim clock at " + r.Path + ", and a run's value is not a string")
 	}
-	_, rc, okR := jwtClaims(r.Value)
-	_, lc, okL := jwtClaims(l.Value)
+	rc, okR := signedJWTClaims(r.Value)
+	lc, okL := signedJWTClaims(l.Value)
 	if !okR || !okL {
-		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares a JWT claim clock at " + r.Path + ", and a run's value is not a valid JWT")
+		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares a JWT claim clock at " + r.Path + ", and a run's value is not a valid signed JWT")
 	}
+	isUnread := ln.Kind == KindUnaccounted && (unreadHeld(ln) || ln.unreadWhy != "" && ln.unreadWhy == ln.Why)
 	covered := make(map[string]bool, len(rules))
 	out := make([]Learned, 0, len(rules))
 	offs := make([]models.ClockOffset, 0, len(rules))
@@ -384,32 +450,57 @@ func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *W
 			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and a run's JWT holds no single scalar " + cr.claim + " claim")
 		}
 		off, okOff := declaredOffset(*cr.src.Clock)
-		if !okOff {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " with a range keploy does not check")
-		}
-		if w == nil {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and keploy knows no span of the call")
-		}
-		if !isInstant(rl) || !isInstant(ll) {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and keploy reads no moment in its value in a run")
-		}
 		lay := models.ClockOffset{Layout: leafLayout(rl)}.MeetLayout(leafLayout(ll))
-		if lay == "" || lay == models.LayoutApart {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and its two runs write it in different layouts")
+		var read *models.ClockOffset
+		var no string
+		switch {
+		case !okOff:
+			no = "its range is one keploy does not check"
+		case w == nil:
+			no = "keploy knows no span of the call"
+		case !isInstant(rl) || !isInstant(ll):
+			no = "keploy reads no moment in its value in a run"
+		case lay == "" || lay == models.LayoutApart:
+			no = "its two runs write it in different layouts"
+		default:
+			off.Layout, off.Claim, off.Declared = lay, cr.claim, true
+			recHeld, recNo := CheckClockRead(key, off, r, w.Rec, true)
+			liveHeld, liveNo := CheckClockRead(key, off, l, w.F, true)
+			switch {
+			case recHeld && liveHeld:
+				off.Why = "keploy.yml's rule " + cr.src.Rule + " declares " + r.Path + "'s JWT " + cr.claim + " claim a read of the clock, and both runs' values are such reads in the call's span"
+				read = &off
+			case !recHeld:
+				no = "the recorded value is no such read: " + recNo
+			default:
+				no = "round F's value is no such read: " + liveNo
+			}
 		}
-		off.Layout, off.Claim = lay, cr.claim
-		if recHeld, recNo := CheckClockRead(key, off, r, w.Rec, true); !recHeld {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and the recorded value is no such read: " + recNo)
+		if timeForm && (!isUnread || read != nil) {
+			recForm, liveForm := TimeForm(rl), TimeForm(ll)
+			form, formF := timeForms(recForm, liveForm, rl, ll, w, cr.src.Clock)
+			forms := models.ClockOffset{Form: form, FormF: formF}.Forms()
+			switch {
+			case !isInstant(rl) || !isInstant(ll):
+				no += "; and a run writes it in no form of an instant"
+			case form == "":
+				no += "; and, an epoch number, it names no moment near its call in both runs"
+			case read != nil:
+				read.Form, read.FormF = form, formF
+				read.Why += "; a time, checked by its form alone (" + forms + ", keploy.yml's times setting at its default)"
+			default:
+				formWhy := "keploy.yml's rule " + cr.src.Rule + " declares " + r.Path + "'s JWT " + cr.claim + " claim a read of the clock: a time, checked by its form alone (" + forms + ", keploy.yml's times setting at its default); its range alone would refuse it: " + no
+				read = &models.ClockOffset{Form: form, FormF: formF, Claim: cr.claim, Declared: true, Why: formWhy}
+			}
 		}
-		if liveHeld, liveNo := CheckClockRead(key, off, l, w.F, true); !liveHeld {
-			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and round F's value is no such read: " + liveNo)
+		if read == nil {
+			return refuse("keploy.yml's rule " + cr.src.Rule + " declares " + key + " a read of the clock, and " + no)
 		}
-		off.Why = "keploy.yml's rule " + cr.src.Rule + " declares " + r.Path + "'s JWT " + cr.claim + " claim a read of the clock, and both runs' values are such reads in the call's span"
 		covered[cr.claim] = true
-		offs = append(offs, off)
+		offs = append(offs, *read)
 		rl.Path, ll.Path = key, key
-		read := off
-		out = append(out, Learned{Kind: KindClockRead, Recorded: rl, Live: ll, Read: &read})
+		cp := *read
+		out = append(out, Learned{Kind: KindClockRead, Recorded: rl, Live: ll, Read: &cp})
 	}
 	var extra []string
 	for c, rv := range rc {
@@ -435,8 +526,11 @@ func DeclaredClaimClockLearned(ln Learned, sources []models.DeclaredSource, w *W
 		read := o
 		out = append(out, Learned{Kind: KindClockRead, Recorded: rl, Live: ll, Read: &read})
 	}
-	checkF := func(shape string, o models.ClockOffset, live Leaf) (bool, string) {
-		return CheckClockRead(shape, o, live, w.F, true)
+	var checkF func(shape string, o models.ClockOffset, live Leaf) (bool, string)
+	if w != nil {
+		checkF = func(shape string, o models.ClockOffset, live Leaf) (bool, string) {
+			return CheckClockReadForm(shape, o, live, w.F, true, timeForm)
+		}
 	}
 	if ok, why := CheckClaimsClock(r.Path, offs, r.Value, l.Value, checkF, timeForm); !ok {
 		return refuse("keploy.yml's rule " + rules[0].src.Rule + " declares JWT claim clocks at " + r.Path + ": " + why)
@@ -518,19 +612,17 @@ func claimPutBack(token, claim, raw string) (string, bool) {
 	return strings.Join(parts, "."), true
 }
 
-// ValidJWTHeader reports whether headerPart is a valid base64url-encoded JOSE
-// header JSON object for a signed JWS token: a single JSON object with a
-// non-empty string "alg" that is not "none" (case-insensitive), no duplicate
-// "alg" or "enc" keys, and no "enc" key (rejecting JWE-like headers).
+// ValidJWTHeader reports whether headerPart is a valid unpadded base64url
+// (RFC 7515) JOSE header JSON object for a signed JWS token: a single JSON
+// object with a non-empty string "alg" that is not "none" (case-insensitive;
+// trailing-space values like "none " are unknown algorithms per RFC 7515 and
+// rejected by JWS verifiers), no duplicate "alg" key, and no "enc" key
+// (rejecting JWE-like headers).
 func ValidJWTHeader(headerPart string) bool {
 	if headerPart == "" {
 		return false
 	}
-	enc := base64.RawURLEncoding.Strict()
-	if strings.HasSuffix(headerPart, "=") {
-		enc = base64.URLEncoding.Strict()
-	}
-	raw, err := enc.DecodeString(headerPart)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(headerPart)
 	if err != nil {
 		return false
 	}
@@ -575,23 +667,11 @@ func ValidJWTHeader(headerPart string) bool {
 	return sawAlg && alg != "" && !strings.EqualFold(alg, "none")
 }
 
-// jwtHeaderOf returns the JOSE header segment from the part before a JWT's
-// first '.', stripping any leading auth-scheme or cookie-name prefix (such as
-// "Bearer <hdr>" or "token=<hdr>").
-func jwtHeaderOf(part0 string) string {
-	if i := strings.LastIndexAny(part0, " \t="); i >= 0 {
-		return part0[i+1:]
-	}
-	return part0
-}
-
-// jwtPayload is the decoded payload of token, a signed JWT of three '.' parts
-// with a valid JOSE header (ValidJWTHeader, allowing a leading auth-scheme or
-// cookie prefix via jwtHeaderOf) and non-empty signature, and the base64url
-// encoding its payload is written in; ok is false otherwise.
+// jwtPayload is the decoded payload of token, a JWT of three '.' parts, and
+// the base64url encoding its payload is written in; ok is false otherwise.
 func jwtPayload(token string) ([]byte, *base64.Encoding, bool) {
 	parts := strings.Split(token, ".")
-	if len(parts) != 3 || !ValidJWTHeader(jwtHeaderOf(parts[0])) || parts[2] == "" {
+	if len(parts) != 3 {
 		return nil, nil, false
 	}
 	enc := base64.RawURLEncoding

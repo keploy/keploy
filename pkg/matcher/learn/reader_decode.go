@@ -265,8 +265,8 @@ func jwtSpan(rec, live string) (openedSpan, bool) {
 }
 
 // jwtClaims are where a JWT's payload stands in text and its claims; ok is
-// false where text is no signed JWT (three '.' parts, a valid JOSE header per
-// ValidJWTHeader, a base64url JSON object payload, and a non-empty signature).
+// false where text is no JWT (variables.Decode's jwt rule: three '.' parts,
+// the second a base64url JSON object).
 func jwtClaims(text string) ([2]int, map[string]json.RawMessage, bool) {
 	d1 := strings.IndexByte(text, '.')
 	if d1 < 0 {
@@ -274,9 +274,6 @@ func jwtClaims(text string) ([2]int, map[string]json.RawMessage, bool) {
 	}
 	d2 := strings.IndexByte(text[d1+1:], '.') + d1 + 1
 	if d2 <= d1 || strings.IndexByte(text[d2+1:], '.') >= 0 {
-		return [2]int{}, nil, false
-	}
-	if !ValidJWTHeader(jwtHeaderOf(text[:d1])) || text[d2+1:] == "" {
 		return [2]int{}, nil, false
 	}
 	payload, ok := variables.Decode(variables.StepB64URL, text[d1+1:d2])

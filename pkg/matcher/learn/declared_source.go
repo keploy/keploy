@@ -19,12 +19,12 @@ import (
 // learn step then reads no source, as today. A path placeOf cannot name,
 // or names a place no source does, has none.
 // ParseClockClaimField parses field as a declared clock target naming a single
-// top-level JWT claim inside a body leaf ("<body-leaf>|jwt.<claim>"). ok is
-// true only when field parses as a whole-claim address on a body leaf with
-// exactly one jwt.<claim> step, a non-empty claim holding no '|', '#' or '\',
-// and no '|' in the parent leaf place.
+// top-level JWT claim inside a body leaf ("body.<leaf>|jwt.<claim>"). It shares
+// models.ParseDeclaredJWTClaimField with models.DeclaredSource.Check so load,
+// judge, learn, and replay agree on every accepted and rejected shape.
 func ParseClockClaimField(field string) (leafPlace, claim string, ok bool) {
-	if !strings.Contains(field, "|") {
+	parent, wantClaim, ok := models.ParseDeclaredJWTClaimField(field)
+	if !ok {
 		return "", "", false
 	}
 	a, err := variables.ParseAddress(field)
@@ -32,11 +32,16 @@ func ParseClockClaimField(field string) (leafPlace, claim string, ok bool) {
 		return "", "", false
 	}
 	c, isJWT := strings.CutPrefix(string(a.Steps[0]), string(variables.JWTClaim("")))
-	parent := a.Place.String()
-	if !isJWT || c == "" || strings.ContainsAny(c, "|#\\") || strings.Contains(parent, "|") {
+	canonParent := a.Place.String()
+	if !isJWT || c != wantClaim {
 		return "", "", false
 	}
-	return parent, c, true
+	if canonParent != parent {
+		if _, _, okCanon := models.ParseDeclaredJWTClaimField(canonParent + "|jwt." + c); !okCanon {
+			return "", "", false
+		}
+	}
+	return canonParent, c, true
 }
 
 // splitClaimClockPath splits a ClaimClockKey ("<leaf>|jwt.<claim>") into its
@@ -192,6 +197,7 @@ func DeclaredClocks(sources []models.DeclaredSource, learned map[string]models.C
 		off, _ := declaredOffset(*s.Clock)
 		if claim != "" {
 			off.Claim = claim
+			off.Declared = true
 		}
 		if out == nil {
 			out = make(map[string]models.ClockOffset, len(learned)+1)
@@ -241,24 +247,68 @@ func DeclaredClocks(sources []models.DeclaredSource, learned map[string]models.C
 // as one no rule names. learned itself where nothing is added; otherwise a
 // new map.
 func ReplayClocks(sources []models.DeclaredSource, learned map[string]models.ClockOffset, background, timeForm bool, recorded func(leaf string) (Leaf, bool), span Span) map[string]models.ClockOffset {
-	if !background {
+	if len(sources) == 0 || models.CheckSources(sources) != nil {
 		return learned
 	}
-	out := DeclaredClocks(sources, learned)
-	if len(out) == len(learned) {
+	declared := DeclaredClocks(sources, nil)
+	if len(declared) == 0 {
 		return learned
 	}
 	if span.To.IsZero() {
 		span.To = span.From
 	}
-	for k, off := range out {
-		if _, has := learned[k]; has {
+	ruleOf := make(map[string]string, len(declared))
+	for _, s := range sources {
+		if s.Kind != models.DeclaredSourceClock {
 			continue
 		}
+		raw, claim := s.Field, ""
+		if leafPlace, c, isClaim := ParseClockClaimField(s.Field); isClaim {
+			raw, claim = leafPlace, c
+		} else if strings.Contains(s.Field, "|") {
+			continue
+		}
+		p, err := variables.Parse(raw)
+		if err != nil || p.Part != variables.PartBody {
+			continue
+		}
+		leaf, _ := placeLeafPath(p)
+		key := leaf
+		if claim != "" {
+			key = ClaimClockKey(leaf, claim)
+		}
+		ruleOf[key] = s.Rule
+	}
+
+	var out map[string]models.ClockOffset
+	ensureOut := func() {
+		if out == nil {
+			out = make(map[string]models.ClockOffset, len(learned)+len(declared))
+			for k, v := range learned {
+				out[k] = v
+			}
+		}
+	}
+
+	for k, off := range declared {
 		if off.Claim != "" {
 			leafPath, okF := ClaimClockField(k, off)
-			if !okF || recorded == nil {
-				delete(out, k)
+			failClosed := func(why string) {
+				ensureOut()
+				out[k] = models.ClockOffset{
+					Claim:    off.Claim,
+					Declared: true,
+					Layout:   models.LayoutApart,
+					Why:      "keploy.yml's clock rule " + ruleOf[k] + " declares " + k + ", " + why,
+				}
+			}
+			if !okF {
+				continue
+			}
+			if recorded == nil {
+				if background {
+					failClosed("and keploy cannot read the recorded JWT")
+				}
 				continue
 			}
 			parent, okP := recorded(leafPath)
@@ -267,13 +317,43 @@ func ReplayClocks(sources []models.DeclaredSource, learned map[string]models.Clo
 			if okP && parent.Type == String {
 				rec, okC = claimLeafOf(parent.Value, off.Claim)
 			}
+			if !okP || parent.Type != String || !okC || !isInstant(rec) {
+				// Fail closed on both background and own recordings: a declared
+				// freshness rule whose recorded JWT fails JOSE/claim validation
+				// must never fall back to verbatim stale comparison.
+				failClosed("but the recorded value is not a signed JWT with a valid JOSE header and readable " + off.Claim + " instant claim")
+				continue
+			}
+			if existing, has := learned[k]; has {
+				if !existing.Declared {
+					ensureOut()
+					existing.Declared = true
+					out[k] = existing
+				}
+				continue
+			}
+			if !background {
+				continue
+			}
 			switch {
-			case !okC || !isInstant(rec) || RangeNeverChecked(off):
-				delete(out, k)
+			case timeForm && (!strings.HasPrefix(leafLayout(rec), "epoch-") || nearSpan(rec, span, &off)):
+				ensureOut()
+				out[k] = models.ClockOffset{Claim: off.Claim, Declared: true, Form: TimeForm(rec)}
+			case RangeNeverChecked(off):
+				// Under strict times, an uncheckable one-sided range is left out,
+				// matching whole-leaf declared clocks.
 			default:
+				ensureOut()
 				off.Layout = leafLayout(rec)
+				off.Declared = true
 				out[k] = off
 			}
+			continue
+		}
+		if !background {
+			continue
+		}
+		if _, has := learned[k]; has {
 			continue
 		}
 		var rec Leaf
@@ -283,14 +363,18 @@ func ReplayClocks(sources []models.DeclaredSource, learned map[string]models.Clo
 		}
 		switch {
 		case ok && !isInstant(rec):
-			delete(out, k) // compares as recorded
+			// compares as recorded
 		case timeForm && ok && (!strings.HasPrefix(leafLayout(rec), "epoch-") || nearSpan(rec, span, nil)):
+			ensureOut()
 			out[k] = models.ClockOffset{Form: TimeForm(rec)} // an instant has a form
 		case RangeNeverChecked(off):
-			delete(out, k)
+			// compares as recorded
+		default:
+			ensureOut()
+			out[k] = off
 		}
 	}
-	if len(out) == len(learned) {
+	if out == nil {
 		return learned
 	}
 	return out

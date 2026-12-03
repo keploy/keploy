@@ -62,6 +62,19 @@ func declaredOffset(o models.ClockOffset) (models.ClockOffset, bool) {
 // matching DeclaredClockLearned's declaredUnread rule on HTTP: dc.clock still
 // refuses if the call's own answer echoes the moment.
 func (dc *decider) declaredClock(path string, at variables.Address, n int, c changedInstant, src Source, d Decision) Decision {
+	why := "keploy.yml's rule " + src.Rule + " declares it a read of the clock from " + src.Clock.Min.String() + " to " + src.Clock.Max.String() + " of its call's span, at " + src.Clock.Res.String()
+	if c.claim != "" && d.Outcome != OutcomeValue {
+		recLeaf, liveLeaf := dc.in.Rec.Leaves[path], dc.in.Live.Leaves[path]
+		if recLeaf.Type != String || liveLeaf.Type != String {
+			return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and a run's value is not a string", nil, dc.fieldNoise(path))
+		}
+		if _, okR := claimLeafOf(recLeaf.Value, c.claim); !okR {
+			return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and the recorded value is not a signed JWT with a valid JOSE header and single "+c.claim+" claim", nil, dc.fieldNoise(path))
+		}
+		if _, okL := claimLeafOf(liveLeaf.Value, c.claim); !okL {
+			return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and round F's value is not a signed JWT with a valid JOSE header and single "+c.claim+" claim", nil, dc.fieldNoise(path))
+		}
+	}
 	switch {
 	case d.Outcome == OutcomeValue:
 		return d
@@ -69,9 +82,9 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 		if c.claim == "" || d.Clock == nil || d.Clock.Form == "" {
 			return d
 		}
-		// Under TimeForm, instantLearned emits a form-only claim clock; when a
-		// clock rule explicitly declares this JWT claim, enforce the declared
-		// range instead of relaxing to form-only.
+		// Under TimeForm, instantLearned emits an undeclared form-only claim
+		// clock; run the declared rule check so range fields and Declared: true
+		// are stamped consistently (timeDefault re-applies Form under TimeForm).
 	case d.Refusal != nil && !clockSettles[d.Refusal.Kind]:
 		settleable := d.Refusal.Kind == RefusalCannotCheck || d.Refusal.Kind == RefusalNoClockRead
 		claimCannotCheck := c.claim != "" && d.Refusal.Kind == RefusalCannotCheck && declaredClockComparable(src, dc.in.Window)
@@ -79,7 +92,6 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 			return d
 		}
 	}
-	why := "keploy.yml's rule " + src.Rule + " declares it a read of the clock from " + src.Clock.Min.String() + " to " + src.Clock.Max.String() + " of its call's span, at " + src.Clock.Res.String()
 	off, ok := declaredOffset(src.Clock)
 	w := dc.in.Window
 	switch {
@@ -92,6 +104,7 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 	}
 	if c.claim != "" {
 		off.Claim = c.claim
+		off.Declared = true
 	}
 	cd := dc.clock(path, at, n, c, off, why, false)
 	if cd.Outcome != OutcomeClock {

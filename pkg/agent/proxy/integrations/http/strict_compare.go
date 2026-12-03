@@ -290,9 +290,10 @@ func clocksOf(m *models.Mock) map[string]models.ClockOffset {
 // proven switch, sources or a reader of the background.
 func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 	clocks := clocksOf(m)
-	if m == nil || d.sources == nil || d.background == nil || !provenswitch.On() {
+	if m == nil || d.sources == nil || !provenswitch.On() {
 		return clocks
 	}
+	bg := d.background != nil && d.background(m)
 	var leaves map[string]learn.Leaf
 	recorded := func(leaf string) (learn.Leaf, bool) {
 		if leaves == nil {
@@ -301,7 +302,7 @@ func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 		l, ok := leaves[leaf]
 		return l, ok
 	}
-	return learn.ReplayClocks(d.sources(m.Name), clocks, d.background(m), d.timeForm, recorded, learn.Span{From: m.Spec.ReqTimestampMock, To: m.Spec.ResTimestampMock})
+	return learn.ReplayClocks(d.sources(m.Name), clocks, bg, d.timeForm, recorded, learn.Span{From: m.Spec.ReqTimestampMock, To: m.Spec.ResTimestampMock})
 }
 
 // declaredClockFields are the body fields, by leaf path, a clock rule d's
@@ -752,11 +753,12 @@ func (k strictKnown) clockDiffsBy(ctx context.Context, input *req, m *models.Moc
 	var claimPlaces []string
 	for p, o := range k.clocks {
 		if _, claim := learn.ClaimClockField(p, o); claim {
-			// Form-only JWT claim clocks are checked by the walk (claimsHeld).
-			// Range-checked declared claim clocks (o.Form == "") must also be
-			// verified here when the live token equals the recorded token
-			// verbatim (or is excused by k.but), so a stale JWT never slips by.
-			if o.Form == "" {
+			// Undeclared form-only JWT claim clocks are checked by the walk
+			// (claimsHeld). Declared, range-checked, or fail-closed claim
+			// clocks must also be verified here when the live token equals the
+			// recorded value verbatim, so stale strict tokens and invalid
+			// recorded JOSE headers never slip by.
+			if o.Form == "" || o.Declared || o.Empty() {
 				claimPlaces = append(claimPlaces, p)
 			}
 			continue
@@ -797,9 +799,9 @@ func (k strictKnown) clockDiffsBy(ctx context.Context, input *req, m *models.Moc
 			continue
 		}
 		// Only check here when the walk did not run claimsHeld on a changed
-		// string (verbatim stale JWT or temporarily excused by k.but).
+		// string (verbatim stale JWT, or a fail-closed invalid recorded rule).
 		verbatim := recLeaf.Type == learn.String && liveLeaf.Type == learn.String && recLeaf.Value == liveLeaf.Value
-		if !verbatim && !k.but[field] {
+		if !verbatim && !o.Empty() {
 			continue
 		}
 		f := clockField(field)

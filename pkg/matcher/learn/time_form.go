@@ -131,7 +131,15 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 	}
 	if d.Outcome == OutcomeClock && d.Clock != nil {
 		if d.Clock.Claim != "" {
-			// Its form is its claim's (claimForm).
+			if declared {
+				src, _ := dc.source(ClaimClockKey(path, c.claim))
+				if form, formF := dc.declaredClaimForm(path, c, &src.Clock); form != "" {
+					off := *d.Clock
+					off.Form, off.FormF, off.Declared = form, formF, true
+					d.Clock = &off
+				}
+			}
+			// An undeclared claim's form is its claim's (claimForm).
 			return d
 		}
 		if atKey(path, declared) {
@@ -148,8 +156,10 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 	if d.Outcome == OutcomeValue {
 		return dc.valueByForm(path, at, n, c, d, declared)
 	}
-	if d.Refusal == nil || c.text && c.noWord != "" {
-		// A replay reads a time inside a text only as one word of it.
+	declaredClaim := declared && c.claim != "" && dc.in.Caps.ClaimByForm
+	if d.Refusal == nil || c.text && c.noWord != "" && !declaredClaim {
+		// A replay reads a time inside a text only as one word of it (or a
+		// declared JWT claim when the adapter supports claim checks).
 		return d
 	}
 	// A leaf typed Instant is decided here whole, never as a text's word,
@@ -163,12 +173,20 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 	default:
 		return d
 	}
-	form, formF := dc.timeFormOf(path, c, nil)
+	var form, formF string
+	if declaredClaim {
+		src, _ := dc.source(ClaimClockKey(path, c.claim))
+		form, formF = dc.declaredClaimForm(path, c, &src.Clock)
+	} else {
+		form, formF = dc.timeFormOf(path, c, nil)
+	}
 	if form == "" {
 		return d
 	}
 	off := models.ClockOffset{Form: form, FormF: formF}
-	if c.text {
+	if declaredClaim {
+		off.Claim, off.Declared = c.claim, true
+	} else if c.text {
 		off.Word = c.word
 	}
 	rule := "a time, checked by its form alone (" + off.Forms() + ", keploy.yml's times setting at its default); the clock checks would refuse it " + string(d.Refusal.Kind) + ": " + d.Refusal.Why
@@ -321,6 +339,27 @@ func (dc *decider) claimForm(path string, c changedInstant) (form, formF string)
 		return "", ""
 	}
 	return models.FormsOf(r, l)
+}
+
+// declaredClaimForm is the form (and optional FormF) of a declared JWT claim
+// clock c at path under the time default: requires valid signed JOSE headers
+// and non-empty signatures in both runs (claimLeafOf), instant values in both
+// runs, and epoch nearness relative to the call's span or the declared offset
+// by.
+func (dc *decider) declaredClaimForm(path string, c changedInstant, by *models.ClockOffset) (form, formF string) {
+	if !dc.in.TimeForm || !dc.in.Caps.ClaimByForm || c.claim == "" {
+		return "", ""
+	}
+	recLeaf, liveLeaf := dc.in.Rec.Leaves[path], dc.in.Live.Leaves[path]
+	if recLeaf.Type != String || liveLeaf.Type != String {
+		return "", ""
+	}
+	rl, okR := claimLeafOf(recLeaf.Value, c.claim)
+	ll, okL := claimLeafOf(liveLeaf.Value, c.claim)
+	if !okR || !okL || !isInstant(rl) || !isInstant(ll) {
+		return "", ""
+	}
+	return timeForms(TimeForm(rl), TimeForm(ll), rl, ll, dc.in.Window, by)
 }
 
 // ClaimTimeForm is the form (TimeForm) of the value of claim in the JWT

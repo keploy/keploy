@@ -80,12 +80,24 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 
 			ds := Decide(in)
 			dExp := oWord(t, ds, secs(rExp), secs(fExp))
-			if dExp.Outcome != OutcomeClock || dExp.Clock == nil || dExp.Clock.Claim != "exp" || dExp.Clock.Res != time.Second || dExp.Clock.Min != ttl || dExp.Clock.Form != "" {
-				t.Fatalf("exp claim (%s): got %s; want OutcomeClock range-checked (Form=='') with Claim=exp Min=%v Res=1s", mode, oDescribe(ds), ttl)
+			if dExp.Outcome != OutcomeClock || dExp.Clock == nil || dExp.Clock.Claim != "exp" || !dExp.Clock.Declared || dExp.Clock.Res != time.Second || dExp.Clock.Min != ttl {
+				t.Fatalf("exp claim (%s): got %s; want OutcomeClock with Claim=exp Declared=true Min=%v Res=1s", mode, oDescribe(ds), ttl)
+			}
+			if timeForm && dExp.Clock.Form == "" {
+				t.Fatalf("exp claim (default): got Form==''; want non-empty Form")
+			}
+			if !timeForm && dExp.Clock.Form != "" {
+				t.Fatalf("exp claim (strict): got Form=%q; want ''", dExp.Clock.Form)
 			}
 			dIat := oWord(t, ds, secs(rRead), secs(fRead))
-			if dIat.Outcome != OutcomeClock || dIat.Clock == nil || dIat.Clock.Claim != "iat" || dIat.Clock.Res != time.Second || dIat.Clock.Form != "" {
-				t.Fatalf("iat claim (%s): got %s; want OutcomeClock range-checked (Form=='') with Claim=iat Res=1s", mode, oDescribe(ds))
+			if dIat.Outcome != OutcomeClock || dIat.Clock == nil || dIat.Clock.Claim != "iat" || !dIat.Clock.Declared || dIat.Clock.Res != time.Second {
+				t.Fatalf("iat claim (%s): got %s; want OutcomeClock with Claim=iat Declared=true Res=1s", mode, oDescribe(ds))
+			}
+			if timeForm && dIat.Clock.Form == "" {
+				t.Fatalf("iat claim (default): got Form==''; want non-empty Form")
+			}
+			if !timeForm && dIat.Clock.Form != "" {
+				t.Fatalf("iat claim (strict): got Form=%q; want ''", dIat.Clock.Form)
 			}
 			// Non-clock claims (jti, sid) must NOT be refused by clockOnly; they remain fresh.
 			for _, w := range [][2]string{{"791c6d6c", "891c6d6c"}, {"a28e16aa", "b38e16aa"}} {
@@ -95,7 +107,7 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			}
 		})
 
-		t.Run(mode+"/out of declared range in R or F stays refused", func(t *testing.T) {
+		t.Run(mode+"/out of declared range in R or F settles by form in default and refuses in strict", func(t *testing.T) {
 			badRec := claimClockJWT(rRead, rRead.Add(24*time.Hour), rSid, rJti, "recorded-signature-bytes-32char!")
 			in := iCall("body.token", String, badRec, live, rAt, fAt, iWin(rAt, fAt, 900*time.Millisecond).ComparesOffsets(), nil, nil)
 			in.TimeForm = timeForm
@@ -104,8 +116,12 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 
 			ds := Decide(in)
 			dExp := oWord(t, ds, secs(rRead.Add(24*time.Hour)), secs(fExp))
-			if dExp.Outcome != OutcomeRefused || dExp.Refusal == nil || dExp.Refusal.Kind != RefusalNoClockRead {
-				t.Fatalf("out-of-range exp in R (%s): got %s; want RefusalNoClockRead", mode, oDescribe([]Decision{dExp}))
+			if timeForm {
+				if dExp.Outcome != OutcomeClock || dExp.Clock == nil || dExp.Clock.Form == "" || dExp.Clock.Claim != "exp" || !dExp.Clock.Declared {
+					t.Fatalf("out-of-range exp in R (default): got %s; want form-checked OutcomeClock", oDescribe([]Decision{dExp}))
+				}
+			} else if dExp.Outcome != OutcomeRefused || dExp.Refusal == nil || dExp.Refusal.Kind != RefusalNoClockRead {
+				t.Fatalf("out-of-range exp in R (strict): got %s; want RefusalNoClockRead", oDescribe([]Decision{dExp}))
 			}
 
 			badLive := claimClockJWT(fRead, fRead.Add(24*time.Hour), fSid, fJti, "this-run-signature-bytes-32char!")
@@ -116,12 +132,16 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 
 			dsF := Decide(inF)
 			dExpF := oWord(t, dsF, secs(rExp), secs(fRead.Add(24*time.Hour)))
-			if dExpF.Outcome != OutcomeRefused || dExpF.Refusal == nil || dExpF.Refusal.Kind != RefusalNoClockRead {
-				t.Fatalf("out-of-range exp in F (%s): got %s; want RefusalNoClockRead", mode, oDescribe([]Decision{dExpF}))
+			if timeForm {
+				if dExpF.Outcome != OutcomeClock || dExpF.Clock == nil || dExpF.Clock.Form == "" || dExpF.Clock.Claim != "exp" || !dExpF.Clock.Declared {
+					t.Fatalf("out-of-range exp in F (default): got %s; want form-checked OutcomeClock", oDescribe([]Decision{dExpF}))
+				}
+			} else if dExpF.Outcome != OutcomeRefused || dExpF.Refusal == nil || dExpF.Refusal.Kind != RefusalNoClockRead {
+				t.Fatalf("out-of-range exp in F (strict): got %s; want RefusalNoClockRead", oDescribe([]Decision{dExpF}))
 			}
 
-			// Even a plain-now claim (iat) that instantLearned would learn by form under TimeForm
-			// MUST be refused if a declared clock rule names a range it does not satisfy.
+			// Under strict, a plain-now claim (iat) outside its declared range is refused;
+			// under default, an in-form instant settles by form with Declared=true.
 			wrongIatRule := models.DeclaredSource{
 				Rule:  "tok-iat-wrong@99999999",
 				Kind:  models.DeclaredSourceClock,
@@ -135,8 +155,12 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 
 			dsWrong := Decide(inWrong)
 			dIatWrong := oWord(t, dsWrong, secs(rRead), secs(fRead))
-			if dIatWrong.Outcome != OutcomeRefused || dIatWrong.Refusal == nil || dIatWrong.Refusal.Kind != RefusalNoClockRead {
-				t.Fatalf("plain-now iat outside declared range (%s): got %s; want RefusalNoClockRead", mode, oDescribe([]Decision{dIatWrong}))
+			if timeForm {
+				if dIatWrong.Outcome != OutcomeClock || dIatWrong.Clock == nil || dIatWrong.Clock.Form == "" || !dIatWrong.Clock.Declared {
+					t.Fatalf("plain-now iat outside declared range (default): got %s; want form-checked OutcomeClock", oDescribe([]Decision{dIatWrong}))
+				}
+			} else if dIatWrong.Outcome != OutcomeRefused || dIatWrong.Refusal == nil || dIatWrong.Refusal.Kind != RefusalNoClockRead {
+				t.Fatalf("plain-now iat outside declared range (strict): got %s; want RefusalNoClockRead", oDescribe([]Decision{dIatWrong}))
 			}
 		})
 	}
@@ -154,7 +178,7 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 		}
 	})
 
-	t.Run("ReplayClocks and CheckClockReadForm enforce declared claim clock range", func(t *testing.T) {
+	t.Run("ReplayClocks and CheckClockReadForm enforce form in default and range in strict", func(t *testing.T) {
 		for _, timeForm := range []bool{false, true} {
 			clocks := ReplayClocks(
 				[]models.DeclaredSource{expRule},
@@ -169,16 +193,23 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			)
 			k := ClaimClockKey("body.token", "exp")
 			off, ok := clocks[k]
-			if !ok || off.Claim != "exp" || off.Min != ttl || off.Res != time.Second || off.Form != "" {
-				t.Fatalf("ReplayClocks(timeForm=%v) = %+v; want range-checked key %q with Claim=exp Min=%v Res=1s Form=''", timeForm, clocks, k, ttl)
+			if !ok || off.Claim != "exp" || !off.Declared {
+				t.Fatalf("ReplayClocks(timeForm=%v) = %+v; want key %q with Claim=exp Declared=true", timeForm, clocks, k)
+			}
+			if timeForm {
+				if off.Form == "" {
+					t.Fatalf("ReplayClocks(timeForm=true) = %+v; want non-empty Form", clocks)
+				}
+			} else if off.Min != ttl || off.Res != time.Second || off.Form != "" {
+				t.Fatalf("ReplayClocks(timeForm=false) = %+v; want range-checked Min=%v Res=1s Form=''", clocks, ttl)
 			}
 			liveSpan := Span{From: fAt.Add(-900 * time.Millisecond), To: fAt}
 			if held, why := CheckClockReadForm(k, off, Leaf{Path: "body.token", Type: String, Value: live}, liveSpan, true, timeForm); !held {
 				t.Fatalf("in-range live JWT refused (timeForm=%v): %s", timeForm, why)
 			}
 			badLive := claimClockJWT(fRead, fRead.Add(24*time.Hour), fSid, fJti, "this-run-signature-bytes-32char!")
-			if held, _ := CheckClockReadForm(k, off, Leaf{Path: "body.token", Type: String, Value: badLive}, liveSpan, true, timeForm); held {
-				t.Fatalf("FALSE PASS (timeForm=%v): out-of-range live JWT accepted", timeForm)
+			if held, why := CheckClockReadForm(k, off, Leaf{Path: "body.token", Type: String, Value: badLive}, liveSpan, true, timeForm); held != timeForm {
+				t.Fatalf("CheckClockReadForm(timeForm=%v, out-of-range in-form) = (%v, %q); want %v", timeForm, held, why, timeForm)
 			}
 			if held, _ := CheckClockReadForm(k, off, Leaf{Path: "body.token", Type: String, Value: "not-a-jwt"}, liveSpan, true, timeForm); held {
 				t.Fatalf("FALSE PASS (timeForm=%v): non-JWT accepted", timeForm)
@@ -188,7 +219,7 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			}
 		}
 
-		// Non-JWT recorded leaf drops the claim clock entry (fail closed).
+		// Non-JWT recorded leaf keeps a fail-closed Empty() entry so verbatim stale comparison cannot pass.
 		clocksNonJWT := ReplayClocks(
 			[]models.DeclaredSource{expRule},
 			nil, true, false,
@@ -197,12 +228,13 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 			},
 			Span{From: rAt.Add(-time.Second), To: rAt},
 		)
-		if len(clocksNonJWT) != 0 {
-			t.Fatalf("ReplayClocks on non-JWT = %+v; want empty", clocksNonJWT)
+		k := ClaimClockKey("body.token", "exp")
+		if off, ok := clocksNonJWT[k]; !ok || !off.Empty() {
+			t.Fatalf("ReplayClocks on non-JWT = %+v; want fail-closed Empty() entry", clocksNonJWT)
 		}
 
-		// Signed JWT whose recorded target claim is not an instant drops the
-		// claim clock entry (fail closed).
+		// Signed JWT whose recorded target claim is not an instant keeps a
+		// fail-closed Empty() entry in both time modes.
 		enc := base64.RawURLEncoding
 		nonInstantTok := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
 			enc.EncodeToString([]byte(`{"sub":"user-1","exp":"not-a-timestamp"}`)) + "." +
@@ -216,8 +248,8 @@ func TestDeclaredClockRuleOnJWTClaim(t *testing.T) {
 				},
 				Span{From: rAt.Add(-time.Second), To: rAt},
 			)
-			if len(clocksNonInstant) != 0 {
-				t.Fatalf("ReplayClocks(timeForm=%v) on non-instant claim = %+v; want empty", timeForm, clocksNonInstant)
+			if off, ok := clocksNonInstant[k]; !ok || !off.Empty() {
+				t.Fatalf("ReplayClocks(timeForm=%v) on non-instant claim = %+v; want fail-closed Empty() entry", timeForm, clocksNonInstant)
 			}
 		}
 	})
@@ -384,7 +416,8 @@ func TestParseClockClaimFieldAndHasJWTClaimScalar(t *testing.T) {
 		}
 	}
 
-	// jwtClaims accepts signed Bearer tokens and rejects unsigned / malformed JOSE headers.
+	// signedJWTClaims accepts bare signed tokens and rejects unsigned / malformed JOSE headers
+	// and scheme prefixes, while undeclared jwtClaims keeps existing three-part decoding.
 	if _, _, ok := jwtClaims("Bearer " + tok(`{"exp":1794406599}`)); !ok {
 		t.Error("jwtClaims(Bearer signed HS256) = false; want true")
 	}
@@ -393,14 +426,15 @@ func TestParseClockClaimFieldAndHasJWTClaimScalar(t *testing.T) {
 		tok  string
 	}{
 		{"alg none non-empty sig", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
-		{"Bearer alg none", "Bearer " + enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
+		{"Bearer prefixed token", "Bearer " + tok(`{"exp":1794406599}`)},
 		{"non-JSON header", "not~a~header." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
 		{"missing alg", enc.EncodeToString([]byte(`{"typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
 		{"JWE enc header", enc.EncodeToString([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
 		{"HS256 empty sig", hdr + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "."},
+		{"duplicate alg none then HS256", enc.EncodeToString([]byte(`{"alg":"none","alg":"HS256"}`)) + "." + enc.EncodeToString([]byte(`{"exp":1794406599}`)) + "." + sig},
 	} {
-		if _, _, ok := jwtClaims(tc.tok); ok {
-			t.Errorf("jwtClaims(%s) = true; want false", tc.name)
+		if _, ok := signedJWTClaims(tc.tok); ok {
+			t.Errorf("signedJWTClaims(%s) = true; want false", tc.name)
 		}
 	}
 
@@ -410,7 +444,7 @@ func TestParseClockClaimFieldAndHasJWTClaimScalar(t *testing.T) {
 		want bool
 	}{
 		{"valid HS256", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)), true},
-		{"valid RS256 padded", base64.URLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`)), true},
+		{"padded RS256 rejected per RFC 7515", base64.URLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`)), false},
 		{"empty header", "", false},
 		{"non-base64 header", "not~a~header", false},
 		{"non-JSON base64", enc.EncodeToString([]byte("not-json")), false},
@@ -419,7 +453,9 @@ func TestParseClockClaimFieldAndHasJWTClaimScalar(t *testing.T) {
 		{"missing alg", enc.EncodeToString([]byte(`{"typ":"JWT"}`)), false},
 		{"empty alg", enc.EncodeToString([]byte(`{"alg":""}`)), false},
 		{"numeric alg", enc.EncodeToString([]byte(`{"alg":256}`)), false},
-		{"duplicate alg", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"none"}`)), false},
+		{"duplicate alg HS256 then none", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"none"}`)), false},
+		{"duplicate alg none then HS256", enc.EncodeToString([]byte(`{"alg":"none","alg":"HS256"}`)), false},
+		{"duplicate alg HS256 then HS256", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"HS256"}`)), false},
 		{"alg none", enc.EncodeToString([]byte(`{"alg":"none"}`)), false},
 		{"alg NONE", enc.EncodeToString([]byte(`{"alg":"NONE"}`)), false},
 		{"alg None mixed case", enc.EncodeToString([]byte(`{"alg":"None","typ":"JWT"}`)), false},
@@ -462,27 +498,42 @@ func TestDeclaredClaimClockLearnedAndCheckClaimsClock(t *testing.T) {
 	}
 	sources := []models.DeclaredSource{expRule}
 
-	// Valid in-range exp (only exp changed) succeeds in strict and default modes.
+	// Valid in-range exp (only exp changed) succeeds in strict (Form=="") and default (Form!="") modes.
 	for _, tf := range []bool{false, true} {
 		ln := Learned{Kind: KindNoise, Recorded: oText("body.token", rTok), Live: oText("body.token", fTokOnlyExp)}
 		got, handled := DeclaredClaimClockLearned(ln, sources, w, tf)
-		if !handled || len(got) != 1 || got[0].Kind != KindClockRead || got[0].Read == nil || got[0].Read.Claim != "exp" || got[0].Read.Form != "" {
-			t.Fatalf("DeclaredClaimClockLearned(timeForm=%v) = (%+v, %v); want 1 range-checked KindClockRead", tf, got, handled)
+		if !handled || len(got) != 1 || got[0].Kind != KindClockRead || got[0].Read == nil || got[0].Read.Claim != "exp" || !got[0].Read.Declared {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=%v) = (%+v, %v); want 1 declared KindClockRead", tf, got, handled)
+		}
+		if tf && got[0].Read.Form == "" {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=true) = %+v; want non-empty Form", got[0].Read)
+		}
+		if !tf && got[0].Read.Form != "" {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=false) = %+v; want empty Form", got[0].Read)
 		}
 	}
 
-	// Out-of-range exp in live (F) OR recorded (R) fails closed as KindUnaccounted (never KindNoise!) in BOTH modes.
+	// Out-of-range exp in live (F) OR recorded (R): fails closed as KindUnaccounted under strict,
+	// settles by form as KindClockRead (Declared=true, Form!="") under default.
 	rTokOutOfRange := makeTok("u-1", rRead, rRead.Add(2*time.Hour), "recorded-signature-bytes-32char!")
 	for _, tf := range []bool{false, true} {
 		ln := Learned{Kind: KindNoise, Recorded: oText("body.token", rTok), Live: oText("body.token", fTokOutOfRange)}
 		got, handled := DeclaredClaimClockLearned(ln, sources, w, tf)
-		if !handled || len(got) != 1 || got[0].Kind != KindUnaccounted {
-			t.Fatalf("live out-of-range(timeForm=%v) = (%+v, %v); want KindUnaccounted", tf, got, handled)
+		if tf {
+			if !handled || len(got) != 1 || got[0].Kind != KindClockRead || got[0].Read == nil || got[0].Read.Form == "" || !got[0].Read.Declared {
+				t.Fatalf("live out-of-range(timeForm=true) = (%+v, %v); want form-checked KindClockRead", got, handled)
+			}
+		} else if !handled || len(got) != 1 || got[0].Kind != KindUnaccounted {
+			t.Fatalf("live out-of-range(timeForm=false) = (%+v, %v); want KindUnaccounted", got, handled)
 		}
 		lnRecBad := Learned{Kind: KindNoise, Recorded: oText("body.token", rTokOutOfRange), Live: oText("body.token", fTokOnlyExp)}
 		gotRecBad, handledRecBad := DeclaredClaimClockLearned(lnRecBad, sources, w, tf)
-		if !handledRecBad || len(gotRecBad) != 1 || gotRecBad[0].Kind != KindUnaccounted {
-			t.Fatalf("recorded out-of-range(timeForm=%v) = (%+v, %v); want KindUnaccounted", tf, gotRecBad, handledRecBad)
+		if tf {
+			if !handledRecBad || len(gotRecBad) != 1 || gotRecBad[0].Kind != KindClockRead || gotRecBad[0].Read == nil || gotRecBad[0].Read.Form == "" || !gotRecBad[0].Read.Declared {
+				t.Fatalf("recorded out-of-range(timeForm=true) = (%+v, %v); want form-checked KindClockRead", gotRecBad, handledRecBad)
+			}
+		} else if !handledRecBad || len(gotRecBad) != 1 || gotRecBad[0].Kind != KindUnaccounted {
+			t.Fatalf("recorded out-of-range(timeForm=false) = (%+v, %v); want KindUnaccounted", gotRecBad, handledRecBad)
 		}
 	}
 
@@ -623,12 +674,301 @@ func TestDeclaredClaimClockLearnedAndCheckClaimsClock(t *testing.T) {
 	if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, rTok, badSig, checkF, false); ok {
 		t.Fatal("FALSE PASS: CheckClaimsClock accepted wrong-length signature")
 	}
+	// A declared claim clock learned under default times (Form!="" alongside range Res>0, Declared=true)
+	// accepts in-form out-of-range under default (timeForm=true) and enforces [min,max] range under strict (timeForm=false).
+	offDeclForm := models.ClockOffset{Min: ttl, Max: ttl + time.Second, Res: time.Second, Layout: "epoch-s", Form: "number 9999999999", Claim: "exp", Declared: true}
+	if ok, why := CheckClaimsClock("body.token", []models.ClockOffset{offDeclForm}, rTok, fTokOutOfRange, checkF, true); !ok {
+		t.Fatalf("CheckClaimsClock(declared Form+range, timeForm=true, call+2h) refused: %s", why)
+	}
+	if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{offDeclForm}, rTok, fTokOutOfRange, checkF, false); ok {
+		t.Fatal("FALSE PASS: CheckClaimsClock(declared Form+range, timeForm=false) accepted out-of-range exp")
+	}
+	if ok, why := CheckClaimsClock("body.token", []models.ClockOffset{offDeclForm}, rTok, fTokOnlyExp, checkF, false); !ok {
+		t.Fatalf("CheckClaimsClock(declared Form+range, timeForm=false, in-range) refused: %s", why)
+	}
 	for _, tc := range badJOSE {
 		if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, tc.r, tc.l, checkF, false); ok {
 			t.Fatalf("FALSE PASS: CheckClaimsClock accepted invalid JOSE JWT (%s)", tc.name)
 		}
 		if ok, _ := CheckClaimsClock("body.token", []models.ClockOffset{off}, tc.r, tc.r, checkF, false); ok {
 			t.Fatalf("FALSE PASS: CheckClaimsClock accepted verbatim invalid JOSE JWT (%s)", tc.name)
+		}
+	}
+}
+
+func TestDeclaredClaimClockDefaultTimeFormVsStrict(t *testing.T) {
+	base := time.Date(2026, 11, 11, 14, 0, 0, 0, time.UTC)
+	rAt, fAt := base, base.Add(61*time.Second)
+	rRead, fRead := rAt.Add(-300*time.Millisecond), fAt.Add(-200*time.Millisecond)
+	const ttl = 720 * time.Hour
+	secs := func(tm time.Time) string { return strconv.FormatInt(tm.Unix(), 10) }
+	enc := base64.RawURLEncoding
+	hdr := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	makeTok := func(expJSON, sig string) string {
+		return hdr + "." + enc.EncodeToString([]byte(`{"sub":"user-1","exp":`+expJSON+`}`)) + "." + enc.EncodeToString([]byte(sig))
+	}
+	rSig := "recorded-signature-bytes-32char!"
+	fSig := "this-run-signature-bytes-32char!"
+	recTok := makeTok(secs(rRead.Add(ttl)), rSig)
+	inRangeTok := makeTok(secs(fRead.Add(ttl)), fSig)
+	outOfRangeTok := makeTok(secs(fRead.Add(2*time.Hour)), fSig)
+	wrongFormTok := makeTok(`"not-a-timestamp"`, fSig)
+	earlyRecTok := makeTok(secs(rAt.Add(-5*time.Second).Add(ttl)), rSig)
+	earlyLiveTok := makeTok(secs(fAt.Add(-5*time.Second).Add(ttl)), fSig)
+
+	expRule := models.DeclaredSource{
+		Rule:  "tok-exp@12345678",
+		Kind:  models.DeclaredSourceClock,
+		Field: "body.token|jwt.exp",
+		Clock: &models.ClockOffset{Min: 719*time.Hour + 59*time.Minute + 59*time.Second, Max: 720*time.Hour + time.Second, Res: time.Second},
+	}
+	placeOf := func(path string) (string, bool) { return path, true }
+	w := &Window{
+		Rec:     Span{From: rAt.Add(-300 * time.Millisecond), To: rAt},
+		F:       Span{From: fAt.Add(-300 * time.Millisecond), To: fAt},
+		offsets: true,
+	}
+
+	t.Run("Decide settles out-of-span declared claim by form under default and refuses under strict", func(t *testing.T) {
+		inDef := iCall("body.token", String, earlyRecTok, earlyLiveTok, rAt, fAt, iWin(rAt, fAt, 300*time.Millisecond).ComparesOffsets(), nil, nil)
+		inDef.TimeForm = true
+		inDef.Caps.ClaimByForm = true
+		inDef.Source = DeclaredSources([]models.DeclaredSource{expRule}, placeOf)
+		dsDef := Decide(inDef)
+		dDef := oWord(t, dsDef, secs(rAt.Add(-5*time.Second).Add(ttl)), secs(fAt.Add(-5*time.Second).Add(ttl)))
+		if dDef.Outcome != OutcomeClock || dDef.Clock == nil || dDef.Clock.Form == "" || dDef.Clock.Claim != "exp" {
+			t.Fatalf("Decide(timeForm=true, read 5s early) = %s; want OutcomeClock with Form!='' Claim=exp", oDescribe([]Decision{dDef}))
+		}
+
+		inStrict := iCall("body.token", String, earlyRecTok, earlyLiveTok, rAt, fAt, iWin(rAt, fAt, 300*time.Millisecond).ComparesOffsets(), nil, nil)
+		inStrict.TimeForm = false
+		inStrict.Caps.ClaimByForm = true
+		inStrict.Source = DeclaredSources([]models.DeclaredSource{expRule}, placeOf)
+		dsStrict := Decide(inStrict)
+		dStrict := oWord(t, dsStrict, secs(rAt.Add(-5*time.Second).Add(ttl)), secs(fAt.Add(-5*time.Second).Add(ttl)))
+		if dStrict.Outcome != OutcomeRefused || dStrict.Refusal == nil || dStrict.Refusal.Kind != RefusalNoClockRead {
+			t.Fatalf("Decide(timeForm=false, read 5s early) = %s; want RefusalNoClockRead", oDescribe([]Decision{dStrict}))
+		}
+	})
+
+	t.Run("DeclaredClaimClockLearned settles in-form under default and enforces range under strict", func(t *testing.T) {
+		lnOut := Learned{Kind: KindNoise, Recorded: oText("body.token", recTok), Live: oText("body.token", outOfRangeTok)}
+		gotDef, okDef := DeclaredClaimClockLearned(lnOut, []models.DeclaredSource{expRule}, w, true)
+		if !okDef || len(gotDef) != 1 || gotDef[0].Kind != KindClockRead || gotDef[0].Read == nil || gotDef[0].Read.Form == "" || gotDef[0].Read.Claim != "exp" {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=true, call+2h) = (%+v, %v); want form-checked KindClockRead", gotDef, okDef)
+		}
+		gotStrict, okStrict := DeclaredClaimClockLearned(lnOut, []models.DeclaredSource{expRule}, w, false)
+		if !okStrict || len(gotStrict) != 1 || gotStrict[0].Kind != KindUnaccounted {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=false, call+2h) = (%+v, %v); want KindUnaccounted", gotStrict, okStrict)
+		}
+		lnBadForm := Learned{Kind: KindNoise, Recorded: oText("body.token", recTok), Live: oText("body.token", wrongFormTok)}
+		gotBadForm, okBadForm := DeclaredClaimClockLearned(lnBadForm, []models.DeclaredSource{expRule}, w, true)
+		if !okBadForm || len(gotBadForm) != 1 || gotBadForm[0].Kind != KindUnaccounted {
+			t.Fatalf("DeclaredClaimClockLearned(timeForm=true, wrong form) = (%+v, %v); want KindUnaccounted", gotBadForm, okBadForm)
+		}
+	})
+
+	t.Run("ReplayClocks checks form under default and range under strict", func(t *testing.T) {
+		recFn := func(leaf string) (Leaf, bool) {
+			if leaf == "body.token" {
+				return Leaf{Path: "body.token", Type: String, Value: recTok}, true
+			}
+			return Leaf{}, false
+		}
+		k := ClaimClockKey("body.token", "exp")
+		liveSpan := Span{From: fAt.Add(-300 * time.Millisecond), To: fAt}
+
+		clocksDef := ReplayClocks([]models.DeclaredSource{expRule}, nil, true, true, recFn, w.Rec)
+		offDef, ok := clocksDef[k]
+		if !ok || offDef.Form == "" || offDef.Claim != "exp" {
+			t.Fatalf("ReplayClocks(timeForm=true) = %+v; want Form!='' Claim=exp", clocksDef)
+		}
+		if held, why := CheckClockReadForm(k, offDef, Leaf{Path: "body.token", Type: String, Value: outOfRangeTok}, liveSpan, true, true); !held {
+			t.Fatalf("CheckClockReadForm(timeForm=true, in-form call+2h) refused: %s", why)
+		}
+		if held, _ := CheckClockReadForm(k, offDef, Leaf{Path: "body.token", Type: String, Value: wrongFormTok}, liveSpan, true, true); held {
+			t.Fatal("FALSE PASS: CheckClockReadForm(timeForm=true) accepted non-timestamp claim")
+		}
+		if held, _ := CheckClockReadForm(k, offDef, Leaf{Path: "body.token", Type: String, Value: "not-a-jwt"}, liveSpan, true, true); held {
+			t.Fatal("FALSE PASS: CheckClockReadForm(timeForm=true) accepted non-JWT")
+		}
+
+		clocksStrict := ReplayClocks([]models.DeclaredSource{expRule}, nil, true, false, recFn, w.Rec)
+		offStrict, ok := clocksStrict[k]
+		if !ok || offStrict.Form != "" || offStrict.Claim != "exp" {
+			t.Fatalf("ReplayClocks(timeForm=false) = %+v; want range-checked Form=='' Claim=exp", clocksStrict)
+		}
+		if held, why := CheckClockReadForm(k, offStrict, Leaf{Path: "body.token", Type: String, Value: inRangeTok}, liveSpan, true, false); !held {
+			t.Fatalf("CheckClockReadForm(timeForm=false, in-range) refused: %s", why)
+		}
+		if held, _ := CheckClockReadForm(k, offStrict, Leaf{Path: "body.token", Type: String, Value: outOfRangeTok}, liveSpan, true, false); held {
+			t.Fatal("FALSE PASS: CheckClockReadForm(timeForm=false) accepted out-of-range call+2h")
+		}
+		if held, _ := CheckClockReadForm(k, offStrict, Leaf{Path: "body.token", Type: String, Value: recTok}, liveSpan, true, false); held {
+			t.Fatal("FALSE PASS: CheckClockReadForm(timeForm=false) accepted stale recorded exp")
+		}
+
+		// RangeNeverChecked declared claim clock (one-sided with Unit <= 1s):
+		// dropped under strict (timeForm=false), checked by form under default (timeForm=true).
+		neverRule := models.DeclaredSource{
+			Rule:  "tok-never@12345678",
+			Kind:  models.DeclaredSourceClock,
+			Field: "body.token|jwt.exp",
+			Clock: &models.ClockOffset{Min: 719*time.Hour + 59*time.Minute + 59*time.Second, Max: 720 * time.Hour, Res: time.Second},
+		}
+		if clocksNeverStrict := ReplayClocks([]models.DeclaredSource{neverRule}, nil, true, false, recFn, w.Rec); len(clocksNeverStrict) != 0 {
+			t.Fatalf("ReplayClocks(never-checked, strict) = %+v; want empty", clocksNeverStrict)
+		}
+		if clocksNeverDef := ReplayClocks([]models.DeclaredSource{neverRule}, nil, true, true, recFn, w.Rec); clocksNeverDef[k].Form == "" {
+			t.Fatalf("ReplayClocks(never-checked, default) = %+v; want form-checked entry", clocksNeverDef)
+		}
+	})
+}
+
+func TestParseClockClaimFieldAgreesWithCheckSources(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		want  bool
+	}{
+		{"body.token|jwt.exp", true},
+		{"body.docs.msgs.0.token|jwt.exp", true},
+		{"body.list[0].token|jwt.exp", true},
+		{"body[0].token|jwt.exp", false},
+		{`body["a.b"].token|jwt.exp`, false},
+		{`body["a#b"].token|jwt.exp`, false},
+		{`body.a["#"]|jwt.exp`, false},
+		{"body.token#0|jwt.exp", false},
+		{"body.|jwt.exp", false},
+		{"header.authorization|jwt.exp", false},
+	} {
+		src := models.DeclaredSource{
+			Rule:  "r@12345678",
+			Kind:  models.DeclaredSourceClock,
+			Field: tc.field,
+			Clock: &models.ClockOffset{Min: -time.Second, Max: 0, Res: time.Second},
+		}
+		checkOK := models.CheckSources([]models.DeclaredSource{src}) == nil
+		_, _, parseOK := ParseClockClaimField(tc.field)
+		if checkOK != tc.want || parseOK != tc.want || checkOK != parseOK {
+			t.Errorf("field %q: CheckSources ok=%v, ParseClockClaimField ok=%v; want both %v", tc.field, checkOK, parseOK, tc.want)
+		}
+	}
+}
+
+func TestUndeclaredJWTClaimPathsKeepExistingBehaviorWhileDeclaredRequiresSignedJOSE(t *testing.T) {
+	base := time.Date(2026, 11, 11, 14, 0, 0, 0, time.UTC)
+	rAt, fAt := base, base.Add(61*time.Second)
+	enc := base64.RawURLEncoding
+	rPay := enc.EncodeToString([]byte(`{"sub":"u1","exp":` + strconv.FormatInt(rAt.Add(time.Hour).Unix(), 10) + `}`))
+	fPay := enc.EncodeToString([]byte(`{"sub":"u1","exp":` + strconv.FormatInt(fAt.Add(time.Hour).Unix(), 10) + `}`))
+	rSig := enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+	fSig := enc.EncodeToString([]byte("this-run-signature-bytes-32char!"))
+	w := &Window{Rec: Span{From: rAt.Add(-time.Second), To: rAt}, F: Span{From: fAt.Add(-time.Second), To: fAt}, offsets: true}
+
+	paddedHdr := base64.URLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`))
+	if !strings.HasSuffix(paddedHdr, "=") {
+		t.Fatalf("test setup: paddedHdr %q has no '=' padding", paddedHdr)
+	}
+	// ValidJWTHeader pins RFC 7515 unpadded base64url and duplicate alg even when the second alg is valid.
+	for _, tc := range []struct {
+		name string
+		hdr  string
+		want bool
+	}{
+		{"padded header rejected", paddedHdr, false},
+		{"duplicate alg none then HS256 rejected", enc.EncodeToString([]byte(`{"alg":"none","alg":"HS256"}`)), false},
+		{"duplicate alg HS256 then HS256 rejected", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"HS256"}`)), false},
+	} {
+		if got := ValidJWTHeader(tc.hdr); got != tc.want {
+			t.Errorf("ValidJWTHeader(%s) = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Undeclared paths preserve existing form-only behavior for odd/unsigned headers.
+	for _, tc := range []struct {
+		name string
+		hdr  string
+		sigR string
+		sigF string
+	}{
+		{"mixed-case alg nOnE", enc.EncodeToString([]byte(`{"alg":"nOnE","typ":"JWT"}`)), rSig, fSig},
+		{"duplicate alg", enc.EncodeToString([]byte(`{"alg":"HS256","alg":"HS256"}`)), rSig, fSig},
+		{"padded header", paddedHdr, rSig, fSig},
+	} {
+		rTok := tc.hdr + "." + rPay + "." + tc.sigR
+		fTok := tc.hdr + "." + fPay + "." + tc.sigF
+		if got := ClaimTimeForm(rTok, "exp"); got == "" {
+			t.Errorf("undeclared ClaimTimeForm(%s) = ''; want non-empty form", tc.name)
+		}
+		ln := Learned{Kind: KindNoise, Recorded: oText("body.token", rTok), Live: oText("body.token", fTok)}
+		got, ok := ClaimTimesLearned(ln, w, true)
+		if !ok || len(got) != 1 || got[0].Kind != KindClockRead || got[0].Read == nil {
+			t.Fatalf("undeclared ClaimTimesLearned(%s) = (%+v, %v); want 1 KindClockRead", tc.name, got, ok)
+		}
+		if held, why := HoldsClaimsByForm([]models.ClockOffset{*got[0].Read}, rTok, fTok, true); !held {
+			t.Errorf("undeclared HoldsClaimsByForm(%s) refused: %s", tc.name, why)
+		}
+		// Meanwhile a declared claim clock on the same header MUST refuse in both time modes.
+		expRule := models.DeclaredSource{
+			Rule:  "tok-exp@12345678",
+			Kind:  models.DeclaredSourceClock,
+			Field: "body.token|jwt.exp",
+			Clock: &models.ClockOffset{Min: time.Hour - time.Second, Max: time.Hour + time.Second, Res: time.Second},
+		}
+		for _, tf := range []bool{false, true} {
+			gotDecl, handled := DeclaredClaimClockLearned(ln, []models.DeclaredSource{expRule}, w, tf)
+			if !handled || len(gotDecl) != 1 || gotDecl[0].Kind != KindUnaccounted {
+				t.Fatalf("declared DeclaredClaimClockLearned(%s, timeForm=%v) = (%+v, %v); want KindUnaccounted", tc.name, tf, gotDecl, handled)
+			}
+		}
+	}
+}
+
+func TestDeclaredClaimClockUnreadableRecordedFailsClosed(t *testing.T) {
+	base := time.Date(2026, 11, 11, 14, 0, 0, 0, time.UTC)
+	rAt, fAt := base, base.Add(61*time.Second)
+	enc := base64.RawURLEncoding
+	rPay := enc.EncodeToString([]byte(`{"sub":"u1","exp":` + strconv.FormatInt(rAt.Add(time.Hour).Unix(), 10) + `}`))
+	rSig := enc.EncodeToString([]byte("recorded-signature-bytes-32char!"))
+	expRule := models.DeclaredSource{
+		Rule:  "tok-exp@12345678",
+		Kind:  models.DeclaredSourceClock,
+		Field: "body.token|jwt.exp",
+		Clock: &models.ClockOffset{Min: time.Hour - time.Second, Max: time.Hour + time.Second, Res: time.Second},
+	}
+	k := ClaimClockKey("body.token", "exp")
+	liveSpan := Span{From: fAt.Add(-time.Second), To: fAt}
+
+	for _, tc := range []struct {
+		name string
+		rec  string
+	}{
+		{"alg none", enc.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + rPay + "." + rSig},
+		{"empty sig", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + rPay + "."},
+		{"non-JWT", "plain-text"},
+		{"non-instant claim", enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + enc.EncodeToString([]byte(`{"exp":"never"}`)) + "." + rSig},
+	} {
+		for _, bg := range []bool{false, true} {
+			for _, tf := range []bool{false, true} {
+				clocks := ReplayClocks(
+					[]models.DeclaredSource{expRule}, nil, bg, tf,
+					func(leaf string) (Leaf, bool) {
+						if leaf == "body.token" {
+							return Leaf{Path: "body.token", Type: String, Value: tc.rec}, true
+						}
+						return Leaf{}, false
+					},
+					Span{From: rAt.Add(-time.Second), To: rAt},
+				)
+				off, ok := clocks[k]
+				if !ok || !off.Empty() {
+					t.Fatalf("ReplayClocks(%s, bg=%v, timeForm=%v) = %+v; want fail-closed Empty() entry at %q", tc.name, bg, tf, clocks, k)
+				}
+				held, why := CheckClockReadForm(k, off, Leaf{Path: "body.token", Type: String, Value: tc.rec}, liveSpan, true, tf)
+				if held || !strings.Contains(why, "tok-exp@12345678") {
+					t.Fatalf("CheckClockReadForm(%s, bg=%v, timeForm=%v) = (%v, %q); want refused naming rule", tc.name, bg, tf, held, why)
+				}
+			}
 		}
 	}
 }

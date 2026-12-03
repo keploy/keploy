@@ -385,6 +385,13 @@ type ClockOffset struct {
 	// keploy that does not read Claim checks the whole value by Form, which
 	// a token is not: it refuses it (fail closed).
 	Claim string `json:"claim,omitempty" yaml:"claim,omitempty" bson:"claim,omitempty"`
+	// Declared is true when a Claim clock came from a keploy.yml declared
+	// kind: clock rule ("<body-leaf>|jwt.<claim>") rather than undeclared
+	// time-default learning: replay always enforces signed-JOSE validation
+	// (ValidJWTHeader + non-empty signature + SignatureForm) on declared
+	// claim clocks even under the time default (Form != ""), while
+	// undeclared learned claim clocks keep their existing form-only check.
+	Declared bool `json:"declared,omitempty" yaml:"declared,omitempty" bson:"declared,omitempty"`
 	// Since is where a replay's span for the read starts: "" at its call's
 	// window (after the previous data-plane call); SinceTestBegin at the
 	// running test's begin, for a read the learn step saw made before its
@@ -1665,6 +1672,7 @@ func (o ClockOffset) Meet(p ClockOffset) ClockOffset {
 	if m.Claim = o.Claim; o.Claim != p.Claim {
 		m.Layout = LayoutApart
 	}
+	m.Declared = o.Declared || p.Declared
 	// A learning whose value a replay reads in no zone of the application's
 	// (CutInAppZone: one cut to the minute or finer), that names none, says
 	// nothing of the zone a meet read in it holds: the other's reading says

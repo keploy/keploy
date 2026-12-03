@@ -56,8 +56,7 @@ func (s DeclaredSource) Check() error {
 	switch s.Kind {
 	case DeclaredSourceClock:
 		if strings.Contains(s.Field, "|") {
-			parent, claim, isJWT := splitDeclaredJWTClaim(s.Field)
-			if !isJWT || !strings.HasPrefix(parent, "body.") || len(parent) <= len("body.") || claim == "" || strings.ContainsAny(parent, "|#") || strings.ContainsAny(claim, "|#\\") {
+			if _, _, ok := ParseDeclaredJWTClaimField(s.Field); !ok {
 				return fmt.Errorf("rule %s declares %s with an invalid JWT claim path", s.Rule, s.Field)
 			}
 		}
@@ -118,6 +117,19 @@ func CheckSources(sources []DeclaredSource) error {
 		fields[s.Field] = s.Rule
 	}
 	return nil
+}
+
+// ParseDeclaredJWTClaimField splits a declared clock target naming a single
+// top-level JWT claim inside a body leaf ("body.<leaf>|jwt.<claim>"). ok is
+// true only when field has a single "|jwt.<claim>" suffix, a non-empty
+// "body.<...>" parent holding no '|' or '#', and a non-empty claim holding
+// no '|', '#' or '\'.
+func ParseDeclaredJWTClaimField(field string) (parent, claim string, ok bool) {
+	parent, claim, isJWT := splitDeclaredJWTClaim(field)
+	if !isJWT || !strings.HasPrefix(parent, "body.") || len(parent) <= len("body.") || claim == "" || strings.ContainsAny(parent, "|#") || strings.ContainsAny(claim, "|#\\") {
+		return "", "", false
+	}
+	return parent, claim, true
 }
 
 func splitDeclaredJWTClaim(field string) (parent, claim string, isJWT bool) {
