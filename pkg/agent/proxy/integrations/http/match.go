@@ -2568,6 +2568,11 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	// Honor request→response correlations: render the live values captured from
 	// this request into the served response (on a copy; never the pooled mock).
 	served = renderCorrelations(served, bindings)
+	if served != nil && !served.HasSpilledResponse() {
+		if t := variableTable(mockDb); t != nil {
+			t.NoteServedSpec(served.Name, &served.Spec)
+		}
+	}
 	return served, true, nil
 }
 
@@ -2603,7 +2608,7 @@ func (h *HTTP) updateMock(ctx context.Context, matchedMock *models.Mock, mockDb 
 // that reads no recording leaves this one's serve in F's order.
 func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, attach func(spec *models.MockSpec)) bool {
 	consumed := h.consumeWithInner(ctx, matchedMock, mockDb, attach)
-	if consumed && matchedMock != nil {
+	if consumed && matchedMock != nil && !matchedMock.HasSpilledResponse() {
 		if t := variableTable(mockDb); t != nil {
 			t.NoteServedSpec(matchedMock.Name, &matchedMock.Spec)
 		}

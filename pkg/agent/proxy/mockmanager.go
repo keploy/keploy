@@ -6730,7 +6730,6 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	}
 	m.logStartupMockMatched(mock)
 	m.noteServe(mock)
-	m.vars.NoteServedSpec(mock.Name, &mock.Spec)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
 			v := m.exactView()
@@ -6998,6 +6997,20 @@ func (m *MockManager) SetServeClock(c *learn.ServeClock) {
 	m.serveClock.Store(c)
 }
 
+// noteServedMock records response-side RFC 4122 v4 UUIDs from mock onto m.vars
+// once a consume has settled and after releasing exact.round.mu. It is never
+// called inside observeServed/observeServedCopy (which run under exact.round.mu
+// while OpenExactTest/ServeExactTest acquire m.vars.mu -> exact.round.mu). It
+// also skips mocks whose response is still spilled to disk so an elided
+// response is never memoized in Table.notedMocks before a hydrated copy is
+// scanned.
+func (m *MockManager) noteServedMock(mock *models.Mock) {
+	if m == nil || mock == nil || mock.Name == "" || mock.HasSpilledResponse() {
+		return
+	}
+	m.vars.NoteServedSpec(mock.Name, &mock.Spec)
+}
+
 // noteServe notes a serve of mock to the serve clock, where one is set
 // (SetServeClock), but not a protocol phase's (a connection's handshake):
 // the call that opened the connection read its clock before the handshake
@@ -7016,7 +7029,6 @@ func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
 	}
-	m.vars.NoteServedSpec(mock.Name, &mock.Spec)
 	if m.logger != nil && mock.Kind != models.HTTP && m.logger.Core().Enabled(zap.InfoLevel) {
 		if phase, ok := m.claimStartupLog(mock.Name); ok {
 			cp := mock

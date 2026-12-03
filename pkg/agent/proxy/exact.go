@@ -4021,6 +4021,9 @@ func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tie
 		return m.exactConsumeAt(mk, evicts, g, tier, observe) != exactRefused
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, tier, observe); handled {
+		if ok {
+			m.noteServedMock(mk)
+		}
 		return ok
 	}
 	if g.checks() {
@@ -4033,6 +4036,7 @@ func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tie
 	if observe != nil {
 		observe()
 	}
+	m.noteServedMock(mk)
 	return true
 }
 
@@ -4100,6 +4104,9 @@ func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard
 			}
 			return verdict, wait, after
 		}()
+		if wait == nil && verdict != exactRefused {
+			m.noteServedMock(mk)
+		}
 		if f := m.exact.round.onSettled.Load(); f != nil && verdict == exactServed {
 			(*f)(mk.Name)
 		}
@@ -4402,6 +4409,9 @@ func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuar
 		tell = func() { m.observeServedCopy(mock, g.flight()) }
 	}
 	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, func() bool { return tier(mock) }, tell); handled {
+		if ok && observe {
+			m.noteServedMock(&mock)
+		}
 		return ok
 	}
 	if g.checks() {
@@ -4413,6 +4423,7 @@ func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuar
 	}
 	if observe {
 		m.observeServedCopy(mock, g.flight())
+		m.noteServedMock(&mock)
 	}
 	return true
 }

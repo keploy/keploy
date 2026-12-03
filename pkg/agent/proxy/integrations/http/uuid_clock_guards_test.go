@@ -618,6 +618,53 @@ func TestHTTPServedUUIDs_LearnedNoiseChainNextHeaderAndDiagnosticSafety(t *testi
 			t.Errorf("diagnostic answeredMatch noted unserved UUID into table: %q", why)
 		}
 	})
+
+	t.Run("spilled HTTP mock claim notes hydrated UUID without poisoning notedMocks", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		verifyOff(t)
+		spilled := guardStore(at(varMock("mock-http-spilled", "GET", "http://store/apps", "", 200, "", nil), 1))
+		spilled.Spec.HTTPResp = nil
+		spilled.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+			return &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + guardSeeded + `"}`}, nil, nil
+		})
+		create := guardStore(at(varMock("mock-create", "POST", "http://store/apps", `{"id":"`+guardRecA+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{"appId": {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4}}), 2))
+		db := &varDb{perTest: []*models.Mock{spilled, create}}
+		db.table.Start(nil)
+		h := newHTTP()
+		served, claimed, err := h.claim(t.Context(), spilled, db, nil, nil)
+		if err != nil || !claimed || served == nil || served.Spec.HTTPResp == nil {
+			t.Fatalf("claim(spilled) = (%v, %v, %v); want hydrated served mock", served, claimed, err)
+		}
+		if ok, got, _ := matchVar(t, h, db, liveReq("POST", "http://store/apps", `{"id":"`+guardSeeded+`"}`)); ok {
+			t.Errorf("reusing UUID from hydrated spilled HTTP mock was served by %s", got.Name)
+		}
+	})
+}
+
+// Reusing a recorded v4 UUID in uppercase at an HTTP Format=uuid4 bind must
+// report "minted value reused:" (naming recorded reuse), never misleadingly
+// claim "is not an RFC 4122 v4 UUID".
+func TestHTTPMintedFormatProblem_CanonicalReuseWording(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	verifyOff(t)
+	ins := guardStore(at(varMock("mock-ins", "POST", "http://store/apps", `{"id":"`+guardRecA+`"}`, 201, `{"ok":true}`,
+		models.MockVariables{"appId": {Recorded: guardRecA, Bind: "body.id", Format: models.VariableFormatUUID4}}), 1))
+	db := &varDb{perTest: []*models.Mock{ins}}
+	db.table.Start(nil)
+	ok, got, diag := matchVar(t, newHTTP(), db, liveReq("POST", "http://store/apps", `{"id":"`+strings.ToUpper(guardRecA)+`"}`))
+	if ok {
+		t.Fatalf("uppercase recorded UUID was accepted by %s", got.Name)
+	}
+	if diag == nil || diag.variable == nil {
+		t.Fatalf("missing variable diagnostic for uppercase recorded reuse: %+v", diag)
+	}
+	if !strings.HasPrefix(diag.variable.why, "minted value reused:") || !strings.Contains(diag.variable.why, "recorded with there") {
+		t.Fatalf("uppercase recorded reuse why = %q; want 'minted value reused: ... recorded with there'", diag.variable.why)
+	}
+	if strings.Contains(diag.variable.why, "is not an RFC 4122 v4 UUID") {
+		t.Fatalf("uppercase recorded reuse emitted misleading shape error: %q", diag.variable.why)
+	}
 }
 
 // Day-wrapping clock reads, recordings with zero ReqTimestampMock, and

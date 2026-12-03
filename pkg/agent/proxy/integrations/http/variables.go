@@ -1178,6 +1178,18 @@ func isPlainNowClock(m *models.Mock, bindPlace string, clock []models.ClockRead,
 	return true
 }
 
+func sameMintedLiteral(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if ca, okA := models.CanonicalUUIDv4(a); okA {
+		if cb, okB := models.CanonicalUUIDv4(b); okB && ca == cb {
+			return true
+		}
+	}
+	return false
+}
+
 // mintedFormatProblem builds a secret-safe varProblem when an auto-learned
 // freshly minted variable (Format != "") fails replay shape or freshness checks.
 func mintedFormatProblem(mock string, d varDecl, live string, with variables.Binding) *varProblem {
@@ -1193,7 +1205,7 @@ func mintedFormatProblem(mock string, d varDecl, live string, with variables.Bin
 	if with.Mock != "" {
 		p.boundAt(with.Mock)
 	}
-	if live == d.recorded {
+	if sameMintedLiteral(live, d.recorded) {
 		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends the value it was recorded with there, %q", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
 	}
 	if with.Mock != "" {
@@ -1641,14 +1653,7 @@ func (h *HTTP) serveVariablesBy(hit *varHit, mockDb integrations.MockMemDb, cons
 		}
 	}
 	if bad, with, stale, ok := hit.table.BindAll(hit.gen, hit.binds); !ok {
-		sameMintedVal := with.Value == bad.Value
-		if !sameMintedVal {
-			if cw, okW := models.CanonicalUUIDv4(with.Value); okW {
-				if cb, okB := models.CanonicalUUIDv4(bad.Value); okB && cw == cb {
-					sameMintedVal = true
-				}
-			}
-		}
+		sameMintedVal := sameMintedLiteral(with.Value, bad.Value)
 		nonRaceMinted := (bad.Minted != nil || bad.Format != "") &&
 			(with.Name == "" || with.Name == "served-uuid" ||
 				(sameMintedVal && (with.Given || with.Minted != nil || with.Format != "")))
