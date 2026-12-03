@@ -26,7 +26,7 @@ import (
 func TestOutcomeAMintedIdsGroupInsideAnUnchangedFieldOfAChangedListIsChance(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
+		rec, live = "294e693b-0963-42b8-08ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-06e2-90ad3f5c7e18"
 		withR     = "d4927bdf-978e-42b8-86de-eeb6c761151c"
 		withF     = "35cd9af2-dc5d-412d-a1c4-3e21b56315a6"
 		other     = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"

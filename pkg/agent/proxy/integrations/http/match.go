@@ -156,6 +156,9 @@ func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mock
 		live := liveDestination(ctx, input)
 		diag.live = &live
 	}
+	if ok && stub != nil && err == nil {
+		noteServedHTTP(mockDb, stub)
+	}
 	return ok, stub, diag, err
 }
 

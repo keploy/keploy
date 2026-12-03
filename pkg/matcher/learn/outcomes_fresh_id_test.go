@@ -31,7 +31,7 @@ import (
 // recording and round F's in round F, at one field), read as before.
 func TestOutcomeAPieceOfAFreshIdAtAPlaceShowingNothingOfItsLongWordsIsChance(t *testing.T) {
 	const (
-		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
+		rec, live = "1111aaaa-2222-48d1-0444-444455556666", "9999cccc-7777-4a2e-0888-000011112222"
 		r, f      = "48d1", "4a2e"
 	)
 	changed := func(mock, recText, liveText string) Earlier {
@@ -177,7 +177,7 @@ func TestOutcomeOnlyAPieceOfOneIdIsChanceBesideNothingOfItsLongWords(t *testing.
 func TestOutcomeAPieceIsChanceOnlyInAnIdTheCallMinted(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0.appId"
-		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
+		rec, live = "1111aaaa-2222-48d1-0444-444455556666", "9999cccc-7777-4a2e-0888-000011112222"
 		r, f      = "48d1", "4a2e"
 	)
 	inside := oCarried("mock-45", "body.note", "owner bb7ed9ee-670e-48d1-982f-b54b2b73982f", "owner 0c1d2e3f-4a5b-4c7d-8e9f-4a2e0b1c2d3e", 2*time.Second, time.Second, 1)
@@ -280,7 +280,7 @@ func TestOutcomeAPieceAnyViewHoldsWholeIsNoChance(t *testing.T) {
 			{"a view round F's serves gave holds round F's group whole", mock(inside, res.at).ServedAs(3).ServedChanged(mock("4c7d", res.at), mock(inside, res.at))},
 			{"a view round F's serves gave alone holds round F's group whole, the answer nothing of the piece", mock("0f1e2d3c-5b6a-4978-8a9b-cdef01234567", res.at).ServedAs(3).ServedChanged(mock("4c7d", res.at), mock("0f1e2d3c-5b6a-4978-8a9b-cdef01234567", res.at))},
 		} {
-			in := oInput(p, "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5", nil, nil)
+			in := oInput(p, "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5", nil, nil)
 			in.At, in.Arrived = r1Insert, r1Insert
 			x := c.x
 			in.Given = func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(x)}, nil }
@@ -298,7 +298,7 @@ func TestOutcomeAPieceAnyViewHoldsWholeIsNoChance(t *testing.T) {
 		return oPg("mock-0", 2*time.Second, "SELECT _id FROM suites /* session "+sid+" */", rows, "SELECT 2")
 	}
 	call := func(boot Raw) Decision {
-		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-4333-9444-444455556666", "9999cccc-7777-48d1-8888-000011112222", nil, []Raw{boot})), "4333", "48d1")
+		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-4333-0444-444455556666", "9999cccc-7777-48d1-0888-000011112222", nil, []Raw{boot})), "4333", "48d1")
 	}
 	oRefused(t, "a view round F's serves gave holds round F's group whole", call(ans(recSID, other).ServedAs(1).ServedChanged(ans(liveSID, other, longer), ans(liveSID, other, "48d1"))), RefusalUnknown, "mock-0")
 	if d := call(ans(recSID, other).ServedAs(1).ServedChanged(ans(liveSID, other, longer), ans(liveSID, other))); d.Outcome != OutcomeFresh {
@@ -324,7 +324,7 @@ func TestOutcomeAPieceAnyViewHoldsWholeIsNoChance(t *testing.T) {
 func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f      = "48d1", "4b8a"
 		field     = "body.cursor.firstBatch.0._id"
 	)
@@ -360,7 +360,7 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 		return oPg("mock-0", 2*time.Second, "SELECT _id FROM suites /* session "+sid+" */", rows, "SELECT 2")
 	}
 	call := func(boot Raw) Decision {
-		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-4333-9444-444455556666", "9999cccc-7777-48d1-8888-000011112222", nil, []Raw{boot})), "4333", "48d1")
+		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-4333-0444-444455556666", "9999cccc-7777-48d1-0888-000011112222", nil, []Raw{boot})), "4333", "48d1")
 	}
 	oRefused(t, "the recording holds the recorded group, a view round F's serves gave round F's", call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other, holdsF), ans(liveSID, other))), RefusalUnknown, "mock-0")
 	oRefused(t, "the recording holds the recorded group, the second view round F's serves gave round F's", call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other), ans(liveSID, other, holdsF))), RefusalUnknown, "mock-0")
@@ -376,7 +376,7 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 	oOneSideLine(t, d, "the recording's own piece of the id stands at mock-0, which round F gave the application with no view keploy reads: round F's making its own piece shows nothing of whether the application cut it from there")
 
 	const (
-		setRec, setLive = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		setRec, setLive = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 		heldR, heldF    = "bb7ed9ee-670e-48d1-982f-b54b2b73982f", "d4c3b2a1-6f5e-4c7d-9b8a-5a4f3e2d1c0b"
 	)
 	// A recording answered a second after it was asked, a minute before the
@@ -476,7 +476,7 @@ func oOneSideLine(t *testing.T, d Decision, want string) {
 func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live      = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f           = "48d1", "4b8a"
 		field          = "body.cursor.firstBatch.0._id"
 		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
@@ -589,7 +589,7 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 func TestOutcomeAPieceEachRunsHoldersCountByThatRunsRule(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live      = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f           = "48d1", "4b8a"
 		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
 		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
@@ -693,7 +693,7 @@ func TestOutcomeAPieceEachRunsHoldersCountByThatRunsRule(t *testing.T) {
 func TestOutcomeAPieceOneRunMadeIsChanceOnlyAtPlacesThatRunHad(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live      = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f           = "48d1", "4b8a"
 		field          = "body.cursor.firstBatch.0._id"
 		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
@@ -768,7 +768,7 @@ func TestOutcomeAPieceOneRunMadeIsChanceOnlyAtPlacesThatRunHad(t *testing.T) {
 func TestOutcomeASetRecordingCountsForTheRunThatHadIt(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live      = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f           = "48d1", "4b8a"
 		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
 		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
@@ -968,7 +968,7 @@ func TestOutcomeASetRecordingIsGivenBeforeTheCallByBothItsTimes(t *testing.T) {
 func TestOutcomeCostAnIdsLongWordsAreAskedOncePerCall(t *testing.T) {
 	defer func(b int64) { learnBudget = b }(learnBudget)
 	learnBudget = 1
-	const rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+	const rec, live = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 	searched := func(n int) int64 {
 		gs := make([]GivenPlaces, n)
 		for i := range gs {
@@ -1004,7 +1004,7 @@ func TestOutcomeCostAnIdsLongWordsAreAskedOncePerCall(t *testing.T) {
 // cannot tell the words of the other from its framing.
 func TestOutcomeAPieceOfAnIdIsChanceOnlyAtAPlaceLeftUnknownForIt(t *testing.T) {
 	const (
-		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
+		rec, live = "1111aaaa-2222-48d1-0444-444455556666", "9999cccc-7777-4a2e-0888-000011112222"
 		r, f      = "48d1", "4a2e"
 		path      = "body.docs.msgs.0.appId"
 	)
@@ -1123,7 +1123,7 @@ func TestOutcomeALongWordShownJudgesAPlaceAtTheQuestion(t *testing.T) {
 	}
 
 	const (
-		setRec, setLive = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		setRec, setLive = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 		other           = "0f1e2d3c-5b6a-4978-8a9b-cdef01234567"
 	)
 	mock := func(held string) Raw {
@@ -1171,7 +1171,7 @@ func TestOutcomeALongWordShownJudgesAPlaceAtTheQuestion(t *testing.T) {
 func TestOutcomeASetRecordingRoundFReadCountsBesideAnUnknownOwnPlace(t *testing.T) {
 	const (
 		path          = "body.docs.msgs.0._id"
-		rec, live     = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live     = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f          = "48d1", "4b8a"
 		field         = "body.cursor.firstBatch.0._id"
 		holdsR        = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718"
@@ -1267,7 +1267,7 @@ func TestGivenPlacesAViewReadOnceOnlyIsNotRead(t *testing.T) {
 func TestOutcomeRoundFsGroupInOneOfTwoViewsOfAPlaceTheRecordingHadNot(t *testing.T) {
 	const (
 		path         = "body.docs.msgs.0._id"
-		rec, live    = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live    = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f         = "48d1", "4b8a"
 		holdsF       = "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
 		noneR, noneF = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
@@ -1297,7 +1297,7 @@ func TestOutcomeRoundFsGroupInOneOfTwoViewsOfAPlaceTheRecordingHadNot(t *testing
 func TestOutcomeTheHolderTheLineNamesIsTheSetsFirst(t *testing.T) {
 	const (
 		path            = "body.docs.msgs.0._id"
-		rec, live       = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live       = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f            = "48d1", "4b8a"
 		holdsR, holdsR2 = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "0b0b0b0b-1c1c-48d1-a2a2-c3c3c3c3c3c3"
 		noneR, noneF    = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
@@ -1348,7 +1348,7 @@ func TestOutcomeTheHolderTheLineNamesIsTheSetsFirst(t *testing.T) {
 func TestOutcomeBothRunsHoldingSaysSoOverOneRunsHolder(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live      = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f           = "48d1", "4b8a"
 		field          = "body.cursor.firstBatch.0._id"
 		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
@@ -1369,7 +1369,7 @@ func TestOutcomeBothRunsHoldingSaysSoOverOneRunsHolder(t *testing.T) {
 func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec, live = "ed35a78f-905c-48d1-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		r, f      = "48d1", "4b8a"
 		field     = "body.cursor.firstBatch.0._id"
 		holdsR    = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718"
@@ -1399,7 +1399,7 @@ func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 // application took the word from: mock-50 is named unknown, not set aside.
 func TestOutcomeAOneRunPlaceStaysAServeOrderCandidate(t *testing.T) {
 	const (
-		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
+		rec, live = "1111aaaa-2222-48d1-0444-444455556666", "9999cccc-7777-4a2e-0888-000011112222"
 		r, f      = "48d1", "4a2e"
 		path      = "body.docs.msgs.0.appId"
 	)

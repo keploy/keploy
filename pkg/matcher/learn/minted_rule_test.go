@@ -154,13 +154,14 @@ func TestAMintedRuleDecidesANewIdWholeWhereLearningRefusedAPieceOfIt(t *testing.
 		}
 	}
 
-	// Every word learned made anew: one value now, its check the rule's.
-	in = oInput(mPath, mRec, mLiv, nil, nil)
+	// Every word of a non-v4 composite id learned made anew: one value under the minted rule.
+	const nonV4Rec, nonV4Liv = "1111aaaa-2222-48d1-0444-444455556666", "9999cccc-7777-4a2e-0888-000011112222"
+	in = oInput(mPath, nonV4Rec, nonV4Liv, nil, nil)
 	if ds := Decide(in); len(ds) < 2 {
 		t.Fatalf("with no rule and no earlier place: %s; want each word made anew", oDescribe(ds))
 	}
 	in.Source = mMinted(mPath)
-	mFresh(t, "every word made anew", Decide(in), mRec, mLiv, mForm)
+	mFresh(t, "every word made anew", Decide(in), nonV4Rec, nonV4Liv, mForm)
 
 	// A number the application mints.
 	num := oInput(mPath, "4821375", "9057713", nil, nil)
@@ -409,7 +410,7 @@ func TestAMintedFieldOfACallThatLandedElsewhereIsRefusedNamingTheRule(t *testing
 // answer) leaves the group to the rule, so the call is kept.
 func TestAMintedRuleDecidesAnIdWholeWhoseGroupAnEarlierAnswerShows(t *testing.T) {
 	const (
-		rec, live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
+		rec, live = "294e693b-0963-42b8-08ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-06e2-90ad3f5c7e18"
 		other     = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"
 	)
 	list := func(session string, ids ...string) *models.Mock {

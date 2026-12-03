@@ -346,8 +346,8 @@ func TestATrailingCallIsNoCallOfItsTestsClientRequests(t *testing.T) {
 	in := directivesCall(t, rID, fID)
 	in.Trails = Trail{Test: "TestAuthorizationDirectives", Mocks: []string{"mock-807"}}
 	ds := Decide(in)
-	if len(ds) != 5 {
-		t.Fatalf("the trailing delete's id: %s; want its five words decided", oDescribe(ds))
+	if len(ds) != 1 || ds[0].At.Word != -1 {
+		t.Fatalf("the trailing delete's id: %s; want one whole v4 UUID decision", oDescribe(ds))
 	}
 	for _, d := range ds {
 		if d.Outcome != OutcomeValue || d.From.Mock != "mock-807" || d.From.Path != "body.docs.msgs.0.appId" || !d.From.Run || d.From.Client || !strings.Contains(d.Line, "which this call trails") {

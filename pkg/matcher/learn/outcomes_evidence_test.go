@@ -304,7 +304,7 @@ func TestOutcomeASetRecordingWithNoTimeBeforeTheCallShowsNothing(t *testing.T) {
 		} {
 			x := answered(h.held, c.res)
 			what := c.what + ", the group " + h.what
-			in := oInput(p, "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5", nil, nil)
+			in := oInput(p, "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5", nil, nil)
 			in.At, in.Arrived = r1Insert, r1Insert
 			in.Given = func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(x)}, nil }
 			d := oWord(t, Decide(in), "48d1", "4c7d")

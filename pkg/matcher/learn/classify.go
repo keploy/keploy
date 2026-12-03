@@ -3361,14 +3361,30 @@ func (dc *DriftCache) Zone() *time.Location {
 	return dc.zone
 }
 
-// ClockReads is ClockReads of the cache's test: none in one of keploy mock's
-// client tests (ClientTests), where the lead shows no read of the
+// ClockReads is ClockReadsAt with no bind-place evidence: none in keploy
+// mock's client tests (ClientTests), where the lead shows no read of the
 // application's clock, so a value a test harness gave the application that
 // the lead moved carries no clock evidence onto the variable it binds
 // (models.MockVariable.Clock): a replay never lets two such variables
 // share one live value (models.ReadInOneSecond).
 func (dc *DriftCache) ClockReads(recorded, live string) []models.ClockRead {
+	return dc.ClockReadsAt(Place{}, recorded, live)
+}
+
+// ClockReadsAt returns the clock evidence recorded onto a variable bound at
+// from (models.MockVariable.Clock). When the bind place itself was learned as
+// a plain clock read (from.Clock && from.Offset != nil && from.Offset.Plain(),
+// whether proved by the call window, the lead, or a declared kind: clock rule),
+// it reads the recorded value's instants with the same clockLayouts parser
+// clockAt uses, at resolution max(layoutRes, from.Offset.Res), when those
+// instants make up the whole value. Otherwise, under ClientTests it returns
+// nil so harness-supplied values that moved only by the lead carry no clock
+// evidence; in server tests it falls back to ClockReads(recorded, live).
+func (dc *DriftCache) ClockReadsAt(from Place, recorded, live string) []models.ClockRead {
 	if dc.ClientTests() {
+		if from.Clock && from.Offset != nil && from.Offset.Plain() && from.Offset.Res > 0 {
+			return clockReadsFromRecorded(recorded, from.Offset.Res)
+		}
 		return nil
 	}
 	return ClockReads(recorded, live)
@@ -5742,7 +5758,8 @@ func ReadBack(r Leaf, record string, earlier []Earlier) (Place, bool) {
 				continue
 			}
 			first = Place{Mock: e.Mock, Side: Request, Path: s.Leaf.Path, Noise: s.Leaf.Noise,
-				Var: s.Place, Live: s.Live, Whole: true, Own: e.Own, Run: e.Run, Name: s.Name}
+				Var: s.Place, Live: s.Live, Whole: true, Own: e.Own, Run: e.Run, Name: s.Name,
+				Clock: s.Clock, Offset: s.Offset}
 			found = true
 		}
 	}

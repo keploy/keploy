@@ -2821,7 +2821,10 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			// (models.MockVariable.Clock). None in keploy mock's client
 			// tests, where the lead shows no read of the app's clock
 			// (learn.DriftCache.ClockReads).
-			bv.Clock = tracker.Drifts().ClockReads(u.Value, bindLive)
+			bv.Clock = tracker.Drifts().ClockReadsAt(from, u.Value, bindLive)
+			if from.Clock && len(bv.Clock) > 0 {
+				bv.Why = strings.TrimPrefix(bv.Why+"\na read of the app's clock (learned at "+from.Mock+" "+from.Path+"): another clock read may share its live value in a replay", "\n")
+			}
 			bv.Answer = appendNew(bv.Answer, earlierAnswers(earlier, from.Mock, u)...)
 			b[name] = bv
 			p.values[name] = variables.Binding{Name: name, Value: bindLive, Recorded: u.Value, Mock: from.Mock, Place: bindAt}

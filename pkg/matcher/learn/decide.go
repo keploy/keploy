@@ -298,6 +298,11 @@ type Decision struct {
 	// Minted is set on a field a minted rule decided made anew (Input.Source):
 	// the replay checks the value it binds there against it.
 	Minted *Minted
+	// Format is set when learning proves the application minted a whole typed
+	// identifier anew at first appearance without a keploy.yml minted rule
+	// (e.g. models.VariableFormatUUID4): replay enforces the format and
+	// freshness on the bound value.
+	Format string
 	// ByForm, of a Value whose field is a time (boundTime), is the time
 	// default's check of it by its form alone, which an adapter takes where
 	// it cannot hold the Value's bind (Mongo: the earlier place holds the

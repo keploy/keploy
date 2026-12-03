@@ -190,7 +190,7 @@ func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPR
 				if whole && rec.Req != nil {
 					clockForm = p.learnTracker.TestClockBindForm(recLeaf, liveLeaf, rec.Req.Timestamp, at)
 				}
-				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place, ClockForm: clockForm}
+				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place, ClockForm: clockForm, ClockNow: clockForm != "" && m.TimeForm()}
 				if err := m.GiveExactTest(test, binding); err != nil {
 					p.warnCaseBind(test, rec.Name, b, err.Error())
 				}

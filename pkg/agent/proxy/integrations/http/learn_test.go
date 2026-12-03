@@ -4380,14 +4380,13 @@ func TestLearnMatchReadsItsOwnAnswersDateAsItsStamp(t *testing.T) {
 	}
 }
 
-// In keploy mock's client tests a variable keploy binds carries no clock
-// evidence (models.MockVariable.Clock): the lead shows no read of the app's
-// clock there, so a value the test harness gave the application that the
-// lead moved, followed into a later call, could otherwise share its live
-// value with another variable in a replay (models.ReadInOneSecond). The
-// app's stamp, noise in its window at the first call and sent again in a
-// later one, is that call's variable bound at the first, with no clock
-// evidence; in keploy test the same bind carries the read the lead moved.
+// In keploy mock's client tests, a bind carries clock evidence
+// (models.MockVariable.Clock) ONLY when the bind field itself was proved as a
+// plain read of the application's clock (within its call's window or via a
+// declared kind: clock rule: learn.DriftCache.ClockReadsAt). A value the test
+// harness supplied that merely moved by the lead (not proved as a clock read
+// at the bind call) still carries no clock evidence in client tests, whereas
+// in keploy test it carries the read the lead moved.
 func TestLearnMatchAClientTestsBindCarriesNoClockEvidence(t *testing.T) {
 	iso := func(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z07:00") }
 	recBegin := learnAt.Add(time.Second)
@@ -4406,7 +4405,7 @@ func TestLearnMatchAClientTestsBindCarriesNoClockEvidence(t *testing.T) {
 	read := began.Add(994 * time.Millisecond) // the app's read in F, on the real clock
 	arrival := began.Add(time.Second)
 	for _, client := range []bool{true, false} {
-		t.Run(map[bool]string{true: "a client test", false: "keploy test"}[client], func(t *testing.T) {
+		t.Run("window-proved clock read/"+map[bool]string{true: "a client test", false: "keploy test"}[client], func(t *testing.T) {
 			h, n, opts := learnOn(t)
 			boot := learnRecorded("mock-0", 0, "POST", "/v1/flags", `{"app":"web"}`, nil, `{"on":true}`)
 			signup := learnRecorded("mock-1", 2*time.Second, "POST", "/v1/events", `{"event":"signup","at":"`+iso(recRead)+`"}`, nil, `{}`)
@@ -4422,7 +4421,7 @@ func TestLearnMatchAClientTestsBindCarriesNoClockEvidence(t *testing.T) {
 			in := live("POST", "/v1/events", `{"event":"signup","at":"`+fAt+`"}`, nil)
 			in.arrived = arrival
 			if got, miss, err := h.learnMatch(ctx, in, db, n, opts); err != nil || got == nil || miss != nil {
-				t.Fatalf("the stamp's call: served %v miss %+v err %v; want it served, the stamp noise", got, miss, err)
+				t.Fatalf("the stamp's call: served %v miss %+v err %v; want it served", got, miss, err)
 			}
 			in = live("GET", "/v1/events?since="+url.QueryEscape(fAt), "", nil)
 			in.arrived = arrival.Add(time.Second)
@@ -4434,9 +4433,25 @@ func TestLearnMatchAClientTestsBindCarriesNoClockEvidence(t *testing.T) {
 				t.Fatalf("binds %+v; want one variable bound at mock-1", db.consumed[1].Spec.LearnedBinds())
 			}
 			for name, v := range binds {
-				if v.Bind != "body.at" || (v.Clock == nil) != client {
-					t.Fatalf("variable %s bound %+v; want at body.at, with clock evidence only in keploy test", name, v)
+				if v.Bind != "body.at" || len(v.Clock) != 1 || v.Clock[0].Res != time.Millisecond {
+					t.Fatalf("variable %s bound %+v; want at body.at with window-proved Clock Res=1ms", name, v)
 				}
+			}
+		})
+		t.Run("lead-only harness value/"+map[bool]string{true: "a client test", false: "keploy test"}[client], func(t *testing.T) {
+			harnessRec := recRead.Add(-10 * time.Second)
+			harnessLive := harnessRec.Add(learn.FullRoundLead)
+			tr := learn.NewTracker()
+			tr.SetClientTests(client)
+			reads := tr.Drifts().ClockReadsAt(learn.Place{}, iso(harnessRec), iso(harnessLive))
+			if (reads == nil) != client {
+				t.Fatalf("ClockReadsAt(unproved place, client=%v) = %+v; want nil in client test and lead read in keploy test", client, reads)
+			}
+			// A form-only ClockOffset (Res == 0) also carries no clock evidence in client tests.
+			formOnly := learn.Place{Clock: true, Offset: &models.ClockOffset{Form: "2006-01-02T15:04:05.000Z"}}
+			readsForm := tr.Drifts().ClockReadsAt(formOnly, iso(harnessRec), iso(harnessLive))
+			if (readsForm == nil) != client {
+				t.Fatalf("ClockReadsAt(form-only Res=0, client=%v) = %+v; want nil in client test", client, readsForm)
 			}
 		})
 	}

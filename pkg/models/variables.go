@@ -2,6 +2,7 @@ package models
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"maps"
@@ -58,6 +59,62 @@ type MockVariables map[string]MockVariable
 // and are stripped before any mock is written back to disk.
 const VariableSourceDeclared = "declared"
 
+// VariableFormatUUID4 marks a MockVariable learned whole as a freshly minted
+// RFC 4122 version-4 UUID at its first outgoing appearance (without a
+// keploy.yml minted rule): replay binds it only to a fresh v4 UUID that is
+// neither its recorded value, a test given, an id served earlier by the replay,
+// nor any value previously minted in the run.
+const VariableFormatUUID4 = "uuid4"
+
+// VariableFormatUUID4Base64 marks a MockVariable learned whole as a freshly
+// minted RFC 4122 version-4 UUID stored as 16 raw bytes in standard base64
+// (such as a MongoDB BSON $binary subtype "04" UUID).
+const VariableFormatUUID4Base64 = "uuid4-base64"
+
+// IsUUIDv4 reports whether s is a canonical RFC 4122 version-4 UUID:
+// 36 ASCII bytes in 8-4-4-4-12 hex form with version nibble '4' at index 14
+// and RFC 4122 variant nibble ('8', '9', 'a', 'b', 'A', or 'B') at index 19.
+func IsUUIDv4(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	if s[14] != '4' {
+		return false
+	}
+	switch s[19] {
+	case '8', '9', 'a', 'b', 'A', 'B':
+	default:
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// IsUUIDv4Base64 reports whether s is the 24-character standard base64 encoding
+// of a 16-byte RFC 4122 version-4 UUID (version nibble 4 in byte 6, variant
+// bits 10xxxxxx in byte 8).
+func IsUUIDv4Base64(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(raw) != 16 {
+		return false
+	}
+	return raw[6]&0xf0 == 0x40 && raw[8]&0xc0 == 0x80
+}
+
 // MockVariable is where one variable is in one call. A place is written in
 // the grammar of variables.Parse (body.<json path>, url.path[<n>],
 // url.query.<name>, header.<name>), or as a word address of one
@@ -81,15 +138,19 @@ type MockVariable struct {
 	// never asked of another call.
 	Echo bool `json:"echo,omitempty" yaml:"echo,omitempty" bson:"echo,omitempty"`
 	// Clock is, for a variable that the learn step saw drift at its Bind
-	// only with F's clock, the clock reads its recorded value held there
-	// that moved by the full round's lead (learn.ClockReads): F's evidence
-	// that it is a read of the app's clock, and when the read was made. Two
-	// variables recorded with two values may share one live value in a
-	// replay only when both are clock reads made in one second, as their
-	// recordings say (ReadInOneSecond): a creation time and an expiry an hour
-	// later both move with F's clock, and one written as the other is a
-	// regression. Each is still asserted at every one of its places. Only the
-	// learn step sets it, with a Bind; none for any other variable.
+	// only with F's clock (learn.ClockReads or, when carrying write-side
+	// clock evidence through read-back/decided bindings, learn.ClockReadsAt),
+	// the clock reads its recorded value held there: F's evidence that it is
+	// a read of the app's clock, and when the read was made. Under strict
+	// times (mock.times: strict), two variables recorded with two values may
+	// share one live value in a replay only when both are clock reads made in
+	// one second, as their recordings say (ReadInOneSecond). Under the time
+	// default (timeForm), two plain reads of now (ClockNow) may also share
+	// one live value when faster mocked replay compresses a multi-second gap
+	// into one second, while offset expiries (such as createdAt + 1h) are
+	// never ClockNow and remain refused if written as creation time. Each is
+	// still asserted at every one of its places. Only the learn step sets it,
+	// with a Bind; none for any other variable.
 	Clock []ClockRead `json:"clock,omitempty" yaml:"clock,omitempty" bson:"clock,omitempty"`
 	// Minted is, for a variable keploy.yml's rule of kind minted declares
 	// made anew at its Bind (an id the application mints there), the rule
@@ -99,6 +160,14 @@ type MockVariable struct {
 	// (variables.Table.BindAll). Only the learn step sets
 	// it, with a Bind; none for any other variable.
 	Minted *MintedShape `json:"minted,omitempty" yaml:"minted,omitempty" bson:"minted,omitempty"`
+	// Format is, for a variable the learn step proved the application minted
+	// whole at its Bind without a keploy.yml minted rule, the required value
+	// format at replay (such as VariableFormatUUID4): a replay binds it only
+	// to a fresh value of that format that is neither its recorded value nor
+	// any value previously minted in the run (variables.Table.BindAll). Older
+	// readers that do not recognize format: ignore it on unmarshal and bind
+	// the variable without format or freshness validation.
+	Format string `json:"format,omitempty" yaml:"format,omitempty" bson:"format,omitempty"`
 	// ByForm is, by use place (one of Use, never Bind), the time default's
 	// check of a time the application stamped there (keploy.yml's times
 	// setting at its default; ClockOffset.Form, learned by the learn step's
@@ -161,8 +230,11 @@ type ClockRead struct {
 // (MockVariable.Clock), were made in one second, as their recordings say:
 // each holds reads, as many as the other, and at each place the earlier
 // read's resolution ends less than a second before the later one begins.
-// Only two such variables may share one live value though recorded with
-// two values (variables.Table.BindAll): two reads of one clock in one second.
+// Under strict times (mock.times: strict), only two such variables may share
+// one live value though recorded with two values (variables.Table.BindAll);
+// under the time default, two plain reads of now (Binding.ClockNow) may also
+// share a live value across a compressed gap while offset expiries stay
+// refused.
 func ReadInOneSecond(a, b []ClockRead) bool {
 	if len(a) == 0 || len(a) != len(b) {
 		return false
@@ -2230,6 +2302,7 @@ func MergeVariables(a, b MockVariables) MockVariables {
 		if cur.Bind == "" {
 			cur.Bind, cur.Clock = v.Bind, append([]ClockRead(nil), v.Clock...)
 			cur.Minted = v.Minted.clone()
+			cur.Format = v.Format
 		} else if v.Bind != "" && len(v.Clock) == 0 {
 			cur.Clock = nil
 		}
@@ -2317,10 +2390,20 @@ type VariableBinding struct {
 	// persistence or upload.
 	Sensitive bool `json:"sensitive,omitempty" yaml:"sensitive,omitempty"`
 	// Clock is, for a binding of a clock variable, its clock reads
-	// (MockVariable.Clock): it may share its live value with another clock
-	// variable's binding whose reads were made in the same second
-	// (ReadInOneSecond), and with no other.
+	// (MockVariable.Clock): under strict times (mock.times: strict) it may
+	// share its live value with another clock variable's binding only when
+	// both reads were made in the same second (ReadInOneSecond). Under
+	// the time default (timeForm), two plain reads of now (ClockNow) may also
+	// share a live value when faster replay compresses their recorded gap,
+	// while offset expiries (such as createdAt + 1h) are still refused.
 	Clock []ClockRead `json:"clock,omitempty" yaml:"clock,omitempty"`
+	// ClockNow marks a binding taken under the time default (timeForm) from a
+	// plain read of the current clock (not an offset expiry such as now+1h or
+	// now+24h, and never under mock.times: strict). Two ClockNow bindings (or
+	// one beside a patched test-clock ClockForm binding) may share a live value
+	// in fast replay even when their recorded timestamps stood more than a
+	// second apart across calls (variables.TwoValues).
+	ClockNow bool `json:"clockNow,omitempty" yaml:"clock_now,omitempty"`
 	// ClockForm is, for a binding taken from a client test request leaf that
 	// keploy proved was read from the test process's patched clock, the
 	// time-default form of that value (learn.TimeForm, e.g. "number 9999999999"
@@ -2333,6 +2416,10 @@ type VariableBinding struct {
 	// (MockVariable.Minted): the table binds it only to a value that is
 	// new and keeps that shape (variables.MintedWhy).
 	Minted *MintedShape `json:"minted,omitempty" yaml:"minted,omitempty"`
+	// Format is, for a binding of an auto-learned minted variable, its
+	// required format (MockVariable.Format, e.g. VariableFormatUUID4): the
+	// table binds it only to a fresh value of that format (variables.MintedWhy).
+	Format string `json:"format,omitempty" yaml:"format,omitempty"`
 	// Call marks a binding of this call alone (an echo, MockVariable.Echo:
 	// a recording no test owns that each serve mints a value at anew). The
 	// table never binds its name in a scope; a minted one's value is still

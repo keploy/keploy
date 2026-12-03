@@ -83,16 +83,22 @@ type Table struct {
 	// decides it at once.
 	scope uint64
 	// minted are the values bound at a minted variable's place
-	// (Binding.Minted) in the table's life, by value: each one's first
-	// binding. Neither a new scope nor a new set forgets them (MintedWhy:
-	// an id made anew is never one the run had already). A table that
-	// reads another's run's (ReadRunOf) keeps its in that one's, so the
-	// two hold one list, under that one's lock (mintedOf); one that turns
-	// to read a third's carries the list there. The list only grows, one
-	// entry per value bound at a minted place: a table lives for one keploy
-	// mock replay process, one run, so it holds at most one entry per call
-	// of the run that made an id.
+	// (Binding.Minted or Binding.Format) in the table's life, by value: each
+	// one's first binding. Neither a new scope nor a new set forgets them
+	// (MintedWhy: an id made anew is never one the run had already). A table
+	// that reads another's run's (ReadRunOf) keeps its in that one's, so the
+	// two hold one list, under that one's lock (mintedOf); one that turns to
+	// read a third's carries the list there. The list only grows, one entry
+	// per value bound at a minted place: a table lives for one keploy mock
+	// replay process, one run, so it holds at most one entry per call of the
+	// run that made an id.
 	minted map[string]Binding
+	// served are canonical RFC 4122 v4 UUID literals (lowercased) seen in
+	// mock responses served earlier in the run, mapped to the first mock name
+	// that served each one (NoteServedUUIDs). Shared via ReadRunOf like
+	// minted: a freshly minted uuid4 bind must never reuse an existing id the
+	// replay itself handed to the application earlier.
+	served map[string]string
 }
 
 // endedScope is an ended scope's own bindings (Own as it ended), by name,
@@ -251,10 +257,11 @@ func (t *Table) Bind(b Binding) (Binding, bool) {
 	if have, ok := t.lookup(from, b.Name); ok {
 		return have, false
 	}
-	if with, ok := collides(t.all(from), t.readersScopes(), b, nil); ok {
+	inForce, beside := t.all(from), t.readersScopes()
+	if with, ok := collides(inForce, beside, b, nil); ok {
 		return with, false
 	}
-	if with, bad := mintedBeside(t.mintedOf(from), b, nil); bad {
+	if with, bad := mintedBeside(t.mintedOf(from), inForce, beside, t.servedOf(from), b, nil); bad {
 		return with, false
 	}
 	t.put(b)
@@ -272,12 +279,70 @@ func (t *Table) mintedOf(from *Table) map[string]Binding {
 	return t.minted
 }
 
+// servedOf is the run's served-answer UUIDs t reads (Table.served): those of
+// from, the table whose run's t reads (ReadRunOf), else t's. t is locked
+// (lock), with from.
+func (t *Table) servedOf(from *Table) map[string]string {
+	if from != nil {
+		return from.served
+	}
+	return t.served
+}
+
+// NoteServedUUIDs records every canonical RFC 4122 v4 UUID literal found in
+// text (the answer a replay served for mockName) so a later freshly minted
+// uuid4 variable cannot bind to an existing id the replay itself handed the
+// application. Safe for concurrent use; a nil Table is a no-op.
+func (t *Table) NoteServedUUIDs(mockName, text string) {
+	if t == nil || mockName == "" || len(text) < 36 {
+		return
+	}
+	var found []string
+	for i := 0; i+36 <= len(text); i++ {
+		if text[i+8] != '-' || text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
+			continue
+		}
+		if i > 0 && isASCIIHex(text[i-1]) {
+			continue
+		}
+		if i+36 < len(text) && isASCIIHex(text[i+36]) {
+			continue
+		}
+		cand := text[i : i+36]
+		if models.IsUUIDv4(cand) {
+			found = append(found, strings.ToLower(cand))
+			i += 35
+		}
+	}
+	if len(found) == 0 {
+		return
+	}
+	from := t.lock()
+	defer t.unlock(from)
+	keep := t
+	if from != nil {
+		keep = from
+	}
+	if keep.served == nil {
+		keep.served = make(map[string]string, len(found))
+	}
+	for _, u := range found {
+		if _, had := keep.served[u]; !had {
+			keep.served[u] = mockName
+		}
+	}
+}
+
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 // keepMinted adds b, bound now, to the run's minted values where it is a
-// minted variable's binding (Binding.Minted) whose value the run has not
-// bound at a minted place before: to from's, the table whose run's t
-// reads, else to t's. t is locked (lock), with from.
+// minted variable's binding (Binding.Minted or Binding.Format) whose value
+// the run has not bound at a minted place before: to from's, the table whose
+// run's t reads, else to t's. t is locked (lock), with from.
 func (t *Table) keepMinted(from *Table, b Binding) {
-	if b.Minted == nil {
+	if !isMintedBinding(b) {
 		return
 	}
 	keep := t
@@ -294,31 +359,35 @@ func (t *Table) keepMinted(from *Table, b Binding) {
 }
 
 // MintedWhy is why BindAll would refuse b now, the binding a call is about
-// to make of a minted variable (Binding.Minted), beside the run's minted
-// values and earlier (bound with b, before it): the package's MintedWhy of
-// b and the binding whose value it reuses; "" where BindAll would not, or
-// where b is none. with is that binding, as BindAll's refusal names it, so
-// the call's miss names where the run bound the value (its Mock): none where
-// b's own value refuses it (its recorded one, or another shape), or where
-// nothing does. A call checks it before it takes the recording that binds
-// b. A name already bound binds nothing new (BindAll holds it to its value
-// by its name), and is not checked here, unless b is a binding of the call
-// alone (Binding.Call), which reads no name. A nil table checks b beside
-// earlier alone.
+// to make of a minted variable (Binding.Minted or Binding.Format), beside the
+// run's minted values, any test givens in force, any v4 UUIDs served earlier
+// in replay answers, and earlier (bound with b, before it): the package's
+// MintedWhy of b and the binding whose value it reuses; "" where BindAll
+// would not, or where b is none. with is that binding, as BindAll's refusal
+// names it, so the call's miss names where the run bound or served the value
+// (its Mock): none where b's own value refuses it (its recorded one, or
+// another shape), or where nothing does. A call checks it before it takes the
+// recording that binds b. A name already bound binds nothing new (BindAll
+// holds it to its value by its name), and is not checked here, unless b is a
+// binding of the call alone (Binding.Call), which reads no name. A nil table
+// checks b beside earlier alone.
 func (t *Table) MintedWhy(b Binding, earlier []Binding) (why string, with Binding) {
-	if b.Minted == nil {
+	if !isMintedBinding(b) {
 		return "", Binding{}
 	}
 	var minted map[string]Binding
+	var inForce map[string]Binding
+	var beside []Binding
+	var served map[string]string
 	if t != nil {
 		from := t.lock()
 		defer t.unlock(from)
 		if _, ok := t.lookup(from, b.Name); ok && !b.Call {
 			return "", Binding{}
 		}
-		minted = t.mintedOf(from)
+		minted, inForce, beside, served = t.mintedOf(from), t.all(from), t.readersScopes(), t.servedOf(from)
 	}
-	with, bad := mintedBeside(minted, b, earlier)
+	with, bad := mintedBeside(minted, inForce, beside, served, b, earlier)
 	if !bad {
 		return "", Binding{}
 	}
@@ -391,12 +460,21 @@ func (t *Table) ReadRunOf(from *Table) {
 		return
 	}
 	t.runOf.Store(from)
-	// The run's minted values t kept before are from's now too: the two
-	// hold one list (Table.minted).
+	// The run's minted values and served UUIDs t kept before are from's now
+	// too: the two hold one list (Table.minted, Table.served).
 	for _, b := range t.minted {
 		t.keepMinted(from, b)
 	}
 	t.minted = nil
+	for u, mockName := range t.served {
+		if from.served == nil {
+			from.served = make(map[string]string, len(t.served))
+		}
+		if _, had := from.served[u]; !had {
+			from.served[u] = mockName
+		}
+	}
+	t.served = nil
 	t.mu.Unlock()
 	from.readers = append(from.readers, t)
 	from.mu.Unlock()
@@ -416,10 +494,22 @@ func (t *Table) ReadRunOf(from *Table) {
 		for _, b := range old.minted {
 			carry = append(carry, b)
 		}
+		var carryServed map[string]string
+		if len(old.served) > 0 {
+			carryServed = maps.Clone(old.served)
+		}
 		old.mu.Unlock()
 		from.mu.Lock()
 		for _, b := range carry {
 			from.keepMinted(nil, b)
+		}
+		for u, mockName := range carryServed {
+			if from.served == nil {
+				from.served = make(map[string]string, len(carryServed))
+			}
+			if _, had := from.served[u]; !had {
+				from.served[u] = mockName
+			}
 		}
 		from.mu.Unlock()
 	}
@@ -447,22 +537,23 @@ func (t *Table) put(b Binding) {
 // in scope gen (Gen): each name holds one value (a name already bound, the
 // run's included, must be bound to the same value), and two variables
 // recorded with two values do not share a live value, unless both are clock
-// reads the learn step marked, made in one second (TwoValues). It returns the
-// first binding that does not hold and the binding it collides with; stale is
-// true when a new scope began since gen (nothing is bound); ok is true when
-// every binding of bs is in force afterwards.
+// reads the learn step marked made in one second (or, under the time default,
+// two plain reads of now: TwoValues). It returns the first binding that does
+// not hold and the binding it collides with; stale is true when a new scope
+// began since gen (nothing is bound); ok is true when every binding of bs is
+// in force afterwards.
 func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok bool) {
 	from := t.lock()
 	defer t.unlock(from)
 	if gen != t.gen {
 		return Binding{}, Binding{}, true, false
 	}
-	inForce, beside, minted := t.all(from), t.readersScopes(), t.mintedOf(from)
+	inForce, beside, minted, served := t.all(from), t.readersScopes(), t.mintedOf(from), t.servedOf(from)
 	for i, b := range bs {
 		if b.Call {
 			// A binding of this call alone binds no name: its minted
 			// value is checked against the run's and is kept below.
-			if with, bad := mintedBeside(minted, b, bs[:i]); bad {
+			if with, bad := mintedBeside(minted, inForce, beside, served, b, bs[:i]); bad {
 				return b, with, false, false
 			}
 			continue
@@ -474,7 +565,7 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 		if with, bad := collides(inForce, beside, b, bs[:i]); bad {
 			return b, with, false, false
 		}
-		if with, bad := mintedBeside(minted, b, bs[:i]); !bound && bad {
+		if with, bad := mintedBeside(minted, inForce, beside, served, b, bs[:i]); !bound && bad {
 			return b, with, false, false
 		}
 	}
@@ -492,23 +583,39 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 }
 
 // mintedBeside reports whether b is a minted variable's binding that may
-// not be bound (MintedWhy) beside the run's minted values (minted) and
-// earlier (bound with it, before it), and the binding whose value it
-// reuses: none where its own value refuses it (its recorded one, or
-// another shape). MintedWhy(b, with) says why. A binding of earlier with
-// b's name and value is b's own, bound twice by the call, and so is one
+// not be bound (MintedWhy) beside the run's minted values (minted), any test
+// givens in force (inForce, beside), any v4 UUIDs served earlier in replay
+// answers (served), and earlier (bound with it, before it), and the binding
+// whose value it reuses: none where its own value refuses it (its recorded
+// one, or another shape). MintedWhy(b, with) says why. A binding of earlier
+// with b's name and value is b's own, bound twice by the call, and so is one
 // at b's own place of b's recording where either is a binding of the call
 // alone (Binding.Call) beside a test's variable there: one value at one
 // place is no reuse.
-func mintedBeside(minted map[string]Binding, b Binding, earlier []Binding) (with Binding, bad bool) {
-	if b.Minted == nil {
+func mintedBeside(minted map[string]Binding, inForce map[string]Binding, beside []Binding, served map[string]string, b Binding, earlier []Binding) (with Binding, bad bool) {
+	if !isMintedBinding(b) {
 		return Binding{}, false
 	}
 	if had, ok := minted[b.Value]; ok {
 		return had, true
 	}
+	for _, other := range inForce {
+		if other.Given && other.Name != b.Name && other.Value == b.Value {
+			return other, true
+		}
+	}
+	for _, other := range beside {
+		if other.Given && other.Name != b.Name && other.Value == b.Value {
+			return other, true
+		}
+	}
+	if b.Format == models.VariableFormatUUID4 && len(served) > 0 {
+		if mockName, ok := served[strings.ToLower(b.Value)]; ok {
+			return Binding{Name: "served-uuid", Value: b.Value, Mock: mockName, Place: "served answer"}, true
+		}
+	}
 	for _, e := range earlier {
-		if e.Minted == nil || e.Value != b.Value || e.Name == b.Name {
+		if (!isMintedBinding(e) && !e.Given) || e.Value != b.Value || e.Name == b.Name {
 			continue
 		}
 		if (e.Call || b.Call) && e.Mock == b.Mock && e.Place == b.Place {
@@ -546,10 +653,13 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // TwoValues reports whether b may not be bound beside held, a binding in
 // force or bound with it, because they are two variables that were two values
 // when the test was recorded and now share one live value: held is not a
-// given value, and is not b's name. The one pair of such variables that may
-// share a live value is two clock reads the learn step marked, made in one
-// second as their recordings say (models.ReadInOneSecond, FD-3): nothing
-// about the live values decides it. BindAll and Bind refuse such a b, and an
+// given value, and is not b's name. Two clock variables recorded with two
+// values may share a live value only when both are clock reads made in one
+// second as their recordings say (models.ReadInOneSecond), or, under
+// the time default (timeForm), when both are plain reads of now (ClockNow,
+// or one ClockNow beside a patched test-clock ClockForm read): offset
+// expiries (such as createdAt + 1h) are never ClockNow and remain refused
+// even under the time default. BindAll and Bind refuse such a b, and an
 // adapter that checks a call before it binds asks the same (http's
 // holdVariables).
 //
@@ -572,17 +682,84 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // neither binding refused, only where no pair is a copy and at least one
 // pair differs both live and as recorded; with no such pair it is refused.
 // So a word binding is never bound where main's word by word check refuses
-// it, but inside a span. A word binding beside a binding of a value whole is
-// checked as two values whole, and with the switch off every pair is (main's
-// word by word check).
+// it, but inside a span. A whole canonical v4 UUID binding beside a word
+// binding is projected into its five-word UUID span and checked by the same
+// rule, so collapsing an entity bound whole onto another entity bound by
+// words is refused in either bind order while a chance 4-hex overlap across
+// two distinct UUID spans still passes. With the switch off every pair is
+// checked without spans.
 func TwoValues(held, b Binding) bool {
-	if held.Given || held.Name == b.Name || held.Value != b.Value || held.Recorded == b.Recorded || models.ReadInOneSecond(held.Clock, b.Clock) {
+	if held.Given || held.Name == b.Name {
 		return false
 	}
-	if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
-		return !chanceInRuns(held, b)
+	if held.Value == b.Value {
+		if held.Recorded == b.Recorded || sameClockRead(held, b) {
+			return false
+		}
+		if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
+			return !chanceInRuns(held, b)
+		}
+		return true
 	}
-	return true
+	return collapsedUUID(held, b)
+}
+
+// sameClockRead reports whether held and b are two clock reads permitted to
+// share a live value: either both were recorded within one second
+// (models.ReadInOneSecond), or under the time default both are plain
+// reads of now (ClockNow, or one ClockNow beside a patched test-clock
+// ClockForm read). Offset expiries (such as now+1h) never set ClockNow.
+func sameClockRead(held, b Binding) bool {
+	if models.ReadInOneSecond(held.Clock, b.Clock) {
+		return true
+	}
+	if held.ClockNow && b.ClockNow {
+		return true
+	}
+	return (held.ClockNow && b.ClockForm != "") || (b.ClockNow && held.ClockForm != "")
+}
+
+// collapsedUUID reports whether one of held and b is a whole canonical v4 UUID
+// binding and the other is a word binding that collides with one of the UUID's
+// five words (same live word, different recorded word) without a distinct
+// multi-word span showing chance overlap.
+func collapsedUUID(held, b Binding) bool {
+	return uuidCollapsedWithWord(held, b) || uuidCollapsedWithWord(b, held)
+}
+
+func uuidCollapsedWithWord(whole, word Binding) bool {
+	if whole.Format != models.VariableFormatUUID4 || whole.WordRun != "" || !models.IsUUIDv4(whole.Value) || !models.IsUUIDv4(whole.Recorded) {
+		return false
+	}
+	if word.WordRun == "" && !strings.Contains(word.Place, "#") {
+		return false
+	}
+	lw := strings.Split(whole.Value, wordRunSep)
+	rw := strings.Split(whole.Recorded, wordRunSep)
+	if len(lw) != 5 || len(rw) != 5 {
+		return false
+	}
+	for k := 0; k < 5; k++ {
+		if word.Value != lw[k] || word.Recorded == rw[k] {
+			continue
+		}
+		proj := Binding{
+			Name:            whole.Name,
+			Value:           lw[k],
+			Recorded:        rw[k],
+			WordRun:         whole.Value,
+			WordRunRecorded: whole.Recorded,
+			WordRunAt:       k,
+		}
+		if word.WordRun != "" && provenswitch.On() {
+			if !chanceInRuns(word, proj) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // chanceInRuns reports whether, set side by side at the word they share
