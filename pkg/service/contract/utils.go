@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -420,15 +421,50 @@ func ExtractURLPath(URL string) (string, string) {
 	return parsedURL.Path, parsedURL.Host
 }
 
+// hopByHopHeaders never describe a client's contract: they describe the
+// connection or the proxy hop that carried the recorded request.
+var hopByHopHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+	"content-length":      {},
+	"host":                {},
+	"accept-encoding":     {},
+}
+
+// isContractHeader filters HTTP/2 pseudo-headers (":method", ":authority", ...)
+// and connection-level headers: neither describes anything a caller of the
+// generated contract must send.
+func isContractHeader(key string) bool {
+	return !strings.HasPrefix(key, ":") && !strings.Contains(key, " ")
+}
+
 func GenerateHeader(header map[string]string) []models.Parameter {
+	keys := make([]string, 0, len(header))
+	for key := range header {
+		if isContractHeader(key) {
+			keys = append(keys, key)
+		}
+	}
+	// Map iteration order is random in Go; sorting keeps the generated
+	// contract byte-reproducible for the same recorded request.
+	sort.Strings(keys)
 	var parameters []models.Parameter
-	for key, value := range header {
+	for _, key := range keys {
+		if _, skip := hopByHopHeaders[strings.ToLower(key)]; skip {
+			continue
+		}
 		parameters = append(parameters, models.Parameter{
 			Name:     key,
 			In:       "header",
 			Required: true,
 			Schema:   models.ParamSchema{Type: "string"},
-			Example:  value,
+			Example:  header[key],
 		})
 	}
 	return parameters
@@ -472,7 +508,7 @@ func ExtractQueryParams(rawURL string) (map[string]string, error) {
 	queryParams := parsedURL.Query()
 	params := make(map[string]string)
 	for key, values := range queryParams {
-		if len(values) > 0 {
+		if len(values) > 0 && key != "" {
 			// Take the first value if multiple are present
 			params[key] = values[0]
 		}
@@ -490,14 +526,20 @@ func GenerateDummyNamesForIdentifiers(identifiers []string) map[string]string {
 	return dummyNames
 }
 func AppendInParameters(parameters []models.Parameter, inParameters map[string]string, paramType string) []models.Parameter {
-
-	for key, value := range inParameters {
+	// Sorted keys keep the generated contract byte-reproducible for the same
+	// recorded request; map iteration order is random in Go.
+	keys := make([]string, 0, len(inParameters))
+	for key := range inParameters {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		parameters = append(parameters, models.Parameter{
 			Name:     key,
 			In:       paramType,
 			Required: true,
 			Schema:   models.ParamSchema{Type: "string"},
-			Example:  value,
+			Example:  inParameters[key],
 		})
 	}
 
