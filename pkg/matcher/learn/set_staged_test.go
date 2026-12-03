@@ -260,7 +260,14 @@ func TestACallAheadOfTheStagingLeavesNoPartOfItsRecordingsToALaterCall(t *testin
 		// while the call is still reading it; -1: the call ended its reads
 		// before the staging began.
 		held int
-	}{{"the call ended its reads first", -1}, {"the call is still reading one", ahead / 2}} {
+		// readers is the call's warmReaders count; 0 leaves the default.
+		readers int
+	}{
+		{"the call ended its reads first", -1, 0},
+		{"the call is still reading one", ahead / 2, 1},
+		{"the call is still reading one, 2 readers at once", ahead / 2, 2},
+		{"the call is still reading one, 8 readers at once", ahead / 2, 8},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			row := newHeldRow(n, 4)
 			// What F saw of the drifted clock read, held by an earlier
@@ -279,6 +286,9 @@ func TestACallAheadOfTheStagingLeavesNoPartOfItsRecordingsToALaterCall(t *testin
 			want := row.classify(plain.Drifts())
 			plain.End()
 
+			if c.readers > 0 {
+				warmReadersOf(t, c.readers)
+			}
 			var counts *sync.Map
 			var reading chan struct{}
 			var begun *atomic.Int64
@@ -306,16 +316,41 @@ func TestACallAheadOfTheStagingLeavesNoPartOfItsRecordingsToALaterCall(t *testin
 				<-reading
 			}
 			done := tr.WarmSet(srcOf(row.mocks))
+			if c.held >= 0 {
+				// Wait until staging observes an in-flight read (with one call
+				// reader, raw[c.held] itself) before releasing the held payload
+				// so the concurrent overlap is exercised deterministically
+				// (counted, not timed).
+				for {
+					if _, _, waits := readsOf(s); waits >= 1 {
+						break
+					}
+					select {
+					case <-done:
+						t.Fatal("the staging ended while the call was still reading its held payload: want it to wait for what that read keeps")
+					default:
+					}
+					if begun.Load() > 1 {
+						t.Fatalf("the payload the call was reading as the staging came to it was decoded %d times: want once, by the call", begun.Load())
+					}
+					runtime.Gosched()
+				}
+			}
 			release()
 			<-warmed
 			use := <-done
 			tr.End()
 			_, called, _ := readsOf(s)
-			// The call took its recordings up to the one held; the staging
-			// may take those after it before the call comes to them.
+			// With one call reader, reaching raw[c.held] guarantees the call
+			// took raw[:c.held+1] in order before staging began; with parallel
+			// readers, earlier readers may lose their take to the staging, so
+			// only the held recording is guaranteed to be the call's.
 			took := ahead
-			if c.held >= 0 {
+			switch {
+			case c.held >= 0 && c.readers == 1:
 				took = c.held + 1
+			case c.held >= 0:
+				took = 1
 			}
 			if use.Staged+called != n || called < took || use.Finished != called || use.HeldFull || use.FormsFull {
 				t.Fatalf("the staging reported %+v and the call read %d payloads: want the call's %d or more, the staging the rest of the %d and the rest of the parts of each the call read, within the set's budget", use, called, took, n)
@@ -323,6 +358,10 @@ func TestACallAheadOfTheStagingLeavesNoPartOfItsRecordingsToALaterCall(t *testin
 			if c.held >= 0 && begun.Load() != 1 {
 				t.Fatalf("the payload the call was reading as the staging came to it was decoded %d times: want once, by the call", begun.Load())
 			}
+			if !s.inFlight.TryAcquire(readInFlight) {
+				t.Fatal("the call's warm and the staging kept some of the set's reads in flight after they ended: want all given back")
+			}
+			s.inFlight.Release(readInFlight)
 			before := tallyOf(s)
 			tr.Begin()
 			got := row.classify(tr.Drifts())
