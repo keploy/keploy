@@ -688,6 +688,7 @@ function Invoke-DockerBuildWithRetry {
         if ($attempt -gt $MaxAttempts) { $MaxAttempts = $attempt }
         continue
       }
+      Write-Host "::warning::Configured registry mirror is unreachable and fallback pre-pull via $fb failed; falling through to standard retry handling."
       Write-Warning "Fallback pre-pull via $fb did not succeed; falling through to standard retry handling."
     }
 

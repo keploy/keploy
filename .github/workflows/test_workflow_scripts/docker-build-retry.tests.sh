@@ -475,10 +475,12 @@ cat >"$m3_dir/mirror-down-bad-img.log" <<'EOF'
 EOF
 for mode in strict plain; do
   run_mirror_case "$mode" "$m3_dir" "http://192.0.2.50:5000/" "" "no-such-base-image" "docker build -t app:1 ." "$m3_dir/mirror-down-bad-img.log:1" "-:0"
-  if [ "$rc" -ne 1 ] || [ "$tries" -ne 1 ]; then
-    fail "wrong image name during mirror outage ($mode): want rc=1 tries=1; got rc=$rc tries=$tries"
+  pull_count="$(grep -c '^pull mirror\.gcr\.io/library/no-such-base-image:999\.999$' <<<"$ops" || true)"
+  if [ "$rc" -ne 1 ] || [ "$tries" -ne 1 ] || [ "$pull_count" -ne 1 ] ||
+     ! grep -qF "::warning::Configured registry mirror is unreachable and fallback pre-pull via mirror.gcr.io failed" <<<"$out"; then
+    fail "wrong image name during mirror outage ($mode): want rc=1 tries=1 pulls=1 and ::warning::; got rc=$rc tries=$tries pulls=$pull_count"
   else
-    echo "ok   - wrong image name during mirror outage ($mode): fallback pull failed cleanly with no second build"
+    echo "ok   - wrong image name during mirror outage ($mode): 1 fallback pull (no retry on manifest unknown), ::warning:: emitted, no second build"
   fi
 done
 
@@ -744,6 +746,20 @@ for mode in strict plain; do
   fi
 done
 
+# Case M12c: persistent transient timeout on fallback pull from mirror.gcr.io
+# stops after exactly 2 pulls (bounded single retry) and emits ::warning::.
+for mode in strict plain; do
+  FAKE_DOCKER_PULL_FAIL_MSG='Error response from daemon: Get "https://mirror.gcr.io/v2/": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)' \
+    run_mirror_case "$mode" "$m9_dir" "http://192.0.2.50:5000/" "" "python" "docker build -t app:1 ." "$m1_dir/mirror-down.log:1" "-:0"
+  pull_count="$(grep -c '^pull mirror\.gcr\.io/library/python:3\.9$' <<<"$ops" || true)"
+  if [ "$rc" -ne 1 ] || [ "$tries" -ne 1 ] || [ "$pull_count" -ne 2 ] ||
+     ! grep -qF "::warning::Configured registry mirror is unreachable and fallback pre-pull via mirror.gcr.io failed" <<<"$out"; then
+    fail "persistent transient fallback pull ($mode): want rc=1 tries=1 pulls=2 and ::warning::; got rc=$rc tries=$tries pulls=$pull_count ops=[$ops]"
+  else
+    echo "ok   - persistent transient fallback pull ($mode): bounded at 2 pulls and emitted ::warning::"
+  fi
+done
+
 # Case M13: green builds report which image source they used (configured mirror,
 # default registry, and fallback with local-tag reuse note).
 for mode in strict plain; do
@@ -810,6 +826,32 @@ for mode in strict plain; do
     fail "docker_pull_retry pull-blob-500 without mirror ($mode): want rc=1 and no mirror.gcr.io pull; got rc=$rc ops=[$ops]"
   else
     echo "ok   - docker_pull_retry pull-blob-500 without mirror ($mode): did not falsely fall back"
+  fi
+done
+
+# Case M14c: docker_pull_retry blob failure explicitly naming another upstream
+# registry (registry-1.docker.io) must NOT trigger mirror.gcr.io fallback even
+# when a mirror is configured.
+cat >"$m7_dir/pull-other-reg-500.log" <<'EOF'
+Error response from daemon: Get "https://registry-1.docker.io/v2/library/mongo/blobs/sha256:2222": received unexpected HTTP status: 500 Internal Server Error
+EOF
+for mode in strict plain; do
+  state="$mirror_case_dir/state"
+  rm -rf "$state"; mkdir -p "$state"; : >"$state/ops"; cp "$m7_dir/pull-other-reg-500.log" "$state/pull_log"
+  (
+    cd "$m7_dir"
+    export PATH="$mirror_case_dir/bin:$PATH" FAKE_DOCKER_STATE="$state" FAKE_DOCKER_INFO_FMT="http://192.0.2.50:5000/" FAKE_DOCKER_DIRECT_PULL_FAIL_IMG="mongo:7"
+    if [ "$mode" = strict ]; then set -euo pipefail; fi
+    # shellcheck source=docker-build-retry.sh
+    source "$helper"
+    DOCKER_PULL_RETRY_ATTEMPTS=2 DOCKER_PULL_RETRY_BACKOFF=0 docker_pull_retry mongo:7
+  ) >"$state/out" 2>&1
+  rc=$?
+  ops="$(cat "$state/ops")"
+  if [ "$rc" -ne 1 ] || grep -q "mirror.gcr.io" <<<"$ops"; then
+    fail "docker_pull_retry other-registry blob 500 ($mode): want rc=1 and no mirror.gcr.io pull; got rc=$rc ops=[$ops]"
+  else
+    echo "ok   - docker_pull_retry other-registry blob 500 ($mode): skipped mirror fallback for non-mirror registry"
   fi
 done
 

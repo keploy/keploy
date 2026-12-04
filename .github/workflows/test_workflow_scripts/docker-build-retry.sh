@@ -1078,7 +1078,7 @@ docker_build_retry() {
                 fi
                 continue
             fi
-            echo "Fallback pre-pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} did not succeed; falling through to standard retry handling."
+            echo "::warning::Configured registry mirror is unreachable and fallback pre-pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} failed; falling through to standard retry handling."
         fi
 
         if ! LC_ALL=C grep -qiE "$DOCKER_BUILD_RETRY_RE" <<<"$_failure"; then
@@ -1231,7 +1231,7 @@ _docker_fetch_retry() {
                     return 0
                 fi
                 if [ "$_fb_rc" -eq 1 ]; then
-                    echo "Fallback pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} did not succeed; falling through to standard retry handling."
+                    echo "::warning::Configured registry mirror is unreachable and fallback pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} failed; falling through to standard retry handling."
                 fi
             elif [ "${1:-}" = "docker" ] && [ "${2:-}" = "compose" ] && [ "${3:-}" = "pull" ]; then
                 set +e
@@ -1249,7 +1249,7 @@ _docker_fetch_retry() {
                     fi
                     continue
                 fi
-                echo "Fallback compose pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} did not succeed; falling through to standard retry handling."
+                echo "::warning::Configured registry mirror is unreachable and fallback compose pull via ${DOCKER_BUILD_FALLBACK_MIRROR:-mirror.gcr.io} failed; falling through to standard retry handling."
             fi
         fi
 

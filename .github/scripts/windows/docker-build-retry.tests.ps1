@@ -54,7 +54,8 @@ if ($DockerArgs.Count -ge 2 -and $DockerArgs[0] -eq 'pull') {
     exit 1
   }
   if ($env:FAKE_DOCKER_PULL_FAIL_PATTERN -and $DockerArgs[1] -like "*$($env:FAKE_DOCKER_PULL_FAIL_PATTERN)*") {
-    [Console]::Error.WriteLine("Error response from daemon: manifest for $($DockerArgs[1]) not found: manifest unknown")
+    $msg = if ($env:FAKE_DOCKER_PULL_FAIL_MSG) { $env:FAKE_DOCKER_PULL_FAIL_MSG } else { "Error response from daemon: manifest for $($DockerArgs[1]) not found: manifest unknown" }
+    [Console]::Error.WriteLine($msg)
     exit 1
   }
   exit 0
@@ -103,7 +104,8 @@ exit $code
       [string]$PullFail,
       [string[]]$BuildArgs,
       [string[]]$AttemptSpecs,
-      [string]$PullFailOnce = ''
+      [string]$PullFailOnce = '',
+      [string]$PullFailMsg = ''
     )
     $state = Join-Path $work 'state'
     if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force }
@@ -125,17 +127,20 @@ exit $code
     $env:FAKE_DOCKER_INFO_PLAIN = $InfoPlain
     $env:FAKE_DOCKER_PULL_FAIL_PATTERN = $PullFail
     $env:FAKE_DOCKER_PULL_FAIL_ONCE_PATTERN = $PullFailOnce
+    $env:FAKE_DOCKER_PULL_FAIL_MSG = $PullFailMsg
 
-    $errMsg = ''
-    $ok = $false
-    $hostOut = ''
-    try {
-      $captured = @(Invoke-DockerBuildWithRetry -BuildArgs $BuildArgs -MaxAttempts 2 -InitialBackoffSec 0 -DockerExe $fakeDocker -WorkDir $WorkDir 6>&1)
-      $hostOut = ($captured | ForEach-Object { [string]$_ }) -join "`n"
-      $ok = $true
-    } catch {
-      $errMsg = $_.Exception.Message
-    }
+    $errRef = @{ Msg = ''; Ok = $false }
+    $captured = @(& {
+      try {
+        Invoke-DockerBuildWithRetry -BuildArgs $BuildArgs -MaxAttempts 2 -InitialBackoffSec 0 -DockerExe $fakeDocker -WorkDir $WorkDir
+        $errRef.Ok = $true
+      } catch {
+        $errRef.Msg = $_.Exception.Message
+      }
+    } 6>&1)
+    $ok = $errRef.Ok
+    $errMsg = $errRef.Msg
+    $hostOut = ($captured | ForEach-Object { [string]$_ }) -join "`n"
     $tries = [int](Get-Content -LiteralPath (Join-Path $state 'attempts') -Raw).Trim()
     $ops = if (Test-Path -LiteralPath (Join-Path $state 'ops')) { Get-Content -LiteralPath (Join-Path $state 'ops') -Raw } else { '' }
     return [pscustomobject]@{
@@ -219,9 +224,11 @@ FROM scratch
 #2 ERROR: unexpected status from HEAD request to http://192.0.2.50:5000/v2/library/no-such-image/manifests/999?ns=docker.io: 403 connecting to 192.0.2.50:5000: dial tcp 192.0.2.50:5000: connectex: timeout
 "@
   $r = Invoke-Case -WorkDir $w3 -InfoFmt 'http://192.0.2.50:5000/' -InfoPlain '' -PullFail 'no-such-image' -BuildArgs @('compose','build') -AttemptSpecs @("${w4Log}:1", '-:0')
-  Assert-True ((-not $r.Succeeded) -and $r.Tries -eq 1) `
-    'W4: wrong image name during mirror outage aborts without a second build' `
-    "ok=$($r.Succeeded) tries=$($r.Tries) err=$($r.Error)"
+  $nPullW4 = ([regex]::Matches([string]$r.Ops, 'pull mirror\.gcr\.io/library/no-such-image:999(\r?\n|$)')).Count
+  Assert-True ((-not $r.Succeeded) -and $r.Tries -eq 1 -and $nPullW4 -eq 1 -and
+    ($r.HostOut -match '::warning::Configured registry mirror is unreachable and fallback pre-pull via mirror\.gcr\.io failed')) `
+    'W4: wrong image name during mirror outage makes 1 fallback pull, emits ::warning::, and aborts without a second build' `
+    "ok=$($r.Succeeded) tries=$($r.Tries) nPull=$nPullW4 err=$($r.Error) out=$($r.HostOut)"
 
   # Case W5: real build/compile error while mirror IS configured fails on attempt 1 without fallback.
   $w5Log = Join-Path $w1 'compile-error.log'
@@ -369,6 +376,14 @@ FROM alpine:3.20
   Assert-True ($r.Succeeded -and $r.Tries -eq 2 -and $nPull -eq 2) `
     'W13b: transient fallback pull timeout retries mirror.gcr.io pull once and rebuilds green' `
     "ok=$($r.Succeeded) tries=$($r.Tries) nPull=$nPull err=$($r.Error) ops=$($r.Ops)"
+
+  # Case W13c: persistent transient timeout on fallback pull from mirror.gcr.io stops at 2 pulls (bounded) and emits ::warning::.
+  $r = Invoke-Case -WorkDir $w10 -InfoFmt 'http://192.0.2.50:5000/' -InfoPlain '' -PullFail 'golang:1.25' -PullFailMsg 'Error response from daemon: Get "https://mirror.gcr.io/v2/": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)' -BuildArgs @('compose','build') -AttemptSpecs @("${w1Log}:1", '-:0')
+  $nPull = ([regex]::Matches([string]$r.Ops, 'pull mirror\.gcr\.io/library/golang:1\.25(\r?\n|$)')).Count
+  Assert-True ((-not $r.Succeeded) -and $r.Tries -eq 1 -and $nPull -eq 2 -and
+    ($r.HostOut -match '::warning::Configured registry mirror is unreachable and fallback pre-pull via mirror\.gcr\.io failed')) `
+    'W13c: persistent transient fallback pull is bounded at 2 pulls and emits ::warning::' `
+    "ok=$($r.Succeeded) tries=$($r.Tries) nPull=$nPull err=$($r.Error) out=$($r.HostOut)"
 
   # Case W14: normal green builds report which image source was used.
   $r = Invoke-Case -WorkDir $w10 -InfoFmt 'http://192.0.2.50:5000/' -InfoPlain '' -PullFail '' -BuildArgs @('compose','build') -AttemptSpecs @('-:0')
