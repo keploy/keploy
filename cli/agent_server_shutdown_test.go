@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/service/agent"
@@ -344,5 +346,76 @@ func TestAgentShutdownCancelsAfterSetupHookWhenSetupFails(t *testing.T) {
 	}
 	if utils.ErrCode != utils.ExitKeployError {
 		t.Fatalf("utils.ErrCode = %d, want %d", utils.ErrCode, utils.ExitKeployError)
+	}
+}
+
+// TestAgentShutdownRunsBPFGracefulShutdownBeforeJoin verifies that RunE
+// executes bpfsafety.GracefulShutdown immediately after Setup returns and
+// before waiting on waitForAgentServer to finish draining the HTTP server.
+func TestAgentShutdownRunsBPFGracefulShutdownBeforeJoin(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bpfsafety active-work hooks are linux-only")
+	}
+	bpfsafety.ResetShutdownForTest(t)
+
+	origStart := startAgentServer
+	origTimeout := agentServerJoinTimeout
+	t.Cleanup(func() {
+		startAgentServer = origStart
+		agentServerJoinTimeout = origTimeout
+	})
+
+	serverStarted := make(chan struct{})
+	releaseServer := make(chan struct{})
+	disarmRan := make(chan struct{})
+	bpfsafety.RegisterDisarmHook(func() {
+		close(disarmRan)
+	})
+
+	startAgentServer = func(ctx context.Context, _ *zap.Logger, _ int, _ bool, _ http.Handler) {
+		close(serverStarted)
+		<-ctx.Done()
+		<-releaseServer
+	}
+	agentServerJoinTimeout = func() time.Duration { return 5 * time.Second }
+
+	t.Setenv(token.Env, testAgentToken)
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &delayedTeardownAgentSvc{port: 1}
+	cmd := Agent(ctx, zap.NewNop(), &config.Config{}, agentSvcFactory{svc: svc}, agentFlags{})
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- cmd.RunE(cmd, nil) }()
+
+	select {
+	case <-serverStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startAgentServer was not invoked")
+	}
+
+	cancel()
+
+	// bpfsafety.GracefulShutdown must run BEFORE waitForAgentServer completes
+	// (while releaseServer is still held).
+	select {
+	case <-disarmRan:
+	case <-time.After(2 * time.Second):
+		close(releaseServer)
+		t.Fatal("bpfsafety.GracefulShutdown did not run before waiting on agent HTTP server join")
+	}
+
+	close(releaseServer)
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("RunE returned unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunE did not return after startAgentServer finished")
 	}
 }

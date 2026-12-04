@@ -1126,3 +1126,27 @@ func TestReplayOutcomeReadEndsWithTheRunsContext(t *testing.T) {
 	}
 	close(inst.release)
 }
+
+type forgettingEnder struct {
+	mu        sync.Mutex
+	forgotten []string
+}
+
+func (f *forgettingEnder) EndRecordingStreams(context.Context, string) error { return nil }
+func (f *forgettingEnder) StreamEnded(models.FrameStream) bool               { return true }
+func (f *forgettingEnder) ForgetRecordingEnd(token string) {
+	f.mu.Lock()
+	f.forgotten = append(f.forgotten, token)
+	f.mu.Unlock()
+}
+
+func TestRoundEndForgetReleasesToken(t *testing.T) {
+	f := &forgettingEnder{}
+	r := newRoundEnd(f)
+	require.NotNil(t, r)
+	require.NotEmpty(t, r.token)
+	r.forget()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, []string{r.token}, f.forgotten)
+}

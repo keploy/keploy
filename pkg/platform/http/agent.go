@@ -67,6 +67,9 @@ type AgentClient struct {
 	// streamEnds says, for each frame stream (models.FrameStream), whether
 	// the agent ended the latest one with its end marker (StreamEnded).
 	streamEnds sync.Map
+	// endsAsked holds the tokens of the recordings whose streams this client
+	// has asked the agent to end (EndRecordingStreams; endAsked).
+	endsAsked sync.Map
 	// console is where the client says what is for the user's eyes only and
 	// never for its log (a request the agent did not record, named whole):
 	// keploy's console, which keploy's CLI sets (SetConsole). nil, as New
@@ -654,6 +657,7 @@ func (a *AgentClient) GetIncoming(ctx context.Context, opts models.IncomingOptio
 			if res, ok = a.resumeStream(ctx, stream, "get incoming", newRequest); !ok {
 				return
 			}
+			ended.Store(false)
 		}
 	}()
 
@@ -930,7 +934,7 @@ func (a *AgentClient) readIncomingParts(ctx context.Context, res *http.Response,
 				}
 			}
 			ended.Store(true)
-			return true
+			return a.endAsked(ctx)
 		}
 		if part.FormName() == models.NotRecordedPart {
 			// A request the agent served and did not record as a test
@@ -1205,6 +1209,7 @@ func (a *AgentClient) GetOutgoing(ctx context.Context, opts models.OutgoingOptio
 			if res, ok = a.resumeStream(ctx, stream, "get outgoing", a.streamRequestOf(http.MethodPost, "/outgoing", requestJSON)); !ok {
 				return nil
 			}
+			ended.Store(false)
 		}
 	})
 
@@ -1235,10 +1240,10 @@ func (a *AgentClient) readMocks(ctx context.Context, res *http.Response, mockCha
 			break
 		}
 		if mock.Kind == models.StreamEndKind {
-			// The agent ended the stream on this client's request, after all
-			// it had (EndRecordingStreams).
+			// The agent ended the stream, after all it had: on this client's
+			// request (EndRecordingStreams), or as something else stopped it.
 			ended.Store(true)
-			return true
+			return a.endAsked(ctx)
 		}
 
 		// Offer the mock rather than racing the context for it.
@@ -1348,6 +1353,7 @@ func (a *AgentClient) GetMappings(ctx context.Context, opts models.IncomingOptio
 			if res, ok = a.resumeStream(ctx, stream, "get mappings", a.streamRequestOf(http.MethodPost, "/mappings", nil)); !ok {
 				return nil
 			}
+			ended.Store(false)
 		}
 	})
 
@@ -1369,10 +1375,10 @@ func (a *AgentClient) readMappings(ctx context.Context, res *http.Response, mapp
 			return false
 		}
 		if mapping.StreamEnd {
-			// The agent ended the stream on this client's request, after all
-			// it had (EndRecordingStreams).
+			// The agent ended the stream, after all it had: on this client's
+			// request (EndRecordingStreams), or as something else stopped it.
 			ended.Store(true)
-			return true
+			return a.endAsked(ctx)
 		}
 		select {
 		case <-ctx.Done():
@@ -5537,8 +5543,11 @@ func (a *AgentClient) EndRecordingStreams(ctx context.Context, token string) err
 	if a.conf.AgentURI() == "" {
 		return errors.New("no agent to end the streams of")
 	}
+	// Before the request: the markers can be read before its answer.
+	a.endsAsked.Store(token, struct{}{})
 	req, err := newAgentRequest(ctx, http.MethodPost, a.conf.AgentURI()+models.StreamEndPath+"?token="+neturl.QueryEscape(token), nil)
 	if err != nil {
+		a.endsAsked.Delete(token)
 		return err
 	}
 	// A round's end cancels this request once the streams are read to their
@@ -5635,6 +5644,32 @@ func (a *AgentClient) StreamEnded(kind models.FrameStream) bool {
 		return v.(*atomic.Bool).Load()
 	}
 	return false
+}
+
+// ForgetRecordingEnd removes token from the set of recording rounds whose
+// frame streams this client asked the agent to end (EndRecordingStreams).
+// Callers invoke it once the round's streams have ended so long-lived clients
+// do not retain one entry per recording round.
+func (a *AgentClient) ForgetRecordingEnd(token string) {
+	if token == "" {
+		return
+	}
+	a.endsAsked.Delete(token)
+}
+
+// endAsked reports whether this client has asked the agent to end the frame
+// streams opened on ctx (EndRecordingStreams). An end marker it did not ask for
+// is an agent's that something else stopped: under docker compose that can be
+// keploy's retry of the project's `up`, which starts the agent again, and the
+// stream then goes on with that one (resumeStream), as it does when the agent
+// went without a marker.
+func (a *AgentClient) endAsked(ctx context.Context) bool {
+	tok := models.StreamEndToken(ctx)
+	if tok == "" {
+		return false
+	}
+	_, ok := a.endsAsked.Load(tok)
+	return ok
 }
 
 // newStreamEnd is the end flag of a new stream of kind (StreamEnded).

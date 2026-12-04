@@ -332,6 +332,10 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	// The watch's stream ends by the agent's marker when it can
 	// (round_end.go): its token names it to the agent.
 	watchRound := newRoundEnd(m.instrumentation)
+	defer func() {
+		stopWatch()
+		watchRound.forget()
+	}()
 	actual := m.watchIncoming(watchRound.on(watchCtx), requests)
 	empty := map[string]bool{}
 	filtered, unfiltered, failedPool, err := m.loadMocks(ctx, name, empty)

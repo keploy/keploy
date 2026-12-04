@@ -3783,9 +3783,17 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 	var postStopTests, recordedTests sync.Map
 	var framesLeft atomic.Int32
 	framesLeft.Store(2)
+	var endsLeft atomic.Int32
+	endsLeft.Store(1)
+	endStreamDone := func() {
+		if endsLeft.Add(-1) == 0 {
+			ends.forget(r.instrumentation)
+		}
+	}
 	frameDrained := func() {
 		if framesLeft.Add(-1) == 0 {
 			close(framesDrained)
+			endStreamDone()
 		}
 	}
 
@@ -4048,8 +4056,10 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 	})
 
 	// MAPPINGS
+	endsLeft.Add(1)
 	g.Go(func() error {
 		defer close(mappingChan)
+		defer endStreamDone()
 
 		// A mapping is the LAST artifact a recorded test produces: it is derived,
 		// and the agent can only emit it once that test's mock range has resolved.

@@ -324,6 +324,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	// This round's streams end by the agent's markers when it can
 	// (round_end.go): its token names them to the agent.
 	round := newRoundEnd(m.instrumentation)
+	defer func() {
+		stopCapture()
+		round.forget()
+	}()
 	captureCtx = round.on(captureCtx)
 	outgoing, err := m.instrumentation.GetOutgoing(captureCtx, models.OutgoingOptions{
 		Rules:                     m.config.BypassRules,

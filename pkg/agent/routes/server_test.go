@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -4899,6 +4900,96 @@ func TestStartAgentServer_ProducersDoneEndsQuietUnheldStreamPromptly(t *testing.
 		}
 		if res.count != totalFrames || !res.sawEnd {
 			t.Fatalf("got count=%d sawEnd=%v, want %d sawEnd=true", res.count, res.sawEnd, totalFrames)
+		}
+	})
+}
+
+// TestWaitQuietAfterProducersDone_ExtendsOnProgress verifies both rules of
+// waitQuietAfterProducersDone: byte writes (frameProgress) and peer TCP ACKs
+// (frameConns.advance) each extend quietUntil up to frameEndAt, rather than
+// returning after the initial quiet window.
+func TestWaitQuietAfterProducersDone_ExtendsOnProgress(t *testing.T) {
+	t.Run("byte progress extends quiet window", func(t *testing.T) {
+		lc := &serverLifecycle{
+			frameConns: newFrameConnTracker(),
+		}
+		gone := make(chan struct{})
+		const quiet = 60 * time.Millisecond
+		frameEndAt := time.Now().Add(800 * time.Millisecond)
+
+		stopFeed := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(20 * time.Millisecond)
+			defer tk.Stop()
+			for i := 0; i < 10; i++ {
+				select {
+				case <-stopFeed:
+					return
+				case <-tk.C:
+					lc.frameProgress.Add(64)
+				}
+			}
+		}()
+
+		start := time.Now()
+		waitQuietAfterProducersDone(lc, gone, quiet, frameEndAt)
+		elapsed := time.Since(start)
+		close(stopFeed)
+
+		// 10 ticks * 20ms = 200ms of active progress + 60ms quiet >= 240ms.
+		// Without extending quietUntil on byte progress, waitQuietAfterProducersDone
+		// returns after the initial 60ms window.
+		if elapsed < 180*time.Millisecond {
+			t.Fatalf("waitQuietAfterProducersDone returned in %v while byte progress was active; want >= 180ms", elapsed)
+		}
+	})
+
+	t.Run("peer ACK progress extends quiet window without new writes", func(t *testing.T) {
+		var acked atomic.Uint64
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		})
+		tracker := &frameConnTracker{
+			conns: make(map[net.Conn]uint64),
+			ackedFn: func(net.Conn) (uint64, bool) {
+				return acked.Load(), true
+			},
+		}
+		untrack := tracker.track(c1)
+		defer untrack()
+
+		lc := &serverLifecycle{
+			frameConns: tracker,
+		}
+		gone := make(chan struct{})
+		const quiet = 60 * time.Millisecond
+		frameEndAt := time.Now().Add(800 * time.Millisecond)
+
+		stopFeed := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(20 * time.Millisecond)
+			defer tk.Stop()
+			for i := 0; i < 10; i++ {
+				select {
+				case <-stopFeed:
+					return
+				case <-tk.C:
+					acked.Add(1024)
+				}
+			}
+		}()
+
+		start := time.Now()
+		waitQuietAfterProducersDone(lc, gone, quiet, frameEndAt)
+		elapsed := time.Since(start)
+		close(stopFeed)
+
+		// Without counting ackedDelta > 0 as progress, waitQuietAfterProducersDone
+		// returns after the initial 60ms quiet window even though ACKs advance.
+		if elapsed < 180*time.Millisecond {
+			t.Fatalf("waitQuietAfterProducersDone returned in %v while TCP ACKs were advancing; want >= 180ms", elapsed)
 		}
 	})
 }
