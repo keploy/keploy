@@ -70,6 +70,17 @@ func (r *roundEnd) clear(b models.AgentBacklog, err error) {
 // (endRound): the drain's last look said it may.
 func (r *roundEnd) endsByMarkers() bool { return r != nil && r.endable }
 
+// forget releases the round's token on the agent client once its streams have
+// ended, so repeated rounds do not retain tokens in AgentClient.endsAsked.
+func (r *roundEnd) forget() {
+	if r == nil || r.token == "" {
+		return
+	}
+	if f, ok := r.ender.(interface{ ForgetRecordingEnd(string) }); ok {
+		f.ForgetRecordingEnd(r.token)
+	}
+}
+
 // roundStream is one of a round's frame streams: its kind, and what closes
 // once its consumer has taken all its reader handed on.
 type roundStream struct {

@@ -38,6 +38,10 @@
 #   7. record, a file that needs a variable only the up's own command gives
 #      (--env-file): `docker compose ps` cannot load it, so every ps fails, and
 #      the retry's decision must come from the daemon.
+#   8. mock record with `--pass-through-ports` and `--always-recreate-deps`:
+#      when compose stops and recreates the agent on a dependency crash, the
+#      stopped agent ends unheld streams with an unasked end marker; the CLI
+#      must resume on the restarted agent and record every test case and mock.
 #
 # Env: RECORD_BIN and REPLAY_BIN (the keploy binaries under test). The agent
 # image must be loaded as ghcr.io/keploy/keploy:v3-dev
@@ -60,7 +64,10 @@ cd "$WORK" || exit 1
 FAIL=0
 fail() { echo "FAIL: $*"; FAIL=$((FAIL + 1)); }
 
-cleanup() { sudo docker compose down -v --remove-orphans >/dev/null 2>&1; }
+cleanup() {
+  sudo docker compose down -v --remove-orphans >/dev/null 2>&1 || true
+  [ -f mock-retry.yml ] && sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
+}
 trap 'cleanup; cd /; sudo rm -rf "$WORK"' EXIT
 
 docker image inspect python:3.11-slim >/dev/null 2>&1 || docker pull -q python:3.11-slim >/dev/null
@@ -279,6 +286,81 @@ if docker compose -f needs-var.yml ps >/dev/null 2>&1; then
   fail "needs-var: docker compose ps loaded a file whose variable it was not given"
 fi
 record needs-var "docker compose -f needs-var.yml --env-file needs-var.env up"
+
+# 8. mock record with --pass-through-ports and --always-recreate-deps: compose
+# recreates the agent after the dependency crashes once, and the stopped agent
+# flushes unasked end markers on unheld streams. The CLI must resume on the
+# recreated agent and record all 5 test cases and HTTP mocks.
+cat > mock-retry.yml <<'EOF'
+services:
+  dep:
+    image: python:3.11-slim
+    command:
+      - sh
+      - -c
+      - |
+        if [ -f /data/marker ]; then
+          mkdir -p /srv && printf '{"answer": 42}' > /srv/data.json
+          exec python -m http.server 8000 --directory /srv
+        fi
+        touch /data/marker; sleep 10; exit 3
+    volumes: ["flaky:/data"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/data.json', timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+      start_period: 1s
+  runner:
+    image: python:3.11-slim
+    container_name: retryrunner
+    command:
+      - sh
+      - -c
+      - |
+        cat > /app.py <<'PY'
+        import http.server, urllib.request
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = urllib.request.urlopen("http://dep:8000/data.json", timeout=5).read()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a):
+                pass
+        http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+        PY
+        python /app.py &
+        sleep 2
+        python -c 'import urllib.request; n=sum(b"42" in urllib.request.urlopen("http://127.0.0.1:8080/?r=%d" % i, timeout=9).read() for i in range(5)); print("RETRYRUNNER done", n)'
+        sleep 2
+    depends_on:
+      dep: {condition: service_healthy}
+volumes:
+  flaky: {}
+EOF
+sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
+sudo rm -rf keploy
+before=$FAIL
+# shellcheck disable=SC2024 # the log is this user's, so the shell redirects
+bounded -k 10 240 sudo env PATH="$PATH" "${SUDO_ENV[@]}" env -u KEPLOY_PROVEN "$RECORD_BIN" mock record \
+  -c "docker compose -f mock-retry.yml up --always-recreate-deps runner" \
+  --container-name retryrunner --name mock-retry --pass-through-ports 8080 --disable-tele > mock-recreated.log 2>&1
+rc=$?
+[ "$rc" -eq 0 ] || fail "mock-recreated: keploy mock record exited $rc"
+how=$(retried mock-recreated) || fail "mock-recreated: the dependency crash was not retried"
+setup_again mock-recreated || fail "mock-recreated: the agent compose recreated was not set up again"
+tests=$( (sudo find keploy -path '*/tests/*.yaml' 2>/dev/null || true) | wc -l)
+mocks=$(http_mock_count <(sudo cat keploy/*/mocks*.yaml 2>/dev/null))
+[ "$tests" -ge 5 ] || fail "mock-recreated: $tests test case(s) recorded after the retry, want at least 5"
+[ "$mocks" -ge 5 ] || fail "mock-recreated: $mocks HTTP mock(s) recorded after the retry, want at least 5"
+sudo docker compose -f mock-retry.yml down -v --remove-orphans >/dev/null 2>&1 || true
+if [ "$FAIL" -ne "$before" ]; then
+  tail -80 mock-recreated.log
+else
+  echo "ok: mock-recreated: $how; $tests test cases and $mocks mocks recorded"
+fi
 
 if [ "$FAIL" -ne 0 ]; then
   echo "compose-dep-retry e2e: FAILED"

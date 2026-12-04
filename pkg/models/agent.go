@@ -1588,7 +1588,10 @@ type AgentBacklog struct {
 // the agent end that recording's frame streams (test cases, mocks, mappings),
 // named by their token (?token=, StreamEndTokenHeader): each puts on the
 // stream what it still has, then its end marker (StreamEndKind,
-// TestMockMapping.StreamEnd, a "stream-end" part), and ends.
+// TestMockMapping.StreamEnd, a "stream-end" part), and ends. The agent also
+// writes the same end marker when its HTTP server shuts down while an unheld
+// frame stream is open; clients distinguish a requested end from an unasked
+// agent stop via their recording token.
 const StreamEndPath = "/record/end"
 
 // StreamEndTokenHeader carries, on each frame stream's request, the token of
@@ -1613,12 +1616,13 @@ func StreamEndToken(ctx context.Context) string {
 }
 
 // StreamEndKind is the kind of the marker that ends an agent's mock stream
-// (StreamEndPath): a control frame, no mock, never recorded, and no
-// dependency kind (mock.go's kinds).
+// (on StreamEndPath or when the agent server drains at shutdown): a control
+// frame, no mock, never recorded, and no dependency kind (mock.go's kinds).
 const StreamEndKind Kind = "KeployStreamEnd"
 
 // StreamEndPart is the form name of the multipart part that ends an agent's
-// test-case stream (StreamEndPath). Its body is the session's StreamEndSummary.
+// test-case stream (on StreamEndPath or at server shutdown). Its body is the
+// session's StreamEndSummary.
 const StreamEndPart = "stream-end"
 
 // NotRecordedPart is the form name of a multipart part of an agent's
