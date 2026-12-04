@@ -5438,6 +5438,32 @@ var (
 	_ agent.StartupRetainingWindowedProxy    = (*Proxy)(nil)
 )
 
+// InstallUnfilteredWindow binds (or clears when w == nil) the Step-4 keyed
+// unfiltered sliding window on the active MockManager so on-miss lookups,
+// SlideWindow admissions/evictions, and honest mismatch reporting stay wired
+// to the live mock manager.
+func (p *Proxy) InstallUnfilteredWindow(w *UnfilteredWindow) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	if w == nil {
+		m.SetUnfilteredWindowBacking(nil)
+		return
+	}
+	w.SetSink(m)
+	w.SetIsFilteredFunc(m.IsFilteredForWindowAdmit)
+	m.SetUnfilteredWindowBacking(w)
+}
+
+// ApplyUnfilteredMappingDelta updates TestModeInfo.IsFiltered and mapping mode
+// on the active MockManager after a non-BaseTime full stage + SlideWindow.
+func (p *Proxy) ApplyUnfilteredMappingDelta(applyMapping bool, mockMapping []string) {
+	if m := p.getMockManager(); m != nil {
+		m.ApplyUnfilteredMappingDelta(applyMapping, mockMapping)
+	}
+}
+
 // FirstTestWindowStart returns the earliest test window start observed
 // by the underlying MockManager, or zero before any non-BaseTime
 // SetMocksWithWindow has landed. Satisfies the agent's optional
@@ -7769,6 +7795,25 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 					stamped.NextSteps = note + " " + stamped.NextSteps
 				}
 				proxyErr.MismatchReport = &stamped
+			}
+			if wb := m.getUnfilteredWindowBacking(); wb != nil && wb.Active() {
+				kind := kindForMismatchProtocol(r.Protocol)
+				if evicted, poolBytes, budgetBytes := wb.NonResidentForKind(kind); evicted > 0 {
+					wb.RecordWindowMiss(kind, evicted)
+					note := FormatWindowMissReason(poolBytes, budgetBytes)
+					stamped := *proxyErr.MismatchReport
+					if stamped.NextSteps == "" {
+						stamped.NextSteps = note
+					} else if !strings.Contains(stamped.NextSteps, "outside the memory window") {
+						stamped.NextSteps = note + " " + stamped.NextSteps
+					}
+					proxyErr.MismatchReport = &stamped
+					if proxyErr.Err == nil {
+						proxyErr.Err = fmt.Errorf("%s", note)
+					} else if !strings.Contains(proxyErr.Err.Error(), "outside the memory window") {
+						proxyErr.Err = fmt.Errorf("%w: %s", proxyErr.Err, note)
+					}
+				}
 			}
 		}
 	} else if p.stoppedWorker(inst) {

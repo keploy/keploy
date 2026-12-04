@@ -117,7 +117,7 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 				zap.Float64("budgetMiB", float64(b.BudgetBytes)/(1<<20)),
 				zap.Int64("effectiveGoMemLimitBytes", b.LimitBytes),
 				zap.Int64("containerLimitBytes", b.ContainerBytes),
-				zap.String("source", b.Source),
+				zap.String("budgetSource", b.Source),
 				zap.Int64("indexBudgetBytes", b.IndexBudgetBytes),
 			)
 		})

@@ -83,6 +83,54 @@ type ClientMockStorage struct {
 	dests recordedDests
 	// metrics records per-set residency observability and fail-safe state.
 	metrics *setResidencyMetrics
+	// unfilteredWindow is non-nil only when the decoded unfiltered pool
+	// exceeded windowBudget (B - indexBytes) and Step-4 keyed sliding window
+	// activated. Guarded by mu.
+	unfilteredWindow *proxyPkg.UnfilteredWindow
+}
+
+func (s *ClientMockStorage) getUnfilteredWindow() *proxyPkg.UnfilteredWindow {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	w := s.unfilteredWindow
+	s.mu.RUnlock()
+	return w
+}
+
+func (s *ClientMockStorage) setUnfilteredWindow(w *proxyPkg.UnfilteredWindow) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.unfilteredWindow = w
+	s.mu.Unlock()
+}
+
+type unfilteredWindowInstaller interface {
+	InstallUnfilteredWindow(w *proxyPkg.UnfilteredWindow)
+}
+
+type unfilteredMappingDeltaApplier interface {
+	ApplyUnfilteredMappingDelta(applyMapping bool, mockMapping []string)
+}
+
+func hasURLNoiseConfig(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if len(cfg.Test.GlobalNoise.Global["url"]) > 0 {
+		return true
+	}
+	for _, tsNoise := range cfg.Test.GlobalNoise.Testsets {
+		for _, fieldMap := range tsNoise {
+			if len(fieldMap["url"]) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type Agent struct {
@@ -1523,6 +1571,9 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStorage) {
 	storage.id = a.nextStorageID.Add(1)
 	a.invalidateStagedUnfiltered()
+	if installer, ok := a.Proxy.(unfilteredWindowInstaller); ok {
+		installer.InstallUnfilteredWindow(nil)
+	}
 	// Close the superseded generation's on-disk store files (temp-file leak otherwise).
 	if prev, ok := a.clientMocks.Load(uint64(0)); ok {
 		if ps, _ := prev.(*ClientMockStorage); ps != nil {
@@ -1960,6 +2011,52 @@ type stageRetainPlan struct {
 	retainStartup           bool
 	stagedUnf               stagedUnfilteredState
 	stagedStartup           stagedStartupState
+	builtWindow             *proxyPkg.UnfilteredWindow
+}
+
+func (a *Agent) applyBuiltWindow(storage *ClientMockStorage, built *proxyPkg.UnfilteredWindow) {
+	if storage != nil {
+		storage.setUnfilteredWindow(built)
+	}
+	if installer, ok := a.Proxy.(unfilteredWindowInstaller); ok {
+		installer.InstallUnfilteredWindow(built)
+	}
+}
+
+func (a *Agent) finishBuiltWindowStage(storage *ClientMockStorage, built *proxyPkg.UnfilteredWindow, params models.MockFilterParams, underPressure bool) error {
+	a.applyBuiltWindow(storage, built)
+	if built == nil || params.AfterTime.IsZero() || params.AfterTime.Equal(models.BaseTime) {
+		return nil
+	}
+	// Non-BaseTime full stage (e.g. unfSensitive first mapped test or retention
+	// invalidation fallback): slide to the active test window & pin MockMapping
+	// immediately, then synchronize mapping mode / IsFiltered on MockManager.
+	if err := a.slideActiveWindow(storage, params, underPressure); err != nil {
+		utils.LogError(a.logger, err, "failed to slide newly built unfiltered mock residency window")
+		return err
+	}
+	if applier, ok := a.Proxy.(unfilteredMappingDeltaApplier); ok {
+		mapped := params.UseMappingBased && (len(params.MockMapping) > 0 || params.ExactMapping)
+		applier.ApplyUnfilteredMappingDelta(mapped, params.MockMapping)
+	}
+	return nil
+}
+
+func (a *Agent) slideActiveWindow(storage *ClientMockStorage, params models.MockFilterParams, underPressure bool) error {
+	win := storage.getUnfilteredWindow()
+	if win == nil {
+		return nil
+	}
+	var mappedSet map[string]bool
+	if params.UseMappingBased && (len(params.MockMapping) > 0 || params.ExactMapping) && len(params.MockMapping) > 0 {
+		mappedSet = make(map[string]bool, len(params.MockMapping))
+		for _, name := range params.MockMapping {
+			if name != "" {
+				mappedSet[name] = true
+			}
+		}
+	}
+	return win.SlideWindow(params.AfterTime, params.BeforeTime, mappedSet, underPressure)
 }
 
 func (a *Agent) invalidateStagedUnfiltered() {
@@ -2756,11 +2853,12 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) error {
 	stageStart := time.Now()
 	var activeStorage *ClientMockStorage
+	underPressure := false
 	if v, ok := a.clientMocks.Load(uint64(0)); ok {
 		if st, _ := v.(*ClientMockStorage); st != nil {
 			activeStorage = st
 			if st.metrics != nil {
-				st.metrics.checkFailSafe(a.logger, st)
+				underPressure = st.metrics.checkFailSafe(a.logger, st)
 			}
 		}
 	}
@@ -2785,6 +2883,11 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	mappingRetainer, canRetainMappingProxy := a.Proxy.(coreAgent.MappingUnfilteredRetainingWindowedProxy)
 	allowRetainUnf := windowed && canRetainProxy && retainer.CanRetainUnfiltered() &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
+	// If the kill switch was turned on while a partial Step-4 window was
+	// resident, force a clean full restage so today's full pool is restored.
+	if proxyPkg.MockWindowDisabled() && activeStorage.getUnfilteredWindow() != nil {
+		allowRetainUnf = false
+	}
 	allowRetainMappingUnf := allowRetainUnf && canRetainMappingProxy && !proxyPkg.MockWindowDisabled()
 	startupRetainer, canRetainStartupProxy := a.Proxy.(coreAgent.StartupRetainingWindowedProxy)
 	allowRetainStartup := windowed && canRetainStartupProxy && perTestLoadMode(params) == loadModeStrictWindow &&
@@ -2805,6 +2908,16 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// support keep working in legacy lax mode.
 	if windowed {
 		if plan.retainStartup {
+			if plan.retainUnfiltered {
+				if slideErr := a.slideActiveWindow(activeStorage, params, underPressure); slideErr != nil {
+					utils.LogError(a.logger, slideErr, "failed to slide unfiltered mock residency window")
+					return slideErr
+				}
+			}
+			if !plan.retainUnfiltered {
+				// Detach and drain any prior window BEFORE publishing replacement trees.
+				a.applyBuiltWindow(activeStorage, nil)
+			}
 			var retainErr error
 			if open != nil && opensInOneStep {
 				retainErr = startupRetainer.OpenTestWithWindowRetainingStartup(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime, open.given, plan.retainUnfiltered)
@@ -2815,6 +2928,9 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				retainedUnf = plan.retainUnfiltered
 				if !plan.retainUnfiltered {
 					a.setStagedUnfiltered(plan.stagedUnf)
+					if err := a.finishBuiltWindowStage(activeStorage, plan.builtWindow, params, underPressure); err != nil {
+						return err
+					}
 				}
 				return nil
 			}
@@ -2831,6 +2947,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			if activeStorage != nil && activeStorage.metrics != nil {
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
+			a.applyBuiltWindow(activeStorage, nil)
 			a.invalidateStagedUnfiltered()
 			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 			if err != nil {
@@ -2838,6 +2955,10 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 			a.readKindFromDisk()
 		} else if plan.retainMappingUnfiltered {
+			if slideErr := a.slideActiveWindow(activeStorage, params, underPressure); slideErr != nil {
+				utils.LogError(a.logger, slideErr, "failed to slide unfiltered mock residency window for mapped test")
+				return slideErr
+			}
 			var retainErr error
 			if open != nil && opensInOneStep {
 				retainErr = mappingRetainer.OpenTestFilteredWithMappingWindow(ctx, filteredMocks, params.MockMapping, params.AfterTime, params.BeforeTime, open.given)
@@ -2862,6 +2983,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			if activeStorage != nil && activeStorage.metrics != nil {
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
+			a.applyBuiltWindow(activeStorage, nil)
 			a.invalidateStagedUnfiltered()
 			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 			if err != nil {
@@ -2869,6 +2991,10 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 			a.readKindFromDisk()
 		} else if plan.retainUnfiltered {
+			if slideErr := a.slideActiveWindow(activeStorage, params, underPressure); slideErr != nil {
+				utils.LogError(a.logger, slideErr, "failed to slide unfiltered mock residency window")
+				return slideErr
+			}
 			var retainErr error
 			if open != nil && opensInOneStep {
 				retainErr = retainer.OpenTestFilteredWithWindow(ctx, filteredMocks, params.AfterTime, params.BeforeTime, open.given)
@@ -2892,6 +3018,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			// ResetForReplaySession, or worker manager invalidation raced after
 			// CanRetainUnfiltered). The proxy left its trees untouched; fall back
 			// cleanly to loading the unfiltered pool and performing a full stage.
+			a.applyBuiltWindow(activeStorage, nil)
 			a.invalidateStagedUnfiltered()
 			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 			if err != nil {
@@ -2899,6 +3026,9 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 			a.readKindFromDisk()
 		}
+		// Detach and drain any prior window BEFORE publishing replacement trees
+		// so an in-flight on-miss admission cannot mutate the new staging.
+		a.applyBuiltWindow(activeStorage, nil)
 		if open != nil && opensInOneStep {
 			if err := opener.OpenTestWithWindow(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime, open.given); err != nil {
 				utils.LogError(a.logger, err, "failed to stage the test case's window on the proxy and begin its variables")
@@ -2906,7 +3036,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 			a.setStagedUnfiltered(plan.stagedUnf)
 			a.setStagedStartup(plan.stagedStartup)
-			return nil
+			return a.finishBuiltWindowStage(activeStorage, plan.builtWindow, params, underPressure)
 		}
 		if err := wp.SetMocksWithWindow(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime); err != nil {
 			utils.LogError(a.logger, err, "failed to set mocks and test window on proxy; verify the proxy implements WindowedProxy and the agent/proxy versions are in sync, or retry via the plain SetMocks fallback path")
@@ -2914,7 +3044,9 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 		}
 		a.setStagedUnfiltered(plan.stagedUnf)
 		a.setStagedStartup(plan.stagedStartup)
+		return a.finishBuiltWindowStage(activeStorage, plan.builtWindow, params, underPressure)
 	} else {
+		a.applyBuiltWindow(activeStorage, nil)
 		a.invalidateStagedUnfiltered()
 		if err := a.Proxy.SetMocks(ctx, filteredMocks, unfilteredMocks); err != nil {
 			utils.LogError(a.logger, err, "failed to set mocks on proxy")
@@ -3203,9 +3335,6 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// flips only S_true Δ T via updateReplacing (LoadAll <= 1). On unfSensitive
 	// pools, the first mapped test performs one mapping-mode restage and
 	// subsequent mapped tests retain it (LoadAll <= 2).
-	if storage.metrics != nil && unfDisk != nil {
-		storage.metrics.warnAboveBudgetOnce(a.logger, storage)
-	}
 	retainUnfiltered := false
 	retainMappingUnfiltered := false
 	if len(replaced) > 0 && storage.metrics != nil {
@@ -3229,20 +3358,85 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 
 	var unfilteredMocks []*models.Mock
 	var stagedSnap stagedUnfilteredState
+	var builtWindow *proxyPkg.UnfilteredWindow
 	if !retainUnfiltered {
 		originalUnfiltered := residentUnfiltered
 		unfOwned := false
 		if unfDisk != nil {
-			loadedUnf, loadErr := unfDisk.LoadAll()
-			if loadErr != nil {
-				utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
-				return nil, nil, stageRetainPlan{}, loadErr
-			}
-			if len(residentUnfiltered) == 0 {
-				originalUnfiltered = loadedUnf
-				unfOwned = true
+			// Step 4: activate keyed-only sliding window + on-miss lookup ONLY
+			// when decoded unfiltered pool exceeds windowBudget (B - indexBytes)
+			// and KEPLOY_MOCK_WINDOW != off. Below budget, run Stage 1 unchanged.
+			_, canWindowProxy := a.Proxy.(unfilteredWindowInstaller)
+			var winBudget int64
+			var resBudget proxyPkg.MockMemoryBudget
+			if storage.metrics != nil {
+				resBudget = storage.metrics.budget
 			} else {
-				originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
+				resBudget = proxyPkg.ResolveMockMemoryBudget(a.logger)
+			}
+			effIndexBytes := unfDisk.IndexBytes()
+			if unfDisk.IndexSegmented() && resBudget.IndexBudgetBytes > effIndexBytes {
+				effIndexBytes = resBudget.IndexBudgetBytes
+			}
+			winBudget = resBudget.WindowBudgetBytes(effIndexBytes)
+
+			usedWindowPath := false
+			if isWindowedProxy && canWindowProxy && !proxyPkg.MockWindowDisabled() &&
+				len(residentUnfiltered) == 0 && len(promotedToSession) == 0 && len(replaced) == 0 &&
+				unfDisk.EstimatedDecodedBytes() > winBudget {
+				var onMiss func(models.Kind, int)
+				if storage.metrics != nil {
+					onMiss = storage.metrics.recordWindowMiss
+				}
+				win, initialRes, activated, winErr := proxyPkg.BuildUnfilteredWindowWithOptions(
+					unfDisk, nil, winBudget, 0, a.logger, onMiss,
+					proxyPkg.BuildUnfilteredWindowOptions{PinHTTP: hasURLNoiseConfig(a.config)},
+				)
+				if winErr != nil {
+					utils.LogError(a.logger, winErr, "failed to build unfiltered mock residency window from on-disk store")
+					return nil, nil, stageRetainPlan{}, winErr
+				}
+				if activated {
+					originalUnfiltered = initialRes
+					unfOwned = true
+					builtWindow = win
+					usedWindowPath = true
+					st := win.Stats()
+					a.logger.Info("unfiltered mock residency window activated",
+						zap.Int("poolSize", unfDisk.Len()),
+						zap.Int64("estimatedDecodedBytes", unfDisk.EstimatedDecodedBytes()),
+						zap.Int64("indexBytes", unfDisk.IndexBytes()),
+						zap.Int64("windowBudgetBytes", winBudget),
+						zap.Int64("budgetBytes", resBudget.BudgetBytes),
+						zap.String("budgetSource", resBudget.Source),
+						zap.Int64("pinnedBytes", st.PinnedBytes),
+						zap.Int64("metadataBytes", st.MetadataBytes),
+						zap.Int64("initialWindowBytes", st.PinnedBytes+st.ResidentEvictableBytes),
+						zap.Int("initialResidentCount", len(initialRes)),
+						zap.Int("evictedTotal", st.EvictedTotal),
+					)
+				} else if len(initialRes) > 0 {
+					// All mocks were pinned and fit within windowBudget; skip LoadAll.
+					originalUnfiltered = initialRes
+					unfOwned = true
+					usedWindowPath = true
+				}
+			}
+			if !usedWindowPath {
+				if storage.metrics != nil {
+					storage.metrics.warnAboveBudgetOnce(a.logger, storage)
+				}
+				loadedUnf, loadErr := unfDisk.LoadAll()
+				if loadErr != nil {
+					utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
+					return nil, nil, stageRetainPlan{}, loadErr
+				}
+				if len(residentUnfiltered) == 0 {
+					originalUnfiltered = loadedUnf
+					unfOwned = true
+				} else {
+					originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
+				}
 			}
 		}
 
@@ -3354,6 +3548,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		retainStartup:           retainStartup,
 		stagedUnf:               stagedSnap,
 		stagedStartup:           stagedStartupSnap,
+		builtWindow:             builtWindow,
 	}, nil
 }
 

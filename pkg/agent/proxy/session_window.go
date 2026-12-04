@@ -251,29 +251,79 @@ func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.
 	m.treesMu.RUnlock()
 	// GetSessionMocks dedups by pointer only when the startup tier holds
 	// anything, and then across both tiers.
-	if startup == nil || startup.size() == 0 {
-		walk(session, fn)
-		return nil
-	}
-	var seen map[*models.Mock]struct{}
 	stopped := false
-	visit := func(mk *models.Mock) bool {
-		if _, dup := seen[mk]; dup {
+	visitedAny := false
+	if startup == nil || startup.size() == 0 {
+		walk(session, func(mk *models.Mock) bool {
+			visitedAny = true
+			if !fn(mk) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+	} else {
+		var seen map[*models.Mock]struct{}
+		visit := func(mk *models.Mock) bool {
+			if _, dup := seen[mk]; dup {
+				return true
+			}
+			if seen == nil {
+				seen = make(map[*models.Mock]struct{}, 8)
+			}
+			seen[mk] = struct{}{}
+			visitedAny = true
+			if !fn(mk) {
+				stopped = true
+				return false
+			}
 			return true
 		}
-		if seen == nil {
-			seen = make(map[*models.Mock]struct{}, 8)
+		walk(startup, visit)
+		if !stopped {
+			walk(session, visit)
 		}
-		seen[mk] = struct{}{}
-		if !fn(mk) {
-			stopped = true
-			return false
-		}
-		return true
 	}
-	walk(startup, visit)
 	if !stopped {
-		walk(session, visit)
+		if wb := m.getUnfilteredWindowBacking(); wb != nil && wb.Active() {
+			admitted, err := wb.LookupSessionKey(ix, key)
+			if err == nil && len(admitted) > 0 {
+				if v != nil {
+					admitted = v.keep(admitted)
+				}
+				for _, mk := range admitted {
+					if mk == nil {
+						continue
+					}
+					if ix != nil && ix.Keys != nil {
+						matchedKey := false
+						for _, k := range ix.Keys(mk) {
+							if k == key {
+								matchedKey = true
+								break
+							}
+						}
+						if !matchedKey {
+							continue
+						}
+					}
+					if !fn(mk) {
+						break
+					}
+				}
+			} else if err == nil && !visitedAny {
+				// Another goroutine may have admitted this key group between
+				// our initial walk and LookupSessionKey observing it resident;
+				// re-walk the session tier once so concurrent callers never
+				// see a transient miss.
+				m.treesMu.RLock()
+				curSession := m.unfiltered
+				m.treesMu.RUnlock()
+				walk(curSession, func(mk *models.Mock) bool {
+					return fn(mk)
+				})
+			}
+		}
 	}
 	return nil
 }

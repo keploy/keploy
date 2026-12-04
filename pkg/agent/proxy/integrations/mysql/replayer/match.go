@@ -2359,6 +2359,22 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		// evaluated.
 		firstPass, windowPass = false, false
 		if pool == nil {
+			// When a window pass missed under an active Step-4 unfiltered
+			// window, probe the keyed index once before loadPool() so an
+			// evicted COM_QUERY or named COM_STMT_EXECUTE group is admitted
+			// whole into the session tier.
+			if keyReader != nil {
+				switch req.Header.Type {
+				case sCOM_QUERY:
+					if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) && liveStatement != "" {
+						_ = keyReader.RangeSessionMocksWithKey(queryIndex, keyQuery+liveStatement, func(*models.Mock) bool { return false })
+					}
+				case sCOM_STMT_EXEC:
+					if liveExec.identity != "" {
+						_ = keyReader.RangeSessionMocksWithKey(executeIndex, keyExecute+foldKey(liveExec.identity), func(*models.Mock) bool { return false })
+					}
+				}
+			}
 			if err := loadPool(); err != nil {
 				return nil, false, nil, err
 			}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
@@ -21,6 +22,7 @@ type setResidencyMetrics struct {
 	fallbackReplaced     int64
 	fallbackInvalidated  int64
 	fallbackUnfSensitive int64
+	windowMisses         int64
 	aboveBudgetWarned    bool
 	failSafeWarned       bool
 	summaryEmitted       bool
@@ -72,6 +74,15 @@ func (m *setResidencyMetrics) recordFallbackUnfSensitive() {
 	m.mu.Unlock()
 }
 
+func (m *setResidencyMetrics) recordWindowMiss(_ models.Kind, _ int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.windowMisses++
+	m.mu.Unlock()
+}
+
 // warnAboveBudgetOnce emits one WARN per set when the unfiltered pool's
 // estimated decoded bytes exceed the resolved residency budget B (Step 3 still
 // retains the single BaseTime LoadAll so pass 2 never regresses vs pass 1).
@@ -120,6 +131,9 @@ func (m *setResidencyMetrics) checkFailSafe(logger *zap.Logger, storage *ClientM
 	if storage.unfilteredDisk != nil {
 		storage.unfilteredDisk.ShrinkCaches()
 	}
+	if win := storage.getUnfilteredWindow(); win != nil {
+		win.ShrinkToMinimum()
+	}
 	m.mu.Lock()
 	alreadyWarned := m.failSafeWarned
 	m.failSafeWarned = true
@@ -165,12 +179,14 @@ func (m *setResidencyMetrics) emitSummaryOnce(logger *zap.Logger, storage *Clien
 	fbReplaced := m.fallbackReplaced
 	fbInvalidated := m.fallbackInvalidated
 	fbUnfSens := m.fallbackUnfSensitive
+	winMisses := m.windowMisses
 	durs := append([]time.Duration(nil), m.stageDurations...)
 	m.mu.Unlock()
 
 	poolSize := len(storage.unfiltered)
 	var indexBytes, windowBytes, diskLoads, loadAllCalls int64
-	var indexSegmented bool
+	var indexSegmented, windowActive bool
+	var winStats proxyPkg.UnfilteredWindowStats
 	if storage.unfilteredDisk != nil {
 		poolSize += storage.unfilteredDisk.Len()
 		indexBytes = storage.unfilteredDisk.IndexBytes()
@@ -178,6 +194,14 @@ func (m *setResidencyMetrics) emitSummaryOnce(logger *zap.Logger, storage *Clien
 		windowBytes = storage.unfilteredDisk.EstimatedDecodedBytes()
 		diskLoads = storage.unfilteredDisk.DiskLoads()
 		loadAllCalls = storage.unfilteredDisk.LoadAllCalls()
+	}
+	if win := storage.getUnfilteredWindow(); win != nil {
+		windowActive = true
+		winStats = win.Stats()
+		windowBytes = winStats.PinnedBytes + winStats.ResidentEvictableBytes
+		if winStats.WindowMisses > winMisses {
+			winMisses = winStats.WindowMisses
+		}
 	}
 
 	var hitRate float64
@@ -192,7 +216,15 @@ func (m *setResidencyMetrics) emitSummaryOnce(logger *zap.Logger, storage *Clien
 		zap.String("budgetSource", budget.Source),
 		zap.Int64("indexBytes", indexBytes),
 		zap.Bool("indexSegmented", indexSegmented),
+		zap.Bool("windowActive", windowActive),
 		zap.Int64("windowBytes", windowBytes),
+		zap.Int64("windowPinnedBytes", winStats.PinnedBytes),
+		zap.Int64("windowMetadataBytes", winStats.MetadataBytes),
+		zap.Int("windowEvictedTotal", winStats.EvictedTotal),
+		zap.Int64("windowEvictions", winStats.Evictions),
+		zap.Int64("windowOnMissAdmissions", winStats.OnMissAdmissions),
+		zap.Int64("windowMisses", winMisses),
+		zap.Int64("windowFailSafeShrinks", winStats.FailSafeShrinks),
 		zap.Float64("windowHitRate", hitRate),
 		zap.Int64("diskLoads", diskLoads),
 		zap.Float64("stagingP50Ms", p50),

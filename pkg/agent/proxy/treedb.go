@@ -150,6 +150,29 @@ func (db *TreeDb) delete(key interface{}) bool {
 	return true
 }
 
+// deleteByIDReturning removes the entry with the given tier-local ID using
+// idIndex, invalidating cached window and key indexes so concurrent readers
+// never see stale pointers after whole-group window eviction.
+func (db *TreeDb) deleteByIDReturning(id int) (bool, *models.Mock) {
+	if db == nil {
+		return false, nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	info, ok := db.idIndex[id]
+	if !ok {
+		return false, nil
+	}
+	val, _ := db.rbt.Get(info)
+	db.rbt.Remove(info)
+	delete(db.idIndex, id)
+	db.win = nil
+	db.keyed = nil
+	db.storedLocked()
+	removed, _ := val.(*models.Mock)
+	return true, removed
+}
+
 // holds reports whether the entry at key is the mock want names (sameMock).
 func (db *TreeDb) holds(key models.TestModeInfo, want *models.Mock) bool {
 	if want == nil {

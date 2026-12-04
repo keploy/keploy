@@ -794,6 +794,16 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		own := openTestOwner(mockDb, perTestMocks)
 		ctx = context.WithValue(ctx, ownedKey{}, own)
 		ctx = context.WithValue(ctx, storeKey{}, mockDb)
+		if !openOnly && input != nil && input.method != "" && input.url != nil {
+			if sr, ok := mockDb.(integrations.SessionKeyReader); ok {
+				// Warm any evicted HTTP/1.x key group on miss before reading
+				// GetSessionMocks (covers exact serving under KEPLOY_PROVEN=1
+				// where keyedStrictRead returns early).
+				_ = sr.RangeSessionMocksWithKey(pathIndex, idKey(input.method, strings.TrimPrefix(input.url.Path, "/")), func(*models.Mock) bool {
+					return false
+				})
+			}
+		}
 		sessionMocks, err := mockDb.GetSessionMocks()
 		if err != nil {
 			utils.LogError(h.Logger, err, "failed to get session mocks")

@@ -2048,6 +2048,10 @@ type MockIndex struct {
 	// thousands of mocks has none of their other keys computed. The same
 	// rules as for Keys hold.
 	OwnedKeys func(*models.Mock) []string
+	// WindowGroup, when set, maps a RangeSessionMocksWithKey lookup key back to
+	// its whole-group residency key (kind, groupKey) so the byte-bounded
+	// unfiltered window can admit an evicted key group whole on demand.
+	WindowGroup func(key string) (models.Kind, string, bool)
 }
 
 // SessionKeyReader is an optional MockMemDb extension: the GetSessionMocks

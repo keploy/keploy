@@ -880,6 +880,22 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		}
 		return es.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 	case ex.Test != "":
+		if v, ok := a.clientMocks.Load(uint64(0)); ok {
+			if st, _ := v.(*ClientMockStorage); st != nil && st.getUnfilteredWindow() != nil {
+				underPressure := false
+				if st.metrics != nil {
+					underPressure = st.metrics.checkFailSafe(a.logger, st)
+				}
+				slideParams := params
+				if len(ex.Owned) > 0 && len(slideParams.MockMapping) == 0 {
+					slideParams.MockMapping = ex.Owned
+					slideParams.UseMappingBased = true
+				}
+				if err := a.slideActiveWindow(st, slideParams, underPressure); err != nil {
+					return fmt.Errorf("slide unfiltered mock window for %s: %w", ex.Test, err)
+				}
+			}
+		}
 		var owned []*models.Mock
 		if len(ex.Owned) > 0 {
 			mocks, err := a.mocksByName(ex.Owned)

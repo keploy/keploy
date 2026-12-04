@@ -45,6 +45,9 @@ func strictKeyIndexOf(n strictNoise) *integrations.MockIndex {
 	}
 	url := strictNoise{url: n.url}
 	ix := &integrations.MockIndex{Keys: func(m *models.Mock) []string { return strictKeys(m, url) }}
+	if len(n.url) == 0 {
+		ix.WindowGroup = httpStrictKeyToWindowGroup
+	}
 	strictKeyIndexes.m[cfg] = ix
 	return ix
 }
