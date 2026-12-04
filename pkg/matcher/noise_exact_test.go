@@ -273,13 +273,21 @@ func TestSplitNoise_RejectsEmptyTrailingDotAndNULHeaderKeys(t *testing.T) {
 	}
 
 	// Verify warnings are logged for invalid header keys and omitted for valid ones.
+	warnedInvalidHeaderKey.Clear()
 	core, logs := observer.New(zapcore.WarnLevel)
-	_, hdrNoise, _ = SplitNoise(map[string][]string{
-		"header.x.":             {},
-		"header.\x00.x-trace":   {},
+	invalid := map[string][]string{
+		"header.x.":             {"^secret-pattern-never-logged$"},
+		"header.\x00.x-trace":   {"^another-pattern$"},
 		"header":                {"", "\x00.x-trace"},
 		"header.x-valid-header": {"^ok$"},
-	}, zap.New(core))
+	}
+	// Once for each key, not once for each test case that holds it.
+	for range 100 {
+		_, hdrNoise, _ = SplitNoise(invalid, zap.New(core))
+	}
+	if logs.Len() != 4 {
+		t.Fatalf("100 SplitNoise calls over 4 invalid keys logged %d warnings, want 4", logs.Len())
+	}
 	if len(hdrNoise) != 1 {
 		t.Fatalf("SplitNoise with logger retained invalid header entries: got %+v", hdrNoise)
 	}
@@ -287,6 +295,9 @@ func TestSplitNoise_RejectsEmptyTrailingDotAndNULHeaderKeys(t *testing.T) {
 	for _, entry := range logs.All() {
 		if entry.Message != "ignoring invalid header noise key" {
 			t.Fatalf("unexpected warn message %q (fields=%v)", entry.Message, entry.ContextMap())
+		}
+		if len(entry.Context) != 1 || entry.Context[0].Key != "key" {
+			t.Fatalf("invalid header warning must log only the key field (never patterns/values), got fields=%v", entry.Context)
 		}
 		if k, ok := entry.ContextMap()["key"].(string); ok {
 			warnedKeys[k] = true

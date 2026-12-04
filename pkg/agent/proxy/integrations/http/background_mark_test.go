@@ -1273,6 +1273,9 @@ func (d *bgAbsentTestDb) AbsentOK(*models.Mock) func(key, recVal string) bool {
 func (*bgAbsentTestDb) RecordServedAbsentExcused(*models.Mock, []string) {}
 
 func TestDecodeHTTP_BackgroundMissMark_AbsentAgentHeaderFailsClosed_BothModes(t *testing.T) {
+	envrewrite.Register(stubFieldExcusalMatcher{}, nil)
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
 	const addr, host = "127.0.0.1:8200", "worker.local:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
@@ -1303,6 +1306,15 @@ func TestDecodeHTTP_BackgroundMissMark_AbsentAgentHeaderFailsClosed_BothModes(t 
 			miss := missReportWithCtx(t, context.Background(), db, addr, missingHeaderRaw, models.OutgoingOptions{})
 			if miss.Background || !miss.CountsAgainstTest() {
 				t.Fatalf("absent agent header got Background=%v CountsAgainstTest=%v; want false/true", miss.Background, miss.CountsAgainstTest())
+			}
+
+			// Nor with env rewrites active, where the rest of the call matches.
+			envCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
+				{Key: "POD_NAME", Recorded: "pod-rec-zz", Replayed: "pod-rep-zz", Kind: models.EnvRewriteKindPod},
+			})
+			miss = missReportWithCtx(t, envCtx, db, addr, missingHeaderRaw, models.OutgoingOptions{})
+			if miss.Background || !miss.CountsAgainstTest() {
+				t.Fatalf("absent agent header with env rewrites active got Background=%v CountsAgainstTest=%v; want false/true", miss.Background, miss.CountsAgainstTest())
 			}
 
 			// Control: identical call carrying the recorded header still classifies as Background.
