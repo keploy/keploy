@@ -177,6 +177,10 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 // has the call's destination pinned (PinLiveDestination).
 func (h *HTTP) StrictFits(ctx context.Context, call VariableCall, noise RequestNoise, pool []*models.Mock) ([]*models.Mock, error) {
 	input := call.req()
-	fits, _, err := strictCompare(ctx, input, liveDestination(ctx, input), pool, h.newStrictNoise(noise.Header, noise.Body, noise.URL))
+	sn := h.newStrictNoise(noise.Header, noise.Body, noise.URL)
+	if noise.userHeader != nil {
+		sn.userHeader = noise.userHeader
+	}
+	fits, _, err := strictCompare(ctx, input, liveDestination(ctx, input), pool, sn)
 	return fits, err
 }

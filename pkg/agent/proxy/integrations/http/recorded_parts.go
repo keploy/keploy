@@ -53,10 +53,14 @@ type parsedRecording struct {
 	strict strictURL
 }
 
-// strictURL is a recorded URL's path and query as recordedURL reads them.
+// strictURL is a recorded URL's path, escaped path, raw query, and parsed query
+// as recordedURL reads them.
 type strictURL struct {
-	path  string
-	query url.Values
+	path           string
+	escapedPath    string
+	rawQuery       string
+	malformedQuery bool
+	query          url.Values
 }
 
 // strictURLOf is r's URL as the strict comparison reads it; none for a mock
@@ -65,8 +69,14 @@ func strictURLOf(r *models.HTTPReq) strictURL {
 	if r == nil {
 		return strictURL{}
 	}
-	path, query := recordedURL(r)
-	return strictURL{path: path, query: query}
+	path, escapedPath, rawQuery, query := recordedURLWithEscaped(r)
+	return strictURL{
+		path:           path,
+		escapedPath:    escapedPath,
+		rawQuery:       rawQuery,
+		malformedQuery: isMalformedRawQuery(rawQuery),
+		query:          query,
+	}
 }
 
 // recordedParsings counts the recordings parsed for recordedParts: what the
@@ -91,6 +101,12 @@ func recordedBody(r *models.HTTPReq) []byte {
 		return []byte(r.BodyRaw)
 	}
 	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+}
+
+// recordedStrictURLMeta returns the recorded request's cached strictURL
+// metadata in a single lookup.
+func recordedStrictURLMeta(m *models.Mock) strictURL {
+	return parsedOf(m).strict
 }
 
 // recordedStrictURL is the recorded request's path and query as the strict

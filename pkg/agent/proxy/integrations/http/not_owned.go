@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
@@ -174,8 +173,11 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 	if proven {
 		clocks = m.Spec.Clocks
 	}
-	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocks}
-	learned := hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
+	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: mockRedactedNoiseChecker(m), clocks: clocks}
+	learned := hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target) || m.HasRedactedHeader(strings.ToLower(amzTargetHeader)))
+	if !learned && m.HasRedactedURLPath() {
+		learned = true
+	}
 	for i := range segs {
 		if learned {
 			break
@@ -228,7 +230,7 @@ func markNotOwned(report *models.MockMismatchReport, m *models.Mock) {
 	report.ClosestMock, report.NotOwned, report.Diff = m.Name, true, ""
 	report.FieldDiffs, report.Differs, report.FieldReasons = nil, nil, nil
 	report.ClosestOnAnotherRoute = false // m is this call
-	report.ClosestMockReq = renderMockRequest(m.Spec.HTTPReq, m.Noise)
+	report.ClosestMockReq = renderMock(m)
 	report.NextSteps = notOwnedNextSteps(m.Name)
 }
 
@@ -246,7 +248,7 @@ func markOutsideTests(report *models.MockMismatchReport, m *models.Mock, hint st
 	report.ClosestMock, report.NotOwned, report.Diff = m.Name, false, ""
 	report.FieldDiffs, report.Differs, report.FieldReasons = nil, nil, nil
 	report.ClosestOnAnotherRoute = false // m is this call
-	report.ClosestMockReq = renderMockRequest(m.Spec.HTTPReq, m.Noise)
+	report.ClosestMockReq = renderMock(m)
 	report.NextSteps = strings.TrimSpace(outsideTestsNextSteps(m.Name) + " " + hint)
 }
 

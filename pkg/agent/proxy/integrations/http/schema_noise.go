@@ -4,7 +4,6 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -47,14 +46,11 @@ func (httpNoiseAdapter) SetLearnedNoise(m *models.Mock, merged map[string][]stri
 	m.Spec.ReqBodyNoise = merged
 }
 
-// RecordedValueIsNoise excludes recorded values the enterprise obfuscator already
-// redacted (recorded value matches a Mock.Noise regex) so secret fields are not
-// re-flagged as schema noise.
+// RecordedValueIsNoise excludes recorded values the obfuscator already
+// redacted (from legacy Mock.Noise patterns or explicit Mock.Redacted
+// positions) so secret fields are not re-flagged as schema noise.
 func (httpNoiseAdapter) RecordedValueIsNoise(m *models.Mock) func(string) bool {
-	if m == nil {
-		return nil
-	}
-	nc := util.NewNoiseChecker(m.Noise)
+	nc := mockRedactedNoiseChecker(m)
 	if nc == nil {
 		return nil
 	}

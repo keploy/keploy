@@ -370,7 +370,7 @@ func buildLearnIndex(key learnIndexKey, perTest, session []*models.Mock, n learn
 // learnsWide reports whether a segment of m's path may be excused
 // (learnSieve.shapes): an index files it under its segment count too.
 func learnsWide(m *models.Mock) bool {
-	return learnsURL(m) || len(m.Noise) > 0
+	return learnsURL(m) || mockHasRedactedValues(m)
 }
 
 // filePath lazily files byPath[key] by learnPlainPrint, sharing the filed
