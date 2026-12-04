@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	syncmgr "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -39,7 +41,10 @@ var bindRetryBudget = 90 * time.Second
 var bindRetryInterval = 500 * time.Millisecond
 
 // shutdownTimeout bounds how long srv.Shutdown waits for active handlers to
-// return on agent shutdown.
+// return when no unheld recording frame stream is making drain progress. When
+// an unheld frame stream actively writes bytes after lc.frameEnding closes,
+// shutdown may extend up to shutdownTimeout + frameStreamDrainMaxCap +
+// shutdownPollGrace (~25.75s with defaults).
 // A variable for tests.
 var shutdownTimeout = 10 * time.Second
 
@@ -48,12 +53,101 @@ var shutdownTimeout = 10 * time.Second
 // HandleMappings) whose producer has not closed its channel to drain buffered
 // frames, write their end markers, flush, and return before reqCtx is
 // cancelled and Shutdown times out. Clamped to at most shutdownTimeout/2.
-// Kept at 1s by default so it comfortably exceeds net/http.Server.Shutdown's
-// poll backoff (up to 500ms + jitter) after handlers exit.
 // A variable for tests.
 var frameStreamDrainMargin = 1 * time.Second
 
-type serverLifecycleKey struct{}
+// frameStreamDrainMaxCap bounds how long Phase 2 may extend past
+// shutdownTimeout while an open unheld recording frame stream is actively
+// making forward progress draining its queued backlog after lc.frameEnding
+// closes. A stalled stream (no frames written during a frameStreamDrainMargin
+// window) still times out at shutdownTimeout without using this extension.
+// A variable for tests.
+var frameStreamDrainMaxCap = 15 * time.Second
+
+// shutdownPollGrace ensures net/http.Server.Shutdown receives at least one
+// full max-backoff poll interval (500ms + jitter) after open frame streams
+// have finished draining cleanly, preventing a false timeout and srv.Close()
+// right after handlers have already returned.
+// A variable for tests.
+var shutdownPollGrace = 750 * time.Millisecond
+
+// Optional test hooks invoked during StartAgentServer shutdown so tests can
+// deterministically exercise listener-close delay, stream exit right after
+// lc.frameEnding closes, and TCP ACK progress sampling.
+var (
+	beforeListenersClosed  func()
+	afterFrameEndingClosed func()
+	tcpBytesAckedFn        = tcpBytesAcked
+)
+
+type (
+	serverLifecycleKey struct{}
+	frameConnKey       struct{}
+)
+
+// frameConnTracker tracks the active TCP connections backing unheld recording
+// frame streams so Phase 2 can detect peer ACK progress (TCP_INFO.Bytes_acked
+// on Linux) even when a blocked Write is asleep waiting for the kernel's
+// send-buffer wake threshold.
+type frameConnTracker struct {
+	mu      sync.Mutex
+	conns   map[net.Conn]uint64
+	ackedFn func(net.Conn) (uint64, bool)
+}
+
+func newFrameConnTracker() *frameConnTracker {
+	return &frameConnTracker{
+		conns:   make(map[net.Conn]uint64),
+		ackedFn: tcpBytesAckedFn,
+	}
+}
+
+func (t *frameConnTracker) track(c net.Conn) func() {
+	if t == nil || c == nil {
+		return func() {}
+	}
+	ackedFn := t.ackedFn
+	if ackedFn == nil {
+		ackedFn = tcpBytesAcked
+	}
+	acked, _ := ackedFn(c)
+	t.mu.Lock()
+	if t.conns == nil {
+		t.conns = make(map[net.Conn]uint64)
+	}
+	t.conns[c] = acked
+	t.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			delete(t.conns, c)
+			t.mu.Unlock()
+		})
+	}
+}
+
+// advance samples each tracked connection's peer-acknowledged byte count and
+// returns the cumulative positive increase since the previous sample.
+func (t *frameConnTracker) advance() uint64 {
+	if t == nil {
+		return 0
+	}
+	ackedFn := t.ackedFn
+	if ackedFn == nil {
+		ackedFn = tcpBytesAcked
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var delta uint64
+	for c, prev := range t.conns {
+		if cur, ok := ackedFn(c); ok && cur > prev {
+			delta += cur - prev
+			t.conns[c] = cur
+		}
+	}
+	return delta
+}
 
 // serverLifecycle links StartAgentServer's shutdown phases to active handlers
 // via srv.BaseContext without global state shared across servers:
@@ -66,11 +160,24 @@ type serverLifecycleKey struct{}
 //     unheld frame streams have finished on their producer's end or reached
 //     shutdownTimeout - frameStreamDrainMargin, instructing any remaining or
 //     late-attaching frame stream to drain buffered frames, emit its end
-//     marker, flush, and return.
+//     marker, flush, and return;
+//   - frameProgress counts bytes written by unheld recording frame streams in
+//     bounded chunks so Phase 2 can distinguish an actively draining backlog
+//     from a stalled client;
+//   - frameConns tracks the underlying TCP connections of unheld frame streams
+//     so Phase 2 also observes peer ACK progress while a write sleeps in the
+//     kernel send buffer.
 type serverLifecycle struct {
-	stopping     chan struct{}
-	frameEnding  chan struct{}
-	frameStreams *streamClients
+	stopping      chan struct{}
+	frameEnding   chan struct{}
+	frameStreams  *streamClients
+	frameProgress atomic.Uint64
+	frameConns    *frameConnTracker
+}
+
+func frameConnFromContext(ctx context.Context) net.Conn {
+	c, _ := ctx.Value(frameConnKey{}).(net.Conn)
+	return c
 }
 
 func lifecycleFromContext(ctx context.Context) *serverLifecycle {
@@ -179,6 +286,87 @@ func frameShutdownChannels(r *http.Request) (abort, drainEnd <-chan struct{}) {
 	return nil, serverFrameEnding(r.Context())
 }
 
+// frameProgressWriteChunk bounds each inner Write so a single large frame
+// (such as a multi-megabyte JSON mapping or gob mock exceeding socket buffers)
+// advances lc.frameProgress incrementally as bytes enter the socket rather
+// than only after the entire frame finishes.
+const frameProgressWriteChunk = 32 << 10
+
+type frameProgressWriter struct {
+	http.ResponseWriter
+	flusher       http.Flusher
+	lc            *serverLifecycle
+	headerChecked atomic.Bool
+}
+
+func (w *frameProgressWriter) Write(p []byte) (int, error) {
+	rw := w.ResponseWriter
+	if w.headerChecked.CompareAndSwap(false, true) {
+		if rw.Header().Get("Content-Type") == "" {
+			rw.Header().Set("Content-Type", "application/octet-stream")
+		}
+		if rw.Header().Get("X-Content-Type-Options") == "" {
+			rw.Header().Set("X-Content-Type-Options", "nosniff")
+		}
+	}
+	if len(p) == 0 {
+		return rw.Write(p)
+	}
+	var written int
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > frameProgressWriteChunk {
+			chunk = chunk[:frameProgressWriteChunk]
+		}
+		n, err := rw.Write(chunk)
+		if n > 0 {
+			written += n
+			w.lc.frameProgress.Add(uint64(n))
+		}
+		if err != nil {
+			return written, err
+		}
+		if n < len(chunk) {
+			return written, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
+func (w *frameProgressWriter) Flush() {
+	if w.flusher != nil {
+		w.flusher.Flush()
+	}
+}
+
+func (w *frameProgressWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// trackFrameProgress wraps w so every successful chunked byte write by an
+// unheld recording frame stream advances lc.frameProgress, and registers the
+// stream's underlying TCP connection with lc.frameConns so Phase 2 also sees
+// peer ACK progress while a blocked write sleeps in the kernel send buffer.
+// Callers should invoke trackFrameProgress only after request-decode and setup
+// error paths succeed, and defer the returned untrack func.
+func trackFrameProgress(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, func()) {
+	if isManagedDrainClient(r) {
+		return w, func() {}
+	}
+	lc := lifecycleFromContext(r.Context())
+	if lc == nil {
+		return w, func() {}
+	}
+	untrackConn := lc.frameConns.track(frameConnFromContext(r.Context()))
+	f, _ := w.(http.Flusher)
+	return &frameProgressWriter{
+		ResponseWriter: w,
+		flusher:        f,
+		lc:             lc,
+	}, untrackConn
+}
+
 // serverFrameEnding returns the channel that closes before reqCtx is cancelled
 // (at shutdownTimeout - frameStreamDrainMargin if an open frame stream's
 // producer has not ended it) so open frame streams drain their channels, write
@@ -221,7 +409,16 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	if margin < 0 {
 		margin = 0
 	}
-	frameWait := timeout - margin
+	drainMaxCap := frameStreamDrainMaxCap
+	if drainMaxCap < 0 {
+		drainMaxCap = 0
+	}
+	pollGrace := shutdownPollGrace
+	if pollGrace < 0 {
+		pollGrace = 0
+	}
+	onBeforeListenersClosed := beforeListenersClosed
+	onAfterFrameEndingClosed := afterFrameEndingClosed
 
 	// reqCtx is the BaseContext for every request served by this HTTP server.
 	// Go's (*http.Server).Shutdown stops accepting new connections and waits for
@@ -236,14 +433,18 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	//   2. Once srv.Shutdown has closed the listener, open unheld recording
 	//      frame streams (HandleIncoming, HandleOutgoing, HandleMappings) stay
 	//      alive until their producer ends them, bounded by
-	//      shutdownTimeout - frameStreamDrainMargin. At that bound (or once
+	//      shutdownDeadline - frameStreamDrainMargin. At that bound (or once
 	//      active streams have finished), close lc.frameEnding unconditionally
 	//      and wait for any still-open or late-attaching frame stream to drain
 	//      its channel, write its end marker, flush, and exit before reqCtx is
-	//      cancelled.
+	//      cancelled. While bytes continue to be written, Phase 2 extends in
+	//      frameStreamDrainMargin windows up to frameStreamDrainMaxCap; a
+	//      stalled stream still stops at shutdownTimeout.
 	//   3. Cancel reqCtx so any remaining non-frame long-poll handlers exit
-	//      cleanly, wait for srv.Shutdown(timeout), and force-close via
-	//      srv.Close if a handler still exceeds timeout.
+	//      cleanly, wait for srv.Shutdown (giving at least shutdownPollGrace
+	//      when active frame streams drained cleanly so net/http's 500ms+jitter
+	//      poll backoff does not falsely time out), and force-close via
+	//      srv.Close if shutdown still exceeds its deadline.
 	reqCtx, cancelReqs := context.WithCancel(context.Background())
 	defer cancelReqs()
 
@@ -251,14 +452,21 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		stopping:     make(chan struct{}),
 		frameEnding:  make(chan struct{}),
 		frameStreams: newStreamClients(),
+		frameConns:   newFrameConnTracker(),
 	}
 	baseCtx := context.WithValue(reqCtx, serverLifecycleKey{}, lc)
 
 	srv := newAgentHTTPServer(router)
 	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		return context.WithValue(ctx, frameConnKey{}, c)
+	}
 	listenersClosed := make(chan struct{})
 	var closeListenersOnce sync.Once
 	srv.RegisterOnShutdown(func() {
+		if onBeforeListenersClosed != nil {
+			onBeforeListenersClosed()
+		}
 		closeListenersOnce.Do(func() { close(listenersClosed) })
 	})
 
@@ -285,8 +493,11 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		// Phase 1: exit non-capture control/telemetry long-polls immediately.
 		close(lc.stopping)
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
+		shutdownDeadline := time.Now().Add(timeout)
+		frameEndAt := shutdownDeadline.Add(-margin)
+
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		defer cancelShutdown()
 
 		shutdownErrCh := make(chan error, 1)
 		go func() {
@@ -295,33 +506,90 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 
 		// Wait until srv.Shutdown has closed the listener so no new stream can
 		// be accepted after we inspect active frame streams.
-		select {
-		case <-listenersClosed:
-		case <-shutdownCtx.Done():
+		if wait := time.Until(shutdownDeadline); wait > 0 {
+			listenerTimer := time.NewTimer(wait)
+			select {
+			case <-listenersClosed:
+				listenerTimer.Stop()
+			case <-listenerTimer.C:
+			}
 		}
 
 		// Phase 2: let open, unheld recording frame streams run until their
-		// producer closes their channel, bounded by
-		// shutdownTimeout - frameStreamDrainMargin, then unconditionally close
-		// lc.frameEnding so any still-open or late-attaching frame stream
-		// drains its channel, writes its end marker, flushes, and exits before
-		// reqCtx is cancelled.
+		// producer closes their channel, bounded by shutdownDeadline - margin,
+		// then unconditionally close lc.frameEnding so any still-open or
+		// late-attaching frame stream drains its channel, writes its end
+		// marker, flushes, and exits before reqCtx is cancelled.
+		hadActiveFrameStreams := false
+		frameStreamsDrainedCleanly := false
 		if gone, active := lc.frameStreams.activeDone(); active {
-			waitTimer := time.NewTimer(frameWait)
-			select {
-			case <-gone:
-				waitTimer.Stop()
-			case <-waitTimer.C:
-			case <-shutdownCtx.Done():
-				waitTimer.Stop()
+			hadActiveFrameStreams = true
+			if wait := time.Until(frameEndAt); wait > 0 {
+				waitTimer := time.NewTimer(wait)
+				select {
+				case <-gone:
+					waitTimer.Stop()
+				case <-waitTimer.C:
+				}
 			}
 		}
+		lastProgress := lc.frameProgress.Load()
+		lc.frameConns.advance()
 		close(lc.frameEnding)
+		if onAfterFrameEndingClosed != nil {
+			onAfterFrameEndingClosed()
+		}
 		if gone, active := lc.frameStreams.activeDone(); active {
-			select {
-			case <-gone:
-			case <-shutdownCtx.Done():
+			// Wait for active frame streams to drain their queued backlog and
+			// emit their end marker. If lc.frameEnding closed late (for example
+			// after a delayed listener close or scheduling pause), still grant
+			// a full margin window so active streams can write their end marker
+			// before reqCtx is cancelled. A stalled stream (no bytes written or
+			// acknowledged during the margin window) stops after that window; a
+			// stream actively delivering queued frames extends in margin-sized
+			// progress windows up to drainMaxCap so a large backlog or single
+			// large frame is not cut mid-frame.
+			hardCap := shutdownDeadline.Add(drainMaxCap)
+			waitUntil := shutdownDeadline
+			if full := time.Now().Add(margin); full.After(waitUntil) {
+				waitUntil = full
 			}
+			drained := false
+			for {
+				if wait := time.Until(waitUntil); wait > 0 {
+					drainTimer := time.NewTimer(wait)
+					select {
+					case <-gone:
+						drainTimer.Stop()
+						drained = true
+					case <-drainTimer.C:
+					}
+				}
+				if !drained {
+					select {
+					case <-gone:
+						drained = true
+					default:
+					}
+				}
+				if drained {
+					break
+				}
+				cur := lc.frameProgress.Load()
+				ackedDelta := lc.frameConns.advance()
+				if (cur == lastProgress && ackedDelta == 0) || margin <= 0 || !time.Now().Before(hardCap) {
+					break
+				}
+				lastProgress = cur
+				next := time.Now().Add(margin)
+				if next.After(hardCap) {
+					next = hardCap
+				}
+				waitUntil = next
+			}
+			frameStreamsDrainedCleanly = drained
+		} else if hadActiveFrameStreams {
+			frameStreamsDrainedCleanly = true
 		}
 
 		// Phase 3: cancel remaining request contexts (e.g. non-frame streams
@@ -329,8 +597,43 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		// like POST /agent/stop finish flushing their replies.
 		cancelReqs()
 
-		if err := <-shutdownErrCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout", zap.Error(err))
+		// Wait for srv.Shutdown to finish. When active frame streams drained
+		// cleanly, give net/http.Server.Shutdown at least pollGrace (exceeding
+		// its 500ms + jitter poll backoff) so it observes the now-idle
+		// connections instead of falsely timing out and calling srv.Close().
+		settleDeadline := shutdownDeadline
+		if frameStreamsDrainedCleanly {
+			if minSettle := time.Now().Add(pollGrace); minSettle.After(settleDeadline) {
+				settleDeadline = minSettle
+			}
+		}
+		var err error
+		timedOut := false
+		if wait := time.Until(settleDeadline); wait > 0 {
+			settleTimer := time.NewTimer(wait)
+			select {
+			case err = <-shutdownErrCh:
+				settleTimer.Stop()
+			case <-settleTimer.C:
+				timedOut = true
+				cancelShutdown()
+				err = <-shutdownErrCh
+			}
+		} else {
+			select {
+			case err = <-shutdownErrCh:
+			default:
+				timedOut = true
+				cancelShutdown()
+				err = <-shutdownErrCh
+			}
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logErr := err
+			if timedOut && errors.Is(err, context.Canceled) {
+				logErr = context.DeadlineExceeded
+			}
+			logger.Error("HTTP server shutdown did not complete; check for long-running handlers or increase shutdown timeout", zap.Error(logErr))
 			_ = srv.Close()
 		}
 	}()
