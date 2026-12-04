@@ -392,6 +392,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 						logAsyncDecision(streamPresent, decision)
 						if handled && recorded != nil {
+							tellAsyncHTTPServed(reqCtx, recorded, input)
 							if fault := h.answerFault(ctx, recorded); fault != nil {
 								over, ferr := h.serveFault(ctx, mockDb, clientConn, recorded, fault)
 								if ferr != nil {
@@ -518,6 +519,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if decided {
 						stub, diag, lmiss, err = vstub, vdiag, nil, verr
 						ok = stub != nil
+						if ok {
+							tellHTTPServed(reqCtx, stub, input)
+						}
 					}
 				}
 				if !ok && err == nil {
@@ -631,6 +635,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if proven && !ok && err == nil && integrations.OwnRepeat(db) {
 						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
+					if ok && stub != nil {
+						tellHTTPServed(reqCtx, stub, input)
+					}
 				}
 			}
 			if errors.Is(err, errClientGone) {
@@ -677,6 +684,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if rt, hit := h.tryReadThrough(reqCtx, input, db, diag, lmiss); hit {
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
+						tellHTTPServed(reqCtx, rt, input)
 					}
 				}
 				// Last-resort fallback for calls recorded as still waiting for
@@ -706,6 +714,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 					if oOK && oStub != nil {
 						stub, ok, diag, lmiss = oStub, true, nil, nil
+						tellHTTPServed(reqCtx, oStub, input)
 					}
 				}
 			}

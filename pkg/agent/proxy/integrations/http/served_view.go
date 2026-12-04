@@ -1,13 +1,17 @@
 package http
 
 import (
+	"context"
 	"crypto/sha256"
 	"sort"
 	"strconv"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // recordedAnswerKey names, among a recording's views
@@ -29,6 +33,51 @@ const recordedAnswerKey = "recorded"
 func servedLiveView(m *models.Mock, in *req) (func() (*models.Mock, error), string) {
 	load, _ := servedView(m, in, answerView{}, nil)
 	return load, recordedAnswerKey
+}
+
+// tellHTTPServed states F's view of m after an HTTP serve path consumed m
+// through mockDb (which notified the learn tracker's served observer) without
+// already stating its view through learnMatchIn or reportPairing. Calling it
+// before serveFault runs ensures long-lived fault holds (such as an
+// open-at-stop timeout) never leave m unstated while subsequent calls of the
+// round are learned. When m carries a hydrated response that may have been
+// rewritten for variables or correlations, its view is keyed by answerKey of
+// the served HTTPResp rather than recordedAnswerKey so repeated serves with
+// distinct rendered responses are preserved instead of colliding on one slot.
+func tellHTTPServed(ctx context.Context, m *models.Mock, in *req) {
+	integrations.TellServed(ctx, m, func() (func() (*models.Mock, error), string, bool) {
+		if in == nil {
+			return nil, "", true
+		}
+		if m != nil && m.Spec.HTTPResp != nil && !m.HasSpilledResponse() && (hasVariables(m) || len(m.Spec.Correlations) > 0) {
+			view, key := servedView(m, in, answerView{}, m.Spec.HTTPResp)
+			return view, key, false
+		}
+		view, key := servedLiveView(m, in)
+		return view, key, false
+	})
+}
+
+// tellAsyncHTTPServed registers and states F's view of an HTTP recording
+// served through the async engine (which serves from its own epoch stream
+// rather than consuming through mockDb). Both the serve and its view are
+// stated together before serveFault or wire write runs so the tracker's
+// serve and statement counts stay 1:1.
+func tellAsyncHTTPServed(ctx context.Context, m *models.Mock, in *req) {
+	if m == nil || !provenswitch.On() {
+		return
+	}
+	t := learn.TrackerFrom(ctx)
+	if t == nil {
+		return
+	}
+	flight := integrations.InFlightOf(ctx)
+	if in != nil && !in.arrived.IsZero() {
+		t.ServedMockAtIn(m, in.arrived, flight)
+	} else {
+		t.ServedMockIn(m, flight)
+	}
+	tellHTTPServed(ctx, m, in)
 }
 
 // answerView is how F answered a serve of a recording where it did not give
