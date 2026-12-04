@@ -850,6 +850,39 @@ func TestConstructRequest_UrlencodedBodyReachesTheTestcaseEncoded(t *testing.T) 
 	}, parsed)
 }
 
+func TestConstructRequest_SkipsDisabledHeadersAndUrlencodedFields(t *testing.T) {
+	req := &PostmanRequest{
+		Method: "POST",
+		URL:    "https://api.example.test/form",
+		Header: []map[string]interface{}{
+			{"key": "Accept", "value": "application/json"},
+			{"key": "X-Debug", "value": "1", "disabled": true},
+			{"key": "X-Enabled", "value": "yes", "disabled": false},
+			{"key": "X-Non-Bool", "value": "keep", "disabled": "true"},
+			// An unticked duplicate must not override the enabled value.
+			{"key": "Accept", "value": "text/xml", "disabled": true},
+		},
+		Body: PostmanRequestBody{
+			Mode: "urlencoded",
+			Urlencoded: []map[string]interface{}{
+				{"key": "a", "value": "1"},
+				{"key": "b", "value": "2", "disabled": true},
+				{"key": "c", "value": "3", "disabled": false},
+				{"key": "d", "value": "4", "disabled": "true"},
+			},
+		},
+	}
+
+	got := constructRequest(req, nil)
+
+	assert.Equal(t, map[string]string{
+		"Accept":     "application/json",
+		"X-Enabled":  "yes",
+		"X-Non-Bool": "keep",
+	}, got.Header)
+	assert.Equal(t, "a=1&c=3&d=4", got.Body)
+}
+
 func TestReplaceTemplateVarsResolvesPostmanVariableNames(t *testing.T) {
 	tests := []struct {
 		name  string
