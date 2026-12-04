@@ -148,15 +148,17 @@ func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 // at is the positions a strict call of the sieve's method and masked path
 // may be, in the list's order, then those that declare variables.
 func (ix *strictOwned) at(s strictSieve) []int {
-	return ix.join(ix.byKey[s.method+" "+s.masked], ix.byURL[s.method])
+	exact := ix.byKey[s.method+" "+s.masked]
+	if s.redactedOK && s.redactedMasked != s.masked {
+		if red := ix.byKey[s.method+" "+s.redactedMasked]; len(red) > 0 {
+			exact = append(append(make([]int, 0, len(exact)+len(red)), exact...), red...)
+			slices.Sort(exact)
+		}
+	}
+	return ix.join(exact, ix.byURL[s.method])
 }
 
-// atBody is at for a call whose body has the print body where printed
-// (livePrint): of its method and masked path, only the recordings of that
-// print and those whose body does not compare plainly (plainPrint), of the
-// view's list owned, which the index is of.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
-	key := s.method + " " + s.masked
+func (ix *strictOwned) atBodyForKey(ctx context.Context, key string, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
 	exact := ix.byKey[key]
 	if printed && len(exact) > 0 {
 		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(owned[p]) })
@@ -164,6 +166,28 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 			return nil, err
 		}
 		exact = b.of(body)
+	}
+	return exact, nil
+}
+
+// atBody is at for a call whose body has the print body where printed
+// (livePrint): of its method and masked path, only the recordings of that
+// print and those whose body does not compare plainly (plainPrint), of the
+// view's list owned, which the index is of.
+func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+	exact, err := ix.atBodyForKey(ctx, s.method+" "+s.masked, owned, body, printed)
+	if err != nil {
+		return nil, err
+	}
+	if s.redactedOK && s.redactedMasked != s.masked {
+		red, err := ix.atBodyForKey(ctx, s.method+" "+s.redactedMasked, owned, body, printed)
+		if err != nil {
+			return nil, err
+		}
+		if len(red) > 0 {
+			exact = append(append(make([]int, 0, len(exact)+len(red)), exact...), red...)
+			slices.Sort(exact)
+		}
 	}
 	return ix.join(exact, ix.byURL[s.method]), nil
 }

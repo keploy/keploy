@@ -133,6 +133,11 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	if provenswitch.On() || integrations.ExactServing(mockDb) {
 		return laxRead{}, nil, false
 	}
+	if loadHTTPRedactionHooks() != nil {
+		if _, ok := redactedLivePath(liveEscapedPath(input.url)); ok {
+			return laxRead{}, nil, false
+		}
+	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
 		return laxRead{}, nil, false
 	}

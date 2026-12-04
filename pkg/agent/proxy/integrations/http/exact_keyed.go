@@ -88,6 +88,11 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if provenswitch.On() || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
 		return hit, nil
 	}
+	if loadHTTPRedactionHooks() != nil {
+		if _, ok := redactedLivePath(liveEscapedPath(input.url)); ok {
+			return hit, nil
+		}
+	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
 		return hit, nil
 	}
@@ -136,11 +141,15 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if err != nil {
 		return hit, err
 	}
-	best := h.byteEqualBody(input.body, schemaMatched)
+	headerPreferred := schemaMatched
+	if hooks := loadHTTPRedactionHooks(); hooks != nil && len(schemaMatched) > 1 && len(input.header) > 0 {
+		headerPreferred = hooks.PreferHeaderMatches(input.header, schemaMatched)
+	}
+	best := h.byteEqualBody(input.body, headerPreferred)
 	if best == nil {
 		return hit, nil
 	}
-	best, commitCursor, answered := h.cursorPick(best, schemaMatched, own, mockDb, statefulMocks)
+	best, commitCursor, answered := h.cursorPick(best, headerPreferred, own, mockDb, statefulMocks)
 	if answered != nil {
 		return hit, nil
 	}

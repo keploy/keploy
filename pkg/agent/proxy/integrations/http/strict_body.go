@@ -156,9 +156,16 @@ func (b *bodyBucket) of(sum uint64) []int {
 // (a declared clock rule lets a field of its body change, clocksWith; the
 // strict pass runs under the proven switch, which reads them), and where the
 // body holds a number keploy cannot read.
-func livePrint(db integrations.MockMemDb, n strictNoise, body []byte) (uint64, bool) {
+func livePrint(db integrations.MockMemDb, n strictNoise, contentType string, body []byte) (uint64, bool) {
 	if !n.body.Empty() || integrations.DeclaresSources(db) {
 		return 0, false
+	}
+	if len(body) > 0 {
+		if hooks := loadHTTPRedactionHooks(); hooks != nil {
+			if contentType == "" || hooks.LivePrintBypass(contentType, body) {
+				return 0, false
+			}
+		}
 	}
 	return bodyPrint(body, nil)
 }

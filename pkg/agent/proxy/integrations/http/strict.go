@@ -355,38 +355,56 @@ func strictNames(mocks []*models.Mock) []string {
 // path differ. It never says so of a recording in which strictDiff finds no
 // difference.
 type strictSieve struct {
-	method, path string
+	method, path, escapedPath string
 	// masked is the live path, keploy.yml's url noise masked, as pathDiffs
 	// splits it.
 	masked string
-	url    []*regexp.Regexp
+	// redacted is the live path after a registered URLPathRedaction hook
+	// (decoded to match recordedStrictURL / strictKey), with redactedEscaped
+	// its escaped form and redactedMasked its url-noise-masked form when
+	// redactedOK is true.
+	redacted        string
+	redactedEscaped string
+	redactedMasked  string
+	redactedOK      bool
+	url             []*regexp.Regexp
 }
 
 func newStrictSieve(input *req, n strictNoise) strictSieve {
 	s := strictSieve{method: input.method, url: n.url}
 	if input.url != nil {
 		s.path = input.url.Path
+		s.escapedPath = input.url.EscapedPath()
 	}
 	s.masked = strings.TrimPrefix(maskURLNoise(s.path, n.url), "/")
+	if redEsc, ok := redactedLivePath(s.escapedPath); ok {
+		redDec := unescapePathOrRaw(redEsc)
+		s.redacted = redDec
+		s.redactedEscaped = redEsc
+		s.redactedMasked = strings.TrimPrefix(maskURLNoise(redDec, n.url), "/")
+		s.redactedOK = true
+	}
 	return s
 }
 
 // mayBe reports whether m may be the live call. A recording of another method
 // is not (strictDiff's "method"), nor one that recorded no request. Nor is
-// one whose path, keploy.yml's url noise masked, is not the live one's, unless
-// the mock learned a place of its URL (pathDiffs then lets a learned segment
-// differ): pathDiffs compares the masked paths' segments, and two paths that
-// split into the same segments are the same string.
+// one whose path, keploy.yml's url noise masked, is not the live one's (or its
+// registered URLPathRedaction), unless the mock learned a place of its URL
+// (pathDiffs then lets a learned segment differ): pathDiffs compares the masked
+// paths' segments, and two paths that split into the same segments are the same
+// string.
 func (s strictSieve) mayBe(m *models.Mock) bool {
 	r := m.Spec.HTTPReq
 	if r == nil || string(r.Method) != s.method {
 		return false
 	}
 	path, _ := recordedStrictURL(m)
-	if path == s.path || learnsURL(m) {
+	if path == s.path || (s.redactedOK && (path == s.redacted || recordedStrictEscapedPath(m) == s.redactedEscaped)) || learnsURL(m) {
 		return true
 	}
-	return strings.TrimPrefix(maskURLNoise(path, s.url), "/") == s.masked
+	masked := strings.TrimPrefix(maskURLNoise(path, s.url), "/")
+	return masked == s.masked || (s.redactedOK && masked == s.redactedMasked)
 }
 
 // learnsURL reports whether m learned a place of its URL or a read of the

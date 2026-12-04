@@ -90,13 +90,8 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 	return ix
 }
 
-// positions are the entries a call of the sieve's method and masked path may
-// be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
-// body has a print (body, livePrint), only the recordings of that print and
-// those whose body does not compare plainly (plainPrint).
-func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
-	key := s.method + " " + s.masked
-	exact, wild := ix.byPath[key], ix.wild[s.method]
+func (ix *strictIndex) positionsForKey(ctx context.Context, key string, body uint64, printed bool) ([]int, error) {
+	exact := ix.byPath[key]
 	if printed && len(exact) > 0 {
 		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) })
 		if err != nil {
@@ -104,10 +99,33 @@ func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64
 		}
 		exact = b.of(body)
 	}
-	if len(wild) == 0 {
+	return exact, nil
+}
+
+// positions are the entries a call of the sieve's method and masked path may
+// be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
+// body has a print (body, livePrint), only the recordings of that print and
+// those whose body does not compare plainly (plainPrint).
+func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
+	exact, err := ix.positionsForKey(ctx, s.method+" "+s.masked, body, printed)
+	if err != nil {
+		return nil, err
+	}
+	var redacted []int
+	if s.redactedOK && s.redactedMasked != s.masked {
+		redacted, err = ix.positionsForKey(ctx, s.method+" "+s.redactedMasked, body, printed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	wild := ix.wild[s.method]
+	if len(redacted) == 0 && len(wild) == 0 {
 		return exact, nil
 	}
-	out := append(append(make([]int, 0, len(exact)+len(wild)), exact...), wild...)
+	out := make([]int, 0, len(exact)+len(redacted)+len(wild))
+	out = append(out, exact...)
+	out = append(out, redacted...)
+	out = append(out, wild...)
 	slices.Sort(out)
 	return out, nil
 }
@@ -329,7 +347,7 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
-	body, printed := livePrint(db, n, input.body)
+	body, printed := livePrint(db, n, input.header.Get("Content-Type"), input.body)
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, body, printed)
 	if err != nil || !ok {
 		return nil, false, err

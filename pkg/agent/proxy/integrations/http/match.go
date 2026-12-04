@@ -324,7 +324,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 	}
 	epochReq := epochMock.Spec.HTTPReq
 	epochURL, err := parseRecordedURL(epochReq.URL)
-	if err == nil && string(epochReq.Method) == input.method && epochURL.Path == input.url.Path {
+	if err == nil && string(epochReq.Method) == input.method && samePathOrRedacted(epochURL, input.url) {
 		cands := make([]*models.Mock, 0, len(openMocks)+1)
 		cands = append(cands, openMocks...)
 		cands = append(cands, epochMock)
@@ -336,7 +336,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 			continue
 		}
 		opURL, uerr := parseRecordedURL(op.Spec.HTTPReq.URL)
-		if uerr != nil || opURL.Path != input.url.Path {
+		if uerr != nil || !samePathOrRedacted(opURL, input.url) {
 			continue
 		}
 		if nonKeployQueryEqual(liveQ, queryOf(op.Spec.HTTPReq)) && op.Spec.HTTPReq.Body == string(input.body) {
@@ -397,7 +397,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 			continue
 		}
 		mURL, err := parseRecordedURL(m.Spec.HTTPReq.URL)
-		if err != nil || mURL.Path != input.url.Path {
+		if err != nil || !samePathOrRedacted(mURL, input.url) {
 			continue
 		}
 		if isOpenAtStop(m) {
@@ -993,7 +993,15 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// Exact body match
 	// A value the obfuscator redacted is excused there, but one that
 	// keploy.yml's request-body patterns guard holds the live value.
-	ok, bestMatch := h.exactBodyMatch(input.body, schemaMatched, func(m *models.Mock) bool {
+	headerPreferred := schemaMatched
+	liveCT := ""
+	if hooks := loadHTTPRedactionHooks(); hooks != nil {
+		if len(schemaMatched) > 1 && len(input.header) > 0 {
+			headerPreferred = hooks.PreferHeaderMatches(input.header, schemaMatched)
+		}
+		liveCT = input.header.Get("Content-Type")
+	}
+	ok, bestMatch := h.exactBodyMatch(liveCT, input.body, headerPreferred, func(m *models.Mock) bool {
 		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 	})
 	if ok {
@@ -1001,7 +1009,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		// exact request (a counter, a created-then-read row), serve them in
 		// record order via a per-request cursor instead of always the first,
 		// then saturate on the last. No-op for a single recording.
-		bestMatch, commitCursor, answered := h.cursorPick(bestMatch, schemaMatched, own, mockDb, statefulMocks)
+		bestMatch, commitCursor, answered := h.cursorPick(bestMatch, headerPreferred, own, mockDb, statefulMocks)
 		if answered != nil {
 			return rd.miss(&matchDiag{phase: models.MatchPhaseExhausted, schemaMatched: schemaMatched, answered: answered})
 		}
@@ -1521,11 +1529,14 @@ var recordedPaths struct {
 	n atomic.Int64 // entries stored since the last empty
 }
 
-// recordedPath is parseRecordedURL(URL).Path of a recorded URL; ok is false when the
-// URL does not parse, which matches no request path.
+// recordedPath is parseRecordedURL(URL)'s decoded path, escaped path, raw
+// query, and malformed-query flag; ok is false when the URL does not parse.
 type recordedPath struct {
-	path string
-	ok   bool
+	path           string
+	escaped        string
+	rawQuery       string
+	malformedQuery bool
+	ok             bool
 }
 
 const recordedPathsCap = 1 << 16
@@ -1536,30 +1547,48 @@ var recordedPathParses atomic.Int64
 // recordedURLPath returns parseRecordedURL(mockURL).Path, and false when it does not
 // parse, parsing each URL once.
 func recordedURLPath(mockURL string) (string, bool) {
-	if v, ok := recordedPaths.m.Load(mockURL); ok {
-		p := v.(*recordedPath)
-		return p.path, p.ok
+	p := recordedURLMeta(mockURL)
+	return p.path, p.ok
+}
+
+// recordedURLMeta returns cached parsed URL metadata for mockURL, parsing each
+// unique URL string once.
+func recordedURLMeta(mockURL string) *recordedPath {
+	if v, loaded := recordedPaths.m.Load(mockURL); loaded {
+		return v.(*recordedPath)
 	}
 	recordedPathParses.Add(1)
 	// A copy, so the memo keeps no larger buffer the URL may sit in alive.
 	key := strings.Clone(mockURL)
 	p := &recordedPath{}
 	if parsed, err := parseRecordedURL(key); err == nil {
-		p.path, p.ok = parsed.Path, true
+		p.path, p.escaped, p.ok = parsed.Path, parsed.EscapedPath(), true
+		if strings.IndexByte(key, '?') >= 0 {
+			p.rawQuery = parsed.RawQuery
+			p.malformedQuery = isMalformedRawQuery(p.rawQuery)
+		}
 	}
 	if recordedPaths.n.Add(1) > recordedPathsCap {
 		recordedPaths.m.Clear()
 		recordedPaths.n.Store(1)
 	}
 	recordedPaths.m.Store(key, p)
-	return p.path, p.ok
+	return p
 }
 
 func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
-	mockPath, ok := recordedURLPath(mockURL)
-	if !ok {
+	return h.matchURLPathMeta(recordedURLMeta(mockURL), reqPath, escapedPathForHook(reqPath), urlNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPath(mockURL, reqPath, reqEscaped string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathMeta(recordedURLMeta(mockURL), reqPath, reqEscaped, urlNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathMeta(rec *recordedPath, reqPath, reqEscaped string, urlNoise []string, autoDynamic bool) bool {
+	if !rec.ok {
 		return false
 	}
+	mockPath, mockEscaped := rec.path, rec.escaped
 	if ce := h.Logger.Check(zap.DebugLevel, "parsed URL"); ce != nil {
 		// Both paths in their shape: a segment of either can hold a token
 		// (a reset link's, a signed URL's), the recording's as much as the
@@ -1567,8 +1596,19 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 		// alone is one no console or report line prints (models.PathTag).
 		ce.Write(zap.Any("parsed URL", utils.URLPathShape(&url.URL{Path: mockPath})), zap.Any("req path", utils.URLPathShape(&url.URL{Path: reqPath})))
 	}
-	if mockPath == reqPath {
+	if mockPath == reqPath || (reqEscaped != "" && mockEscaped == reqEscaped) {
 		return true
+	}
+	redEscaped, hasRedPath := redactedLivePath(reqEscaped)
+	var redDecoded string
+	if hasRedPath {
+		if redEscaped == mockEscaped {
+			return true
+		}
+		redDecoded = unescapePathOrRaw(redEscaped)
+		if redDecoded == mockPath {
+			return true
+		}
 	}
 	// URL-path noise (test.globalNoise.url): the only request field keploy
 	// matched by EXACT value with no noise hook — so a non-deterministic path
@@ -1595,8 +1635,17 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 	// anchoring (see TestMatchURLPath_NumericIDScoping).
 	if len(urlNoise) > 0 {
 		noiseRes := compileURLNoise(h.Logger, urlNoise)
-		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(reqPath, noiseRes) {
+		maskedMock := maskURLNoise(mockPath, noiseRes)
+		if maskedMock == maskURLNoise(reqPath, noiseRes) {
 			return true
+		}
+		if hasRedPath {
+			if maskedMock == maskURLNoise(redDecoded, noiseRes) {
+				return true
+			}
+			if maskURLNoise(mockEscaped, noiseRes) == maskURLNoise(redEscaped, noiseRes) {
+				return true
+			}
 		}
 	}
 	// Auto-detected dynamic segments — the zero-config DEFAULT. Used only as a
@@ -1911,6 +1960,10 @@ func maskAndSort(vals []string, noiseRes []*regexp.Regexp) []string {
 // cross-type drift (a uuid vs a number) are never relaxed. Disable via
 // OutgoingOptions.DisableAutoURLDynamic.
 func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchWithHooks(mockParams, reqQuery, urlNoise, autoDynamic, nil, loadHTTPRedactionHooks())
+}
+
+func (h *HTTP) queryParamsMatchWithHooks(mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool, mockNoise []string, hooks HTTPRedactionHooks) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -1957,9 +2010,18 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		if shouldIgnore(key) {
 			continue
 		}
-		actual := strings.Join(reqQuery[key], ", ")
+		liveVals := reqQuery[key]
+		actual := strings.Join(liveVals, ", ")
 		if recorded == actual {
 			continue // exact match — covers every single-value param
+		}
+		// Single-value redaction fast path before splitting on ", ": a single
+		// recorded value may itself contain ", " (for example, a JSON document
+		// carried in a query parameter).
+		if hooks != nil && len(liveVals) == 1 {
+			if hooks.QueryParamMatches(reqQuery, key, recorded, liveVals[0], mockNoise) {
+				continue
+			}
 		}
 		// Something drifted on this key: compile the noise patterns now (once
 		// per call, memoized process-wide) rather than on every candidate mock.
@@ -1971,11 +2033,23 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		// sort before comparing (mirrors CompareMultiValueHeaders). A reorder
 		// of the same values matches; a real difference still fails.
 		recVals := strings.Split(recorded, ", ")
-		liveVals := reqQuery[key]
 		if len(recVals) != len(liveVals) {
 			return false
 		}
 		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
+		if slices.Equal(rv, av) {
+			continue
+		}
+		if hooks != nil {
+			var mask func(string) string
+			if len(noiseRes) > 0 {
+				res := noiseRes
+				mask = func(s string) string { return maskURLNoise(s, res) }
+			}
+			if hooks.QueryValuesMatch(reqQuery, key, recVals, liveVals, mask, mockNoise) {
+				continue
+			}
+		}
 		for i := range rv {
 			if rv[i] == av[i] {
 				continue
@@ -2032,6 +2106,18 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
 
+	// Load optional redaction hooks and precompute live URL metadata once
+	// outside the candidate loop so OSS (hooks == nil) pays zero overhead.
+	hooks := loadHTTPRedactionHooks()
+	liveEscaped := ""
+	liveRawQuery := ""
+	liveQueryMalformed := false
+	if hooks != nil {
+		liveEscaped = input.url.EscapedPath()
+		liveRawQuery = input.url.RawQuery
+		liveQueryMalformed = isMalformedRawQuery(liveRawQuery)
+	}
+
 	// Method and path are checked first. Each check below is a filter of its
 	// own, so their order changes no result, only which check a debug line
 	// names for a mock that fails several. These two cost a string compare
@@ -2054,7 +2140,8 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.MatchURLPath(mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
+		recURL := recordedURLMeta(mock.Spec.HTTPReq.URL)
+		if !h.matchURLPathMeta(recURL, input.url.Path, liveEscaped, urlNoise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -2118,8 +2205,18 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 			continue
 		}
 
-		// Query parameter match (key set AND value; url noise aware)
-		if !h.QueryParamsMatch(mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
+		// Query parameter match (key set AND value; url noise aware).
+		// When redaction hooks are active and either raw query failed
+		// url.ParseQuery (cached per URL in recURL and once per request in
+		// liveQueryMalformed), delegate to the malformed raw-query hook.
+		if hooks != nil && (liveQueryMalformed || recURL.malformedQuery) {
+			if !hooks.MalformedRawQueryMatches(recURL.rawQuery, liveRawQuery, reqQuery, mock.Noise) {
+				if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
+					ce.Write(zap.String("mock name", mock.Name))
+				}
+				continue
+			}
+		} else if !h.queryParamsMatchWithHooks(mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic, mock.Noise, hooks) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -2160,13 +2257,13 @@ func (h *HTTP) byteEqualBody(body []byte, mocks []*models.Mock) *models.Mock {
 //     produce byte-identical request bodies at replay.
 //  3. JSON — field-by-field comparison via JSONBodyMatchScore.
 func (h *HTTP) ExactBodyMatch(body []byte, schemaMatched []*models.Mock) (bool, *models.Mock) {
-	return h.exactBodyMatch(body, schemaMatched, func(*models.Mock) bool { return true })
+	return h.exactBodyMatch("", body, schemaMatched, func(*models.Mock) bool { return true })
 }
 
 // exactBodyMatch is ExactBodyMatch whose second pass, which excuses the
 // values the obfuscator redacted, matches a mock only when held allows it:
 // the replay holds keploy.yml's request-body patterns there (PatternDrift).
-func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
+func (h *HTTP) exactBodyMatch(liveCT string, body []byte, schemaMatched []*models.Mock, held func(*models.Mock) bool) (bool, *models.Mock) {
 	// Log all mock names in a single line for better readability
 	if ce := h.Logger.Check(zap.DebugLevel, "mocks under consideration for exact body match"); ce != nil {
 		ce.Write(zap.Strings("mock names", mockNamesOf(schemaMatched)), zap.Int("req body bytes", len(body)))
@@ -2177,12 +2274,32 @@ func (h *HTTP) exactBodyMatch(body []byte, schemaMatched []*models.Mock, held fu
 		return true, mock
 	}
 
+	if hooks := loadHTTPRedactionHooks(); hooks != nil {
+		if matcher := hooks.NewLiveBodyMatcher(liveCT, body); matcher != nil {
+			for _, mock := range schemaMatched {
+				if mock == nil || mock.Spec.HTTPReq == nil {
+					continue
+				}
+				if matcher.Match(mock) && held(mock) {
+					if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
+						ce.Write(zap.String("mock", mock.Name),
+							zap.Float64("match_percentage", 100.0),
+							zap.String("match_type", "exact_body_redacted"))
+					}
+					return true, mock
+				}
+			}
+			return false, nil
+		}
+	}
+
+	reqBodyStr := string(body)
+
 	// Second pass: noise-aware match for mocks with obfuscated values.
 	// Pre-compute request-side properties once so we don't re-derive them per
 	// candidate mock: JSON unmarshaling for the JSON-noise path, and the
 	// form-encoded heuristic (which itself runs url.ParseQuery) for the
 	// form-body path.
-	reqBodyStr := string(body)
 	isReqJSON := pkg.IsJSON(body)
 	var reqData interface{}
 	if isReqJSON {
@@ -3454,7 +3571,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(request *http.Request, liveBody []byte,
 	// not take for the call's, url noise and id segments relaxed as the
 	// match relaxed them (the proven switch relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
-		!h.MatchURLPath(mockReq.URL, request.URL.Path, urlNoise, autoURLDynamic && !provenswitch.On())
+		!h.matchURLPath(mockReq.URL, request.URL.Path, request.URL.EscapedPath(), urlNoise, autoURLDynamic && !provenswitch.On())
 	if r != nil {
 		r.FieldReasons = reasonsOf(guarded)
 	}

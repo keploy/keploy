@@ -163,9 +163,18 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 	}
 	sieve := newStrictSieve(input, n)
 	key := sieve.method + " " + sieve.masked
-	keys := []string{strictPathKey(key)}
-	if sum, printed := livePrint(mockDb, n, input.body); printed {
-		keys = []string{strictPrintKey(key, sum), strictUnprintedKey(key)}
+	sum, printed := livePrint(mockDb, n, input.header.Get("Content-Type"), input.body)
+	keys := make([]string, 0, 5)
+	appendPathKeys := func(k string) {
+		if printed {
+			keys = append(keys, strictPrintKey(k, sum), strictUnprintedKey(k))
+		} else {
+			keys = append(keys, strictPathKey(k))
+		}
+	}
+	appendPathKeys(key)
+	if sieve.redactedOK && sieve.redactedMasked != sieve.masked {
+		appendPathKeys(sieve.method + " " + sieve.redactedMasked)
 	}
 	keys = append(keys, strictWildKey(sieve.method))
 	vars, ok := read(strictVarsKey)
