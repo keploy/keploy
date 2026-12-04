@@ -1824,7 +1824,8 @@ type instantHold struct {
 	// whether an earlier answer is a source in answer().
 	// coarseL: F's text holds F's value only as such a coarser unit AND carries
 	// no unparsed sub-unit digits of F's moment outside the instants keploy
-	// read (coarserOnlyLive); governs holdsLiveOrUnknown.
+	// read (coarserOnlyLive); governs holdsLiveOrUnknown, step-0 conflict
+	// checks, and coarsePick.
 	// A recording's place is held in one of its halves: a moment F's view
 	// of it holds only in the request the application sent there is a
 	// send, which the send rules decide, never a pick from what F gave.

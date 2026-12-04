@@ -537,6 +537,9 @@ func TestOutcomeCoarserOnlyEarlierHoldDoesNotBlockSubSecondRead(t *testing.T) {
 			RefusalPick, "mock-97")
 
 		// 5. Changed coarse place with an unstated round-F view (ServedChanged).
+		// Changed coarse place with an unstated view: before() already excludes
+		// fUnstated (ending RefusalUnknown via untold); coarsePick's !fUnstated
+		// guard is exercised on the late-place path.
 		mkChangedRaw := func(mock, body string) Raw {
 			return RawOf(&models.Mock{
 				Name: mock, Kind: models.HTTP, Spec: models.MockSpec{
@@ -610,5 +613,104 @@ func TestSubSecondVarying(t *testing.T) {
 				t.Fatalf("subSecondVarying(%s) = %v; want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestClockPickChangedPlaceSendAndClientSinceBeginStayConflict verifies that an
+// in-scope place before the call holding R's exact fine value stays
+// RefusalConflict beside a coarser stamp (24h date or whole-hour HTTP Date)
+// across changed answers, changed sends, time-default look-backs, and client
+// tests whose read falls in the window since the test began.
+func TestClockPickChangedPlaceSendAndClientSinceBeginStayConflict(t *testing.T) {
+	rBase := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	rAt := rBase.Add(175339029 * time.Nanosecond)
+	fAt := rBase.Add(117*time.Second + 105775420*time.Nanosecond)
+	rNS := strconv.FormatInt(rAt.UnixNano(), 10)
+	fNS := strconv.FormatInt(fAt.UnixNano(), 10)
+	xNS := strconv.FormatInt(rAt.Add(37123457*time.Nanosecond).UnixNano(), 10)
+	dayStamp := rBase.Format("2006-01-02")
+	hourStamp := rBase.Format("Mon, 02 Jan 2006 15:04:05 GMT")
+	win := iWin(rAt, fAt, 50*time.Millisecond)
+	at := rAt.Add(-200 * time.Millisecond)
+
+	mkMock := func(mock, body string, reqAt, resAt time.Time) *models.Mock {
+		return &models.Mock{Name: mock, Kind: models.HTTP, Spec: models.MockSpec{
+			HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://api.local/info"},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json"}, Body: body},
+			ReqTimestampMock: reqAt, ResTimestampMock: resAt,
+		}}
+	}
+	mkRaw := func(mock, recBody, liveBody string, reqAt, resAt time.Time) Raw {
+		return RawOf(mkMock(mock, recBody, reqAt, resAt), true).ServedAs(1).ServedLive(RawOf(mkMock(mock, liveBody, reqAt, resAt), true))
+	}
+	ans := func(mock, rec, live string) Earlier {
+		return Earlier{
+			Mock: mock, At: at, Own: true, Payload: oPayload(mock, at),
+			Seen: []Seen{{Side: Response, Leaf: oText("body.note", rec), Live: live}},
+		}
+	}
+	send := func(mock, rec, live string) Earlier { return iSent(mock, at, "body.note", String, rec, live) }
+	in := func(e []Earlier, r []Raw) Input { return iCall("body.at", Number, rNS, fNS, rAt, fAt, win, e, r) }
+
+	a, b := rAt.Add(-3*time.Second), rAt.Add(-2900*time.Millisecond)
+	for _, tc := range []struct {
+		name, mock string
+		e          []Earlier
+		r          []Raw
+	}{
+		{"control: answer changed to a third value", "mock-72", []Earlier{ans("mock-72", "x "+rNS, "x "+xNS)}, nil},
+		{"answer changed to a third value beside a 24h date", "mock-72", []Earlier{ans("mock-72", dayStamp+" "+rNS, dayStamp+" "+xNS)}, nil},
+		{"answer changed to a third value beside a whole-hour Date", "mock-72", []Earlier{ans("mock-72", hourStamp+" "+rNS, hourStamp+" "+xNS)}, nil},
+		{"answer changed to the 24h date alone", "mock-73", []Earlier{ans("mock-73", dayStamp+" "+rNS, dayStamp)}, nil},
+		{"raw answer changed to a third value beside a 24h date", "mock-61", nil, []Raw{mkRaw("mock-61", `{"t":`+rNS+`,"day":"`+dayStamp+`"}`, `{"t":`+xNS+`,"day":"`+dayStamp+`"}`, a, b)}},
+		{"control: send changed to a third value", "mock-70", []Earlier{send("mock-70", "x "+rNS, "x "+xNS)}, nil},
+		{"send changed to a third value beside a 24h date", "mock-70", []Earlier{send("mock-70", dayStamp+" "+rNS, dayStamp+" "+xNS)}, nil},
+		{"send changed to the whole-hour Date alone", "mock-71", []Earlier{send("mock-71", hourStamp+" "+rNS, hourStamp)}, nil},
+	} {
+		oRefused(t, tc.name, oWord(t, Decide(in(tc.e, tc.r)), rNS, fNS), RefusalConflict, tc.mock)
+	}
+
+	// Time-default look-back with real clock reading: changed answer and
+	// changed send beside a 24h date must stay RefusalConflict.
+	lrAt := rBase.Add(10*time.Minute + 300*time.Millisecond)
+	lfAt := rBase.Add(50*time.Minute + 800*time.Millisecond)
+	lr := strconv.FormatInt(lrAt.Add(-2*time.Second-5*time.Millisecond-123456*time.Nanosecond).UnixNano(), 10)
+	lf := strconv.FormatInt(lfAt.Add(-2*time.Second-7*time.Millisecond-654321*time.Nanosecond).UnixNano(), 10)
+	lx := strconv.FormatInt(lrAt.Add(-2*time.Second+31*time.Millisecond).UnixNano(), 10)
+	lat := lrAt.Add(-2900 * time.Millisecond)
+	for _, tc := range []struct {
+		name, mock string
+		e          Earlier
+	}{
+		{"time default look-back, answer changed beside a date", "mock-72", Earlier{Mock: "mock-72", At: lat, Own: true, Payload: oPayload("mock-72", lat), Seen: []Seen{{Side: Response, Leaf: oText("body.note", dayStamp+" "+lr), Live: dayStamp + " " + lx}}}},
+		{"time default look-back, send changed beside a date", "mock-70", iSent("mock-70", lat, "body.note", String, dayStamp+" "+lr, dayStamp+" "+lx)},
+	} {
+		lb := iCall("body.filter.dirtyAt.$lte", Number, lr, lf, lrAt, lfAt, iWin(lrAt, lfAt, 2500*time.Millisecond), []Earlier{tc.e}, nil)
+		lb.TimeForm = true
+		oRefused(t, tc.name, oWord(t, Decide(lb), lr, lf), RefusalConflict, tc.mock)
+	}
+
+	// Client test whose value falls outside the call's own window but inside the
+	// window since the test began (sinceBegin): unchanged raw or answer holding
+	// exact R beside a coarser stamp must stay RefusalConflict.
+	cR, cF := rAt.Add(800*time.Millisecond), fAt.Add(1400*time.Millisecond)
+	wSince := &Window{
+		Rec: Span{From: cR.Add(-50 * time.Millisecond), To: cR, Began: rAt.Add(-5 * time.Second)},
+		F:   Span{From: cF.Add(-50 * time.Millisecond), To: cF, Began: fAt.Add(-5 * time.Second)},
+	}
+	ca, cb := cR.Add(-3*time.Second), cR.Add(-2900*time.Millisecond)
+	cat := cR.Add(-200 * time.Millisecond)
+	for _, tc := range []struct {
+		name, mock string
+		e          []Earlier
+		r          []Raw
+	}{
+		{"client test since begin, control: raw exact R", "mock-60", nil, []Raw{mkRaw("mock-60", `{"t":`+rNS+`}`, `{"t":`+rNS+`}`, ca, cb)}},
+		{"client test since begin, raw exact R beside a 24h date", "mock-60", nil, []Raw{mkRaw("mock-60", `{"t":`+rNS+`,"day":"`+dayStamp+`"}`, `{"t":`+rNS+`,"day":"`+dayStamp+`"}`, ca, cb)}},
+		{"client test since begin, answer exact R beside a whole-hour Date", "mock-50", []Earlier{{Mock: "mock-50", At: cat, Own: true, Payload: oPayload("mock-50", cat), Seen: []Seen{{Side: Response, Leaf: oText("body.note", hourStamp+" "+rNS), Live: hourStamp + " " + rNS}}}}, nil},
+	} {
+		ci := iCall("body.at", Number, rNS, fNS, cR, cF, wSince, tc.e, tc.r)
+		ci.Drifts = oClientDrifts()
+		oRefused(t, tc.name, oWord(t, Decide(ci), rNS, fNS), RefusalConflict, tc.mock)
 	}
 }
