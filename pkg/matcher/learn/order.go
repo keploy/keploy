@@ -447,6 +447,11 @@ func (dc *decider) leafText(path string, at variables.Address, rec, live string)
 		return dc.movedInAForm(rds)
 	})
 	dc.unchecked = sync.OnceValue(func() string { return dc.dr.ofIn(rec, live, dc.in.Window, dc.in.At).unparsed })
+	if len(at.Steps) == 0 {
+		if d, ok := dc.wholeJWT(path, bare, rec, live); ok {
+			return []Decision{d}
+		}
+	}
 	for _, rd := range rds {
 		if len(between.Separators) == 0 {
 			between = rd
@@ -827,6 +832,107 @@ func (dc *decider) signature(path string, bare variables.Address, rec, live stri
 	}
 	whole := readWord{At: rd.At, Rec: rd.Rec, Live: rd.Live, Tokens: []wholeToken{{Kind: tokenB64, Rec: rd.Rec, Live: rd.Live}}}
 	return []Decision{dc.word(path, bare, rec, live, rd.Rec, whole, false, nil)}, false
+}
+
+// wholeJWT decides a drifted bare leaf holding a signed JWT in both runs when
+// the exact same whole signed JWT appeared earlier on a non-client call in
+// scope (for example, minted on one call and echoed verbatim in a later
+// query). Provenance is proved fail-closed via dc.word on the JWT's signature
+// so conflict, unknown, another-scope, and unread checks all run untouched;
+// only when the signature binds to a non-client earlier leaf that holds the
+// exact byte-identical whole JWT in both runs (at a whole leaf with no steps
+// or word index) and no declared source rule targets this field or any of its
+// JWT claims does the leaf bind whole there. Otherwise ok is false and
+// leafText falls through to normal per-claim splitting.
+func (dc *decider) wholeJWT(path string, bare variables.Address, rec, live string) (Decision, bool) {
+	if len(bare.Steps) > 0 {
+		return Decision{}, false
+	}
+	_, rc, okR := jwtClaims(rec)
+	_, lc, okL := jwtClaims(live)
+	if !okR || !okL {
+		return Decision{}, false
+	}
+	sp, okSig := jwtSigSpan(rec, live)
+	if !okSig || len(sp.Parts) != 1 {
+		return Decision{}, false
+	}
+	sigRec, sigLive := sp.Parts[0].Rec, sp.Parts[0].Live
+	if !variables.SignatureForm(sigRec, sigLive) {
+		return Decision{}, false
+	}
+	if dc.in.Source != nil {
+		if _, ok := dc.in.Source(path); ok {
+			return Decision{}, false
+		}
+		for name := range rc {
+			if _, ok := dc.in.Source(path + "|" + string(variables.JWTClaim(name))); ok {
+				return Decision{}, false
+			}
+		}
+		for name := range lc {
+			if _, ok := dc.in.Source(path + "|" + string(variables.JWTClaim(name))); ok {
+				return Decision{}, false
+			}
+		}
+	}
+	// Fast pre-check: avoid invoking dc.word unless at least one earlier leaf
+	// holds the exact whole JWT in both runs.
+	hasCandidate := false
+	for i := range dc.ps {
+		p := dc.ps[i]
+		if p.raw == 0 && p.leaf.Path != "" && p.leaf.Value == rec && p.live == live {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return Decision{}, false
+	}
+	sigAt := variables.Address{Place: bare.Place, Steps: []variables.Step{variables.StepJWTSig}, Word: -1}
+	whole := readWord{At: sigAt, Rec: sigRec, Live: sigLive, Tokens: []wholeToken{{Kind: tokenB64, Rec: sigRec, Live: sigLive}}}
+	sigD := dc.word(path, bare, rec, live, sigRec, whole, false, nil)
+	if sigD.Outcome != OutcomeValue || sigD.From.Client {
+		return Decision{}, false
+	}
+	var src *evPlace
+	var fromAt variables.Address
+	for i := range dc.ps {
+		p := dc.ps[i]
+		if p.mock != sigD.From.Mock || p.path != sigD.From.Path || p.side != sigD.From.Side {
+			continue
+		}
+		if p.raw > 0 || p.leaf.Path == "" {
+			continue
+		}
+		q := placedFor(p, rec)
+		if q.state != stateBefore || (!dc.allScope && q.otherTest) || q.same() {
+			continue
+		}
+		a := dc.in.AddressOf(q.leaf, q.side == Response)
+		if a.Word >= 0 || len(a.Steps) > 0 || (a.Place.Part == 0 && q.leaf.UnnamedWhy != "") {
+			continue
+		}
+		if q.leaf.Value == rec && q.live == live {
+			src = &q
+			fromAt = a
+			break
+		}
+	}
+	if src == nil {
+		return Decision{}, false
+	}
+	fromAt.Word = -1
+	fromAt.Steps = nil
+	d := dc.learnedWord(path, bare, -1, rec, live, OutcomeValue,
+		"bound to "+src.name+", the earliest place before the call that holds the whole signed JWT in both runs",
+		[]string{src.name}, false)
+	d.From = sigD.From
+	d.From.Live = live
+	d.From.Whole = true
+	d.FromAt = fromAt
+	d.AnsweredAfter = sigD.AnsweredAfter
+	return d, true
 }
 
 // randomToken reports whether rec and live are one value of one generator:
