@@ -1226,14 +1226,31 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 			zap.String("next_step", "fix the mock set so it loads (the error says why), then run again with --on-miss record to capture these calls"))
 		return fmt.Errorf("the %d call(s) captured on miss were not added to the mock set %s: it could not be read to number them: %w", len(captured), name, err)
 	}
+	hooks := m.hooks
+	if hooks == nil {
+		hooks = record.BaseRecordHooks{}
+	}
+	var basePath string
+	if m.config != nil {
+		basePath = m.config.Path
+	}
 	m.mockDB.SetCounterID(highest)
+	insertedDoc := record.NewInsertedMockDoc(ctx, hooks)
 	appended, refused := 0, 0
 	var refusedErr error
 	for _, mk := range captured {
 		if mk == nil {
 			continue
 		}
-		if err := m.mockDB.InsertMock(ctx, mk, name); err != nil {
+		mctx := &record.MockContext{Mock: mk, TestSetID: name}
+		if err := hooks.BeforeMockInsert(ctx, mctx); err != nil {
+			m.logger.Debug("BeforeMockInsert hook failed", zap.Error(err), zap.String("mock", mk.Name))
+		}
+		if mctx.Skip {
+			continue
+		}
+		encoded, encodedFormat, err := insertedDoc.Insert(m.mockDB, mk, name)
+		if err != nil {
 			utils.LogError(m.logger, err, "failed to add a call captured on miss to the mock set; it is not saved",
 				zap.String("mock-set", name),
 				zap.String("next_step", "run again with --on-miss record to capture it"))
@@ -1241,6 +1258,11 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 				refusedErr = err
 			}
 			continue
+		}
+		if err := hooks.AfterMockInsert(ctx, &record.MockContext{
+			Mock: mk, TestSetID: name, Encoded: encoded, EncodedFormat: encodedFormat,
+		}); err != nil {
+			m.logger.Debug("AfterMockInsert hook failed", zap.Error(err), zap.String("mock", mk.Name))
 		}
 		appended++
 	}
@@ -1262,6 +1284,23 @@ func (m *mockService) persistCaptured(ctx context.Context, name string) error {
 			zap.String("mock-set", name), zap.Int("captured", appended),
 			zap.String("next_step", "check the disk the mock set is on (space, permissions), then run again with --on-miss record to capture them"))
 		return errors.Join(notAdded, fmt.Errorf("the %d call(s) captured on miss that the mock set %s was handed were not all written to it: %w", appended, name, err))
+	}
+	// Run the post-record pass (including cross-artifact secret redaction) over
+	// the persisted set before publishing to the store. Fail closed when the
+	// pass fails or reports incomplete redaction so newly captured mocks with
+	// unredacted secrets are never published.
+	if err := record.RunAfterRecordingHook(ctx, m.logger, hooks, &record.RecordingCompleteContext{
+		TestSetID: name,
+		Path:      basePath,
+	}, mockDrainNotice); err != nil {
+		if files, incomplete := record.IsRedactionIncomplete(err); incomplete {
+			m.logger.Error("post-record redaction did not complete; sensitive values may remain in the clear and the mock set will not be published",
+				zap.Error(err), zap.String("mock-set", name), zap.Strings("files", files))
+		} else {
+			m.logger.Warn("AfterRecordingComplete hook failed; skipping publish of mock set",
+				zap.Error(err), zap.String("mock-set", name))
+		}
+		return errors.Join(notAdded, err)
 	}
 	m.logger.Info("appended new dependency calls to the mock set (--on-miss record)",
 		zap.Int("new", appended), zap.String("mock-set", name),
