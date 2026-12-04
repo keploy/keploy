@@ -392,8 +392,8 @@ func (m *Mock) FaultOf() *Fault {
 	if m == nil {
 		return nil
 	}
-	if m.onDisk != nil {
-		return m.onDisk.fault
+	if d := m.onDiskState(); d != nil {
+		return d.fault
 	}
 	return m.Spec.Fault
 }

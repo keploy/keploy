@@ -729,6 +729,9 @@ func estimateDerivedMockBytes(m *models.Mock) int64 {
 	for _, s := range m.Noise {
 		n += int64(len(s)) + 16
 	}
+	for _, s := range m.RedactedList() {
+		n += int64(len(s)) + 16
+	}
 	for k, vals := range m.Spec.ReqBodyNoise {
 		n += int64(len(k)) + 32
 		for _, v := range vals {

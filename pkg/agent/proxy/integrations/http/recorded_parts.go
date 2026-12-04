@@ -103,25 +103,18 @@ func recordedBody(r *models.HTTPReq) []byte {
 	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
 }
 
+// recordedStrictURLMeta returns the recorded request's cached strictURL
+// metadata in a single lookup.
+func recordedStrictURLMeta(m *models.Mock) strictURL {
+	return parsedOf(m).strict
+}
+
 // recordedStrictURL is the recorded request's path and query as the strict
 // comparison reads them (recordedURL), parsed once per recording as
 // recordedParts' are, and shared the same way: read only.
 func recordedStrictURL(m *models.Mock) (string, url.Values) {
 	s := parsedOf(m).strict
 	return s.path, s.query
-}
-
-// recordedStrictEscapedPath returns the recorded request's escaped URL path,
-// cached alongside recordedStrictURL.
-func recordedStrictEscapedPath(m *models.Mock) string {
-	return parsedOf(m).strict.escapedPath
-}
-
-// recordedStrictRawQuery returns the recorded request's raw URL query string
-// and whether it failed url.ParseQuery, cached alongside recordedStrictURL.
-func recordedStrictRawQuery(m *models.Mock) (string, bool) {
-	s := parsedOf(m).strict
-	return s.rawQuery, s.malformedQuery
 }
 
 // parsedOf is m's entry in parsedRecordings, parsed now when it has none or

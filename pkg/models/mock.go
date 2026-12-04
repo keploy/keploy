@@ -258,22 +258,78 @@ type Mock struct {
 	// secret-protection obfuscator.
 	Noise []string `json:"Noise,omitempty" bson:"noise,omitempty" yaml:"noise,omitempty"`
 
-	// spilled lazily loads an elided response (HTTPResp/MongoResponses) at
-	// serve time and carries pre-computed served-body byte length and digest;
-	// set only for spilled mocks by the agent disk store. Unexported so gob
-	// ignores it — never crosses the wire or a recording.
-	spilled *spilledResp
+	// Redacted lists the exact request positions whose values were replaced by
+	// the secret redactor (for example "header.authorization", "url.query.token",
+	// "url.path", "body.password", "body.form.otp",
+	// "rotating.header.x-amz-security-token"). Empty (nil) on recordings made
+	// without redaction or by older agents, so matchers invoke redaction hooks
+	// only on mocks that carry entries here and only at the listed positions.
+	Redacted *RedactedMarks `json:"redacted,omitempty" bson:"redacted,omitempty" yaml:"redacted,omitempty"`
+
+	// disk holds the optional agent-side spilled response state and CLI-side
+	// on-disk payload metadata behind one pointer so Mock stays in its 640-byte
+	// size class. Unexported so gob ignores it — never crosses the wire or a
+	// recording.
+	disk *mockDiskState
 
 	// storedSize is the bytes the agent's disk store keeps the mock in, its
 	// record and its parked response together, set by the store as it reads
 	// the mock (SetStoredSize); 0 where no store read it. Unexported so no
 	// encoder carries it.
 	storedSize int64
+}
 
-	// onDisk is where a replay's read left the mock's payload, set only on
-	// the CLI side (LeavePayloadOnDisk); WithPayload reads it back to send
-	// the mock. Unexported so no encoder carries it.
-	onDisk *payloadOnDisk
+// mockDiskState bundles the unexported spilled-response and on-disk-payload
+// pointers behind one pointer on Mock so Mock stays within the 640-byte size
+// class. Treated as immutable once installed (copy-on-write on mutation) so
+// ShallowCopy and DeepCopy can share the pointer safely without races.
+type mockDiskState struct {
+	spilled *spilledResp
+	onDisk  *payloadOnDisk
+}
+
+func (m *Mock) spilledState() *spilledResp {
+	if m == nil || m.disk == nil {
+		return nil
+	}
+	return m.disk.spilled
+}
+
+func (m *Mock) onDiskState() *payloadOnDisk {
+	if m == nil || m.disk == nil {
+		return nil
+	}
+	return m.disk.onDisk
+}
+
+func (m *Mock) setSpilledState(s *spilledResp) {
+	if m == nil {
+		return
+	}
+	var od *payloadOnDisk
+	if m.disk != nil {
+		od = m.disk.onDisk
+	}
+	if s == nil && od == nil {
+		m.disk = nil
+		return
+	}
+	m.disk = &mockDiskState{spilled: s, onDisk: od}
+}
+
+func (m *Mock) setOnDiskState(od *payloadOnDisk) {
+	if m == nil {
+		return
+	}
+	var s *spilledResp
+	if m.disk != nil {
+		s = m.disk.spilled
+	}
+	if s == nil && od == nil {
+		m.disk = nil
+		return
+	}
+	m.disk = &mockDiskState{spilled: s, onDisk: od}
 }
 
 // Pooled reports whether the replay mock manager has stored m in a pool that
@@ -294,23 +350,24 @@ func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)
 	if m == nil {
 		return
 	}
+	cur := m.spilledState()
 	if fn == nil {
-		if m.spilled == nil || !m.spilled.hasMeta {
-			m.spilled = nil
+		if cur == nil || !cur.hasMeta {
+			m.setSpilledState(nil)
 			return
 		}
-		cp := *m.spilled
+		cp := *cur
 		cp.hydrate = nil
-		m.spilled = &cp
+		m.setSpilledState(&cp)
 		return
 	}
 	next := &spilledResp{hydrate: fn}
-	if m.spilled != nil && m.spilled.hasMeta {
-		next.bytes = m.spilled.bytes
-		next.digest = m.spilled.digest
+	if cur != nil && cur.hasMeta {
+		next.bytes = cur.bytes
+		next.digest = cur.digest
 		next.hasMeta = true
 	}
-	m.spilled = next
+	m.setSpilledState(next)
 }
 
 // SetStoredSize records the bytes the agent's disk store keeps m in: its
@@ -326,7 +383,8 @@ func (m *Mock) StoredSize() int64 { return m.storedSize }
 
 // HasSpilledResponse reports whether the response is elided (needs hydration).
 func (m *Mock) HasSpilledResponse() bool {
-	return m != nil && m.spilled != nil && m.spilled.hydrate != nil
+	s := m.spilledState()
+	return s != nil && s.hydrate != nil
 }
 
 // MarkMessageDelivery records that m carries a broker message delivery
@@ -347,10 +405,11 @@ func (m *Mock) IsAsync() bool { return m.Spec.Async != nil }
 // HydrateResponse loads an elided response into Spec; no-op if not spilled, so
 // serve paths can call it unconditionally before reading the response.
 func (m *Mock) HydrateResponse() error {
-	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
+	s := m.spilledState()
+	if s == nil || s.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := m.spilled.hydrate()
+	httpResp, mongoResp, err := s.hydrate()
 	if err != nil {
 		return err
 	}
@@ -360,14 +419,14 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	if s := m.spilled; s != nil && s.hasMeta {
-		m.spilled = &spilledResp{
+	if s.hasMeta {
+		m.setSpilledState(&spilledResp{
 			bytes:   s.bytes,
 			digest:  s.digest,
 			hasMeta: true,
-		}
+		})
 	} else {
-		m.spilled = nil
+		m.setSpilledState(nil)
 	}
 	return nil
 }
@@ -1448,8 +1507,7 @@ func (m *Mock) DeepCopy() *Mock {
 
 	// Carry the loader and spilled-response metadata so tree copies can still
 	// hydrate their elided response and report its digest.
-	c.spilled = m.spilled
-	c.onDisk = m.onDisk
+	c.disk = m.disk
 	c.storedSize = m.storedSize
 
 	// Where the call came from (proven switch): the copy's own, so a copy
@@ -1470,6 +1528,7 @@ func (m *Mock) DeepCopy() *Mock {
 		c.Noise = make([]string, len(m.Noise))
 		copy(c.Noise, m.Noise)
 	}
+	c.Redacted = m.Redacted.clone()
 
 	// 2. Deep copy the map by creating a new one and copying key-value pairs.
 	if m.Spec.Metadata != nil {

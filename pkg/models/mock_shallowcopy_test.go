@@ -23,10 +23,11 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 		ConnectionID: "c1",
 		SourcePID:    42,
 		Noise:        []string{"x"},
+		Redacted:     &RedactedMarks{Positions: []string{"header.authorization"}},
 		Origin:       &Origin{Clock: "proxy:run-1", Comm: "sqs", Exe: "./sqs"},
 	}
 	m.SetResponseHydrator(func() (*HTTPResp, []MongoResponse, error) { return nil, nil, nil })
-	m.onDisk = &payloadOnDisk{at: PayloadAt{Offset: 5, Length: 9, Name: "m"}}
+	m.setOnDiskState(&payloadOnDisk{at: PayloadAt{Offset: 5, Length: 9, Name: "m"}})
 	m.MarkPooled()
 
 	m.SetStoredSize(4096)
@@ -43,7 +44,7 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 	if !c.HasSpilledResponse() {
 		t.Error("the response hydrator was not carried over")
 	}
-	if c.onDisk != m.onDisk {
+	if c.onDiskState() != m.onDiskState() {
 		t.Error("where the payload was left on disk was not carried over")
 	}
 	if c.StoredSize() != 4096 {
@@ -52,7 +53,7 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 	cv, mv := reflect.ValueOf(*c), reflect.ValueOf(*m)
 	for i := 0; i < cv.NumField(); i++ {
 		switch name := cv.Type().Field(i).Name; name {
-		case "pooled", "spilled", "onDisk", "storedSize": // checked above
+		case "pooled", "disk", "storedSize": // checked above
 		default:
 			if !reflect.DeepEqual(cv.Field(i).Interface(), mv.Field(i).Interface()) {
 				t.Errorf("field %s was not copied", name)

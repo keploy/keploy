@@ -40,8 +40,8 @@ func (m *Mock) cacheMessageDeliveryState() {
 	if m == nil || WindowBound(m.Kind) || m.TestModeInfo.Lifetime != LifetimePerTest || m.IsUndelivered() || m.IsProtocolPhase() {
 		return
 	}
-	if m.onDisk != nil {
-		if m.onDisk.messageDelivery {
+	if d := m.onDiskState(); d != nil {
+		if d.messageDelivery {
 			m.TestModeInfo.messageDeliveryState = deliveryYes
 		}
 		return
@@ -92,8 +92,8 @@ func IsMessageDelivery(m *Mock) bool {
 	if m.TestModeInfo.messageDeliveryState == deliveryNo {
 		return false
 	}
-	if m.onDisk != nil {
-		return m.onDisk.messageDelivery
+	if d := m.onDiskState(); d != nil {
+		return d.messageDelivery
 	}
 	isDeliv, _ := isBuiltInMessageDelivery(m)
 	return isDeliv

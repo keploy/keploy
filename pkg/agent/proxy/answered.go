@@ -179,7 +179,7 @@ func (l *answeredLog) noteAs(mk *models.Mock, at time.Time, background string, s
 		return
 	}
 	keys := models.RequestKeys(mk)
-	redacts := len(mk.Noise) > 0
+	redacts := len(mk.Noise) > 0 || mk.HasRedactions()
 	if len(keys) == 0 && !redacts {
 		return
 	}
@@ -517,6 +517,11 @@ func redactingKeyOf(probe *models.Mock) (redactingKey, bool) {
 	h.word(uint64(len(probe.Noise)))
 	for _, pat := range probe.Noise {
 		h.str(pat)
+	}
+	redacted := probe.RedactedList()
+	h.word(uint64(len(redacted)))
+	for _, pos := range redacted {
+		h.str(pos)
 	}
 	return redactingKey{name: probe.Name, content: h.sum()}, true
 }

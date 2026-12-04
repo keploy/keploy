@@ -25,7 +25,36 @@ func requestPathKeys(m *models.Mock) []string {
 	if !ok {
 		return nil
 	}
+	if m.HasRedactedURLPath() {
+		return []string{pathKey(method, path), idKey(method, path), redactedPathKey(method)}
+	}
 	return []string{pathKey(method, path), idKey(method, path)}
+}
+
+// redactedPathKey is the sentinel key under which pathIndex (and noiseIndexOf)
+// files mocks whose URL path was marked redacted (models.RedactedURLPath).
+func redactedPathKey(method string) string {
+	return "r" + method
+}
+
+// storeHasKey reports whether either the per-test or session store holds at
+// least one mock under key in ix, stopping after the first hit.
+func storeHasKey(pr integrations.PerTestKeyRanger, sr integrations.SessionKeyReader, ix *integrations.MockIndex, key string) bool {
+	found := false
+	peek := func(*models.Mock) bool {
+		found = true
+		return false
+	}
+	if err := pr.RangePerTestMocksWithKey(ix, key, peek); err != nil {
+		return true
+	}
+	if found {
+		return true
+	}
+	if err := sr.RangeSessionMocksWithKey(ix, key, peek); err != nil {
+		return true
+	}
+	return found
 }
 
 // indexedRequest is the method and recorded path of m, an HTTP recording;
@@ -100,6 +129,9 @@ func noiseIndexOf(logger *zap.Logger, urlNoise []string) *integrations.MockIndex
 		if !ok {
 			return nil
 		}
+		if m.HasRedactedURLPath() {
+			return []string{pathKey(method, maskURLNoise(path, res)), redactedPathKey(method)}
+		}
 		return []string{pathKey(method, maskURLNoise(path, res))}
 	}}
 	noiseIndexes.m[cfg] = ix
@@ -133,11 +165,6 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	if provenswitch.On() || integrations.ExactServing(mockDb) {
 		return laxRead{}, nil, false
 	}
-	if loadHTTPRedactionHooks() != nil {
-		if _, ok := redactedLivePath(liveEscapedPath(input.url)); ok {
-			return laxRead{}, nil, false
-		}
-	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
 		return laxRead{}, nil, false
 	}
@@ -147,6 +174,18 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	}
 	sr, ok := mockDb.(integrations.SessionKeyReader)
 	if !ok {
+		return laxRead{}, nil, false
+	}
+	method, path := input.method, input.url.Path
+	ix, key := pathIndex, pathKey(method, path)
+	if len(urlNoise) > 0 {
+		ix, key = noiseIndexOf(h.Logger, urlNoise), pathKey(method, maskURLNoise(path, compileURLNoise(h.Logger, urlNoise)))
+	}
+	// If redaction hooks are active and the store holds any mock marked with
+	// models.RedactedURLPath for this method, fall back to the full pool so
+	// SchemaMatch can match its redacted URL path. Pools with no path-redacted
+	// mocks see an empty sentinel bucket in O(1) with zero hook calls.
+	if loadHTTPRedactionHooks() != nil && storeHasKey(pr, sr, ix, redactedPathKey(method)) {
 		return laxRead{}, nil, false
 	}
 	readRaw := func(ix *integrations.MockIndex, key string) ([]*models.Mock, []*models.Mock, error) {
@@ -172,11 +211,6 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 			return nil, nil, err
 		}
 		return filterHTTPPrimary(live), perTest, nil
-	}
-	method, path := input.method, input.url.Path
-	ix, key := pathIndex, pathKey(method, path)
-	if len(urlNoise) > 0 {
-		ix, key = noiseIndexOf(h.Logger, urlNoise), pathKey(method, maskURLNoise(path, compileURLNoise(h.Logger, urlNoise)))
 	}
 	livePass1, perTest, err := readRaw(ix, key)
 	if err != nil {

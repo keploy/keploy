@@ -432,3 +432,26 @@ func TestASpentBackgroundRecordingThatRedactedIsKeptApart(t *testing.T) {
 		t.Fatalf("kept %q (complete %v); want mock-w,mock-p, complete", names, complete)
 	}
 }
+
+func TestAnsweredRedactingTracksExplicitRedactedMarks(t *testing.T) {
+	byURL(t)
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+
+	a := redactingRecording("mock-r", models.HTTP, "/login", `{"password":"red"}`, false)
+	a.SetRedacted([]string{"body.password"})
+	b := redactingRecording("mock-r", models.HTTP, "/login", `{"password":"red"}`, false)
+	b.SetRedacted([]string{"body.password", "header.authorization"})
+	plain := redactingRecording("mock-plain", models.HTTP, "/plain", `{}`, false)
+
+	// Noting a twice deduplicates; noting b with a different Redacted list keeps both.
+	mm.noteAnswered(*a)
+	mm.noteAnswered(*a)
+	mm.noteAnswered(*b)
+	mm.noteAnswered(*plain)
+
+	got, complete := mm.AnsweredRedacting(models.HTTP)
+	if !complete || len(got) != 2 {
+		t.Fatalf("AnsweredRedacting = %d entries (complete %v); want 2 distinct entries", len(got), complete)
+	}
+}

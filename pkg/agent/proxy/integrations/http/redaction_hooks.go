@@ -22,13 +22,15 @@ type JSONPathStep struct {
 // live request body per candidate.
 type LiveBodyMatcher interface {
 	// Match reports whether mock's recorded request body matches the prepared
-	// live request body under redaction.
+	// live request body under redaction. Callers only invoke Match on mocks
+	// where mock.HasRedactedBody() is true.
 	Match(mock *models.Mock) bool
 }
 
 // StrictBodyMatcher assists strict structural body diffing when HTTP redaction
 // hooks are registered, keeping pre-redacted/decoded live body state across
-// leaf and field comparisons of a candidate.
+// leaf and field comparisons of a candidate. Callers only construct and invoke
+// it on mocks carrying explicit body redaction marks in Mock.Redacted.
 type StrictBodyMatcher interface {
 	// WholeBodyMatches reports whether the entire live body matches the
 	// recorded body after redaction (fast path before structural diffing, or
@@ -54,50 +56,74 @@ type StrictBodyMatcher interface {
 // headers, and request bodies).
 //
 // Open-source builds leave this nil, incurring zero allocations and zero extra
-// work on the matching hot path.
+// work on the matching hot path. Even when registered, callers ONLY invoke
+// these hooks on mocks carrying the matching explicit position mark in
+// Mock.Redacted — unmarked mocks (redaction off or legacy recordings) never
+// trigger any hook call.
 //
 // Implementations must be deterministic, cheap, safe for concurrent use without
 // locks held by the matcher, and must not call back into the matcher.
 type HTTPRedactionHooks interface {
 	// RedactURLPath returns the redacted escaped path for liveEscapedPath,
-	// or ("", false) when unchanged or refused.
+	// or ("", false) when unchanged or refused. Callers only invoke this when
+	// a candidate mock carries models.RedactedURLPath.
 	RedactURLPath(liveEscapedPath string) (string, bool)
 
 	// PreferHeaderMatches narrows a multi-candidate set in lax mode when one
 	// or more candidates match the live request's redacted header values.
-	// Returns candidates unchanged when no narrowing applies.
+	// Returns candidates unchanged when no narrowing applies. Callers only
+	// invoke this when at least one candidate carries a redacted header mark.
 	PreferHeaderMatches(live http.Header, candidates []*models.Mock) []*models.Mock
 
 	// HeaderValueMatches reports whether a differing recorded header value
 	// recVal under lowercased header name matches liveVal via redaction.
-	// recIsNoise reports whether recVal is listed in the recording's Mock.Noise.
+	// recIsNoise reports whether recVal is listed in the recording's Mock.Noise
+	// or marked redacted. Callers only invoke this when the candidate mock
+	// carries a matching header mark in Mock.Redacted.
 	HeaderValueMatches(name, recVal, liveVal string, recIsNoise bool) bool
 
 	// QueryParamMatches reports whether a differing single recorded query
 	// parameter value recVal under name matches liveVal via redaction.
-	// liveQuery must not be mutated.
+	// liveQuery must not be mutated. Callers only invoke this when the
+	// candidate mock carries a matching query mark in Mock.Redacted.
 	QueryParamMatches(liveQuery url.Values, name, recVal, liveVal string, mockNoise []string) bool
 
 	// QueryValuesMatch reports whether multi-valued recorded query parameter
 	// values recVals match liveVals one-to-one under name. mask, when non-nil,
 	// normalizes values with URL noise patterns before raw-edge comparison.
+	// Callers only invoke this when the candidate mock carries a matching
+	// query mark in Mock.Redacted.
 	QueryValuesMatch(liveQuery url.Values, name string, recVals, liveVals []string, mask func(string) string, mockNoise []string) bool
 
 	// MalformedRawQueryMatches compares two raw query strings where at least
 	// one failed url.ParseQuery (for example, unescaped "%" or ";" separators).
+	// Callers only invoke this when the candidate mock carries
+	// models.RedactedURLRawQuery.
 	MalformedRawQueryMatches(recRaw, liveRaw string, liveQuery url.Values, mockNoise []string) bool
 
 	// NewLiveBodyMatcher prepares per-request state once outside the candidate
 	// loop for lax exact-body matching. Returning nil disables redacted body
-	// matching for this request.
+	// matching for this request. Callers only invoke this when no raw
+	// byte-equal match exists and at least one candidate carries a body mark
+	// in Mock.Redacted.
 	NewLiveBodyMatcher(liveCT string, liveBody []byte) LiveBodyMatcher
 
-	// LivePrintBypass reports whether strict mode's body-fingerprint bucket
-	// lookup must be bypassed for (liveCT, liveBody).
-	LivePrintBypass(liveCT string, liveBody []byte) bool
+	// RedactBodyForPrint returns the redacted form of liveBody suitable for
+	// strict body-fingerprint lookup, or ("", false) when unchanged or
+	// inapplicable. Callers only invoke this lazily (at most once per request)
+	// when a body bucket contains at least one mock with HasRedactedBody().
+	RedactBodyForPrint(contentType string, liveBody []byte) (string, bool)
+
+	// IsRotatingValue reports whether liveVal at position pos (for example
+	// "header.x-amz-security-token", "body.token", "body.form.WebIdentityToken")
+	// is a structurally valid rotating credential value. Callers only invoke
+	// this when the candidate mock explicitly marks pos as rotating in
+	// Mock.Redacted.
+	IsRotatingValue(pos, liveVal string) bool
 
 	// NewStrictBodyMatcher prepares per-comparison state for strict body
-	// diffing of a recorded body against a live body.
+	// diffing of a recorded body against a live body. Callers only invoke this
+	// when the candidate mock carries a body mark in Mock.Redacted.
 	NewStrictBodyMatcher(recCT, liveCT string, recBody, liveBody []byte, mockNoise []string) StrictBodyMatcher
 }
 
@@ -119,6 +145,33 @@ func loadHTTPRedactionHooks() HTTPRedactionHooks {
 		return nil
 	}
 	return *p
+}
+
+func hasAnyRedacted(mocks []*models.Mock) bool {
+	for _, m := range mocks {
+		if m.HasRedactions() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyRedactedHeader(mocks []*models.Mock) bool {
+	for _, m := range mocks {
+		if m.HasAnyRedactedHeader() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyRedactedBody(mocks []*models.Mock) bool {
+	for _, m := range mocks {
+		if m.HasRedactedBody() {
+			return true
+		}
+	}
+	return false
 }
 
 func liveEscapedPath(u *url.URL) string {
@@ -157,12 +210,15 @@ func redactedLivePath(liveEscapedPath string) (string, bool) {
 	return red, true
 }
 
-func samePathOrRedacted(mockURL, liveURL *url.URL) bool {
+func samePathOrRedactedForMock(m *models.Mock, mockURL, liveURL *url.URL) bool {
 	if mockURL == nil || liveURL == nil {
 		return mockURL == liveURL
 	}
 	if mockURL.Path == liveURL.Path {
 		return true
+	}
+	if !m.HasRedactedURLPath() {
+		return false
 	}
 	redEsc, ok := redactedLivePath(liveURL.EscapedPath())
 	if !ok {

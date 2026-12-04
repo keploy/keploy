@@ -25,12 +25,12 @@ func (m *Mock) SetSpilled(fn func() (*HTTPResp, []MongoResponse, error), size in
 	if m == nil {
 		return
 	}
-	m.spilled = &spilledResp{
+	m.setSpilledState(&spilledResp{
 		hydrate: fn,
 		bytes:   size,
 		digest:  digest,
 		hasMeta: true,
-	}
+	})
 }
 
 // SetResponseDigest records the recorded response body byte length and SHA-256
@@ -45,20 +45,21 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 		digest:  digest,
 		hasMeta: true,
 	}
-	if m.spilled != nil {
-		next.hydrate = m.spilled.hydrate
+	if cur := m.spilledState(); cur != nil {
+		next.hydrate = cur.hydrate
 	}
-	m.spilled = next
+	m.setSpilledState(next)
 }
 
 // ResponseDigest returns the pre-computed recorded response body byte length
 // and SHA-256 digest attached before disk spill, if present, without hydrating
 // or hashing on the serve path. Pre-computed metadata survives HydrateResponse.
 func (m *Mock) ResponseDigest() (int64, [32]byte, bool) {
-	if m == nil || m.spilled == nil || !m.spilled.hasMeta {
+	s := m.spilledState()
+	if s == nil || !s.hasMeta {
 		return 0, [32]byte{}, false
 	}
-	return m.spilled.bytes, m.spilled.digest, true
+	return s.bytes, s.digest, true
 }
 
 // RecordedResponseBytes returns the recorded response body byte length of m
@@ -70,8 +71,8 @@ func RecordedResponseBytes(m *Mock) (int64, bool) {
 	if m == nil {
 		return 0, false
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
-		return m.spilled.bytes, true
+	if s := m.spilledState(); s != nil && s.hasMeta {
+		return s.bytes, true
 	}
 	switch {
 	case m.Spec.HTTPResp != nil:
@@ -157,8 +158,8 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 	if m == nil {
 		return 0, sha256.Sum256(nil)
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
-		return m.spilled.bytes, m.spilled.digest
+	if s := m.spilledState(); s != nil && s.hasMeta {
+		return s.bytes, s.digest
 	}
 
 	h := sha256.New()

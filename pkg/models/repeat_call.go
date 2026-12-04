@@ -436,8 +436,8 @@ func (m *Mock) RequestFingerprint() string {
 	if m == nil {
 		return ""
 	}
-	if m.onDisk != nil {
-		return m.onDisk.fingerprint
+	if d := m.onDiskState(); d != nil {
+		return d.fingerprint
 	}
 	return requestFingerprint(m)
 }

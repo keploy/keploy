@@ -218,7 +218,8 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		Async:            m.Spec.Async,
 	}
 	m.Noise = nil
-	m.onDisk = d
+	m.Redacted = nil
+	m.setOnDiskState(d)
 }
 
 // maxKeptDisplay is the longest summary or target (MockSummaryFromSpec,
@@ -246,7 +247,7 @@ func (d *payloadOnDisk) display(m *Mock, of func(*Mock) string, unknown string) 
 		return unknown
 	}
 	c := *m
-	c.onDisk = nil
+	c.setOnDiskState(nil)
 	c.Spec = read.Spec
 	return of(&c)
 }
@@ -272,7 +273,7 @@ func (m *Mock) OnDiskView() *OnDiskView {
 	if !m.PayloadOnDisk() {
 		return nil
 	}
-	return &OnDiskView{name: m.Name, kind: m.Kind, recordedAt: m.Spec.ReqTimestampMock, lifetime: m.TestModeInfo.Lifetime, d: m.onDisk}
+	return &OnDiskView{name: m.Name, kind: m.Kind, recordedAt: m.Spec.ReqTimestampMock, lifetime: m.TestModeInfo.Lifetime, d: m.onDiskState()}
 }
 
 // skeleton is the mock the view is of, as display reads it: its name and
@@ -326,10 +327,9 @@ func (m *Mock) IndexEntryFrom(src PayloadSource) *Mock {
 	}
 	c := *m
 	c.pooled = false
-	c.spilled = nil
-	d := *m.onDisk
+	d := *m.onDiskState()
 	d.src = src
-	c.onDisk = &d
+	c.disk = &mockDiskState{onDisk: &d}
 	if m.Spec.Metadata != nil {
 		c.Spec.Metadata = maps.Clone(m.Spec.Metadata)
 	}
@@ -360,7 +360,8 @@ func (m *Mock) IndexEntryBytes() int64 {
 		}
 		return len(s) + 8
 	}
-	n := int(unsafe.Sizeof(*m)) + int(unsafe.Sizeof(*m.onDisk))
+	d := m.onDiskState()
+	n := int(unsafe.Sizeof(*m)) + int(unsafe.Sizeof(*m.disk)) + int(unsafe.Sizeof(*d))
 	n += str(string(m.Version)) + str(m.Name) + str(string(m.Kind)) + str(m.ConnectionID) + str(m.Start) + str(m.StartRef)
 	if md := m.Spec.Metadata; md != nil {
 		n += 48 + max(1, (len(md)+6)/7)*(8+8*slot)
@@ -374,7 +375,6 @@ func (m *Mock) IndexEntryBytes() int64 {
 	if o := m.Origin; o != nil {
 		n += int(unsafe.Sizeof(*o)) + str(o.Clock) + str(o.Comm) + str(o.Exe)
 	}
-	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
 	n += str(d.summary) + str(d.target) + str(d.fingerprint)
 	if f := d.fault; f != nil {
@@ -398,15 +398,16 @@ func (m *Mock) IndexEntryBytes() int64 {
 // PayloadOnDisk reports whether m's payload was left on disk
 // (LeavePayloadOnDisk): m is not the mock as recorded until WithPayload reads
 // it back.
-func (m *Mock) PayloadOnDisk() bool { return m != nil && m.onDisk != nil }
+func (m *Mock) PayloadOnDisk() bool { return m.onDiskState() != nil }
 
 // PayloadDiskBytes returns the on-disk document length in bytes when m's
 // payload was left on disk, or 0 if m is already in memory.
 func (m *Mock) PayloadDiskBytes() int {
-	if !m.PayloadOnDisk() {
+	d := m.onDiskState()
+	if d == nil {
 		return 0
 	}
-	return m.onDisk.at.Length
+	return d.at.Length
 }
 
 // WithPayload is the mock to send: m itself when its payload is in memory,
@@ -414,18 +415,19 @@ func (m *Mock) PayloadDiskBytes() int {
 // source's mutator. The copy is to be sent and dropped: m keeps its payload on
 // disk, so holding m holds no payload.
 func (m *Mock) WithPayload(ctx context.Context) (*Mock, error) {
-	if !m.PayloadOnDisk() {
+	d := m.onDiskState()
+	if d == nil {
 		return m, nil
 	}
-	d := m.onDisk
 	read, err := d.src.LoadPayload(ctx, d.at)
 	if err != nil {
 		return nil, err
 	}
 	c := m.ShallowCopy()
-	c.onDisk = nil
+	c.setOnDiskState(nil)
 	c.Spec = read.Spec
 	c.Noise = read.Noise
+	c.Redacted = read.Redacted
 	if err := MutatePayload(ctx, c, d.src.PayloadMutator()); err != nil {
 		return nil, err
 	}
@@ -459,7 +461,7 @@ func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
 			continue
 		}
 		readBack++
-		d := m.onDisk
+		d := m.onDiskState()
 		gi := -1
 		for k := range groups {
 			if groups[k].src == d.src {
@@ -500,9 +502,10 @@ func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
 		groupCopies := make([]*Mock, len(g.indices))
 		for j, idx := range g.indices {
 			c := mocks[idx].ShallowCopy()
-			c.onDisk = nil
+			c.setOnDiskState(nil)
 			c.Spec = loaded[j].Spec
 			c.Noise = loaded[j].Noise
+			c.Redacted = loaded[j].Redacted
 			groupCopies[j] = c
 			out[idx] = c
 		}

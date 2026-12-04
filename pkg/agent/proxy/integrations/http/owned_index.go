@@ -115,10 +115,11 @@ func ownedLive(sr integrations.SharedReads, key learnIndexKey, view uint64, at [
 // the first call that reads it so: a test that owns many recordings of one
 // path costs a call what one that owns few does too.
 type strictOwned struct {
-	byKey  map[string][]int
-	byURL  map[string][]int
-	vars   []int
-	bodies *bodyFilings
+	byKey           map[string][]int
+	byURL           map[string][]int
+	vars            []int
+	bodies          *bodyFilings
+	hasRedactedPath bool
 }
 
 func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
@@ -133,6 +134,9 @@ func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 		}
 		if m.Spec.HTTPReq == nil {
 			continue
+		}
+		if m.HasRedactedURLPath() {
+			ix.hasRedactedPath = true
 		}
 		if learnsURL(m) {
 			method := string(m.Spec.HTTPReq.Method)
@@ -149,7 +153,7 @@ func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 // may be, in the list's order, then those that declare variables.
 func (ix *strictOwned) at(s strictSieve) []int {
 	exact := ix.byKey[s.method+" "+s.masked]
-	if s.redactedOK && s.redactedMasked != s.masked {
+	if ix.hasRedactedPath && s.ensureRedactedPath() && s.redactedMasked != s.masked {
 		if red := ix.byKey[s.method+" "+s.redactedMasked]; len(red) > 0 {
 			exact = append(append(make([]int, 0, len(exact)+len(red)), exact...), red...)
 			slices.Sort(exact)
@@ -158,14 +162,25 @@ func (ix *strictOwned) at(s strictSieve) []int {
 	return ix.join(exact, ix.byURL[s.method])
 }
 
-func (ix *strictOwned) atBodyForKey(ctx context.Context, key string, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+func (ix *strictOwned) atBodyForKey(ctx context.Context, key string, owned []*models.Mock, body *strictBodyLookup) ([]int, error) {
 	exact := ix.byKey[key]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(owned[p]) })
+	if body.printed && len(exact) > 0 {
+		b, err := ix.bodies.fileMarked(
+			ctx,
+			key,
+			exact,
+			func(p int) (uint64, bool) { return plainPrint(owned[p]) },
+			func(p int) bool { return owned[p].HasRedactedBody() },
+		)
 		if err != nil {
 			return nil, err
 		}
-		exact = b.of(body)
+		if b.hasRedactedBody {
+			redSum, rOK := body.redactedPrint()
+			exact = b.ofWithRedacted(body.sum, redSum, rOK)
+		} else {
+			exact = b.of(body.sum)
+		}
 	}
 	return exact, nil
 }
@@ -174,13 +189,13 @@ func (ix *strictOwned) atBodyForKey(ctx context.Context, key string, owned []*mo
 // (livePrint): of its method and masked path, only the recordings of that
 // print and those whose body does not compare plainly (plainPrint), of the
 // view's list owned, which the index is of.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
-	exact, err := ix.atBodyForKey(ctx, s.method+" "+s.masked, owned, body, printed)
+func (ix *strictOwned) atBody(ctx context.Context, s *strictSieve, owned []*models.Mock, body *strictBodyLookup) ([]int, error) {
+	exact, err := ix.atBodyForKey(ctx, s.method+" "+s.masked, owned, body)
 	if err != nil {
 		return nil, err
 	}
-	if s.redactedOK && s.redactedMasked != s.masked {
-		red, err := ix.atBodyForKey(ctx, s.method+" "+s.redactedMasked, owned, body, printed)
+	if ix.hasRedactedPath && s.ensureRedactedPath() && s.redactedMasked != s.masked {
+		red, err := ix.atBodyForKey(ctx, s.method+" "+s.redactedMasked, owned, body)
 		if err != nil {
 			return nil, err
 		}

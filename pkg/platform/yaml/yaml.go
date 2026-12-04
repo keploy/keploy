@@ -58,6 +58,7 @@ type NetworkTrafficDoc struct {
 	// kept out of the per-kind spec's parser Metadata. See models.AsyncMeta.
 	Async        *models.AsyncMeta   `json:"async,omitempty" yaml:"async,omitempty"`
 	Noise        *DocNoise           `json:"noise,omitempty" yaml:"noise,omitempty"`
+	Redacted     []string            `json:"redacted,omitempty" yaml:"redacted,omitempty"`
 	LastUpdated  *models.LastUpdated `json:"last_updated,omitempty" yaml:"last_updated,omitempty"`
 	Curl         string              `json:"curl" yaml:"curl,omitempty"`
 	ConnectionID string              `json:"connectionId" yaml:"connectionId,omitempty"`

@@ -108,8 +108,8 @@ func (m *Mock) IsAuthored() bool {
 	if m == nil {
 		return false
 	}
-	if m.onDisk != nil {
-		return m.onDisk.authored
+	if d := m.onDiskState(); d != nil {
+		return d.authored
 	}
 	return m.Spec.Authored != nil
 }
@@ -125,8 +125,8 @@ func (m *Mock) Replaces() string {
 	if m == nil {
 		return ""
 	}
-	if m.onDisk != nil {
-		return m.onDisk.replaces
+	if d := m.onDiskState(); d != nil {
+		return d.replaces
 	}
 	return m.Spec.Authored.replaces()
 }

@@ -604,8 +604,8 @@ func (m *Mock) httpPassThrough() *httpPassThroughMeta {
 	if m == nil || m.Kind != HTTP {
 		return nil
 	}
-	if m.PayloadOnDisk() {
-		return m.onDisk.httpPassThrough
+	if d := m.onDiskState(); d != nil {
+		return d.httpPassThrough
 	}
 	return extractHTTPPassThrough(m)
 }

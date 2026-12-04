@@ -70,15 +70,24 @@ func strictKeys(m *models.Mock, n strictNoise) []string {
 	if sum, ok := plainPrint(m); ok {
 		body = strictPrintKey(k, sum)
 	}
-	return []string{strictMethodKey(method), strictPathKey(k), body}
+	keys := []string{strictMethodKey(method), strictPathKey(k), body}
+	if m.HasRedactedURLPath() {
+		keys = append(keys, strictRedactedPathKey(method))
+	}
+	if m.HasRedactedBody() {
+		keys = append(keys, strictRedactedBodyKey(k))
+	}
+	return keys
 }
 
 // The keys of strictKeyIndexOf: each kind begins with a letter of its own,
 // and a method holds no space, so no two kinds, methods or paths share one.
 const strictVarsKey = "v"
 
-func strictWildKey(method string) string   { return "w" + method }
-func strictMethodKey(method string) string { return "m" + method }
+func strictWildKey(method string) string         { return "w" + method }
+func strictMethodKey(method string) string       { return "m" + method }
+func strictRedactedPathKey(method string) string { return "r" + method }
+func strictRedactedBodyKey(k string) string      { return "c" + k }
 
 // strictPathKey is the key of the recordings of the strict key k (strictKey:
 // a method and a masked path).
@@ -163,18 +172,27 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 	}
 	sieve := newStrictSieve(input, n)
 	key := sieve.method + " " + sieve.masked
-	sum, printed := livePrint(mockDb, n, input.header.Get("Content-Type"), input.body)
-	keys := make([]string, 0, 5)
+	sum, printed := livePrint(mockDb, n, input.body)
+	hooks := loadHTTPRedactionHooks()
+	body := strictBodyLookup{sum: sum, printed: printed, liveCT: input.header.Get("Content-Type"), liveBody: input.body}
+	keys := make([]string, 0, 7)
 	appendPathKeys := func(k string) {
 		if printed {
 			keys = append(keys, strictPrintKey(k, sum), strictUnprintedKey(k))
+			if hooks != nil && storeHasKey(pr, sr, ix, strictRedactedBodyKey(k)) {
+				if redSum, rOK := body.redactedPrint(); rOK && redSum != sum {
+					keys = append(keys, strictPrintKey(k, redSum))
+				}
+			}
 		} else {
 			keys = append(keys, strictPathKey(k))
 		}
 	}
 	appendPathKeys(key)
-	if sieve.redactedOK && sieve.redactedMasked != sieve.masked {
-		appendPathKeys(sieve.method + " " + sieve.redactedMasked)
+	if hooks != nil && storeHasKey(pr, sr, ix, strictRedactedPathKey(sieve.method)) {
+		if sieve.ensureRedactedPath() && sieve.redactedMasked != sieve.masked {
+			appendPathKeys(sieve.method + " " + sieve.redactedMasked)
+		}
 	}
 	keys = append(keys, strictWildKey(sieve.method))
 	vars, ok := read(strictVarsKey)

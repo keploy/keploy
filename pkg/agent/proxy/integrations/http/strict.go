@@ -271,6 +271,12 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	// When multiple candidates fit and at least one carries explicit redaction
+	// marks, stably prefer exact matches (0 redaction/rotating excuses used)
+	// over redacted/rotating matches without narrowing stateful cursor groups.
+	if len(fits) > 1 && hasAnyRedacted(fits) {
+		fits = preferExactStrictFits(ctx, input, live, fits, n)
+	}
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
@@ -359,10 +365,10 @@ type strictSieve struct {
 	// masked is the live path, keploy.yml's url noise masked, as pathDiffs
 	// splits it.
 	masked string
-	// redacted is the live path after a registered URLPathRedaction hook
-	// (decoded to match recordedStrictURL / strictKey), with redactedEscaped
-	// its escaped form and redactedMasked its url-noise-masked form when
-	// redactedOK is true.
+	// redacted is computed lazily (ensureRedactedPath) at most once per
+	// request, ONLY when a candidate mock or index carries
+	// models.RedactedURLPath.
+	redactedChecked bool
 	redacted        string
 	redactedEscaped string
 	redactedMasked  string
@@ -377,34 +383,66 @@ func newStrictSieve(input *req, n strictNoise) strictSieve {
 		s.escapedPath = input.url.EscapedPath()
 	}
 	s.masked = strings.TrimPrefix(maskURLNoise(s.path, n.url), "/")
+	return s
+}
+
+func (s *strictSieve) ensureRedactedPath() bool {
+	if s.redactedChecked {
+		return s.redactedOK
+	}
+	s.redactedChecked = true
 	if redEsc, ok := redactedLivePath(s.escapedPath); ok {
 		redDec := unescapePathOrRaw(redEsc)
 		s.redacted = redDec
 		s.redactedEscaped = redEsc
-		s.redactedMasked = strings.TrimPrefix(maskURLNoise(redDec, n.url), "/")
+		s.redactedMasked = strings.TrimPrefix(maskURLNoise(redDec, s.url), "/")
 		s.redactedOK = true
 	}
-	return s
+	return s.redactedOK
 }
 
 // mayBe reports whether m may be the live call. A recording of another method
 // is not (strictDiff's "method"), nor one that recorded no request. Nor is
-// one whose path, keploy.yml's url noise masked, is not the live one's (or its
-// registered URLPathRedaction), unless the mock learned a place of its URL
-// (pathDiffs then lets a learned segment differ): pathDiffs compares the masked
-// paths' segments, and two paths that split into the same segments are the same
-// string.
-func (s strictSieve) mayBe(m *models.Mock) bool {
+// one whose path, keploy.yml's url noise masked, is not the live one's (or,
+// when m carries models.RedactedURLPath, its redacted form), unless the mock
+// learned a place of its URL (pathDiffs then lets a learned segment differ).
+func (s *strictSieve) mayBe(m *models.Mock) bool {
 	r := m.Spec.HTTPReq
 	if r == nil || string(r.Method) != s.method {
 		return false
 	}
-	path, _ := recordedStrictURL(m)
-	if path == s.path || (s.redactedOK && (path == s.redacted || recordedStrictEscapedPath(m) == s.redactedEscaped)) || learnsURL(m) {
+	recURL := recordedStrictURLMeta(m)
+	path := recURL.path
+	if path == s.path || learnsURL(m) {
 		return true
 	}
 	masked := strings.TrimPrefix(maskURLNoise(path, s.url), "/")
-	return masked == s.masked || (s.redactedOK && masked == s.redactedMasked)
+	if masked == s.masked {
+		return true
+	}
+	if m.HasRedactedURLPath() && s.ensureRedactedPath() {
+		return path == s.redacted || recURL.escapedPath == s.redactedEscaped || masked == s.redactedMasked
+	}
+	return false
+}
+
+// preferExactStrictFits stably partitions fits so recordings that match without
+// invoking any redaction or rotating hook come before recordings that relied on
+// redaction, preserving relative pool order within each group and never
+// dropping candidates.
+func preferExactStrictFits(ctx context.Context, input *req, live destination, fits []*models.Mock, n strictNoise) []*models.Mock {
+	var exact, redacted []*models.Mock
+	for _, m := range fits {
+		if !m.HasRedactions() || len(strictDiffNoRedactionHooks(ctx, input, live, m, n)) == 0 {
+			exact = append(exact, m)
+		} else {
+			redacted = append(redacted, m)
+		}
+	}
+	if len(exact) == 0 || len(redacted) == 0 {
+		return fits
+	}
+	return append(exact, redacted...)
 }
 
 // learnsURL reports whether m learned a place of its URL or a read of the
