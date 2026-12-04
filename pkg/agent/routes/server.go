@@ -541,13 +541,19 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		}
 		if gone, active := lc.frameStreams.activeDone(); active {
 			// Wait for active frame streams to drain their queued backlog and
-			// emit their end marker. A stalled stream (no bytes written or
-			// acknowledged during the margin window) stops at shutdownDeadline;
-			// a stream actively delivering queued frames extends in
-			// margin-sized progress windows up to drainMaxCap so a large
-			// backlog or single large frame is not cut mid-frame.
+			// emit their end marker. If lc.frameEnding closed late (for example
+			// after a delayed listener close or scheduling pause), still grant
+			// a full margin window so active streams can write their end marker
+			// before reqCtx is cancelled. A stalled stream (no bytes written or
+			// acknowledged during the margin window) stops after that window; a
+			// stream actively delivering queued frames extends in margin-sized
+			// progress windows up to drainMaxCap so a large backlog or single
+			// large frame is not cut mid-frame.
 			hardCap := shutdownDeadline.Add(drainMaxCap)
 			waitUntil := shutdownDeadline
+			if full := time.Now().Add(margin); full.After(waitUntil) {
+				waitUntil = full
+			}
 			drained := false
 			for {
 				if wait := time.Until(waitUntil); wait > 0 {

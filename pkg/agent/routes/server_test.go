@@ -2214,11 +2214,11 @@ func TestStartAgentServer_ContinuousFrameStreamBoundedByDrainMaxCap(t *testing.T
 func TestStartAgentServer_PollGracePreservedWhenFrameStreamExitsAtFrameEnding(t *testing.T) {
 	runCase := func(t *testing.T, waitHandlerExitBeforeSecondCheck bool) {
 		origTimeout, origMargin, origHook := shutdownTimeout, frameStreamDrainMargin, afterFrameEndingClosed
-		// frameEndAt = 600ms and shutdownDeadline = 750ms both fall inside
+		// frameEndAt = 600ms and shutdownDeadline = 1s both fall inside
 		// net/http.Server.Shutdown's maxed-out 500ms poll sleep (~536ms..~1036ms),
-		// while keeping a 150ms margin well above scheduling jitter.
-		shutdownTimeout = 750 * time.Millisecond
-		frameStreamDrainMargin = 150 * time.Millisecond
+		// while keeping a 400ms margin well above scheduling jitter.
+		shutdownTimeout = 1 * time.Second
+		frameStreamDrainMargin = 400 * time.Millisecond
 		t.Cleanup(func() {
 			shutdownTimeout, frameStreamDrainMargin, afterFrameEndingClosed = origTimeout, origMargin, origHook
 		})
@@ -2319,6 +2319,74 @@ func TestStartAgentServer_PollGracePreservedWhenFrameStreamExitsAtFrameEnding(t 
 	})
 }
 
+// TestStartAgentServer_LateFrameEndingStillGrantsDrainMargin verifies that when
+// the shutdown goroutine reaches close(lc.frameEnding) late (for example due to
+// a delayed listener close or scheduling pause near or past shutdownTimeout),
+// an open recording frame stream still receives a full frameStreamDrainMargin
+// window to write its StreamEnd marker and exit cleanly.
+func TestStartAgentServer_LateFrameEndingStillGrantsDrainMargin(t *testing.T) {
+	for _, late := range []time.Duration{0, 700 * time.Millisecond, 900 * time.Millisecond} {
+		t.Run(late.String(), func(t *testing.T) {
+			origTimeout, origMargin, origHook := shutdownTimeout, frameStreamDrainMargin, beforeListenersClosed
+			shutdownTimeout = 750 * time.Millisecond
+			frameStreamDrainMargin = 150 * time.Millisecond
+			beforeListenersClosed = func() { time.Sleep(late) }
+			t.Cleanup(func() {
+				shutdownTimeout, frameStreamDrainMargin, beforeListenersClosed = origTimeout, origMargin, origHook
+			})
+
+			holder, port, _ := grabPort(t)
+			_ = holder.Close()
+
+			a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: make(chan models.TestMockMapping, 4)}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				StartAgentServer(ctx, zap.NewNop(), port, false, http.HandlerFunc(a.HandleMappings))
+			}()
+			waitAgentServerListening(t, port)
+
+			tr := &http.Transport{}
+			t.Cleanup(tr.CloseIdleConnections)
+			resp, err := (&http.Client{Transport: tr}).Post(
+				fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+				"application/json",
+				strings.NewReader("{}"),
+			)
+			if err != nil {
+				t.Fatalf("POST /agent/mappings: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+
+			cancel()
+
+			marker := false
+			dec := json.NewDecoder(resp.Body)
+			for {
+				var m models.TestMockMapping
+				if err := dec.Decode(&m); err != nil {
+					if !errors.Is(err, io.EOF) {
+						t.Errorf("read: %v", err)
+					}
+					break
+				}
+				marker = marker || m.StreamEnd
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("StartAgentServer never returned")
+			}
+			if !marker {
+				t.Errorf("late=%v: stream ended without StreamEnd marker", late)
+			}
+		})
+	}
+}
+
 // TestStartAgentServer_SingleLargeFrameExceedingSocketBuffersDrainsCleanly
 // verifies that a single large frame exceeding loopback TCP socket buffers
 // (24 MiB) read steadily past frameStreamDrainMargin is not cut mid-frame.
@@ -2398,6 +2466,9 @@ func TestStartAgentServer_SingleLargeFrameExceedingSocketBuffersDrainsCleanly(t 
 	const bytesPerSec = 8e6
 	go func() {
 		var buf bytes.Buffer
+		// Pre-size buf so a 16 MiB buffer reallocation under -race and CPU
+		// contention does not pause the client reader past frameStreamDrainMargin.
+		buf.Grow(frameBytes + 1<<20)
 		chunk := make([]byte, 64<<10)
 		for {
 			n, rerr := resp.Body.Read(chunk)
@@ -3016,6 +3087,403 @@ func TestTrackFrameProgress_SkipsManagedDrainClients(t *testing.T) {
 	stop()
 	if got := lc.frameProgress.Load(); got != 6 {
 		t.Fatalf("unheld frameProgress = %d, want 6", got)
+	}
+}
+
+// TestStartAgentServer_TCPAckProgressExtendsBlockedFrameWrite verifies that
+// Phase 2 extends the drain window when TCP_INFO ACK progress advances on the
+// stream's tracked connection (populated via srv.ConnContext) even while the
+// handler's Write call is blocked and lc.frameProgress does not advance.
+func TestStartAgentServer_TCPAckProgressExtendsBlockedFrameWrite(t *testing.T) {
+	origTimeout, origMargin, origCap := shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap
+	origAfterFE, origAcked := afterFrameEndingClosed, tcpBytesAckedFn
+	shutdownTimeout = 600 * time.Millisecond
+	frameStreamDrainMargin = 250 * time.Millisecond
+	frameStreamDrainMaxCap = 4 * time.Second
+
+	var (
+		mu             sync.Mutex
+		afterFE        bool
+		ackSeq         uint64
+		postFESamples  int
+		sawNonNilConn  bool
+		releaseWrite   = make(chan struct{})
+		releaseOnce    sync.Once
+		releaseUnblock = func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	)
+	afterFrameEndingClosed = func() {
+		mu.Lock()
+		afterFE = true
+		mu.Unlock()
+	}
+	tcpBytesAckedFn = func(c net.Conn) (uint64, bool) {
+		if c == nil {
+			return 0, false
+		}
+		mu.Lock()
+		sawNonNilConn = true
+		ackSeq += 4096
+		v := ackSeq
+		if afterFE {
+			postFESamples++
+			// Release the blocked write only after Phase 2 has sampled ACK
+			// progress at the end of the first drain window AND extended into
+			// a second drain window.
+			if postFESamples >= 2 {
+				releaseUnblock()
+			}
+		}
+		mu.Unlock()
+		return v, true
+	}
+	t.Cleanup(func() {
+		releaseUnblock()
+		shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap = origTimeout, origMargin, origCap
+		afterFrameEndingClosed, tcpBytesAckedFn = origAfterFE, origAcked
+	})
+
+	holder, port, _ := grabPort(t)
+	_ = holder.Close()
+
+	maps := make(chan models.TestMockMapping, 2)
+	maps <- models.TestMockMapping{TestName: "ack-extended-frame"}
+
+	a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+	writeBlocked := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, _ := w.(http.Flusher)
+		pw := &pacedFrameResponseWriter{
+			ResponseWriter: w,
+			flusher:        f,
+			onWrite: func(call int) error {
+				if call == 0 {
+					close(writeBlocked)
+					select {
+					case <-releaseWrite:
+					case <-r.Context().Done():
+						return r.Context().Err()
+					}
+				}
+				return nil
+			},
+		}
+		a.HandleMappings(pw, r)
+	})
+
+	core, logs := observer.New(zap.InfoLevel)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.New(core), port, false, handler)
+	}()
+	waitAgentServerListening(t, port)
+
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	resp, err := (&http.Client{Transport: tr}).Post(
+		fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+		"application/json",
+		strings.NewReader("{}"),
+	)
+	if err != nil {
+		t.Fatalf("POST /agent/mappings: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	select {
+	case <-writeBlocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HandleMappings did not reach blocked first write")
+	}
+
+	type mapRes struct {
+		names  []string
+		marker bool
+		err    error
+	}
+	got := make(chan mapRes, 1)
+	go func() {
+		dec := json.NewDecoder(resp.Body)
+		var res mapRes
+		for {
+			var m models.TestMockMapping
+			if derr := dec.Decode(&m); derr != nil {
+				if !errors.Is(derr, io.EOF) {
+					res.err = derr
+				}
+				got <- res
+				return
+			}
+			if m.StreamEnd {
+				res.marker = true
+			} else {
+				res.names = append(res.names, m.TestName)
+			}
+		}
+	}()
+
+	cancel()
+
+	select {
+	case res := <-got:
+		if res.err != nil {
+			t.Fatalf("mapping decode error: %v", res.err)
+		}
+		if len(res.names) != 1 || res.names[0] != "ack-extended-frame" || !res.marker {
+			t.Fatalf("got mappings=%v marker=%v, want [ack-extended-frame] with StreamEnd", res.names, res.marker)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("mapping stream never ended")
+	}
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartAgentServer never returned")
+	}
+	mu.Lock()
+	gotConn, gotSamples := sawNonNilConn, postFESamples
+	mu.Unlock()
+	if !gotConn || gotSamples < 2 {
+		t.Fatalf("expected >=2 post-frameEnding TCP ACK samples on tracked conn, got sawNonNilConn=%v samples=%d", gotConn, gotSamples)
+	}
+	if errs := logs.FilterLevelExact(zap.ErrorLevel).All(); len(errs) != 0 {
+		t.Fatalf("unexpected error logs: %v", errs)
+	}
+}
+
+// TestStartAgentServer_StreamStallingAfterOneDrainWindowTimesOutPromptly
+// verifies that Phase 2 rebases its progress baseline after each drain window:
+// a stream that writes one frame during the first post-frameEnding window and
+// then stalls must time out after one stalled margin window rather than being
+// held open until frameStreamDrainMaxCap.
+func TestStartAgentServer_StreamStallingAfterOneDrainWindowTimesOutPromptly(t *testing.T) {
+	origTimeout, origMargin, origCap := shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap
+	shutdownTimeout = 400 * time.Millisecond
+	frameStreamDrainMargin = 200 * time.Millisecond
+	frameStreamDrainMaxCap = 4 * time.Second
+	t.Cleanup(func() {
+		shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap = origTimeout, origMargin, origCap
+	})
+
+	holder, port, _ := grabPort(t)
+	_ = holder.Close()
+
+	maps := make(chan models.TestMockMapping, 4)
+	maps <- models.TestMockMapping{TestName: "active-window-1"}
+	maps <- models.TestMockMapping{TestName: "stalled-window-2"}
+
+	a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+	ready := make(chan struct{})
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, _ := w.(http.Flusher)
+		pw := &pacedFrameResponseWriter{
+			ResponseWriter: w,
+			flusher:        f,
+			onWrite: func(call int) error {
+				if call == 0 {
+					close(ready)
+					// Wait until frameEnding closes so this write lands inside
+					// Phase 2's first drain window and triggers exactly one
+					// progress extension.
+					select {
+					case <-serverFrameEnding(r.Context()):
+						return nil
+					case <-r.Context().Done():
+						return r.Context().Err()
+					}
+				}
+				if call == 1 {
+					close(stalled)
+				}
+				select {
+				case <-r.Context().Done():
+					return r.Context().Err()
+				case <-release:
+					return errors.New("stalled write released")
+				}
+			},
+		}
+		a.HandleMappings(pw, r)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+	}()
+	waitAgentServerListening(t, port)
+
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	resp, err := (&http.Client{Transport: tr}).Post(
+		fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+		"application/json",
+		strings.NewReader("{}"),
+	)
+	if err != nil {
+		t.Fatalf("POST /agent/mappings: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+	t.Cleanup(func() {
+		_ = resp.Body.Close()
+		<-readDone
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HandleMappings did not reach first frame write")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case <-stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HandleMappings did not stall on second frame")
+	}
+
+	select {
+	case <-serverDone:
+		elapsed := time.Since(start)
+		// Expect one extension (~600ms), never held to hardCap (~4.4s).
+		if elapsed < 500*time.Millisecond {
+			t.Fatalf("StartAgentServer exited in %v; expected one progress extension past shutdownTimeout=400ms", elapsed)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("StartAgentServer took %v; stream stalling after one active window should stop after one margin window, not extend toward drainMaxCap", elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("StartAgentServer did not time out on stalled stream")
+	}
+}
+
+// TestFrameConnTracker_UntrackRemovesConnectionAndStopsSampling verifies that
+// untracking an ended frame stream removes its connection from frameConnTracker
+// (preventing connection map leaks) and stops sampling it on subsequent
+// advance calls.
+func TestFrameConnTracker_UntrackRemovesConnectionAndStopsSampling(t *testing.T) {
+	c1a, c1b := net.Pipe()
+	defer func() { _ = c1a.Close(); _ = c1b.Close() }()
+	c2a, c2b := net.Pipe()
+	defer func() { _ = c2a.Close(); _ = c2b.Close() }()
+
+	var (
+		mu      sync.Mutex
+		seq     = make(map[net.Conn]uint64)
+		sampled = make(map[net.Conn]int)
+	)
+	tracker := &frameConnTracker{
+		conns: make(map[net.Conn]uint64),
+		ackedFn: func(c net.Conn) (uint64, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			sampled[c]++
+			seq[c] += 1024
+			return seq[c], true
+		},
+	}
+
+	untrack1 := tracker.track(c1a)
+	untrack2 := tracker.track(c2a)
+
+	tracker.mu.Lock()
+	gotLen := len(tracker.conns)
+	tracker.mu.Unlock()
+	if gotLen != 2 {
+		t.Fatalf("tracked conns = %d, want 2", gotLen)
+	}
+
+	mu.Lock()
+	clear(sampled)
+	mu.Unlock()
+	if delta := tracker.advance(); delta != 2048 {
+		t.Fatalf("advance with 2 tracked conns = %d, want 2048", delta)
+	}
+	mu.Lock()
+	s1, s2 := sampled[c1a], sampled[c2a]
+	clear(sampled)
+	mu.Unlock()
+	if s1 != 1 || s2 != 1 {
+		t.Fatalf("sampled counts before untrack = (%d, %d), want (1, 1)", s1, s2)
+	}
+
+	// Untrack c1a twice to verify idempotency.
+	untrack1()
+	untrack1()
+
+	tracker.mu.Lock()
+	gotLen = len(tracker.conns)
+	_, c1StillPresent := tracker.conns[c1a]
+	tracker.mu.Unlock()
+	if gotLen != 1 || c1StillPresent {
+		t.Fatalf("after untrack(c1): len=%d c1Present=%v, want len=1 c1Present=false", gotLen, c1StillPresent)
+	}
+
+	if delta := tracker.advance(); delta != 1024 {
+		t.Fatalf("advance after untrack(c1) = %d, want 1024", delta)
+	}
+	mu.Lock()
+	s1, s2 = sampled[c1a], sampled[c2a]
+	clear(sampled)
+	mu.Unlock()
+	if s1 != 0 || s2 != 1 {
+		t.Fatalf("sampled counts after untrack(c1) = (%d, %d), want (0, 1)", s1, s2)
+	}
+
+	untrack2()
+	tracker.mu.Lock()
+	gotLen = len(tracker.conns)
+	tracker.mu.Unlock()
+	if gotLen != 0 {
+		t.Fatalf("after untrack(c2): len=%d, want 0", gotLen)
+	}
+	if delta := tracker.advance(); delta != 0 {
+		t.Fatalf("advance with no tracked conns = %d, want 0", delta)
+	}
+
+	// Also verify trackFrameProgress wires untrack through serverLifecycle.
+	lc := &serverLifecycle{
+		stopping:     make(chan struct{}),
+		frameEnding:  make(chan struct{}),
+		frameStreams: newStreamClients(),
+		frameConns:   tracker,
+	}
+	ctx := context.WithValue(context.Background(), serverLifecycleKey{}, lc)
+	ctx = context.WithValue(ctx, frameConnKey{}, c1a)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/mappings", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, untrackReq := trackFrameProgress(newFlushableRecorder(), req)
+	tracker.mu.Lock()
+	gotLen = len(tracker.conns)
+	tracker.mu.Unlock()
+	if gotLen != 1 {
+		t.Fatalf("trackFrameProgress tracked conns = %d, want 1", gotLen)
+	}
+	untrackReq()
+	tracker.mu.Lock()
+	gotLen = len(tracker.conns)
+	tracker.mu.Unlock()
+	if gotLen != 0 {
+		t.Fatalf("after trackFrameProgress untrack: len=%d, want 0", gotLen)
 	}
 }
 

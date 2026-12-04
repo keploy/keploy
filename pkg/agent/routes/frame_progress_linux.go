@@ -12,8 +12,14 @@ import (
 // tcpBytesAcked returns the cumulative bytes acknowledged by the peer on a
 // TCP connection (TCP_INFO.Bytes_acked). When a blocked Write sleeps waiting
 // for Linux's send-buffer wake threshold (~1/3 of SO_SNDBUF) while a slow or
-// bursty client continues reading, Bytes_acked still advances on every ACK so
-// Phase 2 distinguishes active delivery from a stalled peer.
+// bursty client continues reading, Bytes_acked advances as new ACKs arrive so
+// Phase 2 can distinguish active delivery from a stalled peer.
+//
+// Note that Bytes_acked does not advance while the peer's receive window is
+// closed (zero window): a steady reader can drain several megabytes of
+// already-ACKed data from its receive buffer before reopening the window and
+// triggering the next ACK. The 1s default frameStreamDrainMargin bridges that
+// quiet interval and should not be lowered without accounting for it.
 func tcpBytesAcked(c net.Conn) (uint64, bool) {
 	sc, ok := c.(interface {
 		SyscallConn() (syscall.RawConn, error)
