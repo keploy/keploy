@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -25,7 +26,53 @@ func requestPathKeys(m *models.Mock) []string {
 	if !ok {
 		return nil
 	}
+	if m.HasRedactedURLPath() {
+		return []string{pathKey(method, path), idKey(method, path), redactedPathKey(method)}
+	}
 	return []string{pathKey(method, path), idKey(method, path)}
+}
+
+// redactedPathKey is the sentinel key under which pathIndex (and noiseIndexOf)
+// files mocks whose URL path was marked redacted (models.RedactedURLPath).
+func redactedPathKey(method string) string {
+	switch method {
+	case http.MethodGet:
+		return "rGET"
+	case http.MethodPost:
+		return "rPOST"
+	case http.MethodPut:
+		return "rPUT"
+	case http.MethodDelete:
+		return "rDELETE"
+	case http.MethodPatch:
+		return "rPATCH"
+	case http.MethodHead:
+		return "rHEAD"
+	case http.MethodOptions:
+		return "rOPTIONS"
+	default:
+		return "r" + method
+	}
+}
+
+// storeHasKey reports whether either the per-test or session store holds at
+// least one mock under key in ix, stopping after the first hit.
+func storeHasKey(pr integrations.PerTestKeyRanger, sr integrations.SessionKeyReader, ix *integrations.MockIndex, key string) bool {
+	found := false
+	peek := func(*models.Mock) bool {
+		found = true
+		return false
+	}
+	if err := pr.RangePerTestMocksWithKey(ix, key, peek); err != nil {
+		return true
+	}
+	if found {
+		return true
+	}
+	if err := sr.RangeSessionMocksWithKey(ix, key, peek); err != nil {
+		return true
+	}
+	return found
 }
 
 // indexedRequest is the method and recorded path of m, an HTTP recording;
@@ -100,6 +147,9 @@ func noiseIndexOf(logger *zap.Logger, urlNoise []string) *integrations.MockIndex
 		if !ok {
 			return nil
 		}
+		if m.HasRedactedURLPath() {
+			return []string{pathKey(method, maskURLNoise(path, res)), redactedPathKey(method)}
+		}
 		return []string{pathKey(method, maskURLNoise(path, res))}
 	}}
 	noiseIndexes.m[cfg] = ix
@@ -144,6 +194,20 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 	if !ok {
 		return laxRead{}, nil, false
 	}
+	method, path := input.method, input.url.Path
+	ix, key := pathIndex, pathKey(method, path)
+	if len(urlNoise) > 0 {
+		ix, key = noiseIndexOf(h.Logger, urlNoise), pathKey(method, maskURLNoise(path, compileURLNoise(h.Logger, urlNoise)))
+	}
+	// A mock whose URL path was marked redacted (models.RedactedURLPath) is
+	// not filed under the live call's path: where the store holds one for this
+	// method, a call whose own path redacts reads the whole pool. Any other
+	// call reads its key: no redacted path can be its path's redaction.
+	if loadHTTPRedactionHooks() != nil && storeHasKey(pr, sr, ix, redactedPathKey(method)) {
+		if _, redacts := redactedLivePath(input.url.EscapedPath()); redacts {
+			return laxRead{}, nil, false
+		}
+	}
 	readRaw := func(ix *integrations.MockIndex, key string) ([]*models.Mock, []*models.Mock, error) {
 		var keyed []*models.Mock
 		add := func(mk *models.Mock) bool {
@@ -167,11 +231,6 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 			return nil, nil, err
 		}
 		return filterHTTPPrimary(live), perTest, nil
-	}
-	method, path := input.method, input.url.Path
-	ix, key := pathIndex, pathKey(method, path)
-	if len(urlNoise) > 0 {
-		ix, key = noiseIndexOf(h.Logger, urlNoise), pathKey(method, maskURLNoise(path, compileURLNoise(h.Logger, urlNoise)))
 	}
 	livePass1, perTest, err := readRaw(ix, key)
 	if err != nil {

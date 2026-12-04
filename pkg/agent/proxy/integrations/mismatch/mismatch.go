@@ -90,6 +90,14 @@ type noiseFacts struct {
 	// unreachable: fields no keploy.yml noise is offered for, each by its
 	// report path.
 	unreachable []string
+	// allowRedactedAuth permits offering header: {authorization: []} when the
+	// closest recording explicitly marked a non-SigV4 Authorization header as
+	// redacted.
+	allowRedactedAuth bool
+	// redactedURL names URL/query diff paths ("path", "query", "query.<k>")
+	// explicitly marked redacted on the closest recording so the hint can point
+	// to test.globalNoise.global.url.
+	redactedURL []string
 }
 
 // miss is the PatternMiss of the field at path, and whether there is one.
@@ -443,6 +451,22 @@ func (b *Builder) WithoutNoise(paths ...string) *Builder {
 	return b
 }
 
+// WithRedactedAuthorization allows matchingNoise to offer header: {authorization: []}
+// when the closest recording explicitly marked a non-SigV4 Authorization header
+// as redacted and its static credential differed.
+func (b *Builder) WithRedactedAuthorization() *Builder {
+	b.noise.allowRedactedAuth = true
+	return b
+}
+
+// WithRedactedURLFields names differing URL/query diff paths ("path", "query",
+// "query.<name>") that were explicitly marked redacted on the closest recording
+// so matchingNoise can point to test.globalNoise.global.url.
+func (b *Builder) WithRedactedURLFields(paths ...string) *Builder {
+	b.noise.redactedURL = append(b.noise.redactedURL, paths...)
+	return b
+}
+
 // WithDiff sets an explicit human-readable diff, overriding the rendered
 // FieldDiffs summary. Prefer WithClosest + field diffs; use this only for
 // protocols where field decomposition is impossible (e.g. opaque binary).
@@ -791,6 +815,7 @@ func matchingNoise(protocol string, diffs []models.MockFieldDiff, n noiseFacts) 
 	isHTTP := protocol == ProtocolHTTP
 	bodyKey := requestBodyNoiseKey(protocol)
 	unreachable := fieldSet(n.unreachable)
+	redactedURL := fieldSet(n.redactedURL)
 	type bucket struct {
 		add     []string
 		added   map[string]bool
@@ -799,6 +824,8 @@ func matchingNoise(protocol string, diffs []models.MockFieldDiff, n noiseFacts) 
 	}
 	body := bucket{added: map[string]bool{}, widened: map[string]*PatternMiss{}}
 	header := bucket{added: map[string]bool{}, widened: map[string]*PatternMiss{}}
+	var urlFields []string
+	urlAdded := map[string]bool{}
 	folded := map[string]bool{}
 	for _, d := range diffs {
 		if unreachable[fieldKey(d.Path)] {
@@ -810,9 +837,15 @@ func matchingNoise(protocol string, diffs []models.MockFieldDiff, n noiseFacts) 
 		switch {
 		case isBody && bodyKey != "" && d.Kind == models.DiffKindValueChanged:
 			b = &body
-		case isHTTP && isHeader && !authorizationHeader(name) && models.FieldShape(d.Path) == d.Path &&
+		case isHTTP && isHeader && (!authorizationHeader(name) || (n.allowRedactedAuth && strings.EqualFold(name, "authorization"))) && models.FieldShape(d.Path) == d.Path &&
 			(d.Kind == models.DiffKindValueChanged || d.Kind == models.DiffKindMissingInLive || d.Kind == models.DiffKindMissingInMock):
 			key, b = strings.ToLower(name), &header
+		case isHTTP && d.Kind == models.DiffKindValueChanged && redactedURL[fieldKey(d.Path)]:
+			if !urlAdded[d.Path] {
+				urlAdded[d.Path] = true
+				urlFields = append(urlFields, d.Path)
+			}
+			continue
 		default:
 			return "", false
 		}
@@ -865,6 +898,9 @@ func matchingNoise(protocol string, diffs []models.MockFieldDiff, n noiseFacts) 
 	}
 	if len(header.add) > 0 {
 		add = append(add, fmt.Sprintf("the headers under test.globalNoise.global.header (e.g. header: {%s})", noiseEntries(header.add)))
+	}
+	if len(urlFields) > 0 {
+		add = append(add, fmt.Sprintf("a value-matching pattern under test.globalNoise.global.url (e.g. url: {\"<pattern>\": []}) for %s", strings.Join(urlFields, ", ")))
 	}
 	if len(add) > 0 {
 		remedy = append(remedy, "add "+strings.Join(add, " and "))

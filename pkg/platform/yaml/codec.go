@@ -57,6 +57,7 @@ type NetworkTrafficDocJSON struct {
 	Spec         json.RawMessage     `json:"spec"`
 	Async        *models.AsyncMeta   `json:"async,omitempty"`
 	Noise        *DocNoise           `json:"noise,omitempty"`
+	Redacted     []string            `json:"redacted,omitempty"`
 	LastUpdated  *models.LastUpdated `json:"last_updated,omitempty"`
 	Curl         string              `json:"curl,omitempty"`
 	ConnectionID string              `json:"connectionId,omitempty"`
@@ -97,6 +98,7 @@ func DocToJSON(doc *NetworkTrafficDoc) (*NetworkTrafficDocJSON, error) {
 		Spec:         specBytes,
 		Async:        doc.Async,
 		Noise:        doc.Noise,
+		Redacted:     doc.Redacted,
 		LastUpdated:  doc.LastUpdated,
 		Curl:         doc.Curl,
 		ConnectionID: doc.ConnectionID,
@@ -168,6 +170,7 @@ func jsonDocToYamlDoc(jsonDoc *NetworkTrafficDocJSON) (*NetworkTrafficDoc, error
 		Name:         jsonDoc.Name,
 		Async:        jsonDoc.Async,
 		Noise:        jsonDoc.Noise,
+		Redacted:     jsonDoc.Redacted,
 		LastUpdated:  jsonDoc.LastUpdated,
 		Curl:         jsonDoc.Curl,
 		ConnectionID: jsonDoc.ConnectionID,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"mime"
@@ -68,6 +69,12 @@ type strictNoise struct {
 	// header holds the lowercased header names never compared: keploy.yml's
 	// entries with no patterns and the static list's.
 	header map[string]bool
+	// userHeader holds the lowercased header names explicitly declared with no
+	// patterns in keploy.yml test.globalNoise.header. When non-nil, only headers
+	// present here bypass rotating-credential validation on marked mocks; when
+	// nil (callers passing a headerNoise map directly), headers absent from
+	// provenFlakyHeaderSet are treated as user-declared.
+	userHeader map[string]bool
 	// headerPats are keploy.yml's header entries with patterns, by
 	// lowercased name: such a header is compared unless its recorded and
 	// its live value each match one.
@@ -84,6 +91,47 @@ type strictNoise struct {
 	// absent is the store's optional AbsentPropagatedMatcher capability for
 	// deterministic absent-propagated-header excusal.
 	absent integrations.AbsentPropagatedMatcher
+}
+
+type userHeaderNoiseKey struct{}
+
+func withUserHeaderNoise(ctx context.Context, user map[string]bool) context.Context {
+	return context.WithValue(ctx, userHeaderNoiseKey{}, user)
+}
+
+func userHeaderNoiseOf(ctx context.Context) map[string]bool {
+	if ctx == nil {
+		return nil
+	}
+	u, _ := ctx.Value(userHeaderNoiseKey{}).(map[string]bool)
+	return u
+}
+
+// provenFlakyHeaderSet holds the lowercased auto-injected flaky header names
+// from models.ProvenFlakyHeaderNoise(), initialized once so strict header
+// comparison distinguishes auto-injected flaky headers from explicit user noise
+// with zero per-call allocations.
+var provenFlakyHeaderSet = func() map[string]bool {
+	src := models.ProvenFlakyHeaderNoise()
+	out := make(map[string]bool, len(src))
+	for k := range src {
+		out[strings.ToLower(k)] = true
+	}
+	return out
+}()
+
+func (n strictNoise) withUserHeaders(ctx context.Context) strictNoise {
+	if u := userHeaderNoiseOf(ctx); u != nil {
+		n.userHeader = u
+	}
+	return n
+}
+
+func (n strictNoise) isUserHeader(name string) bool {
+	if n.userHeader != nil {
+		return n.userHeader[name]
+	}
+	return !provenFlakyHeaderSet[name]
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -266,6 +314,59 @@ type strictKnown struct {
 	// mockMeta carries the candidate mock's Spec.Metadata for deterministic
 	// outgoing header excusal checks (nil when absent).
 	mockMeta map[string]string
+	// redactedMarks is the immutable O(1) lookup view over m.Redacted built
+	// once per candidate mock; nil on unmarked mocks so main's exact comparison
+	// path runs with zero allocations and zero hook calls.
+	redactedMarks *models.RedactedLookup
+	// noise is m.Noise, passed to optional HTTPRedactionHooks.
+	noise []string
+	// hooks is the loaded HTTPRedactionHooks for a marked mock when hooks are
+	// enabled for this comparison; nil for unmarked mocks or exact-preference
+	// probes.
+	hooks HTTPRedactionHooks
+	// bodyMatcher is the optional per-comparison strict body redaction helper
+	// created by HTTPRedactionHooks.NewStrictBodyMatcher; nil unless the
+	// candidate carries a body redaction mark and hooks are active.
+	bodyMatcher StrictBodyMatcher
+	// redactionUsed, when non-nil, records whether a strict match relied on an
+	// exact redaction match or on a rotating-credential excuse so strict fit
+	// ranking can stably prefer Tier 0 (exact literal) > Tier 1 (exact
+	// redacted) > Tier 2 (rotating excuse). Nil on the normal hot path.
+	redactionUsed *strictRedactionUsed
+}
+
+// strictRedactionUsed records which redaction tiers a strict comparison used.
+type strictRedactionUsed struct {
+	redacted bool
+	rotating bool
+}
+
+const (
+	strictTierExact    = 0
+	strictTierRedacted = 1
+	strictTierRotating = 2
+)
+
+func (u strictRedactionUsed) tier() int {
+	if u.rotating {
+		return strictTierRotating
+	}
+	if u.redacted {
+		return strictTierRedacted
+	}
+	return strictTierExact
+}
+
+func (k strictKnown) noteRedacted() {
+	if k.redactionUsed != nil {
+		k.redactionUsed.redacted = true
+	}
+}
+
+func (k strictKnown) noteRotating() {
+	if k.redactionUsed != nil {
+		k.redactionUsed.rotating = true
+	}
 }
 
 // clocksOf is what the learn step learned of m as reads of the
@@ -535,15 +636,28 @@ func fieldDiffs(fields []strictField) []models.MockFieldDiff {
 // with optional exact leaf places in but excused as learned noise.
 func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKnown {
 	return strictKnown{
-		n:        n,
-		learned:  m.Spec.ReqBodyNoise,
-		values:   util.NewNoiseChecker(m.Noise),
-		clocks:   clocksWith(m, n.declaredRules),
-		declared: declaredClockFields(m, n.declaredRules),
-		mock:     m.Name,
-		but:      but,
-		mockMeta: m.Spec.Metadata,
+		n:             n,
+		learned:       m.Spec.ReqBodyNoise,
+		values:        mockLegacyNoiseChecker(m),
+		redactedMarks: models.NewRedactedLookup(m),
+		noise:         mockLegacyNoise(m),
+		clocks:        clocksWith(m, n.declaredRules),
+		declared:      declaredClockFields(m, n.declaredRules),
+		mock:          m.Name,
+		but:           but,
+		mockMeta:      m.Spec.Metadata,
 	}
+}
+
+func (k strictKnown) marked() bool {
+	return k.redactedMarks.HasMarks()
+}
+
+func (k strictKnown) redactionHooks() HTTPRedactionHooks {
+	if !k.redactedMarks.HasMarks() {
+		return nil
+	}
+	return loadHTTPRedactionHooks()
 }
 
 // strictDiff returns the compared fields in which the live request differs
@@ -551,7 +665,13 @@ func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKn
 // call. live is where the live request went; ctx is its connection's, whose
 // learn tracker tells the call's window on the application's clock.
 func strictDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) []strictField {
-	return strictDiffWith(ctx, input, live, m, n, nil, nil)
+	return strictDiffOpts(ctx, input, live, m, n, nil, nil, nil)
+}
+
+// strictDiffTracking is strictDiff while recording in used whether redaction
+// or rotating-credential hooks excused any difference.
+func strictDiffTracking(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, used *strictRedactionUsed) []strictField {
+	return strictDiffOpts(ctx, input, live, m, n, nil, nil, used)
 }
 
 // strictDiffWith is strictDiff with exact leaf places in but excused (as
@@ -560,6 +680,10 @@ func strictDiff(ctx context.Context, input *req, live destination, m *models.Moc
 // checked against bgSpans (learn.CallSpansOf, bounded by the set's begin,
 // never by a serve) instead of learn.ClockSpanOf.
 func strictDiffWith(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span) []strictField {
+	return strictDiffOpts(ctx, input, live, m, n, but, bgSpans, nil)
+}
+
+func strictDiffOpts(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span, used *strictRedactionUsed) []strictField {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
@@ -567,6 +691,7 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	strictDiffs.Add(1)
 	k := newStrictKnown(m, n, but)
 	k.envCtx = ctx
+	k.redactionUsed = used
 	var out []strictField
 	if string(r.Method) != input.method {
 		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
@@ -574,14 +699,14 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	for _, d := range destinationDiff(live, m) {
 		out = append(out, field(d))
 	}
-	recPath, recQuery := recordedStrictURL(m)
-	livePath := ""
+	recURL := recordedStrictURLMeta(m)
+	livePath, liveRawQuery := "", ""
 	var liveQuery url.Values
 	if input.url != nil {
-		livePath, liveQuery = input.url.Path, input.url.Query()
+		livePath, liveRawQuery, liveQuery = input.url.Path, input.url.RawQuery, input.url.Query()
 	}
-	out = append(out, k.pathDiffs(recPath, livePath)...)
-	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
+	out = append(out, k.pathDiffsWithURL(recURL.path, recURL.escapedPath, livePath, input.url)...)
+	out = append(out, k.queryDiffsWithRaw(recURL.rawQuery, recURL.malformedQuery, liveRawQuery, recURL.query, liveQuery)...)
 	var absentOK func(key, recVal string) bool
 	if k.n.absent != nil {
 		absentOK = k.n.absent.AbsentOK(m)
@@ -620,13 +745,18 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
-	recPath, recQuery := recordedStrictURL(m)
-	out = append(out, k.pathDiffs(recPath, livePath)...)
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
+	recURL := recordedStrictURLMeta(m)
+	out = append(out, k.pathDiffsWithURL(recURL.path, recURL.escapedPath, livePath, input.url)...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
+	liveRawQuery := ""
+	if input.url != nil {
+		liveRawQuery = input.url.RawQuery
+	}
+	out = append(out, k.queryDiffsWithRaw(recURL.rawQuery, recURL.malformedQuery, liveRawQuery, recURL.query, liveQuery)...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
@@ -1015,65 +1145,108 @@ func valueDiff(path, expected, actual string) models.MockFieldDiff {
 // request matcher, the learn step and keploy.yml's url noise read it: a
 // percent-encoded slash ("a%2Fb") reads as two segments.
 func recordedURL(r *models.HTTPReq) (string, url.Values) {
+	path, _, _, q := recordedURLWithEscaped(r)
+	return path, q
+}
+
+func recordedURLWithEscaped(r *models.HTTPReq) (string, string, string, url.Values) {
 	u, err := parseRecordedURL(r.URL)
 	if err != nil {
-		return r.URL, nil
+		return r.URL, r.URL, "", nil
 	}
 	switch {
 	case u.RawQuery != "":
-		return u.Path, u.Query()
+		return u.Path, u.EscapedPath(), u.RawQuery, u.Query()
 	case len(r.URLParams) > 0:
 		q := make(url.Values, len(r.URLParams))
 		for key, v := range r.URLParams {
 			q[key] = strings.Split(v, ", ")
 		}
-		return u.Path, q
+		return u.Path, u.EscapedPath(), "", q
 	}
-	return u.Path, nil
+	return u.Path, u.EscapedPath(), "", nil
 }
 
 // pathDiffs compares two paths segment by segment, after keploy.yml's url
 // noise is masked in both (urlPath); a segment the mock learned
-// (url.path.<i>) may differ (segmentMayDiffer).
+// (url.path.<i>) may differ (segmentMayDiffer). When a URLPathRedaction hook
+// is registered and redacts live, the redacted path is also compared against
+// rec.
 func (k strictKnown) pathDiffs(rec, live string) []strictField {
-	diffs, _ := k.pathDiffsInternal(rec, live, false)
+	diffs, _ := k.pathDiffsInternal(rec, escapedPathForHook(rec), live, escapedPathForHook(live), nil, false)
 	return diffs
 }
 
 func (k strictKnown) pathDiffsWithExcusals(rec, live string) ([]strictField, []envrewrite.FieldExcusal) {
-	return k.pathDiffsInternal(rec, live, true)
+	return k.pathDiffsInternal(rec, escapedPathForHook(rec), live, escapedPathForHook(live), nil, true)
 }
 
-func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
+func (k strictKnown) pathDiffsWithURL(rec, recEscaped, live string, liveURL *url.URL) []strictField {
+	diffs, _ := k.pathDiffsInternal(rec, recEscaped, live, "", liveURL, false)
+	return diffs
+}
+
+func (k strictKnown) pathDiffsInternal(rec, recEscaped, live, liveEscaped string, liveURL *url.URL, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
 	if rec == live {
 		return nil, nil
 	}
-	r, l := k.urlPathOf(rec), k.urlPathOf(live)
-	if len(r.segs) == len(l.segs) {
-		same, read := true, k.pathReadings(r)
-		var pathKeys []string
-		pathExcused := false
-		for i := range r.segs {
-			if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
-				if keys, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i]); ok {
-					if collect {
-						pathExcused = true
-						pathKeys = append(pathKeys, keys...)
-					}
-					continue
-				}
-				same = false
-				break
-			}
+	excusal := func(keys []string, excused bool) []envrewrite.FieldExcusal {
+		if !collect || !excused {
+			return nil
 		}
-		if same {
-			if collect && pathExcused {
-				return nil, []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("path", pathKeys)}
+		return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("path", keys)}
+	}
+	if k.redactedMarks.HasRedactedURLPath() {
+		liveEsc := liveEscaped
+		if liveURL != nil {
+			liveEsc = liveEscapedPath(liveURL)
+		}
+		if redEsc, ok := redactedLivePath(liveEsc); ok {
+			if redEsc == recEscaped {
+				k.noteRedacted()
+				return nil, nil
 			}
-			return nil, nil
+			redDec := unescapePathOrRaw(redEsc)
+			if redDec == rec {
+				k.noteRedacted()
+				return nil, nil
+			}
+			if same, keys, excused := k.pathsEqual(rec, redDec); same {
+				k.noteRedacted()
+				return nil, excusal(keys, excused)
+			}
 		}
 	}
-	return []strictField{field(valueDiff("path", rec, live))}, nil
+	if same, keys, excused := k.pathsEqual(rec, live); same {
+		return nil, excusal(keys, excused)
+	}
+	f := field(valueDiff("path", rec, live))
+	if k.redactedMarks.HasRedactedURLPath() {
+		f.why = `redacted URL path differed; if this path varies across runs, add a value-matching pattern under keploy.yml test.globalNoise.global.url (e.g. url: {"<pattern>": []})`
+	}
+	return []strictField{f}, nil
+}
+
+// pathsEqual reports whether rec and live are the same path segment by segment
+// (segmentMayDiffer), a segment an admission env rewrite explains excused; keys
+// are those rewrites' env names.
+func (k strictKnown) pathsEqual(rec, live string) (same bool, keys []string, excused bool) {
+	r, l := k.urlPathOf(rec), k.urlPathOf(live)
+	if len(r.segs) != len(l.segs) {
+		return false, nil, false
+	}
+	read := k.pathReadings(r)
+	for i := range r.segs {
+		if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
+			envKeys, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i])
+			if !ok {
+				return false, nil, false
+			}
+			excused = true
+			keys = append(keys, envKeys...)
+		}
+	}
+	return true, keys, excused
 }
 
 // segmentMayDiffer reports whether the path segment at i may differ from its
@@ -1333,6 +1506,21 @@ func marksAt(marks [][]bool, i int) []bool {
 // differ. Parameters keploy itself adds (keploy*) are not compared. A SigV4
 // presigned URL's signing parameters are read by their grammar
 // (presignedDiffs).
+func (k strictKnown) queryDiffsWithRaw(recRaw string, recMalformed bool, liveRaw string, rec, live url.Values) []strictField {
+	if k.redactedMarks.HasRedactedRawQuery() {
+		if hooks := k.redactionHooks(); hooks != nil && (recMalformed || isMalformedRawQuery(liveRaw)) {
+			if hooks.MalformedRawQueryMatches(recRaw, liveRaw, live, k.noise) {
+				k.noteRedacted()
+				return nil
+			}
+			f := field(valueDiff("query", recRaw, liveRaw))
+			f.why = `redacted URL query differed; if this query varies across runs, add a value-matching pattern under keploy.yml test.globalNoise.global.url (e.g. url: {"<pattern>": []})`
+			return []strictField{f}
+		}
+	}
+	return k.queryDiffs(rec, live)
+}
+
 func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 	diffs, _ := k.queryDiffsInternal(rec, live, false)
 	return diffs
@@ -1353,6 +1541,10 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 	}
 	var out []strictField
 	var excusals []envrewrite.FieldExcusal
+	var hooks HTTPRedactionHooks
+	if k.redactedMarks.HasAnyRedactedQuery() {
+		hooks = k.redactionHooks()
+	}
 	for _, name := range sortedNames(names) {
 		if strings.HasPrefix(strings.ToLower(name), "keploy") {
 			continue
@@ -1393,10 +1585,32 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 				continue
 			}
 		}
+		if hooks != nil && len(rv) == len(lv) && k.redactedMarks.HasRedactedQuery(name) {
+			allowValRedact := k.redactedMarks.HasExactQuery(name)
+			if len(rv) == 1 {
+				if hooks.QueryParamMatches(live, name, rv[0], lv[0], k.noise, allowValRedact) {
+					k.noteRedacted()
+					continue
+				}
+			} else {
+				var mask func(string) string
+				if len(k.n.url) > 0 {
+					mask = func(s string) string { return maskURLNoise(s, k.n.url) }
+				}
+				if hooks.QueryValuesMatch(live, name, rv, lv, mask, k.noise, allowValRedact) {
+					k.noteRedacted()
+					continue
+				}
+			}
+		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
 			continue
 		}
-		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))
+		f := shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", "))
+		if k.redactedMarks.HasRedactedQuery(name) {
+			f.why = fmt.Sprintf(`redacted query parameter %q differed; if this value varies across runs, add a value-matching pattern under keploy.yml test.globalNoise.global.url (e.g. url: {"<pattern>": []})`, name)
+		}
+		out = append(out, f)
 	}
 	return out, excusals
 }
@@ -1437,8 +1651,14 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 	}
 	var out []strictField
 	var excusals []envrewrite.HeaderExcusal
+	markedMock := k.marked()
+	var hooks HTTPRedactionHooks
+	if markedMock && k.redactedMarks.HasAnyRedactedHeader() {
+		hooks = k.redactionHooks()
+	}
 	for _, name := range sortedNames(names) {
-		if name == "host" || name == "content-length" || strings.HasPrefix(name, "keploy") || k.n.header[name] {
+		if name == "host" || name == "content-length" || strings.HasPrefix(name, "keploy") ||
+			(k.n.header[name] && (k.n.isUserHeader(name) || !k.redactedMarks.HasRotatingHeader(name))) {
 			continue
 		}
 		rv, inRec := recH[name]
@@ -1489,20 +1709,23 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 		if recOK && liveOK {
 			continue
 		}
+		headerMarked := markedMock && k.redactedMarks.HasRedactedHeader(name)
 		// Each side outside the patterns is named: widened to match one
 		// alone, they would leave the call a miss. A recorded value the
 		// obfuscator redacted is not held to them.
+		recRedacted := (!markedMock && k.redacted(rv)) || headerMarked
 		patternField := func(f strictField) strictField {
-			refuse(&f, outside(!liveOK, valueShape(lv, true)), outside(!recOK && !k.redacted(rv), valueShape(rv, true)))
+			refuse(&f, outside(!liveOK, valueShape(lv, true)), outside(!recOK && !recRedacted, valueShape(rv, true)))
 			return f
 		}
 		// A SigV4 Authorization is read by its parts before learned noise:
 		// its signature differs on every run, so a learner that reads the
 		// header whole (L, at record's full round) learns it, and that must
 		// not excuse its credential scope or signed headers (founder
-		// decision 25). A recorded value the obfuscator redacted is no
-		// SigV4 to read, and is excused below as before.
-		if name == "authorization" && !k.redacted(rv) {
+		// decision 25). On unmarked legacy recordings an obfuscated value is
+		// excused below; on marked recordings SigV4 is always compared
+		// natively when parseSigV4Authorization succeeds.
+		if name == "authorization" && (markedMock || !k.redacted(rv)) {
 			if _, recSigV4 := parseSigV4Authorization(rv); recSigV4 {
 				parts, ok := sigV4AuthorizationDiffs(rv, lv)
 				if !ok {
@@ -1519,13 +1742,13 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 			}
 		}
 		// keploy.yml's patterns decide a header they guard: no noise
-		// learned on it excuses a value they refuse, and where the
-		// obfuscator redacted the recorded value, the live one alone is
-		// held to them.
-		if !guarded && (k.learnedAt(path, "") || k.redacted(rv)) {
+		// learned on it excuses a value they refuse, and on unmarked legacy
+		// recordings where the obfuscator redacted the recorded value, the
+		// live one alone is held to them.
+		if !guarded && (k.learnedAt(path, "") || (!markedMock && k.redacted(rv))) {
 			continue
 		}
-		if k.redacted(rv) {
+		if !markedMock && k.redacted(rv) {
 			if liveOK {
 				continue
 			}
@@ -1559,6 +1782,29 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 					continue
 				}
 			}
+		}
+		if headerMarked {
+			if guarded {
+				if liveOK {
+					continue
+				}
+				out = append(out, patternField(field(valueDiff(path, rv, lv))))
+				continue
+			}
+			if hooks != nil && hooks.HeaderValueMatches(name, rv, lv, true) {
+				k.noteRedacted()
+				continue
+			}
+			if k.redactedMarks.HasRotatingHeader(name) && hooks != nil && hooks.IsRotatingValue(path, lv) {
+				k.noteRotating()
+				continue
+			}
+			f := patternField(field(valueDiff(path, rv, lv)))
+			if f.why == "" {
+				f.why = fmt.Sprintf("redacted header %q differed; if this credential varies across runs, declare header: {%s: []} under keploy.yml test.globalNoise.global.header", name, name)
+			}
+			out = append(out, f)
+			continue
 		}
 		out = append(out, patternField(field(valueDiff(path, rv, lv))))
 	}
@@ -1727,32 +1973,57 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 		return nil
 	}
 	recCT := headerValue(r.Header, "Content-Type")
+	liveCT := input.header.Get("Content-Type")
 	form := mediaTypeKey(recCT) == "application/x-www-form-urlencoded" && !variables.IsJSONDoc(string(rec)) && !variables.IsJSONDoc(string(live))
+	markedMock := k.marked()
+	if markedMock && k.redactedMarks.HasRedactedBody() {
+		if hooks := k.redactionHooks(); hooks != nil {
+			k.hooks = hooks
+			k.bodyMatcher = hooks.NewStrictBodyMatcher(recCT, liveCT, rec, live, k.noise, !k.redactedMarks.HasWholeBodyMark(), k.redactedMarks.HasBodyPropagated())
+			if k.bodyMatcher != nil && k.n.body.Empty() && k.bodyMatcher.WholeBodyMatches() {
+				k.noteRedacted()
+				return nil
+			}
+		}
+	}
 	// A whole recorded body the obfuscator's patterns match is one value it
-	// redacted, but for a form of one key whose value it redacted by its key
-	// (oneKeyRedacted): that form is read key by key, as any other, so
-	// keploy.yml's patterns on the key still hold the live value.
-	if k.redacted(r.Body) && (!form || !k.oneKeyRedacted(r.Body)) {
+	// redacted on unmarked legacy recordings, but for a form of one key whose
+	// value it redacted by its key (oneKeyRedacted): that form is read key by
+	// key, as any other, so keploy.yml's patterns on the key still hold the
+	// live value.
+	if !markedMock && k.redacted(r.Body) && (!form || !k.oneKeyRedacted(r.Body)) {
 		return nil // the whole recorded body is a redacted value
 	}
 	switch {
 	case form:
 		return k.formDiffsTracked(r.Body, string(live), track)
 	case mediaTypeKey(recCT) == "multipart/form-data":
-		return k.multipartDiffs(recCT, r.Body, input.header.Get("Content-Type"), live)
+		return k.multipartDiffs(recCT, r.Body, liveCT, live)
 	}
 	rv, rok := decodeJSONDoc(rec)
 	lv, lok := decodeJSONDoc(live)
 	if rok && lok {
 		var out []strictField
-		k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &out, track)
+		var path []JSONPathStep
+		if k.bodyMatcher != nil {
+			path = make([]JSONPathStep, 0, 8)
+		}
+		k.jsonDiffsTracked(rv, lv, path, "body", "", "body", false, &out, track)
 		return out
+	}
+	if k.bodyMatcher != nil && k.bodyMatcher.WholeBodyMatches() {
+		k.noteRedacted()
+		return nil
 	}
 	if keys, ok := envrewrite.MatchValue(k.envCtx, string(rec), string(live)); ok {
 		track.addSub(keys)
 		return nil
 	}
-	return []strictField{bodyChanged()}
+	f := bodyChanged()
+	if markedMock && k.redactedMarks.HasRedactedBody() {
+		f.why = `redacted body differed; if this value varies across runs, re-record or declare dynamic fields under keploy.yml test.globalNoise.global.requestbody`
+	}
+	return []strictField{f}
 }
 
 // bodyChanged is the field of a body that differs as a whole.
@@ -1806,15 +2077,38 @@ func (k strictKnown) formDiffsTracked(rec, live string, track *bodyEnvTracker) [
 			continue
 		}
 		// keploy.yml's patterns decide a key they guard (fieldCovers): no
-		// noise learned on it excuses a value they refuse.
+		// noise learned on it or redaction hook excuses a value they refuse.
 		guarded := k.guards(key)
-		if sameMembers(rv, lv) || !guarded && (k.learnedAt(path, "") || redacted[key]) {
+		markedMock := k.marked()
+		formMarked := markedMock && k.redactedMarks.HasRedactedFormKey(key)
+		if sameMembers(rv, lv) || (!guarded && (k.learnedAt(path, "") || (!markedMock && redacted[key]))) {
 			continue
 		}
 		if !guarded && len(rv) == 1 && len(lv) == 1 {
 			if keys, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
 				track.addSub(keys)
 				continue
+			}
+		}
+		if formMarked {
+			liveOK := true
+			if guarded {
+				for _, v := range lv {
+					if !k.n.body.Covers(key, v, true) {
+						liveOK = false
+						break
+					}
+				}
+			}
+			if liveOK {
+				if k.bodyMatcher != nil && k.bodyMatcher.FormFieldMatches(key, rv, lv) {
+					k.noteRedacted()
+					continue
+				}
+				if k.redactedMarks.HasRotatingFormKey(key) && k.hooks != nil && len(lv) == 1 && k.hooks.IsRotatingValue("body.form."+key, lv[0]) {
+					k.noteRotating()
+					continue
+				}
 			}
 		}
 		// A JWT whose claims hold times the learn step learned is held to
@@ -1839,12 +2133,21 @@ func (k strictKnown) formDiffsTracked(rec, live string, track *bodyEnvTracker) [
 		}
 		// A recorded value the obfuscator redacted is not held to the
 		// patterns; the key's other recorded values and the live ones are.
-		covered, refusal := k.fieldCovers(key, k.unredacted(rv), lv)
+		recHeld := rv
+		if formMarked {
+			recHeld = nil
+		} else if !markedMock {
+			recHeld = k.unredacted(rv)
+		}
+		covered, refusal := k.fieldCovers(key, recHeld, lv)
 		if covered {
 			continue
 		}
 		f := shaped(path, shape, models.DiffKindValueChanged, "", "")
 		k.refuseField(&f, refusal, path, shape)
+		if f.why == "" && formMarked {
+			f.why = fmt.Sprintf("redacted form field %q differed; if this value varies across runs, declare requestbody: {%s: []} under keploy.yml test.globalNoise.global.requestbody", path, key)
+		}
 		out = append(out, f)
 	}
 	return out
@@ -1940,23 +2243,30 @@ func (k strictKnown) multipartDiffs(recCT, rec, liveCT string, live []byte) []st
 	if !rok || !lok || len(rp) != len(lp) {
 		return []strictField{bodyChanged()}
 	}
+	markedMock := k.marked()
 	var out []strictField
 	for i := range rp {
 		path, shape := "body."+rp[i].name, "body."+shapeKey(rp[i].name)
 		var refusal *patternRefusal
 		var why string
+		partMarked := markedMock && k.redactedMarks.HasRedactedMultipartPart(rp[i].name)
+		guarded := k.guards(rp[i].name)
+		livePatternOK := !guarded || k.n.body.Covers(rp[i].name, string(lp[i].data), true)
 		switch {
 		case rp[i].name != lp[i].name || rp[i].file != lp[i].file:
 			return append(out, bodyChanged())
 		case bytes.Equal(rp[i].data, lp[i].data):
 			continue
-		case rp[i].file == "" && (k.n.body.Covers(rp[i].name, "", false) || !k.guards(rp[i].name) && (k.learnedAt(path, "") || k.redacted(string(rp[i].data)))):
+		case partMarked && livePatternOK && k.bodyMatcher != nil && k.bodyMatcher.MultipartPartMatches(i, rp[i].name, rp[i].file, rp[i].data, lp[i].data):
+			k.noteRedacted()
+			continue
+		case rp[i].file == "" && (k.n.body.Covers(rp[i].name, "", false) || !guarded && (k.learnedAt(path, "") || (!markedMock && k.redacted(string(rp[i].data))))):
 			continue
 		case rp[i].file == "":
 			// A JWT whose claims hold times the learn step learned is held
 			// to that check (claimsHeld). keploy.yml's patterns and a clock
 			// rule decide a field they name alone.
-			if !k.guards(rp[i].name) {
+			if !guarded {
 				if claims, ok, claimWhy := k.claimsHeld(path, string(rp[i].data), string(lp[i].data)); claims {
 					if ok {
 						continue
@@ -1968,7 +2278,7 @@ func (k strictKnown) multipartDiffs(recCT, rec, liveCT string, live []byte) []st
 			// A recorded value the obfuscator redacted is not held to the
 			// patterns; the live one is.
 			held := []string{string(rp[i].data)}
-			if k.redacted(held[0]) {
+			if partMarked || (!markedMock && k.redacted(held[0])) {
 				held = nil
 			}
 			var covered bool
@@ -1980,6 +2290,8 @@ func (k strictKnown) multipartDiffs(recCT, rec, liveCT string, live []byte) []st
 		k.refuseField(&f, refusal, path, shape)
 		if why != "" {
 			f.why = why
+		} else if f.why == "" && partMarked {
+			f.why = fmt.Sprintf("redacted multipart field %q differed; if this value varies across runs, declare requestbody: {%s: []} under keploy.yml test.globalNoise.global.requestbody", path, rp[i].name)
 		}
 		out = append(out, f)
 	}
@@ -2036,11 +2348,17 @@ func decodeJSONDoc(b []byte) (interface{}, bool) {
 // scalar by value. learned: a container the mock learned holds this value, so
 // only its type is compared.
 func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField) {
-	k.jsonDiffsTracked(r, l, exact, risk, shape, learned, out, nil)
+	k.jsonDiffsTracked(r, l, nil, exact, risk, shape, learned, out, nil)
 }
 
-func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField, track *bodyEnvTracker) {
+func (k strictKnown) jsonDiffsTracked(r, l interface{}, jsonPath []JSONPathStep, exact, risk, shape string, learned bool, out *[]strictField, track *bodyEnvTracker) {
 	name := "body"
+	dotPath := ""
+	if exact != "body" {
+		dotPath = strings.TrimPrefix(strings.TrimPrefix(exact, "body"), ".")
+	}
+	markedMock := k.marked()
+	leafMarked := markedMock && k.redactedMarks.HasRedactedBodyPath(dotPath)
 	// refusal is, where keploy.yml's noise guards this field with patterns
 	// one side's value is outside of, why it is compared.
 	var refusal *patternRefusal
@@ -2055,7 +2373,8 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 		// Not both covered: an entry that names the field has patterns.
 		// Each side outside them is named, but a recorded value the
 		// obfuscator redacted, which is not held to them.
-		recHeld := !isScalar(r) || !k.redacted(scalarText(r))
+		recRedacted := (!markedMock && k.redacted(scalarText(r))) || leafMarked
+		recHeld := !isScalar(r) || !recRedacted
 		if refusal = k.bodyRefusal(risk, outside(!liveOK, valueShape(l, true)), outside(!recOK && recHeld, valueShape(r, true))); refusal != nil {
 			guarded = true
 			// A difference of the field itself is a type change unless
@@ -2063,10 +2382,23 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 			refusal.container = !isScalar(l)
 		}
 	}
-	// A recorded value the obfuscator redacted is not compared; under
-	// keploy.yml's patterns the live value alone is held to them.
-	if isScalar(r) && k.redacted(scalarText(r)) && (!guarded || liveOK) {
+	// On unmarked legacy recordings, a recorded value the obfuscator redacted
+	// is not compared; under keploy.yml's patterns the live value alone is
+	// held to them.
+	if !markedMock && isScalar(r) && k.redacted(scalarText(r)) && (!guarded || liveOK) {
 		return
+	}
+	// On marked recordings, enforce keploy.yml patterns (guarded => liveOK)
+	// BEFORE accepting any redacted or rotating body value.
+	if leafMarked && isScalar(r) && isScalar(l) && (!guarded || liveOK) && (jsonKind(r) != jsonKind(l) || !sameScalar(r, l)) {
+		if k.bodyMatcher != nil && k.bodyMatcher.JSONLeafMatches(jsonPath, r, l) {
+			k.noteRedacted()
+			return
+		}
+		if k.redactedMarks.HasRotatingBodyPath(dotPath) && k.hooks != nil && k.hooks.IsRotatingValue("body."+dotPath, scalarText(l)) {
+			k.noteRotating()
+			return
+		}
 	}
 	// keploy.yml's patterns decide a field they guard: no noise learned on
 	// it, or on a container holding it, excuses a value they refuse.
@@ -2111,11 +2443,15 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 			lc, inLive := lv[key]
 			switch {
 			case inRec && inLive:
-				k.jsonDiffsTracked(rc, lc, exact+"."+key, childRisk, childShape, learned, out, track)
+				childPath := jsonPath
+				if k.bodyMatcher != nil {
+					childPath = append(jsonPath, JSONPathStep{Key: key, Index: -1})
+				}
+				k.jsonDiffsTracked(rc, lc, childPath, exact+"."+key, childRisk, childShape, learned, out, track)
 			// A member only the live body has is excused by an entry that
 			// does not name id keys (CoversAdded): one that does speaks for
 			// the recorded members, and a new id is none of them.
-			case inRec && (k.n.body.Covers(childRisk, scalarText(rc), false) || isScalar(rc) && k.redacted(scalarText(rc)) && !k.guards(childRisk)),
+			case inRec && (k.n.body.Covers(childRisk, scalarText(rc), false) || !markedMock && isScalar(rc) && k.redacted(scalarText(rc)) && !k.guards(childRisk)),
 				!inRec && k.n.body.CoversAdded(childRisk):
 			case !inLive:
 				if !k.guards(childRisk) {
@@ -2140,7 +2476,11 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 			return
 		}
 		for i := range rv {
-			k.jsonDiffsTracked(rv[i], lv[i], exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out, track)
+			childPath := jsonPath
+			if k.bodyMatcher != nil {
+				childPath = append(jsonPath, JSONPathStep{Index: i})
+			}
+			k.jsonDiffsTracked(rv[i], lv[i], childPath, exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out, track)
 		}
 	default:
 		if learned || sameScalar(r, l) {
@@ -2164,10 +2504,15 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 		if held {
 			return
 		}
+		if guarded && liveOK && (leafMarked || (!markedMock && k.redacted(scalarText(r)))) {
+			return
+		}
 		f := shaped(name, shape, models.DiffKindValueChanged, scalarText(r), scalarText(l))
 		k.refuseField(&f, refusal, exact, shape)
 		if claims {
 			f.why = shape + " " + claimWhy
+		} else if f.why == "" && leafMarked {
+			f.why = fmt.Sprintf("redacted field %q differed; if this value varies across runs, declare requestbody: {%s: []} under keploy.yml test.globalNoise.global.requestbody", name, risk)
 		}
 		if strings.Contains(risk, "[]") {
 			// Elements of an array share one name, so the values would not

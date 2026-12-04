@@ -184,7 +184,7 @@ func markRepeat(report *models.MockMismatchReport, a integrations.AnsweredCall, 
 		report.ClosestMock = m.Name
 		report.FieldDiffs, report.Differs, report.FieldReasons, report.Diff = nil, nil, nil, ""
 		report.ClosestOnAnotherRoute = false // m is this call, answered earlier
-		report.ClosestMockReq = renderMockRequest(m.Spec.HTTPReq, m.Noise)
+		report.ClosestMockReq = renderMock(m)
 	}
 	report.Repeat = models.NewRepeatNote(m.Name, a.AnsweredAt, m.Spec.ReqTimestampMock, report.At)
 	report.Repeat.Background, report.Repeat.SkippedRead = a.Background, a.SkippedRead

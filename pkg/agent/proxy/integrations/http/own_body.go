@@ -306,6 +306,7 @@ type ownPrint struct {
 	learned    []string
 	learnedKey string
 	noise      []string
+	redacted   []string
 	sum        uint64
 	decided    bool
 }
@@ -322,7 +323,7 @@ var ownPrints, livePrints, sameCallChecks atomic.Int64
 // holds it now: its learned noise's keys, its redacted values.
 func (p *ownPrint) under(m *models.Mock, userKey string) bool {
 	learned := httpNoiseAdapter{}.StoredNoise(m)
-	if p.userKey != userKey || !slices.Equal(p.noise, m.Noise) || len(p.learned) != len(learned) {
+	if p.userKey != userKey || !slices.Equal(p.noise, mockLegacyNoise(m)) || !slices.Equal(p.redacted, m.RedactedList()) || len(p.learned) != len(learned) {
 		return false
 	}
 	for _, k := range p.learned {
@@ -345,7 +346,13 @@ func (r *ownRead) printOf(m *models.Mock, user map[string][]string, userKey stri
 	}
 	ownPrints.Add(1)
 	learned := slices.Sorted(maps.Keys(httpNoiseAdapter{}.StoredNoise(m)))
-	p := &ownPrint{userKey: userKey, learned: learned, learnedKey: keysKey(learned), noise: slices.Clone(m.Noise)}
+	p := &ownPrint{
+		userKey:    userKey,
+		learned:    learned,
+		learnedKey: keysKey(learned),
+		noise:      slices.Clone(mockLegacyNoise(m)),
+		redacted:   slices.Clone(m.RedactedList()),
+	}
 	if rv, ok := r.decoded(); ok {
 		p.sum, p.decided = matcher.NewJSONPrinter(printedNoise(user, learned)).Print(rv, httpNoiseAdapter{}.RecordedValueIsNoise(m))
 	}

@@ -5,48 +5,77 @@ import (
 	"log"
 	"regexp"
 	"regexp/syntax"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// NoiseChecker holds compiled regex patterns from Mock.Noise for efficient
-// repeated checking during mock matching. Safe for concurrent use.
+// NoiseChecker holds compiled regex patterns from Mock.Noise and optional exact
+// redacted string values for efficient repeated checking during mock matching.
+// Safe for concurrent use.
 type NoiseChecker struct {
 	patterns []*regexp.Regexp
+	exact    map[string]struct{}
 }
 
-// Global cache for compiled regexes to avoid recompiling the same patterns
-// across multiple mock comparisons. Bounded to maxNoiseCacheSize entries;
-// when the limit is reached the cache is cleared to reclaim memory.
-const maxNoiseCacheSize = 1024
+// Global caches for compiled regexes avoid recompiling the same patterns across
+// multiple mock comparisons. Both entry count and total pattern bytes are
+// bounded; when either limit is reached the cache is cleared to reclaim memory.
+// Oversized individual patterns are compiled directly without being cached.
+const (
+	maxNoiseCacheSize           = 1024
+	maxNoiseCacheBytes          = 4 << 20
+	maxSingleCachedPatternBytes = 64 << 10
+)
 
 var (
-	noiseCacheMu sync.RWMutex
-	noiseCache   = make(map[string]*regexp.Regexp)
+	noiseCacheMu    sync.RWMutex
+	noiseCache      = make(map[string]*regexp.Regexp)
+	noiseCacheBytes int
+	noiseCompiles   atomic.Int64
 )
+
+// NoiseCompiles is the count of regex patterns compiled via getCachedRegexp in
+// this process.
+func NoiseCompiles() int64 {
+	return noiseCompiles.Load()
+}
 
 // getCachedRegexp returns a compiled regex for pattern, using a bounded cache.
 // Invalid patterns are cached as nil entries to avoid repeated compile attempts.
+// Patterns larger than maxSingleCachedPatternBytes are compiled directly without
+// inserting into the global cache.
 func getCachedRegexp(pattern string) *regexp.Regexp {
+	if len(pattern) > maxSingleCachedPatternBytes {
+		noiseCompiles.Add(1)
+		compiled, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil
+		}
+		return compiled
+	}
 	noiseCacheMu.RLock()
 	re, found := noiseCache[pattern]
 	noiseCacheMu.RUnlock()
 	if found {
 		return re // may be nil for previously-invalid patterns
 	}
+	noiseCompiles.Add(1)
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		compiled = nil // will be cached as negative result
 	}
 	noiseCacheMu.Lock()
-	// Evict all entries when cache is full to bound memory usage.
-	if len(noiseCache) >= maxNoiseCacheSize {
-		noiseCache = make(map[string]*regexp.Regexp)
-	}
 	if old, exists := noiseCache[pattern]; exists {
 		compiled = old
 	} else {
+		// Evict all entries when cache reaches entry or byte limit to bound memory usage.
+		if len(noiseCache) >= maxNoiseCacheSize || noiseCacheBytes+len(pattern) > maxNoiseCacheBytes {
+			noiseCache = make(map[string]*regexp.Regexp)
+			noiseCacheBytes = 0
+		}
 		noiseCache[pattern] = compiled
+		noiseCacheBytes += len(pattern)
 	}
 	noiseCacheMu.Unlock()
 	return compiled
@@ -56,28 +85,54 @@ func getCachedRegexp(pattern string) *regexp.Regexp {
 // Returns nil if patterns is nil or empty — callers should nil-check before use,
 // or use the methods directly which handle nil receivers.
 func NewNoiseChecker(patterns []string) *NoiseChecker {
-	if len(patterns) == 0 {
-		return nil
-	}
-	compiled := make([]*regexp.Regexp, 0, len(patterns))
-	for _, p := range patterns {
-		if re := getCachedRegexp(p); re != nil {
-			compiled = append(compiled, re)
-		} else {
-			log.Printf("keploy: ignoring invalid noise regex pattern %q in Mock.Noise — check the pattern syntax", p)
-		}
-	}
-	if len(compiled) == 0 {
-		return nil
-	}
-	return &NoiseChecker{patterns: compiled}
+	return NewNoiseCheckerWithExact(patterns, nil)
 }
 
-// IsNoisy reports whether value matches any of the obfuscation noise patterns,
-// indicating it was redacted and should be skipped during match scoring.
+// NewNoiseCheckerWithExact builds a NoiseChecker from optional regex patterns
+// (legacy Mock.Noise) and optional exact string values (recorded values at
+// explicitly redacted positions). Exact values are stored in a lookup set and
+// never compiled as regular expressions. Returns nil with zero allocations when
+// both patterns and exact are empty.
+func NewNoiseCheckerWithExact(patterns []string, exact []string) *NoiseChecker {
+	if len(patterns) == 0 && len(exact) == 0 {
+		return nil
+	}
+	var exactSet map[string]struct{}
+	for _, s := range exact {
+		if s == "" {
+			continue
+		}
+		if exactSet == nil {
+			exactSet = make(map[string]struct{}, len(exact))
+		}
+		exactSet[s] = struct{}{}
+	}
+	var compiled []*regexp.Regexp
+	if len(patterns) > 0 {
+		compiled = make([]*regexp.Regexp, 0, len(patterns))
+		for _, p := range patterns {
+			if re := getCachedRegexp(p); re != nil {
+				compiled = append(compiled, re)
+			} else {
+				log.Printf("keploy: ignoring invalid noise regex pattern %q in Mock.Noise — check the pattern syntax", p)
+			}
+		}
+	}
+	if len(compiled) == 0 && len(exactSet) == 0 {
+		return nil
+	}
+	return &NoiseChecker{patterns: compiled, exact: exactSet}
+}
+
+// IsNoisy reports whether value matches any exact redacted value or obfuscation
+// noise pattern, indicating it was redacted and should be skipped during match
+// scoring.
 func (nc *NoiseChecker) IsNoisy(value string) bool {
 	if nc == nil {
 		return false
+	}
+	if _, ok := nc.exact[value]; ok {
+		return true
 	}
 	for _, re := range nc.patterns {
 		if re.MatchString(value) {
@@ -87,15 +142,20 @@ func (nc *NoiseChecker) IsNoisy(value string) bool {
 	return false
 }
 
-// IsNoisyWithin reports whether a part of value matches one of the
-// patterns as IsNoisy matches a whole value: each pattern is read with the
-// anchors at its start and end dropped. A text the obfuscator redacted a
-// value in (a SQL statement, a header's "Bearer " value) holds the
-// redacted value among other text, and the pattern it wrote, anchored on
-// the redacted value alone, matches it only so.
+// IsNoisyWithin reports whether a part of value matches an exact redacted value
+// or one of the patterns as IsNoisy matches a whole value: each pattern is read
+// with the anchors at its start and end dropped. A text the obfuscator redacted
+// a value in (a SQL statement, a header's "Bearer " value) holds the redacted
+// value among other text, and the pattern it wrote, anchored on the redacted
+// value alone, matches it only so.
 func (nc *NoiseChecker) IsNoisyWithin(value string) bool {
 	if nc == nil {
 		return false
+	}
+	for s := range nc.exact {
+		if s != "" && strings.Contains(value, s) {
+			return true
+		}
 	}
 	for _, re := range nc.patterns {
 		if unanchored(re).MatchString(value) {
@@ -106,8 +166,9 @@ func (nc *NoiseChecker) IsNoisyWithin(value string) bool {
 }
 
 var (
-	unanchoredMu    sync.RWMutex
-	unanchoredCache = make(map[string]*regexp.Regexp)
+	unanchoredMu         sync.RWMutex
+	unanchoredCache      = make(map[string]*regexp.Regexp)
+	unanchoredCacheBytes int
 	// unanchoredCompiles counts the patterns compiled without their anchors
 	// (unanchored): one a pattern, however many values and checkers read it.
 	unanchoredCompiles atomic.Int64
@@ -126,13 +187,16 @@ func UnanchoredCompiles() int64 {
 // when it holds none, or when it cannot be read again.
 func unanchored(re *regexp.Regexp) *regexp.Regexp {
 	pattern := re.String()
-	unanchoredMu.RLock()
-	u, found := unanchoredCache[pattern]
-	unanchoredMu.RUnlock()
-	if found {
-		return u
+	cacheable := len(pattern) <= maxSingleCachedPatternBytes
+	if cacheable {
+		unanchoredMu.RLock()
+		u, found := unanchoredCache[pattern]
+		unanchoredMu.RUnlock()
+		if found {
+			return u
+		}
 	}
-	u = re
+	u := re
 	if parsed, err := syntax.Parse(pattern, syntax.Perl); err == nil {
 		// A pattern of anchors alone matches an empty value only: read
 		// without them it would match every text.
@@ -143,11 +207,20 @@ func unanchored(re *regexp.Regexp) *regexp.Regexp {
 			}
 		}
 	}
-	unanchoredMu.Lock()
-	if len(unanchoredCache) >= maxNoiseCacheSize {
-		unanchoredCache = make(map[string]*regexp.Regexp)
+	if !cacheable {
+		return u
 	}
-	unanchoredCache[pattern] = u
+	unanchoredMu.Lock()
+	if old, exists := unanchoredCache[pattern]; exists {
+		u = old
+	} else {
+		if len(unanchoredCache) >= maxNoiseCacheSize || unanchoredCacheBytes+len(pattern) > maxNoiseCacheBytes {
+			unanchoredCache = make(map[string]*regexp.Regexp)
+			unanchoredCacheBytes = 0
+		}
+		unanchoredCache[pattern] = u
+		unanchoredCacheBytes += len(pattern)
+	}
 	unanchoredMu.Unlock()
 	return u
 }

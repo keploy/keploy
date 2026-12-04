@@ -631,8 +631,8 @@ type hookSpy struct {
 	calls    []string
 	complete []rec.RecordingCompleteContext
 	// stoppable says, for each AfterRecordingComplete, whether its context
-	// can end (a second interrupt stops the pass through it) and has no
-	// deadline.
+	// is live, carries no deadline, and can end (a second interrupt stops
+	// the pass through it).
 	stoppable []bool
 }
 
@@ -690,7 +690,7 @@ func TestRecordPassesCasesAndMocksThroughTheHooks(t *testing.T) {
 	require.Less(t, slices.Index(hooks.calls, "before-case set test-1"), slices.Index(hooks.calls, "after-case set test-1"))
 	require.Equal(t, []rec.RecordingCompleteContext{{TestSetID: "set", Path: cfg.Path}}, hooks.complete)
 	// The post-record pass runs as keploy record's does
-	// (rec.RunAfterRecordingHook): live, with no deadline, and under a
+	// (rec.RunAfterRecordingHook): live, without a deadline, and under a
 	// context a second interrupt can end, so a long pass can be stopped.
 	require.Equal(t, []bool{true}, hooks.stoppable, "the hook's context is live, has no deadline, and can be ended")
 	_, err := os.Stat(filepath.Join(dir, "set", "mappings.yaml"))
@@ -764,6 +764,94 @@ func TestRecordAPressAtTheOfferStopsThePostRecordPass(t *testing.T) {
 	require.Equal(t, 1, logs.FilterMessageSnippet("Stopping the post-record pass now").FilterField(zap.String("testSetID", "set")).Len(),
 		"the stop says once that the second interrupt stopped the pass: %v", logs.All())
 	require.False(t, utils.MarkInterruptedAgain(), "the offer to stop the pass still stands after the pass ended")
+}
+
+type spyPublishStore struct {
+	FileStore
+	pushed []string
+}
+
+func (s *spyPublishStore) Push(_ context.Context, name string) error {
+	s.pushed = append(s.pushed, name)
+	return nil
+}
+
+type failingAfterHook struct {
+	rec.BaseRecordHooks
+	err error
+}
+
+func (h *failingAfterHook) AfterRecordingComplete(_ context.Context, _ *rec.RecordingCompleteContext) error {
+	return h.err
+}
+
+func TestRecordRefusesToPublishWhenRedactionIncomplete(t *testing.T) {
+	utils.ErrCode = 0
+	t.Cleanup(func() { utils.ErrCode = 0 })
+
+	for name, tc := range map[string]struct {
+		hookErr   error
+		wantErr   bool
+		wantPush  bool
+		wantFiles []string
+	}{
+		"clean hook publishes": {
+			hookErr:  nil,
+			wantErr:  false,
+			wantPush: true,
+		},
+		"incomplete redaction refuses push and returns error": {
+			hookErr: &rec.RedactionIncompleteError{
+				Err:   errors.New("yaml decode error"),
+				Files: []string{"set/mocks.yaml"},
+			},
+			wantErr:   true,
+			wantPush:  false,
+			wantFiles: []string{"set/mocks.yaml"},
+		},
+		"sentinel incomplete redaction refuses push and returns error": {
+			hookErr:  rec.ErrRedactionIncomplete,
+			wantErr:  true,
+			wantPush: false,
+		},
+		"generic hook failure skips publish": {
+			hookErr:  errors.New("transient hook failure"),
+			wantErr:  false,
+			wantPush: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			instr := newRunnerInstr(t, sequentialMarks()...)
+			instr.incoming = []*models.TestCase{caseAt("test-1", runnerT0.Add(5*time.Millisecond))}
+			instr.mocks = []*models.Mock{mockAt("mock-0", runnerT0.Add(6*time.Millisecond))}
+			cfg := instrConfig(instr.composeInstr, utils.Native, "go test -json ./...")
+			cfg.Path = t.TempDir()
+			withRequests(cfg)
+			core, logs := observer.New(zapcore.WarnLevel)
+			store := &spyPublishStore{}
+			hook := &failingAfterHook{err: tc.hookErr}
+			svc := New(zap.New(core), instr, stubMockDB{}, mapdb.New(zap.NewNop(), t.TempDir(), ""), store, hook, cfg)
+			svc.(TestDBSetter).SetTestDB(&memTestDB{})
+
+			err := svc.Record(context.Background())
+			if tc.wantErr {
+				require.ErrorIs(t, err, rec.ErrRedactionIncomplete)
+				entries := logs.FilterMessageSnippet("sensitive values may remain in the clear").All()
+				require.Len(t, entries, 1)
+				require.Equal(t, zapcore.ErrorLevel, entries[0].Level)
+				if len(tc.wantFiles) > 0 {
+					require.Equal(t, []interface{}{tc.wantFiles[0]}, entries[0].ContextMap()["files"])
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.wantPush {
+				require.Equal(t, []string{"set"}, store.pushed)
+			} else {
+				require.Empty(t, store.pushed, "must not call store.Push when post-record hook fails")
+			}
+		})
+	}
 }
 
 func TestCorrelateCasesPairsAMockWithACaseOfTheSameFlowAcrossEntries(t *testing.T) {

@@ -272,10 +272,26 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	// When multiple candidates fit and at least one carries explicit redaction
+	// marks, stably prefer Tier 0 (exact literal) > Tier 1 (exact redacted) >
+	// Tier 2 (rotating excuse) so a caller's own recorded credential always
+	// outranks another caller's rotating excuse, including under stateful
+	// cursor picking.
+	bestTier := strictTierRotating
+	if len(fits) > 1 && hasAnyRedacted(fits) {
+		_, fits, bestTier = rankStrictFits(ctx, input, live, fits, n)
+	}
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
-		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && len(strictDiff(ctx, input, live, m, n)) == 0
+		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		if bestTier < strictTierRotating && m.HasRedactions() {
+			var used strictRedactionUsed
+			return len(strictDiffTracking(ctx, input, live, m, n, &used)) == 0 && used.tier() <= bestTier
+		}
+		return len(strictDiff(ctx, input, live, m, n)) == 0
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
 	if answered != nil {
@@ -368,38 +384,132 @@ func strictNames(mocks []*models.Mock) []string {
 // path differ. It never says so of a recording in which strictDiff finds no
 // difference.
 type strictSieve struct {
-	method, path string
+	method, path, escapedPath string
 	// masked is the live path, keploy.yml's url noise masked, as pathDiffs
 	// splits it.
 	masked string
-	url    []*regexp.Regexp
+	// redacted is computed lazily (ensureRedactedPath) at most once per
+	// request, ONLY when a candidate mock or index carries
+	// models.RedactedURLPath.
+	redactedChecked bool
+	redacted        string
+	redactedEscaped string
+	redactedMasked  string
+	redactedOK      bool
+	url             []*regexp.Regexp
 }
 
 func newStrictSieve(input *req, n strictNoise) strictSieve {
 	s := strictSieve{method: input.method, url: n.url}
 	if input.url != nil {
 		s.path = input.url.Path
+		s.escapedPath = input.url.EscapedPath()
 	}
 	s.masked = strings.TrimPrefix(maskURLNoise(s.path, n.url), "/")
 	return s
 }
 
+func (s *strictSieve) ensureRedactedPath() bool {
+	if s.redactedChecked {
+		return s.redactedOK
+	}
+	s.redactedChecked = true
+	if redEsc, ok := redactedLivePath(s.escapedPath); ok {
+		redDec := unescapePathOrRaw(redEsc)
+		s.redacted = redDec
+		s.redactedEscaped = redEsc
+		s.redactedMasked = strings.TrimPrefix(maskURLNoise(redDec, s.url), "/")
+		s.redactedOK = true
+	}
+	return s.redactedOK
+}
+
 // mayBe reports whether m may be the live call. A recording of another method
 // is not (strictDiff's "method"), nor one that recorded no request. Nor is
-// one whose path, keploy.yml's url noise masked, is not the live one's, unless
-// the mock learned a place of its URL (pathDiffs then lets a learned segment
-// differ): pathDiffs compares the masked paths' segments, and two paths that
-// split into the same segments are the same string.
-func (s strictSieve) mayBe(m *models.Mock) bool {
+// one whose path, keploy.yml's url noise masked, is not the live one's (or,
+// when m carries models.RedactedURLPath, its redacted form), unless the mock
+// learned a place of its URL (pathDiffs then lets a learned segment differ).
+func (s *strictSieve) mayBe(m *models.Mock) bool {
 	r := m.Spec.HTTPReq
 	if r == nil || string(r.Method) != s.method {
 		return false
 	}
-	path, _ := recordedStrictURL(m)
+	recURL := recordedStrictURLMeta(m)
+	path := recURL.path
 	if path == s.path || learnsURL(m) {
 		return true
 	}
-	return strings.TrimPrefix(maskURLNoise(path, s.url), "/") == s.masked
+	masked := strings.TrimPrefix(maskURLNoise(path, s.url), "/")
+	if masked == s.masked {
+		return true
+	}
+	if m.HasRedactedURLPath() && s.ensureRedactedPath() {
+		return path == s.redacted || recURL.escapedPath == s.redactedEscaped || masked == s.redactedMasked
+	}
+	return false
+}
+
+// preferExactStrictFits stably partitions fits into three tiers:
+//   - Tier 0: exact literal matches (no redaction or rotating excuse used)
+//   - Tier 1: exact redacted matches (Redact(live) == recorded, no rotating excuse)
+//   - Tier 2: rotating credential excuses
+//
+// Relative pool order is preserved within each tier and no candidate is dropped.
+func preferExactStrictFits(ctx context.Context, input *req, live destination, fits []*models.Mock, n strictNoise) []*models.Mock {
+	ordered, _, _ := rankStrictFits(ctx, input, live, fits, n)
+	return ordered
+}
+
+// rankStrictFits stably partitions fits into Tier 0 (exact literal), Tier 1
+// (exact redacted), and Tier 2 (rotating excuse), returning both the full
+// stably-ordered slice and the highest non-empty tier with its tier rank.
+func rankStrictFits(ctx context.Context, input *req, live destination, fits []*models.Mock, n strictNoise) (ordered, top []*models.Mock, bestTier int) {
+	var exact, redacted, rotating []*models.Mock
+	for _, m := range fits {
+		if !m.HasRedactions() {
+			exact = append(exact, m)
+			continue
+		}
+		var used strictRedactionUsed
+		if len(strictDiffTracking(ctx, input, live, m, n, &used)) != 0 {
+			rotating = append(rotating, m)
+			continue
+		}
+		switch used.tier() {
+		case strictTierExact:
+			exact = append(exact, m)
+		case strictTierRedacted:
+			redacted = append(redacted, m)
+		default:
+			rotating = append(rotating, m)
+		}
+	}
+	switch {
+	case len(exact) > 0:
+		top, bestTier = exact, strictTierExact
+	case len(redacted) > 0:
+		top, bestTier = redacted, strictTierRedacted
+	default:
+		top, bestTier = rotating, strictTierRotating
+	}
+	nonEmpty := 0
+	if len(exact) > 0 {
+		nonEmpty++
+	}
+	if len(redacted) > 0 {
+		nonEmpty++
+	}
+	if len(rotating) > 0 {
+		nonEmpty++
+	}
+	if nonEmpty <= 1 {
+		return fits, fits, bestTier
+	}
+	ordered = make([]*models.Mock, 0, len(fits))
+	ordered = append(ordered, exact...)
+	ordered = append(ordered, redacted...)
+	ordered = append(ordered, rotating...)
+	return ordered, top, bestTier
 }
 
 // learnsURL reports whether m learned a place of its URL or a read of the
@@ -794,7 +904,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	diffs := fieldDiffs(diag.differs)
 	differs := differsOf(diag.differs)
 	redactFieldDiffs(diffs, places, request.URL.EscapedPath())
-	r := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+	b := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
 		WithDestination(dest).
 		WithComparedDestinations(comparedDests).
 		WithPhase(phase, candidateCount).
@@ -802,9 +912,32 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 		WithPatternMisses(patternMisses(diag.differs)...).
 		WithoutNoise(payloadHashPaths()...).
 		WithRenderedRequests(
-			renderMockRequest(closest.Spec.HTTPReq, closest.Noise),
+			renderMock(closest),
 			renderLiveRequest(request, liveBody, places),
-		).Build()
+		)
+	if closest.HasRedactions() {
+		if closest.HasRedactedHeader("authorization") && closest.Spec.HTTPReq != nil {
+			if rv := headerValue(closest.Spec.HTTPReq.Header, "Authorization"); rv != "" {
+				if _, isSigV4 := parseSigV4Authorization(rv); !isSigV4 {
+					b.WithRedactedAuthorization()
+				}
+			}
+		}
+		var redURL []string
+		for _, d := range diffs {
+			if d.Path == "path" && closest.HasRedactedURLPath() {
+				redURL = append(redURL, d.Path)
+			} else if d.Path == "query" && closest.HasRedactedRawQuery() {
+				redURL = append(redURL, d.Path)
+			} else if q, ok := strings.CutPrefix(d.Path, "query."); ok && closest.HasRedactedQuery(q) {
+				redURL = append(redURL, d.Path)
+			}
+		}
+		if len(redURL) > 0 {
+			b.WithRedactedURLFields(redURL...)
+		}
+	}
+	r := b.Build()
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)

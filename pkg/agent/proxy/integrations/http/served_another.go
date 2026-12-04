@@ -670,7 +670,7 @@ func (h *HTTP) collectWinningExcusals(ctx context.Context, input *req, x *models
 	}
 	absentOK := integrations.AbsentOKFor(mockDb, x)
 	if strictMode {
-		n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withUserHeaders(ctx).withSources(mockDb)
 		k := newStrictKnown(x, n, nil)
 		k.envCtx = ctx
 		recPath, recQuery := recordedStrictURL(x)
@@ -894,12 +894,12 @@ func reportFieldExcusals(ctx context.Context, input *req, x *models.Mock, header
 // x again, and a recording whose request or redacted values are not what
 // was rendered is rendered again.
 func renderedOf(x *models.Mock) string {
-	key := renderKey{places: placesKey(x.Spec.HTTPReq, x.Noise), method: x.Spec.HTTPReq.Method}
+	key := renderKey{places: placesKeyFor(x), method: x.Spec.HTTPReq.Method}
 	if s, ok := servedRenders.get(key); ok {
 		return s
 	}
 	rendersMade.Add(1)
-	s := renderMockRequest(x.Spec.HTTPReq, x.Noise)
+	s := renderMock(x)
 	servedRenders.put(key, s)
 	return s
 }

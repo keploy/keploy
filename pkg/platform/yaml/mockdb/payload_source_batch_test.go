@@ -142,3 +142,79 @@ func TestPayloadSource_BatchLoadSingleOpen(t *testing.T) {
 		})
 	}
 }
+
+func TestPayloadSource_BatchLoadPreservesMockRedacted(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	ctx := context.Background()
+
+	wantMarks := []string{
+		"body.password",
+		"header.authorization",
+		"rotating.header.x-amz-security-token",
+	}
+
+	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			ys := NewWithFormat(zap.NewNop(), dir, "mocks", format)
+			base := time.Date(2024, 1, 2, 10, 0, 0, 0, time.UTC)
+
+			const n = 20
+			for i := 0; i < n; i++ {
+				m := &models.Mock{
+					Version: models.GetVersion(),
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{"type": "mocks", "operation": fmt.Sprintf("POST /login/%d", i)},
+						HTTPReq: &models.HTTPReq{
+							Method:     "POST",
+							URL:        fmt.Sprintf("http://svc/login/%d", i),
+							ProtoMajor: 1,
+							ProtoMinor: 1,
+							Header:     map[string]string{"Authorization": "Bearer RED_TOK"},
+							Body:       `{"password":"RED_PW"}`,
+						},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf(`{"idx":%d}`, i)},
+						ReqTimestampMock: base.Add(time.Duration(i) * time.Millisecond),
+						ResTimestampMock: base.Add(time.Duration(i)*time.Millisecond + time.Microsecond),
+					},
+				}
+				if i%2 == 0 {
+					m.SetRedacted(wantMarks)
+				}
+				if err := ys.InsertMock(ctx, m, "set-red"); err != nil {
+					t.Fatalf("InsertMock %d: %v", i, err)
+				}
+			}
+			if err := ys.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			idx, err := ys.IndexTestSetMocks(ctx, "set-red", time.Time{}, time.Time{}, nil, nil)
+			if err != nil {
+				t.Fatalf("IndexTestSetMocks: %v", err)
+			}
+			all := append(append([]*models.Mock(nil), idx.Filtered...), idx.Unfiltered...)
+			if len(all) != n {
+				t.Fatalf("indexed %d mocks, want %d", len(all), n)
+			}
+
+			resolved, readBack, err := models.WithPayloads(ctx, all)
+			if err != nil {
+				t.Fatalf("WithPayloads: %v", err)
+			}
+			if readBack != n {
+				t.Fatalf("readBack = %d, want %d", readBack, n)
+			}
+			for i, m := range resolved {
+				if i%2 == 0 {
+					if !reflect.DeepEqual(m.RedactedList(), wantMarks) {
+						t.Fatalf("mock %d RedactedList() = %v, want %v", i, m.RedactedList(), wantMarks)
+					}
+				} else if m.HasRedactions() {
+					t.Fatalf("unmarked mock %d unexpectedly has redactions %v", i, m.RedactedList())
+				}
+			}
+		})
+	}
+}

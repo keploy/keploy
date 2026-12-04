@@ -466,9 +466,10 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 }
 
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
-// noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
+// noise, the noise learned onto m, and m's redacted values (Mock.Noise and
+// Mock.Redacted).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, recMock: m, values: mockRedactedNoiseChecker(m), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -549,12 +550,13 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise)}
+	return httpKnown{n: n, recMock: m, values: mockRedactedNoiseChecker(m)}
 }
 
 type httpKnown struct {
 	n       learnNoise
 	learned map[string][]string
+	recMock *models.Mock
 	values  *util.NoiseChecker
 	// clocks are the places an earlier learning learned as reads of the
 	// application's clock (clocksOf): no learned noise excuses them, so the
@@ -611,7 +613,7 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 			return true, false
 		}
 	}
-	if scalarLeaf(ref) && k.values != nil && k.values.IsNoisy(ref.Value) {
+	if scalarLeaf(ref) && (mockMarksLeaf(k.recMock, ref.Path, ref.Noise) || (k.values != nil && k.values.IsNoisy(ref.Value))) {
 		// A value the obfuscator redacted is not compared; where
 		// keploy.yml's patterns guard the leaf, the live value alone is
 		// held to them.
@@ -660,7 +662,7 @@ func (k httpKnown) Declares(l learn.Leaf) bool {
 	if name, ok := strings.CutPrefix(l.Noise, "header."); ok && k.n.ownHeaders[name] {
 		return false
 	}
-	return !k.values.IsNoisy(l.Value) && k.n.declared(l)
+	return !mockMarksLeaf(k.recMock, l.Path, l.Noise) && !k.values.IsNoisy(l.Value) && k.n.declared(l)
 }
 
 func hasKey(m map[string][]string, k string) bool {
@@ -1345,7 +1347,7 @@ func (s *learnSieve) shapes(m *models.Mock, masked string, spent bool) bool {
 		learnShapes.Add(1)
 		return true
 	}
-	if spent || masked != s.masked && !learnsURL(m) && len(m.Noise) == 0 {
+	if spent || masked != s.masked && !learnsURL(m) && !mockHasRedactedValues(m) {
 		return false
 	}
 	learnShapes.Add(1)
