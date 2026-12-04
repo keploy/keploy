@@ -16,6 +16,7 @@ func TestWindowsCommandLine(t *testing.T) {
 		`.\node_modules\.bin\jest.cmd`: true,
 		`C:\path\python.exe`:           true,
 		`d:\tools\bin\runner.bat`:      true,
+		`\usr\bin\env`:                 true,
 	}
 	for _, tc := range []struct{ name, cmd, want string }{
 		{"a plain command", `go test -p 1 -json ./...`, `cmd /S /C "go test -p 1 -json ./..."`},
