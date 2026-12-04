@@ -1894,7 +1894,7 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 		WithDiff(p.diffAt(places)).
 		WithNextSteps(p.next)
 	if closest != nil {
-		b = b.WithRenderedRequests(renderMockRequest(closest.Spec.HTTPReq, closest.Noise), renderLiveRequest(request, liveBody, places))
+		b = b.WithRenderedRequests(renderMock(closest), renderLiveRequest(request, liveBody, places))
 	}
 	r := b.Build()
 	r.Given = p.given
@@ -1992,7 +1992,7 @@ func (h *HTTP) exactOnly(ctx context.Context, input *req, pool []*models.Mock, m
 	if len(pool) == 0 {
 		return nil, false, false, nil
 	}
-	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
+	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withUserHeaders(ctx).withSources(mockDb), statefulMocks)
 	if err != nil || retry || served == nil {
 		return nil, false, retry, err
 	}

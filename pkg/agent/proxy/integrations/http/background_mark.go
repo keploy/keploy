@@ -126,7 +126,7 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 		return false, nil, nil
 	}
 	live := liveDestination(ctx, input)
-	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise)
+	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withUserHeaders(ctx)
 	// Declared clock rules belong to the call's round: do not apply a newly
 	// restaged set's sources (whose mock names restart) to an earlier set's
 	// recordings. Every recording returned by BackgroundRecordingsAt is a
@@ -438,6 +438,9 @@ func differingHTTPPlaces(m *models.Mock, input *req, diffs []strictField, recLea
 		p := f.diff.Path
 		switch {
 		case p == "path":
+			if m.HasRedactedURLPath() {
+				return nil, false
+			}
 			recPath, _ := recordedStrictURL(m)
 			rPath, lPath := k.urlPathOf(recPath), k.urlPathOf(input.url.Path)
 			if len(rPath.segs) != len(lPath.segs) {
@@ -458,6 +461,9 @@ func differingHTTPPlaces(m *models.Mock, input *req, diffs []strictField, recLea
 			}
 		case strings.HasPrefix(p, "query."):
 			qPlace := "url." + p
+			if mockMarksLeaf(m, qPlace, qPlace) {
+				return nil, false
+			}
 			rl, rok := recLeaves.leafAt(qPlace, bgLeafTextOnly)
 			ll, lok := liveLeaves.leafAt(qPlace, bgLeafTextOnly)
 			if !rok || !lok || rl.Value == ll.Value {
@@ -465,6 +471,9 @@ func differingHTTPPlaces(m *models.Mock, input *req, diffs []strictField, recLea
 			}
 			placeSet[qPlace] = true
 		case strings.HasPrefix(p, "header."):
+			if mockMarksLeaf(m, p, p) {
+				return nil, false
+			}
 			rv, rok := bgRecordedLeafValue(m, recLeaves, p, bgLeafTextOnly)
 			ll, lok := liveLeaves.leafAt(p, bgLeafTextOnly)
 			if !rok || !lok || rv == ll.Value {
@@ -481,7 +490,7 @@ func differingHTTPPlaces(m *models.Mock, input *req, diffs []strictField, recLea
 				if !lok || rl.Type != ll.Type || rl.Value == ll.Value {
 					continue
 				}
-				if k.learnedAt(exact, rl.Noise) || k.redacted(rl.Value) {
+				if k.learnedAt(exact, rl.Noise) || k.redacted(rl.Value) || mockMarksLeaf(m, exact, rl.Noise) {
 					continue
 				}
 				if _, ok := recLeaves.leafAt(exact, kind); !ok {

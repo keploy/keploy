@@ -125,7 +125,7 @@ func recordedBytes(mocks []*models.Mock, method models.Method) int64 {
 // redacted padding doesn't skew a score. A ranking reads it candidate by
 // candidate and keeps none: with noise it is a copy of each.
 func fuzzyBody(m *models.Mock) string {
-	return util.StripNoisyJSON(m.Spec.HTTPReq.EffectiveBody(), util.NewNoiseChecker(m.Noise))
+	return util.StripNoisyJSON(m.Spec.HTTPReq.EffectiveBody(), mockRedactedNoiseChecker(m))
 }
 
 // trimCommonEnds cuts what a and b share at their start and then at their

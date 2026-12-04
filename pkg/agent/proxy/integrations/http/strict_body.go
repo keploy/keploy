@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -38,6 +37,9 @@ type bodyBucket struct {
 	// full-round fast path on owned and pool views (never on sharedIx).
 	next    map[uint64]*atomic.Int64
 	restCur atomic.Int64
+	// hasRedactedBody is true when at least one mock filed in this bucket
+	// carries a body redaction mark in Mock.Redacted.
+	hasRedactedBody bool
 }
 
 func (b *bodyBucket) cursorOf(sum uint64) *atomic.Int64 {
@@ -90,6 +92,10 @@ var strictBodyFilings, learnBodyFilings atomic.Int64
 // pass compares that recording's body otherwise. A bucket is filed once, on
 // the first call that reads it so; key names it.
 func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func(p int) (uint64, bool)) (*bodyBucket, error) {
+	return f.fileMarked(ctx, key, ps, print, nil)
+}
+
+func (f *bodyFilings) fileMarked(ctx context.Context, key string, ps []int, print func(p int) (uint64, bool), redacted func(p int) bool) (*bodyBucket, error) {
 	f.mu.RLock()
 	if b, ok := f.filed[key]; ok {
 		f.mu.RUnlock()
@@ -112,6 +118,9 @@ func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func
 	for _, p := range ps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if redacted != nil && redacted(p) {
+			b.hasRedactedBody = true
 		}
 		if sum, ok := print(p); ok {
 			s := append(b.byPrint[sum], p)
@@ -148,6 +157,62 @@ func (b *bodyBucket) of(sum uint64) []int {
 	return out
 }
 
+// ofWithRedacted returns the bucket positions matching raw print sum, plus any
+// positions matching redacted print redSum (when hasRed is true and redSum !=
+// sum), plus b.rest, all sorted in bucket order.
+func (b *bodyBucket) ofWithRedacted(sum, redSum uint64, hasRed bool) []int {
+	if !hasRed || redSum == sum {
+		return b.of(sum)
+	}
+	red := b.byPrint[redSum]
+	if len(red) == 0 {
+		return b.of(sum)
+	}
+	same := b.byPrint[sum]
+	if len(same) == 0 && len(b.rest) == 0 {
+		return red
+	}
+	out := make([]int, 0, len(same)+len(red)+len(b.rest))
+	out = append(out, same...)
+	out = append(out, red...)
+	out = append(out, b.rest...)
+	slices.Sort(out)
+	return out
+}
+
+// strictBodyLookup carries the live request's raw body print and lazily
+// computes the redacted body print at most once per request, ONLY when a
+// bucket actually contains a mock with HasRedactedBody().
+type strictBodyLookup struct {
+	sum        uint64
+	printed    bool
+	liveCT     string
+	liveBody   []byte
+	redChecked bool
+	redSum     uint64
+	redPrinted bool
+}
+
+func (l *strictBodyLookup) redactedPrint() (uint64, bool) {
+	if !l.printed {
+		return 0, false
+	}
+	if l.redChecked {
+		return l.redSum, l.redPrinted
+	}
+	l.redChecked = true
+	hooks := loadHTTPRedactionHooks()
+	if hooks == nil {
+		return 0, false
+	}
+	redBody, ok := hooks.RedactBodyForPrint(l.liveCT, l.liveBody)
+	if !ok {
+		return 0, false
+	}
+	l.redSum, l.redPrinted = bodyPrint([]byte(redBody), nil)
+	return l.redSum, l.redPrinted
+}
+
 // livePrint is the print of a strict call's body where its bucket is read by
 // its recordings' bodies (bodyFilings.file), ok false where the call
 // compares every recording of its bucket: where keploy.yml declares noise of request bodies
@@ -167,8 +232,8 @@ func livePrint(db integrations.MockMemDb, n strictNoise, body []byte) (uint64, b
 // strictDiff may find no difference in a body of another print: where m
 // learned noise of its body or a read of the clock in it (learnedAt), where
 // its recorded body is a form or a multipart one (compared key by key and part
-// by part), or where its body, or a value in it, is one the obfuscator
-// redacted (compared with no live value).
+// by part), where its body carries propagated or rotating redactions, or where
+// an unmarked legacy recording's body holds an obfuscator-redacted value.
 func plainPrint(m *models.Mock) (uint64, bool) {
 	r := m.Spec.HTTPReq
 	if r.BodyUndecoded {
@@ -181,7 +246,13 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	case "application/x-www-form-urlencoded", "multipart/form-data":
 		return 0, false
 	}
-	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
+	if m.HasRedactedBody() {
+		if m.HasRedactedBodyPropagated() || m.HasAnyRotatingBody() {
+			return 0, false
+		}
+		return bodyPrint([]byte(r.Body), nil)
+	}
+	k := strictKnown{values: mockLegacyNoiseChecker(m)}
 	if k.redacted(r.Body) {
 		return 0, false
 	}

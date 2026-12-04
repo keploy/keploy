@@ -49,6 +49,9 @@ type strictIndex struct {
 	// bodies are buckets of byPath filed by their recordings' bodies
 	// (plainPrint), each on the first call that reads it so.
 	bodies *bodyFilings
+	// hasRedactedPath is true when at least one entry in this index carries
+	// models.RedactedURLPath.
+	hasRedactedPath bool
 }
 
 // strictIndexBuilds counts the strict indexes built, and strictVisits the
@@ -79,6 +82,9 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 			}
 			p := len(ix.entries)
 			ix.entries = append(ix.entries, m)
+			if m.HasRedactedURLPath() {
+				ix.hasRedactedPath = true
+			}
 			if learnsURL(m) {
 				ix.wild[string(r.Method)] = append(ix.wild[string(r.Method)], p)
 				continue
@@ -90,24 +96,53 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 	return ix
 }
 
+func (ix *strictIndex) positionsForKey(ctx context.Context, key string, body *strictBodyLookup) ([]int, error) {
+	exact := ix.byPath[key]
+	if body.printed && len(exact) > 0 {
+		b, err := ix.bodies.fileMarked(
+			ctx,
+			key,
+			exact,
+			func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) },
+			func(p int) bool { return ix.entries[p].HasRedactedBody() },
+		)
+		if err != nil {
+			return nil, err
+		}
+		if b.hasRedactedBody {
+			redSum, rOK := body.redactedPrint()
+			exact = b.ofWithRedacted(body.sum, redSum, rOK)
+		} else {
+			exact = b.of(body.sum)
+		}
+	}
+	return exact, nil
+}
+
 // positions are the entries a call of the sieve's method and masked path may
 // be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
 // body has a print (body, livePrint), only the recordings of that print and
 // those whose body does not compare plainly (plainPrint).
-func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
-	key := s.method + " " + s.masked
-	exact, wild := ix.byPath[key], ix.wild[s.method]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) })
+func (ix *strictIndex) positions(ctx context.Context, s *strictSieve, body *strictBodyLookup) ([]int, error) {
+	exact, err := ix.positionsForKey(ctx, s.method+" "+s.masked, body)
+	if err != nil {
+		return nil, err
+	}
+	var redacted []int
+	if ix.hasRedactedPath && s.ensureRedactedPath() && s.redactedMasked != s.masked {
+		redacted, err = ix.positionsForKey(ctx, s.method+" "+s.redactedMasked, body)
 		if err != nil {
 			return nil, err
 		}
-		exact = b.of(body)
 	}
-	if len(wild) == 0 {
+	wild := ix.wild[s.method]
+	if len(redacted) == 0 && len(wild) == 0 {
 		return exact, nil
 	}
-	out := append(append(make([]int, 0, len(exact)+len(wild)), exact...), wild...)
+	out := make([]int, 0, len(exact)+len(redacted)+len(wild))
+	out = append(out, exact...)
+	out = append(out, redacted...)
+	out = append(out, wild...)
 	slices.Sort(out)
 	return out, nil
 }
@@ -150,7 +185,7 @@ type strictLook struct {
 // printed (livePrint), or false where the call reads the store instead
 // (learnIndexes.of's rule). err is ctx's, where it ends while the test's own
 // recordings are filed by their bodies.
-func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, body uint64, printed bool) (strictLook, bool, error) {
+func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s *strictSieve, body *strictBodyLookup) (strictLook, bool, error) {
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
@@ -168,7 +203,7 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			if !ok {
 				return strictLook{}, false, nil
 			}
-			at, err := own.atBody(ctx, s, owned, body, printed)
+			at, err := own.atBody(ctx, s, owned, body)
 			if err != nil {
 				return strictLook{}, false, err
 			}
@@ -235,8 +270,8 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
 // body and printed are the call's body's print (livePrint).
-func (l strictLook) candidates(ctx context.Context, s strictSieve, body uint64, printed bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
-	ps, err := l.ix.positions(ctx, s, body, printed)
+func (l strictLook) candidates(ctx context.Context, s *strictSieve, body *strictBodyLookup, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
+	ps, err := l.ix.positions(ctx, s, body)
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +364,9 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
-	body, printed := livePrint(db, n, input.body)
-	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, body, printed)
+	sum, printed := livePrint(db, n, input.body)
+	body := strictBodyLookup{sum: sum, printed: printed, liveCT: input.header.Get("Content-Type"), liveBody: input.body}
+	look, ok, err := h.strictIx.of(ctx, base, db, n, &sieve, &body)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -371,7 +407,7 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 		}
 	}
 	live := liveDestination(ctx, input)
-	cands, err := look.candidates(ctx, sieve, body, printed, mockSpent, spent)
+	cands, err := look.candidates(ctx, &sieve, &body, mockSpent, spent)
 	if err != nil {
 		return nil, false, err
 	}

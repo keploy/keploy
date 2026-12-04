@@ -1450,9 +1450,13 @@ func (r *Recorder) SetConsole(w io.Writer) { r.console = w }
 // hook does data-driven work (the Basic-Auth re-key), so a panic is plausible;
 // recover, log, and let teardown continue.
 func (r *Recorder) afterRecordingComplete(ctx context.Context, testSetID string) {
+	r.afterRecordingCompleteWith(ctx, testSetID, false)
+}
+
+func (r *Recorder) afterRecordingCompleteWith(ctx context.Context, testSetID string, drainTimedOut bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			r.logger.Error("AfterRecordingComplete hook panicked; recording is saved but the post-record pass did not finish. Check your RecordHooks implementation.",
+			r.logger.Error("AfterRecordingComplete hook panicked; recording is saved but the post-record pass did not finish and sensitive values may remain in the clear. Check your RecordHooks implementation.",
 				zap.Any("panic", rec), zap.String("testSetID", testSetID))
 		}
 	}()
@@ -1462,11 +1466,97 @@ func (r *Recorder) afterRecordingComplete(ctx context.Context, testSetID string)
 	// cancellation, and without a deadline: the pass runs in full however
 	// loaded the machine is, and a second interrupt, once offered, stops it.
 	if hookErr := RunAfterRecordingHook(ctx, r.logger, r.hooks, &RecordingCompleteContext{
-		TestSetID: testSetID,
-		Path:      r.config.Path,
+		TestSetID:     testSetID,
+		Path:          r.config.Path,
+		DrainTimedOut: drainTimedOut,
 	}, r.noticeEvery()); hookErr != nil {
+		if files, incomplete := IsRedactionIncomplete(hookErr); incomplete {
+			r.logger.Error("post-record redaction did not complete; sensitive values may remain in the clear in the saved recording",
+				zap.Error(hookErr), zap.String("testSetID", testSetID), zap.Strings("files", files))
+			return
+		}
 		r.logger.Error("AfterRecordingComplete hook failed; recording is saved but a post-record pass may be incomplete. Check your RecordHooks implementation.",
 			zap.Error(hookErr), zap.String("testSetID", testSetID))
+	}
+}
+
+// mockFileLocker is an optional capability on the mock store (implemented by
+// *mockdb.MockYaml) that serializes a set's mock-file appends against a
+// whole-file rewrite during a drain-timeout post-record pass.
+type mockFileLocker interface {
+	LockSetFiles(testSetID string, wait time.Duration) (unlock func(), ok bool)
+}
+
+// wedgedWriterWait is how long the post-record pass of a stop whose drain timed
+// out waits for the mock files. The drain timed out because something stopped
+// moving; a save that did holds its file, and must not hold the stop too.
+var wedgedWriterWait = 30 * time.Second
+
+// hasRecordHooks reports whether non-noop record hooks are registered.
+func hasRecordHooks(h RecordHooks) bool {
+	if h == nil {
+		return false
+	}
+	switch h.(type) {
+	case BaseRecordHooks, *BaseRecordHooks:
+		return false
+	default:
+		return true
+	}
+}
+
+// runEndOfRecordingHooks runs AfterRecordingComplete for sets once writes have
+// settled. When the record drain timed out and non-noop hooks are registered,
+// it flushes the mock store and holds each set's mock-file locks across the
+// hook (passing DrainTimedOut=true) so any still-live persist goroutine blocks
+// instead of racing a file rewrite and losing mocks. When the store could not
+// write every mock, the hook is skipped; an error warning about clear secrets
+// is logged only when non-noop hooks are registered.
+func (r *Recorder) runEndOfRecordingHooks(ctx context.Context, sets []string, recordDrainedCleanly, storeWrote bool) {
+	if len(sets) == 0 {
+		return
+	}
+	if !storeWrote {
+		if !hasRecordHooks(r.hooks) {
+			r.logger.Warn("skipping the end-of-recording hook: the mock store could not write every mock, so the mock file is unfinished",
+				zap.String("testSetID", sets[0]))
+			return
+		}
+		r.logger.Error("skipping the end-of-recording hook: the mock store could not write every mock, so post-record passes (including secret redaction) did not run and sensitive values may remain in the clear",
+			zap.String("testSetID", sets[0]))
+		return
+	}
+	if !recordDrainedCleanly {
+		if !hasRecordHooks(r.hooks) {
+			r.logger.Warn("skipping the end-of-recording hook: the record drain timed out, so a mock or test-case write may still be in flight; the post-record pass is skipped to avoid racing an unfinished write. The recording itself is saved.",
+				zap.String("testSetID", sets[0]))
+			return
+		}
+		r.logger.Warn("the record drain timed out; flushing in-flight mock store writes before running the post-record pass so redaction is not silently skipped",
+			zap.String("testSetID", sets[0]))
+		if err := r.closeMockStore(r.mockDB, drainProgressEvery); err != nil {
+			r.mocksNotWritten(err)
+			r.logger.Error("skipping the end-of-recording hook after drain timeout: the mock store could not finish writing mocks, so post-record redaction did not run and sensitive values may remain in the clear",
+				zap.Error(err), zap.String("testSetID", sets[0]))
+			return
+		}
+	}
+	for _, id := range sets {
+		var unlock func()
+		if !recordDrainedCleanly {
+			if locker, ok := r.mockDB.(mockFileLocker); ok {
+				if unlock, ok = locker.LockSetFiles(id, wedgedWriterWait); !ok {
+					r.logger.Error("skipping the end-of-recording hook after a drain timeout: a save that has stopped moving still holds the mock file, so post-record passes (including secret redaction) did not run and sensitive values may remain in the clear",
+						zap.String("testSetID", id))
+					continue
+				}
+			}
+		}
+		// afterRecordingCompleteWith recovers hook panics, so unlock always runs.
+		r.afterRecordingCompleteWith(ctx, id, !recordDrainedCleanly)
+		if unlock != nil {
+			unlock()
+		}
 	}
 }
 
@@ -2421,31 +2511,21 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			}
 		}
 
-		// End-of-recording hook (issue #1867 Basic-Auth re-key): every test case
-		// and mock is now drained to disk, so a cross-artifact pass can correlate
-		// them. Best-effort — a failure never invalidates the recording.
-		//
-		// Gated on a CLEAN drain. DrainErrGroupStatus reports timedOut when a
-		// persist goroutine ignored cancellation and may still be appending to the
-		// test-set files (the insert goroutines write on persistCtx =
-		// WithoutCancel, so they do NOT stop on the teardown cancel). The hook's
-		// consumer rewrites a whole mock file (read → rewrite → atomic rename), so
-		// a mock appended between its read and its rename would be silently dropped
-		// into a valid-but-short file. Skipping the pass on the timeout path costs
-		// one recording's post-record work; running it risks a truncated mock set.
+		// End-of-recording hook (e.g. Basic-Auth re-key and post-record secret
+		// redaction): runs over each recorded test set once writes have settled.
+		// On a drain timeout when non-noop hooks are registered,
+		// runEndOfRecordingHooks flushes the mock store and holds each set's
+		// mock-file locks across the hook (passing DrainTimedOut=true) so any
+		// still-live persist goroutine cannot race a whole-file rewrite and drop
+		// newly appended mocks. When no hooks are registered or the store could
+		// not write every mock, the pass is skipped.
 		if recordingStarted && newTestSetID != "" {
-			switch {
-			case !recordDrainedCleanly:
-				r.logger.Warn("skipping the end-of-recording hook: the record drain timed out, so a mock or test-case write may still be in flight; the post-record pass is skipped to avoid racing an unfinished write. The recording itself is saved.",
-					zap.String("testSetID", newTestSetID))
-			case !storeWrote:
-				r.logger.Warn("skipping the end-of-recording hook: the mock store could not write every mock, so the mock file is unfinished",
-					zap.String("testSetID", newTestSetID))
-			default:
-				for _, s := range roll.all() {
-					r.afterRecordingComplete(ctx, s.id)
-				}
+			allSets := roll.all()
+			setIDs := make([]string, len(allSets))
+			for i, s := range allSets {
+				setIDs[i] = s.id
 			}
+			r.runEndOfRecordingHooks(ctx, setIDs, recordDrainedCleanly, storeWrote)
 		}
 
 		// Deferred-orphan revoke: a test case whose owned mock was lost after it

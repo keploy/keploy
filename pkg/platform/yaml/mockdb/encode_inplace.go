@@ -39,6 +39,7 @@ type inPlaceDoc struct {
 	Spec         any                 `yaml:"spec"`
 	Async        *models.AsyncMeta   `yaml:"async,omitempty"`
 	Noise        *yaml.DocNoise      `yaml:"noise,omitempty"`
+	Redacted     []string            `yaml:"redacted,omitempty"`
 	LastUpdated  *models.LastUpdated `yaml:"last_updated,omitempty"`
 	Curl         string              `yaml:"curl,omitempty"`
 	ConnectionID string              `yaml:"connectionId,omitempty"`
@@ -89,6 +90,7 @@ func encodeMockInPlace(mock *models.Mock) (any, bool, error) {
 		ConnectionID: mock.ConnectionID,
 		Async:        mock.Spec.Async,
 		Noise:        yaml.NewDocNoise(mock.Noise, mock.Spec.ReqBodyNoise),
+		Redacted:     mock.RedactedList(),
 		Variables:    mock.Spec.Variables.Persisted(),
 		Clocks:       maps.Clone(mock.Spec.Clocks),
 		Authored:     mock.Spec.Authored.Clone(),

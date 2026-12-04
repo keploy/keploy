@@ -136,7 +136,16 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if err != nil {
 		return hit, err
 	}
-	best := h.byteEqualBody(input.body, schemaMatched)
+	headerPreferred := schemaMatched
+	if statefulMocks {
+		if hooks := loadHTTPRedactionHooks(); hooks != nil && len(schemaMatched) > 1 && len(input.header) > 0 && hasAnyRedactedHeader(schemaMatched) {
+			headerPreferred = hooks.PreferHeaderMatches(input.header, schemaMatched)
+		}
+	}
+	best := h.byteEqualBody(input.body, headerPreferred)
+	if best == nil && len(headerPreferred) < len(schemaMatched) {
+		best = h.byteEqualBody(input.body, schemaMatched)
+	}
 	if best == nil {
 		return hit, nil
 	}

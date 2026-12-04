@@ -3,7 +3,6 @@ package http
 import (
 	"net/http"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -28,6 +27,6 @@ func SameRecordedBody(rec *models.Mock, learned map[string][]string, noise Reque
 		return false
 	}
 	header := http.Header{"Content-Type": {contentType}}
-	k := strictKnown{n: strictNoise{body: matcher.NewNoiseLookup(noise.Body)}, learned: learned, values: util.NewNoiseChecker(rec.Noise)}
+	k := strictKnown{n: strictNoise{body: matcher.NewNoiseLookup(noise.Body)}, learned: learned, values: mockRedactedNoiseChecker(rec)}
 	return len(k.bodyDiffs(rec.Spec.HTTPReq, &req{body: body, header: header})) == 0
 }
