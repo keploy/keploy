@@ -45,10 +45,12 @@ import (
 // oldest such request itself, under its own lock, while that request is its
 // manager's (fitHoldLocked); and once it has let go of its lock, those of the
 // other managers, one manager's lock at a time (holdPool.settle). So the
-// process holds more than the budget only while a reaper call that took it
-// past is still running (by what that call held), or while the requests that
-// could bring it back are claimed: whenever no reaper call is running, it is
-// within it. TestProcessHoldNeverPassesItsBudget and
+// process holds more than the budget for requests in flight (holdPool.held)
+// only while a reaper call that took it past is still running (by what that
+// call held), or while the requests that could bring it back are claimed:
+// whenever no reaper call is running, held stays within it. Deferred-cut stubs
+// share total up to their own smaller cap (maxStubBytes) and never cause a
+// request in flight to be given up. TestProcessHoldNeverPassesItsBudget and
 // TestProcessHoldStaysWithinItsBudgetUnderConcurrentApps drive many managers
 // against it.
 //
@@ -98,8 +100,12 @@ const MaxHeldBytes int64 = 64 << 20
 type holdPool struct {
 	limit int64
 	// total is the sum of what the members have published
-	// (SyncMockManager.pooled).
+	// (SyncMockManager.pooled) plus the managers' deferred-cut stubs
+	// (syncDeferredPoolLocked).
 	total atomic.Int64
+	// stubs is the part of total the managers' deferred cuts take
+	// (syncDeferredPoolLocked): never a reason to give a request up.
+	stubs atomic.Int64
 	// mu guards members: the managers holding something, as of what they
 	// published. A leaf: taken under a manager's mu, never the other way
 	// around.
@@ -132,6 +138,13 @@ func (p *holdPool) unlockOwnShed() {
 		p.afterOwnGiveUp()
 	}
 }
+
+// maxStubBytes bounds the deferred cuts' stubs of the process, within its
+// budget.
+const maxStubBytes int64 = 8 << 20
+
+// held is what the managers hold for their requests in flight, together.
+func (p *holdPool) held() int64 { return p.total.Load() - p.stubs.Load() }
 
 // processHold is the hold budget every manager of the process shares.
 var processHold = newHoldPool(MaxHeldBytes)
@@ -246,7 +259,7 @@ func (m *SyncMockManager) oldestUnclaimedLocked() int64 {
 // reaper call left for after its lock (settleLetGo).
 func (m *SyncMockManager) settlePool() {
 	m.settleLetGo()
-	if p := m.pool; p != nil && p.total.Load() > p.limit {
+	if p := m.pool; p != nil && p.held() > p.limit {
 		p.settle()
 	}
 }
@@ -276,7 +289,7 @@ func (p *holdPool) settleLocked() (gaveUp []poolGiveUp) {
 		passed[v] = true
 	}
 	var stale map[*SyncMockManager]int64 // what each was chosen for, when that changed
-	for p.total.Load() > p.limit {
+	for p.held() > p.limit {
 		v, at := p.oldestOverShare(nil, 0, 0, passed)
 		if v == nil {
 			return gaveUp
@@ -337,7 +350,7 @@ func (m *SyncMockManager) giveUpForPool(p *holdPool, at int64) (poolGiveUp, pool
 	var g poolGiveUp
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p.total.Load() <= p.limit {
+	if p.held() <= p.limit {
 		return g, poolWithin
 	}
 	p.mu.Lock()

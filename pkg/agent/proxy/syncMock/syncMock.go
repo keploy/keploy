@@ -773,6 +773,40 @@ type SyncMockManager struct {
 	// sharedLossMu, as lostOver is, so a test case whose window holds one is
 	// left out or revoked, never sent between the two.
 	cutLost Spans
+
+	// discarded holds closed [start, end] spans of exchanges discarded by
+	// deduplication, size-limiting, or filtering (NoteDiscardedWindow). It
+	// never participates in retention, ownership, flushing, or recentWindows;
+	// it is consulted only at the stale cutoff (and when a held mock is let go)
+	// to defer OnDrop for leftovers of discarded exchanges while keeping
+	// cutLost leave-out and revoke safety active. Has its own leaf mutex, safe
+	// to acquire under m.mu.
+	discarded discardedSpans
+	// deferredCutMocks holds lightweight stubs of stale-cut mocks whose
+	// request time fell inside a recorded discarded span and whose OnDrop
+	// notification was deferred because no already-sent test case owned them
+	// at cut time. Each stub keeps only the fields OnDrop readers inspect
+	// (request/response timestamps, ConnectionID, Metadata, and TestModeInfo),
+	// drops all payloads, is skipped when OnDrop is nil, is counted against
+	// the shared MaxHeldBytes hold-pool budget, and is cleared under memory
+	// pressure. Their request times are still recorded in cutLost; if a kept
+	// test case is later left out for one (SendingTestCase /
+	// SendTestCaseOfDests), the matching stub is popped and handed to OnDrop
+	// then. deferredCutSpans + deferredCutEvicted provide a fail-safe if
+	// stubs are evicted by count, budget, or memory pressure. Guarded by
+	// sharedLossMu.
+	deferredCutMocks      []deferredCutMock
+	deferredCutBytes      int64
+	deferredCutPooled     int64
+	deferredCutSpans      Spans
+	deferredCutEvicted    bool
+	deferredCutEnded      bool
+	deferredCutEndedEpoch uint64
+	// canDeferCutDrop, when set (SetCanDeferCutDrop), decides whether a
+	// stale-cut mock belongs solely to this manager's recording and may defer
+	// OnDrop until a kept test case hits it. Nil means every per-test mock
+	// may defer; false fires OnDrop immediately.
+	canDeferCutDrop atomic.Pointer[func(*models.Mock) bool]
 	// lostFrom is the earliest request the current recording recorded in
 	// lostOver or cutLost (leaveOutSpan), zero when none: the window of its
 	// test case with no request time (tcWindow.open) is read from it, so it
@@ -2760,26 +2794,180 @@ const staleCutoffWhy = "the buffer's stale cutoff: a per-test mock more than 7 s
 // an unread answer, or one no test needs (neededByNone), leaves out none.
 // shared says it was one any test may need.
 func (m *SyncMockManager) leaveOutCut(mock *models.Mock, epoch uint64, named func(string)) (left leftOut, shared bool) {
+	left, shared, _ = m.leaveOutCutDeferred(mock, epoch, named, false)
+	return left, shared
+}
+
+// leaveOutCutDeferred is leaveOutCut with optional OnDrop deferral for
+// stale-cut mocks whose request time lay inside a recorded discarded span.
+// Even when deferDrop is true, cutLost is still recorded and any already-sent
+// test case whose window holds the mock is still revoked; deferred is returned
+// true only when no kept test case was immediately proved to own the mock (so
+// OnDrop is deferred until a later SendingTestCase leaves a kept test out for
+// it, and stays silent if none ever does).
+func (m *SyncMockManager) leaveOutCutDeferred(mock *models.Mock, epoch uint64, named func(string), deferDrop bool) (left leftOut, shared, deferred bool) {
 	// Defence in depth: callers preserve async-lane and open-at-stop mocks
 	// before stale-cut eviction, so keep the invariant here that one never
 	// leaves out tests.
 	if mock.IsUndelivered() || isOpenAtStopMock(mock) || mock.TestModeInfo.IsAsyncLane || m.neededByNone(mock, epoch) {
-		return leftOut{}, false
+		return leftOut{}, false, deferDrop
 	}
 	if m.servedToAnyTest(mock, "") {
-		return m.leaveOutAfter(mock, "", epoch, staleCutoffWhy), true
+		return m.leaveOutAfter(mock, "", epoch, staleCutoffWhy), true, false
 	}
 	at := mock.Spec.ReqTimestampMock
-	return m.leaveOutSpan(mock, at, at, &m.cutLost, epoch, staleCutoffWhy, named), false
+	left, deferred = m.leaveOutSpanDeferred(mock, at, at, &m.cutLost, epoch, staleCutoffWhy, named, deferDrop)
+	return left, false, deferred
 }
 
 // leaveOutSpan is leaveOutOver over [from, to], recorded in spans, telling
 // named of each test case it revokes.
 func (m *SyncMockManager) leaveOutSpan(mock *models.Mock, from, to time.Time, spans *Spans, epoch uint64, why string, named func(string)) leftOut {
+	left, _ := m.leaveOutSpanDeferred(mock, from, to, spans, epoch, why, named, false)
+	return left
+}
+
+const (
+	maxDeferredCutMocks  = maxPressureRanges
+	deferredCutMocksKeep = maxDeferredCutMocks * 3 / 4
+)
+
+type deferredCutMock struct {
+	at    time.Time
+	mock  *models.Mock
+	bytes int64
+}
+
+// deferredCutStub returns a lightweight *models.Mock keeping only the fields
+// OnDrop readers inspect (timestamps, ConnectionID, shallow-copied Metadata,
+// Kind, and TestModeInfo), releasing HTTP/DB/gRPC payloads so deferred cuts
+// cannot retain large bodies on the heap.
+func deferredCutStub(mock *models.Mock) *models.Mock {
+	if mock == nil {
+		return nil
+	}
+	var md map[string]string
+	if len(mock.Spec.Metadata) > 0 {
+		md = make(map[string]string, len(mock.Spec.Metadata))
+		for k, v := range mock.Spec.Metadata {
+			md[k] = strings.Clone(v) // a method or a path may be a part of a whole request line
+		}
+	}
+	return &models.Mock{
+		Kind:         mock.Kind,
+		ConnectionID: strings.Clone(mock.ConnectionID),
+		Spec: models.MockSpec{
+			Metadata:         md,
+			ReqTimestampMock: mock.Spec.ReqTimestampMock,
+			ResTimestampMock: mock.Spec.ResTimestampMock,
+		},
+		TestModeInfo: mock.TestModeInfo,
+	}
+}
+
+// syncDeferredPoolLocked updates the shared hold pool's total with any change
+// in deferredCutBytes. Caller holds sharedLossMu.
+func (m *SyncMockManager) syncDeferredPoolLocked(p *holdPool) {
+	if p == nil {
+		p = m.pool
+	}
+	if p == nil {
+		return
+	}
+	if d := m.deferredCutBytes - m.deferredCutPooled; d != 0 {
+		m.deferredCutPooled = m.deferredCutBytes
+		p.stubs.Add(d)
+		p.total.Add(d)
+	}
+}
+
+// clearDeferredCutMocksForPressure releases all deferred cut stubs under memory
+// pressure and refunds their bytes to the shared hold pool. deferredCutSpans
+// and deferredCutEvicted stay set so a kept test case overlapping a dropped
+// mock still fires OnDrop fail-closed.
+func (m *SyncMockManager) clearDeferredCutMocksForPressure() {
+	m.sharedLossMu.Lock()
+	if len(m.deferredCutMocks) > 0 {
+		clear(m.deferredCutMocks)
+		m.deferredCutMocks = nil
+		m.deferredCutBytes = 0
+		m.deferredCutEvicted = true
+		m.syncDeferredPoolLocked(nil)
+	}
+	m.sharedLossMu.Unlock()
+}
+
+// markDeferredCutRecordingEnded prevents late cuts for the just-ended recording
+// epoch (for example, between a DaemonSet drain's end and runtime
+// deregistration) from charging new deferred stubs back into the shared pool.
+func (m *SyncMockManager) markDeferredCutRecordingEnded(epoch uint64) {
+	m.sharedLossMu.Lock()
+	m.deferredCutEnded = true
+	m.deferredCutEndedEpoch = epoch
+	m.sharedLossMu.Unlock()
+}
+
+func (m *SyncMockManager) clearDeferredCutRecordingEnded() {
+	m.sharedLossMu.Lock()
+	m.deferredCutEnded = false
+	m.deferredCutEndedEpoch = 0
+	m.sharedLossMu.Unlock()
+}
+
+// FlushDeferredCutDrops immediately notifies OnDrop for every buffered
+// deferred-cut stub (and any evicted span fail-closed), resets the
+// deferred-cut buffer, and refunds its bytes to the shared hold pool. Called
+// when another session for the same workload registers so cuts deferred while
+// this manager was sole are reported fail-closed before the new session
+// streams test cases.
+func (m *SyncMockManager) FlushDeferredCutDrops() {
+	if m == nil {
+		return
+	}
+	m.sharedLossMu.Lock()
+	var flushed []*models.Mock
+	if len(m.deferredCutMocks) > 0 {
+		flushed = make([]*models.Mock, len(m.deferredCutMocks))
+		for i, entry := range m.deferredCutMocks {
+			flushed[i] = entry.mock
+		}
+		clear(m.deferredCutMocks)
+		m.deferredCutMocks = nil
+		m.deferredCutBytes = 0
+		m.syncDeferredPoolLocked(nil)
+	}
+	if m.deferredCutEvicted {
+		m.deferredCutSpans.mu.Lock()
+		for _, r := range m.deferredCutSpans.closed {
+			flushed = append(flushed, &models.Mock{
+				Spec: models.MockSpec{
+					ReqTimestampMock: r.start,
+					ResTimestampMock: r.end,
+				},
+			})
+		}
+		m.deferredCutSpans.mu.Unlock()
+		m.deferredCutEvicted = false
+	}
+	m.deferredCutSpans.reset()
+	m.sharedLossMu.Unlock()
+	for _, mk := range flushed {
+		m.toldDropped(mk)
+	}
+}
+
+// leaveOutSpanDeferred is leaveOutSpan with atomic deferral tracking under
+// sharedLossMu when deferDrop is true. Recording the deferred mock under the
+// same lock as spans.Record eliminates any race with a concurrent
+// SendingTestCase: either SendingTestCase ran first (so revokeReaching or
+// unnamedReaching finds it and deferred is false -> immediate OnDrop), or
+// SendingTestCase runs after (so cutLost refuses it and pops the deferred mock
+// -> OnDrop fires then).
+func (m *SyncMockManager) leaveOutSpanDeferred(mock *models.Mock, from, to time.Time, spans *Spans, epoch uint64, why string, named func(string), deferDrop bool) (left leftOut, deferred bool) {
 	m.sharedLossMu.Lock()
 	defer m.sharedLossMu.Unlock()
 	if epoch != m.revokeEpoch.Load() {
-		return leftOut{}
+		return leftOut{}, deferDrop
 	}
 	spans.Record(from, to)
 	if m.lostFrom.IsZero() || from.Before(m.lostFrom) {
@@ -2805,7 +2993,6 @@ func (m *SyncMockManager) leaveOutSpan(mock *models.Mock, from, to time.Time, sp
 			m.startupLost[dest] = lostStartup{req: from, fields: lostFields(mock, why)}
 		}
 	}
-	var left leftOut
 	if unnamed := m.sentTCs.unnamedReaching(from); !unnamed.IsZero() {
 		m.perTestUnnamed++
 		left = leftOut{from: from, unnamedThrough: unnamed, perTest: m.perTestUnnamed}
@@ -2816,7 +3003,110 @@ func (m *SyncMockManager) leaveOutSpan(mock *models.Mock, from, to time.Time, sp
 		left.from, left.revoked, left.kept, left.keptSent = from, revoked, m.perTestKept, m.perTestKeptSent
 	}
 	left.reread = m.rereadStartupLocked(epoch)
-	return left
+	if deferDrop && revoked == 0 && left.unnamedThrough.IsZero() && left.reread == nil && !(m.deferredCutEnded && epoch == m.deferredCutEndedEpoch) {
+		m.recordDeferredCutDropLocked(from, mock)
+		return left, true
+	}
+	return left, false
+}
+
+// recordDeferredCutDropLocked stores a lightweight stub of a stale-cut mock
+// whose OnDrop is deferred until a kept test case's window hits it. Skipped
+// when OnDrop is unset or the mock is undelivered. Bounded by both
+// maxDeferredCutMocks and the shared hold-pool byte budget. Caller holds
+// sharedLossMu.
+func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models.Mock) {
+	if mock == nil || at.IsZero() || mock.IsUndelivered() || m.onDrop.Load() == nil {
+		return
+	}
+	w := wallTime(at)
+	m.deferredCutSpans.Record(w, w)
+	stub := deferredCutStub(mock)
+	sz := mockSize(stub)
+	if sz <= 0 {
+		sz = 1
+	}
+	p := m.pool
+	limit := MaxHeldBytes
+	if p != nil {
+		limit = p.limit
+	}
+	overBudget := func() bool {
+		if p != nil {
+			return p.total.Load()+sz > limit || p.stubs.Load()+sz > maxStubBytes
+		}
+		return m.deferredCutBytes+sz > limit
+	}
+	for len(m.deferredCutMocks) > 0 && overBudget() {
+		ev := m.deferredCutMocks[0]
+		m.deferredCutMocks[0] = deferredCutMock{}
+		m.deferredCutMocks = m.deferredCutMocks[1:]
+		m.deferredCutBytes -= ev.bytes
+		m.syncDeferredPoolLocked(p)
+		m.deferredCutEvicted = true
+	}
+	if overBudget() {
+		m.deferredCutEvicted = true
+		return
+	}
+	m.deferredCutMocks = append(m.deferredCutMocks, deferredCutMock{at: w, mock: stub, bytes: sz})
+	m.deferredCutBytes += sz
+	if len(m.deferredCutMocks) > maxDeferredCutMocks {
+		dropN := len(m.deferredCutMocks) - deferredCutMocksKeep
+		var freed int64
+		for i := 0; i < dropN; i++ {
+			freed += m.deferredCutMocks[i].bytes
+		}
+		out := make([]deferredCutMock, deferredCutMocksKeep)
+		copy(out, m.deferredCutMocks[len(m.deferredCutMocks)-deferredCutMocksKeep:])
+		m.deferredCutMocks = out
+		m.deferredCutBytes -= freed
+		m.deferredCutEvicted = true
+	}
+	m.syncDeferredPoolLocked(p)
+}
+
+// takeDeferredCutDropsLocked pops deferred stale-cut mocks whose request time
+// falls in [from, to] (wall clock; zero from means unbounded below). If the
+// stub buffer evicted older entries and deferredCutSpans overlaps [from, to],
+// returns a lightweight stub mock so OnDrop still fires fail-closed. Caller
+// holds sharedLossMu.
+func (m *SyncMockManager) takeDeferredCutDropsLocked(from, to time.Time) []*models.Mock {
+	fromW, toW := wallTime(from), wallTime(to)
+	var popped []*models.Mock
+	if len(m.deferredCutMocks) > 0 {
+		stay := 0
+		var freed int64
+		for _, entry := range m.deferredCutMocks {
+			if (fromW.IsZero() || !entry.at.Before(fromW)) && !entry.at.After(toW) {
+				popped = append(popped, entry.mock)
+				freed += entry.bytes
+				continue
+			}
+			m.deferredCutMocks[stay] = entry
+			stay++
+		}
+		clear(m.deferredCutMocks[stay:])
+		m.deferredCutMocks = m.deferredCutMocks[:stay]
+		if freed > 0 {
+			m.deferredCutBytes -= freed
+			m.syncDeferredPoolLocked(nil)
+		}
+	}
+	if len(popped) == 0 && m.deferredCutEvicted {
+		if over, _ := m.deferredCutSpans.Overlaps(from, to); over {
+			hitAt := fromW
+			if hitAt.IsZero() {
+				hitAt = toW
+			}
+			popped = append(popped, &models.Mock{
+				Spec: models.MockSpec{
+					ReqTimestampMock: hitAt,
+				},
+			})
+		}
+	}
+	return popped
 }
 
 // SendingTestCase reports whether the recording's stream may send the test
@@ -2840,11 +3130,14 @@ func (m *SyncMockManager) SendingTestCase(name string, start, end time.Time) boo
 	sent := m.sentName(name, start)
 	w := sendingWindow(start, end)
 	m.sharedLossMu.Lock()
-	out, cut := m.leavesOutLocked(w)
+	out, cut, deferred := m.leavesOutLocked(w)
 	if !out {
 		m.noteSentLocked("", sent, w)
 	}
 	m.sharedLossMu.Unlock()
+	for _, mk := range deferred {
+		m.toldDropped(mk)
+	}
 	if cut {
 		m.sayCutLeftOut(name, w)
 	}
@@ -2917,8 +3210,11 @@ func SendTestCaseOfDests(targets []SendTestCaseDest, name string, start, end tim
 		ts = append(ts, t)
 	}
 	w := sendingWindow(start, end)
-	sent, cutBy := sendTestCaseOfDestsLocked(ts, name, start, w, send)
+	sent, cutBy, deferred := sendTestCaseOfDestsLocked(ts, name, start, w, send)
 	if cutBy != nil {
+		for _, mk := range deferred {
+			cutBy.toldDropped(mk)
+		}
 		cutBy.sayCutLeftOut(name, w)
 	}
 	return sent
@@ -2927,8 +3223,10 @@ func SendTestCaseOfDests(targets []SendTestCaseDest, name string, start, end tim
 // sendTestCaseOfDestsLocked is SendTestCaseOfDests under its managers' locks,
 // which it takes and lets go of. cutBy is the manager whose stale cutoff's loss
 // (cutLost) left the test case out, for the line that names it once the locks
-// are let go of; nil when none did.
-func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager) {
+// are let go of; nil when none did. deferred carries any deferred stale-cut
+// mocks whose window overlap just proved a real loss, so OnDrop fires once the
+// locks are released.
+func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time.Time, w tcWindow, send func() bool) (sent bool, cutBy *SyncMockManager, deferred []*models.Mock) {
 	sendingTestCaseOfMu.Lock()
 	defer sendingTestCaseOfMu.Unlock()
 	for _, t := range ts {
@@ -2940,20 +3238,21 @@ func sendTestCaseOfDestsLocked(ts []SendTestCaseDest, name string, rawStart time
 		}
 	}()
 	for _, t := range ts {
-		if out, cut := t.Mgr.leavesOutLocked(w); out {
+		if out, cut, def := t.Mgr.leavesOutLocked(w); out {
 			if cut {
 				cutBy = t.Mgr
+				deferred = def
 			}
-			return false, cutBy
+			return false, cutBy, deferred
 		}
 	}
 	if send != nil && !send() {
-		return false, nil
+		return false, nil, nil
 	}
 	for _, t := range ts {
 		t.Mgr.noteSentLocked(t.Mgr.destKey(t.Dest), t.Mgr.sentName(name, rawStart), w)
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 // tcWindow is a test case's window as SendingTestCase reads it
@@ -2996,19 +3295,22 @@ const noRequestTime = "none it can trust: read as holding every request before w
 // before its end: it is read from the earliest one a loss reached
 // (lostFrom), and, with none, a span check makes no claim. Called under
 // sharedLossMu.
-func (m *SyncMockManager) leavesOutLocked(w tcWindow) (out, cut bool) {
+func (m *SyncMockManager) leavesOutLocked(w tcWindow) (out, cut bool, deferred []*models.Mock) {
 	if m.sharedLoss.close != nil && !w.end.Before(m.sharedLoss.from) {
-		return true, false
+		return true, false, nil
 	}
 	from := w.start
 	if w.open {
 		from = m.lostFrom
 	}
 	if over, _ := m.lostOver.Overlaps(from, w.end); over {
-		return true, false
+		return true, false, nil
 	}
 	over, _ := m.cutLost.Overlaps(from, w.end)
-	return over, over
+	if over {
+		deferred = m.takeDeferredCutDropsLocked(from, w.end)
+	}
+	return over, over, deferred
 }
 
 // noteSentLocked notes the test case named name, whose window is w, sent by
@@ -3074,6 +3376,13 @@ func (m *SyncMockManager) endSharedLoss() {
 	m.sharedLoss = sharedLoss{}
 	m.sentTCs, m.perTestUnnamed, m.lostFrom = sentByDest{}, 0, time.Time{}
 	m.perTestKept, m.perTestKeptSent, m.startupLost = 0, 0, nil
+	m.deferredCutMocks = nil
+	m.deferredCutBytes = 0
+	m.syncDeferredPoolLocked(nil)
+	m.deferredCutSpans.reset()
+	m.deferredCutEvicted = false
+	m.deferredCutEnded = false
+	m.deferredCutEndedEpoch = 0
 	m.firstSent.Store(nil)
 }
 
@@ -3194,6 +3503,14 @@ func (r *cutReport) name(n string) {
 	}
 }
 
+// cutItem pairs a stale-cut mock with whether its request time fell inside a
+// recorded discarded exchange span (deferring OnDrop unless a kept test case
+// is proved to own it).
+type cutItem struct {
+	mock     *models.Mock
+	deferred bool
+}
+
 // cutDropped counts, tells OnDrop of, and leaves out the test cases for, the
 // per-test mocks a resolve (resolving) dropped at the stale cutoff, after it
 // let go of mu: under it, the walk only collects them, as a line or a hook
@@ -3212,13 +3529,33 @@ func (m *SyncMockManager) cutDropped(cut []*models.Mock, epoch uint64, bound boo
 	if len(cut) == 0 {
 		return
 	}
+	items := make([]cutItem, len(cut))
+	for i, mk := range cut {
+		items[i] = cutItem{mock: mk}
+	}
+	m.cutDroppedItems(items, epoch, bound, resolving, held)
+}
+
+func (m *SyncMockManager) cutDroppedItems(cut []cutItem, epoch uint64, bound bool, resolving string, held bool) {
+	if len(cut) == 0 {
+		return
+	}
 	r := cutReport{dropped: len(cut)}
-	for _, mk := range cut {
+	for _, item := range cut {
+		mk := item.mock
 		if at := mk.Spec.ReqTimestampMock; r.oldest.IsZero() || at.Before(r.oldest) {
 			r.oldest = at
 		}
+		wantDefer := item.deferred && bound
+		if wantDefer {
+			if pred := m.canDeferCutDrop.Load(); pred != nil && !(*pred)(mk) {
+				wantDefer = false
+			}
+		}
+		deferred := false
 		if bound {
-			left, shared := m.leaveOutCut(mk, epoch, r.name)
+			left, shared, def := m.leaveOutCutDeferred(mk, epoch, r.name, wantDefer)
+			deferred = def
 			if shared {
 				// One any test may need (leaveOutAfter): said as
 				// its loss on the way out is.
@@ -3230,7 +3567,9 @@ func (m *SyncMockManager) cutDropped(cut []*models.Mock, epoch uint64, bound boo
 				}
 			}
 		}
-		m.toldDropped(mk)
+		if !deferred {
+			m.toldDropped(mk)
+		}
 	}
 	total := m.cutDrops.Add(uint64(len(cut)))
 	level, msg := zapcore.DebugLevel, "syncMock: per-test mocks that no window, resolved or open, held were dropped at the stale cutoff, more than 7 s past their request: a test case decided from now on whose window holds one's request is left out at its verdict, and named then"
@@ -3382,6 +3721,23 @@ func (m *SyncMockManager) OnDrop(fn func(*models.Mock)) {
 		return
 	}
 	m.onDrop.Store(&fn)
+}
+
+// SetCanDeferCutDrop installs a predicate deciding whether a stale-cut mock
+// whose request time fell inside a recorded discarded span belongs solely to
+// this manager's recording and may defer OnDrop until a kept test case hits
+// it. When fn is nil, any per-test mock may defer; when fn returns false (for
+// example, a DaemonSet mock owned by another app or by a workload with
+// multiple active sessions), OnDrop fires immediately.
+func (m *SyncMockManager) SetCanDeferCutDrop(fn func(*models.Mock) bool) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.canDeferCutDrop.Store(nil)
+		return
+	}
+	m.canDeferCutDrop.Store(&fn)
 }
 
 // trySendControlFrame attempts a NON-blocking send of a reserved-Kind control
@@ -5257,8 +5613,13 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 		if !givenUp {
 			m.queueReadThroughLocked(h.mock)
 		}
-		if h.why == droppedOutsideAnyWindow {
-			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch})
+		why := h.why
+		if why == droppedOutsideAnyWindow {
+			deferred := h.mock != nil && m.discarded.contains(h.mock.Spec.ReqTimestampMock)
+			if deferred {
+				why = droppedDuplicateLeftover
+			}
+			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred})
 			m.letGo.Store(true)
 		}
 		dropped = append(dropped, h.mock)
@@ -5267,7 +5628,7 @@ func (m *SyncMockManager) dropHeldLocked(n int, t *dropTally, givenUp bool) (dro
 		case givenUp:
 			t.givenUpDrops++
 		default:
-			t.count(h.why)
+			t.count(why)
 		}
 	}
 	m.unholdLocked(0, n)
@@ -5639,7 +6000,7 @@ func (m *SyncMockManager) takeHeldLocked(start, end, sharedFrom time.Time, other
 // reports the windows (reportGivenUp) and settles the pool (settlePool).
 func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 	p := m.poolLocked()
-	over := func() bool { return m.heldBytes > m.pooled && p.total.Load()+m.heldBytes-m.pooled > p.limit }
+	over := func() bool { return m.heldBytes > m.pooled && p.held()+m.heldBytes-m.pooled > p.limit }
 	if over() && p.shedMu.TryLock() {
 		for over() {
 			if v, _ := p.oldestOverShare(m, m.heldBytes, m.oldestUnclaimedLocked(), nil); v != m {
@@ -5842,9 +6203,11 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.resolvedTestCount = 0
 	m.destTCs = nil
 	m.readThrough.reset()
+	m.discarded.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
 	m.mu.Unlock()
 	m.EndStoppedRecording()
+	m.clearDeferredCutRecordingEnded()
 	m.resetRecordingStop()
 	// A recording that ended (EndRecording) is over: this one captures.
 	m.ResumeRecording()
@@ -5959,7 +6322,8 @@ func (m *SyncMockManager) EndStoppedRecording() {
 	letGo := len(m.owed) // no stream of the ended recording is bound to take them
 	m.owed = nil
 	m.recording++
-	m.endedLaneEpoch = m.revokeEpoch.Load()
+	endedEpoch := m.revokeEpoch.Load()
+	m.endedLaneEpoch = endedEpoch
 	m.endedMappingGen = m.mappingGen // its writer holds mu
 	m.endedStopAt, m.stopAt = m.stopAt, time.Time{}
 	m.publishHoldLocked()
@@ -5969,6 +6333,13 @@ func (m *SyncMockManager) EndStoppedRecording() {
 	m.mu.Unlock()
 	m.reportGivenUp(heldGaveUp, LostToHoldBound)
 	m.settlePool()
+	// No test case of the ended recording is asked any more: what its deferred
+	// cuts still charge to the process's budget is given back, and any late cut
+	// for this ended epoch reports immediately rather than re-charging the pool.
+	// A DaemonSet runtime's manager is dropped here, with no next output channel
+	// to do it.
+	m.markDeferredCutRecordingEnded(endedEpoch)
+	m.clearDeferredCutMocksForPressure()
 	m.sendTaken(send)
 	if mappingChan != nil {
 		m.sendLateMappings(mappingChan, late, paidLate)
@@ -6222,6 +6593,30 @@ func (m *SyncMockManager) CheckedBefore(t time.Time) {
 	m.stopCuts.CheckedBefore(t)
 	m.lostOver.CheckedBefore(t)
 	m.cutLost.CheckedBefore(t)
+	if !t.IsZero() {
+		tw := wallTime(t)
+		m.sharedLossMu.Lock()
+		m.deferredCutSpans.CheckedBefore(t)
+		if len(m.deferredCutMocks) > 0 {
+			stay := 0
+			var freed int64
+			for _, entry := range m.deferredCutMocks {
+				if !entry.at.Before(tw) {
+					m.deferredCutMocks[stay] = entry
+					stay++
+				} else {
+					freed += entry.bytes
+				}
+			}
+			clear(m.deferredCutMocks[stay:])
+			m.deferredCutMocks = m.deferredCutMocks[:stay]
+			if freed > 0 {
+				m.deferredCutBytes -= freed
+				m.syncDeferredPoolLocked(nil)
+			}
+		}
+		m.sharedLossMu.Unlock()
+	}
 }
 
 // pressureActiveAtLocked reports whether instant t fell inside any recorded
@@ -6393,6 +6788,9 @@ func (m *SyncMockManager) SetMemoryPressure(enabled bool) {
 	// it, as the cutoff's own drops do: giving up the open windows does not
 	// reach that request.
 	m.settleLetGo()
+	if enabled {
+		m.clearDeferredCutMocksForPressure()
+	}
 	// Dropped, so no longer added (SessionDrops).
 	m.totalAdded.Add(-int64(len(wiped) + len(heldGone)))
 	for _, mk := range wiped {
@@ -6584,10 +6982,12 @@ func (m *SyncMockManager) sayEvicted(e evictedNotes) {
 }
 
 // cutHeld is a mock the hold let go of that it held at the stale cutoff
-// (heldCut), with the revokeEpoch it was let go in.
+// (heldCut), with the revokeEpoch it was let go in and whether its OnDrop was
+// deferred because its request time lay inside a recorded discarded span.
 type cutHeld struct {
-	mock  *models.Mock
-	epoch uint64
+	mock     *models.Mock
+	epoch    uint64
+	deferred bool
 }
 
 // settleLetGo does, once mu is let go, what a call under it left for after:
@@ -6620,11 +7020,11 @@ func (m *SyncMockManager) settleLetGo() {
 		for n < len(held) && held[n].epoch == epoch {
 			n++
 		}
-		cut := make([]*models.Mock, n)
+		cut := make([]cutItem, n)
 		for i := range cut {
-			cut[i] = held[i].mock
+			cut[i] = cutItem{mock: held[i].mock, deferred: held[i].deferred}
 		}
-		m.cutDropped(cut, epoch, bound && epoch == m.revokeEpoch.Load(), "", true)
+		m.cutDroppedItems(cut, epoch, bound && epoch == m.revokeEpoch.Load(), "", true)
 		held = held[n:]
 	}
 }
@@ -6866,7 +7266,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 	// The recording whose test cases a stale cutoff's drop leaves out
 	// (cutDropped): the output's as bound now.
 	cutEpoch := m.revokeEpoch.Load()
-	var cut []*models.Mock
+	var cut []cutItem
 	mappingChan := m.mappingChan
 	// Requests still in flight own what was requested since the earliest of
 	// them started: a mock this call would drop is held for them instead.
@@ -7230,19 +7630,26 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// are handled in the lifetime carve-out at the top of the loop
 		// and never reach this branch.)
 		if mockTime.Before(cutoffTime) {
+			deferred := m.discarded.contains(mockTime)
+			// Hold with droppedOutsideAnyWindow so a held mock that is later
+			// released unclaimed (dropHeldLocked) still routes through heldCut
+			// -> leaveOutCut, re-checking m.discarded at release time.
 			if m.holdOrDropLocked(mock, droppedOutsideAnyWindow, openFrom, open, &tally, nil) {
 				continue
+			}
+			if deferred {
+				tally.outsideAnyWindow--
+				tally.duplicateLeftovers++
 			}
 			// Sampled-out / out-of-window read-only calls (e.g. cold cache
 			// warmers) are copied once per canonical key into the session
 			// read-through tier while preserving original cut/loss accounting.
 			m.offerReadThroughLocked(mock, outChanBound, &mocksToSend)
-			// Collected, and said, told and left out for after mu
-			// (cutDropped): a request in flight with no window open
-			// for it may still be decided with this mock inside its
-			// window, and a line written here would hold mu once per
-			// mock.
-			cut = append(cut, mock)
+			// Always collect into cut so leaveOutCut still records cutLost and
+			// revokes any already-sent kept test case. When deferred is true,
+			// cutDroppedItems holds back OnDrop unless leaveOutCut proves a
+			// kept test owned the mock (or a later SendingTestCase refuses one).
+			cut = append(cut, cutItem{mock: mock, deferred: deferred})
 			continue
 		}
 
@@ -7359,7 +7766,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 
 	held := time.Since(lockedAt)
 	m.mu.Unlock()
-	m.cutDropped(cut, cutEpoch, outChanBound, testName, false)
+	m.cutDroppedItems(cut, cutEpoch, outChanBound, testName, false)
 	m.reportGivenUp(gaveUp, LostToHoldBound)
 	m.settlePool()
 
