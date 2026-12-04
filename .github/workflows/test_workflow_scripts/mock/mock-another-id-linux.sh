@@ -83,7 +83,7 @@ cd "$ROOT" || exit 1
 PORT=18993
 FAIL=0
 DEP_PID=""
-trap '[ -z "$DEP_PID" ] || kill "$DEP_PID" 2>/dev/null' EXIT
+trap '[ -z "$DEP_PID" ] || { kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; }' EXIT
 CMD="python3 -m pytest -q -p no:cacheprovider test_users.py"
 RECEIPT="keploy/users/last-replay.yaml"
 

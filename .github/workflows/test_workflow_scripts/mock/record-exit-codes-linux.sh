@@ -31,6 +31,22 @@ BIN="${RECORD_BIN:-keploy}"
 BIN="$(command -v "$BIN" || echo "$BIN")"
 WORK="$(mktemp -d)"
 FAIL=0
+PID=""
+cleanup() {
+  if [ -n "$PID" ] && hang_running "$PID"; then
+    hang_signal TERM "$PID"
+    for _ in $(seq 1 15); do
+      hang_running "$PID" || break
+      sleep 0.2
+    done
+    if hang_running "$PID"; then
+      hang_signal KILL "$PID"
+    fi
+    hang_wait "$PID" >/dev/null 2>&1 || true
+  fi
+  sudo rm -rf "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*"
@@ -62,6 +78,7 @@ expect() {
   local name=$1 want=$2 says=$3 got
   hang_wait "$PID"
   got=$?
+  PID=""
   echo "--- $name: exited $got, want $want ---"
   local bad=0
   if [ "$got" != "$want" ]; then

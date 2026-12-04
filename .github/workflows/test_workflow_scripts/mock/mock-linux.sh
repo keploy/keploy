@@ -129,7 +129,7 @@ PY
 # prints it after binding). stop_dep stops it by its pid and waits for it to
 # go, so the replays after it reach no dependency.
 DEP_PID=""
-trap '[ -z "$DEP_PID" ] || kill "$DEP_PID" 2>/dev/null' EXIT
+trap '[ -z "$DEP_PID" ] || { kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; }' EXIT
 start_dep() {
   : > dep.log
   python3 depserver.py "$PORT" >dep.log 2>&1 &

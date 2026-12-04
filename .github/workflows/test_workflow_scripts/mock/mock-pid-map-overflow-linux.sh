@@ -139,7 +139,7 @@ if [ "\${OVERFLOW:-0}" = 1 ]; then
   rm -f held.fifo && mkfifo held.fifo
   ./hold $HOLD > held.fifo &
   HP=\$!
-  trap 'kill \$HP 2>/dev/null' EXIT
+  trap 'kill \$HP 2>/dev/null; wait \$HP 2>/dev/null' EXIT
   IFS= read -r held < held.fifo
   echo "\$held"
 fi
@@ -161,7 +161,7 @@ end_outsider() {
   sudo test -s outsider.pid && sudo kill "$(sudo cat outsider.pid)" 2>/dev/null
   sudo rm -f outsider.pid
 }
-trap 'kill "$DP" 2>/dev/null; end_outsider' EXIT
+trap 'kill "$DP" 2>/dev/null; wait "$DP" 2>/dev/null; end_outsider' EXIT
 # Wait until the dependency answers, for as long as its process is alive; the
 # bound is only a hang guard (and says what it waited for), not a readiness
 # deadline.
