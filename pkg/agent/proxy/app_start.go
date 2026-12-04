@@ -175,6 +175,9 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	m.consumedMu.Unlock()
 	m.ownership.resetCounts()
 	m.ResetStatefulCursors()
+	// Flush the aborted app instance's startup serve summary before staging
+	// the restarted instance's fresh start so the two starts' counts never mix.
+	m.flushStartupSummary()
 	filtered := append([]*models.Mock(nil), start.filtered...)
 	unfiltered := append([]*models.Mock(nil), start.unfiltered...)
 	startup := append([]*models.Mock(nil), start.startup...)
