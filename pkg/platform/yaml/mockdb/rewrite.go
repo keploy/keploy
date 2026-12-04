@@ -73,10 +73,15 @@ type fileDoc struct {
 	//     changes one (the prune keeps it, see pruneKeeps, and no noise is
 	//     learned for it), and the copy keeps it as the keploy that recorded
 	//     it wrote it;
-	//   - it is the file's incomplete last document (see nextDoc).
-	// (Under the proven switch the noise write-back also copies, as read, a
-	// document it changes nothing of: persistLearned.)
+	//   - it is the file's incomplete last document (see nextDoc);
+	//   - persistLearned took the zero-decode fast path (fastSkipped) for a
+	//     non-target document it changes nothing of.
+	// (persistLearned also copies any decoded document it changes nothing of.)
 	verbatim bool
+	// fastSkipped says nextDocForPersist bypassed full YAML/JSON decoding for
+	// this non-target standard mock document so persistLearned can copy raw
+	// verbatim while still counting it in totalMocks.
+	fastSkipped bool
 	// unterminated says raw is the file's last document and ends part-way
 	// through a line.
 	unterminated bool
@@ -85,6 +90,10 @@ type fileDoc struct {
 	// not copy it: it moves it aside (mockFileRewriter.copyDoc).
 	incomplete bool
 }
+
+// onPersistDocDecoded is an optional test hook invoked when nextDocForPersist
+// falls back to full decoding of a document (nil in production).
+var onPersistDocDecoded func(name string)
 
 // nextDoc reads and decodes the reader's next document. readErr is io.EOF
 // after the last document, or the error reading or parsing one; decodeErr is
@@ -109,13 +118,86 @@ type fileDoc struct {
 // it reports what it keeps as written at Debug, as a read of the set already
 // reported it. logger is the caller's, naming the mock file.
 func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileDoc, readErr, decodeErr error) {
-	if reader.Format() == yaml.FormatJSON {
-		doc, raw, err := reader.ReadNextDocJSONBytes()
-		if raw == nil {
-			return d, err, nil
+	raw, err := readNextNonEmptyDoc(reader)
+	if err != nil {
+		return d, err, nil
+	}
+	return decodeDocBytes(raw, reader.Format(), reader.Unterminated(), reader.DocOffset(), reader.LineNum(), logger, rewrite)
+}
+
+// nextDocForPersist reads the reader's next document for persistLearnedLocked.
+// Non-target, non-last, terminated documents of known standard kinds (or kinds
+// with a registered YAML mapper) bypass full YAML/JSON decoding and are
+// returned with verbatim=true and fastSkipped=true so they can be streamed
+// verbatim. Target mocks, the last/EOF or unterminated document, connection
+// failures, fault kinds, documents carrying a spec.fault key, unknown/empty
+// kinds, and non-standard header layouts fall back to full decoding via
+// decodeDocBytes.
+//
+// Trade-off: for YAML files, bypassing full YAML unmarshaling on non-last,
+// non-target documents means syntax or spec-decode errors inside an untouched
+// earlier YAML document are copied verbatim rather than failing
+// PersistMockNoise (the final document at EOF is always decoded so truncated
+// writes fail loudly, and GetTestSetMocks / UpdateMocks still decode every
+// document). For NDJSON, every line's JSON syntax is still validated by the
+// envelope unmarshal in mockDocHeaderJSON.
+func nextDocForPersist(reader *yaml.MockReader, logger *zap.Logger, targets map[string]models.MockState) (d fileDoc, readErr, decodeErr error) {
+	raw, err := readNextNonEmptyDoc(reader)
+	if err != nil {
+		return d, err, nil
+	}
+	unterminated := reader.Unterminated()
+	atEOF := reader.AtEOF()
+	off := reader.DocOffset()
+	format := reader.Format()
+	if !unterminated && !atEOF {
+		if name, kind, ok := mockDocHeader(raw, format); ok && isFastCopyKind(kind, format) {
+			if _, wanted := targets[name]; !wanted {
+				return fileDoc{
+					raw:         raw,
+					off:         off,
+					n:           len(raw),
+					name:        name,
+					kind:        kind,
+					verbatim:    true,
+					fastSkipped: true,
+				}, nil, nil
+			}
 		}
-		d.raw, d.unterminated = raw, reader.Unterminated()
-		d.off, d.n = reader.DocOffset(), len(raw)
+	}
+	d, readErr, decodeErr = decodeDocBytes(raw, format, unterminated, off, reader.LineNum(), logger, true)
+	if fn := onPersistDocDecoded; fn != nil {
+		fn(d.name)
+	}
+	return d, readErr, decodeErr
+}
+
+// readNextNonEmptyDoc advances reader to the next document with non-whitespace
+// content, matching ReadNextDocBytes / ReadNextDocJSONBytes.
+func readNextNonEmptyDoc(reader *yaml.MockReader) ([]byte, error) {
+	for {
+		raw, err := reader.ReadNextDocument()
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		return raw, nil
+	}
+}
+
+// decodeDocBytes parses and decodes one raw document read by yaml.MockReader.
+func decodeDocBytes(raw []byte, format yaml.Format, unterminated bool, off int64, lineNum int, logger *zap.Logger, rewrite bool) (d fileDoc, readErr, decodeErr error) {
+	d.raw, d.unterminated = raw, unterminated
+	d.off, d.n = off, len(raw)
+	if format == yaml.FormatJSON {
+		var parsed yaml.NetworkTrafficDocJSON
+		var err error
+		if uerr := json.Unmarshal(raw, &parsed); uerr != nil {
+			err = fmt.Errorf("failed to decode JSON at line %d: %w", lineNum, uerr)
+		}
+		doc := &parsed
 		if d.unterminated && err == nil {
 			d.cutErr = jsonDocDecodeErr(doc)
 		}
@@ -133,19 +215,15 @@ func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileD
 		d.name, d.kind = doc.Name, doc.Kind
 		d.mocks, decodeErr = decodeMocksJSON([]*yaml.NetworkTrafficDocJSON{doc}, logger, rewrite)
 	} else {
-		doc, raw, err := reader.ReadNextDocBytes()
-		if raw == nil {
-			return d, err, nil
-		}
-		d.raw, d.unterminated = raw, reader.Unterminated()
-		d.off, d.n = reader.DocOffset(), len(raw)
+		var doc *yaml.NetworkTrafficDoc
+		var err error
 		if d.unterminated {
 			lastLine := bytes.LastIndexByte(raw, '\n') + 1
 			if !separatorPrefix(raw[lastLine:]) {
 				d.verbatim, d.incomplete = true, true
 				// Named from its whole lines only: the unfinished one may be
 				// the name, cut short.
-				if whole, err := parseYAMLDoc(raw[:lastLine]); err == nil {
+				if whole, perr := parseYAMLDoc(raw[:lastLine]); perr == nil {
 					d.name, d.kind, d.doc = whole.Name, whole.Kind, whole
 				}
 				reportIncompleteTail(logger, rewrite, yaml.FormatYAML, d.name)
@@ -162,7 +240,14 @@ func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileD
 				d.parseErr = perr
 				return d, errors.New("failed to decode the mock document before the unfinished separator at the end of the file"), nil
 			}
-			doc, err, d.n = whole, nil, lastLine
+			doc, d.n = whole, lastLine
+		} else {
+			var parsed yaml.NetworkTrafficDoc
+			if uerr := yamlLib.Unmarshal(raw, &parsed); uerr != nil {
+				err = fmt.Errorf("failed to decode YAML at line %d: %w", lineNum, uerr)
+			} else {
+				doc = &parsed
+			}
 		}
 		if err != nil {
 			return d, err, nil
@@ -177,6 +262,209 @@ func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileD
 	}
 	d.verbatim = len(d.mocks) == 0 || copiedVerbatim(d.mocks)
 	return d, nil, nil
+}
+
+// isFastCopyKind reports whether kind is a standard, non-fault, non-connection-
+// failure mock kind that decodeMocks/decodeMocksJSON decodes directly without
+// skipping at Debug. Unknown kinds, ConnectionFailure, and fault kinds return
+// false so they continue through full decoding and keep their Debug reporting.
+func isFastCopyKind(kind models.Kind, format yaml.Format) bool {
+	switch kind {
+	case models.HTTP, models.DNS, models.Mongo, models.GRPC_EXPORT,
+		models.GENERIC, models.PostgresV2, models.MySQL,
+		models.HTTP2, models.PostgresV3:
+		return true
+	}
+	if format != yaml.FormatJSON && hasMapperForKind(kind) {
+		return true
+	}
+	return false
+}
+
+// mockDocHeader extracts top-level name and kind from the header of a raw mock
+// document without parsing its spec. Returns ok=false for any non-standard
+// layout (missing/duplicate/quoted/post-spec name or kind) so callers fall
+// back to full decoding.
+func mockDocHeader(doc []byte, format yaml.Format) (string, models.Kind, bool) {
+	if format == yaml.FormatJSON {
+		return mockDocHeaderJSON(doc)
+	}
+	return mockDocHeaderYAML(doc)
+}
+
+func mockDocHeaderYAML(doc []byte) (string, models.Kind, bool) {
+	var name, kind string
+	for rest := doc; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
+		trimmed := bytes.TrimLeft(line, " \t")
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		// Reject any indented line before spec: (such as a multi-line plain
+		// scalar continuation on name:/kind: or nested blocks).
+		if len(trimmed) != len(line) {
+			return "", "", false
+		}
+		switch {
+		case bytes.HasPrefix(line, []byte("spec:")):
+			// spec: must introduce a block mapping (only optional whitespace
+			// or a comment after ':'), never flow syntax or a YAML alias.
+			tail := bytes.TrimSpace(line[len("spec:"):])
+			if len(tail) > 0 && tail[0] != '#' {
+				return "", "", false
+			}
+			if name == "" || kind == "" {
+				return "", "", false
+			}
+			if hasPostSpecHazardYAML(rest) {
+				return "", "", false
+			}
+			return name, models.Kind(kind), true
+		case bytes.HasPrefix(line, []byte("version:")):
+			after := line[len("version:"):]
+			if len(after) == 0 || (after[0] != ' ' && after[0] != '\t') {
+				return "", "", false
+			}
+			if !isSimpleVersionScalar(bytes.TrimSpace(after)) {
+				return "", "", false
+			}
+		case bytes.HasPrefix(line, []byte("name:")):
+			if name != "" {
+				return "", "", false
+			}
+			after := line[len("name:"):]
+			if len(after) == 0 || (after[0] != ' ' && after[0] != '\t') {
+				return "", "", false
+			}
+			val := bytes.TrimSpace(after)
+			if !isSimpleHeaderScalar(val) {
+				return "", "", false
+			}
+			name = string(val)
+		case bytes.HasPrefix(line, []byte("kind:")):
+			if kind != "" {
+				return "", "", false
+			}
+			after := line[len("kind:"):]
+			if len(after) == 0 || (after[0] != ' ' && after[0] != '\t') {
+				return "", "", false
+			}
+			val := bytes.TrimSpace(after)
+			if !isSimpleHeaderScalar(val) {
+				return "", "", false
+			}
+			kind = string(val)
+		default:
+			// Unknown top-level key before spec: (could open a multi-line
+			// scalar or YAML merge key); fall back to full decoding.
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// hasPostSpecHazardYAML reports whether the bytes after `spec:` may contain a
+// column-0 name:/kind: override (yaml.v3 keeps the last duplicate struct field),
+// a YAML merge key (`<<:`), or a `fault:` key that full decoding would skip at
+// Debug rather than count as a normal mock.
+func hasPostSpecHazardYAML(rest []byte) bool {
+	if bytes.HasPrefix(rest, []byte("name:")) ||
+		bytes.HasPrefix(rest, []byte("kind:")) ||
+		bytes.HasPrefix(rest, []byte(`"name"`)) ||
+		bytes.HasPrefix(rest, []byte(`'name'`)) ||
+		bytes.HasPrefix(rest, []byte(`"kind"`)) ||
+		bytes.HasPrefix(rest, []byte(`'kind'`)) ||
+		bytes.Contains(rest, []byte("\nname:")) ||
+		bytes.Contains(rest, []byte("\nkind:")) ||
+		bytes.Contains(rest, []byte("\n\"name\"")) ||
+		bytes.Contains(rest, []byte("\n'name'")) ||
+		bytes.Contains(rest, []byte("\n\"kind\"")) ||
+		bytes.Contains(rest, []byte("\n'kind'")) ||
+		bytes.Contains(rest, []byte("<<:")) ||
+		bytes.Contains(rest, []byte(`"fault"`)) ||
+		bytes.Contains(rest, []byte(`'fault'`)) {
+		return true
+	}
+	for s := rest; len(s) > 0; {
+		i := bytes.Index(s, []byte("fault:"))
+		if i < 0 {
+			return false
+		}
+		if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == '{' || s[i-1] == ',' {
+			return true
+		}
+		s = s[i+len("fault:"):]
+	}
+	return false
+}
+
+// mockDocHeaderJSON unmarshals only the top-level JSON envelope (kind, name,
+// and raw spec) without decoding the protocol-specific spec body. This keeps
+// exact encoding/json semantics (case-insensitive keys, JSON escapes,
+// last-key-wins duplicates, full line syntax validation, and spec.fault
+// detection via jsonSpecFault).
+func mockDocHeaderJSON(doc []byte) (string, models.Kind, bool) {
+	var hdr struct {
+		Kind models.Kind     `json:"kind"`
+		Name string          `json:"name"`
+		Spec json.RawMessage `json:"spec"`
+	}
+	if err := json.Unmarshal(doc, &hdr); err != nil {
+		return "", "", false
+	}
+	if hdr.Name == "" || hdr.Kind == "" {
+		return "", "", false
+	}
+	specTrimmed := bytes.TrimSpace(hdr.Spec)
+	if len(specTrimmed) == 0 || specTrimmed[0] != '{' {
+		return "", "", false
+	}
+	if jsonSpecFault(hdr.Spec) != nil {
+		return "", "", false
+	}
+	return hdr.Name, hdr.Kind, true
+}
+
+// isSimpleVersionScalar reports whether val is a single-line plain version
+// string such as api.keploy.io/v1beta1 (no quotes, spaces, comments, or colons).
+func isSimpleVersionScalar(val []byte) bool {
+	if len(val) == 0 {
+		return false
+	}
+	for _, c := range val {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isSimpleHeaderScalar reports whether val is an unquoted plain identifier
+// safe to read without a full YAML parser (no quotes, comments, spaces,
+// escapes, or YAML null literals).
+func isSimpleHeaderScalar(val []byte) bool {
+	if len(val) == 0 {
+		return false
+	}
+	if bytes.Equal(val, []byte("null")) || bytes.Equal(val, []byte("Null")) || bytes.Equal(val, []byte("NULL")) {
+		return false
+	}
+	for _, c := range val {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // separatorPrefix reports whether line, the unfinished last line of a mock
@@ -332,7 +620,7 @@ func (rw *mockFileRewriter) open() error {
 		return err
 	}
 	rw.tmp, rw.tmpPath = tmp, tmp.Name()
-	rw.w = bufio.NewWriter(tmp)
+	rw.w = bufio.NewWriterSize(tmp, 256*1024)
 	if rw.format == yaml.FormatJSON {
 		rw.jsonEnc = json.NewEncoder(rw.w)
 		return nil
@@ -346,8 +634,8 @@ func (rw *mockFileRewriter) open() error {
 }
 
 // copyDoc puts a document nextDoc read, and the rewrite does not re-encode
-// (fileDoc.verbatim, or, under the proven switch, one the noise write-back
-// changes nothing of: persistLearned), in the replacement as it was read,
+// (fileDoc.verbatim, or any document the noise write-back changes nothing of:
+// persistLearned), in the replacement as it was read,
 // ending with a newline, so the replacement always ends with one and a later
 // append starts on a line of its own. Two documents at the end of a file that does not end
 // with a newline are not copied:
