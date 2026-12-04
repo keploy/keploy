@@ -461,3 +461,35 @@ func TestATestWindowsIdIsTheOneTheProxyServedUnder(t *testing.T) {
 	require.Len(t, pw, 1)
 	require.Zero(t, pw[0].Seq)
 }
+
+// startupEnder is a proxy that is told the startup phase ended
+// (coreAgent.StartupPhaseEnder).
+type startupEnder struct {
+	coreAgent.Proxy
+	unlocked func() bool
+	ended    int
+}
+
+func (e *startupEnder) EndStartupPhase() {
+	if e.unlocked() {
+		e.ended++
+	}
+}
+
+// Every replayed test's begin ends the proxy's startup phase, the one of a
+// test with no mapping too, for which nothing is staged, and holds no lock of
+// the agent's as the proxy writes its startup line.
+func TestATestsBeginEndsTheStartupPhase(t *testing.T) {
+	t.Setenv(provenswitch.Env, "") // on, a begin needs a proxy that serves exactly
+	a := newReplayAgent()
+	e := &startupEnder{unlocked: func() bool {
+		if !a.scopeMu.TryLock() {
+			return false
+		}
+		a.scopeMu.Unlock()
+		return true
+	}}
+	a.Proxy = e
+	require.NoError(t, a.BeginScope(context.Background(), "unmapped", 0))
+	require.Equal(t, 1, e.ended)
+}

@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -287,6 +288,13 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if !claimed {
 		return nil, nil, true, nil
 	}
+	if n.absent != nil {
+		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(picked, input.header, n.header, n.headerPats, absentOK); len(keys) > 0 {
+				n.absent.RecordServedAbsentExcused(picked, keys)
+			}
+		}
+	}
 	if commit != nil {
 		commit()
 	}
@@ -319,13 +327,18 @@ func (c nearest) closerThan(o nearest) bool {
 // and a difference panics.
 func strictFits(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) ([]*models.Mock, error) {
 	sieve := newStrictSieve(input, n)
+	hasEnvRewrites := envrewrite.Active(ctx)
 	strictVisits.Add(int64(len(pool)))
 	var fits []*models.Mock
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if sieve.mayBe(m) && len(strictDiff(ctx, input, live, m, n)) == 0 {
+		candidate := sieve.mayBe(m)
+		if !candidate && hasEnvRewrites && m != nil && m.Spec.HTTPReq != nil {
+			candidate = string(m.Spec.HTTPReq.Method) == sieve.method
+		}
+		if candidate && len(strictDiff(ctx, input, live, m, n)) == 0 {
 			fits = append(fits, m)
 		}
 	}
@@ -504,7 +517,7 @@ func strictClosest(ctx context.Context, input *req, live destination, pool []*mo
 			if near.mock != nil && limit == 1 {
 				break
 			}
-			diffs, closer := strictDiffOffRoute(input, live, livePath, liveQuery, m, n, limit)
+			diffs, closer := strictDiffOffRoute(ctx, input, live, livePath, liveQuery, m, n, limit)
 			if !closer || len(diffs) == 0 {
 				continue
 			}

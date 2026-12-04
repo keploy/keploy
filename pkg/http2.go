@@ -848,28 +848,62 @@ func fieldsHeader(fields []hpack.HeaderField) http.Header {
 	return h
 }
 
+// normalizeCapturedGRPCHeaderValue converts C-core gRPC true-binary "-bin"
+// header values (proposal G1: a leading NUL byte followed by raw binary bytes)
+// into unpadded base64 at capture time so every recorded "-bin" header is valid
+// UTF-8 and survives JSON/YAML transport without losing non-UTF-8 octets to
+// U+FFFD replacement characters.
+func normalizeCapturedGRPCHeaderValue(name, value string) string {
+	if strings.HasSuffix(strings.ToLower(name), "-bin") && strings.HasPrefix(value, "\x00") {
+		return base64.RawStdEncoding.EncodeToString([]byte(value[1:]))
+	}
+	return value
+}
+
 // ProcessHeaders converts HPACK header fields to a map. A name the block
-// carries more than once (gRPC metadata with several values, sent one field
-// each) keeps every value, joined with ", " in the order sent, as a gRPC
-// client reads it (grpc-go appends one value per field) and as keploy's
-// replay client joins it (grpcHeadersOf): keeping the last one only, a
-// recording read "b" where the answer read "a, b", every time.
+// carries more than once keeps every value in wire order: split "cookie"
+// fields are joined with "; " (RFC 9113 §8.2.3), and all other repeated
+// metadata names are joined with ", ", as a gRPC client reads them (grpc-go
+// appends one value per field) and as keploy's replay client joins them
+// (grpcHeadersOf). Repeated values are collected in a slice and joined once so
+// many repeats stay O(N) instead of quadratic.
 func ProcessHeaders(fields []hpack.HeaderField) *models.GrpcHeaders {
 	headers := &models.GrpcHeaders{
 		PseudoHeaders:   make(map[string]string),
 		OrdinaryHeaders: make(map[string]string),
 	}
 
+	var multi map[string][]string
 	for _, field := range fields {
 		if len(field.Name) > 0 && field.Name[0] == ':' {
 			headers.PseudoHeaders[field.Name] = field.Value
 			continue
 		}
+		val := normalizeCapturedGRPCHeaderValue(field.Name, field.Value)
+		if multi != nil {
+			if vals, ok := multi[field.Name]; ok {
+				multi[field.Name] = append(vals, val)
+				continue
+			}
+		}
 		if prev, ok := headers.OrdinaryHeaders[field.Name]; ok {
-			headers.OrdinaryHeaders[field.Name] = prev + ", " + field.Value
+			if multi == nil {
+				multi = make(map[string][]string)
+			}
+			multi[field.Name] = []string{prev, val}
 			continue
 		}
-		headers.OrdinaryHeaders[field.Name] = field.Value
+		headers.OrdinaryHeaders[field.Name] = val
+	}
+	for name, vals := range multi {
+		sep := ", "
+		if strings.EqualFold(name, "cookie") && headers.PseudoHeaders[":method"] != "" {
+			// A request's only (its block carries :method): an answer's
+			// values are joined with ", ", as the replay client joins the
+			// answer it reads (metadataValue).
+			sep = "; "
+		}
+		headers.OrdinaryHeaders[name] = strings.Join(vals, sep)
 	}
 
 	return headers
@@ -1055,16 +1089,21 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// :scheme is what the app's client said, and a client behind a TLS
 	// terminator (a load balancer's TLS listener, a gateway) says https while
 	// the app itself serves cleartext: an answer that is not TLS at all (the
-	// first record is no TLS handshake), or a loopback connection closed/reset
-	// before any TLS record by an app confirmed to speak cleartext HTTP/2 (as
-	// happens on Windows when a cleartext gRPC server's TCP RST overtakes its
-	// initial SETTINGS frame, or on a loopback h2c server that rejects a bad
-	// preface before writing SETTINGS), is such an app, and the call is sent
-	// to that same peer address again in cleartext, on a new connection, as
-	// recorded. A dropped handshake on a non-loopback peer is never downgraded
-	// to cleartext. The handshake is bounded as the call is (APITimeout, else
-	// defaultGrpcCallTimeout): an app that accepts and then says nothing
-	// cannot hang the test set.
+	// first record is no TLS handshake, and no TLS record was seen first) when
+	// the dialed peer is loopback, the target host equals
+	// SimulationConfig.CleartextGRPCFallbackHost, or the dialed host:port
+	// equals SimulationConfig.CleartextGRPCFallbackTarget, or a loopback
+	// connection closed/reset before any TLS record by an app confirmed to
+	// speak cleartext HTTP/2 (as happens on Windows when a cleartext gRPC
+	// server's TCP RST overtakes its initial SETTINGS frame, or on a loopback
+	// h2c server that rejects a bad preface before writing SETTINGS), is such
+	// an app, and the call is sent to that same peer address again in
+	// cleartext, on a new connection, as recorded. Neither fallback runs for a
+	// peer address whose TLS handshake already succeeded in this run
+	// (TLSVerifiedAddrs), and a dropped handshake on a non-loopback peer is
+	// never downgraded to cleartext. The handshake is bounded as the call is
+	// (APITimeout, else defaultGrpcCallTimeout): an app that accepts and then
+	// says nothing cannot hang the test set.
 	if strings.EqualFold(grpcReq.Headers.PseudoHeaders[":scheme"], "https") {
 		hsTimeout := time.Duration(cfg.APITimeout) * time.Second
 		if hsTimeout <= 0 {
@@ -1072,7 +1111,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
 		peek := &tlsPeekConn{Conn: conn}
-		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig)
+		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig, cfg.TLSVerifiedAddrs)
 		var notTLS tls.RecordHeaderError
 		cleartext := false
 		cleartextByDrop := false
@@ -1080,17 +1119,24 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		switch {
 		case err == nil:
 			conn = tlsConn
-		case errors.As(err, &notTLS):
+		case errors.As(err, &notTLS) && !peek.sawTLSRecord() && allowCleartextGRPCFallback(conn, authority, cfg):
 			cleartext = true
 			if addr := conn.RemoteAddr(); addr != nil {
 				redialAddr = addr.String()
 			}
-		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
+		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && !cfg.TLSVerifiedAddrs.Has(conn.RemoteAddr().String()) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
 			cleartext = true
 			cleartextByDrop = true
 			redialAddr = conn.RemoteAddr().String()
 		default:
 			cancelHS()
+			peerAddr := ""
+			if addr := conn.RemoteAddr(); addr != nil {
+				peerAddr = addr.String()
+			}
+			if errors.As(err, &notTLS) && !peek.sawTLSRecord() && !cfg.TLSVerifiedAddrs.Has(peerAddr) {
+				return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: the server did not answer with TLS; to replay this gRPC test over plain HTTP/2 use --base-path http://%s when the app is already running (keploy then starts no app and mocks no call), or reach the app at localhost when keploy starts it: %w", formatDialedHostPort(authority), err)
+			}
 			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
 		}
 		cancelHS()
@@ -1103,9 +1149,9 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 					zap.String("testcase", tc.Name))
 			}
 			_ = conn.Close()
-			redialed, err := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
-			if err != nil {
-				return nil, fmt.Errorf("failed to dial: %w", err)
+			redialed, dialErr := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
+			if dialErr != nil {
+				return nil, fmt.Errorf("failed to dial %s for cleartext fallback after TLS handshake error (%w): %w", redialAddr, err, dialErr)
 			}
 			conn = redialed
 		}
@@ -1148,23 +1194,8 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 	}()
 
-	// Prepare metadata from ordinary headers (excluding pseudo headers)
-	md := metadata.New(nil)
-	for k, v := range grpcReq.Headers.OrdinaryHeaders {
-		// Skip pseudo-headers and certain internal headers
-		if strings.HasPrefix(k, ":") {
-			continue
-		}
-		// The codecs the recording's client could read are not the replay
-		// client's: forwarded, they had the app compress its answer with
-		// one the replay cannot read (deflate), and the test failed on
-		// "Decompressor is not installed". The replay client names its own,
-		// as gRPC negotiates them.
-		if strings.EqualFold(k, "grpc-accept-encoding") {
-			continue
-		}
-		md[k] = []string{v}
-	}
+	// Prepare metadata from ordinary headers (excluding pseudo headers).
+	md := outgoingGRPCMetadata(grpcReq.Headers.OrdinaryHeaders)
 
 	// Bound the whole call, because the drain below is now a loop.
 	//
@@ -1480,8 +1511,9 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 // names the service, not where keploy reaches it. HTTP/2 is asked for by
 // ALPN, as a gRPC client asks. base, when set, is the replay's TLS
 // configuration (its roots, a pinned certificate); its server name, when it
-// has one, stands.
-func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config) (net.Conn, error) {
+// has one, stands. The peer's address goes into verified as soon as the
+// handshake has succeeded, the protocol it then negotiated aside.
+func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config, verified *TLSVerifiedAddrSet) (net.Conn, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if base != nil {
 		cfg = base.Clone()
@@ -1501,11 +1533,51 @@ func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority stri
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
+	if addr := conn.RemoteAddr(); addr != nil {
+		verified.Mark(addr.String())
+	}
 	if p := tlsConn.ConnectionState().NegotiatedProtocol; p != "" && p != "h2" {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("the app negotiated %q, not HTTP/2", p)
 	}
 	return tlsConn, nil
+}
+
+// TLSVerifiedAddrSet records dialed peer addresses (conn.RemoteAddr().String())
+// whose TLS handshake succeeded during a replay run so later calls to the same
+// address never fall back to cleartext. Nil receivers are safe no-ops.
+type TLSVerifiedAddrSet struct {
+	mu    sync.Mutex
+	addrs map[string]struct{}
+}
+
+// NewTLSVerifiedAddrSet creates an empty per-run TLS-verified address set.
+func NewTLSVerifiedAddrSet() *TLSVerifiedAddrSet {
+	return &TLSVerifiedAddrSet{addrs: make(map[string]struct{})}
+}
+
+// Mark records addr as having completed a verified TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Mark(addr string) {
+	if s == nil || addr == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.addrs == nil {
+		s.addrs = make(map[string]struct{})
+	}
+	s.addrs[addr] = struct{}{}
+	s.mu.Unlock()
+}
+
+// Has reports whether addr has already completed a TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Has(addr string) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.addrs[addr]
+	s.mu.Unlock()
+	return ok
 }
 
 // isLoopbackPeer reports whether conn's dialed peer is on this machine's
@@ -1516,6 +1588,90 @@ func isLoopbackPeer(conn net.Conn) bool {
 	}
 	a, ok := conn.RemoteAddr().(*net.TCPAddr)
 	return ok && a.IP.IsLoopback()
+}
+
+// normalizeFallbackHost canonicalizes a bare hostname or IP literal (without
+// port) for exact comparison against SimulationConfig.CleartextGRPCFallbackHost.
+func normalizeFallbackHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// matchesCleartextFallbackHost reports whether authority's host component
+// equals allowedHost (a caller-chosen hostname or IP literal without port).
+func matchesCleartextFallbackHost(authority, allowedHost string) bool {
+	allowed := normalizeFallbackHost(allowedHost)
+	if allowed == "" {
+		return false
+	}
+	targetHost := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		targetHost = h
+	}
+	target := normalizeFallbackHost(targetHost)
+	return target != "" && target == allowed
+}
+
+// matchesCleartextFallbackTarget reports whether authority's host and port
+// both equal allowedTarget (an exact host:port opted in via --base-path
+// http://host[:port]). Both inputs must carry a valid non-zero port.
+func matchesCleartextFallbackTarget(authority, allowedTarget string) bool {
+	allowedTarget = strings.TrimSpace(allowedTarget)
+	if allowedTarget == "" {
+		return false
+	}
+	allowedHostRaw, allowedPortRaw, err := net.SplitHostPort(allowedTarget)
+	if err != nil {
+		return false
+	}
+	targetHostRaw, targetPortRaw, err := net.SplitHostPort(strings.TrimSpace(authority))
+	if err != nil {
+		return false
+	}
+	allowedPort, err := strconv.ParseUint(allowedPortRaw, 10, 16)
+	if err != nil || allowedPort == 0 {
+		return false
+	}
+	targetPort, err := strconv.ParseUint(targetPortRaw, 10, 16)
+	if err != nil || targetPort == 0 || targetPort != allowedPort {
+		return false
+	}
+	allowedHost := normalizeFallbackHost(allowedHostRaw)
+	targetHost := normalizeFallbackHost(targetHostRaw)
+	return allowedHost != "" && targetHost == allowedHost
+}
+
+// formatDialedHostPort returns authority formatted cleanly as host:port (with
+// brackets around IPv6 literals) for actionable user-facing messages.
+func formatDialedHostPort(authority string) string {
+	if h, p, err := net.SplitHostPort(authority); err == nil {
+		return net.JoinHostPort(h, p)
+	}
+	return authority
+}
+
+// allowCleartextGRPCFallback reports whether SimulateGRPC may replay a :scheme
+// https call in cleartext after receiving a non-TLS answer from conn.
+func allowCleartextGRPCFallback(conn net.Conn, authority string, cfg SimulationConfig) bool {
+	if conn == nil {
+		return false
+	}
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return false
+	}
+	if cfg.TLSVerifiedAddrs.Has(addr.String()) {
+		return false
+	}
+	return isLoopbackPeer(conn) ||
+		matchesCleartextFallbackHost(authority, cfg.CleartextGRPCFallbackHost) ||
+		matchesCleartextFallbackTarget(authority, cfg.CleartextGRPCFallbackTarget)
 }
 
 // tlsPeekConn wraps a net.Conn during a TLS client handshake and remembers the
@@ -1605,6 +1761,71 @@ func isHTTP2ServerPrefaceHeader(hdr [9]byte) bool {
 		streamID == 0 &&
 		length%6 == 0 &&
 		length <= DefaultMaxFrameSize
+}
+
+// outgoingGRPCMetadata converts recorded HTTP/2 ordinary headers into grpc-go
+// outgoing metadata.
+//
+// Two wire-vs-client rules apply:
+//   - grpc-accept-encoding is dropped because the codecs the recording's client
+//     could read are not the replay client's (forwarding deflate caused the app
+//     to compress its answer with a codec the replay cannot read).
+//   - "-bin" headers are stored as their HTTP/2 wire base64 values (joined with
+//     ", " by ProcessHeaders when repeated), whereas grpc-go expects raw binary
+//     bytes in metadata.MD and base64-encodes them itself on the wire. Without
+//     decoding here, every "-bin" header (such as grpc-trace-bin or custom
+//     binary metadata) is base64-encoded a second time on replay.
+func outgoingGRPCMetadata(ordinary map[string]string) metadata.MD {
+	md := metadata.New(nil)
+	for k, v := range ordinary {
+		if strings.HasPrefix(k, ":") {
+			continue
+		}
+		if strings.EqualFold(k, "grpc-accept-encoding") {
+			continue
+		}
+		key := strings.ToLower(k)
+		if strings.HasSuffix(key, "-bin") {
+			md.Append(key, decodeWireBinMetadata(v)...)
+			continue
+		}
+		md.Append(key, v)
+	}
+	return md
+}
+
+func decodeWireBinMetadata(v string) []string {
+	if v == "" {
+		return []string{""}
+	}
+	// C-core gRPC true-binary "-bin" values (proposal G1: leading NUL byte +
+	// raw bytes) saved in an older local YAML recording whose bytes were not
+	// normalized at capture time. Strip the NUL prefix directly instead of
+	// attempting base64 decoding (which would mis-decode valid ASCII like
+	// "abcd" or split raw bytes that contain commas).
+	if strings.HasPrefix(v, "\x00") {
+		return strings.Split(v[1:], ", \x00")
+	}
+	parts := strings.Split(v, ",")
+	decoded := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		var (
+			b   []byte
+			err error
+		)
+		if strings.Contains(token, "=") {
+			b, err = base64.StdEncoding.DecodeString(token)
+		} else {
+			b, err = base64.RawStdEncoding.DecodeString(token)
+		}
+		if err != nil {
+			// Fall back to raw bytes for non-base64 legacy/hand-crafted fixtures.
+			return []string{v}
+		}
+		decoded = append(decoded, string(b))
+	}
+	return decoded
 }
 
 // metadataValue is one metadata name's values as a GrpcResp holds them, in

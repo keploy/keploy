@@ -45,7 +45,7 @@ func Root(ctx context.Context, logger *zap.Logger, svcFactory ServiceFactory, cm
 		Use:     "keploy",
 		Short:   "Keploy CLI",
 		Example: provider.RootExamples,
-		Version: utils.Version,
+		Version: utils.VersionWithEdition(),
 		PreRun: func(cmd *cobra.Command, _ []string) {
 			disableAnsi, _ := cmd.Flags().GetBool("disable-ansi")
 			provider.PrintLogo(log.PrimarySink(), disableAnsi)

@@ -1051,6 +1051,22 @@ type ActiveWindowCloser interface {
 	CloseActiveTestWindow(testName string)
 }
 
+// AbsentPropagatedHeadersSetter is the optional extension implemented by
+// proxies whose mock manager holds the open test's absent propagated header
+// values (MockFilterParams.AbsentPropagatedHeaders). Every accepted filter call
+// replaces the active map (installing nil whenever a filter opens no test).
+type AbsentPropagatedHeadersSetter interface {
+	SetOpenTestAbsentPropagated(headers map[string]string)
+}
+
+// AbsentAgentHeadersSetter is the optional extension implemented by proxies
+// whose mock manager holds all three open-test absent agent-header excusal sets
+// (propagated, hop-minted, and key-only minted agent keys) and replaces them
+// atomically on every accepted filter call.
+type AbsentAgentHeadersSetter interface {
+	SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string)
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which
@@ -1509,6 +1525,13 @@ type InstanceServer interface {
 type TestWindowNoter interface {
 	OpenTestWindow(seq uint64)
 	CloseTestWindow(seq uint64)
+}
+
+// StartupPhaseEnder is an optional capability of a proxy: it is told that a
+// test began (the agent's scope begin), so that its startup line counts no
+// call of a test.
+type StartupPhaseEnder interface {
+	EndStartupPhase()
 }
 
 // ScopeStager is an optional Proxy capability: it stages the pool of a test

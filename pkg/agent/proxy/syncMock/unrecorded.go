@@ -172,6 +172,20 @@ func (s *Spans) CheckedBefore(t time.Time) {
 	}
 }
 
+// reset clears all recorded spans under s.mu without copying or overwriting
+// the mutex.
+func (s *Spans) reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closed = nil
+	s.open = nil
+	s.recorded = 0
+	s.checked = time.Time{}
+	s.mu.Unlock()
+}
+
 // joinForRoom joins spans (sorted, disjoint) until keep remain: first those
 // that end before checked, into one, then those with the smallest gaps between
 // them (joinNearest). It returns them in a new slice, so the old array is not

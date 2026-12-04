@@ -125,6 +125,17 @@ func (e *streamsEnd) request(r *Recorder, ender streamEnder, closes []func()) {
 	}
 }
 
+// forget releases this recording round's token on inst once all of its frame
+// streams have ended, so long-lived clients do not accumulate tokens.
+func (e *streamsEnd) forget(inst any) {
+	if e == nil || e.token == "" {
+		return
+	}
+	if f, ok := inst.(interface{ ForgetRecordingEnd(string) }); ok {
+		f.ForgetRecordingEnd(e.token)
+	}
+}
+
 // endsByMarker waits for the request to end the agent's streams to have its
 // outcome, if one was made, and reports whether the agent took it: its
 // mapping stream then ends at its marker (MAPPINGS), not on quiet.

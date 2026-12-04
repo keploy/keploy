@@ -293,39 +293,53 @@ type MockMemDb interface {
 // StartupServeTracker is an optional MockMemDb capability implemented by the
 // agent's MockManager (and forwarded through every MockMemDb wrapper:
 // scopedMockDb, roundScope, and heldScope) so the HTTP/1 replay parser can
-// emit an honest wire-level INFO log ("startup mock served") at response write
-// completion — after correlation rendering, header rewriting, and
-// Content-Encoding compression.
+// observe wire-level response write completion — after correlation rendering,
+// header rewriting, and Content-Encoding compression — to count startup HTTP/1
+// serves for the phase-end INFO summary, emit WARN on incomplete writes
+// (complete=false), and emit DEBUG ("startup mock served") on complete writes
+// when DEBUG logging is enabled.
 //
 // Only HTTP/1 (models.HTTP) uses StartupServeTracker. HTTP/2 and all other
-// non-HTTP/1 mock kinds are logged at consume time by MockManager as
-// "startup mock matched" with recorded_body_bytes / recorded_body_digest (not
-// a wire-write integrity check).
+// non-HTTP/1 mock kinds are counted and (at DEBUG) logged at consume time by
+// MockManager as "startup mock matched" with recorded_body_bytes /
+// recorded_body_digest (not a wire-write integrity check).
 //
 // Every MockMemDb wrapper MUST forward StartupServeTracker and assert it at
 // compile time: because MockManager skips "startup mock matched" for
 // models.HTTP, a wrapper that drops StartupServeTracker makes HTTP/1 startup
-// serves silent with no matched fallback.
+// serves silent and uncounted.
 type StartupServeTracker interface {
 	// ClaimStartupWireLog checks whether name is a startup serve in the current
 	// staging epoch (in the staged startup section or during the pre-first-test
-	// boot phase) and has not yet been sealed by a complete=true write.
-	// Concurrent serves of the same unsealed mock all receive shouldLog == true
-	// so an overlapping good write is still logged if an earlier write resets;
-	// LogStartupWireServed serializes the seal so only one complete=true line is
-	// emitted per (staging epoch, name). Callers that receive shouldLog == true
-	// must call LogStartupWireServed once the response write finishes or fails.
+	// boot phase) that should report write completion to LogStartupWireServed.
+	// Every startup serve receives (phase, true) at both INFO and DEBUG levels
+	// so phase-end summary counts and incomplete-write WARN logs are identical
+	// regardless of log level; SHA-256 wire hashing is gated separately by
+	// StartupWireDigestOpt. Callers that receive shouldLog == true must call
+	// LogStartupWireServed once the response write finishes or fails.
 	ClaimStartupWireLog(name string) (phase string, shouldLog bool)
-	// LogStartupWireServed emits the structured INFO line "startup mock served"
-	// with the exact wire bytes written to the client connection, whether the
-	// write completed cleanly, and (for responses >= 1 KiB) the wire SHA-256
-	// digest. The first complete=true write permanently seals name for the
-	// current staging epoch (suppressing any concurrent or later finishes) and
-	// reports the total incomplete_attempts observed before sealing when > 0.
-	// Incomplete (complete=false) writes leave the slot unsealed and bound INFO
-	// emission per (staging epoch, name) with further_incomplete_suppressed=true
-	// on the cap line while continuing to count suppressed failures.
+	// LogStartupWireServed records the HTTP/1 startup serve for the phase-end
+	// INFO summary and emits "startup mock served" at DEBUG (complete=true) or
+	// WARN (complete=false) with the exact wire bytes written to the client
+	// connection, whether the write completed cleanly, and (when DEBUG hashing
+	// is active and writtenBytes >= 1 KiB) the wire SHA-256 digest. At DEBUG,
+	// the first complete=true write permanently seals name for the current
+	// staging epoch (suppressing duplicate DEBUG lines) and reports the total
+	// incomplete_attempts observed before sealing when > 0. Incomplete
+	// (complete=false) writes emit WARN up to the per-(epoch, name) cap with
+	// further_incomplete_suppressed=true on the cap line while continuing to
+	// count suppressed failures.
 	LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool)
+}
+
+// StartupWireDigestOpt is an optional extension to StartupServeTracker. When
+// implemented and returning false for name (e.g. when DEBUG logging is
+// disabled, or when name has already sealed its once-per-epoch DEBUG line),
+// the HTTP/1 wire tee skips SHA-256 hashing so INFO-level runs and repeat
+// serves pay zero digest cost while still counting wire bytes and reporting
+// completion.
+type StartupWireDigestOpt interface {
+	WantStartupWireDigest(name string) bool
 }
 
 // MockCursor is an optional MockMemDb capability that serves stateful

@@ -213,7 +213,7 @@ bin_version() {
 #   1 -> released semver < 3.7.42 (does not carry after-head open-at-stop)
 #   2 -> unrecognized version string (caller must fail closed)
 version_supports_after_head() {
-    local ver="$1" maj min pat rest
+    local ver="${1%%+*}" maj min pat rest
     if [[ "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(.*)$ ]]; then
         maj="${BASH_REMATCH[1]}"
         min="${BASH_REMATCH[2]}"

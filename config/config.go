@@ -681,6 +681,10 @@ type Test struct {
 	// replay does not answer from its mocks otherwise stays inside the replay;
 	// an entry keploy does not act on is refused at start.
 	AllowEgress []string `json:"allowEgress" yaml:"allowEgress" mapstructure:"allowEgress"`
+	// NeverExcuseHeaders lists header names that must never be excused when
+	// absent on outgoing calls during replay even if a -javaagent was dropped
+	// and the header was marked propagated at record time.
+	NeverExcuseHeaders []string `json:"neverExcuseHeaders" yaml:"neverExcuseHeaders" mapstructure:"neverExcuseHeaders"`
 }
 
 // Report output formats for `keploy report --format`.

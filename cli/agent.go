@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/spf13/cobra"
@@ -99,6 +101,56 @@ var containerTeardownProgressFile = kdocker.AgentTeardownProgressFile
 // containerBootProgressFile is where a containerised agent reports its start
 // (kdocker.AgentBootProgressFile), a variable for the same reason.
 var containerBootProgressFile = kdocker.AgentBootProgressFile
+
+// startAgentServer is routes.StartAgentServer; overridden in tests to exercise
+// shutdown join behaviour without waiting for the full production server timeout.
+var startAgentServer = routes.StartAgentServer
+
+// agentServerJoinSlack grants a small scheduling cushion beyond
+// routes.ServerShutdownBound() so a drain finishing right at StartAgentServer's
+// own deadline is never abandoned prematurely while keeping the default total
+// (26.75s) below Kubernetes's default 30s terminationGracePeriodSeconds.
+const agentServerJoinSlack = 1 * time.Second
+
+// agentServerJoinTimeout returns the maximum time the agent command waits for
+// the HTTP server goroutine to finish shutting down after its context is
+// cancelled. A variable so tests can exercise the timeout bound promptly.
+var agentServerJoinTimeout = func() time.Duration {
+	return routes.ServerShutdownBound() + agentServerJoinSlack
+}
+
+// waitForAgentServer waits for serverDone to close, bounded by timeout
+// measured from cancelAt (the instant serverCtx was cancelled, or now if
+// serverCtx had not been cancelled before Setup returned). Anchoring the
+// deadline to cancelAt prevents Setup teardown time and the server join wait
+// from stacking past the pod's termination grace period.
+func waitForAgentServer(logger *zap.Logger, serverDone <-chan struct{}, cancelAt time.Time, timeout time.Duration) bool {
+	select {
+	case <-serverDone:
+		return true
+	default:
+	}
+	if timeout < 0 {
+		timeout = 0
+	}
+	if wait := time.Until(cancelAt.Add(timeout)); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-serverDone:
+			return true
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-serverDone:
+		return true
+	default:
+	}
+	logger.Warn("agent HTTP server did not finish shutting down within timeout; continuing exit",
+		zap.Duration("timeout", timeout))
+	return false
+}
 
 // reportBoot has the agent report its start's progress, for the CLI that waits
 // for it to be ready: it gives up on an agent's start only once that has
@@ -454,9 +506,24 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// the client then drains the streams, and closes them) and waits
 			// for it, as for a client that stops the agent itself.
 			utils.SetSignalHold(routes.HoldStop(logger))
+			producersDone := make(chan struct{})
+			serverCtx, cancelServer := context.WithCancel(routes.WithProducersDone(ctx, producersDone))
+			var (
+				cancelAtMu sync.Mutex
+				cancelAt   time.Time
+			)
+			stopCancelStamp := context.AfterFunc(serverCtx, func() {
+				cancelAtMu.Lock()
+				if cancelAt.IsZero() {
+					cancelAt = time.Now()
+				}
+				cancelAtMu.Unlock()
+			})
+			serverDone := make(chan struct{})
 			go func() {
+				defer close(serverDone)
 				select {
-				case <-ctx.Done():
+				case <-serverCtx.Done():
 					logger.Info("context cancelled before agent http server could start")
 					return
 				case p := <-startAgentCh:
@@ -465,11 +532,15 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 					// (utils.BeginBootWork). Their failure is the start's:
 					// the agent lives on, without its server.
 					endHooks := utils.BeginBootWork("the pre-server startup hooks")
-					err := agent.SetupAgentHook.AfterSetup(ctx)
+					err := agent.SetupAgentHook.AfterSetup(serverCtx)
 					endHooks()
 					if err != nil {
 						utils.LogError(logger, err, "failed to execute pre-server startup hooks")
 						utils.FailBoot(fmt.Errorf("failed to execute the agent's pre-server startup hooks: %w", err))
+						return
+					}
+					if serverCtx.Err() != nil {
+						logger.Info("context cancelled before agent http server could start")
 						return
 					}
 					// Kubernetes DaemonSet mode is push-based: the agent captures
@@ -491,8 +562,33 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 						utils.MarkBootReady()
 						return
 					}
-					routes.StartAgentServer(ctx, logger, p, isDocker, router)
+					startAgentServer(serverCtx, logger, p, isDocker, router)
 				}
+			}()
+			// Join the agent HTTP server goroutine before returning so active
+			// unheld recording frame streams finish draining trailing captures
+			// and writing their StreamEnd marker before the process exits.
+			// Closing producersDone tells StartAgentServer that Setup has torn
+			// down hooks and proxy so idle streams end after a brief quiet
+			// window rather than waiting out the full pre-drain deadline;
+			// cancelling serverCtx also unblocks the goroutine when Setup exits
+			// early without ctx being cancelled. Run bpfsafety.GracefulShutdown
+			// before waiting on the server drain so tracing links and grace
+			// state always finalize immediately after Setup teardown.
+			defer func() {
+				close(producersDone)
+				stopCancelStamp()
+				cancelServer()
+				if bpfsafety.HasActiveWork() {
+					bpfsafety.GracefulShutdown(context.Background(), logger)
+				}
+				cancelAtMu.Lock()
+				since := cancelAt
+				cancelAtMu.Unlock()
+				if since.IsZero() {
+					since = time.Now()
+				}
+				waitForAgentServer(logger, serverDone, since, agentServerJoinTimeout())
 			}()
 
 			err = a.Setup(runCtx, startAgentCh)

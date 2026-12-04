@@ -175,6 +175,9 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	m.consumedMu.Unlock()
 	m.ownership.resetCounts()
 	m.ResetStatefulCursors()
+	// The earlier instance's startup counts end here, before the new one's
+	// start is staged, so the two never mix; signalWindowChange writes them.
+	m.takeStartupSummary(startupEndRestart, false)
 	filtered := append([]*models.Mock(nil), start.filtered...)
 	unfiltered := append([]*models.Mock(nil), start.unfiltered...)
 	startup := append([]*models.Mock(nil), start.startup...)

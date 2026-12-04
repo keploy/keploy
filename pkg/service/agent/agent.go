@@ -390,7 +390,8 @@ func (a *Agent) Setup(ctx context.Context, startCh chan int) error {
 	// Setup returns only once what it started is torn down, however it
 	// returns: Hook's teardown (the proxy's, which restores nsswitch.conf and
 	// removes the CA from the trust store, then the hooks' unload) runs on
-	// the group, and the process exits as soon as Setup returns (main). A
+	// the group, and once Setup returns the agent command closes the server's
+	// producersDone signal, joins HTTP server shutdown, and exits (main). A
 	// stop that came before the port handoff, or while Hook was loading,
 	// returned at once and so cut that teardown short. stop ends the run
 	// whatever ctx does, for a Setup that returns before ctx is done.
@@ -2643,6 +2644,19 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
+// setOpenTestAbsentHeaders atomically replaces the active open-test absent
+// agent-header excusal sets (propagated, hop-minted, and minted agent keys) on
+// the proxy's mock manager. Passing all nil clears the active sets.
+func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+	if s, ok := a.Proxy.(coreAgent.AbsentAgentHeadersSetter); ok {
+		s.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
+		return
+	}
+	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
+		s.SetOpenTestAbsentPropagated(propagated)
+	}
+}
+
 // opening is a test's variables, begun as the mock filter that opens the test
 // applies (OpenTestCase): with given bound.
 type opening struct{ given []models.VariableBinding }
@@ -2743,6 +2757,14 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	// so a read of the set as recorded (integrations.RecordedSetRanger)
 	// ranges one staging's trees and source, the last set's until then.
 	a.readKindFromDisk()
+
+	// Every accepted filter call replaces the active absent agent-header sets:
+	// a test-opening call installs all three atomically, and staging clears them.
+	if params.BeginsTestVariables() {
+		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
+	} else {
+		a.setOpenTestAbsentHeaders(nil, nil, nil)
+	}
 
 	// Atomically update mocks AND the active test window when the proxy
 	// supports the WindowedProxy extension. Otherwise fall back to the

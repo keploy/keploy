@@ -21,6 +21,7 @@ import (
 	"github.com/wI2L/jsondiff"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/bodydigest"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -48,6 +49,17 @@ type matchOptions struct {
 	// console is where the comparison's lines go (WithConsole); nil, the
 	// default, prints nothing.
 	console io.Writer
+	// envRewrites carries auto-replay admission-rewritten env var pairs
+	// (WithEnvRewrites); nil outside auto-replay.
+	envRewrites []models.EnvRewrite
+	// absentResponseHeaders holds lowercased header keys that may be excused
+	// when present in the recorded test response and ABSENT from the actual
+	// live response (WithAbsentResponseHeaders).
+	absentResponseHeaders map[string]struct{}
+	// onAbsentResponseHeaderExcused, when non-nil, is called with the
+	// lowercased header key each time absentResponseHeaders excuses a missing
+	// response header.
+	onAbsentResponseHeaderExcused func(key string)
 }
 
 // out is o's console, io.Discard for none.
@@ -109,6 +121,17 @@ func PrintPassLine(tc *models.TestCase, logger *zap.Logger, opts ...MatchOption)
 	}
 }
 
+// WithEnvRewrites supplies admission-rewritten environment variable pairs for
+// auto-replay response matching via the enterprise envrewrite hook. Never set
+// outside auto-replay.
+func WithEnvRewrites(rewrites []models.EnvRewrite) MatchOption {
+	return func(o *matchOptions) {
+		if len(rewrites) > 0 {
+			o.envRewrites = rewrites
+		}
+	}
+}
+
 // WithRecordedBody says the expected body was resolved from a test case's
 // placeholders for this run (pkg/templates), and what the body was when it was
 // recorded: each placeholder at its config.yaml value. When this run's values
@@ -119,6 +142,32 @@ func PrintPassLine(tc *models.TestCase, logger *zap.Logger, opts ...MatchOption)
 // compared as written. Content-Length already follows the body.
 func WithRecordedBody(body string) MatchOption {
 	return func(o *matchOptions) { o.recordedBody = &body }
+}
+
+// WithAbsentResponseHeaders forgives a recorded test-response header that is
+// ABSENT from the actual live response (inRec && !inLive) when its lowercased
+// key is in keys and not on the canonical protect list (models.IsProtectedHeader).
+// It NEVER excuses a protected header, a header present in live with a different
+// value, or an extra header absent from the recording. When onExcused is
+// non-nil, it is called with each lowercased key actually excused.
+func WithAbsentResponseHeaders(keys map[string]struct{}, onExcused func(key string)) MatchOption {
+	return func(o *matchOptions) {
+		if len(keys) == 0 {
+			return
+		}
+		norm := make(map[string]struct{}, len(keys))
+		for k := range keys {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk != "" && !models.IsProtectedHeader(lk) {
+				norm[lk] = struct{}{}
+			}
+		}
+		if len(norm) == 0 {
+			return
+		}
+		o.absentResponseHeaders = norm
+		o.onAbsentResponseHeaderExcused = onExcused
+	}
 }
 
 // Match compares the app's answer with the test case's expected response, as
@@ -320,8 +369,95 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		matcherUtils.WarnUnmatchableBodyNoise(logger, tc.Name, tcBodyNoise, tc.HTTPResp.Body, actualResponse.Body)
 	}
 
+	// Test-response header comparison order:
+	//  1. CompareHeaders applies user-configured and learned-value-shape header
+	//     noise patterns.
+	//  2. WithAbsentResponseHeaders excuses recorded response headers absent
+	//     from live (agent_headers) when not protected. Runs BEFORE
+	//     envrewrite.ApplyHTTPResponse so absent response headers take strict
+	//     precedence over env-rewrite noise when both could claim an absent
+	//     response header.
+	//  3. envrewrite.ApplyHTTPResponse classifies remaining non-normal header
+	//     (and body) diffs explained by admission env rewrites, respecting
+	//     explicit user regex constraints in headerNoise. Protected header rows
+	//     on the canonical protect list (models.IsProtectedHeader) are
+	//     snapshotted by key and value before the hook and restored (or
+	//     re-appended if dropped or renamed) afterward, and any EnvNoise
+	//     entries targeting protected headers are stripped.
+	//  4. autoHeaderNoise (volatile headers), Content-Length, and body digests.
 	headersMatched := matcherUtils.CompareHeaders(pkg.ToHTTPHeader(tc.HTTPResp.Header), pkg.ToHTTPHeader(actualResponse.Header), hRes, headerNoise)
 	res.HeadersResult = *hRes
+	// Strict presence invariant for absent response headers: only
+	// hr.Expected.Value != nil && hr.Actual.Value == nil is eligible; a value
+	// mismatch (both non-nil) or an extra live header (Expected.Value == nil)
+	// is NEVER excused.
+	if !headersMatched && len(mo.absentResponseHeaders) > 0 {
+		anyExcused := false
+		for i := range res.HeadersResult {
+			hr := &res.HeadersResult[i]
+			if hr.Normal || hr.Expected.Value == nil || hr.Actual.Value != nil {
+				continue
+			}
+			lk := strings.ToLower(strings.TrimSpace(hr.Expected.Key))
+			if lk == "" || models.IsProtectedHeader(lk) {
+				continue
+			}
+			if _, ok := mo.absentResponseHeaders[lk]; ok {
+				logger.Debug("excusing absent response header",
+					zap.String("header", hr.Expected.Key))
+				hr.Normal = true
+				anyExcused = true
+				if mo.onAbsentResponseHeaderExcused != nil {
+					mo.onAbsentResponseHeaderExcused(lk)
+				}
+			}
+		}
+		if anyExcused {
+			headersMatched = true
+			for _, hr := range res.HeadersResult {
+				if !hr.Normal {
+					headersMatched = false
+					break
+				}
+			}
+		}
+	}
+	if len(mo.envRewrites) > 0 {
+		// Hard-deny the canonical protect list at this OSS seam regardless of
+		// hook mutations: snapshot protected header rows by lowercased key and
+		// value before the hook, restore (or re-append if dropped/renamed) them
+		// afterward, and strip any EnvNoise entry targeting a protected header.
+		protectedSnap := snapshotProtectedHeaderRows(res.HeadersResult)
+		bodyResolved := envrewrite.ApplyHTTPResponse(res, bodyNoise, headerNoise, ignoreOrdering, mo.envRewrites)
+		res.HeadersResult = restoreProtectedHeaderRows(res.HeadersResult, protectedSnap)
+		if len(res.EnvNoise) > 0 {
+			kept := res.EnvNoise[:0]
+			for _, hit := range res.EnvNoise {
+				if isProtectedHTTPEnvNoiseField(hit.Field) {
+					continue
+				}
+				kept = append(kept, hit)
+			}
+			if len(kept) == 0 {
+				res.EnvNoise = nil
+			} else {
+				res.EnvNoise = kept
+			}
+		}
+		if bodyResolved {
+			bodyActuallyCompared = true
+			if !tc.HTTPResp.BodySkipped || bodySizeResult.Normal {
+				pass = true
+			}
+		}
+		headersMatched = true
+		for _, hr := range res.HeadersResult {
+			if !hr.Normal {
+				headersMatched = false
+				break
+			}
+		}
+	}
 	if !headersMatched {
 		// A header keploy.yml's noise lets vary only within patterns, a
 		// side's value outside them: why it is compared, legibly.
@@ -1136,4 +1272,81 @@ func assertRenderedDigests(res *models.Result, recordedBody, answerBody string, 
 		logger.Debug("a digest header of a templated body is asserted over the answer's body",
 			zap.String("header", name), zap.Bool("normal", hr.Normal))
 	}
+}
+
+type protectedHeaderSnapshot struct {
+	order []string
+	rows  map[string]models.HeaderResult
+}
+
+func cloneHeaderResult(hr models.HeaderResult) models.HeaderResult {
+	out := hr
+	if hr.Expected.Value != nil {
+		out.Expected.Value = append([]string(nil), hr.Expected.Value...)
+	}
+	if hr.Actual.Value != nil {
+		out.Actual.Value = append([]string(nil), hr.Actual.Value...)
+	}
+	return out
+}
+
+func headerResultKeyLower(hr models.HeaderResult) string {
+	key := hr.Expected.Key
+	if key == "" {
+		key = hr.Actual.Key
+	}
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
+func snapshotProtectedHeaderRows(rows []models.HeaderResult) protectedHeaderSnapshot {
+	var snap protectedHeaderSnapshot
+	for _, hr := range rows {
+		lk := headerResultKeyLower(hr)
+		if lk == "" || !models.IsProtectedHeader(lk) {
+			continue
+		}
+		if snap.rows == nil {
+			snap.rows = make(map[string]models.HeaderResult)
+		}
+		if existing, exists := snap.rows[lk]; !exists {
+			snap.order = append(snap.order, lk)
+			snap.rows[lk] = cloneHeaderResult(hr)
+		} else if existing.Normal && !hr.Normal {
+			snap.rows[lk] = cloneHeaderResult(hr)
+		}
+	}
+	return snap
+}
+
+func restoreProtectedHeaderRows(rows []models.HeaderResult, snap protectedHeaderSnapshot) []models.HeaderResult {
+	if len(snap.rows) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(snap.rows))
+	for i := range rows {
+		lk := headerResultKeyLower(rows[i])
+		if orig, ok := snap.rows[lk]; ok {
+			rows[i] = cloneHeaderResult(orig)
+			seen[lk] = true
+		}
+	}
+	for _, lk := range snap.order {
+		if !seen[lk] {
+			rows = append(rows, cloneHeaderResult(snap.rows[lk]))
+		}
+	}
+	return rows
+}
+
+func isProtectedHTTPEnvNoiseField(field string) bool {
+	lower := strings.ToLower(strings.TrimSpace(field))
+	if hdrName, ok := strings.CutPrefix(lower, "header."); ok {
+		return models.IsProtectedHeader(hdrName)
+	}
+	if rest, ok := strings.CutPrefix(lower, "header["); ok {
+		if hdrName, ok := strings.CutSuffix(rest, "]"); ok {
+			return models.IsProtectedHeader(hdrName)
+		}
+	}
+	return false
 }

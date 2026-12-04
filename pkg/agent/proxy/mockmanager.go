@@ -23,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // ---------------- MockManager (kind-aware) ----------------
@@ -138,21 +139,29 @@ type MockManager struct {
 	// Read lock-free alongside startupNames so startup mock logging classifies
 	// serves into "startup_section" vs "boot" phase.
 	bootPhase atomic.Bool
-	// startupLoggedMu is a LEAF lock guarding startup log deduplication state
-	// (keyed by stagingEpoch, also cleared on ResetForReplaySession):
-	//   - startupLogged: mocks permanently logged in this epoch (a non-HTTP
-	//     "startup mock matched" line, or an HTTP/1 "startup mock served" write
-	//     that finished with complete=true).
+	// startupLoggedMu is a LEAF lock guarding startup log deduplication and
+	// incomplete-write cap state (keyed by stagingEpoch, also cleared on
+	// ResetForReplaySession):
+	//   - startupLogged: mocks permanently logged at DEBUG in this epoch (a
+	//     non-HTTP "startup mock matched" line, or an HTTP/1 "startup mock
+	//     served" write that finished with complete=true). Never populated
+	//     when DEBUG logging is disabled.
 	//   - startupWireIncomplete: total count of incomplete (complete=false)
 	//     HTTP/1 wire writes observed per mock name in this epoch before the
-	//     mock is sealed. Emission of complete=false INFO lines is capped at
+	//     mock is sealed. Emission of complete=false WARN lines is capped at
 	//     startupWireIncompleteMax (with further_incomplete_suppressed=true on
-	//     the cap line), while the full count continues to accumulate so the
-	//     first complete=true write reports the exact incomplete_attempts total.
+	//     the cap line), while the full count continues to accumulate so a
+	//     DEBUG complete=true line reports the exact incomplete_attempts total.
 	startupLoggedMu       sync.Mutex
+	startupLoggedSet      bool
 	startupLoggedEpoch    uint64
 	startupLogged         map[string]struct{}
 	startupWireIncomplete map[string]int
+	// startupSummary tracks lightweight per-phase startup serve counts (total,
+	// per-kind, and incomplete HTTP/1 writes) emitted as a single INFO line
+	// when the startup phase ends (first test starts, ResetForReplaySession,
+	// or Close / StopProxyServer). Its mutex is a pure LEAF lock.
+	startupSummary startupServeSummary
 	// startupShared is set while the startup tier may hold the session tier's
 	// own mocks — after a staging that filed them in both (see mirrorStartup)
 	// — and clear otherwise, so session updates pay for mirroring only then.
@@ -282,6 +291,18 @@ type MockManager struct {
 	// miss's diagnosis (FindAnsweredEarlier).
 	// Reset with consumedPersistent.
 	answered answeredLog
+
+	// openTestAbsent holds an immutable normalized snapshot of all three absent
+	// agent-header excusal sets (propagated, hop-minted, and key-only
+	// minted agent keys) for the currently open test, replaced atomically on
+	// every accepted filter call and cleared to nil on staging, exact pool
+	// calls, CloseActiveTestWindow, ResetForReplaySession, and
+	// dropPreviousSetConsumes.
+	openTestAbsent atomic.Pointer[openTestAbsentHeaders]
+	// excusedAbsentByMock records sorted, deduplicated absent header keys that
+	// actually excused a served mock, keyed by mock name. Guarded by
+	// consumedMu and reset with consumedPersistent.
+	excusedAbsentByMock map[string][]string
 
 	// cursorMu guards cursors: the per-request-key cursor used to serve
 	// successive recorded responses for a stateful data-plane dependency
@@ -905,6 +926,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 // are still live, they just don't accept new mutations.
 func (m *MockManager) Close() {
 	m.closeOnce.Do(func() {
+		m.LogStartupServeSummary()
 		m.LogCarryOverOverflowSummary()
 		m.closed.Store(true)
 		close(m.sweeperStop)
@@ -982,7 +1004,9 @@ func (m *MockManager) IsClosed() bool {
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
 	m.bootPhase.Store(false)
+	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
+	m.startupLoggedSet = false
 	m.startupLogged = nil
 	m.startupWireIncomplete = nil
 	m.startupLoggedMu.Unlock()
@@ -1103,10 +1127,12 @@ func (m *MockManager) ResetForReplaySession() {
 	// boundary staging drops them instead: they were consumed of the previous
 	// set's pool.
 	m.answered.reset()
+	m.openTestAbsent.Store(nil)
 	m.consumedMu.Lock()
 	if m.consumedPersistent != nil {
 		m.consumedPersistent = make(map[string]models.MockState)
 	}
+	m.excusedAbsentByMock = nil
 	if m.servedCount != nil {
 		m.servedCount = make(map[string]uint64)
 	}
@@ -1964,6 +1990,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
 	m.windowMu.Unlock()
+	m.openTestAbsent.Store(nil)
 	// Publish the empty per-test tier before filing carry-over mocks (matching
 	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
 	// once and kind revisions bump once after both tiers settle.
@@ -2930,7 +2957,8 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 		// explicit startup slice may share mocks with it as well.
 		m.startupShared.Store(isInitialStaging || len(explicitStartup) > 0)
 	}
-	m.bootPhase.Store(isInitialStaging && !m.testFiredThisSet && !m.scopeFiredThisSet)
+	newBootPhase := isInitialStaging && !m.testFiredThisSet && !m.scopeFiredThisSet
+	endedBootPhase := m.bootPhase.Swap(newBootPhase) && !newBootPhase
 	if isInitialStaging {
 		m.stagedStartupByKind = newStagedStartup
 		m.stagedStartupGen++
@@ -2948,6 +2976,10 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
 	m.treesMu.Unlock()
+	if endedBootPhase && m.exactView() == nil {
+		// Written by signalWindowChange, once swapMu is released.
+		m.endStartupPhase()
+	}
 	if !keepStartupInPlace {
 		m.clearStartupRestorable()
 		if !transitionBootStartup {
@@ -6152,13 +6184,15 @@ func (m *MockManager) noteWindowStartLocked(start time.Time) {
 	m.consumedRewindsAt = m.consumedRewinds
 }
 
-// signalWindowChange wakes every WindowChanged waiter and arms a fresh channel.
+// signalWindowChange wakes every WindowChanged waiter and arms a fresh channel,
+// then writes the startup phase's line if the staging it follows ended it.
 func (m *MockManager) signalWindowChange() {
 	m.sigMu.Lock()
 	old := m.windowSig
 	m.windowSig = make(chan struct{})
 	m.sigMu.Unlock()
 	close(old)
+	m.writeStartupSummary()
 }
 
 // setEndFiler is one AtSetEnd registration.
@@ -6748,16 +6782,189 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 const (
 	startupPhaseSection = "startup_section"
 	startupPhaseBoot    = "boot"
-	// startupDigestMinBytes omits SHA-256 digests at INFO for small payloads
-	// (< 1 KiB) to avoid creating a confirmation oracle for tokens, OTPs, DNS
-	// answers, or auth payloads. Byte lengths are always logged.
+	// startupDigestMinBytes omits SHA-256 digests for small payloads (< 1 KiB)
+	// to avoid creating a confirmation oracle for tokens, OTPs, DNS answers, or
+	// auth payloads. Byte lengths are always logged.
 	startupDigestMinBytes int64 = 1024
 	// startupWireIncompleteMax caps how many incomplete (complete=false) HTTP/1
-	// wire logs are emitted per (staging epoch, mock name) so a client reset
-	// storm cannot flood INFO logs while still allowing a later complete=true
-	// retry to claim and log.
+	// wire WARN logs are emitted per (staging epoch, mock name) so a client
+	// reset storm cannot flood logs while still allowing a later complete=true
+	// retry to log at DEBUG.
 	startupWireIncompleteMax = 3
 )
+
+// startupServeSummary accumulates lightweight per-phase startup serve counts.
+// Its mutex is a pure leaf lock (never takes another lock and is released
+// before calling the logger). closed is set as the phase ends (its first test
+// begins, or a shutdown), so a call that read the phase before it ended counts
+// in no second line, and cleared by ResetForReplaySession and RearmAppStart.
+type startupServeSummary struct {
+	mu     sync.Mutex
+	closed bool
+	startupCounts
+	// due is the ended phase's counts until signalWindowChange writes them:
+	// a staging ends the phase holding swapMu, and no line is written under it.
+	due *startupCounts
+}
+
+// startupCounts is what one startup phase served, and how it ended.
+type startupCounts struct {
+	served     int
+	incomplete int
+	byKind     map[string]int
+	end        startupEnd
+}
+
+// startupEnd is what ended a startup phase.
+type startupEnd int
+
+const (
+	// startupEndRun: the test set or the run ended with no test begun, as far
+	// as keploy was told. keploy mock's test command may have run its tests
+	// without telling keploy of one, so its calls are not called startup's.
+	startupEndRun startupEnd = iota
+	// startupEndTest: the first test began.
+	startupEndTest
+	// startupEndRestart: the application was started again (RearmAppStart).
+	startupEndRestart
+)
+
+// startupKindCounts marshals per-kind startup serve counts in sorted key order
+// for deterministic structured logging.
+type startupKindCounts map[string]int
+
+func (c startupKindCounts) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		enc.AddInt(k, c[k])
+	}
+	return nil
+}
+
+// inStartupPhase reports whether the manager is currently in the pre-first-test
+// startup phase (before the first test opens in this set), under both
+// KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1. Lock-free (atomic loads only).
+func (m *MockManager) inStartupPhase() bool {
+	if m == nil {
+		return false
+	}
+	if m.exactView() != nil {
+		return !m.exact.fired.Load()
+	}
+	return m.bootPhase.Load()
+}
+
+// recordStartupServe increments the startup phase's summary counters. Called
+// only during the pre-first-test startup phase; allocates at most one small
+// per-kind map per phase (never keyed by mock name).
+func (m *MockManager) recordStartupServe(kind string, complete bool) {
+	if m == nil {
+		return
+	}
+	m.startupSummary.mu.Lock()
+	if m.startupSummary.closed {
+		m.startupSummary.mu.Unlock()
+		return
+	}
+	if complete {
+		m.startupSummary.served++
+		if kind == "" {
+			kind = "unknown"
+		}
+		if m.startupSummary.byKind == nil {
+			m.startupSummary.byKind = make(map[string]int, 4)
+		}
+		m.startupSummary.byKind[kind]++
+	} else {
+		m.startupSummary.incomplete++
+	}
+	m.startupSummary.mu.Unlock()
+}
+
+// endStartupPhase ends the startup phase as its first test begins: nothing
+// counts in it from now, and its line is written by writeStartupSummary.
+func (m *MockManager) endStartupPhase() {
+	m.takeStartupSummary(startupEndTest, true)
+}
+
+// resetStartupSummary writes what the ending test set's phase still holds (no
+// test of it began) and opens the next set's.
+func (m *MockManager) resetStartupSummary() {
+	m.takeStartupSummary(startupEndRun, false)
+	m.writeStartupSummary()
+}
+
+// takeStartupSummary takes the phase's counts, so that what is served from now
+// is no part of them, and leaves the phase closed or open. A phase that served
+// nothing leaves nothing to write. It writes no line: safe under any lock.
+func (m *MockManager) takeStartupSummary(end startupEnd, closed bool) {
+	if m == nil {
+		return
+	}
+	m.startupSummary.mu.Lock()
+	defer m.startupSummary.mu.Unlock()
+	c := m.startupSummary.startupCounts
+	m.startupSummary.startupCounts = startupCounts{}
+	m.startupSummary.closed = closed
+	if c.served > 0 || c.incomplete > 0 {
+		c.end = end
+		m.startupSummary.due = &c
+	}
+}
+
+// writeStartupSummary writes the ended phase's one INFO line, if it is not
+// written yet. The caller holds none of the manager's staging locks.
+func (m *MockManager) writeStartupSummary() {
+	if m == nil {
+		return
+	}
+	m.startupSummary.mu.Lock()
+	c := m.startupSummary.due
+	m.startupSummary.due = nil
+	m.startupSummary.mu.Unlock()
+	if c == nil || m.logger == nil {
+		return
+	}
+	// A recording may answer more than one call, so the count is of calls
+	// answered, never of recordings.
+	calls := "calls were"
+	if c.served == 1 {
+		calls = "call was"
+	}
+	msg := fmt.Sprintf("startup: %d %s answered from the recording before the first test", c.served, calls)
+	switch c.end {
+	case startupEndRun:
+		msg = fmt.Sprintf("keploy was told of no test: %d %s answered from the recording", c.served, calls)
+	case startupEndRestart:
+		msg = fmt.Sprintf("startup: %d %s answered from the recording before the application was started again", c.served, calls)
+	}
+	if c.incomplete > 0 {
+		msg += fmt.Sprintf(" (%d incomplete)", c.incomplete)
+	}
+	ce := m.logger.Check(zap.InfoLevel, msg)
+	if ce == nil {
+		return
+	}
+	fields := []zap.Field{zap.Int("served", c.served)}
+	if len(c.byKind) > 0 {
+		fields = append(fields, zap.Object("by_kind", startupKindCounts(c.byKind)))
+	}
+	ce.Write(append(fields, zap.Int("incomplete", c.incomplete))...)
+}
+
+// LogStartupServeSummary writes the startup phase's line when the run ends
+// before its first test, and counts nothing more until the next
+// ResetForReplaySession, without mutating bootPhase or exact-serving state.
+// Safe and idempotent to call on SetGracefulShutdown, StartProxy teardown,
+// Close, or StopProxyServer.
+func (m *MockManager) LogStartupServeSummary() {
+	m.takeStartupSummary(startupEndRun, true)
+	m.writeStartupSummary()
+}
 
 // startupServePhase reports whether a serve of the named mock belongs to the
 // staged startup section ("startup_section") or occurred during the
@@ -6785,19 +6992,22 @@ func (m *MockManager) startupServePhase(name string) (string, bool) {
 	return "", false
 }
 
-// resetStartupLogStateLocked initializes or resets the per-epoch startup log
+// resetStartupLogEpochLocked resets per-epoch DEBUG seal and incomplete-cap
 // maps when the staging epoch advances or after ResetForReplaySession. Caller
-// must hold m.startupLoggedMu.
-func (m *MockManager) resetStartupLogStateLocked(epoch uint64) {
+// must hold m.startupLoggedMu. Maps are created lazily only when needed.
+func (m *MockManager) resetStartupLogEpochLocked(epoch uint64) {
+	m.startupLoggedSet = true
 	m.startupLoggedEpoch = epoch
-	m.startupLogged = make(map[string]struct{})
-	m.startupWireIncomplete = make(map[string]int)
+	m.startupLogged = nil
+	m.startupWireIncomplete = nil
 }
 
-// claimStartupLog atomically claims the once-per-(staging epoch, name) INFO
+// claimStartupLog atomically claims the once-per-(staging epoch, name) DEBUG
 // log slot when name is a startup serve for non-HTTP/1 mocks ("startup mock
 // matched"). Uses startupLoggedMu (a pure leaf lock) so it is safe to invoke
 // from observeServed/observeServedCopy even while exact serving holds roundLock.
+// Callers must check zap.DebugLevel before calling so INFO-level runs allocate
+// no claim map.
 func (m *MockManager) claimStartupLog(name string) (string, bool) {
 	phase, isStartup := m.startupServePhase(name)
 	if !isStartup {
@@ -6806,56 +7016,127 @@ func (m *MockManager) claimStartupLog(name string) (string, bool) {
 	epoch := m.stagingEpoch.Load()
 	m.startupLoggedMu.Lock()
 	defer m.startupLoggedMu.Unlock()
-	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
-		m.resetStartupLogStateLocked(epoch)
+	if !m.startupLoggedSet || m.startupLoggedEpoch != epoch {
+		m.resetStartupLogEpochLocked(epoch)
 	}
 	if _, already := m.startupLogged[name]; already {
 		return "", false
+	}
+	if m.startupLogged == nil {
+		m.startupLogged = make(map[string]struct{})
 	}
 	m.startupLogged[name] = struct{}{}
 	return phase, true
 }
 
-// ClaimStartupWireLog implements integrations.StartupServeTracker: checks
-// whether name is a startup serve in the current staging epoch and has not yet
-// been sealed by a complete=true write. Concurrent serves of the same unsealed
-// mock all receive (phase, true) so an overlapping complete write is still
-// observed even if an earlier in-flight write resets; LogStartupWireServed
-// serializes the seal under startupLoggedMu so only one complete=true line is
-// ever emitted per (epoch, name).
-func (m *MockManager) ClaimStartupWireLog(name string) (string, bool) {
-	if m == nil || m.logger == nil || !m.logger.Core().Enabled(zap.InfoLevel) {
-		return "", false
-	}
-	phase, isStartup := m.startupServePhase(name)
-	if !isStartup {
-		return "", false
+// WantStartupWireDigest implements integrations.StartupWireDigestOpt: returns
+// true only when DEBUG logging is enabled and name has not yet sealed its
+// once-per-epoch DEBUG line. At INFO level (DEBUG disabled), takes no lock and
+// allocates no claim map, so INFO-level runs skip SHA-256 wire hashing.
+func (m *MockManager) WantStartupWireDigest(name string) bool {
+	if m == nil || name == "" || m.logger == nil || !m.logger.Core().Enabled(zap.DebugLevel) {
+		return false
 	}
 	epoch := m.stagingEpoch.Load()
 	m.startupLoggedMu.Lock()
-	defer m.startupLoggedMu.Unlock()
-	if m.startupLogged == nil || m.startupLoggedEpoch != epoch {
-		m.resetStartupLogStateLocked(epoch)
+	sealed := m.startupLoggedSet && m.startupLoggedEpoch == epoch && m.startupLogged != nil
+	if sealed {
+		_, sealed = m.startupLogged[name]
 	}
-	if _, already := m.startupLogged[name]; already {
-		return "", false
-	}
-	return phase, true
+	m.startupLoggedMu.Unlock()
+	return !sealed
 }
 
-// LogStartupWireServed implements integrations.StartupServeTracker: emits the
-// structured INFO line "startup mock served" at HTTP/1 response write
-// completion with exact wire byte count, completion status, and (when
-// writtenBytes >= 1 KiB) the wire SHA-256 digest. The first complete=true write
-// permanently seals name for the current staging epoch (suppressing any
-// concurrent or later finishes) and includes incomplete_attempts when prior
-// incomplete writes occurred in this epoch. Incomplete (complete=false) writes
-// leave the slot unsealed and emit at most startupWireIncompleteMax lines
-// (carrying incomplete_attempts and, on the cap line,
-// further_incomplete_suppressed=true) while continuing to count every
-// suppressed failure so the eventual complete=true line reports the full count.
+// ClaimStartupWireLog implements integrations.StartupServeTracker: checks
+// whether name is a startup serve in the current staging epoch that should
+// report write completion to LogStartupWireServed. Lock-free and allocates no
+// claim map at both INFO and DEBUG levels so every HTTP/1 startup serve reports
+// honest wire completion for summary counts and incomplete-write WARN logs;
+// SHA-256 hashing is gated separately by WantStartupWireDigest.
+func (m *MockManager) ClaimStartupWireLog(name string) (string, bool) {
+	if m == nil || m.logger == nil || !m.logger.Core().Enabled(zap.WarnLevel) {
+		return "", false
+	}
+	return m.startupServePhase(name)
+}
+
+// LogStartupWireServed implements integrations.StartupServeTracker: records the
+// HTTP/1 startup serve for the phase-end INFO summary and emits "startup mock
+// served" at DEBUG (complete=true) or WARN (complete=false) with exact wire
+// byte count, completion status, and (when DEBUG hashing is enabled and
+// writtenBytes >= 1 KiB) the wire SHA-256 digest.
+//
+// At INFO level (DEBUG disabled), complete=true writes return after updating
+// the summary counter with zero claim-map, digest, or field work. Incomplete
+// (complete=false) writes always emit WARN up to startupWireIncompleteMax per
+// (staging epoch, name) with further_incomplete_suppressed=true on the cap
+// line (consistent between INFO and DEBUG). At DEBUG level, the first
+// complete=true write permanently seals name for the current staging epoch
+// (suppressing duplicate DEBUG lines) and reports the total
+// incomplete_attempts observed before sealing when > 0.
 func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
 	if m == nil || name == "" {
+		return
+	}
+	if kind == "" {
+		kind = string(models.HTTP)
+	}
+	if m.inStartupPhase() {
+		m.recordStartupServe(kind, complete)
+	}
+	if m.logger == nil {
+		return
+	}
+	if complete {
+		if !m.logger.Core().Enabled(zap.DebugLevel) {
+			return
+		}
+		shouldEmit := true
+		incompleteAttempts := 0
+		epoch := m.stagingEpoch.Load()
+		m.startupLoggedMu.Lock()
+		if !m.startupLoggedSet || m.startupLoggedEpoch != epoch {
+			m.resetStartupLogEpochLocked(epoch)
+		}
+		if _, already := m.startupLogged[name]; already {
+			shouldEmit = false
+		} else {
+			if m.startupLogged == nil {
+				m.startupLogged = make(map[string]struct{})
+			}
+			m.startupLogged[name] = struct{}{}
+			incompleteAttempts = m.startupWireIncomplete[name]
+		}
+		m.startupLoggedMu.Unlock()
+		if !shouldEmit {
+			return
+		}
+		ce := m.logger.Check(zap.DebugLevel, "startup mock served")
+		if ce == nil {
+			return
+		}
+		var fields [7]zap.Field
+		nFields := 0
+		add := func(f zap.Field) {
+			fields[nFields] = f
+			nFields++
+		}
+		add(zap.String("name", name))
+		add(zap.String("kind", kind))
+		add(zap.String("phase", phase))
+		add(zap.Int64("written_bytes", writtenBytes))
+		if writtenBytes >= startupDigestMinBytes && wireDigest != "" {
+			add(zap.String("wire_digest", wireDigest))
+		}
+		add(zap.Bool("complete", true))
+		if incompleteAttempts > 0 {
+			add(zap.Int("incomplete_attempts", incompleteAttempts))
+		}
+		ce.Write(fields[:nFields]...)
+		return
+	}
+
+	if !m.logger.Core().Enabled(zap.WarnLevel) {
 		return
 	}
 	shouldEmit := true
@@ -6863,30 +7144,25 @@ func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenByte
 	furtherSuppressed := false
 	epoch := m.stagingEpoch.Load()
 	m.startupLoggedMu.Lock()
-	if m.startupLogged != nil && m.startupLoggedEpoch == epoch {
-		if _, already := m.startupLogged[name]; already {
-			shouldEmit = false
-		} else if complete {
-			m.startupLogged[name] = struct{}{}
-			incompleteAttempts = m.startupWireIncomplete[name]
-		} else {
-			n := m.startupWireIncomplete[name] + 1
-			m.startupWireIncomplete[name] = n
-			incompleteAttempts = n
-			if n == startupWireIncompleteMax {
-				furtherSuppressed = true
-			} else if n > startupWireIncompleteMax {
-				shouldEmit = false
-			}
-		}
-	} else if !complete {
-		incompleteAttempts = 1
+	if !m.startupLoggedSet || m.startupLoggedEpoch != epoch {
+		m.resetStartupLogEpochLocked(epoch)
+	}
+	if m.startupWireIncomplete == nil {
+		m.startupWireIncomplete = make(map[string]int)
+	}
+	n := m.startupWireIncomplete[name] + 1
+	m.startupWireIncomplete[name] = n
+	incompleteAttempts = n
+	if n == startupWireIncompleteMax {
+		furtherSuppressed = true
+	} else if n > startupWireIncompleteMax {
+		shouldEmit = false
 	}
 	m.startupLoggedMu.Unlock()
-	if !shouldEmit || m.logger == nil {
+	if !shouldEmit {
 		return
 	}
-	ce := m.logger.Check(zap.InfoLevel, "startup mock served")
+	ce := m.logger.Check(zap.WarnLevel, "startup mock served")
 	if ce == nil {
 		return
 	}
@@ -6903,7 +7179,7 @@ func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenByte
 	if writtenBytes >= startupDigestMinBytes && wireDigest != "" {
 		add(zap.String("wire_digest", wireDigest))
 	}
-	add(zap.Bool("complete", complete))
+	add(zap.Bool("complete", false))
 	if incompleteAttempts > 0 {
 		add(zap.Int("incomplete_attempts", incompleteAttempts))
 	}
@@ -6913,20 +7189,24 @@ func (m *MockManager) LogStartupWireServed(name, kind, phase string, writtenByte
 	ce.Write(fields[:nFields]...)
 }
 
-// logStartupMockMatched emits at most one structured INFO line ("startup mock
-// matched") per (staging epoch, mock name) for non-HTTP-1 startup mocks when
-// consumed. HTTP/1 mocks (models.HTTP) are skipped here because the HTTP/1
-// parser tees the actual response bytes written to clientConn and logs
-// "startup mock served" via StartupServeTracker at write completion.
+// logStartupMockMatched counts non-HTTP/1 startup serves for the phase-end INFO
+// summary and (when DEBUG is enabled) emits at most one structured DEBUG line
+// ("startup mock matched") per (staging epoch, mock name). HTTP/1 mocks
+// (models.HTTP) are tracked via StartupServeTracker at wire write completion.
 //
-// Never computes SHA-256 or marshals payloads on the serve path: only
-// precomputed metadata attached before disk spill (ResponseDigest) is emitted,
-// and digests are omitted below startupDigestMinBytes (1 KiB).
+// At INFO level (DEBUG disabled), returns immediately after updating the
+// phase counter with zero claim-map, digest, or field work per mock.
 func (m *MockManager) logStartupMockMatched(mock *models.Mock) {
-	if m == nil || m.logger == nil || mock == nil || mock.Name == "" || mock.Kind == models.HTTP {
+	if m == nil || mock == nil || mock.Name == "" || mock.Kind == models.HTTP {
 		return
 	}
-	if !m.logger.Core().Enabled(zap.InfoLevel) {
+	if m.logger == nil || !m.logger.Core().Enabled(zap.InfoLevel) {
+		return
+	}
+	if m.inStartupPhase() {
+		m.recordStartupServe(string(mock.Kind), true)
+	}
+	if !m.logger.Core().Enabled(zap.DebugLevel) {
 		return
 	}
 	phase, ok := m.claimStartupLog(mock.Name)
@@ -6937,7 +7217,7 @@ func (m *MockManager) logStartupMockMatched(mock *models.Mock) {
 }
 
 func (m *MockManager) emitStartupMockMatched(mock *models.Mock, phase string) {
-	ce := m.logger.Check(zap.InfoLevel, "startup mock matched")
+	ce := m.logger.Check(zap.DebugLevel, "startup mock matched")
 	if ce == nil {
 		return
 	}
@@ -7015,10 +7295,15 @@ func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	if mock.Name == "" {
 		return
 	}
-	if m.logger != nil && mock.Kind != models.HTTP && m.logger.Core().Enabled(zap.InfoLevel) {
-		if phase, ok := m.claimStartupLog(mock.Name); ok {
-			cp := mock
-			m.emitStartupMockMatched(&cp, phase)
+	if mock.Kind != models.HTTP && m.logger != nil && m.logger.Core().Enabled(zap.InfoLevel) {
+		if m.inStartupPhase() {
+			m.recordStartupServe(string(mock.Kind), true)
+		}
+		if m.logger.Core().Enabled(zap.DebugLevel) {
+			if phase, ok := m.claimStartupLog(mock.Name); ok {
+				cp := mock
+				m.emitStartupMockMatched(&cp, phase)
+			}
 		}
 	}
 	// The serve clock (the switch off) reads a copy of its own, made only
@@ -7215,6 +7500,12 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	if havePrev && len(prev.ReqBodyNoise) > 0 {
 		mock.ReqBodyNoise = mocknoise.MergeLearned(mock.ReqBodyNoise, prev.ReqBodyNoise)
 	}
+	if havePrev && len(prev.ExcusedAbsentHeaders) > 0 {
+		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(prev.ExcusedAbsentHeaders, mock.ExcusedAbsentHeaders)
+	}
+	if exc := m.excusedAbsentByMock[mock.Name]; len(exc) > 0 {
+		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(exc, mock.ExcusedAbsentHeaders)
+	}
 	// Variables/clocks/binds stay proven-switch-gated: that is where record's
 	// full-round learning accumulates them across a reusable recording's pairings.
 	if provenswitch.On() && havePrev {
@@ -7334,6 +7625,168 @@ func (m *MockManager) GetPersistentConsumed() map[string]models.MockState {
 		out[k] = v
 	}
 	return out
+}
+
+var _ integrations.AbsentPropagatedMatcher = (*MockManager)(nil)
+
+// openTestAbsentHeaders is the immutable normalized snapshot of absent
+// agent-header excusal rules installed for the currently open test.
+type openTestAbsentHeaders struct {
+	propagated map[string]string   // propagated: lowercased key -> normalized incoming value
+	hopMinted  map[string]string   // hop-minted: lowercased key -> normalized test-response value
+	mintedKeys map[string]struct{} // minted agent keys: lowercased key-only set
+}
+
+func normalizeAbsentHeaderMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	norm := make(map[string]string, len(in))
+	for k, v := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		nv := integrations.NormalizePropagatedHeaderValue(v)
+		if lk == "" || nv == "" || models.IsProtectedHeader(lk) {
+			continue
+		}
+		norm[lk] = nv
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
+}
+
+func normalizeAbsentHeaderKeys(in []string) map[string]struct{} {
+	if len(in) == 0 {
+		return nil
+	}
+	norm := make(map[string]struct{}, len(in))
+	for _, k := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || models.IsProtectedHeader(lk) {
+			continue
+		}
+		norm[lk] = struct{}{}
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
+}
+
+// SetOpenTestAbsentPropagated replaces the active open-test absent header
+// snapshot with only propagated headers (clearing hop-minted and minted agent
+// keys). Passing an empty or nil map clears the active snapshot so no absences
+// are excused. Protected headers (models.IsProtectedHeader) are always
+// dropped fail-closed.
+func (m *MockManager) SetOpenTestAbsentPropagated(headers map[string]string) {
+	m.SetOpenTestAbsentAgentHeaders(headers, nil, nil)
+}
+
+// SetOpenTestAbsentAgentHeaders atomically replaces all three active open-test
+// absent agent-header excusal sets (propagated, hop-minted, and key-only minted
+// agent keys). Passing all empty/nil clears the active snapshot so no absences
+// are excused. Protected headers (models.IsProtectedHeader) are always
+// dropped fail-closed.
+func (m *MockManager) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+	prop := normalizeAbsentHeaderMap(propagated)
+	hop := normalizeAbsentHeaderMap(hopMinted)
+	minted := normalizeAbsentHeaderKeys(mintedKeys)
+	if len(prop) == 0 && len(hop) == 0 && len(minted) == 0 {
+		m.openTestAbsent.Store(nil)
+		return
+	}
+	m.openTestAbsent.Store(&openTestAbsentHeaders{
+		propagated: prop,
+		hopMinted:  hop,
+		mintedKeys: minted,
+	})
+}
+
+// AbsentOK implements integrations.AbsentPropagatedMatcher.
+// Pure read: never mutates MockState and enforces models.IsProtectedHeader
+// fail-closed. Returns true for an absent recorded header (inRec && !inLive)
+// when it is not protected and satisfies any of:
+//   - marked in mk.Spec.Metadata["propagated_headers"] and value-matches
+//     openTestAbsent.propagated;
+//   - marked in mk.Spec.Metadata["hop_minted_headers"] and value-matches
+//     openTestAbsent.hopMinted;
+//   - key is present in openTestAbsent.mintedKeys (key-only minted agent key).
+func (m *MockManager) AbsentOK(mk *models.Mock) func(key, recVal string) bool {
+	if mk == nil {
+		return nil
+	}
+	snap := m.openTestAbsent.Load()
+	if snap == nil || (len(snap.propagated) == 0 && len(snap.hopMinted) == 0 && len(snap.mintedKeys) == 0) {
+		return nil
+	}
+	var markedProp, markedHop map[string]struct{}
+	if mk.Spec.Metadata != nil {
+		if len(snap.propagated) > 0 {
+			markedProp = integrations.ParsePropagatedHeaderKeys(mk.Spec.Metadata[models.MetadataPropagatedHeaders])
+		}
+		if len(snap.hopMinted) > 0 {
+			markedHop = integrations.ParsePropagatedHeaderKeys(mk.Spec.Metadata[models.MetadataHopMintedHeaders])
+		}
+	}
+	if len(markedProp) == 0 && len(markedHop) == 0 && len(snap.mintedKeys) == 0 {
+		return nil
+	}
+	return func(key, recVal string) bool {
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if lk == "" || models.IsProtectedHeader(lk) {
+			return false
+		}
+		if len(markedProp) > 0 {
+			if _, marked := markedProp[lk]; marked {
+				if openVal, ok := snap.propagated[lk]; ok && openVal == integrations.NormalizePropagatedHeaderValue(recVal) {
+					return true
+				}
+			}
+		}
+		if len(markedHop) > 0 {
+			if _, marked := markedHop[lk]; marked {
+				if openVal, ok := snap.hopMinted[lk]; ok && openVal == integrations.NormalizePropagatedHeaderValue(recVal) {
+					return true
+				}
+			}
+		}
+		if len(snap.mintedKeys) > 0 {
+			if _, ok := snap.mintedKeys[lk]; ok {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// RecordServedAbsentExcused implements integrations.AbsentPropagatedMatcher.
+// It deduplicates and sorts keys and attaches them to the MockState trail for
+// the served mock (reflected in both GetConsumedMocks and GET /mock/served).
+func (m *MockManager) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
+	if mk == nil || mk.Name == "" || len(keys) == 0 {
+		return
+	}
+	clean := integrations.MergeExcusedAbsentHeaders(nil, keys)
+	if len(clean) == 0 {
+		return
+	}
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if m.excusedAbsentByMock == nil {
+		m.excusedAbsentByMock = make(map[string][]string)
+	}
+	merged := integrations.MergeExcusedAbsentHeaders(m.excusedAbsentByMock[mk.Name], clean)
+	m.excusedAbsentByMock[mk.Name] = merged
+	if idx, exists := m.consumedIndex[mk.Name]; exists {
+		m.consumedList[idx].ExcusedAbsentHeaders = slices.Clone(merged)
+	}
+	if m.consumedPersistent != nil {
+		if st, exists := m.consumedPersistent[mk.Name]; exists {
+			st.ExcusedAbsentHeaders = slices.Clone(merged)
+			m.consumedPersistent[mk.Name] = st
+		}
+	}
 }
 
 // GetMySQLCounts computes counts of MySQL mocks.
@@ -7602,6 +8055,8 @@ func (m *MockManager) dropPreviousSetConsumes() {
 	if m.consumedPersistent != nil {
 		m.consumedPersistent = make(map[string]models.MockState)
 	}
+	m.excusedAbsentByMock = nil
+	m.openTestAbsent.Store(nil)
 	// What the previous set's calls taught its recordings is not this
 	// set's: recordings' names restart in each set. Its count is said
 	// first, if no read of the round's learning said it.

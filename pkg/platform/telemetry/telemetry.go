@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -34,6 +36,7 @@ type Telemetry struct {
 	logger         *zap.Logger
 	InstallationID string
 	KeployVersion  string
+	Edition        string
 	GlobalMap      *sync.Map
 	client         *http.Client
 	mu             sync.Mutex // guards closed + inflight.Add to prevent Add/Wait race
@@ -54,6 +57,7 @@ type Telemetry struct {
 type Options struct {
 	Enabled        bool
 	Version        string
+	Edition        string
 	GlobalMap      *sync.Map
 	InstallationID string
 }
@@ -63,10 +67,15 @@ func NewTelemetry(logger *zap.Logger, opt Options) *Telemetry {
 	if gm == nil {
 		gm = &sync.Map{}
 	}
+	edition := strings.ToLower(strings.TrimSpace(opt.Edition))
+	if edition == "" {
+		edition = utils.CurrentEdition()
+	}
 	return &Telemetry{
 		Enabled:        opt.Enabled,
 		logger:         logger,
 		KeployVersion:  opt.Version,
+		Edition:        edition,
 		GlobalMap:      gm,
 		InstallationID: opt.InstallationID,
 		client:         &http.Client{Timeout: 2 * time.Second}, // matches Shutdown drain timeout
@@ -345,9 +354,15 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 		event.Meta["bpf_stale_trampoline"] = true
 	}
 
+	edition := strings.ToLower(strings.TrimSpace(tel.Edition))
+	if edition == "" {
+		edition = utils.CurrentEdition()
+	}
 	event.InstallationID = tel.InstallationID
 	event.OS = runtime.GOOS
 	event.KeployVersion = tel.KeployVersion
+	event.Edition = edition
+	event.Meta["edition"] = edition
 	event.Arch = runtime.GOARCH
 
 	go func() {
@@ -376,6 +391,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			return
 		}
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		utils.SetClientVersionHeadersFor(req.Header, event.KeployVersion, event.Edition)
 
 		resp, err := tel.client.Do(req)
 		if err != nil {
