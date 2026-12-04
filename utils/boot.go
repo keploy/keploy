@@ -85,6 +85,11 @@ type BootProgress struct {
 	// Ready says the agent's control-plane server listens (MarkBootReady):
 	// its start is over, and its health check answers from now on.
 	Ready bool `json:"ready"`
+	// AgentPort is the TCP port this agent's control-plane HTTP server bound
+	// (SetBootAgentPort). When a native client-started agent pre-binds its
+	// listener and moves off a taken candidate port, the CLI reads this from
+	// its private boot progress file and reaches only this port.
+	AgentPort uint32 `json:"agentPort,omitempty"`
 	// Pid is the agent's own process id.
 	Pid int `json:"pid,omitempty"`
 	// Quiet counts the consecutive beats, since the start's last step, at
@@ -145,13 +150,14 @@ type bootFailure struct {
 }
 
 var (
-	bootSeq     atomic.Uint64
-	bootStep    atomic.Pointer[string] // the last step's name
-	bootErrors  atomic.Uint64
-	bootError   atomic.Pointer[string]
-	bootReady   atomic.Bool
-	bootFailed  atomic.Pointer[bootFailure]
-	bootPrompts atomic.Int64
+	bootSeq       atomic.Uint64
+	bootStep      atomic.Pointer[string] // the last step's name
+	bootErrors    atomic.Uint64
+	bootError     atomic.Pointer[string]
+	bootReady     atomic.Bool
+	bootAgentPort atomic.Uint32
+	bootFailed    atomic.Pointer[bootFailure]
+	bootPrompts   atomic.Int64
 	// bootKick wakes the reporter to write a step, an error or the end at
 	// once.
 	bootKick = make(chan struct{}, 1)
@@ -219,6 +225,24 @@ func FailBoot(err error) {
 		endBoot()
 		kickBootReport()
 	}
+}
+
+// SetBootAgentPort records the TCP port this agent's control-plane HTTP server
+// actually bound so the CLI that launched it can retarget if the agent moved
+// off a taken candidate port.
+func SetBootAgentPort(port uint32) {
+	if port == 0 {
+		return
+	}
+	if bootAgentPort.Swap(port) != port {
+		kickBootReport()
+	}
+}
+
+// BootAgentPort returns the control-plane HTTP port last recorded via
+// SetBootAgentPort, or 0 if none has been recorded.
+func BootAgentPort() uint32 {
+	return bootAgentPort.Load()
 }
 
 // MarkBootReady records that the agent's control-plane server listens: its
@@ -329,7 +353,7 @@ func bootLook() (busy bool, stages []BootStage) {
 // snapshotBoot is the report for beat.
 func snapshotBoot(beat uint64, busy bool) BootProgress {
 	p := BootProgress{Seq: bootSeq.Load(), Beat: beat, Busy: busy, Prompt: bootPrompts.Load() > 0,
-		Errors: bootErrors.Load(), Ready: bootReady.Load(), Pid: os.Getpid()}
+		Errors: bootErrors.Load(), Ready: bootReady.Load(), AgentPort: bootAgentPort.Load(), Pid: os.Getpid()}
 	if st := bootStep.Load(); st != nil {
 		p.Step = *st
 	}

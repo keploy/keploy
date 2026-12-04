@@ -123,7 +123,9 @@ before when none is set.
 ### `KEPLOY_AGENT_TOKEN` — the agent's control-plane token
 
 The token the keploy agent requires on every call to its control-plane API
-but `/agent/health`, and the one a keploy process presents to the agent it
+but `/agent/health` (unauthenticated probes to `/agent/health` remain open,
+while a request to `/agent/health` that presents a mismatched token is rejected
+with `401`), and the one a keploy process presents to the agent it
 drives. Keploy mints one per run and hands it to every agent it starts
 (natively through a private token file, to the `docker run` alias and the
 compose agent service through this variable); k8s-proxy gives each agent it

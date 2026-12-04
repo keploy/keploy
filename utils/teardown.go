@@ -190,6 +190,7 @@ func StopTeardownReporting() {
 		reporting.stop = nil
 	}
 	reporting.running.Wait()
+	bootAgentPort.Store(0)
 }
 
 // ReportTeardownProgress writes the agent's teardown progress to path, a path

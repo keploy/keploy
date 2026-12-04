@@ -3969,6 +3969,12 @@ func nextAgentHealthWait(wait time.Duration, timedOut bool) time.Duration {
 	return 2 * wait
 }
 
+// ErrForeignAgent is returned when a readiness probe carrying this session's
+// control-plane bearer token receives 401 Unauthorized from /agent/health,
+// proving that another keploy agent (holding a different session token) owns
+// that address.
+var ErrForeignAgent = errors.New("another keploy agent is listening at the agent address (control-plane token rejected)")
+
 // AgentHealthTicker checks the agent's health endpoint until an answer finds
 // it healthy, sends true on agentReadyCh, and returns. It checks
 // agentHealthFirstLook after it starts, then once every AgentHealthEvery. It
@@ -4006,14 +4012,38 @@ func AgentHealthTicker(ctx context.Context, logger *zap.Logger, agentURI func() 
 // out, could fail. A receive that gets nil means ctx ended first.
 func AgentHealthTickerWithAnswer(ctx context.Context, logger *zap.Logger, agentURI func() string, answers chan<- http.Header) {
 	defer close(answers)
-	agentHealthTicker(ctx, logger, wallClock{}, agentURI, func(header http.Header) bool {
+	agentHealthTickerWithAuth(ctx, logger, wallClock{}, agentURI, "", func(header http.Header) bool {
 		select {
 		case answers <- header:
 			return true
 		case <-ctx.Done():
 			return false
 		}
-	})
+	}, nil, nil)
+}
+
+// AgentHealthTickerWithAuth is AgentHealthTickerWithAnswer carrying bearerToken
+// (when non-empty, or token.Session() when this process recorded a launch at
+// uri) on every /agent/health probe so a foreign agent listening on the same
+// port rejects the probe with 401 instead of answering 200 OK. When a 401
+// arrives for uri, onUnauthorized is called with that uri; returning true
+// stops the ticker (closing answers without delivering a header), while
+// returning false keeps polling (for example while a native agent moves off a
+// taken candidate port and updates agentURI). When a 200 OK arrives for uri
+// and accept is non-nil, accept(uri, header) must return true for the answer to
+// be delivered; returning false ignores the answer (for example a stale
+// in-flight 200 from a superseded candidate URI or an answer before a native
+// agent has confirmed its bound port) and keeps polling.
+func AgentHealthTickerWithAuth(ctx context.Context, logger *zap.Logger, agentURI func() string, bearerToken string, answers chan<- http.Header, onUnauthorized func(uri string) bool, accept func(uri string, header http.Header) bool) {
+	defer close(answers)
+	agentHealthTickerWithAuth(ctx, logger, wallClock{}, agentURI, bearerToken, func(header http.Header) bool {
+		select {
+		case answers <- header:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}, onUnauthorized, accept)
 }
 
 // agentHealthClock is the time agentHealthTicker paces its checks and times
@@ -4059,32 +4089,67 @@ func (wallClock) WithTimeout(ctx context.Context, d time.Duration) (context.Cont
 // after keploy started it is found then, and one slow to start within about
 // AgentHealthEvery of coming up. All of it is timed by clock.
 func agentHealthTicker(ctx context.Context, logger *zap.Logger, clock agentHealthClock, agentURI func() string, ready func(http.Header) bool) {
+	agentHealthTickerWithAuth(ctx, logger, clock, agentURI, "", ready, nil, nil)
+}
+
+func agentHealthTickerWithAuth(ctx context.Context, logger *zap.Logger, clock agentHealthClock, agentURI func() string, bearerToken string, ready func(http.Header) bool, onUnauthorized func(uri string) bool, accept func(uri string, header http.Header) bool) {
 	// No client-wide timeout: each check waits as long as `wait` (below).
 	client := &http.Client{}
 	wait := agentHealthFirstWait
 	// Said once, not at each check: twenty a second would bury the log.
-	logger.Debug("Checking agent health", zap.String("url", ShownAgentURI(agentURI()+"/health")), zap.Duration("every", AgentHealthEvery))
+	if initial := agentURI(); initial != "" {
+		logger.Debug("Checking agent health", zap.String("url", ShownAgentURI(initial+"/health")), zap.Duration("every", AgentHealthEvery))
+	} else {
+		logger.Debug("Checking agent health", zap.Duration("every", AgentHealthEvery))
+	}
 
 	pause := agentHealthFirstLook
+	var warned401URI string
 	for {
 		if !clock.Sleep(ctx, pause) {
 			return
 		}
 		began := clock.Now()
-		// Read at each check: a compose start moves the agent off a port
-		// the engine would not publish (config.(*Config).AgentURI), and the
-		// next check reaches it where it moved.
+		// Read at each check: a compose start or native agent pre-bind moves
+		// the agent off a taken port (config.(*Config).AgentURI), and the next
+		// check reaches it where it moved.
 		uri := agentURI()
+		if uri == "" {
+			pause = AgentHealthEvery - clock.Now().Sub(began)
+			continue
+		}
+		tok := bearerToken
+		if tok == "" {
+			if _, launched := token.Launched(uri); launched {
+				tok = token.Session()
+			}
+		}
 		checkCtx, cancel := clock.WithTimeout(ctx, wait)
-		header := agentHealthAnswer(checkCtx, logger, client, uri)
-		timedOut := header == nil && errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		header, unauthorized := agentHealthAnswerWithAuth(checkCtx, logger, client, uri, tok)
+		timedOut := header == nil && !unauthorized && errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		if next := nextAgentHealthWait(wait, timedOut); next != wait {
 			logger.Debug("agent health check ran out of time; the next one waits longer",
 				zap.String("agentURI", ShownAgentURI(uri)), zap.Duration("waited", wait), zap.Duration("next_wait", next))
 			wait = next
 		}
+		if unauthorized {
+			if warned401URI != uri {
+				warned401URI = uri
+				logger.Warn("agent health check rejected this session's control-plane token (401); another keploy agent likely holds this port",
+					zap.String("agentURI", ShownAgentURI(uri)))
+			}
+			if onUnauthorized != nil && onUnauthorized(uri) {
+				return
+			}
+			pause = AgentHealthEvery - clock.Now().Sub(began)
+			continue
+		}
 		if header == nil {
+			pause = AgentHealthEvery - clock.Now().Sub(began)
+			continue
+		}
+		if accept != nil && !accept(uri, header) {
 			pause = AgentHealthEvery - clock.Now().Sub(began)
 			continue
 		}
@@ -4109,35 +4174,46 @@ func agentHealthTicker(ctx context.Context, logger *zap.Logger, clock agentHealt
 // answer, never nil, or nil when there was none: no answer, or an answer
 // other than 200, whose headers say nothing about the agent.
 func agentHealthAnswer(ctx context.Context, logger *zap.Logger, client *http.Client, agentURI string) http.Header {
+	header, _ := agentHealthAnswerWithAuth(ctx, logger, client, agentURI, "")
+	return header
+}
+
+func agentHealthAnswerWithAuth(ctx context.Context, logger *zap.Logger, client *http.Client, agentURI, bearerToken string) (http.Header, bool) {
 	healthURL := fmt.Sprintf("%s/health", agentURI)
 	req, err := http.NewRequestWithContext(ctx, "GET", healthURL, nil)
 	if err != nil {
 		logger.Debug("Failed to create health check request", zap.Error(ShownAgentURIError(err)))
-		return nil
+		return nil, false
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		logger.Debug("Failed to read agent health response body", zap.Error(err))
-		return nil
+		return nil, false
 	}
 	logger.Debug("Agent health check response", zap.Int("status_code", resp.StatusCode), zap.String("body", string(body)))
 
+	if resp.StatusCode == http.StatusUnauthorized && bearerToken != "" {
+		return nil, true
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, false
 	}
 	if resp.Header == nil {
 		// A RoundTripper other than net/http's may leave it nil; healthy is
 		// never nil.
-		return http.Header{}
+		return http.Header{}, false
 	}
-	return resp.Header
+	return resp.Header, false
 }
 
 // TestSetMocksReader is an optional extension of the mock store a replay, the

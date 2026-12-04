@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,10 +22,12 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/routes"
+	"go.keploy.io/server/v3/pkg/neterr"
 	kdocker "go.keploy.io/server/v3/pkg/platform/docker"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	klog "go.keploy.io/server/v3/utils/log"
+	"go.keploy.io/server/v3/utils/plaintcp"
 	"go.uber.org/zap"
 )
 
@@ -259,6 +263,44 @@ func readYAMLAgentPorts(cmd *cobra.Command) (proxyPort, dnsPort uint32) {
 	return v.GetUint32("proxyPort"), v.GetUint32("dnsPort")
 }
 
+// preBindAgentListener binds and holds the native agent's loopback HTTP
+// control-plane listener right at agent startup (before SetupCA, proxy bind,
+// and eBPF hook load). Holding the live socket closes the multi-second window
+// between CLI port selection and StartAgentServer where a concurrent run could
+// claim the same port. If desiredPort is 0 or already taken (EADDRINUSE or
+// excluded), it atomically binds a free port via utils.BindFreePort and holds
+// it open, logging the move.
+func preBindAgentListener(ctx context.Context, logger *zap.Logger, desiredPort uint32, exclude ...uint32) (net.Listener, uint32, error) {
+	if desiredPort != 0 && !slices.Contains(exclude, desiredPort) {
+		ln, err := plaintcp.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", desiredPort))
+		if err == nil {
+			return ln, desiredPort, nil
+		}
+		if !neterr.IsAddrInUse(err) && !neterr.IsBindExcluded(err) {
+			return nil, 0, fmt.Errorf("bind agent HTTP port %d: %w", desiredPort, err)
+		}
+		exclude = append(exclude, desiredPort)
+	}
+	var boundLn net.Listener
+	boundPort, err := utils.BindFreePort(func(port uint32) error {
+		ln, lerr := plaintcp.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if lerr != nil {
+			return lerr
+		}
+		boundLn = ln
+		return nil
+	}, exclude...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("bind free agent HTTP port: %w", err)
+	}
+	if desiredPort != 0 && boundPort != desiredPort && logger != nil {
+		logger.Warn("the agent HTTP server's port is taken; listening on another port instead",
+			zap.Uint32("requested_port", desiredPort),
+			zap.Uint32("port", boundPort))
+	}
+	return boundLn, boundPort, nil
+}
+
 func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
 	// preBound holds the proxy TCP listener and DNS UDP+TCP sockets bound in
 	// PreRunE (before cmdConfigurator.Validate writes flags into the provider's
@@ -267,9 +309,59 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 	// the cobra flags before Validate is what propagates the bound ports to
 	// every ServiceFactory (OSS and enterprise) before hooks are constructed.
 	var (
-		preBound   *proxy.PreBoundSockets
-		preBindErr error
+		preBound        *proxy.PreBoundSockets
+		preBindErr      error
+		preBoundAgentLn net.Listener
+		preBindAgentErr error
 	)
+	ensurePreBoundAgentListener := func(cmd *cobra.Command) error {
+		if preBoundAgentLn != nil {
+			return nil
+		}
+		isDocker, _ := cmd.Flags().GetBool("is-docker")
+		if isDocker || isDaemonSetAgent() || !startedByClient(cmd) {
+			return nil
+		}
+		desiredPort, aErr := cmd.Flags().GetUint32("port")
+		if aErr != nil && conf != nil {
+			desiredPort = conf.Agent.AgentPort
+		}
+		proxyChanged := cmd.Flags().Changed("proxy-port")
+		dnsChanged := cmd.Flags().Changed("dns-port")
+		proxyPort, _ := cmd.Flags().GetUint32("proxy-port")
+		dnsPort, _ := cmd.Flags().GetUint32("dns-port")
+		if !proxyChanged || !dnsChanged {
+			yamlProxy, yamlDNS := readYAMLAgentPorts(cmd)
+			if !proxyChanged && yamlProxy != 0 {
+				proxyPort = yamlProxy
+			}
+			if !dnsChanged && yamlDNS != 0 {
+				dnsPort = yamlDNS
+			}
+		}
+		var exclude []uint32
+		if proxyPort != 0 {
+			exclude = append(exclude, proxyPort)
+		}
+		if dnsPort != 0 {
+			exclude = append(exclude, dnsPort)
+		}
+		ln, actualPort, err := preBindAgentListener(ctx, logger, desiredPort, exclude...)
+		if err != nil {
+			return err
+		}
+		if cmd.Flags().Lookup("port") != nil {
+			if cur, err := cmd.Flags().GetUint32("port"); err != nil || cur != actualPort {
+				_ = cmd.Flags().Set("port", strconv.FormatUint(uint64(actualPort), 10))
+			}
+		}
+		if conf != nil {
+			conf.Agent.AgentPort = actualPort
+		}
+		utils.SetBootAgentPort(actualPort)
+		preBoundAgentLn = ln
+		return nil
+	}
 	ensurePreBound := func(cmd *cobra.Command) error {
 		if preBound != nil {
 			return nil
@@ -370,11 +462,19 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// The CLI's forced stop of an agent it may not signal itself
 			// (sudo's): see utils.DieOnEscalation.
 			utils.DieOnEscalation(ctx)
+			if err := ensurePreBoundAgentListener(cmd); err != nil {
+				preBindAgentErr = err
+				return nil
+			}
 			if err := ensurePreBound(cmd); err != nil {
 				preBindErr = err
 				return nil
 			}
 			if err := cmdConfigurator.Validate(ctx, cmd); err != nil {
+				if preBoundAgentLn != nil {
+					_ = preBoundAgentLn.Close()
+					preBoundAgentLn = nil
+				}
 				if preBound != nil {
 					preBound.CloseUnused()
 					preBound = nil
@@ -408,6 +508,25 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 
 			daemonSet := isDaemonSetAgent()
 			runCtx := ctx
+			if preBindAgentErr == nil && preBoundAgentLn == nil {
+				preBindAgentErr = ensurePreBoundAgentListener(cmd)
+			}
+			if preBindAgentErr != nil {
+				utils.LogError(logger, preBindAgentErr, "failed to bind agent HTTP port")
+				utils.FailBoot(preBindAgentErr)
+				utils.SetExitCodeOnce(utils.ExitCodeFor(preBindAgentErr))
+				return nil
+			}
+			agentLn := preBoundAgentLn
+			preBoundAgentLn = nil
+			closeAgentLn := func() {
+				if agentLn != nil {
+					_ = agentLn.Close()
+					agentLn = nil
+				}
+			}
+			defer closeAgentLn()
+
 			if preBindErr == nil && preBound == nil {
 				preBindErr = ensurePreBound(cmd)
 			}
@@ -507,7 +626,14 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 			// for it, as for a client that stops the agent itself.
 			utils.SetSignalHold(routes.HoldStop(logger))
 			producersDone := make(chan struct{})
-			serverCtx, cancelServer := context.WithCancel(routes.WithProducersDone(ctx, producersDone))
+			serverBaseCtx := routes.WithProducersDone(ctx, producersDone)
+			if agentLn != nil {
+				var closeUnused func()
+				serverBaseCtx, closeUnused = routes.WithPreBoundListener(serverBaseCtx, agentLn)
+				agentLn = nil
+				defer closeUnused()
+			}
+			serverCtx, cancelServer := context.WithCancel(serverBaseCtx)
 			var (
 				cancelAtMu sync.Mutex
 				cancelAt   time.Time

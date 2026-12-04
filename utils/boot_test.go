@@ -27,6 +27,7 @@ func resetBoot(t *testing.T) {
 		bootErrors.Store(0)
 		bootError.Store(nil)
 		bootReady.Store(false)
+		bootAgentPort.Store(0)
 		bootFailed.Store(nil)
 		bootPrompts.Store(0)
 		bootOver = make(chan struct{})
@@ -502,4 +503,38 @@ func TestTheAgentCountsItsOwnBeatsWithoutProgress(t *testing.T) {
 	beat(true, func(p BootProgress) bool { return p.Beat == 8 && p.Quiet == 0 })
 	awaitPending(t, clk)
 	end()
+}
+
+// SetBootAgentPort records the control-plane port the native agent actually
+// bound so the launching CLI can read BootProgress.AgentPort from boot.json
+// and retarget if the agent moved off a taken candidate port.
+func TestBootProgress_ReportsAgentPort(t *testing.T) {
+	resetBoot(t)
+	path := filepath.Join(t.TempDir(), BootProgressFileName)
+	stop := make(chan struct{})
+	done := reportBootProgress(context.Background(), zap.NewNop(), pathSink(path), stop)
+	t.Cleanup(func() { close(stop); <-done })
+
+	// Zero is a no-op.
+	SetBootAgentPort(0)
+	if p := snapshotBoot(0, false); p.AgentPort != 0 {
+		t.Fatalf("AgentPort = %d after SetBootAgentPort(0), want 0", p.AgentPort)
+	}
+
+	SetBootAgentPort(41234)
+	p := awaitBootReport(t, path, func(p BootProgress) bool { return p.AgentPort == 41234 })
+	if p.AgentPort != 41234 {
+		t.Fatalf("reported AgentPort = %d, want 41234", p.AgentPort)
+	}
+
+	MarkBootReady()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("boot reporter did not exit after MarkBootReady")
+	}
+	final, ok := readBoot(t, path)
+	if !ok || !final.Ready || final.AgentPort != 41234 {
+		t.Fatalf("final report = %+v (ok=%v), want Ready=true and AgentPort=41234", final, ok)
+	}
 }

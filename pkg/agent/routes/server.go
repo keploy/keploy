@@ -577,6 +577,50 @@ func serverFrameEnding(ctx context.Context) <-chan struct{} {
 	return lc.frameEnding
 }
 
+type preBoundListenerKey struct{}
+
+type preBoundListenerHolder struct {
+	mu sync.Mutex
+	ln net.Listener
+}
+
+func (h *preBoundListenerHolder) take() net.Listener {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ln := h.ln
+	h.ln = nil
+	return ln
+}
+
+func (h *preBoundListenerHolder) closeUnused() {
+	if ln := h.take(); ln != nil {
+		_ = ln.Close()
+	}
+}
+
+// WithPreBoundListener attaches an already-bound TCP listener to ctx so
+// StartAgentServer serves on that exact kernel-reserved socket instead of
+// binding port again. The returned cleanup func closes the listener if
+// StartAgentServer never claims it (for example when agent setup fails first).
+func WithPreBoundListener(ctx context.Context, ln net.Listener) (context.Context, func()) {
+	if ln == nil {
+		return ctx, func() {}
+	}
+	h := &preBoundListenerHolder{ln: ln}
+	return context.WithValue(ctx, preBoundListenerKey{}, h), h.closeUnused
+}
+
+func takePreBoundListener(ctx context.Context) net.Listener {
+	if ctx == nil {
+		return nil
+	}
+	h, ok := ctx.Value(preBoundListenerKey{}).(*preBoundListenerHolder)
+	if !ok || h == nil {
+		return nil
+	}
+	return h.take()
+}
+
 // StartAgentServer binds the agent's control-plane HTTP server. Its routes are
 // guarded by a bearer token (see Authenticate); what it serves —
 // /agent/pcap/keylog streams live TLS session keys, /agent/stop and
@@ -593,7 +637,11 @@ func serverFrameEnding(ctx context.Context) <-chan struct{} {
 // (see GenerateKeployAgentService, which now publishes only to the host's
 // loopback).
 func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocker bool, router http.Handler) {
+	preBound := takePreBoundListener(ctx)
 	addr := agentBindAddr(port, isDocker)
+	if preBound != nil {
+		addr = preBound.Addr().String()
+	}
 	logger.Info("Starting Agent's HTTP server", serverStartFields(addr)...)
 
 	// Snapshot package-level shutdown knobs synchronously before spawning the
@@ -868,22 +916,37 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		}
 	}()
 
-	// Bind explicitly (with bounded retry on a transiently-held port) so a
-	// previous session's not-yet-released host port doesn't permanently fail
-	// this agent's startup; then serve on the acquired listener.
-	listener, err := listenWithRetry(srvCtx, logger, addr, bindRetryBudget, bindRetryInterval)
-	if err != nil {
-		logger.Error("failed to start HTTP server; verify port availability and network configuration", zap.String("addr", addr), zap.Error(err))
-		// The agent's start has failed: it lives on without its server, and
-		// the CLI that waits for it fails the start with this at once. Not
-		// for a port still held when the retries' budget ran out: that is no
-		// failure a fresh start (which the CLI's retry is, on ports of its
-		// own) would meet again, and the start, taking no step while it
-		// waits for the port, is given up on as stalled, which retries.
-		if srvCtx.Err() == nil && !neterr.IsAddrInUse(err) {
-			utils.FailBoot(fmt.Errorf("failed to start the agent's HTTP server on %s: %w", addr, err))
+	var (
+		listener net.Listener
+		err      error
+	)
+	if preBound != nil {
+		if srvCtx.Err() != nil {
+			_ = preBound.Close()
+			return
 		}
-		return
+		listener = preBound
+	} else {
+		// Bind explicitly (with bounded retry on a transiently-held port) so a
+		// previous session's not-yet-released host port doesn't permanently fail
+		// this agent's startup; then serve on the acquired listener.
+		listener, err = listenWithRetry(srvCtx, logger, addr, bindRetryBudget, bindRetryInterval)
+		if err != nil {
+			logger.Error("failed to start HTTP server; verify port availability and network configuration", zap.String("addr", addr), zap.Error(err))
+			// The agent's start has failed: it lives on without its server, and
+			// the CLI that waits for it fails the start with this at once. Not
+			// for a port still held when the retries' budget ran out: that is no
+			// failure a fresh start (which the CLI's retry is, on ports of its
+			// own) would meet again, and the start, taking no step while it
+			// waits for the port, is given up on as stalled, which retries.
+			if srvCtx.Err() == nil && !neterr.IsAddrInUse(err) {
+				utils.FailBoot(fmt.Errorf("failed to start the agent's HTTP server on %s: %w", addr, err))
+			}
+			return
+		}
+	}
+	if ta, ok := listener.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+		utils.SetBootAgentPort(uint32(ta.Port))
 	}
 	// The agent's start is over: its health check answers from here
 	// (utils.BootProgress.Ready).

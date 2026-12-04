@@ -204,6 +204,22 @@ var (
 // reads its own.
 type agentRun struct {
 	ready atomic.Bool
+	// foreignAgent is set when readiness detected another keploy agent
+	// (mismatched control-plane token) at the target URI, so teardown signals
+	// only our own child process and never sends POST /agent/stop to the
+	// foreign agent.
+	foreignAgent atomic.Bool
+	// portConfirmed is set once a native agent's boot.json has reported its
+	// bound control-plane port (BootProgress.AgentPort). Until then, teardown
+	// must not send POST /agent/stop to the unverified candidate URI (where a
+	// concurrent run's agent sharing KEPLOY_AGENT_TOKEN could be listening).
+	portConfirmed atomic.Bool
+	// launchURI/launchSeq track the token.RecordLaunch entry recorded for this
+	// run so retargeting a native agent off a taken candidate port forgets the
+	// superseded URI.
+	launchMu  sync.Mutex
+	launchURI string
+	launchSeq uint64
 	// scope is the teardown scope of the run that started the agent
 	// (utils.TeardownScopeOf of the start's context): its stop's reports
 	// that move tick it (stopWatch.moved). Set before the run is shared.
@@ -286,6 +302,21 @@ func (r *agentRun) noteBootEnd() {
 func (r *agentRun) bootPortTaken() bool {
 	p := r.bootEnd.Load()
 	return p != nil && p.PortTaken
+}
+
+// setLaunch records the active token.RecordLaunch entry for this run and
+// forgets any superseded launch URI from an earlier candidate port.
+func (r *agentRun) setLaunch(uri string, seq uint64) {
+	if r == nil {
+		return
+	}
+	r.launchMu.Lock()
+	oldURI, oldSeq := r.launchURI, r.launchSeq
+	r.launchURI, r.launchSeq = uri, seq
+	r.launchMu.Unlock()
+	if oldURI != "" && oldURI != uri {
+		token.ForgetLaunch(oldURI, oldSeq)
+	}
 }
 
 // sudoMayPrompt reports whether the sudo keploy starts a native agent with may
@@ -3208,7 +3239,8 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	if err != nil {
 		return nil, err
 	}
-	token.RecordLaunch(opts.AgentURI)
+	seq := token.RecordLaunch(opts.AgentURI)
+	a.currentRun().setLaunch(opts.AgentURI, seq)
 	return args, nil
 }
 
@@ -3629,7 +3661,15 @@ func (a *AgentClient) endAgent(run *agentRun, pid int, ask, terminate func() err
 		gone: run.gone, read: read, kill: killIfRunning, poll: nativeStopPoll, reach: reach,
 		settled: sudoAgentSettled(pid), moved: run.scope}
 
-	err := ask()
+	var err error
+	switch {
+	case run.foreignAgent.Load():
+		err = pkg.ErrForeignAgent
+	case run.bootReport != "" && !run.portConfirmed.Load() && !run.ready.Load():
+		err = errors.New("native agent has not confirmed its bound port yet")
+	default:
+		err = ask()
+	}
 	switch {
 	case err == nil:
 		a.logger.Info("Asked the keploy agent to stop", zap.Int("pid", pid))
@@ -3938,10 +3978,71 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 	// The run this wait is for: startAgent's, made just before it.
 	run := a.currentRun()
 
-	// The headers of the health answer that finds the agent ready, which its
-	// proven switch is read from (below).
-	answers := make(chan http.Header, 1)
-	go pkg.AgentHealthTickerWithAnswer(agentCtx, a.logger, a.conf.AgentURI, answers)
+	// For a native agent launched by this CLI, preBindAgentListener binds and
+	// holds the control-plane listener at agent startup and writes its actual
+	// bound port into boot.json (BootProgress.AgentPort). Watching that file
+	// lets this client retarget immediately if two concurrent runs picked the
+	// same candidate port and our agent atomically moved to a free one.
+	var (
+		confirmedPort      atomic.Uint32
+		containerBootReady atomic.Bool
+		retargetMu         sync.Mutex
+	)
+	var initialPort uint32
+	if a.conf != nil {
+		initialPort = a.conf.Agent.AgentPort
+	}
+	presetHost := kdocker.PresetAgentIP(a.conf)
+	applyBootPort := func(p utils.BootProgress) {
+		if p.AgentPort == 0 || isDockerCmd {
+			return
+		}
+		if confirmedPort.Load() == p.AgentPort {
+			return
+		}
+		retargetMu.Lock()
+		defer retargetMu.Unlock()
+		if confirmedPort.Load() == p.AgentPort {
+			return
+		}
+		var uri string
+		if presetHost != "" {
+			uri = fmt.Sprintf("http://%s:%d/agent", presetHost, p.AgentPort)
+		} else if cur := a.conf.AgentURI(); cur != "" {
+			if parsed, err := neturl.Parse(cur); err == nil && parsed.Hostname() != "" {
+				scheme := parsed.Scheme
+				if scheme == "" {
+					scheme = "http"
+				}
+				path := parsed.Path
+				if path == "" {
+					path = "/agent"
+				}
+				uri = fmt.Sprintf("%s://%s:%d%s", scheme, parsed.Hostname(), p.AgentPort, path)
+			}
+		}
+		if uri == "" {
+			uri = fmt.Sprintf("http://%s:%d/agent", mockAgentHost(false), p.AgentPort)
+		}
+		if a.conf.AgentURI() != uri {
+			a.logger.Info("retargeting keploy client to the native agent's bound port",
+				zap.Uint32("previous_port", initialPort),
+				zap.Uint32("port", p.AgentPort))
+			// RecordLaunch before publishing uri so verifyControlPlaneGuarded
+			// sees this launch immediately, and forget the superseded candidate
+			// URI so a foreign agent there is not treated as ours.
+			seq := token.RecordLaunch(uri)
+			run.setLaunch(uri, seq)
+			if run != nil {
+				run.foreignAgent.Store(false)
+			}
+			a.addressAgent(uri)
+		}
+		if run != nil {
+			run.portConfirmed.Store(true)
+		}
+		confirmedPort.Store(p.AgentPort)
+	}
 
 	// What the agent reports of its start, and whether its process runs:
 	// judged once a bootLook (watchStart).
@@ -3950,40 +4051,203 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 	case isDockerCmd:
 		// The container this Setup named: what its looks see is noted on
 		// the client's entry of it.
-		read, running = containerBootLook(a.logger, a.containerAPI(), a.containerNamed(opts.KeployContainer))
+		rawRead, contRunning := containerBootLook(a.logger, a.containerAPI(), a.containerNamed(opts.KeployContainer))
+		read = func(rctx context.Context) (utils.BootProgress, bool) {
+			p, ok := rawRead(rctx)
+			if ok && p.Ready {
+				containerBootReady.Store(true)
+			}
+			return p, ok
+		}
+		running = contRunning
 	case run != nil:
-		read = readBootFile(run.bootReport)
+		rawRead := readBootFile(run.bootReport)
+		read = func(rctx context.Context) (utils.BootProgress, bool) {
+			p, ok := rawRead(rctx)
+			if ok {
+				applyBootPort(p)
+			}
+			return p, ok
+		}
 		if run.bootPrompt {
 			// sudo's prompt may be in front of it until sudo runs it: the
 			// user answers it in their own time.
 			running = run.sudoRanAgent
 		}
 	}
+
+	// Poll boot.json at 25ms until our native agent reports its bound port so
+	// retargeting happens right away rather than waiting for watchStart's
+	// slower bootLook interval.
+	hasBootReport := !isDockerCmd && run != nil && run.bootReport != ""
+	portWatchDone := make(chan struct{})
+	if hasBootReport {
+		go func() {
+			defer close(portWatchDone)
+			t := time.NewTicker(25 * time.Millisecond)
+			defer t.Stop()
+			for {
+				if p, ok := read(agentCtx); ok && p.AgentPort != 0 {
+					return
+				}
+				select {
+				case <-agentCtx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
+	} else {
+		close(portWatchDone)
+	}
+
+	// For a native run with a boot report, hold off probing /agent/health until
+	// our own agent writes its bound port to boot.json. That prevents probing
+	// (or sending our bearer token to) an unverified candidate port where
+	// another run's agent — possibly sharing KEPLOY_AGENT_TOKEN or predating
+	// authenticated /agent/health — may already be listening.
+	probeURI := func() string {
+		if hasBootReport && confirmedPort.Load() == 0 {
+			read(agentCtx)
+			if confirmedPort.Load() == 0 {
+				return ""
+			}
+		}
+		return a.conf.AgentURI()
+	}
+
+	// acceptAnswer ensures every 200 OK health answer came from the current
+	// target URI (dropping stale in-flight 200s from a superseded candidate
+	// port). Defense in depth: for native runs with a boot report, probeURI
+	// already holds probes until confirmedPort != 0; for docker-run mode with a
+	// named agent container and an explicit shared KEPLOY_AGENT_TOKEN (where
+	// token-only auth cannot distinguish two concurrent runs), we also require
+	// our own container to report Ready: true before accepting a 200 OK.
+	dockerSharedTokenGate := isDockerCmd && opts.KeployContainer != "" && strings.TrimSpace(os.Getenv(token.Env)) != ""
+	acceptAnswer := func(uri string, _ http.Header) bool {
+		if hasBootReport && confirmedPort.Load() == 0 {
+			read(agentCtx)
+		}
+		if dockerSharedTokenGate && !containerBootReady.Load() {
+			read(agentCtx)
+		}
+		retargetMu.Lock()
+		defer retargetMu.Unlock()
+		if hasBootReport && confirmedPort.Load() == 0 {
+			return false
+		}
+		if dockerSharedTokenGate && !containerBootReady.Load() {
+			return false
+		}
+		return a.conf.AgentURI() == uri
+	}
+
+	// The headers of the health answer that finds the agent ready, which its
+	// proven switch is read from (below). The probe carries our session token
+	// so a foreign agent on the same port answers 401 instead of 200.
+	answers := make(chan http.Header, 1)
+	foreignCh := make(chan string, 1)
+	tickerDone := make(chan struct{})
+	go func() {
+		defer close(tickerDone)
+		pkg.AgentHealthTickerWithAuth(agentCtx, a.logger, probeURI, a.sessionToken(), answers, func(uri string) bool {
+			retargetMu.Lock()
+			if a.conf.AgentURI() != uri {
+				// Stale in-flight 401 from an earlier candidate port after
+				// applyBootPort already retargeted us to our own agent.
+				retargetMu.Unlock()
+				return false
+			}
+			// Current target URI rejected our token: mark foreignAgent right
+			// away so teardown never sends POST /agent/stop to that address.
+			if run != nil {
+				run.foreignAgent.Store(true)
+			}
+			if isDockerCmd {
+				// In docker run mode, let docker fail with "port is already
+				// allocated" (retryable utils.ErrPortTaken) unless our own
+				// container has already reported Ready: true yet uri still 401s.
+				ready := containerBootReady.Load()
+				retargetMu.Unlock()
+				if !ready {
+					return false
+				}
+				select {
+				case foreignCh <- uri:
+				default:
+				}
+				return true
+			}
+			confirmed := confirmedPort.Load() != 0
+			retargetMu.Unlock()
+
+			// For a native agent whose boot.json has not yet confirmed its
+			// bound port, check boot.json right now: if our agent moved off a
+			// taken candidate port, retarget and keep polling our own agent.
+			if hasBootReport && !confirmed {
+				if p, ok := read(agentCtx); ok && p.AgentPort != 0 {
+					retargetMu.Lock()
+					moved := a.conf.AgentURI() != uri
+					retargetMu.Unlock()
+					if moved {
+						return false
+					}
+					// Our own agent confirmed this exact URI yet rejected our token: fail loudly.
+				} else {
+					// Our agent has not written boot.json yet; never accept
+					// the foreign agent, wait for our agent's bound port or exit.
+					return false
+				}
+			}
+			select {
+			case foreignCh <- uri:
+			default:
+			}
+			return true
+		}, acceptAnswer)
+	}()
+
 	// A container that exits ends the wait through docker run's own exit
 	// (exited), which says why: the watch is not asked.
 	judged := watchStart(agentCtx, a.logger, read, running, nil, isDockerCmd, false)
-	// The wait ends only once its watch has, and so once the watch's look,
-	// and the engine command that look runs, have been ended and waited
-	// for, unless keploy may not signal that command (runEngine): the
-	// watch's channel closes then.
-	defer func(watch <-chan startJudgment) {
-		cancel()
-		for range watch {
-		}
-	}(judged)
+	// stopWaiters ends and joins every helper goroutine started above before
+	// waitForAgent mutates a.conf.Agent.* or returns, so no concurrent reader
+	// can race with the final config update.
+	var stopWaitersOnce sync.Once
+	stopWaiters := func() {
+		stopWaitersOnce.Do(func() {
+			cancel()
+			for range judged {
+			}
+			<-portWatchDone
+			<-tickerDone
+		})
+	}
+	defer stopWaiters()
 
 	for {
 		select {
 		case exitErr := <-exited:
 			return a.agentExited(run, exitErr, isDockerCmd)
+		case foreignURI := <-foreignCh:
+			if run != nil {
+				run.foreignAgent.Store(true)
+			}
+			a.stopAgent()
+			return fmt.Errorf("%w at %s", pkg.ErrForeignAgent, pkg.ShownAgentURI(foreignURI))
 		case answer := <-answers:
 			if answer == nil {
-				// The ticker ended with ctx, which the case below decides.
+				// The ticker ended with ctx or onUnauthorized; let the other
+				// select cases decide the outcome.
 				answers = nil
 				continue
 			}
+			// Join watchers/ticker before mutating a.conf.Agent.* so no
+			// concurrent AgentURI()/applyBootPort read or write races with us.
+			stopWaiters()
 			// It answered: running (agentRun).
 			if run != nil {
+				run.foreignAgent.Store(false)
 				run.ready.Store(true)
 			}
 			// The agent's proven switch must be this keploy's (provenswitch.
@@ -3997,6 +4261,10 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 			if err := provenswitch.CheckAgent(answer.Get(provenswitch.HealthHeader)); err != nil {
 				a.stopAgent()
 				return err
+			}
+			if p := confirmedPort.Load(); p != 0 && a.conf != nil {
+				a.conf.Agent.AgentPort = p
+				a.conf.Agent.AgentURI = a.conf.AgentURI()
 			}
 			a.recordBoundProxyPorts(answer)
 			return nil
@@ -4044,6 +4312,9 @@ func (a *AgentClient) waitForAgent(ctx context.Context, exited <-chan error, isD
 				// Sentinel so the caller can retry a fresh bring-up on this
 				// nondeterministic stall without retrying deterministic
 				// failures.
+				if hasBootReport && confirmedPort.Load() == 0 {
+					return fmt.Errorf("%w: the agent never reported its port (%s)", pkg.ErrAgentNotReady, j.why)
+				}
 				return fmt.Errorf("%w: %s", pkg.ErrAgentNotReady, j.why)
 			}
 		}
@@ -4531,6 +4802,8 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		if err = a.agentReady(ctx, agentExited, isDockerCmd, opts); err != nil {
 			return err
 		}
+		opts.AgentPort = a.conf.Agent.AgentPort
+		opts.AgentURI = a.conf.AgentURI()
 		opts.ProxyPort = a.conf.ProxyPort
 		opts.DnsPort = a.conf.DNSPort
 	}
@@ -4557,11 +4830,12 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// write host files no app reads — so it is skipped there. The files are
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
-		certPEM, caErr := a.fetchAgentCA(ctx)
-		if caErr != nil {
-			utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
+		var certPEM []byte
+		certPEM, err = a.fetchAgentCA(ctx)
+		if err != nil {
+			utils.LogError(a.logger, err, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
 				zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
-			return caErr
+			return err
 		}
 		// TODO : Proxy or TLS should not be imported in the agent
 		// This is done because to set env variable for TLS
@@ -4571,7 +4845,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		}
 	}
 
-	exportMockScopeEnv(a.logger, opts, agentPort)
+	exportMockScopeEnv(a.logger, opts, opts.AgentPort)
 
 	err = usrApp.Setup(ctx)
 	if err != nil {

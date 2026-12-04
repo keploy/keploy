@@ -71,6 +71,20 @@ func Authenticate(logger *zap.Logger, sessionToken string) func(http.Handler) ht
 			}
 
 			if isAuthExempt(r.URL.Path) {
+				// Unauthenticated probes (kubelet, curl) still reach /agent/health
+				// without a token, but a client that DOES present a bearer token
+				// (keploy CLI's readiness check) must match this agent's session
+				// token. Otherwise two concurrent runs whose port picks collide
+				// would mistake each other's agents for their own on /agent/health
+				// and fail later with a confusing 401 on /agent/ca or /agent/stop.
+				if auth := r.Header.Get("Authorization"); auth != "" {
+					if !tokenMatches(auth, sessionToken) {
+						logger.Debug("rejecting agent health probe with mismatched control-plane token",
+							zap.String("path", r.URL.Path), zap.String("remote", r.RemoteAddr))
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+						return
+					}
+				}
 				next.ServeHTTP(w, r)
 				return
 			}

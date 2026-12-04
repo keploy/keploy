@@ -190,3 +190,21 @@ func appendTokenFileArg(args []string) ([]string, error) {
 	}
 	return append(args, "--token-file", tokenFile), nil
 }
+
+// sessionToken returns the bearer token configured on this client's transport,
+// or "" when the client carries no token (for example in unit tests built with
+// agentHTTPClient("") or under KEPLOY_AGENT_INSECURE_NO_AUTH=true).
+func (a *AgentClient) sessionToken() string {
+	return transportBearerToken(a.client.Transport)
+}
+
+func transportBearerToken(rt http.RoundTripper) string {
+	switch t := rt.(type) {
+	case *bearerTransport:
+		return t.token
+	case *instanceTransport:
+		return transportBearerToken(t.base)
+	default:
+		return ""
+	}
+}
