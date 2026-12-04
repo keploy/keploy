@@ -75,7 +75,7 @@ func TestHeadersContainKeys_ConditionalDatadogTagsHeader(t *testing.T) {
 		noise[hdr] = []string{}
 	}
 
-	if !h.HeadersContainKeys(recorded, live, noise) {
+	if !h.HeadersContainKeys(recorded, live, noise, nil) {
 		t.Fatal("the JWKS mock must still match when the tracer omits X-Datadog-Tags: " +
 			"the header's presence is per-request, so it belongs in the auto-noise allowlist")
 	}

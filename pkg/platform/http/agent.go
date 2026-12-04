@@ -405,6 +405,20 @@ func (a *AgentClient) SendTestCaseFilter(ctx context.Context, params models.Mock
 	return header.Get(models.TestRequestReadHeader) == models.TestRequestRead, nil
 }
 
+// SendFilterWithAck sends params as UpdateMockParams does and returns per-call
+// response header acknowledgements (TestRequestReadHeader and
+// AbsentPropagatedHeadersAckHeader; pkg.FilterAckSender).
+func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (pkg.FilterAck, error) {
+	header, err := a.updateMockParams(ctx, params)
+	if err != nil {
+		return pkg.FilterAck{}, err
+	}
+	return pkg.FilterAck{
+		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
+		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+	}, nil
+}
+
 // AgentServesBackground is the background rules the agent's answer to the
 // last staging call said it serves the staged set by
 // (models.BackgroundRulesHeader): "" for today's, and until a staging is
@@ -1386,10 +1400,11 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	// The test set keploy test starts the session for (models.OutgoingReq.
 	// TestSet), told again to a restarted agent with the options.
 	set := models.TestSetSessionOf(ctx)
+	envRewrites := models.EnvRewritesOf(ctx)
 	defer func() {
 		if retErr == nil && a.session().recording() {
 			a.session().record(stepMockOutgoing, func(c context.Context) error {
-				return a.MockOutgoing(models.WithTestSetSession(c, set), opts)
+				return a.MockOutgoing(models.WithEnvRewrites(models.WithTestSetSession(c, set), envRewrites), opts)
 			})
 		}
 	}()
@@ -1408,6 +1423,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	requestBody := models.OutgoingReq{
 		OutgoingOptions: opts,
 		TestSet:         set,
+		EnvRewrites:     envRewrites,
 	}
 
 	requestJSON, err := json.Marshal(requestBody)

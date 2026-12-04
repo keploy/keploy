@@ -155,6 +155,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if !claimed {
 		return hit, nil
 	}
+	recordServedAbsentExcusedForHTTP(mockDb, best, input.header, headerNoise, false)
 	if commitCursor != nil {
 		commitCursor()
 	}

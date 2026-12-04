@@ -169,6 +169,10 @@ type Proxy struct {
 	// seededDests is the stored set's seeded recorded destinations, which
 	// every staging derives the MySQL ports from beside what it stages.
 	seededDests atomic.Pointer[[]*models.Mock]
+	// envRewrites holds the current auto-replay session's admission-rewritten
+	// env var pairs (nil outside auto-replay or when none exist). Updated on
+	// every Mock() call so prior session rewrites never leak.
+	envRewrites atomic.Pointer[[]models.EnvRewrite]
 
 	IP4               string
 	IP6               string
@@ -4409,6 +4413,9 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 				tracked.servedBy(parserType, matchedParser)
 			}
 			testCtx = withNoiseEngine(testCtx, matchedParser, outgoingOpts)
+			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
+				testCtx = models.WithEnvRewrites(testCtx, *rw)
+			}
 			err := matchedParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 			p.countParserPanic(testCtx, err, parserType, dstAddr)
 			if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
@@ -4878,6 +4885,12 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// the store after its Mock, keploy test may before.
 	recorded.reset()
 	p.startContainerKeys(ctx)
+	if rw := models.EnvRewritesOf(ctx); len(rw) > 0 {
+		cp := append([]models.EnvRewrite(nil), rw...)
+		p.envRewrites.Store(&cp)
+	} else {
+		p.envRewrites.Store(nil)
+	}
 	// Reconcile the two mock-noise spellings on receipt. This is the process
 	// boundary: opts arrives over the agent API from a client that may predate
 	// the schema-noise -> mock-noise rename and therefore sets only the
@@ -6620,7 +6633,7 @@ func isByKindAnswer(err error) bool {
 // uncountedAnswer reports whether answer is one no verdict of keploy test
 // reads (isByKindAnswer).
 func uncountedAnswer(answer string) bool {
-	return answer == models.AnswerByKind || models.AnsweredAsAnother(answer)
+	return answer == models.AnswerByKind || answer == models.AnswerHeaderExcused || models.AnsweredAsAnother(answer)
 }
 
 // noteAnswerDropped says that the report of a background write answered by
@@ -6638,6 +6651,12 @@ func (p *Proxy) noteAnswerDropped(err error) {
 	if errors.As(err, &pe) && pe.MismatchReport != nil {
 		if r := pe.MismatchReport; models.AnsweredAsAnother(r.Answer) {
 			p.logger.Warn("a call answered with another call's recording was not kept for its test's report: its window already holds as many such calls as it keeps, so the report lists fewer of them than were served; no test verdict reads them, and a mock replay is not counted as proven on the ones it holds",
+				zap.String("answer", r.Answer), zap.String("recorded", r.ClosestMock), zap.Int64("dropped", n),
+				zap.Int("kept", maxPendingMockErrors))
+			return
+		}
+		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused {
+			p.logger.Warn("a header-excused answer audit entry was not kept for its test's report: its window already holds as many answers as it keeps; no test verdict reads it",
 				zap.String("answer", r.Answer), zap.String("recorded", r.ClosestMock), zap.Int64("dropped", n),
 				zap.Int("kept", maxPendingMockErrors))
 			return
@@ -6840,6 +6859,25 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 }
 
 var _ agent.ActiveWindowCloser = (*Proxy)(nil)
+var _ agent.AbsentPropagatedHeadersSetter = (*Proxy)(nil)
+var _ agent.AbsentAgentHeadersSetter = (*Proxy)(nil)
+
+// SetOpenTestAbsentPropagated installs or clears the open test's absent
+// propagated header map on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentPropagated(headers map[string]string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentPropagated(headers)
+	}
+}
+
+// SetOpenTestAbsentAgentHeaders atomically installs or clears the open test's
+// absent agent-header excusal sets (propagated, hop-minted, and minted agent
+// keys) on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
+	}
+}
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the
 // proxy in non-exact mode once testName's simulated request returns, emptying

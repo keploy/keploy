@@ -283,6 +283,18 @@ type MockManager struct {
 	// Reset with consumedPersistent.
 	answered answeredLog
 
+	// openTestAbsent holds an immutable normalized snapshot of all three absent
+	// agent-header excusal sets (propagated, hop-minted, and key-only
+	// minted agent keys) for the currently open test, replaced atomically on
+	// every accepted filter call and cleared to nil on staging, exact pool
+	// calls, CloseActiveTestWindow, ResetForReplaySession, and
+	// dropPreviousSetConsumes.
+	openTestAbsent atomic.Pointer[openTestAbsentHeaders]
+	// excusedAbsentByMock records sorted, deduplicated absent header keys that
+	// actually excused a served mock, keyed by mock name. Guarded by
+	// consumedMu and reset with consumedPersistent.
+	excusedAbsentByMock map[string][]string
+
 	// cursorMu guards cursors: the per-request-key cursor used to serve
 	// successive recorded responses for a stateful data-plane dependency
 	// (ConsumeCursorSaturate). Session-scoped — reset whenever the mock set is
@@ -1103,10 +1115,12 @@ func (m *MockManager) ResetForReplaySession() {
 	// boundary staging drops them instead: they were consumed of the previous
 	// set's pool.
 	m.answered.reset()
+	m.openTestAbsent.Store(nil)
 	m.consumedMu.Lock()
 	if m.consumedPersistent != nil {
 		m.consumedPersistent = make(map[string]models.MockState)
 	}
+	m.excusedAbsentByMock = nil
 	if m.servedCount != nil {
 		m.servedCount = make(map[string]uint64)
 	}
@@ -1964,6 +1978,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
 	m.windowMu.Unlock()
+	m.openTestAbsent.Store(nil)
 	// Publish the empty per-test tier before filing carry-over mocks (matching
 	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
 	// once and kind revisions bump once after both tiers settle.
@@ -7215,6 +7230,12 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	if havePrev && len(prev.ReqBodyNoise) > 0 {
 		mock.ReqBodyNoise = mocknoise.MergeLearned(mock.ReqBodyNoise, prev.ReqBodyNoise)
 	}
+	if havePrev && len(prev.ExcusedAbsentHeaders) > 0 {
+		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(prev.ExcusedAbsentHeaders, mock.ExcusedAbsentHeaders)
+	}
+	if exc := m.excusedAbsentByMock[mock.Name]; len(exc) > 0 {
+		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(exc, mock.ExcusedAbsentHeaders)
+	}
 	// Variables/clocks/binds stay proven-switch-gated: that is where record's
 	// full-round learning accumulates them across a reusable recording's pairings.
 	if provenswitch.On() && havePrev {
@@ -7334,6 +7355,168 @@ func (m *MockManager) GetPersistentConsumed() map[string]models.MockState {
 		out[k] = v
 	}
 	return out
+}
+
+var _ integrations.AbsentPropagatedMatcher = (*MockManager)(nil)
+
+// openTestAbsentHeaders is the immutable normalized snapshot of absent
+// agent-header excusal rules installed for the currently open test.
+type openTestAbsentHeaders struct {
+	propagated map[string]string   // propagated: lowercased key -> normalized incoming value
+	hopMinted  map[string]string   // hop-minted: lowercased key -> normalized test-response value
+	mintedKeys map[string]struct{} // minted agent keys: lowercased key-only set
+}
+
+func normalizeAbsentHeaderMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	norm := make(map[string]string, len(in))
+	for k, v := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		nv := integrations.NormalizePropagatedHeaderValue(v)
+		if lk == "" || nv == "" || models.IsProtectedHeader(lk) {
+			continue
+		}
+		norm[lk] = nv
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
+}
+
+func normalizeAbsentHeaderKeys(in []string) map[string]struct{} {
+	if len(in) == 0 {
+		return nil
+	}
+	norm := make(map[string]struct{}, len(in))
+	for _, k := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || models.IsProtectedHeader(lk) {
+			continue
+		}
+		norm[lk] = struct{}{}
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
+}
+
+// SetOpenTestAbsentPropagated replaces the active open-test absent header
+// snapshot with only propagated headers (clearing hop-minted and minted agent
+// keys). Passing an empty or nil map clears the active snapshot so no absences
+// are excused. Protected headers (models.IsProtectedHeader) are always
+// dropped fail-closed.
+func (m *MockManager) SetOpenTestAbsentPropagated(headers map[string]string) {
+	m.SetOpenTestAbsentAgentHeaders(headers, nil, nil)
+}
+
+// SetOpenTestAbsentAgentHeaders atomically replaces all three active open-test
+// absent agent-header excusal sets (propagated, hop-minted, and key-only minted
+// agent keys). Passing all empty/nil clears the active snapshot so no absences
+// are excused. Protected headers (models.IsProtectedHeader) are always
+// dropped fail-closed.
+func (m *MockManager) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+	prop := normalizeAbsentHeaderMap(propagated)
+	hop := normalizeAbsentHeaderMap(hopMinted)
+	minted := normalizeAbsentHeaderKeys(mintedKeys)
+	if len(prop) == 0 && len(hop) == 0 && len(minted) == 0 {
+		m.openTestAbsent.Store(nil)
+		return
+	}
+	m.openTestAbsent.Store(&openTestAbsentHeaders{
+		propagated: prop,
+		hopMinted:  hop,
+		mintedKeys: minted,
+	})
+}
+
+// AbsentOK implements integrations.AbsentPropagatedMatcher.
+// Pure read: never mutates MockState and enforces models.IsProtectedHeader
+// fail-closed. Returns true for an absent recorded header (inRec && !inLive)
+// when it is not protected and satisfies any of:
+//   - marked in mk.Spec.Metadata["propagated_headers"] and value-matches
+//     openTestAbsent.propagated;
+//   - marked in mk.Spec.Metadata["hop_minted_headers"] and value-matches
+//     openTestAbsent.hopMinted;
+//   - key is present in openTestAbsent.mintedKeys (key-only minted agent key).
+func (m *MockManager) AbsentOK(mk *models.Mock) func(key, recVal string) bool {
+	if mk == nil {
+		return nil
+	}
+	snap := m.openTestAbsent.Load()
+	if snap == nil || (len(snap.propagated) == 0 && len(snap.hopMinted) == 0 && len(snap.mintedKeys) == 0) {
+		return nil
+	}
+	var markedProp, markedHop map[string]struct{}
+	if mk.Spec.Metadata != nil {
+		if len(snap.propagated) > 0 {
+			markedProp = integrations.ParsePropagatedHeaderKeys(mk.Spec.Metadata[models.MetadataPropagatedHeaders])
+		}
+		if len(snap.hopMinted) > 0 {
+			markedHop = integrations.ParsePropagatedHeaderKeys(mk.Spec.Metadata[models.MetadataHopMintedHeaders])
+		}
+	}
+	if len(markedProp) == 0 && len(markedHop) == 0 && len(snap.mintedKeys) == 0 {
+		return nil
+	}
+	return func(key, recVal string) bool {
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if lk == "" || models.IsProtectedHeader(lk) {
+			return false
+		}
+		if len(markedProp) > 0 {
+			if _, marked := markedProp[lk]; marked {
+				if openVal, ok := snap.propagated[lk]; ok && openVal == integrations.NormalizePropagatedHeaderValue(recVal) {
+					return true
+				}
+			}
+		}
+		if len(markedHop) > 0 {
+			if _, marked := markedHop[lk]; marked {
+				if openVal, ok := snap.hopMinted[lk]; ok && openVal == integrations.NormalizePropagatedHeaderValue(recVal) {
+					return true
+				}
+			}
+		}
+		if len(snap.mintedKeys) > 0 {
+			if _, ok := snap.mintedKeys[lk]; ok {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// RecordServedAbsentExcused implements integrations.AbsentPropagatedMatcher.
+// It deduplicates and sorts keys and attaches them to the MockState trail for
+// the served mock (reflected in both GetConsumedMocks and GET /mock/served).
+func (m *MockManager) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
+	if mk == nil || mk.Name == "" || len(keys) == 0 {
+		return
+	}
+	clean := integrations.MergeExcusedAbsentHeaders(nil, keys)
+	if len(clean) == 0 {
+		return
+	}
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if m.excusedAbsentByMock == nil {
+		m.excusedAbsentByMock = make(map[string][]string)
+	}
+	merged := integrations.MergeExcusedAbsentHeaders(m.excusedAbsentByMock[mk.Name], clean)
+	m.excusedAbsentByMock[mk.Name] = merged
+	if idx, exists := m.consumedIndex[mk.Name]; exists {
+		m.consumedList[idx].ExcusedAbsentHeaders = slices.Clone(merged)
+	}
+	if m.consumedPersistent != nil {
+		if st, exists := m.consumedPersistent[mk.Name]; exists {
+			st.ExcusedAbsentHeaders = slices.Clone(merged)
+			m.consumedPersistent[mk.Name] = st
+		}
+	}
 }
 
 // GetMySQLCounts computes counts of MySQL mocks.
@@ -7602,6 +7785,8 @@ func (m *MockManager) dropPreviousSetConsumes() {
 	if m.consumedPersistent != nil {
 		m.consumedPersistent = make(map[string]models.MockState)
 	}
+	m.excusedAbsentByMock = nil
+	m.openTestAbsent.Store(nil)
 	// What the previous set's calls taught its recordings is not this
 	// set's: recordings' names restart in each set. Its count is said
 	// first, if no read of the round's learning said it.

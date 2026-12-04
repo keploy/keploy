@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/k0kubun/pp/v3"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -38,6 +39,9 @@ type matchOptions struct {
 	// autoHeaderNoise forgives value drift on per-call volatile metadata
 	// (WithAutoHeaderNoise).
 	autoHeaderNoise bool
+	// envRewrites carries auto-replay admission-rewritten env var pairs
+	// (WithEnvRewrites); nil outside auto-replay.
+	envRewrites []models.EnvRewrite
 }
 
 // out is o's console, io.Discard for none.
@@ -117,6 +121,17 @@ func WithWarnOnce(first func(key string) bool) MatchOption {
 // Off unless the caller asks.
 func WithAutoHeaderNoise(enabled bool) MatchOption {
 	return func(o *matchOptions) { o.autoHeaderNoise = enabled }
+}
+
+// WithEnvRewrites supplies admission-rewritten environment variable pairs for
+// auto-replay gRPC response matching via the enterprise envrewrite hook. Never
+// set outside auto-replay.
+func WithEnvRewrites(rewrites []models.EnvRewrite) MatchOption {
+	return func(o *matchOptions) {
+		if len(rewrites) > 0 {
+			o.envRewrites = rewrites
+		}
+	}
 }
 
 // WithoutPassLine says the caller has already failed the test case on its
@@ -426,7 +441,10 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			if !isMetadataDiffKey(path) || keptPaths[path] || diff.missing {
 				continue
 			}
-			name := path[strings.LastIndex(path, ".")+1:]
+			name, ok := grpcMetadataName(path)
+			if !ok {
+				continue
+			}
 			row, inRow := headerRows[path], true
 			rows := result.HeadersResult
 			if strings.HasPrefix(path, "trailers.") {
@@ -438,6 +456,96 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			}
 			delete(differences, path)
 			rows[row].Normal = true
+		}
+	}
+
+	if len(mo.envRewrites) > 0 && len(differences) > 0 {
+		var grpcDiffs []envrewrite.GRPCResponseDiff
+		for path, diff := range differences {
+			if keptPaths[path] {
+				continue
+			}
+			switch {
+			case isMetadataDiffKey(path):
+				var (
+					name   string
+					prefix string
+					row    int
+					inRow  bool
+					rows   []models.HeaderResult
+				)
+				if cut, ok := strings.CutPrefix(path, "trailers."); ok {
+					name, prefix = cut, "trailer."
+					row, inRow = trailerRows[path]
+					rows = result.TrailerResult
+				} else if cut, ok := strings.CutPrefix(path, "headers.ordinary_headers."); ok {
+					name, prefix = cut, "header."
+					row, inRow = headerRows[path]
+					rows = result.HeadersResult
+				} else {
+					continue
+				}
+				// Never excuse a protected header/trailer or an unexpected
+				// header/trailer absent from the recording.
+				if models.IsProtectedHeader(name) || !inRow || rows[row].Expected.Value == nil {
+					continue
+				}
+				grpcDiffs = append(grpcDiffs, envrewrite.GRPCResponseDiff{
+					Key:      path,
+					Field:    prefix + name,
+					Expected: diff.Expected,
+					Actual:   diff.Actual,
+					Missing:  diff.missing,
+				})
+			case strings.HasPrefix(path, "body.") && strings.HasSuffix(path, "decoded_data"):
+				d := envrewrite.GRPCResponseDiff{
+					Key:       path,
+					Field:     "body",
+					Expected:  diff.Expected,
+					Actual:    diff.Actual,
+					BodyNoise: bodyNoise,
+				}
+				if mo.decode != nil {
+					if ej, aj, ok := mo.decode(diff.Expected, diff.Actual); ok {
+						d.ExpJSON = ej
+						d.ActJSON = aj
+					}
+				}
+				grpcDiffs = append(grpcDiffs, d)
+			}
+		}
+		protectedHeaders := snapshotProtectedGRPCHeaderRows(result.HeadersResult)
+		protectedTrailers := snapshotProtectedGRPCHeaderRows(result.TrailerResult)
+		for _, path := range envrewrite.ApplyGRPCResponse(result, grpcDiffs, ignoreOrdering, mo.envRewrites) {
+			if isProtectedGRPCMetadataPath(path) {
+				continue
+			}
+			delete(differences, path)
+			if i, ok := bodyRows[path]; ok && i < len(result.BodyResult) {
+				result.BodyResult[i].Normal = true
+			}
+			if i, ok := headerRows[path]; ok && i < len(result.HeadersResult) {
+				result.HeadersResult[i].Normal = true
+			}
+			if i, ok := trailerRows[path]; ok && i < len(result.TrailerResult) {
+				result.TrailerResult[i].Normal = true
+			}
+		}
+		result.HeadersResult = restoreProtectedGRPCHeaderRows(result.HeadersResult, protectedHeaders)
+		result.TrailerResult = restoreProtectedGRPCHeaderRows(result.TrailerResult, protectedTrailers)
+		if len(result.EnvNoise) > 0 {
+			kept := result.EnvNoise[:0]
+			for _, hit := range result.EnvNoise {
+				if isProtectedGRPCEnvNoiseField(hit.Field) {
+					continue
+				}
+				kept = append(kept, hit)
+			}
+			if len(kept) == 0 {
+				result.EnvNoise = nil
+			} else {
+				result.EnvNoise = kept
+			}
 		}
 	}
 
@@ -909,7 +1017,10 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		// Resolved as the HTTP matcher resolves a header's entry
 		// (CompareHeaders: matcher.SubstringKeyMatch), so one global header
 		// entry names the same headers on an HTTP and a gRPC answer.
-		name := pathParts[len(pathParts)-1]
+		name, ok := grpcMetadataName(path)
+		if !ok {
+			return "", nil, false
+		}
 		pats, found := matcher.SubstringKeyMatch(name, headerNoise)
 		if !found {
 			// The whole-section entry (noise header: [] or "*") excuses every
@@ -921,6 +1032,28 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		return "header." + name, pats, found
 	}
 	return "", nil, false
+}
+
+// grpcMetadataName extracts the full metadata key name from a gRPC difference
+// path by stripping its exact block prefix rather than taking the last dot
+// segment, so dotted metadata names are preserved intact.
+func grpcMetadataName(path string) (string, bool) {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		name := strings.TrimPrefix(path, "headers.ordinary_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		name := strings.TrimPrefix(path, "headers.pseudo_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "trailers."):
+		name := strings.TrimPrefix(path, "trailers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers."):
+		name := strings.TrimPrefix(path, "headers.")
+		return name, name != ""
+	default:
+		return "", false
+	}
 }
 
 // grpcPatternWhy is why a noise entry with patterns does not excuse the
@@ -1239,4 +1372,98 @@ var invalidNoiseWarned sync.Map
 func firstInvalidNoiseWarning(key string) bool {
 	_, seen := invalidNoiseWarned.LoadOrStore(key, true)
 	return !seen
+}
+
+func isProtectedGRPCMetadataPath(path string) bool {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.ordinary_headers."))
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.pseudo_headers."))
+	case strings.HasPrefix(path, "trailers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers."))
+	default:
+		return false
+	}
+}
+
+func isProtectedGRPCEnvNoiseField(field string) bool {
+	lower := strings.ToLower(strings.TrimSpace(field))
+	for _, prefix := range []string{"header.", "trailer."} {
+		if name, ok := strings.CutPrefix(lower, prefix); ok {
+			return models.IsProtectedHeader(name)
+		}
+	}
+	for _, prefix := range []string{"header[", "trailer["} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			if name, ok := strings.CutSuffix(rest, "]"); ok {
+				return models.IsProtectedHeader(name)
+			}
+		}
+	}
+	return false
+}
+
+type protectedGRPCHeaderSnapshot struct {
+	order []string
+	rows  map[string]models.HeaderResult
+}
+
+func cloneGRPCHeaderResult(hr models.HeaderResult) models.HeaderResult {
+	out := hr
+	if hr.Expected.Value != nil {
+		out.Expected.Value = append([]string(nil), hr.Expected.Value...)
+	}
+	if hr.Actual.Value != nil {
+		out.Actual.Value = append([]string(nil), hr.Actual.Value...)
+	}
+	return out
+}
+
+func grpcHeaderResultKeyLower(hr models.HeaderResult) string {
+	key := hr.Expected.Key
+	if key == "" {
+		key = hr.Actual.Key
+	}
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
+func snapshotProtectedGRPCHeaderRows(rows []models.HeaderResult) protectedGRPCHeaderSnapshot {
+	var snap protectedGRPCHeaderSnapshot
+	for _, hr := range rows {
+		lk := grpcHeaderResultKeyLower(hr)
+		if lk == "" || !models.IsProtectedHeader(lk) {
+			continue
+		}
+		if snap.rows == nil {
+			snap.rows = make(map[string]models.HeaderResult)
+		}
+		if existing, exists := snap.rows[lk]; !exists {
+			snap.order = append(snap.order, lk)
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		} else if existing.Normal && !hr.Normal {
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		}
+	}
+	return snap
+}
+
+func restoreProtectedGRPCHeaderRows(rows []models.HeaderResult, snap protectedGRPCHeaderSnapshot) []models.HeaderResult {
+	if len(snap.rows) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(snap.rows))
+	for i := range rows {
+		lk := grpcHeaderResultKeyLower(rows[i])
+		if orig, ok := snap.rows[lk]; ok {
+			rows[i] = cloneGRPCHeaderResult(orig)
+			seen[lk] = true
+		}
+	}
+	for _, lk := range snap.order {
+		if !seen[lk] {
+			rows = append(rows, cloneGRPCHeaderResult(snap.rows[lk]))
+		}
+	}
+	return rows
 }
