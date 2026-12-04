@@ -66,6 +66,10 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/windows/setup-git-isolation.tests.ps1
 
+      - name: Test the Windows Docker build retry and mirror fallback helper (pwsh)
+        shell: pwsh
+        run: ./.github/scripts/windows/docker-build-retry.tests.ps1
+
   # setup-git-isolation.ps1 and its pre-checkout copy run under Windows
   # PowerShell 5.1 on the self-hosted runners; their cases run here under that
   # PowerShell too, with Windows' own OpenSSH reading what they write.
@@ -93,6 +97,12 @@ jobs:
         shell: powershell
         run: |
           & .\.github\scripts\windows\machine-cache.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test the Windows Docker build retry and mirror fallback helper (Windows PowerShell)
+        shell: powershell
+        run: |
+          & .\.github\scripts\windows\docker-build-retry.tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # The Windows lane's way to keploy.exe (.github/actions/windows-binary), end
