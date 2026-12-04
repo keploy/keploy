@@ -3265,12 +3265,15 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// BaseTime staging stays untouched (mapped=false, timestamp filter) so boot
 	// IsFiltered and serving remain identical to today. On !unfModeSensitive
 	// pools both filters share the exact same chronological order, so every
-	// subsequent test (mapped, empty-mapping, or timestamp) retains the BaseTime
-	// pool and flips only S_true Δ T via updateReplacing (LoadAll <= 1). On
-	// unfModeSensitive pools (half-timed, read-through, WindowBound, or
-	// LifetimePerTest), pass-1 timestamp tests still retain whenever
-	// !unfSensitive (LoadAll <= 1), while mapped <-> timestamp mode switches
-	// restage cleanly and consecutive mapped tests retain (LoadAll <= 2).
+	// subsequent mapped or empty-mapping test (and every timestamp test when
+	// !unfSensitive) retains the BaseTime pool and flips only S_true Δ T via
+	// updateReplacing (LoadAll <= 1). On unfModeSensitive pools (half-timed or
+	// read-through mocks, where mapping and timestamp sort orders diverge),
+	// pass-1 timestamp tests still retain whenever !unfSensitive (LoadAll <= 1),
+	// consecutive mapped tests retain in place (LoadAll <= 2 after BaseTime),
+	// and each mapped <-> timestamp mode switch restages cleanly. Pools with
+	// WindowBound or LifetimePerTest mocks set unfSensitive, so timestamp tests
+	// restage while consecutive mapped tests still retain.
 	if storage.metrics != nil && unfDisk != nil {
 		storage.metrics.logAboveBudgetOnce(a.logger, storage)
 	}

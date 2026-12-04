@@ -1449,3 +1449,220 @@ func TestIngestUnfilteredModeSensitive(t *testing.T) {
 		})
 	}
 }
+
+// TestRetainingStagingEndsStartupPhase pins that a retaining mapped staging
+// after BaseTime ends the pre-first-test startup phase (emitting the
+// startupEndTest summary line immediately and preventing test-phase serves
+// from being counted into startup).
+func TestRetainingStagingEndsStartupPhase(t *testing.T) {
+	ctx := context.Background()
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	core, logs := observer.New(zap.InfoLevel)
+	mm := proxyPkg.NewMockManager(nil, nil, zap.New(core))
+	t.Cleanup(mm.Close)
+	p := &legacyReplayProxy{retainingMgrProxy: &retainingMgrProxy{mm: mm}}
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	streamMocksViaPipe(t, a, 10, 1100,
+		func(i int) *models.Mock {
+			return makeLegacyMongoDataMock(fmt.Sprintf("pt-%03d", i), i, 64, base.Add(time.Duration(i)*2*time.Second))
+		},
+		func(i int) *models.Mock {
+			return makeCompactScaleUnfilteredMock(i, base.Add(-5*time.Minute+time.Duration(i)*time.Millisecond))
+		},
+	)
+
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             base.Add(time.Hour),
+		FirstRecordedTestStart: base,
+		UseMappingBased:        true,
+		StrictMockWindow:       true,
+		AgentOwnsConsumed:      true,
+	}); err != nil {
+		t.Fatalf("BaseTime UpdateMockParams: %v", err)
+	}
+
+	unf, err := mm.GetUnFilteredMocks()
+	if err != nil || len(unf) < 2 {
+		t.Fatalf("GetUnFilteredMocks: len=%d err=%v", len(unf), err)
+	}
+	var bootMock, testMock *models.Mock
+	for _, m := range unf {
+		if m.Kind == models.HTTP {
+			continue
+		}
+		if bootMock == nil {
+			bootMock = m
+		} else {
+			testMock = m
+			break
+		}
+	}
+	if bootMock == nil || testMock == nil {
+		t.Fatal("expected at least two non-HTTP unfiltered mocks for startup serve tracking")
+	}
+	if !mm.MarkMockAsUsed(*bootMock) || !mm.MarkMockAsUsed(*bootMock) {
+		t.Fatal("failed to record boot-phase startup serves")
+	}
+
+	startupLines := func() []string {
+		var out []string
+		for _, e := range logs.FilterLevelExact(zap.InfoLevel).All() {
+			if served, ok := e.ContextMap()["served"]; ok {
+				out = append(out, fmt.Sprintf("%s [served=%v]", e.Message, served))
+			}
+		}
+		return out
+	}
+	if got := startupLines(); len(got) != 0 {
+		t.Fatalf("startup summary written before first test: %v", got)
+	}
+
+	// First mapped test retains the unfiltered tier in place and MUST end the startup phase.
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:         base,
+		BeforeTime:        base.Add(500 * time.Millisecond),
+		UseMappingBased:   true,
+		MockMapping:       []string{"pt-000", bootMock.Name},
+		StrictMockWindow:  true,
+		AgentOwnsConsumed: true,
+	}); err != nil {
+		t.Fatalf("mapped-0 UpdateMockParams: %v", err)
+	}
+	st := loadStorage(t, a)
+	if got := st.unfilteredDisk.LoadAllCalls(); got != 1 {
+		t.Fatalf("LoadAllCalls = %d, want 1 (retaining path not exercised)", got)
+	}
+
+	want := "startup: 2 calls were answered from the recording before the first test [served=2]"
+	if got := startupLines(); len(got) != 1 || got[0] != want {
+		t.Fatalf("startup lines after retaining mapped-0 = %v, want [%s]", got, want)
+	}
+
+	// Test-phase serves and run-end summary must not add to or rewrite the closed startup summary.
+	if !mm.MarkMockAsUsed(*testMock) {
+		t.Fatal("failed to record test-phase serve")
+	}
+	mm.LogStartupServeSummary()
+	if got := startupLines(); len(got) != 1 || got[0] != want {
+		t.Fatalf("startup lines after test-phase serve + LogStartupServeSummary = %v, want [%s]", got, want)
+	}
+}
+
+// TestMappingRetainTimestampFastPathDuplicateNames pins that when a mapped
+// test's mapping contains exactly the pool's untimed names and one of those
+// names also has a timed duplicate in the pool, a subsequent timestamp test's
+// delta fast path still resets the timed duplicate's IsFiltered flag instead of
+// leaking IsFiltered=true from the mapped test.
+func TestMappingRetainTimestampFastPathDuplicateNames(t *testing.T) {
+	ctx := context.Background()
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	refProxy := &nonRetainingWindowedProxy{mm: proxyPkg.NewMockManager(nil, nil, zap.NewNop())}
+	t.Cleanup(refProxy.mm.Close)
+	retProxy := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
+	t.Cleanup(retProxy.mm.Close)
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	refAgent := &Agent{logger: zap.NewNop(), Proxy: refProxy, config: cfg}
+	retAgent := &Agent{logger: zap.NewNop(), Proxy: retProxy, config: cfg}
+	t.Cleanup(func() {
+		refAgent.finalizeClientMocks(ctx, &ClientMockStorage{})
+		retAgent.finalizeClientMocks(ctx, &ClientMockStorage{})
+	})
+
+	base := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+	mkFlt := func(i int) *models.Mock {
+		return makeLegacyMongoDataMock(fmt.Sprintf("pt-%04d", i), i, 64, base.Add(time.Duration(i)*2*time.Second))
+	}
+	mkUnf := func(i int) *models.Mock {
+		m := makeCompactScaleUnfilteredMock(i, base.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
+		switch i {
+		case 10:
+			// Untimed entry sharing a name with a timed duplicate (i=312).
+			m.Name = "gen-dupU"
+			m.Spec.ReqTimestampMock = time.Time{}
+			m.Spec.ResTimestampMock = time.Time{}
+		case 312:
+			// Timed duplicate of "gen-dupU": mapped tests set IsFiltered=true
+			// via name match; timestamp tests must reset it to false.
+			m.Name = "gen-dupU"
+		case 11, 12, 13:
+			// Additional untimed entries so the mapping matches all untimed names.
+			m.Name = fmt.Sprintf("gen-untimed-%d", i)
+			m.Spec.ReqTimestampMock = time.Time{}
+			m.Spec.ResTimestampMock = time.Time{}
+		}
+		return m
+	}
+	streamMocksViaPipe(t, refAgent, 20, 1300, mkFlt, mkUnf)
+	streamMocksViaPipe(t, retAgent, 20, 1300, mkFlt, mkUnf)
+
+	initP := models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             base.Add(time.Hour),
+		FirstRecordedTestStart: base,
+		UseMappingBased:        true,
+		StrictMockWindow:       true,
+		AgentOwnsConsumed:      true,
+	}
+	if err := refAgent.UpdateMockParams(ctx, initP); err != nil {
+		t.Fatalf("ref BaseTime: %v", err)
+	}
+	if err := retAgent.UpdateMockParams(ctx, initP); err != nil {
+		t.Fatalf("ret BaseTime: %v", err)
+	}
+	compareAll(t, "dupfast-BaseTime", refProxy.mm, retProxy.mm)
+
+	unf, err := refProxy.mm.GetUnFilteredMocks()
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks: %v", err)
+	}
+	seen := map[string]bool{}
+	var untimedNames []string
+	for _, mk := range unf {
+		if (mk.Spec.ReqTimestampMock.IsZero() || mk.Spec.ResTimestampMock.IsZero()) && !seen[mk.Name] {
+			seen[mk.Name] = true
+			untimedNames = append(untimedNames, mk.Name)
+		}
+	}
+	if !seen["gen-dupU"] {
+		t.Fatalf("pool missing untimed gen-dupU entry: %v", untimedNames)
+	}
+
+	for i := 0; i < 4; i++ {
+		s := base.Add(time.Duration(i) * 2 * time.Second)
+		params := models.MockFilterParams{
+			AfterTime:         s,
+			BeforeTime:        s.Add(500 * time.Millisecond),
+			UseMappingBased:   true,
+			StrictMockWindow:  true,
+			AgentOwnsConsumed: true,
+		}
+		if i%2 == 0 {
+			params.MockMapping = append([]string{fmt.Sprintf("pt-%04d", i)}, untimedNames...)
+		} else {
+			params.UseMappingBased = false
+		}
+		step := fmt.Sprintf("t%d(mapped=%v)", i, i%2 == 0)
+		if err := refAgent.UpdateMockParams(ctx, params); err != nil {
+			t.Fatalf("ref %s: %v", step, err)
+		}
+		if err := retAgent.UpdateMockParams(ctx, params); err != nil {
+			t.Fatalf("ret %s: %v", step, err)
+		}
+		compareAll(t, step, refProxy.mm, retProxy.mm)
+	}
+	st := loadStorage(t, retAgent)
+	if got := st.unfilteredDisk.LoadAllCalls(); got != 1 {
+		t.Fatalf("LoadAllCalls = %d, want 1 (retaining path not exercised across mapped<->timestamp transitions)", got)
+	}
+}
