@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,10 +287,85 @@ func mockFileLockKey(path, fileName string, format yaml.Format) string {
 	return fullPath
 }
 
-func getMockFileLock(lockKey string) *sync.RWMutex {
+func mockFileLockIndex(lockKey string) uint32 {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write([]byte(lockKey))
-	return &mockFileLockStripes[hasher.Sum32()%mockFileLockStripeCount]
+	return hasher.Sum32() % mockFileLockStripeCount
+}
+
+func getMockFileLock(lockKey string) *sync.RWMutex {
+	return &mockFileLockStripes[mockFileLockIndex(lockKey)]
+}
+
+// LockSetFiles takes the locks guarding the YAML, JSON, and gob mock files of
+// testSetID and returns what lets them go. While held, concurrent InsertMock
+// calls on this MockYaml block until unlock is called so a whole-file rewrite
+// (such as a post-record pass after a drain timeout) cannot race an active
+// writer and lose appended mocks.
+//
+// It waits for them at most wait, and ok is false, with none held, when a
+// writer kept one for longer: a writer holds its file's lock for its whole
+// write, so one the disk does not answer never lets it go.
+//
+// Callers must not invoke InsertMock or Close on the same MockYaml while
+// holding the returned lock.
+func (ys *MockYaml) LockSetFiles(testSetID string, wait time.Duration) (unlock func(), ok bool) {
+	mockPath := filepath.Join(ys.MockPath, testSetID)
+	mockFileName := ys.MockName
+	if mockFileName == "" {
+		mockFileName = "mocks"
+	}
+	stripes := []uint32{
+		mockFileLockIndex(mockFileLockKey(mockPath, mockFileName, yaml.FormatYAML)),
+		mockFileLockIndex(mockFileLockKey(mockPath, mockFileName, yaml.FormatJSON)),
+	}
+	slices.Sort(stripes)
+	deadline := time.Now().Add(wait)
+	take := func(try func() bool) bool {
+		for !try() {
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return true
+	}
+	var undo []func()
+	unlock = func() {
+		for i := len(undo) - 1; i >= 0; i-- {
+			undo[i]()
+		}
+	}
+	for _, i := range slices.Compact(stripes) {
+		mu := &mockFileLockStripes[i]
+		if !take(mu.TryLock) {
+			unlock()
+			return nil, false
+		}
+		undo = append(undo, mu.Unlock)
+	}
+	if !take(func() bool {
+		select {
+		case ys.lifecycle() <- struct{}{}:
+			return true
+		default:
+			return false
+		}
+	}) {
+		unlock()
+		return nil, false
+	}
+	undo = append(undo, ys.unlockLifecycle)
+	if !take(ys.gobMu.TryLock) {
+		unlock()
+		return nil, false
+	}
+	undo = append(undo, ys.gobMu.Unlock)
+	// If a stray gob writer reopened mocks.gob after Close, flush and close it
+	// now so the next write after unlock reopens the rewritten file via
+	// gobReopenLocked instead of writing to an unlinked inode.
+	ys.gobFinishFileLocked()
+	return unlock, true
 }
 
 // openMockFile opens path, a set's mock file, to write it (OpenMockFile).

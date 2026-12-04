@@ -77,6 +77,19 @@ func redactFieldDiffs(diffs []models.MockFieldDiff, places redactedPlaces, liveP
 // obfuscated values redacted), blank line, JSON-pretty body. mockNoise is the
 // mock's Mock.Noise so obfuscated values stay redacted.
 func renderMockRequest(mockReq *models.HTTPReq, mockNoise []string) string {
+	return renderRecordedRequest(mockReq, placesFor(mockReq, mockNoise))
+}
+
+// renderMock renders m's recorded request with both legacy Mock.Noise patterns
+// and explicit Mock.Redacted positions masked.
+func renderMock(m *models.Mock) string {
+	if m == nil {
+		return ""
+	}
+	return renderRecordedRequest(m.Spec.HTTPReq, placesOf(m))
+}
+
+func renderRecordedRequest(mockReq *models.HTTPReq, places redactedPlaces) string {
 	if mockReq == nil {
 		return ""
 	}
@@ -84,7 +97,6 @@ func renderMockRequest(mockReq *models.HTTPReq, mockNoise []string) string {
 	for k, v := range mockReq.Header {
 		header[k] = v
 	}
-	places := placesFor(mockReq, mockNoise)
 	path := mockURLPath(mockReq.URL)
 	if _, err := parseRecordedURL(mockReq.URL); err == nil || places.urlUnread {
 		// A URL that does not parse, at a mock that redacted something,

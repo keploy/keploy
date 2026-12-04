@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,12 +79,79 @@ type redactedPlaces struct {
 }
 
 // placesOf reads the places of m's recorded request the obfuscator
-// redacted; none when m is nil or no HTTP call (placesFor).
+// redacted (from both legacy Mock.Noise patterns and explicit Mock.Redacted
+// positions); none when m is nil or no HTTP call.
 func placesOf(m *models.Mock) redactedPlaces {
 	if m == nil {
 		return placesFor(nil, nil)
 	}
-	return placesFor(m.Spec.HTTPReq, m.Noise)
+	noise := mockLegacyNoise(m)
+	if !m.HasRedactions() {
+		return placesFor(m.Spec.HTTPReq, noise)
+	}
+	r := m.Spec.HTTPReq
+	if r == nil {
+		return markedPlaces(m, redactedPlacesOf(nil, noise))
+	}
+	key := placesKeyFor(m)
+	if p, ok := placesKept.get(key); ok {
+		return p
+	}
+	placesReads.Add(1)
+	p := markedPlaces(m, redactedPlacesOf(r, noise))
+	placesKept.put(key, p, p.size(noise)+64*len(m.RedactedList()))
+	return p
+}
+
+// markedPlaces merges m's explicit redacted positions (Mock.Redacted) into p
+// so miss reports mask every live secret at marked positions even when
+// Mock.Noise is empty. A redacted URL path or raw query is masked whole since
+// the mark does not name a single segment.
+func markedPlaces(m *models.Mock, p redactedPlaces) redactedPlaces {
+	marks := m.RedactedList()
+	if len(marks) == 0 {
+		return p
+	}
+	p = p.clone()
+	for _, mark := range marks {
+		mark = strings.TrimPrefix(mark, models.RedactedRotatingPrefix)
+		switch {
+		case strings.HasPrefix(mark, models.RedactedHeaderPrefix):
+			p.headers[strings.ToLower(mark[len(models.RedactedHeaderPrefix):])] = true
+		case mark == models.RedactedURLPath, mark == models.RedactedURLRawQuery:
+			p.urlUnread = true
+		case strings.HasPrefix(mark, models.RedactedURLQueryPrefix):
+			p.query[mark[len(models.RedactedURLQueryPrefix):]] = true
+		case mark == models.RedactedBody, mark == models.RedactedBodyPropagated:
+			p.body = true
+		case strings.HasPrefix(mark, models.RedactedBodyFormPrefix):
+			p.addField(mark[len(models.RedactedBodyFormPrefix):])
+		case strings.HasPrefix(mark, models.RedactedBodyMultipartPrefix):
+			p.addField(mark[len(models.RedactedBodyMultipartPrefix):])
+		case strings.HasPrefix(mark, models.RedactedBodyPrefix):
+			p.addField(arrayPositions.ReplaceAllString(mark[len(models.RedactedBodyPrefix):], "[]"))
+		case strings.HasPrefix(mark, models.RedactedBody+"["):
+			p.addField(arrayPositions.ReplaceAllString(mark[len(models.RedactedBody):], "[]"))
+		}
+	}
+	return p
+}
+
+// arrayPositions matches an array element's numeric index in a marked body path.
+var arrayPositions = regexp.MustCompile(`\[[0-9]+\]`)
+
+// placesKeyFor is placesKey of m's recorded request, legacy Mock.Noise, and
+// explicit Mock.Redacted positions.
+func placesKeyFor(m *models.Mock) placesDigest {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return placesDigest{}
+	}
+	noise := mockLegacyNoise(m)
+	marks := m.RedactedList()
+	if len(marks) == 0 {
+		return placesKey(m.Spec.HTTPReq, noise)
+	}
+	return placesKeyWithMarks(m.Spec.HTTPReq, noise, marks)
 }
 
 // placesFor reads the places of the recorded request r redacted by the
@@ -120,6 +188,10 @@ var placesReads atomic.Int64
 // contents meet by chance in 128 bits, and the seeds are not known outside
 // the process.
 func placesKey(r *models.HTTPReq, noise []string) placesDigest {
+	return placesKeyWithMarks(r, noise, nil)
+}
+
+func placesKeyWithMarks(r *models.HTTPReq, noise, marks []string) placesDigest {
 	var h [2]maphash.Hash
 	h[0].SetSeed(placesSeeds[0])
 	h[1].SetSeed(placesSeeds[1])
@@ -150,6 +222,12 @@ func placesKey(r *models.HTTPReq, noise []string) placesDigest {
 	write(strconv.Itoa(len(noise)))
 	for _, pat := range noise {
 		write(pat)
+	}
+	if len(marks) > 0 {
+		write(strconv.Itoa(len(marks)))
+		for _, mark := range marks {
+			write(mark)
+		}
 	}
 	return placesDigest{h[0].Sum64(), h[1].Sum64()}
 }
@@ -242,7 +320,7 @@ func poolPlaces(closest *models.Mock, pool []*models.Mock, livePath string) reda
 	p := placesOf(closest).clone()
 	n := len(pathSegments(livePath))
 	for _, m := range pool {
-		if m == nil || len(m.Noise) == 0 {
+		if m == nil || !mockHasRedactedValues(m) {
 			continue
 		}
 		q := placesOf(m)

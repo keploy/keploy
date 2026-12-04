@@ -41,13 +41,13 @@ func RecordedCallOf(m *Mock) RecordedCall {
 	if m.Kind != HTTP && m.Kind != Mongo {
 		return r
 	}
-	if d := m.onDisk; d != nil {
+	if d := m.onDiskState(); d != nil {
 		read, err := d.src.LoadPayload(context.Background(), d.at)
 		if err != nil || read == nil {
 			return r
 		}
 		c := *m
-		c.onDisk = nil
+		c.setOnDiskState(nil)
 		c.Spec = read.Spec
 		m = &c
 	}

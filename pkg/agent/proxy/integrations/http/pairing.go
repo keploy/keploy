@@ -285,7 +285,7 @@ func reportPairing(ctx context.Context, input *req, x *models.Mock, a integratio
 	// summary writes a segment x redacted {}, so a tag of it (the proxy's,
 	// models.MockMismatchReport.LogPathTag) would differ from theirs.
 	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
-	r.ClosestMockReq = renderMockRequest(x.Spec.HTTPReq, x.Noise)
+	r.ClosestMockReq = renderMock(x)
 	if repeat {
 		r.Repeat = models.NewRepeatNote(a.Mock.Name, a.AnsweredAt, a.Mock.Spec.ReqTimestampMock, r.At)
 	}

@@ -56,6 +56,9 @@ func EncodeMockJSON(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTraffic
 		// Pulsar in enterprise). NewDocNoise returns nil when there is nothing to
 		// write, so omitempty keeps the noise key out of the doc entirely.
 		Noise: yaml.NewDocNoise(mock.Noise, mock.Spec.ReqBodyNoise),
+		// Explicit redacted request positions recorded by a secret redactor
+		// (nil, so omitted, for unredacted mocks).
+		Redacted: mock.RedactedList(),
 		// The places of the call that hold a test variable's value, as a
 		// kind-agnostic top-level block (nil, so omitted, for most mocks).
 		// Declared-only variables (keploy.yml transforms) are never persisted.
@@ -305,6 +308,9 @@ func EncodeMock(mock *models.Mock, logger *zap.Logger) (*yaml.NetworkTrafficDoc,
 		// survives regardless of the spec envelope. NewDocNoise returns nil when
 		// empty, so omitempty drops the key.
 		Noise: yaml.NewDocNoise(mock.Noise, mock.Spec.ReqBodyNoise),
+		// Explicit redacted request positions recorded by a secret redactor
+		// (nil, so omitted, for unredacted mocks).
+		Redacted: mock.RedactedList(),
 		// The places of the call that hold a test variable's value, as a
 		// kind-agnostic top-level block (nil, so omitted, for most mocks).
 		// Declared-only variables (keploy.yml transforms) are never persisted.
@@ -686,6 +692,7 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 			Start:        m.Start,
 			Origin:       m.Origin,
 		}
+		mock.SetRedacted(m.Redacted)
 		// A fault is read on an HTTP or a gRPC call only (the cases below). Any other
 		// kind's schema has no place for one and would drop it, serving
 		// the recorded answer whole: such a document with a `fault:` key
@@ -719,6 +726,7 @@ func decodeMocks(yamlMocks []*yaml.NetworkTrafficDoc, logger *zap.Logger, rewrit
 			mock.Spec.Clocks = maps.Clone(m.Clocks)
 			mock.Spec.Authored = m.Authored.Clone()
 			mock.Origin = m.Origin // the mapper may have rebuilt the mock whole
+			mock.SetRedacted(m.Redacted)
 			mocks = append(mocks, &mock)
 			continue
 		}
@@ -1807,6 +1815,7 @@ func decodeMocksJSON(docs []*yaml.NetworkTrafficDocJSON, logger *zap.Logger, rew
 			Start:        m.Start,
 			Origin:       m.Origin,
 		}
+		mock.SetRedacted(m.Redacted)
 
 		switch m.Kind {
 		case models.HTTP, models.HTTPFault:
