@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -978,5 +979,69 @@ func TestPersistMockNoise_YAMLVersionDecoyFallsBackAndPersistsTarget(t *testing.
 	}
 	if _, ok := m.Spec.ReqBodyNoise["body.learned_id"]; !ok {
 		t.Fatalf("mock \"real\" lost learned noise: %+v", m.Spec.ReqBodyNoise)
+	}
+}
+
+// TestPersistMockNoise_NDJSONCallSiteUsesFastPath verifies behaviourally that
+// PersistMockNoise's NDJSON pass goes through nextDocForPersist's zero-decode
+// fast path: a non-target, non-last NDJSON line whose top-level envelope parses
+// but whose protocol spec fails to decode is copied verbatim instead of failing
+// the write-back.
+func TestPersistMockNoise_NDJSONCallSiteUsesFastPath(t *testing.T) {
+	dir := t.TempDir()
+	set := "set-0"
+	ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatJSON)
+	for i := 0; i < 3; i++ {
+		if err := ys.InsertMock(context.Background(), pruneHTTPMock(i), set); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, set, "mocks."+yaml.FormatJSON.FileExtension())
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	edited := -1
+	for i, l := range lines {
+		if !strings.Contains(l, `"mock-1"`) {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("line %d: %v", i, err)
+		}
+		spec, ok := m["spec"].(map[string]any)
+		if !ok {
+			t.Fatalf("line %d has no object spec", i)
+		}
+		spec["req"] = 5 // envelope parses; spec does not decode
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines[i], edited = string(b), i
+	}
+	if edited < 0 {
+		t.Fatalf("mock-1 line not found")
+	}
+	want := lines[edited]
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ys.PersistMockNoise(context.Background(), set, map[string]models.MockState{
+		"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"body.req_id": {}}},
+	}); err != nil {
+		t.Fatalf("PersistMockNoise (fast path must copy the non-target line): %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(after), want+"\n") {
+		t.Fatalf("non-target line not kept verbatim")
+	}
+	if !strings.Contains(string(after), "body.req_id") {
+		t.Fatalf("target noise not written")
 	}
 }
