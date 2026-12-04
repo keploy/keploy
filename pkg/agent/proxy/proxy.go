@@ -1836,6 +1836,20 @@ func (p *Proxy) logStartupServeSummaries() {
 	}
 }
 
+// EndStartupPhase implements agent.StartupPhaseEnder. A staging of the test's
+// mocks ends the phase too, but with the proven switch off keploy mock replay
+// stages nothing for a test that begins with its worker's pid or has no
+// mapping.
+func (p *Proxy) EndStartupPhase() {
+	if mm := p.getMockManager(); mm != nil {
+		mm.bootPhase.Store(false)
+		mm.endStartupPhase()
+		mm.writeStartupSummary()
+	}
+}
+
+var _ agent.StartupPhaseEnder = (*Proxy)(nil)
+
 // SubscribePcap registers w to receive every captured packet as a
 // pcap byte stream (file header + one record per frame). The flush
 // callback, if non-nil, is invoked after each record — agent HTTP

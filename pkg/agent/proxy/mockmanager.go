@@ -2962,7 +2962,8 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 	}
 	m.treesMu.Unlock()
 	if endedBootPhase && m.exactView() == nil {
-		m.flushStartupSummary()
+		// Written by signalWindowChange, once swapMu is released.
+		m.endStartupPhase()
 	}
 	if !keepStartupInPlace {
 		m.clearStartupRestorable()
@@ -6168,13 +6169,15 @@ func (m *MockManager) noteWindowStartLocked(start time.Time) {
 	m.consumedRewindsAt = m.consumedRewinds
 }
 
-// signalWindowChange wakes every WindowChanged waiter and arms a fresh channel.
+// signalWindowChange wakes every WindowChanged waiter and arms a fresh channel,
+// then writes the startup phase's line if the staging it follows ended it.
 func (m *MockManager) signalWindowChange() {
 	m.sigMu.Lock()
 	old := m.windowSig
 	m.windowSig = make(chan struct{})
 	m.sigMu.Unlock()
 	close(old)
+	m.writeStartupSummary()
 }
 
 // setEndFiler is one AtSetEnd registration.
@@ -6777,16 +6780,39 @@ const (
 
 // startupServeSummary accumulates lightweight per-phase startup serve counts.
 // Its mutex is a pure leaf lock (never takes another lock and is released
-// before calling the logger). closed is set by LogStartupServeSummary on
-// shutdown so trailing calls cannot trigger a second summary before teardown,
-// and cleared by ResetForReplaySession for the next test set.
+// before calling the logger). closed is set as the phase ends (its first test
+// begins, or a shutdown), so a call that read the phase before it ended counts
+// in no second line, and cleared by ResetForReplaySession and RearmAppStart.
 type startupServeSummary struct {
-	mu         sync.Mutex
-	closed     bool
+	mu     sync.Mutex
+	closed bool
+	startupCounts
+	// due is the ended phase's counts until signalWindowChange writes them:
+	// a staging ends the phase holding swapMu, and no line is written under it.
+	due *startupCounts
+}
+
+// startupCounts is what one startup phase served, and how it ended.
+type startupCounts struct {
 	served     int
 	incomplete int
 	byKind     map[string]int
+	end        startupEnd
 }
+
+// startupEnd is what ended a startup phase.
+type startupEnd int
+
+const (
+	// startupEndRun: the test set or the run ended with no test begun, as far
+	// as keploy was told. keploy mock's test command may have run its tests
+	// without telling keploy of one, so its calls are not called startup's.
+	startupEndRun startupEnd = iota
+	// startupEndTest: the first test began.
+	startupEndTest
+	// startupEndRestart: the application was started again (RearmAppStart).
+	startupEndRestart
+)
 
 // startupKindCounts marshals per-kind startup serve counts in sorted key order
 // for deterministic structured logging.
@@ -6844,79 +6870,85 @@ func (m *MockManager) recordStartupServe(kind string, complete bool) {
 	m.startupSummary.mu.Unlock()
 }
 
-// flushStartupSummary atomically drains the current startup phase's counts and
-// emits a single INFO summary line when at least one startup serve or
-// incomplete HTTP/1 write occurred. Idempotent: a second call with no new
-// counts emits nothing.
-func (m *MockManager) flushStartupSummary() {
-	m.drainStartupSummary(false, false)
+// endStartupPhase ends the startup phase as its first test begins: nothing
+// counts in it from now, and its line is written by writeStartupSummary.
+func (m *MockManager) endStartupPhase() {
+	m.takeStartupSummary(startupEndTest, true)
 }
 
-// resetStartupSummary flushes any pending startup summary from the ending test
-// set and clears the shutdown-closed flag so the next test set records fresh
-// startup serves.
+// resetStartupSummary writes what the ending test set's phase still holds (no
+// test of it began) and opens the next set's.
 func (m *MockManager) resetStartupSummary() {
-	m.drainStartupSummary(false, true)
+	m.takeStartupSummary(startupEndRun, false)
+	m.writeStartupSummary()
 }
 
-func (m *MockManager) drainStartupSummary(markClosed, clearClosed bool) {
+// takeStartupSummary takes the phase's counts, so that what is served from now
+// is no part of them, and leaves the phase closed or open. A phase that served
+// nothing leaves nothing to write. It writes no line: safe under any lock.
+func (m *MockManager) takeStartupSummary(end startupEnd, closed bool) {
 	if m == nil {
 		return
 	}
 	m.startupSummary.mu.Lock()
-	served := m.startupSummary.served
-	incomplete := m.startupSummary.incomplete
-	byKind := m.startupSummary.byKind
-	m.startupSummary.served = 0
-	m.startupSummary.incomplete = 0
-	m.startupSummary.byKind = nil
-	if markClosed {
-		m.startupSummary.closed = true
-	} else if clearClosed {
-		m.startupSummary.closed = false
+	defer m.startupSummary.mu.Unlock()
+	c := m.startupSummary.startupCounts
+	m.startupSummary.startupCounts = startupCounts{}
+	m.startupSummary.closed = closed
+	if c.served > 0 || c.incomplete > 0 {
+		c.end = end
+		m.startupSummary.due = &c
 	}
-	m.startupSummary.mu.Unlock()
+}
 
-	if (served == 0 && incomplete == 0) || m.logger == nil {
+// writeStartupSummary writes the ended phase's one INFO line, if it is not
+// written yet. The caller holds none of the manager's staging locks.
+func (m *MockManager) writeStartupSummary() {
+	if m == nil {
 		return
 	}
-	var msg string
-	switch {
-	case served == 0:
-		msg = fmt.Sprintf("startup: 0 recorded startup calls completed (%d incomplete)", incomplete)
-	case served == 1 && incomplete == 0:
-		msg = "startup: the app's 1 recorded startup call was served"
-	case incomplete == 0:
-		msg = fmt.Sprintf("startup: the app's %d recorded startup calls were served", served)
-	case served == 1:
-		msg = fmt.Sprintf("startup: the app's 1 recorded startup call was served (%d incomplete)", incomplete)
-	default:
-		msg = fmt.Sprintf("startup: the app's %d recorded startup calls were served (%d incomplete)", served, incomplete)
+	m.startupSummary.mu.Lock()
+	c := m.startupSummary.due
+	m.startupSummary.due = nil
+	m.startupSummary.mu.Unlock()
+	if c == nil || m.logger == nil {
+		return
+	}
+	// A recording may answer more than one call, so the count is of calls
+	// answered, never of recordings.
+	calls := "calls were"
+	if c.served == 1 {
+		calls = "call was"
+	}
+	msg := fmt.Sprintf("startup: %d %s answered from the recording before the first test", c.served, calls)
+	switch c.end {
+	case startupEndRun:
+		msg = fmt.Sprintf("keploy was told of no test: %d %s answered from the recording", c.served, calls)
+	case startupEndRestart:
+		msg = fmt.Sprintf("startup: %d %s answered from the recording before the application was started again", c.served, calls)
+	}
+	if c.incomplete > 0 {
+		msg += fmt.Sprintf(" (%d incomplete)", c.incomplete)
 	}
 	ce := m.logger.Check(zap.InfoLevel, msg)
 	if ce == nil {
 		return
 	}
-	var fields [3]zap.Field
-	nFields := 0
-	fields[nFields] = zap.Int("served", served)
-	nFields++
-	if len(byKind) > 0 {
-		fields[nFields] = zap.Object("by_kind", startupKindCounts(byKind))
-		nFields++
+	fields := []zap.Field{zap.Int("served", c.served)}
+	if len(c.byKind) > 0 {
+		fields = append(fields, zap.Object("by_kind", startupKindCounts(c.byKind)))
 	}
-	fields[nFields] = zap.Int("incomplete", incomplete)
-	nFields++
-	ce.Write(fields[:nFields]...)
+	ce.Write(append(fields, zap.Int("incomplete", c.incomplete))...)
 }
 
-// LogStartupServeSummary flushes any pending startup-phase serve summary as a
-// single INFO line and seals further summary counting until the next
+// LogStartupServeSummary writes the startup phase's line when the run ends
+// before its first test, and counts nothing more until the next
 // ResetForReplaySession, without mutating bootPhase or exact-serving state.
 // Safe and idempotent to call on SetGracefulShutdown, StartProxy teardown,
-// Close, or StopProxyServer when a run ends before its first test fires.
+// Close, or StopProxyServer.
 func (m *MockManager) LogStartupServeSummary() {
-	m.drainStartupSummary(true, false)
+	m.takeStartupSummary(startupEndRun, true)
+	m.writeStartupSummary()
 }
 
 // startupServePhase reports whether a serve of the named mock belongs to the
