@@ -396,6 +396,32 @@ func (p *retainingMgrProxy) OpenTestFilteredWithWindow(_ context.Context, f []*m
 	return nil
 }
 
+func (p *retainingMgrProxy) SetFilteredMocksWithMappingWindow(_ context.Context, f []*models.Mock, mockMapping []string, s, e time.Time) error {
+	if h := p.beforeRetainHook; h != nil {
+		p.beforeRetainHook = nil
+		h()
+	}
+	if !p.mm.SetFilteredMocksWithMappingWindow(f, mockMapping, s, e) {
+		p.retainDeclinedCalls++
+		return coreAgent.ErrUnfilteredNotRetained
+	}
+	p.retainCalls++
+	return nil
+}
+
+func (p *retainingMgrProxy) OpenTestFilteredWithMappingWindow(_ context.Context, f []*models.Mock, mockMapping []string, s, e time.Time, given []models.VariableBinding) error {
+	if h := p.beforeRetainHook; h != nil {
+		p.beforeRetainHook = nil
+		h()
+	}
+	if !p.mm.OpenTestFilteredWithMappingWindow(f, mockMapping, s, e, given) {
+		p.retainDeclinedCalls++
+		return coreAgent.ErrUnfilteredNotRetained
+	}
+	p.retainCalls++
+	return nil
+}
+
 func (p *retainingMgrProxy) CanRetainUnfiltered() bool {
 	return p.mm.CanRetainUnfiltered()
 }
