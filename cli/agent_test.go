@@ -120,8 +120,12 @@ func TestAgentThatCannotStartExitsNonZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			start := time.Now()
 			if got := runAgent(t, ctx, tc.factory); got != tc.want {
 				t.Fatalf("exit code %d, want %d", got, tc.want)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("failed agent startup took %v to exit; server goroutine must unblock on serverCtx cancellation", elapsed)
 			}
 		})
 	}

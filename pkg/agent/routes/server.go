@@ -56,6 +56,16 @@ var shutdownTimeout = 10 * time.Second
 // A variable for tests.
 var frameStreamDrainMargin = 1 * time.Second
 
+// frameStreamProducerQuiet bounds how long Phase 2 waits for open unheld
+// recording frame streams to go quiet once the caller signals that capture
+// producers have torn down (WithProducersDone) before closing lc.frameEnding.
+// Any bytes written or acknowledged during the window extend it up to
+// shutdownTimeout - frameStreamDrainMargin, so an actively draining stream
+// continues unimpeded while an idle stream emits its end marker and exits
+// promptly instead of waiting out the full pre-drain deadline.
+// A variable for tests.
+var frameStreamProducerQuiet = 250 * time.Millisecond
+
 // frameStreamDrainMaxCap bounds how long Phase 2 may extend past
 // shutdownTimeout while an open unheld recording frame stream is actively
 // making forward progress draining its queued backlog after lc.frameEnding
@@ -71,6 +81,44 @@ var frameStreamDrainMaxCap = 15 * time.Second
 // A variable for tests.
 var shutdownPollGrace = 750 * time.Millisecond
 
+// ServerShutdownBound returns the upper bound on how long StartAgentServer may
+// spend shutting down and draining active unheld recording frame streams once
+// its context is cancelled:
+//
+//	shutdownTimeout + max(frameStreamDrainMaxCap, clampedMargin) + shutdownPollGrace
+//
+// With the default knobs this is 25.75s, leaving headroom below Kubernetes's
+// default 30s terminationGracePeriodSeconds. Callers joining the goroutine
+// that runs StartAgentServer use this bound so normal frame-stream drains
+// finish cleanly while a wedged server or startup hook cannot block exit past
+// the pod's termination grace period.
+func ServerShutdownBound() time.Duration {
+	timeout := shutdownTimeout
+	if timeout < 0 {
+		timeout = 0
+	}
+	margin := frameStreamDrainMargin
+	if margin > timeout/2 {
+		margin = timeout / 2
+	}
+	if margin < 0 {
+		margin = 0
+	}
+	drainMaxCap := frameStreamDrainMaxCap
+	if drainMaxCap < 0 {
+		drainMaxCap = 0
+	}
+	pollGrace := shutdownPollGrace
+	if pollGrace < 0 {
+		pollGrace = 0
+	}
+	ext := drainMaxCap
+	if margin > ext {
+		ext = margin
+	}
+	return timeout + ext + pollGrace
+}
+
 // Optional test hooks invoked during StartAgentServer shutdown so tests can
 // deterministically exercise listener-close delay, stream exit right after
 // lc.frameEnding closes, and TCP ACK progress sampling.
@@ -83,7 +131,157 @@ var (
 type (
 	serverLifecycleKey struct{}
 	frameConnKey       struct{}
+	producersDoneKey   struct{}
 )
+
+// WithProducersDone returns a child context carrying a channel that closes once
+// the agent's capture producers (hooks and proxy) have finished tearing down.
+// When StartAgentServer shuts down with open unheld recording frame streams and
+// this channel closes, Phase 2 waits only for a short quiet window
+// (frameStreamProducerQuiet) instead of waiting until
+// shutdownTimeout - frameStreamDrainMargin before closing lc.frameEnding.
+func WithProducersDone(ctx context.Context, done <-chan struct{}) context.Context {
+	if done == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, producersDoneKey{}, done)
+}
+
+func producersDoneFromContext(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(producersDoneKey{}).(<-chan struct{})
+	return ch
+}
+
+// serverConnTracker tracks HTTP server connections via srv.ConnState so
+// StartAgentServer can:
+//  1. Close never-used StateNew connections promptly when shutdown begins
+//     (Go's net/http.Server.Shutdown otherwise keeps StateNew connections open
+//     for 5-6 seconds, delaying exit when client dial pools leave spare
+//     connections); and
+//  2. Detect exact quiescence (srv.Serve returned and every accepted connection
+//     reached StateClosed or StateHijacked) without waiting up to 500ms on
+//     net/http.Server.Shutdown's exponential poll backoff.
+type serverConnTracker struct {
+	mu              sync.Mutex
+	stopping        bool
+	serveDone       bool
+	quiescentClosed bool
+	newConns        map[net.Conn]struct{}
+	openConns       map[net.Conn]struct{}
+	quiescent       chan struct{}
+}
+
+func newServerConnTracker() *serverConnTracker {
+	return &serverConnTracker{
+		newConns:  make(map[net.Conn]struct{}),
+		openConns: make(map[net.Conn]struct{}),
+		quiescent: make(chan struct{}),
+	}
+}
+
+func (t *serverConnTracker) onState(c net.Conn, state http.ConnState) {
+	var closeNow bool
+	t.mu.Lock()
+	switch state {
+	case http.StateNew:
+		t.openConns[c] = struct{}{}
+		if t.stopping {
+			closeNow = true
+		} else {
+			t.newConns[c] = struct{}{}
+		}
+	case http.StateClosed, http.StateHijacked:
+		delete(t.newConns, c)
+		delete(t.openConns, c)
+		t.maybeCloseQuiescentLocked()
+	default:
+		delete(t.newConns, c)
+	}
+	t.mu.Unlock()
+	if closeNow {
+		_ = c.Close()
+	}
+}
+
+func (t *serverConnTracker) closeNew() {
+	t.mu.Lock()
+	t.stopping = true
+	toClose := make([]net.Conn, 0, len(t.newConns))
+	for c := range t.newConns {
+		toClose = append(toClose, c)
+	}
+	clear(t.newConns)
+	t.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+func (t *serverConnTracker) markServeDone() {
+	t.mu.Lock()
+	t.serveDone = true
+	t.maybeCloseQuiescentLocked()
+	t.mu.Unlock()
+}
+
+func (t *serverConnTracker) maybeCloseQuiescentLocked() {
+	if t.serveDone && len(t.openConns) == 0 && !t.quiescentClosed {
+		t.quiescentClosed = true
+		close(t.quiescent)
+	}
+}
+
+// waitQuietAfterProducersDone waits until open unheld frame streams have been
+// quiet (neither writing bytes nor receiving peer TCP ACKs) for quiet, or until
+// all active frame streams exit (gone) or frameEndAt is reached.
+func waitQuietAfterProducersDone(lc *serverLifecycle, gone <-chan struct{}, quiet time.Duration, frameEndAt time.Time) {
+	if quiet <= 0 || !time.Now().Before(frameEndAt) {
+		return
+	}
+	select {
+	case <-gone:
+		return
+	default:
+	}
+
+	lastProgress := lc.frameProgress.Load()
+	lc.frameConns.advance()
+	quietUntil := time.Now().Add(quiet)
+	if quietUntil.After(frameEndAt) {
+		quietUntil = frameEndAt
+	}
+
+	poll := quiet / 5
+	if poll > 25*time.Millisecond {
+		poll = 25 * time.Millisecond
+	}
+	if poll < time.Millisecond {
+		poll = time.Millisecond
+	}
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-gone:
+			return
+		case now := <-ticker.C:
+			cur := lc.frameProgress.Load()
+			ackedDelta := lc.frameConns.advance()
+			if cur != lastProgress || ackedDelta > 0 {
+				lastProgress = cur
+				quietUntil = now.Add(quiet)
+				if quietUntil.After(frameEndAt) {
+					quietUntil = frameEndAt
+				}
+			}
+			if !now.Before(quietUntil) || !now.Before(frameEndAt) {
+				return
+			}
+		}
+	}
+}
 
 // frameConnTracker tracks the active TCP connections backing unheld recording
 // frame streams so Phase 2 can detect peer ACK progress (TCP_INFO.Bytes_acked
@@ -417,6 +615,11 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	if pollGrace < 0 {
 		pollGrace = 0
 	}
+	producerQuiet := frameStreamProducerQuiet
+	if producerQuiet < 0 {
+		producerQuiet = 0
+	}
+	producersDone := producersDoneFromContext(ctx)
 	onBeforeListenersClosed := beforeListenersClosed
 	onAfterFrameEndingClosed := afterFrameEndingClosed
 
@@ -461,6 +664,14 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, frameConnKey{}, c)
 	}
+	conns := newServerConnTracker()
+	prevConnState := srv.ConnState
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		conns.onState(c, state)
+		if prevConnState != nil {
+			prevConnState(c, state)
+		}
+	}
 	listenersClosed := make(chan struct{})
 	var closeListenersOnce sync.Once
 	srv.RegisterOnShutdown(func() {
@@ -490,8 +701,11 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		// proxy's teardown, which says it too.
 		syncmgr.Get().SayNotCaptured()
 
-		// Phase 1: exit non-capture control/telemetry long-polls immediately.
+		// Phase 1: exit non-capture control/telemetry long-polls immediately
+		// and close never-used StateNew connections so net/http.Server.Shutdown
+		// does not wait 5-6s on spare dial-pool connections.
 		close(lc.stopping)
+		conns.closeNew()
 
 		shutdownDeadline := time.Now().Add(timeout)
 		frameEndAt := shutdownDeadline.Add(-margin)
@@ -530,6 +744,9 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 				case <-gone:
 					waitTimer.Stop()
 				case <-waitTimer.C:
+				case <-producersDone:
+					waitTimer.Stop()
+					waitQuietAfterProducersDone(lc, gone, producerQuiet, frameEndAt)
 				}
 			}
 		}
@@ -614,6 +831,13 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 			select {
 			case err = <-shutdownErrCh:
 				settleTimer.Stop()
+			case <-conns.quiescent:
+				settleTimer.Stop()
+				cancelShutdown()
+				err = <-shutdownErrCh
+				if errors.Is(err, context.Canceled) {
+					err = nil
+				}
 			case <-settleTimer.C:
 				timedOut = true
 				cancelShutdown()
@@ -622,6 +846,12 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		} else {
 			select {
 			case err = <-shutdownErrCh:
+			case <-conns.quiescent:
+				cancelShutdown()
+				err = <-shutdownErrCh
+				if errors.Is(err, context.Canceled) {
+					err = nil
+				}
 			default:
 				timedOut = true
 				cancelShutdown()
@@ -660,9 +890,11 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	utils.MarkBootReady()
 
 	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+		conns.markServeDone()
 		logger.Error("failed to start HTTP server; verify port availability and network configuration", zap.String("addr", addr), zap.Error(err))
 		return
 	}
+	conns.markServeDone()
 	logger.Info("HTTP server stopped")
 }
 

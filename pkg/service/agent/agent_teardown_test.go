@@ -188,13 +188,14 @@ func setupParked() bool {
 }
 
 // Setup returns only once what it started has been torn down, however it
-// returns: the agent process exits as soon as it does (main), and an exit
-// cuts short the proxy's teardown -- the CA's removal from the trust store,
-// nsswitch.conf's restore -- and the hooks' unload. A stop that came before
-// the port handoff, or while the hooks loaded or the proxy started, returned
-// at once; so did a proxy that failed after it had started. And Hook's
-// teardown waited on the proxy's and the hooks' groups before Hook had added
-// to them what a stop during the load or the start leaves there.
+// returns: once Setup returns, the agent command shuts down its HTTP server
+// and exits (main), and an exit cuts short the proxy's teardown -- the CA's
+// removal from the trust store, nsswitch.conf's restore -- and the hooks'
+// unload. A stop that came before the port handoff, or while the hooks loaded
+// or the proxy started, returned at once; so did a proxy that failed after it
+// had started. And Hook's teardown waited on the proxy's and the hooks' groups
+// before Hook had added to them what a stop during the load or the start leaves
+// there.
 func TestSetupReturnsOnlyOnceItsTeardownIsDone(t *testing.T) {
 	defer func(f string) { agentReadyFile = f }(agentReadyFile)
 	agentReadyFile = filepath.Join(t.TempDir(), "agent.ready")

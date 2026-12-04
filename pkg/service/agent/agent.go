@@ -390,7 +390,8 @@ func (a *Agent) Setup(ctx context.Context, startCh chan int) error {
 	// Setup returns only once what it started is torn down, however it
 	// returns: Hook's teardown (the proxy's, which restores nsswitch.conf and
 	// removes the CA from the trust store, then the hooks' unload) runs on
-	// the group, and the process exits as soon as Setup returns (main). A
+	// the group, and once Setup returns the agent command closes the server's
+	// producersDone signal, joins HTTP server shutdown, and exits (main). A
 	// stop that came before the port handoff, or while Hook was loading,
 	// returned at once and so cut that teardown short. stop ends the run
 	// whatever ctx does, for a Setup that returns before ctx is done.
