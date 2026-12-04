@@ -1527,6 +1527,13 @@ type TestWindowNoter interface {
 	CloseTestWindow(seq uint64)
 }
 
+// StartupPhaseEnder is an optional capability of a proxy: it is told that a
+// test began (the agent's scope begin), so that its startup line counts no
+// call of a test.
+type StartupPhaseEnder interface {
+	EndStartupPhase()
+}
+
 // ScopeStager is an optional Proxy capability: it stages the pool of a test
 // of keploy mock replay that its harness began (open) or ended (!open) without
 // a worker pid, with the proven switch off. Such a test is served the mocks

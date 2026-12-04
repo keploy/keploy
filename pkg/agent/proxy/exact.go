@@ -1895,7 +1895,8 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 		m.vars.InScope(install)
 	}
 	if firstExactTest {
-		m.flushStartupSummary()
+		m.endStartupPhase()
+		m.writeStartupSummary()
 	}
 	// Their consumes are flagged now, as this test's: the test before it was
 	// drained since (the replay drains it after the pool call), and this

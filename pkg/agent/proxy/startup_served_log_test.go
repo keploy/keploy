@@ -352,7 +352,7 @@ func TestStartupMockMatchedDebugLog_NonHTTPAndOncePerEpoch(t *testing.T) {
 			if len(infoSummaries) != 1 {
 				t.Fatalf("during test-1 open expected 1 INFO summary line, got %d: %+v", len(infoSummaries), infoSummaries)
 			}
-			if infoSummaries[0].Message != "startup: the app's 7 recorded startup calls were served" {
+			if infoSummaries[0].Message != "startup: 7 calls were answered from the recording before the first test" {
 				t.Fatalf("summary message = %q, want 7 calls served", infoSummaries[0].Message)
 			}
 			sc := gotTest1[0].ContextMap()
@@ -1844,7 +1844,7 @@ func TestStartupServeSummary_300MocksSingleInfoLineAndZeroClaimMap(t *testing.T)
 				t.Fatalf("unexpected per-mock lines at INFO level: %+v", logs.All())
 			}
 			entry := infoLogs[0]
-			wantMsg := fmt.Sprintf("startup: the app's %d recorded startup calls were served", totalMocks)
+			wantMsg := fmt.Sprintf("startup: %d calls were answered from the recording before the first test", totalMocks)
 			if entry.Message != wantMsg {
 				t.Fatalf("summary message = %q, want %q", entry.Message, wantMsg)
 			}
@@ -1983,14 +1983,14 @@ func TestStartupServeSummary_RunEndsBeforeFirstTest(t *testing.T) {
 
 				var summaries []observer.LoggedEntry
 				for _, e := range logs.FilterLevelExact(zap.InfoLevel).All() {
-					if strings.HasPrefix(e.Message, "startup: ") {
+					if strings.Contains(e.Message, "answered from the recording") {
 						summaries = append(summaries, e)
 					}
 				}
 				if len(summaries) != 1 {
 					t.Fatalf("%s before first test emitted %d startup summaries, want 1: %+v", endBy, len(summaries), summaries)
 				}
-				if summaries[0].Message != "startup: the app's 2 recorded startup calls were served" {
+				if summaries[0].Message != "keploy was told of no test: 2 calls were answered from the recording" {
 					t.Fatalf("summary message = %q", summaries[0].Message)
 				}
 				cm := summaries[0].ContextMap()
@@ -2078,7 +2078,7 @@ func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
 			if len(infoLogs) != 1 {
 				t.Fatalf("keploy mock test scoped replay emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
 			}
-			if infoLogs[0].Message != "startup: the app's 1 recorded startup call was served" {
+			if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test" {
 				t.Fatalf("summary message = %q", infoLogs[0].Message)
 			}
 		})
@@ -2152,10 +2152,10 @@ func TestStartupServeSummary_MultiSetRunAndMockTestScopedReplay(t *testing.T) {
 			if len(infoLogs) != 2 {
 				t.Fatalf("3-set run (2 calls, 0 calls, 1 call) emitted %d INFO lines, want 2: %+v", len(infoLogs), infoLogs)
 			}
-			if infoLogs[0].Message != "startup: the app's 2 recorded startup calls were served" {
+			if infoLogs[0].Message != "startup: 2 calls were answered from the recording before the first test" {
 				t.Fatalf("set-1 summary = %q", infoLogs[0].Message)
 			}
-			if infoLogs[1].Message != "startup: the app's 1 recorded startup call was served" {
+			if infoLogs[1].Message != "keploy was told of no test: 1 call was answered from the recording" {
 				t.Fatalf("set-3 summary = %q", infoLogs[1].Message)
 			}
 		})
@@ -2258,7 +2258,7 @@ func TestStartupServeSummary_IncompleteWarnAtInfoAndCompleteStaysDebug(t *testin
 			if len(infoLogs) != 1 {
 				t.Fatalf("got %d INFO lines, want 1 summary: %+v", len(infoLogs), infoLogs)
 			}
-			if infoLogs[0].Message != "startup: the app's 1 recorded startup call was served (5 incomplete)" {
+			if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test (5 incomplete)" {
 				t.Fatalf("summary message = %q", infoLogs[0].Message)
 			}
 			cm := infoLogs[0].ContextMap()
@@ -2347,7 +2347,7 @@ func TestStartupServeSummary_CountsIdenticalBetweenInfoAndDebug(t *testing.T) {
 			if infoWarns != 2 || debugWarns != 2 {
 				t.Fatalf("WARN count mismatch: INFO=%d DEBUG=%d, want 2 each", infoWarns, debugWarns)
 			}
-			if infoMsg != debugMsg || infoMsg != "startup: the app's 5 recorded startup calls were served (2 incomplete)" {
+			if infoMsg != debugMsg || infoMsg != "startup: 5 calls were answered from the recording before the first test (2 incomplete)" {
 				t.Fatalf("summary messages differ: INFO=%q DEBUG=%q", infoMsg, debugMsg)
 			}
 			infoByKind, _ := infoFields["by_kind"].(map[string]any)
@@ -2410,7 +2410,7 @@ func TestStartupServeSummary_RetainStartupAndPostTestStartupSectionSilent(t *tes
 	if len(infoLogs) != 1 {
 		t.Fatalf("retain-startup run emitted %d INFO lines, want exactly 1: %+v", len(infoLogs), infoLogs)
 	}
-	if infoLogs[0].Message != "startup: the app's 1 recorded startup call was served" {
+	if infoLogs[0].Message != "startup: 1 call was answered from the recording before the first test" {
 		t.Fatalf("summary message = %q", infoLogs[0].Message)
 	}
 }
@@ -2463,10 +2463,10 @@ func TestStartupServeSummary_K8sReplayPodRearmAndWorkerInstances(t *testing.T) {
 		if len(summaries) != 2 {
 			t.Fatalf("expected 2 startup summaries (aborted instance 1 + restarted instance 2), got %d: %+v", len(summaries), summaries)
 		}
-		if summaries[0].Message != "startup: the app's 1 recorded startup call was served" {
+		if summaries[0].Message != "startup: 1 call was answered from the recording before the application was started again" {
 			t.Fatalf("aborted instance summary = %q", summaries[0].Message)
 		}
-		if summaries[1].Message != "startup: the app's 2 recorded startup calls were served" {
+		if summaries[1].Message != "startup: 2 calls were answered from the recording before the first test" {
 			t.Fatalf("restarted instance summary = %q", summaries[1].Message)
 		}
 	})
@@ -2522,7 +2522,7 @@ func TestStartupServeSummary_K8sReplayPodRearmAndWorkerInstances(t *testing.T) {
 		if len(summaries) != 1 {
 			t.Fatalf("expected exactly 1 summary (worker 1 only), got %d: %+v", len(summaries), summaries)
 		}
-		if summaries[0].Message != "startup: the app's 1 recorded startup call was served" {
+		if summaries[0].Message != "startup: 1 call was answered from the recording before the first test" {
 			t.Fatalf("worker 1 summary = %q", summaries[0].Message)
 		}
 		if summaries[0].ContextMap()["workerInstance"] != uint32(1) {
@@ -2544,7 +2544,7 @@ func TestStartupServeSummary_K8sReplayPodRearmAndWorkerInstances(t *testing.T) {
 		if len(infoLogs) != 1 {
 			t.Fatalf("expected 1 INFO summary, got %d: %+v", len(infoLogs), infoLogs)
 		}
-		if infoLogs[0].Message != "startup: 0 recorded startup calls completed (2 incomplete)" {
+		if infoLogs[0].Message != "keploy was told of no test: 0 calls were answered from the recording (2 incomplete)" {
 			t.Fatalf("zero-served incomplete message = %q", infoLogs[0].Message)
 		}
 		cm := infoLogs[0].ContextMap()
