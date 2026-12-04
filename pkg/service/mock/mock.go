@@ -79,6 +79,11 @@ type mockService struct {
 	// pushProvenTable: the receipt names, on a test's miss that is another
 	// test's recording, that test (withRecordedIn).
 	mockOwners map[string][]string
+	// workerTrails maps each worker-scope trailing recording name to the test
+	// it trails (workerTrails in replay.go), set by pushProvenTable so
+	// persistLearned attributes case binds from trailing recordings to the
+	// trailed test.
+	workerTrails map[string]string
 	// skippedReadOf is, under the proven switch, each read of a test the
 	// replay's gate skips that pushProvenTable moved to the worker scope,
 	// with that test (skippedReads' moved): the receipt names, on a miss one

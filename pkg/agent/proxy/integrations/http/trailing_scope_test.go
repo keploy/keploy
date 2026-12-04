@@ -1579,3 +1579,336 @@ func TestHTTPTrailingRoundReaderAndScopeGuards(t *testing.T) {
 		}
 	})
 }
+
+// TestHTTPTrailingLearnWithEarlierTestRanCalls verifies that trailing HTTP
+// learning in a later test window succeeds when an earlier unrelated test left
+// ranCalls entries (Payload.ordered == true, !Payload.Read()) that trailEarlier
+// demotes by clearing Run, while still refusing values that originated only in
+// that demoted earlier test (without tripping learn.RawOf).
+func TestHTTPTrailingLearnWithEarlierTestRanCalls(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	const (
+		testA    = "test-create-a"
+		testB    = "test-other-b"
+		sender0  = "mock-t0-other"
+		senderA  = "mock-t-sender"
+		trailM   = "mock-trail-http"
+		recProj  = "proj-zeta-0001"
+		liveProj = "proj-omega-9999"
+		recCID   = "550e8400-e29b-41d4-a716-446655440000"
+		liveCID  = "9f8886db-6a7b-4c8d-9e0f-1a2b3c4d5e6f"
+		recAuth  = "Bearer tok-alpha-11111111"
+		liveAuth = "Bearer tok-beta-22222222"
+		host     = "storage.example.test:9000"
+	)
+
+	makeTrailMock := func(rawURL string, params map[string]string) *models.Mock {
+		m := reusable(learnRecorded(trailM, 8*time.Second, "GET", rawURL, "",
+			map[string]string{"Host": host, "Authorization": recAuth}, `{"ok":true}`))
+		m.Spec.HTTPReq.URLParams = params
+		return m
+	}
+
+	setupEarlierAndTrailed := func(t *testing.T, withGiven bool) (*HTTP, learnNoise, models.OutgoingOptions, *learn.Tracker, context.Context, *variables.Table, []*models.Mock) {
+		t.Helper()
+		tracker := learn.NewTracker()
+		tracker.NewSet()
+		ctx := learn.WithTracker(context.Background(), tracker)
+		h, n, opts := learnAmbient()
+
+		m0 := learnRecorded(sender0, 1*time.Second, "POST", "http://api.test/projects", `{"project":"`+recProj+`"}`, nil, `{"ok":true}`)
+		mA := learnRecorded(senderA, 3*time.Second, "POST", "http://api.test/clusters", `{"id":"`+recCID+`"}`, nil, `{"ok":true}`)
+
+		// Earlier unrelated test T0: produces a real ranCalls entry with
+		// Payload.ordered == true and !Payload.Read().
+		tracker.Begin()
+		db0 := &learnDb{perTest: []*models.Mock{m0}, observe: tracker.ServedMock}
+		if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/projects", `{"project":"`+liveProj+`"}`), db0, n, opts); err != nil || got == nil {
+			t.Fatalf("earlier test T0 sender failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		tracker.End()
+
+		// Trailed test T: sends mA (in tr.Mocks) and optionally binds a Given.
+		var tbl *variables.Table
+		if withGiven {
+			tbl = &variables.Table{}
+			tbl.KeepEnded()
+			tbl.KeepRun()
+			tbl.StartOpeningTest(testA, func() {}, nil, nil, nil)
+			if _, _, _, ok := tbl.BindAll(tbl.Gen(), []variables.Binding{{
+				Name: "cluster_id", Value: liveCID, Recorded: recCID,
+				Mock: "test case " + testA, Place: "body.id", Given: true,
+			}}); !ok {
+				t.Fatal("failed to bind testA Given")
+			}
+			tbl.StartOpeningTest(testB, func() {}, nil, nil, nil)
+		}
+
+		tracker.Begin()
+		dbA := &learnDb{perTest: []*models.Mock{mA}, observe: tracker.ServedMock}
+		if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/clusters", `{"id":"`+liveCID+`"}`), dbA, n, opts); err != nil || got == nil {
+			t.Fatalf("trailed test T sender failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		tracker.End()
+
+		// Later test U window begins.
+		tracker.Begin()
+		return h, n, opts, tracker, ctx, tbl, []*models.Mock{m0, mA}
+	}
+
+	t.Run("trailed call succeeds in later test window despite earlier test ranCalls", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			withGiven bool
+		}{
+			{"given_id_and_drifted_auth_header", true},
+			{"sender_mock_id_and_drifted_auth_header", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, n, opts, tracker, ctx, tbl, earlierMocks := setupEarlierAndTrailed(t, tc.withGiven)
+				recURL := "http://" + host + "/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/" + recCID + "/"
+				mTrail := makeTrailMock(recURL, map[string]string{
+					"list-type": "2",
+					"prefix":    "org.example/checkpoints/" + recCID + "/",
+				})
+				base := &learnDb{mockMemDb: mockMemDb{mocks: []*models.Mock{mTrail}}, observe: tracker.ServedMock}
+				db := &trailLearnDb{
+					learnDb:  base,
+					trails:   map[string]learn.Trail{trailM: {Test: testA, Mocks: []string{senderA}}},
+					bgNames:  map[string]bool{trailM: true},
+					allMocks: append(earlierMocks, mTrail),
+					bgRules:  true,
+					vars:     tbl,
+				}
+				call := live("GET", "http://"+host+"/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/"+liveCID+"/", "",
+					map[string]string{"Host": host, "Authorization": liveAuth})
+				got, miss, err := h.learnMatch(ctx, call, db, n, opts)
+				if err != nil {
+					t.Fatalf("learnMatch error: %v", err)
+				}
+				if got == nil || got.Name != trailM {
+					t.Fatalf("learnMatch = %v (miss=%+v); want %s", got, miss, trailM)
+				}
+				if len(base.pooled) != 1 {
+					t.Fatalf("pooled updates = %d; want 1", len(base.pooled))
+				}
+				if base.pooled[0].Spec.ReqBodyNoise["header.authorization"] == nil {
+					t.Fatalf("expected header.authorization learned as noise; noise=%+v", base.pooled[0].Spec.ReqBodyNoise)
+				}
+				foundPrefix := false
+				for _, v := range base.pooled[0].Spec.Learned() {
+					if v.Recorded == recCID && slices.Equal(v.Use, []string{"url.query.prefix|urltoken.3"}) {
+						foundPrefix = true
+					}
+				}
+				if !foundPrefix {
+					t.Fatalf("expected url.query.prefix|urltoken.3 learned; vars=%+v", base.pooled[0].Spec.Learned())
+				}
+			})
+		}
+	})
+
+	t.Run("value originating only in demoted earlier test T0 is refused without learn.RawOf", func(t *testing.T) {
+		h, n, opts, tracker, ctx, tbl, earlierMocks := setupEarlierAndTrailed(t, true)
+		recURL := "http://" + host + "/artifact-bucket/?list-type=2&project=" + recProj + "&prefix=org.example/checkpoints/" + recCID + "/"
+		mTrail := makeTrailMock(recURL, map[string]string{
+			"list-type": "2",
+			"project":   recProj,
+			"prefix":    "org.example/checkpoints/" + recCID + "/",
+		})
+		base := &learnDb{mockMemDb: mockMemDb{mocks: []*models.Mock{mTrail}}, observe: tracker.ServedMock}
+		db := &trailLearnDb{
+			learnDb:  base,
+			trails:   map[string]learn.Trail{trailM: {Test: testA, Mocks: []string{senderA}}},
+			bgNames:  map[string]bool{trailM: true},
+			allMocks: append(earlierMocks, mTrail),
+			bgRules:  true,
+			vars:     tbl,
+		}
+		call := live("GET", "http://"+host+"/artifact-bucket/?list-type=2&project="+liveProj+"&prefix=org.example/checkpoints/"+liveCID+"/", "",
+			map[string]string{"Host": host, "Authorization": liveAuth})
+		got, miss, err := h.learnMatch(ctx, call, db, n, opts)
+		if err != nil {
+			t.Fatalf("learnMatch error: %v", err)
+		}
+		if got != nil || miss == nil || len(base.pooled) != 0 {
+			t.Fatalf("FALSE PASS: value from demoted earlier test T0 was served or learned: got=%v miss=%+v pooled=%+v", got, miss, base.pooled)
+		}
+		if strings.Contains(miss.res.Why, "learn.RawOf") {
+			t.Fatalf("refusal tripped learn.RawOf instead of earlier-test evidence: %q", miss.res.Why)
+		}
+	})
+}
+
+type trailConsumeTrackDb struct {
+	*trailLearnDb
+	markUsed []string
+	deleted  []string
+	updated  []string
+}
+
+func (d *trailConsumeTrackDb) MarkMockAsUsed(m models.Mock) bool {
+	d.markUsed = append(d.markUsed, m.Name)
+	return true
+}
+
+func (d *trailConsumeTrackDb) DeleteFilteredMock(m models.Mock) bool {
+	d.deleted = append(d.deleted, m.Name)
+	return d.trailLearnDb.DeleteFilteredMock(m)
+}
+
+func (d *trailConsumeTrackDb) UpdateUnFilteredMock(old, new *models.Mock) bool {
+	d.updated = append(d.updated, old.Name)
+	return d.trailLearnDb.UpdateUnFilteredMock(old, new)
+}
+
+// TestHTTPTrailingConsecutiveTestsConsumeOwnTrailingMock verifies that once an
+// HTTP trailing worker recording is served and learned on its trailed test,
+// subsequent tests pair and consume their own trailing recordings rather than
+// re-pairing the first test's trailing recording, and that consumeWithInner
+// never takes the reusable MarkMockAsUsed shortcut for a trailing recording.
+func TestHTTPTrailingConsecutiveTestsConsumeOwnTrailingMock(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	const (
+		testA     = "test-create-a"
+		testB     = "test-create-b"
+		senderA   = "mock-sender-a"
+		senderB   = "mock-sender-b"
+		trailA    = "mock-trail-a"
+		trailB    = "mock-trail-b"
+		recCIDA   = "11223344-5566-4778-899a-bbccddeeff01"
+		liveCIDA  = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+		recCIDB   = "99887766-4433-4211-90ab-cdef01234567"
+		liveCIDB  = "f0e1d2c3-b4a5-4987-a654-3210fedcba98"
+		recAuthA  = "Bearer tok-alpha-11111111"
+		liveAuthA = "Bearer tok-gamma-33333333"
+		recAuthB  = "Bearer tok-beta-22222222"
+		liveAuthB = "Bearer tok-delta-44444444"
+		host      = "storage.example.test:9000"
+	)
+
+	makeTrailMock := func(name string, at time.Duration, cid, auth string, cursorSaturate bool) *models.Mock {
+		rawURL := "http://" + host + "/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/" + cid + "/"
+		m := learnRecorded(name, at, "GET", rawURL, "", map[string]string{"Host": host, "Authorization": auth}, `{"ok":true}`)
+		m.Spec.HTTPReq.URLParams = map[string]string{
+			"list-type": "2",
+			"prefix":    "org.example/checkpoints/" + cid + "/",
+		}
+		if cursorSaturate {
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+		} else {
+			m = reusable(m)
+		}
+		return m
+	}
+
+	for _, tc := range []struct {
+		name           string
+		cursorSaturate bool
+	}{
+		{"reusable_session_trailing_mocks", false},
+		{"per_test_cursor_saturate_trailing_mocks", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := learn.NewTracker()
+			tracker.NewSet()
+			ctx := learn.WithTracker(context.Background(), tracker)
+			h, n, opts := learnAmbient()
+
+			mA := learnRecorded(senderA, 1*time.Second, "POST", "http://api.test/clusters", `{"id":"`+recCIDA+`"}`, nil, `{"ok":true}`)
+			mB := learnRecorded(senderB, 5*time.Second, "POST", "http://api.test/clusters", `{"id":"`+recCIDB+`"}`, nil, `{"ok":true}`)
+			mTrailA := makeTrailMock(trailA, 3*time.Second, recCIDA, recAuthA, tc.cursorSaturate)
+			mTrailB := makeTrailMock(trailB, 7*time.Second, recCIDB, recAuthB, tc.cursorSaturate)
+
+			var tbl variables.Table
+			tbl.KeepEnded()
+			tbl.KeepRun()
+
+			// Test A runs and emits its trailing HTTP call.
+			tbl.StartOpeningTest(testA, func() {}, nil, nil, nil)
+			if _, _, _, ok := tbl.BindAll(tbl.Gen(), []variables.Binding{{
+				Name: "cid_a", Value: liveCIDA, Recorded: recCIDA,
+				Mock: "test case " + testA, Place: "body.id", Given: true,
+			}}); !ok {
+				t.Fatal("failed to bind testA Given")
+			}
+			tracker.Begin()
+			dbA := &learnDb{perTest: []*models.Mock{mA}, observe: tracker.ServedMock}
+			if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/clusters", `{"id":"`+liveCIDA+`"}`), dbA, n, opts); err != nil || got == nil {
+				t.Fatalf("testA sender failed: got=%v miss=%+v err=%v", got, miss, err)
+			}
+			tracker.End()
+
+			base := &learnDb{mockMemDb: mockMemDb{mocks: []*models.Mock{mTrailA, mTrailB}}, observe: tracker.ServedMock}
+			tdb := &trailConsumeTrackDb{
+				trailLearnDb: &trailLearnDb{
+					learnDb: base,
+					trails: map[string]learn.Trail{
+						trailA: {Test: testA, Mocks: []string{senderA}},
+						trailB: {Test: testB, Mocks: []string{senderB}},
+					},
+					bgNames:  map[string]bool{trailA: true, trailB: true},
+					allMocks: []*models.Mock{mA, mTrailA, mB, mTrailB},
+					bgRules:  true,
+					vars:     &tbl,
+				},
+			}
+
+			// Test B opens; test A's trailing call lands in test B's window first.
+			tbl.StartOpeningTest(testB, func() {}, nil, nil, nil)
+			if _, _, _, ok := tbl.BindAll(tbl.Gen(), []variables.Binding{{
+				Name: "cid_b", Value: liveCIDB, Recorded: recCIDB,
+				Mock: "test case " + testB, Place: "body.id", Given: true,
+			}}); !ok {
+				t.Fatal("failed to bind testB Given")
+			}
+			tracker.Begin()
+			dbB := &learnDb{perTest: []*models.Mock{mB}, observe: tracker.ServedMock}
+			if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/clusters", `{"id":"`+liveCIDB+`"}`), dbB, n, opts); err != nil || got == nil {
+				t.Fatalf("testB sender failed: got=%v miss=%+v err=%v", got, miss, err)
+			}
+
+			callA := live("GET", "http://"+host+"/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/"+liveCIDA+"/", "",
+				map[string]string{"Host": host, "Authorization": liveAuthA})
+			gotA, missA, err := h.learnMatch(ctx, callA, tdb, n, opts)
+			if err != nil || gotA == nil || gotA.Name != trailA {
+				t.Fatalf("testA trailing call = %v (miss=%+v err=%v); want %s", gotA, missA, err, trailA)
+			}
+			if len(tdb.markUsed) != 0 {
+				t.Fatalf("trailing recording took MarkMockAsUsed shortcut: %v", tdb.markUsed)
+			}
+
+			// Test B's trailing call must pair mock-trail-B (never re-pair mock-trail-A).
+			callB := live("GET", "http://"+host+"/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/"+liveCIDB+"/", "",
+				map[string]string{"Host": host, "Authorization": liveAuthB})
+			gotB, missB, err := h.learnMatch(ctx, callB, tdb, n, opts)
+			if err != nil || gotB == nil || gotB.Name != trailB {
+				t.Fatalf("testB trailing call = %v (miss=%+v err=%v); want %s (must not re-pair %s)", gotB, missB, err, trailB, trailA)
+			}
+			if len(tdb.markUsed) != 0 {
+				t.Fatalf("trailing recordings took MarkMockAsUsed shortcut: %v", tdb.markUsed)
+			}
+		})
+	}
+
+	t.Run("non-trailing cursor-saturate worker mock still uses MarkMockAsUsed", func(t *testing.T) {
+		h := newHTTP()
+		mNonTrail := makeTrailMock("mock-worker-poll", 2*time.Second, recCIDA, recAuthA, true)
+		base := &learnDb{mockMemDb: mockMemDb{mocks: []*models.Mock{mNonTrail}}}
+		tdb := &trailConsumeTrackDb{
+			trailLearnDb: &trailLearnDb{
+				learnDb: base,
+				trails:  map[string]learn.Trail{},
+			},
+		}
+		ctx := context.WithValue(context.Background(), ownedKey{}, func(*models.Mock) bool { return false })
+		if !h.consumeWith(ctx, mNonTrail, tdb, func(*models.MockSpec) {}) {
+			t.Fatal("consumeWith returned false for non-trailing worker mock")
+		}
+		if !slices.Equal(tdb.markUsed, []string{"mock-worker-poll"}) {
+			t.Fatalf("markUsed = %v; want [mock-worker-poll]", tdb.markUsed)
+		}
+	})
+}

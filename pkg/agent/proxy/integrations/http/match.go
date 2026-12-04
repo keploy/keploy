@@ -3030,8 +3030,9 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		// No open test's own (openTestOwner: no test is open, or every test
 		// may be served it): served as a reusable recording is, marked used
 		// and neither consumed nor kept, so whichever call comes next may be
-		// served it too.
-		if !ownedBy(ctx)(matchedMock) {
+		// served it too. A trailing recording is single-consume for its trailed
+		// test, so it skips this shortcut and consumes below.
+		if !ownedBy(ctx)(matchedMock) && integrations.TrailOf(mockDb, matchedMock.Name).Test == "" {
 			return mockDb.MarkMockAsUsed(used)
 		}
 		// The open test's own, matched byte for byte by the exact-body pass,

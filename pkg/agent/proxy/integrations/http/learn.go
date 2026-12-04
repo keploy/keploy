@@ -1035,7 +1035,20 @@ func (h *HTTP) learnReads(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 // whose a recording is, whether a test is open, and which of its own
 // answered.
 func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker) scopeReads {
-	r := scopeReads{open: tracker.Open(), answered: tracker.Answered, answeredMocks: tracker.AnsweredMocks, verify: h.verifying()}
+	var order learn.Order
+	if tracker != nil {
+		order = tracker.Placed().Order
+	}
+	r := scopeReads{
+		open:          tracker.Open(),
+		answered:      tracker.Answered,
+		answeredMocks: tracker.AnsweredMocks,
+		servedInSet: func(m *models.Mock) bool {
+			first, _ := order.Of(m)
+			return first > 0
+		},
+		verify: h.verifying(),
+	}
 	r.owner, _ = mockDb.(integrations.TestOwnership)
 	if integrations.ExactServing(mockDb) {
 		// Under exact serving the store alone says what the open test owns:
@@ -1106,6 +1119,7 @@ func (h *HTTP) learnScopeInFor(mockDb integrations.MockMemDb, snap integrations.
 	if mockDb != nil {
 		trail = func(name string) learn.Trail { return integrations.TrailOf(mockDb, name) }
 	}
+	serveOrder := snap.Learn.Order
 	r := scopeReads{
 		perTest: snap.PerTest, session: snap.Session, open: snap.Open,
 		windows: snap, inFlight: snap, pools: snap,
@@ -1114,6 +1128,10 @@ func (h *HTTP) learnScopeInFor(mockDb integrations.MockMemDb, snap integrations.
 		trail:           trail,
 		answered:        func(name string) bool { return answered[name] != nil },
 		answeredMocks:   func() []*models.Mock { return order },
+		servedInSet: func(m *models.Mock) bool {
+			first, _ := serveOrder.Of(m)
+			return first > 0
+		},
 	}
 	return r.scope(live, liveShape, n, pool)
 }
@@ -1137,9 +1155,12 @@ type scopeReads struct {
 	trail func(name string) learn.Trail
 	// answered reports whether one of the test's own answered a request of
 	// it; answeredMocks are those, as recorded, read after the scope's
-	// mocks.
+	// mocks. servedInSet reports whether a mock was already served earlier in
+	// the set's round (across tests and gaps) so a trailing worker recording
+	// is spent after its first serve and never re-pairs for later tests.
 	answered      func(name string) bool
 	answeredMocks func() []*models.Mock
+	servedInSet   func(m *models.Mock) bool
 	// sieve, when set, shapes only the candidates that may match the live
 	// request exactly and may answer it (learnSieve): the scope is then
 	// exactGroup's and owner's, not learn.Pair's.
@@ -1224,7 +1245,7 @@ func (r scopeReads) candidateOf(m *models.Mock, perTestTier bool, rp httpParts, 
 	// requests (design §5.2), and never paired.
 	own = own && r.open && !m.IsProtocolPhase()
 	trailed := !m.IsProtocolPhase() && r.trail != nil && r.trail(m.Name).Test != ""
-	spent := own && r.answered(m.Name)
+	spent := (own && r.answered(m.Name)) || (trailed && (r.answered(m.Name) || (r.servedInSet != nil && r.servedInSet(m))))
 	c := learn.Candidate{
 		Known:    n.known(m),
 		Pairable: !m.IsProtocolPhase() && (own || trailed || pool && poolsOwn && !r.exactBackground),

@@ -222,7 +222,9 @@ type toldOf struct {
 // ofEarlierTest: e is a place an earlier test of the set left the run
 // (ranCalls): the request leaves of its call that drifted, and nothing else.
 // It has no answer, payload or view to read, which is no fault of keploy's.
-func (e Earlier) ofEarlierTest() bool { return e.Run && !e.StartUp }
+// A trailing call may clear Run on out-of-scope ranCalls entries so they
+// cannot bind variables; Payload.ordered still marks them as ranCalls.
+func (e Earlier) ofEarlierTest() bool { return (e.Run || e.Payload.ordered) && !e.StartUp }
 
 // alwaysEarlier: e is earlier than every call of the test it is read for,
 // whatever its recorded time says: the test case's own request (Given), or a
