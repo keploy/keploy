@@ -131,6 +131,42 @@ func DeclaredClocks(sources []models.DeclaredSource, learned map[string]models.C
 	return out
 }
 
+// WholeDeclaredClockFields returns the body leaf paths explicitly declared as
+// whole-leaf clock reads by sources (models.DeclaredSourceClock with a valid
+// range and neither a word sub-range nor a JWT claim). Both HTTP and Mongo
+// replay adapters use this when checking time-variable coincidence so a
+// word-level or JWT-claim clock rule never unlocks whole-value coincidence.
+func WholeDeclaredClockFields(sources []models.DeclaredSource) map[string]bool {
+	if len(sources) == 0 || models.CheckSources(sources) != nil {
+		return nil
+	}
+	var out map[string]bool
+	for _, s := range sources {
+		if s.Kind != models.DeclaredSourceClock || s.Clock == nil {
+			continue
+		}
+		if !s.Clock.Word.IsZero() || s.Clock.Claim != "" {
+			continue
+		}
+		if _, ok := declaredOffset(*s.Clock); !ok {
+			continue
+		}
+		p, err := variables.Parse(s.Field)
+		if err != nil || p.Part != variables.PartBody {
+			continue
+		}
+		leaf, ok := placeLeafPath(p)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[leaf] = true
+	}
+	return out
+}
+
 // ReplayClocks is the clocks a replay checks in a recording at its body
 // fields: learned, as the learn step stored them (models.MockSpec.Clocks,
 // by leaf path), and, in a recording the background serves (background: a

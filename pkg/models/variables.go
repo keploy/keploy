@@ -2329,6 +2329,14 @@ type VariableBinding struct {
 	// value does not match exactly (learn.HoldsBoundClockForm), never at key
 	// places (_id, url.path) and never under strict times.
 	ClockForm string `json:"clockForm,omitempty" yaml:"clock_form,omitempty"`
+	// TimeByForm marks a binding taken at a proven time place under the T2 time
+	// default (never under mock.times: strict, never at a key place such as _id
+	// or url.path unless explicitly declared by a clock rule, never for a minted
+	// variable or UUID). Two such variables recorded with different timestamps
+	// may coincide on one live value in replay (variables.TwoValues): in T2,
+	// time fields are checked by type and format only and never block on
+	// coincidence.
+	TimeByForm bool `json:"timeByForm,omitempty" yaml:"time_by_form,omitempty"`
 	// Minted is, for a binding of a minted variable, its shape
 	// (MockVariable.Minted): the table binds it only to a value that is
 	// new and keeps that shape (variables.MintedWhy).
