@@ -481,6 +481,9 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 		requestSchema.Body = processUrlencodedBody(resolveItemValues(req.Body.Urlencoded, variables))
 	case "formdata":
 		requestSchema.Form = processFormdataBody(resolveItemValues(req.Body.Formdata, variables))
+		if len(requestSchema.Form) > 0 {
+			setMultipartContentType(requestSchema.Header)
+		}
 	}
 
 	return requestSchema
@@ -513,6 +516,18 @@ func resolveItemValues(items []map[string]interface{}, variables map[string]stri
 		resolved[i] = copied
 	}
 	return resolved
+}
+
+// setMultipartContentType marks a request as form-data. Replay builds the body
+// from the form fields only under this exact header name and value, and adds
+// the boundary itself. Postman usually exports no Content-Type for form-data.
+func setMultipartContentType(headers map[string]string) {
+	for key := range headers {
+		if strings.EqualFold(key, "Content-Type") {
+			delete(headers, key)
+		}
+	}
+	headers["Content-Type"] = "multipart/form-data"
 }
 
 func extractHeaders(headers []map[string]interface{}) map[string]string {
