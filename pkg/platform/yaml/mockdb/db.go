@@ -286,10 +286,60 @@ func mockFileLockKey(path, fileName string, format yaml.Format) string {
 	return fullPath
 }
 
-func getMockFileLock(lockKey string) *sync.RWMutex {
+func mockFileLockIndex(lockKey string) uint32 {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write([]byte(lockKey))
-	return &mockFileLockStripes[hasher.Sum32()%mockFileLockStripeCount]
+	return hasher.Sum32() % mockFileLockStripeCount
+}
+
+func getMockFileLock(lockKey string) *sync.RWMutex {
+	return &mockFileLockStripes[mockFileLockIndex(lockKey)]
+}
+
+// LockSetFiles acquires the exclusive locks guarding the YAML, JSON, and gob
+// mock files of testSetID, returning an unlock function. While held, concurrent
+// InsertMock calls on this MockYaml block until unlock is called so a
+// whole-file rewrite (such as a post-record pass after a drain timeout) cannot
+// race an active writer and lose appended mocks.
+//
+// Callers must not invoke InsertMock or Close on the same MockYaml while
+// holding the returned lock.
+func (ys *MockYaml) LockSetFiles(testSetID string) func() {
+	mockPath := filepath.Join(ys.MockPath, testSetID)
+	mockFileName := ys.MockName
+	if mockFileName == "" {
+		mockFileName = "mocks"
+	}
+	yamlIdx := mockFileLockIndex(mockFileLockKey(mockPath, mockFileName, yaml.FormatYAML))
+	jsonIdx := mockFileLockIndex(mockFileLockKey(mockPath, mockFileName, yaml.FormatJSON))
+	if yamlIdx == jsonIdx {
+		mockFileLockStripes[yamlIdx].Lock()
+	} else if yamlIdx < jsonIdx {
+		mockFileLockStripes[yamlIdx].Lock()
+		mockFileLockStripes[jsonIdx].Lock()
+	} else {
+		mockFileLockStripes[jsonIdx].Lock()
+		mockFileLockStripes[yamlIdx].Lock()
+	}
+	ys.lifecycle() <- struct{}{}
+	ys.gobMu.Lock()
+	// If a stray gob writer reopened mocks.gob after Close, flush and close it
+	// now so the next write after unlock reopens the rewritten file via
+	// gobReopenLocked instead of writing to an unlinked inode.
+	ys.gobFinishFileLocked()
+	return func() {
+		ys.gobMu.Unlock()
+		ys.unlockLifecycle()
+		if yamlIdx == jsonIdx {
+			mockFileLockStripes[yamlIdx].Unlock()
+		} else if yamlIdx < jsonIdx {
+			mockFileLockStripes[jsonIdx].Unlock()
+			mockFileLockStripes[yamlIdx].Unlock()
+		} else {
+			mockFileLockStripes[yamlIdx].Unlock()
+			mockFileLockStripes[jsonIdx].Unlock()
+		}
+	}
 }
 
 // openMockFile opens path, a set's mock file, to write it (OpenMockFile).

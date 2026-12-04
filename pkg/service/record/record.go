@@ -1462,9 +1462,9 @@ func (r *Recorder) afterRecordingCompleteWith(ctx context.Context, testSetID str
 	}()
 	// The recorder ctx is already cancelled on the normal SIGINT stop of an
 	// interactive recording (the teardown defer above runs under a cancelled
-	// ctx); RunAfterRecordingHook gives the hook a context without that
-	// cancellation, and without a deadline: the pass runs in full however
-	// loaded the machine is, and a second interrupt, once offered, stops it.
+	// ctx); RunAfterRecordingHook gives the hook a live context bounded by
+	// DefaultAfterRecordingHookTimeout, and a second interrupt, once offered,
+	// stops it early.
 	if hookErr := RunAfterRecordingHook(ctx, r.logger, r.hooks, &RecordingCompleteContext{
 		TestSetID:     testSetID,
 		Path:          r.config.Path,
@@ -1480,23 +1480,49 @@ func (r *Recorder) afterRecordingCompleteWith(ctx context.Context, testSetID str
 	}
 }
 
+// mockFileLocker is an optional capability on the mock store (implemented by
+// *mockdb.MockYaml) that serializes a set's mock-file appends against a
+// whole-file rewrite during a drain-timeout post-record pass.
+type mockFileLocker interface {
+	LockSetFiles(testSetID string) func()
+}
+
+// hasRecordHooks reports whether non-noop record hooks are registered.
+func hasRecordHooks(h RecordHooks) bool {
+	if h == nil {
+		return false
+	}
+	switch h.(type) {
+	case BaseRecordHooks, *BaseRecordHooks:
+		return false
+	default:
+		return true
+	}
+}
+
 // runEndOfRecordingHooks runs AfterRecordingComplete for sets once writes have
 // settled. When the record drain timed out and non-noop hooks are registered,
-// it flushes the mock store and still runs the post-record pass rather than
-// silently skipping redaction; when the store could not write every mock, the
-// hook is skipped and an error explicitly warns that secrets may remain in the
-// clear.
+// it flushes the mock store and holds each set's mock-file locks across the
+// hook (passing DrainTimedOut=true) so any still-live persist goroutine blocks
+// instead of racing a file rewrite and losing mocks. When the store could not
+// write every mock, the hook is skipped; an error warning about clear secrets
+// is logged only when non-noop hooks are registered.
 func (r *Recorder) runEndOfRecordingHooks(ctx context.Context, sets []string, recordDrainedCleanly, storeWrote bool) {
 	if len(sets) == 0 {
 		return
 	}
 	if !storeWrote {
+		if !hasRecordHooks(r.hooks) {
+			r.logger.Warn("skipping the end-of-recording hook: the mock store could not write every mock, so the mock file is unfinished",
+				zap.String("testSetID", sets[0]))
+			return
+		}
 		r.logger.Error("skipping the end-of-recording hook: the mock store could not write every mock, so post-record passes (including secret redaction) did not run and sensitive values may remain in the clear",
 			zap.String("testSetID", sets[0]))
 		return
 	}
 	if !recordDrainedCleanly {
-		if _, noop := r.hooks.(BaseRecordHooks); noop || r.hooks == nil {
+		if !hasRecordHooks(r.hooks) {
 			r.logger.Warn("skipping the end-of-recording hook: the record drain timed out, so a mock or test-case write may still be in flight; the post-record pass is skipped to avoid racing an unfinished write. The recording itself is saved.",
 				zap.String("testSetID", sets[0]))
 			return
@@ -1511,7 +1537,17 @@ func (r *Recorder) runEndOfRecordingHooks(ctx context.Context, sets []string, re
 		}
 	}
 	for _, id := range sets {
+		var unlock func()
+		if !recordDrainedCleanly {
+			if locker, ok := r.mockDB.(mockFileLocker); ok {
+				unlock = locker.LockSetFiles(id)
+			}
+		}
+		// afterRecordingCompleteWith recovers hook panics, so unlock always runs.
 		r.afterRecordingCompleteWith(ctx, id, !recordDrainedCleanly)
+		if unlock != nil {
+			unlock()
+		}
 	}
 }
 
@@ -2466,18 +2502,14 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			}
 		}
 
-		// End-of-recording hook (issue #1867 Basic-Auth re-key): every test case
-		// and mock is now drained to disk, so a cross-artifact pass can correlate
-		// them. Best-effort — a failure never invalidates the recording.
-		//
-		// Gated on a CLEAN drain. DrainErrGroupStatus reports timedOut when a
-		// persist goroutine ignored cancellation and may still be appending to the
-		// test-set files (the insert goroutines write on persistCtx =
-		// WithoutCancel, so they do NOT stop on the teardown cancel). The hook's
-		// consumer rewrites a whole mock file (read → rewrite → atomic rename), so
-		// a mock appended between its read and its rename would be silently dropped
-		// into a valid-but-short file. Skipping the pass on the timeout path costs
-		// one recording's post-record work; running it risks a truncated mock set.
+		// End-of-recording hook (e.g. Basic-Auth re-key and post-record secret
+		// redaction): runs over each recorded test set once writes have settled.
+		// On a drain timeout when non-noop hooks are registered,
+		// runEndOfRecordingHooks flushes the mock store and holds each set's
+		// mock-file locks across the hook (passing DrainTimedOut=true) so any
+		// still-live persist goroutine cannot race a whole-file rewrite and drop
+		// newly appended mocks. When no hooks are registered or the store could
+		// not write every mock, the pass is skipped.
 		if recordingStarted && newTestSetID != "" {
 			allSets := roll.all()
 			setIDs := make([]string, len(allSets))

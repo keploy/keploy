@@ -631,8 +631,8 @@ type hookSpy struct {
 	calls    []string
 	complete []rec.RecordingCompleteContext
 	// stoppable says, for each AfterRecordingComplete, whether its context
-	// can end (a second interrupt stops the pass through it) and has no
-	// deadline.
+	// can end (a second interrupt stops the pass through it) and carries a
+	// bounded deadline.
 	stoppable []bool
 }
 
@@ -667,7 +667,7 @@ func (h *hookSpy) AfterRecordingComplete(ctx context.Context, info *rec.Recordin
 	defer h.mu.Unlock()
 	h.complete = append(h.complete, *info)
 	_, hasDeadline := ctx.Deadline()
-	h.stoppable = append(h.stoppable, ctx.Done() != nil && !hasDeadline && ctx.Err() == nil)
+	h.stoppable = append(h.stoppable, ctx.Done() != nil && hasDeadline && ctx.Err() == nil)
 	return nil
 }
 
@@ -690,9 +690,9 @@ func TestRecordPassesCasesAndMocksThroughTheHooks(t *testing.T) {
 	require.Less(t, slices.Index(hooks.calls, "before-case set test-1"), slices.Index(hooks.calls, "after-case set test-1"))
 	require.Equal(t, []rec.RecordingCompleteContext{{TestSetID: "set", Path: cfg.Path}}, hooks.complete)
 	// The post-record pass runs as keploy record's does
-	// (rec.RunAfterRecordingHook): live, with no deadline, and under a
-	// context a second interrupt can end, so a long pass can be stopped.
-	require.Equal(t, []bool{true}, hooks.stoppable, "the hook's context is live, has no deadline, and can be ended")
+	// (rec.RunAfterRecordingHook): live, bounded by DefaultAfterRecordingHookTimeout,
+	// and under a context a second interrupt can end, so a long pass can be stopped.
+	require.Equal(t, []bool{true}, hooks.stoppable, "the hook's context is live, has a bounded deadline, and can be ended")
 	_, err := os.Stat(filepath.Join(dir, "set", "mappings.yaml"))
 	require.NoError(t, err, "the hook ran after the mappings were written")
 }

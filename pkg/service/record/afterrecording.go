@@ -66,27 +66,39 @@ func IsRedactionIncomplete(err error) (files []string, ok bool) {
 	return nil, false
 }
 
+// DefaultAfterRecordingHookTimeout bounds RunAfterRecordingHook so a stalled
+// or looping hook cannot block shutdown indefinitely. It is deliberately far
+// longer than the old 30s timeout that cut short legitimate passes on loaded
+// recorders, while still guaranteeing termination.
+const DefaultAfterRecordingHookTimeout = 5 * time.Minute
+
+// afterRecordingHookTimeout is the timeout applied by RunAfterRecordingHook.
+// Tests may override it to verify deadline enforcement without waiting minutes.
+var afterRecordingHookTimeout = DefaultAfterRecordingHookTimeout
+
 // RunAfterRecordingHook runs hooks.AfterRecordingComplete for info, and
-// returns what it returns. keploy record's stop and keploy mock record run
-// the hook through it.
+// returns what it returns. keploy record's stop, keploy mock record, and
+// keploy mock replay --on-miss record run the hook through it.
 //
-// The hook's context keeps ctx's values, but neither its cancellation nor its
-// deadline, and has no deadline of its own: the recorder's context is
-// already cancelled on the normal stop, and the pass must still run, in
-// full. No clock bounds it, so a loaded machine runs the same pass an idle
-// one does; a hook bounds its own work by what it counts. The enterprise
-// Basic-Auth re-key was cut short by a 30 s deadline here on a loaded
-// recorder, and every login it had not re-keyed failed (401) at replay.
+// The hook's context keeps ctx's values, detaches from ctx's cancellation and
+// caller deadline (the recorder's context is already cancelled on the normal
+// stop, and the pass must still run), and applies a generous bounded timeout
+// (DefaultAfterRecordingHookTimeout) so a stalled hook cannot block shutdown
+// forever.
 //
-// So the stop waits for the pass as it waits for its other work that has no
-// fixed bound: every `every` while the hook runs, it says again that the
-// pass is still running (a long pass that says nothing reads as a hang)
-// and, once the run has been interrupted, that another interrupt stops it
-// now (utils.StopNowNotice). That interrupt ends the hook's context, with
-// ErrHookStoppedNow as its cause, and the hook is waited for as it returns:
-// it says what it leaves undone.
+// While the hook runs, every `every` it logs that the pass is still running
+// (a long pass that says nothing reads as a hang) and, once the run has been
+// interrupted, that another interrupt stops it now (utils.StopNowNotice). That
+// interrupt ends the hook's context with ErrHookStoppedNow as its cause, and
+// the hook is waited for as it returns: it says what it leaves undone.
 func RunAfterRecordingHook(ctx context.Context, logger *zap.Logger, hooks RecordHooks, info *RecordingCompleteContext, every time.Duration) error {
-	hookCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	baseCtx := context.WithoutCancel(ctx)
+	if timeout := afterRecordingHookTimeout; timeout > 0 {
+		var cancelTimeout context.CancelFunc
+		baseCtx, cancelTimeout = context.WithTimeout(baseCtx, timeout)
+		defer cancelTimeout()
+	}
+	hookCtx, cancel := context.WithCancelCause(baseCtx)
 	defer cancel(nil)
 	stop := offerToStopTheHook(logger, info.TestSetID, every, cancel)
 	defer stop()

@@ -1,13 +1,21 @@
 package record
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/yaml"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -70,12 +78,13 @@ type ctxEndHooks struct {
 	BaseRecordHooks
 	onCall      func(ctx context.Context)
 	hasDeadline bool
+	deadline    time.Time
 	errAtStart  error
 	causeAtEnd  error
 }
 
 func (h *ctxEndHooks) AfterRecordingComplete(ctx context.Context, _ *RecordingCompleteContext) error {
-	_, h.hasDeadline = ctx.Deadline()
+	h.deadline, h.hasDeadline = ctx.Deadline()
 	h.errAtStart = ctx.Err()
 	if h.onCall != nil {
 		h.onCall(ctx)
@@ -97,24 +106,50 @@ func newHookRecorder(t *testing.T, logger *zap.Logger, h RecordHooks) *Recorder 
 	}
 }
 
-// The end-of-recording hook runs the enterprise Basic-Auth re-key, which
-// bounds itself by the comparisons it counts. A 30 s deadline on its context
-// cut that pass short on a loaded recorder, which left logins redacted and
-// failed them (401) at replay, though an idle machine finished the same
-// pass. The hook's context carries no deadline.
-func TestAfterRecordingComplete_HookContextHasNoDeadline(t *testing.T) {
+// The end-of-recording hook runs with a live context detached from the
+// caller's deadline/cancellation and bounded by DefaultAfterRecordingHookTimeout
+// so a stalled hook cannot block shutdown indefinitely while normal passes
+// have ample headroom.
+func TestAfterRecordingComplete_HookContextHasBoundedDeadline(t *testing.T) {
 	h := &ctxEndHooks{}
 	r := newHookRecorder(t, zap.NewNop(), h)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 
+	before := time.Now()
 	r.afterRecordingComplete(ctx, "test-set-1")
 
-	if h.hasDeadline {
-		t.Fatal("the end-of-recording hook's context has a deadline; a clock must not decide how much of the pass runs")
+	if !h.hasDeadline {
+		t.Fatal("the end-of-recording hook's context must carry a bounded deadline")
+	}
+	remaining := h.deadline.Sub(before)
+	if remaining <= 0 || remaining > DefaultAfterRecordingHookTimeout+time.Second {
+		t.Fatalf("hook deadline offset = %v, want within (0, %v]", remaining, DefaultAfterRecordingHookTimeout)
 	}
 	if h.errAtStart != nil {
 		t.Fatalf("the hook's context had ended before the hook ran: %v", h.errAtStart)
+	}
+}
+
+func TestRunAfterRecordingHook_EnforcesBoundedDeadline(t *testing.T) {
+	old := afterRecordingHookTimeout
+	afterRecordingHookTimeout = 50 * time.Millisecond
+	defer func() { afterRecordingHookTimeout = old }()
+
+	h := &ctxEndHooks{
+		onCall: func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+				t.Error("hook context did not expire at the bounded deadline")
+			}
+		},
+	}
+	r := newHookRecorder(t, zap.NewNop(), h)
+	r.afterRecordingComplete(context.Background(), "test-set-1")
+
+	if !errors.Is(h.causeAtEnd, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded cause, got %v", h.causeAtEnd)
 	}
 }
 
@@ -542,5 +577,169 @@ func TestIsRedactionIncomplete(t *testing.T) {
 	files, ok := IsRedactionIncomplete(wrapped)
 	if !ok || len(files) != 1 || files[0] != "mocks.yaml" {
 		t.Fatalf("typed error: got (%v, %v), want ([mocks.yaml], true)", files, ok)
+	}
+}
+
+func TestRunEndOfRecordingHooks_NoHooksRegisteredLogsNoRedactionError(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		hooks                RecordHooks
+		recordDrainedCleanly bool
+		storeWrote           bool
+	}{
+		{name: "base hooks store failure", hooks: BaseRecordHooks{}, recordDrainedCleanly: true, storeWrote: false},
+		{name: "nil hooks store failure", hooks: nil, recordDrainedCleanly: true, storeWrote: false},
+		{name: "base hooks drain timeout", hooks: BaseRecordHooks{}, recordDrainedCleanly: false, storeWrote: true},
+		{name: "nil hooks drain timeout", hooks: nil, recordDrainedCleanly: false, storeWrote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			r := newHookRecorder(t, zap.New(core), tc.hooks)
+			r.runEndOfRecordingHooks(context.Background(), []string{"test-set-1"}, tc.recordDrainedCleanly, tc.storeWrote)
+
+			if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+				t.Fatalf("expected no error logs when no hooks are registered, got %v", errs)
+			}
+			if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 1 {
+				t.Fatalf("expected 1 warning log, got %v", warns)
+			}
+			if logs.FilterMessageSnippet("secret redaction").Len() != 0 {
+				t.Fatalf("must not log secret redaction message when no hooks are registered, got %v", logs.All())
+			}
+		})
+	}
+}
+
+type rewritingDrainHook struct {
+	BaseRecordHooks
+	ext      string
+	seenInfo []RecordingCompleteContext
+}
+
+func (h *rewritingDrainHook) AfterRecordingComplete(_ context.Context, info *RecordingCompleteContext) error {
+	h.seenInfo = append(h.seenInfo, *info)
+	mockPath := filepath.Join(info.Path, info.TestSetID, "mocks."+h.ext)
+	data, err := os.ReadFile(mockPath)
+	if err != nil {
+		return err
+	}
+	// Simulate a slow rewrite window (read -> process -> temp write -> atomic rename)
+	// so any unsynchronized concurrent writer would lose mocks between read and rename.
+	time.Sleep(15 * time.Millisecond)
+	rewritten := bytes.ReplaceAll(data, []byte("raw-secret-token"), []byte("redacted-secret!"))
+	tmpPath := mockPath + ".rewrite.tmp"
+	if err := os.WriteFile(tmpPath, rewritten, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, mockPath); err != nil {
+		return err
+	}
+	if info.DrainTimedOut {
+		return &RedactionIncompleteError{
+			Err:   errors.New("record drain timed out while writes were still in flight"),
+			Files: []string{mockPath},
+		}
+	}
+	return nil
+}
+
+func TestRunEndOfRecordingHooks_DrainTimeoutConcurrentWritesLoseNoMocks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mockFormat string
+		fileFormat yaml.Format
+		ext        string
+	}{
+		{name: "yaml", mockFormat: "yaml", fileFormat: yaml.FormatYAML, ext: "yaml"},
+		{name: "json", mockFormat: "yaml", fileFormat: yaml.FormatJSON, ext: "json"},
+		{name: "gob", mockFormat: "gob", fileFormat: yaml.FormatYAML, ext: "gob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KEPLOY_MOCK_FORMAT", tc.mockFormat)
+			for round := 0; round < 5; round++ {
+				base := t.TempDir()
+				const set = "drain-race-set"
+				store := mockdb.NewWithFormat(zap.NewNop(), base, "mocks", tc.fileFormat)
+				store.MockFormat = tc.mockFormat
+
+				ctx := context.Background()
+				for i := 0; i < 40; i++ {
+					m := &models.Mock{
+						Version: models.GetVersion(),
+						Kind:    models.HTTP,
+						Spec: models.MockSpec{
+							HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://dep/seed/" + strconv.Itoa(i)},
+							HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"token":"raw-secret-token"}`},
+						},
+					}
+					if err := store.InsertMock(ctx, m, set); err != nil {
+						t.Fatalf("seed insert %d failed: %v", i, err)
+					}
+				}
+
+				core, logs := observer.New(zapcore.WarnLevel)
+				hook := &rewritingDrainHook{ext: tc.ext}
+				r := newHookRecorder(t, zap.New(core), hook)
+				r.config.Path = base
+				r.mockDB = store
+
+				stop := make(chan struct{})
+				done := make(chan int, 1)
+				go func() {
+					n := 0
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							done <- n
+							return
+						default:
+						}
+						m := &models.Mock{
+							Version: models.GetVersion(),
+							Kind:    models.HTTP,
+							Spec: models.MockSpec{
+								HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://dep/late/" + strconv.Itoa(i)},
+								HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"late":` + strconv.Itoa(i) + `}`},
+							},
+						}
+						if err := store.InsertMock(ctx, m, set); err != nil {
+							continue
+						}
+						n++
+						time.Sleep(time.Millisecond)
+					}
+				}()
+
+				time.Sleep(5 * time.Millisecond)
+				r.runEndOfRecordingHooks(ctx, []string{set}, false, true)
+				close(stop)
+				inserted := <-done
+				if err := store.Close(); err != nil {
+					t.Fatalf("final store close failed: %v", err)
+				}
+
+				if len(hook.seenInfo) != 1 || !hook.seenInfo[0].DrainTimedOut {
+					t.Fatalf("round %d: expected hook called once with DrainTimedOut=true, got %+v", round, hook.seenInfo)
+				}
+				entries := logs.FilterMessageSnippet("sensitive values may remain in the clear").All()
+				if len(entries) != 1 || entries[0].Level != zapcore.ErrorLevel {
+					t.Fatalf("round %d: expected 1 incomplete-redaction error log, got %v", round, logs.All())
+				}
+
+				got := 0
+				reader := mockdb.NewWithFormat(zap.NewNop(), base, "mocks", tc.fileFormat)
+				if err := reader.WalkTestSetMocks(ctx, set, func(m *models.Mock, _, _ bool) {
+					if m.Spec.HTTPResp != nil && strings.HasPrefix(m.Spec.HTTPResp.Body, `{"late":`) {
+						got++
+					}
+				}); err != nil {
+					t.Fatalf("round %d (%s): walk mocks failed: %v", round, tc.name, err)
+				}
+				if got < inserted {
+					t.Fatalf("round %d (%s): lost %d mocks during drain-timeout rewrite (inserted=%d, on disk=%d)",
+						round, tc.name, inserted-got, inserted, got)
+				}
+			}
+		})
 	}
 }
