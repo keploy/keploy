@@ -1101,7 +1101,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 				peerAddr = addr.String()
 			}
 			if errors.As(err, &notTLS) && !peek.sawTLSRecord() && !cfg.TLSVerifiedAddrs.Has(peerAddr) {
-				return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: the server did not answer with TLS; to replay this gRPC test over plain HTTP/2 use --base-path http://%s: %w", formatDialedHostPort(authority), err)
+				return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: the server did not answer with TLS; to replay this gRPC test over plain HTTP/2 use --base-path http://%s when the app is already running (keploy then starts no app and mocks no call), or reach the app at localhost when keploy starts it: %w", formatDialedHostPort(authority), err)
 			}
 			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
 		}

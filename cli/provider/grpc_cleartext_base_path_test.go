@@ -284,5 +284,12 @@ func TestKeployTestCLIGRPCCleartextBasePathAndHostWiring(t *testing.T) {
 		if got := gotAuth(); got != "" || len(wire()) != 0 {
 			t.Fatalf("--host %s leaked cleartext: auth=%q wireLen=%d", ip, got, len(wire()))
 		}
+		// This run has a command (-c): a base path would set it aside and mock
+		// nothing, so the refusal also names the way that keeps both.
+		for _, want := range []string{"keploy then starts no app and mocks no call", "reach the app at localhost when keploy starts it"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("the refusal of a run with a command does not say %q: %v", want, err)
+			}
+		}
 	})
 }
