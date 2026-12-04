@@ -81,6 +81,8 @@ type ClientMockStorage struct {
 	// disk, and only under the proven switch (its only readers are proven
 	// paths); nil until noted.
 	dests recordedDests
+	// metrics records per-set residency observability and fail-safe state.
+	metrics *setResidencyMetrics
 }
 
 type Agent struct {
@@ -564,6 +566,11 @@ func (a *Agent) NoteStopBegun(context.Context) error {
 // When this flag is set, connection errors will be logged as debug instead of error.
 func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
 	a.logger.Debug("Setting graceful shutdown flag on proxy")
+	if v, ok := a.clientMocks.Load(uint64(0)); ok {
+		if st, _ := v.(*ClientMockStorage); st != nil && st.metrics != nil {
+			st.metrics.emitSummaryOnce(a.logger, st)
+		}
+	}
 
 	// Defensive: same misuse case as StartIncomingProxy — a manually-wired
 	// Agent that skipped Setup would crash inside the drainer goroutine on
@@ -1519,6 +1526,9 @@ func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStor
 	// Close the superseded generation's on-disk store files (temp-file leak otherwise).
 	if prev, ok := a.clientMocks.Load(uint64(0)); ok {
 		if ps, _ := prev.(*ClientMockStorage); ps != nil {
+			if ps.metrics != nil {
+				ps.metrics.emitSummaryOnce(a.logger, ps)
+			}
 			if ps.diskMocks != nil && ps.diskMocks != storage.diskMocks {
 				_ = ps.diskMocks.Close()
 			}
@@ -1650,12 +1660,17 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	if uint64(total) > math.MaxUint32 {
 		return fmt.Errorf("storemocks stream: a set of %d mocks: a mock's place in the set counts at most %d", total, uint64(math.MaxUint32))
 	}
+	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
 		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
+			d.SetIndexBudget(resBudget.IndexBudgetBytes)
+			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
+				d.SetStartupCacheBudget(capBytes)
+			}
 			disk = d
 		}
 	}
@@ -1665,10 +1680,15 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// decoded in storage.unfiltered forever.
 	var unfilteredDisk *proxyPkg.DiskMocks
 	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit) {
-		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfilteredDiskBudgetBytes)
+		unfMemCap := int64(unfilteredDiskBudgetBytes)
+		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
+			unfMemCap = scaled
+		}
+		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
+			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			unfilteredDisk = ud
 		}
 	}
@@ -1678,6 +1698,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	storage := &ClientMockStorage{
 		diskMocks:      disk,
 		unfilteredDisk: unfilteredDisk,
+		metrics:        newSetResidencyMetrics(resBudget),
 	}
 	if disk == nil {
 		storage.filtered = make([]*models.Mock, 0, presizeCap(header.FilteredCount))
@@ -1917,9 +1938,11 @@ const unfilteredResidentLimit = 1024
 const unfilteredDiskBudgetBytes = 8 << 20
 
 type stagedUnfilteredState struct {
-	valid     bool
-	storageID uint64
-	keptGen   uint64
+	valid        bool
+	storageID    uint64
+	keptGen      uint64
+	unfSensitive bool
+	mapped       bool
 }
 
 type stagedStartupState struct {
@@ -1932,10 +1955,11 @@ type stagedStartupState struct {
 }
 
 type stageRetainPlan struct {
-	retainUnfiltered bool
-	retainStartup    bool
-	stagedUnf        stagedUnfilteredState
-	stagedStartup    stagedStartupState
+	retainUnfiltered        bool
+	retainMappingUnfiltered bool
+	retainStartup           bool
+	stagedUnf               stagedUnfilteredState
+	stagedStartup           stagedStartupState
 }
 
 func (a *Agent) invalidateStagedUnfiltered() {
@@ -1957,10 +1981,22 @@ func (a *Agent) setStagedStartup(s stagedStartupState) {
 	a.stagedUnfMu.Unlock()
 }
 
-func (a *Agent) matchesStagedUnfiltered(storageID, keptGen uint64) bool {
+func (a *Agent) matchesStagedUnfiltered(storageID, keptGen uint64, mapped, unfSensitive bool) bool {
 	a.stagedUnfMu.Lock()
 	defer a.stagedUnfMu.Unlock()
-	return a.stagedUnf.valid && a.stagedUnf.storageID == storageID && a.stagedUnf.keptGen == keptGen
+	if !a.stagedUnf.valid || a.stagedUnf.storageID != storageID || a.stagedUnf.keptGen != keptGen {
+		return false
+	}
+	if !unfSensitive {
+		// When !unfSensitive, BaseTime (timestamp filter) and mapping filter
+		// produce identical chronological order; only S_true Δ T differs, so
+		// one staged pool serves both mapped and empty-mapping/timestamp tests.
+		return !a.stagedUnf.unfSensitive
+	}
+	// On an unfSensitive pool, BaseTime's timestamp filter rewrites Lifetime
+	// and IsFiltered differently; retain only across mapped tests once a
+	// mapping-mode full stage has landed (LoadAll <= 2).
+	return mapped && a.stagedUnf.mapped
 }
 
 func (a *Agent) matchesStagedStartup(storageID, keptGen, diskLoadGen uint64, firstWindowStart time.Time, consumedRewinds uint64) bool {
@@ -2718,6 +2754,23 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 // whatever params' own load reads (mocksForParams). With open, the staging
 // opens a test, whose variables begin with it (OpenTestCase).
 func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) error {
+	stageStart := time.Now()
+	var activeStorage *ClientMockStorage
+	if v, ok := a.clientMocks.Load(uint64(0)); ok {
+		if st, _ := v.(*ClientMockStorage); st != nil {
+			activeStorage = st
+			if st.metrics != nil {
+				st.metrics.checkFailSafe(a.logger, st)
+			}
+		}
+	}
+	retainedUnf := false
+	defer func() {
+		if activeStorage != nil && activeStorage.metrics != nil && !params.AfterTime.Equal(models.BaseTime) {
+			activeStorage.metrics.recordStage(time.Since(stageStart), retainedUnf)
+		}
+	}()
+
 	// The window is opened in one step only through WindowedProxy's staging;
 	// a proxy staged by SetMocks never is.
 	wp, windowed := a.Proxy.(coreAgent.WindowedProxy)
@@ -2729,13 +2782,15 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 		}
 	}
 	retainer, canRetainProxy := a.Proxy.(coreAgent.UnfilteredRetainingWindowedProxy)
+	mappingRetainer, canRetainMappingProxy := a.Proxy.(coreAgent.MappingUnfilteredRetainingWindowedProxy)
 	allowRetainUnf := windowed && canRetainProxy && retainer.CanRetainUnfiltered() &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
+	allowRetainMappingUnf := allowRetainUnf && canRetainMappingProxy && !proxyPkg.MockWindowDisabled()
 	startupRetainer, canRetainStartupProxy := a.Proxy.(coreAgent.StartupRetainingWindowedProxy)
 	allowRetainStartup := windowed && canRetainStartupProxy && perTestLoadMode(params) == loadModeStrictWindow &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
 
-	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetain(ctx, params, allowRetainUnf, allowRetainStartup, alsoLoad...)
+	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetain(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, alsoLoad...)
 	if err != nil {
 		return err
 	}
@@ -2757,6 +2812,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				retainErr = startupRetainer.SetMocksWithWindowRetainingStartup(ctx, filteredMocks, unfilteredMocks, params.AfterTime, params.BeforeTime, plan.retainUnfiltered)
 			}
 			if retainErr == nil {
+				retainedUnf = plan.retainUnfiltered
 				if !plan.retainUnfiltered {
 					a.setStagedUnfiltered(plan.stagedUnf)
 				}
@@ -2772,8 +2828,42 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 			// Retention was invalidated concurrently. The proxy left its trees
 			// untouched; fall back cleanly to a full load and full stage.
+			if activeStorage != nil && activeStorage.metrics != nil {
+				activeStorage.metrics.recordFallbackInvalidated()
+			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
+			if err != nil {
+				return err
+			}
+			a.readKindFromDisk()
+		} else if plan.retainMappingUnfiltered {
+			var retainErr error
+			if open != nil && opensInOneStep {
+				retainErr = mappingRetainer.OpenTestFilteredWithMappingWindow(ctx, filteredMocks, params.MockMapping, params.AfterTime, params.BeforeTime, open.given)
+			} else {
+				retainErr = mappingRetainer.SetFilteredMocksWithMappingWindow(ctx, filteredMocks, params.MockMapping, params.AfterTime, params.BeforeTime)
+			}
+			if retainErr == nil {
+				retainedUnf = true
+				a.setStagedStartup(plan.stagedStartup)
+				return nil
+			}
+			if !errors.Is(retainErr, coreAgent.ErrUnfilteredNotRetained) {
+				if open != nil && opensInOneStep {
+					utils.LogError(a.logger, retainErr, "failed to stage the mapping test case's window on the proxy and begin its variables")
+				} else {
+					utils.LogError(a.logger, retainErr, "failed to set filtered mocks and mapping test window on proxy")
+				}
+				return retainErr
+			}
+			// Retention was invalidated concurrently. The proxy left its trees
+			// untouched; fall back cleanly to a full load and full stage.
+			if activeStorage != nil && activeStorage.metrics != nil {
+				activeStorage.metrics.recordFallbackInvalidated()
+			}
+			a.invalidateStagedUnfiltered()
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -2786,6 +2876,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				retainErr = retainer.SetFilteredMocksWithWindow(ctx, filteredMocks, params.AfterTime, params.BeforeTime)
 			}
 			if retainErr == nil {
+				retainedUnf = true
 				a.setStagedStartup(plan.stagedStartup)
 				return nil
 			}
@@ -2802,7 +2893,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			// CanRetainUnfiltered). The proxy left its trees untouched; fall back
 			// cleanly to loading the unfiltered pool and performing a full stage.
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -2878,11 +2969,11 @@ func (a *Agent) seedConsumedRewinds(params models.MockFilterParams) {
 // alsoLoad names per-test mocks the on-disk store holds to read as well,
 // beside what params' own load reads.
 func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterParams, alsoLoad ...string) ([]*models.Mock, []*models.Mock, error) {
-	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, alsoLoad...)
+	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
 	return filtered, unfiltered, err
 }
 
-func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
+func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
 	// test fires FIRST, so a --test-sets selection, an ignored test or the
@@ -3102,11 +3193,39 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	}
 
 	// Retain the already-staged unfiltered tier in place whenever the unfiltered
-	// pool is window-invariant and unchanged for this test — zero disk decode,
-	// zero copy, and zero unfiltered tree rebuild.
-	retainUnfiltered := allowRetainUnf && !mapped && !unfSensitive &&
-		len(promotedToSession) == 0 && len(replaced) == 0 &&
-		a.matchesStagedUnfiltered(storageID, keptGen)
+	// pool is unchanged for this test — zero disk decode, zero copy, and zero
+	// unfiltered tree rebuild.
+	//
+	// BaseTime staging stays untouched (mapped=false, timestamp filter) so boot
+	// IsFiltered and serving remain identical to today. On !unfSensitive pools
+	// both filters share the exact same chronological order, so every subsequent
+	// test (mapped, empty-mapping, or timestamp) retains the BaseTime pool and
+	// flips only S_true Δ T via updateReplacing (LoadAll <= 1). On unfSensitive
+	// pools, the first mapped test performs one mapping-mode restage and
+	// subsequent mapped tests retain it (LoadAll <= 2).
+	if storage.metrics != nil && unfDisk != nil {
+		storage.metrics.warnAboveBudgetOnce(a.logger, storage)
+	}
+	retainUnfiltered := false
+	retainMappingUnfiltered := false
+	if len(replaced) > 0 && storage.metrics != nil {
+		storage.metrics.recordFallbackReplaced()
+	}
+	if mapped {
+		if allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
+			len(promotedToSession) == 0 && len(replaced) == 0 &&
+			a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive) {
+			retainUnfiltered = true
+			retainMappingUnfiltered = true
+		} else if unfSensitive && !params.AfterTime.Equal(models.BaseTime) && storage.metrics != nil &&
+			!a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive) {
+			storage.metrics.recordFallbackUnfSensitive()
+		}
+	} else {
+		retainUnfiltered = allowRetainUnf && !unfSensitive &&
+			len(promotedToSession) == 0 && len(replaced) == 0 &&
+			a.matchesStagedUnfiltered(storageID, keptGen, false, false)
+	}
 
 	var unfilteredMocks []*models.Mock
 	var stagedSnap stagedUnfilteredState
@@ -3160,12 +3279,24 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		if len(replaced) > 0 {
 			unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
 		}
-		if !mapped && !unfSensitive && len(promotedToSession) == 0 && len(replaced) == 0 &&
+		if len(promotedToSession) == 0 && len(replaced) == 0 &&
 			!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
-			stagedSnap = stagedUnfilteredState{
-				valid:     true,
-				storageID: storageID,
-				keptGen:   keptGen,
+			if mapped {
+				stagedSnap = stagedUnfilteredState{
+					valid:        true,
+					storageID:    storageID,
+					keptGen:      keptGen,
+					unfSensitive: unfSensitive,
+					mapped:       true,
+				}
+			} else if !unfSensitive {
+				stagedSnap = stagedUnfilteredState{
+					valid:        true,
+					storageID:    storageID,
+					keptGen:      keptGen,
+					unfSensitive: false,
+					mapped:       false,
+				}
 			}
 		}
 	}
@@ -3218,10 +3349,11 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	}
 
 	return filteredMocks, unfilteredMocks, stageRetainPlan{
-		retainUnfiltered: retainUnfiltered,
-		retainStartup:    retainStartup,
-		stagedUnf:        stagedSnap,
-		stagedStartup:    stagedStartupSnap,
+		retainUnfiltered:        retainUnfiltered,
+		retainMappingUnfiltered: retainMappingUnfiltered,
+		retainStartup:           retainStartup,
+		stagedUnf:               stagedSnap,
+		stagedStartup:           stagedStartupSnap,
 	}, nil
 }
 

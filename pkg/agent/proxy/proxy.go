@@ -5234,6 +5234,61 @@ func (p *Proxy) OpenTestFilteredWithWindow(ctx context.Context, filtered []*mode
 	return nil
 }
 
+// SetFilteredMocksWithMappingWindow stages a mapping-mode test window while
+// retaining the already-staged unfiltered tier in place and updating only
+// TestModeInfo.IsFiltered for names leaving or joining mockMapping.
+// Satisfies agent.MappingUnfilteredRetainingWindowedProxy.
+func (p *Proxy) SetFilteredMocksWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time) error {
+	m := p.getMockManager()
+	if m == nil {
+		return agent.ErrUnfilteredNotRetained
+	}
+	if !p.stageRetaining(m, "mocksWindowFilteredMapping", func(mm *MockManager) bool {
+		return mm.SetFilteredMocksWithMappingWindow(filtered, mockMapping, start, end)
+	}) {
+		return agent.ErrUnfilteredNotRetained
+	}
+	p.deriveMysqlPorts(filtered, nil, p.seededDestinations())
+	recorded.add(filtered, nil)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
+// OpenTestFilteredWithMappingWindow stages a mapping-mode test window while
+// retaining the already-staged unfiltered tier (updating only IsFiltered for
+// names leaving or joining mockMapping) and begins its variables in one step.
+// Satisfies agent.MappingUnfilteredRetainingWindowedProxy.
+func (p *Proxy) OpenTestFilteredWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time, given []models.VariableBinding) error {
+	m := p.getMockManager()
+	if m == nil {
+		if len(given) > 0 {
+			return errNoMockManager
+		}
+		return agent.ErrUnfilteredNotRetained
+	}
+	if !p.stageRetaining(m, "", func(mm *MockManager) bool {
+		return mm.OpenTestFilteredWithMappingWindow(filtered, mockMapping, start, end, given)
+	}) {
+		return agent.ErrUnfilteredNotRetained
+	}
+	p.deriveMysqlPorts(filtered, nil, p.seededDestinations())
+	recorded.add(filtered, nil)
+	p.dnsCache.Purge()
+	if start.Equal(models.BaseTime) && p.missCutPending.CompareAndSwap(true, false) {
+		p.cutMissesAtSetStart(ctx)
+	}
+	if p.asyncEngine != nil && opensTestWindow(start) {
+		p.asyncEngine.AdvanceWindow()
+	}
+	return nil
+}
+
 // CanRetainStartup reports whether the proxy's mock manager holds an intact
 // startup band for firstWindowStart that can be retained across per-test
 // window updates without multi-worker instance managers active.

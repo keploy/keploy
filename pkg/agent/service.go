@@ -1566,6 +1566,17 @@ type UnfilteredRetainingWindowedProxy interface {
 	CanRetainUnfiltered() bool
 }
 
+// MappingUnfilteredRetainingWindowedProxy is an optional extension of
+// UnfilteredRetainingWindowedProxy for mapping-mode (pass-2) replay. It retains
+// the already-staged unfiltered tier across tests and updates TestModeInfo.IsFiltered
+// only for names leaving or joining mockMapping in O(|prev|+|next|), avoiding
+// per-test LoadAll, whole-pool sorting, and unfiltered tree rebuilds.
+type MappingUnfilteredRetainingWindowedProxy interface {
+	UnfilteredRetainingWindowedProxy
+	SetFilteredMocksWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time) error
+	OpenTestFilteredWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time, given []models.VariableBinding) error
+}
+
 // ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods
 // when the proxy cannot safely retain its already-staged startup tier under
 // its staging lock (for example, a set boundary, cutoff change, or worker
