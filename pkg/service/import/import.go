@@ -146,12 +146,41 @@ func (pi *PostmanImporter) extractGlobalVariables(variables []map[string]interfa
 		globalVariables[key] = value
 	}
 
-	// Resolve variable dependencies
-	for key, value := range globalVariables {
-		globalVariables[key] = replaceTemplateVars(value, globalVariables)
+	return resolveGlobalVariables(globalVariables)
+}
+
+// resolveGlobalVariables expands {{name}} references until the values stop
+// changing. One pass is not enough: a chain a -> b -> c -> d resolves fully
+// only when the map happens to be walked in dependency order, and Go
+// randomises that order, so the same collection imported to different tests
+// from one run to the next.
+//
+// Each pass reads the values left by the previous one, so the result does not
+// depend on iteration order. A cycle never reaches a fixed point; the loop is
+// bounded by the number of variables and stops with the reference left as
+// written instead of spinning.
+func resolveGlobalVariables(vars map[string]string) map[string]string {
+	out := make(map[string]string, len(vars))
+	for key, value := range vars {
+		out[key] = value
 	}
 
-	return globalVariables
+	for pass := 0; pass <= len(out); pass++ {
+		changed := false
+		next := make(map[string]string, len(out))
+		for key, value := range out {
+			expanded := replaceTemplateVars(value, out)
+			if expanded != value {
+				changed = true
+			}
+			next[key] = expanded
+		}
+		out = next
+		if !changed {
+			break
+		}
+	}
+	return out
 }
 
 func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (models.HTTPResp, error) {
