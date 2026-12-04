@@ -1450,9 +1450,13 @@ func (r *Recorder) SetConsole(w io.Writer) { r.console = w }
 // hook does data-driven work (the Basic-Auth re-key), so a panic is plausible;
 // recover, log, and let teardown continue.
 func (r *Recorder) afterRecordingComplete(ctx context.Context, testSetID string) {
+	r.afterRecordingCompleteWith(ctx, testSetID, false)
+}
+
+func (r *Recorder) afterRecordingCompleteWith(ctx context.Context, testSetID string, drainTimedOut bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			r.logger.Error("AfterRecordingComplete hook panicked; recording is saved but the post-record pass did not finish. Check your RecordHooks implementation.",
+			r.logger.Error("AfterRecordingComplete hook panicked; recording is saved but the post-record pass did not finish and sensitive values may remain in the clear. Check your RecordHooks implementation.",
 				zap.Any("panic", rec), zap.String("testSetID", testSetID))
 		}
 	}()
@@ -1462,11 +1466,52 @@ func (r *Recorder) afterRecordingComplete(ctx context.Context, testSetID string)
 	// cancellation, and without a deadline: the pass runs in full however
 	// loaded the machine is, and a second interrupt, once offered, stops it.
 	if hookErr := RunAfterRecordingHook(ctx, r.logger, r.hooks, &RecordingCompleteContext{
-		TestSetID: testSetID,
-		Path:      r.config.Path,
+		TestSetID:     testSetID,
+		Path:          r.config.Path,
+		DrainTimedOut: drainTimedOut,
 	}, r.noticeEvery()); hookErr != nil {
+		if files, incomplete := IsRedactionIncomplete(hookErr); incomplete {
+			r.logger.Error("post-record redaction did not complete; sensitive values may remain in the clear in the saved recording",
+				zap.Error(hookErr), zap.String("testSetID", testSetID), zap.Strings("files", files))
+			return
+		}
 		r.logger.Error("AfterRecordingComplete hook failed; recording is saved but a post-record pass may be incomplete. Check your RecordHooks implementation.",
 			zap.Error(hookErr), zap.String("testSetID", testSetID))
+	}
+}
+
+// runEndOfRecordingHooks runs AfterRecordingComplete for sets once writes have
+// settled. When the record drain timed out and non-noop hooks are registered,
+// it flushes the mock store and still runs the post-record pass rather than
+// silently skipping redaction; when the store could not write every mock, the
+// hook is skipped and an error explicitly warns that secrets may remain in the
+// clear.
+func (r *Recorder) runEndOfRecordingHooks(ctx context.Context, sets []string, recordDrainedCleanly, storeWrote bool) {
+	if len(sets) == 0 {
+		return
+	}
+	if !storeWrote {
+		r.logger.Error("skipping the end-of-recording hook: the mock store could not write every mock, so post-record passes (including secret redaction) did not run and sensitive values may remain in the clear",
+			zap.String("testSetID", sets[0]))
+		return
+	}
+	if !recordDrainedCleanly {
+		if _, noop := r.hooks.(BaseRecordHooks); noop || r.hooks == nil {
+			r.logger.Warn("skipping the end-of-recording hook: the record drain timed out, so a mock or test-case write may still be in flight; the post-record pass is skipped to avoid racing an unfinished write. The recording itself is saved.",
+				zap.String("testSetID", sets[0]))
+			return
+		}
+		r.logger.Warn("the record drain timed out; flushing in-flight mock store writes before running the post-record pass so redaction is not silently skipped",
+			zap.String("testSetID", sets[0]))
+		if err := r.closeMockStore(r.mockDB, drainProgressEvery); err != nil {
+			r.mocksNotWritten(err)
+			r.logger.Error("skipping the end-of-recording hook after drain timeout: the mock store could not finish writing mocks, so post-record redaction did not run and sensitive values may remain in the clear",
+				zap.Error(err), zap.String("testSetID", sets[0]))
+			return
+		}
+	}
+	for _, id := range sets {
+		r.afterRecordingCompleteWith(ctx, id, !recordDrainedCleanly)
 	}
 }
 
@@ -2434,18 +2479,12 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		// into a valid-but-short file. Skipping the pass on the timeout path costs
 		// one recording's post-record work; running it risks a truncated mock set.
 		if recordingStarted && newTestSetID != "" {
-			switch {
-			case !recordDrainedCleanly:
-				r.logger.Warn("skipping the end-of-recording hook: the record drain timed out, so a mock or test-case write may still be in flight; the post-record pass is skipped to avoid racing an unfinished write. The recording itself is saved.",
-					zap.String("testSetID", newTestSetID))
-			case !storeWrote:
-				r.logger.Warn("skipping the end-of-recording hook: the mock store could not write every mock, so the mock file is unfinished",
-					zap.String("testSetID", newTestSetID))
-			default:
-				for _, s := range roll.all() {
-					r.afterRecordingComplete(ctx, s.id)
-				}
+			allSets := roll.all()
+			setIDs := make([]string, len(allSets))
+			for i, s := range allSets {
+				setIDs[i] = s.id
 			}
+			r.runEndOfRecordingHooks(ctx, setIDs, recordDrainedCleanly, storeWrote)
 		}
 
 		// Deferred-orphan revoke: a test case whose owned mock was lost after it

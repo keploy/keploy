@@ -429,3 +429,118 @@ func TestAfterRecordingComplete_HookContextKeepsTheRecordersValues(t *testing.T)
 		t.Fatalf("the hook's context carries %v for the recorder's key, want the recorder's value", h.got)
 	}
 }
+
+type redactionIncompleteHooks struct {
+	BaseRecordHooks
+	err      error
+	seenInfo []RecordingCompleteContext
+}
+
+func (h *redactionIncompleteHooks) AfterRecordingComplete(_ context.Context, info *RecordingCompleteContext) error {
+	h.seenInfo = append(h.seenInfo, *info)
+	return h.err
+}
+
+func TestAfterRecordingComplete_RedactionIncompleteLogsFilesAndClearWarning(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := &redactionIncompleteHooks{
+		err: &RedactionIncompleteError{
+			Err:   errors.New("decode failed on doc 3"),
+			Files: []string{"test-set-1/mocks.yaml", "test-set-1/tests/test-1.yaml"},
+		},
+	}
+	r := newHookRecorder(t, zap.New(core), h)
+
+	r.runEndOfRecordingHooks(context.Background(), []string{"test-set-1"}, true, true)
+
+	entries := logs.FilterMessageSnippet("sensitive values may remain in the clear").All()
+	if len(entries) != 1 || entries[0].Level != zapcore.ErrorLevel {
+		t.Fatalf("expected 1 error log warning about clear secrets, got %v", logs.All())
+	}
+	files, ok := entries[0].ContextMap()["files"].([]interface{})
+	if !ok || len(files) != 2 || files[0] != "test-set-1/mocks.yaml" || files[1] != "test-set-1/tests/test-1.yaml" {
+		t.Fatalf("expected affected files in error log, got %#v", entries[0].ContextMap()["files"])
+	}
+}
+
+func TestRunEndOfRecordingHooks_DrainTimeoutFlushesAndRunsHooks(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := &redactionIncompleteHooks{}
+	store := &closingMockDB{}
+	r := newHookRecorder(t, zap.New(core), h)
+	r.mockDB = store
+
+	// When drain times out and non-noop hooks are registered, the store must be
+	// flushed/closed and the hook must still run (with DrainTimedOut=true)
+	// rather than silently skipping redaction.
+	r.runEndOfRecordingHooks(context.Background(), []string{"test-set-1", "test-set-2"}, false, true)
+
+	if store.closes != 1 {
+		t.Fatalf("expected mock store to be flushed/closed once before post-record hook, got %d", store.closes)
+	}
+	if len(h.seenInfo) != 2 {
+		t.Fatalf("expected hook to run for both sets on drain timeout, got %d calls: %+v", len(h.seenInfo), h.seenInfo)
+	}
+	for _, info := range h.seenInfo {
+		if !info.DrainTimedOut {
+			t.Errorf("expected DrainTimedOut=true for %+v", info)
+		}
+	}
+	if logs.FilterMessageSnippet("flushing in-flight mock store writes").Len() != 1 {
+		t.Fatalf("expected drain-timeout flush warning, got %v", logs.All())
+	}
+}
+
+func TestRunEndOfRecordingHooks_DrainTimeoutCloseFailureWarnsClearSecrets(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := &redactionIncompleteHooks{}
+	store := &closingMockDB{closeErr: errors.New("flush failed")}
+	r := newHookRecorder(t, zap.New(core), h)
+	r.mockDB = store
+
+	r.runEndOfRecordingHooks(context.Background(), []string{"test-set-1"}, false, true)
+
+	if len(h.seenInfo) != 0 {
+		t.Fatalf("expected hook not to run when flush failed, got %+v", h.seenInfo)
+	}
+	entries := logs.FilterMessageSnippet("sensitive values may remain in the clear").All()
+	if len(entries) != 1 || entries[0].Level != zapcore.ErrorLevel {
+		t.Fatalf("expected 1 error log warning about clear secrets, got %v", logs.All())
+	}
+}
+
+func TestRunEndOfRecordingHooks_StoreWriteFailureSkipsHookAndWarnsClearSecrets(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	h := &redactionIncompleteHooks{}
+	r := newHookRecorder(t, zap.New(core), h)
+
+	r.runEndOfRecordingHooks(context.Background(), []string{"test-set-1"}, true, false)
+
+	if len(h.seenInfo) != 0 {
+		t.Fatalf("expected hook not to run when store could not write every mock, got %+v", h.seenInfo)
+	}
+	entries := logs.FilterMessageSnippet("sensitive values may remain in the clear").All()
+	if len(entries) != 1 || entries[0].Level != zapcore.ErrorLevel {
+		t.Fatalf("expected 1 error log warning about clear secrets, got %v", logs.All())
+	}
+}
+
+func TestIsRedactionIncomplete(t *testing.T) {
+	if _, ok := IsRedactionIncomplete(nil); ok {
+		t.Fatal("nil error must not be incomplete")
+	}
+	if _, ok := IsRedactionIncomplete(errors.New("other")); ok {
+		t.Fatal("unrelated error must not be incomplete")
+	}
+	if files, ok := IsRedactionIncomplete(ErrRedactionIncomplete); !ok || len(files) != 0 {
+		t.Fatalf("sentinel error: got (%v, %v), want (nil, true)", files, ok)
+	}
+	wrapped := &RedactionIncompleteError{Err: errors.New("boom"), Files: []string{"mocks.yaml"}}
+	if !errors.Is(wrapped, ErrRedactionIncomplete) {
+		t.Fatal("RedactionIncompleteError must match errors.Is(_, ErrRedactionIncomplete)")
+	}
+	files, ok := IsRedactionIncomplete(wrapped)
+	if !ok || len(files) != 1 || files[0] != "mocks.yaml" {
+		t.Fatalf("typed error: got (%v, %v), want ([mocks.yaml], true)", files, ok)
+	}
+}

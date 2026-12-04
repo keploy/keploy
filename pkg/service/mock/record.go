@@ -971,13 +971,26 @@ func (m *mockService) Record(ctx context.Context) error {
 		}
 	}
 
+	var hookErr error
 	if keep {
 		if err := rec.RunAfterRecordingHook(persistCtx, m.logger, m.hooks, &rec.RecordingCompleteContext{TestSetID: name, Path: m.config.Path}, mockDrainNotice); err != nil {
-			m.logger.Warn("AfterRecordingComplete hook failed", zap.Error(err), zap.String("mock-set", name))
+			hookErr = err
+			if files, incomplete := rec.IsRedactionIncomplete(err); incomplete {
+				m.logger.Error("post-record redaction did not complete; sensitive values may remain in the clear and the mock set will not be published",
+					zap.Error(err), zap.String("mock-set", name), zap.Strings("files", files))
+			} else {
+				m.logger.Warn("AfterRecordingComplete hook failed; skipping publish of mock set", zap.Error(err), zap.String("mock-set", name))
+			}
 		}
 	}
 
 	// 10. Publish the set to the store (registry upload in enterprise; no-op on files).
+	if hookErr != nil {
+		if _, incomplete := rec.IsRedactionIncomplete(hookErr); incomplete {
+			// Fail closed: never publish a recording whose post-record redaction did not complete.
+			return hookErr
+		}
+	}
 	if !runnerPassed(appErr) {
 		if keep {
 			// Under the proven switch: judging commits it test by test.
@@ -985,8 +998,10 @@ func (m *mockService) Record(ctx context.Context) error {
 		} else {
 			m.logger.Warn("tests failed; the recording was not kept or published, and the previous recording is left as it was", zap.String("mock-set", name))
 		}
-	} else if err := m.store.Push(persistCtx, name); err != nil {
-		m.logger.Warn("failed to publish mock set to the store", zap.String("mock-set", name), zap.Error(err))
+	} else if hookErr == nil {
+		if err := m.store.Push(persistCtx, name); err != nil {
+			m.logger.Warn("failed to publish mock set to the store", zap.String("mock-set", name), zap.Error(err))
+		}
 	}
 
 	m.logger.Info("recorded mocks", zap.Int("mocks", mockCount), zap.String("mock-set", name))

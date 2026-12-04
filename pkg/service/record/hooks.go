@@ -51,6 +51,9 @@ type MockContext struct {
 type RecordingCompleteContext struct {
 	TestSetID string
 	Path      string // keploy base path; the test set lives at <Path>/<TestSetID>
+	// DrainTimedOut is true when the recorder's persist drain timed out before
+	// this hook ran (in-flight store writes were flushed before invoking it).
+	DrainTimedOut bool
 }
 
 // RecordHooks allows enterprise (or any consumer) to inject behaviour into the

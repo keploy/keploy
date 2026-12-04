@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"go.keploy.io/server/v3/utils"
@@ -13,6 +14,57 @@ import (
 // with when the user stops the pass at the interrupt it offered to stop at
 // (RunAfterRecordingHook).
 var ErrHookStoppedNow = errors.New("the user stopped the post-record pass at a second interrupt")
+
+// ErrRedactionIncomplete is returned (directly or wrapped, for example in
+// *RedactionIncompleteError) by AfterRecordingComplete when post-record
+// redaction did not finish and sensitive values may remain in the clear on
+// disk. Callers must fail closed: never publish the recording and log clearly
+// that secrets may remain in the clear along with any affected files.
+var ErrRedactionIncomplete = errors.New("post-record redaction did not complete; sensitive values may remain in the clear")
+
+// RedactionIncompleteError signals that an end-of-recording redaction pass did
+// not finish and names the files that may still hold unredacted values.
+type RedactionIncompleteError struct {
+	Err   error
+	Files []string
+}
+
+func (e *RedactionIncompleteError) Error() string {
+	if e == nil {
+		return ErrRedactionIncomplete.Error()
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", ErrRedactionIncomplete.Error(), e.Err)
+	}
+	return ErrRedactionIncomplete.Error()
+}
+
+func (e *RedactionIncompleteError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	if e.Err != nil {
+		return []error{ErrRedactionIncomplete, e.Err}
+	}
+	return []error{ErrRedactionIncomplete}
+}
+
+// IsRedactionIncomplete reports whether err signals incomplete post-record
+// redaction and returns any affected file paths carried by a
+// *RedactionIncompleteError.
+func IsRedactionIncomplete(err error) (files []string, ok bool) {
+	if err == nil {
+		return nil, false
+	}
+	var inc *RedactionIncompleteError
+	if errors.As(err, &inc) {
+		return inc.Files, true
+	}
+	if errors.Is(err, ErrRedactionIncomplete) {
+		return nil, true
+	}
+	return nil, false
+}
 
 // RunAfterRecordingHook runs hooks.AfterRecordingComplete for info, and
 // returns what it returns. keploy record's stop and keploy mock record run
