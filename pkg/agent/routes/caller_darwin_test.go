@@ -4,6 +4,7 @@ package routes
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -75,18 +76,57 @@ func TestTCPOwnerReadsOnlyTCPSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	child, local := holdConnFrom(t, ln.Addr().String())
-	s, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	self := netip.MustParseAddrPort(local)
 	peer := netip.MustParseAddrPort(ln.Addr().String())
-	decoy, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(self), net.UDPAddrFromAddrPort(peer))
-	if err != nil {
-		t.Fatalf("binding the UDP decoy to %s -> %s: %v", self, peer, err)
+
+	// TCP and UDP ports are separate namespaces: the child's ephemeral TCP
+	// port may already be bound in UDP by another process on the host. Retry
+	// while keeping colliding TCP connections open so the kernel allocates a
+	// distinct ephemeral port on each attempt, then close the discarded ones
+	// before inspecting the socket tables.
+	var (
+		child     *exec.Cmd
+		self      netip.AddrPort
+		decoy     *net.UDPConn
+		discarded []func()
+	)
+	stopDiscarded := func() {
+		for _, fn := range discarded {
+			fn()
+		}
+		discarded = nil
 	}
+	defer stopDiscarded()
+
+	const maxAttempts = 16
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		c, local, stopChild := startHoldConnFrom(t, ln.Addr().String())
+		s, err := ln.Accept()
+		if err != nil {
+			stopChild()
+			t.Fatal(err)
+		}
+		cand := netip.MustParseAddrPort(local)
+		u, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(cand), net.UDPAddrFromAddrPort(peer))
+		if err != nil {
+			if errors.Is(err, syscall.EADDRINUSE) && attempt+1 < maxAttempts {
+				discarded = append(discarded, func() {
+					_ = s.Close()
+					stopChild()
+				})
+				continue
+			}
+			_ = s.Close()
+			stopChild()
+			t.Fatalf("binding the UDP decoy to %s -> %s: %v", cand, peer, err)
+		}
+		t.Cleanup(func() {
+			_ = s.Close()
+			stopChild()
+		})
+		child, self, decoy = c, cand, u
+		break
+	}
+	stopDiscarded()
 	defer func() { _ = decoy.Close() }()
 	pid, err := tcpOwner(self, peer)
 	if err != nil || pid != child.Process.Pid {
@@ -156,10 +196,10 @@ func TestTCPOwnerNamesTheParentOfAChildHoldingACopy(t *testing.T) {
 	}
 }
 
-// holdConnFrom starts this test binary again as a child that dials addr and
-// holds the connection; it returns the child and the connection's local
-// address. The child and its process group die in cleanup.
-func holdConnFrom(t *testing.T, addr string) (*exec.Cmd, string) {
+// startHoldConnFrom starts this test binary again as a child that dials addr
+// and holds the connection; it returns the child, the connection's local
+// address, and a stop function that kills the child and its process group.
+func startHoldConnFrom(t *testing.T, addr string) (*exec.Cmd, string, func()) {
 	t.Helper()
 	c := exec.Command(os.Args[0], "-test.run=^$")
 	c.Env = append(os.Environ(), envHoldConnTo+"="+addr)
@@ -170,21 +210,24 @@ func holdConnFrom(t *testing.T, addr string) (*exec.Cmd, string) {
 	}
 	stdout, err := c.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		t.Fatal(err)
 	}
 	if err := c.Start(); err != nil {
+		_ = stdin.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	stop := func() {
 		_ = stdin.Close()
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 		_ = c.Wait()
-	})
+	}
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil {
+		stop()
 		t.Fatalf("the holding child said nothing: %v", err)
 	}
-	return c, strings.TrimSpace(line)
+	return c, strings.TrimSpace(line), stop
 }
 
 // While a posix_spawn anywhere on the machine is held in the kernel, the
