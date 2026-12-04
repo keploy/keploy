@@ -3067,6 +3067,11 @@ func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrat
 			spec.SetLearned(mergeVariables(spec.Learned(), p.vars), mergeBinds(spec.LearnedBinds(), p.binds))
 		}
 	})
+	if claimed && served != nil && !served.HasSpilledResponse() {
+		if t := variableTable(mockDb); t != nil {
+			t.NoteServedSpec(served.Name, &served.Spec)
+		}
+	}
 	return served, claimed, "", nil
 }
 

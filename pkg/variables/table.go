@@ -105,9 +105,12 @@ type Table struct {
 	// minted uuid4 or uuid4-base64 bind cannot reuse a prior test's given id.
 	givenUUIDs map[string]Binding
 	// notedMocks remembers mock names whose response spec has already been
-	// scanned by NoteServedSpec in this run so repeated serves of reusable or
-	// startup mocks do not re-scan large payloads.
+	// scanned by NoteServedSpec in the current set (setGen) so repeated serves
+	// of reusable or startup mocks do not re-scan large payloads. Keying the
+	// write on setGen prevents a late NoteServedSpec from a previous set from
+	// poisoning the memo after NewSet().
 	notedMocks map[string]struct{}
+	setGen     uint64
 }
 
 // endedScope is an ended scope's own bindings (Own as it ended), by name,
@@ -346,7 +349,7 @@ func (t *Table) NoteServedUUIDBytes(mockName string, raw []byte) {
 	t.recordServedCanonical(mockName, []string{canon})
 }
 
-func (t *Table) specAlreadyNoted(mockName string) bool {
+func (t *Table) specAlreadyNoted(mockName string) (uint64, bool) {
 	from := t.lock()
 	defer t.unlock(from)
 	keep := t
@@ -354,20 +357,22 @@ func (t *Table) specAlreadyNoted(mockName string) bool {
 		keep = from
 	}
 	_, done := keep.notedMocks[mockName]
-	return done
+	return keep.setGen, done
 }
 
-func (t *Table) markSpecNoted(mockName string, found []string) {
+func (t *Table) markSpecNoted(setGen uint64, mockName string, found []string) {
 	from := t.lock()
 	defer t.unlock(from)
 	keep := t
 	if from != nil {
 		keep = from
 	}
-	if keep.notedMocks == nil {
-		keep.notedMocks = map[string]struct{}{}
+	if keep.setGen == setGen {
+		if keep.notedMocks == nil {
+			keep.notedMocks = map[string]struct{}{}
+		}
+		keep.notedMocks[mockName] = struct{}{}
 	}
-	keep.notedMocks[mockName] = struct{}{}
 	if len(found) == 0 {
 		return
 	}
@@ -763,8 +768,11 @@ func TwoValues(held, b Binding) bool {
 	if held.Given || held.Name == b.Name {
 		return false
 	}
-	if held.Value == b.Value {
-		if held.Recorded == b.Recorded || sameClockRead(held, b) {
+	uuidCompare := isUUIDv4Format(held.Format) || isUUIDv4Format(b.Format)
+	sameLive := held.Value == b.Value || (uuidCompare && sameMintedValue(held.Value, b.Value))
+	if sameLive {
+		sameRecorded := held.Recorded == b.Recorded || (uuidCompare && sameMintedValue(held.Recorded, b.Recorded))
+		if sameRecorded || sameClockRead(held, b) {
 			return false
 		}
 		if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
@@ -799,31 +807,41 @@ func collapsedUUID(held, b Binding) bool {
 }
 
 func uuidCollapsedWithWord(whole, word Binding) bool {
-	if whole.Format != models.VariableFormatUUID4 || whole.WordRun != "" || !models.IsUUIDv4(whole.Value) || !models.IsUUIDv4(whole.Recorded) {
+	if !isUUIDv4Format(whole.Format) || whole.WordRun != "" {
+		return false
+	}
+	canonLive, okLive := models.CanonicalUUIDv4(whole.Value)
+	canonRec, okRec := models.CanonicalUUIDv4(whole.Recorded)
+	if !okLive || !okRec {
 		return false
 	}
 	if word.WordRun == "" && !strings.Contains(word.Place, "#") {
 		return false
 	}
-	lw := strings.Split(whole.Value, wordRunSep)
-	rw := strings.Split(whole.Recorded, wordRunSep)
+	lw := strings.Split(canonLive, wordRunSep)
+	rw := strings.Split(canonRec, wordRunSep)
 	if len(lw) != 5 || len(rw) != 5 {
 		return false
 	}
+	wordNorm := word
+	if word.WordRun != "" {
+		wordNorm.WordRun = strings.ToLower(word.WordRun)
+		wordNorm.WordRunRecorded = strings.ToLower(word.WordRunRecorded)
+	}
 	for k := 0; k < 5; k++ {
-		if word.Value != lw[k] || word.Recorded == rw[k] {
+		if !strings.EqualFold(word.Value, lw[k]) || strings.EqualFold(word.Recorded, rw[k]) {
 			continue
 		}
 		proj := Binding{
 			Name:            whole.Name,
 			Value:           lw[k],
 			Recorded:        rw[k],
-			WordRun:         whole.Value,
-			WordRunRecorded: whole.Recorded,
+			WordRun:         canonLive,
+			WordRunRecorded: canonRec,
 			WordRunAt:       k,
 		}
 		if word.WordRun != "" && provenswitch.On() {
-			if !chanceInRuns(word, proj) {
+			if !chanceInRuns(wordNorm, proj) {
 				return true
 			}
 			continue
@@ -1392,6 +1410,7 @@ func (t *Table) newSet() {
 	t.began, t.test = false, ""
 	t.gen++
 	t.scope++
+	t.setGen++
 }
 
 // SetBound is what a table had bound as its set ended (NewSetKeeping), as

@@ -62,8 +62,10 @@ const VariableSourceDeclared = "declared"
 // VariableFormatUUID4 marks a MockVariable learned whole as a freshly minted
 // RFC 4122 version-4 UUID at its first outgoing appearance (without a
 // keploy.yml minted rule): replay binds it only to a fresh v4 UUID that is
-// neither its recorded value, a test given, an id served earlier by the replay,
-// nor any value previously minted in the run.
+// neither its recorded value, a test given, an id served earlier by the replay
+// (scanned across dashed, 32-hex, percent-escaped, JSON unicode-escaped,
+// BSON $binary subtype 03/04, JWT claim, and bounded raw 16-byte binary
+// payloads), nor any value previously minted in the run.
 const VariableFormatUUID4 = "uuid4"
 
 // VariableFormatUUID4Base64 marks a MockVariable learned whole as a freshly
@@ -154,45 +156,79 @@ func CanonicalUUIDv4(s string) (string, bool) {
 	return "", false
 }
 
-// ExtractUUIDv4s scans text for RFC 4122 v4 UUIDs — dashed literals (any case,
-// including inside percent-escaped URLs/links such as %2F<id> or %3D<id>) and
-// MongoDB Extended JSON $binary subtype "04" UUIDs — returning each unique UUID
-// in its canonical lowercase dashed form. Returns nil with no heap allocations
-// when text holds no v4 UUID.
+// ScanUUIDv4s scans text for RFC 4122 v4 UUIDs across dashed literals (any
+// case, including behind up to two levels of %HH percent-escapes or JSON
+// \uXXXX escape boundaries), 32-hex dashless literals (including Postgres \x
+// bytea text), MongoDB Extended JSON $binary subtype "03"/"3"/"04"/"4"
+// objects (v1 and v2, including Python/C#/Java legacy subtype 03 byte orders),
+// and base64url-encoded JWT header/payload claims, invoking emit with each
+// canonical lowercase 8-4-4-4-12 UUID until emit returns false. Does not
+// deduplicate; callers that want unique values deduplicate in emit.
+func ScanUUIDv4s(text string, emit func(string) bool) {
+	if len(text) < 24 {
+		return
+	}
+	if !scanUUIDv4sNoJWT(text, emit) {
+		return
+	}
+	if strings.Contains(text, "eyJ") {
+		scanJWTUUIDv4s(text, emit)
+	}
+}
+
+func scanUUIDv4sNoJWT(text string, emit func(string) bool) bool {
+	if !scanDashedUUIDv4s(text, emit) {
+		return false
+	}
+	if !scanDashlessUUIDv4s(text, emit) {
+		return false
+	}
+	if strings.IndexByte(text, '%') >= 0 {
+		if !scanPercentEscapedUUIDv4s(text, emit) {
+			return false
+		}
+	}
+	if strings.Contains(text, "$binary") {
+		if !scanBSONBinaryUUIDv4s(text, emit) {
+			return false
+		}
+	}
+	return true
+}
+
+// ExtractUUIDv4s scans text with ScanUUIDv4s and returns each unique RFC 4122
+// v4 UUID in its canonical lowercase dashed form. Returns nil with no heap
+// allocations when text holds no v4 UUID.
 func ExtractUUIDv4s(text string) []string {
 	if len(text) < 24 {
 		return nil
 	}
 	var found []string
-	add := func(canon string) {
-		if !slices.Contains(found, canon) {
+	var seen map[string]struct{}
+	ScanUUIDv4s(text, func(canon string) bool {
+		switch len(found) {
+		case 0:
+			found = append(found, canon)
+		case 1:
+			if found[0] == canon {
+				return true
+			}
+			seen = map[string]struct{}{found[0]: {}, canon: {}}
+			found = append(found, canon)
+		default:
+			if _, ok := seen[canon]; ok {
+				return true
+			}
+			seen[canon] = struct{}{}
 			found = append(found, canon)
 		}
-	}
-	scanDashedUUIDv4s(text, add)
-	if strings.IndexByte(text, '%') >= 0 {
-		cur := text
-		for pass := 0; pass < 2; pass++ {
-			dec, changed := percentDecodeBytes(cur)
-			if !changed {
-				break
-			}
-			scanDashedUUIDv4s(dec, add)
-			cur = dec
-			if strings.IndexByte(cur, '%') < 0 {
-				break
-			}
-		}
-	}
-	if strings.Contains(text, "$binary") {
-		scanBSONBinaryUUIDv4s(text, add)
-	}
+		return true
+	})
 	return found
 }
 
 // ContainsUUIDv4 reports whether text holds want (a dashed or base64 RFC 4122
-// v4 UUID, in any case) as a dashed literal (including behind percent-escapes)
-// or as a MongoDB Extended JSON $binary subtype "04" UUID.
+// v4 UUID, in any case) in any encoding recognized by ScanUUIDv4s.
 func ContainsUUIDv4(text, want string) bool {
 	if len(text) < 24 {
 		return false
@@ -202,38 +238,33 @@ func ContainsUUIDv4(text, want string) bool {
 		return false
 	}
 	matched := false
-	check := func(found string) {
+	ScanUUIDv4s(text, func(found string) bool {
 		if found == canon {
 			matched = true
+			return false
 		}
-	}
-	if hasDashedUUIDv4(text, canon) {
 		return true
-	}
-	if strings.IndexByte(text, '%') >= 0 {
-		cur := text
-		for pass := 0; pass < 2; pass++ {
-			dec, changed := percentDecodeBytes(cur)
-			if !changed {
-				break
-			}
-			if hasDashedUUIDv4(dec, canon) {
-				return true
-			}
-			cur = dec
-			if strings.IndexByte(cur, '%') < 0 {
-				break
-			}
-		}
-	}
-	if strings.Contains(text, "$binary") {
-		scanBSONBinaryUUIDv4s(text, check)
-	}
+	})
 	return matched
 }
 
-func isASCIIHexByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+var asciiHexTable = [256]bool{
+	'0': true, '1': true, '2': true, '3': true, '4': true,
+	'5': true, '6': true, '7': true, '8': true, '9': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true,
+}
+
+// isUUIDLeftBoundary reports whether index i in text begins on a non-hex
+// boundary, treating a Go encoding/json \uXXXX escape (such as \u003e for '>')
+// immediately preceding i as a boundary rather than a hex digit of the UUID.
+func isUUIDLeftBoundary(text string, i int) bool {
+	if i == 0 || !asciiHexTable[text[i-1]] {
+		return true
+	}
+	return i >= 6 && text[i-6] == '\\' && text[i-5] == 'u' &&
+		asciiHexTable[text[i-4]] && asciiHexTable[text[i-3]] &&
+		asciiHexTable[text[i-2]] && asciiHexTable[text[i-1]]
 }
 
 func asciiHexVal(c byte) (byte, bool) {
@@ -249,65 +280,188 @@ func asciiHexVal(c byte) (byte, bool) {
 	}
 }
 
-func scanDashedUUIDv4s(text string, emit func(string)) {
+func scanDashedUUIDv4s(text string, emit func(string) bool) bool {
 	n := len(text)
 	for pos := 0; pos+36 <= n; {
 		rel := strings.IndexByte(text[pos+8:n-27], '-')
 		if rel < 0 {
-			return
+			return true
 		}
 		i := pos + rel
 		if text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
 			pos = i + 1
 			continue
 		}
-		if i > 0 && isASCIIHexByte(text[i-1]) {
+		if !isUUIDLeftBoundary(text, i) {
 			pos = i + 1
 			continue
 		}
-		if i+36 < n && isASCIIHexByte(text[i+36]) {
+		if i+36 < n && asciiHexTable[text[i+36]] {
 			pos = i + 1
 			continue
 		}
 		cand := text[i : i+36]
 		if IsUUIDv4(cand) {
-			emit(strings.ToLower(cand))
+			if !emit(strings.ToLower(cand)) {
+				return false
+			}
 			pos = i + 36
 			continue
 		}
 		pos = i + 1
 	}
+	return true
 }
 
-func hasDashedUUIDv4(text, wantLower string) bool {
-	n := len(text)
-	if n < 36 || len(wantLower) != 36 {
+func isDashlessUUIDv4(s string) bool {
+	if len(s) != 32 || s[12] != '4' {
 		return false
 	}
-	for pos := 0; pos+36 <= n; {
-		rel := strings.IndexByte(text[pos+8:n-27], '-')
+	switch s[16] {
+	case '8', '9', 'a', 'b', 'A', 'B':
+		return true
+	default:
+		return false
+	}
+}
+
+func formatDashlessUUIDv4(s string) string {
+	var buf [36]byte
+	di := 0
+	for i := 0; i < 32; i++ {
+		if i == 8 || i == 12 || i == 16 || i == 20 {
+			buf[di] = '-'
+			di++
+		}
+		c := s[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		buf[di] = c
+		di++
+	}
+	return string(buf[:])
+}
+
+func scanDashlessUUIDv4s(text string, emit func(string) bool) bool {
+	n := len(text)
+	for pos := 0; pos+32 <= n; {
+		k := pos + 31
+		for k >= pos && asciiHexTable[text[k]] {
+			k--
+		}
+		if k >= pos {
+			pos = k + 1
+			continue
+		}
+		if pos+32 < n && asciiHexTable[text[pos+32]] {
+			if pos >= 2 && text[pos-2] == '\\' && text[pos-1] == 'u' {
+				pos += 4
+				continue
+			}
+			end := pos + 33
+			for end < n && asciiHexTable[text[end]] {
+				end++
+			}
+			pos = end + 1
+			continue
+		}
+		if isUUIDLeftBoundary(text, pos) && isDashlessUUIDv4(text[pos:pos+32]) {
+			if !emit(formatDashlessUUIDv4(text[pos : pos+32])) {
+				return false
+			}
+		}
+		pos += 33
+	}
+	return true
+}
+
+// scanPercentEscapedUUIDv4s decodes bounded local windows around valid %HH
+// escapes (up to 2 passes) rather than copying the entire input string, so a
+// 64 MiB body containing a handful of escapes allocates only a few hundred
+// bytes while still uncovering single- and double-encoded UUID links.
+func scanPercentEscapedUUIDv4s(text string, emit func(string) bool) bool {
+	const (
+		ctxBefore    = 64
+		ctxAfter     = 128
+		maxChunkSize = 64 * 1024
+	)
+	n := len(text)
+	pos := 0
+	for pos < n {
+		rel := strings.IndexByte(text[pos:], '%')
 		if rel < 0 {
-			return false
-		}
-		i := pos + rel
-		if text[i+13] != '-' || text[i+14] != '4' || text[i+18] != '-' || text[i+23] != '-' {
-			pos = i + 1
-			continue
-		}
-		if i > 0 && isASCIIHexByte(text[i-1]) {
-			pos = i + 1
-			continue
-		}
-		if i+36 < n && isASCIIHexByte(text[i+36]) {
-			pos = i + 1
-			continue
-		}
-		if strings.EqualFold(text[i:i+36], wantLower) {
 			return true
 		}
-		pos = i + 1
+		p := pos + rel
+		if p+2 >= n || !asciiHexTable[text[p+1]] || !asciiHexTable[text[p+2]] {
+			pos = p + 1
+			continue
+		}
+		winStart := p - ctxBefore
+		if winStart < 0 {
+			winStart = 0
+		}
+		winEnd := p + ctxAfter
+		if winEnd > n {
+			winEnd = n
+		}
+		scanFrom := p + 3
+		for scanFrom < winEnd {
+			nextRel := strings.IndexByte(text[scanFrom:winEnd], '%')
+			if nextRel < 0 {
+				break
+			}
+			np := scanFrom + nextRel
+			if np+2 < n && asciiHexTable[text[np+1]] && asciiHexTable[text[np+2]] {
+				ext := np + ctxAfter
+				if ext > n {
+					ext = n
+				}
+				if ext-winStart > maxChunkSize {
+					winEnd = winStart + maxChunkSize
+					break
+				}
+				if ext > winEnd {
+					winEnd = ext
+				}
+				scanFrom = np + 3
+			} else {
+				scanFrom = np + 1
+			}
+		}
+		cur := text[winStart:winEnd]
+		for pass := 0; pass < 2; pass++ {
+			dec, changed := percentDecodeBytes(cur)
+			if !changed {
+				break
+			}
+			if !scanDashedUUIDv4s(dec, emit) {
+				return false
+			}
+			if !scanDashlessUUIDv4s(dec, emit) {
+				return false
+			}
+			cur = dec
+			if strings.IndexByte(cur, '%') < 0 {
+				break
+			}
+		}
+		if winEnd == n {
+			return true
+		}
+		// Keep overlap when a dense escape run hit maxChunkSize so a UUID
+		// straddling the chunk boundary is scanned in the next chunk.
+		if winEnd-winStart >= maxChunkSize {
+			pos = winEnd - ctxAfter
+			if pos <= p {
+				pos = winEnd
+			}
+		} else {
+			pos = winEnd
+		}
 	}
-	return false
+	return true
 }
 
 // percentDecodeBytes decodes valid %HH hex escapes in s without failing on
@@ -342,16 +496,16 @@ func percentDecodeBytes(s string) (string, bool) {
 }
 
 // scanBSONBinaryUUIDv4s extracts RFC 4122 v4 UUIDs from MongoDB Extended JSON
-// $binary subtype "04" / "4" objects in both v2
+// $binary subtype "03"/"3"/"04"/"4" objects in both v2
 // ({"$binary":{"base64":"...","subType":"04"}}) and legacy v1
 // ({"$binary":"...","$type":"04"}) spellings.
-func scanBSONBinaryUUIDv4s(text string, emit func(string)) {
+func scanBSONBinaryUUIDv4s(text string, emit func(string) bool) bool {
 	const marker = `"$binary"`
 	offset := 0
 	for {
 		rel := strings.Index(text[offset:], marker)
 		if rel < 0 {
-			return
+			return true
 		}
 		pos := offset + rel
 		offset = pos + len(marker)
@@ -392,13 +546,119 @@ func scanBSONBinaryUUIDv4s(text string, emit func(string)) {
 		default:
 			continue
 		}
-		if subType != "04" && subType != "4" {
-			continue
-		}
-		if canon, ok := CanonicalUUIDv4(b64); ok {
-			emit(canon)
+		if !emitBSONBinaryUUIDv4(b64, subType, emit) {
+			return false
 		}
 	}
+}
+
+func emitBSONBinaryUUIDv4(b64, subType string, emit func(string) bool) bool {
+	if len(b64) != 24 {
+		return true
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) != 16 {
+		return true
+	}
+	switch subType {
+	case "04", "4":
+		if canon, ok := FormatUUIDv4Bytes(raw); ok {
+			return emit(canon)
+		}
+	case "03", "3":
+		// Legacy BSON UUID subtype 03 uses standard (Python legacy),
+		// little-endian first-3-fields (C#/.NET legacy), or reversed 8-byte
+		// halves (Java legacy) byte order; emit each valid RFC 4122 v4 reading.
+		if canon, ok := FormatUUIDv4Bytes(raw); ok {
+			if !emit(canon) {
+				return false
+			}
+		}
+		var cs [16]byte
+		cs[0], cs[1], cs[2], cs[3] = raw[3], raw[2], raw[1], raw[0]
+		cs[4], cs[5] = raw[5], raw[4]
+		cs[6], cs[7] = raw[7], raw[6]
+		copy(cs[8:], raw[8:])
+		if canon, ok := FormatUUIDv4Bytes(cs[:]); ok {
+			if !emit(canon) {
+				return false
+			}
+		}
+		var jv [16]byte
+		for i := 0; i < 8; i++ {
+			jv[i] = raw[7-i]
+			jv[8+i] = raw[15-i]
+		}
+		if canon, ok := FormatUUIDv4Bytes(jv[:]); ok {
+			if !emit(canon) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isBase64URLByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '='
+}
+
+// scanJWTUUIDv4s finds eyJ-prefixed JWT tokens (header.payload[.sig]) and scans
+// their base64url-decoded header and payload segments for RFC 4122 v4 UUIDs.
+func scanJWTUUIDv4s(text string, emit func(string) bool) bool {
+	const (
+		maxHeaderLen  = 4096
+		maxPayloadLen = 16 * 1024
+	)
+	n := len(text)
+	for offset := 0; offset < n; {
+		rel := strings.Index(text[offset:], "eyJ")
+		if rel < 0 {
+			return true
+		}
+		start := offset + rel
+		offset = start + 3
+		// Read header segment up to first '.'.
+		i := start + 3
+		lim := min(n, start+maxHeaderLen)
+		for i < lim && isBase64URLByte(text[i]) {
+			i++
+		}
+		if i >= n || text[i] != '.' || i == start+3 {
+			continue
+		}
+		hdr := text[start:i]
+		// Read payload segment after first '.'.
+		pStart := i + 1
+		j := pStart
+		pLim := min(n, pStart+maxPayloadLen)
+		for j < pLim && isBase64URLByte(text[j]) {
+			j++
+		}
+		if j-pStart < 16 {
+			continue
+		}
+		// Require a third-part delimiter '.' (standard JWS) or JSON payload
+		// starting with "eyJ".
+		payload := text[pStart:j]
+		if (j >= n || text[j] != '.') && !strings.HasPrefix(payload, "eyJ") {
+			continue
+		}
+		for _, seg := range [2]string{payload, hdr} {
+			seg = strings.TrimRight(seg, "=")
+			if len(seg) < 16 {
+				continue
+			}
+			dec, err := base64.RawURLEncoding.DecodeString(seg)
+			if err != nil || len(dec) < 24 {
+				continue
+			}
+			if !scanUUIDv4sNoJWT(string(dec), emit) {
+				return false
+			}
+		}
+		offset = j
+	}
+	return true
 }
 
 func skipJSONSpace(s string, i int) int {

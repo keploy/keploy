@@ -4021,9 +4021,6 @@ func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tie
 		return m.exactConsumeAt(mk, evicts, g, tier, observe) != exactRefused
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, tier, observe); handled {
-		if ok {
-			m.noteServedMock(mk)
-		}
 		return ok
 	}
 	if g.checks() {
@@ -4409,9 +4406,6 @@ func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuar
 		tell = func() { m.observeServedCopy(mock, g.flight()) }
 	}
 	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, func() bool { return tier(mock) }, tell); handled {
-		if ok && observe {
-			m.noteServedMock(&mock)
-		}
 		return ok
 	}
 	if g.checks() {

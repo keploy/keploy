@@ -529,6 +529,7 @@ func (m *MockManager) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
 		return nil, false
 	}
 	m.recordReadThroughHit(mk, true)
+	m.noteServedMock(served)
 	return served, true
 }
 
@@ -578,7 +579,6 @@ func (m *MockManager) recordReadThroughHit(mk *models.Mock, observe bool) {
 	}, mk.TestModeInfo.StagedSet)
 	if observe {
 		m.observeServed(mk, nil)
-		m.noteServedMock(mk)
 	}
 }
 

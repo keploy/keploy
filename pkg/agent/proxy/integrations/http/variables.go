@@ -1723,6 +1723,9 @@ func (h *HTTP) serveVariablesBy(hit *varHit, mockDb integrations.MockMemDb, cons
 	if !consume(hit.mock) {
 		return nil, nil, true, nil
 	}
+	if rendered != nil && !rendered.HasSpilledResponse() {
+		hit.table.NoteServedSpec(rendered.Name, &rendered.Spec)
+	}
 	return rendered, nil, false, nil
 }
 
