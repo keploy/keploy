@@ -421,3 +421,273 @@ func TestMergeVariableNeverPromotesDeclared(t *testing.T) {
 		t.Fatalf("MergeVariable(declared, declared) lost Source: %+v", bothDecl)
 	}
 }
+
+func TestMergeVariable_PreservesFormatMintedAndStripsBindFromUse(t *testing.T) {
+	uuidRec := "11111111-2222-4333-8444-555555555555"
+	minted := &models.MintedShape{Rule: "app-id", MintedForm: models.MintedForm{MinLen: 36, MaxLen: 36}}
+	bareBind := models.MockVariable{
+		Recorded: uuidRec,
+		Bind:     "body.appId",
+		Use:      []string{"body.appId", "body.delta.appId"},
+		ByForm:   map[string]models.ClockOffset{"body.appId": {Res: time.Second}, "body.delta.appId": {Res: time.Second}},
+	}
+	strictBind := models.MockVariable{
+		Recorded: uuidRec,
+		Bind:     "body.appId",
+		Format:   models.VariableFormatUUID4,
+		Minted:   minted,
+	}
+	useOnly := models.MockVariable{
+		Recorded: uuidRec,
+		Use:      []string{"body.appId", "body.extra"},
+		ByForm:   map[string]models.ClockOffset{"body.appId": {Res: time.Second}},
+	}
+
+	// Both bind orderings preserve Format and strip Bind from Use/ByForm;
+	// Minted stays with the first bind (matching models.MergeVariables).
+	for i, pair := range [][2]models.MockVariable{{bareBind, strictBind}, {strictBind, bareBind}} {
+		got := MergeVariable(pair[0], pair[1])
+		if got.Format != models.VariableFormatUUID4 {
+			t.Fatalf("case %d: MergeVariable lost Format: %+v", i, got)
+		}
+		if i == 0 && got.Minted != nil {
+			t.Fatalf("case 0: bareBind first should keep nil Minted: %+v", got.Minted)
+		}
+		if i == 1 && (got.Minted == nil || got.Minted.Rule != "app-id") {
+			t.Fatalf("case 1: strictBind first lost Minted: %+v", got)
+		}
+		if i == 1 && got.Minted == minted {
+			t.Fatalf("case 1: MergeVariable(strictBind, bareBind) aliased Minted pointer instead of cloning")
+		}
+		if !reflect.DeepEqual(got.Use, []string{"body.delta.appId"}) {
+			t.Fatalf("case %d: MergeVariable Use = %v; want [body.delta.appId] (Bind must not remain in Use)", i, got.Use)
+		}
+		if _, hasBind := got.ByForm["body.appId"]; hasBind {
+			t.Fatalf("case %d: MergeVariable kept Bind place in ByForm: %+v", i, got.ByForm)
+		}
+		if _, hasOther := got.ByForm["body.delta.appId"]; !hasOther {
+			t.Fatalf("case %d: MergeVariable dropped non-Bind ByForm entry: %+v", i, got.ByForm)
+		}
+	}
+
+	// Use-only merged with strict bind clones Minted, preserves Format, and strips Bind from Use/ByForm.
+	got := MergeVariable(useOnly, strictBind)
+	if got.Bind != "body.appId" || got.Format != models.VariableFormatUUID4 || got.Minted == nil || got.Minted.Rule != "app-id" {
+		t.Fatalf("MergeVariable(useOnly, strictBind) = %+v; want Bind, Format, and Minted", got)
+	}
+	if got.Minted == minted {
+		t.Fatalf("MergeVariable(useOnly, strictBind) aliased Minted pointer instead of cloning")
+	}
+	if !reflect.DeepEqual(got.Use, []string{"body.extra"}) {
+		t.Fatalf("MergeVariable(useOnly, strictBind) Use = %v; want [body.extra]", got.Use)
+	}
+	if len(got.ByForm) != 0 {
+		t.Fatalf("MergeVariable(useOnly, strictBind) ByForm = %+v; want empty", got.ByForm)
+	}
+}
+
+func TestRunTakesPlaces_UnifiesCompetingRunsPreservesFormatAndAvoidsBindUseOverlap(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	const uuidRec = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	// Scenario 1: TestB binds own uuid4 variable `appId` at mock-0 (Format: uuid4)
+	// and uses it at mock-1. TestC binds `run-z` at mock-0 (bare Format: "") and
+	// TestE binds `run-a` at mock-1 (bare Format: "").
+	// RunTakesPlaces must:
+	//  - unify `run-z` and `run-a` into `run-a` across ALL states (including TestC),
+	//  - preserve Format: uuid4 on mock-0 after FoldLearned+MergeLearned regardless of map order,
+	//  - leave zero Bind/Use overlap on mock-1 (Bind: path1, Use: nil),
+	//  - leave exactly ONE variable (`run-a`) at mock-0.
+	states := map[string]models.MockState{
+		"mock-0": {
+			Name: "mock-0",
+			Variables: models.MockVariables{
+				"appId": {Recorded: uuidRec, Bind: "body.appId", Format: models.VariableFormatUUID4},
+			},
+		},
+		"mock-1": {
+			Name: "mock-1",
+			Variables: models.MockVariables{
+				"appId": {Recorded: uuidRec, Use: []string{"path1"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-0": {"appId": {Recorded: uuidRec, Bind: "body.appId", Format: models.VariableFormatUUID4}},
+			},
+		},
+		"mock-2": {
+			Name: "mock-2",
+			Variables: models.MockVariables{
+				"run-z": {Recorded: uuidRec, Use: []string{"path2"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-0": {"run-z": {Recorded: uuidRec, Bind: "body.appId"}},
+			},
+		},
+		"mock-3": {
+			Name: "mock-3",
+			Variables: models.MockVariables{
+				"run-a": {Recorded: uuidRec, Use: []string{"path3"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-1": {"run-a": {Recorded: uuidRec, Bind: "path1"}},
+			},
+		},
+	}
+	owner := map[string]string{
+		"mock-0": "TestB",
+		"mock-1": "TestB",
+		"mock-2": "TestC",
+		"mock-3": "TestE",
+	}
+	testOf := func(m string) string { return owner[m] }
+
+	for iter := 0; iter < 20; iter++ {
+		out, taken := RunTakesPlaces(states, testOf)
+		wantTaken := []Taken{{Test: "TestB", Own: "appId", Run: "run-a", Mock: "mock-1", Place: "path1"}}
+		if !reflect.DeepEqual(taken, wantTaken) {
+			t.Fatalf("iter %d: taken = %+v; want %+v", iter, taken, wantTaken)
+		}
+		// TestC's mock-2 must also be unified from run-z to run-a so mock-0 never gets two variables.
+		if _, stale := out["mock-2"].Variables["run-z"]; stale {
+			t.Fatalf("iter %d: mock-2 still references stale run-z: %+v", iter, out["mock-2"].Variables)
+		}
+		if _, ok := out["mock-2"].Variables["run-a"]; !ok {
+			t.Fatalf("iter %d: mock-2 missing unified run-a: %+v", iter, out["mock-2"].Variables)
+		}
+		withLearning, binds := FoldLearned(out)
+		m0 := &models.Mock{Name: "mock-0"}
+		_ = MergeLearned(m0, withLearning["mock-0"], binds["mock-0"])
+		if len(m0.Spec.Variables) != 1 {
+			t.Fatalf("iter %d: mock-0 has %d variables (%+v); want 1 unified run-a", iter, len(m0.Spec.Variables), m0.Spec.Variables)
+		}
+		v0, ok := m0.Spec.Variables["run-a"]
+		if !ok || v0.Bind != "body.appId" || v0.Format != models.VariableFormatUUID4 {
+			t.Fatalf("iter %d: mock-0 run-a = %+v; want Bind=body.appId Format=%q", iter, v0, models.VariableFormatUUID4)
+		}
+		m1 := &models.Mock{Name: "mock-1"}
+		_ = MergeLearned(m1, withLearning["mock-1"], binds["mock-1"])
+		v1, ok := m1.Spec.Variables["run-a"]
+		if !ok || v1.Bind != "path1" || len(v1.Use) != 0 {
+			t.Fatalf("iter %d: mock-1 run-a = %+v; want Bind=path1 and empty Use (no Bind/Use overlap)", iter, v1)
+		}
+	}
+
+	// Scenario 2: Two competing run-* binds at the SAME place with no test-own
+	// variable are deterministically unified to the lesser run-* name, and
+	// declared variables at the same place are never renamed or promoted.
+	samePlace := map[string]models.MockState{
+		"mock-0": {
+			Name: "mock-0",
+			Variables: models.MockVariables{
+				"declVar": {Recorded: uuidRec, Bind: "body.appId", Source: models.VariableSourceDeclared},
+			},
+		},
+		"mock-1": {
+			Name: "mock-1",
+			Variables: models.MockVariables{
+				"run-z": {Recorded: uuidRec, Use: []string{"p1"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-0": {"run-z": {Recorded: uuidRec, Bind: "body.appId"}},
+			},
+		},
+		"mock-2": {
+			Name: "mock-2",
+			Variables: models.MockVariables{
+				"run-b": {Recorded: uuidRec, Use: []string{"p2"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-0": {"run-b": {Recorded: uuidRec, Bind: "body.appId"}},
+			},
+		},
+	}
+	sameOwner := map[string]string{"mock-0": "TestA", "mock-1": "TestB", "mock-2": "TestC"}
+	for iter := 0; iter < 20; iter++ {
+		out, taken := RunTakesPlaces(samePlace, func(m string) string { return sameOwner[m] })
+		if len(taken) != 0 {
+			t.Fatalf("iter %d: declared var was wrongly taken: %+v", iter, taken)
+		}
+		if _, ok := out["mock-0"].Variables["declVar"]; !ok {
+			t.Fatalf("iter %d: declared var was renamed/dropped: %+v", iter, out["mock-0"].Variables)
+		}
+		if _, stale := out["mock-1"].Variables["run-z"]; stale {
+			t.Fatalf("iter %d: competing run-z not unified to run-b: %+v", iter, out["mock-1"])
+		}
+		if _, binds := FoldLearned(out); len(binds["mock-0"]) != 1 || binds["mock-0"]["run-b"].Bind != "body.appId" {
+			t.Fatalf("iter %d: mock-0 binds = %+v; want single run-b bind", iter, binds["mock-0"])
+		}
+	}
+
+	// Scenario 3: Direct st.Variables run-* bind (not only st.Binds) takes an
+	// earlier test's own variable at the same place.
+	directRun := map[string]models.MockState{
+		"mock-0": {
+			Name: "mock-0",
+			Variables: models.MockVariables{
+				"run-direct": {Recorded: uuidRec, Bind: "body.appId"},
+				"ownId":      {Recorded: uuidRec, Use: []string{"body.appId"}},
+			},
+		},
+	}
+	outDirect, takenDirect := RunTakesPlaces(directRun, func(string) string { return "TestA" })
+	if len(takenDirect) != 1 || takenDirect[0].Own != "ownId" || takenDirect[0].Run != "run-direct" {
+		t.Fatalf("direct st.Variables run-* bind taken = %+v; want ownId -> run-direct", takenDirect)
+	}
+	if got := outDirect["mock-0"].Variables["run-direct"]; got.Bind != "body.appId" || len(got.Use) != 0 {
+		t.Fatalf("direct run-* merged var = %+v; want Bind=body.appId, Use=[]", got)
+	}
+
+	// Scenario 4: 3-test run-* Use-meets-Bind chain with no test-own variable
+	// (including when the middle mock has empty testOf owner):
+	// mock-1 uses run-appId at path1 (bound at mock-0:body.appId), while mock-2
+	// binds run-path1 at mock-1:path1. RunTakesPlaces must unify run-path1 into
+	// run-appId so mock-1 never ends up declaring path1 under two run-* names.
+	runChain := map[string]models.MockState{
+		"mock-0": {Name: "mock-0"},
+		"mock-1": {
+			Name: "mock-1",
+			Variables: models.MockVariables{
+				"run-appId": {Recorded: uuidRec, Use: []string{"path1"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-0": {"run-appId": {Recorded: uuidRec, Bind: "body.appId", Format: models.VariableFormatUUID4}},
+			},
+		},
+		"mock-2": {
+			Name: "mock-2",
+			Variables: models.MockVariables{
+				"run-path1": {Recorded: uuidRec, Use: []string{"path2"}},
+			},
+			Binds: map[string]models.MockVariables{
+				"mock-1": {"run-path1": {Recorded: uuidRec, Bind: "path1"}},
+			},
+		},
+	}
+	for iter := 0; iter < 20; iter++ {
+		out, taken := RunTakesPlaces(runChain, func(m string) string {
+			if m == "mock-1" {
+				return ""
+			}
+			return "TestX"
+		})
+		if len(taken) != 0 {
+			t.Fatalf("iter %d: run chain produced unexpected taken: %+v", iter, taken)
+		}
+		if _, stale := out["mock-2"].Variables["run-path1"]; stale {
+			t.Fatalf("iter %d: run-path1 not unified into run-appId on mock-2: %+v", iter, out["mock-2"].Variables)
+		}
+		if _, ok := out["mock-2"].Variables["run-appId"]; !ok {
+			t.Fatalf("iter %d: mock-2 missing unified run-appId: %+v", iter, out["mock-2"].Variables)
+		}
+		withLearning, binds := FoldLearned(out)
+		m1 := &models.Mock{Name: "mock-1"}
+		_ = MergeLearned(m1, withLearning["mock-1"], binds["mock-1"])
+		if len(m1.Spec.Variables) != 1 {
+			t.Fatalf("iter %d: mock-1 has %d variables (%+v); want 1 unified run-appId", iter, len(m1.Spec.Variables), m1.Spec.Variables)
+		}
+		v1, ok := m1.Spec.Variables["run-appId"]
+		if !ok || v1.Bind != "path1" || len(v1.Use) != 0 {
+			t.Fatalf("iter %d: mock-1 run-appId = %+v; want Bind=path1, Use=[]", iter, v1)
+		}
+	}
+}

@@ -108,6 +108,39 @@ func TestMockVariableFormatRoundTripAndMerge(t *testing.T) {
 	if merged["appId"].Minted != nil {
 		t.Fatalf("MergeVariables Minted = %+v; want nil", merged["appId"].Minted)
 	}
+
+	// MergeVariables preserves Format when both sides bind the same place
+	// (e.g., cross-test run-* bind with empty Format merged with own bind),
+	// regardless of argument order, keeps Minted on the existing bind (per
+	// TestMergeVariablesKeepsAMintedMarkWithItsBind), and never leaves Bind
+	// duplicated in Use/ByForm.
+	bareBind := MockVariables{
+		"appId": {
+			Recorded: orig["appId"].Recorded,
+			Bind:     "body.cmd.filter.appId",
+			Use:      []string{"body.cmd.filter.appId", "body.cmd.filter._id"},
+			ByForm:   map[string]ClockOffset{"body.cmd.filter.appId": {Res: time.Second}},
+		},
+	}
+	withFormat := MockVariables{
+		"appId": {
+			Recorded: orig["appId"].Recorded,
+			Bind:     "body.cmd.filter.appId",
+			Format:   VariableFormatUUID4,
+		},
+	}
+	for _, pair := range [][2]MockVariables{{bareBind, withFormat}, {withFormat, bareBind}} {
+		got := MergeVariables(pair[0], pair[1])["appId"]
+		if got.Format != VariableFormatUUID4 {
+			t.Fatalf("MergeVariables lost Format across bind merge: %+v", got)
+		}
+		if len(got.Use) != 1 || got.Use[0] != "body.cmd.filter._id" {
+			t.Fatalf("MergeVariables kept Bind inside Use: %+v", got.Use)
+		}
+		if len(got.ByForm) != 0 {
+			t.Fatalf("MergeVariables kept Bind inside ByForm: %+v", got.ByForm)
+		}
+	}
 }
 
 func TestIsUUIDv4Base64(t *testing.T) {

@@ -211,19 +211,73 @@ func MergeVariable(a, b models.MockVariable) models.MockVariable {
 	} else {
 		a.Echo = a.Echo && b.Echo
 	}
-	if a.Bind == "" {
+	if a.Bind == "" && b.Bind != "" {
 		a.Bind, a.Clock = b.Bind, append([]models.ClockRead(nil), b.Clock...)
+		a.Minted = cloneMintedShape(b.Minted)
 		a.Format = b.Format
-	} else if b.Bind != "" && len(b.Clock) == 0 {
-		a.Clock = nil
+	} else if a.Bind != "" {
+		a.Minted = cloneMintedShape(a.Minted)
+		if b.Bind != "" {
+			if len(b.Clock) == 0 {
+				a.Clock = nil
+			} else if len(a.Clock) > 0 {
+				a.Clock = append([]models.ClockRead(nil), a.Clock...)
+			}
+			if b.Format != "" && (a.Format == "" || b.Format < a.Format) {
+				a.Format = b.Format
+			}
+		} else if len(a.Clock) > 0 {
+			a.Clock = append([]models.ClockRead(nil), a.Clock...)
+		}
+	} else if b.Format != "" && (a.Format == "" || b.Format < a.Format) {
+		a.Format = b.Format
 	}
 	a.ByForm = models.MergeByForm(a.Use, a.ByForm, b.Use, b.ByForm)
 	a.Use = unionSorted(a.Use, b.Use)
+	if a.Bind != "" {
+		a.Use = withoutPlace(a.Use, a.Bind)
+		if len(a.ByForm) > 0 {
+			if _, hasBind := a.ByForm[a.Bind]; hasBind {
+				cp := make(map[string]models.ClockOffset, len(a.ByForm)-1)
+				for k, o := range a.ByForm {
+					if k != a.Bind {
+						cp[k] = o
+					}
+				}
+				if len(cp) == 0 {
+					a.ByForm = nil
+				} else {
+					a.ByForm = cp
+				}
+			}
+		}
+	}
 	a.Answer = unionSorted(a.Answer, b.Answer)
 	if a.Why == "" {
 		a.Why = b.Why
 	}
 	return a
+}
+
+func cloneMintedShape(s *models.MintedShape) *models.MintedShape {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	return &c
+}
+
+func withoutPlace(list []string, drop string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	var out []string
+	for _, p := range list {
+		if p != drop {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func unionSorted(a, b []string) []string {
@@ -286,73 +340,279 @@ type Taken struct {
 // renamed. taken is what was renamed, sorted, for the log (no value).
 func RunTakesPlaces(states map[string]models.MockState, testOf func(mock string) string) (map[string]models.MockState, []Taken) {
 	type place struct{ mock, at string }
-	run := map[place]string{}
-	for _, st := range states {
+	type runBind struct {
+		name     string
+		recorded string
+	}
+	recCompatible := func(a, b string) bool {
+		return a == "" || b == "" || a == b
+	}
+
+	// Collect every non-declared run-* binding at each (mock, place), from both
+	// cross-mock Binds and direct Variables bindings, in deterministic order.
+	runAt := map[place][]runBind{}
+	addRunBind := func(p place, name, recorded string) {
+		for i, cur := range runAt[p] {
+			if cur.name == name {
+				if cur.recorded == "" && recorded != "" {
+					runAt[p][i].recorded = recorded
+				}
+				return
+			}
+		}
+		runAt[p] = append(runAt[p], runBind{name: name, recorded: recorded})
+	}
+	stateNames := make([]string, 0, len(states))
+	for name := range states {
+		stateNames = append(stateNames, name)
+	}
+	sort.Strings(stateNames)
+	for _, mockName := range stateNames {
+		st := states[mockName]
 		for target, vs := range st.Binds {
 			for name, v := range vs {
+				if v.Source == models.VariableSourceDeclared {
+					continue
+				}
 				if models.RunVariable(name) && v.Bind != "" {
-					run[place{target, v.Bind}] = name
+					addRunBind(place{target, v.Bind}, name, v.Recorded)
+				}
+			}
+		}
+		for name, v := range st.Variables {
+			if v.Source == models.VariableSourceDeclared {
+				continue
+			}
+			if models.RunVariable(name) && v.Bind != "" {
+				addRunBind(place{mockName, v.Bind}, name, v.Recorded)
+			}
+		}
+	}
+	if len(runAt) == 0 {
+		return states, nil
+	}
+	for p := range runAt {
+		sort.Slice(runAt[p], func(i, j int) bool {
+			return runAt[p][i].name < runAt[p][j].name
+		})
+	}
+
+	// Union-find over run-* names; canonical root is always the lexicographically
+	// smallest run-* name in each equivalence class.
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		if parent[x] == "" {
+			parent[x] = x
+			return x
+		}
+		if parent[x] != x {
+			parent[x] = find(parent[x])
+		}
+		return parent[x]
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra == rb {
+			return
+		}
+		if ra < rb {
+			parent[rb] = ra
+		} else {
+			parent[ra] = rb
+		}
+	}
+
+	// Unify any two run-* variables bound at the exact same (mock, place) with
+	// compatible recorded values.
+	for _, list := range runAt {
+		for i := range list {
+			find(list[i].name)
+			for j := i + 1; j < len(list); j++ {
+				if recCompatible(list[i].recorded, list[j].recorded) {
+					union(list[i].name, list[j].name)
 				}
 			}
 		}
 	}
-	if len(run) == 0 {
-		return states, nil
+
+	// Track every (test, own) variable that shares a (mock, place) with one or
+	// more run-* binds. When one test variable spans multiple places bound by
+	// different run-* names, unify those run-* names too so no place retains two
+	// competing run-* names after promotion.
+	type ownKey struct{ test, own string }
+	type ownHit struct {
+		run   string
+		place place
 	}
-	// By test and own name: what takes it. Two run's names at one test's
-	// value (no ranking gives that) take it by the lesser, whatever order
-	// the states are read in.
-	takes := map[string]map[string]Taken{}
-	take := func(state, mock, own, at string) {
-		r, ok := run[place{mock, at}]
+	ownHits := map[ownKey][]ownHit{}
+	recordOwn := func(state, mock, own, at, recorded string) {
+		if at == "" || models.RunVariable(own) {
+			return
+		}
 		test := testOf(state)
-		if !ok || test == "" || models.RunVariable(own) {
+		if test == "" {
 			return
 		}
-		if cur, ok := takes[test][own]; ok && cur.Run <= r {
+		p := place{mock, at}
+		list := runAt[p]
+		if len(list) == 0 {
 			return
 		}
-		if takes[test] == nil {
-			takes[test] = map[string]Taken{}
+		key := ownKey{test: test, own: own}
+		for _, rb := range list {
+			if !recCompatible(recorded, rb.recorded) {
+				continue
+			}
+			ownHits[key] = append(ownHits[key], ownHit{run: rb.name, place: p})
 		}
-		takes[test][own] = Taken{Test: test, Own: own, Run: r, Mock: mock, Place: at}
 	}
-	for name, st := range states {
+	for _, mockName := range stateNames {
+		st := states[mockName]
 		for target, vs := range st.Binds {
 			for own, v := range vs {
-				take(name, target, own, v.Bind)
+				if v.Source == models.VariableSourceDeclared {
+					continue
+				}
+				recordOwn(mockName, target, own, v.Bind, v.Recorded)
 			}
 		}
 		for own, v := range st.Variables {
+			if v.Source == models.VariableSourceDeclared {
+				continue
+			}
+			if models.RunVariable(own) {
+				// A run-* variable used at (mockName, at) where another run-*
+				// variable binds must unify with it; otherwise FoldLearned
+				// would leave both run-* names declaring the same place.
+				for _, at := range v.Use {
+					if at == "" {
+						continue
+					}
+					for _, rb := range runAt[place{mockName, at}] {
+						if recCompatible(v.Recorded, rb.recorded) {
+							union(own, rb.name)
+						}
+					}
+				}
+				continue
+			}
 			for _, at := range append([]string{v.Bind}, v.Use...) {
-				take(name, name, own, at)
+				recordOwn(mockName, mockName, own, at, v.Recorded)
 			}
 		}
 	}
-	if len(takes) == 0 {
+	for _, hits := range ownHits {
+		for i := 1; i < len(hits); i++ {
+			union(hits[0].run, hits[i].run)
+		}
+	}
+
+	// Build canonical run-* alias map and per-test own-variable takes map.
+	runAlias := map[string]string{}
+	for name := range parent {
+		if canon := find(name); canon != name {
+			runAlias[name] = canon
+		}
+	}
+	takes := map[string]map[string]Taken{}
+	for key, hits := range ownHits {
+		canon := find(hits[0].run)
+		// Prefer a place bound directly by canon; fall back to the smallest
+		// (mock, place) touched by this variable for complete determinism.
+		best := hits[0]
+		bestMatchesCanon := best.run == canon
+		for _, h := range hits[1:] {
+			hMatchesCanon := h.run == canon
+			better := false
+			switch {
+			case hMatchesCanon && !bestMatchesCanon:
+				better = true
+			case hMatchesCanon == bestMatchesCanon:
+				if h.place.mock != best.place.mock {
+					better = h.place.mock < best.place.mock
+				} else {
+					better = h.place.at < best.place.at
+				}
+			}
+			if better {
+				best = h
+				bestMatchesCanon = hMatchesCanon
+			}
+		}
+		if takes[key.test] == nil {
+			takes[key.test] = map[string]Taken{}
+		}
+		takes[key.test][key.own] = Taken{
+			Test:  key.test,
+			Own:   key.own,
+			Run:   canon,
+			Mock:  best.place.mock,
+			Place: best.place.at,
+		}
+	}
+	if len(takes) == 0 && len(runAlias) == 0 {
 		return states, nil
 	}
+
 	renamed := func(vs models.MockVariables, to map[string]Taken) models.MockVariables {
 		if vs == nil {
 			return nil
 		}
+		keys := make([]string, 0, len(vs))
+		for k := range vs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		out := make(models.MockVariables, len(vs))
-		for name, v := range vs {
-			if t, ok := to[name]; ok {
-				name = t.Run
+		for _, name := range keys {
+			v := vs[name]
+			targetName := name
+			if v.Source != models.VariableSourceDeclared {
+				if t, ok := to[name]; ok {
+					targetName = t.Run
+				} else if canon, ok := runAlias[name]; ok {
+					targetName = canon
+				}
 			}
-			if was, ok := out[name]; ok {
+			if was, ok := out[targetName]; ok {
 				v = MergeVariable(was, v)
 			}
-			out[name] = v
+			out[targetName] = v
 		}
 		return out
 	}
+	needsRename := func(vs models.MockVariables, to map[string]Taken) bool {
+		for name, v := range vs {
+			if v.Source == models.VariableSourceDeclared {
+				continue
+			}
+			if _, ok := to[name]; ok {
+				return true
+			}
+			if _, ok := runAlias[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
 	out := make(map[string]models.MockState, len(states))
-	for name, st := range states {
-		if to := takes[testOf(name)]; to != nil {
+	for _, name := range stateNames {
+		st := states[name]
+		to := takes[testOf(name)]
+		if needsRename(st.Variables, to) {
 			st.Variables = renamed(st.Variables, to)
-			if st.Binds != nil {
+		}
+		if st.Binds != nil {
+			anyBind := false
+			for _, vs := range st.Binds {
+				if needsRename(vs, to) {
+					anyBind = true
+					break
+				}
+			}
+			if anyBind {
 				binds := make(map[string]models.MockVariables, len(st.Binds))
 				for target, vs := range st.Binds {
 					binds[target] = renamed(vs, to)
@@ -385,7 +645,13 @@ func RunTakesPlaces(states map[string]models.MockState, testOf func(mock string)
 func FoldLearned(states map[string]models.MockState) (map[string]models.MockState, map[string]models.MockVariables) {
 	withLearning := make(map[string]models.MockState)
 	binds := map[string]models.MockVariables{}
-	for name, st := range states {
+	names := make([]string, 0, len(states))
+	for name := range states {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		st := states[name]
 		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 {
 			withLearning[name] = st
 		}

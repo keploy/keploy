@@ -2914,15 +2914,40 @@ func MergeVariables(a, b MockVariables) MockVariables {
 			out[name] = MockVariables{name: v}.Clone()[name]
 			continue
 		}
-		if cur.Bind == "" {
+		if cur.Bind == "" && v.Bind != "" {
 			cur.Bind, cur.Clock = v.Bind, append([]ClockRead(nil), v.Clock...)
 			cur.Minted = v.Minted.clone()
 			cur.Format = v.Format
-		} else if v.Bind != "" && len(v.Clock) == 0 {
-			cur.Clock = nil
+		} else if cur.Bind != "" && v.Bind != "" {
+			if len(v.Clock) == 0 {
+				cur.Clock = nil
+			}
+			if v.Format != "" && (cur.Format == "" || v.Format < cur.Format) {
+				cur.Format = v.Format
+			}
+		} else if cur.Bind == "" && v.Format != "" && (cur.Format == "" || v.Format < cur.Format) {
+			cur.Format = v.Format
 		}
 		cur.ByForm = MergeByForm(cur.Use, cur.ByForm, v.Use, v.ByForm)
 		cur.Use = appendNewPlaces(cur.Use, v.Use...)
+		if cur.Bind != "" {
+			cur.Use = removePlace(cur.Use, cur.Bind)
+			if len(cur.ByForm) > 0 {
+				if _, hasBind := cur.ByForm[cur.Bind]; hasBind {
+					cp := make(map[string]ClockOffset, len(cur.ByForm)-1)
+					for k, o := range cur.ByForm {
+						if k != cur.Bind {
+							cp[k] = o
+						}
+					}
+					if len(cp) == 0 {
+						cur.ByForm = nil
+					} else {
+						cur.ByForm = cp
+					}
+				}
+			}
+		}
 		cur.Answer = appendNewPlaces(cur.Answer, v.Answer...)
 		cur.Echo = cur.Echo && v.Echo
 		if cur.Why == "" {
@@ -2964,6 +2989,20 @@ func appendNewPlaces(list []string, vs ...string) []string {
 		}
 	}
 	return list
+}
+
+// removePlace returns list without any occurrence of drop (nil when empty).
+func removePlace(list []string, drop string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	var out []string
+	for _, p := range list {
+		if p != drop {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // RunVariablePrefix begins the name of a run's variable: one bound for the

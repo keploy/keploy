@@ -1208,9 +1208,12 @@ func mintedFormatProblem(mock string, d varDecl, live string, with variables.Bin
 	if sameMintedLiteral(live, d.recorded) {
 		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends the value it was recorded with there, %q", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
 	}
-	if with.Mock != "" {
+	if with.Name != "" || with.Mock != "" {
 		if with.Place == "served answer" {
 			return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, an id the replay served earlier in %s", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Mock)
+		}
+		if with.Mock == "" {
+			return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, the value variable %s was given earlier in this run", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Name)
 		}
 		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, the value variable %s was bound to earlier in this run, at %s of %s", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Name, with.Place, with.Mock)
 	}
