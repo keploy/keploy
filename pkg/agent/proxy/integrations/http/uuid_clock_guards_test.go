@@ -678,6 +678,57 @@ func TestHTTPServedUUIDs_LearnedNoiseChainNextHeaderAndDiagnosticSafety(t *testi
 			t.Errorf("reusing UUID from hydrated spilled HTTP mock was served by %s", got.Name)
 		}
 	})
+
+	t.Run("spilled HTTP variable-pass answer notes hydrated UUID", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		verifyOff(t)
+		const recOwner = "11111111-2222-4333-8444-555555555555"
+		bigBody := `{"id":"` + recOwner + `","ownerId":"` + guardSeeded + `","pad":"` + strings.Repeat("p", 9*1024) + `"}`
+		spilled := guardStore(at(varMock("mock-var-spilled", "POST", "http://store/items", `{"id":"`+recOwner+`"}`, 201, "",
+			models.MockVariables{"itemId": {Recorded: recOwner, Bind: "body.id", Answer: []string{"body.id"}, Format: models.VariableFormatUUID4}}), 1))
+		spilled.Spec.HTTPResp = nil
+		spilled.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+			return &models.HTTPResp{StatusCode: 201, Body: bigBody}, nil, nil
+		})
+		if !spilled.HasSpilledResponse() {
+			t.Fatal("setup error: spilled variable mock must report HasSpilledResponse() == true")
+		}
+		createAudit := guardStore(at(varMock("mock-audit", "POST", "http://store/audits", `{"auditId":"`+guardRecA+`"}`, 201, `{"ok":true}`,
+			models.MockVariables{"auditId": {Recorded: guardRecA, Bind: "body.auditId", Format: models.VariableFormatUUID4}}), 2))
+		db := &varDb{perTest: []*models.Mock{spilled, createAudit}}
+		db.table.Start(nil)
+		h := newHTTP()
+
+		ok, served, diag := matchVar(t, h, db, liveReq("POST", "http://store/items", `{"id":"`+guardLiveX+`"}`))
+		if !ok || served == nil || served.Spec.HTTPResp == nil {
+			t.Fatalf("spilled variable-pass create failed: ok=%v served=%v diag=%+v", ok, served, diag)
+		}
+		ok, got, _ := matchVar(t, h, db, liveReq("POST", "http://store/audits", `{"auditId":"`+guardSeeded+`"}`))
+		if ok {
+			t.Errorf("reusing UUID served from spilled HTTP variable-pass answer was accepted by %s", got.Name)
+		}
+	})
+
+	t.Run("spilled HTTP claimLearned answer notes hydrated UUID", func(t *testing.T) {
+		h, _, _ := learnOn(t)
+		bigBody := `{"ownerId":"` + guardSeeded + `","pad":"` + strings.Repeat("q", 9*1024) + `"}`
+		spilled := learnRecorded("mock-learn-spilled", 0, "GET", "/items", "", nil, "")
+		spilled.Spec.HTTPResp = nil
+		spilled.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+			return &models.HTTPResp{StatusCode: 200, Body: bigBody}, nil, nil
+		})
+		db := &servedLearnDb{learnDb: learnDb{perTest: []*models.Mock{spilled}}}
+		db.table.Start(nil)
+
+		served, claimed, why, err := h.claimLearned(t.Context(), spilled, db, pairing{}, nil, nil)
+		if err != nil || !claimed || served == nil || served.Spec.HTTPResp == nil {
+			t.Fatalf("claimLearned(spilled) = (%v, %v, %q, %v); want hydrated served mock", served, claimed, why, err)
+		}
+		b := variables.Binding{Name: "auditId", Value: guardSeeded, Recorded: guardRecA, Mock: "mock-audit", Place: "body.id", Format: models.VariableFormatUUID4}
+		if mwhy, with := db.table.MintedWhy(b, nil); !strings.HasPrefix(mwhy, "minted value reused:") || with.Mock != "mock-learn-spilled" {
+			t.Errorf("spilled claimLearned served UUID was not noted: MintedWhy=(%q, %+v)", mwhy, with)
+		}
+	})
 }
 
 // Reusing a recorded v4 UUID in uppercase at an HTTP Format=uuid4 bind must

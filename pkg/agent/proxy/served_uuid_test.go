@@ -1,15 +1,18 @@
 package proxy
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
@@ -192,6 +195,7 @@ func TestMockManager_NoteServedMock_ConcurrentOpenExactTestNoDeadlock(t *testing
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	mm.OpenExactTest("test-0", mocks, nil)
 
+	var consumed [nMocks]atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -212,7 +216,9 @@ func TestMockManager_NoteServedMock_ConcurrentOpenExactTestNoDeadlock(t *testing
 				defer wg.Done()
 				for i := 0; i < nMocks; i++ {
 					idx := (i + worker*17) % nMocks
-					mm.DeleteFilteredMock(*mocks[idx])
+					if mm.DeleteFilteredMock(*mocks[idx]) {
+						consumed[idx].Store(true)
+					}
 				}
 			}(w)
 		}
@@ -223,6 +229,179 @@ func TestMockManager_NoteServedMock_ConcurrentOpenExactTestNoDeadlock(t *testing
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("deadlock detected between OpenExactTest and exactConsumeAt/noteServedMock")
+	}
+
+	// Ensure at least one consume settles deterministically in test-final if
+	// every concurrent worker hit pool-only transitions, then verify every
+	// consumed mock's UUID is noted in Variables().
+	for i := range consumed {
+		if !consumed[i].Load() && mm.DeleteFilteredMock(*mocks[i]) {
+			consumed[i].Store(true)
+			break
+		}
+	}
+
+	const recA = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+	notedCount := 0
+	for i := range consumed {
+		if !consumed[i].Load() {
+			continue
+		}
+		notedCount++
+		id := fmt.Sprintf("9e9d3bbb-4711-47d4-b6ac-%012x", i+1)
+		b := variables.Binding{Name: "appId", Value: id, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, _ := mm.Variables().MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") {
+			t.Errorf("consumed mock %d uuid %s was not noted in Variables(): why=%q", i, id, why)
+		}
+	}
+	if notedCount == 0 {
+		t.Fatal("expected at least one concurrent consume to succeed")
+	}
+}
+
+// MatchReadThrough must note served v4 UUIDs from both resident and
+// disk-spilled (>=8 KiB) session read-through mocks onto MockManager.Variables().
+func TestMockManager_MatchReadThroughNotesSpilledAndResidentUUIDs(t *testing.T) {
+	const (
+		recA      = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		resUUID   = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+		spillUUID = "9e9d3bbb-4711-47d4-b6ac-ee2563308712"
+	)
+	for _, spilled := range []bool{false, true} {
+		name := "resident"
+		id := resUUID
+		if spilled {
+			name = "spilled"
+			id = spillUUID
+		}
+		t.Run(name, func(t *testing.T) {
+			t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+			body := `{"id":"` + id + `","pad":"` + strings.Repeat("a", 9*1024) + `"}`
+			rtMock := rtTestHTTPMock("mock-rt-"+name, "/config/"+name, body, t0)
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.NewVariableSet()
+			mm.SetMocksWithWindow(nil, []*models.Mock{rtMock}, models.BaseTime, t0.Add(time.Hour))
+			if spilled {
+				rtMock.Spec.HTTPResp = nil
+				rtMock.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
+					return &models.HTTPResp{
+						StatusCode: 200,
+						Header:     map[string]string{"Content-Type": "application/json"},
+						Body:       body,
+					}, nil, nil
+				}, int64(len(body)), sha256.Sum256([]byte(body)))
+				if !rtMock.HasSpilledResponse() {
+					t.Fatal("setup error: spilled read-through mock must report HasSpilledResponse() == true")
+				}
+			}
+			mm.Variables().Start(nil)
+
+			live := &models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"destAddr": "cfg.internal:8080"},
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("GET"),
+						URL:    "http://cfg.internal:8080/config/" + name,
+						Header: map[string]string{"Host": "cfg.internal:8080"},
+					},
+				},
+			}
+			served, ok := mm.MatchReadThrough(live)
+			if !ok || served == nil || served.Spec.HTTPResp == nil {
+				t.Fatalf("MatchReadThrough(%s) = (%v, %v); want hydrated served mock", name, served, ok)
+			}
+			if spilled && !rtMock.HasSpilledResponse() {
+				t.Fatal("MatchReadThrough mutated pooled spilled read-through mock in place")
+			}
+
+			b := variables.Binding{
+				Name: "appId", Value: id, Recorded: recA,
+				Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4,
+			}
+			why, with := mm.Variables().MintedWhy(b, nil)
+			if !strings.HasPrefix(why, "minted value reused:") || with.Mock != rtMock.Name {
+				t.Fatalf("%s read-through served UUID was not noted: MintedWhy=(%q, %+v)", name, why, with)
+			}
+		})
+	}
+}
+
+// Verify MySQL text/binary rows, Generic text, and Mongo OP_REPLY mocks served
+// through MockManager consume doors also note their response v4 UUIDs.
+func TestMockManager_ConsumeDoorsNoteMySQLGenericAndOpReplyUUIDs(t *testing.T) {
+	const (
+		recA      = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		mysqlTxt  = "11223344-5566-4777-8888-99aabbccddee"
+		mysqlBin  = "22334455-6677-4888-9999-aabbccddeeff"
+		genTxt    = "33445566-7788-4999-aaaa-bbccddeeff00"
+		opReplyID = "44556677-8899-4aaa-bbbb-ccddeeff0011"
+	)
+	rawBin, _ := hex.DecodeString(strings.ReplaceAll(mysqlBin, "-", ""))
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	mocks := []*models.Mock{
+		{
+			Name: "mock-mysql-txt", Kind: models.MySQL,
+			TestModeInfo: models.TestModeInfo{ID: 1, SortOrder: 1, IsFiltered: true, Lifetime: models.LifetimePerTest},
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0.Add(time.Millisecond),
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.TextResultSet{Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Value: mysqlTxt}}}}},
+				}}},
+			},
+		},
+		{
+			Name: "mock-mysql-bin", Kind: models.MySQL,
+			TestModeInfo: models.TestModeInfo{ID: 2, SortOrder: 2, IsFiltered: true, Lifetime: models.LifetimePerTest},
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0.Add(time.Millisecond),
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.BinaryProtocolResultSet{Rows: []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{{Value: rawBin}}}}},
+				}}},
+			},
+		},
+		{
+			Name: "mock-gen-txt", Kind: models.GENERIC,
+			TestModeInfo: models.TestModeInfo{ID: 3, SortOrder: 3, IsFiltered: true, Lifetime: models.LifetimePerTest},
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0.Add(time.Millisecond),
+				GenericResponses: []models.Payload{{Message: []models.OutputBinary{{Type: "utf-8", Data: "VAL " + genTxt}}}},
+			},
+		},
+		{
+			Name: "mock-mongo-opreply", Kind: models.Mongo,
+			TestModeInfo: models.TestModeInfo{ID: 4, SortOrder: 4, IsFiltered: true, Lifetime: models.LifetimePerTest},
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0.Add(time.Millisecond),
+				MongoResponses: []models.MongoResponse{{Message: &models.MongoOpReply{Documents: []string{`{"_id":"` + opReplyID + `"}`}}}},
+			},
+		},
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.NewVariableSet()
+	mm.SetScopeMocks(mocks, nil, true)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.OpenExactTest("test-1", mocks, nil)
+	for _, mk := range mocks {
+		if !mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("DeleteFilteredMock(%s) returned false", mk.Name)
+		}
+	}
+	for _, want := range []struct{ id, mock string }{
+		{mysqlTxt, "mock-mysql-txt"},
+		{mysqlBin, "mock-mysql-bin"},
+		{genTxt, "mock-gen-txt"},
+		{opReplyID, "mock-mongo-opreply"},
+	} {
+		b := variables.Binding{Name: "id", Value: want.id, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := mm.Variables().MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != want.mock {
+			t.Errorf("%s: MintedWhy=(%q, %+v); want refused naming %s", want.mock, why, with, want.mock)
+		}
 	}
 }
 
@@ -327,4 +506,105 @@ func TestMockManager_NoteServedMock_NewSetAndSpilledResponseGuards(t *testing.T)
 			t.Fatalf("spilled consume poisoned notedMocks before hydration: MintedWhy=(%q, %+v)", why, with)
 		}
 	})
+}
+
+// Verify background recordings settled through consumeUnsetBackground (when
+// KEPLOY_PROVEN is unset on a set armed with ServeExactBackground) still note
+// their response v4 UUIDs across both consumeAt (UpdateUnFilteredMock) and
+// consumeValueAt (DeleteFilteredMock / DeleteStartupMock / MarkMockAsUsed).
+func TestMockManager_UnsetBackgroundConsumeDoorsNoteUUIDs(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	const (
+		recA    = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		atUUID  = "55667788-99aa-4bbb-8ccc-ddeeff001122"
+		valUUID = "66778899-aabb-4ccc-9ddd-eeff00112233"
+		mkUUID  = "778899aa-bbcc-4ddd-aeee-ff0011223344"
+	)
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	bgAt := &models.Mock{
+		Name:         "mock-bg-at",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{ID: 1, SortOrder: 1, IsFiltered: true, Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0,
+			ResTimestampMock: t0.Add(time.Millisecond),
+			PostgresV3: &models.PostgresV3Spec{
+				Type: models.PostgresV3TypeQuery,
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						Rows: []models.PostgresV3Cells{{{Value: atUUID}}},
+					},
+				},
+			},
+		},
+	}
+	bgVal := &models.Mock{
+		Name:         "mock-bg-val",
+		Kind:         models.GENERIC,
+		TestModeInfo: models.TestModeInfo{ID: 2, SortOrder: 2, IsFiltered: true, Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(2 * time.Millisecond),
+			ResTimestampMock: t0.Add(3 * time.Millisecond),
+			GenericResponses: []models.Payload{{
+				Origin: models.FromServer,
+				Message: []models.OutputBinary{{
+					Type: "utf-8",
+					Data: "entity:" + valUUID,
+				}},
+			}},
+		},
+	}
+	bgMark := &models.Mock{
+		Name:         "mock-bg-mark",
+		Kind:         models.HTTP2,
+		TestModeInfo: models.TestModeInfo{ID: 3, SortOrder: 3, IsFiltered: true, Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(4 * time.Millisecond),
+			ResTimestampMock: t0.Add(5 * time.Millisecond),
+			HTTP2Resp: &models.HTTP2Resp{
+				StatusCode: 200,
+				Body:       `{"id":"` + mkUUID + `"}`,
+			},
+		},
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.NewVariableSet()
+	mm.SetScopeMocks([]*models.Mock{bgAt, bgVal, bgMark}, nil, true)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{bgAt.Name}, []string{bgVal.Name, bgMark.Name})
+	mm.Variables().Start(nil)
+
+	if mm.ExactServing() {
+		t.Fatal("setup error: expected ExactServing() == false with KEPLOY_PROVEN unset")
+	}
+
+	if !mm.UpdateUnFilteredMock(bgAt, bgAt) {
+		t.Fatal("UpdateUnFilteredMock(bgAt) returned false")
+	}
+	if !mm.DeleteFilteredMock(*bgVal) {
+		t.Fatal("DeleteFilteredMock(bgVal) returned false")
+	}
+	if !mm.MarkMockAsUsed(*bgMark) {
+		t.Fatal("MarkMockAsUsed(bgMark) returned false")
+	}
+
+	for _, tc := range []struct {
+		mock string
+		uuid string
+	}{
+		{bgAt.Name, atUUID},
+		{bgVal.Name, valUUID},
+		{bgMark.Name, mkUUID},
+	} {
+		b := variables.Binding{
+			Name: "appId", Value: tc.uuid, Recorded: recA,
+			Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4,
+		}
+		why, with := mm.Variables().MintedWhy(b, nil)
+		if !strings.HasPrefix(why, "minted value reused:") || with.Mock != tc.mock {
+			t.Fatalf("%s unset-background response UUID %s was not noted: MintedWhy=(%q, %+v)", tc.mock, tc.uuid, why, with)
+		}
+	}
 }

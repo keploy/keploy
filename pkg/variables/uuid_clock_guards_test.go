@@ -3,11 +3,14 @@ package variables
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
@@ -433,6 +436,292 @@ func TestTable_CanonicalUUIDv4FreshnessAcrossCaseBase64EscapesAndScopes(t *testi
 			t.Fatalf("same entity whole uuid4 and word-run with matching recorded word was refused as collapse")
 		}
 	})
+
+	t.Run("double percent-escaped link is noted", func(t *testing.T) {
+		var tb Table
+		tb.Start(nil)
+		tb.NoteServedUUIDs("mock-dbl", `https://example.test/r?to=%252Fitems%252F`+liveX+`%252Fedit`)
+		b := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, with := tb.MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-dbl" {
+			t.Errorf("double percent-escaped id was not refused: why=%q with=%+v", why, with)
+		}
+	})
+
+	t.Run("bson binary subtype short 4 and legacy subtype 03 orders are noted", func(t *testing.T) {
+		rawX, err := hex.DecodeString(strings.ReplaceAll(liveX, "-", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cs [16]byte
+		cs[0], cs[1], cs[2], cs[3] = rawX[3], rawX[2], rawX[1], rawX[0]
+		cs[4], cs[5] = rawX[5], rawX[4]
+		cs[6], cs[7] = rawX[7], rawX[6]
+		copy(cs[8:], rawX[8:])
+		var jv [16]byte
+		for i := 0; i < 8; i++ {
+			jv[i] = rawX[7-i]
+			jv[8+i] = rawX[15-i]
+		}
+		cases := []struct {
+			name string
+			doc  string
+		}{
+			{"v2_short4", `{"_id":{"$binary":{"base64":"` + liveXB64 + `","subType":"4"}}}`},
+			{"v2_subtype03_std", `{"_id":{"$binary":{"base64":"` + liveXB64 + `","subType":"03"}}}`},
+			{"v1_subtype03_std", `{"_id":{"$binary":"` + liveXB64 + `","$type":"03"}}`},
+			{"v2_subtype03_csharp", `{"_id":{"$binary":{"base64":"` + base64.StdEncoding.EncodeToString(cs[:]) + `","subType":"03"}}}`},
+			{"v2_subtype03_java", `{"_id":{"$binary":{"base64":"` + base64.StdEncoding.EncodeToString(jv[:]) + `","subType":"03"}}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var tb Table
+				tb.Start(nil)
+				tb.NoteServedUUIDs("mock-"+tc.name, tc.doc)
+				bText := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+				if why, _ := tb.MintedWhy(bText, nil); !strings.HasPrefix(why, "minted value reused:") {
+					t.Errorf("%s text bind was not refused: %q", tc.name, why)
+				}
+				bB64 := Binding{Name: "appId", Value: liveXB64, Recorded: recAB64, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4Base64}
+				if why, _ := tb.MintedWhy(bB64, nil); !strings.HasPrefix(why, "minted value reused:") {
+					t.Errorf("%s base64 bind was not refused: %q", tc.name, why)
+				}
+			})
+		}
+	})
+
+	t.Run("32hex bytea json unicode escape and jwt sub claim are noted", func(t *testing.T) {
+		hexX := strings.ReplaceAll(liveX, "-", "")
+		jwtHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+		jwtPay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"` + liveX + `"}`))
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"32hex", `{"id":"` + hexX + `"}`},
+			{"bytea_hex", `\x` + hexX},
+			{"json_unicode_escape", `"\u003ca href=\"/apps\"\u003e` + liveX + `\u003c/a\u003e"`},
+			{"jwt_sub", `{"token":"` + jwtHdr + `.` + jwtPay + `.sig"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var tb Table
+				tb.Start(nil)
+				tb.NoteServedUUIDs("mock-"+tc.name, tc.body)
+				b := Binding{Name: "appId", Value: liveX, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+				if why, _ := tb.MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") {
+					t.Errorf("%s was not refused: %q", tc.name, why)
+				}
+			})
+		}
+	})
+
+	t.Run("give-path given reused in a later test scope is refused", func(t *testing.T) {
+		var tb Table
+		tb.Start(nil)
+		if _, ok := tb.Give(Binding{Name: "given_id", Value: liveX, Recorded: recA, Given: true, Mock: "test-1", Place: "test.req"}); !ok {
+			t.Fatal("Give returned false")
+		}
+		// Advance to the next test scope; the run-level givenUUIDs set must retain liveX.
+		tb.Start(nil)
+		b := Binding{Name: "appId", Value: strings.ToUpper(liveX), Recorded: recB, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+		if why, _ := tb.MintedWhy(b, nil); !strings.HasPrefix(why, "minted value reused:") {
+			t.Errorf("Give-path given reused in later scope was not refused: %q", why)
+		}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{b}); ok {
+			t.Errorf("BindAll accepted Give-path given reused in later scope")
+		}
+	})
+}
+
+func TestTable_DeclaredMintedRuleCanonicalFreshness(t *testing.T) {
+	const (
+		recA  = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		liveX = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+	)
+	shape := &models.MintedShape{Rule: "audit-id", MintedForm: models.MintedForm{MinLen: 36, MaxLen: 36}}
+
+	t.Run("in_force_given_other_case", func(t *testing.T) {
+		var tb Table
+		tb.Start([]Binding{{Name: "given_id", Value: liveX, Recorded: recA, Given: true, Mock: "test-1", Place: "test.req"}})
+		b := Binding{Name: "auditId", Value: strings.ToUpper(liveX), Recorded: recA, Mock: "mock-1", Place: "body.id", Minted: shape}
+		if _, _, _, ok := tb.BindAll(tb.Gen(), []Binding{b}); ok {
+			t.Fatal("BindAll accepted declared minted rule reusing in-force given in uppercase")
+		}
+	})
+
+	t.Run("beside_given_other_case", func(t *testing.T) {
+		var runTb, childTb Table
+		runTb.KeepRun()
+		childTb.ReadRunOf(&runTb)
+		// Keep runTb in startup (!began) so readersScopes() exposes childTb's givens as beside.
+		childTb.Start([]Binding{{Name: "given_id", Value: liveX, Recorded: recA, Given: true, Mock: "test-2", Place: "test.req"}})
+		b := Binding{Name: "auditId", Value: strings.ToUpper(liveX), Recorded: recA, Mock: "mock-1", Place: "body.id", Minted: shape}
+		if _, _, _, ok := runTb.BindAll(runTb.Gen(), []Binding{b}); ok {
+			t.Fatal("BindAll accepted declared minted rule reusing beside given in uppercase")
+		}
+	})
+
+	t.Run("recorded_other_case_why_reports_recorded", func(t *testing.T) {
+		b := Binding{Name: "auditId", Value: strings.ToUpper(recA), Recorded: recA, Mock: "mock-1", Place: "body.id", Minted: shape}
+		why := MintedWhy(b)
+		if !strings.HasPrefix(why, "minted value reused:") || !strings.Contains(why, "value it was recorded with") {
+			t.Fatalf("MintedWhy(declared uppercase recorded) = %q; want recorded reuse wording", why)
+		}
+	})
+}
+
+func TestTable_TwoValuesAndWordCollapseAreCanonicalAcrossCaseAndBase64(t *testing.T) {
+	const (
+		recA  = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		recB  = "11111111-2222-4333-8444-555555555555"
+		liveX = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+		liveY = "9e9d3bbb-8b2d-47d4-b6ac-ee2563308712" // shares word #1 ("8b2d") with liveX by chance
+	)
+	rawX, _ := hex.DecodeString(strings.ReplaceAll(liveX, "-", ""))
+	liveXB64 := base64.StdEncoding.EncodeToString(rawX)
+	rawB, _ := hex.DecodeString(strings.ReplaceAll(recB, "-", ""))
+	recBB64 := base64.StdEncoding.EncodeToString(rawB)
+
+	for _, proven := range []string{"", "1"} {
+		name := "proven_unset"
+		if proven == "1" {
+			name = "proven_1"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			// Whole non-minted UUID vs UPPERCASE and base64 fresh uuid4 bind (both orders).
+			org := Binding{Name: "orgId", Value: liveX, Recorded: recA, Mock: "mock-org", Place: "body.orgId"}
+			appUp := Binding{Name: "appId", Value: strings.ToUpper(liveX), Recorded: recB, Mock: "mock-app", Place: "body.appId", Format: models.VariableFormatUUID4}
+			appB64 := Binding{Name: "appId", Value: liveXB64, Recorded: recBB64, Mock: "mock-app", Place: "body.appId", Format: models.VariableFormatUUID4Base64}
+			if !TwoValues(org, appUp) || !TwoValues(appUp, org) {
+				t.Errorf("TwoValues failed to refuse uppercase whole uuid4 colliding with non-minted orgId")
+			}
+			if !TwoValues(org, appB64) || !TwoValues(appB64, org) {
+				t.Errorf("TwoValues failed to refuse base64 whole uuid4 colliding with non-minted orgId")
+			}
+
+			// 5-word bound entity vs UPPERCASE, lowercase, and base64 fresh uuid4 bind (both word cases).
+			word0 := Binding{
+				Name: "orgWord0", Value: strings.Split(liveX, "-")[0], Recorded: strings.Split(recA, "-")[0],
+				Mock: "mock-org", Place: "url.path[1]#0", WordRun: liveX, WordRunRecorded: recA, WordRunAt: 0,
+			}
+			word0Up := Binding{
+				Name: "orgWord0Up", Value: strings.ToUpper(strings.Split(liveX, "-")[0]), Recorded: strings.ToUpper(strings.Split(recA, "-")[0]),
+				Mock: "mock-org", Place: "url.path[1]#0", WordRun: strings.ToUpper(liveX), WordRunRecorded: strings.ToUpper(recA), WordRunAt: 0,
+			}
+			appLow := Binding{Name: "appId", Value: liveX, Recorded: recB, Mock: "mock-app", Place: "body.appId", Format: models.VariableFormatUUID4}
+			if !TwoValues(word0, appUp) || !TwoValues(appUp, word0) {
+				t.Errorf("TwoValues failed to refuse uppercase whole uuid4 collapsing onto lowercase word-run")
+			}
+			if !TwoValues(word0Up, appLow) || !TwoValues(appLow, word0Up) {
+				t.Errorf("TwoValues failed to refuse lowercase whole uuid4 collapsing onto uppercase word-run")
+			}
+			if !TwoValues(word0, appB64) || !TwoValues(appB64, word0) || !TwoValues(word0Up, appB64) || !TwoValues(appB64, word0Up) {
+				t.Errorf("TwoValues failed to refuse base64 whole uuid4 collapsing onto word-run")
+			}
+
+			// Control: chance 1-word overlap across two distinct UUIDs still passes when proven=1.
+			if proven == "1" {
+				word1 := Binding{
+					Name: "orgWord1", Value: strings.Split(liveX, "-")[1], Recorded: strings.Split(recA, "-")[1],
+					Mock: "mock-org", Place: "url.path[1]#1", WordRun: liveX, WordRunRecorded: recA, WordRunAt: 1,
+				}
+				distinctUp := Binding{Name: "otherId", Value: strings.ToUpper(liveY), Recorded: recB, Mock: "mock-other", Place: "body.id", Format: models.VariableFormatUUID4}
+				if TwoValues(word1, distinctUp) || TwoValues(distinctUp, word1) {
+					t.Errorf("chance 1-word overlap across two distinct UUIDs was wrongly refused")
+				}
+			}
+		})
+	}
+}
+
+func TestTable_LateNoteAcrossNewSetDoesNotPoisonNewSetMemo(t *testing.T) {
+	const (
+		recA  = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+		uuid1 = "9e9d3bbb-4711-47d4-b6ac-ee2563308712"
+		uuid2 = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+	)
+	var tb Table
+	tb.Start(nil)
+
+	// Simulate an in-flight NoteServedSpec from set 0 that checks specAlreadyNoted
+	// before NewSet() and completes markSpecNoted after NewSet().
+	oldGen, done := tb.specAlreadyNoted("mock-1")
+	if done {
+		t.Fatal("fresh table already had mock-1 noted")
+	}
+	tb.NewSet()
+	tb.Start(nil)
+	tb.markSpecNoted(oldGen, "mock-1", []string{uuid1})
+
+	// Set 1 now serves its own mock-1 containing uuid2; the late set-0 note
+	// must NOT have poisoned set 1's notedMocks memo.
+	tb.NoteServedSpec("mock-1", &models.MockSpec{
+		HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + uuid2 + `"}`},
+	})
+	b2 := Binding{Name: "appId", Value: uuid2, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+	if why, with := tb.MintedWhy(b2, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-1" {
+		t.Fatalf("set 1 mock-1 uuid2 was skipped due to poisoned memo: why=%q with=%+v", why, with)
+	}
+	// Set 0's uuid1 is still remembered in run-lifetime served set.
+	b1 := Binding{Name: "appId", Value: uuid1, Recorded: recA, Mock: "mock-create", Place: "body.id", Format: models.VariableFormatUUID4}
+	if why, _ := tb.MintedWhy(b1, nil); !strings.HasPrefix(why, "minted value reused:") {
+		t.Fatalf("late set 0 uuid1 was lost from served set: why=%q", why)
+	}
+}
+
+func TestTable_NoteServedSpecPerfScalesLinearlyAndAvoidsFullCopyOnEscapes(t *testing.T) {
+	const recA = "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9"
+
+	t.Run("50000_distinct_uuids_linear", func(t *testing.T) {
+		const n = 50000
+		var b strings.Builder
+		b.Grow(n * 42)
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, `{"id":"7a91c304-8b2d-4f19-9e01-%012x"}`, i)
+		}
+		spec := models.MockSpec{HTTPResp: &models.HTTPResp{StatusCode: 200, Body: b.String()}}
+		var tb Table
+		tb.Start(nil)
+		start := time.Now()
+		tb.NoteServedSpec("mock-list-50k", &spec)
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("NoteServedSpec(50k ids) took %v; expected linear-time scan", elapsed)
+		}
+		lastID := fmt.Sprintf("7a91c304-8b2d-4f19-9e01-%012x", n-1)
+		if why, _ := tb.MintedWhy(Binding{Name: "id", Value: lastID, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}, nil); !strings.HasPrefix(why, "minted value reused:") {
+			t.Fatalf("last id of 50k list was not noted: %q", why)
+		}
+	})
+
+	t.Run("64MiB_body_with_percent_escape_bounded_alloc", func(t *testing.T) {
+		const target = "7a91c304-8b2d-4f19-9e01-2c4b8a7d6e5f"
+		const size = 64 * 1024 * 1024
+		buf := make([]byte, size)
+		for i := range buf {
+			buf[i] = 'x'
+		}
+		copy(buf[size/2:], "%2F"+target+"%2F")
+		spec := models.MockSpec{HTTPResp: &models.HTTPResp{StatusCode: 200, Body: string(buf)}}
+
+		var tb Table
+		tb.Start(nil)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		tb.NoteServedSpec("mock-big-esc", &spec)
+		runtime.ReadMemStats(&after)
+
+		allocDelta := after.TotalAlloc - before.TotalAlloc
+		if allocDelta > 4*1024*1024 {
+			t.Fatalf("NoteServedSpec(64MiB with %%2F) allocated %d bytes; want bounded local decode window (<4 MiB)", allocDelta)
+		}
+		if why, with := tb.MintedWhy(Binding{Name: "id", Value: target, Recorded: recA, Mock: "mock-c", Place: "body.id", Format: models.VariableFormatUUID4}, nil); !strings.HasPrefix(why, "minted value reused:") || with.Mock != "mock-big-esc" {
+			t.Fatalf("escaped id in 64MiB body was not noted: why=%q with=%+v", why, with)
+		}
+	})
 }
 
 // NoteServedSpec extracts v4 UUIDs from response payloads across every mock
@@ -485,6 +774,77 @@ func TestTable_NoteServedSpecAcrossProtocols(t *testing.T) {
 			spec: models.MockSpec{GenericResponses: []models.Payload{{
 				Message: []models.OutputBinary{{Type: "base64", Data: base64.StdEncoding.EncodeToString([]byte("33445566-7788-4999-aaaa-bbccddeeff00"))}},
 			}}},
+		},
+		{
+			name: "generic_text_payload",
+			uuid: "44556677-8899-4aaa-bbbb-ccddeeff0011",
+			spec: models.MockSpec{GenericResponses: []models.Payload{{
+				Message: []models.OutputBinary{{Type: "utf-8", Data: "OK 44556677-8899-4aaa-bbbb-ccddeeff0011"}},
+			}}},
+		},
+		{
+			name: "generic_base64_embedded_raw_16_bytes",
+			uuid: "55667788-99aa-4bbb-8ccc-ddeeff001122",
+			spec: func() models.MockSpec {
+				frame := append([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}, toBytes("55667788-99aa-4bbb-8ccc-ddeeff001122")...)
+				frame = append(frame, 0xfe, 0xed, 0xfa, 0xce)
+				return models.MockSpec{GenericResponses: []models.Payload{{
+					Message: []models.OutputBinary{{Type: "base64", Data: base64.StdEncoding.EncodeToString(frame)}},
+				}}}
+			}(),
+		},
+		{
+			name: "mongo_op_reply",
+			uuid: "66778899-aabb-4ccc-9ddd-eeff00112233",
+			spec: models.MockSpec{MongoResponses: []models.MongoResponse{{
+				Message: &models.MongoOpReply{Documents: []string{`{"_id":"66778899-aabb-4ccc-9ddd-eeff00112233"}`}},
+			}}},
+		},
+		{
+			name: "mysql_text_result_set",
+			uuid: "778899aa-bbcc-4ddd-aeee-ff0011223344",
+			spec: models.MockSpec{MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Message: &mysql.TextResultSet{
+						Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Value: "778899aa-bbcc-4ddd-aeee-ff0011223344"}}}},
+					},
+				},
+			}}},
+		},
+		{
+			name: "mysql_binary_result_set",
+			uuid: "8899aabb-ccdd-4eee-bfff-001122334455",
+			spec: models.MockSpec{MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Message: &mysql.BinaryProtocolResultSet{
+						Rows: []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{{Value: toBytes("8899aabb-ccdd-4eee-bfff-001122334455")}}}},
+					},
+				},
+			}}},
+		},
+		{
+			name: "postgres_v3_jsonb_map_cell",
+			uuid: "99aabbcc-ddee-4fff-8000-112233445566",
+			spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+				Type: models.PostgresV3TypeQuery,
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						Rows: []models.PostgresV3Cells{{{Value: map[string]any{"nested": "99aabbcc-ddee-4fff-8000-112233445566"}}}},
+					},
+				},
+			}},
+		},
+		{
+			name: "postgres_v3_array_slice_cell",
+			uuid: "aabbccdd-eeff-4000-9111-223344556677",
+			spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+				Type: models.PostgresV3TypeQuery,
+				Query: &models.PostgresV3QuerySpec{
+					Response: &models.PostgresV3Response{
+						Rows: []models.PostgresV3Cells{{{Value: []any{"aabbccdd-eeff-4000-9111-223344556677"}}}},
+					},
+				},
+			}},
 		},
 	}
 	for _, tc := range cases {
