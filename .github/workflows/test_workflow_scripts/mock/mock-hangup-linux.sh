@@ -288,7 +288,7 @@ ip link set lo up || exit 1
 mount -t tmpfs -o mode=0700 tmpfs /root || exit 1
 python3 "$WORK/depserver.py" 127.0.0.1 "$PORT" &
 DEP=$!
-trap 'kill $DEP 2>/dev/null' EXIT
+trap 'kill $DEP 2>/dev/null; wait $DEP 2>/dev/null' EXIT
 cd "$D/app" || exit 1
 # A hup case's test command calls the dependency again once the terminal has
 # hung up (see the top of this file).

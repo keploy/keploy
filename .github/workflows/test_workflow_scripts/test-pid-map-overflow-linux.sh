@@ -236,7 +236,7 @@ reap_app() {
   sudo pkill -KILL -f "^python3 app\.py $APP " 2>/dev/null
   sudo pkill -KILL -f "^\./hold $HOLD\$" 2>/dev/null
 }
-trap 'kill "$DP" 2>/dev/null; reap_app' EXIT
+trap 'kill "$DP" 2>/dev/null; wait "$DP" 2>/dev/null; reap_app' EXIT
 # Wait until the dependency answers, for as long as its process is alive; a
 # fixed deadline is not a readiness signal (and must not be a verdict). The
 # bound is only a hang guard, and it says what it waited for.

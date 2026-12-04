@@ -362,7 +362,7 @@ PY
 # start_dep: a new counter (from 1), once it says it listens. stop_dep stops
 # it by its pid and waits for it to go.
 DP=""
-trap '[ -z "$DP" ] || kill "$DP" 2>/dev/null' EXIT
+trap '[ -z "$DP" ] || { kill "$DP" 2>/dev/null; wait "$DP" 2>/dev/null; }' EXIT
 start_dep() {
   : > dep.log
   python3 dep.py "$PORT" > dep.log 2>&1 &
