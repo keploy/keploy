@@ -1508,8 +1508,10 @@ func TestRetainingStagingEndsStartupPhase(t *testing.T) {
 	if bootMock == nil || testMock == nil {
 		t.Fatal("expected at least two non-HTTP unfiltered mocks for startup serve tracking")
 	}
-	if !mm.MarkMockAsUsed(*bootMock) || !mm.MarkMockAsUsed(*bootMock) {
-		t.Fatal("failed to record boot-phase startup serves")
+	for i := 0; i < 2; i++ {
+		if !mm.MarkMockAsUsed(*bootMock) {
+			t.Fatalf("failed to record boot-phase startup serve %d", i+1)
+		}
 	}
 
 	startupLines := func() []string {
