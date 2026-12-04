@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
@@ -42,7 +41,7 @@ func (s incomingOnly) StartIncomingProxy(context.Context, models.IncomingOptions
 // of the stop's cut as its session ends; the proxy's WARN names the
 // connection.
 func TestTheStopsCutOfAStuckParserNamesTheTestCaseItCost(t *testing.T) {
-	syncMock.Get().SetWatermark(nil)
+	proxy.IsolateGlobalSyncMock(t)
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)
 

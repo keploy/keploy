@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -126,7 +125,7 @@ func TestACallWhoseCallerTheAgentCannotNameIsCountedAndSaid(t *testing.T) {
 	// callTreeAs makes each call on a connection of its own: the agent
 	// counts connections, as it relays them unread.
 	const conns = 3
-	before := syncMock.Get().UnnamedCallerConns() // the manager outlives this test
+	mgr := isolateGlobalSyncMock(t)
 	for range conns {
 		if served, got, row := callTreeAs(t, p, dest); !served || got != "pong" || row != nil {
 			t.Fatalf("a call from a process the agent cannot name must still be relayed to the listener: served=%v answer=%q row=%+v", served, got, row)
@@ -135,7 +134,7 @@ func TestACallWhoseCallerTheAgentCannotNameIsCountedAndSaid(t *testing.T) {
 	if n := lives.Load(); n != 0 {
 		t.Fatalf("a call whose caller the agent cannot name went to the live handler %d times", n)
 	}
-	if got := syncMock.Get().UnnamedCallerConns() - before; got != conns {
+	if got := mgr.UnnamedCallerConns(); got != conns {
 		t.Fatalf("the recording's manager counted %d connections from unnamed callers, want %d", got, conns)
 	}
 	first := logs.FilterMessage(unnamedCallerWarning).All()

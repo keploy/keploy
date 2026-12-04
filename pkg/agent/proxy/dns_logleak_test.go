@@ -9,7 +9,6 @@ import (
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/internal/logleak"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -78,8 +77,8 @@ func TestADNSQuestionsNameIsLoggedByItsShapeAndTag(t *testing.T) {
 // beside the shaped query. The mock keeps the name whole.
 func TestARecordedDNSQuestionsNameIsLoggedByItsShapeAndTag(t *testing.T) {
 	const s = logleak.Canary
+	isolateGlobalSyncMock(t)
 	host, port := negativeUpstream(t, dns.RcodeNameError, negativeRootSOA)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	logger, logs := logleak.Observe()
 	keys := models.NewLogKeySession()
 	p := &Proxy{logger: logger, dnsUpstreamServers: []string{host}, dnsUpstreamPort: port, recordedDNSMocks: newRecordedDNSMocksCache()}

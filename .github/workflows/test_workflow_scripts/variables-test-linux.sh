@@ -52,7 +52,9 @@
 #  10. no ERROR in the passing run's log, no data race in any log.
 #
 # Uses ports 18931 (app) and 18932 (dependency) on 127.0.0.1. Env: RECORD_BIN
-# and REPLAY_BIN. The script stops only the processes it started (by PID).
+# and REPLAY_BIN. stop_pid stops this script's keploy processes by PID; the
+# final check fails if app.py outlives keploy, and cleanup reaps any stray
+# app.py for this port pair on exit.
 set -uo pipefail
 
 source "${GITHUB_WORKSPACE:-.}/.github/workflows/test_workflow_scripts/test-iid.sh" 2>/dev/null || true
@@ -254,13 +256,22 @@ wait_for_tests() {
 }
 own() { sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null || true; }
 # stop_pid PID: stop a keploy this script started under sudo (PID is sudo's)
-# by interrupting keploy itself, sudo's child, then wait for it to exit.
-# Nothing is looked up by name: other keploy processes on the host are left
-# alone.
+# by interrupting keploy itself, sudo's child, then wait up to 30s for it to
+# exit (failing the lane if SIGKILL is needed). Other keploy processes on the
+# host are left alone.
 stop_pid() {
-  local sudo_pid="$1" child
+  local sudo_pid="$1" child i
   child="$(pgrep -P "$sudo_pid" 2>/dev/null | head -n1)"
   [ -n "$child" ] && sudo kill -INT "$child" 2>/dev/null
+  for i in $(seq 1 30); do
+    kill -0 "$sudo_pid" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$sudo_pid" 2>/dev/null; then
+    fail "keploy did not exit within 30s of its interrupt: killed"
+    [ -n "$child" ] && sudo kill -KILL "$child" 2>/dev/null
+    sudo kill -KILL "$sudo_pid" 2>/dev/null
+  fi
   wait "$sudo_pid" 2>/dev/null
 }
 newest_run() { ls -1d keploy/reports/test-run-* 2>/dev/null | sort -t- -k3 -n | tail -n1; }
@@ -303,7 +314,22 @@ DEP_PID=$!
 REC_PID=""
 cleanup() {
   [ -n "$REC_PID" ] && stop_pid "$REC_PID"
-  kill "$DEP_PID" 2>/dev/null
+  if [ -n "$DEP_PID" ]; then
+    kill "$DEP_PID" 2>/dev/null || true
+    wait "$DEP_PID" 2>/dev/null || true
+    DEP_PID=""
+  fi
+  # Reap any stray app.py for this port pair after the explicit leak check
+  # below (or on early abort) so a leftover server cannot block the next step.
+  sudo pkill -TERM -f "app\.py $APP $DEP" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    pgrep -f "app\.py $APP $DEP" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  sudo pkill -KILL -f "app\.py $APP $DEP" 2>/dev/null || true
+  if [ "$FAIL" -eq 0 ] && [ -n "${WORK:-}" ]; then
+    cd / && sudo rm -rf "$WORK" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 wait_for_port "$DEP" 30 || { echo "FAIL: the dependency did not start"; exit 1; }
@@ -334,7 +360,7 @@ else
 fi
 wait_for_tests 5 || fail "keploy record wrote $(test_files) test cases, want 5"
 stop_pid "$REC_PID"; REC_PID=""; own
-kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null
+kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; DEP_PID=""
 [ "$(test_files)" -eq 5 ] || { fail "recorded $(test_files) test cases, want 5"; tail -30 record.log; exit 1; }
 FORM_TC="$(grep -l 'url: .*/form-submit$' keploy/test-set-0/tests/*.yaml | head -n1)"
 [ -n "$FORM_TC" ] || fail "no recorded form-submit test case found"
@@ -488,6 +514,10 @@ echo "== 10. no data race =="
 for f in record.log plain.log follow.log wrong.log stale.log nocreate.log numberid.log useranswer.log userread.log off.log offplain.log; do
   grep -q 'WARNING: DATA RACE' "$f" 2>/dev/null && fail "data race in $f"
 done
+
+# keploy stops the app it started: one that outlives the last replay is its
+# fault, and cleanup, which ends it, must not hide it.
+LEFT="$(pgrep -af "^python3 app\.py $APP $DEP")" && fail "the app outlived keploy: $LEFT"
 
 if [ "$FAIL" -ne 0 ]; then
   echo "VARIABLES E2E: FAILED ($FAIL)"

@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/synhold"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -48,10 +47,10 @@ func TestAnH2PortAlsoReachedAsAnOutsideDependencyIsNoChild(t *testing.T) {
 // a real proxy's Mock forgets the previous session's staged ports.
 func TestAProxysMockForgetsTheStagedPorts(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
+	isolateGlobalSyncMock(t)
 	staged := testnet.RefusedAddr(t, "tcp")
 	recorded.forget()
 	t.Cleanup(recorded.forget)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())

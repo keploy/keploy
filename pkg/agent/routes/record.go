@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -572,12 +573,22 @@ func (a *Agent) HandleKeylogStream(w http.ResponseWriter, r *http.Request) {
 // flushOnWrite invokes http.Flusher.Flush after every Write so
 // streamed bytes leave the agent's buffer immediately.
 type flushOnWrite struct {
-	w       http.ResponseWriter
-	flusher http.Flusher
+	w             http.ResponseWriter
+	flusher       http.Flusher
+	headerChecked atomic.Bool
 }
 
 func (f *flushOnWrite) Write(p []byte) (int, error) {
-	n, err := f.w.Write(p)
+	rw := f.w
+	if f.headerChecked.CompareAndSwap(false, true) {
+		if rw.Header().Get("Content-Type") == "" {
+			rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		if rw.Header().Get("X-Content-Type-Options") == "" {
+			rw.Header().Set("X-Content-Type-Options", "nosniff")
+		}
+	}
+	n, err := rw.Write(p)
 	if n > 0 {
 		f.flusher.Flush()
 	}
@@ -664,19 +675,6 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set up Multipart Writer
-	mw := multipart.NewWriter(w)
-	defer func() {
-		if err := mw.Close(); err != nil {
-			streamWriteFailed(a.logger, r, "failed to close multipart writer", err)
-		}
-		// Flush the final boundary so the client sees a clean EOF
-		// instead of "unexpected EOF" when the connection tears down.
-		flusher.Flush()
-	}()
-	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
-	w.Header().Set("Cache-Control", "no-cache")
-
 	// Create a context with the request's context to manage cancellation
 	errGrp, _ := errgroup.WithContext(r.Context())
 	ctx := context.WithValue(r.Context(), models.ErrGroupKey, errGrp)
@@ -706,6 +704,26 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", stopReason, err), http.StatusInternalServerError)
 		return // Important: return after handling the error
 	}
+
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	w = trackedW
+
+	// Set up Multipart Writer after setup error paths succeed so error
+	// replies are never wrapped with a multipart boundary or counted as
+	// frame drain progress.
+	mw := multipart.NewWriter(w)
+	defer func() {
+		if err := mw.Close(); err != nil {
+			streamWriteFailed(a.logger, r, "failed to close multipart writer", err)
+		}
+		// Flush the final boundary so the client sees a clean EOF
+		// instead of "unexpected EOF" when the connection tears down.
+		flusher.Flush()
+	}()
+	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Test cases built and not yet taken here wait in tc: a stop's drain
 	// waits for them (syncMock BacklogBefore).
 	defer syncmgr.Get().WatchTestCaseQueue(func() int { return len(tc) })()
@@ -1403,6 +1421,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// nothing from before it): the summary counts it.
 	drain:
 		for {
+			if r.Context().Err() != nil {
+				return
+			}
 			select {
 			case t, ok := <-tc:
 				if !ok {
@@ -1418,6 +1439,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			default:
 				break drain
 			}
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		if hold != nil && !release() {
 			return
@@ -1633,10 +1657,6 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 
 	a.logger.Debug("Received request to handle outgoing mocks")
 
-	// Headers for a binary gob stream
-	w.Header().Set("Content-Type", "application/x-gob")
-	w.Header().Set("Cache-Control", "no-cache")
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
@@ -1662,6 +1682,11 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 
 	a.logger.Debug("Streaming outgoing mocks to client")
 
+	// Headers for a binary gob stream
+	w.Header().Set("Content-Type", "application/x-gob")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
 	// Closed once this stream's client, told the agent holds nothing more
 	// from before its stop, asks the agent to end its streams. Taken before
 	// the headers go out: once they are flushed the client may ask.
@@ -1670,7 +1695,9 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	// Flush the headers to establish the connection immediately
 	flusher.Flush()
 
-	enc := gob.NewEncoder(w)
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	enc := gob.NewEncoder(trackedW)
 	// The record log names, once each, the processes its calls came from
 	// (starts.Registry.StampOrigin).
 	starts.Default.SetLogger(a.logger)
@@ -1732,6 +1759,9 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 		// that a mock still on its way here could outlast.
 	drain:
 		for {
+			if r.Context().Err() != nil {
+				return
+			}
 			select {
 			case m, ok := <-mockChan:
 				if !ok {
@@ -1743,6 +1773,9 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 			default:
 				break drain
 			}
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		if err := enc.Encode(&models.Mock{Kind: models.StreamEndKind}); err != nil {
 			a.logger.Debug("could not end the outgoing stream with its marker", zap.Error(err))
@@ -1779,7 +1812,6 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 	defer holdForDrain(r)()
 	defer attachFrameStream(r)()
 	a.logger.Debug("Received request to handle mappings stream")
-	w.Header().Set("Content-Type", "application/json")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
@@ -1792,6 +1824,10 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	// Closed once this stream's client, told the agent holds nothing more
 	// from before its stop, mappings included, asks the agent to end its
@@ -1807,7 +1843,16 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	enc := json.NewEncoder(w)
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	enc := json.NewEncoder(trackedW)
+	put := func(mapping models.TestMockMapping) bool {
+		if err := enc.Encode(mapping); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
 
 	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
 	drainAndEnd := func() {
@@ -1816,17 +1861,23 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 		// that a mapping still on its way here could outlast.
 	drain:
 		for {
+			if r.Context().Err() != nil {
+				return
+			}
 			select {
 			case mapping, ok := <-mappingChan:
 				if !ok {
 					break drain
 				}
-				if err := enc.Encode(mapping); err != nil {
+				if !put(mapping) {
 					return
 				}
 			default:
 				break drain
 			}
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		if err := enc.Encode(models.TestMockMapping{StreamEnd: true}); err != nil {
 			a.logger.Debug("could not end the mapping stream with its marker", zap.Error(err))
@@ -1850,10 +1901,9 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if err := enc.Encode(mapping); err != nil {
+			if !put(mapping) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

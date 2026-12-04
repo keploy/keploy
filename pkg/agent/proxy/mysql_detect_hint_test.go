@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -270,6 +269,7 @@ func TestHandleConnectionRelaysAClientFirstServiceOnAMysqlPort(t *testing.T) {
 
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
+	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
 	parser := relayParser{relayed: make(chan string, 1)}
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{
@@ -280,7 +280,6 @@ func TestHandleConnectionRelaysAClientFirstServiceOnAMysqlPort(t *testing.T) {
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	// The destination's port stands for 4000: known as MySQL.
 	p.mysqlPorts.Learn(uint32(mustPort(t, addr)))
 

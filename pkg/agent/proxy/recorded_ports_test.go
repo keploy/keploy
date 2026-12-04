@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/synhold"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -197,11 +196,11 @@ func TestAPortReachedOnlyInsideATestIsRecordedUnderTheProvenSwitch(t *testing.T)
 // stopped one of those ports is not left to the record path).
 func TestAProxysMockKeepsTheSeededPortsAndItsRecordForgetsThem(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
+	isolateGlobalSyncMock(t)
 	plain, kid := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
 	store := localPortsStore(t, plain, kid)
 	recorded.forget()
 	t.Cleanup(recorded.forget)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())

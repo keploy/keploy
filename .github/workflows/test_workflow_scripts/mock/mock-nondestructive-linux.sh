@@ -85,6 +85,8 @@ def test_health(): assert get("/health")["path"]=="/health"
 PY
 
 # start_dep: starts the dependency and waits for its ready line (DEP_PID).
+DEP_PID=""
+trap '[ -z "$DEP_PID" ] || { kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; }' EXIT
 start_dep() {
   : > dep.log
   python3 depserver.py "$PORT" >dep.log 2>&1 &
@@ -94,7 +96,7 @@ start_dep() {
     sleep 0.1
   done
 }
-stop_dep() { kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; }
+stop_dep() { kill "$DEP_PID" 2>/dev/null; wait "$DEP_PID" 2>/dev/null; DEP_PID=""; }
 
 SET=nd
 MFILE="keploy/$SET/mocks.yaml"

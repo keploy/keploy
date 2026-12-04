@@ -145,7 +145,7 @@ BASE=${PHASE%-proven}
 PROVEN=""
 [ "$BASE" != "$PHASE" ] && PROVEN=1
 PIDS=""
-trap '[ -z "$PIDS" ] || kill $PIDS 2>/dev/null' EXIT
+trap '[ -z "$PIDS" ] || { kill $PIDS 2>/dev/null; wait $PIDS 2>/dev/null; }' EXIT
 # ready PID FILE: waits for the server PID to say "ready" in FILE, once it
 # listens; a server that exits first fails the phase.
 ready() {

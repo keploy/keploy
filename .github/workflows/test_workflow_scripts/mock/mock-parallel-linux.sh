@@ -385,7 +385,7 @@ PY
 
 python3 dep.py "$PORT" > dep.log 2>&1 &
 DP=$!
-trap 'kill "$DP" 2>/dev/null' EXIT
+trap 'kill "$DP" 2>/dev/null; wait "$DP" 2>/dev/null' EXIT
 until grep -qx ready dep.log 2>/dev/null; do
   kill -0 "$DP" 2>/dev/null || { echo "FAIL: the dependency exited before it listened"; cat dep.log; exit 1; }
   sleep 0.1

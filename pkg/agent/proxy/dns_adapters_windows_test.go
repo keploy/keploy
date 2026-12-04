@@ -16,7 +16,6 @@ import (
 
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"golang.org/x/sys/windows"
@@ -242,8 +241,8 @@ func TestOnWindowsARecordingAsksEachAdapterAsWindowsDoes(t *testing.T) {
 	if i := slices.Index(p.dnsUpstreamServers, firstRowServer); i <= 0 || i+1 >= len(p.dnsUpstreamServers) || p.dnsUpstreamServers[i+1] != secondRowServer {
 		t.Fatalf("a recording asks %v, want %s then %s after the preferred adapter's server", p.dnsUpstreamServers, firstRowServer, secondRowServer)
 	}
+	isolateGlobalSyncMock(t)
 	mc := make(chan *models.Mock, 8)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	session := &agent.Session{Mode: models.MODE_RECORD, MC: mc}
 
 	reproduced := 0

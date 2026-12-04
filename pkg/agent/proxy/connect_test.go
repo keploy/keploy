@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/logleak"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -296,6 +295,7 @@ func TestAMethodThatOnlyBeginsCONNEIsNoTunnel(t *testing.T) {
 	}()
 	logger, logs := logleak.Observe()
 	cfg := config.New()
+	isolateGlobalSyncMock(t)
 	cfg.Agent.Mode = models.MODE_RECORD
 	p := New(logger, fakeDestInfo{dest: ipv4Dest(t, ln.Addr().String())}, cfg)
 	if err := p.InitIntegrations(context.Background()); err != nil {
@@ -304,7 +304,6 @@ func TestAMethodThatOnlyBeginsCONNEIsNoTunnel(t *testing.T) {
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	app, src := acceptedConn(t)
 	done := make(chan error, 1)
 	go func() { done <- p.handleConnection(context.Background(), src) }()
@@ -328,6 +327,7 @@ func TestAMethodThatOnlyBeginsCONNEIsNoTunnel(t *testing.T) {
 // and never to the CONNECT tunnel, which refused it with an ERROR. No line
 // about the connection, and not its error, holds the client's text.
 func TestAMethodThatOnlyBeginsCONNEIsNoTunnelInAReplay(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	logger, logs := logleak.Observe()
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
@@ -336,7 +336,6 @@ func TestAMethodThatOnlyBeginsCONNEIsNoTunnelInAReplay(t *testing.T) {
 	if err := p.InitIntegrations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	if err := p.Mock(context.Background(), models.OutgoingOptions{DisableMysqlAutoDetect: true, Mocking: true}); err != nil {
 		t.Fatal(err)
 	}

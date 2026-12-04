@@ -14,7 +14,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -75,6 +74,7 @@ func throughHandler(t *testing.T, mode models.Mode, parser integrations.Integrat
 	upstream := ln.Addr().String()
 	cfg := config.New()
 	cfg.Agent.Mode = mode
+	isolateGlobalSyncMock(t)
 	p := New(logger, fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 	p.nsswitchData = []byte("preseeded-by-test") // see testProxy
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: parser}
@@ -83,7 +83,6 @@ func throughHandler(t *testing.T, mode models.Mode, parser integrations.Integrat
 		if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	} else if err := p.Mock(context.Background(), models.OutgoingOptions{DisableMysqlAutoDetect: true, Mocking: true}); err != nil {
 		t.Fatal(err)
 	}
