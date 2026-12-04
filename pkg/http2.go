@@ -1055,16 +1055,21 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// :scheme is what the app's client said, and a client behind a TLS
 	// terminator (a load balancer's TLS listener, a gateway) says https while
 	// the app itself serves cleartext: an answer that is not TLS at all (the
-	// first record is no TLS handshake), or a loopback connection closed/reset
-	// before any TLS record by an app confirmed to speak cleartext HTTP/2 (as
-	// happens on Windows when a cleartext gRPC server's TCP RST overtakes its
-	// initial SETTINGS frame, or on a loopback h2c server that rejects a bad
-	// preface before writing SETTINGS), is such an app, and the call is sent
-	// to that same peer address again in cleartext, on a new connection, as
-	// recorded. A dropped handshake on a non-loopback peer is never downgraded
-	// to cleartext. The handshake is bounded as the call is (APITimeout, else
-	// defaultGrpcCallTimeout): an app that accepts and then says nothing
-	// cannot hang the test set.
+	// first record is no TLS handshake, and no TLS record was seen first) when
+	// the dialed peer is loopback, the target host equals
+	// SimulationConfig.CleartextGRPCFallbackHost, or the dialed host:port
+	// equals SimulationConfig.CleartextGRPCFallbackTarget, or a loopback
+	// connection closed/reset before any TLS record by an app confirmed to
+	// speak cleartext HTTP/2 (as happens on Windows when a cleartext gRPC
+	// server's TCP RST overtakes its initial SETTINGS frame, or on a loopback
+	// h2c server that rejects a bad preface before writing SETTINGS), is such
+	// an app, and the call is sent to that same peer address again in
+	// cleartext, on a new connection, as recorded. Neither fallback runs for a
+	// peer address whose TLS handshake already succeeded in this run
+	// (TLSVerifiedAddrs), and a dropped handshake on a non-loopback peer is
+	// never downgraded to cleartext. The handshake is bounded as the call is
+	// (APITimeout, else defaultGrpcCallTimeout): an app that accepts and then
+	// says nothing cannot hang the test set.
 	if strings.EqualFold(grpcReq.Headers.PseudoHeaders[":scheme"], "https") {
 		hsTimeout := time.Duration(cfg.APITimeout) * time.Second
 		if hsTimeout <= 0 {
@@ -1072,7 +1077,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
 		peek := &tlsPeekConn{Conn: conn}
-		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig)
+		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig, cfg.TLSVerifiedAddrs)
 		var notTLS tls.RecordHeaderError
 		cleartext := false
 		cleartextByDrop := false
@@ -1080,17 +1085,24 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		switch {
 		case err == nil:
 			conn = tlsConn
-		case errors.As(err, &notTLS):
+		case errors.As(err, &notTLS) && !peek.sawTLSRecord() && allowCleartextGRPCFallback(conn, authority, cfg):
 			cleartext = true
 			if addr := conn.RemoteAddr(); addr != nil {
 				redialAddr = addr.String()
 			}
-		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
+		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && !cfg.TLSVerifiedAddrs.Has(conn.RemoteAddr().String()) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
 			cleartext = true
 			cleartextByDrop = true
 			redialAddr = conn.RemoteAddr().String()
 		default:
 			cancelHS()
+			peerAddr := ""
+			if addr := conn.RemoteAddr(); addr != nil {
+				peerAddr = addr.String()
+			}
+			if errors.As(err, &notTLS) && !peek.sawTLSRecord() && !cfg.TLSVerifiedAddrs.Has(peerAddr) {
+				return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: the server did not answer with TLS; to replay this gRPC test over plain HTTP/2 use --base-path http://%s: %w", formatDialedHostPort(authority), err)
+			}
 			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
 		}
 		cancelHS()
@@ -1103,9 +1115,9 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 					zap.String("testcase", tc.Name))
 			}
 			_ = conn.Close()
-			redialed, err := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
-			if err != nil {
-				return nil, fmt.Errorf("failed to dial: %w", err)
+			redialed, dialErr := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
+			if dialErr != nil {
+				return nil, fmt.Errorf("failed to dial %s for cleartext fallback after TLS handshake error (%w): %w", redialAddr, err, dialErr)
 			}
 			conn = redialed
 		}
@@ -1480,8 +1492,9 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 // names the service, not where keploy reaches it. HTTP/2 is asked for by
 // ALPN, as a gRPC client asks. base, when set, is the replay's TLS
 // configuration (its roots, a pinned certificate); its server name, when it
-// has one, stands.
-func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config) (net.Conn, error) {
+// has one, stands. The peer's address goes into verified as soon as the
+// handshake has succeeded, the protocol it then negotiated aside.
+func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config, verified *TLSVerifiedAddrSet) (net.Conn, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if base != nil {
 		cfg = base.Clone()
@@ -1501,11 +1514,51 @@ func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority stri
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
+	if addr := conn.RemoteAddr(); addr != nil {
+		verified.Mark(addr.String())
+	}
 	if p := tlsConn.ConnectionState().NegotiatedProtocol; p != "" && p != "h2" {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("the app negotiated %q, not HTTP/2", p)
 	}
 	return tlsConn, nil
+}
+
+// TLSVerifiedAddrSet records dialed peer addresses (conn.RemoteAddr().String())
+// whose TLS handshake succeeded during a replay run so later calls to the same
+// address never fall back to cleartext. Nil receivers are safe no-ops.
+type TLSVerifiedAddrSet struct {
+	mu    sync.Mutex
+	addrs map[string]struct{}
+}
+
+// NewTLSVerifiedAddrSet creates an empty per-run TLS-verified address set.
+func NewTLSVerifiedAddrSet() *TLSVerifiedAddrSet {
+	return &TLSVerifiedAddrSet{addrs: make(map[string]struct{})}
+}
+
+// Mark records addr as having completed a verified TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Mark(addr string) {
+	if s == nil || addr == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.addrs == nil {
+		s.addrs = make(map[string]struct{})
+	}
+	s.addrs[addr] = struct{}{}
+	s.mu.Unlock()
+}
+
+// Has reports whether addr has already completed a TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Has(addr string) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.addrs[addr]
+	s.mu.Unlock()
+	return ok
 }
 
 // isLoopbackPeer reports whether conn's dialed peer is on this machine's
@@ -1516,6 +1569,90 @@ func isLoopbackPeer(conn net.Conn) bool {
 	}
 	a, ok := conn.RemoteAddr().(*net.TCPAddr)
 	return ok && a.IP.IsLoopback()
+}
+
+// normalizeFallbackHost canonicalizes a bare hostname or IP literal (without
+// port) for exact comparison against SimulationConfig.CleartextGRPCFallbackHost.
+func normalizeFallbackHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// matchesCleartextFallbackHost reports whether authority's host component
+// equals allowedHost (a caller-chosen hostname or IP literal without port).
+func matchesCleartextFallbackHost(authority, allowedHost string) bool {
+	allowed := normalizeFallbackHost(allowedHost)
+	if allowed == "" {
+		return false
+	}
+	targetHost := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		targetHost = h
+	}
+	target := normalizeFallbackHost(targetHost)
+	return target != "" && target == allowed
+}
+
+// matchesCleartextFallbackTarget reports whether authority's host and port
+// both equal allowedTarget (an exact host:port opted in via --base-path
+// http://host[:port]). Both inputs must carry a valid non-zero port.
+func matchesCleartextFallbackTarget(authority, allowedTarget string) bool {
+	allowedTarget = strings.TrimSpace(allowedTarget)
+	if allowedTarget == "" {
+		return false
+	}
+	allowedHostRaw, allowedPortRaw, err := net.SplitHostPort(allowedTarget)
+	if err != nil {
+		return false
+	}
+	targetHostRaw, targetPortRaw, err := net.SplitHostPort(strings.TrimSpace(authority))
+	if err != nil {
+		return false
+	}
+	allowedPort, err := strconv.ParseUint(allowedPortRaw, 10, 16)
+	if err != nil || allowedPort == 0 {
+		return false
+	}
+	targetPort, err := strconv.ParseUint(targetPortRaw, 10, 16)
+	if err != nil || targetPort == 0 || targetPort != allowedPort {
+		return false
+	}
+	allowedHost := normalizeFallbackHost(allowedHostRaw)
+	targetHost := normalizeFallbackHost(targetHostRaw)
+	return allowedHost != "" && targetHost == allowedHost
+}
+
+// formatDialedHostPort returns authority formatted cleanly as host:port (with
+// brackets around IPv6 literals) for actionable user-facing messages.
+func formatDialedHostPort(authority string) string {
+	if h, p, err := net.SplitHostPort(authority); err == nil {
+		return net.JoinHostPort(h, p)
+	}
+	return authority
+}
+
+// allowCleartextGRPCFallback reports whether SimulateGRPC may replay a :scheme
+// https call in cleartext after receiving a non-TLS answer from conn.
+func allowCleartextGRPCFallback(conn net.Conn, authority string, cfg SimulationConfig) bool {
+	if conn == nil {
+		return false
+	}
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return false
+	}
+	if cfg.TLSVerifiedAddrs.Has(addr.String()) {
+		return false
+	}
+	return isLoopbackPeer(conn) ||
+		matchesCleartextFallbackHost(authority, cfg.CleartextGRPCFallbackHost) ||
+		matchesCleartextFallbackTarget(authority, cfg.CleartextGRPCFallbackTarget)
 }
 
 // tlsPeekConn wraps a net.Conn during a TLS client handshake and remembers the

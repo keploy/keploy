@@ -394,6 +394,22 @@ type SimulationConfig struct {
 	// relaxing TLS verification globally. Default nil preserves the
 	// stdlib system-pool behaviour.
 	TLSConfig *tls.Config
+	// CleartextGRPCFallbackHost, when non-empty, names the single non-loopback
+	// host (hostname or IP literal, without port) for which SimulateGRPC may
+	// fall back to cleartext HTTP/2 when a call recorded with :scheme https
+	// receives a non-TLS answer (tls.RecordHeaderError). Loopback peers remain
+	// eligible without this opt-in; any other non-loopback peer fails closed.
+	CleartextGRPCFallbackHost string
+	// CleartextGRPCFallbackTarget, when non-empty, names a single exact
+	// non-loopback host:port (for example from --base-path http://host:port)
+	// for which SimulateGRPC may fall back to cleartext HTTP/2 on a non-TLS
+	// answer. Both host and port must match the dialed authority.
+	CleartextGRPCFallbackTarget string
+	// TLSVerifiedAddrs, when non-nil, tracks dialed peer addresses
+	// (conn.RemoteAddr().String()) whose TLS handshake already succeeded in
+	// this run. SimulateGRPC never falls back to cleartext for an address in
+	// this set.
+	TLSVerifiedAddrs *TLSVerifiedAddrSet
 	// AppPortReachability, when non-nil, is asked about a test request that
 	// was refused, reset or dropped before an answer: an address the app can
 	// never be reached at fails the test at once, saying why, instead of
@@ -909,6 +925,21 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// HTTP/1.1; a TLS one negotiating it.
 	if tc.HTTPReq.ProtoMajor == 2 {
 		useHTTP2(client, req.URL.Scheme, disableCompression)
+	}
+
+	if req.URL.Scheme == "https" && cfg.TLSVerifiedAddrs != nil {
+		// net/http hands a request its connection only once the TLS handshake
+		// on it has succeeded: a gRPC test of the run at the same address is
+		// never replayed in cleartext after that (SimulateGRPC).
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(got httptrace.GotConnInfo) {
+				if got.Conn != nil {
+					if addr := got.Conn.RemoteAddr(); addr != nil {
+						cfg.TLSVerifiedAddrs.Mark(addr.String())
+					}
+				}
+			},
+		}))
 	}
 
 	return &preparedHTTPRequest{

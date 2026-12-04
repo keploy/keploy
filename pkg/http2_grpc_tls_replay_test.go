@@ -603,7 +603,7 @@ func nonLoopbackIPv4(t *testing.T) string {
 		t.Fatal(err)
 	}
 	for _, a := range addrs {
-		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() && !ipNet.IP.IsLinkLocalUnicast() && !ipNet.IP.IsLinkLocalMulticast() {
 			return ipNet.IP.String()
 		}
 	}
