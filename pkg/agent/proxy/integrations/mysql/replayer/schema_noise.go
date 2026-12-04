@@ -59,7 +59,11 @@ var _ mocknoise.JSONBodyDiffer = mysqlNoiseAdapter{}
 // the bodies as mocknoise.JSONBody, so the strict gate's live body, compared
 // with every candidate of a command, is decoded once (strictGate.bodyDocFor).
 func (mysqlNoiseAdapter) DiffJSONBodies(_ *models.Mock, recorded, live *mocknoise.JSONBody, known map[string][]string, typeStrict map[string]struct{}, valueChangesOnly bool, valIsNoise func(string) bool) (map[string][]string, bool) {
-	return mocknoise.DetectJSONBodyDrift(recorded, live, known, typeStrict, valueChangesOnly, valIsNoise)
+	drift, comparable := mocknoise.DetectJSONBodyDrift(recorded, live, known, typeStrict, valueChangesOnly, valIsNoise)
+	if comparable && len(drift) > 0 {
+		drift = dropRedactedValueMatches(drift, recorded, live)
+	}
+	return drift, comparable
 }
 
 // NoiseAdapter exposes MySQL's mock-noise adapter so the top-level MySQL parser

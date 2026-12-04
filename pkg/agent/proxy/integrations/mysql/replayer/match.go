@@ -3848,10 +3848,16 @@ func paramValueEqual(a, b interface{}, nc *util.NoiseChecker) bool {
 	switch av := a.(type) {
 	case []byte:
 		bv, ok := b.([]byte)
-		return ok && bytes.Equal(av, bv)
+		if !ok {
+			return false
+		}
+		return bytes.Equal(av, bv) || redactedValueEqual(string(bv), string(av))
 	case string:
 		bv, ok := b.(string)
-		return ok && av == bv
+		if !ok {
+			return false
+		}
+		return av == bv || redactedValueEqual(bv, av)
 	case int:
 		switch bv := b.(type) {
 		case int:
