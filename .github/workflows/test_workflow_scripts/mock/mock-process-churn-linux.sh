@@ -90,7 +90,7 @@ SH
 : > dep.log
 python3 dep.py "$PORT" "$WORK/dep.log" > dep.out 2>&1 &
 DP=$!
-trap 'kill "$DP" 2>/dev/null' EXIT
+trap 'kill "$DP" 2>/dev/null; wait "$DP" 2>/dev/null' EXIT
 until grep -qx ready dep.out 2>/dev/null; do
   kill -0 "$DP" 2>/dev/null || { echo "FAIL: the dependency on :$PORT exited before it listened"; cat dep.out; exit 1; }
   sleep 0.1

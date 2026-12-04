@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -59,6 +58,7 @@ func smtpServer(served chan<- string) func(c net.Conn) {
 // the probe reads a greeting with.
 func recordingProxy(t *testing.T, addr string, logger *zap.Logger) *Proxy {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
 	p := New(logger, fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
@@ -68,7 +68,6 @@ func recordingProxy(t *testing.T, addr string, logger *zap.Logger) *Proxy {
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	return p
 }
 

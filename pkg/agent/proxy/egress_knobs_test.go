@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -29,13 +28,13 @@ func egressLines(logs *observer.ObservedLogs) []string {
 // Proxy.Mock.
 func replayProxy(t *testing.T, globalPassthrough bool) (*Proxy, *observer.ObservedLogs) {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	core, logs := observer.New(zapcore.InfoLevel)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	cfg.Agent.GlobalPassthrough = globalPassthrough
 	p := New(zap.New(core), fakeDestInfo{}, cfg)
 	p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	return p, logs
 }
 

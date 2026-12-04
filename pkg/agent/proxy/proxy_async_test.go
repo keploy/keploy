@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -229,12 +228,7 @@ func TestExactServingAdvancesTheAsyncLanesAsPerTestWindowsDid(t *testing.T) {
 }
 
 func TestProxyNewWiresSyncMockAsyncMatcher(t *testing.T) {
-	mgr := syncMock.Get()
-	t.Cleanup(func() {
-		mgr.SetAsyncMatcher(nil)
-		mgr.SetOutputChannel(nil)
-		mgr.StartRecordSession()
-	})
+	mgr := isolateGlobalSyncMock(t)
 
 	cfg := config.New()
 	cfg.Async.Lanes = []models.AsyncLane{{
@@ -319,12 +313,7 @@ done:
 }
 
 func TestProxyNewWithoutLanesPreservesExistingAsyncMatcher(t *testing.T) {
-	mgr := syncMock.Get()
-	t.Cleanup(func() {
-		mgr.SetAsyncMatcher(nil)
-		mgr.SetOutputChannel(nil)
-		mgr.StartRecordSession()
-	})
+	mgr := isolateGlobalSyncMock(t)
 
 	called := false
 	mgr.SetAsyncMatcher(func(m *models.Mock) bool {
@@ -337,7 +326,12 @@ func TestProxyNewWithoutLanesPreservesExistingAsyncMatcher(t *testing.T) {
 	cfg := config.New()
 	_ = New(zap.NewNop(), nil, cfg)
 
+	// Bind a local output channel before AddMock so the synthetic watch mock
+	// (which has nil Spec.HTTPReq) forwards straight to out instead of sitting
+	// buffered in syncMock.Get() for a later test to inherit.
+	out := make(chan *models.Mock, 4)
 	mgr.StartRecordSession()
+	mgr.SetOutputChannel(out)
 	watch := &models.Mock{
 		Kind: models.HTTP,
 		Name: "embedder-watch",
@@ -349,4 +343,10 @@ func TestProxyNewWithoutLanesPreservesExistingAsyncMatcher(t *testing.T) {
 	mgr.AddMock(watch)
 	require.True(t, called, "proxy.New with no Async.Lanes must not clear an existing syncMock async matcher")
 	require.True(t, watch.TestModeInfo.IsAsyncLane, "pre-installed async matcher must still tag matching mocks")
+	select {
+	case got := <-out:
+		require.Same(t, watch, got, "bound output channel must receive the watch mock directly instead of buffering it")
+	default:
+		t.Fatal("watch mock was buffered instead of delivered to the bound output channel")
+	}
 }

@@ -159,7 +159,19 @@ with socketserver.ThreadingTCPServer((BIND, PORT), H) as s: s.serve_forever()
 PY
 
 PIDS=()
+DRIVER=""
+KEPLOY=""
 down() {
+  if [ -n "$DRIVER" ]; then
+    kill "$DRIVER" 2>/dev/null
+    wait "$DRIVER" 2>/dev/null
+    DRIVER=""
+  fi
+  if [ -n "$KEPLOY" ]; then
+    kill "$KEPLOY" 2>/dev/null
+    hang_wait "$KEPLOY" 2>/dev/null
+    KEPLOY=""
+  fi
   [ "${#PIDS[@]}" -eq 0 ] && return
   kill "${PIDS[@]}" 2>/dev/null
   wait "${PIDS[@]}" 2>/dev/null
@@ -252,6 +264,7 @@ echo "record exit status: $?"
 # Once keploy is gone nothing will answer a driver still waiting for the app.
 [ -e app.up ] || kill "$DRIVER" 2>/dev/null
 wait "$DRIVER" || fail "the requests to record did not all get an answer"
+DRIVER=""
 down
 grep -q '"total": 14' drive.log || fail "the app did not price the order while recording: $(cat drive.log)"
 grep -q '"asked": "/echo/a%2Fb/?q=a%20b%23c%26d%3De"' drive.log || fail "the app was not asked the escaped request while recording: $(cat drive.log)"
@@ -452,6 +465,7 @@ BEFORE=$FAIL
 kill -INT "$KEPLOY"
 hang_wait "$KEPLOY"
 rc=$?
+KEPLOY=""
 down
 sed -i 's/\x1b\[[0-9;]*m//g' stopped.log
 [ "$rc" -eq 0 ] || fail "stopped: exit code $rc, want 0: the run was stopped with no test failed"
@@ -498,6 +512,7 @@ for stop in INT:130 TERM:143 HUP:129; do
   fi
   hang_wait "$KEPLOY"
   rc=$?
+  KEPLOY=""
   sed -i 's/\x1b\[[0-9;]*m//g' "$name.log"
   [ "$rc" -eq "$want" ] || fail "$name: exit code $rc, want $want: the run was stopped before any test got a verdict"
   got=$(report_of "$RUN" 2>/dev/null)

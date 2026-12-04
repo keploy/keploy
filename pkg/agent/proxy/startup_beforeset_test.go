@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -43,11 +42,11 @@ func runProvenModes(t *testing.T, fn func(t *testing.T)) {
 // without requiring the caller to drain manually.
 func TestBeginTestErrorCaptureFlushesQueuedBootMissIntoBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		// Repeat across multiple iterations to exercise the drain-vs-Begin
@@ -86,11 +85,11 @@ func TestBeginTestErrorCaptureFlushesQueuedBootMissIntoBeforeSet(t *testing.T) {
 // miss marked between Test #1 and Test #2 stays Between (not BeforeSet).
 func TestLateBootMissMarkedBeforeFirstTestAttributedToBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -194,11 +193,11 @@ func TestLateBootMissMarkedBeforeFirstTestAttributedToBeforeSet(t *testing.T) {
 // as BeforeSet; the carried miss must remain Between under proven mode.
 func TestPostFirstTestPoolMissNotBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -278,11 +277,11 @@ func TestPostFirstTestPoolMissNotBeforeSet(t *testing.T) {
 // whereas a miss after Test #1's window is staged belongs to Test #1.
 func TestPreFirstTestWindowMissAttributedToBeforeSetBothModes(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -343,11 +342,11 @@ func TestPreFirstTestWindowMissAttributedToBeforeSetBothModes(t *testing.T) {
 // at the next test set boundary.
 func TestZeroStartWindowTestMissNotBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -431,11 +430,11 @@ func TestZeroStartWindowTestMissNotBeforeSet(t *testing.T) {
 // scope test #1 and scope test #2 is not misattributed to BeforeSet.
 func TestScopePostFirstTestMissNotBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -586,11 +585,11 @@ func TestRoundSnapshotAndRoundMetaBeforeFirstTest(t *testing.T) {
 // Missed and truthfully reports inFlightCounted=false with inFlight=0.
 func TestMockActivityDefaultModeReportsInFlightNotCounted(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
+	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	p.nsswitchData = []byte("preseeded-by-test")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	p.StartErrorDrain(ctx)
 
 	if p.keepsConnections() {
@@ -618,11 +617,11 @@ func TestMockActivityDefaultModeReportsInFlightNotCounted(t *testing.T) {
 // ResetForReplaySession.
 func TestMockActivityCountsServedMissedAndResetsOnNewSession(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
@@ -692,9 +691,9 @@ func TestMockActivityCountsServedMissedAndResetsOnNewSession(t *testing.T) {
 // resets cleanly when a new replay session starts.
 func TestMockActivityAggregatesWorkerConsumed(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
+	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 	p.nsswitchData = []byte("preseeded-by-test")
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 
 	if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
 		t.Fatal(err)
@@ -813,11 +812,11 @@ func TestMockActivityInFlightTracksActiveReplayRequest(t *testing.T) {
 // misclassified as Between or Test #2).
 func TestLateStartupMissCarriedIntoTest2StaysBeforeSet(t *testing.T) {
 	runProvenModes(t, func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p := New(zap.NewNop(), fakeDestInfo{}, config.New())
 		p.nsswitchData = []byte("preseeded-by-test")
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		p.StartErrorDrain(ctx)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {

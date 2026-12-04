@@ -369,8 +369,10 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 			logger := zap.NewNop()
 
 			// 1. RECORD: advance past startup window, then capture a sampled-out
-			//    cache-warming Mongo find + sampled-out write.
-			mgr := syncMock.Get()
+			//    cache-warming Mongo find + sampled-out write. Use a private
+			//    SyncMockManager (matching the sibling read-through tests) so
+			//    this test neither depends on nor mutates the global singleton.
+			mgr := syncMock.New(logger)
 			mgr.StartRecordSession()
 			outCh := make(chan *models.Mock, 32)
 			mapCh := make(chan models.TestMockMapping, 32)
@@ -458,6 +460,7 @@ func TestEndToEnd_SampledOutRecordToYAMLReloadToColdReplayExactFallback(t *testi
 
 			// 3. COLD REPLAY: stage reloaded mocks into MockManager.
 			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
+			t.Cleanup(mm.Close)
 			var observed atomic.Int64
 			mm.SetServedObserver(func(_ *models.Mock) { observed.Add(1) })
 			mm.SetMocksWithWindow(loaded, nil, winStart, winEnd)

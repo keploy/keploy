@@ -272,6 +272,7 @@ func TestBeforeServingIsHandedAReplayConnectionsProcess(t *testing.T) {
 		t.Fatalf("the next set's connection is handed set %d (the set before's was %d), re-arm %v; want another set, re-armed", next.set, first.set, next.err)
 	}
 
+	isolateGlobalSyncMock(t)
 	rec := New(zap.NewNop(), fakeDestInfo{dest: dest}, config.New())
 	rec.nsswitchData = []byte("preseeded-by-test")
 	if err := rec.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {

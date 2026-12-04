@@ -19,7 +19,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -358,6 +357,7 @@ func get(c net.Conn, br *bufio.Reader, path string, closeAfter bool) <-chan stri
 // recorded. Left open, everything a pooled connection carried from then on
 // would escape the recording without a word.
 func TestTheSessionResetsWhatWasPassedThroughBeforeIt(t *testing.T) {
+	isolateGlobalSyncMock(t)
 	upstream := keepAliveHTTPUpstream(t)
 	core, logs := observer.New(zapcore.WarnLevel)
 	cfg := config.New()
@@ -366,7 +366,6 @@ func TestTheSessionResetsWhatWasPassedThroughBeforeIt(t *testing.T) {
 	if err := p.InitIntegrations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 
 	// Opened, and used, while there is no session.
 	app1, src1 := acceptedConn(t)
@@ -509,13 +508,13 @@ func (c *sessionAtClose) NetConn() net.Conn { return c.Conn }
 // was reset.
 func passedThroughWithoutASession(t *testing.T, global bool) (*Proxy, *sessionAtClose) {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	upstream, _, _ := echoUpstream(t)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
 	cfg.Agent.GlobalPassthrough = global
 	p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 	p.nsswitchData = []byte("preseeded-by-test")
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	app, src := acceptedConn(t)
 	w := &sessionAtClose{Conn: src, p: p, at: make(chan *agent.Session, 1)}
 	predialedTo(t, p, w, upstream)
@@ -843,8 +842,8 @@ func TestAGlobalPassthroughOutlivesOnlyASessionThatPassesThroughToo(t *testing.T
 	})
 
 	t.Run("a recording session that intercepts TLS", func(t *testing.T) {
+		isolateGlobalSyncMock(t)
 		p, app, src, dst, done, upstreamEnded := open(t, models.MODE_RECORD)
-		t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 		if err := p.Record(context.Background(), make(chan *models.Mock, 1), models.OutgoingOptions{OpportunisticTLSIntercept: true}); err != nil {
 			t.Fatal(err)
 		}

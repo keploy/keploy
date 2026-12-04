@@ -356,6 +356,30 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/mock/mock-hangup-linux.sh"
 
+  # Base-path, templates and variables e2e (both build-recorded and
+  # latest-recorded compatibility legs). Its own job beside mock_linux so
+  # neither job approaches the 30-minute timeout cap.
+  templates_variables_linux:
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    name: templates & variables (record_replay_build)
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: build
+
       # `keploy test --base-path <url>` replays a recording against an app that
       # is already running: no agent, nothing mocked. The app's stream is
       # recorded as no test case. Every test, a streamed one an older keploy

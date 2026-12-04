@@ -935,16 +935,43 @@ func mergeByRequestTime(arrived, sorted []ownedMock) []ownedMock {
 	return append(out, sorted[j:]...)
 }
 
-// Global instance is initialized at package load time
-var instance = &SyncMockManager{
-	buffer:       make([]*models.Mock, 0, defaultMockBufferCapacity),
-	firstReqSeen: false,
-	pool:         processHold,
+// Global instance is initialized at package load time. Stored behind an
+// atomic.Pointer so tests can swap it via ReplaceForTest without data races
+// while Get() remains a single lock-free load on production paths.
+var instance atomic.Pointer[SyncMockManager]
+
+func init() {
+	instance.Store(&SyncMockManager{
+		buffer:       make([]*models.Mock, 0, defaultMockBufferCapacity),
+		firstReqSeen: false,
+		pool:         processHold,
+	})
 }
 
 // Get returns the global manager.
 func Get() *SyncMockManager {
-	return instance
+	return instance.Load()
+}
+
+// ReplaceForTest replaces the process-global manager returned by Get() with m
+// and returns an idempotent restore function that reinstates the previous
+// manager. It panics if m is nil because production callers assume Get() is
+// non-nil, and its restore panics if called out of order or concurrently after
+// another replacement has superseded m. Callers must not invoke this from
+// t.Parallel() tests that share the process-global manager concurrently.
+func ReplaceForTest(m *SyncMockManager) func() {
+	if m == nil {
+		panic("syncMock.ReplaceForTest: nil SyncMockManager")
+	}
+	prev := instance.Swap(m)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if !instance.CompareAndSwap(m, prev) {
+				panic("syncMock.ReplaceForTest: out-of-order or concurrent restore")
+			}
+		})
+	}
 }
 
 // New constructs an independent SyncMockManager with its own buffer, window

@@ -120,6 +120,7 @@ func TestTCPDNS_ExactBindAndAcceptGate(t *testing.T) {
 	cfg.ProxyPort = 0
 	cfg.DNSPort = 0
 
+	isolateGlobalSyncMock(t)
 	p := New(zap.New(core), verifier, cfg)
 	g, gctx := errgroup.WithContext(context.Background())
 	ctx, cancel := context.WithCancel(gctx)
@@ -277,6 +278,7 @@ func TestTCPDNS_RecordModeOutsiderCannotInjectMock(t *testing.T) {
 	cfg.ProxyPort = 0
 	cfg.DNSPort = 0
 
+	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), verifier, cfg)
 	g, gctx := errgroup.WithContext(context.Background())
 	ctx, cancel := context.WithCancel(gctx)

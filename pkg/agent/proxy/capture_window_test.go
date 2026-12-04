@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -284,12 +283,12 @@ func TestAMissBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T) {
 // to proven.
 func missBeforeASetsMocksAreStagedIsNotTheSets(t *testing.T, proven string) {
 	t.Setenv(provenswitch.Env, proven)
+	isolateGlobalSyncMock(t)
 	core, logs := observer.New(zap.WarnLevel)
 	p := New(zap.New(core), fakeDestInfo{}, config.New())
 	p.nsswitchData = []byte("preseeded-by-test") // Mock leaves the host's DNS alone
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	p.StartErrorDrain(ctx)
 
 	// The previous set's last test and its end read, and a call its

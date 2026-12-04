@@ -6,7 +6,6 @@ import (
 
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg/agent"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -27,9 +26,8 @@ func TestDNS_AnAnswerTheManagerDropsGivesItsQuestionBack(t *testing.T) {
 			name = "synchronous (AddMock)"
 		}
 		t.Run(name, func(t *testing.T) {
+			mgr := isolateGlobalSyncMock(t)
 			host, port := negativeUpstream(t, dns.RcodeNameError, negativeRootSOA)
-			mgr := syncMock.Get()
-			t.Cleanup(func() { mgr.SetOutputChannel(nil) })
 			p := &Proxy{logger: zap.NewNop(), dnsUpstreamServers: []string{host}, dnsUpstreamPort: port, recordedDNSMocks: newRecordedDNSMocksCache()}
 			ask := func(q dns.Question, mc chan *models.Mock) {
 				t.Helper()

@@ -25,6 +25,7 @@ import (
 
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
@@ -1054,9 +1055,14 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// :scheme is what the app's client said, and a client behind a TLS
 	// terminator (a load balancer's TLS listener, a gateway) says https while
 	// the app itself serves cleartext: an answer that is not TLS at all (the
-	// first record is no TLS handshake) is such an app, and the call is sent
-	// to it again in cleartext, on a new connection, as recorded. The
-	// handshake is bounded as the call is (APITimeout, else
+	// first record is no TLS handshake), or a loopback connection closed/reset
+	// before any TLS record by an app confirmed to speak cleartext HTTP/2 (as
+	// happens on Windows when a cleartext gRPC server's TCP RST overtakes its
+	// initial SETTINGS frame, or on a loopback h2c server that rejects a bad
+	// preface before writing SETTINGS), is such an app, and the call is sent
+	// to that same peer address again in cleartext, on a new connection, as
+	// recorded. A dropped handshake on a non-loopback peer is never downgraded
+	// to cleartext. The handshake is bounded as the call is (APITimeout, else
 	// defaultGrpcCallTimeout): an app that accepts and then says nothing
 	// cannot hang the test set.
 	if strings.EqualFold(grpcReq.Headers.PseudoHeaders[":scheme"], "https") {
@@ -1065,21 +1071,43 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 			hsTimeout = defaultGrpcCallTimeout
 		}
 		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
-		tlsConn, err := grpcTLSHandshake(hsCtx, conn, recorded, cfg.TLSConfig)
-		cancelHS()
+		peek := &tlsPeekConn{Conn: conn}
+		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig)
 		var notTLS tls.RecordHeaderError
+		cleartext := false
+		cleartextByDrop := false
+		redialAddr := authority
 		switch {
 		case err == nil:
 			conn = tlsConn
 		case errors.As(err, &notTLS):
-			logger.Debug("the app answered a call recorded with :scheme https in cleartext: its TLS ends before it; replaying in cleartext",
-				zap.String("testcase", tc.Name))
+			cleartext = true
+			if addr := conn.RemoteAddr(); addr != nil {
+				redialAddr = addr.String()
+			}
+		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
+			cleartext = true
+			cleartextByDrop = true
+			redialAddr = conn.RemoteAddr().String()
+		default:
+			cancelHS()
+			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
+		}
+		cancelHS()
+		if cleartext {
+			if cleartextByDrop {
+				logger.Debug("the loopback app dropped the TLS handshake and answered a cleartext HTTP/2 probe; replaying in cleartext",
+					zap.String("testcase", tc.Name))
+			} else {
+				logger.Debug("the app answered a call recorded with :scheme https in cleartext: its TLS ends before it; replaying in cleartext",
+					zap.String("testcase", tc.Name))
+			}
 			_ = conn.Close()
-			if conn, err = dialTCPWithConnRefusedRetry(ctx, logger, authority, cfg.AppPortReachability, tc.AppPort); err != nil {
+			redialed, err := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
+			if err != nil {
 				return nil, fmt.Errorf("failed to dial: %w", err)
 			}
-		default:
-			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
+			conn = redialed
 		}
 	}
 
@@ -1478,6 +1506,105 @@ func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority stri
 		return nil, fmt.Errorf("the app negotiated %q, not HTTP/2", p)
 	}
 	return tlsConn, nil
+}
+
+// isLoopbackPeer reports whether conn's dialed peer is on this machine's
+// loopback interface so any cleartext probe or fallback stays off the network.
+func isLoopbackPeer(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	a, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && a.IP.IsLoopback()
+}
+
+// tlsPeekConn wraps a net.Conn during a TLS client handshake and remembers the
+// first two bytes read from the peer so SimulateGRPC can tell whether the peer
+// ever started a TLS record before closing or resetting the connection.
+type tlsPeekConn struct {
+	net.Conn
+	head    [2]byte
+	headLen int
+}
+
+func (c *tlsPeekConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.headLen < len(c.head) {
+		c.headLen += copy(c.head[c.headLen:], p[:n])
+	}
+	return n, err
+}
+
+// sawTLSRecord reports whether the first two bytes read from the peer match a
+// TLS record header (content type 0x14..0x17, legacy protocol major version
+// 0x03). An initial HTTP/2 frame begins with its 24-bit length (0x00 for any
+// default-sized SETTINGS frame), never 0x14..0x17.
+func (c *tlsPeekConn) sawTLSRecord() bool {
+	return c.headLen >= 2 && c.head[0] >= 0x14 && c.head[0] <= 0x17 && c.head[1] == 0x03
+}
+
+// isTLSHandshakeDropWithoutTLS reports whether err is a peer close, reset, or
+// broken pipe during the TLS handshake (never a certificate error, TLS alert,
+// or timeout). A cleartext HTTP/2 (gRPC) server that reads only the 24-byte
+// client preface from a TLS ClientHello and closes the socket with unread
+// ClientHello bytes remaining emits a TCP RST (WSAECONNRESET on Windows,
+// ECONNRESET on Linux) or EOF; on Windows Winsock discards queued receive
+// bytes when the RST arrives, so crypto/tls surfaces wsarecv / WSAECONNRESET
+// instead of tls.RecordHeaderError.
+func isTLSHandshakeDropWithoutTLS(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		neterr.IsPeerReset(err) ||
+		neterr.IsBrokenPipe(err)
+}
+
+// http2ClientPrefaceWithSettings is the RFC 9113 §3.4 HTTP/2 client connection
+// preface followed by an empty client SETTINGS frame.
+var http2ClientPrefaceWithSettings = []byte(HTTP2Preface + "\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+
+// isCleartextHTTP2Server probes whether authority speaks cleartext HTTP/2
+// (h2c) by sending only the HTTP/2 connection preface and an empty SETTINGS
+// frame (no RPC headers or payload) and verifying that the server's first
+// 9-byte frame header is a valid non-ACK SETTINGS frame on stream 0
+// (RFC 9113 §3.4, §6.5).
+func isCleartextHTTP2Server(ctx context.Context, authority string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", authority)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = c.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(deadline)
+	}
+	if _, err := c.Write(http2ClientPrefaceWithSettings); err != nil {
+		return false
+	}
+	var hdr [9]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return false
+	}
+	return isHTTP2ServerPrefaceHeader(hdr)
+}
+
+// isHTTP2ServerPrefaceHeader reports whether hdr is the 9-byte frame header of
+// an RFC 9113 §3.4 server connection preface: a non-ACK SETTINGS frame (type
+// 0x04, ACK flag 0x01 clear) on stream 0 whose payload length is a multiple of
+// 6 octets and within DefaultMaxFrameSize (RFC 9113 §6.5).
+func isHTTP2ServerPrefaceHeader(hdr [9]byte) bool {
+	length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+	frameType := hdr[3]
+	flags := hdr[4]
+	streamID := binary.BigEndian.Uint32(hdr[5:9]) & 0x7fffffff
+	return frameType == byte(http2.FrameSettings) &&
+		(flags&byte(http2.FlagSettingsAck)) == 0 &&
+		streamID == 0 &&
+		length%6 == 0 &&
+		length <= DefaultMaxFrameSize
 }
 
 // metadataValue is one metadata name's values as a GrpcResp holds them, in

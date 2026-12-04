@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -283,6 +282,7 @@ func TestHandleConnectionRelaysAPooledConnectionOverTheProbesUpstream(t *testing
 
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
+	isolateGlobalSyncMock(t)
 	p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
 	parser := relayParser{relayed: make(chan string, 1)}
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{
@@ -293,7 +293,6 @@ func TestHandleConnectionRelaysAPooledConnectionOverTheProbesUpstream(t *testing
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 
 	app, src := acceptedConn(t)
 	done := make(chan error, 1)
@@ -520,6 +519,7 @@ func TestHandleConnectionClosesTheProbesUpstreamNothingTook(t *testing.T) {
 	})
 
 	cfg := config.New()
+	isolateGlobalSyncMock(t)
 	cfg.Agent.Mode = models.MODE_RECORD
 	p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{
@@ -528,7 +528,6 @@ func TestHandleConnectionClosesTheProbesUpstreamNothingTook(t *testing.T) {
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 
 	app, src := acceptedConn(t)
 	done := make(chan error, 1)
