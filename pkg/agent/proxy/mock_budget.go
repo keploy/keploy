@@ -1,0 +1,296 @@
+package proxy
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+
+	"go.keploy.io/server/v3/pkg/agent/memoryguard"
+	"go.uber.org/zap"
+)
+
+const (
+	// DefaultMockMemoryLimitBytes is the fallback container memory limit (1 GiB)
+	// used when neither cgroup memory limits nor GOMEMLIMIT are set.
+	DefaultMockMemoryLimitBytes int64 = 1 << 30
+
+	// replayOffHeapReserveBytes and replayGoMemLimitPercent mirror k8s-proxy's
+	// GOMEMLIMIT derivation (min(70% of container limit, limit - 512 MiB)):
+	// 688 MiB at 1200 MiB and 1680 MiB at 2400 MiB.
+	replayOffHeapReserveBytes int64 = 512 << 20
+	replayGoMemLimitPercent         = 70
+
+	// DefaultMockResidencyPercent is the share of effective GOMEMLIMIT
+	// allocated to mock residency (index + resident decoded mocks): 30% of
+	// 688 MiB ≈ 206.4 MiB at 1200 MiB, 30% of 1680 MiB = 504 MiB at 2400 MiB.
+	DefaultMockResidencyPercent = 30
+
+	// EnvMockResidentBudget overrides the mock residency budget B with either an
+	// explicit byte count (e.g. "300MiB", "314572800") or a percentage of the
+	// effective GOMEMLIMIT (e.g. "30%", "40%").
+	EnvMockResidentBudget = "KEPLOY_MOCK_RESIDENT_BUDGET"
+
+	// EnvMockWindow is the kill switch for H1's delta retain and window paths.
+	// Setting KEPLOY_MOCK_WINDOW=off (or 0/false/no) restores today's full
+	// per-test restage path.
+	EnvMockWindow = "KEPLOY_MOCK_WINDOW"
+
+	// failSafeGoMemLimitPercent is the fraction of GOMEMLIMIT at which the
+	// mock residency fail-safe shrinks caches/windows to protect against OOM.
+	failSafeGoMemLimitPercent = 85
+)
+
+// MockWindowDisabled reports whether KEPLOY_MOCK_WINDOW is explicitly set to
+// off/0/false/no, restoring today's unretained restage path.
+func MockWindowDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvMockWindow))) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// MockMemoryBudget describes the resolved mock residency budget B and its
+// provenance.
+type MockMemoryBudget struct {
+	BudgetBytes      int64
+	LimitBytes       int64 // effective GOMEMLIMIT basis (bytes)
+	ContainerBytes   int64 // raw container cgroup limit if known (0 otherwise)
+	Source           string
+	IndexBudgetBytes int64
+}
+
+// WindowBudgetBytes returns the decoded-mock residency budget remaining after
+// subtracting the compact disk index footprint (at least 0).
+func (b MockMemoryBudget) WindowBudgetBytes(indexBytes int64) int64 {
+	if indexBytes < 0 {
+		indexBytes = 0
+	}
+	rem := b.BudgetBytes - indexBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+var budgetLogOnce sync.Once
+
+// deriveEffectiveGoMemLimit mirrors k8s-proxy's replay Go heap cap from a
+// container memory limit: min(70% of limit, limit - 512 MiB), falling back to
+// 70% when limit <= 512 MiB.
+func deriveEffectiveGoMemLimit(containerLimit int64) int64 {
+	if containerLimit <= 0 {
+		return 0
+	}
+	frac := (containerLimit * replayGoMemLimitPercent) / 100
+	if containerLimit > replayOffHeapReserveBytes {
+		minusOffHeap := containerLimit - replayOffHeapReserveBytes
+		if minusOffHeap < frac {
+			return minusOffHeap
+		}
+	}
+	return frac
+}
+
+// ResolveMockMemoryBudget resolves the mock residency budget B as 30% of
+// effective GOMEMLIMIT (preferring explicit GOMEMLIMIT when set, else deriving
+// min(70% of cgroup limit, limit - 512 MiB) from cgroup v2 memory.max or
+// cgroup v1 memory.limit_in_bytes, else 1 GiB default -> 512 MiB), applying
+// optional KEPLOY_MOCK_RESIDENT_BUDGET override (bytes or percentage).
+// Logs B and its source once at INFO via logger when non-nil.
+func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
+	b := resolveMockMemoryBudgetWith(
+		os.Getenv(EnvMockResidentBudget),
+		memoryguard.ReadContainerMemoryLimit,
+		func() int64 { return debug.SetMemoryLimit(-1) },
+		logger,
+	)
+	if logger != nil {
+		budgetLogOnce.Do(func() {
+			logger.Info("mock residency budget resolved",
+				zap.Int64("budgetBytes", b.BudgetBytes),
+				zap.Float64("budgetMiB", float64(b.BudgetBytes)/(1<<20)),
+				zap.Int64("effectiveGoMemLimitBytes", b.LimitBytes),
+				zap.Int64("containerLimitBytes", b.ContainerBytes),
+				zap.String("source", b.Source),
+				zap.Int64("indexBudgetBytes", b.IndexBudgetBytes),
+			)
+		})
+	}
+	return b
+}
+
+func resolveMockMemoryBudgetWith(
+	envVal string,
+	cgroupReader func() (int64, string, bool),
+	goMemLimit func() int64,
+	logger *zap.Logger,
+) MockMemoryBudget {
+	var containerBytes int64
+	var cgroupSource string
+	if cgroupReader != nil {
+		if n, src, ok := cgroupReader(); ok && n > 0 {
+			containerBytes = n
+			cgroupSource = src
+		}
+	}
+
+	var goMemBytes int64
+	if goMemLimit != nil {
+		if n := goMemLimit(); n > 0 && n < math.MaxInt64 {
+			goMemBytes = n
+		}
+	}
+
+	var effLimit int64
+	var limitSource string
+	switch {
+	case goMemBytes > 0:
+		effLimit = goMemBytes
+		limitSource = "gomemlimit"
+		// If cgroup limit is even tighter than GOMEMLIMIT, cap to derived cgroup limit.
+		if containerBytes > 0 {
+			if cgEff := deriveEffectiveGoMemLimit(containerBytes); cgEff > 0 && cgEff < effLimit {
+				effLimit = cgEff
+				limitSource = cgroupSource
+			}
+		}
+	case containerBytes > 0:
+		effLimit = deriveEffectiveGoMemLimit(containerBytes)
+		limitSource = cgroupSource
+	default:
+		containerBytes = DefaultMockMemoryLimitBytes
+		effLimit = deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes)
+		limitSource = "default-1GiB"
+	}
+
+	budgetBytes := (effLimit * DefaultMockResidencyPercent) / 100
+	source := fmt.Sprintf("%s(%d%%)", limitSource, DefaultMockResidencyPercent)
+
+	raw := strings.TrimSpace(envVal)
+	if raw != "" {
+		if strings.HasSuffix(raw, "%") {
+			pctStr := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
+			pct, err := strconv.ParseFloat(pctStr, 64)
+			if err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) && pct > 0 && pct <= 100 {
+				computed := int64(math.Floor(float64(effLimit) * pct / 100.0))
+				if computed > 0 {
+					budgetBytes = computed
+					source = fmt.Sprintf("env-percent(%s of %s)", raw, limitSource)
+				}
+			} else if logger != nil {
+				logger.Warn("ignoring invalid KEPLOY_MOCK_RESIDENT_BUDGET percentage",
+					zap.String("value", raw),
+					zap.String("fallbackSource", source),
+					zap.Int64("fallbackBudgetBytes", budgetBytes),
+				)
+			}
+		} else if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
+			budgetBytes = parsed
+			source = fmt.Sprintf("env-bytes(%s)", raw)
+		} else if logger != nil {
+			logger.Warn("ignoring invalid KEPLOY_MOCK_RESIDENT_BUDGET value",
+				zap.String("value", raw),
+				zap.String("fallbackSource", source),
+				zap.Int64("fallbackBudgetBytes", budgetBytes),
+			)
+		}
+	}
+
+	if budgetBytes <= 0 {
+		budgetBytes = deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes) * DefaultMockResidencyPercent / 100
+	}
+
+	return MockMemoryBudget{
+		BudgetBytes:      budgetBytes,
+		LimitBytes:       effLimit,
+		ContainerBytes:   containerBytes,
+		Source:           source,
+		IndexBudgetBytes: budgetBytes / 2,
+	}
+}
+
+// parseBudgetBytes parses a positive byte size string with optional IEC or SI
+// suffix (e.g. "314572800", "300Mi", "300MiB", "300M", "300MB", "1GiB").
+func parseBudgetBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty budget size")
+	}
+	i := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("invalid budget size %q", raw)
+	}
+	numStr := s[:i]
+	unit := strings.ToLower(strings.TrimSpace(s[i:]))
+
+	var mult float64
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "k", "kb":
+		mult = 1000
+	case "ki", "kib":
+		mult = 1024
+	case "m", "mb":
+		mult = 1000 * 1000
+	case "mi", "mib":
+		mult = 1024 * 1024
+	case "g", "gb":
+		mult = 1000 * 1000 * 1000
+	case "gi", "gib":
+		mult = 1024 * 1024 * 1024
+	case "t", "tb":
+		mult = 1000 * 1000 * 1000 * 1000
+	case "ti", "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, fmt.Errorf("unknown byte unit %q in %q", unit, raw)
+	}
+
+	if unit == "" && !strings.Contains(numStr, ".") {
+		n, err := strconv.ParseInt(numStr, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid integer budget %q", raw)
+		}
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0, fmt.Errorf("invalid numeric budget %q", raw)
+	}
+	val := f * mult
+	if val <= 0 || val >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("budget %q out of range", raw)
+	}
+	return int64(math.Floor(val)), nil
+}
+
+// CheckGoMemLimitPressure reports whether current Go heap live bytes (HeapAlloc)
+// are at or above failSafeGoMemLimitPercent (85%) of GOMEMLIMIT. When GOMEMLIMIT
+// is unset (<= 0 or MaxInt64), returns triggered=false.
+func CheckGoMemLimitPressure() (heapAlloc uint64, goMemLimit int64, triggered bool) {
+	limit := debug.SetMemoryLimit(-1)
+	if limit <= 0 || limit == math.MaxInt64 {
+		return 0, 0, false
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return checkHeapAgainstLimit(ms.HeapAlloc, limit)
+}
+
+func checkHeapAgainstLimit(heapAlloc uint64, limit int64) (uint64, int64, bool) {
+	if limit <= 0 || limit == math.MaxInt64 {
+		return heapAlloc, 0, false
+	}
+	threshold := uint64((limit * failSafeGoMemLimitPercent) / 100)
+	return heapAlloc, limit, heapAlloc >= threshold
+}
