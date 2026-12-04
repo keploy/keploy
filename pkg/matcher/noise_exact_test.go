@@ -7,6 +7,9 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"gopkg.in/yaml.v3"
 )
 
@@ -267,5 +270,41 @@ func TestSplitNoise_RejectsEmptyTrailingDotAndNULHeaderKeys(t *testing.T) {
 	}
 	if HeaderKeyCovers("Authorization", "") {
 		t.Fatalf("HeaderKeyCovers MUST NOT match empty substring key")
+	}
+
+	// Verify warnings are logged for invalid header keys and omitted for valid ones.
+	core, logs := observer.New(zapcore.WarnLevel)
+	_, hdrNoise, _ = SplitNoise(map[string][]string{
+		"header.x.":             {},
+		"header.\x00.x-trace":   {},
+		"header":                {"", "\x00.x-trace"},
+		"header.x-valid-header": {"^ok$"},
+	}, zap.New(core))
+	if len(hdrNoise) != 1 {
+		t.Fatalf("SplitNoise with logger retained invalid header entries: got %+v", hdrNoise)
+	}
+	warnedKeys := map[string]bool{}
+	for _, entry := range logs.All() {
+		if entry.Message != "ignoring invalid header noise key" {
+			t.Fatalf("unexpected warn message %q (fields=%v)", entry.Message, entry.ContextMap())
+		}
+		if k, ok := entry.ContextMap()["key"].(string); ok {
+			warnedKeys[k] = true
+		}
+	}
+	for _, want := range []string{"header.x.", "header.\x00.x-trace", "", "\x00.x-trace"} {
+		if !warnedKeys[want] {
+			t.Fatalf("missing warning log for invalid header noise key %q (warned=%v)", want, warnedKeys)
+		}
+	}
+
+	validCore, validLogs := observer.New(zapcore.WarnLevel)
+	_, _, _ = SplitNoise(map[string][]string{
+		"header.x-valid-header":        {"^ok$"},
+		ExactHeaderNoiseKey("x-trace"): {"^[0-9a-f]+$"},
+		"header":                       {"x-request-id"},
+	}, zap.New(validCore))
+	if validLogs.Len() != 0 {
+		t.Fatalf("valid header noise keys emitted unexpected warnings: %+v", validLogs.All())
 	}
 }

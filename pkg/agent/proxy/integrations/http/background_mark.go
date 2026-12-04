@@ -134,6 +134,9 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 	// a test window or between tests.
 	if !restaged {
 		n = n.withSources(heldDb)
+		// Do not excuse absent propagated or agent headers when classifying
+		// background misses, keeping HTTP/1 fail-closed and aligned with HTTP/2.
+		n.absent = nil
 		n.background = func(*models.Mock) bool { return true }
 	}
 	spans, spansKnown := learn.CallSpansOf(ctx, input.arrived)

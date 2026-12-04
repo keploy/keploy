@@ -384,6 +384,9 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 			}
 			for _, name := range values {
 				if strings.TrimSpace(name) == "" || strings.Contains(name, "\x00") {
+					if logger != nil {
+						logger.Warn("ignoring invalid header noise key", zap.String("key", name))
+					}
 					continue
 				}
 				warnIfRegexShaped(logger, "header", name)
@@ -413,10 +416,16 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 				dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
 			case "header":
 				if strings.Contains(field, "\x00") {
+					if logger != nil {
+						logger.Warn("ignoring invalid header noise key", zap.String("key", field))
+					}
 					continue
 				}
 				dst = strings.ToLower(parts[len(parts)-1])
 				if strings.TrimSpace(dst) == "" {
+					if logger != nil {
+						logger.Warn("ignoring invalid header noise key", zap.String("key", field))
+					}
 					continue
 				}
 				from, out = headerFrom, headerNoise
