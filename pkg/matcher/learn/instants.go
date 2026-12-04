@@ -1005,13 +1005,18 @@ func cutsEach(held, m moment, visit func(cutRule) bool) bool {
 	finer := !m.typed
 	// coarser visits each unit m may be cut to in zone z: every unit m is
 	// whole at (below a day of a time of day), finer than its text's
-	// resolution too. A formatter that drops a fraction's trailing zeros
-	// writes one value at the resolution its digits happen to need
-	// ("…T11:14:16Z", then "…T11:14:16.784Z"), so a text's resolution is no
-	// bound on the unit its value was cut to; and a held instant cut to a
-	// finer unit m is whole at names m only where it names m at m's own.
+	// resolution too for a moment read from a text. A formatter that drops a
+	// fraction's trailing zeros writes one value at the resolution its digits
+	// happen to need ("…T11:14:16Z", then "…T11:14:16.784Z"), so a text's
+	// resolution is no bound on the unit its value was cut to; an instant its
+	// protocol types (m.typed) carries a fixed wire resolution m.res and is
+	// never cut finer than m.res (so a 1ms typed instant does not match a
+	// nanosecond instant at 100us).
 	coarser := func(at, z int64, day bool, each func(u int64) bool) bool {
 		for _, d := range precisionUnits {
+			if m.typed && m.res > 0 && d < m.res {
+				continue
+			}
 			u := int64(d)
 			if day && u >= nsPerDay || !whole(at, z, u) {
 				continue

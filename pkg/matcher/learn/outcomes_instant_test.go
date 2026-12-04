@@ -3662,3 +3662,101 @@ func TestOutcomeContainsAnswersAsAScanOfTheText(t *testing.T) {
 	}
 	x.release()
 }
+
+// An instant its protocol types (moment.typed, e.g. a 1ms BSON $date via
+// InstantLeaf) has a fixed wire resolution m.res and is not a text formatter
+// that drops trailing fractional zeros. cutsEach's coarser loop therefore
+// skips units finer than m.res for typed instants: a nanosecond instant
+// within 40us of a 1ms typed instant matches at 1ms (coarse, fine=false), not
+// at 100us (fine=true), so a clock read at 1ms does not trigger a spurious
+// fine-cut conflict against an unrelated earlier nanosecond timestamp.
+// Controls: an untyped text instant still checks finer units (fine=true ->
+// conflict), and a typed 100us instant still triggers a genuine fine-cut
+// conflict at its own 100us resolution.
+func TestOutcomeTypedInstantCoarserCutRespectsResolution(t *testing.T) {
+	ms, us, ns := time.Millisecond, time.Microsecond, time.Nanosecond
+	rRead := time.Date(2026, 10, 31, 10, 50, 13, 0, time.UTC)
+	fRead := rRead.Add(76 * time.Second)
+
+	mkHeld := func(at time.Time) moment {
+		return moment{key: instantKey{at: at.UnixNano()}, wall: clockOfDay(at), res: ns, zoned: true}
+	}
+
+	// Unit byMoment checks across truncation (+40us), rounding (-40us),
+	// coarse truncation (+600us), untyped text control, and typed 100us control.
+	for _, c := range []struct {
+		what               string
+		held, m            moment
+		wantHeld, wantFine bool
+	}{
+		{"typed 1ms vs 1ns +40us (truncates at 1ms, not 100us)", mkHeld(rRead.Add(40 * us)), instantMoment(rRead, ms), true, false},
+		{"typed 1ms vs 1ns -40us (rounds at 1ms, not 100us)", mkHeld(rRead.Add(-40 * us)), instantMoment(rRead, ms), true, false},
+		{"typed 1ms vs 1ns +600us (truncates at 1ms)", mkHeld(rRead.Add(600 * us)), instantMoment(rRead, ms), true, false},
+		{"untyped text 1ms vs 1ns -40us (dropped zeros still checks 100us)", mkHeld(rRead.Add(-40 * us)), moment{key: instantKey{at: rRead.UnixNano()}, wall: clockOfDay(rRead), res: ms, zoned: true}, true, true},
+		{"untyped text 1s vs 1ns -40us (dropped zeros still checks 100us)", mkHeld(rRead.Add(-40 * us)), moment{key: instantKey{at: rRead.UnixNano()}, wall: clockOfDay(rRead), res: time.Second, zoned: true}, true, true},
+		{"typed 100us vs 1ns -40us (genuine fine cut at own 100us resolution)", mkHeld(rRead.Add(-40 * us)), instantMoment(rRead, 100*us), true, true},
+	} {
+		gotHeld, gotFine := byMoment(c.held, c.m)
+		if gotHeld != c.wantHeld || gotFine != c.wantFine {
+			t.Errorf("%s: byMoment = (%v, %v); want (%v, %v)", c.what, gotHeld, gotFine, c.wantHeld, c.wantFine)
+		}
+	}
+
+	// End-to-end Decide checks: an earlier recording holds a 1ns UnixNano
+	// timestamp 40us before the call's clock read in R, and 3s earlier in
+	// round F (outside any sub-minute cut, so round F clearly did not follow).
+	const p = "body.createdAt"
+	rMs := time.Date(2026, 10, 31, 10, 50, 13, 123_000_000, time.UTC)
+	fMs := rMs.Add(76 * time.Second)
+	decide := func(rVal, fVal time.Time, recLeaf, liveLeaf Leaf) Decision {
+		rHeld, fHeld := rVal.Add(-40*us), fVal.Add(-3*time.Second)
+		rAt, fAt := rVal.Add(5*ms), fVal.Add(5*ms)
+		mkRaw := func(at time.Time, nano int64) *models.Mock {
+			return &models.Mock{Name: "mock-10", Kind: models.HTTP, Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://api.local/log", Body: fmt.Sprintf(`{"ts":%d}`, nano)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json"}, Body: `{"ok":true}`},
+				ReqTimestampMock: at, ResTimestampMock: at.Add(10 * us),
+			}}
+		}
+		raw := []Raw{RawOf(mkRaw(rHeld, rHeld.UnixNano()), true).ServedAs(1).ServedLive(RawOf(mkRaw(fHeld, fHeld.UnixNano()), true))}
+		in := Input{
+			Drifts: oDrifts(), Drift: []string{p},
+			Rec:  Shape{Leaves: map[string]Leaf{p: recLeaf}},
+			Live: Shape{Leaves: map[string]Leaf{p: liveLeaf}},
+			At:   rAt, Arrived: fAt, Raw: raw,
+			Window: iWin(rAt, fAt, 100*ms), Test: "test-1", Mock: "mock-300",
+			Caps: Caps{BindAtWord: true, AnswerAtWord: true, FViewStated: true},
+		}
+		ds := Decide(in)
+		if len(ds) != 1 {
+			t.Fatalf("got %d decisions (%s); want 1", len(ds), oDescribe(ds))
+		}
+		return ds[0]
+	}
+
+	// Typed 1ms instant (e.g. BSON $date): coarse 1ms overlap is not a fine
+	// conflict; the call's clock window learns OutcomeClock.
+	dTypedMs := decide(rMs, fMs, InstantLeaf(p, p, rMs, ms), InstantLeaf(p, p, fMs, ms))
+	if dTypedMs.Outcome != OutcomeClock {
+		t.Errorf("typed 1ms instant beside 1ns timestamp 40us earlier: %s (%q); want OutcomeClock", oDescribe([]Decision{dTypedMs}), dTypedMs.Line)
+	}
+
+	// Control 1: untyped text instants (Type: String) with dropped trailing
+	// zeros (both whole-second RFC3339 and millisecond RFC3339Nano) still see
+	// the 100us fine cut and refuse as RefusalConflict naming mock-10.
+	dUntypedSec := decide(rRead, fRead,
+		Leaf{Path: p, Noise: p, Type: String, Value: rRead.Format(time.RFC3339)},
+		Leaf{Path: p, Noise: p, Type: String, Value: fRead.Format(time.RFC3339)},
+	)
+	oRefused(t, "untyped text 1s instant beside 1ns timestamp 40us earlier", dUntypedSec, RefusalConflict, "mock-10")
+	dUntypedMs := decide(rMs, fMs,
+		Leaf{Path: p, Noise: p, Type: String, Value: rMs.Format(time.RFC3339Nano)},
+		Leaf{Path: p, Noise: p, Type: String, Value: fMs.Format(time.RFC3339Nano)},
+	)
+	oRefused(t, "untyped text 1ms instant beside 1ns timestamp 40us earlier", dUntypedMs, RefusalConflict, "mock-10")
+
+	// Control 2: typed 100us instant still sees a genuine fine cut at its own
+	// 100us resolution and refuses as RefusalConflict naming mock-10.
+	dTyped100us := decide(rMs, fMs, InstantLeaf(p, p, rMs, 100*us), InstantLeaf(p, p, fMs, 100*us))
+	oRefused(t, "typed 100us instant beside 1ns timestamp 40us earlier", dTyped100us, RefusalConflict, "mock-10")
+}
