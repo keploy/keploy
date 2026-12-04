@@ -1396,9 +1396,20 @@ func (s *scopedMockDb) LogStartupWireServed(name, kind, phase string, writtenByt
 	}
 }
 
+// WantStartupWireDigest forwards integrations.StartupWireDigestOpt to the
+// underlying MockManager so scoped connections skip SHA-256 wire hashing when
+// DEBUG logging is off or name is already sealed in this epoch.
+func (s *scopedMockDb) WantStartupWireDigest(name string) bool {
+	if opt, ok := s.MockMemDb.(integrations.StartupWireDigestOpt); ok {
+		return opt.WantStartupWireDigest(name)
+	}
+	return false
+}
+
 var (
-	_ integrations.MockMemDb           = (*scopedMockDb)(nil)
-	_ integrations.StartupServeTracker = (*scopedMockDb)(nil)
+	_ integrations.MockMemDb            = (*scopedMockDb)(nil)
+	_ integrations.StartupServeTracker  = (*scopedMockDb)(nil)
+	_ integrations.StartupWireDigestOpt = (*scopedMockDb)(nil)
 )
 
 func (s *scopedMockDb) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {

@@ -1810,11 +1810,34 @@ func (p *Proxy) SetGracefulShutdown(_ context.Context) error {
 		p.asyncEngine.LogReport(p.logger)
 	}
 	p.logSelfCalls()
+	p.logStartupServeSummaries()
 	p.logger.Debug("Graceful shutdown flag set - connection errors will be logged as debug")
 	// Flush any in-flight packet capture so the test-set's pcap is
 	// finalised before the agent is allowed to exit.
 	p.stopPacketCapture()
 	return nil
+}
+
+// logStartupServeSummaries flushes any pending startup-phase serve summary on
+// the run's MockManager and every active test-worker MockManager. Idempotent
+// and safe to call from SetGracefulShutdown, StartProxy teardown, and
+// StopProxyServer.
+func (p *Proxy) logStartupServeSummaries() {
+	if p == nil {
+		return
+	}
+	if mm := p.getMockManager(); mm != nil {
+		mm.LogStartupServeSummary()
+	}
+	p.instances.mu.RLock()
+	workerMgrs := make([]*MockManager, 0, len(p.instances.mgrs))
+	for _, wm := range p.instances.mgrs {
+		workerMgrs = append(workerMgrs, wm)
+	}
+	p.instances.mu.RUnlock()
+	for _, wm := range workerMgrs {
+		wm.LogStartupServeSummary()
+	}
 }
 
 // SubscribePcap registers w to receive every captured packet as a
@@ -2667,6 +2690,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		// buffered mocks on a 1 s cadence while recording is live, then runs
 		// one final best-effort drain on shutdown. See runSkipListenerFlush.
 		p.runSkipListenerFlush(ctx, 1*time.Second)
+		p.logStartupServeSummaries()
 		if mm := p.getMockManager(); mm != nil {
 			mm.LogCarryOverOverflowSummary()
 		}
@@ -2819,6 +2843,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		// Every connection's handler has returned: the count of the
 		// connections the proxy could not route is final (untracked.go).
 		p.untrackedTotal()
+		p.logStartupServeSummaries()
 		if mm := p.getMockManager(); mm != nil {
 			mm.LogCarryOverOverflowSummary()
 		}
@@ -4546,6 +4571,7 @@ func (p *Proxy) StopProxyServer(ctx context.Context) {
 	if p.asyncEngine != nil {
 		p.asyncEngine.LogReport(p.logger)
 	}
+	p.logStartupServeSummaries()
 	if mm := p.getMockManager(); mm != nil {
 		mm.LogCarryOverOverflowSummary()
 	}

@@ -1847,6 +1847,7 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 		}
 		v.carried[a.owned.Name] = true
 	}
+	firstExactTest := false
 	install := func(scope uint64) {
 		// The install lock is taken here, on every door, under the
 		// variables' lock (the open doors, OpenExactTest and
@@ -1872,7 +1873,10 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 			m.exact.claims.release(epoch, test)
 			m.reopenLocked(v)
 			m.exact.begun.add(epoch, owned)
-			m.exact.fired.Store(true)
+			if !m.exact.fired.Swap(true) {
+				firstExactTest = true
+				m.bootPhase.Store(false)
+			}
 			m.exact.last.Store(v)
 			m.settleAheadLocked(r, answered, v, func(name string) (bool, bool) { return v.carried[name], false })
 		})
@@ -1889,6 +1893,9 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 		m.aheadVars.Reset()
 	} else {
 		m.vars.InScope(install)
+	}
+	if firstExactTest {
+		m.flushStartupSummary()
 	}
 	// Their consumes are flagged now, as this test's: the test before it was
 	// drained since (the replay drains it after the pool call), and this

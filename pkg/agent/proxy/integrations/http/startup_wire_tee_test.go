@@ -264,3 +264,52 @@ func TestStartupWireTee_IncompleteReleaseAndBoundedRetry(t *testing.T) {
 		}
 	})
 }
+
+type noDigestStartupTracker struct {
+	*stubStartupTracker
+}
+
+func (n *noDigestStartupTracker) WantStartupWireDigest(string) bool { return false }
+
+var _ integrations.StartupWireDigestOpt = (*noDigestStartupTracker)(nil)
+
+func TestStartupWireTee_NoDigestWhenOptOut(t *testing.T) {
+	payload := []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" + strings.Repeat("info-level-no-hash-", 120))
+	stub := &models.Mock{Name: "mock-boot-http1-nodigest", Kind: models.HTTP}
+
+	base := newStubStartupTracker("boot", 3)
+	tracker := &noDigestStartupTracker{stubStartupTracker: base}
+
+	// Partial write (complete=false) skips hashing and forwards exact byte count.
+	cFail := &stubWriteConn{maxWrite: 1500, failErr: errors.New("connection reset by peer")}
+	teeFail, wFail := beginStartupWireTee(tracker, cFail, stub)
+	if teeFail == nil {
+		t.Fatal("expected wire tee for startup mock even without digest")
+	}
+	if teeFail.h != nil {
+		t.Fatal("expected nil SHA-256 hasher when WantStartupWireDigest returns false")
+	}
+	_, _ = wFail.Write(payload)
+	teeFail.finish(false)
+
+	// Complete write (complete=true) also skips hashing and forwards exact byte count.
+	cOK := &stubWriteConn{}
+	teeOK, wOK := beginStartupWireTee(tracker, cOK, stub)
+	if teeOK == nil || teeOK.h != nil {
+		t.Fatalf("expected non-nil tee with nil hasher, got tee=%v h=%v", teeOK != nil, teeOK != nil && teeOK.h != nil)
+	}
+	if _, err := wOK.Write(payload); err != nil {
+		t.Fatalf("complete write failed: %v", err)
+	}
+	teeOK.finish(true)
+
+	if len(base.events) != 2 {
+		t.Fatalf("got %d events, want 2: %+v", len(base.events), base.events)
+	}
+	if base.events[0].complete || base.events[0].writtenBytes != 1500 || base.events[0].wireDigest != "" {
+		t.Fatalf("incomplete event mismatch: %+v", base.events[0])
+	}
+	if !base.events[1].complete || base.events[1].writtenBytes != int64(len(payload)) || base.events[1].wireDigest != "" {
+		t.Fatalf("complete event mismatch: %+v", base.events[1])
+	}
+}
