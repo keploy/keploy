@@ -483,9 +483,19 @@ func constructRequest(req *PostmanRequest, variables map[string]string) models.H
 	return requestSchema
 }
 
+// isDisabled reports whether a collection entry is unticked in Postman, which
+// does not send it. Only a boolean true counts, as in Postman's export.
+func isDisabled(entry map[string]interface{}) bool {
+	disabled, ok := entry["disabled"].(bool)
+	return ok && disabled
+}
+
 func extractHeaders(headers []map[string]interface{}) map[string]string {
 	headersMap := make(map[string]string)
 	for _, header := range headers {
+		if isDisabled(header) {
+			continue
+		}
 		key, okKey := header["key"].(string)
 		value, okVal := header["value"].(string)
 		if okKey && okVal {
@@ -512,6 +522,9 @@ func extractURL(url interface{}) string {
 func processUrlencodedBody(body []map[string]interface{}) string {
 	var keyValues []string
 	for _, item := range body {
+		if isDisabled(item) {
+			continue
+		}
 		key, okKey := item["key"].(string)
 		value, okVal := item["value"].(string)
 		if okKey && okVal {
@@ -524,7 +537,7 @@ func processUrlencodedBody(body []map[string]interface{}) string {
 func processFormdataBody(body []map[string]interface{}) []models.FormData {
 	form := []models.FormData{}
 	for _, formData := range body {
-		if disabled, ok := formData["disabled"].(bool); ok && disabled {
+		if isDisabled(formData) {
 			continue
 		}
 		key, okKey := formData["key"].(string)
