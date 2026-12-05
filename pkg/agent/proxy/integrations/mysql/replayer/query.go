@@ -26,6 +26,9 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 
 	// Log initial mock state at the start of command phase
 	total, cfg, data := mockDb.GetMySQLCounts()
+	if wt := integrations.WindowTotalByKind(mockDb, models.MySQL); wt > total {
+		total = wt
+	}
 	logger.Debug("Command phase starting",
 		zap.Int("total_mysql_mocks", total),
 		zap.Int("config_mocks", cfg),

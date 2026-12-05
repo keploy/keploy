@@ -115,6 +115,7 @@ type Agent struct {
 	stagedUnfMu   sync.Mutex
 	stagedUnf     stagedUnfilteredState
 	stagedStartup stagedStartupState
+	pass2Win      pass2WindowState
 	Ip            string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
@@ -1686,7 +1687,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// exceeds unfilteredResidentLimit, so large unfiltered corpora never stay
 	// decoded in storage.unfiltered forever.
 	var unfilteredDisk *proxyPkg.DiskMocks
-	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit) {
+	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit || int64(header.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
 		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
@@ -1696,6 +1697,8 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
+			ud.SetSortByReqTime()
+			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			unfilteredDisk = ud
 		}
 	}
@@ -1965,6 +1968,18 @@ type stagedStartupState struct {
 	consumedRewinds  uint64
 }
 
+type pass2WindowState struct {
+	valid     bool
+	storageID uint64
+	keptGen   uint64
+	loadGen   uint64
+	win       *proxyPkg.UnfilteredWindow
+}
+
+type unfilteredWindowSetter interface {
+	SetUnfilteredWindow(w *proxyPkg.UnfilteredWindow) error
+}
+
 type stageRetainPlan struct {
 	retainUnfiltered        bool
 	retainMappingUnfiltered bool
@@ -1977,7 +1992,47 @@ func (a *Agent) invalidateStagedUnfiltered() {
 	a.stagedUnfMu.Lock()
 	a.stagedUnf = stagedUnfilteredState{}
 	a.stagedStartup = stagedStartupState{}
+	hadWin := a.pass2Win.valid
+	a.pass2Win = pass2WindowState{}
 	a.stagedUnfMu.Unlock()
+	if hadWin {
+		if ws, ok := a.Proxy.(unfilteredWindowSetter); ok {
+			_ = ws.SetUnfilteredWindow(nil)
+		}
+	}
+}
+
+func (a *Agent) getPass2Window(storageID, keptGen, loadGen uint64) *proxyPkg.UnfilteredWindow {
+	a.stagedUnfMu.Lock()
+	defer a.stagedUnfMu.Unlock()
+	if a.pass2Win.valid && a.pass2Win.storageID == storageID && a.pass2Win.keptGen == keptGen && a.pass2Win.loadGen == loadGen {
+		return a.pass2Win.win
+	}
+	return nil
+}
+
+func (a *Agent) setPass2Window(storageID, keptGen, loadGen uint64, w *proxyPkg.UnfilteredWindow) {
+	a.stagedUnfMu.Lock()
+	a.pass2Win = pass2WindowState{
+		valid:     w != nil,
+		storageID: storageID,
+		keptGen:   keptGen,
+		loadGen:   loadGen,
+		win:       w,
+	}
+	a.stagedUnfMu.Unlock()
+}
+
+func (a *Agent) clearPass2WindowIfSet() {
+	a.stagedUnfMu.Lock()
+	had := a.pass2Win.valid
+	a.pass2Win = pass2WindowState{}
+	a.stagedUnfMu.Unlock()
+	if had {
+		if ws, ok := a.Proxy.(unfilteredWindowSetter); ok {
+			_ = ws.SetUnfilteredWindow(nil)
+		}
+	}
 }
 
 func (a *Agent) setStagedUnfiltered(s stagedUnfilteredState) {
@@ -3277,101 +3332,151 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	if storage.metrics != nil && unfDisk != nil {
 		storage.metrics.logAboveBudgetOnce(a.logger, storage)
 	}
+
+	// Pass-2 bounded unfiltered windowing (v2.3): engages ONLY on Pass-2
+	// mapping sessions (params.UseMappingBased) when unfilteredDisk's estimated
+	// decoded footprint exceeds the resolved residency budget B and the kill
+	// switch KEPLOY_MOCK_WINDOW=off is not set. Pass 1 (UseMappingBased=false)
+	// stays on the single-LoadAll + disk.LoadWindow path untouched.
+	var winBudgetBytes int64
+	if storage.metrics != nil && storage.metrics.budget.BudgetBytes > 0 {
+		winBudgetBytes = storage.metrics.budget.BudgetBytes
+	} else {
+		winBudgetBytes = proxyPkg.ResolveMockMemoryBudget(a.logger).BudgetBytes
+	}
+	ws, hasWinSetter := a.Proxy.(unfilteredWindowSetter)
+	usePass2Window := hasWinSetter &&
+		params.UseMappingBased &&
+		unfDisk != nil &&
+		len(residentUnfiltered) == 0 &&
+		len(promotedToSession) == 0 &&
+		!proxyPkg.MockWindowDisabled() &&
+		unfDisk.EstimatedDecodedBytes() > winBudgetBytes
+
 	retainUnfiltered := false
 	retainMappingUnfiltered := false
-	if len(replaced) > 0 && storage.metrics != nil {
-		storage.metrics.recordFallbackReplaced()
-	}
-	if mapped {
-		if allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
-			len(promotedToSession) == 0 && len(replaced) == 0 &&
-			a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
-			retainUnfiltered = true
-			retainMappingUnfiltered = true
-		} else if unfModeSensitive && allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
-			len(promotedToSession) == 0 && len(replaced) == 0 && storage.metrics != nil &&
-			!a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
-			storage.metrics.recordFallbackUnfSensitive()
-		}
-	} else {
-		retainUnfiltered = allowRetainUnf && !unfSensitive &&
-			len(promotedToSession) == 0 && len(replaced) == 0 &&
-			a.matchesStagedUnfiltered(storageID, keptGen, false, unfSensitive, unfModeSensitive)
-	}
-
 	var unfilteredMocks []*models.Mock
 	var stagedSnap stagedUnfilteredState
-	if !retainUnfiltered {
-		originalUnfiltered := residentUnfiltered
-		unfOwned := false
-		if unfDisk != nil {
-			loadedUnf, loadErr := unfDisk.LoadAll()
-			if loadErr != nil {
-				utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
-				return nil, nil, stageRetainPlan{}, loadErr
-			}
-			if len(residentUnfiltered) == 0 {
-				originalUnfiltered = loadedUnf
-				unfOwned = true
-			} else {
-				originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
-			}
-		}
 
-		a.logger.Debug("Original mocks before filtering",
-			zap.Int("originalFiltered", len(originalFiltered)),
-			zap.Int("originalUnfiltered", len(originalUnfiltered)))
-
-		if mapped {
-			unfilteredMocks = pkg.FilterConfigMocksMappingNoDeepCopy(ctx, a.logger, originalUnfiltered, params.MockMapping, unfOwned)
+	if usePass2Window {
+		unfLoadGen := unfDisk.LoadGen()
+		win := a.getPass2Window(storageID, keptGen, unfLoadGen)
+		if win == nil {
+			var wErr error
+			win, wErr = proxyPkg.NewUnfilteredWindow(unfDisk, winBudgetBytes, nil, a.logger)
+			if wErr != nil {
+				utils.LogError(a.logger, wErr, "failed to initialize Pass-2 unfiltered mock window")
+				return nil, nil, stageRetainPlan{}, wErr
+			}
+			win.SetReplaced(replaced)
+			if err := ws.SetUnfilteredWindow(win); err != nil {
+				utils.LogError(a.logger, err, "failed to install Pass-2 unfiltered mock window on proxy")
+				return nil, nil, stageRetainPlan{}, err
+			}
+			a.setPass2Window(storageID, keptGen, unfLoadGen, win)
 		} else {
-			unfilteredMocks = pkg.FilterConfigMocksTierAwareNoDeepCopy(ctx, a.logger, originalUnfiltered, params.AfterTime, params.BeforeTime, agentStrict, firstWindowStart, unfOwned)
-			if len(promotedToSession) > 0 {
-				unfilteredMocks = append(unfilteredMocks, promotedToSession...)
-				a.logger.Debug("lax-promoted per-test mocks into session pool for cross-test reuse",
-					zap.Int("count", len(promotedToSession)))
+			win.SetReplaced(replaced)
+		}
+		if !params.AfterTime.Equal(models.BaseTime) {
+			retainUnfiltered = true
+			_, hasMappingProxy := a.Proxy.(coreAgent.MappingUnfilteredRetainingWindowedProxy)
+			retainMappingUnfiltered = mapped && hasMappingProxy
+		}
+	} else {
+		a.clearPass2WindowIfSet()
+
+		if len(replaced) > 0 && storage.metrics != nil {
+			storage.metrics.recordFallbackReplaced()
+		}
+		if mapped {
+			if allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
+				len(promotedToSession) == 0 && len(replaced) == 0 &&
+				a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
+				retainUnfiltered = true
+				retainMappingUnfiltered = true
+			} else if unfModeSensitive && allowRetainMappingUnf && !params.AfterTime.Equal(models.BaseTime) &&
+				len(promotedToSession) == 0 && len(replaced) == 0 && storage.metrics != nil &&
+				!a.matchesStagedUnfiltered(storageID, keptGen, true, unfSensitive, unfModeSensitive) {
+				storage.metrics.recordFallbackUnfSensitive()
 			}
+		} else {
+			retainUnfiltered = allowRetainUnf && !unfSensitive &&
+				len(promotedToSession) == 0 && len(replaced) == 0 &&
+				a.matchesStagedUnfiltered(storageID, keptGen, false, unfSensitive, unfModeSensitive)
 		}
 
-		// Count IsFiltered distribution for debugging
-		var filteredCount, unfilteredCount int
-		for _, m := range unfilteredMocks {
-			if m.TestModeInfo.IsFiltered {
-				filteredCount++
-			} else {
-				unfilteredCount++
+		if !retainUnfiltered {
+			originalUnfiltered := residentUnfiltered
+			unfOwned := false
+			if unfDisk != nil {
+				loadedUnf, loadErr := unfDisk.LoadAll()
+				if loadErr != nil {
+					utils.LogError(a.logger, loadErr, "failed to load unfiltered mocks from the agent's on-disk store")
+					return nil, nil, stageRetainPlan{}, loadErr
+				}
+				if len(residentUnfiltered) == 0 {
+					originalUnfiltered = loadedUnf
+					unfOwned = true
+				} else {
+					originalUnfiltered = dedupByName(residentUnfiltered, loadedUnf)
+				}
 			}
-		}
-		a.logger.Debug("After filtering",
-			zap.Int("filteredMocks", len(filteredMocks)),
-			zap.Int("unfilteredMocks", len(unfilteredMocks)),
-			zap.Int("unfilteredWithIsFilteredTrue", filteredCount),
-			zap.Int("unfilteredWithIsFilteredFalse", unfilteredCount))
 
-		if len(replaced) > 0 {
-			unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
-		}
-		if len(promotedToSession) == 0 && len(replaced) == 0 &&
-			!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
+			a.logger.Debug("Original mocks before filtering",
+				zap.Int("originalFiltered", len(originalFiltered)),
+				zap.Int("originalUnfiltered", len(originalUnfiltered)))
+
 			if mapped {
-				if !proxyPkg.MockWindowDisabled() {
+				unfilteredMocks = pkg.FilterConfigMocksMappingNoDeepCopy(ctx, a.logger, originalUnfiltered, params.MockMapping, unfOwned)
+			} else {
+				unfilteredMocks = pkg.FilterConfigMocksTierAwareNoDeepCopy(ctx, a.logger, originalUnfiltered, params.AfterTime, params.BeforeTime, agentStrict, firstWindowStart, unfOwned)
+				if len(promotedToSession) > 0 {
+					unfilteredMocks = append(unfilteredMocks, promotedToSession...)
+					a.logger.Debug("lax-promoted per-test mocks into session pool for cross-test reuse",
+						zap.Int("count", len(promotedToSession)))
+				}
+			}
+
+			// Count IsFiltered distribution for debugging
+			var filteredCount, unfilteredCount int
+			for _, m := range unfilteredMocks {
+				if m.TestModeInfo.IsFiltered {
+					filteredCount++
+				} else {
+					unfilteredCount++
+				}
+			}
+			a.logger.Debug("After filtering",
+				zap.Int("filteredMocks", len(filteredMocks)),
+				zap.Int("unfilteredMocks", len(unfilteredMocks)),
+				zap.Int("unfilteredWithIsFilteredTrue", filteredCount),
+				zap.Int("unfilteredWithIsFilteredFalse", unfilteredCount))
+
+			if len(replaced) > 0 {
+				unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
+			}
+			if len(promotedToSession) == 0 && len(replaced) == 0 &&
+				!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
+				if mapped {
+					if !proxyPkg.MockWindowDisabled() {
+						stagedSnap = stagedUnfilteredState{
+							valid:           true,
+							storageID:       storageID,
+							keptGen:         keptGen,
+							windowSensitive: unfSensitive,
+							modeSensitive:   unfModeSensitive,
+							mapped:          true,
+						}
+					}
+				} else if !unfSensitive {
 					stagedSnap = stagedUnfilteredState{
 						valid:           true,
 						storageID:       storageID,
 						keptGen:         keptGen,
-						windowSensitive: unfSensitive,
+						windowSensitive: false,
 						modeSensitive:   unfModeSensitive,
-						mapped:          true,
+						mapped:          false,
 					}
-				}
-			} else if !unfSensitive {
-				stagedSnap = stagedUnfilteredState{
-					valid:           true,
-					storageID:       storageID,
-					keptGen:         keptGen,
-					windowSensitive: false,
-					modeSensitive:   unfModeSensitive,
-					mapped:          false,
 				}
 			}
 		}

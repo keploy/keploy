@@ -79,6 +79,60 @@ func (ix *windowIndex) files(id int, t time.Time) bool {
 	return found
 }
 
+// insert incrementally adds (id, t) into the window index without rebuilding it (B5).
+func (ix *windowIndex) insert(id int, t time.Time) {
+	if ix.walk {
+		return
+	}
+	if t.IsZero() {
+		if !slices.Contains(ix.undated, id) {
+			ix.undated = append(ix.undated, id)
+		}
+		return
+	}
+	ns, ok := unixNs(t)
+	if !ok {
+		if !slices.Contains(ix.odd, id) {
+			ix.odd = append(ix.odd, id)
+		}
+		return
+	}
+	e := windowEntry{ns, id}
+	pos, found := slices.BinarySearchFunc(ix.dated, e, byTimeThenID)
+	if found {
+		return
+	}
+	ix.dated = append(ix.dated, windowEntry{})
+	copy(ix.dated[pos+1:], ix.dated[pos:])
+	ix.dated[pos] = e
+}
+
+// remove incrementally removes (id, t) from the window index without rebuilding it (B5).
+func (ix *windowIndex) remove(id int, t time.Time) {
+	if ix.walk {
+		return
+	}
+	if t.IsZero() {
+		if pos := slices.Index(ix.undated, id); pos >= 0 {
+			ix.undated = slices.Delete(ix.undated, pos, pos+1)
+		}
+		return
+	}
+	ns, ok := unixNs(t)
+	if !ok {
+		if pos := slices.Index(ix.odd, id); pos >= 0 {
+			ix.odd = slices.Delete(ix.odd, pos, pos+1)
+		}
+		return
+	}
+	pos, found := slices.BinarySearchFunc(ix.dated, windowEntry{ns, id}, byTimeThenID)
+	if !found {
+		return
+	}
+	copy(ix.dated[pos:], ix.dated[pos+1:])
+	ix.dated = ix.dated[:len(ix.dated)-1]
+}
+
 // windowEntry is one dated tree entry: its request time and its tree ID.
 type windowEntry struct {
 	ns int64
