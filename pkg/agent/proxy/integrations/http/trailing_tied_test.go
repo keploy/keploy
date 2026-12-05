@@ -328,10 +328,7 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 	}
 
 	asyncMock := valid.DeepCopy()
-	if asyncMock.Spec.Metadata == nil {
-		asyncMock.Spec.Metadata = map[string]string{}
-	}
-	asyncMock.Spec.Metadata["async"] = "true"
+	asyncMock.Spec.Async = &models.AsyncMeta{}
 	if ok, why := fn(asyncMock); ok || !strings.Contains(why, "async") {
 		t.Fatalf("followsVariables(async) = (%v, %q); want false naming async", ok, why)
 	}
