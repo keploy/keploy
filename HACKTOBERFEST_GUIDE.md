@@ -1,82 +1,103 @@
-<p align="center">
+# Your first contribution to Keploy
 
-<h1 align="center">Celebrate
-Open Source with Hacktoberfest 2023</h1>
+This file used to be the Hacktoberfest 2023 guide (`HACKTOBERFEST2023`
+issues, a 2023 banner). Hacktoberfest 2023 and 2026 are over. Keep the
+filename so old links still land here, and use the page as the short
+checklist for a first pull request.
 
-![image](https://github.com/keploy/docs/blob/main/static/img/hacktoberfest-2023.png?raw=true)
+The longer notes are in
+[`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md). The
+[code of conduct](CODE_OF_CONDUCT.md) applies to every contribution.
 
- <p align="center">𝑶𝒏𝒆 𝒄𝒐𝒏𝒕𝒓𝒊𝒃𝒖𝒕𝒊𝒐𝒏 𝒂𝒕 𝒂 𝒕𝒊𝒎𝒆</p>
+## Pick something small
 
-</p>
+- [Good first issues](https://github.com/keploy/keploy/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+  on `keploy/keploy`.
+- A bug you can reproduce, a missing test, or a docs fix in this
+  repository or in [`keploy/docs`](https://github.com/keploy/docs).
+- Read open pull requests for that area before you start. Do not open a
+  second pull request for work someone else already has up.
 
----
+Open a GitHub issue first for anything larger than a typo or a small fix.
 
+## Four gates every pull request has to pass
 
-## Our Journey with Hacktoberfest ❤️
+A pull request needs all four. Missing one is why otherwise-fine changes
+sit red.
 
-[Hacktoberfest](https://hacktoberfest.com/) is an initiative that matters very deeply to us. We launched the first iteration of Keploy as a mere open-source project in December 2021. Hacktoberfest 2022 was truly a game-changer for us, as we saw over 200 contributions from some lovely members of the open-source community that October.
+### 1. Developer Certificate of Origin
 
-There are many different ways you can contribute to [Keploy](https://keploy.io). If you’ve ever wanted to contribute to open-source now is your chance!
+Every commit needs a `Signed-off-by` trailer with your real name and a
+reachable email (the same identity `git config` uses for the author):
 
-All backgrounds and skill levels are encouraged to participate. [Learn How to Contribute?](https://opensource.guide/how-to-contribute)
+```bash
+git commit -s -m "docs: describe the first-contribution checklist"
+```
 
-# About Keploy
+`-s` / `--signoff` adds the trailer. The text you are agreeing to is the
+[Developer Certificate of Origin](https://developercertificate.org/).
+The DCO check reads the trailer; it does not accept a signature added
+only in the pull-request description.
 
-Keploy is a next-gen E2E testing tool that provides an easy way to capture and generate tests(KTests) and data-mocks(KMocks) from real API calls. It automatically generates mocks and stubs, making the testing process simpler and more efficient.
+### 2. Contributor License Agreement
 
-**- Automatically Mocks Dependencies** <br/>
-**- Zero Code Change Integration** <br/>
-**- Language-Agnostic Support** <br/>
-**- Native Docker/Kubernetes Support** <br/>
-**- Asynchronous Processes Support** <br/>
+The CLA is
+[`.github/CLA.md`](.github/CLA.md). The
+[CLA Assistant workflow](.github/workflows/cla.yml) comments on the pull
+request. Sign by commenting this sentence, including the period:
 
-<div align="center">
+```text
+I have read the CLA Document and I hereby sign the CLA.
+```
 
-[<kbd><br><b> ⭐ Star and try Out Keploy ➜ </b><br></kbd>](https://keploy.io)
+The commit email has to be the email you sign with. If you fix the
+email or the comment, comment `recheck` so the check runs again.
 
-</div>
+### 3. Conventional Commits
 
-___
+This repo uses [Conventional Commits](https://www.conventionalcommits.org/)
+(`.cz.toml`, type `cz_conventional_commits`). The subject is
+`type(scope): what changed`, for example `fix(replay): ...` or
+`docs: ...`. Types in use include `feat`, `fix`, `docs`, `test`,
+`refactor`, and `chore`. Put a blank line after the subject and a short
+paragraph on why the change exists, then the `Signed-off-by` trailer.
 
-### Learn more about projects and contributing
+Fill in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)
+when you open the pull request. Say what changed, why, and how you tested
+it.
 
-👨🏻‍💻 <a href="https://github.com/Keploy/Keploy/issues?q=is%3Aissue+is%3Aopen+label%3AHACKTOBERFEST2023">**Code Contribubtion**</a> 
+### 4. Tests, including end-to-end when the change crosses a boundary
 
-Code contributions are a great way to get involved in supporting open source, and learn new skills. Here are some examples of ways you can contribute to open-source projects:
+For the package you touched:
 
-- 👉 Bug fixes :- If you'd like to break and build software, fix a current issue reported by the community and be a hero!
+```bash
+go test ./path/to/package
+```
 
-- 👉 Implement features :- You can choose from a carefully curated selection of Hacktoberfest requests that have been made by community members.
+Build the CLI the way CI's non-race build does:
 
-- 👉 Build a demo app :- Build a demo app with Keploy and share it with the community.
+```bash
+go build -tags=viper_bind_struct -o keploy .
+```
 
+Unit tests cover pure logic. Behaviour that crosses record, replay, the
+proxy, or a sample app is covered by an end-to-end sample and its script
+under `.github/workflows/test_workflow_scripts/`. The decision tree for
+that is the `keploy-e2e-test` skill at
+[`.claude/skills/keploy-e2e-test/SKILL.md`](.claude/skills/keploy-e2e-test/SKILL.md).
+Extend an existing sample when you can. A docs-only or comment-only
+change does not need a new pipeline; say that in the pull-request
+template.
 
-📝 **Low Code and No-Code Contribution**
+## Where to ask
 
-You can choose from a carefully curated selection of Hacktoberfest requests that have been made by community members.
+Questions go to [https://keploy.io/slack](https://keploy.io/slack). That
+redirect is the current invite. Do not copy an old `join.slack.com`
+token out of an older revision of this file.
 
-- Technical documentation
-- User experience testing
-- Case studies
-- Technical blog post or tutorial
-- Translating to Other Languages
-- Give Talks or presentations
-- Organize event with community
+## A short history
 
-# Community Support
-
-The open source community needs you. Do you have what it takes to join the community and build a better future? We’re here to help you.
-
-<p align="center">
-  <a href="https://x.com/keployio" target="_blank"><img src="https://img.shields.io/badge/X-1D9BF0.svg?style=for-the-badge&logo=X&logoColor=white"></a>
-  	&nbsp;
-   <a href="https://www.linkedin.com/company/keploy/" target="_blank"><img src="https://img.shields.io/badge/LinkedIn-0A66C2.svg?style=for-the-badge&logo=LinkedIn&logoColor=white"></a>
-  	&nbsp;
-   <a href="https://community.keploy.io/" target="_blank"><img src="https://img.shields.io/badge/Blog-0A0A0A.svg?style=for-the-badge&logo=rss&logoColor=white"></a>
-  	&nbsp;
-   <a href="https://join.slack.com/t/keploy/shared_invite/zt-3zcnuqfgl-WYK1NMhslVHsCtNcA1ULwA" target="_blank"><img src="https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white"></a>
-  	&nbsp;
-</p>
-
-<div align="center">
- 
+Keploy started as an open-source project in December 2021. Hacktoberfest
+2022 brought a large wave of contributions, and this file was written for
+Hacktoberfest 2023. Seasonal labels from those years are not how to find
+work now. Use the good-first-issue link above.
