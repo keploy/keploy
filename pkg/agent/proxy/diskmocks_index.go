@@ -30,12 +30,17 @@ const (
 	// slot: hash (8) + segIdx (4) + localIdx (2) + pad (2) = 16 bytes.
 	nameSlotDiskBytes = 16
 
-	compactFlagDelivery    uint8 = 1 << 0
-	compactFlagSpilledMeta uint8 = 1 << 1
+	compactFlagDelivery      uint8 = 1 << 0
+	compactFlagSpilledMeta   uint8 = 1 << 1
+	compactFlagProtocolPhase uint8 = 1 << 2
+	compactFlagHasClock      uint8 = 1 << 3
+	compactFlagListedKind    uint8 = 1 << 4
+	compactFlagPinned        uint8 = 1 << 5
 )
 
 // compactEntry is a 64-byte pointer-free disk index entry. Holding zero Go
 // pointers keeps GC scan time at 0ms even for 1M+ mock pools.
+// Field order is chosen for zero internal padding: 6×8 + 2×4 + 3×2 + 2×1 = 64 B.
 type compactEntry struct {
 	reqTsNano   int64
 	resTsNano   int64
@@ -47,8 +52,22 @@ type compactEntry struct {
 	respLen     int32
 	kindID      uint16
 	nameLen     uint16
+	clockID     uint16
 	flags       uint8
-	_           [3]byte
+	protoFlags  uint8
+}
+
+// compactAddMeta carries per-mock metadata captured at DiskMocks.Add that is
+// folded directly into compactEntry (0 extra bytes/entry) and compactKeyIndex.
+type compactAddMeta struct {
+	protocolPhase bool
+	hasClock      bool
+	clockID       uint16
+	listedKind    bool
+	pinned        bool
+	protoFlags    uint8
+	requestKeys   []string // models.RequestKeys(m), formatted via diskKey(kind, k)
+	windowKeys    []string // optional window backstop keys (fine + coarse)
 }
 
 func fnv1a64(s string) uint64 {
@@ -68,8 +87,9 @@ func encodeCompactEntry(dst []byte, e compactEntry) {
 	binary.LittleEndian.PutUint32(dst[52:56], uint32(e.respLen))
 	binary.LittleEndian.PutUint16(dst[56:58], e.kindID)
 	binary.LittleEndian.PutUint16(dst[58:60], e.nameLen)
-	dst[60] = e.flags
-	dst[61], dst[62], dst[63] = 0, 0, 0
+	binary.LittleEndian.PutUint16(dst[60:62], e.clockID)
+	dst[62] = e.flags
+	dst[63] = e.protoFlags
 }
 
 func decodeCompactEntry(src []byte) compactEntry {
@@ -84,7 +104,9 @@ func decodeCompactEntry(src []byte) compactEntry {
 		respLen:     int32(binary.LittleEndian.Uint32(src[52:56])),
 		kindID:      binary.LittleEndian.Uint16(src[56:58]),
 		nameLen:     binary.LittleEndian.Uint16(src[58:60]),
-		flags:       src[60],
+		clockID:     binary.LittleEndian.Uint16(src[60:62]),
+		flags:       src[62],
+		protoFlags:  src[63],
 	}
 }
 
@@ -167,12 +189,14 @@ type compactDiskIndex struct {
 	// flushing a run when ingesting above budget).
 	entries  []compactEntry
 	nameOffs []uint32
+	addSeqs  []uint32 // monotonic Add sequence for keyIndex translation (cleared on finalize)
 	nameSlab []byte
 
 	// Flat sorted name lookup built at Finalize() when unsegmented: parallel
 	// pointer-free slices sorted by (nameHash asc, entry.off desc).
 	flatNameHashes []uint64
 	flatNameIdx    []int32
+	flatHasDupName bool
 
 	// Unsorted runs spilled during Add() when raw entries exceed budget/2.
 	runFile *os.File
@@ -191,6 +215,10 @@ type compactDiskIndex struct {
 	// Bounded LRU cache of loaded segments (MRU at end).
 	segCache      []*loadedIndexSegment
 	segCacheBytes int64
+
+	// Pointer-free multi-key inverted index (replaces DiskMocks.byKey and
+	// serves off-heap window backstop lookups).
+	keyIndex *compactKeyIndex
 }
 
 func newCompactDiskIndex(budget int64) *compactDiskIndex {
@@ -198,7 +226,13 @@ func newCompactDiskIndex(budget int64) *compactDiskIndex {
 		budget:     budget,
 		kindLookup: make(map[models.Kind]uint16),
 		kindCounts: make(map[models.Kind]int),
+		keyIndex:   newCompactKeyIndex(budget / 2),
 	}
+}
+
+func (c *compactDiskIndex) kindIDOf(k models.Kind) (uint16, bool) {
+	id, ok := c.kindLookup[k]
+	return id, ok
 }
 
 func (c *compactDiskIndex) internKind(k models.Kind) uint16 {
@@ -235,6 +269,7 @@ func (c *compactDiskIndex) toDiskEntry(ce compactEntry) diskEntry {
 func (c *compactDiskIndex) flatRAMBytes() int64 {
 	return int64(len(c.entries))*compactEntryDiskBytes +
 		int64(len(c.nameOffs))*4 +
+		int64(len(c.addSeqs))*4 +
 		int64(len(c.nameSlab)) +
 		int64(len(c.flatNameHashes))*8 +
 		int64(len(c.flatNameIdx))*4
@@ -248,18 +283,35 @@ func (c *compactDiskIndex) ramBytes() int64 {
 	if c.segmented {
 		b += nameBucketCount * 16
 	}
+	if c.keyIndex != nil {
+		b += c.keyIndex.ramBytes()
+	}
 	return b
 }
 
-func (c *compactDiskIndex) add(m *models.Mock, e diskEntry) error {
+func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta) error {
 	if c.segmented {
 		// Unseal back into runs if Add is called after Finalize (rare).
 		if err := c.unsealToRuns(); err != nil {
 			return err
 		}
+	} else if len(c.flatNameHashes) > 0 {
+		// Re-opening a finalized flat index for additional Add() calls:
+		// restore sequential addSeqs 0..N-1 matching current finalized globalIdx
+		// and unseal keyIndex so existing postings stay aligned.
+		if c.keyIndex != nil {
+			if err := c.keyIndex.unseal(); err != nil {
+				return err
+			}
+		}
+		c.addSeqs = make([]uint32, len(c.entries))
+		for i := range c.entries {
+			c.addSeqs[i] = uint32(i)
+		}
 	}
 	c.flatNameHashes = nil
 	c.flatNameIdx = nil
+	c.flatHasDupName = false
 
 	var flags uint8
 	if e.messageDelivery {
@@ -272,11 +324,24 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry) error {
 		}
 		c.spilledMeta[e.respOff] = *e.respMeta
 	}
+	if meta.protocolPhase {
+		flags |= compactFlagProtocolPhase
+	}
+	if meta.hasClock {
+		flags |= compactFlagHasClock
+	}
+	if meta.listedKind {
+		flags |= compactFlagListedKind
+	}
+	if meta.pinned {
+		flags |= compactFlagPinned
+	}
 
 	name := m.Name
 	if len(name) > 65535 {
 		name = name[:65535]
 	}
+	addSeq := uint32(c.totalCount)
 	ce := compactEntry{
 		reqTsNano:   e.reqTsNano,
 		resTsNano:   e.resTsNano,
@@ -288,7 +353,9 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry) error {
 		respLen:     int32(e.respLen),
 		kindID:      c.internKind(m.Kind),
 		nameLen:     uint16(len(name)),
+		clockID:     meta.clockID,
 		flags:       flags,
+		protoFlags:  meta.protoFlags,
 	}
 	c.kindCounts[m.Kind]++
 	c.totalCount++
@@ -304,8 +371,22 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry) error {
 	}
 
 	c.nameOffs = append(c.nameOffs, uint32(len(c.nameSlab)))
+	c.addSeqs = append(c.addSeqs, addSeq)
 	c.nameSlab = append(c.nameSlab, name...)
 	c.entries = append(c.entries, ce)
+
+	if c.keyIndex != nil {
+		for _, rk := range meta.requestKeys {
+			if err := c.keyIndex.addKey(addSeq, rk, false); err != nil {
+				return err
+			}
+		}
+		for _, wk := range meta.windowKeys {
+			if err := c.keyIndex.addKey(addSeq, wk, true); err != nil {
+				return err
+			}
+		}
+	}
 
 	// Bound ingestion RAM: if the buffered entries would push past half the
 	// index budget (or hit segment size while already spilling), flush a sorted
@@ -327,7 +408,14 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry) error {
 }
 
 func (c *compactDiskIndex) unsealToRuns() error {
+	if c.keyIndex != nil {
+		if err := c.keyIndex.unseal(); err != nil {
+			return err
+		}
+	}
 	// Move existing finalized segments back as sorted runs in runFile.
+	// Segments are streamed in globalIdx order 0..N-1, so new addSeq == globalIdx.
+	var seq uint32
 	for i := range c.segments {
 		seg, err := c.loadSegment(i)
 		if err != nil {
@@ -335,6 +423,11 @@ func (c *compactDiskIndex) unsealToRuns() error {
 		}
 		c.entries = append(c.entries[:0], seg.entries...)
 		c.nameOffs = append(c.nameOffs[:0], seg.nameOffs...)
+		c.addSeqs = c.addSeqs[:0]
+		for range seg.entries {
+			c.addSeqs = append(c.addSeqs, seq)
+			seq++
+		}
 		c.nameSlab = append(c.nameSlab[:0], seg.nameSlab...)
 		if err := c.flushRun(); err != nil {
 			return err
@@ -342,6 +435,7 @@ func (c *compactDiskIndex) unsealToRuns() error {
 	}
 	c.entries = nil
 	c.nameOffs = nil
+	c.addSeqs = nil
 	c.nameSlab = nil
 	c.segments = nil
 	c.segCache = nil
@@ -381,11 +475,20 @@ func (c *compactDiskIndex) flushRun() error {
 
 	n := len(c.entries)
 	entBytes := n * compactEntryDiskBytes
-	buf := make([]byte, entBytes+len(c.nameSlab))
+	seqBytes := n * 4
+	buf := make([]byte, entBytes+seqBytes+len(c.nameSlab))
 	for i, ce := range c.entries {
 		encodeCompactEntry(buf[i*compactEntryDiskBytes:(i+1)*compactEntryDiskBytes], ce)
 	}
-	namePos := entBytes
+	for i := 0; i < n; i++ {
+		var seq uint32
+		if i < len(c.addSeqs) {
+			seq = c.addSeqs[i]
+		}
+		off := entBytes + i*4
+		binary.LittleEndian.PutUint32(buf[off:off+4], seq)
+	}
+	namePos := entBytes + seqBytes
 	for i, ce := range c.entries {
 		off := c.nameOffs[i]
 		ln := uint32(ce.nameLen)
@@ -399,16 +502,17 @@ func (c *compactDiskIndex) flushRun() error {
 		fileOff:      c.runOff,
 		count:        n,
 		entriesBytes: int64(entBytes),
-		namesBytes:   int64(namePos - entBytes),
+		namesBytes:   int64(namePos - (entBytes + seqBytes)),
 	})
 	c.runOff += int64(namePos)
 	c.entries = c.entries[:0]
 	c.nameOffs = c.nameOffs[:0]
+	c.addSeqs = c.addSeqs[:0]
 	c.nameSlab = c.nameSlab[:0]
 	return nil
 }
 
-// sortFlatEntries sorts c.entries (and c.nameOffs in lockstep) by
+// sortFlatEntries sorts c.entries (and c.nameOffs / c.addSeqs in lockstep) by
 // (placeTsNano, off).
 func (c *compactDiskIndex) sortFlatEntries() {
 	n := len(c.entries)
@@ -428,12 +532,20 @@ func (c *compactDiskIndex) sortFlatEntries() {
 	})
 	newEnt := make([]compactEntry, n)
 	newOffs := make([]uint32, n)
+	var newSeqs []uint32
+	if len(c.addSeqs) == n {
+		newSeqs = make([]uint32, n)
+	}
 	for i, idx := range order {
 		newEnt[i] = c.entries[idx]
 		newOffs[i] = c.nameOffs[idx]
+		if newSeqs != nil {
+			newSeqs[i] = c.addSeqs[idx]
+		}
 	}
 	c.entries = newEnt
 	c.nameOffs = newOffs
+	c.addSeqs = newSeqs
 }
 
 func (c *compactDiskIndex) finalize() error {
@@ -450,6 +562,22 @@ func (c *compactDiskIndex) finalize() error {
 	}
 	c.sortFlatEntries()
 	c.buildFlatNameIndex()
+	if c.keyIndex != nil {
+		seqToGlobal := make([]uint32, c.totalCount)
+		for i, seq := range c.addSeqs {
+			if int(seq) < len(seqToGlobal) {
+				seqToGlobal[seq] = uint32(i)
+			}
+		}
+		keyBudget := c.budget / 2
+		if keyBudget <= 0 && c.budget > 0 {
+			keyBudget = c.budget
+		}
+		if err := c.keyIndex.finalize(seqToGlobal, keyBudget); err != nil {
+			return err
+		}
+	}
+	c.addSeqs = nil
 	return nil
 }
 
@@ -458,6 +586,7 @@ func (c *compactDiskIndex) buildFlatNameIndex() {
 	if n == 0 {
 		c.flatNameHashes = nil
 		c.flatNameIdx = nil
+		c.flatHasDupName = false
 		return
 	}
 	idx := make([]int32, n)
@@ -473,29 +602,40 @@ func (c *compactDiskIndex) buildFlatNameIndex() {
 		return cmp.Compare(eb.off, ea.off)
 	})
 	hashes := make([]uint64, n)
+	hasDup := false
 	for i, pos := range idx {
-		hashes[i] = c.entries[pos].nameHash
+		h := c.entries[pos].nameHash
+		hashes[i] = h
+		if i > 0 && h == hashes[i-1] {
+			hasDup = true
+		}
 	}
 	c.flatNameHashes = hashes
 	c.flatNameIdx = idx
+	c.flatHasDupName = hasDup
 }
 
 type runReader struct {
 	f        *os.File
 	run      unsortedRun
 	pos      int
+	seqOff   int64
 	nameOff  int64
 	entBuf   []byte
+	seqBuf   [4]byte
 	curEntry compactEntry
+	curSeq   uint32
 	curName  []byte
 	hasCur   bool
 }
 
 func newRunReader(f *os.File, run unsortedRun) (*runReader, error) {
+	seqOff := run.fileOff + run.entriesBytes
 	r := &runReader{
 		f:       f,
 		run:     run,
-		nameOff: run.fileOff + run.entriesBytes,
+		seqOff:  seqOff,
+		nameOff: seqOff + int64(run.count)*4,
 		entBuf:  make([]byte, compactEntryDiskBytes),
 	}
 	if err := r.advance(); err != nil {
@@ -514,6 +654,10 @@ func (r *runReader) advance() error {
 		return err
 	}
 	r.curEntry = decodeCompactEntry(r.entBuf)
+	if _, err := r.f.ReadAt(r.seqBuf[:], r.seqOff+int64(r.pos)*4); err != nil {
+		return err
+	}
+	r.curSeq = binary.LittleEndian.Uint32(r.seqBuf[:])
 	ln := int(r.curEntry.nameLen)
 	if cap(r.curName) < ln {
 		r.curName = make([]byte, ln)
@@ -657,8 +801,17 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 		}
 	}
 
+	var seqToGlobal []uint32
+	if c.keyIndex != nil && c.keyIndex.totalPostings > 0 {
+		seqToGlobal = make([]uint32, c.totalCount)
+	}
+	var mergedIdx uint32
 	for mh.Len() > 0 {
 		rr := heap.Pop(&mh).(*runReader)
+		if seqToGlobal != nil && int(rr.curSeq) < len(seqToGlobal) {
+			seqToGlobal[rr.curSeq] = mergedIdx
+		}
+		mergedIdx++
 		segEnt = append(segEnt, rr.curEntry)
 		segNameSlab = append(segNameSlab, rr.curName...)
 		if err := rr.advance(); err != nil {
@@ -682,6 +835,19 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 		_ = removeIfNamed(p)
 		return err
 	}
+
+	if c.keyIndex != nil {
+		keyBudget := c.budget / 2
+		if keyBudget <= 0 && c.budget > 0 {
+			keyBudget = c.budget
+		}
+		if err := c.keyIndex.finalize(seqToGlobal, keyBudget); err != nil {
+			_ = f.Close()
+			_ = removeIfNamed(p)
+			return err
+		}
+	}
+	seqToGlobal = nil
 
 	// Write the 256 sorted name-hash buckets to idxFile.
 	var bucketHeaders [nameBucketCount]nameBucketHeader
@@ -797,6 +963,9 @@ func (c *compactDiskIndex) loadSegment(segIdx int) (*loadedIndexSegment, error) 
 func (c *compactDiskIndex) shrinkCache() {
 	c.segCache = nil
 	c.segCacheBytes = 0
+	if c.keyIndex != nil {
+		c.keyIndex.shrinkCache()
+	}
 }
 
 func (c *compactDiskIndex) findByName(name string) (diskEntry, bool, error) {
@@ -955,6 +1124,32 @@ func (c *compactDiskIndex) entryAt(globalIdx int) (diskEntry, error) {
 	return c.toDiskEntry(seg.entries[globalIdx-int(c.segments[s].startIdx)]), nil
 }
 
+func (c *compactDiskIndex) entryWithNameAt(globalIdx int) (string, compactEntry, diskEntry, error) {
+	if !c.segmented {
+		ce := c.entries[globalIdx]
+		off := c.nameOffs[globalIdx]
+		name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+		return name, ce, c.toDiskEntry(ce), nil
+	}
+	s := sort.Search(len(c.segments), func(k int) bool {
+		return int(c.segments[k].startIdx+c.segments[k].count) > globalIdx
+	})
+	seg, err := c.loadSegment(s)
+	if err != nil {
+		return "", compactEntry{}, diskEntry{}, err
+	}
+	local := globalIdx - int(c.segments[s].startIdx)
+	ce := seg.entries[local]
+	return seg.nameOf(local), ce, c.toDiskEntry(ce), nil
+}
+
+func (c *compactDiskIndex) hasDupNames() bool {
+	if c.segmented {
+		return c.segHasDupNames
+	}
+	return c.flatHasDupName
+}
+
 func (c *compactDiskIndex) allEntries() ([]diskEntry, error) {
 	if !c.segmented {
 		sel := make([]diskEntry, len(c.entries))
@@ -1004,8 +1199,25 @@ func (c *compactDiskIndex) entriesReqBefore(cut int64) ([]diskEntry, error) {
 }
 
 func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) error {
+	return c.rangeNamesWithMeta(func(name string, _ compactEntry, de diskEntry) bool {
+		return fn(name, de)
+	})
+}
+
+func (c *compactDiskIndex) rangeNamesWithMeta(fn func(name string, ce compactEntry, e diskEntry) bool) error {
 	if !c.segmented {
-		// When finalized, c.flatNameIdx is ordered by (nameHash asc, off desc),
+		// Fast path when finalized with unique nameHashes: O(1) extra RAM!
+		if len(c.flatNameIdx) == len(c.entries) && len(c.entries) > 0 && !c.flatHasDupName {
+			for i, ce := range c.entries {
+				off := c.nameOffs[i]
+				name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+				if !fn(name, ce, c.toDiskEntry(ce)) {
+					return nil
+				}
+			}
+			return nil
+		}
+		// When finalized with duplicates, c.flatNameIdx is ordered by (nameHash asc, off desc),
 		// so the first occurrence of any name is always the latest Add (highest off).
 		if len(c.flatNameIdx) == len(c.entries) && len(c.entries) > 0 {
 			seen := make(map[string]struct{}, len(c.entries))
@@ -1017,7 +1229,7 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 					continue
 				}
 				seen[name] = struct{}{}
-				if !fn(name, c.toDiskEntry(ce)) {
+				if !fn(name, ce, c.toDiskEntry(ce)) {
 					return nil
 				}
 			}
@@ -1034,7 +1246,7 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 				continue
 			}
 			seen[name] = struct{}{}
-			if !fn(name, c.toDiskEntry(ce)) {
+			if !fn(name, ce, c.toDiskEntry(ce)) {
 				return nil
 			}
 		}
@@ -1049,7 +1261,7 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 				return err
 			}
 			for i, ce := range seg.entries {
-				if !fn(seg.nameOf(i), c.toDiskEntry(ce)) {
+				if !fn(seg.nameOf(i), ce, c.toDiskEntry(ce)) {
 					return nil
 				}
 			}
@@ -1057,7 +1269,11 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 		return nil
 	}
 	// Duplicate names/hashes present: resolve each name to its latest Add (highest off).
-	latest := make(map[string]diskEntry, c.totalCount)
+	type latestRec struct {
+		ce compactEntry
+		de diskEntry
+	}
+	latest := make(map[string]latestRec, c.totalCount)
 	for s := range c.segments {
 		seg, err := c.loadSegment(s)
 		if err != nil {
@@ -1066,13 +1282,13 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 		for i, ce := range seg.entries {
 			name := seg.nameOf(i)
 			de := c.toDiskEntry(ce)
-			if prev, exists := latest[name]; !exists || de.off > prev.off {
-				latest[name] = de
+			if prev, exists := latest[name]; !exists || de.off > prev.de.off {
+				latest[name] = latestRec{ce: ce, de: de}
 			}
 		}
 	}
-	for name, de := range latest {
-		if !fn(name, de) {
+	for name, rec := range latest {
+		if !fn(name, rec.ce, rec.de) {
 			return nil
 		}
 	}
@@ -1101,11 +1317,16 @@ func (c *compactDiskIndex) closeIdxFile() {
 func (c *compactDiskIndex) close() {
 	c.closeRunFile()
 	c.closeIdxFile()
+	if c.keyIndex != nil {
+		c.keyIndex.close()
+	}
 	c.entries = nil
 	c.nameOffs = nil
+	c.addSeqs = nil
 	c.nameSlab = nil
 	c.flatNameHashes = nil
 	c.flatNameIdx = nil
+	c.flatHasDupName = false
 	c.segments = nil
 	c.segCache = nil
 	c.segCacheBytes = 0

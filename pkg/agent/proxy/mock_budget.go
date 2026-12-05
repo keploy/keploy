@@ -97,12 +97,18 @@ func deriveEffectiveGoMemLimit(containerLimit int64) int64 {
 	return frac
 }
 
+// FormatMiB formats a byte count in binary MiB (1<<20) with one decimal place
+// so every residency/window log reports consistent MiB units (never "MB").
+func FormatMiB(bytes int64) string {
+	return fmt.Sprintf("%.1f MiB", float64(bytes)/(1<<20))
+}
+
 // ResolveMockMemoryBudget resolves the mock residency budget B as 30% of
-// effective GOMEMLIMIT (preferring explicit GOMEMLIMIT when set, else deriving
-// min(70% of cgroup limit, limit - 512 MiB) from cgroup v2 memory.max or
-// cgroup v1 memory.limit_in_bytes, else 1 GiB default -> 512 MiB), applying
-// optional KEPLOY_MOCK_RESIDENT_BUDGET override (bytes or percentage).
-// Logs B and its source once at INFO via logger when non-nil.
+// effective GOMEMLIMIT (preferring explicit GOMEMLIMIT when set, clamped to
+// min(70% of container limit, limit - 512 MiB) from KEPLOY_MEMORY_LIMIT_BYTES,
+// cgroup v2 memory.max, or cgroup v1 memory.limit_in_bytes, else 1 GiB default
+// -> 512 MiB), applying optional KEPLOY_MOCK_RESIDENT_BUDGET override (bytes or
+// percentage). Logs B and its source once at INFO via logger when non-nil.
 func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 	b := resolveMockMemoryBudgetWith(
 		os.Getenv(EnvMockResidentBudget),
@@ -114,11 +120,15 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 		budgetLogOnce.Do(func() {
 			logger.Info("mock residency budget resolved",
 				zap.Int64("budgetBytes", b.BudgetBytes),
+				zap.String("budget", FormatMiB(b.BudgetBytes)),
 				zap.Float64("budgetMiB", float64(b.BudgetBytes)/(1<<20)),
 				zap.Int64("effectiveGoMemLimitBytes", b.LimitBytes),
+				zap.String("effectiveGoMemLimit", FormatMiB(b.LimitBytes)),
 				zap.Int64("containerLimitBytes", b.ContainerBytes),
+				zap.String("containerLimit", FormatMiB(b.ContainerBytes)),
 				zap.String("budgetSource", b.Source),
 				zap.Int64("indexBudgetBytes", b.IndexBudgetBytes),
+				zap.String("indexBudget", FormatMiB(b.IndexBudgetBytes)),
 			)
 		})
 	}
