@@ -9,12 +9,17 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/utils/plaintcp"
 )
@@ -154,17 +159,18 @@ type appPortTranslate struct {
 
 // startIngressHold loads the ingress-lookup object beside the main one
 // (sharing its app_port_info and the bind hooks' notes), opens the park
-// listener, puts it in the park sockmap, attaches k_ingress_release to the
-// app's cgroup (cgroupPath, where the bind hooks are) and the lookup to this
-// process's network namespace, which is the application's (the host's
-// natively; the app's own in Docker, which shares it). The caller then sets
-// structs.FlagIngressHold in agent_info (ingressHoldFlag), before any app
-// binds. It is best-effort: on any failure it logs one WARN that says what
-// the window is without it, leaves the hold off (keploy forwards as it did
-// before, and the bind hooks note nothing), and the agent records on. ctx
-// closes the hold.
-func (h *Hooks) startIngressHold(ctx context.Context, cgroupPath string) {
-	hold, err := h.loadIngressHold(cgroupPath)
+// listener (avoiding reserved ports such as the agent's control-plane, proxy,
+// and DNS listeners that start after hooks load), puts it in the park sockmap,
+// attaches k_ingress_release to the app's cgroup (cgroupPath, where the bind
+// hooks are) and the lookup to this process's network namespace, which is the
+// application's (the host's natively; the app's own in Docker, which shares
+// it). The caller then sets structs.FlagIngressHold in agent_info
+// (ingressHoldFlag), before any app binds. It is best-effort: on any failure
+// it logs one WARN that says what the window is without it, leaves the hold
+// off (keploy forwards as it did before, and the bind hooks note nothing), and
+// the agent records on. ctx closes the hold.
+func (h *Hooks) startIngressHold(ctx context.Context, cgroupPath string, reserved ...uint16) {
+	hold, err := h.loadIngressHold(cgroupPath, reserved...)
 	if err != nil {
 		h.logger.Warn("keploy cannot hold the application's port from its bind on this kernel: a call that reaches the application's port after it listens and before keploy logs \"Started ingress forwarding\" is refused (reset, through a port Docker publishes) and not recorded. "+movedOutage,
 			zap.String("kernel", kernelName()), zap.Error(err),
@@ -181,7 +187,128 @@ func (h *Hooks) startIngressHold(ctx context.Context, cgroupPath string) {
 	h.logger.Debug("Holding the application's moved ports from their bind (BPF sk_lookup).")
 }
 
-func (h *Hooks) loadIngressHold(cgroupPath string) (*ingressHold, error) {
+// ingressParkReservedPorts returns the sorted, deduplicated set of TCP ports
+// that the ingress park listener must not claim when binding [::]:0. The park
+// listener is opened during Hooks.Load before StartProxy and StartAgentServer
+// bind the agent's own ports; when one of those ports lies inside Linux's
+// ip_local_port_range (for example Kubernetes sidecar control-plane port
+// 45995 inside 32768-60999), an unconstrained [::]:0 bind can steal it,
+// leaving StartAgentServer stuck in EADDRINUSE while incoming health checks
+// complete TCP handshakes into the unaccepted park queue and time out.
+func (h *Hooks) ingressParkReservedPorts(opts agent.HookCfg, setupOpts config.Agent) []uint16 {
+	seen := make(map[uint16]struct{})
+	addUint32 := func(p uint32) {
+		if p > 0 && p <= 65535 {
+			seen[uint16(p)] = struct{}{}
+		}
+	}
+	addUint := func(p uint) {
+		if p > 0 && p <= 65535 {
+			seen[uint16(p)] = struct{}{}
+		}
+	}
+	addUint32(setupOpts.AgentPort)
+	addUint32(setupOpts.ProxyPort)
+	addUint32(setupOpts.DnsPort)
+	addUint32(uint32(setupOpts.IncomingProxyPort))
+	addUint32(opts.Port)
+	addUint32(h.proxyPort)
+	addUint32(h.dnsPort)
+	if h.conf != nil {
+		addUint32(h.conf.Port)
+		addUint32(h.conf.ProxyPort)
+		addUint32(h.conf.DNSPort)
+		addUint32(uint32(h.conf.IncomingProxyPort))
+		addUint32(h.conf.Agent.AgentPort)
+		addUint32(h.conf.Agent.ProxyPort)
+		addUint32(h.conf.Agent.DnsPort)
+		addUint32(uint32(h.conf.Agent.IncomingProxyPort))
+	}
+	for _, r := range opts.Rules {
+		addUint(r.Port)
+	}
+	for _, p := range setupOpts.PassThroughPorts {
+		addUint(p)
+	}
+	for _, raw := range setupOpts.AppPorts {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if _, portStr, err := net.SplitHostPort(raw); err == nil {
+			raw = portStr
+		}
+		if n, err := strconv.ParseUint(raw, 10, 16); err == nil && n > 0 {
+			seen[uint16(n)] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]uint16, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ingressParkListenerPort returns the TCP port bound by ln, or 0 if it cannot
+// be determined.
+func ingressParkListenerPort(ln net.Listener) uint16 {
+	if ln == nil || ln.Addr() == nil {
+		return 0
+	}
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		if ta.Port > 0 && ta.Port <= 65535 {
+			return uint16(ta.Port)
+		}
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || n == 0 {
+		return 0
+	}
+	return uint16(n)
+}
+
+// openIngressPark opens the dual-stack plain-TCP park listener on [::]:0
+// without claiming any port in reserved. Any listener that lands on a reserved
+// port is kept open while asking the kernel for another so the same port is
+// not handed back, and all colliding listeners are closed before returning.
+func openIngressPark(listen func(context.Context, string, string) (net.Listener, error), reserved []uint16) (net.Listener, error) {
+	avoid := make(map[uint16]struct{}, len(reserved))
+	for _, p := range reserved {
+		if p != 0 {
+			avoid[p] = struct{}{}
+		}
+	}
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	maxAttempts := len(avoid) + 1
+	for i := 0; i < maxAttempts; i++ {
+		ln, err := listen(context.Background(), "tcp", "[::]:0")
+		if err != nil {
+			return nil, err
+		}
+		port := ingressParkListenerPort(ln)
+		if _, clash := avoid[port]; !clash {
+			return ln, nil
+		}
+		held = append(held, ln)
+	}
+	return nil, fmt.Errorf("ingress park listener could not avoid reserved ports %v after %d attempts", reserved, maxAttempts)
+}
+
+func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingressHold, error) {
 	h.objectsMutex.RLock()
 	shared := map[string]*ebpf.Map{
 		"app_port_info":  h.objects.AppPortInfo,
@@ -229,8 +356,9 @@ func (h *Hooks) loadIngressHold(cgroupPath string) (*ingressHold, error) {
 
 	// The park listener: plain TCP (a Go listener is MPTCP by default on a
 	// kernel with MPTCP, and a sockmap refuses one), dual-stack so one socket
-	// takes a moved port's IPv4 and IPv6 connections alike.
-	park, err := plaintcp.Listen(context.Background(), "tcp", "[::]:0")
+	// takes a moved port's IPv4 and IPv6 connections alike, and never on a port
+	// reserved for this agent's own control-plane, proxy, or DNS listeners.
+	park, err := openIngressPark(plaintcp.Listen, reserved)
 	if err != nil {
 		coll.Close()
 		return nil, fmt.Errorf("open the ingress park listener: %w", err)

@@ -696,7 +696,9 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 			// The bind hooks now move the app's bind inside bind(2) and write
 			// app_port_info. Hold the moved ports from that moment, so a call
 			// to one before keploy's forwarder listens is served, not refused.
-			h.startIngressHold(ctx, cGroupPath)
+			// Never let the park's [::]:0 bind steal this agent's own
+			// control-plane, proxy, DNS, or configured ports.
+			h.startIngressHold(ctx, cGroupPath, h.ingressParkReservedPorts(opts, setupOpts)...)
 		}
 	}
 
