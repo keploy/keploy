@@ -1059,8 +1059,10 @@ func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.
 
 	h := &HTTP{Logger: zaptest.NewLogger(t)}
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
 
 	dstCfg := &models.ConditionalDstCfg{Addr: "127.0.0.1:9102", Port: 9102}
 	reqBuf := []byte("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9102\r\nContent-Length: 13\r\nExpect: 100-continue\r\n\r\n")
@@ -1075,7 +1077,7 @@ func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.
 		t.Fatalf("read 413 response: %v", err)
 	}
 	_, _ = io.ReadAll(resp1.Body)
-	resp1.Body.Close()
+	_ = resp1.Body.Close()
 	if resp1.StatusCode != 413 {
 		t.Fatalf("first response status = %d, want 413", resp1.StatusCode)
 	}
@@ -1088,7 +1090,7 @@ func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.
 		t.Fatalf("read chained GET response: %v", err)
 	}
 	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
+	_ = resp2.Body.Close()
 	_ = client.Close()
 
 	select {
@@ -1317,7 +1319,7 @@ func TestExpectContinue_RecordV2_ErrClosedMidPostRefusalDrainEndsCleanly(t *test
 	sendResp([]byte("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo-big"), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
 	// Partial trailing body followed by an abrupt Close() (fakeconn.ErrClosed, not io.EOF).
 	sendReq([]byte("0123456789"), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
-	sess.ClientStream.Close()
+	_ = sess.ClientStream.Close()
 	closeResp()
 
 	done := make(chan error, 1)
