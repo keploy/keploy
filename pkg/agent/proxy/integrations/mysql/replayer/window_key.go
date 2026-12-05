@@ -1,12 +1,14 @@
 package replayer
 
 import (
+	"context"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
 	"vitess.io/vitess/go/vt/sqlparser"
 )
 
@@ -154,4 +156,25 @@ func liveMySQLWindowKeys(req mysql.Request, decodeCtx *wire.DecodeContext) []str
 		return mysqlExecWindowKeys(q)
 	}
 	return nil
+}
+
+// MatchQueryForReplayDiff drives MySQL's real command matcher against mockDb
+// for cross-package end-to-end replay differential tests (§6.1).
+func MatchQueryForReplayDiff(ctx context.Context, sql string, db integrations.MockMemDb) (bool, string, string, error) {
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: comQuery},
+			Message: &mysql.QueryPacket{Query: sql},
+		},
+	}
+	resp, ok, miss, err := matchCommand(ctx, zap.NewNop(), req, db, &wire.DecodeContext{}, nil, nil)
+	name := ""
+	if resp != nil {
+		name = resp.Payload
+	}
+	missText := ""
+	if miss != nil {
+		missText = "miss"
+	}
+	return ok, name, missText, err
 }

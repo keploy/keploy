@@ -1226,17 +1226,34 @@ func (m *MockManager) runIdleSweeper() {
 const connectionSweepInterval = 1 * time.Minute
 
 func (m *MockManager) GetStatelessMocks(kind models.Kind, key string) (filtered, unfiltered []*models.Mock) {
-	filtered, unfiltered = m.statelessMocks(kind, key)
+	filtered, unfiltered, err := m.GetStatelessMocksWithErr(kind, key)
+	if err != nil && m.logger != nil {
+		m.logger.Error("stateless mock window lookup failed",
+			zap.String("kind", string(kind)),
+			zap.String("key", key),
+			zap.Error(err))
+	}
+	return filtered, unfiltered
+}
+
+// GetStatelessMocksWithErr returns the filtered and unfiltered stateless mocks
+// for (kind, key), propagating any on-disk window admission or off-heap
+// streaming error fail-closed instead of silently returning empty slices (B2).
+func (m *MockManager) GetStatelessMocksWithErr(kind models.Kind, key string) (filtered, unfiltered []*models.Mock, err error) {
+	filtered, unfiltered, err = m.statelessMocksWithErr(kind, key)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Under exact serving a mock a parser evicted is gone, as from every
 	// other read: until the next begin or end, or for a data-plane recording
 	// consumed outside every test, until the next staging.
 	if v := m.exactView(); v != nil {
 		filtered, unfiltered = v.withLearned(v.unspent(filtered)), v.withLearned(v.unspent(unfiltered))
 	}
-	return filtered, unfiltered
+	return filtered, unfiltered, nil
 }
 
-func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, unfiltered []*models.Mock) {
+func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filtered, unfiltered []*models.Mock, err error) {
 	if kind == models.DNS {
 		key = strings.ToLower(dns.Fqdn(key))
 		dnsWinKey := "dns\x00" + key
@@ -1244,7 +1261,9 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 		if w := m.activeUnfilteredWindow(); w != nil {
 			dnsWin = w
 			defer w.BeginCall()()
-			_ = w.EnsureCohort(m, models.DNS, dnsWinKey)
+			if err := w.EnsureCohort(m, models.DNS, dnsWinKey); err != nil {
+				return nil, nil, err
+			}
 		}
 		m.treesMu.RLock()
 		if km, ok := m.statelessFiltered[kind]; ok {
@@ -1261,7 +1280,7 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 		if dnsWin != nil && dnsWin.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
 			var offDNS []*models.Mock
 			seenQtypes := make(map[uint16]int)
-			_ = dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
+			if err := dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
 				chunk = m.FilterWindowChunk(chunk)
 				for _, mk := range chunk {
 					if mk == nil || mk.Spec.DNSReq == nil {
@@ -1275,12 +1294,14 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 					}
 				}
 				return true
-			})
+			}); err != nil {
+				return nil, nil, err
+			}
 			if len(offDNS) > 0 {
 				unfiltered = mergeCanonicalMocks(unfiltered, offDNS)
 			}
 		}
-		return
+		return filtered, unfiltered, nil
 	}
 	m.treesMu.RLock()
 	flt := m.filteredByKind[kind]
@@ -1302,7 +1323,7 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 			return true
 		})
 	}
-	return
+	return filtered, unfiltered, nil
 }
 
 // ---------- revision helpers ----------
@@ -5466,6 +5487,7 @@ func (m *MockManager) swapStatelessDNSLocked(from, to *models.Mock) bool {
 	for i, cur := range list {
 		if cur == from {
 			list[i] = to
+			sortStatelessDNSList(list)
 			return true
 		}
 	}

@@ -1130,7 +1130,17 @@ func (p *Proxy) resolveUncachedDNSResponse(question dns.Question, mode models.Mo
 		mark := p.dnsCallRound()
 		// Use recorded DNS mocks only.
 		if mockingEnabled {
-			if resp, mocked := p.getMockedDNSResponse(question); mocked {
+			resp, mocked, err := p.getMockedDNSResponse(question)
+			if err != nil {
+				p.logger.Error("DNS mock window lookup failed; failing closed with SERVFAIL",
+					zap.String("qname", question.Name),
+					zap.Uint16("qtype", question.Qtype),
+					zap.Error(err))
+				msg := new(dns.Msg)
+				msg.SetRcode(&dns.Msg{Question: []dns.Question{question}}, dns.RcodeServerFailure)
+				return dnsCacheEntry{Msg: msg}
+			}
+			if mocked {
 				return p.replayDNSAnswer(question, resp)
 			}
 		}
@@ -1611,17 +1621,20 @@ func (p *Proxy) dnsCallRound() integrations.CallRound {
 	return integrations.MarkCallRound(mgr)
 }
 
-func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool) {
+func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool, error) {
 	mgr := p.getMockManager()
 	if mgr == nil {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
 
 	// DNS mocks are stateless config mocks — no need to consume or
 	// bump SortOrder. Just find and return the matching response.
-	filteredMocks, unfilteredMocks := mgr.GetStatelessMocks(models.DNS, question.Name)
+	filteredMocks, unfilteredMocks, err := mgr.GetStatelessMocksWithErr(models.DNS, question.Name)
+	if err != nil {
+		return dnsCacheEntry{}, false, err
+	}
 	if len(filteredMocks) == 0 && len(unfilteredMocks) == 0 {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
 
 	// A question may hold up to three recorded answers, one of each kind
@@ -1641,9 +1654,9 @@ func (p *Proxy) getMockedDNSResponse(question dns.Question) (dnsCacheEntry, bool
 		}
 	}
 	if best == nil {
-		return dnsCacheEntry{}, false
+		return dnsCacheEntry{}, false, nil
 	}
-	return dnsMockAnswer(best, p.logger), true
+	return dnsMockAnswer(best, p.logger), true, nil
 }
 
 // replayDNSAnswer is a replay's answer to question, whose best recorded answer

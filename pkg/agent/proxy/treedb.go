@@ -114,11 +114,13 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	var winDrops []windowBatchItem
+	var winAdds []windowBatchItem
 	for _, e := range entries {
 		if prev, exists := db.rbt.Get(e.key); exists {
 			if prevMk, ok := prev.(*models.Mock); ok && prevMk != nil {
 				if db.win != nil && !db.win.walk {
-					db.win.remove(e.key.ID, prevMk.Spec.ReqTimestampMock)
+					winDrops = append(winDrops, windowBatchItem{id: e.key.ID, t: prevMk.Spec.ReqTimestampMock})
 				}
 				for ix, ki := range db.keyed {
 					ki.remove(db, ix, e.key, prevMk)
@@ -132,11 +134,19 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 		db.idIndex[e.key.ID] = e.key
 		if e.mk != nil {
 			if db.win != nil && !db.win.walk {
-				db.win.insert(e.key.ID, e.mk.Spec.ReqTimestampMock)
+				winAdds = append(winAdds, windowBatchItem{id: e.key.ID, t: e.mk.Spec.ReqTimestampMock})
 			}
 			for ix, ki := range db.keyed {
 				ki.insert(db, ix, e.key, e.mk)
 			}
+		}
+	}
+	if db.win != nil && !db.win.walk {
+		if len(winDrops) > 0 {
+			db.win.removeBatch(winDrops)
+		}
+		if len(winAdds) > 0 {
+			db.win.insertBatch(winAdds)
 		}
 	}
 	db.storedLocked()
@@ -154,6 +164,7 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	removed := 0
+	var winDrops []windowBatchItem
 	for _, k := range keys {
 		cur, found := db.rbt.Get(k)
 		if !found {
@@ -169,13 +180,16 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 		delete(db.idIndex, k.ID)
 		if mk, ok := cur.(*models.Mock); ok && mk != nil {
 			if db.win != nil && !db.win.walk {
-				db.win.remove(k.ID, mk.Spec.ReqTimestampMock)
+				winDrops = append(winDrops, windowBatchItem{id: k.ID, t: mk.Spec.ReqTimestampMock})
 			}
 			for ix, ki := range db.keyed {
 				ki.remove(db, ix, k, mk)
 			}
 		}
 		removed++
+	}
+	if db.win != nil && !db.win.walk && len(winDrops) > 0 {
+		db.win.removeBatch(winDrops)
 	}
 	if removed > 0 {
 		db.storedLocked()

@@ -3,8 +3,11 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -345,9 +348,42 @@ func TestPass2Window_OneMillionMocks_DistributedAndGiantCohort(t *testing.T) {
 	var ms runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&ms)
-	t.Logf("1M-mock (800k dist + 200k giant) metrics: ingest=%v indexRAM=%.1fMiB segmented=%v heapAfterGC=%.1fMiB resident=%d/%d loadAll=%d",
+	rssAnonMiB, vmHWMMiB := readProcSelfMemMiB()
+	t.Logf("1M-mock (800k dist + 200k giant) metrics: ingest=%v indexRAM=%.1fMiB segmented=%v heapAfterGC=%.1fMiB rssAnon=%.1fMiB vmHWM=%.1fMiB resident=%d/%d loadAll=%d",
 		ingestDur, float64(disk.IndexBytes())/(1<<20), disk.IndexSegmented(),
-		float64(ms.HeapAlloc)/(1<<20), resAfterGiant, totalN, disk.LoadAllCalls())
+		float64(ms.HeapAlloc)/(1<<20), rssAnonMiB, vmHWMMiB, resAfterGiant, totalN, disk.LoadAllCalls())
+	// B4 (§6.2(b)): peak anonymous RSS under 1200Mi pod limit MUST stay below 1050 MiB.
+	// Skip the raw VmHWM threshold under -race, where Go's race detector allocates
+	// ~3-4x shadow memory unrelated to production heap residency.
+	if !raceDetectorEnabled && vmHWMMiB > 0 && vmHWMMiB >= 1050 {
+		t.Fatalf("B4 memory bar violated: VmHWM=%.1f MiB >= 1050 MiB (rssAnon=%.1f MiB)", vmHWMMiB, rssAnonMiB)
+	}
+}
+
+func readProcSelfMemMiB() (rssAnonMiB, vmHWMMiB float64) {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, 0
+	}
+	parseKB := func(val string) float64 {
+		fields := strings.Fields(val)
+		if len(fields) == 0 {
+			return 0
+		}
+		kb, err := strconv.ParseFloat(fields[0], 64)
+		if err != nil {
+			return 0
+		}
+		return kb / 1024.0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "RssAnon:"); ok {
+			rssAnonMiB = parseKB(after)
+		} else if after, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			vmHWMMiB = parseKB(after)
+		}
+	}
+	return rssAnonMiB, vmHWMMiB
 }
 
 // TestPass2Window_Differential_1MiB_Vs_Unlimited_MultiProtocol_And_GiantCohorts

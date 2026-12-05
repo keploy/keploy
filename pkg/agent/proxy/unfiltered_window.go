@@ -638,11 +638,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			missingMappedNames[name] = true
 		}
 	}
-	var prevOverlay map[string]windowOverlayEntry
-	if canEvict {
-		prevOverlay = w.overlay
-		w.overlay = make(map[string]windowOverlayEntry)
-	}
+	// Always swap and clear w.overlay at every test boundary so dirty served
+	// mocks from the previous test are restored to their clean staged copies
+	// even when inFlight > 0 defers memory eviction (B3).
+	prevOverlay := w.overlay
+	w.overlay = make(map[string]windowOverlayEntry)
 
 	// Calculate pinned + already-resident mapped bytes for band sizing.
 	var protectedBytes int64
@@ -782,14 +782,6 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	// matcher call entering while we decoded above.
 	if canEvict && w.inFlight.Load() > 0 {
 		canEvict = false
-		// Restore deferred overlay entries so in-flight matchers never have a
-		// mutated mock replaced underneath them before consume settles.
-		for name, ov := range prevOverlay {
-			if _, exists := w.overlay[name]; !exists {
-				w.overlay[name] = ov
-			}
-		}
-		decodedRestores = nil
 		w.evictionDeferredCount.Add(1)
 		if w.logger != nil {
 			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight",
@@ -903,7 +895,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if !alive {
 			continue
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, !canEvict)
+		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
 		if !ok {
 			continue
 		}
@@ -975,7 +967,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				continue
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, !canEvict)
+		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
 		if !ok {
 			continue
 		}
@@ -2080,7 +2072,9 @@ func (w *UnfilteredWindow) rangeOffHeapRecordedBefore(t time.Time, visit func(*m
 	}
 }
 
-// appendStatelessDNSLocked appends a DNS mock to m.statelessUnfiltered[models.DNS].
+// appendStatelessDNSLocked inserts a DNS mock into m.statelessUnfiltered[models.DNS]
+// in canonical customComparator(IsFiltered, SortOrder, ID) order so DNS answers
+// always match full-pool staging order regardless of admission/restore order (B2).
 // Caller holds m.treesMu.Lock().
 func (m *MockManager) appendStatelessDNSLocked(mk *models.Mock) {
 	if mk == nil || mk.Kind != models.DNS {
@@ -2098,7 +2092,43 @@ func (m *MockManager) appendStatelessDNSLocked(mk *models.Mock) {
 	if mk.Spec.DNSReq != nil {
 		key = strings.ToLower(dns.Fqdn(mk.Spec.DNSReq.Name))
 	}
-	km[key] = append(km[key], mk)
+	list := km[key]
+	for i, cur := range list {
+		if cur == mk || (cur != nil && cur.TestModeInfo.ID == mk.TestModeInfo.ID && cur.Name == mk.Name) {
+			list[i] = mk
+			sortStatelessDNSList(list)
+			km[key] = list
+			return
+		}
+	}
+	pos, _ := slices.BinarySearchFunc(list, mk, func(cur, target *models.Mock) int {
+		if cur == nil {
+			return -1
+		}
+		return customComparator(cur.TestModeInfo, target.TestModeInfo)
+	})
+	list = append(list, nil)
+	copy(list[pos+1:], list[pos:])
+	list[pos] = mk
+	km[key] = list
+}
+
+func sortStatelessDNSList(list []*models.Mock) {
+	if len(list) <= 1 {
+		return
+	}
+	slices.SortStableFunc(list, func(a, b *models.Mock) int {
+		if a == nil || b == nil {
+			if a == b {
+				return 0
+			}
+			if a == nil {
+				return 1
+			}
+			return -1
+		}
+		return customComparator(a.TestModeInfo, b.TestModeInfo)
+	})
 }
 
 // buildTierIndexed builds a TreeDb tier using each IndexedMock's canonical

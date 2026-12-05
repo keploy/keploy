@@ -45,17 +45,24 @@ import (
 // Recorded request times are decoded, so they carry no monotonic reading and
 // their order is their wall-clock order, the order recordedIn compares in.
 type windowIndex struct {
-	dated   []windowEntry // ascending by request time, then tree ID
-	undated []int         // tree IDs of the entries with no request time: in every window
+	dated      []windowEntry    // ascending by request time, then tree ID
+	undated    []int            // tree IDs of the entries with no request time: in every window
+	undatedSet map[int]struct{} // O(1) membership for undated
 	// odd holds the tree IDs of the entries whose request time Unix
 	// nanoseconds cannot hold (before 1677-09-21T00:12:43.145224192Z or after
 	// 2262-04-11T23:47:16.854775807Z); every lookup checks them one by one.
-	odd []int
+	odd    []int
+	oddSet map[int]struct{} // O(1) membership for odd
 	// walk is set when some entry of the tree cannot be resolved through the
 	// tree's ID index, which holds one entry per ID (an update moved a mock
 	// onto an ID another entry held, or one of two entries sharing an ID off
 	// it): lookups walk the tree instead.
 	walk bool
+}
+
+type windowBatchItem struct {
+	id int
+	t  time.Time
 }
 
 // byTimeThenID orders dated entries.
@@ -69,14 +76,40 @@ func byTimeThenID(a, b windowEntry) int {
 // files reports whether the index files tree ID id under request time t.
 func (ix *windowIndex) files(id int, t time.Time) bool {
 	if t.IsZero() {
+		if ix.undatedSet != nil {
+			_, ok := ix.undatedSet[id]
+			return ok
+		}
 		return slices.Contains(ix.undated, id)
 	}
 	ns, ok := unixNs(t)
 	if !ok {
+		if ix.oddSet != nil {
+			_, found := ix.oddSet[id]
+			return found
+		}
 		return slices.Contains(ix.odd, id)
 	}
 	_, found := slices.BinarySearchFunc(ix.dated, windowEntry{ns, id}, byTimeThenID)
 	return found
+}
+
+func (ix *windowIndex) ensureUndatedSet() {
+	if ix.undatedSet == nil {
+		ix.undatedSet = make(map[int]struct{}, len(ix.undated)+4)
+		for _, id := range ix.undated {
+			ix.undatedSet[id] = struct{}{}
+		}
+	}
+}
+
+func (ix *windowIndex) ensureOddSet() {
+	if ix.oddSet == nil {
+		ix.oddSet = make(map[int]struct{}, len(ix.odd)+4)
+		for _, id := range ix.odd {
+			ix.oddSet[id] = struct{}{}
+		}
+	}
 }
 
 // insert incrementally adds (id, t) into the window index without rebuilding it (B5).
@@ -85,14 +118,18 @@ func (ix *windowIndex) insert(id int, t time.Time) {
 		return
 	}
 	if t.IsZero() {
-		if !slices.Contains(ix.undated, id) {
+		ix.ensureUndatedSet()
+		if _, dup := ix.undatedSet[id]; !dup {
+			ix.undatedSet[id] = struct{}{}
 			ix.undated = append(ix.undated, id)
 		}
 		return
 	}
 	ns, ok := unixNs(t)
 	if !ok {
-		if !slices.Contains(ix.odd, id) {
+		ix.ensureOddSet()
+		if _, dup := ix.oddSet[id]; !dup {
+			ix.oddSet[id] = struct{}{}
 			ix.odd = append(ix.odd, id)
 		}
 		return
@@ -107,12 +144,82 @@ func (ix *windowIndex) insert(id int, t time.Time) {
 	ix.dated[pos] = e
 }
 
+// insertBatch merges a batch of (id, t) items into ix in O(n + k log k) time
+// (avoiding O(n*k) per-item slice shifts on large cohort admissions).
+func (ix *windowIndex) insertBatch(items []windowBatchItem) {
+	if ix.walk || len(items) == 0 {
+		return
+	}
+	if len(items) == 1 {
+		ix.insert(items[0].id, items[0].t)
+		return
+	}
+	var addDated []windowEntry
+	for _, it := range items {
+		if it.t.IsZero() {
+			ix.ensureUndatedSet()
+			if _, dup := ix.undatedSet[it.id]; !dup {
+				ix.undatedSet[it.id] = struct{}{}
+				ix.undated = append(ix.undated, it.id)
+			}
+			continue
+		}
+		ns, ok := unixNs(it.t)
+		if !ok {
+			ix.ensureOddSet()
+			if _, dup := ix.oddSet[it.id]; !dup {
+				ix.oddSet[it.id] = struct{}{}
+				ix.odd = append(ix.odd, it.id)
+			}
+			continue
+		}
+		addDated = append(addDated, windowEntry{ns, it.id})
+	}
+	if len(addDated) == 0 {
+		return
+	}
+	if len(addDated) > 1 {
+		slices.SortFunc(addDated, byTimeThenID)
+		addDated = slices.Compact(addDated)
+	}
+	if len(ix.dated) == 0 {
+		ix.dated = addDated
+		return
+	}
+	merged := make([]windowEntry, 0, len(ix.dated)+len(addDated))
+	i, j := 0, 0
+	for i < len(ix.dated) && j < len(addDated) {
+		c := byTimeThenID(ix.dated[i], addDated[j])
+		switch {
+		case c < 0:
+			merged = append(merged, ix.dated[i])
+			i++
+		case c > 0:
+			merged = append(merged, addDated[j])
+			j++
+		default:
+			merged = append(merged, ix.dated[i])
+			i++
+			j++
+		}
+	}
+	merged = append(merged, ix.dated[i:]...)
+	merged = append(merged, addDated[j:]...)
+	ix.dated = merged
+}
+
 // remove incrementally removes (id, t) from the window index without rebuilding it (B5).
 func (ix *windowIndex) remove(id int, t time.Time) {
 	if ix.walk {
 		return
 	}
 	if t.IsZero() {
+		if ix.undatedSet != nil {
+			if _, ok := ix.undatedSet[id]; !ok {
+				return
+			}
+			delete(ix.undatedSet, id)
+		}
 		if pos := slices.Index(ix.undated, id); pos >= 0 {
 			ix.undated = slices.Delete(ix.undated, pos, pos+1)
 		}
@@ -120,6 +227,12 @@ func (ix *windowIndex) remove(id int, t time.Time) {
 	}
 	ns, ok := unixNs(t)
 	if !ok {
+		if ix.oddSet != nil {
+			if _, found := ix.oddSet[id]; !found {
+				return
+			}
+			delete(ix.oddSet, id)
+		}
 		if pos := slices.Index(ix.odd, id); pos >= 0 {
 			ix.odd = slices.Delete(ix.odd, pos, pos+1)
 		}
@@ -131,6 +244,75 @@ func (ix *windowIndex) remove(id int, t time.Time) {
 	}
 	copy(ix.dated[pos:], ix.dated[pos+1:])
 	ix.dated = ix.dated[:len(ix.dated)-1]
+}
+
+// removeBatch removes a batch of (id, t) items from ix in O(n) time instead of
+// O(n*k) per-item slice shifts on boundary evictions.
+func (ix *windowIndex) removeBatch(items []windowBatchItem) {
+	if ix.walk || len(items) == 0 {
+		return
+	}
+	if len(items) == 1 {
+		ix.remove(items[0].id, items[0].t)
+		return
+	}
+	var dropDated map[windowEntry]struct{}
+	var dropUndated map[int]struct{}
+	var dropOdd map[int]struct{}
+	for _, it := range items {
+		if it.t.IsZero() {
+			if dropUndated == nil {
+				dropUndated = make(map[int]struct{})
+			}
+			dropUndated[it.id] = struct{}{}
+			if ix.undatedSet != nil {
+				delete(ix.undatedSet, it.id)
+			}
+			continue
+		}
+		ns, ok := unixNs(it.t)
+		if !ok {
+			if dropOdd == nil {
+				dropOdd = make(map[int]struct{})
+			}
+			dropOdd[it.id] = struct{}{}
+			if ix.oddSet != nil {
+				delete(ix.oddSet, it.id)
+			}
+			continue
+		}
+		if dropDated == nil {
+			dropDated = make(map[windowEntry]struct{}, len(items))
+		}
+		dropDated[windowEntry{ns, it.id}] = struct{}{}
+	}
+	if len(dropUndated) > 0 && len(ix.undated) > 0 {
+		kept := ix.undated[:0]
+		for _, id := range ix.undated {
+			if _, drop := dropUndated[id]; !drop {
+				kept = append(kept, id)
+			}
+		}
+		ix.undated = kept
+	}
+	if len(dropOdd) > 0 && len(ix.odd) > 0 {
+		kept := ix.odd[:0]
+		for _, id := range ix.odd {
+			if _, drop := dropOdd[id]; !drop {
+				kept = append(kept, id)
+			}
+		}
+		ix.odd = kept
+	}
+	if len(dropDated) > 0 && len(ix.dated) > 0 {
+		kept := ix.dated[:0]
+		for _, e := range ix.dated {
+			if _, drop := dropDated[e]; !drop {
+				kept = append(kept, e)
+			}
+		}
+		ix.dated = kept
+	}
 }
 
 // windowEntry is one dated tree entry: its request time and its tree ID.

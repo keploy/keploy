@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -744,9 +745,9 @@ func TestUnfilteredWindow_DNSStatelessBackstop_And_GiantCohortStreaming(t *testi
 	dnsMM.SetUnfilteredWindow(dnsWin)
 	dnsMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
 
-	_, gotDNS := dnsMM.statelessMocks(models.DNS, "svc-199.internal")
-	if len(gotDNS) != 1 || gotDNS[0].Name != "dns-0199" {
-		t.Fatalf("statelessMocks(DNS, svc-199.internal) = %d mocks, want dns-0199 (D1)", len(gotDNS))
+	_, gotDNS, err := dnsMM.statelessMocksWithErr(models.DNS, "svc-199.internal")
+	if err != nil || len(gotDNS) != 1 || gotDNS[0].Name != "dns-0199" {
+		t.Fatalf("statelessMocksWithErr(DNS, svc-199.internal) = %d mocks err=%v, want dns-0199 (D1)", len(gotDNS), err)
 	}
 
 	// (2) Giant cohort Nit-3: 5,000 mocks sharing one key (> giantCohortThreshold=4096).
@@ -1063,5 +1064,150 @@ func TestUnfilteredWindow_R5B3_OutsideState_ResTimestampAndStaleWindowRefusal(t 
 				t.Fatalf("R5-B3b: consumeOutside accepted stale-window off-heap mock after explicit SetMocksWithWindow: got %v, want exactRefused", v)
 			}
 		})
+	}
+}
+
+// TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL verifies both halves
+// of B2: (1) DNS admission & restore preserve canonical (SortOrder, ID) order
+// in statelessUnfiltered[models.DNS], and (2) an unreadable spill store returns
+// an error from GetStatelessMocksWithErr and SERVFAIL from DNS resolution
+// instead of failing open to the live resolver.
+func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	var mocks []*models.Mock
+	for j := 0; j < 6; j++ {
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("dns-ord-%02d", j),
+			Kind:    models.DNS,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				DNSReq:           &models.DNSReq{Name: "ordered.rv.local.", Qtype: dns.TypeA},
+				DNSResp:          &models.DNSResp{Rcode: dns.RcodeSuccess, Answers: []string{fmt.Sprintf("ordered.rv.local. 60 IN A 10.0.0.%d", j+1)}},
+				ReqTimestampMock: base.Add(time.Duration(j) * 20 * time.Second),
+				ResTimestampMock: base.Add(time.Duration(j)*20*time.Second + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		})
+	}
+	for j := 0; j < 200; j++ {
+		mocks = append(mocks, makeTestWindowMock(fmt.Sprintf("dns-pad-%03d", j), models.DNS, base.Add(time.Hour+time.Duration(j)*time.Second), nil))
+		mocks[len(mocks)-1].Spec.DNSReq = &models.DNSReq{Name: fmt.Sprintf("pad-%03d.rv.local.", j), Qtype: dns.TypeA}
+		mocks[len(mocks)-1].Spec.DNSResp = &models.DNSResp{Rcode: dns.RcodeSuccess}
+	}
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	disk.SetIndexBudget(4 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range mocks {
+		if err := disk.Add(m.DeepCopy()); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(3*time.Hour))
+	// Slide window onto dns-ord-02 (base+40s), so dns-ord-00 & dns-ord-01 are
+	// off-heap while dns-ord-02 is resident; admitting ordered.rv.local. MUST
+	// insert dns-ord-00 and dns-ord-01 AHEAD of dns-ord-02!
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(40*time.Second), base.Add(42*time.Second))
+
+	_, gotU, err := mm.GetStatelessMocksWithErr(models.DNS, "ordered.rv.local.")
+	if err != nil {
+		t.Fatalf("GetStatelessMocksWithErr readable store: %v", err)
+	}
+	if len(gotU) != 6 {
+		t.Fatalf("expected 6 DNS mocks, got %d", len(gotU))
+	}
+	for i, m := range gotU {
+		want := fmt.Sprintf("dns-ord-%02d", i)
+		if m.Name != want {
+			t.Fatalf("B2 DNS order mismatch at index %d: got %s, want %s", i, m.Name, want)
+		}
+	}
+
+	// Now slide far away to evict ordered.rv.local., close the spill store,
+	// and verify both GetStatelessMocksWithErr AND Proxy.resolveUncachedDNSResponse
+	// fail closed (error + RcodeServerFailure, never falling through).
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(time.Hour+100*time.Second), base.Add(time.Hour+102*time.Second))
+	_ = disk.Close()
+
+	_, _, err = mm.GetStatelessMocksWithErr(models.DNS, "ordered.rv.local.")
+	if err == nil {
+		t.Fatal("B2 fail-closed violation: GetStatelessMocksWithErr returned nil error on closed spill store")
+	}
+
+	p := &Proxy{logger: zap.NewNop(), mockManager: mm}
+	q := dns.Question{Name: "ordered.rv.local.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	entry := p.resolveUncachedDNSResponse(q, models.MODE_TEST, true, base, nil)
+	if entry.Msg == nil || entry.Msg.Rcode != dns.RcodeServerFailure {
+		rcode := -1
+		if entry.Msg != nil {
+			rcode = entry.Msg.Rcode
+		}
+		t.Fatalf("B2 fail-closed violation: resolveUncachedDNSResponse returned rcode=%d, want SERVFAIL (%d)", rcode, dns.RcodeServerFailure)
+	}
+}
+
+// TestWindowIndex_BatchInsertRemoveParity verifies that O(n + k log k)
+// insertBatch and O(n) removeBatch keep windowIndex identical to a fresh build.
+func TestWindowIndex_BatchInsertRemoveParity(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	db := NewTreeDb(customComparator)
+	initial := make([]treeBatchEntry, 0, 200)
+	for i := 0; i < 200; i++ {
+		ts := base.Add(time.Duration(i*10) * time.Millisecond)
+		if i%25 == 0 {
+			ts = time.Time{}
+		}
+		mk := makeTestWindowMock(fmt.Sprintf("wi-%04d", i), testWindowKind, ts, nil)
+		mk.TestModeInfo = models.TestModeInfo{ID: i, SortOrder: int64(i + 1)}
+		initial = append(initial, treeBatchEntry{key: mk.TestModeInfo, mk: mk})
+	}
+	db.insertBatchIncremental(initial)
+	// Trigger windowIndex build.
+	db.mu.Lock()
+	db.win = db.buildWindowIndexLocked()
+	db.mu.Unlock()
+
+	// Remove 80 entries and insert 120 interleaved entries via batch APIs.
+	drops := make([]models.TestModeInfo, 0, 80)
+	for i := 0; i < 80; i++ {
+		drops = append(drops, initial[i*2].key)
+	}
+	db.removeBatchIncremental(drops)
+
+	adds := make([]treeBatchEntry, 0, 120)
+	for i := 0; i < 120; i++ {
+		id := 1000 + i
+		ts := base.Add(time.Duration(i*15+5) * time.Millisecond)
+		if i%20 == 0 {
+			ts = time.Time{}
+		}
+		mk := makeTestWindowMock(fmt.Sprintf("wi-add-%04d", i), testWindowKind, ts, nil)
+		mk.TestModeInfo = models.TestModeInfo{ID: id, SortOrder: int64(id + 1)}
+		adds = append(adds, treeBatchEntry{key: mk.TestModeInfo, mk: mk})
+	}
+	db.insertBatchIncremental(adds)
+
+	db.mu.Lock()
+	gotIDs := db.win.idsIn(base.Add(100*time.Millisecond), base.Add(900*time.Millisecond))
+	fresh := db.buildWindowIndexLocked()
+	wantIDs := fresh.idsIn(base.Add(100*time.Millisecond), base.Add(900*time.Millisecond))
+	db.mu.Unlock()
+
+	if fmt.Sprint(gotIDs) != fmt.Sprint(wantIDs) {
+		t.Fatalf("windowIndex batch parity mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
 	}
 }

@@ -1856,7 +1856,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if sameStatementOnly && !ok && c > 0 && maskSQLLiterals(id) != lq.maskedLiterals() {
 			c = 0
 		}
-		if evaluated != nil {
+		if firstPass && evaluated != nil {
 			evaluated[key] = evalResult{ok: ok, score: c, recorded: id}
 		}
 		return ok, c, id
@@ -2210,7 +2210,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							ev.score = 0
 						}
 						ev.recorded = expectedQuery
-						if evaluated != nil {
+						if firstPass && evaluated != nil {
 							evaluated[key] = ev
 						}
 					}

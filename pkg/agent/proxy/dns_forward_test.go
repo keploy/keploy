@@ -243,7 +243,10 @@ func TestServeDNS_LocalMockHit_NoForward(t *testing.T) {
 	p.mockManager = mgr
 
 	q := dns.Question{Name: "example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
-	resp, mocked := p.getMockedDNSResponse(q)
+	resp, mocked, err := p.getMockedDNSResponse(q)
+	if err != nil {
+		t.Fatalf("getMockedDNSResponse unexpected error: %v", err)
+	}
 	if !mocked {
 		t.Fatalf("expected local mock hit, got miss")
 	}

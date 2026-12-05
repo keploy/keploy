@@ -3307,10 +3307,12 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	}
 
 	// Pass-2 bounded unfiltered windowing (v2.3): engages ONLY on Pass-2
-	// mapping sessions (params.UseMappingBased) when unfilteredDisk's estimated
-	// decoded footprint exceeds the resolved residency budget B and the kill
-	// switch KEPLOY_MOCK_WINDOW=off is not set. Pass 1 (UseMappingBased=false)
-	// stays on the single-LoadAll + disk.LoadWindow path untouched.
+	// mapping sessions (params.UseMappingBased) for mapped tests (and BaseTime
+	// initial staging) when unfilteredDisk's estimated decoded footprint exceeds
+	// the resolved residency budget B and KEPLOY_MOCK_WINDOW=off is not set.
+	// Timestamp-mode unmapped tests (mapped == false, AfterTime != BaseTime)
+	// fall through to v3.9.38's FilterConfigMocksTierAwareNoDeepCopy path so
+	// IsFiltered stamping and pool ordering stay identical to v3.9.38 (B1).
 	var winBudgetBytes int64
 	if storage.metrics != nil && storage.metrics.budget.BudgetBytes > 0 {
 		winBudgetBytes = storage.metrics.budget.BudgetBytes
@@ -3320,6 +3322,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	ws, hasWinSetter := a.Proxy.(unfilteredWindowSetter)
 	usePass2Window := hasWinSetter &&
 		params.UseMappingBased &&
+		(mapped || params.AfterTime.Equal(models.BaseTime)) &&
 		unfDisk != nil &&
 		len(residentUnfiltered) == 0 &&
 		len(promotedToSession) == 0 &&

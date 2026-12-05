@@ -2,10 +2,13 @@ package http
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"sort"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 const (
@@ -400,4 +403,26 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 		flush()
 	}
 	return nil
+}
+
+// MatchForReplayDiff drives HTTP's real match cascade against mockDb for
+// cross-package end-to-end replay differential tests (§6.1).
+func MatchForReplayDiff(ctx context.Context, method, rawURL string, body []byte, db integrations.MockMemDb) (bool, string, error) {
+	h := &HTTP{Logger: zap.NewNop()}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false, "", err
+	}
+	hdr := http.Header{}
+	hdr.Set("Host", u.Host)
+	if len(body) > 0 {
+		hdr.Set("Content-Type", "application/json")
+	}
+	in := &req{method: method, url: u, header: hdr, body: body}
+	ok, stub, _, err := h.match(ctx, in, db, nil, nil, nil, false, false, false, false, false)
+	name := ""
+	if stub != nil {
+		name = stub.Name
+	}
+	return ok, name, err
 }
