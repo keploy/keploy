@@ -1068,15 +1068,35 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		return nil
 	}
 
-	// Lookup globalIdxs for each missing key outside w.mu.
+	// Evaluate each missing key independently using O(log bucket) WindowKeySummary
+	// first: small/normal cohorts (<= giantCohortThreshold) are admitted into
+	// resident trees and marked complete even when a sibling coarse key (e.g. QM
+	// over an 800k-row table) is a giant cohort deferred for transient streaming
+	// via StreamOffHeapCohort (Nit-3).
 	var unionIdxs []uint32
-	for _, k := range missingKeys {
+	var admittedComposite []string
+	for i, k := range missingKeys {
 		w.keyLookupCount.Add(1)
+		sum, err := w.store.WindowKeySummary(k)
+		if err != nil {
+			return err
+		}
+		if sum.TotalCount == 0 {
+			admittedComposite = append(admittedComposite, missingComposite[i])
+			continue
+		}
+		if sum.TotalCount > giantCohortThreshold {
+			continue
+		}
 		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 		if err != nil {
 			return err
 		}
 		unionIdxs = append(unionIdxs, idxs...)
+		admittedComposite = append(admittedComposite, missingComposite[i])
+	}
+	if len(admittedComposite) == 0 {
+		return nil
 	}
 	if len(unionIdxs) > 1 {
 		slices.Sort(unionIdxs)
@@ -1094,14 +1114,6 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		if _, ok := w.resident[g]; !ok {
 			toDecode = append(toDecode, g)
 		}
-	}
-	// Nit-3: giant cohorts (> giantCohortThreshold off-heap entries) are NOT
-	// bulk-inserted into m.unfiltered; they are streamed transiently in chunks
-	// via StreamOffHeapCohort and only the served member is admitted via
-	// AdmitServedMock.
-	if len(toDecode) > giantCohortThreshold {
-		w.mu.Unlock()
-		return nil
 	}
 	w.mu.Unlock()
 
@@ -1174,8 +1186,10 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		}
 	}
 
-	// Mark completed keys (R4-2: cleared in full on any boundary eviction).
-	for _, ck := range missingComposite {
+	// Mark only the admitted small/normal keys complete (giant keys remain
+	// un-marked so StreamOffHeapCohort can stream them on demand; R4-2 clears
+	// completeKeys in full on any boundary eviction).
+	for _, ck := range admittedComposite {
 		w.completeKeys[ck] = struct{}{}
 	}
 

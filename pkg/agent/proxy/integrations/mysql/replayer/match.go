@@ -1185,6 +1185,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// failed.
 	var walkErr error
 	var candidates iter.Seq[*models.Mock]
+	fullPoolCandidates := func() iter.Seq[*models.Mock] {
+		if len(mysqlWinKeys) > 0 && integrations.WindowKindActive(mockDb, models.MySQL) {
+			return func(yield func(*models.Mock) bool) {
+				for _, mk := range pool {
+					if !yield(mk) {
+						return
+					}
+				}
+				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+					for _, mk := range chunk {
+						if !yield(mk) {
+							return false
+						}
+					}
+					return true
+				}); err != nil {
+					walkErr = err
+				}
+			}
+		}
+		return slices.Values(pool)
+	}
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
 	switch {
 	case keyedPass:
@@ -1266,26 +1288,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if windowPass {
 			windowCandidates = inWindowOnly(pool)
 			candidates = slices.Values(windowCandidates)
-		} else if len(mysqlWinKeys) > 0 && integrations.WindowKindActive(mockDb, models.MySQL) {
-			candidates = func(yield func(*models.Mock) bool) {
-				for _, mk := range pool {
-					if !yield(mk) {
-						return
-					}
-				}
-				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
-					for _, mk := range chunk {
-						if !yield(mk) {
-							return false
-						}
-					}
-					return true
-				}); err != nil {
-					walkErr = err
-				}
-			}
 		} else {
-			candidates = slices.Values(pool)
+			candidates = fullPoolCandidates()
 		}
 	}
 
@@ -2402,7 +2406,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				return nil, false, nil, err
 			}
 		}
-		candidates = slices.Values(pool)
+		candidates = fullPoolCandidates()
 		maxMatchedCount, matchedResp, matchedMock, scoreTop = 0, nil, nil, 0
 		queryMatched, stmtMatched, execDecided = false, false, false
 		bestPartialMock, bestPartialQuery = nil, ""
