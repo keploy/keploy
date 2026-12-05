@@ -431,6 +431,11 @@ var goMemoryBudget atomic.Int64
 // the guard so hot paths can detect GOMEMLIMIT changes with one atomic load.
 var memoryLimitGen atomic.Uint64
 
+// guardDone holds the done channel of the most recently started guard's run
+// goroutine (closed after g.run and all of its defers return) so package tests
+// can synchronize on shutdown without relying on GoMemoryBudget() != 0.
+var guardDone atomic.Pointer[chan struct{}]
+
 // MemoryLimitGeneration returns a monotonically increasing generation counter
 // bumped after each GOMEMLIMIT install or restore by the memory guard.
 func MemoryLimitGeneration() uint64 {
@@ -547,7 +552,12 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 		zap.String("memory_current_path", g.memoryCurrentPath))
 	g.sampleSoftLimit()
 
-	go g.run(ctx)
+	done := make(chan struct{})
+	guardDone.Store(&done)
+	go func() {
+		defer close(done)
+		g.run(ctx)
+	}()
 	return nil
 }
 

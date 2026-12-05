@@ -2424,15 +2424,16 @@ func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
 		t.Cleanup(func() { setMemoryLimitFn = origSet })
 
 		ctx, cancel := context.WithCancel(context.Background())
-		started := false
+		var doneCh <-chan struct{}
 		t.Cleanup(func() {
 			cancel()
-			if !started {
+			if doneCh == nil {
 				return
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			for GoMemoryBudget() != 0 && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
+			select {
+			case <-doneCh:
+			case <-time.After(5 * time.Second):
+				t.Errorf("memoryguard run goroutine did not exit within 5s")
 			}
 		})
 
@@ -2440,15 +2441,21 @@ func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
 		if err := Start(ctx, zap.NewNop(), true, 256); err != nil {
 			t.Fatalf("memoryguard.Start: %v", err)
 		}
-		started = true
+		if p := guardDone.Load(); p != nil {
+			doneCh = *p
+		}
+		if doneCh == nil {
+			t.Fatal("Start did not publish guardDone channel")
+		}
 		g1 := MemoryLimitGeneration()
 		if g1 <= g0 {
 			t.Fatalf("real Start did not bump MemoryLimitGeneration: before=%d after=%d", g0, g1)
 		}
 		cancel()
-		deadline := time.Now().Add(5 * time.Second)
-		for (MemoryLimitGeneration() == g1 || GoMemoryBudget() != 0) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("real Start shutdown did not exit within 5s")
 		}
 		if MemoryLimitGeneration() <= g1 {
 			t.Fatalf("real Start shutdown did not bump MemoryLimitGeneration: afterStart=%d afterCancel=%d", g1, MemoryLimitGeneration())
