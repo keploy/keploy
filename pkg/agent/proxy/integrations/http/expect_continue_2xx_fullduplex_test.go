@@ -338,7 +338,11 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 			if sPairB != http.StatusOK || bPairB != "echo:"+string(bodyB) {
 				t.Fatalf("replay pair bodyB: got %d %q, want 200 echo:%s", sPairB, bPairB, bodyB)
 			}
-			if provenswitch.On() {
+			t.Run("exact_proven_rejects_different_body", func(t *testing.T) {
+				t.Setenv(provenswitch.Env, "1")
+				if !provenswitch.On() {
+					t.Fatal("expected provenswitch.On() == true")
+				}
 				dbDiff := &exactExpectMockDb{mockMemDb: &mockMemDb{
 					mocks:                  []*models.Mock{got[0].DeepCopy()},
 					updateUnFilteredReturn: true,
@@ -348,7 +352,7 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 				if sDiff == http.StatusOK {
 					t.Fatalf("exact replay different body (%q) wrongly served recorded 200 %q; want 502 mismatch", bodyB, bDiff)
 				}
-			}
+			})
 		})
 	}
 
@@ -435,15 +439,20 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 		if len(got) != 1 || got[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" || got[0].Spec.HTTPReq.Body != "" {
 			t.Fatalf("answer-before-body 200 must record as expect_continue_refused with empty body; got %d mocks (%+v)", len(got), got)
 		}
-		// Exact replay answers 200 early-ok immediately without 100 Continue.
-		db := &exactExpectMockDb{mockMemDb: &mockMemDb{
-			mocks:                  []*models.Mock{got[0].DeepCopy()},
-			updateUnFilteredReturn: true,
-			deleteFilteredReturn:   true,
-		}}
-		st, b, got100 := replayH1ViaDecodeHTTP(t, db, int64(len(bodyA)), bodyA)
-		if st != http.StatusOK || b != "early-ok" || got100 {
-			t.Fatalf("exact replay early-200: got status=%d body=%q got100=%v, want 200 early-ok got100=false", st, b, got100)
+		// Exact replay answers 200 early-ok immediately without 100 Continue in both modes.
+		for _, proven := range []string{"", "1"} {
+			t.Run("replay_proven="+proven, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				db := &exactExpectMockDb{mockMemDb: &mockMemDb{
+					mocks:                  []*models.Mock{got[0].DeepCopy()},
+					updateUnFilteredReturn: true,
+					deleteFilteredReturn:   true,
+				}}
+				st, b, got100 := replayH1ViaDecodeHTTP(t, db, int64(len(bodyA)), bodyA)
+				if st != http.StatusOK || b != "early-ok" || got100 {
+					t.Fatalf("exact replay early-200 (proven=%q): got status=%d body=%q got100=%v, want 200 early-ok got100=false", proven, st, b, got100)
+				}
+			})
 		}
 	})
 }
@@ -456,7 +465,7 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *testing.T) {
 	payloadA := []byte("payload-A-0123456789")
 	payloadB := []byte("payload-B-9876543210")
-	statuses := []int{200, 201, 300, 307, 401, 413, 503}
+	statuses := []int{200, 201, 204, 300, 307, 401, 413, 417, 503}
 
 	statusText := func(code int) string {
 		if s := http.StatusText(code); s != "" {
@@ -488,10 +497,13 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 		}
 		return payloadA
 	}
-	buildChunkedRespHead := func(status int, keepAlive bool) []byte {
+	buildRespHead := func(status int, keepAlive bool) []byte {
 		connHdr := "close"
 		if keepAlive {
 			connHdr = "keep-alive"
+		}
+		if status == http.StatusNoContent {
+			return []byte(fmt.Sprintf("HTTP/1.1 %d %s\r\nConnection: %s\r\n\r\n", status, statusText(status), connHdr))
 		}
 		return []byte(fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: %s\r\n\r\n", status, statusText(status), connHdr))
 	}
@@ -510,30 +522,40 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 		feed           func(status int, chunked, keepAlive bool, sendReq, sendResp func([]byte, time.Time, time.Time), t0 time.Time)
 	}
 
+	isHeadOrRefusal := func(status int) bool {
+		return status == http.StatusNoContent || status >= http.StatusMultipleChoices
+	}
+
 	timings := []timingCase{
 		{
 			name:           "headers_first_then_body",
-			wantRefused:    func(status int) bool { return status >= http.StatusMultipleChoices },
+			wantRefused:    isHeadOrRefusal,
 			wantRespBody:   "echo:" + string(payloadA),
 			checkExactDiff: true,
 			feed: func(status int, chunked, keepAlive bool, sendReq, sendResp func([]byte, time.Time, time.Time), t0 time.Time) {
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
-				sendResp(buildChunkedRespHead(status, keepAlive), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
+				sendResp(buildRespHead(status, keepAlive), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
 				sendReq(buildReqBody(chunked), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
-				sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
+				if status != http.StatusNoContent {
+					sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
+				}
 			},
 		},
 		{
 			name:           "headers_partial_then_body",
-			wantRefused:    func(status int) bool { return status >= http.StatusMultipleChoices },
+			wantRefused:    isHeadOrRefusal,
 			wantRespBody:   "pre:echo:" + string(payloadA),
 			checkExactDiff: true,
 			feed: func(status int, chunked, keepAlive bool, sendReq, sendResp func([]byte, time.Time, time.Time), t0 time.Time) {
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
-				sendResp(buildChunkedRespHead(status, keepAlive), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
-				sendResp(buildChunk("pre:"), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				sendResp(buildRespHead(status, keepAlive), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
+				if status != http.StatusNoContent {
+					sendResp(buildChunk("pre:"), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				}
 				sendReq(buildReqBody(chunked), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
-				sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(4*time.Millisecond), t0.Add(4*time.Millisecond))
+				if status != http.StatusNoContent {
+					sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(4*time.Millisecond), t0.Add(4*time.Millisecond))
+				}
 			},
 		},
 		{
@@ -545,7 +567,12 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 				if keepAlive {
 					connHdr = "keep-alive"
 				}
-				fullResp := []byte(fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: %s\r\n\r\ndone-early", status, statusText(status), connHdr))
+				var fullResp []byte
+				if status == http.StatusNoContent {
+					fullResp = buildRespHead(status, keepAlive)
+				} else {
+					fullResp = []byte(fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: %s\r\n\r\ndone-early", status, statusText(status), connHdr))
+				}
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
 				sendResp(fullResp, t0.Add(time.Millisecond), t0.Add(time.Millisecond))
 				sendReq(buildReqBody(chunked), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
@@ -558,7 +585,11 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 			feed: func(status int, chunked, keepAlive bool, sendReq, sendResp func([]byte, time.Time, time.Time), t0 time.Time) {
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
 				sendReq(buildReqBody(chunked), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
-				sendResp(append(append(buildChunkedRespHead(status, keepAlive), buildChunk("echo:"+string(payloadA))...), endChunk...), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				if status == http.StatusNoContent {
+					sendResp(buildRespHead(status, keepAlive), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				} else {
+					sendResp(append(append(buildRespHead(status, keepAlive), buildChunk("echo:"+string(payloadA))...), endChunk...), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				}
 			},
 		},
 		{
@@ -569,19 +600,25 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
 				sendResp([]byte("HTTP/1.1 100 Continue\r\n\r\n"), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
 				sendReq(buildReqBody(chunked), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
-				sendResp(append(append(buildChunkedRespHead(status, keepAlive), buildChunk("echo:"+string(payloadA))...), endChunk...), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
+				if status == http.StatusNoContent {
+					sendResp(buildRespHead(status, keepAlive), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
+				} else {
+					sendResp(append(append(buildRespHead(status, keepAlive), buildChunk("echo:"+string(payloadA))...), endChunk...), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
+				}
 			},
 		},
 		{
 			name:         "103_then_final_headers_then_body",
-			wantRefused:  func(status int) bool { return status >= http.StatusMultipleChoices },
+			wantRefused:  isHeadOrRefusal,
 			wantRespBody: "echo:" + string(payloadA),
 			feed: func(status int, chunked, keepAlive bool, sendReq, sendResp func([]byte, time.Time, time.Time), t0 time.Time) {
 				sendReq(buildReqHead(chunked, keepAlive), t0, t0)
 				sendResp([]byte("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
-				sendResp(buildChunkedRespHead(status, keepAlive), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+				sendResp(buildRespHead(status, keepAlive), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
 				sendReq(buildReqBody(chunked), t0.Add(3*time.Millisecond), t0.Add(3*time.Millisecond))
-				sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(4*time.Millisecond), t0.Add(4*time.Millisecond))
+				if status != http.StatusNoContent {
+					sendResp(append(buildChunk("echo:"+string(payloadA)), endChunk...), t0.Add(4*time.Millisecond), t0.Add(4*time.Millisecond))
+				}
 			},
 		},
 	}
@@ -635,8 +672,12 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 						if m.Spec.HTTPReq.Body != wantReqBody {
 							t.Fatalf("req body=%q, want %q", m.Spec.HTTPReq.Body, wantReqBody)
 						}
-						if m.Spec.HTTPResp.StatusCode != status || m.Spec.HTTPResp.Body != tm.wantRespBody {
-							t.Fatalf("resp = %d %q, want %d %q", m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, status, tm.wantRespBody)
+						wantRespBody := tm.wantRespBody
+						if status == http.StatusNoContent {
+							wantRespBody = ""
+						}
+						if m.Spec.HTTPResp.StatusCode != status || m.Spec.HTTPResp.Body != wantRespBody {
+							t.Fatalf("resp = %d %q, want %d %q", m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, status, wantRespBody)
 						}
 						if keepAlive {
 							m2 := mocks[1]
@@ -645,20 +686,26 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 									m2.Spec.HTTPReq.Method, m2.Spec.HTTPReq.URL, m2.Spec.HTTPResp.StatusCode, m2.Spec.HTTPResp.Body)
 							}
 						}
-						if tm.checkExactDiff && status == http.StatusOK && !keepAlive && provenswitch.On() {
-							clVal := int64(len(payloadA))
-							if chunked {
-								clVal = -1
-							}
-							dbDiff := &exactExpectMockDb{mockMemDb: &mockMemDb{
-								mocks:                  []*models.Mock{m.DeepCopy()},
-								updateUnFilteredReturn: true,
-								deleteFilteredReturn:   true,
-							}}
-							sDiff, bDiff, _ := replayH1ViaDecodeHTTP(t, dbDiff, clVal, payloadB)
-							if sDiff == http.StatusOK {
-								t.Fatalf("exact replay different body wrongly served recorded 200 %q; want 502", bDiff)
-							}
+						if tm.checkExactDiff && (status == http.StatusOK || status == http.StatusCreated) && !keepAlive {
+							t.Run("exact_proven", func(t *testing.T) {
+								t.Setenv(provenswitch.Env, "1")
+								if !provenswitch.On() {
+									t.Fatal("expected provenswitch.On() == true")
+								}
+								clVal := int64(len(payloadA))
+								if chunked {
+									clVal = -1
+								}
+								dbDiff := &exactExpectMockDb{mockMemDb: &mockMemDb{
+									mocks:                  []*models.Mock{m.DeepCopy()},
+									updateUnFilteredReturn: true,
+									deleteFilteredReturn:   true,
+								}}
+								sDiff, bDiff, _ := replayH1ViaDecodeHTTP(t, dbDiff, clVal, payloadB)
+								if sDiff == status {
+									t.Fatalf("exact replay different body wrongly served recorded %d %q; want 502", status, bDiff)
+								}
+							})
 						}
 					})
 				}
@@ -708,6 +755,44 @@ func TestRecordV2_HTTP1_ExpectContinue_2xxResponseEndFraming(t *testing.T) {
 		})
 		if len(mocks) != 1 || mocks[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" || mocks[0].Spec.HTTPReq.Body != "" || mocks[0].Spec.HTTPResp.StatusCode != 204 {
 			t.Fatalf("204 answer-before-body want 1 refused 204 mock with empty req body; got %d (%+v)", len(mocks), mocks)
+		}
+	})
+
+	t.Run("close_delimited_200_ends_at_server_eof_before_client_body", func(t *testing.T) {
+		clientCh := make(chan fakeconn.Chunk, 4)
+		destCh := make(chan fakeconn.Chunk, 4)
+		clientStream := fakeconn.New(clientCh, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54402}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080})
+		destStream := fakeconn.New(destCh, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54402})
+		mocksCh := make(chan *models.Mock, 4)
+		sess := &supervisor.Session{
+			ClientStream: clientStream,
+			DestStream:   destStream,
+			Mocks:        mocksCh,
+			Logger:       zaptest.NewLogger(t),
+			ClientConnID: "h1-close-delim-200-eof",
+		}
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		recDone := make(chan error, 1)
+		go func() {
+			recDone <- h.recordV2(context.Background(), sess)
+		}()
+		clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, Bytes: reqHead, ReadAt: t0, WrittenAt: t0, ConnSeq: 1}
+		destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, Bytes: []byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"), ReadAt: t0.Add(time.Millisecond), WrittenAt: t0.Add(time.Millisecond), ConnSeq: 2}
+		destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, Bytes: []byte("early-eof"), ReadAt: t0.Add(2 * time.Millisecond), WrittenAt: t0.Add(2 * time.Millisecond), ConnSeq: 3}
+		sess.MarkPeerEnded(fakeconn.FromDest, false)
+		close(destCh)
+		time.Sleep(15 * time.Millisecond)
+		close(clientCh)
+		if err := <-recDone; err != nil {
+			t.Fatalf("recordV2: %v", err)
+		}
+		close(mocksCh)
+		var mocks []*models.Mock
+		for m := range mocksCh {
+			mocks = append(mocks, m)
+		}
+		if len(mocks) != 1 || mocks[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" || mocks[0].Spec.HTTPReq.Body != "" || mocks[0].Spec.HTTPResp.Body != "early-eof" {
+			t.Fatalf("close-delimited 200 EOF answer-before-body want 1 refused mock with resp 'early-eof'; got %d (%+v)", len(mocks), mocks)
 		}
 	})
 
@@ -1063,6 +1148,38 @@ func TestEncodeHTTP_ExpectContinue_2xxFullDuplexAnd3xxRefusal(t *testing.T) {
 		}
 	})
 
+	t.Run("refusal_300_open_headers_before_client_body", func(t *testing.T) {
+		// Server writes open 300 Multiple Choices chunked headers first; even
+		// if the client starts transmitting its body before the final chunk,
+		// status >= 300 refuses at HEADERS and must omit the request body.
+		mocks := runEncode(t,
+			func(s net.Conn) {
+				br := bufio.NewReader(s)
+				_, _ = http.ReadRequest(br)
+				_, _ = io.WriteString(s, "HTTP/1.1 300 Multiple Choices\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+				time.Sleep(25 * time.Millisecond)
+				_, _ = io.WriteString(s, "7\r\nchoices\r\n0\r\n\r\n")
+			},
+			func(c net.Conn) {
+				_, _ = io.WriteString(c, fmt.Sprintf("POST /v1/upload HTTP/1.1\r\nHost: upload.example.com:8080\r\nExpect: 100-continue\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(bodyA)))
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				// Client ignores the 300 refusal and sends body bytes while
+				// the chunked 300 response is still open.
+				_, _ = c.Write(bodyA)
+				_, _ = io.ReadAll(httputil.NewChunkedReader(br))
+			},
+		)
+		if len(mocks) != 1 || mocks[0].Spec.Metadata[models.MetadataExpectContinueRefused] != "true" || mocks[0].Spec.HTTPReq.Body != "" || mocks[0].Spec.HTTPResp.StatusCode != 300 {
+			t.Fatalf("V1 open-headers 300 refusal want 1 refused 300 mock with empty req body; got %d (%+v)", len(mocks), mocks)
+		}
+	})
+
 	t.Run("refusal_413", func(t *testing.T) {
 		mocks := runEncode(t,
 			func(s net.Conn) {
@@ -1083,6 +1200,153 @@ func TestEncodeHTTP_ExpectContinue_2xxFullDuplexAnd3xxRefusal(t *testing.T) {
 			t.Fatalf("V1 413 refusal want 1 refused 413 mock; got %d (%+v)", len(mocks), mocks)
 		}
 	})
+}
+
+// TestExpectContinue_Open2xxLivenessOnStopAndCancel verifies that both recordV2
+// (on recording stop / NoteStop) and V1 encodeHTTP (on ctx cancellation with
+// hanging peers) unwind promptly without hanging and without mis-stamping an
+// OpenAtStop mock as expect_continue_refused.
+func TestExpectContinue_Open2xxLivenessOnStopAndCancel(t *testing.T) {
+	t.Run("recordV2_note_stop_during_open_2xx_emits_open_at_stop_without_refused", func(t *testing.T) {
+		clientCh := make(chan fakeconn.Chunk, 8)
+		destCh := make(chan fakeconn.Chunk, 8)
+		clientStream := fakeconn.New(clientCh, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54401}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080})
+		destStream := fakeconn.New(destCh, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54401})
+		mocksCh := make(chan *models.Mock, 4)
+		mgr := syncMock.New(nil)
+		recordingDone := make(chan struct{})
+		sess := &supervisor.Session{
+			ClientStream:  clientStream,
+			DestStream:    destStream,
+			Mocks:         mocksCh,
+			Mgr:           mgr,
+			RecordingDone: recordingDone,
+			Logger:        zaptest.NewLogger(t),
+			ClientConnID:  "h1-open2xx-stop",
+		}
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		recDone := make(chan error, 1)
+		go func() {
+			recDone <- h.recordV2(context.Background(), sess)
+		}()
+
+		t0 := time.Now().Add(-10 * time.Second)
+		clientCh <- fakeconn.Chunk{
+			Dir:       fakeconn.FromClient,
+			Bytes:     []byte("POST /v1/stream HTTP/1.1\r\nHost: upload.example.com:8080\r\nExpect: 100-continue\r\nContent-Length: 20\r\n\r\n"),
+			ReadAt:    t0,
+			WrittenAt: t0,
+			ConnSeq:   1,
+		}
+		destCh <- fakeconn.Chunk{
+			Dir:       fakeconn.FromDest,
+			Bytes:     []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"),
+			ReadAt:    t0.Add(10 * time.Millisecond),
+			WrittenAt: t0.Add(11 * time.Millisecond),
+			ConnSeq:   2,
+		}
+
+		// Both peers hang (channels remain open); firing NoteStop (>= 2s after
+		// head) + closing RecordingDone must wake inspectDestContinueV2 promptly
+		// and emit an OpenAtStop + AfterHead mock without expect_continue_refused
+		// while the connections are still open.
+		time.Sleep(30 * time.Millisecond)
+		mgr.NoteStop(t0.Add(5 * time.Second))
+		destStream.NoteCapturedThrough(t0.Add(6 * time.Second))
+		close(recordingDone)
+
+		var got *models.Mock
+		select {
+		case got = <-mocksCh:
+		case err := <-recDone:
+			t.Fatalf("recordV2 exited early without emitting OpenAtStop mock: err=%v", err)
+		case <-time.After(2 * time.Second):
+			close(clientCh)
+			close(destCh)
+			<-recDone
+			t.Fatal("recordV2 hung on NoteStop during open 2xx Expect: 100-continue")
+		}
+		close(clientCh)
+		close(destCh)
+		if err := <-recDone; err != nil {
+			t.Fatalf("recordV2 returned error after stream close: %v", err)
+		}
+		if got.Spec.Fault == nil || !got.Spec.Fault.OpenAtStop || !got.Spec.Fault.AfterHead {
+			t.Fatalf("want OpenAtStop+AfterHead fault, got %+v", got.Spec.Fault)
+		}
+		if got.Spec.Metadata[models.MetadataExpectContinueRefused] == "true" {
+			t.Fatalf("OpenAtStop mock must NOT carry expect_continue_refused; meta=%+v", got.Spec.Metadata)
+		}
+	})
+
+	for _, clientCloses := range []bool{false, true} {
+		name := "encodeHTTP_ctx_cancel_both_peers_hung"
+		if clientCloses {
+			name = "encodeHTTP_ctx_cancel_client_closed_server_hung"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger := zaptest.NewLogger(t)
+			mocksCh := make(chan *models.Mock, 4)
+			if mgr := syncMock.Get(); mgr != nil {
+				mgr.SetOutputChannel(mocksCh)
+				t.Cleanup(func() { mgr.SetOutputChannel(make(chan<- *models.Mock, 1)) })
+			}
+			clientSide, rawProxyClient := tcpPair(t)
+			serverSide, rawProxyDest := tcpPair(t)
+			proxyClient := pUtil.NewSafeConn(rawProxyClient, logger)
+			proxyDest := pUtil.NewSafeConn(rawProxyDest, logger)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			g, gctx := errgroup.WithContext(ctx)
+			gctx = context.WithValue(gctx, models.ErrGroupKey, g)
+			gctx = context.WithValue(gctx, models.ClientConnectionIDKey, "h1-encode-liveness")
+			h := &HTTP{Logger: logger}
+
+			encDone := make(chan error, 1)
+			go func() {
+				encDone <- h.encodeHTTP(gctx, nil, proxyClient, proxyDest, mocksCh, models.OutgoingOptions{}, nil)
+			}()
+
+			serverSentHead := make(chan struct{})
+			go func() {
+				br := bufio.NewReader(serverSide)
+				_, _ = http.ReadRequest(br)
+				_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+				close(serverSentHead)
+			}()
+
+			_, _ = io.WriteString(clientSide, "POST /v1/hang HTTP/1.1\r\nHost: upload.example.com:8080\r\nExpect: 100-continue\r\nContent-Length: 20\r\n\r\n")
+			<-serverSentHead
+			br := bufio.NewReader(clientSide)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil || line == "\r\n" {
+					break
+				}
+			}
+			if clientCloses {
+				_ = clientSide.Close()
+			}
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+
+			select {
+			case err := <-encDone:
+				if err != context.Canceled {
+					t.Fatalf("want context.Canceled, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				_ = rawProxyClient.Close()
+				_ = rawProxyDest.Close()
+				t.Fatal("encodeHTTP hung on ctx cancel during open 2xx race")
+			}
+			_ = clientSide.Close()
+			_ = serverSide.Close()
+			_ = rawProxyClient.Close()
+			_ = rawProxyDest.Close()
+			_ = g.Wait()
+		})
+	}
 }
 
 func TestIsExpectContinueRefused_LegacyFallbackRequires300Plus(t *testing.T) {

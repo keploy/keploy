@@ -2624,7 +2624,7 @@ func (h *HTTP) buildFaultAfterHead(ctx context.Context, m *FinalHTTP, req *http.
 		ResTimestampMock: m.ResTimestampMock,
 		ReqClock:         m.ReqClock,
 		ReqBodyOmitted:   m.ReqBodyOmitted,
-		Fault:            &models.Fault{Kind: models.FaultEOF},
+		Fault:            &models.Fault{Kind: models.FaultEOF, OpenAtStop: m.Fault.OpenAtStop},
 		TLS:              m.TLS,
 	}
 	mock, err := h.buildHTTPMock(ctx, noAnswer, destPort, connID, opts)
