@@ -361,13 +361,27 @@ func (g *guard) cgroup() (cgroupSample, error) {
 	return readCgroupSample(g.memoryCurrentPath, g.limitPath)
 }
 
+// setMemoryLimitFn is debug.SetMemoryLimit in production; unit tests may swap
+// it temporarily to assert install-then-bump ordering across all guard paths.
+var setMemoryLimitFn = debug.SetMemoryLimit
+
+// installMemoryLimitDirect is the single production GOMEMLIMIT writer in this
+// package: it installs b and increments memoryLimitGen strictly afterwards so
+// Start, applySoftLimit/sample re-fits, and run shutdown restore all preserve
+// post-install ordering through one helper by construction.
+func installMemoryLimitDirect(b int64) int64 {
+	prev := setMemoryLimitFn(b)
+	memoryLimitGen.Add(1)
+	return prev
+}
+
 func (g *guard) installMemoryLimit(b int64) {
 	if g.setMemoryLimit != nil {
 		g.setMemoryLimit(b)
-	} else {
-		debug.SetMemoryLimit(b)
+		memoryLimitGen.Add(1)
+		return
 	}
-	memoryLimitGen.Add(1)
+	installMemoryLimitDirect(b)
 }
 
 func (g *guard) goMemory() goMemory {
@@ -473,11 +487,9 @@ func SetGoMemoryBudgetForTest(b int64) (restore func()) {
 // GoMemoryBudget), returning a restore func that puts the previous GOMEMLIMIT
 // back and advances the generation again. Tests only.
 func SetMemoryLimitForTest(b int64) (restore func()) {
-	prev := debug.SetMemoryLimit(b)
-	memoryLimitGen.Add(1)
+	prev := installMemoryLimitDirect(b)
 	return func() {
-		debug.SetMemoryLimit(prev)
-		memoryLimitGen.Add(1)
+		installMemoryLimitDirect(prev)
 	}
 }
 
@@ -516,8 +528,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 	if goMemLimit < minGoMemLimitBytes {
 		goMemLimit = minGoMemLimitBytes
 	}
-	prevMemLimit := debug.SetMemoryLimit(goMemLimit)
-	memoryLimitGen.Add(1)
+	prevMemLimit := installMemoryLimitDirect(goMemLimit)
 
 	g := &guard{
 		logger:            logger,
@@ -543,10 +554,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 func (g *guard) run(ctx context.Context) {
 	defer goMemoryBudget.Store(0)
 	defer g.resetPressure()
-	defer func() {
-		debug.SetMemoryLimit(g.prevMemLimit)
-		memoryLimitGen.Add(1)
-	}()
+	defer installMemoryLimitDirect(g.prevMemLimit)
 
 	wait := g.wait
 	if wait == nil {

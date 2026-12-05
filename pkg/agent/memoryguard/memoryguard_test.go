@@ -2332,10 +2332,27 @@ func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
 			t.Fatalf("after applySoftLimit re-fit: gen=%d, want %d", g2, g1+1)
 		}
 
-		// Stopping run() restores prevMemLimit and bumps generation once more.
+		// Stopping run() restores prevMemLimit and bumps generation once more,
+		// strictly after the restore call runs.
+		var genDuringRestore uint64
+		var restoreCalls int
+		origDirect := setMemoryLimitFn
+		setMemoryLimitFn = func(b int64) int64 {
+			genDuringRestore = MemoryLimitGeneration()
+			restoreCalls++
+			return origDirect(b)
+		}
+		t.Cleanup(func() { setMemoryLimitFn = origDirect })
+
 		gBeforeRun := MemoryLimitGeneration()
 		simulate(t, g, defaultCheckInterval, nil)
 		gAfterRun := MemoryLimitGeneration()
+		if restoreCalls != 1 {
+			t.Fatalf("expected 1 shutdown restore call, got %d", restoreCalls)
+		}
+		if genDuringRestore != gBeforeRun {
+			t.Fatalf("run() shutdown bumped generation before restoring GOMEMLIMIT: saw %d during restore, want %d", genDuringRestore, gBeforeRun)
+		}
 		if gAfterRun != gBeforeRun+1 {
 			t.Fatalf("run() shutdown restore did not bump generation: before=%d after=%d", gBeforeRun, gAfterRun)
 		}
@@ -2393,16 +2410,39 @@ func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
 			t.Skip("memoryguard cgroup start requires Linux")
 		}
 		prev := debug.SetMemoryLimit(math.MaxInt64)
-		defer debug.SetMemoryLimit(prev)
+		t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+		var mu sync.Mutex
+		var gensDuringCall []uint64
+		origSet := setMemoryLimitFn
+		setMemoryLimitFn = func(b int64) int64 {
+			mu.Lock()
+			gensDuringCall = append(gensDuringCall, MemoryLimitGeneration())
+			mu.Unlock()
+			return origSet(b)
+		}
+		t.Cleanup(func() { setMemoryLimitFn = origSet })
+
 		ctx, cancel := context.WithCancel(context.Background())
+		started := false
+		t.Cleanup(func() {
+			cancel()
+			if !started {
+				return
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for GoMemoryBudget() != 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+
 		g0 := MemoryLimitGeneration()
 		if err := Start(ctx, zap.NewNop(), true, 256); err != nil {
-			cancel()
 			t.Fatalf("memoryguard.Start: %v", err)
 		}
+		started = true
 		g1 := MemoryLimitGeneration()
 		if g1 <= g0 {
-			cancel()
 			t.Fatalf("real Start did not bump MemoryLimitGeneration: before=%d after=%d", g0, g1)
 		}
 		cancel()
@@ -2415,6 +2455,14 @@ func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
 		}
 		if GoMemoryBudget() != 0 {
 			t.Fatalf("real Start shutdown did not clear GoMemoryBudget: got %d", GoMemoryBudget())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(gensDuringCall) < 2 {
+			t.Fatalf("expected at least 2 installMemoryLimitDirect calls (Start + shutdown restore), got %d", len(gensDuringCall))
+		}
+		if gensDuringCall[0] != g0 {
+			t.Fatalf("Start bumped MemoryLimitGeneration before debug.SetMemoryLimit: saw %d during initial install, want %d", gensDuringCall[0], g0)
 		}
 	})
 }
