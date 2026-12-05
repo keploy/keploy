@@ -333,16 +333,19 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 		t.Fatalf("followsVariables(async) = (%v, %q); want false naming async", ok, why)
 	}
 
-	clockConflict := learnRecorded("mock-clock-conflict", time.Second, "POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:00Z"}`, nil, `{"ok":true}`)
-	clockConflict.Spec.Variables = models.MockVariables{
-		"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: "body.ts"},
-	}
-	clockConflict.Spec.Clocks = map[string]models.ClockOffset{
-		"body.ts": {Res: time.Second, Layout: time.RFC3339},
-	}
-	if ok, why := fn(clockConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
-		t.Fatalf("followsVariables(clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
-	}
+	t.Run("clock conflict under proven switch", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		clockConflict := learnRecorded("mock-clock-conflict", time.Second, "POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:00Z"}`, nil, `{"ok":true}`)
+		clockConflict.Spec.Variables = models.MockVariables{
+			"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: "body.ts"},
+		}
+		clockConflict.Spec.Clocks = map[string]models.ClockOffset{
+			"body.ts": {Res: time.Second, Layout: time.RFC3339},
+		}
+		if ok, why := fn(clockConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
+			t.Fatalf("followsVariables(clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
+		}
+	})
 }
 
 // TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix verifies that
