@@ -236,8 +236,9 @@ func expectContinueRefusedOnly(ctx context.Context) bool {
 }
 
 // isExpectContinueRefused reports whether m is an HTTP mock recorded when the
-// client sent Expect: 100-continue with a body and the server answered with a
-// final response (status >= 200) without sending 100 Continue.
+// client sent Expect: 100-continue with a body and the server answered without
+// sending 100 Continue (a final status >= 300 refusal, or an answer-before-body
+// 2xx explicitly stamped with MetadataExpectContinueRefused).
 func isExpectContinueRefused(m *models.Mock) bool {
 	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 		return false
@@ -247,8 +248,8 @@ func isExpectContinueRefused(m *models.Mock) bool {
 	}
 	// Compatibility fallback for older or hand-authored mocks that lack the
 	// explicit metadata flag: Expect: 100-continue + positive Content-Length +
-	// empty recorded body + final response status >= 200.
-	if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.StatusCode < 200 {
+	// empty recorded body + final refusal status >= 300.
+	if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.StatusCode < http.StatusMultipleChoices {
 		return false
 	}
 	if len(m.Spec.HTTPReq.Body) > 0 || len(m.Spec.HTTPReq.BodyRaw) > 0 || m.Spec.HTTPReq.BodyRef.Path != "" || m.Spec.HTTPReq.Binary != "" {

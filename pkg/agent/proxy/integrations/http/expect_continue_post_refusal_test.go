@@ -517,7 +517,7 @@ func TestExpectContinue_RefusedMockDoesNotShadowPostBodyMatch(t *testing.T) {
 // TestExpectContinue_LegacyRefusedMockWithoutMetadataHeuristic verifies the
 // backward-compatibility heuristic in isExpectContinueRefused for mocks lacking
 // MetadataExpectContinueRefused (Expect: 100-continue + positive Content-Length
-// + empty body + final >=200 status).
+// + empty body + final >=300 status).
 func TestExpectContinue_LegacyRefusedMockWithoutMetadataHeuristic(t *testing.T) {
 	legacyRefused := newRefused413Mock("mock-legacy-413", "http://127.0.0.1:9101/early", 16, "legacy-413", true)
 	delete(legacyRefused.Spec.Metadata, models.MetadataExpectContinueRefused)

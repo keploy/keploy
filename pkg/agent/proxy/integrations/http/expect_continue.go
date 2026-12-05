@@ -16,11 +16,12 @@ import (
 )
 
 // refusedExpectBodyFraming describes the request body framing of an
-// Expect: 100-continue request whose server answered with an early final
-// response (status >= 200). Some clients (such as Apache HttpClient 5) still
-// transmit the request body or terminating chunk even when the refusal carries
-// Connection: close, so the parser drains any trailing refused body bytes
-// before reading EOF or the next request.
+// Expect: 100-continue request whose server answered without reading the body
+// (final status >= 300 refusal, or an answer-before-body 2xx that ended before
+// any client body byte arrived). Some clients (such as Apache HttpClient 5)
+// still transmit the request body or terminating chunk even when the refusal
+// carries Connection: close, so the parser drains any trailing refused body
+// bytes before reading EOF or the next request.
 type refusedExpectBodyFraming struct {
 	contentLength int
 	chunked       bool
