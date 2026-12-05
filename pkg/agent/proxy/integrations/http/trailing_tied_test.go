@@ -210,6 +210,86 @@ func TestHTTPTiedAfter_OwnParallelReadsPairWithMatchingRecording(t *testing.T) {
 	if got == nil || got.Name != "mock-get-fresh" {
 		t.Fatalf("got=%v miss=%+v; want mock-get-fresh", got, miss)
 	}
+
+	// Own recordings must never cross into plain pool recordings via httpTiedAfter:
+	// when an unspent own recording refuses and a matching plain pool recording
+	// sits in the pool, learnMatch must fail closed instead of pairing the pool mock.
+	t.Run("never crosses into plain pool recording when own refuses", func(t *testing.T) {
+		tr2 := learn.NewTracker()
+		tr2.NewSet()
+		ctx2 := learn.WithTracker(context.Background(), tr2)
+		h2, n2, opts2 := learnAmbient()
+		opts2.LearnPool = true
+
+		mList2 := learnRecorded("mock-list-2", 1*time.Second, "GET", "http://api.test/v1/tokens", "", nil, `{"keys":["`+staticID+`"]}`)
+		mCreate2 := learnRecorded("mock-create-2", 2*time.Second, "POST", "http://api.test/v1/tokens", `{"id":"`+recFresh+`"}`, nil, `{"ok":true}`)
+		mOwnStatic := learnRecorded("mock-own-static", 3*time.Second, "GET", "http://api.test/v1/tokens/"+staticID, "", nil, `{"id":"`+staticID+`"}`)
+		mPoolFresh := learnRecorded("mock-pool-fresh", 4*time.Second, "GET", "http://api.test/v1/tokens/"+recFresh, "", nil, `{"id":"`+recFresh+`"}`)
+
+		tr2.Begin()
+		db2 := &learnDb{
+			perTest:   []*models.Mock{mList2, mCreate2, mOwnStatic},
+			mockMemDb: mockMemDb{mocks: []*models.Mock{mPoolFresh}},
+			observe:   tr2.ServedMock,
+		}
+		if got, miss, err := h2.learnMatch(ctx2, liveReq("GET", "http://api.test/v1/tokens", ""), db2, n2, opts2); err != nil || got == nil {
+			t.Fatalf("list failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		if got, miss, err := h2.learnMatch(ctx2, liveReq("POST", "http://api.test/v1/tokens", `{"id":"`+liveFresh+`"}`), db2, n2, opts2); err != nil || got == nil {
+			t.Fatalf("create failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		got, miss, err := h2.learnMatch(ctx2, liveReq("GET", "http://api.test/v1/tokens/"+liveFresh, ""), db2, n2, opts2)
+		if err != nil {
+			t.Fatalf("learnMatch err: %v", err)
+		}
+		if got != nil || miss == nil {
+			t.Fatalf("own refusal unexpectedly crossed into pool recording: got=%v miss=%+v", got, miss)
+		}
+	})
+}
+
+type trailFullRoundDb struct {
+	*fullRoundTestDb
+	trails map[string]learn.Trail
+}
+
+func (d *trailFullRoundDb) TrailOf(mock string) learn.Trail { return d.trails[mock] }
+
+// TestFullRoundExactMatch_FallsBackWhenPoolGroupHasTrailingMock verifies that
+// tryExactLearnMatch falls back to the full round path whenever any recording
+// in poolGroup carries a trail, even when firstMatch itself is a non-trailing
+// pool mock (e.g. a trailing background mock preceded a plain pool mock of the
+// same shape).
+func TestFullRoundExactMatch_FallsBackWhenPoolGroupHasTrailingMock(t *testing.T) {
+	h, n, _ := learnOn(t)
+	verifyOff(t)
+	opts := models.OutgoingOptions{Learn: true, LearnPool: true}
+
+	mTrail := learnRecorded("pool-trail-0", 1*time.Second, "GET", "/shared-item", "", nil, `{"v":"trail"}`)
+	mTrail.TestModeInfo.Lifetime = models.LifetimeSession
+	mPlain := learnRecorded("pool-plain-1", 2*time.Second, "GET", "/shared-item", "", nil, `{"v":"plain"}`)
+	mPlain.TestModeInfo.Lifetime = models.LifetimeSession
+	base := newFullRoundTestDb("T1", nil, nil, []*models.Mock{mTrail, mPlain})
+	base.bgPool = map[string]struct{}{mTrail.Name: {}}
+	db := &trailFullRoundDb{
+		fullRoundTestDb: base,
+		trails: map[string]learn.Trail{
+			mTrail.Name: {Test: "test-prev", Mocks: []string{"mock-prev"}},
+		},
+	}
+
+	tr := learn.NewTracker()
+	tr.Begin()
+	ctx := learn.WithTracker(context.Background(), tr)
+
+	snaps0 := base.snaps
+	served, miss, err := h.learnMatch(ctx, live("GET", "/shared-item", "", nil), db, n, opts)
+	if err != nil || miss != nil || served == nil {
+		t.Fatalf("learnMatch: served=%v miss=%+v err=%v", served, miss, err)
+	}
+	if base.snaps == snaps0 {
+		t.Fatal("tryExactLearnMatch served fast-path pool match without falling back when poolGroup contained a trailing mock")
+	}
 }
 
 // TestHTTPFollowsVariables_RegisteredAndValidates verifies that HTTP registers
@@ -222,7 +302,7 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 	}
 
 	const clusterID = "69f0abcd1234567890abcdef"
-	valid := s3LearnMock("mock-s3", time.Second, "localhost:9000", "keployio/proxy-checkpoints/"+clusterID+"/")
+	valid := s3LearnMock("mock-s3", time.Second, "storage.example.test:9000", "org.example/checkpoints/"+clusterID+"/")
 	valid.Spec.Variables = models.MockVariables{
 		"rule-cluster-1": {Recorded: clusterID, Use: []string{"url.query.prefix|urltoken.2"}},
 	}
@@ -246,21 +326,41 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 	if ok, _ := fn(noReq); ok {
 		t.Fatal("followsVariables(nil HTTPReq) = true; want false")
 	}
+
+	asyncMock := valid.DeepCopy()
+	if asyncMock.Spec.Metadata == nil {
+		asyncMock.Spec.Metadata = map[string]string{}
+	}
+	asyncMock.Spec.Metadata["async"] = "true"
+	if ok, why := fn(asyncMock); ok || !strings.Contains(why, "async") {
+		t.Fatalf("followsVariables(async) = (%v, %q); want false naming async", ok, why)
+	}
+
+	clockConflict := learnRecorded("mock-clock-conflict", time.Second, "POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:00Z"}`, nil, `{"ok":true}`)
+	clockConflict.Spec.Variables = models.MockVariables{
+		"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: []string{"body.ts"}},
+	}
+	clockConflict.Spec.Clocks = map[string]models.ClockOffset{
+		"body.ts": {Res: time.Second, Layout: time.RFC3339},
+	}
+	if ok, why := fn(clockConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
+		t.Fatalf("followsVariables(clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
+	}
 }
 
 // TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix verifies that
 // bgWordsBoundTo matches a whole-value non-clock binding (e.g. a 24-hex
 // ObjectID bound whole at body.docs.msgs.0._id) embedded at word boundaries
-// inside a composite HTTP query value, and fails closed on ambiguity or extra
-// differing words.
+// inside a composite HTTP query value, and fails closed on ambiguity, separator
+// mismatch, edge separators, or extra differing words.
 func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) {
 	const (
-		host   = "localhost:9000"
+		host   = "storage.example.test:9000"
 		recID  = "69f0abcd1234567890abcdef"
 		liveID = "69f1fedcba0987654321fedc"
 	)
 	at := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
-	rec := httpMockAt("worker-s3-trail", "GET", host, "/keploy-k8s-mocks/?list-type=2&prefix=keployio%2Fproxy-checkpoints%2F"+recID+"%2F", nil, "", at)
+	rec := httpMockAt("worker-s3-trail", "GET", host, "/artifact-bucket/?list-type=2&prefix=org.example%2Fcheckpoints%2F"+recID+"%2F", nil, "", at)
 	addr := host
 
 	t.Run("trailed whole binding inside composite prefix marks background", func(t *testing.T) {
@@ -276,7 +376,7 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 				},
 			},
 		}
-		liveRaw := rawHTTP("GET", host, "/keploy-k8s-mocks/?list-type=2&prefix=keployio%2Fproxy-checkpoints%2F"+liveID+"%2F", nil, "")
+		liveRaw := rawHTTP("GET", host, "/artifact-bucket/?list-type=2&prefix=org.example%2Fcheckpoints%2F"+liveID+"%2F", nil, "")
 		r := missReportWithCtx(t, context.Background(), db, addr, liveRaw, models.OutgoingOptions{})
 		if !r.Background || len(r.BackgroundBound) != 1 || r.BackgroundBound[0].BoundTest != "test-cluster" {
 			t.Fatalf("embedded whole binding got Background=%v bound=%+v; want Background=true BoundTest=test-cluster", r.Background, r.BackgroundBound)
@@ -299,7 +399,7 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 				},
 			},
 		}
-		liveRaw := rawHTTP("GET", host, "/keploy-k8s-mocks/?list-type=2&prefix=keployio%2Fproxy-checkpoints%2F"+liveID+"%2F", nil, "")
+		liveRaw := rawHTTP("GET", host, "/artifact-bucket/?list-type=2&prefix=org.example%2Fcheckpoints%2F"+liveID+"%2F", nil, "")
 		r := missReportWithCtx(t, context.Background(), db, addr, liveRaw, models.OutgoingOptions{})
 		if r.Background || !r.CountsAgainstTest() {
 			t.Fatalf("ambiguous embedded whole binding got Background=%v; want false", r.Background)
@@ -319,10 +419,64 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 				},
 			},
 		}
-		liveRaw := rawHTTP("GET", host, "/keploy-k8s-mocks/?list-type=2&prefix=otherorg%2Fproxy-checkpoints%2F"+liveID+"%2F", nil, "")
+		liveRaw := rawHTTP("GET", host, "/artifact-bucket/?list-type=2&prefix=otherorg%2Fcheckpoints%2F"+liveID+"%2F", nil, "")
 		r := missReportWithCtx(t, context.Background(), db, addr, liveRaw, models.OutgoingOptions{})
 		if r.Background || !r.CountsAgainstTest() {
 			t.Fatalf("extra differing word got Background=%v; want false", r.Background)
+		}
+	})
+
+	t.Run("multi-word whole binding rejects mismatched internal separator", func(t *testing.T) {
+		held := []bgHeldBinding{{
+			test: "test-cluster",
+			Binding: variables.Binding{
+				Name: "clusterId", Mock: "mock-cluster-insert", Place: "body.id",
+				Recorded: "11111111-2222", Value: "aaaaaaaa-bbbb",
+			},
+		}}
+		if _, ok := bgWordsBoundTo(held, "org/11111111/2222/end", "org/aaaaaaaa/bbbb/end"); ok {
+			t.Fatal("bgWordsBoundTo matched multi-word whole binding across mismatched internal separators ('-' vs '/')")
+		}
+		if _, ok := bgWordsBoundTo(held, "org/11111111-2222/end", "org/aaaaaaaa-bbbb/end"); !ok {
+			t.Fatal("bgWordsBoundTo rejected multi-word whole binding with matching internal separator")
+		}
+	})
+
+	t.Run("multi-word whole binding rejects whole-level ambiguity with identical per-word values", func(t *testing.T) {
+		// Both whole bindings expand to identical per-word pairs ("11111111"->"aaaaaaaa",
+		// "2222"->"bbbb"), so only the whole-binding ambiguity check detects that
+		// "11111111-2222" maps to two distinct live strings ("aaaaaaaa-bbbb" vs "aaaaaaaa_bbbb").
+		held := []bgHeldBinding{
+			{
+				test: "test-cluster",
+				Binding: variables.Binding{
+					Name: "idA", Mock: "mock-1", Place: "body.a",
+					Recorded: "11111111-2222", Value: "aaaaaaaa-bbbb",
+				},
+			},
+			{
+				test: "test-cluster",
+				Binding: variables.Binding{
+					Name: "idB", Mock: "mock-1", Place: "body.b",
+					Recorded: "11111111-2222", Value: "aaaaaaaa_bbbb",
+				},
+			},
+		}
+		if _, ok := bgWordsBoundTo(held, "org/11111111-2222/end", "org/aaaaaaaa-bbbb/end"); ok {
+			t.Fatal("bgWordsBoundTo accepted multi-word whole binding with ambiguous whole-value mappings")
+		}
+	})
+
+	t.Run("whole binding with leading or trailing separator is rejected", func(t *testing.T) {
+		held := []bgHeldBinding{{
+			test: "test-cluster",
+			Binding: variables.Binding{
+				Name: "seg", Mock: "mock-1", Place: "body.path",
+				Recorded: "/11111111/", Value: "/aaaaaaaa/",
+			},
+		}}
+		if _, ok := bgWordsBoundTo(held, "org/11111111/end", "org/aaaaaaaa/end"); ok {
+			t.Fatal("bgWordsBoundTo matched whole binding carrying leading/trailing separators")
 		}
 	})
 }

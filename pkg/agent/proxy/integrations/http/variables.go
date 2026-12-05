@@ -108,6 +108,9 @@ func followsVariables(m *models.Mock) (ok bool, why string) {
 	if m == nil || len(m.Spec.Variables) == 0 {
 		return true, ""
 	}
+	if m.IsAsync() {
+		return false, "keploy does not follow variables on an async HTTP call"
+	}
 	if m.Spec.HTTPReq == nil {
 		return false, "recording has no HTTP request"
 	}
@@ -119,8 +122,21 @@ func followsVariables(m *models.Mock) (ok bool, why string) {
 	if !okURL {
 		return false, "its recorded URL cannot be read"
 	}
+	clocks := clocksOf(m)
+	jsonBody := variables.IsJSONDoc(m.Spec.HTTPReq.Body)
+	clockAt := map[string]models.ClockOffset{}
+	for k, o := range clocks {
+		if raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody); ok {
+			if place, err := variables.Parse(raw); err == nil {
+				clockAt[place.String()] = o
+			}
+		}
+	}
 	for _, d := range decls {
 		for _, vp := range d.requestPlaces() {
+			if o, clock := clockAt[vp.place.String()]; clock {
+				return false, fmt.Sprintf("%s was learned both as variable %s and as %s, a read of the application's clock: keploy cannot hold one value to both, so it refuses the call. Record the test again", vp.raw, d.name, o.String())
+			}
 			r, ok := rec.read(vp)
 			if !ok {
 				if l, isLeaf := rec.leaf(vp.place); isLeaf && l.kind != templates.LeafString {

@@ -646,6 +646,8 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 	if !ok {
 		return bgHeldBinding{}, false
 	}
+	recSpans := variables.Words(recorded)
+	liveSpans := variables.Words(value)
 	lives := map[string]map[string]bool{}
 	type place struct {
 		at    string
@@ -721,8 +723,17 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 			if !bgHoldsPlace(rec, live, s, ns, p.words) {
 				continue
 			}
-			if bgWholeBinding(p.first) && len(lives[p.first.Recorded]) != 1 {
-				return bgHeldBinding{}, false
+			if bgWholeBinding(p.first) {
+				// Whole bindings must match the exact substring span in both
+				// texts, including internal separators between their words.
+				end := s + len(ns) - 1
+				if recorded[recSpans[s][0]:recSpans[end][1]] != p.first.Recorded ||
+					value[liveSpans[s][0]:liveSpans[end][1]] != p.first.Value {
+					continue
+				}
+				if len(lives[p.first.Recorded]) != 1 {
+					return bgHeldBinding{}, false
+				}
 			}
 			for _, n := range ns {
 				if len(lives[p.words[n].Recorded]) != 1 {
