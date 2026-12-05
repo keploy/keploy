@@ -5,6 +5,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   golang_docker:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -51,7 +54,7 @@ jobs:
     name: ${{ matrix.app.name }} (${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: image
         uses: ./.github/actions/download-image
@@ -69,7 +72,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout the samples-go repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-go
           ref: main
@@ -98,7 +101,7 @@ jobs:
         # — these fail, and the recordings are needed to tell a corrupt
         # mock (Bug 2) apart from an absent mock (Bug 0).
         if: ${{ always() && (matrix.app.name == 'echo-sql' || matrix.app.name == 'proxy-stress-test' || matrix.app.name == 'go-memory-load-mongo' || matrix.app.name == 'go-memory-load-mysql') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.app.name }}-${{ matrix.config.job }}-recordings
           path: |
@@ -133,9 +136,9 @@ jobs:
     name: agent-restart (image_build)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/agent_restart/probe/go.mod
           cache: false
@@ -150,7 +153,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agent-restart-docker-logs
           path: .github/workflows/test_workflow_scripts/golang/agent_restart/*_logs.txt
@@ -183,9 +186,9 @@ jobs:
     name: agent on an IPv6-only kind cluster (image_build${{ matrix.proven == '1' && ', KEPLOY_PROVEN' || '' }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
 
@@ -195,7 +198,7 @@ jobs:
           artifact_name: docker-image-linux-amd64
 
       - name: Install kind and kubectl
-        uses: helm/kind-action@v1.12.0
+        uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
         with:
           install_only: true
           version: v0.27.0
@@ -218,7 +221,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agent-ipv6-only-kind-logs${{ matrix.proven == '1' && '-proven' || '' }}
           path: ${{ runner.temp }}/ipv6-only-kind/
@@ -246,9 +249,9 @@ jobs:
     name: disable-tele and docker --dns (record_build, image_build)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/disable_tele/go.mod
           cache: false
@@ -301,7 +304,7 @@ jobs:
     name: two docker runs on one host (record_build, image_build)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: image
         uses: ./.github/actions/download-image
@@ -322,7 +325,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: two-runs-docker-logs
           path: ${{ runner.temp }}/two-runs-docker/
@@ -352,9 +355,9 @@ jobs:
     name: replay network isolation (image_build)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: .github/workflows/test_workflow_scripts/golang/replay_isolation/probe/go.mod
           cache: false
@@ -377,7 +380,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: replay-isolation-logs
           path: ${{ runner.temp }}/riso/out/

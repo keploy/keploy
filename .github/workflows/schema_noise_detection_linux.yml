@@ -62,6 +62,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   schema_noise_detection_linux:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
@@ -82,10 +85,10 @@ jobs:
 
     steps:
       - name: Checkout keploy
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
 
@@ -99,7 +102,7 @@ jobs:
           keploy --version || true
 
       - name: Checkout the samples-go repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-go
           path: samples-go

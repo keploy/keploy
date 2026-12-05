@@ -180,7 +180,7 @@ jobs:
     timeout-minutes: 65
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test apt-install.sh (mirror failover, slow mirrors, third-party sources, source rewrite)
         run: bash .github/workflows/test_workflow_scripts/apt-install.tests.sh
@@ -198,7 +198,7 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install a package through apt-install.sh on this runner
         run: |
@@ -265,7 +265,7 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test free-port.sh (its window and order, busy and skipped ports, host ranges, Docker's DNS port)
         run: bash .github/workflows/test_workflow_scripts/free-port.tests.sh
@@ -277,7 +277,7 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test compose-proven-setend-linux.sh (a recording's test cases counted once keploy record has stopped; a recording under the verify switch whose agent never said verify mode is on fails; await on a log made late or never)
         run: bash .github/workflows/test_workflow_scripts/compose-proven-setend-linux.tests.sh
@@ -289,7 +289,7 @@ jobs:
     timeout-minutes: 8
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install zsh, which macOS users source the installer from
         run: bash .github/workflows/test_workflow_scripts/apt-install.sh zsh
@@ -305,7 +305,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test mock-kinds.sh (DNS mocks beside the Http ones pass; an Http mock lost or duplicated, or another kind, fails)
         run: bash .github/workflows/test_workflow_scripts/mock-kinds.tests.sh
@@ -315,7 +315,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test keploy-start-wait.sh (the agent's ready line ends the wait; an exit or the bound fails it; the evidence is copied)
         run: bash .github/workflows/test_workflow_scripts/keploy-start-wait.tests.sh
@@ -326,7 +326,7 @@ jobs:
     timeout-minutes: 8
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test gin_mongo/golang-docker.sh (a keploy record or keploy test that exits non-zero is named, with its reports and log)
         run: bash .github/workflows/test_workflow_scripts/golang/gin_mongo/golang-docker.tests.sh
@@ -342,7 +342,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test notarize-darwin.sh (Apple's transient failures are tried again on the same submission; a rerun resumes it; only Accepted for the zip sent writes the binary)
         run: bash .github/scripts/macos/notarize-darwin.tests.sh
@@ -353,7 +353,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test go-test-shard.sh and go-test.yaml invariants
         run: bash .github/workflows/test_workflow_scripts/go-test-shard.tests.sh

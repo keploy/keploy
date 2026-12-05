@@ -77,7 +77,7 @@ jobs:
           pushes this PR's head to a branch of keploy/keploy and opens a PR from that branch,
           whose run has the secret."; exit 1; }
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: keploy
 
@@ -92,7 +92,7 @@ jobs:
       # Every branch and tag, so the resolve step can pair this PR with an
       # integrations branch or commit without another fetch.
       - name: Check out keploy/integrations
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/integrations
           ssh-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
@@ -109,7 +109,7 @@ jobs:
           INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
         run: bash keploy/.github/workflows/test_workflow_scripts/integrations-tests.sh resolve integrations
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         id: go
         with:
           go-version-file: keploy/go.mod
@@ -124,7 +124,7 @@ jobs:
       # cache already at GitHub's 10 GB limit.
       - name: Restore the Go module cache
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/go/pkg/mod
           key: integrations-tests-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('keploy/go.sum', 'integrations/go.sum') }}
@@ -146,7 +146,7 @@ jobs:
 
       - name: Save the Go module cache
         if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.cache.outputs.cache-primary-key }}

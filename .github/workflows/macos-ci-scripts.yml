@@ -51,7 +51,7 @@ jobs:
     timeout-minutes: 10
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # /bin/bash, not the newer bash Homebrew may have put first on PATH: it
       # is the one the self-hosted runners run steps with.
@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 10
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test which failed builds docker_build_retry builds again (bash 3.2, BSD tools)
         run: /bin/bash .github/workflows/test_workflow_scripts/docker-build-retry.tests.sh
@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test which failed builds docker_build_retry builds again (GNU tools)
         run: bash .github/workflows/test_workflow_scripts/docker-build-retry.tests.sh
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test the macOS Docker cleanup script (GNU tools)
         run: bash .github/scripts/macos/reap-stale-containers.tests.sh
