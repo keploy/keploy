@@ -14,15 +14,18 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   failslab-4kernel-vm:
     name: failslab-vm (5.10, 5.15, 5.19+tls.ko, 6.12)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -34,7 +37,7 @@ jobs:
 
       - name: Cache Fedora debug kernels (5.10, 5.15, 5.19+tls.ko, 6.12)
         id: kernel-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/debug-kernels
           key: bpf-failslab-debug-kernels-v2-5.10-5.15-5.19tls-6.12

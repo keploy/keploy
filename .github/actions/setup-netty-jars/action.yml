@@ -21,7 +21,7 @@ runs:
 
     - name: Restore pinned Netty JARs from Actions cache
       id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.pin.outputs.dir }}
         key: ${{ steps.pin.outputs.key }}
@@ -40,7 +40,7 @@ runs:
     - name: Save verified Netty JARs to Actions cache
       if: steps.fetch.outputs.save == 'true'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.pin.outputs.dir }}
         key: ${{ steps.fetch.outputs.save_key }}

@@ -25,6 +25,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   unpublished_port_docker:
     # The PR's agent image is only built for non-fork runs.
@@ -34,7 +37,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: image
         uses: ./.github/actions/download-image
@@ -68,7 +71,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unpublished-port-logs
           path: |

@@ -52,7 +52,7 @@ runs:
     # ever saved as KEY itself.
     - name: Restore the Maven repository
       id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.m2/repository
         key: ${{ steps.key.outputs.key }}

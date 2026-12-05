@@ -70,10 +70,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           # go-version-file (not go-version) so the repo's go.mod drives the
           # toolchain — see keploy-performance-test.yml for the rationale.
@@ -92,13 +92,13 @@ jobs:
           chmod +x dist/keploy-linux-amd64/keploy
 
       - name: Upload keploy binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-no-race
           path: dist/keploy-linux-amd64/keploy
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build runtime image (linux/amd64)
         # Dockerfile.runtime expects the prebuilt binary under
@@ -113,7 +113,7 @@ jobs:
             .
 
       - name: Upload runtime image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-image-linux-amd64
           path: image.tar
@@ -129,7 +129,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository (harness scripts + actions)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Loads image.tar and tags it ghcr.io/keploy/keploy:v3-dev — the tag the
       # host binary (version defaults to 3-dev) injects for the keploy-agent.
@@ -144,7 +144,7 @@ jobs:
           src: build-no-race
 
       - name: Checkout samples-go
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-go
           ref: main
@@ -162,7 +162,7 @@ jobs:
 
       - name: Upload perf results + replay CPU profile
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mysql-replay-perf-${{ github.run_number }}
           path: |
@@ -175,7 +175,7 @@ jobs:
 
       - name: Comment PR with perf ratio
         if: ${{ github.event_name == 'pull_request' && always() }}
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
