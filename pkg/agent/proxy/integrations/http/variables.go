@@ -1495,6 +1495,9 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 // a disagreement of the check and the table: a problem, never a retry, which
 // would be refused again forever.
 func (h *HTTP) serveVariables(ctx context.Context, hit *varHit, mockDb integrations.MockMemDb, logPlaces func() redactedPlaces) (served *models.Mock, problem *varProblem, retry bool, err error) {
+	if hook := beforeClaimHook(ctx); hook != nil && !hook(hit.mock) {
+		return nil, nil, false, errClaimPreempted
+	}
 	return h.serveVariablesBy(hit, mockDb, func(m *models.Mock) bool { return h.updateMock(ctx, m, mockDb, nil) }, nil, logPlaces)
 }
 

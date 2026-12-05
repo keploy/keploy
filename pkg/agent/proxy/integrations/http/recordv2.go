@@ -83,6 +83,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		openAtStopKey     any
 		openAtStopPerConn bool
 		openAtStopSkipped int
+		pendingRefused    *refusedExpectBodyFraming
 	)
 	defer func() {
 		h.finishOpenAtStopSession(openAtStopKey, openAtStopPerConn, logger, openAtStopSkipped)
@@ -100,13 +101,46 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 	// returned on the context's end lost those exchanges with nothing
 	// recording, leaving out or reporting them.
 	for {
-		// --- Request side ---------------------------------------------
-		//
-		// The ReadAt of the chunk the request starts in is the request
-		// arrival timestamp. It is shown, not taken: readRequestV2 takes the
-		// request's bytes of it, so a request that starts partway through a
-		// chunk, after the request before it, carries that chunk's time.
-		firstChunk, err := nextRequestV2(sess)
+		// If the previous exchange was an Expect: 100-continue refusal, drain
+		// any body the client sent anyway (e.g. Apache HttpClient 5
+		// terminateRequest or curl --keep-sending-on-error) before reading
+		// EOF or the next request head.
+		var (
+			firstChunk fakeconn.Chunk
+			finalReq   []byte
+			err        error
+		)
+		if pendingRefused != nil {
+			carry, carriedFirst, hasCarried, derr := drainPendingRefusedBodyV2(sess.ClientStream, *pendingRefused)
+			pendingRefused = nil
+			if derr != nil {
+				if errors.Is(derr, io.EOF) || errors.Is(derr, fakeconn.ErrClosed) {
+					logger.Debug("V2 HTTP record: client stream ended after 100-continue refusal", zap.Error(derr))
+					return nil
+				}
+				derr = utils.WithholdInput(derr)
+				sess.ReportStoppedOn(models.HTTP, time.Now(), "http decode error: post-refusal body drain failed: "+derr.Error())
+				utils.LogError(logger, derr, "V2 HTTP record: failed to drain post-refusal body")
+				return derr
+			}
+			if hasCarried {
+				firstChunk = carriedFirst
+				finalReq = carry
+				if firstChunk.ConnSeq != 0 {
+					sess.FloorAt(firstChunk.ConnSeq)
+				}
+			} else {
+				firstChunk, err = nextRequestV2(sess)
+			}
+		} else {
+			// --- Request side ---------------------------------------------
+			//
+			// The ReadAt of the chunk the request starts in is the request
+			// arrival timestamp. It is shown, not taken: readRequestV2 takes the
+			// request's bytes of it, so a request that starts partway through a
+			// chunk, after the request before it, carries that chunk's time.
+			firstChunk, err = nextRequestV2(sess)
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				logger.Debug("V2 HTTP record: client stream ended at start of request", zap.Error(err))
@@ -116,22 +150,71 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			return err
 		}
 		reqTs, reqClock := firstChunk.ReadAt, firstChunk.ReadClock
-		var finalReq []byte
+		var reqBodyOmitted bool
+		var prefetchedResp []byte
+		var prefetchedFirst fakeconn.Chunk
+		var prefetchedWrites []respWrite
+		var prefetchedLastRead time.Time
+		var prefetchedLastWritten time.Time
+		var hasPrefetchedResp bool
 
-		// Read the request: its headers and body, and never a byte past its
-		// end (readMessageV2), which is the start of the next request of a
-		// pipeline when its client sent them in one write.
-		if err := h.readRequestV2(sess.ClientStream, &finalReq); err != nil {
+		// Read the request's header section first so we can see whether the
+		// client is waiting for 100 Continue before transmitting a body.
+		trailingInChunk, err := h.readRequestHeadV2(sess.ClientStream, &finalReq)
+		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				logger.Debug("V2 HTTP record: client stream closed mid-request", zap.Error(err))
 				return nil
 			}
-			// The error can quote what the application sent (a parser's
-			// does): withheld wherever it goes.
 			err = utils.WithholdInput(err)
 			sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: request read failed: "+err.Error())
 			utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
 			return err
+		}
+
+		// When the client sent Expect: 100-continue with a framed body and no
+		// body bytes in the header write, wait for either the server's reply
+		// (100 Continue vs early final response like 413) or the client
+		// sending its body anyway (eager / ExpectContinueTimeout).
+		if !trailingInChunk && awaitsContinue(finalReq) {
+			ec, ecErr := resolveExpectContinueV2(sess, reqTs)
+			if ecErr != nil {
+				if errors.Is(ecErr, io.EOF) || errors.Is(ecErr, fakeconn.ErrClosed) {
+					logger.Debug("V2 HTTP record: stream closed during 100-continue handshake", zap.Error(ecErr))
+					return nil
+				}
+				ecErr = utils.WithholdInput(ecErr)
+				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+ecErr.Error())
+				utils.LogError(logger, ecErr, "V2 HTTP record: failed to read response during 100-continue handshake")
+				return ecErr
+			}
+			reqBodyOmitted = ec.bodyOmitted
+			if ec.hasPrefetched {
+				prefetchedResp = ec.respHead
+				prefetchedFirst = ec.firstChunk
+				prefetchedWrites = ec.writes
+				prefetchedLastRead = ec.lastRead
+				prefetchedLastWritten = ec.lastWritten
+				hasPrefetchedResp = true
+			}
+		}
+
+		if !reqBodyOmitted {
+			// Read the request body (if any), and never a byte past its end
+			// (readMessageV2), which is the start of the next request of a
+			// pipeline when its client sent them in one write.
+			if err := h.readRequestV2(sess.ClientStream, &finalReq); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
+					logger.Debug("V2 HTTP record: client stream closed mid-request", zap.Error(err))
+					return nil
+				}
+				// The error can quote what the application sent (a parser's
+				// does): withheld wherever it goes.
+				err = utils.WithholdInput(err)
+				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: request read failed: "+err.Error())
+				utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
+				return err
+			}
 		}
 
 		exchanges++
@@ -182,6 +265,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					ReqTimestampMock: reqTs,
 					ResTimestampMock: openAtStopResTimestamp(reqTs, reqTs, stopAt),
 					ReqClock:         reqClock,
+					ReqBodyOmitted:   reqBodyOmitted,
 					Fault:            fault,
 				}, destPort, reqTs); recErr != nil {
 					return recErr
@@ -192,37 +276,59 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			handledOpenAtStop = true
 			return nil
 		}
-		for {
-			var stopCh <-chan struct{}
-			if !stopChecked {
-				stopCh = sess.RecordingStop(reqTs)
-			}
-			firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
-			if errors.Is(err, fakeconn.ErrStopped) {
-				stopChecked = true
-				stopAt, hasStopAt := sess.RecordingStopAt()
-				if !hasStopAt || stopAt.IsZero() {
-					if recErr := emitOpenAtStop(); recErr != nil {
-						return recErr
-					}
-					continue
+		if hasPrefetchedResp {
+			firstRespChunk = prefetchedFirst
+			err = nil
+		} else {
+			for {
+				var stopCh <-chan struct{}
+				if !stopChecked {
+					stopCh = sess.RecordingStop(reqTs)
 				}
-				// Decide open-at-stop by CAPTURE time (chunk ReadAt vs stopAt),
-				// not wake time: a parser running behind its capture (such as
-				// DaemonSet) may receive a pre-stop answer after NoteStop wakes
-				// it. Wait until a chunk arrives, the stream ends, or the
-				// producer's capture watermark proves no pre-stop chunk remains.
-				emittedOnWatermark := false
-				for {
-					past, wakeCh := sess.DestStream.CapturedPast(stopAt)
-					if past {
-						c, rerr := sess.DestStream.PeekOrStop(closedStopCh)
-						if errors.Is(rerr, fakeconn.ErrStopped) {
+				firstRespChunk, err = sess.DestStream.PeekOrStop(stopCh)
+				if errors.Is(err, fakeconn.ErrStopped) {
+					stopChecked = true
+					stopAt, hasStopAt := sess.RecordingStopAt()
+					if !hasStopAt || stopAt.IsZero() {
+						if recErr := emitOpenAtStop(); recErr != nil {
+							return recErr
+						}
+						continue
+					}
+					// Decide open-at-stop by CAPTURE time (chunk ReadAt vs stopAt),
+					// not wake time: a parser running behind its capture (such as
+					// DaemonSet) may receive a pre-stop answer after NoteStop wakes
+					// it. Wait until a chunk arrives, the stream ends, or the
+					// producer's capture watermark proves no pre-stop chunk remains.
+					emittedOnWatermark := false
+					for {
+						past, wakeCh := sess.DestStream.CapturedPast(stopAt)
+						if past {
+							c, rerr := sess.DestStream.PeekOrStop(closedStopCh)
+							if errors.Is(rerr, fakeconn.ErrStopped) {
+								if recErr := emitOpenAtStop(); recErr != nil {
+									return recErr
+								}
+								emittedOnWatermark = true
+								break
+							}
+							if rerr != nil {
+								firstRespChunk, err = c, rerr
+								break
+							}
+							if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
+								firstRespChunk, err = c, nil
+								break
+							}
 							if recErr := emitOpenAtStop(); recErr != nil {
 								return recErr
 							}
-							emittedOnWatermark = true
+							firstRespChunk, err = c, nil
 							break
+						}
+						c, rerr := sess.DestStream.PeekOrStop(wakeCh)
+						if errors.Is(rerr, fakeconn.ErrStopped) {
+							continue
 						}
 						if rerr != nil {
 							firstRespChunk, err = c, rerr
@@ -238,30 +344,13 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 						firstRespChunk, err = c, nil
 						break
 					}
-					c, rerr := sess.DestStream.PeekOrStop(wakeCh)
-					if errors.Is(rerr, fakeconn.ErrStopped) {
+					if emittedOnWatermark {
 						continue
 					}
-					if rerr != nil {
-						firstRespChunk, err = c, rerr
-						break
-					}
-					if !c.ReadAt.IsZero() && !c.ReadAt.After(stopAt) {
-						firstRespChunk, err = c, nil
-						break
-					}
-					if recErr := emitOpenAtStop(); recErr != nil {
-						return recErr
-					}
-					firstRespChunk, err = c, nil
 					break
-				}
-				if emittedOnWatermark {
-					continue
 				}
 				break
 			}
-			break
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
@@ -320,6 +409,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 							ReqTimestampMock: reqTs,
 							ResTimestampMock: resAt,
 							ReqClock:         reqClock,
+							ReqBodyOmitted:   reqBodyOmitted,
 							Fault:            fault,
 						}, destPort, reqTs)
 					}
@@ -347,6 +437,17 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		resTs := firstRespChunk.WrittenAt
 		// readResponseWrites notes each write it takes bytes of, the first too.
 		var respWrites []respWrite
+		lastRead := firstRespChunk.ReadAt
+		if hasPrefetchedResp {
+			finalResp = prefetchedResp
+			respWrites = prefetchedWrites
+			if !prefetchedLastWritten.IsZero() {
+				resTs = prefetchedLastWritten
+			}
+			if !prefetchedLastRead.IsZero() {
+				lastRead = prefetchedLastRead
+			}
+		}
 
 		// The rest of the response. A long-poll (a config watch or event
 		// stream) whose upstream sent the head (and possibly part of the body)
@@ -362,7 +463,6 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 		// lastRead is when the upstream last sent anything for the call, by
 		// capture time (ReadAt), the clock the stop's decisions read.
-		lastRead := firstRespChunk.ReadAt
 		gotLastWritten, err := readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, bodyStop, &lastRead)
 		for errors.Is(err, fakeconn.ErrStopped) {
 			stopAt, held, herr := bodyHeldAtStop(sess)
@@ -394,6 +494,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 							ReqTimestampMock: reqTs,
 							ResTimestampMock: resAt,
 							ReqClock:         reqClock,
+							ReqBodyOmitted:   reqBodyOmitted,
 							RespWrites:       append([]respWrite(nil), respWrites...),
 							Fault:            fault,
 						}, destPort, reqTs); recErr != nil {
@@ -625,6 +726,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			ReqTimestampMock: reqTs,
 			ResTimestampMock: resTs,
 			ReqClock:         reqClock,
+			ReqBodyOmitted:   reqBodyOmitted,
 			RespReadInPart:   streamEnded && sess.Opts.SkipTLSMITM && sess.EndedWithConnection(fakeconn.FromDest),
 			RespWrites:       respWrites,
 			Fault:            fault,
@@ -683,6 +785,11 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		if upgraded {
 			passUpgradeThrough(sess)
 			return nil
+		}
+		if reqBodyOmitted && fault == nil {
+			if f, ok := parseRefusedExpectBodyFraming(finalReq); ok {
+				pendingRefused = &f
+			}
 		}
 		if tunnelFollows(method, status) {
 			// The connection is a tunnel from here (RFC 9110 9.3.6), whose
@@ -1344,6 +1451,225 @@ func nextRequestV2(sess *supervisor.Session) (fakeconn.Chunk, error) {
 	return sess.NextRequest(models.HTTP, false)
 }
 
+// readRequestHeadV2 reads only the request's header section (up to the blank
+// line ending it) onto *finalReq, leaving any body bytes or pipelined next
+// request untouched on stream. trailingInChunk is true when the chunk that
+// completed the header section already carried bytes past the header end
+// (meaning the client transmitted body bytes in the same write without waiting
+// for 100 Continue).
+func (h *HTTP) readRequestHeadV2(stream *fakeconn.FakeConn, finalReq *[]byte) (trailingInChunk bool, err error) {
+	for {
+		if _, bodyStart, _, ok := messageHead(*finalReq, false); ok {
+			*finalReq = (*finalReq)[:bodyStart]
+			dropEmptyLinesBeforeRequest(finalReq)
+			return false, nil
+		}
+		c, perr := stream.Peek()
+		if perr != nil {
+			return false, perr
+		}
+		from := len(*finalReq)
+		*finalReq = append(*finalReq, c.Bytes...)
+		_, bodyStart, _, ok := messageHead(*finalReq, false)
+		if ok {
+			trailingInChunk = len(*finalReq) > bodyStart
+			*finalReq = (*finalReq)[:bodyStart]
+		}
+		if len(*finalReq)-from < len(c.Bytes) {
+			_, _ = stream.Read((*finalReq)[from:])
+		} else {
+			_, _ = stream.ReadChunk()
+		}
+		if ok {
+			dropEmptyLinesBeforeRequest(finalReq)
+			return trailingInChunk, nil
+		}
+	}
+}
+
+type expectContinueOutcome struct {
+	bodyOmitted   bool
+	hasPrefetched bool
+	respHead      []byte
+	firstChunk    fakeconn.Chunk
+	writes        []respWrite
+	lastRead      time.Time
+	lastWritten   time.Time
+}
+
+// chunkBefore orders chunks across the two directions of a connection using
+// ConnSeq when available, falling back to ReadAt, and breaking ties in favor
+// of DestStream so a server refusal is checked before treating queued client
+// bytes on a keep-alive connection as a request body.
+func chunkBefore(a, b fakeconn.Chunk) bool {
+	if a.ConnSeq != 0 && b.ConnSeq != 0 && a.ConnSeq != b.ConnSeq {
+		return a.CapturedBefore(b.ConnSeq)
+	}
+	if !a.ReadAt.IsZero() && !b.ReadAt.IsZero() && !a.ReadAt.Equal(b.ReadAt) {
+		return a.ReadAt.Before(b.ReadAt)
+	}
+	return a.Dir == fakeconn.FromDest
+}
+
+// inspectDestContinueV2 reads response header sections from dest until it sees
+// either 100 Continue (bodyOmitted=false, discarding the interim 100 header so
+// the caller reads the client body and then the final response) or a final
+// response (status >= 200 or 101 Switching Protocols: bodyOmitted=true, with
+// the final response header preserved in outcome.respHead and any body bytes
+// left on dest for readMessageV2OrStop). Non-100 1xx interims (e.g. 103) are
+// skipped before deciding.
+func inspectDestContinueV2(dest *fakeconn.FakeConn, stopCh <-chan struct{}) (expectContinueOutcome, error) {
+	for {
+		var headBuf []byte
+		var first fakeconn.Chunk
+		var firstSet bool
+		var writes []respWrite
+		var lastRead time.Time
+		var lastWritten time.Time
+		for {
+			c, err := dest.PeekOrStop(stopCh)
+			if err != nil {
+				if errors.Is(err, fakeconn.ErrStopped) {
+					return expectContinueOutcome{bodyOmitted: true}, nil
+				}
+				return expectContinueOutcome{}, err
+			}
+			if !firstSet {
+				first = c
+				firstSet = true
+			}
+			from := len(headBuf)
+			headBuf = append(headBuf, c.Bytes...)
+			end := headerSectionEnd(headBuf)
+			if end >= 0 {
+				headBuf = headBuf[:end]
+			}
+			if len(headBuf)-from < len(c.Bytes) {
+				_, _ = dest.Read(headBuf[from:])
+			} else {
+				_, _ = dest.ReadChunk()
+			}
+			if !c.ReadAt.IsZero() {
+				lastRead = c.ReadAt
+			}
+			if !c.WrittenAt.IsZero() {
+				lastWritten = c.WrittenAt
+			}
+			noteWrite(&writes, len(headBuf), c.WrittenAt)
+			if end >= 0 {
+				break
+			}
+		}
+		status := responseStatus(headBuf)
+		if status == http.StatusContinue {
+			return expectContinueOutcome{bodyOmitted: false}, nil
+		}
+		if pUtil.IsInterimStatus(status) {
+			continue
+		}
+		return expectContinueOutcome{
+			bodyOmitted:   true,
+			hasPrefetched: true,
+			respHead:      headBuf,
+			firstChunk:    first,
+			writes:        writes,
+			lastRead:      lastRead,
+			lastWritten:   lastWritten,
+		}, nil
+	}
+}
+
+// resolveExpectContinueV2 resolves an Expect: 100-continue handshake on V2
+// streams by observing both DestStream and ClientStream without blocking on
+// an unsent body when the server refuses with a final response (e.g. 413).
+func resolveExpectContinueV2(sess *supervisor.Session, reqTs time.Time) (expectContinueOutcome, error) {
+	dChunk, dErr := sess.DestStream.PeekOrStop(closedStopCh)
+	cChunk, cErr := sess.ClientStream.PeekOrStop(closedStopCh)
+
+	if errors.Is(dErr, fakeconn.ErrStopped) && errors.Is(cErr, fakeconn.ErrStopped) {
+		type peekRes struct {
+			chunk fakeconn.Chunk
+			err   error
+		}
+		stopRace := make(chan struct{})
+		var closeOnce sync.Once
+		cancelRace := func() { closeOnce.Do(func() { close(stopRace) }) }
+
+		dCh := make(chan peekRes, 1)
+		cCh := make(chan peekRes, 1)
+		go func() {
+			c, err := sess.DestStream.PeekOrStop(stopRace)
+			dCh <- peekRes{chunk: c, err: err}
+			cancelRace()
+		}()
+		go func() {
+			c, err := sess.ClientStream.PeekOrStop(stopRace)
+			cCh <- peekRes{chunk: c, err: err}
+			cancelRace()
+		}()
+
+		recStop := sess.RecordingStop(reqTs)
+		select {
+		case res := <-dCh:
+			dChunk, dErr = res.chunk, res.err
+			cancelRace()
+			cres := <-cCh
+			cChunk, cErr = cres.chunk, cres.err
+		case res := <-cCh:
+			cChunk, cErr = res.chunk, res.err
+			cancelRace()
+			dres := <-dCh
+			dChunk, dErr = dres.chunk, dres.err
+		case <-recStop:
+			cancelRace()
+			dres := <-dCh
+			cres := <-cCh
+			dChunk, dErr = dres.chunk, dres.err
+			cChunk, cErr = cres.chunk, cres.err
+		}
+	}
+
+	// If both streams already hold chunks, compare capture order: a server
+	// response captured before the next client chunk resolves 100 vs refusal
+	// (crucial on keep-alive connections where the next request is already
+	// queued in ClientStream).
+	stopCh := sess.RecordingStop(reqTs)
+	if dErr == nil && cErr == nil {
+		if chunkBefore(dChunk, cChunk) {
+			return inspectDestContinueV2(sess.DestStream, stopCh)
+		}
+		// Client transmitted body bytes before the server answered (eager or
+		// ExpectContinueTimeout).
+		return expectContinueOutcome{bodyOmitted: false}, nil
+	}
+	if dErr == nil {
+		return inspectDestContinueV2(sess.DestStream, stopCh)
+	}
+	if cErr == nil {
+		return expectContinueOutcome{bodyOmitted: false}, nil
+	}
+	// Client reached EOF/Close before any response chunk was buffered yet:
+	// wait for DestStream so a 413 arriving after the client closed is still
+	// captured instead of silently dropped.
+	if !errors.Is(cErr, fakeconn.ErrStopped) && errors.Is(dErr, fakeconn.ErrStopped) {
+		_, waitErr := sess.DestStream.PeekOrStop(stopCh)
+		if waitErr == nil {
+			return inspectDestContinueV2(sess.DestStream, stopCh)
+		}
+		if errors.Is(waitErr, fakeconn.ErrStopped) || errors.Is(waitErr, io.EOF) || errors.Is(waitErr, fakeconn.ErrClosed) {
+			return expectContinueOutcome{bodyOmitted: true}, nil
+		}
+		return expectContinueOutcome{}, waitErr
+	}
+	// Server closed or recording stopped before any answer arrived: let the
+	// response-side noAnswerFault / OpenAtStop path handle it without reading
+	// an unsent body.
+	if errors.Is(dErr, io.EOF) || errors.Is(dErr, fakeconn.ErrClosed) || errors.Is(dErr, fakeconn.ErrStopped) {
+		return expectContinueOutcome{bodyOmitted: true}, nil
+	}
+	return expectContinueOutcome{}, dErr
+}
+
 // readRequestV2 is the V2 counterpart of HandleChunkedRequests. It reads the
 // rest of an HTTP/1 request from stream onto *finalReq, which holds what of it
 // was read before, and no byte past its end (readMessageV2): the bytes after it
@@ -1860,11 +2186,14 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		return nil, fmt.Errorf("parse request: %w", utils.WithholdInput(err))
 	}
 	req.Header.Set("Host", req.Host)
+	if m.ReqBodyOmitted && len(req.TransferEncoding) > 0 {
+		req.Header.Set("Transfer-Encoding", strings.Join(req.TransferEncoding, ", "))
+	}
 
 	var reqBody []byte
 	var reqBodyUndecoded bool
 	var bodyDecodeErr string
-	if req.Body != nil {
+	if req.Body != nil && !m.ReqBodyOmitted {
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read request body: %w", err)
@@ -1979,6 +2308,19 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 		if !responseHasNoBody(req.Method, respParsed.StatusCode) && !tunnelFollows(req.Method, respParsed.StatusCode) {
 			respParsed.Header.Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
+		// http.ReadResponse strips "Connection: close" from respParsed.Header
+		// into respParsed.Close. For refused Expect: 100-continue responses
+		// (e.g. 413), preserving Connection: close on the recorded mock is
+		// essential so replay closes the socket and HTTP/1.1 clients (like
+		// Go's net/http Transport) abort the unsent upload instead of reading
+		// the request body to keep the connection reusable.
+		if m.ReqBodyOmitted && respParsed.Close {
+			if existing := respParsed.Header.Get("Connection"); existing == "" {
+				respParsed.Header.Set("Connection", "close")
+			} else if !hasToken([]byte(existing), "close") {
+				respParsed.Header.Set("Connection", existing+", close")
+			}
+		}
 		// The app read the head and this much of the body (decoded), the
 		// bytes replay sends before it holds the connection. A fault set by
 		// now is the stopped_reading one above: one before the head has no
@@ -2012,6 +2354,9 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	}
 	if isHTTPExchangeTLS(opts.DstCfg, nil, opts.TLS || m.TLS, req.URL) {
 		meta["tls"] = "true"
+	}
+	if m.ReqBodyOmitted && (fault == nil || !fault.OpenAtStop) {
+		meta[models.MetadataExpectContinueRefused] = "true"
 	}
 	skip, rule, matched := h.passThrough(ctx, req, destPort, opts)
 	if skip {
@@ -2165,6 +2510,7 @@ func (h *HTTP) buildFaultAfterHead(ctx context.Context, m *FinalHTTP, req *http.
 		ReqTimestampMock: m.ReqTimestampMock,
 		ResTimestampMock: m.ResTimestampMock,
 		ReqClock:         m.ReqClock,
+		ReqBodyOmitted:   m.ReqBodyOmitted,
 		Fault:            &models.Fault{Kind: models.FaultEOF},
 		TLS:              m.TLS,
 	}
