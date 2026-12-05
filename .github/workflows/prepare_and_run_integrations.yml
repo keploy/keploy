@@ -17,6 +17,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   build-and-upload:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -25,7 +28,7 @@ jobs:
     timeout-minutes: 60
     runs-on: ${{ inputs.runner }} 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/keploy
 
@@ -52,7 +55,7 @@ jobs:
         run: |
           mkdir -p out/build-no-race
           go build -tags=viper_bind_struct -o out/build-no-race/keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-no-race
           path: out/build-no-race/keploy
@@ -63,7 +66,7 @@ jobs:
         run: |
           mkdir -p out/build
           go build -race -tags=viper_bind_struct -o out/build/keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build
           path: out/build/keploy
@@ -95,7 +98,7 @@ jobs:
           fi
           tar -xzf keploy.tar.gz
           chmod +x keploy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: latest, path: keploy }
 
   run_golang_linux:

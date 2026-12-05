@@ -53,7 +53,7 @@ jobs:
     steps:
       # Depth 2: a pull request's checkout is its merge commit, and the
       # check compares a fork's eBPF files with those of its first parent.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
 

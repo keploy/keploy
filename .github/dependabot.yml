@@ -1,0 +1,23 @@
+version: 2
+
+updates:
+  # Keep every commit-SHA pin fresh: the workflows, the composite actions under
+  # .github/actions (including setup-java-maven's nested jdk/ and save/
+  # actions), and any action manifest at the repo root. A bare "/" only scans
+  # .github/workflows plus the root manifest, so the globs are required.
+  # Dependabot rewrites the SHA and the trailing version comment together.
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/.github/actions/*"
+      - "/.github/actions/*/*"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

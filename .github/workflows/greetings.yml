@@ -6,6 +6,9 @@ on: [pull_request_target, issues]
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   greeting:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -17,7 +20,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-    - uses: actions/first-interaction@v1
+    - uses: actions/first-interaction@3c71ce730280171fd1cfb57c00c774f8998586f7 # v1
       continue-on-error: true
       with:
         repo-token: ${{ secrets.GITHUB_TOKEN }}

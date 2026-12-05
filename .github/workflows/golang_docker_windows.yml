@@ -45,6 +45,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   golang_docker_windows:
     runs-on: [self-hosted, Windows, X64]
@@ -166,7 +169,7 @@ jobs:
           exit 0
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           clean: true
 
@@ -256,7 +259,7 @@ jobs:
           version: ${{ github.sha }}
 
       - name: Checkout the samples-go repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-go
           path: samples-go

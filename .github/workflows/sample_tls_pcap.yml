@@ -55,6 +55,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   sample_tls_pcap:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -130,7 +133,7 @@ jobs:
     name: ${{ matrix.config.job }} (${{ matrix.mode.name }})
     steps:
       - name: Checkout keploy repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -143,7 +146,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout sample-tls-app
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ayush3160/sample-tls-app
           path: sample-tls-app
@@ -177,7 +180,7 @@ jobs:
       # the job. The keylog only holds secrets for this job's throwaway CI CA.
       - name: Upload capture artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tls-pcap-${{ matrix.config.job }}-${{ matrix.mode.name }}
           path: |

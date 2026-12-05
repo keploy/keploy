@@ -36,7 +36,7 @@ jobs:
     steps:
       # The whole history: the lint step finds the lines this event changed
       # with git (golangci-new-from.sh), not with GitHub's diff API.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -107,7 +107,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: bash ./.github/workflows/test_workflow_scripts/golangci-new-from.sh
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: false
@@ -135,7 +135,7 @@ jobs:
         run: git config --global url."git@github.com:".insteadOf "https://github.com/"
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
         with:
           # PINNED, not floating: the action resolves the newest release at
           # run time, so a single upstream publish can turn every PR in this
