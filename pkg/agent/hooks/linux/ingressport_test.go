@@ -4,21 +4,27 @@ package linux
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/plaintcp"
 )
 
 // Where the hold cannot start (here the main object is not loaded; on a
@@ -214,5 +220,309 @@ func TestAHoldWithoutItsNotesSaysSo(t *testing.T) {
 	h.ingress = &ingressHold{}
 	if _, err := h.AppIPv6Binds(8080); err == nil {
 		t.Fatal("a hold without its notes map read them")
+	}
+}
+
+type fakeParkAddr struct {
+	network string
+	raw     string
+}
+
+func (a fakeParkAddr) Network() string { return a.network }
+func (a fakeParkAddr) String() string  { return a.raw }
+
+type fakeParkListener struct {
+	addr   net.Addr
+	closed bool
+}
+
+func (l *fakeParkListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *fakeParkListener) Addr() net.Addr            { return l.addr }
+func (l *fakeParkListener) Close() error {
+	l.closed = true
+	return nil
+}
+
+// openIngressPark must never return a listener on a reserved port, must hold
+// colliding listeners open while requesting another socket so the kernel
+// cannot hand back the same port, and must close every colliding listener
+// before returning on both success and failure.
+func TestOpenIngressParkAvoidsReservedPorts(t *testing.T) {
+	t.Run("skips reserved control-plane port and holds it during retry", func(t *testing.T) {
+		first := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45995}}
+		second := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45996}}
+		calls := 0
+		ln, err := openIngressPark(func(_ context.Context, network, address string) (net.Listener, error) {
+			if network != "tcp" || address != "[::]:0" {
+				t.Fatalf("unexpected listen args (%q, %q)", network, address)
+			}
+			calls++
+			if calls == 1 {
+				return first, nil
+			}
+			if first.closed {
+				t.Fatal("colliding listener was closed before the next bind; the kernel could hand the same port back")
+			}
+			return second, nil
+		}, []uint16{45995})
+		if err != nil {
+			t.Fatalf("openIngressPark: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("listen calls = %d, want 2", calls)
+		}
+		if ln != second {
+			t.Fatalf("returned listener = %v, want port 45996", ln.Addr())
+		}
+		if !first.closed {
+			t.Fatal("colliding listener on 45995 was leaked open")
+		}
+		if second.closed {
+			t.Fatal("returned listener on 45996 was closed")
+		}
+	})
+
+	t.Run("skips multiple reserved ports including string-parsed addr", func(t *testing.T) {
+		l1 := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45995}}
+		l2 := &fakeParkListener{addr: fakeParkAddr{network: "tcp", raw: "[::]:16789"}}
+		l3 := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 26789}}
+		l4 := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 50123}}
+		seq := []*fakeParkListener{l1, l2, l3, l4}
+		idx := 0
+		ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+			cur := seq[idx]
+			for prev := 0; prev < idx; prev++ {
+				if seq[prev].closed {
+					t.Fatalf("colliding listener %d was closed before attempt %d", prev, idx+1)
+				}
+			}
+			idx++
+			return cur, nil
+		}, []uint16{45995, 16789, 26789})
+		if err != nil {
+			t.Fatalf("openIngressPark: %v", err)
+		}
+		if ln != l4 {
+			t.Fatalf("returned %v, want 50123", ln.Addr())
+		}
+		for i, cl := range []*fakeParkListener{l1, l2, l3} {
+			if !cl.closed {
+				t.Fatalf("colliding listener %d was not closed", i)
+			}
+		}
+		if l4.closed {
+			t.Fatal("returned listener was closed")
+		}
+	})
+
+	t.Run("fails closed and releases held listeners when listen errors after collision", func(t *testing.T) {
+		first := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45995}}
+		wantErr := errors.New("cannot assign requested address")
+		calls := 0
+		ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+			calls++
+			if calls == 1 {
+				return first, nil
+			}
+			return nil, wantErr
+		}, []uint16{45995})
+		if !errors.Is(err, wantErr) || ln != nil {
+			t.Fatalf("got (%v, %v), want (nil, %v)", ln, err, wantErr)
+		}
+		if !first.closed {
+			t.Fatal("colliding listener was leaked after listen error")
+		}
+	})
+
+	t.Run("fails closed and releases held listeners when every attempt collides", func(t *testing.T) {
+		var made []*fakeParkListener
+		ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+			fl := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45995}}
+			made = append(made, fl)
+			return fl, nil
+		}, []uint16{45995})
+		if err == nil || ln != nil {
+			t.Fatalf("got (%v, %v), want error", ln, err)
+		}
+		if len(made) != 2 {
+			t.Fatalf("attempts = %d, want 2 (len(reserved)+1)", len(made))
+		}
+		for i, fl := range made {
+			if !fl.closed {
+				t.Fatalf("held listener %d was leaked on exhaustion", i)
+			}
+		}
+	})
+
+	t.Run("no collision and empty or zero reserved calls listen once", func(t *testing.T) {
+		for _, reserved := range [][]uint16{nil, {}, {0}, {45995}} {
+			okLn := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 51000}}
+			calls := 0
+			ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+				calls++
+				return okLn, nil
+			}, reserved)
+			if err != nil || ln != okLn || calls != 1 || okLn.closed {
+				t.Fatalf("reserved=%v: got (%v, %v, calls=%d, closed=%v)", reserved, ln, err, calls, okLn.closed)
+			}
+		}
+		// A zero entry in reserved must be ignored so a listener whose port
+		// cannot be parsed (0) does not trigger a spurious collision.
+		zeroLn := &fakeParkListener{addr: fakeParkAddr{raw: "unknown"}}
+		calls := 0
+		ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+			calls++
+			return zeroLn, nil
+		}, []uint16{0})
+		if err != nil || ln != zeroLn || calls != 1 || zeroLn.closed {
+			t.Fatalf("reserved=[0] with unparsed addr: got (%v, %v, calls=%d, closed=%v)", ln, err, calls, zeroLn.closed)
+		}
+	})
+}
+
+func TestAttachAndHoldIngressPassesReservedPorts(t *testing.T) {
+	cfg := &config.Config{Port: 45994, ProxyPort: 16789, DNSPort: 26789}
+	h := NewHooks(zap.NewNop(), cfg)
+	opts := agent.HookCfg{Rules: []models.BypassRule{{Port: 5433}}}
+	setupOpts := config.Agent{
+		SetupOptions: models.SetupOptions{
+			AgentPort: 45995,
+			ProxyPort: 16791,
+			DnsPort:   26791,
+		},
+	}
+
+	var gotCgroup string
+	var gotReserved []uint16
+	holdCalls := 0
+	okAttach := func(link.CgroupOptions) (link.Link, error) { return nil, nil }
+	err := h.attachAndHoldIngress(context.Background(), "/sys/fs/cgroup/test", bpfObjects{}, opts, setupOpts, okAttach, func(_ context.Context, cg string, reserved ...uint16) {
+		holdCalls++
+		gotCgroup = cg
+		gotReserved = append([]uint16(nil), reserved...)
+	})
+	if err != nil {
+		t.Fatalf("attachAndHoldIngress: %v", err)
+	}
+	if holdCalls != 1 || gotCgroup != "/sys/fs/cgroup/test" {
+		t.Fatalf("startHold calls=%d cg=%q, want 1 and /sys/fs/cgroup/test", holdCalls, gotCgroup)
+	}
+	want := []uint16{5433, 16789, 16791, 26789, 26791, 45994, 45995}
+	if !slices.Equal(gotReserved, want) {
+		t.Fatalf("startHold reserved = %v, want %v", gotReserved, want)
+	}
+
+	// Attach error in normal record mode must return error and skip startHold.
+	failAttach := func(link.CgroupOptions) (link.Link, error) { return nil, errors.New("attach refused") }
+	holdCalls = 0
+	if err := h.attachAndHoldIngress(context.Background(), "/sys/fs/cgroup/test", bpfObjects{}, opts, setupOpts, failAttach, func(context.Context, string, ...uint16) {
+		holdCalls++
+	}); err == nil || holdCalls != 0 {
+		t.Fatalf("normal mode attach failure: err=%v holdCalls=%d, want non-nil err and 0 calls", err, holdCalls)
+	}
+
+	// Attach error in mock mode must degrade cleanly (nil error) and skip startHold.
+	mockOpts := setupOpts
+	mockOpts.MockMode = true
+	if err := h.attachAndHoldIngress(context.Background(), "/sys/fs/cgroup/test", bpfObjects{}, opts, mockOpts, failAttach, func(context.Context, string, ...uint16) {
+		holdCalls++
+	}); err != nil || holdCalls != 0 {
+		t.Fatalf("mock mode attach failure: err=%v holdCalls=%d, want nil err and 0 calls", err, holdCalls)
+	}
+}
+
+func TestIngressParkListenerPort(t *testing.T) {
+	if p := ingressParkListenerPort(nil); p != 0 {
+		t.Fatalf("nil listener = %d, want 0", p)
+	}
+	if p := ingressParkListenerPort(&fakeParkListener{}); p != 0 {
+		t.Fatalf("nil addr = %d, want 0", p)
+	}
+	if p := ingressParkListenerPort(&fakeParkListener{addr: &net.TCPAddr{Port: 0}}); p != 0 {
+		t.Fatalf("port 0 = %d, want 0", p)
+	}
+	if p := ingressParkListenerPort(&fakeParkListener{addr: &net.TCPAddr{Port: 70000}}); p != 0 {
+		t.Fatalf("port 70000 = %d, want 0", p)
+	}
+	if p := ingressParkListenerPort(&fakeParkListener{addr: fakeParkAddr{raw: "not-host-port"}}); p != 0 {
+		t.Fatalf("bad addr = %d, want 0", p)
+	}
+	if p := ingressParkListenerPort(&fakeParkListener{addr: fakeParkAddr{raw: "[::]:45995"}}); p != 45995 {
+		t.Fatalf("string addr = %d, want 45995", p)
+	}
+}
+
+func TestIngressParkReservedPorts(t *testing.T) {
+	prevExtra := agent.ExtraPassThroughPortsHook
+	agent.ExtraPassThroughPortsHook = func() []uint { return []uint{41111, 0, 70000} }
+	t.Cleanup(func() { agent.ExtraPassThroughPortsHook = prevExtra })
+
+	cfg := &config.Config{
+		Port:              45994,
+		ProxyPort:         16789,
+		DNSPort:           26789,
+		IncomingProxyPort: 36789,
+	}
+	cfg.Agent.AgentPort = 45995
+	cfg.Agent.ProxyPort = 16790
+	cfg.Agent.DnsPort = 26790
+	cfg.Agent.IncomingProxyPort = 36790
+
+	h := NewHooks(zap.NewNop(), cfg)
+	opts := agent.HookCfg{
+		Port: 17000,
+		Rules: []models.BypassRule{
+			{Port: 5432},
+			{Port: 5433},
+			{Port: 0},
+			{Port: 70000},
+		},
+	}
+	setupOpts := config.Agent{
+		SetupOptions: models.SetupOptions{
+			AgentPort:         45996,
+			ProxyPort:         16791,
+			DnsPort:           26791,
+			IncomingProxyPort: 36791,
+			PassThroughPorts:  []uint{6379, 5432},
+			AppPorts:          []string{"8080", " 0.0.0.0:9090 ", "[::]:9443", "", "0", "99999", "notaport"},
+		},
+	}
+
+	got := h.ingressParkReservedPorts(opts, setupOpts)
+	want := []uint16{5432, 5433, 6379, 8080, 9090, 9443, 16789, 16790, 16791, 17000, 26789, 26790, 26791, 36789, 36790, 36791, 41111, 45994, 45995, 45996}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ingressParkReservedPorts = %v, want %v", got, want)
+	}
+
+	// Out-of-range uint32 ports (>65535) must be ignored rather than truncated.
+	overflow := &Hooks{}
+	if gotOverflow := overflow.ingressParkReservedPorts(agent.HookCfg{Port: 70000}, config.Agent{
+		SetupOptions: models.SetupOptions{AgentPort: 70001, ProxyPort: 70002, DnsPort: 70003},
+	}); !slices.Equal(gotOverflow, []uint16{41111}) {
+		t.Fatalf("overflow uint32 ports = %v, want [41111]", gotOverflow)
+	}
+
+	// Nil h.conf, nil ExtraPassThroughPortsHook, and empty opts must not panic and must return nil.
+	agent.ExtraPassThroughPortsHook = nil
+	empty := &Hooks{}
+	if gotEmpty := empty.ingressParkReservedPorts(agent.HookCfg{}, config.Agent{}); gotEmpty != nil {
+		t.Fatalf("empty reserved ports = %v, want nil", gotEmpty)
+	}
+}
+
+func TestOpenIngressParkRealSocketAvoidsReserved(t *testing.T) {
+	reserved := []uint16{45995, 16789, 26789}
+	ln, err := openIngressPark(plaintcp.Listen, reserved)
+	if err != nil {
+		t.Fatalf("openIngressPark: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	port := ingressParkListenerPort(ln)
+	if port == 0 {
+		t.Fatalf("real park listener bound port 0 (%v)", ln.Addr())
+	}
+	if slices.Contains(reserved, port) {
+		t.Fatalf("real park listener claimed reserved port %d", port)
 	}
 }
