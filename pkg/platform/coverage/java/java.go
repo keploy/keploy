@@ -62,7 +62,7 @@ func (j *Java) PreProcess(_ bool) (string, error) {
 		j.logger.Debug("failed to create jacoco directory", zap.Error(err))
 		return j.cmd, err
 	}
-	err = downloadAndExtractJaCoCoCli(j.logger, "0.8.12", jacocoPath)
+	err = downloadAndExtractJaCoCoCli(j.ctx, j.logger, jacocoReleaseVersion, jacocoPath)
 	if err != nil {
 		j.logger.Debug("failed to download and extract jacoco binaries", zap.Error(err))
 		return j.cmd, err
