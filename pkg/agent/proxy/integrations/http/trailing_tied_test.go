@@ -338,7 +338,7 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 
 	clockConflict := learnRecorded("mock-clock-conflict", time.Second, "POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:00Z"}`, nil, `{"ok":true}`)
 	clockConflict.Spec.Variables = models.MockVariables{
-		"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: []string{"body.ts"}},
+		"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: "body.ts"},
 	}
 	clockConflict.Spec.Clocks = map[string]models.ClockOffset{
 		"body.ts": {Res: time.Second, Layout: time.RFC3339},
