@@ -1086,6 +1086,12 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	var mocks []*models.Mock
 	for j := 0; j < 6; j++ {
+		ts := base.Add(time.Duration(j) * 20 * time.Second)
+		if j >= 2 {
+			// Place 200 padding mocks between dns-ord-01 and dns-ord-02 so sliding onto
+			// dns-ord-02 genuinely evicts dns-ord-00 and dns-ord-01 off-heap.
+			ts = base.Add(10*time.Minute + time.Duration(j-2)*20*time.Second)
+		}
 		mocks = append(mocks, &models.Mock{
 			Version: models.GetVersion(),
 			Name:    fmt.Sprintf("dns-ord-%02d", j),
@@ -1094,11 +1100,16 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 				Metadata:         map[string]string{"type": "mocks"},
 				DNSReq:           &models.DNSReq{Name: "ordered.rv.local.", Qtype: dns.TypeA},
 				DNSResp:          &models.DNSResp{Rcode: dns.RcodeSuccess, Answers: []string{fmt.Sprintf("ordered.rv.local. 60 IN A 10.0.0.%d", j+1)}},
-				ReqTimestampMock: base.Add(time.Duration(j) * 20 * time.Second),
-				ResTimestampMock: base.Add(time.Duration(j)*20*time.Second + time.Millisecond),
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
 			},
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
 		})
+	}
+	for j := 0; j < 200; j++ {
+		mocks = append(mocks, makeTestWindowMock(fmt.Sprintf("dns-mid-%03d", j), models.DNS, base.Add(time.Minute+time.Duration(j)*time.Second), nil))
+		mocks[len(mocks)-1].Spec.DNSReq = &models.DNSReq{Name: fmt.Sprintf("mid-%03d.rv.local.", j), Qtype: dns.TypeA}
+		mocks[len(mocks)-1].Spec.DNSResp = &models.DNSResp{Rcode: dns.RcodeSuccess}
 	}
 	for j := 0; j < 200; j++ {
 		mocks = append(mocks, makeTestWindowMock(fmt.Sprintf("dns-pad-%03d", j), models.DNS, base.Add(time.Hour+time.Duration(j)*time.Second), nil))
@@ -1106,7 +1117,7 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 		mocks[len(mocks)-1].Spec.DNSResp = &models.DNSResp{Rcode: dns.RcodeSuccess}
 	}
 
-	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 8<<10)
 	if err != nil {
 		t.Fatalf("NewDiskMocksWithBudget: %v", err)
 	}
@@ -1120,7 +1131,7 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 	}
 	disk.Finalize()
 
-	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	win, err := NewUnfilteredWindow(disk, 8<<10, nil, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewUnfilteredWindow: %v", err)
 	}
@@ -1128,10 +1139,17 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 	defer mm.Close()
 	mm.SetUnfilteredWindow(win)
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(3*time.Hour))
-	// Slide window onto dns-ord-02 (base+40s), so dns-ord-00 & dns-ord-01 are
+	// Slide window onto dns-ord-02 (base+10m), so dns-ord-00 & dns-ord-01 are
 	// off-heap while dns-ord-02 is resident; admitting ordered.rv.local. MUST
 	// insert dns-ord-00 and dns-ord-01 AHEAD of dns-ord-02!
-	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(40*time.Second), base.Add(42*time.Second))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(10*time.Minute), base.Add(10*time.Minute+2*time.Second))
+	win.mu.Lock()
+	_, has0 := win.residentByName["dns-ord-00"]
+	_, has2 := win.residentByName["dns-ord-02"]
+	win.mu.Unlock()
+	if has0 || !has2 {
+		t.Fatalf("setup invariant failed: want dns-ord-00 off-heap and dns-ord-02 resident, got has0=%v has2=%v", has0, has2)
+	}
 
 	_, gotU, err := mm.GetStatelessMocksWithErr(models.DNS, "ordered.rv.local.")
 	if err != nil {

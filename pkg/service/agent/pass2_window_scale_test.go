@@ -199,6 +199,9 @@ func TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("BaseTime UpdateMockParams: %v", err)
 		}
+		if !useMapping && p.mm.ActiveUnfilteredWindow() != nil {
+			t.Fatalf("Pass 1 BaseTime staging must never activate unfiltered window (M-B1a)")
+		}
 		for tc := 0; tc < 10; tc++ {
 			ts := base.Add(time.Duration(tc*100) * time.Second)
 			var mapping []string
