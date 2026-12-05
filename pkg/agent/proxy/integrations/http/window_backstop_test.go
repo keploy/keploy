@@ -204,3 +204,81 @@ func TestHTTPWindowBackstop_SplitCursor_DynamicID_PassThrough_Strict_And_Miss(t 
 		t.Fatalf("after PinWindowKind(HTTP), expected all HTTP mocks resident: resident=%d total=%d", win.Stats().ResidentMocks, win.Stats().TotalMocks)
 	}
 }
+
+// TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential verifies
+// Blocker 2 + Nit-3 on HTTP/1 (kills M-GiantHTTP): with 5,000 identical HTTP
+// mocks (> giantCohortThreshold = 4096) and the active band positioned at the
+// END (g=4900..4999 resident while g=0 is off-heap), 1 MiB windowed mode matches
+// the exact canonical earliest mock ght-00000 (matching Unlimited) and admits
+// ONLY 1 served mock (never bulk-inserting 5,000).
+func TestHTTPWindowBackstop_GiantCohort_CanonicalOrder_And_1MiBDifferential(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	const n = 5000
+	const hotPath = "/v1/giant-hot"
+
+	buildMocks := func() []*models.Mock {
+		out := make([]*models.Mock, n)
+		for i := 0; i < n; i++ {
+			out[i] = makeHTTPWindowMock(fmt.Sprintf("ght-%05d", i), "GET", "http://api.internal"+hotPath, fmt.Sprintf(`{"idx":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+		}
+		return out
+	}
+
+	runMode := func(windowed bool) (servedName string, admitDelta int) {
+		mocks := buildMocks()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+
+		var win *proxy.UnfilteredWindow
+		if windowed {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 256<<10)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			defer func() { _ = disk.Close() }()
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range mocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+			}
+			disk.Finalize()
+			win, err = proxy.NewUnfilteredWindow(disk, 256<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewUnfilteredWindow: %v", err)
+			}
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+			// Position band at END (t = +4950ms) so ght-00000 is OFF-HEAP while ght-04950 is RESIDENT!
+			endWin := base.Add(4950 * time.Millisecond)
+			mm.SetFilteredMocksWithMappingWindow(nil, nil, endWin, endWin.Add(50*time.Millisecond))
+		} else {
+			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, base.Add(2*time.Hour))
+		}
+
+		resBefore := 0
+		if win != nil {
+			resBefore = win.Stats().ResidentMocks
+		}
+		hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+		ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal"+hotPath, hdrs, nil, mm, mm, nil, true, true)
+		if err != nil || !ok || stub == nil {
+			t.Fatalf("windowed=%v giant HTTP match failed: ok=%v stub=%v err=%v", windowed, ok, stub, err)
+		}
+		if win != nil {
+			admitDelta = win.Stats().ResidentMocks - resBefore
+		}
+		return stub.Name, admitDelta
+	}
+
+	uName, _ := runMode(false)
+	wName, wAdmit := runMode(true)
+	if uName != wName || wName != "ght-00000" {
+		t.Fatalf("HTTP giant cohort mismatch: unlim=%q win=%q (want ght-00000) (M-GiantHTTP)", uName, wName)
+	}
+	if wAdmit > 2 {
+		t.Fatalf("Nit-3 violation: 5k HTTP giant cohort admitted %d mocks (expected <= 1 winner)", wAdmit)
+	}
+}

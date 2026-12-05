@@ -120,6 +120,13 @@ type UnfilteredWindow struct {
 	// W_admit members; evicted ONLY at test boundaries when inFlight == 0 (R3-3, R4-1).
 	admitOrder   []uint32
 	completeKeys map[string]struct{}
+	giantKeys    map[string]struct{}
+
+	// published is true once this UnfilteredWindow has published its initial
+	// resident trees onto MockManager; a brand-new window (e.g. LoadGen refresh
+	// mid-set) starts false so MockManager replaces old trees cleanly instead of
+	// sliding onto stale mocks.
+	published atomic.Bool
 
 	// Per-test post-serve overlay (N1), cleared and restored at each test boundary.
 	overlay map[string]windowOverlayEntry
@@ -176,6 +183,7 @@ func NewUnfilteredWindow(store *DiskMocks, budgetBytes int64, replaced map[strin
 		residentByName:   make(map[string]uint32),
 		residentByKind:   make(map[models.Kind]int),
 		completeKeys:     make(map[string]struct{}),
+		giantKeys:        make(map[string]struct{}),
 		overlay:          make(map[string]windowOverlayEntry),
 	}
 	return w, nil
@@ -386,29 +394,79 @@ func (w *UnfilteredWindow) computeBandLocked(floorLo, floorHi int, protectedByte
 	return bandLo, bandHi
 }
 
-// buildInitialResident loads the initial BaseTime resident set:
-// {pinned} ∪ [0, initialBandHi) up to budgetBytes, returning the stamped
-// IndexedMocks in canonical globalIdx order (for buildTierIndexed + startup).
+// buildInitialResident loads the initial resident set:
+// {pinned} ∪ {pinnedKinds} ∪ {mapped} ∪ [bandLo, bandHi) up to budgetBytes,
+// returning the stamped IndexedMocks in canonical globalIdx order (for
+// buildTierIndexed + startup). Preserves any dynamically pinned kinds (e.g.
+// HTTP after urlNoise) across RearmAppStart, and centers on [start, end] +
+// mockMapping when called mid-set (e.g. LoadGen refresh).
 // Caller holds MockManager.swapMu.
-func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[]readThroughStaged, memo *readThroughMemo) ([]IndexedMock, error) {
+func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool, mockMapping []string, start, end time.Time, readThroughOut *[]readThroughStaged, memo *readThroughMemo) ([]IndexedMock, error) {
 	pinned, err := w.store.LoadPinnedWithIdx()
 	if err != nil {
 		return nil, err
 	}
 	w.mu.Lock()
-	w.resident = make(map[uint32]windowResidentRec, len(pinned)+64)
-	w.residentByName = make(map[string]uint32, len(pinned)+64)
+	var dynPinnedKinds []models.Kind
+	for k, ok := range w.pinnedKinds {
+		if ok {
+			dynPinnedKinds = append(dynPinnedKinds, k)
+		}
+	}
+	w.mu.Unlock()
+
+	var dynPinnedMocks []IndexedMock
+	for _, k := range dynPinnedKinds {
+		km, kErr := w.store.LoadKindWithIdx(k)
+		if kErr != nil {
+			return nil, kErr
+		}
+		dynPinnedMocks = append(dynPinnedMocks, km...)
+	}
+
+	var newMapping map[string]bool
+	var mappedMocks []IndexedMock
+	if applyMapping && len(mockMapping) > 0 {
+		newMapping = make(map[string]bool, len(mockMapping))
+		for _, name := range mockMapping {
+			if name != "" {
+				newMapping[name] = true
+			}
+		}
+		mappedMocks, err = w.store.LoadNamesWithIdx(newMapping)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	floorLo, floorHi := 0, 0
+	if !start.IsZero() && !start.Equal(models.BaseTime) && !end.IsZero() {
+		lo, hi, fErr := w.store.FindGlobalIdxRangeByReqTs(
+			start.Add(-models.MockWindowEdgeSkew).UnixNano(),
+			end.Add(models.MockWindowEdgeSkew).UnixNano(),
+		)
+		if fErr != nil {
+			return nil, fErr
+		}
+		floorLo, floorHi = lo, hi
+	}
+
+	w.mu.Lock()
+	w.resident = make(map[uint32]windowResidentRec, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+64)
+	w.residentByName = make(map[string]uint32, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+64)
 	w.residentByKind = make(map[models.Kind]int)
 	w.residentBytes = 0
 	w.pinnedIdxs = make(map[uint32]struct{}, len(pinned))
-	w.mappedIdxs = make(map[uint32]struct{})
-	w.currentMapping = nil
+	w.mappedIdxs = make(map[uint32]struct{}, len(mappedMocks))
+	w.currentMapping = newMapping
 	w.admitOrder = nil
 	w.completeKeys = make(map[string]struct{})
+	w.giantKeys = make(map[string]struct{})
 	w.overlay = make(map[string]windowOverlayEntry)
 	w.overrunWarnedThisTest = false
 	w.shrinkPending.Store(false)
 
+	protectedSeen := make(map[int]struct{}, len(pinned)+len(dynPinnedMocks)+len(mappedMocks))
 	var pinnedBytes int64
 	for _, im := range pinned {
 		if im.Mock == nil || w.replacedNames[im.Mock.Name] {
@@ -416,10 +474,32 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[
 		}
 		g := uint32(im.GlobalIdx)
 		w.pinnedIdxs[g] = struct{}{}
-		pinnedBytes += estimateDecodedMockBytes(im.Mock)
+		if _, dup := protectedSeen[im.GlobalIdx]; !dup {
+			protectedSeen[im.GlobalIdx] = struct{}{}
+			pinnedBytes += estimateDecodedMockBytes(im.Mock)
+		}
 	}
-	bandLo, bandHi := w.computeBandLocked(0, 0, pinnedBytes, w.budgetBytes)
-	w.floorLo, w.floorHi = 0, 0
+	for _, im := range dynPinnedMocks {
+		if im.Mock == nil || w.replacedNames[im.Mock.Name] {
+			continue
+		}
+		if _, dup := protectedSeen[im.GlobalIdx]; !dup {
+			protectedSeen[im.GlobalIdx] = struct{}{}
+			pinnedBytes += estimateDecodedMockBytes(im.Mock)
+		}
+	}
+	for _, im := range mappedMocks {
+		if im.Mock == nil || w.replacedNames[im.Mock.Name] {
+			continue
+		}
+		w.mappedIdxs[uint32(im.GlobalIdx)] = struct{}{}
+		if _, dup := protectedSeen[im.GlobalIdx]; !dup {
+			protectedSeen[im.GlobalIdx] = struct{}{}
+			pinnedBytes += estimateDecodedMockBytes(im.Mock)
+		}
+	}
+	bandLo, bandHi := w.computeBandLocked(floorLo, floorHi, pinnedBytes, w.budgetBytes)
+	w.floorLo, w.floorHi = floorLo, floorHi
 	w.bandLo, w.bandHi = bandLo, bandHi
 	w.mu.Unlock()
 
@@ -430,8 +510,8 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	merged := make([]IndexedMock, 0, len(pinned)+len(bandMocks))
-	seen := make(map[int]struct{}, len(pinned)+len(bandMocks))
+	merged := make([]IndexedMock, 0, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+len(bandMocks))
+	seen := make(map[int]struct{}, len(pinned)+len(dynPinnedMocks)+len(mappedMocks)+len(bandMocks))
 
 	addItem := func(im IndexedMock, isPinned bool) {
 		if _, dup := seen[im.GlobalIdx]; dup {
@@ -448,7 +528,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[
 				return
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, false, nil, false)
+		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
 		if !ok {
 			return
 		}
@@ -473,6 +553,14 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[
 	for _, im := range pinned {
 		addItem(im, true)
 	}
+	for _, im := range dynPinnedMocks {
+		_, isPin := w.pinnedIdxs[uint32(im.GlobalIdx)]
+		addItem(im, isPin)
+	}
+	for _, im := range mappedMocks {
+		_, isPin := w.pinnedIdxs[uint32(im.GlobalIdx)]
+		addItem(im, isPin)
+	}
 	for _, im := range bandMocks {
 		_, isPin := w.pinnedIdxs[uint32(im.GlobalIdx)]
 		addItem(im, isPin)
@@ -483,6 +571,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, readThroughOut *[
 	if w.residentBytes > w.budgetBytes {
 		w.warnOverrunLocked("initial_staging")
 	}
+	w.published.Store(true)
 	return merged, nil
 }
 
@@ -549,8 +638,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			missingMappedNames[name] = true
 		}
 	}
-	prevOverlay := w.overlay
-	w.overlay = make(map[string]windowOverlayEntry)
+	var prevOverlay map[string]windowOverlayEntry
+	if canEvict {
+		prevOverlay = w.overlay
+		w.overlay = make(map[string]windowOverlayEntry)
+	}
 
 	// Calculate pinned + already-resident mapped bytes for band sizing.
 	var protectedBytes int64
@@ -690,6 +782,14 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	// matcher call entering while we decoded above.
 	if canEvict && w.inFlight.Load() > 0 {
 		canEvict = false
+		// Restore deferred overlay entries so in-flight matchers never have a
+		// mutated mock replaced underneath them before consume settles.
+		for name, ov := range prevOverlay {
+			if _, exists := w.overlay[name]; !exists {
+				w.overlay[name] = ov
+			}
+		}
+		decodedRestores = nil
 		w.evictionDeferredCount.Add(1)
 		if w.logger != nil {
 			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight (R4-1)",
@@ -781,6 +881,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 	if len(evictRecs) > 0 {
 		w.completeKeys = make(map[string]struct{})
+		w.giantKeys = make(map[string]struct{})
 		w.evictCount.Add(int64(len(evictRecs)))
 	}
 
@@ -1075,6 +1176,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	// via StreamOffHeapCohort (Nit-3).
 	var unionIdxs []uint32
 	var admittedComposite []string
+	var deferredGiant []string
 	for i, k := range missingKeys {
 		w.keyLookupCount.Add(1)
 		sum, err := w.store.WindowKeySummary(k)
@@ -1086,6 +1188,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			continue
 		}
 		if sum.TotalCount > giantCohortThreshold {
+			deferredGiant = append(deferredGiant, missingComposite[i])
 			continue
 		}
 		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
@@ -1094,6 +1197,13 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		}
 		unionIdxs = append(unionIdxs, idxs...)
 		admittedComposite = append(admittedComposite, missingComposite[i])
+	}
+	if len(deferredGiant) > 0 {
+		w.mu.Lock()
+		for _, ck := range deferredGiant {
+			w.giantKeys[ck] = struct{}{}
+		}
+		w.mu.Unlock()
 	}
 	if len(admittedComposite) == 0 {
 		return nil
@@ -1402,9 +1512,31 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	return nil
 }
 
+// HasDeferredGiantCohort reports whether any of keys for kind was deferred by
+// EnsureCohort because its cohort exceeds giantCohortThreshold (4096).
+func (w *UnfilteredWindow) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	if len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pinnedKinds[kind] {
+		return false
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, giant := w.giantKeys[ck]; giant {
+			return true
+		}
+	}
+	return false
+}
+
 // PinKind loads all remaining off-heap mocks of kind into resident memory and
-// pins kind for the rest of the set (used e.g. when urlNoise or envrewrite is
-// active on HTTP/1).
+// pins kind for the rest of the set (used when urlNoise is active on HTTP/1).
 func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason string) error {
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
@@ -1631,6 +1763,13 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			deletedNames[name] = struct{}{}
 		}
 	}
+	var replacedSnap map[string]bool
+	if len(w.replacedNames) > 0 {
+		replacedSnap = make(map[string]bool, len(w.replacedNames))
+		for k, v := range w.replacedNames {
+			replacedSnap[k] = v
+		}
+	}
 	applyMapping := w.currentMapping != nil
 	var mappingCopy map[string]bool
 	if applyMapping {
@@ -1641,6 +1780,14 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 	}
 	w.mu.Unlock()
 	setGen := m.setGen.Load()
+
+	// R3-1 + Nit-2: sparse entries carrying a non-zero pre-set SortOrder may be
+	// out of GlobalIdx order; sort them once (O(1) no-op when none exist) and
+	// 3-way merge with the strictly ascending default-{g+1, g} off-heap stream.
+	preSetMeta, preSetIdxs, err := w.store.SortedPreSetMeta()
+	if err != nil {
+		return err
+	}
 
 	// Build off-heap stream cursor (either keyed idxs or chunked full scan).
 	type offCursor struct {
@@ -1653,6 +1800,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		done    bool
 	}
 	cur := &offCursor{}
+	var keyedSet map[uint32]struct{}
 	if len(narrowKeys) > 0 && models.HasRequestKeys(kind) {
 		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, narrowKeys)
 		if err != nil {
@@ -1660,6 +1808,39 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		}
 		cur.keyed = true
 		cur.idxs = idxs
+		if len(preSetMeta) > 0 {
+			keyedSet = make(map[uint32]struct{}, len(idxs))
+			for _, g := range idxs {
+				keyedSet[g] = struct{}{}
+			}
+		}
+	}
+
+	var preSetOff []OffHeapEntryMeta
+	if len(preSetMeta) > 0 {
+		for _, meta := range preSetMeta {
+			if kind != "" && meta.Kind != kind {
+				continue
+			}
+			if keyedSet != nil {
+				if _, ok := keyedSet[uint32(meta.GlobalIdx)]; !ok {
+					continue
+				}
+			}
+			if _, isRes := resIdxs[uint32(meta.GlobalIdx)]; isRes {
+				continue
+			}
+			if replacedSnap[meta.Name] {
+				continue
+			}
+			if _, del := deletedNames[meta.Name]; del {
+				continue
+			}
+			if _, inRes := resNames[meta.Name]; inRes {
+				continue
+			}
+			preSetOff = append(preSetOff, meta)
+		}
 	}
 
 	nextOff := func() (OffHeapEntryMeta, bool, error) {
@@ -1671,6 +1852,9 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 				}
 				g := int(cur.idxs[cur.idxPos])
 				cur.idxPos++
+				if _, isPS := preSetIdxs[uint32(g)]; isPS {
+					continue
+				}
 				if _, isRes := resIdxs[uint32(g)]; isRes {
 					continue
 				}
@@ -1684,7 +1868,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 				if kind != "" && meta.Kind != kind {
 					continue
 				}
-				if w.replacedNames[meta.Name] {
+				if replacedSnap[meta.Name] {
 					continue
 				}
 				if _, del := deletedNames[meta.Name]; del {
@@ -1710,13 +1894,16 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			}
 			meta := cur.chunk[cur.cPos]
 			cur.cPos++
+			if _, isPS := preSetIdxs[uint32(meta.GlobalIdx)]; isPS {
+				continue
+			}
 			if kind != "" && meta.Kind != kind {
 				continue
 			}
 			if _, isRes := resIdxs[uint32(meta.GlobalIdx)]; isRes {
 				continue
 			}
-			if w.replacedNames[meta.Name] {
+			if replacedSnap[meta.Name] {
 				continue
 			}
 			if _, del := deletedNames[meta.Name]; del {
@@ -1729,22 +1916,48 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		}
 	}
 
+	metaKey := func(meta OffHeapEntryMeta) models.TestModeInfo {
+		s := meta.PreSetSortOrder
+		if s == 0 {
+			s = int64(meta.GlobalIdx) + 1
+		}
+		return models.TestModeInfo{SortOrder: s, ID: meta.GlobalIdx}
+	}
+
 	offMeta, hasOff, err := nextOff()
 	if err != nil {
 		return err
 	}
-	ri := 0
-	for ri < len(res) || hasOff {
+	ri, pi := 0, 0
+	for ri < len(res) || hasOff || pi < len(preSetOff) {
+		// Pick the next off-heap candidate between the strictly ascending
+		// default-{g+1, g} stream and the sorted preSetSortOrder slice.
+		usePreSet := false
+		var nextOffMeta OffHeapEntryMeta
+		hasAnyOff := false
+		if hasOff && pi < len(preSetOff) {
+			if customComparator(metaKey(preSetOff[pi]), metaKey(offMeta)) <= 0 {
+				usePreSet = true
+				nextOffMeta = preSetOff[pi]
+			} else {
+				nextOffMeta = offMeta
+			}
+			hasAnyOff = true
+		} else if hasOff {
+			nextOffMeta = offMeta
+			hasAnyOff = true
+		} else if pi < len(preSetOff) {
+			usePreSet = true
+			nextOffMeta = preSetOff[pi]
+			hasAnyOff = true
+		}
+
 		takeRes := false
 		if ri < len(res) {
-			if !hasOff {
+			if !hasAnyOff {
 				takeRes = true
 			} else {
-				offSort := offMeta.PreSetSortOrder
-				if offSort == 0 {
-					offSort = int64(offMeta.GlobalIdx) + 1
-				}
-				offKey := models.TestModeInfo{SortOrder: offSort, ID: offMeta.GlobalIdx}
+				offKey := metaKey(nextOffMeta)
 				if customComparator(res[ri].key, offKey) <= 0 {
 					takeRes = true
 				}
@@ -1759,10 +1972,14 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			continue
 		}
 		// Yield off-heap entry (decode only if cheapSkip passes).
-		curMeta := offMeta
-		offMeta, hasOff, err = nextOff()
-		if err != nil {
-			return err
+		curMeta := nextOffMeta
+		if usePreSet {
+			pi++
+		} else {
+			offMeta, hasOff, err = nextOff()
+			if err != nil {
+				return err
+			}
 		}
 		if cheapSkip != nil && cheapSkip(curMeta.Name) {
 			continue
@@ -1806,6 +2023,13 @@ func (w *UnfilteredWindow) rangeOffHeapRecordedBefore(t time.Time, visit func(*m
 			deletedNames[name] = struct{}{}
 		}
 	}
+	var replacedSnap map[string]bool
+	if len(w.replacedNames) > 0 {
+		replacedSnap = make(map[string]bool, len(w.replacedNames))
+		for k, v := range w.replacedNames {
+			replacedSnap[k] = v
+		}
+	}
 	w.mu.Unlock()
 
 	pos := 0
@@ -1825,7 +2049,7 @@ func (w *UnfilteredWindow) rangeOffHeapRecordedBefore(t time.Time, visit func(*m
 			if _, isRes := resIdxs[uint32(meta.GlobalIdx)]; isRes {
 				continue
 			}
-			if w.replacedNames[meta.Name] {
+			if replacedSnap[meta.Name] {
 				continue
 			}
 			if _, del := deletedNames[meta.Name]; del {

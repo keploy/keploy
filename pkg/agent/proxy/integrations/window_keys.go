@@ -122,6 +122,7 @@ func ExtractWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, protoF
 type WindowBackstop interface {
 	BeginWindowCall() func()
 	EnsureWindowCohort(kind models.Kind, keys ...string) error
+	HasDeferredGiantCohort(kind models.Kind, keys ...string) bool
 	StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
 	AdmitWindowMock(mk *models.Mock) error
 	WindowKindActive(kind models.Kind) bool
@@ -129,6 +130,14 @@ type WindowBackstop interface {
 	WindowTotalByKind(kind models.Kind) int
 	WindowGlobalPoolMeta(kind models.Kind) any
 	PinWindowKind(kind models.Kind, reason string) error
+}
+
+// WindowChunkFilter is optionally implemented by MockMemDb wrappers
+// (*scopedMockDb, *heldScope, *MockManager) so giant-cohort off-heap chunks
+// streamed via StreamWindowOffHeapCohort honour the caller's exact scope,
+// round-hold, unspent, and learned-state visibility filters.
+type WindowChunkFilter interface {
+	FilterWindowChunk(chunk []*models.Mock) []*models.Mock
 }
 
 // CallOutcomeEvent records one matcher decision (serve or miss) in exact call
@@ -203,15 +212,34 @@ func EnsureWindowCohort(db MockMemDb, kind models.Kind, keys ...string) error {
 	return wb.EnsureWindowCohort(kind, keys...)
 }
 
+// HasDeferredGiantCohort reports whether any of keys for kind was deferred by
+// EnsureWindowCohort because its cohort exceeds giantCohortThreshold (4096) and
+// therefore requires transient streaming via StreamWindowOffHeapCohort.
+func HasDeferredGiantCohort(db MockMemDb, kind models.Kind, keys ...string) bool {
+	wb := unwrapWindowBackstop(db)
+	return wb != nil && wb.HasDeferredGiantCohort(kind, keys...)
+}
+
 // StreamWindowOffHeapCohort streams off-heap mocks for a giant cohort
 // (> giantCohortThreshold) in bounded chunks as transient matcher input without
-// inserting them into resident trees. No-op when no giant cohort is pending.
+// inserting them into resident trees. Every chunk is filtered through db's
+// WindowChunkFilter chain (scopedMockDb / heldScope / MockManager exact view)
+// before reaching visit. No-op when no giant cohort is pending.
 func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	wb := unwrapWindowBackstop(db)
 	if wb == nil {
 		return nil
 	}
-	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+	filter, hasFilter := db.(WindowChunkFilter)
+	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
 }
 
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient
@@ -262,7 +290,7 @@ func WindowGlobalPoolMeta(db MockMemDb, kind models.Kind) any {
 }
 
 // PinWindowKind forces all remaining off-heap mocks of kind resident for the
-// rest of the set (used when urlNoise or envrewrite is active on HTTP/1).
+// rest of the set (used when urlNoise is active on HTTP/1).
 func PinWindowKind(db MockMemDb, kind models.Kind, reason string) error {
 	wb := unwrapWindowBackstop(db)
 	if wb == nil {

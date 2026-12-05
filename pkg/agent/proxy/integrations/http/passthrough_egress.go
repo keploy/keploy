@@ -49,41 +49,36 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 	// R4-1 + H8: hold in-flight guard and admit matching HTTP cohort before
 	// scanning session mocks for recordOne pass-through answers.
 	defer integrations.BeginWindowCall(mockDb)()
+	var ptWinKeys []string
 	if integrations.WindowKindActive(mockDb, models.HTTP) {
-		_ = integrations.EnsureWindowCohort(mockDb, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
-	}
-	var candidates []*models.Mock
-	if per, err := mockDb.GetPerTestMocksInWindow(); err == nil {
-		candidates = append(candidates, per...)
-	}
-	if sess, err := mockDb.GetSessionMocks(); err == nil {
-		candidates = append(candidates, sess...)
+		ptWinKeys = httpWindowKeysFor(input.method, input.url.Path)
+		_ = integrations.EnsureWindowCohort(mockDb, models.HTTP, ptWinKeys...)
 	}
 	var fallback *models.Mock
-	for _, m := range candidates {
+	tryCandidate := func(m *models.Mock) ([]byte, bool) {
 		// A response the agent's disk store kept apart is loaded below, once
 		// the request gates have passed.
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || (m.Spec.HTTPResp == nil && !m.HasSpilledResponse()) {
-			continue
+			return nil, false
 		}
 		// A call that ended in a fault is no representative answer: its head
 		// would be served whole to every call. The next candidate serves, or
 		// the default 200.
 		if m.Spec.Fault != nil {
-			continue
+			return nil, false
 		}
 		if m.Spec.HTTPReq.Method != models.Method(input.method) {
-			continue
+			return nil, false
 		}
 		if mockURLPath(m.Spec.HTTPReq.URL) != input.url.Path {
-			continue
+			return nil, false
 		}
 		// Host/port gate: the record key includes host+port, so replay must too —
 		// otherwise two collectors on the same path cross-serve, or a recordOne
 		// request gets a mock from an unrelated upstream sharing method+path.
 		// Best-effort: only enforce a field the recorded mock actually carries.
 		if !mockHostPortMatches(m.Spec.HTTPReq, host, port) {
-			continue
+			return nil, false
 		}
 		// Significant-query gate: for query-multiplexed collectors (queryKeys
 		// non-empty, e.g. New Relic's ?method=), the recorded mock must agree
@@ -91,7 +86,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 		// request could be served a metric_data mock. Empty queryKeys keeps the
 		// default body/query-agnostic behavior.
 		if !mockQueryMatches(m.Spec.HTTPReq, input.url, queryKeys) {
-			continue
+			return nil, false
 		}
 		loaded, err := withResponse(m)
 		if err != nil {
@@ -101,19 +96,48 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 				h.Logger.Warn("pass-through: the recorded response of this mock could not be loaded from the agent's on-disk mock store, so it is skipped; if no other recorded response serves the call, the application gets the default empty 200. Re-run the test set, and if this repeats, report it with this log",
 					zap.String("mock", m.Name), zap.Error(err))
 			}
-			continue
+			return nil, false
 		}
 		if loaded.Spec.HTTPResp == nil {
-			continue
+			return nil, false
 		}
 		// Prefer a 2xx response (a warmup error may also have been recorded
 		// before the first success under recordOne's first-2xx policy).
 		if isSuccessStatus(loaded.Spec.HTTPResp.StatusCode) {
 			if out, err := h.buildMockResponseBytes(loaded); err == nil {
-				return out
+				return out, true
 			}
 		} else if fallback == nil {
 			fallback = loaded
+		}
+		return nil, false
+	}
+	if per, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range per {
+			if out, ok := tryCandidate(m); ok {
+				return out
+			}
+		}
+	}
+	if len(ptWinKeys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, ptWinKeys...) {
+		var foundBytes []byte
+		_ = mergeHTTPGiantChunks(mockDb, ptWinKeys, 2048, func(chunk []*models.Mock) bool {
+			for _, m := range chunk {
+				if out, ok := tryCandidate(m); ok {
+					foundBytes = out
+					return false
+				}
+			}
+			return true
+		})
+		if foundBytes != nil {
+			return foundBytes
+		}
+	} else if sess, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range sess {
+			if out, ok := tryCandidate(m); ok {
+				return out
+			}
 		}
 	}
 	if fallback != nil {

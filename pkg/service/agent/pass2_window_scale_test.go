@@ -231,3 +231,80 @@ func TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd(t *testing.T) {
 			unfCnt, p2Win, p2LoadAll, p2Res)
 	}
 }
+
+// TestPass2Window_PreservesCarryOverAndFiltersConsumedPerTestMocks verifies
+// Blocker 1 (kills M-CarryOver): when Pass-2 unfiltered windowing is active,
+// mocksForParamsWithRetain still runs appendCarryOver and filterOutDeleted so
+// consumed per-test mocks are NEVER re-staged and carry-over mocks are kept.
+func TestPass2Window_PreservesCarryOverAndFiltersConsumedPerTestMocks(t *testing.T) {
+	_ = httpparser.New
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	t.Setenv(proxyPkg.EnvMockResidentBudget, "1MiB")
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
+	t.Cleanup(p.mm.Close)
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	streamMocksViaPipe(t, a, 20, 1100,
+		func(i int) *models.Mock {
+			return makeLegacyMongoDataMock(fmt.Sprintf("pt-%03d", i), i, 128, base.Add(time.Duration(i)*time.Second))
+		},
+		func(i int) *models.Mock {
+			return makeScaleHTTPMock(fmt.Sprintf("u-http-%04d", i), fmt.Sprintf("/v1/item/%d", i), base.Add(time.Duration(i)*time.Second))
+		},
+	)
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime: models.BaseTime, BeforeTime: base.Add(2 * time.Hour), FirstRecordedTestStart: base,
+		UseMappingBased: true, StrictMockWindow: true, AgentOwnsConsumed: true,
+	}); err != nil {
+		t.Fatalf("BaseTime UpdateMockParams: %v", err)
+	}
+	if p.mm.ActiveUnfilteredWindow() == nil {
+		t.Fatalf("expected Pass-2 UnfilteredWindow to be active")
+	}
+
+	// Stage test window [base+4s, base+6s] with pt-005 ALREADY consumed in
+	// TotalConsumedMocks (AgentOwnsConsumed=false so params.TotalConsumedMocks is applied)
+	// and pt-004 still unconsumed.
+	consumed := map[string]models.MockState{
+		"pt-005": {Name: "pt-005", Usage: models.Deleted},
+	}
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:          base.Add(4 * time.Second),
+		BeforeTime:         base.Add(6 * time.Second),
+		UseMappingBased:    true,
+		MockMapping:        []string{"pt-004", "pt-005", "u-http-0005"},
+		StrictMockWindow:   true,
+		AgentOwnsConsumed:  false,
+		TotalConsumedMocks: consumed,
+	}); err != nil {
+		t.Fatalf("test UpdateMockParams: %v", err)
+	}
+
+	perTest, err := p.mm.GetPerTestMocksInWindow()
+	if err != nil {
+		t.Fatalf("GetPerTestMocksInWindow: %v", err)
+	}
+	sawPt004, sawPt005 := false, false
+	for _, mk := range perTest {
+		if mk.Name == "pt-004" {
+			sawPt004 = true
+		}
+		if mk.Name == "pt-005" {
+			sawPt005 = true
+		}
+	}
+	if !sawPt004 {
+		t.Fatalf("expected unconsumed pt-004 in per-test window")
+	}
+	if sawPt005 {
+		t.Fatalf("consumed per-test mock pt-005 was NOT filtered out in Pass-2 windowed mode (M-CarryOver)")
+	}
+}

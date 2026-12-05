@@ -1239,12 +1239,14 @@ func (m *MockManager) GetStatelessMocks(kind models.Kind, key string) (filtered,
 func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, unfiltered []*models.Mock) {
 	if kind == models.DNS {
 		key = strings.ToLower(dns.Fqdn(key))
+		dnsWinKey := "dns\x00" + key
+		var dnsWin *UnfilteredWindow
 		if w := m.activeUnfilteredWindow(); w != nil {
+			dnsWin = w
 			defer w.BeginCall()()
-			_ = w.EnsureCohort(m, models.DNS, "dns\x00"+key)
+			_ = w.EnsureCohort(m, models.DNS, dnsWinKey)
 		}
 		m.treesMu.RLock()
-		defer m.treesMu.RUnlock()
 		if km, ok := m.statelessFiltered[kind]; ok {
 			if list := km[key]; len(list) > 0 {
 				filtered = append([]*models.Mock(nil), list...)
@@ -1253,6 +1255,19 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 		if km, ok := m.statelessUnfiltered[kind]; ok {
 			if list := km[key]; len(list) > 0 {
 				unfiltered = append([]*models.Mock(nil), list...)
+			}
+		}
+		m.treesMu.RUnlock()
+		if dnsWin != nil && dnsWin.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
+			var offDNS []*models.Mock
+			_ = dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 256, func(chunk []*models.Mock) bool {
+				offDNS = append(offDNS, chunk...)
+				// DNS mocks are stateless answers; one canonical chunk suffices
+				// when a single hostname has >4096 recordings.
+				return len(offDNS) < 256
+			})
+			if len(offDNS) > 0 {
+				unfiltered = mergeCanonicalMocks(unfiltered, offDNS)
 			}
 		}
 		return
@@ -2420,9 +2435,17 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 
 func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup, applyMapping bool, mockMapping []string) error {
 	unfWin := m.activeUnfilteredWindow()
-	windowedSlide := unfWin != nil && !scope && !start.Equal(models.BaseTime) && !m.boundaryPending && (retainUnfiltered || len(unfiltered) == 0)
-	windowedInitial := unfWin != nil && !scope && start.Equal(models.BaseTime) && !retainUnfiltered && len(unfiltered) == 0
-	windowedRearmKeep := unfWin != nil && !scope && start.Equal(models.BaseTime) && retainUnfiltered && m.unfilteredStaged.Load()
+	// Blocker 3 (LoadGen refresh mid-set): if a brand-new UnfilteredWindow was
+	// installed that has never published its trees onto MockManager, perform a
+	// full initial rebuild for this window+mapping so zero mocks from the prior
+	// window remain orphaned in m.unfiltered / m.unfilteredByKind.
+	freshWinReplace := unfWin != nil && !scope && !unfWin.published.Load()
+	windowedSlide := unfWin != nil && !scope && !freshWinReplace && !start.Equal(models.BaseTime) && !m.boundaryPending && (retainUnfiltered || len(unfiltered) == 0)
+	windowedInitial := unfWin != nil && !scope && (freshWinReplace || (start.Equal(models.BaseTime) && !retainUnfiltered && len(unfiltered) == 0))
+	windowedRearmKeep := unfWin != nil && !scope && !freshWinReplace && start.Equal(models.BaseTime) && retainUnfiltered && m.unfilteredStaged.Load()
+	if freshWinReplace {
+		retainUnfiltered = false
+	}
 
 	if retainUnfiltered && !windowedSlide && !windowedRearmKeep && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
 		return agent.ErrUnfilteredNotRetained
@@ -2557,7 +2580,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	var windowedInitialItems []IndexedMock
 	if windowedInitial {
 		var err error
-		windowedInitialItems, err = unfWin.buildInitialResident(gen, &readThroughIn, &m.readThrough.memo)
+		windowedInitialItems, err = unfWin.buildInitialResident(gen, applyMapping, mockMapping, start, end, &readThroughIn, &m.readThrough.memo)
 		if err != nil {
 			return err
 		}
@@ -4630,6 +4653,57 @@ func (m *MockManager) EnsureWindowCohort(kind models.Kind, keys ...string) error
 		return w.EnsureCohort(m, kind, keys...)
 	}
 	return nil
+}
+
+// HasDeferredGiantCohort implements integrations.WindowBackstop.
+func (m *MockManager) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.HasDeferredGiantCohort(kind, keys...)
+	}
+	return false
+}
+
+// FilterWindowChunk implements integrations.WindowChunkFilter.
+func (m *MockManager) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	if v := m.exactView(); v != nil {
+		return v.withLearned(v.unspent(chunk))
+	}
+	return chunk
+}
+
+// mergeCanonicalMocks merges two slices of mocks in strict canonical
+// (SortOrder, ID) order without duplicates.
+func mergeCanonicalMocks(a, b []*models.Mock) []*models.Mock {
+	out := make([]*models.Mock, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, mk := range a {
+		if mk == nil {
+			continue
+		}
+		if mk.Name != "" {
+			if _, dup := seen[mk.Name]; dup {
+				continue
+			}
+			seen[mk.Name] = struct{}{}
+		}
+		out = append(out, mk)
+	}
+	for _, mk := range b {
+		if mk == nil {
+			continue
+		}
+		if mk.Name != "" {
+			if _, dup := seen[mk.Name]; dup {
+				continue
+			}
+			seen[mk.Name] = struct{}{}
+		}
+		out = append(out, mk)
+	}
+	slices.SortFunc(out, func(x, y *models.Mock) int {
+		return customComparator(x.TestModeInfo, y.TestModeInfo)
+	})
+	return out
 }
 
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop (Nit-3).

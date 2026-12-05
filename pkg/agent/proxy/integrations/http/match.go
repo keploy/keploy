@@ -605,11 +605,48 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// pool read until the consume settles or misses.
 	defer integrations.BeginWindowCall(mockDb)()
 
-	// N2 / H3 / H4 / H6 / H7 / H14: admit the full coarse idKey(method, path)
-	// cohort (or auto-pin HTTP/1 when urlNoise is active) before ANY HTTP pass
-	// (strictIndexed, keyedExactBody, keyedLaxRead, keyedStrictRead, cursorPick).
-	if _, err := h.ensureHTTPWindowCohort(ctx, mockDb, input, urlNoise); err != nil {
+	// N2 / H3 / H4 / H6 / H7 / H14: admit the full exact pathKey + coarse
+	// idKey(method, path) cohort (or auto-pin HTTP/1 when urlNoise is active)
+	// before ANY HTTP pass (strictIndexed, keyedExactBody, keyedLaxRead,
+	// keyedStrictRead, cursorPick).
+	httpWinKeys, err := h.ensureHTTPWindowCohort(ctx, mockDb, input, urlNoise)
+	if err != nil {
 		return false, nil, nil, err
+	}
+	// Nit-3 giant-cohort streaming: when any HTTP cohort for input exceeds
+	// giantCohortThreshold (>4096), stream resident+off-heap mocks in exact
+	// canonical (SortOrder, ID) chunks so earlier off-heap twins precede later
+	// in-band twins and ONLY the single served winner is admitted.
+	if len(httpWinKeys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, httpWinKeys...) {
+		var (
+			matched  bool
+			served   *models.Mock
+			lastDiag *matchDiag
+			matchErr error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, httpWinKeys, 2048, func(chunk []*models.Mock) bool {
+			cdb := &giantChunkMockDb{MockMemDb: mockDb, chunk: chunk}
+			ok, mk, diag, cErr := h.matchCascade(ctx, how, input, cdb, nil, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+			if cErr != nil {
+				matchErr = cErr
+				return false
+			}
+			if ok && mk != nil {
+				matched = true
+				served = mk
+				return false
+			}
+			if diag != nil {
+				lastDiag = diag
+			}
+			return true
+		}); sErr != nil {
+			return false, nil, nil, sErr
+		}
+		if matchErr != nil {
+			return false, nil, nil, matchErr
+		}
+		return matched, served, lastDiag, nil
 	}
 
 	// Mock-noise engine for this match, built from HTTP's own adapter so it is

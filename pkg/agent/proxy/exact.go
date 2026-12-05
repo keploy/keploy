@@ -1306,7 +1306,8 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		return "", true
 	}
 	m.treesMu.RLock()
-	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
+	unfTree := m.unfiltered
+	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
 	found, restaged := "", false
 	seen := map[string]bool{}
@@ -1356,7 +1357,7 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 		if found != "" || restaged {
 			break
 		}
-		if t == m.unfiltered && unfWin != nil {
+		if t == unfTree && unfWin != nil {
 			_ = unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
 				if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
 					return true
@@ -1571,16 +1572,17 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 	next, stopped := 0, false
 	unfWin := m.activeUnfilteredWindow()
 	var (
-		offChunk   []OffHeapEntryMeta
-		offChunkI  int
-		offNextPos int
-		offDone    = unfWin == nil
-		offCutNano = t.UnixNano()
-		offResIdxs map[uint32]struct{}
-		offDel     map[string]struct{}
-		offCur     OffHeapEntryMeta
-		offHasCur  bool
-		offErr     error
+		offChunk    []OffHeapEntryMeta
+		offChunkI   int
+		offNextPos  int
+		offDone     = unfWin == nil
+		offCutNano  = t.UnixNano()
+		offResIdxs  map[uint32]struct{}
+		offDel      map[string]struct{}
+		offReplaced map[string]bool
+		offCur      OffHeapEntryMeta
+		offHasCur   bool
+		offErr      error
 	)
 	if unfWin != nil {
 		unfWin.mu.Lock()
@@ -1592,6 +1594,12 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 		for name, ov := range unfWin.overlay {
 			if ov.deleted {
 				offDel[name] = struct{}{}
+			}
+		}
+		if len(unfWin.replacedNames) > 0 {
+			offReplaced = make(map[string]bool, len(unfWin.replacedNames))
+			for k, v := range unfWin.replacedNames {
+				offReplaced[k] = v
 			}
 		}
 		unfWin.mu.Unlock()
@@ -1626,7 +1634,7 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 			if _, isRes := offResIdxs[uint32(meta.GlobalIdx)]; isRes {
 				continue
 			}
-			if unfWin.replacedNames[meta.Name] {
+			if offReplaced[meta.Name] {
 				continue
 			}
 			if _, del := offDel[meta.Name]; del {
@@ -1751,14 +1759,19 @@ var _ integrations.StagedReader = (*MockManager)(nil)
 // exactly a recording is told so however many calls are.
 func (m *MockManager) RangeStagedRecordings(kind models.Kind, keys []string, visit func(*models.Mock) bool) error {
 	m.treesMu.RLock()
-	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
+	unfTree := m.unfiltered
+	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
 	seen := map[string]bool{}
+	var narrowKeys []string
+	if len(keys) > 0 && models.HasRequestKeys(kind) {
+		narrowKeys = keys
+	}
 	unfWin := m.activeUnfilteredWindow()
 	for _, t := range trees {
-		if t == m.unfiltered && unfWin != nil {
+		if t == unfTree && unfWin != nil {
 			stopped := false
-			err := unfWin.walkMergedUnfiltered(m, t, kind, nil, func(name string) bool {
+			err := unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
 				return seen[name]
 			}, func(mk *models.Mock) bool {
 				if mk == nil || mk.Kind != kind || seen[mk.Name] {

@@ -2169,6 +2169,68 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	}, true, nil
 }
 
+// SortedPreSetMeta returns metadata for all entries carrying a non-zero
+// pre-set TestModeInfo.SortOrder, sorted in exact tree order
+// ({PreSetSortOrder, GlobalIdx}), together with the set of their globalIdxs.
+// Returns (nil, nil, nil) in O(1) when no entry carries a pre-set SortOrder.
+func (d *DiskMocks) SortedPreSetMeta() ([]OffHeapEntryMeta, map[uint32]struct{}, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.compact == nil || len(d.compact.preSetSortOrders) == 0 {
+		return nil, nil, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return nil, nil, err
+		}
+	}
+	want := len(d.compact.preSetSortOrders)
+	out := make([]OffHeapEntryMeta, 0, want)
+	idxSet := make(map[uint32]struct{}, want)
+	for pos := 0; pos < d.compact.totalCount && len(out) < want; pos += 512 {
+		end := pos + 512
+		if end > d.compact.totalCount {
+			end = d.compact.totalCount
+		}
+		items, err := d.compact.globalRangeEntriesWithIdx(pos, end)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, ie := range items {
+			ps, ok := d.compact.preSetSortOrders[ie.de.off]
+			if !ok || ps == 0 {
+				continue
+			}
+			var kind models.Kind
+			if int(ie.ce.kindID) < len(d.compact.kinds) {
+				kind = d.compact.kinds[ie.ce.kindID]
+			}
+			out = append(out, OffHeapEntryMeta{
+				GlobalIdx:       ie.globalIdx,
+				Name:            ie.name,
+				Kind:            kind,
+				ReqTsNano:       ie.ce.reqTsNano,
+				PreSetSortOrder: ps,
+				de:              ie.de,
+			})
+			idxSet[uint32(ie.globalIdx)] = struct{}{}
+		}
+	}
+	slices.SortFunc(out, func(a, b OffHeapEntryMeta) int {
+		if a.PreSetSortOrder != b.PreSetSortOrder {
+			if a.PreSetSortOrder < b.PreSetSortOrder {
+				return -1
+			}
+			return 1
+		}
+		return a.GlobalIdx - b.GlobalIdx
+	})
+	return out, idxSet, nil
+}
+
 // WindowKeySummary returns the exact count and canonical [min, max] globalIdx
 // bounds for a window backstop key in O(log bucket) time without decoding any
 // mocks. Requires SetIndexBudget.

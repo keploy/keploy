@@ -625,12 +625,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// Pass-2 unfiltered window backstop: admit any off-heap cohort for this
 	// command's {Q, QM, QS} or {E, EM, ES} keys before Pass-1/Pass-2 reads.
 	var mysqlWinKeys []string
+	var giantMySQL bool
 	if integrations.WindowKindActive(mockDb, models.MySQL) {
 		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
 		if len(mysqlWinKeys) > 0 {
 			if err := integrations.EnsureWindowCohort(mockDb, models.MySQL, mysqlWinKeys...); err != nil {
 				return nil, false, nil, err
 			}
+			giantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys...)
 		}
 	}
 
@@ -902,7 +904,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// pass has read the per-test and connection tiers, they are kept in
 	// perTestTier / connectionTier (tiersRead) and only the session tier is
 	// read again.
-	var pool, perTestTier, connectionTier, windowCandidates []*models.Mock
+	var pool, perTestTier, sessionTier, connectionTier, windowCandidates []*models.Mock
 	tiersRead := false
 
 	// fetchTiers reads the three pools the scan merges. sessionOf is the
@@ -1012,6 +1014,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return err
 		}
 		tiersRead = true // recordedQuery reads these tiers, not a second snapshot
+		sessionTier = sessionMocks
 		pool = merge(perTestTier, sessionMocks, connectionTier)
 		// An empty pool is no error: it is loaded (non-nil, so never read
 		// again for this command), the scan below finds no candidate, and the
@@ -1143,7 +1146,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
-	if opts.fullScan {
+	if opts.fullScan || giantMySQL {
 		keyReader = nil
 	}
 	windowPass := !opts.fullScan && windowActive &&
@@ -1186,22 +1189,55 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	var walkErr error
 	var candidates iter.Seq[*models.Mock]
 	fullPoolCandidates := func() iter.Seq[*models.Mock] {
-		if len(mysqlWinKeys) > 0 && integrations.WindowKindActive(mockDb, models.MySQL) {
+		if giantMySQL {
 			return func(yield func(*models.Mock) bool) {
-				for _, mk := range pool {
+				for _, mk := range perTestTier {
 					if !yield(mk) {
 						return
 					}
 				}
+				si := 0
+				stopped := false
+				orderLess := func(a, b *models.Mock) bool {
+					if a == nil || b == nil {
+						return a != nil
+					}
+					if a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+						return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+					}
+					return a.TestModeInfo.ID < b.TestModeInfo.ID
+				}
 				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
-					for _, mk := range chunk {
-						if !yield(mk) {
+					for _, om := range chunk {
+						for si < len(sessionTier) && orderLess(sessionTier[si], om) {
+							if !yield(sessionTier[si]) {
+								stopped = true
+								return false
+							}
+							si++
+						}
+						if !yield(om) {
+							stopped = true
 							return false
 						}
 					}
 					return true
 				}); err != nil {
 					walkErr = err
+					return
+				}
+				if stopped {
+					return
+				}
+				for ; si < len(sessionTier); si++ {
+					if !yield(sessionTier[si]) {
+						return
+					}
+				}
+				for _, mk := range connectionTier {
+					if !yield(mk) {
+						return
+					}
 				}
 			}
 		}
