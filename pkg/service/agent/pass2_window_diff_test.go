@@ -673,3 +673,84 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 		}
 	}
 }
+
+// TestPass2Window_GiantMySQLTimestampModeOrder verifies that a giant MySQL
+// cohort (>4096) in an unmapped timestamp-mode Pass-2 test serves an off-heap
+// filtered-partition mock (half-timed ResTimestampMock=0 at GlobalIdx 4199)
+// ahead of earlier unfiltered-partition mocks, matching KEPLOY_MOCK_WINDOW=off
+// in both KEPLOY_PROVEN modes.
+func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	const total = 4200
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	first := base.Add(10 * time.Second)
+	const q = "SELECT v FROM giant_ts WHERE x = 1"
+
+	runArm := func(t *testing.T, mode, winEnv, budgetEnv string) (bool, string, bool) {
+		t.Helper()
+		t.Setenv(provenswitch.Env, mode)
+		t.Setenv(proxyPkg.EnvMockWindow, winEnv)
+		t.Setenv(proxyPkg.EnvMockResidentBudget, budgetEnv)
+
+		ctx := context.Background()
+		p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
+		t.Cleanup(p.mm.Close)
+		cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+		a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+		t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+		unf := make([]*models.Mock, 0, total+1)
+		unf = append(unf, diffTestMySQLHandshakeMock(base.Add(500*time.Millisecond)))
+		for j := 0; j < total; j++ {
+			ts := first.Add(time.Duration(j) * 10 * time.Second)
+			name := fmt.Sprintf("gmy-%04d", j)
+			mk := diffTestMySQLMock(name, q, ts, models.Lifetime(0), 0)
+			if j == total-1 {
+				mk.Name = "gmy-4199-untimed"
+				mk.Spec.MySQLResponses[0].PacketBundle.Message.(*mysql.OKPacket).Info = mk.Name
+				mk.Spec.MySQLResponses[0].Payload = mk.Name
+				mk.Spec.ResTimestampMock = time.Time{} // half-timed -> filteredPartition=true
+			}
+			unf = append(unf, mk)
+		}
+		streamMocksViaPipe(t, a, 0, len(unf), func(int) *models.Mock { return nil }, func(i int) *models.Mock { return unf[i] })
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime: models.BaseTime, BeforeTime: first.Add(14 * time.Hour), FirstRecordedTestStart: first,
+			UseMappingBased: true, StrictMockWindow: true, AgentOwnsConsumed: true,
+		}); err != nil {
+			t.Fatalf("base stage: %v", err)
+		}
+		// Unmapped timestamp-mode test in the gap [first+3s, first+5s] between
+		// j=0 and j=1 so no timed mock is in-window and gmy-4199-untimed is off-heap.
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime: first.Add(3 * time.Second), BeforeTime: first.Add(5 * time.Second),
+			UseMappingBased: true, MockMapping: nil, StrictMockWindow: true, AgentOwnsConsumed: true,
+		}); err != nil {
+			t.Fatalf("test stage: %v", err)
+		}
+		winActive := p.mm.ActiveUnfilteredWindow() != nil
+		conn := openDiffMySQLConn(t, p.mm)
+		defer conn.close()
+		ok, name, _ := conn.query(q)
+		return ok, name, winActive
+	}
+
+	for _, mode := range []string{"", "1"} {
+		t.Run(fmt.Sprintf("PROVEN=%s", mode), func(t *testing.T) {
+			offOK, offName, offWin := runArm(t, mode, "off", "")
+			winOK, winName, winActive := runArm(t, mode, "", "1MiB")
+			if offWin {
+				t.Fatal("window unexpectedly active with KEPLOY_MOCK_WINDOW=off")
+			}
+			if !winActive {
+				t.Fatal("expected Pass-2 window active under 1MiB budget")
+			}
+			if !offOK || !winOK || offName != "gmy-4199-untimed" || winName != offName {
+				t.Fatalf("giant MySQL timestamp order mismatch: off=(%v,%q) win=(%v,%q)", offOK, offName, winOK, winName)
+			}
+		})
+	}
+}

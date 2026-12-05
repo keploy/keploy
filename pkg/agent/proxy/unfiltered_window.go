@@ -519,6 +519,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 		if im.Mock == nil || w.replacedNames[im.Mock.Name] {
 			continue
 		}
+		w.pinnedIdxs[uint32(im.GlobalIdx)] = struct{}{}
 		if _, dup := protectedSeen[im.GlobalIdx]; !dup {
 			protectedSeen[im.GlobalIdx] = struct{}{}
 			pinnedBytes += estimateDecodedMockBytes(im.Mock)
@@ -1525,32 +1526,55 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 		return nil
 	}
 	setGen := m.setGen.Load()
-	for pos := 0; pos < len(offIdxs); pos += chunkSize {
-		end := pos + chunkSize
-		if end > len(offIdxs) {
-			end = len(offIdxs)
-		}
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(offIdxs[pos:end])
-		if err != nil {
-			return err
-		}
-		chunk := make([]*models.Mock, 0, len(decoded))
-		w.mu.Lock()
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
-				continue
+	streamPass := func(filterPass int) (stopped bool, err error) {
+		for pos := 0; pos < len(offIdxs); pos += chunkSize {
+			end := pos + chunkSize
+			if end > len(offIdxs) {
+				end = len(offIdxs)
 			}
-			mk, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, true)
-			if ok {
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(offIdxs[pos:end])
+			if err != nil {
+				return false, err
+			}
+			chunk := make([]*models.Mock, 0, len(decoded))
+			w.mu.Lock()
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+					continue
+				}
+				mk, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, true)
+				if !ok {
+					continue
+				}
+				if filterPass == 1 && mk.TestModeInfo.SortOrder >= 0 {
+					continue
+				}
+				if filterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
+					continue
+				}
 				chunk = append(chunk, mk)
 			}
+			w.mu.Unlock()
+			if len(chunk) > 0 && !visit(chunk) {
+				return true, nil
+			}
 		}
-		w.mu.Unlock()
-		if len(chunk) > 0 && !visit(chunk) {
-			return nil
-		}
+		return false, nil
 	}
-	return nil
+	if applyMapping {
+		_, err := streamPass(0)
+		return err
+	}
+	// In timestamp mode, filtered-partition mocks carry negative SortOrder
+	// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
+	// Stream in two O(chunkSize) passes so callers (MySQL giant-cohort merge,
+	// DNS giant-cohort cap) observe exact canonical (SortOrder, ID) order.
+	stopped, err := streamPass(1)
+	if err != nil || stopped {
+		return err
+	}
+	_, err = streamPass(2)
+	return err
 }
 
 // AdmitServedMock inserts ONE served mock (selected from a transient
@@ -1580,12 +1604,13 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	est := estimateDecodedMockBytes(mk)
 	mk.MarkPooled()
 	w.resident[ug] = windowResidentRec{
-		globalIdx: ug,
-		name:      mk.Name,
-		kind:      mk.Kind,
-		key:       mk.TestModeInfo,
-		estBytes:  est,
-		isPinned:  isPin,
+		globalIdx:       ug,
+		name:            mk.Name,
+		kind:            mk.Kind,
+		key:             mk.TestModeInfo,
+		preSetSortOrder: meta.PreSetSortOrder,
+		estBytes:        est,
+		isPinned:        isPin,
 	}
 	if mk.Name != "" {
 		w.residentByName[mk.Name] = ug
@@ -1686,7 +1711,14 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	var newDNS []*models.Mock
 	for _, im := range allKind {
 		ug := uint32(im.GlobalIdx)
-		if _, already := w.resident[ug]; already {
+		if im.Mock != nil && !w.replacedNames[im.Mock.Name] {
+			w.pinnedIdxs[ug] = struct{}{}
+		}
+		if rec, already := w.resident[ug]; already {
+			if !rec.isPinned {
+				rec.isPinned = true
+				w.resident[ug] = rec
+			}
 			continue
 		}
 		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, true)
@@ -2052,11 +2084,134 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		return models.TestModeInfo{SortOrder: s, ID: meta.GlobalIdx}
 	}
 
+	ri, pi := 0, 0
+	if !applyMapping {
+		// In timestamp mode, filtered-partition mocks carry negative SortOrder
+		// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
+		// Phase 1 streams off-heap filtered-partition entries in ascending
+		// GlobalIdx (= ascending negative SortOrder) merged against resident
+		// filtered-partition entries (res[ri].key.SortOrder < 0) in O(1) RAM.
+		p1Cur := &offCursor{keyed: cur.keyed, idxs: cur.idxs}
+		nextOffP1 := func() (OffHeapEntryMeta, bool, error) {
+			for {
+				if p1Cur.keyed {
+					if p1Cur.idxPos >= len(p1Cur.idxs) {
+						p1Cur.done = true
+						return OffHeapEntryMeta{}, false, nil
+					}
+					g := int(p1Cur.idxs[p1Cur.idxPos])
+					p1Cur.idxPos++
+					if _, isPS := preSetIdxs[uint32(g)]; isPS {
+						continue
+					}
+					if _, isRes := resIdxs[uint32(g)]; isRes {
+						continue
+					}
+					meta, ok, err := w.store.LookupEntryMetaAt(g)
+					if err != nil || !ok {
+						if err != nil {
+							return OffHeapEntryMeta{}, false, err
+						}
+						continue
+					}
+					if kind != "" && meta.Kind != kind {
+						continue
+					}
+					if replacedSnap[meta.Name] {
+						continue
+					}
+					if _, del := deletedNames[meta.Name]; del {
+						continue
+					}
+					if _, inRes := resNames[meta.Name]; inRes {
+						continue
+					}
+					return meta, true, nil
+				}
+				for p1Cur.cPos >= len(p1Cur.chunk) {
+					ch, err := w.store.ReadOffHeapChunk(p1Cur.nextPos, 256)
+					if err != nil {
+						return OffHeapEntryMeta{}, false, err
+					}
+					if len(ch) == 0 {
+						p1Cur.done = true
+						return OffHeapEntryMeta{}, false, nil
+					}
+					p1Cur.nextPos += len(ch)
+					p1Cur.chunk = ch
+					p1Cur.cPos = 0
+				}
+				meta := p1Cur.chunk[p1Cur.cPos]
+				p1Cur.cPos++
+				if _, isPS := preSetIdxs[uint32(meta.GlobalIdx)]; isPS {
+					continue
+				}
+				if kind != "" && meta.Kind != kind {
+					continue
+				}
+				if _, isRes := resIdxs[uint32(meta.GlobalIdx)]; isRes {
+					continue
+				}
+				if replacedSnap[meta.Name] {
+					continue
+				}
+				if _, del := deletedNames[meta.Name]; del {
+					continue
+				}
+				if _, inRes := resNames[meta.Name]; inRes {
+					continue
+				}
+				return meta, true, nil
+			}
+		}
+		for {
+			meta, has, err := nextOffP1()
+			if err != nil {
+				return err
+			}
+			if !has {
+				break
+			}
+			if cheapSkip != nil && cheapSkip(meta.Name) {
+				continue
+			}
+			mk, err := w.store.DecodeOffHeapMeta(meta)
+			if err != nil {
+				return err
+			}
+			if mk == nil {
+				continue
+			}
+			if !w.stampKeyAndFilterLocked(mk, meta.GlobalIdx, meta.PreSetSortOrder, setGen, false, nil, tsStart, tsEnd, tsFirstStart) {
+				continue
+			}
+			if mk.TestModeInfo.SortOrder >= 0 {
+				continue
+			}
+			for ri < len(res) && res[ri].key.SortOrder < 0 && customComparator(res[ri].key, mk.TestModeInfo) <= 0 {
+				rmk := res[ri].mk
+				ri++
+				if !visit(rmk) {
+					return nil
+				}
+			}
+			if !visit(mk) {
+				return nil
+			}
+		}
+		for ri < len(res) && res[ri].key.SortOrder < 0 {
+			rmk := res[ri].mk
+			ri++
+			if !visit(rmk) {
+				return nil
+			}
+		}
+	}
+
 	offMeta, hasOff, err := nextOff()
 	if err != nil {
 		return err
 	}
-	ri, pi := 0, 0
 	for ri < len(res) || hasOff || pi < len(preSetOff) {
 		// Pick the next off-heap candidate between the strictly ascending
 		// default-{g+1, g} stream and the sorted preSetSortOrder slice.
@@ -2120,6 +2275,9 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			continue
 		}
 		if !w.stampKeyAndFilterLocked(mk, curMeta.GlobalIdx, curMeta.PreSetSortOrder, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart) {
+			continue
+		}
+		if !applyMapping && !usePreSet && mk.TestModeInfo.SortOrder < 0 {
 			continue
 		}
 		if !visit(mk) {

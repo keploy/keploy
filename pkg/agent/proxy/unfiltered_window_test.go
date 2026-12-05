@@ -1407,3 +1407,336 @@ func TestUnfilteredWindow_TimestampMode_StampingOrderingAndRearmError(t *testing
 		t.Fatal("expected RearmAppStart to return error when windowed spill store is closed, got nil")
 	}
 }
+
+// TestUnfilteredWindow_TimestampEdgeCases_PinKindGiantDNSWalkAndAdmitPreSet
+// verifies four timestamp-mode invariants under Pass-2 windowing:
+//  1. PinKind records all kind globalIdxs in pinnedIdxs so mocks excluded during
+//     a timestamp-mode test (e.g. Res < Req or stated per-test out-of-window) are
+//     cleanly reloaded on subsequent mapped tests (both when PinKind ran before
+//     and when PinKind ran during the timestamp test);
+//  2. Giant DNS cohorts (>4096) in timestamp mode stream filtered-partition
+//     mocks ahead of unfiltered-partition mocks before applying the per-qtype cap;
+//  3. walkMergedUnfiltered (RangeStagedRecordings) in timestamp mode merges
+//     off-heap filtered-partition entries ahead of unfiltered entries;
+//  4. AdmitServedMock preserves meta.PreSetSortOrder across timestamp restamps.
+func TestUnfilteredWindow_TimestampEdgeCases_PinKindGiantDNSWalkAndAdmitPreSet(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	first := base.Add(10 * time.Second)
+
+	// (1) PinKind across mapped -> timestamp -> mapped (and PinKind during timestamp).
+	t.Run("PinKindReloadAfterTimestampExclusion", func(t *testing.T) {
+		for _, pinDuringTS := range []bool{false, true} {
+			var mocks []*models.Mock
+			for j := 0; j < 200; j++ {
+				ts := first.Add(time.Duration(j) * time.Second)
+				mocks = append(mocks, &models.Mock{
+					Version: models.GetVersion(),
+					Name:    fmt.Sprintf("http-%03d", j),
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"type": "mocks"},
+						HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://api.local/p/%d", j)},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+					},
+				})
+			}
+			// Skewed mock (Res < Req -> ruleAnsweredBeforeAsked -> excluded in timestamp mode).
+			skewTs := first.Add(250 * time.Second)
+			mocks = append(mocks, &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "http-skew",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://api.local/skew"},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "skew"},
+					ReqTimestampMock: skewTs,
+					ResTimestampMock: skewTs.Add(-5 * time.Millisecond),
+				},
+			})
+			// Stated per-test mock outside window -> ruleOutOfWindow -> excluded in timestamp mode.
+			ptTs := first.Add(260 * time.Second)
+			mocks = append(mocks, &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "http-stated-pt",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                     "mocks",
+						models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://api.local/pt"},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "pt"},
+					ReqTimestampMock: ptTs,
+					ResTimestampMock: ptTs.Add(time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+			})
+
+			disk, err := NewDiskMocks(zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewDiskMocks: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(1 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range mocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add(%s): %v", m.Name, err)
+				}
+			}
+			disk.Finalize()
+
+			win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewUnfilteredWindow: %v", err)
+			}
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SeedStartupCutoff(first)
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(time.Hour))
+
+			// T0 mapped.
+			mm.SetFilteredMocksWithMappingWindow(nil, []string{"http-000"}, first, first.Add(2*time.Second))
+			if !pinDuringTS {
+				if err := win.PinKind(mm, models.HTTP, "urlNoise"); err != nil {
+					t.Fatalf("PinKind before ts: %v", err)
+				}
+			}
+			// T1 unmapped timestamp mode (excludes http-skew and http-stated-pt).
+			if !mm.SetFilteredMocksWithWindow(nil, first.Add(10*time.Second), first.Add(12*time.Second)) {
+				t.Fatal("SetFilteredMocksWithWindow T1 failed")
+			}
+			if pinDuringTS {
+				if err := win.PinKind(mm, models.HTTP, "urlNoise"); err != nil {
+					t.Fatalf("PinKind during ts: %v", err)
+				}
+			}
+			// T2 mapped: both http-skew and http-stated-pt MUST be reloaded!
+			mm.SetFilteredMocksWithMappingWindow(nil, []string{"http-001"}, first.Add(20*time.Second), first.Add(22*time.Second))
+			got, err := mm.GetUnFilteredMocksByKind(models.HTTP)
+			if err != nil {
+				t.Fatalf("GetUnFilteredMocksByKind: %v", err)
+			}
+			hasSkew, hasPT := false, false
+			for _, m := range got {
+				if m.Name == "http-skew" {
+					hasSkew = true
+				}
+				if m.Name == "http-stated-pt" {
+					hasPT = true
+				}
+			}
+			if !hasSkew || !hasPT {
+				t.Fatalf("pinDuringTS=%v: missing reloaded pinned mocks after timestamp exclusion: skew=%v pt=%v", pinDuringTS, hasSkew, hasPT)
+			}
+		}
+	})
+
+	// (2) Giant DNS (>4096) in timestamp mode puts off-heap untimed (filtered-partition) mock first.
+	t.Run("GiantDNSTimestampOrder", func(t *testing.T) {
+		const total = 4200
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(4 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for j := 0; j < total; j++ {
+			ts := first.Add(time.Duration(j) * 10 * time.Second)
+			resTs := ts.Add(time.Millisecond)
+			name := fmt.Sprintf("dns-%04d", j)
+			if j == total-1 {
+				name = fmt.Sprintf("dns-%04d-untimed", j)
+				resTs = time.Time{} // half-timed -> ruleUntimed -> filteredPartition=true
+			}
+			if err := disk.Add(&models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.DNS,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					DNSReq:           &models.DNSReq{Name: "giant-ts.local.", Qtype: dns.TypeA},
+					DNSResp:          &models.DNSResp{Rcode: dns.RcodeSuccess, Answers: []string{"giant-ts.local. 60 IN A 10.2.0.1"}},
+					ReqTimestampMock: ts,
+					ResTimestampMock: resTs,
+				},
+			}); err != nil {
+				t.Fatalf("disk.Add(%d): %v", j, err)
+			}
+		}
+		disk.Finalize()
+
+		win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(first)
+		mm.SetUnfilteredWindow(win)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(14*time.Hour))
+		// Place the unmapped test window in the gap [first+3s, first+5s] between
+		// j=0 and j=1 so no timed mock is in-window and dns-4199-untimed is off-heap.
+		if !mm.SetFilteredMocksWithWindow(nil, first.Add(3*time.Second), first.Add(5*time.Second)) {
+			t.Fatal("SetFilteredMocksWithWindow failed")
+		}
+		_, unf, err := mm.GetStatelessMocksWithErr(models.DNS, "giant-ts.local.")
+		if err != nil {
+			t.Fatalf("GetStatelessMocksWithErr: %v", err)
+		}
+		if len(unf) == 0 || unf[0].Name != "dns-4199-untimed" || !unf[0].TestModeInfo.IsFiltered {
+			head := "<empty>"
+			if len(unf) > 0 {
+				head = fmt.Sprintf("%s(flt=%v)", unf[0].Name, unf[0].TestModeInfo.IsFiltered)
+			}
+			t.Fatalf("giant DNS timestamp head = %s, want dns-4199-untimed(flt=true)", head)
+		}
+	})
+
+	// (3) walkMergedUnfiltered (RangeStagedRecordings) in timestamp mode visits
+	// off-heap filtered-partition mock ahead of earlier unfiltered mock.
+	t.Run("WalkMergedUnfilteredTimestampOrder", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(1 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for j := 0; j < 250; j++ {
+			ts := first.Add(time.Duration(j) * time.Second)
+			resTs := ts.Add(time.Millisecond)
+			name := fmt.Sprintf("h-%03d", j)
+			if j == 200 {
+				name = "h-200-untimed"
+				resTs = time.Time{} // half-timed -> filteredPartition=true, off-heap when window is at +10s
+			}
+			if err := disk.Add(&models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://api.local/w/%d", j)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("x", 2048)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: resTs,
+				},
+			}); err != nil {
+				t.Fatalf("disk.Add(%d): %v", j, err)
+			}
+		}
+		disk.Finalize()
+
+		win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(first)
+		mm.SetUnfilteredWindow(win)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(time.Hour))
+		if !mm.SetFilteredMocksWithWindow(nil, first.Add(10*time.Second), first.Add(12*time.Second)) {
+			t.Fatal("SetFilteredMocksWithWindow failed")
+		}
+		// Pick the first mock from {h-000, h-200-untimed} visited by RangeStagedRecordings.
+		firstSeen := ""
+		if err := mm.RangeStagedRecordings(models.HTTP, nil, func(mk *models.Mock) bool {
+			if mk.Name == "h-000" || mk.Name == "h-200-untimed" {
+				firstSeen = mk.Name
+				return false
+			}
+			return true
+		}); err != nil {
+			t.Fatalf("RangeStagedRecordings: %v", err)
+		}
+		if firstSeen != "h-200-untimed" {
+			t.Fatalf("RangeStagedRecordings firstSeen = %q, want h-200-untimed", firstSeen)
+		}
+	})
+
+	// (4) AdmitServedMock preserves meta.PreSetSortOrder across timestamp restamps.
+	t.Run("AdmitServedMockPreservesPreSetSortOrder", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(1 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for j := 0; j < 200; j++ {
+			ts := first.Add(time.Duration(j) * time.Second)
+			mk := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("ps-%03d", j),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://api.local/ps/%d", j)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("y", 2048)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+			if j == 199 {
+				mk.TestModeInfo.SortOrder = 777777
+			}
+			if err := disk.Add(mk); err != nil {
+				t.Fatalf("disk.Add(%d): %v", j, err)
+			}
+		}
+		disk.Finalize()
+
+		win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SeedStartupCutoff(first)
+		mm.SetUnfilteredWindow(win)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(time.Hour))
+		mm.SetFilteredMocksWithMappingWindow(nil, []string{"ps-000"}, first, first.Add(2*time.Second))
+
+		// Admit off-heap ps-199 via AdmitServedMock, then transition to timestamp mode
+		// whose window contains ps-199; pre-set SortOrder 777777 MUST be preserved!
+		loaded, err := disk.LoadGlobalIdxsWithIdx([]uint32{199})
+		if err != nil || len(loaded) != 1 {
+			t.Fatalf("LoadGlobalIdxsWithIdx(199): len=%d err=%v", len(loaded), err)
+		}
+		served := loaded[0].Mock
+		served.TestModeInfo.ID = 199
+		if err := win.AdmitServedMock(mm, served); err != nil {
+			t.Fatalf("AdmitServedMock: %v", err)
+		}
+		if !mm.SetFilteredMocksWithWindow(nil, first.Add(198*time.Second), first.Add(200*time.Second)) {
+			t.Fatal("SetFilteredMocksWithWindow failed")
+		}
+		got, err := mm.GetUnFilteredMocksByKind(models.HTTP)
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocksByKind: %v", err)
+		}
+		found := false
+		for _, m := range got {
+			if m.Name == "ps-199" {
+				found = true
+				if m.TestModeInfo.SortOrder != 777777 {
+					t.Fatalf("ps-199 SortOrder after timestamp restamp = %d, want 777777", m.TestModeInfo.SortOrder)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("ps-199 not found in unfiltered mocks after AdmitServedMock + timestamp slide")
+		}
+	})
+}
