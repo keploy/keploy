@@ -1183,7 +1183,9 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	if utils.IsDockerCmd(kind) {
 		// A container kind runs on the engine the command drives, detached
 		// or not. Also check RunsInContainer so a mixed-engine chain cannot
-		// bypass an unsupported engine check behind a detached prefix.
+		// bypass an unsupported engine check behind a detached prefix, and
+		// refuse container exec forms (e.g. `docker compose exec`) unless the
+		// caller explicitly passed --cmd-type.
 		if name, ok := engine.RunsInContainer(command); ok && !engine.Supported(name) {
 			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 			return engine.Unsupported(name)
@@ -1191,6 +1193,12 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 		if name := engine.Detect(command); !engine.Supported(name) {
 			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 			return engine.Unsupported(name)
+		}
+		if explicit == "" {
+			if name, isExec := engine.ExecInvocation(command); isExec {
+				utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+				return engine.ExecUnsupported(name)
+			}
 		}
 		return nil
 	}
