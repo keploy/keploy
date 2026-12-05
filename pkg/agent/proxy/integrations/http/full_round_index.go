@@ -310,6 +310,11 @@ func (h *HTTP) tryExactLearnMatch(
 	if !firstOwn && integrations.TrailOf(mockDb, firstMatch.Name).Test != "" {
 		return fullRoundOutcome{step: fullRoundFallback}, nil
 	}
+	for _, gm := range poolGroup {
+		if integrations.TrailOf(mockDb, gm.Name).Test != "" {
+			return fullRoundOutcome{step: fullRoundFallback}, nil
+		}
+	}
 
 	// Verify mode cross-check: when ExactViewVerify is on, check our fast-path
 	// winner against a full reference readLearnPass + learn.Pair at the same

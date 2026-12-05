@@ -2228,42 +2228,65 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			if stuck(m, read.at) {
 				return refused(m, res, sc)
 			}
-			if why := n.patternWhy(res.Diff.Drift, liveShape, c.Shape); why != "" {
-				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+			judgePaired := func(pm *models.Mock, pc learn.Candidate, pown bool, drift []string) (pairing, *models.Mock, []learn.Learned, string, string) {
+				if why := n.patternWhy(drift, liveShape, pc.Shape); why != "" {
+					return pairing{}, nil, nil, models.MissRequestChanged, why
+				}
+				if why := n.sigV4Why(drift, recordedParts(pm), live, pm); why != "" {
+					return pairing{}, nil, nil, models.MissRequestChanged, why
+				}
+				if pm.Spec.ReqTimestampMock.IsZero() {
+					// A mock's earlier places are the recordings made before
+					// it (a pool mock's, every one; the test's own, those of
+					// its test, and what F served in it recorded before it):
+					// of one with no recorded time, none can be told, so
+					// where its value came from cannot be either.
+					return pairing{}, nil, nil, models.MissRequestChanged, "keploy cannot tell which recordings of the test set came before " + pm.Name + ", which has no recorded time, so it cannot tell whether what changed came from one"
+				}
+				learned, answered, earlier, why := classify(pm, pc, pown, drift)
+				if why != "" {
+					return pairing{}, nil, nil, "", why
+				}
+				if why := n.heldLearned(learned); why != "" {
+					return pairing{}, nil, nil, models.MissRequestChanged, why
+				}
+				tr := integrations.TrailOf(mockDb, pm.Name)
+				inOwnTrail := tr.Test != "" && read.open && read.round.view == tr.Test
+				givenVars := givenBindingsFor(mockDb, tr)
+				plan, why := learnPlanWithTrail(tracker, test, answered, pc.Shape, pown, tr, inOwnTrail, learned, earlier, givenVars)
+				if why != "" {
+					return pairing{}, nil, nil, models.MissRequestChanged, why
+				}
+				if pown && (models.HTTPStoreReads(answered.Spec.HTTPReq) || (putReads(answered) && hasMatchingPut(tracker, answered))) {
+					plan = h.readBackPlan(tracker, test, answered, n.unmaskedShape(live), served, earlier, givenVars, plan)
+				}
+				return plan, answered, learned, "", ""
 			}
-			if why := n.sigV4Why(res.Diff.Drift, recordedParts(m), live, m); why != "" {
-				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
-			}
-			if m.Spec.ReqTimestampMock.IsZero() {
-				// A mock's earlier places are the recordings made before
-				// it (a pool mock's, every one; the test's own, those of
-				// its test, and what F served in it recorded before it):
-				// of one with no recorded time, none can be told, so
-				// where its value came from cannot be either.
-				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, "keploy cannot tell which recordings of the test set came before "+m.Name+", which has no recorded time, so it cannot tell whether what changed came from one"
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
-			}
-			learned, answered, earlier, why := classify(m, c, own, res.Diff.Drift)
+			plan, answered, learned, firstReason, why := judgePaired(m, c, own, res.Diff.Drift)
 			if why != "" {
-				res.Outcome, res.Reason, res.Why = learn.Miss, "", why
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+				// learn.Pair pairs the first unspent pairable recording the
+				// call drifts from alike (the same places, by values) in
+				// recorded order; its values distinguish recordings of the
+				// same shape (for example, trailing clean-up calls of
+				// different tests or parallel reads of distinct IDs). Try
+				// each tied unspent pairable recording of the same scope in
+				// recorded order; if none holds, keep the first refusal.
+				for _, t := range httpTiedAfter(liveShape, res, sc, mockDb) {
+					tm := sc.mocks[t.at]
+					if stuck(tm, read.at) {
+						continue
+					}
+					tplan, tanswered, tlearned, _, twhy := judgePaired(tm, sc.cands[t.at], sc.own[t.at], t.diff.Drift)
+					if twhy == "" {
+						m, c, own = tm, sc.cands[t.at], sc.own[t.at]
+						plan, answered, learned, why = tplan, tanswered, tlearned, ""
+						break
+					}
+				}
 			}
-			if why := n.heldLearned(learned); why != "" {
-				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
-			}
-			tr := integrations.TrailOf(mockDb, m.Name)
-			inOwnTrail := tr.Test != "" && read.open && read.round.view == tr.Test
-			givenVars := givenBindingsFor(mockDb, tr)
-			plan, why := learnPlanWithTrail(tracker, test, answered, c.Shape, own, tr, inOwnTrail, learned, earlier, givenVars)
 			if why != "" {
-				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
+				res.Outcome, res.Reason, res.Why = learn.Miss, firstReason, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
-			}
-			if own && (models.HTTPStoreReads(answered.Spec.HTTPReq) || (putReads(answered) && hasMatchingPut(tracker, answered))) {
-				plan = h.readBackPlan(tracker, test, answered, n.unmaskedShape(live), served, earlier, givenVars, plan)
 			}
 			if own && !tracker.Answer(test, m) {
 				st.retake = true
@@ -2310,6 +2333,36 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 		}
 		return nil, miss, nil
 	}
+}
+
+type httpTiedCand struct {
+	at   int
+	diff learn.Diff
+}
+
+// httpTiedAfter returns the other unspent pairable recordings in sc of the
+// same scope as res.Index (own/trailed with own/trailed, plain pool with plain
+// pool) that live drifts from in the exact same places by values, in candidate
+// order. When the first paired recording refuses what drifted, trying each
+// tied recording whole lets trailing clean-up calls of different tests and
+// parallel requests of the same route carrying distinct IDs pair with their
+// own recording, matching Mongo's tiedAfter.
+func httpTiedAfter(live learn.Shape, res learn.Result, sc scope, mockDb integrations.MockMemDb) []httpTiedCand {
+	isPool := func(i int) bool {
+		return !sc.own[i] && integrations.TrailOf(mockDb, sc.mocks[i].Name).Test == ""
+	}
+	wantPool := isPool(res.Index)
+	var out []httpTiedCand
+	for i, c := range sc.cands {
+		if i == res.Index || !c.Pairable || c.Spent || isPool(i) != wantPool || c.Shape.Key != live.Key {
+			continue
+		}
+		d := learn.Compare(live, c.Shape, c.Known)
+		if d.Structural == "" && len(d.Reordered) == 0 && slices.Equal(d.Drift, res.Diff.Drift) {
+			out = append(out, httpTiedCand{at: i, diff: d})
+		}
+	}
+	return out
 }
 
 // exactlyElsewhere is a recording of the staged test set that live is

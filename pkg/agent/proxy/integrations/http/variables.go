@@ -99,6 +99,43 @@ func hasVariables(m *models.Mock) bool {
 	return m != nil && len(m.Spec.Variables) > 0
 }
 
+// followsVariables is the HTTP parser's variable follower
+// (integrations.RegisterVariableFollower, registered from http.go's init):
+// ok is true when the variable pass (fitVariablesIn) can follow every variable
+// m declares from the recording alone (valid declaration, readable URL, and
+// each request place holds the variable's recorded value).
+func followsVariables(m *models.Mock) (ok bool, why string) {
+	if m == nil || len(m.Spec.Variables) == 0 {
+		return true, ""
+	}
+	if m.Spec.HTTPReq == nil {
+		return false, "recording has no HTTP request"
+	}
+	decls, bad := readDecls(m)
+	if bad != "" {
+		return false, bad
+	}
+	rec, okURL := recordedView(m.Spec.HTTPReq)
+	if !okURL {
+		return false, "its recorded URL cannot be read"
+	}
+	for _, d := range decls {
+		for _, vp := range d.requestPlaces() {
+			r, ok := rec.read(vp)
+			if !ok {
+				if l, isLeaf := rec.leaf(vp.place); isLeaf && l.kind != templates.LeafString {
+					return false, fmt.Sprintf("its recorded request holds %s at %s, which is no string to hold a word of (variable %s)", l.raw, vp.raw, d.name)
+				}
+				return false, fmt.Sprintf("its recorded request holds no single value at %s (variable %s)", vp.raw, d.name)
+			}
+			if !variables.SameValue(d.recorded, r.value, r.number()) {
+				return false, fmt.Sprintf("its recorded request holds %q at %s, not variable %s's recorded value %q", r.value, vp.raw, d.name, d.recorded)
+			}
+		}
+	}
+	return true, ""
+}
+
 // splitVariableMocks splits a pool into the mocks the variable pass serves,
 // per-test before reusable and each in record order, and the rest, in the
 // pool's order.
