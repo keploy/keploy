@@ -74,7 +74,18 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 	put404.Spec.HTTPResp.StatusCode = 400
 	dirDel := learnRecorded("mock-dirdel", 1300*time.Millisecond, "DELETE", "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/"+kpRecBy, "", kpVault, `{}`)
 
-	liveListShape := shapeOf(live("GET", kvListPath(kpLiveBy), "", kpVault))
+	liveListShape := learn.Shape{
+		Leaves: map[string]learn.Leaf{
+			"url.path.0": {Path: "url.path.0", Value: "v1"},
+			"url.path.1": {Path: "url.path.1", Value: "secret"},
+			"url.path.2": {Path: "url.path.2", Value: "metadata"},
+			"url.path.3": {Path: "url.path.3", Value: "keploy"},
+			"url.path.4": {Path: "url.path.4", Value: "personal-access-tokens"},
+			"url.path.5": {Path: "url.path.5", Value: "_user"},
+			"url.path.6": {Path: "url.path.6", Value: "keploy.io"},
+			"url.path.7": {Path: "url.path.7", Value: kpLiveBy},
+		},
+	}
 	mkEarlier := func(mockName, sa, key string) learn.Earlier {
 		return learn.Earlier{
 			Mock: mockName,

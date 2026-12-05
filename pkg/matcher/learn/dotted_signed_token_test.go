@@ -37,7 +37,7 @@ func TestWholeCopy_DottedSignedBase64URLToken(t *testing.T) {
 			t.Fatalf("got %d decisions (%s), want 1 whole-value decision", len(ds), oDescribe(ds))
 		}
 		d := ds[0]
-		if d.Outcome != OutcomeValue || d.From.Mock != "mock-0" || d.At != "" || d.Word != -1 {
+		if d.Outcome != OutcomeValue || d.From.Mock != "mock-0" || d.At.String() != "body.docs.msgs.0.client_id" {
 			t.Fatalf("got %+v (%s); want whole OutcomeValue bound to mock-0", d, oDescribe(ds))
 		}
 	})
@@ -54,7 +54,7 @@ func TestWholeCopy_DottedSignedBase64URLToken(t *testing.T) {
 			t.Fatalf("got %d decisions (%s), want 1 whole-value decision", len(ds), oDescribe(ds))
 		}
 		d := ds[0]
-		if d.Outcome != OutcomeValue || d.From.Mock != "mock-0" || d.Word != -1 {
+		if d.Outcome != OutcomeValue || d.From.Mock != "mock-0" || d.At.String() != "body.docs.msgs.0.client_id" {
 			t.Fatalf("got %+v (%s); want whole OutcomeValue bound to mock-0", d, oDescribe(ds))
 		}
 	})
