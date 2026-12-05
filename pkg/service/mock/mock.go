@@ -228,7 +228,7 @@ func (m *mockService) refuseProvenDocker(verb string) error {
 		return nil
 	}
 	return fmt.Errorf("keploy mock %[1]s with %[2]s runs the test command natively in this release: inside a container keploy cannot tell which process runs the tests, or read what each of them did. "+
-		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), or unset %[2]s", verb, provenswitch.Env)
+		"Run the test command itself through keploy (keploy mock %[1]s -c \"go test -p 1 -json ./...\"), pass --cmd-type native if the test command itself runs on the host after container setup, or unset %[2]s", verb, provenswitch.Env)
 }
 
 // isDockerCompose reports whether the wrapped command is a compose project.

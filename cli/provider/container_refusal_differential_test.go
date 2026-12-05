@@ -4,12 +4,17 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
+	"go.uber.org/zap"
 )
 
 //go:embed container_classification_corpus.json
@@ -101,6 +106,21 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		{"escaped backslash before compose exec", `A=x\\ docker compose exec -T app pytest`, true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
 		{"background docker exec followed by wait", "docker exec app go test ./... & wait", true, engine.Docker, utils.Native, true, "`docker exec`"},
 		{"background compose exec followed by wait", "docker compose exec -T app pytest & wait", true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
+		// Keepalive trailers keep detached container starts classified as container.
+		{"detached docker run then sleep infinity", "docker run -d app && sleep infinity", true, engine.Docker, utils.DockerRun, false, ""},
+		{"detached compose up -d then tail -f dev null", "docker compose up -d app && tail -f /dev/null", true, engine.Docker, utils.DockerCompose, false, ""},
+		{"sudo docker run -d then sleep infinity", "sudo -E docker run -d app && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"env docker run -d then sleep infinity", "A=1 docker run -d app && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"env compose up -d then sleep infinity", "A=1 docker compose up -d app && sleep infinity", true, engine.Docker, utils.DockerCompose, false, ""},
+		{"detached compose up -d then compose logs -f", "docker compose up -d app && docker compose logs -f app", true, engine.Docker, utils.DockerCompose, false, ""},
+		{"detached docker run then docker logs -f", "docker run -d app && docker logs -f app", true, engine.Docker, utils.DockerRun, false, ""},
+		// Non-starting compose prefixes followed by a host command are dependencies -> host.
+		{"compose ps then host app", "docker compose ps && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose config then host app", "docker compose config && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose logs then host app", "docker compose logs db && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose create then host app", "docker compose create db && ./app", false, "", utils.DockerCompose, false, ""},
+		// Finite sleep after detached compose stays a host command (matches podman-refusal-linux.sh).
+		{"finite sleep after detached compose", "cd . && docker compose up -d db && sleep 1", false, "", utils.Native, false, ""},
 
 		// Newline-split forms classified by FindDockerCmd on main: union invariant keeps RunsInContainer=true.
 		{"newline docker compose", "docker\ncompose up -d db\n./app", true, engine.Docker, utils.DockerCompose, false, ""},
@@ -250,17 +270,18 @@ func TestContainerClassificationDifferential(t *testing.T) {
 	})
 }
 
-// TestContainerClassificationCorpusGuard runs the full 1,723-command corpus
+// TestContainerClassificationCorpusGuard runs the full embedded command corpus
 // extracted from repo tests, workflows, and targeted container/host forms
 // against baseline FindDockerCmd kinds and refusal invariants:
 //   - utils.FindDockerCmd must match main's baseline kind on every single row;
-//   - engine.RunsInContainer must be a strict union over IsDockerCmd(FindDockerCmd)
-//     and engine.Invocation (never subtracting from main's classification);
+//   - engine.RunsInContainer must cover every Invocation row and every
+//     IsDockerCmd(FindDockerCmd) row except explicitly listed dependency-prefix
+//     host commands (allowedDepPrefixBeforeHost);
 //   - no previously accepted native or compose-launch command may be newly
-//     refused unless explicitly listed (container exec and standalone wrapped
-//     detached container runs);
-//   - CLI catch (IsDockerCmd(FindDockerCmd) || refuseEngineCommand != nil) must
-//     agree with engine.RunsInContainer on every single row.
+//     refused unless explicitly listed (container exec and allowlisted wrapped/
+//     detached/keepalive container starts);
+//   - on native-kind rows, CLI refusal must agree with engine.RunsInContainer
+//     on every single row.
 func TestContainerClassificationCorpusGuard(t *testing.T) {
 	var rows []struct {
 		Cmd         string `json:"cmd"`
@@ -270,28 +291,40 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 	if err := json.Unmarshal(containerClassificationCorpusJSON, &rows); err != nil {
 		t.Fatalf("unmarshal corpus: %v", err)
 	}
-	if len(rows) < 1700 {
+	if len(rows) < 1760 {
 		t.Fatalf("corpus unexpectedly small: %d rows", len(rows))
 	}
 
 	// Non-exec container starts newly refused via RunsInContainer (wrapped starts,
-	// compose watch behind wrappers, standalone wrapped detached starts, and
-	// mixed-engine chains whose foreground app runs in Podman).
+	// compose watch behind wrappers, standalone/keepalive wrapped detached starts,
+	// escaped-backslash starts, Windows .exe compose, and mixed-engine chains
+	// whose foreground app runs in Podman).
 	allowedNonExecNewRefusals := map[string]bool{
-		"PORT=1 docker run -dp 8080:80 img":                            true,
-		"A=${FOO:-bar} docker run --rm app":                            true,
-		"A=${FOO:-bar} podman run --rm app":                            true,
-		"A=${FOO:-bar} sudo docker compose up":                         true,
-		"A=${X} docker run app":                                        true,
-		`A=a\ b docker run --rm app`:                                   true,
-		`A=a\"b docker run --rm app`:                                   true,
-		`A=a\'b docker run --rm app`:                                   true,
-		"cd . && COMPOSE_FILE=${CI_COMPOSE:-ci.yml} docker compose up": true,
-		"docker compose up -d && sudo -E podman run app":               true,
-		"docker compose up -d db && podman run --rm app":               true,
-		"docker run -d db && podman run app":                           true,
-		"env A=1 docker compose watch":                                 true,
-		"sudo -E docker compose watch":                                 true,
+		"PORT=1 docker run -dp 8080:80 img":                                      true,
+		"A=${FOO:-bar} docker run --rm app":                                      true,
+		"A=${FOO:-bar} podman run --rm app":                                      true,
+		"A=${FOO:-bar} sudo docker compose up":                                   true,
+		"A=${X} docker run app":                                                  true,
+		`A=a\ b docker run --rm app`:                                             true,
+		`A=a\"b docker run --rm app`:                                             true,
+		`A=a\'b docker run --rm app`:                                             true,
+		`A=x\\ docker run -d img`:                                                true,
+		"sudo -E docker run -d img":                                              true,
+		`A=x\\${Y} docker run app`:                                               true,
+		`A=x\\\"y docker run app`:                                                true,
+		`C:\Docker\docker-compose.exe up`:                                        true,
+		"cd . && COMPOSE_FILE=${CI_COMPOSE:-ci.yml} docker compose up":           true,
+		"docker compose up -d && sudo -E podman run app":                         true,
+		"docker compose up -d db && podman run --rm app":                         true,
+		"docker run -d db && podman run app":                                     true,
+		"env A=1 docker compose up -d && docker compose logs -f":                 true,
+		"env A=1 docker compose watch":                                           true,
+		"go test ./... && docker compose up -d db":                               true,
+		"sudo -E docker compose up -d app && sudo -E docker compose logs -f app": true,
+		"sudo -E docker compose watch":                                           true,
+		"sudo -E docker run -d app && docker logs -f app":                        true,
+		"sudo -E docker run -d app && sleep infinity":                            true,
+		"A=1 docker run -d app && sleep infinity":                                true,
 	}
 
 	// Dependency-prefix commands where FindDockerCmd sees the leading docker/podman
@@ -299,6 +332,7 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 	allowedDepPrefixBeforeHost := map[string]bool{
 		"docker compose exec -T db psql -c 'select 1' && ./app":                                 true,
 		"docker compose exec -T db sh -c 'until pg_isready; do sleep 1; done' && go test ./...": true,
+		"docker compose ps -a\n// --format json":                                                true,
 		"docker-compose up -d && go test ./...":                                                 true,
 		"docker compose up -d db && go test ./...":                                              true,
 		"docker compose up --build -d && sleep 10 && npm test":                                  true,
@@ -319,6 +353,8 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		"podman start pg && go run .":                                                           true,
 	}
 
+	seenNewRefusals := make(map[string]bool, len(allowedNonExecNewRefusals))
+	seenDepPrefix := make(map[string]bool, len(allowedDepPrefixBeforeHost))
 	for _, r := range rows {
 		gotKind := utils.FindDockerCmd(r.Cmd)
 		if gotKind != utils.CmdType(r.BaseKind) {
@@ -329,8 +365,11 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		if utils.IsDockerCmd(gotKind) && !ricOK && !allowedDepPrefixBeforeHost[r.Cmd] {
 			t.Errorf("union invariant broken for %q: IsDockerCmd(FindDockerCmd=%q)=true but RunsInContainer=(%q, false)", r.Cmd, gotKind, ricEngine)
 		}
-		if allowedDepPrefixBeforeHost[r.Cmd] && ricOK {
-			t.Errorf("dependency-prefix host command %q should have RunsInContainer=false, got (%q, true)", r.Cmd, ricEngine)
+		if allowedDepPrefixBeforeHost[r.Cmd] {
+			seenDepPrefix[r.Cmd] = true
+			if ricOK {
+				t.Errorf("dependency-prefix host command %q should have RunsInContainer=false, got (%q, true)", r.Cmd, ricEngine)
+			}
 		}
 		if invEng, invOK := engine.Invocation(r.Cmd); invOK && (!ricOK || ricEngine != invEng) {
 			t.Errorf("Invocation union broken for %q: Invocation=(%q, true) but RunsInContainer=(%q, %v)", r.Cmd, invEng, ricEngine, ricOK)
@@ -340,8 +379,12 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		_, isExec := engine.ExecInvocation(r.Cmd)
 
 		if !r.BaseRefused && refErr != nil {
-			if !isExec && !allowedNonExecNewRefusals[r.Cmd] {
-				t.Errorf("previously accepted command newly refused: %q (kind=%q, err=%v)", r.Cmd, gotKind, refErr)
+			if !isExec {
+				if !allowedNonExecNewRefusals[r.Cmd] {
+					t.Errorf("previously accepted command newly refused: %q (kind=%q, err=%v)", r.Cmd, gotKind, refErr)
+				} else {
+					seenNewRefusals[r.Cmd] = true
+				}
 			}
 		}
 		if r.BaseRefused && refErr == nil {
@@ -351,6 +394,16 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		if !utils.IsDockerCmd(gotKind) && (refErr != nil) != ricOK {
 			t.Errorf("native CLI/RunsInContainer mismatch for %q: refErr=%v != RunsInContainer=(%q, %v)",
 				r.Cmd, refErr, ricEngine, ricOK)
+		}
+	}
+	for cmd := range allowedNonExecNewRefusals {
+		if !seenNewRefusals[cmd] {
+			t.Errorf("stale allowedNonExecNewRefusals entry (not newly refused in corpus): %q", cmd)
+		}
+	}
+	for cmd := range allowedDepPrefixBeforeHost {
+		if !seenDepPrefix[cmd] {
+			t.Errorf("stale allowedDepPrefixBeforeHost entry (not present in corpus): %q", cmd)
 		}
 	}
 }
@@ -410,5 +463,73 @@ func TestValidateMockFlagsSetsExplicitCommandType(t *testing.T) {
 					cfg.CommandType, cfg.ExplicitCommandType, tc.wantType, tc.wantExplicit)
 			}
 		})
+	}
+}
+
+// TestValidateMockFlagsProductionDefaultsExplicitCommandType builds the
+// configurator from config.New(), whose cmdType default is "native" so the
+// --cmd-type flag's default value is "native". This pins that cobra's Changed
+// guard prevents the production default or keploy.yml cmdType from spoofing
+// ExplicitCommandType.
+func TestValidateMockFlagsProductionDefaultsExplicitCommandType(t *testing.T) {
+	original := NativeCommandSupported
+	t.Cleanup(func() { NativeCommandSupported = original })
+	RegisterNativeCommandSupport(func(string, string) bool { return true })
+	t.Cleanup(viper.Reset)
+
+	cases := []struct {
+		name, yml    string
+		flags        []string
+		wantType     string
+		wantExplicit bool
+	}{
+		{"default-noflag-compose", "", []string{"-c", "docker compose up -d app && docker compose logs -f app"}, "docker-compose", false},
+		{"default-noflag-cdsvc-dep", "", []string{"-c", "cd svc && docker compose up -d db && go test ./..."}, "native", false},
+		{"yml-native-noflag", "cmdType: native\n", []string{"-c", "docker run -d app && sleep infinity"}, "docker-run", false},
+		{"yml-native-noflag-host", "cmdType: native\n", []string{"-c", "go test ./..."}, "native", false},
+		{"flag-empty", "", []string{"-c", "cd svc && docker compose up -d db && go test ./...", "--cmd-type="}, "native", false},
+		{"flag-native", "", []string{"-c", "docker compose up -d db && go test ./...", "--cmd-type", "native"}, "native", true},
+	}
+
+	for _, tc := range cases {
+		for _, verb := range []string{"record", "replay"} {
+			t.Run(tc.name+"/"+verb, func(t *testing.T) {
+				viper.Reset()
+				dir := t.TempDir()
+				t.Chdir(dir)
+				if tc.yml != "" {
+					if err := os.WriteFile(filepath.Join(dir, "keploy.yml"), []byte(tc.yml), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cfg := config.New()
+				c := NewCmdConfigurator(zap.NewNop(), cfg)
+				root := &cobra.Command{Use: "keploy"}
+				root.PersistentFlags().String("config-path", dir, "")
+				mockCmd := &cobra.Command{Use: "mock"}
+				sub := &cobra.Command{Use: verb}
+				mockCmd.AddCommand(sub)
+				root.AddCommand(mockCmd)
+				if err := c.addMockFlags(sub); err != nil {
+					t.Fatal(err)
+				}
+				if def := sub.Flags().Lookup("cmd-type").DefValue; def != string(utils.Native) {
+					t.Fatalf("production --cmd-type default = %q, want %q", def, utils.Native)
+				}
+				if err := sub.ParseFlags(append(tc.flags, "-p", dir)); err != nil {
+					t.Fatalf("ParseFlags: %v", err)
+				}
+				if err := c.PreProcessFlags(sub); err != nil {
+					t.Fatalf("PreProcessFlags: %v", err)
+				}
+				cfg.ExplicitCommandType = true // must be overwritten from the flag alone
+				if err := c.ValidateFlags(context.Background(), sub); err != nil {
+					t.Fatalf("ValidateFlags: %v", err)
+				}
+				if cfg.CommandType != tc.wantType || cfg.ExplicitCommandType != tc.wantExplicit {
+					t.Fatalf("got (CommandType=%q, Explicit=%v), want (%q, %v)", cfg.CommandType, cfg.ExplicitCommandType, tc.wantType, tc.wantExplicit)
+				}
+			})
+		}
 	}
 }

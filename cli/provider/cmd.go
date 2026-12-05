@@ -1130,6 +1130,19 @@ func mentionsDockerBinary(command string) bool {
 	return false
 }
 
+// explicitCmdType returns the normalized --cmd-type flag value when the caller
+// explicitly passed --cmd-type on the command line, or "" otherwise.
+func explicitCmdType(cmd *cobra.Command) string {
+	if cmd == nil || !cmd.Flags().Changed("cmd-type") {
+		return ""
+	}
+	v, err := cmd.Flags().GetString("cmd-type")
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // refuseEngineCommand refuses a command that starts its application in a
 // container keploy cannot capture:
 //
@@ -1155,17 +1168,6 @@ func mentionsDockerBinary(command string) bool {
 // host, lets both through. Any other explicit kind lets the second through:
 // the user says it starts a container, and the docker path takes it as
 // written.
-func explicitCmdType(cmd *cobra.Command) string {
-	if cmd == nil || !cmd.Flags().Changed("cmd-type") {
-		return ""
-	}
-	v, err := cmd.Flags().GetString("cmd-type")
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(v))
-}
-
 func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	if command == "" {
 		return nil

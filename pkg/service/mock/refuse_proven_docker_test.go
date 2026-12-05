@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/config"
@@ -118,6 +119,14 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 		"docker exec -T db seed & wait && ./app",
 		"docker exec app go test ./... || ./report.sh",
 		"docker compose up -d db && go test ./...",
+		"docker compose ps && ./app",
+		"docker compose config && ./app",
+		"docker compose logs db && ./app",
+		"docker compose create db && ./app",
+		"docker run -d app && sleep infinity",
+		"docker compose up -d app && tail -f /dev/null",
+		"sudo -E docker run -d app && sleep infinity",
+		"docker run --rm migrate && go test ./...",
 		"docker run -d --name db postgres && npm test",
 		"docker start db && go test ./...",
 		"docker compose exec -T db psql -c 'select 1' && ./app",
@@ -186,6 +195,10 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 	t.Run("dependency-prefix-host-native-allowed", func(t *testing.T) {
 		depHostCmds := []string{
 			"docker compose up -d db && go test ./...",
+			"docker compose ps && ./app",
+			"docker compose config && ./app",
+			"docker compose logs db && ./app",
+			"docker compose create db && ./app",
 			"docker run -d --name db postgres && npm test",
 			"docker start db && go test ./...",
 			"docker compose exec -T db psql -c 'select 1' && ./app",
@@ -231,8 +244,12 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 				},
 			}
 			for _, verb := range []string{"record", "replay"} {
-				if err := svc.refuseProvenDocker(verb); err == nil {
+				err := svc.refuseProvenDocker(verb)
+				if err == nil {
 					t.Fatalf("PROVEN=1 native escaped-backslash verb=%s cmd=%q: want refusal, got nil", verb, cmd)
+				}
+				if !strings.Contains(err.Error(), "--cmd-type native") {
+					t.Fatalf("PROVEN=1 refusal for verb=%s cmd=%q should name --cmd-type native, got %v", verb, cmd, err)
 				}
 			}
 		}
@@ -244,6 +261,14 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 		t.Setenv(provenswitch.Env, "1")
 		for _, cmd := range []string{
 			"docker compose up -d db && go test ./...",
+			"docker compose ps && ./app",
+			"docker compose config && ./app",
+			"docker compose logs db && ./app",
+			"docker compose create db && ./app",
+			"docker run -d app && sleep infinity",
+			"docker compose up -d app && tail -f /dev/null",
+			"sudo -E docker run -d app && sleep infinity",
+			"docker run --rm migrate && go test ./...",
 			"docker run -d --name db postgres && npm test",
 			"docker start db && go test ./...",
 			"docker compose exec -T db psql -c 'select 1' && ./app",

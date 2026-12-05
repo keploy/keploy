@@ -8753,5 +8753,65 @@
     "cmd": "cd svc && docker compose exec -T db psql -c 'select 1' && ./app",
     "baseKind": "native",
     "baseRefused": false
+  },
+  {
+    "cmd": "A=x\\\\ docker run -d img",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker run -d img",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=x\\\\${Y} docker run app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=x\\\\\\\"y docker run app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "C:\\Docker\\docker-compose.exe up",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "env A=1 docker compose up -d && docker compose logs -f",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker compose up -d app && sudo -E docker compose logs -f app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker run -d app && docker logs -f app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "go test ./... && docker compose up -d db",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker run -d app && sleep infinity",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=1 docker compose up -d app && sleep infinity",
+    "baseKind": "docker-compose",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=1 docker run -d app && sleep infinity",
+    "baseKind": "native",
+    "baseRefused": false
   }
 ]

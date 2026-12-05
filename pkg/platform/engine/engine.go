@@ -222,9 +222,16 @@ func ExecInvocation(command string) (name string, ok bool) {
 // RunsInContainer is the single source of truth for whether command runs its
 // foreground application or test suite inside a container (Docker or Podman)
 // rather than natively on the host. A detached start (-d/--detach, compose
-// up -d/--wait, docker start without -a/-i), a finished exec, or a compose
-// prep/teardown subcommand earlier in the chain is a dependency rather than
-// the application when a foreground host command follows it.
+// up -d/--wait, docker start without -a/-i), a finished exec, or a non-starting
+// compose subcommand (down, build, pull, ps, config, logs, create, etc.)
+// earlier in the chain is a dependency rather than the application when a real
+// foreground host command follows it. Keepalive trailers (such as `sleep
+// infinity`, `tail -f /dev/null`, `docker logs -f`, and `wait`) do not turn a
+// detached container start into a host run. Attached foreground runs such as
+// `docker run --rm X && host` remain container commands (fail-closed via
+// Invocation) because they are syntactically indistinguishable from a container
+// test suite followed by host post-processing; callers running a one-shot
+// setup container before a host test suite can pass `--cmd-type native`.
 //
 // RunsInContainer returns true for:
 //   - any foreground container start anywhere in the command (Invocation),
@@ -242,7 +249,9 @@ func ExecInvocation(command string) (name string, ok bool) {
 //     before compose) unless its leading container command is a dependency
 //     followed by a foreground host command;
 //   - a standalone detached container start (`sudo -E docker run -d img`,
-//     `PORT=1 docker run -dp 8080:80 img`) with no host command following it.
+//     `PORT=1 docker run -dp 8080:80 img`) or one followed only by status,
+//     engine-follower, or keepalive trailers (`sleep infinity`, `tail -f`,
+//     `docker logs -f`, `wait`).
 func RunsInContainer(command string) (name string, ok bool) {
 	if name, ok := Invocation(command); ok {
 		return name, true
@@ -263,9 +272,12 @@ func RunsInContainer(command string) (name string, ok bool) {
 }
 
 // isDependencyPrefixBeforeHost reports whether cmds starts with a container
-// dependency/setup command (a detached start, a container exec, or a non-start
-// compose prep/teardown subcommand) followed by a foreground host command
-// later in the chain.
+// dependency/setup command (a detached start, a container exec, or any
+// non-starting compose subcommand such as down, build, pull, ps, config, logs,
+// or create) followed by a foreground host command later in the chain.
+// Attached foreground container runs (`docker run --rm X && host`, `docker
+// compose run --rm X && host`) are intentionally excluded and stay container
+// via Invocation so container test runs with host post-processing fail closed.
 func isDependencyPrefixBeforeHost(cmds []shellCommand) bool {
 	if len(cmds) < 2 {
 		return false
@@ -281,7 +293,9 @@ func isDependencyPrefixBeforeHost(cmds []shellCommand) bool {
 		subAt := composeSubcommandAt(args)
 		if subAt < len(args) {
 			switch strings.ToLower(args[subAt]) {
-			case "down", "rm", "stop", "kill", "build", "pull":
+			case "down", "rm", "stop", "kill", "build", "pull",
+				"ps", "config", "logs", "create", "ls", "version",
+				"images", "top", "pause", "unpause", "push", "cp", "port":
 				return hasHostCommandAfter(cmds, 0)
 			}
 		}
@@ -291,8 +305,8 @@ func isDependencyPrefixBeforeHost(cmds []shellCommand) bool {
 
 // findDockerPrefix matches the exact direct container command prefixes and
 // leading-env compose forms that utils.FindDockerCmd classifies as container
-// commands, so RunsInContainer is always a strict union on top of
-// utils.FindDockerCmd without importing utils.
+// commands, keeping RunsInContainer aligned with utils.FindDockerCmd on every
+// non-dependency container command without importing utils.
 func findDockerPrefix(command string) (string, bool) {
 	if strings.TrimSpace(command) == "" {
 		return "", false
@@ -341,7 +355,7 @@ func findDockerPrefix(command string) (string, bool) {
 // returns the remaining command starting at the program word. It mirrors
 // utils.LeadingEnvAssignments's scanning rules (single/double quotes, unquoted
 // backslash escapes, `${...}`, `$(...)`, `$[...]`, and backticks with `\`
-// escapes) so RunsInContainer stays parity-locked with CLI env-prefix handling.
+// escapes) so findDockerPrefix matches CLI env-prefix handling.
 func skipLeadingEnvAssignments(cmd string) (string, bool) {
 	i, n := 0, len(cmd)
 	count := 0
@@ -492,10 +506,16 @@ func skipEnvDollar(cmd string, i int) int {
 }
 
 // hasHostCommandAfter reports whether any simple command after cmds[idx] is a
-// host command (rather than a pipe consumer of cmds[idx]'s or a teardown engine
-// command's own pipeline, an engine teardown/helper command, or a shell
-// status/logging trailer such as `true`, `false`, `:`, `echo`, `printf`, or
-// `exit`).
+// foreground host command rather than:
+//   - a pipe consumer of cmds[idx]'s or a teardown/follower engine command's
+//     own pipeline;
+//   - an engine teardown/follower command (`docker compose logs -f`, `docker
+//     logs -f`, `docker wait`, `docker compose down`, ...);
+//   - a shell status, logging, wait, or keepalive trailer (`true`, `false`,
+//     `:`, `echo`, `printf`, `exit`, `wait`, `sleep infinity`/`sleep inf`, or
+//     `tail -f`/`tail -F`/`tail --follow`); or
+//   - a dash-led option continuation (such as a newline-split `docker run -d\n
+//     --name=app img`).
 func hasHostCommandAfter(cmds []shellCommand, idx int) bool {
 	inPipeline := true
 	for j := idx + 1; j < len(cmds); j++ {
@@ -526,6 +546,50 @@ func isStatusTrailer(words []string) bool {
 	switch programName(strings.ToLower(words[i])) {
 	case "true", "false", ":", "echo", "printf", "exit", "wait":
 		return true
+	case "sleep":
+		return isSleepKeepalive(words[i+1:])
+	case "tail":
+		return isTailFollow(words[i+1:])
+	}
+	return false
+}
+
+// isSleepKeepalive reports whether sleep's arguments specify an indefinite
+// keepalive (`infinity`, `inf`, `+infinity`, `+inf`). Finite sleeps such as
+// `sleep 1` or `sleep 10` return false.
+func isSleepKeepalive(args []string) bool {
+	endOpts := false
+	for _, a := range args {
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") {
+			continue
+		}
+		switch strings.ToLower(a) {
+		case "inf", "+inf", "infinity", "+infinity":
+			return true
+		}
+	}
+	return false
+}
+
+// isTailFollow reports whether tail is invoked in follow mode (`-f`, `-F`,
+// `--follow`, `--follow=...`, or a short flag cluster containing `f`/`F`).
+func isTailFollow(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--follow" || strings.HasPrefix(a, "--follow=") {
+			return true
+		}
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' {
+			if strings.ContainsAny(a[1:], "fF") {
+				return true
+			}
+		}
 	}
 	return false
 }
