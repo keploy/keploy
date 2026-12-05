@@ -780,11 +780,10 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	}
 	for _, d := range decls {
 		for _, vp := range d.requestPlaces() {
-			if o, clock := clockAt[vp.place.String()]; clock {
-				// Two learnings that disagree on what the place holds: a
-				// variable's value, which its recorded value is put back
-				// at, and a read of the clock, which is checked as it
-				// came. keploy cannot hold one value to both.
+			o, clock := clockAt[vp.place.String()]
+			if clock && !vp.whole() {
+				// A word-level variable inside a whole-leaf clock read cannot
+				// be checked against both without moving the clock text.
 				return refuse(fmt.Sprintf("%s was learned both as variable %s and as %s, a read of the application's clock: keploy cannot hold one value to both, so it refuses the call. Record the test again", vp.raw, d.name, o.String()))
 			}
 			r, ok := rec.read(vp)
@@ -829,7 +828,13 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 			if l.body && l.kind != r.kind && typeChange == nil {
 				typeChange = typeChanged(m.Name, d.name, vp, r.raw, l.raw)
 			}
-			if k := leafKey(vp.place); vp.whole() {
+			if clock {
+				// A read of the application's clock a variable also binds or
+				// uses keeps the call's own live value so fitsRecording
+				// (strictDiff) checks it against this call's clock window,
+				// while liveAt records it for holdVariables (parity with
+				// Mongo's variable pass).
+			} else if k := leafKey(vp.place); vp.whole() {
 				if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
 					return nil, nil
 				}
