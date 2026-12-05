@@ -124,8 +124,8 @@ func TestAClientIDNoEarlierLeafHoldsWholeInBothRunsStaysRefused(t *testing.T) {
 	})
 	t.Run("non-signed paired words read one by one", func(t *testing.T) {
 		const (
-			rVal = "client_69f0abcd1234567890abcdef"
-			lVal = "client_69f1fedcba0987654321fedc"
+			rVal = "order,69f0abcd1234567890abcdef,item,111111112222222233333333"
+			lVal = "order,69f1fedcba0987654321fedc,item,444444445555555566666666"
 		)
 		for _, d := range Decide(staffBlockCall(t, rVal, lVal, rVal, lVal)) {
 			if d.At.Word < 0 {
