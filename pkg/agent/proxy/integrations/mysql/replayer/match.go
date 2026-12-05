@@ -1242,9 +1242,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								return false
 							}
 						}
-						if _, dup := seenStartup[om]; dup {
-							continue
-						}
 						if !yield(om) {
 							stopped = true
 							return false

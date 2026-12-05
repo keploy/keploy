@@ -1262,11 +1262,12 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 			var offDNS []*models.Mock
 			seenQtypes := make(map[uint16]int)
 			_ = dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
+				chunk = m.FilterWindowChunk(chunk)
 				for _, mk := range chunk {
 					if mk == nil || mk.Spec.DNSReq == nil {
 						continue
 					}
-					// Keep up to 16 canonical answers per qtype (A, AAAA, SRV, ...)
+					// Keep up to 16 canonical visible answers per qtype (A, AAAA, SRV, ...)
 					// so a giant cohort of A records never truncates an off-heap AAAA record.
 					if seenQtypes[mk.Spec.DNSReq.Qtype] < 16 {
 						seenQtypes[mk.Spec.DNSReq.Qtype]++
@@ -4675,7 +4676,7 @@ func (m *MockManager) HasDeferredGiantCohort(kind models.Kind, keys ...string) b
 // FilterWindowChunk implements integrations.WindowChunkFilter.
 func (m *MockManager) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	if v := m.exactView(); v != nil {
-		return v.withLearned(v.unspent(chunk))
+		return v.keep(chunk)
 	}
 	return chunk
 }

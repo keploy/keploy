@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -644,54 +645,78 @@ func TestUnfilteredWindow_B5_And_N4_IncrementalTreeDbIndexes(t *testing.T) {
 	}
 }
 
-// TestUnfilteredWindow_B6_MissAnnotation_And_WrapperUnwrap verifies B6 and
-// M-PROVEN: WindowMissAnnotation reports resident-vs-total counts when N < M,
-// and BeginWindowCall / EnsureWindowCohort / WindowMissAnnotation unwrap
-// cleanly through *heldScope and *scopedMockDb. Kills M-B6 and M-PROVEN.
+// TestUnfilteredWindow_B6_MissAnnotation_And_WrapperUnwrap verifies B6,
+// M-PROVEN, and R3-B2: WindowMissAnnotation reports resident-vs-total counts
+// when N < M, BeginWindowCall / EnsureWindowCohort / WindowMissAnnotation
+// unwrap cleanly through *heldScope and *scopedMockDb, and FilterWindowChunk
+// enforces exactView.shows under real KEPLOY_PROVEN=1 (using t.Setenv because
+// switchtest.Main strips inherited KEPLOY_PROVEN). Kills M-B6, M-PROVEN, M-R3-B2.
 func TestUnfilteredWindow_B6_MissAnnotation_And_WrapperUnwrap(t *testing.T) {
 	registerTestWindowExtractor(t)
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	mocks := make([]*models.Mock, 200)
-	for i := 0; i < 200; i++ {
-		mocks[i] = makeTestWindowMock(fmt.Sprintf("b6-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
-			"wkey": fmt.Sprintf("b6k-%d", i),
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			if got := provenswitch.On(); got != (proven == "1") {
+				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			}
+
+			mocks := make([]*models.Mock, 200)
+			for i := 0; i < 200; i++ {
+				mocks[i] = makeTestWindowMock(fmt.Sprintf("b6-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+					"wkey": fmt.Sprintf("b6k-%d", i),
+				})
+			}
+			disk := newTestWindowDisk(t, mocks)
+			win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewUnfilteredWindow: %v", err)
+			}
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+			// Wrap mm in both *heldScope (PROVEN=1) and *scopedMockDb!
+			mm.ServeExactTest("t1", nil)
+			held, _ := mm.HoldToRound(mm.MarkCallRound())
+			scoped := &scopedMockDb{MockMemDb: held}
+
+			ann := integrations.WindowMissAnnotation(scoped, testWindowKind)
+			if !strings.Contains(ann, "loaded of 200 unfiltered mocks") {
+				t.Fatalf("WindowMissAnnotation through scoped->held->MockManager = %q, want 'closest among N loaded of 200 unfiltered mocks' (B6/M-PROVEN)", ann)
+			}
+			end := integrations.BeginWindowCall(scoped)
+			if win.InFlight() != 1 {
+				t.Fatalf("BeginWindowCall through wrappers did not increment inFlight (M-PROVEN)")
+			}
+			if err := integrations.EnsureWindowCohort(scoped, testWindowKind, "b6k-199"); err != nil {
+				t.Fatalf("EnsureWindowCohort through wrappers: %v", err)
+			}
+			end()
+			if win.InFlight() != 0 {
+				t.Fatalf("BeginWindowCall release did not decrement inFlight")
+			}
+			win.mu.Lock()
+			_, ok := win.residentByName["b6-0199"]
+			win.mu.Unlock()
+			if !ok {
+				t.Fatalf("b6-0199 was not admitted via EnsureWindowCohort through scoped->held wrappers (M-PROVEN)")
+			}
+
+			// R3-B2: under real KEPLOY_PROVEN=1 exact serving, FilterWindowChunk on
+			// both MockManager and heldScope MUST call v.keep (enforcing exactView.shows),
+			// dropping off-heap mocks not shown to open test "t1" (prevents infinite retry loop).
+			if proven == "1" {
+				otherMock := makeTestWindowMock("other-test-session", testWindowKind, base.Add(50*time.Second), nil)
+				if got := mm.FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
+					t.Fatalf("R3-B2 violation: MockManager.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
+				}
+				if got := held.(integrations.WindowChunkFilter).FilterWindowChunk([]*models.Mock{otherMock}); len(got) != 0 {
+					t.Fatalf("R3-B2 violation: heldScope.FilterWindowChunk returned %d unshown mocks under ServeExactTest, want 0", len(got))
+				}
+			}
 		})
-	}
-	disk := newTestWindowDisk(t, mocks)
-	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
-	if err != nil {
-		t.Fatalf("NewUnfilteredWindow: %v", err)
-	}
-	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
-	mm.SetUnfilteredWindow(win)
-	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-
-	// Wrap mm in both *heldScope (PROVEN=1) and *scopedMockDb!
-	mm.ServeExactTest("t1", nil)
-	held, _ := mm.HoldToRound(mm.MarkCallRound())
-	scoped := &scopedMockDb{MockMemDb: held}
-
-	ann := integrations.WindowMissAnnotation(scoped, testWindowKind)
-	if !strings.Contains(ann, "loaded of 200 unfiltered mocks") {
-		t.Fatalf("WindowMissAnnotation through scoped->held->MockManager = %q, want 'closest among N loaded of 200 unfiltered mocks' (B6/M-PROVEN)", ann)
-	}
-	end := integrations.BeginWindowCall(scoped)
-	if win.InFlight() != 1 {
-		t.Fatalf("BeginWindowCall through wrappers did not increment inFlight (M-PROVEN)")
-	}
-	if err := integrations.EnsureWindowCohort(scoped, testWindowKind, "b6k-199"); err != nil {
-		t.Fatalf("EnsureWindowCohort through wrappers: %v", err)
-	}
-	end()
-	if win.InFlight() != 0 {
-		t.Fatalf("BeginWindowCall release did not decrement inFlight")
-	}
-	win.mu.Lock()
-	_, ok := win.residentByName["b6-0199"]
-	win.mu.Unlock()
-	if !ok {
-		t.Fatalf("b6-0199 was not admitted via EnsureWindowCohort through scoped->held wrappers (M-PROVEN)")
 	}
 }
 

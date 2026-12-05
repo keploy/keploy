@@ -1544,12 +1544,12 @@ func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error 
 func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
 
 // FilterWindowChunk implements integrations.WindowChunkFilter so transient
-// giant-cohort chunks streamed off-heap honor h's round-hold, unspent, and
-// learned-state visibility filters identically to GetUnFilteredMocks.
+// giant-cohort chunks streamed off-heap honor h's round-hold, exactView.shows,
+// unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
 func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	out, _ := h.held(chunk, nil)
 	if v := h.readView(); v != nil {
-		out = v.withLearned(v.unspent(out))
+		out = v.keep(out)
 	}
 	return out
 }

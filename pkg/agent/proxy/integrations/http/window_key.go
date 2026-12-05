@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"sort"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -177,9 +178,6 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 				}
 				ri++
 			}
-			if _, dup := seenStartup[om]; dup {
-				continue
-			}
 			if !push(om) {
 				return false
 			}
@@ -190,6 +188,109 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 	}
 	for !stopped && ri < len(resHTTP) {
 		if !push(resHTTP[ri]) {
+			break
+		}
+		ri++
+	}
+	if !stopped {
+		flush()
+	}
+	return nil
+}
+
+// mergeHTTPGiantByReqTime streams all candidate HTTP mocks (perTest, startup,
+// resident session, and off-heap giant cohort) in exact record order
+// (recordedBefore: ReqTimestampMock) for stateful cursor resolution (R3-B3).
+// Unlike mergeHTTPGiantChunks (which orders by SortOrder and moves served
+// resident mocks to the end), merging by ReqTimestampMock keeps SortOrder-bumped
+// resident mocks in their original recorded slot so cursor index N always picks
+// the exact N-th recording in record order without bulk-inserting the cohort.
+func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	startup, err := mockDb.GetStartupMocks()
+	if err != nil {
+		return err
+	}
+	resSession, err := mockDb.GetSessionScopedMocks()
+	if err != nil {
+		return err
+	}
+
+	// Collect all in-memory HTTP candidates (perTest + startup + resident session)
+	// deduplicated by name and sorted by recordedBefore (ReqTimestampMock).
+	seenInMem := make(map[string]struct{}, len(perTest)+len(startup)+len(resSession))
+	inMem := make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession))
+	addInMem := func(list []*models.Mock) {
+		for _, m := range list {
+			if m == nil || m.Kind != models.HTTP {
+				continue
+			}
+			if m.Name != "" {
+				if _, dup := seenInMem[m.Name]; dup {
+					continue
+				}
+				seenInMem[m.Name] = struct{}{}
+			}
+			inMem = append(inMem, m)
+		}
+	}
+	addInMem(perTest)
+	addInMem(startup)
+	addInMem(resSession)
+	sort.SliceStable(inMem, func(i, j int) bool {
+		return recordedBefore(inMem[i], inMem[j])
+	})
+
+	buf := make([]*models.Mock, 0, chunkSize)
+	stopped := false
+	flush := func() bool {
+		if len(buf) == 0 {
+			return true
+		}
+		ok := visit(buf)
+		buf = buf[:0]
+		if !ok {
+			stopped = true
+		}
+		return ok
+	}
+	push := func(m *models.Mock) bool {
+		if m == nil {
+			return true
+		}
+		buf = append(buf, m)
+		if len(buf) >= chunkSize {
+			return flush()
+		}
+		return true
+	}
+
+	ri := 0
+	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+		for _, om := range offChunk {
+			if om != nil && om.Name != "" {
+				if _, dup := seenInMem[om.Name]; dup {
+					continue
+				}
+			}
+			for ri < len(inMem) && !recordedBefore(om, inMem[ri]) {
+				if !push(inMem[ri]) {
+					return false
+				}
+				ri++
+			}
+			if !push(om) {
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	for !stopped && ri < len(inMem) {
+		if !push(inMem[ri]) {
 			break
 		}
 		ri++
