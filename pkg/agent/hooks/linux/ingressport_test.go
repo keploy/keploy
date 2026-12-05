@@ -329,8 +329,24 @@ func TestOpenIngressParkAvoidsReservedPorts(t *testing.T) {
 		if !errors.Is(err, wantErr) || ln != nil {
 			t.Fatalf("got (%v, %v), want (nil, %v)", ln, err, wantErr)
 		}
+		if !strings.Contains(err.Error(), "could not avoid reserved ports") {
+			t.Fatalf("error %q does not attribute exhaustion to reserved-port avoidance", err.Error())
+		}
 		if !first.closed {
 			t.Fatal("colliding listener was leaked after listen error")
+		}
+	})
+
+	t.Run("returns underlying listen error directly when first bind fails", func(t *testing.T) {
+		wantErr := errors.New("permission denied")
+		ln, err := openIngressPark(func(context.Context, string, string) (net.Listener, error) {
+			return nil, wantErr
+		}, []uint16{45995})
+		if !errors.Is(err, wantErr) || ln != nil {
+			t.Fatalf("got (%v, %v), want (nil, %v)", ln, err, wantErr)
+		}
+		if strings.Contains(err.Error(), "could not avoid reserved ports") {
+			t.Fatalf("first-attempt error %q should not claim reserved-port exhaustion", err.Error())
 		}
 	})
 
