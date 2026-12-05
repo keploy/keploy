@@ -159,6 +159,17 @@ func StartUnsupported(name string) error {
 		"or pass --cmd-type native if the application itself runs on the host", name)
 }
 
+// ExecUnsupported is the error for a command that runs its application or test
+// suite inside an already-running container with `exec`: the container was
+// created without keploy's network and PID namespaces, and they cannot be added
+// to it.
+func ExecUnsupported(name string) error {
+	return fmt.Errorf("keploy cannot capture traffic from `%[1]s exec`: its container was "+
+		"created without keploy's network and PID namespaces, and they cannot be added to it. "+
+		"Start the application with `%[1]s run` or `%[1]s compose up` instead, "+
+		"or pass --cmd-type native if the application itself runs on the host", name)
+}
+
 // Invocation finds the container engine a command runs its application in.
 //
 // A command runs its application in a container when one of its commands
@@ -189,6 +200,154 @@ func Invocation(command string) (name string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// ExecInvocation reports whether command runs its application or test suite via
+// a container `exec` (`docker exec`, `podman exec`, `docker container exec`,
+// `docker compose exec`, `docker-compose exec`, and wrapped forms) with no
+// foreground container start and no host command following it.
+func ExecInvocation(command string) (name string, ok bool) {
+	if _, ok := Invocation(command); ok {
+		return "", false
+	}
+	cmds := parsedCommands(command, false)
+	for i, c := range cmds {
+		if name, ok := engineExec(c.words); ok && !hasHostCommandAfter(cmds, i) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// RunsInContainer is the single source of truth for whether command runs its
+// application or test suite inside a container (Docker or Podman) rather than
+// natively on the host. It returns the engine name and true for:
+//   - any foreground container start anywhere in the command (Invocation),
+//     including wrapper forms such as `sudo -E docker compose`, `env A=1 docker
+//     compose`, `/usr/bin/docker compose`, `docker --context x compose`, and
+//     `A=1 docker run`;
+//   - a container `exec` (`docker exec`, `podman exec`, `docker container
+//     exec`, `docker compose exec`, `docker-compose exec`, and wrapped forms)
+//     when no host command follows it (so `cd . && docker compose exec -T db
+//     psql ... && ./app` remains a host command while `docker exec app go test`
+//     and `cd svc && docker exec app go test && docker compose down` are
+//     container commands);
+//   - a standalone detached container start (`docker start app`, `docker
+//     compose up -d`, `sudo -E docker run -d img`) with no host command
+//     following it.
+func RunsInContainer(command string) (name string, ok bool) {
+	if name, ok := Invocation(command); ok {
+		return name, true
+	}
+	if name, ok := ExecInvocation(command); ok {
+		return name, true
+	}
+	cmds := parsedCommands(command, false)
+	for i, c := range cmds {
+		if name, detached, ok := engineIn(c.words); ok && detached && !hasHostCommandAfter(cmds, i) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// LeadingContainerStart reports whether command's first simple command is
+// itself the container start that runs the application (RunsInContainer is
+// true, ExecInvocation is false, and the first simple command starts a
+// container without a later command starting a foreground container).
+func LeadingContainerStart(command string) bool {
+	if _, runs := RunsInContainer(command); !runs {
+		return false
+	}
+	if _, isExec := ExecInvocation(command); isExec {
+		return false
+	}
+	cmds := parsedCommands(command, false)
+	if len(cmds) == 0 {
+		return false
+	}
+	_, detached, ok := engineIn(cmds[0].words)
+	if !ok {
+		return false
+	}
+	if !detached {
+		return true
+	}
+	if _, fg := Invocation(command); fg {
+		return false
+	}
+	return true
+}
+
+// hasHostCommandAfter reports whether any simple command after cmds[idx] is a
+// host command (rather than a pipe consumer of cmds[idx]'s or a teardown engine
+// command's own pipeline, an engine teardown/helper command, or a shell
+// status/logging trailer such as `true`, `false`, `:`, `echo`, `printf`, or
+// `exit`).
+func hasHostCommandAfter(cmds []shellCommand, idx int) bool {
+	inPipeline := true
+	for j := idx + 1; j < len(cmds); j++ {
+		if inPipeline && cmds[j].piped {
+			continue
+		}
+		if _, isEngine := engineOf(cmds[j].words); isEngine {
+			inPipeline = true
+			continue
+		}
+		inPipeline = false
+		if isStatusTrailer(cmds[j].words) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isStatusTrailer(words []string) bool {
+	i := program(words)
+	if i < 0 {
+		return true
+	}
+	switch programName(strings.ToLower(words[i])) {
+	case "true", "false", ":", "echo", "printf", "exit":
+		return true
+	}
+	return false
+}
+
+// engineExec reports whether words invokes a container engine's exec
+// subcommand (`exec`, `container exec`, `compose exec`, or `*-compose exec`).
+func engineExec(words []string) (name string, ok bool) {
+	name, isEngine := engineOf(words)
+	if !isEngine {
+		return "", false
+	}
+	i := program(words)
+	args := words[i+1:]
+	if strings.HasSuffix(programName(strings.ToLower(words[i])), "-compose") {
+		return name, composeExec(args)
+	}
+	sub, at, found := subcommand(args)
+	if !found {
+		return "", false
+	}
+	rest := args[at+1:]
+	switch strings.ToLower(sub) {
+	case "exec":
+		return name, true
+	case "container":
+		if len(rest) > 0 && strings.EqualFold(rest[0], "exec") {
+			return name, true
+		}
+	case "compose":
+		return name, composeExec(rest)
+	}
+	return "", false
+}
+
+func composeExec(args []string) bool {
+	i := composeSubcommandAt(args)
+	return i < len(args) && strings.EqualFold(args[i], "exec")
 }
 
 // program is the index of a simple command's program word, past wrappers
@@ -240,7 +399,7 @@ func engineIn(words []string) (name string, detached, ok bool) {
 	}
 	i := program(words)
 	args := words[i+1:]
-	if strings.HasSuffix(strings.ToLower(words[i]), "-compose") {
+	if strings.HasSuffix(programName(strings.ToLower(words[i])), "-compose") {
 		detached, ok = composeStart(args)
 		return name, detached, ok
 	}
@@ -715,6 +874,11 @@ func isWrapperArgument(w string) bool {
 // redirection (2>&1, &>, >|) does not split, and a backslash before a newline
 // continues the line. A backslash escapes only inside double quotes, as sh's
 // does there; elsewhere it is kept, so a Windows path stays one.
+type shellCommand struct {
+	words []string
+	piped bool // preceded by a single `|` pipe operator
+}
+
 func commands(command string) [][]string { return splitCommands(command, false) }
 
 // rawCommands is commands with each word as the command writes it: its
@@ -725,26 +889,39 @@ func commands(command string) [][]string { return splitCommands(command, false) 
 func rawCommands(command string) [][]string { return splitCommands(command, true) }
 
 func splitCommands(command string, raw bool) [][]string {
+	parsed := parsedCommands(command, raw)
+	out := make([][]string, len(parsed))
+	for i, c := range parsed {
+		out[i] = c.words
+	}
+	return out
+}
+
+func parsedCommands(command string, raw bool) []shellCommand {
 	var (
-		all     [][]string
-		words   []string // the current command's words so far
-		word    strings.Builder
-		inWord  bool
-		quote   rune
-		prev    rune
-		runes   = []rune(command)
-		endWord = func() {
+		all          []shellCommand
+		words        []string // the current command's words so far
+		word         strings.Builder
+		inWord       bool
+		quote        rune
+		prev         rune
+		currentPiped bool
+		runes        = []rune(command)
+		endWord      = func() {
 			if inWord {
 				words = append(words, word.String())
 				word.Reset()
 				inWord = false
 			}
 		}
-		endCommand = func() {
+		endCommand = func(nextPiped bool) {
 			endWord()
 			if len(words) > 0 {
-				all = append(all, words)
+				all = append(all, shellCommand{words: words, piped: currentPiped})
 				words = nil
+				currentPiped = nextPiped
+			} else if !nextPiped {
+				currentPiped = false
 			}
 		}
 	)
@@ -805,15 +982,28 @@ func splitCommands(command string, raw bool) [][]string {
 		case c == '|' && prev == '>':
 			word.WriteRune(c) // >|
 			inWord = true
-		case c == '\n' || c == ';' || c == '&' || c == '|':
-			endCommand()
+		case c == '|' && next == '|':
+			endCommand(false)
+			i++
+		case c == '|' && next == '&':
+			endCommand(true)
+			i++
+		case c == '|':
+			endCommand(true)
+		case c == '\n':
+			if len(words) == 0 && !inWord && currentPiped {
+				continue // newline immediately after `|` or `|&` continues the pipeline
+			}
+			endCommand(false)
+		case c == ';' || c == '&':
+			endCommand(false)
 		default:
 			word.WriteRune(c)
 			inWord = true
 		}
 		prev = c
 	}
-	endCommand()
+	endCommand(false)
 	return all
 }
 

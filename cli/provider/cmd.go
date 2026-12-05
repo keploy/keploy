@@ -1134,15 +1134,17 @@ func mentionsDockerBinary(command string) bool {
 // container keploy cannot capture:
 //
 //   - one on a container engine this build cannot drive (engine.Unsupported);
-//   - one keploy would run as a host process: an engine invocation, as the
-//     command's application (engine.Invocation: a command that only starts
-//     dependencies in containers runs its application on the host, and is
-//     fine), that the kind detection does not spell out (sudo -E docker run,
+//   - one keploy would run as a host process or inside an already-running
+//     container: a container command classified by engine.RunsInContainer
+//     (foreground starts via engine.Invocation, container exec via
+//     engine.ExecInvocation, or standalone detached starts; a command that only
+//     starts dependencies or runs setup execs before a host application is
+//     fine) that kind detection does not rewrite (sudo -E docker run,
 //     /usr/bin/podman run, the engine's own flags before the subcommand, a
-//     build before it, a subcommand keploy does not drive such as podman kube
-//     play). That resolves to native, keploy runs the engine CLI as the
-//     application, and the container it starts is out of sight: the run used
-//     to end with nothing recorded, and no word why.
+//     build before it, container exec, or a subcommand keploy does not drive
+//     such as podman kube play). That resolves to native, keploy runs the
+//     engine CLI as the application, and the container is out of sight: the
+//     run used to end with nothing recorded, and no word why.
 //
 // Callers pass the command that will actually run (a base path or
 // --from-container sets it aside, and then nothing is refused), and call it
@@ -1180,7 +1182,12 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	}
 	if utils.IsDockerCmd(kind) {
 		// A container kind runs on the engine the command drives, detached
-		// or not.
+		// or not. Also check RunsInContainer so a mixed-engine chain cannot
+		// bypass an unsupported engine check behind a detached prefix.
+		if name, ok := engine.RunsInContainer(command); ok && !engine.Supported(name) {
+			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+			return engine.Unsupported(name)
+		}
 		if name := engine.Detect(command); !engine.Supported(name) {
 			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 			return engine.Unsupported(name)
@@ -1191,13 +1198,17 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 		return err
 	}
-	name, ok := engine.Invocation(command)
+	name, ok := engine.RunsInContainer(command)
 	if !ok {
 		return nil
 	}
 	if !engine.Supported(name) {
 		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 		return engine.Unsupported(name)
+	}
+	if _, isExec := engine.ExecInvocation(command); isExec {
+		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+		return engine.ExecUnsupported(name)
 	}
 	utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 	return fmt.Errorf("keploy captures a container's traffic only from a command that starts with "+

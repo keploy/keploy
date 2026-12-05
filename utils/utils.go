@@ -39,6 +39,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils/linkout"
 	keployLog "go.keploy.io/server/v3/utils/log"
 	"go.keploy.io/server/v3/utils/plaintcp"
@@ -1008,11 +1009,46 @@ func FindDockerCmd(cmd string) CmdType {
 	dockerComposePatterns := []string{"docker-compose", "sudo docker-compose", "docker compose", "sudo docker compose",
 		"podman-compose", "sudo podman-compose", "podman compose", "sudo podman compose"}
 
-	// Check for Docker Compose command patterns and file extensions
-	for _, pattern := range dockerComposePatterns {
-		if strings.HasPrefix(cmdLower, pattern) {
-			return DockerCompose
+	// Only rewriteable container launches qualify: a setup/teardown command,
+	// a detached dependency followed by a host command or a different
+	// foreground/wrapped container launch, or a container `exec` is not
+	// directly rewriteable by keploy and stays Native so refuseEngineCommand
+	// handles it via engine.RunsInContainer.
+	//
+	// Preserve backward compatibility for single commands whose engine binary
+	// and subcommand were separated only by a newline (e.g. `podman\n run app`)
+	// without lowercasing flags or collapsing multi-command scripts.
+	isRewriteableStart := func() bool {
+		if engine.LeadingContainerStart(cmd) {
+			return true
 		}
+		if strings.ContainsAny(cmd, ";&|") || !strings.ContainsRune(cmd, '\n') {
+			return false
+		}
+		firstLine, _, _ := strings.Cut(cmd, "\n")
+		firstFields := strings.Fields(strings.ToLower(firstLine))
+		if len(firstFields) == 0 {
+			return false
+		}
+		last := firstFields[len(firstFields)-1]
+		if last != "docker" && last != "podman" && last != "docker-compose" && last != "podman-compose" {
+			return false
+		}
+		return engine.LeadingContainerStart(strings.Join(strings.Fields(cmd), " "))
+	}
+	matchCompose := func(s string) bool {
+		for _, pattern := range dockerComposePatterns {
+			if strings.HasPrefix(s, pattern) {
+				return true
+			}
+		}
+		return false
+	}
+	if matchCompose(cmdLower) {
+		if !isRewriteableStart() {
+			return Native
+		}
+		return DockerCompose
 	}
 	// Leading shell NAME=value assignments directly before a compose command
 	// (`COMPOSE_COMPATIBILITY=true docker compose up`, `APP_CONTAINER=x docker
@@ -1023,6 +1059,9 @@ func FindDockerCmd(cmd string) CmdType {
 		restLower := strings.Join(strings.Fields(strings.ToLower(rest)), " ")
 		for _, pattern := range []string{"docker-compose", "docker compose", "podman-compose", "podman compose"} {
 			if strings.HasPrefix(restLower, pattern) {
+				if !isRewriteableStart() {
+					return Native
+				}
 				return DockerCompose
 			}
 		}
@@ -1030,12 +1069,18 @@ func FindDockerCmd(cmd string) CmdType {
 	// Check for Docker start command patterns
 	for _, pattern := range dockerStartPatterns {
 		if strings.HasPrefix(cmdLower, pattern) {
+			if !isRewriteableStart() {
+				return Native
+			}
 			return DockerStart
 		}
 	}
 	// Check for Docker run command patterns
 	for _, pattern := range dockerRunPatterns {
 		if strings.HasPrefix(cmdLower, pattern) {
+			if !isRewriteableStart() {
+				return Native
+			}
 			return DockerRun
 		}
 	}

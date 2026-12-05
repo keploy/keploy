@@ -160,6 +160,104 @@ func TestInvocationIsTheApplications(t *testing.T) {
 	}
 }
 
+func TestRunsInContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cmd    string
+		want   string
+		wantOK bool
+	}{
+		// Bare container commands
+		{"docker run", "docker run --rm app", Docker, true},
+		{"sudo docker run", "sudo docker run --rm app", Docker, true},
+		{"docker compose run", "docker compose run --rm tests", Docker, true},
+		{"docker-compose up", "docker-compose up --abort-on-container-exit", Docker, true},
+		{"inline env compose", "COMPOSE_FILE=ci.yml docker compose up", Docker, true},
+		{"sudo podman compose", "sudo podman compose up", Podman, true},
+		{"standalone docker start", "docker start app", Docker, true},
+		{"standalone docker compose up -d", "docker compose up -d", Docker, true},
+		{"standalone sudo -E docker run -d", "sudo -E docker run -d img", Docker, true},
+
+		// Wrapper forms
+		{"sudo -E docker compose", "sudo -E docker compose run --rm tests", Docker, true},
+		{"env A=1 docker compose", "env A=1 docker compose run --rm tests", Docker, true},
+		{"full path docker compose", "/usr/bin/docker compose run --rm tests", Docker, true},
+		{"docker --context x compose", "docker --context x compose run --rm tests", Docker, true},
+		{"A=1 docker run", "A=1 docker run --rm app", Docker, true},
+		{"env A=1 podman run", "env A=1 podman run --rm app", Podman, true},
+
+		// Container exec (foreground, wrapped, final, or followed only by teardown/trailer)
+		{"docker exec", "docker exec app go test ./...", Docker, true},
+		{"docker exec with flags", "docker exec -it -e CI=1 -w /app app pytest -q", Docker, true},
+		{"docker container exec", "docker container exec app go test ./...", Docker, true},
+		{"docker compose exec", "docker compose exec -T app pytest", Docker, true},
+		{"docker compose -f exec", "docker compose -f ci.yml exec -T -e FOO=1 app pytest", Docker, true},
+		{"docker-compose exec", "docker-compose exec app go test ./...", Docker, true},
+		{"podman exec", "podman exec app go test ./...", Podman, true},
+		{"podman container exec", "podman container exec app pytest", Podman, true},
+		{"podman compose exec", "podman compose exec -T app pytest", Podman, true},
+		{"podman-compose exec", "podman-compose exec app pytest", Podman, true},
+		{"wrapped sudo -E docker exec", "sudo -E docker exec app pytest", Docker, true},
+		{"wrapped env path context exec", "env A=1 /usr/bin/docker --context prod exec -e K=V app go test ./...", Docker, true},
+		{"A=1 docker exec", "A=1 docker exec app go test ./...", Docker, true},
+		{"cd then docker exec", "cd svc && docker exec app go test ./...", Docker, true},
+		{"docker exec then compose down", "docker exec app go test ./... && docker compose down", Docker, true},
+		{"docker exec with || true trailer", "docker exec app go test ./... || true", Docker, true},
+		{"docker exec with || /bin/true trailer", "docker exec app go test ./... || /bin/true", Docker, true},
+		{"docker exec with ; echo done trailer", "docker exec app go test ./... ; echo done", Docker, true},
+		{"docker exec with rc teardown exit trailer", "docker exec app go test ./...; rc=$?; docker compose down; exit $rc", Docker, true},
+		{"docker exec piped to tee", "docker exec app go test ./... 2>&1 | tee test.log", Docker, true},
+		{"docker exec bash |& tee", "docker exec app go test ./... |& tee test.log", Docker, true},
+		{"docker exec multiline pipe to tee", "docker exec app go test ./... |\n  tee test.log", Docker, true},
+		{"docker exec piped to tee then compose down", "docker exec app go test ./... | tee out.log && docker compose down", Docker, true},
+		{"docker exec then piped compose down", "docker exec app go test ./... && docker compose down | tee down.log", Docker, true},
+		{"compose up -d then compose exec", "docker compose up -d && docker compose exec -T app pytest", Docker, true},
+		{"docker run -d then docker exec", "docker run -d db && docker exec app go test ./...", Docker, true},
+		{"docker run -d then podman exec", "docker run -d db && podman exec app pytest", Podman, true},
+		{"compose up -d then podman run", "docker compose up -d db && podman run --rm app", Podman, true},
+		{"windows docker.exe exec", `C:\Docker\docker.exe exec app pytest`, Docker, true},
+		{"windows docker-compose.exe exec", `C:\Docker\docker-compose.exe exec app pytest`, Docker, true},
+		{"windows docker-compose.exe up", `C:\Docker\docker-compose.exe up`, Docker, true},
+		{"standalone docker exec -d", "docker exec -d app worker", Docker, true},
+
+		// Setup exec or detached dependency followed by host command -> HOST
+		{"setup compose exec then host app", "cd . && docker compose exec -T db psql -c 'select 1' && ./app", "", false},
+		{"bare setup compose exec then host app", "docker compose exec -T db psql -c 'select 1' && ./app", "", false},
+		{"setup docker exec piped then host app", "docker exec -T db psql -c 'select 1' | grep -q 1 && ./app", "", false},
+		{"setup docker exec then host tests", "docker exec -T db psql -c 'select 1' && go test ./...", "", false},
+		{"detached docker exec then host tests", "docker exec -d app worker && go test ./...", "", false},
+		{"detached compose dep then host app", "cd svc && docker compose up -d db && go run .", "", false},
+		{"bare detached compose dep then host app", "docker compose up -d db && ./app", "", false},
+		{"case-sensitive -P -d docker run dep then host", "docker run -P -d --name db postgres && ./app", "", false},
+		{"case-sensitive -V -d compose up dep then host", "docker compose up -V -d db && ./app", "", false},
+		{"case-sensitive -T -d compose run dep then host", "docker compose run -T -d migrate && ./app", "", false},
+		{"case-sensitive -Vd compose up dep then host", "docker compose up -Vd db && ./app", "", false},
+		{"newline detached start dep then host -a", "docker start db\n./app -a", "", false},
+		{"detached docker run dep then host app", "make deps && docker run -d -p 5432:5432 postgres && ./app", "", false},
+		{"bare detached docker run dep then host app", "docker run -d -p 5432:5432 postgres && ./app", "", false},
+		{"bare detached docker start dep then host app", "docker start db && ./app", "", false},
+		{"newline detached compose then host tests", "FOO=1\ndocker compose up -d && go test ./...", "", false},
+		{"setup exec then echo piped to host app", "docker exec -T db psql -c 'select 1' && echo ready | ./app", "", false},
+
+		// Native host commands
+		{"empty", "", "", false},
+		{"go test", "go test -p 1 -json ./...", "", false},
+		{"pytest", "pytest -q", "", false},
+		{"host test then compose down", "go test ./... && docker compose down", "", false},
+		{"DOCKER_HOST env native", "DOCKER_HOST=unix:///var/run/docker.sock go test ./...", "", false},
+		{"npm script docker exec", "npm run docker exec", "", false},
+		{"docker exec as arg", "python app.py --backend docker exec", "", false},
+		{"echo docker run", "echo docker run app", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := RunsInContainer(tc.cmd)
+			if ok != tc.wantOK || got != tc.want {
+				t.Errorf("RunsInContainer(%q) = (%q, %v), want (%q, %v)", tc.cmd, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
 // The engine a docker-mode command drives is the first one it runs to launch
 // containers, detached or not.
 func TestDetectTakesDetachedStartsToo(t *testing.T) {
