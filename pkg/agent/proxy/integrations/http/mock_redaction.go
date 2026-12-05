@@ -39,11 +39,6 @@ func mockLegacyNoiseChecker(m *models.Mock) *util.NoiseChecker {
 	return util.NewNoiseChecker(m.Noise)
 }
 
-// maxWholeBodyExpandBytes caps per-segment form expansion and non-JSON decoding
-// when the whole body is already marked redacted (the full body is already
-// recorded as an exact value).
-const maxWholeBodyExpandBytes = 64 << 10
-
 // mockRedactedExactValues returns the exact recorded string values at every
 // position marked in Mock.Redacted without compiling them into regex patterns.
 //
@@ -109,63 +104,61 @@ func mockRedactedExactValues(m *models.Mock) []string {
 	if lookup.HasRedactedBody() {
 		body := r.EffectiveBody()
 		if body != "" {
-			wholeBody := lookup.HasWholeBodyMark()
-			if wholeBody {
+			if lookup.HasWholeBodyMark() {
+				// Under a collapsed whole-body mark ("body"), emit ONLY the
+				// whole recorded body as exact noise — never expand container
+				// leaves (JSON, form, multipart, or form-like text), or
+				// unmarked non-secret siblings would be excused on
+				// swapped-secret calls in default mode.
 				addExact(body)
-			}
-			ct := headerValue(r.Header, "Content-Type")
-			form := fieldsForm(ct)
-			first := firstNonSpaceByte(body)
-			isJSONContainer := first == '{' || first == '['
-			largeWhole := wholeBody && len(body) > maxWholeBodyExpandBytes
-			if form == bodyFormURLEncoded && (!largeWhole || isJSONContainer) && variables.IsJSONDoc(body) {
-				form = bodyJSON
-			}
-			extractForm := func() {
-				for _, seg := range strings.Split(body, "&") {
-					if seg == "" {
-						continue
-					}
-					rawKey, rawVal, hasEq := strings.Cut(seg, "=")
-					key, err := url.QueryUnescape(rawKey)
-					if err != nil {
-						key = rawKey
-					}
-					if !lookup.HasRedactedFormKey(key) {
-						continue
-					}
-					// Emit both the raw "key=value" segment (read by form
-					// drift/noise helpers) and the decoded value (read by
-					// leaf-level learners and pattern checks).
-					addExact(seg)
-					if hasEq {
-						val, err := url.QueryUnescape(rawVal)
+			} else {
+				ct := headerValue(r.Header, "Content-Type")
+				form := fieldsForm(ct)
+				if form == bodyFormURLEncoded && variables.IsJSONDoc(body) {
+					form = bodyJSON
+				}
+				extractForm := func() {
+					for _, seg := range strings.Split(body, "&") {
+						if seg == "" {
+							continue
+						}
+						rawKey, rawVal, hasEq := strings.Cut(seg, "=")
+						key, err := url.QueryUnescape(rawKey)
 						if err != nil {
-							val = rawVal
+							key = rawKey
 						}
-						addExact(val)
-						addExact(url.QueryEscape(key) + "=" + url.QueryEscape(val))
+						if !lookup.HasRedactedFormKey(key) {
+							continue
+						}
+						// Emit both the raw "key=value" segment (read by form
+						// drift/noise helpers) and the decoded value (read by
+						// leaf-level learners and pattern checks).
+						addExact(seg)
+						if hasEq {
+							val, err := url.QueryUnescape(rawVal)
+							if err != nil {
+								val = rawVal
+							}
+							addExact(val)
+							addExact(url.QueryEscape(key) + "=" + url.QueryEscape(val))
+						}
 					}
 				}
-			}
-			switch form {
-			case bodyFormURLEncoded:
-				if !largeWhole {
+				switch form {
+				case bodyFormURLEncoded:
 					extractForm()
-				}
-			case bodyMultipart:
-				if parts, ok := multipartParts(ct, []byte(body)); ok {
-					for _, part := range parts {
-						if lookup.HasRedactedMultipartPart(part.name) {
-							addExact(string(part.data))
+				case bodyMultipart:
+					if parts, ok := multipartParts(ct, []byte(body)); ok {
+						for _, part := range parts {
+							if lookup.HasRedactedMultipartPart(part.name) {
+								addExact(string(part.data))
+							}
 						}
 					}
-				}
-			default:
-				if !largeWhole || isJSONContainer {
+				default:
 					if v, err := decodeJSONNumbers(body); err == nil {
 						collectMarkedJSONValues(lookup, v, "", addExact)
-					} else if !wholeBody && looksLikeFormEncoded(body) {
+					} else if looksLikeFormEncoded(body) {
 						extractForm()
 					}
 				}
@@ -174,18 +167,6 @@ func mockRedactedExactValues(m *models.Mock) []string {
 	}
 
 	return out
-}
-
-func firstNonSpaceByte(s string) byte {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ', '\t', '\r', '\n':
-			continue
-		default:
-			return s[i]
-		}
-	}
-	return 0
 }
 
 func collectMarkedJSONValues(lookup *models.RedactedLookup, v any, dotPath string, add func(string)) {

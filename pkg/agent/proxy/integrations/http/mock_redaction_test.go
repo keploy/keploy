@@ -330,3 +330,79 @@ func TestMockRedactedNoiseChecker_LargeWholeBodyNoRegexpOrExpansion(t *testing.T
 		t.Fatalf("expected 0 unanchored regex compiles for whole-body-marked mocks, got %d", got)
 	}
 }
+
+func TestMockRedactedExactValues_WholeBodyDoesNotExcuseSiblings(t *testing.T) {
+	cases := []struct {
+		name string
+		ct   string
+		body string
+	}{
+		{
+			name: "json_collapsed_small",
+			ct:   "application/json",
+			body: `{"order":"8861","password":"OBF_PASSWORD"}`,
+		},
+		{
+			name: "form_ct_json_collapsed_small",
+			ct:   "application/x-www-form-urlencoded",
+			body: `{"order":"8861","password":"OBF_PASSWORD"}`,
+		},
+		{
+			name: "form_collapsed_small",
+			ct:   "application/x-www-form-urlencoded",
+			body: "order=8861&password=OBF_PASSWORD",
+		},
+		{
+			name: "text_plain_form_like_collapsed",
+			ct:   "text/plain",
+			body: "order=8861&password=OBF_PASSWORD",
+		},
+		{
+			name: "no_ct_form_like_collapsed",
+			ct:   "",
+			body: "order=8861&password=OBF_PASSWORD",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hdrs := map[string]string{"Host": "api.example"}
+			if tc.ct != "" {
+				hdrs["Content-Type"] = tc.ct
+			}
+			m := makeTestHTTPMock("m-"+tc.name, "POST", "http://api.example/v1/o", hdrs, tc.body, nil, models.RedactedBody)
+			exact := mockRedactedExactValues(m)
+			if len(exact) != 1 || exact[0] != tc.body {
+				t.Fatalf("whole-body collapsed mock emitted %v, want only [%q]", exact, tc.body)
+			}
+			nc := mockRedactedNoiseChecker(m)
+			if nc == nil || !nc.IsNoisy(tc.body) {
+				t.Fatal("whole-body NoiseChecker failed to match full body")
+			}
+			if nc.IsNoisy("8861") || nc.IsNoisy("order=8861") || nc.IsNoisy("OBF_PASSWORD") {
+				t.Fatalf("whole-body NoiseChecker must not excuse individual leaves (8861=%v, order=8861=%v, pw=%v)",
+					nc.IsNoisy("8861"), nc.IsNoisy("order=8861"), nc.IsNoisy("OBF_PASSWORD"))
+			}
+		})
+	}
+
+	// Non-collapsed explicit form mark on text/plain or empty Content-Type still
+	// extracts ONLY the explicitly marked form key via looksLikeFormEncoded.
+	for _, ct := range []string{"text/plain", ""} {
+		hdrs := map[string]string{"Host": "api.example"}
+		if ct != "" {
+			hdrs["Content-Type"] = ct
+		}
+		m := makeTestHTTPMock("m-explicit-form", "POST", "http://api.example/v1/o", hdrs,
+			"order=8861&password=OBF_PASSWORD", nil, models.RedactedBodyFormPrefix+"password")
+		nc := mockRedactedNoiseChecker(m)
+		if nc == nil {
+			t.Fatalf("ct=%q: expected non-nil NoiseChecker", ct)
+		}
+		if !nc.IsNoisy("OBF_PASSWORD") || !nc.IsNoisy("password=OBF_PASSWORD") {
+			t.Fatalf("ct=%q: explicitly marked form key was not included in exact noise", ct)
+		}
+		if nc.IsNoisy("8861") || nc.IsNoisy("order=8861") {
+			t.Fatalf("ct=%q: unmarked sibling 'order' must not be excused", ct)
+		}
+	}
+}
