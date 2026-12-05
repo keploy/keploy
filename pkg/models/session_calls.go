@@ -29,6 +29,9 @@ type SessionCallRule struct {
 	// Method, when set, restricts the rule to one HTTP method
 	// (case-insensitive).
 	Method string `json:"method,omitempty" yaml:"method,omitempty" mapstructure:"method"`
+	// Path, when set, restricts the rule to that exact request path (never its
+	// subpaths). Mutually exclusive with PathPrefix.
+	Path string `json:"path,omitempty" yaml:"path,omitempty" mapstructure:"path"`
 	// PathPrefix, when set, restricts the rule to the paths it begins, on
 	// segment boundaries: "/oauth" matches "/oauth" and "/oauth/token", not
 	// "/oauthx". A PathPrefix that ends with "/" matches anything under it.
@@ -44,6 +47,8 @@ func (r SessionCallRule) Problem() string {
 		return "it names no host"
 	case strings.Contains(r.Host, "://") || strings.ContainsAny(r.Host, "/?#"):
 		return "its host is a URL or a path; name the host, and a port if it has one, as the request's Host header does"
+	case r.Path != "" && r.PathPrefix != "":
+		return "it sets both path and pathPrefix; set one or the other"
 	}
 	return ""
 }
@@ -59,6 +64,9 @@ func (r SessionCallRule) matches(method, host, path string) bool {
 	if !sessionCallHostMatches(r.Host, host) {
 		return false
 	}
+	if r.Path != "" {
+		return path == r.Path
+	}
 	if r.PathPrefix == "" {
 		return true
 	}
@@ -69,11 +77,17 @@ func (r SessionCallRule) matches(method, host, path string) bool {
 }
 
 // names reports whether the rule names a call of method to host and path
-// exactly: it states the method, and its PathPrefix is the call's whole path,
-// on a host it matches. Under the proven switch only such a rule serves a
+// exactly: it states the method, and its Path or PathPrefix is the call's whole
+// path, on a host it matches. Under the proven switch only such a rule serves a
 // test a recording made outside every test (Mock.DeclaredSessionCall).
 func (r SessionCallRule) names(method, host, path string) bool {
-	return r.Method != "" && r.PathPrefix == path && r.matches(method, host, path)
+	if r.Method == "" {
+		return false
+	}
+	if r.Path != "" {
+		return r.Path == path && r.matches(method, host, path)
+	}
+	return r.PathPrefix == path && r.matches(method, host, path)
 }
 
 func sessionCallHostMatches(rule, host string) bool {
