@@ -907,7 +907,7 @@ func stdGroups(rec, live string) bool {
 // a longer value), so no echo is answered here, as none is for a whole word
 // wordBy binds.
 func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
-	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) {
+	if len(rd.Instants) > 0 || !rd.ChangedShape && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 }) && !dottedSignedToken(rec, live) {
 		return Decision{}, false
 	}
 	var src []evPlace
@@ -920,6 +920,33 @@ func (dc *decider) wholeCopy(path string, bare variables.Address, rec, live stri
 		return Decision{}, false
 	}
 	return dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, src, ", the earliest place before the call that holds it whole in both runs"), true
+}
+
+// dottedSignedToken reports whether rec and live are both two-part signed
+// URL-safe base64 tokens ("<payload>.<mac>", e.g. a stateless HMAC-signed
+// client ID whose base64url halves contain random '-' and '_' characters that
+// vary word counts across runs). Neither half may be a 3-part JWT, plain text,
+// or pure hex, and the signature half must carry at least tokenBits of entropy.
+func dottedSignedToken(rec, live string) bool {
+	if strings.Count(rec, ".") != 1 || strings.Count(live, ".") != 1 {
+		return false
+	}
+	r0, r1, _ := strings.Cut(rec, ".")
+	l0, l1, _ := strings.Cut(live, ".")
+	if r0 == "" || r1 == "" || l0 == "" || l1 == "" || len(r1) != len(l1) || r0 == l0 || r1 == l1 {
+		return false
+	}
+	const b64url = "-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	if strings.Trim(r0, b64url) != "" || strings.Trim(l0, b64url) != "" ||
+		strings.Trim(r1, b64url) != "" || strings.Trim(l1, b64url) != "" {
+		return false
+	}
+	hexGroups := func(s string) bool { return strings.Trim(strings.ToLower(s), "-_0123456789abcdef") == "" }
+	if hexGroups(r1) || hexGroups(l1) {
+		return false
+	}
+	return wordBits(lettersOf(r1)) >= tokenBits && wordBits(lettersOf(l1)) >= tokenBits &&
+		b64Text(r1, nil) == "" && b64Text(l1, nil) == ""
 }
 
 // unpaired decides a text where a word was added or dropped: refused whole
