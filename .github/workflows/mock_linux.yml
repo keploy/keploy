@@ -966,33 +966,8 @@ jobs:
         with:
           java-version: '17'
 
-      - name: Fetch pinned Netty 4.1.118.Final jars (SHA-256 verified)
-        run: |
-          set -euo pipefail
-          NETTY_VER="4.1.118.Final"
-          NETTY_DIR="${RUNNER_TEMP}/netty-${NETTY_VER}"
-          mkdir -p "${NETTY_DIR}"
-          cat <<'EOF' > "${NETTY_DIR}/SHA256SUMS"
-          65cce901ecf0f9d6591cc7750772614ab401a84415dc9aec9da4d046f0f9a77c  netty-common-4.1.118.Final.jar
-          0eea4e8666a9636a28722661d8ba5fa8564477e75fec6dd2ff3e324e361f8b3c  netty-buffer-4.1.118.Final.jar
-          ab3751e717daef9c8d91e4d74728a48730bd8530b72e2466b222b2ea3fb07db9  netty-transport-4.1.118.Final.jar
-          3170c225972c18b6850d28add60db15bb28d83c4e3d5b686ca220e0bd7273c8a  netty-resolver-4.1.118.Final.jar
-          4abd215fd1ed7ce86509d169cc9cbede5042176c265a79b3b70602b017226c3f  netty-codec-4.1.118.Final.jar
-          e115e42ca1e3cc8d85e3a632d8faa102d18c0ebc1fa4511af30bec79f8c147d4  netty-codec-dns-4.1.118.Final.jar
-          26e3f8a5e859fd62cf3c13dc6d75e4e18879f000a5d0ad7f58f8679675d23dae  netty-handler-4.1.118.Final.jar
-          c0e0fdaffaba849e3145b2b96288fc8fc6f3b2a623cf72aaba708288348e4938  netty-resolver-dns-4.1.118.Final.jar
-          69b16793d7b41ea76a762bd2bd144fc4f7c39c156a7a59ebf69baeb560fb10b7  netty-transport-native-unix-common-4.1.118.Final.jar
-          EOF
-          for art in netty-common netty-buffer netty-transport netty-resolver netty-codec netty-codec-dns netty-handler netty-resolver-dns netty-transport-native-unix-common; do
-            jar="${art}-${NETTY_VER}.jar"
-            url="https://repo1.maven.org/maven2/io/netty/${art}/${NETTY_VER}/${jar}"
-            curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${NETTY_DIR}/${jar}" "${url}"
-          done
-          (cd "${NETTY_DIR}" && sha256sum -c SHA256SUMS)
-          NETTY_CP=$(find "${NETTY_DIR}" -maxdepth 1 -name '*.jar' | sort | paste -sd:)
-          echo "KEPLOY_NETTY_CP=${NETTY_CP}" >> "$GITHUB_ENV"
-          echo "KEPLOY_NETTY_REQUIRED=1" >> "$GITHUB_ENV"
-          echo "KEPLOY_DNS_CROSSNETNS_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Fetch pinned Netty 4.1.118.Final jars (cached, SHA-256 verified)
+        uses: ./.github/actions/setup-netty-jars
 
       - name: Install dependencies
         run: |
