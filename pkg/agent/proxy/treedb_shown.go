@@ -17,6 +17,10 @@ import (
 // view, tree generation and key, never on a call.
 var keyedExamined, shownBuilds atomic.Uint64
 
+// ShownBuilds returns the cumulative number of exactView keyPart/shown builds
+// (used by B5 performance and regression tests).
+func ShownBuilds() uint64 { return shownBuilds.Load() }
+
 // verifyExamined counts the entries the verify mode's walk of a key examined
 // (exactView.walkedLocked), read by the row that pins it: once per view,
 // tree, key and generation, never on every read.

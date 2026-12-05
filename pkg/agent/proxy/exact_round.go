@@ -1541,6 +1541,8 @@ func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error 
 	})
 }
 
+func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
+
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {
 	return h.held(h.getSessionMocksIn(h.readView()))
 }

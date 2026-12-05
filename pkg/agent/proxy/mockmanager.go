@@ -584,6 +584,15 @@ type MockManager struct {
 	// swapMu.
 	statedKinds atomic.Pointer[map[models.Kind]bool]
 
+	// unfilteredWin, when non-nil, activates Pass-2 bounded unfiltered windowing
+	// over a finalized DiskMocks store ordered by (reqTsNano, off).
+	unfilteredWin atomic.Pointer[UnfilteredWindow]
+
+	// callOutcomeSeq and callOutcomeObs record every matcher serve/miss outcome
+	// in exact call order when an observer is installed (differential gates).
+	callOutcomeSeq atomic.Uint64
+	callOutcomeObs atomic.Pointer[func(integrations.CallOutcomeEvent)]
+
 	// windowSig is closed, and replaced by a fresh channel, every time the
 	// published test window changes (SetMocksWithWindow, SetCurrentTestWindow),
 	// after the new state is visible. WindowChanged hands out the current one.
@@ -1062,6 +1071,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordingSource(nil)
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
+	m.unfilteredWin.Store(nil)
 	// Nor its scope table's pool names (SetPoolNames), owners
 	// (SetPoolOwners) and tests (SetPoolTests): until the next session sends
 	// its own, whose mock is the pool's, and whose tests list each, is not
@@ -1229,6 +1239,10 @@ func (m *MockManager) GetStatelessMocks(kind models.Kind, key string) (filtered,
 func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, unfiltered []*models.Mock) {
 	if kind == models.DNS {
 		key = strings.ToLower(dns.Fqdn(key))
+		if w := m.activeUnfilteredWindow(); w != nil {
+			defer w.BeginCall()()
+			_ = w.EnsureCohort(m, models.DNS, "dns\x00"+key)
+		}
 		m.treesMu.RLock()
 		defer m.treesMu.RUnlock()
 		if km, ok := m.statelessFiltered[kind]; ok {
@@ -1837,6 +1851,9 @@ func (m *MockManager) keepRunOnlyForAnExactStartUp(start time.Time) {
 func (m *MockManager) CanRetainUnfiltered() bool {
 	m.swapMu.RLock()
 	defer m.swapMu.RUnlock()
+	if m.activeUnfilteredWindow() != nil {
+		return !m.boundaryPending && m.unfilteredStaged.Load()
+	}
 	return !m.boundaryPending && m.unfilteredStaged.Load() && !m.unfilteredDeleted.Load()
 }
 
@@ -2126,6 +2143,9 @@ func (m *MockManager) canRetainStartupLocked(filtered []*models.Mock, start, end
 // staging can proceed without mutating any manager state, including verifying
 // that no mock in filtered would be lax-promoted into sessionIn.
 func (m *MockManager) canRetainUnfilteredLocked(filtered []*models.Mock, start, end time.Time, scope bool) bool {
+	if m.activeUnfilteredWindow() != nil {
+		return !start.Equal(models.BaseTime) && !scope && !m.boundaryPending
+	}
 	if start.Equal(models.BaseTime) || scope || m.boundaryPending || !m.unfilteredStaged.Load() || m.unfilteredDeleted.Load() {
 		return false
 	}
@@ -2399,14 +2419,19 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 }
 
 func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup, applyMapping bool, mockMapping []string) error {
-	if retainUnfiltered && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
+	unfWin := m.activeUnfilteredWindow()
+	windowedSlide := unfWin != nil && !scope && !start.Equal(models.BaseTime) && !m.boundaryPending && (retainUnfiltered || len(unfiltered) == 0)
+	windowedInitial := unfWin != nil && !scope && start.Equal(models.BaseTime) && !retainUnfiltered && len(unfiltered) == 0
+	windowedRearmKeep := unfWin != nil && !scope && start.Equal(models.BaseTime) && retainUnfiltered && m.unfilteredStaged.Load()
+
+	if retainUnfiltered && !windowedSlide && !windowedRearmKeep && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
 		return agent.ErrUnfilteredNotRetained
 	}
 	if retainStartup && !m.canRetainStartupLocked(filtered, start, end, scope) {
 		return agent.ErrStartupNotRetained
 	}
 	var restoredKinds map[models.Kind]struct{}
-	if retainUnfiltered {
+	if retainUnfiltered && !windowedSlide && !windowedRearmKeep {
 		var ok bool
 		restoredKinds, ok = m.restoreRetainedUnfilteredLocked()
 		if !ok {
@@ -2422,6 +2447,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			}
 			restoredKinds[k] = struct{}{}
 		}
+	}
+	if windowedSlide {
+		retainUnfiltered = true
 	}
 	// Every staging starts the per-test stateful cursors over: a test's own
 	// recordings of a request advance their cursor within that test alone.
@@ -2526,6 +2554,32 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	filtered = extractReadThrough(filtered, &readThroughIn, &m.readThrough.memo)
 	unfiltered = extractReadThrough(unfiltered, &readThroughIn, &m.readThrough.memo)
 	explicitStartup = extractReadThrough(explicitStartup, &readThroughIn, &m.readThrough.memo)
+	var windowedInitialItems []IndexedMock
+	if windowedInitial {
+		var err error
+		windowedInitialItems, err = unfWin.buildInitialResident(gen, &readThroughIn, &m.readThrough.memo)
+		if err != nil {
+			return err
+		}
+		unfiltered = make([]*models.Mock, 0, len(windowedInitialItems))
+		for _, im := range windowedInitialItems {
+			if im.Mock != nil {
+				unfiltered = append(unfiltered, im.Mock)
+			}
+		}
+	} else if windowedSlide {
+		slideKinds, err := unfWin.slideForTest(m, applyMapping, mockMapping, start, end, gen, &readThroughIn)
+		if err != nil {
+			return err
+		}
+		for k := range slideKinds {
+			if restoredKinds == nil {
+				restoredKinds = make(map[models.Kind]struct{}, len(slideKinds))
+			}
+			restoredKinds[k] = struct{}{}
+		}
+		m.unfilteredDeleted.Store(false)
+	}
 	for _, rt := range readThroughIn {
 		rt.mock.MarkPooled()
 	}
@@ -2633,6 +2687,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		}
 	}
 	m.noteStatedLifetimes(filtered, unfiltered, explicitStartup)
+	if unfWin != nil {
+		m.noteStatedKindsMap(unfWin.store.StatedKinds())
+	}
 
 	// Pre-filter per-test mocks by the outer test window. Zero start or
 	// zero end means "no window" and we preserve the legacy behaviour
@@ -2922,7 +2979,11 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	filteredBuild := m.buildTier(filteredForTree, true)
 	var unfilteredBuild tierBuild
 	if !retainUnfiltered {
-		unfilteredBuild = m.buildTier(unfilteredForTree, false)
+		if windowedInitial {
+			unfilteredBuild = m.buildTierIndexed(windowedInitialItems, false, unfWin.maxFullSortOrder)
+		} else {
+			unfilteredBuild = m.buildTier(unfilteredForTree, false)
+		}
 	}
 	// The explicit startup slice of a three-tier staging joins the startup
 	// tier, stamped after every other tier, as the three-tier call has always
@@ -4507,6 +4568,151 @@ func (m *MockManager) noteStatedLifetimes(slices ...[]*models.Mock) {
 	}
 }
 
+// noteStatedKindsMap merges kinds from an off-heap DiskMocks store into
+// m.statedKinds so StatesLifetimes(kind) matches unlimited mode even when
+// lifetime-stating mocks are off-heap. Under swapMu.
+func (m *MockManager) noteStatedKindsMap(kinds map[models.Kind]bool) {
+	if len(kinds) == 0 {
+		return
+	}
+	cur := m.statedKinds.Load()
+	var next map[models.Kind]bool
+	for k, ok := range kinds {
+		if !ok || (cur != nil && (*cur)[k]) {
+			continue
+		}
+		if next == nil {
+			next = map[models.Kind]bool{}
+			if cur != nil {
+				for ck := range *cur {
+					next[ck] = true
+				}
+			}
+		}
+		next[k] = true
+	}
+	if next != nil {
+		m.statedKinds.Store(&next)
+	}
+}
+
+// SetUnfilteredWindow installs (or clears when w == nil) the Pass-2 bounded
+// unfiltered window on this manager.
+func (m *MockManager) SetUnfilteredWindow(w *UnfilteredWindow) {
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	m.unfilteredWin.Store(w)
+	if w != nil {
+		m.noteStatedKindsMap(w.store.StatedKinds())
+	}
+}
+
+// ActiveUnfilteredWindow returns the active Pass-2 unfiltered window, or nil.
+func (m *MockManager) ActiveUnfilteredWindow() *UnfilteredWindow {
+	return m.unfilteredWin.Load()
+}
+
+func (m *MockManager) activeUnfilteredWindow() *UnfilteredWindow {
+	return m.unfilteredWin.Load()
+}
+
+// BeginWindowCall implements integrations.WindowBackstop (R4-1).
+func (m *MockManager) BeginWindowCall() func() {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.BeginCall()
+	}
+	return func() {}
+}
+
+// EnsureWindowCohort implements integrations.WindowBackstop.
+func (m *MockManager) EnsureWindowCohort(kind models.Kind, keys ...string) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.EnsureCohort(m, kind, keys...)
+	}
+	return nil
+}
+
+// StreamWindowOffHeapCohort implements integrations.WindowBackstop (Nit-3).
+func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.StreamOffHeapCohort(m, kind, keys, chunkSize, visit)
+	}
+	return nil
+}
+
+// AdmitWindowMock implements integrations.WindowBackstop (Nit-3).
+func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.AdmitServedMock(m, mk)
+	}
+	return nil
+}
+
+// WindowKindActive implements integrations.WindowBackstop.
+func (m *MockManager) WindowKindActive(kind models.Kind) bool {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.KindActive(kind)
+	}
+	return false
+}
+
+// WindowMissAnnotation implements integrations.WindowBackstop.
+func (m *MockManager) WindowMissAnnotation(kind models.Kind) string {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.MissAnnotation(kind)
+	}
+	return ""
+}
+
+// WindowTotalByKind implements integrations.WindowBackstop.
+func (m *MockManager) WindowTotalByKind(kind models.Kind) int {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.TotalByKind(kind)
+	}
+	return -1
+}
+
+// WindowGlobalPoolMeta implements integrations.WindowBackstop.
+func (m *MockManager) WindowGlobalPoolMeta(kind models.Kind) any {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.store.GlobalPoolMeta(kind)
+	}
+	return nil
+}
+
+// PinWindowKind implements integrations.WindowBackstop.
+func (m *MockManager) PinWindowKind(kind models.Kind, reason string) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.PinKind(m, kind, reason)
+	}
+	return nil
+}
+
+// SetCallOutcomeObserver installs (or clears) a callback observing every
+// matcher serve/miss decision recorded via integrations.RecordCallOutcome.
+func (m *MockManager) SetCallOutcomeObserver(fn func(integrations.CallOutcomeEvent)) {
+	if fn == nil {
+		m.callOutcomeObs.Store(nil)
+		return
+	}
+	m.callOutcomeObs.Store(&fn)
+}
+
+// RecordCallOutcome implements integrations.CallOutcomeRecorder.
+func (m *MockManager) RecordCallOutcome(ev integrations.CallOutcomeEvent) {
+	obs := m.callOutcomeObs.Load()
+	if obs == nil {
+		return
+	}
+	ev.Seq = m.callOutcomeSeq.Add(1)
+	(*obs)(ev)
+}
+
+var (
+	_ integrations.WindowBackstop      = (*MockManager)(nil)
+	_ integrations.CallOutcomeRecorder = (*MockManager)(nil)
+)
+
 // GetConnectionMocks returns connection-scoped mocks (Lifetime ==
 // LifetimeConnection) whose Spec.Metadata["connID"] matches the
 // caller-supplied connID. Phase 2.5 plumbing: each connID owns its own
@@ -5102,6 +5308,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
+	m.unfilteredWin.Store(nil)
 	ownForStaging(&mocks)
 	m.installRecordedOfKindLocked()
 	m.stampSet(mocks)
@@ -5623,6 +5830,9 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	// view may hide (noteKeptAnswer).
 	if updatedGlobal {
 		m.noteKeptAnswer(new)
+		if w := m.activeUnfilteredWindow(); w != nil {
+			w.NoteUpdate(old, new)
+		}
 	}
 
 	// Bump revisions accurately:
@@ -5854,6 +6064,9 @@ func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
 	m.treesMu.Unlock()
 
 	if deletedGlobal {
+		if w := m.activeUnfilteredWindow(); w != nil {
+			w.NoteDelete(mock.Name)
+		}
 		m.unfilteredDeleted.Store(true)
 		if err := m.flagMockAsUsed(models.MockState{
 			Name:             mock.Name,

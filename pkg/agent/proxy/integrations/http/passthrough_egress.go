@@ -46,6 +46,12 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
 	}
+	// R4-1 + H8: hold in-flight guard and admit matching HTTP cohort before
+	// scanning session mocks for recordOne pass-through answers.
+	defer integrations.BeginWindowCall(mockDb)()
+	if integrations.WindowKindActive(mockDb, models.HTTP) {
+		_ = integrations.EnsureWindowCohort(mockDb, models.HTTP, httpWindowCoarseKey(input.method, input.url.Path))
+	}
 	var candidates []*models.Mock
 	if per, err := mockDb.GetPerTestMocksInWindow(); err == nil {
 		candidates = append(candidates, per...)

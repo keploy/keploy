@@ -1,0 +1,821 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+const testWindowKind models.Kind = "WindowTestProto"
+
+func registerTestWindowExtractor(t *testing.T) {
+	t.Helper()
+	unreg := integrations.RegisterWindowKeyExtractor(testWindowKind, func(m *models.Mock) ([]string, bool, uint8) {
+		if m == nil {
+			return nil, true, 0
+		}
+		if m.Spec.Metadata["pinned"] == "true" {
+			return nil, true, 0
+		}
+		var keys []string
+		if k := m.Spec.Metadata["wkey"]; k != "" {
+			keys = append(keys, k)
+		}
+		if k2 := m.Spec.Metadata["wkey2"]; k2 != "" {
+			keys = append(keys, k2)
+		}
+		if k3 := m.Spec.Metadata["wkey3"]; k3 != "" {
+			keys = append(keys, k3)
+		}
+		return keys, false, 0
+	})
+	t.Cleanup(unreg)
+}
+
+func makeTestWindowMock(name string, kind models.Kind, ts time.Time, meta map[string]string) *models.Mock {
+	m := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    kind,
+		Spec: models.MockSpec{
+			Metadata:         meta,
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(10 * time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimePerTest,
+		},
+	}
+	return m
+}
+
+func newTestWindowDisk(t *testing.T, mocks []*models.Mock) *DiskMocks {
+	t.Helper()
+	d, err := NewDiskMocksWithBudget(zap.NewNop(), 256<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	d.SetIndexBudget(1 << 20)
+	d.SetSortByReqTime()
+	d.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, mk := range mocks {
+		if err := d.Add(mk); err != nil {
+			t.Fatalf("DiskMocks.Add(%s): %v", mk.Name, err)
+		}
+	}
+	d.Finalize()
+	return d
+}
+
+// TestUnfilteredWindow_R31_MergedTreeOrder verifies R3-1: findNotOwned and
+// RangeStagedRecordings merge resident and off-heap unfiltered entries by tree
+// key {preSetSortOrder or g+1, g} inside m.unfiltered's slot (after m.filtered,
+// before m.startup), never concatenating off-heap after resident. Kills M-R3-1.
+func TestUnfilteredWindow_R31_MergedTreeOrder(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// Build 600 mocks so with a tiny budget, early mocks (g=0..9) can be off-heap
+	// when the active window is centered around g=500..550!
+	mocks := make([]*models.Mock, 600)
+	for i := 0; i < 600; i++ {
+		meta := map[string]string{"wkey": fmt.Sprintf("k-%d", i)}
+		if i == 5 {
+			meta["target"] = "yes"
+		}
+		if i == 520 {
+			meta["target"] = "yes"
+		}
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("u-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), meta)
+	}
+	// Nit-2 check: give u-0005 a pre-set SortOrder of 10 (still strictly < 521).
+	mocks[5].TestModeInfo.SortOrder = 10
+
+	disk := newTestWindowDisk(t, mocks)
+	// Tiny budget so only active test band around g=520 is resident; g=5 (U_early) is off-heap.
+	win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+
+	// Slide window to test around t=520s so U_late (u-0520) is RESIDENT and U_early (u-0005) is OFF-HEAP.
+	testStart := base.Add(520 * time.Second)
+	testEnd := base.Add(522 * time.Second)
+	startupMock := makeTestWindowMock("st-after", testWindowKind, base.Add(-10*time.Second), map[string]string{"target": "yes"})
+	mm.SetMocksWithWindow([]*models.Mock{startupMock}, nil, testStart, testEnd)
+
+	// Verify precondition: u-0005 is off-heap and u-0520 is resident!
+	win.mu.Lock()
+	_, earlyRes := win.residentByName["u-0005"]
+	_, lateRes := win.residentByName["u-0520"]
+	win.mu.Unlock()
+	if earlyRes {
+		t.Fatalf("precondition failed: u-0005 should be off-heap")
+	}
+	if !lateRes {
+		t.Fatalf("precondition failed: u-0520 should be resident")
+	}
+
+	// RangeStagedRecordings must visit u-0005 BEFORE u-0520, and BOTH before st-after!
+	var order []string
+	if err := mm.RangeStagedRecordings(testWindowKind, nil, func(mk *models.Mock) bool {
+		if mk.Spec.Metadata["target"] == "yes" {
+			order = append(order, mk.Name)
+		}
+		return true
+	}); err != nil {
+		t.Fatalf("RangeStagedRecordings: %v", err)
+	}
+	want := []string{"u-0005", "u-0520", "st-after"}
+	if len(order) != len(want) || order[0] != want[0] || order[1] != want[1] || order[2] != want[2] {
+		t.Fatalf("RangeStagedRecordings order = %v, want %v (R3-1 violation)", order, want)
+	}
+
+	// Also verify FindStagedNotOwned picks U_early (u-0005) BEFORE U_late (u-0520) under exact view!
+	mm.ServeExactTest("t1", nil)
+	call := mm.MarkCallRound()
+	gotName, restaged := mm.FindStagedNotOwned(testWindowKind, call, func(mk *models.Mock) bool {
+		return mk.Spec.Metadata["target"] == "yes"
+	})
+	if restaged || gotName != "u-0005" {
+		t.Fatalf("FindStagedNotOwned = (%q, %v), want (\"u-0005\", false) (R3-1 violation)", gotName, restaged)
+	}
+}
+
+// TestUnfilteredWindow_R32_FullPoolSortCounter verifies R3-2: every windowed
+// staging advances pkg.UpdateSortCounterIfHigher over the FULL pool (N), so
+// re-stamped SortOrder after a serve always sorts after every off-heap mock.
+// Kills M-R3-2.
+func TestUnfilteredWindow_R32_FullPoolSortCounter(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// Give the last mock a high pre-set SortOrder above any prior test's counter.
+	const highSort int64 = 50_000_000
+	mocks := make([]*models.Mock, 200)
+	for i := 0; i < 200; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("s-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("sk-%d", i),
+		})
+	}
+	mocks[199].TestModeInfo.SortOrder = highSort
+
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// Even though mocks[199] is off-heap, GetNextSortNum must be strictly > highSort!
+	nextSort := pkg.GetNextSortNum()
+	if nextSort <= highSort {
+		t.Fatalf("GetNextSortNum() = %d, want > %d (R3-2 violation)", nextSort, highSort)
+	}
+}
+
+// TestUnfilteredWindow_R33_NoMidTestEviction_AndConcurrentRace verifies R3-3:
+// mid-test admissions ONLY grow resident memory (zero mid-test evictions, one
+// WARN per test) and are race-free across concurrent goroutines. Kills M-R3-3a/b.
+func TestUnfilteredWindow_R33_NoMidTestEviction_AndConcurrentRace(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 500)
+	for i := 0; i < 500; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("c-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey":  fmt.Sprintf("q-%d", i%50),
+			"wkey2": fmt.Sprintf("qm-%d", i%25),
+			"wkey3": fmt.Sprintf("qs-%d", i%10),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	// Tiny 32 KiB budget so mid-test admissions definitely overrun B.
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := 0; step < 20; step++ {
+				endCall := integrations.BeginWindowCall(mm)
+				k := fmt.Sprintf("q-%d", (id*7+step)%50)
+				km := fmt.Sprintf("qm-%d", (id*3+step)%25)
+				ks := fmt.Sprintf("qs-%d", (id+step)%10)
+				if err := integrations.EnsureWindowCohort(mm, testWindowKind, k, km, ks); err != nil {
+					t.Errorf("EnsureWindowCohort: %v", err)
+				}
+				_, _ = mm.GetSessionMocks()
+				endCall()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	st := win.Stats()
+	if st.EvictCount != 0 {
+		t.Fatalf("mid-test EvictCount = %d, want 0 (R3-3 violation)", st.EvictCount)
+	}
+	if st.OverrunWarnCount != 1 {
+		t.Fatalf("mid-test OverrunWarnCount = %d, want 1 (one WARN per test)", st.OverrunWarnCount)
+	}
+	if st.InFlightCalls != 0 {
+		t.Fatalf("InFlightCalls = %d after all goroutines exited, want 0", st.InFlightCalls)
+	}
+
+	// Next test boundary MUST evict W_admit back toward budget!
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(400*time.Second), base.Add(402*time.Second))
+	stAfter := win.Stats()
+	if stAfter.EvictCount == 0 {
+		t.Fatalf("boundary EvictCount = 0, expected LRU eviction of W_admit at test boundary")
+	}
+	if stAfter.CompleteKeysCount != 0 {
+		t.Fatalf("CompleteKeysCount = %d after boundary eviction, want 0 (R4-2)", stAfter.CompleteKeysCount)
+	}
+}
+
+// TestUnfilteredWindow_R41_InFlightGuard_BoundaryAndRearm verifies R4-1:
+// boundary eviction AND RearmAppStart defer eviction while any matcher holds
+// BeginWindowCall(), logging WARN and evicting on the next idle boundary.
+// Kills M-R4-1.
+func TestUnfilteredWindow_R41_InFlightGuard_BoundaryAndRearm(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 300)
+	for i := 0; i < 300; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("r41-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("r41k-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// (1) RearmAppStart while a matcher holds BeginWindowCall: must defer eviction!
+	endRearmCall := integrations.BeginWindowCall(mm)
+	if err := integrations.EnsureWindowCohort(mm, testWindowKind, "r41k-250"); err != nil {
+		t.Fatalf("EnsureWindowCohort: %v", err)
+	}
+	if err := mm.RearmAppStart(); err != nil {
+		t.Fatalf("RearmAppStart: %v", err)
+	}
+	if win.Stats().EvictionDeferred < 1 {
+		t.Fatalf("RearmAppStart did not defer eviction while inFlight > 0 (R4-1)")
+	}
+	win.mu.Lock()
+	_, stillAlive := win.residentByName["r41-0250"]
+	win.mu.Unlock()
+	if !stillAlive {
+		t.Fatalf("RearmAppStart evicted r41-0250 while matcher call was in flight (R4-1)")
+	}
+	endRearmCall()
+
+	// Once idle, RearmAppStart re-arms cleanly!
+	if err := mm.RearmAppStart(); err != nil {
+		t.Fatalf("RearmAppStart (idle): %v", err)
+	}
+
+	// (2) Test boundary slide while a matcher holds BeginWindowCall: must defer eviction!
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+	endStraddle := integrations.BeginWindowCall(mm)
+	if err := integrations.EnsureWindowCohort(mm, testWindowKind, "r41k-260"); err != nil {
+		t.Fatalf("EnsureWindowCohort: %v", err)
+	}
+	prevDeferred := win.Stats().EvictionDeferred
+	prevEvict := win.Stats().EvictCount
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(150*time.Second), base.Add(152*time.Second))
+	stMid := win.Stats()
+	if stMid.EvictCount != prevEvict {
+		t.Fatalf("boundary evicted %d mocks while call was in flight (R4-1)", stMid.EvictCount-prevEvict)
+	}
+	if stMid.EvictionDeferred <= prevDeferred {
+		t.Fatalf("expected EvictionDeferred increment on straddling boundary (R4-1)")
+	}
+	win.mu.Lock()
+	_, stillAlive = win.residentByName["r41-0260"]
+	win.mu.Unlock()
+	if !stillAlive {
+		t.Fatalf("r41-0260 evicted while call held in-flight guard (R4-1)")
+	}
+	endStraddle()
+
+	// Next boundary with inFlight == 0 evicts cleanly!
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(160*time.Second), base.Add(162*time.Second))
+	if win.Stats().EvictCount <= prevEvict {
+		t.Fatalf("expected eviction on subsequent idle boundary, EvictCount=%d", win.Stats().EvictCount)
+	}
+}
+
+// TestUnfilteredWindow_R42_CompleteKeysClearOnSlideAndOverlap verifies R4-2:
+// evicting a band member or overlapping Q/QM/QS sibling clears completeKeys in
+// full so subsequent EnsureWindowCohort re-admits cleanly. Kills M-R4-2.
+func TestUnfilteredWindow_R42_CompleteKeysClearOnSlideAndOverlap(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 300)
+	for i := 0; i < 300; i++ {
+		meta := map[string]string{"wkey": fmt.Sprintf("u-%d", i)}
+		if i == 5 {
+			// Band member in Test 1, shares overlapping coarse key "overlap-qm" with i=280.
+			meta["wkey"] = "exact-5"
+			meta["wkey2"] = "overlap-qm"
+		}
+		if i == 280 {
+			meta["wkey"] = "exact-280"
+			meta["wkey2"] = "overlap-qm"
+		}
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("r42-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), meta)
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// Test 1 around t=5s: r42-0005 is in the band (NOT W_admit).
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(4*time.Second), base.Add(6*time.Second))
+	// Ensure overlapping key "overlap-qm": admits r42-0280 and marks "overlap-qm" complete.
+	if err := integrations.EnsureWindowCohort(mm, testWindowKind, "overlap-qm"); err != nil {
+		t.Fatalf("EnsureWindowCohort(overlap-qm): %v", err)
+	}
+	if win.Stats().CompleteKeysCount == 0 {
+		t.Fatalf("expected overlap-qm in completeKeys")
+	}
+
+	// Test 2 slides band far away to t=150s, evicting r42-0005 (band) and r42-0280 (W_admit).
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(150*time.Second), base.Add(152*time.Second))
+	if win.Stats().CompleteKeysCount != 0 {
+		t.Fatalf("completeKeys must be empty after any boundary eviction (R4-2), got %d", win.Stats().CompleteKeysCount)
+	}
+
+	// Test 2 asks for "overlap-qm" again: MUST re-admit BOTH r42-0005 and r42-0280!
+	if err := integrations.EnsureWindowCohort(mm, testWindowKind, "overlap-qm"); err != nil {
+		t.Fatalf("EnsureWindowCohort(overlap-qm) after slide: %v", err)
+	}
+	win.mu.Lock()
+	_, has5 := win.residentByName["r42-0005"]
+	_, has280 := win.residentByName["r42-0280"]
+	win.mu.Unlock()
+	if !has5 || !has280 {
+		t.Fatalf("after slide + EnsureWindowCohort(overlap-qm): has5=%v has280=%v, want both true (R4-2)", has5, has280)
+	}
+}
+
+// TestUnfilteredWindow_N1_MockManagerLearnedStateOverlayAndRestore verifies N1:
+// UpdateUnFilteredMock and DeleteUnFilteredMock preserve full post-serve state
+// mid-test and cleanly restore at the next test boundary. Kills M-N1.
+func TestUnfilteredWindow_N1_MockManagerLearnedStateOverlayAndRestore(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 100)
+	for i := 0; i < 100; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("n1-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("n1k-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// Test 1 maps n1-0001 (IsFiltered=true) and n1-0002.
+	mm.SetFilteredMocksWithMappingWindow(nil, []string{"n1-0001", "n1-0002"}, base, base.Add(5*time.Second))
+
+	// Find n1-0001 and n1-0002 in session mocks.
+	sess, err := mm.GetSessionMocks()
+	if err != nil {
+		t.Fatalf("GetSessionMocks: %v", err)
+	}
+	var m1, m2 *models.Mock
+	for _, mk := range sess {
+		if mk.Name == "n1-0001" {
+			m1 = mk
+		}
+		if mk.Name == "n1-0002" {
+			m2 = mk
+		}
+	}
+	if m1 == nil || m2 == nil {
+		t.Fatalf("missing mapped mocks m1=%v m2=%v", m1 != nil, m2 != nil)
+	}
+	if !m1.TestModeInfo.IsFiltered {
+		t.Fatalf("expected n1-0001 IsFiltered=true in Test 1")
+	}
+
+	// Mid-test UpdateUnFilteredMock: bump SortOrder, flip IsFiltered=false, attach learned noise + clocks.
+	updated := m1.ShallowCopy()
+	updated.TestModeInfo.IsFiltered = false
+	updated.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+	updated.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-06-01"}}
+	updated.Spec.Clocks = map[string]models.ClockOffset{"body.ts": {Res: time.Second}}
+	if !mm.UpdateUnFilteredMock(m1, updated) {
+		t.Fatalf("UpdateUnFilteredMock(n1-0001) failed")
+	}
+	// Mid-test DeleteUnFilteredMock on n1-0002.
+	if !mm.DeleteUnFilteredMock(*m2) {
+		t.Fatalf("DeleteUnFilteredMock(n1-0002) failed")
+	}
+	// Re-checking EnsureWindowCohort(n1k-2) mid-test MUST NOT resurrect deleted n1-0002!
+	_ = integrations.EnsureWindowCohort(mm, testWindowKind, "n1k-2")
+	sessMid, _ := mm.GetSessionMocks()
+	for _, mk := range sessMid {
+		if mk.Name == "n1-0002" {
+			t.Fatalf("deleted mock n1-0002 was resurrected mid-test (N1 violation)")
+		}
+		if mk.Name == "n1-0001" {
+			if mk.TestModeInfo.IsFiltered || len(mk.Spec.ReqBodyNoise["body.ts"]) == 0 || len(mk.Spec.Clocks) == 0 {
+				t.Fatalf("updated mock n1-0001 lost learned post-serve state mid-test")
+			}
+		}
+	}
+
+	// Test 2 boundary: BOTH n1-0001 (mutated) and n1-0002 (deleted) MUST be cleanly restored!
+	mm.SetFilteredMocksWithMappingWindow(nil, []string{"n1-0001", "n1-0002"}, base, base.Add(5*time.Second))
+	sessNext, _ := mm.GetSessionMocks()
+	var m1Next, m2Next *models.Mock
+	for _, mk := range sessNext {
+		if mk.Name == "n1-0001" {
+			m1Next = mk
+		}
+		if mk.Name == "n1-0002" {
+			m2Next = mk
+		}
+	}
+	if m1Next == nil || m2Next == nil {
+		t.Fatalf("boundary restore failed: m1Next=%v m2Next=%v", m1Next != nil, m2Next != nil)
+	}
+	if !m1Next.TestModeInfo.IsFiltered || len(m1Next.Spec.ReqBodyNoise) != 0 || m1Next.TestModeInfo.SortOrder != 2 {
+		t.Fatalf("n1-0001 not cleanly restored at boundary: IsFiltered=%v SortOrder=%d noise=%v",
+			m1Next.TestModeInfo.IsFiltered, m1Next.TestModeInfo.SortOrder, m1Next.Spec.ReqBodyNoise)
+	}
+}
+
+// TestUnfilteredWindow_B3_UnshrinkableActiveFloorUnder1MiB verifies B3: a test
+// window with >2,048 mocks stays 100% resident under a 1 MiB budget, logging
+// one WARN instead of evicting floor mocks. Kills M-B3.
+func TestUnfilteredWindow_B3_UnshrinkableActiveFloorUnder1MiB(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	const floorCount = 2200
+	mocks := make([]*models.Mock, floorCount+200)
+	for i := 0; i < floorCount; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("fl-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Millisecond), map[string]string{
+			"wkey": fmt.Sprintf("fk-%d", i),
+		})
+	}
+	for i := 0; i < 200; i++ {
+		mocks[floorCount+i] = makeTestWindowMock(fmt.Sprintf("out-%04d", i), testWindowKind, base.Add(10*time.Minute+time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("ok-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 1<<20, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// Stage test window covering all 2200 floor mocks (> 6 MiB decoded > 1 MiB budget).
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(3*time.Second))
+	st := win.Stats()
+	if st.FloorHi-st.FloorLo < floorCount {
+		t.Fatalf("floor span [%d,%d) < %d", st.FloorLo, st.FloorHi, floorCount)
+	}
+	if st.ResidentMocks < floorCount {
+		t.Fatalf("ResidentMocks = %d < %d floor mocks (B3 violation)", st.ResidentMocks, floorCount)
+	}
+	if st.OverrunWarnCount == 0 {
+		t.Fatalf("expected overrun WARN when active floor exceeds 1 MiB budget")
+	}
+}
+
+// TestUnfilteredWindow_B5_And_N4_IncrementalTreeDbIndexes verifies B5 and N4:
+// mid-test admissions and boundary slides update TreeDb.win and TreeDb.keyed
+// incrementally with ZERO full keyIndex rebuilds and ZERO idIndex collisions.
+// Kills M-B5 and M-N4.
+func TestUnfilteredWindow_B5_And_N4_IncrementalTreeDbIndexes(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 400)
+	for i := 0; i < 400; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("b5-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("b5k-%d", i%40),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	ix := &integrations.MockIndex{Keys: func(mk *models.Mock) []string {
+		if mk == nil {
+			return nil
+		}
+		if k := mk.Spec.Metadata["wkey"]; k != "" {
+			return []string{k}
+		}
+		return nil
+	}}
+
+	// Build initial keyIndex and windowIndex once on m.unfiltered.
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(5*time.Second))
+	_ = mm.RangeSessionMocksWithKey(ix, "b5k-0", func(*models.Mock) bool { return true })
+	_, _ = mm.GetSessionMocksInWindow(base, base.Add(5*time.Second))
+	buildsBefore := KeyIndexBuilds()
+
+	// Perform 15 mid-test admissions AND 15 test boundary slides while querying both indexes.
+	for step := 1; step <= 15; step++ {
+		if err := integrations.EnsureWindowCohort(mm, testWindowKind, fmt.Sprintf("b5k-%d", step)); err != nil {
+			t.Fatalf("EnsureWindowCohort: %v", err)
+		}
+		var found []string
+		_ = mm.RangeSessionMocksWithKey(ix, fmt.Sprintf("b5k-%d", step), func(mk *models.Mock) bool {
+			found = append(found, mk.Name)
+			return true
+		})
+		if len(found) != 10 {
+			t.Fatalf("step %d: RangeSessionMocksWithKey returned %d mocks, want 10 (incremental keyIndex missed admitted mocks)", step, len(found))
+		}
+		ts := base.Add(time.Duration(step*20) * time.Second)
+		mm.SetFilteredMocksWithMappingWindow(nil, nil, ts, ts.Add(5*time.Second))
+		winMocks, _ := mm.GetSessionMocksInWindow(ts, ts.Add(5*time.Second))
+		if len(winMocks) < 5 {
+			t.Fatalf("step %d: GetSessionMocksInWindow returned %d mocks, want >= 5", step, len(winMocks))
+		}
+		// N4 check: idIndex must have ZERO collisions and windowIndex must NOT fall back to walk!
+		mm.treesMu.RLock()
+		mm.unfiltered.mu.RLock()
+		idLen := len(mm.unfiltered.idIndex)
+		rbtLen := mm.unfiltered.rbt.Size()
+		walkMode := mm.unfiltered.win != nil && mm.unfiltered.win.walk
+		mm.unfiltered.mu.RUnlock()
+		mm.treesMu.RUnlock()
+		if idLen != rbtLen || walkMode {
+			t.Fatalf("step %d: idIndex collision! idLen=%d rbtLen=%d walk=%v (N4 violation)", step, idLen, rbtLen, walkMode)
+		}
+	}
+
+	buildsAfter := KeyIndexBuilds()
+	if buildsAfter != buildsBefore {
+		t.Fatalf("keyIndex rebuilt %d times during incremental admissions/slides (B5 violation)", buildsAfter-buildsBefore)
+	}
+}
+
+// TestUnfilteredWindow_B6_MissAnnotation_And_WrapperUnwrap verifies B6 and
+// M-PROVEN: WindowMissAnnotation reports resident-vs-total counts when N < M,
+// and BeginWindowCall / EnsureWindowCohort / WindowMissAnnotation unwrap
+// cleanly through *heldScope and *scopedMockDb. Kills M-B6 and M-PROVEN.
+func TestUnfilteredWindow_B6_MissAnnotation_And_WrapperUnwrap(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 200)
+	for i := 0; i < 200; i++ {
+		mocks[i] = makeTestWindowMock(fmt.Sprintf("b6-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+			"wkey": fmt.Sprintf("b6k-%d", i),
+		})
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	// Wrap mm in both *heldScope (PROVEN=1) and *scopedMockDb!
+	mm.ServeExactTest("t1", nil)
+	held, _ := mm.HoldToRound(mm.MarkCallRound())
+	scoped := &scopedMockDb{MockMemDb: held}
+
+	ann := integrations.WindowMissAnnotation(scoped, testWindowKind)
+	if !strings.Contains(ann, "loaded of 200 unfiltered mocks") {
+		t.Fatalf("WindowMissAnnotation through scoped->held->MockManager = %q, want 'closest among N loaded of 200 unfiltered mocks' (B6/M-PROVEN)", ann)
+	}
+	end := integrations.BeginWindowCall(scoped)
+	if win.InFlight() != 1 {
+		t.Fatalf("BeginWindowCall through wrappers did not increment inFlight (M-PROVEN)")
+	}
+	if err := integrations.EnsureWindowCohort(scoped, testWindowKind, "b6k-199"); err != nil {
+		t.Fatalf("EnsureWindowCohort through wrappers: %v", err)
+	}
+	end()
+	if win.InFlight() != 0 {
+		t.Fatalf("BeginWindowCall release did not decrement inFlight")
+	}
+	win.mu.Lock()
+	_, ok := win.residentByName["b6-0199"]
+	win.mu.Unlock()
+	if !ok {
+		t.Fatalf("b6-0199 was not admitted via EnsureWindowCohort through scoped->held wrappers (M-PROVEN)")
+	}
+}
+
+// TestUnfilteredWindow_DNSStatelessBackstop_And_GiantCohortStreaming verifies
+// D1 (DNS admission via MockManager.statelessMocks), Nit-3 (giant cohort >4096
+// streamed transiently without bulk insertion; AdmitWindowMock admits only the
+// served member), and Nit-5 (85% GOMEMLIMIT shrinkPending runs at boundary).
+func TestUnfilteredWindow_DNSStatelessBackstop_And_GiantCohortStreaming(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// (1) DNS backstop D1: 200 DNS mocks, tiny budget so last DNS host is off-heap.
+	dnsMocks := make([]*models.Mock, 200)
+	for i := 0; i < 200; i++ {
+		m := makeTestWindowMock(fmt.Sprintf("dns-%04d", i), models.DNS, base.Add(time.Duration(i)*time.Second), nil)
+		m.Spec.DNSReq = &models.DNSReq{Name: fmt.Sprintf("svc-%d.internal.", i)}
+		dnsMocks[i] = m
+	}
+	dnsDisk := newTestWindowDisk(t, dnsMocks)
+	dnsWin, err := NewUnfilteredWindow(dnsDisk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow(dns): %v", err)
+	}
+	dnsMM := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	dnsMM.SetUnfilteredWindow(dnsWin)
+	dnsMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	_, gotDNS := dnsMM.statelessMocks(models.DNS, "svc-199.internal")
+	if len(gotDNS) != 1 || gotDNS[0].Name != "dns-0199" {
+		t.Fatalf("statelessMocks(DNS, svc-199.internal) = %d mocks, want dns-0199 (D1)", len(gotDNS))
+	}
+
+	// (2) Giant cohort Nit-3: 5,000 mocks sharing one key (> giantCohortThreshold=4096).
+	const giantN = 5000
+	giantMocks := make([]*models.Mock, giantN)
+	for i := 0; i < giantN; i++ {
+		giantMocks[i] = makeTestWindowMock(fmt.Sprintf("g-%05d", i), testWindowKind, base.Add(time.Duration(i)*time.Millisecond), map[string]string{
+			"wkey": "giant-hot-key",
+		})
+	}
+	giantDisk := newTestWindowDisk(t, giantMocks)
+	giantWin, err := NewUnfilteredWindow(giantDisk, 128<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow(giant): %v", err)
+	}
+	giantMM := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	giantMM.SetUnfilteredWindow(giantWin)
+	giantMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+
+	beforeRes := giantWin.Stats().ResidentMocks
+	if err := integrations.EnsureWindowCohort(giantMM, testWindowKind, "giant-hot-key"); err != nil {
+		t.Fatalf("EnsureWindowCohort(giant): %v", err)
+	}
+	afterRes := giantWin.Stats().ResidentMocks
+	if afterRes-beforeRes > 0 {
+		t.Fatalf("giant cohort bulk-inserted %d mocks into resident tree; Nit-3 requires transient streaming", afterRes-beforeRes)
+	}
+	var streamed int
+	var target *models.Mock
+	if err := integrations.StreamWindowOffHeapCohort(giantMM, testWindowKind, []string{"giant-hot-key"}, 512, func(chunk []*models.Mock) bool {
+		streamed += len(chunk)
+		for _, mk := range chunk {
+			if mk.Name == "g-04999" {
+				target = mk
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		t.Fatalf("StreamWindowOffHeapCohort: %v", err)
+	}
+	if target == nil || streamed == 0 {
+		t.Fatalf("failed to find g-04999 in streamed giant cohort (streamed=%d)", streamed)
+	}
+	if err := integrations.AdmitWindowMock(giantMM, target); err != nil {
+		t.Fatalf("AdmitWindowMock: %v", err)
+	}
+	if giantWin.Stats().ResidentMocks != beforeRes+1 {
+		t.Fatalf("AdmitWindowMock should admit ONLY the 1 served member: before=%d after=%d", beforeRes, giantWin.Stats().ResidentMocks)
+	}
+
+	// (3) Nit-5 shrinkPending flag executed at boundary under R4-1 guard.
+	prevLim := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(prevLim)
+	giantWin.shrinkPending.Store(true)
+	giantMM.SetFilteredMocksWithMappingWindow(nil, nil, base.Add(2*time.Second), base.Add(3*time.Second))
+	if giantWin.Stats().BoundaryShrinks < 1 {
+		t.Fatalf("expected shrinkPending to trigger boundary shrink under idle R4-1 guard (Nit-5)")
+	}
+	_ = context.Background()
+}
+
+// TestUnfilteredWindow_H11_StatedKinds_And_UndatedPinned verifies:
+//   - H11: RangeRecordedBefore / rangeRecordedInOrder visit off-heap unfiltered
+//     mocks in exact (reqTsNano, off) tie order;
+//   - StatedKinds: StatesLifetimes(kind) stays true even when the only
+//     lifetime-stating mock is off-heap;
+//   - Undated/odd-timestamp mocks stay permanently pinned resident.
+func TestUnfilteredWindow_H11_StatedKinds_And_UndatedPinned(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	mocks := make([]*models.Mock, 0, 150)
+	// Undated mock (ReqTimestampMock == zero) -> MUST be pinned.
+	undated := makeTestWindowMock("undated-pin", testWindowKind, time.Time{}, map[string]string{"wkey": "und"})
+	mocks = append(mocks, undated)
+
+	// Two mocks with IDENTICAL reqTsNano at t=base+100s (off-heap under tiny budget)
+	// to verify H11 (reqTsNano, off) tie order.
+	for i := 0; i < 140; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		if i == 101 {
+			ts = base.Add(100 * time.Second) // exact tie with i=100!
+		}
+		m := makeTestWindowMock(fmt.Sprintf("h11-%04d", i), testWindowKind, ts, map[string]string{"wkey": fmt.Sprintf("hk-%d", i)})
+		if i == 135 {
+			// Off-heap HTTP mock that states its lifetime (lifetime: perTest).
+			m.Kind = models.HTTP
+			m.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("GET"), URL: "http://api.internal/v1/stated"}
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		}
+		mocks = append(mocks, m)
+	}
+	disk := newTestWindowDisk(t, mocks)
+	win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+
+	// (1) Undated mock must be pinned resident.
+	win.mu.Lock()
+	_, hasUndated := win.residentByName["undated-pin"]
+	_, has135 := win.residentByName["h11-0135"]
+	win.mu.Unlock()
+	if !hasUndated {
+		t.Fatalf("undated mock was not pinned resident")
+	}
+	if has135 {
+		t.Fatalf("precondition failed: h11-0135 should be off-heap")
+	}
+
+	// (2) StatedKinds must reflect off-heap h11-0135 (models.HTTP)!
+	if !mm.StatesLifetimes(models.HTTP) {
+		t.Fatalf("StatesLifetimes(HTTP) = false, want true from off-heap DiskMocks.StatedKinds()")
+	}
+
+	// (3) H11: rangeRecordedInOrder up to base+100s must visit h11-0100 BEFORE h11-0101!
+	var tieOrder []string
+	if err := mm.rangeRecordedInOrder(base.Add(100*time.Second), func(mk *models.Mock) bool {
+		if mk.Name == "h11-0100" || mk.Name == "h11-0101" {
+			tieOrder = append(tieOrder, mk.Name)
+		}
+		return true
+	}); err != nil {
+		t.Fatalf("rangeRecordedInOrder: %v", err)
+	}
+	if len(tieOrder) != 2 || tieOrder[0] != "h11-0100" || tieOrder[1] != "h11-0101" {
+		t.Fatalf("H11 tie order = %v, want [h11-0100 h11-0101]", tieOrder)
+	}
+}

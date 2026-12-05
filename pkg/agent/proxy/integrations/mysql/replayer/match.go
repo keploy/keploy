@@ -617,6 +617,23 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, nil, io.EOF
 	}
 
+	// R4-1: hold the in-flight window guard from before EnsureWindowCohort /
+	// pool read until the consume settles or misses so boundary evictions
+	// never race with this command.
+	defer integrations.BeginWindowCall(mockDb)()
+
+	// Pass-2 unfiltered window backstop: admit any off-heap cohort for this
+	// command's {Q, QM, QS} or {E, EM, ES} keys before Pass-1/Pass-2 reads.
+	var mysqlWinKeys []string
+	if integrations.WindowKindActive(mockDb, models.MySQL) {
+		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
+		if len(mysqlWinKeys) > 0 {
+			if err := integrations.EnsureWindowCohort(mockDb, models.MySQL, mysqlWinKeys...); err != nil {
+				return nil, false, nil, err
+			}
+		}
+	}
+
 	connID := ""
 	if v := ctx.Value(models.ClientConnectionIDKey); v != nil {
 		if s, ok := v.(string); ok {
@@ -1249,6 +1266,24 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if windowPass {
 			windowCandidates = inWindowOnly(pool)
 			candidates = slices.Values(windowCandidates)
+		} else if len(mysqlWinKeys) > 0 && integrations.WindowKindActive(mockDb, models.MySQL) {
+			candidates = func(yield func(*models.Mock) bool) {
+				for _, mk := range pool {
+					if !yield(mk) {
+						return
+					}
+				}
+				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+					for _, mk := range chunk {
+						if !yield(mk) {
+							return false
+						}
+					}
+					return true
+				}); err != nil {
+					walkErr = err
+				}
+			}
 		} else {
 			candidates = slices.Values(pool)
 		}
@@ -1316,7 +1351,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if integrations.UnheldWhy(mockDb) != "" || opts.restaged != nil && opts.restaged() {
 			return everyPlace
 		}
-		return poolPlaces(pool).or(answered)
+		p := poolPlaces(pool).or(answered)
+		if gp, ok := integrations.WindowGlobalPoolMeta(mockDb, models.MySQL).(redactedPlaces); ok {
+			p = p.or(gp)
+		}
+		return p
 	}}
 	// The names of every COM_STMT_EXECUTE mock, for the debug log only. It is a
 	// pass over the whole pool, so it runs only when the line will be written,
@@ -2911,7 +2950,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		phase := models.MatchPhaseExhausted
 		switch {
 		case mysqlCandidates == 0:
-			phase = models.MatchPhaseNoMocks
+			if integrations.WindowKindActive(mockDb, models.MySQL) && integrations.WindowTotalByKind(mockDb, models.MySQL) > 0 {
+				phase = models.MatchPhaseExhausted
+			} else {
+				phase = models.MatchPhaseNoMocks
+			}
 		case gate.rejected > 0:
 			phase = models.MatchPhaseStrict
 		}
@@ -2953,6 +2996,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				miss.nextSteps = exactLiteralNextSteps
 			}
 		}
+		winAnn := integrations.WindowMissAnnotation(mockDb, models.MySQL)
+		if winAnn != "" {
+			if miss.why != "" {
+				miss.why += "\n" + winAnn
+			} else {
+				miss.why = winAnn
+			}
+		}
+		integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+			Kind:                models.MySQL,
+			Matched:             false,
+			ClosestMock:         bestPartialMockName,
+			ClosestResidentOnly: winAnn != "",
+		})
 		return nil, false, miss, nil
 	}
 
@@ -2988,6 +3045,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// A reclaimed mock was already consumed by its earlier overlapping window
 	// and CommitWindowReclaim just consumed its unconsumed replacement.
 	if !reclaimed {
+		if len(mysqlWinKeys) > 0 {
+			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+		}
 		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
@@ -3114,6 +3174,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if opts.served != nil {
 		*opts.served = servedRecording{mock: matchedMock, own: testsOwn(matchedMock), window: winStart}
 	}
+	integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+		Kind:     models.MySQL,
+		Matched:  true,
+		MockName: matchedMock.Name,
+	})
 
 	if debugOn {
 		logger.Debug("matched command with the mock", zap.String("mock", matchedMock.Name))

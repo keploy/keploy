@@ -3,10 +3,12 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
@@ -165,5 +167,141 @@ func TestB2MySQLTwinOutsideActiveTestWindow_Baseline(t *testing.T) {
 				t.Fatalf("served mock = %q, want %q", resp.Payload, tc.wantName)
 			}
 		})
+	}
+}
+
+// TestB2MySQLTwinOutsideActiveTestWindow_WindowedDifferential runs the full
+// MySQL B2 suite comparing Unlimited vs Windowed (forced-eviction 64 KiB
+// budget) in both KEPLOY_PROVEN="" and KEPLOY_PROVEN=1 modes. Proves:
+//   - All B2 cases (>30s off-heap exact Q, QM literal drift, QS DML AST drift,
+//     named EXECUTE, in-window tie-breaking, pinned PREPARE/@@var) return the
+//     EXACT same served mock ID as Unlimited (kills M-B2);
+//   - An off-heap secret-redacting mock still contributes its redactedPlaces
+//     via WindowGlobalPoolMeta (kills M-B4c);
+//   - A genuine miss carries the B6 "closest among N loaded of M unfiltered
+//     mocks" annotation.
+func TestB2MySQLTwinOutsideActiveTestWindow_WindowedDifferential(t *testing.T) {
+	pool, winStart, winEnd, cases, dctx := buildB2MySQLFixture()
+	base := winStart
+
+	// Add a pinned @@var probe at -80s and an off-heap secret-redacted mock at -110s
+	// to verify M-B4c (WindowGlobalPoolMeta preserves global poolPlaces redaction
+	// even when the redacting mock is off-heap).
+	sysVarMock := diffMock(
+		"b2-sysvar-80s", "c1",
+		[]mysql.Request{queryReq("SELECT @@session.transaction_isolation")},
+		base.Add(-80*time.Second), models.LifetimeSession, "mocks",
+	)
+	secretRedactedMock := diffMock(
+		"b2-secret-redacted-110s", "c1",
+		[]mysql.Request{queryReq("SELECT /* secret=[REDACTED] */ token FROM b2_secrets WHERE api_key = '[REDACTED]'")},
+		base.Add(-110*time.Second), models.LifetimeSession, "mocks",
+	)
+	secretRedactedMock.Noise = []string{`^\[REDACTED\]$`}
+	pool = append(pool, sysVarMock, secretRedactedMock)
+	cases = append(cases, b2ProbeCase{
+		name:     "sysvar_probe_pinned_80s",
+		req:      queryReq("SELECT @@session.transaction_isolation"),
+		wantName: "b2-sysvar-80s",
+	})
+
+	// Build unlimited manager.
+	unlimitedMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer unlimitedMM.Close()
+	unlimCopies := make([]*models.Mock, len(pool))
+	for i, m := range pool {
+		unlimCopies[i] = m.DeepCopy()
+	}
+	unlimitedMM.SetMocksWithWindow(nil, unlimCopies, winStart, winEnd)
+	unlimitedMM.SetCurrentTestWindow(winStart, winEnd)
+
+	// Build windowed manager with forced eviction (64 KiB budget << pool size).
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range pool {
+		if err := disk.Add(m.DeepCopy()); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	windowedMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer windowedMM.Close()
+	windowedMM.SetUnfilteredWindow(win)
+	windowedMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	windowedMM.SetFilteredMocksWithMappingWindow(nil, nil, winStart, winEnd)
+	windowedMM.SetCurrentTestWindow(winStart, winEnd)
+
+	// Precondition: forced eviction MUST actually leave the -60s twins off-heap before matching!
+	stBefore := win.Stats()
+	if stBefore.ResidentMocks >= stBefore.TotalMocks {
+		t.Fatalf("precondition failed: expected off-heap eviction under 64 KiB budget, got resident=%d total=%d",
+			stBefore.ResidentMocks, stBefore.TotalMocks)
+	}
+
+	var unlimEvents, winEvents []integrations.CallOutcomeEvent
+	unlimitedMM.SetCallOutcomeObserver(func(ev integrations.CallOutcomeEvent) {
+		unlimEvents = append(unlimEvents, ev)
+	})
+	windowedMM.SetCallOutcomeObserver(func(ev integrations.CallOutcomeEvent) {
+		winEvents = append(winEvents, ev)
+	})
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uResp, uOk, uMiss, uErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), tc.req, unlimitedMM, dctx, nil, false)
+			wResp, wOk, wMiss, wErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), tc.req, windowedMM, dctx, nil, false)
+			if uErr != nil || wErr != nil {
+				t.Fatalf("errors: unlim=%v win=%v", uErr, wErr)
+			}
+			if !uOk || !wOk {
+				t.Fatalf("match mismatch: unlim=%v (miss=%s) win=%v (miss=%s)", uOk, uMiss, wOk, wMiss)
+			}
+			if uResp.Payload != tc.wantName || wResp.Payload != tc.wantName {
+				t.Fatalf("served mock mismatch: unlim=%q win=%q want=%q", uResp.Payload, wResp.Payload, tc.wantName)
+			}
+		})
+	}
+
+	// Genuine miss must carry B6 annotation when resident < total, AND must
+	// match unlimited's global poolPlaces redaction (M-B4c)!
+	_, uMOk, uMMiss, uMErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT nope FROM never_recorded_table WHERE api_key = 'super-secret-value'"), unlimitedMM, dctx, nil, false)
+	_, mOk, mMiss, mErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT nope FROM never_recorded_table WHERE api_key = 'super-secret-value'"), windowedMM, dctx, nil, false)
+	if uMErr != nil || uMOk || mErr != nil || mOk {
+		t.Fatalf("expected miss for unrecorded query, got unlim=(%v,%v) win=(%v,%v)", uMOk, uMErr, mOk, mErr)
+	}
+	if !strings.Contains(mMiss, "loaded of") {
+		t.Fatalf("expected B6 window miss annotation in miss=%q", mMiss)
+	}
+	if extractPlaces := func(s string) string {
+		if idx := strings.Index(s, "places:"); idx >= 0 {
+			rest := s[idx:]
+			if sp := strings.IndexByte(rest, ' '); sp >= 0 {
+				return rest[:sp]
+			}
+			return rest
+		}
+		return ""
+	}; extractPlaces(uMMiss) != extractPlaces(mMiss) {
+		t.Fatalf("M-B4c violation: off-heap poolPlaces mismatch: unlim=%q win=%q", extractPlaces(uMMiss), extractPlaces(mMiss))
+	}
+	if len(unlimEvents) != len(cases)+1 || len(winEvents) != len(cases)+1 {
+		t.Fatalf("unexpected outcome event counts: unlim=%d win=%d", len(unlimEvents), len(winEvents))
+	}
+	for i := range cases {
+		if unlimEvents[i].Matched != winEvents[i].Matched || unlimEvents[i].MockName != winEvents[i].MockName {
+			t.Fatalf("event[%d] mismatch: unlim=%+v win=%+v", i, unlimEvents[i], winEvents[i])
+		}
 	}
 }

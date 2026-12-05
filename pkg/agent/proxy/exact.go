@@ -1347,7 +1347,31 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 	// Each tree's values are read first, and tried with no tree's lock held:
 	// match is the parser's.
 	narrow := len(keys) > 0 && models.HasRequestKeys(kind)
+	var narrowKeys []string
+	if narrow {
+		narrowKeys = keys
+	}
+	unfWin := m.activeUnfilteredWindow()
 	for _, t := range trees {
+		if found != "" || restaged {
+			break
+		}
+		if t == m.unfiltered && unfWin != nil {
+			_ = unfWin.walkMergedUnfiltered(m, t, kind, narrowKeys, func(name string) bool {
+				if seen[name] || m.consumedInSet(name) || m.exact.named.has(epoch, name) || call.Held(name) {
+					return true
+				}
+				_, own := v.index[name]
+				return own
+			}, func(mk *models.Mock) bool {
+				if found != "" || restaged {
+					return false
+				}
+				try(mk)
+				return found == "" && !restaged
+			})
+			continue
+		}
 		var values []*models.Mock
 		if narrow {
 			values = t.keyedValues(requestKeyIndex, keys, kind)
@@ -1475,6 +1499,25 @@ func (m *MockManager) RangeRecordedBefore(t time.Time, visit func(*models.Mock) 
 			return nil
 		}
 	}
+	if unfWin := m.activeUnfilteredWindow(); unfWin != nil {
+		stopped := false
+		if err := unfWin.rangeOffHeapRecordedBefore(t, func(mk *models.Mock) bool {
+			if mk == nil || mk.Spec.ReqTimestampMock.After(t) || seen[id(mk)] {
+				return true
+			}
+			seen[id(mk)] = true
+			if !visit(mk) {
+				stopped = true
+				return false
+			}
+			return true
+		}); err != nil {
+			return err
+		}
+		if stopped {
+			return nil
+		}
+	}
 	m.exact.before.mu.Lock()
 	src := m.exact.before.src
 	m.exact.before.mu.Unlock()
@@ -1485,6 +1528,7 @@ func (m *MockManager) RangeRecordedBefore(t time.Time, visit func(*models.Mock) 
 		if mk == nil || mk.Spec.ReqTimestampMock.After(t) || seen[id(mk)] {
 			return true
 		}
+		seen[id(mk)] = true
 		return visit(mk)
 	})
 }
@@ -1525,17 +1569,121 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 		return trees[i].Spec.ReqTimestampMock.Before(trees[j].Spec.ReqTimestampMock)
 	})
 	next, stopped := 0, false
-	// upTo visits the trees' recordings made at or before at (every one
-	// left, where all), until visit returns false.
+	unfWin := m.activeUnfilteredWindow()
+	var (
+		offChunk   []OffHeapEntryMeta
+		offChunkI  int
+		offNextPos int
+		offDone    = unfWin == nil
+		offCutNano = t.UnixNano()
+		offResIdxs map[uint32]struct{}
+		offDel     map[string]struct{}
+		offCur     OffHeapEntryMeta
+		offHasCur  bool
+		offErr     error
+	)
+	if unfWin != nil {
+		unfWin.mu.Lock()
+		offResIdxs = make(map[uint32]struct{}, len(unfWin.resident))
+		for g := range unfWin.resident {
+			offResIdxs[g] = struct{}{}
+		}
+		offDel = make(map[string]struct{})
+		for name, ov := range unfWin.overlay {
+			if ov.deleted {
+				offDel[name] = struct{}{}
+			}
+		}
+		unfWin.mu.Unlock()
+	}
+	advanceOff := func() {
+		offHasCur = false
+		if offDone || unfWin == nil {
+			return
+		}
+		for {
+			for offChunkI >= len(offChunk) {
+				ch, err := unfWin.store.ReadOffHeapChunk(offNextPos, 256)
+				if err != nil {
+					offErr = err
+					offDone = true
+					return
+				}
+				if len(ch) == 0 {
+					offDone = true
+					return
+				}
+				offNextPos += len(ch)
+				offChunk = ch
+				offChunkI = 0
+			}
+			meta := offChunk[offChunkI]
+			offChunkI++
+			if meta.ReqTsNano > offCutNano {
+				offDone = true
+				return
+			}
+			if _, isRes := offResIdxs[uint32(meta.GlobalIdx)]; isRes {
+				continue
+			}
+			if unfWin.replacedNames[meta.Name] {
+				continue
+			}
+			if _, del := offDel[meta.Name]; del {
+				continue
+			}
+			offCur = meta
+			offHasCur = true
+			return
+		}
+	}
+	if !offDone {
+		advanceOff()
+	}
+	// upTo visits the trees' and off-heap unfiltered recordings made at or
+	// before at (every one left, where all), in (reqTsNano, off) order, until
+	// visit returns false.
 	upTo := func(at time.Time, all bool) bool {
-		for ; next < len(trees) && (all || !trees[next].Spec.ReqTimestampMock.After(at)); next++ {
-			if !visit(trees[next]) {
+		atNano := at.UnixNano()
+		for {
+			treeAvail := next < len(trees) && (all || !trees[next].Spec.ReqTimestampMock.After(at))
+			offAvail := offHasCur && (all || offCur.ReqTsNano <= atNano)
+			if !treeAvail && !offAvail {
+				return true
+			}
+			takeTree := false
+			if treeAvail {
+				if !offAvail {
+					takeTree = true
+				} else if trees[next].Spec.ReqTimestampMock.UnixNano() <= offCur.ReqTsNano {
+					takeTree = true
+				}
+			}
+			if takeTree {
+				mk := trees[next]
 				next++
+				if !visit(mk) {
+					stopped = true
+					return false
+				}
+				continue
+			}
+			meta := offCur
+			advanceOff()
+			mk, err := unfWin.store.DecodeOffHeapMeta(meta)
+			if err != nil {
+				offErr = err
+				continue
+			}
+			if mk == nil || mk.Spec.ReqTimestampMock.After(t) || seen[recordingID(mk)] {
+				continue
+			}
+			seen[recordingID(mk)] = true
+			if !visit(mk) {
 				stopped = true
 				return false
 			}
 		}
-		return true
 	}
 	m.exact.before.mu.Lock()
 	src := m.exact.before.src
@@ -1551,6 +1699,7 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 			if seen[recordingID(mk)] {
 				return true
 			}
+			seen[recordingID(mk)] = true
 			if !visit(mk) {
 				stopped = true
 				return false
@@ -1558,15 +1707,21 @@ func (m *MockManager) rangeRecordedInOrder(t time.Time, visit func(*models.Mock)
 			return true
 		})
 		if stopped {
-			return err
+			if err != nil {
+				return err
+			}
+			return offErr
 		}
 		// A disk that fails mid-read leaves the trees' recordings readable:
 		// they are visited still, and the disk's error returned.
 		upTo(time.Time{}, true)
-		return err
+		if err != nil {
+			return err
+		}
+		return offErr
 	}
 	upTo(time.Time{}, true)
-	return nil
+	return offErr
 }
 
 // StagedMocks is every mock staged in the manager's trees (per-test, session,
@@ -1599,7 +1754,31 @@ func (m *MockManager) RangeStagedRecordings(kind models.Kind, keys []string, vis
 	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
 	m.treesMu.RUnlock()
 	seen := map[string]bool{}
+	unfWin := m.activeUnfilteredWindow()
 	for _, t := range trees {
+		if t == m.unfiltered && unfWin != nil {
+			stopped := false
+			err := unfWin.walkMergedUnfiltered(m, t, kind, nil, func(name string) bool {
+				return seen[name]
+			}, func(mk *models.Mock) bool {
+				if mk == nil || mk.Kind != kind || seen[mk.Name] {
+					return true
+				}
+				seen[mk.Name] = true
+				if !visit(mk) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+			if err != nil {
+				return err
+			}
+			if stopped {
+				return nil
+			}
+			continue
+		}
 		for _, mk := range m.treeValues(t, kind) {
 			if mk == nil || mk.Kind != kind || seen[mk.Name] {
 				continue

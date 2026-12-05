@@ -169,7 +169,8 @@ type segNameSlot struct {
 // automatically spills sorted time segments to an unlinked temp file whenever
 // the index footprint would exceed indexBudget (B/2).
 type compactDiskIndex struct {
-	budget int64
+	budget        int64
+	sortByReqTime bool // when true (unfiltered window), canonical order is (reqTsNano, off) matching filterConfigMocksMappingMode
 
 	// Interned kind table (small: <= ~20 kinds).
 	kinds      []models.Kind
@@ -178,6 +179,11 @@ type compactDiskIndex struct {
 
 	// Spilled response metadata (only populated for >= 8 KiB spilled responses).
 	spilledMeta map[int64]spilledRespMeta
+
+	// Sparse map of pre-set non-zero TestModeInfo.SortOrder keyed by entry offset
+	// (0 bytes when mocks carry SortOrder == 0), so R3-1 merge keys are exact
+	// {preSetSortOrder or g+1, g}.
+	preSetSortOrders map[int64]int64
 
 	totalCount      int
 	spilledCount    int
@@ -370,6 +376,12 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		c.anyAnswerPlaced = true
 	}
 
+	if m.TestModeInfo.SortOrder != 0 {
+		if c.preSetSortOrders == nil {
+			c.preSetSortOrders = make(map[int64]int64)
+		}
+		c.preSetSortOrders[e.off] = m.TestModeInfo.SortOrder
+	}
 	c.nameOffs = append(c.nameOffs, uint32(len(c.nameSlab)))
 	c.addSeqs = append(c.addSeqs, addSeq)
 	c.nameSlab = append(c.nameSlab, name...)
@@ -512,8 +524,15 @@ func (c *compactDiskIndex) flushRun() error {
 	return nil
 }
 
+func (c *compactDiskIndex) entrySortTs(ce compactEntry) int64 {
+	if c.sortByReqTime {
+		return ce.reqTsNano
+	}
+	return ce.placeTsNano
+}
+
 // sortFlatEntries sorts c.entries (and c.nameOffs / c.addSeqs in lockstep) by
-// (placeTsNano, off).
+// (placeTsNano, off), or by (reqTsNano, off) when sortByReqTime is enabled.
 func (c *compactDiskIndex) sortFlatEntries() {
 	n := len(c.entries)
 	if n <= 1 {
@@ -525,7 +544,7 @@ func (c *compactDiskIndex) sortFlatEntries() {
 	}
 	slices.SortFunc(order, func(a, b int32) int {
 		ea, eb := c.entries[a], c.entries[b]
-		if cmpVal := cmp.Compare(ea.placeTsNano, eb.placeTsNano); cmpVal != 0 {
+		if cmpVal := cmp.Compare(c.entrySortTs(ea), c.entrySortTs(eb)); cmpVal != 0 {
 			return cmpVal
 		}
 		return cmp.Compare(ea.off, eb.off)
@@ -616,27 +635,29 @@ func (c *compactDiskIndex) buildFlatNameIndex() {
 }
 
 type runReader struct {
-	f        *os.File
-	run      unsortedRun
-	pos      int
-	seqOff   int64
-	nameOff  int64
-	entBuf   []byte
-	seqBuf   [4]byte
-	curEntry compactEntry
-	curSeq   uint32
-	curName  []byte
-	hasCur   bool
+	f             *os.File
+	run           unsortedRun
+	sortByReqTime bool
+	pos           int
+	seqOff        int64
+	nameOff       int64
+	entBuf        []byte
+	seqBuf        [4]byte
+	curEntry      compactEntry
+	curSeq        uint32
+	curName       []byte
+	hasCur        bool
 }
 
-func newRunReader(f *os.File, run unsortedRun) (*runReader, error) {
+func newRunReader(f *os.File, run unsortedRun, sortByReqTime bool) (*runReader, error) {
 	seqOff := run.fileOff + run.entriesBytes
 	r := &runReader{
-		f:       f,
-		run:     run,
-		seqOff:  seqOff,
-		nameOff: seqOff + int64(run.count)*4,
-		entBuf:  make([]byte, compactEntryDiskBytes),
+		f:             f,
+		run:           run,
+		sortByReqTime: sortByReqTime,
+		seqOff:        seqOff,
+		nameOff:       seqOff + int64(run.count)*4,
+		entBuf:        make([]byte, compactEntryDiskBytes),
 	}
 	if err := r.advance(); err != nil {
 		return nil, err
@@ -680,8 +701,12 @@ type mergeHeap []*runReader
 func (h mergeHeap) Len() int { return len(h) }
 func (h mergeHeap) Less(i, j int) bool {
 	a, b := h[i].curEntry, h[j].curEntry
-	if a.placeTsNano != b.placeTsNano {
-		return a.placeTsNano < b.placeTsNano
+	ta, tb := a.placeTsNano, b.placeTsNano
+	if h[i].sortByReqTime {
+		ta, tb = a.reqTsNano, b.reqTsNano
+	}
+	if ta != tb {
+		return ta < tb
 	}
 	return a.off < b.off
 }
@@ -714,7 +739,7 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 	// Open readers for all sorted runs and k-way merge into fixed-size segments.
 	var mh mergeHeap
 	for _, run := range c.runs {
-		rr, err := newRunReader(c.runFile, run)
+		rr, err := newRunReader(c.runFile, run, c.sortByReqTime)
 		if err != nil {
 			_ = f.Close()
 			_ = removeIfNamed(p)
@@ -743,11 +768,17 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 		segIdx := uint32(len(segments))
 		entBytes := len(segEnt) * compactEntryDiskBytes
 		buf := make([]byte, entBytes+len(segNameSlab))
-		minPlace, maxPlace := segEnt[0].placeTsNano, segEnt[len(segEnt)-1].placeTsNano
+		minPlace, maxPlace := segEnt[0].placeTsNano, segEnt[0].placeTsNano
 		minReq, maxReq := segEnt[0].reqTsNano, segEnt[0].reqTsNano
 		var spilled int32
 		for i, ce := range segEnt {
 			encodeCompactEntry(buf[i*compactEntryDiskBytes:(i+1)*compactEntryDiskBytes], ce)
+			if ce.placeTsNano < minPlace {
+				minPlace = ce.placeTsNano
+			}
+			if ce.placeTsNano > maxPlace {
+				maxPlace = ce.placeTsNano
+			}
 			if ce.reqTsNano < minReq {
 				minReq = ce.reqTsNano
 			}
@@ -1295,6 +1326,296 @@ func (c *compactDiskIndex) rangeNamesWithMeta(fn func(name string, ce compactEnt
 	return nil
 }
 
+type indexedDiskEntry struct {
+	globalIdx int
+	name      string
+	ce        compactEntry
+	de        diskEntry
+}
+
+// findGlobalIdxRangeByReqTs returns the half-open canonical index range
+// [loIdx, hiIdx) of entries whose reqTsNano is in [loNano, hiNano]. Requires
+// c.sortByReqTime == true (entries ordered by (reqTsNano, off)).
+func (c *compactDiskIndex) findGlobalIdxRangeByReqTs(loNano, hiNano int64) (int, int, error) {
+	if c.totalCount == 0 || hiNano < loNano {
+		return 0, 0, nil
+	}
+	if !c.segmented {
+		loIdx := sort.Search(len(c.entries), func(i int) bool {
+			return c.entries[i].reqTsNano >= loNano
+		})
+		hiIdx := sort.Search(len(c.entries), func(i int) bool {
+			return c.entries[i].reqTsNano > hiNano
+		})
+		return loIdx, hiIdx, nil
+	}
+	// First segment whose maxReqTs >= loNano.
+	firstSeg := sort.Search(len(c.segments), func(s int) bool {
+		return c.segments[s].maxReqTs >= loNano
+	})
+	if firstSeg >= len(c.segments) || c.segments[firstSeg].minReqTs > hiNano {
+		return 0, 0, nil
+	}
+	seg, err := c.loadSegment(firstSeg)
+	if err != nil {
+		return 0, 0, err
+	}
+	loLocal := sort.Search(len(seg.entries), func(i int) bool {
+		return seg.entries[i].reqTsNano >= loNano
+	})
+	loIdx := int(c.segments[firstSeg].startIdx) + loLocal
+
+	// First segment whose minReqTs > hiNano -> the last matching segment is just before it.
+	afterSeg := sort.Search(len(c.segments), func(s int) bool {
+		return c.segments[s].minReqTs > hiNano
+	})
+	lastSeg := afterSeg - 1
+	if lastSeg < firstSeg {
+		return loIdx, loIdx, nil
+	}
+	if lastSeg != firstSeg {
+		seg, err = c.loadSegment(lastSeg)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	hiLocal := sort.Search(len(seg.entries), func(i int) bool {
+		return seg.entries[i].reqTsNano > hiNano
+	})
+	hiIdx := int(c.segments[lastSeg].startIdx) + hiLocal
+	if hiIdx < loIdx {
+		hiIdx = loIdx
+	}
+	return loIdx, hiIdx, nil
+}
+
+func (c *compactDiskIndex) rangeEntriesWithIdx(fn func(globalIdx int, name string, ce compactEntry, de diskEntry) bool) error {
+	if !c.segmented {
+		for i, ce := range c.entries {
+			off := c.nameOffs[i]
+			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+			if !fn(i, name, ce, c.toDiskEntry(ce)) {
+				return nil
+			}
+		}
+		return nil
+	}
+	for s, hdr := range c.segments {
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return err
+		}
+		base := int(hdr.startIdx)
+		for i, ce := range seg.entries {
+			if !fn(base+i, seg.nameOf(i), ce, c.toDiskEntry(ce)) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (c *compactDiskIndex) rangeEntriesReqBeforeWithIdx(cut int64, fn func(globalIdx int, name string, ce compactEntry, de diskEntry) bool) error {
+	if !c.segmented {
+		for i, ce := range c.entries {
+			if ce.reqTsNano > cut {
+				if c.sortByReqTime {
+					return nil
+				}
+				continue
+			}
+			off := c.nameOffs[i]
+			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+			if !fn(i, name, ce, c.toDiskEntry(ce)) {
+				return nil
+			}
+		}
+		return nil
+	}
+	for s, hdr := range c.segments {
+		if hdr.minReqTs > cut {
+			if c.sortByReqTime {
+				return nil
+			}
+			continue
+		}
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return err
+		}
+		base := int(hdr.startIdx)
+		for i, ce := range seg.entries {
+			if ce.reqTsNano > cut {
+				if c.sortByReqTime {
+					return nil
+				}
+				continue
+			}
+			if !fn(base+i, seg.nameOf(i), ce, c.toDiskEntry(ce)) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (c *compactDiskIndex) pinnedEntriesWithIdx() ([]indexedDiskEntry, error) {
+	var sel []indexedDiskEntry
+	err := c.rangeEntriesWithIdx(func(g int, name string, ce compactEntry, de diskEntry) bool {
+		if ce.flags&compactFlagPinned != 0 {
+			sel = append(sel, indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: de})
+		}
+		return true
+	})
+	return sel, err
+}
+
+func (c *compactDiskIndex) kindEntriesWithIdx(kind models.Kind) ([]indexedDiskEntry, error) {
+	kindID, ok := c.kindIDOf(kind)
+	if !ok {
+		return nil, nil
+	}
+	var sel []indexedDiskEntry
+	err := c.rangeEntriesWithIdx(func(g int, name string, ce compactEntry, de diskEntry) bool {
+		if ce.kindID == kindID {
+			sel = append(sel, indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: de})
+		}
+		return true
+	})
+	return sel, err
+}
+
+func (c *compactDiskIndex) globalRangeEntriesWithIdx(startIdx, endIdx int) ([]indexedDiskEntry, error) {
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx > c.totalCount {
+		endIdx = c.totalCount
+	}
+	if startIdx >= endIdx {
+		return nil, nil
+	}
+	sel := make([]indexedDiskEntry, 0, endIdx-startIdx)
+	if !c.segmented {
+		for i := startIdx; i < endIdx; i++ {
+			ce := c.entries[i]
+			off := c.nameOffs[i]
+			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+			sel = append(sel, indexedDiskEntry{globalIdx: i, name: name, ce: ce, de: c.toDiskEntry(ce)})
+		}
+		return sel, nil
+	}
+	s := sort.Search(len(c.segments), func(k int) bool {
+		return int(c.segments[k].startIdx+c.segments[k].count) > startIdx
+	})
+	for ; s < len(c.segments); s++ {
+		hdr := c.segments[s]
+		base := int(hdr.startIdx)
+		if base >= endIdx {
+			break
+		}
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return nil, err
+		}
+		lo := 0
+		if startIdx > base {
+			lo = startIdx - base
+		}
+		hi := len(seg.entries)
+		if endIdx-base < hi {
+			hi = endIdx - base
+		}
+		for i := lo; i < hi; i++ {
+			ce := seg.entries[i]
+			sel = append(sel, indexedDiskEntry{globalIdx: base + i, name: seg.nameOf(i), ce: ce, de: c.toDiskEntry(ce)})
+		}
+	}
+	return sel, nil
+}
+
+func (c *compactDiskIndex) globalIdxsEntriesWithIdx(idxs []uint32) ([]indexedDiskEntry, error) {
+	if len(idxs) == 0 {
+		return nil, nil
+	}
+	sel := make([]indexedDiskEntry, 0, len(idxs))
+	for _, g := range idxs {
+		gi := int(g)
+		if gi < 0 || gi >= c.totalCount {
+			continue
+		}
+		name, ce, de, err := c.entryWithNameAt(gi)
+		if err != nil {
+			return nil, err
+		}
+		sel = append(sel, indexedDiskEntry{globalIdx: gi, name: name, ce: ce, de: de})
+	}
+	return sel, nil
+}
+
+func (c *compactDiskIndex) findByNameWithIdx(name string) (indexedDiskEntry, bool, error) {
+	if c.totalCount == 0 {
+		return indexedDiskEntry{}, false, nil
+	}
+	h := fnv1a64(name)
+	if !c.segmented {
+		if len(c.flatNameHashes) == len(c.entries) && len(c.entries) > 0 {
+			pos := sort.Search(len(c.flatNameHashes), func(i int) bool { return c.flatNameHashes[i] >= h })
+			for ; pos < len(c.flatNameHashes) && c.flatNameHashes[pos] == h; pos++ {
+				idx := int(c.flatNameIdx[pos])
+				ce := c.entries[idx]
+				if int(ce.nameLen) == len(name) {
+					off := c.nameOffs[idx]
+					if string(c.nameSlab[off:off+uint32(len(name))]) == name {
+						return indexedDiskEntry{globalIdx: idx, name: name, ce: ce, de: c.toDiskEntry(ce)}, true, nil
+					}
+				}
+			}
+			return indexedDiskEntry{}, false, nil
+		}
+		for i := len(c.entries) - 1; i >= 0; i-- {
+			ce := c.entries[i]
+			if ce.nameHash == h && int(ce.nameLen) == len(name) {
+				off := c.nameOffs[i]
+				if string(c.nameSlab[off:off+uint32(len(name))]) == name {
+					return indexedDiskEntry{globalIdx: i, name: name, ce: ce, de: c.toDiskEntry(ce)}, true, nil
+				}
+			}
+		}
+		return indexedDiskEntry{}, false, nil
+	}
+	bh := c.nameBuckets[h&(nameBucketCount-1)]
+	if bh.count == 0 {
+		return indexedDiskEntry{}, false, nil
+	}
+	buf := make([]byte, int(bh.count)*nameSlotDiskBytes)
+	if _, err := c.idxFile.ReadAt(buf, bh.fileOff); err != nil {
+		return indexedDiskEntry{}, false, fmt.Errorf("disk index: read name bucket: %w", err)
+	}
+	cnt := int(bh.count)
+	pos := sort.Search(cnt, func(i int) bool {
+		return binary.LittleEndian.Uint64(buf[i*nameSlotDiskBytes:i*nameSlotDiskBytes+8]) >= h
+	})
+	for ; pos < cnt; pos++ {
+		base := pos * nameSlotDiskBytes
+		if binary.LittleEndian.Uint64(buf[base:base+8]) != h {
+			break
+		}
+		segIdx := int(binary.LittleEndian.Uint32(buf[base+8 : base+12]))
+		localIdx := int(binary.LittleEndian.Uint16(buf[base+12 : base+14]))
+		seg, err := c.loadSegment(segIdx)
+		if err != nil {
+			return indexedDiskEntry{}, false, err
+		}
+		if localIdx < len(seg.entries) && seg.nameEquals(localIdx, name) {
+			g := int(c.segments[segIdx].startIdx) + localIdx
+			ce := seg.entries[localIdx]
+			return indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: c.toDiskEntry(ce)}, true, nil
+		}
+	}
+	return indexedDiskEntry{}, false, nil
+}
+
 func (c *compactDiskIndex) closeRunFile() {
 	if c.runFile != nil {
 		_ = c.runFile.Close()
@@ -1331,4 +1652,5 @@ func (c *compactDiskIndex) close() {
 	c.segCache = nil
 	c.segCacheBytes = 0
 	c.spilledMeta = nil
+	c.preSetSortOrders = nil
 }

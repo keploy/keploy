@@ -155,6 +155,26 @@ func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mock
 		live := liveDestination(ctx, input)
 		diag.live = &live
 	}
+	if err == nil {
+		if ok && stub != nil {
+			integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+				Kind:     models.HTTP,
+				Matched:  true,
+				MockName: stub.Name,
+			})
+		} else if !ok {
+			closest := ""
+			if diag != nil && diag.closest != nil {
+				closest = diag.closest.Name
+			}
+			integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+				Kind:                models.HTTP,
+				Matched:             false,
+				ClosestMock:         closest,
+				ClosestResidentOnly: integrations.WindowMissAnnotation(mockDb, models.HTTP) != "",
+			})
+		}
+	}
 	return ok, stub, diag, err
 }
 
@@ -581,6 +601,16 @@ func ownedBy(ctx context.Context) func(*models.Mock) bool {
 
 // matchCascade is match without its proven-switch report additions.
 func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	// R4-1: hold the in-flight window guard from before EnsureWindowCohort /
+	// pool read until the consume settles or misses.
+	defer integrations.BeginWindowCall(mockDb)()
+
+	// N2 / H3 / H4 / H6 / H7 / H14: admit the full coarse idKey(method, path)
+	// cohort (or auto-pin HTTP/1 when urlNoise is active) before ANY HTTP pass
+	// (strictIndexed, keyedExactBody, keyedLaxRead, keyedStrictRead, cursorPick).
+	if _, err := h.ensureHTTPWindowCohort(ctx, mockDb, input, urlNoise); err != nil {
+		return false, nil, nil, err
+	}
 
 	// Mock-noise engine for this match, built from HTTP's own adapter so it is
 	// ALWAYS present. keploy.yml request-body patterns (PatternDrift) are a user
@@ -822,7 +852,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 
 		if len(unfilteredMocks) == 0 {
-			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: models.MatchPhaseNoMocks})
+			phase := models.MatchPhaseNoMocks
+			if integrations.WindowKindActive(mockDb, models.HTTP) && integrations.WindowTotalByKind(mockDb, models.HTTP) > 0 {
+				phase = models.MatchPhaseSchema
+			}
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: phase})
 			if retryBg {
 				continue
 			}
@@ -3150,7 +3184,19 @@ func (h *HTTP) buildHTTPMismatchReportOf(request *http.Request, liveBody []byte,
 	// own (MockMismatchReport.Operation), never in its summary. Every
 	// return below builds a report.
 	liveOp := liveOperation(request, liveBody)
-	defer func() { r.Operation = liveOp }()
+	defer func() {
+		if r == nil {
+			return
+		}
+		r.Operation = liveOp
+		if ann := integrations.WindowMissAnnotation(mockDb, models.HTTP); ann != "" {
+			if r.Diff != "" {
+				r.Diff += "\n" + ann
+			} else {
+				r.Diff = ann
+			}
+		}
+	}()
 	// Destination identifies WHICH upstream this missed call targeted; the same
 	// method+path can hit several hosts. Host header first, URL authority next.
 	dest := request.Host

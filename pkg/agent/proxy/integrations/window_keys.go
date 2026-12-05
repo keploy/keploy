@@ -1,0 +1,280 @@
+package integrations
+
+import (
+	"math"
+	"sync"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// WindowKeyExtractor extracts window backstop keys, whether a mock must stay
+// permanently resident (pinned), and up to 8 bits of protocol mini-flags for
+// compactEntry at DiskMocks.Add time.
+type WindowKeyExtractor func(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8)
+
+var (
+	windowKeyMu         sync.RWMutex
+	windowKeyExtractors = map[models.Kind]WindowKeyExtractor{}
+	windowIngestHooks   = map[models.Kind]func() WindowIngestAccumulator{}
+)
+
+// WindowIngestAccumulator aggregates immutable per-kind metadata across ALL
+// unfiltered mocks during DiskMocks.Add (for example MySQL's global poolPlaces
+// redaction bitmask) so resident-only subsets never lose global metadata.
+type WindowIngestAccumulator interface {
+	Add(m *models.Mock)
+	Result() any
+}
+
+// RegisterWindowKeyExtractor registers the Pass-2 unfiltered window key
+// extractor for kind. Kinds without a registered extractor stay fully resident
+// (pinned) by default whenever the unfiltered window is active.
+func RegisterWindowKeyExtractor(kind models.Kind, fn WindowKeyExtractor) (unregister func()) {
+	if fn == nil {
+		panic("integrations.RegisterWindowKeyExtractor(" + string(kind) + "): nil extractor")
+	}
+	windowKeyMu.Lock()
+	prev, had := windowKeyExtractors[kind]
+	windowKeyExtractors[kind] = fn
+	windowKeyMu.Unlock()
+	return func() {
+		windowKeyMu.Lock()
+		if had {
+			windowKeyExtractors[kind] = prev
+		} else {
+			delete(windowKeyExtractors, kind)
+		}
+		windowKeyMu.Unlock()
+	}
+}
+
+// RegisterWindowIngestAccumulator registers a factory for a per-store ingest
+// accumulator for kind (called once per DiskMocks store).
+func RegisterWindowIngestAccumulator(kind models.Kind, factory func() WindowIngestAccumulator) {
+	if factory == nil {
+		panic("integrations.RegisterWindowIngestAccumulator(" + string(kind) + "): nil factory")
+	}
+	windowKeyMu.Lock()
+	windowIngestHooks[kind] = factory
+	windowKeyMu.Unlock()
+}
+
+// NewWindowIngestAccumulators instantiates fresh accumulators for all
+// registered kinds.
+func NewWindowIngestAccumulators() map[models.Kind]WindowIngestAccumulator {
+	windowKeyMu.RLock()
+	defer windowKeyMu.RUnlock()
+	if len(windowIngestHooks) == 0 {
+		return nil
+	}
+	out := make(map[models.Kind]WindowIngestAccumulator, len(windowIngestHooks))
+	for k, fn := range windowIngestHooks {
+		out[k] = fn()
+	}
+	return out
+}
+
+// WindowKindEvictable reports whether kind has a registered window key
+// extractor (all unregistered kinds stay fully resident when windowed).
+func WindowKindEvictable(kind models.Kind) bool {
+	windowKeyMu.RLock()
+	_, ok := windowKeyExtractors[kind]
+	windowKeyMu.RUnlock()
+	return ok
+}
+
+var (
+	windowMinNsTime = time.Unix(0, math.MinInt64)
+	windowMaxNsTime = time.Unix(0, math.MaxInt64)
+)
+
+// IsOddWindowTimestamp reports whether t is non-zero and outside int64 Unix
+// nanosecond bounds (matching session_window.go's odd bucket).
+func IsOddWindowTimestamp(t time.Time) bool {
+	return !t.IsZero() && (t.Before(windowMinNsTime) || t.After(windowMaxNsTime))
+}
+
+// ExtractWindowKeys classifies m for the Pass-2 unfiltered disk window.
+// Mocks that are read-through, undated, odd-timestamped, matched by a
+// models.RegisterWindowPin predicate, or of a kind without a registered
+// WindowKeyExtractor are unconditionally pinned resident.
+func ExtractWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8) {
+	if m == nil {
+		return nil, true, 0
+	}
+	if m.IsReadThrough() || m.Spec.ReqTimestampMock.IsZero() || IsOddWindowTimestamp(m.Spec.ReqTimestampMock) || models.IsWindowPinned(m) {
+		return nil, true, 0
+	}
+	windowKeyMu.RLock()
+	fn := windowKeyExtractors[m.Kind]
+	windowKeyMu.RUnlock()
+	if fn == nil {
+		return nil, true, 0
+	}
+	return fn(m)
+}
+
+// WindowBackstop is the optional capability implemented by MockManager when
+// Pass-2 unfiltered windowing is active. Matchers call the package-level helper
+// functions below so test doubles that do not implement WindowBackstop are
+// unaffected.
+type WindowBackstop interface {
+	BeginWindowCall() func()
+	EnsureWindowCohort(kind models.Kind, keys ...string) error
+	StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+	AdmitWindowMock(mk *models.Mock) error
+	WindowKindActive(kind models.Kind) bool
+	WindowMissAnnotation(kind models.Kind) string
+	WindowTotalByKind(kind models.Kind) int
+	WindowGlobalPoolMeta(kind models.Kind) any
+	PinWindowKind(kind models.Kind, reason string) error
+}
+
+// CallOutcomeEvent records one matcher decision (serve or miss) in exact call
+// order for differential invariant verification.
+type CallOutcomeEvent struct {
+	Seq                 uint64
+	Kind                models.Kind
+	MockName            string
+	Matched             bool
+	ClosestMock         string
+	ClosestResidentOnly bool
+}
+
+// CallOutcomeRecorder is implemented by MockManager to capture every matcher's
+// final serve or miss outcome alongside SetServedObserver.
+type CallOutcomeRecorder interface {
+	RecordCallOutcome(ev CallOutcomeEvent)
+}
+
+func unwrapWindowBackstop(db MockMemDb) WindowBackstop {
+	if db == nil {
+		return nil
+	}
+	if wb, ok := db.(WindowBackstop); ok {
+		return wb
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowBackstop(b)
+		}
+	}
+	return nil
+}
+
+func unwrapCallOutcomeRecorder(db MockMemDb) CallOutcomeRecorder {
+	if db == nil {
+		return nil
+	}
+	if r, ok := db.(CallOutcomeRecorder); ok {
+		return r
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapCallOutcomeRecorder(b)
+		}
+	}
+	return nil
+}
+
+// BeginWindowCall acquires the R4-1 in-flight guard on db from before
+// EnsureWindowCohort / pool read until the matcher's consume settles or misses.
+// Returns a no-op function when windowing is inactive.
+func BeginWindowCall(db MockMemDb) func() {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return func() {}
+	}
+	return wb.BeginWindowCall()
+}
+
+// EnsureWindowCohort guarantees that every off-heap unfiltered mock of kind
+// indexed under any of keys is resident in db before the matcher evaluates its
+// pool (for normal cohorts <= giantCohortThreshold). No-op when windowing is
+// inactive for kind.
+func EnsureWindowCohort(db MockMemDb, kind models.Kind, keys ...string) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.EnsureWindowCohort(kind, keys...)
+}
+
+// StreamWindowOffHeapCohort streams off-heap mocks for a giant cohort
+// (> giantCohortThreshold) in bounded chunks as transient matcher input without
+// inserting them into resident trees. No-op when no giant cohort is pending.
+func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+}
+
+// AdmitWindowMock admits a single served mock (e.g. selected from a transient
+// giant-cohort chunk) into the resident unfiltered trees before consume.
+func AdmitWindowMock(db MockMemDb, mk *models.Mock) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil || mk == nil {
+		return nil
+	}
+	return wb.AdmitWindowMock(mk)
+}
+
+// WindowKindActive reports whether db currently has off-heap unfiltered mocks
+// (or an active Pass-2 window) for kind.
+func WindowKindActive(db MockMemDb, kind models.Kind) bool {
+	wb := unwrapWindowBackstop(db)
+	return wb != nil && wb.WindowKindActive(kind)
+}
+
+// WindowMissAnnotation returns `"closest among N loaded of M unfiltered mocks"`
+// when kind is windowed with N < M, or "" otherwise.
+func WindowMissAnnotation(db MockMemDb, kind models.Kind) string {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return ""
+	}
+	return wb.WindowMissAnnotation(kind)
+}
+
+// WindowTotalByKind returns the total (resident + off-heap) unfiltered count
+// for kind when windowed, or -1 when not windowed.
+func WindowTotalByKind(db MockMemDb, kind models.Kind) int {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return -1
+	}
+	return wb.WindowTotalByKind(kind)
+}
+
+// WindowGlobalPoolMeta returns the precomputed global ingest metadata for kind
+// (e.g. MySQL poolPlaces bitmask) when windowed, or nil otherwise.
+func WindowGlobalPoolMeta(db MockMemDb, kind models.Kind) any {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.WindowGlobalPoolMeta(kind)
+}
+
+// PinWindowKind forces all remaining off-heap mocks of kind resident for the
+// rest of the set (used when urlNoise or envrewrite is active on HTTP/1).
+func PinWindowKind(db MockMemDb, kind models.Kind, reason string) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.PinWindowKind(kind, reason)
+}
+
+// RecordCallOutcome reports one matcher outcome (serve or miss) when a
+// CallOutcomeObserver is installed on db.
+func RecordCallOutcome(db MockMemDb, ev CallOutcomeEvent) {
+	if r := unwrapCallOutcomeRecorder(db); r != nil {
+		r.RecordCallOutcome(ev)
+	}
+}

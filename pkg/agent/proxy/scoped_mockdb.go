@@ -809,6 +809,8 @@ func (s *scopedMockDb) RangePerTestMocksInWindow(fn func(*models.Mock) bool) err
 	})
 }
 
+func (s *scopedMockDb) BaseMockDb() integrations.MockMemDb { return s.MockMemDb }
+
 func (s *scopedMockDb) GetSessionMocks() ([]*models.Mock, error) {
 	return s.keep(s.MockMemDb.GetSessionMocks())
 }

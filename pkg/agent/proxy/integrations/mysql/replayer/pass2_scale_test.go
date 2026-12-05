@@ -1,0 +1,351 @@
+package replayer_test
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"slices"
+	"testing"
+	"time"
+
+	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	mysqlreplayer "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+func makeScaleMySQLMock(name, sql string, ts time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Query: sql},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 7}, Type: "OK"},
+					Message: &mysql.OKPacket{AffectedRows: 1},
+				},
+				Payload: name,
+			}},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(2 * time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+}
+
+func makeScaleHTTPMock(name, path string, ts time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("GET"),
+				URL:    "http://api.internal" + path,
+				Header: map[string]string{"Host": "api.internal"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Type": "application/json"},
+				Body:       `{"mock":"` + name + `"}`,
+			},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(2 * time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+}
+
+func makeScaleDNSMock(name, host string, ts time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.DNS,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			DNSReq:           &models.DNSReq{Name: host, Qtype: 1},
+			DNSResp:          &models.DNSResp{Rcode: 0},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+}
+
+func makeScalePinnedKindMock(name string, kind models.Kind, ts time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    kind,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+}
+
+// TestPass2Window_LargeSuite_582Tests_126kMocks runs a production-shaped
+// 582-test, 126,000-mock Pass-2 workload (62.3% MySQL, 30.1% Pulsar pinned,
+// 7.4% HTTP/1, 0.2% DNS) measuring peak heap, keyIndexBuilds, shownBuilds,
+// staging time, lookup p50/p99, and Pass-2 wall time under auto-sized 1200Mi.
+func TestPass2Window_LargeSuite_582Tests_126kMocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 126k scale test in -short mode")
+	}
+	_ = httpparser.New
+	_ = mysqlreplayer.NoiseAdapter
+
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "1258291200") // 1200 MiB pod
+
+	const (
+		numTests   = 582
+		totalMocks = 126000
+		mysqlCount = 78498 // 62.3%
+		pulsarCnt  = 37926 // 30.1% (pinned resident per plg-87 B1)
+		httpCount  = 9324  // 7.4%
+		dnsCount   = 252   // 0.2%
+	)
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	resBudget := proxyPkg.ResolveMockMemoryBudget(zap.NewNop())
+
+	disk, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 8<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(resBudget.IndexBudgetBytes)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	tIngest := time.Now()
+	for i := 0; i < mysqlCount; i++ {
+		ts := base.Add(time.Duration(i%numTests)*2*time.Second + time.Duration(i/numTests)*time.Millisecond)
+		sql := fmt.Sprintf("SELECT payload FROM suite_tbl_%d WHERE id = %d", i%200, i)
+		if err := disk.Add(makeScaleMySQLMock(fmt.Sprintf("my-%06d", i), sql, ts)); err != nil {
+			t.Fatalf("add mysql %d: %v", i, err)
+		}
+	}
+	for i := 0; i < pulsarCnt; i++ {
+		ts := base.Add(time.Duration(i%numTests)*2*time.Second + 500*time.Millisecond)
+		if err := disk.Add(makeScalePinnedKindMock(fmt.Sprintf("pul-%06d", i), models.Kind("Pulsar"), ts)); err != nil {
+			t.Fatalf("add pulsar %d: %v", i, err)
+		}
+	}
+	for i := 0; i < httpCount; i++ {
+		ts := base.Add(time.Duration(i%numTests)*2*time.Second + 700*time.Millisecond)
+		if err := disk.Add(makeScaleHTTPMock(fmt.Sprintf("http-%05d", i), fmt.Sprintf("/v1/suite/%d/%d", i%50, i), ts)); err != nil {
+			t.Fatalf("add http %d: %v", i, err)
+		}
+	}
+	for i := 0; i < dnsCount; i++ {
+		ts := base.Add(time.Duration(i%numTests)*2*time.Second + 900*time.Millisecond)
+		if err := disk.Add(makeScaleDNSMock(fmt.Sprintf("dns-%04d", i), fmt.Sprintf("svc-%d.suite.local.", i), ts)); err != nil {
+			t.Fatalf("add dns %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+	ingestDur := time.Since(tIngest)
+
+	win, err := proxyPkg.NewUnfilteredWindow(disk, resBudget.BudgetBytes, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetUnfilteredWindow(win)
+
+	keyBuildsBefore := proxyPkg.KeyIndexBuilds()
+	shownBefore := proxyPkg.ShownBuilds()
+
+	tPass2 := time.Now()
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	dctx := &wire.DecodeContext{}
+	var stageTotal time.Duration
+	lookups := make([]time.Duration, 0, numTests)
+	var peakHeap uint64
+
+	for tc := 0; tc < numTests; tc++ {
+		tStart := base.Add(time.Duration(tc) * 2 * time.Second)
+		tEnd := tStart.Add(1500 * time.Millisecond)
+		mapped := []string{fmt.Sprintf("my-%06d", tc)}
+
+		ts0 := time.Now()
+		mm.SetFilteredMocksWithMappingWindow(nil, mapped, tStart, tEnd)
+		mm.SetCurrentTestWindow(tStart, tEnd)
+		stageTotal += time.Since(ts0)
+
+		// Issue an off-heap MySQL query from a far test (tc+300 mod numTests).
+		targetIdx := (tc + 300) % numTests
+		q := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Query: fmt.Sprintf("SELECT payload FROM suite_tbl_%d WHERE id = %d", targetIdx%200, targetIdx)},
+			},
+		}
+		tl0 := time.Now()
+		resp, ok, miss, mErr := mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), q, mm, dctx, nil, false)
+		lookups = append(lookups, time.Since(tl0))
+		if mErr != nil || !ok || resp == nil || resp.Payload != fmt.Sprintf("my-%06d", targetIdx) {
+			t.Fatalf("test %d off-heap MySQL query failed: ok=%v resp=%v miss=%s err=%v", tc, ok, resp, miss, mErr)
+		}
+
+		if tc%50 == 0 {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			if ms.HeapAlloc > peakHeap {
+				peakHeap = ms.HeapAlloc
+			}
+		}
+	}
+	pass2Wall := time.Since(tPass2)
+	keyBuildsDelta := proxyPkg.KeyIndexBuilds() - keyBuildsBefore
+	shownDelta := proxyPkg.ShownBuilds() - shownBefore
+
+	slices.Sort(lookups)
+	p50 := lookups[len(lookups)/2]
+	p99 := lookups[(len(lookups)*99)/100]
+
+	st := win.Stats()
+	t.Logf("LargeSuite 582-test/126k-mock Pass-2 metrics: ingest=%v pass2Wall=%v stageTotal=%v lookupP50=%v lookupP99=%v peakHeap=%.1fMiB indexRAM=%.1fMiB resident=%d/%d (pinned=%d) keyIndexBuilds=%d shownBuilds=%d evicts=%d admits=%d loadAll=%d",
+		ingestDur, pass2Wall, stageTotal, p50, p99,
+		float64(peakHeap)/(1<<20), float64(disk.IndexBytes())/(1<<20),
+		st.ResidentMocks, st.TotalMocks, st.PinnedMocks,
+		keyBuildsDelta, shownDelta, st.EvictCount, st.AdmitCount, disk.LoadAllCalls())
+
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("expected 0 LoadAll calls in Pass-2 windowed mode, got %d", disk.LoadAllCalls())
+	}
+	if st.PinnedMocks != pulsarCnt {
+		t.Fatalf("expected exactly %d pinned Pulsar mocks, got %d", pulsarCnt, st.PinnedMocks)
+	}
+	if keyBuildsDelta > uint64(numTests+2) {
+		t.Fatalf("B5 keyIndexBuilds=%d exceeded stagings+slides bound (%d)", keyBuildsDelta, numTests+2)
+	}
+	if st.ResidentMocks >= totalMocks {
+		t.Fatalf("expected bounded residency < %d, got %d", totalMocks, st.ResidentMocks)
+	}
+}
+
+// TestPass2Window_OneMillionMocks_DistributedAndGiantCohort runs §6.2(b):
+// 1,000,000 mocks (800,000 distributed + 200,000 skewed giant cohort sharing
+// one SQL query) under a 1200 MiB pod budget, verifying bounded index/heap RAM,
+// 0 OOM, exact match on off-heap distributed queries, and Nit-3 transient
+// streaming on the 200k giant cohort without bulk insertion.
+func TestPass2Window_OneMillionMocks_DistributedAndGiantCohort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 1,000,000-mock scale test in -short mode")
+	}
+	_ = mysqlreplayer.NoiseAdapter
+
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "1258291200") // 1200 MiB
+	resBudget := proxyPkg.ResolveMockMemoryBudget(zap.NewNop())
+
+	const (
+		distCount  = 800_000
+		giantCount = 200_000
+		totalN     = distCount + giantCount
+	)
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	disk, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 8<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(resBudget.IndexBudgetBytes)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	t0 := time.Now()
+	for i := 0; i < distCount; i++ {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		sql := fmt.Sprintf("SELECT v FROM dist_tbl WHERE k = %d", i)
+		if err := disk.Add(makeScaleMySQLMock(fmt.Sprintf("d-%07d", i), sql, ts)); err != nil {
+			t.Fatalf("add dist %d: %v", i, err)
+		}
+	}
+	const hotSQL = "SELECT v FROM hot_giant_tbl WHERE id = 1"
+	for i := 0; i < giantCount; i++ {
+		ts := base.Add(time.Duration(distCount+i) * time.Millisecond)
+		if err := disk.Add(makeScaleMySQLMock(fmt.Sprintf("giant-%06d", i), hotSQL, ts)); err != nil {
+			t.Fatalf("add giant %d: %v", i, err)
+		}
+	}
+	disk.Finalize()
+	ingestDur := time.Since(t0)
+
+	if disk.Len() != totalN {
+		t.Fatalf("disk.Len() = %d, want %d", disk.Len(), totalN)
+	}
+
+	win, err := proxyPkg.NewUnfilteredWindow(disk, resBudget.BudgetBytes, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(time.Second))
+	mm.SetCurrentTestWindow(base, base.Add(time.Second))
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	dctx := &wire.DecodeContext{}
+
+	// (1) Off-heap distributed queries at far indices (100k, 400k, 799,999).
+	for _, idx := range []int{100_000, 400_000, 799_999} {
+		qDist := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Query: fmt.Sprintf("SELECT v FROM dist_tbl WHERE k = %d", idx)},
+			},
+		}
+		resp, ok, miss, mErr := mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), qDist, mm, dctx, nil, false)
+		want := fmt.Sprintf("d-%07d", idx)
+		if mErr != nil || !ok || resp == nil || resp.Payload != want {
+			t.Fatalf("1M off-heap distributed query idx=%d failed: ok=%v resp=%v want=%s miss=%s err=%v", idx, ok, resp, want, miss, mErr)
+		}
+	}
+
+	// (2) 200k skewed giant cohort query: MUST match via Nit-3 transient chunk
+	// streaming and admit ONLY 1 served mock (never bulk-inserting 200k)!
+	resBeforeGiant := win.Stats().ResidentMocks
+	qGiant := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: hotSQL},
+		},
+	}
+	respG, okG, missG, errG := mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), qGiant, mm, dctx, nil, false)
+	if errG != nil || !okG || respG == nil || respG.Payload != "giant-000000" {
+		t.Fatalf("1M 200k giant cohort query failed: ok=%v resp=%v miss=%s err=%v", okG, respG, missG, errG)
+	}
+	resAfterGiant := win.Stats().ResidentMocks
+	if resAfterGiant-resBeforeGiant > 2 {
+		t.Fatalf("Nit-3 violation: 200k giant cohort bulk-inserted %d mocks (expected <= 1 served)", resAfterGiant-resBeforeGiant)
+	}
+
+	var ms runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	t.Logf("1M-mock (800k dist + 200k giant) metrics: ingest=%v indexRAM=%.1fMiB segmented=%v heapAfterGC=%.1fMiB resident=%d/%d loadAll=%d",
+		ingestDur, float64(disk.IndexBytes())/(1<<20), disk.IndexSegmented(),
+		float64(ms.HeapAlloc)/(1<<20), resAfterGiant, totalN, disk.LoadAllCalls())
+}

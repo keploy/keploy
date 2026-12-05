@@ -1,0 +1,59 @@
+package http
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// MatchForWindowTest exposes HTTP's match path (including strictIndexed,
+// keyedLaxRead, cursorPick, MatchPhaseSchema, and CallOutcomeEvent) to
+// package http_test so tests can drive a real proxy.MockManager + UnfilteredWindow.
+func MatchForWindowTest(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, statefulMocks bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
+	h := newHTTP()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false, nil, "", nil, err
+	}
+	if headers == nil {
+		headers = http.Header{}
+	}
+	if headers.Get("Host") == "" && u.Host != "" {
+		headers.Set("Host", u.Host)
+	}
+	in := &req{
+		method: method,
+		url:    u,
+		header: headers,
+		body:   body,
+	}
+	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, false, statefulMocks, false)
+	if err != nil {
+		return false, nil, "", nil, err
+	}
+	if ok {
+		return true, stub, "", nil, nil
+	}
+	phase := ""
+	if diag != nil {
+		phase = diag.phase
+	}
+	httpReq := &http.Request{Method: method, URL: u, Header: headers, Host: headers.Get("Host")}
+	rep, _ := h.buildHTTPMismatchReportOf(httpReq, body, mockDb, nil, nil, nil, urlNoise, autoURLDynamic, diag)
+	return false, nil, phase, rep, nil
+}
+
+// ServePassThroughForWindowTest exposes serveOnePassThroughMock (H8) for
+// window backstop testing.
+func ServePassThroughForWindowTest(mockDb integrations.MockMemDb, method, rawURL, host string, port uint32) []byte {
+	h := newHTTP()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	in := &req{method: method, url: u, header: http.Header{"Host": {host}}}
+	return h.serveOnePassThroughMock(mockDb, in, host, port, nil)
+}
