@@ -222,10 +222,11 @@ func ExecInvocation(command string) (name string, ok bool) {
 // RunsInContainer is the single source of truth for whether command runs its
 // foreground application or test suite inside a container (Docker or Podman)
 // rather than natively on the host. A detached start (-d/--detach, compose
-// up -d/--wait, docker start without -a/-i), a finished exec, or a non-starting
-// compose subcommand (down, build, pull, ps, config, logs, create, etc.)
-// earlier in the chain is a dependency rather than the application when a real
-// foreground host command follows it. Keepalive trailers (such as `sleep
+// up -d/--wait, docker start without -a/-i), a finished exec, or one of the
+// listed non-starting compose subcommands (down, rm, stop, kill, build, pull,
+// ps, config, logs, create, ls, version, images, top, pause, unpause, push,
+// cp, or port) earlier in the chain is a dependency rather than the application
+// when a real foreground host command follows it. Keepalive trailers (such as `sleep
 // infinity`, `tail -f /dev/null`, `docker logs -f`, and `wait`) do not turn a
 // detached container start into a host run. Attached foreground runs such as
 // `docker run --rm X && host` remain container commands (fail-closed via
@@ -272,9 +273,10 @@ func RunsInContainer(command string) (name string, ok bool) {
 }
 
 // isDependencyPrefixBeforeHost reports whether cmds starts with a container
-// dependency/setup command (a detached start, a container exec, or any
-// non-starting compose subcommand such as down, build, pull, ps, config, logs,
-// or create) followed by a foreground host command later in the chain.
+// dependency/setup command (a detached start, a container exec, or one of
+// these non-starting compose subcommands: down, rm, stop, kill, build, pull,
+// ps, config, logs, create, ls, version, images, top, pause, unpause, push,
+// cp, or port) followed by a foreground host command later in the chain.
 // Attached foreground container runs (`docker run --rm X && host`, `docker
 // compose run --rm X && host`) are intentionally excluded and stay container
 // via Invocation so container test runs with host post-processing fail closed.

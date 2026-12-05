@@ -8813,5 +8813,30 @@
     "cmd": "A=1 docker run -d app && sleep infinity",
     "baseKind": "native",
     "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker compose up -d app && sleep infinity",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=x\\\\ docker run -d app && sleep infinity",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "./app & docker compose up -d db && sleep infinity",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "go run . & docker run -d db && tail -f /dev/null",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "./app & docker exec db seed && tail -f app.log",
+    "baseKind": "native",
+    "baseRefused": false
   }
 ]

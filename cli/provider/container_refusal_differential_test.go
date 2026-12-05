@@ -108,19 +108,36 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		{"background compose exec followed by wait", "docker compose exec -T app pytest & wait", true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
 		// Keepalive trailers keep detached container starts classified as container.
 		{"detached docker run then sleep infinity", "docker run -d app && sleep infinity", true, engine.Docker, utils.DockerRun, false, ""},
+		{"detached docker run then sleep +inf", "docker run -d app && sleep +inf", true, engine.Docker, utils.DockerRun, false, ""},
 		{"detached compose up -d then tail -f dev null", "docker compose up -d app && tail -f /dev/null", true, engine.Docker, utils.DockerCompose, false, ""},
+		{"detached docker run then tail -qf", "docker run -d app && tail -qf app.log", true, engine.Docker, utils.DockerRun, false, ""},
+		{"detached docker run then tail -fn0", "docker run -d app && tail -fn0 app.log", true, engine.Docker, utils.DockerRun, false, ""},
 		{"sudo docker run -d then sleep infinity", "sudo -E docker run -d app && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"sudo compose up -d then sleep infinity", "sudo -E docker compose up -d app && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash docker run -d then sleep infinity", `A=x\\ docker run -d app && sleep infinity`, true, engine.Docker, utils.Native, true, "would run as a host process"},
 		{"env docker run -d then sleep infinity", "A=1 docker run -d app && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
 		{"env compose up -d then sleep infinity", "A=1 docker compose up -d app && sleep infinity", true, engine.Docker, utils.DockerCompose, false, ""},
 		{"detached compose up -d then compose logs -f", "docker compose up -d app && docker compose logs -f app", true, engine.Docker, utils.DockerCompose, false, ""},
 		{"detached docker run then docker logs -f", "docker run -d app && docker logs -f app", true, engine.Docker, utils.DockerRun, false, ""},
+		// Background host job ahead of a keepalive-only container tail stays fail-closed (use --cmd-type native to override).
+		{"background host before compose up -d and sleep infinity", "./app & docker compose up -d db && sleep infinity", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"background host before docker run -d and tail -f", "go run . & docker run -d db && tail -f /dev/null", true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"background host before docker exec and tail -f", "./app & docker exec db seed && tail -f app.log", true, engine.Docker, utils.Native, true, "`docker exec`"},
 		// Non-starting compose prefixes followed by a host command are dependencies -> host.
 		{"compose ps then host app", "docker compose ps && ./app", false, "", utils.DockerCompose, false, ""},
 		{"compose config then host app", "docker compose config && ./app", false, "", utils.DockerCompose, false, ""},
 		{"compose logs then host app", "docker compose logs db && ./app", false, "", utils.DockerCompose, false, ""},
 		{"compose create then host app", "docker compose create db && ./app", false, "", utils.DockerCompose, false, ""},
-		// Finite sleep after detached compose stays a host command (matches podman-refusal-linux.sh).
+		{"compose port then host app", "docker compose port db 5432 && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose version then host app", "docker compose version && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose top then host app", "docker compose top && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose pause then host app", "docker compose pause db && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose unpause then host app", "docker compose unpause db && ./app", false, "", utils.DockerCompose, false, ""},
+		{"compose push then host app", "docker compose push app && ./app", false, "", utils.DockerCompose, false, ""},
+		// Finite/variable sleep and non-follow tail after detached container stay host commands.
 		{"finite sleep after detached compose", "cd . && docker compose up -d db && sleep 1", false, "", utils.Native, false, ""},
+		{"variable sleep after detached run", "docker run -d app && sleep $T", false, "", utils.DockerRun, false, ""},
+		{"tail double-dash -f after detached run", "docker run -d app && tail -- -f", false, "", utils.DockerRun, false, ""},
 
 		// Newline-split forms classified by FindDockerCmd on main: union invariant keeps RunsInContainer=true.
 		{"newline docker compose", "docker\ncompose up -d db\n./app", true, engine.Docker, utils.DockerCompose, false, ""},
@@ -249,6 +266,15 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		if err := refuseEngineCommand(cmdWithCmdTypeFlag("native", true), "docker exec app go test ./..."); err != nil {
 			t.Fatalf("--cmd-type native on docker exec: want nil, got %v", err)
 		}
+		for _, bgCmd := range []string{
+			"./app & docker compose up -d db && sleep infinity",
+			"go run . & docker run -d db && tail -f /dev/null",
+			"./app & docker exec db seed && tail -f app.log",
+		} {
+			if err := refuseEngineCommand(cmdWithCmdTypeFlag("native", true), bgCmd); err != nil {
+				t.Fatalf("--cmd-type native on %q: want nil, got %v", bgCmd, err)
+			}
+		}
 		if err := refuseEngineCommand(cmdWithCmdTypeFlag("docker-compose", true), "docker compose exec -T app pytest"); err != nil {
 			t.Fatalf("--cmd-type docker-compose on docker compose exec: want nil, got %v", err)
 		}
@@ -324,7 +350,11 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		"sudo -E docker compose watch":                                           true,
 		"sudo -E docker run -d app && docker logs -f app":                        true,
 		"sudo -E docker run -d app && sleep infinity":                            true,
+		"sudo -E docker compose up -d app && sleep infinity":                     true,
+		`A=x\\ docker run -d app && sleep infinity`:                              true,
 		"A=1 docker run -d app && sleep infinity":                                true,
+		"./app & docker compose up -d db && sleep infinity":                      true,
+		"go run . & docker run -d db && tail -f /dev/null":                       true,
 	}
 
 	// Dependency-prefix commands where FindDockerCmd sees the leading docker/podman
