@@ -476,7 +476,7 @@ func TestHTTPWindowBackstop_R3Probes_ZeroResident_HasVar_ExactView_GiantCursor_A
 			}
 			mm, _ := buildGiant(t, mocks, dnsStart, dnsStart.Add(500*time.Millisecond), 64<<10)
 			// Verify precondition: 0 resident HTTP mocks!
-			sess, _ := mm.GetSessionMocks()
+			sess, _ := mm.GetUnFilteredMocks()
 			for _, sm := range sess {
 				if sm.Kind == models.HTTP {
 					t.Fatalf("precondition failed: expected 0 resident HTTP mocks, found %s", sm.Name)

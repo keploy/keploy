@@ -133,7 +133,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 		if foundBytes != nil {
 			return foundBytes
 		}
-	} else if sess, err := mockDb.GetSessionMocks(); err == nil {
+	} else if sess, err := mockDb.GetSessionMocks(); err == nil { //nolint:staticcheck // preserves pre-existing startup+session union lookup for non-giant passthrough mocks
 		for _, m := range sess {
 			if out, ok := tryCandidate(m); ok {
 				return out

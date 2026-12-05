@@ -878,7 +878,6 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 			return err
 		}
 	}
-	seqToGlobal = nil
 
 	// Write the 256 sorted name-hash buckets to idxFile.
 	var bucketHeaders [nameBucketCount]nameBucketHeader
@@ -1407,50 +1406,6 @@ func (c *compactDiskIndex) rangeEntriesWithIdx(fn func(globalIdx int, name strin
 		}
 		base := int(hdr.startIdx)
 		for i, ce := range seg.entries {
-			if !fn(base+i, seg.nameOf(i), ce, c.toDiskEntry(ce)) {
-				return nil
-			}
-		}
-	}
-	return nil
-}
-
-func (c *compactDiskIndex) rangeEntriesReqBeforeWithIdx(cut int64, fn func(globalIdx int, name string, ce compactEntry, de diskEntry) bool) error {
-	if !c.segmented {
-		for i, ce := range c.entries {
-			if ce.reqTsNano > cut {
-				if c.sortByReqTime {
-					return nil
-				}
-				continue
-			}
-			off := c.nameOffs[i]
-			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
-			if !fn(i, name, ce, c.toDiskEntry(ce)) {
-				return nil
-			}
-		}
-		return nil
-	}
-	for s, hdr := range c.segments {
-		if hdr.minReqTs > cut {
-			if c.sortByReqTime {
-				return nil
-			}
-			continue
-		}
-		seg, err := c.loadSegment(s)
-		if err != nil {
-			return err
-		}
-		base := int(hdr.startIdx)
-		for i, ce := range seg.entries {
-			if ce.reqTsNano > cut {
-				if c.sortByReqTime {
-					return nil
-				}
-				continue
-			}
 			if !fn(base+i, seg.nameOf(i), ce, c.toDiskEntry(ce)) {
 				return nil
 			}

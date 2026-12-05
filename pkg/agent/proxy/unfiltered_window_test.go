@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1179,10 +1180,10 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 	p := &Proxy{logger: zap.NewNop(), mockManager: mm}
 	q := dns.Question{Name: "ordered.rv.local.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	entry := p.resolveUncachedDNSResponse(q, models.MODE_TEST, true, base, nil)
-	if entry.Msg == nil || entry.Msg.Rcode != dns.RcodeServerFailure {
+	if entry.Msg == nil || entry.Rcode != dns.RcodeServerFailure {
 		rcode := -1
 		if entry.Msg != nil {
-			rcode = entry.Msg.Rcode
+			rcode = entry.Rcode
 		}
 		t.Fatalf("B2 fail-closed violation: resolveUncachedDNSResponse returned rcode=%d, want SERVFAIL (%d)", rcode, dns.RcodeServerFailure)
 	}
@@ -1231,11 +1232,22 @@ func TestWindowIndex_BatchInsertRemoveParity(t *testing.T) {
 
 	db.mu.Lock()
 	gotIDs := db.win.idsIn(base.Add(100*time.Millisecond), base.Add(900*time.Millisecond))
+	gotAllIDs := db.win.idsIn(base, base.Add(3*time.Second))
 	fresh := db.buildWindowIndexLocked()
 	wantIDs := fresh.idsIn(base.Add(100*time.Millisecond), base.Add(900*time.Millisecond))
+	wantAllIDs := fresh.idsIn(base, base.Add(3*time.Second))
+	datedEq := slices.Equal(db.win.dated, fresh.dated)
+	undatedEq := slices.Equal(db.win.undated, fresh.undated)
+	oddEq := slices.Equal(db.win.odd, fresh.odd)
 	db.mu.Unlock()
 
 	if fmt.Sprint(gotIDs) != fmt.Sprint(wantIDs) {
-		t.Fatalf("windowIndex batch parity mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
+		t.Fatalf("windowIndex batch sub-range parity mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
+	}
+	if fmt.Sprint(gotAllIDs) != fmt.Sprint(wantAllIDs) {
+		t.Fatalf("windowIndex batch full-range parity mismatch:\n got=%v\nwant=%v", gotAllIDs, wantAllIDs)
+	}
+	if !datedEq || !undatedEq || !oddEq {
+		t.Fatalf("windowIndex batch internal slice parity mismatch: datedEq=%v undatedEq=%v oddEq=%v", datedEq, undatedEq, oddEq)
 	}
 }

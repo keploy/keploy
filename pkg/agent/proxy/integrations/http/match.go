@@ -1209,10 +1209,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy).
 					if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
 						sameCallBest = sc[0]
-						if !wantCorr {
-							return false
-						}
-						return true
+						return wantCorr
 					}
 
 					// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.

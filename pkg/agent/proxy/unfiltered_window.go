@@ -2103,7 +2103,7 @@ func (m *MockManager) appendStatelessDNSLocked(mk *models.Mock) {
 	}
 	pos, _ := slices.BinarySearchFunc(list, mk, func(cur, target *models.Mock) int {
 		if cur == nil {
-			return -1
+			return 1
 		}
 		return customComparator(cur.TestModeInfo, target.TestModeInfo)
 	})

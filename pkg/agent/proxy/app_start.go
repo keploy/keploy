@@ -194,7 +194,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 				m.logger.Warn("RearmAppStart deferred window eviction while matcher call is in flight",
 					zap.Int64("inFlight", w.InFlight()))
 			}
-			m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
+			_ = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
 		} else {
 			m.setMocksWithWindowLocked(filtered, unfiltered, startup, models.BaseTime, start.end, false)
 		}
