@@ -1084,9 +1084,14 @@ func TestHTTPWindow_V3101MainSemantics(t *testing.T) {
 				refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
 				refused.Spec.HTTPReq.Header["Content-Length"] = "1024"
 				refused.Spec.HTTPResp.StatusCode = http.StatusRequestEntityTooLarge
-				noise := makeHTTPWindowMock("noise-0", "GET", "http://api.internal/ping", `{"ok":1}`, base)
+				pool := make([]*models.Mock, 0, 81)
+				for i := 0; i < 80; i++ {
+					pad := makeHTTPWindowMock(fmt.Sprintf("pad-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+					pool = append(pool, pad)
+				}
+				pool = append(pool, refused)
 
-				uMM, wMM := buildPair(t, []*models.Mock{noise, refused}, base, base.Add(time.Minute), 16<<10)
+				uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
 				if !httpparser.HasExpectContinueRefusedForWindowTest(uMM) {
 					t.Fatal("baseline failed to detect Expect: 100-continue refused mock")
 				}
@@ -1117,9 +1122,14 @@ func TestHTTPWindow_V3101MainSemantics(t *testing.T) {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
 				t.Setenv(provenswitch.Env, mode)
 				rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
-				noise := makeHTTPWindowMock("noise-0", "GET", "http://api.internal/ping", `{"ok":1}`, base)
+				pool := make([]*models.Mock, 0, 81)
+				for i := 0; i < 80; i++ {
+					pad := makeHTTPWindowMock(fmt.Sprintf("pad-env-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-env/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+					pool = append(pool, pad)
+				}
+				pool = append(pool, rec)
 
-				uMM, wMM := buildPair(t, []*models.Mock{noise, rec}, base, base.Add(time.Minute), 16<<10)
+				uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
 				rwCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
 					{Key: "TENANT_ENV", Recorded: "tenant-prod", Replayed: "tenant-replay"},
 				})
@@ -1186,22 +1196,27 @@ func TestHTTPWindow_V3101MainSemantics(t *testing.T) {
 		for _, mode := range []string{"", "1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
 				t.Setenv(provenswitch.Env, mode)
-				pool := make([]*models.Mock, 4201)
+				pool := make([]*models.Mock, 0, 4281)
+				for i := 0; i < 80; i++ {
+					pad := makeHTTPWindowMock(fmt.Sprintf("pad-exp-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-exp/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+					pool = append(pool, pad)
+				}
 				for i := 0; i < 4200; i++ {
-					m := makeHTTPWindowMock(fmt.Sprintf("acc-%05d", i), "POST", "http://api.internal/upload/giant", `{"ok":true}`, base.Add(time.Duration(i+1)*time.Millisecond))
+					m := makeHTTPWindowMock(fmt.Sprintf("acc-%05d", i), "POST", "http://api.internal/upload/giant", `{"ok":true}`, base.Add(time.Hour+time.Duration(i+1)*time.Millisecond))
 					m.Spec.HTTPReq.Header["Expect"] = "100-continue"
 					m.Spec.HTTPReq.Header["Content-Length"] = "16"
 					m.Spec.HTTPReq.Body = "0123456789abcdef"
-					pool[i] = m
+					pool = append(pool, m)
 				}
-				// Refused mock recorded AFTER the 4200 accepted mocks: the earlier
-				// accepted mocks must preempt the refusal via withRefusedExpectOrderHook!
-				refused := makeHTTPWindowMock("refused-late", "POST", "http://api.internal/upload/giant", `{"err":"denied"}`, base.Add(10*time.Second))
+				// Refused mock recorded AFTER the 4200 off-window accepted mocks:
+				// the earlier accepted mocks must preempt the refusal via
+				// withRefusedExpectOrderHook (requiring giant auto-pin).
+				refused := makeHTTPWindowMock("refused-late", "POST", "http://api.internal/upload/giant", `{"err":"denied"}`, base.Add(time.Hour+10*time.Second))
 				refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
 				refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
 				refused.Spec.HTTPReq.Header["Content-Length"] = "16"
 				refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
-				pool[4200] = refused
+				pool = append(pool, refused)
 
 				uMM, wMM := buildPair(t, pool, base, base.Add(time.Millisecond), 64<<10)
 				rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
