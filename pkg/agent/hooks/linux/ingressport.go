@@ -281,6 +281,11 @@ func ingressParkListenerPort(ln net.Listener) uint16 {
 	return uint16(n)
 }
 
+// ingressParkListen opens the ingress park TCP listener. Tests may swap it
+// to exercise reserved-port collision avoidance through startIngressHold and
+// loadIngressHold without waiting for the kernel to pick a specific port.
+var ingressParkListen = plaintcp.Listen
+
 // openIngressPark opens the dual-stack plain-TCP park listener on [::]:0
 // without claiming any port in reserved. Any listener that lands on a reserved
 // port is kept open while asking the kernel for another so the same port is
@@ -302,6 +307,9 @@ func openIngressPark(listen func(context.Context, string, string) (net.Listener,
 	for i := 0; i < maxAttempts; i++ {
 		ln, err := listen(context.Background(), "tcp", "[::]:0")
 		if err != nil {
+			if len(held) > 0 {
+				return nil, fmt.Errorf("ingress park listener could not avoid reserved ports %v: %w", reserved, err)
+			}
 			return nil, err
 		}
 		port := ingressParkListenerPort(ln)
@@ -363,7 +371,7 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 	// kernel with MPTCP, and a sockmap refuses one), dual-stack so one socket
 	// takes a moved port's IPv4 and IPv6 connections alike, and never on a port
 	// reserved for this agent's own control-plane, proxy, or DNS listeners.
-	park, err := openIngressPark(plaintcp.Listen, reserved)
+	park, err := openIngressPark(ingressParkListen, reserved)
 	if err != nil {
 		coll.Close()
 		return nil, fmt.Errorf("open the ingress park listener: %w", err)
