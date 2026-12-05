@@ -958,7 +958,8 @@ func TestUnfilteredWindow_LoadGenRefresh_RearmPinnedKinds_And_DeferredOverlay(t 
 		t.Fatalf("RearmAppStart dropped dynamically pinned kind mocks: ResidentMocks = %d, want 200 (M-RearmPin)", winPin.Stats().ResidentMocks)
 	}
 
-	// (3) Boundary slide while inFlight > 0 defers overlay restore until next idle boundary.
+	// (3) Boundary slide while inFlight > 0 defers memory eviction ONLY (R4-1)
+	// while still clearing the dirty overlay and restoring clean pre-mutation state (B3).
 	win3, _ := NewUnfilteredWindow(disk2, 32<<10, nil, zap.NewNop())
 	mm3 := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	mm3.SetUnfilteredWindow(win3)
@@ -982,21 +983,30 @@ func TestUnfilteredWindow_LoadGenRefresh_RearmPinnedKinds_And_DeferredOverlay(t 
 
 	endCall := integrations.BeginWindowCall(mm3)
 	mm3.SetFilteredMocksWithMappingWindow(nil, []string{"new-0000"}, base.Add(1*time.Second), base.Add(3*time.Second))
+	if win3.Stats().EvictionDeferred == 0 {
+		t.Fatalf("expected boundary slide while inFlight > 0 to defer memory eviction")
+	}
 	win3.mu.Lock()
 	_, stillInOverlay := win3.overlay["new-0000"]
 	win3.mu.Unlock()
-	if !stillInOverlay {
-		t.Fatalf("boundary slide while inFlight > 0 cleared overlay prematurely")
+	if stillInOverlay {
+		t.Fatalf("B3: boundary slide while inFlight > 0 must still clear dirty overlay")
+	}
+	restoredAll, _ := mm3.GetSessionMocks()
+	for _, mk := range restoredAll {
+		if mk.Name == "new-0000" && mk.Spec.Metadata["mutated"] == "yes" {
+			t.Fatalf("B3: boundary slide while inFlight > 0 leaked dirty mutated mock into next test")
+		}
 	}
 	endCall()
 
-	// Next idle boundary restores clean pre-mutation state!
+	// Next idle boundary proceeds with eviction normally.
 	mm3.SetFilteredMocksWithMappingWindow(nil, []string{"new-0000"}, base.Add(2*time.Second), base.Add(4*time.Second))
 	win3.mu.Lock()
 	_, afterIdle := win3.overlay["new-0000"]
 	win3.mu.Unlock()
 	if afterIdle {
-		t.Fatalf("idle boundary failed to clear and restore deferred overlay")
+		t.Fatalf("idle boundary left stale overlay entry")
 	}
 }
 
