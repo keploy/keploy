@@ -177,7 +177,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// (100 Continue vs early final response like 413) or the client
 		// sending its body anyway (eager / ExpectContinueTimeout).
 		if !trailingInChunk && awaitsContinue(finalReq) {
-			ec, ecErr := resolveExpectContinueV2(sess, reqTs)
+			ec, ecErr := resolveExpectContinueV2(sess, requestMethod(finalReq), reqTs)
 			if ecErr != nil {
 				if errors.Is(ecErr, io.EOF) || errors.Is(ecErr, fakeconn.ErrClosed) {
 					logger.Debug("V2 HTTP record: stream closed during 100-continue handshake", zap.Error(ecErr))
@@ -1511,14 +1511,74 @@ func chunkBefore(a, b fakeconn.Chunk) bool {
 	return a.Dir == fakeconn.FromDest
 }
 
+// peekEitherStream inspects DestStream and ClientStream without consuming
+// bytes, racing both when neither stream currently holds a buffered chunk.
+func peekEitherStream(sess *supervisor.Session, stopCh <-chan struct{}) (dChunk fakeconn.Chunk, dErr error, cChunk fakeconn.Chunk, cErr error) {
+	dChunk, dErr = sess.DestStream.PeekOrStop(closedStopCh)
+	cChunk, cErr = sess.ClientStream.PeekOrStop(closedStopCh)
+	if !errors.Is(dErr, fakeconn.ErrStopped) || !errors.Is(cErr, fakeconn.ErrStopped) {
+		return dChunk, dErr, cChunk, cErr
+	}
+	type peekRes struct {
+		chunk fakeconn.Chunk
+		err   error
+	}
+	stopRace := make(chan struct{})
+	var closeOnce sync.Once
+	cancelRace := func() { closeOnce.Do(func() { close(stopRace) }) }
+
+	dCh := make(chan peekRes, 1)
+	cCh := make(chan peekRes, 1)
+	go func() {
+		c, err := sess.DestStream.PeekOrStop(stopRace)
+		dCh <- peekRes{chunk: c, err: err}
+		cancelRace()
+	}()
+	go func() {
+		c, err := sess.ClientStream.PeekOrStop(stopRace)
+		cCh <- peekRes{chunk: c, err: err}
+		cancelRace()
+	}()
+
+	select {
+	case res := <-dCh:
+		dChunk, dErr = res.chunk, res.err
+		cancelRace()
+		cres := <-cCh
+		cChunk, cErr = cres.chunk, cres.err
+	case res := <-cCh:
+		cChunk, cErr = res.chunk, res.err
+		cancelRace()
+		dres := <-dCh
+		dChunk, dErr = dres.chunk, dres.err
+	case <-stopCh:
+		cancelRace()
+		dres := <-dCh
+		cres := <-cCh
+		dChunk, dErr = dres.chunk, dres.err
+		cChunk, cErr = cres.chunk, cres.err
+	}
+	return dChunk, dErr, cChunk, cErr
+}
+
 // inspectDestContinueV2 reads response header sections from dest until it sees
 // either 100 Continue (bodyOmitted=false, discarding the interim 100 header so
-// the caller reads the client body and then the final response) or a final
-// response (status >= 200 or 101 Switching Protocols: bodyOmitted=true, with
-// the final response header preserved in outcome.respHead and any body bytes
-// left on dest for readMessageV2OrStop). Non-100 1xx interims (e.g. 103) are
-// skipped before deciding.
-func inspectDestContinueV2(dest *fakeconn.FakeConn, stopCh <-chan struct{}) (expectContinueOutcome, error) {
+// the caller reads the client body and then the final response) or a non-1xx
+// response. Non-100 1xx interims (e.g. 103) are skipped before deciding.
+//
+// Refusal boundary (matching HTTP/2 Expect: 100-continue semantics):
+//   - Final status >= 300 without 100 Continue is a refusal at the response
+//     HEADERS boundary (bodyOmitted=true, final header preserved in respHead).
+//   - Final 2xx (200..299) is measured at the response END boundary
+//     (Content-Length satisfied, terminating chunk, or head-only response):
+//     if the client sends body bytes while the 2xx response is still open
+//     (e.g. a full-duplex headers-first 200 upload), it is ordinary
+//     (bodyOmitted=false, prefetched headers/partial body preserved in
+//     respHead so recordV2 reads the client body and finishes the response);
+//     if the 2xx response ends completely before any client body byte arrives
+//     (answer-before-body), bodyOmitted=true.
+func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-chan struct{}) (expectContinueOutcome, error) {
+	dest := sess.DestStream
 	for {
 		var headBuf []byte
 		var first fakeconn.Chunk
@@ -1530,7 +1590,15 @@ func inspectDestContinueV2(dest *fakeconn.FakeConn, stopCh <-chan struct{}) (exp
 			c, err := dest.PeekOrStop(stopCh)
 			if err != nil {
 				if errors.Is(err, fakeconn.ErrStopped) {
-					return expectContinueOutcome{bodyOmitted: true}, nil
+					return expectContinueOutcome{
+						bodyOmitted:   true,
+						hasPrefetched: firstSet,
+						respHead:      headBuf,
+						firstChunk:    first,
+						writes:        writes,
+						lastRead:      lastRead,
+						lastWritten:   lastWritten,
+					}, nil
 				}
 				return expectContinueOutcome{}, err
 			}
@@ -1565,85 +1633,130 @@ func inspectDestContinueV2(dest *fakeconn.FakeConn, stopCh <-chan struct{}) (exp
 			return expectContinueOutcome{bodyOmitted: false}, nil
 		}
 		if pUtil.IsInterimStatus(status) {
+			// After a non-100 interim (e.g. 103 Early Hints), the client may
+			// time out waiting for 100 Continue and transmit its body before
+			// the next response headers arrive.
+			dChunk, dErr, cChunk, cErr := peekEitherStream(sess, stopCh)
+			if cErr == nil && (dErr != nil || !chunkBefore(dChunk, cChunk)) {
+				return expectContinueOutcome{bodyOmitted: false}, nil
+			}
 			continue
 		}
-		return expectContinueOutcome{
-			bodyOmitted:   true,
-			hasPrefetched: true,
-			respHead:      headBuf,
-			firstChunk:    first,
-			writes:        writes,
-			lastRead:      lastRead,
-			lastWritten:   lastWritten,
-		}, nil
+		if status >= http.StatusMultipleChoices {
+			return expectContinueOutcome{
+				bodyOmitted:   true,
+				hasPrefetched: true,
+				respHead:      headBuf,
+				firstChunk:    first,
+				writes:        writes,
+				lastRead:      lastRead,
+				lastWritten:   lastWritten,
+			}, nil
+		}
+
+		// Non-refusal 2xx (or 101): check whether the response ends before any
+		// client body byte arrives, keeping any prefetched bytes in respBuf.
+		respBuf := headBuf
+		frame := &messageFrame{response: true, reqMethod: reqMethod, body: chunkedBody{response: true}}
+		for {
+			_, done, ferr := frame.end(respBuf)
+			if ferr != nil {
+				return expectContinueOutcome{}, ferr
+			}
+			if done {
+				return expectContinueOutcome{
+					bodyOmitted:   true,
+					hasPrefetched: true,
+					respHead:      respBuf,
+					firstChunk:    first,
+					writes:        writes,
+					lastRead:      lastRead,
+					lastWritten:   lastWritten,
+				}, nil
+			}
+
+			dChunk, dErr, cChunk, cErr := peekEitherStream(sess, stopCh)
+			if cErr == nil && (dErr != nil || !chunkBefore(dChunk, cChunk)) {
+				// Client transmitted body bytes while the 2xx response is still
+				// open (full-duplex headers-first upload): keep the request body
+				// and the prefetched response prefix.
+				return expectContinueOutcome{
+					bodyOmitted:   false,
+					hasPrefetched: true,
+					respHead:      respBuf,
+					firstChunk:    first,
+					writes:        writes,
+					lastRead:      lastRead,
+					lastWritten:   lastWritten,
+				}, nil
+			}
+			if dErr != nil && !errors.Is(cErr, fakeconn.ErrStopped) && errors.Is(dErr, fakeconn.ErrStopped) {
+				// Client hit EOF/Close without sending any body bytes while the
+				// server is still finishing the 2xx response: wait for DestStream.
+				dChunk, dErr = dest.PeekOrStop(stopCh)
+			}
+			if dErr != nil {
+				if errors.Is(dErr, io.EOF) || errors.Is(dErr, fakeconn.ErrClosed) || errors.Is(dErr, fakeconn.ErrStopped) {
+					return expectContinueOutcome{
+						bodyOmitted:   true,
+						hasPrefetched: true,
+						respHead:      respBuf,
+						firstChunk:    first,
+						writes:        writes,
+						lastRead:      lastRead,
+						lastWritten:   lastWritten,
+					}, nil
+				}
+				return expectContinueOutcome{}, dErr
+			}
+
+			from := len(respBuf)
+			respBuf = append(respBuf, dChunk.Bytes...)
+			endPos, doneNow, ferr := frame.end(respBuf)
+			if ferr != nil {
+				_, _ = dest.ReadChunk()
+				return expectContinueOutcome{}, ferr
+			}
+			if doneNow && endPos < len(respBuf) {
+				respBuf = respBuf[:endPos]
+			}
+			if len(respBuf)-from < len(dChunk.Bytes) {
+				_, _ = dest.Read(respBuf[from:])
+			} else {
+				_, _ = dest.ReadChunk()
+			}
+			if !dChunk.ReadAt.IsZero() {
+				lastRead = dChunk.ReadAt
+			}
+			if !dChunk.WrittenAt.IsZero() {
+				lastWritten = dChunk.WrittenAt
+			}
+			noteWrite(&writes, len(respBuf), dChunk.WrittenAt)
+		}
 	}
 }
 
 // resolveExpectContinueV2 resolves an Expect: 100-continue handshake on V2
 // streams by observing both DestStream and ClientStream without blocking on
 // an unsent body when the server refuses with a final response (e.g. 413).
-func resolveExpectContinueV2(sess *supervisor.Session, reqTs time.Time) (expectContinueOutcome, error) {
-	dChunk, dErr := sess.DestStream.PeekOrStop(closedStopCh)
-	cChunk, cErr := sess.ClientStream.PeekOrStop(closedStopCh)
-
-	if errors.Is(dErr, fakeconn.ErrStopped) && errors.Is(cErr, fakeconn.ErrStopped) {
-		type peekRes struct {
-			chunk fakeconn.Chunk
-			err   error
-		}
-		stopRace := make(chan struct{})
-		var closeOnce sync.Once
-		cancelRace := func() { closeOnce.Do(func() { close(stopRace) }) }
-
-		dCh := make(chan peekRes, 1)
-		cCh := make(chan peekRes, 1)
-		go func() {
-			c, err := sess.DestStream.PeekOrStop(stopRace)
-			dCh <- peekRes{chunk: c, err: err}
-			cancelRace()
-		}()
-		go func() {
-			c, err := sess.ClientStream.PeekOrStop(stopRace)
-			cCh <- peekRes{chunk: c, err: err}
-			cancelRace()
-		}()
-
-		recStop := sess.RecordingStop(reqTs)
-		select {
-		case res := <-dCh:
-			dChunk, dErr = res.chunk, res.err
-			cancelRace()
-			cres := <-cCh
-			cChunk, cErr = cres.chunk, cres.err
-		case res := <-cCh:
-			cChunk, cErr = res.chunk, res.err
-			cancelRace()
-			dres := <-dCh
-			dChunk, dErr = dres.chunk, dres.err
-		case <-recStop:
-			cancelRace()
-			dres := <-dCh
-			cres := <-cCh
-			dChunk, dErr = dres.chunk, dres.err
-			cChunk, cErr = cres.chunk, cres.err
-		}
-	}
+func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs time.Time) (expectContinueOutcome, error) {
+	stopCh := sess.RecordingStop(reqTs)
+	dChunk, dErr, cChunk, cErr := peekEitherStream(sess, stopCh)
 
 	// If both streams already hold chunks, compare capture order: a server
 	// response captured before the next client chunk resolves 100 vs refusal
 	// (crucial on keep-alive connections where the next request is already
 	// queued in ClientStream).
-	stopCh := sess.RecordingStop(reqTs)
 	if dErr == nil && cErr == nil {
 		if chunkBefore(dChunk, cChunk) {
-			return inspectDestContinueV2(sess.DestStream, stopCh)
+			return inspectDestContinueV2(sess, reqMethod, stopCh)
 		}
 		// Client transmitted body bytes before the server answered (eager or
 		// ExpectContinueTimeout).
 		return expectContinueOutcome{bodyOmitted: false}, nil
 	}
 	if dErr == nil {
-		return inspectDestContinueV2(sess.DestStream, stopCh)
+		return inspectDestContinueV2(sess, reqMethod, stopCh)
 	}
 	if cErr == nil {
 		return expectContinueOutcome{bodyOmitted: false}, nil
@@ -1654,7 +1767,7 @@ func resolveExpectContinueV2(sess *supervisor.Session, reqTs time.Time) (expectC
 	if !errors.Is(cErr, fakeconn.ErrStopped) && errors.Is(dErr, fakeconn.ErrStopped) {
 		_, waitErr := sess.DestStream.PeekOrStop(stopCh)
 		if waitErr == nil {
-			return inspectDestContinueV2(sess.DestStream, stopCh)
+			return inspectDestContinueV2(sess, reqMethod, stopCh)
 		}
 		if errors.Is(waitErr, fakeconn.ErrStopped) || errors.Is(waitErr, io.EOF) || errors.Is(waitErr, fakeconn.ErrClosed) {
 			return expectContinueOutcome{bodyOmitted: true}, nil
@@ -2511,7 +2624,7 @@ func (h *HTTP) buildFaultAfterHead(ctx context.Context, m *FinalHTTP, req *http.
 		ResTimestampMock: m.ResTimestampMock,
 		ReqClock:         m.ReqClock,
 		ReqBodyOmitted:   m.ReqBodyOmitted,
-		Fault:            &models.Fault{Kind: models.FaultEOF},
+		Fault:            &models.Fault{Kind: models.FaultEOF, OpenAtStop: m.Fault.OpenAtStop},
 		TLS:              m.TLS,
 	}
 	mock, err := h.buildHTTPMock(ctx, noAnswer, destPort, connID, opts)
