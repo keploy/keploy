@@ -1155,18 +1155,24 @@ func mentionsDockerBinary(command string) bool {
 // host, lets both through. Any other explicit kind lets the second through:
 // the user says it starts a container, and the docker path takes it as
 // written.
+func explicitCmdType(cmd *cobra.Command) string {
+	if cmd == nil || !cmd.Flags().Changed("cmd-type") {
+		return ""
+	}
+	v, err := cmd.Flags().GetString("cmd-type")
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	if command == "" {
 		return nil
 	}
 	// The flag as given, not the type it resolved to: `--cmd-type=` resolves
 	// by detection, which is native for exactly the spellings this catches.
-	explicit := ""
-	if cmd.Flags().Changed("cmd-type") {
-		if v, err := cmd.Flags().GetString("cmd-type"); err == nil {
-			explicit = strings.ToLower(strings.TrimSpace(v))
-		}
-	}
+	explicit := explicitCmdType(cmd)
 	if utils.CmdType(explicit) == utils.Native {
 		return nil
 	}
@@ -1987,6 +1993,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return err
 		}
 		c.cfg.CommandType = commandType
+		c.cfg.ExplicitCommandType = explicitCmdType(cmd) != ""
 		if (c.cfg.CommandType == string(utils.Native) || c.cfg.CommandType == string(utils.Empty)) && !nativeCommandSupportedHere() {
 			return nativeUnsupportedError(runtime.GOOS, runtime.GOARCH)
 		}
@@ -3114,6 +3121,7 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		return err
 	}
 	c.cfg.CommandType = commandType
+	c.cfg.ExplicitCommandType = explicitCmdType(cmd) != ""
 	// --from-container IS the command type. Nothing can detect it: detection
 	// reads the command string, and this mode has none. Refuse a contradicting
 	// --cmd-type rather than silently picking one, because the two disagree

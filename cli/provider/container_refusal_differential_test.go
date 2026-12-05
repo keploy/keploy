@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/utils"
 )
@@ -85,6 +87,20 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		{"env escaped squote compose exec", `APP_CONTAINER=a\'b docker compose exec -T app pytest`, true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
 		{"env escaped dquote compose exec", `APP_CONTAINER=a\"b docker compose exec -T app pytest`, true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
 		{"env ansic unclosed quote compose down", `A=$'a\'b' docker compose down`, false, "", utils.Native, false, ""},
+		{"env escaped space compose down", `APP_CONTAINER=a\ b docker compose down`, true, engine.Docker, utils.DockerCompose, false, ""},
+		{"env brace default with space compose down", "A=${X:-a b} docker compose down", true, engine.Docker, utils.DockerCompose, false, ""},
+		{"escaped backslash before docker run", `A=x\\ docker run app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash before docker run --rm", `A=x\\ docker run --rm app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash MSG before docker run", `MSG=a\\ docker run --rm app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash Windows dir before docker run", `DIR=C:\work\\ docker run --rm app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash before full path docker compose", `A=x\\ /usr/bin/docker compose up`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash before podman run", `A=x\\ podman run app`, true, engine.Podman, utils.Native, true, "Podman"},
+		{"escaped backslash before quoted value and docker run", `A=x\\"y z" docker run app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"double escaped backslash before docker run", `A=x\\\\ docker run app`, true, engine.Docker, utils.Native, true, "would run as a host process"},
+		{"escaped backslash before docker exec", `A=x\\ docker exec app go test ./...`, true, engine.Docker, utils.Native, true, "`docker exec`"},
+		{"escaped backslash before compose exec", `A=x\\ docker compose exec -T app pytest`, true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
+		{"background docker exec followed by wait", "docker exec app go test ./... & wait", true, engine.Docker, utils.Native, true, "`docker exec`"},
+		{"background compose exec followed by wait", "docker compose exec -T app pytest & wait", true, engine.Docker, utils.DockerCompose, true, "`docker exec`"},
 
 		// Newline-split forms classified by FindDockerCmd on main: union invariant keeps RunsInContainer=true.
 		{"newline docker compose", "docker\ncompose up -d db\n./app", true, engine.Docker, utils.DockerCompose, false, ""},
@@ -132,10 +148,24 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		{"windows docker.exe exec", `C:\Docker\docker.exe exec app pytest`, true, engine.Docker, utils.Native, true, "`docker exec`"},
 		{"windows docker-compose.exe exec", `C:\Docker\docker-compose.exe exec app pytest`, true, engine.Docker, utils.Native, true, "`docker exec`"},
 
-		// Setup exec or detached dependency followed by host command -> HOST across every caller.
+		// Setup exec or detached dependency followed by host command -> HOST in RunsInContainer
+		// (FindDockerCmd keeps main's exact kind; bare prefix commands are honoured on host via --cmd-type native).
+		{"detached compose up -d dep then go test", "docker compose up -d db && go test ./...", false, "", utils.DockerCompose, false, ""},
+		{"detached docker run -d dep then npm test", "docker run -d --name db postgres && npm test", false, "", utils.DockerRun, false, ""},
+		{"detached docker start dep then go test", "docker start db && go test ./...", false, "", utils.DockerStart, false, ""},
+		{"setup compose exec dep then host app", "docker compose exec -T db psql -c 'select 1' && ./app", false, "", utils.DockerCompose, false, ""},
+		{"cd svc detached compose up -d then go test", "cd svc && docker compose up -d db && go test ./...", false, "", utils.Native, false, ""},
+		{"cd svc detached docker run -d then npm test", "cd svc && docker run -d --name db postgres && npm test", false, "", utils.Native, false, ""},
+		{"cd svc detached docker start then go test", "cd svc && docker start db && go test ./...", false, "", utils.Native, false, ""},
+		{"cd svc setup compose exec then host app", "cd svc && docker compose exec -T db psql -c 'select 1' && ./app", false, "", utils.Native, false, ""},
+		{"sudo detached compose up -d then go test", "sudo docker compose up -d db && go test ./...", false, "", utils.DockerCompose, false, ""},
+		{"docker-compose up -d then go test", "docker-compose up -d && go test ./...", false, "", utils.DockerCompose, false, ""},
+		{"compose down then host app", "docker compose down && ./app", false, "", utils.DockerCompose, false, ""},
 		{"setup compose exec then host", "cd . && docker compose exec -T db psql -c 'select 1' && ./app", false, "", utils.Native, false, ""},
 		{"setup docker exec then host", "docker exec -T db psql -c 'select 1' && go test ./...", false, "", utils.Native, false, ""},
 		{"setup docker exec piped then host", "docker exec -T db psql -c 'select 1' | grep -q 1 && ./app", false, "", utils.Native, false, ""},
+		{"setup background docker exec wait then host", "docker exec -T db seed & wait && ./app", false, "", utils.Native, false, ""},
+		{"docker exec or host report", "docker exec app go test ./... || ./report.sh", false, "", utils.Native, false, ""},
 		{"exec followed by report cat", "docker exec app go test ./...; cat results.xml", false, "", utils.Native, false, ""},
 		{"exec followed by make report", "docker exec app pytest && make report", false, "", utils.Native, false, ""},
 		{"detached compose dep then host", "cd svc && docker compose up -d db && go run .", false, "", utils.Native, false, ""},
@@ -181,13 +211,12 @@ func TestContainerClassificationDifferential(t *testing.T) {
 				t.Fatalf("refuseEngineCommand(%q) err=%v, want substring %q", tc.cmd, refErr, tc.wantErrSubstr)
 			}
 
-			// Differential invariant: every command RunsInContainer flags must either be
-			// directly classified by FindDockerCmd OR refused by refuseEngineCommand,
-			// and every host command must be neither.
-			caughtByCLI := utils.IsDockerCmd(kind) || refErr != nil
-			if caughtByCLI != gotContainer {
-				t.Fatalf("CLI/classifier mismatch for %q: caughtByCLI=%v (kind=%q, refErr=%v) != RunsInContainer=%v",
-					tc.cmd, caughtByCLI, kind, refErr, gotContainer)
+			// Differential invariant: when FindDockerCmd resolves to Native, CLI refusal
+			// must agree with RunsInContainer on every row (no container command silently
+			// escapes as native, and no host command is falsely refused).
+			if !utils.IsDockerCmd(kind) && (refErr != nil) != gotContainer {
+				t.Fatalf("native CLI/classifier mismatch for %q: refErr=%v != RunsInContainer=%v",
+					tc.cmd, refErr, gotContainer)
 			}
 		})
 	}
@@ -208,6 +237,15 @@ func TestContainerClassificationDifferential(t *testing.T) {
 		}
 		if err := refuseEngineCommand(cmdWithCmdTypeFlag("docker-compose", true), "docker compose up -d db && podman run --rm app"); err == nil || !strings.Contains(err.Error(), "Podman") {
 			t.Fatalf("--cmd-type docker-compose on mixed docker+podman chain: want Podman refusal, got %v", err)
+		}
+		if got := explicitCmdType(cmdWithCmdTypeFlag("native", true)); got != "native" {
+			t.Fatalf("explicitCmdType(native, changed=true) = %q, want native", got)
+		}
+		if got := explicitCmdType(cmdWithCmdTypeFlag("native", false)); got != "" {
+			t.Fatalf("explicitCmdType(native, changed=false) = %q, want empty", got)
+		}
+		if got := explicitCmdType(cmdWithCmdTypeFlag("", true)); got != "" {
+			t.Fatalf("explicitCmdType(\"\", changed=true) = %q, want empty", got)
 		}
 	})
 }
@@ -236,9 +274,49 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		t.Fatalf("corpus unexpectedly small: %d rows", len(rows))
 	}
 
-	// Standalone wrapped detached starts newly refused via RunsInContainer (not exec).
+	// Non-exec container starts newly refused via RunsInContainer (wrapped starts,
+	// compose watch behind wrappers, standalone wrapped detached starts, and
+	// mixed-engine chains whose foreground app runs in Podman).
 	allowedNonExecNewRefusals := map[string]bool{
-		"PORT=1 docker run -dp 8080:80 img": true,
+		"PORT=1 docker run -dp 8080:80 img":                            true,
+		"A=${FOO:-bar} docker run --rm app":                            true,
+		"A=${FOO:-bar} podman run --rm app":                            true,
+		"A=${FOO:-bar} sudo docker compose up":                         true,
+		"A=${X} docker run app":                                        true,
+		`A=a\ b docker run --rm app`:                                   true,
+		`A=a\"b docker run --rm app`:                                   true,
+		`A=a\'b docker run --rm app`:                                   true,
+		"cd . && COMPOSE_FILE=${CI_COMPOSE:-ci.yml} docker compose up": true,
+		"docker compose up -d && sudo -E podman run app":               true,
+		"docker compose up -d db && podman run --rm app":               true,
+		"docker run -d db && podman run app":                           true,
+		"env A=1 docker compose watch":                                 true,
+		"sudo -E docker compose watch":                                 true,
+	}
+
+	// Dependency-prefix commands where FindDockerCmd sees the leading docker/podman
+	// prefix, while RunsInContainer classifies the foreground host app command as host.
+	allowedDepPrefixBeforeHost := map[string]bool{
+		"docker compose exec -T db psql -c 'select 1' && ./app":                                 true,
+		"docker compose exec -T db sh -c 'until pg_isready; do sleep 1; done' && go test ./...": true,
+		"docker-compose up -d && go test ./...":                                                 true,
+		"docker compose up -d db && go test ./...":                                              true,
+		"docker compose up --build -d && sleep 10 && npm test":                                  true,
+		"docker compose -f deps.yml -p deps up -d && ./app":                                     true,
+		"docker compose -f deps.yml up --detach && ./app":                                       true,
+		"docker compose up --wait db && ./app":                                                  true,
+		"docker compose up -d && nerdctl exec app pytest":                                       true,
+		"docker run --use-api-socket -d img && ./app":                                           true,
+		"docker run -d --name db postgres && npm test":                                          true,
+		"docker run -dp 5432:5432 postgres && ./app":                                            true,
+		"docker start db && go test ./...":                                                      true,
+		"podman compose down && ./app":                                                          true,
+		"podman compose restart db && ./app":                                                    true,
+		"podman compose up -d && ./app":                                                         true,
+		"podman container start pg && go run .":                                                 true,
+		"podman run --detach postgres; ./app":                                                   true,
+		"podman run -itd postgres; ./app":                                                       true,
+		"podman start pg && go run .":                                                           true,
 	}
 
 	for _, r := range rows {
@@ -248,8 +326,11 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 		}
 
 		ricEngine, ricOK := engine.RunsInContainer(r.Cmd)
-		if utils.IsDockerCmd(gotKind) && !ricOK {
+		if utils.IsDockerCmd(gotKind) && !ricOK && !allowedDepPrefixBeforeHost[r.Cmd] {
 			t.Errorf("union invariant broken for %q: IsDockerCmd(FindDockerCmd=%q)=true but RunsInContainer=(%q, false)", r.Cmd, gotKind, ricEngine)
+		}
+		if allowedDepPrefixBeforeHost[r.Cmd] && ricOK {
+			t.Errorf("dependency-prefix host command %q should have RunsInContainer=false, got (%q, true)", r.Cmd, ricEngine)
 		}
 		if invEng, invOK := engine.Invocation(r.Cmd); invOK && (!ricOK || ricEngine != invEng) {
 			t.Errorf("Invocation union broken for %q: Invocation=(%q, true) but RunsInContainer=(%q, %v)", r.Cmd, invEng, ricEngine, ricOK)
@@ -267,10 +348,67 @@ func TestContainerClassificationCorpusGuard(t *testing.T) {
 			t.Errorf("previously refused command newly allowed: %q (kind=%q)", r.Cmd, gotKind)
 		}
 
-		caughtByCLI := utils.IsDockerCmd(gotKind) || refErr != nil
-		if caughtByCLI != ricOK {
-			t.Errorf("CLI/RunsInContainer mismatch for %q: caughtByCLI=%v (kind=%q, refErr=%v) != RunsInContainer=(%q, %v)",
-				r.Cmd, caughtByCLI, gotKind, refErr, ricEngine, ricOK)
+		if !utils.IsDockerCmd(gotKind) && (refErr != nil) != ricOK {
+			t.Errorf("native CLI/RunsInContainer mismatch for %q: refErr=%v != RunsInContainer=(%q, %v)",
+				r.Cmd, refErr, ricEngine, ricOK)
 		}
+	}
+}
+
+// TestValidateMockFlagsSetsExplicitCommandType verifies that ValidateFlags sets
+// cfg.ExplicitCommandType only when --cmd-type is passed with a non-empty value,
+// so mock's proven-mode gate honours explicit --cmd-type native just as the CLI does.
+func TestValidateMockFlagsSetsExplicitCommandType(t *testing.T) {
+	original := NativeCommandSupported
+	t.Cleanup(func() { NativeCommandSupported = original })
+	RegisterNativeCommandSupport(func(string, string) bool { return true })
+	t.Cleanup(viper.Reset)
+
+	cases := []struct {
+		name         string
+		flags        []string
+		wantType     string
+		wantExplicit bool
+	}{
+		{
+			name:         "explicit --cmd-type native on dependency-prefix host run",
+			flags:        []string{"-c", "docker compose up -d db && go test ./...", "--cmd-type", "native"},
+			wantType:     string(utils.Native),
+			wantExplicit: true,
+		},
+		{
+			name:         "auto-detected native without --cmd-type flag",
+			flags:        []string{"-c", "cd svc && docker compose up -d db && go test ./..."},
+			wantType:     string(utils.Native),
+			wantExplicit: false,
+		},
+		{
+			name:         "explicitly empty --cmd-type= falls back to detection",
+			flags:        []string{"-c", "go test ./...", "--cmd-type="},
+			wantType:     string(utils.Native),
+			wantExplicit: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			dir := t.TempDir()
+			t.Chdir(dir)
+			cmd, cfg, c := mockVerbCmd(t, dir, "record")
+			if err := cmd.ParseFlags(append(tc.flags, "-p", dir)); err != nil {
+				t.Fatalf("ParseFlags: %v", err)
+			}
+			if err := c.PreProcessFlags(cmd); err != nil {
+				t.Fatalf("PreProcessFlags: %v", err)
+			}
+			if err := c.ValidateFlags(context.Background(), cmd); err != nil {
+				t.Fatalf("ValidateFlags: %v", err)
+			}
+			if cfg.CommandType != tc.wantType || cfg.ExplicitCommandType != tc.wantExplicit {
+				t.Fatalf("got (CommandType=%q, ExplicitCommandType=%v), want (%q, %v)",
+					cfg.CommandType, cfg.ExplicitCommandType, tc.wantType, tc.wantExplicit)
+			}
+		})
 	}
 }

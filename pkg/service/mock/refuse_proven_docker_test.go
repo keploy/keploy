@@ -53,6 +53,20 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 		`APP_CONTAINER=a\'b docker compose exec -T app pytest`,
 		`APP_CONTAINER=a\"b docker compose exec -T app pytest`,
 		`A=$'a\'b' docker compose down`,
+		`APP_CONTAINER=a\ b docker compose down`,
+		"A=${X:-a b} docker compose down",
+		`A=x\\ docker run app`,
+		`A=x\\ docker run --rm app`,
+		`MSG=a\\ docker run --rm app`,
+		`DIR=C:\work\\ docker run --rm app`,
+		`A=x\\ /usr/bin/docker compose up`,
+		`A=x\\ podman run app`,
+		`A=x\\"y z" docker run app`,
+		`A=x\\\\ docker run app`,
+		`A=x\\ docker exec app go test ./...`,
+		`A=x\\ docker compose exec -T app pytest`,
+		"docker exec app go test ./... & wait",
+		"docker compose exec -T app pytest & wait",
 		"docker compose build && docker compose up",
 		"docker compose down -v && docker compose up --build --abort-on-container-exit",
 		"docker compose pull && docker compose up --abort-on-container-exit",
@@ -101,6 +115,16 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 		"cd . && docker compose exec -T db psql -c 'select 1' && ./app",
 		"docker exec -T db psql -c 'select 1' && go test ./...",
 		"docker exec -T db psql -c 'select 1' | grep -q 1 && ./app",
+		"docker exec -T db seed & wait && ./app",
+		"docker exec app go test ./... || ./report.sh",
+		"docker compose up -d db && go test ./...",
+		"docker run -d --name db postgres && npm test",
+		"docker start db && go test ./...",
+		"docker compose exec -T db psql -c 'select 1' && ./app",
+		"cd svc && docker compose up -d db && go test ./...",
+		"cd svc && docker run -d --name db postgres && npm test",
+		"cd svc && docker start db && go test ./...",
+		"cd svc && docker compose exec -T db psql -c 'select 1' && ./app",
 		"docker exec app go test ./...; cat results.xml",
 		"docker exec app pytest && make report",
 		"cd svc && docker compose up -d db && go run .",
@@ -123,32 +147,138 @@ func TestRefuseProvenDockerMatchesRunsInContainer(t *testing.T) {
 
 	for _, cmd := range commands {
 		t.Run(cmd, func(t *testing.T) {
-			_, wantRefuse := engine.RunsInContainer(cmd)
-			for _, cmdType := range []string{string(utils.FindDockerCmd(cmd)), string(utils.Native)} {
+			_, inContainer := engine.RunsInContainer(cmd)
+			detected := utils.FindDockerCmd(cmd)
+			for _, tc := range []struct {
+				cmdType    string
+				wantRefuse bool
+			}{
+				{string(detected), utils.IsDockerCmd(detected) || inContainer},
+				{string(utils.Native), inContainer},
+			} {
 				svc := &mockService{
 					config: &config.Config{
 						Command:     cmd,
-						CommandType: cmdType,
+						CommandType: tc.cmdType,
 					},
 				}
 
 				t.Setenv(provenswitch.Env, "1")
 				for _, verb := range []string{"record", "replay"} {
 					err := svc.refuseProvenDocker(verb)
-					if (err != nil) != wantRefuse {
-						t.Fatalf("PROVEN=1 cmdType=%q verb=%s cmd=%q: refuseProvenDocker err=%v, wantRefuse=%v", cmdType, verb, cmd, err, wantRefuse)
+					if (err != nil) != tc.wantRefuse {
+						t.Fatalf("PROVEN=1 cmdType=%q verb=%s cmd=%q: refuseProvenDocker err=%v, wantRefuse=%v", tc.cmdType, verb, cmd, err, tc.wantRefuse)
 					}
 				}
 
 				t.Setenv(provenswitch.Env, "")
 				for _, verb := range []string{"record", "replay"} {
 					if err := svc.refuseProvenDocker(verb); err != nil {
-						t.Fatalf("PROVEN=\"\" cmdType=%q verb=%s cmd=%q: unexpected error %v", cmdType, verb, cmd, err)
+						t.Fatalf("PROVEN=\"\" cmdType=%q verb=%s cmd=%q: unexpected error %v", tc.cmdType, verb, cmd, err)
 					}
 				}
 			}
 		})
 	}
+
+	// Dependency-prefix host runs with native CommandType must be accepted under KEPLOY_PROVEN=1
+	// (foreground app runs on the host; detached start or finished exec is a dependency).
+	t.Run("dependency-prefix-host-native-allowed", func(t *testing.T) {
+		depHostCmds := []string{
+			"docker compose up -d db && go test ./...",
+			"docker run -d --name db postgres && npm test",
+			"docker start db && go test ./...",
+			"docker compose exec -T db psql -c 'select 1' && ./app",
+			"cd svc && docker compose up -d db && go test ./...",
+			"cd svc && docker run -d --name db postgres && npm test",
+			"cd svc && docker start db && go test ./...",
+			"cd svc && docker compose exec -T db psql -c 'select 1' && ./app",
+		}
+		t.Setenv(provenswitch.Env, "1")
+		for _, cmd := range depHostCmds {
+			svc := &mockService{
+				config: &config.Config{
+					Command:     cmd,
+					CommandType: string(utils.Native),
+				},
+			}
+			for _, verb := range []string{"record", "replay"} {
+				if err := svc.refuseProvenDocker(verb); err != nil {
+					t.Fatalf("PROVEN=1 native dep-prefix verb=%s cmd=%q: want nil, got %v", verb, cmd, err)
+				}
+			}
+		}
+	})
+
+	// Escaped-backslash container commands must be refused under KEPLOY_PROVEN=1 even when CommandType is native.
+	t.Run("escaped-backslash-container-refused", func(t *testing.T) {
+		escapedBslashCmds := []string{
+			`A=x\\ docker run app`,
+			`A=x\\ docker run --rm app`,
+			`MSG=a\\ docker run --rm app`,
+			`DIR=C:\work\\ docker run --rm app`,
+			`A=x\\ /usr/bin/docker compose up`,
+			`A=x\\ podman run app`,
+			`A=x\\"y z" docker run app`,
+			`A=x\\\\ docker run app`,
+		}
+		t.Setenv(provenswitch.Env, "1")
+		for _, cmd := range escapedBslashCmds {
+			svc := &mockService{
+				config: &config.Config{
+					Command:     cmd,
+					CommandType: string(utils.Native),
+				},
+			}
+			for _, verb := range []string{"record", "replay"} {
+				if err := svc.refuseProvenDocker(verb); err == nil {
+					t.Fatalf("PROVEN=1 native escaped-backslash verb=%s cmd=%q: want refusal, got nil", verb, cmd)
+				}
+			}
+		}
+	})
+
+	// Explicit --cmd-type native is honoured in mock under KEPLOY_PROVEN=1 just as in the CLI,
+	// while explicit --cmd-type docker-compose stays refused.
+	t.Run("explicit-cmd-type-native-honoured", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		for _, cmd := range []string{
+			"docker compose up -d db && go test ./...",
+			"docker run -d --name db postgres && npm test",
+			"docker start db && go test ./...",
+			"docker compose exec -T db psql -c 'select 1' && ./app",
+			"docker compose up",
+			"sudo -E docker compose run --rm tests",
+			"docker exec app go test ./...",
+		} {
+			svc := &mockService{
+				config: &config.Config{
+					Command:             cmd,
+					CommandType:         string(utils.Native),
+					ExplicitCommandType: true,
+				},
+			}
+			for _, verb := range []string{"record", "replay"} {
+				if err := svc.refuseProvenDocker(verb); err != nil {
+					t.Fatalf("PROVEN=1 explicit --cmd-type native verb=%s cmd=%q: want nil, got %v", verb, cmd, err)
+				}
+			}
+		}
+
+		// Explicit docker-compose stays refused under KEPLOY_PROVEN=1.
+		svcDC := &mockService{
+			config: &config.Config{
+				Command:             "docker compose up",
+				CommandType:         string(utils.DockerCompose),
+				ExplicitCommandType: true,
+			},
+		}
+		for _, verb := range []string{"record", "replay"} {
+			if err := svcDC.refuseProvenDocker(verb); err == nil {
+				t.Fatalf("PROVEN=1 explicit --cmd-type docker-compose verb=%s: want refusal, got nil", verb)
+			}
+		}
+	})
 
 	// from-container with empty Command stays refused under KEPLOY_PROVEN=1 and allowed when unset.
 	t.Run("from-container-empty-command", func(t *testing.T) {

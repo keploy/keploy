@@ -211,12 +211,16 @@ const agentEpilogueTimeout = 10 * time.Second
 
 // refuseProvenDocker refuses a container command (docker compose, docker run,
 // docker start, wrapper forms, and container exec) under the proven switch,
-// before anything starts. Inside a container keploy cannot tell which process
-// runs the tests (a test process's claim is refused), and under compose the
-// agent stops with the project, before a record can read what each test did: a
-// run that could only end unjudged is refused up front instead.
+// before anything starts. An explicit --cmd-type native is honoured here just
+// as in the CLI. Inside a container keploy cannot tell which process runs the
+// tests (a test process's claim is refused), and under compose the agent stops
+// with the project, before a record can read what each test did: a run that
+// could only end unjudged is refused up front instead.
 func (m *mockService) refuseProvenDocker(verb string) error {
 	if !provenswitch.On() {
+		return nil
+	}
+	if m.config.ExplicitCommandType && utils.CmdType(m.config.CommandType) == utils.Native {
 		return nil
 	}
 	_, inContainer := engine.RunsInContainer(m.config.Command)

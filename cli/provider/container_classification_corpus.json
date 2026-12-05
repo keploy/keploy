@@ -8613,5 +8613,145 @@
     "cmd": "sudo docker compose build && sudo docker compose up",
     "baseKind": "docker-compose",
     "baseRefused": false
+  },
+  {
+    "cmd": "A=x\\\\ docker run app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=x\\\\ docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "MSG=a\\\\ docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "DIR=C:\\work\\\\ docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=x\\\\ /usr/bin/docker compose up",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=x\\\\ podman run app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=x\\\\\"y z\" docker run app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=x\\\\\\\\ docker run app",
+    "baseKind": "native",
+    "baseRefused": true
+  },
+  {
+    "cmd": "A=${FOO:-bar} docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=${FOO:-bar} podman run --rm app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=${FOO:-bar} sudo docker compose up",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=${X} docker run app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=a\\ b docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=a\\\"b docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "A=a\\'b docker run --rm app",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "cd . && COMPOSE_FILE=${CI_COMPOSE:-ci.yml} docker compose up",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker compose up -d && sudo -E podman run app",
+    "baseKind": "docker-compose",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker compose up -d db && podman run --rm app",
+    "baseKind": "docker-compose",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker run -d db && podman run app",
+    "baseKind": "docker-run",
+    "baseRefused": false
+  },
+  {
+    "cmd": "env A=1 docker compose watch",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "sudo -E docker compose watch",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker compose up -d db && go test ./...",
+    "baseKind": "docker-compose",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker run -d --name db postgres && npm test",
+    "baseKind": "docker-run",
+    "baseRefused": false
+  },
+  {
+    "cmd": "docker start db && go test ./...",
+    "baseKind": "docker-start",
+    "baseRefused": false
+  },
+  {
+    "cmd": "cd svc && docker compose up -d db && go test ./...",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "cd svc && docker run -d --name db postgres && npm test",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "cd svc && docker start db && go test ./...",
+    "baseKind": "native",
+    "baseRefused": false
+  },
+  {
+    "cmd": "cd svc && docker compose exec -T db psql -c 'select 1' && ./app",
+    "baseKind": "native",
+    "baseRefused": false
   }
 ]

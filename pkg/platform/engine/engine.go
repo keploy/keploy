@@ -220,23 +220,27 @@ func ExecInvocation(command string) (name string, ok bool) {
 }
 
 // RunsInContainer is the single source of truth for whether command runs its
-// application or test suite inside a container (Docker or Podman) rather than
-// natively on the host. It is a strict union over main's container command
-// detection plus wrapper, exec, and standalone detached forms:
+// foreground application or test suite inside a container (Docker or Podman)
+// rather than natively on the host. A detached start (-d/--detach, compose
+// up -d/--wait, docker start without -a/-i), a finished exec, or a compose
+// prep/teardown subcommand earlier in the chain is a dependency rather than
+// the application when a foreground host command follows it.
+//
+// RunsInContainer returns true for:
 //   - any foreground container start anywhere in the command (Invocation),
 //     including wrapper forms such as `sudo -E docker compose`, `env A=1 docker
 //     compose`, `/usr/bin/docker compose`, `docker --context x compose`, and
 //     `A=1 docker run`;
 //   - a container `exec` (`docker exec`, `podman exec`, `docker container
 //     exec`, `docker compose exec`, `docker-compose exec`, and wrapped forms)
-//     when no host command follows it (so `cd . && docker compose exec -T db
-//     psql ... && ./app` remains a host command while `docker exec app go test`
-//     and `cd svc && docker exec app go test && docker compose down` are
-//     container commands);
+//     when no host command follows it (including `docker exec ... & wait`,
+//     while `docker compose exec -T db psql ... && ./app` remains a host
+//     command);
 //   - any command matched by the CLI's direct container prefixes (`docker run`,
 //     `docker start`, `docker compose`, `docker-compose`, their `sudo` and
 //     `podman` spellings, and leading shell `NAME=value` assignments directly
-//     before compose);
+//     before compose) unless its leading container command is a dependency
+//     followed by a foreground host command;
 //   - a standalone detached container start (`sudo -E docker run -d img`,
 //     `PORT=1 docker run -dp 8080:80 img`) with no host command following it.
 func RunsInContainer(command string) (name string, ok bool) {
@@ -246,16 +250,43 @@ func RunsInContainer(command string) (name string, ok bool) {
 	if name, ok := ExecInvocation(command); ok {
 		return name, true
 	}
-	if name, ok := findDockerPrefix(command); ok {
+	cmds := parsedCommands(command, false)
+	if name, ok := findDockerPrefix(command); ok && !isDependencyPrefixBeforeHost(cmds) {
 		return name, true
 	}
-	cmds := parsedCommands(command, false)
 	for i, c := range cmds {
 		if name, detached, ok := engineIn(c.words); ok && detached && !hasHostCommandAfter(cmds, i) {
 			return name, true
 		}
 	}
 	return "", false
+}
+
+// isDependencyPrefixBeforeHost reports whether cmds starts with a container
+// dependency/setup command (a detached start, a container exec, or a non-start
+// compose prep/teardown subcommand) followed by a foreground host command
+// later in the chain.
+func isDependencyPrefixBeforeHost(cmds []shellCommand) bool {
+	if len(cmds) < 2 {
+		return false
+	}
+	words := cmds[0].words
+	if _, detached, ok := engineIn(words); ok {
+		return detached && hasHostCommandAfter(cmds, 0)
+	}
+	if _, ok := engineExec(words); ok {
+		return hasHostCommandAfter(cmds, 0)
+	}
+	if args, ok := composeArgs(words); ok {
+		subAt := composeSubcommandAt(args)
+		if subAt < len(args) {
+			switch strings.ToLower(args[subAt]) {
+			case "down", "rm", "stop", "kill", "build", "pull":
+				return hasHostCommandAfter(cmds, 0)
+			}
+		}
+	}
+	return false
 }
 
 // findDockerPrefix matches the exact direct container command prefixes and
@@ -489,8 +520,11 @@ func isStatusTrailer(words []string) bool {
 	if i < 0 {
 		return true
 	}
+	if strings.HasPrefix(words[i], "-") {
+		return true
+	}
 	switch programName(strings.ToLower(words[i])) {
-	case "true", "false", ":", "echo", "printf", "exit":
+	case "true", "false", ":", "echo", "printf", "exit", "wait":
 		return true
 	}
 	return false
@@ -1058,17 +1092,21 @@ type shellCommand struct {
 
 // commands is command's simple commands, as words, split the way sh splits
 // them: at ; & && || | and newlines, outside quotes, with the quotes removed.
-// Grouping parentheses and braces separate words; an & or | inside a
-// redirection (2>&1, &>, >|) does not split, and a backslash before a newline
-// continues the line. A backslash escapes only inside double quotes, as sh's
-// does there; elsewhere it is kept, so a Windows path stays one.
+// Grouping parentheses and braces separate words, except inside a parameter
+// expansion (${PORT}, ${PORT:-8080}), which stays one part of its word; an &
+// or | inside a redirection (2>&1, &>, >|) does not split, and a backslash
+// before a newline continues the line. Inside double quotes a backslash escapes
+// `"`, `\`, `$`, and “ ` “, as sh's does there; outside quotes, `\\` is kept
+// as one literal unit (so a following space or quote still splits/quotes) and
+// a single backslash before space, tab, `'` or `"` escapes that character into
+// the word, while any other backslash is kept so a Windows path stays one.
 func commands(command string) [][]string { return splitCommands(command, false) }
 
-// rawCommands is commands with each word as the command writes it: its
-// quotes, and a backslash that escapes inside double quotes, kept, and a
-// parameter's expansion (${PORT}, ${PORT:-8080}) one part of its word, so
-// that a caller can read the word as the shell hands it on (which variables
-// it expands, and which a single quote keeps).
+// rawCommands is commands with each word as the command writes it: its quotes,
+// double-quoted backslash escapes, and outside-quotes `\\` / `\<space|tab|'|">`
+// escapes kept, and a parameter's expansion (${PORT}, ${PORT:-8080}) one part
+// of its word, so that a caller can read the word as the shell hands it on
+// (which variables it expands, and which a single quote keeps).
 func rawCommands(command string) [][]string { return splitCommands(command, true) }
 
 func splitCommands(command string, raw bool) [][]string {
@@ -1157,6 +1195,16 @@ func parsedCommands(command string, raw bool) []shellCommand {
 			word.WriteString(string(runes[i : end+1]))
 			inWord = true
 			i, c = end, runes[end]
+		case c == '\\' && next == '\\':
+			// An escaped backslash outside quotes is one literal unit so
+			// `A=x\\ docker run app` does not let the second backslash escape
+			// the following space or quote. Both backslashes are kept in raw
+			// and non-raw modes alike so Windows paths stay intact.
+			word.WriteRune(c)
+			word.WriteRune(next)
+			inWord = true
+			i++
+			c = next
 		case c == '\\' && (next == ' ' || next == '\t' || next == '\'' || next == '"'):
 			// Escaped horizontal space or quote stays part of the current word
 			// (e.g. `APP_CONTAINER=a\ b`, `A=a\'b`), while keeping Windows path
