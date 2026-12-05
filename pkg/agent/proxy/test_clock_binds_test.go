@@ -25,8 +25,9 @@ func TestCaseBindsSetsClockFormOnlyForPatchedTestClockReads(t *testing.T) {
 	recStarted := strconv.FormatInt(recReqAt.Unix()-60, 10)
 	liveStarted := strconv.FormatInt(liveReqShown.Unix()-60, 10)
 
-	run := func(withPatchedClock bool) (stopped, started, fixed, word, singleWord0, multiWord0 models.VariableBinding) {
+	run := func(withPatchedClock, timeForm bool) (stopped, started, fixed, word, singleWord0, multiWord0 models.VariableBinding) {
 		p, mm, _, open := caseBindsProxy(t)
+		mm.SetPoolTimeForm(timeForm)
 		if withPatchedClock {
 			p.SetTestClockShown(func(from, to time.Time) ([]learn.Span, bool) {
 				if from.IsZero() || to.IsZero() || to.Before(from) {
@@ -77,28 +78,36 @@ func TestCaseBindsSetsClockFormOnlyForPatchedTestClockReads(t *testing.T) {
 		return stopped, started, fixed, word, singleWord0, multiWord0
 	}
 
-	stopped, started, fixed, word, singleWord0, multiWord0 := run(true)
-	if stopped.ClockForm != "number 9999999999" {
-		t.Fatalf("patched stoppedAt ClockForm=%q; want number 9999999999", stopped.ClockForm)
+	stopped, started, fixed, word, singleWord0, multiWord0 := run(true, true)
+	if stopped.ClockForm != "number 9999999999" || !stopped.TimeByForm {
+		t.Fatalf("patched stoppedAt (TimeForm=true) ClockForm=%q TimeByForm=%v; want number 9999999999 / true", stopped.ClockForm, stopped.TimeByForm)
 	}
-	if started.ClockForm != "" {
-		t.Errorf("startedAt (now-60) got ClockForm=%q; want empty", started.ClockForm)
+	if started.ClockForm != "" || started.TimeByForm {
+		t.Errorf("startedAt (now-60) got ClockForm=%q TimeByForm=%v; want empty / false", started.ClockForm, started.TimeByForm)
 	}
-	if fixed.ClockForm != "" {
-		t.Errorf("fixedAt got ClockForm=%q; want empty", fixed.ClockForm)
+	if fixed.ClockForm != "" || fixed.TimeByForm {
+		t.Errorf("fixedAt got ClockForm=%q TimeByForm=%v; want empty / false", fixed.ClockForm, fixed.TimeByForm)
 	}
-	if word.ClockForm != "" {
-		t.Errorf("word bind inside multi-word string got ClockForm=%q; want empty", word.ClockForm)
+	if word.ClockForm != "" || word.TimeByForm {
+		t.Errorf("word bind inside multi-word string got ClockForm=%q TimeByForm=%v; want empty / false", word.ClockForm, word.TimeByForm)
 	}
-	if singleWord0.ClockForm != "text 9999999999" {
-		t.Errorf("single-word #0 scalar ClockForm=%q; want text 9999999999", singleWord0.ClockForm)
+	if singleWord0.ClockForm != "text 9999999999" || !singleWord0.TimeByForm {
+		t.Errorf("single-word #0 scalar (TimeForm=true) ClockForm=%q TimeByForm=%v; want text 9999999999 / true", singleWord0.ClockForm, singleWord0.TimeByForm)
 	}
-	if multiWord0.ClockForm != "" {
-		t.Errorf("multi-word #0 prefix got ClockForm=%q; want empty", multiWord0.ClockForm)
+	if multiWord0.ClockForm != "" || multiWord0.TimeByForm {
+		t.Errorf("multi-word #0 prefix got ClockForm=%q TimeByForm=%v; want empty / false", multiWord0.ClockForm, multiWord0.TimeByForm)
 	}
 
-	unpatchedStopped, _, _, _, unpatchedSingleWord0, _ := run(false)
-	if unpatchedStopped.ClockForm != "" || unpatchedSingleWord0.ClockForm != "" {
-		t.Fatalf("unpatched test binary got ClockForm=(%q, %q); want both empty", unpatchedStopped.ClockForm, unpatchedSingleWord0.ClockForm)
+	strictStopped, _, _, _, strictSingleWord0, _ := run(true, false)
+	if strictStopped.ClockForm != "number 9999999999" || strictStopped.TimeByForm {
+		t.Fatalf("strict stoppedAt (TimeForm=false) ClockForm=%q TimeByForm=%v; want number 9999999999 / false", strictStopped.ClockForm, strictStopped.TimeByForm)
+	}
+	if strictSingleWord0.ClockForm != "text 9999999999" || strictSingleWord0.TimeByForm {
+		t.Fatalf("strict singleWord0 (TimeForm=false) ClockForm=%q TimeByForm=%v; want text 9999999999 / false", strictSingleWord0.ClockForm, strictSingleWord0.TimeByForm)
+	}
+
+	unpatchedStopped, _, _, _, unpatchedSingleWord0, _ := run(false, true)
+	if unpatchedStopped.ClockForm != "" || unpatchedSingleWord0.ClockForm != "" || unpatchedStopped.TimeByForm || unpatchedSingleWord0.TimeByForm {
+		t.Fatalf("unpatched test binary got ClockForm=(%q, %q) TimeByForm=(%v, %v); want empty / false", unpatchedStopped.ClockForm, unpatchedSingleWord0.ClockForm, unpatchedStopped.TimeByForm, unpatchedSingleWord0.TimeByForm)
 	}
 }

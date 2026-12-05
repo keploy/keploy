@@ -958,7 +958,11 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, refuse)
+	var declared map[string]bool
+	if user.timeForm && m != nil && user.sources != nil && provenswitch.On() {
+		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
+	}
+	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -979,7 +983,7 @@ func typeChanged(mock, name string, vp varPlace, expected, actual string) *varPr
 // (liveAt holds the call's values at m's places): it returns the hit and what
 // it binds, or the evidence why they do not hold, or neither when the call is
 // another test's.
-func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
+func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, declared map[string]bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
 	// 2. The variables hold.
 	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}}
 	taken := map[string]variables.Binding{} // this call's new bindings, by name
@@ -1080,15 +1084,32 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		for _, b := range taken {
 			others = append(others, b)
 		}
+		bindTimeByForm := false
+		if timeForm && !d.echo && d.bind != nil && d.bind.whole() {
+			t := learn.String
+			if v.number() {
+				t = learn.Number
+			}
+			recLeaf := learn.Leaf{Path: d.bind.raw, Type: t, Value: d.recorded}
+			liveLeaf := learn.Leaf{Path: d.bind.raw, Type: t, Value: v.value}
+			clockDeclared := declared[d.bind.raw]
+			if !clockDeclared && d.bind.place.Part == variables.PartBody {
+				if lp, ok := learn.LeafPath(d.bind.raw); ok {
+					clockDeclared = declared[lp]
+				}
+			}
+			bindTimeByForm = learn.TimeBindByForm(d.bind.raw, recLeaf, liveLeaf, nil, clockDeclared, d.clock, false, timeForm)
+		}
+		cand := runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock, TimeByForm: bindTimeByForm})
 		for _, b := range others {
-			if variables.TwoValues(b, runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Clock: d.clock})) {
+			if variables.TwoValues(b, cand) {
 				return nil, (&varProblem{
 					mock: m.Name, name: d.name, place: d.bind.raw, expected: "a value other than variable " + b.Name + "'s", actual: v.value,
 					next: fmt.Sprintf("the application sent %s's value where it sent %s's when the test was recorded: fix the application, or re-record the test if that is intended", b.Name, d.name),
 				}).say("this call binds variable %s at %s to %q, which is variable %s's value in this test (bound at %s %s); they were two values when the test was recorded", d.name, d.bind.raw, said{v.value, d.bind.place}, b.Name, b.Mock, b.Place).boundAt(b.Mock)
 			}
 		}
-		taken[d.name] = runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock})
+		taken[d.name] = cand
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
