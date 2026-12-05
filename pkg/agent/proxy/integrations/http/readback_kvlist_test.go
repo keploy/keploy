@@ -170,15 +170,17 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 			t.Fatal("putFollows returned true for sibling directory PUT")
 		}
 		tr := learn.NewTracker()
-		tr.NotePut(otherPut)
+		tr.Begin()
+		tr.ServedMock(otherPut)
 		if hasMatchingPut(tr, listMock) {
 			t.Fatal("hasMatchingPut returned true for unrelated directory PUT")
 		}
-		tr.NotePut(delMock)
+		metaPut := learnRecorded("mock-metaput", 1150*time.Millisecond, "PUT", kvMetaPath(kpRecBy, recKey), "{}", kpVault, `{}`)
+		tr.ServedMock(metaPut)
 		if hasMatchingPut(tr, listMock) {
-			t.Fatal("hasMatchingPut returned true for non-data metadata call")
+			t.Fatal("hasMatchingPut returned true for non-data metadata PUT")
 		}
-		tr.NotePut(putMock)
+		tr.ServedMock(putMock)
 		if !hasMatchingPut(tr, listMock) {
 			t.Fatal("hasMatchingPut returned false for matching child data PUT")
 		}
