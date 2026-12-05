@@ -887,7 +887,11 @@ func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *m
 	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
 		return nil
 	}
-	actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+	decoded, err := w.store.DecodeOffHeapMeta(meta)
+	if err != nil || decoded == nil {
+		return nil
+	}
+	actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
 	return actual.(*models.Mock)
 }
 

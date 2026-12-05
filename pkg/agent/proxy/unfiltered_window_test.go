@@ -998,3 +998,70 @@ func TestUnfilteredWindow_LoadGenRefresh_RearmPinnedKinds_And_DeferredOverlay(t 
 		t.Fatalf("idle boundary failed to clear and restore deferred overlay")
 	}
 }
+
+// TestUnfilteredWindow_R5B3_OutsideState_ResTimestampAndStaleWindowRefusal
+// locks in R5-B3 in BOTH real KEPLOY_PROVEN="" and KEPLOY_PROVEN=1:
+//  1. resolveOutsideStaged decodes the authoritative disk record so a caller
+//     mock with a mismatched ResTimestampMock is refused by consumeOutside
+//     and consumeBetween (never poisoning st.admitted);
+//  2. An explicit non-windowed SetMocksWithWindow detaches the prior epoch's
+//     UnfilteredWindow so replaced-epoch off-heap mocks are refused.
+func TestUnfilteredWindow_R5B3_OutsideState_ResTimestampAndStaleWindowRefusal(t *testing.T) {
+	registerTestWindowExtractor(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			if got := provenswitch.On(); got != (proven == "1") {
+				t.Fatalf("provenswitch.On()=%v, want %v", got, proven == "1")
+			}
+
+			mocks := make([]*models.Mock, 150)
+			for i := 0; i < 150; i++ {
+				mocks[i] = makeTestWindowMock(fmt.Sprintf("r5b3-%04d", i), testWindowKind, base.Add(time.Duration(i)*time.Second), map[string]string{
+					"wkey": fmt.Sprintf("r5k-%d", i),
+				})
+			}
+			disk := newTestWindowDisk(t, mocks)
+			win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewUnfilteredWindow: %v", err)
+			}
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			defer mm.Close()
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+			mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+			mm.prepareOutside()
+
+			// (1) Mismatched ResTimestampMock on off-heap mock r5b3-0149 MUST be refused!
+			bad := mocks[149].DeepCopy()
+			bad.TestModeInfo.ID = 149
+			bad.Spec.ResTimestampMock = bad.Spec.ResTimestampMock.Add(42 * time.Second)
+			if v := mm.consumeOutside(bad, true); v != exactRefused {
+				t.Fatalf("R5-B3a: consumeOutside accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
+			}
+			if v, _ := mm.consumeBetween(bad); v != exactRefused {
+				t.Fatalf("R5-B3a: consumeBetween accepted mismatched ResTimestampMock: got %v, want exactRefused", v)
+			}
+
+			// Exact matching off-heap mock r5b3-0149 MUST still be accepted (st.admitted not poisoned)!
+			good := mocks[149].DeepCopy()
+			good.TestModeInfo.ID = 149
+			if v := mm.consumeOutside(good, true); v != exactServed {
+				t.Fatalf("R5-B3a: consumeOutside refused valid off-heap mock after bad probe: got %v, want exactServed", v)
+			}
+
+			// (2) Explicit non-windowed SetMocksWithWindow MUST detach prior epoch's UnfilteredWindow!
+			replacement := makeTestWindowMock("explicit-ep2", testWindowKind, base.Add(500*time.Second), nil)
+			mm.SetMocksWithWindow(nil, []*models.Mock{replacement}, models.BaseTime, base.Add(2*time.Hour))
+			mm.prepareOutside()
+			staleOff := mocks[148].DeepCopy()
+			staleOff.TestModeInfo.ID = 148
+			if v := mm.consumeOutside(staleOff, true); v != exactRefused {
+				t.Fatalf("R5-B3b: consumeOutside accepted stale-window off-heap mock after explicit SetMocksWithWindow: got %v, want exactRefused", v)
+			}
+		})
+	}
+}

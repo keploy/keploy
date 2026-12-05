@@ -875,3 +875,136 @@ func TestHTTPWindowBackstop_R4Probes_CoarseFallback_ConsumeOutside_And_ExactSequ
 		})
 	}
 }
+
+// TestHTTPWindowBackstop_R5Probes_KeptForRepeats_And_PerTestLiveSchemaMatch
+// locks in permanent regression coverage for R5-B1 and R5-B2:
+//   - R5-B1: Kept-for-repeats exact-URL miss MUST NOT fall through to coarse
+//     giant idKey (returns MISS matching Unlimited);
+//   - R5-B2: streamExactSequenceWalk MUST filter perTestLive through selectLive
+//     (h.SchemaMatch) so an earlier non-matching worker mock in startup is
+//     skipped (serving wk-good matching Unlimited).
+func TestHTTPWindowBackstop_R5Probes_KeptForRepeats_And_PerTestLiveSchemaMatch(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+	postHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
+
+	buildPair := func(t *testing.T, startup, pool []*models.Mock, winStart, winEnd time.Time, budget int64) (*proxy.MockManager, *proxy.MockManager) {
+		t.Helper()
+		unlim := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(unlim.Close)
+		stU := make([]*models.Mock, len(startup))
+		for i, m := range startup {
+			stU[i] = m.DeepCopy()
+		}
+		copies := make([]*models.Mock, len(pool))
+		for i, m := range pool {
+			copies[i] = m.DeepCopy()
+		}
+		unlim.SetMocksWithWindow(stU, copies, models.BaseTime, base.Add(2*time.Hour))
+		if len(startup) > 0 && !winStart.IsZero() {
+			stU2 := make([]*models.Mock, len(startup))
+			for i, m := range startup {
+				stU2[i] = m.DeepCopy()
+			}
+			unlim.SetFilteredMocksWithMappingWindow(stU2, nil, winStart, winEnd)
+		}
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), budget)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(8 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range pool {
+			if err := disk.Add(m.DeepCopy()); err != nil {
+				t.Fatalf("disk.Add: %v", err)
+			}
+		}
+		disk.Finalize()
+		win, err := proxy.NewUnfilteredWindow(disk, budget, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		stW := make([]*models.Mock, len(startup))
+		for i, m := range startup {
+			stW[i] = m.DeepCopy()
+		}
+		winMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(winMM.Close)
+		winMM.SetUnfilteredWindow(win)
+		winMM.SetMocksWithWindow(stW, nil, models.BaseTime, base.Add(2*time.Hour))
+		winMM.SetFilteredMocksWithMappingWindow(stW, nil, winStart, winEnd)
+		return unlim, winMM
+	}
+
+	// R5-B1: Kept-for-repeats per-test exact-URL mock at /orders/42 ({"a":1}) served on Call 1,
+	// then Call 2 sends POST /orders/42 with {"b":2} -> MUST MISS (never fall through to coarse giant /orders/1000..5199).
+	t.Run("R5B1_KeptForRepeats_NoCoarseFallback", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		ctx := context.Background()
+
+		pt42 := makeHTTPWindowMock("pt-42", "POST", "http://api.internal/orders/42", `{"exact":42}`, base)
+		pt42.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		pt42.TestModeInfo.Lifetime = models.LifetimePerTest
+		pt42.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		pt42.Spec.HTTPReq.Body = `{"a":1}`
+		pt42.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+
+		pool := make([]*models.Mock, 4200)
+		for i := 0; i < 4200; i++ {
+			cm := makeHTTPWindowMock(fmt.Sprintf("cg-%05d", i), "POST", fmt.Sprintf("http://api.internal/orders/%d", 1000+i), `{"coarse":true}`, base.Add(100*time.Millisecond+time.Duration(i)*time.Millisecond))
+			cm.Spec.HTTPReq.Body = `{"b":2}`
+			cm.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			pool[i] = cm
+		}
+		uMM, wMM := buildPair(t, []*models.Mock{pt42}, pool, base, base.Add(50*time.Millisecond), 128<<10)
+
+		// Call 1: exact match serves pt-42 and marks KeepForRepeats.
+		uOk1, uStub1, _, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"a":1}`), uMM, uMM, nil, true, true)
+		wOk1, wStub1, _, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"a":1}`), wMM, wMM, nil, true, true)
+		if !uOk1 || !wOk1 || uStub1.Name != "pt-42" || wStub1.Name != "pt-42" {
+			t.Fatalf("R5-B1 call 1 mismatch: unlim=(%v,%v) win=(%v,%v)", uOk1, uStub1, wOk1, wStub1)
+		}
+
+		// Call 2: different body {"b":2} -> WithoutKept empties schemaMatched -> MUST MISS (never serve cg-00000)!
+		uOk2, uStub2, uPh2, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), uMM, uMM, nil, true, true)
+		wOk2, wStub2, wPh2, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), wMM, wMM, nil, true, true)
+		if uOk2 || wOk2 || uPh2 != wPh2 {
+			t.Fatalf("R5-B1 call 2 violation: unlim=(ok=%v stub=%v ph=%q) win=(ok=%v stub=%v ph=%q)", uOk2, uStub2, uPh2, wOk2, wStub2, wPh2)
+		}
+	})
+
+	// R5-B2: streamExactSequenceWalk MUST filter perTestLive via selectLive (SchemaMatch)
+	// so an earlier worker mock requiring missing header X-Must-Have is skipped and wk-good is served!
+	t.Run("R5B2_PerTestLive_AppliesSelectLiveSchemaMatch", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		ctx := context.Background()
+
+		wkBad := makeHTTPWindowMock("wk-bad-hdr", "GET", "http://api.internal/v1/ptlive-giant", `{"bad":true}`, base.Add(-20*time.Second))
+		wkBad.TestModeInfo.Lifetime = models.LifetimePerTest
+		wkBad.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		wkBad.Spec.HTTPReq.Header["X-Must-Have"] = "secret"
+
+		wkGood := makeHTTPWindowMock("wk-good", "GET", "http://api.internal/v1/ptlive-giant", `{"good":true}`, base.Add(-10*time.Second))
+		wkGood.TestModeInfo.Lifetime = models.LifetimePerTest
+		wkGood.TestModeInfo.Consume = models.ConsumeCursorSaturate
+
+		pool := make([]*models.Mock, 4200)
+		for i := 0; i < 4200; i++ {
+			pool[i] = makeHTTPWindowMock(fmt.Sprintf("gg-%05d", i), "GET", "http://api.internal/v1/ptlive-giant", fmt.Sprintf(`{"g":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+		}
+		uMM, wMM := buildPair(t, []*models.Mock{wkBad, wkGood}, pool, base, base.Add(10*time.Millisecond), 64<<10)
+		uMM.ServeExactWorker([]string{"wk-bad-hdr", "wk-good"})
+		wMM.ServeExactWorker([]string{"wk-bad-hdr", "wk-good"})
+		uMM.ServeExactTest("t1", nil)
+		wMM.ServeExactTest("t1", nil)
+
+		uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/ptlive-giant", getHdrs, nil, uMM, uMM, nil, true, true)
+		wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/ptlive-giant", getHdrs, nil, wMM, wMM, nil, true, true)
+		if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "wk-good" || wStub.Name != "wk-good" {
+			t.Fatalf("R5-B2 violation: unlim=(%v,%v,%v) win=(%v,%v,%v), want wk-good", uOk, uStub, uErr, wOk, wStub, wErr)
+		}
+	})
+}

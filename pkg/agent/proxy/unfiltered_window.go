@@ -618,7 +618,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		targetBudget = w.budgetBytes
 		w.evictionDeferredCount.Add(1)
 		if w.logger != nil {
-			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight (R4-1)",
+			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight",
 				zap.Int64("inFlight", w.inFlight.Load()),
 				zap.String("resident", FormatMiB(w.residentBytes)),
 				zap.String("budget", FormatMiB(w.budgetBytes)))
@@ -792,7 +792,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		decodedRestores = nil
 		w.evictionDeferredCount.Add(1)
 		if w.logger != nil {
-			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight (R4-1)",
+			w.logger.Warn("mock window deferred boundary eviction while matcher call is in flight",
 				zap.Int64("inFlight", w.inFlight.Load()))
 		}
 	}

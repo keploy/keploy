@@ -139,7 +139,7 @@ func TestPass2Window_PinnedProtocolKinds_EnvLimit_And_KillSwitch(t *testing.T) {
 		mk := makeScalePinnedKindMock("pin-"+string(k), k, base)
 		_, pinned, _ := integrations.ExtractWindowKeys(mk)
 		if !pinned {
-			t.Fatalf("kind %s MUST be pinned resident in v3.9.39, got pinned=false", k)
+			t.Fatalf("kind %s MUST be pinned resident in v3.9.40, got pinned=false", k)
 		}
 	}
 	for _, ev := range []*models.Mock{

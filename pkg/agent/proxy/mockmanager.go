@@ -2456,6 +2456,14 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	if freshWinReplace {
 		retainUnfiltered = false
 	}
+	// If a non-windowed SetMocksWithWindow explicitly replaces m.unfiltered
+	// (neither initial/slide/rearm nor retainUnfiltered nor scope), detach the
+	// prior epoch's UnfilteredWindow so resolveOutsideStaged and WindowBackstop
+	// never serve or accept replaced-epoch off-heap mocks.
+	if unfWin != nil && !windowedInitial && !windowedSlide && !windowedRearmKeep && !retainUnfiltered && !scope {
+		m.unfilteredWin.Store(nil)
+		unfWin = nil
+	}
 
 	if retainUnfiltered && !windowedSlide && !windowedRearmKeep && !m.canRetainUnfilteredLocked(filtered, start, end, scope) {
 		return agent.ErrUnfilteredNotRetained

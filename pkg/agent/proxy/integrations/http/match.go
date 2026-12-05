@@ -82,6 +82,7 @@ func (r *req) sentBody() []byte {
 // instead of the canned "headers or body differ".
 type matchDiag struct {
 	phase         string         // models.MatchPhase* constant
+	keptOnly      bool           // exact-URL schema matched only kept-for-repeats recordings (do not fall back to autoURLDynamic)
 	candidates    int            // HTTP mocks considered
 	schemaMatched []*models.Mock // candidates alive after schema match (nil if none)
 	// pool is the FULL set match() walked for this attempt (per-test mocks in
@@ -1128,6 +1129,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					fuzzyBest        *models.Mock
 					totalShortListed int
 					sawSchema        bool
+					sawAfterKept     bool
 					sawBeforeStrict  bool
 					sawBodyMatched   bool
 					streamErr        error
@@ -1145,11 +1147,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					if len(sm) == 0 {
 						return true
 					}
+					sawSchema = true
 					sm = integrations.WithoutKept(mockDb, sm)
 					if len(sm) == 0 {
 						return true
 					}
-					sawSchema = true
+					sawAfterKept = true
 
 					// Tier 1: correlation match (highest priority across all chunks).
 					if wantCorr {
@@ -1290,9 +1293,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					return true, sv, nil, false, nil
 				}
 				phase := models.MatchPhaseExhausted
+				keptOnly := false
 				switch {
 				case !sawSchema:
 					phase = models.MatchPhaseSchema
+				case !sawAfterKept:
+					phase = models.MatchPhaseSchema
+					keptOnly = true
 				case isJSON && !sawBodyMatched:
 					if sawBeforeStrict {
 						phase = models.MatchPhaseStrict
@@ -1302,7 +1309,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				case !isJSON && schemaNoiseStrict && totalShortListed == 0:
 					phase = models.MatchPhaseStrict
 				}
-				return false, nil, &matchDiag{phase: phase, candidates: len(comparedPool), pool: comparedPool}, false, nil
+				return false, nil, &matchDiag{phase: phase, keptOnly: keptOnly, candidates: len(comparedPool), pool: comparedPool}, false, nil
 			}
 
 			var lastDiag *matchDiag
@@ -1355,10 +1362,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
-			// matches (matching laxPasses: never fall back after body_mismatch,
-			// strict_noise_reject, or exhausted — R4-B1).
+			// matches (matching laxPasses: never fall back after kept-for-repeats,
+			// body_mismatch, strict_noise_reject, or exhausted).
 			if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
-				(lastDiag == nil || lastDiag.phase == models.MatchPhaseSchema) {
+				(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
 				matched, served, diag, retry, eErr := streamExactBody([]string{coarseWinKey}, true)
 				if eErr != nil {
 					return false, nil, nil, eErr
@@ -1555,7 +1562,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// later pass, which matches requests that differ, may serve it again.
 	schemaMatched = integrations.WithoutKept(mockDb, schemaMatched)
 	if len(schemaMatched) == 0 {
-		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema})
+		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema, keptOnly: true})
 	}
 
 	// App-random → dependency-echo correlation: a mock whose request carries
@@ -1969,9 +1976,19 @@ func streamExactSequenceWalk(
 	fallback *models.Mock,
 ) (*models.Mock, func(), *answeredSequence, error) {
 	// Pre-index live per-test mocks (which come from exactView.unanswered(),
-	// not from exactView.shows/FilterWindowChunk).
-	perTestLive := make(map[string]*models.Mock, len(perTestMocks))
-	for _, m := range filterChunk(perTestMocks) {
+	// not from exactView.shows/FilterWindowChunk), filtering through selectLive
+	// (SchemaMatch / strict check) so a non-matching per-test/worker recording
+	// is never treated as live.
+	ptCand := filterChunk(perTestMocks)
+	if len(ptCand) > 0 {
+		var ptErr error
+		ptCand, ptErr = selectLive(ptCand)
+		if ptErr != nil {
+			return nil, nil, nil, ptErr
+		}
+	}
+	perTestLive := make(map[string]*models.Mock, len(ptCand))
+	for _, m := range ptCand {
 		if m != nil && m.Name != "" {
 			perTestLive[m.Name] = m
 		}
