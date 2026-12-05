@@ -141,7 +141,7 @@ download_jar() {
     local hdr_file err_file code rc=0
     hdr_file="$(mktemp)"
     err_file="$(mktemp)"
-    rm -f "$part"
+    rm -rf "$part"
 
     code="$(curl --silent --show-error --location --connect-timeout 20 --max-time 120 \
       --speed-limit 10240 --speed-time 30 \
@@ -164,11 +164,11 @@ download_jar() {
         echo "Downloaded ${jar} from ${base} (attempt ${attempt}/${MAX_ATTEMPTS}, sha256 verified)"
         return 0
       fi
-      rm -f "$part"
+      rm -rf "$part"
       last_err="sha256 mismatch from ${url}: got ${got_sha}, want ${want_sha}"
       echo "WARN: ${jar}: ${last_err} (attempt ${attempt}/${MAX_ATTEMPTS})" >&2
     else
-      rm -f "$part"
+      rm -rf "$part"
       last_err="HTTP ${code:-000} rc=${rc} from ${url} (${err_msg})"
       echo "WARN: ${jar}: ${last_err} (attempt ${attempt}/${MAX_ATTEMPTS})" >&2
     fi
@@ -198,7 +198,7 @@ download_jar() {
     attempt=$((attempt + 1))
   done
 
-  rm -f "$part" "$dest"
+  rm -rf "$part" "$dest"
   die "failed to fetch verified ${jar} after ${MAX_ATTEMPTS} attempts: ${last_err}"
 }
 
@@ -208,7 +208,7 @@ cmd_fetch() {
   # Always overwrite SHA256SUMS from the checked-out action so a cached manifest
   # can never weaken or override the pinned digests.
   if [ ! "$SHA_FILE" -ef "${NETTY_DIR}/SHA256SUMS" ]; then
-    rm -f "${NETTY_DIR}/SHA256SUMS"
+    rm -rf "${NETTY_DIR:?}/SHA256SUMS"
     cp "$SHA_FILE" "${NETTY_DIR}/SHA256SUMS"
   fi
 
@@ -236,7 +236,7 @@ cmd_fetch() {
     base="$(basename "$f")"
     if [ -z "${allowed_jars["$base"]:-}" ]; then
       echo "WARN: removing unlisted file from ${NETTY_DIR}: ${base}" >&2
-      rm -f "$f"
+      rm -rf "$f"
       pruned_stray=1
     fi
   done
@@ -253,7 +253,7 @@ cmd_fetch() {
       fi
     else
       echo "WARN: restored Actions cache (${NETTY_CACHE_MATCHED_KEY}) for Netty ${NETTY_VER} failed SHA-256 verification; cleaning and re-downloading" >&2
-      rm -f "${NETTY_DIR}"/*.jar "${NETTY_DIR}"/*.part
+      rm -rf "${NETTY_DIR:?}"/*.jar "${NETTY_DIR:?}"/*.part
       needs_save=1
     fi
   else
@@ -268,7 +268,7 @@ cmd_fetch() {
         echo "Netty ${jar} already present and sha256 verified"
         continue
       fi
-      rm -f "${NETTY_DIR}/${jar}"
+      rm -rf "${NETTY_DIR:?}/${jar:?}"
       download_jar "$art" "$jar" "$want_sha"
     done
   fi

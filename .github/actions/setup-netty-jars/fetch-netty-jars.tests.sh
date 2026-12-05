@@ -42,7 +42,7 @@ EOF
 chmod +x "$SLEEP_STUB"
 
 # Local Python HTTP server supporting configurable 429 + Retry-After, persistent
-# 429, redirect + Retry-After, or corrupt payload responses, logging every request path.
+# 429, redirect + Retry-After, huge Retry-After cap, or corrupt payload responses.
 SERVER_PY="$TMP/server.py"
 cat <<'EOF' >"$SERVER_PY"
 import http.server, os, socketserver, sys, email.utils, time
@@ -50,7 +50,7 @@ import http.server, os, socketserver, sys, email.utils, time
 port_file = sys.argv[1]
 jar_dir = sys.argv[2]
 log_file = sys.argv[3]
-mode = sys.argv[4]  # ok | 429_once_delta | 429_once_date | always_429 | corrupt | redirect_then_429
+mode = sys.argv[4]  # ok | 429_once_delta | 429_once_huge | 429_once_date | always_429 | corrupt | redirect_then_429
 seen = {}
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -81,6 +81,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode == "429_once_delta" and n == 1:
             self.send_response(429)
             self.send_header("Retry-After", "08")
+            self.end_headers()
+            return
+        if mode == "429_once_huge" and n == 1:
+            self.send_response(429)
+            self.send_header("Retry-After", "999999")
             self.end_headers()
             return
         if mode == "redirect_then_429" and n == 1:
@@ -130,17 +135,19 @@ out1="$TMP/pin1.out"
 out2="$TMP/pin2.out"
 : >"$out1"
 : >"$out2"
-RUNNER_TEMP="$TMP/r1" GITHUB_OUTPUT="$out1" bash "$SCRIPT" pin >/dev/null
+rc1=0
+RUNNER_TEMP="$TMP/r1" GITHUB_OUTPUT="$out1" bash "$SCRIPT" pin >/dev/null || rc1=$?
 cp "$HERE/SHA256SUMS" "$TMP/MOD_SHA256SUMS"
 echo "# comment" >>"$TMP/MOD_SHA256SUMS"
-RUNNER_TEMP="$TMP/r1" NETTY_SHA256SUMS="$TMP/MOD_SHA256SUMS" GITHUB_OUTPUT="$out2" bash "$SCRIPT" pin >/dev/null
+rc2=0
+RUNNER_TEMP="$TMP/r1" NETTY_SHA256SUMS="$TMP/MOD_SHA256SUMS" GITHUB_OUTPUT="$out2" bash "$SCRIPT" pin >/dev/null || rc2=$?
 key1="$(sed -n 's/^key=//p' "$out1")"
 pfx1="$(sed -n 's/^restore_prefix=//p' "$out1")"
 key2="$(sed -n 's/^key=//p' "$out2")"
-if [[ "$key1" == netty-jars-4.1.118.Final-* ]] && [ "$pfx1" = "${key1}-" ] && [ "$key1" != "$key2" ]; then
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [[ "$key1" == netty-jars-4.1.118.Final-* ]] && [ "$pfx1" = "${key1}-" ] && [ "$key1" != "$key2" ]; then
   ok "pin key and restore_prefix name version and change when SHA256SUMS changes"
 else
-  fail "pin key mismatch" "key1=$key1 pfx1=$pfx1 key2=$key2"
+  fail "pin key mismatch" "rc1=$rc1 rc2=$rc2 key1=$key1 pfx1=$pfx1 key2=$key2"
 fi
 
 # Case 2: valid cache hit makes ZERO HTTP requests, sets save=false, and exports KEPLOY_NETTY_CP.
@@ -152,111 +159,158 @@ env_hit="$TMP/env_hit"
 out_hit="$TMP/out_hit"
 : >"$env_hit"
 : >"$out_hit"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_hit" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_ok}" NETTY_CACHE_MATCHED_KEY="netty-jars-4.1.118.Final-test-1" \
-  GITHUB_OUTPUT="$out_hit" GITHUB_ENV="$env_hit" bash "$SCRIPT" fetch >/dev/null
-if [ ! -s "$TMP/srv_hit.log" ] && grep -qx "save=false" "$out_hit" &&
+  GITHUB_OUTPUT="$out_hit" GITHUB_ENV="$env_hit" bash "$SCRIPT" fetch >/dev/null || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$TMP/srv_hit.log" ] && grep -qx "save=false" "$out_hit" &&
    grep -q "^KEPLOY_NETTY_CP=${d_hit}/netty-buffer-4.1.118.Final.jar:${d_hit}/netty-common-4.1.118.Final.jar$" "$env_hit" &&
    grep -q "^KEPLOY_NETTY_REQUIRED=1$" "$env_hit" && grep -q "^KEPLOY_DNS_CROSSNETNS_REQUIRED=1$" "$env_hit"; then
   ok "valid cache hit performs zero downloads, skips save, and exports classpath/flags"
 else
-  fail "valid cache hit behavior" "log=$(cat "$TMP/srv_hit.log") out=$(cat "$out_hit") env=$(cat "$env_hit")"
+  fail "valid cache hit behavior" "rc=$rc log=$(cat "$TMP/srv_hit.log") out=$(cat "$out_hit") env=$(cat "$env_hit")"
 fi
 
-# Case 3: unlisted stray jar in restored cache is pruned, excluded from classpath, and triggers save=true.
+# Case 3: cached SHA256SUMS listing a rogue jar is overwritten from checkout, rogue jar is pruned and absent from KEPLOY_NETTY_CP.
 d_stray="$TMP/cache-stray"
 mkdir -p "$d_stray"
 cp "$FIX_DIR"/*.jar "$d_stray/"
 printf 'unexpected-jar\n' >"$d_stray/rogue.jar"
+(cd "$d_stray" && sha256sum netty-common-4.1.118.Final.jar netty-buffer-4.1.118.Final.jar rogue.jar >"$d_stray/SHA256SUMS")
 env_stray="$TMP/env_stray"
 out_stray="$TMP/out_stray"
 : >"$env_stray"
 : >"$out_stray"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_stray" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_ok}" NETTY_CACHE_MATCHED_KEY="netty-jars-4.1.118.Final-test-stray" \
-  GITHUB_OUTPUT="$out_stray" GITHUB_ENV="$env_stray" bash "$SCRIPT" fetch >/dev/null 2>&1
-if [ ! -e "$d_stray/rogue.jar" ] && grep -qx "save=true" "$out_stray" &&
-   ! grep -q "rogue.jar" "$env_stray" && [ ! -s "$TMP/srv_hit.log" ]; then
-  ok "unlisted stray jar in restored cache is pruned, excluded from classpath, and marks healed save"
+  GITHUB_OUTPUT="$out_stray" GITHUB_ENV="$env_stray" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$d_stray/rogue.jar" ] && grep -qx "save=true" "$out_stray" &&
+   ! grep -q "rogue.jar" "$env_stray" && ! grep -q "rogue.jar" "$d_stray/SHA256SUMS" && [ ! -s "$TMP/srv_hit.log" ]; then
+  ok "cached SHA256SUMS listing rogue jar is overwritten, rogue jar pruned and excluded from KEPLOY_NETTY_CP"
 else
-  fail "stray jar pruning" "exists=$(ls "$d_stray") out=$(cat "$out_stray") env=$(cat "$env_stray")"
+  fail "poisoned cached SHA256SUMS + rogue jar pruning" "rc=$rc files=$(ls "$d_stray") out=$(cat "$out_stray") env=$(cat "$env_stray")"
 fi
 
-# Case 4: corrupt cache hit heals by re-downloading, verifies sha256, and emits a suffixed save_key.
+# Case 4: plain cache miss downloads verified JARs and emits save=true with a suffixed save_key.
+start_server srv_miss ok; p_miss="$LAST_PORT"
+d_miss="$TMP/plain-miss"
+env_miss="$TMP/env_miss"
+out_miss="$TMP/out_miss"
+: >"$env_miss"
+: >"$out_miss"
+rc=0
+RUNNER_TEMP="$TMP" NETTY_DIR="$d_miss" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
+  NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_miss}" NETTY_CACHE_MATCHED_KEY="" \
+  GITHUB_RUN_ID=777 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$out_miss" GITHUB_ENV="$env_miss" \
+  bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+save_key_miss="$(sed -n 's/^save_key=//p' "$out_miss")"
+if [ "$rc" -eq 0 ] && (cd "$d_miss" && sha256sum -c SHA256SUMS >/dev/null) &&
+   [ "$(wc -l <"$TMP/srv_miss.log")" -eq 2 ] && grep -qx "save=true" "$out_miss" &&
+   [[ "$save_key_miss" == netty-jars-4.1.118.Final-*-777-1-* ]]; then
+  ok "plain cache miss downloads verified JARs and emits save=true with suffixed save_key"
+else
+  fail "plain cache miss save plan" "rc=$rc requests=$(wc -l <"$TMP/srv_miss.log") out=$(cat "$out_miss")"
+fi
+
+# Case 5: corrupt cache hit (including directory-shaped SHA256SUMS and directory-shaped JAR) heals cleanly.
 start_server srv_heal ok; p_heal="$LAST_PORT"
 d_heal="$TMP/cache-corrupt"
-mkdir -p "$d_heal"
-printf 'tampered\n' >"$d_heal/netty-common-4.1.118.Final.jar"
+mkdir -p "$d_heal/SHA256SUMS" "$d_heal/netty-common-4.1.118.Final.jar"
+printf 'nested\n' >"$d_heal/SHA256SUMS/junk"
+printf 'nested\n' >"$d_heal/netty-common-4.1.118.Final.jar/junk"
 cp "$FIX_DIR/netty-buffer-4.1.118.Final.jar" "$d_heal/"
 env_heal="$TMP/env_heal"
 out_heal="$TMP/out_heal"
 : >"$env_heal"
 : >"$out_heal"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_heal" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_heal}" NETTY_CACHE_MATCHED_KEY="netty-jars-4.1.118.Final-old" \
   GITHUB_RUN_ID=999 GITHUB_RUN_ATTEMPT=2 GITHUB_OUTPUT="$out_heal" GITHUB_ENV="$env_heal" \
-  bash "$SCRIPT" fetch >/dev/null 2>&1
+  bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
 save_key_heal="$(sed -n 's/^save_key=//p' "$out_heal")"
-if (cd "$d_heal" && sha256sum -c SHA256SUMS >/dev/null) && [ "$(wc -l <"$TMP/srv_heal.log")" -eq 2 ] &&
+if [ "$rc" -eq 0 ] && (cd "$d_heal" && sha256sum -c SHA256SUMS >/dev/null) && [ "$(wc -l <"$TMP/srv_heal.log")" -eq 2 ] &&
    grep -qx "save=true" "$out_heal" && [[ "$save_key_heal" == netty-jars-4.1.118.Final-*-999-2-* ]]; then
-  ok "corrupt cache hit cleans, re-downloads verified JARs, and emits suffixed save_key"
+  ok "corrupt and directory-shaped cache entries heal cleanly and emit suffixed save_key"
 else
-  fail "corrupt cache hit healing" "requests=$(wc -l <"$TMP/srv_heal.log") out=$(cat "$out_heal")"
+  fail "corrupt cache hit healing" "rc=$rc requests=$(wc -l <"$TMP/srv_heal.log") out=$(cat "$out_heal")"
 fi
 
-# Case 5: HTTP 429 with numeric Retry-After (including leading zero '08') honours Retry-After and succeeds.
+# Case 6: HTTP 429 with numeric Retry-After (including leading zero '08') honours Retry-After and succeeds.
 start_server srv_429d 429_once_delta; p_429d="$LAST_PORT"
 d_429d="$TMP/miss-429d"
 env_429d="$TMP/env_429d"
 sleep_429d="$TMP/sleep_429d"
 : >"$env_429d"
 : >"$sleep_429d"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_429d" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_429d}" NETTY_CACHE_MATCHED_KEY="" \
   NETTY_SLEEP_CMD="$SLEEP_STUB" TEST_SLEEP_LOG="$sleep_429d" \
-  GITHUB_ENV="$env_429d" bash "$SCRIPT" fetch >/dev/null 2>&1
-if (cd "$d_429d" && sha256sum -c SHA256SUMS >/dev/null) && grep -qx "8" "$sleep_429d"; then
+  GITHUB_ENV="$env_429d" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && (cd "$d_429d" && sha256sum -c SHA256SUMS >/dev/null) && grep -qx "8" "$sleep_429d"; then
   ok "HTTP 429 delta-seconds Retry-After (08) is honoured and retry succeeds"
 else
-  fail "HTTP 429 delta-seconds Retry-After" "sleeps=$(cat "$sleep_429d")"
+  fail "HTTP 429 delta-seconds Retry-After" "rc=$rc sleeps=$(cat "$sleep_429d")"
 fi
 
-# Case 6: 302 redirect carrying Retry-After: 45 followed by 429 without Retry-After uses backoff, not stale redirect header.
+# Case 7: HTTP 429 with huge Retry-After (999999) is capped to 60s.
+start_server srv_429huge 429_once_huge; p_429huge="$LAST_PORT"
+d_429huge="$TMP/miss-429huge"
+env_429huge="$TMP/env_429huge"
+sleep_429huge="$TMP/sleep_429huge"
+: >"$env_429huge"
+: >"$sleep_429huge"
+rc=0
+RUNNER_TEMP="$TMP" NETTY_DIR="$d_429huge" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
+  NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_429huge}" NETTY_CACHE_MATCHED_KEY="" \
+  NETTY_SLEEP_CMD="$SLEEP_STUB" TEST_SLEEP_LOG="$sleep_429huge" \
+  GITHUB_ENV="$env_429huge" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && (cd "$d_429huge" && sha256sum -c SHA256SUMS >/dev/null) && grep -qx "60" "$sleep_429huge"; then
+  ok "HTTP 429 Retry-After=999999 is capped to 60s"
+else
+  fail "HTTP 429 Retry-After cap" "rc=$rc sleeps=$(cat "$sleep_429huge")"
+fi
+
+# Case 8: 302 redirect carrying Retry-After: 45 followed by 429 without Retry-After uses backoff, not stale redirect header.
 start_server srv_redir redirect_then_429; p_redir="$LAST_PORT"
 d_redir="$TMP/miss-redir"
 env_redir="$TMP/env_redir"
 sleep_redir="$TMP/sleep_redir"
 : >"$env_redir"
 : >"$sleep_redir"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_redir" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_redir}" NETTY_CACHE_MATCHED_KEY="" \
   NETTY_BASE_BACKOFF_SECS=2 NETTY_SLEEP_CMD="$SLEEP_STUB" TEST_SLEEP_LOG="$sleep_redir" \
-  GITHUB_ENV="$env_redir" bash "$SCRIPT" fetch >/dev/null 2>&1
-if (cd "$d_redir" && sha256sum -c SHA256SUMS >/dev/null) && grep -qx "2" "$sleep_redir" && ! grep -qx "45" "$sleep_redir"; then
+  GITHUB_ENV="$env_redir" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && (cd "$d_redir" && sha256sum -c SHA256SUMS >/dev/null) && grep -qx "2" "$sleep_redir" && ! grep -qx "45" "$sleep_redir"; then
   ok "Retry-After from an earlier redirect hop is ignored on the final 429 response"
 else
-  fail "redirect Retry-After isolation" "sleeps=$(cat "$sleep_redir")"
+  fail "redirect Retry-After isolation" "rc=$rc sleeps=$(cat "$sleep_redir")"
 fi
 
-# Case 7: HTTP 429 with HTTP-date Retry-After header honours Retry-After and succeeds.
+# Case 9: HTTP 429 with HTTP-date Retry-After header honours Retry-After and succeeds.
 start_server srv_429dt 429_once_date; p_429dt="$LAST_PORT"
 d_429dt="$TMP/miss-429dt"
 env_429dt="$TMP/env_429dt"
 sleep_429dt="$TMP/sleep_429dt"
 : >"$env_429dt"
 : >"$sleep_429dt"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_429dt" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_429dt}" NETTY_CACHE_MATCHED_KEY="" \
   NETTY_SLEEP_CMD="$SLEEP_STUB" TEST_SLEEP_LOG="$sleep_429dt" \
-  GITHUB_ENV="$env_429dt" bash "$SCRIPT" fetch >/dev/null 2>&1
+  GITHUB_ENV="$env_429dt" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
 first_sleep="$(head -n 1 "$sleep_429dt" || true)"
-if (cd "$d_429dt" && sha256sum -c SHA256SUMS >/dev/null) && [ -n "$first_sleep" ] && [ "$first_sleep" -ge 5 ] && [ "$first_sleep" -le 15 ]; then
+if [ "$rc" -eq 0 ] && (cd "$d_429dt" && sha256sum -c SHA256SUMS >/dev/null) && [ -n "$first_sleep" ] && [ "$first_sleep" -ge 5 ] && [ "$first_sleep" -le 15 ]; then
   ok "HTTP 429 HTTP-date Retry-After is parsed and honoured (sleep=${first_sleep}s)"
 else
-  fail "HTTP 429 HTTP-date Retry-After" "sleeps=$(cat "$sleep_429dt")"
+  fail "HTTP 429 HTTP-date Retry-After" "rc=$rc sleeps=$(cat "$sleep_429dt")"
 fi
 
-# Case 8: persistent 429 on primary mirror rotates to secondary mirror and succeeds.
+# Case 10: persistent 429 on primary mirror rotates to secondary mirror and succeeds.
 start_server srv_always429 always_429; p_bad="$LAST_PORT"
 start_server srv_mirror2 ok; p_good="$LAST_PORT"
 d_mir="$TMP/miss-mirror"
@@ -264,17 +318,18 @@ env_mir="$TMP/env_mir"
 sleep_mir="$TMP/sleep_mir"
 : >"$env_mir"
 : >"$sleep_mir"
+rc=0
 RUNNER_TEMP="$TMP" NETTY_DIR="$d_mir" NETTY_SHA256SUMS="$TMP/FIX_SHA256SUMS" \
   NETTY_MAVEN_MIRRORS="http://127.0.0.1:${p_bad} http://127.0.0.1:${p_good}" \
   NETTY_CACHE_MATCHED_KEY="" NETTY_SLEEP_CMD="$SLEEP_STUB" TEST_SLEEP_LOG="$sleep_mir" \
-  GITHUB_ENV="$env_mir" bash "$SCRIPT" fetch >/dev/null 2>&1
-if (cd "$d_mir" && sha256sum -c SHA256SUMS >/dev/null) && [ -s "$TMP/srv_always429.log" ] && [ -s "$TMP/srv_mirror2.log" ]; then
+  GITHUB_ENV="$env_mir" bash "$SCRIPT" fetch >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && (cd "$d_mir" && sha256sum -c SHA256SUMS >/dev/null) && [ -s "$TMP/srv_always429.log" ] && [ -s "$TMP/srv_mirror2.log" ]; then
   ok "persistent 429 on mirror 1 falls back to mirror 2 and verifies sha256"
 else
-  fail "mirror fallback" "m1=$(wc -l <"$TMP/srv_always429.log") m2=$(wc -l <"$TMP/srv_mirror2.log")"
+  fail "mirror fallback" "rc=$rc m1=$(wc -l <"$TMP/srv_always429.log") m2=$(wc -l <"$TMP/srv_mirror2.log")"
 fi
 
-# Case 9: corrupted/tampered payload from server fails closed and leaves no JAR behind.
+# Case 11: corrupted/tampered payload from server fails closed and leaves no JAR behind.
 start_server srv_corrupt corrupt; p_corrupt="$LAST_PORT"
 d_corrupt="$TMP/miss-corrupt"
 env_corrupt="$TMP/env_corrupt"
@@ -293,10 +348,10 @@ else
   fail "corrupted download fail-closed" "rc=$rc leftover=$leftover env=$(cat "$env_corrupt")"
 fi
 
-# Case 10: no OSS workflow curls Maven Central directly outside setup-netty-jars.
-direct_maven="$(grep -rn -E 'repo1\.maven\.org|repo\.maven\.apache\.org' "$ROOT/.github/workflows" || true)"
+# Case 12: no OSS workflow curls Maven Central, maven2, or *.jar URLs directly outside setup-netty-jars.
+direct_maven="$(grep -rn -E 'repo1\.maven\.org|repo\.maven\.apache\.org|https?://[^[:space:]"'\'']*(maven2|\.jar([[:space:]"'\''/?#]|$))' "$ROOT/.github/workflows" || true)"
 if [ -z "$direct_maven" ] && grep -q 'uses: \./\.github/actions/setup-netty-jars' "$ROOT/.github/workflows/mock_linux.yml"; then
-  ok "zero uncached Maven Central curls in .github/workflows and mock_linux.yml uses setup-netty-jars"
+  ok "zero direct Maven/maven2/*.jar URLs in .github/workflows and mock_linux.yml uses setup-netty-jars"
 else
   fail "workflow wiring check" "direct_maven=$direct_maven"
 fi
