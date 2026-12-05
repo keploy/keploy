@@ -2250,7 +2250,7 @@ func TestAPlaceLearnedAsOneThingIsServed(t *testing.T) {
 		})
 		m1.Spec.Clocks = clock
 		m2 := varMock("mock-2", "PUT", "http://store/v1/secret/data/pat2", body(rec), 200, `{"data":{"version":1}}`, models.MockVariables{
-			"run-lastUsedAt": useV(rec, "body.data.lastUsedAt"),
+			"run-lastUsedAt": useV(rec, []string{"body.data.lastUsedAt"}),
 		})
 		m2.Spec.Clocks = clock
 
