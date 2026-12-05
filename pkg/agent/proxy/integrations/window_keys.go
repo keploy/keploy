@@ -242,6 +242,19 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 	})
 }
 
+// StreamWindowOffHeapCohortStaged streams raw off-heap staged mocks for a giant
+// cohort WITHOUT applying WindowChunkFilter (exactView.keep), for exact-serving
+// stateful sequence walks (servedWalk / stagedGroup) that must compute Span
+// over every staged recording (spent or unoffered included) while evaluating
+// liveness per member (R4-B3).
+func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+}
+
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient
 // giant-cohort chunk) into the resident unfiltered trees before consume.
 func AdmitWindowMock(db MockMemDb, mk *models.Mock) error {

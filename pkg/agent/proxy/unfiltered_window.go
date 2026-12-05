@@ -1033,9 +1033,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if len(restoreOldKeys) > 0 {
 			m.unfiltered.removeBatchIncremental(restoreOldKeys)
 			m.unfiltered.insertBatchIncremental(restoreEntries)
+			m.noteWindowAdmitted(restoreEntries)
 		}
 		if len(admitEntries) > 0 {
 			m.unfiltered.insertBatchIncremental(admitEntries)
+			m.noteWindowAdmitted(admitEntries)
 		}
 		for _, g := range flipIdxs {
 			rec, alive := w.resident[g]
@@ -1313,6 +1315,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		if m.unfiltered != nil {
 			m.unfiltered.insertBatchIncremental(newEntries)
 		}
+		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
 			kt = NewTreeDb(customComparator)
@@ -1501,6 +1504,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	if m.unfiltered != nil {
 		m.unfiltered.insertBatchIncremental(entry)
 	}
+	m.noteWindowAdmitted(entry)
 	kt := m.unfilteredByKind[mk.Kind]
 	if kt == nil {
 		kt = NewTreeDb(customComparator)
@@ -1599,6 +1603,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		if m.unfiltered != nil {
 			m.unfiltered.insertBatchIncremental(newEntries)
 		}
+		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
 			kt = NewTreeDb(customComparator)

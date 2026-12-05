@@ -664,3 +664,214 @@ func TestHTTPWindowBackstop_R3Probes_ZeroResident_HasVar_ExactView_GiantCursor_A
 		}
 	})
 }
+
+// TestHTTPWindowBackstop_R4Probes_CoarseFallback_ConsumeOutside_And_ExactSequenceExhaustion
+// locks in permanent regression coverage for all 3 R4 box-verified blockers across
+// BOTH real KEPLOY_PROVEN="" and KEPLOY_PROVEN=1:
+//   - R4-B1: Exact-URL schema match + body_mismatch or strict_noise_reject MUST
+//     NOT fall through to coarse giant idKey (serves MISS matching Unlimited);
+//   - R4-B2: Off-heap mocks admitted after prepareOutside() (both giant and
+//     non-giant cohorts) MUST NOT infinite-loop in consumeOutside under exact serving;
+//   - R4-B3: streamExactSequenceWalk over ServeExactPool giant cohort MUST return
+//     MatchPhaseExhausted ("no_match") on Call #2 (matching Unlimited), never
+//     re-serving the offered mock.
+func TestHTTPWindowBackstop_R4Probes_CoarseFallback_ConsumeOutside_And_ExactSequenceExhaustion(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+	postHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}}
+
+	buildPair := func(t *testing.T, pool []*models.Mock, winStart, winEnd time.Time, budget int64) (*proxy.MockManager, *proxy.MockManager) {
+		t.Helper()
+		unlim := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(unlim.Close)
+		copies := make([]*models.Mock, len(pool))
+		for i, m := range pool {
+			copies[i] = m.DeepCopy()
+		}
+		unlim.SetMocksWithWindow(nil, copies, models.BaseTime, base.Add(2*time.Hour))
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), budget)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(8 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range pool {
+			if err := disk.Add(m.DeepCopy()); err != nil {
+				t.Fatalf("disk.Add: %v", err)
+			}
+		}
+		disk.Finalize()
+		win, err := proxy.NewUnfilteredWindow(disk, budget, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		winMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(winMM.Close)
+		winMM.SetUnfilteredWindow(win)
+		winMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+		winMM.SetFilteredMocksWithMappingWindow(nil, nil, winStart, winEnd)
+		return unlim, winMM
+	}
+
+	// R4-B1: Exact-URL schema match + body_mismatch / strict_noise_reject must NOT fall back to coarse giant idKey!
+	t.Run("R4B1_NoCoarseFallbackAfterBodyOrStrictMiss", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		ctx := context.Background()
+
+		// 1a: Non-exact giant (1 mock at /orders/42 with {"a":1}) + 4,200 coarse mocks at /orders/1000..5199 with {"b":2}.
+		// Live POST /orders/42 with {"b":2} hits body_mismatch on exact /orders/42 and MUST MISS (not serve coarse)!
+		poolA := make([]*models.Mock, 0, 4201)
+		exactM := makeHTTPWindowMock("exact-42", "POST", "http://api.internal/orders/42", `{"exact":true}`, base)
+		exactM.Spec.HTTPReq.Body = `{"a":1}`
+		exactM.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+		poolA = append(poolA, exactM)
+		for i := 0; i < 4200; i++ {
+			cm := makeHTTPWindowMock(fmt.Sprintf("coarse-%05d", i), "POST", fmt.Sprintf("http://api.internal/orders/%d", 1000+i), `{"coarse":true}`, base.Add(time.Duration(i+1)*time.Millisecond))
+			cm.Spec.HTTPReq.Body = `{"b":2}`
+			cm.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			poolA = append(poolA, cm)
+		}
+		uA, wA := buildPair(t, poolA, base, base.Add(10*time.Millisecond), 128<<10)
+		uOk, _, uPhase, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), uA, uA, nil, true, true)
+		wOk, wStub, wPhase, _, _ := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), wA, wA, nil, true, true)
+		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseBody {
+			t.Fatalf("R4-B1a mismatch: unlim=(ok=%v phase=%q) win=(ok=%v stub=%v phase=%q)", uOk, uPhase, wOk, wStub, wPhase)
+		}
+
+		// 1b: Exact giant (4,200 mocks at /orders/42 with {"a":1}) + 1 coarse mock at /orders/99 with {"b":2}.
+		poolB := make([]*models.Mock, 0, 4201)
+		for i := 0; i < 4200; i++ {
+			em := makeHTTPWindowMock(fmt.Sprintf("eg-%05d", i), "POST", "http://api.internal/orders/42", `{"exact":true}`, base.Add(time.Duration(i)*time.Millisecond))
+			em.Spec.HTTPReq.Body = `{"a":1}`
+			em.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			poolB = append(poolB, em)
+		}
+		other := makeHTTPWindowMock("other-99", "POST", "http://api.internal/orders/99", `{"other":true}`, base.Add(5*time.Second))
+		other.Spec.HTTPReq.Body = `{"b":2}`
+		other.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+		poolB = append(poolB, other)
+		uB, wB := buildPair(t, poolB, base, base.Add(10*time.Millisecond), 128<<10)
+		uOk, _, uPhase, _, _ = httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), uB, uB, nil, true, true)
+		wOk, wStub, wPhase, _, _ = httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"b":2}`), wB, wB, nil, true, true)
+		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseBody {
+			t.Fatalf("R4-B1b mismatch: unlim=(ok=%v phase=%q) win=(ok=%v stub=%v phase=%q)", uOk, uPhase, wOk, wStub, wPhase)
+		}
+
+		// 1c: Strict noise reject on exact /orders/42 (same keys {"x":1} vs live {"x":2}) MUST NOT fall through to coarse {"x":2}!
+		poolC := make([]*models.Mock, 0, 4201)
+		exC := makeHTTPWindowMock("strict-42", "POST", "http://api.internal/orders/42", `{"exact":true}`, base)
+		exC.Spec.HTTPReq.Body = `{"x":1}`
+		exC.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+		poolC = append(poolC, exC)
+		for i := 0; i < 4200; i++ {
+			cm := makeHTTPWindowMock(fmt.Sprintf("sc-%05d", i), "POST", fmt.Sprintf("http://api.internal/orders/%d", 1000+i), `{"coarse":true}`, base.Add(time.Duration(i+1)*time.Millisecond))
+			cm.Spec.HTTPReq.Body = `{"x":2}`
+			cm.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			poolC = append(poolC, cm)
+		}
+		uC, wC := buildPair(t, poolC, base, base.Add(10*time.Millisecond), 128<<10)
+		uOk, _, uPhase, _, _ = httpparser.MatchStrictNoiseForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"x":2}`), uC, uC, nil, true, true)
+		wOk, wStub, wPhase, _, _ = httpparser.MatchStrictNoiseForWindowTest(ctx, "POST", "http://api.internal/orders/42", postHdrs, []byte(`{"x":2}`), wC, wC, nil, true, true)
+		if uOk || wOk || uPhase != wPhase || wPhase != models.MatchPhaseStrict {
+			t.Fatalf("R4-B1c mismatch: unlim=(ok=%v phase=%q) win=(ok=%v stub=%v phase=%q)", uOk, uPhase, wOk, wStub, wPhase)
+		}
+	})
+
+	// R4-B2: Off-heap mocks admitted after prepareOutside() MUST NOT hang in consumeOutside!
+	for _, proven := range []string{"", "1"} {
+		t.Run("R4B2_ConsumeOutside_OffHeapAdmitted/proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			// 2a: Non-giant cohort — resident mock consumed first (populates outsideState),
+			// then off-heap mock admitted via EnsureWindowCohort and consumed via consumeOutside!
+			poolNG := make([]*models.Mock, 0, 122)
+			wkRes := makeHTTPWindowMock("wk-res", "GET", "http://api.internal/v1/wk-res", `{"r":1}`, base)
+			wkRes.TestModeInfo.Consume = models.ConsumeReuse
+			poolNG = append(poolNG, wkRes)
+			for i := 0; i < 120; i++ {
+				poolNG = append(poolNG, makeHTTPWindowMock(fmt.Sprintf("fill-%03d", i), "GET", fmt.Sprintf("http://api.internal/v1/fill/%d", i), `{"f":1}`, base.Add(time.Duration(i+1)*time.Second)))
+			}
+			wkOff := makeHTTPWindowMock("wk-offheap", "GET", "http://api.internal/v1/wk-off", `{"r":2}`, base.Add(150*time.Second))
+			wkOff.TestModeInfo.Consume = models.ConsumeReuse
+			poolNG = append(poolNG, wkOff)
+
+			uNG, wNG := buildPair(t, poolNG, base, base.Add(2*time.Second), 32<<10)
+			uNG.ServeExactWorker([]string{"wk-res", "wk-offheap"})
+			wNG.ServeExactWorker([]string{"wk-res", "wk-offheap"})
+			uNG.ServeExactTest("t1", nil)
+			wNG.ServeExactTest("t1", nil)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, tc := range []struct{ url, want string }{
+				{"http://api.internal/v1/wk-res", "wk-res"},
+				{"http://api.internal/v1/wk-off", "wk-offheap"},
+			} {
+				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", tc.url, getHdrs, nil, uNG, uNG, nil, true, true)
+				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", tc.url, getHdrs, nil, wNG, wNG, nil, true, true)
+				if ctx.Err() != nil {
+					t.Fatalf("R4-B2a infinite retry loop on %s", tc.want)
+				}
+				if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != tc.want || wStub.Name != tc.want {
+					t.Fatalf("R4-B2a %s mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", tc.want, uOk, uStub, uErr, wOk, wStub, wErr)
+				}
+			}
+
+			// 2b: Giant cohort — wk-00000 resident + wk-04199 off-heap (both worker mocks).
+			poolG := make([]*models.Mock, 4200)
+			for i := 0; i < 4200; i++ {
+				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "GET", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+				m.TestModeInfo.Consume = models.ConsumeReuse
+				poolG[i] = m
+			}
+			uG, wG := buildPair(t, poolG, base, base.Add(10*time.Millisecond), 64<<10)
+			uG.ServeExactWorker([]string{"wk-00000", "wk-04199"})
+			wG.ServeExactWorker([]string{"wk-00000", "wk-04199"})
+			uG.ServeExactTest("t1", nil)
+			wG.ServeExactTest("t1", nil)
+
+			for _, want := range []string{"wk-00000", "wk-04199"} {
+				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
+				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
+				if ctx.Err() != nil {
+					t.Fatalf("R4-B2b infinite retry loop on %s", want)
+				}
+				if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != want || wStub.Name != want {
+					t.Fatalf("R4-B2b %s mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", want, uOk, uStub, uErr, wOk, wStub, wErr)
+				}
+			}
+		})
+	}
+
+	// R4-B3: ServeExactPool("p1", ["pl-00000"]) over 4,200 staged mocks MUST exhaust on Call #2 (matching Unlimited)!
+	for _, proven := range []string{"", "1"} {
+		t.Run("R4B3_ServeExactPool_GiantCohort_Exhaustion/proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			pool := make([]*models.Mock, 4200)
+			for i := 0; i < 4200; i++ {
+				pool[i] = makeHTTPWindowMock(fmt.Sprintf("pl-%05d", i), "GET", "http://api.internal/v1/pool-seq", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+			}
+			uMM, wMM := buildPair(t, pool, base, base.Add(10*time.Millisecond), 64<<10)
+			uMM.ServeExactPool("p1", []string{"pl-00000"})
+			wMM.ServeExactPool("p1", []string{"pl-00000"})
+
+			ctx := context.Background()
+			// Call #1: both serve pl-00000.
+			uOk1, uStub1, _, _, uErr1 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, uMM, uMM, nil, true, true)
+			wOk1, wStub1, _, _, wErr1 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, wMM, wMM, nil, true, true)
+			if uErr1 != nil || wErr1 != nil || !uOk1 || !wOk1 || uStub1.Name != "pl-00000" || wStub1.Name != "pl-00000" {
+				t.Fatalf("R4-B3 call 1 mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk1, uStub1, uErr1, wOk1, wStub1, wErr1)
+			}
+			// Call #2: pl-04199 (full[hi-1]) is NOT offered -> BOTH must exhaust with MatchPhaseExhausted!
+			uOk2, uStub2, uPhase2, _, uErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, uMM, uMM, nil, true, true)
+			wOk2, wStub2, wPhase2, _, wErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, wMM, wMM, nil, true, true)
+			if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 || wPhase2 != models.MatchPhaseExhausted {
+				t.Fatalf("R4-B3 call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
+					uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+			}
+		})
+	}
+}

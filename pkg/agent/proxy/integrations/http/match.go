@@ -1354,8 +1354,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					lastDiag = diag
 				}
 			}
-			// Coarse dynamic-ID fallback ONLY after exact-URL found zero match.
-			if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) {
+			// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
+			// matches (matching laxPasses: never fall back after body_mismatch,
+			// strict_noise_reject, or exhausted — R4-B1).
+			if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
+				(lastDiag == nil || lastDiag.phase == models.MatchPhaseSchema) {
 				matched, served, diag, retry, eErr := streamExactBody([]string{coarseWinKey}, true)
 				if eErr != nil {
 					return false, nil, nil, eErr
@@ -1782,23 +1785,18 @@ func (h *HTTP) resolveGiantStrictCursor(ctx context.Context, input *req, live de
 			ofBand(m) && sieve.mayBe(m) && len(strictDiff(ctx, input, live, m, strict)) == 0
 	}
 	if exact {
-		if bg {
-			sv = integrations.SequenceView{Cursor: bcs}
-		} else if sv.Worker != nil && sv.Worker(firstFit) {
-			worker := sv.Worker
-			sv = integrations.SequenceView{Cursor: sv.Between}
-			baseMatch := matchesFit
-			matchesFit = func(m *models.Mock) bool { return worker(m) && baseMatch(m) }
-		}
-		return streamExactSequenceWalk(mockDb, perTestMocks, []string{exactWinKey}, filterStrictChunk, func(ch []*models.Mock) ([]*models.Mock, error) {
-			var out []*models.Mock
-			for _, m := range ch {
-				if matchesFit(m) {
-					out = append(out, m)
+		return streamExactSequenceWalk(mockDb, perTestMocks, []string{exactWinKey}, filterStrictChunk,
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				var out []*models.Mock
+				for _, m := range ch {
+					if m != nil && m.Spec.HTTPReq != nil && isOpenAtStop(m) == isOpenAtStop(firstFit) && !hasVariables(m) && matchesFit(m) {
+						out = append(out, m)
+					}
 				}
-			}
-			return out, nil
-		}, sv, firstFit)
+				return out, nil
+			},
+			func(ch []*models.Mock) ([]*models.Mock, error) { return ch, nil },
+			sv, bcs, bg, firstFit)
 	}
 	var (
 		firstInOrder *models.Mock
@@ -1877,18 +1875,25 @@ func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *mode
 	}
 	if exact {
 		_, bcs, bg, ofBand := statefulBand(best, []*models.Mock{best}, own, mockDb, cs)
-		extra := ofBand
-		if bg {
-			sv = integrations.SequenceView{Cursor: bcs}
-		} else if sv.Worker != nil && sv.Worker(best) {
-			worker := sv.Worker
-			sv = integrations.SequenceView{Cursor: sv.Between}
-			baseExtra := extra
-			extra = func(m *models.Mock) bool { return worker(m) && baseExtra(m) }
-		}
-		return streamExactSequenceWalk(mockDb, perTestMocks, streamKeys, filterChunk, func(ch []*models.Mock) ([]*models.Mock, error) {
-			return selectChunk(ch, extra)
-		}, sv, best)
+		variables := provenswitch.On()
+		return streamExactSequenceWalk(mockDb, perTestMocks, streamKeys, filterChunk,
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				var out []*models.Mock
+				for _, m := range ch {
+					if m != nil && m.Spec.HTTPReq != nil && isOpenAtStop(m) == isOpenAtStop(best) &&
+						sameCursorRequest(m, best) && inBand(m) && ofBand(m) && (!variables || !hasVariables(m)) {
+						out = append(out, m)
+					}
+				}
+				return out, nil
+			},
+			func(ch []*models.Mock) ([]*models.Mock, error) {
+				if len(ch) == 0 {
+					return nil, nil
+				}
+				return h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			},
+			sv, bcs, bg, best)
 	}
 	curVal := cs.MockCursorIndex(key, math.MaxInt)
 	if curVal < 0 {
@@ -1941,58 +1946,203 @@ func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *mode
 	return lastMatch, nil, nil, nil
 }
 
-// streamExactSequenceWalk performs an O(1)-RAM SequenceView.Span + servedKey
-// walk over a giant HTTP cohort in recordedBefore order.
-func streamExactSequenceWalk(mockDb integrations.MockMemDb, perTestMocks []*models.Mock, keys []string, filterChunk func([]*models.Mock) []*models.Mock, selectChunk func([]*models.Mock) ([]*models.Mock, error), sv integrations.SequenceView, fallback *models.Mock) (*models.Mock, func(), *answeredSequence, error) {
+// streamExactSequenceWalk performs an O(1)-RAM bandWalk + stagedGroup +
+// SequenceView.Span + servedWalk over a giant HTTP cohort in recordedBefore
+// order (R4-B3):
+//   - Mirrors bandWalk's declaredMember (anyOf(live, sv.Declared) -> sv.Offers)
+//     and worker-scope rule (allOf(live, sv.Worker) -> sv.Between + sv.Worker);
+//   - Streams ALL staged recordings (spent or unoffered included) via
+//     mergeHTTPGiantStagedByReqTime so Span [lo, hi) is fixed by every staged
+//     member of the call, while testing liveness per member;
+//   - Saturates on full[hi-1] ONLY when full[hi-1] is live; otherwise returns
+//     *answeredSequence (MatchPhaseExhausted), matching servedWalk byte for byte.
+func streamExactSequenceWalk(
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	keys []string,
+	filterChunk func([]*models.Mock) []*models.Mock,
+	selectStaged func([]*models.Mock) ([]*models.Mock, error),
+	selectLive func([]*models.Mock) ([]*models.Mock, error),
+	sv integrations.SequenceView,
+	bcs integrations.MockCursor,
+	bg bool,
+	fallback *models.Mock,
+) (*models.Mock, func(), *answeredSequence, error) {
+	// Pre-index live per-test mocks (which come from exactView.unanswered(),
+	// not from exactView.shows/FilterWindowChunk).
+	perTestLive := make(map[string]*models.Mock, len(perTestMocks))
+	for _, m := range filterChunk(perTestMocks) {
+		if m != nil && m.Name != "" {
+			perTestLive[m.Name] = m
+		}
+	}
+	chunkFilter, hasChunkFilter := mockDb.(integrations.WindowChunkFilter)
+
+	// Step 1: When sv.Declared or sv.Worker is active, inspect the live band in
+	// O(1) RAM to mirror bandWalk's anyOf(live, sv.Declared) and allOf(live, sv.Worker).
+	var memberNarrow func(*models.Mock) bool
+	if (sv.Declared != nil && sv.Offers != nil) || (!bg && sv.Worker != nil) {
+		hasDeclared := false
+		allWorker := true
+		liveCount := 0
+		var probeErr error
+		if err := mergeHTTPGiantByReqTime(mockDb, perTestMocks, keys, 2048, func(raw []*models.Mock) bool {
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			mems, mErr := selectStaged(ch)
+			if mErr != nil {
+				probeErr = mErr
+				return false
+			}
+			liveMems, lErr := selectLive(mems)
+			if lErr != nil {
+				probeErr = lErr
+				return false
+			}
+			for _, m := range liveMems {
+				liveCount++
+				if sv.Declared != nil && sv.Declared(m) {
+					hasDeclared = true
+				}
+				if sv.Worker != nil && !sv.Worker(m) {
+					allWorker = false
+				}
+			}
+			if !allWorker && (sv.Declared == nil || hasDeclared) {
+				return false
+			}
+			return true
+		}); err != nil {
+			return nil, nil, nil, err
+		}
+		if probeErr != nil {
+			return nil, nil, nil, probeErr
+		}
+		if sv.Declared != nil && sv.Offers != nil && hasDeclared {
+			offers := sv.Offers
+			memberNarrow = offers
+		}
+		if bg {
+			sv = integrations.SequenceView{Cursor: bcs}
+		} else if sv.Worker != nil && liveCount > 0 && allWorker {
+			worker := sv.Worker
+			sv = integrations.SequenceView{Cursor: sv.Between}
+			prev := memberNarrow
+			if prev == nil {
+				memberNarrow = worker
+			} else {
+				memberNarrow = func(m *models.Mock) bool { return worker(m) && prev(m) }
+			}
+		}
+	} else if bg {
+		sv = integrations.SequenceView{Cursor: bcs}
+	}
+
+	// Step 2: Walk ALL staged members (live, spent, and unoffered) in exact
+	// recordedBefore order, computing Span [lo, hi) over full and picking the
+	// first live unserved member in [lo, hi), else saturating on full[hi-1]
+	// iff full[hi-1] is live, else returning *answeredSequence.
 	windowed := sv.Test != "" && !sv.Start.IsZero()
 	var (
-		firstOverall          *models.Mock
-		lastBeforeStart       *models.Mock
-		inWindowFound         bool
-		firstUnservedInWindow *models.Mock
-		commitUnserved        func()
-		lastInWindow          *models.Mock
-		streamErr             error
+		firstFull          *models.Mock
+		firstFullLive      *models.Mock
+		lastBeforeFull     *models.Mock
+		lastBeforeFullLive *models.Mock
+		spanCount          int
+		firstInSpan        *models.Mock
+		lastInSpan         *models.Mock
+		lastInSpanLive     *models.Mock
+		picked             *models.Mock
+		commitPicked       func()
+		streamErr          error
 	)
-	if err := mergeHTTPGiantByReqTime(mockDb, perTestMocks, keys, 2048, func(raw []*models.Mock) bool {
-		ch := filterChunk(raw)
-		if len(ch) == 0 {
-			return true
-		}
-		sm, sErr := selectChunk(ch)
-		if sErr != nil {
-			streamErr = sErr
+	if err := mergeHTTPGiantStagedByReqTime(mockDb, perTestMocks, keys, 2048, func(raw []*models.Mock) bool {
+		mems, mErr := selectStaged(raw)
+		if mErr != nil {
+			streamErr = mErr
 			return false
 		}
-		for _, m := range sm {
-			if firstOverall == nil {
-				firstOverall = m
+		if memberNarrow != nil && len(mems) > 0 {
+			narrowed := mems[:0]
+			for _, m := range mems {
+				if memberNarrow(m) {
+					narrowed = append(narrowed, m)
+				}
+			}
+			mems = narrowed
+		}
+		if len(mems) == 0 {
+			return true
+		}
+
+		// Determine which members in this chunk are currently LIVE (offered + unspent).
+		liveByName := make(map[string]*models.Mock, len(mems))
+		var nonPT []*models.Mock
+		for _, m := range mems {
+			if lm, ok := perTestLive[m.Name]; ok {
+				liveByName[m.Name] = lm
+			} else {
+				nonPT = append(nonPT, m)
+			}
+		}
+		if len(nonPT) > 0 {
+			if hasChunkFilter {
+				nonPT = chunkFilter.FilterWindowChunk(nonPT)
+			}
+			if len(nonPT) > 0 {
+				nonPT = filterChunk(nonPT)
+			}
+			if len(nonPT) > 0 {
+				var lErr error
+				nonPT, lErr = selectLive(nonPT)
+				if lErr != nil {
+					streamErr = lErr
+					return false
+				}
+				for _, lm := range nonPT {
+					liveByName[lm.Name] = lm
+				}
+			}
+		}
+
+		for _, m := range mems {
+			lm := liveByName[m.Name]
+			if firstFull == nil {
+				firstFull = m
+				firstFullLive = lm
 			}
 			if windowed {
 				ts := m.Spec.ReqTimestampMock
 				if ts.Before(sv.Start) {
-					lastBeforeStart = m
+					lastBeforeFull = m
+					lastBeforeFullLive = lm
 					continue
 				}
 				if !sv.End.IsZero() && ts.After(sv.End) {
 					return false
 				}
 			}
-			inWindowFound = true
-			lastInWindow = m
-			if firstUnservedInWindow == nil {
+			if spanCount == 0 {
+				firstInSpan = m
+			}
+			spanCount++
+			lastInSpan = m
+			lastInSpanLive = lm
+			if picked == nil && lm != nil {
 				if sv.Cursor == nil {
-					firstUnservedInWindow = m
+					picked = lm
 					return false
 				}
-				key := servedKey(m)
+				key := servedKey(lm)
 				switch idx := sv.Cursor.MockCursorIndex(key, 2); {
 				case idx < 0:
-					firstUnservedInWindow = m
+					picked = lm
 					return false
 				case idx == 0:
-					firstUnservedInWindow = m
-					commitUnserved = func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }
+					picked = lm
+					commitPicked = func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }
 					return false
 				}
 			}
@@ -2004,24 +2154,50 @@ func streamExactSequenceWalk(mockDb integrations.MockMemDb, perTestMocks []*mode
 	if streamErr != nil {
 		return nil, nil, nil, streamErr
 	}
-	if firstUnservedInWindow != nil {
-		return firstUnservedInWindow, commitUnserved, nil, nil
+	if picked != nil {
+		return picked, commitPicked, nil, nil
 	}
-	if inWindowFound && lastInWindow != nil {
-		return lastInWindow, nil, nil, nil
+
+	var (
+		held       int
+		loMock     *models.Mock
+		hiLast     *models.Mock
+		hiLastLive *models.Mock
+	)
+	if spanCount > 0 {
+		held = spanCount
+		loMock = firstInSpan
+		hiLast = lastInSpan
+		hiLastLive = lastInSpanLive
+	} else if lastBeforeFull != nil {
+		held = 1
+		loMock = lastBeforeFull
+		hiLast = lastBeforeFull
+		hiLastLive = lastBeforeFullLive
+	} else if firstFull != nil {
+		held = 1
+		loMock = firstFull
+		hiLast = firstFull
+		hiLastLive = firstFullLive
 	}
-	fb := lastBeforeStart
-	if fb == nil {
-		fb = firstOverall
-	}
-	if fb != nil {
-		if sv.Cursor != nil {
-			key := servedKey(fb)
+	if hiLastLive != nil {
+		if spanCount == 0 && sv.Cursor != nil {
+			key := servedKey(hiLastLive)
 			if sv.Cursor.MockCursorIndex(key, 2) == 0 {
-				return fb, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil, nil
+				return hiLastLive, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil, nil
 			}
 		}
-		return fb, nil, nil, nil
+		return hiLastLive, nil, nil, nil
+	}
+	if held > 0 || fallback == nil {
+		a := &answeredSequence{test: sv.Test, held: held}
+		if held > 0 && hiLast != nil {
+			a.last, a.lastMock = hiLast.Name, hiLast
+			w := sv.Test != "" && !sv.Start.IsZero() && !loMock.Spec.ReqTimestampMock.Before(sv.Start)
+			a.inWindow = w && (sv.End.IsZero() || !loMock.Spec.ReqTimestampMock.After(sv.End))
+			a.after = w && !a.inWindow
+		}
+		return nil, nil, a, nil
 	}
 	return fallback, nil, nil, nil
 }

@@ -300,3 +300,104 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 	}
 	return nil
 }
+
+// mergeHTTPGiantStagedByReqTime streams ALL staged HTTP mocks for a giant
+// cohort (perTest, startup, resident session, stagedOf(mockDb) including spent
+// or unoffered resident mocks, and raw unfiltered off-heap staged mocks via
+// StreamWindowOffHeapCohortStaged) in exact record order (recordedBefore) for
+// exact-serving stateful sequence walks (R4-B3).
+func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	startup, err := mockDb.GetStartupMocks()
+	if err != nil {
+		return err
+	}
+	resSession, err := mockDb.GetSessionScopedMocks()
+	if err != nil {
+		return err
+	}
+	stagedRes := stagedOf(mockDb)
+
+	seenInMem := make(map[string]struct{}, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+	inMem := make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+	addInMem := func(list []*models.Mock) {
+		for _, m := range list {
+			if m == nil || m.Kind != models.HTTP {
+				continue
+			}
+			if m.Name != "" {
+				if _, dup := seenInMem[m.Name]; dup {
+					continue
+				}
+				seenInMem[m.Name] = struct{}{}
+			}
+			inMem = append(inMem, m)
+		}
+	}
+	addInMem(perTest)
+	addInMem(startup)
+	addInMem(resSession)
+	addInMem(stagedRes)
+	sort.SliceStable(inMem, func(i, j int) bool {
+		return recordedBefore(inMem[i], inMem[j])
+	})
+
+	buf := make([]*models.Mock, 0, chunkSize)
+	stopped := false
+	flush := func() bool {
+		if len(buf) == 0 {
+			return true
+		}
+		ok := visit(buf)
+		buf = buf[:0]
+		if !ok {
+			stopped = true
+		}
+		return ok
+	}
+	push := func(m *models.Mock) bool {
+		if m == nil {
+			return true
+		}
+		buf = append(buf, m)
+		if len(buf) >= chunkSize {
+			return flush()
+		}
+		return true
+	}
+
+	ri := 0
+	if err := integrations.StreamWindowOffHeapCohortStaged(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+		for _, om := range offChunk {
+			if om != nil && om.Name != "" {
+				if _, dup := seenInMem[om.Name]; dup {
+					continue
+				}
+			}
+			for ri < len(inMem) && !recordedBefore(om, inMem[ri]) {
+				if !push(inMem[ri]) {
+					return false
+				}
+				ri++
+			}
+			if !push(om) {
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	for !stopped && ri < len(inMem) {
+		if !push(inMem[ri]) {
+			break
+		}
+		ri++
+	}
+	if !stopped {
+		flush()
+	}
+	return nil
+}

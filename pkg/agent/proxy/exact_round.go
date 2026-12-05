@@ -458,7 +458,7 @@ func (m *MockManager) restoreLocked(names []string) {
 // spend for the staging is checked against), or mk.
 func (m *MockManager) stagedRecording(mk *models.Mock) *models.Mock {
 	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if r := st.staged[mk.Name]; r != nil {
+		if r := st.lookupStaged(mk.Name); r != nil {
 			return r
 		}
 	}

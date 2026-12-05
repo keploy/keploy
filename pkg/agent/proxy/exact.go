@@ -762,6 +762,11 @@ type outsideState struct {
 	// staged is, by name, every staged recording of the staging, read under
 	// the staging lock: a consume is checked against it.
 	staged map[string]*models.Mock
+	// admitted holds mocks dynamically admitted into m.unfiltered by
+	// UnfilteredWindow after prepareOutside ran in this staging epoch (R4-B2),
+	// so st.staged stays immutable/race-free while consumeOutside, consumeBetween,
+	// isMessageDelivery, and stagedRecording recognize newly admitted mocks.
+	admitted sync.Map
 	// spent holds the names consumed: the first consume of one wins.
 	spent sync.Map
 	// inTests holds the names of the worker scope's recordings consumed in
@@ -825,6 +830,67 @@ func (o *outsideAnswers) trailUsed(name string, epoch uint64) bool {
 	return used
 }
 
+func (st *outsideState) lookupStaged(name string) *models.Mock {
+	if st == nil {
+		return nil
+	}
+	if mk := st.staged[name]; mk != nil {
+		return mk
+	}
+	if v, ok := st.admitted.Load(name); ok {
+		return v.(*models.Mock)
+	}
+	return nil
+}
+
+// noteWindowAdmitted registers mocks inserted into m.unfiltered by
+// UnfilteredWindow (Slide, EnsureCohort, PinKind, AdmitServedMock) into the
+// current staging epoch's outsideState so consumeOutside, consumeBetween,
+// isMessageDelivery, and stagedRecording recognize them without mutating
+// st.staged or acquiring round.mu/swapMu (R4-B2).
+func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return
+	}
+	for _, e := range entries {
+		if e.mk == nil || e.mk.Name == "" {
+			continue
+		}
+		if st.staged[e.mk.Name] == nil {
+			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+		}
+	}
+}
+
+// resolveOutsideStaged looks up mk in st.staged or st.admitted, and on a miss
+// while an UnfilteredWindow is active (e.g. a concurrent prepareOutside race
+// or transient giant-cohort stream before noteWindowAdmitted), verifies
+// (GlobalIdx, Name, Kind, ReqTsNano) against the window's immutable DiskMocks
+// index (leaf lock d.mu only; zero round.mu/swapMu/w.mu interaction) and caches
+// it in st.admitted (R4-B2).
+func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *models.Mock {
+	if staged := st.lookupStaged(mk.Name); staged != nil {
+		return staged
+	}
+	w := m.activeUnfilteredWindow()
+	if w == nil || w.store == nil || mk == nil || mk.Name == "" || mk.TestModeInfo.ID < 0 {
+		return nil
+	}
+	meta, ok, err := w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
+		return nil
+	}
+	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
+		return nil
+	}
+	actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+	return actual.(*models.Mock)
+}
+
 // isMessageDelivery reports whether the staged recording named name in epoch
 // is a broker message delivery (models.IsMessageDelivery), which answers at
 // most one call in the staging wherever its call lands unless a declared
@@ -834,7 +900,7 @@ func (o *outsideAnswers) isMessageDelivery(name string, epoch uint64) bool {
 	if st == nil || st.epoch != epoch {
 		return false
 	}
-	return models.IsMessageDelivery(st.staged[name])
+	return models.IsMessageDelivery(st.lookupStaged(name))
 }
 
 // isTrail reports whether name is, in trails (the manager's poolTrails), a
@@ -960,7 +1026,7 @@ func (m *MockManager) consumeOutside(mk *models.Mock, inTest bool) exactVerdict 
 	if st == nil || st.epoch != m.stagingEpoch.Load() {
 		return exactRefused
 	}
-	staged := st.staged[mk.Name]
+	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
 		return exactRefused
@@ -1008,7 +1074,7 @@ func (m *MockManager) consumeBetween(mk *models.Mock) (verdict exactVerdict, fir
 	if st == nil || st.epoch != m.stagingEpoch.Load() {
 		return exactRefused, false
 	}
-	staged := st.staged[mk.Name]
+	staged := m.resolveOutsideStaged(st, mk)
 	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
 		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
 		return exactRefused, false
