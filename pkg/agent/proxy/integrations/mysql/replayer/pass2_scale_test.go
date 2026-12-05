@@ -482,4 +482,62 @@ func TestPass2Window_Differential_1MiB_Vs_Unlimited_MultiProtocol_And_GiantCohor
 	if wAdmit > 2 {
 		t.Fatalf("Nit-3 violation: 5k MySQL giant cohort admitted %d mocks (expected <= 1 winner)", wAdmit)
 	}
+
+	// Verify R2 Blocker 3: a startup MySQL mock strictly precedes off-heap giant
+	// session mocks in BOTH Unlimited and 1 MiB windowed modes!
+	runWithStartup := func(windowed bool) string {
+		mocks := buildMocks()
+		stMock := makeScaleMySQLMock("startup-my-0", hotSQL, base.Add(-10*time.Second))
+		stMock.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		if windowed {
+			disk, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 256<<10)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			defer func() { _ = disk.Close() }()
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range mocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+			}
+			disk.Finalize()
+			win, err := proxyPkg.NewUnfilteredWindow(disk, 1<<20, nil, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewUnfilteredWindow: %v", err)
+			}
+			mm.SetUnfilteredWindow(win)
+			mm.SetMocksWithWindow([]*models.Mock{stMock}, nil, models.BaseTime, base.Add(2*time.Hour))
+			endWin := base.Add(9900 * time.Millisecond)
+			mm.SetFilteredMocksWithMappingWindow([]*models.Mock{stMock}, nil, endWin, endWin.Add(50*time.Millisecond))
+		} else {
+			mm.SetMocksWithWindow([]*models.Mock{stMock}, mocks, models.BaseTime, base.Add(2*time.Hour))
+			endWin := base.Add(9900 * time.Millisecond)
+			mm.SetMocksWithWindow([]*models.Mock{stMock}, mocks, endWin, endWin.Add(50*time.Millisecond))
+		}
+		endWin := base.Add(9900 * time.Millisecond)
+		mm.SetCurrentTestWindow(endWin, endWin.Add(50*time.Millisecond))
+		ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+		dctx := &wire.DecodeContext{}
+		q := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Query: hotSQL},
+			},
+		}
+		resp, ok, miss, mErr := mysqlreplayer.MatchCommandForTest(ctx, zap.NewNop(), q, mm, dctx, nil, false)
+		if mErr != nil || !ok || resp == nil {
+			t.Fatalf("windowed=%v startup+giant MySQL failed: ok=%v miss=%s err=%v", windowed, ok, miss, mErr)
+		}
+		return resp.Payload
+	}
+	uSt := runWithStartup(false)
+	wSt := runWithStartup(true)
+	if uSt != wSt || wSt != "startup-my-0" {
+		t.Fatalf("R2 Blocker 3 startup-before-giant mismatch: unlim=%q win=%q (want startup-my-0)", uSt, wSt)
+	}
 }

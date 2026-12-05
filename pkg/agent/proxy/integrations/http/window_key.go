@@ -84,73 +84,6 @@ func (h *HTTP) ensureHTTPWindowCohort(_ context.Context, mockDb integrations.Moc
 	return keys, nil
 }
 
-// giantChunkMockDb is a lightweight transient MockMemDb wrapper used ONLY when
-// an HTTP cohort exceeds giantCohortThreshold (>4096 mocks). It presents one
-// canonical-order chunk of resident+off-heap unfiltered mocks at a time while
-// delegating all writes/consumes to inner (calling AdmitWindowMock on the
-// single winning mock first so only the served winner enters resident trees).
-type giantChunkMockDb struct {
-	integrations.MockMemDb
-	chunk []*models.Mock
-}
-
-func (g *giantChunkMockDb) BaseMockDb() integrations.MockMemDb { return g.MockMemDb }
-
-func (g *giantChunkMockDb) GetUnFilteredMocks() ([]*models.Mock, error) {
-	return g.chunk, nil
-}
-
-func (g *giantChunkMockDb) GetSessionMocks() ([]*models.Mock, error) {
-	return g.chunk, nil
-}
-
-func (g *giantChunkMockDb) GetUnFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
-	if kind == models.HTTP {
-		return g.chunk, nil
-	}
-	return nil, nil
-}
-
-func (g *giantChunkMockDb) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) bool {
-	_ = integrations.AdmitWindowMock(g.MockMemDb, old)
-	return g.MockMemDb.UpdateUnFilteredMock(old, new)
-}
-
-func (g *giantChunkMockDb) DeleteUnFilteredMock(mock models.Mock) bool {
-	_ = integrations.AdmitWindowMock(g.MockMemDb, &mock)
-	return g.MockMemDb.DeleteUnFilteredMock(mock)
-}
-
-// Implement WindowBackstop on giantChunkMockDb with HasDeferredGiantCohort=false
-// and EnsureWindowCohort=nil so matchCascade evaluates the transient chunk
-// directly without re-entering giant-cohort streaming.
-func (g *giantChunkMockDb) BeginWindowCall() func() { return func() {} }
-func (g *giantChunkMockDb) EnsureWindowCohort(models.Kind, ...string) error {
-	return nil
-}
-func (g *giantChunkMockDb) HasDeferredGiantCohort(models.Kind, ...string) bool {
-	return false
-}
-func (g *giantChunkMockDb) StreamWindowOffHeapCohort(models.Kind, []string, int, func([]*models.Mock) bool) error {
-	return nil
-}
-func (g *giantChunkMockDb) AdmitWindowMock(mk *models.Mock) error {
-	return integrations.AdmitWindowMock(g.MockMemDb, mk)
-}
-func (g *giantChunkMockDb) WindowKindActive(models.Kind) bool { return false }
-func (g *giantChunkMockDb) WindowMissAnnotation(kind models.Kind) string {
-	return integrations.WindowMissAnnotation(g.MockMemDb, kind)
-}
-func (g *giantChunkMockDb) WindowTotalByKind(kind models.Kind) int {
-	return integrations.WindowTotalByKind(g.MockMemDb, kind)
-}
-func (g *giantChunkMockDb) WindowGlobalPoolMeta(kind models.Kind) any {
-	return integrations.WindowGlobalPoolMeta(g.MockMemDb, kind)
-}
-func (g *giantChunkMockDb) PinWindowKind(kind models.Kind, reason string) error {
-	return integrations.PinWindowKind(g.MockMemDb, kind, reason)
-}
-
 func mockOrderLess(a, b *models.Mock) bool {
 	if a == nil || b == nil {
 		return a != nil
@@ -161,35 +94,28 @@ func mockOrderLess(a, b *models.Mock) bool {
 	return a.TestModeInfo.ID < b.TestModeInfo.ID
 }
 
-// mergeHTTPGiantChunks merges resident HTTP unfiltered mocks with streamed
-// off-heap giant-cohort chunks in exact canonical (SortOrder, ID) order,
-// delivering bounded slices of size <= chunkSize to visit.
-func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+// mergeHTTPGiantChunks yields bounded canonical chunks (size <= chunkSize) for
+// a giant HTTP cohort (>4096) in exact MockManager tier order without wrapping
+// mockDb:
+//  1. perTest mocks (if supplied by the caller);
+//  2. startup mocks (GetStartupMocks — strictly ahead of session mocks, never
+//     interleaved with m.unfiltered's independent SortOrder space);
+//  3. two-pointer merge of resident session mocks (GetSessionScopedMocks) and
+//     off-heap giant-cohort mocks (StreamWindowOffHeapCohort, filtered through
+//     WindowChunkFilter) in exact canonical (SortOrder, ID) order.
+func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	var resident []*models.Mock
-	if bk, ok := mockDb.(interface {
-		GetUnFilteredMocksByKind(models.Kind) ([]*models.Mock, error)
-	}); ok {
-		res, err := bk.GetUnFilteredMocksByKind(models.HTTP)
-		if err != nil {
-			return err
-		}
-		resident = res
-	} else {
-		res, err := mockDb.GetUnFilteredMocks()
-		if err != nil {
-			return err
-		}
-		for _, m := range res {
-			if m != nil && m.Kind == models.HTTP {
-				resident = append(resident, m)
-			}
-		}
+	startup, err := mockDb.GetStartupMocks()
+	if err != nil {
+		return err
+	}
+	resSession, err := mockDb.GetSessionScopedMocks()
+	if err != nil {
+		return err
 	}
 
-	ri := 0
 	buf := make([]*models.Mock, 0, chunkSize)
 	stopped := false
 	flush := func() bool {
@@ -214,13 +140,45 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, keys []string, chunkSiz
 		return true
 	}
 
+	for _, m := range perTest {
+		if !push(m) {
+			return nil
+		}
+	}
+	seenStartup := make(map[*models.Mock]struct{}, len(startup))
+	for _, m := range startup {
+		if m == nil {
+			continue
+		}
+		seenStartup[m] = struct{}{}
+		if !push(m) {
+			return nil
+		}
+	}
+
+	// Filter resident session mocks to HTTP only (preserving canonical tree order).
+	resHTTP := make([]*models.Mock, 0, len(resSession))
+	for _, m := range resSession {
+		if m == nil || m.Kind != models.HTTP {
+			continue
+		}
+		if _, dup := seenStartup[m]; dup {
+			continue
+		}
+		resHTTP = append(resHTTP, m)
+	}
+
+	ri := 0
 	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
 		for _, om := range offChunk {
-			for ri < len(resident) && mockOrderLess(resident[ri], om) {
-				if !push(resident[ri]) {
+			for ri < len(resHTTP) && mockOrderLess(resHTTP[ri], om) {
+				if !push(resHTTP[ri]) {
 					return false
 				}
 				ri++
+			}
+			if _, dup := seenStartup[om]; dup {
+				continue
 			}
 			if !push(om) {
 				return false
@@ -230,8 +188,8 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, keys []string, chunkSiz
 	}); err != nil {
 		return err
 	}
-	for !stopped && ri < len(resident) {
-		if !push(resident[ri]) {
+	for !stopped && ri < len(resHTTP) {
+		if !push(resHTTP[ri]) {
 			break
 		}
 		ri++

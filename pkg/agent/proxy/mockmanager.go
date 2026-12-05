@@ -1260,11 +1260,20 @@ func (m *MockManager) statelessMocks(kind models.Kind, key string) (filtered, un
 		m.treesMu.RUnlock()
 		if dnsWin != nil && dnsWin.HasDeferredGiantCohort(models.DNS, dnsWinKey) {
 			var offDNS []*models.Mock
-			_ = dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 256, func(chunk []*models.Mock) bool {
-				offDNS = append(offDNS, chunk...)
-				// DNS mocks are stateless answers; one canonical chunk suffices
-				// when a single hostname has >4096 recordings.
-				return len(offDNS) < 256
+			seenQtypes := make(map[uint16]int)
+			_ = dnsWin.StreamOffHeapCohort(m, models.DNS, []string{dnsWinKey}, 512, func(chunk []*models.Mock) bool {
+				for _, mk := range chunk {
+					if mk == nil || mk.Spec.DNSReq == nil {
+						continue
+					}
+					// Keep up to 16 canonical answers per qtype (A, AAAA, SRV, ...)
+					// so a giant cohort of A records never truncates an off-heap AAAA record.
+					if seenQtypes[mk.Spec.DNSReq.Qtype] < 16 {
+						seenQtypes[mk.Spec.DNSReq.Qtype]++
+						offDNS = append(offDNS, mk)
+					}
+				}
+				return true
 			})
 			if len(offDNS) > 0 {
 				unfiltered = mergeCanonicalMocks(unfiltered, offDNS)

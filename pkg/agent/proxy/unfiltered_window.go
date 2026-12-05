@@ -903,7 +903,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if !alive {
 			continue
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
+		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, !canEvict)
 		if !ok {
 			continue
 		}
@@ -975,7 +975,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				continue
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
+		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, !canEvict)
 		if !ok {
 			continue
 		}
@@ -1144,7 +1144,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 // under any of keys is resident in m's unfiltered trees before the matcher runs.
 // Mid-test ONLY grows the resident set (never evicts, R3-3).
 func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ...string) error {
-	if len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
+	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
 	w.mu.Lock()
@@ -1346,7 +1346,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 // chunkSize as transient matcher input (never inserted into m.unfiltered) when
 // EnsureCohort deferred a giant cohort (> giantCohortThreshold).
 func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	if len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
+	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
 	if chunkSize <= 0 {
@@ -1440,11 +1440,17 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 // giant-cohort chunk) into m.unfiltered and m.unfilteredByKind[mk.Kind] so
 // consume/update/overlay tracking works identically to normal resident mocks.
 func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error {
-	if mk == nil {
+	if !w.published.Load() || mk == nil {
 		return nil
 	}
 	g := mk.TestModeInfo.ID
 	if g < 0 || g >= w.totalCount {
+		return nil
+	}
+	// Guard against tier-local ID collisions from m.filtered / m.startup mocks:
+	// admit ONLY if (g, Name, Kind) matches the canonical off-heap entry at g.
+	meta, ok, err := w.store.LookupEntryMetaAt(g)
+	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
 		return nil
 	}
 	ug := uint32(g)

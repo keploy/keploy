@@ -904,7 +904,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// pass has read the per-test and connection tiers, they are kept in
 	// perTestTier / connectionTier (tiersRead) and only the session tier is
 	// read again.
-	var pool, perTestTier, sessionTier, connectionTier, windowCandidates []*models.Mock
+	var pool, perTestTier, startupTier, resSessionTier, connectionTier, windowCandidates []*models.Mock
 	tiersRead := false
 
 	// fetchTiers reads the three pools the scan merges. sessionOf is the
@@ -1014,7 +1014,16 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return err
 		}
 		tiersRead = true // recordedQuery reads these tiers, not a second snapshot
-		sessionTier = sessionMocks
+		if giantMySQL {
+			if st, sErr := mockDb.GetStartupMocks(); sErr == nil {
+				startupTier = st
+			}
+			if rs, rErr := mockDb.GetSessionScopedMocks(); rErr == nil {
+				resSessionTier = rs
+			} else {
+				resSessionTier = sessionMocks
+			}
+		}
 		pool = merge(perTestTier, sessionMocks, connectionTier)
 		// An empty pool is no error: it is loaded (non-nil, so never read
 		// again for this command), the scan below finds no candidate, and the
@@ -1196,6 +1205,19 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						return
 					}
 				}
+				// Yield ALL startup mocks strictly before session mocks (exact
+				// parity with MockManager.GetSessionMocks, never interleaving
+				// startup's independent SortOrder space with m.unfiltered).
+				seenStartup := make(map[*models.Mock]struct{}, len(startupTier))
+				for _, mk := range startupTier {
+					if mk == nil {
+						continue
+					}
+					seenStartup[mk] = struct{}{}
+					if !yield(mk) {
+						return
+					}
+				}
 				si := 0
 				stopped := false
 				orderLess := func(a, b *models.Mock) bool {
@@ -1209,12 +1231,19 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
 					for _, om := range chunk {
-						for si < len(sessionTier) && orderLess(sessionTier[si], om) {
-							if !yield(sessionTier[si]) {
+						for si < len(resSessionTier) && orderLess(resSessionTier[si], om) {
+							rm := resSessionTier[si]
+							si++
+							if _, dup := seenStartup[rm]; dup {
+								continue
+							}
+							if !yield(rm) {
 								stopped = true
 								return false
 							}
-							si++
+						}
+						if _, dup := seenStartup[om]; dup {
+							continue
 						}
 						if !yield(om) {
 							stopped = true
@@ -1229,8 +1258,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if stopped {
 					return
 				}
-				for ; si < len(sessionTier); si++ {
-					if !yield(sessionTier[si]) {
+				for ; si < len(resSessionTier); si++ {
+					rm := resSessionTier[si]
+					if _, dup := seenStartup[rm]; dup {
+						continue
+					}
+					if !yield(rm) {
 						return
 					}
 				}

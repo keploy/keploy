@@ -613,41 +613,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	if err != nil {
 		return false, nil, nil, err
 	}
-	// Nit-3 giant-cohort streaming: when any HTTP cohort for input exceeds
-	// giantCohortThreshold (>4096), stream resident+off-heap mocks in exact
-	// canonical (SortOrder, ID) chunks so earlier off-heap twins precede later
-	// in-band twins and ONLY the single served winner is admitted.
-	if len(httpWinKeys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, httpWinKeys...) {
-		var (
-			matched  bool
-			served   *models.Mock
-			lastDiag *matchDiag
-			matchErr error
-		)
-		if sErr := mergeHTTPGiantChunks(mockDb, httpWinKeys, 2048, func(chunk []*models.Mock) bool {
-			cdb := &giantChunkMockDb{MockMemDb: mockDb, chunk: chunk}
-			ok, mk, diag, cErr := h.matchCascade(ctx, how, input, cdb, nil, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
-			if cErr != nil {
-				matchErr = cErr
-				return false
-			}
-			if ok && mk != nil {
-				matched = true
-				served = mk
-				return false
-			}
-			if diag != nil {
-				lastDiag = diag
-			}
-			return true
-		}); sErr != nil {
-			return false, nil, nil, sErr
-		}
-		if matchErr != nil {
-			return false, nil, nil, matchErr
-		}
-		return matched, served, lastDiag, nil
+	var exactWinKey, coarseWinKey string
+	if len(httpWinKeys) > 0 {
+		exactWinKey = httpWinKeys[0]
+		coarseWinKey = httpWinKeys[len(httpWinKeys)-1]
 	}
+	exactGiant := exactWinKey != "" && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, exactWinKey)
+	coarseGiant := coarseWinKey != "" && coarseWinKey != exactWinKey && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, coarseWinKey)
+	giantHTTP := exactGiant || coarseGiant
 
 	// Mock-noise engine for this match, built from HTTP's own adapter so it is
 	// ALWAYS present. keploy.yml request-body patterns (PatternDrift) are a user
@@ -700,7 +673,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// it, as from the read below (strictIndexed); a miss, and a call a
 		// recording with variables answers but cannot serve (an answered
 		// stateful walk, a refused render or bind), reads the store.
-		if !openOnly && provenswitch.On() && base != nil && !reread {
+		if !openOnly && !exactGiant && provenswitch.On() && base != nil && !reread {
 			served, retry, err := h.strictIndexed(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 			if err != nil {
 				return false, nil, nil, err
@@ -718,7 +691,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool.
-		if !openOnly {
+		if !openOnly && !exactGiant {
 			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
 			if kh.end != nil {
 				endTurn = kh.end
@@ -780,7 +753,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// With the switch off any other call is compared with the
 		// recordings of its own method and path (keyedLaxRead), as the
 		// passes below compare the whole pool.
-		if !openOnly {
+		if !openOnly && !giantHTTP {
 			if rd, own, ok := h.keyedLaxRead(input, mockDb, headerNoise, urlNoise); ok {
 				if rd.holdRearm {
 					return false, nil, nil, nil
@@ -816,7 +789,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// the recordings that may be it (keyedStrictRead), as the
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
-			if !openOnly {
+			if !openOnly && !exactGiant {
 				served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 				if err != nil {
 					return false, nil, nil, err
@@ -931,6 +904,57 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// strict_compare.go): no lenient pass, no closest match and no fuzzy
 		// fallback below (design v14 row S1).
 		if provenswitch.On() {
+			if giantHTTP {
+				var (
+					served   *models.Mock
+					lastDiag *matchDiag
+					retry    bool
+					serveErr error
+				)
+				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, httpWinKeys, 2048, func(rawChunk []*models.Mock) bool {
+					ch := integrations.WithoutSpent(mockDb, rawChunk)
+					if openOnly {
+						ch = filterHTTPOpenAtStop(ch)
+					} else {
+						ch = filterHTTPPrimary(ch)
+					}
+					if len(ch) == 0 {
+						return true
+					}
+					sv, dg, rt, cErr := h.strictServe(ctx, input, ch, ch, mockDb, strict, statefulMocks)
+					if cErr != nil {
+						serveErr = cErr
+						return false
+					}
+					if rt {
+						retry = true
+						return false
+					}
+					if sv != nil {
+						served = sv
+						return false
+					}
+					if dg != nil {
+						lastDiag = dg
+					}
+					return true
+				}); sErr != nil {
+					return false, nil, nil, sErr
+				}
+				if serveErr != nil {
+					return false, nil, nil, serveErr
+				}
+				if retry {
+					continue
+				}
+				if served != nil {
+					return true, served, nil, nil
+				}
+				if lastDiag == nil {
+					lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
+				}
+				return false, nil, lastDiag, nil
+			}
 			served, diag, retry, err := h.strictServe(ctx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
 			if err != nil {
 				return false, nil, nil, err
@@ -942,6 +966,182 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				return false, nil, diag, nil
 			}
 			return true, served, nil, nil
+		}
+
+		// Nit-3 giant-cohort streaming (!KEPLOY_PROVEN) using the REAL mockDb
+		// (zero wrapper, preserving SpentReader/SequenceViewer/MockCursor/
+		// TestOwner/WithoutKept/S12Background/m.startup) and strict pass-tier
+		// priority across ALL chunks:
+		//  1. Exact-URL pass FIRST (resident if !exactGiant, else exact-body
+		//     across ALL exactKey chunks before any exact-URL lax fallback);
+		//  2. Coarse dynamic-ID pass ONLY if exact-URL found zero match and
+		//     autoURLDynamic is enabled.
+		if giantHTTP {
+			filterChunk := func(raw []*models.Mock) []*models.Mock {
+				ch := integrations.WithoutSpent(mockDb, raw)
+				if openOnly {
+					return filterHTTPOpenAtStop(ch)
+				}
+				return filterHTTPPrimary(ch)
+			}
+			// Helper: try exact-body match across all canonical chunks of streamKeys
+			// BEFORE any fuzzy/schema fallback runs on chunk #1 (Failure Mode B).
+			streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, retry bool, err error) {
+				var streamErr error
+				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+					ch := filterChunk(raw)
+					if len(ch) == 0 {
+						return true
+					}
+					sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+					if mErr != nil {
+						streamErr = mErr
+						return false
+					}
+					if len(sm) == 0 {
+						return true
+					}
+					okB, best := h.exactBodyMatch(input.body, sm, func(m *models.Mock) bool {
+						return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+					})
+					if !okB {
+						return true
+					}
+					best, commitCursor, answered := h.cursorPick(best, sm, own, mockDb, statefulMocks)
+					if answered != nil {
+						return true
+					}
+					sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), best, mockDb, nil, nil)
+					if cErr != nil {
+						streamErr = cErr
+						return false
+					}
+					if !claimed {
+						retry = true
+						return false
+					}
+					if commitCursor != nil {
+						commitCursor()
+					}
+					noteServedAs(how, dynID, false)
+					matched = true
+					served = sv
+					return false
+				}); sErr != nil {
+					return false, nil, false, sErr
+				}
+				return matched, served, retry, streamErr
+			}
+			streamLax := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
+				var streamErr error
+				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+					ch := filterChunk(raw)
+					if len(ch) == 0 {
+						return true
+					}
+					rd := laxRead{pass1: ch, compared: ch}
+					ok, sv, dg, rt, cErr := h.laxPasses(ctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, dynID, schemaNoiseStrict, statefulMocks, mockCorrelation)
+					if cErr != nil {
+						streamErr = cErr
+						return false
+					}
+					if rt {
+						retry = true
+						return false
+					}
+					if ok {
+						matched = true
+						served = sv
+						return false
+					}
+					if dg != nil {
+						lastDiag = dg
+					}
+					return true
+				}); sErr != nil {
+					return false, nil, nil, false, sErr
+				}
+				return matched, served, lastDiag, retry, streamErr
+			}
+
+			var lastDiag *matchDiag
+			if !exactGiant {
+				// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
+				// Run exact-URL passes on resident real mockDb FIRST so an exact
+				// path match ALWAYS wins over a coarse dynamic-ID match!
+				wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
+				matched, served, diag, retry, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if lErr != nil {
+					return false, nil, nil, lErr
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				lastDiag = diag
+			} else {
+				// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
+				// exact-body across ALL canonical chunks BEFORE any lax fallback.
+				matched, served, retry, eErr := streamExactBody([]string{exactWinKey}, false)
+				if eErr != nil {
+					return false, nil, nil, eErr
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				matched, served, diag, retry, lErr := streamLax([]string{exactWinKey}, false)
+				if lErr != nil {
+					return false, nil, nil, lErr
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				if diag != nil {
+					lastDiag = diag
+				}
+			}
+			// Coarse dynamic-ID fallback ONLY after exact-URL found zero match.
+			if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) {
+				matched, served, retry, eErr := streamExactBody([]string{coarseWinKey}, true)
+				if eErr != nil {
+					return false, nil, nil, eErr
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				matched, served, diag, retry, lErr := streamLax([]string{coarseWinKey}, true)
+				if lErr != nil {
+					return false, nil, nil, lErr
+				}
+				if retry {
+					continue
+				}
+				if matched {
+					return true, served, nil, nil
+				}
+				if diag != nil {
+					lastDiag = diag
+				}
+			}
+			if lastDiag == nil {
+				lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
+			}
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, lastDiag)
+			if retryBg {
+				continue
+			}
+			return okBg, servedBg, diagBg, errBg
 		}
 
 		// The passes read the whole pool without allocating closures.
@@ -2673,6 +2873,9 @@ func (h *HTTP) updateMock(ctx context.Context, matchedMock *models.Mock, mockDb 
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in F's order.
 func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb integrations.MockMemDb, attach func(spec *models.MockSpec)) bool {
+	if integrations.WindowKindActive(mockDb, models.HTTP) {
+		_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+	}
 	mockDb = integrations.ServingIn(ctx, mockDb)
 	updatedMock := *matchedMock
 	updatedMock.TestModeInfo.IsFiltered = false

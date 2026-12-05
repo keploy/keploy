@@ -121,7 +121,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 	}
 	if len(ptWinKeys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, ptWinKeys...) {
 		var foundBytes []byte
-		_ = mergeHTTPGiantChunks(mockDb, ptWinKeys, 2048, func(chunk []*models.Mock) bool {
+		_ = mergeHTTPGiantChunks(mockDb, nil, ptWinKeys, 2048, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if out, ok := tryCandidate(m); ok {
 					foundBytes = out
