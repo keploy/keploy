@@ -257,13 +257,19 @@ func dropEndAnchors(r *syntax.Regexp) *syntax.Regexp {
 }
 
 // IsNoisyValue reports whether value (as interface{}) matches any noise pattern.
-// Returns false for non-string values or if nc is nil.
+// Returns false for non-string/non-json.Number values or if nc is nil.
 func (nc *NoiseChecker) IsNoisyValue(value interface{}) bool {
-	s, ok := value.(string)
-	if !ok || nc == nil {
+	if nc == nil {
 		return false
 	}
-	return nc.IsNoisy(s)
+	switch v := value.(type) {
+	case string:
+		return nc.IsNoisy(v)
+	case json.Number:
+		return nc.IsNoisy(string(v))
+	default:
+		return false
+	}
 }
 
 // StripNoisyJSON removes values matching noise patterns from a JSON body string.

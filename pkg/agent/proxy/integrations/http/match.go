@@ -1404,7 +1404,18 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	isMatched := len(sameCall) > 0
 	if isMatched {
 		bestMatch = sameCall[0]
+	} else if ok, marked := h.matchMarkedRedactedLeaves(input.body, shortListed); ok {
+		isMatched = true
+		bestMatch = marked
 	} else {
+		// When multiple candidates remain and any carries a collapsed
+		// whole-body mark ("body") that did not match uniquely in exact or
+		// per-leaf noise-aware matching above (for example, an undecodable
+		// body or an unmarked discriminator mismatch), refuse rather than
+		// letting fuzzy matching guess another order's recording.
+		if len(shortListed) > 1 && hasWholeBodyMarkedCandidate(shortListed) {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseBody, schemaMatched: schemaMatched})
+		}
 		h.Logger.Debug("Performing fuzzy match for req buffer")
 		isMatched, bestMatch, err = h.performFuzzyMatch(ctx, shortListed, input.body)
 		if err != nil {
@@ -2842,6 +2853,73 @@ func (h *HTTP) exactBodyMatchWithKeptCtx(ctx context.Context, liveCT string, bod
 	return false, nil
 }
 
+// matchMarkedRedactedLeaves performs default-mode (laxPasses) per-leaf body
+// matching for recordings carrying Mock.Redacted body marks (including
+// collapsed whole-body marks whose redacted leaves are extracted by the
+// registered WholeBodyRedactedLeafExtractor). It never runs under
+// ExactBodyMatch or KEPLOY_PROVEN=1, never auto-matches on whole-body
+// nc.IsNoisy(mockBody), requires every non-redacted leaf to match byte-for-byte,
+// and returns true only when a single candidate matches uniquely.
+func (h *HTTP) matchMarkedRedactedLeaves(body []byte, candidates []*models.Mock) (bool, *models.Mock) {
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	reqBodyStr := string(body)
+	var reqData interface{}
+	isReqJSON := pkg.IsJSON(body)
+	if isReqJSON {
+		if decoded, err := decodeJSONNumbers(reqBodyStr); err == nil {
+			reqData = decoded
+		} else {
+			isReqJSON = false
+		}
+	}
+	reqIsForm := !isReqJSON && looksLikeFormEncoded(reqBodyStr)
+	if !isReqJSON && !reqIsForm {
+		return false, nil
+	}
+
+	var matched *models.Mock
+	matchCount := 0
+	for _, mock := range candidates {
+		if mock == nil || mock.Spec.HTTPReq == nil || !mock.HasRedactions() || !mock.HasRedactedBody() {
+			continue
+		}
+		nc := mockRedactedNoiseCheckerForLiveBody(mock, reqBodyStr)
+		if nc == nil {
+			continue
+		}
+		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+		ok := false
+		if reqIsForm && looksLikeFormEncoded(mockBody) {
+			ok = formBodiesMatchModuloMarkedNoise(mockBody, reqBodyStr, nc)
+		} else if isReqJSON && pkg.IsJSON([]byte(mockBody)) {
+			if mockData, err := decodeJSONNumbers(mockBody); err == nil {
+				mScore, total, _ := util.JSONBodyMatchScore(mockData, reqData, nc)
+				if total > 0 && mScore == total && !util.HasExtraNonNoisyKeys(mockData, reqData, nc) {
+					ok = true
+				}
+			}
+		}
+		if ok {
+			matchCount++
+			matched = mock
+			if matchCount > 1 {
+				return false, nil
+			}
+		}
+	}
+	if matchCount == 1 && matched != nil {
+		if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
+			ce.Write(zap.String("mock", matched.Name),
+				zap.Float64("match_percentage", 100.0),
+				zap.String("match_type", "lax_body_redacted_leaf_noise"))
+		}
+		return true, matched
+	}
+	return false, nil
+}
+
 // bodyMatch reports whether the call's body reqBody has every top-level key
 // of mock's recorded body. A body that does not read as a JSON object is
 // logged by its size alone.
@@ -3125,6 +3203,117 @@ func formBodiesMatchModuloNoise(mockBody, reqBody string, nc *util.NoiseChecker)
 		}
 	}
 	return true
+}
+
+func hasWholeBodyMarkedCandidate(mocks []*models.Mock) bool {
+	for _, m := range mocks {
+		if m != nil && m.HasRedactedBody() && models.NewRedactedLookup(m).HasWholeBodyMark() {
+			return true
+		}
+	}
+	return false
+}
+
+// formBodiesMatchModuloMarkedNoise compares a recorded form-encoded body
+// carrying explicit Mock.Redacted exact values against a live form body.
+// Every key whose recorded occurrences are all matched by nc (exact recorded
+// "key=value" segments at redacted leaves) is excused on the live side so a
+// swapped or rotating secret still matches, while every non-redacted key must
+// match byte-for-byte in order and at least one non-redacted key must match.
+func formBodiesMatchModuloMarkedNoise(mockBody, reqBody string, nc *util.NoiseChecker) bool {
+	if nc == nil {
+		return false
+	}
+	parseSegments := func(body string) map[string][]string {
+		out := make(map[string][]string)
+		if body == "" {
+			return out
+		}
+		for _, seg := range strings.Split(body, "&") {
+			if seg == "" {
+				continue
+			}
+			eqIdx := strings.IndexByte(seg, '=')
+			var key, val string
+			if eqIdx < 0 {
+				key = seg
+			} else {
+				key = seg[:eqIdx]
+				val = seg[eqIdx+1:]
+			}
+			out[key] = append(out[key], val)
+		}
+		return out
+	}
+
+	mockSegs := parseSegments(mockBody)
+	reqSegs := parseSegments(reqBody)
+	if len(mockSegs) == 0 || len(mockSegs) != len(reqSegs) {
+		return false
+	}
+
+	nonNoisyKeys := 0
+	for k, mVals := range mockSegs {
+		rVals, ok := reqSegs[k]
+		if !ok {
+			return false
+		}
+		var mKept []string
+		mNoisy := 0
+		for _, v := range mVals {
+			if nc.IsNoisy(k+"="+v) || valueHasUnixTimestamp(v) {
+				mNoisy++
+				continue
+			}
+			mKept = append(mKept, v)
+		}
+		if len(mKept) == 0 {
+			// Every recorded occurrence of k is redacted/noisy: excuse k's
+			// live values while still requiring k to be present.
+			continue
+		}
+		nonNoisyKeys++
+		var rKept []string
+		for _, v := range rVals {
+			if valueHasUnixTimestamp(v) {
+				continue
+			}
+			rKept = append(rKept, v)
+		}
+		if mNoisy == 0 {
+			if len(mKept) != len(rKept) {
+				return false
+			}
+			for i := range mKept {
+				if mKept[i] != rKept[i] {
+					return false
+				}
+			}
+			continue
+		}
+		// Mixed literal + redacted occurrences under the same repeated key:
+		// require total occurrence count to match and every non-redacted
+		// recorded occurrence to appear in order in the live occurrences.
+		if len(mVals) != len(rVals) {
+			return false
+		}
+		ri := 0
+		for _, mv := range mKept {
+			found := false
+			for ri < len(rKept) {
+				if rKept[ri] == mv {
+					ri++
+					found = true
+					break
+				}
+				ri++
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return nonNoisyKeys > 0
 }
 
 // claim takes the matched mock m for this request: it loads m's response

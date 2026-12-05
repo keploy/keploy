@@ -45,6 +45,10 @@ func mockLegacyNoiseChecker(m *models.Mock) *util.NoiseChecker {
 // For mocks without explicit redaction marks (!m.HasRedactions()) it returns
 // nil immediately with zero allocations.
 func mockRedactedExactValues(m *models.Mock) []string {
+	return mockRedactedExactValuesForLiveBody(m, "")
+}
+
+func mockRedactedExactValuesForLiveBody(m *models.Mock, liveBody string) []string {
 	if m == nil || !m.HasRedactions() {
 		return nil
 	}
@@ -105,12 +109,20 @@ func mockRedactedExactValues(m *models.Mock) []string {
 		body := r.EffectiveBody()
 		if body != "" {
 			if lookup.HasWholeBodyMark() {
-				// Under a collapsed whole-body mark ("body"), emit ONLY the
-				// whole recorded body as exact noise — never expand container
-				// leaves (JSON, form, multipart, or form-like text), or
-				// unmarked non-secret siblings would be excused on
-				// swapped-secret calls in default mode.
-				addExact(body)
+				// Under a collapsed whole-body mark ("body"), ask the optional
+				// enterprise leaf extractor to decode the recorded body and
+				// return ONLY the leaves whose recorded value carries a
+				// redaction placeholder (never unmarked non-secret siblings).
+				// When no extractor is registered or the body cannot be
+				// decoded, emit only the whole recorded body so unmarked leaves
+				// are never excused.
+				if vals, decoded := extractWholeBodyRedactedExactValues(m, headerValue(r.Header, "Content-Type"), body, liveBody); decoded {
+					for _, v := range vals {
+						addExact(v)
+					}
+				} else {
+					addExact(body)
+				}
 			} else {
 				ct := headerValue(r.Header, "Content-Type")
 				form := fieldsForm(ct)
@@ -196,10 +208,14 @@ func collectMarkedJSONValues(lookup *models.RedactedLookup, v any, dotPath strin
 // positions without compiling regular expressions for marked values. Returns
 // nil immediately with zero allocations when m has neither.
 func mockRedactedNoiseChecker(m *models.Mock) *util.NoiseChecker {
+	return mockRedactedNoiseCheckerForLiveBody(m, "")
+}
+
+func mockRedactedNoiseCheckerForLiveBody(m *models.Mock, liveBody string) *util.NoiseChecker {
 	if m == nil || (len(m.Noise) == 0 && !m.HasRedactions()) {
 		return nil
 	}
-	return util.NewNoiseCheckerWithExact(m.Noise, mockRedactedExactValues(m))
+	return util.NewNoiseCheckerWithExact(m.Noise, mockRedactedExactValuesForLiveBody(m, liveBody))
 }
 
 // mockMarksLeaf reports whether m's explicit Mock.Redacted positions mark the

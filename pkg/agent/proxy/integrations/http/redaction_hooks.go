@@ -151,6 +151,29 @@ type HTTPRedactionHooks interface {
 	NewStrictBodyMatcher(recCT, liveCT string, recBody, liveBody []byte, mockNoise []string, allowValRedact, allowWholeValRedact bool) StrictBodyMatcher
 }
 
+// WholeBodyRedactedLeafExtractor is an optional extension to HTTPRedactionHooks
+// implemented by enterprise to decode a recorded body carrying a collapsed
+// whole-body mark ("body") and return the exact recorded values (and form
+// "key=value" segments) of ONLY the leaves whose recorded value carries a
+// redaction placeholder. When decoded is false (for example, an opaque text,
+// XML, or binary body that cannot be decoded into structured leaves), callers
+// must not excuse individual leaves or guess another recording.
+type WholeBodyRedactedLeafExtractor interface {
+	WholeBodyRedactedExactValues(mock *models.Mock, ct, recBody, liveBody string) (values []string, decoded bool)
+}
+
+func extractWholeBodyRedactedExactValues(m *models.Mock, ct, recBody, liveBody string) ([]string, bool) {
+	hooks := loadHTTPRedactionHooks()
+	if hooks == nil {
+		return nil, false
+	}
+	ext, ok := hooks.(WholeBodyRedactedLeafExtractor)
+	if !ok {
+		return nil, false
+	}
+	return ext.WholeBodyRedactedExactValues(m, ct, recBody, liveBody)
+}
+
 var httpRedactionHooks atomic.Pointer[HTTPRedactionHooks]
 
 // SetHTTPRedactionHooks registers h as the HTTP/1 matcher's redaction hook

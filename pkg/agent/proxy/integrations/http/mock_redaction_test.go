@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -404,5 +405,171 @@ func TestMockRedactedExactValues_WholeBodyDoesNotExcuseSiblings(t *testing.T) {
 		if nc.IsNoisy("8861") || nc.IsNoisy("order=8861") {
 			t.Fatalf("ct=%q: unmarked sibling 'order' must not be excused", ct)
 		}
+	}
+}
+
+type stubWholeBodyExtractorHooks struct {
+	testRedactionHooks
+	extract func(mock *models.Mock, ct, recBody, liveBody string) ([]string, bool)
+}
+
+func (s *stubWholeBodyExtractorHooks) WholeBodyRedactedExactValues(mock *models.Mock, ct, recBody, liveBody string) ([]string, bool) {
+	if s.extract == nil {
+		return nil, false
+	}
+	return s.extract(mock, ct, recBody, liveBody)
+}
+
+func TestWholeBodyRedactedLeafExtractor_PerLeafExcusalAndUndecodableRefusal(t *testing.T) {
+	SetHTTPRedactionHooks(&stubWholeBodyExtractorHooks{
+		extract: func(_ *models.Mock, ct, recBody, _ string) ([]string, bool) {
+			if strings.HasPrefix(strings.TrimSpace(recBody), "{") {
+				doc, err := decodeJSONNumbers(recBody)
+				if err != nil {
+					return nil, false
+				}
+				if m, ok := doc.(map[string]interface{}); ok {
+					if pw, ok := m["password"].(string); ok {
+						return []string{pw}, true
+					}
+				}
+				return nil, true
+			}
+			if looksLikeFormEncoded(recBody) {
+				var out []string
+				for _, seg := range strings.Split(recBody, "&") {
+					if strings.HasPrefix(seg, "password=") || seg == "tag=OBF_TAG_SECRET" {
+						out = append(out, seg)
+						if _, v, ok := strings.Cut(seg, "="); ok {
+							out = append(out, v)
+						}
+					}
+				}
+				return out, true
+			}
+			return nil, false
+		},
+	})
+	t.Cleanup(func() { SetHTTPRedactionHooks(nil) })
+
+	h := &HTTP{Logger: zap.NewNop()}
+
+	// 1. Collapsed JSON with rotating passwords selects each order uniquely in
+	// lax per-leaf matching while ExactBodyMatch remains strict (rejects swapped
+	// secrets).
+	jsonMocks := make([]*models.Mock, 0, 10)
+	for i := 0; i < 10; i++ {
+		id := strconv.Itoa(2000 + i)
+		body := `{"order":"` + id + `","password":"OBF_PW_` + id + `"}`
+		jsonMocks = append(jsonMocks, makeTestHTTPMock("m"+id, "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/json"},
+			body, nil, models.RedactedBody))
+	}
+	for i := 0; i < 10; i++ {
+		id := strconv.Itoa(2000 + i)
+		live := []byte(`{"order":"` + id + `","password":"ROT_NEW_` + id + `"}`)
+		if exactOK, _ := h.ExactBodyMatch(live, jsonMocks); exactOK {
+			t.Fatalf("ExactBodyMatch must not match swapped password for order %s", id)
+		}
+		ok, got := h.matchMarkedRedactedLeaves(live, jsonMocks)
+		if !ok || got == nil || got.Name != "m"+id {
+			t.Fatalf("collapsed JSON rotating call %s: got (%v, %v), want (true, m%s)", id, ok, got, id)
+		}
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte(`{"order":"9999","password":"ROT_NEW"}`), jsonMocks); ok {
+		t.Fatalf("collapsed JSON unrecorded order matched %v, want false", got.Name)
+	}
+
+	// 2. Collapsed form AND explicit text/plain form select each order uniquely.
+	for _, tc := range []struct {
+		name string
+		ct   string
+		mark string
+	}{
+		{"collapsed_form", "application/x-www-form-urlencoded", models.RedactedBody},
+		{"explicit_text_form", "text/plain", models.RedactedBodyFormPrefix + "password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			formMocks := make([]*models.Mock, 0, 10)
+			for i := 0; i < 10; i++ {
+				id := strconv.Itoa(2000 + i)
+				body := "order=" + id + "&password=OBF_PW_" + id + "&pad=xxxx"
+				formMocks = append(formMocks, makeTestHTTPMock("m"+id, "POST", "http://api.example/v1/o",
+					map[string]string{"Host": "api.example", "Content-Type": tc.ct},
+					body, nil, tc.mark))
+			}
+			for i := 0; i < 10; i++ {
+				id := strconv.Itoa(2000 + i)
+				live := []byte("order=" + id + "&password=ROT_NEW_" + id + "&pad=xxxx")
+				if exactOK, _ := h.ExactBodyMatch(live, formMocks); exactOK {
+					t.Fatalf("%s ExactBodyMatch must not match swapped password for order %s", tc.name, id)
+				}
+				ok, got := h.matchMarkedRedactedLeaves(live, formMocks)
+				if !ok || got == nil || got.Name != "m"+id {
+					t.Fatalf("%s rotating call %s: got (%v, %v), want (true, m%s)", tc.name, id, ok, got, id)
+				}
+			}
+			if ok, got := h.matchMarkedRedactedLeaves([]byte("order=9999&password=ROT_NEW&pad=xxxx"), formMocks); ok {
+				t.Fatalf("%s unrecorded order matched %v, want false", tc.name, got.Name)
+			}
+		})
+	}
+
+	// 3. Undecodable opaque collapsed whole-body mocks refuse rather than answer another order.
+	opaqueMocks := []*models.Mock{
+		makeTestHTTPMock("m-xml-1", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/xml"},
+			"<req><order>1001</order><password>OBF_1</password></req>", nil, models.RedactedBody),
+		makeTestHTTPMock("m-xml-2", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/xml"},
+			"<req><order>1002</order><password>OBF_2</password></req>", nil, models.RedactedBody),
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte("<req><order>1002</order><password>SWAPPED</password></req>"), opaqueMocks); ok {
+		t.Fatalf("undecodable collapsed whole-body mocks matched %v, want false", got.Name)
+	}
+
+	// 4. Precision-preserving >2^53 int64 order IDs never collapse under float64.
+	int64Mocks := []*models.Mock{
+		makeTestHTTPMock("m9007199254740992", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/json"},
+			`{"order":9007199254740992,"password":"OBF_PW_1"}`, nil, models.RedactedBody),
+		makeTestHTTPMock("m9007199254740900", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/json"},
+			`{"order":9007199254740900,"password":"OBF_PW_2"}`, nil, models.RedactedBody),
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte(`{"order":9007199254740993,"password":"SWAPPED"}`), int64Mocks); ok {
+		t.Fatalf("unrecorded >2^53 int64 order matched %v, want false", got.Name)
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte(`{"order":9007199254740992,"password":"SWAPPED"}`), int64Mocks); !ok || got == nil || got.Name != "m9007199254740992" {
+		t.Fatalf("recorded >2^53 int64 order got (%v, %v), want (true, m9007199254740992)", ok, got)
+	}
+
+	// 5. Duplicate-discriminator ambiguity must refuse (matchCount > 1 returns false).
+	dupFormMocks := []*models.Mock{
+		makeTestHTTPMock("m-dup-1", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "text/plain"},
+			"order=5001&password=OBF_PW_A", nil, models.RedactedBodyFormPrefix+"password"),
+		makeTestHTTPMock("m-dup-2", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "text/plain"},
+			"order=5001&password=OBF_PW_B", nil, models.RedactedBodyFormPrefix+"password"),
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte("order=5001&password=SWAPPED"), dupFormMocks); ok {
+		t.Fatalf("ambiguous duplicate-order form mocks matched %v, want false", got.Name)
+	}
+
+	// 6. Mixed literal + redacted values under the same repeated form key.
+	mixedFormMocks := []*models.Mock{
+		makeTestHTTPMock("m-tag-public", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/x-www-form-urlencoded"},
+			"tag=public&tag=OBF_TAG_SECRET", nil, models.RedactedBody),
+		makeTestHTTPMock("m-tag-private", "POST", "http://api.example/v1/o",
+			map[string]string{"Host": "api.example", "Content-Type": "application/x-www-form-urlencoded"},
+			"tag=private&tag=OBF_TAG_SECRET", nil, models.RedactedBody),
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte("tag=public&tag=NEW_SECRET"), mixedFormMocks); !ok || got == nil || got.Name != "m-tag-public" {
+		t.Fatalf("mixed repeated form key got (%v, %v), want (true, m-tag-public)", ok, got)
+	}
+	if ok, got := h.matchMarkedRedactedLeaves([]byte("tag=other&tag=NEW_SECRET"), mixedFormMocks); ok {
+		t.Fatalf("mismatched mixed repeated form key matched %v, want false", got.Name)
 	}
 }
