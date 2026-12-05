@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -977,5 +978,363 @@ func TestExpectContinue_ReplayOrderAndSessionHitCounts(t *testing.T) {
 	dbSpent := &hitCountMockDb{mockMemDb: &mockMemDb{}, hits: map[string]uint64{"sess-acc": 1, "sess-ref": 0}}
 	if h.hasEarlierAcceptedExpectCandidate(refusedCtx, dbSpent, in, pool, refused, nil, nil, nil, strict, false) {
 		t.Fatalf("higher hit count on accepted session mock: must not preempt refused mock")
+	}
+}
+
+type onceChainMockDb struct {
+	*mockMemDb
+	links map[string]integrations.OnceLink
+}
+
+func (db *onceChainMockDb) OnceLink(mock string) (integrations.OnceLink, bool) {
+	l, ok := db.links[mock]
+	return l, ok
+}
+
+func TestDecodeHTTP_ExpectContinueRefused_CarriesOnceChainToNextCall(t *testing.T) {
+	t.Parallel()
+	if !provenswitch.On() {
+		// OnceChainOnConn forwarding runs under KEPLOY_PROVEN=1.
+		return
+	}
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+
+	refused := newRefused413Mock("chain-ref-1", "http://127.0.0.1:9102/upload", 13, "too-big", false)
+	refused.Spec.ReqTimestampMock = now
+	refused.Spec.ResTimestampMock = now.Add(time.Millisecond)
+	refused.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:9102", "Content-Length": "13", "Expect": "100-continue"}
+	refused.Spec.HTTPResp.Header["Connection"] = "keep-alive"
+
+	otherStatus := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "status-other",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": models.HTTPClient},
+			ReqTimestampMock: now.Add(2 * time.Millisecond),
+			ResTimestampMock: now.Add(3 * time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method(http.MethodGet), ProtoMajor: 1, ProtoMinor: 1,
+				URL:    "http://127.0.0.1:9102/status",
+				Header: map[string]string{"Host": "127.0.0.1:9102"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200, StatusMessage: "OK",
+				Header: map[string]string{"Content-Length": "5", "Connection": "keep-alive"},
+				Body:   "wrong",
+			},
+		},
+	}
+	chainedStatus := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "status-chained",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": models.HTTPClient},
+			ReqTimestampMock: now.Add(4 * time.Millisecond),
+			ResTimestampMock: now.Add(5 * time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method(http.MethodGet), ProtoMajor: 1, ProtoMinor: 1,
+				URL:    "http://127.0.0.1:9102/status",
+				Header: map[string]string{"Host": "127.0.0.1:9102"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200, StatusMessage: "OK",
+				Header: map[string]string{"Content-Length": "7", "Connection": "close"},
+				Body:   "chained",
+			},
+		},
+	}
+
+	db := &onceChainMockDb{
+		mockMemDb: &mockMemDb{
+			mocks:                  []*models.Mock{refused, otherStatus, chainedStatus},
+			deleteFilteredReturn:   true,
+			updateUnFilteredReturn: true,
+		},
+		links: map[string]integrations.OnceLink{
+			"chain-ref-1": {Series: "upload-series", First: true, Next: "status-chained"},
+		},
+	}
+
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	dstCfg := &models.ConditionalDstCfg{Addr: "127.0.0.1:9102", Port: 9102}
+	reqBuf := []byte("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9102\r\nContent-Length: 13\r\nExpect: 100-continue\r\n\r\n")
+	done := make(chan error, 1)
+	go func() {
+		done <- h.decodeHTTP(context.Background(), reqBuf, server, dstCfg, db, models.OutgoingOptions{})
+	}()
+
+	br := bufio.NewReader(client)
+	resp1, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read 413 response: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != 413 {
+		t.Fatalf("first response status = %d, want 413", resp1.StatusCode)
+	}
+
+	if _, err := client.Write([]byte("GET /status HTTP/1.1\r\nHost: 127.0.0.1:9102\r\n\r\n")); err != nil {
+		t.Fatalf("write follow-up GET: %v", err)
+	}
+	resp2, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read chained GET response: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	_ = client.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("decodeHTTP returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decodeHTTP did not exit after connection close")
+	}
+
+	if string(body2) != "chained" {
+		t.Fatalf("follow-up response body = %q, want %q (refused serve must advance once chain)", string(body2), "chained")
+	}
+}
+
+type backgroundExpectMockDb struct {
+	*mockMemDb
+	bg []*models.Mock
+}
+
+func (db *backgroundExpectMockDb) Background(kind models.Kind) []*models.Mock {
+	if kind != models.HTTP {
+		return nil
+	}
+	return db.bg
+}
+
+func (db *backgroundExpectMockDb) SpentBackground(models.Kind) []*models.Mock {
+	return nil
+}
+
+func (db *backgroundExpectMockDb) BackgroundCursor() (integrations.MockCursor, bool) {
+	return nil, true
+}
+
+func TestExpectContinueRefused_S12BackgroundYieldsToEarlierPrimaryAccepted(t *testing.T) {
+	t.Parallel()
+	if provenswitch.On() {
+		// S12Background fallback runs only when KEPLOY_PROVEN is unset.
+		return
+	}
+	now := time.Date(2026, 12, 4, 15, 5, 0, 0, time.UTC)
+
+	makeAccepted := func(name string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": models.HTTPClient},
+				ReqTimestampMock: now,
+				ResTimestampMock: now.Add(time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(http.MethodPost), ProtoMajor: 1, ProtoMinor: 1,
+					URL:    "http://127.0.0.1:9103/upload",
+					Header: map[string]string{"Host": "127.0.0.1:9103", "Content-Length": "13", "Expect": "100-continue"},
+					Body:   `{"a":"hello"}`,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200, StatusMessage: "OK",
+					Header: map[string]string{"Content-Length": "2"},
+					Body:   "ok",
+				},
+			},
+		}
+	}
+	makeBgRefused := func(name string) *models.Mock {
+		m := newRefused413Mock(name, "http://127.0.0.1:9103/upload", 13, "too-big", false)
+		m.Spec.HTTPReq.Header = map[string]string{"Host": "127.0.0.1:9103", "Content-Length": "13", "Expect": "100-continue"}
+		m.Spec.ReqTimestampMock = now.Add(5 * time.Millisecond)
+		m.Spec.ResTimestampMock = now.Add(6 * time.Millisecond)
+		return m
+	}
+
+	rawReq := []byte("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9103\r\nContent-Length: 13\r\nExpect: 100-continue\r\n\r\n")
+	u, _ := url.Parse("http://127.0.0.1:9103/upload")
+	in := &req{
+		method: http.MethodPost,
+		url:    u,
+		header: http.Header{"Host": {"127.0.0.1:9103"}, "Content-Length": {"13"}, "Expect": {"100-continue"}},
+		raw:    rawReq,
+	}
+	refusedCtx := context.WithValue(context.Background(), expectContinueRefusedOnlyKey{}, true)
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+
+	t.Run("control_background_refused_matches_without_earlier_primary", func(t *testing.T) {
+		db := &backgroundExpectMockDb{
+			mockMemDb: &mockMemDb{deleteFilteredReturn: true},
+			bg:        []*models.Mock{makeBgRefused("bg-ref")},
+		}
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("match error: %v", err)
+		}
+		if !ok || stub == nil || stub.Name != "bg-ref" {
+			t.Fatalf("control: background refused mock must match when no earlier primary accepted upload exists, got ok=%v stub=%v", ok, stub)
+		}
+	})
+
+	t.Run("no_primary_refused_mocks_fallback", func(t *testing.T) {
+		db := &backgroundExpectMockDb{
+			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc")}, deleteFilteredReturn: true},
+			bg:        []*models.Mock{makeBgRefused("bg-ref")},
+		}
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("match error: %v", err)
+		}
+		if ok || stub != nil {
+			t.Fatalf("background refused mock must yield to earlier primary accepted upload, got ok=%v stub=%v", ok, stub)
+		}
+	})
+
+	t.Run("primary_refused_miss_then_background_fallback", func(t *testing.T) {
+		otherRef := newRefused413Mock("pri-other-ref", "http://127.0.0.1:9103/different", 13, "other", false)
+		otherRef.Spec.HTTPReq.Header["Host"] = "127.0.0.1:9103"
+		otherRef.Spec.ReqTimestampMock = now.Add(10 * time.Millisecond)
+		otherRef.Spec.ResTimestampMock = now.Add(11 * time.Millisecond)
+
+		db := &backgroundExpectMockDb{
+			mockMemDb: &mockMemDb{mocks: []*models.Mock{makeAccepted("pri-acc"), otherRef}, deleteFilteredReturn: true},
+			bg:        []*models.Mock{makeBgRefused("bg-ref")},
+		}
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("match error: %v", err)
+		}
+		if ok || stub != nil {
+			t.Fatalf("background refused fallback after primary miss must yield to earlier primary accepted upload, got ok=%v stub=%v", ok, stub)
+		}
+	})
+}
+
+func TestExpectContinueRefused_StrictOrderingHookRequiresExactHeaderMatch(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 15, 10, 0, 0, time.UTC)
+
+	earlierAccepted := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "acc-alpha",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": models.HTTPClient},
+			ReqTimestampMock: now,
+			ResTimestampMock: now.Add(time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method(http.MethodPost), ProtoMajor: 1, ProtoMinor: 1,
+				URL: "http://127.0.0.1:9104/upload",
+				Header: map[string]string{
+					"Host":           "127.0.0.1:9104",
+					"Content-Length": "13",
+					"Expect":         "100-continue",
+					"User-Agent":     "client-alpha",
+				},
+				Body: `{"a":"hello"}`,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200, StatusMessage: "OK",
+				Header: map[string]string{"Content-Length": "2"},
+				Body:   "ok",
+			},
+		},
+	}
+	laterRefused := newRefused413Mock("ref-beta", "http://127.0.0.1:9104/upload", 13, "too-big", false)
+	laterRefused.Spec.HTTPReq.Header = map[string]string{
+		"Host":           "127.0.0.1:9104",
+		"Content-Length": "13",
+		"Expect":         "100-continue",
+		"User-Agent":     "client-beta",
+	}
+	laterRefused.Spec.ReqTimestampMock = now.Add(5 * time.Millisecond)
+	laterRefused.Spec.ResTimestampMock = now.Add(6 * time.Millisecond)
+
+	rawReq := []byte("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9104\r\nContent-Length: 13\r\nExpect: 100-continue\r\nUser-Agent: client-beta\r\n\r\n")
+	u, _ := url.Parse("http://127.0.0.1:9104/upload")
+	in := &req{
+		method: http.MethodPost,
+		url:    u,
+		header: http.Header{
+			"Host":           {"127.0.0.1:9104"},
+			"Content-Length": {"13"},
+			"Expect":         {"100-continue"},
+			"User-Agent":     {"client-beta"},
+		},
+		raw: rawReq,
+	}
+	pool := []*models.Mock{earlierAccepted, laterRefused}
+	db := &mockMemDb{mocks: pool, deleteFilteredReturn: true, updateUnFilteredReturn: true}
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	strict := h.newStrictNoise(nil, nil, nil)
+
+	refusedCtx := context.WithValue(context.Background(), expectContinueRefusedOnlyKey{}, true)
+	// Direct hook verification (runs in both default and KEPLOY_PROVEN=1):
+	// earlierAccepted matches laxly (same method/URL/header keys, User-Agent
+	// ignored by nonNoiseHeaderMismatches) but fails strictHeadDiff on
+	// User-Agent, so useStrict=true allows claiming laterRefused while
+	// useStrict=false defers it.
+	strictCtx := h.withRefusedExpectOrderHook(refusedCtx, db, in, pool, nil, nil, nil, strict, true)
+	if allow := beforeClaimHook(strictCtx); allow == nil || !allow(laterRefused) {
+		t.Fatalf("useStrict=true hook must allow claiming laterRefused when earlier accepted mock differs on User-Agent")
+	}
+	laxCtx := h.withRefusedExpectOrderHook(refusedCtx, db, in, pool, nil, nil, nil, strict, false)
+	if allow := beforeClaimHook(laxCtx); allow == nil || allow(laterRefused) {
+		t.Fatalf("useStrict=false hook expected to defer laterRefused when earlier accepted mock matches lax schema")
+	}
+
+	if provenswitch.On() {
+		ok, stub, _, err := h.match(refusedCtx, in, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("match error in proven mode: %v", err)
+		}
+		if !ok || stub == nil || stub.Name != "ref-beta" {
+			t.Fatalf("proven mode must serve ref-beta when earlier accepted mock differs on User-Agent, got ok=%v stub=%v", ok, stub)
+		}
+	}
+}
+
+func TestExpectContinue_RecordV2_ErrClosedMidPostRefusalDrainEndsCleanly(t *testing.T) {
+	t.Parallel()
+	h := &HTTP{Logger: zaptest.NewLogger(t)}
+	sess, sendReq, _, sendResp, closeResp, mocks := newTestSession(t)
+
+	t0 := time.Date(2026, 12, 4, 15, 15, 0, 0, time.UTC)
+	sendReq([]byte("POST /upload HTTP/1.1\r\nHost: upstream\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n"), t0, t0)
+	sendResp([]byte("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo-big"), t0.Add(time.Millisecond), t0.Add(time.Millisecond))
+	// Partial trailing body followed by an abrupt Close() (fakeconn.ErrClosed, not io.EOF).
+	sendReq([]byte("0123456789"), t0.Add(2*time.Millisecond), t0.Add(2*time.Millisecond))
+	sess.ClientStream.Close()
+	closeResp()
+
+	done := make(chan error, 1)
+	go func() { done <- h.recordV2(context.Background(), sess) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("recordV2 returned error on fakeconn.ErrClosed mid-drain: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recordV2 timed out")
+	}
+	var got []*models.Mock
+	for len(mocks) > 0 {
+		got = append(got, <-mocks)
+	}
+	if len(got) != 1 || got[0].Spec.HTTPResp.StatusCode != 413 {
+		t.Fatalf("recorded mocks = %d, want 1 refused 413 mock", len(got))
 	}
 }
