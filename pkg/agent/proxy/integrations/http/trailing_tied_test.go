@@ -302,7 +302,7 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 	}
 
 	const clusterID = "69f0abcd1234567890abcdef"
-	valid := s3LearnMock("mock-s3", time.Second, "storage.example.test:9000", "org.example/checkpoints/"+clusterID+"/")
+	valid := s3LearnMock("mock-s3", time.Second, "storage.example.test:9000", "orgexample/checkpoints/"+clusterID+"/")
 	valid.Spec.Variables = models.MockVariables{
 		"rule-cluster-1": {Recorded: clusterID, Use: []string{"url.query.prefix|urltoken.2"}},
 	}
