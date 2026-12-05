@@ -364,9 +364,10 @@ func (g *guard) cgroup() (cgroupSample, error) {
 func (g *guard) installMemoryLimit(b int64) {
 	if g.setMemoryLimit != nil {
 		g.setMemoryLimit(b)
-		return
+	} else {
+		debug.SetMemoryLimit(b)
 	}
-	debug.SetMemoryLimit(b)
+	memoryLimitGen.Add(1)
 }
 
 func (g *guard) goMemory() goMemory {
@@ -411,6 +412,16 @@ func LimitBytes(limitMB uint64) (int64, error) {
 // goMemoryBudget is GoMemoryBudget's figure, as the guard's last sample (or
 // Start) found it; 0 while no guard runs.
 var goMemoryBudget atomic.Int64
+
+// memoryLimitGen increments after every debug.SetMemoryLimit call performed by
+// the guard so hot paths can detect GOMEMLIMIT changes with one atomic load.
+var memoryLimitGen atomic.Uint64
+
+// MemoryLimitGeneration returns a monotonically increasing generation counter
+// bumped after each GOMEMLIMIT install or restore by the memory guard.
+func MemoryLimitGeneration() uint64 {
+	return memoryLimitGen.Load()
+}
 
 // GoMemoryBudget returns the Go memory budget the guard holds the agent to:
 // 90% of its memory budget (--memory-limit, or the container's limit where
@@ -457,6 +468,19 @@ func SetGoMemoryBudgetForTest(b int64) (restore func()) {
 	return func() { goMemoryBudget.Store(was) }
 }
 
+// SetMemoryLimitForTest installs b via debug.SetMemoryLimit and advances
+// MemoryLimitGeneration as an in-flight guard re-fit does (without changing
+// GoMemoryBudget), returning a restore func that puts the previous GOMEMLIMIT
+// back and advances the generation again. Tests only.
+func SetMemoryLimitForTest(b int64) (restore func()) {
+	prev := debug.SetMemoryLimit(b)
+	memoryLimitGen.Add(1)
+	return func() {
+		debug.SetMemoryLimit(prev)
+		memoryLimitGen.Add(1)
+	}
+}
+
 // Start enables the memory guard when a Docker agent is running with a limit.
 func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB uint64) error {
 	resetAllPressure()
@@ -493,6 +517,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 		goMemLimit = minGoMemLimitBytes
 	}
 	prevMemLimit := debug.SetMemoryLimit(goMemLimit)
+	memoryLimitGen.Add(1)
 
 	g := &guard{
 		logger:            logger,
@@ -518,7 +543,10 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 func (g *guard) run(ctx context.Context) {
 	defer goMemoryBudget.Store(0)
 	defer g.resetPressure()
-	defer debug.SetMemoryLimit(g.prevMemLimit)
+	defer func() {
+		debug.SetMemoryLimit(g.prevMemLimit)
+		memoryLimitGen.Add(1)
+	}()
 
 	wait := g.wait
 	if wait == nil {

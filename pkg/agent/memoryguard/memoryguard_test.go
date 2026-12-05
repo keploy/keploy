@@ -2278,3 +2278,143 @@ func TestAFlooredLimitIsReportedWhereItIsDerivedToo(t *testing.T) {
 		}
 	}
 }
+
+// TestMemoryLimitGenerationBumpsOnInstallAndRestore verifies that
+// MemoryLimitGeneration advances strictly after every guard GOMEMLIMIT install
+// (Start, applySoftLimit re-fits with unchanged GoMemoryBudget, unmeasured
+// sample fallback, and run shutdown restore) and stays unchanged on no-op
+// ticks or non-docker Start.
+func TestMemoryLimitGenerationBumpsOnInstallAndRestore(t *testing.T) {
+	t.Cleanup(SetGoMemoryBudgetForTest(0))
+
+	t.Run("applySoftLimit_refit_and_noop_and_restore", func(t *testing.T) {
+		f := sidecarMemory()
+		g := fakeGuard(t, 1024, 64, f)
+		g.softLimit = int64(float64(mib(1024)) * 0.9)
+
+		var genDuringInstall uint64
+		origSet := g.setMemoryLimit
+		g.setMemoryLimit = func(b int64) int64 {
+			genDuringInstall = MemoryLimitGeneration()
+			return origSet(b)
+		}
+
+		// Initial sampleSoftLimit lowers GOMEMLIMIT from 90% of 1024 MiB to
+		// the fitted room (~708 MiB) and bumps generation strictly AFTER the
+		// install callback runs.
+		g0 := MemoryLimitGeneration()
+		g.sampleSoftLimit()
+		g1 := MemoryLimitGeneration()
+		if g1 != g0+1 {
+			t.Fatalf("after initial sampleSoftLimit: gen=%d, want %d", g1, g0+1)
+		}
+		if genDuringInstall != g0 {
+			t.Fatalf("generation bumped before setMemoryLimit finished: saw %d during install, want %d", genDuringInstall, g0)
+		}
+		budgetBefore := GoMemoryBudget()
+
+		// A steady tick where non-Go memory has not moved does not reinstall
+		// GOMEMLIMIT and must not bump the generation.
+		g.sample()
+		if gNoop := MemoryLimitGeneration(); gNoop != g1 {
+			t.Fatalf("no-op sample bumped generation: got %d, want %d", gNoop, g1)
+		}
+
+		// Non-Go memory grows by 100 MiB while GoMemoryBudget stays unchanged:
+		// applySoftLimit re-fits GOMEMLIMIT down and bumps generation.
+		f.ws += mib(100)
+		g.sample()
+		g2 := MemoryLimitGeneration()
+		if GoMemoryBudget() != budgetBefore {
+			t.Fatalf("expected GoMemoryBudget unchanged across re-fit: got %d, want %d", GoMemoryBudget(), budgetBefore)
+		}
+		if g2 != g1+1 {
+			t.Fatalf("after applySoftLimit re-fit: gen=%d, want %d", g2, g1+1)
+		}
+
+		// Stopping run() restores prevMemLimit and bumps generation once more.
+		gBeforeRun := MemoryLimitGeneration()
+		simulate(t, g, defaultCheckInterval, nil)
+		gAfterRun := MemoryLimitGeneration()
+		if gAfterRun != gBeforeRun+1 {
+			t.Fatalf("run() shutdown restore did not bump generation: before=%d after=%d", gBeforeRun, gAfterRun)
+		}
+	})
+
+	t.Run("unmeasured_sample_fallback_bumps_generation", func(t *testing.T) {
+		f := &fakeMemory{ws: mib(40), noStat: true, m: goFig(20, 10, 2, 30)}
+		g := fakeGuard(t, 1024, 64, f)
+		g.softLimit = mib(900) // differs from goMemTarget (~864 MiB)
+		g0 := MemoryLimitGeneration()
+		g.sample()
+		if g1 := MemoryLimitGeneration(); g1 != g0+1 {
+			t.Fatalf("unmeasured fallback sample did not bump generation: got %d, want %d", g1, g0+1)
+		}
+	})
+
+	t.Run("start_disabled_does_not_bump_and_test_helper_bumps_without_budget_change", func(t *testing.T) {
+		g0 := MemoryLimitGeneration()
+		if err := Start(context.Background(), zap.NewNop(), false, 256); err != nil {
+			t.Fatalf("non-docker Start returned err: %v", err)
+		}
+		if g1 := MemoryLimitGeneration(); g1 != g0 {
+			t.Fatalf("non-docker Start bumped generation: got %d, want %d", g1, g0)
+		}
+
+		restoreGB := SetGoMemoryBudgetForTest(mib(460))
+		defer restoreGB()
+		prev := debug.SetMemoryLimit(mib(512))
+		defer debug.SetMemoryLimit(prev)
+
+		gBefore := MemoryLimitGeneration()
+		restoreLim := SetMemoryLimitForTest(mib(128))
+		gMid := MemoryLimitGeneration()
+		if gMid != gBefore+1 {
+			t.Fatalf("SetMemoryLimitForTest gen=%d, want %d", gMid, gBefore+1)
+		}
+		if got := debug.SetMemoryLimit(-1); got != mib(128) {
+			t.Fatalf("GOMEMLIMIT after SetMemoryLimitForTest = %d, want %d", got, mib(128))
+		}
+		if GoMemoryBudget() != mib(460) {
+			t.Fatalf("SetMemoryLimitForTest mutated GoMemoryBudget: got %d, want %d", GoMemoryBudget(), mib(460))
+		}
+		restoreLim()
+		gEnd := MemoryLimitGeneration()
+		if gEnd != gMid+1 {
+			t.Fatalf("restore from SetMemoryLimitForTest gen=%d, want %d", gEnd, gMid+1)
+		}
+		if got := debug.SetMemoryLimit(-1); got != mib(512) {
+			t.Fatalf("GOMEMLIMIT after restore = %d, want %d", got, mib(512))
+		}
+	})
+
+	t.Run("real_start_bumps_generation_on_initial_install", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("memoryguard cgroup start requires Linux")
+		}
+		prev := debug.SetMemoryLimit(math.MaxInt64)
+		defer debug.SetMemoryLimit(prev)
+		ctx, cancel := context.WithCancel(context.Background())
+		g0 := MemoryLimitGeneration()
+		if err := Start(ctx, zap.NewNop(), true, 256); err != nil {
+			cancel()
+			t.Fatalf("memoryguard.Start: %v", err)
+		}
+		g1 := MemoryLimitGeneration()
+		if g1 <= g0 {
+			cancel()
+			t.Fatalf("real Start did not bump MemoryLimitGeneration: before=%d after=%d", g0, g1)
+		}
+		cancel()
+		deadline := time.Now().Add(5 * time.Second)
+		for (MemoryLimitGeneration() == g1 || GoMemoryBudget() != 0) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if MemoryLimitGeneration() <= g1 {
+			t.Fatalf("real Start shutdown did not bump MemoryLimitGeneration: afterStart=%d afterCancel=%d", g1, MemoryLimitGeneration())
+		}
+		if GoMemoryBudget() != 0 {
+			t.Fatalf("real Start shutdown did not clear GoMemoryBudget: got %d", GoMemoryBudget())
+		}
+	})
+}
