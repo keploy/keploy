@@ -2617,9 +2617,15 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	unfiltered = extractReadThrough(unfiltered, &readThroughIn, &m.readThrough.memo)
 	explicitStartup = extractReadThrough(explicitStartup, &readThroughIn, &m.readThrough.memo)
 	var windowedInitialItems []IndexedMock
+	tsFirstStart := firstStart
+	if isInitialStaging && m.boundaryPending {
+		tsFirstStart = m.cutoffSeeded
+	} else if tsFirstStart.IsZero() {
+		tsFirstStart = m.cutoffSeeded
+	}
 	if windowedInitial {
 		var err error
-		windowedInitialItems, err = unfWin.buildInitialResident(gen, applyMapping, mockMapping, start, end, &readThroughIn, &m.readThrough.memo)
+		windowedInitialItems, err = unfWin.buildInitialResident(gen, applyMapping, mockMapping, start, end, tsFirstStart, &readThroughIn, &m.readThrough.memo)
 		if err != nil {
 			return err
 		}
@@ -2630,7 +2636,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			}
 		}
 	} else if windowedSlide {
-		slideKinds, err := unfWin.slideForTest(m, applyMapping, mockMapping, start, end, gen, &readThroughIn)
+		slideKinds, err := unfWin.slideForTest(m, applyMapping, mockMapping, start, end, tsFirstStart, gen, &readThroughIn)
 		if err != nil {
 			return err
 		}
@@ -5487,7 +5493,9 @@ func (m *MockManager) swapStatelessDNSLocked(from, to *models.Mock) bool {
 	for i, cur := range list {
 		if cur == from {
 			list[i] = to
-			sortStatelessDNSList(list)
+			if customComparator(from.TestModeInfo, to.TestModeInfo) != 0 {
+				sortStatelessDNSList(list)
+			}
 			return true
 		}
 	}

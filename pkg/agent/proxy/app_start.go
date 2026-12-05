@@ -185,8 +185,9 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	startup := append([]*models.Mock(nil), start.startup...)
 	ownForStaging(&filtered, &unfiltered, &startup)
 	if start.windowed {
+		var stageErr error
 		if w := m.activeUnfilteredWindow(); w != nil && w.InFlight() > 0 {
-			// R4-1: RearmAppStart respects the same in-flight guard as boundary
+			// RearmAppStart respects the same in-flight guard as boundary
 			// eviction — defer evicting active resident mocks while a matcher
 			// call is in flight and log one structured WARN.
 			w.evictionDeferredCount.Add(1)
@@ -194,9 +195,16 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 				m.logger.Warn("RearmAppStart deferred window eviction while matcher call is in flight",
 					zap.Int64("inFlight", w.InFlight()))
 			}
-			_ = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
+			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
 		} else {
-			m.setMocksWithWindowLocked(filtered, unfiltered, startup, models.BaseTime, start.end, false)
+			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, startup, models.BaseTime, start.end, false, false, false, false, nil)
+		}
+		if stageErr != nil {
+			m.swapMu.Unlock()
+			if m.logger != nil {
+				m.logger.Error("RearmAppStart failed to re-stage windowed app start", zap.Error(stageErr))
+			}
+			return stageErr
 		}
 	} else {
 		m.setMocksWithWindowLocked(filtered, unfiltered, startup, models.BaseTime, start.end, false)

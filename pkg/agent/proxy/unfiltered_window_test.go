@@ -117,7 +117,7 @@ func TestUnfilteredWindow_R31_MergedTreeOrder(t *testing.T) {
 	testStart := base.Add(520 * time.Second)
 	testEnd := base.Add(522 * time.Second)
 	startupMock := makeTestWindowMock("st-after", testWindowKind, base.Add(-10*time.Second), map[string]string{"target": "yes"})
-	mm.SetMocksWithWindow([]*models.Mock{startupMock}, nil, testStart, testEnd)
+	mm.SetFilteredMocksWithMappingWindow([]*models.Mock{startupMock}, nil, testStart, testEnd)
 
 	// Verify precondition: u-0005 is off-heap and u-0520 is resident!
 	win.mu.Lock()
@@ -1177,7 +1177,7 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 		t.Fatal("B2 fail-closed violation: GetStatelessMocksWithErr returned nil error on closed spill store")
 	}
 
-	p := &Proxy{logger: zap.NewNop(), mockManager: mm}
+	p := &Proxy{logger: zap.NewNop(), mockManager: mm, errChannel: make(chan error, 4)}
 	q := dns.Question{Name: "ordered.rv.local.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	entry := p.resolveUncachedDNSResponse(q, models.MODE_TEST, true, base, nil)
 	if entry.Msg == nil || entry.Rcode != dns.RcodeServerFailure {
@@ -1186,6 +1186,14 @@ func TestUnfilteredWindow_B2_DNSOrderAndFailClosedSERVFAIL(t *testing.T) {
 			rcode = entry.Rcode
 		}
 		t.Fatalf("B2 fail-closed violation: resolveUncachedDNSResponse returned rcode=%d, want SERVFAIL (%d)", rcode, dns.RcodeServerFailure)
+	}
+	select {
+	case repErr := <-p.errChannel:
+		if !strings.Contains(repErr.Error(), "keploy internal DNS mock window lookup error") {
+			t.Fatalf("DNS internal error report mismatch: got %q", repErr.Error())
+		}
+	default:
+		t.Fatal("expected DNS store read failure to surface an internal error report on errChannel")
 	}
 }
 
@@ -1249,5 +1257,153 @@ func TestWindowIndex_BatchInsertRemoveParity(t *testing.T) {
 	}
 	if !datedEq || !undatedEq || !oddEq {
 		t.Fatalf("windowIndex batch internal slice parity mismatch: datedEq=%v undatedEq=%v oddEq=%v", datedEq, undatedEq, oddEq)
+	}
+}
+
+// TestUnfilteredWindow_TimestampMode_StampingOrderingAndRearmError verifies:
+//   - Timestamp-mode staging (applyMapping=false) marks in-window, startup, and
+//     untimed mocks IsFiltered=true and orders them ahead of out-of-window
+//     IsFiltered=false mocks, matching FilterConfigMocksTierAwareNoDeepCopy for
+//     both resident pinned kinds and on-demand admitted DNS mocks;
+//   - Transitioning mapped -> timestamp -> timestamp -> mapped cleanly restamps
+//     and reorders surviving resident mocks without LoadAll;
+//   - RearmAppStart propagates windowed store errors instead of discarding them.
+func TestUnfilteredWindow_TimestampMode_StampingOrderingAndRearmError(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	first := base.Add(10 * time.Second)
+
+	var mocks []*models.Mock
+	for j := 0; j < 6; j++ {
+		ts := first.Add(time.Duration(j) * 10 * time.Second)
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("pin-pg-%02d", j),
+			Kind:    models.PostgresV3,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		})
+	}
+	for j := 0; j < 4; j++ {
+		ts := first.Add(time.Duration(j) * 10 * time.Second)
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("ts-dns-%02d", j),
+			Kind:    models.DNS,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				DNSReq:           &models.DNSReq{Name: "ts.local.", Qtype: dns.TypeA},
+				DNSResp:          &models.DNSResp{Rcode: dns.RcodeSuccess, Answers: []string{fmt.Sprintf("ts.local. 60 IN A 10.1.0.%d", j+1)}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		})
+	}
+	for j := 0; j < 200; j++ {
+		ts := first.Add(2*time.Minute + time.Duration(j)*time.Second)
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("pad-dns-%03d", j),
+			Kind:    models.DNS,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				DNSReq:           &models.DNSReq{Name: fmt.Sprintf("pad-%d.local.", j), Qtype: dns.TypeA},
+				DNSResp:          &models.DNSResp{Rcode: dns.RcodeSuccess},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		})
+	}
+
+	disk, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range mocks {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := NewUnfilteredWindow(disk, 128<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedStartupCutoff(first)
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(time.Hour))
+
+	// 1. Mapped test: chronological order, only mapped entry has IsFiltered=true.
+	mm.SetFilteredMocksWithMappingWindow(nil, []string{"pin-pg-03"}, first, first.Add(2*time.Second))
+	pgs, err := mm.GetUnFilteredMocksByKind(models.PostgresV3)
+	if err != nil || len(pgs) != 6 {
+		t.Fatalf("mapped PostgresV3 len=%d err=%v", len(pgs), err)
+	}
+	if pgs[0].Name != "pin-pg-00" || pgs[0].TestModeInfo.IsFiltered || !pgs[3].TestModeInfo.IsFiltered {
+		t.Fatalf("mapped order/stamping mismatch: head=%s:%v idx3=%s:%v",
+			pgs[0].Name, pgs[0].TestModeInfo.IsFiltered, pgs[3].Name, pgs[3].TestModeInfo.IsFiltered)
+	}
+
+	// 2. Unmapped timestamp-mode test at [first+20s, first+22s]: pin-pg-02 and ts-dns-02
+	// must get IsFiltered=true and sort first ahead of 00/01/03...
+	t2Start := first.Add(20 * time.Second)
+	t2End := t2Start.Add(2 * time.Second)
+	if !mm.SetFilteredMocksWithWindow(nil, t2Start, t2End) {
+		t.Fatal("SetFilteredMocksWithWindow failed")
+	}
+	pgs, err = mm.GetUnFilteredMocksByKind(models.PostgresV3)
+	if err != nil || len(pgs) != 6 {
+		t.Fatalf("timestamp PostgresV3 len=%d err=%v", len(pgs), err)
+	}
+	if pgs[0].Name != "pin-pg-02" || !pgs[0].TestModeInfo.IsFiltered || pgs[1].Name != "pin-pg-00" || pgs[1].TestModeInfo.IsFiltered {
+		t.Fatalf("timestamp PostgresV3 mismatch: [0]=%s:%v [1]=%s:%v",
+			pgs[0].Name, pgs[0].TestModeInfo.IsFiltered, pgs[1].Name, pgs[1].TestModeInfo.IsFiltered)
+	}
+	_, dnsUnf, err := mm.GetStatelessMocksWithErr(models.DNS, "ts.local.")
+	if err != nil || len(dnsUnf) != 4 {
+		t.Fatalf("timestamp DNS len=%d err=%v", len(dnsUnf), err)
+	}
+	if dnsUnf[0].Name != "ts-dns-02" || !dnsUnf[0].TestModeInfo.IsFiltered || dnsUnf[1].Name != "ts-dns-00" || dnsUnf[1].TestModeInfo.IsFiltered {
+		t.Fatalf("timestamp DNS order/stamping mismatch: [0]=%s:%v [1]=%s:%v",
+			dnsUnf[0].Name, dnsUnf[0].TestModeInfo.IsFiltered, dnsUnf[1].Name, dnsUnf[1].TestModeInfo.IsFiltered)
+	}
+
+	// 3. Transition back to mapped test: order returns to chronological.
+	mm.SetFilteredMocksWithMappingWindow(nil, []string{"pin-pg-05"}, first.Add(30*time.Second), first.Add(32*time.Second))
+	pgs, err = mm.GetUnFilteredMocksByKind(models.PostgresV3)
+	if err != nil || len(pgs) != 6 {
+		t.Fatalf("remapped PostgresV3 len=%d err=%v", len(pgs), err)
+	}
+	if pgs[0].Name != "pin-pg-00" || pgs[0].TestModeInfo.IsFiltered || !pgs[5].TestModeInfo.IsFiltered {
+		t.Fatalf("remapped PostgresV3 mismatch: [0]=%s:%v [5]=%s:%v",
+			pgs[0].Name, pgs[0].TestModeInfo.IsFiltered, pgs[5].Name, pgs[5].TestModeInfo.IsFiltered)
+	}
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("expected zero LoadAll calls across mapped/timestamp transitions, got %d", disk.LoadAllCalls())
+	}
+
+	// 4. Verify RearmAppStart propagates windowed staging errors rather than discarding them.
+	mm2 := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm2.Close)
+	mm2.ResetForReplaySession()
+	mm2.ArmSetFence()
+	win2, err := NewUnfilteredWindow(disk, 128<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow(2): %v", err)
+	}
+	mm2.SetUnfilteredWindow(win2)
+	mm2.SetMocksWithWindow(nil, nil, models.BaseTime, first.Add(time.Hour))
+	_ = disk.Close()
+	if err := mm2.RearmAppStart(); err == nil {
+		t.Fatal("expected RearmAppStart to return error when windowed spill store is closed, got nil")
 	}
 }

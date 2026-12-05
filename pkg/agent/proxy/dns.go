@@ -1136,6 +1136,24 @@ func (p *Proxy) resolveUncachedDNSResponse(question dns.Question, mode models.Mo
 					zap.String("qname", question.Name),
 					zap.Uint16("qtype", question.Qtype),
 					zap.Error(err))
+				if p.errChannel != nil || p.workersServed() {
+					now := time.Now()
+					report := &models.MockMismatchReport{
+						At:            now,
+						Protocol:      "DNS",
+						ActualSummary: fmt.Sprintf("%s %s", dns.TypeToString[question.Qtype], question.Name),
+						Command:       dns.TypeToString[question.Qtype],
+						NextSteps:     fmt.Sprintf("Keploy internal error: DNS mock window store read failed (%v); inspect agent logs and disk/temp storage.", err),
+						HostTag:       p.dnsKeys().HostTag(question.Name),
+					}
+					integrations.StampMark(report, mark)
+					p.sendDNSMiss(models.ParserError{
+						ParserErrorType: models.ErrMockNotFound,
+						Err:             fmt.Errorf("keploy internal DNS mock window lookup error for %s (%s): %w", p.dnsName(question.Name), dns.TypeToString[question.Qtype], err),
+						At:              now,
+						MismatchReport:  report,
+					}, question)
+				}
 				msg := new(dns.Msg)
 				msg.SetRcode(&dns.Msg{Question: []dns.Question{question}}, dns.RcodeServerFailure)
 				return dnsCacheEntry{Msg: msg}

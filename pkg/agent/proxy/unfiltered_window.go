@@ -26,12 +26,13 @@ type windowOverlayEntry struct {
 }
 
 type windowResidentRec struct {
-	globalIdx uint32
-	name      string
-	kind      models.Kind
-	key       models.TestModeInfo
-	estBytes  int64
-	isPinned  bool
+	globalIdx       uint32
+	name            string
+	kind            models.Kind
+	key             models.TestModeInfo
+	preSetSortOrder int64
+	estBytes        int64
+	isPinned        bool
 }
 
 // UnfilteredWindowStats exposes counters for differential gates, scale proofs,
@@ -106,7 +107,11 @@ type UnfilteredWindow struct {
 	pinnedKinds      map[models.Kind]bool
 	replacedNames    map[string]bool
 
+	applyMapping     bool
 	currentMapping   map[string]bool
+	tsStart          time.Time
+	tsEnd            time.Time
+	tsFirstStart     time.Time
 	mappedIdxs       map[uint32]struct{}
 	floorLo, floorHi int
 	bandLo, bandHi   int
@@ -307,41 +312,68 @@ func (w *UnfilteredWindow) warnOverrunLocked(reason string) {
 	}
 }
 
-// stampAdmittedMock applies every required staging stamp to a freshly decoded
-// IndexedMock: StagedSet, IsFiltered (according to currentMapping/timestamp
-// mode), canonical {SortOrder: g+1, ID: g}, N1 overlay (applied strictly AFTER
-// IsFiltered!), and MarkPooled. Returns (mock, include).
-func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64, applyMapping bool, mapping map[string]bool, applyOverlay bool) (*models.Mock, bool) {
-	mk := im.Mock
+// stampKeyAndFilterLocked applies staging StagedSet, IsFiltered, Lifetime,
+// canonical SortOrder, and ID to mk according to the active mapping or
+// timestamp mode. In mapping mode, untouched mocks receive SortOrder = g+1.
+// In timestamp mode, pkg.StampConfigMockForTimestampWindow mirrors
+// FilterConfigMocksTierAwareNoDeepCopy: filtered-partition mocks receive
+// SortOrder = g-N (in [-N, -1], sorting strictly ahead of unfiltered mocks in
+// chronological GlobalIdx order), unfiltered-partition mocks receive
+// SortOrder = g+1 (in [1, N]), and excluded mocks return false.
+func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx int, preSetSort int64, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time) bool {
 	if mk == nil {
-		return nil, false
-	}
-	if w.replacedNames[mk.Name] {
-		return nil, false
-	}
-	if applyOverlay {
-		if ov, ok := w.overlay[mk.Name]; ok {
-			if ov.deleted {
-				return nil, false
-			}
-			if ov.postServe != nil {
-				return ov.postServe, true
-			}
-		}
+		return false
 	}
 	mk.TestModeInfo.StagedSet = setGen
+	filteredPartition := false
 	if applyMapping {
 		mk.TestModeInfo.IsFiltered = mapping[mk.Name]
 	} else {
-		isUntimed := mk.IsReadThrough() || mk.Spec.ReqTimestampMock.IsZero() || mk.Spec.ResTimestampMock.IsZero()
-		mk.TestModeInfo.IsFiltered = isUntimed
+		var include bool
+		include, filteredPartition = pkg.StampConfigMockForTimestampWindow(w.logger, mk, tsStart, tsEnd, false, tsFirstStart)
+		if !include {
+			return false
+		}
 	}
-	if mk.TestModeInfo.SortOrder == 0 {
-		mk.TestModeInfo.SortOrder = int64(im.GlobalIdx) + 1
+	if preSetSort != 0 {
+		mk.TestModeInfo.SortOrder = preSetSort
+	} else if !applyMapping && filteredPartition {
+		mk.TestModeInfo.SortOrder = int64(globalIdx) - int64(w.totalCount)
+	} else {
+		mk.TestModeInfo.SortOrder = int64(globalIdx) + 1
 	}
-	mk.TestModeInfo.ID = im.GlobalIdx
+	mk.TestModeInfo.ID = globalIdx
+	return true
+}
+
+// stampAdmittedMockLocked applies every required staging stamp to a freshly
+// decoded IndexedMock: StagedSet, IsFiltered (according to mapping or
+// timestamp mode), canonical SortOrder and ID, per-test overlay (applied
+// strictly AFTER IsFiltered), and MarkPooled. Returns (mock, preSetSort, include).
+func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time, applyOverlay bool) (*models.Mock, int64, bool) {
+	mk := im.Mock
+	if mk == nil {
+		return nil, 0, false
+	}
+	if w.replacedNames[mk.Name] {
+		return nil, 0, false
+	}
+	preSetSort := mk.TestModeInfo.SortOrder
+	if applyOverlay {
+		if ov, ok := w.overlay[mk.Name]; ok {
+			if ov.deleted {
+				return nil, 0, false
+			}
+			if ov.postServe != nil {
+				return ov.postServe, preSetSort, true
+			}
+		}
+	}
+	if !w.stampKeyAndFilterLocked(mk, im.GlobalIdx, preSetSort, setGen, applyMapping, mapping, tsStart, tsEnd, tsFirstStart) {
+		return nil, 0, false
+	}
 	mk.MarkPooled()
-	return mk, true
+	return mk, preSetSort, true
 }
 
 // computeBandLocked expands [floorLo, floorHi) symmetrically within
@@ -401,7 +433,7 @@ func (w *UnfilteredWindow) computeBandLocked(floorLo, floorHi int, protectedByte
 // HTTP after urlNoise) across RearmAppStart, and centers on [start, end] +
 // mockMapping when called mid-set (e.g. LoadGen refresh).
 // Caller holds MockManager.swapMu.
-func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool, mockMapping []string, start, end time.Time, readThroughOut *[]readThroughStaged, memo *readThroughMemo) ([]IndexedMock, error) {
+func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool, mockMapping []string, start, end, firstStart time.Time, readThroughOut *[]readThroughStaged, memo *readThroughMemo) ([]IndexedMock, error) {
 	pinned, err := w.store.LoadPinnedWithIdx()
 	if err != nil {
 		return nil, err
@@ -458,7 +490,11 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 	w.residentBytes = 0
 	w.pinnedIdxs = make(map[uint32]struct{}, len(pinned))
 	w.mappedIdxs = make(map[uint32]struct{}, len(mappedMocks))
+	w.applyMapping = applyMapping
 	w.currentMapping = newMapping
+	w.tsStart = start
+	w.tsEnd = end
+	w.tsFirstStart = firstStart
 	w.admitOrder = nil
 	w.completeKeys = make(map[string]struct{})
 	w.giantKeys = make(map[string]struct{})
@@ -528,7 +564,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 				return
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
+		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
 		if !ok {
 			return
 		}
@@ -536,12 +572,13 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 		est := estimateDecodedMockBytes(mk)
 		g := uint32(im.GlobalIdx)
 		w.resident[g] = windowResidentRec{
-			globalIdx: g,
-			name:      mk.Name,
-			kind:      mk.Kind,
-			key:       mk.TestModeInfo,
-			estBytes:  est,
-			isPinned:  isPinned,
+			globalIdx:       g,
+			name:            mk.Name,
+			kind:            mk.Kind,
+			key:             mk.TestModeInfo,
+			preSetSortOrder: preSetSort,
+			estBytes:        est,
+			isPinned:        isPinned,
 		}
 		if mk.Name != "" {
 			w.residentByName[mk.Name] = g
@@ -566,7 +603,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 		addItem(im, isPin)
 	}
 	slices.SortFunc(merged, func(a, b IndexedMock) int {
-		return a.GlobalIdx - b.GlobalIdx
+		return customComparator(a.Mock.TestModeInfo, b.Mock.TestModeInfo)
 	})
 	if w.residentBytes > w.budgetBytes {
 		w.warnOverrunLocked("initial_staging")
@@ -579,7 +616,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 // (R3-3: slides, overlay restore, IsFiltered delta, W_admit LRU eviction, and
 // 85% GOMEMLIMIT shrink run ONLY here). Returns the set of touched kinds.
 // Caller holds MockManager.swapMu.
-func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockMapping []string, start, end time.Time, setGen uint64, readThroughOut *[]readThroughStaged) (map[models.Kind]struct{}, error) {
+func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockMapping []string, start, end, firstStart time.Time, setGen uint64, readThroughOut *[]readThroughStaged) (map[models.Kind]struct{}, error) {
 	w.slideCount.Add(1)
 	touched := make(map[models.Kind]struct{})
 
@@ -657,12 +694,37 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 
 	newBandLo, newBandHi := w.computeBandLocked(newFloorLo, newFloorHi, protectedBytes, targetBudget)
 
+	prevApplyMapping := w.applyMapping
+	prevTsStart := w.tsStart
+	prevTsEnd := w.tsEnd
+	prevTsFirstStart := w.tsFirstStart
+	needFullRestamp := !applyMapping || !prevApplyMapping
+	if !applyMapping && !prevApplyMapping &&
+		start.Equal(prevTsStart) && end.Equal(prevTsEnd) && firstStart.Equal(prevTsFirstStart) {
+		needFullRestamp = false
+	}
+
 	// Collect range indices to decode that are not currently resident (or were deleted in prevOverlay).
 	var needBandIdxs []uint32
+	needBandSeen := make(map[uint32]struct{})
 	for g := newBandLo; g < newBandHi; g++ {
 		ug := uint32(g)
 		if _, ok := w.resident[ug]; !ok {
 			needBandIdxs = append(needBandIdxs, ug)
+			needBandSeen[ug] = struct{}{}
+		}
+	}
+	// If the previous test ran in timestamp mode, a pinned mock may have been
+	// excluded by that window (e.g. window-bound); reload any missing pinned
+	// globalIdxs so they re-enter when included by the new window or mapping.
+	if !prevApplyMapping {
+		for ug := range w.pinnedIdxs {
+			if _, ok := w.resident[ug]; !ok {
+				if _, dup := needBandSeen[ug]; !dup {
+					needBandIdxs = append(needBandIdxs, ug)
+					needBandSeen[ug] = struct{}{}
+				}
+			}
 		}
 	}
 	// Collect globalIdxs of resident mocks mutated in prevOverlay that will remain
@@ -895,8 +957,30 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if !alive {
 			continue
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
+		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
 		if !ok {
+			// Mock is excluded under the new window or replacement set; remove
+			// its old resident entry cleanly rather than leaving dirty state.
+			delete(w.resident, ug)
+			if curG, okName := w.residentByName[oldRec.name]; okName && curG == ug {
+				delete(w.residentByName, oldRec.name)
+			}
+			w.residentByKind[oldRec.kind]--
+			if w.residentByKind[oldRec.kind] <= 0 {
+				delete(w.residentByKind, oldRec.kind)
+			}
+			w.residentBytes -= oldRec.estBytes
+			evictKeysGlobal = append(evictKeysGlobal, oldRec.key)
+			evictByKind[oldRec.kind] = append(evictByKind[oldRec.kind], oldRec.key)
+			touched[oldRec.kind] = struct{}{}
+			if oldRec.kind == models.DNS {
+				if evictDNSNames == nil {
+					evictDNSNames = make(map[string]struct{})
+				}
+				evictDNSNames[oldRec.name] = struct{}{}
+			}
+			w.completeKeys = make(map[string]struct{})
+			w.giantKeys = make(map[string]struct{})
 			continue
 		}
 		restoredIdxs[ug] = struct{}{}
@@ -906,6 +990,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		restoreByKind[mk.Kind] = append(restoreByKind[mk.Kind], treeBatchEntry{key: mk.TestModeInfo, mk: mk})
 		w.residentBytes += estimateDecodedMockBytes(mk) - oldRec.estBytes
 		oldRec.key = mk.TestModeInfo
+		oldRec.preSetSortOrder = preSetSort
 		oldRec.estBytes = estimateDecodedMockBytes(mk)
 		w.resident[ug] = oldRec
 		touched[mk.Kind] = struct{}{}
@@ -918,11 +1003,19 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		}
 	}
 
-	// Step 3: Prepare IsFiltered flips for surviving resident mocks whose
-	// IsFiltered status changed between old mapping and new mapping.
+	// Step 3: Prepare IsFiltered / SortOrder updates for surviving resident mocks.
+	// On mapped -> mapped transitions, only oldMapping Δ newMapping can change.
+	// When entering, leaving, or sliding a timestamp-mode window, every surviving
+	// resident mock is checked against the active mode (bounded by budgetBytes).
 	oldMapping := w.currentMapping
 	flipIdxs := make([]uint32, 0)
-	if applyMapping {
+	if needFullRestamp {
+		for g := range w.resident {
+			if _, done := restoredIdxs[g]; !done {
+				flipIdxs = append(flipIdxs, g)
+			}
+		}
+	} else if applyMapping {
 		for name := range oldMapping {
 			if !newMapping[name] {
 				if g, ok := w.residentByName[name]; ok {
@@ -938,14 +1031,6 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 					if _, done := restoredIdxs[g]; !done {
 						flipIdxs = append(flipIdxs, g)
 					}
-				}
-			}
-		}
-	} else {
-		for name := range oldMapping {
-			if g, ok := w.residentByName[name]; ok {
-				if _, done := restoredIdxs[g]; !done {
-					flipIdxs = append(flipIdxs, g)
 				}
 			}
 		}
@@ -967,19 +1052,20 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				continue
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, false)
+		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
 		if !ok {
 			continue
 		}
 		_, isPin := w.pinnedIdxs[ug]
 		est := estimateDecodedMockBytes(mk)
 		w.resident[ug] = windowResidentRec{
-			globalIdx: ug,
-			name:      mk.Name,
-			kind:      mk.Kind,
-			key:       mk.TestModeInfo,
-			estBytes:  est,
-			isPinned:  isPin,
+			globalIdx:       ug,
+			name:            mk.Name,
+			kind:            mk.Kind,
+			key:             mk.TestModeInfo,
+			preSetSortOrder: preSetSort,
+			estBytes:        est,
+			isPinned:        isPin,
 		}
 		if mk.Name != "" {
 			w.residentByName[mk.Name] = ug
@@ -998,7 +1084,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 
 	// Commit updated boundary state.
+	w.applyMapping = applyMapping
 	w.currentMapping = newMapping
+	w.tsStart = start
+	w.tsEnd = end
+	w.tsFirstStart = firstStart
 	w.mappedIdxs = newMappedIdxs
 	w.floorLo, w.floorHi = newFloorLo, newFloorHi
 	w.bandLo, w.bandHi = newBandLo, newBandHi
@@ -1018,6 +1108,8 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	if m.statelessUnfiltered == nil {
 		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
 	}
+	var dropKeysGlobal []models.TestModeInfo
+	dropByKind := make(map[models.Kind][]models.TestModeInfo)
 	if m.unfiltered != nil {
 		if len(evictKeysGlobal) > 0 {
 			m.unfiltered.removeBatchIncremental(evictKeysGlobal)
@@ -1044,17 +1136,36 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			if !ok || cur == nil {
 				continue
 			}
-			var wantFiltered bool
-			if applyMapping {
-				wantFiltered = newMapping[cur.Name]
-			} else {
-				wantFiltered = cur.IsReadThrough() || cur.Spec.ReqTimestampMock.IsZero() || cur.Spec.ResTimestampMock.IsZero()
-			}
-			if cur.TestModeInfo.IsFiltered == wantFiltered {
+			next := cur.ShallowCopy()
+			include := w.stampKeyAndFilterLocked(next, int(g), rec.preSetSortOrder, setGen, applyMapping, newMapping, start, end, firstStart)
+			if !include {
+				delete(w.resident, g)
+				if curG, okName := w.residentByName[rec.name]; okName && curG == g {
+					delete(w.residentByName, rec.name)
+				}
+				w.residentByKind[rec.kind]--
+				if w.residentByKind[rec.kind] <= 0 {
+					delete(w.residentByKind, rec.kind)
+				}
+				w.residentBytes -= rec.estBytes
+				dropKeysGlobal = append(dropKeysGlobal, cur.TestModeInfo)
+				dropByKind[cur.Kind] = append(dropByKind[cur.Kind], cur.TestModeInfo)
+				touched[cur.Kind] = struct{}{}
+				if cur.Kind == models.DNS {
+					if evictDNSNames == nil {
+						evictDNSNames = make(map[string]struct{})
+					}
+					evictDNSNames[cur.Name] = struct{}{}
+				}
+				w.completeKeys = make(map[string]struct{})
+				w.giantKeys = make(map[string]struct{})
 				continue
 			}
-			next := cur.ShallowCopy()
-			next.TestModeInfo.IsFiltered = wantFiltered
+			if cur.TestModeInfo.IsFiltered == next.TestModeInfo.IsFiltered &&
+				cur.TestModeInfo.SortOrder == next.TestModeInfo.SortOrder &&
+				cur.TestModeInfo.Lifetime == next.TestModeInfo.Lifetime {
+				continue
+			}
 			next.MarkPooled()
 			m.unfiltered.updateReplacing(cur.TestModeInfo, next.TestModeInfo, next, *cur)
 			if kt := m.unfilteredByKind[cur.Kind]; kt != nil {
@@ -1066,6 +1177,14 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			rec.key = next.TestModeInfo
 			w.resident[g] = rec
 			touched[cur.Kind] = struct{}{}
+		}
+		if len(dropKeysGlobal) > 0 {
+			m.unfiltered.removeBatchIncremental(dropKeysGlobal)
+		}
+	}
+	for k, keys := range dropByKind {
+		if kt := m.unfilteredByKind[k]; kt != nil {
+			kt.removeBatchIncremental(keys)
 		}
 	}
 	for k, keys := range evictByKind {
@@ -1238,7 +1357,8 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		w.mu.Unlock()
 		return nil
 	}
-	applyMapping := w.currentMapping != nil
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
 	var newEntries []treeBatchEntry
 	var newDNS []*models.Mock
 	var readThroughOut []readThroughStaged
@@ -1258,19 +1378,20 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 				continue
 			}
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, true)
+		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, true)
 		if !ok {
 			continue
 		}
 		_, isPin := w.pinnedIdxs[ug]
 		est := estimateDecodedMockBytes(mk)
 		w.resident[ug] = windowResidentRec{
-			globalIdx: ug,
-			name:      mk.Name,
-			kind:      mk.Kind,
-			key:       mk.TestModeInfo,
-			estBytes:  est,
-			isPinned:  isPin,
+			globalIdx:       ug,
+			name:            mk.Name,
+			kind:            mk.Kind,
+			key:             mk.TestModeInfo,
+			preSetSortOrder: preSetSort,
+			estBytes:        est,
+			isPinned:        isPin,
 		}
 		if mk.Name != "" {
 			w.residentByName[mk.Name] = ug
@@ -1390,7 +1511,8 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 			offIdxs = append(offIdxs, g)
 		}
 	}
-	applyMapping := w.currentMapping != nil
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
 	var mappingCopy map[string]bool
 	if applyMapping {
 		mappingCopy = make(map[string]bool, len(w.currentMapping))
@@ -1418,7 +1540,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 			if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
 				continue
 			}
-			mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, true)
+			mk, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, true)
 			if ok {
 				chunk = append(chunk, mk)
 			}
@@ -1558,7 +1680,8 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		return nil
 	}
 	w.pinnedKinds[kind] = true
-	applyMapping := w.currentMapping != nil
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
 	var newEntries []treeBatchEntry
 	var newDNS []*models.Mock
 	for _, im := range allKind {
@@ -1566,18 +1689,19 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		if _, already := w.resident[ug]; already {
 			continue
 		}
-		mk, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, true)
+		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, true)
 		if !ok {
 			continue
 		}
 		est := estimateDecodedMockBytes(mk)
 		w.resident[ug] = windowResidentRec{
-			globalIdx: ug,
-			name:      mk.Name,
-			kind:      mk.Kind,
-			key:       mk.TestModeInfo,
-			estBytes:  est,
-			isPinned:  true,
+			globalIdx:       ug,
+			name:            mk.Name,
+			kind:            mk.Kind,
+			key:             mk.TestModeInfo,
+			preSetSortOrder: preSetSort,
+			estBytes:        est,
+			isPinned:        true,
 		}
 		if mk.Name != "" {
 			w.residentByName[mk.Name] = ug
@@ -1773,7 +1897,8 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			replacedSnap[k] = v
 		}
 	}
-	applyMapping := w.currentMapping != nil
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
 	var mappingCopy map[string]bool
 	if applyMapping {
 		mappingCopy = make(map[string]bool, len(w.currentMapping))
@@ -1994,16 +2119,9 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		if mk == nil {
 			continue
 		}
-		mk.TestModeInfo.StagedSet = setGen
-		if applyMapping {
-			mk.TestModeInfo.IsFiltered = mappingCopy[mk.Name]
-		} else {
-			mk.TestModeInfo.IsFiltered = mk.IsReadThrough() || mk.Spec.ReqTimestampMock.IsZero() || mk.Spec.ResTimestampMock.IsZero()
+		if !w.stampKeyAndFilterLocked(mk, curMeta.GlobalIdx, curMeta.PreSetSortOrder, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart) {
+			continue
 		}
-		if mk.TestModeInfo.SortOrder == 0 {
-			mk.TestModeInfo.SortOrder = int64(curMeta.GlobalIdx) + 1
-		}
-		mk.TestModeInfo.ID = curMeta.GlobalIdx
 		if !visit(mk) {
 			return nil
 		}
@@ -2073,8 +2191,8 @@ func (w *UnfilteredWindow) rangeOffHeapRecordedBefore(t time.Time, visit func(*m
 }
 
 // appendStatelessDNSLocked inserts a DNS mock into m.statelessUnfiltered[models.DNS]
-// in canonical customComparator(IsFiltered, SortOrder, ID) order so DNS answers
-// always match full-pool staging order regardless of admission/restore order (B2).
+// in canonical customComparator(SortOrder, ID) order so DNS answers always
+// match full-pool staging order regardless of admission/restore order.
 // Caller holds m.treesMu.Lock().
 func (m *MockManager) appendStatelessDNSLocked(mk *models.Mock) {
 	if mk == nil || mk.Kind != models.DNS {

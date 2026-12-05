@@ -3,6 +3,9 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,5 +312,188 @@ func TestPass2Window_PreservesCarryOverAndFiltersConsumedPerTestMocks(t *testing
 	}
 	if sawPt005 {
 		t.Fatalf("consumed per-test mock pt-005 was NOT filtered out in Pass-2 windowed mode (M-CarryOver)")
+	}
+}
+
+// TestPass2Window_UnmappedPass2TestStaysWindowedZeroLoadAll verifies that an
+// unmapped Pass-2 test (UseMappingBased=true, empty MockMapping) keeps the
+// bounded UnfilteredWindow engaged with zero unfDisk.LoadAll calls while
+// matching FilterConfigMocksTierAwareNoDeepCopy's IsFiltered stamping and
+// filtered-first ordering across mapped <-> unmapped transitions.
+func TestPass2Window_UnmappedPass2TestStaysWindowedZeroLoadAll(t *testing.T) {
+	_ = httpparser.New
+	_ = mysqlreplayer.NoiseAdapter
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	t.Setenv(proxyPkg.EnvMockResidentBudget, "1MiB")
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	first := base.Add(10 * time.Second)
+	ctx := context.Background()
+
+	p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
+	t.Cleanup(p.mm.Close)
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	const unfCount = 1200
+	streamMocksViaPipe(t, a, 0, unfCount,
+		func(int) *models.Mock { return nil },
+		func(i int) *models.Mock {
+			ts := first.Add(time.Duration(i) * time.Second)
+			if i < 6 {
+				return makeScalePinnedKindMock(fmt.Sprintf("u-pg-%02d", i), models.PostgresV3, first.Add(time.Duration(i)*10*time.Second))
+			}
+			return makeScaleMySQLMock(fmt.Sprintf("u-my-%04d", i), fmt.Sprintf("SELECT v FROM t WHERE id = %d", i%50), ts)
+		},
+	)
+	st := loadStorage(t, a)
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime: models.BaseTime, BeforeTime: first.Add(time.Hour), FirstRecordedTestStart: first,
+		UseMappingBased: true, StrictMockWindow: true, AgentOwnsConsumed: true,
+	}); err != nil {
+		t.Fatalf("BaseTime UpdateMockParams: %v", err)
+	}
+	if p.mm.ActiveUnfilteredWindow() == nil {
+		t.Fatal("expected Pass-2 window active after BaseTime staging")
+	}
+
+	// Mapped T0 -> Unmapped T1 (timestamp mode at first+20s) -> Mapped T2.
+	steps := []struct {
+		start   time.Time
+		mapping []string
+		wantTop string
+		wantFlt bool
+	}{
+		{first, []string{"u-pg-04"}, "u-pg-00", false},
+		{first.Add(20 * time.Second), nil, "u-pg-02", true},
+		{first.Add(30 * time.Second), []string{"u-pg-05"}, "u-pg-00", false},
+	}
+	for i, step := range steps {
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime: step.start, BeforeTime: step.start.Add(2 * time.Second),
+			UseMappingBased: true, MockMapping: step.mapping, StrictMockWindow: true, AgentOwnsConsumed: true,
+		}); err != nil {
+			t.Fatalf("step %d UpdateMockParams: %v", i, err)
+		}
+		if p.mm.ActiveUnfilteredWindow() == nil {
+			t.Fatalf("step %d (mapped=%v): Pass-2 window detached unexpectedly", i, len(step.mapping) > 0)
+		}
+		pgs, err := p.mm.GetUnFilteredMocksByKind(models.PostgresV3)
+		if err != nil || len(pgs) != 6 {
+			t.Fatalf("step %d PostgresV3 len=%d err=%v", i, len(pgs), err)
+		}
+		if pgs[0].Name != step.wantTop || pgs[0].TestModeInfo.IsFiltered != step.wantFlt {
+			t.Fatalf("step %d PostgresV3 head = %s:%v, want %s:%v", i, pgs[0].Name, pgs[0].TestModeInfo.IsFiltered, step.wantTop, step.wantFlt)
+		}
+	}
+	if got := st.unfilteredDisk.LoadAllCalls(); got != 0 {
+		t.Fatalf("expected 0 unfDisk.LoadAll calls across mapped and unmapped Pass-2 tests, got %d", got)
+	}
+}
+
+// TestPass2Window_Agent1M_UnmappedTestFitsBudget drives Agent.UpdateMockParams
+// end to end over streamed MySQL mocks with an unmapped Pass-2 test (T2) in the
+// middle. Defaults to 5,000 mocks in CI and scales to 1,000,000 mocks when
+// KEPLOY_PASS2_AGENT_1M=1000000 is set for cgroup memory verification.
+func TestPass2Window_Agent1M_UnmappedTestFitsBudget(t *testing.T) {
+	_ = httpparser.New
+	_ = mysqlreplayer.NoiseAdapter
+	prevHooks := ActiveHooks
+	ActiveHooks = &captureHook{}
+	t.Cleanup(func() { ActiveHooks = prevHooks })
+
+	n := 5000
+	if raw := os.Getenv("KEPLOY_PASS2_AGENT_1M"); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
+			t.Fatalf("invalid KEPLOY_PASS2_AGENT_1M=%q", raw)
+		}
+	} else {
+		t.Setenv(proxyPkg.EnvMockResidentBudget, "1MiB")
+	}
+
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	first := base.Add(10 * time.Second)
+	const numTests = 6
+	span := time.Duration(n) * time.Millisecond
+	win := func(i int) (time.Time, time.Time) {
+		s := first.Add(time.Duration(i+1) * span / (numTests + 1))
+		return s, s.Add(200 * time.Millisecond)
+	}
+
+	var peakHeap atomic.Uint64
+	stop := make(chan struct{})
+	go func() {
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			runtime.ReadMemStats(&ms)
+			if ms.HeapInuse > peakHeap.Load() {
+				peakHeap.Store(ms.HeapInuse)
+			}
+		}
+	}()
+	defer close(stop)
+
+	ctx := context.Background()
+	p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
+	t.Cleanup(p.mm.Close)
+	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
+	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	t0 := time.Now()
+	streamMocksViaPipe(t, a, 0, n,
+		func(int) *models.Mock { return nil },
+		func(j int) *models.Mock {
+			ts := first.Add(time.Duration(j) * time.Millisecond)
+			return makeScaleMySQLMock(fmt.Sprintf("u-%07d", j), fmt.Sprintf("SELECT v FROM sc1m WHERE id = %d", j%50000), ts)
+		},
+	)
+	st := loadStorage(t, a)
+	t.Logf("AGENT1M ingest n=%d took=%v peakHeap=%.1fMiB", n, time.Since(t0), float64(peakHeap.Load())/(1<<20))
+
+	t0 = time.Now()
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime: models.BaseTime, BeforeTime: first.Add(span + time.Hour), FirstRecordedTestStart: first,
+		UseMappingBased: true, StrictMockWindow: true, AgentOwnsConsumed: true,
+	}); err != nil {
+		t.Fatalf("base: %v", err)
+	}
+	if p.mm.ActiveUnfilteredWindow() == nil {
+		t.Fatal("expected Pass-2 window active after BaseTime staging")
+	}
+	t.Logf("AGENT1M base took=%v window=true peakHeap=%.1fMiB", time.Since(t0), float64(peakHeap.Load())/(1<<20))
+
+	for i := 0; i < numTests; i++ {
+		s, e := win(i)
+		j := int(s.Sub(first)/time.Millisecond) + 50
+		if j >= n {
+			j = n - 1
+		}
+		var mapping []string
+		mapped := i != 2
+		if mapped {
+			mapping = []string{fmt.Sprintf("u-%07d", j)}
+		}
+		t0 = time.Now()
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime: s, BeforeTime: e, UseMappingBased: true, MockMapping: mapping, StrictMockWindow: true, AgentOwnsConsumed: true,
+		}); err != nil {
+			t.Fatalf("test %d: %v", i, err)
+		}
+		if p.mm.ActiveUnfilteredWindow() == nil {
+			t.Fatalf("test %d (mapped=%v): Pass-2 window detached unexpectedly", i, mapped)
+		}
+		t.Logf("AGENT1M T%d mapped=%v stage=%v window=true peakHeap=%.1fMiB", i, mapped, time.Since(t0), float64(peakHeap.Load())/(1<<20))
+	}
+	if got := st.unfilteredDisk.LoadAllCalls(); got != 0 {
+		t.Fatalf("expected 0 unfDisk.LoadAll calls, got %d", got)
 	}
 }
