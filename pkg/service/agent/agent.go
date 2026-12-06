@@ -118,11 +118,9 @@ type Agent struct {
 	lastCommittedStagingID string
 	stagingTTL             time.Duration // 0 uses defaultStoreMocksStageTTL
 
-	// strictLogOnce de-dupes the "strict mock window enabled" Info log
-	// so it fires at most once per agent process instead of once per
-	// test. Operators searching agent logs for strict-mode activity
-	// still find a hit; they just don't get swamped by one line per
-	// test on large suites.
+	// strictLogOnce keeps the Debug "strict mock-window containment is on"
+	// line to once per agent process instead of once per test, so a
+	// --debug log of a large suite is not swamped by it.
 	strictLogOnce sync.Once
 
 	// setupCtx is the Setup-scoped context captured during Setup().
@@ -2934,38 +2932,30 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		zap.Int("mockMappingCount", len(params.MockMapping)),
 		zap.Bool("strictMockWindow", params.StrictMockWindow))
 
-	// Strict mock-window is OPT-IN via either the per-call flag
-	// (params.StrictMockWindow) or the process-wide KEPLOY_STRICT_MOCK_WINDOW
-	// env override. Surface the EFFECTIVE state so operators searching
-	// agent logs for "strict mock window enabled" find hits regardless of
-	// which route they used — previously the log fired only on the per-call
-	// flag, making env-only opt-ins invisible.
+	// Strict mock-window comes from the per-call flag (params.StrictMockWindow,
+	// test.strictMockWindow, on by default) or this process's
+	// KEPLOY_STRICT_MOCK_WINDOW env override. Log the EFFECTIVE state, so a
+	// --debug log shows strict mode whichever route turned it on.
 	//
 	// keploy mock replay's own staging (params.ExactStaging) is no user's
 	// strict window: the notice, about keploy test's per-test windows, is
 	// not printed for it.
 	if strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow); strictEnabled && !params.ExactStaging {
-		// Fire the activation message at most once per agent process
-		// (sync.Once). Info (project logging policy disallows Warn for
-		// expected-default state); the escape-hatch names are embedded
-		// inline so operators hitting unexpected "missing mock" errors
-		// after an upgrade can opt out without digging through docs.
-		// Per-test diagnostics drop to Debug.
+		// Strict is the default, so this is the normal state of every
+		// keploy test run, not something to act on: it is logged at Debug,
+		// once per agent process (sync.Once). An INFO paragraph here printed
+		// on every run, passing ones included, and sent readers of the
+		// output after missing mocks that were not there (keploy/enterprise
+		// #3683). test.strictMockWindow: false is the opt-out that reaches
+		// every agent: it travels in these params, while the env var does
+		// not reach an agent started through sudo.
 		a.strictLogOnce.Do(func() {
-			a.logger.Info(
-				"strict mock-window containment is ACTIVE for this session — per-test mocks whose request "+
-					"timestamp falls outside the outer test window will be dropped rather than promoted "+
-					"across tests. If your replays start reporting missing mocks after an upgrade, this "+
-					"is likely why. To opt out: set KEPLOY_STRICT_MOCK_WINDOW=0 in the environment, OR "+
-					"test.strictMockWindow: false in keploy.yaml. A recording whose recorder stated each "+
-					"mock's lifetime (spec.metadata.lifetime) serves each test its own calls in every mode: "+
-					"declare an HTTP call every test may make in keploy.yaml (sessionCalls), or record the "+
-					"test set again.",
+			a.logger.Debug("strict mock-window containment is on",
 				zap.Bool("viaPerCallFlag", params.StrictMockWindow),
 				zap.Bool("viaEnvOverride", !params.StrictMockWindow && strictEnabled),
-				zap.String("escape_hatch_env", "KEPLOY_STRICT_MOCK_WINDOW=0"),
-				zap.String("escape_hatch_config", "test.strictMockWindow: false"))
+				zap.String("opt_out_config", "test.strictMockWindow: false"))
 		})
+		// Enterprise CI (python-postgres-tls) greps this line: keep its text.
 		a.logger.Debug("strict mock window active for test",
 			zap.Time("windowStart", params.AfterTime),
 			zap.Time("windowEnd", params.BeforeTime))
