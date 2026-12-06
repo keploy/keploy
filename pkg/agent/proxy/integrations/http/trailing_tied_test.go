@@ -483,25 +483,44 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 		t.Fatalf("followsVariables(async) = (%v, %q); want false naming async", ok, why)
 	}
 
-	t.Run("clock conflict under proven switch", func(t *testing.T) {
+	t.Run("word-level variable inside clock leaf refused under proven switch", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "1")
-		clockConflict := learnRecorded("mock-clock-conflict", time.Second, "POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:00Z"}`, nil, `{"ok":true}`)
-		clockConflict.Spec.Variables = models.MockVariables{
-			"tsVar": {Recorded: "2026-12-05T12:00:00Z", Bind: "body.ts"},
-		}
-		clockConflict.Spec.Clocks = map[string]models.ClockOffset{
-			"body.ts": {Res: time.Second, Layout: time.RFC3339},
-		}
-		if ok, why := fn(clockConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
-			t.Fatalf("followsVariables(clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
-		}
-		// Replay's fitVariablesIn must refuse the exact same fixture with the
-		// same clock-conflict reason (parity with followsVariables).
+		const recAt = "2026-12-05T12:00:00Z"
 		base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-		liveCall := liveReq("POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:01Z"}`)
-		liveCall.arrived = base.Add(time.Second)
-		matched, _, diag := matchVarIn(t, clockConn(true, base), newHTTP(), &varDb{perTest: []*models.Mock{at(clockConflict, 1)}}, liveCall)
+		wordConflict := varMock("mock-clock-word", "POST", "http://store/events", `{"ts":"`+recAt+`"}`, 200, `{"ok":true}`, models.MockVariables{
+			"tsVar": {Recorded: "2026", Bind: "body.ts#0"},
+		})
+		wordConflict.Spec.Clocks = map[string]models.ClockOffset{
+			"body.ts": {Res: time.Second},
+		}
+		if ok, why := fn(wordConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
+			t.Fatalf("followsVariables(word clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
+		}
+		liveCall := liveReq("POST", "/events", `{"ts":"2026-12-05T12:00:01Z"}`)
+		liveCall.arrived = base.Add(2 * time.Second)
+		matched, _, diag := matchVarIn(t, clockConn(true, base), newHTTP(), &varDb{perTest: []*models.Mock{at(wordConflict, 1)}}, liveCall)
 		wantProblem(t, matched, diag, "learned both as variable tsVar")
+	})
+
+	t.Run("whole-leaf clock+variable served under proven switch", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		const recAt = "2026-12-05T12:00:00Z"
+		base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		wholeClock := varMock("mock-clock-whole", "POST", "http://store/events", `{"ts":"`+recAt+`"}`, 200, `{"ok":true}`, models.MockVariables{
+			"tsVar": {Recorded: recAt, Bind: "body.ts"},
+		})
+		wholeClock.Spec.Clocks = map[string]models.ClockOffset{
+			"body.ts": {Res: time.Second},
+		}
+		if ok, why := fn(wholeClock); !ok || why != "" {
+			t.Fatalf("followsVariables(whole-leaf clock+variable) = (%v, %q); want (true, \"\")", ok, why)
+		}
+		liveCall := liveReq("POST", "/events", `{"ts":"2026-12-05T12:00:01Z"}`)
+		liveCall.arrived = base.Add(2 * time.Second)
+		matched, _, diag := matchVarIn(t, clockConn(true, base), newHTTP(), &varDb{perTest: []*models.Mock{at(wholeClock, 1)}}, liveCall)
+		if !matched {
+			t.Fatalf("fitVariablesIn(whole-leaf clock+variable in window) refused: %+v", diag)
+		}
 	})
 }
 

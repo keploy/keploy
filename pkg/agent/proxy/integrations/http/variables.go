@@ -134,7 +134,7 @@ func followsVariables(m *models.Mock) (ok bool, why string) {
 	}
 	for _, d := range decls {
 		for _, vp := range d.requestPlaces() {
-			if o, clock := clockAt[vp.place.String()]; clock {
+			if o, clock := clockAt[vp.place.String()]; clock && !vp.whole() {
 				return false, fmt.Sprintf("%s was learned both as variable %s and as %s, a read of the application's clock: keploy cannot hold one value to both, so it refuses the call. Record the test again", vp.raw, d.name, o.String())
 			}
 			r, ok := rec.read(vp)
