@@ -159,7 +159,9 @@ type Session struct {
 	// endedWithConnectionShift, one bit per fakeconn.Direction: that stream
 	// ended because its connection did (MarkEndedWithConnection); from
 	// clientEndShift, which end that records no fault the client's own end
-	// was, first or not (ClientEndNoFault); and, from clientEndErrnoShift,
+	// was, first or not (ClientEndNoFault); captureLossBit and
+	// losslessRelayBit for per-connection capture-loss and relay provenance
+	// (MarkCaptureLoss, MarkLosslessRelay); and, from clientEndErrnoShift,
 	// the errno the client's socket gave after the relay was done with it
 	// (MarkClientEndError). Internal; one word here, in the padding after
 	// the bools, so a Session stays in its size class with clientStopped.
@@ -539,6 +541,50 @@ const endedWhereClientStoppedBit = 1 << (peerEndFirstShift + 4)
 // clientEndedBeforeDestBit, in peerEnds, after endedWhereClientStoppedBit:
 // ClientEndedBeforeDest.
 const clientEndedBeforeDestBit = 1 << (peerEndFirstShift + 5)
+
+// captureLossBit, in peerEnds, after clientEndedBeforeDestBit: the producer
+// observed per-connection capture loss on this connection (such as a relay tee
+// capture desync on either direction, a TCP copied_seq byte gap, or a capture
+// hole).
+const captureLossBit = 1 << (peerEndFirstShift + 6)
+
+// losslessRelayBit, in peerEnds, after captureLossBit: the producer is a
+// forwarding relay whose transport delivers traffic losslessly unless
+// captureLossBit is explicitly set (e.g. a tee drop).
+const losslessRelayBit = 1 << (peerEndFirstShift + 7)
+
+// MarkCaptureLoss records that the producer observed per-connection capture
+// loss on this connection (e.g. a relay tee desync on either direction, a TCP
+// copied_seq byte gap, or a capture hole). Unlike an agent-wide hook-loss
+// counter, this flag is scoped strictly to this connection. Nil-safe.
+func (s *Session) MarkCaptureLoss() {
+	if s == nil {
+		return
+	}
+	s.peerEnds.Or(captureLossBit)
+}
+
+// HasCaptureLoss reports whether the producer recorded per-connection capture
+// loss on this connection (MarkCaptureLoss). Nil-safe.
+func (s *Session) HasCaptureLoss() bool {
+	return s != nil && s.peerEnds.Load()&captureLossBit != 0
+}
+
+// MarkLosslessRelay records that this session is fed by a forwarding relay
+// that does not silently drop responses (any tee-level capture drop on this
+// connection still calls MarkCaptureLoss). Nil-safe.
+func (s *Session) MarkLosslessRelay() {
+	if s == nil {
+		return
+	}
+	s.peerEnds.Or(losslessRelayBit)
+}
+
+// IsLosslessRelay reports whether this session was marked by a lossless relay
+// producer (MarkLosslessRelay). Nil-safe.
+func (s *Session) IsLosslessRelay() bool {
+	return s != nil && s.peerEnds.Load()&losslessRelayBit != 0
+}
 
 // EndFollowedStop reports whether the first end of the connection
 // (FirstPeerEnded) was the application's stop, which records no fault
