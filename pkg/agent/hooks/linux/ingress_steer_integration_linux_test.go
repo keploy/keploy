@@ -695,11 +695,15 @@ func waitOwnDialsInTimeWait(t *testing.T, appPort uint16, serverClosed <-chan st
 		select {
 		case <-serverClosed:
 		case <-closeDeadline:
-			t.Fatalf("only %d of %d server-side handlers closed within 30s", i, expected)
+			t.Fatalf("keploy's own connections did not close (a leaked dial holds its port): only %d of %d server-side handlers closed within 30s", i, expected)
 		}
 	}
 
-	const liveDialStates = unseenLiveStates | 1<<2 | 1<<3 // include SYN_SENT (2) and SYN_RECV (3)
+	const (
+		tcpStateSynSent = 2 // TCP_SYN_SENT (include/net/tcp_states.h)
+		tcpStateSynRecv = 3 // TCP_SYN_RECV (include/net/tcp_states.h)
+		liveDialStates  = unseenLiveStates | 1<<tcpStateSynSent | 1<<tcpStateSynRecv
+	)
 	for deadline := time.Now().Add(15 * time.Second); ; {
 		socks, err := util.TCPSockets(liveDialStates)
 		if err != nil {
@@ -781,10 +785,11 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 			go func() { // the app closes once keploy has
 				_, _ = io.Copy(io.Discard, c)
 				if n == 64 {
-					// Delay the last round-0 peer close past a 2.5 s scheduling
-					// stall so the test proves round 1 waits for actual
-					// TIME_WAIT entry + kernel monotonic tick rather than a
-					// fixed wall-clock sleep.
+					// Intentional self-check delay: exists only so a regression
+					// back to a fixed 2.5 s blind sleep between rounds fails
+					// every time (this socket stays in FIN_WAIT_2 past 2.5 s,
+					// whereas waitOwnDialsInTimeWait waits for actual TIME_WAIT
+					// entry and the kernel's monotonic second tick).
 					time.Sleep(2600 * time.Millisecond)
 				}
 				_ = c.Close()
