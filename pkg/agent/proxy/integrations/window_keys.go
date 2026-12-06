@@ -124,6 +124,7 @@ type WindowBackstop interface {
 	EnsureWindowCohort(kind models.Kind, keys ...string) error
 	HasDeferredGiantCohort(kind models.Kind, keys ...string) bool
 	StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+	StreamWindowOffHeapKind(kind models.Kind, chunkSize int, byReqTime bool, visit func(chunk []*models.Mock) bool) error
 	AdmitWindowMock(mk *models.Mock) error
 	WindowKindActive(kind models.Kind) bool
 	WindowMissAnnotation(kind models.Kind) string
@@ -257,6 +258,58 @@ func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []stri
 		return nil
 	}
 	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapKind streams all off-heap unfiltered mocks of kind in
+// bounded chunks in canonical tree order (SortOrder, ID) without inserting them
+// into resident trees or pinning kind resident. Every chunk is filtered through
+// db's WindowChunkFilter chain before reaching visit.
+func StreamWindowOffHeapKind(db MockMemDb, kind models.Kind, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return wb.StreamWindowOffHeapKind(kind, chunkSize, false, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
+// StreamWindowOffHeapKindByReqTime streams all off-heap unfiltered mocks of
+// kind in bounded chunks in exact record order (ReqTimestampMock / GlobalIdx),
+// filtered through db's WindowChunkFilter chain.
+func StreamWindowOffHeapKindByReqTime(db MockMemDb, kind models.Kind, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return wb.StreamWindowOffHeapKind(kind, chunkSize, true, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
+// StreamWindowOffHeapKindStagedByReqTime streams raw off-heap staged mocks of
+// kind in bounded chunks in exact record order WITHOUT applying
+// WindowChunkFilter, for exact-serving stateful sequence walks.
+func StreamWindowOffHeapKindStagedByReqTime(db MockMemDb, kind models.Kind, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	return wb.StreamWindowOffHeapKind(kind, chunkSize, true, visit)
 }
 
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient

@@ -4791,6 +4791,14 @@ func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string,
 	return nil
 }
 
+// StreamWindowOffHeapKind implements integrations.WindowBackstop.
+func (m *MockManager) StreamWindowOffHeapKind(kind models.Kind, chunkSize int, byReqTime bool, visit func(chunk []*models.Mock) bool) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.StreamOffHeapKind(m, kind, chunkSize, byReqTime, visit)
+	}
+	return nil
+}
+
 // AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
 	if w := m.activeUnfilteredWindow(); w != nil {
