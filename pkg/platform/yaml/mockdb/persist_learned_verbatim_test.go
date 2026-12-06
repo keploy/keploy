@@ -353,15 +353,16 @@ func TestPersistLearnedCopiesALastMockBeforeAnUnfinishedSeparator(t *testing.T) 
 	learnedReadBack(t, ys, set)
 }
 
-// With the switch off the noise write-back writes every mock of the file
-// anew, as it did before: a document it learned nothing for is encoded again.
-func TestPersistMockNoiseSwitchOffWritesEveryMockAnew(t *testing.T) {
+// Even with the proven switch off, the noise write-back copies every document
+// it changes nothing of verbatim, keeping hand edits intact and avoiding
+// needless re-encoding of unchanged mocks.
+func TestPersistMockNoiseSwitchOffCopiesUnchangedMocksVerbatim(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
 	for _, e := range learnedFileEdits("mock-1") {
 		t.Run(string(e.format), func(t *testing.T) {
 			ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
 			set := "test-set-0"
-			path, before, _ := learnedFileWithEdit(t, ys, set, e)
+			path, _, edited := learnedFileWithEdit(t, ys, set, e)
 			if err := ys.PersistMockNoise(context.Background(), set, map[string]models.MockState{
 				"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"header.x-trace": {}}},
 			}); err != nil {
@@ -371,8 +372,8 @@ func TestPersistMockNoiseSwitchOffWritesEveryMockAnew(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if now, was := learnedFileDocs(t, e.format, string(data))["mock-1"], learnedFileDocs(t, e.format, before)["mock-1"]; now != was {
-				t.Fatalf("switch off: mock-1 is not written anew as keploy encodes it:\n%s\nwant:\n%s", now, was)
+			if now, was := learnedFileDocs(t, e.format, string(data))["mock-1"], learnedFileDocs(t, e.format, edited)["mock-1"]; now != was {
+				t.Fatalf("switch off: mock-1 was not copied verbatim:\n%s\nwant:\n%s", now, was)
 			}
 		})
 	}

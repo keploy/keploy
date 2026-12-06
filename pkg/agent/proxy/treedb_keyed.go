@@ -61,6 +61,65 @@ func distinctKeys(ix *integrations.MockIndex, mk *models.Mock) []string {
 // Read by the rows that pin it.
 var keyIndexBuilds atomic.Uint64
 
+// KeyIndexBuilds returns the cumulative number of full keyIndex builds across
+// all TreeDbs (used by incremental update regression tests).
+func KeyIndexBuilds() uint64 { return keyIndexBuilds.Load() }
+
+// insert inserts (or updates) mk under key in every list for ix's keys in
+// strict tree-key order without dropping or rebuilding the key index.
+func (ki *keyIndex) insert(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
+	ks := distinctKeys(ix, mk)
+	if len(ks) == 0 {
+		return
+	}
+	cmp := db.rbt.Comparator
+	ki.ver++
+	for _, k := range ks {
+		l := ki.lists[k]
+		j := sort.Search(len(l), func(j int) bool { return cmp(l[j].key, key) >= 0 })
+		if j < len(l) && cmp(l[j].key, key) == 0 {
+			l[j].mk = mk
+			ki.lists[k] = l
+			continue
+		}
+		l = append(l, keyedEntry{})
+		copy(l[j+1:], l[j:])
+		l[j] = keyedEntry{key, mk}
+		ki.lists[k] = l
+	}
+}
+
+// remove deletes mk's entry under key from every list for ix's keys without
+// dropping or rebuilding the key index.
+func (ki *keyIndex) remove(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
+	ks := distinctKeys(ix, mk)
+	if len(ks) == 0 {
+		return
+	}
+	cmp := db.rbt.Comparator
+	ki.ver++
+	for _, k := range ks {
+		l := ki.lists[k]
+		i := sort.Search(len(l), func(j int) bool { return cmp(l[j].key, key) >= 0 })
+		if i < len(l) && cmp(l[i].key, key) == 0 && l[i].mk == mk {
+			if i < len(l)-1-i {
+				copy(l[1:i+1], l[:i])
+				l[0] = keyedEntry{}
+				l = l[1:]
+			} else {
+				copy(l[i:], l[i+1:])
+				l[len(l)-1] = keyedEntry{}
+				l = l[:len(l)-1]
+			}
+			if len(l) == 0 {
+				delete(ki.lists, k)
+			} else {
+				ki.lists[k] = l
+			}
+		}
+	}
+}
+
 // buildKeyIndexLocked files db's entries for ix. db.mu must be held for
 // writing.
 func (db *TreeDb) buildKeyIndexLocked(ix *integrations.MockIndex) *keyIndex {
@@ -330,6 +389,54 @@ func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind mo
 			}
 		}
 		verifyExactRead("a tree's mocks filed under a call's keys", want, out)
+	}
+	return out
+}
+
+// keyedEntries returns the live (TestModeInfo, *models.Mock) pairs of kind
+// ("" for any) filed under any of keys, deduplicated and in strict tree order,
+// for merged resident+off-heap walks.
+func (db *TreeDb) keyedEntries(ix *integrations.MockIndex, keys []string, kind models.Kind) []treeBatchEntry {
+	db.mu.RLock()
+	for db.keyed[ix] == nil {
+		db.mu.RUnlock()
+		db.mu.Lock()
+		if db.keyed[ix] == nil {
+			if db.keyed == nil {
+				db.keyed = map[*integrations.MockIndex]*keyIndex{}
+			}
+			db.keyed[ix] = db.buildKeyIndexLocked(ix)
+		}
+		db.mu.Unlock()
+		db.mu.RLock()
+	}
+	defer db.mu.RUnlock()
+	lists := db.keyed[ix].lists
+	var hits []keyedEntry
+	for _, k := range keys {
+		for _, e := range lists[k] {
+			if (kind == "" || e.mk.Kind == kind) && db.liveLocked(e) {
+				hits = append(hits, e)
+			}
+		}
+	}
+	if len(keys) > 1 && len(hits) > 1 {
+		cmp := db.rbt.Comparator
+		sort.SliceStable(hits, func(a, b int) bool { return cmp(hits[a].key, hits[b].key) < 0 })
+		w := 1
+		for _, e := range hits[1:] {
+			if cmp(hits[w-1].key, e.key) != 0 {
+				hits[w] = e
+				w++
+			}
+		}
+		hits = hits[:w]
+	}
+	out := make([]treeBatchEntry, 0, len(hits))
+	for _, e := range hits {
+		if info, ok := e.key.(models.TestModeInfo); ok {
+			out = append(out, treeBatchEntry{key: info, mk: e.mk})
+		}
 	}
 	return out
 }

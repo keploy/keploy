@@ -4394,7 +4394,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		a.logger.Info("addressing the agent by its pinned container address, not loopback",
 			zap.String("agentURI", pkg.ShownAgentURI(opts.AgentURI)))
 	} else {
-		opts.AgentURI = fmt.Sprintf("http://localhost:%d/agent", agentPort)
+		opts.AgentURI = fmt.Sprintf("http://%s:%d/agent", mockAgentHost(isDockerCmd), agentPort)
 	}
 
 	// Update the ports in the configuration
@@ -4583,13 +4583,26 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	return nil
 }
 
+// mockAgentHost returns the loopback host to pair with the agent HTTP port.
+// In native mode the agent binds strictly to IPv4 loopback (127.0.0.1:%d, see
+// agentBindAddr in pkg/agent/routes/server.go); exporting "localhost" causes
+// dual-stack clients such as Python on Windows to attempt ::1 first and stall
+// ~2s per request waiting for the IPv6 connection timeout. Docker and compose
+// modes bind :%d inside the container and keep "localhost".
+func mockAgentHost(isDocker bool) string {
+	if isDocker {
+		return "localhost"
+	}
+	return "127.0.0.1"
+}
+
 // exportMockScopeEnv exports the agent's scope-API address, and the token it
 // needs, into the wrapped command's environment in mock mode, so a test-runner
 // plugin / glue-code can mark per-test boundaries
 // (POST {KEPLOY_MOCK_AGENT}/agent/scope/begin|end). The child inherits this
-// process's environment. Native + docker-run put the child in the agent's
-// netns, so localhost:<agentPort> reaches it; docker-compose shares the host
-// loopback. Harmless when unused.
+// process's environment. Native mode binds 127.0.0.1:<agentPort> so it exports
+// http://127.0.0.1:<agentPort> directly; docker-run and docker-compose bind
+// :<agentPort> and keep http://localhost:<agentPort>. Harmless when unused.
 //
 // Nothing at all outside mock mode: there the wrapped command is the
 // application under test, and it is handed nothing.
@@ -4597,7 +4610,8 @@ func exportMockScopeEnv(logger *zap.Logger, opts models.SetupOptions, agentPort 
 	if !opts.MockMode {
 		return
 	}
-	if err := os.Setenv("KEPLOY_MOCK_AGENT", fmt.Sprintf("http://localhost:%d", agentPort)); err != nil {
+	isDocker := opts.IsDocker || utils.IsDockerCmd(utils.CmdType(opts.CommandType))
+	if err := os.Setenv("KEPLOY_MOCK_AGENT", fmt.Sprintf("http://%s:%d", mockAgentHost(isDocker), agentPort)); err != nil {
 		logger.Debug("failed to export KEPLOY_MOCK_AGENT", zap.Error(err))
 	}
 	// The scope API is guarded like every other control-plane route, and
