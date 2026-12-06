@@ -215,8 +215,17 @@ func (m *mockService) persistLearned(ctx context.Context, set string, consumed, 
 		if !m.learnsOnto(owner[st.Name]) {
 			continue
 		}
+		bindOwner := owner[st.Name]
+		if bindOwner == "" {
+			if tr := m.workerTrails[st.Name]; tr != "" {
+				if hasCaseBind(st.Binds) && !m.learnsOnto(tr) {
+					return learnedOut{}, fmt.Errorf("the learn step learned a variable of %s bound at a test case of %s, a test this record did not make", st.Name, tr)
+				}
+				bindOwner = tr
+			}
+		}
 		var err error
-		if st, err = takeCaseBinds(st, owner[st.Name], caseVars); err != nil {
+		if st, err = takeCaseBinds(st, bindOwner, caseVars); err != nil {
 			return learnedOut{}, err
 		}
 		// A variable is bound at an earlier call of the same test, which the
@@ -311,6 +320,17 @@ func (m *mockService) persistLearned(ctx context.Context, set string, consumed, 
 	// keploy mock record serves a worker: entry as the pool's (unknownBesideTests).
 	learn.SayLearnedElsewhere(m.logger, taught, voided, owner, nil)
 	return learnedOut{byTest: byTest, answeredElsewhere: answeredElsewhere, pool: rest, elsewhere: taught}, nil
+}
+
+// hasCaseBind reports whether binds contains any variable bound at a client
+// test case's request (learn.GivenPlaceCase).
+func hasCaseBind(binds map[string]models.MockVariables) bool {
+	for target := range binds {
+		if _, ok := learn.GivenPlaceCase(target); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // takeCaseBinds takes out of st's binds those at a client test case's

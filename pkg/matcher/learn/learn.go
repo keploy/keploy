@@ -795,7 +795,7 @@ func Pair(live Shape, cands []Candidate) Result {
 			if !c.Spent {
 				return Result{Outcome: Exact, Index: i, Diff: d}
 			}
-			if spentExact < 0 {
+			if !c.Background && spentExact < 0 {
 				spentExact = i
 			}
 			continue

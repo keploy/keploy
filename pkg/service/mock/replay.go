@@ -1549,18 +1549,20 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 			zap.String("next_step", "record the set again with this keploy: keploy mock record writes mappings.yaml"))
 	}
 	worker := workerSlices(served, pool)
+	trails := workerTrails(served, worker, table)
 	repeats := namedRepeatReads(name, httpint.NewRepeatReadNoise(m.matchNoise(name)), table, loaded)
 	startupRules := hasDeclaredStartupRule(mp)
 	var pushErr error
 	if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
-		pushErr = pp2.PushProvenTableWithStartupRules(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm, startupRules)
+		pushErr = pp2.PushProvenTableWithStartupRules(ctx, table, pool, worker, moved, trails, windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm, startupRules)
 	} else {
-		pushErr = pp.PushProvenTable(ctx, table, pool, worker, moved, workerTrails(served, worker, table), windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm)
+		pushErr = pp.PushProvenTable(ctx, table, pool, worker, moved, trails, windows, recordedGivens(mp), repeats, notRequired(mappings, table), backgroundNames(mp, pool), workerSeries(served, worker), declaredSources(served, loaded), onceSeries(served, worker), m.config.Mock.TimeForm)
 	}
 	if pushErr != nil {
 		return refuse("its agent refused the per-test table: " + pushErr.Error())
 	}
 	m.mockOwners = models.MockOwners(table)
+	m.workerTrails = trails
 	m.skippedReadOf = moved
 	m.series = requiredSeries(served, table)
 	m.placed = placedSeries(served, table)

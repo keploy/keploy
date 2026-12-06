@@ -67,3 +67,68 @@ func TestAVariableAClientTestsRequestBindsIsWrittenOnTheTestsEntry(t *testing.T)
 		t.Fatal("a store that cannot write a test's variables: the round passed")
 	}
 }
+
+func TestTrailingWorkerMockCaseBindWritesOntoTrailedTest(t *testing.T) {
+	caseBind := models.MockVariables{"cid": {Recorded: "cid-1", Bind: "body.id"}}
+	trailState := models.MockState{
+		Name:  "mock-tr",
+		Binds: map[string]models.MockVariables{"test case post-apps-1": caseBind},
+	}
+	flows := []FlowMocks{{Flow: "o::A", Consumed: []models.MockState{trailState}}}
+	expected := map[string][]models.MockEntry{"o::A": {{Name: "mock-own-1"}}}
+
+	t.Run("trailing worker mock writes case bind onto trailed test", func(t *testing.T) {
+		store, maps := &learnedStore{}, &caseVarsDB{}
+		m := &mockService{
+			config:       &config.Config{},
+			mockDB:       store,
+			mappingDB:    maps,
+			logger:       zap.NewNop(),
+			workerTrails: map[string]string{"mock-tr": "o::A"},
+		}
+		out, err := m.persistLearned(context.Background(), "s", []models.MockState{trailState}, nil, flows, expected)
+		if err != nil {
+			t.Fatalf("persistLearned failed for trailing worker mock: %v", err)
+		}
+		want := models.MockVariables{"cid": {Recorded: "cid-1", Bind: "test case post-apps-1, request body.id"}}
+		if got := maps.got["o::A"]; got.ID != "o::A" || !reflect.DeepEqual(got.Variables, want) || len(maps.got) != 1 {
+			t.Fatalf("mappings written = %+v; want o::A with %+v", maps.got, want)
+		}
+		if len(store.got["mock-tr"].Binds) != 0 {
+			t.Fatalf("remaining binds on mock-tr = %+v; want empty", store.got["mock-tr"].Binds)
+		}
+		if !reflect.DeepEqual(out.byTest["o::A"], []string{"variable cid bound at test case post-apps-1, request body.id"}) {
+			t.Fatalf("byTest[o::A] = %v; want case bind entry", out.byTest["o::A"])
+		}
+	})
+
+	t.Run("non-trailing worker mock still fails closed with no test lists", func(t *testing.T) {
+		store, maps := &learnedStore{}, &caseVarsDB{}
+		m := &mockService{
+			config:    &config.Config{},
+			mockDB:    store,
+			mappingDB: maps,
+			logger:    zap.NewNop(),
+		}
+		if _, err := m.persistLearned(context.Background(), "s", []models.MockState{trailState}, nil, flows, expected); err == nil || !strings.Contains(err.Error(), "no test lists") || maps.got != nil {
+			t.Fatalf("non-trailing worker mock case bind: err=%v written=%+v; want error naming 'no test lists' and nothing written", err, maps.got)
+		}
+	})
+
+	t.Run("trailing worker mock whose trailed test is excluded by LearnTests fails closed", func(t *testing.T) {
+		store, maps := &learnedStore{}, &caseVarsDB{}
+		cfg := &config.Config{}
+		cfg.Test.LearnTests = map[string]bool{"o::B": true}
+		cfg.Test.LearnPool = true
+		m := &mockService{
+			config:       cfg,
+			mockDB:       store,
+			mappingDB:    maps,
+			logger:       zap.NewNop(),
+			workerTrails: map[string]string{"mock-tr": "o::A"},
+		}
+		if _, err := m.persistLearned(context.Background(), "s", []models.MockState{trailState}, nil, flows, expected); err == nil || maps.got != nil {
+			t.Fatalf("excluded trailed test case bind: err=%v written=%+v; want error and nothing written", err, maps.got)
+		}
+	})
+}
