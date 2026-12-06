@@ -4775,7 +4775,15 @@ func partOf(value, part string) string {
 // an answer, or the test case's own request, the earlier first. A place
 // that uses the run's variable (Seen.Name) is none (noPlaceRank): its value
 // came from the run's place that binds it, which a later call uses too,
-// never a second variable bound at the use.
+// never a second variable bound at the use. A place that already carries a
+// sub-leaf variable address (Seen.SubLeaf) matched whole also returns
+// noPlaceRank so a later call never binds a whole-leaf variable on top of
+// that sub-leaf address (which would overlap at replay). Invariant (shared
+// with RunVariable): whenever a SubLeaf address was learned in the same
+// round, the variable's bind source is among the earlier places, so
+// skipping the SubLeaf leaf resolves to that bind source rather than
+// losing provenance; partial (!whole) matches keep the leaf visible at
+// unbindable rank so unrelated flowed tokens are still refused.
 func placeRank(e Earlier, s Seen, whole bool) int {
 	if models.RunVariable(s.Name) || (s.SubLeaf && whole) {
 		return noPlaceRank

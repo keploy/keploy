@@ -1627,14 +1627,14 @@ func TestLearnMatchAnExcusedDateHeaderIsNoSourceOfAClockRead(t *testing.T) {
 	}
 }
 
-// (Round-5 review repro.) the app mints a document id, sends it whole, then
-// uploads the document under "<id>.json" (or a cache key "doc:<id>", or
-// "doc-<id>"). In F the id is minted again, so both drift together. Where a
-// token step isolates the id with identical surrounding bytes ("<id>.json",
-// "doc:<id>"), keploy follows it as a strict variable (never noise) and
-// rejects a mismatched id at replay; where no token boundary isolates it
-// ("doc-<id>"), it stays refused (request_changed), never learned as noise.
-func TestLearnMatchAFlowedIdInsideALongerValueIsRefused(t *testing.T) {
+// A flowed document id sent whole, then embedded inside a longer value such as
+// "<id>.json", "doc:<id>", or "doc-<id>": in F the id is minted again, so both
+// drift together. Where a token step isolates the id with identical surrounding
+// bytes ("<id>.json", "doc:<id>"), keploy follows it as a strict variable
+// (never noise) and rejects a mismatched id at replay; where no token boundary
+// isolates it ("doc-<id>"), it stays refused (request_changed), never learned
+// as noise.
+func TestLearnMatchAFlowedIdInsideALongerValue(t *testing.T) {
 	for _, tc := range []struct {
 		name, recID, liveID, prefix, suffix string
 		wantUse                             string

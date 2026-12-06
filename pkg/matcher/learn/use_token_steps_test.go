@@ -247,6 +247,66 @@ func TestAppearedInUseStepsRankingAndGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("named_word_address_marks_subleaf", func(t *testing.T) {
+		dc := NewDriftCache()
+		// Word-address binds (#0) and uses (#1) must set Seen.SubLeaf=true while
+		// leaving Seen.Name=="" so a later whole match never adds an overlapping
+		// whole-leaf bind on top of the word-level address.
+		mongoWordBind := Named(Earlier{
+			Mock: "mock-mongo-word",
+			At:   at,
+			Own:  true,
+			Seen: []Seen{{Side: Request, Leaf: Leaf{Path: "body.docs.msgs.0.appId", Type: String, Value: recID}, Live: liveID, Place: "body.docs.msgs.0.appId"}},
+		}, models.MockVariables{
+			"appId0": {Recorded: "da553fcf", Bind: "body.docs.msgs.0.appId#0"},
+		}, nil)
+		if mongoWordBind.Seen[0].Name != "" || !mongoWordBind.Seen[0].SubLeaf || mongoWordBind.Seen[0].Used {
+			t.Fatalf("Named word Bind = %+v; want Name=\"\" SubLeaf=true Used=false", mongoWordBind.Seen[0])
+		}
+		wordUse := Named(Earlier{
+			Mock: "mock-word-use",
+			At:   at,
+			Own:  true,
+			Seen: []Seen{{Side: Request, Leaf: Leaf{Path: "body.name", Type: String, Value: "e2e-alpha"}, Live: "e2e-beta", Place: "body.name"}},
+		}, models.MockVariables{
+			"name1": {Recorded: "alpha", Use: []string{"body.name#1"}},
+		}, nil)
+		if wordUse.Seen[0].Name != "" || !wordUse.Seen[0].SubLeaf || !wordUse.Seen[0].Used {
+			t.Fatalf("Named word Use = %+v; want Name=\"\" SubLeaf=true Used=true", wordUse.Seen[0])
+		}
+
+		// A later call sending recID whole skips word-bound mock-mongo-word and
+		// resolves cleanly to the whole-bound client request instead of overlapping #0.
+		clientWhole := Earlier{
+			Mock:     "test case get-app",
+			At:       at.Add(time.Second),
+			incoming: true,
+			Seen:     []Seen{{Side: Request, Leaf: Leaf{Path: "url.path.3", Type: String, Value: recID}, Live: liveID, Place: "url.path[3]"}},
+		}
+		p, ok := appearedIn(dc, dc.of(recID, liveID), at.Add(2*time.Second), []Earlier{mongoWordBind, clientWhole}, nil, nil, nil)
+		if !ok || p.Mock != "test case get-app" || !p.Client || !p.Whole {
+			t.Fatalf("whole match after word-bound mock got (%+v, %v); want client test case (skipping SubLeaf word bind)", p, ok)
+		}
+	})
+
+	t.Run("subleaf_whole_only_source_returns_no_place_rank", func(t *testing.T) {
+		dc := NewDriftCache()
+		onlySubLeaf := Named(Earlier{
+			Mock: "mock-s3-1",
+			At:   at,
+			Own:  true,
+			Seen: []Seen{{Side: Request, Leaf: Leaf{Path: "url.query.prefix", Type: String, Value: recPrefix}, Live: livePrefix, Place: "url.query.prefix"}},
+		}, models.MockVariables{
+			"appId": {Recorded: recID, Use: []string{"url.query.prefix|urltoken.1"}},
+		}, nil)
+		if got := placeRank(onlySubLeaf, onlySubLeaf.Seen[0], true); got != noPlaceRank {
+			t.Fatalf("placeRank(SubLeaf, whole=true) = %d; want noPlaceRank (%d)", got, noPlaceRank)
+		}
+		if p, ok := appearedIn(dc, dc.of(recPrefix, livePrefix), at.Add(time.Second), []Earlier{onlySubLeaf}, nil, nil, nil); ok {
+			t.Fatalf("appearedIn with SubLeaf as only whole source = (%+v, true); want (_, false)", p)
+		}
+	})
+
 	t.Run("whole_match_still_beats_use_steps", func(t *testing.T) {
 		dc := NewDriftCache()
 		served := []Earlier{
