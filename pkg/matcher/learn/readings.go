@@ -133,10 +133,6 @@ func b64Read(s string, clock map[string]bool, everySplit bool) string {
 // decoded whole where they stand (b64Pair's, for the value's plain runs:
 // plainRunsOf), and offs where in sb each text of level stands (-1: the
 // text it was given). texts are the texts of the runs it decoded, by run.
-type hexSpan struct {
-	st, en int
-}
-
 type b64Reader struct {
 	sb         strings.Builder
 	seen       map[string]bool
@@ -148,6 +144,12 @@ type b64Reader struct {
 	keepRuns   bool
 	runs       []decodedRun
 	offs       []int
+}
+
+// hexSpan is a [st, en) byte offset span within a b64Reader level text that
+// holds an opaque binary hex word skipped from speculative decoding.
+type hexSpan struct {
+	st, en int
 }
 
 // decodedRun is a run of the base64 alphabets (nextB64Run) a b64Reader
@@ -471,6 +473,14 @@ func isB64ASCIIText(s string) bool {
 // prevents prefixed runs (such as "REQ-<hex24>") from base64-decoding across
 // the opaque hex suffix while still letting non-overlapping parts (such as the
 // base64 payload in "<base64>--<hex_digest>") decode normally.
+//
+// Intentional fail-open boundary: from one side alone, keploy cannot tell a
+// chance ASCII decode of random binary bytes from a real encoded ID. If the
+// generator or encoding changes between record and replay — specifically
+// (1) recorded random binary hex paired with live hex of a flowed ID, or
+// (2) recorded hex of a flowed ID paired with live hex-only base64 of a flowed
+// ID — the pair is not text in the same encoding on both sides, so both spans
+// are skipped and the position falls open to noise.
 func addBinaryHexRuns(r, l *b64Reader, li int, rec, live string) {
 	if !hasHexRunAtLeast(rec, minEncodedRun) || !hasHexRunAtLeast(live, minEncodedRun) {
 		return
@@ -1086,7 +1096,7 @@ func b64Byte(c byte) bool {
 // tokens occasionally base64-decode into accidental multi-byte UTF-8 garbage.
 func decodeText(c string) (string, bool) {
 	singleHex := isSingleCaseHex(c)
-	if (singleHex || isHexRun(c)) && len(c)%2 == 0 {
+	if isHexRun(c) && len(c)%2 == 0 {
 		if b, err := hex.DecodeString(c); err == nil && isASCIIText(b) {
 			return string(b), true
 		}

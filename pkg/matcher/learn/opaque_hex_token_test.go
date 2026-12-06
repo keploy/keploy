@@ -44,69 +44,15 @@ func TestOpaqueHexTokensLearnedAsNoise(t *testing.T) {
 		},
 	}
 
-	// Build a 24-char single-case hex string in [a-f2-7] whose base32 decode is
-	// valid ASCII containing a backslash or chance word.
-	b32Hex := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("on 7")))
-	// Verify construction: find a 24-char [a-f2-7] run whose b32 decode is ASCII with '\' or "on".
-	// "3b373b37..." -> decode directly to verify in test.
-	_ = b32Hex
-	var accidentalB32 string
-	{
-		// Construct 15 ASCII bytes whose base32 encoding uses only [a-f2-7].
-		// Actually pick 24 chars from [a-f2-7] that base32-decode to ASCII containing '\\' or "on".
-		// Wait: base32 of 5 bytes -> 8 chars. Let's encode 3 groups of 5 ASCII bytes that map to [a-f2-7].
-		// In base32: A-F = 0..5 (00000..00101), 2-7 = 26..31 (11010..11111).
-		// Wait: if we pick raw 24-char [a-f2-7] directly:
-		// 5-bit values 26..31 (11010..11111) and 0..5 (00000..00101):
-		// To get ASCII 0x20..0x7e in all 5 bytes from 8 base32 symbols:
-		// e.g. byte0 = 011xxxxx -> sym0 = 01100..01111 (M-P, not in a-f2-7!).
-		// Wait: sym0 in 00000..00101 -> byte0 in 0x00..0x2f (0x20..0x2f = ' '..'/' if sym0=4,5 = e,f!).
-		// sym0=4(e) -> 00100_xxx = 0x20..0x27 (' '..'\''); sym0=5(f) -> 00101_xxx = 0x28..0x2f ('('..'/').
-		// Check 8-char "f2f2f2f2": let's verify below with b32Decode!
-		for _, cand := range []string{
-			"ef2ef2ef2ef2ef2ef2ef2ef2",
-			"fe2fe2fe2fe2fe2fe2fe2fe2",
-		} {
-			if b, ok := b32Decode(cand); ok && isASCIIText(b) {
-				accidentalB32 = cand
-				break
-			}
-		}
-		if accidentalB32 == "" {
-			// Directly synthesize 15 bytes whose base32 symbols are in [e,f,2..7] if needed.
-			// sym0=5(00101), sym1=26(11010) -> b0 = 00101_110 = 0x2e ('.'), rem=10
-			// sym2=5(00101), sym3=27(11011) -> b1 = 10_00101_1 = 0x8b (non-ASCII).
-			// Instead sym0=5(00101), sym1=5(00101) -> b0 = 00101_001 = 0x29 (')'), rem=01
-			// sym2=4(00100), sym3=4(00100) -> b1 = 01_00100_0 = 0x48 ('H'), rem=0100
-			// sym4=4(00100) -> b2 = 0100_0010 = 0x42 ('B'), rem=0
-			// sym5=5(00101), sym6=5(00101) -> b3 = 0_00101_00 = 0x14 (ctrl).
-			// With sym4=5(00101) -> b2 = 0100_0010 = 0x42 ('B'), rem=1; sym5=4(00100), sym6=5(00101) -> b3 = 1_00100_00 = non-ASCII!
-			// With rem=0, sym5=26(11010) -> b3 = 0_11010_xx = 0x68..0x6b ('h'..'k')!
-			// sym6=26(11010), sym7=26(11010) -> b3 = 0_11010_11 = 0x6b ('k'), b4 = 010_11010 = 0x5a ('Z')!
-			// Check "ffeed222":
-			// sym0=5, sym1=5 -> b0=0x29 (')'), rem=01
-			// sym2=4, sym3=4 -> b1=0x48 ('H'), rem=0100
-			// sym4=4 -> b2=0x42 ('B'), rem=0
-			// sym5=26('2'), sym6=26('2') -> b3=0x6b ('k'), rem=010
-			// sym7=26('2') -> b4=0x5a ('Z')!
-			// Wait: 'f'=5, 'e'=4, '2'=26 -> "ffeee222" repeated 3 times = 24 chars, all in [e,f,2] (valid lowercase hex AND valid base32)!
-			cand := "ffeee222ffeee222ffeee222"
-			if b, ok := b32Decode(cand); ok && isASCIIText(b) {
-				// Also verify hex.DecodeString fails isASCIIText (0xff is non-ASCII!)
-				hb, err := hex.DecodeString(cand)
-				if err != nil || isASCIIText(hb) {
-					t.Fatalf("unexpected hex ASCII for %q", cand)
-				}
-				// And include '%' (0x25): sym0=4(00100), sym1=26(11010) -> b0=00100_110=0x26('&');
-				// sym0=4(00100), sym1=20 -> not hex. sym0=4(00100), sym1=26 -> 0x26.
-				// What about '\\' (0x5c = 01011100): rem=010, sym7=28('4'=11100) -> b4=010_11100 = 0x5c ('\\')!
-				cand = "ffeee224ffeee224ffeee224"
-				if b2, ok2 := b32Decode(cand); !ok2 || !isASCIIText(b2) || !strings.Contains(string(b2), `\`) {
-					t.Fatalf("bad synthesized b32 hex %q -> %q (%v)", cand, string(b2), ok2)
-				}
-				accidentalB32 = cand
-			}
-		}
+	// "ffeee224ffeee224ffeee224" uses only [e,f,2,4], so it is both valid
+	// lowercase hex (raw bytes 0xff 0xee ... are non-ASCII) and valid base32
+	// (decoding to ASCII ")HBk\\)HBk\\)HBk\\" containing '\\').
+	const accidentalB32 = "ffeee224ffeee224ffeee224"
+	if hb, err := hex.DecodeString(accidentalB32); err != nil || isASCIIText(hb) {
+		t.Fatalf("unexpected hex ASCII for %q: err=%v", accidentalB32, err)
+	}
+	if b, ok := b32Decode(accidentalB32); !ok || !isASCIIText(b) || !strings.Contains(string(b), `\`) {
+		t.Fatalf("unexpected b32Decode(%q) = %q (%v)", accidentalB32, string(b), ok)
 	}
 
 	b64JSON := func(tok string) string {
@@ -131,6 +77,7 @@ func TestOpaqueHexTokensLearnedAsNoise(t *testing.T) {
 		{"hex24_hex_false_decode_backslash_rec", "6e29327c75506741620a5c51", "8ff693ab042ec7836a75df76"},
 		{"hex24_hex_false_decode_backslash_upper", "8FF693AB042EC7836A75DF76", "6E29327C75506741620A5C51"},
 		{"hex24_hex_false_decode_prefixed", "k-8ff693ab042ec7836a75df76", "k-6e29327c75506741620a5c51"},
+		{"hex24_hex_false_decode_slash_aligned", "s/8ff693ab042ec7836a75df76", "s/6e29327c75506741620a5c51"},
 		{"hex24_hex_false_decode_0x_prefixed", "0x8ff693ab042ec7836a75df76", "0x6e29327c75506741620a5c51"},
 		{"hex24_hex_false_decode_inside_b64_json", b64JSON("8ff693ab042ec7836a75df76"), b64JSON("6e29327c75506741620a5c51")},
 		// Accidental ASCII hex decoding to chance words ("on", "7", "id") present in earlier mock
@@ -339,11 +286,46 @@ func TestOpaqueHexTokensLearnedAsNoise(t *testing.T) {
 				}
 			})
 
-			t.Run("soundness_single_case_hex_never_decodes_as_base64", func(t *testing.T) {
+			t.Run("soundness_single_case_hex_rejects_non_ascii_base64", func(t *testing.T) {
 				for _, tok := range []string{"15c4b828d8ed3640a159dc2a", "b2171a00cc64b21904431597"} {
 					if got, ok := decodeText(tok); ok {
-						t.Fatalf("decodeText(%q) = %q, true; want false (single-case hex must not fall through to base64)", tok, got)
+						t.Fatalf("decodeText(%q) = %q, true; want false (single-case hex must not fall through to non-ASCII base64)", tok, got)
 					}
+				}
+			})
+
+			// Pin the two documented fail-open cases where the generator or
+			// encoding differs between record and replay so any future change
+			// to this boundary is deliberate.
+			t.Run("documented_fail_open_recorded_binary_hex_vs_live_hex_flowed_id", func(t *testing.T) {
+				dc := NewDriftCache()
+				dc.clientTests = true
+				earlier := makeEarlier(dc, "A7K29QXM", "Zq81Lm0X")
+				r := "8ff693ab042ec783"
+				l := hex.EncodeToString([]byte("Zq81Lm0X"))
+				rec := Shape{Leaves: map[string]Leaf{"bind.$1": {Path: "bind.$1", Noise: "bind.$1", Type: String, Value: r}}}
+				live := Shape{Leaves: map[string]Leaf{"bind.$1": {Path: "bind.$1", Noise: "bind.$1", Type: String, Value: l}}}
+				out := ClassifyFollowing(dc, []string{"bind.$1"}, live, rec, now, earlier, nil, nil, w, nil)
+				if len(out) != 1 || out[0].Kind != KindNoise {
+					t.Fatalf("recorded binary hex vs live hex(flowed id) (%q -> %q) = %+v; want KindNoise", r, l, out)
+				}
+			})
+
+			t.Run("documented_fail_open_recorded_hex_vs_live_b64_in_hex_chars", func(t *testing.T) {
+				dc := NewDriftCache()
+				dc.clientTests = true
+				// base64("ow7sW4") == "b3c3c1c0" (lowercase hex chars whose raw hex bytes are non-ASCII).
+				earlier := makeEarlier(dc, "A7K29QXM", "ow7sW4")
+				r := hex.EncodeToString([]byte("A7K29QXM"))
+				l := base64.StdEncoding.EncodeToString([]byte("ow7sW4"))
+				if l != "b3c3c1c0" {
+					t.Fatalf("unexpected base64: %q", l)
+				}
+				rec := Shape{Leaves: map[string]Leaf{"bind.$1": {Path: "bind.$1", Noise: "bind.$1", Type: String, Value: r}}}
+				live := Shape{Leaves: map[string]Leaf{"bind.$1": {Path: "bind.$1", Noise: "bind.$1", Type: String, Value: l}}}
+				out := ClassifyFollowing(dc, []string{"bind.$1"}, live, rec, now, earlier, nil, nil, w, nil)
+				if len(out) != 1 || out[0].Kind != KindNoise {
+					t.Fatalf("recorded hex(flowed id) vs live hex-only base64(flowed id) (%q -> %q) = %+v; want KindNoise", r, l, out)
 				}
 			})
 
