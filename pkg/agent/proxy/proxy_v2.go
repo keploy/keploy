@@ -297,6 +297,7 @@ func (p *Proxy) recordViaSupervisor(
 		// (Session.RecordingStopping): no span opens (openSpan), and the tee
 		// then logs no WARN for it.
 		OnCaptureDesync: func(string) bool {
+			svSess.MarkDestCaptureLoss()
 			svSess.StoppedAt()
 			return !svSess.RecordingStopping()
 		},
@@ -364,6 +365,7 @@ func (p *Proxy) recordViaSupervisor(
 	svSess.ClientStream = r.ClientStream()
 	svSess.DestStream = r.DestStream()
 	svSess.Order = r.StreamedBefore
+	svSess.MarkLosslessRelay()
 	reads.follow(svSess.ClientStream, r.Teed)
 	svSess.Directives = r.Directives()
 	svSess.Acks = r.Acks()
