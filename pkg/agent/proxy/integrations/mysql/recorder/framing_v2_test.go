@@ -345,6 +345,16 @@ func recordChunksStamped(t *testing.T, client, server []fakeconn.Chunk, closeAtE
 // of what the recorder does with one.
 func recordPushed(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool) recording {
 	t.Helper()
+	return recordPushedWithHookLoss(t, client, server, closeAtEnd, deadline, stamp, nil)
+}
+
+func recordPushedWithHookLoss(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64) recording {
+	t.Helper()
+	return recordPushedWithHookLossOpt(t, client, server, closeAtEnd, deadline, stamp, hookLoss, nil, "")
+}
+
+func recordPushedWithHookLossOpt(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64, baseline *uint64, handshakeDB string) recording {
+	t.Helper()
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)
 	h := newV2Harness(t)
@@ -384,14 +394,27 @@ func recordPushed(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if baseline != nil {
+		ctx = supervisor.WithHookLossBaseline(ctx, *baseline)
+	}
+	if hookLoss != nil {
+		ctx = supervisor.WithHookLossCount(ctx, hookLoss)
+	}
+	if baseline != nil || hookLoss != nil {
+		h.sess.Ctx = ctx
+	}
 	done := make(chan error, 1)
 	go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
 
+	hsResp := cannedHandshakeResponse41(t, 1, false)
+	if handshakeDB != "" {
+		hsResp = cannedHandshakeResponse41WithDB(t, 1, handshakeDB)
+	}
 	var pushers sync.WaitGroup
 	pushers.Add(2)
 	go func() {
 		defer pushers.Done()
-		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: at()}
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: hsResp, ReadAt: at()}
 		for _, c := range client {
 			if c.ReadAt.IsZero() && stamp {
 				c.ReadAt = at()
