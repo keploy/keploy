@@ -112,7 +112,7 @@ func (ix *windowIndex) ensureOddSet() {
 	}
 }
 
-// insert incrementally adds (id, t) into the window index without rebuilding it (B5).
+// insert incrementally adds (id, t) into the window index without rebuilding it.
 func (ix *windowIndex) insert(id int, t time.Time) {
 	if ix.walk {
 		return
@@ -208,7 +208,7 @@ func (ix *windowIndex) insertBatch(items []windowBatchItem) {
 	ix.dated = merged
 }
 
-// remove incrementally removes (id, t) from the window index without rebuilding it (B5).
+// remove incrementally removes (id, t) from the window index without rebuilding it.
 func (ix *windowIndex) remove(id int, t time.Time) {
 	if ix.walk {
 		return

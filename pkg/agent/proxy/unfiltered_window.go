@@ -18,7 +18,7 @@ import (
 )
 
 // windowOverlayEntry captures per-test mutations or deletions applied to a
-// resident unfiltered mock during the active test (N1). Bounded to one test's
+// resident unfiltered mock during the active test. Bounded to one test's
 // serves and cleared/restored at every test staging boundary.
 type windowOverlayEntry struct {
 	deleted   bool
@@ -69,30 +69,30 @@ const giantCohortThreshold = 4096
 // UnfilteredWindow manages bounded Pass-2 resident staging over a finalized
 // DiskMocks store ordered by (reqTsNano, off).
 //
-// Core invariants (v2.3 + R4-1/R4-2):
+// Core invariants:
 //   - Per-set lifetime: g, completeKeys, overlay, and maxFullSortOrder belong
 //     to one test set and reset at the set's first staging.
-//   - R3-3: Resident set ONLY grows mid-test (admissions may temporarily
+//   - Resident set ONLY grows mid-test (admissions may temporarily
 //     overrun budget with at most one WARN per test). Slides, W_admit LRU
 //     eviction, and 85%-GOMEMLIMIT shrink run ONLY at test boundaries.
-//   - R4-1: Every matcher call acquires BeginCall() (inFlight++) before
+//   - Every matcher call acquires BeginCall() (inFlight++) before
 //     EnsureCohort/pool read and releases on settle/miss. Boundary eviction
 //     (and RearmAppStart eviction) runs ONLY when inFlight == 0; otherwise
 //     eviction defers to the next boundary with ONE structured WARN.
-//   - R4-2: Whenever a boundary evicts ANYTHING, completeKeys is cleared in
+//   - Whenever a boundary evicts ANYTHING, completeKeys is cleared in
 //     full and rebuilt lazily on the next EnsureCohort.
-//   - B3: Full active window [start-EdgeSkew, end+EdgeSkew] is an un-shrinkable
+//   - Full active window [start-EdgeSkew, end+EdgeSkew] is an un-shrinkable
 //     floor alongside Pass-1 winners' mapped mocks and pinned mocks.
-//   - N4: Every admitted mock receives deterministic {SortOrder: g+1, ID: g}
+//   - Every admitted mock receives deterministic {SortOrder: g+1, ID: g}
 //     (preserving any non-zero pre-set SortOrder).
-//   - R3-2: pkg.UpdateSortCounterIfHigher(maxFullSortOrder) runs over the FULL
+//   - pkg.UpdateSortCounterIfHigher(maxFullSortOrder) runs over the FULL
 //     pool at every windowed staging and defensively on admission.
-//   - B5: Mid-test admissions and boundary evictions update TreeDb.win and
+//   - Mid-test admissions and boundary evictions update TreeDb.win and
 //     TreeDb.keyed incrementally without dropping or rebuilding them.
 //   - LoadGen refresh: DiskMocks.SetOnLoad changes take effect on the next
 //     test staging boundary.
 //   - 85% GOMEMLIMIT shrink: mid-test checks only set shrinkPending; the
-//     shrink itself runs only at a boundary under the R4-1 inFlight == 0 guard.
+//     shrink itself runs only at a boundary under the inFlight == 0 guard.
 //
 // Lock ordering: swapMu -> w.mu -> treesMu -> TreeDb.mu (revMu is a leaf).
 type UnfilteredWindow struct {
@@ -125,7 +125,7 @@ type UnfilteredWindow struct {
 	residentBytes  int64
 
 	// admitOrder tracks FIFO/LRU eviction order for non-pinned, non-mapped
-	// W_admit members; evicted ONLY at test boundaries when inFlight == 0 (R3-3, R4-1).
+	// W_admit members; evicted ONLY at test boundaries when inFlight == 0.
 	admitOrder   []uint32
 	completeKeys map[string]struct{}
 	giantKeys    map[string]struct{}
@@ -136,13 +136,13 @@ type UnfilteredWindow struct {
 	// sliding onto stale mocks.
 	published atomic.Bool
 
-	// Per-test post-serve overlay (N1), cleared and restored at each test boundary.
+	// Per-test post-serve overlay, cleared and restored at each test boundary.
 	overlay map[string]windowOverlayEntry
 
-	// Per-test one-shot WARN guard (B3/R3-3).
+	// Per-test one-shot WARN guard.
 	overrunWarnedThisTest bool
 
-	// R4-1 in-flight call count and Nit-5 deferred 85% shrink flag.
+	// In-flight call count and deferred 85% heap-pressure shrink flag.
 	inFlight      atomic.Int64
 	shrinkPending atomic.Bool
 
@@ -197,7 +197,7 @@ func NewUnfilteredWindow(store *DiskMocks, budgetBytes int64, replaced map[strin
 	return w, nil
 }
 
-// BeginCall acquires the R4-1 in-flight guard and returns a one-shot release
+// BeginCall acquires the in-flight guard and returns a one-shot release
 // function. Boundary evictions (including RearmAppStart) defer while inFlight > 0.
 func (w *UnfilteredWindow) BeginCall() func() {
 	w.inFlight.Add(1)
@@ -209,10 +209,10 @@ func (w *UnfilteredWindow) BeginCall() func() {
 	}
 }
 
-// InFlight returns the number of matcher calls currently holding the R4-1 guard.
+// InFlight returns the number of matcher calls currently holding the in-flight guard.
 func (w *UnfilteredWindow) InFlight() int64 { return w.inFlight.Load() }
 
-// noteMidTestHeapPressure sets the Nit-5 shrinkPending flag if Go heap is at
+// noteMidTestHeapPressure sets the shrinkPending flag if Go heap is at
 // or above 85% of GOMEMLIMIT without performing any mid-test eviction.
 func (w *UnfilteredWindow) noteMidTestHeapPressure() {
 	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim < (1<<60) {
@@ -268,7 +268,7 @@ func (w *UnfilteredWindow) estimateAvgMockBytes() int64 {
 
 // boundaryTargetBudgetLocked computes the boundary eviction target, shrinking
 // to 50% of B if shrinkPending was set mid-test or Go heap is at or above 85%
-// of GOMEMLIMIT (runs ONLY at boundaries under the R4-1 inFlight == 0 guard).
+// of GOMEMLIMIT (runs ONLY at boundaries under the inFlight == 0 guard).
 func (w *UnfilteredWindow) boundaryTargetBudgetLocked() int64 {
 	target := w.budgetBytes
 	pending := w.shrinkPending.Swap(false)
@@ -395,7 +395,7 @@ func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64
 
 // computeBandLocked expands [floorLo, floorHi) symmetrically within
 // [0, totalCount) up to targetBudget bytes (accounting for already-counted
-// pinned + mapped bytes). Never shrinks below [floorLo, floorHi) (B3).
+// pinned + mapped bytes). Never shrinks below [floorLo, floorHi).
 func (w *UnfilteredWindow) computeBandLocked(floorLo, floorHi int, protectedBytes, targetBudget int64) (int, int) {
 	if w.totalCount <= 0 {
 		return 0, 0
@@ -634,14 +634,14 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 }
 
 // slideForTest updates the resident unfiltered set in place at a test boundary
-// (R3-3: slides, overlay restore, IsFiltered delta, W_admit LRU eviction, and
+// (slides, overlay restore, IsFiltered delta, W_admit LRU eviction, and
 // 85% GOMEMLIMIT shrink run ONLY here). Returns the set of touched kinds.
 // Caller holds MockManager.swapMu.
 func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockMapping []string, start, end, firstStart time.Time, setGen uint64, readThroughOut *[]readThroughStaged) (map[models.Kind]struct{}, error) {
 	w.slideCount.Add(1)
 	touched := make(map[models.Kind]struct{})
 
-	// Compute B3 hard floor [floorLo, floorHi) = [start-EdgeSkew, end+EdgeSkew].
+	// Compute hard floor [floorLo, floorHi) = [start-EdgeSkew, end+EdgeSkew].
 	var newFloorLo, newFloorHi int
 	if !start.IsZero() && !end.IsZero() && !start.Equal(models.BaseTime) {
 		floorStart := start.Add(-models.MockWindowEdgeSkew)
@@ -667,7 +667,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	// Load any mapped mocks not yet resident (and find globalIdxs for all mapped mocks).
 	// Also identify overlay entries that must be restored cleanly at this boundary.
 	w.mu.Lock()
-	// R4-1: check in-flight guard before boundary eviction/shrink.
+	// Check in-flight guard before boundary eviction/shrink.
 	canEvict := w.inFlight.Load() == 0
 	var targetBudget int64
 	if canEvict {
@@ -698,7 +698,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 	// Always swap and clear w.overlay at every test boundary so dirty served
 	// mocks from the previous test are restored to their clean staged copies
-	// even when inFlight > 0 defers memory eviction (B3).
+	// even when inFlight > 0 defers memory eviction.
 	prevOverlay := w.overlay
 	w.overlay = make(map[string]windowOverlayEntry)
 
@@ -860,7 +860,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		return gi >= newBandLo && gi < newBandHi
 	}
 
-	// Step 1: Identify evictions (boundary-only AND inFlight == 0, R3-3 + R4-1):
+	// Step 1: Identify evictions (boundary-only AND inFlight == 0):
 	//  (a) old band / old mapped entries no longer protected and not in admitOrder;
 	//  (b) if projected residentBytes > targetBudget, LRU-evict oldest W_admit entries.
 	// Re-check inFlight right before committing eviction to guard against a
@@ -930,7 +930,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		}
 	}
 
-	// Update w.resident. By construction (R4-2): whenever a boundary evicts
+	// Update w.resident. By construction, whenever a boundary evicts
 	// ANYTHING, clear completeKeys entirely so band/floor/overlapping Q/QM/QS
 	// keys rebuild lazily on the next EnsureCohort without any reverse index.
 	evictKeysGlobal := make([]models.TestModeInfo, 0, len(evictRecs))
@@ -1275,14 +1275,14 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	w.mu.Unlock()
 	m.unfilteredStaged.Store(true)
 
-	// R3-2: advance global sort counter over the FULL pool on every windowed staging.
+	// Advance global sort counter over the FULL pool on every windowed staging.
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	return touched, nil
 }
 
 // EnsureCohort guarantees that every off-heap unfiltered mock of kind indexed
 // under any of keys is resident in m's unfiltered trees before the matcher runs.
-// Mid-test ONLY grows the resident set (never evicts, R3-3).
+// Mid-test ONLY grows the resident set (never evicts).
 func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys ...string) error {
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
@@ -1313,7 +1313,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	// first: small/normal cohorts (<= giantCohortThreshold) are admitted into
 	// resident trees and marked complete even when a sibling coarse key (e.g. QM
 	// over an 800k-row table) is a giant cohort deferred for transient streaming
-	// via StreamOffHeapCohort (Nit-3).
+	// via StreamOffHeapCohort.
 	var unionIdxs []uint32
 	var admittedComposite []string
 	var deferredGiant []string
@@ -1440,7 +1440,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	}
 
 	// Mark only the admitted small/normal keys complete (giant keys remain
-	// un-marked so StreamOffHeapCohort can stream them on demand; R4-2 clears
+	// un-marked so StreamOffHeapCohort can stream them on demand; boundary eviction clears
 	// completeKeys in full on any boundary eviction).
 	for _, ck := range admittedComposite {
 		w.completeKeys[ck] = struct{}{}
@@ -1615,17 +1615,21 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	if g < 0 || g >= w.totalCount {
 		return nil
 	}
+	ug := uint32(g)
+	w.mu.Lock()
+	if _, already := w.resident[ug]; already {
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
 	// Guard against tier-local ID collisions from m.filtered / m.startup mocks:
 	// admit ONLY if (g, Name, Kind) matches the canonical off-heap entry at g.
+	// Read origLifetime straight from the compact index (zero extra disk I/O).
 	meta, ok, err := w.store.LookupEntryMetaAt(g)
 	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
 		return nil
 	}
-	origLifetime := mk.TestModeInfo.Lifetime
-	if raw, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && raw != nil {
-		origLifetime = raw.TestModeInfo.Lifetime
-	}
-	ug := uint32(g)
+	origLifetime := meta.OrigLifetime
 	w.mu.Lock()
 	if _, already := w.resident[ug]; already {
 		w.mu.Unlock()
@@ -1811,7 +1815,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	return nil
 }
 
-// NoteUpdate records a mid-test UpdateUnFilteredMock into the per-test N1
+// NoteUpdate records a mid-test UpdateUnFilteredMock into the per-test
 // overlay so the mock's full post-serve state (SortOrder, IsFiltered,
 // ReqBodyNoise, Spec.Clocks, learned vars, LearnedBinds) is preserved for the
 // rest of the test and cleanly restored at the next test boundary.
@@ -1830,7 +1834,7 @@ func (w *UnfilteredWindow) NoteUpdate(old, next *models.Mock) {
 	}
 }
 
-// NoteDelete records a mid-test DeleteUnFilteredMock into the per-test N1
+// NoteDelete records a mid-test DeleteUnFilteredMock into the per-test
 // overlay so off-heap queries never resurrect the deleted mock during the same
 // test, and the boundary restore cleanly brings it back if needed.
 func (w *UnfilteredWindow) NoteDelete(name string) {
@@ -1870,7 +1874,7 @@ func (w *UnfilteredWindow) TotalByKind(kind models.Kind) int {
 }
 
 // MissAnnotation returns `"closest among N loaded of M unfiltered mocks"` when
-// kind has off-heap mocks (N < M), or "" when all mocks of kind are resident (B6).
+// kind has off-heap mocks (N < M), or "" when all mocks of kind are resident.
 func (w *UnfilteredWindow) MissAnnotation(kind models.Kind) string {
 	total := w.store.CountByKind(kind)
 	w.mu.Lock()
@@ -1909,7 +1913,7 @@ func (w *UnfilteredWindow) Stats() UnfilteredWindowStats {
 	}
 }
 
-// walkMergedUnfiltered performs the R3-1 two-pointer merge walk of resident
+// walkMergedUnfiltered performs the two-pointer merge walk of resident
 // m.unfiltered entries and off-heap unfilteredDisk entries in exact tree order
 // (SortOrder, ID), skipping overlay-deleted and already-resident entries.
 // When narrowKeys is non-empty, only entries matching models.RequestKeys(kind)
@@ -1974,7 +1978,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 	w.mu.Unlock()
 	setGen := m.setGen.Load()
 
-	// R3-1 + Nit-2: sparse entries carrying a non-zero pre-set SortOrder may be
+	// Sparse entries carrying a non-zero pre-set SortOrder may be
 	// out of GlobalIdx order; sort them once (O(1) no-op when none exist) and
 	// 3-way merge with the strictly ascending default-{g+1, g} off-heap stream.
 	preSetMeta, preSetIdxs, err := w.store.SortedPreSetMeta()
@@ -2321,7 +2325,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 }
 
 // rangeOffHeapRecordedBefore visits all off-heap unfiltered mocks with
-// ReqTimestampMock <= t in exact (reqTsNano, off) order (H11).
+// ReqTimestampMock <= t in exact (reqTsNano, off) order.
 func (w *UnfilteredWindow) rangeOffHeapRecordedBefore(t time.Time, visit func(*models.Mock) bool) error {
 	cutNano := t.UnixNano()
 	w.mu.Lock()
@@ -2441,8 +2445,7 @@ func sortStatelessDNSList(list []*models.Mock) {
 }
 
 // buildTierIndexed builds a TreeDb tier using each IndexedMock's canonical
-// GlobalIdx as {SortOrder: g+1, ID: g} (N4), and propagates maxFullSortOrder
-// (R3-2).
+// GlobalIdx as {SortOrder: g+1, ID: g}, and propagates maxFullSortOrder.
 func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFullSortOrder int64) tierBuild {
 	b := tierBuild{
 		tree:         NewTreeDb(customComparator),

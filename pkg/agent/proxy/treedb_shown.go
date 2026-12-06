@@ -18,7 +18,7 @@ import (
 var keyedExamined, shownBuilds atomic.Uint64
 
 // ShownBuilds returns the cumulative number of exactView keyPart/shown builds
-// (used by B5 performance and regression tests).
+// (used by incremental update regression tests).
 func ShownBuilds() uint64 { return shownBuilds.Load() }
 
 // verifyExamined counts the entries the verify mode's walk of a key examined

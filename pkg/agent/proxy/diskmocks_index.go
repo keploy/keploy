@@ -36,7 +36,15 @@ const (
 	compactFlagHasClock      uint8 = 1 << 3
 	compactFlagListedKind    uint8 = 1 << 4
 	compactFlagPinned        uint8 = 1 << 5
+	// Bits 6-7 store the mock's original models.Lifetime (0=PerTest,
+	// 1=Session, 2=Connection) at zero extra byte cost per entry.
+	compactFlagLifetimeShift       = 6
+	compactFlagLifetimeMask  uint8 = 0x3 << compactFlagLifetimeShift
 )
+
+func (e compactEntry) origLifetime() models.Lifetime {
+	return models.Lifetime((e.flags & compactFlagLifetimeMask) >> compactFlagLifetimeShift)
+}
 
 // compactEntry is a 64-byte pointer-free disk index entry. Holding zero Go
 // pointers keeps GC scan time at 0ms even for 1M+ mock pools.
@@ -181,7 +189,7 @@ type compactDiskIndex struct {
 	spilledMeta map[int64]spilledRespMeta
 
 	// Sparse map of pre-set non-zero TestModeInfo.SortOrder keyed by entry offset
-	// (0 bytes when mocks carry SortOrder == 0), so R3-1 merge keys are exact
+	// (0 bytes when mocks carry SortOrder == 0), so merged walk keys are exact
 	// {preSetSortOrder or g+1, g}.
 	preSetSortOrders map[int64]int64
 
@@ -342,6 +350,7 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 	if meta.pinned {
 		flags |= compactFlagPinned
 	}
+	flags |= (uint8(m.TestModeInfo.Lifetime) & 0x3) << compactFlagLifetimeShift
 
 	name := m.Name
 	if len(name) > 65535 {

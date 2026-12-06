@@ -1903,4 +1903,394 @@ func TestUnfilteredWindow_TimestampLifetimeRestoreAndStrictFlag(t *testing.T) {
 			}
 		}
 	})
+
+	// Covers the giant-cohort AdmitServedMock path: an off-heap mock whose
+	// raw disk Lifetime is LifetimePerTest is admitted with a timestamp-stamped
+	// LifetimeSession copy; sliding to mapped mode must restore LifetimePerTest
+	// directly from compactEntry metadata without leaking LifetimeSession.
+	t.Run("AdmitServedMockRestoresOriginalLifetimeOnTimestampToMappedSlide", func(t *testing.T) {
+		registerTestWindowExtractor(t)
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		// Add off-heap (evictable, non-pinned, out-of-band) mocks whose
+		// original on-disk Lifetime is LifetimePerTest.
+		for i := 0; i < 40; i++ {
+			ts := first.Add(time.Duration(i*10) * time.Second)
+			if err := disk.Add(&models.Mock{
+				Name: fmt.Sprintf("admit-lt-%02d", i),
+				Kind: testWindowKind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"wkey": fmt.Sprintf("admit-%02d", i)},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/admit/%d", i), Body: strings.Repeat("x", 4096)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("y", 4096)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(100 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+			}); err != nil {
+				t.Fatalf("disk.Add(%d): %v", i, err)
+			}
+		}
+
+		// Tight budget so far-future mock admit-lt-39 stays off-heap initially.
+		win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+
+		// Stage timestamp-mode window around t=0..5s so admit-lt-39 (t=390s) is off-heap.
+		mm.SetMocksWithWindow(nil, nil, first, first.Add(5*time.Second))
+		if _, isRes := win.resident[39]; isRes {
+			t.Fatal("precondition failed: admit-lt-39 unexpectedly resident before AdmitServedMock")
+		}
+
+		// Simulate a giant-cohort streamed mock whose Lifetime was rewritten to
+		// LifetimeSession by timestamp mode before AdmitServedMock is called.
+		meta, ok, err := disk.LookupEntryMetaAt(39)
+		if err != nil || !ok {
+			t.Fatalf("LookupEntryMetaAt(39) = (%v, %v, %v)", meta, ok, err)
+		}
+		if meta.OrigLifetime != models.LifetimePerTest {
+			t.Fatalf("meta.OrigLifetime = %v, want LifetimePerTest", meta.OrigLifetime)
+		}
+		streamed, err := disk.DecodeOffHeapMeta(meta)
+		if err != nil {
+			t.Fatalf("DecodeOffHeapMeta: %v", err)
+		}
+		streamed.TestModeInfo.ID = 39
+		streamed.TestModeInfo.SortOrder = 40
+		streamed.TestModeInfo.Lifetime = models.LifetimeSession
+		streamed.TestModeInfo.IsFiltered = false
+
+		if err := win.AdmitServedMock(mm, streamed); err != nil {
+			t.Fatalf("AdmitServedMock: %v", err)
+		}
+
+		// Slide to mapped mode mapping admit-lt-39: its original LifetimePerTest
+		// must be restored (not stuck at LifetimeSession).
+		mm.SetFilteredMocksWithMappingWindow(nil, []string{"admit-lt-39"}, first, first.Add(5*time.Second))
+		gotMap, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks (mapped): %v", err)
+		}
+		found := false
+		for _, m := range gotMap {
+			if m.Name == "admit-lt-39" {
+				found = true
+				if m.TestModeInfo.Lifetime != models.LifetimePerTest || !m.TestModeInfo.IsFiltered {
+					t.Fatalf("admit-lt-39 after AdmitServedMock -> mapped slide: got Lifetime=%v IsFiltered=%v, want PerTest/true",
+						m.TestModeInfo.Lifetime, m.TestModeInfo.IsFiltered)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("admit-lt-39 missing after slide to mapped mode")
+		}
+	})
+
+	// Covers strict-flag persistence across slides and mid-test EnsureCohort:
+	// flipping SetTimestampStrict(true) and sliding must save stagedTsStrict=true
+	// so a subsequent EnsureCohort (and later slide) evaluates strict=true rather
+	// than admitting an out-of-window unstated mock under a stale false flag.
+	t.Run("SlidePersistsStagedTimestampStrictFlagForEnsureCohort", func(t *testing.T) {
+		registerTestWindowExtractor(t)
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		const targetKey = "strict-offheap-key"
+		for i := 0; i < 30; i++ {
+			ts := first.Add(time.Duration(i*5) * time.Second)
+			if err := disk.Add(&models.Mock{
+				Name: fmt.Sprintf("pad-%02d", i),
+				Kind: testWindowKind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"wkey": fmt.Sprintf("pad-%02d", i)},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/pad-%02d", i), Body: strings.Repeat("a", 4096)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("b", 4096)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(100 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+			}); err != nil {
+				t.Fatalf("disk.Add(pad-%d): %v", i, err)
+			}
+		}
+		if err := disk.Add(&models.Mock{
+			Name: "strict-offheap-out",
+			Kind: testWindowKind,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"wkey": targetKey},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/strict-offheap", Body: strings.Repeat("a", 4096)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("b", 4096)},
+				ReqTimestampMock: first.Add(500 * time.Second),
+				ResTimestampMock: first.Add(501 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}); err != nil {
+			t.Fatalf("disk.Add(strict-offheap-out): %v", err)
+		}
+
+		win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+
+		// Initial staging in lax mode, then flip to strict and slide.
+		win.SetTimestampStrict(false)
+		mm.SetMocksWithWindow(nil, nil, first, first.Add(10*time.Second))
+		win.SetTimestampStrict(true)
+		mm.SetMocksWithWindow(nil, nil, first, first.Add(10*time.Second))
+
+		// Verify stagedTsStrict was persisted by the slide.
+		win.mu.Lock()
+		savedStrict := win.stagedTsStrict
+		win.mu.Unlock()
+		if !savedStrict {
+			t.Fatal("stagedTsStrict = false after strict slide, want true")
+		}
+
+		// Mid-test EnsureCohort on the off-heap out-of-window unstated mock
+		// must honor stagedTsStrict=true and drop it instead of admitting it.
+		if err := win.EnsureCohort(mm, testWindowKind, targetKey); err != nil {
+			t.Fatalf("EnsureCohort: %v", err)
+		}
+		got, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks: %v", err)
+		}
+		for _, m := range got {
+			if m.Name == "strict-offheap-out" {
+				t.Fatal("EnsureCohort admitted out-of-window unstated mock despite stagedTsStrict=true")
+			}
+		}
+	})
+
+	// Covers initial staging (buildInitialResident) with SetTimestampStrict(true)
+	// set BEFORE the very first window stage (no prior slide).
+	t.Run("InitialStagingHonorsTimestampStrictFlag", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		if err := disk.Add(&models.Mock{
+			Name: "init-strict-out",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/init-out"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+				ReqTimestampMock: first.Add(60 * time.Second),
+				ResTimestampMock: first.Add(61 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+
+		win, err := NewUnfilteredWindow(disk, 256<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+
+		// Set strict=true BEFORE the very first SetMocksWithWindow (initial staging).
+		win.SetTimestampStrict(true)
+		mm.SetMocksWithWindow(nil, nil, first.Add(10*time.Second), first.Add(20*time.Second))
+		got, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks: %v", err)
+		}
+		for _, m := range got {
+			if m.Name == "init-strict-out" {
+				t.Fatal("initial staging with tsStrict=true unexpectedly included out-of-window unstated mock")
+			}
+		}
+	})
+
+	// Verifies all three models.Lifetime values (PerTest=0, Session=1,
+	// Connection=2) round-trip through compactEntry.flags bits 6-7 via
+	// LookupEntryMetaAt, ReadOffHeapChunk, SortedPreSetMeta, wire encode/decode,
+	// and AdmitServedMock (non-zero LifetimeSession preserved across slide).
+	t.Run("CompactEntryPreservesAllLifetimesAcrossMetaAndAdmit", func(t *testing.T) {
+		registerTestWindowExtractor(t)
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		cases := []struct {
+			name      string
+			lt        models.Lifetime
+			sortOrder int64
+		}{
+			{"lt-pertest", models.LifetimePerTest, 1001},
+			{"lt-session", models.LifetimeSession, 1002},
+			{"lt-connection", models.LifetimeConnection, 1003},
+		}
+		for i, tc := range cases {
+			ts := first.Add(time.Duration(i*5) * time.Second)
+			if err := disk.Add(&models.Mock{
+				Name: tc.name,
+				Kind: testWindowKind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"wkey": tc.name},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/" + tc.name, Body: strings.Repeat("p", 4096)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("q", 4096)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(100 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: tc.lt, SortOrder: tc.sortOrder},
+			}); err != nil {
+				t.Fatalf("disk.Add(%s): %v", tc.name, err)
+			}
+		}
+		// Add filler + a far-future LifetimeSession mock kept off-heap for AdmitServedMock.
+		for i := 0; i < 30; i++ {
+			ts := first.Add(time.Duration(20+i*5) * time.Second)
+			if err := disk.Add(&models.Mock{
+				Name: fmt.Sprintf("lt-pad-%02d", i),
+				Kind: testWindowKind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"wkey": fmt.Sprintf("lt-pad-%02d", i)},
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/pad/%d", i), Body: strings.Repeat("p", 4096)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("q", 4096)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(100 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+			}); err != nil {
+				t.Fatalf("disk.Add(pad %d): %v", i, err)
+			}
+		}
+		offIdx := len(cases) + 30
+		if err := disk.Add(&models.Mock{
+			Name: "lt-offheap-session",
+			Kind: testWindowKind,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"wkey": "lt-offheap-session"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/offheap-session", Body: strings.Repeat("p", 4096)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("q", 4096)},
+				ReqTimestampMock: first.Add(500 * time.Second),
+				ResTimestampMock: first.Add(501 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}); err != nil {
+			t.Fatalf("disk.Add(lt-offheap-session): %v", err)
+		}
+
+		// 1. LookupEntryMetaAt + wire encodeCompactEntry/decodeCompactEntry.
+		for i, tc := range cases {
+			meta, ok, err := disk.LookupEntryMetaAt(i)
+			if err != nil || !ok {
+				t.Fatalf("LookupEntryMetaAt(%d): %v %v", i, ok, err)
+			}
+			if meta.OrigLifetime != tc.lt {
+				t.Fatalf("LookupEntryMetaAt(%s).OrigLifetime = %v, want %v", tc.name, meta.OrigLifetime, tc.lt)
+			}
+			var wire [compactEntryDiskBytes]byte
+			ce := compactEntry{flags: (uint8(tc.lt) & 0x3) << compactFlagLifetimeShift}
+			encodeCompactEntry(wire[:], ce)
+			if got := decodeCompactEntry(wire[:]).origLifetime(); got != tc.lt {
+				t.Fatalf("wire round-trip(%s) = %v, want %v", tc.name, got, tc.lt)
+			}
+		}
+
+		// 2. ReadOffHeapChunk and SortedPreSetMeta.
+		chunk, err := disk.ReadOffHeapChunk(0, len(cases))
+		if err != nil {
+			t.Fatalf("ReadOffHeapChunk: %v", err)
+		}
+		for i, tc := range cases {
+			if chunk[i].OrigLifetime != tc.lt {
+				t.Fatalf("ReadOffHeapChunk[%d].OrigLifetime = %v, want %v", i, chunk[i].OrigLifetime, tc.lt)
+			}
+		}
+		preSet, _, err := disk.SortedPreSetMeta()
+		if err != nil {
+			t.Fatalf("SortedPreSetMeta: %v", err)
+		}
+		if len(preSet) != len(cases) {
+			t.Fatalf("SortedPreSetMeta len = %d, want %d", len(preSet), len(cases))
+		}
+		for i, tc := range cases {
+			if preSet[i].OrigLifetime != tc.lt {
+				t.Fatalf("SortedPreSetMeta[%d].OrigLifetime = %v, want %v", i, preSet[i].OrigLifetime, tc.lt)
+			}
+		}
+
+		// 3. AdmitServedMock preserves non-zero LifetimeSession even if the
+		// admitted copy carries a stamped LifetimePerTest, and restores
+		// LifetimeSession on a subsequent slide to mapped mode.
+		win, err := NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+		mm.SetMocksWithWindow(nil, nil, first, first.Add(5*time.Second))
+		if _, isRes := win.resident[uint32(offIdx)]; isRes {
+			t.Fatal("precondition failed: lt-offheap-session unexpectedly resident")
+		}
+		offMeta, ok, err := disk.LookupEntryMetaAt(offIdx)
+		if err != nil || !ok {
+			t.Fatalf("LookupEntryMetaAt(%d): %v %v", offIdx, ok, err)
+		}
+		if offMeta.OrigLifetime != models.LifetimeSession {
+			t.Fatalf("offMeta.OrigLifetime = %v, want LifetimeSession", offMeta.OrigLifetime)
+		}
+		streamed, err := disk.DecodeOffHeapMeta(offMeta)
+		if err != nil {
+			t.Fatalf("DecodeOffHeapMeta: %v", err)
+		}
+		streamed.TestModeInfo.ID = offIdx
+		streamed.TestModeInfo.SortOrder = int64(offIdx + 1)
+		streamed.TestModeInfo.Lifetime = models.LifetimePerTest
+		streamed.TestModeInfo.IsFiltered = true
+		if err := win.AdmitServedMock(mm, streamed); err != nil {
+			t.Fatalf("AdmitServedMock: %v", err)
+		}
+		mm.SetFilteredMocksWithMappingWindow(nil, []string{"lt-offheap-session"}, first, first.Add(5*time.Second))
+		gotMap, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks: %v", err)
+		}
+		found := false
+		for _, m := range gotMap {
+			if m.Name == "lt-offheap-session" {
+				found = true
+				if m.TestModeInfo.Lifetime != models.LifetimeSession {
+					t.Fatalf("lt-offheap-session after slide: got Lifetime=%v, want LifetimeSession", m.TestModeInfo.Lifetime)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("lt-offheap-session missing after slide")
+		}
+	})
 }

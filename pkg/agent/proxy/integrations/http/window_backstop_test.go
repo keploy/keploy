@@ -1008,3 +1008,38 @@ func TestHTTPWindowBackstop_R5Probes_KeptForRepeats_And_PerTestLiveSchemaMatch(t
 		}
 	})
 }
+
+func TestHTTPMatchServingReportsCallOutcomes(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	getHdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+
+	m := makeHTTPWindowMock("outcome-hit", "GET", "http://api.internal/v1/outcome", `{"ok":true}`, base)
+	m.TestModeInfo.Lifetime = models.LifetimeSession
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, models.BaseTime)
+
+	var events []integrations.CallOutcomeEvent
+	mm.SetCallOutcomeObserver(func(ev integrations.CallOutcomeEvent) {
+		events = append(events, ev)
+	})
+
+	ok, stub, _, _, err := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/outcome", getHdrs, nil, mm, mm, nil, true, true)
+	if err != nil || !ok || stub == nil || stub.Name != "outcome-hit" {
+		t.Fatalf("hit call: ok=%v stub=%v err=%v, want outcome-hit", ok, stub, err)
+	}
+	okMiss, _, _, _, errMiss := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/missing", getHdrs, nil, mm, mm, nil, true, true)
+	if errMiss != nil || okMiss {
+		t.Fatalf("miss call: ok=%v err=%v, want miss", okMiss, errMiss)
+	}
+	if len(events) != 2 {
+		t.Fatalf("recorded %d call outcome events, want 2: %+v", len(events), events)
+	}
+	if !events[0].Matched || events[0].Kind != models.HTTP || events[0].MockName != "outcome-hit" {
+		t.Fatalf("event[0] = %+v, want matched HTTP outcome-hit", events[0])
+	}
+	if events[1].Matched || events[1].Kind != models.HTTP {
+		t.Fatalf("event[1] = %+v, want unmatched HTTP miss", events[1])
+	}
+}

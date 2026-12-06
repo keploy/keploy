@@ -1238,7 +1238,7 @@ func (m *MockManager) GetStatelessMocks(kind models.Kind, key string) (filtered,
 
 // GetStatelessMocksWithErr returns the filtered and unfiltered stateless mocks
 // for (kind, key), propagating any on-disk window admission or off-heap
-// streaming error fail-closed instead of silently returning empty slices (B2).
+// streaming error fail-closed instead of silently returning empty slices.
 func (m *MockManager) GetStatelessMocksWithErr(kind models.Kind, key string) (filtered, unfiltered []*models.Mock, err error) {
 	filtered, unfiltered, err = m.statelessMocksWithErr(kind, key)
 	if err != nil {
@@ -2466,7 +2466,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 
 func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup, applyMapping bool, mockMapping []string) error {
 	unfWin := m.activeUnfilteredWindow()
-	// Blocker 3 (LoadGen refresh mid-set): if a brand-new UnfilteredWindow was
+	// LoadGen refresh mid-set: if a brand-new UnfilteredWindow was
 	// installed that has never published its trees onto MockManager, perform a
 	// full initial rebuild for this window+mapping so zero mocks from the prior
 	// window remain orphaned in m.unfiltered / m.unfilteredByKind.
@@ -4684,7 +4684,7 @@ func (m *MockManager) activeUnfilteredWindow() *UnfilteredWindow {
 	return m.unfilteredWin.Load()
 }
 
-// BeginWindowCall implements integrations.WindowBackstop (R4-1).
+// BeginWindowCall implements integrations.WindowBackstop.
 func (m *MockManager) BeginWindowCall() func() {
 	if w := m.activeUnfilteredWindow(); w != nil {
 		return w.BeginCall()
@@ -4751,7 +4751,7 @@ func mergeCanonicalMocks(a, b []*models.Mock) []*models.Mock {
 	return out
 }
 
-// StreamWindowOffHeapCohort implements integrations.WindowBackstop (Nit-3).
+// StreamWindowOffHeapCohort implements integrations.WindowBackstop.
 func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	if w := m.activeUnfilteredWindow(); w != nil {
 		return w.StreamOffHeapCohort(m, kind, keys, chunkSize, visit)
@@ -4759,7 +4759,7 @@ func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string,
 	return nil
 }
 
-// AdmitWindowMock implements integrations.WindowBackstop (Nit-3).
+// AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
 	if w := m.activeUnfilteredWindow(); w != nil {
 		return w.AdmitServedMock(m, mk)

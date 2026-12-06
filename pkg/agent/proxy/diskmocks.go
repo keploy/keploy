@@ -161,7 +161,7 @@ type IndexedMock struct {
 }
 
 // OffHeapEntryMeta describes one finalized entry in DiskMocks for chunked
-// off-heap walks (R3-1 merged tree walk and H11 recorded-before walk) without
+// off-heap walks (merged tree walk and recorded-before walk) without
 // holding DiskMocks.mu across decode or visitor callbacks.
 type OffHeapEntryMeta struct {
 	GlobalIdx       int
@@ -169,6 +169,7 @@ type OffHeapEntryMeta struct {
 	Kind            models.Kind
 	ReqTsNano       int64
 	PreSetSortOrder int64
+	OrigLifetime    models.Lifetime
 	de              diskEntry
 }
 
@@ -1762,7 +1763,7 @@ func (d *DiskMocks) SetIndexBudget(budget int64) {
 
 // SetSortByReqTime configures the store's canonical order to (reqTsNano, off)
 // instead of (placeTsNano, off), matching filterConfigMocksMappingMode's exact
-// sort order for Pass-2 unfiltered windowing (N4). Must be called before Add.
+// sort order for Pass-2 unfiltered windowing. Must be called before Add.
 func (d *DiskMocks) SetSortByReqTime() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1795,7 +1796,7 @@ func (d *DiskMocks) SetWindowKeyExtractor(fn WindowKeyExtractor) {
 
 // MaxFullSortOrder returns max(int64(N), max pre-set SortOrder across all
 // ingested mocks), used to advance pkg.UpdateSortCounterIfHigher across the
-// entire pool at windowed staging (R3-2).
+// entire pool at windowed staging.
 func (d *DiskMocks) MaxFullSortOrder() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -2122,6 +2123,7 @@ func (d *DiskMocks) ReadOffHeapChunk(startIdx, chunkSize int) ([]OffHeapEntryMet
 			Kind:            kind,
 			ReqTsNano:       ie.ce.reqTsNano,
 			PreSetSortOrder: d.compact.preSetSortOrders[ie.de.off],
+			OrigLifetime:    ie.ce.origLifetime(),
 			de:              ie.de,
 		})
 	}
@@ -2165,6 +2167,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 		Kind:            kind,
 		ReqTsNano:       ce.reqTsNano,
 		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
+		OrigLifetime:    ce.origLifetime(),
 		de:              de,
 	}, true, nil
 }
@@ -2214,6 +2217,7 @@ func (d *DiskMocks) SortedPreSetMeta() ([]OffHeapEntryMeta, map[uint32]struct{},
 				Kind:            kind,
 				ReqTsNano:       ie.ce.reqTsNano,
 				PreSetSortOrder: ps,
+				OrigLifetime:    ie.ce.origLifetime(),
 				de:              ie.de,
 			})
 			idxSet[uint32(ie.globalIdx)] = struct{}{}

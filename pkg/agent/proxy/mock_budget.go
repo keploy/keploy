@@ -35,7 +35,7 @@ const (
 	// effective GOMEMLIMIT (e.g. "30%", "40%").
 	EnvMockResidentBudget = "KEPLOY_MOCK_RESIDENT_BUDGET"
 
-	// EnvMockWindow is the kill switch for H1's delta retain and window paths.
+	// EnvMockWindow is the kill switch for delta retain and window paths.
 	// Setting KEPLOY_MOCK_WINDOW=off (or 0/false/no) restores today's full
 	// per-test restage path.
 	EnvMockWindow = "KEPLOY_MOCK_WINDOW"

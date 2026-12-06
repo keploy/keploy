@@ -16,14 +16,12 @@ concurrency:
 
 env:
   KEPLOY_INTERNAL: "1"
-  # Central ref for the keploy/integrations commit this workflow checks
-  # out via setup-private-parsers. Mirrors the default in
-  # prepare_and_run.yml + release.yml so all three workflows track the
-  # same integrations ref. Prefer the repo-level `vars.INTEGRATION_REF`
-  # when set (so operators can override without editing this file),
-  # falling back to `main`. Pin to a specific SHA via the repo var if
-  # a feat branch needs to carry a cross-repo change.
-  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+  # Central ref for the keploy/integrations commit this hotfix line checks
+  # out via setup-private-parsers. Pinned to the exact integrations commit
+  # that enterprise hotfix/v3.9.38-next pins in go.mod (instead of the
+  # repo-level vars.INTEGRATION_REF, which tracks main), while PR body
+  # Integration-Ref: and head-branch auto-pairing still override it.
+  INTEGRATION_REF: a7ffab2e7d2449de0fe83870706407baab169c93
 
 jobs:
   golangci:

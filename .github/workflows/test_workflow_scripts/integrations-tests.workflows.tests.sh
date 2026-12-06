@@ -784,6 +784,27 @@ for j in $gated; do
 done
 report "no job that waits for integrations-tests runs after it failed or was cancelled"
 
+# ---- hotfix line: pinned INTEGRATION_REF across workflows ----------------------
+
+# On this hotfix branch, repo-level vars.INTEGRATION_REF tracks main (which
+# imports packages added after this hotfix line). Pin every workflow's default
+# INTEGRATION_REF to the exact commit enterprise hotfix/v3.9.38-next pins.
+want_hotfix_ref="a7ffab2e7d2449de0fe83870706407baab169c93"
+got_job_ref="$(get "$job" "jobs.integrations-tests.steps.$i_ref.env.INTEGRATION_REF")" || got_job_ref="(none)"
+[ "$got_job_ref" = "$want_hotfix_ref" ] ||
+  problem "integrations-tests.yml sets INTEGRATION_REF to '$got_job_ref', want '$want_hotfix_ref'"
+for wf_name in golangci-lint.yml release.yml release-linux-static.yml prepare_and_run.yml; do
+  wf_file="$here/../$wf_name"
+  if ! wf_flat="$(flatten "$wf_file")"; then
+    problem "cannot read $wf_file"
+    continue
+  fi
+  got_wf_ref="$(get "$wf_flat" env.INTEGRATION_REF)" || got_wf_ref="(none)"
+  [ "$got_wf_ref" = "$want_hotfix_ref" ] ||
+    problem "$wf_name sets env.INTEGRATION_REF to '$got_wf_ref', want '$want_hotfix_ref'"
+done
+report "hotfix workflows pin INTEGRATION_REF to $want_hotfix_ref instead of floating main"
+
 if [ "$failures" -ne 0 ]; then
   echo "integrations-tests workflows: $failures of $cases checks failed"
   exit 1

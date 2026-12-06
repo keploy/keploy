@@ -35,7 +35,7 @@ func httpWindowKeysFor(method, path string) []string {
 }
 
 // extractHTTPWindowKeys classifies an HTTP/1 mock for Pass-2 unfiltered disk
-// windowing (N2). Mocks carrying variables, learned URL places, OpenAtStop
+// windowing. Mocks carrying variables, learned URL places, OpenAtStop
 // faults, type:config (including recordOne passthrough mocks), unparseable
 // URLs, or registered models.RegisterWindowPin predicates (such as enterprise
 // SQS mocks) stay permanently pinned resident.
@@ -63,8 +63,8 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 
 // ensureHTTPWindowCohort guarantees that every off-heap unfiltered HTTP/1 mock
 // matching input's exact pathKey and coarse idKey(method, path) is resident
-// before any HTTP pass runs (H3, H4/B2, H6, H7, H8, H14). If urlNoise is
-// non-empty, HTTP/1 is auto-pinned resident for the rest of the set (N2).
+// before any HTTP pass runs. If urlNoise is
+// non-empty, HTTP/1 is auto-pinned resident for the rest of the set.
 func (h *HTTP) ensureHTTPWindowCohort(_ context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) ([]string, error) {
 	if mockDb == nil || !integrations.WindowKindActive(mockDb, models.HTTP) {
 		return nil, nil
@@ -200,7 +200,7 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 
 // mergeHTTPGiantByReqTime streams all candidate HTTP mocks (perTest, startup,
 // resident session, and off-heap giant cohort) in exact record order
-// (recordedBefore: ReqTimestampMock) for stateful cursor resolution (R3-B3).
+// (recordedBefore: ReqTimestampMock) for stateful cursor resolution.
 // Unlike mergeHTTPGiantChunks (which orders by SortOrder and moves served
 // resident mocks to the end), merging by ReqTimestampMock keeps SortOrder-bumped
 // resident mocks in their original recorded slot so cursor index N always picks
@@ -305,7 +305,7 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 // cohort (perTest, startup, resident session, stagedOf(mockDb) including spent
 // or unoffered resident mocks, and raw unfiltered off-heap staged mocks via
 // StreamWindowOffHeapCohortStaged) in exact record order (recordedBefore) for
-// exact-serving stateful sequence walks (R4-B3).
+// exact-serving stateful sequence walks.
 func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	if chunkSize <= 0 {
 		chunkSize = 2048

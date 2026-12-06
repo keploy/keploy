@@ -157,7 +157,7 @@ func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mock
 		live := liveDestination(ctx, input)
 		diag.live = &live
 	}
-	if err == nil {
+	if err == nil && integrations.HasCallOutcomeRecorder(mockDb) {
 		if ok && stub != nil {
 			integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
 				Kind:     models.HTTP,
@@ -603,14 +603,13 @@ func ownedBy(ctx context.Context) func(*models.Mock) bool {
 
 // matchCascade is match without its proven-switch report additions.
 func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
-	// R4-1: hold the in-flight window guard from before EnsureWindowCohort /
+	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses.
 	defer integrations.BeginWindowCall(mockDb)()
 
-	// N2 / H3 / H4 / H6 / H7 / H14: admit the full exact pathKey + coarse
-	// idKey(method, path) cohort (or auto-pin HTTP/1 when urlNoise is active)
-	// before ANY HTTP pass (strictIndexed, keyedExactBody, keyedLaxRead,
-	// keyedStrictRead, cursorPick).
+	// Admit the full exact pathKey + coarse idKey(method, path) cohort
+	// (or auto-pin HTTP/1 when urlNoise is active) before ANY HTTP pass
+	// (strictIndexed, keyedExactBody, keyedLaxRead, keyedStrictRead, cursorPick).
 	httpWinKeys, err := h.ensureHTTPWindowCohort(ctx, mockDb, input, urlNoise)
 	if err != nil {
 		return false, nil, nil, err
@@ -908,102 +907,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// fallback below (design v14 row S1).
 		if provenswitch.On() {
 			if exactGiant {
-				live := liveDestination(ctx, input)
-				sieve := newStrictSieve(input, strict)
-				filterStrictChunk := func(raw []*models.Mock) []*models.Mock {
-					ch := integrations.WithoutSpent(mockDb, raw)
-					if openOnly {
-						ch = filterHTTPOpenAtStop(ch)
-					} else {
-						ch = filterHTTPPrimary(ch)
-					}
-					if len(ch) == 0 {
-						return nil
-					}
-					out := ch[:0]
-					for _, m := range ch {
-						if !hasVariables(m) {
-							out = append(out, m)
-						}
-					}
-					return out
+				matched, served, diag, retry, err := h.matchGiantStrict(ctx, input, mockDb, perTestMocks, comparedPool, exactWinKey, openOnly, strict, statefulMocks, own)
+				if err != nil {
+					return false, nil, nil, err
 				}
-				var (
-					firstFit  *models.Mock
-					bestNear  nearest
-					streamErr error
-				)
-				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
-					ch := filterStrictChunk(rawChunk)
-					if len(ch) == 0 {
-						return true
-					}
-					fits, fErr := strictFits(ctx, input, live, ch, strict, h.verifying())
-					if fErr != nil {
-						streamErr = fErr
-						return false
-					}
-					if len(fits) > 0 {
-						firstFit = fits[0]
-						return false
-					}
-					near, nErr := strictClosest(ctx, input, live, ch, strict, h.verifying())
-					if nErr != nil {
-						streamErr = nErr
-						return false
-					}
-					if near.closerThan(bestNear) {
-						bestNear = near
-					}
-					return true
-				}); sErr != nil {
-					return false, nil, nil, sErr
-				}
-				if streamErr != nil {
-					return false, nil, nil, streamErr
-				}
-				if firstFit == nil {
-					phase := models.MatchPhaseStrict
-					if !bestNear.route {
-						phase = models.MatchPhaseSchema
-					}
-					for _, r := range fieldReasons(bestNear.diffs) {
-						if r.clock {
-							h.Logger.Warn("a learned read of the application's clock does not hold", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
-							continue
-						}
-						h.Logger.Warn("a keploy.yml noise pattern does not excuse a field", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
-					}
-					diag := &matchDiag{phase: phase, candidates: len(comparedPool), pool: comparedPool, live: &live, closest: bestNear.mock, differs: bestNear.diffs}
-					if bestNear.mock != nil && bestNear.route {
-						diag.schemaMatched = []*models.Mock{bestNear.mock}
-					}
-					return false, nil, diag, nil
-				}
-				picked := firstFit
-				var commit func()
-				var answered *answeredSequence
-				if statefulMocks && firstFit.TestModeInfo.Consume == models.ConsumeCursorSaturate {
-					var cErr error
-					picked, commit, answered, cErr = h.resolveGiantStrictCursor(ctx, input, live, sieve, firstFit, perTestMocks, exactWinKey, filterStrictChunk, own, mockDb, strict)
-					if cErr != nil {
-						return false, nil, nil, cErr
-					}
-					if answered != nil {
-						return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, nil
-					}
-				}
-				served, claimed, cErr := h.claim(ctx, picked, mockDb, nil, nil)
-				if cErr != nil {
-					return false, nil, nil, cErr
-				}
-				if !claimed {
+				if retry {
 					continue
 				}
-				if commit != nil {
-					commit()
-				}
-				return true, served, nil, nil
+				return matched, served, diag, nil
 			}
 			served, diag, retry, err := h.strictServe(ctx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
 			if err != nil {
@@ -1018,382 +929,34 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			return true, served, nil, nil
 		}
 
-		// Nit-3 giant-cohort streaming (!KEPLOY_PROVEN) using the REAL mockDb
-		// (zero wrapper, preserving SpentReader/SequenceViewer/MockCursor/
-		// TestOwner/WithoutKept/S12Background/m.startup) and strict pass-tier
-		// priority across ALL chunks:
-		//  1. Exact-URL pass FIRST (resident if !exactGiant, else exact-body
-		//     across ALL exactKey chunks before any exact-URL lax fallback);
-		//  2. Coarse dynamic-ID pass ONLY if exact-URL found zero match and
-		//     autoURLDynamic is enabled.
+		// Giant-cohort streaming (!KEPLOY_PROVEN): kept in its own
+		// helper method so its streaming closures do not cause matchCascade's
+		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
+		// non-giant hot path (decode_cost_test.go).
 		if giantHTTP {
-			filterChunk := func(raw []*models.Mock) []*models.Mock {
-				ch := integrations.WithoutSpent(mockDb, raw)
-				if openOnly {
-					return filterHTTPOpenAtStop(ch)
-				}
-				return filterHTTPPrimary(ch)
+			nextCtx, newEndTurn, matched, served, diag, retry, tryBg, err := h.matchGiantLax(
+				ctx, how, input, mockDb, perTestMocks, unfilteredMocks, comparedPool,
+				exactWinKey, coarseWinKey, exactGiant, coarseGiant, openOnly, own, endTurn,
+				schemaNoiseDetection, schemaNoiseStrict, headerNoise, userBodyNoise, urlNoise,
+				autoURLDynamic, statefulMocks, mockCorrelation,
+			)
+			if newEndTurn != nil {
+				endTurn = newEndTurn
 			}
-			// Helper: try exact-body match across all canonical chunks of streamKeys
-			// BEFORE any fuzzy/schema fallback runs on chunk #1 (Failure Mode B).
-			// For stateful ConsumeCursorSaturate mocks, resolveGiantLaxCursor walks
-			// mergeHTTPGiantByReqTime in O(1) RAM so cursor indices advance cleanly
-			// across all chunks and never drop SortOrder-bumped resident mocks (R3-B3).
-			streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
-				var (
-					best      *models.Mock
-					streamErr error
-				)
-				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
-					ch := filterChunk(raw)
-					if len(ch) == 0 {
-						return true
-					}
-					sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
-					if mErr != nil {
-						streamErr = mErr
-						return false
-					}
-					if len(sm) == 0 {
-						return true
-					}
-					okB, cand := h.exactBodyMatch(input.body, sm, func(m *models.Mock) bool {
-						return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
-					})
-					if !okB {
-						return true
-					}
-					best = cand
-					return false
-				}); sErr != nil {
-					return false, nil, nil, false, sErr
-				}
-				if streamErr != nil {
-					return false, nil, nil, false, streamErr
-				}
-				if best == nil {
-					return false, nil, nil, false, nil
-				}
-				var (
-					commitCursor func()
-					answered     *answeredSequence
-				)
-				if statefulMocks && best.TestModeInfo.Consume == models.ConsumeCursorSaturate && best.Spec.HTTPReq != nil {
-					var cErr error
-					best, commitCursor, answered, cErr = h.resolveGiantLaxCursor(ctx, input, best, perTestMocks, streamKeys, filterChunk, own, mockDb, headerNoise, urlNoise, dynID)
-					if cErr != nil {
-						return false, nil, nil, false, cErr
-					}
-					if answered != nil {
-						return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, nil
-					}
-				}
-				sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), best, mockDb, nil, nil)
-				if cErr != nil {
-					return false, nil, nil, false, cErr
-				}
-				if !claimed {
-					return false, nil, nil, true, nil
-				}
-				if commitCursor != nil {
-					commitCursor()
-				}
-				noteServedAs(how, dynID, false)
-				return true, sv, nil, false, nil
+			ctx = nextCtx
+			if err != nil {
+				return false, nil, nil, err
 			}
-			// Helper: 3-tier cross-chunk lax matching in O(1) RAM (R3-B4):
-			//  Tier 1: correlationMatch (first match across all chunks wins immediately);
-			//  Tier 2: JSON PerformBodyMatch (+ optional strict noise) / non-JSON strict
-			//          + sameCallBodies (first sameCall match across all chunks beats any
-			//          fuzzy match in an earlier chunk);
-			//  Tier 3: global best performFuzzyMatch across all chunks (pairwise O(1) RAM).
-			streamLax := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
-				if endTurn == nil {
-					turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
-					endTurn = end
-					if aErr != nil {
-						return false, nil, nil, false, aErr
-					}
-					ctx = turn
-				}
-				callBody := callBodyRead{raw: input.body}
-				isJSON := pkg.IsJSON(input.body)
-				wantCorr := mockCorrelation && !provenswitch.On()
-
-				var (
-					corrBest         *models.Mock
-					corrBindings     map[string]string
-					sameCallBest     *models.Mock
-					singleBodyBest   *models.Mock
-					totalBodyMatched int
-					fuzzyBest        *models.Mock
-					totalShortListed int
-					sawSchema        bool
-					sawAfterKept     bool
-					sawBeforeStrict  bool
-					sawBodyMatched   bool
-					streamErr        error
-				)
-				if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
-					ch := filterChunk(raw)
-					if len(ch) == 0 {
-						return true
-					}
-					sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
-					if mErr != nil {
-						streamErr = mErr
-						return false
-					}
-					if len(sm) == 0 {
-						return true
-					}
-					sawSchema = true
-					sm = integrations.WithoutKept(mockDb, sm)
-					if len(sm) == 0 {
-						return true
-					}
-					sawAfterKept = true
-
-					// Tier 1: correlation match (highest priority across all chunks).
-					if wantCorr {
-						if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
-							corrBest = bestC
-							corrBindings = bindings
-							return false
-						}
-					}
-
-					// If Tier 2 already has a winner (possible only while scanning
-					// remaining chunks for Tier 1 correlation), skip Tier 2/3 work.
-					if sameCallBest != nil {
-						return true
-					}
-
-					shortListed := sm
-					if isJSON {
-						bodyMatched, bErr := h.PerformBodyMatch(ctx, sm, input.body)
-						if bErr != nil {
-							streamErr = bErr
-							return false
-						}
-						if len(bodyMatched) > 0 {
-							sawBeforeStrict = true
-						}
-						if schemaNoiseStrict {
-							bodyMatched = h.filterStrictNoiseMatches(bodyMatched, callBody.get(), userBodyNoise)
-						}
-						if len(bodyMatched) == 0 {
-							return true
-						}
-						sawBodyMatched = true
-						if totalBodyMatched == 0 {
-							singleBodyBest = bodyMatched[0]
-						}
-						totalBodyMatched += len(bodyMatched)
-						shortListed = bodyMatched
-					} else if schemaNoiseStrict {
-						var held []*models.Mock
-						for _, m := range shortListed {
-							if len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0 {
-								held = append(held, m)
-							}
-						}
-						if len(held) == 0 {
-							return true
-						}
-						shortListed = held
-					}
-
-					totalShortListed += len(shortListed)
-
-					// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy).
-					if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
-						sameCallBest = sc[0]
-						return wantCorr
-					}
-
-					// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
-					okF, chunkBest, fErr := h.performFuzzyMatch(ctx, shortListed, input.body)
-					if fErr != nil {
-						streamErr = fErr
-						return false
-					}
-					if okF && chunkBest != nil {
-						if fuzzyBest == nil {
-							fuzzyBest = chunkBest
-						} else {
-							okCmp, cmpBest, cErr := h.performFuzzyMatch(ctx, []*models.Mock{fuzzyBest, chunkBest}, input.body)
-							if cErr != nil {
-								streamErr = cErr
-								return false
-							}
-							if okCmp && cmpBest != nil {
-								fuzzyBest = cmpBest
-							}
-						}
-					}
-					return true
-				}); sErr != nil {
-					return false, nil, nil, false, sErr
-				}
-				if streamErr != nil {
-					return false, nil, nil, false, streamErr
-				}
-
-				// Resolve winner strictly by tier priority: Tier 1 > Tier 2 / SingleBody > Tier 3.
-				if corrBest != nil {
-					sv, claimed, cErr := h.claim(ctx, corrBest, mockDb, nil, corrBindings)
-					if cErr != nil {
-						return false, nil, nil, false, cErr
-					}
-					if !claimed {
-						return false, nil, nil, true, nil
-					}
-					noteServedAs(how, dynID, false)
-					return true, sv, nil, false, nil
-				}
-				if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
-					detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
-					sv, claimed, cErr := h.claim(ctx, singleBodyBest, mockDb, detected, nil)
-					if cErr != nil {
-						return false, nil, nil, false, cErr
-					}
-					if !claimed {
-						return false, nil, nil, true, nil
-					}
-					noteServedAs(how, dynID, false)
-					h.noteFieldsOnOneSide(how, singleBodyBest, callBody.get(), userBodyNoise)
-					return true, sv, nil, false, nil
-				}
-				var bestMatch *models.Mock
-				isClosestGuess := false
-				if sameCallBest != nil {
-					bestMatch = sameCallBest
-				} else if fuzzyBest != nil {
-					bestMatch = fuzzyBest
-					isClosestGuess = totalShortListed > 1
-				}
-				if bestMatch != nil {
-					detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
-					sv, claimed, cErr := h.claim(ctx, bestMatch, mockDb, detected, nil)
-					if cErr != nil {
-						return false, nil, nil, false, cErr
-					}
-					if !claimed {
-						return false, nil, nil, true, nil
-					}
-					noteServedAs(how, dynID, isClosestGuess)
-					if how != nil && how.answer == models.AnswerClosestBody {
-						how.fields = h.bodyFieldsDiffering(bestMatch, callBody.get(), userBodyNoise)
-					}
-					h.noteFieldsOnOneSide(how, bestMatch, callBody.get(), userBodyNoise)
-					return true, sv, nil, false, nil
-				}
-				phase := models.MatchPhaseExhausted
-				keptOnly := false
-				switch {
-				case !sawSchema:
-					phase = models.MatchPhaseSchema
-				case !sawAfterKept:
-					phase = models.MatchPhaseSchema
-					keptOnly = true
-				case isJSON && !sawBodyMatched:
-					if sawBeforeStrict {
-						phase = models.MatchPhaseStrict
-					} else {
-						phase = models.MatchPhaseBody
-					}
-				case !isJSON && schemaNoiseStrict && totalShortListed == 0:
-					phase = models.MatchPhaseStrict
-				}
-				return false, nil, &matchDiag{phase: phase, keptOnly: keptOnly, candidates: len(comparedPool), pool: comparedPool}, false, nil
+			if retry {
+				continue
 			}
-
-			var lastDiag *matchDiag
-			if !exactGiant {
-				// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
-				// Run exact-URL passes on resident real mockDb FIRST so an exact
-				// path match ALWAYS wins over a coarse dynamic-ID match!
-				if len(unfilteredMocks) > 0 {
-					wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
-					matched, served, diag, retry, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
-					if lErr != nil {
-						return false, nil, nil, lErr
-					}
-					if retry {
-						continue
-					}
-					if matched {
-						return true, served, nil, nil
-					}
-					lastDiag = diag
-				}
-			} else {
-				// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
-				// exact-body across ALL canonical chunks BEFORE any lax fallback.
-				matched, served, diag, retry, eErr := streamExactBody([]string{exactWinKey}, false)
-				if eErr != nil {
-					return false, nil, nil, eErr
-				}
-				if retry {
-					continue
-				}
-				if matched {
-					return true, served, nil, nil
-				}
-				if diag != nil && diag.phase == models.MatchPhaseExhausted {
-					return false, nil, diag, nil
-				}
-				matched, served, diag, retry, lErr := streamLax([]string{exactWinKey}, false)
-				if lErr != nil {
-					return false, nil, nil, lErr
-				}
-				if retry {
-					continue
-				}
-				if matched {
-					return true, served, nil, nil
-				}
-				if diag != nil {
-					lastDiag = diag
-				}
+			if matched {
+				return true, served, nil, nil
 			}
-			// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
-			// matches (matching laxPasses: never fall back after kept-for-repeats,
-			// body_mismatch, strict_noise_reject, or exhausted).
-			if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
-				(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
-				matched, served, diag, retry, eErr := streamExactBody([]string{coarseWinKey}, true)
-				if eErr != nil {
-					return false, nil, nil, eErr
-				}
-				if retry {
-					continue
-				}
-				if matched {
-					return true, served, nil, nil
-				}
-				if diag != nil && diag.phase == models.MatchPhaseExhausted {
-					return false, nil, diag, nil
-				}
-				matched, served, diag, retry, lErr := streamLax([]string{coarseWinKey}, true)
-				if lErr != nil {
-					return false, nil, nil, lErr
-				}
-				if retry {
-					continue
-				}
-				if matched {
-					return true, served, nil, nil
-				}
-				if diag != nil {
-					lastDiag = diag
-				}
+			if !tryBg {
+				return false, nil, diag, nil
 			}
-			if lastDiag == nil {
-				lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
-			}
-			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, lastDiag)
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag)
 			if retryBg {
 				continue
 			}
@@ -1421,6 +984,528 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 		return okBg, servedBg, diagBg, errBg
 	}
+}
+
+// matchGiantStrict handles proven-switch strict matching when the exact HTTP
+// window cohort exceeds the resident threshold and streams off-heap chunks.
+// Kept out of matchCascade so its streaming closures do not cause matchCascade
+// locals to escape on the non-giant hot path.
+func (h *HTTP) matchGiantStrict(
+	ctx context.Context,
+	input *req,
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	comparedPool []*models.Mock,
+	exactWinKey string,
+	openOnly bool,
+	strict strictNoise,
+	statefulMocks bool,
+	own func(*models.Mock) bool,
+) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+	live := liveDestination(ctx, input)
+	sieve := newStrictSieve(input, strict)
+	filterStrictChunk := func(raw []*models.Mock) []*models.Mock {
+		ch := integrations.WithoutSpent(mockDb, raw)
+		if openOnly {
+			ch = filterHTTPOpenAtStop(ch)
+		} else {
+			ch = filterHTTPPrimary(ch)
+		}
+		if len(ch) == 0 {
+			return nil
+		}
+		out := ch[:0]
+		for _, m := range ch {
+			if !hasVariables(m) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	var (
+		firstFit  *models.Mock
+		bestNear  nearest
+		streamErr error
+	)
+	if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+		ch := filterStrictChunk(rawChunk)
+		if len(ch) == 0 {
+			return true
+		}
+		fits, fErr := strictFits(ctx, input, live, ch, strict, h.verifying())
+		if fErr != nil {
+			streamErr = fErr
+			return false
+		}
+		if len(fits) > 0 {
+			firstFit = fits[0]
+			return false
+		}
+		near, nErr := strictClosest(ctx, input, live, ch, strict, h.verifying())
+		if nErr != nil {
+			streamErr = nErr
+			return false
+		}
+		if near.closerThan(bestNear) {
+			bestNear = near
+		}
+		return true
+	}); sErr != nil {
+		return false, nil, nil, false, sErr
+	}
+	if streamErr != nil {
+		return false, nil, nil, false, streamErr
+	}
+	if firstFit == nil {
+		phase := models.MatchPhaseStrict
+		if !bestNear.route {
+			phase = models.MatchPhaseSchema
+		}
+		for _, r := range fieldReasons(bestNear.diffs) {
+			if r.clock {
+				h.Logger.Warn("a learned read of the application's clock does not hold", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
+				continue
+			}
+			h.Logger.Warn("a keploy.yml noise pattern does not excuse a field", zap.String("mock", bestNear.mock.Name), zap.String("field", r.Field), zap.String("reason", r.Why))
+		}
+		d := &matchDiag{phase: phase, candidates: len(comparedPool), pool: comparedPool, live: &live, closest: bestNear.mock, differs: bestNear.diffs}
+		if bestNear.mock != nil && bestNear.route {
+			d.schemaMatched = []*models.Mock{bestNear.mock}
+		}
+		return false, nil, d, false, nil
+	}
+	picked := firstFit
+	var commit func()
+	var answered *answeredSequence
+	if statefulMocks && firstFit.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		var cErr error
+		picked, commit, answered, cErr = h.resolveGiantStrictCursor(ctx, input, live, sieve, firstFit, perTestMocks, exactWinKey, filterStrictChunk, own, mockDb, strict)
+		if cErr != nil {
+			return false, nil, nil, false, cErr
+		}
+		if answered != nil {
+			return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+		}
+	}
+	sv, claimed, cErr := h.claim(ctx, picked, mockDb, nil, nil)
+	if cErr != nil {
+		return false, nil, nil, false, cErr
+	}
+	if !claimed {
+		return false, nil, nil, true, nil
+	}
+	if commit != nil {
+		commit()
+	}
+	return true, sv, nil, false, nil
+}
+
+// matchGiantLax handles giant-cohort streaming (!KEPLOY_PROVEN) using the real
+// mockDb (zero wrapper, preserving SpentReader/SequenceViewer/MockCursor/
+// TestOwner/WithoutKept/S12Background/m.startup) and strict pass-tier priority
+// across all chunks:
+//  1. Exact-URL pass first (resident if !exactGiant, else exact-body across all
+//     exactKey chunks before any exact-URL lax fallback);
+//  2. Coarse dynamic-ID pass only if exact-URL found zero match and
+//     autoURLDynamic is enabled.
+//
+// Kept out of matchCascade (and constructing its own noiseEngine) so its
+// streaming closures do not cause matchCascade's locals to escape on the
+// non-giant hot path.
+func (h *HTTP) matchGiantLax(
+	ctx context.Context,
+	how *servedAs,
+	input *req,
+	mockDb integrations.MockMemDb,
+	perTestMocks []*models.Mock,
+	unfilteredMocks []*models.Mock,
+	comparedPool []*models.Mock,
+	exactWinKey string,
+	coarseWinKey string,
+	exactGiant bool,
+	coarseGiant bool,
+	openOnly bool,
+	own func(*models.Mock) bool,
+	endTurn func(),
+	schemaNoiseDetection bool,
+	schemaNoiseStrict bool,
+	headerNoise map[string][]string,
+	userBodyNoise map[string][]string,
+	urlNoise []string,
+	autoURLDynamic bool,
+	statefulMocks bool,
+	mockCorrelation bool,
+) (outCtx context.Context, outEndTurn func(), matched bool, served *models.Mock, diag *matchDiag, retry bool, tryBg bool, err error) {
+	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+	localEndTurn := endTurn
+
+	filterChunk := func(raw []*models.Mock) []*models.Mock {
+		ch := integrations.WithoutSpent(mockDb, raw)
+		if openOnly {
+			return filterHTTPOpenAtStop(ch)
+		}
+		return filterHTTPPrimary(ch)
+	}
+	// Helper: try exact-body match across all canonical chunks of streamKeys
+	// BEFORE any fuzzy/schema fallback runs on chunk #1 (Failure Mode B).
+	// For stateful ConsumeCursorSaturate mocks, resolveGiantLaxCursor walks
+	// mergeHTTPGiantByReqTime in O(1) RAM so cursor indices advance cleanly
+	// across all chunks and never drop SortOrder-bumped resident mocks.
+	streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+		var (
+			best      *models.Mock
+			streamErr error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			if mErr != nil {
+				streamErr = mErr
+				return false
+			}
+			if len(sm) == 0 {
+				return true
+			}
+			okB, cand := h.exactBodyMatch(input.body, sm, func(m *models.Mock) bool {
+				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+			})
+			if !okB {
+				return true
+			}
+			best = cand
+			return false
+		}); sErr != nil {
+			return false, nil, nil, false, sErr
+		}
+		if streamErr != nil {
+			return false, nil, nil, false, streamErr
+		}
+		if best == nil {
+			return false, nil, nil, false, nil
+		}
+		var (
+			commitCursor func()
+			answered     *answeredSequence
+		)
+		if statefulMocks && best.TestModeInfo.Consume == models.ConsumeCursorSaturate && best.Spec.HTTPReq != nil {
+			var cErr error
+			best, commitCursor, answered, cErr = h.resolveGiantLaxCursor(ctx, input, best, perTestMocks, streamKeys, filterChunk, own, mockDb, headerNoise, urlNoise, dynID)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if answered != nil {
+				return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, nil
+			}
+		}
+		sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), best, mockDb, nil, nil)
+		if cErr != nil {
+			return false, nil, nil, false, cErr
+		}
+		if !claimed {
+			return false, nil, nil, true, nil
+		}
+		if commitCursor != nil {
+			commitCursor()
+		}
+		noteServedAs(how, dynID, false)
+		return true, sv, nil, false, nil
+	}
+	// Helper: 3-tier cross-chunk lax matching in O(1) RAM:
+	//  Tier 1: correlationMatch (first match across all chunks wins immediately);
+	//  Tier 2: JSON PerformBodyMatch (+ optional strict noise) / non-JSON strict
+	//          + sameCallBodies (first sameCall match across all chunks beats any
+	//          fuzzy match in an earlier chunk);
+	//  Tier 3: global best performFuzzyMatch across all chunks (pairwise O(1) RAM).
+	streamLax := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, lastDiag *matchDiag, retry bool, err error) {
+		if localEndTurn == nil {
+			turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+			localEndTurn = end
+			if aErr != nil {
+				return false, nil, nil, false, aErr
+			}
+			ctx = turn
+		}
+		callBody := callBodyRead{raw: input.body}
+		isJSON := pkg.IsJSON(input.body)
+		wantCorr := mockCorrelation && !provenswitch.On()
+
+		var (
+			corrBest         *models.Mock
+			corrBindings     map[string]string
+			sameCallBest     *models.Mock
+			singleBodyBest   *models.Mock
+			totalBodyMatched int
+			fuzzyBest        *models.Mock
+			totalShortListed int
+			sawSchema        bool
+			sawAfterKept     bool
+			sawBeforeStrict  bool
+			sawBodyMatched   bool
+			streamErr        error
+		)
+		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			ch := filterChunk(raw)
+			if len(ch) == 0 {
+				return true
+			}
+			sm, mErr := h.SchemaMatch(ctx, input, ch, headerNoise, urlNoise, dynID)
+			if mErr != nil {
+				streamErr = mErr
+				return false
+			}
+			if len(sm) == 0 {
+				return true
+			}
+			sawSchema = true
+			sm = integrations.WithoutKept(mockDb, sm)
+			if len(sm) == 0 {
+				return true
+			}
+			sawAfterKept = true
+
+			// Tier 1: correlation match (highest priority across all chunks).
+			if wantCorr {
+				if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
+					corrBest = bestC
+					corrBindings = bindings
+					return false
+				}
+			}
+
+			// If Tier 2 already has a winner (possible only while scanning
+			// remaining chunks for Tier 1 correlation), skip Tier 2/3 work.
+			if sameCallBest != nil {
+				return true
+			}
+
+			shortListed := sm
+			if isJSON {
+				bodyMatched, bErr := h.PerformBodyMatch(ctx, sm, input.body)
+				if bErr != nil {
+					streamErr = bErr
+					return false
+				}
+				if len(bodyMatched) > 0 {
+					sawBeforeStrict = true
+				}
+				if schemaNoiseStrict {
+					bodyMatched = h.filterStrictNoiseMatches(bodyMatched, callBody.get(), userBodyNoise)
+				}
+				if len(bodyMatched) == 0 {
+					return true
+				}
+				sawBodyMatched = true
+				if totalBodyMatched == 0 {
+					singleBodyBest = bodyMatched[0]
+				}
+				totalBodyMatched += len(bodyMatched)
+				shortListed = bodyMatched
+			} else if schemaNoiseStrict {
+				var held []*models.Mock
+				for _, m := range shortListed {
+					if len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0 {
+						held = append(held, m)
+					}
+				}
+				if len(held) == 0 {
+					return true
+				}
+				shortListed = held
+			}
+
+			totalShortListed += len(shortListed)
+
+			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy).
+			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
+				sameCallBest = sc[0]
+				return wantCorr
+			}
+
+			// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
+			okF, chunkBest, fErr := h.performFuzzyMatch(ctx, shortListed, input.body)
+			if fErr != nil {
+				streamErr = fErr
+				return false
+			}
+			if okF && chunkBest != nil {
+				if fuzzyBest == nil {
+					fuzzyBest = chunkBest
+				} else {
+					okCmp, cmpBest, cErr := h.performFuzzyMatch(ctx, []*models.Mock{fuzzyBest, chunkBest}, input.body)
+					if cErr != nil {
+						streamErr = cErr
+						return false
+					}
+					if okCmp && cmpBest != nil {
+						fuzzyBest = cmpBest
+					}
+				}
+			}
+			return true
+		}); sErr != nil {
+			return false, nil, nil, false, sErr
+		}
+		if streamErr != nil {
+			return false, nil, nil, false, streamErr
+		}
+
+		// Resolve winner strictly by tier priority: Tier 1 > Tier 2 / SingleBody > Tier 3.
+		if corrBest != nil {
+			sv, claimed, cErr := h.claim(ctx, corrBest, mockDb, nil, corrBindings)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			noteServedAs(how, dynID, false)
+			return true, sv, nil, false, nil
+		}
+		if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
+			detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
+			sv, claimed, cErr := h.claim(ctx, singleBodyBest, mockDb, detected, nil)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			noteServedAs(how, dynID, false)
+			h.noteFieldsOnOneSide(how, singleBodyBest, callBody.get(), userBodyNoise)
+			return true, sv, nil, false, nil
+		}
+		var bestMatch *models.Mock
+		isClosestGuess := false
+		if sameCallBest != nil {
+			bestMatch = sameCallBest
+		} else if fuzzyBest != nil {
+			bestMatch = fuzzyBest
+			isClosestGuess = totalShortListed > 1
+		}
+		if bestMatch != nil {
+			detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			sv, claimed, cErr := h.claim(ctx, bestMatch, mockDb, detected, nil)
+			if cErr != nil {
+				return false, nil, nil, false, cErr
+			}
+			if !claimed {
+				return false, nil, nil, true, nil
+			}
+			noteServedAs(how, dynID, isClosestGuess)
+			if how != nil && how.answer == models.AnswerClosestBody {
+				how.fields = h.bodyFieldsDiffering(bestMatch, callBody.get(), userBodyNoise)
+			}
+			h.noteFieldsOnOneSide(how, bestMatch, callBody.get(), userBodyNoise)
+			return true, sv, nil, false, nil
+		}
+		phase := models.MatchPhaseExhausted
+		keptOnly := false
+		switch {
+		case !sawSchema:
+			phase = models.MatchPhaseSchema
+		case !sawAfterKept:
+			phase = models.MatchPhaseSchema
+			keptOnly = true
+		case isJSON && !sawBodyMatched:
+			if sawBeforeStrict {
+				phase = models.MatchPhaseStrict
+			} else {
+				phase = models.MatchPhaseBody
+			}
+		case !isJSON && schemaNoiseStrict && totalShortListed == 0:
+			phase = models.MatchPhaseStrict
+		}
+		return false, nil, &matchDiag{phase: phase, keptOnly: keptOnly, candidates: len(comparedPool), pool: comparedPool}, false, nil
+	}
+
+	var lastDiag *matchDiag
+	if !exactGiant {
+		// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
+		// Run exact-URL passes on resident real mockDb FIRST so an exact
+		// path match ALWAYS wins over a coarse dynamic-ID match!
+		if len(unfilteredMocks) > 0 {
+			wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
+			okM, sv, d, rt, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &localEndTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+			if lErr != nil {
+				return ctx, localEndTurn, false, nil, nil, false, false, lErr
+			}
+			if rt {
+				return ctx, localEndTurn, false, nil, nil, true, false, nil
+			}
+			if okM {
+				return ctx, localEndTurn, true, sv, nil, false, false, nil
+			}
+			lastDiag = d
+		}
+	} else {
+		// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
+		// exact-body across ALL canonical chunks BEFORE any lax fallback.
+		okM, sv, d, rt, eErr := streamExactBody([]string{exactWinKey}, false)
+		if eErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, eErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil && d.phase == models.MatchPhaseExhausted {
+			return ctx, localEndTurn, false, nil, d, false, false, nil
+		}
+		okM, sv, d, rt, lErr := streamLax([]string{exactWinKey}, false)
+		if lErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, lErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil {
+			lastDiag = d
+		}
+	}
+	// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
+	// matches (matching laxPasses: never fall back after kept-for-repeats,
+	// body_mismatch, strict_noise_reject, or exhausted).
+	if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
+		(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
+		okM, sv, d, rt, eErr := streamExactBody([]string{coarseWinKey}, true)
+		if eErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, eErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil && d.phase == models.MatchPhaseExhausted {
+			return ctx, localEndTurn, false, nil, d, false, false, nil
+		}
+		okM, sv, d, rt, lErr := streamLax([]string{coarseWinKey}, true)
+		if lErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, lErr
+		}
+		if rt {
+			return ctx, localEndTurn, false, nil, nil, true, false, nil
+		}
+		if okM {
+			return ctx, localEndTurn, true, sv, nil, false, false, nil
+		}
+		if d != nil {
+			lastDiag = d
+		}
+	}
+	if lastDiag == nil {
+		lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
+	}
+	return ctx, localEndTurn, false, nil, lastDiag, false, true, nil
 }
 
 // laxRead is what the passes of a call with the proven switch off read
@@ -1845,7 +1930,7 @@ func (h *HTTP) resolveGiantStrictCursor(ctx context.Context, input *req, live de
 // giant HTTP cohort (>4096) in O(1) RAM by streaming mergeHTTPGiantByReqTime
 // (ReqTimestampMock order) so SortOrder-bumped resident mocks stay in their
 // original recorded slot and cursor indices advance cleanly across all chunks
-// up to the true cohort size (R3-B3).
+// up to the true cohort size.
 func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *models.Mock, perTestMocks []*models.Mock, streamKeys []string, filterChunk func([]*models.Mock) []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string, dynID bool) (*models.Mock, func(), *answeredSequence, error) {
 	sv, exact := integrations.SequenceViewOf(mockDb)
 	cs, hasCS := mockDb.(integrations.MockCursor)
@@ -1952,7 +2037,7 @@ func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *mode
 
 // streamExactSequenceWalk performs an O(1)-RAM bandWalk + stagedGroup +
 // SequenceView.Span + servedWalk over a giant HTTP cohort in recordedBefore
-// order (R4-B3):
+// order:
 //   - Mirrors bandWalk's declaredMember (anyOf(live, sv.Declared) -> sv.Offers)
 //     and worker-scope rule (allOf(live, sv.Worker) -> sv.Between + sv.Worker);
 //   - Streams ALL staged recordings (spent or unoffered included) via

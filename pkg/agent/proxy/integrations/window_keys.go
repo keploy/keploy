@@ -189,13 +189,17 @@ func unwrapCallOutcomeRecorder(db MockMemDb) CallOutcomeRecorder {
 	return nil
 }
 
-// BeginWindowCall acquires the R4-1 in-flight guard on db from before
+// noopWindowEnd is a shared zero-allocation release func returned by
+// BeginWindowCall when windowing is inactive.
+var noopWindowEnd = func() {}
+
+// BeginWindowCall acquires the in-flight window guard on db from before
 // EnsureWindowCohort / pool read until the matcher's consume settles or misses.
-// Returns a no-op function when windowing is inactive.
+// Returns a shared no-op function when windowing is inactive.
 func BeginWindowCall(db MockMemDb) func() {
 	wb := unwrapWindowBackstop(db)
 	if wb == nil {
-		return func() {}
+		return noopWindowEnd
 	}
 	return wb.BeginWindowCall()
 }
@@ -246,7 +250,7 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 // cohort WITHOUT applying WindowChunkFilter (exactView.keep), for exact-serving
 // stateful sequence walks (servedWalk / stagedGroup) that must compute Span
 // over every staged recording (spent or unoffered included) while evaluating
-// liveness per member (R4-B3).
+// liveness per member.
 func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	wb := unwrapWindowBackstop(db)
 	if wb == nil {
@@ -310,6 +314,13 @@ func PinWindowKind(db MockMemDb, kind models.Kind, reason string) error {
 		return nil
 	}
 	return wb.PinWindowKind(kind, reason)
+}
+
+// HasCallOutcomeRecorder reports whether db carries a CallOutcomeRecorder
+// so matchers can skip building CallOutcomeEvent structs on the hot path
+// when no observer is installed.
+func HasCallOutcomeRecorder(db MockMemDb) bool {
+	return unwrapCallOutcomeRecorder(db) != nil
 }
 
 // RecordCallOutcome reports one matcher outcome (serve or miss) when a

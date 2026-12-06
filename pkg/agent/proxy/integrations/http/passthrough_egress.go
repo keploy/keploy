@@ -46,7 +46,7 @@ func (h *HTTP) serveOnePassThroughMock(mockDb integrations.MockMemDb, input *req
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
 	}
-	// R4-1 + H8: hold in-flight guard and admit matching HTTP cohort before
+	// Hold in-flight guard and admit matching HTTP cohort before
 	// scanning session mocks for recordOne pass-through answers.
 	defer integrations.BeginWindowCall(mockDb)()
 	var ptWinKeys []string

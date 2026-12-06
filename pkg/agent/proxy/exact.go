@@ -763,7 +763,7 @@ type outsideState struct {
 	// the staging lock: a consume is checked against it.
 	staged map[string]*models.Mock
 	// admitted holds mocks dynamically admitted into m.unfiltered by
-	// UnfilteredWindow after prepareOutside ran in this staging epoch (R4-B2),
+	// UnfilteredWindow after prepareOutside ran in this staging epoch,
 	// so st.staged stays immutable/race-free while consumeOutside, consumeBetween,
 	// isMessageDelivery, and stagedRecording recognize newly admitted mocks.
 	admitted sync.Map
@@ -847,7 +847,7 @@ func (st *outsideState) lookupStaged(name string) *models.Mock {
 // UnfilteredWindow (Slide, EnsureCohort, PinKind, AdmitServedMock) into the
 // current staging epoch's outsideState so consumeOutside, consumeBetween,
 // isMessageDelivery, and stagedRecording recognize them without mutating
-// st.staged or acquiring round.mu/swapMu (R4-B2).
+// st.staged or acquiring round.mu/swapMu.
 func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 	if len(entries) == 0 {
 		return
@@ -871,7 +871,7 @@ func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 // or transient giant-cohort stream before noteWindowAdmitted), verifies
 // (GlobalIdx, Name, Kind, ReqTsNano) against the window's immutable DiskMocks
 // index (leaf lock d.mu only; zero round.mu/swapMu/w.mu interaction) and caches
-// it in st.admitted (R4-B2).
+// it in st.admitted.
 func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *models.Mock {
 	if staged := st.lookupStaged(mk.Name); staged != nil {
 		return staged

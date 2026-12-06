@@ -62,11 +62,11 @@ func distinctKeys(ix *integrations.MockIndex, mk *models.Mock) []string {
 var keyIndexBuilds atomic.Uint64
 
 // KeyIndexBuilds returns the cumulative number of full keyIndex builds across
-// all TreeDbs (used by B5 performance and regression tests).
+// all TreeDbs (used by incremental update regression tests).
 func KeyIndexBuilds() uint64 { return keyIndexBuilds.Load() }
 
 // insert inserts (or updates) mk under key in every list for ix's keys in
-// strict tree-key order without dropping or rebuilding the key index (B5).
+// strict tree-key order without dropping or rebuilding the key index.
 func (ki *keyIndex) insert(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
 	ks := distinctKeys(ix, mk)
 	if len(ks) == 0 {
@@ -90,7 +90,7 @@ func (ki *keyIndex) insert(db *TreeDb, ix *integrations.MockIndex, key interface
 }
 
 // remove deletes mk's entry under key from every list for ix's keys without
-// dropping or rebuilding the key index (B5).
+// dropping or rebuilding the key index.
 func (ki *keyIndex) remove(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
 	ks := distinctKeys(ix, mk)
 	if len(ks) == 0 {
@@ -395,7 +395,7 @@ func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind mo
 
 // keyedEntries returns the live (TestModeInfo, *models.Mock) pairs of kind
 // ("" for any) filed under any of keys, deduplicated and in strict tree order,
-// for R3-1 merged resident+off-heap walks.
+// for merged resident+off-heap walks.
 func (db *TreeDb) keyedEntries(ix *integrations.MockIndex, keys []string, kind models.Kind) []treeBatchEntry {
 	db.mu.RLock()
 	for db.keyed[ix] == nil {

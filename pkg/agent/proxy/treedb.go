@@ -105,7 +105,7 @@ type treeBatchEntry struct {
 }
 
 // insertBatchIncremental inserts entries into the tree while incrementally
-// updating db.win and db.keyed without dropping or rebuilding them (B5).
+// updating db.win and db.keyed without dropping or rebuilding them.
 // db.storedLocked() runs once for the whole batch so exactView.shown sees the
 // newly admitted mocks.
 func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
@@ -155,7 +155,7 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 // removeBatchIncremental removes entries by their TestModeInfo key (falling
 // back to db.idIndex[k.ID] if the mock was re-stamped to a higher SortOrder
 // while resident) and incrementally updates db.win and db.keyed without
-// dropping or rebuilding them (B5). Clears db.parts once so evicted mock
+// dropping or rebuilding them. Clears db.parts once so evicted mock
 // pointers are immediately eligible for GC.
 func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 	if len(keys) == 0 {
@@ -212,7 +212,7 @@ func (db *TreeDb) getByKeyOrID(key models.TestModeInfo) (interface{}, bool) {
 }
 
 // snapshotKeyedEntries returns all live (TestModeInfo, *models.Mock) pairs in
-// strict tree order for R3-1 two-pointer merge walks with off-heap entries.
+// strict tree order for two-pointer merge walks with off-heap entries.
 func (db *TreeDb) snapshotKeyedEntries() []treeBatchEntry {
 	if db == nil {
 		return nil

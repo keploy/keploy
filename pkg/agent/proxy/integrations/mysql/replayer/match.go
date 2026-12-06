@@ -617,7 +617,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, nil, io.EOF
 	}
 
-	// R4-1: hold the in-flight window guard from before EnsureWindowCohort /
+	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses so boundary evictions
 	// never race with this command.
 	defer integrations.BeginWindowCall(mockDb)()
