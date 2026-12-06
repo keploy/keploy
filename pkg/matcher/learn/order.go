@@ -941,12 +941,7 @@ func dottedSignedToken(rec, live string) bool {
 		strings.Trim(r1, b64url) != "" || strings.Trim(l1, b64url) != "" {
 		return false
 	}
-	hexGroups := func(s string) bool { return strings.Trim(strings.ToLower(s), "-_0123456789abcdef") == "" }
-	if hexGroups(r1) || hexGroups(l1) {
-		return false
-	}
-	return wordBits(lettersOf(r1)) >= tokenBits && wordBits(lettersOf(l1)) >= tokenBits &&
-		b64Text(r1, nil) == "" && b64Text(l1, nil) == ""
+	return randomToken(r1, l1)
 }
 
 // unpaired decides a text where a word was added or dropped: refused whole

@@ -18,10 +18,10 @@ import (
 // Under the proven switch (KEPLOY_PROVEN) a test is served, of the calls a
 // rule declares, only a recording made outside every test (in TestMain or at
 // start-up), and only of a call the rule names exactly: Method set and
-// PathPrefix the call's whole path (names). Another test's recording of it
-// stays that test's.
+// Path or PathPrefix the call's whole path (names). Another test's recording
+// of it stays that test's.
 //
-// Host is required; Method and PathPrefix narrow the rule when set.
+// Host is required; Method and Path or PathPrefix narrow the rule when set.
 type SessionCallRule struct {
 	// Host is the upstream's host, compared case-insensitively. Without a port
 	// it matches the host on any port; with one, only that port.
@@ -55,7 +55,7 @@ func (r SessionCallRule) Problem() string {
 
 // matches reports whether the rule covers a call of method to host and path.
 func (r SessionCallRule) matches(method, host, path string) bool {
-	if r.Host == "" {
+	if r.Host == "" || (r.Path != "" && r.PathPrefix != "") {
 		return false
 	}
 	if r.Method != "" && !strings.EqualFold(r.Method, method) {

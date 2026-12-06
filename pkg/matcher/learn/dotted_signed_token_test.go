@@ -85,6 +85,8 @@ func TestWholeCopy_DottedSignedBase64URLToken(t *testing.T) {
 			{"pure hex signature rejected", "payloadA.0123456789abcdef0123456789abcdef01234567", "payloadB.fedcba9876543210fedcba9876543210fedcba98", false},
 			{"short low-entropy signature rejected", "payloadA.Ab12", "payloadB.Cd34", false},
 			{"base64 English text signature rejected", "payloadA.dGhpcyBpcyBwbGFpbiBlbmdsaXNoIHRleHQgdGhhdCBkZWNvZGVz", "payloadB.YW5vdGhlciBwbGFpbiBlbmdsaXNoIHRleHQgdGhhdCBkZWNvZGVz", false},
+			{"shared prefix counter rejected", "tenant1.us-east-1-cluster-primary-01", "tenant2.us-east-1-cluster-primary-02", false},
+			{"shared suffix counter rejected", "tenant1.01-us-east-1-cluster-primary", "tenant2.02-us-east-1-cluster-primary", false},
 			{"non-base64url char rejected", "payload A.Qx7Kp2Lm9Nv4Rz8Tw1Yb6Cd3Fg5Hj0Mn2Pq8St4Uv6W", "payload B.Zm4Xn8Bc2Df6Gh0Jk4Lp8Qr2St6Vw0Xy4Za8Cb2Ed6F", false},
 			{"empty half rejected", ".Qx7Kp2Lm9Nv4Rz8Tw1Yb6Cd3Fg5Hj0Mn2Pq8St4Uv6W", ".Zm4Xn8Bc2Df6Gh0Jk4Lp8Qr2St6Vw0Xy4Za8Cb2Ed6F", false},
 		} {

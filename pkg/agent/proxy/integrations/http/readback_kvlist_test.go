@@ -165,6 +165,13 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		if !putFollows(listMock, delMock) {
 			t.Fatal("putFollows returned false for child metadata DELETE")
 		}
+		if !putFollows(listMock, dirDel) {
+			t.Fatal("putFollows returned false for directory-level DELETE")
+		}
+		otherDirDel := learnRecorded("mock-otherdirdel", 1300*time.Millisecond, "DELETE", "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/other-sa", "", kpVault, `{}`)
+		if putFollows(listMock, otherDirDel) {
+			t.Fatal("putFollows returned true for sibling directory DELETE")
+		}
 		otherPut := learnRecorded("mock-other", 1100*time.Millisecond, "PUT", kvDataPath("other-sa", recKey), "{}", kpVault, `{}`)
 		if putFollows(listMock, otherPut) {
 			t.Fatal("putFollows returned true for sibling directory PUT")
@@ -183,6 +190,30 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		tr.ServedMock(putMock)
 		if !hasMatchingPut(tr, listMock) {
 			t.Fatal("hasMatchingPut returned false for matching child data PUT")
+		}
+	})
+
+	t.Run("end-to-end directory DELETE prevents readback of earlier child PUT", func(t *testing.T) {
+		dirPath := func(sa string) string {
+			return "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/" + sa
+		}
+		for _, proven := range []string{"1", "0"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				mocks := []*models.Mock{
+					learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), kpVault, `{"data":{"version":1}}`),
+					learnRecorded("mock-1", 1200*time.Millisecond, "DELETE", dirPath(kpRecBy), "", kpVault, `{}`),
+					learnRecorded("mock-2", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
+				}
+				_, served := kpRun(t, proven, mocks, []*req{
+					live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), kpVault),
+					live("DELETE", dirPath(kpLiveBy), "", kpVault),
+					live("GET", kvListPath(kpLiveBy), "", kpVault),
+				})
+				want := kvListAnswer(`"` + recKey + `"`)
+				if got := served[2].Spec.HTTPResp.Body; got != want {
+					t.Fatalf("KV LIST after directory DELETE answered\n%s\nwant unmodified recorded answer\n%s", got, want)
+				}
+			})
 		}
 	})
 }

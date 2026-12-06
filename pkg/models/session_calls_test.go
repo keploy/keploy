@@ -277,12 +277,23 @@ func TestLifetimeUnderCountsNoLegacyKindFallback(t *testing.T) {
 func TestSessionCallRule_ExactPath(t *testing.T) {
 	t.Cleanup(func() { SetSessionCalls(nil) })
 
-	// Problem rejects setting both path and pathPrefix, accepts path alone.
+	// Problem rejects setting both path and pathPrefix, accepts path alone;
+	// a conflicting rule must also fail closed and match no call.
 	if got := (SessionCallRule{Host: "vault:8200", Method: "GET", Path: "/v1/secret/metadata/tokens"}).Problem(); got != "" {
 		t.Fatalf("valid Path rule reported problem: %q", got)
 	}
-	if got := (SessionCallRule{Host: "vault:8200", Method: "GET", Path: "/v1/a", PathPrefix: "/v1/"}).Problem(); got == "" {
+	conflict := SessionCallRule{Host: "vault:8200", Method: "GET", Path: "/v1/a", PathPrefix: "/v1/b"}
+	if got := conflict.Problem(); got == "" {
 		t.Fatal("rule with both Path and PathPrefix reported no problem")
+	}
+	SetSessionCalls([]SessionCallRule{conflict})
+	if covered, named := SessionCallDeclared("GET", "vault:8200", "/v1/a"); covered || named {
+		t.Fatalf("conflicting Path+PathPrefix rule matched: covered=%v named=%v; want false, false", covered, named)
+	}
+	conflictMock := statedHTTP("GET", "/v1/a", "vault:8200")
+	conflictMock.DeriveLifetime()
+	if conflictMock.TestModeInfo.Lifetime != LifetimePerTest || conflictMock.DeclaredSessionCall() {
+		t.Fatalf("conflicting Path+PathPrefix rule derived lifetime=%v declared=%v; want per-test, false", conflictMock.TestModeInfo.Lifetime, conflictMock.DeclaredSessionCall())
 	}
 
 	rules := []SessionCallRule{

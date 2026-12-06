@@ -208,9 +208,43 @@ func sameLiveKVListDir(e learn.Earlier, live learn.Shape, list kvListInfo) bool 
 	return seenPath["url.path."+strconv.Itoa(len(list.segs))] != ""
 }
 
+// kvListSameDir reports whether call targets list's KV v2 directory itself
+// (same host, no query params, matching directory segments with "data" or
+// "metadata" at metaIdx) so directory-level mutations reach putAccess and
+// clear tracked child keys.
+func kvListSameDir(list kvListInfo, call *models.Mock) bool {
+	if call == nil || call.Spec.HTTPReq == nil {
+		return false
+	}
+	p := parsedOf(call).parts
+	if p.host != list.host || len(p.query) != 0 {
+		return false
+	}
+	trimmed := strings.Trim(p.path, "/")
+	if trimmed == "" {
+		return false
+	}
+	segs := strings.Split(trimmed, "/")
+	if len(segs) != len(list.segs) {
+		return false
+	}
+	if segs[list.metaIdx] != "data" && segs[list.metaIdx] != "metadata" {
+		return false
+	}
+	for i := range list.segs {
+		if i == list.metaIdx {
+			continue
+		}
+		if segs[i] != list.segs[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // putFollows reports whether call names the resource read does: every call
 // to its URL, whatever its method, since any but a read may change it, or
-// for a KV v2 LIST GET, any child call under its directory.
+// for a KV v2 LIST GET, any child or directory-level call under its directory.
 func putFollows(read, call *models.Mock) bool {
 	t, ok := putTarget(read)
 	c, cok := putTarget(call)
@@ -218,7 +252,7 @@ func putFollows(read, call *models.Mock) bool {
 		return true
 	}
 	if list, lok := kvListOf(read); lok {
-		if _, _, _, child := kvListChildKey(list, call); child {
+		if _, _, _, child := kvListChildKey(list, call); child || kvListSameDir(list, call) {
 			return true
 		}
 	}

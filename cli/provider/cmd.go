@@ -1466,7 +1466,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				zap.Int("rule", i),
 				zap.String("host", rule.Host),
 				zap.String("problem", problem),
-				zap.String("next_step", "name the call's host as its request does, for example host: auth.example.com or host: auth.example.com:8443, and narrow it with method and pathPrefix"))
+				zap.String("next_step", "name the call's host as its request does, for example host: auth.example.com or host: auth.example.com:8443, and narrow it with method and path or pathPrefix"))
 		}
 	}
 	// A worker-mock rule that does not validate matches nothing. keploy
