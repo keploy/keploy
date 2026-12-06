@@ -99,6 +99,138 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	db.mu.Unlock()
 }
 
+type treeBatchEntry struct {
+	key models.TestModeInfo
+	mk  *models.Mock
+}
+
+// insertBatchIncremental inserts entries into the tree while incrementally
+// updating db.win and db.keyed without dropping or rebuilding them.
+// db.storedLocked() runs once for the whole batch so exactView.shown sees the
+// newly admitted mocks.
+func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var winDrops []windowBatchItem
+	var winAdds []windowBatchItem
+	for _, e := range entries {
+		if prev, exists := db.rbt.Get(e.key); exists {
+			if prevMk, ok := prev.(*models.Mock); ok && prevMk != nil {
+				if db.win != nil && !db.win.walk {
+					winDrops = append(winDrops, windowBatchItem{id: e.key.ID, t: prevMk.Spec.ReqTimestampMock})
+				}
+				for ix, ki := range db.keyed {
+					ki.remove(db, ix, e.key, prevMk)
+				}
+			}
+		} else if prevIDKey, hadID := db.idIndex[e.key.ID]; hadID && prevIDKey != e.key {
+			// Two distinct tree keys sharing an ID cannot be resolved through idIndex.
+			db.win = nil
+		}
+		db.rbt.Put(e.key, e.mk)
+		db.idIndex[e.key.ID] = e.key
+		if e.mk != nil {
+			if db.win != nil && !db.win.walk {
+				winAdds = append(winAdds, windowBatchItem{id: e.key.ID, t: e.mk.Spec.ReqTimestampMock})
+			}
+			for ix, ki := range db.keyed {
+				ki.insert(db, ix, e.key, e.mk)
+			}
+		}
+	}
+	if db.win != nil && !db.win.walk {
+		if len(winDrops) > 0 {
+			db.win.removeBatch(winDrops)
+		}
+		if len(winAdds) > 0 {
+			db.win.insertBatch(winAdds)
+		}
+	}
+	db.storedLocked()
+}
+
+// removeBatchIncremental removes entries by their TestModeInfo key (falling
+// back to db.idIndex[k.ID] if the mock was re-stamped to a higher SortOrder
+// while resident) and incrementally updates db.win and db.keyed without
+// dropping or rebuilding them. Clears db.parts once so evicted mock
+// pointers are immediately eligible for GC.
+func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
+	if len(keys) == 0 {
+		return 0
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	removed := 0
+	var winDrops []windowBatchItem
+	for _, k := range keys {
+		cur, found := db.rbt.Get(k)
+		if !found {
+			if idKey, ok := db.idIndex[k.ID]; ok {
+				k = idKey
+				cur, found = db.rbt.Get(k)
+			}
+		}
+		if !found {
+			continue
+		}
+		db.rbt.Remove(k)
+		delete(db.idIndex, k.ID)
+		if mk, ok := cur.(*models.Mock); ok && mk != nil {
+			if db.win != nil && !db.win.walk {
+				winDrops = append(winDrops, windowBatchItem{id: k.ID, t: mk.Spec.ReqTimestampMock})
+			}
+			for ix, ki := range db.keyed {
+				ki.remove(db, ix, k, mk)
+			}
+		}
+		removed++
+	}
+	if db.win != nil && !db.win.walk && len(winDrops) > 0 {
+		db.win.removeBatch(winDrops)
+	}
+	if removed > 0 {
+		db.storedLocked()
+	}
+	return removed
+}
+
+// getByKeyOrID looks up an entry by its TestModeInfo key, falling back to
+// idIndex[key.ID] if its SortOrder was updated.
+func (db *TreeDb) getByKeyOrID(key models.TestModeInfo) (interface{}, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if v, ok := db.rbt.Get(key); ok {
+		return v, true
+	}
+	if idKey, ok := db.idIndex[key.ID]; ok {
+		return db.rbt.Get(idKey)
+	}
+	return nil, false
+}
+
+// snapshotKeyedEntries returns all live (TestModeInfo, *models.Mock) pairs in
+// strict tree order for two-pointer merge walks with off-heap entries.
+func (db *TreeDb) snapshotKeyedEntries() []treeBatchEntry {
+	if db == nil {
+		return nil
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	out := make([]treeBatchEntry, 0, db.rbt.Size())
+	it := db.rbt.Iterator()
+	for it.Next() {
+		key, ok1 := it.Key().(models.TestModeInfo)
+		mk, ok2 := it.Value().(*models.Mock)
+		if ok1 && ok2 && mk != nil {
+			out = append(out, treeBatchEntry{key: key, mk: mk})
+		}
+	}
+	return out
+}
+
 // sameMock reports whether the entry stored in a tree is the mock the caller
 // means.
 //

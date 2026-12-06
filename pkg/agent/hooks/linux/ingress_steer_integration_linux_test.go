@@ -638,15 +638,111 @@ func goneFromTable(t *testing.T, cookie uint64) {
 	t.Fatalf("the socket %d is still in the table 10s after its close", cookie)
 }
 
+const (
+	// ownDialParkRangeLo..ownDialParkRangeHi is strictly disjoint from
+	// ownDialRangeLo..ownDialRangeHi (and from app port 8080) so the park
+	// listener's [::]:0 bind can never claim a port from the 64-port dial range.
+	ownDialParkRangeLo = 32768
+	ownDialParkRangeHi = 39999
+	ownDialRangeLo     = 40000
+	ownDialRangeHi     = 40063
+)
+
+func setLocalPortRange(t *testing.T, lo, hi uint16) {
+	t.Helper()
+	val := fmt.Sprintf("%d %d", lo, hi)
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte(val), 0); err != nil {
+		t.Fatalf("write ip_local_port_range %q: %v", val, err)
+	}
+}
+
+// startSteeringAgentOutsideRange narrows ip_local_port_range to a range
+// disjoint from [dialLo, dialHi] before opening the park listener so the park's
+// [::]:0 bind cannot claim a port inside the dial window, then asserts the
+// bound park port lies outside [dialLo, dialHi].
+func startSteeringAgentOutsideRange(t *testing.T, h *Hooks, cg string, dialLo, dialHi uint16) uint16 {
+	t.Helper()
+	setLocalPortRange(t, ownDialParkRangeLo, ownDialParkRangeHi)
+	startSteeringAgent(t, h, cg)
+	parkPort := uint16(h.IngressParkListener().Addr().(*net.TCPAddr).Port)
+	if parkPort >= dialLo && parkPort <= dialHi {
+		t.Fatalf("park listener bound port %d inside dial range %d..%d", parkPort, dialLo, dialHi)
+	}
+	return parkPort
+}
+
+// monotonicSeconds returns CLOCK_MONOTONIC whole seconds, matching Linux's
+// ktime_get_seconds() clock used by tcp_twsk_unique for tcp_tw_reuse.
+func monotonicSeconds(t *testing.T) int64 {
+	t.Helper()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Fatalf("clock_gettime(CLOCK_MONOTONIC): %v", err)
+	}
+	return ts.Sec
+}
+
+// waitOwnDialsInTimeWait waits until all expected server-side handlers have
+// closed their accepted sockets, the kernel socket table reports zero live
+// (non-LISTEN, non-TIME_WAIT) TCP sockets on appPort, and CLOCK_MONOTONIC has
+// advanced by at least minSecDelta whole seconds after all sockets entered
+// TIME_WAIT so tcp_tw_reuse is guaranteed eligible regardless of scheduling
+// delays.
+func waitOwnDialsInTimeWait(t *testing.T, appPort uint16, serverClosed <-chan struct{}, expected int, minSecDelta int64) {
+	t.Helper()
+	closeDeadline := time.After(30 * time.Second)
+	for i := 0; i < expected; i++ {
+		select {
+		case <-serverClosed:
+		case <-closeDeadline:
+			t.Fatalf("keploy's own connections did not close (a leaked dial holds its port): only %d of %d server-side handlers closed within 30s", i, expected)
+		}
+	}
+
+	const (
+		tcpStateSynSent = 2 // TCP_SYN_SENT (include/net/tcp_states.h)
+		tcpStateSynRecv = 3 // TCP_SYN_RECV (include/net/tcp_states.h)
+		liveDialStates  = unseenLiveStates | 1<<tcpStateSynSent | 1<<tcpStateSynRecv
+	)
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		socks, err := util.TCPSockets(liveDialStates)
+		if err != nil {
+			t.Fatalf("read live TCP sockets: %v", err)
+		}
+		remaining := 0
+		for _, s := range socks {
+			if s.Local.Port() == appPort || s.Remote.Port() == appPort {
+				remaining++
+			}
+		}
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d live TCP socket(s) on port %d did not reach TIME_WAIT within 15s", remaining, appPort)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if minSecDelta <= 0 {
+		return
+	}
+	targetSec := monotonicSeconds(t) + minSecDelta
+	for monotonicSeconds(t) < targetSec {
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 // keploy's own connections to the application never run out of source ports
 // where the application's own callers would not: nothing is bound before the
 // connect, so the kernel picks each one's port as for any connect() and
 // reuses one a closed connection left in TIME_WAIT (net.ipv4.tcp_tw_reuse on
 // the loopback). In a 64-port range, two rounds of 64 of keploy's own
-// connections, 2.5 s apart, each closed by keploy first, all connect to the
-// application's socket. Binding each to its source before the connect kept
-// every port to itself through its TIME_WAIT: 66 of these 128 failed with
-// "address already in use".
+// connections, each closed by keploy first, all connect to the application's
+// socket once round 0's sockets are confirmed in TIME_WAIT and the kernel's
+// monotonic second counter has advanced past their TIME_WAIT timestamp.
+// Binding each to its source before the connect kept every port to itself
+// through its TIME_WAIT: 66 of these 128 failed with "address already in use".
 func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 	if !inOwnPIDAndNetNamespaces(t) {
 		return
@@ -655,15 +751,17 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 	cg := holdCgroup(t)
 	joinCgroup(t, cg)
 	h := ingressHoldAgent(t)
-	startSteeringAgent(t, h, cg)
+	// Start from a range inside 40000..40063 (which the namespace default
+	// 32768..60999 also permits) so startSteeringAgentOutsideRange must move
+	// ip_local_port_range to a disjoint window before opening the park listener.
+	setLocalPortRange(t, 40023, 40023)
+	parkPort := startSteeringAgentOutsideRange(t, h, cg, ownDialRangeLo, ownDialRangeHi)
 	const port = 8080
 	app, _ := steeredApp(t, h, port)
 	armPark(t, h)
-	// The range is set once the park listens (its port is outside it): the
-	// 64 ports are the dials' alone.
-	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte("40000 40063"), 0); err != nil {
-		t.Fatal(err)
-	}
+	// The park listener is confirmed outside 40000..40063, so all 64 ports
+	// belong exclusively to the dials.
+	setLocalPortRange(t, ownDialRangeLo, ownDialRangeHi)
 	var parked atomic.Int32
 	go func() {
 		for {
@@ -675,15 +773,27 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 			_ = c.Close()
 		}
 	}()
+	var accepted atomic.Int32
+	serverClosed := make(chan struct{}, 128)
 	go func() {
 		for {
 			c, err := app.Accept()
 			if err != nil {
 				return
 			}
+			n := accepted.Add(1)
 			go func() { // the app closes once keploy has
 				_, _ = io.Copy(io.Discard, c)
+				if n == 64 {
+					// Intentional self-check delay: exists only so a regression
+					// back to a fixed 2.5 s blind sleep between rounds fails
+					// every time (this socket stays in FIN_WAIT_2 past 2.5 s,
+					// whereas waitOwnDialsInTimeWait waits for actual TIME_WAIT
+					// entry and the kernel's monotonic second tick).
+					time.Sleep(2600 * time.Millisecond)
+				}
 				_ = c.Close()
+				serverClosed <- struct{}{}
 			}()
 		}
 	}()
@@ -691,9 +801,7 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 	ok, failed := 0, 0
 	var first error
 	for round := 0; round < 2; round++ {
-		if round > 0 {
-			time.Sleep(2500 * time.Millisecond)
-		}
+		roundOK := 0
 		for i := 0; i < 64; i++ {
 			c, err := d.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 			if err == nil {
@@ -710,10 +818,17 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 				continue
 			}
 			ok++
+			roundOK++
 			_ = c.Close()
 		}
+		if round == 0 {
+			waitOwnDialsInTimeWait(t, port, serverClosed, roundOK, 2)
+		} else {
+			waitOwnDialsInTimeWait(t, port, serverClosed, roundOK, 0)
+		}
 	}
-	t.Logf("tcp_tw_reuse=%s, 64-port range, 2 rounds of 64 of keploy's own dials 2.5 s apart, keploy closing first: %d ok, %d failed (%v), %d steered back to the park", strings.TrimSpace(string(reuse)), ok, failed, first, parked.Load())
+	t.Logf("tcp_tw_reuse=%s, park=%d, 64-port range %d..%d, 2 rounds of 64 of keploy's own dials, keploy closing first: %d ok, %d failed (%v), %d steered back to the park",
+		strings.TrimSpace(string(reuse)), parkPort, ownDialRangeLo, ownDialRangeHi, ok, failed, first, parked.Load())
 	if failed != 0 || parked.Load() != 0 {
 		t.Fatalf("keploy's own dials failed %d of 128 (first: %v), and %d came back to its park", failed, first, parked.Load())
 	}

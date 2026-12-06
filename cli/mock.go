@@ -62,6 +62,7 @@ func MockRecord(ctx context.Context, logger *zap.Logger, serviceFactory ServiceF
 		Use:     "record",
 		Short:   "Record the outgoing dependency calls your test command makes",
 		Example: `keploy mock record -c "pytest" --name default`,
+		Args:    cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
@@ -121,6 +122,7 @@ func MockReplay(ctx context.Context, logger *zap.Logger, serviceFactory ServiceF
 		Use:     "replay",
 		Short:   "Replay recorded mocks while your test command runs",
 		Example: `keploy mock replay -c "pytest" --name default --on-miss fail`,
+		Args:    cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},

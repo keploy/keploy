@@ -546,12 +546,13 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // TwoValues reports whether b may not be bound beside held, a binding in
 // force or bound with it, because they are two variables that were two values
 // when the test was recorded and now share one live value: held is not a
-// given value, and is not b's name. The one pair of such variables that may
-// share a live value is two clock reads the learn step marked, made in one
-// second as their recordings say (models.ReadInOneSecond, FD-3): nothing
-// about the live values decides it. BindAll and Bind refuse such a b, and an
-// adapter that checks a call before it binds asks the same (http's
-// holdVariables).
+// given value, and is not b's name. Two such variables may share a live value
+// when both are clock reads the learn step marked, made in one second as their
+// recordings say (models.ReadInOneSecond, FD-3), or when both are proven time
+// variables under the T2 time default (TimeByForm, neither minted: in T2,
+// times are checked by type and format only and never refuse on coincidence).
+// BindAll and Bind refuse any other pair, and an adapter that checks a call
+// before it binds asks the same (http's and mongo's holdVariables).
 //
 // Under the proven switch (KEPLOY_PROVEN), two bindings at words of values
 // (each with its WordRun, the value span its word is in: WordRuns) are set
@@ -577,6 +578,9 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // word by word check).
 func TwoValues(held, b Binding) bool {
 	if held.Given || held.Name == b.Name || held.Value != b.Value || held.Recorded == b.Recorded || models.ReadInOneSecond(held.Clock, b.Clock) {
+		return false
+	}
+	if held.TimeByForm && b.TimeByForm && held.Minted == nil && b.Minted == nil {
 		return false
 	}
 	if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {

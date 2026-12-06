@@ -158,6 +158,11 @@ type FinalHTTP struct {
 	// TLS records that the client connection unwrapped to a *tls.Conn even when
 	// OutgoingOptions.DstCfg was omitted.
 	TLS bool
+	// ReqBodyOmitted is true when the client sent Expect: 100-continue and the
+	// server answered with a final response (e.g. 413) without sending
+	// 100 Continue, so Req holds headers only and no request body was ever
+	// transmitted on the wire.
+	ReqBodyOmitted bool
 	// recordOne is the recordOne mark buildHTTPMock took for the mock it
 	// built (ptRecorder.take), or nil: given back if the recording loses the
 	// mock as it is handed over (emitV2).
@@ -316,11 +321,14 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 	// 	return req, err
 	// }
 	req.Header.Set("Host", req.Host)
+	if mock.ReqBodyOmitted && len(req.TransferEncoding) > 0 {
+		req.Header.Set("Transfer-Encoding", strings.Join(req.TransferEncoding, ", "))
+	}
 
 	var reqBody []byte
 	var reqBodyUndecoded bool
 	var bodyDecodeErr string
-	if req.Body != nil { // Read
+	if req.Body != nil && !mock.ReqBodyOmitted { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
@@ -391,6 +399,13 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		if !responseHasNoBody(req.Method, respParsed.StatusCode) && !tunnelFollows(req.Method, respParsed.StatusCode) {
 			respParsed.Header.Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
+		if mock.ReqBodyOmitted && respParsed.Close {
+			if existing := respParsed.Header.Get("Connection"); existing == "" {
+				respParsed.Header.Set("Connection", "close")
+			} else if !hasToken([]byte(existing), "close") {
+				respParsed.Header.Set("Connection", existing+", close")
+			}
+		}
 	}
 
 	// store the request and responses as mocks
@@ -408,6 +423,9 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 	}
 	if isHTTPExchangeTLS(opts.DstCfg, nil, opts.TLS || mock.TLS, req.URL) {
 		meta["tls"] = "true"
+	}
+	if mock.ReqBodyOmitted {
+		meta[models.MetadataExpectContinueRefused] = "true"
 	}
 	// Check if the request is a passThrough request
 	if utils.IsPassThrough(h.Logger, req, destPort, opts) {
