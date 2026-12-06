@@ -32,6 +32,8 @@ type endingAgent struct {
 	asking   atomic.Value // string: the token of the latest request
 	endMu    sync.Mutex
 	endState map[models.FrameStream]bool
+	// forgotten records tokens passed to ForgetRecordingEnd at round end.
+	forgotten []string
 	// tokens, when set, gets the token each stream is opened with.
 	tokens chan string
 }
@@ -96,6 +98,12 @@ func (e *endingAgent) StreamEnded(kind models.FrameStream) bool {
 	e.endMu.Lock()
 	defer e.endMu.Unlock()
 	return e.endState[kind]
+}
+
+func (e *endingAgent) ForgetRecordingEnd(token string) {
+	e.endMu.Lock()
+	e.forgotten = append(e.forgotten, token)
+	e.endMu.Unlock()
 }
 
 // end ends kind's stream with its marker: the client's reader sees the
@@ -335,6 +343,12 @@ func TestAnAgentThatCannotEndItsStreamsIsNeverAsked(t *testing.T) {
 	}
 	if n := e.asks.Load(); n != 0 {
 		t.Fatalf("an agent that cannot end its streams was asked to %d times", n)
+	}
+	e.endMu.Lock()
+	gotForgotten := len(e.forgotten)
+	e.endMu.Unlock()
+	if gotForgotten != 1 {
+		t.Fatalf("ForgetRecordingEnd called %d times at round end, want 1", gotForgotten)
 	}
 }
 

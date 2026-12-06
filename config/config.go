@@ -48,10 +48,12 @@ type Config struct {
 	// test its own HTTP calls only (models.MetadataLifetimeKey), so a call
 	// several tests need though only one recorded it misses in the others;
 	// declaring it here serves it to every test, without recording again.
-	// Each rule names a host, and optionally a method and a path prefix.
+	// Each rule names a host, and optionally a method and either an exact
+	// path or a path prefix (path and pathPrefix are mutually exclusive).
 	// Under the proven switch (KEPLOY_PROVEN) a rule serves every test only
 	// a recording made outside every test (in TestMain or at start-up), of
-	// a call it names exactly: its method, and the whole path as pathPrefix.
+	// a call it names exactly: its method, and the whole path as path (or
+	// as pathPrefix).
 	SessionCalls []models.SessionCallRule `json:"sessionCalls,omitempty" yaml:"sessionCalls,omitempty" mapstructure:"sessionCalls"`
 	// Redis declares, for a Redis the app writes in the run, the key shapes
 	// that hold a word the app drew itself, such as a job's uuid.
@@ -681,6 +683,10 @@ type Test struct {
 	// replay does not answer from its mocks otherwise stays inside the replay;
 	// an entry keploy does not act on is refused at start.
 	AllowEgress []string `json:"allowEgress" yaml:"allowEgress" mapstructure:"allowEgress"`
+	// NeverExcuseHeaders lists header names that must never be excused when
+	// absent on outgoing calls during replay even if a -javaagent was dropped
+	// and the header was marked propagated at record time.
+	NeverExcuseHeaders []string `json:"neverExcuseHeaders" yaml:"neverExcuseHeaders" mapstructure:"neverExcuseHeaders"`
 }
 
 // Report output formats for `keploy report --format`.

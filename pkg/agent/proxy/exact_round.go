@@ -458,7 +458,7 @@ func (m *MockManager) restoreLocked(names []string) {
 // spend for the staging is checked against), or mk.
 func (m *MockManager) stagedRecording(mk *models.Mock) *models.Mock {
 	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if r := st.staged[mk.Name]; r != nil {
+		if r := st.lookupStaged(mk.Name); r != nil {
 			return r
 		}
 	}
@@ -536,10 +536,11 @@ func (m *MockManager) ClaimOnce(key string) bool {
 }
 
 var (
-	_ integrations.MockMemDb           = (*MockManager)(nil)
-	_ integrations.MockMemDb           = (*roundScope)(nil)
-	_ integrations.MockMemDb           = (*heldScope)(nil)
-	_ integrations.StartupServeTracker = (*MockManager)(nil)
+	_ integrations.MockMemDb            = (*MockManager)(nil)
+	_ integrations.MockMemDb            = (*roundScope)(nil)
+	_ integrations.MockMemDb            = (*heldScope)(nil)
+	_ integrations.StartupServeTracker  = (*MockManager)(nil)
+	_ integrations.StartupWireDigestOpt = (*MockManager)(nil)
 )
 
 // roundGuard is a take checked against a snapshot's round (at): refused, and
@@ -1177,8 +1178,9 @@ func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 }
 
 var (
-	_ integrations.RoundScope          = (*roundScope)(nil)
-	_ integrations.StartupServeTracker = (*roundScope)(nil)
+	_ integrations.RoundScope           = (*roundScope)(nil)
+	_ integrations.StartupServeTracker  = (*roundScope)(nil)
+	_ integrations.StartupWireDigestOpt = (*roundScope)(nil)
 )
 
 // ServingFor implements integrations.ServeTeller: the manager, whose consume
@@ -1245,7 +1247,8 @@ var (
 	_ integrations.TestOwner = (*heldScope)(nil)
 	// A call held to its round reads keyed only while the manager's
 	// replay declares no sources (the manager's, promoted).
-	_ integrations.SourcesDeclarer = (*heldScope)(nil)
+	_ integrations.SourcesDeclarer         = (*heldScope)(nil)
+	_ integrations.AbsentPropagatedMatcher = (*heldScope)(nil)
 )
 
 // heldScope is the manager held to one call's staging (HoldToRound): its
@@ -1342,9 +1345,10 @@ func (v *exactView) testName() string {
 }
 
 var (
-	_ integrations.CallViewDiagnoser   = (*heldScope)(nil)
-	_ integrations.CallViewGoneTeller  = (*heldScope)(nil)
-	_ integrations.StartupServeTracker = (*heldScope)(nil)
+	_ integrations.CallViewDiagnoser    = (*heldScope)(nil)
+	_ integrations.CallViewGoneTeller   = (*heldScope)(nil)
+	_ integrations.StartupServeTracker  = (*heldScope)(nil)
+	_ integrations.StartupWireDigestOpt = (*heldScope)(nil)
 )
 
 // SequenceView implements integrations.SequenceViewer: the sequence view of
@@ -1432,6 +1436,24 @@ func (h *heldScope) StagingGenerationByKind(kind models.Kind) uint64 {
 }
 
 func (h *heldScope) Revision() uint64 { return h.generation(h.MockManager.Revision()) }
+
+// AbsentOK implements integrations.AbsentPropagatedMatcher on heldScope,
+// failing closed (returning nil) once the staging has moved.
+func (h *heldScope) AbsentOK(mk *models.Mock) func(key, recVal string) bool {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.AbsentOK(mk)
+}
+
+// RecordServedAbsentExcused implements integrations.AbsentPropagatedMatcher on
+// heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
+	if h.moved() {
+		return
+	}
+	h.MockManager.RecordServedAbsentExcused(mk, keys)
+}
 
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
@@ -1539,6 +1561,19 @@ func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error 
 	return h.rangePerTestMocksInWindowIn(h.readView(), func(mk *models.Mock) bool {
 		return !h.moved() && !h.viewGone() && (h.hides(mk) || fn(mk))
 	})
+}
+
+func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor h's round-hold, exactView.shows,
+// unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
+func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := h.held(chunk, nil)
+	if v := h.readView(); v != nil {
+		out = v.keep(out)
+	}
+	return out
 }
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {

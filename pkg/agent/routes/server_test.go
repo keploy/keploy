@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -4360,4 +4361,635 @@ func (c *lifecycleLookupHookCtx) Value(key any) any {
 		c.once.Do(c.onLookup)
 	}
 	return c.Context.Value(key)
+}
+
+func TestServerShutdownBound(t *testing.T) {
+	t.Run("defaults match formula and stay below 30s pod termination grace", func(t *testing.T) {
+		got := ServerShutdownBound()
+		want := shutdownTimeout + frameStreamDrainMaxCap + shutdownPollGrace
+		if got != want {
+			t.Fatalf("ServerShutdownBound() = %v, want %v", got, want)
+		}
+		if got >= 30*time.Second {
+			t.Fatalf("ServerShutdownBound() = %v, must stay below 30s default Kubernetes terminationGracePeriodSeconds", got)
+		}
+	})
+
+	t.Run("uses clamped margin when larger than drainMaxCap and clamps negatives", func(t *testing.T) {
+		origTimeout, origMargin, origCap, origGrace := shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, shutdownPollGrace
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, shutdownPollGrace = origTimeout, origMargin, origCap, origGrace
+		})
+
+		shutdownTimeout = 4 * time.Second
+		frameStreamDrainMargin = 10 * time.Second // clamped to shutdownTimeout/2 = 2s
+		frameStreamDrainMaxCap = 0
+		shutdownPollGrace = 500 * time.Millisecond
+		if got, want := ServerShutdownBound(), 6500*time.Millisecond; got != want {
+			t.Fatalf("ServerShutdownBound() = %v, want %v", got, want)
+		}
+
+		shutdownTimeout = -1 * time.Second
+		frameStreamDrainMargin = -1 * time.Second
+		frameStreamDrainMaxCap = -1 * time.Second
+		shutdownPollGrace = -1 * time.Second
+		if got := ServerShutdownBound(); got != 0 {
+			t.Fatalf("ServerShutdownBound() with negative knobs = %v, want 0", got)
+		}
+	})
+}
+
+// TestStartAgentServer_WorstCaseShutdownStaysWithinBound measures worst-case
+// StartAgentServer shutdown durations against ServerShutdownBound so any drift
+// between the implementation's hard cap / settle wait and the exported bound
+// fails immediately.
+func TestStartAgentServer_WorstCaseShutdownStaysWithinBound(t *testing.T) {
+	origTimeout, origMargin, origCap, origGrace := shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, shutdownPollGrace
+	shutdownTimeout = 800 * time.Millisecond
+	frameStreamDrainMargin = 200 * time.Millisecond
+	frameStreamDrainMaxCap = 1000 * time.Millisecond
+	shutdownPollGrace = 600 * time.Millisecond
+	t.Cleanup(func() {
+		shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, shutdownPollGrace = origTimeout, origMargin, origCap, origGrace
+	})
+
+	bound := ServerShutdownBound()
+	for _, tc := range []struct {
+		name    string
+		endless bool
+		stuck   bool          // concurrent non-frame handler that ignores request context
+		stopAt  time.Duration // when the producer stops after cancel (when !endless)
+	}{
+		{
+			name:    "continuous producer stays within bound",
+			endless: true,
+		},
+		{
+			name:   "late drain with unresponsive handler stays within bound",
+			stuck:  true,
+			stopAt: 1200 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holder, port, _ := grabPort(t)
+			_ = holder.Close()
+
+			maps := make(chan models.TestMockMapping, 16)
+			stopProd := make(chan struct{})
+			prodDone := make(chan struct{})
+			go func() {
+				defer close(prodDone)
+				for {
+					select {
+					case <-stopProd:
+						return
+					case maps <- models.TestMockMapping{TestName: "m"}:
+					}
+				}
+			}()
+
+			a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+			started := make(chan struct{})
+			unstick := make(chan struct{})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/stuck") {
+					<-unstick
+					return
+				}
+				f, _ := w.(http.Flusher)
+				a.HandleMappings(&pacedFrameResponseWriter{
+					ResponseWriter: w,
+					flusher:        f,
+					onWrite: func(call int) error {
+						if call == 0 {
+							close(started)
+						}
+						time.Sleep(15 * time.Millisecond)
+						return r.Context().Err()
+					},
+				}, r)
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+			}()
+			waitAgentServerListening(t, port)
+
+			tr := &http.Transport{}
+			t.Cleanup(tr.CloseIdleConnections)
+			resp, err := (&http.Client{Transport: tr}).Post(
+				fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+				"application/json",
+				strings.NewReader("{}"),
+			)
+			if err != nil {
+				t.Fatalf("POST /agent/mappings: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			go func() { _, _ = io.Copy(io.Discard, resp.Body) }()
+
+			if tc.stuck {
+				c, dialErr := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+				if dialErr != nil {
+					t.Fatalf("dial /stuck: %v", dialErr)
+				}
+				defer func() { _ = c.Close() }()
+				if _, werr := fmt.Fprintf(c, "GET /stuck HTTP/1.1\r\nHost: localhost\r\n\r\n"); werr != nil {
+					t.Fatalf("write /stuck request: %v", werr)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("mapping stream did not start writing")
+			}
+
+			cancelAt := time.Now()
+			cancel()
+			if !tc.endless {
+				time.AfterFunc(tc.stopAt, func() { close(stopProd) })
+			}
+
+			select {
+			case <-serverDone:
+			case <-time.After(bound + 5*time.Second):
+				close(unstick)
+				if tc.endless {
+					close(stopProd)
+				}
+				<-prodDone
+				t.Fatalf("StartAgentServer hung past bound %v", bound)
+			}
+			took := time.Since(cancelAt)
+			close(unstick)
+			if tc.endless {
+				close(stopProd)
+			}
+			<-prodDone
+
+			const jitterSlack = 200 * time.Millisecond
+			if took > bound+jitterSlack {
+				t.Fatalf("StartAgentServer took %v, exceeding ServerShutdownBound %v (+%v slack)", took, bound, jitterSlack)
+			}
+		})
+	}
+}
+
+// TestStartAgentServer_StateNewSpareConnDoesNotDelayShutdown verifies that a
+// raw TCP connection accepted by the server that never sends an HTTP request
+// (http.StateNew) is closed promptly when shutdown begins instead of holding
+// net/http.Server.Shutdown open for 5-6 seconds.
+func TestStartAgentServer_StateNewSpareConnDoesNotDelayShutdown(t *testing.T) {
+	holder, port, _ := grabPort(t)
+	_ = holder.Close()
+
+	core, logs := observer.New(zap.ErrorLevel)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		StartAgentServer(ctx, zap.New(core), port, false, http.NotFoundHandler())
+	}()
+	waitAgentServerListening(t, port)
+
+	spare, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("dial spare connection: %v", err)
+	}
+	defer func() { _ = spare.Close() }()
+	// Let the server accept the connection and place it in StateNew.
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartAgentServer stalled waiting on spare StateNew connection")
+	}
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("StartAgentServer took %v to shut down with a spare StateNew connection; expected prompt close", elapsed)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected error logs during clean shutdown: %v", logs.All())
+	}
+}
+
+// TestStartAgentServer_ProducersDoneEndsQuietUnheldStreamPromptly verifies that
+// once producersDone closes, open unheld recording frame streams that are quiet
+// end with their StreamEnd marker after frameStreamProducerQuiet rather than
+// waiting out shutdownTimeout - frameStreamDrainMargin, while trailing frames
+// arriving within the quiet window and actively draining slow backlogs are
+// still delivered completely.
+func TestStartAgentServer_ProducersDoneEndsQuietUnheldStreamPromptly(t *testing.T) {
+	t.Run("quiet unheld stream ends promptly with StreamEnd marker", func(t *testing.T) {
+		origTimeout, origMargin, origQuiet := shutdownTimeout, frameStreamDrainMargin, frameStreamProducerQuiet
+		shutdownTimeout = 8 * time.Second
+		frameStreamDrainMargin = 1 * time.Second
+		frameStreamProducerQuiet = 150 * time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin, frameStreamProducerQuiet = origTimeout, origMargin, origQuiet
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 8)
+		mocks <- &models.Mock{Name: "initial", Kind: models.HTTP}
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+
+		core, logs := observer.New(zap.ErrorLevel)
+		producersDone := make(chan struct{})
+		ctx, cancel := context.WithCancel(WithProducersDone(context.Background(), producersDone))
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.New(core), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		first := make(chan struct{})
+		type outRes struct {
+			names  []string
+			sawEnd bool
+			err    error
+		}
+		doneCh := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.err = derr
+					}
+					doneCh <- res
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					res.sawEnd = true
+					continue
+				}
+				res.names = append(res.names, m.Name)
+				if len(res.names) == 1 {
+					close(first)
+				}
+			}
+		}()
+
+		select {
+		case <-first:
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not receive initial frame")
+		}
+
+		start := time.Now()
+		close(producersDone)
+		cancel()
+
+		select {
+		case <-serverDone:
+		case <-time.After(4 * time.Second):
+			t.Fatal("StartAgentServer waited out pre-drain timeout instead of ending quiet stream")
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("StartAgentServer took %v for quiet unheld stream after producersDone; expected prompt exit", elapsed)
+		}
+
+		res := <-doneCh
+		if res.err != nil {
+			t.Fatalf("stream decode error: %v", res.err)
+		}
+		if !reflect.DeepEqual(res.names, []string{"initial"}) || !res.sawEnd {
+			t.Fatalf("got names=%v sawEnd=%v, want [initial] sawEnd=true", res.names, res.sawEnd)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected error logs: %v", logs.All())
+		}
+	})
+
+	t.Run("trailing frame inside quiet window is delivered before StreamEnd", func(t *testing.T) {
+		origTimeout, origMargin, origQuiet := shutdownTimeout, frameStreamDrainMargin, frameStreamProducerQuiet
+		shutdownTimeout = 8 * time.Second
+		frameStreamDrainMargin = 1 * time.Second
+		frameStreamProducerQuiet = 200 * time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin, frameStreamProducerQuiet = origTimeout, origMargin, origQuiet
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		mocks := make(chan *models.Mock, 8)
+		mocks <- &models.Mock{Name: "before", Kind: models.HTTP}
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{mocks: mocks}}
+
+		producersDone := make(chan struct{})
+		ctx, cancel := context.WithCancel(WithProducersDone(context.Background(), producersDone))
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, http.HandlerFunc(a.HandleOutgoing))
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/outgoing", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/outgoing: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		first := make(chan struct{})
+		type outRes struct {
+			names  []string
+			sawEnd bool
+			err    error
+		}
+		doneCh := make(chan outRes, 1)
+		go func() {
+			dec := gob.NewDecoder(resp.Body)
+			var res outRes
+			for {
+				var m models.Mock
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.err = derr
+					}
+					doneCh <- res
+					return
+				}
+				if m.Kind == models.StreamEndKind {
+					res.sawEnd = true
+					continue
+				}
+				res.names = append(res.names, m.Name)
+				if len(res.names) == 1 {
+					close(first)
+				}
+			}
+		}()
+
+		select {
+		case <-first:
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not receive initial frame")
+		}
+
+		start := time.Now()
+		close(producersDone)
+		cancel()
+		time.AfterFunc(60*time.Millisecond, func() {
+			mocks <- &models.Mock{Name: "trailing", Kind: models.HTTP}
+		})
+
+		select {
+		case <-serverDone:
+		case <-time.After(4 * time.Second):
+			t.Fatal("StartAgentServer did not exit promptly")
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("StartAgentServer took %v; expected prompt exit after quiet window", elapsed)
+		}
+
+		res := <-doneCh
+		if res.err != nil {
+			t.Fatalf("stream decode error: %v", res.err)
+		}
+		if !reflect.DeepEqual(res.names, []string{"before", "trailing"}) || !res.sawEnd {
+			t.Fatalf("got names=%v sawEnd=%v, want [before trailing] sawEnd=true", res.names, res.sawEnd)
+		}
+	})
+
+	t.Run("actively draining backlog continues past quiet window until complete", func(t *testing.T) {
+		origTimeout, origMargin, origCap, origQuiet := shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, frameStreamProducerQuiet
+		shutdownTimeout = 1 * time.Second
+		frameStreamDrainMargin = 300 * time.Millisecond
+		frameStreamDrainMaxCap = 2 * time.Second
+		frameStreamProducerQuiet = 100 * time.Millisecond
+		t.Cleanup(func() {
+			shutdownTimeout, frameStreamDrainMargin, frameStreamDrainMaxCap, frameStreamProducerQuiet = origTimeout, origMargin, origCap, origQuiet
+		})
+
+		holder, port, _ := grabPort(t)
+		_ = holder.Close()
+
+		const totalFrames = 20
+		maps := make(chan models.TestMockMapping, totalFrames)
+		for i := range totalFrames {
+			maps <- models.TestMockMapping{TestName: fmt.Sprintf("t%d", i)}
+		}
+		a := &Agent{logger: zap.NewNop(), svc: streamsSvc{maps: maps}}
+
+		firstWritten := make(chan struct{})
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			f, _ := w.(http.Flusher)
+			a.HandleMappings(&pacedFrameResponseWriter{
+				ResponseWriter: w,
+				flusher:        f,
+				onWrite: func(call int) error {
+					if call == 0 {
+						close(firstWritten)
+					}
+					// 20 frames * 30ms = 600ms > frameStreamProducerQuiet (100ms).
+					time.Sleep(30 * time.Millisecond)
+					return r.Context().Err()
+				},
+			}, r)
+		})
+
+		producersDone := make(chan struct{})
+		ctx, cancel := context.WithCancel(WithProducersDone(context.Background(), producersDone))
+		defer cancel()
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			StartAgentServer(ctx, zap.NewNop(), port, false, handler)
+		}()
+		waitAgentServerListening(t, port)
+
+		tr := &http.Transport{}
+		t.Cleanup(tr.CloseIdleConnections)
+		resp, err := (&http.Client{Transport: tr}).Post(
+			fmt.Sprintf("http://127.0.0.1:%d/agent/mappings", port),
+			"application/json",
+			strings.NewReader("{}"),
+		)
+		if err != nil {
+			t.Fatalf("POST /agent/mappings: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		type mapRes struct {
+			count  int
+			sawEnd bool
+			err    error
+		}
+		doneCh := make(chan mapRes, 1)
+		go func() {
+			dec := json.NewDecoder(resp.Body)
+			var res mapRes
+			for {
+				var m models.TestMockMapping
+				if derr := dec.Decode(&m); derr != nil {
+					if !errors.Is(derr, io.EOF) {
+						res.err = derr
+					}
+					doneCh <- res
+					return
+				}
+				if m.StreamEnd {
+					res.sawEnd = true
+					continue
+				}
+				res.count++
+			}
+		}()
+
+		select {
+		case <-firstWritten:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first frame never written")
+		}
+
+		close(producersDone)
+		cancel()
+
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("StartAgentServer did not finish draining backlog")
+		}
+
+		res := <-doneCh
+		if res.err != nil {
+			t.Fatalf("mapping stream decode error: %v", res.err)
+		}
+		if res.count != totalFrames || !res.sawEnd {
+			t.Fatalf("got count=%d sawEnd=%v, want %d sawEnd=true", res.count, res.sawEnd, totalFrames)
+		}
+	})
+}
+
+// TestWaitQuietAfterProducersDone_ExtendsOnProgress verifies both rules of
+// waitQuietAfterProducersDone: byte writes (frameProgress) and peer TCP ACKs
+// (frameConns.advance) each extend quietUntil up to frameEndAt, rather than
+// returning after the initial quiet window.
+func TestWaitQuietAfterProducersDone_ExtendsOnProgress(t *testing.T) {
+	t.Run("byte progress extends quiet window", func(t *testing.T) {
+		lc := &serverLifecycle{
+			frameConns: newFrameConnTracker(),
+		}
+		gone := make(chan struct{})
+		const quiet = 60 * time.Millisecond
+		frameEndAt := time.Now().Add(800 * time.Millisecond)
+
+		stopFeed := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(20 * time.Millisecond)
+			defer tk.Stop()
+			for i := 0; i < 10; i++ {
+				select {
+				case <-stopFeed:
+					return
+				case <-tk.C:
+					lc.frameProgress.Add(64)
+				}
+			}
+		}()
+
+		start := time.Now()
+		waitQuietAfterProducersDone(lc, gone, quiet, frameEndAt)
+		elapsed := time.Since(start)
+		close(stopFeed)
+
+		// 10 ticks * 20ms = 200ms of active progress + 60ms quiet >= 240ms.
+		// Without extending quietUntil on byte progress, waitQuietAfterProducersDone
+		// returns after the initial 60ms window.
+		if elapsed < 180*time.Millisecond {
+			t.Fatalf("waitQuietAfterProducersDone returned in %v while byte progress was active; want >= 180ms", elapsed)
+		}
+	})
+
+	t.Run("peer ACK progress extends quiet window without new writes", func(t *testing.T) {
+		var acked atomic.Uint64
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		})
+		tracker := &frameConnTracker{
+			conns: make(map[net.Conn]uint64),
+			ackedFn: func(net.Conn) (uint64, bool) {
+				return acked.Load(), true
+			},
+		}
+		untrack := tracker.track(c1)
+		defer untrack()
+
+		lc := &serverLifecycle{
+			frameConns: tracker,
+		}
+		gone := make(chan struct{})
+		const quiet = 60 * time.Millisecond
+		frameEndAt := time.Now().Add(800 * time.Millisecond)
+
+		stopFeed := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(20 * time.Millisecond)
+			defer tk.Stop()
+			for i := 0; i < 10; i++ {
+				select {
+				case <-stopFeed:
+					return
+				case <-tk.C:
+					acked.Add(1024)
+				}
+			}
+		}()
+
+		start := time.Now()
+		waitQuietAfterProducersDone(lc, gone, quiet, frameEndAt)
+		elapsed := time.Since(start)
+		close(stopFeed)
+
+		// Without counting ackedDelta > 0 as progress, waitQuietAfterProducersDone
+		// returns after the initial 60ms quiet window even though ACKs advance.
+		if elapsed < 180*time.Millisecond {
+			t.Fatalf("waitQuietAfterProducersDone returned in %v while TCP ACKs were advancing; want >= 180ms", elapsed)
+		}
+	})
 }

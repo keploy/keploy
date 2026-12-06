@@ -317,7 +317,7 @@ assert_agent_guarded rep.log
 # known, and this run -- every answer from the recording -- must be PROVEN.
 grep -q 'mock replay summary.*"missed": 0' rep.log || { echo "FAIL: the replay's outcome was not read back from the stopped agent (consumed/missed unknown)"; FAIL=1; }
 grep -q 'mock replay summary.*"consumed": [1-9]' rep.log || { echo "FAIL: the replay served every answer from the recording, and its outcome says it served none"; FAIL=1; }
-grep -q "incomplete" rep.log && { echo "FAIL: the replay summary is incomplete under compose"; FAIL=1; }
+grep -qF 'mock replay summary (incomplete' rep.log && { echo "FAIL: the replay summary is incomplete under compose"; FAIL=1; }
 sudo grep -q '^isolated: true' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt does not prove the run isolated:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
 # The test's verdict and window reached the CLI from the stopped agent.
 sudo grep -A1 -x '    - name: compose_test' keploy/e2e/last-replay-tests.yaml | grep -x '      outcome: passed' >/dev/null || { echo "FAIL: the replay does not know the scoped test passed under compose:"; sudo cat keploy/e2e/last-replay-tests.yaml; FAIL=1; }

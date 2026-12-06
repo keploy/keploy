@@ -90,6 +90,9 @@ jobs:
       - name: Check setup-java
         run: bash ./.github/workflows/test_workflow_scripts/check-setup-java.sh
 
+      - name: Test setup-netty-jars cache, Retry-After backoff, and SHA-256 verification
+        run: bash ./.github/actions/setup-netty-jars/fetch-netty-jars.tests.sh
+
       # The flag that limits the lint step to issues on the lines this event
       # adds or changes, from the checkout's history (the script says why).
       # It needs no Go, so a checkout it cannot read fails here in seconds.

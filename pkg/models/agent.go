@@ -18,6 +18,11 @@ type OutgoingReq struct {
 	// connection's supervisor.Session, whose 640 B size class has no room
 	// left (TestASessionStaysInThe640ByteSizeClass).
 	TestSet TestSetSession `json:"testSet"`
+	// EnvRewrites carries admission-rewritten environment variable pairs for
+	// auto-replay mock matching. Travels beside OutgoingOptions (never in them,
+	// keeping supervisor.Session in its 640 B size class) with omitempty so
+	// older agents ignore it and older clients omit it.
+	EnvRewrites []EnvRewrite `json:"envRewrites,omitempty"`
 }
 
 // TestSetSession names the test set a session of keploy test's serves, and
@@ -1016,6 +1021,36 @@ type MockFilterParams struct {
 	// LearnEnded (the learn step would read learned recordings as recorded).
 	// nil on every other filter.
 	Learned []MockState `json:"learned,omitempty"`
+
+	// AbsentPropagatedHeaders maps lowercased header names to the open test's
+	// normalized incoming request header value for propagated headers eligible
+	// for absent-header excusal when a customer -javaagent was dropped.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentPropagatedHeaders map[string]string `json:"absentPropagatedHeaders,omitempty"`
+
+	// AbsentHopMintedHeaders maps lowercased header names to the open test's
+	// normalized recorded response header value for hop-minted headers eligible
+	// for value-checked absent-header excusal.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentHopMintedHeaders map[string]string `json:"absentHopMintedHeaders,omitempty"`
+
+	// AbsentMintedAgentKeys lists lowercased header names eligible for key-only
+	// absent-header excusal (dropped-agent catalog or record-time universal
+	// outgoing minted agent keys). Protected headers (IsProtectedAbsentHeader)
+	// are always refused fail-closed.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentMintedAgentKeys []string `json:"absentMintedAgentKeys,omitempty"`
+}
+
+// HasAbsentAgentHeaders reports whether p carries any absent agent-header
+// excusal rules (propagated, hop-minted, or minted agent keys).
+func (p MockFilterParams) HasAbsentAgentHeaders() bool {
+	return len(p.AbsentPropagatedHeaders) > 0 ||
+		len(p.AbsentHopMintedHeaders) > 0 ||
+		len(p.AbsentMintedAgentKeys) > 0
 }
 
 // TestRequest is a keploy test case's own request, as the filter that opens
@@ -1302,6 +1337,16 @@ const (
 	TestRequestRead       = "read"
 )
 
+// AbsentPropagatedHeadersAckHeader is the /updatemockparams response header in
+// which an agent acknowledges that it enforces MockFilterParams.AbsentPropagatedHeaders
+// (installing it on test-opening calls and clearing it on staging/pool calls).
+// An older agent omits this header; when the client sent a non-empty map and
+// receives no ack, it surfaces AbsentHeadersNotApplied on the TestReport.
+const (
+	AbsentPropagatedHeadersAckHeader  = "X-Keploy-Absent-Propagated-Headers"
+	AbsentPropagatedHeadersAckApplied = "applied"
+)
+
 // ClientTestsReadHeader is the /mock response header in which an agent says,
 // answering a keploy mock session's MockOutgoing that turns its learn step on
 // (OutgoingOptions.Learn, under the proven switch), that the learn step reads
@@ -1543,7 +1588,10 @@ type AgentBacklog struct {
 // the agent end that recording's frame streams (test cases, mocks, mappings),
 // named by their token (?token=, StreamEndTokenHeader): each puts on the
 // stream what it still has, then its end marker (StreamEndKind,
-// TestMockMapping.StreamEnd, a "stream-end" part), and ends.
+// TestMockMapping.StreamEnd, a "stream-end" part), and ends. The agent also
+// writes the same end marker when its HTTP server shuts down while an unheld
+// frame stream is open; clients distinguish a requested end from an unasked
+// agent stop via their recording token.
 const StreamEndPath = "/record/end"
 
 // StreamEndTokenHeader carries, on each frame stream's request, the token of
@@ -1568,12 +1616,13 @@ func StreamEndToken(ctx context.Context) string {
 }
 
 // StreamEndKind is the kind of the marker that ends an agent's mock stream
-// (StreamEndPath): a control frame, no mock, never recorded, and no
-// dependency kind (mock.go's kinds).
+// (on StreamEndPath or when the agent server drains at shutdown): a control
+// frame, no mock, never recorded, and no dependency kind (mock.go's kinds).
 const StreamEndKind Kind = "KeployStreamEnd"
 
 // StreamEndPart is the form name of the multipart part that ends an agent's
-// test-case stream (StreamEndPath). Its body is the session's StreamEndSummary.
+// test-case stream (on StreamEndPath or at server shutdown). Its body is the
+// session's StreamEndSummary.
 const StreamEndPart = "stream-end"
 
 // NotRecordedPart is the form name of a multipart part of an agent's

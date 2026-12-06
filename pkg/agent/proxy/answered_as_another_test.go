@@ -69,6 +69,29 @@ func TestACallAnsweredWithAnotherCallsRecordingIsReadAndNoMiss(t *testing.T) {
 	if !missCounts(asParserError(answered(models.AnswerProvisional))) {
 		t.Error("missCounts says a pairing's answer, which record's judging reads, is lost as no miss")
 	}
+
+	// AnswerHeaderExcused is an informational audit trail: it is read with the
+	// test's answers, counts against no test, and dropping one for room never
+	// marks the read incomplete.
+	t.Run(models.AnswerHeaderExcused, func(t *testing.T) {
+		ev := answered(models.AnswerHeaderExcused)
+		if missCounts(asParserError(ev)) {
+			t.Errorf("missCounts says %q counts against its test", models.AnswerHeaderExcused)
+		}
+		if !isByKindAnswer(asParserError(ev)) {
+			t.Errorf("a dropped %q answer would mark its read incomplete", models.AnswerHeaderExcused)
+		}
+		p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4)}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		p.setMockManager(mm)
+		p.BeginTestErrorCapture()
+		p.sendMockNotFoundError(ev)
+		got, err := p.GetMockErrors(context.Background())
+		if err != nil || len(got) != 1 || got[0].Answer != models.AnswerHeaderExcused || got[0].CountsAgainstTest() {
+			t.Fatalf("want one non-counting %q answer, got %+v (%v)", models.AnswerHeaderExcused, got, err)
+		}
+	})
 }
 
 // asParserError is err as the sink files it: the ParserError missCounts

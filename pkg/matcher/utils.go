@@ -383,6 +383,10 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 				continue
 			}
 			for _, name := range values {
+				if strings.TrimSpace(name) == "" || strings.Contains(name, "\x00") {
+					warnInvalidHeaderKey(logger, name)
+					continue
+				}
 				warnIfRegexShaped(logger, "header", name)
 				headerNoise[strings.ToLower(name)] = []string{}
 			}
@@ -395,20 +399,33 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 	// order the entry kept, and with it the verdict, changed from call to call.
 	bodyFrom, headerFrom := map[string]string{}, map[string]string{}
 	for field, regexArr := range noise {
-		parts := strings.Split(field, ".")
-		if len(parts) < 2 {
-			continue
-		}
 		var dst string
 		var from map[string]string
 		var out map[string][]string
-		switch strings.ToLower(parts[0]) {
-		case "body":
-			dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
-		case "header":
-			dst, from, out = strings.ToLower(parts[len(parts)-1]), headerFrom, headerNoise
-		default:
-			continue
+		if name, ok := ParseExactHeaderNoiseKey(field); ok {
+			dst, from, out = ExactKey(name), headerFrom, headerNoise
+		} else {
+			parts := strings.Split(field, ".")
+			if len(parts) < 2 {
+				continue
+			}
+			switch strings.ToLower(parts[0]) {
+			case "body":
+				dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
+			case "header":
+				if strings.Contains(field, "\x00") {
+					warnInvalidHeaderKey(logger, field)
+					continue
+				}
+				dst = strings.ToLower(parts[len(parts)-1])
+				if strings.TrimSpace(dst) == "" {
+					warnInvalidHeaderKey(logger, field)
+					continue
+				}
+				from, out = headerFrom, headerNoise
+			default:
+				continue
+			}
 		}
 		if won, ok := from[dst]; ok && won < field {
 			continue
@@ -434,6 +451,23 @@ var regexShapedTokens = []string{".*", ".+", `\d`, `\w`, `\s`, "[0-9", "[a-z", "
 // and twice per case on the failure-assessment path — so warning unconditionally
 // would emit one line per case and bury the actual failures.
 var warnedRegexShaped sync.Map
+
+// warnedInvalidHeaderKey dedupes the warning below for the reason
+// warnedRegexShaped dedupes its own.
+var warnedInvalidHeaderKey sync.Map
+
+// warnInvalidHeaderKey says, once for each key, that a header noise entry names
+// no header (its name is blank, ends in a dot, or holds a NUL byte) and excuses
+// nothing.
+func warnInvalidHeaderKey(logger *zap.Logger, key string) {
+	if logger == nil {
+		return
+	}
+	if _, seen := warnedInvalidHeaderKey.LoadOrStore(key, struct{}{}); seen {
+		return
+	}
+	logger.Warn("ignoring invalid header noise key", zap.String("key", key))
+}
 
 // containsWildcard reports whether a sectioned noise list is the documented
 // "ignore everything" wildcard.
@@ -1225,6 +1259,12 @@ func canonicalJSONNumber(v interface{}) (string, bool) {
 		return normalizeDecimalNumber(strconv.FormatUint(x, 10))
 	}
 	return "", false
+}
+
+// EqualJSONNumbers reports whether two JSON numbers represent the exact same
+// decimal value without float64 precision loss.
+func EqualJSONNumbers(e, a interface{}) bool {
+	return equalJSONNumbers(e, a)
 }
 
 func equalJSONNumbers(e, a interface{}) bool {

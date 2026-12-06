@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -26,6 +27,13 @@ type Hooks struct {
 	// so the replay HTTP transport pins a specific cert (e.g. cluster-mode
 	// replay against a short-lived pod with a self-signed keystore).
 	tlsConfig *tls.Config
+	// cleartextGRPCFallbackHost, when non-empty, names the single non-loopback
+	// host the caller opted into for SimulateGRPC's non-TLS cleartext fallback.
+	cleartextGRPCFallbackHost string
+	// tlsVerifiedAddrs tracks peer addresses whose TLS handshake succeeded in
+	// this replay run so later calls to the same address never downgrade.
+	tlsVerifiedOnce  sync.Once
+	tlsVerifiedAddrs *pkg.TLSVerifiedAddrSet
 	// appAt is where the app is when the run has no agent and its base path
 	// names a host (see runsWithoutAgent): the base path, read. It is nil for
 	// every other run, a base path that is only a path prefix included. It is
@@ -41,6 +49,23 @@ type Hooks struct {
 // stdlib system-pool default.
 func (h *Hooks) SetReplayTLSConfig(c *tls.Config) {
 	h.tlsConfig = c
+}
+
+// SetCleartextGRPCFallbackHost names the single non-loopback host (hostname or
+// IP literal, without port) for which SimulateGRPC may fall back to cleartext
+// HTTP/2 when a :scheme https call receives a non-TLS answer. Empty string
+// disables non-loopback fallback.
+func (h *Hooks) SetCleartextGRPCFallbackHost(host string) {
+	h.cleartextGRPCFallbackHost = strings.TrimSpace(host)
+}
+
+func (h *Hooks) verifiedTLSAddrs() *pkg.TLSVerifiedAddrSet {
+	h.tlsVerifiedOnce.Do(func() {
+		if h.tlsVerifiedAddrs == nil {
+			h.tlsVerifiedAddrs = pkg.NewTLSVerifiedAddrSet()
+		}
+	})
+	return h.tlsVerifiedAddrs
 }
 
 func NewHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrumentation) TestHooks {
@@ -182,6 +207,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			TargetFromURL:   h.appAt != nil,
 			TLSConfig:       h.tlsConfig,
 
+			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
 		}
@@ -240,10 +266,24 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			configPort = ps.Port
 		}
 
+		// An explicit --base-path http://host[:port] opts ONLY that exact
+		// host and port into SimulateGRPC's non-TLS cleartext fallback (never
+		// https://, never other ports on the same host, never replaceWith
+		// destinations, and still blocked once TLS succeeds to that address).
+		var cleartextFallbackTarget string
+		if h.appAt != nil && strings.EqualFold(h.appAt.Scheme, "http") {
+			if host, port := h.appAt.Hostname(), portOf(h.appAt); host != "" && port != "" {
+				cleartextFallbackTarget = net.JoinHostPort(host, port)
+			}
+		}
+
 		resp, err := pkg.SimulateGRPC(ctx, tc, testSetID, h.logger, pkg.SimulationConfig{
 			// A call recorded over TLS is replayed over TLS, verified as
 			// an HTTPS test case is (SetReplayTLSConfig).
-			TLSConfig: h.tlsConfig,
+			TLSConfig:                   h.tlsConfig,
+			CleartextGRPCFallbackHost:   h.cleartextGRPCFallbackHost,
+			CleartextGRPCFallbackTarget: cleartextFallbackTarget,
+			TLSVerifiedAddrs:            h.verifiedTLSAddrs(),
 			// Bounds the response drain. Without it a bidi stream the server
 			// holds open hangs the whole test set instead of failing one case.
 			APITimeout: h.cfg.Test.APITimeout,

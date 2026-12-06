@@ -1457,8 +1457,10 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	// has stalled, or its client is gone, all of them events. Compose's
 	// default grace (10s) would kill it mid-drain, at a backlog that takes
 	// longer than that to hand over. This grace only bounds an agent that
-	// never goes; it does not decide when one does. Nothing else holds the
-	// agent at a stop under compose, so other commands keep compose's grace.
+	// never goes; it does not decide when one does. For other commands, an
+	// active reading client drains cleanly within the agent's short quiet
+	// window and only an unreading client holds the agent up to compose's
+	// default stop grace, so other commands keep compose's grace.
 	if opts.Mode == models.MODE_RECORD && !opts.MockMode {
 		serviceNode.Content = append(serviceNode.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Value: "stop_grace_period"},

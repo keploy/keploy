@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -78,6 +79,30 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				return
 			}
 			if awaitsContinue(reqBuf) {
+				stubName, call, served, closed, herr := h.tryServeExpectContinueRefused(ctx, reqBuf, clientConn, dstCfg, mockDb, opts)
+				if herr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					errCh <- herr
+					return
+				}
+				if served {
+					follow := chain.Take()
+					chain.Answered(mockDb, stubName, follow.For(call), call)
+					if closed {
+						errCh <- nil
+						return
+					}
+					var nextErr error
+					reqBuf, nextErr = nextRequestAfterRefusal(ctx, h.Logger, client, reqBuf)
+					if nextErr != nil {
+						h.Logger.Debug("client closed connection after refused 100-continue response", zap.Error(nextErr))
+						errCh <- nil
+						return
+					}
+					continue
+				}
 				h.Logger.Debug("the client awaits a 100 Continue before its body; writing it")
 				_, err := clientConn.Write([]byte("HTTP/1.1 100 Continue\r\n\r\n"))
 				if err != nil {
@@ -471,6 +496,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// the staging moved since the call's first read; never
 				// elsewhere.
 				restaged = func() bool { return false }
+				// how records how matchServing answered the call (for
+				// reportServedAnother and strict background header excusals).
+				how servedAs
 			)
 			switch {
 			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -619,7 +647,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// reported nothing. The report carries the call's
 					// round where the call was marked (call), as its miss
 					// would.
-					var how servedAs
+					how = servedAs{}
 					ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
 					reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
 					// A call that missed before the background could answer
@@ -991,6 +1019,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				return
 			}
 
+			// Emit the deterministic excusal audit trail ONCE for the single
+			// winning mock (never during candidate evaluation), queued before
+			// writing the response to the client so the test's read never races
+			// the answer.
+			if envrewrite.Active(reqCtx) {
+				if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On() || how.strictBg); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
+					reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
+				}
+			}
+
 			// A once series' first recording begins its chain on this
 			// connection, and the recording the chain named carries it on
 			// (integrations.OnceChainOnConn); any other answer, and a call
@@ -1093,6 +1131,142 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 	}(errCh, reqBuf, opts)
 
 	return pUtil.JoinParser(ctx, errCh)
+}
+
+// mockResponseClosesConn reports whether stub's recorded HTTP response directs
+// the connection to close (Connection: close on HTTP/1.1, or HTTP/1.0 without
+// Connection: keep-alive).
+func mockResponseClosesConn(stub *models.Mock) bool {
+	if stub == nil || stub.Spec.HTTPResp == nil {
+		return false
+	}
+	var connVal string
+	for k, v := range stub.Spec.HTTPResp.Header {
+		if strings.EqualFold(k, "connection") {
+			connVal = v
+			break
+		}
+	}
+	if hasToken([]byte(connVal), "close") {
+		return true
+	}
+	if stub.Spec.HTTPResp.ProtoMajor == 1 && stub.Spec.HTTPResp.ProtoMinor == 0 && !hasToken([]byte(connVal), "keep-alive") {
+		return true
+	}
+	return false
+}
+
+// tryServeExpectContinueRefused checks, before writing "HTTP/1.1 100 Continue",
+// whether mockDb holds a recorded Expect: 100-continue refusal (e.g. 413)
+// matching the request headers and body framing (Content-Length or chunked).
+// On a hit it serves the recorded final response immediately without writing
+// 100 Continue and without reading the upload body, returning served=true and
+// closed=true if the response or request closes the connection. On a miss it
+// writes nothing, reports no miss, and returns served=false so decodeHTTP
+// proceeds with 100 Continue and normal post-body matching.
+func (h *HTTP) tryServeExpectContinueRefused(
+	ctx context.Context,
+	reqBuf []byte,
+	clientConn net.Conn,
+	dstCfg *models.ConditionalDstCfg,
+	mockDb integrations.MockMemDb,
+	opts models.OutgoingOptions,
+) (stubName string, call integrations.CallRound, served bool, closed bool, err error) {
+	if !h.hasExpectContinueRefusedHTTPMocks(mockDb) {
+		return "", call, false, false, nil
+	}
+	request, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqBuf)))
+	if err != nil {
+		return "", call, false, false, nil
+	}
+	request.Header.Set("Host", request.Host)
+	if len(request.TransferEncoding) > 0 {
+		request.Header.Set("Transfer-Encoding", strings.Join(request.TransferEncoding, ", "))
+	}
+	if dstCfg != nil && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) {
+		return "", call, false, false, nil
+	}
+
+	input := &req{
+		method:  request.Method,
+		url:     request.URL,
+		header:  request.Header,
+		body:    nil,
+		raw:     reqBuf,
+		client:  clientConn,
+		arrived: time.Now(),
+		tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
+	}
+	reqCtx := ctx
+	if provenswitch.On() {
+		reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
+	}
+
+	noise := requestNoiseFor(h.Logger, opts)
+	headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
+
+	db := mockDb
+	if provenswitch.On() {
+		call = integrations.MarkCallRound(mockDb)
+		db, _ = integrations.HoldToRound(mockDb, call)
+	}
+
+	detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
+	if provenswitch.On() {
+		detect, correlate = false, true
+	}
+	refusedCtx := context.WithValue(reqCtx, expectContinueRefusedOnlyKey{}, true)
+	ok, stub, _, merr := h.matchOf(refusedCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, false, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+	if errors.Is(merr, errClientGone) {
+		h.Logger.Debug("the client left while matching refused 100-continue mock", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return "", call, false, false, io.EOF
+	}
+	if merr != nil {
+		utils.LogError(h.Logger, merr, "error while matching refused 100-continue http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return "", call, false, false, merr
+	}
+	if !ok || stub == nil {
+		return "", call, false, false, nil
+	}
+
+	integrations.CallServed(ctx)
+	if envrewrite.Active(reqCtx) {
+		if hdrExcusals, fieldExcusals := h.collectWinningExcusals(reqCtx, input, stub, headerNoise, bodyNoise, urlNoise, mockDb, provenswitch.On()); len(hdrExcusals) > 0 || len(fieldExcusals) > 0 {
+			reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
+		}
+	}
+
+	if fault := h.answerFault(ctx, stub); fault != nil {
+		over, ferr := h.serveFault(ctx, mockDb, clientConn, stub, fault)
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return stub.Name, call, true, true, nil
+			}
+			utils.LogError(h.Logger, ferr, "failed to serve the matched mock's fault; the connection is closed with no answer", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+			return stub.Name, call, false, false, ferr
+		}
+		if over {
+			return stub.Name, call, true, true, nil
+		}
+	}
+
+	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, stub)
+	respBytes, serr := h.buildMockResponseBytes(stub)
+	if serr != nil {
+		wireTee.finish(false)
+		utils.LogError(h.Logger, serr, "failed to serialize matched refused 100-continue mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return stub.Name, call, false, false, serr
+	}
+	nWritten, werr := writeConn.Write(respBytes)
+	wireTee.finish(werr == nil && nWritten == len(respBytes))
+	if werr != nil {
+		if ctx.Err() != nil {
+			return stub.Name, call, true, true, nil
+		}
+		utils.LogError(h.Logger, werr, "failed to write the refused 100-continue mock output to the user application", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return stub.Name, call, false, false, werr
+	}
+	return stub.Name, call, true, request.Close || mockResponseClosesConn(stub), nil
 }
 
 // nextRequest returns the start of the client's next request: rest, what it

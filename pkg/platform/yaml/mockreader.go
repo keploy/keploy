@@ -300,6 +300,21 @@ func (r *MockReader) Unterminated() bool {
 	return r.unterminated
 }
 
+// AtEOF reports whether the reader reached EOF while reading the document last
+// returned. For YAML documents this is true for the final document in the file
+// (whether or not it ends with a newline), and false for every document closed
+// by a "---" separator. For NDJSON it is true when the last line had no
+// trailing newline (and false for a newline-terminated last line until the
+// next ReadNextDocument call returns io.EOF).
+func (r *MockReader) AtEOF() bool {
+	return r.done
+}
+
+// LineNum returns the 1-based line number reached so far in the file.
+func (r *MockReader) LineNum() int {
+	return r.lineNum
+}
+
 // DocOffset is where, in the file, the document last read starts: the bytes
 // ReadNextDocument (or ReadNextDocBytes, ReadNextDocJSONBytes) returned for it
 // are the file's bytes from there on. A read of the document again takes them

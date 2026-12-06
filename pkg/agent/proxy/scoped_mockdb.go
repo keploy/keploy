@@ -546,10 +546,27 @@ var _ integrations.StartupOwner = (*scopedMockDb)(nil)
 func (s *scopedMockDb) Unheld() string { return integrations.UnheldWhy(s.MockMemDb) }
 
 var (
-	_ integrations.RoundHolder  = (*scopedMockDb)(nil)
-	_ integrations.UnheldTeller = (*scopedMockDb)(nil)
-	_ integrations.TestOwner    = (*scopedMockDb)(nil)
+	_ integrations.RoundHolder             = (*scopedMockDb)(nil)
+	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
+	_ integrations.TestOwner               = (*scopedMockDb)(nil)
+	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
 )
+
+// AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentOK(m *models.Mock) func(key, recVal string) bool {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		return ap.AbsentOK(m)
+	}
+	return nil
+}
+
+// RecordServedAbsentExcused forwards integrations.AbsentPropagatedMatcher
+// through scopedMockDb.
+func (s *scopedMockDb) RecordServedAbsentExcused(m *models.Mock, keys []string) {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		ap.RecordServedAbsentExcused(m, keys)
+	}
+}
 
 // passThrough reports whether this view passes every read and consume
 // straight to the store it wraps: while the store serves each test exactly
@@ -807,6 +824,19 @@ func (s *scopedMockDb) RangePerTestMocksInWindow(fn func(*models.Mock) bool) err
 	return r.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
 		return !visibleIn(v, mk) || (gone != nil && gone(mk.Name)) || fn(mk)
 	})
+}
+
+func (s *scopedMockDb) BaseMockDb() integrations.MockMemDb { return s.MockMemDb }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor s's worker scope and any nested
+// heldScope / MockManager exact view filters identically to GetUnFilteredMocks.
+func (s *scopedMockDb) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := s.keep(chunk, nil)
+	if f, ok := s.MockMemDb.(integrations.WindowChunkFilter); ok {
+		out = f.FilterWindowChunk(out)
+	}
+	return out
 }
 
 func (s *scopedMockDb) GetSessionMocks() ([]*models.Mock, error) {
@@ -1379,9 +1409,20 @@ func (s *scopedMockDb) LogStartupWireServed(name, kind, phase string, writtenByt
 	}
 }
 
+// WantStartupWireDigest forwards integrations.StartupWireDigestOpt to the
+// underlying MockManager so scoped connections skip SHA-256 wire hashing when
+// DEBUG logging is off or name is already sealed in this epoch.
+func (s *scopedMockDb) WantStartupWireDigest(name string) bool {
+	if opt, ok := s.MockMemDb.(integrations.StartupWireDigestOpt); ok {
+		return opt.WantStartupWireDigest(name)
+	}
+	return false
+}
+
 var (
-	_ integrations.MockMemDb           = (*scopedMockDb)(nil)
-	_ integrations.StartupServeTracker = (*scopedMockDb)(nil)
+	_ integrations.MockMemDb            = (*scopedMockDb)(nil)
+	_ integrations.StartupServeTracker  = (*scopedMockDb)(nil)
+	_ integrations.StartupWireDigestOpt = (*scopedMockDb)(nil)
 )
 
 func (s *scopedMockDb) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {

@@ -60,3 +60,114 @@ func TestBeforeWriteLinesNameEachReadAnsweredFromBeforeAWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderExcusedAnswerAndLines(t *testing.T) {
+	if AnsweredAsAnother(AnswerHeaderExcused) {
+		t.Fatalf("AnsweredAsAnother(%q) = true, want false", AnswerHeaderExcused)
+	}
+	if EnvRewriteKindEnv != "env" || EnvRewriteKindPod != "pod" {
+		t.Fatalf("unexpected EnvRewriteKind constants: env=%q pod=%q", EnvRewriteKindEnv, EnvRewriteKindPod)
+	}
+	for _, tc := range []struct {
+		answers []UnmatchedCall
+		want    []string
+	}{
+		{nil, nil},
+		{[]UnmatchedCall{{Answer: AnswerByKind, Protocol: "HTTP"}, {Answer: AnswerOtherID, Protocol: "HTTP"}}, nil},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /v1/orders",
+				Answer:        AnswerHeaderExcused,
+				ClosestMock:   "mock-order-1",
+				Differs:       []string{"header.x-pod-name"},
+				Diff:          "header.x-pod-name (pod_identity_value: substituted by POD_NAME)",
+			}},
+			[]string{"post-url-1: HTTP POST /v1/orders: matched mock-order-1 with excused headers: header.x-pod-name (pod_identity_value: substituted by POD_NAME)"},
+		},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "GET /health",
+				Answer:        AnswerHeaderExcused,
+				Differs:       []string{"header.x-vpc"},
+			}},
+			[]string{"post-url-1: HTTP GET /health: excused headers: header.x-vpc"},
+		},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /v1/items",
+				Answer:        AnswerHeaderExcused,
+				ClosestMock:   "mock-item-1",
+				Differs:       []string{"body", "header.x-pod-name", "path", "query.vpc"},
+				Diff:          "body (pod_identity_value: substituted by POD_NAME); header.x-pod-name (pod_identity_value: substituted by POD_NAME); path (pod_identity_value: substituted by POD_NAME); query.vpc (pod_identity_value: substituted by CLOUD_VPC)",
+			}},
+			[]string{"post-url-1: HTTP POST /v1/items: matched mock-item-1 with excused fields: body (pod_identity_value: substituted by POD_NAME); header.x-pod-name (pod_identity_value: substituted by POD_NAME); path (pod_identity_value: substituted by POD_NAME); query.vpc (pod_identity_value: substituted by CLOUD_VPC)"},
+		},
+		{
+			[]UnmatchedCall{{
+				Protocol:      "gRPC",
+				ActualSummary: "POST /svc.Orders/Stream",
+				Answer:        AnswerHeaderExcused,
+				ClosestMock:   "mock-grpc-1",
+				FieldReasons: []FieldReason{
+					{Field: "body.0", Why: "pod_identity_value: substituted by POD_NAME"},
+				},
+			}},
+			[]string{"post-url-1: gRPC POST /svc.Orders/Stream: matched mock-grpc-1 with excused fields: body.0 (pod_identity_value: substituted by POD_NAME)"},
+		},
+	} {
+		got := HeaderExcusedLines("post-url-1", tc.answers)
+		if len(got) != len(tc.want) {
+			t.Fatalf("HeaderExcusedLines(%+v) = %q, want %q", tc.answers, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("HeaderExcusedLines(%+v)[%d] =\n %q\nwant\n %q", tc.answers, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestResponseEnvExcusedLine(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		test     string
+		envNoise []EnvNoiseHit
+		want     string
+	}{
+		{"nil", "tc-1", nil, ""},
+		{"empty", "tc-1", []EnvNoiseHit{}, ""},
+		{"blank_field_only", "tc-1", []EnvNoiseHit{{Field: "  ", EnvKey: "HOSTNAME"}}, ""},
+		{
+			"single_header",
+			"tc-1",
+			[]EnvNoiseHit{{Field: "header.x-served-by", EnvKey: "HOSTNAME"}},
+			"tc-1: response fields excused by env rewrite: header.x-served-by (HOSTNAME)",
+		},
+		{
+			"multiple_sorted_and_deduped",
+			"post-url-1",
+			[]EnvNoiseHit{
+				{Field: "header.x-served-by", EnvKey: "HOSTNAME"},
+				{Field: "body", EnvKey: "CLUSTER_NAME"},
+				{Field: "header.x-served-by", EnvKey: "HOSTNAME"},
+				{Field: "trailer.x-node", EnvKey: ""},
+			},
+			"post-url-1: response fields excused by env rewrite: body (CLUSTER_NAME), header.x-served-by (HOSTNAME), trailer.x-node",
+		},
+		{
+			"no_test_id",
+			"",
+			[]EnvNoiseHit{{Field: "body", EnvKey: "POD_NAME"}},
+			"response fields excused by env rewrite: body (POD_NAME)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResponseEnvExcusedLine(tc.test, tc.envNoise); got != tc.want {
+				t.Fatalf("ResponseEnvExcusedLine(%q, %+v) =\n %q\nwant\n %q", tc.test, tc.envNoise, got, tc.want)
+			}
+		})
+	}
+}

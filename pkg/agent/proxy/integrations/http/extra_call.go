@@ -206,6 +206,19 @@ type answeredOnly struct {
 // bindings (nil when the store keeps none).
 func (a answeredOnly) Variables() *variables.Table { return a.vars }
 
+// AbsentOK implements integrations.AbsentPropagatedMatcher: forwards the
+// underlying store's absent-header excusal check so ownCall and extraCall
+// evaluate repeated calls under the same header rules as live matching.
+func (a answeredOnly) AbsentOK(m *models.Mock) func(key, recVal string) bool {
+	return integrations.AbsentOKFor(a.MockMemDb, m)
+}
+
+// RecordServedAbsentExcused implements integrations.AbsentPropagatedMatcher as
+// a no-op so dry matching on answeredOnly never mutates served state.
+func (answeredOnly) RecordServedAbsentExcused(*models.Mock, []string) {}
+
+var _ integrations.AbsentPropagatedMatcher = answeredOnly{}
+
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocksInWindow() ([]*models.Mock, error) {
 	return a.mocks, nil

@@ -103,12 +103,160 @@ func putReads(m *models.Mock) bool {
 	return ok
 }
 
+// kvListInfo describes a Vault/OpenBao KV v2 directory listing GET:
+// GET <mount>/metadata/<dir>?list=true on host. segs are the non-empty path
+// segments (trimmed of leading and trailing '/'), and metaIdx is the index of
+// the "metadata" segment (at least 1 so a mount precedes it).
+type kvListInfo struct {
+	host    string
+	segs    []string
+	metaIdx int
+	target  string
+}
+
+func kvListOf(m *models.Mock) (kvListInfo, bool) {
+	if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPReq.Method != http.MethodGet {
+		return kvListInfo{}, false
+	}
+	p := parsedOf(m).parts
+	if p.host == "" || len(p.query) != 1 {
+		return kvListInfo{}, false
+	}
+	if vs := p.query["list"]; len(vs) != 1 || vs[0] != "true" {
+		return kvListInfo{}, false
+	}
+	trimmed := strings.Trim(p.path, "/")
+	if trimmed == "" {
+		return kvListInfo{}, false
+	}
+	segs := strings.Split(trimmed, "/")
+	metaIdx := -1
+	for i := 1; i < len(segs); i++ {
+		if segs[i] == "metadata" {
+			metaIdx = i
+			break
+		}
+	}
+	if metaIdx < 1 || metaIdx+1 >= len(segs) {
+		return kvListInfo{}, false
+	}
+	t, ok := computePutTarget(p)
+	if !ok {
+		return kvListInfo{}, false
+	}
+	return kvListInfo{host: p.host, segs: segs, metaIdx: metaIdx, target: t}, true
+}
+
+// kvListChildKey reports whether call is a child resource call under list's
+// KV v2 directory (same host, no query params, path segments matching list's
+// directory with "data" or "metadata" at metaIdx plus one child segment).
+// isData is true when call targets the "data" endpoint (PUT creates a key).
+func kvListChildKey(list kvListInfo, call *models.Mock) (keyLeaf string, recKey string, isData bool, ok bool) {
+	if call == nil || call.Spec.HTTPReq == nil {
+		return "", "", false, false
+	}
+	p := parsedOf(call).parts
+	if p.host != list.host || len(p.query) != 0 {
+		return "", "", false, false
+	}
+	trimmed := strings.Trim(p.path, "/")
+	if trimmed == "" {
+		return "", "", false, false
+	}
+	segs := strings.Split(trimmed, "/")
+	if len(segs) != len(list.segs)+1 {
+		return "", "", false, false
+	}
+	if segs[list.metaIdx] != "data" && segs[list.metaIdx] != "metadata" {
+		return "", "", false, false
+	}
+	for i := range list.segs {
+		if i == list.metaIdx {
+			continue
+		}
+		if segs[i] != list.segs[i] {
+			return "", "", false, false
+		}
+	}
+	return "url.path." + strconv.Itoa(len(list.segs)), segs[len(list.segs)], segs[list.metaIdx] == "data", true
+}
+
+// sameLiveKVListDir reports whether e (a child PUT served earlier) went in
+// this run to the live KV v2 directory that live (the LIST GET) read.
+func sameLiveKVListDir(e learn.Earlier, live learn.Shape, list kvListInfo) bool {
+	if len(e.Seen) == 0 {
+		return false
+	}
+	seenPath := map[string]string{}
+	for _, s := range e.Seen {
+		if s.Side == learn.Request && strings.HasPrefix(s.Leaf.Path, "url.path.") {
+			seenPath[s.Leaf.Path] = s.Live
+		}
+	}
+	for i := range list.segs {
+		k := "url.path." + strconv.Itoa(i)
+		if i == list.metaIdx {
+			if seenPath[k] != "data" || live.Leaves[k].Value != "metadata" {
+				return false
+			}
+			continue
+		}
+		if live.Leaves[k].Value == "" || seenPath[k] != live.Leaves[k].Value {
+			return false
+		}
+	}
+	return seenPath["url.path."+strconv.Itoa(len(list.segs))] != ""
+}
+
+// kvListSameDir reports whether call targets list's KV v2 directory itself
+// (same host, no query params, matching directory segments with "data" or
+// "metadata" at metaIdx) so directory-level mutations reach putAccess and
+// clear tracked child keys.
+func kvListSameDir(list kvListInfo, call *models.Mock) bool {
+	if call == nil || call.Spec.HTTPReq == nil {
+		return false
+	}
+	p := parsedOf(call).parts
+	if p.host != list.host || len(p.query) != 0 {
+		return false
+	}
+	trimmed := strings.Trim(p.path, "/")
+	if trimmed == "" {
+		return false
+	}
+	segs := strings.Split(trimmed, "/")
+	if len(segs) != len(list.segs) {
+		return false
+	}
+	if segs[list.metaIdx] != "data" && segs[list.metaIdx] != "metadata" {
+		return false
+	}
+	for i := range list.segs {
+		if i == list.metaIdx {
+			continue
+		}
+		if segs[i] != list.segs[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // putFollows reports whether call names the resource read does: every call
-// to its URL, whatever its method, since any but a read may change it.
+// to its URL, whatever its method, since any but a read may change it, or
+// for a KV v2 LIST GET, any child or directory-level call under its directory.
 func putFollows(read, call *models.Mock) bool {
 	t, ok := putTarget(read)
 	c, cok := putTarget(call)
-	return ok && cok && t == c
+	if ok && cok && t == c {
+		return true
+	}
+	if list, lok := kvListOf(read); lok {
+		if _, _, _, child := kvListChildKey(list, call); child || kvListSameDir(list, call) {
+			return true
+		}
+	}
+	return false
 }
 
 // putAccess is what HTTP's own store reads of read, a GET (putReads), and
@@ -124,6 +272,52 @@ func putAccess(read *models.Mock, calls []*models.Mock, earlier []learn.Earlier,
 	target, _ := putTarget(read)
 	if read.Spec.HTTPResp == nil || read.Spec.HTTPResp.StatusCode != http.StatusOK {
 		return models.HTTPStoreAccess{}, false
+	}
+	if list, lok := kvListOf(read); lok {
+		a := models.HTTPStoreAccess{Written: make([]map[string]string, len(calls)), Read: map[string]string{}}
+		byRecKey := map[string]int{}
+		for i, c := range calls {
+			if putReadOnly(c) {
+				continue
+			}
+			keyLeaf, recKey, isData, child := kvListChildKey(list, c)
+			if !child {
+				// Non-read call to the directory itself clears tracked keys.
+				for k := range byRecKey {
+					a.Written[byRecKey[k]] = nil
+					delete(byRecKey, k)
+				}
+				continue
+			}
+			code := 0
+			if c.Spec.HTTPResp != nil {
+				code = c.Spec.HTTPResp.StatusCode
+			}
+			if code >= 400 && code < 500 {
+				continue
+			}
+			if c.Spec.HTTPReq.Method == http.MethodPut && isData && code >= 200 && code < 300 && sameLiveKVListDir(earlierOfMock(earlier, c.Name), live, list) {
+				if prev, had := byRecKey[recKey]; had {
+					a.Written[prev] = nil
+				}
+				a.Written[i] = map[string]string{keyLeaf: list.target}
+				byRecKey[recKey] = i
+				continue
+			}
+			if prev, had := byRecKey[recKey]; had {
+				a.Written[prev] = nil
+				delete(byRecKey, recKey)
+			}
+		}
+		if !storedAny(a.Written) {
+			return a, true
+		}
+		for _, l := range respLeaves(read.Spec.HTTPResp) {
+			if strings.HasPrefix(l.Path, "body.data.keys[") {
+				a.Read[l.Path] = list.target
+			}
+		}
+		return a, true
 	}
 	a := models.HTTPStoreAccess{Written: make([]map[string]string, len(calls)), Read: map[string]string{}}
 	stop := func(i int) {

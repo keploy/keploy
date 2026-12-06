@@ -829,7 +829,7 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 		reading = pinned
 		fileLogger := ys.Logger.With(zap.String("mock_file", reader.Path()))
 		for {
-			doc, readErr, decodeErr := nextDoc(reader, fileLogger, true)
+			doc, readErr, decodeErr := nextDocForPersist(reader, fileLogger, withNoise)
 			if errors.Is(readErr, io.EOF) {
 				return pinned, lock, nil
 			}
@@ -879,6 +879,9 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 			movedTo = rw.offset()
 		}
 		if doc.verbatim {
+			if doc.fastSkipped {
+				total++
+			}
 			// Copied as read (see fileDoc.verbatim).
 			return rw.copyDoc(doc)
 		}
@@ -887,16 +890,12 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 			total++
 			changed = record(mock) || changed
 		}
-		if !changed && provenswitch.On() {
-			// Under the proven switch a document the learn step changes
-			// nothing of is copied as the file holds it, so a hand edit
-			// inside it (a note, a changed value, its own layout) stays as
-			// the hand made it: keploy mock record keeps the hand edits of
-			// what it does not record anew, and the learn step of its full
-			// round must not undo them. (The comment lines a file starts
-			// with are its header, which every write of the file writes
-			// anew.) With the switch off every mock is written anew, as
-			// before.
+		if !changed {
+			// A document the write-back changes nothing of is copied as the
+			// file holds it in all modes, preserving hand edits and avoiding
+			// unnecessary re-encoding of unchanged mocks. (The comment lines
+			// a file starts with are its header, which every write of the file
+			// writes anew.)
 			return rw.copyDoc(doc)
 		}
 		for _, mock := range doc.mocks {

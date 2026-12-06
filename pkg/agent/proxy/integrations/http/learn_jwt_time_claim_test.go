@@ -705,7 +705,7 @@ func TestAHeaderClockRuleBarsClaimCheckByConstruction(t *testing.T) {
 	liveHdr := http.Header{"X-Api-Token": {movedTok}}
 
 	unbarred := strictKnown{n: strictNoise{timeForm: true}, clocks: clocks}
-	if diffs := unbarred.headerDiffs(rec, liveHdr, nil); len(diffs) != 0 {
+	if diffs := unbarred.headerDiffs(rec, liveHdr, nil, nil); len(diffs) != 0 {
 		t.Fatalf("unbarred header diffs %+v; want answered by learned claim times", diffs)
 	}
 
@@ -714,7 +714,7 @@ func TestAHeaderClockRuleBarsClaimCheckByConstruction(t *testing.T) {
 		clocks:   clocks,
 		declared: map[string]models.ClockOffset{"header.x-api-token": {Res: time.Second}},
 	}
-	diffs := barred.headerDiffs(rec, liveHdr, nil)
+	diffs := barred.headerDiffs(rec, liveHdr, nil, nil)
 	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-api-token" {
 		t.Fatalf("clock-barred header diffs %+v; want header.x-api-token refused", diffs)
 	}

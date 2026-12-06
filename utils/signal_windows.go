@@ -87,6 +87,7 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	o := execOptionsOf(opts)
 	// On Windows, commands are typically executed via 'cmd /C' or 'powershell -Command'
 	// to handle complex shell-like logic in 'userCmd'. 'cmd /C' is the most robust default.
+	// What starts is SysProcAttr.CmdLine below; these arguments are what is logged.
 	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
 
 	// Set the custom cancel function for the command
@@ -109,6 +110,9 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	// effect of Setpgid on Linux.
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+		// As the user typed it, not escaped again by os/exec
+		// (windowsCommandLine).
+		CmdLine: windowsCommandLine(userCmd, regularFileIn(cmd.Dir)),
 	}
 
 	// When in-memory compose content is provided, pipe it via stdin.

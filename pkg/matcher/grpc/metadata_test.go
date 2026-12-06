@@ -344,3 +344,67 @@ func TestMatch_MetadataNoiseNamesHeadersAsHTTPNoiseDoes(t *testing.T) {
 		t.Fatalf("a header entry that names x-trace-id on an HTTP answer did not on a gRPC one: %+v", res.HeadersResult)
 	}
 }
+
+func TestMatch_BinaryMetadata_CCoreTrueBinary(t *testing.T) {
+	noNoise := map[string]map[string][]string{}
+	rawA := []byte{0x01, 0x02, 0xab, 0xcd}
+	rawB := []byte{0xff, 0x00}
+	rawComma := []byte{0x08, 0x03, 0x12, 0x08, 'b', 'a', 'd', ' ', 'a', ',', ' ', 'b'}
+	rawASCII := []byte("abcd")
+
+	// Legacy local YAML recording containing C-core NUL-prefixed true-binary
+	// metadata matches replay's unpadded base64 across single, ASCII, embedded
+	// comma, repeated, and empty values.
+	tc := metaCase(
+		map[string]string{
+			"x-init-bin":  "\x00" + string(rawA),
+			"x-ascii-bin": "\x00" + string(rawASCII),
+			"x-empty-bin": "\x00",
+		},
+		map[string]string{
+			"x-tail-bin":              "\x00" + string(rawA) + ", \x00" + string(rawB),
+			"grpc-status-details-bin": "\x00" + string(rawComma),
+		},
+		nil,
+	)
+	actual := metaActual(
+		map[string]string{
+			"x-init-bin":  base64.RawStdEncoding.EncodeToString(rawA),
+			"x-ascii-bin": base64.RawStdEncoding.EncodeToString(rawASCII),
+			"x-empty-bin": "",
+		},
+		map[string]string{
+			"x-tail-bin":              base64.RawStdEncoding.EncodeToString(rawA) + ", " + base64.RawStdEncoding.EncodeToString(rawB),
+			"grpc-status-details-bin": base64.RawStdEncoding.EncodeToString(rawComma),
+		},
+	)
+	if pass, res := Match(tc, actual, noNoise, false, zap.NewNop(), false); !pass {
+		t.Fatalf("C-core true-binary recording failed to match base64 replay: headers=%+v trailers=%+v", res.HeadersResult, res.TrailerResult)
+	}
+
+	// Changing the live bytes must still fail.
+	wrong := metaActual(
+		map[string]string{
+			"x-init-bin":  base64.RawStdEncoding.EncodeToString([]byte{0x99}),
+			"x-ascii-bin": base64.RawStdEncoding.EncodeToString(rawASCII),
+			"x-empty-bin": "",
+		},
+		actual.Trailers.OrdinaryHeaders,
+	)
+	if pass, _ := Match(tc, wrong, noNoise, false, zap.NewNop(), false); pass {
+		t.Fatal("different live binary header matched C-core true-binary recording")
+	}
+
+	// AsClientReads normalizes NUL-prefixed true-binary trailers to unpadded base64.
+	got := AsClientReads(models.GrpcHeaders{OrdinaryHeaders: map[string]string{
+		"x-tail-bin":              "\x00" + string(rawA) + ", \x00" + string(rawB),
+		"grpc-status-details-bin": "\x00" + string(rawComma),
+	}})
+	wantTail := base64.RawStdEncoding.EncodeToString(rawA) + ", " + base64.RawStdEncoding.EncodeToString(rawB)
+	if got.OrdinaryHeaders["x-tail-bin"] != wantTail {
+		t.Fatalf("AsClientReads x-tail-bin = %q, want %q", got.OrdinaryHeaders["x-tail-bin"], wantTail)
+	}
+	if got.OrdinaryHeaders["grpc-status-details-bin"] != base64.RawStdEncoding.EncodeToString(rawComma) {
+		t.Fatalf("AsClientReads grpc-status-details-bin = %q, want %q", got.OrdinaryHeaders["grpc-status-details-bin"], base64.RawStdEncoding.EncodeToString(rawComma))
+	}
+}

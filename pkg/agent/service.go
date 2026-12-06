@@ -1051,6 +1051,22 @@ type ActiveWindowCloser interface {
 	CloseActiveTestWindow(testName string)
 }
 
+// AbsentPropagatedHeadersSetter is the optional extension implemented by
+// proxies whose mock manager holds the open test's absent propagated header
+// values (MockFilterParams.AbsentPropagatedHeaders). Every accepted filter call
+// replaces the active map (installing nil whenever a filter opens no test).
+type AbsentPropagatedHeadersSetter interface {
+	SetOpenTestAbsentPropagated(headers map[string]string)
+}
+
+// AbsentAgentHeadersSetter is the optional extension implemented by proxies
+// whose mock manager holds all three open-test absent agent-header excusal sets
+// (propagated, hop-minted, and key-only minted agent keys) and replaces them
+// atomically on every accepted filter call.
+type AbsentAgentHeadersSetter interface {
+	SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string)
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which
@@ -1511,6 +1527,13 @@ type TestWindowNoter interface {
 	CloseTestWindow(seq uint64)
 }
 
+// StartupPhaseEnder is an optional capability of a proxy: it is told that a
+// test began (the agent's scope begin), so that its startup line counts no
+// call of a test.
+type StartupPhaseEnder interface {
+	EndStartupPhase()
+}
+
 // ScopeStager is an optional Proxy capability: it stages the pool of a test
 // of keploy mock replay that its harness began (open) or ended (!open) without
 // a worker pid, with the proven switch off. Such a test is served the mocks
@@ -1564,6 +1587,17 @@ type UnfilteredRetainingWindowedProxy interface {
 	SetFilteredMocksWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time) error
 	OpenTestFilteredWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
 	CanRetainUnfiltered() bool
+}
+
+// MappingUnfilteredRetainingWindowedProxy is an optional extension of
+// UnfilteredRetainingWindowedProxy for mapping-mode (pass-2) replay. It retains
+// the already-staged unfiltered tier across tests and updates TestModeInfo.IsFiltered
+// only for names leaving or joining mockMapping in O(|prev|+|next|), avoiding
+// per-test LoadAll, whole-pool sorting, and unfiltered tree rebuilds.
+type MappingUnfilteredRetainingWindowedProxy interface {
+	UnfilteredRetainingWindowedProxy
+	SetFilteredMocksWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time) error
+	OpenTestFilteredWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time, given []models.VariableBinding) error
 }
 
 // ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods

@@ -353,7 +353,7 @@ func TestExportMockScopeEnv_HandsTheTokenOnlyToAMockRunner(t *testing.T) {
 	}
 
 	exportMockScopeEnv(zap.NewNop(), models.SetupOptions{MockMode: true, Mode: models.MODE_RECORD}, 16789)
-	require.Equal(t, "http://localhost:16789", os.Getenv("KEPLOY_MOCK_AGENT"))
+	require.Equal(t, "http://127.0.0.1:16789", os.Getenv("KEPLOY_MOCK_AGENT"))
 	require.Equal(t, token.Session(), os.Getenv(token.MockAgentTokenEnv),
 		"a mock-mode runner gets no credential, so every scope call it makes is a 401")
 }

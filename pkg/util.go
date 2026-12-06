@@ -394,6 +394,22 @@ type SimulationConfig struct {
 	// relaxing TLS verification globally. Default nil preserves the
 	// stdlib system-pool behaviour.
 	TLSConfig *tls.Config
+	// CleartextGRPCFallbackHost, when non-empty, names the single non-loopback
+	// host (hostname or IP literal, without port) for which SimulateGRPC may
+	// fall back to cleartext HTTP/2 when a call recorded with :scheme https
+	// receives a non-TLS answer (tls.RecordHeaderError). Loopback peers remain
+	// eligible without this opt-in; any other non-loopback peer fails closed.
+	CleartextGRPCFallbackHost string
+	// CleartextGRPCFallbackTarget, when non-empty, names a single exact
+	// non-loopback host:port (for example from --base-path http://host:port)
+	// for which SimulateGRPC may fall back to cleartext HTTP/2 on a non-TLS
+	// answer. Both host and port must match the dialed authority.
+	CleartextGRPCFallbackTarget string
+	// TLSVerifiedAddrs, when non-nil, tracks dialed peer addresses
+	// (conn.RemoteAddr().String()) whose TLS handshake already succeeded in
+	// this run. SimulateGRPC never falls back to cleartext for an address in
+	// this set.
+	TLSVerifiedAddrs *TLSVerifiedAddrSet
 	// AppPortReachability, when non-nil, is asked about a test request that
 	// was refused, reset or dropped before an answer: an address the app can
 	// never be reached at fails the test at once, saying why, instead of
@@ -909,6 +925,21 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// HTTP/1.1; a TLS one negotiating it.
 	if tc.HTTPReq.ProtoMajor == 2 {
 		useHTTP2(client, req.URL.Scheme, disableCompression)
+	}
+
+	if req.URL.Scheme == "https" && cfg.TLSVerifiedAddrs != nil {
+		// net/http hands a request its connection only once the TLS handshake
+		// on it has succeeded: a gRPC test of the run at the same address is
+		// never replayed in cleartext after that (SimulateGRPC).
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(got httptrace.GotConnInfo) {
+				if got.Conn != nil {
+					if addr := got.Conn.RemoteAddr(); addr != nil {
+						cfg.TLSVerifiedAddrs.Mark(addr.String())
+					}
+				}
+			},
+		}))
 	}
 
 	return &preparedHTTPRequest{
@@ -3739,6 +3770,48 @@ func WaitForPort(ctx context.Context, host string, port string, timeout time.Dur
 // privileges or a bad config.
 var ErrAgentNotReady = errors.New("keploy-agent did not become ready in time")
 
+type agentPortHeldSentinel struct{}
+
+func (*agentPortHeldSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": agent port holds or closes connections without answering healthy"
+}
+
+func (*agentPortHeldSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortHeld identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortHeldSentinel) AgentPortHeld() bool { return true }
+
+// ErrAgentPortHeld is the error of an agent watched at its URI whose port
+// accepts connections and holds or closes them without ever answering its
+// health check healthy (pkg/platform/http, agent_boot_watch.go). It wraps
+// ErrAgentNotReady so existing callers checking errors.Is(err,
+// ErrAgentNotReady) continue to match, while callers whose agent starts
+// asynchronously (such as a sidecar behind init containers) can distinguish a
+// bound but unresponsive port from one where nothing takes a connection yet.
+var ErrAgentPortHeld error = &agentPortHeldSentinel{}
+
+type agentPortUnopenedSentinel struct{}
+
+func (*agentPortUnopenedSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": nothing takes a connection on the agent port yet"
+}
+
+func (*agentPortUnopenedSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortUnopened identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortUnopenedSentinel) AgentPortUnopened() bool { return true }
+
+// ErrAgentPortUnopened is the error of an agent watched at its URI where
+// nothing ever took a connection during the watch window (pkg/platform/http,
+// agent_boot_watch.go). It wraps ErrAgentNotReady so existing callers checking
+// errors.Is(err, ErrAgentNotReady) continue to match, while callers waiting on
+// an asynchronously started agent (such as a sidecar behind init containers or
+// an image pull) can recognize the never-connected verdict by type rather than
+// matching error text.
+var ErrAgentPortUnopened error = &agentPortUnopenedSentinel{}
+
 // AgentStartWatcher is implemented by an instrumentation that can watch the
 // start of the agent it set up (pkg/platform/http's AgentClient): a wait for an
 // agent it did not start itself (docker compose starts it as a service of the
@@ -4202,6 +4275,20 @@ func AgentDidNotSay(agent, what string) string {
 // request is taken for one the agent did not read.
 type TestCaseFilterSender interface {
 	SendTestCaseFilter(ctx context.Context, params models.MockFilterParams) (requestRead bool, err error)
+}
+
+// FilterAck reports per-call response acknowledgements from an agent's
+// /updatemockparams response headers.
+type FilterAck struct {
+	TestRequestRead         bool
+	AbsentPropagatedApplied bool
+}
+
+// FilterAckSender is an optional extension of the instrumentation a replay
+// talks to the agent through: SendFilterWithAck sends params as
+// UpdateMockParams does and returns the per-call response acknowledgements.
+type FilterAckSender interface {
+	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
 }
 
 // BackgroundRulesReader is an optional extension of the instrumentation a

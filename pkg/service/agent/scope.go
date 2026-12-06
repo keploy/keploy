@@ -292,6 +292,9 @@ func (a *Agent) openWindow(name string, pid int, at time.Time) {
 		delete(a.openProc, k)
 	}
 	a.scopeMu.Unlock()
+	if e, ok := a.Proxy.(coreAgent.StartupPhaseEnder); ok {
+		e.EndStartupPhase()
+	}
 }
 
 // failLostScope records failed a test that held the run's clock and whose

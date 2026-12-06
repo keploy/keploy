@@ -214,6 +214,13 @@ type MockEntry struct {
 // switch. Every other set keeps today's rules (the compatibility audit's B3).
 const RecordedWithS12Routing = "s12-routing"
 
+// RecordedWithRealClock is the Mapping.RecordedWith mark of a test set
+// captured while the test process ran on the real wall clock rather than
+// frozen time (for example, non-Go test runtimes on Windows). Readers and
+// replay paths use it to surface real-clock recording metadata and avoid
+// treating unfrozen test processes as clock-freeze failures.
+const RecordedWithRealClock = "real-clock"
+
 // MappingDoc is mappings.yaml's document, Mapping, by the name the proven-routing
 // contract gives it (MappingDoc.RecordedWith).
 type MappingDoc = Mapping
@@ -367,10 +374,12 @@ type Mapping struct {
 	// a mock no test lists.
 	Shared []MockEntry `json:"shared,omitempty" yaml:"shared,omitempty" bson:"shared,omitempty"`
 	// RecordedWith names, set-wide, what keploy record recorded the set with
-	// that changes how it is served: RecordedWithS12Routing for a set a
-	// proven-routing record wrote (routed at record, its background served by the background rules).
-	// keploy record writes it under the proven switch. Read and kept by each
-	// rewrite of mappings.yaml, whatever the switch, and by a writer that
+	// that changes how it is served or reported: RecordedWithS12Routing for a
+	// set a proven-routing record wrote (routed at record, its background
+	// served by the background rules), and RecordedWithRealClock for a set
+	// captured while the test process ran on the real clock rather than frozen
+	// time. keploy record writes it under the proven switch. Read and kept by
+	// each rewrite of mappings.yaml, whatever the switch, and by a writer that
 	// names none; omitted when empty, so a file without it is written as
 	// before. Only its use is under the switch.
 	RecordedWith []string `json:"recordedWith,omitempty" yaml:"recordedWith,omitempty" bson:"recorded_with,omitempty"`
@@ -381,6 +390,52 @@ type Mapping struct {
 	// set recorded with none. Read and kept by each rewrite, whatever the
 	// switch.
 	Rules string `json:"rules,omitempty" yaml:"rules,omitempty" bson:"rules,omitempty"`
+	// PropagatedHeaderStamp records whether the record-time propagated-header
+	// stamper completed for this set. Omitted when unstamped so pre-feature
+	// mappings files round-trip unchanged and older readers ignore it.
+	PropagatedHeaderStamp *PropagatedHeaderStamp `json:"propagatedHeaderStamp,omitempty" yaml:"propagatedHeaderStamp,omitempty" bson:"propagated_header_stamp,omitempty"`
+}
+
+// MetadataPropagatedHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers that
+// matched an owner test's incoming request header value at record time.
+// Keys only; zero values are stored.
+const MetadataPropagatedHeaders = "propagated_headers"
+
+// MetadataHopMintedHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers whose
+// recorded value matched the owner test's recorded response header value
+// (e.g. a routing header minted on this hop). Keys only; zero values are stored.
+const MetadataHopMintedHeaders = "hop_minted_headers"
+
+// MetadataUniversalAgentHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers stamped
+// at record time as present on every recorded outgoing HTTP/HTTP2 call of the
+// pod while the agent ran. Keys only; zero values are stored.
+const MetadataUniversalAgentHeaders = "universal_agent_headers"
+
+// PropagatedHeaderStampStatusStamped is the PropagatedHeaderStamp.Status value
+// written when the post-record propagated-header stamper finishes cleanly.
+const PropagatedHeaderStampStatusStamped = "stamped"
+
+// PropagatedHeaderStamp is the per-set stamp marker written into Mapping when
+// the post-record propagated-header stamper completes. StampedAt is RFC3339
+// text so JSON, YAML, BSON, and SQL round-trips stay lossless across repos.
+type PropagatedHeaderStamp struct {
+	Status                string   `json:"status,omitempty" yaml:"status,omitempty" bson:"status,omitempty"`
+	StampedAt             string   `json:"stampedAt,omitempty" yaml:"stampedAt,omitempty" bson:"stamped_at,omitempty"`
+	MarkedMocks           int      `json:"markedMocks,omitempty" yaml:"markedMocks,omitempty" bson:"marked_mocks,omitempty"`
+	UniversalAgentHeaders []string `json:"universalAgentHeaders,omitempty" yaml:"universalAgentHeaders,omitempty" bson:"universal_agent_headers,omitempty"`
+}
+
+// Clone returns a deep copy of s, or nil when s is nil.
+func (s *PropagatedHeaderStamp) Clone() *PropagatedHeaderStamp {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.UniversalAgentHeaders = slices.Clone(s.UniversalAgentHeaders)
+	return &cp
 }
 
 // Group is the concurrency group id names, nil when there is none.
