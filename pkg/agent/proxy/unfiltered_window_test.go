@@ -1740,3 +1740,167 @@ func TestUnfilteredWindow_TimestampEdgeCases_PinKindGiantDNSWalkAndAdmitPreSet(t
 		}
 	})
 }
+
+func TestUnfilteredWindow_TimestampLifetimeRestoreAndStrictFlag(t *testing.T) {
+	first := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("LifetimeRestoredOnTimestampToMappedSlide", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		// Underived type:config mock starts with LifetimePerTest on disk;
+		// timestamp mode stamps LifetimeSession (ruleTaggedConfig). Sliding to
+		// mapped mode must restore its original LifetimePerTest rather than
+		// leaking the rewritten Lifetime.
+		taggedCfg := &models.Mock{
+			Name: "cfg-orig-pt",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "config"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/cfg"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+				ReqTimestampMock: first.Add(10 * time.Second),
+				ResTimestampMock: first.Add(11 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}
+		if err := disk.Add(taggedCfg); err != nil {
+			t.Fatalf("disk.Add(taggedCfg): %v", err)
+		}
+		// Add filler so window engages cleanly.
+		for i := 0; i < 10; i++ {
+			ts := first.Add(time.Duration(20+i) * time.Second)
+			if err := disk.Add(&models.Mock{
+				Name: fmt.Sprintf("fill-%02d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/f/%d", i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(100 * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			}); err != nil {
+				t.Fatalf("disk.Add(fill): %v", err)
+			}
+		}
+
+		win, err := NewUnfilteredWindow(disk, 256<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+
+		// Timestamp-mode test: cfg-orig-pt must be stamped LifetimeSession.
+		mm.SetMocksWithWindow(nil, nil, first.Add(5*time.Second), first.Add(15*time.Second))
+		gotTS, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks (timestamp): %v", err)
+		}
+		found := false
+		for _, m := range gotTS {
+			if m.Name == "cfg-orig-pt" {
+				found = true
+				if m.TestModeInfo.Lifetime != models.LifetimeSession || m.TestModeInfo.IsFiltered {
+					t.Fatalf("timestamp mode: got Lifetime=%v IsFiltered=%v, want Session/false",
+						m.TestModeInfo.Lifetime, m.TestModeInfo.IsFiltered)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("cfg-orig-pt missing in timestamp mode")
+		}
+
+		// Slide to mapped mode: original LifetimePerTest must be restored.
+		mm.SetFilteredMocksWithMappingWindow(nil, []string{"cfg-orig-pt"}, first.Add(5*time.Second), first.Add(15*time.Second))
+		gotMap, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks (mapped): %v", err)
+		}
+		found = false
+		for _, m := range gotMap {
+			if m.Name == "cfg-orig-pt" {
+				found = true
+				if m.TestModeInfo.Lifetime != models.LifetimePerTest || !m.TestModeInfo.IsFiltered {
+					t.Fatalf("mapped mode after timestamp: got Lifetime=%v IsFiltered=%v, want PerTest/true",
+						m.TestModeInfo.Lifetime, m.TestModeInfo.IsFiltered)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("cfg-orig-pt missing after slide to mapped mode")
+		}
+	})
+
+	t.Run("SetTimestampStrictControlsOutOfWindowUnstatedMock", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+
+		// Unstated per-test mock recorded outside [first+10s, first+20s].
+		outMock := &models.Mock{
+			Name: "unstated-out",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/out"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "ok"},
+				ReqTimestampMock: first.Add(50 * time.Second),
+				ResTimestampMock: first.Add(51 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}
+		if err := disk.Add(outMock); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+
+		win, err := NewUnfilteredWindow(disk, 256<<10, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetUnfilteredWindow(win)
+
+		// Lax (tsStrict=false): unstated out-of-window mock is promoted (included, IsFiltered=false).
+		win.SetTimestampStrict(false)
+		mm.SetMocksWithWindow(nil, nil, first.Add(10*time.Second), first.Add(20*time.Second))
+		gotLax, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks (lax): %v", err)
+		}
+		hasOut := false
+		for _, m := range gotLax {
+			if m.Name == "unstated-out" {
+				hasOut = true
+			}
+		}
+		if !hasOut {
+			t.Fatal("tsStrict=false: expected unstated-out promoted into unfiltered mocks")
+		}
+
+		// Flip to strict (tsStrict=true) on the SAME window bounds: must trigger
+		// restamp and drop unstated-out (ruleOutOfWindow).
+		win.SetTimestampStrict(true)
+		mm.SetMocksWithWindow(nil, nil, first.Add(10*time.Second), first.Add(20*time.Second))
+		gotStrict, err := mm.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks (strict): %v", err)
+		}
+		for _, m := range gotStrict {
+			if m.Name == "unstated-out" {
+				t.Fatal("tsStrict=true: expected unstated-out dropped by ruleOutOfWindow")
+			}
+		}
+	})
+}

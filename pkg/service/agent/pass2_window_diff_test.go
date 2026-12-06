@@ -689,7 +689,7 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 	first := base.Add(10 * time.Second)
 	const q = "SELECT v FROM giant_ts WHERE x = 1"
 
-	runArm := func(t *testing.T, mode, winEnv, budgetEnv string) (bool, string, bool) {
+	runArm := func(t *testing.T, mode, winEnv, budgetEnv string) (bool, string, bool, int) {
 		t.Helper()
 		t.Setenv(provenswitch.Env, mode)
 		t.Setenv(proxyPkg.EnvMockWindow, winEnv)
@@ -707,7 +707,7 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 		for j := 0; j < total; j++ {
 			ts := first.Add(time.Duration(j) * 10 * time.Second)
 			name := fmt.Sprintf("gmy-%04d", j)
-			mk := diffTestMySQLMock(name, q, ts, models.Lifetime(0), 0)
+			mk := diffTestMySQLMock(name, q, ts, models.LifetimeSession, 0)
 			if j == total-1 {
 				mk.Name = "gmy-4199-untimed"
 				mk.Spec.MySQLResponses[0].PacketBundle.Message.(*mysql.OKPacket).Info = mk.Name
@@ -731,22 +731,30 @@ func TestPass2Window_GiantMySQLTimestampModeOrder(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("test stage: %v", err)
 		}
-		winActive := p.mm.ActiveUnfilteredWindow() != nil
+		win := p.mm.ActiveUnfilteredWindow()
+		winActive := win != nil
+		var residentCount int
+		if win != nil {
+			residentCount = win.Stats().ResidentMocks
+		}
 		conn := openDiffMySQLConn(t, p.mm)
 		defer conn.close()
 		ok, name, _ := conn.query(q)
-		return ok, name, winActive
+		return ok, name, winActive, residentCount
 	}
 
 	for _, mode := range []string{"", "1"} {
 		t.Run(fmt.Sprintf("PROVEN=%s", mode), func(t *testing.T) {
-			offOK, offName, offWin := runArm(t, mode, "off", "")
-			winOK, winName, winActive := runArm(t, mode, "", "1MiB")
+			offOK, offName, offWin, _ := runArm(t, mode, "off", "")
+			winOK, winName, winActive, winRes := runArm(t, mode, "", "1MiB")
 			if offWin {
 				t.Fatal("window unexpectedly active with KEPLOY_MOCK_WINDOW=off")
 			}
 			if !winActive {
 				t.Fatal("expected Pass-2 window active under 1MiB budget")
+			}
+			if winRes <= 100 {
+				t.Fatalf("expected non-trivial resident timed mocks in giant MySQL cohort, got ResidentMocks=%d", winRes)
 			}
 			if !offOK || !winOK || offName != "gmy-4199-untimed" || winName != offName {
 				t.Fatalf("giant MySQL timestamp order mismatch: off=(%v,%q) win=(%v,%q)", offOK, offName, winOK, winName)

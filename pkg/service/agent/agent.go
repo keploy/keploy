@@ -3345,6 +3345,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 				return nil, nil, stageRetainPlan{}, wErr
 			}
 			win.SetReplaced(replaced)
+			win.SetTimestampStrict(agentStrict)
 			if err := ws.SetUnfilteredWindow(win); err != nil {
 				utils.LogError(a.logger, err, "failed to install Pass-2 unfiltered mock window on proxy")
 				return nil, nil, stageRetainPlan{}, err
@@ -3352,6 +3353,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			a.setPass2Window(storageID, keptGen, unfLoadGen, win)
 		} else {
 			win.SetReplaced(replaced)
+			win.SetTimestampStrict(agentStrict)
 		}
 		if !params.AfterTime.Equal(models.BaseTime) {
 			retainUnfiltered = true

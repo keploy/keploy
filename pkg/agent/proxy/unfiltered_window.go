@@ -31,6 +31,7 @@ type windowResidentRec struct {
 	kind            models.Kind
 	key             models.TestModeInfo
 	preSetSortOrder int64
+	origLifetime    models.Lifetime
 	estBytes        int64
 	isPinned        bool
 }
@@ -112,6 +113,8 @@ type UnfilteredWindow struct {
 	tsStart          time.Time
 	tsEnd            time.Time
 	tsFirstStart     time.Time
+	tsStrict         bool
+	stagedTsStrict   bool
 	mappedIdxs       map[uint32]struct{}
 	floorLo, floorHi int
 	bandLo, bandHi   int
@@ -312,6 +315,17 @@ func (w *UnfilteredWindow) warnOverrunLocked(reason string) {
 	}
 }
 
+// SetTimestampStrict sets the agentStrict flag forwarded to
+// pkg.StampConfigMockForTimestampWindow during timestamp-mode staging.
+func (w *UnfilteredWindow) SetTimestampStrict(strict bool) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.tsStrict = strict
+	w.mu.Unlock()
+}
+
 // stampKeyAndFilterLocked applies staging StagedSet, IsFiltered, Lifetime,
 // canonical SortOrder, and ID to mk according to the active mapping or
 // timestamp mode. In mapping mode, untouched mocks receive SortOrder = g+1.
@@ -320,7 +334,7 @@ func (w *UnfilteredWindow) warnOverrunLocked(reason string) {
 // SortOrder = g-N (in [-N, -1], sorting strictly ahead of unfiltered mocks in
 // chronological GlobalIdx order), unfiltered-partition mocks receive
 // SortOrder = g+1 (in [1, N]), and excluded mocks return false.
-func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx int, preSetSort int64, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time) bool {
+func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx int, preSetSort int64, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time, tsStrict bool) bool {
 	if mk == nil {
 		return false
 	}
@@ -330,7 +344,7 @@ func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx in
 		mk.TestModeInfo.IsFiltered = mapping[mk.Name]
 	} else {
 		var include bool
-		include, filteredPartition = pkg.StampConfigMockForTimestampWindow(w.logger, mk, tsStart, tsEnd, false, tsFirstStart)
+		include, filteredPartition = pkg.StampConfigMockForTimestampWindow(w.logger, mk, tsStart, tsEnd, tsStrict, tsFirstStart)
 		if !include {
 			return false
 		}
@@ -349,31 +363,34 @@ func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx in
 // stampAdmittedMockLocked applies every required staging stamp to a freshly
 // decoded IndexedMock: StagedSet, IsFiltered (according to mapping or
 // timestamp mode), canonical SortOrder and ID, per-test overlay (applied
-// strictly AFTER IsFiltered), and MarkPooled. Returns (mock, preSetSort, include).
-func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time, applyOverlay bool) (*models.Mock, int64, bool) {
+// strictly AFTER IsFiltered), and MarkPooled. Returns (mock, preSetSort,
+// origLifetime, include) where origLifetime is mk's Lifetime before any
+// timestamp-mode rewrite so later slides restamp cleanly.
+func (w *UnfilteredWindow) stampAdmittedMockLocked(im IndexedMock, setGen uint64, applyMapping bool, mapping map[string]bool, tsStart, tsEnd, tsFirstStart time.Time, tsStrict bool, applyOverlay bool) (*models.Mock, int64, models.Lifetime, bool) {
 	mk := im.Mock
 	if mk == nil {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	if w.replacedNames[mk.Name] {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	preSetSort := mk.TestModeInfo.SortOrder
+	origLifetime := mk.TestModeInfo.Lifetime
 	if applyOverlay {
 		if ov, ok := w.overlay[mk.Name]; ok {
 			if ov.deleted {
-				return nil, 0, false
+				return nil, 0, 0, false
 			}
 			if ov.postServe != nil {
-				return ov.postServe, preSetSort, true
+				return ov.postServe, preSetSort, origLifetime, true
 			}
 		}
 	}
-	if !w.stampKeyAndFilterLocked(mk, im.GlobalIdx, preSetSort, setGen, applyMapping, mapping, tsStart, tsEnd, tsFirstStart) {
-		return nil, 0, false
+	if !w.stampKeyAndFilterLocked(mk, im.GlobalIdx, preSetSort, setGen, applyMapping, mapping, tsStart, tsEnd, tsFirstStart, tsStrict) {
+		return nil, 0, 0, false
 	}
 	mk.MarkPooled()
-	return mk, preSetSort, true
+	return mk, preSetSort, origLifetime, true
 }
 
 // computeBandLocked expands [floorLo, floorHi) symmetrically within
@@ -495,6 +512,8 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 	w.tsStart = start
 	w.tsEnd = end
 	w.tsFirstStart = firstStart
+	tsStrict := w.tsStrict
+	w.stagedTsStrict = tsStrict
 	w.admitOrder = nil
 	w.completeKeys = make(map[string]struct{})
 	w.giantKeys = make(map[string]struct{})
@@ -565,7 +584,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 				return
 			}
 		}
-		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
+		mk, preSetSort, origLifetime, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict, false)
 		if !ok {
 			return
 		}
@@ -578,6 +597,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			kind:            mk.Kind,
 			key:             mk.TestModeInfo,
 			preSetSortOrder: preSetSort,
+			origLifetime:    origLifetime,
 			estBytes:        est,
 			isPinned:        isPinned,
 		}
@@ -699,8 +719,10 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	prevTsStart := w.tsStart
 	prevTsEnd := w.tsEnd
 	prevTsFirstStart := w.tsFirstStart
-	needFullRestamp := !applyMapping || !prevApplyMapping
-	if !applyMapping && !prevApplyMapping &&
+	prevTsStrict := w.stagedTsStrict
+	tsStrict := w.tsStrict
+	needFullRestamp := !applyMapping || !prevApplyMapping || prevTsStrict != tsStrict
+	if !applyMapping && !prevApplyMapping && prevTsStrict == tsStrict &&
 		start.Equal(prevTsStart) && end.Equal(prevTsEnd) && firstStart.Equal(prevTsFirstStart) {
 		needFullRestamp = false
 	}
@@ -958,7 +980,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		if !alive {
 			continue
 		}
-		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
+		mk, preSetSort, origLifetime, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict, false)
 		if !ok {
 			// Mock is excluded under the new window or replacement set; remove
 			// its old resident entry cleanly rather than leaving dirty state.
@@ -992,6 +1014,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		w.residentBytes += estimateDecodedMockBytes(mk) - oldRec.estBytes
 		oldRec.key = mk.TestModeInfo
 		oldRec.preSetSortOrder = preSetSort
+		oldRec.origLifetime = origLifetime
 		oldRec.estBytes = estimateDecodedMockBytes(mk)
 		w.resident[ug] = oldRec
 		touched[mk.Kind] = struct{}{}
@@ -1053,7 +1076,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				continue
 			}
 		}
-		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, false)
+		mk, preSetSort, origLifetime, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict, false)
 		if !ok {
 			continue
 		}
@@ -1065,6 +1088,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			kind:            mk.Kind,
 			key:             mk.TestModeInfo,
 			preSetSortOrder: preSetSort,
+			origLifetime:    origLifetime,
 			estBytes:        est,
 			isPinned:        isPin,
 		}
@@ -1090,6 +1114,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	w.tsStart = start
 	w.tsEnd = end
 	w.tsFirstStart = firstStart
+	w.stagedTsStrict = tsStrict
 	w.mappedIdxs = newMappedIdxs
 	w.floorLo, w.floorHi = newFloorLo, newFloorHi
 	w.bandLo, w.bandHi = newBandLo, newBandHi
@@ -1138,7 +1163,8 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 				continue
 			}
 			next := cur.ShallowCopy()
-			include := w.stampKeyAndFilterLocked(next, int(g), rec.preSetSortOrder, setGen, applyMapping, newMapping, start, end, firstStart)
+			next.TestModeInfo.Lifetime = rec.origLifetime
+			include := w.stampKeyAndFilterLocked(next, int(g), rec.preSetSortOrder, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict)
 			if !include {
 				delete(w.resident, g)
 				if curG, okName := w.residentByName[rec.name]; okName && curG == g {
@@ -1359,7 +1385,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		return nil
 	}
 	applyMapping := w.applyMapping
-	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
 	var newEntries []treeBatchEntry
 	var newDNS []*models.Mock
 	var readThroughOut []readThroughStaged
@@ -1379,7 +1405,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 				continue
 			}
 		}
-		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, true)
+		mk, preSetSort, origLifetime, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, tsStrict, true)
 		if !ok {
 			continue
 		}
@@ -1391,6 +1417,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			kind:            mk.Kind,
 			key:             mk.TestModeInfo,
 			preSetSortOrder: preSetSort,
+			origLifetime:    origLifetime,
 			estBytes:        est,
 			isPinned:        isPin,
 		}
@@ -1513,7 +1540,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 		}
 	}
 	applyMapping := w.applyMapping
-	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
 	var mappingCopy map[string]bool
 	if applyMapping {
 		mappingCopy = make(map[string]bool, len(w.currentMapping))
@@ -1542,7 +1569,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
 					continue
 				}
-				mk, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, true)
+				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
 				if !ok {
 					continue
 				}
@@ -1594,6 +1621,10 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
 		return nil
 	}
+	origLifetime := mk.TestModeInfo.Lifetime
+	if raw, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && raw != nil {
+		origLifetime = raw.TestModeInfo.Lifetime
+	}
 	ug := uint32(g)
 	w.mu.Lock()
 	if _, already := w.resident[ug]; already {
@@ -1609,6 +1640,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		kind:            mk.Kind,
 		key:             mk.TestModeInfo,
 		preSetSortOrder: meta.PreSetSortOrder,
+		origLifetime:    origLifetime,
 		estBytes:        est,
 		isPinned:        isPin,
 	}
@@ -1706,7 +1738,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	}
 	w.pinnedKinds[kind] = true
 	applyMapping := w.applyMapping
-	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
 	var newEntries []treeBatchEntry
 	var newDNS []*models.Mock
 	for _, im := range allKind {
@@ -1721,7 +1753,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 			}
 			continue
 		}
-		mk, preSetSort, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, true)
+		mk, preSetSort, origLifetime, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, w.currentMapping, tsStart, tsEnd, tsFirstStart, tsStrict, true)
 		if !ok {
 			continue
 		}
@@ -1732,6 +1764,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 			kind:            mk.Kind,
 			key:             mk.TestModeInfo,
 			preSetSortOrder: preSetSort,
+			origLifetime:    origLifetime,
 			estBytes:        est,
 			isPinned:        true,
 		}
@@ -1930,7 +1963,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		}
 	}
 	applyMapping := w.applyMapping
-	tsStart, tsEnd, tsFirstStart := w.tsStart, w.tsEnd, w.tsFirstStart
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
 	var mappingCopy map[string]bool
 	if applyMapping {
 		mappingCopy = make(map[string]bool, len(w.currentMapping))
@@ -2182,7 +2215,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 			if mk == nil {
 				continue
 			}
-			if !w.stampKeyAndFilterLocked(mk, meta.GlobalIdx, meta.PreSetSortOrder, setGen, false, nil, tsStart, tsEnd, tsFirstStart) {
+			if !w.stampKeyAndFilterLocked(mk, meta.GlobalIdx, meta.PreSetSortOrder, setGen, false, nil, tsStart, tsEnd, tsFirstStart, tsStrict) {
 				continue
 			}
 			if mk.TestModeInfo.SortOrder >= 0 {
@@ -2274,7 +2307,7 @@ func (w *UnfilteredWindow) walkMergedUnfiltered(
 		if mk == nil {
 			continue
 		}
-		if !w.stampKeyAndFilterLocked(mk, curMeta.GlobalIdx, curMeta.PreSetSortOrder, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart) {
+		if !w.stampKeyAndFilterLocked(mk, curMeta.GlobalIdx, curMeta.PreSetSortOrder, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict) {
 			continue
 		}
 		if !applyMapping && !usePreSet && mk.TestModeInfo.SortOrder < 0 {
