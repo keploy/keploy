@@ -149,10 +149,11 @@ type FakeConn struct {
 	// reader): the reader's next byte does not start a chunk
 	// (AtChunkBoundary). In the same padding.
 	partial bool
-	// closed sits in the same 8-byte word as waiting..partial so first and
-	// lastReadSeq pack into a single 8-byte word, leaving room for watermark
-	// without growing FakeConn past 312 bytes.
+	// closed and hasOnChunk sit in the same 8-byte word as waiting..partial so
+	// first and lastReadSeq pack into a single 8-byte word, leaving room for
+	// watermark without growing FakeConn past 312 bytes.
 	closed          atomic.Bool
+	hasOnChunk      atomic.Bool
 	lastReadNano    atomic.Int64
 	lastWrittenNano atomic.Int64
 	// heldNano is HoldFrom's: the capture time (ReadAt, UnixNano) of the
@@ -385,6 +386,7 @@ func (f *FakeConn) next(stop <-chan struct{}) error {
 		report, run := f.startLocked(c)
 		f.mu.Unlock()
 		report(run)
+		f.notifyChunk(c)
 	}
 }
 
@@ -1047,6 +1049,43 @@ type fakeConnAux struct {
 	capturedThrough   int64
 	watermarkCh       chan struct{}
 	pastFn            func(time.Time) (bool, <-chan struct{})
+	onChunk           func(Chunk)
+}
+
+// OnChunk installs a callback invoked once on the reader goroutine for each
+// chunk pulled off the underlying stream channel, in arrival order, with its
+// full metadata (Dir, ConnSeq, SeqNo, Bytes). Pass nil to clear it. Stored
+// behind aux so FakeConn stays within its 312-byte size budget. Nil-safe.
+func (f *FakeConn) OnChunk(fn func(Chunk)) {
+	if f == nil {
+		return
+	}
+	f.deadlineMu.Lock()
+	if fn == nil {
+		if f.aux != nil {
+			f.aux.onChunk = nil
+		}
+		f.hasOnChunk.Store(false)
+	} else {
+		f.ensureAuxLocked().onChunk = fn
+		f.hasOnChunk.Store(true)
+	}
+	f.deadlineMu.Unlock()
+}
+
+func (f *FakeConn) notifyChunk(c Chunk) {
+	if !f.hasOnChunk.Load() {
+		return
+	}
+	f.deadlineMu.Lock()
+	var fn func(Chunk)
+	if f.aux != nil {
+		fn = f.aux.onChunk
+	}
+	f.deadlineMu.Unlock()
+	if fn != nil {
+		fn(c)
+	}
 }
 
 func (f *FakeConn) ensureAuxLocked() *fakeConnAux {
