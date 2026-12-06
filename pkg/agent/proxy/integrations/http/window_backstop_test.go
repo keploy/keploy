@@ -1064,16 +1064,16 @@ func (windowEnvRewriteMatcher) MatchJSONBody([]byte, []byte, []models.EnvRewrite
 // integrated with Pass-2 mock windowing:
 //  1. isExpectContinueRefused mocks stay permanently pinned so
 //     hasExpectContinueRefusedHTTPMocks sees them before matchCascade.
-//  2. envrewrite.Active(ctx) auto-pins models.HTTP so rewritten paths match
-//     off-heap recorded mocks identically to unlimited.
+//  2. envrewrite.Active(ctx) streams off-heap HTTP chunks without pinning
+//     models.HTTP resident so rewritten paths match identically to unlimited.
 //  3. Giant HTTP cohorts record excused absent propagated headers on winning
 //     strict (KEPLOY_PROVEN=1) and lax (KEPLOY_PROVEN="") claims.
-//  4. expectContinueRefusedOnly hitting a giant accepted cohort auto-pins
-//     models.HTTP so refusedOrderPool sees earlier accepted mocks and preempts.
+//  4. expectContinueRefusedOnly hitting a giant accepted cohort streams
+//     earlier off-heap accepted mocks without pinning models.HTTP resident.
 func TestHTTPWindow_MainSemantics(t *testing.T) {
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 
-	buildPair := func(t *testing.T, pool []*models.Mock, winStart, winEnd time.Time, budget int64) (*proxy.MockManager, *proxy.MockManager) {
+	buildPair := func(t *testing.T, pool []*models.Mock, winStart, winEnd time.Time, budget int64) (*proxy.MockManager, *proxy.MockManager, *proxy.UnfilteredWindow) {
 		t.Helper()
 		unlimPool := make([]*models.Mock, len(pool))
 		for i, m := range pool {
@@ -1107,7 +1107,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 		winMM.SetUnfilteredWindow(win)
 		winMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
 		winMM.SetFilteredMocksWithMappingWindow(nil, nil, winStart, winEnd)
-		return unlim, winMM
+		return unlim, winMM, win
 	}
 
 	t.Run("ExpectContinueRefusedPinned", func(t *testing.T) {
@@ -1126,7 +1126,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				}
 				pool = append(pool, refused)
 
-				uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
+				uMM, wMM, _ := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
 				if !httpparser.HasExpectContinueRefusedForWindowTest(uMM) {
 					t.Fatal("baseline failed to detect Expect: 100-continue refused mock")
 				}
@@ -1149,7 +1149,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("EnvRewriteAutoPins", func(t *testing.T) {
+	t.Run("EnvRewriteStreamsWithoutPin", func(t *testing.T) {
 		t.Cleanup(func() { envrewrite.Register(nil, nil) })
 		envrewrite.Register(windowEnvRewriteMatcher{}, nil)
 
@@ -1159,12 +1159,12 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				rec := makeHTTPWindowMock("env-prod-item", "GET", "http://api.internal/tenant-prod/catalog", `{"items":[1]}`, base.Add(time.Hour))
 				pool := make([]*models.Mock, 0, 81)
 				for i := 0; i < 80; i++ {
-					pad := makeHTTPWindowMock(fmt.Sprintf("pad-env-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-env/%d", i), strings.Repeat("x", 1024), base.Add(time.Duration(i)*time.Millisecond))
+					pad := makeHTTPWindowMock(fmt.Sprintf("pad-env-%03d", i), "GET", fmt.Sprintf("http://api.internal/pad-env/%d", i), strings.Repeat("x", 1024), base.Add(30*time.Minute+time.Duration(i)*time.Millisecond))
 					pool = append(pool, pad)
 				}
 				pool = append(pool, rec)
 
-				uMM, wMM := buildPair(t, pool, base, base.Add(time.Minute), 16<<10)
+				uMM, wMM, win := buildPair(t, pool, base, base.Add(time.Second), 16<<10)
 				rwCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
 					{Key: "TENANT_ENV", Recorded: "tenant-prod", Replayed: "tenant-replay"},
 				})
@@ -1173,6 +1173,12 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rwCtx, "GET", "http://api.internal/tenant-replay/catalog", hdrs, nil, wMM, wMM, nil, false, false)
 				if uErr != nil || wErr != nil || !uOk || !wOk || uStub.Name != "env-prod-item" || wStub.Name != "env-prod-item" {
 					t.Fatalf("envrewrite match mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+				}
+				if !integrations.WindowKindActive(wMM, models.HTTP) {
+					t.Fatalf("envrewrite must keep HTTP window active (not pinned)")
+				}
+				if win.Stats().ResidentMocks >= win.Stats().TotalMocks {
+					t.Fatalf("envrewrite unexpectedly pinned full pool: resident=%d total=%d", win.Stats().ResidentMocks, win.Stats().TotalMocks)
 				}
 			})
 		}
@@ -1193,7 +1199,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 					}
 					pool[i] = m
 				}
-				uMM, wMM := buildPair(t, pool, base, base.Add(10*time.Millisecond), 64<<10)
+				uMM, wMM, _ := buildPair(t, pool, base, base.Add(10*time.Millisecond), 64<<10)
 				prop := map[string]string{"X-Trace-Prop": "trace-val-4199"}
 				uMM.SetOpenTestAbsentPropagated(prop)
 				wMM.SetOpenTestAbsentPropagated(prop)
@@ -1227,7 +1233,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("ExpectContinueRefusedGiant_AutoPinsForOrderHook", func(t *testing.T) {
+	t.Run("ExpectContinueRefusedGiant_StreamsForOrderHook", func(t *testing.T) {
 		for _, mode := range []string{"", "1"} {
 			t.Run("PROVEN="+mode, func(t *testing.T) {
 				t.Setenv(provenswitch.Env, mode)
@@ -1245,7 +1251,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				}
 				// Refused mock recorded AFTER the 4200 off-window accepted mocks:
 				// the earlier accepted mocks must preempt the refusal via
-				// withRefusedExpectOrderHook (requiring giant auto-pin).
+				// withRefusedExpectOrderHook without pinning models.HTTP resident.
 				refused := makeHTTPWindowMock("refused-late", "POST", "http://api.internal/upload/giant", `{"err":"denied"}`, base.Add(time.Hour+10*time.Second))
 				refused.Spec.Metadata[models.MetadataExpectContinueRefused] = "true"
 				refused.Spec.HTTPReq.Header["Expect"] = "100-continue"
@@ -1253,7 +1259,7 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				refused.Spec.HTTPResp.StatusCode = http.StatusForbidden
 				pool = append(pool, refused)
 
-				uMM, wMM := buildPair(t, pool, base, base.Add(time.Millisecond), 64<<10)
+				uMM, wMM, win := buildPair(t, pool, base, base.Add(time.Millisecond), 64<<10)
 				rCtx := httpparser.WithExpectContinueRefusedOnlyForWindowTest(context.Background())
 				hdrs := http.Header{
 					"Host":           {"api.internal"},
@@ -1265,6 +1271,12 @@ func TestHTTPWindow_MainSemantics(t *testing.T) {
 				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(rCtx, "POST", "http://api.internal/upload/giant", hdrs, nil, wMM, wMM, nil, false, false)
 				if uErr != nil || wErr != nil || uOk || wOk {
 					t.Fatalf("expected earlier accepted mock to preempt refused-late in both arms: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk, uStub, uErr, wOk, wStub, wErr)
+				}
+				if !integrations.WindowKindActive(wMM, models.HTTP) {
+					t.Fatalf("giant Expect refusal must keep HTTP window active (not pinned)")
+				}
+				if win.Stats().ResidentMocks >= 500 {
+					t.Fatalf("giant Expect refusal admitted too many mocks: resident=%d", win.Stats().ResidentMocks)
 				}
 			})
 		}

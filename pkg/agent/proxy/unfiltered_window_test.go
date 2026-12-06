@@ -2292,3 +2292,189 @@ func TestUnfilteredWindow_TimestampLifetimeRestoreAndStrictFlag(t *testing.T) {
 		}
 	})
 }
+
+// TestUnfilteredWindow_StreamOffHeapKind_OrderTimestampPreSetAndOverlay
+// verifies StreamOffHeapKind in mapping mode, timestamp mode (filtered-first),
+// explicit pre-set SortOrder merging, byReqTime ordering, and overlay/replaced
+// filtering without pinning kind resident or calling LoadAll.
+func TestUnfilteredWindow_StreamOffHeapKind_OrderTimestampPreSetAndOverlay(t *testing.T) {
+	unreg := integrations.RegisterWindowKeyExtractor(testWindowKind, func(m *models.Mock) ([]string, bool, uint8) {
+		return []string{m.Name}, false, 0
+	})
+	t.Cleanup(unreg)
+
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 16<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	// Add two off-heap pre-window mocks to exercise timestamp-mode filtered-first
+	// streaming: an earlier LifetimeSession mock (unfiltered partition, SortOrder>0)
+	// followed by a later LifetimePerTest startup mock (filtered partition, SortOrder<0).
+	if err := disk.Add(&models.Mock{
+		Version: models.GetVersion(),
+		Name:    "sk-ts-sess-early",
+		Kind:    testWindowKind,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "pad": strings.Repeat("p", 512)},
+			ReqTimestampMock: base.Add(-20 * time.Minute),
+			ResTimestampMock: base.Add(-20*time.Minute + time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}); err != nil {
+		t.Fatalf("disk.Add(sk-ts-sess-early): %v", err)
+	}
+	if err := disk.Add(&models.Mock{
+		Version: models.GetVersion(),
+		Name:    "sk-ts-startup-late",
+		Kind:    testWindowKind,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "pad": strings.Repeat("p", 512)},
+			ReqTimestampMock: base.Add(-10 * time.Minute),
+			ResTimestampMock: base.Add(-10*time.Minute + time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}); err != nil {
+		t.Fatalf("disk.Add(sk-ts-startup-late): %v", err)
+	}
+	// Buffer mocks between startup cutoff (-5m) and the active window (base)
+	// so computeBandLocked's symmetric expansion never pulls sk-ts-startup-late
+	// into resident memory.
+	for j := 0; j < 12; j++ {
+		if err := disk.Add(&models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("sk-buf-%02d", j),
+			Kind:    testWindowKind,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "pad": strings.Repeat("p", 512)},
+				ReqTimestampMock: base.Add(-4*time.Minute + time.Duration(j)*time.Second),
+				ResTimestampMock: base.Add(-4*time.Minute + time.Duration(j)*time.Second + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}); err != nil {
+			t.Fatalf("disk.Add(sk-buf-%02d): %v", j, err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("sk-%03d", i),
+			Kind:    testWindowKind,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "pad": strings.Repeat("p", 512)},
+				ReqTimestampMock: base.Add(time.Duration(i) * time.Second),
+				ResTimestampMock: base.Add(time.Duration(i)*time.Second + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+		switch i {
+		case 55:
+			// Explicit low SortOrder at a late GlobalIdx: must precede
+			// default off-heap entries in canonical order, while staying at its
+			// timestamp slot in byReqTime order.
+			m.TestModeInfo.SortOrder = -500
+		case 50:
+			// Explicit negative SortOrder: sorts ahead of all other entries.
+			m.TestModeInfo.SortOrder = -1000
+		}
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%d): %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	replaced := map[string]bool{"sk-042": true}
+	win, err := NewUnfilteredWindow(disk, 16<<10, replaced, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedStartupCutoff(base.Add(-5 * time.Minute))
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	mm.SetFilteredMocksWithMappingWindow(nil, nil, base, base.Add(2*time.Second))
+
+	// Overlay-delete an off-heap entry; it must not appear in streamed chunks.
+	win.NoteDelete("sk-045")
+
+	// 1. Mapping mode canonical order (byReqTime=false): pre-set SortOrder=-1000
+	// (sk-050) and SortOrder=2 (sk-055) must sort in exact (SortOrder, ID) order,
+	// while resident, replaced (sk-042), and overlay-deleted (sk-045) are skipped.
+	var gotCanon []*models.Mock
+	if err := integrations.StreamWindowOffHeapKind(mm, testWindowKind, 7, func(ch []*models.Mock) bool {
+		gotCanon = append(gotCanon, ch...)
+		return true
+	}); err != nil {
+		t.Fatalf("StreamWindowOffHeapKind: %v", err)
+	}
+	if len(gotCanon) == 0 {
+		t.Fatal("expected non-empty off-heap kind stream")
+	}
+	for i := 1; i < len(gotCanon); i++ {
+		if customComparator(gotCanon[i-1].TestModeInfo, gotCanon[i].TestModeInfo) >= 0 {
+			t.Fatalf("canonical order violation at %d: %s(%+v) >= %s(%+v)",
+				i, gotCanon[i-1].Name, gotCanon[i-1].TestModeInfo, gotCanon[i].Name, gotCanon[i].TestModeInfo)
+		}
+	}
+	if gotCanon[0].Name != "sk-050" || gotCanon[1].Name != "sk-055" {
+		t.Fatalf("expected pre-set SortOrder entries sk-050, sk-055 first, got %s, %s", gotCanon[0].Name, gotCanon[1].Name)
+	}
+	for _, m := range gotCanon {
+		if m.Name == "sk-042" || m.Name == "sk-045" {
+			t.Fatalf("stream unexpectedly yielded excluded mock %s", m.Name)
+		}
+	}
+
+	// 2. Record order (byReqTime=true): strictly ascending ReqTimestampMock/ID.
+	var gotReq []*models.Mock
+	if err := integrations.StreamWindowOffHeapKindByReqTime(mm, testWindowKind, 7, func(ch []*models.Mock) bool {
+		gotReq = append(gotReq, ch...)
+		return true
+	}); err != nil {
+		t.Fatalf("StreamWindowOffHeapKindByReqTime: %v", err)
+	}
+	for i := 1; i < len(gotReq); i++ {
+		if gotReq[i-1].TestModeInfo.ID >= gotReq[i].TestModeInfo.ID {
+			t.Fatalf("byReqTime order violation at %d: ID %d >= %d", i, gotReq[i-1].TestModeInfo.ID, gotReq[i].TestModeInfo.ID)
+		}
+	}
+
+	// 3. Timestamp mode filtered-first: negative SortOrder strictly before >=0,
+	// including off-heap startup LifetimePerTest (sk-ts-startup-late) strictly
+	// ahead of earlier off-heap LifetimeSession (sk-ts-sess-early).
+	if !mm.SetFilteredMocksWithWindow(nil, base, base.Add(2*time.Second)) {
+		t.Fatal("SetFilteredMocksWithWindow failed")
+	}
+	var gotTS []*models.Mock
+	if err := integrations.StreamWindowOffHeapKind(mm, testWindowKind, 7, func(ch []*models.Mock) bool {
+		gotTS = append(gotTS, ch...)
+		return true
+	}); err != nil {
+		t.Fatalf("StreamWindowOffHeapKind (timestamp): %v", err)
+	}
+	idxStartup, idxSess := -1, -1
+	for i, m := range gotTS {
+		if m.Name == "sk-ts-startup-late" {
+			idxStartup = i
+		}
+		if m.Name == "sk-ts-sess-early" {
+			idxSess = i
+		}
+		if i > 0 && customComparator(gotTS[i-1].TestModeInfo, m.TestModeInfo) >= 0 {
+			t.Fatalf("timestamp canonical order violation at %d: %s(%+v) >= %s(%+v)",
+				i, gotTS[i-1].Name, gotTS[i-1].TestModeInfo, m.Name, m.TestModeInfo)
+		}
+	}
+	if idxStartup < 0 || idxSess < 0 || idxStartup >= idxSess {
+		t.Fatalf("expected off-heap startup filtered-partition mock ahead of earlier session mock: idxStartup=%d idxSess=%d", idxStartup, idxSess)
+	}
+	if !integrations.WindowKindActive(mm, testWindowKind) || disk.LoadAllCalls() != 0 {
+		t.Fatalf("expected kind active and loadAll=0, got active=%v loadAll=%d", integrations.WindowKindActive(mm, testWindowKind), disk.LoadAllCalls())
+	}
+}

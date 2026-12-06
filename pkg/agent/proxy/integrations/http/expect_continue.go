@@ -11,6 +11,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -443,9 +444,10 @@ func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoi
 	return mismatches
 }
 
-// hasEarlierAcceptedExpectCandidate reports whether pool contains any
-// unconsumed non-refused HTTP mock that matches input's head and framing and
-// precedes pickedRef in replay order. When true, decodeHTTP must write
+// hasEarlierAcceptedExpectCandidate reports whether pool (or bounded off-heap
+// HTTP chunks when Pass-2 windowing is active) contains any unconsumed
+// non-refused HTTP mock that matches input's head and framing and precedes
+// pickedRef in replay order. When true, decodeHTTP must write
 // "HTTP/1.1 100 Continue" and read the body rather than serving pickedRef out
 // of order.
 func (h *HTTP) hasEarlierAcceptedExpectCandidate(
@@ -460,7 +462,7 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 	strict strictNoise,
 	useStrict bool,
 ) bool {
-	if pickedRef == nil || len(pool) == 0 {
+	if pickedRef == nil {
 		return false
 	}
 	var hits map[string]uint64
@@ -468,8 +470,40 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 		hits = mockDb.SessionMockHitCounts()
 	}
 	refHits := hits[pickedRef.Name]
+	var live destination
+	var refMismatches int
+	if useStrict {
+		live = liveDestination(ctx, input)
+	} else if pickedRef.Spec.HTTPReq != nil {
+		refMismatches = nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise)
+	}
+	if len(pool) > 0 && h.hasEarlierAcceptedInSlice(ctx, mockDb, input, pool, pickedRef, hits, refHits, live, refMismatches, own, headerNoise, urlNoise, strict, useStrict) {
+		return true
+	}
+	if mockDb == nil || !integrations.WindowKindActive(mockDb, models.HTTP) {
+		return false
+	}
+	return h.hasEarlierAcceptedOffHeapExpectCandidate(ctx, mockDb, input, pickedRef, hits, refHits, live, refMismatches, own, headerNoise, urlNoise, strict, useStrict)
+}
+
+func (h *HTTP) hasEarlierAcceptedInSlice(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	slice []*models.Mock,
+	pickedRef *models.Mock,
+	hits map[string]uint64,
+	refHits uint64,
+	live destination,
+	refMismatches int,
+	own func(*models.Mock) bool,
+	headerNoise map[string][]string,
+	urlNoise []string,
+	strict strictNoise,
+	useStrict bool,
+) bool {
 	var earlier []*models.Mock
-	for _, m := range pool {
+	for _, m := range slice {
 		if m == nil || m.Kind != models.Kind(models.HTTP) || m.Spec.HTTPReq == nil {
 			continue
 		}
@@ -494,7 +528,6 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 		return false
 	}
 	if useStrict {
-		live := liveDestination(ctx, input)
 		for _, acc := range earlier {
 			if len(strictHeadDiff(ctx, input, live, acc, strict)) == 0 {
 				return true
@@ -506,13 +539,58 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 	if err != nil || len(schemaMatched) == 0 {
 		return false
 	}
-	refMismatches := nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise)
 	for _, acc := range schemaMatched {
 		if nonNoiseHeaderMismatches(input.header, acc.Spec.HTTPReq.Header, headerNoise) <= refMismatches {
 			return true
 		}
 	}
 	return false
+}
+
+// hasEarlierAcceptedOffHeapExpectCandidate streams off-heap HTTP mocks in
+// bounded chunks (without pinning models.HTTP resident) to detect any earlier
+// accepted Expect: 100-continue upload when a deferred giant exact cohort or
+// active env rewrites keep matching candidates off-heap.
+func (h *HTTP) hasEarlierAcceptedOffHeapExpectCandidate(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	pickedRef *models.Mock,
+	hits map[string]uint64,
+	refHits uint64,
+	live destination,
+	refMismatches int,
+	own func(*models.Mock) bool,
+	headerNoise map[string][]string,
+	urlNoise []string,
+	strict strictNoise,
+	useStrict bool,
+) bool {
+	found := false
+	visit := func(raw []*models.Mock) bool {
+		ch := integrations.WithoutSpent(mockDb, raw)
+		if len(ch) == 0 {
+			return true
+		}
+		if h.hasEarlierAcceptedInSlice(ctx, mockDb, input, ch, pickedRef, hits, refHits, live, refMismatches, own, headerNoise, urlNoise, strict, useStrict) {
+			found = true
+			return false
+		}
+		return true
+	}
+	if envrewrite.Active(ctx) {
+		_ = integrations.StreamWindowOffHeapKindByReqTime(mockDb, models.HTTP, 2048, visit)
+		return found
+	}
+	if input == nil || input.url == nil {
+		return false
+	}
+	exactKey := httpWindowExactKey(input.method, input.url.Path)
+	if !integrations.HasDeferredGiantCohort(mockDb, models.HTTP, exactKey) {
+		return false
+	}
+	_ = integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, []string{exactKey}, 2048, visit)
+	return found
 }
 
 // withRefusedExpectOrderHook attaches the pre-claim ordering hook for an

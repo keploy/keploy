@@ -1604,6 +1604,267 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 	return err
 }
 
+// StreamOffHeapKind streams all off-heap unfiltered mocks of kind in bounded
+// chunks of chunkSize as transient matcher input (never inserted into
+// m.unfiltered and never pinning kind resident).
+//
+// When byReqTime is false, chunks are emitted in exact canonical tree order
+// (SortOrder, ID): in timestamp mode, filtered-partition mocks (SortOrder < 0)
+// precede unfiltered-partition mocks (SortOrder >= 0), and sparse entries with
+// non-zero pre-set SortOrder are merged in exact order.
+//
+// When byReqTime is true, chunks are emitted in exact canonical GlobalIdx =
+// (reqTsNano, off) record order in a single pass.
+func (w *UnfilteredWindow) StreamOffHeapKind(m *MockManager, kind models.Kind, chunkSize int, byReqTime bool, visit func(chunk []*models.Mock) bool) error {
+	if !w.published.Load() || !integrations.WindowKindEvictable(kind) {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2048
+	}
+	totalKind := w.store.CountByKind(kind)
+	if totalKind <= 0 {
+		return nil
+	}
+	w.mu.Lock()
+	if w.pinnedKinds[kind] || w.residentByKind[kind] >= totalKind {
+		w.mu.Unlock()
+		return nil
+	}
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
+	var mappingCopy map[string]bool
+	if applyMapping {
+		mappingCopy = make(map[string]bool, len(w.currentMapping))
+		for k, v := range w.currentMapping {
+			mappingCopy[k] = v
+		}
+	}
+	w.mu.Unlock()
+	setGen := m.setGen.Load()
+
+	// decodeAndStamp decodes a bounded slice of off-heap metadata rows outside
+	// w.mu and stamps them under w.mu, filtering by filterPass (0=all,
+	// 1=SortOrder<0, 2=SortOrder>=0).
+	decodeAndStamp := func(metas []OffHeapEntryMeta, filterPass int) ([]*models.Mock, error) {
+		if len(metas) == 0 {
+			return nil, nil
+		}
+		decoded := make([]IndexedMock, 0, len(metas))
+		for _, meta := range metas {
+			mk, err := w.store.DecodeOffHeapMeta(meta)
+			if err != nil {
+				return nil, err
+			}
+			if mk != nil {
+				decoded = append(decoded, IndexedMock{GlobalIdx: meta.GlobalIdx, Mock: mk})
+			}
+		}
+		if len(decoded) == 0 {
+			return nil, nil
+		}
+		out := make([]*models.Mock, 0, len(decoded))
+		w.mu.Lock()
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+				continue
+			}
+			if _, isRes := w.resident[uint32(im.GlobalIdx)]; isRes {
+				continue
+			}
+			mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+			if !ok {
+				continue
+			}
+			if filterPass == 1 && mk.TestModeInfo.SortOrder >= 0 {
+				continue
+			}
+			if filterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
+				continue
+			}
+			out = append(out, mk)
+		}
+		w.mu.Unlock()
+		return out, nil
+	}
+
+	var preSetKind []OffHeapEntryMeta
+	var preSetIdxs map[uint32]struct{}
+	if !byReqTime {
+		allPS, psIdxs, err := w.store.SortedPreSetMeta()
+		if err != nil {
+			return err
+		}
+		if len(allPS) > 0 {
+			preSetIdxs = psIdxs
+			for _, meta := range allPS {
+				if meta.Kind == kind {
+					preSetKind = append(preSetKind, meta)
+				}
+			}
+		}
+	}
+
+	streamPass := func(filterPass int, preSet []OffHeapEntryMeta) (bool, error) {
+		out := make([]*models.Mock, 0, chunkSize)
+		stopped := false
+		flush := func() bool {
+			if len(out) == 0 {
+				return true
+			}
+			ok := visit(out)
+			out = out[:0]
+			if !ok {
+				stopped = true
+			}
+			return ok
+		}
+		push := func(mk *models.Mock) bool {
+			out = append(out, mk)
+			if len(out) >= chunkSize {
+				return flush()
+			}
+			return true
+		}
+
+		// Pre-set SortOrder cursor (empty in the common case).
+		pi := 0
+		advancePreSetBefore := func(hasLimit bool, limit models.TestModeInfo) error {
+			for !stopped && pi < len(preSet) {
+				psMeta := preSet[pi]
+				if hasLimit {
+					psKey := models.TestModeInfo{SortOrder: psMeta.PreSetSortOrder, ID: psMeta.GlobalIdx}
+					if customComparator(psKey, limit) > 0 {
+						break
+					}
+				}
+				pi++
+				w.mu.Lock()
+				skip := false
+				if _, isRes := w.resident[uint32(psMeta.GlobalIdx)]; isRes {
+					skip = true
+				} else if w.replacedNames[psMeta.Name] {
+					skip = true
+				} else if ov, hasOv := w.overlay[psMeta.Name]; hasOv && ov.deleted {
+					skip = true
+				}
+				w.mu.Unlock()
+				if skip {
+					continue
+				}
+				stamped, err := decodeAndStamp([]OffHeapEntryMeta{psMeta}, filterPass)
+				if err != nil {
+					return err
+				}
+				for _, sm := range stamped {
+					if !push(sm) {
+						return nil
+					}
+				}
+			}
+			return nil
+		}
+
+		pending := make([]OffHeapEntryMeta, 0, chunkSize)
+		drainPending := func() error {
+			if len(pending) == 0 || stopped {
+				return nil
+			}
+			stamped, err := decodeAndStamp(pending, filterPass)
+			pending = pending[:0]
+			if err != nil {
+				return err
+			}
+			for _, sm := range stamped {
+				if len(preSet) > 0 {
+					if err := advancePreSetBefore(true, sm.TestModeInfo); err != nil {
+						return err
+					}
+					if stopped {
+						return nil
+					}
+				}
+				if !push(sm) {
+					return nil
+				}
+			}
+			return nil
+		}
+
+		pos := 0
+		for !stopped {
+			raw, err := w.store.ReadOffHeapChunk(pos, chunkSize)
+			if err != nil {
+				return false, err
+			}
+			if len(raw) == 0 {
+				break
+			}
+			pos += len(raw)
+			w.mu.Lock()
+			for _, meta := range raw {
+				if meta.Kind != kind {
+					continue
+				}
+				if preSetIdxs != nil {
+					if _, isPS := preSetIdxs[uint32(meta.GlobalIdx)]; isPS {
+						continue
+					}
+				}
+				if _, isRes := w.resident[uint32(meta.GlobalIdx)]; isRes {
+					continue
+				}
+				if w.replacedNames[meta.Name] {
+					continue
+				}
+				if ov, hasOv := w.overlay[meta.Name]; hasOv && ov.deleted {
+					continue
+				}
+				pending = append(pending, meta)
+			}
+			w.mu.Unlock()
+			if len(pending) >= chunkSize {
+				if err := drainPending(); err != nil {
+					return false, err
+				}
+			}
+		}
+		if !stopped {
+			if err := drainPending(); err != nil {
+				return false, err
+			}
+		}
+		if !stopped && len(preSet) > 0 {
+			if err := advancePreSetBefore(false, models.TestModeInfo{}); err != nil {
+				return false, err
+			}
+		}
+		if !stopped {
+			flush()
+		}
+		return stopped, nil
+	}
+
+	if byReqTime || applyMapping {
+		_, err := streamPass(0, preSetKind)
+		return err
+	}
+	var preSetNeg, preSetNonNeg []OffHeapEntryMeta
+	for _, meta := range preSetKind {
+		if meta.PreSetSortOrder < 0 {
+			preSetNeg = append(preSetNeg, meta)
+		} else {
+			preSetNonNeg = append(preSetNonNeg, meta)
+		}
+	}
+	stopped, err := streamPass(1, preSetNeg)
+	if err != nil || stopped {
+		return err
+	}
+	_, err = streamPass(2, preSetNonNeg)
+	return err
+}
+
 // AdmitServedMock inserts ONE served mock (selected from a transient
 // giant-cohort chunk) into m.unfiltered and m.unfilteredByKind[mk.Kind] so
 // consume/update/overlay tracking works identically to normal resident mocks.
