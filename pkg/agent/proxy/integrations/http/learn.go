@@ -1178,7 +1178,7 @@ func (r scopeReads) scope(live httpParts, liveShape learn.Shape, n learnNoise, p
 	if open {
 		var gone []*models.Mock
 		for _, m := range r.answeredMocks() {
-			if !inScope[m.Name] && m.Spec.HTTPReq != nil && !isOpenAtStop(m) {
+			if !inScope[m.Name] && m.Spec.HTTPReq != nil && !isOpenAtStop(m) && !isExpectContinueRefused(m) {
 				gone = append(gone, m)
 			}
 		}

@@ -214,6 +214,13 @@ type MockEntry struct {
 // switch. Every other set keeps today's rules (the compatibility audit's B3).
 const RecordedWithS12Routing = "s12-routing"
 
+// RecordedWithRealClock is the Mapping.RecordedWith mark of a test set
+// captured while the test process ran on the real wall clock rather than
+// frozen time (for example, non-Go test runtimes on Windows). Readers and
+// replay paths use it to surface real-clock recording metadata and avoid
+// treating unfrozen test processes as clock-freeze failures.
+const RecordedWithRealClock = "real-clock"
+
 // MappingDoc is mappings.yaml's document, Mapping, by the name the proven-routing
 // contract gives it (MappingDoc.RecordedWith).
 type MappingDoc = Mapping
@@ -367,10 +374,12 @@ type Mapping struct {
 	// a mock no test lists.
 	Shared []MockEntry `json:"shared,omitempty" yaml:"shared,omitempty" bson:"shared,omitempty"`
 	// RecordedWith names, set-wide, what keploy record recorded the set with
-	// that changes how it is served: RecordedWithS12Routing for a set a
-	// proven-routing record wrote (routed at record, its background served by the background rules).
-	// keploy record writes it under the proven switch. Read and kept by each
-	// rewrite of mappings.yaml, whatever the switch, and by a writer that
+	// that changes how it is served or reported: RecordedWithS12Routing for a
+	// set a proven-routing record wrote (routed at record, its background
+	// served by the background rules), and RecordedWithRealClock for a set
+	// captured while the test process ran on the real clock rather than frozen
+	// time. keploy record writes it under the proven switch. Read and kept by
+	// each rewrite of mappings.yaml, whatever the switch, and by a writer that
 	// names none; omitted when empty, so a file without it is written as
 	// before. Only its use is under the switch.
 	RecordedWith []string `json:"recordedWith,omitempty" yaml:"recordedWith,omitempty" bson:"recorded_with,omitempty"`

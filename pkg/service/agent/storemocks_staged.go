@@ -112,27 +112,38 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		return "", fmt.Errorf("storemocks begin: a set of %d mocks: a mock's place in the set counts at most %d", total, uint64(math.MaxUint32))
 	}
 
+	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
 		d, diskErr := proxyPkg.NewDiskMocks(a.logger)
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
+			d.SetIndexBudget(resBudget.IndexBudgetBytes)
+			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
+				d.SetStartupCacheBudget(capBytes)
+			}
 			disk = d
 		}
 	}
 	var unfilteredDisk *proxyPkg.DiskMocks
 	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit) {
-		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfilteredDiskBudgetBytes)
+		unfMemCap := int64(unfilteredDiskBudgetBytes)
+		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
+			unfMemCap = scaled
+		}
+		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
+			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			unfilteredDisk = ud
 		}
 	}
 	storage := &ClientMockStorage{
 		diskMocks:      disk,
 		unfilteredDisk: unfilteredDisk,
+		metrics:        newSetResidencyMetrics(resBudget),
 	}
 	if disk == nil {
 		storage.filtered = make([]*models.Mock, 0, presizeCap(req.FilteredCount))
@@ -236,6 +247,9 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 	} else {
 		if isUnfilteredWindowSensitive(mock) {
 			st.storage.unfilteredWindowSensitive = true
+		}
+		if isUnfilteredModeSensitive(mock) {
+			st.storage.unfilteredModeSensitive = true
 		}
 		if st.unfilteredDisk != nil {
 			if err := st.unfilteredDisk.Add(mock); err != nil {

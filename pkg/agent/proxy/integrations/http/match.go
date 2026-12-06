@@ -223,6 +223,196 @@ func openAtStopIndexKeys(m *models.Mock) []string {
 	return []string{"1"}
 }
 
+// expectContinueRefusedOnlyKey marks, on a match's context, decodeHTTP's
+// pre-continue headers-only probe that considers only HTTP mocks whose
+// Expect: 100-continue handshake was refused with a final response (e.g. 413)
+// so no request body was sent. When unset, refused mocks are excluded from
+// primary post-body matching so they cannot shadow accepted uploads.
+type expectContinueRefusedOnlyKey struct{}
+
+func expectContinueRefusedOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(expectContinueRefusedOnlyKey{}).(bool)
+	return v
+}
+
+// isExpectContinueRefused reports whether m is an HTTP mock recorded when the
+// client sent Expect: 100-continue with a body and the server answered without
+// sending 100 Continue (a final status >= 300 refusal, or an answer-before-body
+// 2xx explicitly stamped with MetadataExpectContinueRefused).
+func isExpectContinueRefused(m *models.Mock) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if m.Spec.Metadata[models.MetadataExpectContinueRefused] == "true" {
+		return true
+	}
+	// Compatibility fallback for older or hand-authored mocks that lack the
+	// explicit metadata flag: Expect: 100-continue + positive Content-Length +
+	// empty recorded body + final refusal status >= 300.
+	if m.Spec.HTTPResp == nil || m.Spec.HTTPResp.StatusCode < http.StatusMultipleChoices {
+		return false
+	}
+	if len(m.Spec.HTTPReq.Body) > 0 || len(m.Spec.HTTPReq.BodyRaw) > 0 || m.Spec.HTTPReq.BodyRef.Path != "" || m.Spec.HTTPReq.Binary != "" {
+		return false
+	}
+	var hasExpect100, hasPosCL bool
+	for k, v := range m.Spec.HTTPReq.Header {
+		switch strings.ToLower(k) {
+		case "expect":
+			hasExpect100 = hasToken([]byte(v), "100-continue")
+		case "content-length":
+			if n, err := contentLengthValue(strings.TrimSpace(v)); err == nil && n > 0 {
+				hasPosCL = true
+			}
+		}
+	}
+	return hasExpect100 && hasPosCL
+}
+
+// sameExpectContinueFraming verifies that a live Expect: 100-continue request
+// has the same body framing (chunked vs identical Content-Length, unless
+// Content-Length is explicitly configured as header noise) as a refused mock.
+// This prevents a small upload (Content-Length: 16) from matching a large
+// refused mock (Content-Length: 65536) on the same path.
+func sameExpectContinueFraming(input *req, m *models.Mock, headerNoise map[string][]string) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	clNoise := false
+	for k, pats := range headerNoise {
+		if strings.EqualFold(k, "content-length") && len(pats) == 0 {
+			clNoise = true
+			break
+		}
+	}
+	liveTE := strings.ToLower(strings.TrimSpace(input.header.Get("Transfer-Encoding")))
+	liveChunked := strings.Contains(liveTE, "chunked")
+	liveCL := strings.TrimSpace(input.header.Get("Content-Length"))
+
+	var recTE, recCL, recExpect string
+	for k, v := range m.Spec.HTTPReq.Header {
+		switch strings.ToLower(k) {
+		case "transfer-encoding":
+			recTE = strings.ToLower(strings.TrimSpace(v))
+		case "content-length":
+			recCL = strings.TrimSpace(v)
+		case "expect":
+			recExpect = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	// Go's http.ReadRequest strips Transfer-Encoding from req.Header on
+	// accepted chunked requests (leaving both recTE and recCL empty while
+	// Expect: 100-continue remains). Treat an Expect: 100-continue mock with
+	// no Content-Length as chunked so accepted-then-refused chunked uploads
+	// match framing identically to live chunked headers.
+	recChunked := strings.Contains(recTE, "chunked") ||
+		(recCL == "" && (m.Spec.Metadata[models.MetadataExpectContinueRefused] == "true" || strings.Contains(recExpect, "100-continue")))
+	if liveChunked != recChunked {
+		return false
+	}
+	if liveChunked || clNoise {
+		return true
+	}
+	return liveCL == recCL
+}
+
+// filterHTTPExpectContinueRefused keeps only refused Expect: 100-continue HTTP
+// mocks (not OpenAtStop) whose framing matches input.
+func filterHTTPExpectContinueRefused(mocks []*models.Mock, input *req, headerNoise map[string][]string) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.Kind(models.HTTP) || isOpenAtStop(m) || !isExpectContinueRefused(m) {
+			continue
+		}
+		if !sameExpectContinueFraming(input, m, headerNoise) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// filterNotExpectContinueRefused drops refused Expect: 100-continue HTTP mocks
+// from a candidate pool.
+func filterNotExpectContinueRefused(mocks []*models.Mock) []*models.Mock {
+	var out []*models.Mock
+	for _, m := range mocks {
+		if m != nil && !isExpectContinueRefused(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// expectContinueRefusedIndex indexes refused Expect: 100-continue HTTP mocks
+// under a constant key so hasExpectContinueRefusedHTTPMocks runs in O(1).
+var expectContinueRefusedIndex = &integrations.MockIndex{Keys: expectContinueRefusedIndexKeys}
+
+func expectContinueRefusedIndexKeys(m *models.Mock) []string {
+	if !isExpectContinueRefused(m) || isOpenAtStop(m) {
+		return nil
+	}
+	return []string{"1"}
+}
+
+// hasExpectContinueRefusedHTTPMocks reports whether mockDb currently holds at
+// least one refused Expect: 100-continue HTTP mock.
+func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	if pr, ok1 := mockDb.(integrations.PerTestKeyRanger); ok1 {
+		if sr, ok2 := mockDb.(integrations.SessionKeyReader); ok2 {
+			found := false
+			stop := func(*models.Mock) bool {
+				found = true
+				return false
+			}
+			if err := pr.RangePerTestMocksWithKey(expectContinueRefusedIndex, "1", stop); err == nil {
+				if found {
+					return true
+				}
+				if err := sr.RangeSessionMocksWithKey(expectContinueRefusedIndex, "1", stop); err == nil {
+					if found {
+						return true
+					}
+					if !provenswitch.On() && integrations.S12Background(mockDb) {
+						for _, m := range integrations.Background(mockDb, models.HTTP) {
+							if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+								return true
+							}
+						}
+					}
+					return false
+				}
+			}
+		}
+	}
+	if filtered, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range filtered {
+			if m != nil && m.Kind == models.HTTP && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+	if unfiltered, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range unfiltered {
+			if m != nil && m.Kind == models.HTTP && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	if !provenswitch.On() && integrations.S12Background(mockDb) {
+		for _, m := range integrations.Background(mockDb, models.HTTP) {
+			if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // hasOpenAtStopHTTPMocks reports whether mockDb currently holds at least one
 // HTTP mock recorded with Fault.OpenAtStop. On stores supporting keyed reads
 // (every real MockManager and scoped view), it checks openAtStopIndex in O(1)
@@ -515,12 +705,13 @@ func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr map[string]bool)
 	return out
 }
 
-// filterHTTPPrimary keeps only HTTP mocks that are not OpenAtStop: the primary
-// candidate set for matching.
+// filterHTTPPrimary keeps only HTTP mocks that are not OpenAtStop and not
+// refused Expect: 100-continue exchanges: the primary candidate set for
+// post-body matching.
 func filterHTTPPrimary(mocks []*models.Mock) []*models.Mock {
 	var httpMocks []*models.Mock
 	for _, mock := range mocks {
-		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) || isExpectContinueRefused(mock) {
 			continue
 		}
 		httpMocks = append(httpMocks, mock)
@@ -616,6 +807,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// out is never chosen again.
 	reread := false
 	openOnly := openAtStopOnly(ctx)
+	refusedOnly := expectContinueRefusedOnly(ctx)
+	if refusedOnly {
+		autoURLDynamic = false
+	}
 	// endTurn ends the call's turn (admit), taken once, before the first pass
 	// that reads every recording's body.
 	var endTurn func()
@@ -635,7 +830,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// it, as from the read below (strictIndexed); a miss, and a call a
 		// recording with variables answers but cannot serve (an answered
 		// stateful walk, a refused render or bind), reads the store.
-		if !openOnly && provenswitch.On() && base != nil && !reread {
+		if !openOnly && !refusedOnly && provenswitch.On() && base != nil && !reread {
 			served, retry, err := h.strictIndexed(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 			if err != nil {
 				return false, nil, nil, err
@@ -653,7 +848,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool.
-		if !openOnly {
+		if !openOnly && !refusedOnly {
 			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
 			if kh.end != nil {
 				endTurn = kh.end
@@ -680,10 +875,19 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// integrations.Background only as a fallback after the primary pass
 		// misses (for per-test @startup / worker: recordings not in the open
 		// test's narrowed view).
-		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag, primaryPool []*models.Mock) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+			var bgAll []*models.Mock
 			var bgMocks []*models.Mock
 			if !provenswitch.On() && integrations.S12Background(mockDb) {
-				bgMocks = filterOpenAtStop(integrations.Background(mockDb, models.HTTP), openOnly)
+				bgAll = integrations.Background(mockDb, models.HTTP)
+				if refusedOnly {
+					bgMocks = filterHTTPExpectContinueRefused(bgAll, input, headerNoise)
+				} else {
+					bgMocks = filterOpenAtStop(bgAll, openOnly)
+					if !openOnly {
+						bgMocks = filterNotExpectContinueRefused(bgMocks)
+					}
+				}
 			}
 			if len(bgMocks) == 0 {
 				return false, nil, ownDiag, false, nil
@@ -696,7 +900,20 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				compared = ownDiag.pool
 			}
 			bgStrict := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
-			served, bgDiag, retry, err := h.strictServe(bctx, input, bgMocks, compared, mockDb, bgStrict, statefulMocks)
+			bgCtx := bctx
+			if refusedOnly {
+				orderPool := bgAll
+				if len(primaryPool) > 0 {
+					orderPool = make([]*models.Mock, 0, len(primaryPool)+len(bgAll))
+					orderPool = append(orderPool, primaryPool...)
+					orderPool = append(orderPool, bgAll...)
+				}
+				bgCtx = h.withRefusedExpectOrderHook(bctx, mockDb, input, orderPool, ownedBy(bctx), headerNoise, urlNoise, bgStrict, true)
+			}
+			served, bgDiag, retry, err := h.strictServe(bgCtx, input, bgMocks, compared, mockDb, bgStrict, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, ownDiag, false, nil
+			}
 			if err != nil {
 				return false, nil, nil, false, err
 			}
@@ -721,7 +938,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// and the keyed path misses, fall through to the full pool so mocks
 		// whose path/URL changed under an env rewrite can still match without
 		// disabling the keyed fast path for unaffected calls.
-		if !openOnly {
+		if !openOnly && !refusedOnly {
 			if rd, own, ok := h.keyedLaxRead(input, mockDb, headerNoise, urlNoise); ok {
 				if rd.holdRearm {
 					return false, nil, nil, nil
@@ -738,7 +955,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					return true, served, nil, nil
 				}
 				if !envActive {
-					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag)
+					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag, nil)
 					if retryBg {
 						continue
 					}
@@ -759,7 +976,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// the recordings that may be it (keyedStrictRead), as the
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
-			if !openOnly {
+			if !openOnly && !refusedOnly {
 				served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 				if err != nil {
 					return false, nil, nil, err
@@ -814,13 +1031,20 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		combined = append(combined, sessionMocks...)
 		// Less what a test kept for its repeats and is over with.
 		combined = integrations.WithoutSpent(mockDb, combined)
-		if !openOnly && shouldHoldOpenAtStopRearmFrom(input, combined, headerNoise) {
+		if !openOnly && !refusedOnly && shouldHoldOpenAtStopRearmFrom(input, combined, headerNoise) {
 			return false, nil, nil, nil
 		}
 		var unfilteredMocks []*models.Mock
-		if openOnly {
+		var refusedOrderPool []*models.Mock
+		matchCtx := ctx
+		switch {
+		case refusedOnly:
+			unfilteredMocks = filterHTTPExpectContinueRefused(combined, input, headerNoise)
+			refusedOrderPool = append([]*models.Mock(nil), combined...)
+			matchCtx = h.withRefusedExpectOrderHook(ctx, mockDb, input, refusedOrderPool, own, headerNoise, urlNoise, strict, provenswitch.On())
+		case openOnly:
 			unfilteredMocks = filterHTTPOpenAtStop(combined)
-		} else {
+		default:
 			unfilteredMocks = filterHTTPPrimary(combined)
 		}
 
@@ -832,7 +1056,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 
 		if len(unfilteredMocks) == 0 {
-			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: models.MatchPhaseNoMocks})
+			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: models.MatchPhaseNoMocks}, refusedOrderPool)
 			if retryBg {
 				continue
 			}
@@ -845,7 +1069,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// hold. With the switch off nothing here runs.
 		comparedPool := unfilteredMocks
 		if provenswitch.On() {
-			vs, err := h.variableStage(ctx, input, mockDb, scope, unfilteredMocks, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			vs, err := h.variableStage(matchCtx, input, mockDb, scope, unfilteredMocks, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, nil, nil
+			}
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -870,7 +1097,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// strict_compare.go): no lenient pass, no closest match and no fuzzy
 		// fallback below (design v14 row S1).
 		if provenswitch.On() {
-			served, diag, retry, err := h.strictServe(ctx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
+			served, diag, retry, err := h.strictServe(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
+			if errors.Is(err, errClaimPreempted) {
+				return false, nil, nil, nil
+			}
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -888,7 +1118,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			pass1:    unfilteredMocks,
 			compared: comparedPool,
 		}
-		matched, served, diag, retry, err := h.laxPasses(ctx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+		matched, served, diag, retry, err := h.laxPasses(matchCtx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
+		if errors.Is(err, errClaimPreempted) {
+			return false, nil, nil, nil
+		}
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -898,7 +1131,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		if matched {
 			return true, served, nil, nil
 		}
-		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag)
+		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
 		if retryBg {
 			continue
 		}
@@ -1350,8 +1583,9 @@ func stagedGroup(mockDb integrations.MockMemDb, live []*models.Mock, member func
 		seen[m.Name] = true
 	}
 	wantOpenAtStop := len(live) > 0 && isOpenAtStop(live[0])
+	wantRefused := len(live) > 0 && isExpectContinueRefused(live[0])
 	for _, m := range stagedOf(mockDb) {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || isOpenAtStop(m) != wantOpenAtStop || seen[m.Name] || !member(m) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || isOpenAtStop(m) != wantOpenAtStop || isExpectContinueRefused(m) != wantRefused || seen[m.Name] || !member(m) {
 			continue
 		}
 		seen[m.Name] = true
@@ -1461,6 +1695,7 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		m.TestModeInfo.Consume == want.TestModeInfo.Consume &&
 		m.TestModeInfo.Lifetime == want.TestModeInfo.Lifetime &&
 		isOpenAtStop(m) == isOpenAtStop(want) &&
+		isExpectContinueRefused(m) == isExpectContinueRefused(want) &&
 		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
 		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
 		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
@@ -2202,8 +2437,9 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 				continue
 			}
 		}
-		// Body type check
-		if !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
+		// Body type check (skipped during headers-only pre-100-continue checks
+		// where input.body has not been read yet).
+		if !expectContinueRefusedOnly(ctx) && !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The body of mock and request aren't of same type"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -2700,6 +2936,9 @@ func formBodiesMatchModuloNoise(mockBody, reqBody string, nc *util.NoiseChecker)
 // mock to serve, m or a copy of it with the response loaded, and claimed=false
 // when another connection took m first.
 func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, bindings map[string]string) (served *models.Mock, claimed bool, err error) {
+	if allow := beforeClaimHook(ctx); allow != nil && !allow(m) {
+		return nil, false, errClaimPreempted
+	}
 	served, err = withResponse(m)
 	if err != nil {
 		return nil, false, err

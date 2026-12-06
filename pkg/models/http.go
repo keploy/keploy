@@ -23,6 +23,12 @@ const (
 	// MetadataBodyUndecoded (e.g. "unsupported_encoding", "window_exceeded",
 	// "decode_failed").
 	MetadataBodyDecodeError = "body_decode_error"
+	// MetadataExpectContinueRefused is stamped on an HTTP mock's Spec.Metadata
+	// ("true") when the client sent Expect: 100-continue with a request body
+	// (Content-Length > 0 or Transfer-Encoding: chunked) and the server answered
+	// with a final response (status >= 200) without sending 100 Continue, so the
+	// request body was never transmitted.
+	MetadataExpectContinueRefused = "expect_continue_refused"
 )
 
 // BinaryBytes holds raw, potentially non-UTF-8 wire bytes on HTTPReq/HTTPResp.

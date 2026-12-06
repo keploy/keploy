@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -111,10 +112,11 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 	// Async mock recorder: parseFinalHTTP runs here off the forwarding path.
 	// The channel is buffered so the forwarding goroutine never blocks on send.
 	mockDataCh := make(chan *FinalHTTP, 256)
+	rawClientConn, rawDestConn := clientConn, destConn
 	recorderDone := make(chan struct{})
 	recordCtx := context.WithoutCancel(ctx)
 	go func() {
-		defer pUtil.Recover(h.Logger, clientConn, destConn)
+		defer pUtil.Recover(h.Logger, rawClientConn, rawDestConn)
 		defer close(recorderDone)
 		for m := range mockDataCh {
 			err := h.parseFinalHTTP(recordCtx, m, destPort, mocks, opts, onMockRecorded)
@@ -129,13 +131,14 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 	// enqueueMock sends a paired request/response for async mock creation.
 	// Non-blocking: if the recorder can't keep up, the mock is dropped
 	// (same pattern as postgres/mongo).
-	enqueueMock := func(req, resp []byte, reqTs, resTs time.Time) {
+	enqueueMock := func(req, resp []byte, reqTs, resTs time.Time, reqBodyOmitted bool) {
 		m := &FinalHTTP{
 			Req:              req,
 			Resp:             resp,
 			ReqTimestampMock: reqTs,
 			ResTimestampMock: resTs,
 			TLS:              clientIsTLS,
+			ReqBodyOmitted:   reqBodyOmitted,
 		}
 		select {
 		case mockDataCh <- m:
@@ -149,7 +152,7 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 	// with enqueueMock sends.
 	g.Go(func() error {
 		defer close(errCh)
-		defer pUtil.RecoverInto(h.Logger, clientConn, destConn, errCh)
+		defer pUtil.RecoverInto(h.Logger, rawClientConn, rawDestConn, errCh)
 		defer func() {
 			close(mockDataCh)
 			<-recorderDone
@@ -169,178 +172,203 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 				errCh <- err
 				return nil
 			}
-			if awaitsContinue(finalReq) {
-				resp, err := pUtil.ReadBytes(ctx, h.Logger, destConn)
-				if err != nil {
-					utils.LogError(h.Logger, err, "failed to read the response message from the server after 100-continue request")
-					errCh <- err
-					return nil
-				}
-
-				_, err = clientConn.Write(resp)
-				if err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					utils.LogError(h.Logger, err, "failed to write response message to the user client")
-					errCh <- err
-					return nil
-				}
-
-				h.Logger.Debug("read the server's answer to the expect header", zap.Int("bytes", len(resp)))
-
-				if string(resp) != "HTTP/1.1 100 Continue\r\n\r\n" {
-					utils.LogError(h.Logger, nil, "failed to get the 100 continue response from the user client")
-					errCh <- err
-					return nil
-				}
-				// HandleChunkedRequests relays and records the body the
-				// client now sends, by its framing.
-			}
-
-			// Capture the request timestamp.
+			// Capture the request timestamp before any 100-continue handshake so
+			// refused exchanges carry an accurate ReqTimestampMock.
 			reqTimestampMock := models.CapturedReqTime(ctx)
 
-			chunkedReqStart := time.Now()
-			err := h.HandleChunkedRequests(ctx, &finalReq, clientConn, destConn)
-			probeHTTP(ctx, h.Logger, "encode-chunked-req-done",
-				zap.Int64("dur_ns", time.Since(chunkedReqStart).Nanoseconds()),
-				zap.Int("finalReqLen", len(finalReq)),
-				zap.Error(err))
-			if err != nil {
-				utils.LogError(h.Logger, err, "failed to handle chunked requests")
-				errCh <- err
-				return nil
+			var (
+				reqBodyOmitted    bool
+				hasPrefetchedResp bool
+				respEOF           bool
+				closeDelimited2xx bool
+				resp              []byte
+				resTimestampMock  time.Time
+			)
+			if awaitsContinue(finalReq) {
+				var continueBuf []byte
+				for {
+					chunk, rerr := pUtil.ReadBytes(ctx, h.Logger, destConn)
+					if rerr != nil {
+						if rerr == io.EOF && len(chunk) > 0 {
+							if _, werr := clientConn.Write(chunk); werr != nil {
+								if ctx.Err() != nil {
+									return ctx.Err()
+								}
+								utils.LogError(h.Logger, werr, "failed to write response message to the user client")
+								errCh <- werr
+								return nil
+							}
+							continueBuf = append(continueBuf, chunk...)
+							// Server sent its response and closed before any
+							// client body byte arrived (answer-before-body).
+							reqBodyOmitted = true
+							hasPrefetchedResp = true
+							respEOF = true
+							resp = continueBuf
+							resTimestampMock = models.CapturedRespTime(ctx)
+							break
+						}
+						utils.LogError(h.Logger, rerr, "failed to read the response message from the server after 100-continue request")
+						errCh <- rerr
+						return nil
+					}
+					if _, werr := clientConn.Write(chunk); werr != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						utils.LogError(h.Logger, werr, "failed to write response message to the user client")
+						errCh <- werr
+						return nil
+					}
+					h.Logger.Debug("read the server's answer to the expect header", zap.Int("bytes", len(chunk)))
+					continueBuf = append(continueBuf, chunk...)
+
+					decided := false
+					for {
+						end := headerSectionEnd(continueBuf)
+						if end < 0 {
+							break
+						}
+						status := responseStatus(continueBuf[:end])
+						if status == http.StatusContinue {
+							decided = true
+							break
+						}
+						if pUtil.IsInterimStatus(status) {
+							continueBuf = continueBuf[end:]
+							continue
+						}
+						// Final status >= 300 is a refusal at HEADERS. For 2xx,
+						// only treat it as answer-before-body if the entire 2xx
+						// response ends (or destConn hits EOF) before any
+						// client body byte arrives; if client body arrives while
+						// the 2xx is still open, relay and record the body.
+						hasPrefetchedResp = true
+						resp = continueBuf
+						resTimestampMock = models.CapturedRespTime(ctx)
+						if status >= http.StatusMultipleChoices {
+							reqBodyOmitted = true
+						} else {
+							frame := &messageFrame{response: true, reqMethod: requestMethod(finalReq), body: chunkedBody{response: true}}
+							_, done, ferr := frame.end(resp)
+							if ferr != nil {
+								errCh <- ferr
+								return nil
+							}
+							if done {
+								reqBodyOmitted = true
+							} else {
+								if cl, ch, perr := parseHeaders(resp[:end], true); perr == nil && cl < 0 && !ch {
+									closeDelimited2xx = true
+								}
+								var raceErr error
+								clientConn, destConn, reqBodyOmitted, respEOF, raceErr = raceOpen2xxOrClientBody(ctx, clientConn, destConn, &finalReq, &resp, frame)
+								if raceErr != nil {
+									if ctx.Err() != nil {
+										return ctx.Err()
+									}
+									errCh <- raceErr
+									return nil
+								}
+							}
+						}
+						decided = true
+						break
+					}
+					if decided {
+						break
+					}
+				}
 			}
 
-			h.Logger.Debug("read the complete request", zap.Int("bytes", len(finalReq)))
+			if !reqBodyOmitted {
+				chunkedReqStart := time.Now()
+				err := h.HandleChunkedRequests(ctx, &finalReq, clientConn, destConn)
+				probeHTTP(ctx, h.Logger, "encode-chunked-req-done",
+					zap.Int64("dur_ns", time.Since(chunkedReqStart).Nanoseconds()),
+					zap.Int("finalReqLen", len(finalReq)),
+					zap.Error(err))
+				if err != nil {
+					utils.LogError(h.Logger, err, "failed to handle chunked requests")
+					errCh <- err
+					return nil
+				}
 
-			// Read the response from the actual server.
-			probeHTTP(ctx, h.Logger, "encode-read-resp-start")
-			readRespStart := time.Now()
-			resp, err := pUtil.ReadBytes(ctx, h.Logger, destConn)
-			probeHTTP(ctx, h.Logger, "encode-read-resp-done",
-				zap.Int64("dur_ns", time.Since(readRespStart).Nanoseconds()),
-				zap.Int("respLen", len(resp)),
-				zap.Error(err))
-			if err != nil {
-				if err == io.EOF {
-					h.Logger.Debug("Response complete, exiting the loop.")
-					if len(resp) != 0 {
-						resTimestampMock := models.CapturedRespTime(ctx)
-						_, err = clientConn.Write(resp)
-						if err != nil {
-							if ctx.Err() != nil {
-								return ctx.Err()
-							}
-							utils.LogError(h.Logger, err, "failed to write response message to the user client")
-							errCh <- err
-							return nil
-						}
-						enqueueMock(finalReq, resp, reqTimestampMock, resTimestampMock)
-					}
-					break
-				}
-				// Upstream error from pUtil.ReadBytes. The happy-path
-				// assumption is "no response bytes received yet" (timeout,
-				// connection refused, reset before any byte arrived, etc.).
-				// Verify that invariant explicitly: pUtil.ReadBytes can, in
-				// principle, return a non-EOF error after partial bytes were
-				// already appended to its buffer (see the read loop in
-				// pkg/agent/proxy/util/util.go — non-EOF errors surface
-				// immediately and any bytes collected in the same iteration
-				// are returned alongside the error). Copilot PR #4101 r6
-				// flagged the missing precondition check on this branch.
-				//
-				// Two cases:
-				//  1. len(resp) == 0 — the expected path. Historically the
-				//     recorder dropped the call on the floor here, which
-				//     meant replay had no mock to match the re-issued request
-				//     and served a synthetic "no matching mock" 502 —
-				//     producing body- and elapsed-ms diffs against the
-				//     recorded run. Synthesize a well-formed HTTP response
-				//     that captures the observed error (504 for timeouts,
-				//     502 for everything else) and persist it as a mock,
-				//     plus write it back to the client so record-mode
-				//     matches replay-mode. See upstream_error.go.
-				//  2. len(resp) != 0 — partial response bytes already
-				//     received, then upstream errored. We DON'T write the
-				//     partial bytes back and we DON'T persist them: a
-				//     truncated HTTP message is unsafe to replay (downstream
-				//     parseFinalHTTP would fail and we'd still drop the
-				//     mock). Log a WARNING so operators can see the partial
-				//     capture, then fall through to synthesize a fresh
-				//     error response — same behaviour as the mid-body
-				//     error branch below (line ~318).
-				// Pick the response timestamp deliberately:
-				//  - len(resp) == 0: no response bytes ever arrived, so
-				//    CapturedRespTime would be the carry-over value from a
-				//    prior exchange on this keep-alive connection, which can
-				//    place ResTimestampMock BEFORE ReqTimestampMock. Use the
-				//    request timestamp so the synthesized mock stays
-				//    monotonic.
-				//  - len(resp) != 0: partial bytes were observed, so the
-				//    response-side capture has been stamped against this
-				//    exchange — use it normally.
-				var resTimestampMock time.Time
-				reqMethod, reqURI := parseRequestMethodAndURL(finalReq)
-				synthResp := synthesizeUpstreamErrorResponse(reqMethod, reqURI, err)
-				// The call by its shape and its path tag, as the agent's
-				// other lines about a call name it.
-				upstreamURL, upstreamTag, upstreamHost := upstreamRequestURL(ctx, finalReq, destConn.RemoteAddr())
-				if len(resp) == 0 {
-					resTimestampMock = reqTimestampMock
-					h.Logger.Info("upstream call errored before any response bytes; synthesized mock persisted so replay stays deterministic",
-						zap.String("upstream_url", upstreamURL), utils.PathTagField(upstreamTag), zap.String("host", upstreamHost),
-						zap.String("error_class", upstreamErrorClass(err)),
-						zap.Error(err))
-					// Write the synthesized response back to the client so
-					// record-mode behaviour matches replay-mode: in replay
-					// the captured 502/504 is served from the mock store,
-					// so the real live client in record mode should see
-					// the same response instead of an unexplained
-					// EOF/timeout. Safe to do here because no response
-					// bytes were forwarded yet. A write failure is
-					// non-fatal — the mock has already been persisted for
-					// replay determinism.
-					if _, werr := clientConn.Write(synthResp); werr != nil {
-						h.Logger.Debug("failed to write synthesized upstream-error response to client; mock already persisted",
-							zap.Error(werr))
-					}
-				} else {
-					resTimestampMock = models.CapturedRespTime(ctx)
-					// Partial-response-then-error: we can't safely write
-					// the synth response back to the client because some
-					// real upstream bytes were already forwarded-pending
-					// (not yet flushed to clientConn — the forward happens
-					// on the non-error path at line ~292). The client has
-					// not seen anything from us on this response yet, but
-					// the capture is still truncated — drop the partial
-					// bytes on the floor for replay safety and persist
-					// the synthesized error mock instead.
-					h.Logger.Error("upstream errored AFTER partial response bytes were received; discarding truncated bytes and persisting synthesized error mock",
-						zap.Int("partial_resp_len", len(resp)),
-						zap.String("upstream_url", upstreamURL), utils.PathTagField(upstreamTag), zap.String("host", upstreamHost),
-						zap.String("error_class", upstreamErrorClass(err)),
-						zap.Error(err),
-						zap.String("next_step", "investigate upstream stability (check connection resets, timeouts, keep-alive settings); recorded synthesized 5xx mock in place of the truncated response"))
-				}
-				enqueueMock(finalReq, synthResp, reqTimestampMock, resTimestampMock)
+				h.Logger.Debug("read the complete request", zap.Int("bytes", len(finalReq)))
+			}
+
+			if respEOF {
+				enqueueMock(finalReq, resp, reqTimestampMock, resTimestampMock, reqBodyOmitted)
 				errCh <- nil
 				return nil
 			}
 
-			resTimestampMock := models.CapturedRespTime(ctx)
-
-			// Forward response to client.
-			_, err = clientConn.Write(resp)
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
+			if !hasPrefetchedResp {
+				// Read the response from the actual server.
+				probeHTTP(ctx, h.Logger, "encode-read-resp-start")
+				readRespStart := time.Now()
+				var rerr error
+				resp, rerr = pUtil.ReadBytes(ctx, h.Logger, destConn)
+				probeHTTP(ctx, h.Logger, "encode-read-resp-done",
+					zap.Int64("dur_ns", time.Since(readRespStart).Nanoseconds()),
+					zap.Int("respLen", len(resp)),
+					zap.Error(rerr))
+				if rerr != nil {
+					if rerr == io.EOF {
+						h.Logger.Debug("Response complete, exiting the loop.")
+						if len(resp) != 0 {
+							resTimestampMock = models.CapturedRespTime(ctx)
+							_, werr := clientConn.Write(resp)
+							if werr != nil {
+								if ctx.Err() != nil {
+									return ctx.Err()
+								}
+								utils.LogError(h.Logger, werr, "failed to write response message to the user client")
+								errCh <- werr
+								return nil
+							}
+							enqueueMock(finalReq, resp, reqTimestampMock, resTimestampMock, false)
+						}
+						break
+					}
+					reqMethod, reqURI := parseRequestMethodAndURL(finalReq)
+					synthResp := synthesizeUpstreamErrorResponse(reqMethod, reqURI, rerr)
+					upstreamURL, upstreamTag, upstreamHost := upstreamRequestURL(ctx, finalReq, destConn.RemoteAddr())
+					if len(resp) == 0 {
+						resTimestampMock = reqTimestampMock
+						h.Logger.Info("upstream call errored before any response bytes; synthesized mock persisted so replay stays deterministic",
+							zap.String("upstream_url", upstreamURL), utils.PathTagField(upstreamTag), zap.String("host", upstreamHost),
+							zap.String("error_class", upstreamErrorClass(rerr)),
+							zap.Error(rerr))
+						if _, werr := clientConn.Write(synthResp); werr != nil {
+							h.Logger.Debug("failed to write synthesized upstream-error response to client; mock already persisted",
+								zap.Error(werr))
+						}
+					} else {
+						resTimestampMock = models.CapturedRespTime(ctx)
+						h.Logger.Error("upstream errored AFTER partial response bytes were received; discarding truncated bytes and persisting synthesized error mock",
+							zap.Int("partial_resp_len", len(resp)),
+							zap.String("upstream_url", upstreamURL), utils.PathTagField(upstreamTag), zap.String("host", upstreamHost),
+							zap.String("error_class", upstreamErrorClass(rerr)),
+							zap.Error(rerr),
+							zap.String("next_step", "investigate upstream stability (check connection resets, timeouts, keep-alive settings); recorded synthesized 5xx mock in place of the truncated response"))
+					}
+					enqueueMock(finalReq, synthResp, reqTimestampMock, resTimestampMock, false)
+					errCh <- nil
+					return nil
 				}
-				utils.LogError(h.Logger, err, "failed to write response message to the user client")
-				errCh <- err
-				return nil
+
+				resTimestampMock = models.CapturedRespTime(ctx)
+
+				// Forward response to client.
+				if _, werr := clientConn.Write(resp); werr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					utils.LogError(h.Logger, werr, "failed to write response message to the user client")
+					errCh <- werr
+					return nil
+				}
 			}
 			var finalResp []byte
 			finalResp = append(finalResp, resp...)
@@ -359,10 +387,33 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 				// a 100 Continue that came long before it.
 				resTimestampMock = models.CapturedRespTime(ctx)
 			}
+			if err == nil && closeDelimited2xx && !reqBodyOmitted {
+				// handleChunkedResponses only reads Content-Length or chunked
+				// bodies; drain a close-delimited full-duplex 2xx response
+				// (including any pendingReadConn read) until server EOF.
+				for {
+					chunk, derr := pUtil.ReadBytes(ctx, h.Logger, destConn)
+					if len(chunk) > 0 {
+						if _, werr := clientConn.Write(chunk); werr != nil {
+							if ctx.Err() != nil {
+								return ctx.Err()
+							}
+							utils.LogError(h.Logger, werr, "failed to write close-delimited response body to the user client")
+							errCh <- werr
+							return nil
+						}
+						finalResp = append(finalResp, chunk...)
+					}
+					if derr != nil {
+						err = derr
+						break
+					}
+				}
+			}
 			if err != nil {
 				if err == io.EOF {
 					h.Logger.Debug("conn closed by the server", zap.Error(err))
-					enqueueMock(finalReq, finalResp, reqTimestampMock, resTimestampMock)
+					enqueueMock(finalReq, finalResp, reqTimestampMock, resTimestampMock, reqBodyOmitted)
 					errCh <- nil
 					return nil
 				}
@@ -379,7 +430,7 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 				utils.LogError(h.Logger, err, "failed to handle chunk response; persisting synthesized mock")
 				reqMethod, reqURI := parseRequestMethodAndURL(finalReq)
 				synthResp := synthesizeUpstreamErrorResponse(reqMethod, reqURI, err)
-				enqueueMock(finalReq, synthResp, reqTimestampMock, models.CapturedRespTime(ctx))
+				enqueueMock(finalReq, synthResp, reqTimestampMock, models.CapturedRespTime(ctx), reqBodyOmitted)
 				errCh <- nil
 				return nil
 			}
@@ -387,7 +438,7 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 			h.Logger.Debug("read the final response", zap.Int("bytes", len(finalResp)))
 
 			// Offload mock creation to async recorder.
-			enqueueMock(finalReq, finalResp, reqTimestampMock, resTimestampMock)
+			enqueueMock(finalReq, finalResp, reqTimestampMock, resTimestampMock, reqBodyOmitted)
 
 			// Reset for the next request and response.
 			finalReq = []byte("")
@@ -448,4 +499,196 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 
 func relayRawPassthrough(clientConn, destConn net.Conn) {
 	proxyutil.RelayRawPassthrough(clientConn, destConn)
+}
+
+type connReadResult struct {
+	data []byte
+	err  error
+}
+
+// pendingReadConn wraps a net.Conn with an optional in-flight read channel left
+// over from racing clientConn against destConn. Its next Read drains that
+// pending read (preserving any unread bytes across multiple Read calls) before
+// delegating to the underlying net.Conn, avoiding SetReadDeadline cancellation
+// (which is a no-op on proxy SafeConn in record mode).
+type pendingReadConn struct {
+	net.Conn
+	pendingCh <-chan connReadResult
+	buf       []byte
+	err       error
+}
+
+func unwrapDrainedPendingRead(conn net.Conn) net.Conn {
+	for {
+		prc, ok := conn.(*pendingReadConn)
+		if !ok || prc.pendingCh != nil || len(prc.buf) > 0 || prc.err != nil {
+			return conn
+		}
+		conn = prc.Conn
+	}
+}
+
+func wrapPendingRead(conn net.Conn, ch <-chan connReadResult) net.Conn {
+	if ch == nil {
+		return conn
+	}
+	return &pendingReadConn{Conn: conn, pendingCh: ch}
+}
+
+func (c *pendingReadConn) Read(p []byte) (int, error) {
+	if c.pendingCh != nil {
+		res := <-c.pendingCh
+		c.pendingCh = nil
+		c.buf = res.data
+		c.err = res.err
+	}
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 && c.err != nil {
+			err := c.err
+			c.err = nil
+			return n, err
+		}
+		return n, nil
+	}
+	if c.err != nil {
+		err := c.err
+		c.err = nil
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *pendingReadConn) CloseWrite() error {
+	return pUtil.CloseWriteIfPossible(c.Conn)
+}
+
+// raceOpen2xxOrClientBody resolves an open 2xx response to an
+// Expect: 100-continue request by relaying destConn toward frame.end (or EOF)
+// while watching clientConn for the first request body byte.
+//
+// Neither reader relies on SetReadDeadline for cancellation (SafeConn ignores
+// deadlines in record mode); whichever side still has an in-flight read when
+// the race decides is returned wrapped in pendingReadConn so the caller's next
+// Read receives those bytes seamlessly without loss or deadlock.
+func raceOpen2xxOrClientBody(ctx context.Context, clientConn, destConn net.Conn, finalReq, resp *[]byte, frame *messageFrame) (newClient, newDest net.Conn, reqBodyOmitted, respEOF bool, err error) {
+	// Unwrap any already-drained pendingReadConn wrappers on this goroutine
+	// before spawning readers so wrappers never stack across keep-alive
+	// requests and no reader goroutine shares mutable pendingReadConn state.
+	clientConn = unwrapDrainedPendingRead(clientConn)
+	destConn = unwrapDrainedPendingRead(destConn)
+
+	clientCh := make(chan connReadResult, 1)
+	go func() {
+		buf := make([]byte, 32*1024)
+		n, rerr := clientConn.Read(buf)
+		clientCh <- connReadResult{data: buf[:n], err: rerr}
+	}()
+	clientActive := true
+	pendingClientCh := func() <-chan connReadResult {
+		if !clientActive {
+			return nil
+		}
+		return clientCh
+	}
+
+	for {
+		destCh := make(chan connReadResult, 1)
+		go func() {
+			buf := make([]byte, 32*1024)
+			n, rerr := destConn.Read(buf)
+			destCh <- connReadResult{data: buf[:n], err: rerr}
+		}()
+
+		watchClient := pendingClientCh()
+
+		select {
+		case <-ctx.Done():
+			return wrapPendingRead(clientConn, watchClient), wrapPendingRead(destConn, destCh), false, false, ctx.Err()
+
+		case cr := <-watchClient:
+			clientActive = false
+			if len(cr.data) > 0 {
+				if _, werr := destConn.Write(cr.data); werr != nil {
+					return clientConn, wrapPendingRead(destConn, destCh), false, false, werr
+				}
+				*finalReq = append(*finalReq, cr.data...)
+				return clientConn, wrapPendingRead(destConn, destCh), false, false, nil
+			}
+			// Client closed or errored without sending any body bytes: finish
+			// waiting for the server's 2xx response.
+			var dr connReadResult
+			select {
+			case <-ctx.Done():
+				return clientConn, wrapPendingRead(destConn, destCh), false, false, ctx.Err()
+			case dr = <-destCh:
+			}
+			if len(dr.data) > 0 {
+				if _, werr := clientConn.Write(dr.data); werr != nil {
+					return clientConn, destConn, false, false, werr
+				}
+				*resp = append(*resp, dr.data...)
+				_, doneNow, ferr := frame.end(*resp)
+				if ferr != nil {
+					return clientConn, destConn, false, false, ferr
+				}
+				if doneNow {
+					return clientConn, destConn, true, false, nil
+				}
+			}
+			if dr.err != nil {
+				if errors.Is(dr.err, io.EOF) {
+					return clientConn, destConn, true, true, nil
+				}
+				return clientConn, destConn, false, false, dr.err
+			}
+
+		case dr := <-destCh:
+			if len(dr.data) > 0 {
+				*resp = append(*resp, dr.data...)
+				_, doneNow, ferr := frame.end(*resp)
+				if ferr != nil {
+					return wrapPendingRead(clientConn, pendingClientCh()), destConn, false, false, ferr
+				}
+				if doneNow {
+					// Check whether client body bytes already arrived before
+					// delivering the final response chunk; otherwise keep the
+					// pending client reader attached for any keep-alive next
+					// request (or EOF).
+					if clientActive {
+						select {
+						case cr := <-clientCh:
+							clientActive = false
+							if _, werr := clientConn.Write(dr.data); werr != nil {
+								return clientConn, destConn, false, false, werr
+							}
+							if len(cr.data) > 0 {
+								if _, werr := destConn.Write(cr.data); werr != nil {
+									return clientConn, destConn, false, false, werr
+								}
+								*finalReq = append(*finalReq, cr.data...)
+								return clientConn, destConn, false, false, nil
+							}
+							return clientConn, destConn, true, false, nil
+						default:
+						}
+					}
+					if _, werr := clientConn.Write(dr.data); werr != nil {
+						return wrapPendingRead(clientConn, pendingClientCh()), destConn, false, false, werr
+					}
+					return wrapPendingRead(clientConn, pendingClientCh()), destConn, true, false, nil
+				}
+				if _, werr := clientConn.Write(dr.data); werr != nil {
+					return wrapPendingRead(clientConn, pendingClientCh()), destConn, false, false, werr
+				}
+			}
+			if dr.err != nil {
+				if errors.Is(dr.err, io.EOF) {
+					return wrapPendingRead(clientConn, pendingClientCh()), destConn, true, true, nil
+				}
+				return wrapPendingRead(clientConn, pendingClientCh()), destConn, false, false, dr.err
+			}
+		}
+	}
 }

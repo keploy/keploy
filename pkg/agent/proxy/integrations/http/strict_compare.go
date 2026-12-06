@@ -554,6 +554,40 @@ func strictDiff(ctx context.Context, input *req, live destination, m *models.Moc
 	return strictDiffWith(ctx, input, live, m, n, nil, nil)
 }
 
+// strictHeadDiff compares only the request head (method, destination, path,
+// query, and headers) without inspecting the request body. Used during the
+// pre-100-continue probe to check whether an earlier accepted recording matches
+// the incoming Expect: 100-continue request head before its body is read.
+func strictHeadDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) []strictField {
+	r := m.Spec.HTTPReq
+	if r == nil {
+		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
+	}
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
+	var out []strictField
+	if string(r.Method) != input.method {
+		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
+	}
+	for _, d := range destinationDiff(live, m) {
+		out = append(out, field(d))
+	}
+	recPath, recQuery := recordedStrictURL(m)
+	livePath := ""
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath, liveQuery = input.url.Path, input.url.Query()
+	}
+	out = append(out, k.pathDiffs(recPath, livePath)...)
+	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
+	var absentOK func(key, recVal string) bool
+	if k.n.absent != nil {
+		absentOK = k.n.absent.AbsentOK(m)
+	}
+	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
+	return out
+}
+
 // strictDiffWith is strictDiff with exact leaf places in but excused (as
 // learned noise is, never bypassing type, presence, pattern guards, or
 // declared clock rules) and, when bgSpans is non-nil, learned clock reads
@@ -1441,6 +1475,9 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 		if name == "host" || name == "content-length" || strings.HasPrefix(name, "keploy") || k.n.header[name] {
 			continue
 		}
+		if name == "transfer-encoding" && expectContinueRefusedOnly(k.envCtx) {
+			continue
+		}
 		rv, inRec := recH[name]
 		lvs, inLive := liveH[name]
 		path := "header." + name
@@ -1546,7 +1583,11 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 		}
 		switch name {
 		case "x-amz-content-sha256":
-			if samePayloadHash(rv, lvs, sent) {
+			if expectContinueRefusedOnly(k.envCtx) {
+				if strings.EqualFold(strings.TrimSpace(rv), strings.TrimSpace(strings.Join(lvs, ","))) {
+					continue
+				}
+			} else if samePayloadHash(rv, lvs, sent) {
 				continue
 			}
 		default:
