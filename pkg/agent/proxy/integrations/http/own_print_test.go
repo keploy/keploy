@@ -253,6 +253,9 @@ func TestARecordingOnlyPrintedKeepsNoReadOfItsBody(t *testing.T) {
 // again.
 func TestARecordingServedToManyCallsIsRenderedOnce(t *testing.T) {
 	setProven(t, false)
+	// servedRenders outlives the test: a run before this one in the same
+	// binary (-count=N) left this recording's render in it.
+	servedRenders.reset()
 	x := &models.Mock{Name: "x", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{
 		Method: "POST", URL: "http://api.local/rendered-once", Header: map[string]string{"Content-Type": "application/json"}, Body: `{"q":"rendered-once"}`}}}
 	before := rendersMade.Load()
@@ -280,6 +283,13 @@ func TestARecordingServedToManyCallsIsRenderedOnce(t *testing.T) {
 			t.Fatalf("after a change to %s the report renders %q (%d renders), want %q rendered again", change.name, got, rendersMade.Load()-before, want)
 		}
 	}
+}
+
+// reset drops every rendered request k keeps.
+func (k *keptRenders) reset() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.of, k.bytes = nil, 0
 }
 
 // The rendered requests kept start again from none past maxKeptRenders.
