@@ -781,11 +781,11 @@ func TestKeploysOwnDialsDoNotRunOutOfSourcePorts(t *testing.T) {
 			go func() { // the app closes once keploy has
 				_, _ = io.Copy(io.Discard, c)
 				if n == 64 {
-					// Delay the last round-0 peer close past a 2 s scheduling
+					// Delay the last round-0 peer close past a 2.5 s scheduling
 					// stall so the test proves round 1 waits for actual
 					// TIME_WAIT entry + kernel monotonic tick rather than a
 					// fixed wall-clock sleep.
-					time.Sleep(2200 * time.Millisecond)
+					time.Sleep(2600 * time.Millisecond)
 				}
 				_ = c.Close()
 				serverClosed <- struct{}{}
