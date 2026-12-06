@@ -350,6 +350,52 @@ func TestHTTPTiedAfter_OwnParallelReadsPairWithMatchingRecording(t *testing.T) {
 			t.Fatalf("own refusal unexpectedly crossed into pool recording: got=%v miss=%+v", got, miss)
 		}
 	})
+
+	// Own recordings with a different drift set must never be tried via
+	// httpTiedAfter: when the closer recording (1 drift, url.query.a) refuses,
+	// a same-key own recording that drifts in a different/wider set of places
+	// (2 drifts, url.query.a and url.query.b) must not be tried even if both
+	// of its drifts would otherwise be learnable variables.
+	t.Run("never tries own recording with a different drift set", func(t *testing.T) {
+		const (
+			recOther  = "69f0cccc1111222233334444"
+			liveOther = "69f1dddd5555666677778888"
+		)
+		tr3 := learn.NewTracker()
+		tr3.NewSet()
+		ctx3 := learn.WithTracker(context.Background(), tr3)
+		h3, n3, opts3 := learnAmbient()
+
+		mList3 := learnRecorded("mock-list-3", 1*time.Second, "GET", "http://api.test/v1/tokens", "", nil, `{"keys":["`+staticID+`"]}`)
+		mCreateA := learnRecorded("mock-create-a", 2*time.Second, "POST", "http://api.test/v1/tokens", `{"id":"`+recFresh+`"}`, nil, `{"ok":true}`)
+		mCreateB := learnRecorded("mock-create-b", 3*time.Second, "POST", "http://api.test/v1/other", `{"id":"`+recOther+`"}`, nil, `{"ok":true}`)
+		// 1 drift against live: url.query.a (staticID -> liveFresh, refused because staticID stayed unchanged in mList3).
+		mOneDrift := learnRecorded("mock-one-drift", 4*time.Second, "GET", "http://api.test/v1/tokens?a="+staticID+"&b="+liveOther, "", nil, `{"id":"`+staticID+`"}`)
+		// 2 drifts against live: url.query.a (recFresh -> liveFresh) and url.query.b (recOther -> liveOther).
+		mTwoDrifts := learnRecorded("mock-two-drifts", 5*time.Second, "GET", "http://api.test/v1/tokens?a="+recFresh+"&b="+recOther, "", nil, `{"id":"`+recFresh+`"}`)
+
+		tr3.Begin()
+		db3 := &learnDb{
+			perTest: []*models.Mock{mList3, mCreateA, mCreateB, mOneDrift, mTwoDrifts},
+			observe: tr3.ServedMock,
+		}
+		if got, miss, err := h3.learnMatch(ctx3, liveReq("GET", "http://api.test/v1/tokens", ""), db3, n3, opts3); err != nil || got == nil {
+			t.Fatalf("list failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		if got, miss, err := h3.learnMatch(ctx3, liveReq("POST", "http://api.test/v1/tokens", `{"id":"`+liveFresh+`"}`), db3, n3, opts3); err != nil || got == nil {
+			t.Fatalf("createA failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		if got, miss, err := h3.learnMatch(ctx3, liveReq("POST", "http://api.test/v1/other", `{"id":"`+liveOther+`"}`), db3, n3, opts3); err != nil || got == nil {
+			t.Fatalf("createB failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		got, miss, err := h3.learnMatch(ctx3, liveReq("GET", "http://api.test/v1/tokens?a="+liveFresh+"&b="+liveOther, ""), db3, n3, opts3)
+		if err != nil {
+			t.Fatalf("learnMatch err: %v", err)
+		}
+		if got != nil || miss == nil {
+			t.Fatalf("own refusal unexpectedly tried recording with different drift set: got=%v miss=%+v", got, miss)
+		}
+	})
 }
 
 type trailFullRoundDb struct {

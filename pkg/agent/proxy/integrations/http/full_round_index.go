@@ -307,9 +307,6 @@ func (h *HTTP) tryExactLearnMatch(
 		firstMatch, firstRec, firstRP, firstOwn, hasDeclared, poolGroup = m, recShape, rp, false, decl, pg
 	}
 
-	if !firstOwn && integrations.TrailOf(mockDb, firstMatch.Name).Test != "" {
-		return fullRoundOutcome{step: fullRoundFallback}, nil
-	}
 	for _, gm := range poolGroup {
 		if integrations.TrailOf(mockDb, gm.Name).Test != "" {
 			return fullRoundOutcome{step: fullRoundFallback}, nil
