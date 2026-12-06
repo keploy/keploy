@@ -163,6 +163,109 @@ func TestHTTPTiedAfter_TrailingCleanupPairsWithMatchingTrailedTest(t *testing.T)
 			t.Fatalf("got=%v miss=%+v; want miss naming first candidate %s", got, miss, trailA)
 		}
 	})
+
+	t.Run("refusing trailing recording never crosses into plain pool recording", func(t *testing.T) {
+		const (
+			recPoolNoise  = "69f0aaaa1111222233334444"
+			livePoolNoise = "69f1bbbb5555666677778888"
+		)
+		tracker := learn.NewTracker()
+		tracker.NewSet()
+		ctx := learn.WithTracker(context.Background(), tracker)
+		h, n, opts := learnAmbient()
+		opts.LearnPool = true
+
+		mA := makeSender(senderA, 1*time.Second, recA)
+		mTrailA := s3LearnMock(trailA, 5*time.Second, host, "org.example/checkpoints/"+recA+"/")
+		mPoolPlain := s3LearnMock("mock-pool-plain", 6*time.Second, host, "org.example/checkpoints/"+recPoolNoise+"/")
+
+		tracker.Begin()
+		dbA := &learnDb{perTest: []*models.Mock{mA}, observe: tracker.ServedMock}
+		if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/clusters", `{"id":"`+liveA+`"}`), dbA, n, opts); err != nil || got == nil {
+			t.Fatalf("test-A sender failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		tracker.End()
+
+		// In the gap after test A, mTrailA (trailed) precedes mPoolPlain (plain pool).
+		// Live call carries an unseen ID (KindNoise for mPoolPlain, refused by mTrailA);
+		// httpTiedAfter must keep trailed recordings separate from plain pool recordings.
+		base := &learnDb{
+			mockMemDb: mockMemDb{mocks: []*models.Mock{mTrailA, mPoolPlain}},
+			observe:   tracker.ServedMock,
+		}
+		db := &trailLearnDb{
+			learnDb: base,
+			trails: map[string]learn.Trail{
+				trailA: {Test: testA, Mocks: []string{senderA}},
+			},
+			bgNames:  map[string]bool{trailA: true},
+			bgRules:  true,
+			allMocks: []*models.Mock{mA, mTrailA, mPoolPlain},
+		}
+		liveCall := liveReq("GET", "http://"+host+"/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/"+livePoolNoise+"/", "")
+		got, miss, err := h.learnMatch(ctx, liveCall, db, n, opts)
+		if err != nil {
+			t.Fatalf("learnMatch err: %v", err)
+		}
+		if got != nil || miss == nil || miss.closest == nil || miss.closest.Name != trailA {
+			t.Fatalf("trailed refusal unexpectedly crossed into plain pool: got=%v miss=%+v", got, miss)
+		}
+	})
+
+	t.Run("open test refusing own recording ahead of earlier trailing recording pairs with trail", func(t *testing.T) {
+		tracker := learn.NewTracker()
+		tracker.NewSet()
+		ctx := learn.WithTracker(context.Background(), tracker)
+		h, n, opts := learnAmbient()
+
+		mA := makeSender(senderA, 1*time.Second, recA)
+		mListB := learnRecorded("mock-list-b", 3*time.Second, "GET", "http://api.test/clusters", "", nil, `{"ids":["`+recB+`"]}`)
+		mOwnB := s3LearnMock("mock-own-b", 4*time.Second, host, "org.example/checkpoints/"+recB+"/")
+		mTrailA := s3LearnMock(trailA, 5*time.Second, host, "org.example/checkpoints/"+recA+"/")
+
+		tracker.Begin()
+		dbA := &learnDb{perTest: []*models.Mock{mA}, observe: tracker.ServedMock}
+		if got, miss, err := h.learnMatch(ctx, liveReq("POST", "http://api.test/clusters", `{"id":"`+liveA+`"}`), dbA, n, opts); err != nil || got == nil {
+			t.Fatalf("test-A sender failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+		tracker.End()
+
+		tracker.Begin()
+		base := &learnDb{
+			perTest:   []*models.Mock{mListB, mOwnB},
+			mockMemDb: mockMemDb{mocks: []*models.Mock{mTrailA}},
+			observe:   tracker.ServedMock,
+		}
+		db := &trailLearnDb{
+			learnDb: base,
+			trails: map[string]learn.Trail{
+				trailA: {Test: testA, Mocks: []string{senderA}},
+			},
+			bgNames:  map[string]bool{trailA: true},
+			bgRules:  true,
+			allMocks: []*models.Mock{mA, mListB, mOwnB, mTrailA},
+		}
+		if got, miss, err := h.learnMatch(ctx, liveReq("GET", "http://api.test/clusters", ""), db, n, opts); err != nil || got == nil {
+			t.Fatalf("test-B list failed: got=%v miss=%+v err=%v", got, miss, err)
+		}
+
+		// Test A's trailing cleanup arrives while test B has an unspent own mock of
+		// the same shape (mOwnB refuses liveA because recB appeared unchanged in mListB).
+		liveCall := liveReq("GET", "http://"+host+"/artifact-bucket/?list-type=2&prefix=org.example/checkpoints/"+liveA+"/", "")
+		got, miss, err := h.learnMatch(ctx, liveCall, db, n, opts)
+		if err != nil {
+			t.Fatalf("learnMatch err: %v", err)
+		}
+		if !provenswitch.On() {
+			if got != nil || miss == nil {
+				t.Fatalf("without proven switch expected fail-closed in later test window, got=%v miss=%+v", got, miss)
+			}
+			return
+		}
+		if got == nil || got.Name != trailA {
+			t.Fatalf("got=%v miss=%+v; want %s", got, miss, trailA)
+		}
+	})
 }
 
 // TestHTTPTiedAfter_OwnParallelReadsPairWithMatchingRecording verifies that
