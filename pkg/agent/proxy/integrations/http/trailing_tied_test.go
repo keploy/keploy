@@ -345,6 +345,13 @@ func TestHTTPFollowsVariables_RegisteredAndValidates(t *testing.T) {
 		if ok, why := fn(clockConflict); ok || !strings.Contains(why, "learned both as variable tsVar") {
 			t.Fatalf("followsVariables(clock conflict) = (%v, %q); want false naming clock conflict", ok, why)
 		}
+		// Replay's fitVariablesIn must refuse the exact same fixture with the
+		// same clock-conflict reason (parity with followsVariables).
+		base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		liveCall := liveReq("POST", "http://api.test/events", `{"ts":"2026-12-05T12:00:01Z"}`)
+		liveCall.arrived = base.Add(time.Second)
+		matched, _, diag := matchVarIn(t, clockConn(true, base), newHTTP(), &varDb{perTest: []*models.Mock{at(clockConflict, 1)}}, liveCall)
+		wantProblem(t, matched, diag, "learned both as variable tsVar")
 	})
 }
 
