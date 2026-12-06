@@ -109,22 +109,25 @@ type Config struct {
 	// yet) can still be answered with a handshake it did not ask for: this
 	// is the escape hatch for that, and unlike DisableMysqlAutoDetect it
 	// keeps record-time detection working.
-	DisableMysqlEndpointDrift bool     `json:"disableMysqlEndpointDrift" yaml:"disableMysqlEndpointDrift" mapstructure:"disableMysqlEndpointDrift"`
-	EnableTesting             bool     `json:"enableTesting" yaml:"-" mapstructure:"enableTesting"`
-	GenerateGithubActions     bool     `json:"generateGithubActions" yaml:"generateGithubActions" mapstructure:"generateGithubActions"`
-	KeployContainer           string   `json:"keployContainer" yaml:"keployContainer" mapstructure:"keployContainer"`
-	KeployNetwork             string   `json:"keployNetwork" yaml:"keployNetwork" mapstructure:"keployNetwork"`
-	CommandType               string   `json:"cmdType" yaml:"cmdType" mapstructure:"cmdType"`
-	Contract                  Contract `json:"contract" yaml:"contract" mapstructure:"contract"`
-	Mock                      MockCmd  `json:"mock" yaml:"mock" mapstructure:"mock"`
-	Agent                     Agent    `json:"agent" yaml:"agent" mapstructure:"agent"`
-	Async                     Async    `json:"async" yaml:"async" mapstructure:"async"`
-	InCi                      bool     `json:"inCi" yaml:"inCi" mapstructure:"inCi"`
-	InstallationID            string   `json:"-" yaml:"-" mapstructure:"-"`
-	ServerPort                uint32   `json:"serverPort" yaml:"serverPort" mapstructure:"serverPort"`
-	Version                   string   `json:"-" yaml:"-" mapstructure:"-"`
-	APIServerURL              string   `json:"-" yaml:"-" mapstructure:"-"`
-	GitHubClientID            string   `json:"-" yaml:"-" mapstructure:"-"`
+	DisableMysqlEndpointDrift bool   `json:"disableMysqlEndpointDrift" yaml:"disableMysqlEndpointDrift" mapstructure:"disableMysqlEndpointDrift"`
+	EnableTesting             bool   `json:"enableTesting" yaml:"-" mapstructure:"enableTesting"`
+	GenerateGithubActions     bool   `json:"generateGithubActions" yaml:"generateGithubActions" mapstructure:"generateGithubActions"`
+	KeployContainer           string `json:"keployContainer" yaml:"keployContainer" mapstructure:"keployContainer"`
+	KeployNetwork             string `json:"keployNetwork" yaml:"keployNetwork" mapstructure:"keployNetwork"`
+	CommandType               string `json:"cmdType" yaml:"cmdType" mapstructure:"cmdType"`
+	// ExplicitCommandType records that the caller explicitly passed --cmd-type
+	// with a non-empty value on the command line (never read from keploy.yml).
+	ExplicitCommandType bool     `json:"-" yaml:"-" mapstructure:"-"`
+	Contract            Contract `json:"contract" yaml:"contract" mapstructure:"contract"`
+	Mock                MockCmd  `json:"mock" yaml:"mock" mapstructure:"mock"`
+	Agent               Agent    `json:"agent" yaml:"agent" mapstructure:"agent"`
+	Async               Async    `json:"async" yaml:"async" mapstructure:"async"`
+	InCi                bool     `json:"inCi" yaml:"inCi" mapstructure:"inCi"`
+	InstallationID      string   `json:"-" yaml:"-" mapstructure:"-"`
+	ServerPort          uint32   `json:"serverPort" yaml:"serverPort" mapstructure:"serverPort"`
+	Version             string   `json:"-" yaml:"-" mapstructure:"-"`
+	APIServerURL        string   `json:"-" yaml:"-" mapstructure:"-"`
+	GitHubClientID      string   `json:"-" yaml:"-" mapstructure:"-"`
 	// InMemoryCompose holds docker-compose YAML content in memory to avoid writing
 	// sensitive environment variables (secrets, tokens) to disk. When set, the
 	// compose command uses "-f -" and pipes this content via stdin.

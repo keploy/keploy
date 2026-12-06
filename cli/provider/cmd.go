@@ -1130,19 +1130,34 @@ func mentionsDockerBinary(command string) bool {
 	return false
 }
 
+// explicitCmdType returns the normalized --cmd-type flag value when the caller
+// explicitly passed --cmd-type on the command line, or "" otherwise.
+func explicitCmdType(cmd *cobra.Command) string {
+	if cmd == nil || !cmd.Flags().Changed("cmd-type") {
+		return ""
+	}
+	v, err := cmd.Flags().GetString("cmd-type")
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // refuseEngineCommand refuses a command that starts its application in a
 // container keploy cannot capture:
 //
 //   - one on a container engine this build cannot drive (engine.Unsupported);
-//   - one keploy would run as a host process: an engine invocation, as the
-//     command's application (engine.Invocation: a command that only starts
-//     dependencies in containers runs its application on the host, and is
-//     fine), that the kind detection does not spell out (sudo -E docker run,
+//   - one keploy would run as a host process or inside an already-running
+//     container: a container command classified by engine.RunsInContainer
+//     (foreground starts via engine.Invocation, container exec via
+//     engine.ExecInvocation, or standalone detached starts; a command that only
+//     starts dependencies or runs setup execs before a host application is
+//     fine) that kind detection does not rewrite (sudo -E docker run,
 //     /usr/bin/podman run, the engine's own flags before the subcommand, a
-//     build before it, a subcommand keploy does not drive such as podman kube
-//     play). That resolves to native, keploy runs the engine CLI as the
-//     application, and the container it starts is out of sight: the run used
-//     to end with nothing recorded, and no word why.
+//     build before it, container exec, or a subcommand keploy does not drive
+//     such as podman kube play). That resolves to native, keploy runs the
+//     engine CLI as the application, and the container is out of sight: the
+//     run used to end with nothing recorded, and no word why.
 //
 // Callers pass the command that will actually run (a base path or
 // --from-container sets it aside, and then nothing is refused), and call it
@@ -1159,12 +1174,7 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	}
 	// The flag as given, not the type it resolved to: `--cmd-type=` resolves
 	// by detection, which is native for exactly the spellings this catches.
-	explicit := ""
-	if cmd.Flags().Changed("cmd-type") {
-		if v, err := cmd.Flags().GetString("cmd-type"); err == nil {
-			explicit = strings.ToLower(strings.TrimSpace(v))
-		}
-	}
+	explicit := explicitCmdType(cmd)
 	if utils.CmdType(explicit) == utils.Native {
 		return nil
 	}
@@ -1180,10 +1190,23 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 	}
 	if utils.IsDockerCmd(kind) {
 		// A container kind runs on the engine the command drives, detached
-		// or not.
+		// or not. Also check RunsInContainer so a mixed-engine chain cannot
+		// bypass an unsupported engine check behind a detached prefix, and
+		// refuse container exec forms (e.g. `docker compose exec`) unless the
+		// caller explicitly passed --cmd-type.
+		if name, ok := engine.RunsInContainer(command); ok && !engine.Supported(name) {
+			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+			return engine.Unsupported(name)
+		}
 		if name := engine.Detect(command); !engine.Supported(name) {
 			utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 			return engine.Unsupported(name)
+		}
+		if explicit == "" {
+			if name, isExec := engine.ExecInvocation(command); isExec {
+				utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+				return engine.ExecUnsupported(name)
+			}
 		}
 		return nil
 	}
@@ -1191,13 +1214,17 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 		return err
 	}
-	name, ok := engine.Invocation(command)
+	name, ok := engine.RunsInContainer(command)
 	if !ok {
 		return nil
 	}
 	if !engine.Supported(name) {
 		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 		return engine.Unsupported(name)
+	}
+	if _, isExec := engine.ExecInvocation(command); isExec {
+		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+		return engine.ExecUnsupported(name)
 	}
 	utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
 	return fmt.Errorf("keploy captures a container's traffic only from a command that starts with "+
@@ -1968,6 +1995,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return err
 		}
 		c.cfg.CommandType = commandType
+		c.cfg.ExplicitCommandType = explicitCmdType(cmd) != ""
 		if (c.cfg.CommandType == string(utils.Native) || c.cfg.CommandType == string(utils.Empty)) && !nativeCommandSupportedHere() {
 			return nativeUnsupportedError(runtime.GOOS, runtime.GOARCH)
 		}
@@ -3095,6 +3123,7 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		return err
 	}
 	c.cfg.CommandType = commandType
+	c.cfg.ExplicitCommandType = explicitCmdType(cmd) != ""
 	// --from-container IS the command type. Nothing can detect it: detection
 	// reads the command string, and this mode has none. Refuse a contradicting
 	// --cmd-type rather than silently picking one, because the two disagree
