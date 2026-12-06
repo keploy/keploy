@@ -3,6 +3,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,13 @@ import (
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
+
+// errUnsupportedMethod reports a request whose method models.PathItem cannot
+// hold (only GET, POST, PUT, PATCH and DELETE). Callers in the schema
+// generators treat it as a skip: warn and move on to the next request instead
+// of aborting generation for the whole test set. Every other conversion
+// error stays fatal.
+var errUnsupportedMethod = errors.New("unsupported method")
 
 // contractService implements the Service interface
 type contract struct {
@@ -182,8 +190,7 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 			Responses:   byCode,
 		}
 	default:
-		utils.LogError(logger, err, "Unsupported Method")
-		return models.OpenAPI{}, err
+		return models.OpenAPI{}, fmt.Errorf("%w: %q", errUnsupportedMethod, custom.Spec.Request.Method)
 	}
 
 	// Extract the URL path
@@ -262,6 +269,7 @@ func (s *contract) GenerateMocksSchemas(ctx context.Context, services []string, 
 		var duplicateServices []string
 
 		// Loop through each HTTP mock to generate OpenAPI documentation.
+	mockLoop:
 		for _, mock := range httpMocks {
 			var isAppend bool // Flag to indicate whether to append to existing mocks.
 
@@ -278,18 +286,24 @@ func (s *contract) GenerateMocksSchemas(ctx context.Context, services []string, 
 				for _, mapping := range serviceMappings {
 					if mapping == mock.Spec.Request.URL {
 
+						// Convert the HTTP mock to OpenAPI documentation.
+						openapi, err := s.HTTPDocToOpenAPI(s.logger, *mock)
+						if errors.Is(err, errUnsupportedMethod) {
+							s.logger.Warn("skipping mock with unsupported method", zap.String("mock", mock.Name), zap.String("service", service), zap.String("testSetID", testSetID), zap.String("method", string(mock.Spec.Request.Method)), zap.String("url", mock.Spec.Request.URL), zap.Error(err))
+							continue mockLoop
+						}
+						if err != nil {
+							utils.LogError(s.logger, err, "failed to convert the yaml file to openapi")
+							return fmt.Errorf("failed to convert the yaml file to openapi")
+						}
+
 						// Check for duplicate services to append the mock to the existing mocks.yaml before.
+						// Recorded only after a successful conversion, so a skipped
+						// unsupported mock does not consume the service's first write.
 						if yaml.Contains(duplicateServices, service) {
 							isAppend = true
 						} else {
 							duplicateServices = append(duplicateServices, service)
-						}
-
-						// Convert the HTTP mock to OpenAPI documentation.
-						openapi, err := s.HTTPDocToOpenAPI(s.logger, *mock)
-						if err != nil {
-							utils.LogError(s.logger, err, "failed to convert the yaml file to openapi")
-							return fmt.Errorf("failed to convert the yaml file to openapi")
 						}
 
 						// Validate the generated OpenAPI schema.
@@ -348,6 +362,10 @@ func (s *contract) GenerateTestsSchemas(ctx context.Context, selectedTests []str
 			httpSpec.Version = string(tc.Version)
 
 			openapi, err := s.HTTPDocToOpenAPI(s.logger, httpSpec)
+			if errors.Is(err, errUnsupportedMethod) {
+				s.logger.Warn("skipping test case with unsupported method", zap.String("testCase", tc.Name), zap.String("testSetID", testSetID), zap.String("method", string(tc.HTTPReq.Method)), zap.String("url", tc.HTTPReq.URL), zap.Error(err))
+				continue
+			}
 			if err != nil {
 				utils.LogError(s.logger, err, "failed to convert the yaml file to openapi")
 				return fmt.Errorf("failed to convert the yaml file to openapi")
