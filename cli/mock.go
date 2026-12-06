@@ -55,6 +55,21 @@ Examples:
 	return cmd
 }
 
+// noPositionalArgsBeforeDash refuses stray positional arguments before `--`
+// (such as unquoted words split out of `-c`) while allowing `-- <args...>` so
+// callers and wrappers can forward extra arguments to the underlying test
+// runner.
+func noPositionalArgsBeforeDash(cmd *cobra.Command, args []string) error {
+	dash := cmd.ArgsLenAtDash()
+	if dash < 0 {
+		return cobra.NoArgs(cmd, args)
+	}
+	if dash > 0 {
+		return cobra.NoArgs(cmd, args[:dash])
+	}
+	return nil
+}
+
 // MockRecord builds `keploy mock record`. Exported so enterprise can compose it.
 // It does NOT call AddFlags — the parent's loop does.
 func MockRecord(ctx context.Context, logger *zap.Logger, serviceFactory ServiceFactory, cmdConfigurator CmdConfigurator) *cobra.Command {
@@ -62,7 +77,7 @@ func MockRecord(ctx context.Context, logger *zap.Logger, serviceFactory ServiceF
 		Use:     "record",
 		Short:   "Record the outgoing dependency calls your test command makes",
 		Example: `keploy mock record -c "pytest" --name default`,
-		Args:    cobra.NoArgs,
+		Args:    noPositionalArgsBeforeDash,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
@@ -122,7 +137,7 @@ func MockReplay(ctx context.Context, logger *zap.Logger, serviceFactory ServiceF
 		Use:     "replay",
 		Short:   "Replay recorded mocks while your test command runs",
 		Example: `keploy mock replay -c "pytest" --name default --on-miss fail`,
-		Args:    cobra.NoArgs,
+		Args:    noPositionalArgsBeforeDash,
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return cmdConfigurator.Validate(ctx, cmd)
 		},
