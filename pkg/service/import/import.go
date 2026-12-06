@@ -78,7 +78,11 @@ func (pi *PostmanImporter) Import(collectionPath, basePath string) error {
 	// Check for empty responses if basePath is not provided
 	emptyResponsesExist := pi.scanForEmptyResponses(postmanCollection)
 	if emptyResponsesExist {
-		if !pi.promptUserForCapture() {
+		capture, err := pi.promptUserForCapture()
+		if err != nil {
+			return err
+		}
+		if !capture {
 			pi.toCapture = false
 			pi.logger.Info("Few test cases will be skipped as responses are missing from the collection")
 		}
@@ -364,16 +368,40 @@ func (pi *PostmanImporter) scanForEmptyResponses(collection *PostmanCollectionSt
 	return false
 }
 
-func (pi *PostmanImporter) promptUserForCapture() bool {
+// promptUserForCapture asks whether to capture the missing responses. It returns
+// the context's error if the import is canceled while it waits for the answer.
+func (pi *PostmanImporter) promptUserForCapture() (bool, error) {
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Print("Some responses are empty. We need to hit the server to record these responses. Is your server running? (yes/no): ")
-	response, err := reader.ReadString('\n')
-	if err != nil {
-		pi.logger.Error("Failed to read user input", zap.Error(err))
-		return false
+
+	type answer struct {
+		text string
+		err  error
 	}
-	response = strings.TrimSpace(strings.ToLower(response))
-	return response == "yes"
+	// A blocked read of stdin cannot be interrupted, so it runs in a goroutine
+	// that nothing waits for (an errgroup would): on cancellation it is left
+	// behind and ends with the process. The buffer lets it finish if it can.
+	answers := make(chan answer, 1)
+	go func() {
+		defer utils.Recover(pi.logger)
+		text, err := reader.ReadString('\n')
+		answers <- answer{text: text, err: err}
+	}()
+
+	select {
+	case <-pi.ctx.Done():
+		return false, pi.ctx.Err()
+	case a := <-answers:
+		// The interrupt that canceled the import can also end the read.
+		if err := pi.ctx.Err(); err != nil {
+			return false, err
+		}
+		if a.err != nil {
+			pi.logger.Error("Failed to read user input", zap.Error(a.err))
+			return false, nil
+		}
+		return strings.TrimSpace(strings.ToLower(a.text)) == "yes", nil
+	}
 }
 
 func (pi *PostmanImporter) processEmptyResponse(testItem *TestData, globalVariables map[string]string, basePath string) error {
