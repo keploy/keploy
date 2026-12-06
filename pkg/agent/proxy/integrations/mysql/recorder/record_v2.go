@@ -1676,12 +1676,25 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	// nothing shows where a packet starts, and bytes the floor dropped
 	// (Session.NextRequest) are not read.
 	walk := &packetWalk{}
+	// shadowWalk holds a copy of walk's un-reanchored mid-packet state across
+	// a hook-miss re-anchor proof exchange and the first recorded exchange
+	// after it, providing 2-exchange defense-in-depth against 1- and
+	// 2-exchange corrupted-header split tails where the un-reanchored walk
+	// lands back on a packet boundary at the end of those responses. (On every
+	// spec-compliant zero-byte-loss MySQL server, faultMidPacket is identically
+	// false so neither reanchoring nor shadowWalk ever runs.)
+	var shadowWalk packetWalk
 	// cutUnproven: nothing proved where the answer to the exchange the last
 	// re-align left out starts (it was taken up at a cut, fail, or a held
 	// PREPARE's settle faulted at it), so the next cut is proven only by a
 	// walk that starts at that answer's own start.
 	var cutUnproven bool
-	sess.DestStream.Tap(walk.feed)
+	sess.DestStream.Tap(func(b []byte) {
+		walk.feed(b)
+		if shadowWalk.on {
+			shadowWalk.feed(b)
+		}
+	})
 	defer sess.DestStream.Tap(nil)
 	defer func() {
 		if taken != nil && taken.read {
@@ -1755,7 +1768,39 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	// came first, and a client taken for pipelining on it lost the rest of its
 	// connection's recording at the first response it could not frame.
 	var lastAnswerSeq uint32
+	var faultStraddleFirst, faultStraddleLast uint32
+	faultMidPacket := false
 	pipelined := false
+	// lastHookLoss tracks the cumulative capture-hook loss count captured at
+	// connection start (or read once at command-phase entry when no baseline
+	// was attached) and raised once a hook-loss realign completes. Otherwise
+	// consulted only when a re-align cut fails, so healthy exchanges pay zero
+	// per-exchange overhead.
+	// lossResync stays armed only while realignAnswer advances past
+	// errReadPastCommand to the clean chunk boundary (and retires as soon as
+	// the packet walk re-anchors or serverRealign clears), bounding relaxation
+	// strictly to the affected fault.
+	lastHookLoss := initialHookLoss(ctx, sess)
+	lossResync := false
+	var resyncLossMark uint64
+	hasNewHookLoss := func() bool {
+		if lossResync {
+			return true
+		}
+		if now := currentHookLoss(ctx, sess); now > lastHookLoss {
+			lossResync, resyncLossMark = true, now
+			return true
+		}
+		return false
+	}
+	retireLossResync := func() {
+		if lossResync {
+			if resyncLossMark > lastHookLoss {
+				lastHookLoss = resyncLossMark
+			}
+			lossResync = false
+		}
+	}
 	// malformed holds the capture numbers of the chunks the commands without
 	// an answer that did not decode began in, since the last command the
 	// server answers, in the order sent: a server may answer each of them
@@ -1767,6 +1812,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	// recording stops in is t's when t has a mock, which spans this command
 	// too. The mocks queued behind t do not depend on its answer.
 	stopIn := func(t *takenUp, reqTs time.Time, err error) error {
+		shadowWalk.on = false
 		stopTs := reqTs
 		if t != nil {
 			if t.emit != nil {
@@ -1780,6 +1826,15 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	stopUnconfirmed := func(t *takenUp, reqTs time.Time, why string) error {
 		return stopIn(t, reqTs, found("V2: mysql answer taken up after a response left out is not confirmed", framingLost("the answer to the command taken up after a response left out is not confirmed: %s", why)))
 	}
+	confirmTaken := func(t *takenUp, confirmAt uint32, pipelined bool, next fakeconn.Chunk, nextErr error, shadowStillMid bool) string {
+		if why := t.confirm(confirmAt, pipelined, next, nextErr); why != "" {
+			return why
+		}
+		if t.checkShadow && !shadowStillMid {
+			return "the un-reanchored packet walk reached a packet boundary at the end of the response, so it may be the tail of the exchange left out rather than a new answer"
+		}
+		return ""
+	}
 	// fail handles an exchange whose command was read at reqTs and whose
 	// response could not be handled (err). A stream or a recording that ended
 	// stops in no exchange (leaveOutInFlight). Lost framing leaves the
@@ -1791,7 +1846,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	// stop for it: the connection goes on being recorded. Any other error, or
 	// lost framing of a pipelining client's response, stops the recording in
 	// the exchange (leaveOutInFlight).
-	fail := func(reqTs time.Time, err error) error {
+	fail := func(reqTs time.Time, err error, seq *packetSeq) error {
 		if err == nil || streamEnded(err) {
 			return err
 		}
@@ -1811,11 +1866,13 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		cutUnproven = taken != nil
 		if t := taken; t != nil {
 			taken = nil
-			if walk.startedOff(t.first) {
+			shadowWalk.on = false
+			if t.reanchoring || walk.startedOff(t.first) {
 				// The first packet read where the answer to the command taken
 				// up should start is not at the sequence id that answer starts
-				// at: what the re-align took for its start is not proven to
-				// be (takenUp). No second re-align.
+				// at (or this exchange was proving a hook-miss re-anchor): what
+				// the re-align took for its start is not proven to be
+				// (takenUp). No second re-align.
 				realign = false
 				err = found("V2: mysql answer taken up after a response left out does not frame", framingLost("the answer to the command taken up after a response left out is not confirmed (%v)", err))
 			}
@@ -1832,6 +1889,13 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			return leaveOutInFlight(sess, reqTs, err)
 		}
 		carry = nil
+		if seq != nil {
+			faultStraddleFirst, faultStraddleLast = seq.straddleFirst, seq.straddleLast
+			faultMidPacket = walk.midPacket()
+		} else {
+			faultStraddleFirst, faultStraddleLast = 0, 0
+			faultMidPacket = false
+		}
 		decodeCtx.LastOp.Store(clientKey, wire.RESET)
 		decodeCtx.MarkDatabaseUnknown()
 		leaveOut(sess, reqTs, later(reqTs, sess.DestStream.LastReadTime()), leftOutAlone(err))
@@ -1844,27 +1908,89 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 	// command read at reqTs, after a response left out (fail): what the server
 	// sent before that command was captured is the rest of the response left
 	// out, which the command's floor drops (answerStartsAfter). A stream that
-	// cannot be cut there stops the recording, as lost framing does.
-	realignAnswer := func(reqTs time.Time, cmdFirst uint32, respFirst byte) error {
+	// cannot be cut there stops the recording, as lost framing does — unless
+	// BOTH per-connection framing-loss evidence AND a new kernel-skipped hook
+	// call are present, and even then a hook-loss signal only ever justifies
+	// leaving exchanges out (never taking an exchange up):
+	//   - when an anchored packetWalk already lost packet-boundary sync inside
+	//     a response-packet read (faultMidPacket, set ONLY when seq != nil and
+	//     a header sequence-id rejection left walk mid-packet — impossible on a
+	//     zero-byte-loss spec-compliant MySQL server), AND bytes already read
+	//     crossed into this command's answer (errReadPastCommand) via a single
+	//     straddling response packet (faultStraddleFirst < cmdFirst <=
+	//     faultStraddleLast), leave this exchange out, reset packetWalk's
+	//     exchange mark with cutUnproven=true, and keep advancing;
+	//   - when faultMidPacket is true and packetWalk is still mid-packet at the
+	//     clean chunk boundary (walk.midPacket()), save the un-reanchored walk
+	//     in shadowWalk, retire lossResync, and full-protocol-frame this
+	//     command's response as a non-emitting re-anchor proof exchange
+	//     (reanchoring=true): it NEVER emits a mock, any framing fault stops
+	//     closed, walk re-anchors at the top of the loop once the response is
+	//     read whole, and confirmation at the next command requires both capture
+	//     order (0 leftover bytes) and shadowWalk still mid-packet (2-exchange
+	//     defense-in-depth against 1- and 2-exchange corrupted-header split
+	//     tails, checked on both the re-anchor exchange and the first recorded
+	//     exchange after it).
+	skipUnderHookLoss := func(reqTs time.Time, cmdBuf []byte, reason, warnMsg string, err error, nextStep string) {
+		leaveOut(sess, reqTs, later(reqTs, sess.DestStream.LastReadTime()), fmt.Errorf("%s", reason))
+		warnLimited(logger, sess, warnMsg, err, nextStep)
+		clearSkippedCommandState(decodeCtx, clientKey, cmdBuf)
+		malformed = nil
+		lastEnd = later(lastEnd, reqTs)
+		clientRealign = true
+	}
+	realignAnswer := func(reqTs time.Time, cmdFirst, cmdLast uint32, respFirst byte, cmdBuf []byte) (bool, bool, error) {
 		before := sess.DestStream.Consumed()
-		err := answerStartsAfter(sess, cmdFirst, sess.ClientStream.LastReadConnSeq())
+		err := answerStartsAfter(sess, cmdFirst, cmdLast)
+		straddled := cmdFirst != 0 &&
+			faultStraddleFirst != 0 &&
+			(fakeconn.Chunk{ConnSeq: faultStraddleFirst}).CapturedBefore(cmdFirst) &&
+			!(fakeconn.Chunk{ConnSeq: faultStraddleLast}).CapturedBefore(cmdFirst)
+		if errors.Is(err, errReadPastCommand) &&
+			faultMidPacket &&
+			straddled &&
+			hasNewHookLoss() {
+			skipUnderHookLoss(reqTs, cmdBuf,
+				"its answer was already read into after a capture hook miss; it is left out alone, and the connection's recording goes on from a later command",
+				"V2: mysql exchange left out while resyncing after a capture hook miss; the connection's recording goes on from a later command",
+				err,
+				"user traffic is unaffected. The previous response crossed into this command's answer after a kernel-skipped capture hook; the test cases recorded over this exchange are left out of the recording, and the connection's later queries are recorded")
+			walk.mark(respFirst)
+			cutUnproven = true
+			return true, false, nil
+		}
 		if err == nil {
 			if why := walk.cut(respFirst, cutUnproven); why != "" {
+				if faultMidPacket && walk.midPacket() && hasNewHookLoss() {
+					shadowWalk = *walk
+					serverRealign = false
+					faultStraddleFirst, faultStraddleLast = 0, 0
+					faultMidPacket = false
+					retireLossResync()
+					warnLimited(logger, sess,
+						"V2: mysql exchange left out to re-anchor packet walk after a capture hook miss; the connection's recording goes on from a later command",
+						fmt.Errorf("the server's packets do not show the response left out ended at the cut: %s", why),
+						"user traffic is unaffected. The packet walk lost boundary after a kernel-skipped capture hook; this exchange's response is framed to prove the boundary and left out so the connection's later queries are recorded")
+					return false, true, nil
+				}
 				err = fmt.Errorf("the server's packets do not show the response left out ended at the cut: %s", why)
 			}
 		}
 		if err != nil {
 			if streamEnded(err) {
-				return err
+				return false, false, err
 			}
 			err = framingLost("the answer to the command after a response left out cannot be found on the server's stream: %v", err)
 			warnFramingLost(logger, sess, "V2: mysql response framing lost; the connection is no longer recorded", err)
-			return leaveOutInFlight(sess, reqTs, err)
+			return false, false, leaveOutInFlight(sess, reqTs, err)
 		}
 		serverRealign = false
+		faultStraddleFirst, faultStraddleLast = 0, 0
+		faultMidPacket = false
+		retireLossResync()
 		logger.Debug("V2: skipped the rest of a mysql response left out; the recording goes on from the next command",
 			zap.String("connID", sess.ClientConnID), zap.Int64("skippedBytes", sess.DestStream.Consumed()-before))
-		return nil
+		return false, false, nil
 	}
 	// The loop does not end on the context's end: at the recording's stop a
 	// recorder behind its capture still holds commands and answers the relay
@@ -2008,13 +2134,18 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			// bytes.
 			var next fakeconn.Chunk
 			var nextErr error
+			shadowStillMid := shadowWalk.midPacket()
 			if serverRealign {
 				// t is nil: an exchange taken up is confirmed or left out
 				// before the next re-align.
-				if err := realignAnswer(reqTs, first.ConnSeq, respFirst); err != nil {
+				skipped, reanchoring, err := realignAnswer(reqTs, first.ConnSeq, sess.ClientStream.LastReadConnSeq(), respFirst, cmdBuf)
+				if err != nil {
 					return err
 				}
-				taken = &takenUp{reqTs: reqTs, first: respFirst}
+				if skipped {
+					continue
+				}
+				taken = &takenUp{reqTs: reqTs, first: respFirst, reanchoring: reanchoring, checkShadow: reanchoring}
 				walk.mark(respFirst)
 			} else if err := func() error {
 				// settled: a PREPARE held for its framing is settled here.
@@ -2076,13 +2207,16 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				return nil
 			}(); err != nil {
 				if t != nil {
+					if t.reanchoring {
+						return stopIn(t, reqTs, err)
+					}
 					// The PREPARE taken up is left out (heldPrepare.settle),
 					// or recorded as the server dropped the connection after
 					// it: only then is there a mock to confirm. The packet it
 					// read is no proof of either, and the re-align that the
 					// fault takes up next (fail) proves its own cut.
 					if t.emit != nil {
-						if why := t.confirm(first.ConnSeq, pipelined, next, nextErr); why != "" {
+						if why := confirmTaken(t, first.ConnSeq, pipelined, next, nextErr, shadowStillMid); why != "" {
 							return stopUnconfirmed(t, reqTs, why)
 						}
 					}
@@ -2182,7 +2316,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 					}
 				}
 				malformed = nil
-				if err := fail(reqTs, err); err != nil {
+				if err := fail(reqTs, err, nil); err != nil {
 					return err
 				}
 				// Unless proven, nothing proves where this command's answer
@@ -2210,22 +2344,31 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				}
 				if err != nil {
 					if t != nil {
-						if why := t.confirm(confirmAt, pipelined, next, nextErr); why != "" {
+						if why := confirmTaken(t, confirmAt, pipelined, next, nextErr, shadowStillMid); why != "" {
 							return stopUnconfirmed(t, reqTs, why)
 						}
 						t.release()
+						shadowWalk.on = false
 					}
-					if err := fail(reqTs, err); err != nil {
+					if err := fail(reqTs, err, nil); err != nil {
 						return err
 					}
 					continue
 				}
 			}
 			if t != nil {
-				if why := t.confirm(confirmAt, pipelined, next, nextErr); why != "" {
+				if why := confirmTaken(t, confirmAt, pipelined, next, nextErr, shadowStillMid); why != "" {
 					return stopUnconfirmed(t, reqTs, why)
 				}
 				t.release()
+				if t.reanchoring {
+					// Keep shadowWalk alive across the first recorded exchange
+					// too as 2-exchange defense-in-depth against 1- and
+					// 2-exchange corrupted-header split tails.
+					taken = &takenUp{reqTs: reqTs, first: respFirst, checkShadow: true}
+				} else {
+					shadowWalk.on = false
+				}
 			}
 			// The server's stream is at this command's answer: what settle,
 			// the ERRs to commands without an answer and the floor took off it
@@ -2279,7 +2422,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				_, resTs, rerr := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, op, &seq, &carry)
 				decodeCtx.LastOp.Store(clientKey, wire.RESET)
 				if rerr != nil && !errors.Is(rerr, errNotRecorded) {
-					if err := fail(reqTs, rerr); err != nil {
+					if err := fail(reqTs, rerr, &seq); err != nil {
 						return err
 					}
 					continue
@@ -2292,7 +2435,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				continue
 			}
 			err = found("V2: failed to decode mysql command", framingLost("a command that does not decode (%v), whose response it cannot frame", err))
-			if err := fail(reqTs, err); err != nil {
+			if err := fail(reqTs, err, nil); err != nil {
 				return err
 			}
 			continue
@@ -2339,7 +2482,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			if cmdBuf[4] == comStmtFetch {
 				seq := responseSeq("COM_STMT_FETCH", respFirst)
 				if err := frameFetchReply(ctx, logger, sess, decodeCtx, &seq, &carry); err != nil {
-					if err := fail(reqTs, err); err != nil {
+					if err := fail(reqTs, err, &seq); err != nil {
 						return err
 					}
 					continue
@@ -2353,7 +2496,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			shape, known := singlePacketReply[cmdBuf[4]]
 			if !known {
 				err := found("V2: unsupported mysql command", framingLost("command %s, whose response it cannot frame", cmdPkt.Header.Type))
-				if err := fail(reqTs, err); err != nil {
+				if err := fail(reqTs, err, nil); err != nil {
 					return err
 				}
 				continue
@@ -2361,14 +2504,14 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			seq := responseSeq(cmdPkt.Header.Type, respFirst)
 			reply, err := firstResponsePacket(ctx, logger, sess, &seq, &carry)
 			if err != nil {
-				if err := fail(reqTs, err); err != nil {
+				if err := fail(reqTs, err, &seq); err != nil {
 					return err
 				}
 				continue
 			}
 			if len(reply) < 5 || !shape(reply[4]) {
 				err := framingLostAt(logger, sess, "command %s answered with a packet that is not its reply", cmdPkt.Header.Type)
-				if err := fail(reqTs, err); err != nil {
+				if err := fail(reqTs, err, &seq); err != nil {
 					return err
 				}
 				continue
@@ -2408,7 +2551,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			continue
 		}
 		if err != nil {
-			if err := fail(reqTs, err); err != nil {
+			if err := fail(reqTs, err, &seq); err != nil {
 				return err
 			}
 			continue
@@ -2432,6 +2575,13 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				cmdPkt.Header.Type,
 				respBundle.Header.Type,
 				reqTs, resTs, currentDB, currentDBUnknown)
+		}
+		if taken != nil && taken.reanchoring {
+			// A re-anchor proof exchange never records a mock under a hook-loss
+			// signal: once confirmed, it is left out cleanly as an orphan span.
+			record = func(resTs time.Time) {
+				leaveOut(sess, reqTs, resTs, fmt.Errorf("its response was framed to re-anchor packet walk after a capture hook miss; it is left out alone, and the connection's recording goes on from its next command"))
+			}
 		}
 		if sp, ok := respBundle.Message.(*mysql.StmtPrepareOkPacket); ok && leavesFramingOpen(decodeCtx, sp) {
 			// Its response is read whole: holding it is no pending work. The
@@ -2658,9 +2808,14 @@ func notAResponseHead(logger *zap.Logger, sess *supervisor.Session, command stri
 // refusing it on its header when its sequence id is not the next one (see
 // packetSeq), before waiting for the payload that header claims.
 func readResponsePacket(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, seq *packetSeq, part string) ([]byte, error) {
+	var pktStart uint32
+	if p, perr := sess.DestStream.Peek(); perr == nil {
+		pktStart = p.ConnSeq
+	}
 	buf, err := readPacketChecked(logger, sess.DestStream, func(header []byte) error {
 		return seq.take(header, part)
 	})
+	seq.recordStraddle(pktStart, sess.DestStream.LastReadConnSeq())
 	if err != nil {
 		if errors.Is(err, ErrFramingLost) {
 			err = found("V2: mysql response packet out of sequence", err)
