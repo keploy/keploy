@@ -2208,22 +2208,28 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			// green. It learns nothing, and its miss goes on to the steps
 			// that answer or name a recording made elsewhere (the
 			// pairing, the miss's lookup), or names it here.
-			var place *unreadPlace
-			if x, err := exactlyElsewhere(input, mockDb, sc, live, liveShape, n, elsewhereCounts(own, read.windows)); errors.As(err, &place) {
-				if _, warned := h.placeWarned.LoadOrStore(placeWarning{epoch: read.round.epoch, mock: place.mock}, true); !warned {
-					h.Logger.Warn("a recording of the test set declares a variable at a place keploy cannot read, so the learn step cannot tell whether a call of its operation is exactly that recording: it learns nothing from such a call, which misses. Correct or remove the variable in the test set's mocks.yaml, or record again, then run again",
-						zap.String("recording", place.mock), zap.String("variable", place.variable), zap.String("place", models.FieldShape(place.place)))
+			checkElsewhere := func(forOwn bool, target *models.Mock) (*learnMiss, bool) {
+				var place *unreadPlace
+				if x, err := exactlyElsewhere(input, mockDb, sc, live, liveShape, n, elsewhereCounts(forOwn, read.windows)); errors.As(err, &place) {
+					if _, warned := h.placeWarned.LoadOrStore(placeWarning{epoch: read.round.epoch, mock: place.mock}, true); !warned {
+						h.Logger.Warn("a recording of the test set declares a variable at a place keploy cannot read, so the learn step cannot tell whether a call of its operation is exactly that recording: it learns nothing from such a call, which misses. Correct or remove the variable in the test set's mocks.yaml, or record again, then run again",
+							zap.String("recording", place.mock), zap.String("variable", place.variable), zap.String("place", models.FieldShape(place.place)))
+					}
+					r := learn.Result{Outcome: learn.Miss, Index: -1, Why: "keploy cannot read where the recording " + place.mock + " declares its variable " + place.variable + " (" + strconv.Quote(place.place) + "), so it cannot tell whether this request is exactly " + place.mock + " rather than a changed call of " + target.Name + ", and learns nothing from it"}
+					return &learnMiss{res: r, closest: target, pool: sc.http, steps: placeSteps}, true
+				} else if err != nil {
+					h.Logger.Warn("keploy cannot read every recording of the test set, so its learn step cannot tell whether this call is exactly one of them: it learns nothing from the call, which misses. Fix what the error names, then run again",
+						zap.String("mock", target.Name), zap.Error(utils.WithholdInput(err)))
+					r := learn.Result{Outcome: learn.Miss, Index: -1, Why: "keploy cannot read every recording of the test set (" + err.Error() + "), so it cannot tell whether this request is exactly one of them rather than a changed call of " + target.Name + ", and learns nothing from it"}
+					return &learnMiss{res: r, closest: target, pool: sc.http, steps: unreadSteps}, true
+				} else if x != nil {
+					r := learn.Result{Outcome: learn.Miss, Index: -1, Why: elsewhereWhy(x, target, read.round.where(), read.windows)}
+					return &learnMiss{res: r, closest: x, pool: sc.http, steps: elsewhereSteps}, true
 				}
-				res = learn.Result{Outcome: learn.Miss, Index: -1, Why: "keploy cannot read where the recording " + place.mock + " declares its variable " + place.variable + " (" + strconv.Quote(place.place) + "), so it cannot tell whether this request is exactly " + place.mock + " rather than a changed call of " + m.Name + ", and learns nothing from it"}
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http, steps: placeSteps}, nil
-			} else if err != nil {
-				h.Logger.Warn("keploy cannot read every recording of the test set, so its learn step cannot tell whether this call is exactly one of them: it learns nothing from the call, which misses. Fix what the error names, then run again",
-					zap.String("mock", m.Name), zap.Error(utils.WithholdInput(err)))
-				res = learn.Result{Outcome: learn.Miss, Index: -1, Why: "keploy cannot read every recording of the test set (" + err.Error() + "), so it cannot tell whether this request is exactly one of them rather than a changed call of " + m.Name + ", and learns nothing from it"}
-				return nil, &learnMiss{res: res, closest: m, pool: sc.http, steps: unreadSteps}, nil
-			} else if x != nil {
-				res = learn.Result{Outcome: learn.Miss, Index: -1, Why: elsewhereWhy(x, m, read.round.where(), read.windows)}
-				return nil, &learnMiss{res: res, closest: x, pool: sc.http, steps: elsewhereSteps}, nil
+				return nil, false
+			}
+			if miss, hit := checkElsewhere(own, m); hit {
+				return nil, miss, nil
 			}
 			if stuck(m, read.at) {
 				return refused(m, res, sc)
@@ -2271,10 +2277,21 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				// different tests or parallel reads of distinct IDs). Try
 				// each tied unspent pairable recording of the same scope in
 				// recorded order; if none holds, keep the first refusal.
+				checkedPoolElsewhere := !own
 				for _, t := range httpTiedAfter(liveShape, res, sc, mockDb) {
 					tm := sc.mocks[t.at]
 					if stuck(tm, read.at) {
 						continue
+					}
+					if !sc.own[t.at] && !checkedPoolElsewhere {
+						// When an own candidate refuses and httpTiedAfter tries
+						// a non-own trailing recording, enforce pool-side
+						// elsewhereCounts(false, ...) so a later test's exact
+						// staged recording is never paired onto a trailing mock.
+						checkedPoolElsewhere = true
+						if miss, hit := checkElsewhere(false, tm); hit {
+							return nil, miss, nil
+						}
 					}
 					tplan, tanswered, tlearned, _, twhy := judgePaired(tm, sc.cands[t.at], sc.own[t.at], t.diff.Drift)
 					if twhy == "" {

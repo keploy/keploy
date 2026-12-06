@@ -3022,17 +3022,16 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 	}
 	// A per-test recording of a stateful dependency, as a recorder that states
 	// lifetimes writes it (ConsumeCursorSaturate). Message deliveries (e.g.
-	// SQS ReceiveMessage with Messages) are single-consume events and must
-	// never take the keeping/cursor-saturate path.
-	if lifetime == models.LifetimePerTest && updatedMock.TestModeInfo.Consume == models.ConsumeCursorSaturate && matchedMock.StatesLifetime() && !models.IsMessageDelivery(matchedMock) {
+	// SQS ReceiveMessage with Messages) and trailing recordings (single-consume
+	// for their trailed test) must never take the keeping/cursor-saturate path.
+	if lifetime == models.LifetimePerTest && updatedMock.TestModeInfo.Consume == models.ConsumeCursorSaturate && matchedMock.StatesLifetime() && !models.IsMessageDelivery(matchedMock) && integrations.TrailOf(mockDb, matchedMock.Name).Test == "" {
 		used := *matchedMock
 		attach(&used.Spec)
 		// No open test's own (openTestOwner: no test is open, or every test
 		// may be served it): served as a reusable recording is, marked used
 		// and neither consumed nor kept, so whichever call comes next may be
-		// served it too. A trailing recording is single-consume for its trailed
-		// test, so it skips this shortcut and consumes below.
-		if !ownedBy(ctx)(matchedMock) && integrations.TrailOf(mockDb, matchedMock.Name).Test == "" {
+		// served it too.
+		if !ownedBy(ctx)(matchedMock) {
 			return mockDb.MarkMockAsUsed(used)
 		}
 		// The open test's own, matched byte for byte by the exact-body pass,

@@ -677,3 +677,155 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 		}
 	})
 }
+
+type trailRepeatDb struct {
+	*mockMemDb
+	trails     map[string]learn.Trail
+	markedUsed []string
+	kept       []string
+}
+
+func (d *trailRepeatDb) TrailOf(mock string) learn.Trail { return d.trails[mock] }
+
+func (d *trailRepeatDb) MarkMockAsUsed(m models.Mock) bool {
+	d.markedUsed = append(d.markedUsed, m.Name)
+	return true
+}
+
+func (d *trailRepeatDb) KeepForRepeats(name string) {
+	d.kept = append(d.kept, name)
+}
+
+// TestConsumeWith_TrailingConsumeCursorSaturateSingleConsumes verifies that a
+// trailing worker recording with LifetimePerTest + ConsumeCursorSaturate +
+// StatesLifetime always single-consumes (DeleteFilteredMock) even on the
+// exact-body stateful replay path (statefulMocksKey + keepForRepeatsKey), and
+// never takes the MarkMockAsUsed + KeepForRepeats path.
+func TestConsumeWith_TrailingConsumeCursorSaturateSingleConsumes(t *testing.T) {
+	h := newHTTP()
+	m := learnRecorded("mock-trail-exact", time.Second, "GET", "http://api.test/cleanup/1", "", nil, `{"ok":true}`)
+	m.Spec.Metadata = map[string]string{
+		models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+	}
+	m.TestModeInfo.Lifetime = models.LifetimePerTest
+	m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+	m.TestModeInfo.LifetimeDerived = true
+
+	base := &mockMemDb{deleteFilteredReturn: true}
+	db := &trailRepeatDb{
+		mockMemDb: base,
+		trails: map[string]learn.Trail{
+			m.Name: {Test: "test-a", Mocks: []string{"mock-sender-a"}},
+		},
+	}
+
+	ctx := context.WithValue(context.Background(), statefulMocksKey{}, true)
+	ctx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+	if ok := h.consumeWith(ctx, m, db, func(*models.MockSpec) {}); !ok {
+		t.Fatal("consumeWith(trailing ConsumeCursorSaturate) = false; want true")
+	}
+	if len(db.markedUsed) != 0 || len(db.kept) != 0 {
+		t.Fatalf("trailing recording entered MarkMockAsUsed/KeepForRepeats: marked=%v kept=%v; want single-consume via DeleteFilteredMock", db.markedUsed, db.kept)
+	}
+	if base.deletedFiltered == nil || base.deletedFiltered.Name != m.Name {
+		t.Fatalf("DeleteFilteredMock got %v; want %s", base.deletedFiltered, m.Name)
+	}
+}
+
+type trailElsewhereDb struct {
+	*trailLearnDb
+	winStart time.Time
+	winEnd   time.Time
+	testOf   map[time.Time]string
+}
+
+func (d *trailElsewhereDb) InTestWindow(t time.Time) bool {
+	return !t.Before(d.winStart) && !t.After(d.winEnd)
+}
+
+func (d *trailElsewhereDb) InRecordedTestWindow(t time.Time) (bool, bool) {
+	_, ok := d.testOf[t]
+	return ok, true
+}
+
+func (d *trailElsewhereDb) SameRecordedTestWindow(a, b time.Time) (bool, bool) {
+	ta, okA := d.testOf[a]
+	tb, okB := d.testOf[b]
+	return okA && okB && ta == tb, true
+}
+
+func (d *trailElsewhereDb) RecordedTestAt(t time.Time) string {
+	return d.testOf[t]
+}
+
+func (d *trailElsewhereDb) BeforeTestWindow(t time.Time) (bool, bool) {
+	if t.IsZero() {
+		return false, false
+	}
+	return t.Before(d.winStart), true
+}
+
+// TestHTTPTiedAfter_OwnToTrailedChecksElsewhereForLaterTest verifies that when
+// an unspent own recording refuses and httpTiedAfter considers a non-own
+// trailing recording behind it, learnMatchIn enforces pool-side
+// elsewhereCounts(false, ...) so a call that matches a later test's exact
+// staged recording fails closed naming that later recording instead of pairing
+// and learning noise onto the trailing mock.
+func TestHTTPTiedAfter_OwnToTrailedChecksElsewhereForLaterTest(t *testing.T) {
+	const (
+		staticID = "69f000001111222233334444"
+		recA     = "69f0abcd1234567890abcdef"
+		liveC    = "69f199998888777766665555"
+	)
+	tracker := learn.NewTracker()
+	tracker.NewSet()
+	ctx := learn.WithTracker(context.Background(), tracker)
+	h, n, opts := learnAmbient()
+	opts.LearnPool = true
+
+	mListB := learnRecorded("mock-list-b", 10*time.Second, "GET", "http://api.test/v1/tokens", "", nil, `{"keys":["`+staticID+`"]}`)
+	mOwnB := learnRecorded("mock-own-b", 11*time.Second, "GET", "http://api.test/v1/tokens/"+staticID, "", nil, `{"id":"`+staticID+`"}`)
+	mTrailA := learnRecorded("mock-trail-a", 5*time.Second, "GET", "http://api.test/v1/tokens/"+recA, "", nil, `{"id":"`+recA+`"}`)
+	mLaterC := learnRecorded("mock-later-c", 20*time.Second, "GET", "http://api.test/v1/tokens/"+liveC, "", nil, `{"id":"`+liveC+`"}`)
+
+	tracker.Begin()
+	base := &learnDb{
+		perTest:   []*models.Mock{mListB, mOwnB},
+		mockMemDb: mockMemDb{mocks: []*models.Mock{mTrailA}},
+		staged:    []*models.Mock{mListB, mOwnB, mTrailA, mLaterC},
+		observe:   tracker.ServedMock,
+	}
+	db := &trailElsewhereDb{
+		trailLearnDb: &trailLearnDb{
+			learnDb: base,
+			trails: map[string]learn.Trail{
+				mTrailA.Name: {Test: "test-a", Mocks: []string{"mock-sender-a"}},
+			},
+			bgNames: map[string]bool{mTrailA.Name: true},
+		},
+		winStart: mListB.Spec.ReqTimestampMock,
+		winEnd:   mOwnB.Spec.ReqTimestampMock.Add(2 * time.Second),
+		testOf: map[time.Time]string{
+			mListB.Spec.ReqTimestampMock:  "test-b",
+			mOwnB.Spec.ReqTimestampMock:   "test-b",
+			mLaterC.Spec.ReqTimestampMock: "test-c",
+		},
+	}
+
+	if got, miss, err := h.learnMatch(ctx, liveReq("GET", "http://api.test/v1/tokens", ""), db, n, opts); err != nil || got == nil {
+		t.Fatalf("list failed: got=%v miss=%+v err=%v", got, miss, err)
+	}
+	got, miss, err := h.learnMatch(ctx, liveReq("GET", "http://api.test/v1/tokens/"+liveC, ""), db, n, opts)
+	if err != nil {
+		t.Fatalf("learnMatch err: %v", err)
+	}
+	if got != nil || miss == nil {
+		t.Fatalf("own->trailed fallback paired call matching later test recording: got=%v miss=%+v", got, miss)
+	}
+	if !strings.Contains(miss.res.Why, mLaterC.Name) {
+		t.Fatalf("miss reason %q does not name later test recording %s", miss.res.Why, mLaterC.Name)
+	}
+	if len(base.pooled) != 0 {
+		t.Fatalf("trailing mock unexpectedly learned noise: pooled=%d", len(base.pooled))
+	}
+}
