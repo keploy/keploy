@@ -103,18 +103,19 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		}
 	}
 
-	t.Run("non-list GET is rejected by kvListOf", func(t *testing.T) {
+	t.Run("non-list GET is rejected by putFollows", func(t *testing.T) {
 		plain := learnRecorded("m", 100*time.Millisecond, "GET", "/v1/secret/metadata/keploy/personal-access-tokens/_user/keploy.io/"+kpRecBy, "", kpVault, `{}`)
-		if _, ok := kvListOf(plain); ok {
-			t.Fatal("GET without ?list=true was treated as KV LIST")
+		if putFollows(plain, putMock) {
+			t.Fatal("GET without ?list=true followed child data PUT as KV LIST")
 		}
 		extra := learnRecorded("m2", 100*time.Millisecond, "GET", kvListPath(kpRecBy)+"&extra=1", "", kpVault, `{}`)
-		if _, ok := kvListOf(extra); ok {
-			t.Fatal("GET with extra query param was treated as KV LIST")
+		if putFollows(extra, putMock) {
+			t.Fatal("GET with extra query param followed child data PUT as KV LIST")
 		}
 		noMeta := learnRecorded("m3", 100*time.Millisecond, "GET", "/v1/secret/data/keploy/dir?list=true", "", kpVault, `{}`)
-		if _, ok := kvListOf(noMeta); ok {
-			t.Fatal("GET without metadata segment was treated as KV LIST")
+		noMetaChild := learnRecorded("m3-child", 50*time.Millisecond, "PUT", "/v1/secret/data/keploy/dir/"+recKey, "{}", kpVault, `{}`)
+		if putFollows(noMeta, noMetaChild) {
+			t.Fatal("GET without metadata segment followed child data PUT as KV LIST")
 		}
 	})
 
@@ -190,6 +191,37 @@ func TestKVListReadBackFailClosed(t *testing.T) {
 		tr.ServedMock(putMock)
 		if !hasMatchingPut(tr, listMock) {
 			t.Fatal("hasMatchingPut returned false for matching child data PUT")
+		}
+	})
+
+	t.Run("child PUT on another host does not leak into LIST readback", func(t *testing.T) {
+		otherHostHdr := map[string]string{"Host": "other-vault.test:8200", "X-Vault-Request": "true"}
+		otherHostPut := learnRecorded("mock-other-host-put", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), otherHostHdr, `{"data":{"version":1}}`)
+		if putFollows(listMock, otherHostPut) {
+			t.Fatal("putFollows returned true for child PUT on another host")
+		}
+		a, ok := putAccess(listMock, []*models.Mock{otherHostPut}, []learn.Earlier{mkEarlier("mock-other-host-put", kpLiveBy, liveKey)}, liveListShape)
+		if !ok {
+			t.Fatal("putAccess returned ok=false")
+		}
+		if storedAny(a.Written) || len(a.Read) != 0 {
+			t.Fatalf("expected child PUT on another host to not link, got Written=%+v Read=%+v", a.Written, a.Read)
+		}
+		for _, proven := range []string{"1", "0"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				mocks := []*models.Mock{
+					learnRecorded("mock-0", 1100*time.Millisecond, "PUT", kvDataPath(kpRecBy, recKey), kpPut(recKey, kpRecBy, kpRecNano), otherHostHdr, `{"data":{"version":1}}`),
+					learnRecorded("mock-1", 1300*time.Millisecond, "GET", kvListPath(kpRecBy), "", kpVault, kvListAnswer(`"`+recKey+`"`)),
+				}
+				_, served := kpRun(t, proven, mocks, []*req{
+					live("PUT", kvDataPath(kpLiveBy, liveKey), kpPut(liveKey, kpLiveBy, kpLiveNano), otherHostHdr),
+					live("GET", kvListPath(kpLiveBy), "", kpVault),
+				})
+				want := kvListAnswer(`"` + recKey + `"`)
+				if got := served[1].Spec.HTTPResp.Body; got != want {
+					t.Fatalf("KV LIST leaked child PUT from another host:\ngot  %s\nwant %s", got, want)
+				}
+			})
 		}
 	})
 

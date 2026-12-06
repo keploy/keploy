@@ -122,6 +122,27 @@ func TestAClientIDNoEarlierLeafHoldsWholeInBothRunsStaysRefused(t *testing.T) {
 			t.Fatalf("bound whole to %s %s: %s; want no whole bind to another test's place", d.From.Mock, d.From.Path, d.Line)
 		}
 	})
+	t.Run("paired signed token with forged signature or payload does not bind whole", func(t *testing.T) {
+		pRec, pLive := sealedPair(t, 1794446576090003375, "paired")
+		pOther, _ := sealedPair(t, 1794446576090003375+int64(time.Hour), "paired")
+		recPay, recSig, _ := strings.Cut(pRec, ".")
+		livePay, liveSig, _ := strings.Cut(pLive, ".")
+		otherPay, otherSig, _ := strings.Cut(pOther, ".")
+		for _, tc := range []struct{ name, rq, fq string }{
+			{"forged signature in live request", pRec, livePay + "." + otherSig},
+			{"forged payload in live request", pRec, otherPay + "." + liveSig},
+			{"forged signature in recorded request", recPay + "." + otherSig, pLive},
+			{"forged payload in recorded request", otherPay + "." + recSig, pLive},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, d := range Decide(staffBlockCall(t, pRec, pLive, tc.rq, tc.fq)) {
+					if d.Outcome == OutcomeValue && d.At.Word < 0 {
+						t.Fatalf("unexpected whole bind with forged token: %s", d.Line)
+					}
+				}
+			})
+		}
+	})
 	t.Run("non-signed paired words read one by one", func(t *testing.T) {
 		const (
 			rVal = "order,69f0abcd1234567890abcdef,item,111111112222222233333333"

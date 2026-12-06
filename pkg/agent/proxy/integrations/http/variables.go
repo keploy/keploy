@@ -828,21 +828,21 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 			if l.body && l.kind != r.kind && typeChange == nil {
 				typeChange = typeChanged(m.Name, d.name, vp, r.raw, l.raw)
 			}
-			if clock {
-				// A read of the application's clock a variable also binds or
-				// uses keeps the call's own live value so fitsRecording
-				// (strictDiff) checks it against this call's clock window,
-				// while liveAt records it for holdVariables (parity with
-				// Mongo's variable pass).
-			} else if k := leafKey(vp.place); vp.whole() {
-				if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
-					return nil, nil
+			// A read of the application's clock a variable also binds or uses
+			// keeps the call's own live value so fitsRecording (strictDiff)
+			// checks it against this call's clock window, while liveAt records
+			// it for holdVariables (parity with Mongo's variable pass).
+			if !clock {
+				if k := leafKey(vp.place); vp.whole() {
+					if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
+						return nil, nil
+					}
+				} else {
+					if wordsAt[k] == nil {
+						wordLeaves = append(wordLeaves, k)
+					}
+					wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 				}
-			} else {
-				if wordsAt[k] == nil {
-					wordLeaves = append(wordLeaves, k)
-				}
-				wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 			}
 			liveAt[vp.key()] = l
 			if leaf, ok := learn.LeafPath(vp.place.String()); ok {

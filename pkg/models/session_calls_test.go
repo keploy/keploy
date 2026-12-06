@@ -342,6 +342,10 @@ func TestSessionCallRule_ExactPath(t *testing.T) {
 		covered, named     bool
 	}{
 		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens", true, true},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens/", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokensx", false, false},
+		{"GET", "localhost:8200", "/V1/SECRET/METADATA/KEPLOY/PERSONAL-ACCESS-TOKENS", false, false},
+		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/Personal-Access-Tokens", false, false},
 		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens/_user/sa", false, false},
 		{"POST", "localhost:8200", "/v1/secret/metadata/keploy/personal-access-tokens", false, false},
 		{"GET", "localhost:8200", "/v1/secret/metadata/keploy/no-method", true, false},
