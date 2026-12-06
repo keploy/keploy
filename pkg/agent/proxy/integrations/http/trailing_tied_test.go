@@ -212,9 +212,14 @@ func TestHTTPTiedAfter_OwnParallelReadsPairWithMatchingRecording(t *testing.T) {
 	}
 
 	// Own recordings must never cross into plain pool recordings via httpTiedAfter:
-	// when an unspent own recording refuses and a matching plain pool recording
-	// sits in the pool, learnMatch must fail closed instead of pairing the pool mock.
+	// when an unspent own recording refuses and a plain pool recording whose drift
+	// is learnable noise (KindNoise, which learnPlan allows on pool mocks) sits in
+	// the pool, learnMatch must still fail closed instead of pairing the pool mock.
 	t.Run("never crosses into plain pool recording when own refuses", func(t *testing.T) {
+		const (
+			recPoolNoise  = "69f0aaaa1111222233334444"
+			livePoolNoise = "69f1bbbb5555666677778888"
+		)
 		tr2 := learn.NewTracker()
 		tr2.NewSet()
 		ctx2 := learn.WithTracker(context.Background(), tr2)
@@ -222,23 +227,19 @@ func TestHTTPTiedAfter_OwnParallelReadsPairWithMatchingRecording(t *testing.T) {
 		opts2.LearnPool = true
 
 		mList2 := learnRecorded("mock-list-2", 1*time.Second, "GET", "http://api.test/v1/tokens", "", nil, `{"keys":["`+staticID+`"]}`)
-		mCreate2 := learnRecorded("mock-create-2", 2*time.Second, "POST", "http://api.test/v1/tokens", `{"id":"`+recFresh+`"}`, nil, `{"ok":true}`)
 		mOwnStatic := learnRecorded("mock-own-static", 3*time.Second, "GET", "http://api.test/v1/tokens/"+staticID, "", nil, `{"id":"`+staticID+`"}`)
-		mPoolFresh := learnRecorded("mock-pool-fresh", 4*time.Second, "GET", "http://api.test/v1/tokens/"+recFresh, "", nil, `{"id":"`+recFresh+`"}`)
+		mPoolNoise := learnRecorded("mock-pool-noise", 4*time.Second, "GET", "http://api.test/v1/tokens/"+recPoolNoise, "", nil, `{"id":"`+recPoolNoise+`"}`)
 
 		tr2.Begin()
 		db2 := &learnDb{
-			perTest:   []*models.Mock{mList2, mCreate2, mOwnStatic},
-			mockMemDb: mockMemDb{mocks: []*models.Mock{mPoolFresh}},
+			perTest:   []*models.Mock{mList2, mOwnStatic},
+			mockMemDb: mockMemDb{mocks: []*models.Mock{mPoolNoise}},
 			observe:   tr2.ServedMock,
 		}
 		if got, miss, err := h2.learnMatch(ctx2, liveReq("GET", "http://api.test/v1/tokens", ""), db2, n2, opts2); err != nil || got == nil {
 			t.Fatalf("list failed: got=%v miss=%+v err=%v", got, miss, err)
 		}
-		if got, miss, err := h2.learnMatch(ctx2, liveReq("POST", "http://api.test/v1/tokens", `{"id":"`+liveFresh+`"}`), db2, n2, opts2); err != nil || got == nil {
-			t.Fatalf("create failed: got=%v miss=%+v err=%v", got, miss, err)
-		}
-		got, miss, err := h2.learnMatch(ctx2, liveReq("GET", "http://api.test/v1/tokens/"+liveFresh, ""), db2, n2, opts2)
+		got, miss, err := h2.learnMatch(ctx2, liveReq("GET", "http://api.test/v1/tokens/"+livePoolNoise, ""), db2, n2, opts2)
 		if err != nil {
 			t.Fatalf("learnMatch err: %v", err)
 		}
@@ -474,7 +475,7 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 		}
 	})
 
-	t.Run("whole binding with leading or trailing separator is rejected", func(t *testing.T) {
+	t.Run("whole binding with leading or trailing separator is rejected and does not poison valid bindings", func(t *testing.T) {
 		held := []bgHeldBinding{{
 			test: "test-cluster",
 			Binding: variables.Binding{
@@ -484,6 +485,27 @@ func TestHTTPBackgroundMark_WholeBindingEmbeddedInCompositePrefix(t *testing.T) 
 		}}
 		if _, ok := bgWordsBoundTo(held, "org/11111111/end", "org/aaaaaaaa/end"); ok {
 			t.Fatal("bgWordsBoundTo matched whole binding carrying leading/trailing separators")
+		}
+		// A coexisting edge-separator binding must be ignored before expanding
+		// into lives[] so it cannot poison a valid whole binding's word lookup.
+		coexist := []bgHeldBinding{
+			{
+				test: "test-cluster",
+				Binding: variables.Binding{
+					Name: "valid", Mock: "mock-1", Place: "body.id",
+					Recorded: "11111111", Value: "aaaaaaaa",
+				},
+			},
+			{
+				test: "test-cluster",
+				Binding: variables.Binding{
+					Name: "edge", Mock: "mock-1", Place: "body.path",
+					Recorded: "/11111111/", Value: "/bbbbbbbb/",
+				},
+			},
+		}
+		if _, ok := bgWordsBoundTo(coexist, "org/11111111/end", "org/aaaaaaaa/end"); !ok {
+			t.Fatal("edge-separator whole binding poisoned valid whole binding in bgWordsBoundTo")
 		}
 	})
 }
