@@ -1069,7 +1069,7 @@ func TestHTTPTrailingLearnEndedScope(t *testing.T) {
 				Whole:    false,
 				UseSteps: "|urltoken.3",
 				Own:      true,
-				Live:  liveTS,
+				Live:     liveTS,
 			},
 			ByForm: &byForm,
 		}}
