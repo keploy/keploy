@@ -25,16 +25,10 @@ env:
   # Must match the default $IsoRoot in setup-git-isolation.ps1 / cleanup-git-isolation.ps1
   _ISO_ROOT: .git-isolation
   # Central ref for the keploy/integrations commit every build leg in
-  # this workflow checks out. Keeping it in one place means the 4
-  # Add-Private-Parsers steps below (linux/amd64, linux/arm64,
-  # darwin/arm64, windows/amd64) cannot drift apart when the ref is
-  # bumped. Prefer the repo-level `vars.INTEGRATION_REF` when set (so
-  # operators can override without editing this file), falling back to
-  # `main`. Kept in sync with release.yml + golangci-lint.yml so all
-  # three workflows track the same integrations ref. Pin to a specific
-  # SHA via the repo var if a feat branch needs to carry a cross-repo
-  # change.
-  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+  # this workflow checks out. Pinned on this hotfix line to match
+  # enterprise hotfix/v3.9.38-next's go.mod pin (in sync with
+  # release.yml, golangci-lint.yml, and integrations-tests.yml).
+  INTEGRATION_REF: a7ffab2e7d2449de0fe83870706407baab169c93
   # Every run under the proven switch (KEPLOY_PROVEN=1) runs the agent's exact
   # view in verify mode (see mock_linux.yml); runs without the switch are
   # unchanged. Called workflows set it themselves: they do not inherit this.

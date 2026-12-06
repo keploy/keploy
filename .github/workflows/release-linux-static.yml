@@ -40,8 +40,8 @@ concurrency:
 
 env:
   KEPLOY_INTERNAL: "1"
-  # The integrations ref the release builds with (release.yml).
-  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+  # The integrations ref the hotfix release builds with (release.yml).
+  INTEGRATION_REF: a7ffab2e7d2449de0fe83870706407baab169c93
 
 jobs:
   build-linux-static:

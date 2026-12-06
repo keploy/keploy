@@ -428,7 +428,10 @@ func TestReplayServesNODATAOverNXDOMAINInEitherOrder(t *testing.T) {
 	mgr.SetFilteredMocks([]*models.Mock{nx, nodata})
 	p := &Proxy{logger: zap.NewNop(), mockManager: mgr}
 	other := dns.Question{Name: q.Name, Qtype: dns.TypeA, Qclass: dns.ClassINET}
-	if got, ok := p.getMockedDNSResponse(other); ok {
+	if got, ok, err := p.getMockedDNSResponse(other); err != nil || ok {
+		if err != nil {
+			t.Fatalf("getMockedDNSResponse(%s) unexpected err: %v", other.Name, err)
+		}
 		t.Fatalf("served %+v for %s %s, which holds no recorded answer", got.Msg, dns.TypeToString[other.Qtype], other.Name)
 	}
 }
@@ -507,7 +510,10 @@ func TestReplayPrefersAResolvedAnswerAcrossMockTiers(t *testing.T) {
 			mgr.SetFilteredMocks(tc.filtered)
 			mgr.SetUnFilteredMocks(tc.unfilter)
 			p := &Proxy{logger: zap.NewNop(), mockManager: mgr}
-			got, ok := p.getMockedDNSResponse(q)
+			got, ok, err := p.getMockedDNSResponse(q)
+			if err != nil {
+				t.Fatalf("getMockedDNSResponse(%s) unexpected err: %v", q.Name, err)
+			}
 			if !ok || !equalStrings(rrStrings(got.Answer), tc.want) {
 				t.Fatalf("served %+v, want %q", got.Msg, tc.want)
 			}

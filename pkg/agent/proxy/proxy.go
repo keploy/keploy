@@ -6028,6 +6028,12 @@ func (p *Proxy) SetRecordedBefore(src func(t time.Time, visit func(*models.Mock)
 	return p.stageOn("recordedBefore", func(m *MockManager) { m.SetRecordedBefore(src) })
 }
 
+// SetUnfilteredWindow installs (or clears when w == nil) the Pass-2 bounded
+// unfiltered window on the active MockManager.
+func (p *Proxy) SetUnfilteredWindow(w *UnfilteredWindow) error {
+	return p.stageOn("unfilteredWindow", func(m *MockManager) { m.SetUnfilteredWindow(w) })
+}
+
 var _ agent.RecordedBeforeSetter = (*Proxy)(nil)
 var _ agent.RecordingKeeper = (*Proxy)(nil)
 

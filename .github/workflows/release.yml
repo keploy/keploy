@@ -10,13 +10,9 @@ permissions:
 env:
   KEPLOY_INTERNAL: "1"
   # Central ref for the keploy/integrations commit every build leg in
-  # this workflow checks out via setup-private-parsers. Mirrors the
-  # default in prepare_and_run.yml + golangci-lint.yml so all three
-  # workflows track the same integrations ref. Prefer the repo-level
-  # `vars.INTEGRATION_REF` when set (so operators can override without
-  # editing this file), falling back to `main`. Pin to a specific SHA
-  # via the repo var if a feat branch needs to carry a cross-repo change.
-  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+  # this workflow checks out via setup-private-parsers. Pinned on this
+  # hotfix line to match enterprise hotfix/v3.9.38-next's go.mod pin.
+  INTEGRATION_REF: a7ffab2e7d2449de0fe83870706407baab169c93
 
 # Session 174: release.yml is split across native platform runners to
 # unblock CGO_ENABLED=1 release builds. pg_query_go v6.2.2 (Session P)

@@ -106,7 +106,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.head_ref }}
-          INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+          # Pinned to the exact keploy/integrations commit that enterprise
+          # hotfix/v3.9.38-next pins in go.mod, rather than repo-level
+          # vars.INTEGRATION_REF (which tracks main). PR body Integration-Ref:
+          # and head-branch auto-pairing still take priority.
+          INTEGRATION_REF: a7ffab2e7d2449de0fe83870706407baab169c93
         run: bash keploy/.github/workflows/test_workflow_scripts/integrations-tests.sh resolve integrations
 
       - uses: actions/setup-go@v6
