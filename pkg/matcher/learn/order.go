@@ -4243,6 +4243,45 @@ func tokenStepAt(rec, live, v, f string) ([]variables.Step, bool) {
 	return nil, false
 }
 
+// useTokenSteps returns the decode/token step suffix (e.g. "|urltoken.3",
+// "|token.1", "|pct|urltoken.1") locating (srcRec, srcLive) inside
+// (recLeaf, liveLeaf) when the source held the value whole and replacing only
+// that token in liveLeaf with srcRec reproduces recLeaf byte-for-byte (no
+// other byte in the leaf changed).
+func useTokenSteps(recLeaf, liveLeaf, srcRec, srcLive string) (string, bool) {
+	if srcRec == "" || srcLive == "" || srcRec == srcLive {
+		return "", false
+	}
+	if len(srcRec) > len(recLeaf) || len(srcLive) > len(liveLeaf) {
+		return "", false
+	}
+	if !strings.Contains(recLeaf, "%") && !strings.Contains(liveLeaf, "%") {
+		if len(srcRec) >= len(recLeaf) || len(srcLive) >= len(liveLeaf) || !strings.Contains(recLeaf, srcRec) || !strings.Contains(liveLeaf, srcLive) {
+			return "", false
+		}
+	}
+	steps, ok := tokenStepAt(recLeaf, liveLeaf, srcRec, srcLive)
+	if !ok {
+		return "", false
+	}
+	addr := variables.Address{Steps: steps, Word: -1}
+	if gotRec, ok := addr.WordOf(recLeaf); !ok || gotRec != srcRec {
+		return "", false
+	}
+	if gotLive, ok := addr.WordOf(liveLeaf); !ok || gotLive != srcLive {
+		return "", false
+	}
+	if back, ok := addr.ReplaceWord(liveLeaf, srcRec); !ok || back != recLeaf {
+		return "", false
+	}
+	var b strings.Builder
+	for _, st := range steps {
+		b.WriteByte('|')
+		b.WriteString(string(st))
+	}
+	return b.String(), true
+}
+
 // pctWord is n where v is the n-th word of rec percent-decoded, rec a text
 // that holds escapes and whose own words do not hold v ("9Lk" of
 // "code=q3Zx%2B9Lk", whose own word there is "2B9Lk"): a replay reads that
@@ -4553,7 +4592,7 @@ func (p Place) BindAt() (at, live string, ok bool) {
 	switch {
 	case p.Var == "":
 		return "", "", false
-	case p.Whole:
+	case p.Whole, p.UseSteps != "":
 		return p.Var, p.Live, true
 	case !p.Client:
 		return "", "", false

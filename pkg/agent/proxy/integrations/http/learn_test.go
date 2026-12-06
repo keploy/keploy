@@ -565,6 +565,14 @@ func TestLearnMatchVariablesAreNeverNoise(t *testing.T) {
 			learnRecorded("mock-1", time.Second, "GET", "/v1/me", "", map[string]string{"Authorization": "Bearer tok-A"}, `{}`),
 			live("POST", "/v1/login", `{"token":"tok-B"}`, nil),
 			live("GET", "/v1/me", "", map[string]string{"Authorization": "Bearer tok-B"}),
+			true,
+		},
+		{
+			"a token glued inside a longer word",
+			learnRecorded("mock-0", 0, "POST", "/v1/login", `{"token":"tok-A"}`, nil, `{}`),
+			learnRecorded("mock-1", time.Second, "GET", "/v1/me", "", map[string]string{"Authorization": "Bearer prefix-tok-A"}, `{}`),
+			live("POST", "/v1/login", `{"token":"tok-B"}`, nil),
+			live("GET", "/v1/me", "", map[string]string{"Authorization": "Bearer prefix-tok-B"}),
 			false,
 		},
 	} {
@@ -1619,35 +1627,61 @@ func TestLearnMatchAnExcusedDateHeaderIsNoSourceOfAClockRead(t *testing.T) {
 	}
 }
 
-// (Round-5 review repro.) the app mints a document id, sends it whole, then
-// uploads the document under "<id>.json" (or a cache key "doc:<id>", or
-// "doc-<id>"). In F the id is minted again, so both drift together. The
-// later call's value flowed from the earlier call, inside a longer value:
-// refused (request_changed), never learned as noise.
-func TestLearnMatchAFlowedIdInsideALongerValueIsRefused(t *testing.T) {
-	for _, tc := range []struct{ name, recID, liveID, prefix, suffix string }{
-		{"dot", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "", ".json"},
-		{"colon", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "doc:", ""},
-		{"dash", "7c9e6679", "1b4e28ba", "doc-", ""},
+// A flowed document id sent whole, then embedded inside a longer value such as
+// "<id>.json", "doc:<id>", or "doc-<id>": in F the id is minted again, so both
+// drift together. Where a token step isolates the id with identical surrounding
+// bytes ("<id>.json", "doc:<id>"), keploy follows it as a strict variable
+// (never noise) and rejects a mismatched id at replay; where no token boundary
+// isolates it ("doc-<id>"), it stays refused (request_changed), never learned
+// as noise.
+func TestLearnMatchAFlowedIdInsideALongerValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, recID, liveID, prefix, suffix string
+		wantUse                             string
+	}{
+		{"dot", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "", ".json", "url.path[1]|token.0"},
+		{"colon", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "doc:", "", "url.path[1]|token.1"},
+		{"dash", "7c9e6679", "1b4e28ba", "doc-", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, n, opts := learnOn(t)
 			tr := learn.NewTracker()
 			tr.Begin()
 			ctx := learn.WithTracker(context.Background(), tr)
-			db := &learnDb{perTest: []*models.Mock{
-				learnRecorded("mock-0", 0, "POST", "/v1/docs", `{"id":"`+tc.recID+`"}`, nil, `{"ok":true}`),
-				learnRecorded("mock-1", time.Second, "PUT", "/bucket/"+tc.prefix+tc.recID+tc.suffix, `{"v":1}`, nil, `{}`),
-			}}
+			recs := func() []*models.Mock {
+				return []*models.Mock{
+					learnRecorded("mock-0", 0, "POST", "/v1/docs", `{"id":"`+tc.recID+`"}`, nil, `{"ok":true}`),
+					learnRecorded("mock-1", time.Second, "PUT", "/bucket/"+tc.prefix+tc.recID+tc.suffix, `{"v":1}`, nil, `{}`),
+				}
+			}
+			db := &learnDb{perTest: recs()}
 			if served, miss, _ := h.learnMatch(ctx, live("POST", "/v1/docs", `{"id":"`+tc.liveID+`"}`, nil), db, n, opts); served == nil {
 				t.Fatalf("precondition: %+v", miss)
 			}
 			served, miss, _ := h.learnMatch(ctx, live("PUT", "/bucket/"+tc.prefix+tc.liveID+tc.suffix, `{"v":1}`, nil), db, n, opts)
-			if served != nil {
-				t.Fatalf("the id that flowed from mock-0 was learned: noise %v variables %+v", db.consumed[1].Spec.ReqBodyNoise, db.consumed[1].Spec.Learned())
+			if tc.wantUse == "" {
+				if served != nil {
+					t.Fatalf("the id that flowed from mock-0 was learned: noise %v variables %+v", db.consumed[1].Spec.ReqBodyNoise, db.consumed[1].Spec.Learned())
+				}
+				if miss == nil || miss.res.Reason != models.MissRequestChanged || !strings.Contains(miss.res.Why, "inside a longer value") {
+					t.Fatalf("miss %+v", miss)
+				}
+				return
 			}
-			if miss == nil || miss.res.Reason != models.MissRequestChanged || !strings.Contains(miss.res.Why, "inside a longer value") {
-				t.Fatalf("miss %+v", miss)
+			if served == nil || miss != nil {
+				t.Fatalf("expected token variable %s, got served=%v miss=%+v", tc.wantUse, served, miss)
+			}
+			got := db.consumed[1].Spec
+			if len(got.ReqBodyNoise) != 0 || len(got.Learned()) != 1 || got.Learned()["id"].Use[0] != tc.wantUse {
+				t.Fatalf("expected strict variable use %s with no noise, got noise=%v learned=%+v", tc.wantUse, got.ReqBodyNoise, got.Learned())
+			}
+			// Verify replay rejects a mismatched id (never noise).
+			replayDB := &varDb{perTest: learnedOnto(recs(), db.consumed)}
+			if ok, _, _ := matchVar(t, newHTTP(), replayDB, live("POST", "/v1/docs", `{"id":"aaaa1111-2222-3333-4444-555555555555"}`, nil)); !ok {
+				t.Fatal("replay create failed")
+			}
+			if ok, m, _ := matchVar(t, newHTTP(), replayDB, live("PUT", "/bucket/"+tc.prefix+"bbbb1111-2222-3333-4444-555555555555"+tc.suffix, `{"v":1}`, nil)); ok {
+				t.Fatalf("replay unexpectedly accepted wrong id on %s", m.Name)
 			}
 		})
 	}
@@ -2632,24 +2666,30 @@ func TestTheVariablePassLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
 	f := []*req{live("POST", "/orders", `{"id":"o-9999Zx3Lm2","item":"pen"}`, hdr(sigV4("AKID", "20261014", "us-east-1", "dynamodb", "host;x-amz-content-sha256", sig(2))))}
 	consumed := fullRound(t, rec(), f)
 	mocks := learnedOnto(rec(), consumed)
-	if _, ok := mocks[0].Spec.ReqBodyNoise["header.authorization"]; !ok || len(mocks[0].Spec.Variables) == 0 {
-		t.Fatalf("F learned noise %v variables %v, want the Authorization's noise and the echo", mocks[0].Spec.ReqBodyNoise, mocks[0].Spec.Variables)
+	if len(mocks[0].Spec.ReqBodyNoise) != 0 || len(mocks[0].Spec.Variables) == 0 {
+		t.Fatalf("F learned noise %v variables %v, want no Authorization noise (SigV4 excused by grammar) and the echo", mocks[0].Spec.ReqBodyNoise, mocks[0].Spec.Variables)
 	}
-	for _, tc := range []struct {
-		name   string
-		auth   string
-		served bool
-	}{
-		{"the same scope, a new signature", sigV4("AKID", "20261014", "us-east-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), true},
-		{"another access key (not compared)", sigV4("OTHER", "20261014", "us-east-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), true},
-		{"another region", sigV4("AKID", "20261014", "eu-west-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), false},
-		{"another service", sigV4("AKID", "20261014", "us-east-1", "sqs", "host;x-amz-content-sha256", sig(3)), false},
-		{"other signed headers", sigV4("AKID", "20261014", "us-east-1", "dynamodb", "host", sig(3)), false},
-		{"no SigV4 at all", "Bearer abc", false},
-	} {
-		db := &varDb{perTest: learnedOnto(rec(), consumed)}
-		if ok, _, _ := matchVar(t, newHTTP(), db, live("POST", "/orders", `{"id":"o-5555Pq8Rt4","item":"pen"}`, hdr(tc.auth))); ok != tc.served {
-			t.Errorf("%s: served %v, want %v", tc.name, ok, tc.served)
+	for _, legacyNoise := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			auth   string
+			served bool
+		}{
+			{"the same scope, a new signature", sigV4("AKID", "20261014", "us-east-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), true},
+			{"another access key (not compared)", sigV4("OTHER", "20261014", "us-east-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), true},
+			{"another region", sigV4("AKID", "20261014", "eu-west-1", "dynamodb", "host;x-amz-content-sha256", sig(3)), false},
+			{"another service", sigV4("AKID", "20261014", "us-east-1", "sqs", "host;x-amz-content-sha256", sig(3)), false},
+			{"other signed headers", sigV4("AKID", "20261014", "us-east-1", "dynamodb", "host", sig(3)), false},
+			{"no SigV4 at all", "Bearer abc", false},
+		} {
+			perTest := learnedOnto(rec(), consumed)
+			if legacyNoise {
+				perTest[0].Spec.ReqBodyNoise = map[string][]string{"header.authorization": {}}
+			}
+			db := &varDb{perTest: perTest}
+			if ok, _, _ := matchVar(t, newHTTP(), db, live("POST", "/orders", `{"id":"o-5555Pq8Rt4","item":"pen"}`, hdr(tc.auth))); ok != tc.served {
+				t.Errorf("legacyNoise=%v %s: served %v, want %v", legacyNoise, tc.name, ok, tc.served)
+			}
 		}
 	}
 }

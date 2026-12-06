@@ -590,6 +590,18 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 	// keploy.yml's entry with patterns is the user's word on the leaf: no
 	// noise learned there excuses a value its patterns refuse.
 	_, guarded := k.n.userPatterns(ref.Noise)
+	// AWS SigV4 Authorization is read by its parts before learned noise
+	// (founder decision 25, matching strict_compare.go): a call re-signed
+	// with the same region, service, terminator and signed headers is exact
+	// (no drift to learn as noise, and never a tie or false elsewhere match
+	// against another test's SigV4 call), while a call whose credential scope,
+	// signed headers or scheme changed is never excused by learned noise.
+	if inRec && inLive && !guarded && ref.Noise == "header.authorization" && !k.n.headers["authorization"] && (k.values == nil || !k.values.IsNoisy(rec.Value)) {
+		if _, recSigV4 := parseSigV4Authorization(rec.Value); recSigV4 {
+			diffs, ok := sigV4AuthorizationDiffs(rec.Value, live.Value)
+			return ok && len(diffs) == 0, false
+		}
+	}
 	_, clock := k.clocks[ref.Path]
 	_, declared := k.declared[ref.Path]
 	if !guarded && !clock && !declared && (learnedCovers(k.learned, ref.Path) || ref.Noise != ref.Path && hasKey(k.learned, ref.Noise)) {
@@ -2176,6 +2188,10 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
+			if why := n.sigV4Why(res.Diff.Drift, recordedParts(m), live, m); why != "" {
+				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
+				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+			}
 			if m.Spec.ReqTimestampMock.IsZero() {
 				// A mock's earlier places are the recordings made before
 				// it (a pool mock's, every one; the test's own, those of
@@ -2739,12 +2755,28 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 				return p, r.Path + " carries a value " + from.Mock + " sent " + learn.SentWhere(from) + ", at a place keploy cannot follow a variable to (a form or multipart field)"
 			}
 			// u is what the variable is at r, recorded and as F saw it: r
-			// whole, or, bound at a word of a client test's request
-			// (learn.Place.Word), r's one changed word (learn.ChangedWord),
-			// used at that word where r is longer than it. A replay reads a
-			// word only of a string.
+			// whole, a token inside r located by from.UseSteps (every
+			// surrounding byte identical), or, bound at a word of a client
+			// test's request (learn.Place.Word), r's one changed word
+			// (learn.ChangedWord), used at that word where r is longer than
+			// it. A replay reads a token or word only of a string.
 			u, uLive := r, l.Live.Value
-			if from.Word != "" {
+			if from.UseSteps != "" {
+				if r.Type != learn.String {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", inside a value that is no string, which a replay reads no token of"
+				}
+				at, err := variables.ParseAddress(use + from.UseSteps)
+				if err != nil {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", at a place keploy cannot follow a variable to"
+				}
+				var okRec, okLive bool
+				u.Value, okRec = at.WordOf(r.Value)
+				uLive, okLive = at.WordOf(l.Live.Value)
+				if !okRec || !okLive {
+					return p, r.Path + " carries a token " + from.Mock + " sent " + learn.SentWhere(from) + " at " + bindAt + ", which keploy cannot read back at " + at.String()
+				}
+				use = at.String()
+			} else if from.Word != "" {
 				pl, _ := variables.Parse(use)
 				k, _ := learn.ChangedWord(r.Value, l.Live.Value)
 				at := variables.Address{Place: pl, Word: k}
@@ -3459,6 +3491,34 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		}
 		reread = true
 	}
+}
+
+// sigV4Why is why the learn step refuses to learn noise onto a recorded AWS
+// SigV4 Authorization header whose credential scope, signed headers, or scheme
+// changed in record's full round (founder decision 25).
+func (n learnNoise) sigV4Why(drift []string, rec, live httpParts, m *models.Mock) string {
+	if n.headers["authorization"] || !slices.Contains(drift, "header.authorization") {
+		return ""
+	}
+	if _, guarded := n.userPatterns("header.authorization"); guarded {
+		return ""
+	}
+	rv := rec.header["authorization"]
+	if rv == "" || util.NewNoiseChecker(m.Noise).IsNoisy(rv) {
+		return ""
+	}
+	if _, recSigV4 := parseSigV4Authorization(rv); !recSigV4 {
+		return ""
+	}
+	diffs, ok := sigV4AuthorizationDiffs(rv, live.header["authorization"])
+	if !ok {
+		return "header.authorization is not AWS SigV4 as recorded, and keploy does not learn that as noise"
+	}
+	if len(diffs) > 0 {
+		part := strings.TrimPrefix(diffs[0].diff.Path, "header.authorization.")
+		return "header.authorization changed its AWS SigV4 " + part + ", and keploy does not learn that as noise"
+	}
+	return ""
 }
 
 // sigV4PartsHold reports whether a live request holds the AWS SigV4 parts of
