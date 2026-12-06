@@ -566,10 +566,10 @@ func hashDiffOutcomes(lines []string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// v3938GoldenSHAs records the exact served-outcome SHA-256 prefixes produced by
-// parent v3.9.38 (17fd90803573) for each (KEPLOY_PROVEN, variant) pair so CI
-// detects regressions on the window-off path as well as windowed arms.
-var v3938GoldenSHAs = map[string]string{
+// windowOffGoldenSHAs records the exact served-outcome SHA-256 prefixes for
+// the window-off baseline for each (KEPLOY_PROVEN, variant) pair so CI detects
+// regressions on the window-off path as well as windowed arms.
+var windowOffGoldenSHAs = map[string]string{
 	"p0/plain":   "10d3f6a8c937cbff",
 	"p0/restart": "10d3f6a8c937cbff",
 	"p0/filt":    "3df90ed5e1691003",
@@ -593,7 +593,7 @@ var v3938GoldenSHAs = map[string]string{
 // giant >4096, exact, combo) in BOTH KEPLOY_PROVEN modes. Asserts byte-identical
 // outcomes across window-off, window-mid (2MiB), and window-tiny (1MiB),
 // verifies the window stays engaged across all 16 tests including unmapped
-// tests, and verifies window-off matches parent v3.9.38 goldens.
+// tests, and verifies window-off matches the window-off goldens.
 func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 	variants := []pass2DiffVariant{
 		{name: "plain"},
@@ -626,8 +626,8 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 				if printGoldens {
 					t.Logf("GOLDEN %s %s", key, offSHA)
 				}
-				if wantSHA, ok := v3938GoldenSHAs[key]; ok && offSHA != wantSHA {
-					t.Fatalf("window-off SHA mismatch against v3.9.38 golden for %s: got %s, want %s", key, offSHA, wantSHA)
+				if wantSHA, ok := windowOffGoldenSHAs[key]; ok && offSHA != wantSHA {
+					t.Fatalf("window-off SHA mismatch against window-off golden for %s: got %s, want %s", key, offSHA, wantSHA)
 				}
 
 				// Arm 2: mid window (2MiB) — engages on all 16 tests including unmapped.
