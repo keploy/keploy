@@ -17,6 +17,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   cla-assistant:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -24,8 +27,13 @@ jobs:
     # headroom and cannot trip a job that is merely slow.
     timeout-minutes: 60
     runs-on: "ubuntu-latest"
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: "CLA Assistant"
         # Gate with contains(), not ==. Exact equality was silently broken:
@@ -51,7 +59,7 @@ jobs:
           github.event.issue.pull_request != null &&
           (contains(github.event.comment.body, 'recheck') ||
           contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
-        uses: "cla-assistant/github-action@v2.1.3-beta"
+        uses: "cla-assistant/github-action@ba066dbae3769e2ce93ec8cfc4fdc51b9db628ba" # v2.1.3-beta
         env:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
           PERSONAL_ACCESS_TOKEN: "${{ secrets.PRO_ACCESS_TOKEN }}"
@@ -62,7 +70,8 @@ jobs:
           path-to-document: "https://github.com/keploy/keploy/tree/main/.github/CLA.md"
           branch: "cla-signatures"
           # github-actions[bot] authors refresh-nss-roots.yml's weekly root-store PRs.
-          allowlist: "keploy-bot,renovate,github-actions[bot]"
+          # dependabot[bot] authors the action-pin updates from .github/dependabot.yml.
+          allowlist: "keploy-bot,renovate,github-actions[bot],dependabot[bot]"
 
       - name: "Post Failure Instructions"
         if: failure() && github.event_name == 'pull_request_target'

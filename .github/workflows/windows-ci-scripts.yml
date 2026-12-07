@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test the Windows Docker cleanup scripts (pwsh)
         shell: pwsh
@@ -73,7 +73,7 @@ jobs:
     timeout-minutes: 10
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test the per-job git isolation's pinned GitHub host keys (Windows PowerShell)
         shell: powershell
@@ -87,7 +87,7 @@ jobs:
     timeout-minutes: 10
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test the Windows machine cache (Windows PowerShell)
         shell: powershell
@@ -103,7 +103,7 @@ jobs:
     timeout-minutes: 10
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Make a stand-in keploy.exe and its artifact
         id: bin
@@ -116,7 +116,7 @@ jobs:
           $sum = (Get-FileHash -LiteralPath stand-in\keploy.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha256=$sum" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-binary-stand-in
           path: stand-in/keploy.exe

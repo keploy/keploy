@@ -7,6 +7,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   golang_wsl:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -35,7 +38,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Optional hardening on the Windows host to prefer LF
       - name: Configure Git EOL on Windows (optional but recommended)
@@ -55,7 +58,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout the samples-go repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-go
           path: samples-go
@@ -124,7 +127,7 @@ jobs:
 
       - name: Restore the Go toolchain for WSL
         id: go-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .wsl-go
           key: wsl-${{ steps.go.outputs.tarball }}
@@ -167,13 +170,13 @@ jobs:
       # job passes: a failing test must not make the next run download again.
       - name: Save the Go toolchain for WSL
         if: steps.go-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .wsl-go
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
       - name: Setup WSL (Ubuntu)
-        uses: Vampire/setup-wsl@v6
+        uses: Vampire/setup-wsl@887f39deb6c0976365e546926fe66f41b77d65ff # v6
         with:
           distribution: Ubuntu-22.04
           wsl-version: 2
