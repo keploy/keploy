@@ -177,3 +177,23 @@ func TestMockWindowKillSwitchAndEnvIntegration(t *testing.T) {
 		t.Fatalf("WindowBudgetBytes = %d, want 100MiB", got)
 	}
 }
+
+func TestResolveMockMemoryBudgetEnvMemoryLimitAndFormatMiB(t *testing.T) {
+	lim1200 := int64(1200) << 20
+	wantEff := int64(688) << 20
+	wantB := (wantEff * 30) / 100
+
+	// Downward-API KEPLOY_MEMORY_LIMIT_BYTES clamps an over-high GOMEMLIMIT.
+	b := resolveMockMemoryBudgetWith(
+		"",
+		func() (int64, string, bool) { return lim1200, "env-memory-limit", true },
+		func() int64 { return 1000 << 20 },
+		nil,
+	)
+	if b.LimitBytes != wantEff || b.BudgetBytes != wantB || b.Source != "env-memory-limit(30%)" {
+		t.Fatalf("got %+v, want eff=%d B=%d source=env-memory-limit(30%%)", b, wantEff, wantB)
+	}
+	if got := FormatMiB(wantB); got != "206.4 MiB" {
+		t.Fatalf("FormatMiB(%d) = %q, want 206.4 MiB", wantB, got)
+	}
+}

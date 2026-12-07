@@ -46,3 +46,29 @@ func TestReadCgroupLimitFile(t *testing.T) {
 		}
 	})
 }
+
+func TestReadContainerMemoryLimitEnvPrecedence(t *testing.T) {
+	t.Run("valid KEPLOY_MEMORY_LIMIT_BYTES wins even without cgroupfs", func(t *testing.T) {
+		got, src, ok := readContainerMemoryLimitWithEnv("1258291200", "/nonexistent/mounts", "/nonexistent/cgroup", "/nonexistent/mountinfo")
+		if !ok || got != 1258291200 || src != "env-memory-limit" {
+			t.Fatalf("got (%d, %q, %v), want (1258291200, env-memory-limit, true)", got, src, ok)
+		}
+	})
+
+	t.Run("ReadContainerMemoryLimit reads live env var", func(t *testing.T) {
+		t.Setenv(EnvMemoryLimitBytes, "1258291200")
+		got, src, ok := ReadContainerMemoryLimit()
+		if !ok || got != 1258291200 || src != "env-memory-limit" {
+			t.Fatalf("got (%d, %q, %v), want (1258291200, env-memory-limit, true)", got, src, ok)
+		}
+	})
+
+	t.Run("invalid or unlimited env values fall back cleanly", func(t *testing.T) {
+		for _, bad := range []string{"", "0", "-100", "max", "not-a-number", "9223372036854771712"} {
+			got, src, ok := readContainerMemoryLimitWithEnv(bad, "/nonexistent/mounts", "/nonexistent/cgroup", "/nonexistent/mountinfo")
+			if ok || got != 0 || src != "" {
+				t.Fatalf("env=%q got (%d, %q, %v), want (0, \"\", false)", bad, got, src, ok)
+			}
+		}
+	})
+}

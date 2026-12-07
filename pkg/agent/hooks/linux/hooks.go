@@ -274,6 +274,34 @@ func (h *Hooks) Load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	return nil
 }
 
+// attachAndHoldIngress attaches the ingress bind hooks and, when they attach,
+// starts the ingress hold with the agent's reserved ports so the park listener
+// never claims a port the agent itself is about to bind.
+func (h *Hooks) attachAndHoldIngress(
+	ctx context.Context,
+	cGroupPath string,
+	objs bpfObjects,
+	opts agent.HookCfg,
+	setupOpts config.Agent,
+	attach func(link.CgroupOptions) (link.Link, error),
+	startHold func(context.Context, string, ...uint16),
+) error {
+	if err := h.attachIngress(cGroupPath, objs, attach); err != nil {
+		if !setupOpts.MockMode {
+			return err
+		}
+		h.logger.Warn("the ingress hooks did not attach; the app's incoming requests will not be recorded as test cases", zap.Error(err))
+		return nil
+	}
+	// The bind hooks now move the app's bind inside bind(2) and write
+	// app_port_info. Hold the moved ports from that moment, so a call
+	// to one before keploy's forwarder listens is served, not refused.
+	// Never let the park's [::]:0 bind steal this agent's own
+	// control-plane, proxy, DNS, or configured ports.
+	startHold(ctx, cGroupPath, h.ingressParkReservedPorts(opts, setupOpts)...)
+	return nil
+}
+
 // attachIngress attaches the bind hooks to cGroupPath with attach
 // (link.AttachCgroup; a test passes one that refuses a hook).
 func (h *Hooks) attachIngress(cGroupPath string, objs bpfObjects, attach func(link.CgroupOptions) (link.Link, error)) error {
@@ -687,16 +715,8 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	// test runner, so a failure to attach here only means no requests are recorded; the egress capture
 	// the run depends on goes ahead.
 	if (opts.Mode == models.MODE_RECORD && !setupOpts.MockMode) || (setupOpts.MockMode && setupOpts.RecordRequests && len(agent.GetPortToSendToKernel(ctx, opts.Rules)) > 0) {
-		if err := h.attachIngress(cGroupPath, objs, link.AttachCgroup); err != nil {
-			if !setupOpts.MockMode {
-				return err
-			}
-			h.logger.Warn("the ingress hooks did not attach; the app's incoming requests will not be recorded as test cases", zap.Error(err))
-		} else {
-			// The bind hooks now move the app's bind inside bind(2) and write
-			// app_port_info. Hold the moved ports from that moment, so a call
-			// to one before keploy's forwarder listens is served, not refused.
-			h.startIngressHold(ctx, cGroupPath)
+		if err := h.attachAndHoldIngress(ctx, cGroupPath, objs, opts, setupOpts, link.AttachCgroup, h.startIngressHold); err != nil {
+			return err
 		}
 	}
 

@@ -48,10 +48,12 @@ type Config struct {
 	// test its own HTTP calls only (models.MetadataLifetimeKey), so a call
 	// several tests need though only one recorded it misses in the others;
 	// declaring it here serves it to every test, without recording again.
-	// Each rule names a host, and optionally a method and a path prefix.
+	// Each rule names a host, and optionally a method and either an exact
+	// path or a path prefix (path and pathPrefix are mutually exclusive).
 	// Under the proven switch (KEPLOY_PROVEN) a rule serves every test only
 	// a recording made outside every test (in TestMain or at start-up), of
-	// a call it names exactly: its method, and the whole path as pathPrefix.
+	// a call it names exactly: its method, and the whole path as path (or
+	// as pathPrefix).
 	SessionCalls []models.SessionCallRule `json:"sessionCalls,omitempty" yaml:"sessionCalls,omitempty" mapstructure:"sessionCalls"`
 	// Redis declares, for a Redis the app writes in the run, the key shapes
 	// that hold a word the app drew itself, such as a job's uuid.

@@ -921,3 +921,198 @@ func TestEachLookAtAnAgentURIIsOnAConnectionOfItsOwn(t *testing.T) {
 		t.Fatalf("%d looks took %d connections; want one each", asked.Load(), conns.Load())
 	}
 }
+
+// TestAnAgentPortHeldOrClosedWithoutHealthyAnswerWrapsErrAgentPortHeld pins the
+// typed error contract of watchAgentAt / agentSeen.givenUp:
+//   - agentHeld and agentClosed with no prior healthy answer (even if an
+//     earlier look returned a non-200 HTTP answer) wrap pkg.ErrAgentPortHeld
+//     (which itself wraps pkg.ErrAgentNotReady), preserving the detailed
+//     diagnostic text.
+//   - agentRefused with no connection ever taken wraps pkg.ErrAgentPortUnopened
+//     (which itself wraps pkg.ErrAgentNotReady), NOT pkg.ErrAgentPortHeld.
+//   - agentAnswered (non-200 HTTP), agentStopped (took connections then
+//     stopped), and held/closed after an earlier healthy answer wrap
+//     pkg.ErrAgentNotReady alone, matching neither pkg.ErrAgentPortHeld nor
+//     pkg.ErrAgentPortUnopened.
+func TestAnAgentPortHeldOrClosedWithoutHealthyAnswerWrapsErrAgentPortHeld(t *testing.T) {
+	t.Run("sentinels_wrap_not_ready_asymmetrically", func(t *testing.T) {
+		if !errors.Is(pkg.ErrAgentPortHeld, pkg.ErrAgentNotReady) {
+			t.Fatal("ErrAgentPortHeld must wrap ErrAgentNotReady")
+		}
+		if errors.Is(pkg.ErrAgentNotReady, pkg.ErrAgentPortHeld) {
+			t.Fatal("ErrAgentNotReady must not match ErrAgentPortHeld")
+		}
+		if !errors.Is(pkg.ErrAgentPortUnopened, pkg.ErrAgentNotReady) {
+			t.Fatal("ErrAgentPortUnopened must wrap ErrAgentNotReady")
+		}
+		if errors.Is(pkg.ErrAgentNotReady, pkg.ErrAgentPortUnopened) {
+			t.Fatal("ErrAgentNotReady must not match ErrAgentPortUnopened")
+		}
+		if errors.Is(pkg.ErrAgentPortHeld, pkg.ErrAgentPortUnopened) || errors.Is(pkg.ErrAgentPortUnopened, pkg.ErrAgentPortHeld) {
+			t.Fatal("ErrAgentPortHeld and ErrAgentPortUnopened must be disjoint")
+		}
+		var heldBeh interface{ AgentPortHeld() bool }
+		if !errors.As(pkg.ErrAgentPortHeld, &heldBeh) || !heldBeh.AgentPortHeld() {
+			t.Fatal("ErrAgentPortHeld must satisfy AgentPortHeld() bool")
+		}
+		var unopenedBeh interface{ AgentPortUnopened() bool }
+		if !errors.As(pkg.ErrAgentPortUnopened, &unopenedBeh) || !unopenedBeh.AgentPortUnopened() {
+			t.Fatal("ErrAgentPortUnopened must satisfy AgentPortUnopened() bool")
+		}
+	})
+
+	t.Run("held_never_healthy", func(t *testing.T) {
+		fastURILooks(t)
+		first := agentLookFirstWait
+		agentLookFirstWait = 20 * time.Millisecond
+		t.Cleanup(func() { agentLookFirstWait = first })
+		var held []net.Conn
+		var mu sync.Mutex
+		t.Cleanup(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range held {
+				_ = c.Close()
+			}
+		})
+		ln := acceptOnly(t, func(c net.Conn) {
+			mu.Lock()
+			defer mu.Unlock()
+			held = append(held, c)
+		})
+		_, err := watchURI(t, "http://"+ln.Addr().String()+"/agent")
+		if !errors.Is(err, pkg.ErrAgentPortHeld) {
+			t.Fatalf("held port error %v does not wrap pkg.ErrAgentPortHeld", err)
+		}
+		if !errors.Is(err, pkg.ErrAgentNotReady) {
+			t.Fatalf("held port error %v does not wrap pkg.ErrAgentNotReady", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortUnopened) {
+			t.Fatalf("held port error %v must not match pkg.ErrAgentPortUnopened", err)
+		}
+		if !strings.Contains(err.Error(), "holds them with no answer") {
+			t.Fatalf("held port error %q lost held diagnostic text", err.Error())
+		}
+	})
+
+	t.Run("closed_never_healthy", func(t *testing.T) {
+		fastURILooks(t)
+		ln := acceptOnly(t, func(c net.Conn) { _ = c.Close() })
+		_, err := watchURI(t, "http://"+ln.Addr().String()+"/agent")
+		if !errors.Is(err, pkg.ErrAgentPortHeld) {
+			t.Fatalf("closed port error %v does not wrap pkg.ErrAgentPortHeld", err)
+		}
+		if !errors.Is(err, pkg.ErrAgentNotReady) {
+			t.Fatalf("closed port error %v does not wrap pkg.ErrAgentNotReady", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortUnopened) {
+			t.Fatalf("closed port error %v must not match pkg.ErrAgentPortUnopened", err)
+		}
+		if !strings.Contains(err.Error(), "closes them with no answer") {
+			t.Fatalf("closed port error %q lost closed diagnostic text", err.Error())
+		}
+	})
+
+	t.Run("answered_non_healthy_then_held_or_closed_is_port_held", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			tail agentLook
+		}{
+			{"answered_503_then_held", agentLook{kind: agentHeld, found: "holds it"}},
+			{"answered_503_then_closed", agentLook{kind: agentClosed, found: "closes it"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fastURILooks(t)
+				_, err := watchScriptedLooks(t,
+					[]agentLook{{kind: agentAnswered, status: http.StatusServiceUnavailable, found: "its health check answers 503, not healthy"}},
+					tc.tail)
+				if !errors.Is(err, pkg.ErrAgentPortHeld) {
+					t.Fatalf("%s error %v must wrap pkg.ErrAgentPortHeld because the agent never answered healthy", tc.name, err)
+				}
+				if !errors.Is(err, pkg.ErrAgentNotReady) {
+					t.Fatalf("%s error %v does not wrap pkg.ErrAgentNotReady", tc.name, err)
+				}
+				if errors.Is(err, pkg.ErrAgentPortUnopened) {
+					t.Fatalf("%s error %v must not match pkg.ErrAgentPortUnopened", tc.name, err)
+				}
+				if !strings.Contains(err.Error(), "503, not healthy") {
+					t.Fatalf("%s error %q lost prior answer context", tc.name, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("refused_nothing_takes_connection_yet", func(t *testing.T) {
+		fastURILooks(t)
+		_, err := watchURI(t, "http://"+testnet.RefusedAddr(t, "tcp")+"/agent")
+		if !errors.Is(err, pkg.ErrAgentNotReady) {
+			t.Fatalf("refused error %v does not wrap pkg.ErrAgentNotReady", err)
+		}
+		if !errors.Is(err, pkg.ErrAgentPortUnopened) {
+			t.Fatalf("refused (no connection taken) error %v must wrap pkg.ErrAgentPortUnopened", err)
+		}
+		var unopenedBeh interface{ AgentPortUnopened() bool }
+		if !errors.As(err, &unopenedBeh) || !unopenedBeh.AgentPortUnopened() {
+			t.Fatalf("refused error %v must satisfy AgentPortUnopened() bool", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortHeld) {
+			t.Fatalf("refused (no connection taken) error %v must not match pkg.ErrAgentPortHeld", err)
+		}
+	})
+
+	t.Run("answered_503_is_not_port_held", func(t *testing.T) {
+		fastURILooks(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "still booting", http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+		_, err := watchURI(t, srv.URL+"/agent")
+		if !errors.Is(err, pkg.ErrAgentNotReady) {
+			t.Fatalf("503 error %v does not wrap pkg.ErrAgentNotReady", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortHeld) {
+			t.Fatalf("503 error %v must not match pkg.ErrAgentPortHeld", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortUnopened) {
+			t.Fatalf("503 error %v must not match pkg.ErrAgentPortUnopened", err)
+		}
+	})
+
+	t.Run("held_or_closed_after_healthy_is_not_port_held", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			tail agentLook
+		}{
+			{"held_after_healthy", agentLook{kind: agentHeld, found: "holds it"}},
+			{"closed_after_healthy", agentLook{kind: agentClosed, found: "closes it"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fastURILooks(t)
+				_, err := watchScriptedLooks(t, []agentLook{{kind: agentHealthy, status: http.StatusOK, found: "healthy"}}, tc.tail)
+				if !errors.Is(err, pkg.ErrAgentNotReady) {
+					t.Fatalf("%s error %v does not wrap pkg.ErrAgentNotReady", tc.name, err)
+				}
+				if errors.Is(err, pkg.ErrAgentPortHeld) {
+					t.Fatalf("%s error %v must not match pkg.ErrAgentPortHeld once agent answered healthy", tc.name, err)
+				}
+				if errors.Is(err, pkg.ErrAgentPortUnopened) {
+					t.Fatalf("%s error %v must not match pkg.ErrAgentPortUnopened", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("stopped_after_taking_connections_is_not_port_held", func(t *testing.T) {
+		fastURILooks(t)
+		_, err := watchScriptedLooks(t, []agentLook{{kind: agentClosed, found: "closes it"}}, agentLook{kind: agentRefused, found: "refused"})
+		if !errors.Is(err, pkg.ErrAgentNotReady) {
+			t.Fatalf("stopped error %v does not wrap pkg.ErrAgentNotReady", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortHeld) {
+			t.Fatalf("stopped error %v must not match pkg.ErrAgentPortHeld", err)
+		}
+		if errors.Is(err, pkg.ErrAgentPortUnopened) {
+			t.Fatalf("stopped error %v must not match pkg.ErrAgentPortUnopened", err)
+		}
+	})
+}
