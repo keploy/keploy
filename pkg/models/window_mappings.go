@@ -56,8 +56,10 @@ type WindowedMock struct {
 	// ConsumerLoop is the mock's registered consumer-loop role
 	// (ConsumerLoopOf), paired with ConsumerClient (client identity). When
 	// DeriveWindowMappingsWith sees a proven background consumer loop, its
-	// poll and bookkeeping calls are placed in the worker scope (Optional)
-	// rather than charged to an overlapping HTTP/gRPC test window.
+	// bookkeeping calls (ConsumerLoopBookkeeping) are placed in the worker
+	// scope as Optional rather than charged to an overlapping HTTP/gRPC test
+	// window. Data polls stay placed at their recorded answer and required
+	// there.
 	ConsumerLoop   ConsumerLoopRole
 	ConsumerClient string
 	// Clock names the clock At is on: the mock's Origin.Clock, "" for an
@@ -287,8 +289,9 @@ func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	return true
 }
 
-// DeriveWindowMappingsWith is DeriveWindowMappings with opts.
-func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts DeriveOptions) WindowMappings {
+// normalizeWindows drops zero-start windows, clamps missing/inverted Ends to
+// Start, and returns them sorted stably by Start.
+func normalizeWindows(windows []TestWindow) []TestWindow {
 	ws := make([]TestWindow, 0, len(windows))
 	for _, w := range windows {
 		if w.Start.IsZero() {
@@ -300,7 +303,12 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		ws = append(ws, w)
 	}
 	sort.SliceStable(ws, func(i, j int) bool { return ws[i].Start.Before(ws[j].Start) })
+	return ws
+}
 
+// normalizeWindowedMocks keeps test mocks with a non-zero At and sorts them
+// stably by their placement timestamp.
+func normalizeWindowedMocks(mocks []WindowedMock) []WindowedMock {
 	ms := make([]WindowedMock, 0, len(mocks))
 	for _, m := range mocks {
 		if m.TestMock && !m.At.IsZero() {
@@ -308,44 +316,42 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 	}
 	sort.SliceStable(ms, func(i, j int) bool { return ms[i].placed().Before(ms[j].placed()) })
+	return ms
+}
+
+// ProvenBackgroundConsumerClients returns a predicate reporting whether a mock
+// is a poll or bookkeeping call of a consumer client proven to run an
+// autonomous background consumer loop in this recording (the exact same proof
+// DeriveWindowMappingsWith uses: a ConsumerLoopPoll of that (Kind, ClientID)
+// recorded strictly outside every recorded test window). It returns false for
+// producer publishes, non-consumer mocks, and unproven synchronous consumers.
+func ProvenBackgroundConsumerClients(windows []TestWindow, mocks []WindowedMock) func(*Mock) bool {
+	ws := normalizeWindows(windows)
+	ms := normalizeWindowedMocks(mocks)
+	sched := NewWindowSchedule(ws)
+	bg := backgroundConsumerClients(ws, ms, sched)
+	if len(bg) == 0 {
+		return func(*Mock) bool { return false }
+	}
+	return func(m *Mock) bool {
+		if m == nil {
+			return false
+		}
+		cl := ConsumerLoopOf(m)
+		if cl.Role != ConsumerLoopPoll && cl.Role != ConsumerLoopBookkeeping {
+			return false
+		}
+		return bg[consumerKey{m.Kind, cl.ClientID}]
+	}
+}
+
+// DeriveWindowMappingsWith is DeriveWindowMappings with opts.
+func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts DeriveOptions) WindowMappings {
+	ws := normalizeWindows(windows)
+	ms := normalizeWindowedMocks(mocks)
 
 	sched := NewWindowSchedule(ws)
 	bgConsumers := backgroundConsumerClients(ws, ms, sched)
-	var asyncDelivering map[consumerKey]bool
-	var producesByKind map[Kind][]time.Time
-	if len(bgConsumers) > 0 {
-		firstStart := ws[0].Start
-		for _, m := range ms {
-			switch m.ConsumerLoop {
-			case ConsumerLoopProduce:
-				if producesByKind == nil {
-					producesByKind = map[Kind][]time.Time{}
-				}
-				producesByKind[m.Kind] = append(producesByKind[m.Kind], m.At)
-			case ConsumerLoopPoll:
-				if m.Idle {
-					continue
-				}
-				ck := consumerKey{m.Kind, m.ConsumerClient}
-				if !bgConsumers[ck] {
-					continue
-				}
-				// A post-first-test non-idle poll not completely enclosed by
-				// any single test window proves this consumer delivers records
-				// asynchronously rather than on a request-synchronized wait.
-				res := m.Res
-				if res.IsZero() || res.Before(m.At) {
-					res = m.At
-				}
-				if !res.Before(firstStart) && !enclosedByAnyWindow(ws, m.At, res) {
-					if asyncDelivering == nil {
-						asyncDelivering = map[consumerKey]bool{}
-					}
-					asyncDelivering[ck] = true
-				}
-			}
-		}
-	}
 	out := WindowMappings{Tests: make([]MappedTestCase, len(ws))}
 	for i, w := range ws {
 		out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: []MockEntry{}}
@@ -381,59 +387,18 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			out.Worker = append(out.Worker, m.placedAfter(ws, next))
 			continue
 		}
-		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] {
-			switch m.ConsumerLoop {
-			case ConsumerLoopBookkeeping:
-				// OffsetCommit / OffsetFetch of a proven background consumer
-				// loop runs on the consumer's poll/commit cycle off the HTTP
-				// request thread: place it in the worker scope (Optional) so
-				// it never charges an overlapping test or stalls set end.
-				e := m.placedAfter(ws, next)
-				e.Optional = true
-				out.Worker = append(out.Worker, e)
-				continue
-			case ConsumerLoopPoll:
-				// A non-idle data poll initiated and answered completely inside
-				// an open test window stays owned and required by that test
-				// (such as a request-reply handler waiting on a reply consumer).
-				// A poll spanning outside the open window (started before the
-				// window opened, answered after it closed, or recorded in a gap
-				// or after tests) is routed to the worker scope as Optional,
-				// anchored at its answer time so it unlocks at the producing
-				// test rather than prematurely during boot. Pure pre-first-test
-				// boot deliveries (placeNext == 0) keep normal required worker
-				// semantics.
-				ck := consumerKey{m.Kind, m.ConsumerClient}
-				inOpenWindow := false
-				for _, idx := range ending.idx {
-					if !m.At.Before(ws[idx].Start) && (m.Res.IsZero() || !m.Res.After(ws[idx].End)) {
-						// Only when this consumer is already proven to deliver
-						// records asynchronously across or outside windows
-						// (asyncDelivering), a poll already in flight before a
-						// Produce of the same kind in that window (such as a
-						// poll started during lazy producer startup) is treated
-						// as a pre-existing background wait rather than a
-						// test-owned synchronous fetch.
-						if asyncDelivering[ck] && !m.Res.IsZero() && hasProduceInFlight(producesByKind[m.Kind], ws[idx], m.At, m.Res) {
-							continue
-						}
-						inOpenWindow = true
-						break
-					}
-				}
-				if !inOpenWindow {
-					placeNext := next
-					if !m.Res.IsZero() && !m.Res.Before(m.At) {
-						placeNext = sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(m.Res) })
-					}
-					if placeNext > 0 {
-						e := m.placedAfter(ws, placeNext)
-						e.Optional = true
-						out.Worker = append(out.Worker, e)
-						continue
-					}
-				}
-			}
+		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] && m.ConsumerLoop == ConsumerLoopBookkeeping {
+			// OffsetCommit / OffsetFetch of a proven background consumer
+			// loop runs on the consumer's timer-driven poll/commit cycle off
+			// the HTTP request thread: place it in the worker scope (Optional)
+			// so commit-count variance never charges an overlapping test or
+			// stalls set end. Data polls stay placed at their answer and
+			// required there (in-window owned by that test, outside-window
+			// required in Worker).
+			e := m.placedAfter(ws, next)
+			e.Optional = true
+			out.Worker = append(out.Worker, e)
+			continue
 		}
 		if len(open) == 0 {
 			// The gap between two tests. A call sent here and answered at or
@@ -533,32 +498,6 @@ func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *Window
 func windowStartsBetween(ws []TestWindow, from, to time.Time) bool {
 	i := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
 	return i < len(ws) && !ws[i].Start.After(to)
-}
-
-// enclosedByAnyWindow reports whether any window in sorted ws completely
-// encloses [from, to] (Start <= from && to <= End).
-func enclosedByAnyWindow(ws []TestWindow, from, to time.Time) bool {
-	n := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
-	for i := n - 1; i >= 0; i-- {
-		if !ws[i].End.Before(to) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasProduceInFlight reports whether a Produce mock of the same kind started
-// inside w strictly after pollAt and at or before pollRes.
-func hasProduceInFlight(produces []time.Time, w TestWindow, pollAt, pollRes time.Time) bool {
-	for _, pAt := range produces {
-		if pAt.Before(w.Start) || pAt.After(w.End) {
-			continue
-		}
-		if pollAt.Before(pAt) && !pollRes.Before(pAt) {
-			return true
-		}
-	}
-	return false
 }
 
 // groupKey is a concurrency group's windows, sorted, as one key.

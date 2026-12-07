@@ -9,13 +9,14 @@ import (
 // asynchronous message-broker consumer/producer pair (such as Kafka Fetch /
 // OffsetCommit / OffsetFetch vs Produce).
 //
-// When a recording shows a consumer client polling autonomously outside test
-// windows, or running alongside a distinct producer client inside the same
-// test set, that consumer's poll deliveries and offset bookkeeping belong to
-// the set's worker scope (optional, gated by their arrival place) rather than
-// to whichever HTTP/gRPC test window happened to overlap on the clock.
-// Producer publishes (ConsumerLoopProduce) always remain owned by the test
-// that made them.
+// When a recording proves a consumer client polls autonomously strictly
+// outside test windows (before the first test, in a quiet gap between tests,
+// or after the last test), that consumer's timer-driven offset bookkeeping
+// (ConsumerLoopBookkeeping) belongs to the set's worker scope (optional,
+// anchored at its arrival place) rather than to whichever HTTP/gRPC test
+// window happened to overlap on the clock. Non-idle data polls stay placed
+// where their answer arrived and required there, and producer publishes
+// (ConsumerLoopProduce) always remain owned by the test that made them.
 type ConsumerLoopRole uint8
 
 const (
@@ -30,8 +31,7 @@ const (
 	// example Kafka OffsetCommit or OffsetFetch) driven on the consumer loop.
 	ConsumerLoopBookkeeping
 	// ConsumerLoopProduce is a producer publish exchange (for example Kafka
-	// Produce). It stays owned by the test window that made it and signals
-	// producer activity when detecting an in-pod producer/consumer pair.
+	// Produce). It always remains owned by the test window that made it.
 	ConsumerLoopProduce
 )
 

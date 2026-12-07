@@ -64,7 +64,7 @@ type exactPlan struct {
 	idle map[string]bool
 	// optional names the worker-scope mocks that stay staged in p.worker (out
 	// of p.pool) for background serving, but are not required by the set's end
-	// (MockEntry.Optional or non-trailing background consumer-loop calls).
+	// (MockEntry.Optional).
 	optional map[string]bool
 	// begun names the test cases of the set's run that have begun: the
 	// worker-scope mocks placed after one of them are due by the set's end.
