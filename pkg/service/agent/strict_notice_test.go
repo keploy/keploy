@@ -86,6 +86,13 @@ func TestStrictMockWindowIsNotAnInfoNotice(t *testing.T) {
 				if got := e.ContextMap()["opt_out_config"]; got != "test.strictMockWindow: false" {
 					t.Errorf("%q opt_out_config = %v, want the config key", strictOnMsg, got)
 				}
+				// Strict came from the per-call flag; the env var is unset.
+				if got := e.ContextMap()["viaPerCallFlag"]; got != true {
+					t.Errorf("%q viaPerCallFlag = %v, want true", strictOnMsg, got)
+				}
+				if got := e.ContextMap()["viaEnvOverride"]; got != false {
+					t.Errorf("%q viaEnvOverride = %v, want false", strictOnMsg, got)
+				}
 			}
 			if got := logs.FilterMessage(strictPerTestMsg).FilterLevelExact(zapcore.DebugLevel).Len(); got != tc.wantPerTest {
 				t.Errorf("%q at debug logged %d times, want %d", strictPerTestMsg, got, tc.wantPerTest)

@@ -3149,8 +3149,8 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// --debug log shows strict mode whichever route turned it on.
 	//
 	// keploy mock replay's own staging (params.ExactStaging) is no user's
-	// strict window: the notice, about keploy test's per-test windows, is
-	// not printed for it.
+	// strict window: neither Debug line, both about keploy test's per-test
+	// windows, is logged for it.
 	if strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow); strictEnabled && !params.ExactStaging {
 		// Strict is the default, so this is the normal state of every
 		// keploy test run, not something to act on: it is logged at Debug,

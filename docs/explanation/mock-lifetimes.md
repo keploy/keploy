@@ -164,9 +164,10 @@ Opt out via `test.strictMockWindow: false` in `keploy.yaml` or
 recordings that still rely on the legacy lax behaviour. The env
 var OR-es with the config: an enabling value forces strict on;
 an explicit disabling value ("0") forces strict off regardless of
-the config. Strict activation logs a one-shot Info message per
-agent process naming both escape hatches, so hunts through docs
-are unnecessary.
+the config. Strict mode is the default, so a normal run prints
+nothing about it. With `--debug`, the agent logs it once per
+process: `strict mock-window containment is on`, with
+`opt_out_config: test.strictMockWindow: false`.
 
 ## Observability — hit counts
 

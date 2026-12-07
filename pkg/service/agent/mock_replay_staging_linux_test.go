@@ -268,12 +268,13 @@ func TestMockReplayStagesOnlyWhatNoTestOwns(t *testing.T) {
 
 // keploy mock replay's staging asks for the strict window's staging load (the
 // pool and what came before the set's first test), but it is no user's strict
-// window: it prints nothing of the strict window or of its opt-out
-// (KEPLOY_STRICT_MOCK_WINDOW=0), whose advice is keploy test's.
+// window: it logs nothing of the strict window or of its opt-out, whose
+// advice is keploy test's. Debug is recorded too: keploy test's "strict
+// mock-window containment is on" line is logged at Debug.
 func TestMockReplayStagingPrintsNoStrictWindowNotice(t *testing.T) {
 	require.True(t, pkg.IsStrictMockWindow(true), "precondition: the strict window is on in this process")
 	a, _ := diskReplayAgent(t)
-	core, logs := observer.New(zap.InfoLevel)
+	core, logs := observer.New(zap.DebugLevel)
 	a.logger = zap.New(core)
 	take := decodes(replaySet(t, a))
 	ctx := context.Background()
