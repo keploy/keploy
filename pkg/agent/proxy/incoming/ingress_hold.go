@@ -74,14 +74,15 @@ type IngressPortHolder interface {
 	// hold off.
 	OwnDialControl(network, address string, c syscall.RawConn) error
 	// NameCaller, in the Control of a dialer with OwnDialControl, names
-	// caller as the real caller of the call the socket forwards: the app's
-	// accept() and getpeername() then name it, as they would without keploy,
-	// instead of keploy's loopback address. Best effort, never fails the
+	// caller as the real caller of the call the socket, on network (tcp4 or
+	// tcp6), forwards: the app's accept() and getpeername() then name it, as
+	// they would without keploy, instead of keploy's loopback address. It
+	// reports whether it did: only then is the app shown caller, and only
+	// then does the recorded call keep it. Best effort, never fails the
 	// dial: without it the app sees keploy's address, as before.
-	NameCaller(c syscall.RawConn, caller netip.AddrPort)
+	NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool
 	// NamesCallers reports whether NameCaller names callers to the app now
-	// (the hold is on): only then does a recorded call keep its client, as
-	// only then did the app see it.
+	// (the hold is on): only then is a call's client looked for.
 	NamesCallers() bool
 	// OwnConnNoted is nil once the kernel noted a connection made with
 	// OwnDialControl as keploy's own; an error means it may have been
@@ -104,10 +105,21 @@ func (pm *IngressProxyManager) ingressSteers() bool {
 	return pm.portHolder != nil && pm.portHolder.IngressSteers()
 }
 
+// dialCaller is the real caller a dialer's dials name to the app (want),
+// and the one its last dial named (named): want, when the hooks named it
+// (NameCaller), else none, as the app was then shown keploy's address. A
+// dialer and its dialCaller are one goroutine's: its Control runs in the
+// dial.
+type dialCaller struct {
+	want  netip.AddrPort
+	named netip.AddrPort
+}
+
 // appDialControl is the Control of every dialer the ingress reaches the app
-// with: the hooks' (OwnDialControl, and NameCaller with the call's real
-// caller, when it has one), then the test's (pollControl) for a poll's dial.
-func (pm *IngressProxyManager) appDialControl(poll bool, caller netip.AddrPort) func(network, address string, c syscall.RawConn) error {
+// with: the hooks' (OwnDialControl, and NameCaller with call's want, when it
+// has one, noting in call what it named), then the test's (pollControl) for
+// a poll's dial. call may be nil: no caller is named.
+func (pm *IngressProxyManager) appDialControl(poll bool, call *dialCaller) func(network, address string, c syscall.RawConn) error {
 	test := pm.pollControl
 	if !poll {
 		test = nil
@@ -117,10 +129,15 @@ func (pm *IngressProxyManager) appDialControl(poll bool, caller netip.AddrPort) 
 	}
 	holder := pm.portHolder
 	return func(network, address string, c syscall.RawConn) error {
+		if call != nil {
+			call.named = netip.AddrPort{}
+		}
 		if err := holder.OwnDialControl(network, address, c); err != nil {
 			return err
 		}
-		holder.NameCaller(c, caller)
+		if call != nil && call.want.IsValid() && holder.NameCaller(c, network, call.want) {
+			call.named = call.want
+		}
 		if test != nil {
 			return test(network, address, c)
 		}

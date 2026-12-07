@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -255,6 +256,53 @@ func TestTheAgentSteersOnlyWhereThePostBindHooksTellItOfEachBind(t *testing.T) {
 			}
 			if got := h.IngressSteers(); got != r.steers {
 				t.Fatalf("IngressSteers %v, want %v", got, r.steers)
+			}
+		})
+	}
+}
+
+// rawConnSeen is a syscall.RawConn that counts its Control calls and runs
+// none of their functions: whether NameCaller went as far as the socket.
+type rawConnSeen struct{ controls int }
+
+func (r *rawConnSeen) Control(func(uintptr)) error    { r.controls++; return nil }
+func (r *rawConnSeen) Read(func(uintptr) bool) error  { return nil }
+func (r *rawConnSeen) Write(func(uintptr) bool) error { return nil }
+
+// NameCaller writes only a caller the app can be shown: none for no caller,
+// with the hold off, or for an IPv6 caller on keploy's IPv4 socket, whose
+// app end may be an IPv4 socket too, which cannot name it
+// (ingress_real_caller4 leaves keploy's address). It reports false for each.
+func TestNameCallerNamesOnlyACallerTheAppCanBeShown(t *testing.T) {
+	on := &Hooks{logger: zap.NewNop(), ingress: &ingressHold{callers: &ebpf.Map{}}}
+	off := &Hooks{logger: zap.NewNop()}
+	for _, r := range []struct {
+		name    string
+		h       *Hooks
+		network string
+		caller  string
+		writes  bool // goes on to the socket's cookie
+	}{
+		{"IPv4 caller, IPv4 socket", on, "tcp4", "10.244.0.68:38068", true},
+		{"IPv4-mapped caller, IPv4 socket", on, "tcp4", "[::ffff:10.244.0.68]:38068", true},
+		{"IPv6 caller, IPv6 socket", on, "tcp6", "[2001:db8::7]:4242", true},
+		{"IPv4 caller, IPv6 socket", on, "tcp6", "10.244.0.68:38068", true},
+		{"IPv6 caller, IPv4 socket", on, "tcp4", "[2001:db8::7]:4242", false},
+		{"no caller", on, "tcp4", "", false},
+		{"the hold off", off, "tcp4", "10.244.0.68:38068", false},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			var caller netip.AddrPort
+			if r.caller != "" {
+				caller = netip.MustParseAddrPort(r.caller)
+			}
+			c := &rawConnSeen{}
+			// The fake runs no Control function, so nothing is written.
+			if r.h.NameCaller(c, r.network, caller) {
+				t.Fatal("NameCaller reports a caller written though nothing was")
+			}
+			if got := c.controls > 0; got != r.writes {
+				t.Fatalf("NameCaller went to the socket: %v, want %v", got, r.writes)
 			}
 		})
 	}

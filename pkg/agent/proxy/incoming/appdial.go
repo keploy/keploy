@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
+	hooksUtils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.uber.org/zap"
 )
@@ -87,18 +88,22 @@ import (
 // need the ebpf hooks), and which also checks each waiting call's client. The
 // connection that finds the listener is handed to one of the waiting calls
 // (any one), so the app almost never sees a connection keploy opened for
-// itself: only when that call's context ends as the connection is handed to
-// it, and keploy then closes it unused (leaveWait). The other calls dial
-// their own, at the address the wait found. The last call to leave a wait
+// itself. The poll picks that call before each of its dials, and the dial
+// names that call's caller to the app (NameCaller), so the call is shown its
+// client as a call that did not wait is. keploy closes the connection unused
+// only when its call's context ends as it is handed to it (leaveWait), or
+// when its call left the wait during the dial and the dial had named that
+// call's client: another call's app would be shown the wrong client. The
+// other calls dial their own, at the address the wait found. The last call to leave a wait
 // returns only once its poll has stopped: the end of the wait's context
 // cannot stop a dial already past the dialer's look at it, and that dial's
 // connect would reach an app that listens just after, for a call that has
 // ended.
 
-// realCaller is the caller the app is shown for a call forwarded to it: the
-// one a replay named (WithReplayCaller), else the client's own address, as
-// the app would see it without keploy. None for a client that is not a TCP
-// connection.
+// realCaller is the caller the app is to be shown for a call forwarded to
+// it: the one a replay named (WithReplayCaller), else the client's own
+// address, as the app would see it without keploy. None for a client that is
+// not a TCP connection.
 func realCaller(ctx context.Context, client net.Conn) netip.AddrPort {
 	if c, ok := ReplayCallerFrom(ctx); ok {
 		return c
@@ -113,6 +118,20 @@ func realCaller(ctx context.Context, client net.Conn) netip.AddrPort {
 		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
 	return netip.AddrPort{}
+}
+
+// withShownCaller is ctx carrying shown, the caller the app was shown on the
+// connection a call is forwarded over (dialApp), as the client each recorded
+// call on it keeps (TestCase.ClientAddr): none when the app saw keploy's
+// address, so that no call keeps a client the app was not shown.
+func withShownCaller(ctx context.Context, shown netip.AddrPort) context.Context {
+	if !shown.IsValid() {
+		if hooksUtils.ClientAddrFromContext(ctx) == "" {
+			return ctx
+		}
+		return hooksUtils.WithClientAddr(ctx, "")
+	}
+	return hooksUtils.WithClientAddr(ctx, shown.String())
 }
 
 type replayCallerKey struct{}
@@ -186,11 +205,14 @@ type appWait struct {
 // appWaiter is one call's place in an appWait.
 type appWaiter struct {
 	client net.Conn
-	done   chan struct{} // closed once the wait has ended for this call
+	caller netip.AddrPort // the caller the poll names to the app for this call
+	done   chan struct{}  // closed once the wait has ended for this call
 	ended  bool
 	// Set before done is closed: the poll's connection, handed to this call,
-	// or the end that stops the call's dial; neither: dial target.
+	// with the caller its dial named (shown), or the end that stops the
+	// call's dial; neither: dial target.
 	conn   net.Conn
+	shown  netip.AddrPort
 	err    error
 	target string
 }
@@ -265,22 +287,33 @@ func offHost(addr string) error {
 
 // dialApp dials the application at addr for a call from client (nil when
 // there is none to watch): first where it was found listening for addr, if
-// it was (listensAt), else at addr.
-func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client net.Conn) (net.Conn, error) {
+// it was (listensAt), else at addr. Where the hooks name callers
+// (namesCallers), each dial names the call's real caller to the app
+// (realCaller); shown is the caller the app was shown on the connection
+// returned: that caller when the hooks named it, none when the app sees
+// keploy's address. A recorded call keeps shown, and only shown, as its
+// client.
+func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client net.Conn) (conn net.Conn, shown netip.AddrPort, err error) {
 	if conn := util.PredialedFrom(ctx).Take(addr); conn != nil {
 		// The live handler's call, whose handshake keploy held until its
 		// own dial of addr connected: that connection is the call's, the
 		// one the app accepted for it. A second dial is a connection the
 		// caller never made, and a listener that takes one connection and
 		// closes (a Gradle daemon's for its test worker) has none to give.
-		return conn, nil
+		// keploy named no caller on it.
+		return conn, netip.AddrPort{}, nil
 	}
 	target := pm.listenerFound(addr)
-	d := net.Dialer{Control: pm.appDialControl(false, realCaller(ctx, client))}
+	call := &dialCaller{}
+	if pm.namesCallers() {
+		call.want = realCaller(ctx, client)
+	}
+	d := net.Dialer{Control: pm.appDialControl(false, call)}
 	for {
+		call.named = netip.AddrPort{}
 		conn, err := pm.dialAppHere(ctx, &d, target)
 		if err == nil {
-			return conn, nil
+			return conn, call.named, nil
 		}
 		var unreachable *appUnreachableError
 		if target != addr && errors.As(err, &unreachable) {
@@ -292,12 +325,12 @@ func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client 
 			continue
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, netip.AddrPort{}, ctx.Err()
 		}
 		// isConnRefused is platform-aware: on Windows a refused connect is
 		// WSAECONNREFUSED, not the POSIX ECONNREFUSED.
 		if !isConnRefused(err) {
-			return nil, err
+			return nil, netip.AddrPort{}, err
 		}
 		if target != addr {
 			// The app no longer listens where it was found: forget that, and
@@ -305,16 +338,22 @@ func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client 
 			pm.forgetListener(addr, target)
 		}
 		if pm.stopping.Load() {
-			return pm.dialWhileStopping(ctx, &d, addr, target, err)
+			call.named = netip.AddrPort{}
+			conn, err := pm.dialWhileStopping(ctx, &d, addr, target, err)
+			if err != nil {
+				return nil, netip.AddrPort{}, err
+			}
+			return conn, call.named, nil
 		}
 		if clientLeft(client) {
-			return nil, errClientLeft
+			return nil, netip.AddrPort{}, errClientLeft
 		}
 		// The wait for addr, whether the refusal was addr's or that of an
-		// address found earlier (its listener has gone since).
-		conn, target, err = pm.awaitListener(ctx, addr, client)
+		// address found earlier (its listener has gone since). The poll
+		// names call's caller on the connection it hands this call.
+		conn, shown, target, err = pm.awaitListener(ctx, addr, client, call.want)
 		if conn != nil || err != nil {
-			return conn, err
+			return conn, shown, err
 		}
 		// The app listens at target: dial it (the poll's connection went to
 		// another call).
@@ -393,12 +432,13 @@ func clientLeft(client net.Conn) bool {
 }
 
 // awaitListener waits, in addr's shared wait, until the app listens: it
-// returns the connection that found the listener, if it is this call's, or
+// returns the connection that found the listener, if it is this call's, with
+// the caller its dial named to the app (caller, when the hooks named it), or
 // nil, nil and the address to dial (addr, or the one the wait found the app
 // listening at). Its other ends are the refusal once the recording is
 // stopping, appUnreachableError, ctx.Err() and errClientLeft.
-func (pm *IngressProxyManager) awaitListener(ctx context.Context, addr string, client net.Conn) (net.Conn, string, error) {
-	w := &appWaiter{client: client, done: make(chan struct{})}
+func (pm *IngressProxyManager) awaitListener(ctx context.Context, addr string, client net.Conn, caller netip.AddrPort) (net.Conn, netip.AddrPort, string, error) {
+	w := &appWaiter{client: client, caller: caller, done: make(chan struct{})}
 	pm.waitsMu.Lock()
 	if pm.waits == nil {
 		pm.waits = make(map[string]*appWait)
@@ -415,11 +455,11 @@ func (pm *IngressProxyManager) awaitListener(ctx context.Context, addr string, c
 
 	select {
 	case <-w.done:
-		return w.conn, w.target, w.err
+		return w.conn, w.shown, w.target, w.err
 	case <-ctx.Done():
 	}
 	pm.leaveWait(wait, w)
-	return nil, "", ctx.Err()
+	return nil, netip.AddrPort{}, "", ctx.Err()
 }
 
 // leaveWait takes w, whose call's context has ended, out of wait: the last
@@ -444,10 +484,11 @@ func (pm *IngressProxyManager) leaveWait(wait *appWait, w *appWaiter) {
 	pm.waitsMu.Unlock()
 	if last {
 		// The poll's dial may be past the dialer's look at the context the
-		// drop just ended, its connect still to come. The poll takes waitsMu
-		// only after its look (probeApp), and stops there: what is left of
-		// it is that dial's connect, which the ended context does not let
-		// wait, and at most one read of the socket table.
+		// drop just ended, its connect still to come. The poll looks at the
+		// context under waitsMu before its look (probeApp) and after it, and
+		// stops there: what is left of it is that dial's connect, which the
+		// ended context does not let wait, and at most one read of the
+		// socket table.
 		<-wait.polled
 	}
 }
@@ -461,11 +502,11 @@ func (pm *IngressProxyManager) dropWaitLocked(wait *appWait) {
 	wait.cancel()
 }
 
-// endWaiterLocked ends the wait of one call with conn, the address to dial,
-// or err. waitsMu is held.
-func endWaiterLocked(wait *appWait, w *appWaiter, conn net.Conn, target string, err error) {
+// endWaiterLocked ends the wait of one call with conn (and the caller its
+// dial showed the app), the address to dial, or err. waitsMu is held.
+func endWaiterLocked(wait *appWait, w *appWaiter, conn net.Conn, shown netip.AddrPort, target string, err error) {
 	delete(wait.callers, w)
-	w.conn, w.target, w.err, w.ended = conn, target, err, true
+	w.conn, w.shown, w.target, w.err, w.ended = conn, shown, target, err, true
 	close(w.done)
 }
 
@@ -475,12 +516,28 @@ func endWaiterLocked(wait *appWait, w *appWaiter, conn net.Conn, target string, 
 // waiting call's client between looks. It closes wait.polled as it returns.
 func (pm *IngressProxyManager) pollApp(wait *appWait) {
 	defer close(wait.polled)
-	// A poll's connection goes to whichever waiting call takes it, so it
-	// names no caller: that call's app sees keploy's address, as before.
-	d := net.Dialer{Control: pm.appDialControl(true, netip.AddrPort{})}
+	// Each dial is for one waiting call (next), picked before it: the dial
+	// names that call's caller to the app, and its connection is that call's.
+	call := &dialCaller{}
+	d := net.Dialer{Control: pm.appDialControl(true, call)}
 	tick := time.NewTicker(ingressTargetPollInterval)
 	defer tick.Stop()
 	for {
+		pm.waitsMu.Lock()
+		if wait.ctx.Err() != nil {
+			pm.waitsMu.Unlock()
+			return
+		}
+		var next *appWaiter
+		for w := range wait.callers {
+			next = w
+			break
+		}
+		pm.waitsMu.Unlock()
+		call.want, call.named = netip.AddrPort{}, netip.AddrPort{}
+		if next != nil {
+			call.want = next.caller
+		}
 		target, conn, err := pm.probeApp(wait, &d)
 		pm.waitsMu.Lock()
 		if wait.ctx.Err() != nil {
@@ -503,9 +560,29 @@ func (pm *IngressProxyManager) pollApp(wait *appWait) {
 				pm.logger.Debug("the application listens on its port at another address than the one keploy dials; forwarding its calls there",
 					zap.String("dialed", wait.addr), zap.String("application_listens_at", target))
 			}
+			if conn != nil {
+				// The connection is next's, whose caller its dial named. A
+				// call that left during the dial leaves it to another only
+				// if the dial named no caller (the app sees keploy's
+				// address, whichever call it is): one that named next's
+				// client would show another call's app the wrong client.
+				to := next
+				if _, waits := wait.callers[to]; !waits {
+					to = nil
+					if !call.named.IsValid() {
+						for w := range wait.callers {
+							to = w
+							break
+						}
+					}
+				}
+				if to != nil {
+					endWaiterLocked(wait, to, conn, call.named, target, nil)
+					conn = nil
+				}
+			}
 			for w := range wait.callers {
-				endWaiterLocked(wait, w, conn, target, nil)
-				conn = nil
+				endWaiterLocked(wait, w, nil, netip.AddrPort{}, target, nil)
 			}
 			if conn != nil {
 				_ = conn.Close()
@@ -515,7 +592,7 @@ func (pm *IngressProxyManager) pollApp(wait *appWait) {
 			return
 		case unreachable != nil, pm.stopping.Load():
 			for w := range wait.callers {
-				endWaiterLocked(wait, w, nil, "", err)
+				endWaiterLocked(wait, w, nil, netip.AddrPort{}, "", err)
 			}
 			pm.dropWaitLocked(wait)
 			pm.waitsMu.Unlock()
@@ -523,7 +600,7 @@ func (pm *IngressProxyManager) pollApp(wait *appWait) {
 		}
 		for w := range wait.callers {
 			if clientLeft(w.client) {
-				endWaiterLocked(wait, w, nil, "", errClientLeft)
+				endWaiterLocked(wait, w, nil, netip.AddrPort{}, "", errClientLeft)
 			}
 		}
 		if len(wait.callers) == 0 {

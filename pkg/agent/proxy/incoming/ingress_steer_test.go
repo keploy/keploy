@@ -149,63 +149,117 @@ func TestASteeredCallIsForwardedWhereThePortHolderSays(t *testing.T) {
 
 // A steered call's client is named to the app as its caller (NameCaller, in
 // the dial's Control) and kept with the recorded call (ClientAddr), for
-// replay to name again; with the hooks naming no caller, the call keeps none,
-// as the app saw keploy's address.
+// replay; a call keeps a client only when the app was shown it. With the
+// hooks naming no caller, no caller is named and the call keeps none; when
+// the hooks could not write the caller (the map full), the app saw keploy's
+// address and the call keeps none either.
+//
+// The same holds for a call that arrives before the app listens (late): it
+// waits, and the poll's dial that finds the listener names that call's
+// client and is handed to it, so the call is either shown its client and
+// keeps it, or keeps none.
 func TestASteeredCallNamesItsClientToTheAppAndKeepsIt(t *testing.T) {
-	for _, names := range []bool{true, false} {
-		t.Run(fmt.Sprintf("names callers %v", names), func(t *testing.T) {
-			stubIngressPaused(t, func() bool { return false })
-			captured := make(chan string, 1)
-			stubCaptureHook(t, func(ctx context.Context, _ *zap.Logger, _ chan *models.TestCase,
-				req *http.Request, resp *http.Response, _ time.Time, _ time.Time,
-				_ models.IncomingOptions, _ bool, _ bool, _ uint16) {
-				if req.URL.Path == "/hello" && resp.StatusCode == http.StatusOK {
-					captured <- hooksUtils.ClientAddrFromContext(ctx)
-				}
+	for _, late := range []bool{false, true} {
+		for _, r := range []struct {
+			name             string
+			noCallers, fails bool
+		}{
+			{"names callers", false, false},
+			{"names no callers", true, false},
+			{"the caller is not written", false, true},
+		} {
+			t.Run(fmt.Sprintf("%s, app listens late %v", r.name, late), func(t *testing.T) {
+				steeredCallKeepsShownClient(t, late, r.noCallers, r.fails)
 			})
-			app := oneShotUpstream(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-			port := portOf(t, app)
-			park := parkListener{Listener: loopbackListener(t), orig: int(port), ip: net.IPv4(127, 0, 0, 1)}
-			holder := &fakePortHolder{park: park, moved: map[uint16]uint16{}, held: true, steers: true, noCallers: !names}
-			pm := &IngressProxyManager{logger: zap.NewNop(), tcChan: make(chan *models.TestCase, 4), samplingSem: make(chan struct{}, 1), portHolder: holder}
-			t.Cleanup(pm.captures.Wait)
-			ctx, cancel := context.WithCancel(syncMock.NewContext(context.Background(), syncMock.New(zap.NewNop())))
-			defer cancel()
-			go pm.serveParkedConnections(ctx, park)
+		}
+	}
+}
 
-			c, err := net.Dial("tcp4", park.Addr().String())
+func steeredCallKeepsShownClient(t *testing.T, late, noCallers, fails bool) {
+	stubIngressPaused(t, func() bool { return false })
+	captured := make(chan string, 1)
+	stubCaptureHook(t, func(ctx context.Context, _ *zap.Logger, _ chan *models.TestCase,
+		req *http.Request, resp *http.Response, _ time.Time, _ time.Time,
+		_ models.IncomingOptions, _ bool, _ bool, _ uint16) {
+		if req.URL.Path == "/hello" && resp.StatusCode == http.StatusOK {
+			captured <- hooksUtils.ClientAddrFromContext(ctx)
+		}
+	})
+	const answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	var app string
+	if late {
+		app = sharedAppAddr(t) // refused until the test listens there
+	} else {
+		app = oneShotUpstream(t, answer)
+	}
+	port := portOf(t, app)
+	park := parkListener{Listener: loopbackListener(t), orig: int(port), ip: net.IPv4(127, 0, 0, 1)}
+	holder := &fakePortHolder{park: park, moved: map[uint16]uint16{}, held: true, steers: true, noCallers: noCallers, callerFails: fails}
+	pm := &IngressProxyManager{logger: zap.NewNop(), tcChan: make(chan *models.TestCase, 4), samplingSem: make(chan struct{}, 1), portHolder: holder}
+	t.Cleanup(pm.captures.Wait)
+	ctx, cancel := context.WithCancel(syncMock.NewContext(context.Background(), syncMock.New(zap.NewNop())))
+	defer cancel()
+	go pm.serveParkedConnections(ctx, park)
+
+	c, err := net.Dial("tcp4", park.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	client := c.LocalAddr().(*net.TCPAddr).AddrPort()
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.WriteString(c, "GET /hello HTTP/1.1\r\nHost: app\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if late {
+		awaitWaiters(t, pm, app, 1) // the call's dial refused: it waits for the app
+		ln := testnet.ListenShared(t, "tcp4", app)
+		go func() {
+			a, err := ln.Accept()
 			if err != nil {
-				t.Fatal(err)
+				return
 			}
-			defer func() { _ = c.Close() }()
-			client := c.LocalAddr().(*net.TCPAddr).AddrPort()
-			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-			if _, err := io.WriteString(c, "GET /hello HTTP/1.1\r\nHost: app\r\nConnection: close\r\n\r\n"); err != nil {
-				t.Fatal(err)
+			defer func() { _ = a.Close() }()
+			if _, err := http.ReadRequest(bufio.NewReader(a)); err == nil {
+				_, _ = io.WriteString(a, answer)
 			}
-			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-			if err != nil {
-				t.Fatalf("the steered call got no answer: %v", err)
-			}
-			_ = resp.Body.Close()
-			want := ""
-			if names {
-				want = client.String()
-			}
-			select {
-			case got := <-captured:
-				if got != want {
-					t.Fatalf("the recorded call keeps client %q, want %q", got, want)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("the steered call was not recorded")
-			}
-			holder.mu.Lock()
-			defer holder.mu.Unlock()
-			if len(holder.callers) != 1 || holder.callers[0] != client {
-				t.Fatalf("NameCaller was given %v, want the call's client %v once", holder.callers, client)
-			}
-		})
+		}()
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("the steered call got no answer: %v", err)
+	}
+	_ = resp.Body.Close()
+	want := ""
+	if !noCallers && !fails {
+		want = client.String()
+	}
+	select {
+	case got := <-captured:
+		if got != want {
+			t.Fatalf("the recorded call keeps client %q, want %q", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the steered call was not recorded")
+	}
+	holder.mu.Lock()
+	defer holder.mu.Unlock()
+	if noCallers {
+		if len(holder.callers) != 0 {
+			t.Fatalf("NameCaller was given %v, want no call: the hooks name no callers", holder.callers)
+		}
+		return
+	}
+	// Every dial made for the call names its client: the call's own, and,
+	// for a call that waited, the poll's dials, whose connection it is
+	// handed.
+	if len(holder.callers) == 0 || !late && len(holder.callers) != 1 {
+		t.Fatalf("NameCaller was given %v, want the call's client %v (once, for an app that listens)", holder.callers, client)
+	}
+	for _, got := range holder.callers {
+		if got != client {
+			t.Fatalf("NameCaller was given %v, want only the call's client %v", holder.callers, client)
+		}
 	}
 }
 

@@ -20,7 +20,6 @@ import (
 	"go.keploy.io/server/v3/utils/plaintcp"
 
 	"go.keploy.io/server/v3/pkg/agent"
-	hooksUtils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	grpc "go.keploy.io/server/v3/pkg/agent/proxy/incoming/gRPC"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
@@ -1074,18 +1073,13 @@ func (pm *IngressProxyManager) handleConnection(ctx context.Context, clientConn 
 	// behind a client-first preface read, and empty connections connect and
 	// close at the app just as without keploy.
 	finalAppAddr := pm.getActualDestination(ctx, clientConn, newAppAddr, logger)
-	// The caller dialApp names to the app is the one each recorded call
-	// keeps (TestCase.ClientAddr), for replay to name again; none where the
-	// hooks name no caller, as the app then saw keploy's address.
-	if caller := realCaller(ctx, clientConn); caller.IsValid() && pm.namesCallers() {
-		ctx = hooksUtils.WithClientAddr(ctx, caller.String())
-	}
-	upConn, err := pm.dialApp(ctx, finalAppAddr, clientConn)
+	upConn, shown, err := pm.dialApp(ctx, finalAppAddr, clientConn)
 	if err != nil {
 		pm.logAppDialFailure(logger, "Failed to connect to the application. Verify that the application is listening on the resolved address and port.",
 			err, zap.String("final_app_addr", finalAppAddr))
 		return
 	}
+	ctx = withShownCaller(ctx, shown)
 	defer func() {
 		_ = upConn.Close()
 	}()
@@ -1212,7 +1206,7 @@ func (r *replayConn) CloseWrite() error {
 
 func (pm *IngressProxyManager) ServeLive(ctx context.Context, conn net.Conn, upstream string, port uint16) {
 	if !pm.requests {
-		up, err := pm.dialApp(ctx, upstream, conn)
+		up, _, err := pm.dialApp(ctx, upstream, conn)
 		if err != nil {
 			pm.logger.Debug("the app is not reachable", zap.String("upstream", upstream), zap.Error(err))
 			return

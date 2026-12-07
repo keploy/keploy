@@ -153,24 +153,35 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 }
 
 // NameCaller names caller as the real caller of the call the socket a dialer
-// with OwnDialControl is about to connect forwards to the application
-// (ingress_callers, by the socket's cookie). Called in the dialer's Control,
-// before the connect: the application's accept() and getpeername() then name
-// caller, not keploy's loopback address (the main object's getpeername
-// hooks), as they would without keploy. k_ingress_release takes the entry out
-// with the socket. Best effort: a socket with no entry (the map full, the hold
-// off, no caller) is the application's as before, from keploy's address, so
-// a failure here never fails the dial.
-func (h *Hooks) NameCaller(c syscall.RawConn, caller netip.AddrPort) {
+// with OwnDialControl is about to connect, on network (tcp4 or tcp6),
+// forwards to the application (ingress_callers, by the socket's cookie), and
+// reports whether it did. Called in the dialer's Control, before the
+// connect: the application's accept() and getpeername() then name caller,
+// not keploy's loopback address (the main object's getpeername hooks), as
+// they would without keploy. k_ingress_release takes the entry out with the
+// socket. Best effort: a socket with no entry (the map full, the hold off, no
+// caller) is the application's as before, from keploy's address, so a
+// failure here never fails the dial; false then tells the caller that the
+// application was not shown caller.
+//
+// An IPv6 caller is not named on an IPv4 socket: the application's end of
+// that connection may be an IPv4 socket too, which cannot name it
+// (ingress_real_caller4 leaves keploy's address), so the application would
+// not be shown it.
+func (h *Hooks) NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool {
 	if !caller.IsValid() {
-		return
+		return false
+	}
+	if network == "tcp4" && !caller.Addr().Unmap().Is4() {
+		return false
 	}
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
 	hold := h.ingress
 	if hold == nil || hold.callers == nil {
-		return
+		return false
 	}
+	named := false
 	_ = c.Control(func(fd uintptr) {
 		ck, err := unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
 		if err != nil {
@@ -180,8 +191,11 @@ func (h *Hooks) NameCaller(c syscall.RawConn, caller netip.AddrPort) {
 		if err := hold.callers.Update(ck, ingressCallerOf(caller), ebpf.UpdateAny); err != nil {
 			h.logger.Debug("could not name the real caller of keploy's connection to the application (ingress_callers); the application sees keploy's address as the caller",
 				zap.Stringer("caller", caller), zap.Error(err))
+			return
 		}
+		named = true
 	})
+	return named
 }
 
 // NamesCallers reports whether NameCaller names callers now: the hold is on,

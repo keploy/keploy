@@ -503,7 +503,7 @@ func TestDialAppReachesAnIPv6App(t *testing.T) {
 		t.Skipf("no IPv6 loopback: %v", err)
 	}
 	defer ln.Close()
-	conn, err := New(zap.NewNop(), nil, &config.Config{}).dialApp(context.Background(), ln.Addr().String(), nil)
+	conn, _, err := New(zap.NewNop(), nil, &config.Config{}).dialApp(context.Background(), ln.Addr().String(), nil)
 	if err != nil {
 		t.Fatalf("dialApp(%s): %v", ln.Addr(), err)
 	}

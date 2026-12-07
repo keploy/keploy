@@ -58,7 +58,7 @@ type dialed struct {
 func dialAsync(ctx context.Context, pm *IngressProxyManager, addr string, client net.Conn) <-chan dialed {
 	ch := make(chan dialed, 1)
 	go func() {
-		c, err := pm.dialApp(ctx, addr, client)
+		c, _, err := pm.dialApp(ctx, addr, client)
 		ch <- dialed{c, err}
 	}()
 	return ch
@@ -121,7 +121,7 @@ func TestDialAppWaitsForAnAppThatRestarts(t *testing.T) {
 	addr := sharedAppAddr(t)
 	pm := New(zap.NewNop(), nil, &config.Config{})
 	first := testnet.ListenShared(t, "tcp4", addr)
-	c, err := pm.dialApp(context.Background(), addr, nil)
+	c, _, err := pm.dialApp(context.Background(), addr, nil)
 	if err != nil {
 		t.Fatalf("dialApp to the listening app: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestDialAppReturnsARefusalAtOnceWhileStopping(t *testing.T) {
 	pm.SetStopping(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := pm.dialApp(ctx, addr, nil); !isConnRefused(err) {
+	if _, _, err := pm.dialApp(ctx, addr, nil); !isConnRefused(err) {
 		t.Fatalf("dialApp to an app the stop took: %v, want its refusal", err)
 	}
 	if ctx.Err() != nil {
