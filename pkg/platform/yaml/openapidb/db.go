@@ -66,6 +66,14 @@ func (ts *OpenAPIYaml) GetTestCasesSchema(ctx context.Context, testSetID string,
 		return nil, err
 	}
 	for _, j := range files {
+		// A schema folder is a folder a user's editor or OS touches: a stray
+		// entry (.DS_Store, notes.txt, test-1.yaml.bak, a subfolder) is passed
+		// over, so the schemas that are there are still read. A .yaml file that
+		// is a broken schema is not passed over: it is read, and refused below.
+		if !isSchemaEntry(TestPath, j) {
+			ts.logger.Warn("passing over an entry of a schema folder that is not a yaml schema", zap.String("path", filepath.Join(TestPath, j.Name())))
+			continue
+		}
 
 		name := strings.TrimSuffix(j.Name(), filepath.Ext(j.Name()))
 		data, err := yaml.ReadRecordingFileF(ctx, ts.logger, root, TestPath, name, yaml.FormatYAML)
@@ -194,6 +202,23 @@ func resolved(path string) (string, error) {
 		return "", err
 	}
 	return filepath.EvalSymlinks(abs)
+}
+
+// isSchemaEntry reports whether entry, named in dir, a set's schema folder, is
+// one a schema is read from: a file named "<name>.yaml". Anything else in the
+// folder, a stray file or a subfolder, is passed over by GetTestCasesSchema. A
+// link is looked at as the file it leads to, so one to a schema is read (and
+// refused by the reader if it leads out of the folder), and one that leads
+// nowhere, or to a folder, is passed over.
+func isSchemaEntry(dir string, entry fs.DirEntry) bool {
+	if !strings.EqualFold(filepath.Ext(entry.Name()), "."+yaml.FormatYAML.FileExtension()) {
+		return false
+	}
+	if entry.Type()&fs.ModeSymlink != 0 {
+		info, err := os.Stat(filepath.Join(dir, entry.Name()))
+		return err == nil && info.Mode().IsRegular()
+	}
+	return entry.Type().IsRegular()
 }
 
 func (ts *OpenAPIYaml) ChangePath(path string) {
