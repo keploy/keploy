@@ -64,9 +64,10 @@ type TestCase struct {
 	AppPort       uint16                        `json:"app_port" bson:"app_port"`
 	// ClientAddr is the address (ip:port) of the client whose call the test
 	// case recorded, as the application saw it: keploy's ingress names it
-	// to the application in place of its own loopback address. Replay sends
-	// it ahead of the call so the application sees the same caller. Empty
-	// where none was known (older recordings, non-TCP clients).
+	// to the application in place of its own loopback address. Kept for
+	// replay; nothing reads it yet. Empty where the application was not
+	// shown the client (older recordings, non-TCP clients, the caller not
+	// named).
 	ClientAddr string `json:"client_addr,omitempty" bson:"client_addr,omitempty" yaml:"client_addr,omitempty"`
 	// Real is the mock.real destinations the test case's request used in its
 	// recording (design v14 §4): its replay runs on the real clock, and the

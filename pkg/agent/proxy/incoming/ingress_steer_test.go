@@ -492,24 +492,21 @@ func TestAWaitsPollForTheAppIsKeploysOwnDial(t *testing.T) {
 }
 
 // realCaller names a client as the address it is: an IPv4 client on the
-// dual-stack park (::ffff:a.b.c.d) as IPv4, an IPv6 one as IPv6; a replay's
-// caller (WithReplayCaller) over the client's own.
+// dual-stack park (::ffff:a.b.c.d) as IPv4, an IPv6 one as IPv6.
 func TestRealCallerNamesTheClientAsTheAddressItIs(t *testing.T) {
 	conn := func(addr string) net.Conn {
 		return fakeAddrConn{remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(addr))}
 	}
 	for _, r := range []struct {
-		ctx    context.Context
 		client net.Conn
 		want   string
 	}{
-		{context.Background(), conn("[::ffff:172.19.0.3]:40354"), "172.19.0.3:40354"},
-		{context.Background(), conn("10.244.0.68:38068"), "10.244.0.68:38068"},
-		{context.Background(), conn("[2001:db8::7]:4242"), "[2001:db8::7]:4242"},
-		{WithReplayCaller(context.Background(), netip.MustParseAddrPort("10.0.0.9:1234")), conn("10.244.0.68:38068"), "10.0.0.9:1234"},
-		{context.Background(), nil, "invalid AddrPort"},
+		{conn("[::ffff:172.19.0.3]:40354"), "172.19.0.3:40354"},
+		{conn("10.244.0.68:38068"), "10.244.0.68:38068"},
+		{conn("[2001:db8::7]:4242"), "[2001:db8::7]:4242"},
+		{nil, "invalid AddrPort"},
 	} {
-		if got := realCaller(r.ctx, r.client).String(); got != r.want {
+		if got := realCaller(r.client).String(); got != r.want {
 			t.Errorf("realCaller(%v) = %s, want %s", r.client, got, r.want)
 		}
 	}

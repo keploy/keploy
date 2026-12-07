@@ -101,13 +101,9 @@ import (
 // ended.
 
 // realCaller is the caller the app is to be shown for a call forwarded to
-// it: the one a replay named (WithReplayCaller), else the client's own
-// address, as the app would see it without keploy. None for a client that is
-// not a TCP connection.
-func realCaller(ctx context.Context, client net.Conn) netip.AddrPort {
-	if c, ok := ReplayCallerFrom(ctx); ok {
-		return c
-	}
+// it: the client's own address, as the app would see it without keploy. None
+// for a client that is not a TCP connection.
+func realCaller(client net.Conn) netip.AddrPort {
 	if client == nil {
 		return netip.AddrPort{}
 	}
@@ -132,21 +128,6 @@ func withShownCaller(ctx context.Context, shown netip.AddrPort) context.Context 
 		return hooksUtils.WithClientAddr(ctx, "")
 	}
 	return hooksUtils.WithClientAddr(ctx, shown.String())
-}
-
-type replayCallerKey struct{}
-
-// WithReplayCaller is ctx carrying the recorded caller of a replayed call
-// (the client_addr of its test case, which the replayer sent ahead of the
-// call), for realCaller.
-func WithReplayCaller(ctx context.Context, caller netip.AddrPort) context.Context {
-	return context.WithValue(ctx, replayCallerKey{}, caller)
-}
-
-// ReplayCallerFrom is the caller WithReplayCaller put in ctx.
-func ReplayCallerFrom(ctx context.Context) (netip.AddrPort, bool) {
-	c, ok := ctx.Value(replayCallerKey{}).(netip.AddrPort)
-	return c, ok && c.IsValid()
 }
 
 // errClientLeft is a dial's end for a call whose client went while the call
@@ -306,7 +287,7 @@ func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client 
 	target := pm.listenerFound(addr)
 	call := &dialCaller{}
 	if pm.namesCallers() {
-		call.want = realCaller(ctx, client)
+		call.want = realCaller(client)
 	}
 	d := net.Dialer{Control: pm.appDialControl(false, call)}
 	for {

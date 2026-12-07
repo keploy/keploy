@@ -40,7 +40,7 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 		Response: tc.HTTPResp,
 		Created:  tc.Created,
 		AppPort:  tc.AppPort,
-		// The recorded call's client, which replay names to the app.
+		// The recorded call's client: kept for replay; nothing reads it yet.
 		ClientAddr: tc.ClientAddr,
 		Assertions: func() map[models.AssertionType]interface{} {
 			a := map[models.AssertionType]interface{}{}
@@ -178,7 +178,7 @@ func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 		GrpcResp: tc.GrpcResp,
 		Created:  tc.Created,
 		AppPort:  tc.AppPort,
-		// The recorded call's client, which replay names to the app.
+		// The recorded call's client: kept for replay; nothing reads it yet.
 		ClientAddr: tc.ClientAddr,
 		Assertions: func() map[models.AssertionType]interface{} {
 			a := map[models.AssertionType]interface{}{}
