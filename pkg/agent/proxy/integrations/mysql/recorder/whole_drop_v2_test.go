@@ -2372,6 +2372,32 @@ func TestConnLossTracker_EdgeCases(t *testing.T) {
 			t.Fatal("single unfinalized dest group must not report byte-offset losslessness")
 		}
 	})
+
+	t.Run("consecutive-zero-reset-slices-carry-anchor", func(t *testing.T) {
+		tr := newConnLossTracker()
+		base := uint32(0x7fffffc0)
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: (base << 1) | 1, Bytes: make([]byte, 16)})
+		// +32 bytes advances to 0x7fffffe0 and establishes an anchored dest group.
+		seq1 := ((base + 32) & 0x7fffffff) << 1
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: seq1, Bytes: make([]byte, 32)})
+		// Wraparound recv of 32 bytes split into two consecutive ConnSeq=1 slices
+		// (16 + 16 bytes) reaching copied_seq=0. Both slices must advance the anchor.
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: make([]byte, 16)})
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: make([]byte, 16)})
+		if tr.isByteOffsetLossless() {
+			t.Fatal("byte-offset losslessness must stay false across consecutive 0/1 reset slices")
+		}
+		// Next anchored dest group (20 bytes) at copied_seq=20, finalized by the
+		// following anchored group at copied_seq=40.
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 20 << 1, Bytes: make([]byte, 20)})
+		tr.observe(fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 40 << 1, Bytes: make([]byte, 20)})
+		if tr.hasConfirmedByteGap() {
+			t.Fatal("consecutive 0/1 wraparound reset slices raised false byte gap")
+		}
+		if !tr.isByteOffsetLossless() {
+			t.Fatal("consecutive 0/1 wraparound reset slices failed to carry byte-offset anchor")
+		}
+	})
 }
 
 // TestRecordV2_ByteOffsetPipeline_MidPipelineZeroResetNoFalsePositive verifies
