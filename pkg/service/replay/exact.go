@@ -799,17 +799,10 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		p.owned[test] = names
 	}
 	idle := map[string]bool{}
-	consumerLoop := map[string]bool{}
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" {
-				continue
-			}
-			if models.IsIdleAnswer(mk) {
+			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
 				idle[mk.Name] = true
-			}
-			if models.IsConsumerLoopCall(mk) {
-				consumerLoop[mk.Name] = true
 			}
 		}
 	}
@@ -840,7 +833,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			}
 			p.idle[e.Name] = true
 		}
-		if e.Optional || (e.Trails == "" && consumerLoop[e.Name]) {
+		if e.Optional {
 			if p.optional == nil {
 				p.optional = map[string]bool{}
 			}

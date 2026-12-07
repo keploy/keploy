@@ -70,12 +70,11 @@ func TestOptionalWorkerEntryDoesNotStallAwaitWorkerScope(t *testing.T) {
 	}
 }
 
-// Even when an older mapping lacks Optional:true on a worker-scope consumer
-// Fetch or OffsetCommit mock, newExactPlan marks non-trailing registered
-// consumer-loop calls as optional so awaitWorkerScope never stalls 600s on
-// them, while keeping Kafka Produce, trailing writes, and ordinary worker calls
-// strictly required.
-func TestConsumerLoopWorkerMockDoesNotStallAwaitWorkerScopeWhileProduceAndTrailsStayRequired(t *testing.T) {
+// Worker entries without Optional:true stay strictly required by
+// unansweredWorker (preserving exact behavior for pre-existing mappings and
+// required boot/trailing/produce calls), even when a consumer-loop classifier
+// is registered for their kind.
+func TestUnmarkedWorkerEntriesStayRequiredEvenForConsumerLoopCalls(t *testing.T) {
 	t.Cleanup(models.RegisterConsumerLoop(models.KAFKA, func(m *models.Mock) models.ConsumerLoopInfo {
 		switch m.Spec.Metadata["op"] {
 		case "fetch":
@@ -98,15 +97,17 @@ func TestConsumerLoopWorkerMockDoesNotStallAwaitWorkerScopeWhileProduceAndTrails
 	}
 
 	stored := []*models.Mock{
-		mk("w-fetch", models.KAFKA, "fetch"),
-		mk("w-commit", models.KAFKA, "commit"),
+		mk("w-fetch-opt", models.KAFKA, "fetch"),
+		mk("w-fetch-req", models.KAFKA, "fetch"),
+		mk("w-commit-req", models.KAFKA, "commit"),
 		mk("w-commit-trail", models.KAFKA, "commit"),
 		mk("w-produce", models.KAFKA, "produce"),
 		mk("w-http", models.HTTP, ""),
 	}
 	p := newExactPlan(nil, []models.MockEntry{
-		{Name: "w-fetch", Kind: string(models.KAFKA), Place: "post-2"},
-		{Name: "w-commit", Kind: string(models.KAFKA), Place: "post-2"},
+		{Name: "w-fetch-opt", Kind: string(models.KAFKA), Place: "post-2", Optional: true},
+		{Name: "w-fetch-req", Kind: string(models.KAFKA), Place: "post-2"},
+		{Name: "w-commit-req", Kind: string(models.KAFKA), Place: "post-2"},
 		{Name: "w-commit-trail", Kind: string(models.KAFKA), Place: "post-2", Trails: "post-2"},
 		{Name: "w-produce", Kind: string(models.KAFKA), Place: "post-2"},
 		{Name: "w-http", Kind: string(models.HTTP), Place: "post-2"},
@@ -114,15 +115,15 @@ func TestConsumerLoopWorkerMockDoesNotStallAwaitWorkerScopeWhileProduceAndTrails
 	p.bootSeen = true
 	p.begin("post-2")
 
-	// All 5 stay in worker and out of pool.
-	if len(p.worker) != 5 || len(p.pool) != 0 {
-		t.Fatalf("worker=%d pool=%v; want 5 in worker and empty pool", len(p.worker), p.pool)
+	// All 6 stay in worker and out of pool.
+	if len(p.worker) != 6 || len(p.pool) != 0 {
+		t.Fatalf("worker=%d pool=%v; want 6 in worker and empty pool", len(p.worker), p.pool)
 	}
 
-	// Only non-trailing consumer-loop calls (w-fetch, w-commit) are excused;
-	// trailing writes, Kafka Produce, and ordinary HTTP worker calls remain required.
+	// Only entries explicitly marked Optional:true are excused; unmarked
+	// consumer-loop entries, trailing writes, Produce, and HTTP stay required.
 	got := p.unansweredWorker(map[string]models.MockState{}, false)
-	want := []string{"w-commit-trail", "w-produce", "w-http"}
+	want := []string{"w-fetch-req", "w-commit-req", "w-commit-trail", "w-produce", "w-http"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unansweredWorker = %v; want %v", got, want)
 	}

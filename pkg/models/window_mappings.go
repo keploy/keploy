@@ -346,21 +346,48 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			out.Worker = append(out.Worker, m.placedAfter(ws, next))
 			continue
 		}
-		if (m.ConsumerLoop == ConsumerLoopPoll || m.ConsumerLoop == ConsumerLoopBookkeeping) && bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] {
-			// A proven background consumer loop's poll delivery or offset
-			// bookkeeping runs asynchronously off the HTTP/gRPC request thread:
-			// place it in the worker scope (Optional) rather than charging an
-			// overlapping test window. Non-idle deliveries are placed at their
-			// answer time so they become reachable at the test that produced
-			// their records, never prematurely during boot --delay.
-			placeNext := next
-			if m.ConsumerLoop == ConsumerLoopPoll && !m.Res.IsZero() && !m.Res.Before(m.At) {
-				placeNext = sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(m.Res) })
+		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] {
+			switch m.ConsumerLoop {
+			case ConsumerLoopBookkeeping:
+				// OffsetCommit / OffsetFetch of a proven background consumer
+				// loop runs on the consumer's poll/commit cycle off the HTTP
+				// request thread: place it in the worker scope (Optional) so
+				// it never charges an overlapping test or stalls set end.
+				e := m.placedAfter(ws, next)
+				e.Optional = true
+				out.Worker = append(out.Worker, e)
+				continue
+			case ConsumerLoopPoll:
+				// A non-idle data poll initiated and answered completely inside
+				// an open test window stays owned and required by that test
+				// (such as a request-reply handler waiting on a reply consumer).
+				// A poll spanning outside the open window (started before the
+				// window opened, answered after it closed, or recorded in a gap
+				// or after tests) is routed to the worker scope as Optional,
+				// anchored at its answer time so it unlocks at the producing
+				// test rather than prematurely during boot. Pure pre-first-test
+				// boot deliveries (placeNext == 0) keep normal required worker
+				// semantics.
+				inOpenWindow := false
+				for _, idx := range ending.idx {
+					if !m.At.Before(ws[idx].Start) && (m.Res.IsZero() || !m.Res.After(ws[idx].End)) {
+						inOpenWindow = true
+						break
+					}
+				}
+				if !inOpenWindow {
+					placeNext := next
+					if !m.Res.IsZero() && !m.Res.Before(m.At) {
+						placeNext = sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(m.Res) })
+					}
+					if placeNext > 0 {
+						e := m.placedAfter(ws, placeNext)
+						e.Optional = true
+						out.Worker = append(out.Worker, e)
+						continue
+					}
+				}
 			}
-			e := m.placedAfter(ws, placeNext)
-			e.Optional = true
-			out.Worker = append(out.Worker, e)
-			continue
 		}
 		if len(open) == 0 {
 			// The gap between two tests. A call sent here and answered at or
@@ -422,15 +449,12 @@ type consumerKey struct {
 }
 
 // backgroundConsumerClients identifies consumer clients proven to run an
-// asynchronous background consumer loop in this recording, either because:
-//  1. the consumer polled strictly outside every recorded test window (before
-//     the first test, in a quiet gap between tests, or after the last test), or
-//  2. a test window made a producer publish of the same kind on a distinct
-//     non-empty client identity (an in-pod producer + background consumer).
+// asynchronous background consumer loop in this recording because the consumer
+// polled strictly outside every recorded test window (before the first test, in
+// a quiet gap between tests, or after the last test).
 //
-// A synchronous one-shot consumer poll that runs solely inside a test window
-// with no autonomous outside-window polling and no distinct producer client is
-// NOT included, so it stays owned by its test.
+// A synchronous consumer that polls solely inside test windows is NOT included,
+// so all of its calls stay owned and required by their tests.
 func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *WindowSchedule) map[consumerKey]bool {
 	if len(ws) == 0 || len(ms) == 0 {
 		return nil
@@ -438,54 +462,21 @@ func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *Window
 	firstStart := ws[0].Start
 	lastEnd := sched.maxEnd[len(ws)-1]
 
-	var outsidePolls map[consumerKey]bool
-	var windowProducers map[Kind]map[string]bool
-	hasConsumerCall := false
-
-	for _, m := range ms {
-		switch m.ConsumerLoop {
-		case ConsumerLoopPoll:
-			hasConsumerCall = true
-			beforeAll := m.At.Before(firstStart) && (m.Res.IsZero() || m.Res.Before(firstStart))
-			afterAll := m.At.After(lastEnd)
-			quietGap := !beforeAll && !afterAll &&
-				!sched.Contains(m.At) && !m.Res.IsZero() && !sched.Contains(m.Res) &&
-				!windowStartsBetween(ws, m.At, m.Res)
-			if beforeAll || afterAll || quietGap {
-				if outsidePolls == nil {
-					outsidePolls = map[consumerKey]bool{}
-				}
-				outsidePolls[consumerKey{m.Kind, m.ConsumerClient}] = true
-			}
-		case ConsumerLoopBookkeeping:
-			hasConsumerCall = true
-		case ConsumerLoopProduce:
-			if sched.Contains(m.placed()) {
-				if windowProducers == nil {
-					windowProducers = map[Kind]map[string]bool{}
-				}
-				if windowProducers[m.Kind] == nil {
-					windowProducers[m.Kind] = map[string]bool{}
-				}
-				windowProducers[m.Kind][m.ConsumerClient] = true
-			}
-		}
-	}
-	if !hasConsumerCall {
-		return nil
-	}
-
 	var out map[consumerKey]bool
 	for _, m := range ms {
-		if m.ConsumerLoop != ConsumerLoopPoll && m.ConsumerLoop != ConsumerLoopBookkeeping {
+		if m.ConsumerLoop != ConsumerLoopPoll {
 			continue
 		}
-		ck := consumerKey{m.Kind, m.ConsumerClient}
-		if outsidePolls[ck] || hasDistinctProducer(windowProducers[m.Kind], m.ConsumerClient) {
+		beforeAll := m.At.Before(firstStart) && (m.Res.IsZero() || m.Res.Before(firstStart))
+		afterAll := m.At.After(lastEnd)
+		quietGap := !beforeAll && !afterAll &&
+			!sched.Contains(m.At) && !m.Res.IsZero() && !sched.Contains(m.Res) &&
+			!windowStartsBetween(ws, m.At, m.Res)
+		if beforeAll || afterAll || quietGap {
 			if out == nil {
 				out = map[consumerKey]bool{}
 			}
-			out[ck] = true
+			out[consumerKey{m.Kind, m.ConsumerClient}] = true
 		}
 	}
 	return out
@@ -496,20 +487,6 @@ func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *Window
 func windowStartsBetween(ws []TestWindow, from, to time.Time) bool {
 	i := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
 	return i < len(ws) && !ws[i].Start.After(to)
-}
-
-// hasDistinctProducer reports whether producers holds a non-empty client
-// identity distinct from non-empty consumerClient.
-func hasDistinctProducer(producers map[string]bool, consumerClient string) bool {
-	if len(producers) == 0 || consumerClient == "" {
-		return false
-	}
-	for p := range producers {
-		if p != "" && p != consumerClient {
-			return true
-		}
-	}
-	return false
 }
 
 // groupKey is a concurrency group's windows, sorted, as one key.

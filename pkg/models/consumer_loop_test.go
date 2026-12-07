@@ -140,25 +140,64 @@ func TestDeriveWindowMappingsWithBackgroundConsumerLoop(t *testing.T) {
 		}
 	})
 
-	t.Run("proof2 distinct producer and consumer clients without boot polls", func(t *testing.T) {
+	t.Run("sync in-window reply fetch stays test-owned even with boot polls or distinct producer", func(t *testing.T) {
 		windows := []TestWindow{
-			{TestCase: "post-1", Start: at(1000), End: at(1020)},
+			{TestCase: "post-order-1", Start: at(1000), End: at(1100)},
 		}
-		mocks := []WindowedMock{
-			mk("produce-1", KAFKA, "produce", "producer-1", false, 1005, 1010),
-			mk("fetch-1", KAFKA, "fetch", "consumer-1", false, 1011, 1014),
-			mk("commit-1", KAFKA, "commit", "consumer-1", false, 1015, 1018),
-		}
-		got := DeriveWindowMappings(windows, mocks)
-		if len(got.Tests[0].Mocks) != 1 || got.Tests[0].Mocks[0].Name != "produce-1" {
-			t.Fatalf("post-1 mocks = %+v; want only produce-1", got.Tests[0].Mocks)
-		}
-		if len(got.Worker) != 2 || !got.Worker[0].Optional || !got.Worker[1].Optional {
-			t.Fatalf("worker = %+v; want fetch-1 and commit-1 with Optional=true", got.Worker)
+		for _, sub := range []struct {
+			name  string
+			mocks []WindowedMock
+		}{
+			{
+				name: "polled-at-boot",
+				mocks: []WindowedMock{
+					mk("boot-empty", KAFKA, "fetch", "consumer-replies-1", true, 100, 600),
+					mk("produce-1", KAFKA, "produce", "producer-1", false, 1010, 1015),
+					mk("reply-fetch", KAFKA, "fetch", "consumer-replies-1", false, 1016, 1050),
+				},
+			},
+			{
+				name: "in-window-only",
+				mocks: []WindowedMock{
+					mk("produce-1", KAFKA, "produce", "producer-1", false, 1010, 1015),
+					mk("reply-fetch", KAFKA, "fetch", "consumer-replies-1", false, 1016, 1050),
+				},
+			},
+		} {
+			t.Run(sub.name, func(t *testing.T) {
+				got := DeriveWindowMappings(windows, sub.mocks)
+				var owned []string
+				for _, e := range got.Tests[0].Mocks {
+					owned = append(owned, e.Name)
+				}
+				if !reflect.DeepEqual(owned, []string{"produce-1", "reply-fetch"}) {
+					t.Fatalf("post-order-1 owned = %v; want [produce-1 reply-fetch]", owned)
+				}
+			})
 		}
 	})
 
-	t.Run("negative: synchronous consumer inside window with no outside polls and no producer stays test-owned", func(t *testing.T) {
+	t.Run("boot-time pre-test data delivery stays required in worker", func(t *testing.T) {
+		windows := []TestWindow{
+			{TestCase: "post-order-1", Start: at(1000), End: at(1100)},
+		}
+		mocks := []WindowedMock{
+			mk("boot-empty", KAFKA, "fetch", "consumer-1", true, 100, 300),
+			mk("boot-data", KAFKA, "fetch", "consumer-1", false, 350, 400),
+		}
+		got := DeriveWindowMappings(windows, mocks)
+		for _, e := range got.Worker {
+			if e.Name == "boot-data" {
+				if e.Optional || e.Place != "" {
+					t.Fatalf("boot-data = %+v; want Place=\"\" Optional=false (required boot delivery)", e)
+				}
+				return
+			}
+		}
+		t.Fatalf("worker = %+v; missing boot-data", got.Worker)
+	})
+
+	t.Run("negative: synchronous consumer inside window with no outside polls stays test-owned", func(t *testing.T) {
 		windows := []TestWindow{
 			{TestCase: "get-poll", Start: at(1000), End: at(1500)},
 		}
