@@ -164,3 +164,48 @@ func TestDeriveConsumeMode(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordedAsState_GenericHonorsStatedLifetime(t *testing.T) {
+	mk := func(typ, stated string) *Mock {
+		md := map[string]string{}
+		if typ != "" {
+			md["type"] = typ
+		}
+		if stated != "" {
+			md[MetadataLifetimeKey] = stated
+		}
+		return &Mock{Kind: GENERIC, Spec: MockSpec{Metadata: md}}
+	}
+
+	var nilMock *Mock
+	if nilMock.RecordedAsState() {
+		t.Fatalf("nil.RecordedAsState() = true, want false")
+	}
+
+	cases := []struct {
+		name      string
+		mock      *Mock
+		wantState bool
+	}{
+		{"generic config perTest is not state", mk("config", MetadataLifetimePerTest), false},
+		{"generic config session is state", mk("config", MetadataLifetimeSession), true},
+		{"generic config connection is state", mk("config", MetadataLifetimeConnection), true},
+		{"generic mocks session is state", mk("mocks", MetadataLifetimeSession), true},
+		{"generic legacy config without lifetime is state", mk("config", ""), true},
+		{"generic legacy mocks without lifetime is not state", mk("mocks", ""), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.mock.RecordedAsState(); got != tc.wantState {
+				t.Fatalf("RecordedAsState() = %v, want %v", got, tc.wantState)
+			}
+		})
+	}
+
+	// Serving lifetime via DeriveLifetime stays unchanged for Generic config mocks.
+	m := mk("config", MetadataLifetimePerTest)
+	m.DeriveLifetime()
+	if m.TestModeInfo.Lifetime != LifetimeSession {
+		t.Fatalf("DeriveLifetime() = %v, want LifetimeSession", m.TestModeInfo.Lifetime)
+	}
+}

@@ -204,6 +204,22 @@ func (m *Mock) DeriveLifetime() {
 // connections and session needs), and a recording's every exchange is not
 // that. m is not changed, and no fallback is counted.
 func (m *Mock) RecordedAsState() bool {
+	if m == nil {
+		return false
+	}
+	// The Generic recorder states each exchange's lifetime (first exchange
+	// session, later exchanges perTest) while keeping type="config" so serving
+	// (DeriveLifetime) stays backward-compatible when the proven switch is off.
+	// Rollover and resume seeding honor that statement so per-test Generic
+	// exchanges are not carried into later test sets as state.
+	if m.Kind == GENERIC && m.Spec.Metadata != nil {
+		switch m.Spec.Metadata[MetadataLifetimeKey] {
+		case MetadataLifetimePerTest:
+			return false
+		case MetadataLifetimeSession, MetadataLifetimeConnection:
+			return true
+		}
+	}
 	c := *m
 	c.TestModeInfo = TestModeInfo{}
 	c.deriveLifetimeOf(false, false)
