@@ -311,6 +311,17 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 
 	sched := NewWindowSchedule(ws)
 	bgConsumers := backgroundConsumerClients(ws, ms, sched)
+	var producesByKind map[Kind][]time.Time
+	if len(bgConsumers) > 0 {
+		for _, m := range ms {
+			if m.ConsumerLoop == ConsumerLoopProduce {
+				if producesByKind == nil {
+					producesByKind = map[Kind][]time.Time{}
+				}
+				producesByKind[m.Kind] = append(producesByKind[m.Kind], m.At)
+			}
+		}
+	}
 	out := WindowMappings{Tests: make([]MappedTestCase, len(ws))}
 	for i, w := range ws {
 		out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: []MockEntry{}}
@@ -371,6 +382,16 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 				inOpenWindow := false
 				for _, idx := range ending.idx {
 					if !m.At.Before(ws[idx].Start) && (m.Res.IsZero() || !m.Res.After(ws[idx].End)) {
+						// Even when initiated and answered inside the open
+						// window, a poll already in flight before a Produce of
+						// the same kind in that window (such as a background
+						// listener's poll started during lazy producer startup
+						// before Produce fires) is a pre-existing background
+						// wait, not a synchronous reply fetch initiated after
+						// Produce.
+						if !m.Res.IsZero() && hasProduceInFlight(producesByKind[m.Kind], ws[idx], m.At, m.Res) {
+							continue
+						}
 						inOpenWindow = true
 						break
 					}
@@ -487,6 +508,20 @@ func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *Window
 func windowStartsBetween(ws []TestWindow, from, to time.Time) bool {
 	i := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
 	return i < len(ws) && !ws[i].Start.After(to)
+}
+
+// hasProduceInFlight reports whether a Produce mock of the same kind started
+// inside w strictly after pollAt and at or before pollRes.
+func hasProduceInFlight(produces []time.Time, w TestWindow, pollAt, pollRes time.Time) bool {
+	for _, pAt := range produces {
+		if pAt.Before(w.Start) || pAt.After(w.End) {
+			continue
+		}
+		if pollAt.Before(pAt) && !pollRes.Before(pAt) {
+			return true
+		}
+	}
+	return false
 }
 
 // groupKey is a concurrency group's windows, sorted, as one key.

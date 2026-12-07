@@ -177,6 +177,39 @@ func TestDeriveWindowMappingsWithBackgroundConsumerLoop(t *testing.T) {
 		}
 	})
 
+	t.Run("background poll started inside window before produce routes to optional worker", func(t *testing.T) {
+		windows := []TestWindow{
+			{TestCase: "post-1", Start: at(1000), End: at(1200)},
+		}
+		mocks := []WindowedMock{
+			mk("boot-empty", KAFKA, "fetch", "consumer-1", true, 100, 600),
+			// Poll rolled over during lazy producer startup, strictly before
+			// produce-1 fires, and answered right after produce-1 inside post-1.
+			mk("bg-fetch", KAFKA, "fetch", "consumer-1", false, 1030, 1112),
+			mk("produce-1", KAFKA, "produce", "producer-1", false, 1105, 1110),
+		}
+		got := DeriveWindowMappings(windows, mocks)
+		var owned []string
+		for _, e := range got.Tests[0].Mocks {
+			owned = append(owned, e.Name)
+		}
+		if !reflect.DeepEqual(owned, []string{"produce-1"}) {
+			t.Fatalf("post-1 owned = %v; want [produce-1]", owned)
+		}
+		found := false
+		for _, e := range got.Worker {
+			if e.Name == "bg-fetch" {
+				found = true
+				if e.Place != "post-1" || !e.Optional {
+					t.Fatalf("worker[bg-fetch] = %+v; want Place=post-1 Optional=true", e)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("worker = %+v; missing bg-fetch", got.Worker)
+		}
+	})
+
 	t.Run("boot-time pre-test data delivery stays required in worker", func(t *testing.T) {
 		windows := []TestWindow{
 			{TestCase: "post-order-1", Start: at(1000), End: at(1100)},
