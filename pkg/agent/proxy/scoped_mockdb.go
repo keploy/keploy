@@ -826,6 +826,19 @@ func (s *scopedMockDb) RangePerTestMocksInWindow(fn func(*models.Mock) bool) err
 	})
 }
 
+func (s *scopedMockDb) BaseMockDb() integrations.MockMemDb { return s.MockMemDb }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor s's worker scope and any nested
+// heldScope / MockManager exact view filters identically to GetUnFilteredMocks.
+func (s *scopedMockDb) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := s.keep(chunk, nil)
+	if f, ok := s.MockMemDb.(integrations.WindowChunkFilter); ok {
+		out = f.FilterWindowChunk(out)
+	}
+	return out
+}
+
 func (s *scopedMockDb) GetSessionMocks() ([]*models.Mock, error) {
 	return s.keep(s.MockMemDb.GetSessionMocks())
 }

@@ -458,7 +458,7 @@ func (m *MockManager) restoreLocked(names []string) {
 // spend for the staging is checked against), or mk.
 func (m *MockManager) stagedRecording(mk *models.Mock) *models.Mock {
 	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if r := st.staged[mk.Name]; r != nil {
+		if r := st.lookupStaged(mk.Name); r != nil {
 			return r
 		}
 	}
@@ -1561,6 +1561,19 @@ func (h *heldScope) RangePerTestMocksInWindow(fn func(*models.Mock) bool) error 
 	return h.rangePerTestMocksInWindowIn(h.readView(), func(mk *models.Mock) bool {
 		return !h.moved() && !h.viewGone() && (h.hides(mk) || fn(mk))
 	})
+}
+
+func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor h's round-hold, exactView.shows,
+// unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
+func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := h.held(chunk, nil)
+	if v := h.readView(); v != nil {
+		out = v.keep(out)
+	}
+	return out
 }
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {

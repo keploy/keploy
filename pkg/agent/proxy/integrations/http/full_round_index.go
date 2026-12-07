@@ -100,9 +100,15 @@ func hasMatchingPut(tracker *learn.Tracker, read *models.Mock) bool {
 	if !ok {
 		return false
 	}
+	list, isList := kvListOf(read)
 	for _, p := range puts {
 		if pt, pok := putTarget(p); pok && pt == t {
 			return true
+		}
+		if isList {
+			if _, _, isData, child := kvListChildKey(list, p); child && isData {
+				return true
+			}
 		}
 	}
 	return false
