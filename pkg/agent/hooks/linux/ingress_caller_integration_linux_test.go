@@ -1,0 +1,185 @@
+//go:build linux && pidmap_integration
+
+package linux
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	incoming "go.keploy.io/server/v3/pkg/agent/proxy/incoming"
+)
+
+// callerConn is a call's client connection whose remote address is caller:
+// the client keploy's ingress forwards the call for.
+type callerConn struct {
+	net.Conn
+	caller net.Addr
+}
+
+func (c callerConn) RemoteAddr() net.Addr { return c.caller }
+
+// noAddrConn is a call's client connection with no TCP address: the
+// ingress has no caller to name for it.
+type noAddrConn struct{ net.Conn }
+
+func (noAddrConn) RemoteAddr() net.Addr { return &net.UnixAddr{Name: "@", Net: "unix"} }
+
+// appSeesCallers attaches the main object's getpeername hooks to cg, as the
+// agent does, and makes this process a member of the recorded application
+// (pid_filter): in target_namespace_pids, with the agent registered in
+// Docker mode and the agent's pid one no process has. The test process is
+// then the app that accepts keploy's connections, and keploy too.
+func appSeesCallers(t *testing.T, h *Hooks, cg string) {
+	t.Helper()
+	for _, p := range []struct {
+		prog   *ebpf.Program
+		attach ebpf.AttachType
+	}{
+		{h.objects.K_getpeername4, ebpf.AttachCgroupInet4GetPeername},
+		{h.objects.K_getpeername6, ebpf.AttachCgroupInet6GetPeername},
+	} {
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: cg, Attach: p.attach, Program: p.prog})
+		if err != nil {
+			t.Fatalf("attach %v: %v", p.attach, err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+	}
+	if err := h.objects.KeployAgentRegistrationMap.Update(uint32(0), structs.AgentInfo{IsDocker: 1}, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.objects.KeployAgentKernelPidMap.Update(uint32(0), uint32(0x7ffffff0), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.objects.TargetNamespacePids.Update(uint32(os.Getpid()), uint8(1), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// peerOf is what getpeername(2) on c's socket names.
+func peerOf(t *testing.T, c net.Conn) netip.AddrPort {
+	t.Helper()
+	rc, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sa unix.Sockaddr
+	var gerr error
+	if err := rc.Control(func(fd uintptr) { sa, gerr = unix.Getpeername(int(fd)) }); err != nil {
+		t.Fatal(err)
+	}
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	switch a := sa.(type) {
+	case *unix.SockaddrInet4:
+		return netip.AddrPortFrom(netip.AddrFrom4(a.Addr), uint16(a.Port))
+	case *unix.SockaddrInet6:
+		return netip.AddrPortFrom(netip.AddrFrom16(a.Addr), uint16(a.Port))
+	}
+	t.Fatalf("getpeername named %T", sa)
+	return netip.AddrPort{}
+}
+
+// keploy's ingress names each forwarded call's real caller to the app
+// (Hooks.NameCaller, in the Control of the dialer the ingress reaches the app
+// with), against keploy's loaded objects: the app's accept() and
+// getpeername() name the call's client, as they would without keploy. With
+// no caller to name, or an IPv6 caller on keploy's IPv4 connection, which an
+// IPv4 socket cannot name, the app sees keploy's own address, as before.
+func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
+	cg := holdCgroup(t)
+	joinCgroup(t, cg)
+	h := ingressHoldAgent(t)
+	startSteeringAgent(t, h, cg)
+	appSeesCallers(t, h, cg)
+	pm := incoming.New(zap.NewNop(), h, &config.Config{})
+
+	for _, r := range []struct {
+		name    string
+		network string // the app's listener, on the loopback of its family
+		caller  string // the call's client; "" for one with no TCP address
+		shown   bool   // the app is shown caller; else keploy's address
+	}{
+		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true},
+		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true},
+		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true},
+		{"no caller", "tcp4", "", false},
+		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			host := "127.0.0.1"
+			if r.network == "tcp6" {
+				host = "::1"
+			}
+			port := sharedPort(t)
+			app := listenShared(t, r.network, host, port)
+
+			// The call's client connection: a real one, whose remote
+			// address the ingress reads as the caller.
+			cl, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = cl.Close() }()
+			far, err := net.Dial("tcp4", cl.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = far.Close() }()
+			near, err := cl.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var client net.Conn = noAddrConn{near}
+			var want netip.AddrPort
+			if r.caller != "" {
+				want = netip.MustParseAddrPort(r.caller)
+				client = callerConn{Conn: near, caller: net.TCPAddrFromAddrPort(want)}
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				pm.ServeLive(ctx, client, net.JoinHostPort(host, strconv.Itoa(int(port))), port)
+			}()
+			defer func() {
+				cancel()
+				_ = near.Close()
+				<-served
+			}()
+			_ = app.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
+			a, err := app.Accept()
+			if err != nil {
+				t.Fatalf("the app accepted nothing: %v", err)
+			}
+			defer func() { _ = a.Close() }()
+			accepted := a.RemoteAddr().(*net.TCPAddr).AddrPort()
+			peer := peerOf(t, a)
+			if accepted != peer {
+				t.Fatalf("the app's accept() named %v and getpeername() %v, want the same", accepted, peer)
+			}
+			if r.shown {
+				if peer.Addr().Unmap() != want.Addr().Unmap() || peer.Port() != want.Port() {
+					t.Fatalf("the app sees %v as the caller, want the call's client %v", peer, want)
+				}
+				return
+			}
+			if !peer.Addr().Unmap().IsLoopback() || r.caller != "" && peer.Port() == want.Port() {
+				t.Fatalf("the app sees %v as the caller, want keploy's own loopback address", peer)
+			}
+		})
+	}
+}
