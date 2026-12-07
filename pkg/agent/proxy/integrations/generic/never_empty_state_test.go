@@ -96,7 +96,7 @@ func TestGenericRecorder_NeverEmitsEmptyMock(t *testing.T) {
 // DeriveLifetime continues to derive Generic config mocks as LifetimeSession.
 func TestRecordedAsState_GenericPerTestIsNotState(t *testing.T) {
 	mk := func(typ, stated string) *models.Mock {
-		md := map[string]string{"destAddr": "10.0.0.9:37550"}
+		md := map[string]string{"destAddr": "10.0.0.9:19420"}
 		if typ != "" {
 			md["type"] = typ
 		}

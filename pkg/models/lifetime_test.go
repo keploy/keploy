@@ -166,7 +166,7 @@ func TestDeriveConsumeMode(t *testing.T) {
 }
 
 func TestRecordedAsState_GenericHonorsStatedLifetime(t *testing.T) {
-	mk := func(typ, stated string) *Mock {
+	mkKind := func(kind Kind, typ, stated string) *Mock {
 		md := map[string]string{}
 		if typ != "" {
 			md["type"] = typ
@@ -174,7 +174,10 @@ func TestRecordedAsState_GenericHonorsStatedLifetime(t *testing.T) {
 		if stated != "" {
 			md[MetadataLifetimeKey] = stated
 		}
-		return &Mock{Kind: GENERIC, Spec: MockSpec{Metadata: md}}
+		return &Mock{Kind: kind, Spec: MockSpec{Metadata: md}}
+	}
+	mk := func(typ, stated string) *Mock {
+		return mkKind(GENERIC, typ, stated)
 	}
 
 	var nilMock *Mock
@@ -193,6 +196,14 @@ func TestRecordedAsState_GenericHonorsStatedLifetime(t *testing.T) {
 		{"generic mocks session is state", mk("mocks", MetadataLifetimeSession), true},
 		{"generic legacy config without lifetime is state", mk("config", ""), true},
 		{"generic legacy mocks without lifetime is not state", mk("mocks", ""), false},
+		// Non-Generic protocols carrying both type=config and lifetime=perTest
+		// (for example legacy pre-11-24 SQS metadata-hook HTTP/HTTP2 mocks or
+		// MySQL config mocks) must remain state to match statedLifetime.
+		{"http config perTest stays state", mkKind(HTTP, "config", MetadataLifetimePerTest), true},
+		{"http2 config perTest stays state", mkKind(HTTP2, "config", MetadataLifetimePerTest), true},
+		{"mysql config perTest stays state", mkKind(MySQL, "config", MetadataLifetimePerTest), true},
+		{"http mocks perTest is not state", mkKind(HTTP, "mocks", MetadataLifetimePerTest), false},
+		{"mysql mocks perTest is not state", mkKind(MySQL, "mocks", MetadataLifetimePerTest), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -34,7 +34,7 @@ func TestSetRoll_GenericPerTestNotCarriedSessionPreambleKept(t *testing.T) {
 				Metadata: map[string]string{
 					"type":                     "config",
 					models.MetadataLifetimeKey: stated,
-					"destAddr":                 "10.0.0.9:37550",
+					"destAddr":                 "10.0.0.9:19420",
 				},
 				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "utf-8", Data: "REQ"}}}},
 				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "utf-8", Data: "RESP"}}}},
