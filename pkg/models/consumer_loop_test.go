@@ -177,36 +177,72 @@ func TestDeriveWindowMappingsWithBackgroundConsumerLoop(t *testing.T) {
 		}
 	})
 
-	t.Run("background poll started inside window before produce routes to optional worker", func(t *testing.T) {
+	t.Run("async background poll started inside window before produce routes to optional worker", func(t *testing.T) {
 		windows := []TestWindow{
 			{TestCase: "post-1", Start: at(1000), End: at(1200)},
+			{TestCase: "post-2", Start: at(1250), End: at(1270)},
 		}
 		mocks := []WindowedMock{
 			mk("boot-empty", KAFKA, "fetch", "consumer-1", true, 100, 600),
 			// Poll rolled over during lazy producer startup, strictly before
 			// produce-1 fires, and answered right after produce-1 inside post-1.
-			mk("bg-fetch", KAFKA, "fetch", "consumer-1", false, 1030, 1112),
+			mk("bg-fetch-1", KAFKA, "fetch", "consumer-1", false, 1030, 1112),
 			mk("produce-1", KAFKA, "produce", "producer-1", false, 1105, 1110),
+			// Second delivery spans from gap into post-2, proving async delivery.
+			mk("bg-fetch-2", KAFKA, "fetch", "consumer-1", false, 1210, 1262),
+			mk("produce-2", KAFKA, "produce", "producer-1", false, 1255, 1260),
 		}
 		got := DeriveWindowMappings(windows, mocks)
-		var owned []string
+		var owned1, owned2 []string
 		for _, e := range got.Tests[0].Mocks {
-			owned = append(owned, e.Name)
+			owned1 = append(owned1, e.Name)
 		}
-		if !reflect.DeepEqual(owned, []string{"produce-1"}) {
-			t.Fatalf("post-1 owned = %v; want [produce-1]", owned)
+		for _, e := range got.Tests[1].Mocks {
+			owned2 = append(owned2, e.Name)
 		}
-		found := false
+		if !reflect.DeepEqual(owned1, []string{"produce-1"}) || !reflect.DeepEqual(owned2, []string{"produce-2"}) {
+			t.Fatalf("owned = post-1:%v post-2:%v; want [produce-1], [produce-2]", owned1, owned2)
+		}
+		worker := map[string]MockEntry{}
 		for _, e := range got.Worker {
-			if e.Name == "bg-fetch" {
-				found = true
-				if e.Place != "post-1" || !e.Optional {
-					t.Fatalf("worker[bg-fetch] = %+v; want Place=post-1 Optional=true", e)
-				}
+			worker[e.Name] = e
+		}
+		for name, wantPlace := range map[string]string{"bg-fetch-1": "post-1", "bg-fetch-2": "post-2"} {
+			if e, ok := worker[name]; !ok || e.Place != wantPlace || !e.Optional {
+				t.Fatalf("worker[%s] = %+v (ok=%v); want Place=%q Optional=true", name, e, ok, wantPlace)
 			}
 		}
-		if !found {
-			t.Fatalf("worker = %+v; missing bg-fetch", got.Worker)
+	})
+
+	t.Run("request-synchronized boot consumer keeps in-window fetch even when started slightly before produce", func(t *testing.T) {
+		windows := []TestWindow{
+			{TestCase: "post-order-1", Start: at(1000), End: at(1100)},
+			{TestCase: "post-order-2", Start: at(1200), End: at(1300)},
+		}
+		mocks := []WindowedMock{
+			mk("boot-empty", KAFKA, "fetch", "kgo", true, 100, 600),
+			mk("boot-data", KAFKA, "fetch", "kgo", false, 610, 620),
+			// Both deliveries are completely enclosed in their own test windows
+			// (no asynchronous boundary-spanning deliveries), so even if a poll
+			// starts slightly before Produce inside the window it stays owned.
+			mk("order-1-fetch", KAFKA, "fetch", "kgo", false, 1010, 1050),
+			mk("order-1-produce", KAFKA, "produce", "kgo", false, 1012, 1020),
+			mk("order-2-fetch", KAFKA, "fetch", "kgo", false, 1210, 1250),
+			mk("order-2-produce", KAFKA, "produce", "kgo", false, 1212, 1220),
+		}
+		got := DeriveWindowMappings(windows, mocks)
+		var owned1, owned2 []string
+		for _, e := range got.Tests[0].Mocks {
+			owned1 = append(owned1, e.Name)
+		}
+		for _, e := range got.Tests[1].Mocks {
+			owned2 = append(owned2, e.Name)
+		}
+		if !reflect.DeepEqual(owned1, []string{"order-1-fetch", "order-1-produce"}) {
+			t.Fatalf("post-order-1 owned = %v; want [order-1-fetch order-1-produce]", owned1)
+		}
+		if !reflect.DeepEqual(owned2, []string{"order-2-fetch", "order-2-produce"}) {
+			t.Fatalf("post-order-2 owned = %v; want [order-2-fetch order-2-produce]", owned2)
 		}
 	})
 

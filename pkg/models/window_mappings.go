@@ -311,14 +311,38 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 
 	sched := NewWindowSchedule(ws)
 	bgConsumers := backgroundConsumerClients(ws, ms, sched)
+	var asyncDelivering map[consumerKey]bool
 	var producesByKind map[Kind][]time.Time
 	if len(bgConsumers) > 0 {
+		firstStart := ws[0].Start
 		for _, m := range ms {
-			if m.ConsumerLoop == ConsumerLoopProduce {
+			switch m.ConsumerLoop {
+			case ConsumerLoopProduce:
 				if producesByKind == nil {
 					producesByKind = map[Kind][]time.Time{}
 				}
 				producesByKind[m.Kind] = append(producesByKind[m.Kind], m.At)
+			case ConsumerLoopPoll:
+				if m.Idle {
+					continue
+				}
+				ck := consumerKey{m.Kind, m.ConsumerClient}
+				if !bgConsumers[ck] {
+					continue
+				}
+				// A post-first-test non-idle poll not completely enclosed by
+				// any single test window proves this consumer delivers records
+				// asynchronously rather than on a request-synchronized wait.
+				res := m.Res
+				if res.IsZero() || res.Before(m.At) {
+					res = m.At
+				}
+				if !res.Before(firstStart) && !enclosedByAnyWindow(ws, m.At, res) {
+					if asyncDelivering == nil {
+						asyncDelivering = map[consumerKey]bool{}
+					}
+					asyncDelivering[ck] = true
+				}
 			}
 		}
 	}
@@ -379,17 +403,18 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 				// test rather than prematurely during boot. Pure pre-first-test
 				// boot deliveries (placeNext == 0) keep normal required worker
 				// semantics.
+				ck := consumerKey{m.Kind, m.ConsumerClient}
 				inOpenWindow := false
 				for _, idx := range ending.idx {
 					if !m.At.Before(ws[idx].Start) && (m.Res.IsZero() || !m.Res.After(ws[idx].End)) {
-						// Even when initiated and answered inside the open
-						// window, a poll already in flight before a Produce of
-						// the same kind in that window (such as a background
-						// listener's poll started during lazy producer startup
-						// before Produce fires) is a pre-existing background
-						// wait, not a synchronous reply fetch initiated after
-						// Produce.
-						if !m.Res.IsZero() && hasProduceInFlight(producesByKind[m.Kind], ws[idx], m.At, m.Res) {
+						// Only when this consumer is already proven to deliver
+						// records asynchronously across or outside windows
+						// (asyncDelivering), a poll already in flight before a
+						// Produce of the same kind in that window (such as a
+						// poll started during lazy producer startup) is treated
+						// as a pre-existing background wait rather than a
+						// test-owned synchronous fetch.
+						if asyncDelivering[ck] && !m.Res.IsZero() && hasProduceInFlight(producesByKind[m.Kind], ws[idx], m.At, m.Res) {
 							continue
 						}
 						inOpenWindow = true
@@ -508,6 +533,18 @@ func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *Window
 func windowStartsBetween(ws []TestWindow, from, to time.Time) bool {
 	i := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
 	return i < len(ws) && !ws[i].Start.After(to)
+}
+
+// enclosedByAnyWindow reports whether any window in sorted ws completely
+// encloses [from, to] (Start <= from && to <= End).
+func enclosedByAnyWindow(ws []TestWindow, from, to time.Time) bool {
+	n := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
+	for i := n - 1; i >= 0; i-- {
+		if !ws[i].End.Before(to) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasProduceInFlight reports whether a Produce mock of the same kind started
