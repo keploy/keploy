@@ -62,6 +62,10 @@ type exactPlan struct {
 	// declares idle (models.IsIdleAnswer): the set's end does not require
 	// them answered (D4).
 	idle map[string]bool
+	// optional names the worker-scope mocks that stay staged in p.worker (out
+	// of p.pool) for background serving, but are not required by the set's end
+	// (MockEntry.Optional or non-trailing background consumer-loop calls).
+	optional map[string]bool
 	// begun names the test cases of the set's run that have begun: the
 	// worker-scope mocks placed after one of them are due by the set's end.
 	// One placed after a test case the run passed over without beginning it
@@ -342,7 +346,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 	var out []string
 	for _, e := range p.worker {
 		switch {
-		case p.idle[e.Name], e.AtStop && !stopped:
+		case p.idle[e.Name], e.Optional, p.optional[e.Name], e.AtStop && !stopped:
 			continue
 		case e.Place == "" && !p.bootSeen, e.Place != "" && !p.begun[e.Place]:
 			continue
@@ -795,10 +799,17 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		p.owned[test] = names
 	}
 	idle := map[string]bool{}
+	consumerLoop := map[string]bool{}
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
+			if mk == nil || mk.Name == "" {
+				continue
+			}
+			if models.IsIdleAnswer(mk) {
 				idle[mk.Name] = true
+			}
+			if models.IsConsumerLoopCall(mk) {
+				consumerLoop[mk.Name] = true
 			}
 		}
 	}
@@ -828,6 +839,12 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 				p.idle = map[string]bool{}
 			}
 			p.idle[e.Name] = true
+		}
+		if e.Optional || (e.Trails == "" && consumerLoop[e.Name]) {
+			if p.optional == nil {
+				p.optional = map[string]bool{}
+			}
+			p.optional[e.Name] = true
 		}
 	}
 	seen := map[string]bool{}
