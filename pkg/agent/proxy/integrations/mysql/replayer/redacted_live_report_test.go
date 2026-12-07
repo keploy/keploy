@@ -233,12 +233,13 @@ func keyedPrepare(key, org string) string {
 }
 
 // A recording that redacted nothing leaves the live call's values in the
-// report as they are.
+// report as they are. (Its column, ref, marks no credential: a value bound
+// to one that does is hidden whatever its recording redacted, sensitiveFor.)
 func TestMySQLMissKeepsTheLiveValueTheRecordingDidNotRedact(t *testing.T) {
 	db := &fakeMockDb{session: []*models.Mock{nativeHandshake(),
-		queryRecorded("mock-users", "SELECT name FROM users WHERE api_key = 'k1'", nil)}}
+		queryRecorded("mock-users", "SELECT name FROM users WHERE ref = 'k1'", nil)}}
 	rep, _ := missOf(t, db, models.OutgoingOptions{}, func(c mysqlClient) {
-		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email FROM users WHERE api_key = '"+liveSecret+"'"...))
+		c.send(0, append([]byte{mysql.COM_QUERY}, "SELECT name, email FROM users WHERE ref = '"+liveSecret+"'"...))
 	})
 	if !strings.Contains(rep.ActualSummary, liveSecret) || strings.Contains(rep.ActualSummary, valueRedacted) {
 		t.Errorf("the summary changed a value no recording redacted: %q", rep.ActualSummary)
