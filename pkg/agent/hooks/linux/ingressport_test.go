@@ -139,6 +139,7 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 			// Not loaded in the kernel: the guard only checks that each is there.
 			h.objects.AppPortInfo, h.objects.AppPortBinds = &ebpf.Map{}, &ebpf.Map{}
 			h.objects.AppBindSocks, h.objects.PendingHolds = &ebpf.Map{}, &ebpf.Map{}
+			h.objects.IngressOwnSocks, h.objects.IngressOwn, h.objects.IngressCallers = &ebpf.Map{}, &ebpf.Map{}, &ebpf.Map{}
 			switch missing {
 			case "app_port_info":
 				h.objects.AppPortInfo = nil
@@ -148,6 +149,12 @@ func TestAHoldWithoutOneOfTheMainObjectsMapsNamesIt(t *testing.T) {
 				h.objects.AppBindSocks = nil
 			case "pending_holds":
 				h.objects.PendingHolds = nil
+			case "ingress_own_socks":
+				h.objects.IngressOwnSocks = nil
+			case "ingress_own":
+				h.objects.IngressOwn = nil
+			case "ingress_callers":
+				h.objects.IngressCallers = nil
 			default:
 				t.Fatalf("ingressShared names %s, which this test does not know", missing)
 			}

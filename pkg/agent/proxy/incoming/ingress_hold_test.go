@@ -51,6 +51,8 @@ type fakePortHolder struct {
 	ownDialErr error                             // OwnDialControl's answer, while steering
 	notedErr   error                             // OwnConnNoted's answer, while steering
 	noted      []string                          // the local addresses OwnConnNoted was asked about, while steering
+	callers    []netip.AddrPort                  // the callers NameCaller was given
+	noCallers  bool                              // NamesCallers is false though steering
 	steerTo    map[netip.AddrPort]netip.AddrPort // SteeredDialTarget's answer; the address itself when absent
 	kept       int                               // KeepSteerTable's calls
 }
@@ -104,6 +106,14 @@ func (f *fakePortHolder) OwnDialControl(_, address string, _ syscall.RawConn) er
 	f.ownDials = append(f.ownDials, address)
 	return f.ownDialErr
 }
+
+func (f *fakePortHolder) NameCaller(_ syscall.RawConn, caller netip.AddrPort) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callers = append(f.callers, caller)
+}
+
+func (f *fakePortHolder) NamesCallers() bool { return f.steers && !f.noCallers }
 
 func (f *fakePortHolder) OwnConnNoted(conn net.Conn) error {
 	f.mu.Lock()

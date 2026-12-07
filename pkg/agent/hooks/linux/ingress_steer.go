@@ -129,6 +129,69 @@ func (h *Hooks) OwnDialControl(_, _ string, c syscall.RawConn) error {
 	return nerr
 }
 
+// ingressCaller mirrors struct ingress_caller (keploy/ebpf
+// headers/k_ingress_own.h): the real caller of one of the agent's own
+// connections to the application.
+type ingressCaller struct {
+	Family uint32
+	Addr   [16]byte // network order; IPv4 in Addr[0:4]
+	Port   uint16   // host order
+	Pad    uint16
+}
+
+func ingressCallerOf(ap netip.AddrPort) ingressCaller {
+	c := ingressCaller{Port: ap.Port()}
+	if a := ap.Addr().Unmap(); a.Is4() {
+		c.Family = unix.AF_INET
+		b := a.As4()
+		copy(c.Addr[:4], b[:])
+	} else {
+		c.Family = unix.AF_INET6
+		c.Addr = a.As16()
+	}
+	return c
+}
+
+// NameCaller names caller as the real caller of the call the socket a dialer
+// with OwnDialControl is about to connect forwards to the application
+// (ingress_callers, by the socket's cookie). Called in the dialer's Control,
+// before the connect: the application's accept() and getpeername() then name
+// caller, not keploy's loopback address (the main object's getpeername
+// hooks), as they would without keploy. k_ingress_release takes the entry out
+// with the socket. Best effort: a socket with no entry (the map full, the hold
+// off, no caller) is the application's as before, from keploy's address, so
+// a failure here never fails the dial.
+func (h *Hooks) NameCaller(c syscall.RawConn, caller netip.AddrPort) {
+	if !caller.IsValid() {
+		return
+	}
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	hold := h.ingress
+	if hold == nil || hold.callers == nil {
+		return
+	}
+	_ = c.Control(func(fd uintptr) {
+		ck, err := unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+		if err != nil {
+			h.logger.Debug("could not read the cookie of keploy's connection to the application; the application sees keploy's address as the caller", zap.Error(err))
+			return
+		}
+		if err := hold.callers.Update(ck, ingressCallerOf(caller), ebpf.UpdateAny); err != nil {
+			h.logger.Debug("could not name the real caller of keploy's connection to the application (ingress_callers); the application sees keploy's address as the caller",
+				zap.Stringer("caller", caller), zap.Error(err))
+		}
+	})
+}
+
+// NamesCallers reports whether NameCaller names callers now: the hold is on,
+// with its ingress_callers.
+func (h *Hooks) NamesCallers() bool {
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	return h.ingress != nil && h.ingress.callers != nil
+}
+
 // OwnConnNoted reports, for a connection a dialer with OwnDialControl made,
 // whether k_ingress_own_connect noted its four-tuple before its SYN: an error
 // when it could not (the kernel could not allocate the entry), and then the

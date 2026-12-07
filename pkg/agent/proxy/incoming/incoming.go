@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/utils/plaintcp"
 
 	"go.keploy.io/server/v3/pkg/agent"
+	hooksUtils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	grpc "go.keploy.io/server/v3/pkg/agent/proxy/incoming/gRPC"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
@@ -1073,6 +1074,12 @@ func (pm *IngressProxyManager) handleConnection(ctx context.Context, clientConn 
 	// behind a client-first preface read, and empty connections connect and
 	// close at the app just as without keploy.
 	finalAppAddr := pm.getActualDestination(ctx, clientConn, newAppAddr, logger)
+	// The caller dialApp names to the app is the one each recorded call
+	// keeps (TestCase.ClientAddr), for replay to name again; none where the
+	// hooks name no caller, as the app then saw keploy's address.
+	if caller := realCaller(ctx, clientConn); caller.IsValid() && pm.namesCallers() {
+		ctx = hooksUtils.WithClientAddr(ctx, caller.String())
+	}
 	upConn, err := pm.dialApp(ctx, finalAppAddr, clientConn)
 	if err != nil {
 		pm.logAppDialFailure(logger, "Failed to connect to the application. Verify that the application is listening on the resolved address and port.",

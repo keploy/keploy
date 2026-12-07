@@ -20,6 +20,7 @@ const (
 	ingressMapAppPortBinds          = "app_port_binds"
 	ingressMapAppPortInfo           = "app_port_info"
 	ingressMapIngressAgent          = "ingress_agent"
+	ingressMapIngressCallers        = "ingress_callers"
 	ingressMapIngressForwarders     = "ingress_forwarders"
 	ingressMapIngressLookupStats    = "ingress_lookup_stats"
 	ingressMapIngressOwn            = "ingress_own"
@@ -93,6 +94,7 @@ type ingressMapSpecs struct {
 	AppPortBinds       *ebpf.MapSpec `ebpf:"app_port_binds"`
 	AppPortInfo        *ebpf.MapSpec `ebpf:"app_port_info"`
 	IngressAgent       *ebpf.MapSpec `ebpf:"ingress_agent"`
+	IngressCallers     *ebpf.MapSpec `ebpf:"ingress_callers"`
 	IngressForwarders  *ebpf.MapSpec `ebpf:"ingress_forwarders"`
 	IngressLookupStats *ebpf.MapSpec `ebpf:"ingress_lookup_stats"`
 	IngressOwn         *ebpf.MapSpec `ebpf:"ingress_own"`
@@ -132,6 +134,7 @@ type ingressMaps struct {
 	AppPortBinds       *ebpf.Map `ebpf:"app_port_binds"`
 	AppPortInfo        *ebpf.Map `ebpf:"app_port_info"`
 	IngressAgent       *ebpf.Map `ebpf:"ingress_agent"`
+	IngressCallers     *ebpf.Map `ebpf:"ingress_callers"`
 	IngressForwarders  *ebpf.Map `ebpf:"ingress_forwarders"`
 	IngressLookupStats *ebpf.Map `ebpf:"ingress_lookup_stats"`
 	IngressOwn         *ebpf.Map `ebpf:"ingress_own"`
@@ -147,6 +150,7 @@ func (m *ingressMaps) Close() error {
 		m.AppPortBinds,
 		m.AppPortInfo,
 		m.IngressAgent,
+		m.IngressCallers,
 		m.IngressForwarders,
 		m.IngressLookupStats,
 		m.IngressOwn,

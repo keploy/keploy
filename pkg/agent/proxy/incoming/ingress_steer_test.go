@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	hooksUtils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
@@ -142,6 +144,68 @@ func TestASteeredCallIsForwardedWhereThePortHolderSays(t *testing.T) {
 	defer holder.mu.Unlock()
 	if len(holder.ownDials) != 1 || holder.ownDials[0] != app {
 		t.Fatalf("keploy's own dials %q, want one to %s, where the holder said", holder.ownDials, app)
+	}
+}
+
+// A steered call's client is named to the app as its caller (NameCaller, in
+// the dial's Control) and kept with the recorded call (ClientAddr), for
+// replay to name again; with the hooks naming no caller, the call keeps none,
+// as the app saw keploy's address.
+func TestASteeredCallNamesItsClientToTheAppAndKeepsIt(t *testing.T) {
+	for _, names := range []bool{true, false} {
+		t.Run(fmt.Sprintf("names callers %v", names), func(t *testing.T) {
+			stubIngressPaused(t, func() bool { return false })
+			captured := make(chan string, 1)
+			stubCaptureHook(t, func(ctx context.Context, _ *zap.Logger, _ chan *models.TestCase,
+				req *http.Request, resp *http.Response, _ time.Time, _ time.Time,
+				_ models.IncomingOptions, _ bool, _ bool, _ uint16) {
+				if req.URL.Path == "/hello" && resp.StatusCode == http.StatusOK {
+					captured <- hooksUtils.ClientAddrFromContext(ctx)
+				}
+			})
+			app := oneShotUpstream(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			port := portOf(t, app)
+			park := parkListener{Listener: loopbackListener(t), orig: int(port), ip: net.IPv4(127, 0, 0, 1)}
+			holder := &fakePortHolder{park: park, moved: map[uint16]uint16{}, held: true, steers: true, noCallers: !names}
+			pm := &IngressProxyManager{logger: zap.NewNop(), tcChan: make(chan *models.TestCase, 4), samplingSem: make(chan struct{}, 1), portHolder: holder}
+			t.Cleanup(pm.captures.Wait)
+			ctx, cancel := context.WithCancel(syncMock.NewContext(context.Background(), syncMock.New(zap.NewNop())))
+			defer cancel()
+			go pm.serveParkedConnections(ctx, park)
+
+			c, err := net.Dial("tcp4", park.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			client := c.LocalAddr().(*net.TCPAddr).AddrPort()
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, err := io.WriteString(c, "GET /hello HTTP/1.1\r\nHost: app\r\nConnection: close\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Fatalf("the steered call got no answer: %v", err)
+			}
+			_ = resp.Body.Close()
+			want := ""
+			if names {
+				want = client.String()
+			}
+			select {
+			case got := <-captured:
+				if got != want {
+					t.Fatalf("the recorded call keeps client %q, want %q", got, want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the steered call was not recorded")
+			}
+			holder.mu.Lock()
+			defer holder.mu.Unlock()
+			if len(holder.callers) != 1 || holder.callers[0] != client {
+				t.Fatalf("NameCaller was given %v, want the call's client %v once", holder.callers, client)
+			}
+		})
 	}
 }
 
@@ -372,3 +436,35 @@ func TestAWaitsPollForTheAppIsKeploysOwnDial(t *testing.T) {
 		t.Fatalf("connections checked as noted %q, want the one handed to the call (%s)", holder.noted, r.conn.LocalAddr())
 	}
 }
+
+// realCaller names a client as the address it is: an IPv4 client on the
+// dual-stack park (::ffff:a.b.c.d) as IPv4, an IPv6 one as IPv6; a replay's
+// caller (WithReplayCaller) over the client's own.
+func TestRealCallerNamesTheClientAsTheAddressItIs(t *testing.T) {
+	conn := func(addr string) net.Conn {
+		return fakeAddrConn{remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(addr))}
+	}
+	for _, r := range []struct {
+		ctx    context.Context
+		client net.Conn
+		want   string
+	}{
+		{context.Background(), conn("[::ffff:172.19.0.3]:40354"), "172.19.0.3:40354"},
+		{context.Background(), conn("10.244.0.68:38068"), "10.244.0.68:38068"},
+		{context.Background(), conn("[2001:db8::7]:4242"), "[2001:db8::7]:4242"},
+		{WithReplayCaller(context.Background(), netip.MustParseAddrPort("10.0.0.9:1234")), conn("10.244.0.68:38068"), "10.0.0.9:1234"},
+		{context.Background(), nil, "invalid AddrPort"},
+	} {
+		if got := realCaller(r.ctx, r.client).String(); got != r.want {
+			t.Errorf("realCaller(%v) = %s, want %s", r.client, got, r.want)
+		}
+	}
+}
+
+// fakeAddrConn is a net.Conn with a remote address only.
+type fakeAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c fakeAddrConn) RemoteAddr() net.Addr { return c.remote }

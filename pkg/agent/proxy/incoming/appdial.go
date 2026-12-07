@@ -95,6 +95,41 @@ import (
 // connect would reach an app that listens just after, for a call that has
 // ended.
 
+// realCaller is the caller the app is shown for a call forwarded to it: the
+// one a replay named (WithReplayCaller), else the client's own address, as
+// the app would see it without keploy. None for a client that is not a TCP
+// connection.
+func realCaller(ctx context.Context, client net.Conn) netip.AddrPort {
+	if c, ok := ReplayCallerFrom(ctx); ok {
+		return c
+	}
+	if client == nil {
+		return netip.AddrPort{}
+	}
+	if a, ok := client.RemoteAddr().(*net.TCPAddr); ok {
+		// The park is dual-stack, so an IPv4 client comes as ::ffff:a.b.c.d:
+		// named as the IPv4 address it is.
+		ap := a.AddrPort()
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	return netip.AddrPort{}
+}
+
+type replayCallerKey struct{}
+
+// WithReplayCaller is ctx carrying the recorded caller of a replayed call
+// (the client_addr of its test case, which the replayer sent ahead of the
+// call), for realCaller.
+func WithReplayCaller(ctx context.Context, caller netip.AddrPort) context.Context {
+	return context.WithValue(ctx, replayCallerKey{}, caller)
+}
+
+// ReplayCallerFrom is the caller WithReplayCaller put in ctx.
+func ReplayCallerFrom(ctx context.Context) (netip.AddrPort, bool) {
+	c, ok := ctx.Value(replayCallerKey{}).(netip.AddrPort)
+	return c, ok && c.IsValid()
+}
+
 // errClientLeft is a dial's end for a call whose client went while the call
 // waited for the app to listen: nothing was sent on to the app.
 var errClientLeft = errors.New("the call's client closed its connection while keploy waited for the application to listen; nothing was sent on to the application")
@@ -241,7 +276,7 @@ func (pm *IngressProxyManager) dialApp(ctx context.Context, addr string, client 
 		return conn, nil
 	}
 	target := pm.listenerFound(addr)
-	d := net.Dialer{Control: pm.appDialControl(false)}
+	d := net.Dialer{Control: pm.appDialControl(false, realCaller(ctx, client))}
 	for {
 		conn, err := pm.dialAppHere(ctx, &d, target)
 		if err == nil {
@@ -440,7 +475,9 @@ func endWaiterLocked(wait *appWait, w *appWaiter, conn net.Conn, target string, 
 // waiting call's client between looks. It closes wait.polled as it returns.
 func (pm *IngressProxyManager) pollApp(wait *appWait) {
 	defer close(wait.polled)
-	d := net.Dialer{Control: pm.appDialControl(true)}
+	// A poll's connection goes to whichever waiting call takes it, so it
+	// names no caller: that call's app sees keploy's address, as before.
+	d := net.Dialer{Control: pm.appDialControl(true, netip.AddrPort{})}
 	tick := time.NewTicker(ingressTargetPollInterval)
 	defer tick.Stop()
 	for {

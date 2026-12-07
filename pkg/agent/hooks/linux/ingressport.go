@@ -61,6 +61,7 @@ type ingressHold struct {
 	appSocks   *ebpf.Map     // app_bind_socks, each noted socket's note by its cookie, the hold's own copy
 	own        *ebpf.Map     // ingress_own, the agent's own connections to the application it steers for, by four-tuple
 	ownSocks   *ebpf.Map     // ingress_own_socks, the agent's sockets that connect to the application, by cookie
+	callers    *ebpf.Map     // ingress_callers, the real caller of each of those sockets' calls, by cookie
 	stats      *ebpf.Map     // ingress_lookup_stats
 }
 
@@ -146,9 +147,10 @@ var ingressStatNames = [ingressStatCount]string{
 }
 
 // ingressShared are the main object's maps the ingress object uses in place
-// of its own (MapReplacements): the moved ports, and the bind hooks' notes
-// of what the app bound.
-var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds"}
+// of its own (MapReplacements): the moved ports, the bind hooks' notes of
+// what the app bound, and the agent's own connections to the app with their
+// real callers, which the main object's getpeername hooks read.
+var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "ingress_own_socks", "ingress_own", "ingress_callers"}
 
 // appPortTranslate mirrors struct app_port_translate: the proxy port and the
 // port the app's bind was moved to.
@@ -328,6 +330,11 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		"app_port_binds": h.objects.AppPortBinds,
 		"app_bind_socks": h.objects.AppBindSocks,
 		"pending_holds":  h.objects.PendingHolds,
+		// The getpeername hooks (main object) read these to name the real
+		// caller of a connection the app accepted from the agent.
+		"ingress_own_socks": h.objects.IngressOwnSocks,
+		"ingress_own":       h.objects.IngressOwn,
+		"ingress_callers":   h.objects.IngressCallers,
 	}
 	h.objectsMutex.RUnlock()
 	for _, name := range ingressShared {
@@ -358,10 +365,11 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		appSocks: coll.Maps["app_bind_socks"],
 		own:      coll.Maps["ingress_own"],
 		ownSocks: coll.Maps["ingress_own_socks"],
+		callers:  coll.Maps["ingress_callers"],
 		stats:    coll.Maps["ingress_lookup_stats"],
 	}
 	hold.seed = coll.Programs["k_ingress_seed"]
-	if hold.own == nil || hold.ownSocks == nil || coll.Programs["k_ingress_own_connect"] == nil || hold.seed == nil ||
+	if hold.own == nil || hold.ownSocks == nil || hold.callers == nil || coll.Programs["k_ingress_own_connect"] == nil || hold.seed == nil ||
 		coll.Programs["k_ingress_agent_exit"] == nil || coll.Programs["k_ingress_agent_killed"] == nil || coll.Maps["ingress_agent"] == nil {
 		coll.Close()
 		return nil, errors.New("the ingress object lacks a program or map this agent needs: it is older than this agent")

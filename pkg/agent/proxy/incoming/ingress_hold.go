@@ -73,6 +73,16 @@ type IngressPortHolder interface {
 	// app's socket instead of steering it back to the park. A no-op with the
 	// hold off.
 	OwnDialControl(network, address string, c syscall.RawConn) error
+	// NameCaller, in the Control of a dialer with OwnDialControl, names
+	// caller as the real caller of the call the socket forwards: the app's
+	// accept() and getpeername() then name it, as they would without keploy,
+	// instead of keploy's loopback address. Best effort, never fails the
+	// dial: without it the app sees keploy's address, as before.
+	NameCaller(c syscall.RawConn, caller netip.AddrPort)
+	// NamesCallers reports whether NameCaller names callers to the app now
+	// (the hold is on): only then does a recorded call keep its client, as
+	// only then did the app see it.
+	NamesCallers() bool
 	// OwnConnNoted is nil once the kernel noted a connection made with
 	// OwnDialControl as keploy's own; an error means it may have been
 	// steered back to keploy, and the caller closes it.
@@ -95,9 +105,9 @@ func (pm *IngressProxyManager) ingressSteers() bool {
 }
 
 // appDialControl is the Control of every dialer the ingress reaches the app
-// with: the hooks' (OwnDialControl), then the test's (pollControl) for a
-// poll's dial.
-func (pm *IngressProxyManager) appDialControl(poll bool) func(network, address string, c syscall.RawConn) error {
+// with: the hooks' (OwnDialControl, and NameCaller with the call's real
+// caller, when it has one), then the test's (pollControl) for a poll's dial.
+func (pm *IngressProxyManager) appDialControl(poll bool, caller netip.AddrPort) func(network, address string, c syscall.RawConn) error {
 	test := pm.pollControl
 	if !poll {
 		test = nil
@@ -110,11 +120,18 @@ func (pm *IngressProxyManager) appDialControl(poll bool) func(network, address s
 		if err := holder.OwnDialControl(network, address, c); err != nil {
 			return err
 		}
+		holder.NameCaller(c, caller)
 		if test != nil {
 			return test(network, address, c)
 		}
 		return nil
 	}
+}
+
+// namesCallers reports whether the hooks name each forwarded call's real
+// caller to the app (NameCaller).
+func (pm *IngressProxyManager) namesCallers() bool {
+	return pm.portHolder != nil && pm.portHolder.NamesCallers()
 }
 
 // ingressPark is the hold's park listener, or nil when the hooks hold nothing.

@@ -392,8 +392,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			Timestamp:     resTimeTest,
 			StatusMessage: http.StatusText(resp.StatusCode),
 		},
-		Noise:   map[string][]string{},
-		AppPort: appPort,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 		// Mocks: mocks,
 	}
 	// The clock its window start is on (proven switch).
@@ -956,16 +957,17 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	testCase := &models.TestCase{
-		Version:   models.GetVersion(),
-		Name:      testName,
-		Kind:      models.GRPC_EXPORT,
-		Created:   time.Now().Unix(),
-		SourcePod: SourcePodFromContext(ctx),
-		SchemaKey: schemaKey,
-		GrpcReq:   *http2Stream.GRPCReq,
-		GrpcResp:  *http2Stream.GRPCResp,
-		Noise:     map[string][]string{},
-		AppPort:   appPort,
+		Version:    models.GetVersion(),
+		Name:       testName,
+		Kind:       models.GRPC_EXPORT,
+		Created:    time.Now().Unix(),
+		SourcePod:  SourcePodFromContext(ctx),
+		SchemaKey:  schemaKey,
+		GrpcReq:    *http2Stream.GRPCReq,
+		GrpcResp:   *http2Stream.GRPCResp,
+		Noise:      map[string][]string{},
+		AppPort:    appPort,
+		ClientAddr: ClientAddrFromContext(ctx),
 	}
 	// The clock its window start is on (proven switch).
 	StampOrigin(ctx, testCase)
