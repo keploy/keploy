@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/cilium/ebpf"
@@ -152,6 +153,33 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 	return c
 }
 
+// ingressClientAddrEnv turns off the naming of each forwarded call's real
+// caller to the application (NameCaller), and with it the client_addr of
+// each recorded call: "off" (or false, 0, no). It is on by default. An app
+// that answers by its caller's address (an allow-list, a localhost-only
+// endpoint) is recorded as it is answered at replay until replay names the
+// caller too.
+const ingressClientAddrEnv = "KEPLOY_INGRESS_CLIENT_ADDR"
+
+// ingressCallersOff reads ingressClientAddrEnv's value v: whether it turns
+// the naming of callers off. A value it does not know leaves it on, and is
+// said at WARN.
+func ingressCallersOff(logger *zap.Logger, v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return false
+	case "off", "false", "0", "no":
+		logger.Info("keploy shows the application keploy's own address as the caller of each call it forwards, and records no client_addr, as "+ingressClientAddrEnv+" says",
+			zap.String(ingressClientAddrEnv, v))
+		return true
+	case "on", "true", "1", "yes":
+		return false
+	}
+	logger.Warn("keploy does not know this value of "+ingressClientAddrEnv+"; it shows the application the real caller of each call it forwards, as by default. Set it to off to show keploy's own address instead",
+		zap.String(ingressClientAddrEnv, v))
+	return false
+}
+
 // NameCaller names caller as the real caller of the call the socket a dialer
 // with OwnDialControl is about to connect, on network (tcp4 or tcp6),
 // forwards to the application (ingress_callers, by the socket's cookie), and
@@ -160,7 +188,7 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 // not keploy's loopback address (the main object's getpeername hooks), as
 // they would without keploy. k_ingress_release takes the entry out with the
 // socket. Best effort: a socket with no entry (the map full, the hold off, no
-// caller) is the application's as before, from keploy's address, so a
+// caller, or ingressClientAddrEnv off) is the application's as before, from keploy's address, so a
 // failure here never fails the dial; false then tells the caller that the
 // application was not shown caller.
 //
@@ -169,7 +197,7 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 // (ingress_real_caller4 leaves keploy's address), so the application would
 // not be shown it.
 func (h *Hooks) NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool {
-	if !caller.IsValid() {
+	if h.callersOff || !caller.IsValid() {
 		return false
 	}
 	if network == "tcp4" && !caller.Addr().Unmap().Is4() {
@@ -199,8 +227,11 @@ func (h *Hooks) NameCaller(c syscall.RawConn, network string, caller netip.AddrP
 }
 
 // NamesCallers reports whether NameCaller names callers now: the hold is on,
-// with its ingress_callers.
+// with its ingress_callers, and ingressClientAddrEnv does not turn it off.
 func (h *Hooks) NamesCallers() bool {
+	if h.callersOff {
+		return false
+	}
 	h.ingressMu.RLock()
 	defer h.ingressMu.RUnlock()
 	return h.ingress != nil && h.ingress.callers != nil

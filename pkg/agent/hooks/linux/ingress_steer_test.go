@@ -4,6 +4,7 @@ package linux
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -276,6 +277,7 @@ func (r *rawConnSeen) Write(func(uintptr) bool) error { return nil }
 func TestNameCallerNamesOnlyACallerTheAppCanBeShown(t *testing.T) {
 	on := &Hooks{logger: zap.NewNop(), ingress: &ingressHold{callers: &ebpf.Map{}}}
 	off := &Hooks{logger: zap.NewNop()}
+	switchedOff := &Hooks{logger: zap.NewNop(), ingress: &ingressHold{callers: &ebpf.Map{}}, callersOff: true}
 	for _, r := range []struct {
 		name    string
 		h       *Hooks
@@ -290,6 +292,7 @@ func TestNameCallerNamesOnlyACallerTheAppCanBeShown(t *testing.T) {
 		{"IPv6 caller, IPv4 socket", on, "tcp4", "[2001:db8::7]:4242", false},
 		{"no caller", on, "tcp4", "", false},
 		{"the hold off", off, "tcp4", "10.244.0.68:38068", false},
+		{"KEPLOY_INGRESS_CLIENT_ADDR=off", switchedOff, "tcp4", "10.244.0.68:38068", false},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			var caller netip.AddrPort
@@ -303,6 +306,41 @@ func TestNameCallerNamesOnlyACallerTheAppCanBeShown(t *testing.T) {
 			}
 			if got := c.controls > 0; got != r.writes {
 				t.Fatalf("NameCaller went to the socket: %v, want %v", got, r.writes)
+			}
+		})
+	}
+}
+
+// KEPLOY_INGRESS_CLIENT_ADDR=off, read as the agent starts (NewHooks), turns
+// the naming of callers off: NamesCallers is false with the hold on, so no
+// recorded call keeps a client_addr, and NameCaller writes nothing. It is on
+// by default, and a value the agent does not know leaves it on.
+func TestKeployIngressClientAddrOffNamesNoCaller(t *testing.T) {
+	for _, r := range []struct {
+		value string
+		off   bool
+	}{
+		{"", false},
+		{"on", false},
+		{"off", true},
+		{"OFF", true},
+		{" false ", true},
+		{"0", true},
+		{"no", true},
+		{"true", false},
+		{"sometimes", false},
+	} {
+		t.Run(fmt.Sprintf("%q", r.value), func(t *testing.T) {
+			t.Setenv(ingressClientAddrEnv, r.value)
+			h := NewHooks(zap.NewNop(), &config.Config{})
+			h.ingress = &ingressHold{callers: &ebpf.Map{}} // the hold on
+			if got := h.NamesCallers(); got == r.off {
+				t.Fatalf("NamesCallers() = %v with %s=%q, want %v", got, ingressClientAddrEnv, r.value, !r.off)
+			}
+			c := &rawConnSeen{}
+			h.NameCaller(c, "tcp4", netip.MustParseAddrPort("10.244.0.68:38068"))
+			if wrote := c.controls > 0; wrote == r.off {
+				t.Fatalf("NameCaller went to the socket: %v with %s=%q, want %v", wrote, ingressClientAddrEnv, r.value, !r.off)
 			}
 		})
 	}
