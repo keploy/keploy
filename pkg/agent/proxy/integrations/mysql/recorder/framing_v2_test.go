@@ -345,6 +345,21 @@ func recordChunksStamped(t *testing.T, client, server []fakeconn.Chunk, closeAtE
 // of what the recorder does with one.
 func recordPushed(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool) recording {
 	t.Helper()
+	return recordPushedWithHookLoss(t, client, server, closeAtEnd, deadline, stamp, nil)
+}
+
+func recordPushedWithHookLoss(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64) recording {
+	t.Helper()
+	return recordPushedWithHookLossOpt(t, client, server, closeAtEnd, deadline, stamp, hookLoss, nil, "")
+}
+
+func recordPushedWithHookLossOpt(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64, baseline *uint64, handshakeDB string) recording {
+	t.Helper()
+	return recordPushedWithSessionOpt(t, client, server, closeAtEnd, deadline, stamp, hookLoss, baseline, handshakeDB, nil)
+}
+
+func recordPushedWithSessionOpt(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64, baseline *uint64, handshakeDB string, configure func(*supervisor.Session)) recording {
+	t.Helper()
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)
 	h := newV2Harness(t)
@@ -358,6 +373,9 @@ func recordPushed(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool
 	h.sess.Mgr = mgr
 	var stops atomic.Int64
 	h.sess.OnStop = func(time.Time) { stops.Add(1) }
+	if configure != nil {
+		configure(h.sess)
+	}
 	var cleared atomic.Int64
 	var clearedMu sync.Mutex
 	var clearedAt []int64
@@ -384,14 +402,27 @@ func recordPushed(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if baseline != nil {
+		ctx = supervisor.WithHookLossBaseline(ctx, *baseline)
+	}
+	if hookLoss != nil {
+		ctx = supervisor.WithHookLossCount(ctx, hookLoss)
+	}
+	if baseline != nil || hookLoss != nil {
+		h.sess.Ctx = ctx
+	}
 	done := make(chan error, 1)
 	go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
 
+	hsResp := cannedHandshakeResponse41(t, 1, false)
+	if handshakeDB != "" {
+		hsResp = cannedHandshakeResponse41WithDB(t, 1, handshakeDB)
+	}
 	var pushers sync.WaitGroup
 	pushers.Add(2)
 	go func() {
 		defer pushers.Done()
-		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: at()}
+		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: hsResp, ReadAt: at()}
 		for _, c := range client {
 			if c.ReadAt.IsZero() && stamp {
 				c.ReadAt = at()
@@ -1519,12 +1550,10 @@ func TestRecordV2_TheServersOwnErrorEndsTheRecording(t *testing.T) {
 	t.Parallel()
 	resetWarnLimiters()
 	xs := kitTraffic(t, []int{7}, false)
-	s := layOut(xs)
 	ping := wrapPacket([]byte{0x0e}, 0)
 	timeout := wrapPacket(append([]byte{0xff, 0xbf, 0x0f, '#'}, "HY000The client was disconnected by the server because of inactivity."...), 0)
-	client := append(append([]byte{}, s.client...), ping...)
-	server := append(append([]byte{}, s.server...), timeout...)
-	rec := recordConn(t, chunked(client, 64), chunked(server, 64), false, 5*time.Second)
+	all := append(append([]exchange{}, xs...), exchange{command: ping, reply: [][]byte{timeout}})
+	rec := recordWire(t, all, 64, false, 5*time.Second)
 	if !rec.returned || rec.err != nil {
 		t.Fatalf("RecordV2 returned=%v err=%v: the server's own ERR ends the connection; it is not lost framing", rec.returned, rec.err)
 	}
@@ -1565,9 +1594,21 @@ func TestRecordV2_RowBytesShapedLikeAnErrorAtSequenceIDZeroAreLostFraming(t *tes
 			s := layOut(xs)
 			ping := wrapPacket([]byte{0x0e}, 0)
 			rowBytes := wrapPacket(tc.payload, 0)
-			client := append(append([]byte{}, s.client...), ping...)
-			server := append(append([]byte{}, s.server...), rowBytes...)
-			rec := recordConn(t, chunked(client, 64), chunked(server, 64), false, 5*time.Second)
+			seq := uint64(handshakeChunks)
+			next := func() uint32 {
+				seq++
+				return fakeconn.ConnSeqOf(seq)
+			}
+			var client, server []fakeconn.Chunk
+			for _, b := range chunked(s.client, 64) {
+				client = append(client, fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: next(), Bytes: b})
+			}
+			for _, b := range chunked(s.server, 64) {
+				server = append(server, fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: next(), Bytes: b})
+			}
+			client = append(client, fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: next(), Bytes: ping})
+			server = append(server, fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: next(), Bytes: rowBytes})
+			rec := recordChunks(t, client, server, false, 5*time.Second)
 			if !rec.returned || !errors.Is(rec.err, ErrFramingLost) {
 				t.Fatalf("RecordV2 returned=%v err=%v, want ErrFramingLost", rec.returned, rec.err)
 			}
