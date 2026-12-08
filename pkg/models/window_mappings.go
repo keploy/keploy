@@ -53,6 +53,15 @@ type WindowedMock struct {
 	// an answer a worker's poll gets while its dependency has nothing, which
 	// no test owns wherever it was recorded.
 	Idle bool
+	// ConsumerLoop is the mock's registered consumer-loop role
+	// (ConsumerLoopOf), paired with ConsumerClient (client identity). When
+	// DeriveWindowMappingsWith sees a proven background consumer loop, its
+	// bookkeeping calls (ConsumerLoopBookkeeping) are placed in the worker
+	// scope as Optional rather than charged to an overlapping HTTP/gRPC test
+	// window. Data polls stay placed at their recorded answer and required
+	// there.
+	ConsumerLoop   ConsumerLoopRole
+	ConsumerClient string
 	// Clock names the clock At is on: the mock's Origin.Clock, "" for an
 	// untrusted stamp. WriteKind is its write kind, by its
 	// parser's registration (WriteKindOf): "" for no by-kind write. Both come
@@ -86,16 +95,19 @@ func (m WindowedMock) FileProcess() string {
 
 // NewWindowedMock is m as the window derivation reads it.
 func NewWindowedMock(m *Mock) WindowedMock {
+	cl := ConsumerLoopOf(m)
 	w := WindowedMock{
-		Name:     m.Name,
-		Kind:     m.Kind,
-		At:       m.Spec.ReqTimestampMock,
-		Res:      m.Spec.ResTimestampMock,
-		Place:    PlaceOf(m),
-		TestMock: !m.OutsideTestScopes() && !m.IsAsync() && !m.IsReadThrough(),
-		InFlight: InFlightEligible(m),
-		Idle:     IsIdleAnswer(m),
-		Clock:    m.Origin.clock(),
+		Name:           m.Name,
+		Kind:           m.Kind,
+		At:             m.Spec.ReqTimestampMock,
+		Res:            m.Spec.ResTimestampMock,
+		Place:          PlaceOf(m),
+		TestMock:       !m.OutsideTestScopes() && !m.IsAsync() && !m.IsReadThrough(),
+		InFlight:       InFlightEligible(m),
+		Idle:           IsIdleAnswer(m),
+		ConsumerLoop:   cl.Role,
+		ConsumerClient: cl.ClientID,
+		Clock:          m.Origin.clock(),
 	}
 	if m.Origin != nil {
 		w.WriteKind, _ = WriteKindOf(m)
@@ -277,8 +289,9 @@ func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	return true
 }
 
-// DeriveWindowMappingsWith is DeriveWindowMappings with opts.
-func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts DeriveOptions) WindowMappings {
+// normalizeWindows drops zero-start windows, clamps missing/inverted Ends to
+// Start, and returns them sorted stably by Start.
+func normalizeWindows(windows []TestWindow) []TestWindow {
 	ws := make([]TestWindow, 0, len(windows))
 	for _, w := range windows {
 		if w.Start.IsZero() {
@@ -290,7 +303,12 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		ws = append(ws, w)
 	}
 	sort.SliceStable(ws, func(i, j int) bool { return ws[i].Start.Before(ws[j].Start) })
+	return ws
+}
 
+// normalizeWindowedMocks keeps test mocks with a non-zero At and sorts them
+// stably by their placement timestamp.
+func normalizeWindowedMocks(mocks []WindowedMock) []WindowedMock {
 	ms := make([]WindowedMock, 0, len(mocks))
 	for _, m := range mocks {
 		if m.TestMock && !m.At.IsZero() {
@@ -298,8 +316,42 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 	}
 	sort.SliceStable(ms, func(i, j int) bool { return ms[i].placed().Before(ms[j].placed()) })
+	return ms
+}
+
+// ProvenBackgroundConsumerClients returns a predicate reporting whether a mock
+// is a poll or bookkeeping call of a consumer client proven to run an
+// autonomous background consumer loop in this recording (the exact same proof
+// DeriveWindowMappingsWith uses: a ConsumerLoopPoll of that (Kind, ClientID)
+// recorded strictly outside every recorded test window). It returns false for
+// producer publishes, non-consumer mocks, and unproven synchronous consumers.
+func ProvenBackgroundConsumerClients(windows []TestWindow, mocks []WindowedMock) func(*Mock) bool {
+	ws := normalizeWindows(windows)
+	ms := normalizeWindowedMocks(mocks)
+	sched := NewWindowSchedule(ws)
+	bg := backgroundConsumerClients(ws, ms, sched)
+	if len(bg) == 0 {
+		return func(*Mock) bool { return false }
+	}
+	return func(m *Mock) bool {
+		if m == nil {
+			return false
+		}
+		cl := ConsumerLoopOf(m)
+		if cl.Role != ConsumerLoopPoll && cl.Role != ConsumerLoopBookkeeping {
+			return false
+		}
+		return bg[consumerKey{m.Kind, cl.ClientID}]
+	}
+}
+
+// DeriveWindowMappingsWith is DeriveWindowMappings with opts.
+func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts DeriveOptions) WindowMappings {
+	ws := normalizeWindows(windows)
+	ms := normalizeWindowedMocks(mocks)
 
 	sched := NewWindowSchedule(ws)
+	bgConsumers := backgroundConsumerClients(ws, ms, sched)
 	out := WindowMappings{Tests: make([]MappedTestCase, len(ws))}
 	for i, w := range ws {
 		out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: []MockEntry{}}
@@ -333,6 +385,19 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		if m.Idle {
 			// An idle answer: the worker scope's, inside a window or not.
 			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			continue
+		}
+		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] && m.ConsumerLoop == ConsumerLoopBookkeeping {
+			// OffsetCommit / OffsetFetch of a proven background consumer
+			// loop runs on the consumer's timer-driven poll/commit cycle off
+			// the HTTP request thread: place it in the worker scope (Optional)
+			// so commit-count variance never charges an overlapping test or
+			// stalls set end. Data polls stay placed at their answer and
+			// required there (in-window owned by that test, outside-window
+			// required in Worker).
+			e := m.placedAfter(ws, next)
+			e.Optional = true
+			out.Worker = append(out.Worker, e)
 			continue
 		}
 		if len(open) == 0 {
@@ -386,6 +451,53 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 	}
 	return out
+}
+
+// consumerKey identifies a message-broker consumer client within a mock kind.
+type consumerKey struct {
+	kind   Kind
+	client string
+}
+
+// backgroundConsumerClients identifies consumer clients proven to run an
+// asynchronous background consumer loop in this recording because the consumer
+// polled strictly outside every recorded test window (before the first test, in
+// a quiet gap between tests, or after the last test).
+//
+// A synchronous consumer that polls solely inside test windows is NOT included,
+// so all of its calls stay owned and required by their tests.
+func backgroundConsumerClients(ws []TestWindow, ms []WindowedMock, sched *WindowSchedule) map[consumerKey]bool {
+	if len(ws) == 0 || len(ms) == 0 {
+		return nil
+	}
+	firstStart := ws[0].Start
+	lastEnd := sched.maxEnd[len(ws)-1]
+
+	var out map[consumerKey]bool
+	for _, m := range ms {
+		if m.ConsumerLoop != ConsumerLoopPoll {
+			continue
+		}
+		beforeAll := m.At.Before(firstStart) && (m.Res.IsZero() || m.Res.Before(firstStart))
+		afterAll := m.At.After(lastEnd)
+		quietGap := !beforeAll && !afterAll &&
+			!sched.Contains(m.At) && !m.Res.IsZero() && !sched.Contains(m.Res) &&
+			!windowStartsBetween(ws, m.At, m.Res)
+		if beforeAll || afterAll || quietGap {
+			if out == nil {
+				out = map[consumerKey]bool{}
+			}
+			out[consumerKey{m.Kind, m.ConsumerClient}] = true
+		}
+	}
+	return out
+}
+
+// windowStartsBetween reports whether any window in sorted ws starts strictly
+// after from and at or before to.
+func windowStartsBetween(ws []TestWindow, from, to time.Time) bool {
+	i := sort.Search(len(ws), func(i int) bool { return ws[i].Start.After(from) })
+	return i < len(ws) && !ws[i].Start.After(to)
 }
 
 // groupKey is a concurrency group's windows, sorted, as one key.

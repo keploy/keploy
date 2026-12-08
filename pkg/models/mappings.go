@@ -154,16 +154,20 @@ type MockEntry struct {
 	// required. False, the default an entry without the key reads as, keeps
 	// a write's series required. Kept as Series is.
 	Unchanged bool `json:"unchanged,omitempty" yaml:"unchanged,omitempty" bson:"unchanged,omitempty"`
-	// Optional is, on an entry of a Series, that the rule which placed it
-	// serves the entry and never requires it, whatever it writes: keploy
-	// mock record saw the series' call once in the recording, which proves
-	// no period, so a run may end before the application makes the call
-	// (a timer whose first tick can fall after a shorter run's end).
-	// keploy mock replay serves the entry as any series' (an entry of a
-	// once series once in the run) and requires a series once per run only
-	// while one entry of it is neither Read, Unchanged nor Optional. False,
-	// the default an entry without the key reads as, keeps a write's series
-	// required. Kept as Series is.
+	// Optional says, on an entry of a Series or of the Worker scope, that
+	// replay serves the entry if the application makes its call and never
+	// requires it at the set's end. On a Series entry, keploy mock record saw
+	// the series' call once in the recording, which proves no period, so a run
+	// may end before the application makes the call (a timer whose first tick
+	// can fall after a shorter run's end); keploy mock replay serves the entry
+	// as any series' (an entry of a once series once in the run) and requires a
+	// series once per run only while one entry of it is neither Read, Unchanged
+	// nor Optional. On a Worker entry (such as a curated background mock or an
+	// out-of-window background consumer-loop call), replay keeps the entry
+	// staged in the worker scope from its Place on, serves it when called, and
+	// excludes it from the end-of-set worker scope wait. False, the default an
+	// entry without the key reads as, keeps the series or worker entry
+	// required. Kept on every rewrite.
 	Optional bool `json:"optional,omitempty" yaml:"optional,omitempty" bson:"optional,omitempty"`
 	// Due is, on an entry of a once Series, the bound of the application's
 	// timer that makes the series' call (keploy.yml mock.rules due on a
