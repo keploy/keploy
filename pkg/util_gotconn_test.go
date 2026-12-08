@@ -1,0 +1,196 @@
+package pkg
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+)
+
+func TestSimulateHTTP_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotConnCalls.Load() > 0 {
+			gotConnRanBeforeHandler.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	tc := &models.TestCase{
+		Name: "tc-gotconn",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/check",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+	}
+
+	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) {
+			gotConnCalls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), gotConnCalls.Load(), "OnGotConn must fire once on the request's connection")
+	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the server handler receives the request")
+}
+
+func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotConnCalls.Load() > 0 {
+			gotConnRanBeforeHandler.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: hi\n\n"))
+	}))
+	defer srv.Close()
+
+	tc := &models.TestCase{
+		Name: "tc-gotconn-stream",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/events",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
+	}
+
+	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) {
+			gotConnCalls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, resp.Reader.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), gotConnCalls.Load())
+	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the streaming handler receives the request")
+}
+
+func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.T) {
+	// Pick a free port, close it so the first dial gets ECONNREFUSED, then
+	// start a listener on that port during the retry window.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
+
+	started := make(chan struct{})
+	srvErr := make(chan error, 1)
+	var srv *http.Server
+	go func() {
+		// Wait briefly so attempt 0 observes ECONNREFUSED before bind.
+		time.Sleep(80 * time.Millisecond)
+		l, lerr := net.Listen("tcp", addr)
+		if lerr != nil {
+			srvErr <- lerr
+			close(started)
+			return
+		}
+		srv = &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if gotConnCalls.Load() > 0 {
+					gotConnRanBeforeHandler.Store(true)
+				}
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		close(started)
+		srvErr <- srv.Serve(l)
+	}()
+	t.Cleanup(func() {
+		<-started
+		if srv != nil {
+			_ = srv.Close()
+		}
+	})
+
+	tc := &models.TestCase{
+		Name: "tc-gotconn-retry",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        "http://" + addr + "/check",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+	}
+
+	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) {
+			gotConnCalls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), gotConnCalls.Load(), "OnGotConn must fire only once the connection succeeds")
+	require.True(t, gotConnRanBeforeHandler.Load())
+}
+
+func TestSimulateGRPC_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(rawSrvCodec{}),
+		grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+			if gotConnCalls.Load() > 0 {
+				gotConnRanBeforeHandler.Store(true)
+			}
+			var m rawMessage
+			_ = stream.RecvMsg(&m)
+			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
+		}),
+	)
+	go func() { _ = g.Serve(ln) }()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close() })
+
+	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
+	resp, err := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout: 5,
+		OnGotConn: func(_ context.Context) {
+			gotConnCalls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, int32(1), gotConnCalls.Load(), "SimulateGRPC must invoke OnGotConn once before opening the stream")
+	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the gRPC server handler receives the RPC")
+}

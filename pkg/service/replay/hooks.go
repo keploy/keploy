@@ -40,8 +40,27 @@ type Hooks struct {
 	// set once, when the hooks are made, as the replayer makes its own
 	// decision once: a command set or cleared after that changes neither.
 	appAt *url.URL
+	// beforeRequestWrite, when installed by a caller (e.g. enterprise), runs
+	// at GotConn (right before request bytes are written) with the elapsed real
+	// time since BeforeSimulate began. When it re-anchors the clock, it returns
+	// the instant before the successful re-anchor call and ok=true so the
+	// reported send lag reflects the refreshed clock.
+	beforeRequestWrite BeforeRequestWriteHook
 	// Each keeps the note of its name to one line a run.
 	hostUnused, portUnused, recordedHostUnsent sync.Once
+}
+
+// BeforeRequestWriteHook runs immediately before a simulated request is
+// written on its connection (httptrace GotConn for HTTP/streaming, before
+// NewStream for gRPC). sinceFreeze is the real elapsed time since
+// BeforeSimulate began. Returning ok=true with a non-zero reanchoredAt resets
+// the lag measurement origin to reanchoredAt.
+type BeforeRequestWriteHook func(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string, sinceFreeze time.Duration) (reanchoredAt time.Time, ok bool)
+
+// SetBeforeRequestWrite installs a hook invoked immediately before each
+// simulated request is written to the application connection.
+func (h *Hooks) SetBeforeRequestWrite(fn BeforeRequestWriteHook) {
+	h.beforeRequestWrite = fn
 }
 
 // SetReplayTLSConfig installs a *tls.Config that the replay HTTP client
@@ -95,6 +114,74 @@ func newHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrument
 // real clock (AgentClient.BeforeSimulateReal).
 type realSimulator interface {
 	BeforeSimulateReal(ctx context.Context, timestamp *time.Time, testSetID, tcName string, real []string) error
+}
+
+// afterSimulateLagClient is an agent client that reports the measured
+// freeze-to-send lag alongside AfterSimulate (AgentClient.AfterSimulateWithLag).
+type afterSimulateLagClient interface {
+	AfterSimulateWithLag(ctx context.Context, tcName, testSetID string, sendLag time.Duration) error
+}
+
+// beforeSimulateReanchorClient is an agent client that sends a pre-write
+// Reanchor=true BeforeSimulate request (AgentClient.BeforeSimulateReanchor).
+type beforeSimulateReanchorClient interface {
+	BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID, tcName string) (bool, error)
+}
+
+// BeforeSimulateReanchor delegates a pre-write clock re-anchor request to the
+// underlying instrumentation client, failing closed to (false, nil) when the
+// client does not support it.
+func (h *Hooks) BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID, tcName string) (bool, error) {
+	if rc, ok := h.instrumentation.(beforeSimulateReanchorClient); ok {
+		return rc.BeforeSimulateReanchor(ctx, timestamp, testSetID, tcName)
+	}
+	return false, nil
+}
+
+func (h *Hooks) afterSimulate(ctx context.Context, tcName, testSetID string, sendLag time.Duration) error {
+	if sendLag > 0 {
+		if lc, ok := h.instrumentation.(afterSimulateLagClient); ok {
+			return lc.AfterSimulateWithLag(ctx, tcName, testSetID, sendLag)
+		}
+	}
+	return h.instrumentation.AfterSimulate(ctx, tcName, testSetID)
+}
+
+// makeSendWindowTracker builds the GotConn callback and lag getter for one
+// simulated test case. freezeBegan must be captured immediately before
+// beforeSimulate so any stall inside BeforeSimulate, on the hook HTTP round
+// trip, or between BeforeSimulate and connection readiness is included.
+func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context), func() time.Duration) {
+	var (
+		mu          sync.Mutex
+		anchor      = freezeBegan
+		measuredLag time.Duration
+	)
+	isReal := provenswitch.On() && len(tc.Real) > 0
+	onGotConn := func(_ context.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		lag := time.Since(anchor)
+		if lag < 0 {
+			lag = 0
+		}
+		if h.beforeRequestWrite != nil && !isReal && at != nil && !at.IsZero() {
+			if newAnchor, ok := h.beforeRequestWrite(hookCtx, tc, at, testSetID, lag); ok && !newAnchor.IsZero() {
+				anchor = newAnchor
+				lag = time.Since(anchor)
+				if lag < 0 {
+					lag = 0
+				}
+			}
+		}
+		measuredLag = lag
+	}
+	getLag := func() time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return measuredLag
+	}
+	return onGotConn, getLag
 }
 
 // beforeSimulate runs the before-simulate hook, which puts the run's clock at
@@ -170,9 +257,11 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 	switch tc.Kind {
 	case models.HTTP:
+		freezeBegan := time.Now()
 		if err := h.beforeSimulate(hookCtx, tc, &tc.HTTPReq.Timestamp, testSetID); err != nil {
 			return nil, err
 		}
+		onGotConn, getSendLag := h.makeSendWindowTracker(hookCtx, tc, &tc.HTTPReq.Timestamp, testSetID, freezeBegan)
 
 		hostToUse := h.cfg.Test.Host
 		if hostToUse == "" {
@@ -210,6 +299,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			OnGotConn:           onGotConn,
 		}
 		if h.appAt != nil {
 			cfg.SentTo = func(target *url.URL, host, recordedHost string) { h.noteWhereSent(ctx, target, host, recordedHost) }
@@ -220,7 +310,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			h.logger.Debug("Simulating HTTP streaming request", zap.Any("Test case", tc.Name))
 			resp, err := pkg.SimulateHTTPStreaming(ctx, tc, testSetID, h.logger, cfg)
 
-			if afterErr := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); afterErr != nil {
+			if afterErr := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); afterErr != nil {
 				utils.LogError(h.logger, afterErr, "failed to call AfterSimulate hook")
 			}
 
@@ -233,16 +323,17 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		h.logger.Debug("Simulating HTTP request", zap.String("testcase", tc.Name), zap.Any("metadata", utils.URLLogMeta(string(tc.HTTPReq.Method), tc.HTTPReq.URL)))
 		resp, err := pkg.SimulateHTTP(ctx, tc, testSetID, h.logger, cfg)
 
-		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
+		if err := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); err != nil {
 			utils.LogError(h.logger, err, "failed to call AfterSimulate hook")
 		}
 
 		return resp, err
 	case models.GRPC_EXPORT:
-
+		freezeBegan := time.Now()
 		if err := h.beforeSimulate(hookCtx, tc, &tc.GrpcReq.Timestamp, testSetID); err != nil {
 			return nil, err
 		}
+		onGotConn, getSendLag := h.makeSendWindowTracker(hookCtx, tc, &tc.GrpcReq.Timestamp, testSetID, freezeBegan)
 
 		// The test case by its name and its method's path by its shape, as
 		// an HTTP test's request: the report names the method whole.
@@ -299,9 +390,10 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			OnGotConn:           onGotConn,
 		})
 
-		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
+		if err := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); err != nil {
 			utils.LogError(h.logger, err, "failed to call AfterSimulate hook")
 		}
 

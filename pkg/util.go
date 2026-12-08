@@ -388,6 +388,12 @@ type SimulationConfig struct {
 	// URL it is sent to, the Host it asks for, and the Host header its test
 	// was recorded with ("" when it has none).
 	SentTo func(target *url.URL, host, recordedHost string)
+	// OnGotConn, when non-nil, is called immediately before the request bytes
+	// are written to the connection: from httptrace.ClientTrace.GotConn for
+	// HTTP and HTTP streaming (in client.Do's goroutine, after dial and TLS
+	// handshake, for a new or reused connection alike), and immediately before
+	// opening the stream on the dialed connection for gRPC.
+	OnGotConn func(ctx context.Context)
 	// TLSConfig, when non-nil, is applied to the http.Transport used by
 	// the replay client. Lets callers pin a specific cert (e.g. for
 	// short-lived replay pods serving a self-signed cert) without
@@ -1283,6 +1289,21 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 	}))
 }
 
+// withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
+// goroutine right before the request is written to the connection. Any time
+// spent inside onGotConn is held out of the app's answer-stall watchdog.
+func withOnGotConn(req *http.Request, onGotConn func(context.Context)) *http.Request {
+	if onGotConn == nil {
+		return req
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			defer holdAnswerStall(req.Context())()
+			onGotConn(req.Context())
+		},
+	}))
+}
+
 // waitToReSend is the wait of a test request refused at addr on a context
 // EndsWithApp marked, until it may be sent again: until addr accepts a
 // connection, or, where the address may not be probed (AddressProbeAllowed),
@@ -1736,6 +1757,7 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	logger.Debug("Sending request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	prepared.Request = withOnGotConn(prepared.Request, cfg.OnGotConn)
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
@@ -1892,6 +1914,7 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	logger.Debug("Sending streaming request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	prepared.Request = withOnGotConn(prepared.Request, cfg.OnGotConn)
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()

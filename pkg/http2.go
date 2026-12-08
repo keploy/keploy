@@ -1259,6 +1259,12 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		answer.describe(path, grpcRequestSize(reqMsgs))
 	}
 
+	if cfg.OnGotConn != nil {
+		resume := holdAnswerStall(ctx)
+		cfg.OnGotConn(ctx)
+		resume()
+	}
+
 	// Create a new stream
 	stream, err := clientConn.NewStream(callCtx, &grpc.StreamDesc{
 		StreamName:    path,
