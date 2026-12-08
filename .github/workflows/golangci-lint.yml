@@ -2,7 +2,6 @@ name: golangci-lint
 on:
   push:
     branches:
-      - master
       - main
   pull_request:
 
@@ -90,6 +89,15 @@ jobs:
       - name: Check setup-java
         run: bash ./.github/workflows/test_workflow_scripts/check-setup-java.sh
 
+      # No workflow or action that fetches the private keploy/integrations
+      # module may save Go module/build/lint caches into Actions caches that
+      # fork PRs can restore (the check says how). Its cases first; needs no Go.
+      - name: Test the private-parser cache check
+        run: bash ./.github/workflows/test_workflow_scripts/check-private-parser-caches.tests.sh
+
+      - name: Check private-parser caches
+        run: bash ./.github/workflows/test_workflow_scripts/check-private-parser-caches.sh
+
       - name: Test setup-netty-jars cache, Retry-After backoff, and SHA-256 verification
         run: bash ./.github/actions/setup-netty-jars/fetch-netty-jars.tests.sh
 
@@ -107,15 +115,34 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: bash ./.github/workflows/test_workflow_scripts/golangci-new-from.sh
 
-      # On internal PRs and pushes to main, Add Private Parsers below runs
-      # setup-go with go-cache: true (restoring the ~542 MB GOMODCACHE+GOCACHE
-      # cache), so disable caching here to avoid restoring twice. On fork PRs
-      # (and non-main pushes) where Add Private Parsers is skipped, enable
-      # setup-go caching so golangci-lint does not start from a cold Go cache.
+      # Single source of truth for whether this run loads the private
+      # keploy/integrations parsers: internal PRs and pushes to main only.
+      # Keeping this in one step ensures setup-go caching, Add Private
+      # Parsers, SSH config, golangci-lint cache saving, and deprecated-dep
+      # checks can never drift apart.
+      - name: Determine whether to load private parsers
+        id: private_parsers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork || false }}
+          REF: ${{ github.ref }}
+        run: |
+          if { [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK" != "true" ]; } ||
+             { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; }; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # On internal PRs and pushes to main, Add Private Parsers below restores
+      # the public Go cache read-only (never saving after fetching private
+      # modules), so disable setup-go caching here too. On fork PRs (where
+      # Add Private Parsers is skipped), enable setup-go caching so
+      # golangci-lint does not start from a cold Go cache.
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: ${{ !((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+          cache: ${{ steps.private_parsers.outputs.enabled != 'true' }}
 
       - name: Check for direct import of keploy/integrations
         run: |
@@ -127,7 +154,7 @@ jobs:
           fi    
       
       - name: Add Private Parsers
-        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: ${{ steps.private_parsers.outputs.enabled == 'true' }}
         uses: ./.github/actions/setup-private-parsers
         with:
           ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
@@ -136,7 +163,7 @@ jobs:
           integration-ref: ${{ env.INTEGRATION_REF }}
 
       - name: Configure Git to use SSH
-        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: ${{ steps.private_parsers.outputs.enabled == 'true' }}
         run: git config --global url."git@github.com:".insteadOf "https://github.com/"
 
       - name: golangci-lint
@@ -180,6 +207,11 @@ jobs:
           # (e.g. run 47799345914 at 310 s). 20m gives ~4x headroom well
           # inside the job's 60m timeout-minutes ceiling.
           args: --timeout=20m ${{ steps.newfrom.outputs.flag }}
+          # Never save golangci-lint.cache from runs that loaded the private
+          # keploy/integrations parsers (would publish private package export
+          # facts into refs/heads/main where fork PRs restore it). Read-only
+          # restore remains active.
+          skip-save-cache: ${{ steps.private_parsers.outputs.enabled == 'true' }}
 
       - name: Check gofmt (diff with line numbers)
         run: |
@@ -191,7 +223,7 @@ jobs:
           fi
 
       - name: Check for Deprecated Dependencies
-        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: ${{ steps.private_parsers.outputs.enabled == 'true' }}
         env:
           GOPRIVATE: github.com/keploy/*
         run: |
