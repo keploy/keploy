@@ -925,3 +925,44 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
 }
+
+func TestConstructRequest_GraphQLBodyIsKept(t *testing.T) {
+	collection := `{
+		"method": "POST",
+		"url": "https://api.example.test/graphql",
+		"body": {
+			"mode": "graphql",
+			"graphql": {
+				"query": "query User($id: ID!) { user(id: $id) { name } }",
+				"variables": "{\n  \"id\": \"42\"\n}"
+			}
+		}
+	}`
+	var req PostmanRequest
+	require.NoError(t, json.Unmarshal([]byte(collection), &req))
+
+	got := constructRequest(&req, nil)
+
+	assert.JSONEq(t, `{"query":"query User($id: ID!) { user(id: $id) { name } }","variables":{"id":"42"}}`, got.Body)
+	assert.Equal(t, "application/json", got.Header["Content-Type"])
+}
+
+func TestConstructRequest_GraphQLBodyWithoutVariables(t *testing.T) {
+	req := &PostmanRequest{
+		Method: "POST",
+		URL:    "https://api.example.test/graphql",
+		Header: []map[string]interface{}{
+			{"key": "content-type", "value": "application/graphql+json"},
+		},
+		Body: PostmanRequestBody{
+			Mode:    "graphql",
+			GraphQL: &PostmanGraphQLBody{Query: "{ health }"},
+		},
+	}
+
+	got := constructRequest(req, nil)
+
+	assert.JSONEq(t, `{"query":"{ health }"}`, got.Body)
+	assert.Equal(t, "application/graphql+json", got.Header["content-type"])
+	assert.NotContains(t, got.Header, "Content-Type")
+}
