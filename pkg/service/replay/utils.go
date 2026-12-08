@@ -1844,6 +1844,21 @@ func timeWithUnits(duration time.Duration) string {
 	return fmt.Sprintf("%.2f hr", duration.Hours())
 }
 
+// subtractWait is the time the tests took: the elapsed time less the time
+// spent waiting for the application to be ready (--delay, or the health URL
+// poll), which is the user's wait and not test execution. A wait longer than
+// the elapsed time (a clock adjusted under the run, an over-counted wait)
+// reports zero rather than a negative time.
+func subtractWait(elapsed, waited time.Duration) time.Duration {
+	if waited <= 0 {
+		return elapsed
+	}
+	if waited >= elapsed {
+		return 0
+	}
+	return elapsed - waited
+}
+
 func getFailedTCs(results []models.TestResult) []string {
 	ids := make([]string, 0, len(results))
 	for _, r := range results {
