@@ -20,13 +20,13 @@ import (
 // so a test reads only what it sets, also in keploy's own CI.
 func clearRunEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"CI", InternalEnv, InvokerEnv} {
+	for _, k := range CIVariables() {
 		t.Setenv(k, "")
 	}
-	for _, p := range ciProviders {
-		t.Setenv(p.envVar, "")
-	}
 	for _, k := range ciRepoVars {
+		t.Setenv(k, "")
+	}
+	for _, k := range InternalVariables() {
 		t.Setenv(k, "")
 	}
 }
@@ -234,6 +234,7 @@ func TestSendEventMarksKeploysOwnRun(t *testing.T) {
 		{name: "KEPLOY_INTERNAL=1", env: map[string]string{InternalEnv: "1"}, version: "3.9.4", wantWhy: InternalWhyEnv},
 		{name: "a dev build", version: utils.DevVersion, wantWhy: InternalWhyDevBuild},
 		{name: "keploy's CI", env: map[string]string{"CI": "woodpecker", "CI_REPO": "keploy/integrations"}, version: "3.9.4", wantWhy: InternalWhyCIRepo, wantIsCI: true},
+		{name: "keploy's Woodpecker server host", env: map[string]string{"CI": "woodpecker", "CI_SYSTEM_HOST": "ci.keploy.com"}, version: "3.9.4", wantWhy: InternalWhyCIRepo, wantIsCI: true},
 		{name: "invoker=ci", env: map[string]string{InvokerEnv: "ci"}, version: "3.9.4", wantIsCI: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

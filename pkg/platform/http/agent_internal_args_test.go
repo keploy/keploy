@@ -29,6 +29,9 @@ func TestNativeAgentArgs_CarryKeploysOwnMark(t *testing.T) {
 		{name: "a customer's CI", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/shop"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range telemetry.CIVariables() {
+				t.Setenv(k, "")
+			}
 			for _, k := range telemetry.InternalVariables() {
 				t.Setenv(k, "")
 			}
