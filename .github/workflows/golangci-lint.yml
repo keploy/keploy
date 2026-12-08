@@ -107,10 +107,15 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: bash ./.github/workflows/test_workflow_scripts/golangci-new-from.sh
 
+      # On internal PRs and pushes to main, Add Private Parsers below runs
+      # setup-go with go-cache: true (restoring the ~542 MB GOMODCACHE+GOCACHE
+      # cache), so disable caching here to avoid restoring twice. On fork PRs
+      # (and non-main pushes) where Add Private Parsers is skipped, enable
+      # setup-go caching so golangci-lint does not start from a cold Go cache.
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: false
+          cache: ${{ !((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
 
       - name: Check for direct import of keploy/integrations
         run: |
@@ -168,7 +173,13 @@ jobs:
           # The flag from the step above has golangci-lint diff the checkout
           # with git: an issue on a line this event adds or changes fails.
           only-new-issues: false
-          args: --timeout=5m ${{ steps.newfrom.outputs.flag }}
+          # Passing runs with warm caches (setup-go ~542 MB + golangci-lint
+          # ~6 MB, both enabled by default) take 195-294 s on ubuntu-latest
+          # (8 recent passing runs: 195-294 s, up to 98% of the old 5m limit),
+          # causing slow runners to report "0 issues." and exit 4 on timeout
+          # (e.g. run 47799345914 at 310 s). 20m gives ~4x headroom well
+          # inside the job's 60m timeout-minutes ceiling.
+          args: --timeout=20m ${{ steps.newfrom.outputs.flag }}
 
       - name: Check gofmt (diff with line numbers)
         run: |
