@@ -179,14 +179,17 @@ type Receipt struct {
 	// (models.UnmatchedCall.Background with no Answer: the application's
 	// own work, which counts against no test) that no test's evidence lists
 	// (models.ScopeEvidence.Background): those made outside every test's
-	// window, and those keploy decided only after the test whose window
-	// they were made in ended. One a keploy.yml kind: background rule
-	// classified, with no recording of it, names that rule
-	// (models.UnmatchedCall.BackgroundRule). Each is as evidence keeps a
-	// miss, with the process that made it. They fail nothing, and
-	// UnchargedMisses, which holds only misses that count, never lists
-	// them. nil for none, when the misses were not read, and with the
-	// switch off.
+	// window, those keploy decided only after the test whose window they
+	// were made in ended, and those of a test whose evidence was not read.
+	// One a keploy.yml kind: background rule classified, with no recording
+	// of it, names that rule (models.UnmatchedCall.BackgroundRule). Each
+	// call is listed once, the first time it was made, as evidence keeps a
+	// miss, with the process that made it and how many times the run made
+	// it (UnchargedMiss.Count): background work repeats (a poller, a
+	// timer), and a run's receipt must stay readable (ReceiptBytes). They
+	// fail nothing, and UnchargedMisses, which holds only misses that
+	// count, never lists them. nil for none, when the misses were not
+	// read, and with the switch off.
 	BackgroundMisses []UnchargedMiss `yaml:"backgroundMisses,omitempty" json:"backgroundMisses,omitempty"`
 	// RequiredNotMade are, under the proven switch, the series declared rules
 	// placed in the worker scope (models.MockEntry.Series) that were due in
@@ -221,13 +224,19 @@ type Receipt struct {
 	CallCaptureUnread     string `yaml:"callCaptureUnread,omitempty" json:"callCaptureUnread,omitempty"`
 }
 
-// UnchargedMiss is a call no recorded mock answered that no test was charged
-// with (Receipt.UnchargedMisses), and the process that made it.
+// UnchargedMiss is a call no recorded mock answered that the receipt lists
+// apart from every test (Receipt.UnchargedMisses, a miss that counts against
+// a test that none was charged with; Receipt.BackgroundMisses, a background
+// miss no test's evidence lists), and the process that made it.
 type UnchargedMiss struct {
 	models.UnmatchedCall `yaml:",inline"`
 	// Process is the process that made the call, as the agent saw it then;
 	// nil when it named none.
 	Process *MissProcess `yaml:"process,omitempty" json:"process,omitempty"`
+	// Count is, on a background miss (Receipt.BackgroundMisses), how many
+	// times the run made the call, this entry being the first; 0 on an
+	// entry of UnchargedMisses, each of which is one call.
+	Count int `yaml:"count,omitempty" json:"count,omitempty"`
 }
 
 // MissProcess names the process that made a call: its pid, its comm and its
@@ -258,35 +267,75 @@ func unchargedMisses(misses []models.UnmatchedCall) []UnchargedMiss {
 	})
 }
 
-// backgroundMisses is, of misses, the background misses no test was charged
-// with that no test of tests lists in its evidence (Receipt.
-// BackgroundMisses), each as evidence keeps a miss, with its process. A test
-// lists the background misses of its own window, as evidence keeps them, so
-// a miss is told from those by the call it names and when it missed.
+// backgroundMisses is, of misses, the background misses no test of tests
+// lists in its evidence (Receipt.BackgroundMisses), each call once with how
+// many times the run made it (backgroundCalls). A test lists the background
+// misses of its own window, so each copy a test's evidence holds takes one
+// miss of its identity (missIdentityOf) off the receipt's list: a count, not
+// a set, so two misses of one identity, one in a test's evidence and one in
+// none, leave the second on the list. A background miss counts against no
+// test, so no test is charged with one (models.UnmatchedCall.ChargedTo).
 func backgroundMisses(misses []models.UnmatchedCall, tests []TestReceipt) []UnchargedMiss {
-	listed := map[backgroundMissKey]bool{}
+	listed := map[missIdentity]int{}
 	for _, t := range tests {
 		if t.Evidence == nil {
 			continue
 		}
 		for _, m := range t.Evidence.Background {
-			listed[backgroundMissKeyOf(m)] = true
+			listed[missIdentityOf(m)]++
 		}
 	}
-	return receiptMisses(misses, func(m models.UnmatchedCall) bool {
-		return m.ChargedTo == "" && m.Background && m.Answer == "" && !listed[backgroundMissKeyOf(m.Sanitized())]
-	})
+	return backgroundCalls(receiptMisses(misses, func(m models.UnmatchedCall) bool {
+		if !m.Background || m.Answer != "" {
+			return false
+		}
+		if k := missIdentityOf(m); listed[k] > 0 {
+			listed[k]--
+			return false
+		}
+		return true
+	}))
 }
 
-// backgroundMissKey is a miss as evidence keeps it, by the call it names and
-// when it missed (backgroundMisses).
-type backgroundMissKey struct {
-	at                                 int64
-	protocol, call, destination, phase string
+// backgroundCall is a background miss's call as the receipt lists it once
+// (backgroundCalls): what it named, where it went, how far the match got,
+// the rule that classified it and its closest recording.
+type backgroundCall struct {
+	protocol, call, destination, phase, rule, closest string
 }
 
-func backgroundMissKeyOf(m models.UnmatchedCall) backgroundMissKey {
-	return backgroundMissKey{at: m.At.UnixNano(), protocol: m.Protocol, call: m.ActualSummary, destination: m.Destination, phase: m.MatchPhase}
+// backgroundCalls is misses with each call (backgroundCall) kept once, the
+// first time it was made, with how many times it was made
+// (UnchargedMiss.Count), in the order first made.
+func backgroundCalls(misses []UnchargedMiss) []UnchargedMiss {
+	var out []UnchargedMiss
+	at := map[backgroundCall]int{}
+	for _, m := range misses {
+		k := backgroundCall{m.Protocol, m.ActualSummary, m.Destination, m.MatchPhase, m.BackgroundRule, m.ClosestMock}
+		if i, ok := at[k]; ok {
+			out[i].Count++
+			continue
+		}
+		at[k] = len(out)
+		m.Count = 1
+		out = append(out, m)
+	}
+	return out
+}
+
+// missIdentity is a miss's identity across the copies keploy keeps of it:
+// when it missed, its protocol and its closest recording, which every copy
+// keeps as it is (models.UnmatchedCall.Sanitized, Charged). A copy's call is
+// no part of it: the agent's evidence copy is shaped once and a copy the
+// CLI shapes again can differ (a SQL statement cut at its bound shapes
+// again shorter).
+type missIdentity struct {
+	at                int64
+	protocol, closest string
+}
+
+func missIdentityOf(m models.UnmatchedCall) missIdentity {
+	return missIdentity{m.At.UnixNano(), m.Protocol, m.ClosestMock}
 }
 
 // receiptMisses is, of misses, those keep keeps, each as evidence keeps a

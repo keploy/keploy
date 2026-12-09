@@ -3461,19 +3461,15 @@ func withRecordedIn(tests []TestReceipt, owners map[string][]string, windows []m
 // the one made at the same moment, of the same protocol and closest mock. ""
 // when none of misses, or more than one, is so.
 func missTagOf(misses []models.UnmatchedCall) func(models.UnmatchedCall) string {
-	type key struct {
-		at                int64
-		protocol, closest string
-	}
-	tags := map[key]string{}
-	count := map[key]int{}
+	tags := map[missIdentity]string{}
+	count := map[missIdentity]int{}
 	for _, m := range misses {
-		k := key{m.At.UnixNano(), m.Protocol, m.ClosestMock}
+		k := missIdentityOf(m)
 		tags[k] = m.PathTag
 		count[k]++
 	}
 	return func(c models.UnmatchedCall) string {
-		k := key{c.At.UnixNano(), c.Protocol, c.ClosestMock}
+		k := missIdentityOf(c)
 		if count[k] != 1 {
 			return ""
 		}

@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -58,5 +59,60 @@ func TestBackgroundMissesListsThoseNoTestLists(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("the receipt's file holds\n%s\nwant %q", raw, want)
 		}
+	}
+}
+
+// A test's evidence holds the agent's copy of a background miss
+// (models.UnmatchedCall.Sanitized), and the run's misses hold the copy the
+// agent charged (Charged), which the receipt shapes again. A long SQL
+// statement shapes again shorter once its shape was cut, so the receipt tells
+// the two copies apart by the miss's identity (missIdentityOf), never by its
+// shaped call: the test's own background miss is not listed again
+// (enterprise#3702). Mutation: key the miss by its shaped call.
+func TestBackgroundMissesMatchesAShapedAgainSQLCallsEvidence(t *testing.T) {
+	cols := make([]string, 11)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("`column_%02d`", i)
+	}
+	m := models.UnmatchedCall{
+		Protocol: "MySQL", ActualSummary: "SELECT " + strings.Join(cols, ", ") + " FROM `users` WHERE `id` = 7", Destination: "db:3306",
+		MatchPhase: models.MatchPhaseNoMocks, ClosestMock: "mock-2", At: time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC),
+		Kind: models.MissInTest, Background: true, BackgroundRule: "warm-cache",
+	}
+	if once, again := m.Sanitized().ActualSummary, m.Charged().Sanitized().ActualSummary; once == again {
+		t.Fatalf("premise: the statement's shape is the same shaped again (%q), so this test checks nothing", once)
+	}
+	tests := []TestReceipt{{Name: "o::TestA", Evidence: &models.ScopeEvidence{Background: []models.UnmatchedCall{m.Sanitized()}}}}
+	if got := backgroundMisses([]models.UnmatchedCall{m.Charged()}, tests); len(got) != 0 {
+		t.Fatalf("backgroundMisses = %+v, want none: o::TestA's evidence lists the call", got)
+	}
+}
+
+// Background work repeats (a poller, a timer), so the receipt lists each call
+// once, the first time it was made, with how many times the run made it
+// (UnchargedMiss.Count), and stays readable however long the run. Two misses
+// of one identity, one a test's evidence lists and one no test's does, leave
+// the second listed: the evidence takes one miss each off the list, not every
+// miss of its identity (enterprise#3702). Mutations: list each repeat, or
+// count the evidence's identities as a set.
+func TestBackgroundMissesListsEachCallOnceWithItsCount(t *testing.T) {
+	at := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	poll := func(sec int) models.UnmatchedCall {
+		return models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /bg/refresh", Destination: "127.0.0.1:18094",
+			MatchPhase: models.MatchPhaseNoMocks, At: at.Add(time.Duration(sec) * time.Second), Kind: models.MissOutsideTest,
+			Background: true, BackgroundRule: "cache-refresh", Source: &models.Origin{PID: 42, Comm: "calls.test", Cmdline: "calls.test -test.run x"}}
+	}
+	other := poll(9)
+	other.ActualSummary = "GET /bg/warm"
+	got := backgroundMisses([]models.UnmatchedCall{poll(1), poll(2), other, poll(3)}, nil)
+	if len(got) != 2 || got[0].ActualSummary != "GET /bg/refresh" || got[0].Count != 3 || !got[0].At.Equal(at.Add(time.Second)) ||
+		got[0].Process == nil || got[0].Process.Comm != "calls.test" || got[1].ActualSummary != "GET /bg/warm" || got[1].Count != 1 {
+		t.Fatalf("backgroundMisses = %+v, want GET /bg/refresh once (first at +1s, count 3, its process) then GET /bg/warm once", got)
+	}
+
+	same := poll(5)
+	tests := []TestReceipt{{Name: "o::TestA", Evidence: &models.ScopeEvidence{Background: []models.UnmatchedCall{same.Sanitized()}}}}
+	if got := backgroundMisses([]models.UnmatchedCall{same.Charged(), same.Charged()}, tests); len(got) != 1 || got[0].Count != 1 {
+		t.Fatalf("backgroundMisses = %+v, want the one miss of that instant no test's evidence lists", got)
 	}
 }
