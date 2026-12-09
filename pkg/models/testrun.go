@@ -778,7 +778,8 @@ type UnmatchedCall struct {
 	// last), one that repeats a spent recording of the set's background
 	// (WindowOf), and every call without the switch. keploy mock's receipt
 	// lists those of them that count against a test
-	// (Receipt.UnchargedMisses).
+	// (Receipt.UnchargedMisses), and the background misses no test's
+	// evidence lists (Receipt.BackgroundMisses).
 	ChargedTo string `json:"charged_to,omitempty" yaml:"charged_to,omitempty"`
 	// WindowOf names, under the proven switch, the test whose window a call
 	// was made in when keploy charged it to no test because it repeats a

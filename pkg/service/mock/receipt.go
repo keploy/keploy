@@ -175,6 +175,17 @@ type Receipt struct {
 	// the app sent), with the process that made it. nil when the misses
 	// were not read, and with the switch off.
 	UnchargedMisses []UnchargedMiss `yaml:"unchargedMisses,omitempty" json:"unchargedMisses,omitempty"`
+	// BackgroundMisses are, under the proven switch, the background misses
+	// (models.UnmatchedCall.Background with no Answer: the application's
+	// own work, which counts against no test) that no test's evidence lists
+	// (models.ScopeEvidence.Background): those made outside every test's
+	// window. One a keploy.yml kind: background rule classified, with no
+	// recording of it, names that rule (models.UnmatchedCall.
+	// BackgroundRule). Each is as evidence keeps a miss, with the process
+	// that made it. They fail nothing, and UnchargedMisses, which holds
+	// only misses that count, never lists them. nil for none, when the
+	// misses were not read, and with the switch off.
+	BackgroundMisses []UnchargedMiss `yaml:"backgroundMisses,omitempty" json:"backgroundMisses,omitempty"`
 	// RequiredNotMade are, under the proven switch, the series declared rules
 	// placed in the worker scope (models.MockEntry.Series) that were due in
 	// the run and that it never answered: keploy requires each once per run
@@ -237,14 +248,53 @@ type MissProcess struct {
 
 // unchargedMisses is, of misses, those that count against a test
 // (models.UnmatchedCall.CountsAgainstTest, what MissedData counts) and that
-// no test was charged with, each as evidence keeps a miss, with its process.
-// The calls a test's end charged come from the agent already kept so; the
-// rest, read from the proxy at the run's end, carry the call's values, which
-// the receipt never holds.
+// no test was charged with, each as evidence keeps a miss, with its process
+// (receiptMisses).
 func unchargedMisses(misses []models.UnmatchedCall) []UnchargedMiss {
+	return receiptMisses(misses, func(m models.UnmatchedCall) bool {
+		return m.ChargedTo == "" && m.CountsAgainstTest()
+	})
+}
+
+// backgroundMisses is, of misses, the background misses no test was charged
+// with that no test of tests lists in its evidence (Receipt.
+// BackgroundMisses), each as evidence keeps a miss, with its process. A test
+// lists the background misses of its own window, as evidence keeps them, so
+// a miss is told from those by the call it names and when it missed.
+func backgroundMisses(misses []models.UnmatchedCall, tests []TestReceipt) []UnchargedMiss {
+	listed := map[backgroundMissKey]bool{}
+	for _, t := range tests {
+		if t.Evidence == nil {
+			continue
+		}
+		for _, m := range t.Evidence.Background {
+			listed[backgroundMissKeyOf(m)] = true
+		}
+	}
+	return receiptMisses(misses, func(m models.UnmatchedCall) bool {
+		return m.ChargedTo == "" && m.Background && m.Answer == "" && !listed[backgroundMissKeyOf(m.Sanitized())]
+	})
+}
+
+// backgroundMissKey is a miss as evidence keeps it, by the call it names and
+// when it missed (backgroundMisses).
+type backgroundMissKey struct {
+	at                                 int64
+	protocol, call, destination, phase string
+}
+
+func backgroundMissKeyOf(m models.UnmatchedCall) backgroundMissKey {
+	return backgroundMissKey{at: m.At.UnixNano(), protocol: m.Protocol, call: m.ActualSummary, destination: m.Destination, phase: m.MatchPhase}
+}
+
+// receiptMisses is, of misses, those keep keeps, each as evidence keeps a
+// miss, with its process. The calls a test's end charged come from the
+// agent already kept so; the rest, read from the proxy at the run's end,
+// carry the call's values, which the receipt never holds.
+func receiptMisses(misses []models.UnmatchedCall, keep func(models.UnmatchedCall) bool) []UnchargedMiss {
 	var out []UnchargedMiss
 	for _, m := range misses {
-		if m.ChargedTo != "" || !m.CountsAgainstTest() {
+		if !keep(m) {
 			continue
 		}
 		u := UnchargedMiss{UnmatchedCall: m.Sanitized()}
