@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
@@ -201,6 +202,27 @@ func TestSimulateGRPC_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the gRPC server handler receives the RPC")
 }
 
+// advanceAnswerStallClock drives clk past grace while OnGotConn runs. With
+// holdAnswerStall active the watch ignores every tick and re-arms; without it
+// the watch cuts the exchange on the first advance and cancels ctx.
+func advanceAnswerStallClock(t *testing.T, ctx context.Context, clk *stall.ManualClock, grace time.Duration) {
+	t.Helper()
+	waitArmedOrDone := func(limit time.Duration) bool {
+		deadline := time.Now().Add(limit)
+		for clk.Pending() == 0 && ctx.Err() == nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		return clk.Pending() > 0
+	}
+	require.True(t, waitArmedOrDone(10*time.Second), "answer stall watch never armed on ManualClock")
+	for i := 0; i < 3; i++ {
+		clk.Advance(2 * grace)
+		if !waitArmedOrDone(2 * time.Second) {
+			return
+		}
+	}
+}
+
 func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 
@@ -221,15 +243,17 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 	}()
 	t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
 
+	clk := &stall.ManualClock{}
+	const grace = time.Second
 	var gotConnCalls atomic.Int32
 	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
 	resp, err := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		Unbounded:  true,
-		StallGrace: 120 * time.Millisecond,
-		OnGotConn: func(_ context.Context) {
+		StallGrace: grace,
+		StallClock: clk,
+		OnGotConn: func(ctx context.Context) {
 			gotConnCalls.Add(1)
-			// Exceed StallGrace so any missing answerWatch bind/hold trips ErrAnswerStalled.
-			time.Sleep(300 * time.Millisecond)
+			advanceAnswerStallClock(t, ctx, clk, grace)
 		},
 	})
 	require.NoError(t, err, "OnGotConn wait must not accrue against answer stall grace")
@@ -258,14 +282,17 @@ func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
 		},
 	}
 
+	clk := &stall.ManualClock{}
+	const grace = time.Second
 	var calls atomic.Int32
 	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		Unbounded:     true,
-		StallGrace:    120 * time.Millisecond,
+		StallGrace:    grace,
+		StallClock:    clk,
 		TargetFromURL: true,
-		OnGotConn: func(_ context.Context) {
+		OnGotConn: func(ctx context.Context) {
 			calls.Add(1)
-			time.Sleep(300 * time.Millisecond)
+			advanceAnswerStallClock(t, ctx, clk, grace)
 		},
 	})
 	require.NoError(t, err, "OnGotConn time must not accrue against answer stall grace")

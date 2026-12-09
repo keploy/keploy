@@ -158,23 +158,32 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			require.GreaterOrEqual(t, instZero.afterLags[0], 100*time.Millisecond, "zero anchor must preserve original lag origin")
 			require.Less(t, instZero.afterLags[0], 10*time.Second, "zero anchor must not replace lag origin with time.Time{}")
 
-			// 3. Under KEPLOY_PROVEN=1, mock.real test cases must NOT invoke BeforeRequestWrite.
+			// 3. mock.real test cases skip send-window tracking only under
+			//    KEPLOY_PROVEN=1; when proven mode is unset, mock.real is
+			//    ignored and the test runs on the frozen clock, so
+			//    BeforeRequestWrite and send-window lag reporting stay active.
+			hookCalled.Store(0)
+			inst3 := &sendWindowTestInst{beforeDelay: 60 * time.Millisecond}
+			h3 := newHooks(zap.NewNop(), cfg, inst3, true)
+			h3.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
+				hookCalled.Add(1)
+				return time.Now(), false
+			})
+			realTC := *tc
+			realTC.Real = []string{"db:5432"}
+			_, err = h3.SimulateRequest(context.Background(), &realTC, "test-set-3")
+			require.NoError(t, err)
 			if proven == "1" {
-				hookCalled.Store(0)
-				inst3 := &sendWindowTestInst{beforeDelay: 60 * time.Millisecond}
-				h3 := newHooks(zap.NewNop(), cfg, inst3, true)
-				h3.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
-					hookCalled.Add(1)
-					return time.Now(), true
-				})
-				realTC := *tc
-				realTC.Real = []string{"db:5432"}
-				_, err = h3.SimulateRequest(context.Background(), &realTC, "test-set-3")
-				require.NoError(t, err)
-				require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook")
+				require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook under proven mode")
 				require.Equal(t, 1, inst3.realCalls)
-				require.Empty(t, inst3.afterLags, "mock.real case must not report send-window lag")
-				require.Equal(t, 1, inst3.afterPlain, "mock.real case must call plain AfterSimulate")
+				require.Empty(t, inst3.afterLags, "mock.real case must not report send-window lag under proven mode")
+				require.Equal(t, 1, inst3.afterPlain, "mock.real case must call plain AfterSimulate under proven mode")
+			} else {
+				require.Equal(t, int32(1), hookCalled.Load(), "mock.real case must still trigger clock reanchor hook when proven mode is unset")
+				require.Equal(t, 0, inst3.realCalls, "mock.real case must not call BeforeSimulateReal when proven mode is unset")
+				require.Len(t, inst3.afterLags, 1, "mock.real case must report send-window lag when proven mode is unset")
+				require.GreaterOrEqual(t, inst3.afterLags[0], 50*time.Millisecond, "mock.real case lag must capture BeforeSimulate stall when proven mode is unset")
+				require.Equal(t, 0, inst3.afterPlain, "mock.real case must report lag via AfterSimulateWithLag when proven mode is unset")
 			}
 		})
 	}

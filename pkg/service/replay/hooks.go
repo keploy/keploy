@@ -58,7 +58,8 @@ type Hooks struct {
 type BeforeRequestWriteHook func(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string, sinceFreeze time.Duration) (reanchoredAt time.Time, ok bool)
 
 // SetBeforeRequestWrite installs a hook invoked immediately before each
-// simulated request is written to the application connection.
+// simulated request is written to the application connection. Call before
+// SimulateRequest.
 func (h *Hooks) SetBeforeRequestWrite(fn BeforeRequestWriteHook) {
 	h.beforeRequestWrite = fn
 }
