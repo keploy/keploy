@@ -38,14 +38,15 @@ type mockService struct {
 	servedAnnouncedMu sync.Mutex
 	servedAnnounced   map[string]struct{}
 
-	logger          *zap.Logger
-	instrumentation Instrumentation
-	mockDB          MockDB
-	mappingDB       MappingDB // may be nil (suite-level only)
-	testDB          TestDB    // set only for --record-requests
-	store           Store
-	hooks           record.RecordHooks // reused so enterprise obfuscation/encryption applies on record
-	config          *config.Config
+	logger             *zap.Logger
+	instrumentation    Instrumentation
+	mockDB             MockDB
+	mappingDB          MappingDB // may be nil (suite-level only)
+	testDB             TestDB    // set only for --record-requests
+	store              Store
+	hooks              record.RecordHooks // reused so enterprise obfuscation/encryption applies on record
+	mockPayloadMutator func(context.Context, *models.Mock) error
+	config             *config.Config
 	// userCommand is the test command exactly as the user gave it. A build
 	// that instruments natively rewrites config.Command after construction --
 	// on macOS it becomes `DYLD_INSERT_LIBRARIES='/tmp/keploy-native-<pid>/…'
@@ -169,6 +170,13 @@ func (m *mockService) SetRecordHooks(hooks record.RecordHooks) {
 	if hooks != nil {
 		m.hooks = hooks
 	}
+}
+
+// SetMockPayloadMutator installs an optional in-memory hook invoked on each
+// agent-bound mock immediately before StoreMocks during Replay (for example,
+// enterprise replay transforms). Passing nil clears the mutator.
+func (m *mockService) SetMockPayloadMutator(fn func(context.Context, *models.Mock) error) {
+	m.mockPayloadMutator = fn
 }
 
 // setName returns the configured mock-set name, defaulting to "default".

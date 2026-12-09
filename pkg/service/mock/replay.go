@@ -363,6 +363,10 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			zap.String("mock-set", name),
 			zap.String("next_step", "record it first with: keploy mock record -c <the same test command> --name "+name))
 	}
+	if err := m.mutateMockPayloads(ctx, filtered, unfiltered); err != nil {
+		utils.LogError(m.logger, err, "failed to mutate mock payloads before replay", zap.String("mock-set", name))
+		return err
+	}
 	if err := m.instrumentation.StoreMocks(ctx, filtered, unfiltered); err != nil {
 		utils.LogError(m.logger, err, "failed to store mocks on the agent")
 		return err
@@ -1289,6 +1293,31 @@ func (m *mockService) statefulMocksDisabled() bool {
 		return false
 	}
 	return true
+}
+
+// mutateMockPayloads applies the optional mockPayloadMutator to each unique
+// non-nil mock in filtered and unfiltered before StoreMocks pushes them to
+// the agent. On-disk mocks.yaml is never modified.
+func (m *mockService) mutateMockPayloads(ctx context.Context, filtered, unfiltered []*models.Mock) error {
+	if m.mockPayloadMutator == nil {
+		return nil
+	}
+	seen := make(map[*models.Mock]struct{}, len(filtered)+len(unfiltered))
+	for _, pool := range [][]*models.Mock{filtered, unfiltered} {
+		for _, mk := range pool {
+			if mk == nil {
+				continue
+			}
+			if _, dup := seen[mk]; dup {
+				continue
+			}
+			seen[mk] = struct{}{}
+			if err := m.mockPayloadMutator(ctx, mk); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // loadMocks reads the mock set's per-test and session pools over the widest
