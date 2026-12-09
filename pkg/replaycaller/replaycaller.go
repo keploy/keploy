@@ -223,17 +223,26 @@ func ReadLine(r *bufio.Reader) ([]byte, error) {
 // stopped answering.
 const ackWait = 30 * time.Second
 
+// DialOptions are Dial's optional settings.
+type DialOptions struct {
+	// Remote is what the connection's RemoteAddr says: the address the
+	// replayer would have dialed directly (the test's target, as its
+	// transport resolved it), so that what the replayer keys by peer address
+	// (the TLS addresses that already shook hands, whether the peer is the
+	// loopback, the gRPC fallback's redial address) names the same address
+	// for a test sent through the agent as for one sent to the application.
+	// Nil: h.Dst, the application's end as the agent dials it.
+	Remote net.Addr
+}
+
 // Dial connects to the agent's API at via, sends h's line, and waits for the
 // agent's answer: the connection, its bytes the application's from here, once
 // the agent reached the application. A refusal is returned as the refusal a
 // direct dial of the application would have been (it wraps
 // syscall.ECONNREFUSED, as a refused connect does), so the replayer's
 // re-send of a refused request is unchanged. The connection's RemoteAddr is
-// h.Dst, the application's end as the agent dialed it, not the agent's
-// address, so what the replayer keys by peer address (the TLS addresses that
-// already shook hands, whether the peer is the loopback) reads the
-// application's.
-func Dial(ctx context.Context, via string, h Header) (net.Conn, error) {
+// o.Remote (h.Dst when nil), never the agent's address.
+func Dial(ctx context.Context, via string, h Header, o DialOptions) (net.Conn, error) {
 	line, err := Format(h)
 	if err != nil {
 		return nil, err
@@ -262,10 +271,14 @@ func Dial(ctx context.Context, via string, h Header) (net.Conn, error) {
 		return nil, fmt.Errorf("keploy's agent at %s did not answer the replayed call's PROXY line: %w", via, err)
 	}
 	dst := net.TCPAddrFromAddrPort(h.Dst)
+	var remote net.Addr = dst
+	if o.Remote != nil {
+		remote = o.Remote
+	}
 	switch ack {
 	case AckOK:
 		_ = c.SetDeadline(time.Time{})
-		return &Conn{Conn: c, remote: dst}, nil
+		return &Conn{Conn: c, remote: remote}, nil
 	case AckRefused:
 		_ = c.Close()
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: dst, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
@@ -288,14 +301,15 @@ func exchange(c net.Conn, line []byte) (byte, error) {
 }
 
 // Conn is a connection Dial made through the agent: its bytes are the
-// application's, and its RemoteAddr is the application's end as the agent
-// dialed it (Header.Dst).
+// application's, and its RemoteAddr is DialOptions.Remote, or the
+// application's end as the agent dialed it (Header.Dst).
 type Conn struct {
 	net.Conn
 	remote net.Addr
 }
 
-// RemoteAddr is the application's end of the connection the agent made.
+// RemoteAddr is DialOptions.Remote, or the application's end as the agent
+// dialed it.
 func (c *Conn) RemoteAddr() net.Addr { return c.remote }
 
 // CloseWrite half-closes the connection to the agent, which half-closes its

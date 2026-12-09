@@ -69,7 +69,15 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 		return nil
 	}
 	via, h := cfg.ReplayCallerVia, replaycaller.For(caller, appPort)
-	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return replaycaller.Dial(ctx, via, h)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// The connection names the address the test was sent to as its peer,
+		// as a direct dial's would (replaycaller.DialOptions.Remote): resolved
+		// as the transport would resolve it, the agent's line naming the
+		// app's own port in its own network namespace instead.
+		var remote net.Addr
+		if ra, err := net.ResolveTCPAddr(network, addr); err == nil {
+			remote = ra
+		}
+		return replaycaller.Dial(ctx, via, h, replaycaller.DialOptions{Remote: remote})
 	}
 }

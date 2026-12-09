@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -81,6 +82,7 @@ func TestTheClientSendsReplayedCallsThroughAnAgentThatSaysItForwardsThem(t *test
 // test; an agent at a new address (one the run started again elsewhere) is
 // asked anew.
 func TestTheClientAsksAgainUntilItHasAnAnswerAndAnewForANewAgent(t *testing.T) {
+	defer httpclient.SetReplayCallersRetryAfter(0)()
 	var status atomic.Int32
 	status.Store(http.StatusServiceUnavailable)
 	srv, asks := healthAgent(t, models.CapabilityReplayCaller, &status)
@@ -113,5 +115,31 @@ func TestTheClientSendsNothingThroughAnAgentItHasNoAddressFor(t *testing.T) {
 		if got := newClient(t, uri).ReplayCallerVia(context.Background()); got != "" {
 			t.Fatalf("ReplayCallerVia with agent URI %q = %q", uri, got)
 		}
+	}
+}
+
+// A failed ask is not repeated for the same agent within
+// replayCallersRetryAfter: an agent whose health check does not answer
+// delays one test in that time, not each.
+func TestAFailedAskIsNotRepeatedAtOnce(t *testing.T) {
+	defer httpclient.SetReplayCallersRetryAfter(time.Hour)()
+	var status atomic.Int32
+	status.Store(http.StatusServiceUnavailable)
+	srv, asks := healthAgent(t, models.CapabilityReplayCaller, &status)
+	cfg := &config.Config{Agent: config.Agent{SetupOptions: models.SetupOptions{AgentURI: srv.URL + "/agent"}}}
+	c := httpclient.New(zap.NewNop(), nil, cfg)
+	for i := 0; i < 3; i++ {
+		if got := c.ReplayCallerVia(context.Background()); got != "" {
+			t.Fatalf("an agent that did not answer 200 was taken to forward: %q", got)
+		}
+	}
+	if asks.Load() != 1 {
+		t.Fatalf("asked %d times, want once: a failed ask is not repeated within replayCallersRetryAfter", asks.Load())
+	}
+	// Another address is asked at once.
+	other, otherAsks := healthAgent(t, models.CapabilityReplayCaller, nil)
+	cfg.SetAgentURI(other.URL + "/agent")
+	if got := c.ReplayCallerVia(context.Background()); got != other.Listener.Addr().String() || otherAsks.Load() != 1 {
+		t.Fatalf("the agent at a new address: via %q, asked %d times, want it asked once and sent through", got, otherAsks.Load())
 	}
 }

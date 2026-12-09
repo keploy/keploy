@@ -203,7 +203,7 @@ func TestAReplayedTestCaseThroughTheAgentsServerShowsTheAppItsCaller(t *testing.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err = replaycaller.Dial(dctx, via, replaycaller.For(caller, appPort))
+		conn, err = replaycaller.Dial(dctx, via, replaycaller.For(caller, appPort), replaycaller.DialOptions{})
 		dcancel()
 		if err == nil {
 			break

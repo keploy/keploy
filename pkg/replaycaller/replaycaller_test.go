@@ -168,7 +168,7 @@ func fakeAgent(t *testing.T, ack byte, close bool) (string, <-chan string) {
 func TestDialSendsTheLineAndHandsBackTheAppsConnection(t *testing.T) {
 	via, lines := fakeAgent(t, AckOK, false)
 	h := For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080)
-	c, err := Dial(context.Background(), via, h)
+	c, err := Dial(context.Background(), via, h, DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestDialTurnsTheAgentsAnswerIntoTheDialsOutcome(t *testing.T) {
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			via, _ := fakeAgent(t, r.ack, r.close)
-			c, err := Dial(context.Background(), via, For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080))
+			c, err := Dial(context.Background(), via, For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080), DialOptions{})
 			if err == nil {
 				_ = c.Close()
 				t.Fatal("Dial succeeded")
@@ -237,10 +237,28 @@ func TestDialEndsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	began := time.Now()
-	if _, err := Dial(ctx, ln.Addr().String(), For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080)); err == nil {
+	if _, err := Dial(ctx, ln.Addr().String(), For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080), DialOptions{}); err == nil {
 		t.Fatal("Dial succeeded with no answer")
 	}
 	if took := time.Since(began); took > 3*time.Second {
 		t.Fatalf("Dial took %v past its context", took)
+	}
+}
+
+// DialOptions.Remote is what the connection says its peer is: the address
+// the replayer would have dialed, not the application's end in the line.
+func TestDialNamesTheGivenRemoteAsItsPeer(t *testing.T) {
+	via, lines := fakeAgent(t, AckOK, false)
+	remote := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 32768}
+	c, err := Dial(context.Background(), via, For(netip.MustParseAddrPort("10.0.0.7:4000"), 8443), DialOptions{Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if got := <-lines; got != "PROXY TCP4 10.0.0.7 127.0.0.1 4000 8443\r\n" {
+		t.Fatalf("the agent read %q, want the application's own port in the line", got)
+	}
+	if got := c.RemoteAddr().String(); got != "127.0.0.1:32768" {
+		t.Fatalf("RemoteAddr = %s, want the given remote 127.0.0.1:32768", got)
 	}
 }

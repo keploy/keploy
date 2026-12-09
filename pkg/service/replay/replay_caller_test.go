@@ -152,7 +152,15 @@ func TestTheReplaySendsATestThroughTheAgentOnlyWhereItsInstrumentationSays(t *te
 	based := newHooks(zap.NewNop(), cfg, router, false)
 	based.appAt = u
 	asked := router.asked
-	if via := based.replayCallerVia(context.Background()); via != "" || router.asked != asked {
+	withCaller := &models.TestCase{ClientAddr: "10.0.0.7:4000"}
+	if via := based.replayCallerVia(context.Background(), withCaller); via != "" || router.asked != asked {
 		t.Fatalf("a run against a base path is sent through the agent at %q (asked %d times)", via, router.asked-asked)
+	}
+
+	// A test that recorded no caller: the instrumentation is not asked.
+	plain := newHooks(zap.NewNop(), cfg, router, false)
+	asked = router.asked
+	if via := plain.replayCallerVia(context.Background(), &models.TestCase{}); via != "" || router.asked != asked {
+		t.Fatalf("a test with no recorded caller asked the agent (%d times), via %q", router.asked-asked, via)
 	}
 }

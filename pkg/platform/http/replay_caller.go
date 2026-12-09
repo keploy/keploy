@@ -23,17 +23,28 @@ type replayCallersHeard struct {
 	mu       sync.Mutex
 	asked    string
 	forwards bool
+	// failed is when an ask of the agent at failedAt (an AgentURI) last
+	// failed: it is not asked again until replayCallersRetryAfter has
+	// passed, so an agent whose health check does not answer delays one
+	// test in that time, not each.
+	failed   time.Time
+	failedAt string
 }
 
 // replayCallersAskWait bounds the /agent/health call that asks the agent.
 const replayCallersAskWait = 5 * time.Second
+
+// replayCallersRetryAfter is how long a failed ask is not repeated for the
+// same agent address. A variable for the tests.
+var replayCallersRetryAfter = 30 * time.Second
 
 // ReplayCallerVia is the agent's API address (host:port) when the agent says
 // it forwards replayed calls (models.CapabilityReplayCaller, on its
 // /agent/health answer), else "": pkg.ReplayCallerRouter, for the replay's
 // pkg.SimulationConfig.ReplayCallerVia. The agent is asked once per address
 // it runs at (AgentURI): once a run, and again only for an agent the run
-// started at another address. An agent older than the capability, one not in
+// started at another address. A failed ask is not repeated for that address
+// for replayCallersRetryAfter. An agent older than the capability, one not in
 // test mode, or one whose hooks cannot name a caller (macOS, Windows) does
 // not say it, and every test is sent to the app as before: sent to such an
 // agent, a PROXY line would be answered 400. An ask that fails (the agent not
@@ -51,9 +62,14 @@ func (a *AgentClient) ReplayCallerVia(ctx context.Context) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.asked != uri {
+		if h.failedAt == uri && time.Since(h.failed) < replayCallersRetryAfter {
+			return ""
+		}
 		forwards, err := a.askForwardsReplayedCallers(ctx, uri)
 		if err != nil {
-			a.logger.Debug("could not ask keploy's agent whether it shows the app each test case's recorded caller; this test is sent to the app directly", zap.Error(err))
+			a.logger.Debug("could not ask keploy's agent whether it shows the app each test case's recorded caller; tests are sent to the app directly until it is asked again",
+				zap.Duration("asked_again_after", replayCallersRetryAfter), zap.Error(err))
+			h.failed, h.failedAt = time.Now(), uri
 			return ""
 		}
 		h.asked, h.forwards = uri, forwards

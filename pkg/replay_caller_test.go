@@ -273,3 +273,43 @@ func TestAGRPCTestIsSentThroughTheAgentWithItsCaller(t *testing.T) {
 		t.Fatalf("the agent was sent %q, want one %q", got, want)
 	}
 }
+
+// A test sent through the agent names the address its transport dialed as
+// its peer, as a direct dial would: in Docker the app's port (8443 in the
+// line) is published on another host port, and what the replayer keys by
+// peer address (the TLS addresses that shook hands) must name that host
+// port for a test sent through the agent and one sent directly alike.
+func TestATestThroughTheAgentNamesTheAddressItWasSentToAsItsPeer(t *testing.T) {
+	backend, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backend.Close() }()
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	agent := startFakeReplayAgent(t, backend.Addr().String())
+	u, _ := url.Parse("http://127.0.0.1:8443")
+	tc := httpTestCase(u, "/", "10.0.0.7:4000", 8443)
+	dial := replayCallerDial(SimulationConfig{ReplayCallerVia: agent.via}, tc, tc.HTTPReq.URL, tc.HTTPReq.URL, 8443, true)
+	if dial == nil {
+		t.Fatal("the test is not sent through the agent")
+	}
+	c, err := dial(context.Background(), "tcp", "127.0.0.1:32768") // the published port
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if got := c.RemoteAddr().String(); got != "127.0.0.1:32768" {
+		t.Fatalf("the connection names %s as its peer, want the address it was sent to, 127.0.0.1:32768", got)
+	}
+	if got := agent.seen(); len(got) != 1 || got[0] != "PROXY TCP4 10.0.0.7 127.0.0.1 4000 8443\r\n" {
+		t.Fatalf("the agent was sent %q, want the app's own port 8443 in the line", got)
+	}
+}
