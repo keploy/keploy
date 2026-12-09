@@ -2,6 +2,7 @@ package replay
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -136,9 +137,10 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			require.NoError(t, err)
 			require.Len(t, instRefused.afterLags, 1)
 			require.GreaterOrEqual(t, instRefused.afterLags[0], 100*time.Millisecond, "refused re-anchor (ok=false) must preserve original lag origin")
+			require.Less(t, instRefused.afterLags[0], 10*time.Second, "refused re-anchor lag must remain bounded")
 
 			// 2c. With BeforeRequestWrite hook returning zero anchor and ok=true:
-			//     must NOT reset lag origin.
+			//     must NOT reset lag origin (resetting to zero time.Time would produce a ~292y lag).
 			instZero := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
 			hZero := newHooks(zap.NewNop(), cfg, instZero, true)
 			hZero.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
@@ -148,6 +150,7 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			require.NoError(t, err)
 			require.Len(t, instZero.afterLags, 1)
 			require.GreaterOrEqual(t, instZero.afterLags[0], 100*time.Millisecond, "zero anchor must preserve original lag origin")
+			require.Less(t, instZero.afterLags[0], 10*time.Second, "zero anchor must not replace lag origin with time.Time{}")
 
 			// 3. Under KEPLOY_PROVEN=1, mock.real test cases must NOT invoke BeforeRequestWrite.
 			if proven == "1" {
@@ -195,8 +198,10 @@ func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
+					var gotReq models.BeforeSimulateRequest
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						require.Equal(t, "/hooks/before-simulate", r.URL.Path)
+						require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
 						w.WriteHeader(tc.status)
 						if tc.body != "" {
 							_, _ = w.Write([]byte(tc.body))
@@ -220,8 +225,21 @@ func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 						require.NoError(t, err)
 					}
 					require.Equal(t, tc.wantReanchored, got)
+					require.Equal(t, models.BeforeSimulateRequest{
+						TimeStamp:    at,
+						TestSetID:    "test-set-3",
+						TestCaseName: "get-check-time-3",
+						Reanchor:     true,
+					}, gotReq)
 				})
 			}
+
+			t.Run("unsupported_instrumentation_fails_closed", func(t *testing.T) {
+				h := newHooks(zap.NewNop(), config.New(), &sendWindowTestInst{}, true)
+				got, err := h.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
+				require.NoError(t, err)
+				require.False(t, got, "instrumentation without BeforeSimulateReanchor must fail closed to false")
+			})
 		})
 	}
 }

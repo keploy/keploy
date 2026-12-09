@@ -181,8 +181,12 @@ func TestSimulateGRPC_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
 		}),
 	)
-	go func() { _ = g.Serve(ln) }()
-	t.Cleanup(func() { g.Stop(); _ = ln.Close() })
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = g.Serve(ln)
+	}()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
 
 	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
 	resp, err := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
@@ -210,8 +214,12 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
 		}),
 	)
-	go func() { _ = g.Serve(ln) }()
-	t.Cleanup(func() { g.Stop(); _ = ln.Close() })
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = g.Serve(ln)
+	}()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
 
 	var gotConnCalls atomic.Int32
 	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
