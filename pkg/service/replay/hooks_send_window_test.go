@@ -3,19 +3,25 @@ package replay
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	agentClient "go.keploy.io/server/v3/pkg/platform/http"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 )
 
 type sendWindowTestInst struct {
@@ -167,6 +173,8 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 				require.NoError(t, err)
 				require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook")
 				require.Equal(t, 1, inst3.realCalls)
+				require.Empty(t, inst3.afterLags, "mock.real case must not report send-window lag")
+				require.Equal(t, 1, inst3.afterPlain, "mock.real case must call plain AfterSimulate")
 			}
 		})
 	}
@@ -240,6 +248,217 @@ func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, got, "instrumentation without BeforeSimulateReanchor must fail closed to false")
 			})
+		})
+	}
+}
+
+type composedAgentSvc struct{ agentsvc.Service }
+
+type composedSendWindowAgentHooks struct {
+	agentsvc.AgentHook
+	hold   time.Duration
+	refuse bool
+
+	mu        sync.Mutex
+	reanchors int
+	lags      []time.Duration
+	plain     int
+}
+
+func (h *composedSendWindowAgentHooks) BeforeSimulate(context.Context, time.Time, string, string) error {
+	time.Sleep(h.hold)
+	return nil
+}
+
+func (h *composedSendWindowAgentHooks) ReanchorSimulate(context.Context, time.Time, string, string) (bool, error) {
+	h.mu.Lock()
+	h.reanchors++
+	h.mu.Unlock()
+	return !h.refuse, nil
+}
+
+func (h *composedSendWindowAgentHooks) AfterSimulate(context.Context, string, string) error {
+	h.mu.Lock()
+	h.plain++
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *composedSendWindowAgentHooks) AfterSimulateWithLag(_ context.Context, _, _ string, lag time.Duration) error {
+	h.mu.Lock()
+	h.lags = append(h.lags, lag)
+	h.mu.Unlock()
+	return nil
+}
+
+type composedWireInst struct {
+	bpNoAgent
+	cli *agentClient.AgentClient
+}
+
+func (i *composedWireInst) BeforeSimulate(ctx context.Context, at *time.Time, set, tc string) error {
+	return i.cli.BeforeSimulate(ctx, at, set, tc)
+}
+
+func (i *composedWireInst) AfterSimulate(ctx context.Context, tc, set string) error {
+	return i.cli.AfterSimulate(ctx, tc, set)
+}
+
+func (i *composedWireInst) AfterSimulateWithLag(ctx context.Context, tc, set string, lag time.Duration) error {
+	return i.cli.AfterSimulateWithLag(ctx, tc, set, lag)
+}
+
+func (i *composedWireInst) BeforeSimulateReanchor(ctx context.Context, at *time.Time, set, tc string) (bool, error) {
+	return i.cli.BeforeSimulateReanchor(ctx, at, set, tc)
+}
+
+func startComposedAgentServer(t *testing.T, hooks agentsvc.AgentHooks) *agentClient.AgentClient {
+	t.Helper()
+	prev := agentsvc.ActiveHooks
+	agentsvc.RegisterHooks(hooks)
+	t.Cleanup(func() { agentsvc.RegisterHooks(prev) })
+	r := chi.NewRouter()
+	routes.DefaultRoutes{}.New(r, &composedAgentSvc{}, zap.NewNop())
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+	return agentClient.New(zap.NewNop(), nil, &config.Config{
+		Agent: config.Agent{SetupOptions: models.SetupOptions{AgentURI: srv.URL + "/agent"}},
+	})
+}
+
+func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=unset"
+		if proven == "1" {
+			mode = "proven=1"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer app.Close()
+
+			cfg := config.New()
+			cfg.Test.BasePath = app.URL
+			cfg.Test.APITimeout = 10
+
+			tc := &models.TestCase{
+				Name: "get-check-time-3",
+				Kind: models.HTTP,
+				HTTPReq: models.HTTPReq{
+					Method:     models.Method("GET"),
+					URL:        app.URL + "/check-time",
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+				},
+			}
+
+			for _, refuse := range []bool{true, false} {
+				ah := &composedSendWindowAgentHooks{hold: 300 * time.Millisecond, refuse: refuse}
+				cli := startComposedAgentServer(t, ah)
+				h := newHooks(zap.NewNop(), cfg, &composedWireInst{cli: cli}, true)
+				h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool) {
+					if since <= 50*time.Millisecond {
+						return time.Time{}, false
+					}
+					start := time.Now()
+					applied, err := h.BeforeSimulateReanchor(ctx, at, set, gotTC.Name)
+					if err != nil || !applied {
+						return time.Time{}, false
+					}
+					return start, true
+				})
+				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
+				require.NoError(t, err)
+
+				ah.mu.Lock()
+				require.Equal(t, 1, ah.reanchors, "refuse=%v", refuse)
+				require.Len(t, ah.lags, 1, "refuse=%v", refuse)
+				lag := ah.lags[0]
+				ah.mu.Unlock()
+				if refuse {
+					require.GreaterOrEqual(t, lag, 280*time.Millisecond, "a refused re-anchor must not hide the 300ms stall")
+				} else {
+					require.Less(t, lag, 150*time.Millisecond, "an applied re-anchor resets the lag origin")
+				}
+			}
+		})
+	}
+}
+
+func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=unset"
+		if proven == "1" {
+			mode = "proven=1"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			srv := grpc.NewServer(
+				grpc.ForceServerCodec(bpRawCodec{}),
+				grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+					var in []byte
+					for stream.RecvMsg(&in) == nil {
+					}
+					out := []byte{0x0a, 0x02, 'o', 'k'}
+					return stream.SendMsg(&out)
+				}),
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = srv.Serve(ln)
+			}()
+			t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
+
+			_, port, err := net.SplitHostPort(ln.Addr().String())
+			require.NoError(t, err)
+			pn, err := strconv.Atoi(port)
+			require.NoError(t, err)
+
+			cfg := config.New()
+			cfg.Test.Host = "127.0.0.1"
+			cfg.Test.GRPCPort = uint32(pn)
+			cfg.Test.APITimeout = 10
+
+			req := models.GrpcReq{
+				Headers: models.GrpcHeaders{
+					PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Get", ":method": "POST", ":scheme": "http"},
+					OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+				},
+				Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+			}
+			req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
+			tc := &models.TestCase{
+				Version: models.GetVersion(),
+				Kind:    models.GRPC_EXPORT,
+				Name:    "grpc-1",
+				AppPort: uint16(pn),
+				GrpcReq: req,
+			}
+
+			inst := &sendWindowTestInst{beforeDelay: 150 * time.Millisecond}
+			h := newHooks(zap.NewNop(), cfg, inst, true)
+			var hookCalls int
+			var seen time.Duration
+			h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, since time.Duration) (time.Time, bool) {
+				hookCalls++
+				seen = since
+				return time.Time{}, false
+			})
+
+			_, err = h.SimulateRequest(context.Background(), tc, "test-set-0")
+			require.NoError(t, err)
+			require.Equal(t, 1, hookCalls, "gRPC BeforeRequestWrite must run once")
+			require.GreaterOrEqual(t, seen, 140*time.Millisecond)
+			inst.mu.Lock()
+			defer inst.mu.Unlock()
+			require.Len(t, inst.afterLags, 1, "gRPC send lag must be reported")
+			require.GreaterOrEqual(t, inst.afterLags[0], 140*time.Millisecond)
 		})
 	}
 }

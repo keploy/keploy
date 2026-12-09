@@ -13,6 +13,8 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 )
 
@@ -235,4 +237,115 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 	require.NoError(t, err, "OnGotConn wait must not accrue against answer stall grace")
 	require.NotNil(t, resp)
 	require.Equal(t, int32(1), gotConnCalls.Load())
+}
+
+func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	tc := &models.TestCase{
+		Name: "http-gotconn-stall-hold",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/x",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+	}
+
+	var calls atomic.Int32
+	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		Unbounded:     true,
+		StallGrace:    120 * time.Millisecond,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) {
+			calls.Add(1)
+			time.Sleep(300 * time.Millisecond)
+		},
+	})
+	require.NoError(t, err, "OnGotConn time must not accrue against answer stall grace")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestSimulateHTTP_H2COnGotConnFinishesBeforeHandler(t *testing.T) {
+	var calls atomic.Int32
+	var before atomic.Bool
+	var proto atomic.Value
+
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto.Store(r.Proto)
+		before.Store(calls.Load() > 0)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(h2c.NewHandler(h, &http2.Server{}))
+	defer srv.Close()
+
+	tc := &models.TestCase{
+		Name: "h2c-gotconn-before-handler",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/x",
+			ProtoMajor: 2,
+			ProtoMinor: 0,
+			Timestamp:  time.Now(),
+		},
+	}
+
+	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) {
+			time.Sleep(50 * time.Millisecond)
+			calls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "HTTP/2.0", proto.Load())
+	require.Equal(t, int32(1), calls.Load(), "h2c request must fire OnGotConn once")
+	require.True(t, before.Load(), "OnGotConn must finish before the h2c handler runs")
+}
+
+func TestSimulateGRPC_OnGotConnFinishesBeforeHandler(t *testing.T) {
+	var calls atomic.Int32
+	var before atomic.Bool
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(rawSrvCodec{}),
+		grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+			before.Store(calls.Load() > 0)
+			var m rawMessage
+			_ = stream.RecvMsg(&m)
+			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
+		}),
+	)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = g.Serve(ln)
+	}()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
+
+	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
+	_, err = SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout: 5,
+		OnGotConn: func(_ context.Context) {
+			time.Sleep(50 * time.Millisecond)
+			calls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), calls.Load())
+	require.True(t, before.Load(), "OnGotConn must finish before the gRPC handler runs")
 }

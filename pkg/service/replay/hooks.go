@@ -152,12 +152,14 @@ func (h *Hooks) afterSimulate(ctx context.Context, tcName, testSetID string, sen
 // beforeSimulate so any stall inside BeforeSimulate, on the hook HTTP round
 // trip, or between BeforeSimulate and connection readiness is included.
 func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context), func() time.Duration) {
+	if provenswitch.On() && len(tc.Real) > 0 {
+		return nil, func() time.Duration { return 0 }
+	}
 	var (
 		mu          sync.Mutex
 		anchor      = freezeBegan
 		measuredLag time.Duration
 	)
-	isReal := provenswitch.On() && len(tc.Real) > 0
 	onGotConn := func(_ context.Context) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -165,7 +167,7 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 		if lag < 0 {
 			lag = 0
 		}
-		if h.beforeRequestWrite != nil && !isReal && at != nil && !at.IsZero() {
+		if h.beforeRequestWrite != nil && at != nil && !at.IsZero() {
 			if newAnchor, ok := h.beforeRequestWrite(hookCtx, tc, at, testSetID, lag); ok && !newAnchor.IsZero() {
 				anchor = newAnchor
 				lag = time.Since(anchor)
