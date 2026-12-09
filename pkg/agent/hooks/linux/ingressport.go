@@ -63,6 +63,11 @@ type ingressHold struct {
 	ownSocks   *ebpf.Map     // ingress_own_socks, the agent's sockets that connect to the application, by cookie
 	callers    *ebpf.Map     // ingress_callers, the real caller of each of those sockets' calls, by cookie
 	stats      *ebpf.Map     // ingress_lookup_stats
+	// callerStats is the main object's ingress_caller_stats, the hold's own
+	// copy (a dup of its descriptor, closed with the hold): what the
+	// getpeername hooks told the app about the agent's connections. Nil
+	// for a main object without it.
+	callerStats *ebpf.Map
 }
 
 // appBindKey and appBindCount mirror struct app_bind_key and struct
@@ -336,6 +341,12 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		"ingress_own":       h.objects.IngressOwn,
 		"ingress_callers":   h.objects.IngressCallers,
 	}
+	var callerStats *ebpf.Map
+	if h.objects.IngressCallerStats != nil {
+		// Best effort: the hold works without it, and only the end of
+		// recording's Debug line reads it.
+		callerStats, _ = h.objects.IngressCallerStats.Clone()
+	}
 	h.objectsMutex.RUnlock()
 	for _, name := range ingressShared {
 		if shared[name] == nil {
@@ -367,6 +378,8 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		ownSocks: coll.Maps["ingress_own_socks"],
 		callers:  coll.Maps["ingress_callers"],
 		stats:    coll.Maps["ingress_lookup_stats"],
+
+		callerStats: callerStats,
 	}
 	hold.seed = coll.Programs["k_ingress_seed"]
 	if hold.own == nil || hold.ownSocks == nil || hold.callers == nil || coll.Programs["k_ingress_own_connect"] == nil || hold.seed == nil ||
@@ -491,6 +504,9 @@ func (hold *ingressHold) close() {
 	}
 	if hold.coll != nil {
 		hold.coll.Close()
+	}
+	if hold.callerStats != nil {
+		_ = hold.callerStats.Close()
 	}
 }
 
@@ -768,6 +784,41 @@ func (h *Hooks) IngressLookupCounts() map[string]uint64 {
 		var n uint64
 		if err := hold.stats.Lookup(uint32(i), &n); err != nil {
 			return nil
+		}
+		counts[name] = n
+	}
+	return counts
+}
+
+// ingressCallerStatNames name ingress_caller_stats's slots (keploy/ebpf
+// headers/k_ingress_own.h, enum ingress_caller_stat), by index.
+var ingressCallerStatNames = [...]string{
+	"named",                      // the app was shown the real caller
+	"no_caller_written",          // the agent's connection, with no ingress_callers entry: the app saw keploy's address
+	"ipv6_caller_on_ipv4_socket", // the app saw keploy's address
+}
+
+// IngressCallerCounts is what the getpeername hooks told the app about the
+// agent's own connections to it, by name (ingressCallerStatNames), summed
+// over the CPUs, or nil when nothing is held or the main object has no
+// ingress_caller_stats: lookups, not connections (accept() and getpeername()
+// each count), for the Debug line at the end of recording.
+func (h *Hooks) IngressCallerCounts() map[string]uint64 {
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	hold := h.ingress
+	if hold == nil || hold.callerStats == nil {
+		return nil
+	}
+	counts := make(map[string]uint64, len(ingressCallerStatNames))
+	for i, name := range ingressCallerStatNames {
+		var perCPU []uint64
+		if err := hold.callerStats.Lookup(uint32(i), &perCPU); err != nil {
+			return nil
+		}
+		var n uint64
+		for _, v := range perCPU {
+			n += v
 		}
 		counts[name] = n
 	}

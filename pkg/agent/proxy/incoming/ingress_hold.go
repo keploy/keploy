@@ -60,6 +60,10 @@ type IngressPortHolder interface {
 	// for a moved port, by name, or nil when nothing is held: lookups, not
 	// connections (a retransmitted SYN is looked up again), for Debug.
 	IngressLookupCounts() map[string]uint64
+	// IngressCallerCounts is what the getpeername hooks told the app about
+	// keploy's own connections to it (shown the real caller, or keploy's
+	// address and why), by name, or nil: lookups, not connections, for Debug.
+	IngressCallerCounts() map[string]uint64
 	// IngressSteers reports whether the hooks steer the app's ports: the
 	// bind hooks move no bind, so the app listens on its own port, and the
 	// park takes every call the app's sockets would have taken. The manager
@@ -206,6 +210,9 @@ func (pm *IngressProxyManager) logIngressHoldEnd() {
 	}
 	if counts := pm.portHolder.IngressLookupCounts(); counts != nil {
 		pm.logger.Debug("the ingress hold's listener lookups for the application's moved ports", zap.Any("lookups", counts))
+	}
+	if counts := pm.portHolder.IngressCallerCounts(); counts != nil {
+		pm.logger.Debug("what the application was told about the caller of each call keploy forwarded to it (accept and getpeername each count)", zap.Any("callers", counts))
 	}
 }
 

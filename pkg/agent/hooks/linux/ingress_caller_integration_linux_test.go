@@ -111,12 +111,15 @@ func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
 		network string // the app's listener, on the loopback of its family
 		caller  string // the call's client; "" for one with no TCP address
 		shown   bool   // the app is shown caller; else keploy's address
+		counted string // the IngressCallerCounts slot the app's accept() and getpeername() count in
 	}{
-		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true},
-		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true},
-		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true},
-		{"no caller", "tcp4", "", false},
-		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false},
+		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true, "named"},
+		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true, "named"},
+		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true, "named"},
+		{"no caller", "tcp4", "", false, "no_caller_written"},
+		// keploy writes no IPv6 caller for a tcp4 dial (NameCaller), so the
+		// kernel finds no entry.
+		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false, "no_caller_written"},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			host := "127.0.0.1"
@@ -160,6 +163,10 @@ func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
 				_ = near.Close()
 				<-served
 			}()
+			before := h.IngressCallerCounts()
+			if before == nil {
+				t.Fatal("IngressCallerCounts is nil while the hold is up: the main object's ingress_caller_stats is not read")
+			}
 			_ = app.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
 			a, err := app.Accept()
 			if err != nil {
@@ -170,6 +177,16 @@ func TestTheAppSeesTheCallerKeploysIngressNames(t *testing.T) {
 			peer := peerOf(t, a)
 			if accepted != peer {
 				t.Fatalf("the app's accept() named %v and getpeername() %v, want the same", accepted, peer)
+			}
+			after := h.IngressCallerCounts()
+			for name := range after {
+				want := uint64(0)
+				if name == r.counted {
+					want = 2 // accept() and getpeername()
+				}
+				if got := after[name] - before[name]; got != want {
+					t.Fatalf("IngressCallerCounts[%s] went up by %d, want %d: before %v, after %v", name, got, want, before, after)
+				}
 			}
 			if r.shown {
 				if peer.Addr().Unmap() != want.Addr().Unmap() || peer.Port() != want.Port() {

@@ -92,6 +92,7 @@ func (f *fakePortHolder) AppIPv6Binds(orig uint16) ([]netip.Addr, error) {
 }
 func (f *fakePortHolder) IngressHeld() bool                      { return f.held }
 func (f *fakePortHolder) IngressLookupCounts() map[string]uint64 { return f.lookups }
+func (f *fakePortHolder) IngressCallerCounts() map[string]uint64 { return nil }
 func (f *fakePortHolder) IngressSteers() bool                    { return f.steers }
 func (f *fakePortHolder) ArmIngressPark() error {
 	f.mu.Lock()
