@@ -7642,14 +7642,52 @@ func (p *Proxy) missInOpenTestWindow(inst uint32, r *models.MockMismatchReport) 
 	return m.WindowSnapshot().Active
 }
 
+// bootMissLogKey builds a run-scoped deduplication key per (protocol,
+// destination) for pre-first-test boot miss INFO logs so repeated boot
+// retries, call shapes, or subsequent test sets emit at most one INFO line per
+// destination and log subsequent misses at Debug. The key is used only in
+// memory and never logged.
+func bootMissLogKey(r *models.MockMismatchReport, err error) string {
+	if r != nil {
+		return r.Protocol + "\x00" + r.Destination
+	}
+	return fmt.Sprintf("unstructured\x00%T\x00%d\x00%t", err, len(err.Error()), errors.Is(err, models.ErrNoMockMatched))
+}
+
+// isBootMiss reports whether a miss for worker inst occurred during app boot —
+// after a test set's mocks were staged (setStaged > 0) and before any test or
+// scope has fired — outside an open test window, and not marked in an earlier
+// staging epoch.
+func (p *Proxy) isBootMiss(inst uint32, m *MockManager, inOpenWindow bool, proxyErr error) bool {
+	if inOpenWindow || m == nil {
+		return false
+	}
+	w := p.missWindowOf(inst)
+	if w == nil || w.setStaged.Load() == 0 || m.HasAnyTestOrScopeFired() {
+		return false
+	}
+	if w.markedBeforeSet(proxyErr) {
+		return false
+	}
+	return true
+}
+
 // mismatchLog is how the mock-mismatch line is logged: Debug under the proven
-// switch, for misses outside any open test window (which the test-set summary
-// reports once), and under keploy test sessions with an end-of-run replay
-// reader (hasTestCaptureReader, where the end-of-run outgoing-diff table or
-// failure blocks report each miss once). Keep Warn only for sessions with no
-// end-of-run replay reader (agent-only or `keploy mock` flows).
-func (p *Proxy) mismatchLog(inOpenWindow bool) func(string, ...zap.Field) {
-	if provenswitch.On() || !inOpenWindow || p.hasTestCaptureReader.Load() {
+// switch, for post-test misses outside any open test window (which the test-set
+// summary reports once), and under keploy test sessions with an end-of-run
+// replay reader (hasTestCaptureReader) once tests are running. Pre-first-test
+// boot misses log at Info in default mode so sidecar logs running at INFO show
+// candidates, closest mock, and match phase even when the app exits before
+// test 1. Keep Warn for in-window misses with no end-of-run replay reader
+// (agent-only or `keploy mock` flows).
+func (p *Proxy) mismatchLog(inOpenWindow, bootMiss bool) func(string, ...zap.Field) {
+	if provenswitch.On() {
+		return p.logger.Debug
+	}
+	if bootMiss {
+		return p.logger.Info
+	}
+	if !inOpenWindow || p.hasTestCaptureReader.Load() {
 		return p.logger.Debug
 	}
 	return p.logger.Warn
@@ -7901,12 +7939,38 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		if r.BackgroundRule != "" {
 			fields = append(fields, zap.String("background_rule", r.BackgroundRule))
 		}
-		p.mismatchLog(p.missInOpenTestWindow(inst, r))("mock mismatch: no matching mock for outgoing call", fields...)
+		inOpenWindow := p.missInOpenTestWindow(inst, r)
+		bootMiss := p.isBootMiss(inst, m, inOpenWindow, proxyErr)
+		bootInfo := false
+		if bootMiss {
+			fields = append(fields, zap.String("phase", "boot"))
+			if !provenswitch.On() {
+				if w := p.missWindowOf(inst); w != nil {
+					bootInfo = w.claimBootInfoLog(bootMissLogKey(r, err))
+				}
+			}
+		}
+		p.mismatchLog(inOpenWindow, bootInfo)("mock mismatch: no matching mock for outgoing call", fields...)
 	} else {
 		// The error's kind and size, never its text: a parser that built
 		// no report may have written the call into it, quoted or not.
-		p.mismatchLog(p.missInOpenTestWindow(inst, nil))("mock mismatch: no matching mock for outgoing call (no structured report)",
-			zap.String("error_type", fmt.Sprintf("%T", err)), zap.Int("error_bytes", len(err.Error())), zap.Bool("no_mock_matched", errors.Is(err, models.ErrNoMockMatched)))
+		inOpenWindow := p.missInOpenTestWindow(inst, nil)
+		bootMiss := p.isBootMiss(inst, m, inOpenWindow, proxyErr)
+		fields := []zap.Field{
+			zap.String("error_type", fmt.Sprintf("%T", err)),
+			zap.Int("error_bytes", len(err.Error())),
+			zap.Bool("no_mock_matched", errors.Is(err, models.ErrNoMockMatched)),
+		}
+		bootInfo := false
+		if bootMiss {
+			fields = append(fields, zap.String("phase", "boot"))
+			if !provenswitch.On() {
+				if w := p.missWindowOf(inst); w != nil {
+					bootInfo = w.claimBootInfoLog(bootMissLogKey(nil, err))
+				}
+			}
+		}
+		p.mismatchLog(inOpenWindow, bootInfo)("mock mismatch: no matching mock for outgoing call (no structured report)", fields...)
 	}
 	if r := proxyErr.MismatchReport; (r != nil && r.Answer == "") || (r == nil && errors.Is(err, models.ErrNoMockMatched)) {
 		p.totalMissed.Add(1)
