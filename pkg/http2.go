@@ -1170,6 +1170,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	answer := newAnswerWatch(ctx, cfg)
 	defer answer.stop()
 	defer answer.waiting()()
+	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
 	if provenswitch.On() {
 		pings = newPingWatch(conn)

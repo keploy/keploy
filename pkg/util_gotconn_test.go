@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
@@ -135,6 +136,7 @@ func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.
 		if srv != nil {
 			_ = srv.Close()
 		}
+		<-srvErr
 	})
 
 	tc := &models.TestCase{
@@ -193,4 +195,36 @@ func TestSimulateGRPC_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Equal(t, int32(1), gotConnCalls.Load(), "SimulateGRPC must invoke OnGotConn once before opening the stream")
 	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the gRPC server handler receives the RPC")
+}
+
+func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(rawSrvCodec{}),
+		grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+			var m rawMessage
+			_ = stream.RecvMsg(&m)
+			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
+		}),
+	)
+	go func() { _ = g.Serve(ln) }()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close() })
+
+	var gotConnCalls atomic.Int32
+	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
+	resp, err := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		Unbounded:  true,
+		StallGrace: 120 * time.Millisecond,
+		OnGotConn: func(_ context.Context) {
+			gotConnCalls.Add(1)
+			// Exceed StallGrace so any missing answerWatch bind/hold trips ErrAnswerStalled.
+			time.Sleep(300 * time.Millisecond)
+		},
+	})
+	require.NoError(t, err, "OnGotConn wait must not accrue against answer stall grace")
+	require.NotNil(t, resp)
+	require.Equal(t, int32(1), gotConnCalls.Load())
 }

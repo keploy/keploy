@@ -57,6 +57,8 @@ func TestAgentClient_BeforeSimulateReanchorWireContract(t *testing.T) {
 		{name: "applied_true", status: http.StatusOK, body: `{"reanchored":true}`, wantReanchored: true},
 		{name: "refused_false", status: http.StatusOK, body: `{"reanchored":false}`, wantReanchored: false},
 		{name: "bare_200_empty_fails_closed", status: http.StatusOK, body: ``, wantReanchored: false},
+		{name: "empty_json_object_200_fails_closed", status: http.StatusOK, body: `{}`, wantReanchored: false},
+		{name: "malformed_json_200_fails_closed", status: http.StatusOK, body: `not-json`, wantReanchored: false},
 		{name: "status_204_refused", status: http.StatusNoContent, body: ``, wantReanchored: false},
 		{name: "status_500_error", status: http.StatusInternalServerError, body: `boom`, wantReanchored: false, wantErr: true},
 		{name: "status_501_error", status: http.StatusNotImplemented, body: `unsupported`, wantReanchored: false, wantErr: true},

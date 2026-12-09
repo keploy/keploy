@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
+	agentClient "go.keploy.io/server/v3/pkg/platform/http"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
@@ -123,6 +124,31 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			require.Len(t, inst2.afterLags, 1)
 			require.Less(t, inst2.afterLags[0], 80*time.Millisecond, "post-reanchor SendLag must reflect refreshed anchor")
 
+			// 2b. With BeforeRequestWrite hook that refuses re-anchor (ok=false, even
+			//     with a non-zero timestamp): must NOT reset lag origin so full stall
+			//     lag is preserved in AfterSimulateWithLag.
+			instRefused := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
+			hRefused := newHooks(zap.NewNop(), cfg, instRefused, true)
+			hRefused.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
+				return time.Now(), false
+			})
+			_, err = hRefused.SimulateRequest(context.Background(), tc, "test-set-3")
+			require.NoError(t, err)
+			require.Len(t, instRefused.afterLags, 1)
+			require.GreaterOrEqual(t, instRefused.afterLags[0], 100*time.Millisecond, "refused re-anchor (ok=false) must preserve original lag origin")
+
+			// 2c. With BeforeRequestWrite hook returning zero anchor and ok=true:
+			//     must NOT reset lag origin.
+			instZero := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
+			hZero := newHooks(zap.NewNop(), cfg, instZero, true)
+			hZero.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
+				return time.Time{}, true
+			})
+			_, err = hZero.SimulateRequest(context.Background(), tc, "test-set-3")
+			require.NoError(t, err)
+			require.Len(t, instZero.afterLags, 1)
+			require.GreaterOrEqual(t, instZero.afterLags[0], 100*time.Millisecond, "zero anchor must preserve original lag origin")
+
 			// 3. Under KEPLOY_PROVEN=1, mock.real test cases must NOT invoke BeforeRequestWrite.
 			if proven == "1" {
 				hookCalled.Store(0)
@@ -138,6 +164,63 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 				require.NoError(t, err)
 				require.Equal(t, int32(0), hookCalled.Load(), "mock.real case must not trigger clock reanchor hook")
 				require.Equal(t, 1, inst3.realCalls)
+			}
+		})
+	}
+}
+
+func TestHooksBeforeSimulateReanchor_ForwardsWireResult(t *testing.T) {
+	at := time.Date(2026, 12, 8, 16, 10, 21, 667482000, time.UTC)
+
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=unset"
+		if proven == "1" {
+			mode = "proven=1"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			cases := []struct {
+				name           string
+				status         int
+				body           string
+				wantReanchored bool
+				wantErr        bool
+			}{
+				{name: "applied_true", status: http.StatusOK, body: `{"reanchored":true}`, wantReanchored: true},
+				{name: "refused_false", status: http.StatusOK, body: `{"reanchored":false}`, wantReanchored: false},
+				{name: "refused_204", status: http.StatusNoContent, body: ``, wantReanchored: false},
+				{name: "error_500", status: http.StatusInternalServerError, body: `boom`, wantReanchored: false, wantErr: true},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						require.Equal(t, "/hooks/before-simulate", r.URL.Path)
+						w.WriteHeader(tc.status)
+						if tc.body != "" {
+							_, _ = w.Write([]byte(tc.body))
+						}
+					}))
+					defer srv.Close()
+
+					cfg := config.New()
+					cfg.Agent.AgentURI = srv.URL
+					cli := agentClient.New(zap.NewNop(), nil, cfg)
+					h := NewHooks(zap.NewNop(), cfg, cli)
+					rc, ok := h.(interface {
+						BeforeSimulateReanchor(context.Context, *time.Time, string, string) (bool, error)
+					})
+					require.True(t, ok, "NewHooks must expose BeforeSimulateReanchor")
+
+					got, err := rc.BeforeSimulateReanchor(context.Background(), &at, "test-set-3", "get-check-time-3")
+					if tc.wantErr {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+					require.Equal(t, tc.wantReanchored, got)
+				})
 			}
 		})
 	}

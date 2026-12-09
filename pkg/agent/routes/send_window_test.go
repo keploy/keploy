@@ -3,6 +3,7 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ type sendWindowHooks struct {
 	reanchorCalls  []string
 	reanchorTimes  []time.Time
 	reanchorResult bool
+	reanchorErr    error
 	afterCalls     []string
 	afterLagCalls  []struct {
 		set, tc string
@@ -35,7 +37,7 @@ func (h *sendWindowHooks) BeforeSimulate(_ context.Context, _ time.Time, _ strin
 func (h *sendWindowHooks) ReanchorSimulate(_ context.Context, at time.Time, _ string, tc string) (bool, error) {
 	h.reanchorCalls = append(h.reanchorCalls, tc)
 	h.reanchorTimes = append(h.reanchorTimes, at)
-	return h.reanchorResult, nil
+	return h.reanchorResult, h.reanchorErr
 }
 
 func (h *sendWindowHooks) AfterSimulate(_ context.Context, _ string, tc string) error {
@@ -80,6 +82,11 @@ func TestHandleBeforeSimulate_ReanchorDispatchAndFailClosed(t *testing.T) {
 	var respRefused models.BeforeSimulateResponse
 	require.NoError(t, json.Unmarshal(recRefused.Body.Bytes(), &respRefused))
 	require.False(t, respRefused.Reanchored, "refused reanchor must return reanchored:false")
+
+	// 1c. Hooks returning a non-nil error: returns 500 Internal Server Error.
+	h.reanchorErr = errors.New("clock write failed")
+	require.Equal(t, http.StatusInternalServerError, serve(a.HandleBeforeSimulate, http.MethodPost, reanchorBody).Code)
+	h.reanchorErr = nil
 
 	// 2. Hooks without SimulateReanchorHook: fail closed with 501, never calling BeforeSimulate.
 	plain := &beforeSimulateHooks{}
