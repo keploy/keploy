@@ -61,9 +61,11 @@ func TestAReplayedCallIsDialedOnlyOnTheAgentsOwnAddresses(t *testing.T) {
 		isLocal func(netip.Addr) (bool, error)
 		want    []netip.AddrPort
 	}{
-		{"IPv4 loopback", "127.0.0.1:8080", isLocal, []netip.AddrPort{lo4}},
-		{"another IPv4 loopback", "127.0.0.2:8080", isLocal, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.2:8080")}},
-		{"IPv6 loopback", "[::1]:8080", isLocal, []netip.AddrPort{lo6}},
+		// The loopback the line names, then the other family's: an app may
+		// listen on only one.
+		{"IPv4 loopback", "127.0.0.1:8080", isLocal, []netip.AddrPort{lo4, lo6}},
+		{"another IPv4 loopback", "127.0.0.2:8080", isLocal, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.2:8080"), lo6}},
+		{"IPv6 loopback", "[::1]:8080", isLocal, []netip.AddrPort{lo6, lo4}},
 		{"a local address", "192.0.2.5:8080", isLocal, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.5:8080")}},
 		{"a remote address", "203.0.113.9:8080", isLocal, []netip.AddrPort{lo4, lo6}},
 		{"a remote IPv6 address", "[2001:db8::9]:8080", isLocal, []netip.AddrPort{lo4, lo6}},
@@ -513,6 +515,44 @@ func TestTheForwarderDialsNothingForACallWithoutTheAgentsToken(t *testing.T) {
 			<-done
 			if got := namer.calls(); len(got) != 0 {
 				t.Fatalf("the forwarder dialed for a call without the agent's token: %v", got)
+			}
+		})
+	}
+}
+
+// An IPv6 caller's line names ::1, and an application that listens on
+// IPv4's loopback alone is still reached, on 127.0.0.1, as a direct dial of
+// localhost would have reached it; the other way round alike.
+func TestAReplayedCallReachesAnAppOnTheOtherLoopback(t *testing.T) {
+	for _, r := range []struct {
+		name, caller, appNet, appAddr, wantNamed string
+	}{
+		{"IPv6 caller, IPv4 app", "[2001:db8::7]:4242", "tcp4", "127.0.0.1:0", "tcp4 [2001:db8::7]:4242"},
+		{"IPv4 caller, IPv6 app", "10.0.0.7:4000", "tcp6", "[::1]:0", "tcp6 10.0.0.7:4000"},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			app, port := appListener(t, r.appNet, r.appAddr)
+			namer := &fakeNamer{names: true}
+			f := newTestForwarder(namer)
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			go f.serve(context.Background(), server, bufio.NewReader(server))
+			line, err := testLine(replaycaller.For(netip.MustParseAddrPort(r.caller), port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { _, _ = client.Write(line) }()
+			if ack := readAck(t, client); ack != replaycaller.AckOK {
+				t.Fatalf("answer %q, want AckOK: the app on the other loopback was not reached", ack)
+			}
+			_ = app.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+			a, err := app.Accept()
+			if err != nil {
+				t.Fatalf("the app was not dialed: %v", err)
+			}
+			_ = a.Close()
+			if got := namer.calls(); len(got) == 0 || got[len(got)-1] != r.wantNamed {
+				t.Fatalf("the forwarder's dials named %v, want the last %q", got, r.wantNamed)
 			}
 		})
 	}

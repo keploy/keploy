@@ -145,8 +145,12 @@ func (w *statusOnly) status() int {
 }
 
 // replayTargets is where a replayed call whose line names dst is dialed, in
-// order: dst itself when it is the loopback or one of the network
-// namespace's own addresses (isLocal), else the loopback, IPv4's and then
+// order: dst itself when it is the loopback, and then the other family's
+// loopback (the line names the loopback of the caller's family, and an
+// application may listen on only one: on 0.0.0.0 for an IPv6 caller, on
+// ::1 for a Node "localhost" and an IPv4 one, where a direct dial of
+// localhost would have tried both); dst alone when it is one of the network
+// namespace's own addresses (isLocal); else the loopback, IPv4's and then
 // IPv6's, on dst's port. Never another address: the forwarder is reachable by
 // whatever can reach the agent's API port, and must not relay a connection
 // off the host to wherever its line says. An address isLocal cannot answer
@@ -155,7 +159,11 @@ func replayTargets(dst netip.AddrPort, isLocal func(netip.Addr) (bool, error)) [
 	a := dst.Addr().Unmap()
 	port := dst.Port()
 	if a.IsLoopback() {
-		return []netip.AddrPort{netip.AddrPortFrom(a, port)}
+		other := netip.IPv6Loopback()
+		if a.Is6() {
+			other = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		}
+		return []netip.AddrPort{netip.AddrPortFrom(a, port), netip.AddrPortFrom(other, port)}
 	}
 	if a.IsValid() && !a.IsUnspecified() && !a.IsMulticast() && isLocal != nil {
 		if ok, err := isLocal(a); err == nil && ok {
