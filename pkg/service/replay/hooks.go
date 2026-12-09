@@ -504,8 +504,9 @@ func WithSetHalt(ctx context.Context, reason string) context.Context {
 
 // SetHalt reports whether ctx, the context a TestHooks' AfterTestSetRun is
 // called with, says that set halted: its application exited (APP_HALTED,
-// APP_FAULT, or a docker compose stack that went down under it), or an
-// internal error of keploy's stopped the run in it (INTERNAL_ERR). reason is
+// APP_FAULT, or a docker compose stack that went down under it), its
+// application never became ready by the readiness ceiling (INTERNAL_ERR), or
+// an internal error of keploy's stopped the run in it (INTERNAL_ERR). reason is
 // what the run's stop names the set with, such as "the application exited
 // during test-set test-set-0 with exit code 4: ...", and the run fails for
 // it. Its tests that got no verdict got none because of this end, not for a
