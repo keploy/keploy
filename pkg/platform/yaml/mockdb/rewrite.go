@@ -518,10 +518,9 @@ func copiedVerbatim(mocks []*models.Mock) bool {
 // pruneKeeps reports whether the prune keeps mock. A kept, consumed mock
 // also takes the request-body noise the replay learned for it.
 func pruneKeeps(mock *models.Mock, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time) bool {
-	// Generic exchanges keep the legacy config tag even when recorded per-test.
-	// Let those exchanges go through the ordinary prune rules.
-	if mock.Spec.Metadata["type"] == "config" &&
-		!(mock.Kind == models.GENERIC && mock.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest) {
+	// Use the same Generic per-test ownership rule as models.Mock.IsProtocolPhase.
+	// These exchanges keep the legacy config tag but follow the ordinary prune rules.
+	if mock.Spec.Metadata["type"] == "config" && !models.IsGenericPerTest(mock) {
 		return true
 	}
 	// The prune drops what no test consumed. Nothing consumes a connection
