@@ -675,8 +675,16 @@ type Replayer struct {
 	notJudgedMu   sync.Mutex
 	notJudgedSets map[string]bool
 	// neverReadySets are those of them not judged because their application
-	// never got ready (proven switch): they ran no test, and have no results.
+	// never got ready: they ran no test, and have no results.
 	neverReadySets map[string]bool
+	// neverReadyReasons holds the honest not-ready reason for each set in
+	// neverReadySets so Start can pass it via SetHalt to AfterTestSetRun.
+	neverReadyReasons map[string]string
+	// keptAppNeverReadyWhy/Addr remember a readiness ceiling failure on a
+	// kept-alive app so later test sets in the same run do not skip readiness
+	// as "already warm" and fire into a still-refusing port.
+	keptAppNeverReadyWhy  string
+	keptAppNeverReadyAddr string
 	// noVerdictSets are, per test set of this run, its tests that got no
 	// verdict (TestResult.VerdictUnknown), whatever the set's status:
 	// markNoVerdict. A stop that takes the set to USER_ABORT skips the rules
@@ -1518,6 +1526,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.testRunID = testRunID
 	r.firstRun = true
 	r.keptAppWaited = false
+	r.clearKeptAppNeverReady()
 	// What the run's last set does is done by the last set that runs
 	// (noLaterSetRuns), not by the last set by its place: a later set that
 	// is wholly ignored or has no test case returns before it begins its
@@ -1892,6 +1901,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		setEndCtx := ctx
 		if at, ok := setStopAt[testSet]; ok {
 			setEndCtx = WithSetHaltAppLogs(WithSetHalt(ctx, setStops[at]), setStopLogs[testSet])
+		} else if reason := r.neverReadyReason(testSet); reason != "" {
+			setEndCtx = WithSetHalt(ctx, reason)
 		}
 		r.completeTestReportMu.RLock()
 		setRefusal := r.setRefusal
@@ -3509,9 +3520,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// and a compose app keploy started again for this set is waited for,
 		// as a start (not warm: its --delay is kept).
 		r.keptAppWaited = true
-		if !waitsForApp(serveTest, r.isFirstTestSet) {
-			r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
+		if ready, why := r.waitForKeptOrFreshApp(runTestSetCtx, testCases, testSetID, serveTest, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
 			return neverReady(beforeAccept)
 		} else if !ready {
 			notReady = why
@@ -3736,9 +3745,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// branch above — so the readiness skip arms only when the
 			// one-shot spawn actually fired.
 			r.keptAppWaited = true
-			if !waitsForApp(serveTest, r.isFirstTestSet) {
-				r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-			} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet); !ready && why == "" {
+			if ready, why := r.waitForKeptOrFreshApp(runTestSetCtx, testCases, testSetID, serveTest, serveTest && !r.isFirstTestSet); !ready && why == "" {
 				return neverReady(beforeAccept)
 			} else if !ready {
 				notReady = why
@@ -3762,10 +3769,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 
-	if err := r.hookImpl.BeforeTestSetReplay(runTestSetCtx, testSetID); err != nil {
-		utils.LogError(r.logger, err, "BeforeTestSetReplay hook failed; inspect your custom hook implementation or disable it for this test set if this failure is expected",
-			zap.String("testSetID", testSetID),
-		)
+	if notReady == "" {
+		if err := r.hookImpl.BeforeTestSetReplay(runTestSetCtx, testSetID); err != nil {
+			utils.LogError(r.logger, err, "BeforeTestSetReplay hook failed; inspect your custom hook implementation or disable it for this test set if this failure is expected",
+				zap.String("testSetID", testSetID),
+			)
+		}
 	}
 
 	ignoredTests := matcherUtils.ArrayToMap(r.config.Test.IgnoredTests[testSetID])
@@ -3794,8 +3803,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	// var to exit the loop
 	var exitLoop bool
-	// An application that never got ready runs no test (proven switch): the
-	// set is not judged, below.
+	// An application that never got ready runs no test: the set is not judged,
+	// below.
 	if notReady != "" {
 		exitLoop = true
 		testSetStatus = models.TestSetStatusInternalErr
@@ -7298,20 +7307,25 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	// An application that never got ready ran no test: the set is not judged,
-	// saying why first (proven switch, readiness_proven.go).
+	// saying why first.
 	if notReady != "" {
 		if notJudged == "" {
 			notJudged = "not judged: " + notReady
 		} else {
 			notJudged = "not judged: " + notReady + "; " + notJudged
 		}
-		r.logger.Error("test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+		msg := "test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set"
+		if provenswitch.On() {
+			msg += " (" + provenswitch.Env + "=1)"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.String("reason", models.HostsInText(ctx, notReady, r.readyHostsOf(testSetID)...)),
 			zap.String("next_step", "start the application so that it listens where the set's first test dials (or answers its --health-url), see its logs in this report for why it did not, then run the test-set again"))
 		testSetStatus = models.TestSetStatusInternalErr
 		r.markNotJudged(testSetID)
 		r.markNeverReady(testSetID)
+		r.markNeverReadyReason(testSetID, notReady)
 	}
 	// A test case keploy did not begin on its agent stopped the set before
 	// it. When that left the set keploy's own failure (INTERNAL_ERR), the
