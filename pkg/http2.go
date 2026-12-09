@@ -1262,8 +1262,11 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 
 	if cfg.OnGotConn != nil {
 		resume := holdAnswerStall(ctx)
-		cfg.OnGotConn(ctx)
+		err := cfg.OnGotConn(ctx)
 		resume()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Create a new stream

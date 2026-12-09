@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -115,13 +116,13 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			inst2 := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
 			h2 := newHooks(zap.NewNop(), cfg, inst2, true)
 			var seenLag time.Duration
-			h2.SetBeforeRequestWrite(func(_ context.Context, gotTC *models.TestCase, at *time.Time, setID string, sinceFreeze time.Duration) (time.Time, bool) {
+			h2.SetBeforeRequestWrite(func(_ context.Context, gotTC *models.TestCase, at *time.Time, setID string, sinceFreeze time.Duration) (time.Time, bool, error) {
 				hookCalled.Add(1)
 				seenLag = sinceFreeze
 				require.Equal(t, "get-check-time-3", gotTC.Name)
 				require.Equal(t, "test-set-3", setID)
 				require.NotNil(t, at)
-				return time.Now(), true
+				return time.Now(), true, nil
 			})
 			_, err = h2.SimulateRequest(context.Background(), tc, "test-set-3")
 			require.NoError(t, err)
@@ -136,8 +137,8 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			//     lag is preserved in AfterSimulateWithLag.
 			instRefused := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
 			hRefused := newHooks(zap.NewNop(), cfg, instRefused, true)
-			hRefused.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
-				return time.Now(), false
+			hRefused.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+				return time.Now(), false, nil
 			})
 			_, err = hRefused.SimulateRequest(context.Background(), tc, "test-set-3")
 			require.NoError(t, err)
@@ -149,8 +150,8 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			//     must NOT reset lag origin (resetting to zero time.Time would produce a ~292y lag).
 			instZero := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
 			hZero := newHooks(zap.NewNop(), cfg, instZero, true)
-			hZero.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
-				return time.Time{}, true
+			hZero.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+				return time.Time{}, true, nil
 			})
 			_, err = hZero.SimulateRequest(context.Background(), tc, "test-set-3")
 			require.NoError(t, err)
@@ -165,9 +166,9 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			hookCalled.Store(0)
 			inst3 := &sendWindowTestInst{beforeDelay: 60 * time.Millisecond}
 			h3 := newHooks(zap.NewNop(), cfg, inst3, true)
-			h3.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool) {
+			h3.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
 				hookCalled.Add(1)
-				return time.Now(), false
+				return time.Now(), false, nil
 			})
 			realTC := *tc
 			realTC.Real = []string{"db:5432"}
@@ -368,16 +369,16 @@ func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
 				ah := &composedSendWindowAgentHooks{hold: 300 * time.Millisecond, refuse: refuse}
 				cli := startComposedAgentServer(t, ah)
 				h := newHooks(zap.NewNop(), cfg, &composedWireInst{cli: cli}, true)
-				h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool) {
+				h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool, error) {
 					if since <= 50*time.Millisecond {
-						return time.Time{}, false
+						return time.Time{}, false, nil
 					}
 					start := time.Now()
 					applied, err := h.BeforeSimulateReanchor(ctx, at, set, gotTC.Name)
 					if err != nil || !applied {
-						return time.Time{}, false
+						return time.Time{}, false, nil
 					}
-					return start, true
+					return start, true, nil
 				})
 				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
 				require.NoError(t, err)
@@ -454,10 +455,10 @@ func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
 			h := newHooks(zap.NewNop(), cfg, inst, true)
 			var hookCalls int
 			var seen time.Duration
-			h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, since time.Duration) (time.Time, bool) {
+			h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, since time.Duration) (time.Time, bool, error) {
 				hookCalls++
 				seen = since
-				return time.Time{}, false
+				return time.Time{}, false, nil
 			})
 
 			_, err = h.SimulateRequest(context.Background(), tc, "test-set-0")
@@ -468,6 +469,115 @@ func TestHooksSimulateRequest_GRPCSendLagAndBeforeRequestWrite(t *testing.T) {
 			defer inst.mu.Unlock()
 			require.Len(t, inst.afterLags, 1, "gRPC send lag must be reported")
 			require.GreaterOrEqual(t, inst.afterLags[0], 140*time.Millisecond)
+		})
+	}
+}
+
+func TestHooksSimulateRequest_BeforeRequestWriteErrorAbortsWithoutSending(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		mode := "proven=unset"
+		if proven == "1" {
+			mode = "proven=1"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			wantErr := errors.New("agent clock disarm failed")
+
+			t.Run("http", func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+
+				cfg := config.New()
+				cfg.Test.BasePath = srv.URL
+				cfg.Test.APITimeout = 5
+				inst := &sendWindowTestInst{}
+				h := newHooks(zap.NewNop(), cfg, inst, true)
+				h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+					return time.Time{}, false, wantErr
+				})
+				tc := &models.TestCase{
+					Name: "http-abort",
+					Kind: models.HTTP,
+					HTTPReq: models.HTTPReq{
+						Method:     models.Method("GET"),
+						URL:        srv.URL + "/aborted",
+						ProtoMajor: 1,
+						ProtoMinor: 1,
+						Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+					},
+				}
+				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
+				require.ErrorIs(t, err, wantErr)
+				require.Equal(t, int32(0), hits.Load(), "aborted HTTP test must never reach app")
+				inst.mu.Lock()
+				defer inst.mu.Unlock()
+				require.Empty(t, inst.afterLags, "aborted request must not report send lag")
+				require.Equal(t, 1, inst.afterPlain, "aborted request must still close out AfterSimulate")
+			})
+
+			t.Run("grpc", func(t *testing.T) {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				var hits atomic.Int32
+				srv := grpc.NewServer(
+					grpc.ForceServerCodec(bpRawCodec{}),
+					grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+						hits.Add(1)
+						var in []byte
+						for stream.RecvMsg(&in) == nil {
+						}
+						out := []byte{0x0a, 0x02, 'o', 'k'}
+						return stream.SendMsg(&out)
+					}),
+				)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = srv.Serve(ln)
+				}()
+				t.Cleanup(func() { srv.Stop(); _ = ln.Close(); <-done })
+
+				_, port, err := net.SplitHostPort(ln.Addr().String())
+				require.NoError(t, err)
+				pn, err := strconv.Atoi(port)
+				require.NoError(t, err)
+
+				cfg := config.New()
+				cfg.Test.Host = "127.0.0.1"
+				cfg.Test.GRPCPort = uint32(pn)
+				cfg.Test.APITimeout = 5
+				inst := &sendWindowTestInst{}
+				h := newHooks(zap.NewNop(), cfg, inst, true)
+				h.SetBeforeRequestWrite(func(_ context.Context, _ *models.TestCase, _ *time.Time, _ string, _ time.Duration) (time.Time, bool, error) {
+					return time.Time{}, false, wantErr
+				})
+				req := models.GrpcReq{
+					Headers: models.GrpcHeaders{
+						PseudoHeaders:   map[string]string{":authority": ln.Addr().String(), ":path": "/o.O/Abort", ":method": "POST", ":scheme": "http"},
+						OrdinaryHeaders: map[string]string{"content-type": "application/grpc"},
+					},
+					Timestamp: time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+				}
+				req.SetMessages([]models.GrpcLengthPrefixedMessage{{}})
+				tc := &models.TestCase{
+					Version: models.GetVersion(),
+					Kind:    models.GRPC_EXPORT,
+					Name:    "grpc-abort",
+					AppPort: uint16(pn),
+					GrpcReq: req,
+				}
+				_, err = h.SimulateRequest(context.Background(), tc, "test-set-3")
+				require.ErrorIs(t, err, wantErr)
+				require.Equal(t, int32(0), hits.Load(), "aborted gRPC test must never reach app")
+				inst.mu.Lock()
+				defer inst.mu.Unlock()
+				require.Empty(t, inst.afterLags, "aborted gRPC request must not report send lag")
+				require.Equal(t, 1, inst.afterPlain, "aborted gRPC request must still close out AfterSimulate")
+			})
 		})
 	}
 }

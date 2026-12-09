@@ -54,8 +54,10 @@ type Hooks struct {
 // written on its connection (httptrace GotConn for HTTP/streaming, before
 // NewStream for gRPC). sinceFreeze is the real elapsed time since
 // BeforeSimulate began. Returning ok=true with a non-zero reanchoredAt resets
-// the lag measurement origin to reanchoredAt.
-type BeforeRequestWriteHook func(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string, sinceFreeze time.Duration) (reanchoredAt time.Time, ok bool)
+// the lag measurement origin to reanchoredAt. Returning a non-nil error aborts
+// the request before any bytes reach the app and fails the test case with that
+// error.
+type BeforeRequestWriteHook func(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string, sinceFreeze time.Duration) (reanchoredAt time.Time, ok bool, err error)
 
 // SetBeforeRequestWrite installs a hook invoked immediately before each
 // simulated request is written to the application connection. Call before
@@ -152,7 +154,7 @@ func (h *Hooks) afterSimulate(ctx context.Context, tcName, testSetID string, sen
 // simulated test case. freezeBegan must be captured immediately before
 // beforeSimulate so any stall inside BeforeSimulate, on the hook HTTP round
 // trip, or between BeforeSimulate and connection readiness is included.
-func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context), func() time.Duration) {
+func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context) error, func() time.Duration) {
 	if provenswitch.On() && len(tc.Real) > 0 {
 		return nil, func() time.Duration { return 0 }
 	}
@@ -161,7 +163,7 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 		anchor      = freezeBegan
 		measuredLag time.Duration
 	)
-	onGotConn := func(_ context.Context) {
+	onGotConn := func(_ context.Context) error {
 		mu.Lock()
 		defer mu.Unlock()
 		lag := time.Since(anchor)
@@ -169,7 +171,11 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 			lag = 0
 		}
 		if h.beforeRequestWrite != nil && at != nil && !at.IsZero() {
-			if newAnchor, ok := h.beforeRequestWrite(hookCtx, tc, at, testSetID, lag); ok && !newAnchor.IsZero() {
+			newAnchor, ok, err := h.beforeRequestWrite(hookCtx, tc, at, testSetID, lag)
+			if err != nil {
+				return err
+			}
+			if ok && !newAnchor.IsZero() {
 				anchor = newAnchor
 				lag = time.Since(anchor)
 				if lag < 0 {
@@ -178,6 +184,7 @@ func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCa
 			}
 		}
 		measuredLag = lag
+		return nil
 	}
 	getLag := func() time.Duration {
 		mu.Lock()

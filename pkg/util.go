@@ -392,8 +392,9 @@ type SimulationConfig struct {
 	// are written to the connection: from httptrace.ClientTrace.GotConn for
 	// HTTP and HTTP streaming (in client.Do's goroutine, after dial and TLS
 	// handshake, for a new or reused connection alike), and immediately before
-	// opening the stream on the dialed connection for gRPC.
-	OnGotConn func(ctx context.Context)
+	// opening the stream on the dialed connection for gRPC. Returning a non-nil
+	// error aborts the request before any request bytes reach the app.
+	OnGotConn func(ctx context.Context) error
 	// TLSConfig, when non-nil, is applied to the http.Transport used by
 	// the replay client. Lets callers pin a specific cert (e.g. for
 	// short-lived replay pods serving a self-signed cert) without
@@ -1290,18 +1291,56 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 }
 
 // withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
-// goroutine right before the request is written to the connection. Any time
-// spent inside onGotConn is held out of the app's answer-stall watchdog.
-func withOnGotConn(req *http.Request, onGotConn func(context.Context)) *http.Request {
+// goroutine right before the request is written to the connection, plus a
+// cancel func and a getter for any abort error returned by onGotConn. Any time
+// spent inside onGotConn is held out of the app's answer-stall watchdog. When
+// onGotConn returns a non-nil error, withOnGotConn closes info.Conn and cancels
+// the request context before returning so net/http and x/net/http2 cannot write
+// request bytes to the app or retry on another connection.
+func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*http.Request, context.CancelFunc, func() error) {
 	if onGotConn == nil {
-		return req
+		return req, func() {}, func() error { return nil }
 	}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) {
-			defer holdAnswerStall(req.Context())()
-			onGotConn(req.Context())
+	simCtx, simCancel := context.WithCancelCause(req.Context())
+	var (
+		mu       sync.Mutex
+		abortErr error
+	)
+	traced := req.WithContext(httptrace.WithClientTrace(simCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			defer holdAnswerStall(simCtx)()
+			if err := onGotConn(simCtx); err != nil {
+				mu.Lock()
+				if abortErr == nil {
+					abortErr = err
+				}
+				mu.Unlock()
+				if info.Conn != nil {
+					_ = info.Conn.Close()
+				}
+				simCancel(err)
+			}
 		},
 	}))
+	getAbortErr := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return abortErr
+	}
+	return traced, func() { simCancel(nil) }, getAbortErr
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
 }
 
 // waitToReSend is the wait of a test request refused at addr on a context
@@ -1757,8 +1796,18 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	logger.Debug("Sending request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
-	prepared.Request = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	defer cancelGotConn()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -1914,8 +1963,23 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	logger.Debug("Sending streaming request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
-	prepared.Request = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	cancelHandedOff := false
+	defer func() {
+		if !cancelHandedOff {
+			cancelGotConn()
+		}
+	}()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -2000,6 +2064,10 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	if cfg.answer != nil {
 		streamReader = &answerReader{ReadCloser: streamReader, w: cfg.answer}
 		handedOff = true
+	}
+	if cfg.OnGotConn != nil {
+		streamReader = &cancelOnCloseReadCloser{ReadCloser: streamReader, cancel: cancelGotConn}
+		cancelHandedOff = true
 	}
 	return &StreamingHTTPResponse{
 		StatusCode:    httpResp.StatusCode,
