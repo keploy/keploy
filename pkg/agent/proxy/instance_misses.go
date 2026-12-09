@@ -63,6 +63,37 @@ type missWindow struct {
 	// startsMu.
 	startsMu sync.Mutex
 	starts   []setStart
+	// bootInfoMu guards bootInfoSeen so pre-first-test boot misses log at INFO
+	// at most once per distinct (protocol, destination) per run (bounded by
+	// maxBootInfoKeys), keeping retry storms and multi-set runs quiet while
+	// surfacing every distinct missing boot destination.
+	bootInfoMu   sync.Mutex
+	bootInfoSeen map[string]struct{}
+}
+
+const maxBootInfoKeys = 64
+
+// claimBootInfoLog reports whether a pre-first-test boot miss with key should
+// emit an INFO line for this run (first occurrence per key up to
+// maxBootInfoKeys); subsequent retries or later sets for the same key return
+// false so they log at Debug.
+func (w *missWindow) claimBootInfoLog(key string) bool {
+	if w == nil || key == "" {
+		return false
+	}
+	w.bootInfoMu.Lock()
+	defer w.bootInfoMu.Unlock()
+	if w.bootInfoSeen == nil {
+		w.bootInfoSeen = make(map[string]struct{})
+	}
+	if _, dup := w.bootInfoSeen[key]; dup {
+		return false
+	}
+	if len(w.bootInfoSeen) >= maxBootInfoKeys {
+		return false
+	}
+	w.bootInfoSeen[key] = struct{}{}
+	return true
 }
 
 // setStart is a test set's start on a misses window (cutMissesAtSetStart):
