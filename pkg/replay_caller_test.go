@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -349,5 +350,76 @@ func TestATestThroughTheAgentCarriesTheAgentsCredential(t *testing.T) {
 	defer agent.mu.Unlock()
 	if len(agent.auths) != 1 || agent.auths[0] != "Bearer tok" {
 		t.Fatalf("the agent was sent credentials %q, want [\"Bearer tok\"]", agent.auths)
+	}
+}
+
+// fixedReach says every address on port unreachable is one the host cannot
+// reach the app at, and every other one reachable.
+type fixedReach struct{ unreachable uint16 }
+
+func (r fixedReach) UnreachableAppPort(_ context.Context, _ string, port, _ uint16) string {
+	if port == r.unreachable {
+		return "the port is not published"
+	}
+	return ""
+}
+
+// A test sent to an address the host cannot reach the app at is dialed
+// directly, as before this feature, and never through the agent: the agent,
+// in the app's network namespace, would reach the app, and the test would
+// pass where the user's own client cannot. A reachable one goes through the
+// agent.
+func TestATestTheHostCannotReachTheAppAtIsDialedDirectly(t *testing.T) {
+	direct, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = direct.Close() }()
+	accepted := make(chan struct{}, 4)
+	go func() {
+		for {
+			c, err := direct.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			_ = c.Close()
+		}
+	}()
+	directPort := portOfAddr(t, direct.Addr().String())
+	agent := startFakeReplayAgent(t, direct.Addr().String())
+	u, _ := url.Parse("http://127.0.0.1:8080")
+	tc := httpTestCase(u, "/", "10.0.0.7:4000", 8080)
+
+	for _, r := range []struct {
+		name    string
+		reach   AppPortReachability
+		through bool
+	}{
+		{"the host cannot reach it", fixedReach{unreachable: directPort}, false},
+		{"the host reaches it", fixedReach{unreachable: 1}, true},
+		{"no reachability check", nil, true},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			before := len(agent.seen())
+			cfg := SimulationConfig{ReplayCallerVia: agent.via, AppPortReachability: r.reach}
+			dial := replayCallerDial(cfg, tc, tc.HTTPReq.URL, tc.HTTPReq.URL, 8080, true)
+			if dial == nil {
+				t.Fatal("no dial: the test is not one the agent could show its caller")
+			}
+			c, err := dial(context.Background(), "tcp", direct.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.Close()
+			select {
+			case <-accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the app was not reached")
+			}
+			if got := len(agent.seen()) - before; (got == 1) != r.through {
+				t.Fatalf("through the agent: %v (%d lines), want %v", got == 1, got, r.through)
+			}
+		})
 	}
 }

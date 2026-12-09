@@ -53,6 +53,9 @@ type replayDial func(ctx context.Context, network, addr string) (net.Conn, error
 //     (another port, another host, as test.host does) is sent where they
 //     said.
 //
+// Even then, a connection to an address the host cannot reach the app at
+// (AppPortReachability) is dialed directly, as before (unreachableFromHost).
+//
 // isHTTP says whether original and target are URLs (else authorities).
 func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, target string, appPort uint16, isHTTP bool) replayDial {
 	if cfg.ReplayCallerVia == "" || cfg.TargetFromURL || appPort == 0 || tc == nil || replaycaller.OffInEnv() {
@@ -73,7 +76,19 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 		return nil
 	}
 	via, auth, h := cfg.ReplayCallerVia, cfg.ReplayCallerAuth, replaycaller.For(caller, appPort)
+	reach := cfg.AppPortReachability
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// A test whose address the host cannot reach the app at (a port the
+		// app's container does not publish, or publishes while the app
+		// listens only on its own loopback) is dialed directly, as before:
+		// the agent, in the app's network namespace, would reach the app
+		// anyway, and the test would pass where the user's own client
+		// cannot, and replay would no longer say why
+		// (UnreachableAppPortError). Showing the app its caller changes
+		// who the app sees, never whether the test reaches it.
+		if unreachableFromHost(ctx, reach, addr, appPort) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
 		// The connection names the address the test was sent to as its peer,
 		// as a direct dial's would (replaycaller.DialOptions.Remote): resolved
 		// as the transport would resolve it, the agent's line naming the
@@ -117,4 +132,22 @@ func replayHostIsTheApps(host, original string, isHTTP bool) bool {
 	}
 	recorded, _, ok := replayHostPort(original, isHTTP)
 	return ok && strings.EqualFold(host, recorded)
+}
+
+// unreachableFromHost reports whether reach says the app's server on appPort
+// cannot be reached at addr (host:port) from the host. "" (reachable, or it
+// cannot tell) and no reach are false.
+func unreachableFromHost(ctx context.Context, reach AppPortReachability, addr string, appPort uint16) bool {
+	if reach == nil {
+		return false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return false
+	}
+	return reach.UnreachableAppPort(ctx, host, uint16(n), appPort) != ""
 }
