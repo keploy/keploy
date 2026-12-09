@@ -432,7 +432,9 @@ type MockManager struct {
 	// it with the next set's seeded value rather than clearing it: the clear
 	// used to happen in ResetForReplaySession, then moved to staging, and
 	// staging is also where the seed lands. Read under swapMu.RLock.
-	firstWindowStart time.Time
+	firstWindowStart       time.Time
+	firstWindowStartAtomic atomic.Pointer[time.Time]
+	bootEpochs             bootEpochStore
 
 	// testFiredThisSet is the TIER-ROUTING half of what firstWindowStart used
 	// to answer alone. They are separate now because they are seeded at
@@ -2402,6 +2404,16 @@ func (o mockOwner) own(in []*models.Mock) []*models.Mock {
 	return out
 }
 
+func (m *MockManager) setFirstWindowStartLocked(t time.Time) {
+	m.firstWindowStart = t
+	if t.IsZero() {
+		m.firstWindowStartAtomic.Store(nil)
+		return
+	}
+	tc := t
+	m.firstWindowStartAtomic.Store(&tc)
+}
+
 // firstRecordedStartLocked is the start of the current set's first recorded
 // test as far as the manager knows it: the earlier of the start-up cutoff
 // (SeedStartupCutoff, or the earliest window staged) and the first recorded
@@ -2532,7 +2544,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	// comparison below (everything is trivially after 2000).
 	if !start.IsZero() && !start.Equal(models.BaseTime) {
 		if m.firstWindowStart.IsZero() || start.Before(m.firstWindowStart) {
-			m.firstWindowStart = start
+			m.setFirstWindowStartLocked(start)
 		}
 		m.testFiredThisSet = true
 	}
@@ -2685,7 +2697,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.scopeFiredThisSet = false
 			// Install this set's seeded cutoff. Zero when nothing was seeded,
 			// which is exactly the historical clear.
-			m.firstWindowStart = m.cutoffSeeded
+			m.setFirstWindowStartLocked(m.cutoffSeeded)
 			m.cutoffSeeded = time.Time{}
 			// Install this set's recorded windows, or none: a set the replayer
 			// did not seed must not inherit the previous set's.
@@ -2704,6 +2716,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.windowMu.Unlock()
 			// The previous set's recording is not this one's.
 			m.statedKinds.Store(nil)
+			m.bootEpochs.reset()
 		}
 		// Wave-3 H3 fix: include BOTH filtered (per-test) and unfiltered
 		// (session + connection) mocks in the startup pool during initial
@@ -2755,6 +2768,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		}
 	}
 	m.noteStatedLifetimes(filtered, unfiltered, explicitStartup)
+	m.noteBootEpochsLocked(filtered, unfiltered, explicitStartup)
 	if unfWin != nil {
 		m.noteStatedKindsMap(unfWin.store.StatedKinds())
 	}
@@ -3022,11 +3036,13 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 
 	var newStartup *TreeDb
 	var newStartupKeys map[*models.Mock]models.TestModeInfo
+	var startupEntries []startupEntry
 	if !keepStartupInPlace {
 		newStartup = NewTreeDb(customComparator)
 		newStartup.bootBuilt = !m.testFiredThisSet && !m.scopeFiredThisSet
 		newStartup.hold(startupHeld)
 		newStartupKeys = make(map[*models.Mock]models.TestModeInfo, len(startupInit)+len(explicitStartup))
+		startupEntries = make([]startupEntry, 0, len(startupInit)+len(explicitStartup))
 		for idx, mk := range startupInit {
 			if mk == nil {
 				continue
@@ -3034,9 +3050,13 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			if mk.TestModeInfo.SortOrder == 0 {
 				mk.TestModeInfo.SortOrder = int64(idx) + 1
 			}
-			key := tierKey(mk, idx)
-			newStartup.insert(key, mk)
-			newStartupKeys[mk] = key
+			startupEntries = append(startupEntries, startupEntry{
+				mk:            mk,
+				id:            idx,
+				baseSortOrder: mk.TestModeInfo.SortOrder,
+				isSessionTail: isInitialStaging && !bootCutoff.IsZero() && idx >= bootFilteredCount &&
+					(mk.Spec.ReqTimestampMock.IsZero() || !mk.Spec.ReqTimestampMock.Before(bootCutoff)),
+			})
 		}
 	}
 
@@ -3066,10 +3086,13 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			}
 			// Tier-local key with an ID offset by a large constant so it cannot
 			// collide with the startup IDs above (0..N).
-			key := tierKey(mk, 1_000_000+idx)
-			newStartup.insert(key, mk)
-			newStartupKeys[mk] = key
+			startupEntries = append(startupEntries, startupEntry{
+				mk:            mk,
+				id:            1_000_000 + idx,
+				baseSortOrder: mk.TestModeInfo.SortOrder,
+			})
 		}
+		populateStartupTree(newStartup, newStartupKeys, startupEntries)
 	}
 
 	if fenced {
@@ -5244,6 +5267,7 @@ func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
 	ownForStaging(&mocks)
+	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
@@ -5429,6 +5453,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	defer m.swapMu.Unlock()
 	m.unfilteredWin.Store(nil)
 	ownForStaging(&mocks)
+	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
@@ -6459,8 +6484,73 @@ func (m *MockManager) SeedStartupCutoff(start time.Time) {
 	// Parking it here instead would strand the value until the NEXT boundary,
 	// where it would install a cutoff belonging to the wrong set.
 	if m.firstWindowStart.IsZero() || start.Before(m.firstWindowStart) {
-		m.firstWindowStart = start
+		m.setFirstWindowStartLocked(start)
 	}
+}
+
+// StartupCutoff returns the staged test set's first-recorded-test cutoff
+// timestamp (zero when no test window or startup cutoff has been seeded).
+// Implements integrations.StartupCutoffProvider lock-free so exact views can
+// consult it under any lock ordering.
+func (m *MockManager) StartupCutoff() time.Time {
+	var first time.Time
+	if p := m.firstWindowStartAtomic.Load(); p != nil {
+		first = *p
+	}
+	if tw := m.testWindows.Load(); tw.Len() > 0 {
+		if s := tw.Window(0).Start; first.IsZero() || s.Before(first) {
+			first = s
+		}
+	}
+	return first
+}
+
+// noteBootEpochsLocked records positive recorded boot epochs and their
+// earliest request timestamps across staged slices in place under the leaf
+// bootEpochStore lock (zero cloning, O(1) per mock). Caller must hold m.swapMu.
+func (m *MockManager) noteBootEpochsLocked(slices ...[]*models.Mock) {
+	locked := false
+	for _, list := range slices {
+		for _, mk := range list {
+			ep := models.BootEpochOf(mk)
+			if ep <= 0 {
+				continue
+			}
+			wks, _, _ := integrations.ExtractWindowKeys(mk)
+			if !locked {
+				m.bootEpochs.mu.Lock()
+				if m.bootEpochs.idx == nil {
+					m.bootEpochs.idx = &bootEpochIndex{}
+				}
+				locked = true
+			}
+			m.bootEpochs.idx.add(ep, mk.Spec.ReqTimestampMock, mk.Kind, wks)
+		}
+	}
+	if locked {
+		m.bootEpochs.hasAny.Store(true)
+		m.bootEpochs.mu.Unlock()
+	}
+}
+
+// MaxStartupBootEpoch returns the highest positive recorded boot epoch
+// observed in the staged test set's in-memory pools (monotonic within a set
+// until the next set boundary) and active off-heap UnfilteredWindow whose
+// earliest request timestamp precedes cutoff (or across all timestamps when
+// cutoff is zero), scoped to kind and keys when keys are provided.
+// Implements integrations.StartupBootEpochProvider (lock-free on single-boot
+// sets; leaf RLock on multi-boot sets).
+func (m *MockManager) MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, keys ...string) int {
+	if m == nil {
+		return 0
+	}
+	maxEp := m.bootEpochs.maxBefore(cutoff, kind, keys...)
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		if ep := uw.MaxStartupBootEpoch(cutoff, kind, keys...); ep > maxEp {
+			maxEp = ep
+		}
+	}
+	return maxEp
 }
 
 // SeedRecordedWindows installs the recorded [request, response] window of every
@@ -7139,6 +7229,88 @@ func (m *MockManager) bumpHitCount(name string, kind models.Kind) {
 		n.Store(1)
 		m.hitIdx[name] = n
 		m.hitSeeds++
+	}
+}
+
+// startupEntry holds one mock destined for the startup tier along with its
+// tier-local ID and base sort order before boot-epoch ranking is applied.
+type startupEntry struct {
+	mk            *models.Mock
+	id            int
+	baseSortOrder int64
+	isSessionTail bool
+}
+
+// populateStartupTree inserts entries into tree and records each mock's
+// tier-local key in keys. When any entry carries a non-zero recorded boot
+// epoch (models.BootEpochOf > 0), the startup tier prefers the LAST recorded
+// boot first (descending BootEpoch, preserving chronological order within each
+// boot epoch) and falls back to earlier boots only when no later-boot mock
+// matches. Each mock's tier-local ID is preserved unchanged (for
+// transitionBootStartup's bootFilteredCount split), and mk.TestModeInfo is
+// never re-ranked in place so shared session-tier pointers keep their own
+// SortOrder space.
+func populateStartupTree(tree *TreeDb, keys map[*models.Mock]models.TestModeInfo, entries []startupEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	hasMultiBoot := false
+	for _, e := range entries {
+		if !e.isSessionTail && models.BootEpochOf(e.mk) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		for _, e := range entries {
+			key := tierKey(e.mk, e.id)
+			key.SortOrder = e.baseSortOrder
+			tree.insert(key, e.mk)
+			keys[e.mk] = key
+		}
+		return
+	}
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		ea, eb := entries[a], entries[b]
+		if ea.isSessionTail != eb.isSessionTail {
+			if !ea.isSessionTail {
+				return -1
+			}
+			return 1
+		}
+		if !ea.isSessionTail {
+			bootA, bootB := models.BootEpochOf(ea.mk), models.BootEpochOf(eb.mk)
+			if bootA != bootB {
+				if bootA > bootB {
+					return -1
+				}
+				return 1
+			}
+		}
+		if ea.baseSortOrder != eb.baseSortOrder {
+			if ea.baseSortOrder < eb.baseSortOrder {
+				return -1
+			}
+			return 1
+		}
+		if ea.id != eb.id {
+			if ea.id < eb.id {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	for rank, idx := range order {
+		e := entries[idx]
+		key := tierKey(e.mk, e.id)
+		key.SortOrder = int64(rank) + 1
+		tree.insert(key, e.mk)
+		keys[e.mk] = key
 	}
 }
 

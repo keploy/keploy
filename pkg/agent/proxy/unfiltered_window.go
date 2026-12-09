@@ -104,6 +104,7 @@ type UnfilteredWindow struct {
 
 	totalCount       int
 	maxFullSortOrder int64
+	bootEpochs       *bootEpochIndex
 	pinnedIdxs       map[uint32]struct{}
 	pinnedKinds      map[models.Kind]bool
 	replacedNames    map[string]bool
@@ -183,6 +184,7 @@ func NewUnfilteredWindow(store *DiskMocks, budgetBytes int64, replaced map[strin
 		budgetBytes:      budgetBytes,
 		logger:           logger,
 		totalCount:       total,
+		bootEpochs:       store.bootEpochSnapshot(),
 		maxFullSortOrder: maxSort,
 		pinnedIdxs:       make(map[uint32]struct{}),
 		pinnedKinds:      make(map[models.Kind]bool),
@@ -211,6 +213,17 @@ func (w *UnfilteredWindow) BeginCall() func() {
 
 // InFlight returns the number of matcher calls currently holding the in-flight guard.
 func (w *UnfilteredWindow) InFlight() int64 { return w.inFlight.Load() }
+
+// MaxStartupBootEpoch returns the highest positive recorded boot epoch in the
+// backing DiskMocks store whose earliest request timestamp precedes cutoff (or
+// across all timestamps when cutoff is zero), scoped to kind and keys when
+// keys are provided. Lock-free (bootEpochs is immutable after construction).
+func (w *UnfilteredWindow) MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, keys ...string) int {
+	if w == nil {
+		return 0
+	}
+	return w.bootEpochs.maxBefore(cutoff, kind, keys...)
+}
 
 // noteMidTestHeapPressure sets the shrinkPending flag if Go heap is at
 // or above 85% of GOMEMLIMIT without performing any mid-test eviction.
