@@ -148,6 +148,8 @@ type DiskMocks struct {
 	windowKeyExtractor WindowKeyExtractor
 	ingestAccs         map[models.Kind]integrations.WindowIngestAccumulator
 	maxPreSetSortOrder int64
+	bootEpochs         *bootEpochIndex
+	bootEpochsShared   bool
 	statedKinds        map[models.Kind]bool
 	byKeyBytes         int64
 }
@@ -379,6 +381,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
 	}
+	bootEp := models.BootEpochOf(m)
+	var bootWindowKeys []string
+	bootKeysExtracted := false
 	if m.StatesLifetime() {
 		if d.statedKinds == nil {
 			d.statedKinds = make(map[models.Kind]bool)
@@ -407,6 +412,8 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		if d.windowKeyExtractor != nil {
 			meta.windowKeys, meta.pinned, meta.protoFlags = d.windowKeyExtractor(m)
+			bootWindowKeys = meta.windowKeys
+			bootKeysExtracted = true
 		}
 		if err := d.compact.add(m, e, meta); err != nil {
 			return fmt.Errorf("disk mocks: compact index %q: %w", m.Name, err)
@@ -450,6 +457,20 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			d.byKey[dk] = append(d.byKey[dk], m.Name)
 			d.byKeyBytes += int64(len(m.Name)) + 16
 		}
+	}
+	if bootEp > 0 {
+		if !bootKeysExtracted && d.windowKeyExtractor != nil {
+			bootWindowKeys, _, _ = d.windowKeyExtractor(m)
+		}
+		if d.bootEpochs == nil {
+			d.bootEpochs = &bootEpochIndex{}
+		} else if d.bootEpochsShared {
+			// Copy-on-write only if a caller appends after a window has
+			// already borrowed the finalized snapshot.
+			d.bootEpochs = d.bootEpochs.clone()
+			d.bootEpochsShared = false
+		}
+		d.bootEpochs.add(bootEp, m.Spec.ReqTimestampMock, m.Kind, bootWindowKeys)
 	}
 	if models.IsCarryOver(m) {
 		d.carry = append(d.carry, e)
@@ -1805,6 +1826,23 @@ func (d *DiskMocks) MaxFullSortOrder() int64 {
 		return d.maxPreSetSortOrder
 	}
 	return n
+}
+
+// bootEpochSnapshot returns an immutable snapshot of the store's positive
+// recorded boot epochs and their earliest request timestamps (nil when no
+// recording carries boot_epoch > 0). Shares d.bootEpochs directly with zero
+// cloning; any subsequent Add copies on write.
+func (d *DiskMocks) bootEpochSnapshot() *bootEpochIndex {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.bootEpochs == nil {
+		return nil
+	}
+	d.bootEpochsShared = true
+	return d.bootEpochs
 }
 
 // StatedKinds returns a copy of all kinds that had at least one mock with

@@ -13,15 +13,20 @@ import (
 // keyedLaxRead, cursorPick, MatchPhaseSchema, and CallOutcomeEvent) to
 // package http_test so tests can drive a real proxy.MockManager + UnfilteredWindow.
 func MatchForWindowTest(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, statefulMocks bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
-	return matchForWindowTestWith(ctx, method, rawURL, headers, body, mockDb, base, urlNoise, autoURLDynamic, false, statefulMocks)
+	return matchForWindowTestWith(ctx, method, rawURL, headers, body, mockDb, base, urlNoise, autoURLDynamic, false, statefulMocks, false)
 }
 
 // MatchStrictNoiseForWindowTest exposes HTTP's match path with schemaNoiseStrict=true.
 func MatchStrictNoiseForWindowTest(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, statefulMocks bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
-	return matchForWindowTestWith(ctx, method, rawURL, headers, body, mockDb, base, urlNoise, autoURLDynamic, true, statefulMocks)
+	return matchForWindowTestWith(ctx, method, rawURL, headers, body, mockDb, base, urlNoise, autoURLDynamic, true, statefulMocks, false)
 }
 
-func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, schemaNoiseStrict, statefulMocks bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
+// MatchWithCorrelationForWindowTest exposes HTTP's match path with mockCorrelation=true.
+func MatchWithCorrelationForWindowTest(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, statefulMocks bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
+	return matchForWindowTestWith(ctx, method, rawURL, headers, body, mockDb, base, urlNoise, autoURLDynamic, false, statefulMocks, true)
+}
+
+func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation bool) (bool, *models.Mock, string, *models.MockMismatchReport, error) {
 	h := newHTTP()
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -39,7 +44,7 @@ func matchForWindowTestWith(ctx context.Context, method, rawURL string, headers 
 		header: headers,
 		body:   body,
 	}
-	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, schemaNoiseStrict, statefulMocks, false)
+	ok, stub, diag, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
 	if err != nil {
 		return false, nil, "", nil, err
 	}
