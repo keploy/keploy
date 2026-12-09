@@ -212,14 +212,9 @@ func TestRunTestSet_KeptAliveSecondSetDoesNotFireIntoNeverReadyApp(t *testing.T)
 // set 2, set 2 detects that the port now accepts, clears the never-ready mark,
 // and runs its tests normally.
 func TestRunTestSet_KeptAliveSecondSetRecoversWhenAppStartsListening(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	// Close first so set 1 sees ECONNREFUSED, then re-bind on the same port
-	// before set 2.
-	_ = ln.Close()
+	// Hold the port for the test's life without listening so set 1 sees
+	// ECONNREFUSED and no parallel test can steal it before ListenShared below.
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(testnet.SharedPort(t)))
 
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Command = "replay"
@@ -244,11 +239,8 @@ func TestRunTestSet_KeptAliveSecondSetRecoversWhenAppStartsListening(t *testing.
 		t.Fatalf("set 1 simulated %d requests, want 0", spy.simulated.Load())
 	}
 
-	// Start listening on addr before set 2.
-	srvLn, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Skipf("could not rebind ephemeral port %s: %v", addr, err)
-	}
+	// Start listening on addr beside the port hold before set 2.
+	srvLn := testnet.ListenShared(t, "tcp", addr)
 	srv := &httptest.Server{
 		Listener: srvLn,
 		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -269,6 +261,9 @@ func TestRunTestSet_KeptAliveSecondSetRecoversWhenAppStartsListening(t *testing.
 	}
 	if got := spy.simulated.Load(); got != 2 {
 		t.Errorf("set 2 SimulateRequest calls = %d, want 2", got)
+	}
+	if why, keptAddr := h.replayer.keptAppNeverReady(); why != "" || keptAddr != "" {
+		t.Errorf("keptAppNeverReady after set 2 recovery = (%q, %q), want (\"\", \"\")", why, keptAddr)
 	}
 }
 
