@@ -82,6 +82,19 @@ func init() {
 	Register("agent", Agent)
 }
 
+// replayCallerNamer is what the agent's API server names a replayed test
+// case's recorded caller to the application with: the agent service's, in
+// test mode where its hooks can (agent.Agent.ReplayCallerNamer), else nil and
+// the server forwards no replayed call.
+func replayCallerNamer(a agent.Service) coreAgent.ReplayCallerNamer {
+	if r, ok := a.(interface {
+		ReplayCallerNamer() coreAgent.ReplayCallerNamer
+	}); ok {
+		return r.ReplayCallerNamer()
+	}
+	return nil
+}
+
 // agentFailed separates an agent that died from the ways a healthy one ends.
 // Setup returns nil when the process is stopped before the agent announced its
 // port, and context.Canceled when a serving agent is stopped (SIGTERM from the
@@ -562,7 +575,10 @@ func Agent(ctx context.Context, logger *zap.Logger, conf *config.Config, service
 						utils.MarkBootReady()
 						return
 					}
-					startAgentServer(serverCtx, logger, p, isDocker, router)
+					// In test mode the server also forwards replayed calls,
+					// showing the application each test case's recorded
+					// caller (routes.WithReplayCallers), where the hooks can.
+					startAgentServer(routes.WithReplayCallers(serverCtx, replayCallerNamer(a)), logger, p, isDocker, router)
 				}
 			}()
 			// Join the agent HTTP server goroutine before returning so active

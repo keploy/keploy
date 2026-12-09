@@ -69,6 +69,23 @@ type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
 }
 
+// ReplayCallerNamer is the optional extension implemented by hooks that can
+// show the application, at replay, the caller a test case recorded
+// (TestCase.ClientAddr): the linux hooks, through the main eBPF object's
+// getpeername hooks, which load attaches in every mode. The agent's replay
+// handler (pkg/agent/routes, replay_caller.go) dials the application with it
+// in its dialer's Control. Hooks without it (macOS, Windows) leave the agent
+// forwarding no replayed call: it does not say it can
+// (models.CapabilityReplayCaller), so the replayer sends each test case to
+// the application as before.
+type ReplayCallerNamer interface {
+	// NameReplayedCaller, in the Control of a dialer that is about to
+	// connect to the application on network (tcp4 or tcp6), names caller to
+	// the application as that connection's peer, and reports whether it
+	// did. Best effort: it never fails the dial.
+	NameReplayedCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool
+}
+
 // DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
 // receive dedicated slot ports per agent lifetime. Must match
 // KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by

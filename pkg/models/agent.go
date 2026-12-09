@@ -1854,3 +1854,12 @@ const AgentCapabilitiesHeader = "X-Keploy-Agent-Capabilities"
 // agent that moves the binds (its kernel cannot steer them) does not say it:
 // its death leaves the application's ports refusing calls.
 const CapabilityIngressFailOpen = "ingress-fail-open"
+
+// CapabilityReplayCaller (AgentCapabilitiesHeader) says the agent forwards
+// replayed calls (pkg/replaycaller): its API port takes a connection that
+// begins with a PROXY protocol v1 line naming a test case's recorded caller,
+// dials the application's port showing it that caller, and pipes the bytes.
+// Said only by an agent in test mode whose hooks can name the caller (Linux).
+// The replayer sends no such line to an agent that does not say it: its HTTP
+// server would answer it 400.
+const CapabilityReplayCaller = "replay-caller"

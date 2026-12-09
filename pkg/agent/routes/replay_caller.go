@@ -1,0 +1,234 @@
+package routes
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+	"time"
+
+	"go.uber.org/zap"
+
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/neterr"
+	"go.keploy.io/server/v3/pkg/replaycaller"
+)
+
+// Replayed callers: keploy test shows the application the caller each test
+// case recorded (pkg/replaycaller says how and why). The replayer sends such
+// a test case to this agent's API port, beginning the connection with a
+// PROXY protocol v1 line; the API listener tells those connections from its
+// HTTP ones by their first bytes (sniffListener) and hands them to the
+// replayed-call forwarder here, which dials the application's port naming
+// the caller (coreAgent.ReplayCallerNamer) and pipes the bytes both ways.
+//
+// The agent shares the application's network namespace in every mode it
+// replays in (natively the host's, in Docker the application's container's,
+// in Kubernetes the pod's), so the application's port is the agent's
+// loopback's, as it is for record's ingress.
+
+// replayCallersKey carries the replayed-call forwarder of the agent's API
+// server (WithReplayCallers).
+type replayCallersKey struct{}
+
+// WithReplayCallers returns ctx carrying namer, for StartAgentServer to
+// forward replayed calls with: its listener then hands a connection that
+// begins with a PROXY line to the forwarder, and /agent/health says
+// models.CapabilityReplayCaller. A nil namer leaves ctx as it is: the server
+// forwards nothing and says nothing, as before. The agent command sets it
+// from the agent service, only in test mode (agent.Agent.ReplayCallerNamer).
+func WithReplayCallers(ctx context.Context, namer coreAgent.ReplayCallerNamer) context.Context {
+	if namer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, replayCallersKey{}, namer)
+}
+
+// replayCallersFrom is the namer WithReplayCallers put on ctx, or nil.
+func replayCallersFrom(ctx context.Context) coreAgent.ReplayCallerNamer {
+	n, _ := ctx.Value(replayCallersKey{}).(coreAgent.ReplayCallerNamer)
+	return n
+}
+
+// forwardsReplayedCallers reports whether the server that answers a request
+// on ctx forwards replayed calls: StartAgentServer puts its namer on every
+// request's context only once its listener sniffs for them.
+func forwardsReplayedCallers(ctx context.Context) bool {
+	return replayCallersFrom(ctx) != nil
+}
+
+const (
+	// replayLineWait bounds the read of a replayed call's PROXY line once
+	// its first bytes said it is one: the replayer writes it whole, at once.
+	replayLineWait = 5 * time.Second
+	// replayDialWait bounds each dial of the application's port: on its own
+	// network namespace's loopback a dial is answered at once, accepted or
+	// refused, and an application still starting refuses it.
+	replayDialWait = 5 * time.Second
+	// replayAckWait bounds the write of the agent's one-byte answer.
+	replayAckWait = 5 * time.Second
+)
+
+// replayForwarder forwards replayed calls to the application.
+type replayForwarder struct {
+	logger *zap.Logger
+	namer  coreAgent.ReplayCallerNamer
+	// isLocal says whether an address is one of the network namespace's own
+	// (util.IsLocalAddr); a test's otherwise.
+	isLocal func(netip.Addr) (bool, error)
+}
+
+func newReplayForwarder(logger *zap.Logger, namer coreAgent.ReplayCallerNamer) *replayForwarder {
+	return &replayForwarder{logger: logger, namer: namer, isLocal: util.IsLocalAddr}
+}
+
+// replayTargets is where a replayed call whose line names dst is dialed, in
+// order: dst itself when it is the loopback or one of the network
+// namespace's own addresses (isLocal), else the loopback, IPv4's and then
+// IPv6's, on dst's port. Never another address: the forwarder is reachable by
+// whatever can reach the agent's API port, and must not relay a connection
+// off the host to wherever its line says. An address isLocal cannot answer
+// for is taken as not local.
+func replayTargets(dst netip.AddrPort, isLocal func(netip.Addr) (bool, error)) []netip.AddrPort {
+	a := dst.Addr().Unmap()
+	port := dst.Port()
+	if a.IsLoopback() {
+		return []netip.AddrPort{netip.AddrPortFrom(a, port)}
+	}
+	if a.IsValid() && !a.IsUnspecified() && !a.IsMulticast() && isLocal != nil {
+		if ok, err := isLocal(a); err == nil && ok {
+			return []netip.AddrPort{netip.AddrPortFrom(a, port)}
+		}
+	}
+	return []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port),
+		netip.AddrPortFrom(netip.IPv6Loopback(), port),
+	}
+}
+
+// serve forwards one replayed call: c's first bytes, in br, are its PROXY
+// line, and what follows in br and on c is the replayer's for the
+// application. A line that is not one (replaycaller.Parse: UNKNOWN, a
+// malformed or overlong line, mixed families) or names port 0 closes c with
+// no answer. Otherwise it dials the application (dialApp), answers how that
+// went (replaycaller.AckOK, AckRefused or AckFailed), and on AckOK pipes the
+// bytes both ways until both sides are done or ctx (the server's) ends.
+func (f *replayForwarder) serve(ctx context.Context, c net.Conn, br *bufio.Reader) {
+	_ = c.SetReadDeadline(time.Now().Add(replayLineWait))
+	line, err := replaycaller.ReadLine(br)
+	if err == nil {
+		var h replaycaller.Header
+		if h, err = replaycaller.Parse(line); err == nil && h.Dst.Port() == 0 {
+			err = errors.New("the PROXY line names port 0")
+		}
+		if err == nil {
+			_ = c.SetReadDeadline(time.Time{})
+			f.forward(ctx, c, br, h)
+			return
+		}
+	}
+	f.logger.Debug("closed a connection to the agent's API that began with \"PROXY \" but is not a replayed call keploy test sends",
+		zap.Stringer("from", c.RemoteAddr()), zap.Error(err))
+	_ = c.Close()
+}
+
+// forward dials the application for h, answers, and pipes.
+func (f *replayForwarder) forward(ctx context.Context, c net.Conn, br *bufio.Reader, h replaycaller.Header) {
+	app, named, refused, err := f.dialApp(ctx, h)
+	ack := replaycaller.AckOK
+	switch {
+	case err == nil:
+	case refused:
+		ack = replaycaller.AckRefused
+	default:
+		ack = replaycaller.AckFailed
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(replayAckWait))
+	_, werr := c.Write([]byte{ack})
+	_ = c.SetWriteDeadline(time.Time{})
+	if err != nil || werr != nil {
+		if err != nil && !refused {
+			f.logger.Debug("keploy could not reach the application's port for a replayed test case",
+				zap.Uint16("port", h.Dst.Port()), zap.Error(err))
+		}
+		if app != nil {
+			_ = app.Close()
+		}
+		_ = c.Close()
+		return
+	}
+	if !named {
+		f.logger.Debug("the application sees keploy's address, not the caller its test case recorded, as the caller of a replayed test case",
+			zap.Uint16("port", h.Dst.Port()))
+	}
+	pipeReplayed(ctx, c, br, app)
+}
+
+// dialApp dials the application for h at each of replayTargets in turn,
+// naming h.Src as the caller of each dial (the namer, in the dialer's
+// Control), until one is accepted. refused reports that some target refused
+// the dial: nothing listens there yet, and the replayer re-sends as it does
+// a refused dial of its own. named reports whether the accepted connection's
+// caller was named.
+func (f *replayForwarder) dialApp(ctx context.Context, h replaycaller.Header) (app net.Conn, named, refused bool, err error) {
+	for _, to := range replayTargets(h.Dst, f.isLocal) {
+		named = false
+		d := net.Dialer{Timeout: replayDialWait}
+		if f.namer != nil {
+			d.Control = func(network, _ string, rc syscall.RawConn) error {
+				named = f.namer.NameReplayedCaller(rc, network, h.Src)
+				return nil
+			}
+		}
+		c, derr := d.DialContext(ctx, "tcp", to.String())
+		if derr == nil {
+			return c, named, false, nil
+		}
+		if neterr.IsConnRefused(derr) {
+			refused = true
+		}
+		err = derr
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, false, refused, err
+}
+
+// pipeReplayed copies the replayer's bytes (from, which holds what was read
+// past the PROXY line, then c) to app and app's to c, until both directions
+// are done: each end's FIN is passed on as a half-close of the other's
+// connection, so a request whose client half-closes still gets its answer,
+// and an error on either side closes both. ctx's end (the agent's server
+// stopping) closes both at once.
+func pipeReplayed(ctx context.Context, c net.Conn, from io.Reader, app net.Conn) {
+	closeBoth := func() {
+		_ = c.Close()
+		_ = app.Close()
+	}
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	defer closeBoth()
+	done := make(chan struct{}, 2)
+	half := func(dst net.Conn, src io.Reader) {
+		defer func() { done <- struct{}{} }()
+		if _, err := io.Copy(dst, src); err != nil {
+			closeBoth()
+			return
+		}
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			if cw.CloseWrite() == nil {
+				return
+			}
+		}
+		closeBoth()
+	}
+	go half(app, from)
+	go half(c, app)
+	<-done
+	<-done
+}
