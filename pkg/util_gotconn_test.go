@@ -13,8 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 )
 
@@ -285,7 +283,11 @@ func TestSimulateHTTP_H2COnGotConnFinishesBeforeHandler(t *testing.T) {
 		before.Store(calls.Load() > 0)
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := httptest.NewServer(h2c.NewHandler(h, &http2.Server{}))
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.Protocols = &protocols
+	srv.Start()
 	defer srv.Close()
 
 	tc := &models.TestCase{
