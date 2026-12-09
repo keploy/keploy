@@ -253,6 +253,7 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 	clk := &stall.ManualClock{}
 	const grace = time.Second
 	var gotConnCalls atomic.Int32
+	var gotConnCtxErr error
 	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
 	resp, err := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		Unbounded:  true,
@@ -261,9 +262,11 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 		OnGotConn: func(ctx context.Context) error {
 			gotConnCalls.Add(1)
 			advanceAnswerStallClock(t, ctx, clk, grace)
+			gotConnCtxErr = ctx.Err()
 			return nil
 		},
 	})
+	require.NoError(t, gotConnCtxErr, "OnGotConn wait must not cancel request context via answer stall cut")
 	require.NoError(t, err, "OnGotConn wait must not accrue against answer stall grace")
 	require.NotNil(t, resp)
 	require.Equal(t, int32(1), gotConnCalls.Load())
@@ -293,6 +296,7 @@ func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
 	clk := &stall.ManualClock{}
 	const grace = time.Second
 	var calls atomic.Int32
+	var gotConnCtxErr error
 	resp, err := SimulateHTTP(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
 		Unbounded:     true,
 		StallGrace:    grace,
@@ -301,9 +305,11 @@ func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
 		OnGotConn: func(ctx context.Context) error {
 			calls.Add(1)
 			advanceAnswerStallClock(t, ctx, clk, grace)
+			gotConnCtxErr = ctx.Err()
 			return nil
 		},
 	})
+	require.NoError(t, gotConnCtxErr, "OnGotConn wait must not cancel request context via answer stall cut")
 	require.NoError(t, err, "OnGotConn time must not accrue against answer stall grace")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, int32(1), calls.Load())
