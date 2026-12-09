@@ -161,6 +161,10 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 // caller too.
 const ingressClientAddrEnv = "KEPLOY_INGRESS_CLIENT_ADDR"
 
+// IngressClientAddrEnv is ingressClientAddrEnv, for the docker platform's
+// test that the agent's container is handed the variable under this name.
+const IngressClientAddrEnv = ingressClientAddrEnv
+
 // ingressCallersOff reads ingressClientAddrEnv's value v: whether it turns
 // the naming of callers off. A value it does not know leaves it on, and is
 // said at WARN.

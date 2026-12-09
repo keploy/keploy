@@ -1016,6 +1016,13 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 		envVars = append(envVars, agentForcePauseEnv+"="+v)
 	}
 
+	// The switch that turns off naming each call's real caller to the app
+	// is read by the agent, so it travels to the agent's container too.
+	// Absent unless the user set it.
+	if v := agentIngressClientAddr(); v != "" {
+		envVars = append(envVars, agentIngressClientAddrEnv+"="+v)
+	}
+
 	// The control-plane token, by name only: a bare `KEPLOY_AGENT_TOKEN` entry
 	// makes compose copy the variable from its own environment, and the app
 	// command that runs compose is given it there (see AgentTokenEnv). Never
