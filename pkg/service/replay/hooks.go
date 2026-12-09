@@ -210,6 +210,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			ReplayCallerVia:     h.replayCallerVia(hookCtx),
 		}
 		if h.appAt != nil {
 			cfg.SentTo = func(target *url.URL, host, recordedHost string) { h.noteWhereSent(ctx, target, host, recordedHost) }
@@ -299,6 +300,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			ReplayCallerVia:     h.replayCallerVia(hookCtx),
 		})
 
 		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
@@ -311,6 +313,23 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		return nil, fmt.Errorf("unsupported test case kind: %s", tc.Kind)
 	}
 
+}
+
+// replayCallerVia is where a test case that recorded its caller is sent so
+// that the app is shown that caller (pkg.SimulationConfig.ReplayCallerVia):
+// the agent's API address, from an instrumentation that knows the agent
+// forwards replayed calls (pkg.ReplayCallerRouter), else "" and every test
+// goes to the app as before. Never for a run against a base path (appAt):
+// keploy runs no app there, and the tests go where the base path says.
+func (h *Hooks) replayCallerVia(ctx context.Context) string {
+	if h.appAt != nil {
+		return ""
+	}
+	r, ok := h.instrumentation.(pkg.ReplayCallerRouter)
+	if !ok || r == nil {
+		return ""
+	}
+	return r.ReplayCallerVia(ctx)
 }
 
 // noteHostUnused says, once a run, that the test.host the user set is not where

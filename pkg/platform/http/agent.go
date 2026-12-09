@@ -125,6 +125,10 @@ type AgentClient struct {
 	fromContainerSpec        *sourceContainerSpec
 	restoreFromContainerOnce sync.Once
 
+	// replayCallers is what the agent said of forwarding replayed calls
+	// (ReplayCallerVia), for the agent address it was asked at.
+	replayCallers replayCallersHeard
+
 	// consumedPerTest holds what the agent's last /updatemockparams answer said
 	// about how it reads the consumed history (models.ConsumedScopeHeader).
 	// StoreMocks clears it: a store addresses an agent, possibly a fresh one,
