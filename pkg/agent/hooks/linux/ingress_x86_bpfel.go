@@ -31,7 +31,6 @@ const (
 	ingressProgK_ingressAgentExit   = "k_ingress_agent_exit"
 	ingressProgK_ingressAgentKilled = "k_ingress_agent_killed"
 	ingressProgK_ingressLookup      = "k_ingress_lookup"
-	ingressProgK_ingressOwnConnect  = "k_ingress_own_connect"
 	ingressProgK_ingressRelease     = "k_ingress_release"
 	ingressProgK_ingressSeed        = "k_ingress_seed"
 )
@@ -81,7 +80,6 @@ type ingressProgramSpecs struct {
 	K_ingressAgentExit   *ebpf.ProgramSpec `ebpf:"k_ingress_agent_exit"`
 	K_ingressAgentKilled *ebpf.ProgramSpec `ebpf:"k_ingress_agent_killed"`
 	K_ingressLookup      *ebpf.ProgramSpec `ebpf:"k_ingress_lookup"`
-	K_ingressOwnConnect  *ebpf.ProgramSpec `ebpf:"k_ingress_own_connect"`
 	K_ingressRelease     *ebpf.ProgramSpec `ebpf:"k_ingress_release"`
 	K_ingressSeed        *ebpf.ProgramSpec `ebpf:"k_ingress_seed"`
 }
@@ -174,7 +172,6 @@ type ingressPrograms struct {
 	K_ingressAgentExit   *ebpf.Program `ebpf:"k_ingress_agent_exit"`
 	K_ingressAgentKilled *ebpf.Program `ebpf:"k_ingress_agent_killed"`
 	K_ingressLookup      *ebpf.Program `ebpf:"k_ingress_lookup"`
-	K_ingressOwnConnect  *ebpf.Program `ebpf:"k_ingress_own_connect"`
 	K_ingressRelease     *ebpf.Program `ebpf:"k_ingress_release"`
 	K_ingressSeed        *ebpf.Program `ebpf:"k_ingress_seed"`
 }
@@ -184,7 +181,6 @@ func (p *ingressPrograms) Close() error {
 		p.K_ingressAgentExit,
 		p.K_ingressAgentKilled,
 		p.K_ingressLookup,
-		p.K_ingressOwnConnect,
 		p.K_ingressRelease,
 		p.K_ingressSeed,
 	)

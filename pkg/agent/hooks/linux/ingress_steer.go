@@ -97,7 +97,7 @@ type ownConnKey struct {
 
 // OwnDialControl is the Control of the dialer the ingress reaches the
 // application with: while the hold is on, it names the socket (its cookie)
-// in ingress_own_socks before it connects, and k_ingress_own_connect writes
+// in ingress_own_socks before it connects, and the main object's k_sockops writes
 // the connection's four-tuple to ingress_own as the kernel begins it, so the
 // lookup leaves the connection to the application's socket instead of
 // steering it back to keploy. Nothing is bound first: the kernel picks the
@@ -242,7 +242,7 @@ func (h *Hooks) NamesCallers() bool {
 }
 
 // OwnConnNoted reports, for a connection a dialer with OwnDialControl made,
-// whether k_ingress_own_connect noted its four-tuple before its SYN: an error
+// whether the main object's k_sockops noted its four-tuple before its SYN: an error
 // when it could not (the kernel could not allocate the entry), and then the
 // lookup may have steered the connection back to keploy's own park, so the
 // caller closes it and does not forward the call over it. Nil with the hold

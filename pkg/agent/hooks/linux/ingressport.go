@@ -48,7 +48,6 @@ type ingressHold struct {
 	coll       *ebpf.Collection
 	netnsLink  link.Link
 	release    link.Link     // k_ingress_release on the app's cgroup
-	ownConnect link.Link     // k_ingress_own_connect (sock_ops) on the app's cgroup, which holds the agent too
 	agentExit  link.Link     // k_ingress_agent_exit on sched_process_exit: the agent's exit stops the steering
 	agentKill  link.Link     // k_ingress_agent_killed on signal_generate: a SIGKILL sent to the agent does, as it is sent
 	seed       *ebpf.Program // k_ingress_seed, a restarted agent's seeding (BPF_PROG_TEST_RUN)
@@ -143,8 +142,8 @@ var ingressStatNames = [ingressStatCount]string{
 	// The agent's own connection to the application, forwarding a steered
 	// call (ingress_own): the kernel gives it the application's socket.
 	ingressStatOwn: "the_agents_own_forward",
-	// Not a lookup: one of the agent's own connections k_ingress_own_connect
-	// could not note (an allocation failed); the agent closed it.
+	// Not a lookup: one of the agent's own connections the main object's
+	// k_sockops could not note (an allocation failed); the agent closed it.
 	ingressStatOwnLost: "own_forwards_not_noted",
 	// The agent's process was exiting: its park was about to go, so the
 	// connection was the kernel's (the application's own socket's).
@@ -154,8 +153,10 @@ var ingressStatNames = [ingressStatCount]string{
 // ingressShared are the main object's maps the ingress object uses in place
 // of its own (MapReplacements): the moved ports, the bind hooks' notes of
 // what the app bound, and the agent's own connections to the app with their
-// real callers, which the main object's getpeername hooks read.
-var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "ingress_own_socks", "ingress_own", "ingress_callers"}
+// real callers, which the main object's getpeername hooks read, and the
+// lookup's counts, which the main object's k_sockops adds to (an own
+// connection it could not note).
+var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "ingress_own_socks", "ingress_own", "ingress_callers", "ingress_lookup_stats"}
 
 // appPortTranslate mirrors struct app_port_translate: the proxy port and the
 // port the app's bind was moved to.
@@ -340,6 +341,9 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		"ingress_own_socks": h.objects.IngressOwnSocks,
 		"ingress_own":       h.objects.IngressOwn,
 		"ingress_callers":   h.objects.IngressCallers,
+		// The lookup's counts, one of which (own_forwards_not_noted) the
+		// main object's k_sockops counts.
+		"ingress_lookup_stats": h.objects.IngressLookupStats,
 	}
 	var callerStats *ebpf.Map
 	if h.objects.IngressCallerStats != nil {
@@ -382,7 +386,7 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 		callerStats: callerStats,
 	}
 	hold.seed = coll.Programs["k_ingress_seed"]
-	if hold.own == nil || hold.ownSocks == nil || hold.callers == nil || coll.Programs["k_ingress_own_connect"] == nil || hold.seed == nil ||
+	if hold.own == nil || hold.ownSocks == nil || hold.callers == nil || hold.seed == nil ||
 		coll.Programs["k_ingress_agent_exit"] == nil || coll.Programs["k_ingress_agent_killed"] == nil || coll.Maps["ingress_agent"] == nil {
 		coll.Close()
 		return nil, errors.New("the ingress object lacks a program or map this agent needs: it is older than this agent")
@@ -411,14 +415,11 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 	}
 	hold.release = rel
 	// The agent's own connections to the app it steers for are noted as the
-	// kernel begins each (OwnDialControl): the agent's own process is in the
-	// cgroup too, below the cgroup namespace's root that cgroupPath mounts.
-	own, err := link.AttachCgroup(link.CgroupOptions{Path: cgroupPath, Attach: ebpf.AttachCGroupSockOps, Program: coll.Programs["k_ingress_own_connect"]})
-	if err != nil {
-		hold.close()
-		return nil, fmt.Errorf("attach the ingress own-connection program to the cgroup %s: %w", cgroupPath, err)
-	}
-	hold.ownConnect = own
+	// kernel begins each (OwnDialControl) by the main object's k_sockops,
+	// which load attached to this same cgroup in every mode: the agent's own
+	// process is in the cgroup too, below the cgroup namespace's root that
+	// cgroupPath mounts. Their entries go with their sockets through the main
+	// object's k_app_conn_release.
 	// This agent's death stops the steering as it begins, before its memory
 	// is torn down and its park closed: as a SIGKILL is sent to it
 	// (k_ingress_agent_killed), or as its thread group begins to exit
@@ -489,9 +490,6 @@ func (hold *ingressHold) close() {
 	}
 	if hold.release != nil {
 		_ = hold.release.Close()
-	}
-	if hold.ownConnect != nil {
-		_ = hold.ownConnect.Close()
 	}
 	if hold.agentKill != nil {
 		_ = hold.agentKill.Close()

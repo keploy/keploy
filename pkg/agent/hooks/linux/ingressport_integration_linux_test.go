@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -134,6 +135,28 @@ func holdCgroup(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.Remove(cg) })
 	return cg
+}
+
+// attachOwnConnections attaches the main object's k_sockops and
+// k_app_conn_release to cg, as load attaches them in every mode: they note
+// the agent's own connections to the application as each begins and take
+// their entries out as their sockets go (k_ingress_own.h), which the hold's
+// lookup and the getpeername hooks read.
+func attachOwnConnections(t *testing.T, h *Hooks, cg string) {
+	t.Helper()
+	for _, p := range []struct {
+		prog   *ebpf.Program
+		attach ebpf.AttachType
+	}{
+		{h.objects.K_sockops, ebpf.AttachCGroupSockOps},
+		{h.objects.K_appConnRelease, ebpf.AttachCgroupInetSockRelease},
+	} {
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: cg, Attach: p.attach, Program: p.prog})
+		if err != nil {
+			t.Fatalf("attach %v: %v", p.attach, err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+	}
 }
 
 // armPark puts h's park in the lookup (ArmIngressPark), as the ingress

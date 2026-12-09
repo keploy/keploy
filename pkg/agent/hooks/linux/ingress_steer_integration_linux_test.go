@@ -187,9 +187,11 @@ func ownTakenBy(t *testing.T, h *Hooks, port uint16, ln net.Listener, what strin
 }
 
 // startSteeringAgent starts h's hold on cg (the lookup on the test's network
-// namespace), steering, as load does once its flags are sent.
+// namespace), steering, as load does once its flags are sent, with the main
+// object's k_sockops and k_app_conn_release on cg, as load attaches them.
 func startSteeringAgent(t *testing.T, h *Hooks, cg string) context.CancelFunc {
 	t.Helper()
+	attachOwnConnections(t, h, cg)
 	ctx, cancel := context.WithCancel(context.Background())
 	h.startIngressHold(ctx, cg)
 	h.steering.Store(true) // as sendFinalAgentInfo sets it with the hold on and both post_bind hooks attached
@@ -258,6 +260,7 @@ func TestARestartedAgentSteersTheAppsPortAgainAndTheOutageReachesTheApp(t *testi
 	second.shmSrc = &src
 	appIno := inodeOf(t, app.(*net.TCPListener))
 	second.appSocketsFn = func() (map[uint32]bool, error) { return map[uint32]bool{appIno: true}, nil }
+	attachOwnConnections(t, second, cg) // as its load attaches them
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	second.startIngressHold(ctx, cg)

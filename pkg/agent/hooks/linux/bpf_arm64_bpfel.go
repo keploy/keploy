@@ -40,6 +40,7 @@ const (
 	bpfMapExcludedPids                = "excluded_pids"
 	bpfMapIngressCallerStats          = "ingress_caller_stats"
 	bpfMapIngressCallers              = "ingress_callers"
+	bpfMapIngressLookupStats          = "ingress_lookup_stats"
 	bpfMapIngressOwn                  = "ingress_own"
 	bpfMapIngressOwnSocks             = "ingress_own_socks"
 	bpfMapInstanceLost                = "instance_lost"
@@ -219,6 +220,7 @@ type bpfMapSpecs struct {
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
 	IngressCallerStats          *ebpf.MapSpec `ebpf:"ingress_caller_stats"`
 	IngressCallers              *ebpf.MapSpec `ebpf:"ingress_callers"`
+	IngressLookupStats          *ebpf.MapSpec `ebpf:"ingress_lookup_stats"`
 	IngressOwn                  *ebpf.MapSpec `ebpf:"ingress_own"`
 	IngressOwnSocks             *ebpf.MapSpec `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.MapSpec `ebpf:"instance_lost"`
@@ -310,6 +312,7 @@ type bpfMaps struct {
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
 	IngressCallerStats          *ebpf.Map `ebpf:"ingress_caller_stats"`
 	IngressCallers              *ebpf.Map `ebpf:"ingress_callers"`
+	IngressLookupStats          *ebpf.Map `ebpf:"ingress_lookup_stats"`
 	IngressOwn                  *ebpf.Map `ebpf:"ingress_own"`
 	IngressOwnSocks             *ebpf.Map `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.Map `ebpf:"instance_lost"`
@@ -377,6 +380,7 @@ func (m *bpfMaps) Close() error {
 		m.ExcludedPids,
 		m.IngressCallerStats,
 		m.IngressCallers,
+		m.IngressLookupStats,
 		m.IngressOwn,
 		m.IngressOwnSocks,
 		m.InstanceLost,
