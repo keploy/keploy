@@ -113,11 +113,11 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 		name string
 		run  func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs)
 	}{
-		{"the gate on an address that never accepts warns and fires the tests", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
+		{"the gate on an address that never accepts treats the app as not ready", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			cfg := &config.Config{}
 			cfg.Test.HealthPollTimeout = time.Second
-			if !gateOnAppAddress(context.Background(), logger, cfg, canaryHost, "8080", "app-ready-probe-addr", httpProbeTarget{}) {
-				t.Fatal("precondition: the gate did not fire the tests")
+			if gateOnAppAddress(context.Background(), logger, cfg, canaryHost, "8080", "app-ready-probe-addr", httpProbeTarget{}) {
+				t.Fatal("precondition: the gate treated a never-accepting address as ready")
 			}
 			said(t, logs, "app address did not accept a connection within the ceiling")
 		}},
