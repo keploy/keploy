@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -158,6 +159,13 @@ type FinalHTTP struct {
 	// TLS records that the client connection unwrapped to a *tls.Conn even when
 	// OutgoingOptions.DstCfg was omitted.
 	TLS bool
+	// RespBodySpill, when non-nil, holds the wire response body bytes past the
+	// header block in Resp so multi-MiB responses stream to disk instead of
+	// accumulating in RAM.
+	RespBodySpill supervisor.BodySpill
+	// RespSpillInTrailer is true when a spilled chunked response already
+	// received its terminating 0-length chunk before the stream ended.
+	RespSpillInTrailer bool
 	// recordOne is the recordOne mark buildHTTPMock took for the mock it
 	// built (ptRecorder.take), or nil: given back if the recording loses the
 	// mock as it is handed over (emitV2).
