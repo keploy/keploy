@@ -853,3 +853,381 @@ func TestRearmAppStartResetsSetServedForOwnershipSummary(t *testing.T) {
 		t.Fatalf("per_test_recordings_served_twice_or_more=%v, want 0", got)
 	}
 }
+
+func TestRearmAppStart_BootEpochGate(t *testing.T) {
+	type bootEpochGate interface {
+		SetRearmRequiresBootEpoch(bool)
+	}
+	gate, ok := any((*MockManager)(nil)).(bootEpochGate)
+	if !ok {
+		t.Fatalf("*MockManager does not satisfy bootEpochGate capability interface")
+	}
+
+	makeBootMock := func(name string, reqSec int, epoch string) *models.Mock {
+		m := inFlightMock(name, reqSec, reqSec+1)
+		if epoch != "" {
+			if m.Spec.Metadata == nil {
+				m.Spec.Metadata = map[string]string{}
+			}
+			m.Spec.Metadata[models.BootEpochMetadataKey] = epoch
+		}
+		return m
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			cutoff := pms(1000)
+			end := pms(2000)
+
+			// 1. Gate OFF (default): untagged mocks still re-arm.
+			gate.SetRearmRequiresBootEpoch(false)
+			t.Cleanup(func() { gate.SetRearmRequiresBootEpoch(false) })
+			{
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow([]*models.Mock{makeBootMock("u0", 300, "")}, nil, models.BaseTime, end)
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("gate off on untagged band: got %v, want nil", err)
+				}
+			}
+
+			// 2. Gate ON: untagged 2-boot band returns ErrStartupNotMultiBoot and does not re-stage.
+			gate.SetRearmRequiresBootEpoch(true)
+			{
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow([]*models.Mock{
+					makeBootMock("u0", 300, ""),
+					makeBootMock("u1", 400, ""),
+				}, nil, models.BaseTime, end)
+				genBefore := mm.StagingGeneration()
+				err := mm.RearmAppStart()
+				if !errors.Is(err, ErrStartupNotMultiBoot) {
+					t.Fatalf("gate on untagged 2-boot: got %v, want ErrStartupNotMultiBoot", err)
+				}
+				var marker interface{ StartupNotMultiBoot() bool }
+				if !errors.As(err, &marker) || !marker.StartupNotMultiBoot() {
+					t.Fatalf("ErrStartupNotMultiBoot missing StartupNotMultiBoot marker interface: %T", err)
+				}
+				if mm.StagingGeneration() != genBefore {
+					t.Fatalf("untagged 2-boot re-staged despite ErrStartupNotMultiBoot")
+				}
+			}
+
+			// 3. Gate ON: epoch-0-only band (e.g. init + app container, each single boot) is refused.
+			{
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow([]*models.Mock{
+					makeBootMock("init0", 300, "0"),
+					makeBootMock("app0", 400, "0"),
+				}, nil, models.BaseTime, end)
+				genBefore := mm.StagingGeneration()
+				if err := mm.RearmAppStart(); !errors.Is(err, ErrStartupNotMultiBoot) {
+					t.Fatalf("gate on epoch-0-only band: got %v, want ErrStartupNotMultiBoot", err)
+				}
+				if mm.StagingGeneration() != genBefore {
+					t.Fatalf("epoch-0-only band re-staged despite ErrStartupNotMultiBoot")
+				}
+			}
+
+			// 4. Gate ON: positive boot epoch strictly AFTER startup cutoff is refused.
+			{
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow([]*models.Mock{
+					makeBootMock("boot0", 300, "0"),
+					makeBootMock("post1", 1200, "1"),
+				}, nil, models.BaseTime, end)
+				if err := mm.RearmAppStart(); !errors.Is(err, ErrStartupNotMultiBoot) {
+					t.Fatalf("gate on post-cutoff epoch-1 only: got %v, want ErrStartupNotMultiBoot", err)
+				}
+			}
+
+			// 5. Gate ON: pre-cutoff positive boot epoch ("0" + "1") re-arms cleanly.
+			{
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow([]*models.Mock{
+					makeBootMock("boot0", 300, "0"),
+					makeBootMock("boot1", 400, "1"),
+				}, nil, models.BaseTime, end)
+				genBefore := mm.StagingGeneration()
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("gate on pre-cutoff tagged multi-boot: got %v, want nil", err)
+				}
+				if mm.StagingGeneration() == genBefore {
+					t.Fatalf("tagged multi-boot did not advance StagingGeneration on re-arm")
+				}
+			}
+
+			// 6. Gate ON: ErrNoSetStart (unstaged) and ErrSetStarted (post-test
+			// window on an untagged set) take precedence over ErrStartupNotMultiBoot.
+			{
+				mmUnstaged := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mmUnstaged.Close)
+				if err := mmUnstaged.RearmAppStart(); !errors.Is(err, ErrNoSetStart) {
+					t.Fatalf("gate on unstaged manager: got %v, want ErrNoSetStart", err)
+				}
+
+				mmStarted := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mmStarted.Close)
+				mmStarted.ResetForReplaySession()
+				mmStarted.SeedStartupCutoff(cutoff)
+				mmStarted.SetMocksWithWindow([]*models.Mock{makeBootMock("u0", 300, "")}, nil, models.BaseTime, end)
+				mmStarted.SetMocksWithWindow(nil, nil, cutoff, end)
+				if err := mmStarted.RearmAppStart(); !errors.Is(err, ErrSetStarted) {
+					t.Fatalf("gate on started untagged set: got %v, want ErrSetStarted", err)
+				}
+			}
+
+			// 7. Gate ON: when the only pre-cutoff positive boot epoch lives in
+			// an off-heap UnfilteredWindow (DiskMocks), RearmAppStart still sees
+			// MaxStartupBootEpoch > 0 and re-arms cleanly.
+			{
+				disk, err := NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetSortByReqTime()
+				if err := disk.Add(makeBootMock("disk-boot1", 400, "1")); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+				disk.Finalize()
+				win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewUnfilteredWindow: %v", err)
+				}
+				mmWin := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mmWin.Close)
+				mmWin.ResetForReplaySession()
+				mmWin.SetUnfilteredWindow(win)
+				mmWin.SeedStartupCutoff(cutoff)
+				mmWin.SetMocksWithWindow([]*models.Mock{makeBootMock("mem-boot0", 300, "0")}, nil, models.BaseTime, end)
+				genBefore := mmWin.StagingGeneration()
+				if err := mmWin.RearmAppStart(); err != nil {
+					t.Fatalf("gate on windowed pre-cutoff tagged multi-boot: got %v, want nil", err)
+				}
+				if mmWin.StagingGeneration() == genBefore {
+					t.Fatalf("windowed tagged multi-boot did not advance StagingGeneration on re-arm")
+				}
+			}
+		})
+	}
+}
+
+func TestRearmAppStart_BootEpochGateRetiresConsumedSingleBootKeys(t *testing.T) {
+	makeHTTPBootMock := func(name, url string, status, reqSec int, epoch string) *models.Mock {
+		ts := pms(reqSec)
+		md := map[string]string{
+			"type":                     "mocks",
+			models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+		}
+		if epoch != "" {
+			md[models.BootEpochMetadataKey] = epoch
+		}
+		return &models.Mock{
+			Version:      models.GetVersion(),
+			Kind:         models.HTTP,
+			Name:         name,
+			TestModeInfo: models.TestModeInfo{IsFiltered: true},
+			Spec: models.MockSpec{
+				Metadata:         md,
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("GET"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        url,
+					Header:     map[string]string{"Host": "upstream.local"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: status,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       `{"mock":"` + name + `"}`,
+				},
+			},
+		}
+	}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			cutoff := pms(1000)
+			end := pms(2000)
+
+			stage := func(t *testing.T, mocks ...*models.Mock) *MockManager {
+				t.Helper()
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, end)
+				if provenswitch.On() {
+					names := make([]string, 0, len(mocks))
+					for _, mk := range mocks {
+						names = append(names, mk.Name)
+					}
+					mm.ServeExactPool(models.PoolKeyNone, names)
+				}
+				return mm
+			}
+
+			// 1. Gate ON: /schema/version has only epoch-0 mocks (init-schema + app-schema)
+			// while /boot-config is multi-boot (epoch 0 + epoch 1).
+			// Consuming init-schema on boot 1 retires it across re-arms so boot 2 sees
+			// app-schema rather than init-schema, while multi-boot boot2-200 re-arms.
+			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
+			t.Cleanup(func() { (*MockManager)(nil).SetRearmRequiresBootEpoch(false) })
+			{
+				mm := stage(t,
+					makeHTTPBootMock("init-schema", "http://upstream.local/schema/version", 201, 300, "0"),
+					makeHTTPBootMock("app-schema", "http://upstream.local/schema/version", 200, 320, "0"),
+					makeHTTPBootMock("boot1-500", "http://upstream.local/boot-config", 500, 310, "0"),
+					makeHTTPBootMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
+				)
+				if !serveStart(mm, "init-schema") || !serveStart(mm, "boot2-200") {
+					t.Fatal("precondition: boot 1 failed to consume init-schema and boot2-200")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("first RearmAppStart: %v", err)
+				}
+				if serveStart(mm, "init-schema") {
+					t.Fatal("consumed single-boot key init-schema was re-armed despite max boot_epoch 0")
+				}
+				if !serveStart(mm, "app-schema") {
+					t.Fatal("unconsumed single-boot key app-schema was lost across re-arm")
+				}
+				if !serveStart(mm, "boot2-200") {
+					t.Fatal("multi-boot key boot2-200 was not re-armed on first restart")
+				}
+
+				// Second restart in the same set: both retired single-boot mocks stay
+				// retired while multi-boot boot2-200 re-arms again.
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("second RearmAppStart: %v", err)
+				}
+				if serveStart(mm, "init-schema") || serveStart(mm, "app-schema") {
+					t.Fatal("retired single-boot mocks re-appeared on second restart")
+				}
+				if !serveStart(mm, "boot2-200") {
+					t.Fatal("multi-boot key boot2-200 was not re-armed on second restart")
+				}
+			}
+
+			// 2. Gate ON: when /schema/version itself has a positive boot epoch (epoch 1),
+			// consuming it on boot 1 STILL re-arms it for boot 2.
+			{
+				mm := stage(t,
+					makeHTTPBootMock("init-schema", "http://upstream.local/schema/version", 201, 300, "0"),
+					makeHTTPBootMock("app-schema", "http://upstream.local/schema/version", 200, 340, "1"),
+				)
+				if !serveStart(mm, "app-schema") {
+					t.Fatal("precondition: boot 1 failed to consume app-schema")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("RearmAppStart on multi-boot /schema/version: %v", err)
+				}
+				if !serveStart(mm, "app-schema") {
+					t.Fatal("multi-boot key app-schema was not re-armed")
+				}
+			}
+
+			// 3. Gate OFF: legacy behavior re-arms consumed epoch-0 mocks unchanged.
+			(*MockManager)(nil).SetRearmRequiresBootEpoch(false)
+			{
+				mm := stage(t,
+					makeHTTPBootMock("init-schema", "http://upstream.local/schema/version", 201, 300, "0"),
+					makeHTTPBootMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1"),
+				)
+				if !serveStart(mm, "init-schema") {
+					t.Fatal("precondition: boot 1 failed to consume init-schema")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("gate-off RearmAppStart: %v", err)
+				}
+				if !serveStart(mm, "init-schema") {
+					t.Fatal("gate-off RearmAppStart retired init-schema unexpectedly")
+				}
+			}
+
+			// 4. Gate ON: reusable mocks served via MarkMockAsUsed (Usage: Updated,
+			// not Deleted) must NEVER be retired across RearmAppStart even when their
+			// key carries no positive boot_epoch, while single-consume mocks
+			// evicted on single-boot keys still retire.
+			(*MockManager)(nil).SetRearmRequiresBootEpoch(true)
+			{
+				reusableCfg := makeHTTPBootMock("reusable-cfg", "http://upstream.local/config/static", 200, 290, "0")
+				initSchema := makeHTTPBootMock("init-schema", "http://upstream.local/schema/version", 201, 300, "0")
+				boot2 := makeHTTPBootMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1")
+				mm := stage(t, reusableCfg, initSchema, boot2)
+
+				if !mm.MarkMockAsUsed(*reusableCfg) {
+					t.Fatal("precondition: MarkMockAsUsed on reusable-cfg failed")
+				}
+				if !serveStart(mm, "init-schema") {
+					t.Fatal("precondition: boot 1 failed to consume init-schema")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("RearmAppStart with reusable + evicted mocks: %v", err)
+				}
+				if serveStart(mm, "init-schema") {
+					t.Fatal("single-consume evicted init-schema was not retired")
+				}
+				if !serveStart(mm, "reusable-cfg") {
+					t.Fatal("reusable mock served via MarkMockAsUsed (Usage=Updated) was wrongly retired across RearmAppStart")
+				}
+			}
+
+			// 5. Gate ON: derived ConsumeCursorSaturate per-test HTTP mocks served
+			// via MarkMockAsUsed retire earlier sequence entries (init-schema) when
+			// a later entry (app-schema) remains, while preserving the final
+			// saturation entry across subsequent restarts.
+			{
+				initSchema := makeHTTPBootMock("init-schema", "http://upstream.local/schema/version", 201, 300, "0")
+				initSchema.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				initSchema.DeriveLifetime()
+				appSchema := makeHTTPBootMock("app-schema", "http://upstream.local/schema/version", 200, 320, "0")
+				appSchema.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				appSchema.DeriveLifetime()
+				boot2 := makeHTTPBootMock("boot2-200", "http://upstream.local/boot-config", 200, 340, "1")
+				boot2.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				boot2.DeriveLifetime()
+				mm := stage(t, initSchema, appSchema, boot2)
+
+				if !mm.MarkMockAsUsed(*initSchema) {
+					t.Fatal("precondition: MarkMockAsUsed on derived init-schema failed")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("first RearmAppStart on cursor-saturate sequence: %v", err)
+				}
+				if serveStart(mm, "init-schema") {
+					t.Fatal("cursor-saturate init-schema was not retired while app-schema remained")
+				}
+				if !mm.MarkMockAsUsed(*appSchema) {
+					t.Fatal("precondition: MarkMockAsUsed on derived app-schema failed")
+				}
+				if err := mm.RearmAppStart(); err != nil {
+					t.Fatalf("second RearmAppStart on cursor-saturate saturation entry: %v", err)
+				}
+				if !serveStart(mm, "app-schema") {
+					t.Fatal("final cursor-saturate saturation entry app-schema was wrongly retired")
+				}
+			}
+		})
+	}
+}
