@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/replaycaller"
@@ -43,10 +44,14 @@ type replayDial func(ctx context.Context, network, addr string) (net.Conn, error
 //   - the test recorded a caller, an address and a port;
 //   - the test goes to the port it was recorded on: target, where everything
 //     that moves a test (ResolveTestTarget: test.port, a protocol's port,
-//     replaceWith) has been applied, is on appPort, and no replaceWith rule
-//     matched original, the recorded URL or authority. The agent dials the
-//     app's appPort in the app's own network namespace: a test the user sent
-//     elsewhere (another port, another host) is sent where they said.
+//     replaceWith, test.host) has been applied, is on appPort, and no
+//     replaceWith rule matched original, the recorded URL or authority;
+//   - the test goes to the app keploy runs here: target's host is the
+//     loopback ("localhost" or a loopback address), or the host the test was
+//     recorded at (replayHostIsTheApps). The agent dials the app's appPort in
+//     the app's own network namespace: a test the user sent elsewhere
+//     (another port, another host, as test.host does) is sent where they
+//     said.
 //
 // isHTTP says whether original and target are URLs (else authorities).
 func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, target string, appPort uint16, isHTTP bool) replayDial {
@@ -60,17 +65,11 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 	if _, _, replaced := urlReplacement(original, cfg.URLReplacements); replaced {
 		return nil
 	}
-	var port string
-	if isHTTP {
-		u, err := url.Parse(target)
-		if err != nil {
-			return nil
-		}
-		_, port = urlHostPort(u)
-	} else if _, port, err = net.SplitHostPort(target); err != nil {
+	host, port, ok := replayHostPort(target, isHTTP)
+	if !ok || port != strconv.Itoa(int(appPort)) {
 		return nil
 	}
-	if port != strconv.Itoa(int(appPort)) {
+	if !replayHostIsTheApps(host, original, isHTTP) {
 		return nil
 	}
 	via, auth, h := cfg.ReplayCallerVia, cfg.ReplayCallerAuth, replaycaller.For(caller, appPort)
@@ -85,4 +84,37 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 		}
 		return replaycaller.Dial(ctx, via, h, replaycaller.DialOptions{Remote: remote, Auth: auth})
 	}
+}
+
+// replayHostPort is the host and port a test goes to: target as a URL (an
+// HTTP test, the scheme's port when it names none) or as an authority (a
+// gRPC one). ok is false for one that is neither.
+func replayHostPort(target string, isHTTP bool) (host, port string, ok bool) {
+	if isHTTP {
+		u, err := url.Parse(target)
+		if err != nil {
+			return "", "", false
+		}
+		host, port = urlHostPort(u)
+		return host, port, true
+	}
+	host, port, err := net.SplitHostPort(target)
+	return host, port, err == nil
+}
+
+// replayHostIsTheApps reports whether host, where a test goes, is the app
+// keploy runs here, which the agent reaches on its own loopback: "localhost"
+// or a loopback address (test.host's default, and what a user names the app
+// on this host with), or the host the test was recorded at (original), which
+// nothing moved. Any other host is one the user sent the test to (test.host
+// naming another machine), and the test goes there, not through the agent.
+func replayHostIsTheApps(host, original string, isHTTP bool) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if a, err := netip.ParseAddr(host); err == nil && a.Unmap().IsLoopback() {
+		return true
+	}
+	recorded, _, ok := replayHostPort(original, isHTTP)
+	return ok && strings.EqualFold(host, recorded)
 }

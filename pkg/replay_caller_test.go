@@ -133,6 +133,17 @@ func TestATestGoesThroughTheAgentOnlyWhenItCanBeShownItsCaller(t *testing.T) {
 		{"a replaceWith rule", func(c *SimulationConfig, _ *models.TestCase) {
 			c.URLReplacements = map[string]string{"localhost": "staging"}
 		}, "http://localhost:8080/x", "http://staging:8080/x", true, false},
+		// test.host: the loopback, by any name, or the recorded host goes
+		// through the agent; a host the user named another machine with does
+		// not.
+		{"test.host 127.0.0.1", nil, "http://172.17.0.1:8080/x", "http://127.0.0.1:8080/x", true, true},
+		{"test.host ::1", nil, "http://172.17.0.1:8080/x", "http://[::1]:8080/x", true, true},
+		{"test.host LOCALHOST", nil, "http://172.17.0.1:8080/x", "http://LOCALHOST:8080/x", true, true},
+		{"the recorded host, unmoved", nil, "http://172.17.0.1:8080/x", "http://172.17.0.1:8080/x", true, true},
+		{"test.host another machine", nil, "http://localhost:8080/x", "http://app.internal:8080/x", true, false},
+		{"test.host another address", nil, "http://localhost:8080/x", "http://10.1.2.3:8080/x", true, false},
+		{"gRPC to another machine", nil, "localhost:8080", "app.internal:8080", false, false},
+		{"gRPC to the recorded host", nil, "172.17.0.1:8080", "172.17.0.1:8080", false, true},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			cfg, tc := base()
