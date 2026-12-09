@@ -179,12 +179,14 @@ type Receipt struct {
 	// (models.UnmatchedCall.Background with no Answer: the application's
 	// own work, which counts against no test) that no test's evidence lists
 	// (models.ScopeEvidence.Background): those made outside every test's
-	// window. One a keploy.yml kind: background rule classified, with no
-	// recording of it, names that rule (models.UnmatchedCall.
-	// BackgroundRule). Each is as evidence keeps a miss, with the process
-	// that made it. They fail nothing, and UnchargedMisses, which holds
-	// only misses that count, never lists them. nil for none, when the
-	// misses were not read, and with the switch off.
+	// window, and those keploy decided only after the test whose window
+	// they were made in ended. One a keploy.yml kind: background rule
+	// classified, with no recording of it, names that rule
+	// (models.UnmatchedCall.BackgroundRule). Each is as evidence keeps a
+	// miss, with the process that made it. They fail nothing, and
+	// UnchargedMisses, which holds only misses that count, never lists
+	// them. nil for none, when the misses were not read, and with the
+	// switch off.
 	BackgroundMisses []UnchargedMiss `yaml:"backgroundMisses,omitempty" json:"backgroundMisses,omitempty"`
 	// RequiredNotMade are, under the proven switch, the series declared rules
 	// placed in the worker scope (models.MockEntry.Series) that were due in
