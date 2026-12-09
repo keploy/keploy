@@ -12,6 +12,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	httpclient "go.keploy.io/server/v3/pkg/platform/http"
 )
@@ -141,5 +142,18 @@ func TestAFailedAskIsNotRepeatedAtOnce(t *testing.T) {
 	cfg.SetAgentURI(other.URL + "/agent")
 	if got := c.ReplayCallerVia(context.Background()); got != other.Listener.Addr().String() || otherAsks.Load() != 1 {
 		t.Fatalf("the agent at a new address: via %q, asked %d times, want it asked once and sent through", got, otherAsks.Load())
+	}
+}
+
+// The credential a replayed call carries is the token the client sends on
+// every request to the agent's API.
+func TestTheClientsReplayCredentialIsItsSessionToken(t *testing.T) {
+	c := httpclient.New(zap.NewNop(), nil, &config.Config{})
+	tok := token.Session()
+	if tok == "" {
+		t.Skip("no session token in this process")
+	}
+	if got := c.ReplayCallerAuth(); got != "Bearer "+tok {
+		t.Fatalf("ReplayCallerAuth = %q, want the session token as a bearer credential", got)
 	}
 }

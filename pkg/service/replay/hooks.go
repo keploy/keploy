@@ -211,6 +211,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
 			ReplayCallerVia:     h.replayCallerVia(hookCtx, tc),
+			ReplayCallerAuth:    h.replayCallerAuth(),
 		}
 		if h.appAt != nil {
 			cfg.SentTo = func(target *url.URL, host, recordedHost string) { h.noteWhereSent(ctx, target, host, recordedHost) }
@@ -301,6 +302,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
 			ReplayCallerVia:     h.replayCallerVia(hookCtx, tc),
+			ReplayCallerAuth:    h.replayCallerAuth(),
 		})
 
 		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
@@ -332,6 +334,17 @@ func (h *Hooks) replayCallerVia(ctx context.Context, tc *models.TestCase) string
 		return ""
 	}
 	return r.ReplayCallerVia(ctx)
+}
+
+// replayCallerAuth is the credential a test case sent through the agent
+// carries (pkg.SimulationConfig.ReplayCallerAuth): the agent's control-plane
+// token, as the instrumentation sends it on the agent's API, or "".
+func (h *Hooks) replayCallerAuth() string {
+	r, ok := h.instrumentation.(pkg.ReplayCallerRouter)
+	if !ok || r == nil {
+		return ""
+	}
+	return r.ReplayCallerAuth()
 }
 
 // noteHostUnused says, once a run, that the test.host the user set is not where

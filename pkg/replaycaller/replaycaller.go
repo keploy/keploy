@@ -14,7 +14,10 @@
 // So the replayer sends a test case that recorded a caller to the agent's API
 // port, not the application's, and begins the connection with a PROXY
 // protocol v1 line (Format) naming the recorded caller as its source and the
-// application's port as its destination. The agent, which shares the
+// application's port as its destination, then a line of keploy's own with the
+// agent's control-plane credential (FormatAuth), which the agent checks as
+// its API checks every request: the forwarder serves only the keploy run that
+// owns the agent. The agent, which shares the
 // application's network namespace, reads the line (Parse), dials the
 // application's port from a socket it names the caller on, as record does,
 // says how the dial went in one byte (AckOK, AckRefused, AckFailed), and then
@@ -51,6 +54,18 @@ import (
 // tells a replayed call from an API request by it (an HTTP request begins
 // with its method, never with it).
 const Prefix = "PROXY "
+
+// AuthPrefix begins the line a replayer sends right after its PROXY line:
+// the agent's control-plane credential, as the Authorization header of its
+// API carries it ("Bearer <token>"), or nothing for an agent started with
+// no token. The agent checks it as its API checks every request, before it
+// dials anything: the forwarder is reachable by whatever can reach the
+// agent's API port, and must serve only the keploy run that owns the agent.
+const AuthPrefix = "KEPLOY-AUTH"
+
+// MaxAuthLineLen bounds the auth line, its CRLF included: a bearer token is
+// 64 hex characters, so this is well past any real one.
+const MaxAuthLineLen = 512
 
 // MaxLineLen is the longest PROXY protocol v1 line, its CRLF included (the
 // protocol's own bound: "PROXY TCP6" and two full IPv6 addresses and ports).
@@ -195,6 +210,56 @@ func Parse(line []byte) (Header, error) {
 	return Header{Src: netip.AddrPortFrom(src, sp), Dst: netip.AddrPortFrom(dst, dp)}, nil
 }
 
+// FormatAuth is the auth line for auth (an Authorization header value, or
+// ""), its CRLF included. An error for one ReadAuth would refuse.
+func FormatAuth(auth string) ([]byte, error) {
+	if strings.ContainsAny(auth, "\r\n") {
+		return nil, errors.New("an auth line cannot carry a CR or LF")
+	}
+	line := AuthPrefix
+	if auth != "" {
+		line += " " + auth
+	}
+	line += "\r\n"
+	if len(line) > MaxAuthLineLen {
+		return nil, fmt.Errorf("an auth line is at most %d bytes", MaxAuthLineLen)
+	}
+	return []byte(line), nil
+}
+
+// ErrBadAuthLine is what ReadAuth refuses: a replayed call whose PROXY line
+// is not followed by an auth line. The agent closes it.
+var ErrBadAuthLine = errors.New("no KEPLOY-AUTH line after the PROXY line")
+
+// ReadAuth reads the auth line that follows a PROXY line from r, up to and
+// including its LF and no byte after it, and returns the credential it
+// carries ("" for none).
+func ReadAuth(r *bufio.Reader) (string, error) {
+	var line []byte
+	for len(line) < MaxAuthLineLen {
+		b, err := r.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		line = append(line, b)
+		if b != '\n' {
+			continue
+		}
+		if len(line) < 2 || line[len(line)-2] != '\r' {
+			return "", ErrBadAuthLine
+		}
+		s := string(line[:len(line)-2])
+		switch {
+		case s == AuthPrefix:
+			return "", nil
+		case strings.HasPrefix(s, AuthPrefix+" "):
+			return s[len(AuthPrefix)+1:], nil
+		}
+		return "", ErrBadAuthLine
+	}
+	return "", ErrBadAuthLine
+}
+
 // ReadLine reads one PROXY protocol v1 line from r, up to and including its
 // LF, and no byte after it (what follows stays in r, the connection's to
 // pipe). More than MaxLineLen bytes with no LF is ErrBadLine, as is a line
@@ -233,6 +298,10 @@ type DialOptions struct {
 	// for a test sent through the agent as for one sent to the application.
 	// Nil: h.Dst, the application's end as the agent dials it.
 	Remote net.Addr
+	// Auth is the agent's control-plane credential, as its API's
+	// Authorization header carries it ("Bearer <token>"), sent on the auth
+	// line after the PROXY line; "" for an agent started with no token.
+	Auth string
 }
 
 // Dial connects to the agent's API at via, sends h's line, and waits for the
@@ -247,6 +316,11 @@ func Dial(ctx context.Context, via string, h Header, o DialOptions) (net.Conn, e
 	if err != nil {
 		return nil, err
 	}
+	auth, err := FormatAuth(o.Auth)
+	if err != nil {
+		return nil, err
+	}
+	line = append(line, auth...)
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "tcp", via)
 	if err != nil {
@@ -288,7 +362,8 @@ func Dial(ctx context.Context, via string, h Header, o DialOptions) (net.Conn, e
 	}
 }
 
-// exchange writes line on c and reads the agent's one-byte answer.
+// exchange writes line (the PROXY line and the auth line) on c and reads the
+// agent's one-byte answer.
 func exchange(c net.Conn, line []byte) (byte, error) {
 	if _, err := c.Write(line); err != nil {
 		return 0, err

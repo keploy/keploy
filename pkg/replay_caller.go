@@ -20,6 +20,11 @@ import (
 // sends every test case to the app, as before.
 type ReplayCallerRouter interface {
 	ReplayCallerVia(ctx context.Context) string
+	// ReplayCallerAuth is the agent's control-plane credential, as the
+	// Authorization header of its API carries it ("Bearer <token>"), or ""
+	// for an agent with no token: a replayed call carries it, and the agent
+	// serves none without it (SimulationConfig.ReplayCallerAuth).
+	ReplayCallerAuth() string
 }
 
 // replayDial is a dial of the app's connection for one test case.
@@ -68,7 +73,7 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 	if port != strconv.Itoa(int(appPort)) {
 		return nil
 	}
-	via, h := cfg.ReplayCallerVia, replaycaller.For(caller, appPort)
+	via, auth, h := cfg.ReplayCallerVia, cfg.ReplayCallerAuth, replaycaller.For(caller, appPort)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// The connection names the address the test was sent to as its peer,
 		// as a direct dial's would (replaycaller.DialOptions.Remote): resolved
@@ -78,6 +83,6 @@ func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, targe
 		if ra, err := net.ResolveTCPAddr(network, addr); err == nil {
 			remote = ra
 		}
-		return replaycaller.Dial(ctx, via, h, replaycaller.DialOptions{Remote: remote})
+		return replaycaller.Dial(ctx, via, h, replaycaller.DialOptions{Remote: remote, Auth: auth})
 	}
 }

@@ -27,6 +27,7 @@ type fakeReplayAgent struct {
 	via    string
 	mu     sync.Mutex
 	lines  []string
+	auths  []string // each call's credential (its auth line)
 	refuse atomic.Int32
 }
 
@@ -57,7 +58,12 @@ func (a *fakeReplayAgent) serve(c net.Conn, backend string) {
 	if err != nil {
 		return
 	}
+	auth, err := replaycaller.ReadAuth(br)
+	if err != nil {
+		return
+	}
 	a.mu.Lock()
+	a.auths = append(a.auths, auth)
 	a.lines = append(a.lines, string(line))
 	a.mu.Unlock()
 	if a.refuse.Add(-1) >= 0 {
@@ -311,5 +317,26 @@ func TestATestThroughTheAgentNamesTheAddressItWasSentToAsItsPeer(t *testing.T) {
 	}
 	if got := agent.seen(); len(got) != 1 || got[0] != "PROXY TCP4 10.0.0.7 127.0.0.1 4000 8443\r\n" {
 		t.Fatalf("the agent was sent %q, want the app's own port 8443 in the line", got)
+	}
+}
+
+// A test sent through the agent carries the agent's credential
+// (SimulationConfig.ReplayCallerAuth) on its auth line.
+func TestATestThroughTheAgentCarriesTheAgentsCredential(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "up")
+	}))
+	defer app.Close()
+	u, _ := url.Parse(app.URL)
+	agent := startFakeReplayAgent(t, u.Host)
+	resp, err := SimulateHTTP(context.Background(), httpTestCase(u, "/", "10.0.0.7:4000", portOfAddr(t, u.Host)), "set", zap.NewNop(),
+		SimulationConfig{APITimeout: 10, ReplayCallerVia: agent.via, ReplayCallerAuth: "Bearer tok"})
+	if err != nil || resp.Body != "up" {
+		t.Fatalf("%v, %+v", err, resp)
+	}
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if len(agent.auths) != 1 || agent.auths[0] != "Bearer tok" {
+		t.Fatalf("the agent was sent credentials %q, want [\"Bearer tok\"]", agent.auths)
 	}
 }

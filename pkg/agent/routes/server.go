@@ -899,7 +899,7 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	// server's stop ends them (replay_caller.go). The HTTP server sees, and
 	// tracks, only its own connections.
 	if replayNamer != nil {
-		fwd := newReplayForwarder(logger, replayNamer)
+		fwd := newReplayForwarder(logger, replayNamer, router)
 		listener = newSniffListener(listener, func(c net.Conn, br *bufio.Reader) { fwd.serve(srvCtx, c, br) }, replaySniffWait)
 	}
 	// The agent's start is over: its health check answers from here

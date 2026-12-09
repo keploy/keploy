@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -150,6 +151,9 @@ func fakeAgent(t *testing.T, ack byte, close bool) (string, <-chan string) {
 		if err != nil {
 			return
 		}
+		if _, err := ReadAuth(br); err != nil {
+			return
+		}
 		lines <- string(line)
 		if close {
 			return
@@ -260,5 +264,67 @@ func TestDialNamesTheGivenRemoteAsItsPeer(t *testing.T) {
 	}
 	if got := c.RemoteAddr().String(); got != "127.0.0.1:32768" {
 		t.Fatalf("RemoteAddr = %s, want the given remote 127.0.0.1:32768", got)
+	}
+}
+
+// The auth line carries a credential, or none; ReadAuth reads it back and no
+// byte after it, and refuses a line that is not one.
+func TestTheAuthLineCarriesTheCredential(t *testing.T) {
+	for _, auth := range []string{"Bearer " + strings.Repeat("ab", 32), ""} {
+		line, err := FormatAuth(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(strings.NewReader(string(line) + "GET /"))
+		got, err := ReadAuth(br)
+		if err != nil || got != auth {
+			t.Fatalf("ReadAuth(%q) = %q, %v, want %q", line, got, err, auth)
+		}
+		if rest, _ := io.ReadAll(br); string(rest) != "GET /" {
+			t.Fatalf("ReadAuth read past its line: %q left", rest)
+		}
+	}
+	if _, err := FormatAuth("Bearer x\r\nEvil: y"); err == nil {
+		t.Fatal("FormatAuth took a credential with a CRLF")
+	}
+	for _, bad := range []string{
+		"GET / HTTP/1.1\r\n",
+		AuthPrefix + "X\r\n",
+		AuthPrefix + " Bearer x\n",
+		AuthPrefix + " " + strings.Repeat("a", MaxAuthLineLen) + "\r\n",
+	} {
+		if _, err := ReadAuth(bufio.NewReader(strings.NewReader(bad))); err == nil {
+			t.Fatalf("ReadAuth took %q", bad)
+		}
+	}
+}
+
+// Dial sends the auth line right after the PROXY line.
+func TestDialSendsTheAuthLineAfterTheProxyLine(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	got := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		br := bufio.NewReader(c)
+		line, _ := ReadLine(br)
+		auth, err := ReadAuth(br)
+		got <- string(line) + "|" + auth + "|" + fmt.Sprint(err)
+		_, _ = c.Write([]byte{AckOK})
+	}()
+	c, err := Dial(context.Background(), ln.Addr().String(), For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080), DialOptions{Auth: "Bearer tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if g := <-got; g != "PROXY TCP4 10.0.0.7 127.0.0.1 4000 8080\r\n|Bearer tok|<nil>" {
+		t.Fatalf("the agent read %q", g)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -186,11 +187,17 @@ func TestAReplayedTestCaseThroughTheAgentsServerShowsTheAppItsCaller(t *testing.
 	}
 	agentPort := uint16(free.Addr().(*net.TCPAddr).Port)
 	_ = free.Close()
+	// The agent's API, guarded by its token as the agent's is: a replayed
+	// call is served only with that token (routes' replay-caller route).
+	tok := strings.Repeat("ab", 32)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/agent/replay-caller", (&routes.Agent{}).ReplayCallerAuth)
+	router := routes.Authenticate(zap.NewNop(), tok)(mux)
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		routes.StartAgentServer(routes.WithReplayCallers(ctx, h), zap.NewNop(), int(agentPort), false, http.NotFoundHandler())
+		routes.StartAgentServer(routes.WithReplayCallers(ctx, h), zap.NewNop(), int(agentPort), false, router)
 	}()
 	defer func() {
 		cancel()
@@ -203,7 +210,7 @@ func TestAReplayedTestCaseThroughTheAgentsServerShowsTheAppItsCaller(t *testing.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err = replaycaller.Dial(dctx, via, replaycaller.For(caller, appPort), replaycaller.DialOptions{})
+		conn, err = replaycaller.Dial(dctx, via, replaycaller.For(caller, appPort), replaycaller.DialOptions{Auth: "Bearer " + tok})
 		dcancel()
 		if err == nil {
 			break

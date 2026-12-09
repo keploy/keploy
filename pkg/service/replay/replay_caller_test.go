@@ -42,6 +42,8 @@ func (r *routingInstrumentation) ReplayCallerVia(context.Context) string {
 	return r.via
 }
 
+func (r *routingInstrumentation) ReplayCallerAuth() string { return "Bearer routing-token" }
+
 // lineAgent is keploy's agent forwarding replayed calls to backend, keeping
 // each PROXY line it is sent.
 type lineAgent struct {
@@ -70,6 +72,10 @@ func startLineAgent(t *testing.T, backend string) *lineAgent {
 				line, err := replaycaller.ReadLine(br)
 				if err != nil {
 					return
+				}
+				auth, err := replaycaller.ReadAuth(br)
+				if err != nil || auth != "Bearer routing-token" {
+					return // not the credential the instrumentation gave
 				}
 				a.mu.Lock()
 				a.lines = append(a.lines, string(line))

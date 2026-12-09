@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"syscall"
 	"time"
@@ -80,10 +81,67 @@ type replayForwarder struct {
 	// isLocal says whether an address is one of the network namespace's own
 	// (util.IsLocalAddr); a test's otherwise.
 	isLocal func(netip.Addr) (bool, error)
+	// authorized says whether a replayed call's credential (its auth line,
+	// an Authorization header value) is one the agent's API takes
+	// (routerAuthorizes); a test's otherwise.
+	authorized func(auth string) bool
 }
 
-func newReplayForwarder(logger *zap.Logger, namer coreAgent.ReplayCallerNamer) *replayForwarder {
-	return &replayForwarder{logger: logger, namer: namer, isLocal: util.IsLocalAddr}
+// newReplayForwarder is the forwarder of the agent's API server whose router
+// is router: a replayed call is served only with a credential router's guard
+// takes, as for every API request.
+func newReplayForwarder(logger *zap.Logger, namer coreAgent.ReplayCallerNamer, router http.Handler) *replayForwarder {
+	return &replayForwarder{logger: logger, namer: namer, isLocal: util.IsLocalAddr, authorized: routerAuthorizes(router)}
+}
+
+// replayCallerAuthPath is the route a replayed call's credential is checked
+// on (Agent.ReplayCallerAuth): the router's guard (Authenticate, or
+// serveWithoutToken for an agent its operator started with no token) runs
+// before it as before every route, so the forwarder serves exactly whom the
+// agent's API serves.
+const replayCallerAuthPath = agentRoutePrefix + "/replay-caller"
+
+// routerAuthorizes is whether router answers a GET of replayCallerAuthPath
+// carrying auth as its Authorization header with 204: its guard took the
+// credential. A router without the route (an embedder's) answers otherwise,
+// and no replayed call is served.
+func routerAuthorizes(router http.Handler) func(auth string) bool {
+	return func(auth string) bool {
+		if router == nil {
+			return false
+		}
+		req, err := http.NewRequest(http.MethodGet, replayCallerAuthPath, nil)
+		if err != nil {
+			return false
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		w := &statusOnly{header: http.Header{}}
+		router.ServeHTTP(w, req)
+		return w.status() == http.StatusNoContent
+	}
+}
+
+// statusOnly is the ResponseWriter routerAuthorizes serves its request with:
+// it keeps the status and drops the body.
+type statusOnly struct {
+	header http.Header
+	code   int
+}
+
+func (w *statusOnly) Header() http.Header         { return w.header }
+func (w *statusOnly) Write(b []byte) (int, error) { w.WriteHeader(http.StatusOK); return len(b), nil }
+func (w *statusOnly) WriteHeader(code int) {
+	if w.code == 0 {
+		w.code = code
+	}
+}
+func (w *statusOnly) status() int {
+	if w.code == 0 {
+		return http.StatusOK
+	}
+	return w.code
 }
 
 // replayTargets is where a replayed call whose line names dst is dialed, in
@@ -114,7 +172,9 @@ func replayTargets(dst netip.AddrPort, isLocal func(netip.Addr) (bool, error)) [
 // line, and what follows in br and on c is the replayer's for the
 // application. A line that is not one (replaycaller.Parse: UNKNOWN, a
 // malformed or overlong line, mixed families) or names port 0 closes c with
-// no answer. Otherwise it dials the application (dialApp), answers how that
+// no answer, as does a call whose auth line (replaycaller.ReadAuth) carries
+// no credential the agent's API takes (authorized): nothing is dialed for
+// it. Otherwise it dials the application (dialApp), answers how that
 // went (replaycaller.AckOK, AckRefused or AckFailed), and on AckOK pipes the
 // bytes both ways until both sides are done or ctx (the server's) ends.
 func (f *replayForwarder) serve(ctx context.Context, c net.Conn, br *bufio.Reader) {
@@ -124,6 +184,18 @@ func (f *replayForwarder) serve(ctx context.Context, c net.Conn, br *bufio.Reade
 		var h replaycaller.Header
 		if h, err = replaycaller.Parse(line); err == nil && h.Dst.Port() == 0 {
 			err = errors.New("the PROXY line names port 0")
+		}
+		var auth string
+		if err == nil {
+			auth, err = replaycaller.ReadAuth(br)
+		}
+		if err == nil && (f.authorized == nil || !f.authorized(auth)) {
+			// As the API refuses a request without the token: nothing is
+			// dialed, and no answer says why.
+			f.logger.Warn("refused a replayed call to the agent's API that does not carry this agent's control-plane token",
+				zap.Stringer("from", c.RemoteAddr()))
+			_ = c.Close()
+			return
 		}
 		if err == nil {
 			_ = c.SetReadDeadline(time.Time{})
@@ -231,4 +303,11 @@ func pipeReplayed(ctx context.Context, c net.Conn, from io.Reader, app net.Conn)
 	go half(c, app)
 	<-done
 	<-done
+}
+
+// ReplayCallerAuth answers 204 to whomever the router's guard let through:
+// the replayed-call forwarder asks it whether a replayed call's credential is
+// one the agent's API takes (routerAuthorizes). It does nothing else.
+func (a *Agent) ReplayCallerAuth(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
 }

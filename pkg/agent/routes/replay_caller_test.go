@@ -17,6 +17,7 @@ import (
 
 	"go.uber.org/zap"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/replaycaller"
 )
@@ -137,12 +138,12 @@ func readAck(t *testing.T, c net.Conn) byte {
 func TestTheForwarderNamesTheCallerAndPipesBothWays(t *testing.T) {
 	app, port := appListener(t, "tcp4", "127.0.0.1:0")
 	namer := &fakeNamer{names: true}
-	f := newReplayForwarder(zap.NewNop(), namer)
+	f := newTestForwarder(namer)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c, done := replayPair(t, ctx, f)
 
-	line, err := replaycaller.Format(replaycaller.For(netip.MustParseAddrPort("10.244.0.68:38068"), port))
+	line, err := testLine(replaycaller.For(netip.MustParseAddrPort("10.244.0.68:38068"), port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +201,9 @@ func TestTheForwarderAnswersARefusedDialAsRefused(t *testing.T) {
 	for _, caller := range []string{"10.0.0.7:4000", "[2001:db8::7]:4000"} {
 		t.Run(caller, func(t *testing.T) {
 			namer := &fakeNamer{names: true}
-			f := newReplayForwarder(zap.NewNop(), namer)
+			f := newTestForwarder(namer)
 			c, done := replayPair(t, context.Background(), f)
-			line, err := replaycaller.Format(replaycaller.For(netip.MustParseAddrPort(caller), port))
+			line, err := testLine(replaycaller.For(netip.MustParseAddrPort(caller), port))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +232,7 @@ func TestTheForwarderClosesALineItDoesNotTakeWithoutDialing(t *testing.T) {
 	} {
 		t.Run(strings.TrimSpace(line)[:min(30, len(strings.TrimSpace(line)))], func(t *testing.T) {
 			namer := &fakeNamer{names: true}
-			f := newReplayForwarder(zap.NewNop(), namer)
+			f := newTestForwarder(namer)
 			c, done := replayPair(t, context.Background(), f)
 			if _, err := c.Write([]byte(line)); err != nil {
 				t.Fatal(err)
@@ -256,9 +257,9 @@ func TestTheForwarderClosesALineItDoesNotTakeWithoutDialing(t *testing.T) {
 // still forwarded: the application sees keploy's address, as before.
 func TestTheForwarderForwardsACallItCannotName(t *testing.T) {
 	app, port := appListener(t, "tcp4", "127.0.0.1:0")
-	f := newReplayForwarder(zap.NewNop(), &fakeNamer{names: false})
+	f := newTestForwarder(&fakeNamer{names: false})
 	c, _ := replayPair(t, context.Background(), f)
-	line, _ := replaycaller.Format(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), port))
+	line, _ := testLine(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), port))
 	if _, err := c.Write(line); err != nil {
 		t.Fatal(err)
 	}
@@ -275,10 +276,10 @@ func TestTheForwarderForwardsACallItCannotName(t *testing.T) {
 // The server's stop (its context) ends a replayed call in flight.
 func TestTheServersStopEndsAReplayedCall(t *testing.T) {
 	app, port := appListener(t, "tcp4", "127.0.0.1:0")
-	f := newReplayForwarder(zap.NewNop(), &fakeNamer{names: true})
+	f := newTestForwarder(&fakeNamer{names: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	c, done := replayPair(t, ctx, f)
-	line, _ := replaycaller.Format(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), port))
+	line, _ := testLine(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), port))
 	if _, err := c.Write(line); err != nil {
 		t.Fatal(err)
 	}
@@ -341,9 +342,11 @@ func TestTheAgentServerForwardsReplayedCallsOnlyInTestMode(t *testing.T) {
 			if forwarding {
 				ctx = WithReplayCallers(ctx, namer)
 			}
-			router := http.NewServeMux()
+			mux := http.NewServeMux()
 			a := &Agent{logger: zap.NewNop()}
-			router.HandleFunc("/agent/health", a.Health)
+			mux.HandleFunc("/agent/health", a.Health)
+			mux.HandleFunc(replayCallerAuthPath, a.ReplayCallerAuth)
+			router := Authenticate(zap.NewNop(), testAgentToken)(mux)
 			serverDone := make(chan struct{})
 			go func() {
 				defer close(serverDone)
@@ -382,7 +385,7 @@ func TestTheAgentServerForwardsReplayedCallsOnlyInTestMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = c.Close() }()
-			line, _ := replaycaller.Format(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), appPort))
+			line, _ := testLine(replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), appPort))
 			if _, err := c.Write(line); err != nil {
 				t.Fatal(err)
 			}
@@ -405,6 +408,111 @@ func TestTheAgentServerForwardsReplayedCallsOnlyInTestMode(t *testing.T) {
 			_ = a2.Close()
 			if got := namer.calls(); len(got) != 1 || got[0] != "tcp4 10.0.0.7:4000" {
 				t.Fatalf("the forwarder named %v", got)
+			}
+		})
+	}
+}
+
+// testAgentToken is the control-plane token of the agents these tests run.
+var testAgentToken = strings.Repeat("ab", 32)
+
+// authRouter is an agent API router as the agent's is for its replayed
+// calls: its guard (Authenticate with testAgentToken) before the route the
+// forwarder checks a credential on.
+func authRouter() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(replayCallerAuthPath, (&Agent{logger: zap.NewNop()}).ReplayCallerAuth)
+	return Authenticate(zap.NewNop(), testAgentToken)(mux)
+}
+
+// newTestForwarder is the forwarder of an agent whose API takes
+// testAgentToken.
+func newTestForwarder(namer coreAgent.ReplayCallerNamer) *replayForwarder {
+	return newReplayForwarder(zap.NewNop(), namer, authRouter())
+}
+
+// testLine is what the replayer sends for h to an agent that takes
+// testAgentToken: the PROXY line, then the auth line.
+func testLine(h replaycaller.Header) ([]byte, error) {
+	line, err := replaycaller.Format(h)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := replaycaller.FormatAuth("Bearer " + testAgentToken)
+	if err != nil {
+		return nil, err
+	}
+	return append(line, auth...), nil
+}
+
+// The forwarder serves exactly whom the agent's API serves: its router's
+// guard decides. The agent's token is taken; another token, none, or an
+// agent whose router lacks the route is not. An agent its operator started
+// with no token (serveWithoutToken) takes a call with no credential, as its
+// API does.
+func TestTheForwarderTakesTheCredentialsTheAgentsAPITakes(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(replayCallerAuthPath, (&Agent{logger: zap.NewNop()}).ReplayCallerAuth)
+	guarded := routerAuthorizes(authRouter())
+	open := routerAuthorizes(serveWithoutToken(zap.NewNop())(mux))
+	for _, r := range []struct {
+		name       string
+		authorized func(string) bool
+		auth       string
+		want       bool
+	}{
+		{"the agent's token", guarded, "Bearer " + testAgentToken, true},
+		{"another token", guarded, "Bearer " + strings.Repeat("cd", 32), false},
+		{"no credential", guarded, "", false},
+		{"a token with no scheme", guarded, testAgentToken, false},
+		{"no token, the opt-out", open, "", true},
+		{"a router without the route", routerAuthorizes(Authenticate(zap.NewNop(), testAgentToken)(http.NewServeMux())), "Bearer " + testAgentToken, false},
+		{"no router", routerAuthorizes(nil), "Bearer " + testAgentToken, false},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			if got := r.authorized(r.auth); got != r.want {
+				t.Fatalf("authorized(%q) = %v, want %v", r.auth, got, r.want)
+			}
+		})
+	}
+}
+
+// A replayed call without the agent's credential is closed before anything
+// is dialed: one with another token, one with no auth line, and one whose
+// auth line is malformed.
+func TestTheForwarderDialsNothingForACallWithoutTheAgentsToken(t *testing.T) {
+	h := replaycaller.For(netip.MustParseAddrPort("10.0.0.7:4000"), 8080)
+	proxy, err := replaycaller.Format(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, _ := replaycaller.FormatAuth("Bearer " + strings.Repeat("cd", 32))
+	for _, r := range []struct {
+		name string
+		rest string
+	}{
+		{"another token", string(wrong)},
+		{"no auth line", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{"an auth line without CR", replaycaller.AuthPrefix + " Bearer " + testAgentToken + "\n"},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			namer := &fakeNamer{names: true}
+			f := newTestForwarder(namer)
+			client, server := net.Pipe()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				f.serve(context.Background(), server, bufio.NewReader(server))
+			}()
+			go func() { _, _ = client.Write(append(append([]byte(nil), proxy...), r.rest...)) }()
+			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var b [1]byte
+			if n, err := client.Read(b[:]); n != 0 || err == nil {
+				t.Fatalf("the forwarder answered %q (%v), want the connection closed with no answer", b[:n], err)
+			}
+			<-done
+			if got := namer.calls(); len(got) != 0 {
+				t.Fatalf("the forwarder dialed for a call without the agent's token: %v", got)
 			}
 		})
 	}

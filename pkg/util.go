@@ -435,6 +435,10 @@ type SimulationConfig struct {
 	// the replay only for an agent that says it forwards replayed calls
 	// (ReplayCallerRouter). Empty: every test is sent to the app, as before.
 	ReplayCallerVia string
+	// ReplayCallerAuth is the agent's control-plane credential a test sent
+	// through the agent carries (ReplayCallerRouter.ReplayCallerAuth): the
+	// agent serves a replayed call only with the credential its API takes.
+	ReplayCallerAuth string
 	// answer is the stall rule's watch on this exchange, for the dial.
 	answer *answerWatch
 }

@@ -126,3 +126,31 @@ func (a *AgentClient) askForwardsReplayedCallers(ctx context.Context, uri string
 	}
 	return false, nil
 }
+
+// ReplayCallerAuth is the agent's control-plane credential as its API takes
+// it ("Bearer <token>"), the token this client sends on every request
+// (bearerTransport), or "" for an agent started with no token:
+// pkg.ReplayCallerRouter. A replayed call carries it after its PROXY line,
+// and the agent serves none without it.
+func (a *AgentClient) ReplayCallerAuth() string {
+	if tok := bearerTokenOf(a.client.Transport); tok != "" {
+		return "Bearer " + tok
+	}
+	return ""
+}
+
+// bearerTokenOf is the token of the bearerTransport rt sends through, if any:
+// rt itself, or one an instanceTransport wraps.
+func bearerTokenOf(rt http.RoundTripper) string {
+	for rt != nil {
+		switch t := rt.(type) {
+		case *bearerTransport:
+			return t.token
+		case *instanceTransport:
+			rt = t.base
+		default:
+			return ""
+		}
+	}
+	return ""
+}
