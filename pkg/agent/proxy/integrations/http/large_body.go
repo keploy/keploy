@@ -235,8 +235,23 @@ func readResponseV2OrStop(
 	lastRead *time.Time,
 	discardBody bool,
 ) (time.Time, error) {
+	return readResponseV2OrStopWithHook(ctx, stream, msg, rs, frame, writes, stop, lastRead, discardBody, nil)
+}
+
+func readResponseV2OrStopWithHook(
+	ctx context.Context,
+	stream *fakeconn.FakeConn,
+	msg *[]byte,
+	rs *respSpillState,
+	frame *messageFrame,
+	writes *[]respWrite,
+	stop <-chan struct{},
+	lastRead *time.Time,
+	discardBody bool,
+	onChunk func(fakeconn.Chunk) error,
+) (time.Time, error) {
 	if rs == nil {
-		return readMessageV2OrStop(stream, msg, frame, writes, stop, lastRead)
+		return readMessageV2OrStopWithHook(stream, msg, frame, writes, stop, lastRead, onChunk)
 	}
 	var lastWr time.Time
 
@@ -244,7 +259,7 @@ func readResponseV2OrStop(
 		if rs.done {
 			return lastWr, nil
 		}
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
 	}
 
 	// Check whether *msg already completes or should transition to spill.
@@ -253,7 +268,7 @@ func readResponseV2OrStop(
 	} else if done {
 		return lastWr, nil
 	} else if transitioned {
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
 	}
 
 	_, done, err := frame.end(*msg)
@@ -261,6 +276,11 @@ func readResponseV2OrStop(
 		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
+		}
+		if onChunk != nil {
+			if herr := onChunk(c); herr != nil {
+				return lastWr, herr
+			}
 		}
 		from := len(*msg)
 		*msg = append(*msg, c.Bytes...)
@@ -283,7 +303,7 @@ func readResponseV2OrStop(
 			if sdone {
 				return lastWr, nil
 			}
-			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead)
+			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
 			if !lw.IsZero() {
 				lastWr = lw
 			}
@@ -484,13 +504,18 @@ func (rs *respSpillState) consumePrefixBounded(prefix []byte) (int, error) {
 	return len(prefix), nil
 }
 
-func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time) (time.Time, error) {
+func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error) (time.Time, error) {
 	var lastWr time.Time
 	var discardScratch [largeBodyCopyBufBytes]byte
 	for !rs.done {
 		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
+		}
+		if onChunk != nil {
+			if herr := onChunk(c); herr != nil {
+				return lastWr, herr
+			}
 		}
 		var take int
 		switch {
