@@ -279,6 +279,34 @@ func TestTheReceiptCountsDataMissesUnderTheSwitchOnly(t *testing.T) {
 	require.Equal(t, "GET /x", r.UnchargedMisses[0].ActualSummary)
 }
 
+// Under the proven switch the receipt lists the run's background misses no
+// test's evidence lists (Receipt.BackgroundMisses), each call once with how
+// many times the run made it, naming the keploy.yml rule that classified it;
+// with the switch off it lists none. They count against no test, so
+// MissedData and UnchargedMisses never hold them (enterprise#3702).
+// Mutations: drop reportOutcome's backgroundMisses, or its switch gate.
+func TestTheReceiptListsBackgroundMissesUnderTheSwitchOnly(t *testing.T) {
+	refresh := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /bg/refresh", Destination: "127.0.0.1:18094",
+		MatchPhase: models.MatchPhaseNoMocks, Kind: models.MissOutsideTest, Background: true, BackgroundRule: "cache-refresh"}
+	again := refresh
+	again.At = refresh.At.Add(time.Second)
+	misses := []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /x"}, refresh, again}
+	t.Setenv(provenswitch.Env, "")
+	dir, _, _ := replayIn(t, replayCase{mockErrs: misses})
+	require.Nil(t, mustReceipt(t, dir).BackgroundMisses, "absent with the switch off")
+
+	provenOn(t)
+	dir, _, _ = replayIn(t, replayCase{mockErrs: misses, mapped: true})
+	r := mustReceipt(t, dir)
+	require.Equal(t, 1, *r.MissedData, "a background miss counts against no test")
+	require.Len(t, r.UnchargedMisses, 1)
+	require.Len(t, r.BackgroundMisses, 1, "one call, made twice")
+	b := r.BackgroundMisses[0]
+	require.Equal(t, "GET /bg/refresh", b.ActualSummary)
+	require.Equal(t, "cache-refresh", b.BackgroundRule)
+	require.Equal(t, 2, b.Count)
+}
+
 // Under the switch the receipt names each call MissedData counts that no
 // test was charged with: as evidence keeps a miss (no value the app sent),
 // with the process that made it (its pid, comm and command line, which only
