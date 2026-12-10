@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -129,12 +131,10 @@ func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T
 }
 
 func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.T) {
-	// Pick a free port, close it so the first dial gets ECONNREFUSED, then
-	// start a listener on that port during the retry window.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	// Hold a dedicated loopback port that starts refused, then bind a listener
+	// beside the hold during the retry window so no parallel test can steal it.
+	port := testnet.SharedPort(t)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
 	var gotConnCalls atomic.Int32
 	var gotConnRanBeforeHandler atomic.Bool
@@ -145,7 +145,7 @@ func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.
 	go func() {
 		// Wait briefly so attempt 0 observes ECONNREFUSED before bind.
 		time.Sleep(80 * time.Millisecond)
-		l, lerr := net.Listen("tcp", addr)
+		l, lerr := testnet.OpenShared("tcp", addr)
 		if lerr != nil {
 			srvErr <- lerr
 			close(started)
@@ -850,10 +850,7 @@ func assertNoHTTP2RequestFrames(t *testing.T, raw []byte) {
 // disarm fence hit connection refused.
 func buildAgentRefusedHookErr(t *testing.T) error {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	addr := testnet.RefusedAddr(t, "tcp")
 	c := &http.Client{Timeout: 2 * time.Second}
 	_, err1 := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))
 	require.Error(t, err1)
@@ -963,6 +960,8 @@ func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) 
 							_, err = SimulateHTTP(ctx, tc, "test-set-0", logger, cfg)
 						}
 						elapsed := time.Since(start)
+						require.Eventually(t, func() bool { return acc.n.Load() >= 1 }, 2*time.Second, time.Millisecond,
+							"server accept loop must count the aborted connection before srv.Close")
 						srv.Close()
 
 						var refusedLines []string
@@ -977,6 +976,7 @@ func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) 
 						require.True(t, ok, "abort must return *SendAbortedError directly, got %T", err)
 						require.Equal(t, hookErr, sae.Err)
 						require.True(t, IsSendAborted(err))
+						require.True(t, IsAppNoAnswer(err), "SendAbortedError must count as IsAppNoAnswer so replay keeps prune/mapping holds")
 						require.False(t, isPreResponseConnRefused(err), "SendAbortedError must never read as app connection refused")
 						require.False(t, IsAppConnectionError(err), "SendAbortedError must never read as APP_CONNECTION_ERROR")
 						require.False(t, IsTransportConnReset(err), "SendAbortedError must never trigger reset retry")
@@ -1082,6 +1082,7 @@ func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {
 		name  string
 		cause error
 	}{
+		{"agent_plain", errors.New("agent clock reanchor disarm failed")},
 		{"agent_conn_refused", refusedErr},
 		{"agent_conn_reset", fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)},
 		{"agent_eof", fmt.Errorf("agent disarm eof: %w", io.EOF)},
@@ -1095,6 +1096,7 @@ func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {
 			outer := fmt.Errorf("outer wrap: %w", wrapped)
 			for _, err := range []error{wrapped, outer} {
 				require.True(t, IsSendAborted(err))
+				require.True(t, IsAppNoAnswer(err))
 				require.ErrorIs(t, err, tc.cause)
 				require.False(t, isPreResponseConnRefused(err))
 				require.False(t, IsAppConnectionError(err))

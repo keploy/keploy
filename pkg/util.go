@@ -1291,15 +1291,18 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 }
 
 // SendAbortedError reports that a test request was aborted before any request
-// bytes were sent to the application because OnGotConn returned an error (for
-// example, an agent-side pre-send hook failure).
+// bytes were sent to the application because a pre-send hook failed (for
+// example, OnGotConn or BeforeSimulateReal returning an agent error).
 //
 // App-side error classifiers (isPreResponseConnRefused, IsAppConnectionError,
 // IsTransportConnReset, IsAppTimeout) do not read through SendAbortedError so
 // an agent error wrapping ECONNREFUSED, ECONNRESET, EOF, or a timeout is never
 // retried as an app refusal/reset or misattributed as APP_CONNECTION_ERROR /
-// APP_TIMEOUT. Callers inspecting the underlying cause still match it via
-// errors.Is / errors.As through Unwrap.
+// APP_TIMEOUT. IsAppNoAnswer returns true for SendAbortedError because no
+// request reached the app and no answer came back, keeping replay's prune and
+// mappings.yaml holds active regardless of the underlying agent error shape.
+// Callers inspecting the underlying cause still match it via errors.Is /
+// errors.As through Unwrap.
 type SendAbortedError struct {
 	Err error
 }
@@ -1324,7 +1327,9 @@ func IsSendAborted(err error) bool {
 	return errors.As(err, &sae)
 }
 
-func wrapSendAborted(err error) error {
+// WrapSendAborted wraps err in *SendAbortedError unless err is nil or already
+// wraps one.
+func WrapSendAborted(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -1333,6 +1338,10 @@ func wrapSendAborted(err error) error {
 		return err
 	}
 	return &SendAbortedError{Err: err}
+}
+
+func wrapSendAborted(err error) error {
+	return WrapSendAborted(err)
 }
 
 // withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
@@ -1648,6 +1657,9 @@ func IsAppConnectionError(err error) bool {
 func IsAppNoAnswer(err error) bool {
 	if err == nil {
 		return false
+	}
+	if IsSendAborted(err) {
+		return true
 	}
 	return isTimedOut(err) ||
 		errors.Is(err, context.Canceled) ||

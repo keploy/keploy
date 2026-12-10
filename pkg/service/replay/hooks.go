@@ -204,7 +204,7 @@ func (h *Hooks) beforeSimulate(ctx context.Context, tc *models.TestCase, at *tim
 	if provenswitch.On() && len(tc.Real) > 0 {
 		rs, ok := h.instrumentation.(realSimulator)
 		if !ok {
-			return fmt.Errorf("test case %s uses mock.real (%s), and this keploy's agent client cannot put it on the real clock", tc.Name, strings.Join(tc.Real, ", "))
+			return pkg.WrapSendAborted(fmt.Errorf("test case %s uses mock.real (%s), and this keploy's agent client cannot put it on the real clock", tc.Name, strings.Join(tc.Real, ", ")))
 		}
 		if err := rs.BeforeSimulateReal(ctx, at, testSetID, tc.Name, tc.Real); err != nil {
 			// Whatever the hook began (a freeze, a coverage window) ends,
@@ -212,7 +212,7 @@ func (h *Hooks) beforeSimulate(ctx context.Context, tc *models.TestCase, at *tim
 			if afterErr := h.instrumentation.AfterSimulate(ctx, tc.Name, testSetID); afterErr != nil {
 				utils.LogError(h.logger, afterErr, "failed to call AfterSimulate hook")
 			}
-			return err
+			return pkg.WrapSendAborted(err)
 		}
 		return nil
 	}

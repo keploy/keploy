@@ -4261,10 +4261,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// a stop's, which says nothing of the test it ended).
 	var noAnswerTests []string
 	noAnswerCanceled := false
+	sendAborted := false
 	noteNoAnswer := func(name string, err error) {
 		if pkg.IsAppNoAnswer(err) {
 			noAnswerTests = append(noAnswerTests, name)
 			noAnswerCanceled = noAnswerCanceled || pkg.IsNoAnswerCanceled(err)
+		}
+		if pkg.IsSendAborted(err) {
+			sendAborted = true
 		}
 	}
 	// drainBeforeFiling reads, under the proven switch, what a test that
@@ -7847,7 +7851,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// one not judged only for a stale mapping: that is mapping_stale.
 	internalErr := testSetStatus == models.TestSetStatusInternalErr && !unverifiedNotJudged && (staleOnly == "" || notJudged != staleOnly)
 	// Read once: the prune and the mappings hold below decide on the same value.
-	appUnreachable := anyAppConnectionError(testCaseResults)
+	// A pre-send abort (agent failure) keeps both holds just like an app
+	// connection error so we never prune a set or create mappings.yaml from a
+	// run the agent aborted.
+	appUnreachable := anyAppConnectionError(testCaseResults) || sendAborted
 	pruneIn := pruneRun{
 		allTestsGotAVerdict: allTestsGotAVerdict,
 		internalErr:         internalErr,
@@ -10238,19 +10245,20 @@ func appendCategoryUnique(cats []models.FailureCategory, c models.FailureCategor
 }
 
 // anyAppConnectionError reports whether any test in the run failed because the
-// application produced no response at all (connection refused/reset/EOF). Such a
-// test says nothing about which mocks are needed — its request never reached the
-// app — so it must not be read as evidence that mocks are unused.
+// application produced no response at all (connection refused/reset/EOF) or an
+// internal/agent failure prevented the test from being sent (InternalFailure).
+// Such a test says nothing about which mocks are needed — its request never
+// reached the app — so it must not be read as evidence that mocks are unused.
 //
 // Reads the TOP-LEVEL TestResult.FailureInfo, not Result.FailureInfo, for the
-// simple reason that CreateFailedTestResult only sets the category there. Both
-// survive the report store (it holds the structs in memory; ReportResults reads
-// Result.FailureInfo.Risk off the very same values), so this is about where the
-// category is written, not about what survives.
+// simple reason that CreateFailedTestResult only sets the category there for
+// connection errors (and ReportResults reads Result.FailureInfo.Risk off the
+// very same values), so this is about where the category is written, not about
+// what survives.
 func anyAppConnectionError(results []models.TestResult) bool {
 	for _, tr := range results {
 		for _, c := range tr.FailureInfo.Category {
-			if c == models.AppConnectionError {
+			if c == models.AppConnectionError || c == models.InternalFailure {
 				return true
 			}
 		}

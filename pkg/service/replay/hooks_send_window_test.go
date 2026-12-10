@@ -4,18 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	agentClient "go.keploy.io/server/v3/pkg/platform/http"
@@ -27,7 +32,8 @@ import (
 
 type sendWindowTestInst struct {
 	bpNoAgent
-	beforeDelay time.Duration
+	beforeDelay   time.Duration
+	beforeRealErr error
 
 	mu         sync.Mutex
 	afterLags  []time.Duration
@@ -49,7 +55,7 @@ func (s *sendWindowTestInst) BeforeSimulateReal(_ context.Context, _ *time.Time,
 	if s.beforeDelay > 0 {
 		time.Sleep(s.beforeDelay)
 	}
-	return nil
+	return s.beforeRealErr
 }
 
 func (s *sendWindowTestInst) AfterSimulate(_ context.Context, _, _ string) error {
@@ -578,6 +584,69 @@ func TestHooksSimulateRequest_BeforeRequestWriteErrorAbortsWithoutSending(t *tes
 				require.Empty(t, inst.afterLags, "aborted gRPC request must not report send lag")
 				require.Equal(t, 1, inst.afterPlain, "aborted gRPC request must still close out AfterSimulate")
 			})
+		})
+	}
+}
+
+func TestHooks_BeforeSimulateRealAgentErrorIsSendAborted(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	addr := testnet.RefusedAddr(t, "tcp")
+	c := &http.Client{Timeout: 2 * time.Second}
+	_, dialErr := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))
+	require.Error(t, dialErr)
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"agent_refused", fmt.Errorf("keploy's agent did not answer /hooks/before-simulate: %w", dialErr)},
+		{"agent_reset", fmt.Errorf("keploy's agent did not answer /hooks/before-simulate: %w", syscall.ECONNRESET)},
+	}
+
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			var appHits atomic.Int32
+			appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				appHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer appSrv.Close()
+
+			inst := &sendWindowTestInst{beforeRealErr: tcCase.err}
+			cfg := config.New()
+			cfg.Test.BasePath = appSrv.URL
+			cfg.Test.APITimeout = 5
+			h := newHooks(zap.NewNop(), cfg, inst, true)
+
+			tc := &models.TestCase{
+				Version: models.GetVersion(),
+				Kind:    models.HTTP,
+				Name:    "mock-real-agent-abort",
+				Real:    []string{"upstream.example"},
+				HTTPReq: models.HTTPReq{
+					Method:     models.Method("GET"),
+					URL:        appSrv.URL + "/check",
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+				},
+			}
+			_, err := h.SimulateRequest(context.Background(), tc, "test-set-0")
+			require.Error(t, err)
+			require.ErrorIs(t, err, tcCase.err)
+			require.True(t, pkg.IsSendAborted(err), "BeforeSimulateReal error must wrap in *pkg.SendAbortedError")
+			require.True(t, pkg.IsAppNoAnswer(err), "BeforeSimulateReal abort must count as IsAppNoAnswer")
+			require.False(t, pkg.IsAppConnectionError(err), "agent refusal on mock.real must not read as APP_CONNECTION_ERROR")
+			require.False(t, pkg.IsTransportConnReset(err), "agent reset on mock.real must not trigger retryResetOnce")
+			require.Equal(t, int32(0), appHits.Load(), "aborted mock.real request must never reach app")
+			inst.mu.Lock()
+			afterPlain := inst.afterPlain
+			inst.mu.Unlock()
+			require.Equal(t, 1, afterPlain, "AfterSimulate must still close out on BeforeSimulateReal error")
+
+			res := failedWith(tc, err)
+			require.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
+			require.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
 		})
 	}
 }
