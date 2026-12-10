@@ -12,56 +12,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// userRootHolds says whether the current user's ROOT store holds the
-// certificate der. That store's view takes in the machine's ROOT store too, so
-// a CA an elevated run put there counts as trusted as well.
-func userRootHolds(der []byte) (bool, error) {
-	return rootStoreHolds(windows.CERT_SYSTEM_STORE_CURRENT_USER, der)
-}
+// hrNotSupported is ERROR_NOT_SUPPORTED as an HRESULT.
+const hrNotSupported = 0x80070032
 
-// machineRootHolds says whether the machine's own ROOT store holds der.
-func machineRootHolds(der []byte) (bool, error) {
-	return rootStoreHolds(windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, der)
-}
-
-// rootStoreHolds opens the ROOT system store of location read-only and looks
-// for a certificate whose encoding is der. Reading needs no administrator in
-// either location.
-func rootStoreHolds(location uint32, der []byte) (bool, error) {
-	name, err := windows.UTF16PtrFromString("ROOT")
-	if err != nil {
-		return false, err
-	}
-	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM, 0, 0,
-		location|windows.CERT_STORE_READONLY_FLAG|windows.CERT_STORE_OPEN_EXISTING_FLAG, uintptr(unsafe.Pointer(name)))
-	// name reaches CertOpenStore as a uintptr, which keeps nothing alive.
-	runtime.KeepAlive(name)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = windows.CertCloseStore(store, 0) }()
-	var c *windows.CertContext
-	for {
-		// Each call frees the context it is passed.
-		c, err = windows.CertEnumCertificatesInStore(store, c)
-		if c == nil {
-			if errors.Is(err, windows.Errno(windows.CRYPT_E_NOT_FOUND)) {
-				return false, nil
-			}
-			return false, err
-		}
-		if bytes.Equal(unsafe.Slice(c.EncodedCert, c.Length), der) {
-			_ = windows.CertFreeCertificateContext(c)
-			return true, nil
-		}
-	}
-}
+// hrCancelled is ERROR_CANCELLED as an HRESULT (the user answered No to
+// Windows' dialog).
+const hrCancelled = 0x800704C7
 
 // openRootStore opens s, read-only or for a removal. The user's is its
-// .Default physical store, where certutil -user -addstore puts a root: the
-// user's view of ROOT takes in the machine's roots as well, and a removal
-// through that view could reach the machine's store. The machine's is its
-// system store.
+// .Default physical store, where older keploy versions' certutil -user -addstore
+// put a root: the user's view of ROOT takes in the machine's roots as well, and
+// a removal through that view could reach the machine's store. The machine's is
+// its system store.
 func openRootStore(s winRootStore, readOnly bool) (windows.Handle, error) {
 	provider, location, name := uintptr(windows.CERT_STORE_PROV_PHYSICAL), uint32(windows.CERT_SYSTEM_STORE_CURRENT_USER), `Root\.Default`
 	if s == machineRootStore {
@@ -158,7 +120,7 @@ func removalError(err error) error {
 // does, not TokenElevation: a token restricted from an elevated one, with
 // Administrators deny-only, still reports TokenElevation (seen on Windows 11
 // 26200), yet cannot write the machine's store. A check that cannot be made
-// answers false, which never asks the machine's store.
+// answers false.
 func tokenElevated() bool {
 	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {

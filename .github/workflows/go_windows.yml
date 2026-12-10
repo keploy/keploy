@@ -303,28 +303,17 @@ jobs:
         run: go test -count=1 -v -run "TestAnAgentEndsWhenTheClientThatStartedItIsKilled|TestOnWindows" ./cli/
         shell: cmd
 
-      # keploy's CA trust on Windows, the rows that need no standard user:
-      # the reads of the user's and the machine's ROOT stores (each store's
-      # first and last certificate is found, a fresh one is not), certutil's
-      # exit for a session that cannot show the trust prompt, and the check
-      # that alone lets a run change the machine's trust. This runner's user
-      # is an administrator (KEPLOY_ROW_TOKEN_ELEVATED=1): that check must
-      # say so, and must say no on a thread impersonating the same token
-      # restricted to Administrators deny-only, which still reports
-      # TokenElevation. certutil's ERROR_CANCELLED exit code, as cmd passes
-      # one on, is read as a No (a real click on No is not driven here; the
-      # rows that a No adds keploy's CA to no store run on Linux, through the
-      # store seam); the removal failures Windows' prompt names; and the sweep of the retired "My Custom CA": the user's own
-      # ROOT store is listed apart from the machine's roots its view takes
-      # in, and an elevated sweep removes that CA from the machine's store and
-      # leaves another certificate of its subject. The
-      # rows that run as a standard user with no desktop need a second
-      # account: they run where one exists, with
-      # KEPLOY_ROW_NO_DESKTOP_STANDARD_USER=1.
+      # keploy's CA trust and zero-store guarantees on Windows:
+      # the reads of the user's and the machine's ROOT stores, token elevation
+      # checks (administrator vs restricted Administrators deny-only), the
+      # removal error diagnostics for `keploy ca clean`, the elevated sweep of
+      # the retired "My Custom CA" from LocalMachine\Root, and the zero-store
+      # guarantee that SetupCA leaves CurrentUser\Root, LocalMachine\Root, and
+      # %LOCALAPPDATA%\Keploy\ca untouched.
       # Only these rows of ./pkg/agent/proxy/tls/ run here (see the first test
       # step for why).
       - name: Test keploy's CA trust (amd64)
-        run: go test -count=1 -v -run "TestOnWindowsTheRootStoresAreReadForTheCAsTheyHold|TestOnWindowsCertutilsNotSupportedExitIsANoTrustPrompt|TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsCertutilsCancelledExitIsAUserNo|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore" ./pkg/agent/proxy/tls/
+        run: go test -count=1 -v -run "TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore|TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir" ./pkg/agent/proxy/tls/
         shell: cmd
         env:
           KEPLOY_ROW_TOKEN_ELEVATED: "1"

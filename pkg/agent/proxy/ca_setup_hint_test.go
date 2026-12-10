@@ -23,7 +23,7 @@ func TestAHandshakeLostWhileWindowsHoldsNoKeployCANamesTheStep(t *testing.T) {
 
 func TestOnWindowsAFailedCASetupNamesNoVolumeAndNoElevation(t *testing.T) {
 	win := caSetupNextStep("windows")
-	for _, not := range []string{"docker", "/tmp/keploy-tls", "ca-certificates", "elevated"} {
+	for _, not := range []string{"docker", "/tmp/keploy-tls", "ca-certificates", "elevated", "Trusted Root", "temp directory"} {
 		if strings.Contains(win, not) {
 			t.Errorf("the Windows next step %q names %q", win, not)
 		}

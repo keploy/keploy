@@ -42,10 +42,9 @@ import (
 
 // writesSweptEntries reports whether the native install on goos writes
 // trust-store entries, and so takes this run's lock before it writes them
-// (setupNativeForApp). Only the macOS install writes none
-// (setupNativeDarwin): it takes no run lock (its legacy sweep takes the store
-// lock: caRunsDirOn).
-func writesSweptEntries(goos string) bool { return goos != "darwin" }
+// (setupNativeForApp). Neither macOS nor Windows writes to OS trust stores or
+// JDK cacerts (setupNativeDarwin, setupNativeWindows): neither takes a run lock.
+func writesSweptEntries(goos string) bool { return goos != "darwin" && goos != "windows" }
 
 // caRunsDir is the directory of the runs' lock files: one for every keploy run
 // on this host, whatever its environment, so that a sweep sees each live run's
