@@ -1625,7 +1625,8 @@ func CloneGlobalNoise(src config.GlobalNoise) config.GlobalNoise {
 // PrepareMockNoiseConfig builds the noise configuration handed to the proxy
 // integrations (OutgoingOptions.NoiseConfig) for mock matching: the global
 // noise joined with the test set's entry, cut to the buckets the agent's mock
-// matchers read (models.MockMatchingNoise: header, body, requestbody, url).
+// matchers read (models.MockMatchingNoise: header, body, requestbody,
+// requestheader, url).
 func PrepareMockNoiseConfig(globalNoise config.GlobalNoise, testSetNoise config.TestsetNoise, testSetID string) map[string]map[string][]string {
 	noiseConfig := CloneGlobalNoise(globalNoise)
 	if tsNoise, ok := testSetNoise[testSetID]; ok {

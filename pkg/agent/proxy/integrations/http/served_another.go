@@ -668,15 +668,18 @@ func (h *HTTP) collectWinningExcusals(ctx context.Context, input *req, x *models
 	if input.url != nil {
 		livePath, liveQuery = input.url.Path, input.url.Query()
 	}
-	absentOK := integrations.AbsentOKFor(mockDb, x)
+	absentVerdict := integrations.AbsentVerdictFor(mockDb, x)
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	host := liveHost(input)
 	if strictMode {
-		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb).withAbsentBucket(absentBucket)
 		k := newStrictKnown(x, n, nil)
 		k.envCtx = ctx
 		recPath, recQuery := recordedStrictURL(x)
 		_, pathExc := k.pathDiffsWithExcusals(recPath, livePath)
 		_, queryExc := k.queryDiffsWithExcusals(recQuery, liveQuery)
-		_, hdrExc := k.headerDiffsWithExcusals(x.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
+		_, hdrExc := k.headerDiffsWithExcusalsVerdict(x.Spec.HTTPReq.Header, input.header, input.sentBody(), absentVerdict, host)
 		_, bodyExc := k.bodyDiffsWithExcusals(x.Spec.HTTPReq, input)
 		var fieldExc []envrewrite.FieldExcusal
 		fieldExc = append(fieldExc, pathExc...)
@@ -684,7 +687,7 @@ func (h *HTTP) collectWinningExcusals(ctx context.Context, input *req, x *models
 		fieldExc = append(fieldExc, bodyExc...)
 		return hdrExc, fieldExc
 	}
-	_, hdrExc := h.headersContainKeysCtx(ctx, x.Spec.HTTPReq.Header, input.header, headerNoise, x.Spec.Metadata, absentOK)
+	_, hdrExc := h.headersContainKeysWithAbsentCtx(ctx, x.Spec.HTTPReq.Header, input.header, headerNoise, x.Spec.Metadata, absentVerdict, absentNames, absentBucket, host)
 	var fieldExc []envrewrite.FieldExcusal
 	if pathExc, ok := h.collectLaxPathExcusal(ctx, x.Spec.HTTPReq.URL, livePath, urlNoise); ok {
 		fieldExc = append(fieldExc, pathExc)

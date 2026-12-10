@@ -17,6 +17,8 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type noConnsHooks struct {
@@ -185,7 +187,7 @@ func TestUpdateMockParamsRefusesAbsentPropagatedHeadersWhenNotOpeningTest(t *tes
 	}
 }
 
-func TestUpdateMockParamsRefusesProtectedMalformedAndOverLimitAbsentHeaders(t *testing.T) {
+func TestUpdateMockParamsRefusesMalformedAndOverLimitAbsentHeaders(t *testing.T) {
 	manyKeys := make([]string, models.MaxAbsentAgentHeaderCount+1)
 	for i := range manyKeys {
 		manyKeys[i] = `"x-k-` + strings.Repeat("a", 2) + string(rune('a'+(i%26))) + string(rune('a'+((i/26)%26))) + `"`
@@ -199,79 +201,9 @@ func TestUpdateMockParamsRefusesProtectedMalformedAndOverLimitAbsentHeaders(t *t
 		body   string
 	}{
 		{
-			name:   "protected_authorization_propagated",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Authorization":"Bearer tok"}}}`,
-		},
-		{
-			name:   "protected_proxy_authorization_hop_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"Proxy-Authorization":"Basic abc"}}}`,
-		},
-		{
-			name:   "protected_cookie_minted_key",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["Cookie"]}}`,
-		},
-		{
-			name:   "protected_set_cookie_minted_key",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["Set-Cookie"]}}`,
-		},
-		{
-			name:   "protected_content_encoding_propagated",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Content-Encoding":"gzip"}}}`,
-		},
-		{
-			name:   "protected_x_amz_prefix_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Amz-Date"]}}`,
-		},
-		{
-			name:   "protected_pseudo_header_minted",
+			name:   "malformed_pseudo_header_minted",
 			proven: "1",
 			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":[":authority"]}}`,
-		},
-		{
-			name:   "protected_keploy_prefix_propagated",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"keploy-test-id":"1"}}}`,
-		},
-		{
-			name:   "protected_grpc_prefix_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["grpc-status"]}}`,
-		},
-		{
-			name:   "protected_x_api_key_propagated",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"X-Api-Key":"secret-k"}}}`,
-		},
-		{
-			name:   "protected_x_auth_token_hop_minted",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"X-Auth-Token":"tok"}}}`,
-		},
-		{
-			name:   "protected_x_session_token_minted",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Session-Token"]}}`,
-		},
-		{
-			name:   "protected_x_client_secret_minted",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["X-Client-Secret"]}}`,
-		},
-		{
-			name:   "protected_idempotency_key_propagated",
-			proven: "1",
-			body:   `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Idempotency-Key":"idem-1"}}}`,
-		},
-		{
-			name:   "protected_www_authenticate_hop_minted",
-			proven: "",
-			body:   `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"Www-Authenticate":"Basic"}}}`,
 		},
 		{
 			name:   "malformed_empty_key",
@@ -326,6 +258,225 @@ func TestUpdateMockParamsRefusesProtectedMalformedAndOverLimitAbsentHeaders(t *t
 				t.Fatalf("refused call must not invoke service, got events %v", events)
 			}
 		})
+	}
+}
+
+// Valid-token protected header names are dropped with a warning instead of
+// returning HTTP 422 so version skew between an older proxy and a newer agent
+// with a widened protect list never aborts a test set, while the protected
+// names are never installed on MockManager and valid companion headers still
+// take effect.
+func TestUpdateMockParamsDropsProtectedAbsentHeadersWithWarn(t *testing.T) {
+	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		proven    string
+		body      string
+		protected string
+	}{
+		{
+			name:      "protected_authorization_propagated",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Authorization":"Bearer tok","X-Tenant-Id":"A"}}}`,
+			protected: "authorization",
+		},
+		{
+			name:      "protected_proxy_authorization_hop_minted",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentHopMintedHeaders":{"Proxy-Authorization":"Basic abc","X-Route-Chain":"edge-a"}}}`,
+			protected: "proxy-authorization",
+		},
+		{
+			name:      "protected_cookie_minted_key",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["Cookie","X-Sampled"]}}`,
+			protected: "cookie",
+		},
+		{
+			name:      "protected_set_cookie_minted_key",
+			proven:    "",
+			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["Set-Cookie","X-Sampled"]}}`,
+			protected: "set-cookie",
+		},
+		{
+			name:      "protected_content_encoding_propagated",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Content-Encoding":"gzip","X-Tenant-Id":"A"}}}`,
+			protected: "content-encoding",
+		},
+		{
+			name:      "protected_x_amz_prefix_minted",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Amz-Date","X-Sampled"]}}`,
+			protected: "x-amz-date",
+		},
+		{
+			name:      "protected_keploy_prefix_propagated",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"keploy-test-id":"1","X-Tenant-Id":"A"}}}`,
+			protected: "keploy-test-id",
+		},
+		{
+			name:      "protected_grpc_prefix_minted",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["grpc-status","X-Sampled"]}}`,
+			protected: "grpc-status",
+		},
+		{
+			name:      "protected_x_api_key_propagated",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"X-Api-Key":"secret-k","X-Tenant-Id":"A"}}}`,
+			protected: "x-api-key",
+		},
+		{
+			name:      "protected_x_auth_token_hop_minted",
+			proven:    "",
+			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"X-Auth-Token":"tok","X-Route-Chain":"edge-a"}}}`,
+			protected: "x-auth-token",
+		},
+		{
+			name:      "protected_x_hmac_sha256_minted",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentMintedAgentKeys":["X-Hmac-Sha256","X-Sampled"]}}`,
+			protected: "x-hmac-sha256",
+		},
+		{
+			name:      "protected_x_client_secret_minted",
+			proven:    "",
+			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentMintedAgentKeys":["X-Client-Secret","X-Sampled"]}}`,
+			protected: "x-client-secret",
+		},
+		{
+			name:      "protected_idempotency_key_propagated",
+			proven:    "1",
+			body:      `{"filterParams":{"exact":{"test":"test-a","owned":["m1"]},"absentPropagatedHeaders":{"Idempotency-Key":"idem-1","X-Tenant-Id":"A"}}}`,
+			protected: "idempotency-key",
+		},
+		{
+			name:      "protected_www_authenticate_hop_minted",
+			proven:    "",
+			body:      `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:00:01Z","absentHopMintedHeaders":{"Www-Authenticate":"Basic","X-Route-Chain":"edge-a"}}}`,
+			protected: "www-authenticate",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			cfg := config.New()
+			cfg.Agent.Mode = models.MODE_TEST
+			p := &absentExactProxy{mm: mm}
+			mk := &models.Mock{
+				Version: "api.keploy.io/v1beta1",
+				Name:    "m1",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                           models.HTTPClient,
+						models.MetadataPropagatedHeaders: "x-tenant-id," + tc.protected,
+						models.MetadataHopMintedHeaders:  "x-route-chain," + tc.protected,
+					},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://deps/a", Header: map[string]string{"Host": "deps"}},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: "a"},
+					ReqTimestampMock: t0,
+					ResTimestampMock: t0.Add(time.Millisecond),
+				},
+			}
+			mk.TestModeInfo.Lifetime, mk.TestModeInfo.LifetimeDerived = models.LifetimePerTest, true
+			svc := agent.New(zap.NewNop(), noConnsHooks{}, p, nil, nil, cfg)
+			if err := svc.StoreMocks(context.Background(), []*models.Mock{mk}, nil); err != nil {
+				t.Fatal(err)
+			}
+			core, logs := observer.New(zapcore.WarnLevel)
+			a := &Agent{logger: zap.New(core), svc: svc}
+			if tc.proven == "1" {
+				stageRec := httptest.NewRecorder()
+				a.UpdateMockParams(stageRec, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(`{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","beforeTime":"2026-10-01T11:00:00Z","exact":{"stage":true}}}`)))
+				if stageRec.Code != http.StatusOK {
+					t.Fatalf("stage status = %d, want 200 (body: %s)", stageRec.Code, stageRec.Body.String())
+				}
+			}
+			rec := httptest.NewRecorder()
+			a.UpdateMockParams(rec, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(tc.body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get(models.AbsentPropagatedHeadersAckHeader); got != models.AbsentPropagatedHeadersAckApplied {
+				t.Fatalf("ack header = %q, want %q", got, models.AbsentPropagatedHeadersAckApplied)
+			}
+			if logs.Len() == 0 {
+				t.Fatalf("expected Warn log when dropping protected header %q", tc.protected)
+			}
+			fn := mm.AbsentOK(mk)
+			if fn == nil {
+				t.Fatalf("expected companion non-protected header to remain active on MockManager")
+			}
+			if fn(tc.protected, "Bearer tok") || fn(tc.protected, "Basic abc") || fn(tc.protected, "any") {
+				t.Fatalf("protected header %q must never be excused on MockManager", tc.protected)
+			}
+			if !fn("x-tenant-id", "A") && !fn("x-route-chain", "edge-a") && !fn("x-sampled", "1") {
+				t.Fatal("companion non-protected header was not installed after dropping protected header")
+			}
+		})
+	}
+}
+
+// Shipped value-checked propagated headers ending in -key (e.g. x-partition-key)
+// sent by an older replay client must keep succeeding with 200 OK and remain
+// active on MockManager (not 422ed and not dropped).
+func TestUpdateMockParamsAcceptsOlderReplayPropagatedKeyHeader(t *testing.T) {
+	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	for _, proven := range []string{"", "1"} {
+		for _, hdr := range []string{"x-partition-id", "x-partition-key"} {
+			t.Run("proven="+proven+"/"+hdr, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				svc := agent.New(zap.NewNop(), noConnsHooks{}, &absentExactProxy{mm: mm}, nil, nil, config.New())
+				mk := &models.Mock{
+					Version: "api.keploy.io/v1beta1",
+					Name:    "m1",
+					Kind:    models.HTTP,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                           models.HTTPClient,
+							models.MetadataPropagatedHeaders: hdr,
+						},
+						HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://api.local/v1/x"},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200},
+						ReqTimestampMock: t0,
+						ResTimestampMock: t0.Add(time.Millisecond),
+					},
+				}
+				mk.TestModeInfo.Lifetime, mk.TestModeInfo.LifetimeDerived = models.LifetimePerTest, true
+				if err := svc.StoreMocks(context.Background(), []*models.Mock{mk}, nil); err != nil {
+					t.Fatal(err)
+				}
+				rt := &Agent{logger: zap.NewNop(), svc: svc}
+				post := func(body string) *httptest.ResponseRecorder {
+					rr := httptest.NewRecorder()
+					rt.UpdateMockParams(rr, httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(body)))
+					return rr
+				}
+				stage := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z"}}`
+				open := `{"filterParams":{"afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
+				if proven == "1" {
+					stage = `{"filterParams":{"exact":{"stage":true}}}`
+					open = `{"filterParams":{"exact":{"test":"test-1","owned":["m1"]},"absentPropagatedHeaders":{"` + hdr + `":"p-7"}}}`
+				}
+				if rr := post(stage); rr.Code != http.StatusOK {
+					t.Fatalf("stage status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+				}
+				if rr := post(open); rr.Code != http.StatusOK {
+					t.Fatalf("open status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+				}
+				fn := mm.AbsentOK(mk)
+				if fn == nil || !fn(hdr, "p-7") {
+					t.Fatalf("shipped propagated header %q was not installed on MockManager", hdr)
+				}
+			})
+		}
 	}
 }
 
