@@ -740,6 +740,34 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						stub, ok, diag, lmiss = oStub, true, nil, nil
 					}
 				}
+				// Opt-in Pass-1 guarded absent-header-key fallback (OFF by
+				// default): runs strictly AFTER every strict pass (primary
+				// exact, dynamic-ID, giant coarse, env-rewrite, S12
+				// background), AnswerRepeatRead, session tryReadThrough, and
+				// open-at-stop (keeping today's order: held open first) have
+				// all missed with zero strict schema survivors, and never
+				// under KEPLOY_PROVEN=1 or expectContinueRefusedOnly.
+				if !ok && (lmiss == nil || !lmiss.moved) && canRunAbsentHeaderFallback(diag, db) {
+					fbCtx := context.WithValue(reqCtx, absentHeaderFallbackOnlyKey{}, true)
+					fbHow := servedAs{}
+					fbOK, fbStub, _, fbErr := h.matchServing(fbCtx, &fbHow, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, !opts.DisableMockCorrelation)
+					if errors.Is(fbErr, errClientGone) {
+						h.Logger.Debug("the client left while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- io.EOF
+						return
+					}
+					if fbErr != nil {
+						utils.LogError(h.Logger, fbErr, "error while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- fbErr
+						return
+					}
+					if fbOK && fbStub != nil {
+						stub, ok, diag, lmiss = fbStub, true, nil, nil
+						if len(fbHow.toleratedAbsentKeys) > 0 {
+							reportHeaderAbsentTolerated(reqCtx, input, stub, fbHow.toleratedAbsentKeys, call)
+						}
+					}
+				}
 			}
 
 			// The recording matched is named, not dumped: its credentials and

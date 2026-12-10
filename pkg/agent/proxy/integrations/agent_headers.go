@@ -228,6 +228,44 @@ func RecordExcusedAbsentHeaderNames(db MockMemDb, m *models.Mock, excusals []mod
 	}
 }
 
+// Pass1AbsentTolerator is an optional MockMemDb capability implemented by
+// MockManager (and forwarded through connection/round wrappers) for the Pass-1
+// guarded absent-header-key fallback tier.
+type Pass1AbsentTolerator interface {
+	// TolerateAbsentHeaderKeys reports whether the currently open test opted
+	// into the Pass-1 guarded absent-header-key fallback tier. Always false in
+	// KEPLOY_PROVEN=1, on staging/pool calls, and when no test is open.
+	// Pure read — must NOT mutate state.
+	TolerateAbsentHeaderKeys() bool
+	// IsExplicitWorkerOrStartup reports whether mock name was explicitly named
+	// in Mapping.Worker or Mapping.Startup for the current test set (as opposed
+	// to an unnamed lifetime-less session/connection mock). Pure read.
+	IsExplicitWorkerOrStartup(name string) bool
+}
+
+// TolerateAbsentHeaderKeysFor reports whether db enables the Pass-1 guarded
+// absent-header-key fallback tier for the currently open test. Returns false
+// when db does not implement Pass1AbsentTolerator.
+func TolerateAbsentHeaderKeysFor(db MockMemDb) bool {
+	if pt, ok := db.(Pass1AbsentTolerator); ok {
+		return pt.TolerateAbsentHeaderKeys()
+	}
+	return false
+}
+
+// IsExplicitWorkerOrStartupFor reports whether mock name is explicitly listed
+// in Mapping.Worker or Mapping.Startup on db. Returns false when db does not
+// implement Pass1AbsentTolerator.
+func IsExplicitWorkerOrStartupFor(db MockMemDb, name string) bool {
+	if name == "" {
+		return false
+	}
+	if pt, ok := db.(Pass1AbsentTolerator); ok {
+		return pt.IsExplicitWorkerOrStartup(name)
+	}
+	return false
+}
+
 // MergeExcusedAbsentHeaderEntries merges two slices of ExcusedAbsentHeader into
 // a freshly allocated, sorted, deduplicated slice (normalized to lowercased
 // name and host).

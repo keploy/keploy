@@ -142,8 +142,9 @@ type ExcusedAbsentHeaderSummary struct {
 
 // Source values for ExcusedAbsentHeader.Source.
 const (
-	ExcusedAbsentHeaderSourceList   = "list"
-	ExcusedAbsentHeaderSourceBucket = "bucket"
+	ExcusedAbsentHeaderSourceList           = "list"
+	ExcusedAbsentHeaderSourceBucket         = "bucket"
+	ExcusedAbsentHeaderSourcePass1Tolerated = "pass1_tolerated"
 )
 
 // ExcusedAbsentHeader records one absent outgoing request header name excused
@@ -1133,6 +1134,12 @@ const (
 	// FieldReasons gives each field's rule and reason, and Diff summarizes
 	// the excusals.
 	AnswerHeaderExcused = "header_excused"
+	// AnswerHeaderAbsentTolerated: with the proven switch off and per-test
+	// TolerateAbsentHeaderKeys enabled, strict SchemaMatch left zero survivors
+	// and the call was answered by tolerating absent non-protected,
+	// non-discriminator recorded header keys. ClosestMock names the recording
+	// and Differs names "header.<key>" for each tolerated absent header key.
+	AnswerHeaderAbsentTolerated = "header_absent_tolerated"
 )
 
 // AnsweredAsAnother reports whether answer says the call was answered with

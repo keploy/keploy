@@ -28,9 +28,10 @@ import (
 // body fields the call differs from that recording at
 // (bodyFieldsDiffering).
 type servedAs struct {
-	answer   string
-	fields   []string
-	strictBg bool
+	answer              string
+	fields              []string
+	strictBg            bool
+	toleratedAbsentKeys []string
 }
 
 // noteServedAs notes, in how when it is not nil, how matchCascade served
@@ -886,6 +887,38 @@ func reportFieldExcusals(ctx context.Context, input *req, x *models.Mock, header
 		return
 	}
 	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
+	integrations.StampMark(r, call)
+	models.ReportAnswer(ctx, r)
+}
+
+// reportHeaderAbsentTolerated emits an uncounted AnswerHeaderAbsentTolerated
+// report via models.ReportAnswer naming each tolerated absent recorded header
+// key as "header.<k>" (names only, never values), stamped with call.
+func reportHeaderAbsentTolerated(ctx context.Context, input *req, x *models.Mock, toleratedKeys []string, call integrations.CallRound) {
+	if len(toleratedKeys) == 0 || input == nil || x == nil || x.Spec.HTTPReq == nil {
+		return
+	}
+	path, dest := "/", input.header.Get("Host")
+	if input.url != nil {
+		if escaped := input.url.EscapedPath(); escaped != "" {
+			path = escaped
+		}
+		if dest == "" {
+			dest = input.url.Host
+		}
+	}
+	liveCall := placesOf(x).summary(input.method, path)
+	r := mismatch.NewReport(mismatch.ProtocolHTTP, liveCall).WithDestination(dest).Build()
+	r.Operation = models.HTTPOperationLabel(liveRequest(nil, input))
+	r.Answer = models.AnswerHeaderAbsentTolerated
+	r.ClosestMock = x.Name
+	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
+	differs := make([]string, len(toleratedKeys))
+	for i, k := range toleratedKeys {
+		differs[i] = "header." + k
+	}
+	r.Differs = differs
+	r.Diff = liveCall + " was answered with " + x.Name + " by tolerating absent header keys (" + strings.Join(differs, ", ") + ")"
 	integrations.StampMark(r, call)
 	models.ReportAnswer(ctx, r)
 }
