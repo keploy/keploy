@@ -206,12 +206,13 @@ func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
 		"x-custom-token",
 		"x-custom-auth",
 		"x-custom-signature",
+		"x-shopify-hmac-sha256",
 		"x-custom-session",
 		"x-custom-jwt",
 		"x-custom-bearer",
 	}
-	if len(substringExamples) != 18 {
-		t.Fatalf("literal substringExamples table len = %d, want 18", len(substringExamples))
+	if len(substringExamples) != 19 {
+		t.Fatalf("literal substringExamples table len = %d, want 19", len(substringExamples))
 	}
 	for _, hdr := range substringExamples {
 		if !IsProtectedHeader(hdr) {
@@ -233,7 +234,7 @@ func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
 	}
 
 	// Verify ProtectedHeaderSpecs() returns exact sorted canonical specs
-	// (4, 53, 18) and defensive copies whose mutation has zero effect.
+	// (4, 53, 19) and defensive copies whose mutation has zero effect.
 	wantPrefixes := []string{":", "grpc-", "keploy", "x-amz-"}
 	wantSubstrings := []string{
 		"access-token",
@@ -244,6 +245,7 @@ func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
 		"bearer",
 		"cookie",
 		"credential",
+		"hmac",
 		"jwt",
 		"passwd",
 		"password",
@@ -257,8 +259,8 @@ func TestProtectedHeaderCanonicalLiteralTable(t *testing.T) {
 	}
 
 	gotPrefixes, gotExact, gotSubstrings := ProtectedHeaderSpecs()
-	if len(gotPrefixes) != 4 || len(gotExact) != 53 || len(gotSubstrings) != 18 {
-		t.Fatalf("ProtectedHeaderSpecs() lengths = (%d, %d, %d), want (4, 53, 18)", len(gotPrefixes), len(gotExact), len(gotSubstrings))
+	if len(gotPrefixes) != 4 || len(gotExact) != 53 || len(gotSubstrings) != 19 {
+		t.Fatalf("ProtectedHeaderSpecs() lengths = (%d, %d, %d), want (4, 53, 19)", len(gotPrefixes), len(gotExact), len(gotSubstrings))
 	}
 	if !slices.Equal(gotPrefixes, wantPrefixes) {
 		t.Fatalf("ProtectedHeaderSpecs prefixes = %v, want %v", gotPrefixes, wantPrefixes)
@@ -305,7 +307,7 @@ func TestMockFilterParamsValidateAbsentAgentHeaders(t *testing.T) {
 		"Content-Type", "Content-Length", "Content-Encoding", "Transfer-Encoding",
 		"X-Amz-Date", ":authority", "keploy-test-id", "grpc-status",
 		"X-Api-Key", "X-Auth-Token", "X-Session-Token", "X-Client-Secret",
-		"Idempotency-Key", "Www-Authenticate",
+		"X-Shopify-Hmac-Sha256", "Idempotency-Key", "Www-Authenticate",
 	} {
 		if err := (MockFilterParams{AbsentPropagatedHeaders: map[string]string{key: "v"}}).ValidateAbsentAgentHeaders(); err == nil {
 			t.Errorf("expected protected propagated key %q to fail validation", key)

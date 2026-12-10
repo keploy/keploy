@@ -2,21 +2,21 @@ package models
 
 import "strings"
 
-// FlakyHeaders lists HTTP header keys (lowercased) that are known to change
-// on every request due to cryptographic signatures, timestamps, credential
-// rotation, or per-request identifiers. These are automatically treated as
-// noise in TWO places, and the list is shared so the two cannot drift:
+// FlakyHeaders lists HTTP request header keys (lowercased) that are known to
+// change on every request due to cryptographic signatures, timestamps,
+// credential rotation, or per-request identifiers. They are automatically
+// treated as request-matching noise in pkg/agent/proxy/integrations/http
+// (disabled by --disableAutoHeaderNoise); response assertions use
+// volatileResponseHeaders / IsVolatileResponseHeader instead.
 //
-//   - egress mock matching, so a replayed request finds its recorded mock
-//     even though these artifacts differ (pkg/agent/proxy/integrations/http);
-//   - the recorded response assertion, so a test does not fail merely because
-//     the application minted a fresh id or timestamp (pkg/service/replay).
-//
-// Both are disabled together by --disableAutoHeaderNoise.
-//
-// It lives in models rather than beside either consumer because importing the
-// agent package from the matcher side would invert the layering, and copying
-// the list guarantees the two copies diverge.
+// For HTTP/1 matching, the 14 credential, signature, CSRF, and idempotency
+// headers in FlakyValueOnlyHeaders are split out as value-only noise via
+// FlakyPresenceExcusedHeaderNoise / ProvenFlakyPresenceExcusedHeaderNoise and
+// FlakyValueOnlyHeaderNoise / ProvenFlakyValueOnlyHeaderNoise so their rotated
+// values are ignored when present on both sides while their absence is never
+// auto-excused. FlakyHeaderNoise and ProvenFlakyHeaderNoise retain their legacy
+// full-map contract for downstream callers (such as HTTP/2 and gRPC exact
+// serving in keploy/integrations) that have not yet adopted value-only noise.
 //
 // No single public library maintains such a list. Most recording/replay
 // tools (VCR, WireMock, Hoverfly) avoid the problem by not matching on
@@ -109,15 +109,86 @@ var FlakyHeaders = []string{
 	"x-cloud-trace-context",
 }
 
+// FlakyValueOnlyHeaders lists the subset of FlakyHeaders carrying credentials,
+// authentication signatures, CSRF tokens, or idempotency keys. Their values
+// rotate per request (e.g. JWTs, AWS SigV4, webhook HMACs), so value
+// comparison may ignore them when present on both recorded and live requests,
+// but their presence must never be auto-excused: a live request that omits a
+// recorded header in this list must fail matching unless explicitly configured
+// in user header noise.
+//
+// x-amz-security-token is deliberately omitted: AWS STS/IRSA temporary
+// credentials emit it while static credentials (LocalStack, CI) omit it,
+// whereas authorization itself remains required on every AWS call.
+var FlakyValueOnlyHeaders = []string{
+	"authorization",
+	"x-amz-credential",
+	"x-amz-signature",
+	"stripe-signature",
+	"x-hub-signature-256",
+	"x-hub-signature",
+	"x-twilio-signature",
+	"x-shopify-hmac-sha256",
+	"x-slack-signature",
+	"webhook-signature",
+	"idempotency-key",
+	"x-idempotency-key",
+	"x-csrf-token",
+	"x-xsrf-token",
+}
+
+var flakyValueOnlyHeaderSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(FlakyValueOnlyHeaders))
+	for _, h := range FlakyValueOnlyHeaders {
+		m[h] = struct{}{}
+	}
+	return m
+}()
+
 // FlakyHeaderNoise returns FlakyHeaders as a header-noise map: every entry maps
-// to an EMPTY pattern list, which the matcher reads as "ignore this header
+// to an EMPTY pattern list, which callers read as "ignore this header
 // unconditionally" rather than "ignore it when it matches a regex".
+//
+// This preserves the legacy full-list contract for external callers (including
+// HTTP/2 and gRPC exact serving in keploy/integrations). Presence-aware HTTP/1
+// matchers should use FlakyPresenceExcusedHeaderNoise together with
+// FlakyValueOnlyHeaderNoise so missing credentials and signatures fail closed.
 //
 // A fresh map is returned on every call so a caller is free to mutate it; the
 // current callers only read, but a shared map would make that a trap.
 func FlakyHeaderNoise() map[string][]string {
 	nm := make(map[string][]string, len(FlakyHeaders))
 	for _, h := range FlakyHeaders {
+		nm[h] = []string{}
+	}
+	return nm
+}
+
+// FlakyPresenceExcusedHeaderNoise returns the presence-and-value subset of
+// FlakyHeaders as a header-noise map: every entry maps to an EMPTY pattern
+// list (both presence and value may be ignored in default mode).
+//
+// Credential, authentication signature, CSRF, and idempotency headers
+// (FlakyValueOnlyHeaders) are excluded so their absence is never auto-excused;
+// value-only callers read FlakyValueOnlyHeaderNoise separately.
+func FlakyPresenceExcusedHeaderNoise() map[string][]string {
+	nm := make(map[string][]string, len(FlakyHeaders)-len(FlakyValueOnlyHeaders))
+	for _, h := range FlakyHeaders {
+		if _, valueOnly := flakyValueOnlyHeaderSet[h]; valueOnly {
+			continue
+		}
+		nm[h] = []string{}
+	}
+	return nm
+}
+
+// FlakyValueOnlyHeaderNoise returns FlakyValueOnlyHeaders as a header-noise
+// map for value-only comparison in default mode: values are ignored when
+// present on both recorded and live requests, while presence is still
+// enforced.
+func FlakyValueOnlyHeaderNoise() map[string][]string {
+	nm := make(map[string][]string, len(FlakyValueOnlyHeaders))
+	for _, h := range FlakyValueOnlyHeaders {
 		nm[h] = []string{}
 	}
 	return nm
@@ -146,8 +217,12 @@ var PayloadHashHeaders = []string{
 }
 
 // ProvenFlakyHeaderNoise is FlakyHeaderNoise without the CredentialHeaders and
-// the PayloadHashHeaders: the static list a request is matched with under the
-// proven switch.
+// the PayloadHashHeaders, plus ProvenOnlyFlakyHeaders: the legacy static list
+// retained for external callers (including HTTP/2 and gRPC exact serving in
+// keploy/integrations) that do not yet separate value-only signature headers.
+// Presence-aware HTTP/1 matchers should use
+// ProvenFlakyPresenceExcusedHeaderNoise together with
+// ProvenFlakyValueOnlyHeaderNoise.
 func ProvenFlakyHeaderNoise() map[string][]string {
 	nm := FlakyHeaderNoise()
 	for _, h := range CredentialHeaders {
@@ -162,9 +237,42 @@ func ProvenFlakyHeaderNoise() map[string][]string {
 	return nm
 }
 
+// ProvenFlakyPresenceExcusedHeaderNoise is FlakyPresenceExcusedHeaderNoise
+// without CredentialHeaders and PayloadHashHeaders, plus
+// ProvenOnlyFlakyHeaders: the presence-and-value static list a presence-aware
+// HTTP/1 matcher uses under the proven switch.
+func ProvenFlakyPresenceExcusedHeaderNoise() map[string][]string {
+	nm := FlakyPresenceExcusedHeaderNoise()
+	for _, h := range CredentialHeaders {
+		delete(nm, h)
+	}
+	for _, h := range PayloadHashHeaders {
+		delete(nm, h)
+	}
+	for _, h := range ProvenOnlyFlakyHeaders {
+		nm[h] = []string{}
+	}
+	return nm
+}
+
+// ProvenFlakyValueOnlyHeaderNoise is FlakyValueOnlyHeaderNoise without
+// CredentialHeaders: under the proven switch, CredentialHeaders are compared
+// by both presence and value, while the remaining signature/credential headers
+// in FlakyValueOnlyHeaders require presence and ignore rotated values when
+// present on both sides.
+func ProvenFlakyValueOnlyHeaderNoise() map[string][]string {
+	nm := FlakyValueOnlyHeaderNoise()
+	for _, h := range CredentialHeaders {
+		delete(nm, h)
+	}
+	return nm
+}
+
 // ProvenOnlyFlakyHeaders are the headers the static list holds under the
-// proven switch only: the strict matcher's (ProvenFlakyHeaderNoise) and the
-// learn step's, one list, so that without the switch the list is as it was.
+// proven switch only: the HTTP/1 strict matcher's
+// (ProvenFlakyPresenceExcusedHeaderNoise), the legacy external contract
+// (ProvenFlakyHeaderNoise), and the learn step's, one list, so that without
+// the switch the list is as it was.
 var ProvenOnlyFlakyHeaders = []string{
 	// aws-sdk-java v1's retry header (<retries>/<last backoff ms>/<capacity>):
 	// its capacity falls after any retryable error in the client's life, so

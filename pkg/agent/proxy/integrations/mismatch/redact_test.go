@@ -9,7 +9,7 @@ func TestRedactorSharedHooks(t *testing.T) {
 	const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 
 	t.Run("IsSensitiveKey", func(t *testing.T) {
-		for _, k := range []string{"Authorization", "body.token", "body.attributes.api_key", "body.client_secret", "body.password", "body.user_pwd"} {
+		for _, k := range []string{"Authorization", "X-Shopify-Hmac-Sha256", "header.x-shopify-hmac-sha256", "body.token", "body.attributes.api_key", "body.client_secret", "body.password", "body.user_pwd"} {
 			if !IsSensitiveKey(k) {
 				t.Errorf("IsSensitiveKey(%q) = false, want true", k)
 			}

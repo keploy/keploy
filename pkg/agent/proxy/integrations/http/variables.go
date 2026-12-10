@@ -506,7 +506,7 @@ func (v reqView) putBack(p variables.Place, rec held) (reqView, bool) {
 }
 
 func (v reqView) asReq(input *req) *req {
-	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived}
+	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived, headerValueOnly: input.headerValueOnly}
 	u := url.URL{}
 	if input.url != nil {
 		u = *input.url
@@ -916,7 +916,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	// keploy.yml's entry with patterns names is left as the call sent it:
 	// those patterns decide it in the comparison below, and no noise
 	// learned there excuses a value they refuse.
-	user := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise)
+	user := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise)
 	user.declaredRules = rules
 	for k := range m.Spec.ReqBodyNoise {
 		raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody)
@@ -2072,7 +2072,7 @@ func (h *HTTP) exactOnly(ctx context.Context, input *req, pool []*models.Mock, m
 	if len(pool) == 0 {
 		return nil, false, false, nil
 	}
-	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
+	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
 	if err != nil || retry || served == nil {
 		return nil, false, retry, err
 	}

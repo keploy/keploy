@@ -57,6 +57,11 @@ type req struct {
 	// tls is true when the live outgoing HTTP request arrived over a TLS
 	// connection (dstCfg.TLSCfg != nil, *tls.Conn, or explicit https scheme).
 	tls bool
+	// headerValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests while presence remains
+	// strictly enforced (populated from RequestNoise.HeaderValueOnly with zero
+	// extra per-request allocation).
+	headerValueOnly map[string]bool
 	// written is, for a call of another parser that the learn step decides
 	// (LearnMatch), the answer that parser writes for a recording the learn
 	// step serves it: it may write another one than the learn step gives it
@@ -634,10 +639,22 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	ignoreHdr["connection"] = true
 	ignoreHdr["accept-encoding"] = true
 
+	valueOnly := make(map[string]bool, len(models.FlakyValueOnlyHeaders))
+	for k := range flakyValueOnlyHeaderNoise() {
+		lk := strings.ToLower(k)
+		if !ignoreHdr[lk] {
+			valueOnly[lk] = true
+		}
+	}
+
 	liveHdr := make(map[string]string, len(input.header))
 	for k, vals := range input.header {
 		lk := strings.ToLower(k)
 		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			liveHdr[lk] = "\x00present"
 			continue
 		}
 		liveHdr[lk] = strings.Join(vals, ",")
@@ -648,7 +665,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	for _, op := range open {
 		outranksAll := true
 		for _, ans := range answered {
-			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr) {
+			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr, valueOnly) {
 				outranksAll = false
 				break
 			}
@@ -660,9 +677,9 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	return false
 }
 
-func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr map[string]bool) bool {
-	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr)
-	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr)
+func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr, valueOnly map[string]bool) bool {
+	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr, valueOnly)
+	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr, valueOnly)
 	seenHdr := make(map[string]struct{}, len(openHdr)+len(ansHdr))
 	for k := range openHdr {
 		seenHdr[k] = struct{}{}
@@ -715,11 +732,15 @@ func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liv
 	return sawDiff
 }
 
-func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr map[string]bool) map[string]string {
+func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr, valueOnly map[string]bool) map[string]string {
 	out := make(map[string]string, len(hdr))
 	for k, v := range hdr {
 		lk := strings.ToLower(k)
 		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			out[lk] = "\x00present"
 			continue
 		}
 		out[lk] = v
@@ -839,7 +860,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	var strict strictNoise
 	if provenswitch.On() {
 		autoURLDynamic = false
-		strict = h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 	}
 
 	// reread: a claim through the strict pass's index failed (another call
@@ -940,7 +961,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if ownDiag != nil {
 				compared = ownDiag.pool
 			}
-			bgStrict := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			bgCtx := bctx
 			if refusedOnly {
 				orderPool := bgAll
