@@ -672,7 +672,22 @@ func (k httpKnown) Declares(l learn.Leaf) bool {
 	if name, ok := strings.CutPrefix(l.Noise, "header."); ok && k.n.ownHeaders[name] {
 		return false
 	}
+	if isSigV4AuthLeaf(l) {
+		return false
+	}
 	return !k.values.IsNoisy(l.Value) && k.n.declared(l)
+}
+
+// isSigV4AuthLeaf reports whether l is the Authorization header carrying an
+// AWS SigV4 signature. SigV4 signatures are per-request HMACs over X-Amz-Date
+// and are matched structurally by sigV4PartsHold, never learned or followed as
+// a cross-call variable.
+func isSigV4AuthLeaf(l learn.Leaf) bool {
+	if l.Noise != "header.authorization" && !strings.EqualFold(l.Path, "header.authorization") {
+		return false
+	}
+	_, ok := parseSigV4Authorization(l.Value)
+	return ok
 }
 
 func hasKey(m map[string][]string, k string) bool {
@@ -2680,6 +2695,12 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			p.noise[r.Path] = []string{}
 
 		case learn.KindVariable:
+			if isSigV4AuthLeaf(r) {
+				// AWS SigV4 Authorization carries a per-request HMAC over
+				// X-Amz-Date and is matched structurally by sigV4PartsHold,
+				// never bound as a cross-call variable.
+				continue
+			}
 			from := l.From
 			// A place that held the value whole binds at its variable
 			// place; one that held it inside a JWT claim, at the claim's
