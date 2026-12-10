@@ -485,13 +485,15 @@ func (t *tee) firstHole(reason string) bool {
 
 func (t *tee) drop(reason string) {
 	n := t.drops.Add(1)
-	// A stream ended at its hole tells its parser where the hole is (see
-	// [Config.EndAtHole]): a mark would void whichever mock the parser emits
-	// next, which is one from before the hole, since it runs behind its
+	// A stream ended at its hole or consumed by a resync-capable parser tells
+	// its parser where the hole is in-band (via [Config.EndAtHole] or chunk
+	// SeqNo discontinuity): an asynchronous mark would void whichever intact
+	// mock from before the hole the parser emits next while running behind its
 	// capture. So neither the chunk lost at the hole nor those refused after
 	// it mark one.
 	hole := isDesyncingDrop(reason) || reason == DropDesynced
-	if t.onDrop != nil && !(hole && t.endsAtHole()) {
+	skipOnDrop := hole && (t.endsAtHole() || t.parserCanResync)
+	if t.onDrop != nil && !skipOnDrop {
 		t.onDrop(reason)
 	}
 	// The first UNINTENDED drop desyncs this connection's capture

@@ -52,6 +52,14 @@ func init() {
 	})
 }
 
+var _ integrations.GapResyncCapable = (*HTTP)(nil)
+
+// CanResyncAfterGap reports that the HTTP/1 V2 recorder can recover across a
+// response-direction capture hole on a keep-alive connection using ConnSeq
+// ordering plus an HTTP/1 status-line check, failing closed when ConnSeq is
+// unordered or ambiguous.
+func (h *HTTP) CanResyncAfterGap() bool { return true }
+
 type HTTP struct {
 	Logger *zap.Logger
 	//opts  globalOptions //other global options set by the proxy

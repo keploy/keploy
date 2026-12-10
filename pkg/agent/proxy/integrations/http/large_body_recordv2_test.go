@@ -1676,3 +1676,48 @@ func TestOpenAtStopSlotReleasedExactlyOnceOnSpillFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestReadResponseV2OrStop_MalformedHeaderConsumesPeekedChunk(t *testing.T) {
+	badResp := []byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
+
+	t.Run("after_append_from_stream", func(t *testing.T) {
+		// A response whose headers fail parseHeaders must defer the parse
+		// error to frame.end so the peeked chunk is consumed from stream
+		// before returning, matching readMessageV2OrStopWithHook.
+		destCh := make(chan fakeconn.Chunk, 2)
+		destCh <- fakeconn.Chunk{
+			Dir:   fakeconn.FromDest,
+			SeqNo: 1,
+			Bytes: badResp,
+		}
+		close(destCh)
+		src := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51040}
+		dst := &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}
+		stream := fakeconn.New(destCh, src, dst)
+
+		var msg []byte
+		rs := &respSpillState{}
+		defer rs.close()
+		frame := &messageFrame{response: true, reqMethod: http.MethodGet, body: chunkedBody{response: true}}
+
+		_, err := readResponseV2OrStop(context.Background(), stream, &msg, rs, frame, nil, nil, nil, false)
+		if err == nil {
+			t.Fatal("expected parse error for conflicting Content-Length headers, got nil")
+		}
+		if _, perr := stream.Peek(); !errors.Is(perr, io.EOF) {
+			t.Fatalf("stream.Peek() after malformed header error = %v, want io.EOF (peeked chunk must be consumed)", perr)
+		}
+	})
+
+	t.Run("prepopulated_msg_defers_parse_error", func(t *testing.T) {
+		msg := append([]byte(nil), badResp...)
+		rs := &respSpillState{}
+		defer rs.close()
+		frame := &messageFrame{response: true, reqMethod: http.MethodGet, body: chunkedBody{response: true}}
+
+		transitioned, done, err := maybeStartRespSpill(context.Background(), &msg, rs, frame, false)
+		if transitioned || done || err != nil {
+			t.Fatalf("maybeStartRespSpill(badResp) = (%v, %v, %v), want (false, false, nil)", transitioned, done, err)
+		}
+	})
+}

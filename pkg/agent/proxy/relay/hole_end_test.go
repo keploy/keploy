@@ -220,7 +220,7 @@ func TestTee_EndsAStreamAtItsHoleWhenItsParserAsks(t *testing.T) {
 		}
 	})
 
-	t.Run("a parser that re-aligns is fed after the hole, and marked as before", func(t *testing.T) {
+	t.Run("a parser that re-aligns is fed after the hole, without marking earlier queued mocks incomplete", func(t *testing.T) {
 		t.Parallel()
 		rec := &dropRecorder{}
 		ends := &holeEnds{}
@@ -237,8 +237,8 @@ func TestTee_EndsAStreamAtItsHoleWhenItsParserAsks(t *testing.T) {
 		if c, ok := recvOrEnd(t, tt); !ok || string(c.Bytes) != "ok" {
 			t.Fatalf("out delivered %q (ok %v), want ok", c.Bytes, ok)
 		}
-		if got := rec.count(DropPerConnCap); got != 1 {
-			t.Fatalf("%s marks = %d, want 1", DropPerConnCap, got)
+		if got := rec.count(DropPerConnCap); got != 0 {
+			t.Fatalf("%s marks = %d, want 0 (resync-capable parser detects holes in-band via SeqNo without poisoning earlier queued mocks)", DropPerConnCap, got)
 		}
 		if _, why := ends.calls(); len(why) != 0 {
 			t.Fatalf("endAtHole was called %v for a parser that re-aligns", why)
