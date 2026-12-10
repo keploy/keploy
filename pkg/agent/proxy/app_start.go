@@ -186,12 +186,17 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	if m.testHookRearm != nil {
 		m.testHookRearm()
 	}
+	// Hold rearmConsumeMu exclusively across the consumption snapshot and tree
+	// swap (strictly after rearmMu, before swapMu) so no in-flight consume can
+	// race between the snapshot and the replacement staging.
+	m.rearmConsumeMu.Lock()
 	m.swapMu.Lock()
 	// A test cannot have run since the check (rearmMu), but the next set's
 	// session may have begun (ResetForReplaySession, which takes swapMu):
 	// the set's start is that session's to stage then.
 	if err := m.appStartRearmableInLocked(set); err != nil {
 		m.swapMu.Unlock()
+		m.rearmConsumeMu.Unlock()
 		return err
 	}
 	start := m.appStart
@@ -325,6 +330,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		}
 		if stageErr != nil {
 			m.swapMu.Unlock()
+			m.rearmConsumeMu.Unlock()
 			if m.logger != nil {
 				m.logger.Error("RearmAppStart failed to re-stage windowed app start", zap.Error(stageErr))
 			}
@@ -334,6 +340,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		m.setMocksWithWindowLocked(filtered, unfiltered, startup, models.BaseTime, start.end, false)
 	}
 	m.swapMu.Unlock()
+	m.rearmConsumeMu.Unlock()
 	m.signalWindowChange()
 	m.placeWindowAt(models.BaseTime)
 	if m.logger != nil {
