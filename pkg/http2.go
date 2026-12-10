@@ -1170,6 +1170,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	answer := newAnswerWatch(ctx, cfg)
 	defer answer.stop()
 	defer answer.waiting()()
+	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
 	if provenswitch.On() {
 		pings = newPingWatch(conn)
@@ -1257,6 +1258,15 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	reqMsgs := grpcReq.AllMessages()
 	if answer != nil {
 		answer.describe(path, grpcRequestSize(reqMsgs))
+	}
+
+	if cfg.OnGotConn != nil {
+		resume := holdAnswerStall(ctx)
+		err := cfg.OnGotConn(ctx)
+		resume()
+		if err != nil {
+			return nil, WrapSendAborted(err)
+		}
 	}
 
 	// Create a new stream

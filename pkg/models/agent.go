@@ -1464,11 +1464,27 @@ type BeforeSimulateRequest struct {
 	// case's recording lists: its request runs on the real clock, not at
 	// TimeStamp (design v14 §3.4, F3).
 	Real []string `json:"real,omitempty"`
+	// Reanchor asks the agent to re-set the clock for the same in-flight test
+	// case immediately before its request is written on the connection when
+	// real time elapsed between BeforeSimulate and request write exceeded the
+	// send-window bound.
+	Reanchor bool `json:"reanchor,omitempty"`
+}
+
+// BeforeSimulateResponse is returned by /hooks/before-simulate when Reanchor
+// is true. Callers fail closed: only an explicit Reanchored=true response
+// resets the freeze-to-send lag origin.
+type BeforeSimulateResponse struct {
+	Reanchored bool `json:"reanchored"`
 }
 
 type AfterSimulateRequest struct {
 	TestSetID    string `json:"testSetID"`
 	TestCaseName string `json:"testCaseName"`
+	// SendLagNS is the measured real elapsed time in nanoseconds between the
+	// final clock set (BeforeSimulate or its Reanchor) and the request write
+	// (httptrace GotConn or gRPC stream open). Zero when not measured.
+	SendLagNS int64 `json:"sendLagNs,omitempty"`
 }
 
 type BeforeTestRunReq struct {
