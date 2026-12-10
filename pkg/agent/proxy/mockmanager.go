@@ -530,6 +530,13 @@ type MockManager struct {
 	// (serveExactTest). Each takes it first, before any other lock of the
 	// manager, so no test opens between a re-arm's check and its staging.
 	rearmMu sync.Mutex
+	// rearmConsumeMu orders consume doors (consumeAt, consumeValueAt, taking
+	// RLock) with a re-arm's consumption snapshot and tree swap (rearmAppStart,
+	// taking Lock after rearmMu and before swapMu). This guarantees an
+	// in-flight consume either finishes before the gated re-arm snapshots
+	// consumption evidence (and is retired) or runs after the replacement
+	// staging is published (consuming from the new staging once).
+	rearmConsumeMu sync.RWMutex
 	// testHookRearm, set only by a test before the manager is shared, runs
 	// in a re-arm (rearmAppStart) once it checked and began the new variable
 	// set, before it stages.
