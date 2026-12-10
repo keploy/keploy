@@ -4323,6 +4323,8 @@ func (m *MockManager) exactConsume(mk *models.Mock, evicts bool) exactVerdict {
 // alone decides, and with g nothing is settled, since no round is read
 // without it.
 func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) bool {
+	m.rearmConsumeMu.RLock()
+	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
 		return m.exactConsumeAt(mk, evicts, g, tier, observe) != exactRefused
 	}
@@ -4688,6 +4690,8 @@ func (m *MockManager) waitReplaced(wait <-chan struct{}) {
 // is made only under exact serving: a door taking the mock's address would
 // move every consume's mock to the heap, switch on or off.
 func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuard, observe bool, tier func(models.Mock) bool) bool {
+	m.rearmConsumeMu.RLock()
+	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
 		mk := mock
 		var tell func()

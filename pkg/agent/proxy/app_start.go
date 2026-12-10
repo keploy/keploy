@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -41,6 +43,35 @@ var ErrNoSetStart = errors.New("no test set's start is staged")
 // before the set's first test, whose recordings nothing but the start-up has
 // consumed. What a test consumed is that test's, and is never served again.
 var ErrSetStarted = errors.New("a test of the set has run: keploy serves the set's start again only to an instance of the application that starts before the set's first test")
+
+type startupNotMultiBootError struct{}
+
+func (startupNotMultiBootError) Error() string {
+	return "test set start carries no positive keploy.boot_epoch tag: re-arm is gated to multi-boot tagged startup bands"
+}
+
+// StartupNotMultiBoot marks ErrStartupNotMultiBoot so callers that do not
+// import the sentinel directly can distinguish a boot-epoch gate skip via
+// errors.As.
+func (startupNotMultiBootError) StartupNotMultiBoot() bool { return true }
+
+// ErrStartupNotMultiBoot says RearmAppStart skipped re-arming because
+// boot-epoch gating is enabled (SetRearmRequiresBootEpoch) and the staged
+// startup band has no positive keploy.boot_epoch tag (max startup boot epoch
+// <= 0). Untagged recordings and single-boot epoch-0 bands keep their normal
+// progression so a recorded crash-then-recover sequence is not turned into a
+// crash loop.
+var ErrStartupNotMultiBoot error = startupNotMultiBootError{}
+
+var rearmRequiresBootEpoch atomic.Bool
+
+// SetRearmRequiresBootEpoch configures whether RearmAppStart requires a
+// positive keploy.boot_epoch tag in the staged startup band before re-arming.
+// Safe to call on a typed-nil *MockManager so enterprise hooks can probe this
+// capability through an interface assertion.
+func (*MockManager) SetRearmRequiresBootEpoch(required bool) {
+	rearmRequiresBootEpoch.Store(required)
+}
 
 // noteAppStartLocked keeps what a staging stages as the set's start when
 // atStart (a models.BaseTime staging, not a scope's, while no test of the set
@@ -86,6 +117,9 @@ func (m *MockManager) appStartRearmableLocked() error {
 	}
 	if m.appStart == nil {
 		return ErrNoSetStart
+	}
+	if rearmRequiresBootEpoch.Load() && m.MaxStartupBootEpoch(m.StartupCutoff(), "") <= 0 {
+		return ErrStartupNotMultiBoot
 	}
 	return nil
 }
@@ -152,37 +186,129 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	if m.testHookRearm != nil {
 		m.testHookRearm()
 	}
+	// Hold rearmConsumeMu exclusively across the consumption snapshot and tree
+	// swap (strictly after rearmMu, before swapMu) so no in-flight consume can
+	// race between the snapshot and the replacement staging.
+	m.rearmConsumeMu.Lock()
 	m.swapMu.Lock()
 	// A test cannot have run since the check (rearmMu), but the next set's
 	// session may have begun (ResetForReplaySession, which takes swapMu):
 	// the set's start is that session's to stage then.
 	if err := m.appStartRearmableInLocked(set); err != nil {
 		m.swapMu.Unlock()
+		m.rearmConsumeMu.Unlock()
 		return err
 	}
 	start := m.appStart
-	m.forgetAllBootTaken()
-	// With the switch off, a pool recording of the set's background that the
-	// earlier instance consumed as it started is spent for the background
-	// (consumeUnsetBackground): a call of the new instance that races into
-	// the first test would be refused it. The background stays as the set
-	// named it, every one of its recordings unspent.
-	m.exact.bg.Load().forgetSpends()
+	gated := rearmRequiresBootEpoch.Load()
+	var evictedBefore, markedBefore map[string]struct{}
+	if gated {
+		addEvicted := func(name string) {
+			if name == "" {
+				return
+			}
+			if evictedBefore == nil {
+				evictedBefore = make(map[string]struct{})
+			}
+			evictedBefore[name] = struct{}{}
+		}
+		m.startupRestorableMu.Lock()
+		for _, e := range m.startupRestorable {
+			if e.mock != nil {
+				addEvicted(e.mock.Name)
+			}
+		}
+		m.startupRestorableMu.Unlock()
+		if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
+			st.spent.Range(func(k, _ any) bool {
+				if name, ok := k.(string); ok {
+					addEvicted(name)
+				}
+				return true
+			})
+			st.trailUsed.Range(func(k, _ any) bool {
+				if name, ok := k.(string); ok {
+					addEvicted(name)
+				}
+				return true
+			})
+		}
+		if v := m.exactView(); v != nil {
+			v.spent.Range(func(k, _ any) bool {
+				if name, ok := k.(string); ok {
+					addEvicted(name)
+				}
+				return true
+			})
+		}
+	}
 	m.consumedMu.Lock()
+	if gated {
+		usageOf := func(name string) (models.MockUsage, bool) {
+			if st, ok := m.consumedPersistent[name]; ok {
+				return st.Usage, true
+			}
+			if idx, ok := m.consumedIndex[name]; ok && idx >= 0 && idx < len(m.consumedList) {
+				return m.consumedList[idx].Usage, true
+			}
+			return "", false
+		}
+		recordConsumed := func(name string) {
+			if _, alreadyEvicted := evictedBefore[name]; alreadyEvicted {
+				return
+			}
+			if u, ok := usageOf(name); ok && u == models.Deleted {
+				if evictedBefore == nil {
+					evictedBefore = make(map[string]struct{})
+				}
+				evictedBefore[name] = struct{}{}
+				return
+			}
+			if markedBefore == nil {
+				markedBefore = make(map[string]struct{})
+			}
+			markedBefore[name] = struct{}{}
+		}
+		for name, n := range m.servedCount {
+			if n > 0 {
+				recordConsumed(name)
+			}
+		}
+		for name := range m.takenThisSession {
+			recordConsumed(name)
+		}
+	}
 	if m.servedCount != nil {
 		m.servedCount = make(map[string]uint64)
 	}
 	m.setServed = nil
 	m.takenThisSession = nil
 	m.consumedMu.Unlock()
+
+	var filtered, startup []*models.Mock
+	if gated {
+		cutoff := m.StartupCutoff()
+		cursorSummary := buildCursorSeqSummary(evictedBefore, markedBefore, start.filtered, start.startup)
+		filtered = m.filterRearmSliceLocked(start.filtered, evictedBefore, markedBefore, cursorSummary, cutoff)
+		startup = m.filterRearmSliceLocked(start.startup, evictedBefore, markedBefore, cursorSummary, cutoff)
+		m.forgetBootTakenFor(filtered, startup)
+	} else {
+		filtered = append([]*models.Mock(nil), start.filtered...)
+		startup = append([]*models.Mock(nil), start.startup...)
+		m.forgetAllBootTaken()
+	}
+	// With the switch off, a pool recording of the set's background that the
+	// earlier instance consumed as it started is spent for the background
+	// (consumeUnsetBackground): a call of the new instance that races into
+	// the first test would be refused it. The background stays as the set
+	// named it, every one of its recordings unspent.
+	m.exact.bg.Load().forgetSpends()
 	m.ownership.resetCounts()
 	m.ResetStatefulCursors()
-	filtered := append([]*models.Mock(nil), start.filtered...)
 	var unfiltered []*models.Mock
 	if !start.windowed {
 		unfiltered = append([]*models.Mock(nil), start.unfiltered...)
 	}
-	startup := append([]*models.Mock(nil), start.startup...)
 	ownForStaging(&filtered, &unfiltered, &startup)
 	if start.windowed {
 		var stageErr error
@@ -201,6 +327,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		}
 		if stageErr != nil {
 			m.swapMu.Unlock()
+			m.rearmConsumeMu.Unlock()
 			if m.logger != nil {
 				m.logger.Error("RearmAppStart failed to re-stage windowed app start", zap.Error(stageErr))
 			}
@@ -210,6 +337,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		m.setMocksWithWindowLocked(filtered, unfiltered, startup, models.BaseTime, start.end, false)
 	}
 	m.swapMu.Unlock()
+	m.rearmConsumeMu.Unlock()
 	m.signalWindowChange()
 	m.placeWindowAt(models.BaseTime)
 	if m.logger != nil {
@@ -226,6 +354,125 @@ func (m *MockManager) forgetAllBootTaken() {
 	m.bootTakenMu.Lock()
 	m.bootTaken = nil
 	m.bootTakenMu.Unlock()
+}
+
+// forgetBootTakenFor forgets carry-over boot takes for mocks being re-staged,
+// leaving any retired single-boot carry-over takes intact across restarts.
+func (m *MockManager) forgetBootTakenFor(slices ...[]*models.Mock) {
+	m.bootTakenMu.Lock()
+	if len(m.bootTaken) > 0 {
+		for _, list := range slices {
+			for _, mk := range list {
+				if mk != nil {
+					delete(m.bootTaken, carryKeyOf(mk))
+				}
+			}
+		}
+	}
+	m.bootTakenMu.Unlock()
+}
+
+type cursorSeqSummary struct {
+	hasUnmarked bool
+	keep        *models.Mock
+}
+
+func isSingleBootPerTestCandidate(mk *models.Mock) bool {
+	if mk == nil || mk.Name == "" || !mk.TestModeInfo.IsFiltered {
+		return false
+	}
+	if mk.TestModeInfo.Lifetime == models.LifetimeSession || mk.TestModeInfo.Lifetime == models.LifetimeConnection {
+		return false
+	}
+	if mk.Spec.Metadata != nil && mk.Spec.Metadata["type"] == "config" {
+		return false
+	}
+	return true
+}
+
+func buildCursorSeqSummary(evictedBefore, markedBefore map[string]struct{}, slices ...[]*models.Mock) map[string]cursorSeqSummary {
+	if len(markedBefore) == 0 {
+		return nil
+	}
+	summary := make(map[string]cursorSeqSummary)
+	for _, list := range slices {
+		for _, mk := range list {
+			if !isSingleBootPerTestCandidate(mk) {
+				continue
+			}
+			if _, evicted := evictedBefore[mk.Name]; evicted {
+				continue
+			}
+			seqKey, ok := models.StatefulSequenceKey(mk)
+			if !ok {
+				continue
+			}
+			s := summary[seqKey]
+			if _, marked := markedBefore[mk.Name]; !marked {
+				s.hasUnmarked = true
+			}
+			if s.keep == nil || !mk.Spec.ReqTimestampMock.Before(s.keep.Spec.ReqTimestampMock) {
+				s.keep = mk
+			}
+			summary[seqKey] = s
+		}
+	}
+	return summary
+}
+
+// filterRearmSliceLocked copies list for a boot-epoch-gated re-arm, omitting
+// mocks already consumed in an earlier boot of this set whose recording key
+// carries no positive keploy.boot_epoch before cutoff. Re-staging updates
+// m.appStart with the filtered slices so omitted mocks stay retired across
+// further restarts of the same set.
+//
+// Evicted or spent single-consume mocks (evictedBefore: deleted from per-test
+// or startup trees, or spent in exact serving) on single-boot keys are always
+// retired. Cursor-saturate per-test mocks served via MarkMockAsUsed
+// (markedBefore) are retired only when another mock remains for the same
+// stateful sequence key, preserving the final saturation entry (and single-mock
+// reusable entries) across restarts. Session, connection, config, unfiltered,
+// and ConsumeReuse mocks are never retired. Caller holds swapMu.
+func (m *MockManager) filterRearmSliceLocked(
+	list []*models.Mock,
+	evictedBefore, markedBefore map[string]struct{},
+	cursorSummary map[string]cursorSeqSummary,
+	cutoff time.Time,
+) []*models.Mock {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]*models.Mock, 0, len(list))
+	for _, mk := range list {
+		if mk == nil {
+			continue
+		}
+		if isSingleBootPerTestCandidate(mk) {
+			if _, evicted := evictedBefore[mk.Name]; evicted {
+				if !m.mockKeyHasMultiBootLocked(cutoff, mk) {
+					continue
+				}
+			} else if _, marked := markedBefore[mk.Name]; marked {
+				if seqKey, ok := models.StatefulSequenceKey(mk); ok {
+					s := cursorSummary[seqKey]
+					keepLast := !s.hasUnmarked && s.keep == mk
+					if !keepLast && !m.mockKeyHasMultiBootLocked(cutoff, mk) {
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, mk)
+	}
+	return out
+}
+
+func (m *MockManager) mockKeyHasMultiBootLocked(cutoff time.Time, mk *models.Mock) bool {
+	if mk == nil {
+		return false
+	}
+	wks, _, _ := integrations.ExtractWindowKeys(mk)
+	return m.MaxStartupBootEpoch(cutoff, mk.Kind, wks...) > 0
 }
 
 // BeforeServing, when a build sets it, is handed the process of each
