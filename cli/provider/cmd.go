@@ -514,12 +514,10 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		// proven switch), which the agent does not inherit either.
 		cmd.Flags().Bool(provenswitch.VerifyFlag, false, "Internal: recompute each read of the exact view and fail on any difference (KEPLOY_EXACT_VIEW_VERIFY=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(provenswitch.VerifyFlag)
-		// Internal orchestrator→agent flag: the run is keploy's own
-		// (KEPLOY_INTERNAL=1, Keploy's Woodpecker host, or a CI run in the
-		// keploy GitHub org), which a native agent cannot read for itself: sudo
-		// drops the environment (telemetry.AgentArgs). The agent marks its own
-		// run from it, so its telemetry is not counted as a user's.
-		cmd.Flags().Bool(telemetry.AgentFlag, false, "Internal: this run is keploy's own (KEPLOY_INTERNAL), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
+		// Internal orchestrator->agent flag: forwards an explicit
+		// KEPLOY_INTERNAL setting across sudo (telemetry.AgentArgs) so the
+		// native agent emits the same raw keploy_internal_env fact.
+		cmd.Flags().Bool(telemetry.AgentFlag, false, "Internal: forwards explicit KEPLOY_INTERNAL from the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(telemetry.AgentFlag)
 		// Internal orchestrator→agent flag: the Docker endpoint the client
 		// uses (its DOCKER_HOST), which sudo drops, for naming container

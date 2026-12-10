@@ -1,294 +1,261 @@
 package telemetry
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestInternalCIRunSourcesAndNegatives(t *testing.T) {
+func withSentinelPaths(t *testing.T, paths []string) {
+	t.Helper()
+	hostSentinelMu.Lock()
+	prevPaths := hostSentinelPaths
+	prevStat := statSentinelPath
+	hostSentinelPaths = func() []string { return paths }
+	statSentinelPath = os.Stat
+	hostSentinelMu.Unlock()
+	t.Cleanup(func() {
+		hostSentinelMu.Lock()
+		hostSentinelPaths = prevPaths
+		statSentinelPath = prevStat
+		hostSentinelMu.Unlock()
+	})
+}
+
+func TestSendEvent_CISystemHostRawFact(t *testing.T) {
 	cases := []struct {
-		name    string
-		env     map[string]string
-		wantWhy string
-		wantPas bool
+		name string
+		env  map[string]string
+		want string // "": absent
 	}{
 		{
-			name: "Woodpecker CI_SYSTEM_HOST on ci.keploy.com",
+			name: "woodpecker CI=woodpecker with uppercase host and empty CI_REPO",
 			env: map[string]string{
 				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "CI.KEPLOY.COM",
+				"CI_REPO":        "",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "woodpecker CI=true with CI_PIPELINE_NUMBER strips port and spaces",
+			env: map[string]string{
+				"CI":                 "true",
+				"CI_PIPELINE_NUMBER": "999",
+				"CI_SYSTEM_HOST":     "  ci.keploy.com:443  ",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "woodpecker WOODPECKER_* fallback to CI_SYSTEM_URL",
+			env: map[string]string{
+				"WOODPECKER_STEP_NAME": "unit",
+				"CI_SYSTEM_URL":        "https://CI.KEPLOY.COM:8443/repos/1",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "woodpecker WOODPECKER=true trims trailing dot",
+			env: map[string]string{
+				"WOODPECKER":     "true",
+				"CI_SYSTEM_HOST": "ci.keploy.com.",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "woodpecker WOODPECKER=false rejects even with WOODPECKER_* and CI_SYSTEM_HOST",
+			env: map[string]string{
+				"WOODPECKER":           "false",
+				"WOODPECKER_STEP_NAME": "unit",
+				"CI_SYSTEM_HOST":       "ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "woodpecker WOODPECKER=0 rejects CI_SYSTEM_HOST",
+			env: map[string]string{
+				"WOODPECKER":     "0",
 				"CI_SYSTEM_HOST": "ci.keploy.com",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "",
 		},
 		{
-			name: "Woodpecker CI_SYSTEM_URL on https://ci.keploy.com with port",
-			env: map[string]string{
-				"CI":            "woodpecker",
-				"CI_SYSTEM_URL": "https://CI.KEPLOY.COM:8443/pipelines",
-			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
-		},
-		{
-			name: "Woodpecker CI_SYSTEM_HOST bare apex with trailing dot",
-			env: map[string]string{
-				"CI":             "woodpecker",
-				"CI_SYSTEM_HOST": "keploy.com.",
-			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
-		},
-		{
-			name: "Woodpecker CI_SYSTEM_HOST on lookalike domain stays customer",
-			env: map[string]string{
-				"CI":             "woodpecker",
-				"CI_SYSTEM_HOST": "notkeploy.com",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Woodpecker CI_SYSTEM_URL with userinfo spoofing stays customer",
-			env: map[string]string{
-				"CI":            "woodpecker",
-				"CI_SYSTEM_URL": "https://ci.keploy.com@evil.example.com",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Woodpecker CI_SYSTEM_HOST on customer domain stays customer",
-			env: map[string]string{
-				"CI":             "woodpecker",
-				"CI_SYSTEM_HOST": "ci.customer.example",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "CI_SYSTEM_HOST under GitHub Actions does not trigger Woodpecker host rule",
-			env: map[string]string{
-				"GITHUB_ACTIONS": "true",
-				"CI_SYSTEM_HOST": "ci.keploy.com",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "CI_SYSTEM_URL under GitLab CI does not trigger Woodpecker host rule",
-			env: map[string]string{
-				"GITLAB_CI":     "true",
-				"CI_SYSTEM_URL": "https://ci.keploy.com",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "CI_SYSTEM_HOST outside CI stays customer",
-			env: map[string]string{
-				"CI_SYSTEM_HOST": "ci.keploy.com",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "GitHub Actions with GITHUB_REPOSITORY_OWNER=keploy fallback",
-			env: map[string]string{
-				"GITHUB_ACTIONS":          "true",
-				"GITHUB_REPOSITORY_OWNER": "keploy",
-			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
-		},
-		{
-			name: "GitHub Actions with GITHUB_REPOSITORY_OWNER mixed case",
-			env: map[string]string{
-				"GITHUB_ACTIONS":          "true",
-				"GITHUB_REPOSITORY_OWNER": "Keploy",
-			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
-		},
-		{
-			name: "GitHub Actions with GITHUB_REPOSITORY customer takes precedence over owner",
-			env: map[string]string{
-				"GITHUB_ACTIONS":          "true",
-				"GITHUB_REPOSITORY":       "customer/app",
-				"GITHUB_REPOSITORY_OWNER": "keploy",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "nektos/act local run (ACT=true) on cloned keploy repo stays customer",
-			env: map[string]string{
-				"GITHUB_ACTIONS":    "true",
-				"ACT":               "true",
-				"GITHUB_REPOSITORY": "keploy/samples-go",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Customer Jenkins with custom CI_REPO=keploy/samples-go stays customer",
-			env: map[string]string{
-				"JENKINS_URL": "https://jenkins.customer.example",
-				"CI_REPO":     "keploy/samples-go",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "First non-empty repo var wins under KEPLOY_INVOKER=ci",
-			env: map[string]string{
-				InvokerEnv:          "ci",
-				"GITHUB_REPOSITORY": "acme/app",
-				"CI_REPO":           "keploy/samples-go",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Customer-negative: unclaimed keploy-io org in GITHUB_REPOSITORY stays customer",
-			env: map[string]string{
-				"GITHUB_ACTIONS":    "true",
-				"GITHUB_REPOSITORY": "keploy-io/keploy",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Customer-negative: keploy-prefixed org in GITHUB_REPOSITORY stays customer",
-			env: map[string]string{
-				"GITHUB_ACTIONS":    "true",
-				"GITHUB_REPOSITORY": "keployfans/app",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Customer-negative: keploy-prefixed GITHUB_REPOSITORY_OWNER stays customer",
-			env: map[string]string{
-				"GITHUB_ACTIONS":          "true",
-				"GITHUB_REPOSITORY_OWNER": "keploy-community",
-			},
-			wantWhy: "",
-			wantPas: false,
-		},
-		{
-			name: "Woodpecker CI_SYSTEM_HOST apex keploy.com marks ci_repo",
+			name: "woodpecker bare keploy.com emits keploy.com",
 			env: map[string]string{
 				"CI":             "woodpecker",
 				"CI_SYSTEM_HOST": "keploy.com",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "keploy.com",
 		},
 		{
-			name: "Woodpecker CI_SYSTEM_HOST ci.keploy.com wins even with non-keploy CI_REPO",
+			name: "customer woodpecker host is never sent",
 			env: map[string]string{
 				"CI":             "woodpecker",
-				"CI_SYSTEM_HOST": "ci.keploy.com",
-				"CI_REPO":        "forker/scratch",
+				"CI_SYSTEM_HOST": "ci.acme.com",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "",
 		},
 		{
-			name: "Woodpecker CI_SYSTEM_URL https://ci.keploy.com wins even with non-keploy CI_REPO",
+			name: "customer internal woodpecker host is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci.internal.acme-bank.example",
+			},
+			want: "",
+		},
+		{
+			name: "customer private IP CI_SYSTEM_URL is never sent",
 			env: map[string]string{
 				"CI":            "woodpecker",
-				"CI_SYSTEM_URL": "https://ci.keploy.com",
-				"CI_REPO":       "forker/scratch",
+				"CI_SYSTEM_URL": "http://10.20.30.40:8000/x",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "",
 		},
 		{
-			name: "KEPLOY_INVOKER=ci with GITHUB_REPOSITORY_OWNER=keploy fallback marks ci_repo",
+			name: "suffix lookalike notkeploy.com is never sent",
 			env: map[string]string{
-				InvokerEnv:                "ci",
-				"GITHUB_REPOSITORY_OWNER": "keploy",
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "notkeploy.com",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "",
 		},
 		{
-			name: "KEPLOY_INVOKER=ci with CI_REPO=keploy/enterprise marks ci_repo",
+			name: "non-.com ci.keploy.io is never sent",
 			env: map[string]string{
-				InvokerEnv: "ci",
-				"CI_REPO":  "keploy/enterprise",
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci.keploy.io",
 			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
+			want: "",
 		},
 		{
-			name: "Drone with CI_REPO=keploy/keploy marks ci_repo",
-			env: map[string]string{
-				"DRONE":   "true",
-				"CI_REPO": "keploy/keploy",
-			},
-			wantWhy: InternalWhyCIRepo,
-			wantPas: true,
-		},
-		{
-			name: "Customer-negative: leading-dot .keploy.com Woodpecker host stays customer",
+			name: "leading dot .keploy.com is never sent",
 			env: map[string]string{
 				"CI":             "woodpecker",
 				"CI_SYSTEM_HOST": ".keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
 		},
 		{
-			name: "Customer-negative: GitHub Actions with stray CI_REPO=keploy/keploy stays customer",
+			name: "drone DRONE=true with customer host is never sent",
+			env: map[string]string{
+				"DRONE":          "true",
+				"CI_SYSTEM_HOST": "drone.acme.com:8080",
+			},
+			want: "",
+		},
+		{
+			name: "drone DRONE=true with keploy.com host emits ci_system_host",
+			env: map[string]string{
+				"DRONE":          "true",
+				"CI_SYSTEM_HOST": "drone.keploy.com:8080",
+			},
+			want: "drone.keploy.com",
+		},
+		{
+			name: "drone CI=drone emits keploy.com ci_system_host",
+			env: map[string]string{
+				"CI":             "drone",
+				"CI_SYSTEM_HOST": "drone.keploy.com",
+			},
+			want: "drone.keploy.com",
+		},
+		{
+			name: "drone DRONE=false rejects even with CI=drone",
+			env: map[string]string{
+				"DRONE":          "false",
+				"CI":             "drone",
+				"CI_SYSTEM_HOST": "drone.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "CI_SYSTEM_HOST wins over CI_SYSTEM_URL",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
+				"CI_SYSTEM_URL":  "https://other.example.com",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "customer CI_SYSTEM_HOST does not fall back to keploy CI_SYSTEM_URL",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci.acme.com",
+				"CI_SYSTEM_URL":  "https://ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "CI_SYSTEM_URL userinfo spoofing extracts real host and omits non-keploy host",
+			env: map[string]string{
+				"CI":            "woodpecker",
+				"CI_SYSTEM_URL": "https://ci.keploy.com@evil.example.com/pipelines",
+			},
+			want: "",
+		},
+		{
+			name: "non-woodpecker GHA ignores stray CI_SYSTEM_HOST",
 			env: map[string]string{
 				"GITHUB_ACTIONS": "true",
-				"CI_REPO":        "keploy/keploy",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
 		},
 		{
-			name: "Customer-negative: customer Woodpecker with stray GITHUB_REPOSITORY_OWNER=keploy stays customer",
+			name: "non-woodpecker GHA ignores stray CI_SYSTEM_HOST even with CI_PIPELINE_NUMBER",
 			env: map[string]string{
-				"CI":                      "woodpecker",
-				"CI_SYSTEM_HOST":          "ci.acme.com",
-				"GITHUB_REPOSITORY_OWNER": "keploy",
+				"GITHUB_ACTIONS":     "true",
+				"CI_PIPELINE_NUMBER": "99",
+				"CI_SYSTEM_HOST":     "ci.keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
 		},
 		{
-			name: "Customer-negative: unclaimed keploy-io GITHUB_REPOSITORY_OWNER stays customer",
+			name: "non-woodpecker GitLab ignores stray CI_SYSTEM_HOST",
 			env: map[string]string{
-				"GITHUB_ACTIONS":          "true",
-				"GITHUB_REPOSITORY_OWNER": "keploy-io",
+				"GITLAB_CI":      "true",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
 		},
 		{
-			name: "Customer-negative: Woodpecker with customer CI_REPO and stray GITHUB_REPOSITORY=keploy stays customer",
+			name: "non-woodpecker Jenkins ignores stray CI_SYSTEM_HOST",
 			env: map[string]string{
-				"CI":                "woodpecker",
-				"CI_REPO":           "acme/shop",
-				"GITHUB_REPOSITORY": "keploy/samples-go",
+				"JENKINS_URL":    "https://jenkins.customer.example",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
 		},
 		{
-			name: "Customer-negative: Drone with customer CI_REPO and stray GITHUB_REPOSITORY=keploy stays customer",
+			name: "clean shell ignores stray CI_SYSTEM_HOST",
 			env: map[string]string{
-				"DRONE":             "true",
-				"CI_REPO":           "acme/shop",
-				"GITHUB_REPOSITORY": "keploy/samples-go",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
 			},
-			wantWhy: "",
-			wantPas: false,
+			want: "",
+		},
+		{
+			name: "generic CI=true without woodpecker or drone markers ignores CI_SYSTEM_HOST",
+			env: map[string]string{
+				"CI":             "true",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "DRONE=false ignores stray CI_SYSTEM_HOST",
+			env: map[string]string{
+				"DRONE":          "false",
+				"CI_SYSTEM_HOST": "ci.keploy.com",
+			},
+			want: "",
 		},
 	}
 
@@ -298,52 +265,352 @@ func TestInternalCIRunSourcesAndNegatives(t *testing.T) {
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
-			if got := InternalWhy("3.9.4"); got != tc.wantWhy {
-				t.Errorf("InternalWhy(3.9.4) = %q, want %q", got, tc.wantWhy)
+			tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+			ev := captureOneEvent(t, tel, func() {
+				tel.sendTracked("TestEvent", map[string]interface{}{
+					"ci_system_host": "spoofed.example.com",
+					"internal":       true,
+					"internal_why":   "ci_repo",
+				})
+			})
+			meta, _ := ev["meta"].(map[string]interface{})
+			got, present := meta["ci_system_host"]
+			if tc.want == "" {
+				if present {
+					t.Errorf("meta.ci_system_host = %#v, want absent", got)
+				}
+			} else if !present || got != tc.want {
+				t.Errorf("meta.ci_system_host = %#v (present=%v), want %q", got, present, tc.want)
 			}
-			if got := PassesInternal(); got != tc.wantPas {
-				t.Errorf("PassesInternal() = %v, want %v", got, tc.wantPas)
-			}
+			assertNoClientInternalVerdict(t, meta)
 		})
 	}
 }
 
-func TestInternalVariablesClearsEveryInternalMark(t *testing.T) {
-	// Setting an active CI provider plus any single internal-mark variable and
-	// then clearing ONLY InternalVariables() must return a customer run.
-	for _, tc := range []struct {
+func TestSendEvent_GitHubRepositoryOwnerNeverEmitted(t *testing.T) {
+	cases := []struct {
 		name string
 		env  map[string]string
 	}{
-		{name: "KEPLOY_INTERNAL", env: map[string]string{InternalEnv: "1"}},
-		{name: "GITHUB_REPOSITORY", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "keploy/keploy"}},
-		{name: "GITHUB_REPOSITORY_OWNER", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY_OWNER": "keploy"}},
-		{name: "CI_REPO", env: map[string]string{"CI": "woodpecker", "CI_REPO": "keploy/keploy"}},
-		{name: "CI_SYSTEM_HOST", env: map[string]string{"CI": "woodpecker", "CI_SYSTEM_HOST": "ci.keploy.com"}},
-		{name: "CI_SYSTEM_URL", env: map[string]string{"CI": "woodpecker", "CI_SYSTEM_URL": "https://ci.keploy.com"}},
-	} {
+		{
+			name: "GHA keploy owner omitted (git_repo already carries it)",
+			env: map[string]string{
+				"GITHUB_ACTIONS":          "true",
+				"GITHUB_REPOSITORY_OWNER": "keploy",
+			},
+		},
+		{
+			name: "GHA customer org owner never sent",
+			env: map[string]string{
+				"GITHUB_ACTIONS":          "true",
+				"GITHUB_REPOSITORY_OWNER": "  AcmeCorp  ",
+			},
+		},
+		{
+			name: "GHA personal user owner never sent",
+			env: map[string]string{
+				"GITHUB_ACTIONS":          "true",
+				"GITHUB_REPOSITORY_OWNER": "jane-doe",
+			},
+		},
+		{
+			name: "GHA with ACT=true omits github_repository_owner",
+			env: map[string]string{
+				"GITHUB_ACTIONS":          "true",
+				"ACT":                     "true",
+				"GITHUB_REPOSITORY_OWNER": "keploy",
+			},
+		},
+		{
+			name: "clean shell omits github_repository_owner",
+			env: map[string]string{
+				"GITHUB_REPOSITORY_OWNER": "keploy",
+			},
+		},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clearRunEnv(t)
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
-			if !PassesInternal() {
-				t.Fatalf("precondition failed: PassesInternal() = false with %v", tc.env)
+			tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+			ev := captureOneEvent(t, tel, func() {
+				tel.sendTracked("TestEvent", map[string]interface{}{
+					"github_repository_owner": "spoofed-owner",
+					"internal":                true,
+					"internal_why":            "ci_repo",
+				})
+			})
+			meta, _ := ev["meta"].(map[string]interface{})
+			if got, present := meta["github_repository_owner"]; present {
+				t.Errorf("meta.github_repository_owner = %#v, want absent", got)
 			}
-			for _, k := range InternalVariables() {
-				t.Setenv(k, "")
-			}
-			if PassesInternal() {
-				t.Fatalf("PassesInternal() = true after clearing InternalVariables() for %s", tc.name)
-			}
-			if got := InternalWhy("3.9.4"); got != "" {
-				t.Fatalf("InternalWhy(3.9.4) = %q after clearing InternalVariables() for %s, want empty", got, tc.name)
-			}
+			assertNoClientInternalVerdict(t, meta)
 		})
 	}
 }
 
-func TestCIVariablesClearsEveryCIDetectorAndAct(t *testing.T) {
+func TestSendEvent_KeployInternalEnvRawFact(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		set   bool
+		want  bool
+	}{
+		{set: false, want: false},
+		{value: "", set: true, want: false},
+		{value: "1", set: true, want: true},
+		{value: "true", set: true, want: true},
+		{value: " TRUE\n", set: true, want: true},
+		{value: "\t1 ", set: true, want: true},
+		{value: "0", set: true, want: false},
+		{value: "false", set: true, want: false},
+		{value: "yes", set: true, want: false},
+		{value: "11", set: true, want: false},
+	} {
+		t.Run(fmt.Sprintf("set=%v value=%q", tc.set, tc.value), func(t *testing.T) {
+			clearRunEnv(t)
+			if tc.set {
+				t.Setenv(InternalEnv, tc.value)
+			} else if err := os.Unsetenv(InternalEnv); err != nil {
+				t.Fatal(err)
+			}
+			tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+			ev := captureOneEvent(t, tel, func() {
+				tel.sendTracked("TestEvent", map[string]interface{}{
+					"keploy_internal_env": !tc.want,
+					"internal":            true,
+					"internal_why":        "env",
+				})
+			})
+			meta, _ := ev["meta"].(map[string]interface{})
+			got, present := meta["keploy_internal_env"]
+			if tc.want {
+				if b, ok := got.(bool); !present || !ok || !b {
+					t.Errorf("meta.keploy_internal_env = %#v (present=%v), want true", got, present)
+				}
+			} else if present {
+				t.Errorf("meta.keploy_internal_env = %#v, want omitted", got)
+			}
+			assertNoClientInternalVerdict(t, meta)
+		})
+	}
+}
+
+func TestSendEvent_InternalBoxSentinelRawFact(t *testing.T) {
+	t.Run("home ~/.keploy/internal sentinel emits internal_box_sentinel=true", func(t *testing.T) {
+		clearEnvOnly(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("ProgramData", t.TempDir())
+		sentinelDir := filepath.Join(home, ".keploy")
+		if err := os.MkdirAll(sentinelDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(sentinelDir, "internal")
+		if err := os.WriteFile(sentinel, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Keep defaultHostSentinelPaths active so the ~/.keploy/internal path
+		// itself is exercised, while masking /etc/keploy-internal so a host
+		// carrying that file cannot satisfy this test.
+		hostSentinelMu.Lock()
+		prevStat := statSentinelPath
+		statSentinelPath = func(p string) (os.FileInfo, error) {
+			if p == "/etc/keploy-internal" {
+				return nil, os.ErrNotExist
+			}
+			return os.Stat(p)
+		}
+		hostSentinelMu.Unlock()
+		t.Cleanup(func() {
+			hostSentinelMu.Lock()
+			statSentinelPath = prevStat
+			hostSentinelMu.Unlock()
+		})
+
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		ev := captureOneEvent(t, tel, func() {
+			tel.sendTracked("TestEvent", map[string]interface{}{
+				"internal_box_sentinel": false,
+				"internal":              true,
+				"internal_why":          "internal_box",
+			})
+		})
+		meta, _ := ev["meta"].(map[string]interface{})
+		if got, ok := meta["internal_box_sentinel"].(bool); !ok || !got {
+			t.Errorf("meta.internal_box_sentinel = %#v, want true", meta["internal_box_sentinel"])
+		}
+		assertNoClientInternalVerdict(t, meta)
+	})
+
+	t.Run("system /etc/keploy-internal sentinel emits internal_box_sentinel=true", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix sentinel path test")
+		}
+		clearEnvOnly(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		hostSentinelMu.Lock()
+		prevStat := statSentinelPath
+		statSentinelPath = func(p string) (os.FileInfo, error) {
+			if p == "/etc/keploy-internal" {
+				return os.Stat(home)
+			}
+			return nil, os.ErrNotExist
+		}
+		hostSentinelMu.Unlock()
+		t.Cleanup(func() {
+			hostSentinelMu.Lock()
+			statSentinelPath = prevStat
+			hostSentinelMu.Unlock()
+		})
+
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		ev := captureOneEvent(t, tel, func() {
+			tel.sendTracked("TestEvent", nil)
+		})
+		meta, _ := ev["meta"].(map[string]interface{})
+		if got, ok := meta["internal_box_sentinel"].(bool); !ok || !got {
+			t.Errorf("meta.internal_box_sentinel = %#v, want true", meta["internal_box_sentinel"])
+		}
+		assertNoClientInternalVerdict(t, meta)
+	})
+
+	t.Run("omitted when sentinel absent and caller cannot spoof it", func(t *testing.T) {
+		clearEnvOnly(t)
+		withSentinelPaths(t, []string{filepath.Join(t.TempDir(), "does-not-exist")})
+
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		ev := captureOneEvent(t, tel, func() {
+			tel.sendTracked("TestEvent", map[string]interface{}{
+				"internal_box_sentinel": true,
+			})
+		})
+		meta, _ := ev["meta"].(map[string]interface{})
+		if v, ok := meta["internal_box_sentinel"]; ok {
+			t.Errorf("meta.internal_box_sentinel = %#v, want omitted", v)
+		}
+		assertNoClientInternalVerdict(t, meta)
+	})
+
+	t.Run("stat permission error does not mark internal_box_sentinel", func(t *testing.T) {
+		clearEnvOnly(t)
+		hostSentinelMu.Lock()
+		prevPaths := hostSentinelPaths
+		prevStat := statSentinelPath
+		hostSentinelPaths = func() []string { return []string{"/unreadable/keploy-internal"} }
+		statSentinelPath = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+		hostSentinelMu.Unlock()
+		t.Cleanup(func() {
+			hostSentinelMu.Lock()
+			hostSentinelPaths = prevPaths
+			statSentinelPath = prevStat
+			hostSentinelMu.Unlock()
+		})
+
+		if hostSentinelPresent() {
+			t.Fatal("hostSentinelPresent() = true on os.ErrPermission, want false")
+		}
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		ev := captureOneEvent(t, tel, func() {
+			tel.sendTracked("TestEvent", nil)
+		})
+		meta, _ := ev["meta"].(map[string]interface{})
+		if v, ok := meta["internal_box_sentinel"]; ok {
+			t.Errorf("meta.internal_box_sentinel = %#v on permission error, want omitted", v)
+		}
+	})
+
+	t.Run("sentinel stat runs inside send goroutine and targetURL is captured before spawn", func(t *testing.T) {
+		clearEnvOnly(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		hostSentinelMu.Lock()
+		prevPaths := hostSentinelPaths
+		prevStat := statSentinelPath
+		hostSentinelPaths = func() []string { return []string{"/slow/keploy-internal"} }
+		statSentinelPath = func(string) (os.FileInfo, error) {
+			close(started)
+			<-release
+			return nil, os.ErrNotExist
+		}
+		hostSentinelMu.Unlock()
+		t.Cleanup(func() {
+			hostSentinelMu.Lock()
+			hostSentinelPaths = prevPaths
+			statSentinelPath = prevStat
+			hostSentinelMu.Unlock()
+		})
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		origURL := teleURL
+		teleURL = srv.URL
+		t.Cleanup(func() { teleURL = origURL })
+
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		callStart := time.Now()
+		tel.sendTracked("TestEvent", nil)
+		callElapsed := time.Since(callStart)
+		if callElapsed > 250*time.Millisecond {
+			close(release)
+			t.Fatalf("sendTracked blocked %v on slow sentinel stat; stat must run in send goroutine", callElapsed)
+		}
+
+		// Wait until the send goroutine enters statSentinelPath, then change
+		// teleURL before releasing it: the POST must still use the captured
+		// targetURL, not re-read the package global teleURL.
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("send goroutine did not call statSentinelPath")
+		}
+		teleURL = "http://127.0.0.1:1/wrong"
+		close(release)
+		tel.Shutdown()
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("captured targetURL received %d requests, want 1", got)
+		}
+	})
+
+	t.Run("disableHostSentinelForTest is refcounted and suppresses sentinel", func(t *testing.T) {
+		clearEnvOnly(t)
+		sentinel := filepath.Join(t.TempDir(), "internal")
+		if err := os.WriteFile(sentinel, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		withSentinelPaths(t, []string{sentinel})
+
+		if !hostSentinelPresent() {
+			t.Fatal("hostSentinelPresent() = false before disable, want true")
+		}
+		disableHostSentinelForTest(t)
+		if hostSentinelPresent() {
+			t.Fatal("hostSentinelPresent() = true under disableHostSentinelForTest, want false")
+		}
+		t.Run("nested disable keeps parent disabled after subtest ends", func(t *testing.T) {
+			disableHostSentinelForTest(t)
+			if hostSentinelPresent() {
+				t.Fatal("hostSentinelPresent() = true under nested disableHostSentinelForTest, want false")
+			}
+		})
+		if hostSentinelPresent() {
+			t.Fatal("hostSentinelPresent() = true after nested cleanup while outer disable still active, want false")
+		}
+	})
+}
+
+func TestCIVariablesAndInternalVariablesHygiene(t *testing.T) {
 	vars := CIVariables()
 	required := []string{"CI", InvokerEnv, "ACT"}
 	for _, p := range ciProviders {
@@ -355,8 +622,6 @@ func TestCIVariablesClearsEveryCIDetectorAndAct(t *testing.T) {
 		}
 	}
 
-	// Clearing CIVariables() must drop generic CI, invoker, provider flags, and
-	// ambient ACT=true so a subsequent GitHub Actions check works cleanly.
 	t.Setenv("CI", "true")
 	t.Setenv(InvokerEnv, "ci")
 	t.Setenv("ACT", "true")
@@ -377,18 +642,21 @@ func TestCIVariablesClearsEveryCIDetectorAndAct(t *testing.T) {
 		t.Fatalf("ACT = %q after clearing CIVariables(), want empty", got)
 	}
 
-	// Regression guard: clearRunEnv clears ambient ACT=true so keploy's GitHub
-	// Actions run is still classified as ci_repo.
-	t.Setenv("ACT", "true")
-	clearRunEnv(t)
-	t.Setenv("GITHUB_ACTIONS", "true")
-	t.Setenv("GITHUB_REPOSITORY", "keploy/keploy")
-	if got := InternalWhy("3.9.4"); got != InternalWhyCIRepo {
-		t.Fatalf("InternalWhy(3.9.4) after clearRunEnv under ambient ACT=true = %q, want %q", got, InternalWhyCIRepo)
+	// Clearing InternalVariables() must clear KEPLOY_INTERNAL and all raw-fact
+	// environment variables so no raw facts leak across tests.
+	t.Setenv(InternalEnv, "1")
+	t.Setenv("CI", "woodpecker")
+	t.Setenv("CI_SYSTEM_HOST", "ci.keploy.com")
+	t.Setenv("CI_SYSTEM_URL", "https://ci.keploy.com")
+	t.Setenv("CI_PIPELINE_NUMBER", "42")
+	t.Setenv("GITHUB_REPOSITORY_OWNER", "keploy")
+	for _, k := range InternalVariables() {
+		t.Setenv(k, "")
 	}
-
-	// Empty interior DNS label must be rejected by isKeployCIHost.
-	if isKeployCIHost("a..keploy.com") {
-		t.Fatal("isKeployCIHost(\"a..keploy.com\") = true, want false")
+	if keployInternalEnvSet() {
+		t.Fatal("keployInternalEnvSet() = true after clearing InternalVariables()")
+	}
+	if h := ciSystemHost(); h != "" {
+		t.Fatalf("ciSystemHost() = %q after clearing InternalVariables(), want empty", h)
 	}
 }
