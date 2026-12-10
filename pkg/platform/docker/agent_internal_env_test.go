@@ -13,6 +13,9 @@ import (
 // what it sets, also in keploy's own CI.
 func clearInternalEnv(t *testing.T) {
 	t.Helper()
+	for _, k := range telemetry.CIVariables() {
+		t.Setenv(k, "")
+	}
 	for _, k := range telemetry.InternalVariables() {
 		t.Setenv(k, "")
 	}

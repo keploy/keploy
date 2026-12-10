@@ -163,6 +163,19 @@ func detectCIOrInvoker() (bool, string) {
 	return false, ""
 }
 
+// CIVariables returns the CI provider detection environment variables read by
+// detectCIOrInvoker and keployCIRun. Exported solely for cross-package test
+// hygiene so tests in other packages can clear runner state hermetically
+// (including when running inside GitHub Actions or Woodpecker CI).
+func CIVariables() []string {
+	vars := make([]string, 0, len(ciProviders)+3)
+	vars = append(vars, "CI", InvokerEnv, "ACT")
+	for _, p := range ciProviders {
+		vars = append(vars, p.envVar)
+	}
+	return vars
+}
+
 // remoteRepo is the slug a checkout's remote.origin.url names. Only a URL
 // with a scheme or an scp-like [user@]host:owner/repo (no slash before the
 // colon, and a user or a dotted host, so that a drive letter's C:/src is

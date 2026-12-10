@@ -515,10 +515,10 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		cmd.Flags().Bool(provenswitch.VerifyFlag, false, "Internal: recompute each read of the exact view and fail on any difference (KEPLOY_EXACT_VIEW_VERIFY=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(provenswitch.VerifyFlag)
 		// Internal orchestrator→agent flag: the run is keploy's own
-		// (KEPLOY_INTERNAL=1, or a CI run of a keploy/ repository), which a
-		// native agent cannot read for itself: sudo drops the environment
-		// (telemetry.AgentArgs). The agent marks its own run from it, so its
-		// telemetry is not counted as a user's.
+		// (KEPLOY_INTERNAL=1, Keploy's Woodpecker host, or a CI run in the
+		// keploy GitHub org), which a native agent cannot read for itself: sudo
+		// drops the environment (telemetry.AgentArgs). The agent marks its own
+		// run from it, so its telemetry is not counted as a user's.
 		cmd.Flags().Bool(telemetry.AgentFlag, false, "Internal: this run is keploy's own (KEPLOY_INTERNAL), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(telemetry.AgentFlag)
 		// Internal orchestrator→agent flag: the Docker endpoint the client

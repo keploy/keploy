@@ -3148,9 +3148,9 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
 	// the agent, so it travels as a flag.
 	args = append(args, provenswitch.AgentArgs()...)
-	// Whether the run is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
-	// repository), which sudo drops too, so the agent's telemetry is not
-	// counted as a user's.
+	// Whether the run is keploy's own (KEPLOY_INTERNAL, Keploy's Woodpecker
+	// host, or a CI run in the keploy GitHub org), which sudo drops too, so the
+	// agent's telemetry is not counted as a user's.
 	args = append(args, telemetry.AgentArgs()...)
 	// And the Docker endpoint the tests' containers run on, which sudo drops
 	// too, so the agent can name container destinations (containerkey).
