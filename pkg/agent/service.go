@@ -1067,6 +1067,22 @@ type AbsentAgentHeadersSetter interface {
 	SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string)
 }
 
+// AbsentHeaderNamesSetter is the optional extension implemented by proxies
+// whose mock manager atomically installs the open test ID and per-test
+// ExcusedAbsentHeaderNames alongside the Rule 1 absent agent-header sets.
+// Kept separate from AbsentAgentHeadersSetter so existing enterprise proxies
+// keep compiling without immediate changes.
+type AbsentHeaderNamesSetter interface {
+	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
+}
+
+// ExcusedAbsentHeaderNamesReader is the optional extension implemented by
+// proxies whose mock manager records per-test-ID absent-header-name excusals
+// (from the per-test list or the requestheader bucket) at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which

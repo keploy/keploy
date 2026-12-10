@@ -2773,10 +2773,15 @@ func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterPa
 	return a.stageMocks(ctx, params, nil, nil)
 }
 
-// setOpenTestAbsentHeaders atomically replaces the active open-test absent
-// agent-header excusal sets (propagated, hop-minted, and minted agent keys) on
-// the proxy's mock manager. Passing all nil clears the active sets.
-func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string, mintedKeys []string) {
+// setOpenTestAbsentHeaders atomically replaces the open test ID, all three
+// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
+// the proxy's mock manager. Passing empty testID and all nil clears the active
+// snapshot.
+func (a *Agent) setOpenTestAbsentHeaders(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	if s, ok := a.Proxy.(coreAgent.AbsentHeaderNamesSetter); ok {
+		s.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+		return
+	}
 	if s, ok := a.Proxy.(coreAgent.AbsentAgentHeadersSetter); ok {
 		s.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 		return
@@ -2784,6 +2789,29 @@ func (a *Agent) setOpenTestAbsentHeaders(propagated, hopMinted map[string]string
 	if s, ok := a.Proxy.(coreAgent.AbsentPropagatedHeadersSetter); ok {
 		s.SetOpenTestAbsentPropagated(propagated)
 	}
+}
+
+// openTestIDOf resolves the test ID for a test-opening MockFilterParams.
+func openTestIDOf(params models.MockFilterParams) string {
+	if params.OpenTestID != "" {
+		return params.OpenTestID
+	}
+	if params.Exact != nil && params.Exact.Test != "" {
+		return params.Exact.Test
+	}
+	if params.TestRequest != nil && params.TestRequest.Test != "" {
+		return params.TestRequest.Test
+	}
+	return ""
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (a *Agent) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if r, ok := a.Proxy.(coreAgent.ExcusedAbsentHeaderNamesReader); ok {
+		return r.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // opening is a test's variables, begun as the mock filter that opens the test
@@ -2907,11 +2935,11 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	a.readKindFromDisk()
 
 	// Every accepted filter call replaces the active absent agent-header sets:
-	// a test-opening call installs all three atomically, and staging clears them.
+	// a test-opening call installs them atomically, and staging clears them.
 	if params.BeginsTestVariables() {
-		a.setOpenTestAbsentHeaders(params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys)
+		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames)
 	} else {
-		a.setOpenTestAbsentHeaders(nil, nil, nil)
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil)
 	}
 
 	// Atomically update mocks AND the active test window when the proxy

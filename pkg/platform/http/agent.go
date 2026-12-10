@@ -419,6 +419,7 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 	return pkg.FilterAck{
 		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
 		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		AbsentHeaderNames:       header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
 	}, nil
 }
 
@@ -7435,6 +7436,37 @@ func (a *AgentClient) TestVariables(ctx context.Context) ([]models.VariableBindi
 		return nil, err
 	}
 	return out.Variables, nil
+}
+
+// DrainExcusedAbsentHeaderNames drains the absent-header-name excusals
+// attributed to testID on the agent (GET /agent/excusedabsentheaders?test=...).
+// An older agent returning 404 is treated as empty with no error.
+func (a *AgentClient) DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error) {
+	if a.conf.AgentURI() == "" {
+		return nil, nil
+	}
+	u := a.conf.AgentURI() + "/excusedabsentheaders?test=" + neturl.QueryEscape(testID)
+	req, err := newAgentRequest(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		rawBody, _ := readAgentBody(res)
+		return nil, agentRespErr("drain excused absent header names", res, rawBody)
+	}
+	var out models.ExcusedAbsentHeadersResp
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Headers, nil
 }
 
 // startWithConsoleTee starts an agent's cmd through start, its output going

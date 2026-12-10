@@ -4442,6 +4442,7 @@ type TestCaseFilterSender interface {
 type FilterAck struct {
 	TestRequestRead         bool
 	AbsentPropagatedApplied bool
+	AbsentHeaderNames       bool
 }
 
 // FilterAckSender is an optional extension of the instrumentation a replay
@@ -4449,6 +4450,14 @@ type FilterAck struct {
 // UpdateMockParams does and returns the per-call response acknowledgements.
 type FilterAckSender interface {
 	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
+}
+
+// ExcusedAbsentHeaderNamesReader is an optional extension of the
+// instrumentation a replay talks to the agent through: it drains the
+// absent-header-name excusals (from the per-test list or the requestheader
+// bucket) attributed to testID at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error)
 }
 
 // BackgroundRulesReader is an optional extension of the instrumentation a

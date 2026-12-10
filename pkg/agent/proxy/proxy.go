@@ -6962,6 +6962,8 @@ func (p *Proxy) ContinueTestErrorCaptureCtx(ctx context.Context) {
 var _ agent.ActiveWindowCloser = (*Proxy)(nil)
 var _ agent.AbsentPropagatedHeadersSetter = (*Proxy)(nil)
 var _ agent.AbsentAgentHeadersSetter = (*Proxy)(nil)
+var _ agent.AbsentHeaderNamesSetter = (*Proxy)(nil)
+var _ agent.ExcusedAbsentHeaderNamesReader = (*Proxy)(nil)
 
 // SetOpenTestAbsentPropagated installs or clears the open test's absent
 // propagated header map on the proxy's mock manager.
@@ -6978,6 +6980,24 @@ func (p *Proxy) SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]s
 	if m := p.getMockManager(); m != nil {
 		m.SetOpenTestAbsentAgentHeaders(propagated, hopMinted, mintedKeys)
 	}
+}
+
+// SetOpenTestAbsentHeaderNames atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, and per-test ExcusedAbsentHeaderNames on
+// the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
+	}
+}
+
+// DrainExcusedAbsentHeaderNames returns and clears the absent-header-name
+// excusals recorded for testID on the proxy's mock manager.
+func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
+	if m := p.getMockManager(); m != nil {
+		return m.DrainExcusedAbsentHeaderNames(testID)
+	}
+	return nil
 }
 
 // CloseActiveTestWindow closes the currently active per-test mock window on the

@@ -63,13 +63,9 @@ func collectStrictExcusals(ctx context.Context, input *req, m *models.Mock, n st
 	if input.url != nil {
 		livePath, liveQuery = input.url.Path, input.url.Query()
 	}
-	var absentOK func(key, recVal string) bool
-	if k.n.absent != nil {
-		absentOK = k.n.absent.AbsentOK(m)
-	}
 	_, pathExc := k.pathDiffsWithExcusals(recPath, livePath)
 	_, queryExc := k.queryDiffsWithExcusals(recQuery, liveQuery)
-	_, hdrExc := k.headerDiffsWithExcusals(m.Spec.HTTPReq.Header, input.header, input.sentBody(), absentOK)
+	_, hdrExc := k.headerDiffsWithExcusalsVerdict(m.Spec.HTTPReq.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))
 	_, bodyExc := k.bodyDiffsWithExcusals(m.Spec.HTTPReq, input)
 	var fieldExc []envrewrite.FieldExcusal
 	fieldExc = append(fieldExc, pathExc...)
@@ -134,9 +130,12 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 	// a test window or between tests.
 	if !restaged {
 		n = n.withSources(heldDb)
-		// Do not excuse absent propagated or agent headers when classifying
-		// background misses, keeping HTTP/1 fail-closed and aligned with HTTP/2.
+		// Do not excuse absent propagated, agent, or per-test excused headers
+		// when classifying background misses, keeping HTTP/1 fail-closed and
+		// aligned with HTTP/2.
 		n.absent = nil
+		n.absentVerdict = nil
+		n.absentNames = nil
 		n.background = func(*models.Mock) bool { return true }
 	}
 	spans, spansKnown := learn.CallSpansOf(ctx, input.arrived)
