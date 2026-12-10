@@ -6734,7 +6734,10 @@ func isByKindAnswer(err error) bool {
 // uncountedAnswer reports whether answer is one no verdict of keploy test
 // reads (isByKindAnswer).
 func uncountedAnswer(answer string) bool {
-	return answer == models.AnswerByKind || answer == models.AnswerHeaderExcused || models.AnsweredAsAnother(answer)
+	return answer == models.AnswerByKind ||
+		answer == models.AnswerHeaderExcused ||
+		answer == models.AnswerHeaderAbsentTolerated ||
+		models.AnsweredAsAnother(answer)
 }
 
 // noteAnswerDropped says that the report of a background write answered by
@@ -6756,7 +6759,7 @@ func (p *Proxy) noteAnswerDropped(err error) {
 				zap.Int("kept", maxPendingMockErrors))
 			return
 		}
-		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused {
+		if r := pe.MismatchReport; r.Answer == models.AnswerHeaderExcused || r.Answer == models.AnswerHeaderAbsentTolerated {
 			p.logger.Warn("a header-excused answer audit entry was not kept for its test's report: its window already holds as many answers as it keeps; no test verdict reads it",
 				zap.String("answer", r.Answer), zap.String("recorded", r.ClosestMock), zap.Int64("dropped", n),
 				zap.Int("kept", maxPendingMockErrors))
@@ -6989,6 +6992,21 @@ func (p *Proxy) SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinte
 	if m := p.getMockManager(); m != nil {
 		m.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
 	}
+}
+
+// SetOpenTestAbsentHeaderRules atomically installs or clears the open test ID,
+// Rule 1 absent agent-header sets, per-test ExcusedAbsentHeaderNames, and
+// TolerateAbsentHeaderKeys on the proxy's mock manager.
+func (p *Proxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+	}
+}
+
+// SetExplicitWorkerStartupMocks records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on the proxy's mock manager.
+func (p *Proxy) SetExplicitWorkerStartupMocks(names []string) {
+	_ = p.stageOn("explicitWorkerStartup", func(m *MockManager) { m.SetExplicitWorkerStartupMocks(names) })
 }
 
 // DrainExcusedAbsentHeaderNames returns and clears the absent-header-name

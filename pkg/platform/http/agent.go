@@ -417,9 +417,10 @@ func (a *AgentClient) SendFilterWithAck(ctx context.Context, params models.MockF
 		return pkg.FilterAck{}, err
 	}
 	return pkg.FilterAck{
-		TestRequestRead:         header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
-		AbsentPropagatedApplied: header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
-		AbsentHeaderNames:       header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
+		TestRequestRead:          header.Get(models.TestRequestReadHeader) == models.TestRequestRead,
+		AbsentPropagatedApplied:  header.Get(models.AbsentPropagatedHeadersAckHeader) == models.AbsentPropagatedHeadersAckApplied,
+		AbsentHeaderNames:        header.Get(models.AbsentHeaderNamesAckHeader) == models.AbsentHeaderNamesAckV1,
+		TolerateAbsentHeaderKeys: header.Get(models.TolerateAbsentHeaderKeysAckHeader) == models.TolerateAbsentHeaderKeysAckV1,
 	}, nil
 }
 

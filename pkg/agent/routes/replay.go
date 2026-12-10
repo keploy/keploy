@@ -297,6 +297,13 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and cannot install absent agent headers"))
 		return
 	}
+	if updateParamsReq.FilterParams.TolerateAbsentHeaderKeys &&
+		updateParamsReq.FilterParams.Exact == nil &&
+		updateParamsReq.FilterParams.AfterTime.IsZero() &&
+		len(updateParamsReq.FilterParams.MockMapping) == 0 {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("tolerateAbsentHeaderKeys requires an opening test filter with a test window or mapping"))
+		return
+	}
 	if err := updateParamsReq.FilterParams.ValidateAbsentAgentHeaderShape(); err != nil {
 		respondAgent(w, r, http.StatusUnprocessableEntity, err)
 		return
@@ -395,6 +402,7 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
+	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

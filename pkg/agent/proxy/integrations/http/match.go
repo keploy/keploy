@@ -214,6 +214,19 @@ func openAtStopOnly(ctx context.Context) bool {
 	return v
 }
 
+// absentHeaderFallbackOnlyKey marks, on a match's context, decodeHTTP's
+// opt-in Pass-1 guarded absent-header-key fallback pass (off by default).
+// It runs strictly AFTER primary strict passes (exact, dynamic-ID, giant
+// coarse, env-rewrite, S12 background), AnswerRepeatRead, session
+// tryReadThrough, and open-at-stop have all missed with zero strict schema
+// survivors, and never under KEPLOY_PROVEN=1 or expectContinueRefusedOnly.
+type absentHeaderFallbackOnlyKey struct{}
+
+func absentHeaderFallbackOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(absentHeaderFallbackOnlyKey{}).(bool)
+	return v
+}
+
 // isOpenAtStop reports whether m is a recording of a call still waiting for
 // its answer when the recording stopped: for its first byte, or, with
 // Fault.AfterHead, for the rest of its body after the head (and any BodyBytes
@@ -870,6 +883,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	reread := false
 	openOnly := openAtStopOnly(ctx)
 	refusedOnly := expectContinueRefusedOnly(ctx)
+	fallbackOnly := absentHeaderFallbackOnly(ctx)
+	if fallbackOnly {
+		if provenswitch.On() || openOnly || refusedOnly || !integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+			return false, nil, nil, nil
+		}
+		autoURLDynamic = false
+	}
 	if refusedOnly {
 		autoURLDynamic = false
 	}
@@ -910,7 +930,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool.
-		if !openOnly && !refusedOnly && !exactGiant {
+		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant {
 			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
 			if kh.end != nil {
 				endTurn = kh.end
@@ -1006,6 +1026,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					return false, nil, nil, nil
 				}
 				kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+				rd.absentFallbackOnly = fallbackOnly
 				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if err != nil {
 					return false, nil, nil, err
@@ -1017,6 +1038,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					return true, served, nil, nil
 				}
 				if !envActive {
+					if fallbackOnly {
+						return false, nil, diag, nil
+					}
 					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag, nil)
 					if retryBg {
 						continue
@@ -1198,6 +1222,34 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
 		// non-giant hot path (decode_cost_test.go).
 		if giantHTTP {
+			if fallbackOnly {
+				// Failure Mode B (exactGiant, exact cohort > 4096) stays
+				// fail-closed and never runs the absent-header fallback.
+				// Failure Mode A (!exactGiant) runs the fallback over the
+				// resident exact-path pool only.
+				if exactGiant || len(unfilteredMocks) == 0 {
+					return false, nil, nil, nil
+				}
+				fbWhole := laxRead{
+					pass1:              unfilteredMocks,
+					compared:           comparedPool,
+					absentFallbackOnly: true,
+				}
+				fbMatched, fbServed, fbDiag, fbRetry, fbErr := h.laxPasses(matchCtx, how, input, mockDb, fbWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if errors.Is(fbErr, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				if fbErr != nil {
+					return false, nil, nil, fbErr
+				}
+				if fbRetry {
+					continue
+				}
+				if fbMatched {
+					return true, fbServed, nil, nil
+				}
+				return false, nil, fbDiag, nil
+			}
 			nextCtx, newEndTurn, matched, served, diag, retry, tryBg, err := h.matchGiantLax(
 				matchCtx, how, input, mockDb, perTestMocks, unfilteredMocks, comparedPool,
 				exactWinKey, coarseWinKey, exactGiant, coarseGiant, openOnly, own, endTurn,
@@ -1232,8 +1284,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 
 		// The passes read the whole pool without allocating closures.
 		whole := laxRead{
-			pass1:    unfilteredMocks,
-			compared: comparedPool,
+			pass1:              unfilteredMocks,
+			compared:           comparedPool,
+			absentFallbackOnly: fallbackOnly,
 		}
 		matched, served, diag, retry, err := h.laxPasses(matchCtx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 		if errors.Is(err, errClaimPreempted) {
@@ -1247,6 +1300,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 		if matched {
 			return true, served, nil, nil
+		}
+		if fallbackOnly {
+			return false, nil, diag, nil
 		}
 		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
 		if retryBg {
@@ -1802,7 +1858,7 @@ func (h *HTTP) matchGiantLax(
 	if !exactGiant {
 		// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
 		// Run exact-URL passes on resident real mockDb FIRST so an exact
-		// path match ALWAYS wins over a coarse dynamic-ID match!
+		// path match ALWAYS wins over a coarse dynamic-ID match.
 		if len(unfilteredMocks) > 0 {
 			wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
 			okM, sv, d, rt, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &localEndTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
@@ -1820,6 +1876,8 @@ func (h *HTTP) matchGiantLax(
 	} else {
 		// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
 		// exact-body across ALL canonical chunks BEFORE any lax fallback.
+		// streamLax uses strict SchemaMatch directly and intentionally stays
+		// fail-closed without running the Pass-1 absent-header-key fallback.
 		okM, sv, d, rt, eErr := streamExactBody([]string{exactWinKey}, false)
 		if eErr != nil {
 			return ctx, localEndTurn, false, nil, nil, false, false, eErr
@@ -1891,11 +1949,23 @@ func (h *HTTP) matchGiantLax(
 // miss a pass reports, completed with the pool the call was compared against
 // (when missed is nil, compared is used directly).
 type laxRead struct {
-	pass1     []*models.Mock
-	compared  []*models.Mock
-	pass2     func() ([]*models.Mock, error)
-	missed    func(*matchDiag) (*matchDiag, error)
-	holdRearm bool
+	pass1              []*models.Mock
+	compared           []*models.Mock
+	pass2              func() ([]*models.Mock, error)
+	missed             func(*matchDiag) (*matchDiag, error)
+	holdRearm          bool
+	absentFallbackOnly bool
+}
+
+// canRunAbsentHeaderFallback reports whether decodeHTTP's last-resort Pass-1
+// absent-header-key fallback may run after all strict passes (primary exact,
+// dynamic-ID, env-rewrite, S12 background, AnswerRepeatRead, tryReadThrough,
+// and open-at-stop) missed with zero strict schema survivors.
+func canRunAbsentHeaderFallback(diag *matchDiag, mockDb integrations.MockMemDb) bool {
+	if provenswitch.On() || !integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+		return false
+	}
+	return diag == nil || (diag.phase == models.MatchPhaseSchema && !diag.keptOnly)
 }
 
 // miss is laxPasses' answer for a call no recording answers: d, completed.
@@ -1936,37 +2006,61 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	callBody := callBodyRead{raw: input.body}
 
 	// Matching process
-	// Pass 1: exact URL + configured url-noise only. Deterministic and
-	// genuinely-distinct calls match here and are never relaxed.
-	schemaMatched, err := h.SchemaMatch(ctx, input, rd.pass1, headerNoise, urlNoise, false)
-	if err != nil {
-		return false, nil, nil, false, err
-	}
-	// Pass 2 (zero-config DEFAULT): only when nothing matched the URL exactly
-	// or under url-noise, retry allowing auto-detected dynamic id segments
-	// (numeric/uuid/hex/long token) to vary — so a non-deterministic path id
-	// doesn't 502 with no config. Disable via OutgoingOptions.DisableAutoURLDynamic.
-	// A recording this pass finds is of another path: the call is
-	// served with it, and reported as answered with another call's
-	// recording (noteServedAs, reportServedAnother), never as its own.
+	var schemaMatched []*models.Mock
+	var err error
 	idVaried := false
-	if len(schemaMatched) == 0 && autoURLDynamic {
-		pass2 := rd.pass1
-		if rd.pass2 != nil {
-			pass2, err = rd.pass2()
+	if !rd.absentFallbackOnly {
+		// Pass 1: exact URL + configured url-noise only. Deterministic and
+		// genuinely-distinct calls match here and are never relaxed.
+		schemaMatched, err = h.SchemaMatch(ctx, input, rd.pass1, headerNoise, urlNoise, false)
+		if err != nil {
+			return false, nil, nil, false, err
+		}
+		// Pass 2 (zero-config DEFAULT): only when nothing matched the URL exactly
+		// or under url-noise, retry allowing auto-detected dynamic id segments
+		// (numeric/uuid/hex/long token) to vary — so a non-deterministic path id
+		// doesn't 502 with no config. Disable via OutgoingOptions.DisableAutoURLDynamic.
+		// A recording this pass finds is of another path: the call is
+		// served with it, and reported as answered with another call's
+		// recording (noteServedAs, reportServedAnother), never as its own.
+		if len(schemaMatched) == 0 && autoURLDynamic {
+			pass2 := rd.pass1
+			if rd.pass2 != nil {
+				pass2, err = rd.pass2()
+				if err != nil {
+					return false, nil, nil, false, err
+				}
+			}
+			schemaMatched, err = h.SchemaMatch(ctx, input, pass2, headerNoise, urlNoise, true)
 			if err != nil {
 				return false, nil, nil, false, err
 			}
+			if len(schemaMatched) > 0 {
+				idVaried = true
+				if ce := h.Logger.Check(zap.DebugLevel, "http url: matched via auto-detected dynamic path segment(s) after no exact/url-noise match"); ce != nil {
+					ce.Write(zap.Int("candidates", len(schemaMatched)))
+				}
+			}
 		}
-		schemaMatched, err = h.SchemaMatch(ctx, input, pass2, headerNoise, urlNoise, true)
+	}
+
+	// Pass 3 (Pass-1 guarded absent-header-key fallback, OFF by default):
+	// runs ONLY when explicitly requested via absentFallbackOnly (from
+	// decodeHTTP after every strict pass, tryReadThrough, and open-at-stop
+	// missed with zero strict schema survivors), KEPLOY_PROVEN is off, and the
+	// open test opted into TolerateAbsentHeaderKeys. Re-runs SchemaMatch with
+	// absent non-protected, non-discriminator header keys excused over ONLY
+	// the per-test pool plus explicitly named Mapping.Worker/Startup mocks
+	// (never autoURLDynamic, never fuzzy Levenshtein-body selection).
+	headerTolerated := false
+	var toleratedKeys []string
+	if rd.absentFallbackOnly && !provenswitch.On() && integrations.TolerateAbsentHeaderKeysFor(mockDb) {
+		schemaMatched, toleratedKeys, err = h.schemaMatchTolerateAbsentHeaders(ctx, input, rd.pass1, own, mockDb, headerNoise, urlNoise)
 		if err != nil {
 			return false, nil, nil, false, err
 		}
 		if len(schemaMatched) > 0 {
-			idVaried = true
-			if ce := h.Logger.Check(zap.DebugLevel, "http url: matched via auto-detected dynamic path segment(s) after no exact/url-noise match"); ce != nil {
-				ce.Write(zap.Int("candidates", len(schemaMatched)))
-			}
+			headerTolerated = true
 		}
 	}
 
@@ -1988,21 +2082,33 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 	})
 	if ok {
-		// Stateful dependency: when several recorded responses share this
-		// exact request (a counter, a created-then-read row), serve them in
-		// record order via a per-request cursor instead of always the first,
-		// then saturate on the last. No-op for a single recording.
-		bestMatch, commitCursor, answered := h.cursorPick(bestMatch, schemaMatched, own, mockDb, statefulMocks)
-		if answered != nil {
-			return rd.miss(&matchDiag{phase: models.MatchPhaseExhausted, schemaMatched: schemaMatched, answered: answered})
+		var commitCursor func()
+		if !headerTolerated {
+			// Stateful dependency: when several recorded responses share this
+			// exact request (a counter, a created-then-read row), serve them in
+			// record order via a per-request cursor instead of always the first,
+			// then saturate on the last. No-op for a single recording.
+			var answered *answeredSequence
+			bestMatch, commitCursor, answered = h.cursorPick(bestMatch, schemaMatched, own, mockDb, statefulMocks)
+			if answered != nil {
+				return rd.miss(&matchDiag{phase: models.MatchPhaseExhausted, schemaMatched: schemaMatched, answered: answered})
+			}
+		} else if own != nil && !own(bestMatch) {
+			bestMatch, commitCursor = h.cursorPickSessionOnly(bestMatch, schemaMatched, own, mockDb, statefulMocks)
 		}
 		if ce := h.Logger.Check(zap.DebugLevel, "exact body match found"); ce != nil {
 			ce.Write(zap.String("mock name", bestMatch.Name))
 		}
 		// Exact (byte-equal) body — nothing drifted, so no noise to detect.
 		// A per-test recording served here is kept for its test's
-		// byte-identical repeats (updateMock).
-		served, claimed, err := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), bestMatch, mockDb, nil, nil)
+		// byte-identical repeats (updateMock), except in the Pass-1 guarded
+		// absent-header fallback tier where record-order consume-on-serve
+		// applies strictly.
+		claimCtx := ctx
+		if !headerTolerated {
+			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		}
+		served, claimed, err := h.claim(claimCtx, bestMatch, mockDb, nil, nil)
 		if err != nil {
 			return false, nil, nil, false, err
 		}
@@ -2010,6 +2116,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			return false, nil, nil, true, nil
 		}
 		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestMatch, input, toleratedKeys)
+		}
 		// Advance the cursor only now the response is actually served, so a
 		// failed claim + retry does not skip a recorded response.
 		if commitCursor != nil {
@@ -2047,6 +2156,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			return false, nil, nil, true, nil
 		}
 		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestC, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestC, input, toleratedKeys)
+		}
 		noteServedAs(how, idVaried, false)
 		return true, served, nil, false, nil
 	}
@@ -2085,9 +2197,12 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if ce := h.Logger.Check(zap.DebugLevel, "body match found"); ce != nil {
 				ce.Write(zap.String("mock name", bodyMatched[0].Name))
 			}
-			detected, _ := noiseEngine.Detect(bodyMatched[0], input.body, userBodyNoise)
-			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise) {
-				detected = nil
+			var detected map[string][]string
+			if !headerTolerated {
+				detected, _ = noiseEngine.Detect(bodyMatched[0], input.body, userBodyNoise)
+				if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise) {
+					detected = nil
+				}
 			}
 			served, claimed, err := h.claim(ctx, bodyMatched[0], mockDb, detected, nil)
 			if err != nil {
@@ -2097,6 +2212,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				return false, nil, nil, true, nil
 			}
 			recordServedAbsentExcusedForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise, false)
+			if headerTolerated {
+				recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bodyMatched[0], input, toleratedKeys)
+			}
 			// The one recording whose body keys the call's holds is
 			// another call's where a field only one of the two
 			// bodies holds is outside noise (noteFieldsOnOneSide).
@@ -2139,6 +2257,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	if isMatched {
 		bestMatch = sameCall[0]
 	} else {
+		// Pass-1 guarded absent-header fallback never reaches fuzzy
+		// Levenshtein-body selection.
+		if headerTolerated {
+			return rd.miss(&matchDiag{phase: models.MatchPhaseBody, schemaMatched: shortListed})
+		}
 		h.Logger.Debug("Performing fuzzy match for req buffer")
 		isMatched, bestMatch, err = h.performFuzzyMatch(ctx, shortListed, input.body)
 		if err != nil {
@@ -2149,9 +2272,12 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if ce := h.Logger.Check(zap.DebugLevel, "fuzzy match found a matching mock"); ce != nil {
 			ce.Write(zap.String("mock name", bestMatch.Name))
 		}
-		detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
-		if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
-			detected = nil
+		var detected map[string][]string
+		if !headerTolerated {
+			detected, _ = noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+				detected = nil
+			}
 		}
 		served, claimed, err := h.claim(ctx, bestMatch, mockDb, detected, nil)
 		if err != nil {
@@ -2161,6 +2287,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			return false, nil, nil, true, nil
 		}
 		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+		if headerTolerated {
+			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestMatch, input, toleratedKeys)
+		}
 		// The closest of several recordings, none of which is the
 		// call's outside noise (sameCall), is a guess between calls: it is
 		// another call's recording, and the report names the body
@@ -2244,6 +2373,30 @@ func (h *HTTP) cursorPick(bestMatch *models.Mock, schemaMatched []*models.Mock, 
 	}
 	n := len(group)
 	return group[idx], func() { cs.AdvanceMockCursor(key, idx, n) }, nil
+}
+
+// cursorPickSessionOnly advances a stateful explicit Mapping.Worker /
+// Mapping.Startup session survivor through its own schema-matched survivor
+// group via MockCursor without consulting SequenceView (so non-worker session
+// recordings are never admitted during the Pass-1 absent-header fallback).
+func (h *HTTP) cursorPickSessionOnly(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool) (*models.Mock, func()) {
+	if !statefulMocks || bestMatch == nil || bestMatch.Spec.HTTPReq == nil || bestMatch.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+		return bestMatch, nil
+	}
+	cs, ok := mockDb.(integrations.MockCursor)
+	if !ok {
+		return bestMatch, nil
+	}
+	group, key, _ := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	if len(group) <= 1 {
+		return bestMatch, nil
+	}
+	idx := cs.MockCursorIndex(key, len(group))
+	if idx < 0 || idx >= len(group) {
+		return bestMatch, nil
+	}
+	n := len(group)
+	return group[idx], func() { cs.AdvanceMockCursor(key, idx, n) }
 }
 
 // resolveGiantStrictCursor resolves stateful ConsumeCursorSaturate cursoring on
@@ -3469,6 +3622,201 @@ func (h *HTTP) headersContainKeysWithAbsentCtx(ctx context.Context, expected map
 		}
 	}
 	return true, excusals
+}
+
+// headersContainKeysToleratingAbsentCtx evaluates expected recorded header keys
+// against actual for the Pass-1 guarded absent-header-key fallback tier.
+// Absent non-ignored keys not already excused by Rule 1, envrewrite, the
+// per-test list, or the requestheader bucket are tolerated ONLY when Rule 1 did
+// not refuse them, envrewrite does not recognise them, and they are neither
+// protected nor presence discriminators (models.IsPass1AbsentHeaderDenied).
+func (h *HTTP) headersContainKeysToleratingAbsentCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise, host string) (bool, []string) {
+	actualKeys := make(map[string]struct{}, len(actual))
+	for k := range actual {
+		actualKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var tolerated []string
+	var seen map[string]struct{}
+	for k, recVal := range expected {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, ok := actualKeys[lk]; ok {
+			continue
+		}
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, recVal)
+		}
+		if verdict == integrations.AbsentVerdictExcused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, recVal, "", true, false, mockMeta); excused {
+			continue
+		}
+		if verdict == integrations.AbsentVerdictRefused || envrewrite.RecognizesOutgoingHeader(ctx, k, recVal, mockMeta) {
+			return false, nil
+		}
+		if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, host) {
+			continue
+		}
+		if models.IsPass1AbsentHeaderDenied(lk) {
+			return false, nil
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[lk]; !dup {
+			seen[lk] = struct{}{}
+			tolerated = append(tolerated, lk)
+		}
+	}
+	if len(tolerated) > 1 {
+		slices.Sort(tolerated)
+	}
+	return true, tolerated
+}
+
+func sortMocksByRecordOrder(mocks []*models.Mock) {
+	if len(mocks) <= 1 {
+		return
+	}
+	slices.SortStableFunc(mocks, func(a, b *models.Mock) int {
+		at, bt := a.Spec.ReqTimestampMock, b.Spec.ReqTimestampMock
+		aZero, bZero := at.IsZero(), bt.IsZero()
+		if aZero && bZero {
+			return 0
+		}
+		if aZero {
+			return 1
+		}
+		if bZero {
+			return -1
+		}
+		return at.Compare(bt)
+	})
+}
+
+// schemaMatchTolerateAbsentHeaders executes the Pass-1 guarded absent-header-key
+// fallback tier after strict SchemaMatch left zero survivors.
+//
+// Candidates are restricted strictly to OSS's existing per-test pool
+// (own(m) && LifetimePerTest) plus mocks explicitly listed in Mapping.Worker /
+// Mapping.Startup (never unnamed lifetime-less session/connection mocks).
+// Matching never combines with autoURLDynamic (autoDynamic=false), refuses
+// whenever multiple survivors require different absent-key sets, and returns
+// survivors in record order (never wall-clock distance).
+func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req, candidates []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) ([]*models.Mock, []string, error) {
+	if provenswitch.On() || len(candidates) == 0 {
+		return nil, nil, nil
+	}
+	tolerator, ok := mockDb.(integrations.Pass1AbsentTolerator)
+	if !ok || !tolerator.TolerateAbsentHeaderKeys() {
+		return nil, nil, nil
+	}
+
+	reqQuery := input.url.Query()
+	inputCTValues := input.header.Values("Content-Type")
+	var inputMediaTypes []string
+	inputMediaTypesRead := false
+
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	host := liveHost(input)
+	method := models.Method(input.method)
+
+	var perTestSurvivors []*models.Mock
+	var workerStartupSurvivors []*models.Mock
+	var sharedTolerated []string
+
+	for _, mock := range candidates {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if mock == nil || mock.Spec.HTTPReq == nil {
+			continue
+		}
+		isPerTest := own != nil && own(mock) && mock.TestModeInfo.Lifetime == models.LifetimePerTest
+		isWorkerStartup := !isPerTest && tolerator.IsExplicitWorkerOrStartup(mock.Name)
+		if !isPerTest && !isWorkerStartup {
+			continue
+		}
+		if mock.Spec.HTTPReq.Method != method {
+			continue
+		}
+		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, false) {
+			continue
+		}
+		mockCT := mock.Spec.HTTPReq.Header["Content-Type"]
+		if len(inputCTValues) > 0 && mockCT != "" {
+			mockMediaTypes := parseMediaTypes(mockCT)
+			if !inputMediaTypesRead {
+				inputMediaTypes = parseMediaTypes(strings.Join(inputCTValues, ","))
+				inputMediaTypesRead = true
+			}
+			if mediaTypesRefused(mockMediaTypes, inputMediaTypes) {
+				continue
+			}
+		}
+		if !expectContinueRefusedOnly(ctx) && !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
+			continue
+		}
+		absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+		hdrOK, tolerated := h.headersContainKeysToleratingAbsentCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentVerdict, absentNames, absentBucket, host)
+		if !hdrOK || len(tolerated) == 0 {
+			continue
+		}
+		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, false) {
+			continue
+		}
+		if sharedTolerated == nil {
+			sharedTolerated = tolerated
+		} else if !slices.Equal(sharedTolerated, tolerated) {
+			return nil, nil, nil
+		}
+		if isPerTest {
+			perTestSurvivors = append(perTestSurvivors, mock)
+		} else {
+			workerStartupSurvivors = append(workerStartupSurvivors, mock)
+		}
+	}
+
+	if len(perTestSurvivors) == 0 && len(workerStartupSurvivors) == 0 {
+		return nil, nil, nil
+	}
+	sortMocksByRecordOrder(perTestSurvivors)
+	sortMocksByRecordOrder(workerStartupSurvivors)
+	out := make([]*models.Mock, 0, len(perTestSurvivors)+len(workerStartupSurvivors))
+	out = append(out, perTestSurvivors...)
+	out = append(out, workerStartupSurvivors...)
+	return out, sharedTolerated, nil
+}
+
+func recordPass1ToleratedAbsentHeaders(ctx context.Context, how *servedAs, mockDb integrations.MockMemDb, mock *models.Mock, input *req, toleratedKeys []string) {
+	if len(toleratedKeys) == 0 || mock == nil {
+		return
+	}
+	host := liveHost(input)
+	entries := make([]models.ExcusedAbsentHeader, len(toleratedKeys))
+	for i, k := range toleratedKeys {
+		entries[i] = models.ExcusedAbsentHeader{
+			Name:   k,
+			Source: models.ExcusedAbsentHeaderSourcePass1Tolerated,
+			Host:   host,
+		}
+	}
+	integrations.RecordExcusedAbsentHeaderNames(mockDb, mock, entries)
+	if how != nil {
+		how.toleratedAbsentKeys = toleratedKeys
+	} else {
+		reportHeaderAbsentTolerated(ctx, input, mock, toleratedKeys, integrations.CallRound{})
+	}
 }
 
 // hasExcusedAbsentHeaderNamesForHTTP reports whether serving mock for input

@@ -561,3 +561,107 @@ func TestMockFilterParamsValidateShapeAndDropProtected(t *testing.T) {
 		}
 	}
 }
+
+func TestPresenceDiscriminatorDenyListAndTolerateFlag(t *testing.T) {
+	denied := []string{
+		"",
+		"   ",
+		"prefer",
+		"Prefer",
+		"api-version",
+		"api_version",
+		"API-Version",
+		"x-api-version",
+		"X-Api-Version",
+		"x-ms-continuation",
+		"X-MS-Continuation",
+		"x-tenant-id",
+		"tenant_id",
+		"X-Tenant-ID",
+		"x-http-method-override",
+		"X-HTTP-Method-Override",
+		"foo-continuation",
+		"x-custom-continuation",
+		"continuation",
+		"x-continuation-key",
+		"x-tenant-foo",
+		"x-tenant",
+		"my-tenant-bar",
+		"tenant-id",
+		"tenantid",
+		"tenant",
+	}
+	// With no policy registered, IsPass1AbsentHeaderDenied refuses every header
+	// name fail-closed (even ordinary telemetry headers).
+	RegisterAbsentHeaderNamePolicy(nil)
+	t.Cleanup(func() { RegisterAbsentHeaderNamePolicy(nil) })
+	for _, h := range []string{"x-apm-span", "X-Datadog-Origin", "x-vendor-trace", "x-custom-telemetry"} {
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) with nil policy = false, want true", h)
+		}
+	}
+
+	// Register a selective policy; presence discriminators and policy-denied
+	// headers (including X-Access-Key) must still be denied while policy-allowed
+	// non-discriminator headers are tolerated.
+	RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
+		return !IsProtectedHeader(name) && name != "x-access-key"
+	})
+
+	for _, h := range denied {
+		if !IsPresenceDiscriminatorHeader(h) {
+			t.Errorf("IsPresenceDiscriminatorHeader(%q) = false, want true", h)
+		}
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = false, want true", h)
+		}
+	}
+
+	disallowed := []string{
+		"Authorization",
+		"Cookie",
+		"X-Api-Key",
+		"X-Access-Key",
+		"keploy-test-id",
+		"x-amz-date",
+		"grpc-status",
+		"grpc-trace-bin",
+		":authority",
+		"X-Hmac-Sha256",
+		"X-Shopify-Hmac-Sha256",
+		"Hmac",
+	}
+	for _, h := range disallowed {
+		if !IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = false, want true for disallowed header", h)
+		}
+	}
+
+	allowed := []string{
+		"x-apm-span",
+		"X-Datadog-Origin",
+		"x-vendor-trace",
+		"x-custom-telemetry",
+	}
+	for _, h := range allowed {
+		if IsPresenceDiscriminatorHeader(h) {
+			t.Errorf("IsPresenceDiscriminatorHeader(%q) = true, want false", h)
+		}
+		if IsPass1AbsentHeaderDenied(h) {
+			t.Errorf("IsPass1AbsentHeaderDenied(%q) = true, want false", h)
+		}
+	}
+
+	if (MockFilterParams{}).HasAbsentAgentHeaders() {
+		t.Fatal("zero MockFilterParams must have HasAbsentAgentHeaders() == false")
+	}
+	if !(MockFilterParams{TolerateAbsentHeaderKeys: true}).HasAbsentAgentHeaders() {
+		t.Fatal("MockFilterParams{TolerateAbsentHeaderKeys: true} must have HasAbsentAgentHeaders() == true")
+	}
+	if AnsweredAsAnother(AnswerHeaderAbsentTolerated) {
+		t.Fatalf("AnsweredAsAnother(%q) = true, want false", AnswerHeaderAbsentTolerated)
+	}
+	if (UnmatchedCall{Protocol: "HTTP", Answer: AnswerHeaderAbsentTolerated}).CountsAgainstTest() {
+		t.Fatalf("AnswerHeaderAbsentTolerated must not count against its test")
+	}
+}

@@ -4438,11 +4438,15 @@ type TestCaseFilterSender interface {
 }
 
 // FilterAck reports per-call response acknowledgements from an agent's
-// /updatemockparams response headers.
+// /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
+// flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
+// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// tolerance off).
 type FilterAck struct {
-	TestRequestRead         bool
-	AbsentPropagatedApplied bool
-	AbsentHeaderNames       bool
+	TestRequestRead          bool
+	AbsentPropagatedApplied  bool
+	AbsentHeaderNames        bool
+	TolerateAbsentHeaderKeys bool
 }
 
 // FilterAckSender is an optional extension of the instrumentation a replay

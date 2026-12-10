@@ -248,10 +248,20 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
+// fail-closed false so dry matching on answeredOnly never enters the Pass-1
+// lenient absent-header-key fallback tier.
+func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator as
+// fail-closed false on answeredOnly.
+func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
+
 var (
 	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
 	_ integrations.AbsentNamesMatcher      = answeredOnly{}
+	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

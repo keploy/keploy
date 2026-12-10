@@ -1493,6 +1493,26 @@ func (h *heldScope) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []m
 	h.MockManager.RecordExcusedAbsentHeaderNames(mk, excusals)
 }
 
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) TolerateAbsentHeaderKeys() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.TolerateAbsentHeaderKeys()
+}
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.IsExplicitWorkerOrStartup(name)
+}
+
+var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
+
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
 }

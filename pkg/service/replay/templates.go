@@ -763,14 +763,15 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 // agent-header excusal rules (both modes), and, in record's full round, its
 // request itself (testRequestOf), which the agent's learn step reads.
 type testOpening struct {
-	testID             string
-	vars               []models.VariableBinding
-	request            *models.TestRequest
-	absentPropagated   map[string]string
-	absentHopMinted    map[string]string
-	absentMintedKeys   []string
-	excusedAbsentNames []string
-	absentReasons      map[string]AbsentHeaderReason
+	testID                   string
+	vars                     []models.VariableBinding
+	request                  *models.TestRequest
+	absentPropagated         map[string]string
+	absentHopMinted          map[string]string
+	absentMintedKeys         []string
+	excusedAbsentNames       []string
+	tolerateAbsentHeaderKeys bool
+	absentReasons            map[string]AbsentHeaderReason
 }
 
 // openingOf is tc's opening for testSetID. Under the proven switch (outside
@@ -790,6 +791,9 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			o.absentHopMinted = ah.HopMinted
 			o.absentMintedKeys = ah.MintedKeys
 			o.excusedAbsentNames = ah.ExcusedAbsentHeaderNames
+			if !provenswitch.On() {
+				o.tolerateAbsentHeaderKeys = ah.TolerateAbsentHeaderKeys
+			}
 			o.absentReasons = ah.Reasons
 			r.absentExcused.recordReasons(ah.Reasons)
 		} else if prov, ok := r.hookImpl.(OpeningAbsentPropagatedHeadersProvider); ok {

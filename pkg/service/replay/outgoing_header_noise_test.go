@@ -313,6 +313,81 @@ func TestDrainExcusedAbsentHeaderNamesForTest_SkipsDefaultPathAndDrainsActivePat
 			t.Fatalf("unsupported agent made %d drain calls (got %+v), want 0", instr.calls, got)
 		}
 	})
+
+	t.Run("tolerate_absent_header_keys_drains", func(t *testing.T) {
+		pass1Want := []models.ExcusedAbsentHeader{{Name: "x-apm-span", Source: models.ExcusedAbsentHeaderSourcePass1Tolerated, Host: "api.local"}}
+		instr := &countingExcusedNamesInstr{entries: pass1Want}
+		r := &Replayer{logger: zap.NewNop(), config: config.New(), instrumentation: instr, instrument: true}
+		got := r.drainExcusedAbsentHeaderNamesForTest(context.Background(), "ts-0", "test-1", testOpening{testID: "test-1", tolerateAbsentHeaderKeys: true})
+		if instr.calls != 1 || !slices.Equal(got, pass1Want) {
+			t.Fatalf("tolerateAbsentHeaderKeys path calls=%d got=%+v, want calls=1 entries=%+v", instr.calls, got, pass1Want)
+		}
+	})
+}
+
+type stubTolerateOpeningHook struct {
+	TestHooks
+	tolerate bool
+}
+
+func (s stubTolerateOpeningHook) AbsentAgentHeaders(_ string, _ *models.TestCase) OpeningAbsentHeaders {
+	return OpeningAbsentHeaders{
+		TolerateAbsentHeaderKeys: s.tolerate,
+	}
+}
+
+func TestOpeningAbsentHeaders_TolerateAbsentHeaderKeys_ThreadingAndAck(t *testing.T) {
+	tc := &models.TestCase{Name: "test-1", Kind: models.HTTP}
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+
+			// Default CLI (no provider): TolerateAbsentHeaderKeys is always false.
+			rDefault := &Replayer{logger: zap.NewNop(), config: config.New()}
+			if open := rDefault.openingOf(nil, "ts-0", tc); open.tolerateAbsentHeaderKeys {
+				t.Fatal("OSS CLI default (no provider) must NEVER set tolerateAbsentHeaderKeys")
+			}
+
+			// Provider returning TolerateAbsentHeaderKeys:true -> forwarded ONLY when KEPLOY_PROVEN="".
+			rProv := &Replayer{logger: zap.NewNop(), config: config.New(), hookImpl: stubTolerateOpeningHook{tolerate: true}}
+			open := rProv.openingOf(nil, "ts-0", tc)
+			if proven == "" {
+				if !open.tolerateAbsentHeaderKeys {
+					t.Fatal("non-proven openingOf did not forward TolerateAbsentHeaderKeys from provider")
+				}
+			} else if open.tolerateAbsentHeaderKeys {
+				t.Fatal("KEPLOY_PROVEN=1 openingOf MUST NEVER forward TolerateAbsentHeaderKeys")
+			}
+		})
+	}
+
+	// SendFilterWithAck reads X-Keploy-Tolerate-Absent-Header-Keys: v1.
+	t.Run("filter_ack_header", func(t *testing.T) {
+		for _, sendHdr := range []bool{true, false} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
+				if sendHdr {
+					w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg := config.New()
+			cfg.Agent.AgentURI = srv.URL + "/agent"
+			client := agenthttp.New(zap.NewNop(), nil, cfg)
+			ack, err := client.SendFilterWithAck(context.Background(), models.MockFilterParams{AfterTime: models.BaseTime})
+			if err != nil {
+				t.Fatalf("SendFilterWithAck: %v", err)
+			}
+			if ack.TolerateAbsentHeaderKeys != sendHdr {
+				t.Fatalf("sendHdr=%v: FilterAck.TolerateAbsentHeaderKeys=%v, want %v", sendHdr, ack.TolerateAbsentHeaderKeys, sendHdr)
+			}
+		}
+	})
 }
 
 // TestSendFilter_DropsProtectedExcusedAbsentHeaderNamesWithWarn verifies that

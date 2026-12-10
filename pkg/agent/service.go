@@ -1076,6 +1076,24 @@ type AbsentHeaderNamesSetter interface {
 	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
 }
 
+// AbsentHeaderKeysToleratorSetter is the optional extension implemented by
+// proxies whose mock manager atomically installs the open test's absent-header
+// rules together with TolerateAbsentHeaderKeys (the Pass-1 guarded absent-key
+// fallback tier). Kept separate from AbsentHeaderNamesSetter so existing
+// proxies keep compiling without immediate changes.
+type AbsentHeaderKeysToleratorSetter interface {
+	SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool)
+}
+
+// ExplicitWorkerStartupSetter is the optional extension implemented by proxies
+// whose mock manager records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on staging so the Pass-1 guarded
+// absent-header fallback tier can admit them while excluding unnamed
+// lifetime-less session mocks.
+type ExplicitWorkerStartupSetter interface {
+	SetExplicitWorkerStartupMocks(names []string)
+}
+
 // ExcusedAbsentHeaderNamesReader is the optional extension implemented by
 // proxies whose mock manager records per-test-ID absent-header-name excusals
 // (from the per-test list or the requestheader bucket) at excusal time.
