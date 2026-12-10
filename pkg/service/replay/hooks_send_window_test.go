@@ -588,6 +588,10 @@ func TestHooksSimulateRequest_BeforeRequestWriteErrorAbortsWithoutSending(t *tes
 	}
 }
 
+type noRealSimTestInst struct {
+	Instrumentation
+}
+
 func TestHooks_BeforeSimulateRealAgentErrorIsSendAborted(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	addr := testnet.RefusedAddr(t, "tcp")
@@ -649,4 +653,44 @@ func TestHooks_BeforeSimulateRealAgentErrorIsSendAborted(t *testing.T) {
 			require.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
 		})
 	}
+
+	t.Run("no_real_simulator", func(t *testing.T) {
+		var appHits atomic.Int32
+		appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			appHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer appSrv.Close()
+
+		cfg := config.New()
+		cfg.Test.BasePath = appSrv.URL
+		cfg.Test.APITimeout = 5
+		h := newHooks(zap.NewNop(), cfg, noRealSimTestInst{}, true)
+
+		tc := &models.TestCase{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    "mock-real-unsupported-client",
+			Real:    []string{"upstream.example"},
+			HTTPReq: models.HTTPReq{
+				Method:     models.Method("GET"),
+				URL:        appSrv.URL + "/check",
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				Timestamp:  time.Date(2026, 12, 8, 16, 10, 21, 0, time.UTC),
+			},
+		}
+		_, err := h.SimulateRequest(context.Background(), tc, "test-set-0")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cannot put it on the real clock")
+		require.True(t, pkg.IsSendAborted(err), "missing realSimulator error must wrap in *pkg.SendAbortedError")
+		require.True(t, pkg.IsAppNoAnswer(err), "missing realSimulator abort must count as IsAppNoAnswer")
+		require.False(t, pkg.IsAppConnectionError(err))
+		require.False(t, pkg.IsTransportConnReset(err))
+		require.Equal(t, int32(0), appHits.Load(), "aborted mock.real request must never reach app")
+
+		res := failedWith(tc, err)
+		require.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
+		require.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
+	})
 }

@@ -111,17 +111,17 @@ func TestCreateFailedTestResultLabelsSendAbortedAsInternalFailure(t *testing.T) 
 			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
 			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
 			assert.NotContains(t, res.FailureInfo.Category, models.AppConnectionError)
-			assert.True(t, anyAppConnectionError([]models.TestResult{passedResult("ok"), *res}),
-				"send-aborted INTERNAL_FAILURE must hold whole-set mock pruning")
+			assert.False(t, anyAppConnectionError([]models.TestResult{passedResult("ok"), *res}),
+				"send-aborted INTERNAL_FAILURE must not be classified as app_unreachable")
 			prune, reason := shouldPrune(true, true, pruneRun{
 				allTestsGotAVerdict: true,
 				resultsComplete:     true,
 				success:             1,
 				failure:             1,
-				appUnreachable:      anyAppConnectionError([]models.TestResult{passedResult("ok"), *res}),
+				sendAborted:         true,
 			})
 			assert.False(t, prune)
-			assert.Equal(t, "app_unreachable", reason)
+			assert.Equal(t, "send_aborted", reason)
 		}
 	}
 }
@@ -156,6 +156,11 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 				h.mappings.onDisk = nil
 				h.replayer.config.Test.PreserveFailedMocks = false
 				h.replayer.config.Test.RemoveUnusedMocks = true
+				h.replayer.instrumentation = sayingInstr{
+					prInstr: h.instr,
+					said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+					ok:      true,
+				}
 				core, logs := observer.New(zap.InfoLevel)
 				h.replayer.logger = zap.New(core)
 				hooks := h.replayer.hookImpl.(prHooks)
@@ -176,8 +181,12 @@ func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
 				assert.Equal(t, 0, inserts,
 					"mappings.yaml must not be created from a run that hit a send abort")
 				if proven == "" {
-					assert.NotEmpty(t, logs.FilterMessageSnippet("skipping mock pruning").All(),
-						"expected skipping mock pruning log on send-aborted run")
+					skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
+					if assert.NotEmpty(t, skipEntries,
+						"expected skipping mock pruning log on send-aborted run") {
+						assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
+							"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
+					}
 					assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
 						"expected not writing mappings.yaml hold log when mappings.yaml is absent")
 				}

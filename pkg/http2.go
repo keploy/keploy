@@ -1265,7 +1265,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		err := cfg.OnGotConn(ctx)
 		resume()
 		if err != nil {
-			return nil, wrapSendAborted(err)
+			return nil, WrapSendAborted(err)
 		}
 	}
 

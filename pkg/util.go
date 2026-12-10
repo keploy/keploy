@@ -1340,10 +1340,6 @@ func WrapSendAborted(err error) error {
 	return &SendAbortedError{Err: err}
 }
 
-func wrapSendAborted(err error) error {
-	return WrapSendAborted(err)
-}
-
 // withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
 // goroutine right before the request is written to the connection, plus a
 // cancel func and a getter for any abort error returned by onGotConn. Any time
@@ -1366,7 +1362,7 @@ func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*h
 		GotConn: func(info httptrace.GotConnInfo) {
 			defer holdAnswerStall(simCtx)()
 			if err := onGotConn(simCtx); err != nil {
-				sae := wrapSendAborted(err)
+				sae := WrapSendAborted(err)
 				mu.Lock()
 				if abortErr == nil {
 					abortErr = sae
@@ -1643,13 +1639,16 @@ func IsAppConnectionError(err error) bool {
 // IsAppNoAnswer reports whether err says a test request got no complete
 // answer: none came in time (isTimedOut), the request was cancelled (a stop:
 // context.Canceled), or the connection closed part-way through the answer
-// (isAnswerCutShort). grpc-go turns the end of a call's
+// (isAnswerCutShort), or a pre-send hook aborted the request before bytes
+// reached the app (IsSendAborted). grpc-go turns the end of a call's
 // context into a status and keeps no cause, so a gRPC call's is its code
 // (isGRPCNoAnswer). This is replay's no-answer mark, and replay asks only this
-// to set it. It holds off a new mappings.yaml. The mocks prune runs past it,
-// keeping each marked test's own mocks, unless a cancel ended the request
-// (IsNoAnswerCanceled) or those mocks could not be read: then it holds the
-// whole set.
+// to set it. It holds off a new mappings.yaml. For ordinary app timeouts and
+// cut-short answers, the mocks prune runs past it, keeping each marked test's
+// own mocks, unless a cancel ended the request (IsNoAnswerCanceled) or those
+// mocks could not be read: then it holds the whole set. A pre-send abort
+// (IsSendAborted) holds the whole set via its own prune refusal reason
+// (send_aborted).
 //
 // It is not APP_CONNECTION_ERROR: a stop's cancel is not the app being down.
 // An answer that came back whole but does not decode (answerDoesNotDecode) is
