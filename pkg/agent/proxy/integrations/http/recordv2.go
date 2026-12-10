@@ -1516,7 +1516,9 @@ func openAtStopResTimestamp(reqTs, lastResTs, stopAt time.Time) time.Time {
 // known to have been ended by the recording's stop or the application's exit
 // (streamEndedByStop), together with the capture-time instant at which
 // openAtStopAfterHead judges the upstream's quiet. When NoteStop recorded a
-// stop instant, that instant is used; when the client's end was EndAtExit or
+// stop instant, that instant is used; otherwise any producer-noted stop
+// instant (Session.StopBegunInstant, such as during a DaemonSet stop drain
+// before NoteStop fires) is used; when the client's end was EndAtExit or
 // EndAtStop with no earlier NoteStop instant (for example, an application that
 // exited on its own before NotifyGracefulShutdown), the capture instant of the
 // client's end (Session.ClientEndAt) is used — never the parser's wall clock.
@@ -1526,7 +1528,7 @@ func streamEndedStopAt(sess *supervisor.Session) (time.Time, bool) {
 	}
 	stopAt, hasStop := sess.RecordingStopAt()
 	if !hasStop {
-		stopAt = time.Time{}
+		stopAt, _ = sess.StopBegunInstant()
 	}
 	switch sess.ClientEndNoFault() {
 	case supervisor.EndAtStop, supervisor.EndAtExit:
