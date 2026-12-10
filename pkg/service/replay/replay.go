@@ -10490,7 +10490,16 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 	// TestResult.FailureInfo) triage it as infra rather than a STATUS_CODE_CHANGED
 	// regression. Raw StatusCode stays 0. The error is classified, not its text:
 	// the reset re-send and the unreachable-port check read the same error.
-	if pkg.IsAppTimeout(err) {
+	if pkg.IsSendAborted(err) {
+		// The request was aborted before any bytes were sent (for example, an
+		// agent-side pre-send hook failure): categorize as INTERNAL_FAILURE
+		// rather than APP_CONNECTION_ERROR, APP_TIMEOUT, or a synthetic
+		// STATUS_CODE_CHANGED regression.
+		testCaseResult.FailureInfo.Category = []models.FailureCategory{models.InternalFailure}
+		if result != nil {
+			testCaseResult.Result.FailureInfo.Category = []models.FailureCategory{models.InternalFailure}
+		}
+	} else if pkg.IsAppTimeout(err) {
 		// The app did not answer within test.apiTimeout: categorize the
 		// failure as APP_TIMEOUT rather than synthetic STATUS_CODE_CHANGED or
 		// SCHEMA_BROKEN content regressions from the status_code=0 stand-in.

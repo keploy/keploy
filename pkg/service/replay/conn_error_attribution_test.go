@@ -4,7 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,6 +76,40 @@ func TestCreateFailedTestResultLabelsAnAppConnectionErrorByTheError(t *testing.T
 				assert.Equal(t, tt.err.Error(), res.Res.Body, "the error's text stands in for the response")
 			}
 		})
+	}
+}
+
+func TestCreateFailedTestResultLabelsSendAbortedAsInternalFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	addr := ln.Addr().String()
+	assert.NoError(t, ln.Close())
+	c := &http.Client{Timeout: 2 * time.Second}
+	_, err1 := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))
+	assert.Error(t, err1)
+	_, err2 := c.Post("http://"+addr+"/agent/clock/reanchor-disarm", "application/json", strings.NewReader("{}"))
+	assert.Error(t, err2)
+	agentRefused := &pkg.SendAbortedError{
+		Err: fmt.Errorf("agent time-freeze re-anchor failed (%w) and disarm fence failed: %w",
+			fmt.Errorf("keploy's agent did not answer %s: %w", "/hooks/before-simulate", err1),
+			fmt.Errorf("disarm clock reanchor with agent: %w", err2)),
+	}
+	agentReset := &pkg.SendAbortedError{
+		Err: fmt.Errorf("agent time-freeze re-anchor failed (%w)", syscall.ECONNRESET),
+	}
+
+	httpTC := &models.TestCase{Name: "post-abort-1", Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{Method: "POST", URL: "http://localhost:8097/echo"}}
+	grpcTC := &models.TestCase{Name: "grpc-abort-1", Kind: models.GRPC_EXPORT}
+
+	for _, tc := range []*models.TestCase{httpTC, grpcTC} {
+		for _, abortErr := range []error{agentRefused, agentReset} {
+			assert.False(t, pkg.IsAppConnectionError(abortErr))
+			assert.False(t, pkg.IsTransportConnReset(abortErr))
+			res := failedWith(tc, abortErr)
+			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
+			assert.NotContains(t, res.FailureInfo.Category, models.AppConnectionError)
+		}
 	}
 }
 

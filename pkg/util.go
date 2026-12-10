@@ -1290,13 +1290,60 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 	}))
 }
 
+// SendAbortedError reports that a test request was aborted before any request
+// bytes were sent to the application because OnGotConn returned an error (for
+// example, an agent-side pre-send hook failure).
+//
+// App-side error classifiers (isPreResponseConnRefused, IsAppConnectionError,
+// IsTransportConnReset, IsAppTimeout) do not read through SendAbortedError so
+// an agent error wrapping ECONNREFUSED, ECONNRESET, EOF, or a timeout is never
+// retried as an app refusal/reset or misattributed as APP_CONNECTION_ERROR /
+// APP_TIMEOUT. Callers inspecting the underlying cause still match it via
+// errors.Is / errors.As through Unwrap.
+type SendAbortedError struct {
+	Err error
+}
+
+func (e *SendAbortedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request aborted before send"
+	}
+	return e.Err.Error()
+}
+
+func (e *SendAbortedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsSendAborted reports whether err is or wraps a *SendAbortedError.
+func IsSendAborted(err error) bool {
+	var sae *SendAbortedError
+	return errors.As(err, &sae)
+}
+
+func wrapSendAborted(err error) error {
+	if err == nil {
+		return nil
+	}
+	var sae *SendAbortedError
+	if errors.As(err, &sae) {
+		return err
+	}
+	return &SendAbortedError{Err: err}
+}
+
 // withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
 // goroutine right before the request is written to the connection, plus a
 // cancel func and a getter for any abort error returned by onGotConn. Any time
 // spent inside onGotConn is held out of the app's answer-stall watchdog. When
-// onGotConn returns a non-nil error, withOnGotConn closes info.Conn and cancels
-// the request context before returning so net/http and x/net/http2 cannot write
-// request bytes to the app or retry on another connection.
+// onGotConn returns a non-nil error, withOnGotConn wraps it in
+// *SendAbortedError, closes info.Conn, and cancels the request context before
+// returning so net/http and x/net/http2 cannot write request bytes to the app
+// or retry on another connection, and doRequestWithConnRefusedRetry stops
+// immediately without probing or re-sending.
 func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*http.Request, context.CancelFunc, func() error) {
 	if onGotConn == nil {
 		return req, func() {}, func() error { return nil }
@@ -1310,15 +1357,16 @@ func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*h
 		GotConn: func(info httptrace.GotConnInfo) {
 			defer holdAnswerStall(simCtx)()
 			if err := onGotConn(simCtx); err != nil {
+				sae := wrapSendAborted(err)
 				mu.Lock()
 				if abortErr == nil {
-					abortErr = err
+					abortErr = sae
 				}
 				mu.Unlock()
 				if info.Conn != nil {
 					_ = info.Conn.Close()
 				}
-				simCancel(err)
+				simCancel(sae)
 			}
 		},
 	}))
@@ -1400,6 +1448,9 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 // errors.Is unwraps the *url.Error -> *net.OpError -> *os.SyscallError ->
 // syscall.Errno chain, so no manual unwrapping is needed.
 func isPreResponseConnRefused(err error) bool {
+	if IsSendAborted(err) {
+		return false
+	}
 	return neterr.IsConnRefused(err)
 }
 
@@ -1519,7 +1570,7 @@ func (e *AppTimeoutError) Timeout() bool { return true }
 // app's answer, excluding ErrAnswerStalled, DNS timeouts, TCP dial timeouts,
 // unbounded mode, and gRPC's fallback default timeout when apiTimeout == 0.
 func IsAppTimeout(err error) bool {
-	if err == nil || errors.Is(err, ErrAnswerStalled) {
+	if err == nil || IsSendAborted(err) || errors.Is(err, ErrAnswerStalled) {
 		return false
 	}
 	var te *AppTimeoutError
@@ -1570,7 +1621,7 @@ func isClientAPITimeout(parentCtx context.Context, err error, timeout time.Durat
 // re-send its caller gates on the mocks the request consumed, and so does
 // IsAppNoAnswer.
 func IsAppConnectionError(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	var dnsErr *net.DNSError
@@ -1640,7 +1691,7 @@ func IsNoAnswerCanceled(err error) bool {
 // nothing irreversible happened" invariant that makes the ECONNREFUSED re-send
 // safe. Without that gate this must NEVER drive a retry.
 func IsTransportConnReset(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	// net/http surfaces a peer-side drop during the response read as a bare
@@ -1670,6 +1721,13 @@ func doRequestWithConnRefusedRetry(ctx context.Context, logger *zap.Logger, clie
 		resp, err := client.Do(req)
 		if err == nil {
 			return resp, nil
+		}
+		// Never probe or re-send a request whose own context has ended (for
+		// example, a pre-send OnGotConn abort or caller cancellation): net/http
+		// returns context.Cause(req.Context()), which may wrap an agent-side
+		// connection refusal or reset that did not come from the application.
+		if req.Context().Err() != nil {
+			return nil, err
 		}
 		refused := isPreResponseConnRefused(err)
 		// A reset or drop is asked about too: at a published port where the
