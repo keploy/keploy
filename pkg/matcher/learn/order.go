@@ -508,6 +508,7 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 	var pieces []piece
 	var whole *Decision
 	fresh := map[int]bool{}
+	boundFrom := map[int]Place{}
 words:
 	for k, w := range rd.Words {
 		switch {
@@ -529,12 +530,19 @@ words:
 			}
 			d := dc.word(path, bare, rec, live, rd.Rec, w, pieceOfAnId(rd, w), nil)
 			fresh[k] = d.Outcome == OutcomeFresh
+			if d.Outcome == OutcomeValue && d.From.Mock != "" {
+				boundFrom[k] = d.From
+			}
 			out = append(out, d)
 		}
 	}
 	for _, p := range pieces {
 		w := rd.Words[p.k]
-		out[p.at] = dc.word(path, bare, rec, live, rd.Rec, w, pieceOfAnId(rd, w), mintedLong(rd, fresh, p.long))
+		long := mintedLong(rd, fresh, p.long)
+		if len(long) == 0 {
+			long = dc.copiedUUIDv4Long(rd, w, boundFrom, p.long)
+		}
+		out[p.at] = dc.word(path, bare, rec, live, rd.Rec, w, pieceOfAnId(rd, w), long)
 	}
 	if whole != nil {
 		return append(out, *whole), true
@@ -992,13 +1000,17 @@ func pieceOfAnId(rd textReading, w readWord) bool {
 // ones, as indexes into rd.Words. An application makes or copies such an
 // id whole, so where the call made the id's long words anew (mintedLong), a
 // place that shows nothing of them in either run is no source of the id:
-// its holding the piece is chance (the 4-hex groups of api-server's fresh
-// UUIDs stand all over its sets), unless each run holds its own piece at a
-// place it had, where the application may have cut the piece alone, or
-// one run's piece stands at a place the other run was not given before the
-// call (oneRun). nil where w carries chanceBits itself, stands in no such token,
-// or its long words stand outside its token ("qty 12 ref <random>": 12 is
-// no piece of the ref, and stays judged by its own text).
+// its holding the piece is chance (the 4-hex groups of fresh UUIDs stand all
+// over large sets). For a non-v4 id, that holds unless each run holds its
+// own piece at a place it had, where the application may have cut the piece
+// alone, or one run's piece stands at a place the other run was not given
+// before the call (oneRun). For a canonical RFC 4122 v4 UUID's 4-hex
+// interior groups (uuidv4InteriorPiece), a place that holds neither long
+// word nor the 44-bit three-group inner run nor the piece whole is chance
+// even when both runs hold a colliding group. nil where w carries chanceBits
+// itself, stands in no such token, or its long words stand outside its token
+// ("qty 12 ref <random>": 12 is no piece of the ref, and stays judged by its
+// own text).
 func idLongWords(rd textReading, w readWord) []int {
 	if wordBits(w.Rec) >= chanceBits || wordBits(w.Live) >= chanceBits {
 		return nil
@@ -1009,34 +1021,198 @@ func idLongWords(rd textReading, w readWord) []int {
 	}
 	tok := w.Tokens[i]
 	within := func(at, span [2]int) bool { return span[0] <= at[0] && at[1] <= span[1] }
+	uuidv4 := isCanonicalUUIDv4(tok.Rec) && isCanonicalUUIDv4(tok.Live)
+	if uuidv4 && (len(w.Rec) == 8 && len(w.Live) == 8 || len(w.Rec) == 12 && len(w.Live) == 12) {
+		return nil
+	}
 	// w itself carries fewer bits, and a word one run lacks has no text
 	// there: neither is one of them. An instant's word is one, and is never
 	// learned fresh, so an id that holds one is no id the call minted.
+	// For a canonical RFC 4122 UUIDv4, the 8-hex (32-bit) and 12-hex (48-bit)
+	// groups are always long words even when all 8 hex digits happen to be
+	// decimal digits (0-9).
 	var long []int
 	for k, o := range rd.Words {
-		if wordBits(o.Rec) >= chanceBits && wordBits(o.Live) >= chanceBits && within(o.RecAt, tok.RecAt) && within(o.LiveAt, tok.LiveAt) {
+		isLong := wordBits(o.Rec) >= chanceBits && wordBits(o.Live) >= chanceBits ||
+			uuidv4 && (len(o.Rec) == 8 && len(o.Live) == 8 || len(o.Rec) == 12 && len(o.Live) == 12)
+		if isLong && within(o.RecAt, tok.RecAt) && within(o.LiveAt, tok.LiveAt) {
 			long = append(long, k)
 		}
 	}
 	return long
 }
 
+// isCanonicalUUIDv4 reports whether s is a 36-character RFC 4122 version-4
+// UUID in canonical 8-4-4-4-12 hyphenated hex form (version nibble '4' and
+// RFC 4122 variant nibble in [89abAB]).
+func isCanonicalUUIDv4(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	if s[14] != '4' {
+		return false
+	}
+	switch s[19] {
+	case '8', '9', 'a', 'b', 'A', 'B':
+	default:
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		isHex := ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalUUIDv4Token returns the canonical RFC 4122 UUIDv4 tokenID around w,
+// if both the recorded and live texts carry one.
+func canonicalUUIDv4Token(w readWord) (wholeToken, bool) {
+	for _, t := range w.Tokens {
+		if t.Kind == tokenID && isCanonicalUUIDv4(t.Rec) && isCanonicalUUIDv4(t.Live) {
+			return t, true
+		}
+	}
+	return wholeToken{}, false
+}
+
+// copiedUUIDv4Long returns the long words of a canonical RFC 4122 UUIDv4 when
+// every long word (32-bit and 48-bit groups) bound to the exact same earlier
+// place and that place holds the whole UUIDv4 token in both runs. Passing
+// those long words lets idChance / idOutside with uuidv4Chance ignore
+// birthday-colliding 12-to-16-bit interior groups in unrelated earlier UUIDs
+// while keeping the true source (which holds both long words) and any whole-
+// token or client-given holders intact.
+func (dc *decider) copiedUUIDv4Long(rd textReading, w readWord, boundFrom map[int]Place, long []int) []readWord {
+	if len(long) < 2 || len(w.Rec) != 4 || len(w.Live) != 4 {
+		return nil
+	}
+	tok, ok := canonicalUUIDv4Token(w)
+	if !ok {
+		return nil
+	}
+	var common Place
+	ws := make([]readWord, 0, len(long))
+	for i, k := range long {
+		src, ok := boundFrom[k]
+		if !ok || src.Mock == "" {
+			return nil
+		}
+		if i == 0 {
+			common = src
+		} else if src.Mock != common.Mock || src.Side != common.Side || src.Path != common.Path {
+			return nil
+		}
+		ws = append(ws, rd.Words[k])
+	}
+	whole := readWord{Tokens: []wholeToken{tok}}
+	if !slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+		return p.mock == common.Mock && p.side == common.Side && p.path == common.Path && tokenShown(placedFor(p, tok.Rec), whole)
+	}) {
+		return nil
+	}
+	return ws
+}
+
+// uuidv4InteriorPiece reports whether w is one of the three 4-hex interior
+// groups (12-16 bits) of a canonical RFC 4122 UUIDv4 whose 32-bit and 48-bit
+// long groups were both decided together (len(long) >= 2: either both learned
+// fresh via mintedLong, or both bound to one earlier place holding the whole
+// UUIDv4 via copiedUUIDv4Long). Because a 12-bit version-4 group (4xxx) has
+// only 4,096 values, large suites routinely produce birthday collisions in
+// both runs against earlier unrelated UUIDs; once idChance / idOutside has
+// ruled out whole-token holds, long-word holds, 44-bit inner-run holds,
+// client-given values, and undeclared bodies, such interior collisions are
+// chance rather than a value cut by the application.
+func uuidv4InteriorPiece(w readWord, long []readWord) bool {
+	if len(long) < 2 || len(w.Rec) != 4 || len(w.Live) != 4 {
+		return false
+	}
+	_, ok := canonicalUUIDv4Token(w)
+	return ok
+}
+
+// uuidv4InnerAt reports whether a text of p holds the 44-bit three-group
+// inner run (g1-g2-g3, tok[9:23], ASCII case-insensitive) of w's canonical
+// RFC 4122 UUIDv4 in either run (or in any view round F's serves gave). When
+// letters or digits touch both ends of a UUIDv4 (such as an EMV QR payload)
+// or its case differs from the source, neither long group stands as a word
+// there, yet all three inner groups standing side by side carry 44 bits of
+// entropy and are no chance collision. A text keploy could not read fails
+// closed (returns true).
+func uuidv4InnerAt(p evPlace, w readWord) bool {
+	tok, ok := canonicalUUIDv4Token(w)
+	if !ok {
+		return false
+	}
+	recInner := strings.ToLower(tok.Rec[9:23])
+	liveInner := strings.ToLower(tok.Live[9:23])
+	has := func(t *readerText, inner string) bool {
+		s, ok := t.textNow()
+		return !ok || containsFoldASCII(s, inner)
+	}
+	return has(p.t.rec, recInner) || has(p.t.live, liveInner) ||
+		slices.ContainsFunc(p.t.views, func(v *readerText) bool { return has(v, liveInner) })
+}
+
+// containsFoldASCII reports whether s contains lower (which must already be
+// ASCII lowercase), matching ASCII letters case-insensitively without
+// allocating a lowercased copy of s.
+func containsFoldASCII(s, lower string) bool {
+	if len(lower) == 0 {
+		return true
+	}
+	first := lower[0]
+	for i := 0; i+len(lower) <= len(s); i++ {
+		c := s[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(lower); j++ {
+			b := s[i+j]
+			if 'A' <= b && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // idChance reports, for w, a piece of one id the call minted (long:
-// mintedLong), whether the place at i holds it as chance would. It is no
-// value the test gave keploy, nor a body that declares no media type (the
-// test made the one, and keploy cannot tell the words of the other from
-// its framing). It shows nothing of any of the id's long words in either
-// run (idShownAt is false, every text read), and holds the piece only
-// inside longer tokens of its own, never as a whole id token
-// (pieceWholeAt). The application makes an id whole, so the place cannot
-// be where it took the id, nor a piece of it: a value of that place's own
-// ("<code>-<random>" built from a place's "<code>") stands there whole. It
-// may still be where the application cut the piece out of another value,
-// at one place or at another in each run: the piece is chance there only
-// where one run's own piece stands at no place that run had, and the other
-// run's only at places the first was given before the call (oneRun),
-// asked apart. A place that shows or disproves the piece itself is read as
-// for any word. false for every place where long is empty. Each place is
+// mintedLong) or a canonical v4 UUID whose long words bound to one source
+// (copiedUUIDv4Long), whether the place at i holds it as chance would. It is
+// no value the test gave keploy, nor a body that declares no media type (the
+// test made the one, and keploy cannot tell the words of the other from its
+// framing). It shows nothing of any of the id's long words in either run
+// (idShownAt is false, every text read), holds nothing of a v4 UUID's 44-bit
+// inner run g1-g2-g3 (uuidv4InnerAt), and holds the piece only inside longer
+// tokens of its own, never as a whole id token (pieceWholeAt). The
+// application makes an id whole, so the place cannot be where it took the
+// id, nor a piece of it: a value of that place's own ("<code>-<random>"
+// built from a place's "<code>") stands there whole. For non-v4 ids it may
+// still be where the application cut the piece out of another value, at one
+// place or at another in each run, so the piece is chance there only where
+// oneRun holds (asked apart), and a place that shows or disproves the piece
+// itself is read as for any word. For a canonical v4 UUID's 4-hex interior
+// pieces (uuidv4InteriorPiece), a place where idChance holds is treated as
+// chance for both evUnknown and evShown (while evDisproven still runs
+// conflict checks). false for every place where long is empty. Each place is
 // asked once, on demand.
 func (dc *decider) idChance(ps *wordPlaces, w readWord, long []readWord) func(i int) bool {
 	if len(long) == 0 {
@@ -1053,7 +1229,7 @@ func (dc *decider) idChance(ps *wordPlaces, w readWord, long []readWord) func(i 
 		if !ok {
 			p := *ps.at(i)
 			k = 1
-			if p.gave || p.undeclared || pieceWholeAt(p, w.Rec, w.Live) || idShownAt(p, long) {
+			if p.gave || p.undeclared || pieceWholeAt(p, w.Rec, w.Live) || idShownAt(p, long) || uuidv4InnerAt(p, w) {
 				k = -1
 			}
 			known[i] = k
@@ -1062,11 +1238,14 @@ func (dc *decider) idChance(ps *wordPlaces, w readWord, long []readWord) func(i 
 	}
 }
 
-// oneRun reports, for w, a piece of one id the call minted, why no place
-// holds it as chance would, "" where one may: one run's application made
-// its piece with the id, and the other run's piece stands only at places
-// the first run was given before the call, so its application had each to
-// cut the piece from and did not. A run's holders: the recording's, the
+// oneRun reports, for w, a piece of one non-v4 id the call minted, why no
+// place holds it as chance would, "" where one may: one run's application
+// made its piece with the id, and the other run's piece stands only at
+// places the first run was given before the call, so its application had
+// each to cut the piece from and did not. (Canonical RFC 4122 v4 UUID
+// interior 4-hex pieces bypass oneRun via uuidv4InteriorPiece once idChance
+// and idOutside have ruled out whole-token, long-word, and inner-run
+// holders.) A run's holders: the recording's, the
 // recorded piece in the text of a place not answered after the call
 // (recAfter), or in the answer of a set recording given by then
 // (givenBefore: recorded and answered by then, where an answer with no
@@ -1216,16 +1395,20 @@ func pieceWholeAt(p evPlace, r, f string) bool {
 }
 
 // idOutside is, for w, a piece of one id the call minted (long:
-// mintedLong), whether the set's recording j may be where the application
-// took it, the outside recordings' idChance: it shows anything of one of
-// the id's long words (setEvidence is not evNone), or one of its lists
-// holds the recorded or round F's piece as a whole id token. One that does
-// neither, and leaves the piece unknown, holds it as chance would, and is
-// chance where oneRun holds. One where keploy cannot tell what round F
-// gave (unstated, unread) shows the id's long words as unknown
-// (setEvidence), so it is no chance. nil where long is empty: every
-// recording is read as for any word. The lists holding the long words are
-// asked once, on the first recording that holds neither piece whole.
+// mintedLong) or a canonical v4 UUID whose long words bound to one source
+// (copiedUUIDv4Long), whether the set's recording j may be where the
+// application took it, the outside recordings' idChance: it shows anything
+// of one of the id's long words (setEvidence is not evNone), holds all three
+// 4-hex inner groups of a v4 UUID in one list in either run (case-folded,
+// via setEvidence), or one of its lists holds the recorded or round F's
+// piece as a whole id token. One that does none of these holds a non-v4
+// piece as chance would when it leaves the piece unknown and oneRun holds,
+// and holds a canonical v4 UUID's 4-hex interior piece as chance for both
+// evUnknown and evShown. One where keploy cannot tell what round F gave
+// (unstated, unread) shows the id's long words as unknown (setEvidence), so
+// it is no chance. nil where long is empty: every recording is read as for
+// any word. The lists holding the long words (and v4 inner groups, if
+// needed) are asked once, lazily.
 func (dc *decider) idOutside(oh *outsideHeld, w readWord, long []readWord) func(j int32) bool {
 	if len(long) == 0 {
 		return nil
@@ -1233,6 +1416,8 @@ func (dc *decider) idOutside(oh *outsideHeld, w readWord, long []readWord) func(
 	gs := dc.outside().words
 	type held struct{ r, f map[int32]heldRoles }
 	var hs []held
+	var innerR, innerF [3]map[int32]heldRoles
+	innerReady := false
 	return func(j int32) bool {
 		if gs[j].holdsWholeID(w.Rec) || gs[j].holdsWholeID(w.Live) {
 			return true
@@ -1243,11 +1428,56 @@ func (dc *decider) idOutside(oh *outsideHeld, w readWord, long []readWord) func(
 				hs[k] = held{oh.holding(o.Rec), oh.holding(o.Live)}
 			}
 		}
-		return slices.ContainsFunc(hs, func(h held) bool {
+		if slices.ContainsFunc(hs, func(h held) bool {
 			ev, _ := setEvidence(gs[j], h.r[j], h.f[j], dc.in.At, false)
 			return ev != evNone
-		})
+		}) {
+			return true
+		}
+		if tok, ok := canonicalUUIDv4Token(w); ok {
+			if !innerReady {
+				innerReady = true
+				innerR = [3]map[int32]heldRoles{
+					holdingFold(oh, tok.Rec[9:13]),
+					holdingFold(oh, tok.Rec[14:18]),
+					holdingFold(oh, tok.Rec[19:23]),
+				}
+				innerF = [3]map[int32]heldRoles{
+					holdingFold(oh, tok.Live[9:13]),
+					holdingFold(oh, tok.Live[14:18]),
+					holdingFold(oh, tok.Live[19:23]),
+				}
+			}
+			inR := innerR[0][j] & innerR[1][j] & innerR[2][j]
+			inF := innerF[0][j] & innerF[1][j] & innerF[2][j]
+			if inR != 0 || inF != 0 {
+				ev, _ := setEvidence(gs[j], inR, inF, dc.in.At, false)
+				if ev != evNone {
+					return true
+				}
+			}
+		}
+		return false
 	}
+}
+
+// holdingFold returns the outside-recording roles holding w in exact,
+// all-lowercase, or all-uppercase form, so a case change between an outside
+// recording and a UUIDv4 does not hide its 4-hex inner groups.
+func holdingFold(oh *outsideHeld, w string) map[int32]heldRoles {
+	out := oh.holding(w)
+	lo := strings.ToLower(w)
+	if lo != w {
+		for j, r := range oh.holding(lo) {
+			out[j] |= r
+		}
+	}
+	if hi := strings.ToUpper(w); hi != w && hi != lo {
+		for j, r := range oh.holding(hi) {
+			out[j] |= r
+		}
+	}
+	return out
 }
 
 // holdsWholeID reports whether one of g's lists (its answer's, the
@@ -1382,11 +1612,12 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	gs, oh := dc.outside().words, dc.held()
 	inR, inF := oh.holding(w.Rec), oh.holding(w.Live)
 	idChance, oneRun := dc.idChance(ps, w, long), dc.oneRun(ps, w, asked, held, inR, inF)
+	uuidv4Chance := uuidv4InteriorPiece(w, long)
 	for k, i32 := range asked {
 		i := int(i32)
 		p := *ps.at(i)
 		ev, _ := evidenceOf(p, held[k], w.Rec, w.Live, piece)
-		if ev == evNone || ev == evUnknown && idChance(i) && oneRun() == "" {
+		if ev == evNone || ev == evUnknown && idChance(i) && (uuidv4Chance || oneRun() == "") || ev == evShown && uuidv4Chance && idChance(i) {
 			continue
 		}
 		cand[p.mock] = true
@@ -1447,6 +1678,10 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		}
 		switch ev {
 		case evShown:
+			if uuidv4Chance && idChance(i) {
+				chance = append(chance, p)
+				break
+			}
 			if dc.allScope || !p.otherTest {
 				src = append(src, p)
 			} else {
@@ -1484,6 +1719,10 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 			}
 		case evUnknown:
 			if idChance(i) {
+				if uuidv4Chance {
+					chance = append(chance, p)
+					break
+				}
 				why := oneRun()
 				if why == "" {
 					chance = append(chance, p)
@@ -1505,6 +1744,10 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		}
 		switch ev {
 		case evShown:
+			if uuidv4Chance && idShows != nil && !idShows(j) {
+				chance = append(chance, p)
+				break
+			}
 			outside = append(outside, p)
 		case evUnknown:
 			if floor && dc.neverServed(g.mock) {
@@ -1512,6 +1755,10 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 				break
 			}
 			if idShows != nil && !idShows(j) {
+				if uuidv4Chance {
+					chance = append(chance, p)
+					break
+				}
 				why := oneRun()
 				if why == "" {
 					chance = append(chance, p)

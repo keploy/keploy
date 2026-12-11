@@ -399,18 +399,17 @@ func TestAMintedFieldOfACallThatLandedElsewhereIsRefusedNamingTheRule(t *testing
 }
 
 // TestCITrustIsNarrowedBoundedAndExpires's insert on app_config_audits
-// mints a v4 UUID _id; a 16-bit group of it stood, in both runs, in an
-// earlier answer's id list, so learning bound the group there, and the
-// Mongo learn step, which names no place of that answer to bind it at,
-// refused it as keploy's limit: the call was set aside though a rule
-// declared the id minted. Under the rule the id is decided made anew
-// whole, and the group stays bound beside it: an adapter that cannot
-// follow that place (the Mongo learn step names no place of a Postgres
-// answer) leaves the group to the rule, so the call is kept.
+// mints a v4 UUID _id; a 12-bit group of it stood, in both runs, in an
+// earlier answer's id list. For a canonical RFC 4122 v4 UUID, such an
+// interior 4-hex birthday collision is now learned fresh as chance directly
+// (asserted below with the original recorded v4 UUIDs). For a non-v4 UUID
+// (shown with v5 UUIDs below), learning still binds the group without a rule,
+// and under a minted rule the id is decided made anew whole with the group
+// left beside it so an adapter that cannot follow that place keeps the call.
 func TestAMintedRuleDecidesAnIdWholeWhoseGroupAnEarlierAnswerShows(t *testing.T) {
 	const (
-		rec, live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
-		other     = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"
+		rec, live = "294e693b-0963-52b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-512d-b6e2-90ad3f5c7e18"
+		other     = "ab4e1a5f-ccca-58d0-8fb3-144c278387a7"
 	)
 	list := func(session string, ids ...string) *models.Mock {
 		rows := []models.PostgresV3Cells{{{Value: session}}}
@@ -421,14 +420,26 @@ func TestAMintedRuleDecidesAnIdWholeWhoseGroupAnEarlierAnswerShows(t *testing.T)
 	}
 	// One listed id holds the recorded group in the recording and round
 	// F's in round F's view, at one spot.
-	raw := RawOf(list("s-1", "d4927bdf-978e-42b8-86de-eeb6c761151c", other), true).ServedAs(1).
-		ServedLive(RawOf(list("s-2", "d4927bdf-978e-412d-86de-eeb6c761151c", other), true))
+	raw := RawOf(list("s-1", "d4927bdf-978e-52b8-86de-eeb6c761151c", other), true).ServedAs(1).
+		ServedLive(RawOf(list("s-2", "d4927bdf-978e-512d-86de-eeb6c761151c", other), true))
 	in := oInput(mPath, rec, live, nil, []Raw{raw})
-	if d := oWord(t, Decide(in), "42b8", "412d"); d.Outcome != OutcomeValue || d.From.Mock != "mock-47" {
+	if d := oWord(t, Decide(in), "52b8", "512d"); d.Outcome != OutcomeValue || d.From.Mock != "mock-47" {
 		t.Fatalf("with no rule: %s; want the group bound to mock-47", oDescribe([]Decision{d}))
 	}
 	in.Source = mMinted(mPath)
-	mFreshBeside(t, "a group an earlier answer shows", Decide(in), rec, live, mForm, "42b8")
+	mFreshBeside(t, "a group an earlier answer shows", Decide(in), rec, live, mForm, "52b8")
+
+	// Original recorded v4 UUIDs: without any minted rule, the interior 4-hex
+	// birthday collision is now treated as chance and decided OutcomeFresh.
+	const (
+		v4Rec, v4Live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
+		v4Other       = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"
+	)
+	v4Raw := RawOf(list("s-1", "d4927bdf-978e-42b8-86de-eeb6c761151c", v4Other), true).ServedAs(1).
+		ServedLive(RawOf(list("s-2", "d4927bdf-978e-412d-86de-eeb6c761151c", v4Other), true))
+	if d := oWord(t, Decide(oInput(mPath, v4Rec, v4Live, nil, []Raw{v4Raw})), "42b8", "412d"); d.Outcome != OutcomeFresh {
+		t.Fatalf("canonical v4 with no rule: %s; want OutcomeFresh", oDescribe([]Decision{d}))
+	}
 }
 
 // Two ObjectIDs one process makes share its 5 random bytes (and their

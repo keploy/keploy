@@ -107,24 +107,25 @@ func arrivedAround(t *testing.T, m, view *models.Mock) []arrivedShape {
 	return append(out, arrivedShape{"a marked Raw served only after the call arrived", true, givenRawAfter(m, view)})
 }
 
-// A set recording holding the recorded group of an id the call minted,
+// A set recording holding the recorded group of a non-v4 id the call minted,
 // answered before the call in the recording, that round F served only
 // after the call reached keploy, or in a request still aloft then, was no
 // place round F's application had before the call: its making its own
 // group shows nothing of whether the application cut the recorded one from
 // there, so the group is refused, naming the recording and that reason,
-// as a Raw place round F served only after the call is (fGave). Served
-// before the call arrived, as recorded or with one view none of round F's
-// group, it is chance: the id fresh. Each shape: the set recording alone,
-// beside a place of the call's own test left unknown that holds the group
-// too, and alone with no answer time.
+// as a Raw place round F served only after the call is (fGave). (Canonical
+// RFC 4122 v4 UUID 4-hex interior groups treat unrelated-token collisions
+// as chance directly.) Served before the call arrived, as recorded or with
+// one view none of round F's group, it is chance: the id fresh. Each shape:
+// the set recording alone, beside a place of the call's own test left
+// unknown that holds the group too, and alone with no answer time.
 func TestOutcomeASetRecordingServedOnlyAfterTheCallIsNoPlaceRoundFHad(t *testing.T) {
 	const (
 		path          = "body.docs.msgs.0._id"
-		rec, live     = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f          = "48d1", "4b8a"
+		rec, live     = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f          = "58d1", "5b8a"
 		field         = "body.cursor.firstBatch.0._id"
-		holdsR, noneF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR, noneF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 		line          = "the recording's own piece of the id stands at mock-31, which round F did not give the application before the call: round F's making its own piece shows nothing of whether the application cut it from there"
 	)
 	timed := func(held string) *models.Mock {

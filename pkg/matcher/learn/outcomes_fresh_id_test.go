@@ -306,26 +306,27 @@ func TestOutcomeAPieceAnyViewHoldsWholeIsNoChance(t *testing.T) {
 	}
 }
 
-// A place that holds the piece in both runs, the recorded group in the
-// recording and round F's in round F, may be where the application cut it
-// out of another id in each run, or hold both by two coincidences, which
-// keploy cannot tell apart. So it is no chance, though it shows nothing of
-// the id's long words, and the piece is refused as unknown there, naming
-// it. Round F holds its group in its text, or in a view one of its serves
-// gave. A set recording whose answer holds the recorded group is no chance
-// where round F's view of it holds round F's group. Where round F gave the
-// place before the call and keploy cannot tell what (a served recording
-// with no view stated, or a changed view it could not read), the id's long
-// words are unknown there too: no chance either. A place that holds the
-// piece in one run only is still chance: the recording alone (round F's
-// text changed), or round F alone, even where round F's view holds the
-// recorded group too: the recording's answer, which R's application was
-// given, holds none.
+// For a non-v4 minted id (canonical RFC 4122 v4 UUID 4-hex interior groups
+// treat unrelated-token collisions as chance), a place that holds the piece
+// in both runs, the recorded group in the recording and round F's in round
+// F, may be where the application cut it out of another id in each run, or
+// hold both by two coincidences, which keploy cannot tell apart. So it is
+// no chance, though it shows nothing of the id's long words, and the piece
+// is refused as unknown there, naming it. Round F holds its group in its
+// text, or in a view one of its serves gave. A set recording whose answer
+// holds the recorded group is no chance where round F's view of it holds
+// round F's group. Where round F gave the place before the call and keploy
+// cannot tell what (a served recording with no view stated, or a changed
+// view it could not read), the id's long words are unknown there too: no
+// chance either. A place that holds the piece in one run only is still
+// chance: the recording alone (round F's text changed), or round F alone,
+// even where round F's view holds the recorded group too: the recording's
+// answer, which R's application was given, holds none.
 func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f      = "48d1", "4b8a"
+		rec, live = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f      = "58d1", "5b8a"
 		field     = "body.cursor.firstBatch.0._id"
 	)
 	for _, at := range []struct {
@@ -336,9 +337,9 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 			what, held, gave string
 			chance           bool
 		}{
-			{"both runs", "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-4b8a-b2c3-d4e5f6071829", false},
-			{"the recording alone, round F's text changed", "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829", true},
-			{"round F alone", "b0fd3b58-3ff5-4c00-a1b2-c3d4e5f60718", "c1ae4c69-77aa-4b8a-b2c3-d4e5f6071829", true},
+			{"both runs", "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-5b8a-b2c3-d4e5f6071829", false},
+			{"the recording alone, round F's text changed", "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829", true},
+			{"round F alone", "b0fd3b58-3ff5-5c00-a1b2-c3d4e5f60718", "c1ae4c69-77aa-5b8a-b2c3-d4e5f6071829", true},
 		} {
 			what := "the group inside another id in " + tc.what + ", " + at.what
 			d := oWord(t, Decide(oInput(path, rec, live, oServed("mock-231", true, false, Response, oText(field, tc.held), tc.gave, at.answered), nil)), r, f)
@@ -351,7 +352,7 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 	}
 
 	const recSID, liveSID = "5Xa0KmL0RxqLFfFyLtYhPw", "w6Hg1H8rSmm44V0Mn3o7Jg"
-	const other, holdsF, holdsR = "0f1e2d3c-5b6a-4978-8a9b-cdef01234567", "c0de0000-1111-48d1-8222-333344445555", "abcd0123-0000-4333-8000-000000000001"
+	const other, holdsF, holdsR = "0f1e2d3c-5b6a-5978-8a9b-cdef01234567", "c0de0000-1111-58d1-8222-333344445555", "abcd0123-0000-5333-8000-000000000001"
 	ans := func(sid string, ids ...string) Raw {
 		rows := make([]models.PostgresV3Cells, 0, len(ids))
 		for _, id := range ids {
@@ -360,7 +361,7 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 		return oPg("mock-0", 2*time.Second, "SELECT _id FROM suites /* session "+sid+" */", rows, "SELECT 2")
 	}
 	call := func(boot Raw) Decision {
-		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-4333-9444-444455556666", "9999cccc-7777-48d1-8888-000011112222", nil, []Raw{boot})), "4333", "48d1")
+		return oWord(t, Decide(oInput("body.cmd.documents.0._id", "1111aaaa-2222-5333-9444-444455556666", "9999cccc-7777-58d1-8888-000011112222", nil, []Raw{boot})), "5333", "58d1")
 	}
 	oRefused(t, "the recording holds the recorded group, a view round F's serves gave round F's", call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other, holdsF), ans(liveSID, other))), RefusalUnknown, "mock-0")
 	oRefused(t, "the recording holds the recorded group, the second view round F's serves gave round F's", call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other), ans(liveSID, other, holdsF))), RefusalUnknown, "mock-0")
@@ -371,13 +372,13 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 	// round F's group shows nothing of whether round F's application cut it
 	// there, and the recording's group there is no chance (main and
 	// integrations' served-view rows refuse it too).
-	d := call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other), ans(liveSID, other, "c0de0000-1111-4c00-8222-333344445555")))
+	d := call(ans(recSID, other, holdsR).ServedAs(1).ServedChanged(ans(liveSID, other), ans(liveSID, other, "c0de0000-1111-5c00-8222-333344445555")))
 	oRefused(t, "the recording holds the recorded group, no view round F's serves gave holds round F's", d, RefusalUnknown, "mock-0")
 	oOneSideLine(t, d, "the recording's own piece of the id stands at mock-0, which round F gave the application with no view keploy reads: round F's making its own piece shows nothing of whether the application cut it from there")
 
 	const (
-		setRec, setLive = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
-		heldR, heldF    = "bb7ed9ee-670e-48d1-982f-b54b2b73982f", "d4c3b2a1-6f5e-4c7d-9b8a-5a4f3e2d1c0b"
+		setRec, setLive = "5c0e9a7b-1f2d-58d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-5c7d-8e9f-a0b1c2d3e4f5"
+		heldR, heldF    = "bb7ed9ee-670e-58d1-982f-b54b2b73982f", "d4c3b2a1-6f5e-5c7d-9b8a-5a4f3e2d1c0b"
 	)
 	// A recording answered a second after it was asked, a minute before the
 	// call; untimed, one whose answer time keploy cannot read.
@@ -395,7 +396,7 @@ func TestOutcomeAPieceAPlaceHoldsInBothRunsIsNoChance(t *testing.T) {
 		in := oInput("body.appId", setRec, setLive, nil, nil)
 		in.At, in.Arrived = r1Insert, r1Insert
 		in.Given = func() ([]GivenPlaces, error) { return []GivenPlaces{g}, nil }
-		return oWord(t, Decide(in), "48d1", "4c7d")
+		return oWord(t, Decide(in), "58d1", "5c7d")
 	}
 	for _, c := range []struct {
 		what   string
@@ -455,14 +456,15 @@ func oOneSideLine(t *testing.T, d Decision, want string) {
 	}
 }
 
-// A piece of an id the call minted is chance only where one run's own
-// piece stands at no place that run had. The application runs the same
-// code in each run: one that cut the piece out of a value it was given
-// finds its own piece at a place in each run, at one place or at another
-// in each. So where the recording holds the recorded group at one place
-// and round F holds its group at another, each place holding it in one run
-// only, keploy cannot tell a cut from chance, and the piece is refused as
-// unknown, naming the places it left: two places left unknown for it (no
+// For a non-v4 id the call minted (canonical RFC 4122 v4 UUID 4-hex interior
+// groups bypass oneRun via uuidv4InteriorPiece), a piece is chance only
+// where one run's own piece stands at no place that run had. The application
+// runs the same code in each run: one that cut the piece out of a value it
+// was given finds its own piece at a place in each run, at one place or at
+// another in each. So where the recording holds the recorded group at one
+// place and round F holds its group at another, each place holding it in one
+// run only, keploy cannot tell a cut from chance, and the piece is refused
+// as unknown, naming the places it left: two places left unknown for it (no
 // answer time, or answered at the call's own instant); a place answered
 // before the call that held the recorded group where round F's text lacks
 // its own (set aside) beside one left unknown that holds round F's; and a
@@ -476,11 +478,11 @@ func oOneSideLine(t *testing.T, d Decision, want string) {
 func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f           = "48d1", "4b8a"
+		rec, live      = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "58d1", "5b8a"
 		field          = "body.cursor.firstBatch.0._id"
-		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR, holdsF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	at := func(mock, recText, liveText string, answered time.Duration) []Earlier {
 		return oServed(mock, true, false, Response, oText(field, recText), liveText, answered)
@@ -551,7 +553,7 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 	// unknown too, and the line names both. mock-45, answered at the call's
 	// own instant, holds the recorded group in the recording and round F's
 	// in round F.
-	aside := oCarried("mock-50", "body.ref", "ref 48d1 x", "ref zzzz x", 2*time.Second, time.Second, 2)
+	aside := oCarried("mock-50", "body.ref", "ref 58d1 x", "ref zzzz x", 2*time.Second, time.Second, 2)
 	m := &models.Mock{Name: "mock-45", Spec: models.MockSpec{ReqTimestampMock: oAt.Add(-900 * time.Millisecond), ResTimestampMock: oAt}}
 	both := Earlier{Mock: "mock-45", At: oAt.Add(-900 * time.Millisecond), Own: true, Payload: RawOf(m, true).ServedAs(1),
 		Seen: []Seen{{Side: Response, Leaf: oText("body.note", "owner "+holdsR), Live: "owner " + holdsF}}}
@@ -567,7 +569,7 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 	// anywhere. Given in another order than mock-50, it leaves mock-50
 	// unknown too, as on main.
 	whole := both
-	whole.Seen = []Seen{{Side: Response, Leaf: oText("body.note", "owner 48d1"), Live: "owner none"}}
+	whole.Seen = []Seen{{Side: Response, Leaf: oText("body.note", "owner 58d1"), Live: "owner none"}}
 	d = decide([]Earlier{aside, whole}, nil)
 	oRefused(t, "the recorded group whole at mock-45, round F's nowhere, given in another order than mock-50", d, RefusalUnknown, "mock-50", "mock-45")
 	if !strings.Contains(d.Line, "another order") {
@@ -575,9 +577,9 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 	}
 }
 
-// Each run's holders of its own piece count by that run's rule, beside the
-// other run's piece at an earlier test's place, and then no place is
-// chance: the piece is refused as unknown (fail closed). The recording's
+// For a non-v4 minted id, each run's holders of its own piece count by that
+// run's rule, beside the other run's piece at an earlier test's place, and
+// then no place is chance: the piece is refused as unknown (fail closed). The recording's
 // rule is timed: a recording whose request holds the recorded group is
 // placed by its request, sent a second before the call, though it was
 // answered two after it; a set recording whose recorded time keploy cannot
@@ -589,10 +591,10 @@ func TestOutcomeAPieceEachRunHoldsAtAnotherPlaceIsNoChance(t *testing.T) {
 func TestOutcomeAPieceEachRunsHoldersCountByThatRunsRule(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f           = "48d1", "4b8a"
-		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		rec, live      = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "58d1", "5b8a"
+		holdsR, holdsF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	at := func(mock, field, recText, liveText string, run bool, answered time.Duration) []Earlier {
 		return oServed(mock, run, false, Response, oText(field, recText), liveText, answered)
@@ -675,11 +677,11 @@ func TestOutcomeAPieceEachRunsHoldersCountByThatRunsRule(t *testing.T) {
 		decide(fAt, nil, setOf(clockedDrifts().RawOf(s, true).ServedAs(3).ServedAsRecorded())), RefusalUnknown, "mock-31")
 }
 
-// One run's own piece stands at no place it had, so that run's application
-// made it with the id. That shows nothing of a place it was not given
-// before the call: where the other run's piece stands at one, the
-// application may have cut it from there, and the piece is refused as
-// unknown, naming the place (fail closed), in the shapes integrations'
+// For a non-v4 minted id, one run's own piece stands at no place it had, so
+// that run's application made it with the id. That shows nothing of a place
+// it was not given before the call: where the other run's piece stands at
+// one, the application may have cut it from there, and the piece is refused
+// as unknown, naming the place (fail closed), in the shapes integrations'
 // Mongo rows check. The recording's group at a place of the call's own test
 // answered before the call that round F served only after it, or whose
 // answer round F wrote after the call arrived; round F's group at one the
@@ -693,11 +695,11 @@ func TestOutcomeAPieceEachRunsHoldersCountByThatRunsRule(t *testing.T) {
 func TestOutcomeAPieceOneRunMadeIsChanceOnlyAtPlacesThatRunHad(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f           = "48d1", "4b8a"
+		rec, live      = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "58d1", "5b8a"
 		field          = "body.cursor.firstBatch.0._id"
-		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR, holdsF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 		fNotGiven      = ", which round F did not give the application before the call: round F's making its own piece shows nothing of whether the application cut it from there"
 		rNotGiven      = ", which the recording did not give the application before the call, by a time keploy reads: the recording's making its own piece shows nothing of whether the application cut it from there"
 	)
@@ -756,9 +758,9 @@ func TestOutcomeAPieceOneRunMadeIsChanceOnlyAtPlacesThatRunHad(t *testing.T) {
 	costFresh(t, "round F's group in an answer of an earlier test's, answered after the call", decide(oServed("mock-60", true, false, Response, oText(field, noneR), holdsF, 3*time.Second), nil))
 }
 
-// A set recording holding the recorded group, beside the call's own places,
-// is chance only where round F gave it with a view keploy reads: round F
-// served it as recorded, or changed with one view. Not where round F's
+// For a non-v4 minted id, a set recording holding the recorded group, beside
+// the call's own places, is chance only where round F gave it with a view
+// keploy reads: round F served it as recorded, or changed with one view. Not where round F's
 // serves gave two views, it served it with no view stated, or did not serve
 // it: keploy reads that round F gave nothing there, so round F's making its
 // own group shows nothing of whether the application cut it there. Round
@@ -768,10 +770,10 @@ func TestOutcomeAPieceOneRunMadeIsChanceOnlyAtPlacesThatRunHad(t *testing.T) {
 func TestOutcomeASetRecordingCountsForTheRunThatHadIt(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f           = "48d1", "4b8a"
-		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		rec, live      = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "58d1", "5b8a"
+		holdsR, holdsF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	// set is a set recording asked asked and answered answered from the
 	// call (answered 0: no answer time), held in its answer.
@@ -1159,10 +1161,10 @@ func TestOutcomeALongWordShownJudgesAPlaceAtTheQuestion(t *testing.T) {
 	}
 }
 
-// A timed set recording holding the recorded group that round F served as
-// recorded, or with one view none of its group, beside a place of the
-// call's own test answered at the call's own instant that holds it too
-// (unknown there; round F served it before the call): round F's group
+// For a non-v4 minted id, a timed set recording holding the recorded group
+// that round F served as recorded, or with one view none of its group,
+// beside a place of the call's own test answered at the call's own instant
+// that holds it too (unknown there; round F served it before the call): round F's group
 // stands nowhere, so round F made it, and it gave the application both
 // before the call with a text keploy reads. Chance: the id fresh. Not where
 // round F's serves of the set recording gave two views, one with no view
@@ -1171,11 +1173,11 @@ func TestOutcomeALongWordShownJudgesAPlaceAtTheQuestion(t *testing.T) {
 func TestOutcomeASetRecordingRoundFReadCountsBesideAnUnknownOwnPlace(t *testing.T) {
 	const (
 		path          = "body.docs.msgs.0._id"
-		rec, live     = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f          = "48d1", "4b8a"
+		rec, live     = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f          = "58d1", "5b8a"
 		field         = "body.cursor.firstBatch.0._id"
-		holdsR        = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718"
-		noneR, noneF  = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR        = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718"
+		noneR, noneF  = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 		answeredAtTwo = 2 * time.Second
 	)
 	set := func(held string) *models.Mock {
@@ -1258,19 +1260,19 @@ func TestGivenPlacesAViewReadOnceOnlyIsNotRead(t *testing.T) {
 	}
 }
 
-// The recording made its group (it holds it at no place it had), and
-// round F's group stands in one of the two views round F's serves gave of
-// a place the recording did not give the application before the call
-// (answered after it): the recording's making its group shows nothing of
-// that place. Refused, naming it, for a recording handed to the call and
-// for a set recording.
+// For a non-v4 minted id, the recording made its group (it holds it at no
+// place it had), and round F's group stands in one of the two views round
+// F's serves gave of a place the recording did not give the application
+// before the call (answered after it): the recording's making its group
+// shows nothing of that place. Refused, naming it, for a recording handed
+// to the call and for a set recording.
 func TestOutcomeRoundFsGroupInOneOfTwoViewsOfAPlaceTheRecordingHadNot(t *testing.T) {
 	const (
 		path         = "body.docs.msgs.0._id"
-		rec, live    = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f         = "48d1", "4b8a"
-		holdsF       = "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		rec, live    = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f         = "58d1", "5b8a"
+		holdsF       = "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	// at is a recording of mock asked a second before the call and
 	// answered answered from the call, holding held.
@@ -1289,18 +1291,18 @@ func TestOutcomeRoundFsGroupInOneOfTwoViewsOfAPlaceTheRecordingHadNot(t *testing
 	}
 }
 
-// Where several set recordings hold the recorded group and round F gave
-// none of them with a text keploy reads, the line names the first of them
-// in the set's order, the same place on every decision; so too where
-// several hold round F's group and the recording gave none of them before
-// the call.
+// For a non-v4 minted id, where several set recordings hold the recorded
+// group and round F gave none of them with a text keploy reads, the line
+// names the first of them in the set's order, the same place on every
+// decision; so too where several hold round F's group and the recording
+// gave none of them before the call.
 func TestOutcomeTheHolderTheLineNamesIsTheSetsFirst(t *testing.T) {
 	const (
 		path            = "body.docs.msgs.0._id"
-		rec, live       = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f            = "48d1", "4b8a"
-		holdsR, holdsR2 = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "0b0b0b0b-1c1c-48d1-a2a2-c3c3c3c3c3c3"
-		noneR, noneF    = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		rec, live       = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f            = "58d1", "5b8a"
+		holdsR, holdsR2 = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "0b0b0b0b-1c1c-58d1-a2a2-c3c3c3c3c3c3"
+		noneR, noneF    = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	set := func(name, held string) *models.Mock {
 		m := receiveOf(name, held, oAt.Add(-time.Minute))
@@ -1323,7 +1325,7 @@ func TestOutcomeTheHolderTheLineNamesIsTheSetsFirst(t *testing.T) {
 	// Round F's group in a view of each of several set recordings asked
 	// after the call, which the recording did not give the application
 	// before it: the line names the first of them too.
-	holdsF, holdsF2 := "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829", "1d1d1d1d-2e2e-4b8a-a3a3-d4d4d4d4d4d4"
+	holdsF, holdsF2 := "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829", "1d1d1d1d-2e2e-5b8a-a3a3-d4d4d4d4d4d4"
 	after := func(name, held string) GivenPlaces {
 		m := receiveOf(name, noneR, oAt.Add(time.Second))
 		m.Spec.ResTimestampMock = oAt.Add(2 * time.Second)
@@ -1341,18 +1343,18 @@ func TestOutcomeTheHolderTheLineNamesIsTheSetsFirst(t *testing.T) {
 	}
 }
 
-// Where each run holds its own piece at a place it had, the line says only
-// that (bothRunsWhy), even where one of the recording's holders is a place
-// round F was not given before the call: that one run made its piece is no
-// longer the reason.
+// For a non-v4 minted id, where each run holds its own piece at a place it
+// had, the line says only that (bothRunsWhy), even where one of the
+// recording's holders is a place round F was not given before the call:
+// that one run made its piece is no longer the reason.
 func TestOutcomeBothRunsHoldingSaysSoOverOneRunsHolder(t *testing.T) {
 	const (
 		path           = "body.docs.msgs.0._id"
-		rec, live      = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f           = "48d1", "4b8a"
+		rec, live      = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f           = "58d1", "5b8a"
 		field          = "body.cursor.firstBatch.0._id"
-		holdsR, holdsF = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-4b8a-b2c3-d4e5f6071829"
-		noneR, noneF   = "aaaa1111-2222-4c00-8333-444455556666", "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR, holdsF = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718", "9e9e9e9e-77aa-5b8a-b2c3-d4e5f6071829"
+		noneR, noneF   = "aaaa1111-2222-5c00-8333-444455556666", "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 	)
 	late := oServed("mock-51", false, false, Response, oText(field, holdsR), noneF, time.Second)
 	late[0].Payload.servedAfter = true
@@ -1362,18 +1364,18 @@ func TestOutcomeBothRunsHoldingSaysSoOverOneRunsHolder(t *testing.T) {
 	oNoChanceLine(t, d, "mock-51 "+field)
 }
 
-// Where the place a refusal names first is unknown for a reason of its own
-// (here, a request sent at the call's own instant that holds the recorded
-// group whole), the line says that reason of it as of any place, not the
-// reason a later place took from oneRun.
+// For a non-v4 minted id, where the place a refusal names first is unknown
+// for a reason of its own (here, a request sent at the call's own instant
+// that holds the recorded group whole), the line says that reason of it as
+// of any place, not the reason a later place took from oneRun.
 func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 	const (
 		path      = "body.docs.msgs.0._id"
-		rec, live = "ed35a78f-905c-48d1-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
-		r, f      = "48d1", "4b8a"
+		rec, live = "ed35a78f-905c-58d1-bc3d-a07311678c73", "3f0c9a12-7e6d-5b8a-9e21-5c6d7e8f9a0b"
+		r, f      = "58d1", "5b8a"
 		field     = "body.cursor.firstBatch.0._id"
-		holdsR    = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718"
-		noneF     = "c1ae4c69-77aa-4c00-b2c3-d4e5f6071829"
+		holdsR    = "b0fd3b58-3ff5-58d1-a1b2-c3d4e5f60718"
+		noneF     = "c1ae4c69-77aa-5c00-b2c3-d4e5f6071829"
 		fNotGiven = ", which round F did not give the application before the call: round F's making its own piece shows nothing of whether the application cut it from there"
 	)
 	whole := oServed("mock-50", false, false, Request, oText(field, r), "c0de", 0)
@@ -1389,9 +1391,9 @@ func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 	oOneSideLine(t, alone, "the recording's own piece of the id stands at mock-51 "+field+fNotGiven)
 }
 
-// A place unknown for a piece of one id the call minted that the per-run
-// rule (oneRun) leaves no chance, for one run's reason, stays a candidate
-// whose serve order counts, as any place left unknown does: mock-50 holds
+// A place unknown for a piece of one non-v4 id the call minted that the
+// per-run rule (oneRun) leaves no chance, for one run's reason, stays a
+// candidate whose serve order counts, as any place left unknown does: mock-50 holds
 // the recorded group whole and round F gave another word there (set aside
 // alone), and mock-45 holds the recorded group inside another id at a
 // place round F served only after the call. The recording gave mock-50
@@ -1399,12 +1401,12 @@ func TestOutcomeTheFirstPlacesOwnReasonLeadsTheLine(t *testing.T) {
 // application took the word from: mock-50 is named unknown, not set aside.
 func TestOutcomeAOneRunPlaceStaysAServeOrderCandidate(t *testing.T) {
 	const (
-		rec, live = "1111aaaa-2222-48d1-9444-444455556666", "9999cccc-7777-4a2e-8888-000011112222"
-		r, f      = "48d1", "4a2e"
+		rec, live = "1111aaaa-2222-58d1-9444-444455556666", "9999cccc-7777-5a2e-8888-000011112222"
+		r, f      = "58d1", "5a2e"
 		path      = "body.docs.msgs.0.appId"
 	)
-	aside := oCarried("mock-50", "body.ref", "ref 48d1 x", "ref zzzz x", 2*time.Second, time.Second, 2)
-	late := oCarried("mock-45", "body.note", "owner bb7ed9ee-670e-48d1-982f-b54b2b73982f", "owner 0c1d2e3f-4a5b-4c7d-8e9f-0b1c2d3e4f50", 900*time.Millisecond, 100*time.Millisecond, 1)
+	aside := oCarried("mock-50", "body.ref", "ref 58d1 x", "ref zzzz x", 2*time.Second, time.Second, 2)
+	late := oCarried("mock-45", "body.note", "owner bb7ed9ee-670e-58d1-982f-b54b2b73982f", "owner 0c1d2e3f-4a5b-5c7d-8e9f-0b1c2d3e4f50", 900*time.Millisecond, 100*time.Millisecond, 1)
 	late.Payload.servedAfter = true
 	d := oWord(t, Decide(oInput(path, rec, live, []Earlier{aside, late}, nil)), r, f)
 	oRefused(t, "the recorded group at a place round F served only after the call, given in another order than mock-50", d, RefusalUnknown, "mock-50", "mock-45")
