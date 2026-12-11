@@ -3873,19 +3873,6 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// exactly the one client that's actually speaking SSLRequest.
 	// This keeps the short-greeting deadlock (Redis PING, memcached
 	// 'quit', etc.) off the default code path.
-	if p.noCARecord.Load() && rule.Mode == models.MODE_RECORD && isPostgresSSLRequestPrefix(testBuffer) {
-		if sslBuf, perr := reader.Peek(8); perr == nil && isPostgresSSLRequest(sslBuf) {
-			srcConn = &util.Conn{
-				Conn:   srcConn,
-				Reader: reader,
-				Logger: p.logger,
-			}
-			p.reportNoCADBTLSPassthrough("PostgreSQL", dstAddr, sourcePort, outgoingOpts.SrcPid)
-			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
-				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
-			}, nil, dstAddr, "")
-		}
-	}
 	if !p.noCARecord.Load() && agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
 		sslBuf, perr := reader.Peek(8)
 		if perr != nil {

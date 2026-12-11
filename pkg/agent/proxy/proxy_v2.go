@@ -351,7 +351,8 @@ func (p *Proxy) recordViaSupervisor(
 		// In no-CA record mode, never terminate in-band DB TLS upgrades with a
 		// Keploy MITM CA. Leaving TLSUpgradeFn nil makes relay.handleUpgradeTLS
 		// release the client hold and forward the client's raw TLS ClientHello
-		// straight to the real DB server while charging CaptureLossSTARTTLS.
+		// straight to the real DB server while charging CaptureLossSTARTTLS. A
+		// Postgres server that declines TLS goes on in cleartext, recorded.
 		dstAddr := ""
 		if opts.DstCfg != nil {
 			dstAddr = opts.DstCfg.Addr
