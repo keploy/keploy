@@ -11,10 +11,10 @@
 #   (provenswitch.AgentArgs).
 # - KEPLOY_PG_V3_LOG_BIND_VALUES=1 puts the raw bind values in the Postgres
 #   replayer's miss lines.
-# - KEPLOY_INTERNAL=1, which every workflow sets, marks the run's telemetry as
-#   keploy's own (pkg/platform/telemetry InternalWhy), so the daily product
-#   metrics leave keploy's CI out of the users' numbers; sudo drops it, and a
-#   keploy started under sudo would send its events as a user's.
+# - KEPLOY_INTERNAL=1, which every workflow sets, emits keploy_internal_env=true
+#   on the run's telemetry (pkg/platform/telemetry), so server-side metrics
+#   leave keploy's CI out of the users' numbers; sudo drops it, and a keploy
+#   started under sudo would omit that raw fact.
 # A workflow that sets another KEPLOY_ variable in an env: block adds it here,
 # or to the names keploy does not read in sudo_env.tests.sh, whose case for
 # that fails until it is in one of them.

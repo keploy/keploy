@@ -164,8 +164,8 @@ func detectCIOrInvoker() (bool, string) {
 }
 
 // CIVariables returns the CI provider detection environment variables read by
-// detectCIOrInvoker and keployCIRun. Exported solely for cross-package test
-// hygiene so tests in other packages can clear runner state hermetically
+// detectCIOrInvoker and the raw-fact helpers. Exported solely for cross-package
+// test hygiene so tests in other packages can clear runner state hermetically
 // (including when running inside GitHub Actions or Woodpecker CI).
 func CIVariables() []string {
 	vars := make([]string, 0, len(ciProviders)+3)

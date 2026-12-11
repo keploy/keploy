@@ -306,7 +306,8 @@ func (tel *Telemetry) sendTracked(eventType string, output ...map[string]interfa
 }
 
 func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[string]interface{}) {
-	if !tel.Enabled || !sendsTo(teleURL) {
+	targetURL := teleURL
+	if !tel.Enabled || !sendsTo(targetURL) {
 		return
 	}
 
@@ -327,31 +328,31 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 		EventType: eventType,
 		CreatedAt: currentNow().UTC().Unix(),
 	}
+	meta := make(map[string]interface{})
 	if len(output) > 0 && output[0] != nil {
-		event.Meta = output[0]
-	} else {
-		event.Meta = map[string]interface{}{}
-	}
-
-	tel.GlobalMap.Range(func(key, value interface{}) bool {
-		if k, ok := key.(string); ok {
-			event.Meta[k] = value
+		for k, v := range output[0] {
+			if !isReservedMetaKey(k) {
+				meta[k] = v
+			}
 		}
-		return true
-	})
-	// keploy's own run (InternalWhy) says so on every event, as the
-	// enterprise CLI's and the VS Code extension's do, so the daily analysis
-	// leaves it out of the users' numbers. Here, before the goroutine: Meta
-	// may be the caller's map.
-	if why := InternalWhy(tel.KeployVersion); why != "" {
-		event.Meta["internal"] = true
-		event.Meta["internal_why"] = why
 	}
+	if tel.GlobalMap != nil {
+		tel.GlobalMap.Range(func(key, value interface{}) bool {
+			if k, ok := key.(string); ok && !isReservedMetaKey(k) {
+				meta[k] = value
+			}
+			return true
+		})
+	}
+	// Attach raw environment and host facts without making any client-side
+	// internal/customer verdict. Here, before the goroutine, on a fresh map
+	// so caller maps are never mutated.
+	attachRawFacts(meta)
 	if bpfsafety.UnprotectedTrampolinesActive() {
-		event.Meta["bpf_unprotected_trampolines"] = true
+		meta["bpf_unprotected_trampolines"] = true
 	}
 	if bpfsafety.StaleTrampolineDetected() {
-		event.Meta["bpf_stale_trampoline"] = true
+		meta["bpf_stale_trampoline"] = true
 	}
 
 	edition := strings.ToLower(strings.TrimSpace(tel.Edition))
@@ -362,7 +363,8 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 	event.OS = runtime.GOOS
 	event.KeployVersion = tel.KeployVersion
 	event.Edition = edition
-	event.Meta["edition"] = edition
+	meta["edition"] = edition
+	event.Meta = meta
 	event.Arch = runtime.GOARCH
 
 	go func() {
@@ -377,6 +379,9 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			defer func() { _ = recover() }()
 			event.IsCI, event.CIProvider = detectCIOrInvoker()
 			event.GitRepo = detectGitRepo()
+			if hostSentinelPresent() {
+				event.Meta[internalBoxSentinelKey] = true
+			}
 		}()
 
 		event.SentAt = currentNow().UTC().Format(time.RFC3339)
@@ -386,7 +391,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			return
 		}
 
-		req, err := http.NewRequest(http.MethodPost, teleURL, bytes.NewBuffer(bin))
+		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBuffer(bin))
 		if err != nil {
 			return
 		}
@@ -398,7 +403,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			return
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}()
 }
 
