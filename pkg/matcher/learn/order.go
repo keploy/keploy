@@ -1021,6 +1021,16 @@ func idLongWords(rd textReading, w readWord) []int {
 	return long
 }
 
+// lowEntropyCrossScope reports whether a scalar carries too little entropy
+// (a 1-bit boolean or single-digit integer) to infer a cross-scope startup
+// binding from a non-client mock.
+func lowEntropyCrossScope(rec, live string) bool {
+	if (rec == "true" || rec == "false") && (live == "true" || live == "false") {
+		return true
+	}
+	return wordBits(rec) < 4 && wordBits(live) < 4
+}
+
 // idChance reports, for w, a piece of one id the call minted (long:
 // mintedLong), whether the place at i holds it as chance would. It is no
 // value the test gave keploy, nor a body that declares no media type (the
@@ -1443,6 +1453,8 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		case evShown:
 			if moved[i] != "" {
 				ev, p.why = evUnknown, moved[i]
+			} else if !p.gave && !p.given && !piece && p.startUp && lowEntropyCrossScope(w.Rec, w.Live) {
+				ev, p.why = evUnknown, "its startup value carries too little entropy to bind across tests"
 			}
 		}
 		switch ev {

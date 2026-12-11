@@ -858,12 +858,31 @@ func unchangedFor(p evPlace, r, f string) bool {
 func movedField(p evPlace, r, f string) string {
 	rf, okR := p.t.rec.fieldsWith(r)
 	lf, okL := p.t.live.fieldsWith(f)
-	switch {
-	case !okR || !okL:
+	if !okR || !okL {
 		return "past the call's budget"
-	case slices.ContainsFunc(rf, func(a fieldAt) bool { return slices.Contains(lf, a) }):
-		return ""
-	case len(lf) > 0:
+	}
+	var shared []fieldAt
+	for _, a := range rf {
+		if slices.Contains(lf, a) {
+			shared = append(shared, a)
+		}
+	}
+	if len(shared) > 0 {
+		rt, okRT := fieldTexts(p.t.rec, shared)
+		lt, okLT := fieldTexts(p.t.live, shared)
+		if !okRT || !okLT {
+			return "past the call's budget"
+		}
+		for _, a := range shared {
+			x, inR := rt[a]
+			y, inL := lt[a]
+			if inR && inL && x != y {
+				return ""
+			}
+		}
+		return "its view kept " + cmp.Or(shared[0].path, p.path, "the field") + " unchanged across both runs (holding both " + strconv.Quote(r) + " and " + strconv.Quote(f) + " in the same text)"
+	}
+	if len(lf) > 0 {
 		return "its view gave " + strconv.Quote(f) + " at " + lf[0].path + ", not at a field whose recorded text holds " + strconv.Quote(r)
 	}
 	return "its view holds " + strconv.Quote(f) + " at no one field"

@@ -54,6 +54,26 @@ func declaredOffset(o models.ClockOffset) (models.ClockOffset, bool) {
 	return models.ClockOffset{Min: o.Min, Max: o.Max, Res: o.Res}, true
 }
 
+// clockNarrowsDeclared reports whether a learned clock check strictly narrows
+// the check declared by a keploy.yml kind: clock rule (declaredOffset).
+// A form-only check (Form != "") is wider than any range and never narrows.
+// When the declared rule holds zero (Plain), any learned non-plain offset
+// narrows it by excluding zero (e.g. a slow learning pass inferring clock - 1s
+// on a {min: -1s, max: 0s} rule). When the declared rule is one-sided, any
+// learned plain read, narrower [Min, Max] bounds, or phase/step lock narrows it.
+func clockNarrowsDeclared(learned, declared models.ClockOffset) bool {
+	if learned.Form != "" {
+		return false
+	}
+	if declared.Plain() {
+		return !learned.Plain()
+	}
+	if learned.Plain() {
+		return true
+	}
+	return learned.Min > declared.Min || learned.Max < declared.Max || learned.Step > learned.Res
+}
+
 // declaredClock decides the changed instant c at path, which src declares
 // a read of the clock, from d, learning's decision of it (see above).
 // A cannot-check refusal (e.g. an inferred offset on a protocol that does not
@@ -61,10 +81,19 @@ func declaredOffset(o models.ClockOffset) (models.ClockOffset, bool) {
 // declaredClockDropOK holds (declaredClockHolds and declaredClockComparable),
 // matching DeclaredClockLearned's declaredUnread rule on HTTP: dc.clock still
 // refuses if the call's own answer echoes the moment.
+// When learning inferred a clock check that narrows the declared range
+// (clockNarrowsDeclared), the declared range is validated and kept instead so
+// slow-pass learning overhead never tightens a declared rule.
 func (dc *decider) declaredClock(path string, at variables.Address, n int, c changedInstant, src Source, d Decision) Decision {
+	off, ok := declaredOffset(src.Clock)
+	hadClock := d.Outcome == OutcomeClock
 	switch {
-	case d.Outcome == OutcomeValue || d.Outcome == OutcomeClock:
+	case d.Outcome == OutcomeValue:
 		return d
+	case hadClock:
+		if d.Clock == nil || !ok || !declaredClockComparable(src, dc.in.Window) || !clockNarrowsDeclared(*d.Clock, off) {
+			return d
+		}
 	case d.Refusal != nil && !clockSettles[d.Refusal.Kind]:
 		settleable := d.Refusal.Kind == RefusalCannotCheck || d.Refusal.Kind == RefusalNoClockRead
 		if !settleable || !dc.declaredClockDropOK(path, src, c) {
@@ -72,18 +101,29 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 		}
 	}
 	why := "keploy.yml's rule " + src.Rule + " declares it a read of the clock from " + src.Clock.Min.String() + " to " + src.Clock.Max.String() + " of its call's span, at " + src.Clock.Res.String()
-	off, ok := declaredOffset(src.Clock)
 	w := dc.in.Window
 	switch {
 	case !ok:
+		if hadClock {
+			return d
+		}
 		return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", a range keploy does not check (a resolution of none, or a max below its min)", nil, dc.fieldNoise(path))
 	case w == nil:
+		if hadClock {
+			return d
+		}
 		return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and keploy knows no span of the call", nil, dc.fieldNoise(path))
 	case c.rm == nil || c.lm == nil:
+		if hadClock {
+			return d
+		}
 		return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", and keploy reads no moment in its value in a run (a number it matches by its text alone)", nil, dc.fieldNoise(path))
 	}
 	cd := dc.clock(path, at, n, c, off, why, false)
 	if cd.Outcome != OutcomeClock {
+		if hadClock {
+			return d
+		}
 		return cd
 	}
 	runs := []struct {
@@ -93,6 +133,9 @@ func (dc *decider) declaredClock(path string, at variables.Address, n int, c cha
 	}{{"the recorded value", dc.in.Rec.Leaves[path], w.Rec}, {"round F's value", dc.in.Live.Leaves[path], w.F}}
 	for _, r := range runs {
 		if held, no := CheckClockRead(path, *cd.Clock, r.leaf, r.span, true); !held {
+			if hadClock {
+				return d
+			}
 			return dc.refuse(path, at, n, c.r, c.l, RefusalNoClockRead, why+", yet "+r.name+" is no such read in its run: "+no, nil, dc.fieldNoise(path))
 		}
 	}
@@ -293,7 +336,11 @@ func DeclaredClockLearned(ln Learned, src Source, w *Window, timeForm bool) Lear
 	// rules on !ComparesOffsets windows keep their unread refusal (and client
 	// bindings).
 	declaredUnread := ln.Kind == KindUnaccounted && ln.unreadWhy != "" && ln.unreadWhy == ln.Why && canOverride
-	settles := ln.Kind == KindVariable && ln.From.Echo || clientVar || declaredUnread || ln.Kind == KindNoise ||
+	narrowed := false
+	if learned, hasClock := ln.Clock(); hasClock && ok && canOverride && clockNarrowsDeclared(learned, off) {
+		narrowed = true
+	}
+	settles := ln.Kind == KindVariable && ln.From.Echo || clientVar || declaredUnread || narrowed || ln.Kind == KindNoise ||
 		ln.Kind == KindUnaccounted && ln.sourceWhy != "" && ln.sourceWhy == ln.Why
 	if !settles {
 		return ln
@@ -332,7 +379,7 @@ func DeclaredClockLearned(ln Learned, src Source, w *Window, timeForm bool) Lear
 			no = "round F's value is no such read in its run: " + liveNo
 		}
 	}
-	if timeForm && (!clientVar && !declaredUnread || read != nil) {
+	if timeForm && (!clientVar && !declaredUnread && !narrowed || read != nil) {
 		// The time default checks a time by its form alone, a read the
 		// rule's range holds too (timeDefault), and one its two runs wrote
 		// in two forms by either (timeForms), never by the range. For a
