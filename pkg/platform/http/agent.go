@@ -4261,33 +4261,39 @@ func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
 // token, so this inherits the same guard as every other control-plane call. The
 // returned bytes are a PEM certificate — public material, never the private key.
 func (a *AgentClient) fetchAgentCA(ctx context.Context) ([]byte, error) {
+	pem, _, err := a.fetchAgentCAWithFlags(ctx)
+	return pem, err
+}
+
+func (a *AgentClient) fetchAgentCAWithFlags(ctx context.Context) ([]byte, bool, error) {
 	url := fmt.Sprintf("%s/ca", a.conf.AgentURI())
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build CA request: %w", err)
+		return nil, false, fmt.Errorf("failed to build CA request: %w", err)
 	}
 	res, err := doAgent(&a.client, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to request the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to request the agent CA: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode == http.StatusNoContent && res.Header.Get(models.AgentNoCAHeader) == "1" {
-		return nil, errAgentNoCARecord
+		return nil, false, errAgentNoCARecord
 	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-		return nil, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		return nil, false, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
 	}
+	skipJava := res.Header.Get(models.AgentSkipJavaTrustStoreHeader) == "1"
 	// Cap the read: a CA PEM is a few KB; a megabyte ceiling is generous and
 	// bounds a misbehaving endpoint.
 	certPEM, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to read the agent CA: %w", err)
 	}
 	if len(certPEM) == 0 {
-		return nil, fmt.Errorf("agent returned an empty CA certificate")
+		return nil, false, fmt.Errorf("agent returned an empty CA certificate")
 	}
-	return certPEM, nil
+	return certPEM, skipJava, nil
 }
 
 // runFlagsOf takes the app's published ports, networks and host entries out
@@ -4643,7 +4649,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// write host files no app reads — so it is skipped there. The files are
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
-		certPEM, caErr := a.fetchAgentCA(ctx)
+		certPEM, skipJavaTrustStore, caErr := a.fetchAgentCAWithFlags(ctx)
 		if shouldSkipClientCASetup(caErr, opts.Mode) {
 			a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
 		} else if caErr != nil {
@@ -4653,7 +4659,10 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 		} else {
 			// TODO : Proxy or TLS should not be imported in the agent
 			// This is done because to set env variable for TLS
-			if err = ptls.SetupCaCertEnv(ctx, a.logger, certPEM); err != nil {
+			caOpts := ptls.CAEnvOptions{
+				SkipJavaTrustStore: skipJavaTrustStore && opts.Mode == models.MODE_RECORD,
+			}
+			if err = ptls.SetupCaCertEnvWithOptions(ctx, a.logger, certPEM, caOpts); err != nil {
 				utils.LogError(a.logger, err, "failed to set TLS environment")
 				return err
 			}
