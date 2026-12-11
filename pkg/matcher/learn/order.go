@@ -1363,6 +1363,7 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 	// By place, only where one shows it moved: most words have none.
 	var moved map[int]string
 	shown := false
+	wholeScalar := w.Rec == rec && w.Live == live
 	// held: what each place's texts hold of the word, asked once here,
 	// before any place is judged (oneRun reads every asked place's), and
 	// read again below, where orderUnknown and swapUnknown may have changed
@@ -1396,6 +1397,9 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 					moved = map[int]string{}
 				}
 				moved[i] = why
+			} else if p.startUp && wholeScalar && lowEntropyCrossScope(w.Rec, w.Live) {
+				// Demoted below in loop 2: do not mark shown here so
+				// orderUnknown still runs when no other place proves the link.
 			} else {
 				shown = true
 			}
@@ -1443,6 +1447,8 @@ func (dc *decider) wordBy(path string, bare variables.Address, rec, live, text s
 		case evShown:
 			if moved[i] != "" {
 				ev, p.why = evUnknown, moved[i]
+			} else if p.startUp && wholeScalar && lowEntropyCrossScope(w.Rec, w.Live) {
+				ev, p.why = evUnknown, "its startup value carries too little entropy to bind across tests"
 			}
 		}
 		switch ev {
@@ -4761,4 +4767,23 @@ func givenName(path string) string {
 		return path[i+1:]
 	}
 	return path
+}
+
+// lowEntropyCrossScope reports whether a whole scalar value carries too little
+// entropy (a boolean/yes-no flag, lone hex letter, or single-digit integer)
+// to infer a startup-to-test binding from a non-client mock.
+func lowEntropyCrossScope(rec, live string) bool {
+	return lowEntropyScalar(rec) && lowEntropyScalar(live)
+}
+
+func lowEntropyScalar(s string) bool {
+	return isLowEntropyFlag(s) || wordBits(s) < 4
+}
+
+func isLowEntropyFlag(s string) bool {
+	switch strings.ToLower(s) {
+	case "true", "false", "t", "f", "yes", "no":
+		return true
+	}
+	return len(s) == 1 && ((s[0] >= 'a' && s[0] <= 'f') || (s[0] >= 'A' && s[0] <= 'F'))
 }

@@ -1454,6 +1454,38 @@ func (o Order) ServedView(m *models.Mock, r Raw) Raw {
 	return statedView(r, unstated && ok, recorded, unread, loads, read).asOfArrival()
 }
 
+// ServedViewMock returns the single live *models.Mock view stated for m in
+// this order (or m itself when every serve was stated as-recorded). known is
+// false when the order carries no tracker; ok is false when m has no stated
+// view, an unread view, or multiple distinct views.
+func (o Order) ServedViewMock(m *models.Mock) (view *models.Mock, known, ok bool) {
+	if o.t == nil || m == nil {
+		return nil, false, false
+	}
+	id := MockID(m)
+	o.t.mu.Lock()
+	after := o.servedAfterLocked(id)
+	recorded, _, loads, unread, stated := o.viewsLocked(id)
+	o.t.mu.Unlock()
+	if after || !stated || unread {
+		return nil, true, false
+	}
+	if len(loads) == 0 {
+		if recorded {
+			return m, true, true
+		}
+		return nil, true, false
+	}
+	if recorded || len(loads) > 1 {
+		return nil, true, false
+	}
+	v, err := loads[0]()
+	if err != nil || v == nil {
+		return nil, true, false
+	}
+	return v, true, true
+}
+
 // statedView is r, a recording of m F served whose view no adapter stated
 // yet, with the view the statements of F's serves of m give it (ServedView),
 // where every serve was told (told): as recorded where each was told so;

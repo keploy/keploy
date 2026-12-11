@@ -1108,21 +1108,47 @@ type fieldAt struct {
 	in   string
 }
 
-// fieldWords is what the index keeps of a text's fields: each field, and,
-// by word, the fields (indices into at) whose own text holds it.
+// fieldWords is what the index keeps of a text's fields: each field, its
+// deterministic 64-bit text hash (parallel to at), and, by word, the fields
+// (indices into at) whose own text holds it.
 type fieldWords struct {
-	at []fieldAt
-	of map[string][]int32
+	at  []fieldAt
+	sum []uint64
+	of  map[string][]int32
+}
+
+// fieldHash pairs a field's location with the 64-bit hash of its text, so
+// callers can test whether a field changed between runs in O(1) without
+// re-reading payloads or re-walking JSON.
+type fieldHash struct {
+	at  fieldAt
+	sum uint64
+}
+
+func hashFieldText(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	h ^= uint64(len(s))
+	h *= prime64
+	return h
 }
 
 // fieldWordsBytes is what a field view holds, each part as the runtime
 // allocates it (allocBytes): its map's header and first group
-// (fieldFirstBytes), its list of fields by capacity (fieldsAtBytes), each
-// field's path and name, and each word its map slot (fieldSlotBytes), its
-// letters, and its list of fields by capacity (4 bytes an index), as append
-// grew it. fieldsWith counts a view as it builds it by the same parts.
+// (fieldFirstBytes), its list of fields and hashes by capacity
+// (fieldsAtBytes + fieldsSumBytes), each field's path and name, and each word
+// its map slot (fieldSlotBytes), its letters, and its list of fields by
+// capacity (4 bytes an index), as append grew it. fieldsWith counts a view as
+// it builds it by the same parts.
 func fieldWordsBytes(f fieldWords) int64 {
-	n := fieldFirstBytes + fieldsAtBytes(cap(f.at))
+	n := fieldFirstBytes + fieldsAtBytes(cap(f.at)) + fieldsSumBytes(cap(f.sum))
 	for _, a := range f.at {
 		n += allocBytes(len(a.path), false) + allocBytes(len(a.in), false)
 	}
@@ -1134,6 +1160,9 @@ func fieldWordsBytes(f fieldWords) int64 {
 
 // fieldsAtBytes is what a view's list of n fields' places holds.
 func fieldsAtBytes(n int) int64 { return allocBytes(uintptr(n)*unsafe.Sizeof(fieldAt{}), true) }
+
+// fieldsSumBytes is what a view's list of n field text hashes holds.
+func fieldsSumBytes(n int) int64 { return allocBytes(uintptr(n)*8, false) }
 
 // A view's word's slot in its map (mapSlotBytes), and the map's header and
 // first group.
@@ -1197,6 +1226,45 @@ func (fw fieldWords) with(w string) (at []fieldAt) {
 	return at
 }
 
+// withHashes are the fields of the view that hold w, with each field's
+// cached text hash.
+func (fw fieldWords) withHashes(w string) (at []fieldHash) {
+	for _, k := range fw.of[w] {
+		at = append(at, fieldHash{at: fw.at[k], sum: fw.sum[k]})
+	}
+	return at
+}
+
+// fieldsWithHashes behaves like fieldsWith while returning each matching
+// field's cached 64-bit text hash so callers can detect unchanged fields in
+// O(1) without re-reading the payload.
+func (t *readerText) fieldsWithHashes(w string) (at []fieldHash, read bool) {
+	if fw, ok := t.setFields(); ok {
+		return fw.withHashes(w), true
+	}
+	defer func() { t.held = nil }()
+	x := t.x
+	fw, scanned, ok := indexOnce(t, func(e *readerEntry) *answer[fieldWords] { return &e.fields },
+		func(s string, fields []rawField, room int64) (fieldWords, bool) {
+			own := t.e.own(s)
+			callFieldBuilds.Add(1)
+			return buildFieldWords(s, fields, room, func(n, held int64) { x.peak = max(x.peak, x.used+own+n+held) })
+		}, fieldWordsBytes, func(s string, fields []rawField) {
+			own := t.e.own(s)
+			eachField(s, fields, func(f fieldAt, text string) {
+				forms, held := formsHeld(text)
+				x.peak = max(x.peak, x.used+own+held)
+				if heldIn(forms, w, 0, 1, 2) {
+					at = append(at, fieldHash{at: f, sum: hashFieldText(text)})
+				}
+			})
+		})
+	if scanned || !ok {
+		return at, ok
+	}
+	return fw.withHashes(w), true
+}
+
 // buildFieldWords is the field view of s, the text read now with its
 // recording's fields, built within room bytes by the index's count (counted
 // word by word, with the field it reads and that field's forms; room < 0:
@@ -1210,10 +1278,13 @@ func buildFieldWords(s string, fields []rawField, room int64, peak func(n, held 
 			return
 		}
 		forms, held := formsHeld(text)
-		k, ats := int32(len(fw.at)), append(fw.at, f)
-		head := fieldsAtBytes(cap(ats)) - fieldsAtBytes(cap(fw.at)) + allocBytes(len(f.path), false) + allocBytes(len(f.in), false)
+		k, ats, sums := int32(len(fw.at)), append(fw.at, f), append(fw.sum, hashFieldText(text))
+		head := fieldsAtBytes(cap(ats)) - fieldsAtBytes(cap(fw.at)) +
+			fieldsSumBytes(cap(sums)) - fieldsSumBytes(cap(fw.sum)) +
+			allocBytes(len(f.path), false) + allocBytes(len(f.in), false)
 		if fits = n+head+held <= room; fits {
 			fw.at = ats
+			fw.sum = sums
 			n += head
 		}
 		for _, form := range forms {
@@ -1441,17 +1512,43 @@ func eachField(s string, fields []rawField, yield func(fieldAt, string)) {
 			}
 		}
 		values, leaves := 0, 0
+		body := text
 		if !f.key {
-			values = walkJSON(text, false, func(string, bool, string) { leaves++ })
+			if inner := mongoSectionJSON(text); inner != "" {
+				body = inner
+			}
+			values = walkJSON(body, false, func(string, bool, string) { leaves++ })
 		}
 		if values == 0 || leaves == 0 {
 			yield(fieldAt{f.path, f.key, in}, text)
 			continue
 		}
-		walkJSON(text, values > 1, func(path string, key bool, leaf string) {
+		walkJSON(body, values > 1, func(path string, key bool, leaf string) {
 			yield(fieldAt{strings.TrimSuffix(f.path+"."+path, "."), key, in}, leaf)
 		})
 	}
+}
+
+// mongoSectionJSON unwraps a recorded MongoDB OP_MSG section wrapper
+// ("{ SectionSingle msg: <JSON> }" or
+// "{ SectionSingle identifier: <name> , msgs: [ <JSON>, ... ] }") so eachField
+// walks its embedded JSON document(s) leaf by leaf instead of treating the
+// entire reply section as one opaque field.
+func mongoSectionJSON(text string) string {
+	s := strings.TrimSpace(text)
+	if !strings.HasPrefix(s, "{ SectionSingle ") || !strings.HasSuffix(s, " }") {
+		return ""
+	}
+	inner := strings.TrimSpace(s[len("{ SectionSingle ") : len(s)-2])
+	if rest, ok := strings.CutPrefix(inner, "msg:"); ok {
+		return strings.TrimSpace(rest)
+	}
+	if strings.HasPrefix(inner, "identifier:") {
+		if _, rest, ok := strings.Cut(inner, ", msgs:"); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
 }
 
 // keysOf reports whether one of fields is a key (keyed), and one an oddKey

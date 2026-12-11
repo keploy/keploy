@@ -1762,7 +1762,7 @@ func TestReaderAFieldViewCountsEachWordsSlotAndList(t *testing.T) {
 		t.Fatalf("fixture: at %v read %v kept %v; want x at two fields and the view kept", at, read, r.e.fields.ok)
 	}
 	v := r.e.fields.v
-	want := 48 + mapGroupBytes(40, true) + allocBytes(40*cap(v.at), true)
+	want := 48 + mapGroupBytes(40, true) + allocBytes(40*cap(v.at), true) + allocBytes(8*cap(v.sum), false)
 	for _, a := range v.at {
 		want += allocBytes(len(a.path), false) + allocBytes(len(a.in), false)
 	}

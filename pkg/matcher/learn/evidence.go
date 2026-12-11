@@ -850,21 +850,36 @@ func unchangedFor(p evPlace, r, f string) bool {
 }
 
 // movedField is why p does not show r and f in both runs though its texts
-// hold them: no one field holds r in the recording and f in round F's view
-// (inOneField's rule), so F gave the word at another field than the
-// recorded one (main reads a recording field by field). "" where one field
-// holds both. It reads each text's fields once: past the budget each read
-// scans the text.
+// hold them: either no one field holds r in the recording and f in round F's
+// view (inOneField's rule), or every field holding both kept the same text
+// hash across both runs (for example an unchanged status field beside a
+// changed field in the same reply). "" where at least one shared field
+// changed its text between runs. Answered in O(1) from the cached field index.
 func movedField(p evPlace, r, f string) string {
-	rf, okR := p.t.rec.fieldsWith(r)
-	lf, okL := p.t.live.fieldsWith(f)
-	switch {
-	case !okR || !okL:
+	rf, okR := p.t.rec.fieldsWithHashes(r)
+	lf, okL := p.t.live.fieldsWithHashes(f)
+	if !okR || !okL {
 		return "past the call's budget"
-	case slices.ContainsFunc(rf, func(a fieldAt) bool { return slices.Contains(lf, a) }):
-		return ""
-	case len(lf) > 0:
-		return "its view gave " + strconv.Quote(f) + " at " + lf[0].path + ", not at a field whose recorded text holds " + strconv.Quote(r)
+	}
+	var shared fieldAt
+	hasShared := false
+	for _, a := range rf {
+		for _, b := range lf {
+			if a.at == b.at {
+				if a.sum != b.sum {
+					return ""
+				}
+				if !hasShared {
+					shared, hasShared = a.at, true
+				}
+			}
+		}
+	}
+	if hasShared {
+		return "its view kept " + cmp.Or(shared.path, p.path, "the field") + " unchanged across both runs (holding both " + strconv.Quote(r) + " and " + strconv.Quote(f) + " in the same text)"
+	}
+	if len(lf) > 0 {
+		return "its view gave " + strconv.Quote(f) + " at " + lf[0].at.path + ", not at a field whose recorded text holds " + strconv.Quote(r)
 	}
 	return "its view holds " + strconv.Quote(f) + " at no one field"
 }
