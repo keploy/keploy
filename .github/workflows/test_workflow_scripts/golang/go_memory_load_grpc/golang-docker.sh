@@ -487,6 +487,9 @@ run_loadtest() {
 section "Building sample application images"
 docker_build_retry docker compose build
 
+section "Pulling sample compose service images"
+COMPOSE_PROFILES=loadtest docker_compose_pull_retry
+
 section "Cleaning previous artifacts"
 sudo rm -rf keploy/
 rm -f record.txt test.txt docker-compose-tmp.yaml "$MEMORY_VIOLATION_FILE" "$MEMORY_USAGE_LOG"

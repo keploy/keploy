@@ -5,8 +5,9 @@ source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_s
 # test_run_count, and keploy_exited: names a keploy command that exited non-zero.
 source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/keploy-exit-helpers.sh"
 
-# Build Docker Image
+# Build Docker Image and pre-pull compose dependency images with retry.
 docker_build_retry docker compose build
+docker_compose_pull_retry
 
 # Remove any preexisting keploy tests and mocks.
 sudo rm -rf keploy/
