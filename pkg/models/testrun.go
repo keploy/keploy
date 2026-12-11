@@ -1414,6 +1414,10 @@ func StringToTestSetStatus(s string) (TestSetStatus, error) {
 		return TestSetStatusFaultUserApp, nil
 	case "INTERNAL_ERR":
 		return TestSetStatusInternalErr, nil
+	case "SCRIPT_FAULT":
+		return TestSetStatusFaultScript, nil
+	case "IGNORED":
+		return TestSetStatusIgnored, nil
 	case "NO_TESTS_TO_RUN":
 		return TestSetStatusNoTestsToRun, nil
 	default:
