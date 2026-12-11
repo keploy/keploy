@@ -1,0 +1,677 @@
+package pkg
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+)
+
+type replayTLSTestCert struct {
+	tls  tls.Certificate
+	pool *x509.CertPool
+}
+
+func replayTLSNewCert(t *testing.T, cn string, serial int64) replayTLSTestCert {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: cn},
+		DNSNames:              []string{cn, "localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return replayTLSTestCert{
+		tls:  tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+		pool: pool,
+	}
+}
+
+type replayTLSFourTuple struct {
+	local  netip.AddrPort
+	remote netip.AddrPort
+}
+
+type replayTLSRecordingListener struct {
+	net.Listener
+	mu       sync.Mutex
+	accepted []replayTLSFourTuple
+}
+
+func (l *replayTLSRecordingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	local, okL := addrToAddrPort(conn.LocalAddr())
+	remote, okR := addrToAddrPort(conn.RemoteAddr())
+	if okL && okR {
+		l.mu.Lock()
+		l.accepted = append(l.accepted, replayTLSFourTuple{local: local, remote: remote})
+		l.mu.Unlock()
+	}
+	return conn, nil
+}
+
+func (l *replayTLSRecordingListener) lastAccepted() (replayTLSFourTuple, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.accepted) == 0 {
+		return replayTLSFourTuple{}, false
+	}
+	return l.accepted[len(l.accepted)-1], true
+}
+
+func replayTLSHTTPTestCase(rawURL string, protoMajor int) *models.TestCase {
+	return &models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    "tls-http-test",
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        rawURL,
+			ProtoMajor: protoMajor,
+			ProtoMinor: 1,
+			Header:     map[string]string{},
+		},
+	}
+}
+
+func replayTLSStreamTestCase(rawURL string) *models.TestCase {
+	return &models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    "tls-stream-test",
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        rawURL,
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     map[string]string{"Accept": "text/event-stream"},
+		},
+		HTTPResp: models.HTTPResp{
+			StatusCode: http.StatusOK,
+			Header:     map[string]string{"Content-Type": "text/event-stream"},
+		},
+	}
+}
+
+func replayTLSGRPCTestCase(authority string) *models.TestCase {
+	tc := grpcTestCase(authority, []models.GrpcLengthPrefixedMessage{{}})
+	tc.GrpcReq.Headers.PseudoHeaders[":scheme"] = "https"
+	return tc
+}
+
+func assertUnknownAuthorityErr(t *testing.T, err error, contextMsg string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected x509 error, got nil", contextMsg)
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuth) {
+		t.Fatalf("%s: expected x509.UnknownAuthorityError, got %T: %v", contextMsg, err, err)
+	}
+}
+
+func TestReplayTLS_OwnedHTTPSAndCertRotation(t *testing.T) {
+	cert1 := replayTLSNewCert(t, "local.app.test", 1)
+	cert2 := replayTLSNewCert(t, "local.app.test", 2)
+
+	var activeCert atomic.Pointer[tls.Certificate]
+	activeCert.Store(&cert1.tls)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: tick\ndata: ok\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(r.Proto))
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				NextProtos:   []string{"h2", "http/1.1"},
+				Certificates: []tls.Certificate{*activeCert.Load()},
+			}, nil
+		},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	alwaysOwned := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		return true, nil
+	}
+
+	assertAllHTTPModesPass := func(phase string) {
+		t.Helper()
+		cfg := SimulationConfig{
+			APITimeout:       5,
+			TargetFromURL:    true,
+			PeerOwnerChecker: alwaysOwned,
+		}
+
+		resp1, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), cfg)
+		if err != nil {
+			t.Fatalf("%s: HTTP/1.1 failed: %v", phase, err)
+		}
+		if resp1.StatusCode != http.StatusOK || resp1.Body != "HTTP/1.1" {
+			t.Fatalf("%s: HTTP/1.1 got status=%d body=%q, want 200 HTTP/1.1", phase, resp1.StatusCode, resp1.Body)
+		}
+
+		resp2, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 2), "set", zap.NewNop(), cfg)
+		if err != nil {
+			t.Fatalf("%s: HTTP/2 failed: %v", phase, err)
+		}
+		if resp2.StatusCode != http.StatusOK || resp2.Body != "HTTP/2.0" {
+			t.Fatalf("%s: HTTP/2 got status=%d body=%q, want 200 HTTP/2.0", phase, resp2.StatusCode, resp2.Body)
+		}
+
+		streamResp, err := SimulateHTTPStreaming(context.Background(), replayTLSStreamTestCase(srv.URL+"/events"), "set", zap.NewNop(), cfg)
+		if err != nil {
+			t.Fatalf("%s: SimulateHTTPStreaming failed: %v", phase, err)
+		}
+		body, readErr := io.ReadAll(streamResp.Reader)
+		_ = streamResp.Reader.Close()
+		if readErr != nil {
+			t.Fatalf("%s: streaming read failed: %v", phase, readErr)
+		}
+		if streamResp.StatusCode != http.StatusOK || string(body) != "event: tick\ndata: ok\n\n" {
+			t.Fatalf("%s: streaming got status=%d body=%q", phase, streamResp.StatusCode, string(body))
+		}
+	}
+
+	// Verify pinning cert1 passes before rotation.
+	if _, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		TLSConfig:     &tls.Config{RootCAs: cert1.pool, MinVersion: tls.VersionTLS12},
+	}); err != nil {
+		t.Fatalf("pre-rotation pinned cert1 failed: %v", err)
+	}
+
+	assertAllHTTPModesPass("before cert rotation")
+
+	// Rotate to a brand-new self-signed certificate on the same server.
+	activeCert.Store(&cert2.tls)
+
+	// Confirm the old pinned cert no longer verifies (proving rotation took effect).
+	_, pinnedErr := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		TLSConfig:     &tls.Config{RootCAs: cert1.pool, MinVersion: tls.VersionTLS12},
+	})
+	assertUnknownAuthorityErr(t, pinnedErr, "post-rotation pinned cert1")
+
+	// Automatic peer-ownership trust continues to pass without re-recording or pinning.
+	assertAllHTTPModesPass("after cert rotation")
+}
+
+func TestReplayTLS_OwnedGRPC(t *testing.T) {
+	addr, _ := tlsGRPCServer(t, "orders.test", &streamingServer{respond: [][]byte{pbMsg("pong")}})
+	_, port, _ := net.SplitHostPort(addr)
+	verified := NewTLSVerifiedAddrSet()
+
+	resp, err := SimulateGRPC(context.Background(), replayTLSGRPCTestCase("orders.test:"+port), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		ConfigHost:       "127.0.0.1",
+		TLSVerifiedAddrs: verified,
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("owned TLS gRPC failed: %v", err)
+	}
+	if got := resp.AllMessages(); len(got) != 1 || int(got[0].MessageLength) != len(pbMsg("pong")) {
+		t.Fatalf("unexpected gRPC response messages: %+v", got)
+	}
+	if !verified.Has(addr) {
+		t.Fatalf("expected TLSVerifiedAddrs to mark %s after successful owned TLS handshake", addr)
+	}
+}
+
+func TestReplayTLS_UnownedAndCheckerErrorsFailClosed(t *testing.T) {
+	httpSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	grpcAddr, _ := tlsGRPCServer(t, "orders.test", &streamingServer{respond: [][]byte{pbMsg("pong")}})
+	_, grpcPort, _ := net.SplitHostPort(grpcAddr)
+
+	cases := []struct {
+		name    string
+		checker ReplayPeerOwnerChecker
+	}{
+		{
+			name: "unowned-false-nil",
+			checker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return false, nil
+			},
+		},
+		{
+			name: "checker-error-false",
+			checker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return false, errors.New("lookup failed")
+			},
+		},
+		{
+			name: "checker-error-true",
+			checker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return true, errors.New("lookup failed")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("http/"+tc.name, func(t *testing.T) {
+			_, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(httpSrv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+				APITimeout:       5,
+				TargetFromURL:    true,
+				PeerOwnerChecker: tc.checker,
+			})
+			assertUnknownAuthorityErr(t, err, "http "+tc.name)
+		})
+
+		t.Run("grpc/"+tc.name, func(t *testing.T) {
+			_, err := SimulateGRPC(context.Background(), replayTLSGRPCTestCase("orders.test:"+grpcPort), "set", zap.NewNop(), SimulationConfig{
+				APITimeout:       5,
+				ConfigHost:       "127.0.0.1",
+				PeerOwnerChecker: tc.checker,
+			})
+			assertUnknownAuthorityErr(t, err, "grpc "+tc.name)
+		})
+	}
+}
+
+func TestReplayTLS_TOCTOURevokedDuringHandshakeFailsClosed(t *testing.T) {
+	httpSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	grpcAddr, _ := tlsGRPCServer(t, "orders.test", &streamingServer{respond: [][]byte{pbMsg("pong")}})
+	_, grpcPort, _ := net.SplitHostPort(grpcAddr)
+
+	subtests := []struct {
+		name       string
+		secondBool bool
+		secondErr  error
+		wantSubstr string
+	}{
+		{
+			name:       "revoked-false",
+			secondBool: false,
+			secondErr:  nil,
+			wantSubstr: "ownership revoked",
+		},
+		{
+			name:       "recheck-error",
+			secondBool: true,
+			secondErr:  errors.New("pid reused"),
+			wantSubstr: "pid reused",
+		},
+	}
+
+	for _, st := range subtests {
+		t.Run("http/"+st.name, func(t *testing.T) {
+			var calls atomic.Int32
+			checker := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				if calls.Add(1) == 1 {
+					return true, nil
+				}
+				return st.secondBool, st.secondErr
+			}
+			_, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(httpSrv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+				APITimeout:       5,
+				TargetFromURL:    true,
+				PeerOwnerChecker: checker,
+			})
+			if err == nil || !strings.Contains(err.Error(), st.wantSubstr) {
+				t.Fatalf("expected error containing %q, got %v", st.wantSubstr, err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("expected checker to be called twice (pre-handshake + VerifyConnection), got %d", got)
+			}
+		})
+
+		t.Run("grpc/"+st.name, func(t *testing.T) {
+			var calls atomic.Int32
+			checker := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				if calls.Add(1) == 1 {
+					return true, nil
+				}
+				return st.secondBool, st.secondErr
+			}
+			_, err := SimulateGRPC(context.Background(), replayTLSGRPCTestCase("orders.test:"+grpcPort), "set", zap.NewNop(), SimulationConfig{
+				APITimeout:       5,
+				ConfigHost:       "127.0.0.1",
+				PeerOwnerChecker: checker,
+			})
+			if err == nil || !strings.Contains(err.Error(), st.wantSubstr) {
+				t.Fatalf("expected error containing %q, got %v", st.wantSubstr, err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("expected checker to be called twice (pre-handshake + VerifyConnection), got %d", got)
+			}
+		})
+	}
+}
+
+func TestReplayTLS_ExplicitTLSConfigWinsAndNeverCallsChecker(t *testing.T) {
+	serverCert := replayTLSNewCert(t, "orders.test", 10)
+	wrongCert := replayTLSNewCert(t, "wrong.test", 11)
+
+	httpSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.Proto))
+	}))
+	httpSrv.EnableHTTP2 = true
+	httpSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{serverCert.tls},
+	}
+	httpSrv.StartTLS()
+	t.Cleanup(httpSrv.Close)
+
+	grpcAddr, grpcRoots := tlsGRPCServer(t, "orders.test", &streamingServer{respond: [][]byte{pbMsg("pong")}})
+	_, grpcPort, _ := net.SplitHostPort(grpcAddr)
+
+	var checkerCalls atomic.Int32
+	checker := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		checkerCalls.Add(1)
+		return true, nil
+	}
+
+	_, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(httpSrv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		TargetFromURL:    true,
+		TLSConfig:        &tls.Config{RootCAs: wrongCert.pool, MinVersion: tls.VersionTLS12},
+		PeerOwnerChecker: checker,
+	})
+	assertUnknownAuthorityErr(t, err, "http explicit wrong CA")
+
+	_, err = SimulateGRPC(context.Background(), replayTLSGRPCTestCase("orders.test:"+grpcPort), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		ConfigHost:       "127.0.0.1",
+		TLSConfig:        &tls.Config{RootCAs: wrongCert.pool, MinVersion: tls.VersionTLS12},
+		PeerOwnerChecker: checker,
+	})
+	assertUnknownAuthorityErr(t, err, "grpc explicit wrong CA")
+
+	if got := checkerCalls.Load(); got != 0 {
+		t.Fatalf("expected PeerOwnerChecker to be called 0 times when TLSConfig is set, got %d", got)
+	}
+
+	// Verify cloning prevents mutating caller's TLSConfig.NextProtos across HTTP/2 and gRPC.
+	sharedHTTP := &tls.Config{
+		RootCAs:    serverCert.pool,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}
+	if _, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(httpSrv.URL+"/ping", 2), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		TargetFromURL:    true,
+		TLSConfig:        sharedHTTP,
+		PeerOwnerChecker: checker,
+	}); err != nil {
+		t.Fatalf("http explicit valid CA failed: %v", err)
+	}
+	if !slices.Equal(sharedHTTP.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("caller TLSConfig.NextProtos was mutated by HTTP replay: %v", sharedHTTP.NextProtos)
+	}
+
+	sharedGRPC := &tls.Config{
+		RootCAs:    grpcRoots,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"custom-proto"},
+	}
+	if _, err := SimulateGRPC(context.Background(), replayTLSGRPCTestCase("orders.test:"+grpcPort), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		ConfigHost:       "127.0.0.1",
+		TLSConfig:        sharedGRPC,
+		PeerOwnerChecker: checker,
+	}); err != nil {
+		t.Fatalf("grpc explicit valid CA failed: %v", err)
+	}
+	if !slices.Equal(sharedGRPC.NextProtos, []string{"custom-proto"}) {
+		t.Fatalf("caller TLSConfig.NextProtos was mutated by gRPC replay: %v", sharedGRPC.NextProtos)
+	}
+	if got := checkerCalls.Load(); got != 0 {
+		t.Fatalf("expected PeerOwnerChecker to remain uncalled with valid explicit TLSConfig, got %d", got)
+	}
+}
+
+func TestReplayTLS_TLS11RefusedEvenWhenPeerOwned(t *testing.T) {
+	cert := replayTLSNewCert(t, "legacy.test", 20)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawLn.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := rawLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				tlsSrv := tls.Server(c, &tls.Config{
+					Certificates: []tls.Certificate{cert.tls},
+					MinVersion:   tls.VersionTLS11, // #nosec G402 -- intentionally testing TLS 1.1 refusal
+					MaxVersion:   tls.VersionTLS11,
+				})
+				_ = tlsSrv.Handshake()
+			}(conn)
+		}
+	}()
+
+	var httpCalls atomic.Int32
+	_, err = SimulateHTTP(context.Background(), replayTLSHTTPTestCase("https://"+rawLn.Addr().String()+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			httpCalls.Add(1)
+			return true, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected TLS 1.1 HTTPS server to be refused even when peer is owned")
+	}
+	if httpCalls.Load() == 0 {
+		t.Fatal("expected PeerOwnerChecker to be consulted before TLS 1.1 refusal")
+	}
+
+	_, port, _ := net.SplitHostPort(rawLn.Addr().String())
+	var grpcCalls atomic.Int32
+	_, err = SimulateGRPC(context.Background(), replayTLSGRPCTestCase("legacy.test:"+port), "set", zap.NewNop(), SimulationConfig{
+		APITimeout: 5,
+		ConfigHost: "127.0.0.1",
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			grpcCalls.Add(1)
+			return true, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected TLS 1.1 gRPC server to be refused even when peer is owned")
+	}
+	if grpcCalls.Load() == 0 {
+		t.Fatal("expected PeerOwnerChecker to be consulted before TLS 1.1 gRPC refusal")
+	}
+}
+
+func TestReplayTLS_ExactFourTuplePassedToChecker(t *testing.T) {
+	t.Run("http", func(t *testing.T) {
+		cert := replayTLSNewCert(t, "tuple-http.test", 30)
+		baseLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recLn := &replayTLSRecordingListener{Listener: baseLn}
+
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		_ = srv.Listener.Close()
+		srv.Listener = recLn
+		srv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert.tls},
+		}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		var mu sync.Mutex
+		var seen []replayTLSFourTuple
+		_, err = SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+			APITimeout:    5,
+			TargetFromURL: true,
+			PeerOwnerChecker: func(_ context.Context, local, remote netip.AddrPort) (bool, error) {
+				mu.Lock()
+				seen = append(seen, replayTLSFourTuple{local: local, remote: remote})
+				mu.Unlock()
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("HTTP request failed: %v", err)
+		}
+
+		accepted, ok := recLn.lastAccepted()
+		if !ok {
+			t.Fatal("server did not record an accepted connection")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 2 {
+			t.Fatalf("expected 2 checker calls (pre-handshake + VerifyConnection), got %d", len(seen))
+		}
+		for i, tup := range seen {
+			if !tup.local.IsValid() || tup.local.Port() == 0 || tup.local.Addr().IsUnspecified() {
+				t.Fatalf("call %d: invalid local addr %v", i, tup.local)
+			}
+			if !tup.remote.IsValid() || tup.remote.Port() == 0 || tup.remote.Addr().IsUnspecified() {
+				t.Fatalf("call %d: invalid remote addr %v", i, tup.remote)
+			}
+			if tup.local != accepted.remote || tup.remote != accepted.local {
+				t.Fatalf("call %d: checker saw (%s -> %s), server accepted (%s <- %s)",
+					i, tup.local, tup.remote, accepted.local, accepted.remote)
+			}
+		}
+	})
+
+	t.Run("grpc", func(t *testing.T) {
+		cert := replayTLSNewCert(t, "tuple-grpc.test", 31)
+		baseLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		recLn := &replayTLSRecordingListener{Listener: baseLn}
+		srv := &streamingServer{respond: [][]byte{pbMsg("pong")}}
+		g := grpc.NewServer(
+			grpc.Creds(credentials.NewTLS(&tls.Config{
+				Certificates: []tls.Certificate{cert.tls},
+				MinVersion:   tls.VersionTLS12,
+			})),
+			grpc.ForceServerCodec(rawSrvCodec{}),
+			grpc.UnknownServiceHandler(srv.handle),
+		)
+		go func() { _ = g.Serve(recLn) }()
+		t.Cleanup(func() { g.Stop(); _ = recLn.Close() })
+
+		_, port, _ := net.SplitHostPort(recLn.Addr().String())
+		var mu sync.Mutex
+		var seen []replayTLSFourTuple
+		_, err = SimulateGRPC(context.Background(), replayTLSGRPCTestCase("tuple-grpc.test:"+port), "set", zap.NewNop(), SimulationConfig{
+			APITimeout: 5,
+			ConfigHost: "127.0.0.1",
+			PeerOwnerChecker: func(_ context.Context, local, remote netip.AddrPort) (bool, error) {
+				mu.Lock()
+				seen = append(seen, replayTLSFourTuple{local: local, remote: remote})
+				mu.Unlock()
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("gRPC request failed: %v", err)
+		}
+
+		accepted, ok := recLn.lastAccepted()
+		if !ok {
+			t.Fatal("gRPC server did not record an accepted connection")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 2 {
+			t.Fatalf("expected 2 checker calls (pre-handshake + VerifyConnection), got %d", len(seen))
+		}
+		for i, tup := range seen {
+			if !tup.local.IsValid() || tup.local.Port() == 0 || tup.local.Addr().IsUnspecified() {
+				t.Fatalf("call %d: invalid local addr %v", i, tup.local)
+			}
+			if !tup.remote.IsValid() || tup.remote.Port() == 0 || tup.remote.Addr().IsUnspecified() {
+				t.Fatalf("call %d: invalid remote addr %v", i, tup.remote)
+			}
+			if tup.local != accepted.remote || tup.remote != accepted.local {
+				t.Fatalf("call %d: checker saw (%s -> %s), server accepted (%s <- %s)",
+					i, tup.local, tup.remote, accepted.local, accepted.remote)
+			}
+		}
+	})
+}
