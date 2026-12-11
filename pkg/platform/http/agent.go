@@ -1439,15 +1439,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	}
 
 	// mock outgoing request
-	req, err := newAgentRequest(ctx, "POST", fmt.Sprintf("%s/mock", a.conf.AgentURI()), bytes.NewBuffer(requestJSON))
-	if err != nil {
-		utils.LogError(a.logger, err, "failed to create request for mock outgoing")
-		return fmt.Errorf("error creating request for mock outgoing: %s", err.Error())
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	// Make the HTTP request
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/mock", a.conf.AgentURI()), requestJSON)
 	if err != nil {
 		return fmt.Errorf("failed to send request for mockOutgoing: %s", err.Error())
 	}
@@ -1719,7 +1711,12 @@ func (a *AgentClient) handClockRun(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	// On a connection of its own (ownConnection): hctx is cancelled when this
+	// call returns or the agent exits, and /hooks/clock-run answers 200 with no
+	// body, so reusing the shared pool risks closing the connection under the
+	// next request (golang/go#82547) and avoids stale kept-alive resets.
+	client := a.ownConnection()
+	res, err := doAgent(&client, req)
 	if err != nil {
 		if ctx.Err() == nil {
 			a.sayNoClockRun(fmt.Sprintf("it did not answer: %v", err), noClockRunOther)
@@ -6336,12 +6333,7 @@ func (a *AgentClient) PushSetTable(ctx context.Context, root string, sets map[st
 	if err != nil {
 		return fmt.Errorf("failed to marshal the set table: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/scope/table", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/scope/table", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to push the set table: %w", err)
 	}
@@ -6410,12 +6402,7 @@ func (a *AgentClient) PushProvenTableWithStartupRules(ctx context.Context, table
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/scope/table", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("failed to create scope-table request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/scope/table", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to push scope table: %w", err)
 	}
@@ -6474,12 +6461,7 @@ func (a *AgentClient) PushTestBegins(ctx context.Context, begins map[string]time
 	if err != nil {
 		return fmt.Errorf("failed to marshal the tests' recorded begins: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/replay/clock", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/replay/clock", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to send the agent the tests' recorded begins: %w", err)
 	}
@@ -6545,12 +6527,7 @@ func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table ma
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("failed to create scope-table request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, url, body)
 	if err != nil {
 		return fmt.Errorf("failed to push scope table: %w", err)
 	}
@@ -6583,12 +6560,7 @@ func (a *AgentClient) PushScopeGate(ctx context.Context, run []string, reason st
 	if err != nil {
 		return fmt.Errorf("failed to marshal the scope gate: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/replay/gate", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("failed to create the scope-gate request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/replay/gate", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to push the scope gate: %w", err)
 	}
@@ -6627,12 +6599,7 @@ func (a *AgentClient) PushScopeSkips(ctx context.Context, skip map[string]string
 	if err != nil {
 		return fmt.Errorf("failed to marshal the tests to skip: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/replay/gate", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("failed to create the scope-gate request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/replay/gate", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to push the tests to skip: %w", err)
 	}
