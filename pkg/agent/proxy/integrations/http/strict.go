@@ -271,6 +271,7 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
@@ -750,12 +751,27 @@ func allOf(group []*models.Mock, is func(*models.Mock) bool) bool {
 // true). Under today's rules, and with no owner known, group and cs are as
 // given, and every recording is of the band.
 func statefulBand(first *models.Mock, group []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, cs integrations.MockCursor) ([]*models.Mock, integrations.MockCursor, bool, func(*models.Mock) bool) {
+	epochOK := startupBootEpochFilter(first, group, own, integrations.StartupCutoffOf(mockDb))
 	bg, s12 := integrations.BackgroundCursorOf(mockDb)
 	if !s12 || own == nil {
-		return group, cs, false, func(*models.Mock) bool { return true }
+		ofBand := func(m *models.Mock) bool {
+			return (own != nil && own(m)) || epochOK(m)
+		}
+		band := make([]*models.Mock, 0, len(group))
+		for _, m := range group {
+			if ofBand(m) {
+				band = append(band, m)
+			}
+		}
+		return band, cs, false, ofBand
 	}
 	firstOwn := own(first)
-	ofBand := func(m *models.Mock) bool { return own(m) == firstOwn }
+	ofBand := func(m *models.Mock) bool {
+		if firstOwn {
+			return own(m)
+		}
+		return !own(m) && epochOK(m)
+	}
 	band := make([]*models.Mock, 0, len(group))
 	for _, m := range group {
 		if ofBand(m) {

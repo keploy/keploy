@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -50,6 +51,14 @@ func init() {
 		Initializer: New, Priority: 100,
 	})
 }
+
+var _ integrations.GapResyncCapable = (*HTTP)(nil)
+
+// CanResyncAfterGap reports that the HTTP/1 V2 recorder can recover across a
+// response-direction capture hole on a keep-alive connection using ConnSeq
+// ordering plus an HTTP/1 status-line check, failing closed when ConnSeq is
+// unordered or ambiguous.
+func (h *HTTP) CanResyncAfterGap() bool { return true }
 
 type HTTP struct {
 	Logger *zap.Logger
@@ -158,6 +167,13 @@ type FinalHTTP struct {
 	// TLS records that the client connection unwrapped to a *tls.Conn even when
 	// OutgoingOptions.DstCfg was omitted.
 	TLS bool
+	// RespBodySpill, when non-nil, holds the wire response body bytes past the
+	// header block in Resp so multi-MiB responses stream to disk instead of
+	// accumulating in RAM.
+	RespBodySpill supervisor.BodySpill
+	// RespSpillInTrailer is true when a spilled chunked response already
+	// received its terminating 0-length chunk before the stream ended.
+	RespSpillInTrailer bool
 	// recordOne is the recordOne mark buildHTTPMock took for the mock it
 	// built (ptRecorder.take), or nil: given back if the recording loses the
 	// mock as it is handed over (emitV2).

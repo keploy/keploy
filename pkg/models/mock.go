@@ -193,6 +193,35 @@ const (
 // exposed as a flag — change here to retune.
 const StartupMockTestCaseWindow = 5
 
+// BootEpochMetadataKey is the Spec.Metadata key carrying the monotonic
+// per-container boot epoch (0, 1, 2, ...) observed when the mock was recorded.
+// When an app container crashes during cold start and is restarted by the
+// runtime before serving tests, each new container instance gets a higher boot
+// epoch so replay's startup tier prefers the last recorded boot and falls back
+// to earlier boots only when the last boot has no match.
+//
+// Scope: epochs are tracked per (pod, container) by the recorder for the
+// lifetime of the node-agent process (resetting to 0 if the agent restarts)
+// and compared across a single test set's mocks (stored per recorded pod).
+const BootEpochMetadataKey = "keploy.boot_epoch"
+
+// BootEpochOf returns the non-negative recorded boot epoch of m from
+// Spec.Metadata[BootEpochMetadataKey], or 0 when absent, empty, or invalid.
+func BootEpochOf(m *Mock) int {
+	if m == nil || len(m.Spec.Metadata) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(m.Spec.Metadata[BootEpochMetadataKey])
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 type Mock struct {
 	Version      Version      `json:"Version,omitempty" bson:"Version,omitempty"`
 	Name         string       `json:"Name,omitempty" bson:"Name,omitempty"`
