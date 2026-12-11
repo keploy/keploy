@@ -1,11 +1,13 @@
 package http
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
+	"go.uber.org/zap"
 )
 
 // openCallBodyPrefixCap bounds how many raw response body bytes an
@@ -119,42 +121,36 @@ type openCallObserverBox struct {
 
 var defaultOpenCallObserver atomic.Pointer[openCallObserverBox]
 
-// SetDefaultOpenCallObserver installs a process-wide fallback OpenCallObserver
-// used when neither Session.OpenHTTPObserver nor HTTP.SetOpenCallObserver is
-// set. Passing nil clears the fallback. Safe for concurrent use.
-func SetDefaultOpenCallObserver(obs OpenCallObserver) {
+func isNilOpenCallObserver(obs any) bool {
 	if obs == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obs)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// SetDefaultOpenCallObserver installs a process-wide fallback OpenCallObserver
+// used when Session.OpenHTTPObserver is not set. Passing nil or a typed-nil
+// value clears the fallback. Safe for concurrent use.
+func SetDefaultOpenCallObserver(obs OpenCallObserver) {
+	if isNilOpenCallObserver(obs) {
 		defaultOpenCallObserver.Store(nil)
 		return
 	}
 	defaultOpenCallObserver.Store(&openCallObserverBox{obs: obs})
 }
 
-// SetOpenCallObserver installs an OpenCallObserver scoped to this HTTP parser
-// instance (overridden by Session.OpenHTTPObserver when set). Passing nil
-// clears it. Safe for concurrent use.
-func (h *HTTP) SetOpenCallObserver(obs OpenCallObserver) {
-	if h == nil {
-		return
-	}
-	if obs == nil {
-		h.openCallObserver.Store(nil)
-		return
-	}
-	h.openCallObserver.Store(&openCallObserverBox{obs: obs})
-}
-
 func (h *HTTP) openCallObserverFor(sess *supervisor.Session) OpenCallObserver {
 	if sess != nil {
 		if raw := sess.OpenHTTPObserver(); raw != nil {
-			if obs, ok := raw.(OpenCallObserver); ok && obs != nil {
+			if obs, ok := raw.(OpenCallObserver); ok && !isNilOpenCallObserver(obs) {
 				return obs
 			}
-		}
-	}
-	if h != nil {
-		if box := h.openCallObserver.Load(); box != nil && box.obs != nil {
-			return box.obs
 		}
 	}
 	if box := defaultOpenCallObserver.Load(); box != nil && box.obs != nil {
@@ -246,7 +242,46 @@ func (t *openCallTracker) register(head, initialBody []byte, status, contentLeng
 	}
 	t.rec = rec
 	t.registered = true
+	t.callRegister(rec)
+}
+
+func (t *openCallTracker) safeLogger() *zap.Logger {
+	if t.h != nil && t.h.Logger != nil {
+		return t.h.Logger
+	}
+	if t.sess != nil && t.sess.Logger != nil {
+		return t.sess.Logger
+	}
+	return nil
+}
+
+func (t *openCallTracker) callRegister(rec *OpenCallRecord) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.closed = true
+			t.unregister = nil
+			if l := t.safeLogger(); l != nil {
+				l.Warn("open-call observer panicked during RegisterOpenHTTP; dropping tracker",
+					zap.Any("panic", r),
+					zap.String("connID", rec.ConnID),
+				)
+			}
+		}
+	}()
 	t.unregister = t.obs.RegisterOpenHTTP(rec)
+}
+
+func (t *openCallTracker) callUnregister(unreg func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			if l := t.safeLogger(); l != nil {
+				l.Warn("open-call observer panicked during unregister",
+					zap.Any("panic", r),
+				)
+			}
+		}
+	}()
+	unreg()
 }
 
 // onInMemoryProgress is called by the response reader after a chunk has been
@@ -315,7 +350,7 @@ func (t *openCallTracker) close() {
 	if t.unregister != nil {
 		unreg := t.unregister
 		t.unregister = nil
-		unreg()
+		t.callUnregister(unreg)
 	}
 }
 

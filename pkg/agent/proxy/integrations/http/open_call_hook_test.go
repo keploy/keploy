@@ -178,7 +178,11 @@ func runOpenHookByteIdenticalScenario(t *testing.T, withHook bool) ([]byte, int,
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for exchange 2 unregistration")
 		}
-		<-readerDone
+		select {
+		case <-readerDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for concurrent observer reader goroutine")
+		}
 	}
 
 	// Exchange 3: open chunked watch held across recording stop (stop's own
@@ -375,7 +379,8 @@ func TestOpenCallHookLifecycleMetadataAndUnregisterPaths(t *testing.T) {
 			t.Fatal("timed out waiting for unregister on EOF")
 		}
 		select {
-		case <-doneCh:
+		case err := <-doneCh:
+			_ = err
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for recordV2 exit on truncated chunked EOF")
 		}
@@ -426,8 +431,13 @@ func TestOpenCallHookLifecycleMetadataAndUnregisterPaths(t *testing.T) {
 		}
 		close(clientCh)
 		close(destCh)
-		if err := <-doneCh; err != nil {
-			t.Fatalf("RecordV2 returned %v", err)
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("RecordV2 returned %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for dual-header recordV2 exit")
 		}
 	})
 
@@ -462,8 +472,13 @@ func TestOpenCallHookLifecycleMetadataAndUnregisterPaths(t *testing.T) {
 				destCh <- seq.make(fakeconn.FromDest, tc.resp, base.Add(time.Millisecond))
 				close(clientCh)
 				close(destCh)
-				if err := <-doneCh; err != nil {
-					t.Fatalf("RecordV2(%s) returned %v", tc.name, err)
+				select {
+				case err := <-doneCh:
+					if err != nil {
+						t.Fatalf("RecordV2(%s) returned %v", tc.name, err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("timed out waiting for RecordV2(%s) exit", tc.name)
 				}
 				if regs, _, _ := obs.counts(); regs != 0 {
 					t.Fatalf("%s registered %d times, want 0", tc.name, regs)
@@ -472,8 +487,8 @@ func TestOpenCallHookLifecycleMetadataAndUnregisterPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("observer precedence: session overrides parser overrides default", func(t *testing.T) {
-		var sessHits, parserHits, defHits atomic.Int32
+	t.Run("observer precedence and typed-nil rejection", func(t *testing.T) {
+		var sessHits, defHits atomic.Int32
 		mk := func(c *atomic.Int32) OpenCallObserver {
 			return openCallObserverFunc(func(*OpenCallRecord) func() {
 				c.Add(1)
@@ -483,30 +498,106 @@ func TestOpenCallHookLifecycleMetadataAndUnregisterPaths(t *testing.T) {
 		h := &HTTP{Logger: zap.NewNop()}
 		sess := &supervisor.Session{}
 
-		SetDefaultOpenCallObserver(mk(&defHits))
+		var typedNil *recordingOpenCallObserver
+		SetDefaultOpenCallObserver(typedNil)
 		t.Cleanup(func() { SetDefaultOpenCallObserver(nil) })
+		if got := h.openCallObserverFor(sess); got != nil {
+			t.Fatalf("typed-nil default observer resolved to %T, want nil", got)
+		}
+		sess.SetOpenHTTPObserver(typedNil)
+		if got := h.openCallObserverFor(sess); got != nil {
+			t.Fatalf("typed-nil session observer resolved to %T, want nil", got)
+		}
+
+		SetDefaultOpenCallObserver(mk(&defHits))
 
 		h.openCallObserverFor(sess).RegisterOpenHTTP(&OpenCallRecord{})
 		if defHits.Load() != 1 {
 			t.Fatalf("default hits = %d, want 1", defHits.Load())
 		}
 
-		h.SetOpenCallObserver(mk(&parserHits))
-		h.openCallObserverFor(sess).RegisterOpenHTTP(&OpenCallRecord{})
-		if parserHits.Load() != 1 || defHits.Load() != 1 {
-			t.Fatalf("parser=%d default=%d, want 1 and 1", parserHits.Load(), defHits.Load())
-		}
-
 		sess.SetOpenHTTPObserver(mk(&sessHits))
 		h.openCallObserverFor(sess).RegisterOpenHTTP(&OpenCallRecord{})
-		if sessHits.Load() != 1 || parserHits.Load() != 1 {
-			t.Fatalf("session=%d parser=%d, want 1 and 1", sessHits.Load(), parserHits.Load())
+		if sessHits.Load() != 1 || defHits.Load() != 1 {
+			t.Fatalf("session=%d default=%d, want 1 and 1", sessHits.Load(), defHits.Load())
 		}
 		sess.SetOpenHTTPObserver(nil)
 		if sess.OpenHTTPObserver() != nil {
 			t.Fatal("clearing Session.SetOpenHTTPObserver(nil) did not return nil")
 		}
 	})
+}
+
+func TestOpenCallHookContainsObserverPanic(t *testing.T) {
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		obs  OpenCallObserver
+	}{
+		{
+			name: "panic in RegisterOpenHTTP",
+			obs: openCallObserverFunc(func(*OpenCallRecord) func() {
+				panic("observer register boom")
+			}),
+		},
+		{
+			name: "panic in unregister",
+			obs: openCallObserverFunc(func(*OpenCallRecord) func() {
+				return func() { panic("observer unregister boom") }
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seq chunkSeqGen
+			clientCh := make(chan fakeconn.Chunk, 8)
+			destCh := make(chan fakeconn.Chunk, 8)
+			mocksCh := make(chan *models.Mock, 8)
+			sess := &supervisor.Session{
+				ClientStream: fakeconn.New(clientCh, nil, nil),
+				DestStream:   fakeconn.New(destCh, nil, nil),
+				Mocks:        mocksCh,
+				Logger:       zaptest.NewLogger(t),
+				ClientConnID: "conn-panic",
+			}
+			sess.SetOpenHTTPObserver(tc.obs)
+
+			h := &HTTP{Logger: zaptest.NewLogger(t)}
+			doneCh := make(chan error, 1)
+			go func() { doneCh <- h.recordV2(context.Background(), sess) }()
+
+			// Exchange 1 triggers registration (and unregister on completion).
+			clientCh <- seq.make(fakeconn.FromClient, "GET /first HTTP/1.1\r\nHost: svc.example\r\n\r\n", base)
+			destCh <- seq.make(fakeconn.FromDest, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", base.Add(10*time.Millisecond))
+			destCh <- seq.make(fakeconn.FromDest, "5\r\nhello\r\n0\r\n\r\n", base.Add(20*time.Millisecond))
+
+			// Exchange 2 on the same keep-alive connection must still be recorded.
+			clientCh <- seq.make(fakeconn.FromClient, "GET /second HTTP/1.1\r\nHost: svc.example\r\n\r\n", base.Add(100*time.Millisecond))
+			destCh <- seq.make(fakeconn.FromDest, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", base.Add(110*time.Millisecond))
+
+			close(clientCh)
+			close(destCh)
+			select {
+			case err := <-doneCh:
+				if err != nil {
+					t.Fatalf("recordV2 returned error after observer panic: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for recordV2 exit after observer panic")
+			}
+			close(mocksCh)
+			var got []*models.Mock
+			for m := range mocksCh {
+				got = append(got, m)
+			}
+			if len(got) != 2 {
+				t.Fatalf("recorded %d mocks after observer panic, want 2", len(got))
+			}
+			if got[0].Spec.HTTPReq.URL != "/first" || got[1].Spec.HTTPReq.URL != "/second" {
+				t.Fatalf("recorded URLs = [%q, %q], want [/first, /second]", got[0].Spec.HTTPReq.URL, got[1].Spec.HTTPReq.URL)
+			}
+		})
+	}
 }
 
 type openCallObserverFunc func(*OpenCallRecord) func()
