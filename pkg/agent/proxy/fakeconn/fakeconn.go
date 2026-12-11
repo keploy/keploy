@@ -1166,6 +1166,12 @@ func (f *FakeConn) SetCapturedPast(fn func(time.Time) (bool, <-chan struct{})) {
 	f.deadlineMu.Unlock()
 }
 
+// IsClosed reports whether this FakeConn has been closed (Close was called or
+// the receiver is nil). Lock-free.
+func (f *FakeConn) IsClosed() bool {
+	return f == nil || f.closed.Load()
+}
+
 // CapturedPast reports whether the producer guarantees no future chunk with
 // ReadAt <= target can still arrive on this stream. When false, wakeCh is
 // closed once the watermark advances (or the stream closes), so a parser can
