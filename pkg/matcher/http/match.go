@@ -25,6 +25,7 @@ import (
 	matcherUtils "go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/textbody"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -262,6 +263,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	var (
 		bodyNoise    = matcherUtils.CloneNoiseMap(noiseConfig["body"])
 		headerNoise  = matcherUtils.CloneNoiseMap(noiseConfig["header"])
+		textNoise    = matcherUtils.CloneNoiseMap(noiseConfig["text"])
 		wildcardBody bool
 	)
 	// wildcardBody carries this on its own. Writing the sentinel back into
@@ -308,6 +310,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	compareNonJSON := compareAll || provenswitch.On() || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
+	textBodyFailed := false
 	if undecodedBody {
 		if !skipBody && !tc.HTTPResp.BodySkipped {
 			bodyActuallyCompared = true
@@ -337,17 +340,45 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// app's answers.
 		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
 	} else {
-		// Skip the comparison of a non-JSON body of the recorded kind, with
-		// the switch off and no --compare-all (compareNonJSON above).
-		if !compareNonJSON && bodyType != models.JSON {
-			logger.Debug("Skipping body comparison for non-JSON response", zap.String("bodyType", string(bodyType)))
-			// Mark body as passing when compareAll is false and body is not JSON
-		} else if !skipBody {
-			bodyActuallyCompared = true
-			// A body that is a presigned URL is compared but for its
-			// signature and session token (matcher presigned.go).
-			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
-				pass = false
+		textBodyHandled := false
+		if !skipBody && !tc.HTTPResp.BodySkipped && !kindDiffers && tc.HTTPResp.Body != "" && !pkg.IsHTTPStreamingTestCase(tc) {
+			if out, ok := textbody.Compare(textbody.Input{
+				TestCase:        tc,
+				ActualResp:      actualResponse,
+				GlobalTextNoise: textNoise,
+				Strict:          compareAll || provenswitch.On(),
+			}); ok {
+				if out.Result != nil {
+					res.TextBody = out.Result
+				}
+				if out.Handled {
+					textBodyHandled = true
+					switch {
+					case out.Matched:
+						bodyActuallyCompared = out.Compared
+					case out.WarnOnly:
+						bodyActuallyCompared = false
+					default:
+						bodyActuallyCompared = true
+						pass = false
+						textBodyFailed = true
+					}
+				}
+			}
+		}
+		if !textBodyHandled {
+			// Skip the comparison of a non-JSON body of the recorded kind, with
+			// the switch off and no --compare-all (compareNonJSON above).
+			if !compareNonJSON && bodyType != models.JSON {
+				logger.Debug("Skipping body comparison for non-JSON response", zap.String("bodyType", string(bodyType)))
+				// Mark body as passing when compareAll is false and body is not JSON
+			} else if !skipBody {
+				bodyActuallyCompared = true
+				// A body that is a presigned URL is compared but for its
+				// signature and session token (matcher presigned.go).
+				if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+					pass = false
+				}
 			}
 		}
 	}
@@ -723,7 +754,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 						logDiffs.PushBodyDiff(fmtSprint234(op.OldValue), fmtSprint234(op.Value), bodyNoise)
 					}
 				default: // right now for every other type we would do a simple comparison, till we don't have dedicated logic for other types.
-					if tc.HTTPResp.Body != actualResponse.Body {
+					if tc.HTTPResp.Body != actualResponse.Body || textBodyFailed {
 						isBodyMismatch = true
 					}
 					logDiffs.PushBodyDiff(fmtSprint234(tc.HTTPResp.Body), fmtSprint234(actualResponse.Body), bodyNoise)
@@ -775,6 +806,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 					currentRisk = models.High
 					currentCategories = append(currentCategories, models.InternalFailure)
 				}
+			} else if textBodyFailed {
+				currentRisk = matcherUtils.MaxRisk(currentRisk, models.High)
+				currentCategories = append(currentCategories, models.TextChanged)
 			} else {
 				// Non-JSON body mismatch: cannot noise-mask or classify precisely → treat as Broken
 				currentRisk = models.High

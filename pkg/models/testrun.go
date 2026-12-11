@@ -1436,6 +1436,7 @@ const (
 	SchemaUnchanged   FailureCategory = "SCHEMA_UNCHANGED"    // schema is identical
 	SchemaAdded       FailureCategory = "SCHEMA_ADDED"        // only new fields added; backward compatible
 	SchemaBroken      FailureCategory = "SCHEMA_BROKEN"       // removed/changed fields, type mismatch, or entirely different schema
+	TextChanged       FailureCategory = "TEXT_CHANGED"        // compared non-JSON text body changed outside ignored ranges
 	StatusCodeChanged FailureCategory = "STATUS_CODE_CHANGED" // status code changed
 	HeaderChanged     FailureCategory = "HEADER_CHANGED"      // header changed
 	InternalFailure   FailureCategory = "INTERNAL_FAILURE"    // internal error in the tool
@@ -1558,12 +1559,37 @@ type FailureAssessment struct {
 	Reasons       []string          `json:"reasons,omitempty" yaml:"reasons,omitempty"`
 }
 
+// TextBodyStatus classifies the outcome of a non-JSON text body comparison.
+type TextBodyStatus string
+
+const (
+	TextBodyMatched     TextBodyStatus = "matched"
+	TextBodyWarn        TextBodyStatus = "warn"
+	TextBodyFailed      TextBodyStatus = "failed"
+	TextBodyNotCompared TextBodyStatus = "not_compared"
+	TextBodyIgnored     TextBodyStatus = "ignored"
+)
+
+// TextBodyResult carries value-free comparison metadata for a non-JSON text
+// response body (HTML, XML, plain text, CSV). Never contains raw response text.
+type TextBodyResult struct {
+	Status        TextBodyStatus `json:"status,omitempty" bson:"status,omitempty" yaml:"status,omitempty"`
+	Compared      bool           `json:"compared,omitempty" bson:"compared,omitempty" yaml:"compared,omitempty"`
+	Changed       bool           `json:"changed,omitempty" bson:"changed,omitempty" yaml:"changed,omitempty"`
+	Reason        string         `json:"reason,omitempty" bson:"reason,omitempty" yaml:"reason,omitempty"`
+	IgnoredRanges int            `json:"ignored_ranges,omitempty" bson:"ignored_ranges,omitempty" yaml:"ignored_ranges,omitempty"`
+	IgnoredRules  []string       `json:"ignored_rules,omitempty" bson:"ignored_rules,omitempty" yaml:"ignored_rules,omitempty"`
+}
+
 type Result struct {
 	StatusCode     IntResult      `json:"status_code" bson:"status_code" yaml:"status_code"`
 	FailureInfo    FailureInfo    `json:"-" yaml:"-"`
 	HeadersResult  []HeaderResult `json:"headers_result" bson:"headers_result" yaml:"headers_result"`
 	BodyResult     []BodyResult   `json:"body_result" bson:"body_result" yaml:"body_result"`
 	BodySizeResult IntResult      `json:"body_size_result,omitempty" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB)
+	// TextBody carries value-free comparison metadata for a non-JSON text
+	// response when a text-body comparator ran. Nil for JSON/binary/pure-OSS runs.
+	TextBody *TextBodyResult `json:"text_body,omitempty" bson:"text_body,omitempty" yaml:"text_body,omitempty"`
 	// EnvNoise lists response fields whose differences were explained strictly
 	// by admission-rewritten environment variables during auto-replay (names
 	// only, never values). Empty outside auto-replay or when no env rewrite hit.

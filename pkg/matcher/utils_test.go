@@ -1121,3 +1121,28 @@ func TestLearnedIDKeyEntryIsExactUnderTheSwitch(t *testing.T) {
 		t.Fatalf("a sibling whose name it prefixes is excused under the switch")
 	}
 }
+
+func TestSplitNoiseIgnoresTextSectionSilently(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	logger := zap.New(core)
+	noise := map[string][]string{
+		"text.v1":        {"120:0123456789abcdef", "12+8"},
+		"text":           {"*"},
+		"text.after.foo": {"token"},
+		"body.id":        {},
+		"header.Date":    {},
+	}
+	bodyNoise, headerNoise, skipBody := SplitNoise(noise, logger)
+	if skipBody {
+		t.Fatal("skipBody = true for text.* keys, want false")
+	}
+	if _, ok := bodyNoise["id"]; len(bodyNoise) != 1 || !ok {
+		t.Fatalf("bodyNoise = %+v, want only id", bodyNoise)
+	}
+	if _, ok := headerNoise["date"]; len(headerNoise) != 1 || !ok {
+		t.Fatalf("headerNoise = %+v, want only date", headerNoise)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("SplitNoise logged %d warnings for text.* keys, want 0: %+v", logs.Len(), logs.All())
+	}
+}
