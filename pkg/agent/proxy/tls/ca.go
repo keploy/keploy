@@ -1250,7 +1250,7 @@ const windowsZeroStoreUntrustedWhy = "Keploy does not install a CA into any Wind
 func setupNativeWindows(_ context.Context, logger *zap.Logger) error {
 	noteUntrustedStore(windowsZeroStoreUntrustedWhy)
 	if SkipJavaTrustStore() {
-		logger.Debug("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; env-trusting runtimes (Node.js, Python, Go 1.27+) use the per-run temp CA bundle while Java and .NET use in-process capture without a truststore")
+		logger.Debug("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; allowlisted env-trusting runtimes (Node.js, Python, Go 1.27+) use the per-run temp CA bundle while other processes (Java JSSE, .NET/curl/PowerShell/Rust SChannel, Go < 1.27) and database TLS connections splice raw")
 	} else {
 		logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
 	}

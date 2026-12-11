@@ -1187,7 +1187,7 @@ func noCADBProtocolName(raw string) string {
 	switch strings.ToLower(s) {
 	case "mysql":
 		return "MySQL"
-	case "postgres", "postgres_v3", "postgresql":
+	case "postgres", "postgres_v2", "postgres_v3", "postgresql":
 		return "PostgreSQL"
 	case "mongo", "mongodb":
 		return "MongoDB"
@@ -1250,6 +1250,15 @@ func (p *Proxy) NoCARecord() bool {
 // in MODE_RECORD to decide whether a TLS ClientHello or in-band DB TLS upgrade
 // should be spliced raw instead of MITM'd.
 //
+// Memoization contract: the predicate is evaluated at most once per connection
+// (cached in the per-connection cell attached by serveConnection), using the
+// first dispatch site's NoCATLSPassthroughInfo. That first info may omit SNI
+// (for example at DB STARTTLS or V2 supervisor sites), and at the V2 supervisor
+// site it is consulted for every V2-recorded connection even if no TLS upgrade
+// follows. Predicates must therefore key on stable connection attributes such
+// as process identity (SrcPID), DstAddr, or Protocol rather than assuming SNI
+// is always populated.
+//
 // When set without SetNoCARecord(true), the agent still serves its active MITM
 // CA (in-memory on Windows) for runtimes that trust a per-run CA bundle and
 // signals X-Keploy-Skip-Java-TrustStore on GET /ca so tapped JVMs skip per-run
@@ -1284,9 +1293,9 @@ func withConnNoCADecision(ctx context.Context) context.Context {
 }
 
 // shouldNoCATLSForConn evaluates shouldNoCATLS at most once per connection
-// (when ctx carries a connection decision cell from handleConnection), so
-// multi-stage DB STARTTLS dispatch never invokes the predicate twice with
-// conflicting answers.
+// using the per-connection decision cell attached by serveConnection, so
+// multi-stage dispatch never invokes the predicate twice with conflicting
+// answers.
 func (p *Proxy) shouldNoCATLSForConn(ctx context.Context, mode models.Mode, info NoCATLSPassthroughInfo) bool {
 	if mode != models.MODE_RECORD {
 		return false
@@ -1294,9 +1303,14 @@ func (p *Proxy) shouldNoCATLSForConn(ctx context.Context, mode models.Mode, info
 	if p.noCARecord.Load() {
 		return true
 	}
+	if !p.HasNoCATLSPredicate() {
+		return false
+	}
 	d, _ := ctx.Value(connNoCADecisionKey{}).(*connNoCADecision)
 	if d == nil {
-		return p.shouldNoCATLS(mode, info)
+		// serveConnection always attaches a decision cell; fail safe toward raw
+		// splice if an internal caller ever omits it.
+		return true
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1330,7 +1344,8 @@ func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) (sp
 				p.logger.Warn("selective no-CA TLS predicate panicked; splicing TLS raw to avoid breaking the application",
 					zap.Any("panic", r),
 					zap.String("dst", info.DstAddr),
-					zap.Uint32("pid", info.SrcPID))
+					zap.Uint32("pid", info.SrcPID),
+					zap.Stack("stack"))
 			}
 			splice = true
 		}
@@ -3725,7 +3740,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// From the session's snapshot, as the handshake hold decides it: the
 	// proxy field is rewritten by Record while connections are handled.
 	if outgoingOpts.OpportunisticTLSIntercept {
-		if err := p.opportunisticTLSIntercept(parserCtx, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
+		if err := p.opportunisticTLSIntercept(parserCtx, rule.Mode, srcConn, dstAddr, predialed, rule.Backdate, outgoingOpts); err != nil {
 			utils.LogError(p.logger, err, "opportunistic TLS intercept failed",
 				zap.String("server address", dstAddr))
 			return err

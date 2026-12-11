@@ -4256,6 +4256,35 @@ func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
 	return errors.Is(caErr, errAgentNoCARecord) && mode == models.MODE_RECORD
 }
 
+// setupCaCertEnvWithOptionsFn is a package-private seam for unit tests to
+// observe CAEnvOptions passed by setupClientCAEnv without mutating process env.
+var setupCaCertEnvWithOptionsFn = ptls.SetupCaCertEnvWithOptions
+
+// setupClientCAEnv fetches the running agent's public MITM CA certificate and
+// configures the native client's per-run CA environment. Both no-CA skip and
+// Java truststore skip are strictly gated to MODE_RECORD so replay mode never
+// omits truststore setup.
+func (a *AgentClient) setupClientCAEnv(ctx context.Context, mode models.Mode) error {
+	certPEM, skipJavaTrustStore, caErr := a.fetchAgentCAWithFlags(ctx)
+	if shouldSkipClientCASetup(caErr, mode) {
+		a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
+		return nil
+	}
+	if caErr != nil {
+		utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
+			zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
+		return caErr
+	}
+	caOpts := ptls.CAEnvOptions{
+		SkipJavaTrustStore: shouldSkipJavaTrustStore(skipJavaTrustStore, mode),
+	}
+	if err := setupCaCertEnvWithOptionsFn(ctx, a.logger, certPEM, caOpts); err != nil {
+		utils.LogError(a.logger, err, "failed to set TLS environment")
+		return err
+	}
+	return nil
+}
+
 // shouldSkipJavaTrustStore reports whether the native client may omit creating
 // a per-run Java JKS truststore and modifying JAVA_TOOL_OPTIONS. Only true
 // when the agent explicitly sent X-Keploy-Skip-Java-TrustStore: 1 AND the
@@ -4654,23 +4683,8 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// write host files no app reads — so it is skipped there. The files are
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
-		certPEM, skipJavaTrustStore, caErr := a.fetchAgentCAWithFlags(ctx)
-		if shouldSkipClientCASetup(caErr, opts.Mode) {
-			a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
-		} else if caErr != nil {
-			utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
-				zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
-			return caErr
-		} else {
-			// TODO : Proxy or TLS should not be imported in the agent
-			// This is done because to set env variable for TLS
-			caOpts := ptls.CAEnvOptions{
-				SkipJavaTrustStore: shouldSkipJavaTrustStore(skipJavaTrustStore, opts.Mode),
-			}
-			if err = ptls.SetupCaCertEnvWithOptions(ctx, a.logger, certPEM, caOpts); err != nil {
-				utils.LogError(a.logger, err, "failed to set TLS environment")
-				return err
-			}
+		if err = a.setupClientCAEnv(ctx, opts.Mode); err != nil {
+			return err
 		}
 	}
 

@@ -91,7 +91,7 @@ func TestSelectiveNoCAPredicateV2SupervisorSTARTTLS(t *testing.T) {
 			hookCh := make(chan NoCATLSPassthroughInfo, 4)
 			p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
 
-			eg, egCtx := errgroup.WithContext(context.Background())
+			eg, egCtx := errgroup.WithContext(withConnNoCADecision(context.Background()))
 			done := make(chan error, 1)
 			go func() {
 				done <- p.recordViaSupervisor(egCtx, src, dst, stubPostgresParser{cleartext: make(chan string, 1)}, integrations.POSTGRES_V3,
@@ -260,11 +260,15 @@ func TestSelectiveNoCAPredicateLegacyDBUpgraderSite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = ln.Close() })
+			stopSrv := make(chan struct{})
+			t.Cleanup(func() {
+				close(stopSrv)
+				_ = ln.Close()
+			})
 			go func() {
 				c, err := ln.Accept()
 				if err == nil {
-					time.Sleep(2 * time.Second)
+					<-stopSrv
 					_ = c.Close()
 				}
 			}()
@@ -317,11 +321,15 @@ func TestSelectiveNoCAPredicateMySQLProbeSite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = ln.Close() })
+			stopSrv := make(chan struct{})
+			t.Cleanup(func() {
+				close(stopSrv)
+				_ = ln.Close()
+			})
 			go func() {
 				c, err := ln.Accept()
 				if err == nil {
-					time.Sleep(2 * time.Second)
+					<-stopSrv
 					_ = c.Close()
 				}
 			}()
@@ -387,6 +395,7 @@ func TestSelectiveNoCAPredicateOpportunisticTLS(t *testing.T) {
 			go func() {
 				done <- p.opportunisticTLSIntercept(
 					withConnNoCADecision(context.Background()),
+					models.MODE_RECORD,
 					src, ln.Addr().String(), nil, time.Time{},
 					models.OutgoingOptions{SrcPid: 777},
 				)
@@ -484,4 +493,184 @@ func TestSelectiveNoCAPredicatePanicFailsSafeToSplice(t *testing.T) {
 	}
 	_ = client.Close()
 	_ = awaitEvent(t, done, "handleConnection exit after panicking predicate")
+}
+
+// stubV2EchoParser matches any decrypted payload after ClientHello MITM so
+// handleConnection transitions into recordViaSupervisor on the same connection.
+type stubV2EchoParser struct {
+	seen chan string
+}
+
+func (stubV2EchoParser) MatchType(context.Context, []byte) bool { return true }
+func (stubV2EchoParser) IsV2() bool                             { return true }
+func (stubV2EchoParser) MockNoise() mocknoise.Adapter           { return nil }
+func (stubV2EchoParser) MockOutgoing(context.Context, net.Conn, *models.ConditionalDstCfg, integrations.MockMemDb, models.OutgoingOptions) error {
+	return nil
+}
+func (s stubV2EchoParser) RecordOutgoing(_ context.Context, sess *integrations.RecordSession) error {
+	if sess.V2 == nil {
+		return nil
+	}
+	go func() { _, _ = io.Copy(io.Discard, sess.V2.DestStream) }()
+	line, err := bufio.NewReader(sess.V2.ClientStream).ReadString('\n')
+	if err == nil {
+		s.seen <- line
+	}
+	_, _ = io.Copy(io.Discard, sess.V2.ClientStream)
+	return nil
+}
+
+// TestSelectiveNoCAPredicateClientHelloToV2EvaluatesOnce proves that a TLS
+// connection going through the ClientHello site (MITM) and then into a V2
+// parser (recordViaSupervisor) evaluates the predicate at most once (memoized).
+func TestSelectiveNoCAPredicateClientHelloToV2EvaluatesOnce(t *testing.T) {
+	pTls.ResetCAReadyForTest()
+	t.Cleanup(pTls.ResetCAReadyForTest)
+
+	ln, _ := selfSignedTLSServer(t, "localhost")
+	addr := ln.Addr().String()
+	isolateGlobalSyncMock(t)
+
+	p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, addr)}, config.New())
+	parser := stubV2EchoParser{seen: make(chan string, 1)}
+	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: parser}
+	p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
+
+	var calls atomic.Int32
+	p.SetNoCATLSPredicate(func(NoCATLSPassthroughInfo) bool {
+		calls.Add(1)
+		return false
+	})
+	t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
+
+	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	app, src := acceptedConn(t)
+	_ = app.SetDeadline(time.Now().Add(15 * time.Second))
+	done := make(chan error, 1)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+
+	client := leafCheckingClient(app, "localhost", "localhost")
+	if err := client.Handshake(); err != nil {
+		t.Fatalf("MITM handshake failed: %v", err)
+	}
+	if _, err := client.Write([]byte("hello-v2\n")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil || resp != "echo:hello-v2\n" {
+		t.Fatalf("got %q err=%v, want echo:hello-v2", resp, err)
+	}
+	if got := awaitEvent(t, parser.seen, "V2 parser saw decrypted payload"); got != "hello-v2\n" {
+		t.Fatalf("V2 parser saw %q, want hello-v2", got)
+	}
+	_ = client.Close()
+	_ = awaitEvent(t, done, "handleConnection exit")
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("predicate called %d times on ClientHello -> V2 connection, want 1", got)
+	}
+}
+
+// TestSelectiveNoCAPredicateOpportunisticReplayAndSTARTTLS verifies:
+// (1) MODE_TEST (replay) never splices raw on the opportunistic path even when
+// a predicate returning true is registered;
+// (2) pre-TLS bytes followed by ClientHello (STARTTLS) notify with Protocol="STARTTLS".
+func TestSelectiveNoCAPredicateOpportunisticReplayAndSTARTTLS(t *testing.T) {
+	t.Run("MODE_TEST never splices raw on opportunistic path", func(t *testing.T) {
+		pTls.ResetCAReadyForTest()
+		t.Cleanup(pTls.ResetCAReadyForTest)
+
+		ln, _ := selfSignedTLSServer(t, "opp-replay.noca.test")
+		app, src := acceptedConn(t)
+		_ = app.SetDeadline(time.Now().Add(15 * time.Second))
+
+		p := New(zap.NewNop(), nil, config.New())
+		p.peekChunkWindow = 100 * time.Millisecond
+		var predCalled atomic.Bool
+		p.SetNoCATLSPredicate(func(NoCATLSPassthroughInfo) bool {
+			predCalled.Store(true)
+			return true
+		})
+		t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
+
+		done := make(chan error, 1)
+		go func() {
+			done <- p.opportunisticTLSIntercept(
+				withConnNoCADecision(context.Background()),
+				models.MODE_TEST,
+				src, ln.Addr().String(), nil, time.Time{},
+				models.OutgoingOptions{SrcPid: 777},
+			)
+		}()
+
+		client := leafCheckingClient(app, "opp-replay.noca.test", "opp-replay.noca.test")
+		if err := client.Handshake(); err != nil {
+			t.Fatalf("opportunistic replay MITM failed: %v", err)
+		}
+		_ = client.Close()
+		_ = awaitEvent(t, done, "opportunisticTLSIntercept MODE_TEST exit")
+		if predCalled.Load() {
+			t.Fatal("predicate must NEVER be consulted in MODE_TEST on opportunistic path")
+		}
+	})
+
+	t.Run("opportunistic STARTTLS splice reports Protocol=STARTTLS", func(t *testing.T) {
+		pTls.ResetCAReadyForTest()
+		t.Cleanup(pTls.ResetCAReadyForTest)
+
+		addr, clientCfg := startTLSDBFixture(t, "opp-starttls.noca.test")
+		app, src := acceptedConn(t)
+		_ = app.SetDeadline(time.Now().Add(15 * time.Second))
+
+		p := New(zap.NewNop(), nil, config.New())
+		p.peekChunkWindow = 100 * time.Millisecond
+		p.SetNoCATLSPredicate(func(NoCATLSPassthroughInfo) bool { return true })
+		t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
+
+		hookCh := make(chan NoCATLSPassthroughInfo, 2)
+		p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
+
+		done := make(chan error, 1)
+		go func() {
+			done <- p.opportunisticTLSIntercept(
+				withConnNoCADecision(context.Background()),
+				models.MODE_RECORD,
+				src, addr, nil, time.Time{},
+				models.OutgoingOptions{SrcPid: 888},
+			)
+		}()
+
+		if _, err := app.Write([]byte{0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f}); err != nil {
+			t.Fatal(err)
+		}
+		ack := make([]byte, 1)
+		if _, err := io.ReadFull(app, ack); err != nil || ack[0] != 'S' {
+			t.Fatalf("ack %q err=%v", ack, err)
+		}
+		client := tls.Client(app, clientCfg())
+		if err := client.Handshake(); err != nil {
+			t.Fatalf("opportunistic STARTTLS splice handshake failed: %v", err)
+		}
+		_, _ = client.Write([]byte("SELECT 1\n"))
+		resp, err := bufio.NewReader(client).ReadString('\n')
+		if err != nil || resp != "db-ok:SELECT 1\n" {
+			t.Fatalf("got %q err=%v", resp, err)
+		}
+		_ = client.Close()
+		_ = awaitEvent(t, done, "opportunistic STARTTLS exit")
+
+		info := awaitEvent(t, hookCh, "opportunistic STARTTLS passthrough hook")
+		if info.Protocol != "STARTTLS" {
+			t.Fatalf("hook Protocol = %q, want STARTTLS", info.Protocol)
+		}
+	})
+
+	t.Run("noCADBProtocolName maps postgres_v2 to PostgreSQL", func(t *testing.T) {
+		if got := noCADBProtocolName(string(integrations.POSTGRES_V2)); got != "PostgreSQL" {
+			t.Fatalf("noCADBProtocolName(postgres_v2) = %q, want PostgreSQL", got)
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
@@ -64,7 +65,7 @@ type sniffResult struct {
 // opts carries the session's resolved upstream-TLS trust material
 // (see Proxy.applyUpstreamTLSOptions); it is threaded down to
 // hijackAndMITM, which owns the only upstream tls.Config on this path.
-func (p *Proxy) opportunisticTLSIntercept(ctx context.Context, srcConn net.Conn, dstAddr string, pre *util.Predialed, backdate time.Time, opts models.OutgoingOptions) error {
+func (p *Proxy) opportunisticTLSIntercept(ctx context.Context, mode models.Mode, srcConn net.Conn, dstAddr string, pre *util.Predialed, backdate time.Time, opts models.OutgoingOptions) error {
 	dialCtx, dialCancel := context.WithTimeout(ctx, opportunisticDialTimeout)
 	defer dialCancel()
 	dstConn, err := util.DialDestinationWith(dialCtx, p.logger, util.DialTarget{Addr: dstAddr},
@@ -77,16 +78,17 @@ func (p *Proxy) opportunisticTLSIntercept(ctx context.Context, srcConn net.Conn,
 
 	sniffCh := make(chan sniffResult, 2)
 	relayCtx, cancelRelay := context.WithCancel(ctx)
+	var sawPreTLS atomic.Bool
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		p.sniffAndRelayLoop(relayCtx, "src", srcConn, dstConn, sniffCh)
+		p.sniffAndRelayLoop(relayCtx, "src", srcConn, dstConn, sniffCh, &sawPreTLS)
 	}()
 	go func() {
 		defer wg.Done()
-		p.sniffAndRelayLoop(relayCtx, "dst", dstConn, srcConn, sniffCh)
+		p.sniffAndRelayLoop(relayCtx, "dst", dstConn, srcConn, sniffCh, &sawPreTLS)
 	}()
 
 	cleanup := func() {
@@ -123,7 +125,11 @@ func (p *Proxy) opportunisticTLSIntercept(ctx context.Context, srcConn net.Conn,
 				// handshakes ourselves. Relay loops have already
 				// withheld the buffered ClientHello from the upstream.
 				cleanup()
-				return p.hijackAndMITM(ctx, srcConn, dstConn, res.buffered, dstAddr, backdate, opts)
+				protocol := ""
+				if sawPreTLS.Load() {
+					protocol = "STARTTLS"
+				}
+				return p.hijackAndMITM(ctx, mode, protocol, srcConn, dstConn, res.buffered, dstAddr, backdate, opts)
 			}
 
 			// One side reported "not TLS" — either it hit the byte
@@ -255,7 +261,7 @@ func (p *Proxy) peekChunkTimeout() time.Duration {
 // just relays server-first pre-TLS bytes and reports non-TLS / error
 // results. Exits cleanly on ctx cancellation, a relay error, or once
 // the byte budget is exhausted.
-func (p *Proxy) sniffAndRelayLoop(ctx context.Context, side string, from, to net.Conn, sniffCh chan<- sniffResult) {
+func (p *Proxy) sniffAndRelayLoop(ctx context.Context, side string, from, to net.Conn, sniffCh chan<- sniffResult, sawPreTLS *atomic.Bool) {
 	buf := make([]byte, 8192)
 	relayed := 0
 
@@ -377,6 +383,9 @@ func (p *Proxy) sniffAndRelayLoop(ctx context.Context, side string, from, to net
 			pushSignal(sniffCh, sniffResult{side: side, isTLS: false, err: werr})
 			return
 		}
+		if sawPreTLS != nil {
+			sawPreTLS.Store(true)
+		}
 
 		relayed += n
 		if relayed >= opportunisticPeekMaxBytes {
@@ -396,26 +405,35 @@ func (p *Proxy) sniffAndRelayLoop(ctx context.Context, side string, from, to net
 // upstream. After both handshakes complete it relays cleartext until
 // EOF on either side. There is no parser dispatch here — that's
 // what differentiates this mode from the default record path.
-func (p *Proxy) hijackAndMITM(ctx context.Context, srcConn, dstConn net.Conn, bufferedClientHello []byte, dstAddr string, backdate time.Time, opts models.OutgoingOptions) error {
+func (p *Proxy) hijackAndMITM(ctx context.Context, mode models.Mode, protocol string, srcConn, dstConn net.Conn, bufferedClientHello []byte, dstAddr string, backdate time.Time, opts models.OutgoingOptions) error {
 	defer srcConn.Close()
 	defer dstConn.Close()
 
 	// Respect global or selective no-CA TLS passthrough in record mode so
 	// opportunistic TLS intercept never breaks a process whose TLS must be
-	// spliced raw.
-	if p.noCARecord.Load() || p.HasNoCATLSPredicate() {
+	// spliced raw. Never fires in MODE_TEST (replay).
+	if mode == models.MODE_RECORD && (p.noCARecord.Load() || p.HasNoCATLSPredicate()) {
 		srcPort := 0
 		if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
 			srcPort = tcpAddr.Port
 		}
 		sni, _, _ := serverNameOf(bytes.NewReader(bufferedClientHello))
 		info := NoCATLSPassthroughInfo{
-			DstAddr: dstAddr,
-			SNI:     sni,
-			SrcPort: srcPort,
-			SrcPID:  opts.SrcPid,
+			DstAddr:  dstAddr,
+			SNI:      sni,
+			SrcPort:  srcPort,
+			SrcPID:   opts.SrcPid,
+			Protocol: protocol,
 		}
-		if p.shouldNoCATLSForConn(ctx, models.MODE_RECORD, info) {
+		if p.shouldNoCATLSForConn(ctx, mode, info) {
+			if protocol != "" {
+				p.logger.Warn(fmt.Sprintf("CAPTURE LOSS: %s on %s was not recorded (no-CA record relayed TLS upgrade raw without MITM)", protocol, dstAddr),
+					zap.String("protocol", protocol),
+					zap.String("target", dstAddr),
+					zap.Int("src_port", srcPort),
+					zap.Uint32("pid", opts.SrcPid))
+				p.RecordCaptureLoss(models.CaptureLossSTARTTLS, fmt.Sprintf("%s on %s was not recorded (no-CA record relayed TLS upgrade raw without MITM)", protocol, dstAddr))
+			}
 			p.notifyNoCATLSPassthrough(info)
 			if len(bufferedClientHello) > 0 {
 				if werr := replayWithheldHandshake(dstConn, bufferedClientHello); werr != nil {
