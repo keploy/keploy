@@ -94,6 +94,9 @@ type HTTP struct {
 	// serveFault runs without a mockDb (direct EnactFault callers); decodeHTTP
 	// delegates to mockDb.ClaimOnce so claims reset with each replay pass.
 	openAtStopBody openAtStopBodyOnce
+	// openCallObserver receives register/unregister callbacks for in-flight
+	// HTTP/1.1 exchanges whose response head is whole (SetOpenCallObserver).
+	openCallObserver atomic.Pointer[openCallObserverBox]
 }
 
 // verifying is whether h's reads run in the exact view's verify mode: each

@@ -1549,6 +1549,16 @@ func (m *SyncMockManager) servedToAnyTest(mock *models.Mock, owner string) bool 
 	return !known || m.beforeFirstTestCase(req, dest)
 }
 
+// BeforeFirstTestCase reports whether a request timestamped at req was sent
+// before the earliest non-revoked test case sent to dest (or while no test
+// case has been sent to dest yet). Lock-free.
+func (m *SyncMockManager) BeforeFirstTestCase(req time.Time, dest string) bool {
+	if m == nil {
+		return true
+	}
+	return m.beforeFirstTestCase(req, m.destKey(dest))
+}
+
 // beforeFirstTestCase reports whether req is before the earliest window
 // start among the test cases the recording's stream sent to dest that are
 // still in the recording (firstSent), or may be: it knows none, or req is

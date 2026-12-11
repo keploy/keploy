@@ -84,8 +84,13 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		openAtStopPerConn bool
 		openAtStopSkipped int
 		pendingRefused    *refusedExpectBodyFraming
+		activeOpen        *openCallTracker
 	)
 	defer func() {
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
+		}
 		h.finishOpenAtStopSession(openAtStopKey, openAtStopPerConn, logger, openAtStopSkipped)
 	}()
 
@@ -463,7 +468,14 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 		// lastRead is when the upstream last sent anything for the call, by
 		// capture time (ReadAt), the clock the stop's decisions read.
-		gotLastWritten, err := readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, bodyStop, &lastRead)
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
+		}
+		if obs := h.openCallObserverFor(sess); obs != nil {
+			activeOpen = newOpenCallTracker(obs, sess, h, finalReq, reqTs, resTs, lastRead, destPort)
+		}
+		gotLastWritten, err := readMessageV2OrStopWithOpenTracker(sess.DestStream, &finalResp, frame, &respWrites, bodyStop, &lastRead, activeOpen)
 		for errors.Is(err, fakeconn.ErrStopped) {
 			stopAt, held, herr := bodyHeldAtStop(sess)
 			var lw time.Time
@@ -476,7 +488,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			case !held:
 				// Bytes captured before the stop are still to come: read on
 				// to the stop's mark.
-				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, closedStopCh, &lastRead)
+				lw, err = readMessageV2OrStopWithOpenTracker(sess.DestStream, &finalResp, frame, &respWrites, closedStopCh, &lastRead, activeOpen)
 			default:
 				if fault := openAtStopAfterHead(sess, finalReq, finalResp, lastRead, stopAt); fault != nil {
 					if openAtStopKey == nil {
@@ -508,11 +520,15 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// The rest, if it ever comes, is read for the connection's
 				// framing only once the call is recorded open at the stop
 				// (handledOpenAtStop, below), and as before when it is not.
-				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, nil, &lastRead)
+				lw, err = readMessageV2OrStopWithOpenTracker(sess.DestStream, &finalResp, frame, &respWrites, nil, &lastRead, activeOpen)
 			}
 			if !lw.IsZero() {
 				gotLastWritten = lw
 			}
+		}
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
 		}
 		// A 101 (Switching Protocols) is the connection's last HTTP message:
 		// the protocol it switched to carries the rest (passUpgradeThrough).
@@ -1852,8 +1868,19 @@ func readMessageV2(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, 
 // When lastRead is not nil, it is set to the capture time (ReadAt) of each
 // chunk taken that carries one.
 func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time) (time.Time, error) {
+	return readMessageV2OrStopWithOpenTracker(stream, msg, frame, writes, stop, lastRead, nil)
+}
+
+func readMessageV2OrStopWithOpenTracker(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, openTrack *openCallTracker) (time.Time, error) {
 	var lastWr time.Time
 	_, done, err := frame.end(*msg)
+	if openTrack != nil && !done && err == nil && len(*msg) > 0 {
+		var initRead time.Time
+		if lastRead != nil {
+			initRead = *lastRead
+		}
+		openTrack.onInitialBuffer(*msg, initRead)
+	}
 	for !done && err == nil {
 		// The chunk is looked at before it is taken: only the end of the
 		// message, framed with it, says how much of it is the message's.
@@ -1886,6 +1913,9 @@ func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageF
 		}
 		if writes != nil {
 			noteWrite(writes, len(*msg), c.WrittenAt)
+		}
+		if openTrack != nil && !done && err == nil {
+			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
 		}
 	}
 	return lastWr, err
