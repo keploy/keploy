@@ -163,10 +163,10 @@ func detectCIOrInvoker() (bool, string) {
 	return false, ""
 }
 
-// CIVariables returns the CI provider detection environment variables read by
-// detectCIOrInvoker and the raw-fact helpers. Exported solely for cross-package
-// test hygiene so tests in other packages can clear runner state hermetically
-// (including when running inside GitHub Actions or Woodpecker CI).
+// CIVariables returns the CI environment variables cleared for hermetic
+// cross-package tests: the variables read by detectCIOrInvoker plus legacy
+// runner markers (such as ACT, which telemetry no longer reads) retained so
+// tests clear ambient runner state (including in GitHub Actions or Woodpecker).
 func CIVariables() []string {
 	vars := make([]string, 0, len(ciProviders)+3)
 	vars = append(vars, "CI", InvokerEnv, "ACT")
@@ -212,6 +212,21 @@ func scpPathColon(raw string) int {
 	return open + end + 1
 }
 
+func isWindowsDrivePath(s string) bool {
+	return len(s) >= 3 &&
+		((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
+		s[1] == ':' &&
+		(s[2] == '/' || s[2] == '\\')
+}
+
+func isLocalOrUserPath(s string) bool {
+	if strings.HasPrefix(s, "~") || strings.Contains(s, "/~") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "home/") || strings.HasPrefix(lower, "users/")
+}
+
 // normalizeRepo reads owner/repo from a slug ("owner/repo", a GitLab path
 // "group/sub/project"), a URL ("https://host/owner/repo.git",
 // "ssh://git@host/owner/repo"), an scp-like remote ("git@host:owner/repo.git",
@@ -219,11 +234,28 @@ func scpPathColon(raw string) int {
 // "git@[fd00::1]:owner/repo") and, when url says the value is a git
 // URL, one without its scheme ("github.com/owner/repo": exactly a dotted host,
 // an owner and a repo). A slug keeps a dotted first group: a GitLab group may
-// hold a dot (acme.io/backend/api), and x.y/keploy/z is not keploy's. A value
-// with no owner, or with a space, an @ or a colon left in it, is "".
+// hold a dot (acme.io/backend/api), and x.y/keploy/z is not keploy's. Query
+// strings and fragments are stripped before extraction, and file:// URLs,
+// local filesystem paths, and home/user-tilde paths return "". A value with no
+// owner, or with a space, an @, a backslash, or a colon left in it, is "".
 func normalizeRepo(raw string, url bool) string {
-	s := strings.TrimSuffix(strings.TrimSpace(raw), ".git")
-	if _, rest, ok := strings.Cut(s, "://"); ok {
+	s := strings.TrimSpace(raw)
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" ||
+		strings.HasPrefix(s, "/") ||
+		strings.HasPrefix(s, "./") ||
+		strings.HasPrefix(s, "../") ||
+		strings.HasPrefix(s, "\\") ||
+		isWindowsDrivePath(s) {
+		return ""
+	}
+	s = strings.TrimRight(s, "/")
+	if scheme, rest, ok := strings.Cut(s, "://"); ok {
+		if strings.EqualFold(scheme, "file") {
+			return ""
+		}
 		_, s, _ = strings.Cut(rest, "/") // the path after the host
 	} else if i := scpPathColon(s); i >= 0 && !strings.Contains(s[:i], "/") {
 		s = s[i+1:] // [user@]host:owner/repo, an IPv6 host in brackets
@@ -231,7 +263,9 @@ func normalizeRepo(raw string, url bool) string {
 		s = rest // host/owner/repo
 	}
 	s = strings.Trim(s, "/")
-	if !strings.Contains(s, "/") || strings.ContainsAny(s, " \t@:") {
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.Trim(s, "/")
+	if !strings.Contains(s, "/") || strings.ContainsAny(s, " \t@:\\") || isLocalOrUserPath(s) {
 		return ""
 	}
 	return s

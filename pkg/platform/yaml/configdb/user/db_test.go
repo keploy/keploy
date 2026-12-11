@@ -2,6 +2,8 @@ package user
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,14 +20,6 @@ func withMachineID(t *testing.T, raw string, err error) {
 	old := machineID
 	machineID = func() (string, error) { return raw, err }
 	t.Cleanup(func() { machineID = old })
-}
-
-// withHostName makes the OS hostname host (or err) for one test.
-func withHostName(t *testing.T, host string, err error) {
-	t.Helper()
-	old := hostName
-	hostName = func() (string, error) { return host, err }
-	t.Cleanup(func() { hostName = old })
 }
 
 func withTempHome(t *testing.T) string {
@@ -210,11 +204,9 @@ func TestLookupInstallationIDNeverMintsOrWrites(t *testing.T) {
 
 // When ~/.keploy/keploy.yaml cannot be written (for example in a
 // readOnlyRootFilesystem pod or --read-only container without a machine-id),
-// GetInstallationID derives a stable 64-hex ID from the hostname across
-// separate processes rather than minting a fresh random ID per invocation,
-// caches it so LookupInstallationID returns the process-held ID without
-// reading disk, and returns "" for generic or unavailable hostnames.
-func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) {
+// GetInstallationID generates a random 64-hex process-scoped fallback ID and
+// never derives it from the machine hostname.
+func TestGetInstallationID_ReadOnlyHomeUsesRandomProcessFallback(t *testing.T) {
 	home := withTempHome(t)
 	// Blocking ~/.keploy with a regular file forces WriteKeployConfig to fail
 	// reliably even when tests run as root inside a container.
@@ -226,7 +218,6 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 	withMachineID(t, "", errors.New("no machine id"))
 	db := New(zap.NewNop(), nil)
 
-	withHostName(t, "payments-7d9c8b-x9k2m", nil)
 	if before := db.LookupInstallationID(context.Background()); before != "" {
 		t.Fatalf("LookupInstallationID before GetInstallationID = %q, want empty", before)
 	}
@@ -234,18 +225,44 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 	if err != nil {
 		t.Fatalf("first GetInstallationID: %v", err)
 	}
-	wantFirst := installationID("hostname:payments-7d9c8b-x9k2m")
-	if first != wantFirst {
-		t.Fatalf("read-only hostname fallback = %q, want %q", first, wantFirst)
+	if len(first) != 64 {
+		t.Fatalf("read-only fallback id = %q (len %d), want 64-hex", first, len(first))
 	}
-	// LookupInstallationID must return the in-process cached fallback ID when
-	// keploy.yaml does not exist on disk.
+	if _, err := hex.DecodeString(first); err != nil {
+		t.Fatalf("read-only fallback id %q is not valid hex: %v", first, err)
+	}
+	if first == installationID("") || first == installationID("keploy-fallback") {
+		t.Fatalf("read-only fallback id = %q, must not be a static constant hash", first)
+	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		rawSHA := sha256.Sum256([]byte(host))
+		for _, forbidden := range []string{
+			installationID("hostname:" + host),
+			installationID(host),
+			hex.EncodeToString(rawSHA[:]),
+		} {
+			if first == forbidden {
+				t.Fatalf("read-only fallback id %q matches hostname-derived hash for %q", first, host)
+			}
+		}
+	}
+
+	// Within the same process, repeated GetInstallationID and LookupInstallationID
+	// calls must return the same cached random fallback ID.
+	again, err := db.GetInstallationID(context.Background())
+	if err != nil {
+		t.Fatalf("repeated GetInstallationID: %v", err)
+	}
+	if again != first {
+		t.Fatalf("repeated GetInstallationID = %q, want cached %q", again, first)
+	}
 	if looked := db.LookupInstallationID(context.Background()); looked != first {
 		t.Fatalf("LookupInstallationID after read-only GetInstallationID = %q, want %q", looked, first)
 	}
 
-	// Simulate a second process in the same read-only pod by clearing the
-	// in-process cache: it must derive the exact same ID.
+	// Simulate a second process on the same host by clearing the in-process
+	// cache: it must mint a fresh random ID rather than a deterministic
+	// hostname hash.
 	processFallbackIDMu.Lock()
 	processFallbackID = ""
 	processFallbackIDMu.Unlock()
@@ -253,48 +270,14 @@ func TestGetInstallationID_ReadOnlyHomeUsesStableHostnameFallback(t *testing.T) 
 	if err != nil {
 		t.Fatalf("second process GetInstallationID: %v", err)
 	}
-	if second != first {
-		t.Fatalf("second process in same read-only pod got %q, want stable %q", second, first)
+	if len(second) != 64 {
+		t.Fatalf("second process fallback id = %q (len %d), want 64-hex", second, len(second))
 	}
-
-	// A different pod hostname must derive a distinct 64-hex ID.
-	processFallbackIDMu.Lock()
-	processFallbackID = ""
-	processFallbackIDMu.Unlock()
-	withHostName(t, "orders-4a1f2c-m3n4p", nil)
-	other, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("other pod GetInstallationID: %v", err)
+	if _, err := hex.DecodeString(second); err != nil {
+		t.Fatalf("second process fallback id %q is not valid hex: %v", second, err)
 	}
-	if len(other) != 64 || other == first {
-		t.Fatalf("other pod id = %q, want distinct 64-hex from %q", other, first)
-	}
-
-	// Generic or unavailable hostnames must not mint a per-process random ID.
-	for _, tc := range []struct {
-		name string
-		host string
-		err  error
-	}{
-		{name: "empty hostname", host: ""},
-		{name: "localhost", host: "localhost"},
-		{name: "localhost.localdomain", host: "LOCALHOST.LOCALDOMAIN"},
-		{name: "buildkitsandbox", host: "buildkitsandbox"},
-		{name: "hostname error", err: errors.New("no hostname")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			processFallbackIDMu.Lock()
-			processFallbackID = ""
-			processFallbackIDMu.Unlock()
-			withHostName(t, tc.host, tc.err)
-			got, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("GetInstallationID: %v", err)
-			}
-			if got != "" {
-				t.Fatalf("GetInstallationID(%s) = %q, want empty", tc.name, got)
-			}
-		})
+	if second == first {
+		t.Fatalf("second process got identical fallback id %q, want distinct random id", second)
 	}
 }
 
