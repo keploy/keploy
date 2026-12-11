@@ -125,9 +125,23 @@ func TestSetupCaCertEnv_RunLeavesNoFileBehind(t *testing.T) {
 			t.Fatalf("%s: %v", v, err)
 		}
 	}
+	// The per-run Java truststore also lives inside the run's directory and is
+	// removed with it when ctx ends (never leaked at a shared temp path).
+	var jksPath string
+	for _, field := range strings.Fields(os.Getenv(EnvJavaToolOptions)) {
+		if strings.HasPrefix(field, "-Djavax.net.ssl.trustStore=") {
+			jksPath = strings.TrimPrefix(field, "-Djavax.net.ssl.trustStore=")
+		}
+	}
+	if jksPath == "" || filepath.Dir(jksPath) != dirs[0] {
+		t.Fatalf("%s=%q does not point its truststore inside the run's directory %q", EnvJavaToolOptions, os.Getenv(EnvJavaToolOptions), dirs[0])
+	}
+	if _, err := os.Stat(jksPath); err != nil {
+		t.Fatalf("per-run Java truststore %q missing: %v", jksPath, err)
+	}
 	if runtime.GOOS != "windows" {
 		// The app may run as another user (under sudo): public certificates only.
-		for p, want := range map[string]os.FileMode{dirs[0]: 0o755, os.Getenv(envSSLCertFile): 0o644, os.Getenv("NODE_EXTRA_CA_CERTS"): 0o644} {
+		for p, want := range map[string]os.FileMode{dirs[0]: 0o755, os.Getenv(envSSLCertFile): 0o644, os.Getenv("NODE_EXTRA_CA_CERTS"): 0o644, jksPath: 0o644} {
 			if st, err := os.Stat(p); err != nil || st.Mode().Perm() != want {
 				t.Fatalf("%s: mode %v (%v); want %v", p, st.Mode().Perm(), err, want)
 			}
@@ -137,6 +151,16 @@ func TestSetupCaCertEnv_RunLeavesNoFileBehind(t *testing.T) {
 	waitRunGone(t, run)
 	if left := runDirsIn(t, tmp); len(left) != 0 {
 		t.Fatalf("the run left %q behind", left)
+	}
+	if _, err := os.Stat(jksPath); !os.IsNotExist(err) {
+		t.Fatalf("per-run Java truststore %q survived teardown (%v)", jksPath, err)
+	}
+	if entries, err := os.ReadDir(tmp); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "keploy-java-truststore-") {
+				t.Fatalf("SetupCaCertEnv leaked a shared Java truststore outside the run dir: %s", e.Name())
+			}
+		}
 	}
 }
 

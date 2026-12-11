@@ -76,3 +76,26 @@ func jdkKeystoreAliasCert(cacertsPath, storePass, alias string) (der []byte, rea
 	}
 	return e.Certificate.Content, true
 }
+
+// jdkKeystoreAllEntries reads every trusted certificate entry from the JKS
+// keystore at cacertsPath in Go (no JVM runs). read is false when the keystore
+// is not a JKS whose integrity checks with storePass (e.g. PKCS12 on JDK 18+)
+// or cannot be opened.
+func jdkKeystoreAllEntries(cacertsPath, storePass string) (entries map[string][]byte, read bool) {
+	f, err := os.Open(cacertsPath)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	ks := keystore.New()
+	if err := ks.Load(f, []byte(storePass)); err != nil {
+		return nil, false
+	}
+	entries = make(map[string][]byte)
+	for _, alias := range ks.Aliases() {
+		if e, err := ks.GetTrustedCertificateEntry(alias); err == nil {
+			entries[alias] = e.Certificate.Content
+		}
+	}
+	return entries, true
+}
