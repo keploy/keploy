@@ -3920,12 +3920,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// exactly the one client that's actually speaking SSLRequest.
 	// This keeps the short-greeting deadlock (Redis PING, memcached
 	// 'quit', etc.) off the default code path.
-	pgNoCA := p.shouldNoCATLS(rule.Mode, NoCATLSPassthroughInfo{
-		DstAddr:  dstAddr,
-		SrcPort:  sourcePort,
-		SrcPID:   outgoingOpts.SrcPid,
-		Protocol: string(integrations.POSTGRES_V2),
-	})
+	pgNoCA := false
+	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
+		pgNoCA = p.shouldNoCATLS(rule.Mode, NoCATLSPassthroughInfo{
+			DstAddr:  dstAddr,
+			SrcPort:  sourcePort,
+			SrcPID:   outgoingOpts.SrcPid,
+			Protocol: string(integrations.POSTGRES_V2),
+		})
+	}
 	if !pgNoCA && agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
 		sslBuf, perr := reader.Peek(8)
 		if perr != nil {

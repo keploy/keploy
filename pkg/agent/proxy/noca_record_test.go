@@ -716,9 +716,11 @@ func TestSelectiveNoCATLSPredicateLiveHandshake(t *testing.T) {
 			DestInfo:   fakeDestInfo{dest: ipv4Dest(t, ln.Addr().String())},
 			mysqlPorts: newMysqlPortRegistry(),
 		}
-		predCalled := atomic.Bool{}
+		var observedSNI atomic.Value
 		p.SetNoCATLSPredicate(func(info NoCATLSPassthroughInfo) bool {
-			predCalled.Store(true)
+			if info.SNI != "" {
+				observedSNI.Store(info.SNI)
+			}
 			return false
 		})
 		t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
@@ -748,8 +750,8 @@ func TestSelectiveNoCATLSPredicateLiveHandshake(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected MITM cert verification error against upstream-only pool when predicate returned false, got nil (raw splice leaked!)")
 		}
-		if !predCalled.Load() {
-			t.Fatal("selective no-CA predicate was never consulted")
+		if got, _ := observedSNI.Load().(string); got != "selective-mitm.noca.test" {
+			t.Fatalf("selective no-CA predicate observed SNI = %q, want selective-mitm.noca.test", got)
 		}
 		if hookFired.Load() {
 			t.Fatal("NoCATLSPassthroughHook must NOT fire when predicate returned false")
