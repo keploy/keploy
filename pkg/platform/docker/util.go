@@ -235,7 +235,8 @@ func GetKeployDockerAlias(ctx context.Context, logger *zap.Logger, conf *config.
 // the run is keploy's own (telemetry.AgentEnv: KEPLOY_INTERNAL, Keploy's
 // Woodpecker host, or a CI run in the keploy GitHub org), since the container
 // gets neither that variable nor the CI's, and its telemetry would be counted
-// as a user's.
+// as a user's, and the user's KEPLOY_INGRESS_CLIENT_ADDR when set
+// (agentIngressClientAddr).
 func setAgentEnvs(conf *config.Config) {
 	if DockerConfig.Envs == nil {
 		DockerConfig.Envs = map[string]string{}
@@ -247,6 +248,34 @@ func setAgentEnvs(conf *config.Config) {
 	} else {
 		delete(DockerConfig.Envs, telemetry.InternalEnv)
 	}
+	if v := agentIngressClientAddr(); v != "" {
+		DockerConfig.Envs[agentIngressClientAddrEnv] = v
+	} else {
+		delete(DockerConfig.Envs, agentIngressClientAddrEnv)
+	}
+}
+
+// agentIngressClientAddrEnv is the agent's switch that turns off naming each
+// recorded call's real caller to the application (hooks/linux
+// IngressClientAddrEnv: off, false, 0 or no). The agent reads it in its own
+// container, which gets only the variables keploy hands it, so setAgentEnvs
+// (docker run) and GenerateKeployAgentService (compose) hand it on when the
+// user set it. A test holds the two names equal.
+const agentIngressClientAddrEnv = "KEPLOY_INGRESS_CLIENT_ADDR"
+
+// agentIngressClientAddr is the user's agentIngressClientAddrEnv to hand on to
+// the agent's container, or "" for none. Only a plain word (letters and
+// digits) is handed on: the docker run alias puts each value in single
+// quotes, and every value the agent knows is a plain word. Any other value is
+// one the agent does not know and leaves naming on, as not handing it on does.
+func agentIngressClientAddr() string {
+	v := strings.TrimSpace(os.Getenv(agentIngressClientAddrEnv))
+	for _, r := range v {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return ""
+		}
+	}
+	return v
 }
 
 // getAlias constructs the docker run command.

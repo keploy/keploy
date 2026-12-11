@@ -25,3 +25,26 @@ func SourcePodFromContext(ctx context.Context) string {
 	}
 	return ""
 }
+
+// clientAddrCtxKey carries the address of the client whose calls a capture
+// context's connection forwards: keploy's ingress sets it per connection
+// (WithClientAddr) to the caller it named to the application, and Capture
+// stamps it as TestCase.ClientAddr, which replay shows the app again (pkg/replaycaller).
+type clientAddrCtxKey struct{}
+
+// WithClientAddr returns a context carrying addr as the calls' client.
+func WithClientAddr(ctx context.Context, addr string) context.Context {
+	return context.WithValue(ctx, clientAddrCtxKey{}, addr)
+}
+
+// ClientAddrFromContext returns the client address carried on ctx, or ""
+// when none was set.
+func ClientAddrFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if addr, ok := ctx.Value(clientAddrCtxKey{}).(string); ok {
+		return addr
+	}
+	return ""
+}

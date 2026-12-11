@@ -407,7 +407,13 @@ else
   cleanup
   # --api-timeout outlasts the agent's shutdown, so doc-4 is still parked when
   # the agent is gone and the listener answers it.
+  # KEPLOY_INGRESS_CLIENT_ADDR=off sends each test to the app directly: a
+  # test that recorded its caller otherwise goes through the agent (which
+  # shows the app that caller), and the agent's stop then ends doc-4 with a
+  # transport error, not the listener's 500, so another rule than the stop's
+  # would refuse the prune. This phase is about that rule, not the caller.
   sudo env "PATH=$PATH" "${SUDO_ENV[@]}" "ELASTICSEARCH_URL=$ELASTICSEARCH_URL" ${STAMP_CREATED_AT+"STAMP_CREATED_AT=$STAMP_CREATED_AT"} \
+    KEPLOY_INGRESS_CLIENT_ADDR=off \
     "$KEPLOY_BIN" test -c "./$APP_BIN" --path "$SND_PATH" --delay 10 --remove-unused-mocks --api-timeout 30 \
     >"$APP_DIR/test_stopped.log" 2>&1 &
   test_pid=$!

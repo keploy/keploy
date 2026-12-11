@@ -4,12 +4,14 @@ package linux
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -257,5 +259,101 @@ func TestTheAgentSteersOnlyWhereThePostBindHooksTellItOfEachBind(t *testing.T) {
 				t.Fatalf("IngressSteers %v, want %v", got, r.steers)
 			}
 		})
+	}
+}
+
+// rawConnSeen is a syscall.RawConn that counts its Control calls and runs
+// none of their functions: whether NameCaller went as far as the socket.
+type rawConnSeen struct{ controls int }
+
+func (r *rawConnSeen) Control(func(uintptr)) error    { r.controls++; return nil }
+func (r *rawConnSeen) Read(func(uintptr) bool) error  { return nil }
+func (r *rawConnSeen) Write(func(uintptr) bool) error { return nil }
+
+// NameCaller writes only a caller the app can be shown: none for no caller,
+// with the hold off, or for an IPv6 caller on keploy's IPv4 socket, whose
+// app end may be an IPv4 socket too, which cannot name it
+// (ingress_real_caller4 leaves keploy's address). It reports false for each.
+func TestNameCallerNamesOnlyACallerTheAppCanBeShown(t *testing.T) {
+	on := &Hooks{logger: zap.NewNop(), ingress: &ingressHold{callers: &ebpf.Map{}}}
+	off := &Hooks{logger: zap.NewNop()}
+	switchedOff := &Hooks{logger: zap.NewNop(), ingress: &ingressHold{callers: &ebpf.Map{}}, callersOff: true}
+	for _, r := range []struct {
+		name    string
+		h       *Hooks
+		network string
+		caller  string
+		writes  bool // goes on to the socket's cookie
+	}{
+		{"IPv4 caller, IPv4 socket", on, "tcp4", "10.244.0.68:38068", true},
+		{"IPv4-mapped caller, IPv4 socket", on, "tcp4", "[::ffff:10.244.0.68]:38068", true},
+		{"IPv6 caller, IPv6 socket", on, "tcp6", "[2001:db8::7]:4242", true},
+		{"IPv4 caller, IPv6 socket", on, "tcp6", "10.244.0.68:38068", true},
+		{"IPv6 caller, IPv4 socket", on, "tcp4", "[2001:db8::7]:4242", false},
+		{"no caller", on, "tcp4", "", false},
+		{"the hold off", off, "tcp4", "10.244.0.68:38068", false},
+		{"KEPLOY_INGRESS_CLIENT_ADDR=off", switchedOff, "tcp4", "10.244.0.68:38068", false},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			var caller netip.AddrPort
+			if r.caller != "" {
+				caller = netip.MustParseAddrPort(r.caller)
+			}
+			c := &rawConnSeen{}
+			// The fake runs no Control function, so nothing is written.
+			if r.h.NameCaller(c, r.network, caller) {
+				t.Fatal("NameCaller reports a caller written though nothing was")
+			}
+			if got := c.controls > 0; got != r.writes {
+				t.Fatalf("NameCaller went to the socket: %v, want %v", got, r.writes)
+			}
+		})
+	}
+}
+
+// KEPLOY_INGRESS_CLIENT_ADDR=off, read as the agent starts (NewHooks), turns
+// the naming of callers off: NamesCallers is false with the hold on, so no
+// recorded call keeps a client_addr, and NameCaller writes nothing. It is on
+// by default, and a value the agent does not know leaves it on.
+func TestKeployIngressClientAddrOffNamesNoCaller(t *testing.T) {
+	for _, r := range []struct {
+		value string
+		off   bool
+	}{
+		{"", false},
+		{"on", false},
+		{"off", true},
+		{"OFF", true},
+		{" false ", true},
+		{"0", true},
+		{"no", true},
+		{"true", false},
+		{"sometimes", false},
+	} {
+		t.Run(fmt.Sprintf("%q", r.value), func(t *testing.T) {
+			t.Setenv(ingressClientAddrEnv, r.value)
+			h := NewHooks(zap.NewNop(), &config.Config{})
+			h.ingress = &ingressHold{callers: &ebpf.Map{}} // the hold on
+			if got := h.NamesCallers(); got == r.off {
+				t.Fatalf("NamesCallers() = %v with %s=%q, want %v", got, ingressClientAddrEnv, r.value, !r.off)
+			}
+			c := &rawConnSeen{}
+			h.NameCaller(c, "tcp4", netip.MustParseAddrPort("10.244.0.68:38068"))
+			if wrote := c.controls > 0; wrote == r.off {
+				t.Fatalf("NameCaller went to the socket: %v with %s=%q, want %v", wrote, ingressClientAddrEnv, r.value, !r.off)
+			}
+		})
+	}
+}
+
+// The agent offers its route for replayed calls only while its hooks may
+// name their callers: KEPLOY_INGRESS_CLIENT_ADDR off on the agent turns the
+// route off, not only the naming, so the replayer sends straight to the app.
+func TestTheSwitchOffTurnsOffNamingReplayedCallers(t *testing.T) {
+	if !(&Hooks{logger: zap.NewNop()}).NamesReplayedCallers() {
+		t.Fatal("hooks with the switch on name no replayed callers")
+	}
+	if (&Hooks{logger: zap.NewNop(), callersOff: true}).NamesReplayedCallers() {
+		t.Fatal("hooks with the switch off still name replayed callers")
 	}
 }

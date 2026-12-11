@@ -20,6 +20,7 @@ const (
 	ingressMapAppPortBinds          = "app_port_binds"
 	ingressMapAppPortInfo           = "app_port_info"
 	ingressMapIngressAgent          = "ingress_agent"
+	ingressMapIngressCallers        = "ingress_callers"
 	ingressMapIngressForwarders     = "ingress_forwarders"
 	ingressMapIngressLookupStats    = "ingress_lookup_stats"
 	ingressMapIngressOwn            = "ingress_own"
@@ -30,7 +31,6 @@ const (
 	ingressProgK_ingressAgentExit   = "k_ingress_agent_exit"
 	ingressProgK_ingressAgentKilled = "k_ingress_agent_killed"
 	ingressProgK_ingressLookup      = "k_ingress_lookup"
-	ingressProgK_ingressOwnConnect  = "k_ingress_own_connect"
 	ingressProgK_ingressRelease     = "k_ingress_release"
 	ingressProgK_ingressSeed        = "k_ingress_seed"
 )
@@ -80,7 +80,6 @@ type ingressProgramSpecs struct {
 	K_ingressAgentExit   *ebpf.ProgramSpec `ebpf:"k_ingress_agent_exit"`
 	K_ingressAgentKilled *ebpf.ProgramSpec `ebpf:"k_ingress_agent_killed"`
 	K_ingressLookup      *ebpf.ProgramSpec `ebpf:"k_ingress_lookup"`
-	K_ingressOwnConnect  *ebpf.ProgramSpec `ebpf:"k_ingress_own_connect"`
 	K_ingressRelease     *ebpf.ProgramSpec `ebpf:"k_ingress_release"`
 	K_ingressSeed        *ebpf.ProgramSpec `ebpf:"k_ingress_seed"`
 }
@@ -93,6 +92,7 @@ type ingressMapSpecs struct {
 	AppPortBinds       *ebpf.MapSpec `ebpf:"app_port_binds"`
 	AppPortInfo        *ebpf.MapSpec `ebpf:"app_port_info"`
 	IngressAgent       *ebpf.MapSpec `ebpf:"ingress_agent"`
+	IngressCallers     *ebpf.MapSpec `ebpf:"ingress_callers"`
 	IngressForwarders  *ebpf.MapSpec `ebpf:"ingress_forwarders"`
 	IngressLookupStats *ebpf.MapSpec `ebpf:"ingress_lookup_stats"`
 	IngressOwn         *ebpf.MapSpec `ebpf:"ingress_own"`
@@ -132,6 +132,7 @@ type ingressMaps struct {
 	AppPortBinds       *ebpf.Map `ebpf:"app_port_binds"`
 	AppPortInfo        *ebpf.Map `ebpf:"app_port_info"`
 	IngressAgent       *ebpf.Map `ebpf:"ingress_agent"`
+	IngressCallers     *ebpf.Map `ebpf:"ingress_callers"`
 	IngressForwarders  *ebpf.Map `ebpf:"ingress_forwarders"`
 	IngressLookupStats *ebpf.Map `ebpf:"ingress_lookup_stats"`
 	IngressOwn         *ebpf.Map `ebpf:"ingress_own"`
@@ -147,6 +148,7 @@ func (m *ingressMaps) Close() error {
 		m.AppPortBinds,
 		m.AppPortInfo,
 		m.IngressAgent,
+		m.IngressCallers,
 		m.IngressForwarders,
 		m.IngressLookupStats,
 		m.IngressOwn,
@@ -170,7 +172,6 @@ type ingressPrograms struct {
 	K_ingressAgentExit   *ebpf.Program `ebpf:"k_ingress_agent_exit"`
 	K_ingressAgentKilled *ebpf.Program `ebpf:"k_ingress_agent_killed"`
 	K_ingressLookup      *ebpf.Program `ebpf:"k_ingress_lookup"`
-	K_ingressOwnConnect  *ebpf.Program `ebpf:"k_ingress_own_connect"`
 	K_ingressRelease     *ebpf.Program `ebpf:"k_ingress_release"`
 	K_ingressSeed        *ebpf.Program `ebpf:"k_ingress_seed"`
 }
@@ -180,7 +181,6 @@ func (p *ingressPrograms) Close() error {
 		p.K_ingressAgentExit,
 		p.K_ingressAgentKilled,
 		p.K_ingressLookup,
-		p.K_ingressOwnConnect,
 		p.K_ingressRelease,
 		p.K_ingressSeed,
 	)

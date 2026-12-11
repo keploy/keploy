@@ -2,6 +2,7 @@
 package routes
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -658,6 +659,13 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 		frameConns:   newFrameConnTracker(),
 	}
 	baseCtx := context.WithValue(reqCtx, serverLifecycleKey{}, lc)
+	// The replayed-call forwarder, in test mode (WithReplayCallers): every
+	// request's context carries it too, so /agent/health says the agent
+	// forwards replayed calls exactly while its listener sniffs for them.
+	replayNamer := replayCallersFrom(ctx)
+	if replayNamer != nil {
+		baseCtx = WithReplayCallers(baseCtx, replayNamer)
+	}
 
 	srv := newAgentHTTPServer(router)
 	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
@@ -884,6 +892,15 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 			utils.FailBoot(fmt.Errorf("failed to start the agent's HTTP server on %s: %w", addr, err))
 		}
 		return
+	}
+	// In test mode the listener tells a replayed call's connection (it
+	// begins with a PROXY line) from an HTTP one, each in a goroutine of its
+	// own, and hands the replayed ones to the forwarder, on srvCtx: the
+	// server's stop ends them (replay_caller.go). The HTTP server sees, and
+	// tracks, only its own connections.
+	if replayNamer != nil {
+		fwd := newReplayForwarder(logger, replayNamer, router)
+		listener = newSniffListener(listener, func(c net.Conn, br *bufio.Reader) { fwd.serve(srvCtx, c, br) }, replaySniffWait)
 	}
 	// The agent's start is over: its health check answers from here
 	// (utils.BootProgress.Ready).

@@ -434,6 +434,18 @@ type SimulationConfig struct {
 	// (the process's own when nil). Tests set them.
 	StallGrace time.Duration
 	StallClock stall.Clock
+	// ReplayCallerVia, when set, is the host:port of keploy's agent API,
+	// where a test case that recorded its caller (TestCase.ClientAddr) is
+	// sent instead of to the app: the connection begins with a PROXY line
+	// naming that caller, and the agent dials the app's port showing it the
+	// caller, as record did (pkg/replaycaller, replayCallerDial). Set by
+	// the replay only for an agent that says it forwards replayed calls
+	// (ReplayCallerRouter). Empty: every test is sent to the app, as before.
+	ReplayCallerVia string
+	// ReplayCallerAuth is the agent's control-plane credential a test sent
+	// through the agent carries (ReplayCallerRouter.ReplayCallerAuth): the
+	// agent serves a replayed call only with the credential its API takes.
+	ReplayCallerAuth string
 	// answer is the stall rule's watch on this exchange, for the dial.
 	answer *answerWatch
 }
@@ -823,6 +835,9 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	if err != nil {
 		return nil, err
 	}
+	// A test that recorded its caller goes through the agent, which shows
+	// the app that caller (replayCallerDial); nil sends it to the app.
+	dial := replayCallerDial(cfg, tc, tc.HTTPReq.URL, testURL, appPort, true)
 	testURL = PublishedTarget(ctx, cfg, tc.HTTPReq.URL, testURL, appPort, true)
 
 	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewReader(reqBody))
@@ -895,6 +910,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 			Transport: &http.Transport{
 				DisableCompression: disableCompression,
 				TLSClientConfig:    cfg.TLSConfig,
+				DialContext:        dial,
 			},
 		}
 	} else if ok && strings.EqualFold(keepAlive[0], "close") {
@@ -908,6 +924,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 				DisableKeepAlives:  true,
 				DisableCompression: disableCompression,
 				TLSClientConfig:    cfg.TLSConfig,
+				DialContext:        dial,
 			},
 		}
 	} else {
@@ -922,6 +939,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 				MaxIdleConns:       1,
 				DisableCompression: disableCompression,
 				TLSClientConfig:    cfg.TLSConfig,
+				DialContext:        dial,
 			},
 		}
 	}
@@ -931,7 +949,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// h2c client sends it, since an app that serves only HTTP/2 refuses
 	// HTTP/1.1; a TLS one negotiating it.
 	if tc.HTTPReq.ProtoMajor == 2 {
-		useHTTP2(client, req.URL.Scheme, disableCompression)
+		useHTTP2(client, req.URL.Scheme, disableCompression, dial)
 	}
 
 	if req.URL.Scheme == "https" && cfg.TLSVerifiedAddrs != nil {
@@ -958,12 +976,18 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 
 // useHTTP2 makes client send over HTTP/2: over cleartext with prior
 // knowledge (h2c) for an http URL, negotiating it over TLS for an https one.
-func useHTTP2(client *http.Client, scheme string, disableCompression bool) {
+// dial, when not nil, is how the connection is made (replayCallerDial: through
+// the agent, which shows the app the test's recorded caller); an https
+// client's transport has it already, and TLS is done over it.
+func useHTTP2(client *http.Client, scheme string, disableCompression bool, dial replayDial) {
 	if scheme == "http" {
 		client.Transport = &http2.Transport{
 			AllowHTTP:          true,
 			DisableCompression: disableCompression,
 			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				if dial != nil {
+					return dial(ctx, network, addr)
+				}
 				return (&net.Dialer{}).DialContext(ctx, network, addr)
 			},
 		}

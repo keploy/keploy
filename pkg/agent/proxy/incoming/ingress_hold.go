@@ -60,6 +60,10 @@ type IngressPortHolder interface {
 	// for a moved port, by name, or nil when nothing is held: lookups, not
 	// connections (a retransmitted SYN is looked up again), for Debug.
 	IngressLookupCounts() map[string]uint64
+	// IngressCallerCounts is what the getpeername hooks told the app about
+	// keploy's own connections to it (shown the real caller, or keploy's
+	// address and why), by name, or nil: lookups, not connections, for Debug.
+	IngressCallerCounts() map[string]uint64
 	// IngressSteers reports whether the hooks steer the app's ports: the
 	// bind hooks move no bind, so the app listens on its own port, and the
 	// park takes every call the app's sockets would have taken. The manager
@@ -73,6 +77,17 @@ type IngressPortHolder interface {
 	// app's socket instead of steering it back to the park. A no-op with the
 	// hold off.
 	OwnDialControl(network, address string, c syscall.RawConn) error
+	// NameCaller, in the Control of a dialer with OwnDialControl, names
+	// caller as the real caller of the call the socket, on network (tcp4 or
+	// tcp6), forwards: the app's accept() and getpeername() then name it, as
+	// they would without keploy, instead of keploy's loopback address. It
+	// reports whether it did: only then is the app shown caller, and only
+	// then does the recorded call keep it. Best effort, never fails the
+	// dial: without it the app sees keploy's address, as before.
+	NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool
+	// NamesCallers reports whether NameCaller names callers to the app now
+	// (the hold is on): only then is a call's client looked for.
+	NamesCallers() bool
 	// OwnConnNoted is nil once the kernel noted a connection made with
 	// OwnDialControl as keploy's own; an error means it may have been
 	// steered back to keploy, and the caller closes it.
@@ -94,10 +109,21 @@ func (pm *IngressProxyManager) ingressSteers() bool {
 	return pm.portHolder != nil && pm.portHolder.IngressSteers()
 }
 
+// dialCaller is the real caller a dialer's dials name to the app (want),
+// and the one its last dial named (named): want, when the hooks named it
+// (NameCaller), else none, as the app was then shown keploy's address. A
+// dialer and its dialCaller are one goroutine's: its Control runs in the
+// dial.
+type dialCaller struct {
+	want  netip.AddrPort
+	named netip.AddrPort
+}
+
 // appDialControl is the Control of every dialer the ingress reaches the app
-// with: the hooks' (OwnDialControl), then the test's (pollControl) for a
-// poll's dial.
-func (pm *IngressProxyManager) appDialControl(poll bool) func(network, address string, c syscall.RawConn) error {
+// with: the hooks' (OwnDialControl, and NameCaller with call's want, when it
+// has one, noting in call what it named), then the test's (pollControl) for
+// a poll's dial. call may be nil: no caller is named.
+func (pm *IngressProxyManager) appDialControl(poll bool, call *dialCaller) func(network, address string, c syscall.RawConn) error {
 	test := pm.pollControl
 	if !poll {
 		test = nil
@@ -107,14 +133,26 @@ func (pm *IngressProxyManager) appDialControl(poll bool) func(network, address s
 	}
 	holder := pm.portHolder
 	return func(network, address string, c syscall.RawConn) error {
+		if call != nil {
+			call.named = netip.AddrPort{}
+		}
 		if err := holder.OwnDialControl(network, address, c); err != nil {
 			return err
+		}
+		if call != nil && call.want.IsValid() && holder.NameCaller(c, network, call.want) {
+			call.named = call.want
 		}
 		if test != nil {
 			return test(network, address, c)
 		}
 		return nil
 	}
+}
+
+// namesCallers reports whether the hooks name each forwarded call's real
+// caller to the app (NameCaller).
+func (pm *IngressProxyManager) namesCallers() bool {
+	return pm.portHolder != nil && pm.portHolder.NamesCallers()
 }
 
 // ingressPark is the hold's park listener, or nil when the hooks hold nothing.
@@ -172,6 +210,9 @@ func (pm *IngressProxyManager) logIngressHoldEnd() {
 	}
 	if counts := pm.portHolder.IngressLookupCounts(); counts != nil {
 		pm.logger.Debug("the ingress hold's listener lookups for the application's moved ports", zap.Any("lookups", counts))
+	}
+	if counts := pm.portHolder.IngressCallerCounts(); counts != nil {
+		pm.logger.Debug("what the application was told about the caller of each call keploy forwarded to it (accept and getpeername each count)", zap.Any("callers", counts))
 	}
 }
 

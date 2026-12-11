@@ -38,6 +38,11 @@ const (
 	bpfMapDnsSlotPorts6               = "dns_slot_ports6"
 	bpfMapDnsTcpCredits               = "dns_tcp_credits"
 	bpfMapExcludedPids                = "excluded_pids"
+	bpfMapIngressCallerStats          = "ingress_caller_stats"
+	bpfMapIngressCallers              = "ingress_callers"
+	bpfMapIngressLookupStats          = "ingress_lookup_stats"
+	bpfMapIngressOwn                  = "ingress_own"
+	bpfMapIngressOwnSocks             = "ingress_own_socks"
 	bpfMapInstanceLost                = "instance_lost"
 	bpfMapInstanceOfTgid              = "instance_of_tgid"
 	bpfMapKeployAgentExeMap           = "keploy_agent_exe_map"
@@ -213,6 +218,11 @@ type bpfMapSpecs struct {
 	DnsSlotPorts6               *ebpf.MapSpec `ebpf:"dns_slot_ports6"`
 	DnsTcpCredits               *ebpf.MapSpec `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.MapSpec `ebpf:"excluded_pids"`
+	IngressCallerStats          *ebpf.MapSpec `ebpf:"ingress_caller_stats"`
+	IngressCallers              *ebpf.MapSpec `ebpf:"ingress_callers"`
+	IngressLookupStats          *ebpf.MapSpec `ebpf:"ingress_lookup_stats"`
+	IngressOwn                  *ebpf.MapSpec `ebpf:"ingress_own"`
+	IngressOwnSocks             *ebpf.MapSpec `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.MapSpec `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.MapSpec `ebpf:"instance_of_tgid"`
 	KeployAgentExeMap           *ebpf.MapSpec `ebpf:"keploy_agent_exe_map"`
@@ -300,6 +310,11 @@ type bpfMaps struct {
 	DnsSlotPorts6               *ebpf.Map `ebpf:"dns_slot_ports6"`
 	DnsTcpCredits               *ebpf.Map `ebpf:"dns_tcp_credits"`
 	ExcludedPids                *ebpf.Map `ebpf:"excluded_pids"`
+	IngressCallerStats          *ebpf.Map `ebpf:"ingress_caller_stats"`
+	IngressCallers              *ebpf.Map `ebpf:"ingress_callers"`
+	IngressLookupStats          *ebpf.Map `ebpf:"ingress_lookup_stats"`
+	IngressOwn                  *ebpf.Map `ebpf:"ingress_own"`
+	IngressOwnSocks             *ebpf.Map `ebpf:"ingress_own_socks"`
 	InstanceLost                *ebpf.Map `ebpf:"instance_lost"`
 	InstanceOfTgid              *ebpf.Map `ebpf:"instance_of_tgid"`
 	KeployAgentExeMap           *ebpf.Map `ebpf:"keploy_agent_exe_map"`
@@ -363,6 +378,11 @@ func (m *bpfMaps) Close() error {
 		m.DnsSlotPorts6,
 		m.DnsTcpCredits,
 		m.ExcludedPids,
+		m.IngressCallerStats,
+		m.IngressCallers,
+		m.IngressLookupStats,
+		m.IngressOwn,
+		m.IngressOwnSocks,
 		m.InstanceLost,
 		m.InstanceOfTgid,
 		m.KeployAgentExeMap,

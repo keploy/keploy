@@ -1073,12 +1073,13 @@ func (pm *IngressProxyManager) handleConnection(ctx context.Context, clientConn 
 	// behind a client-first preface read, and empty connections connect and
 	// close at the app just as without keploy.
 	finalAppAddr := pm.getActualDestination(ctx, clientConn, newAppAddr, logger)
-	upConn, err := pm.dialApp(ctx, finalAppAddr, clientConn)
+	upConn, shown, err := pm.dialApp(ctx, finalAppAddr, clientConn)
 	if err != nil {
 		pm.logAppDialFailure(logger, "Failed to connect to the application. Verify that the application is listening on the resolved address and port.",
 			err, zap.String("final_app_addr", finalAppAddr))
 		return
 	}
+	ctx = withShownCaller(ctx, shown)
 	defer func() {
 		_ = upConn.Close()
 	}()
@@ -1205,7 +1206,7 @@ func (r *replayConn) CloseWrite() error {
 
 func (pm *IngressProxyManager) ServeLive(ctx context.Context, conn net.Conn, upstream string, port uint16) {
 	if !pm.requests {
-		up, err := pm.dialApp(ctx, upstream, conn)
+		up, _, err := pm.dialApp(ctx, upstream, conn)
 		if err != nil {
 			pm.logger.Debug("the app is not reachable", zap.String("upstream", upstream), zap.Error(err))
 			return

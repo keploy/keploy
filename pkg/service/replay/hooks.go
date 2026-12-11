@@ -309,6 +309,8 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			ReplayCallerVia:     h.replayCallerVia(hookCtx, tc),
+			ReplayCallerAuth:    h.replayCallerAuth(),
 			OnGotConn:           onGotConn,
 		}
 		if h.appAt != nil {
@@ -400,6 +402,8 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			ReplayCallerVia:     h.replayCallerVia(hookCtx, tc),
+			ReplayCallerAuth:    h.replayCallerAuth(),
 			OnGotConn:           onGotConn,
 		})
 
@@ -413,6 +417,36 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		return nil, fmt.Errorf("unsupported test case kind: %s", tc.Kind)
 	}
 
+}
+
+// replayCallerVia is where a test case that recorded its caller is sent so
+// that the app is shown that caller (pkg.SimulationConfig.ReplayCallerVia):
+// the agent's API address, from an instrumentation that knows the agent
+// forwards replayed calls (pkg.ReplayCallerRouter), else "" and every test
+// goes to the app as before. Never for a run against a base path (appAt):
+// keploy runs no app there, and the tests go where the base path says. The
+// agent is not asked for a test that recorded no caller (tc.ClientAddr):
+// there is nothing to show the app, and the ask would only delay the test.
+func (h *Hooks) replayCallerVia(ctx context.Context, tc *models.TestCase) string {
+	if h.appAt != nil || tc == nil || tc.ClientAddr == "" {
+		return ""
+	}
+	r, ok := h.instrumentation.(pkg.ReplayCallerRouter)
+	if !ok || r == nil {
+		return ""
+	}
+	return r.ReplayCallerVia(ctx)
+}
+
+// replayCallerAuth is the credential a test case sent through the agent
+// carries (pkg.SimulationConfig.ReplayCallerAuth): the agent's control-plane
+// token, as the instrumentation sends it on the agent's API, or "".
+func (h *Hooks) replayCallerAuth() string {
+	r, ok := h.instrumentation.(pkg.ReplayCallerRouter)
+	if !ok || r == nil {
+		return ""
+	}
+	return r.ReplayCallerAuth()
 }
 
 // noteHostUnused says, once a run, that the test.host the user set is not where

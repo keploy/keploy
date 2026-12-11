@@ -996,10 +996,24 @@ func unreachableGRPCAuthority(ctx context.Context, reach AppPortReachability, au
 // address reach says the app's server on appPort (the port the test was
 // recorded on, 0 when not known) can never be reached at.
 func dialTCPWithConnRefusedRetry(ctx context.Context, logger *zap.Logger, authority string, reach AppPortReachability, appPort uint16) (net.Conn, error) {
+	return dialTCPWithConnRefusedRetryVia(ctx, logger, authority, reach, appPort, nil)
+}
+
+// dialTCPWithConnRefusedRetryVia is dialTCPWithConnRefusedRetry with dial,
+// when not nil, making each connection (replayCallerDial: through the agent,
+// which shows the app the test's recorded caller, and answers a refusal of
+// the app's port as the refusal a direct dial would have been).
+func dialTCPWithConnRefusedRetryVia(ctx context.Context, logger *zap.Logger, authority string, reach AppPortReachability, appPort uint16, dial replayDial) (net.Conn, error) {
 	var wait reSendWait
 	defer wait.end()
 	for attempt := 0; ; attempt++ {
-		conn, err := net.Dial("tcp", authority)
+		var conn net.Conn
+		var err error
+		if dial != nil {
+			conn, err = dial(ctx, "tcp", authority)
+		} else {
+			conn, err = net.Dial("tcp", authority)
+		}
 		if err == nil {
 			return conn, nil
 		}
@@ -1053,6 +1067,10 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	if err != nil {
 		return nil, err
 	}
+	// A test that recorded its caller goes through the agent, which shows
+	// the app that caller (replayCallerDial): its every connection, the
+	// cleartext fallback's and its probe's included. nil sends it to the app.
+	dial := replayCallerDial(cfg, tc, recorded, authority, tc.AppPort, false)
 	authority = PublishedTarget(ctx, cfg, recorded, authority, tc.AppPort, false)
 
 	// Extract method path
@@ -1067,7 +1085,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	// consumed zero mocks, so the re-dial is safe. Mirrors the HTTP replay path's
 	// doRequestWithConnRefusedRetry — a genuinely-down app still fails fast after
 	// the bounded attempts.
-	conn, err := dialTCPWithConnRefusedRetry(ctx, logger, authority, cfg.AppPortReachability, tc.AppPort)
+	conn, err := dialTCPWithConnRefusedRetryVia(ctx, logger, authority, cfg.AppPortReachability, tc.AppPort, dial)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
@@ -1124,7 +1142,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 			if addr := conn.RemoteAddr(); addr != nil {
 				redialAddr = addr.String()
 			}
-		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && !cfg.TLSVerifiedAddrs.Has(conn.RemoteAddr().String()) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
+		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && !cfg.TLSVerifiedAddrs.Has(conn.RemoteAddr().String()) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String(), dial):
 			cleartext = true
 			cleartextByDrop = true
 			redialAddr = conn.RemoteAddr().String()
@@ -1149,7 +1167,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 					zap.String("testcase", tc.Name))
 			}
 			_ = conn.Close()
-			redialed, dialErr := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
+			redialed, dialErr := dialTCPWithConnRefusedRetryVia(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort, dial)
 			if dialErr != nil {
 				return nil, fmt.Errorf("failed to dial %s for cleartext fallback after TLS handshake error (%w): %w", redialAddr, err, dialErr)
 			}
@@ -1732,12 +1750,16 @@ var http2ClientPrefaceWithSettings = []byte(HTTP2Preface + "\x00\x00\x00\x04\x00
 // (h2c) by sending only the HTTP/2 connection preface and an empty SETTINGS
 // frame (no RPC headers or payload) and verifying that the server's first
 // 9-byte frame header is a valid non-ACK SETTINGS frame on stream 0
-// (RFC 9113 §3.4, §6.5).
-func isCleartextHTTP2Server(ctx context.Context, authority string) bool {
+// (RFC 9113 §3.4, §6.5). dial, when not nil, makes the probe's connection
+// (replayCallerDial: through the agent, as the test's own).
+func isCleartextHTTP2Server(ctx context.Context, authority string, dial replayDial) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", authority)
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	c, err := dial(ctx, "tcp", authority)
 	if err != nil {
 		return false
 	}

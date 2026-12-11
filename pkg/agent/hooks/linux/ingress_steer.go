@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/cilium/ebpf"
@@ -96,7 +97,7 @@ type ownConnKey struct {
 
 // OwnDialControl is the Control of the dialer the ingress reaches the
 // application with: while the hold is on, it names the socket (its cookie)
-// in ingress_own_socks before it connects, and k_ingress_own_connect writes
+// in ingress_own_socks before it connects, and the main object's k_sockops writes
 // the connection's four-tuple to ingress_own as the kernel begins it, so the
 // lookup leaves the connection to the application's socket instead of
 // steering it back to keploy. Nothing is bound first: the kernel picks the
@@ -129,8 +130,119 @@ func (h *Hooks) OwnDialControl(_, _ string, c syscall.RawConn) error {
 	return nerr
 }
 
+// ingressCaller mirrors struct ingress_caller (keploy/ebpf
+// headers/k_ingress_own.h): the real caller of one of the agent's own
+// connections to the application.
+type ingressCaller struct {
+	Family uint32
+	Addr   [16]byte // network order; IPv4 in Addr[0:4]
+	Port   uint16   // host order
+	Pad    uint16
+}
+
+func ingressCallerOf(ap netip.AddrPort) ingressCaller {
+	c := ingressCaller{Port: ap.Port()}
+	if a := ap.Addr().Unmap(); a.Is4() {
+		c.Family = unix.AF_INET
+		b := a.As4()
+		copy(c.Addr[:4], b[:])
+	} else {
+		c.Family = unix.AF_INET6
+		c.Addr = a.As16()
+	}
+	return c
+}
+
+// ingressClientAddrEnv turns off the naming of each forwarded call's real
+// caller to the application (NameCaller), and with it the client_addr of
+// each recorded call: "off" (or false, 0, no). It is on by default. An app
+// that answers by its caller's address (an allow-list, a localhost-only
+// endpoint) is recorded as it is answered at replay until replay names the
+// caller too.
+const ingressClientAddrEnv = "KEPLOY_INGRESS_CLIENT_ADDR"
+
+// IngressClientAddrEnv is ingressClientAddrEnv, for the docker platform's
+// test that the agent's container is handed the variable under this name.
+const IngressClientAddrEnv = ingressClientAddrEnv
+
+// ingressCallersOff reads ingressClientAddrEnv's value v: whether it turns
+// the naming of callers off. A value it does not know leaves it on, and is
+// said at WARN.
+func ingressCallersOff(logger *zap.Logger, v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return false
+	case "off", "false", "0", "no":
+		logger.Info("keploy shows the application keploy's own address as the caller of each call it forwards, and records no client_addr, as "+ingressClientAddrEnv+" says",
+			zap.String(ingressClientAddrEnv, v))
+		return true
+	case "on", "true", "1", "yes":
+		return false
+	}
+	logger.Warn("keploy does not know this value of "+ingressClientAddrEnv+"; it shows the application the real caller of each call it forwards, as by default. Set it to off to show keploy's own address instead",
+		zap.String(ingressClientAddrEnv, v))
+	return false
+}
+
+// NameCaller names caller as the real caller of the call the socket a dialer
+// with OwnDialControl is about to connect, on network (tcp4 or tcp6),
+// forwards to the application (ingress_callers, by the socket's cookie), and
+// reports whether it did. Called in the dialer's Control, before the
+// connect: the application's accept() and getpeername() then name caller,
+// not keploy's loopback address (the main object's getpeername hooks), as
+// they would without keploy. k_ingress_release takes the entry out with the
+// socket. Best effort: a socket with no entry (the map full, the hold off, no
+// caller, or ingressClientAddrEnv off) is the application's as before, from keploy's address, so a
+// failure here never fails the dial; false then tells the caller that the
+// application was not shown caller.
+//
+// An IPv6 caller is not named on an IPv4 socket: the application's end of
+// that connection may be an IPv4 socket too, which cannot name it
+// (ingress_real_caller4 leaves keploy's address), so the application would
+// not be shown it.
+func (h *Hooks) NameCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool {
+	if h.callersOff || !caller.IsValid() {
+		return false
+	}
+	if network == "tcp4" && !caller.Addr().Unmap().Is4() {
+		return false
+	}
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	hold := h.ingress
+	if hold == nil || hold.callers == nil {
+		return false
+	}
+	named := false
+	_ = c.Control(func(fd uintptr) {
+		ck, err := unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+		if err != nil {
+			h.logger.Debug("could not read the cookie of keploy's connection to the application; the application sees keploy's address as the caller", zap.Error(err))
+			return
+		}
+		if err := hold.callers.Update(ck, ingressCallerOf(caller), ebpf.UpdateAny); err != nil {
+			h.logger.Debug("could not name the real caller of keploy's connection to the application (ingress_callers); the application sees keploy's address as the caller",
+				zap.Stringer("caller", caller), zap.Error(err))
+			return
+		}
+		named = true
+	})
+	return named
+}
+
+// NamesCallers reports whether NameCaller names callers now: the hold is on,
+// with its ingress_callers, and ingressClientAddrEnv does not turn it off.
+func (h *Hooks) NamesCallers() bool {
+	if h.callersOff {
+		return false
+	}
+	h.ingressMu.RLock()
+	defer h.ingressMu.RUnlock()
+	return h.ingress != nil && h.ingress.callers != nil
+}
+
 // OwnConnNoted reports, for a connection a dialer with OwnDialControl made,
-// whether k_ingress_own_connect noted its four-tuple before its SYN: an error
+// whether the main object's k_sockops noted its four-tuple before its SYN: an error
 // when it could not (the kernel could not allocate the entry), and then the
 // lookup may have steered the connection back to keploy's own park, so the
 // caller closes it and does not forward the call over it. Nil with the hold
