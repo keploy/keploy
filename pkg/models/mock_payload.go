@@ -142,7 +142,7 @@ type payloadOnDisk struct {
 	fingerprint string
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
-	matched uint8
+	matched uint16
 	// mysqlStatementLifecycle and mysqlSessionReusable are
 	// IsMySQLStatementLifecycle's and mysqlIsSessionReusableCommand's.
 	mysqlStatementLifecycle bool
@@ -167,13 +167,13 @@ type payloadOnDisk struct {
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
 // a mock whose payload is on disk keeps each one's answer by its index.
-var onDiskPredicates = [...]*mockPredicates{&carryOverHooks, &stagedHooks, &releaseHooks, &answerPlacedHooks, &idleHooks, &sessionReusableHooks, &messageDeliveryHooks}
+var onDiskPredicates = [...]*mockPredicates{&carryOverHooks, &stagedHooks, &releaseHooks, &answerPlacedHooks, &idleHooks, &sessionReusableHooks, &messageDeliveryHooks, &idleAfterWindowHooks}
 
 // predicateBit is r's bit in payloadOnDisk.matched.
-func predicateBit(r *mockPredicates) uint8 {
+func predicateBit(r *mockPredicates) uint16 {
 	for i, p := range onDiskPredicates {
 		if p == r {
-			return 1 << i
+			return uint16(1) << i
 		}
 	}
 	panic("models: a mock predicate registry that is not in onDiskPredicates")

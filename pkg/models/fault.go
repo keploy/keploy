@@ -72,6 +72,14 @@ type Fault struct {
 	// was sent and holds the connection until the application closes it or
 	// the run ends.
 	OpenAtStop bool `json:"open_at_stop,omitempty" yaml:"open_at_stop,omitempty" bson:"open_at_stop,omitempty"`
+	// ClientClosedAt, for a no-head timeout with AppEndedFirst, is the capture
+	// instant when the application closed its side of the connection
+	// (Session.ClientEndAt). Kept separate from ResTimestampMock so the
+	// in-flight rule (which reads ResTimestampMock for every HTTP mock) is
+	// unchanged for abandoned HTTP calls, while window derivation can tell
+	// whether an IdleAfterWindow call was cancelled in-window or after the
+	// window ended.
+	ClientClosedAt time.Time `json:"client_closed_at,omitzero" yaml:"client_closed_at,omitempty" bson:"client_closed_at,omitempty"`
 	// Delay, for a delay, is how long the whole answer is held before it is
 	// sent, bounded by the run. Only a delay takes one.
 	Delay time.Duration `json:"delay,omitempty" yaml:"delay,omitempty" bson:"delay,omitempty"`
@@ -170,8 +178,8 @@ func (f *Fault) Validate() error {
 		if f.Delay <= 0 {
 			return fmt.Errorf("fault delay of %s: a delay holds the answer for a positive duration", f.Delay)
 		}
-		if f.AfterHead || f.BodyBytes != 0 || f.ContentLength != 0 || f.Chunked || f.AppEndedFirst || f.OpenAtStop {
-			return fmt.Errorf("fault delay with after_head, body_bytes, content_length, chunked, app_ended_first or open_at_stop: a delay sends the whole answer")
+		if f.AfterHead || f.BodyBytes != 0 || f.ContentLength != 0 || f.Chunked || f.AppEndedFirst || f.OpenAtStop || !f.ClientClosedAt.IsZero() {
+			return fmt.Errorf("fault delay with after_head, body_bytes, content_length, chunked, app_ended_first, open_at_stop or client_closed_at: a delay sends the whole answer")
 		}
 		return nil
 	case "":
@@ -195,6 +203,9 @@ func (f *Fault) Validate() error {
 		if f.AppEndedFirst {
 			return fmt.Errorf("fault timeout with open_at_stop and app_ended_first: the recording's end cut the call, not the application giving up")
 		}
+	}
+	if !f.ClientClosedAt.IsZero() && (f.Kind != FaultTimeout || !f.AppEndedFirst || f.AfterHead || f.OpenAtStop) {
+		return fmt.Errorf("fault %s with client_closed_at: only a no-head timeout with app_ended_first takes it", f.Kind)
 	}
 	if f.BodyBytes < 0 {
 		return fmt.Errorf("fault %s with body_bytes %d: a count of bytes sent is not negative", f.Kind, f.BodyBytes)

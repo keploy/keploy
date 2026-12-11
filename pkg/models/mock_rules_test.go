@@ -15,6 +15,7 @@ func TestEveryRuleChangeStartsANewGeneration(t *testing.T) {
 	}{
 		{"RegisterCarryOver", func() func() { return RegisterCarryOver(kind, pred) }},
 		{"RegisterIdleAnswer", func() func() { return RegisterIdleAnswer(kind, pred) }},
+		{"RegisterIdleAfterWindow", func() func() { return RegisterIdleAfterWindow(kind, pred) }},
 		{"RegisterAnswerPlaced", func() func() { return RegisterAnswerPlaced(kind, pred) }},
 		{"RegisterStagingNeed", func() func() {
 			return RegisterStagingNeed(kind, StagingNeed{Use: StagingWithStartup, Match: pred})

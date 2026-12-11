@@ -1156,7 +1156,16 @@ func noAnswerFault(sess *supervisor.Session, err error, exchanges int) *models.F
 	if clientEndJudges(sess) {
 		switch sess.ClientEndNoFault() {
 		case supervisor.EndMayBeFault:
-			return &models.Fault{Kind: models.FaultTimeout, AppEndedFirst: true, Observed: "the application closed the connection with no answer"}
+			var closedAt time.Time
+			if endAt := sess.ClientEndAt(); !endAt.IsZero() {
+				closedAt = endAt.UTC()
+			}
+			return &models.Fault{
+				Kind:           models.FaultTimeout,
+				AppEndedFirst:  true,
+				ClientClosedAt: closedAt,
+				Observed:       "the application closed the connection with no answer",
+			}
 		case supervisor.EndAtStop, supervisor.EndAtExit:
 			return openAtStopFault()
 		}

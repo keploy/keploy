@@ -30,3 +30,25 @@ var idleHooks mockPredicates
 func IsIdleAnswer(m *Mock) bool {
 	return m != nil && idleHooks.match(m)
 }
+
+// RegisterIdleAfterWindow declares, for mocks of kind, which recorded calls
+// are idle only when they ended strictly after every test window open at their
+// request time (for example, a background queue consumer's long-poll cancelled
+// by application shutdown after a test finished). When the same call closed
+// inside a test window, or carries no response timestamp, it stays owned and
+// required by that test. Predicates for one kind are OR-ed; a nil one is
+// ignored.
+//
+// The returned function removes this registration; production code ignores
+// it, tests use it to leave the registry as they found it.
+func RegisterIdleAfterWindow(kind Kind, isIdle func(*Mock) bool) (unregister func()) {
+	return idleAfterWindowHooks.add(kind, isIdle)
+}
+
+var idleAfterWindowHooks mockPredicates
+
+// IsIdleAfterWindow reports whether m is a recorded call whose parser declared
+// it idle when it outlived its enclosing test window (RegisterIdleAfterWindow).
+func IsIdleAfterWindow(m *Mock) bool {
+	return m != nil && idleAfterWindowHooks.match(m)
+}

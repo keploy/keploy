@@ -31,7 +31,7 @@ func classify(tests, starts []models.ScopeWindow, suites []models.SuiteSpan, moc
 				continue
 			}
 			test := ""
-			if !mk.idle {
+			if !mk.idle && !closedAfterContaining(tests, mk, true) {
 				test = testAt(tests, s.Worker, mk.instance, mk.ts)
 			}
 			if test == "" {
@@ -44,7 +44,7 @@ func classify(tests, starts []models.ScopeWindow, suites []models.SuiteSpan, moc
 		}
 		// An idle answer is no test's (capturedMock.idle): it goes where a
 		// call made outside every window does.
-		if test := testAt(tests, mk.pid, mk.instance, mk.ts); test != "" && !mk.idle {
+		if test := testAt(tests, mk.pid, mk.instance, mk.ts); test != "" && !mk.idle && !closedAfterContaining(tests, mk, true) {
 			out.inTest(test, entry, mk)
 			continue
 		}

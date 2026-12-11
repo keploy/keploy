@@ -37,6 +37,11 @@ type WindowedMock struct {
 	// At is when its request was recorded, and Res when its response was; a
 	// mock without At is in no window.
 	At, Res time.Time
+	// ClosedAt is when the application closed its side of an unanswered call
+	// (Fault.ClientClosedAt), zero when unrecorded. Kept separate from Res so
+	// the in-flight rule (which reads Res) stays unchanged while
+	// IdleAfterWindow compares ClosedAt against test window ends.
+	ClosedAt time.Time
 	// Place is where it sits in the recording (PlaceOf): At, or Res for a
 	// mock placed at its answer. The window that holds it owns it.
 	Place time.Time
@@ -53,6 +58,11 @@ type WindowedMock struct {
 	// an answer a worker's poll gets while its dependency has nothing, which
 	// no test owns wherever it was recorded.
 	Idle bool
+	// IdleAfterWindow says its parser declares this call idle when its
+	// response/close timestamp falls strictly after every test window open at
+	// its placement time (IsIdleAfterWindow): for example, a background long
+	// poll cancelled by application shutdown after a test finished.
+	IdleAfterWindow bool
 	// ConsumerLoop is the mock's registered consumer-loop role
 	// (ConsumerLoopOf), paired with ConsumerClient (client identity). When
 	// DeriveWindowMappingsWith sees a proven background consumer loop, its
@@ -97,17 +107,21 @@ func (m WindowedMock) FileProcess() string {
 func NewWindowedMock(m *Mock) WindowedMock {
 	cl := ConsumerLoopOf(m)
 	w := WindowedMock{
-		Name:           m.Name,
-		Kind:           m.Kind,
-		At:             m.Spec.ReqTimestampMock,
-		Res:            m.Spec.ResTimestampMock,
-		Place:          PlaceOf(m),
-		TestMock:       !m.OutsideTestScopes() && !m.IsAsync() && !m.IsReadThrough(),
-		InFlight:       InFlightEligible(m),
-		Idle:           IsIdleAnswer(m),
-		ConsumerLoop:   cl.Role,
-		ConsumerClient: cl.ClientID,
-		Clock:          m.Origin.clock(),
+		Name:            m.Name,
+		Kind:            m.Kind,
+		At:              m.Spec.ReqTimestampMock,
+		Res:             m.Spec.ResTimestampMock,
+		Place:           PlaceOf(m),
+		TestMock:        !m.OutsideTestScopes() && !m.IsAsync() && !m.IsReadThrough(),
+		InFlight:        InFlightEligible(m),
+		Idle:            IsIdleAnswer(m),
+		IdleAfterWindow: IsIdleAfterWindow(m),
+		ConsumerLoop:    cl.Role,
+		ConsumerClient:  cl.ClientID,
+		Clock:           m.Origin.clock(),
+	}
+	if f := m.FaultOf(); f != nil {
+		w.ClosedAt = f.ClientClosedAt
 	}
 	if m.Origin != nil {
 		w.WriteKind, _ = WriteKindOf(m)
@@ -265,6 +279,19 @@ func NewWindowClassifier(windows []TestWindow) *WindowClassifier {
 	return &WindowClassifier{ws: sched.windows, sched: sched}
 }
 
+// maxEndAt returns the maximum End among all windows that started at or before
+// t (zero if no window has Start <= t).
+func (s *WindowSchedule) maxEndAt(t time.Time) time.Time {
+	if s == nil || len(s.windows) == 0 {
+		return time.Time{}
+	}
+	k := sort.Search(len(s.windows), func(i int) bool { return s.windows[i].Start.After(t) })
+	if k == 0 {
+		return time.Time{}
+	}
+	return s.maxEnd[k-1]
+}
+
 // IsWorker reports whether DeriveWindowMappings(windows, ...) would place m in
 // WindowMappings.Worker.
 func (c *WindowClassifier) IsWorker(m *Mock) bool {
@@ -281,9 +308,12 @@ func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	at := w.placed()
 	next := sort.Search(len(c.ws), func(i int) bool { return c.ws[i].Start.After(at) })
 	if next > 0 && !c.sched.maxEnd[next-1].Before(at) {
-		return false
+		return w.IdleAfterWindow && !w.ClosedAt.IsZero() && !w.ClosedAt.Before(w.At) && w.ClosedAt.After(c.sched.maxEnd[next-1])
 	}
 	if w.InFlight && next < len(c.ws) && c.sched.InFlightInto(w.At, w.Res, c.ws[next].Start) {
+		if w.IdleAfterWindow && !w.ClosedAt.IsZero() && !w.ClosedAt.Before(w.At) && w.ClosedAt.After(c.sched.maxEndAt(c.ws[next].Start)) {
+			return true
+		}
 		return false
 	}
 	return true
@@ -407,6 +437,12 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			// WindowSchedule.InFlightInto has it. Any other is the worker
 			// scope's, the app's start included.
 			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) {
+				if m.IdleAfterWindow && !m.ClosedAt.IsZero() && !m.ClosedAt.Before(m.At) && m.ClosedAt.After(sched.maxEndAt(ws[next].Start)) {
+					e := m.placedAfter(ws, next)
+					e.Optional = true
+					out.Worker = append(out.Worker, e)
+					continue
+				}
 				if opts.routes(m, ws[next]) {
 					// Sent before the test began, on its window's clock:
 					// not the test's.
@@ -419,7 +455,17 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			}
 			// No test's: the worker scope's, from the place it was recorded
 			// at.
-			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			e := m.placedAfter(ws, next)
+			if m.IdleAfterWindow && !m.ClosedAt.IsZero() && !m.ClosedAt.Before(m.At) && !sched.Contains(m.ClosedAt) {
+				e.Optional = true
+			}
+			out.Worker = append(out.Worker, e)
+			continue
+		}
+		if closedAfterOpenWindows(m, ws, ending.idx) {
+			e := m.placedAfter(ws, next)
+			e.Optional = true
+			out.Worker = append(out.Worker, e)
 			continue
 		}
 		owner := open[0]
@@ -451,6 +497,22 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 	}
 	return out
+}
+
+// closedAfterOpenWindows reports whether m is declared IdleAfterWindow,
+// carries a non-zero application close timestamp (Fault.ClientClosedAt), and
+// closed strictly after the End of every test window currently open at m's
+// placement time.
+func closedAfterOpenWindows(m WindowedMock, ws []TestWindow, openIdx []int) bool {
+	if !m.IdleAfterWindow || m.ClosedAt.IsZero() || m.ClosedAt.Before(m.At) || len(openIdx) == 0 {
+		return false
+	}
+	for _, i := range openIdx {
+		if !m.ClosedAt.After(ws[i].End) {
+			return false
+		}
+	}
+	return true
 }
 
 // consumerKey identifies a message-broker consumer client within a mock kind.

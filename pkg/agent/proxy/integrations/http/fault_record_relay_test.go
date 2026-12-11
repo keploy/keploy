@@ -240,6 +240,9 @@ func wantFault(t *testing.T, m *models.Mock, want models.Fault) {
 		t.Errorf("fault %s recorded with no Observed, want what the recorder saw", &got)
 	}
 	got.Observed = ""
+	if want.ClientClosedAt.IsZero() {
+		got.ClientClosedAt = time.Time{}
+	}
 	if got != want {
 		t.Errorf("recorded fault %+v, want %+v", got, want)
 	}

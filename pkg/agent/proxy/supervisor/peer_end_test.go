@@ -290,4 +290,13 @@ func TestClientEndAtRecordsFirstClientEndInstant(t *testing.T) {
 	if got := s.ClientEndAt(); !got.Equal(first) {
 		t.Fatalf("second FromClient mark changed ClientEndAt from %v to %v", first, got)
 	}
+
+	s2 := &Session{}
+	before2 := time.Now()
+	s2.MarkPeerEndedBy(fakeconn.FromClient, false, EndMayBeFault)
+	after2 := time.Now()
+	got2 := s2.ClientEndAt()
+	if got2.IsZero() || got2.Before(before2) || got2.After(after2) {
+		t.Fatalf("EndMayBeFault ClientEndAt = %v, want within [%v, %v]", got2, before2, after2)
+	}
 }

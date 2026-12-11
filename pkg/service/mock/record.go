@@ -1375,9 +1375,16 @@ type capturedMock struct {
 	// the test does, so no window holds it: it is the set's (setScopeMocks),
 	// worker:'s when recorded once a test had begun, as keploy record maps
 	// it (models.DeriveWindowMappings).
-	idle  bool
-	start string
-	ref   string
+	idle bool
+	// closedAt is the application's close instant for an unanswered call
+	// (Fault.ClientClosedAt), zero when unrecorded.
+	// idleAfterWindow is true under the proven switch when the mock's parser
+	// declared it idle once closedAt falls strictly after every test window
+	// open at its placement time (models.IsIdleAfterWindow).
+	closedAt        time.Time
+	idleAfterWindow bool
+	start           string
+	ref             string
 	// instance is the keploy instance (a test worker's) the call's
 	// connection was stamped with (models.Mock.Instance): only a window of
 	// that worker's (ScopeWindow.Instance) holds it. 0 for none.
@@ -1398,7 +1405,12 @@ func capturedOf(mk *models.Mock) capturedMock {
 	unread := mk.IsUndelivered()
 	protocol := provenswitch.On() && mk.IsProtocolPhase() || unread
 	idle := provenswitch.On() && models.IsIdleAnswer(mk)
-	return capturedMock{name: mk.Name, kind: string(mk.Kind), ts: models.PlaceOf(mk), pid: mk.SourcePID, instance: mk.Instance, ended: mk.EndedInstance, boot: typ == "config" || typ == "connection", protocol: protocol, unread: unread, idle: idle, start: mk.Start, ref: mk.StartRef}
+	idleAfterWindow := provenswitch.On() && models.IsIdleAfterWindow(mk)
+	var closedAt time.Time
+	if f := mk.FaultOf(); f != nil {
+		closedAt = f.ClientClosedAt
+	}
+	return capturedMock{name: mk.Name, kind: string(mk.Kind), ts: models.PlaceOf(mk), closedAt: closedAt, pid: mk.SourcePID, instance: mk.Instance, ended: mk.EndedInstance, boot: typ == "config" || typ == "connection", protocol: protocol, unread: unread, idle: idle, idleAfterWindow: idleAfterWindow, start: mk.Start, ref: mk.StartRef}
 }
 
 // stagingSetID returns the staging set name record captures into while recording
@@ -1487,6 +1499,9 @@ func correlate(windows []models.ScopeWindow, mocks []capturedMock, byInstance bo
 		if best == -1 {
 			continue
 		}
+		if closedAfterContaining(windows, mk, byInstance) {
+			continue
+		}
 		byTest[windows[best].Name] = append(byTest[windows[best].Name], models.MockEntry{Name: mk.name, Kind: mk.kind})
 	}
 	return byTest
@@ -1532,6 +1547,18 @@ func chargeUnattributed(windows []models.ScopeWindow, mocks []capturedMock) []un
 		}
 		if mine || len(open) == 0 {
 			continue
+		}
+		if mk.idleAfterWindow && !mk.closedAt.IsZero() && !mk.closedAt.Before(mk.ts) {
+			allEnded := true
+			for _, i := range open {
+				if !mk.closedAt.After(windows[i].End) {
+					allEnded = false
+					break
+				}
+			}
+			if allEnded {
+				continue
+			}
 		}
 		c := unattributedCall{mock: mk.name, pid: mk.pid}
 		for _, i := range open {
@@ -1783,6 +1810,12 @@ func setScopeMocks(windows []models.ScopeWindow, mocks []capturedMock, claims []
 			startup = append(startup, e)
 			continue
 		}
+		if mk.idleAfterWindow && !mk.closedAt.IsZero() && !mk.closedAt.Before(mk.ts) &&
+			(closedAfterContaining(windows, mk, true) ||
+				(mk.instance == 0 && containingForInstance(windows, mk.ts, 0) == "" && closedAfterContaining(windows, mk, false)) ||
+				containingFor(windows, mk.closedAt, mk.instance) == "") {
+			e.Optional = true
+		}
 		worker = append(worker, e)
 	}
 	return startup, worker
@@ -1837,14 +1870,69 @@ func held(windows []models.ScopeWindow, mk capturedMock) bool {
 		return false
 	}
 	if mk.instance == 0 {
-		return containing(windows, mk.ts) != ""
+		if containingForInstance(windows, mk.ts, 0) != "" {
+			return !closedAfterContaining(windows, mk, true)
+		}
+		if containing(windows, mk.ts) == "" {
+			return false
+		}
+		return !closedAfterContaining(windows, mk, false)
 	}
+	if containingForInstance(windows, mk.ts, mk.instance) == "" {
+		return false
+	}
+	return !closedAfterContaining(windows, mk, true)
+}
+
+// closedAfterContaining reports whether mk is declared IdleAfterWindow,
+// carries a non-zero application close timestamp (Fault.ClientClosedAt), and
+// closed strictly after the End of every scope window holding mk.ts (filtered
+// to mk.instance when byInstance is true).
+func closedAfterContaining(windows []models.ScopeWindow, mk capturedMock, byInstance bool) bool {
+	if !mk.idleAfterWindow || mk.closedAt.IsZero() || mk.closedAt.Before(mk.ts) {
+		return false
+	}
+	found := false
 	for _, w := range windows {
-		if w.Instance == mk.instance && !mk.ts.Before(w.Start) && !mk.ts.After(w.End) {
-			return true
+		if byInstance && w.Instance != mk.instance {
+			continue
+		}
+		if mk.ts.Before(w.Start) || mk.ts.After(w.End) {
+			continue
+		}
+		found = true
+		if !mk.closedAt.After(w.End) {
+			return false
 		}
 	}
-	return false
+	return found
+}
+
+// containingForInstance is containing restricted strictly to windows whose
+// Instance equals instance (including instance == 0).
+func containingForInstance(windows []models.ScopeWindow, at time.Time, instance uint32) string {
+	best := -1
+	for i, w := range windows {
+		if w.Instance != instance || at.Before(w.Start) || at.After(w.End) {
+			continue
+		}
+		if best == -1 || w.Start.After(windows[best].Start) {
+			best = i
+		}
+	}
+	if best == -1 {
+		return ""
+	}
+	return windows[best].Name
+}
+
+// containingFor is containing restricted to windows of instance when
+// instance != 0.
+func containingFor(windows []models.ScopeWindow, at time.Time, instance uint32) string {
+	if instance == 0 {
+		return containing(windows, at)
+	}
+	return containingForInstance(windows, at, instance)
 }
 
 func containing(windows []models.ScopeWindow, at time.Time) string {
