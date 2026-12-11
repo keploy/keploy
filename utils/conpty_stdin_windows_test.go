@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"unsafe"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/windows"
 )
 
@@ -184,15 +187,36 @@ func TestConPTYStdinPipeRawYAMLBinaryAndLargePayloadEOF(t *testing.T) {
 			p.CloseParentRead()
 			p.StartCopy()
 
-			got, err := io.ReadAll(childRead)
-			if err != nil {
-				t.Fatalf("io.ReadAll(childRead): %v", err)
+			type readAllRes struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readAllRes, 1)
+			go func() {
+				data, rerr := io.ReadAll(childRead)
+				readCh <- readAllRes{data: data, err: rerr}
+			}()
+
+			var got []byte
+			select {
+			case r := <-readCh:
+				if r.err != nil {
+					t.Fatalf("io.ReadAll(childRead): %v", r.err)
+				}
+				got = r.data
+			case <-time.After(10 * time.Second):
+				_ = childRead.Close()
+				t.Fatalf("io.ReadAll(childRead) timed out after 10s (EOF not delivered)")
 			}
 			if !bytes.Equal(got, tc.payload) {
 				t.Fatalf("received %d bytes (want %d); bytes differ", len(got), len(tc.payload))
 			}
 
-			p.Wait()
+			select {
+			case <-p.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatalf("p.Wait() timed out after 10s")
+			}
 			if err := p.Err(); err != nil {
 				t.Fatalf("p.Err() = %v, want nil", err)
 			}
@@ -250,9 +274,20 @@ func TestConPTYStdinPipeSlowReaderWaitNoTruncation(t *testing.T) {
 		}
 	}()
 
-	p.Wait()
+	select {
+	case <-p.Done():
+	case <-time.After(10 * time.Second):
+		_ = childRead.Close()
+		t.Fatal("p.Wait() timed out after 10s for slow reader")
+	}
 
-	res := <-readCh
+	var res readResult
+	select {
+	case res = <-readCh:
+	case <-time.After(10 * time.Second):
+		_ = childRead.Close()
+		t.Fatal("slow reader did not reach EOF within 10s")
+	}
 	if res.err != nil {
 		t.Fatalf("slow reader error: %v", res.err)
 	}
@@ -431,4 +466,66 @@ func TestConPTYStdinRealChildEndToEnd(t *testing.T) {
 	if strings.ContainsRune(gotOut, 0x1b) {
 		t.Fatalf("WithOutputTee leaked ESC byte in %q", gotOut)
 	}
+}
+
+func TestConPTYCloseAfterExitLogsStdinPipeError(t *testing.T) {
+	closedDone := make(chan struct{})
+	close(closedDone)
+
+	t.Run("logs debug entry when stdin pipe reports unexpected write error", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		wantErr := errors.New("simulated write failure")
+		sess := &conptySession{
+			pid:    4242,
+			logger: zap.New(core),
+			stdinPipe: &conptyStdinPipe{
+				writeErr: wantErr,
+			},
+			resizeStop: make(chan struct{}),
+			resizeDone: closedDone,
+			exited:     make(chan struct{}),
+		}
+		sess.closeAfterExit()
+
+		entries := logs.All()
+		if len(entries) != 1 {
+			t.Fatalf("got %d log entries, want 1: %+v", len(entries), entries)
+		}
+		if entries[0].Level != zapcore.DebugLevel {
+			t.Fatalf("level = %v, want Debug", entries[0].Level)
+		}
+		ctxMap := entries[0].ContextMap()
+		if gotPID, ok := ctxMap["pid"].(int64); !ok || gotPID != 4242 {
+			t.Fatalf("logged pid = %#v, want 4242", ctxMap["pid"])
+		}
+		if gotErr, ok := ctxMap["error"].(string); !ok || !strings.Contains(gotErr, wantErr.Error()) {
+			t.Fatalf("logged error = %#v, want %q", ctxMap["error"], wantErr.Error())
+		}
+	})
+
+	t.Run("silent when stdin pipe has no error or logger is nil", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		sessOK := &conptySession{
+			pid:        4243,
+			logger:     zap.New(core),
+			stdinPipe:  &conptyStdinPipe{},
+			resizeStop: make(chan struct{}),
+			resizeDone: closedDone,
+			exited:     make(chan struct{}),
+		}
+		sessOK.closeAfterExit()
+		if got := logs.Len(); got != 0 {
+			t.Fatalf("got %d log entries for clean stdin pipe, want 0", got)
+		}
+
+		sessNilLogger := &conptySession{
+			pid:        4244,
+			logger:     nil,
+			stdinPipe:  &conptyStdinPipe{writeErr: errors.New("ignored without logger")},
+			resizeStop: make(chan struct{}),
+			resizeDone: closedDone,
+			exited:     make(chan struct{}),
+		}
+		sessNilLogger.closeAfterExit()
+	})
 }

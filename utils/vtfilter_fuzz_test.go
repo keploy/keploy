@@ -259,7 +259,7 @@ func TestVTFilterFuzzSuiteStripAllMode(t *testing.T) {
 		"\x1b]0;title\x07\x1b]52;c;YWJj\x1b\\\x1b[6n\x1bPdcs\x1b\\\x1b_apc\x1b\\" +
 		"\x1b^private\x1b\\\x1bXstart\x1b\\\x1bc\x1b7\x1b8\x1b=\x1b>" +
 		"utf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
-	want := "OK FAIL \nutf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
+	want := "OK FAIL\nutf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
 
 	for _, chunk := range []int{0, 1, 2, 3} {
 		got := runVTFilter(raw, false, chunk)

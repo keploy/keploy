@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	keployLog "go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap/zapcore"
@@ -113,6 +114,18 @@ func TestVTFilter_KeepSGRAndStripDestructive(t *testing.T) {
 			in:       "row1\nrow2\x1b[1A\x1b[2Kredrawn1\x1b[2;1Hrow2b\n",
 			wantTTY:  "row1\nrow2\nredrawn1\nrow2b\n",
 			wantPipe: "row1\nrow2\nredrawn1\nrow2b\n",
+		},
+		{
+			name:     "clear-screen trailing spaces and empty rows trimmed on non-console sinks",
+			in:       "\x1b[2J\x1b[H\x1b[32mhello\x1b[0m" + strings.Repeat(" ", 2043) + "\r\nDONE" + strings.Repeat(" ", 2044) + "\r\n" + strings.Repeat("\r\n", 28),
+			wantTTY:  "\x1b[32mhello\x1b[0m" + strings.Repeat(" ", 2043) + "\r\nDONE" + strings.Repeat(" ", 2044) + "\r\n" + strings.Repeat("\r\n", 28),
+			wantPipe: "hello\r\nDONE\r\n",
+		},
+		{
+			name:     "partial in-place update via same-row CUP reconstructs full line prefix",
+			in:       "Downloading... 1/3\x1b[1;16H2/3\x1b[1;16H3/3\n",
+			wantTTY:  "Downloading... 1/3\nDownloading... 2/3\nDownloading... 3/3\n",
+			wantPipe: "Downloading... 1/3\nDownloading... 2/3\nDownloading... 3/3\n",
 		},
 		{
 			name:     "open SGR auto-closed before CUP-expanded newline",
@@ -351,6 +364,56 @@ func assertVTFilterInvariants(t *testing.T, data []byte) {
 	}
 }
 
+func TestVTFilter_CursorExpansionBounded(t *testing.T) {
+	// Single huge CUF must never exceed maxVTExpandedSpaces (kills unbounded CUF mutant).
+	hugeCUF := "x\x1b[999999Cy\n"
+	gotCUF := runVTFilter(hugeCUF, false, 1)
+	if len(gotCUF) > maxVTExpandedSpaces+3 {
+		t.Fatalf("huge CUF expanded to %d bytes, want <= %d", len(gotCUF), maxVTExpandedSpaces+3)
+	}
+	if !strings.HasPrefix(gotCUF, "x ") || !strings.HasSuffix(gotCUF, " y\n") {
+		t.Fatalf("huge CUF lost flanking text: %q", gotCUF[:min(len(gotCUF), 32)])
+	}
+
+	// Single huge CUD must never exceed maxVTExpandedNewlines (kills unbounded CUD mutant).
+	hugeCUD := "top\x1b[999999Bbot\n"
+	gotCUD := runVTFilter(hugeCUD, true, 1)
+	if nl := strings.Count(gotCUD, "\n"); nl > maxVTExpandedNewlines+1 {
+		t.Fatalf("huge CUD produced %d newlines, want <= %d", nl, maxVTExpandedNewlines+1)
+	}
+
+	// Repeated CUF flood (6 KB) must be bounded by the stream expansion budget
+	// (~3x input, never 42x / 256 KB) and remain chunk-boundary invariant.
+	cufFlood := strings.Repeat("\x1b[999C", 1000) + "end\n"
+	gotFlood0 := runVTFilter(cufFlood, true, 0)
+	gotFlood1 := runVTFilter(cufFlood, true, 1)
+	if gotFlood0 != gotFlood1 {
+		t.Fatalf("CUF flood chunk invariance failed: len0=%d len1=%d", len(gotFlood0), len(gotFlood1))
+	}
+	if len(gotFlood0) > 4*len(cufFlood) {
+		t.Fatalf("CUF flood expanded %d -> %d bytes (%.1fx), want <= 4x", len(cufFlood), len(gotFlood0), float64(len(gotFlood0))/float64(len(cufFlood)))
+	}
+
+	// Repeated CUP flood must also stay bounded <= 4x input.
+	cupFlood := "a" + strings.Repeat("\x1b[1;1H\x1b[30;1H", 1000) + "z\n"
+	gotCup := runVTFilter(cupFlood, true, 2)
+	if len(gotCup) > 4*len(cupFlood) {
+		t.Fatalf("CUP flood expanded %d -> %d bytes (%.1fx), want <= 4x", len(cupFlood), len(gotCup), float64(len(gotCup))/float64(len(cupFlood)))
+	}
+
+	// Repeated partial-update prefix-reconstruction flood must also stay bounded
+	// <= 4x input and remain chunk-boundary invariant.
+	partialFlood := strings.Repeat("A", 256) + strings.Repeat("\x1b[256Ga", 1000) + "\n"
+	gotPartial0 := runVTFilter(partialFlood, true, 0)
+	gotPartial1 := runVTFilter(partialFlood, true, 1)
+	if gotPartial0 != gotPartial1 {
+		t.Fatalf("partial-update flood chunk invariance failed: len0=%d len1=%d", len(gotPartial0), len(gotPartial1))
+	}
+	if len(gotPartial0) > 4*len(partialFlood) {
+		t.Fatalf("partial-update flood expanded %d -> %d bytes (%.1fx), want <= 4x", len(partialFlood), len(gotPartial0), float64(len(gotPartial0))/float64(len(partialFlood)))
+	}
+}
+
 func TestVTFilter_RandomChunkInvarianceAndSafety(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	tokens := []string{
@@ -433,4 +496,173 @@ func FuzzVTFilterWithRedactor(f *testing.F) {
 			t.Fatalf("tee sink leaked ESC: %q", teeBuf.String())
 		}
 	})
+}
+
+func TestVTFilter_PartialUpdateNeverLeaksSecretFragmentAtPrefixCap(t *testing.T) {
+	keployLog.SetRedactor(consoleAndPersistedRedactor{})
+	t.Cleanup(func() { keployLog.SetRedactor(nil) })
+
+	// Secret straddles maxVTLinePrefixBytes (256): 245 'x' + 11 bytes of
+	// "TOP_SECRET_" reach byte 256, while "TOKEN" sits past the cap.
+	prefix := strings.Repeat("x", 245) + testSecretToken + " 1%"
+	secretHead := testSecretToken[:11] // "TOP_SECRET_"
+
+	for _, tc := range []struct {
+		name string
+		move string
+	}{
+		{name: "CHA", move: "\x1b[263G"},
+		{name: "CUP", move: "\x1b[1;263H"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := prefix + tc.move + "2%\r\n"
+			for _, chunk := range []int{0, 1, 7} {
+				var consoleBuf, teeBuf bytes.Buffer
+				w := newConPTYOutputWriter(&consoleBuf, &teeBuf, true)
+				data := []byte(raw)
+				if chunk == 0 {
+					_, _ = w.Write(data)
+				} else {
+					for i := 0; i < len(data); i += chunk {
+						end := i + chunk
+						if end > len(data) {
+							end = len(data)
+						}
+						_, _ = w.Write(data[i:end])
+					}
+				}
+				_ = w.Flush()
+
+				gotConsole := consoleBuf.String()
+				gotTee := teeBuf.String()
+				for _, sink := range []struct {
+					name string
+					got  string
+				}{
+					{"console", gotConsole},
+					{"tee", gotTee},
+				} {
+					if strings.Contains(sink.got, testSecretToken) || strings.Contains(sink.got, secretHead) {
+						t.Fatalf("chunk=%d %s sink leaked secret fragment %q: %q", chunk, sink.name, secretHead, sink.got)
+					}
+					if !strings.Contains(sink.got, "[REDACTED]") {
+						t.Fatalf("chunk=%d %s sink missing redaction marker: %q", chunk, sink.name, sink.got)
+					}
+					if !strings.Contains(sink.got, "2%") {
+						t.Fatalf("chunk=%d %s sink lost repaint payload: %q", chunk, sink.name, sink.got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestVTFilter_PartialUpdateKeepsValidUTF8AtPrefixCap(t *testing.T) {
+	// Multi-byte UTF-8 rune ("é" = 0xc3 0xa9) straddles byte 256.
+	prefix := strings.Repeat("x", 255) + "\u00e9 1%"
+	for _, move := range []string{"\x1b[260G", "\x1b[1;260H"} {
+		raw := prefix + move + "Z\r\n"
+		for _, keepSGR := range []bool{false, true} {
+			for _, chunk := range []int{0, 1, 7} {
+				got := runVTFilter(raw, keepSGR, chunk)
+				if !utf8.ValidString(got) {
+					t.Fatalf("keepSGR=%v chunk=%d move=%q produced invalid UTF-8: %q", keepSGR, chunk, move, got)
+				}
+				if !strings.Contains(got, "Z") {
+					t.Fatalf("keepSGR=%v chunk=%d move=%q lost suffix Z: %q", keepSGR, chunk, move, got)
+				}
+			}
+		}
+	}
+}
+
+func TestVTFilter_PreservesBlankLinesAndRealGapsAfterClear(t *testing.T) {
+	// Normal streams (no clear-screen): never drop blank lines regardless of count.
+	manyLF := "a" + strings.Repeat("\n", 100) + "b\n"
+	if got := runVTFilter(manyLF, false, 7); got != manyLF {
+		t.Fatalf("many LF blank lines truncated: got %d newlines, want 101", strings.Count(got, "\n"))
+	}
+	manyCRLF := "a" + strings.Repeat("\r\n", 40) + "b\r\n"
+	if got := runVTFilter(manyCRLF, false, 5); got != manyCRLF {
+		t.Fatalf("many CRLF blank lines truncated: got %d CRLF, want 41", strings.Count(got, "\r\n"))
+	}
+
+	// After clear-screen, real blank-line gaps between content stay intact.
+	gapAfterClear := "\x1b[2J\x1b[Hhead\r\n\r\n\r\n\r\nbody\r\n"
+	wantGap := "head\r\n\r\n\r\n\r\nbody\r\n"
+	for _, chunk := range []int{0, 1, 3} {
+		if got := runVTFilter(gapAfterClear, false, chunk); got != wantGap {
+			t.Fatalf("chunk=%d gap after clear: got %q, want %q", chunk, got, wantGap)
+		}
+	}
+
+	// Clear-screen trailing blank-row fill at EOF is still dropped cleanly.
+	clearFill := "\x1b[2J\x1b[Hhead\r\n" + strings.Repeat("\r\n", 28)
+	if got := runVTFilter(clearFill, false, 7); got != "head\r\n" {
+		t.Fatalf("clear-screen trailing fill not dropped: got %q, want %q", got, "head\r\n")
+	}
+}
+
+type maxWriteRecorder struct {
+	buf      bytes.Buffer
+	maxWrite int
+}
+
+func (r *maxWriteRecorder) Write(p []byte) (int, error) {
+	if len(p) > r.maxWrite {
+		r.maxWrite = len(p)
+	}
+	return r.buf.Write(p)
+}
+
+func TestVTFilter_LiteralSpacesWriteSizeBounded(t *testing.T) {
+	const chunkSize = 4096
+	raw := "a" + strings.Repeat(" ", 128*1024) + "b"
+	rec := &maxWriteRecorder{}
+	w := newVTFilterWriter(rec, false)
+	data := []byte(raw)
+	for i := 0; i < len(data); i += chunkSize {
+		end := i + chunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		if _, err := w.Write(data[i:end]); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if rec.buf.String() != raw {
+		t.Fatalf("literal spaces altered: got len=%d, want len=%d", rec.buf.Len(), len(raw))
+	}
+	maxAllowed := chunkSize + maxVTPendingSpaces + 16
+	if rec.maxWrite > maxAllowed {
+		t.Fatalf("single dst.Write grew to %d bytes, want <= %d", rec.maxWrite, maxAllowed)
+	}
+}
+
+func TestVTFilter_PartialUpdateSkipsRebuildAfterTabBackspaceOrCUB(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		forbidSub string
+	}{
+		{name: "tab", in: "a\tb\x1b[9GX\n", forbidSub: "\na\tb"},
+		{name: "backspace", in: "abcd\b\x1b[3GX\n", forbidSub: "\nabcd"},
+		{name: "CUB", in: "abcd\x1b[2D\x1b[3GX\n", forbidSub: "\nabcd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, keepSGR := range []bool{false, true} {
+				got := runVTFilter(tc.in, keepSGR, 1)
+				if strings.Contains(got, tc.forbidSub) {
+					t.Fatalf("keepSGR=%v rebuilt ambiguous prefix %q in %q", keepSGR, tc.forbidSub, got)
+				}
+				if !strings.Contains(got, "X") {
+					t.Fatalf("keepSGR=%v lost X in %q", keepSGR, got)
+				}
+			}
+		})
+	}
 }
