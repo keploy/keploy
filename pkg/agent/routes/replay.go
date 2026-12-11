@@ -297,9 +297,27 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and cannot install absent agent headers"))
 		return
 	}
-	if err := updateParamsReq.FilterParams.ValidateAbsentAgentHeaders(); err != nil {
+	if updateParamsReq.FilterParams.TolerateAbsentHeaderKeys &&
+		updateParamsReq.FilterParams.Exact == nil &&
+		updateParamsReq.FilterParams.AfterTime.IsZero() &&
+		len(updateParamsReq.FilterParams.MockMapping) == 0 {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("tolerateAbsentHeaderKeys requires an opening test filter with a test window or mapping"))
+		return
+	}
+	if err := updateParamsReq.FilterParams.ValidateAbsentAgentHeaderShape(); err != nil {
 		respondAgent(w, r, http.StatusUnprocessableEntity, err)
 		return
+	}
+	if dropped := updateParamsReq.FilterParams.DropProtectedAbsentAgentHeaders(); len(dropped) > 0 && a.logger != nil {
+		if fresh := a.filterFreshDroppedHeaderWarnings(dropped); len(fresh) > 0 {
+			testName := updateParamsReq.FilterParams.OpenTestID
+			if testName == "" && updateParamsReq.FilterParams.Exact != nil {
+				testName = updateParamsReq.FilterParams.Exact.Test
+			}
+			a.logger.Warn("dropped disallowed header names from absent-header excusal rules",
+				zap.String("test", testName),
+				zap.Strings("dropped_headers", fresh))
+		}
 	}
 	// Under the proven switch a test case's mock filter a client sends
 	// starts a test: keploy test sends one per test case, before the test
@@ -383,6 +401,8 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(models.MockWindowHeader, s.MockWindowOf(updateParamsReq.FilterParams).String())
 	}
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
+	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
+	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 
@@ -467,4 +487,41 @@ func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) HandleIDs(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ids.Default.Pairs())
+}
+
+type excusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader
+}
+
+// HandleExcusedAbsentHeaders answers GET /agent/excusedabsentheaders?test=<id>:
+// drains the absent-header-name excusals (from the per-test list or the
+// requestheader bucket) recorded for the given open test ID.
+func (a *Agent) HandleExcusedAbsentHeaders(w http.ResponseWriter, r *http.Request) {
+	var headers []models.ExcusedAbsentHeader
+	if reader, ok := a.svc.(excusedAbsentHeaderNamesReader); ok {
+		headers = reader.DrainExcusedAbsentHeaderNames(r.URL.Query().Get("test"))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(models.ExcusedAbsentHeadersResp{Headers: headers})
+}
+
+// filterFreshDroppedHeaderWarnings returns the subset of dropped header names
+// that have not yet been warned for this Agent instance, recording them so
+// repeated test openings in the same run warn once per name instead of once
+// per test.
+func (a *Agent) filterFreshDroppedHeaderWarnings(dropped []string) []string {
+	a.warnedDroppedMu.Lock()
+	defer a.warnedDroppedMu.Unlock()
+	if a.warnedDroppedHeaders == nil {
+		a.warnedDroppedHeaders = make(map[string]struct{}, len(dropped))
+	}
+	var fresh []string
+	for _, name := range dropped {
+		if _, seen := a.warnedDroppedHeaders[name]; seen {
+			continue
+		}
+		a.warnedDroppedHeaders[name] = struct{}{}
+		fresh = append(fresh, name)
+	}
+	return fresh
 }

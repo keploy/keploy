@@ -942,6 +942,9 @@ type Replayer struct {
 	// absentNotApplied tracks whether the current test set sent non-empty
 	// absent agent-header rules to an agent that did not acknowledge them.
 	absentNotApplied absentNotAppliedState
+	// absentHeaderNames tracks whether any /updatemockparams ack in the
+	// current test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+	absentHeaderNames absentHeaderNamesState
 	// absentExcused tracks per-set absent header reasons and excused
 	// test-response headers for TestReport.ExcusedAbsentHeaders.
 	absentExcused absentExcusedState
@@ -3921,6 +3924,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.setRunID = testRunID
 	r.requestsUnread.reset()
 	r.absentNotApplied.reset()
+	r.absentHeaderNames.reset()
 	r.absentExcused.reset()
 	// Nor are the calls an earlier run of the set missed: a run that ends
 	// before its report is written leaves no misses file naming them as
@@ -5510,6 +5514,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// streaming-test path (Phase 2 stream replay) does NOT
 					// populate this field today.
 					testCaseResult.MockMismatches = mockMismatchesFor(perTestConsumedKnown, expectedMockInfos, actualMockInfos)
+					if excused := r.drainExcusedAbsentHeaderNamesForTest(runTestSetCtx, testSetID, testCase.Name, opening); len(excused) > 0 {
+						testCaseResult.ExcusedAbsentHeaderNames = excused
+					}
 
 					// Existing FailureInfo.MockMismatch semantics preserved:
 					// only set when the test became OBSOLETE due to a real
@@ -7778,19 +7785,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		LowRisk:       riskLow,
 		CmdUsed:       r.config.Test.CmdUsed,
 
-		CaptureVerification:     captureVerification,
-		CaptureWarnings:         captureWarnings,
-		Real:                    realRun,
-		RealListed:              realListed,
-		RealFailure:             realWhy,
-		UnclaimedCalls:          unclaimed,
-		OutsideTestMisses:       outsideTest,
-		OutsideOnly:             outsideOnly,
-		AppNotStopped:           appNotStopped,
-		Proven:                  provenswitch.On(),
-		SetAnswers:              setAnswers,
-		ExcusedAbsentHeaders:    r.absentExcused.summarize(allConsumedAcrossCycles),
-		AbsentHeadersNotApplied: r.absentNotApplied.reason(),
+		CaptureVerification:          captureVerification,
+		CaptureWarnings:              captureWarnings,
+		Real:                         realRun,
+		RealListed:                   realListed,
+		RealFailure:                  realWhy,
+		UnclaimedCalls:               unclaimed,
+		OutsideTestMisses:            outsideTest,
+		OutsideOnly:                  outsideOnly,
+		AppNotStopped:                appNotStopped,
+		Proven:                       provenswitch.On(),
+		SetAnswers:                   setAnswers,
+		ExcusedAbsentHeaders:         r.absentExcused.summarize(allConsumedAcrossCycles),
+		AbsentHeadersNotApplied:      r.absentNotApplied.reason(),
+		AbsentHeaderNamesUnsupported: r.absentHeaderNames.isUnsupported(),
 	}
 	reportCtx := context.WithoutCancel(runTestSetCtx)
 	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
@@ -8859,6 +8867,7 @@ type recordedSetShape struct {
 	windows          []models.TestWindow
 	background       []string
 	startup          []string
+	workerRuleMocks  []string
 	deriveBackground bool
 	sessionCalls     *models.DeclaredSessionCalls
 }
@@ -8897,7 +8906,7 @@ func (r *Replayer) recordedFirstTestStart(ctx context.Context, testSetID string)
 // hand them most of the recording.
 func (r *Replayer) recordedSetShape(ctx context.Context, testSetID string, testCases []*models.TestCase) recordedSetShape {
 	shape := recordedSetShapeOf(testCases)
-	shape.background, shape.startup, shape.deriveBackground = r.backgroundMocksOf(ctx, testSetID)
+	shape.background, shape.startup, shape.workerRuleMocks, shape.deriveBackground = r.backgroundAndWorkerMocksOf(ctx, testSetID)
 	shape.sessionCalls = models.DeclaredSessionCallsToHand()
 	if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (shape.firstTestStart.IsZero() || recorded.Before(shape.firstTestStart)) {
 		shape.firstTestStart = recorded
@@ -9014,8 +9023,16 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 // overriding an explicit mappings.yaml (even one with empty worker:/startup:)
 // or an exact plan.
 func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all, startup []string, derive bool) {
+	all, startup, _, derive = r.backgroundAndWorkerMocksOf(ctx, testSetID)
+	return all, startup, derive
+}
+
+// backgroundAndWorkerMocksOf reads mappings.yaml at most once to compute
+// backgroundMocksOf plus the worker-rule mock names (equivalent to
+// defaultWorkerScope) for recordedSetShape without a second mappings read.
+func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID string) (all, startup, workerRule []string, derive bool) {
 	if r.mappingDB == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var worker, fileWorker, startupEntries []models.MockEntry
 	if mr, ok := r.mappingDB.(mappingReader); ok {
@@ -9023,11 +9040,14 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 		if err != nil {
 			r.logger.Debug("could not read the test set's background recordings from its mappings.yaml; every miss stays its test's",
 				zap.String("testSetID", testSetID), zap.Error(err))
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		if m != nil {
 			fileWorker, startupEntries = m.Worker, m.Startup
 			worker = models.WithoutWorkerRuleEntries(m.Worker)
+			if !r.exactServing() && (r.config == nil || !r.config.DisableMapping) {
+				workerRule = m.WorkerRuleMockNames()
+			}
 		} else if r.exact == nil {
 			derive = true
 		}
@@ -9036,7 +9056,7 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 		if startupEntries, err = r.mappingDB.GetStartup(ctx, testSetID); err != nil {
 			r.logger.Debug("could not read the test set's startup recordings from its mappings.yaml; every miss stays its test's",
 				zap.String("testSetID", testSetID), zap.Error(err))
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 	}
 	if r.exact != nil {
@@ -9044,7 +9064,7 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 	}
 	all = (&models.Mapping{Worker: worker, Startup: startupEntries}).BackgroundMockNames()
 	if !provenswitch.On() {
-		return all, nil, derive
+		return all, nil, workerRule, derive
 	}
 	covered := map[string]bool{}
 	for _, list := range [][]models.MockEntry{fileWorker, worker} {
@@ -9058,7 +9078,7 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 			startup = append(startup, e.Name)
 		}
 	}
-	return all, startup, derive
+	return all, startup, workerRule, derive
 }
 
 // workerRuleMockNames is the names of the mocks testSetID's worker-mock rules
@@ -9132,6 +9152,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		BackgroundMocks:             shape.background,
 		DeriveBackgroundFromWindows: shape.deriveBackground,
 		StartupMocks:                shape.startup,
+		WorkerRuleMocks:             shape.workerRuleMocks,
 		SessionCalls:                shape.sessionCalls,
 		MockMapping:                 expectedMockMapping,
 		UseMappingBased:             useMappingBased,
@@ -9146,10 +9167,15 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// propagated headers, and in record's full round the request itself
 	// (testOpening). nil on the set's staging.
 	if open != nil {
+		params.OpenTestID = open.testID
 		params.Variables, params.TestRequest = open.vars, open.request
 		params.AbsentPropagatedHeaders = open.absentPropagated
 		params.AbsentHopMintedHeaders = open.absentHopMinted
 		params.AbsentMintedAgentKeys = open.absentMintedKeys
+		params.ExcusedAbsentHeaderNames = open.excusedAbsentNames
+		if !provenswitch.On() {
+			params.TolerateAbsentHeaderKeys = open.tolerateAbsentHeaderKeys
+		}
 	}
 	// Under the proven switch the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool

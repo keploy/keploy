@@ -1249,6 +1249,8 @@ var (
 	// replay declares no sources (the manager's, promoted).
 	_ integrations.SourcesDeclarer         = (*heldScope)(nil)
 	_ integrations.AbsentPropagatedMatcher = (*heldScope)(nil)
+	_ integrations.AbsentVerdictMatcher    = (*heldScope)(nil)
+	_ integrations.AbsentNamesMatcher      = (*heldScope)(nil)
 )
 
 // heldScope is the manager held to one call's staging (HoldToRound): its
@@ -1454,6 +1456,62 @@ func (h *heldScope) RecordServedAbsentExcused(mk *models.Mock, keys []string) {
 	}
 	h.MockManager.RecordServedAbsentExcused(mk, keys)
 }
+
+// AbsentVerdict implements integrations.AbsentVerdictMatcher on heldScope,
+// failing closed (returning nil) once the staging has moved.
+func (h *heldScope) AbsentVerdict(mk *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.AbsentVerdict(mk)
+}
+
+// HasAbsentNames implements integrations.AbsentNamesMatcher on heldScope,
+// failing closed (returning false) once the staging has moved.
+func (h *heldScope) HasAbsentNames() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.HasAbsentNames()
+}
+
+// AbsentNameOK implements integrations.AbsentNamesMatcher on heldScope,
+// failing closed (returning false) once the staging has moved.
+func (h *heldScope) AbsentNameOK(key string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.AbsentNameOK(key)
+}
+
+// RecordExcusedAbsentHeaderNames implements integrations.AbsentNamesMatcher on
+// heldScope, ignoring calls after the staging has moved.
+func (h *heldScope) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []models.ExcusedAbsentHeader) {
+	if h.moved() {
+		return
+	}
+	h.MockManager.RecordExcusedAbsentHeaderNames(mk, excusals)
+}
+
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) TolerateAbsentHeaderKeys() bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.TolerateAbsentHeaderKeys()
+}
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator on
+// heldScope, failing closed (returning false) once the staging has moved.
+func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
+	if h.moved() {
+		return false
+	}
+	return h.MockManager.IsExplicitWorkerOrStartup(name)
+}
+
+var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
 
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))

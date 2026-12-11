@@ -917,6 +917,12 @@ type MockFilterParams struct {
 	// entry names exactly. Empty: every background recording is the
 	// background's in a test's window too, as before.
 	StartupMocks []string `json:"startupMocks,omitempty"`
+	// WorkerRuleMocks names the set's Mapping.Worker entries marked by
+	// worker-mock rules (which BackgroundMocks excludes because they are
+	// served as session mocks in non-proven mode). Sent on the staging call
+	// only so MockManager knows the complete explicit Mapping.Worker +
+	// Mapping.Startup name set for the Pass-1 guarded absent-header fallback.
+	WorkerRuleMocks []string `json:"workerRuleMocks,omitempty"`
 	// SessionCalls hands the agent, on the staging call under the proven
 	// switch, the session calls the client declares (DeclaredSessionCalls):
 	// it installs them before it marks or stages the set's recordings. nil
@@ -1047,14 +1053,39 @@ type MockFilterParams struct {
 	// Only valid on filters that open a test (BeginsTestVariables == true);
 	// refused with 422 on staging or pool calls.
 	AbsentMintedAgentKeys []string `json:"absentMintedAgentKeys,omitempty"`
+
+	// OpenTestID identifies the test case opened by this filter (used to
+	// attribute per-test absent-header-name excusals in MockManager without
+	// relying on cumulative consumed-mock state).
+	OpenTestID string `json:"openTestId,omitempty"`
+
+	// ExcusedAbsentHeaderNames lists lowercased outgoing header names excused
+	// for absence during the currently open test only (evaluated after Rule 1
+	// and envrewrite; Rule 1/2/3 refusals are final). Names refused by the
+	// registered AbsentHeaderNamePolicy (AllowsAbsentHeaderName, which refuses
+	// every name fail-closed when unset) are dropped with a warning at the
+	// agent route and are always refused fail-closed by MockManager.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	ExcusedAbsentHeaderNames []string `json:"excusedAbsentHeaderNames,omitempty"`
+
+	// TolerateAbsentHeaderKeys opts the currently open test into the Pass-1
+	// guarded absent-header-key fallback tier in lax mode (off by default).
+	// Never applies in KEPLOY_PROVEN=1, Pass 2 (ModeVerification), or when no
+	// test is open. Only valid on filters that open a test
+	// (BeginsTestVariables == true); refused with 422 on staging or pool calls.
+	TolerateAbsentHeaderKeys bool `json:"tolerateAbsentHeaderKeys,omitempty" yaml:"tolerateAbsentHeaderKeys,omitempty"`
 }
 
 // HasAbsentAgentHeaders reports whether p carries any absent agent-header
-// excusal rules (propagated, hop-minted, or minted agent keys).
+// excusal rules (propagated, hop-minted, minted agent keys, per-test excused
+// absent header names, or Pass-1 absent-header-key tolerance).
 func (p MockFilterParams) HasAbsentAgentHeaders() bool {
 	return len(p.AbsentPropagatedHeaders) > 0 ||
 		len(p.AbsentHopMintedHeaders) > 0 ||
-		len(p.AbsentMintedAgentKeys) > 0
+		len(p.AbsentMintedAgentKeys) > 0 ||
+		len(p.ExcusedAbsentHeaderNames) > 0 ||
+		p.TolerateAbsentHeaderKeys
 }
 
 // TestRequest is a keploy test case's own request, as the filter that opens
@@ -1350,6 +1381,33 @@ const (
 	AbsentPropagatedHeadersAckHeader  = "X-Keploy-Absent-Propagated-Headers"
 	AbsentPropagatedHeadersAckApplied = "applied"
 )
+
+// AbsentHeaderNamesAckHeader is the /updatemockparams response header in which
+// an agent advertises support for MockFilterParams.ExcusedAbsentHeaderNames and
+// the requestheader absent-name bucket. Set on every filter ack; an older agent
+// omits it, causing the client to set TestReport.AbsentHeaderNamesUnsupported.
+const (
+	AbsentHeaderNamesAckHeader = "X-Keploy-Absent-Header-Names"
+	AbsentHeaderNamesAckV1     = "v1"
+)
+
+// TolerateAbsentHeaderKeysAckHeader is the /updatemockparams response header in
+// which an agent advertises that it understands
+// MockFilterParams.TolerateAbsentHeaderKeys (the Pass-1 guarded absent-header-key
+// fallback tier). It is a capability acknowledgement set on every accepted filter
+// ack — including filters that do not set the flag and agents running with
+// KEPLOY_PROVEN=1 (which forces tolerance off). Callers must treat it as
+// "agent understands the field", never as "tolerance was applied".
+const (
+	TolerateAbsentHeaderKeysAckHeader = "X-Keploy-Tolerate-Absent-Header-Keys"
+	TolerateAbsentHeaderKeysAckV1     = "v1"
+)
+
+// ExcusedAbsentHeadersResp is the response body of
+// GET /agent/excusedabsentheaders.
+type ExcusedAbsentHeadersResp struct {
+	Headers []ExcusedAbsentHeader `json:"headers,omitempty"`
+}
 
 // ClientTestsReadHeader is the /mock response header in which an agent says,
 // answering a keploy mock session's MockOutgoing that turns its learn step on

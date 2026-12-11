@@ -105,6 +105,15 @@ type OutgoingHeaderMatcher interface {
 	MatchOutgoingHeader(headerName, recordedVal, liveVal string, inRec, inLive bool, mockMetadata map[string]string, rewrites []models.EnvRewrite) (HeaderExcusal, bool)
 }
 
+// OutgoingHeaderRecognizer is an optional interface implemented by enterprise's
+// registered RequestMatcher to report whether an outgoing request header is
+// recognised (governed) by env-rewrite rules even when MatchOutgoingHeader
+// refused to excuse its absence, so downstream per-test or requestheader bucket
+// excusals never override an envrewrite refusal.
+type OutgoingHeaderRecognizer interface {
+	RecognizesOutgoingHeader(headerName, recordedVal string, mockMetadata map[string]string, rewrites []models.EnvRewrite) bool
+}
+
 // RequestMatcher is implemented by enterprise to check whether a recorded vs
 // live request value (or omitted field/header) is explained strictly by one or
 // more admission-rewritten environment variables.
@@ -251,6 +260,34 @@ func MatchOutgoingHeader(ctx context.Context, headerName, recordedVal, liveVal s
 		}
 	}
 	return HeaderExcusal{}, false
+}
+
+// RecognizesOutgoingHeader reports whether headerName (or its recordedVal) is
+// governed by env-rewrite rules on ctx even when MatchOutgoingHeader refused to
+// excuse its absence. When the registered RequestMatcher implements
+// OutgoingHeaderRecognizer, it delegates directly to it; otherwise it checks
+// whether recordedVal equals any active EnvRewrite's Recorded value (indicating
+// pod_identity_value governs the header even though the env var was not emptied).
+func RecognizesOutgoingHeader(ctx context.Context, headerName, recordedVal string, mockMetadata map[string]string) bool {
+	rw := models.EnvRewritesOf(ctx)
+	if len(rw) == 0 {
+		return false
+	}
+	h := registered.Load()
+	if h == nil || h.req == nil {
+		return false
+	}
+	if rec, ok := h.req.(OutgoingHeaderRecognizer); ok {
+		return rec.RecognizesOutgoingHeader(headerName, recordedVal, mockMetadata, rw)
+	}
+	if recordedVal != "" {
+		for _, r := range rw {
+			if r.Recorded != "" && r.Recorded == recordedVal {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // BuildFieldExcusalReport builds a MockMismatchReport (Answer:

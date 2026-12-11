@@ -202,6 +202,8 @@ type answeredOnly struct {
 	vars  *variables.Table
 }
 
+var _ integrations.AbsentNamesMatcher = answeredOnly{}
+
 // Variables implements integrations.VariableStore: the copy of the test's
 // bindings (nil when the store keeps none).
 func (a answeredOnly) Variables() *variables.Table { return a.vars }
@@ -217,7 +219,50 @@ func (a answeredOnly) AbsentOK(m *models.Mock) func(key, recVal string) bool {
 // a no-op so dry matching on answeredOnly never mutates served state.
 func (answeredOnly) RecordServedAbsentExcused(*models.Mock, []string) {}
 
-var _ integrations.AbsentPropagatedMatcher = answeredOnly{}
+// AbsentVerdict implements integrations.AbsentVerdictMatcher: forwards the
+// underlying store's three-state Rule 1 verdict so dry matching evaluates under
+// the same finality rules as live matching.
+func (a answeredOnly) AbsentVerdict(m *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	return integrations.AbsentVerdictFor(a.MockMemDb, m)
+}
+
+// HasAbsentNames implements integrations.AbsentNamesMatcher: forwards the
+// underlying store's cheap active-list check.
+func (a answeredOnly) HasAbsentNames() bool {
+	if am, ok := a.MockMemDb.(integrations.AbsentNamesMatcher); ok {
+		return am.HasAbsentNames()
+	}
+	return false
+}
+
+// AbsentNameOK implements integrations.AbsentNamesMatcher: forwards the
+// underlying store's per-test excused-absent-header-name check.
+func (a answeredOnly) AbsentNameOK(key string) bool {
+	if fn := integrations.AbsentNamesFor(a.MockMemDb); fn != nil {
+		return fn(key)
+	}
+	return false
+}
+
+// RecordExcusedAbsentHeaderNames implements integrations.AbsentNamesMatcher as
+// a no-op so dry matching on answeredOnly never mutates per-test attribution.
+func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
+
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
+// fail-closed false so dry matching on answeredOnly never enters the Pass-1
+// lenient absent-header-key fallback tier.
+func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
+
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator as
+// fail-closed false on answeredOnly.
+func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
+
+var (
+	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
+	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
+	_ integrations.AbsentNamesMatcher      = answeredOnly{}
+	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
+)
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocksInWindow() ([]*models.Mock, error) {

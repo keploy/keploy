@@ -4438,10 +4438,15 @@ type TestCaseFilterSender interface {
 }
 
 // FilterAck reports per-call response acknowledgements from an agent's
-// /updatemockparams response headers.
+// /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
+// flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
+// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// tolerance off).
 type FilterAck struct {
-	TestRequestRead         bool
-	AbsentPropagatedApplied bool
+	TestRequestRead          bool
+	AbsentPropagatedApplied  bool
+	AbsentHeaderNames        bool
+	TolerateAbsentHeaderKeys bool
 }
 
 // FilterAckSender is an optional extension of the instrumentation a replay
@@ -4449,6 +4454,14 @@ type FilterAck struct {
 // UpdateMockParams does and returns the per-call response acknowledgements.
 type FilterAckSender interface {
 	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
+}
+
+// ExcusedAbsentHeaderNamesReader is an optional extension of the
+// instrumentation a replay talks to the agent through: it drains the
+// absent-header-name excusals (from the per-test list or the requestheader
+// bucket) attributed to testID at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error)
 }
 
 // BackgroundRulesReader is an optional extension of the instrumentation a
