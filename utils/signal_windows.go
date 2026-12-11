@@ -232,10 +232,10 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	}
 
 	// Set the output of the command, cut of the values the redactor holds
-	// when it holds any (ChildConsole). Because CREATE_NO_WINDOW puts the child
-	// on a separate console, pipe stdout/stderr when keploy's own stdout or
-	// stderr is a console handle so the child's output still appears in the
-	// user's terminal.
+	// when it holds any (ChildConsole). Windows ConDrv does not inherit a
+	// parent's CONOUT$ handle across CREATE_NO_WINDOW's separate console, so
+	// pipe stdout/stderr when keploy's own stdout or stderr is a console handle
+	// so the child's output still reaches the user's terminal.
 	tee := o.outputTee
 	if tee == nil && (isConsoleHandle(os.Stdout) || isConsoleHandle(os.Stderr)) {
 		tee = func() io.Writer { return nil }
