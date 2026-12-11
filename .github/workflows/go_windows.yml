@@ -176,7 +176,7 @@ jobs:
       # tests of ./utils/ run here: the package as a whole has not been shown
       # to pass on Windows.
       - name: Test the Windows stop, working directory, child console pipe, and DNS port allocation (amd64)
-        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes|TestGetAvailableDNSPortSkipsContiguousUDPBlock|TestTheOSsPickForADNSPortIsFreeOverUDP|TestADNSPortHeldOverUDPAloneIsMovedOff|TestADNSPortsProbeBindsUDPBesideTCP|TestTheDNSPickersProbeOverUDPToo" ./utils/
+        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestWindowsJavaAppStopsCleanlyWithoutThreadDump|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes|TestGetAvailableDNSPortSkipsContiguousUDPBlock|TestTheOSsPickForADNSPortIsFreeOverUDP|TestADNSPortHeldOverUDPAloneIsMovedOff|TestADNSPortsProbeBindsUDPBesideTCP|TestTheDNSPickersProbeOverUDPToo" ./utils/
         shell: cmd
 
       # The agent's start on Windows, which has no PTY: what the command
