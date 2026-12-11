@@ -175,8 +175,7 @@ type conptySession struct {
 	pipeRead *os.File
 	pipeCopy *ChildOutputCopy
 
-	stdinMu   sync.Mutex
-	stdinFile *os.File
+	stdinPipe *conptyStdinPipe
 
 	releaseVT func()
 
@@ -343,18 +342,8 @@ func (s *conptySession) closeTermHandle() {
 	}
 }
 
-func (s *conptySession) closeStdinFile() {
-	s.stdinMu.Lock()
-	f := s.stdinFile
-	s.stdinFile = nil
-	s.stdinMu.Unlock()
-	if f != nil {
-		// Cancel any blocked WriteFile (e.g. if an orphaned grandchild holds
-		// stdinRead with >4 KiB buffered) before closing the write handle.
-		_ = windows.CancelIoEx(windows.Handle(f.Fd()), nil)
-		runtime.KeepAlive(f)
-		_ = f.Close()
-	}
+func (s *conptySession) closeStdinPipe() {
+	s.stdinPipe.Cleanup()
 }
 
 // closeAfterExit releases the ConPTY and drains remaining child output.
@@ -366,7 +355,7 @@ func (s *conptySession) closeAfterExit() {
 	s.closeOnce.Do(func() {
 		unregisterConPTY(s.pid, s)
 		s.closeInput()
-		s.closeStdinFile()
+		s.closeStdinPipe()
 		s.closeTermHandle()
 
 		// Stop the resize watcher before closing hPC so ResizePseudoConsole
@@ -544,8 +533,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 	hasStdin := len(stdin) > 0
 	var (
 		nulHandle    windows.Handle
-		stdinRead    windows.Handle
-		stdinWrite   windows.Handle
+		stdinPipe    *conptyStdinPipe
 		pipeOutRead  *os.File
 		pipeOutWrite *os.File
 	)
@@ -554,13 +542,9 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 			_ = windows.CloseHandle(nulHandle)
 			nulHandle = 0
 		}
-		if stdinRead != 0 {
-			_ = windows.CloseHandle(stdinRead)
-			stdinRead = 0
-		}
-		if stdinWrite != 0 {
-			_ = windows.CloseHandle(stdinWrite)
-			stdinWrite = 0
+		if stdinPipe != nil {
+			stdinPipe.Cleanup()
+			stdinPipe = nil
 		}
 		if pipeOutWrite != nil {
 			_ = pipeOutWrite.Close()
@@ -572,17 +556,10 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		}
 	}
 	if hasStdin {
-		// Create non-inheritable pipe handles first, then mark only stdinRead
-		// inheritable so a concurrent CreateProcess cannot inherit stdinWrite
-		// and prevent clean EOF on the child's stdin.
-		if err := windows.CreatePipe(&stdinRead, &stdinWrite, nil, 0); err != nil {
+		stdinPipe, err = prepareConPTYStdinPipe(stdin)
+		if err != nil {
 			cleanupPreSpawn()
-			return nil, nil, nil, fmt.Errorf("create child stdin pipe: %w", err)
-		}
-		if err := windows.SetHandleInformation(stdinRead, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
-			cleanupStdinPipes()
-			cleanupPreSpawn()
-			return nil, nil, nil, fmt.Errorf("mark child stdin read end inheritable: %w", err)
+			return nil, nil, nil, err
 		}
 		pipeOutRead, pipeOutWrite, err = childConsolePipe()
 		if err != nil {
@@ -651,10 +628,10 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 	var inheritList []windows.Handle
 	if hasStdin {
 		pipeOutWriteHandle := windows.Handle(pipeOutWrite.Fd())
-		si.StdInput = stdinRead
+		si.StdInput = stdinPipe.ReadHandle()
 		si.StdOutput = pipeOutWriteHandle
 		si.StdErr = pipeOutWriteHandle
-		inheritList = []windows.Handle{stdinRead, pipeOutWriteHandle}
+		inheritList = []windows.Handle{stdinPipe.ReadHandle(), pipeOutWriteHandle}
 	} else {
 		// StdOutput and StdErr remain 0 so ConPTY binds them to CONOUT$.
 		si.StdInput = nulHandle
@@ -758,9 +735,8 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		_ = windows.CloseHandle(nulHandle)
 		nulHandle = 0
 	}
-	if stdinRead != 0 {
-		_ = windows.CloseHandle(stdinRead)
-		stdinRead = 0
+	if stdinPipe != nil {
+		stdinPipe.CloseParentRead()
 	}
 	if pipeOutWrite != nil {
 		_ = pipeOutWrite.Close()
@@ -824,14 +800,6 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		}()
 	}
 
-	var stdinFile *os.File
-	var stdinData []byte
-	if hasStdin && stdinWrite != 0 {
-		stdinFile = os.NewFile(uintptr(stdinWrite), "keploy-child-stdin")
-		stdinWrite = 0
-		stdinData = append([]byte(nil), stdin...)
-	}
-
 	sess := &conptySession{
 		pid:        int(pi.ProcessId),
 		hPC:        hPC,
@@ -841,23 +809,11 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		copy:       outCopy,
 		pipeRead:   pipeOutRead,
 		pipeCopy:   pipeCopy,
-		stdinFile:  stdinFile,
+		stdinPipe:  stdinPipe,
 		releaseVT:  releaseVT,
 		resizeStop: make(chan struct{}),
 		resizeDone: make(chan struct{}),
 		exited:     make(chan struct{}),
-	}
-	var feedOnce sync.Once
-	var startStdinFeed func()
-	if stdinFile != nil {
-		startStdinFeed = func() {
-			feedOnce.Do(func() {
-				go func() {
-					_, _ = stdinFile.Write(stdinData)
-					sess.closeStdinFile()
-				}()
-			})
-		}
 	}
 	registerConPTY(sess)
 	sess.startResizeWatcher(consoleDst, size)
@@ -894,9 +850,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		handleMu.Lock()
 		closeSpawnHandlesLocked()
 		handleMu.Unlock()
-		if startStdinFeed != nil {
-			startStdinFeed()
-		}
+		stdinPipe.StartCopy()
 	}
 
 	sp := &SpawnedProcess{
@@ -914,9 +868,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 			sess.resumed.Store(true)
 			closeSpawnHandlesLocked()
 			handleMu.Unlock()
-			if startStdinFeed != nil {
-				startStdinFeed()
-			}
+			stdinPipe.StartCopy()
 			return nil
 		},
 		Kill: func() error {
