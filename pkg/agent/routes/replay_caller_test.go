@@ -557,3 +557,93 @@ func TestAReplayedCallReachesAnAppOnTheOtherLoopback(t *testing.T) {
 		})
 	}
 }
+
+// ownNonLoopbackIPv4 is one of this host's own IPv4 addresses that is not
+// the loopback, for an application that listens only there.
+func ownNonLoopbackIPv4(t *testing.T) netip.Addr {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skipf("no interface addresses: %v", err)
+	}
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().Is4() && !p.Addr().IsLoopback() {
+			return p.Addr()
+		}
+	}
+	t.Skip("this host has no non-loopback IPv4 address")
+	return netip.Addr{}
+}
+
+// An application that listens only on one of its own non-loopback addresses
+// refuses both loopbacks: the forwarder then dials where it listens on the
+// line's port (listenAddrs), names the caller there and answers AckOK, so the
+// replayer does not take the test as refused and re-send it for ever. Where
+// it listens is never trusted blindly: the agent's own addresses only.
+func TestAReplayedCallReachesAnAppListeningOnlyOnItsOwnAddress(t *testing.T) {
+	own := ownNonLoopbackIPv4(t)
+	app, port := appListener(t, "tcp4", netip.AddrPortFrom(own, 0).String())
+	namer := &fakeNamer{names: true}
+	f := newTestForwarder(namer)
+	var asked []uint16
+	f.listenAddrs = func(_ context.Context, p uint16) ([]netip.Addr, error) {
+		asked = append(asked, p)
+		return []netip.Addr{own}, nil
+	}
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	go f.serve(context.Background(), server, bufio.NewReader(server))
+	line, err := testLine(replaycaller.For(netip.MustParseAddrPort("10.244.0.68:38068"), port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = client.Write(line) }()
+	if ack := readAck(t, client); ack != replaycaller.AckOK {
+		t.Fatalf("answer %q, want AckOK: the app listening only on %s was not reached", ack, own)
+	}
+	_ = app.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	a, err := app.Accept()
+	if err != nil {
+		t.Fatalf("the app was not dialed: %v", err)
+	}
+	_ = a.Close()
+	if got := namer.calls(); len(got) == 0 || got[len(got)-1] != "tcp4 10.244.0.68:38068" {
+		t.Fatalf("the forwarder's dials named %v, want the last to name the caller", got)
+	}
+	if fmt.Sprint(asked) != fmt.Sprint([]uint16{port}) {
+		t.Fatalf("asked where the app listens on %v, want once on %d", asked, port)
+	}
+}
+
+// Where the application listens is dialed only when it is the agent's own:
+// a wildcard (the loopback dials reached it already), a multicast or zoned
+// address, one isLocal denies or cannot answer for, and one already tried
+// are left out.
+func TestOnlyTheAppsOwnListenAddressesAreDialedAfterTheLoopback(t *testing.T) {
+	own := netip.MustParseAddr("192.0.2.5")
+	isLocal := func(a netip.Addr) (bool, error) {
+		if a == netip.MustParseAddr("192.0.2.6") {
+			return false, fmt.Errorf("no netlink")
+		}
+		// Everything else but the remote address passes, so the wildcard,
+		// multicast and zoned addresses are left out by listenTargets itself.
+		return a != netip.MustParseAddr("203.0.113.9"), nil
+	}
+	lo4 := netip.MustParseAddrPort("127.0.0.1:8080")
+	lo6 := netip.MustParseAddrPort("[::1]:8080")
+	listen := []netip.Addr{
+		netip.MustParseAddr("0.0.0.0"), netip.MustParseAddr("::"),
+		netip.MustParseAddr("224.0.0.1"), netip.MustParseAddr("fe80::1%eth0"),
+		netip.MustParseAddr("203.0.113.9"), netip.MustParseAddr("192.0.2.6"),
+		netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::ffff:192.0.2.5"),
+		own, netip.MustParseAddr("127.0.0.2"),
+	}
+	got := listenTargets(8080, listen, []netip.AddrPort{lo4, lo6}, isLocal)
+	want := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.5:8080"), netip.MustParseAddrPort("127.0.0.2:8080")}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("listenTargets = %v, want %v", got, want)
+	}
+	if got := listenTargets(8080, listen, nil, nil); fmt.Sprint(got) != fmt.Sprint([]netip.AddrPort{lo4, netip.MustParseAddrPort("127.0.0.2:8080")}) {
+		t.Fatalf("with no way to ask isLocal: %v, want only loopbacks", got)
+	}
+}

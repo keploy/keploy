@@ -86,6 +86,15 @@ type ReplayCallerNamer interface {
 	NameReplayedCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool
 }
 
+// ReplayAppListenAddrs is the optional extension of a ReplayCallerNamer that
+// says where the application listens on a port, in the network namespace the
+// agent shares with it: the agent's replay handler dials those addresses after
+// the loopback, for an application that listens only on one of its own
+// non-loopback addresses. An error or no address leaves the loopback alone.
+type ReplayAppListenAddrs interface {
+	AppListenAddrs(ctx context.Context, port uint16) ([]netip.Addr, error)
+}
+
 // DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
 // receive dedicated slot ports per agent lifetime. Must match
 // KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by

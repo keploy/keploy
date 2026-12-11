@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"context"
+	"net/netip"
+
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -24,5 +27,17 @@ func (a *Agent) ReplayCallerNamer() coreAgent.ReplayCallerNamer {
 	if !ok {
 		return nil
 	}
-	return n
+	return replayNamer{ReplayCallerNamer: n, listen: a}
+}
+
+// replayNamer is the hooks' namer, which also says where the application
+// listens (coreAgent.ReplayAppListenAddrs, from the agent's socket tables):
+// the replay handler dials there when the loopback refuses.
+type replayNamer struct {
+	coreAgent.ReplayCallerNamer
+	listen *Agent
+}
+
+func (n replayNamer) AppListenAddrs(ctx context.Context, port uint16) ([]netip.Addr, error) {
+	return n.listen.AppListenAddrs(ctx, port)
 }

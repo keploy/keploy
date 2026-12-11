@@ -51,16 +51,23 @@ func TestTheAppSeesAReplayedCallersRecordedCallerWithoutTheHold(t *testing.T) {
 		network string // the app's listener, on the loopback of its family
 		caller  string
 		shown   bool
+		own     bool // the app listens only on one of the namespace's own non-loopback addresses
 	}{
-		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true},
-		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true},
-		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true},
-		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false},
+		{"IPv4 caller", "tcp4", "10.244.0.68:38068", true, false},
+		{"IPv6 caller, IPv6 app", "tcp6", "[2001:db8::7]:4242", true, false},
+		{"IPv4 caller, IPv6 app", "tcp6", "10.244.0.68:38068", true, false},
+		{"IPv6 caller, IPv4 app", "tcp4", "[2001:db8::7]:4242", false, false},
+		// The replay handler dials such an app where it listens
+		// (listenTargets): its connection is noted and named the same way.
+		{"IPv4 caller, app on its own address", "tcp4", "10.244.0.68:38068", true, true},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			host := "127.0.0.1"
 			if r.network == "tcp6" {
 				host = "::1"
+			}
+			if r.own {
+				host = ownIPv4(t)
 			}
 			port := sharedPort(t)
 			app := listenShared(t, r.network, host, port)
@@ -154,4 +161,22 @@ func TestAReplayedCallerIsNotNamedWithTheSwitchOff(t *testing.T) {
 	if peer := peerOf(t, a); !peer.Addr().IsLoopback() {
 		t.Fatalf("the app sees %v, want keploy's loopback address", peer)
 	}
+}
+
+// ownIPv4 is one of the network namespace's own IPv4 addresses that is not
+// the loopback; the test is skipped where there is none (a bare unshare
+// --net namespace: add one, e.g. a dummy link with 10.99.0.1/32).
+func ownIPv4(t *testing.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skipf("no interface addresses: %v", err)
+	}
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().Is4() && !p.Addr().IsLoopback() {
+			return p.Addr().String()
+		}
+	}
+	t.Skip("this network namespace has no non-loopback IPv4 address")
+	return ""
 }

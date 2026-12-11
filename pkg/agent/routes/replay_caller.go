@@ -85,13 +85,21 @@ type replayForwarder struct {
 	// an Authorization header value) is one the agent's API takes
 	// (routerAuthorizes); a test's otherwise.
 	authorized func(auth string) bool
+	// listenAddrs says where the application listens on a port
+	// (coreAgent.ReplayAppListenAddrs), or is nil: dialApp dials those
+	// addresses when every replayTargets one refuses.
+	listenAddrs func(ctx context.Context, port uint16) ([]netip.Addr, error)
 }
 
 // newReplayForwarder is the forwarder of the agent's API server whose router
 // is router: a replayed call is served only with a credential router's guard
 // takes, as for every API request.
 func newReplayForwarder(logger *zap.Logger, namer coreAgent.ReplayCallerNamer, router http.Handler) *replayForwarder {
-	return &replayForwarder{logger: logger, namer: namer, isLocal: util.IsLocalAddr, authorized: routerAuthorizes(router)}
+	f := &replayForwarder{logger: logger, namer: namer, isLocal: util.IsLocalAddr, authorized: routerAuthorizes(router)}
+	if l, ok := namer.(coreAgent.ReplayAppListenAddrs); ok {
+		f.listenAddrs = l.AppListenAddrs
+	}
+	return f
 }
 
 // replayCallerAuthPath is the route a replayed call's credential is checked
@@ -249,13 +257,18 @@ func (f *replayForwarder) forward(ctx context.Context, c net.Conn, br *bufio.Rea
 }
 
 // dialApp dials the application for h at each of replayTargets in turn,
+// and, when every one of them refused or failed, at each address the
+// application listens on for h's port (listenAddrs, listenTargets),
 // naming h.Src as the caller of each dial (the namer, in the dialer's
 // Control), until one is accepted. refused reports that some target refused
 // the dial: nothing listens there yet, and the replayer re-sends as it does
 // a refused dial of its own. named reports whether the accepted connection's
 // caller was named.
 func (f *replayForwarder) dialApp(ctx context.Context, h replaycaller.Header) (app net.Conn, named, refused bool, err error) {
-	for _, to := range replayTargets(h.Dst, f.isLocal) {
+	targets := replayTargets(h.Dst, f.isLocal)
+	extended := false
+	for i := 0; i < len(targets); i++ {
+		to := targets[i]
 		named = false
 		d := net.Dialer{Timeout: replayDialWait}
 		if f.namer != nil {
@@ -275,8 +288,51 @@ func (f *replayForwarder) dialApp(ctx context.Context, h replaycaller.Header) (a
 		if ctx.Err() != nil {
 			break
 		}
+		// Every loopback refused: an application that listens only on one
+		// of its own addresses is dialed there next, once.
+		if i == len(targets)-1 && !extended && f.listenAddrs != nil {
+			extended = true
+			if addrs, lerr := f.listenAddrs(ctx, h.Dst.Port()); lerr == nil {
+				targets = append(targets, listenTargets(h.Dst.Port(), addrs, targets, f.isLocal)...)
+			}
+		}
 	}
 	return nil, false, refused, err
+}
+
+// listenTargets is where an application that refused every replayTargets
+// address is dialed next: each address it listens on for port (listen), once,
+// that replayTargets did not already try (tried) and that is one of the
+// network namespace's own (isLocal). A wildcard (0.0.0.0, ::), which the
+// loopback dials already reached, a multicast address, and one isLocal cannot
+// answer for are skipped: the forwarder dials nothing off the host.
+func listenTargets(port uint16, listen []netip.Addr, tried []netip.AddrPort, isLocal func(netip.Addr) (bool, error)) []netip.AddrPort {
+	var out []netip.AddrPort
+	seen := map[netip.AddrPort]bool{}
+	for _, t := range tried {
+		seen[t] = true
+	}
+	for _, a := range listen {
+		a = a.Unmap()
+		if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.Zone() != "" {
+			continue
+		}
+		if !a.IsLoopback() {
+			if isLocal == nil {
+				continue
+			}
+			if ok, err := isLocal(a); err != nil || !ok {
+				continue
+			}
+		}
+		to := netip.AddrPortFrom(a, port)
+		if seen[to] {
+			continue
+		}
+		seen[to] = true
+		out = append(out, to)
+	}
+	return out
 }
 
 // pipeReplayed copies the replayer's bytes (from, which holds what was read

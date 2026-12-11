@@ -47,3 +47,20 @@ func TestTheAgentNamesReplayedCallersOnlyInTestModeWithHooksThatCan(t *testing.T
 		t.Fatal("an agent with no config names replayed callers")
 	}
 }
+
+// The namer the agent's server forwards replayed calls with also says where
+// the application listens (the agent's own AppListenAddrs), so its replay
+// handler reaches an application that listens only on one of its own
+// non-loopback addresses; it still names through the hooks.
+func TestTheReplayNamerSaysWhereTheAppListens(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Agent.Mode = models.MODE_TEST
+	a := &Agent{config: cfg, Hooks: namingHooks{}}
+	n := a.ReplayCallerNamer()
+	if _, ok := n.(coreAgent.ReplayAppListenAddrs); !ok {
+		t.Fatalf("the replay namer %T cannot say where the app listens", n)
+	}
+	if !n.NameReplayedCaller(nil, "tcp4", netip.MustParseAddrPort("10.0.0.1:1")) {
+		t.Fatal("the replay namer does not name through the hooks")
+	}
+}
