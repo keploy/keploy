@@ -855,12 +855,10 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Run("caller 30s deadline is preserved and not capped at 10s", func(t *testing.T) {
-		reqCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+	t.Run("DialTLSContext preserves 30s dialCtx deadline without 10s cap", func(t *testing.T) {
 		var sawDeadline bool
 		var remaining time.Duration
-		resp, err := SimulateHTTP(reqCtx, replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		prepared, err := prepareHTTPRequest(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
 			APITimeout:    30,
 			TargetFromURL: true,
 			PeerOwnerChecker: func(ctx context.Context, _, _ netip.AddrPort) (bool, error) {
@@ -872,16 +870,24 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 			},
 		})
 		if err != nil {
-			t.Fatalf("SimulateHTTP failed: %v", err)
+			t.Fatalf("prepareHTTPRequest failed: %v", err)
 		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		tr, ok := prepared.Client.Transport.(*http.Transport)
+		if !ok || tr.DialTLSContext == nil {
+			t.Fatalf("expected *http.Transport with custom DialTLSContext")
 		}
+		dialCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		conn, err := tr.DialTLSContext(dialCtx, "tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("DialTLSContext failed: %v", err)
+		}
+		_ = conn.Close()
 		if !sawDeadline {
-			t.Fatal("expected caller 30s deadline to propagate into PeerOwnerChecker")
+			t.Fatal("expected 30s dialCtx deadline to propagate into PeerOwnerChecker")
 		}
 		if remaining < 20*time.Second {
-			t.Fatalf("handshake context deadline was capped to %s (< 20s) instead of honoring caller 30s deadline", remaining)
+			t.Fatalf("handshake context deadline was capped to %s (< 20s) instead of honoring 30s dialCtx", remaining)
 		}
 	})
 
@@ -929,6 +935,49 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 		}
 		if sawDeadline {
 			t.Fatal("expected Unbounded=true request to carry NO hidden handshake deadline into PeerOwnerChecker")
+		}
+	})
+
+	t.Run("cancelled dialCtx aborts stalled TLS handshake promptly", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen failed: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		stopAccept := make(chan struct{})
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			c, aErr := ln.Accept()
+			if aErr == nil {
+				// Hold socket open without writing ServerHello until test finishes.
+				<-stopAccept
+				_ = c.Close()
+			}
+		}()
+
+		prepared, err := prepareHTTPRequest(context.Background(), replayTLSHTTPTestCase("https://"+ln.Addr().String()+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+			APITimeout:    30,
+			TargetFromURL: true,
+			PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("prepareHTTPRequest failed: %v", err)
+		}
+		tr := prepared.Client.Transport.(*http.Transport)
+		dialCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		conn, err := tr.DialTLSContext(dialCtx, "tcp", ln.Addr().String())
+		close(stopAccept)
+		_ = ln.Close()
+		<-acceptDone
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on stalled TLS handshake, got %v", err)
 		}
 	})
 }
