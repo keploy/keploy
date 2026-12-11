@@ -737,7 +737,7 @@ func TestReplayTLS_HelperEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("verifyOwnedPeerConnection", func(t *testing.T) {
+	t.Run("verifyReplayPeerConnection", func(t *testing.T) {
 		local := netip.MustParseAddrPort("127.0.0.1:50000")
 		remote := netip.MustParseAddrPort("127.0.0.1:8443")
 		cert := replayTLSNewCert(t, "verify-edge.test", 40)
@@ -747,51 +747,69 @@ func TestReplayTLS_HelperEdgeCases(t *testing.T) {
 		}
 		allow := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) { return true, nil }
 
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS11,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, local, remote, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
 			t.Fatal("expected TLS 1.1 to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: nil,
-		}, local, remote, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
 			t.Fatal("expected empty PeerCertificates to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: []*x509.Certificate{nil},
-		}, local, remote, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
 			t.Fatal("expected nil leaf certificate to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: []*x509.Certificate{{Raw: []byte("not-valid-der")}},
-		}, local, remote, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
 			t.Fatal("expected unparseable leaf certificate to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, local, remote, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		}, "verify-edge.test", local, remote, true, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
 			return false, nil
 		}); err == nil {
 			t.Fatal("expected revoked ownership to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, local, remote, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		}, "verify-edge.test", local, remote, true, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
 			return true, errors.New("lookup failed")
 		}); err == nil {
 			t.Fatal("expected checker error to be rejected")
 		}
-		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, local, remote, allow); err != nil {
+		}, "verify-edge.test", local, remote, true, nil, allow); err != nil {
 			t.Fatalf("expected valid cert and owned peer to pass, got %v", err)
+		}
+		// Unanchored pre-check (e.g. accept() race) recovers when VerifyConnection confirms ownership.
+		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, "verify-edge.test", local, remote, false, nil, allow); err != nil {
+			t.Fatalf("expected unanchored pre-check to pass when VerifyConnection proves ownership, got %v", err)
+		}
+		// Unowned self-signed cert fails closed with wrapped x509 error, reason, and --app-ca hint.
+		unownedErr := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, "verify-edge.test", local, remote, false, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return false, errors.New("proc fd permission denied")
+		})
+		assertUnknownAuthorityErr(t, unownedErr, "unowned wrapped error")
+		if !strings.Contains(unownedErr.Error(), "proc fd permission denied") || !strings.Contains(unownedErr.Error(), "--app-ca") {
+			t.Fatalf("expected wrapped error to include reason and --app-ca remedy, got %v", unownedErr)
 		}
 	})
 }
@@ -827,5 +845,118 @@ func TestReplayTLS_GRPC_CleartextFallbackPreservedWithPeerOwnerChecker(t *testin
 	}
 	if verified.Has(ln.Addr().String()) {
 		t.Fatalf("cleartext fallback must not mark %s as TLS-verified", ln.Addr().String())
+	}
+}
+
+func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Run("bounded apiTimeout is not capped at 10s", func(t *testing.T) {
+		var sawDeadline bool
+		var remaining time.Duration
+		resp, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+			APITimeout:    30,
+			TargetFromURL: true,
+			PeerOwnerChecker: func(ctx context.Context, _, _ netip.AddrPort) (bool, error) {
+				if dl, ok := ctx.Deadline(); ok {
+					sawDeadline = true
+					remaining = time.Until(dl)
+				}
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("SimulateHTTP failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if !sawDeadline {
+			t.Fatal("expected bounded APITimeout=30 request to carry a deadline into PeerOwnerChecker")
+		}
+		if remaining < 20*time.Second {
+			t.Fatalf("handshake context deadline was capped to %s (< 20s) instead of honoring apiTimeout=30s", remaining)
+		}
+	})
+
+	t.Run("unbounded request has no hidden handshake clock", func(t *testing.T) {
+		var sawDeadline bool
+		resp, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+			APITimeout:    0,
+			Unbounded:     true,
+			TargetFromURL: true,
+			PeerOwnerChecker: func(ctx context.Context, _, _ netip.AddrPort) (bool, error) {
+				if _, ok := ctx.Deadline(); ok {
+					sawDeadline = true
+				}
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("SimulateHTTP unbounded failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if sawDeadline {
+			t.Fatal("expected Unbounded=true request to carry NO hidden handshake deadline into PeerOwnerChecker")
+		}
+	})
+}
+
+func TestReplayTLS_PreHandshakeAcceptRaceRecoversInVerifyConnection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("accepted"))
+	}))
+	t.Cleanup(srv.Close)
+
+	var calls atomic.Int32
+	resp, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			// Call 1 (pre-handshake) simulates socket still in listen queue (inode 0).
+			// Call 2 (VerifyConnection, after ServerHello/accept) proves ownership.
+			if calls.Add(1) == 1 {
+				return false, nil
+			}
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected post-accept VerifyConnection check to succeed after pre-accept miss, got %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.Body != "accepted" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 checker calls (pre-handshake + VerifyConnection), got %d", got)
+	}
+}
+
+func TestReplayTLS_FailClosedWrapsErrorWithReasonAndAppCAHint(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return false, errors.New("hidepid blocked /proc lookup")
+		},
+	})
+	assertUnknownAuthorityErr(t, err, "fail-closed wrapped checker error")
+	if !strings.Contains(err.Error(), "hidepid blocked /proc lookup") {
+		t.Fatalf("expected wrapped error to carry checker reason, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "--app-ca") {
+		t.Fatalf("expected wrapped error to mention --app-ca remedy, got %v", err)
 	}
 }

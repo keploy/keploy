@@ -929,17 +929,15 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		}
 		peerChecker := cfg.PeerOwnerChecker
 		transport.DialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}
+			var dialer net.Dialer
 			rawConn, dialErr := dialer.DialContext(dialCtx, network, addr)
 			if dialErr != nil {
 				return nil, dialErr
 			}
-			hsCtx, cancel := context.WithTimeout(dialCtx, 10*time.Second)
-			defer cancel()
-			tlsConn, hsErr := handshakeReplayTLS(hsCtx, rawConn, replayTLSServerName(addr), nextProtos, nil, peerChecker)
+			// Handshake directly on dialCtx so test.apiTimeout and the proven
+			// switch's no-clock rule govern the handshake identically to the
+			// default and --app-ca transports.
+			tlsConn, hsErr := handshakeReplayTLS(dialCtx, rawConn, replayTLSServerName(addr), nextProtos, nil, peerChecker)
 			if hsErr != nil {
 				_ = rawConn.Close()
 				return nil, hsErr

@@ -177,3 +177,18 @@ func TestExecuteCommandNotesANativeAppsPidOnly(t *testing.T) {
 		t.Errorf("pid %d kept for a docker command, want none", pid)
 	}
 }
+
+func TestNoteAppPIDCapturesStartTime(t *testing.T) {
+	ctx := WithAppPID(context.Background())
+	NoteAppPID(ctx, os.Getpid())
+	pid, start := AppPIDStartTime(ctx)
+	if pid != os.Getpid() {
+		t.Fatalf("AppPIDStartTime pid = %d, want %d", pid, os.Getpid())
+	}
+	if start == 0 {
+		t.Fatal("AppPIDStartTime startTime = 0, want non-zero /proc/self/stat starttime")
+	}
+	if want := processStartTimeOf(os.Getpid()); start != want {
+		t.Fatalf("AppPIDStartTime startTime = %d, want %d", start, want)
+	}
+}

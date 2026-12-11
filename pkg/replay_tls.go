@@ -56,23 +56,29 @@ func handshakeReplayTLS(
 
 	if checker != nil {
 		if local, remote, ok := connAddrPorts(rawConn); ok {
-			owned, err := checker(ctx, local, remote)
-			if err == nil && owned {
-				cfg := &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					ServerName:         serverName,
-					NextProtos:         slices.Clone(nextProtos),
-					InsecureSkipVerify: true, // #nosec G402 -- live TCP 4-tuple ownership is verified via checker before handshake and re-confirmed in VerifyConnection
-					VerifyConnection: func(cs tls.ConnectionState) error {
-						return verifyOwnedPeerConnection(ctx, cs, local, remote, checker)
-					},
-				}
-				tlsConn := tls.Client(rawConn, cfg)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					return nil, err
-				}
-				return tlsConn, nil
+			// Best-effort pre-handshake anchor: records the peer identity
+			// before ServerHello when the app has already accepted the socket,
+			// while deferring the binding trust decision to VerifyConnection so
+			// a slow accept() (where the socket is still in the kernel listen
+			// queue before ServerHello) does not cause a false-negative x509
+			// failure.
+			preOwned, preErr := checker(ctx, local, remote)
+			preAnchored := preErr == nil && preOwned
+
+			cfg := &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ServerName:         serverName,
+				NextProtos:         slices.Clone(nextProtos),
+				InsecureSkipVerify: true, // #nosec G402 -- live TCP 4-tuple ownership is verified in VerifyConnection, with fail-closed SystemCertPool fallback
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					return verifyReplayPeerConnection(ctx, cs, serverName, local, remote, preAnchored, preErr, checker)
+				},
 			}
+			tlsConn := tls.Client(rawConn, cfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			return tlsConn, nil
 		}
 	}
 
@@ -88,10 +94,13 @@ func handshakeReplayTLS(
 	return tlsConn, nil
 }
 
-func verifyOwnedPeerConnection(
+func verifyReplayPeerConnection(
 	ctx context.Context,
 	cs tls.ConnectionState,
+	serverName string,
 	local, remote netip.AddrPort,
+	preAnchored bool,
+	preErr error,
 	checker ReplayPeerOwnerChecker,
 ) error {
 	if cs.Version < tls.VersionTLS12 {
@@ -100,17 +109,51 @@ func verifyOwnedPeerConnection(
 	if len(cs.PeerCertificates) == 0 || cs.PeerCertificates[0] == nil {
 		return errors.New("replay tls peer presented no certificate")
 	}
-	if _, parseErr := x509.ParseCertificate(cs.PeerCertificates[0].Raw); parseErr != nil {
+	leaf, parseErr := x509.ParseCertificate(cs.PeerCertificates[0].Raw)
+	if parseErr != nil {
 		return fmt.Errorf("replay tls peer presented unparseable certificate: %w", parseErr)
 	}
+
 	stillOwned, checkErr := checker(ctx, local, remote)
-	if checkErr != nil {
-		return fmt.Errorf("replay tls peer ownership verification failed during handshake for %s -> %s: %w", local, remote, checkErr)
+	if checkErr == nil && stillOwned {
+		return nil
 	}
-	if !stillOwned {
+	if preAnchored {
+		// Ownership was proven before ServerHello and revoked or lost before
+		// VerifyConnection completed: abort immediately without falling back.
+		if checkErr != nil {
+			return fmt.Errorf("replay tls peer ownership verification failed during handshake for %s -> %s: %w", local, remote, checkErr)
+		}
 		return fmt.Errorf("replay tls peer ownership revoked during handshake for %s -> %s", local, remote)
 	}
+
+	// Automatic peer-ownership trust did not apply: fail closed to standard
+	// SystemCertPool verification, wrapping any verification failure with the
+	// ownership reason and --app-ca remedy while preserving x509 error types.
+	if verifyErr := verifyPeerWithSystemRoots(leaf, cs.PeerCertificates[1:], serverName); verifyErr != nil {
+		reason := "peer process is not owned by the application keploy launched"
+		if checkErr != nil {
+			reason = checkErr.Error()
+		} else if preErr != nil {
+			reason = preErr.Error()
+		}
+		return fmt.Errorf("automatic local app TLS trust did not apply for %s (%s); if this target was not launched by keploy, pass --app-ca <ca.pem>: %w", remote, reason, verifyErr)
+	}
 	return nil
+}
+
+func verifyPeerWithSystemRoots(leaf *x509.Certificate, intermediates []*x509.Certificate, serverName string) error {
+	opts := x509.VerifyOptions{
+		DNSName:       serverName,
+		Intermediates: x509.NewCertPool(),
+	}
+	for _, cert := range intermediates {
+		if cert != nil {
+			opts.Intermediates.AddCert(cert)
+		}
+	}
+	_, err := leaf.Verify(opts)
+	return err
 }
 
 // replayTLSServerName extracts the TLS SNI / server hostname from a host or
