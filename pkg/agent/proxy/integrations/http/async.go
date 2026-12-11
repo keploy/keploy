@@ -237,16 +237,28 @@ func liveReqToMock(input *req) *models.Mock {
 	}}
 }
 
-// flakyHeaderNoise returns the flaky-header list as a header-noise map.
-// Shared by MatchRequestShape and decode.go's auto-header-noise setup so the two
-// can't drift. The response assertion shares the underlying models list but not
-// this function — it must compare names exactly, not through a noise map.
-//
-// Under the proven switch the credentials leave it (models.CredentialHeaders):
-// a request's Authorization, idempotency keys and CSRF tokens are compared.
+// flakyHeaderNoise returns the presence-and-value flaky-header list as a
+// header-noise map. Shared by MatchRequestShape and decode.go's
+// auto-header-noise setup so the two can't drift. Credential, authentication
+// signature, CSRF, and idempotency headers (models.FlakyValueOnlyHeaders) are
+// intentionally excluded so their absence is never auto-excused. The response
+// assertion shares the underlying models list but not this function — it must
+// compare names exactly, not through a noise map.
 func flakyHeaderNoise() map[string][]string {
 	if provenswitch.On() {
-		return models.ProvenFlakyHeaderNoise()
+		return models.ProvenFlakyPresenceExcusedHeaderNoise()
 	}
-	return models.FlakyHeaderNoise()
+	return models.FlakyPresenceExcusedHeaderNoise()
+}
+
+// flakyValueOnlyHeaderNoise returns the value-only flaky-header list as a
+// header-noise map: values are ignored when present on both recorded and live
+// requests, while presence is still enforced. Under the proven switch
+// models.CredentialHeaders leave this list as well so both their presence and
+// values are compared.
+func flakyValueOnlyHeaderNoise() map[string][]string {
+	if provenswitch.On() {
+		return models.ProvenFlakyValueOnlyHeaderNoise()
+	}
+	return models.FlakyValueOnlyHeaderNoise()
 }

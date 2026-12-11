@@ -84,7 +84,7 @@ var protectedHeaderNames = map[string]struct{}{
 	"x-rpc-method":              {},
 }
 
-// sensitiveHeaderSubstrings lists substrings in lowercased header names (18
+// sensitiveHeaderSubstrings lists substrings in lowercased header names (19
 // entries) that indicate credentials, secrets, authentication material,
 // signatures, or session state.
 var sensitiveHeaderSubstrings = []string{
@@ -103,6 +103,7 @@ var sensitiveHeaderSubstrings = []string{
 	"token",
 	"auth",
 	"signature",
+	"hmac",
 	"session",
 	"jwt",
 	"bearer",
@@ -140,7 +141,7 @@ func IsProtectedAbsentHeader(key string) bool {
 
 // ProtectedHeaderSpecs returns sorted defensive copies of Keploy's canonical
 // protect-list rules: lowercased header prefixes (4), exact header names (53),
-// and sensitive name substrings (18). Callers (including enterprise learn-time
+// and sensitive name substrings (19). Callers (including enterprise learn-time
 // checks) can use this as the single source of truth without duplicating tables.
 func ProtectedHeaderSpecs() (prefixes, exactNames, sensitiveSubstrings []string) {
 	prefixes = slices.Clone(protectedHeaderPrefixes)

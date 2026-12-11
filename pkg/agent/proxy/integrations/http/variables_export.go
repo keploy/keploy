@@ -136,6 +136,9 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 	if len(withVars) == 0 {
 		return VariableResult{Outcome: VariableNone, Rest: rest}, nil, nil
 	}
+	if len(noise.HeaderValueOnly) > 0 {
+		ctx = withHeaderValueOnly(ctx, noise.HeaderValueOnly)
+	}
 	hits, problem, err := h.variablePass(ctx, call.req(), withVars, scope.s, noise.Header, noise.Body, noise.URL)
 	if err != nil {
 		return VariableResult{}, nil, err
@@ -177,6 +180,6 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 // has the call's destination pinned (PinLiveDestination).
 func (h *HTTP) StrictFits(ctx context.Context, call VariableCall, noise RequestNoise, pool []*models.Mock) ([]*models.Mock, error) {
 	input := call.req()
-	fits, _, err := strictCompare(ctx, input, liveDestination(ctx, input), pool, h.newStrictNoise(noise.Header, noise.Body, noise.URL))
+	fits, _, err := strictCompare(ctx, input, liveDestination(ctx, input), pool, h.newStrictNoise(noise.Header, noise.Body, noise.URL).withValueOnly(noise.HeaderValueOnly))
 	return fits, err
 }

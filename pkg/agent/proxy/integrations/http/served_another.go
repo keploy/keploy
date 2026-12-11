@@ -670,7 +670,7 @@ func (h *HTTP) collectWinningExcusals(ctx context.Context, input *req, x *models
 	}
 	absentOK := integrations.AbsentOKFor(mockDb, x)
 	if strictMode {
-		n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 		k := newStrictKnown(x, n, nil)
 		k.envCtx = ctx
 		recPath, recQuery := recordedStrictURL(x)

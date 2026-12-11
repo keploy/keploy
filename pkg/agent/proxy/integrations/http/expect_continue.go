@@ -398,7 +398,7 @@ func precedesInReplayOrder(a, b *models.Mock, own func(*models.Mock) bool) bool 
 // nonNoiseHeaderMismatches counts non-noise request header differences between
 // live and rec so an earlier accepted mock with a different non-noise header
 // (e.g. X-Key: a vs X-Key: b) does not preempt a closer refused mock.
-func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoise map[string][]string) int {
+func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoise map[string][]string, valueOnly map[string]bool) int {
 	isNoisy := func(k string) bool {
 		lk := strings.ToLower(k)
 		switch lk {
@@ -420,14 +420,24 @@ func nonNoiseHeaderMismatches(live http.Header, rec map[string]string, headerNoi
 		if isNoisy(k) {
 			continue
 		}
-		recNorm[strings.ToLower(k)] = v
+		lk := strings.ToLower(k)
+		if valueOnly[lk] {
+			recNorm[lk] = "\x00present"
+			continue
+		}
+		recNorm[lk] = v
 	}
 	liveNorm := make(map[string]string, len(live))
 	for k, vs := range live {
 		if isNoisy(k) {
 			continue
 		}
-		liveNorm[strings.ToLower(k)] = strings.Join(vs, ",")
+		lk := strings.ToLower(k)
+		if valueOnly[lk] {
+			liveNorm[lk] = "\x00present"
+			continue
+		}
+		liveNorm[lk] = strings.Join(vs, ",")
 	}
 	mismatches := 0
 	for k, rv := range recNorm {
@@ -506,9 +516,10 @@ func (h *HTTP) hasEarlierAcceptedExpectCandidate(
 	if err != nil || len(schemaMatched) == 0 {
 		return false
 	}
-	refMismatches := nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise)
+	valueOnly := headerValueOnlyFor(ctx, input)
+	refMismatches := nonNoiseHeaderMismatches(input.header, pickedRef.Spec.HTTPReq.Header, headerNoise, valueOnly)
 	for _, acc := range schemaMatched {
-		if nonNoiseHeaderMismatches(input.header, acc.Spec.HTTPReq.Header, headerNoise) <= refMismatches {
+		if nonNoiseHeaderMismatches(input.header, acc.Spec.HTTPReq.Header, headerNoise, valueOnly) <= refMismatches {
 			return true
 		}
 	}

@@ -126,7 +126,7 @@ func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb in
 		return false, nil, nil
 	}
 	live := liveDestination(ctx, input)
-	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise)
+	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise)
 	// Declared clock rules belong to the call's round: do not apply a newly
 	// restaged set's sources (whose mock names restart) to an earlier set's
 	// recordings. Every recording returned by BackgroundRecordingsAt is a

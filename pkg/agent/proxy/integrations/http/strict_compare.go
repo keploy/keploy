@@ -38,8 +38,10 @@ import (
 //   - keploy.yml's noise: header names (test.globalNoise header), url
 //     patterns (url) and request-body paths (requestbody: each names whole
 //     fields, never part of a field's name, matcher.NoiseLookup);
-//   - the static header list, minus the credentials and the payload hash
-//     (models.ProvenFlakyHeaderNoise);
+//   - the static header list, split into presence-and-value noise
+//     (models.ProvenFlakyPresenceExcusedHeaderNoise) and value-only signature
+//     noise (models.ProvenFlakyValueOnlyHeaderNoise), minus credentials and the
+//     payload hash;
 //   - what was learned onto the mock (MockSpec.ReqBodyNoise): by the learn
 //     step, which names a field by its exact place (body.items[0].id,
 //     header.<name>, url.query.<name>, url.path.<i>), or by the request-body
@@ -66,8 +68,12 @@ import (
 // reads; each mock adds its own learned noise and obfuscated values.
 type strictNoise struct {
 	// header holds the lowercased header names never compared: keploy.yml's
-	// entries with no patterns and the static list's.
+	// entries with no patterns and the presence-safe static list's.
 	header map[string]bool
+	// headerValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests, while presence is still
+	// strictly enforced on both sides.
+	headerValueOnly map[string]bool
 	// headerPats are keploy.yml's header entries with patterns, by
 	// lowercased name: such a header is compared unless its recorded and
 	// its live value each match one.
@@ -116,6 +122,15 @@ func (n strictNoise) guardsPlace(p variables.Place) bool {
 func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
 	n := strictNoise{body: matcher.NewNoiseLookup(bodyNoise), url: compileURLNoise(h.Logger, urlNoise)}
 	n.header, n.headerPats = splitHeaderNoise(h.Logger, headerNoise)
+	return n
+}
+
+func (h *HTTP) newStrictNoiseFor(ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
+	return h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+}
+
+func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
+	n.headerValueOnly = m
 	return n
 }
 
@@ -1519,6 +1534,12 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInMock, Actual: lv})
 			refuse(&f, mismatch.ValueShapes{}, mismatch.ShapesOf(valueShape(nil, false)))
 			out = append(out, f)
+			continue
+		}
+		// Both recorded and live carry this header. If auto value-only noise
+		// covers it (and keploy.yml did not guard it with value patterns),
+		// ignore its rotated value while keeping the presence check above.
+		if !guarded && k.n.headerValueOnly[name] {
 			continue
 		}
 		lv := strings.Join(lvs, ",")
