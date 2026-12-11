@@ -143,8 +143,8 @@ var caStoreUpdateCmd = []string{
 // pkg/agent/proxy), and read non-blockingly by CAStatus. It is never
 // reset in production; tests call ResetCAReadyForTest to clear it.
 var (
-	caReadyOnce sync.Once
-	caReadyCh   = make(chan struct{})
+	caReadyOnce        sync.Once
+	caReadyCh          = make(chan struct{})
 	caFailure          atomic.Pointer[error]
 	noCAMode           atomic.Bool
 	skipJavaTrustStore atomic.Bool
