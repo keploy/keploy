@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1115,15 +1116,29 @@ func (s *Session) StopBegunInstant() (time.Time, bool) {
 	return at, !at.IsZero()
 }
 
+func isNilObserver(obs any) bool {
+	if obs == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obs)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // SetOpenHTTPObserver installs an observer notified by the HTTP/1.1 V2
 // recorder when a response head is whole and when that exchange finishes.
 // Stored out of line on sessionStops so Session stays in its 640 B size class.
-// Nil-safe; passing nil clears any installed observer without allocating.
+// Nil-safe; passing nil or a typed-nil value clears any installed observer
+// without allocating.
 func (s *Session) SetOpenHTTPObserver(obs any) {
 	if s == nil {
 		return
 	}
-	if obs == nil {
+	if isNilObserver(obs) {
 		if p := s.stops.Load(); p != nil {
 			p.openHTTPObserver.Store(nil)
 		}

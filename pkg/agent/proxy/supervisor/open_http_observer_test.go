@@ -22,6 +22,11 @@ func TestSessionOpenHTTPObserver(t *testing.T) {
 	if s.stops.Load() != nil {
 		t.Fatal("SetOpenHTTPObserver(nil) allocated sessionStops on fresh Session")
 	}
+	var typedNil *struct{}
+	s.SetOpenHTTPObserver(typedNil)
+	if s.stops.Load() != nil {
+		t.Fatal("SetOpenHTTPObserver(typed-nil) allocated sessionStops on fresh Session")
+	}
 	if got := s.OpenHTTPObserver(); got != nil {
 		t.Fatalf("fresh Session.OpenHTTPObserver() = %v, want nil", got)
 	}
@@ -31,6 +36,11 @@ func TestSessionOpenHTTPObserver(t *testing.T) {
 	if got := s.OpenHTTPObserver(); got != obs {
 		t.Fatalf("OpenHTTPObserver() = %v, want %v", got, obs)
 	}
+	s.SetOpenHTTPObserver(typedNil)
+	if got := s.OpenHTTPObserver(); got != nil {
+		t.Fatalf("typed-nil cleared OpenHTTPObserver() = %v, want nil", got)
+	}
+	s.SetOpenHTTPObserver(obs)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
