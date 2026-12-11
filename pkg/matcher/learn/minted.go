@@ -193,6 +193,24 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 		d.AnsweredAfter = dc.answeredAfter(r)
 		return d
 	}
+	useToken := func(path string, at variables.Address, n int, r, f string, m mintedValue, step variables.Step) Decision {
+		from := m.at
+		from.Steps = append(slices.Clip(from.Steps), step)
+		from.Word = -1
+		place := dc.in.Mock + " " + m.field + "|" + string(step)
+		d := dc.learned(path, at, n, r, f, OutcomeValue,
+			"used the token at "+place+", which keploy.yml's rule "+m.rule+" declares minted, sent at both places in both runs: a replay holds this place to the value the rule binds there", []string{place})
+		d.From = Place{Mock: dc.in.Mock, Side: Request, Path: m.field, Live: f, Whole: false}
+		d.FromAt = from
+		d.AnsweredAfter = dc.answeredAfter(r)
+		return d
+	}
+	twoTokenValues := func(path string, at variables.Address, n int, r, f string, m mintedValue, step variables.Step, there string) Decision {
+		place := dc.in.Mock + " " + m.field + "|" + string(step)
+		return ruledBy(dc.refuse(path, at, n, r, f, RefusalTwoSources,
+			"the recorded value stands at "+place+", which keploy.yml's rule "+m.rule+" declares minted, and here, and round F sent "+strconv.Quote(f)+" here and "+strconv.Quote(there)+" there: two values, and keploy cannot tell which one the recording's is",
+			[]string{place}, dc.fieldNoise(path)), m.rule)
+	}
 	twoValues := func(path string, at variables.Address, n int, r, f string, m mintedValue, word int) Decision {
 		there := m.live
 		if word >= 0 {
@@ -239,18 +257,24 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 			continue
 		}
 		var texts []string // copyTexts, read at the first word that asks
+		shows := func(m mintedValue) bool {
+			if texts == nil {
+				texts = copyTexts(rec.Value, group)
+			}
+			return slices.ContainsFunc(texts, m.shownIn)
+		}
 		for _, d := range group {
 			if d.Outcome == OutcomeFresh {
-				d = mintedCopy(d, ms, func(m mintedValue) bool {
-					if texts == nil {
-						texts = copyTexts(rec.Value, group)
-					}
-					return slices.ContainsFunc(texts, m.shownIn)
-				}, func(m mintedValue, word int) Decision {
+				d = mintedCopy(d, ms, shows, func(m mintedValue, word int) Decision {
 					if word < 0 && m.live == d.Full || word >= 0 && m.lw[word] == d.Full {
 						return use(path, d.At, d.At.Word, d.Recorded, d.Full, m, word)
 					}
 					return twoValues(path, d.At, d.At.Word, d.Recorded, d.Full, m, word)
+				}, func(m mintedValue, step variables.Step, there string) Decision {
+					if there == d.Full {
+						return useToken(path, d.At, d.At.Word, d.Recorded, d.Full, m, step)
+					}
+					return twoTokenValues(path, d.At, d.At.Word, d.Recorded, d.Full, m, step, there)
 				})
 			}
 			res = append(res, d)
@@ -271,16 +295,23 @@ type mintedValue struct {
 	rw, lw    []string
 }
 
-// mintedCopy is d, a word made anew, as mintedUses decides it against the
-// minted values ms: decided(m, -1) where it is m whole; decided(m, w) where
-// it is word w of m, a value whose words pair in round F, and d's field
-// shows m (shows(m): a text of the field shows it, shownIn; w is the first
-// such word round F's value pairs with, else the first); else d itself, as
-// learning decided it.
-func mintedCopy(d Decision, ms []mintedValue, shows func(m mintedValue) bool, decided func(m mintedValue, word int) Decision) Decision {
+// mintedCopy is d, a word or whole token made anew, as mintedUses decides it
+// against the minted values ms: decided(m, -1) where it is m whole;
+// decidedToken(m, step, there) where d was decided as one whole token
+// (Word < 0, e.g. an atomic UUID or random token) that stands at step inside m
+// and d's field shows m; decided(m, w) where it is word w of m, a value whose
+// words pair in round F, and d's field shows m (shows(m): a text of the field
+// shows it, shownIn; w is the first such word round F's value pairs with, else
+// the first); else d itself, as learning decided it.
+func mintedCopy(d Decision, ms []mintedValue, shows func(m mintedValue) bool, decided func(m mintedValue, word int) Decision, decidedToken func(m mintedValue, step variables.Step, there string) Decision) Decision {
 	for _, m := range ms {
 		if d.Recorded == m.rec {
 			return decided(m, -1)
+		}
+		if d.At.Word < 0 {
+			if step, there, ok := tokenStepInMinted(m.rec, m.live, d.Recorded, d.Full); ok && (opaqueUUIDPair(d.Recorded, d.Full) || randomToken(d.Recorded, d.Full) || (len(m.rw) == len(m.lw) && shows(m))) {
+				return decidedToken(m, step, there)
+			}
 		}
 		if len(m.rw) != len(m.lw) || !slices.Contains(m.rw, d.Recorded) || !shows(m) {
 			continue
@@ -300,6 +331,41 @@ func mintedCopy(d Decision, ms []mintedValue, shows func(m mintedValue) bool, de
 		return decided(m, first)
 	}
 	return d
+}
+
+// tokenStepInMinted finds a token cut (tokenCuts) where mRec's n-th token is
+// recTok and mLive has an n-th token. Prefers an index where mLive's n-th
+// token equals liveTok; otherwise returns the first index where mRec's n-th
+// token is recTok so mintedUses can refuse two diverging values.
+func tokenStepInMinted(mRec, mLive, recTok, liveTok string) (variables.Step, string, bool) {
+	if mRec == recTok {
+		return "", "", false
+	}
+	var firstStep variables.Step
+	var firstLive string
+	found := false
+	for _, c := range tokenCuts {
+		r, l := 0, 0
+		for n := 0; ; n++ {
+			rs, re, rok := c.next(mRec, r, len(mRec))
+			ls, le, lok := c.next(mLive, l, len(mLive))
+			if !rok || !lok {
+				break
+			}
+			if mRec[rs:re] == recTok {
+				st := c.step(n)
+				lt := mLive[ls:le]
+				if lt == liveTok {
+					return st, lt, true
+				}
+				if !found {
+					firstStep, firstLive, found = st, lt, true
+				}
+			}
+			r, l = re, le
+		}
+	}
+	return firstStep, firstLive, found
 }
 
 // copyTexts are the recorded texts of a field, whose value is leaf, that

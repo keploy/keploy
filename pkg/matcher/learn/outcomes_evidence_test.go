@@ -304,7 +304,7 @@ func TestOutcomeASetRecordingWithNoTimeBeforeTheCallShowsNothing(t *testing.T) {
 		} {
 			x := answered(h.held, c.res)
 			what := c.what + ", the group " + h.what
-			in := oInput(p, "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5", nil, nil)
+			in := oInput(p, "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812", "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5", nil, nil)
 			in.At, in.Arrived = r1Insert, r1Insert
 			in.Given = func() ([]GivenPlaces, error) { return []GivenPlaces{PlacesOf(x)}, nil }
 			d := oWord(t, Decide(in), "48d1", "4c7d")
@@ -933,7 +933,7 @@ func TestOutcomeAPieceAStartUpsAnswerHoldsInASessionOfItsOwnIsChance(t *testing.
 	const (
 		recSID, liveSID = "5Xa0KmL0RxqLFfFyLtYhPw", "w6Hg1H8rSmm44V0Mn3o7Jg"
 		seeded, other   = "bb7ed9ee-670e-48d1-982f-b54b2b73982f", "0f1e2d3c-5b6a-4978-8a9b-cdef01234567"
-		plain, holding  = "1111aaaa-2222-4333-9444-444455556666", "9999cccc-7777-48d1-8888-000011112222"
+		plain, holding  = "1111aaaa-2222-4333-0444-444455556666", "9999cccc-7777-48d1-0888-000011112222"
 		long            = "bb7ed9ee-7777-4abc-8888-000011112222"
 	)
 	ans := func(sid string, ids ...string) Raw {

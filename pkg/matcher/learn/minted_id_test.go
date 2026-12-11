@@ -31,8 +31,8 @@ func TestAMintedIdIsNotFollowedFromAPartOfItInsideAnotherIdOfAnUnservedRecording
 	}
 	const (
 		p    = "body.docs.msgs.0.appId"
-		rec  = "ed35a78f-905c-4631-bc3d-a07311678c73"
-		live = "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec  = "ed35a78f-905c-4631-0c3d-a07311678c73"
+		live = "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		// jobEvents' own id, which holds "905c" by chance.
 		other = "c1b3abf7-905c-4f49-ba0d-9797211f864f"
 	)

@@ -23,8 +23,8 @@ func TestAChanceWordOfAnotherTestsAnswerIsLearnedAsVarying(t *testing.T) {
 	const p = "body.appId"
 	const (
 		srcID   = "bb7ed9ee-670e-48d1-982f-b54b2b73982f" // another test's random message id
-		chance  = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812" // the call's random appId: "48d1" by chance
-		other   = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5" // the call's appId in the other run
+		chance  = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812" // the call's random appId: "48d1" by chance
+		other   = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5" // the call's appId in the other run
 		movedID = "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b" // what a view gave at the message id instead
 	)
 	before := r1Insert.Add(-time.Minute)
@@ -130,11 +130,11 @@ func TestChanceWordsOfTwoOtherTestsInAnUnknownServeOrderAreRefused(t *testing.T)
 		x2 := dc.RawOf(m2, true).ServedAsRecorded()
 		var ln Learned
 		if viaSet {
-			ln = ClassifyFollowing(dc, []string{p}, strLeaf(p, "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"), strLeaf(p, "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"), r1Insert, nil, nil, nil, nil, func() ([]GivenPlaces, error) {
+			ln = ClassifyFollowing(dc, []string{p}, strLeaf(p, "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"), strLeaf(p, "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"), r1Insert, nil, nil, nil, nil, func() ([]GivenPlaces, error) {
 				return []GivenPlaces{PlacesOf(x1), PlacesOf(x2)}, nil
 			})[0]
 		} else {
-			ln = ClassifyFollowing(dc, []string{p}, strLeaf(p, "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"), strLeaf(p, "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"), r1Insert, nil, []Raw{x1.OfAnotherTest(), x2.OfAnotherTest()}, nil, nil, nil)[0]
+			ln = ClassifyFollowing(dc, []string{p}, strLeaf(p, "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"), strLeaf(p, "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"), r1Insert, nil, []Raw{x1.OfAnotherTest(), x2.OfAnotherTest()}, nil, nil, nil)[0]
 		}
 		if ln.Kind != KindUnaccounted || !strings.Contains(ln.Why, "keploy does not know where record's full round served mock-32 among the other earlier answers it served") {
 			t.Errorf("set %v: %s (%s); want it refused for the order", viaSet, ln.Kind, ln.Why)
@@ -159,8 +159,8 @@ func TestAChanceWordStaysRefusedWhereTheValueLackingItHoldsAnotherWordOfThatPayl
 		idA    = "bb7ed9ee-670e-48d1-982f-b54b2b73982f" // the first message's id at record
 		idB    = "5c0e9a7b-1f2d-4c3e-9a3b-c4d5e6f70812" // the second message's id
 		idC    = "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b" // a third message's id
-		chance = "0c1d2e3f-4a5b-48d1-8e9f-a0b1c2d3e4f5" // the value F saw: "48d1" by chance
-		other  = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d" // the value at record
+		chance = "0c1d2e3f-4a5b-48d1-0e9f-a0b1c2d3e4f5" // the value F saw: "48d1" by chance
+		other  = "9a8b7c6d-5e4f-4a3b-0c2d-1e0f9a8b7c6d" // the value at record
 	)
 	before := r1Insert.Add(-time.Minute)
 	two := func(first, second string) *models.Mock {
@@ -253,8 +253,8 @@ func TestAChanceWordStaysRefusedWhereTheValueLackingItHoldsAWordOfAnyPlaceBothRu
 	const (
 		idA    = "bb7ed9ee-670e-48d1-982f-b54b2b73982f" // mock-31's message id
 		idB    = "5c0e9a7b-1f2d-4c3e-9a3b-c4d5e6f70812" // mock-32's message id
-		chance = "0c1d2e3f-4a5b-48d1-8e9f-a0b1c2d3e4f5" // a fresh id: "48d1" by chance
-		fresh  = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d" // a fresh id, no word of any place
+		chance = "0c1d2e3f-4a5b-48d1-0e9f-a0b1c2d3e4f5" // a fresh id: "48d1" by chance
+		fresh  = "9a8b7c6d-5e4f-4a3b-0c2d-1e0f9a8b7c6d" // a fresh id, no word of any place
 	)
 	before := r1Insert.Add(-time.Minute)
 	const lacks = "the value that lacks that word holds a word of a place both runs gave the application before the call: "

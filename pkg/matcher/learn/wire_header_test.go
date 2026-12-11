@@ -71,8 +71,8 @@ func TestAWordOfAValueIsNeverFollowedFromAFramesHeader(t *testing.T) {
 				what      string
 				rec, live string
 			}{
-				{"a word of what F saw", "ed35a78f-905c-4631-bc3d-a07311678c73", "3f0c9a12-2486-4b8a-9e21-5c6d7e8f9a0b"},
-				{"a word of the recorded value", "ed35a78f-2486-4631-bc3d-a07311678c73", "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"},
+				{"a word of what F saw", "ed35a78f-905c-4631-0c3d-a07311678c73", "3f0c9a12-2486-4b8a-0e21-5c6d7e8f9a0b"},
+				{"a word of the recorded value", "ed35a78f-2486-4631-0c3d-a07311678c73", "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"},
 			} {
 				base := c(mode.dc(), nil, v.rec, v.live)
 				for how, raw := range map[string][]Raw{

@@ -206,8 +206,8 @@ func TestAnEchoNamesALeafSetAsideAfterAPlaceTheValueMovedFromOrHoldsAWordOfByCha
 	const (
 		p        = "body.appId"
 		srcID    = "bb7ed9ee-670e-48d1-982f-b54b2b73982f"
-		chance   = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812" // the recorded appId: "48d1" by chance
-		other    = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5" // the appId F saw
+		chance   = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812" // the recorded appId: "48d1" by chance
+		other    = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5" // the appId F saw
 		grownBy  = chance + " zzzz"                       // the leaf as F gave it
 		byChance = "a word of its recorded value (its characters 15 to 18) stands in mock-31, which the recording and record's full round both gave the application at the same fields before the call, and the value record's full round saw lacks that word, and no word of it that changed, but for a read of the clock, stands in any place either run gave the application before the call: an application that copied the word would have copied it in both runs, so the value holds it by chance"
 	)

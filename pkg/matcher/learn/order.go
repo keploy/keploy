@@ -486,6 +486,9 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 	if d, ok := dc.oneToken(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
+	if d, ok := dc.oneUUID(path, bare, rec, live, rd); ok {
+		return []Decision{d}, len(rd.At.Steps) == 0
+	}
 	if d, ok := dc.wholeCopy(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
@@ -498,6 +501,8 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 	}
 	var out []Decision
 	done := map[*instantWord]bool{}
+	uuidDone := map[[2]int]bool{}
+	uuidSkip := map[[2]int]bool{}
 	// A piece of one id is decided after the other words, since it asks the
 	// verdicts of the id's long words (mintedLong); it keeps its place in
 	// out. fresh: the words, by index into rd.Words, learned fresh.
@@ -522,6 +527,19 @@ words:
 			whole = &d
 			break words
 		default:
+			if tok, ok := embeddedOpaqueUUID(w); ok {
+				if uuidDone[tok.RecAt] {
+					continue
+				}
+				if !uuidSkip[tok.RecAt] {
+					if d, decided := dc.embeddedUUID(path, bare, rec, live, rd, tok); decided {
+						uuidDone[tok.RecAt] = true
+						out = append(out, d)
+						continue
+					}
+					uuidSkip[tok.RecAt] = true
+				}
+			}
 			if long := idLongWords(rd, w); len(long) > 0 {
 				pieces = append(pieces, piece{at: len(out), k: k, long: long})
 				out = append(out, Decision{})
@@ -663,6 +681,247 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 		return Decision{}, false
 	}
 	return d, true
+}
+
+// oneUUID decides a field (or decoded text) that is one opaque RFC 4122/9562
+// UUID in each run as a single atomic token rather than five hyphen-split
+// words. Time-ordered UUIDs (v1, v6, v7), non-RFC-variant UUIDs, and
+// low-entropy counter UUIDs return false and stay on instant/word rules. None
+// of clockLayouts can match a canonical v3/v4/v5/v8 UUID (8-4-4-4-12 hex with
+// version nibble in {3,4,5,8} has no instant span on word boundaries), so
+// rd.Instants is empty whenever opaqueUUIDPair holds.
+func (dc *decider) oneUUID(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
+	if rd.Off != [2]int{} || !opaqueUUIDPair(rd.Rec, rd.Live) {
+		return Decision{}, false
+	}
+	at := rd.At
+	at.Word = -1
+	if gotR, ok := at.WordOf(rec); !ok || gotR != rd.Rec {
+		return Decision{}, false
+	}
+	if gotL, ok := at.WordOf(live); !ok || gotL != rd.Live {
+		return Decision{}, false
+	}
+	return dc.decideOpaqueUUID(path, bare, at, rec, live, rd.Rec, rd.Rec, rd.Live)
+}
+
+// embeddedOpaqueUUID reports whether w sits inside a tokenID whole token that
+// is an opaque RFC 4122/9562 UUID pair.
+func embeddedOpaqueUUID(w readWord) (wholeToken, bool) {
+	for _, tok := range w.Tokens {
+		if tok.Kind == tokenID && opaqueUUIDPair(tok.Rec, tok.Live) {
+			return tok, true
+		}
+	}
+	return wholeToken{}, false
+}
+
+// embeddedUUID decides an opaque RFC 4122/9562 UUID embedded inside a longer
+// text (such as a URL path, Location header, or message) as a single atomic
+// token addressed by |token.<n> or |urltoken.<n>.
+func (dc *decider) embeddedUUID(path string, bare variables.Address, rec, live string, rd textReading, tok wholeToken) (Decision, bool) {
+	if !dc.in.Caps.BindAtWord || rd.Off != [2]int{} {
+		return Decision{}, false
+	}
+	step, ok := tokenStepAtSpan(rd.Rec, rd.Live, tok.RecAt, tok.LiveAt)
+	if !ok {
+		return Decision{}, false
+	}
+	at := rd.At
+	at.Steps = append(slices.Clip(at.Steps), step)
+	at.Word = -1
+	if gotR, ok := at.WordOf(rec); !ok || gotR != tok.Rec {
+		return Decision{}, false
+	}
+	if gotL, ok := at.WordOf(live); !ok || gotL != tok.Live {
+		return Decision{}, false
+	}
+	return dc.decideOpaqueUUID(path, bare, at, rec, live, rd.Rec, tok.Rec, tok.Live)
+}
+
+// decideOpaqueUUID decides one opaque RFC 4122/9562 UUID pair (recUUID,
+// liveUUID) atomically at address at. It fails closed to word-by-word rules
+// when no earlier place shows the whole UUID and some earlier place holds a
+// >= 32-bit group of either UUID without holding the whole UUID.
+func (dc *decider) decideOpaqueUUID(path string, bare, at variables.Address, rec, live, text, recUUID, liveUUID string) (Decision, bool) {
+	whole := readWord{At: at, Rec: recUUID, Live: liveUUID, Tokens: []wholeToken{{Kind: tokenID, Rec: recUUID, Live: liveUUID}}}
+	shown := slices.ContainsFunc(dc.ps, func(p evPlace) bool { return tokenShown(placedFor(p, recUUID), whole) })
+	var inText []evPlace
+	if !shown {
+		inText = dc.shownInText(recUUID, liveUUID)
+		shown = len(inText) > 0
+	}
+	if !shown && dc.holdsLongUUIDWord(recUUID, liveUUID) {
+		return Decision{}, false
+	}
+	d := dc.word(path, bare, rec, live, text, whole, false, nil)
+	if d.Outcome == OutcomeFresh {
+		if own := slices.DeleteFunc(inText, func(p evPlace) bool { return !dc.allScope && p.otherTest }); len(own) > 0 {
+			d = dc.bound(path, at, -1, changedInstant{r: recUUID, l: liveUUID, rec: rec}, own, ", the earliest place before the call that shows it whole in both runs")
+		}
+	}
+	if (len(inText) > 0 || d.Outcome == OutcomeValue) && !dc.boundWhole(d, recUUID, liveUUID) {
+		return Decision{}, false
+	}
+	return d, true
+}
+
+// holdsLongUUIDWord reports whether any earlier place (exchange or set
+// recording) or any changed leaf of the current call holds >= 32 bits of
+// partial evidence for recUUID or liveUUID — a long group (8-hex or 12-hex) or
+// two or more distinct 16-bit short groups standing outside canonical UUIDs at
+// the same place — without holding that whole UUID as an id token. Preserves
+// fail-closed behavior and Decide/Classify parity without letting unrelated
+// canonical UUIDs elsewhere in a recording reintroduce false RefusalUnknown.
+func (dc *decider) holdsLongUUIDWord(recUUID, liveUUID string) bool {
+	sameCallPartial := func(val, whole string) bool {
+		var longSet, shortSet map[string]bool
+		for _, tok := range wordsBy(val, idByte) {
+			if tok == whole {
+				continue
+			}
+			if longSet == nil {
+				longSet = map[string]bool{}
+			}
+			longSet[tok] = true
+			for _, w := range wordsBy(tok, isWord) {
+				longSet[w] = true
+			}
+			if isCanonicalUUID(tok) {
+				continue
+			}
+			if shortSet == nil {
+				shortSet = map[string]bool{}
+			}
+			shortSet[tok] = true
+			for _, w := range wordsBy(tok, isWord) {
+				shortSet[w] = true
+			}
+		}
+		if len(longSet) == 0 {
+			return false
+		}
+		return holdsUUIDPartialEvidence(
+			func(s string) bool { return longSet[s] },
+			func(s string) bool { return shortSet[s] },
+			whole,
+		)
+	}
+	for p, rl := range dc.in.Rec.Leaves {
+		ll, ok := dc.in.Live.Leaves[p]
+		if !ok || rl.Value == ll.Value {
+			continue
+		}
+		if sameCallPartial(rl.Value, recUUID) || sameCallPartial(ll.Value, liveUUID) {
+			return true
+		}
+	}
+	checkText := func(t *readerText, whole string) bool {
+		return holdsUUIDPartialEvidence(
+			func(s string) bool { return evHolds(t, s) },
+			func(s string) bool { return t.holdsShortOutsideUUID(s) },
+			whole,
+		)
+	}
+	checkPlace := func(p evPlace) bool {
+		if checkText(p.t.rec, recUUID) {
+			return true
+		}
+		if checkText(p.t.live, liveUUID) {
+			return true
+		}
+		for _, v := range p.t.views {
+			if checkText(v, liveUUID) {
+				return true
+			}
+		}
+		return false
+	}
+	recGroups := uuidAllGroups(recUUID)
+	liveGroups := uuidAllGroups(liveUUID)
+	pi := dc.places()
+	seen := map[int32]bool{}
+	for i := range recGroups {
+		at, all := pi.asked(readWord{Rec: recGroups[i], Live: liveGroups[i]})
+		if all {
+			for _, p := range dc.ps {
+				if checkPlace(p) {
+					return true
+				}
+			}
+			break
+		}
+		for _, idx := range at {
+			if seen[idx] {
+				continue
+			}
+			seen[idx] = true
+			if checkPlace(dc.ps[idx]) {
+				return true
+			}
+		}
+	}
+	oh := dc.held()
+	heldPartial := func(whole string) bool {
+		wholeRoles := oh.holding(whole)
+		for _, w := range uuidLongWords(whole) {
+			for j, role := range oh.holding(w) {
+				if role&^wholeRoles[j] != 0 {
+					return true
+				}
+			}
+		}
+		shorts := uuidShortWords(whole)
+		byRec := map[int32]heldRoles{}
+		var cand map[int32]heldRoles
+		for i, sw := range shorts {
+			dup := false
+			for j := 0; j < i; j++ {
+				if shorts[j] == sw {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			for j, role := range oh.holding(sw) {
+				rem := role &^ wholeRoles[j]
+				if rem == 0 {
+					continue
+				}
+				if overlap := byRec[j] & rem; overlap != 0 {
+					if cand == nil {
+						cand = map[int32]heldRoles{}
+					}
+					cand[j] |= overlap
+				}
+				byRec[j] |= rem
+			}
+		}
+		if len(cand) == 0 {
+			return false
+		}
+		words := dc.outside().words
+		for j, roles := range cand {
+			g := words[j]
+			if roles&inOwn != 0 && answerListsHoldTwoShortsOutsideUUID(g.answerLists, whole) {
+				return true
+			}
+			if roles&inView != 0 && answerListsHoldTwoShortsOutsideUUID(g.view, whole) {
+				return true
+			}
+			if roles&inViews != 0 {
+				for _, v := range g.views {
+					if answerListsHoldTwoShortsOutsideUUID(v, whole) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return heldPartial(recUUID) || heldPartial(liveUUID)
 }
 
 // boundWhole reports whether d binds the token rec (live in round F) whole
@@ -4194,7 +4453,7 @@ func (dc *decider) fromAt(p evPlace, v, f string) variables.Address {
 		return a
 	}
 	steps, byToken := tokenStepAt(rec, live, v, f)
-	if byToken && randomToken(v, f) {
+	if byToken && (randomToken(v, f) || opaqueUUIDPair(v, f)) {
 		// A random token that is one word in both runs (an id of letters
 		// and digits alone) is still read at its token: the next run's id
 		// may hold a '-' or '_', which a word would cut.
@@ -4346,6 +4605,28 @@ func cutTokenAt(rec, live, v, f string) (variables.Step, bool) {
 	return "", false
 }
 
+// tokenStepAtSpan is the token step of the first of tokenCuts whose n-th token
+// in rec has exact span rAt and in live has exact span lAt. Unlike cutTokenAt,
+// it distinguishes repeated occurrences of the same token in one text so each
+// occurrence gets its own token step.
+func tokenStepAtSpan(rec, live string, rAt, lAt [2]int) (variables.Step, bool) {
+	for _, c := range tokenCuts {
+		r, l := 0, 0
+		for n := 0; ; n++ {
+			rs, re, rok := c.next(rec, r, len(rec))
+			ls, le, lok := c.next(live, l, len(live))
+			if !rok || !lok {
+				break
+			}
+			if rs == rAt[0] && re == rAt[1] && ls == lAt[0] && le == lAt[1] {
+				return c.step(n), true
+			}
+			r, l = re, le
+		}
+	}
+	return "", false
+}
+
 // tokenCuts are the cuts tokenStepAt reads a text's tokens by, in turn,
 // each the one a replay's step of it reads: the base64 alphabets together
 // (variables.NextToken, |token.<n>), then the URL-safe one alone
@@ -4425,7 +4706,7 @@ func ClaimName(at variables.Address) string {
 // is then named whole, as before.
 func claimWord(rec, live, v, f string) (variables.Step, int, bool) {
 	span, _ := jwtSpan(rec, live)
-	if randomToken(v, f) {
+	if randomToken(v, f) || opaqueUUIDPair(v, f) {
 		for _, part := range span.Parts {
 			if part.Rec == v && part.Live == f {
 				return part.Step, -1, true

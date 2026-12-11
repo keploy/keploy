@@ -63,8 +63,8 @@ func TestAPlaceServedOnlyInAnOlderTestExcusesNoWord(t *testing.T) {
 		p      = "body.appId"
 		recID  = "bb7ed9ee-670e-4aa1-982f-b54b2b73982f"
 		liveID = "e1f2a3b4-c5d6-48d1-8a9b-0c1d2e3f4a5b"
-		chance = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"
-		other  = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		chance = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"
+		other  = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 	)
 	at := r1Insert.Add(-time.Minute)
 	src := func(id string) *models.Mock {

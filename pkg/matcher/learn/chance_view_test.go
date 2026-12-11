@@ -28,9 +28,9 @@ func TestAChanceWordOfWhatTheFullRoundGaveIsLearnedAsVarying(t *testing.T) {
 	const (
 		recID   = "bb7ed9ee-670e-4aa1-982f-b54b2b73982f" // the earlier answer's id, as recorded
 		liveID  = "e1f2a3b4-c5d6-48d1-8a9b-0c1d2e3f4a5b" // F's id there: "48d1" by chance
-		chance  = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812" // the call's random appId F saw
-		other   = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5" // the call's appId, as recorded
-		sharing = "bb7ed9ee-4a5b-4c7d-8e9f-a0b1c2d3e4f5" // a recorded appId that took recID's first group
+		chance  = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812" // the call's random appId F saw
+		other   = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5" // the call's appId, as recorded
+		sharing = "bb7ed9ee-4a5b-4c7d-0e9f-a0b1c2d3e4f5" // a recorded appId that took recID's first group
 		inside  = "0c1d2e3f-4a5b-4c7d-8e9f-b54b2b7398"   // a recorded appId whose last group stands inside recID's
 	)
 	before := r1Insert.Add(-time.Minute)
@@ -81,8 +81,8 @@ func TestAChanceWordOfWhatTheFullRoundGaveIsLearnedAsVarying(t *testing.T) {
 		{"a word the application sent there itself", sentRec, viewOf(sentView), other, chance, "in what the application sent there and not in an answer it was given"},
 		{"the word at a field the recording lacks", okSrc, viewOf(newField), other, chance, "which the recording lacks"},
 		{"the word at the id's field and at a field the recording lacks", okSrc, viewOf(twoFields), other, chance, "which the recording lacks"},
-		{"the recorded value took a word of what the recording gave there", okSrc, viewOf(okView), sharing, "bb7ed9ee-1f2d-48d1-9a3b-c4d5e6f70812", "and the recorded value took a word of it"},
-		{"the recorded value took a word of what the recording gave there, in another case", okSrc, viewOf(okView), strings.ToUpper(sharing[:8]) + sharing[8:], "BB7ED9EE-1f2d-48d1-9a3b-c4d5e6f70812", "and the recorded value took a word of it"},
+		{"the recorded value took a word of what the recording gave there", okSrc, viewOf(okView), sharing, "bb7ed9ee-1f2d-48d1-0a3b-c4d5e6f70812", "and the recorded value took a word of it"},
+		{"the recorded value took a word of what the recording gave there, in another case", okSrc, viewOf(okView), strings.ToUpper(sharing[:8]) + sharing[8:], "BB7ED9EE-1f2d-48d1-0a3b-c4d5e6f70812", "and the recorded value took a word of it"},
 		{"what the recording gave there holds a word the recorded value lost", okSrc, viewOf(okView), inside, chance, "and it holds a word the recorded value lost"},
 		{"the place lost no word", okSrc, viewOf(added), other, chance, "which holds no word record's full round's lacks"},
 		{"the recorded value holds the word too, in another order", okSrc, viewOf(okView), "48d1-0c1d2e3f-4a5b", "0c1d2e3f-4a5b-48d1", "the recorded value holds that word too"},
@@ -128,8 +128,8 @@ func TestAChanceWordNoOneFieldOfTheViewHoldsIsRefused(t *testing.T) {
 	const (
 		recID  = "bb7ed9ee-670e-4aa1-982f-b54b2b73982f"
 		liveID = "e1f2a3b4-c5d6-48d1-8a9b-0c1d2e3f4a5b"
-		chance = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"
-		other  = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		chance = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"
+		other  = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 	)
 	before := r1Insert.Add(-time.Minute)
 	dc := clockedDrifts()
@@ -163,8 +163,8 @@ func TestAChanceWordOfWhatTheFullRoundGaveIsOrderedWithTheOtherSources(t *testin
 	const (
 		recID  = "bb7ed9ee-670e-4aa1-982f-b54b2b73982f"
 		liveID = "e1f2a3b4-c5d6-48d1-8a9b-0c1d2e3f4a5b"
-		chance = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"
-		other  = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		chance = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"
+		other  = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 	)
 	before := r1Insert.Add(-time.Minute)
 	for _, row := range []struct {
@@ -207,8 +207,8 @@ func TestAChanceWordStaysRefusedWhereTheRecordedValueTookAWordOfThePayloadsStamp
 	const (
 		recID  = "bb7ed9ee-670e-4aa1-982f-b54b2b73982f"
 		liveID = "e1f2a3b4-c5d6-48d1-8a9b-0c1d2e3f4a5b"
-		chance = "5c0e9a7b-1f2d-48d1-9a3b-c4d5e6f70812"
-		other  = "0c1d2e3f-4a5b-4c7d-8e9f-a0b1c2d3e4f5"
+		chance = "5c0e9a7b-1f2d-48d1-0a3b-c4d5e6f70812"
+		other  = "0c1d2e3f-4a5b-4c7d-0e9f-a0b1c2d3e4f5"
 	)
 	before := r1Insert.Add(-time.Minute)
 	src, view := receiveOf("mock-31", recID, before), receiveOf("mock-31", liveID, before)

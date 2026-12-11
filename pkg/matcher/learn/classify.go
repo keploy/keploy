@@ -3214,6 +3214,10 @@ type valueDrift struct {
 	pieces              []run
 	// pieceWords are each piece's changed words (changedWords), by piece.
 	pieceWords [][2][]string
+	// prunedShort records 16-bit short groups of opaque RFC 4122/9562 UUID
+	// pairs that appeared only inside those UUIDs (recorded [0], live [1]),
+	// so sourcesBy ignores chance piece matches against those short groups.
+	prunedShort [2]map[string]bool
 	// idParts are the words of the finer readings (isWord, wordByte) the
 	// value holds, recorded [0] and live [1], only inside ids (idByte
 	// words) that changed whole: an id the other side does not hold, of
@@ -3766,6 +3770,7 @@ func newDrift(rec, live string, w *Window, lead bool, call time.Time, zone *time
 	for _, p := range d.pieces {
 		d.pieceWords = append(d.pieceWords, changedWords(p))
 	}
+	d.pruneOpaqueUUIDShortWords(forms)
 	// Its instants (instants.go).
 	d.readInstants()
 	return d
@@ -4108,7 +4113,11 @@ func sourcesBy(e, v *valueDrift, gave bool) (found, whole bool) {
 	// moment drift alike whatever made them.
 	if !v.clock.whole && !e.clock.whole {
 		whole := run{v.rec, v.live}
-		if !gave && e.holdsMomentOf(v) || drifted(whole, e.rec, e.live) || v.decoded && drifted(run{v.decRec, v.decLive}, e.rec, e.live) || e.decoded && drifted(whole, e.decRec, e.decLive) {
+		if !gave && e.holdsMomentOf(v) {
+			return true, false
+		}
+		if (!e.prunedShort[0][v.rec] || !e.prunedShort[1][v.live]) &&
+			(drifted(whole, e.rec, e.live) || v.decoded && drifted(run{v.decRec, v.decLive}, e.rec, e.live) || e.decoded && drifted(whole, e.decRec, e.decLive)) {
 			return true, false
 		}
 	}
@@ -4130,15 +4139,44 @@ func sourcesBy(e, v *valueDrift, gave bool) (found, whole bool) {
 			return true, false
 		}
 	}
+	var firstPruned run
+	hasPruned := false
 	for i, p := range v.pieces {
-		if !isClock(v.pieceWords[i], v.clock, e.clock) && (drifted(p, e.rec, e.live) || e.decoded && drifted(p, e.decRec, e.decLive)) {
-			return true, false
+		if isClock(v.pieceWords[i], v.clock, e.clock) {
+			continue
 		}
+		if !drifted(p, e.rec, e.live) && (!e.decoded || !drifted(p, e.decRec, e.decLive)) {
+			continue
+		}
+		if e.prunedShort[0][p.rec] && e.prunedShort[1][p.live] {
+			if !hasPruned {
+				firstPruned, hasPruned = p, true
+				continue
+			}
+			if p == firstPruned {
+				continue
+			}
+		}
+		return true, false
 	}
+	hasPruned = false
 	for i, p := range e.pieces {
-		if !isClock(e.pieceWords[i], e.clock, v.clock) && (drifted(p, v.rec, v.live) || v.decoded && drifted(p, v.decRec, v.decLive)) {
-			return true, false
+		if isClock(e.pieceWords[i], e.clock, v.clock) {
+			continue
 		}
+		if !drifted(p, v.rec, v.live) && (!v.decoded || !drifted(p, v.decRec, v.decLive)) {
+			continue
+		}
+		if v.prunedShort[0][p.rec] && v.prunedShort[1][p.live] {
+			if !hasPruned {
+				firstPruned, hasPruned = p, true
+				continue
+			}
+			if p == firstPruned {
+				continue
+			}
+		}
+		return true, false
 	}
 	return false, false
 }

@@ -259,8 +259,8 @@ func TestOutcomeAWordCopiedFromAnswersGivenInAnotherOrderIsUnknown(t *testing.T)
 func TestOutcomeAPlaceOfUnknownStateRefusesTheWord(t *testing.T) {
 	const (
 		p     = "body.docs.msgs.0._id"
-		rec   = "ed35a78f-905c-48d1-bc3d-a07311678c73"
-		live  = "3f0c9a12-7e6d-4b8a-9e21-5c6d7e8f9a0b"
+		rec   = "ed35a78f-905c-48d1-0c3d-a07311678c73"
+		live  = "3f0c9a12-7e6d-4b8a-0e21-5c6d7e8f9a0b"
 		other = "b0fd3b58-3ff5-48d1-a1b2-c3d4e5f60718"
 	)
 	id := oText("body.cursor.firstBatch.0._id", other)
@@ -1622,7 +1622,7 @@ func TestOutcomeAWordOnePlaceShowsIsBoundWhateverTheOrder(t *testing.T) {
 // (TestOutcomeCostAnUnchangedPlaceHoldingOneShortWordIsChance).
 func TestOutcomeAPieceOfAnIdAtAnUnchangedPlaceHoldingBothWordsIsChance(t *testing.T) {
 	const (
-		rec, live = "a1b2c3d4-08c8-4e5f-9a0b-c1d2e3f40516", "e5f60718-b054-4c6d-8e9f-a0b1c2d3e4f5"
+		rec, live = "a1b2c3d4-08c8-4e5f-0a0b-c1d2e3f40516", "e5f60718-b054-4c6d-0e9f-a0b1c2d3e4f5"
 		r, f      = "08c8", "b054"
 	)
 	holds := func(mock, text string) Earlier {
