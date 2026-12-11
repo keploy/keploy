@@ -158,7 +158,8 @@ func initialConPTYSize(dst *os.File) windows.Coord {
 // conptySession owns the Win32 pseudo console, its I/O pipes, and the output
 // pump for one running child launched via ExecuteCommand.
 type conptySession struct {
-	pid int
+	pid    int
+	logger *zap.Logger
 
 	hpcMu sync.Mutex
 	hPC   windows.Handle
@@ -344,6 +345,12 @@ func (s *conptySession) closeTermHandle() {
 
 func (s *conptySession) closeStdinPipe() {
 	s.stdinPipe.Cleanup()
+	if err := s.stdinPipe.Err(); err != nil && s.logger != nil {
+		s.logger.Debug("ConPTY stdin pipe write error",
+			zap.Int("pid", s.pid),
+			zap.Error(err),
+		)
+	}
 }
 
 // closeAfterExit releases the ConPTY and drains remaining child output.
@@ -413,7 +420,7 @@ func (s *conptySession) closeAfterExit() {
 // startInConPTY creates a Windows pseudo console and spawns cmd inside it via
 // startApplicationWithSpawn. It returns the live session and the bound
 // *os.Process handle for ExecuteCommand to wait on.
-func startInConPTY(cmd *exec.Cmd, kind CmdType, stdin []byte, consoleDst *os.File, teeFn func() io.Writer) (*conptySession, *os.Process, error) {
+func startInConPTY(logger *zap.Logger, cmd *exec.Cmd, kind CmdType, stdin []byte, consoleDst *os.File, teeFn func() io.Writer) (*conptySession, *os.Process, error) {
 	if err := conptyAvailable(); err != nil {
 		return nil, nil, err
 	}
@@ -434,7 +441,7 @@ func startInConPTY(cmd *exec.Cmd, kind CmdType, stdin []byte, consoleDst *os.Fil
 		if createdSess != nil {
 			return nil, errors.New("NativeProcessSpawn called more than once for the same command")
 		}
-		sess, proc, sp, err := spawnSingleConPTY(target, extraFlags, stdin, consoleDst, teeFn)
+		sess, proc, sp, err := spawnSingleConPTY(logger, target, extraFlags, stdin, consoleDst, teeFn)
 		if err != nil {
 			return nil, err
 		}
@@ -460,7 +467,7 @@ func startInConPTY(cmd *exec.Cmd, kind CmdType, stdin []byte, consoleDst *os.Fil
 	return createdSess, createdProc, nil
 }
 
-func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDst *os.File, teeFn func() io.Writer) (*conptySession, *os.Process, *SpawnedProcess, error) {
+func spawnSingleConPTY(logger *zap.Logger, cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDst *os.File, teeFn func() io.Writer) (*conptySession, *os.Process, *SpawnedProcess, error) {
 	if cmd.Err != nil {
 		return nil, nil, nil, cmd.Err
 	}
@@ -747,7 +754,14 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 	// still open so Kill() and WaitDelay fallback never need OpenProcess(pid).
 	var termHandle windows.Handle
 	currProc := windows.CurrentProcess()
-	_ = windows.DuplicateHandle(currProc, pi.Process, currProc, &termHandle, windows.PROCESS_TERMINATE, false, 0)
+	if derr := windows.DuplicateHandle(currProc, pi.Process, currProc, &termHandle, windows.PROCESS_TERMINATE, false, 0); derr != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		cleanupStdinPipes()
+		cleanupPreSpawn()
+		return nil, nil, nil, fmt.Errorf("duplicate terminate handle for process %d: %w", pi.ProcessId, derr)
+	}
 
 	// Bind a real *os.Process while pi.Process is still open so the PID cannot
 	// be reused before OpenProcess completes.
@@ -802,6 +816,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 
 	sess := &conptySession{
 		pid:        int(pi.ProcessId),
+		logger:     logger,
 		hPC:        hPC,
 		termHandle: termHandle,
 		inWrite:    inWrite,

@@ -3,6 +3,7 @@
 package utils
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -249,13 +250,26 @@ func TestConPTYPre1809ErrorNoFallback(t *testing.T) {
 
 func TestConPTYChildGetsRealConsoleHandlesAndMode(t *testing.T) {
 	dir := t.TempDir()
+	// Bound the row with a 10s context timeout so a regression that leaves
+	// stdin on CONIN$ instead of NUL fails fast instead of waiting for the
+	// suite timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stop := func(cmd *exec.Cmd) func() error {
+		return func() error {
+			if cmd.Process != nil {
+				_, _ = InterruptProcessTreeKilled(zap.NewNop(), cmd.Process.Pid, syscall.SIGINT)
+			}
+			return nil
+		}
+	}
 	res := ExecuteCommand(
-		context.Background(),
+		ctx,
 		zap.NewNop(),
 		conptyHelperCmd(t),
 		Native,
-		noOpCancel,
-		15*time.Second,
+		stop,
+		2*time.Second,
 		nil,
 		[]string{conptyHelperRoleEnv + "=console-check", conptyHelperDirEnv + "=" + dir},
 	)
@@ -266,7 +280,7 @@ func TestConPTYChildGetsRealConsoleHandlesAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("child did not confirm console mode: %v", err)
 	}
-	if !strings.HasPrefix(string(got), "ok:") {
+	if !strings.HasPrefix(string(got), "ok:") || !strings.HasSuffix(string(got), ":eof") {
 		t.Fatalf("unexpected console-mode output: %q", string(got))
 	}
 }
@@ -422,39 +436,55 @@ func TestConPTYEnterpriseStarterSeamCreateSuspendedResumeAndKill(t *testing.T) {
 
 	t.Run("suspended starter returning nil without Resume kills child with Init error", func(t *testing.T) {
 		dir := t.TempDir()
-		var leakedPID uint32
+		var leakedPID atomic.Uint32
 
 		SetNativeAppStarterWithSpawn(func(cmd *exec.Cmd, spawn NativeProcessSpawn) error {
 			sp, err := spawn(cmd, windows.CREATE_SUSPENDED)
 			if err != nil {
 				return err
 			}
-			leakedPID = sp.PID
+			leakedPID.Store(sp.PID)
 			return nil
 		})
 		t.Cleanup(func() { SetNativeAppStarterWithSpawn(nil) })
 
-		res := ExecuteCommand(
-			context.Background(),
-			zap.NewNop(),
-			conptyHelperCmd(t),
-			Native,
-			noOpCancel,
-			15*time.Second,
-			nil,
-			[]string{conptyHelperRoleEnv + "=env-marker", conptyHelperDirEnv + "=" + dir},
-		)
+		// Bound with a 10s deadline so dropping the resumed check fails fast
+		// instead of hanging until the suite timeout.
+		resCh := make(chan CmdError, 1)
+		go func() {
+			resCh <- ExecuteCommand(
+				context.Background(),
+				zap.NewNop(),
+				conptyHelperCmd(t),
+				Native,
+				noOpCancel,
+				5*time.Second,
+				nil,
+				[]string{conptyHelperRoleEnv + "=env-marker", conptyHelperDirEnv + "=" + dir},
+			)
+		}()
+
+		var res CmdError
+		select {
+		case res = <-resCh:
+		case <-time.After(10 * time.Second):
+			if pid := leakedPID.Load(); pid != 0 {
+				_ = exec.Command("taskkill", "/PID", strconv.Itoa(int(pid)), "/T", "/F").Run()
+			}
+			t.Fatal("ExecuteCommand hung on unresumed suspended starter (exceeded 10s bound)")
+		}
 		if res.Type != Init || res.Err == nil || !strings.Contains(res.Err.Error(), "Resume") {
 			t.Fatalf("expected Init error naming Resume, got type=%v err=%v", res.Type, res.Err)
 		}
-		if leakedPID == 0 {
+		pid := leakedPID.Load()
+		if pid == 0 {
 			t.Fatal("expected non-zero PID")
 		}
-		if lookupConPTY(int(leakedPID)) != nil {
-			t.Fatalf("ConPTY session leaked for unresumed PID %d", leakedPID)
+		if lookupConPTY(int(pid)) != nil {
+			t.Fatalf("ConPTY session leaked for unresumed PID %d", pid)
 		}
-		if running, _ := isWindowsProcessRunning(int(leakedPID)); running {
-			t.Fatalf("unresumed suspended process %d is still running", leakedPID)
+		if running, _ := isWindowsProcessRunning(int(pid)); running {
+			t.Fatalf("unresumed suspended process %d is still running", pid)
 		}
 	})
 
@@ -588,15 +618,59 @@ func TestConPTYOutputTeeStripsVTAndRedactsSecrets(t *testing.T) {
 	if res.Err != nil {
 		t.Fatalf("ExecuteCommand failed: %v", res.Err)
 	}
-	got := tee.String()
+	got := strings.ReplaceAll(tee.String(), "\r\n", "\n")
 	if strings.ContainsRune(got, 0x1b) {
 		t.Fatalf("persisted tee leaked ANSI escape sequences: %q", got)
 	}
 	if strings.Contains(got, "PERSISTED_SECRET") {
 		t.Fatalf("persisted tee leaked secret: %q", got)
 	}
-	if !strings.Contains(got, "hello [CUT]") || !strings.Contains(got, "DONE-ANSI") {
-		t.Fatalf("persisted tee missing expected redacted text: %q", got)
+	// Exact equality ensures clear-screen (ESC[2J) never leaves 2043
+	// trailing padding spaces or 28 trailing blank lines in the tee.
+	want := "hello [CUT]\nDONE-ANSI\n"
+	if got != want {
+		t.Fatalf("persisted tee exact mismatch (clear-screen padding leak?):\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestConPTYStdinPipeLargeBinaryCRLFControlAndUTF8(t *testing.T) {
+	dir := t.TempDir()
+	// Build > 72 KiB payload containing CRLF, bare LF, 0x03 (Ctrl+C), 0x1a
+	// (DOS EOF), and multi-byte UTF-8 to prove raw binary/compose stdin is
+	// delivered verbatim without interruption, truncation, or translation.
+	chunk := []byte("services:\r\n  app:\n    env: \"ctrl=\x03 sub=\x1a utf8=\U0001f430-\u00e9-\xd0\x9b-\u4e2d\u6587\"\r\n")
+	var payload []byte
+	for len(payload) < 72*1024 {
+		payload = append(payload, chunk...)
+	}
+
+	var tee syncTeeBuffer
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res := ExecuteCommand(
+		ctx,
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		5*time.Second,
+		payload,
+		[]string{conptyHelperRoleEnv + "=stdin-echo", conptyHelperDirEnv + "=" + dir},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand(large stdin) failed: %v", res.Err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "stdin-got"))
+	if err != nil {
+		t.Fatalf("read stdin-got: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("large stdin mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+	wantLine := fmt.Sprintf("STDIN-BYTES=%d", len(payload))
+	if !strings.Contains(tee.String(), wantLine) {
+		t.Fatalf("stdout missing %q, got %q", wantLine, tee.String())
 	}
 }
 

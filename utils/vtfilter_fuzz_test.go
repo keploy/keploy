@@ -259,7 +259,7 @@ func TestVTFilterFuzzSuiteStripAllMode(t *testing.T) {
 		"\x1b]0;title\x07\x1b]52;c;YWJj\x1b\\\x1b[6n\x1bPdcs\x1b\\\x1b_apc\x1b\\" +
 		"\x1b^private\x1b\\\x1bXstart\x1b\\\x1bc\x1b7\x1b8\x1b=\x1b>" +
 		"utf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
-	want := "OK FAIL \nutf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
+	want := "OK FAIL\nutf8:\xd0\x9b-\xc3\xa9-\xf0\x9f\x90\xb0\n"
 
 	for _, chunk := range []int{0, 1, 2, 3} {
 		got := runVTFilter(raw, false, chunk)
@@ -408,13 +408,18 @@ func TestVTFilterFuzzSuiteRedactionOrdering(t *testing.T) {
 		}
 		_ = fanW.Flush()
 
-		if fanConsole.String() != wantTTY {
-			t.Fatalf("chunk=%d conptyOutputWriter console:\ngot:  %q\nwant: %q", chunk, fanConsole.String(), wantTTY)
+		// While an active redactor cuts console output (CutsChildOutput() == true),
+		// conptyOutputWriter strips SGR before ChildOutputWriter so SGR inside a
+		// secret cannot bypass redaction.
+		if fanConsole.String() != wantStrip {
+			t.Fatalf("chunk=%d conptyOutputWriter console:\ngot:  %q\nwant: %q", chunk, fanConsole.String(), wantStrip)
 		}
 		if fanTee.String() != wantStrip {
 			t.Fatalf("chunk=%d conptyOutputWriter tee:\ngot:  %q\nwant: %q", chunk, fanTee.String(), wantStrip)
 		}
-		verifyOnlySafeSGR(t, fanConsole.String(), data)
+		if strings.ContainsRune(fanConsole.String(), 0x1b) {
+			t.Fatalf("chunk=%d conptyOutputWriter console leaked ESC while cutting: %q", chunk, fanConsole.String())
+		}
 		if strings.ContainsRune(fanTee.String(), 0x1b) {
 			t.Fatalf("chunk=%d conptyOutputWriter tee leaked ESC: %q", chunk, fanTee.String())
 		}

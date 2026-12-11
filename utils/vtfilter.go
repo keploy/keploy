@@ -20,11 +20,17 @@ const maxVTCSIBuf = 256
 // string so a malformed sequence cannot silence subsequent output forever.
 const maxVTStringDiscard = 8192
 
-// maxVTExpandedSpaces and maxVTExpandedNewlines bound cursor-movement layout
-// expansion (CUF/CUP/CUD) so pathological escape sequences cannot flood sinks.
+// Bounds on cursor-movement layout expansion (CUF/CUP/CUD) and total synthetic
+// expansion per stream so pathological escape sequences cannot flood sinks
+// while legal jumps across the 2048-column no-console ConPTY width stay intact.
 const (
-	maxVTExpandedSpaces   = 256
+	maxVTExpandedSpaces   = 2048
 	maxVTExpandedNewlines = 32
+	maxVTExpandBudget     = 4096
+	maxVTPendingBlanks    = 64
+	maxVTPendingSpaces    = maxVTExpandedSpaces
+	clearScreenBlankFill  = 16
+	clearScreenMaxRow     = 32
 )
 
 type vtState uint8
@@ -52,35 +58,47 @@ const (
 // parameter lists) are stripped, while ConPTY cursor layout moves (CUP/HVP,
 // CUF, CHA, CUD/CNL, CUU/CPL, VPA) are translated into bounded newlines and
 // spaces using a virtual cursor so blank lines, wide space runs, and live
-// status redraws (docker compose, jest, .NET, Gradle) never glue lines together.
+// status redraws (docker compose, jest, .NET, Gradle) never glue lines.
+// Same-row left cursor moves start a new line with bounded spacing rather than
+// reprinting prior line bytes so partial redraws can never synthesize secret
+// fragments or split UTF-8 runes.
 //
 // When keepSGR is false (pipe, CI log, redirected stdout, --disable-ansi, or
-// persisted tee sink), every VT escape sequence including SGR is stripped so
-// downstream readers and persisted logs see plain text with layout intact.
+// persisted tee sink), every VT escape sequence including SGR is stripped,
+// trailing space padding before line endings is trimmed, and clear-screen
+// empty-row padding is dropped so downstream readers and persisted logs see
+// clean plain text.
 type vtFilterWriter struct {
-	mu          sync.Mutex
-	dst         io.Writer
-	keepSGR     bool
-	state       vtState
-	sgrActive   bool
-	row         int
-	col         int
-	hasOutput   bool
-	lineDirty   bool
-	csiBuf      []byte
-	csiOverflow bool
-	strDiscard  int
-	out         []byte
+	mu                  sync.Mutex
+	dst                 io.Writer
+	keepSGR             bool
+	stripSGRWhenCutting bool
+	state               vtState
+	sgrActive           bool
+	row                 int
+	col                 int
+	hasOutput           bool
+	lineDirty           bool
+	afterClear          bool
+	pendingSpaces       int
+	pendingBlanks       []byte
+	pendingBlankLines   int
+	expandBudget        int
+	csiBuf              []byte
+	csiOverflow         bool
+	strDiscard          int
+	out                 []byte
 }
 
 func newVTFilterWriter(dst io.Writer, keepSGR bool) *vtFilterWriter {
 	return &vtFilterWriter{
-		dst:     dst,
-		keepSGR: keepSGR,
-		row:     1,
-		col:     1,
-		csiBuf:  make([]byte, 0, 32),
-		out:     make([]byte, 0, 256),
+		dst:          dst,
+		keepSGR:      keepSGR,
+		row:          1,
+		col:          1,
+		expandBudget: maxVTExpandBudget,
+		csiBuf:       make([]byte, 0, 32),
+		out:          make([]byte, 0, 256),
 	}
 }
 
@@ -90,6 +108,13 @@ func (f *vtFilterWriter) Write(p []byte) (int, error) {
 
 	f.out = f.out[:0]
 	for _, b := range p {
+		// Feed the chunk-boundary-invariant synthetic expansion budget.
+		if f.expandBudget < maxVTExpandBudget {
+			f.expandBudget += 2
+			if f.expandBudget > maxVTExpandBudget {
+				f.expandBudget = maxVTExpandBudget
+			}
+		}
 		f.feed(b)
 	}
 	if len(f.out) > 0 {
@@ -100,9 +125,11 @@ func (f *vtFilterWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Flush closes any open SGR attribute (when keepSGR is enabled), resets any
-// truncated incomplete escape sequence at stream end without leaking raw
-// escape bytes, and flushes the downstream writer if it implements Flush.
+// Flush closes any open SGR attribute (when keepSGR is enabled), flushes any
+// pending non-clear blank lines or spaces (dropping clear-screen trailing
+// blank-row fill on non-console sinks), resets any truncated incomplete escape
+// sequence at stream end without leaking raw escape bytes, and flushes the
+// downstream writer if it implements Flush.
 func (f *vtFilterWriter) Flush() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -112,10 +139,26 @@ func (f *vtFilterWriter) Flush() error {
 	f.csiOverflow = false
 	f.strDiscard = 0
 
-	var writeErr error
+	f.out = f.out[:0]
+	if !f.afterClear && len(f.pendingBlanks) > 0 {
+		f.out = append(f.out, f.pendingBlanks...)
+	}
+	f.pendingBlanks = f.pendingBlanks[:0]
+	f.pendingBlankLines = 0
+	if !f.keepSGR && f.pendingSpaces > 0 && !f.afterClear {
+		for i := 0; i < f.pendingSpaces; i++ {
+			f.out = append(f.out, ' ')
+		}
+	}
+	f.pendingSpaces = 0
 	if f.keepSGR && f.sgrActive {
 		f.sgrActive = false
-		_, writeErr = f.dst.Write([]byte("\x1b[0m"))
+		f.out = append(f.out, "\x1b[0m"...)
+	}
+
+	var writeErr error
+	if len(f.out) > 0 {
+		_, writeErr = f.dst.Write(f.out)
 	}
 	if fl, ok := f.dst.(interface{ Flush() error }); ok {
 		if ferr := fl.Flush(); ferr != nil && writeErr == nil {
@@ -125,7 +168,68 @@ func (f *vtFilterWriter) Flush() error {
 	return writeErr
 }
 
+func (f *vtFilterWriter) flushPendingBlanksForContent() {
+	if len(f.pendingBlanks) > 0 {
+		if f.afterClear && f.pendingBlankLines >= clearScreenBlankFill {
+			// After a full clear-screen repaint, drop ConPTY's screen-fill run
+			// of trailing blank rows before the next frame while keeping real
+			// blank-line gaps between content.
+			f.pendingBlanks = f.pendingBlanks[:0]
+			f.pendingBlankLines = 0
+			f.afterClear = false
+		} else {
+			f.out = append(f.out, f.pendingBlanks...)
+			f.pendingBlanks = f.pendingBlanks[:0]
+			f.pendingBlankLines = 0
+		}
+	}
+	if f.afterClear && f.row > clearScreenMaxRow {
+		f.afterClear = false
+	}
+}
+
+func (f *vtFilterWriter) flushPendingForContent() {
+	f.flushPendingBlanksForContent()
+	if f.pendingSpaces > 0 {
+		for i := 0; i < f.pendingSpaces; i++ {
+			f.out = append(f.out, ' ')
+		}
+		f.pendingSpaces = 0
+	}
+}
+
+func (f *vtFilterWriter) bufferNonConsoleSpaces(n int) {
+	if n <= 0 {
+		return
+	}
+	total := f.pendingSpaces + n
+	if total <= maxVTPendingSpaces {
+		f.pendingSpaces = total
+		return
+	}
+	overflow := total - maxVTPendingSpaces
+	f.flushPendingBlanksForContent()
+	for i := 0; i < overflow; i++ {
+		f.out = append(f.out, ' ')
+	}
+	f.lineDirty = true
+	f.pendingSpaces = maxVTPendingSpaces
+}
+
 func (f *vtFilterWriter) emitNewline() {
+	f.pendingSpaces = 0
+	if !f.keepSGR && f.afterClear && !f.lineDirty && f.hasOutput {
+		// Buffer blank rows only after a full clear-screen so ConPTY's
+		// trailing blank-row fill can be dropped cleanly while every blank
+		// line on normal streams is preserved without a cap.
+		f.pendingBlankLines++
+		if len(f.pendingBlanks) < maxVTPendingBlanks {
+			f.pendingBlanks = append(f.pendingBlanks, '\n')
+		}
+		f.row++
+		f.col = 1
+		return
+	}
 	if f.keepSGR && f.sgrActive {
 		f.out = append(f.out, "\x1b[0m"...)
 		f.sgrActive = false
@@ -136,12 +240,42 @@ func (f *vtFilterWriter) emitNewline() {
 	f.lineDirty = false
 }
 
+func (f *vtFilterWriter) emitSyntheticNewlines(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > maxVTExpandedNewlines {
+		n = maxVTExpandedNewlines
+	}
+	if n > f.expandBudget {
+		n = f.expandBudget
+	}
+	f.expandBudget -= n
+	for i := 0; i < n; i++ {
+		f.emitNewline()
+	}
+	return n
+}
+
 func (f *vtFilterWriter) emitSpaces(n int) {
 	if n <= 0 {
 		return
 	}
 	if n > maxVTExpandedSpaces {
 		n = maxVTExpandedSpaces
+	}
+	if n > f.expandBudget {
+		n = f.expandBudget
+	}
+	if n <= 0 {
+		return
+	}
+	f.expandBudget -= n
+	if !f.keepSGR {
+		f.bufferNonConsoleSpaces(n)
+		f.col += n
+		f.hasOutput = true
+		return
 	}
 	for i := 0; i < n; i++ {
 		f.out = append(f.out, ' ')
@@ -156,19 +290,42 @@ func (f *vtFilterWriter) emitGroundByte(b byte) {
 	case '\n':
 		f.emitNewline()
 	case '\r':
+		f.pendingSpaces = 0
+		if !f.keepSGR && f.afterClear && !f.lineDirty && f.hasOutput {
+			// Hold CR of a post-clear blank CRLF line together with its LF.
+			if len(f.pendingBlanks) < maxVTPendingBlanks {
+				f.pendingBlanks = append(f.pendingBlanks, '\r')
+			}
+			f.col = 1
+			return
+		}
 		f.out = append(f.out, '\r')
 		f.col = 1
+	case ' ':
+		if !f.keepSGR {
+			f.bufferNonConsoleSpaces(1)
+			f.col++
+			f.hasOutput = true
+			return
+		}
+		f.out = append(f.out, ' ')
+		f.col++
+		f.hasOutput = true
+		f.lineDirty = true
 	case '\t':
+		f.flushPendingForContent()
 		f.out = append(f.out, '\t')
 		f.col += 8 - ((f.col - 1) % 8)
 		f.hasOutput = true
 		f.lineDirty = true
 	case '\b':
+		f.flushPendingForContent()
 		f.out = append(f.out, '\b')
 		if f.col > 1 {
 			f.col--
 		}
 	default:
+		f.flushPendingForContent()
 		f.out = append(f.out, b)
 		f.hasOutput = true
 		f.lineDirty = true
@@ -216,12 +373,24 @@ func parseCSIParams(buf []byte) (p1, p2 int, ok bool) {
 	return p1, p2, true
 }
 
+func (f *vtFilterWriter) breakSameRowLeftMove(targetCol int) {
+	if f.emitSyntheticNewlines(1) == 0 {
+		// Expansion budget exhausted: avoid underflowing row.
+		return
+	}
+	f.row-- // Stay on the same logical row.
+	f.col = 1
+	if targetCol > 1 {
+		f.emitSpaces(targetCol - 1)
+	}
+}
+
 func (f *vtFilterWriter) handleCSI(final byte) {
 	if f.csiOverflow {
 		return
 	}
 	if final == 'm' {
-		if f.keepSGR {
+		if f.keepSGR && (!f.stripSGRWhenCutting || !keployLog.CutsChildOutput()) {
 			if leaves, alike := readSafeSGR(f.csiBuf, f.sgrActive); alike {
 				f.out = append(f.out, 0x1b, '[')
 				f.out = append(f.out, f.csiBuf...)
@@ -239,6 +408,14 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 	}
 
 	switch final {
+	case 'J': // ED: full screen clear (2 or 3).
+		if p1 == 2 || p1 == 3 {
+			f.pendingBlanks = f.pendingBlanks[:0]
+			f.pendingBlankLines = 0
+			f.pendingSpaces = 0
+			f.afterClear = true
+		}
+
 	case 'H', 'f': // CUP / HVP: move cursor to 1-based (row, col).
 		targetRow := p1
 		if targetRow <= 0 {
@@ -255,13 +432,7 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 		}
 		switch {
 		case targetRow > f.row:
-			delta := targetRow - f.row
-			if delta > maxVTExpandedNewlines {
-				delta = maxVTExpandedNewlines
-			}
-			for i := 0; i < delta; i++ {
-				f.emitNewline()
-			}
+			f.emitSyntheticNewlines(targetRow - f.row)
 			f.row = targetRow
 			if targetCol > 1 {
 				f.emitSpaces(targetCol - 1)
@@ -269,7 +440,7 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 		case targetRow < f.row:
 			// Redraw jumping up: break current dirty line so frames never glue.
 			if f.lineDirty {
-				f.emitNewline()
+				f.emitSyntheticNewlines(1)
 			}
 			f.row = targetRow
 			f.col = 1
@@ -280,12 +451,7 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 			if targetCol > f.col {
 				f.emitSpaces(targetCol - f.col)
 			} else if targetCol < f.col && f.lineDirty {
-				f.emitNewline()
-				f.row = targetRow
-				f.col = 1
-				if targetCol > 1 {
-					f.emitSpaces(targetCol - 1)
-				}
+				f.breakSameRowLeftMove(targetCol)
 			}
 		}
 
@@ -299,17 +465,11 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 			return
 		}
 		if targetRow > f.row {
-			delta := targetRow - f.row
-			if delta > maxVTExpandedNewlines {
-				delta = maxVTExpandedNewlines
-			}
-			for i := 0; i < delta; i++ {
-				f.emitNewline()
-			}
+			f.emitSyntheticNewlines(targetRow - f.row)
 			f.row = targetRow
 		} else if targetRow < f.row {
 			if f.lineDirty {
-				f.emitNewline()
+				f.emitSyntheticNewlines(1)
 			}
 			f.row = targetRow
 			f.col = 1
@@ -334,11 +494,7 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 		if targetCol > f.col {
 			f.emitSpaces(targetCol - f.col)
 		} else if targetCol < f.col && f.lineDirty {
-			f.emitNewline()
-			f.row--
-			if targetCol > 1 {
-				f.emitSpaces(targetCol - 1)
-			}
+			f.breakSameRowLeftMove(targetCol)
 		}
 
 	case 'B', 'E': // CUD / CNL: cursor down N rows.
@@ -353,12 +509,7 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 			}
 			return
 		}
-		if n > maxVTExpandedNewlines {
-			n = maxVTExpandedNewlines
-		}
-		for i := 0; i < n; i++ {
-			f.emitNewline()
-		}
+		f.emitSyntheticNewlines(n)
 
 	case 'A', 'F': // CUU / CPL: cursor up N rows (status-line redraw).
 		n := p1
@@ -366,8 +517,9 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 			n = 1
 		}
 		if f.lineDirty {
-			f.emitNewline()
-			f.row--
+			if f.emitSyntheticNewlines(1) > 0 {
+				f.row--
+			}
 		}
 		f.row -= n
 		if f.row < 1 {
@@ -582,14 +734,17 @@ func readSafeSGR(params []byte, on bool) (leaves, alike bool) {
 // conptyOutputWriter fans out filtered ConPTY bytes through secret redaction
 // before any sink receives them, and applies a post-redaction VT filter before
 // writing to each sink:
-//   - console: vtFilterWriter(keepSGR=consoleKeepSGR) -> NewChildOutputWriter -> vtFilterWriter(keepSGR=consoleKeepSGR) -> consoleDst
+//   - console: vtFilterWriter(keepSGR=consoleKeepSGR, stripSGRWhenCutting=consoleKeepSGR) -> NewChildOutputWriter -> vtFilterWriter(keepSGR=consoleKeepSGR) -> consoleDst
 //   - tee (when non-nil): vtFilterWriter(keepSGR=false) -> NewPersistedChildOutputWriter -> vtFilterWriter(keepSGR=false) -> teeDst
 //
-// Pre-redaction filtering ensures ConPTY control escapes cannot split a secret
-// token across redaction boundaries; post-redaction filtering ensures a
-// format-preserving redactor that maps letters to letters cannot turn a safe
-// SGR sequence (e.g. "\x1b[32m") into a destructive CSI sequence (e.g.
-// "\x1b[32J" or "\x1b[6n") before it reaches consoleDst.
+// Pre-redaction filtering strips ConPTY control escapes so they cannot split a
+// secret token across redaction boundaries. When an active redactor cuts console
+// output (keployLog.CutsChildOutput() == true), stage 1 also strips SGR so SGR
+// escapes inside a secret cannot bypass redaction, while reusing
+// ChildOutputWriter directly for immediate prompt streaming and 64 KiB boundary
+// holding. When nothing cuts console output (the default on interactive TTYs),
+// safe SGR colours pass through untouched. Post-redaction filtering ensures a
+// redactor cannot leave destructive CSI sequences before bytes reach consoleDst.
 type conptyOutputWriter struct {
 	console     *vtFilterWriter
 	consolePost *vtFilterWriter
@@ -603,8 +758,10 @@ func newConPTYOutputWriter(consoleDst io.Writer, teeDst io.Writer, consoleKeepSG
 	}
 	consolePost := newVTFilterWriter(dropErrors{consoleDst}, consoleKeepSGR)
 	consoleRedacted := keployLog.NewChildOutputWriter(consolePost)
+	console := newVTFilterWriter(consoleRedacted, consoleKeepSGR)
+	console.stripSGRWhenCutting = consoleKeepSGR
 	w := &conptyOutputWriter{
-		console:     newVTFilterWriter(consoleRedacted, consoleKeepSGR),
+		console:     console,
 		consolePost: consolePost,
 	}
 	if teeDst != nil {
