@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -73,8 +74,21 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 		return CmdError{Type: Init, Err: err}
 	}
 
-	// Watch ctx.Done() and invoke cmd.Cancel (matching exec.Cmd.Start).
-	waitDone := make(chan struct{})
+	type waitResult struct {
+		ps  *os.ProcessState
+		err error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		ps, werr := osProc.Wait()
+		// Signal session exit BEFORE waking the cancel watcher so an in-flight
+		// stopWindowsProcessTree waiting on <-sess.exited wakes immediately.
+		sess.markExited()
+		waitCh <- waitResult{ps: ps, err: werr}
+	}()
+
+	// Watch ctx.Done() and invoke cmd.Cancel, honouring waitDelay if the
+	// cancel callback does not terminate the process tree.
 	cancelDone := make(chan struct{})
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
@@ -84,27 +98,33 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 				if cmd.Cancel != nil {
 					_ = cmd.Cancel()
 				}
-			case <-waitDone:
+				if waitDelay > 0 && !sess.hasExited() {
+					t := time.NewTimer(waitDelay)
+					defer t.Stop()
+					select {
+					case <-sess.exited:
+					case <-t.C:
+						_ = exec.Command("taskkill", "/PID", strconv.Itoa(sess.pid), "/T", "/F").Run()
+						_ = sess.forceTerminate()
+					}
+				}
+			case <-sess.exited:
 			}
 		}()
 	} else {
 		close(cancelDone)
 	}
 
-	ps, waitErr := osProc.Wait()
-	close(waitDone)
-	// Signal session exit BEFORE waiting on cancelDone so an in-flight
-	// stopWindowsProcessTree waiting on <-sess.exited wakes immediately.
-	sess.markExited()
+	res := <-waitCh
 	<-cancelDone
 	// ClosePseudoConsole ONLY after process exit, flushing final output.
 	sess.closeAfterExit()
 
-	if waitErr != nil {
-		return CmdError{Type: Runtime, Err: waitErr}
+	if res.err != nil {
+		return CmdError{Type: Runtime, Err: res.err}
 	}
-	if ps != nil && !ps.Success() {
-		return CmdError{Type: Runtime, Err: &exec.ExitError{ProcessState: ps}}
+	if res.ps != nil && !res.ps.Success() {
+		return CmdError{Type: Runtime, Err: &exec.ExitError{ProcessState: res.ps}}
 	}
 	return CmdError{}
 }

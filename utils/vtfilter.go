@@ -20,6 +20,13 @@ const maxVTCSIBuf = 256
 // string so a malformed sequence cannot silence subsequent output forever.
 const maxVTStringDiscard = 8192
 
+// maxVTExpandedSpaces and maxVTExpandedNewlines bound cursor-movement layout
+// expansion (CUF/CUP/CUD) so pathological escape sequences cannot flood sinks.
+const (
+	maxVTExpandedSpaces   = 256
+	maxVTExpandedNewlines = 32
+)
+
 type vtState uint8
 
 const (
@@ -40,19 +47,26 @@ const (
 // SGR colour/style sequences (CSI ... m validated by readSafeSGR) are
 // preserved and an open SGR attribute is automatically closed with "\x1b[0m"
 // before '\n' and on Flush so child colours cannot bleed into Keploy's own
-// terminal lines. All destructive sequences (screen clear, cursor movement,
-// hide/show cursor, OSC title/hyperlinks, DCS/SOS/PM/APC, DSR, SGR 11/12/58,
-// oversized parameter lists) are stripped.
+// terminal lines. Destructive control sequences (screen clear, hide/show
+// cursor, OSC title/hyperlinks, DCS/SOS/PM/APC, DSR, SGR 11/12/58, oversized
+// parameter lists) are stripped, while ConPTY cursor layout moves (CUP/HVP,
+// CUF, CHA, CUD/CNL, CUU/CPL, VPA) are translated into bounded newlines and
+// spaces using a virtual cursor so blank lines, wide space runs, and live
+// status redraws (docker compose, jest, .NET, Gradle) never glue lines together.
 //
 // When keepSGR is false (pipe, CI log, redirected stdout, --disable-ansi, or
 // persisted tee sink), every VT escape sequence including SGR is stripped so
-// downstream readers and persisted logs see plain text.
+// downstream readers and persisted logs see plain text with layout intact.
 type vtFilterWriter struct {
 	mu          sync.Mutex
 	dst         io.Writer
 	keepSGR     bool
 	state       vtState
 	sgrActive   bool
+	row         int
+	col         int
+	hasOutput   bool
+	lineDirty   bool
 	csiBuf      []byte
 	csiOverflow bool
 	strDiscard  int
@@ -63,6 +77,8 @@ func newVTFilterWriter(dst io.Writer, keepSGR bool) *vtFilterWriter {
 	return &vtFilterWriter{
 		dst:     dst,
 		keepSGR: keepSGR,
+		row:     1,
+		col:     1,
 		csiBuf:  make([]byte, 0, 32),
 		out:     make([]byte, 0, 256),
 	}
@@ -109,12 +125,256 @@ func (f *vtFilterWriter) Flush() error {
 	return writeErr
 }
 
-func (f *vtFilterWriter) emitGroundByte(b byte) {
-	if b == '\n' && f.keepSGR && f.sgrActive {
+func (f *vtFilterWriter) emitNewline() {
+	if f.keepSGR && f.sgrActive {
 		f.out = append(f.out, "\x1b[0m"...)
 		f.sgrActive = false
 	}
-	f.out = append(f.out, b)
+	f.out = append(f.out, '\n')
+	f.row++
+	f.col = 1
+	f.lineDirty = false
+}
+
+func (f *vtFilterWriter) emitSpaces(n int) {
+	if n <= 0 {
+		return
+	}
+	if n > maxVTExpandedSpaces {
+		n = maxVTExpandedSpaces
+	}
+	for i := 0; i < n; i++ {
+		f.out = append(f.out, ' ')
+	}
+	f.col += n
+	f.hasOutput = true
+	f.lineDirty = true
+}
+
+func (f *vtFilterWriter) emitGroundByte(b byte) {
+	switch b {
+	case '\n':
+		f.emitNewline()
+	case '\r':
+		f.out = append(f.out, '\r')
+		f.col = 1
+	case '\t':
+		f.out = append(f.out, '\t')
+		f.col += 8 - ((f.col - 1) % 8)
+		f.hasOutput = true
+		f.lineDirty = true
+	case '\b':
+		f.out = append(f.out, '\b')
+		if f.col > 1 {
+			f.col--
+		}
+	default:
+		f.out = append(f.out, b)
+		f.hasOutput = true
+		f.lineDirty = true
+		// Do not advance column on UTF-8 continuation bytes (10xxxxxx).
+		if b&0xc0 != 0x80 {
+			f.col++
+		}
+	}
+}
+
+// parseCSIParams parses standard non-private CSI decimal parameters (digits
+// and ';' only). Returns ok=false if any private marker (?, >, <, =),
+// intermediate byte, or non-digit appears.
+func parseCSIParams(buf []byte) (p1, p2 int, ok bool) {
+	if len(buf) == 0 {
+		return 0, 0, true
+	}
+	idx := 0
+	val := 0
+	for _, c := range buf {
+		switch {
+		case c >= '0' && c <= '9':
+			if val < 100000 {
+				val = val*10 + int(c-'0')
+			}
+		case c == ';':
+			switch idx {
+			case 0:
+				p1 = val
+			case 1:
+				p2 = val
+			}
+			idx++
+			val = 0
+		default:
+			return 0, 0, false
+		}
+	}
+	switch idx {
+	case 0:
+		p1 = val
+	case 1:
+		p2 = val
+	}
+	return p1, p2, true
+}
+
+func (f *vtFilterWriter) handleCSI(final byte) {
+	if f.csiOverflow {
+		return
+	}
+	if final == 'm' {
+		if f.keepSGR {
+			if leaves, alike := readSafeSGR(f.csiBuf, f.sgrActive); alike {
+				f.out = append(f.out, 0x1b, '[')
+				f.out = append(f.out, f.csiBuf...)
+				f.out = append(f.out, 'm')
+				f.sgrActive = leaves
+			}
+		}
+		return
+	}
+
+	p1, p2, ok := parseCSIParams(f.csiBuf)
+	if !ok {
+		// Private-mode CSI (e.g. ?25l, ?25h, ?9001h, ?1004h) or intermediate CSI: strip.
+		return
+	}
+
+	switch final {
+	case 'H', 'f': // CUP / HVP: move cursor to 1-based (row, col).
+		targetRow := p1
+		if targetRow <= 0 {
+			targetRow = 1
+		}
+		targetCol := p2
+		if targetCol <= 0 {
+			targetCol = 1
+		}
+		if !f.hasOutput {
+			f.row = targetRow
+			f.col = targetCol
+			return
+		}
+		switch {
+		case targetRow > f.row:
+			delta := targetRow - f.row
+			if delta > maxVTExpandedNewlines {
+				delta = maxVTExpandedNewlines
+			}
+			for i := 0; i < delta; i++ {
+				f.emitNewline()
+			}
+			f.row = targetRow
+			if targetCol > 1 {
+				f.emitSpaces(targetCol - 1)
+			}
+		case targetRow < f.row:
+			// Redraw jumping up: break current dirty line so frames never glue.
+			if f.lineDirty {
+				f.emitNewline()
+			}
+			f.row = targetRow
+			f.col = 1
+			if targetCol > 1 {
+				f.emitSpaces(targetCol - 1)
+			}
+		default: // Same row.
+			if targetCol > f.col {
+				f.emitSpaces(targetCol - f.col)
+			} else if targetCol < f.col && f.lineDirty {
+				f.emitNewline()
+				f.row = targetRow
+				f.col = 1
+				if targetCol > 1 {
+					f.emitSpaces(targetCol - 1)
+				}
+			}
+		}
+
+	case 'd': // VPA: move cursor to 1-based row.
+		targetRow := p1
+		if targetRow <= 0 {
+			targetRow = 1
+		}
+		if !f.hasOutput {
+			f.row = targetRow
+			return
+		}
+		if targetRow > f.row {
+			delta := targetRow - f.row
+			if delta > maxVTExpandedNewlines {
+				delta = maxVTExpandedNewlines
+			}
+			for i := 0; i < delta; i++ {
+				f.emitNewline()
+			}
+			f.row = targetRow
+		} else if targetRow < f.row {
+			if f.lineDirty {
+				f.emitNewline()
+			}
+			f.row = targetRow
+			f.col = 1
+		}
+
+	case 'C': // CUF: cursor forward N columns (ConPTY space-run optimization).
+		n := p1
+		if n <= 0 {
+			n = 1
+		}
+		f.emitSpaces(n)
+
+	case 'G': // CHA: cursor horizontal absolute column (1-based).
+		targetCol := p1
+		if targetCol <= 0 {
+			targetCol = 1
+		}
+		if !f.hasOutput {
+			f.col = targetCol
+			return
+		}
+		if targetCol > f.col {
+			f.emitSpaces(targetCol - f.col)
+		} else if targetCol < f.col && f.lineDirty {
+			f.emitNewline()
+			f.row--
+			if targetCol > 1 {
+				f.emitSpaces(targetCol - 1)
+			}
+		}
+
+	case 'B', 'E': // CUD / CNL: cursor down N rows.
+		n := p1
+		if n <= 0 {
+			n = 1
+		}
+		if !f.hasOutput {
+			f.row += n
+			if final == 'E' {
+				f.col = 1
+			}
+			return
+		}
+		if n > maxVTExpandedNewlines {
+			n = maxVTExpandedNewlines
+		}
+		for i := 0; i < n; i++ {
+			f.emitNewline()
+		}
+
+	case 'A', 'F': // CUU / CPL: cursor up N rows (status-line redraw).
+		n := p1
+		if n <= 0 {
+			n = 1
+		}
+		if f.lineDirty {
+			f.emitNewline()
+			f.row--
+		}
+		f.row -= n
+		if f.row < 1 {
+			f.row = 1
+		}
+		f.col = 1
+	}
 }
 
 func (f *vtFilterWriter) feed(b byte) {
@@ -177,14 +437,7 @@ func (f *vtFilterWriter) feed(b byte) {
 				f.csiOverflow = true
 			}
 		case b >= 0x40 && b <= 0x7e:
-			if b == 'm' && f.keepSGR && !f.csiOverflow {
-				if leaves, alike := readSafeSGR(f.csiBuf, f.sgrActive); alike {
-					f.out = append(f.out, 0x1b, '[')
-					f.out = append(f.out, f.csiBuf...)
-					f.out = append(f.out, 'm')
-					f.sgrActive = leaves
-				}
-			}
+			f.handleCSI(b)
 			f.csiBuf = f.csiBuf[:0]
 			f.csiOverflow = false
 			f.state = vtStateGround

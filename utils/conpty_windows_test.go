@@ -49,7 +49,14 @@ func TestConPTYHelper(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "GetConsoleMode failed: %v\n", err)
 			os.Exit(12)
 		}
-		_ = os.WriteFile(filepath.Join(dir, "console-mode"), []byte(fmt.Sprintf("ok:%d", mode)), 0o600)
+		// Stdin must be NUL (immediate EOF) when no explicit stdin bytes were
+		// passed, so interactive prompts (input(), npx) never hang forever.
+		inBytes, inErr := io.ReadAll(os.Stdin)
+		if inErr != nil || len(inBytes) != 0 {
+			fmt.Fprintf(os.Stderr, "expected EOF on NUL stdin: len=%d err=%v\n", len(inBytes), inErr)
+			os.Exit(13)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "console-mode"), []byte(fmt.Sprintf("ok:%d:eof", mode)), 0o600)
 		os.Exit(0)
 
 	case "parent-ignore-ctrlc":
@@ -192,6 +199,18 @@ func TestConPTYHelper(t *testing.T) {
 			os.Exit(67)
 		}
 		_ = os.WriteFile(filepath.Join(dir, "vt-ok"), []byte("ok"), 0o600)
+		os.Exit(0)
+
+	case "redraw-fidelity":
+		fmt.Print("a\n\nb\n")
+		fmt.Print("x          y\n")
+		fmt.Print(strings.Repeat("W", 300) + "\n")
+		fmt.Print("status1\n\x1b[1A\x1b[2Kstatus2\n")
+		os.Exit(0)
+
+	case "sleep-forever":
+		_ = os.WriteFile(filepath.Join(dir, "ready"), []byte("1"), 0o600)
+		time.Sleep(5 * time.Minute)
 		os.Exit(0)
 
 	default:
@@ -398,6 +417,44 @@ func TestConPTYEnterpriseStarterSeamCreateSuspendedResumeAndKill(t *testing.T) {
 		}
 		if running, _ := isWindowsProcessRunning(int(killedPID)); running {
 			t.Fatalf("killed suspended process %d is still running", killedPID)
+		}
+	})
+
+	t.Run("suspended starter returning nil without Resume kills child with Init error", func(t *testing.T) {
+		dir := t.TempDir()
+		var leakedPID uint32
+
+		SetNativeAppStarterWithSpawn(func(cmd *exec.Cmd, spawn NativeProcessSpawn) error {
+			sp, err := spawn(cmd, windows.CREATE_SUSPENDED)
+			if err != nil {
+				return err
+			}
+			leakedPID = sp.PID
+			return nil
+		})
+		t.Cleanup(func() { SetNativeAppStarterWithSpawn(nil) })
+
+		res := ExecuteCommand(
+			context.Background(),
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			noOpCancel,
+			15*time.Second,
+			nil,
+			[]string{conptyHelperRoleEnv + "=env-marker", conptyHelperDirEnv + "=" + dir},
+		)
+		if res.Type != Init || res.Err == nil || !strings.Contains(res.Err.Error(), "Resume") {
+			t.Fatalf("expected Init error naming Resume, got type=%v err=%v", res.Type, res.Err)
+		}
+		if leakedPID == 0 {
+			t.Fatal("expected non-zero PID")
+		}
+		if lookupConPTY(int(leakedPID)) != nil {
+			t.Fatalf("ConPTY session leaked for unresumed PID %d", leakedPID)
+		}
+		if running, _ := isWindowsProcessRunning(int(leakedPID)); running {
+			t.Fatalf("unresumed suspended process %d is still running", leakedPID)
 		}
 	})
 
@@ -632,6 +689,24 @@ func TestConPTYExitErrorPreservesExitCode(t *testing.T) {
 }
 
 func TestConPTYLiveResize(t *testing.T) {
+	// Drive the actual startResizeWatcher polling loop by hooking
+	// consoleWindowSizeFn and resizePollInterval so a mutant that skips
+	// starting the watcher fails immediately.
+	var resized atomic.Bool
+	origSizeFn := consoleWindowSizeFn
+	origInterval := resizePollInterval
+	consoleWindowSizeFn = func(_ *os.File) (windows.Coord, bool) {
+		if resized.Load() {
+			return windows.Coord{X: 100, Y: 40}, true
+		}
+		return windows.Coord{X: 80, Y: 25}, true
+	}
+	resizePollInterval = 25 * time.Millisecond
+	t.Cleanup(func() {
+		consoleWindowSizeFn = origSizeFn
+		resizePollInterval = origInterval
+	})
+
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -675,9 +750,9 @@ func TestConPTYLiveResize(t *testing.T) {
 	if sess == nil {
 		t.Fatalf("expected active ConPTY session for pid %d", ppid)
 	}
-	if err := sess.resize(windows.Coord{X: 100, Y: 40}); err != nil {
-		t.Fatalf("sess.resize(100, 40) failed: %v", err)
-	}
+	// Trigger the resize in the hooked console size; startResizeWatcher must
+	// pick it up on its poll tick and call ResizePseudoConsole(hPC, 100x40).
+	resized.Store(true)
 
 	select {
 	case res := <-ended:
@@ -686,7 +761,7 @@ func TestConPTYLiveResize(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		cancel()
-		t.Fatal("wait-resize child did not observe resized window")
+		t.Fatal("wait-resize child did not observe resized window from watcher")
 	}
 
 	got, err := os.ReadFile(filepath.Join(dir, "resized"))
@@ -699,6 +774,404 @@ func TestConPTYLiveResize(t *testing.T) {
 	// Resize after close must be a safe no-op.
 	if err := sess.resize(windows.Coord{X: 80, Y: 25}); err != nil {
 		t.Fatalf("resize after close returned error: %v", err)
+	}
+}
+
+func TestConPTYBatchWrapperStopsCleanlyUnder3s(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := stopRowExe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bat := filepath.Join(dir, "wrap.cmd")
+	script := fmt.Sprintf("@echo off\r\n%s -test.run=TestWindowsStopRowHelper$\r\n", exe)
+	if err := os.WriteFile(bat, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	said := make(chan stopRowOutcome, 1)
+	ended := make(chan CmdError, 1)
+	stop := func(cmd *exec.Cmd) func() error {
+		return func() error {
+			killed, serr := InterruptProcessTreeKilled(zap.NewNop(), cmd.Process.Pid, syscall.SIGINT)
+			o := stopRowOutcome{Killed: killed}
+			if serr != nil {
+				o.StopErr = serr.Error()
+			}
+			said <- o
+			return serr
+		}
+	}
+
+	go func() {
+		ended <- ExecuteCommand(
+			ctx,
+			zap.NewNop(),
+			bat,
+			Native,
+			stop,
+			30*time.Second,
+			nil,
+			[]string{stopRowRoleEnv + "=app", stopRowDirEnv + "=" + dir},
+		)
+	}()
+
+	readyDeadline := time.Now().Add(30 * time.Second)
+	for {
+		if b, rerr := os.ReadFile(filepath.Join(dir, "ready")); rerr == nil && len(b) > 0 {
+			break
+		}
+		select {
+		case res := <-ended:
+			t.Fatalf("wrap.cmd exited before stop: %v", res.Err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(readyDeadline) {
+			cancel()
+			t.Fatal("wrap.cmd app never became ready")
+		}
+	}
+
+	stopStart := time.Now()
+	cancel()
+	var out stopRowOutcome
+	select {
+	case out = <-said:
+	case <-time.After(30 * time.Second):
+		t.Fatal("wrap.cmd stop timed out")
+	}
+	select {
+	case <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatal("wrap.cmd ExecuteCommand did not return after stop")
+	}
+	elapsed := time.Since(stopStart)
+
+	if out.StopErr != "" || out.Killed != "" {
+		t.Fatalf("wrap.cmd stop had to kill or errored: killed=%q err=%q elapsed=%s", out.Killed, out.StopErr, elapsed)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("wrap.cmd stop took %s, want < 3s (hung on Terminate batch job prompt?)", elapsed)
+	}
+	gotApp, err := os.ReadFile(filepath.Join(dir, "app"))
+	if err != nil || string(gotApp) != "interrupted" {
+		t.Fatalf("wrap.cmd child app marker = %q (err=%v), want interrupted", string(gotApp), err)
+	}
+}
+
+func TestConPTYNpmWrappersStopCleanly(t *testing.T) {
+	if _, err := exec.LookPath("npm"); err != nil {
+		t.Skip("npm not installed in PATH")
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed in PATH")
+	}
+
+	for _, scriptName := range []string{"start", "test"} {
+		t.Run("npm "+scriptName, func(t *testing.T) {
+			dir := t.TempDir()
+			pkgJSON := `{"name":"conpty-npm-test","version":"1.0.0","scripts":{"start":"node app.js","test":"node app.js"}}`
+			appJS := `const fs = require('fs');
+fs.writeFileSync('ready', String(process.pid));
+process.on('SIGINT', () => {
+  fs.writeFileSync('stopped', 'interrupted');
+  process.exit(0);
+});
+setInterval(() => {}, 1000);
+`
+			if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte(appJS), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			said := make(chan stopRowOutcome, 1)
+			ended := make(chan CmdError, 1)
+			stop := func(cmd *exec.Cmd) func() error {
+				return func() error {
+					killed, serr := InterruptProcessTreeKilled(zap.NewNop(), cmd.Process.Pid, syscall.SIGINT)
+					o := stopRowOutcome{Killed: killed}
+					if serr != nil {
+						o.StopErr = serr.Error()
+					}
+					said <- o
+					return serr
+				}
+			}
+
+			userCmd := fmt.Sprintf(`cd /d "%s" && npm %s`, dir, scriptName)
+			go func() {
+				ended <- ExecuteCommand(ctx, zap.NewNop(), userCmd, Native, stop, 30*time.Second, nil, nil)
+			}()
+
+			readyDeadline := time.Now().Add(30 * time.Second)
+			for {
+				if _, rerr := os.Stat(filepath.Join(dir, "ready")); rerr == nil {
+					break
+				}
+				select {
+				case res := <-ended:
+					t.Fatalf("npm %s exited before ready: %v", scriptName, res.Err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				if time.Now().After(readyDeadline) {
+					cancel()
+					t.Fatalf("npm %s never became ready", scriptName)
+				}
+			}
+
+			stopStart := time.Now()
+			cancel()
+			var out stopRowOutcome
+			select {
+			case out = <-said:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("npm %s stop timed out", scriptName)
+			}
+			select {
+			case <-ended:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("npm %s ExecuteCommand did not return after stop", scriptName)
+			}
+			elapsed := time.Since(stopStart)
+
+			if out.StopErr != "" || out.Killed != "" {
+				t.Fatalf("npm %s stop had to kill or errored: killed=%q err=%q elapsed=%s", scriptName, out.Killed, out.StopErr, elapsed)
+			}
+			if elapsed >= 3*time.Second {
+				t.Fatalf("npm %s stop took %s, want < 3s", scriptName, elapsed)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "stopped"))
+			if err != nil || string(got) != "interrupted" {
+				t.Fatalf("npm %s node app marker = %q (err=%v), want interrupted", scriptName, string(got), err)
+			}
+		})
+	}
+}
+
+func TestConPTYMvnwWrapperStopsCleanly(t *testing.T) {
+	dir := t.TempDir()
+	mvnw := filepath.Join(dir, "mvnw.cmd")
+
+	var wantMarker string
+	var markerFile string
+	var tee syncTeeBuffer
+
+	javacPath, javacErr := exec.LookPath("javac")
+	javaPath, javaErr := exec.LookPath("java")
+	if javacErr != nil || javaErr != nil {
+		if jh := os.Getenv("JAVA_HOME"); jh != "" {
+			jc := filepath.Join(jh, "bin", "javac.exe")
+			jv := filepath.Join(jh, "bin", "java.exe")
+			if _, err1 := os.Stat(jc); err1 == nil {
+				if _, err2 := os.Stat(jv); err2 == nil {
+					javacPath, javaPath = jc, jv
+					javacErr, javaErr = nil, nil
+				}
+			}
+		}
+	}
+
+	var extraEnv []string
+	if javacErr == nil && javaErr == nil {
+		// Real JVM launched through a Maven-Wrapper-style @setlocal/call mvnw.cmd.
+		src := `import java.nio.file.*;
+public class MvnwApp {
+  public static void main(String[] args) throws Exception {
+    Path dir = Paths.get(args[0]);
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+      try { Files.write(dir.resolve("stopped"), "java-shutdown-hook".getBytes()); } catch (Exception ignored) {}
+    }));
+    Files.write(dir.resolve("ready"), "1".getBytes());
+    System.out.println("MVNW_JAVA_READY");
+    System.out.flush();
+    Thread.sleep(180000);
+  }
+}
+`
+		srcPath := filepath.Join(dir, "MvnwApp.java")
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(javacPath, srcPath).CombinedOutput(); err != nil {
+			t.Fatalf("javac failed: %v\n%s", err, string(out))
+		}
+		script := fmt.Sprintf("@echo off\r\n@setlocal\r\ncall :run\r\nexit /b %%ERRORLEVEL%%\r\n:run\r\n\"%s\" -cp \"%s\" MvnwApp \"%s\"\r\nexit /b %%ERRORLEVEL%%\r\n", javaPath, dir, dir)
+		if err := os.WriteFile(mvnw, []byte(script), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markerFile = filepath.Join(dir, "stopped")
+		wantMarker = "java-shutdown-hook"
+		t.Logf("testing real mvnw.cmd + JVM (%s)", javaPath)
+	} else {
+		exe, err := stopRowExe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := fmt.Sprintf("@echo off\r\n@setlocal\r\ncall :run\r\nexit /b %%ERRORLEVEL%%\r\n:run\r\n%s -test.run=TestWindowsStopRowHelper$\r\nexit /b %%ERRORLEVEL%%\r\n", exe)
+		if err := os.WriteFile(mvnw, []byte(script), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markerFile = filepath.Join(dir, "app")
+		wantMarker = "interrupted"
+		extraEnv = []string{stopRowRoleEnv + "=app", stopRowDirEnv + "=" + dir}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	said := make(chan stopRowOutcome, 1)
+	ended := make(chan CmdError, 1)
+	stop := func(cmd *exec.Cmd) func() error {
+		return func() error {
+			killed, serr := InterruptProcessTreeKilled(zap.NewNop(), cmd.Process.Pid, syscall.SIGINT)
+			o := stopRowOutcome{Killed: killed}
+			if serr != nil {
+				o.StopErr = serr.Error()
+			}
+			said <- o
+			return serr
+		}
+	}
+
+	go func() {
+		ended <- ExecuteCommand(
+			ctx,
+			zap.NewNop(),
+			mvnw,
+			Native,
+			stop,
+			30*time.Second,
+			nil,
+			extraEnv,
+			WithOutputTee(func() io.Writer { return &tee }),
+		)
+	}()
+
+	readyDeadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, rerr := os.Stat(filepath.Join(dir, "ready")); rerr == nil {
+			break
+		}
+		select {
+		case res := <-ended:
+			t.Fatalf("mvnw.cmd exited before ready: %v\noutput:\n%s", res.Err, tee.String())
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(readyDeadline) {
+			cancel()
+			t.Fatalf("mvnw.cmd never became ready\noutput:\n%s", tee.String())
+		}
+	}
+
+	stopStart := time.Now()
+	cancel()
+	var out stopRowOutcome
+	select {
+	case out = <-said:
+	case <-time.After(30 * time.Second):
+		t.Fatal("mvnw.cmd stop timed out")
+	}
+	select {
+	case <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatal("mvnw.cmd ExecuteCommand did not return after stop")
+	}
+	elapsed := time.Since(stopStart)
+
+	if out.StopErr != "" || out.Killed != "" {
+		t.Fatalf("mvnw.cmd stop had to kill or errored: killed=%q err=%q elapsed=%s", out.Killed, out.StopErr, elapsed)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("mvnw.cmd stop took %s, want < 3s", elapsed)
+	}
+	if strings.Contains(tee.String(), "Full thread dump") {
+		t.Fatalf("mvnw.cmd JVM printed a thread dump (CTRL_BREAK instead of CTRL_C):\n%s", tee.String())
+	}
+	got, err := os.ReadFile(markerFile)
+	if err != nil || string(got) != wantMarker {
+		t.Fatalf("mvnw.cmd shutdown marker = %q (err=%v), want %q", string(got), err, wantMarker)
+	}
+}
+
+func TestConPTYOutputFidelityRedrawsBlankLinesWideLineSpaces(t *testing.T) {
+	var tee syncTeeBuffer
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=redraw-fidelity"},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand failed: %v", res.Err)
+	}
+	// Normalize CRLF -> LF for exact line-by-line comparison.
+	got := strings.ReplaceAll(tee.String(), "\r\n", "\n")
+	if strings.ContainsRune(got, 0x1b) {
+		t.Fatalf("tee leaked ESC: %q", got)
+	}
+	want := "a\n\nb\nx          y\n" + strings.Repeat("W", 300) + "\nstatus2\n"
+	if got != want {
+		t.Fatalf("ConPTY redraw/layout fidelity mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestConPTYWaitDelayForceKillsAfterCancel(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ended := make(chan CmdError, 1)
+	go func() {
+		ended <- ExecuteCommand(
+			ctx,
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			noOpCancel, // Deliberately does NOT stop the process.
+			300*time.Millisecond,
+			nil,
+			[]string{conptyHelperRoleEnv + "=sleep-forever", conptyHelperDirEnv + "=" + dir},
+		)
+	}()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		select {
+		case res := <-ended:
+			t.Fatalf("sleep-forever exited prematurely: %v", res.Err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("sleep-forever never became ready")
+		}
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ExecuteCommand hung after cancel despite WaitDelay=300ms")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("WaitDelay force-kill took %s, expected < 5s", elapsed)
 	}
 }
 

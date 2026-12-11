@@ -61,10 +61,64 @@ func TestVTFilter_KeepSGRAndStripDestructive(t *testing.T) {
 			wantPipe: "ABCDEFGH\n",
 		},
 		{
-			name:     "OSC with ST, DCS, DSR, cursor moves, charset designation stripped",
-			in:       "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1bPq#0;2;0;0;0\x1b\\\x1b[6n\x1b[12;4H\x1b(B\x1b7\x1b8done\n",
+			name:     "OSC with ST, DCS, DSR, charset designation, save/restore stripped",
+			in:       "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1bPq#0;2;0;0;0\x1b\\\x1b[6n\x1b(B\x1b7\x1b8done\n",
 			wantTTY:  "linkdone\n",
 			wantPipe: "linkdone\n",
+		},
+		{
+			name:     "ConPTY blank line via CUP preserves blank line instead of gluing",
+			in:       "\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[Ha\x1b[3;1Hb\r\n",
+			wantTTY:  "\x1b[ma\n\nb\r\n",
+			wantPipe: "a\n\nb\r\n",
+		},
+		{
+			name:     "ConPTY ECH+CUF long space run expands spaces instead of collapsing",
+			in:       "x\x1b[10X\x1b[10Cy\n",
+			wantTTY:  "x          y\n",
+			wantPipe: "x          y\n",
+		},
+		{
+			name:     "redraw CUU+EL breaks dirty status line so frames never glue",
+			in:       "status1\x1b[1A\x1b[2Kstatus2\n",
+			wantTTY:  "status1\nstatus2\n",
+			wantPipe: "status1\nstatus2\n",
+		},
+		{
+			name:     "redraw CUU+EL after newline does not insert extra blank line",
+			in:       "status1\n\x1b[1A\x1b[2Kstatus2\n",
+			wantTTY:  "status1\nstatus2\n",
+			wantPipe: "status1\nstatus2\n",
+		},
+		{
+			name:     "docker compose / jest / gradle / dotnet multi-line CUP redraw does not glue frames",
+			in:       "\x1b[1;1H[+] Running 1/2\x1b[2;1H - db Starting\x1b[1;1H[+] Running 2/2\x1b[2;1H - db Started\n",
+			wantTTY:  "[+] Running 1/2\n - db Starting\n[+] Running 2/2\n - db Started\n",
+			wantPipe: "[+] Running 1/2\n - db Starting\n[+] Running 2/2\n - db Started\n",
+		},
+		{
+			name:     "300-column wide line passes through intact with zero wrapping",
+			in:       strings.Repeat("W", 300) + "\r\n",
+			wantTTY:  strings.Repeat("W", 300) + "\r\n",
+			wantPipe: strings.Repeat("W", 300) + "\r\n",
+		},
+		{
+			name:     "CUD and CHA expand bounded newlines and horizontal spaces",
+			in:       "top\x1b[2B\x1b[5Gindented\n",
+			wantTTY:  "top\n\n    indented\n",
+			wantPipe: "top\n\n    indented\n",
+		},
+		{
+			name:     "multi-row dirty CUU followed by CUP does not drift row or glue next line",
+			in:       "row1\nrow2\x1b[1A\x1b[2Kredrawn1\x1b[2;1Hrow2b\n",
+			wantTTY:  "row1\nrow2\nredrawn1\nrow2b\n",
+			wantPipe: "row1\nrow2\nredrawn1\nrow2b\n",
+		},
+		{
+			name:     "open SGR auto-closed before CUP-expanded newline",
+			in:       "\x1b[32mgreen\x1b[3;1Hnext\n",
+			wantTTY:  "\x1b[32mgreen\x1b[0m\n\nnext\n",
+			wantPipe: "green\n\nnext\n",
 		},
 		{
 			name:     "UTF-8 multi-byte characters including 0x9b continuation bytes preserved",
@@ -322,6 +376,8 @@ func FuzzVTFilter(f *testing.F) {
 		[]byte("\x1b[1;31merror\x1b[0m\n\x1b[38;5;208mwarn"),
 		[]byte("\x1b[11m\x1b[12m\x1b[58;5;1m\x1b[256m\x1b[?31m\x1b[38;5m"),
 		[]byte("\x1b]8;;https://example.com\x1b\\text\x1bPq#0\x1b\\\x1b[6n"),
+		[]byte("\x1b^privacy-message\x1b\\\x1bXsos-string\x1b\\\x1b_apc-cmd\x1b\\\x1b7\x1b8\x1bc\x1b=\x1b>ok\n"),
+		[]byte("a\x1b[3;1Hb\r\nx\x1b[10X\x1b[10Cy\nstatus1\x1b[1A\x1b[2Kstatus2\n"),
 		[]byte("UTF8 \U0001f430 \u203a \u00e9 \x1b[32m\u2713"),
 		[]byte("truncated\x1b[31"),
 		[]byte("a\x1b[12\nb\x1b]0;no-bel\nc"),
@@ -331,5 +387,50 @@ func FuzzVTFilter(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		assertVTFilterInvariants(t, data)
+	})
+}
+
+func FuzzVTFilterWithRedactor(f *testing.F) {
+	f.Add([]byte("\x1b[32m"), []byte("\x1b[0m\n"))
+	f.Add([]byte("\x1b[?25lprefix "), []byte(" \x1b[?25hsuffix\r\n"))
+	f.Add([]byte("\x1b]0;title\x07"), []byte("\x1b^pm\x1b\\\x1bXsos\x1b\\\x1b7"))
+	f.Add([]byte("line1\x1b[3;1H"), []byte("\x1b[1A\x1b[2K\n"))
+
+	f.Fuzz(func(t *testing.T, before, after []byte) {
+		keployLog.SetRedactor(consoleAndPersistedRedactor{})
+		defer keployLog.SetRedactor(nil)
+
+		// Plant the secret cleanly between arbitrary fuzz bytes (separated by
+		// newlines from any unterminated CSI/OSC prefix in `before` so the
+		// planted token itself is visible ground text, never swallowed inside
+		// a random unclosed OSC/DCS started in `before`).
+		payload := make([]byte, 0, len(before)+len(testSecretToken)+len(after)+2)
+		payload = append(payload, before...)
+		payload = append(payload, '\n')
+		payload = append(payload, testSecretToken...)
+		payload = append(payload, '\n')
+		payload = append(payload, after...)
+
+		var consoleBuf, teeBuf bytes.Buffer
+		w := newConPTYOutputWriter(&consoleBuf, &teeBuf, true)
+		// Stream in small chunks to stress boundary holding.
+		for i := 0; i < len(payload); i += 5 {
+			end := i + 5
+			if end > len(payload) {
+				end = len(payload)
+			}
+			_, _ = w.Write(payload[i:end])
+		}
+		_ = w.Flush()
+
+		if strings.Contains(consoleBuf.String(), testSecretToken) {
+			t.Fatalf("console sink leaked planted secret: %q", consoleBuf.String())
+		}
+		if strings.Contains(teeBuf.String(), testSecretToken) {
+			t.Fatalf("tee sink leaked planted secret: %q", teeBuf.String())
+		}
+		if strings.ContainsRune(teeBuf.String(), 0x1b) {
+			t.Fatalf("tee sink leaked ESC: %q", teeBuf.String())
+		}
 	})
 }

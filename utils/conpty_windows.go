@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -132,14 +133,23 @@ func getConsoleWindowSize(dst *os.File) (windows.Coord, bool) {
 	return windows.Coord{X: cols, Y: rows}, true
 }
 
+// consoleWindowSizeFn and resizePollInterval are test-hookable so Windows
+// tests can verify the live-resize polling loop without resizing the host VM's
+// own console window.
+var (
+	consoleWindowSizeFn = getConsoleWindowSize
+	resizePollInterval  = 250 * time.Millisecond
+)
+
 // initialConPTYSize returns Keploy's current console dimensions when attached
-// to a console, or a sensible 120x30 default otherwise (detached / CI / pipe).
+// to a console, or a wide 2048x30 virtual console otherwise (detached / CI /
+// pipe) so long lines and secrets are never hard-wrapped with CRLF by ConPTY.
 func initialConPTYSize(dst *os.File) windows.Coord {
 	const (
-		defaultCols = 120
+		defaultCols = 2048
 		defaultRows = 30
 	)
-	if sz, ok := getConsoleWindowSize(dst); ok {
+	if sz, ok := consoleWindowSizeFn(dst); ok {
 		return sz
 	}
 	return windows.Coord{X: defaultCols, Y: defaultRows}
@@ -152,6 +162,9 @@ type conptySession struct {
 
 	hpcMu sync.Mutex
 	hPC   windows.Handle
+
+	termMu     sync.Mutex
+	termHandle windows.Handle
 
 	inMu     sync.Mutex
 	inWrite  windows.Handle
@@ -169,6 +182,8 @@ type conptySession struct {
 
 	resizeStop chan struct{}
 	resizeDone chan struct{}
+
+	resumed atomic.Bool
 
 	exited    chan struct{}
 	exitOnce  sync.Once
@@ -273,13 +288,17 @@ func (s *conptySession) resize(size windows.Coord) error {
 // live and forwards any size change to ResizePseudoConsole. When consoleDst is
 // not a Windows console (CI, pipe, detached), no goroutine is started.
 func (s *conptySession) startResizeWatcher(consoleDst *os.File, initial windows.Coord) {
-	if _, ok := getConsoleWindowSize(consoleDst); !ok {
+	if _, ok := consoleWindowSizeFn(consoleDst); !ok {
 		close(s.resizeDone)
 		return
 	}
+	interval := resizePollInterval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
 	go func() {
 		defer close(s.resizeDone)
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		last := initial
 		for {
@@ -289,7 +308,7 @@ func (s *conptySession) startResizeWatcher(consoleDst *os.File, initial windows.
 			case <-s.resizeStop:
 				return
 			case <-ticker.C:
-				cur, ok := getConsoleWindowSize(consoleDst)
+				cur, ok := consoleWindowSizeFn(consoleDst)
 				if ok && (cur.X != last.X || cur.Y != last.Y) {
 					if err := s.resize(cur); err == nil {
 						last = cur
@@ -300,12 +319,40 @@ func (s *conptySession) startResizeWatcher(consoleDst *os.File, initial windows.
 	}()
 }
 
+// forceTerminate terminates the child via its PID-reuse-safe PROCESS_TERMINATE
+// handle (never via OpenProcess by PID).
+func (s *conptySession) forceTerminate() error {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.termHandle == 0 {
+		return nil
+	}
+	if err := windows.TerminateProcess(s.termHandle, 1); err != nil && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return err
+	}
+	return nil
+}
+
+func (s *conptySession) closeTermHandle() {
+	s.termMu.Lock()
+	h := s.termHandle
+	s.termHandle = 0
+	s.termMu.Unlock()
+	if h != 0 {
+		_ = windows.CloseHandle(h)
+	}
+}
+
 func (s *conptySession) closeStdinFile() {
 	s.stdinMu.Lock()
 	f := s.stdinFile
 	s.stdinFile = nil
 	s.stdinMu.Unlock()
 	if f != nil {
+		// Cancel any blocked WriteFile (e.g. if an orphaned grandchild holds
+		// stdinRead with >4 KiB buffered) before closing the write handle.
+		_ = windows.CancelIoEx(windows.Handle(f.Fd()), nil)
+		runtime.KeepAlive(f)
 		_ = f.Close()
 	}
 }
@@ -320,6 +367,7 @@ func (s *conptySession) closeAfterExit() {
 		unregisterConPTY(s.pid, s)
 		s.closeInput()
 		s.closeStdinFile()
+		s.closeTermHandle()
 
 		// Stop the resize watcher before closing hPC so ResizePseudoConsole
 		// can never race with ClosePseudoConsole.
@@ -416,6 +464,10 @@ func startInConPTY(cmd *exec.Cmd, kind CmdType, stdin []byte, consoleDst *os.Fil
 	if createdSess == nil || createdProc == nil {
 		return nil, nil, errors.New("native app starter returned nil without calling NativeProcessSpawn")
 	}
+	if !createdSess.resumed.Load() {
+		_ = createdSP.Kill()
+		return nil, nil, errors.New("native app starter created process suspended without calling Resume")
+	}
 	return createdSess, createdProc, nil
 }
 
@@ -475,18 +527,33 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		windows.ClosePseudoConsole(hPC)
 	}
 
-	// 4. Optional raw stdin pipe (e.g. `docker compose -f -` YAML) so stdin is
-	// never echoed or CRLF-mangled by ConPTY and receives clean EOF. When
-	// STARTF_USESTDHANDLES is set, Windows assigns StdOutput/StdError literally,
-	// so we also pass a dedicated inherited output pipe alongside stdinRead.
+	// 4. Child standard handles:
+	// - When len(stdin) > 0 (e.g. `docker compose -f -` YAML): attach a
+	//   dedicated raw stdin pipe plus a dedicated stdout/stderr pipe via
+	//   PROC_THREAD_ATTRIBUTE_HANDLE_LIST so stdin is never echoed/CRLF-mangled
+	//   and receives clean EOF.
+	// - When len(stdin) == 0 (the normal native app path): attach NUL as
+	//   StdInput (via PROC_THREAD_ATTRIBUTE_HANDLE_LIST) while leaving
+	//   StdOutput and StdErr zero under STARTF_USESTDHANDLES. ConPTY still
+	//   binds StdOutput/StdErr to CONOUT$ (preserving isatty, GetConsoleMode,
+	//   and colours while never inheriting redirected parent pipes under sshd,
+	//   CI, or VS Code), and NUL stdin gives immediate EOF to input()/npx
+	//   prompts AND lets cmd.exe's "Terminate batch job (Y/N)?" on .cmd/.bat
+	//   wrappers (npm, npx, yarn, pnpm, mvnw.cmd, gradlew.bat) exit cleanly in
+	//   milliseconds after 0x03 without hanging.
 	hasStdin := len(stdin) > 0
 	var (
+		nulHandle    windows.Handle
 		stdinRead    windows.Handle
 		stdinWrite   windows.Handle
 		pipeOutRead  *os.File
 		pipeOutWrite *os.File
 	)
 	cleanupStdinPipes := func() {
+		if nulHandle != 0 {
+			_ = windows.CloseHandle(nulHandle)
+			nulHandle = 0
+		}
 		if stdinRead != 0 {
 			_ = windows.CloseHandle(stdinRead)
 			stdinRead = 0
@@ -530,14 +597,35 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 			cleanupPreSpawn()
 			return nil, nil, nil, fmt.Errorf("mark child stdout pipe inheritable: %w", err)
 		}
+	} else {
+		nulPath, nerr := windows.UTF16PtrFromString("NUL")
+		if nerr != nil {
+			cleanupPreSpawn()
+			return nil, nil, nil, fmt.Errorf("encode NUL path: %w", nerr)
+		}
+		nulHandle, err = windows.CreateFile(
+			nulPath,
+			windows.GENERIC_READ,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_EXISTING,
+			0,
+			0,
+		)
+		if err != nil {
+			cleanupPreSpawn()
+			return nil, nil, nil, fmt.Errorf("open NUL for child stdin: %w", err)
+		}
+		if err := windows.SetHandleInformation(nulHandle, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+			cleanupStdinPipes()
+			cleanupPreSpawn()
+			return nil, nil, nil, fmt.Errorf("mark NUL stdin handle inheritable: %w", err)
+		}
 	}
 
-	// 5. Build STARTUPINFOEXW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
-	maxAttrs := uint32(1)
-	if hasStdin {
-		maxAttrs = 2
-	}
-	al, err := windows.NewProcThreadAttributeList(maxAttrs)
+	// 5. Build STARTUPINFOEXW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE and
+	// PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+	al, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
 		cleanupStdinPipes()
 		cleanupPreSpawn()
@@ -557,31 +645,29 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 	var si windows.StartupInfoEx
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.ProcThreadAttributeList = al.List()
-	// Always set STARTF_USESTDHANDLES. When !hasStdin, leaving StdInput,
-	// StdOutput, and StdErr zero tells CreateProcess NOT to copy the parent's
-	// redirected pipe/file handles (e.g. under sshd, CI, VS Code, or shell
-	// pipes) so ConPTY binds the child's stdio to the new pseudoconsole's
-	// CONIN$/CONOUT$ console handles (microsoft/terminal#11276).
 	si.Flags = windows.STARTF_USESTDHANDLES
 
-	var inheritHandles bool
+	inheritHandles := true
 	var inheritList []windows.Handle
 	if hasStdin {
-		inheritHandles = true
 		pipeOutWriteHandle := windows.Handle(pipeOutWrite.Fd())
 		si.StdInput = stdinRead
 		si.StdOutput = pipeOutWriteHandle
 		si.StdErr = pipeOutWriteHandle
 		inheritList = []windows.Handle{stdinRead, pipeOutWriteHandle}
-		if err := al.Update(
-			windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-			unsafe.Pointer(&inheritList[0]),
-			uintptr(len(inheritList))*unsafe.Sizeof(inheritList[0]),
-		); err != nil {
-			cleanupStdinPipes()
-			cleanupPreSpawn()
-			return nil, nil, nil, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", err)
-		}
+	} else {
+		// StdOutput and StdErr remain 0 so ConPTY binds them to CONOUT$.
+		si.StdInput = nulHandle
+		inheritList = []windows.Handle{nulHandle}
+	}
+	if err := al.Update(
+		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		unsafe.Pointer(&inheritList[0]),
+		uintptr(len(inheritList))*unsafe.Sizeof(inheritList[0]),
+	); err != nil {
+		cleanupStdinPipes()
+		cleanupPreSpawn()
+		return nil, nil, nil, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", err)
 	}
 
 	// 6. Prepare application name, command line, environment block, and dir.
@@ -667,7 +753,11 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		return nil, nil, nil, fmt.Errorf("CreateProcess in ConPTY: %w", err)
 	}
 
-	// Close parent copies of inherited stdin/stdout pipe ends immediately.
+	// Close parent copies of inherited NUL/stdin/stdout handles immediately.
+	if nulHandle != 0 {
+		_ = windows.CloseHandle(nulHandle)
+		nulHandle = 0
+	}
 	if stdinRead != 0 {
 		_ = windows.CloseHandle(stdinRead)
 		stdinRead = 0
@@ -677,6 +767,12 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		pipeOutWrite = nil
 	}
 
+	// Duplicate a PID-reuse-safe PROCESS_TERMINATE handle while pi.Process is
+	// still open so Kill() and WaitDelay fallback never need OpenProcess(pid).
+	var termHandle windows.Handle
+	currProc := windows.CurrentProcess()
+	_ = windows.DuplicateHandle(currProc, pi.Process, currProc, &termHandle, windows.PROCESS_TERMINATE, false, 0)
+
 	// Bind a real *os.Process while pi.Process is still open so the PID cannot
 	// be reused before OpenProcess completes.
 	osProc, err := os.FindProcess(int(pi.ProcessId))
@@ -684,6 +780,9 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		_ = windows.TerminateProcess(pi.Process, 1)
 		_ = windows.CloseHandle(pi.Thread)
 		_ = windows.CloseHandle(pi.Process)
+		if termHandle != 0 {
+			_ = windows.CloseHandle(termHandle)
+		}
 		cleanupStdinPipes()
 		cleanupPreSpawn()
 		return nil, nil, nil, fmt.Errorf("bind process %d: %w", pi.ProcessId, err)
@@ -736,6 +835,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 	sess := &conptySession{
 		pid:        int(pi.ProcessId),
 		hPC:        hPC,
+		termHandle: termHandle,
 		inWrite:    inWrite,
 		outRead:    outRead,
 		copy:       outCopy,
@@ -790,6 +890,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 		}
 	}
 	if !suspended {
+		sess.resumed.Store(true)
 		handleMu.Lock()
 		closeSpawnHandlesLocked()
 		handleMu.Unlock()
@@ -810,6 +911,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 				handleMu.Unlock()
 				return fmt.Errorf("ResumeThread(%d): %w", pi.ProcessId, rerr)
 			}
+			sess.resumed.Store(true)
 			closeSpawnHandlesLocked()
 			handleMu.Unlock()
 			if startStdinFeed != nil {
@@ -830,7 +932,7 @@ func spawnSingleConPTY(cmd *exec.Cmd, extraFlags uint32, stdin []byte, consoleDs
 				} else {
 					closeSpawnHandlesLocked()
 					handleMu.Unlock()
-					_ = terminateProcessByPID(pi.ProcessId)
+					kerr = sess.forceTerminate()
 				}
 				_, _ = osProc.Wait()
 				sess.markExited()
@@ -915,15 +1017,6 @@ func createWindowsEnvBlock(env []string) ([]uint16, error) {
 	}
 	block = append(block, 0)
 	return block, nil
-}
-
-func terminateProcessByPID(pid uint32) error {
-	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	return windows.TerminateProcess(h, 1)
 }
 
 // isWindowsProcessRunning checks PID liveness directly via OpenProcess +
