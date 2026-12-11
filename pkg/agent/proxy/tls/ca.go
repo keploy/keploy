@@ -353,6 +353,10 @@ var setupNativeForAppFn = setupNativeForApp
 // a shared CA). An empty certPEM is a programmer error — the caller must obtain
 // the cert from the agent first — and is refused rather than silently producing
 // an empty trust file.
+func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) error {
+	return SetupCaCertEnvWithOptions(ctx, logger, certPEM, CAEnvOptions{})
+}
+
 // CAEnvOptions controls optional runtime truststore hooks inside
 // SetupCaCertEnvWithOptions.
 type CAEnvOptions struct {
@@ -362,13 +366,9 @@ type CAEnvOptions struct {
 	SkipJavaTrustStore bool
 }
 
-func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) error {
-	return SetupCaCertEnvWithOptions(ctx, logger, certPEM, CAEnvOptions{})
-}
-
-// SetupCaCertEnvWithOptions writes this run's ephemeral CA bundle into a
-// per-run temp directory (deleted on ctx cancellation) and exports the
-// language-runtime trust environment variables.
+// SetupCaCertEnvWithOptions writes this run's CA bundle into a per-run temp
+// directory (deleted on ctx cancellation) and exports the language-runtime
+// trust environment variables.
 func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM []byte, opts CAEnvOptions) error {
 	if len(certPEM) == 0 {
 		return fmt.Errorf("SetupCaCertEnv: no CA certificate provided (fetch it from the agent first)")
@@ -1249,7 +1249,11 @@ const windowsZeroStoreUntrustedWhy = "Keploy does not install a CA into any Wind
 // SSL_CERT_FILE.
 func setupNativeWindows(_ context.Context, logger *zap.Logger) error {
 	noteUntrustedStore(windowsZeroStoreUntrustedWhy)
-	logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
+	if SkipJavaTrustStore() {
+		logger.Debug("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; env-trusting runtimes (Node.js, Python, Go 1.27+) use the per-run temp CA bundle while Java and .NET use in-process capture without a truststore")
+	} else {
+		logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
+	}
 	markCAReady()
 	return nil
 }
