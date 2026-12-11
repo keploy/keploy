@@ -868,6 +868,24 @@ func grpcAnswers(ctx context.Context, addr string) error {
 // said (Docker's userland proxy with nothing listening behind it) is not.
 // Verification stays on: the probe sends no data, and whether the
 // certificate is trusted is not what it asks.
+// grpcProbeEmptyRootCAs is an empty root pool used by grpcAnswersTLS so
+// certificate verification never triggers crypto/x509's lazy system CA bundle
+// parse (/etc/ssl/certs) inside the short readiness probe timeout. Verification
+// stays enabled (InsecureSkipVerify remains false); any peer presenting a
+// certificate fails chain verification against the empty pool with
+// CertificateVerificationError, which grpcAnswersTLS accepts as proof that the
+// server answered TLS.
+var grpcProbeEmptyRootCAs = x509.NewCertPool()
+
+func grpcTLSProbeClientConfig(host string) *tls.Config {
+	return &tls.Config{
+		ServerName: host,
+		NextProtos: []string{"h2"},
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    grpcProbeEmptyRootCAs,
+	}
+}
+
 func grpcAnswersTLS(ctx context.Context, addr string) error {
 	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
 	defer cancel()
@@ -882,7 +900,7 @@ func grpcAnswersTLS(ctx context.Context, addr string) error {
 	if host == "" {
 		host = "localhost"
 	}
-	conn := tls.Client(raw, &tls.Config{ServerName: host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
+	conn := tls.Client(raw, grpcTLSProbeClientConfig(host))
 	defer func() { _ = conn.Close() }()
 	err = conn.HandshakeContext(dctx)
 	var alert *net.OpError
