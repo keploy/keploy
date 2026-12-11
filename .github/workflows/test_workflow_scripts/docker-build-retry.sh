@@ -251,6 +251,12 @@ docker_build_retry() {
 # cause. They abort on the first attempt, showing docker's own message.
 DOCKER_PULL_RETRY_RE="${DOCKER_BUILD_RETRY_RE}|client\.timeout|context deadline exceeded|connection refused|temporary failure|no such host|unexpected eof|request canceled"
 
+# Rate-limit wording shared with docker_build_retry: Docker Hub meters anonymous
+# pulls at 100 manifest requests per rolling 3600s window (~1 refill / 36s), so
+# rate-limited pulls need the same 15/30/60s backoff as builds unless the caller
+# explicitly overrides DOCKER_PULL_RETRY_BACKOFF.
+DOCKER_RATE_LIMIT_RE="toomanyrequests|too many requests|pull rate limit|rate limit exceeded"
+
 # _docker_fetch_retry <what> <command> [args...]
 #
 # Shared body of docker_pull_retry / docker_compose_pull_retry: run the fetch,
@@ -260,10 +266,16 @@ _docker_fetch_retry() {
     local _what="$1"; shift
     local _max="${DOCKER_PULL_RETRY_ATTEMPTS:-4}"
     local _backoff="${DOCKER_PULL_RETRY_BACKOFF:-5}"
+    local _backoff_explicit=0
+    local _rate_limit_paced=0
     local _attempt=1
     local _rc=0
     local _log
     local _restore_errexit=0
+
+    if [ -n "${DOCKER_PULL_RETRY_BACKOFF+x}" ]; then
+        _backoff_explicit=1
+    fi
 
     case "$-" in *e*) _restore_errexit=1 ;; esac
     _log="$(mktemp "${TMPDIR:-/tmp}/docker-pull-retry.XXXXXX")"
@@ -281,7 +293,7 @@ _docker_fetch_retry() {
             return 0
         fi
 
-        if ! grep -qiE "$DOCKER_PULL_RETRY_RE" "$_log"; then
+        if ! LC_ALL=C grep -qiE "$DOCKER_PULL_RETRY_RE" "$_log"; then
             echo "::error::fetching ${_what} failed with exit code ${_rc} for a reason retrying will not clear. Docker's own message is above and carries the diagnosis. If it points at the daemon rather than the image, check 'docker info' and free disk on the runner."
             rm -f "$_log"
             exit 1
@@ -291,6 +303,14 @@ _docker_fetch_retry() {
             echo "::error::fetching ${_what} did not succeed in ${_max} attempts; the last failure is above. The lane never ran its test."
             rm -f "$_log"
             exit 1
+        fi
+
+        if [ "$_backoff_explicit" -eq 0 ] && [ "$_rate_limit_paced" -eq 0 ] &&
+            LC_ALL=C grep -qiE "$DOCKER_RATE_LIMIT_RE" "$_log"; then
+            if [ "$_backoff" -lt 15 ]; then
+                _backoff=15
+            fi
+            _rate_limit_paced=1
         fi
 
         echo "Transient registry failure fetching ${_what} (exit ${_rc}); retrying in ${_backoff}s…"
@@ -340,6 +360,7 @@ docker_compose_pull_retry() {
     # unconditional pull SPENDS the same metered budget the rate-limit handling
     # above exists to protect. `docker compose up` itself defaults to "missing",
     # so without this flag guarding a lane would cost it more requests than
-    # leaving it unguarded. Needs compose >= v2.22.
-    _docker_fetch_retry "the compose services" docker compose pull --policy missing "$@"
+    # leaving it unguarded. --ignore-buildable skips locally built services
+    # even if they carry an `image:` tag. Needs compose >= v2.22.
+    _docker_fetch_retry "the compose services" docker compose pull --policy missing --ignore-buildable "$@"
 }

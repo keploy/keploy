@@ -10,6 +10,7 @@ source ./../../.github/workflows/test_workflow_scripts/test-iid.sh
 source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_scripts/docker-build-retry.sh"
 
 docker_build_retry docker compose build
+docker_compose_pull_retry
 sudo rm -rf keploy/
 # Only when the sample does not ship one. `config --generate` used to do
 # nothing at all over an existing keploy.yml -- it asked, stdin answered EOF,
