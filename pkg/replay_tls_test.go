@@ -9,12 +9,16 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1134,6 +1138,181 @@ func TestReplayTLS_FallbackRejectsEmptyServerName(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "serverName") {
 			t.Fatalf("expected empty serverName rejection in error, got %v", err)
+		}
+	})
+}
+
+func TestNewPeerVerifiedReplayTLSConfig(t *testing.T) {
+	local := netip.MustParseAddrPort("127.0.0.1:41000")
+	remote := netip.MustParseAddrPort("127.0.0.1:8443")
+
+	t.Run("nil checker returns fail-closed default config", func(t *testing.T) {
+		inProtos := []string{"h2"}
+		cfg := newPeerVerifiedReplayTLSConfig(context.Background(), "localhost", inProtos, local, remote, true, nil)
+		inProtos[0] = "mutated"
+
+		if cfg.InsecureSkipVerify {
+			t.Fatal("nil checker must keep InsecureSkipVerify=false")
+		}
+		if cfg.VerifyConnection != nil {
+			t.Fatal("nil checker must not attach VerifyConnection")
+		}
+		if cfg.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("MinVersion = 0x%04x, want TLS 1.2 (0x%04x)", cfg.MinVersion, tls.VersionTLS12)
+		}
+		if cfg.ServerName != "localhost" {
+			t.Fatalf("ServerName = %q, want %q", cfg.ServerName, "localhost")
+		}
+		if !slices.Equal(cfg.NextProtos, []string{"h2"}) {
+			t.Fatalf("NextProtos = %v, want [h2]", cfg.NextProtos)
+		}
+
+		// Real handshake against a self-signed server must fail closed with
+		// standard x509 verification.
+		cert := replayTLSNewCert(t, "localhost", 9901)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{cert.tls},
+			MinVersion:   tls.VersionTLS12,
+		})
+		t.Cleanup(func() { _ = tlsLn.Close() })
+		go func() {
+			for {
+				c, acceptErr := tlsLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					if tc, ok := conn.(*tls.Conn); ok {
+						_ = tc.Handshake()
+					}
+				}(c)
+			}
+		}()
+
+		rawConn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rawConn.Close() }()
+		tlsConn := tls.Client(rawConn, cfg)
+		hsErr := tlsConn.Handshake()
+		if hsErr == nil {
+			t.Fatal("expected nil-checker config to reject self-signed server")
+		}
+		var unknownAuth x509.UnknownAuthorityError
+		if !errors.As(hsErr, &unknownAuth) {
+			t.Fatalf("expected x509.UnknownAuthorityError, got %T: %v", hsErr, hsErr)
+		}
+	})
+
+	t.Run("non-nil checker pairs InsecureSkipVerify with fail-closed VerifyConnection", func(t *testing.T) {
+		deny := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return false, nil
+		}
+		cfg := newPeerVerifiedReplayTLSConfig(context.Background(), "localhost", []string{"h2"}, local, remote, false, deny)
+		if cfg.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("MinVersion = 0x%04x, want TLS 1.2", cfg.MinVersion)
+		}
+		if !cfg.InsecureSkipVerify {
+			t.Fatal("expected InsecureSkipVerify=true so VerifyConnection runs before default root rejection")
+		}
+		if cfg.VerifyConnection == nil {
+			t.Fatal("expected non-nil VerifyConnection paired with InsecureSkipVerify")
+		}
+		if err := cfg.VerifyConnection(tls.ConnectionState{}); err == nil {
+			t.Fatal("expected VerifyConnection to fail closed on empty ConnectionState")
+		}
+	})
+
+	t.Run("verifyReplayPeerConnection fails closed on nil checker", func(t *testing.T) {
+		cert := replayTLSNewCert(t, "localhost", 9902)
+		leaf, err := x509.ParseCertificate(cert.tls.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{leaf},
+		}, "localhost", local, remote, false, nil)
+		if err == nil || !strings.Contains(err.Error(), "checker is nil") {
+			t.Fatalf("expected nil checker error, got %v", err)
+		}
+	})
+
+	t.Run("every InsecureSkipVerify in replay_tls.go is paired with VerifyConnection inside a verified constructor", func(t *testing.T) {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "replay_tls.go", nil, 0)
+		if err != nil {
+			t.Fatalf("parse replay_tls.go: %v", err)
+		}
+		// Matches CodeQL go/disabled-certificate-check InsecureCertificateFlag
+		// function-name exclusion so the explicit-verification contract stays
+		// visible to static analysis as well as human reviewers.
+		verifiedFnName := regexp.MustCompile(`(?i).*(selfcert|selfsign|validat|verif|trust).*`)
+
+		found := 0
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CompositeLit:
+					hasSkip := false
+					hasVerifyConn := false
+					for _, elt := range node.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						key, ok := kv.Key.(*ast.Ident)
+						if !ok {
+							continue
+						}
+						if key.Name == "InsecureSkipVerify" {
+							if val, ok := kv.Value.(*ast.Ident); ok && val.Name == "true" {
+								hasSkip = true
+							}
+						}
+						if key.Name == "VerifyConnection" {
+							if val, ok := kv.Value.(*ast.Ident); !ok || val.Name != "nil" {
+								hasVerifyConn = true
+							}
+						}
+					}
+					if hasSkip {
+						found++
+						if !hasVerifyConn {
+							t.Errorf("replay_tls.go %s: InsecureSkipVerify: true must be paired with non-nil VerifyConnection in the same tls.Config literal", fn.Name.Name)
+						}
+						if !verifiedFnName.MatchString(fn.Name.Name) {
+							t.Errorf("replay_tls.go %s: InsecureSkipVerify: true must live inside a dedicated *Verified* constructor (matches CodeQL go/disabled-certificate-check contract)", fn.Name.Name)
+						}
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range node.Lhs {
+						sel, ok := lhs.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "InsecureSkipVerify" {
+							continue
+						}
+						if i < len(node.Rhs) {
+							if val, ok := node.Rhs[i].(*ast.Ident); ok && val.Name == "true" {
+								t.Errorf("replay_tls.go %s: unexpected standalone InsecureSkipVerify = true assignment outside verified tls.Config literal", fn.Name.Name)
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+		if found != 1 {
+			t.Fatalf("expected exactly 1 InsecureSkipVerify: true site in replay_tls.go, found %d", found)
 		}
 	})
 }

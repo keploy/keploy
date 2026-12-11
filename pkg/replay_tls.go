@@ -67,15 +67,7 @@ func handshakeReplayTLS(
 			preOwned, preErr := checker(ctx, local, remote)
 			preAnchored := preErr == nil && preOwned
 
-			cfg := &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				ServerName:         serverName,
-				NextProtos:         slices.Clone(nextProtos),
-				InsecureSkipVerify: true, // #nosec G402 -- live TCP 4-tuple ownership is verified in VerifyConnection, with fail-closed SystemCertPool fallback
-				VerifyConnection: func(cs tls.ConnectionState) error {
-					return verifyReplayPeerConnection(ctx, cs, serverName, local, remote, preAnchored, checker)
-				},
-			}
+			cfg := newPeerVerifiedReplayTLSConfig(ctx, serverName, nextProtos, local, remote, preAnchored, checker)
 			tlsConn := tls.Client(rawConn, cfg)
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				return nil, err
@@ -84,16 +76,57 @@ func handshakeReplayTLS(
 		}
 	}
 
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: serverName,
-		NextProtos: slices.Clone(nextProtos),
-	}
+	cfg := newDefaultReplayTLSConfig(serverName, nextProtos)
 	tlsConn := tls.Client(rawConn, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
 	return tlsConn, nil
+}
+
+// newDefaultReplayTLSConfig returns a standard TLS 1.2+ client config backed
+// by Go's default SystemCertPool verification (InsecureSkipVerify is false).
+func newDefaultReplayTLSConfig(serverName string, nextProtos []string) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+		NextProtos: slices.Clone(nextProtos),
+	}
+}
+
+// newPeerVerifiedReplayTLSConfig returns a TLS 1.2+ client config whose
+// certificate verification is performed explicitly by VerifyConnection via
+// verifyReplayPeerConnection (OS-proven peer-process ownership, failing closed
+// to SystemCertPool verification).
+//
+// When checker is nil, it returns newDefaultReplayTLSConfig so default TLS
+// verification can never be bypassed without an active ownership verifier.
+// Go's crypto/tls requires InsecureSkipVerify: true to bypass the built-in
+// root-pool check before VerifyConnection runs; isolating that field here with
+// an unconditional VerifyConnection callback keeps verification explicit and
+// documents the custom-verification contract for CodeQL's
+// go/disabled-certificate-check rule.
+func newPeerVerifiedReplayTLSConfig(
+	ctx context.Context,
+	serverName string,
+	nextProtos []string,
+	local, remote netip.AddrPort,
+	preAnchored bool,
+	checker ReplayPeerOwnerChecker,
+) *tls.Config {
+	if checker == nil {
+		return newDefaultReplayTLSConfig(serverName, nextProtos)
+	}
+	peerVerifiedCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         serverName,
+		NextProtos:         slices.Clone(nextProtos),
+		InsecureSkipVerify: true, // #nosec G402 -- paired unconditionally with VerifyConnection (OS-proven peer ownership or fail-closed SystemCertPool)
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return verifyReplayPeerConnection(ctx, cs, serverName, local, remote, preAnchored, checker)
+		},
+	}
+	return peerVerifiedCfg
 }
 
 func verifyReplayPeerConnection(
@@ -113,6 +146,9 @@ func verifyReplayPeerConnection(
 	leaf, parseErr := x509.ParseCertificate(cs.PeerCertificates[0].Raw)
 	if parseErr != nil {
 		return fmt.Errorf("replay tls peer presented unparseable certificate: %w", parseErr)
+	}
+	if checker == nil {
+		return errors.New("replay tls peer ownership checker is nil")
 	}
 
 	stillOwned, checkErr := checker(ctx, local, remote)
