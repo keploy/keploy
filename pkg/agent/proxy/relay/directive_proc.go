@@ -163,7 +163,13 @@ func (r *Relay) handleUpgradeTLS(ctx context.Context, stopping <-chan struct{}, 
 	// the no-upgrader return below was exactly that bug.
 	heldAtEntry := r.holdClient.Load()
 
-	if r.cfg.TLSUpgradeFn == nil {
+	// With no TLSUpgradeFn the upgrade is refused immediately by default so
+	// callers without a TLS upgrader never block waiting for a preamble. Only
+	// when ProbePreambleWithoutTLSUpgrade is explicitly enabled (no-CA record
+	// mode) and the parser asks for a destination preamble (Postgres
+	// SSLRequest) do we read Step 1 first so a server that declines TLS goes on
+	// in cleartext while a server that accepts TLS is refused before Step 2.
+	if r.cfg.TLSUpgradeFn == nil && (!r.cfg.ProbePreambleWithoutTLSUpgrade || d.TLS == nil || d.TLS.PreambleReadFromDest == 0) {
 		// No pause was installed, so endUpgradePause only does the
 		// flush half here — which is the half that matters: the parser
 		// asked for an upgrade this relay cannot perform, and the bytes
@@ -503,6 +509,13 @@ func (r *Relay) handleUpgradeTLS(ctx context.Context, stopping <-chan struct{}, 
 				BoundaryWrittenAt: boundaryWrittenAt,
 			}
 		}
+	}
+
+	if r.cfg.TLSUpgradeFn == nil {
+		// The server accepted TLS: the client's handshake, still to come,
+		// goes to it as it is.
+		r.endUpgradePause(heldAtEntry, false, barrierTeeOffset)
+		return directive.Ack{Kind: d.Kind, OK: false, Err: ErrNoTLSUpgrader, PreamblePayload: preamblePayload}
 	}
 
 	// Step 2 — TLS handshakes. Atomic two-sided upgrade: run both

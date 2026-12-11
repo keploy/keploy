@@ -192,8 +192,19 @@ type Config struct {
 
 	// TLSUpgradeFn performs TLS handshakes in response to
 	// KindUpgradeTLS directives. If nil, a KindUpgradeTLS directive
-	// is acked with OK=false and a wrapped ErrNoTLSUpgrader.
+	// is acked with OK=false and a wrapped ErrNoTLSUpgrader (unless
+	// ProbePreambleWithoutTLSUpgrade is set and the directive requests a
+	// destination preamble that declines TLS).
 	TLSUpgradeFn TLSUpgradeFn
+
+	// ProbePreambleWithoutTLSUpgrade, when true alongside a nil TLSUpgradeFn,
+	// runs Step 1's destination preamble exchange before refusing the TLS
+	// upgrade with ErrNoTLSUpgrader. Set only by no-CA record mode so a
+	// Postgres server that declines TLS ('N') continues in cleartext and is
+	// recorded, while a server that accepts TLS ('S') is refused and passed
+	// through raw. When false (the default), a nil TLSUpgradeFn refuses
+	// immediately before touching the destination socket.
+	ProbePreambleWithoutTLSUpgrade bool
 
 	// ClientTLSFirst swaps the order of the two handshakes performed for a
 	// KindUpgradeTLS directive: client side first, destination side second.
