@@ -855,10 +855,12 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Run("bounded apiTimeout is not capped at 10s", func(t *testing.T) {
+	t.Run("caller 30s deadline is preserved and not capped at 10s", func(t *testing.T) {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		var sawDeadline bool
 		var remaining time.Duration
-		resp, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+		resp, err := SimulateHTTP(reqCtx, replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
 			APITimeout:    30,
 			TargetFromURL: true,
 			PeerOwnerChecker: func(ctx context.Context, _, _ netip.AddrPort) (bool, error) {
@@ -876,10 +878,33 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
 		if !sawDeadline {
-			t.Fatal("expected bounded APITimeout=30 request to carry a deadline into PeerOwnerChecker")
+			t.Fatal("expected caller 30s deadline to propagate into PeerOwnerChecker")
 		}
 		if remaining < 20*time.Second {
-			t.Fatalf("handshake context deadline was capped to %s (< 20s) instead of honoring apiTimeout=30s", remaining)
+			t.Fatalf("handshake context deadline was capped to %s (< 20s) instead of honoring caller 30s deadline", remaining)
+		}
+	})
+
+	t.Run("bounded apiTimeout without caller deadline injects no hidden 10s context clock", func(t *testing.T) {
+		var sawDeadline bool
+		resp, err := SimulateHTTP(context.Background(), replayTLSHTTPTestCase(srv.URL+"/ping", 1), "set", zap.NewNop(), SimulationConfig{
+			APITimeout:    30,
+			TargetFromURL: true,
+			PeerOwnerChecker: func(ctx context.Context, _, _ netip.AddrPort) (bool, error) {
+				if _, ok := ctx.Deadline(); ok {
+					sawDeadline = true
+				}
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("SimulateHTTP failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if sawDeadline {
+			t.Fatal("expected bounded APITimeout=30 without caller deadline to inject NO hidden handshake deadline")
 		}
 	})
 
