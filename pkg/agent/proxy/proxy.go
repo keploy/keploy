@@ -1248,13 +1248,13 @@ func (p *Proxy) NoCARecord() bool {
 
 // SetNoCATLSPredicate registers an optional per-connection predicate consulted
 // in MODE_RECORD to decide whether a TLS ClientHello or in-band DB TLS upgrade
-// should be spliced raw for an in-process tap instead of MITM'd.
+// should be spliced raw instead of MITM'd.
 //
-// When set without SetNoCARecord(true), the agent still mints its ephemeral
-// in-memory CA for runtimes that trust a per-run CA bundle (Node.js, Python,
-// Go, Cargo) and signals X-Keploy-Skip-Java-TrustStore on GET /ca so JVMs
-// stay zero-CA. Never consulted in replay mode. Passing nil clears the
-// predicate and restores Java truststore setup.
+// When set without SetNoCARecord(true), the agent still serves its active MITM
+// CA (in-memory on Windows) for runtimes that trust a per-run CA bundle and
+// signals X-Keploy-Skip-Java-TrustStore on GET /ca so tapped JVMs skip per-run
+// JKS setup. Never consulted in replay mode. Passing nil clears the predicate
+// and restores Java truststore setup.
 func (p *Proxy) SetNoCATLSPredicate(fn func(NoCATLSPassthroughInfo) bool) {
 	if fn == nil {
 		p.noCATLSPredicate.Store(nil)
@@ -1271,20 +1271,71 @@ func (p *Proxy) HasNoCATLSPredicate() bool {
 	return p.noCATLSPredicate.Load() != nil
 }
 
-// shouldNoCATLS reports whether this connection should bypass MITM TLS
-// termination in favor of raw passthrough (for in-process capture). Always
-// returns false outside MODE_RECORD so replay mode is never affected.
-func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) bool {
+type connNoCADecisionKey struct{}
+
+type connNoCADecision struct {
+	mu      sync.Mutex
+	decided bool
+	splice  bool
+}
+
+func withConnNoCADecision(ctx context.Context) context.Context {
+	return context.WithValue(ctx, connNoCADecisionKey{}, &connNoCADecision{})
+}
+
+// shouldNoCATLSForConn evaluates shouldNoCATLS at most once per connection
+// (when ctx carries a connection decision cell from handleConnection), so
+// multi-stage DB STARTTLS dispatch never invokes the predicate twice with
+// conflicting answers.
+func (p *Proxy) shouldNoCATLSForConn(ctx context.Context, mode models.Mode, info NoCATLSPassthroughInfo) bool {
 	if mode != models.MODE_RECORD {
 		return false
 	}
 	if p.noCARecord.Load() {
 		return true
 	}
-	if fnPtr := p.noCATLSPredicate.Load(); fnPtr != nil && *fnPtr != nil {
-		return (*fnPtr)(info)
+	d, _ := ctx.Value(connNoCADecisionKey{}).(*connNoCADecision)
+	if d == nil {
+		return p.shouldNoCATLS(mode, info)
 	}
-	return false
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.decided {
+		return d.splice
+	}
+	d.splice = p.shouldNoCATLS(mode, info)
+	d.decided = true
+	return d.splice
+}
+
+// shouldNoCATLS reports whether this connection should bypass MITM TLS
+// termination in favor of raw passthrough. Always returns false outside
+// MODE_RECORD so replay mode is never affected. If the predicate panics,
+// recovers and returns true (raw splice) so the user's application is not
+// broken.
+func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) (splice bool) {
+	if mode != models.MODE_RECORD {
+		return false
+	}
+	if p.noCARecord.Load() {
+		return true
+	}
+	fnPtr := p.noCATLSPredicate.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if p.logger != nil {
+				p.logger.Warn("selective no-CA TLS predicate panicked; splicing TLS raw to avoid breaking the application",
+					zap.Any("panic", r),
+					zap.String("dst", info.DstAddr),
+					zap.Uint32("pid", info.SrcPID))
+			}
+			splice = true
+		}
+	}()
+	return (*fnPtr)(info)
 }
 
 // SetNoCATLSPassthroughHook registers an optional callback invoked whenever
@@ -3540,6 +3591,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 	// This is used to handle the parser errors
 	parserErrGrp, parserCtx := errgroup.WithContext(ctx)
+	parserCtx = withConnNoCADecision(parserCtx)
 	parserCtx = context.WithValue(parserCtx, models.ErrGroupKey, parserErrGrp)
 	parserCtx = context.WithValue(parserCtx, models.ClientConnectionIDKey, fmt.Sprint(clientConnID))
 	parserCtx = context.WithValue(parserCtx, models.DestConnectionIDKey, fmt.Sprint(destConnID))
@@ -3846,11 +3898,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// the real srcConn/dstConn variables the deferred close uses —
 			// not to copies. See recordMySQLOutgoing's doc comment.
 			var mysqlUpgrader models.TLSUpgrader
-			if p.shouldNoCATLS(rule.Mode, NoCATLSPassthroughInfo{
+			if p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
 				DstAddr:  dstAddr,
 				SrcPort:  sourcePort,
 				SrcPID:   outgoingOpts.SrcPid,
-				Protocol: string(integrations.MYSQL),
+				Protocol: noCADBProtocolName(string(integrations.MYSQL)),
 			}) {
 				mysqlUpgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(integrations.MYSQL))
 			} else {
@@ -3922,11 +3974,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// 'quit', etc.) off the default code path.
 	pgNoCA := false
 	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
-		pgNoCA = p.shouldNoCATLS(rule.Mode, NoCATLSPassthroughInfo{
+		pgNoCA = p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
 			DstAddr:  dstAddr,
 			SrcPort:  sourcePort,
 			SrcPID:   outgoingOpts.SrcPid,
-			Protocol: string(integrations.POSTGRES_V2),
+			Protocol: noCADBProtocolName(string(integrations.POSTGRES_V2)),
 		})
 	}
 	if !pgNoCA && agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
@@ -4151,7 +4203,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			SrcPort: sourcePort,
 			SrcPID:  outgoingOpts.SrcPid,
 		}
-		if p.shouldNoCATLS(rule.Mode, info) {
+		if p.shouldNoCATLSForConn(parserCtx, rule.Mode, info) {
 			p.notifyNoCATLSPassthrough(info)
 			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
 				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
@@ -4671,11 +4723,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if parserType == integrations.MYSQL ||
 				parserType == integrations.POSTGRES_V2 ||
 				parserType == integrations.POSTGRES_V3 {
-				if p.shouldNoCATLS(rule.Mode, NoCATLSPassthroughInfo{
+				if p.shouldNoCATLSForConn(parserCtx, rule.Mode, NoCATLSPassthroughInfo{
 					DstAddr:  dstAddr,
 					SrcPort:  sourcePort,
 					SrcPID:   outgoingOpts.SrcPid,
-					Protocol: string(parserType),
+					Protocol: noCADBProtocolName(string(parserType)),
 				}) {
 					upgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(parserType))
 				} else {

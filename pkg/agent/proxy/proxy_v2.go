@@ -360,11 +360,11 @@ func (p *Proxy) recordViaSupervisor(
 			srcPort = tcpAddr.Port
 		}
 	}
-	if p.shouldNoCATLS(models.MODE_RECORD, NoCATLSPassthroughInfo{
+	if p.shouldNoCATLSForConn(ctx, models.MODE_RECORD, NoCATLSPassthroughInfo{
 		DstAddr:  dstAddr,
 		SrcPort:  srcPort,
 		SrcPID:   opts.SrcPid,
-		Protocol: string(parserType),
+		Protocol: noCADBProtocolName(string(parserType)),
 	}) {
 		// In no-CA record mode (global or selective for a tapped process), never
 		// terminate in-band DB TLS upgrades with a Keploy MITM CA. Leaving

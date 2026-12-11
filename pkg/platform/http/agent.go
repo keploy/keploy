@@ -4256,15 +4256,20 @@ func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
 	return errors.Is(caErr, errAgentNoCARecord) && mode == models.MODE_RECORD
 }
 
-// fetchAgentCA retrieves the running agent's MITM CA public certificate over the
-// token-authenticated control-plane API. a.client already carries the bearer
-// token, so this inherits the same guard as every other control-plane call. The
-// returned bytes are a PEM certificate — public material, never the private key.
-func (a *AgentClient) fetchAgentCA(ctx context.Context) ([]byte, error) {
-	pem, _, err := a.fetchAgentCAWithFlags(ctx)
-	return pem, err
+// shouldSkipJavaTrustStore reports whether the native client may omit creating
+// a per-run Java JKS truststore and modifying JAVA_TOOL_OPTIONS. Only true
+// when the agent explicitly sent X-Keploy-Skip-Java-TrustStore: 1 AND the
+// client is running in MODE_RECORD (never in replay/test mode).
+func shouldSkipJavaTrustStore(skipHeader bool, mode models.Mode) bool {
+	return skipHeader && mode == models.MODE_RECORD
 }
 
+// fetchAgentCAWithFlags retrieves the running agent's MITM CA public
+// certificate over the token-authenticated control-plane API, along with
+// whether the agent asked to skip per-run Java truststore setup. a.client
+// already carries the bearer token, so this inherits the same guard as every
+// other control-plane call. The returned bytes are a PEM certificate — public
+// material, never the private key.
 func (a *AgentClient) fetchAgentCAWithFlags(ctx context.Context) ([]byte, bool, error) {
 	url := fmt.Sprintf("%s/ca", a.conf.AgentURI())
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
@@ -4660,7 +4665,7 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 			// TODO : Proxy or TLS should not be imported in the agent
 			// This is done because to set env variable for TLS
 			caOpts := ptls.CAEnvOptions{
-				SkipJavaTrustStore: skipJavaTrustStore && opts.Mode == models.MODE_RECORD,
+				SkipJavaTrustStore: shouldSkipJavaTrustStore(skipJavaTrustStore, opts.Mode),
 			}
 			if err = ptls.SetupCaCertEnvWithOptions(ctx, a.logger, certPEM, caOpts); err != nil {
 				utils.LogError(a.logger, err, "failed to set TLS environment")

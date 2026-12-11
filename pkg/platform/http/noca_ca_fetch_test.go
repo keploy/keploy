@@ -31,9 +31,9 @@ func TestFetchAgentCANoCARecordHandling(t *testing.T) {
 			w.Header().Set(models.AgentNoCAHeader, "1")
 			w.WriteHeader(http.StatusNoContent)
 		})
-		pem, err := cli.fetchAgentCA(context.Background())
-		if !errors.Is(err, errAgentNoCARecord) || len(pem) != 0 {
-			t.Fatalf("got pem=%d err=%v, want errAgentNoCARecord", len(pem), err)
+		pem, skipJava, err := cli.fetchAgentCAWithFlags(context.Background())
+		if !errors.Is(err, errAgentNoCARecord) || len(pem) != 0 || skipJava {
+			t.Fatalf("got pem=%d skipJava=%v err=%v, want errAgentNoCARecord", len(pem), skipJava, err)
 		}
 		if !shouldSkipClientCASetup(err, models.MODE_RECORD) {
 			t.Fatal("shouldSkipClientCASetup must return true in MODE_RECORD")
@@ -47,7 +47,7 @@ func TestFetchAgentCANoCARecordHandling(t *testing.T) {
 		cli := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		})
-		_, err := cli.fetchAgentCA(context.Background())
+		_, _, err := cli.fetchAgentCAWithFlags(context.Background())
 		if err == nil || errors.Is(err, errAgentNoCARecord) {
 			t.Fatalf("bare 204 must fail closed (not errAgentNoCARecord), got %v", err)
 		}
@@ -57,7 +57,7 @@ func TestFetchAgentCANoCARecordHandling(t *testing.T) {
 		cli := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "CA not ready", http.StatusServiceUnavailable)
 		})
-		_, err := cli.fetchAgentCA(context.Background())
+		_, _, err := cli.fetchAgentCAWithFlags(context.Background())
 		if err == nil || errors.Is(err, errAgentNoCARecord) {
 			t.Fatalf("503 must fail closed, got %v", err)
 		}
@@ -75,6 +75,15 @@ func TestFetchAgentCANoCARecordHandling(t *testing.T) {
 		pem, skipJava, err := cli.fetchAgentCAWithFlags(context.Background())
 		if err != nil || len(pem) == 0 || !skipJava {
 			t.Fatalf("got pem=%d skipJava=%v err=%v, want non-empty pem + skipJava=true + nil err", len(pem), skipJava, err)
+		}
+		if !shouldSkipJavaTrustStore(skipJava, models.MODE_RECORD) {
+			t.Fatal("shouldSkipJavaTrustStore must return true in MODE_RECORD when header is 1")
+		}
+		if shouldSkipJavaTrustStore(skipJava, models.MODE_TEST) {
+			t.Fatal("shouldSkipJavaTrustStore must NEVER return true in MODE_TEST (replay)")
+		}
+		if shouldSkipJavaTrustStore(skipJava, models.MODE_OFF) {
+			t.Fatal("shouldSkipJavaTrustStore must NEVER return true in MODE_OFF")
 		}
 	})
 

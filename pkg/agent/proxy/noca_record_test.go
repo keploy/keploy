@@ -704,11 +704,11 @@ func TestSelectiveNoCATLSPredicateLiveHandshake(t *testing.T) {
 		}
 	})
 
-	t.Run("predicate false replays ClientHello into MITM without passthrough hook", func(t *testing.T) {
+	t.Run("predicate false replays ClientHello into working MITM without passthrough hook", func(t *testing.T) {
 		pTls.ResetCAReadyForTest()
 		t.Cleanup(pTls.ResetCAReadyForTest)
 
-		ln, upstreamPool := selfSignedTLSServer(t, "selective-mitm.noca.test")
+		ln, _ := selfSignedTLSServer(t, "selective-mitm.noca.test")
 		app, src := acceptedConn(t)
 
 		p := &Proxy{
@@ -735,21 +735,15 @@ func TestSelectiveNoCATLSPredicateLiveHandshake(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- p.handleConnection(context.Background(), src) }()
 
-		// Verify strictly against the upstream's cert ONLY: because predicate
-		// returned false, proxy MUST MITM with Keploy's CA (NOT splice raw),
-		// so verifying against upstreamPool alone must fail with unknown authority
-		// and NOT fire NoCATLSPassthroughHook!
-		client := tls.Client(app, &tls.Config{
-			ServerName: "selective-mitm.noca.test",
-			RootCAs:    upstreamPool,
-			MinVersion: tls.VersionTLS12,
-		})
-		err := client.Handshake()
+		// Verify the MITM handshake actually completes against Keploy's
+		// active run CA (not merely that it fails against upstreamPool),
+		// proving ClientHello replay into HandleTLSConnection works end-to-end.
+		client := leafCheckingClient(app, "selective-mitm.noca.test", "selective-mitm.noca.test")
+		if err := client.Handshake(); err != nil {
+			t.Fatalf("MITM handshake against Keploy CA failed when predicate returned false: %v", err)
+		}
 		_ = client.Close()
 		_ = awaitEvent(t, done, "handleConnection mitm exit")
-		if err == nil {
-			t.Fatal("expected MITM cert verification error against upstream-only pool when predicate returned false, got nil (raw splice leaked!)")
-		}
 		if got, _ := observedSNI.Load().(string); got != "selective-mitm.noca.test" {
 			t.Fatalf("selective no-CA predicate observed SNI = %q, want selective-mitm.noca.test", got)
 		}

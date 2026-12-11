@@ -400,6 +400,32 @@ func (p *Proxy) hijackAndMITM(ctx context.Context, srcConn, dstConn net.Conn, bu
 	defer srcConn.Close()
 	defer dstConn.Close()
 
+	// Respect global or selective no-CA TLS passthrough in record mode so
+	// opportunistic TLS intercept never breaks a process whose TLS must be
+	// spliced raw.
+	if p.noCARecord.Load() || p.HasNoCATLSPredicate() {
+		srcPort := 0
+		if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
+			srcPort = tcpAddr.Port
+		}
+		sni, _, _ := serverNameOf(bytes.NewReader(bufferedClientHello))
+		info := NoCATLSPassthroughInfo{
+			DstAddr: dstAddr,
+			SNI:     sni,
+			SrcPort: srcPort,
+			SrcPID:  opts.SrcPid,
+		}
+		if p.shouldNoCATLSForConn(ctx, models.MODE_RECORD, info) {
+			p.notifyNoCATLSPassthrough(info)
+			if len(bufferedClientHello) > 0 {
+				if werr := replayWithheldHandshake(dstConn, bufferedClientHello); werr != nil {
+					return firstNonShutdownErr(werr, nil)
+				}
+			}
+			return relayPlaintext(ctx, srcConn, dstConn)
+		}
+	}
+
 	// Wrap srcConn so the next read returns the buffered ClientHello
 	// bytes first, then the rest of the live socket. tls.Server will
 	// consume the ClientHello from this wrapped reader.
