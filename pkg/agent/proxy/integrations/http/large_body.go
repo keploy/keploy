@@ -250,8 +250,24 @@ func readResponseV2OrStopWithHook(
 	discardBody bool,
 	onChunk func(fakeconn.Chunk) error,
 ) (time.Time, error) {
+	return readResponseV2OrStopWithOpenTracker(ctx, stream, msg, rs, frame, writes, stop, lastRead, discardBody, onChunk, nil)
+}
+
+func readResponseV2OrStopWithOpenTracker(
+	ctx context.Context,
+	stream *fakeconn.FakeConn,
+	msg *[]byte,
+	rs *respSpillState,
+	frame *messageFrame,
+	writes *[]respWrite,
+	stop <-chan struct{},
+	lastRead *time.Time,
+	discardBody bool,
+	onChunk func(fakeconn.Chunk) error,
+	openTrack *openCallTracker,
+) (time.Time, error) {
 	if rs == nil {
-		return readMessageV2OrStopWithHook(stream, msg, frame, writes, stop, lastRead, onChunk)
+		return readMessageV2OrStopWithOpenTracker(stream, msg, frame, writes, stop, lastRead, onChunk, openTrack)
 	}
 	var lastWr time.Time
 
@@ -259,16 +275,20 @@ func readResponseV2OrStopWithHook(
 		if rs.done {
 			return lastWr, nil
 		}
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 	}
 
 	// Check whether *msg already completes or should transition to spill.
-	if transitioned, done, err := maybeStartRespSpill(ctx, msg, rs, frame, discardBody); err != nil {
+	var initReadAt time.Time
+	if lastRead != nil {
+		initReadAt = *lastRead
+	}
+	if transitioned, done, err := maybeStartRespSpillWithOpenTracker(ctx, msg, rs, frame, discardBody, openTrack, initReadAt); err != nil {
 		return lastWr, err
 	} else if done {
 		return lastWr, nil
 	} else if transitioned {
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 	}
 
 	_, done, err := frame.end(*msg)
@@ -288,7 +308,7 @@ func readResponseV2OrStopWithHook(
 		// If the header just completed, either pre-size the buffer once (medium
 		// Content-Length) or transition into streaming spill (large body).
 		var end int
-		if transitioned, sdone, serr := maybeStartRespSpillAfterAppend(ctx, stream, msg, from, len(c.Bytes), rs, frame, discardBody); serr != nil {
+		if transitioned, sdone, serr := maybeStartRespSpillAfterAppend(ctx, stream, msg, from, len(c.Bytes), rs, frame, discardBody, openTrack, c.ReadAt); serr != nil {
 			return lastWr, serr
 		} else if transitioned {
 			if !c.WrittenAt.IsZero() {
@@ -303,7 +323,7 @@ func readResponseV2OrStopWithHook(
 			if sdone {
 				return lastWr, nil
 			}
-			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk)
+			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 			if !lw.IsZero() {
 				lastWr = lw
 			}
@@ -327,6 +347,9 @@ func readResponseV2OrStopWithHook(
 		if writes != nil {
 			noteWrite(writes, len(*msg), c.WrittenAt)
 		}
+		if openTrack != nil && !done && err == nil {
+			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
+		}
 	}
 	return lastWr, err
 }
@@ -335,6 +358,10 @@ func readResponseV2OrStopWithHook(
 // prefetched 100-continue response or post-OpenAtStop retry) and transitions to
 // streaming spill when the body exceeds largeRespSpillThreshold.
 func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool) (transitioned, done bool, err error) {
+	return maybeStartRespSpillWithOpenTracker(ctx, msg, rs, frame, discardBody, nil, time.Time{})
+}
+
+func maybeStartRespSpillWithOpenTracker(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
 	head, bodyStart, status, ok := messageHead(*msg, true)
 	if !ok {
 		return false, false, nil
@@ -384,6 +411,9 @@ func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, f
 	// Release the large backing array immediately; keep only the small header block.
 	headCopy := make([]byte, bodyStart)
 	copy(headCopy, (*msg)[:bodyStart])
+	if openTrack != nil && !openTrack.registered && !rs.done {
+		openTrack.onSpillTransition(headCopy, prefix, readAt)
+	}
 	*msg = headCopy
 	return true, rs.done, nil
 }
@@ -401,6 +431,8 @@ func maybeStartRespSpillAfterAppend(
 	rs *respSpillState,
 	frame *messageFrame,
 	discardBody bool,
+	openTrack *openCallTracker,
+	readAt time.Time,
 ) (transitioned, done bool, err error) {
 	head, bodyStart, status, ok := messageHead(*msg, true)
 	if !ok {
@@ -469,6 +501,18 @@ func maybeStartRespSpillAfterAppend(
 
 	headCopy := make([]byte, bodyStart)
 	copy(headCopy, (*msg)[:bodyStart])
+	if openTrack != nil && !rs.done {
+		if !openTrack.registered {
+			openTrack.onSpillTransition(headCopy, prefix[:consumedPrefix], readAt)
+		} else {
+			start := max(from, bodyStart)
+			if start < usedTotal {
+				openTrack.onSpilledChunk((*msg)[start:usedTotal], readAt)
+			} else {
+				openTrack.onSpilledChunk(nil, readAt)
+			}
+		}
+	}
 	*msg = headCopy
 	return true, rs.done, nil
 }
@@ -504,7 +548,7 @@ func (rs *respSpillState) consumePrefixBounded(prefix []byte) (int, error) {
 	return len(prefix), nil
 }
 
-func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error) (time.Time, error) {
+func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error, openTrack *openCallTracker) (time.Time, error) {
 	var lastWr time.Time
 	var discardScratch [largeBodyCopyBufBytes]byte
 	for !rs.done {
@@ -559,6 +603,9 @@ func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writ
 		}
 		if writes != nil && !rs.discard {
 			noteWrite(writes, rs.headLen+int(rs.bodyRead), c.WrittenAt)
+		}
+		if openTrack != nil && !rs.done {
+			openTrack.onSpilledChunk(c.Bytes[:take], c.ReadAt)
 		}
 	}
 	return lastWr, nil

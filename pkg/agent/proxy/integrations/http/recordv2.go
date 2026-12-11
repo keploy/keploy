@@ -85,9 +85,16 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		openAtStopPerConn bool
 		openAtStopSkipped int
 		activeRespSpill   *respSpillState
+		activeOpen        *openCallTracker
 		pendingConfirm    *pendingRealignEmit
 		gap               http1GapState
 	)
+	defer func() {
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
+		}
+	}()
 	fallbackDest := fallbackDestForSession(sess)
 	emitConfirmed := func(p *pendingRealignEmit, notifyResynced bool) {
 		if p == nil {
@@ -642,7 +649,14 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// lastRead is when the upstream last sent anything for the call, by
 		// capture time (ReadAt), the clock the stop's decisions read.
 		lastRead := firstRespChunk.ReadAt
-		gotLastWritten, err := readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, bodyStop, &lastRead, handledOpenAtStop, onDestChunk)
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
+		}
+		if obs := h.openCallObserverFor(sess); obs != nil {
+			activeOpen = newOpenCallTracker(obs, sess, h, finalReq, reqTs, resTs, lastRead, destPort)
+		}
+		gotLastWritten, err := readResponseV2OrStopWithOpenTracker(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, bodyStop, &lastRead, handledOpenAtStop, onDestChunk, activeOpen)
 		for errors.Is(err, fakeconn.ErrStopped) {
 			stopAt, held, herr := bodyHeldAtStop(sess)
 			var lw time.Time
@@ -655,7 +669,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			case !held:
 				// Bytes captured before the stop are still to come: read on
 				// to the stop's mark.
-				lw, err = readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, closedStopCh, &lastRead, handledOpenAtStop, onDestChunk)
+				lw, err = readResponseV2OrStopWithOpenTracker(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, closedStopCh, &lastRead, handledOpenAtStop, onDestChunk, activeOpen)
 			default:
 				if justRealigned || confirmingPending {
 					if rerr := validateRealignedResponseEnd(sess.DestStream, firstChunk.ConnSeq, realignLastRespSeq, respBytesRead()); rerr != nil {
@@ -721,11 +735,15 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// The rest, if it ever comes, is read for the connection's
 				// framing only once the call is recorded open at the stop
 				// (handledOpenAtStop, below), and as before when it is not.
-				lw, err = readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, nil, &lastRead, handledOpenAtStop, onDestChunk)
+				lw, err = readResponseV2OrStopWithOpenTracker(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, nil, &lastRead, handledOpenAtStop, onDestChunk, activeOpen)
 			}
 			if !lw.IsZero() {
 				gotLastWritten = lw
 			}
+		}
+		if activeOpen != nil {
+			activeOpen.close()
+			activeOpen = nil
 		}
 		if errors.Is(err, errHTTP1ResponseGap) {
 			// A capture hole arrived mid-response. The post-gap chunk was left
@@ -2026,6 +2044,10 @@ func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageF
 }
 
 func readMessageV2OrStopWithHook(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error) (time.Time, error) {
+	return readMessageV2OrStopWithOpenTracker(stream, msg, frame, writes, stop, lastRead, onChunk, nil)
+}
+
+func readMessageV2OrStopWithOpenTracker(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error, openTrack *openCallTracker) (time.Time, error) {
 	var lastWr time.Time
 	_, done, err := frame.end(*msg)
 	for !done && err == nil {
@@ -2065,6 +2087,9 @@ func readMessageV2OrStopWithHook(stream *fakeconn.FakeConn, msg *[]byte, frame *
 		}
 		if writes != nil {
 			noteWrite(writes, len(*msg), c.WrittenAt)
+		}
+		if openTrack != nil && !done && err == nil {
+			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
 		}
 	}
 	return lastWr, err
