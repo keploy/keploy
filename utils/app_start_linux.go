@@ -20,6 +20,10 @@ func processStartTimeOf(pid int) uint64 {
 	if err != nil {
 		return 0
 	}
+	return parseProcStatStartTime(data)
+}
+
+func parseProcStatStartTime(data []byte) uint64 {
 	closeIdx := bytes.LastIndexByte(data, ')')
 	if closeIdx < 0 {
 		return 0

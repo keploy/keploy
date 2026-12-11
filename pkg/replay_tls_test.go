@@ -750,31 +750,31 @@ func TestReplayTLS_HelperEdgeCases(t *testing.T) {
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS11,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, allow); err == nil {
 			t.Fatal("expected TLS 1.1 to be rejected")
 		}
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: nil,
-		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, allow); err == nil {
 			t.Fatal("expected empty PeerCertificates to be rejected")
 		}
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: []*x509.Certificate{nil},
-		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, allow); err == nil {
 			t.Fatal("expected nil leaf certificate to be rejected")
 		}
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS12,
 			PeerCertificates: []*x509.Certificate{{Raw: []byte("not-valid-der")}},
-		}, "verify-edge.test", local, remote, true, nil, allow); err == nil {
+		}, "verify-edge.test", local, remote, true, allow); err == nil {
 			t.Fatal("expected unparseable leaf certificate to be rejected")
 		}
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, true, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		}, "verify-edge.test", local, remote, true, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
 			return false, nil
 		}); err == nil {
 			t.Fatal("expected revoked ownership to be rejected")
@@ -782,7 +782,7 @@ func TestReplayTLS_HelperEdgeCases(t *testing.T) {
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, true, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		}, "verify-edge.test", local, remote, true, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
 			return true, errors.New("lookup failed")
 		}); err == nil {
 			t.Fatal("expected checker error to be rejected")
@@ -790,21 +790,21 @@ func TestReplayTLS_HelperEdgeCases(t *testing.T) {
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, true, nil, allow); err != nil {
+		}, "verify-edge.test", local, remote, true, allow); err != nil {
 			t.Fatalf("expected valid cert and owned peer to pass, got %v", err)
 		}
 		// Unanchored pre-check (e.g. accept() race) recovers when VerifyConnection confirms ownership.
 		if err := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, false, nil, allow); err != nil {
+		}, "verify-edge.test", local, remote, false, allow); err != nil {
 			t.Fatalf("expected unanchored pre-check to pass when VerifyConnection proves ownership, got %v", err)
 		}
 		// Unowned self-signed cert fails closed with wrapped x509 error, reason, and --app-ca hint.
 		unownedErr := verifyReplayPeerConnection(context.Background(), tls.ConnectionState{
 			Version:          tls.VersionTLS13,
 			PeerCertificates: []*x509.Certificate{parsedLeaf},
-		}, "verify-edge.test", local, remote, false, nil, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		}, "verify-edge.test", local, remote, false, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
 			return false, errors.New("proc fd permission denied")
 		})
 		assertUnknownAuthorityErr(t, unownedErr, "unowned wrapped error")
@@ -946,6 +946,11 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 		defer func() { _ = ln.Close() }()
 		stopAccept := make(chan struct{})
 		acceptDone := make(chan struct{})
+		defer func() {
+			close(stopAccept)
+			_ = ln.Close()
+			<-acceptDone
+		}()
 		go func() {
 			defer close(acceptDone)
 			c, aErr := ln.Accept()
@@ -970,9 +975,6 @@ func TestReplayTLS_HandshakeRespectsDialContextDeadline(t *testing.T) {
 		dialCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 		defer cancel()
 		conn, err := tr.DialTLSContext(dialCtx, "tcp", ln.Addr().String())
-		close(stopAccept)
-		_ = ln.Close()
-		<-acceptDone
 		if conn != nil {
 			_ = conn.Close()
 		}
@@ -1033,4 +1035,105 @@ func TestReplayTLS_FailClosedWrapsErrorWithReasonAndAppCAHint(t *testing.T) {
 	if !strings.Contains(err.Error(), "--app-ca") {
 		t.Fatalf("expected wrapped error to mention --app-ca remedy, got %v", err)
 	}
+}
+
+func TestReplayTLS_FallbackRejectsEmptyServerName(t *testing.T) {
+	cert := replayTLSNewCert(t, "example.internal", 99)
+	leaf, err := x509.ParseCertificate(cert.tls.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("verifyPeerWithRoots rejects empty serverName even for CA-trusted cert", func(t *testing.T) {
+		if err := verifyPeerWithRoots(leaf, nil, "example.internal", cert.pool); err != nil {
+			t.Fatalf("precondition failed: valid serverName should verify against cert.pool, got %v", err)
+		}
+		if err := verifyPeerWithRoots(leaf, nil, "", cert.pool); err == nil {
+			t.Fatal("empty serverName must be rejected even when leaf is signed by a trusted CA")
+		}
+		if err := verifyPeerWithRoots(leaf, nil, "   ", cert.pool); err == nil {
+			t.Fatal("whitespace-only serverName must be rejected even when leaf is signed by a trusted CA")
+		}
+	})
+
+	t.Run("handshakeReplayTLS fail-closed rejects empty serverName", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		rawConn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rawConn.Close() }()
+
+		tlsConn, err := handshakeReplayTLS(
+			context.Background(),
+			rawConn,
+			"",
+			nil,
+			nil,
+			func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return false, nil
+			},
+		)
+		if tlsConn != nil {
+			_ = tlsConn.Close()
+		}
+		if err == nil {
+			t.Fatal("expected empty serverName fail-closed handshake to fail")
+		}
+		if !strings.Contains(err.Error(), "serverName") || !strings.Contains(err.Error(), "--app-ca") {
+			t.Fatalf("expected error to report empty serverName and --app-ca hint, got %v", err)
+		}
+	})
+
+	t.Run("SimulateGRPC empty authority host fails closed on unowned peer", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{cert.tls},
+			NextProtos:   []string{"h2"},
+		})
+		t.Cleanup(func() { _ = tlsLn.Close() })
+		srv := grpc.NewServer()
+		go func() { _ = srv.Serve(tlsLn) }()
+		t.Cleanup(srv.Stop)
+
+		_, port, err := net.SplitHostPort(ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := &models.TestCase{
+			Name: "grpc-empty-authority-host",
+			GrpcReq: models.GrpcReq{
+				Headers: models.GrpcHeaders{
+					PseudoHeaders: map[string]string{
+						":scheme":    "https",
+						":authority": ":" + port,
+						":path":      "/svc.Echo/Ping",
+					},
+					OrdinaryHeaders: map[string]string{
+						"content-type": "application/grpc",
+					},
+				},
+			},
+		}
+		_, err = SimulateGRPC(context.Background(), tc, "set", zap.NewNop(), SimulationConfig{
+			APITimeout: 5,
+			ConfigHost: "127.0.0.1",
+			PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+				return false, nil
+			},
+		})
+		if err == nil {
+			t.Fatal("expected SimulateGRPC with empty :authority host and unowned peer to fail closed")
+		}
+		if !strings.Contains(err.Error(), "serverName") {
+			t.Fatalf("expected empty serverName rejection in error, got %v", err)
+		}
+	})
 }
