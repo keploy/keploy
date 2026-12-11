@@ -156,6 +156,11 @@ type ChildOutputCopy struct {
 // mode, where a deadline does not wake a read already blocked on it. Its
 // copy is waited on (Done) before it is closed, and ends at EIO, once the
 // kernel has moved to it all the command wrote.
+type flushWriter interface {
+	io.Writer
+	Flush() error
+}
+
 func StartChildOutputCopy(dst io.Writer, src *os.File, keep bool) *ChildOutputCopy {
 	var cw *keployLog.ChildOutputWriter
 	if _, isTee := dst.(teeWriter); isTee {
@@ -163,10 +168,14 @@ func StartChildOutputCopy(dst io.Writer, src *os.File, keep bool) *ChildOutputCo
 	} else {
 		cw = keployLog.NewChildOutputWriter(dropErrors{dst})
 	}
+	return startChildOutputCopyCustom(cw, src, keep)
+}
+
+func startChildOutputCopyCustom(dst flushWriter, src *os.File, keep bool) *ChildOutputCopy {
 	c := &ChildOutputCopy{
 		src:      src,
-		dst:      cw,
-		flush:    func() { _ = cw.Flush() },
+		dst:      dst,
+		flush:    func() { _ = dst.Flush() },
 		keep:     keep,
 		drainReq: make(chan struct{}),
 		drained:  make(chan struct{}),

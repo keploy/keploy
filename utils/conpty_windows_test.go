@@ -1,0 +1,740 @@
+//go:build windows
+
+package utils
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	keployLog "go.keploy.io/server/v3/utils/log"
+	"go.uber.org/zap"
+	"golang.org/x/sys/windows"
+)
+
+const (
+	conptyHelperRoleEnv = "KEPLOY_CONPTY_HELPER_ROLE"
+	conptyHelperDirEnv  = "KEPLOY_CONPTY_HELPER_DIR"
+)
+
+// TestConPTYHelper is the subprocess dispatcher for ConPTY Windows tests. It
+// exits immediately unless KEPLOY_CONPTY_HELPER_ROLE is set.
+func TestConPTYHelper(t *testing.T) {
+	role := os.Getenv(conptyHelperRoleEnv)
+	if role == "" {
+		return
+	}
+	dir := os.Getenv(conptyHelperDirEnv)
+	switch role {
+	case "console-check":
+		h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
+		if err != nil || h == 0 || h == windows.InvalidHandle {
+			fmt.Fprintf(os.Stderr, "invalid stdout handle: h=%v err=%v\n", h, err)
+			os.Exit(11)
+		}
+		var mode uint32
+		if err := windows.GetConsoleMode(h, &mode); err != nil {
+			fmt.Fprintf(os.Stderr, "GetConsoleMode failed: %v\n", err)
+			os.Exit(12)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "console-mode"), []byte(fmt.Sprintf("ok:%d", mode)), 0o600)
+		os.Exit(0)
+
+	case "parent-ignore-ctrlc":
+		// Explicitly force CONSOLE_IGNORE_CTRL_C on this stand-in keploy
+		// process (matching sshd/CI/CREATE_NEW_PROCESS_GROUP parents), then
+		// launch and stop a child inside ConPTY.
+		_, _, _ = procSetConsoleCtrlHandler.Call(0, 1)
+		out := standInOutcome{
+			ConsoleBefore: consoleState(),
+			Stops:         []stopRowOutcome{stopOne(dir)},
+			ConsoleAfter:  consoleState(),
+		}
+		b, _ := json.Marshal(out)
+		if err := os.WriteFile(filepath.Join(dir, "stop.json"), b, 0o600); err != nil {
+			os.Exit(4)
+		}
+		os.Exit(0)
+
+	case "env-marker":
+		val := os.Getenv("KEPLOY_SEAM_TEST_VAR")
+		_ = os.WriteFile(filepath.Join(dir, "marker"), []byte(val), 0o600)
+		os.Exit(0)
+
+	case "fast-lines":
+		for i := 1; i <= 50; i++ {
+			fmt.Printf("CONPTY-LINE-%02d\n", i)
+		}
+		os.Exit(0)
+
+	case "orphan-parent":
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(21)
+		}
+		child := exec.Command(exe, "-test.run=TestConPTYHelper$")
+		child.Env = append(os.Environ(), conptyHelperRoleEnv+"=orphan-sleeper", conptyHelperDirEnv+"="+dir)
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(22)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "grandchild.pid"), []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		fmt.Println("PARENT-DONE")
+		os.Exit(0)
+
+	case "orphan-sleeper":
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+
+	case "stdin-echo":
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			os.Exit(31)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "stdin-got"), b, 0o600)
+		fmt.Printf("STDIN-BYTES=%d\n", len(b))
+		os.Exit(0)
+
+	case "secret-ansi":
+		fmt.Print("\x1b[2J\x1b[?25l\x1b[32mhello PERSISTED_SECRET\x1b[0m\x1b[?25h\nDONE-ANSI\n")
+		os.Exit(0)
+
+	case "ignore-ctrlc":
+		signal.Ignore(os.Interrupt)
+		_, _, _ = procSetConsoleCtrlHandler.Call(0, 1)
+		_ = os.WriteFile(filepath.Join(dir, "ready"), []byte(strconv.Itoa(os.Getppid())), 0o600)
+		time.Sleep(3 * time.Minute)
+		os.Exit(0)
+
+	case "exit-42":
+		os.Exit(42)
+
+	case "wait-resize":
+		_ = os.WriteFile(filepath.Join(dir, "ready"), []byte(strconv.Itoa(os.Getppid())), 0o600)
+		h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
+		if err != nil || h == 0 || h == windows.InvalidHandle {
+			os.Exit(51)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			var info windows.ConsoleScreenBufferInfo
+			if err := windows.GetConsoleScreenBufferInfo(h, &info); err == nil {
+				cols := info.Window.Right - info.Window.Left + 1
+				rows := info.Window.Bottom - info.Window.Top + 1
+				if cols == 100 && rows == 40 {
+					_ = os.WriteFile(filepath.Join(dir, "resized"), []byte(fmt.Sprintf("%dx%d", cols, rows)), 0o600)
+					os.Exit(0)
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		os.Exit(52)
+
+	case "vt-mode-refcount":
+		conOut, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open CONOUT$: %v\n", err)
+			os.Exit(61)
+		}
+		defer func() { _ = conOut.Close() }()
+		h := windows.Handle(conOut.Fd())
+		var origMode uint32
+		if err := windows.GetConsoleMode(h, &origMode); err != nil {
+			fmt.Fprintf(os.Stderr, "GetConsoleMode orig: %v\n", err)
+			os.Exit(62)
+		}
+		// Force ENABLE_VIRTUAL_TERMINAL_PROCESSING off initially so we prove
+		// acquireStdoutVTMode turns it on and restores the exact original mode.
+		baseMode := origMode &^ windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+		if err := windows.SetConsoleMode(h, baseMode); err != nil {
+			fmt.Fprintf(os.Stderr, "SetConsoleMode base: %v\n", err)
+			os.Exit(63)
+		}
+		defer func() { _ = windows.SetConsoleMode(h, origMode) }()
+
+		keep1, rel1 := acquireStdoutVTMode(conOut)
+		keep2, rel2 := acquireStdoutVTMode(conOut)
+		if !keep1 || !keep2 {
+			fmt.Fprintf(os.Stderr, "expected keepSGR=true for both acquires: %v %v\n", keep1, keep2)
+			os.Exit(64)
+		}
+		var midMode uint32
+		_ = windows.GetConsoleMode(h, &midMode)
+		if midMode&windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+			fmt.Fprintf(os.Stderr, "VT flag not set while acquired: mode=%x\n", midMode)
+			os.Exit(65)
+		}
+		rel1()
+		var afterFirst uint32
+		_ = windows.GetConsoleMode(h, &afterFirst)
+		if afterFirst&windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+			fmt.Fprintf(os.Stderr, "VT flag cleared prematurely after first release: mode=%x\n", afterFirst)
+			os.Exit(66)
+		}
+		rel2()
+		var afterSecond uint32
+		_ = windows.GetConsoleMode(h, &afterSecond)
+		if afterSecond != baseMode {
+			fmt.Fprintf(os.Stderr, "VT mode not restored after final release: got=%x want=%x\n", afterSecond, baseMode)
+			os.Exit(67)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "vt-ok"), []byte("ok"), 0o600)
+		os.Exit(0)
+
+	default:
+		t.Fatalf("unknown %s %q", conptyHelperRoleEnv, role)
+	}
+}
+
+func conptyHelperCmd(t *testing.T) string {
+	t.Helper()
+	exe, err := stopRowExe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe + " -test.run=TestConPTYHelper$"
+}
+
+func noOpCancel(_ *exec.Cmd) func() error {
+	return func() error { return nil }
+}
+
+func TestConPTYPre1809ErrorNoFallback(t *testing.T) {
+	orig := conptyAvailable
+	conptyAvailable = func() error {
+		return errors.New("Windows Pseudo Console (ConPTY) is required; upgrade to Windows 10 version 1809")
+	}
+	t.Cleanup(func() { conptyAvailable = orig })
+
+	res := ExecuteCommand(context.Background(), zap.NewNop(), "echo should-not-run", Native, noOpCancel, 5*time.Second, nil, nil)
+	if res.Type != Init || res.Err == nil {
+		t.Fatalf("expected Init error when ConPTY is unavailable, got Type=%v Err=%v", res.Type, res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "1809") || !strings.Contains(res.Err.Error(), "ConPTY") {
+		t.Fatalf("unexpected pre-1809 error message: %v", res.Err)
+	}
+}
+
+func TestConPTYChildGetsRealConsoleHandlesAndMode(t *testing.T) {
+	dir := t.TempDir()
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=console-check", conptyHelperDirEnv + "=" + dir},
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand failed: type=%v err=%v", res.Type, res.Err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "console-mode"))
+	if err != nil {
+		t.Fatalf("child did not confirm console mode: %v", err)
+	}
+	if !strings.HasPrefix(string(got), "ok:") {
+		t.Fatalf("unexpected console-mode output: %q", string(got))
+	}
+}
+
+// Empirically proves that even when Keploy itself has CONSOLE_IGNORE_CTRL_C
+// enabled (CREATE_NEW_PROCESS_GROUP + SetConsoleCtrlHandler(NULL, TRUE), as
+// under sshd/CI), a child spawned inside ConPTY still receives 0x03 as
+// CTRL_C_EVENT and exits cleanly with no force-kill.
+func TestConPTYChildReceivesCtrlCEvenWhenParentIgnoresCtrlC(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=TestConPTYHelper$")
+	cmd.Env = append(os.Environ(), conptyHelperRoleEnv+"=parent-ignore-ctrlc", conptyHelperDirEnv+"="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	ended := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(ended)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-ended:
+			return
+		default:
+		}
+		_ = exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
+		<-ended
+	})
+
+	select {
+	case <-ended:
+		if waitErr != nil {
+			t.Fatalf("stand-in keploy failed: %v", waitErr)
+		}
+	case <-time.After(2 * time.Minute):
+		t.Fatal("stand-in keploy timed out")
+	}
+
+	b, err := os.ReadFile(filepath.Join(dir, "stop.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out standInOutcome
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out.ConsoleBefore, "attached") || !strings.HasPrefix(out.ConsoleAfter, "attached") {
+		t.Fatalf("stand-in console changed: before=%q after=%q", out.ConsoleBefore, out.ConsoleAfter)
+	}
+	if len(out.Stops) != 1 {
+		t.Fatalf("got %d stops, want 1", len(out.Stops))
+	}
+	checkTheStopReachedTheApp(t, out.Stops[0])
+}
+
+func TestConPTYEnterpriseStarterSeamCreateSuspendedResumeAndKill(t *testing.T) {
+	t.Run("suspended spawn mutates cmd.Env and runs only after Resume", func(t *testing.T) {
+		dir := t.TempDir()
+		markerPath := filepath.Join(dir, "marker")
+		var sawPID uint32
+
+		SetNativeAppStarterWithSpawn(func(cmd *exec.Cmd, spawn NativeProcessSpawn) error {
+			cmd.Env = append(cmd.Env, "KEPLOY_SEAM_TEST_VAR=injected-before-spawn")
+			sp, err := spawn(cmd, windows.CREATE_SUSPENDED)
+			if err != nil {
+				return err
+			}
+			sawPID = sp.PID
+			// Child must remain suspended until Resume is called.
+			time.Sleep(150 * time.Millisecond)
+			if _, statErr := os.Stat(markerPath); statErr == nil {
+				_ = sp.Kill()
+				return errors.New("child ran before Resume was called")
+			}
+			return sp.Resume()
+		})
+		t.Cleanup(func() { SetNativeAppStarterWithSpawn(nil) })
+
+		res := ExecuteCommand(
+			context.Background(),
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			noOpCancel,
+			15*time.Second,
+			nil,
+			[]string{conptyHelperRoleEnv + "=env-marker", conptyHelperDirEnv + "=" + dir},
+		)
+		if res.Err != nil {
+			t.Fatalf("ExecuteCommand failed: type=%v err=%v", res.Type, res.Err)
+		}
+		if sawPID == 0 {
+			t.Fatal("expected non-zero PID from NativeProcessSpawn")
+		}
+		got, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatalf("read marker: %v", err)
+		}
+		if string(got) != "injected-before-spawn" {
+			t.Fatalf("child env var = %q, want %q", string(got), "injected-before-spawn")
+		}
+	})
+
+	t.Run("Kill on setup failure cleans up process and ConPTY session", func(t *testing.T) {
+		dir := t.TempDir()
+		var killedPID uint32
+
+		SetNativeAppStarterWithSpawn(func(cmd *exec.Cmd, spawn NativeProcessSpawn) error {
+			sp, err := spawn(cmd, windows.CREATE_SUSPENDED)
+			if err != nil {
+				return err
+			}
+			killedPID = sp.PID
+			if kerr := sp.Kill(); kerr != nil {
+				return fmt.Errorf("Kill failed: %w", kerr)
+			}
+			return errors.New("simulated shim attach failure")
+		})
+		t.Cleanup(func() { SetNativeAppStarterWithSpawn(nil) })
+
+		res := ExecuteCommand(
+			context.Background(),
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			noOpCancel,
+			15*time.Second,
+			nil,
+			[]string{conptyHelperRoleEnv + "=env-marker", conptyHelperDirEnv + "=" + dir},
+		)
+		if res.Type != Init || res.Err == nil || !strings.Contains(res.Err.Error(), "simulated shim attach failure") {
+			t.Fatalf("unexpected result after Kill: type=%v err=%v", res.Type, res.Err)
+		}
+		if killedPID == 0 {
+			t.Fatal("expected non-zero PID")
+		}
+		if lookupConPTY(int(killedPID)) != nil {
+			t.Fatalf("ConPTY session leaked for killed PID %d", killedPID)
+		}
+		if running, _ := isWindowsProcessRunning(int(killedPID)); running {
+			t.Fatalf("killed suspended process %d is still running", killedPID)
+		}
+	})
+
+	t.Run("non-Native kind bypasses registered starter", func(t *testing.T) {
+		var called atomic.Bool
+		SetNativeAppStarterWithSpawn(func(cmd *exec.Cmd, spawn NativeProcessSpawn) error {
+			called.Store(true)
+			_, err := spawn(cmd, 0)
+			return err
+		})
+		t.Cleanup(func() { SetNativeAppStarterWithSpawn(nil) })
+
+		res := ExecuteCommand(context.Background(), zap.NewNop(), "echo ok", Empty, noOpCancel, 10*time.Second, nil, nil)
+		if res.Err != nil {
+			t.Fatalf("ExecuteCommand(Empty) failed: %v", res.Err)
+		}
+		if called.Load() {
+			t.Fatal("native starter must not be invoked for non-Native CmdType")
+		}
+	})
+}
+
+func TestConPTYFastExitDoesNotTruncateOutput(t *testing.T) {
+	var tee syncTeeBuffer
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=fast-lines"},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand failed: %v", res.Err)
+	}
+	got := tee.String()
+	for i := 1; i <= 50; i++ {
+		want := fmt.Sprintf("CONPTY-LINE-%02d", i)
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing line %q in fast-exit output:\n%s", want, got)
+		}
+	}
+}
+
+func TestConPTYOrphanGrandchildDoesNotHangExit(t *testing.T) {
+	dir := t.TempDir()
+	var tee syncTeeBuffer
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(dir, "grandchild.pid")); err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+				_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
+			}
+		}
+	})
+
+	start := time.Now()
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=orphan-parent", conptyHelperDirEnv + "=" + dir},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	elapsed := time.Since(start)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand failed: %v", res.Err)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("ExecuteCommand hung waiting for orphaned grandchild: took %s", elapsed)
+	}
+	if !strings.Contains(tee.String(), "PARENT-DONE") {
+		t.Fatalf("missing parent output before exit: %q", tee.String())
+	}
+}
+
+func TestConPTYStdinPipeDeliversRawBytesAndEOF(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("services:\n  app:\n    image: alpine:latest\n    command: [\"echo\", \"hello\"]\n")
+	var tee syncTeeBuffer
+
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		payload,
+		[]string{conptyHelperRoleEnv + "=stdin-echo", conptyHelperDirEnv + "=" + dir},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand(stdin) failed: %v", res.Err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "stdin-got"))
+	if err != nil {
+		t.Fatalf("read stdin-got: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("stdin mismatch:\ngot:  %q\nwant: %q", string(got), string(payload))
+	}
+	wantLine := fmt.Sprintf("STDIN-BYTES=%d", len(payload))
+	if !strings.Contains(tee.String(), wantLine) {
+		t.Fatalf("stdout missing %q, got %q", wantLine, tee.String())
+	}
+}
+
+func TestConPTYOutputTeeStripsVTAndRedactsSecrets(t *testing.T) {
+	keployLog.SetRedactor(ttyAwarePersistedRedactor{})
+	t.Cleanup(func() { keployLog.SetRedactor(nil) })
+
+	var tee syncTeeBuffer
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=secret-ansi"},
+		WithOutputTee(func() io.Writer { return &tee }),
+	)
+	if res.Err != nil {
+		t.Fatalf("ExecuteCommand failed: %v", res.Err)
+	}
+	got := tee.String()
+	if strings.ContainsRune(got, 0x1b) {
+		t.Fatalf("persisted tee leaked ANSI escape sequences: %q", got)
+	}
+	if strings.Contains(got, "PERSISTED_SECRET") {
+		t.Fatalf("persisted tee leaked secret: %q", got)
+	}
+	if !strings.Contains(got, "hello [CUT]") || !strings.Contains(got, "DONE-ANSI") {
+		t.Fatalf("persisted tee missing expected redacted text: %q", got)
+	}
+}
+
+func TestConPTYStopKillsUnstoppableChildAndReportsKilled(t *testing.T) {
+	origGrace := windowsInterruptGrace
+	windowsInterruptGrace = 1 * time.Second
+	t.Cleanup(func() { windowsInterruptGrace = origGrace })
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	killedCh := make(chan string, 1)
+	endedCh := make(chan CmdError, 1)
+	stop := func(cmd *exec.Cmd) func() error {
+		return func() error {
+			killed, err := InterruptProcessTreeKilled(zap.NewNop(), cmd.Process.Pid, syscall.SIGINT)
+			killedCh <- killed
+			return err
+		}
+	}
+
+	go func() {
+		endedCh <- ExecuteCommand(
+			ctx,
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			stop,
+			15*time.Second,
+			nil,
+			[]string{conptyHelperRoleEnv + "=ignore-ctrlc", conptyHelperDirEnv + "=" + dir},
+		)
+	}()
+
+	readyDeadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		select {
+		case res := <-endedCh:
+			t.Fatalf("ignore-ctrlc child exited prematurely: %v", res.Err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(readyDeadline) {
+			cancel()
+			t.Fatal("ignore-ctrlc child never became ready")
+		}
+	}
+
+	cancel()
+	var killed string
+	select {
+	case killed = <-killedCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("stop did not complete in 30s")
+	}
+	select {
+	case <-endedCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ExecuteCommand did not return after forced kill")
+	}
+	if !strings.Contains(killed, "so keploy killed it") || !strings.Contains(killed, "CTRL_C") {
+		t.Fatalf("killed = %q; want CTRL_C grace expiry + 'so keploy killed it'", killed)
+	}
+}
+
+func TestConPTYExitErrorPreservesExitCode(t *testing.T) {
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=exit-42"},
+	)
+	if res.Type != Runtime || res.Err == nil {
+		t.Fatalf("expected Runtime error, got type=%v err=%v", res.Type, res.Err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(res.Err, &exitErr) {
+		t.Fatalf("expected *exec.ExitError, got %T (%v)", res.Err, res.Err)
+	}
+	if exitErr.ExitCode() != 42 {
+		t.Fatalf("exit code = %d, want 42", exitErr.ExitCode())
+	}
+}
+
+func TestConPTYLiveResize(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ended := make(chan CmdError, 1)
+	go func() {
+		ended <- ExecuteCommand(
+			ctx,
+			zap.NewNop(),
+			conptyHelperCmd(t),
+			Native,
+			noOpCancel,
+			15*time.Second,
+			nil,
+			[]string{conptyHelperRoleEnv + "=wait-resize", conptyHelperDirEnv + "=" + dir},
+		)
+	}()
+
+	var ppid int
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && len(b) > 0 {
+			var perr error
+			ppid, perr = strconv.Atoi(strings.TrimSpace(string(b)))
+			if perr != nil {
+				t.Fatalf("invalid ready pid %q: %v", string(b), perr)
+			}
+			break
+		}
+		select {
+		case res := <-ended:
+			t.Fatalf("wait-resize child exited early: %v", res.Err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wait-resize child never became ready")
+		}
+	}
+
+	sess := lookupConPTY(ppid)
+	if sess == nil {
+		t.Fatalf("expected active ConPTY session for pid %d", ppid)
+	}
+	if err := sess.resize(windows.Coord{X: 100, Y: 40}); err != nil {
+		t.Fatalf("sess.resize(100, 40) failed: %v", err)
+	}
+
+	select {
+	case res := <-ended:
+		if res.Err != nil {
+			t.Fatalf("wait-resize child failed: %v", res.Err)
+		}
+	case <-time.After(20 * time.Second):
+		cancel()
+		t.Fatal("wait-resize child did not observe resized window")
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "resized"))
+	if err != nil {
+		t.Fatalf("read resized marker: %v", err)
+	}
+	if string(got) != "100x40" {
+		t.Fatalf("child observed %q, want 100x40", string(got))
+	}
+	// Resize after close must be a safe no-op.
+	if err := sess.resize(windows.Coord{X: 80, Y: 25}); err != nil {
+		t.Fatalf("resize after close returned error: %v", err)
+	}
+}
+
+func TestConPTYAcquireStdoutVTModeRefCounting(t *testing.T) {
+	// Pipe handle must return keepSGR=false.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+	})
+	if keep, rel := acquireStdoutVTMode(w); keep {
+		rel()
+		t.Fatal("expected keepSGR=false on pipe handle")
+	}
+
+	// Real console handle (inside a ConPTY child) must enable VT processing
+	// while ref-counted and restore the exact saved mode on the final release.
+	dir := t.TempDir()
+	res := ExecuteCommand(
+		context.Background(),
+		zap.NewNop(),
+		conptyHelperCmd(t),
+		Native,
+		noOpCancel,
+		15*time.Second,
+		nil,
+		[]string{conptyHelperRoleEnv + "=vt-mode-refcount", conptyHelperDirEnv + "=" + dir},
+	)
+	if res.Err != nil {
+		t.Fatalf("vt-mode-refcount helper failed: %v", res.Err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "vt-ok"))
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("vt-mode-refcount did not confirm restore: got=%q err=%v", string(got), err)
+	}
+}
