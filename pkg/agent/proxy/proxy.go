@@ -512,6 +512,11 @@ type Proxy struct {
 	// request taker wired (SetRequestTakerCheck); nil means unchecked.
 	requestTakerCheck atomic.Pointer[requestTakerCheckBox]
 
+	// noCARecord enables in-process no-CA TLS recording (zero MITM CA setup,
+	// teardown, or TLS termination in MODE_RECORD). Never enabled in replay.
+	noCARecord         atomic.Bool
+	noCATLSPassthrough atomic.Pointer[func(NoCATLSPassthroughInfo)]
+
 	// selfCalls counts the self-calls passed through, and selfCallOwners the
 	// processes of the run that served them: the run's first is logged at
 	// INFO, the rest at Debug, and their total when the run ends
@@ -1166,10 +1171,176 @@ func caSetupNextStep(goos string) string {
 // exercise StartProxy without modifying host trust stores.
 var SkipCAForTest bool
 
+// NoCATLSPassthroughInfo describes an outgoing TLS ClientHello spliced raw to
+// its real upstream (zero MITM, zero CA) while no-CA record capture is active.
+type NoCATLSPassthroughInfo struct {
+	DstAddr  string
+	SNI      string
+	SrcPort  int
+	SrcPID   uint32
+	Protocol string
+}
+
+func noCADBProtocolName(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "mysql":
+		return "MySQL"
+	case "postgres", "postgres_v3", "postgresql":
+		return "PostgreSQL"
+	case "mongo", "mongodb":
+		return "MongoDB"
+	case "redis":
+		return "Redis"
+	case "":
+		return "Database TLS"
+	default:
+		return s
+	}
+}
+
+func (p *Proxy) reportNoCADBTLSPassthrough(protocol, dstAddr string, srcPort int, srcPID uint32, _ ...models.LossHost) {
+	protoName := noCADBProtocolName(protocol)
+	target := strings.TrimSpace(dstAddr)
+	if target == "" {
+		target = "unknown-host"
+	}
+	var lt models.LossText
+	lt.Sayf("%s on ", protoName)
+	if target != "unknown-host" {
+		lt.Host(target)
+	} else {
+		lt.Say(target)
+	}
+	lt.Say(" was not recorded (no-CA record relayed TLS upgrade raw without MITM)")
+	msg := lt.String()
+	if p.logger != nil {
+		p.logger.Warn("CAPTURE LOSS: "+msg,
+			zap.String("protocol", protoName),
+			zap.String("target", target),
+			zap.Int("src_port", srcPort),
+			zap.Uint32("pid", srcPID))
+	}
+	p.losses.Add(models.CaptureLossSTARTTLS, msg, lt.Hosts()...)
+	p.notifyNoCATLSPassthrough(NoCATLSPassthroughInfo{
+		DstAddr:  dstAddr,
+		SrcPort:  srcPort,
+		SrcPID:   srcPID,
+		Protocol: protoName,
+	})
+}
+
+// SetNoCARecord enables or disables no-CA in-process TLS recording on this
+// proxy. When enabled, StartProxy skips CA generation and truststore install,
+// StopProxyServer skips CA teardown, GET /ca returns 204 with X-Keploy-No-CA,
+// and outgoing TLS ClientHello connections in MODE_RECORD are passed through
+// raw to their real upstream without MITM. Never enable in replay mode.
+func (p *Proxy) SetNoCARecord(enabled bool) {
+	p.noCARecord.Store(enabled)
+	pTls.SetNoCAMode(enabled)
+}
+
+// NoCARecord reports whether no-CA in-process TLS recording is active.
+func (p *Proxy) NoCARecord() bool {
+	return p.noCARecord.Load()
+}
+
+// SetNoCATLSPassthroughHook registers an optional callback invoked whenever
+// no-CA record mode passes a TLS ClientHello or in-band DB TLS upgrade raw to
+// its real upstream. Passing nil clears the hook.
+func (p *Proxy) SetNoCATLSPassthroughHook(fn func(NoCATLSPassthroughInfo)) {
+	if fn == nil {
+		p.noCATLSPassthrough.Store(nil)
+		return
+	}
+	p.noCATLSPassthrough.Store(&fn)
+}
+
+func (p *Proxy) notifyNoCATLSPassthrough(info NoCATLSPassthroughInfo) {
+	if fnPtr := p.noCATLSPassthrough.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(info)
+	}
+}
+
+// RecordCaptureLoss forwards an out-of-band capture loss (for example from an
+// in-process no-CA TLS tap) into the proxy's run-level capture-loss report.
+func (p *Proxy) RecordCaptureLoss(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
+	p.losses.Add(kind, what, hosts...)
+}
+
+// noCADBTLSUpgrader implements models.TLSUpgrader for legacy record paths when
+// no-CA record mode is active: plaintext DB handshakes proceed normally, while
+// an in-band TLS ClientHello is spliced raw to the real DB server without
+// generating or presenting a Keploy MITM CA.
+type noCADBTLSUpgrader struct {
+	proxy    *Proxy
+	srcConn  *net.Conn
+	dstConn  *net.Conn
+	dstAddr  string
+	srcPort  int
+	srcPID   uint32
+	parser   string
+	logger   *zap.Logger
+	reported atomic.Bool
+}
+
+func (p *Proxy) newNoCADBTLSUpgrader(srcConn, dstConn *net.Conn, dstAddr string, srcPort int, srcPID uint32, parser string) models.TLSUpgrader {
+	return &noCADBTLSUpgrader{
+		proxy:   p,
+		srcConn: srcConn,
+		dstConn: dstConn,
+		dstAddr: dstAddr,
+		srcPort: srcPort,
+		srcPID:  srcPID,
+		parser:  parser,
+		logger:  p.logger,
+	}
+}
+
+func (u *noCADBTLSUpgrader) UpgradeClientTLS(_ context.Context, _ time.Time) (net.Conn, bool, bool, error) {
+	realSrc := *u.srcConn
+	if sc, ok := realSrc.(*util.SafeConn); ok {
+		realSrc = sc.Unwrap()
+	}
+	r := bufio.NewReader(realSrc)
+	peek, err := r.Peek(5)
+	if err != nil {
+		if err == io.EOF {
+			safe := util.NewSafeConnWithReader(*u.srcConn, io.MultiReader(r, realSrc), u.logger)
+			return safe, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	isClientHello := len(peek) >= 5 && peek[0] == 0x16 && peek[1] == 0x03 &&
+		(peek[2] == 0x00 || peek[2] == 0x01 || peek[2] == 0x02 || peek[2] == 0x03)
+	if !isClientHello {
+		safe := util.NewSafeConnWithReader(*u.srcConn, io.MultiReader(r, realSrc), u.logger)
+		return safe, false, false, nil
+	}
+	if u.reported.CompareAndSwap(false, true) {
+		u.proxy.reportNoCADBTLSPassthrough(u.parser, u.dstAddr, u.srcPort, u.srcPID)
+	}
+	replaySrc := &util.Conn{
+		Conn:   realSrc,
+		Reader: io.MultiReader(r, realSrc),
+		Logger: u.logger,
+	}
+	realDst := *u.dstConn
+	if sc, ok := realDst.(*util.SafeConn); ok {
+		realDst = sc.Unwrap()
+	}
+	util.RelayRawPassthrough(replaySrc, realDst)
+	return nil, false, false, io.EOF
+}
+
+func (u *noCADBTLSUpgrader) UpgradeDestTLS(_ *tls.Config) (net.Conn, error) {
+	return nil, errors.New("no-CA record mode does not MITM destination TLS upgrades")
+}
+
 // setupCA installs keploy's CA for the app, the JAVA_HOME auto-detect reading
 // the CLI's process only (javaHomePID).
 func (p *Proxy) setupCA(ctx context.Context) error {
-	if SkipCAForTest {
+	if SkipCAForTest || p.noCARecord.Load() {
 		return nil
 	}
 	return setupCAForApp(ctx, p.logger, p.IsDocker, int(p.javaHomePID()), p.caJavaHome)
@@ -1980,7 +2151,7 @@ func (p *Proxy) detachThenRemoveCA(ctx context.Context) {
 	p.runAuxTeardown(ctx)
 	unlock() // the CA's removal does not hold up a start, which no longer runs
 	utils.TeardownStep()
-	if !SkipCAForTest {
+	if !SkipCAForTest && !p.noCARecord.Load() {
 		pTls.TeardownNativeCA(p.logger)
 	}
 }
@@ -3632,7 +3803,12 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// Built HERE, in handleConnection scope, so it holds pointers to
 			// the real srcConn/dstConn variables the deferred close uses —
 			// not to copies. See recordMySQLOutgoing's doc comment.
-			mysqlUpgrader := util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+			var mysqlUpgrader models.TLSUpgrader
+			if p.noCARecord.Load() {
+				mysqlUpgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(integrations.MYSQL))
+			} else {
+				mysqlUpgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+			}
 			return p.recordMySQLOutgoing(parserCtx, srcConn, dstConn, rule.MC,
 				parserErrGrp, mysqlLogger, clientConnID, destConnID, outgoingOpts, mysqlUpgrader)
 		}
@@ -3697,7 +3873,20 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// exactly the one client that's actually speaking SSLRequest.
 	// This keeps the short-greeting deadlock (Redis PING, memcached
 	// 'quit', etc.) off the default code path.
-	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
+	if p.noCARecord.Load() && rule.Mode == models.MODE_RECORD && isPostgresSSLRequestPrefix(testBuffer) {
+		if sslBuf, perr := reader.Peek(8); perr == nil && isPostgresSSLRequest(sslBuf) {
+			srcConn = &util.Conn{
+				Conn:   srcConn,
+				Reader: reader,
+				Logger: p.logger,
+			}
+			p.reportNoCADBTLSPassthrough("PostgreSQL", dstAddr, sourcePort, outgoingOpts.SrcPid)
+			return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
+				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+			}, nil, dstAddr, "")
+		}
+	}
+	if !p.noCARecord.Load() && agent.InterceptPostgresSSLRequest && isPostgresSSLRequestPrefix(testBuffer) {
 		sslBuf, perr := reader.Peek(8)
 		if perr != nil {
 			utils.LogError(p.logger, perr, "client started with a Postgres SSLRequest prefix (00 00 00 08 04) but did not deliver the full 8-byte packet; the connection likely dropped mid-handshake — verify the client is a standard libpq/pgx/pq and check for a mismatched sslmode or an intermediary terminating the TCP stream",
@@ -3711,7 +3900,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// has not seen it, so the client's TLS cannot be handed to the server
 	// as it is (the pass-through before keploy's TLS, below).
 	answeredSSLRequest := false
-	if agent.InterceptPostgresSSLRequest && isPostgresSSLRequest(testBuffer) {
+	if !p.noCARecord.Load() && agent.InterceptPostgresSSLRequest && isPostgresSSLRequest(testBuffer) {
 		answeredSSLRequest = true
 		p.logger.Debug("Postgres SSLRequest detected, accepting and upgrading to TLS",
 			zap.Int("sourcePort", sourcePort),
@@ -3897,6 +4086,30 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 				return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
 			}, nil, dstAddr, name)
 		}
+	}
+
+	if isTLS && !answeredSSLRequest && p.noCARecord.Load() && rule.Mode == models.MODE_RECORD {
+		// No-CA in-process TLS capture is active (record mode only): splice the
+		// raw TLS ClientHello straight to the real upstream without MITM or any
+		// Keploy CA, preserving the app's exact source port and peer identity.
+		name, hello, helloErr := serverNameOf(srcConn)
+		read := srcConn
+		srcConn = &util.Conn{Conn: stripUtilConn(read), Reader: io.MultiReader(bytes.NewReader(hello), read), Logger: p.logger}
+		if name == "" {
+			name = connectTargetHost
+		}
+		if helloErr == nil {
+			hosts.add(name)
+		}
+		p.notifyNoCATLSPassthrough(NoCATLSPassthroughInfo{
+			DstAddr: dstAddr,
+			SNI:     name,
+			SrcPort: sourcePort,
+			SrcPID:  outgoingOpts.SrcPid,
+		})
+		return p.passBypassRulesUndecided(parserCtx, p.logger, srcConn, &dstConn, func() (net.Conn, error) {
+			return util.DialDestination(parserCtx, p.logger, "tcp", util.DialTarget{Addr: dstAddr, Predialed: predialed})
+		}, nil, dstAddr, name)
 	}
 
 	if isTLS {
@@ -4411,7 +4624,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if parserType == integrations.MYSQL ||
 				parserType == integrations.POSTGRES_V2 ||
 				parserType == integrations.POSTGRES_V3 {
-				upgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+				if p.noCARecord.Load() {
+					upgrader = p.newNoCADBTLSUpgrader(&srcConn, &dstConn, dstAddr, sourcePort, outgoingOpts.SrcPid, string(parserType))
+				} else {
+					upgrader = util.NewConnTLSUpgrader(&srcConn, &dstConn, p.logger, p.clientTLSHandler(dstAddr, srcProcess(outgoingOpts)))
+				}
 			}
 			session := p.buildRecordSession(srcConn, dstConn, rule.MC, parserErrGrp, logger, clientConnID, destConnID, outgoingOpts, upgrader)
 			err := matchedParser.RecordOutgoing(parserCtx, session)

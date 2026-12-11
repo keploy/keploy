@@ -146,7 +146,27 @@ var (
 	caReadyOnce sync.Once
 	caReadyCh   = make(chan struct{})
 	caFailure   atomic.Pointer[error]
+	noCAMode    atomic.Bool
+	closedCACh  = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
 )
+
+// SetNoCAMode marks whether this agent process is recording TLS through an
+// in-process no-CA capture tap rather than MITM. While enabled, CA readiness
+// is satisfied without generating or installing a MITM CA, and clearing it
+// restores the real CA-readiness barrier without mutating caReadyCh.
+// Production callers must only enable this in record mode, never in replay.
+func SetNoCAMode(enabled bool) {
+	noCAMode.Store(enabled)
+}
+
+// IsNoCAMode reports whether no-CA in-process TLS capture mode is active.
+func IsNoCAMode() bool {
+	return noCAMode.Load()
+}
 
 // CAReady returns a channel that is closed once the Keploy CA bundle has
 // been written to disk (either to the shared volume at /tmp/keploy-tls/ca.crt
@@ -164,7 +184,12 @@ var (
 // deliberate — silently writing the readiness marker when the CA bundle
 // is missing would let app containers boot against a broken TLS trust
 // chain and produce silent failures in HTTPS egress.
-func CAReady() <-chan struct{} { return caReadyCh }
+func CAReady() <-chan struct{} {
+	if noCAMode.Load() {
+		return closedCACh
+	}
+	return caReadyCh
+}
 
 // CAStatus reports the current CA-readiness state in a single
 // non-blocking call. It is the preferred check for HTTP handlers and
@@ -191,6 +216,9 @@ func CAReady() <-chan struct{} { return caReadyCh }
 // can switch on them without chasing a race between the signal fire
 // order and the readiness observation.
 func CAStatus() (ready bool, err error) {
+	if noCAMode.Load() {
+		return true, nil
+	}
 	select {
 	case <-caReadyCh:
 		return true, nil
