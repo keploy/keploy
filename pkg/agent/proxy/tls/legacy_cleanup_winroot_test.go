@@ -335,9 +335,10 @@ func TestOffWindowsTheWindowsRootSweepDoesNothing(t *testing.T) {
 	}
 }
 
-// The Windows stores are swept where the system store is: in SweepLegacyCA,
-// which the agent's start runs before it installs this run's CA, and in
-// keploy ca clean (SweepLegacyCAAggressive).
+// The Windows stores are swept where the system store is: SweepLegacyCA
+// (automatic startup) never prompts on CurrentUser\Root and deletes only
+// LocalMachine\Root when elevated; keploy ca clean (SweepLegacyCAAggressive)
+// removes matching roots from both stores interactively.
 func TestSweepLegacyCASweepsTheWindowsRootStores(t *testing.T) {
 	legacy := legacyCADER(t)
 	old := caStorePath
@@ -350,15 +351,30 @@ func TestSweepLegacyCASweepsTheWindowsRootStores(t *testing.T) {
 	t.Setenv("TEMP", t.TempDir())
 	t.Setenv("JAVA_HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	for name, sweep := range map[string]func(){
-		"SweepLegacyCA":           func() { SweepLegacyCA(context.Background(), zap.NewNop(), false) },
-		"SweepLegacyCAAggressive": func() { SweepLegacyCAAggressive(context.Background(), zap.NewNop(), false) },
+	for _, tc := range []struct {
+		name  string
+		sweep func()
+		want  []storeDelete
+	}{
+		{
+			name:  "SweepLegacyCA",
+			sweep: func() { SweepLegacyCA(context.Background(), zap.NewNop(), false) },
+			want:  []storeDelete{{machineRootStore, legacy}},
+		},
+		{
+			name:  "SweepLegacyCAAggressive",
+			sweep: func() { SweepLegacyCAAggressive(context.Background(), zap.NewNop(), false) },
+			want:  []storeDelete{{userRootStore, legacy}, {machineRootStore, legacy}},
+		},
 	} {
+		origMarker := windowsLegacySweepMarkerDirFn
+		windowsLegacySweepMarkerDirFn = func(*zap.Logger) string { return "" }
 		r := &rootStores{held: map[winRootStore][][]byte{userRootStore: {legacy}, machineRootStore: {legacy}}}
 		swapRootStores(t, r, true)
-		sweep()
-		if want := []storeDelete{{userRootStore, legacy}, {machineRootStore, legacy}}; !reflect.DeepEqual(r.deletes, want) {
-			t.Fatalf("%s: removals asked = %v, want the retired CA from both stores", name, r.deletes)
+		tc.sweep()
+		windowsLegacySweepMarkerDirFn = origMarker
+		if !reflect.DeepEqual(r.deletes, tc.want) {
+			t.Fatalf("%s: removals asked = %v, want %v", tc.name, r.deletes, tc.want)
 		}
 	}
 }

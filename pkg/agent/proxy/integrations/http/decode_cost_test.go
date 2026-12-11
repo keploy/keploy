@@ -54,6 +54,12 @@ func requestNoiseCases() map[string]models.OutgoingOptions {
 // sorted: NewRequestNoise lists them in its maps' iteration order.
 func sortedRequestNoise(n RequestNoise) RequestNoise {
 	out := RequestNoise{Body: n.Body}
+	if n.HeaderValueOnly != nil {
+		out.HeaderValueOnly = make(map[string]bool, len(n.HeaderValueOnly))
+		for k, v := range n.HeaderValueOnly {
+			out.HeaderValueOnly[k] = v
+		}
+	}
 	if n.URL != nil {
 		out.URL = append([]string{}, n.URL...)
 		sort.Strings(out.URL)

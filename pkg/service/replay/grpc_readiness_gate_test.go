@@ -158,6 +158,19 @@ func TestGRPCAnswersTLS_AnUnverifiableCertificateIsAnAnswer(t *testing.T) {
 	}
 }
 
+func TestGRPCTLSProbeClientConfig_UsesNonNilEmptyRootCAs(t *testing.T) {
+	cfg := grpcTLSProbeClientConfig("127.0.0.1")
+	if cfg.InsecureSkipVerify {
+		t.Fatal("grpcTLSProbeClientConfig must keep InsecureSkipVerify=false")
+	}
+	if cfg.RootCAs == nil {
+		t.Fatal("grpcTLSProbeClientConfig must set a non-nil empty RootCAs pool so crypto/x509 does not lazily parse system roots inside the readiness probe timeout")
+	}
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("grpcTLSProbeClientConfig MinVersion = %#x, want TLS 1.2 (%#x)", cfg.MinVersion, tls.VersionTLS12)
+	}
+}
+
 // A stopped wait ends a try at once, not at its one-second deadline.
 func TestGRPCAnswersPlain_EndsWhenItsContextDoes(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

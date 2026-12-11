@@ -1569,11 +1569,83 @@ func (a *AgentClient) BeforeSimulate(ctx context.Context, timestamp *time.Time, 
 	})
 }
 
+// BeforeSimulateReanchor asks the agent to re-anchor the clock for the same
+// in-flight test case immediately before request write. Returns (true, nil)
+// only when the agent answers 200 OK with {"reanchored":true}; refusals
+// (204, 200 {"reanchored":false}, or a bare 200 without JSON) fail closed to
+// (false, nil) so callers keep the original freeze-to-send lag origin.
+func (a *AgentClient) BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID string, tcName string) (bool, error) {
+	if timestamp == nil || timestamp.IsZero() || a.conf.AgentURI() == "" {
+		return false, nil
+	}
+	body, err := json.Marshal(models.BeforeSimulateRequest{
+		TimeStamp:    *timestamp,
+		TestSetID:    testSetID,
+		TestCaseName: tcName,
+		Reanchor:     true,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to marshal payload: %w", err)
+	}
+	const endpoint = "/hooks/before-simulate"
+	hctx, stop := a.whileAgentRuns(ctx)
+	defer stop()
+	req, err := newAgentRequest(hctx, http.MethodPost, a.conf.AgentURI()+endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := doAgent(&a.client, req)
+	if err != nil {
+		if errors.Is(context.Cause(hctx), errAgentExited) {
+			return false, fmt.Errorf("%w before it answered %s", errAgentExited, endpoint)
+		}
+		if ctx.Err() != nil {
+			return false, fmt.Errorf("stopped waiting for keploy's agent to answer %s: %w", endpoint, context.Cause(ctx))
+		}
+		return false, fmt.Errorf("keploy's agent did not answer %s: %w", endpoint, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNoContent {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		if b := strings.TrimSpace(string(respBody)); b != "" {
+			return false, fmt.Errorf("agent hook failed: %d: %s", resp.StatusCode, b)
+		}
+		return false, fmt.Errorf("agent hook failed: %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil
+	}
+	var res models.BeforeSimulateResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return false, nil
+	}
+	return res.Reanchored, nil
+}
+
 func (a *AgentClient) AfterSimulate(ctx context.Context, tcName string, testSetID string) error {
 	return a.callHook(ctx, "/hooks/after-simulate", models.AfterSimulateRequest{
 		TestSetID:    testSetID,
 		TestCaseName: tcName,
 	})
+}
+
+func (a *AgentClient) AfterSimulateWithLag(ctx context.Context, tcName string, testSetID string, sendLag time.Duration) error {
+	req := models.AfterSimulateRequest{
+		TestSetID:    testSetID,
+		TestCaseName: tcName,
+	}
+	if sendLag > 0 {
+		req.SendLagNS = sendLag.Nanoseconds()
+	}
+	return a.callHook(ctx, "/hooks/after-simulate", req)
 }
 
 func (a *AgentClient) BeforeTestRun(ctx context.Context, testRunID string) error {
@@ -3152,9 +3224,9 @@ func (a *AgentClient) nativeAgentArgs(opts models.SetupOptions) ([]string, error
 	// The proven model's staging switch: sudo drops KEPLOY_PROVEN on the way to
 	// the agent, so it travels as a flag.
 	args = append(args, provenswitch.AgentArgs()...)
-	// Whether the run is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
-	// repository), which sudo drops too, so the agent's telemetry is not
-	// counted as a user's.
+	// Whether the run is keploy's own (KEPLOY_INTERNAL, Keploy's Woodpecker
+	// host, or a CI run in the keploy GitHub org), which sudo drops too, so the
+	// agent's telemetry is not counted as a user's.
 	args = append(args, telemetry.AgentArgs()...)
 	// And the Docker endpoint the tests' containers run on, which sudo drops
 	// too, so the agent can name container destinations (containerkey).

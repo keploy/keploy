@@ -1148,11 +1148,11 @@ func (p *Proxy) javaHomePID() uint32 {
 var setupCAForApp = pTls.SetupCAForApp
 
 // caSetupNextStep is what a failed CA setup on goos says to do. Native
-// Windows has no volume or system bundle to fix: keploy's CA goes in the
-// user's own trust store, with no administrator, as the setup's error says.
+// Windows keeps its per-run CA in memory only and never installs into any
+// Windows certificate store (requiring no administrator privileges).
 func caSetupNextStep(goos string) string {
 	if goos == "windows" {
-		return "follow the next_step of the CA install error above: keploy's CA goes in your Windows user's Trusted Root store, which needs no administrator. Run keploy again after fixing."
+		return "keploy on Windows keeps its per-run CA in memory only and never installs into any Windows certificate store (no administrator required). Check the error above, then run keploy again."
 	}
 	return "Verify the agent container has write access to the " +
 		"shared /tmp/keploy-tls volume (docker/k8s mode) or " +

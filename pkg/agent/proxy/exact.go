@@ -207,6 +207,11 @@ type exactView struct {
 	// position in the order ServeExactWorker gave (its place's order, then
 	// delivering before idle, then recorded order).
 	workerOrder map[string]int
+	// startupCutoffFn is MockManager.StartupCutoff (lock-free), guarding
+	// boot-epoch ranking in backgroundOrder so only pre-first-test startup
+	// mocks rank by descending boot epoch while post-cutoff session mocks
+	// remain in chronological order behind them.
+	startupCutoffFn func() time.Time
 
 	mu sync.Mutex
 	// closed: another view replaces this one; nothing consumes in it after
@@ -2785,6 +2790,7 @@ func (m *MockManager) installExact(v *exactView) { m.installExactWith(v, nil) }
 func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) {
 	v.outside, v.epoch, v.kept, v.trails = &m.exact.outside, &m.stagingEpoch, &m.exact.kept, &m.exact.poolTrails
 	v.series = &m.exact.poolSeries
+	v.startupCutoffFn = m.StartupCutoff
 	if v.test == "" {
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
@@ -3666,6 +3672,15 @@ func (v *exactView) keepWith(in []*models.Mock, show func(*models.Mock) bool) []
 	return v.gapOrder(out)
 }
 
+// effectiveStartupCutoff returns the manager's startup cutoff when wired on v,
+// or zero otherwise.
+func (v *exactView) effectiveStartupCutoff() time.Time {
+	if v.startupCutoffFn != nil {
+		return v.startupCutoffFn()
+	}
+	return time.Time{}
+}
+
 // backgroundOrder appends to out what the view shows of in, in the
 // background order: what is not background first (the
 // protocol-phase mocks), in their order; then the worker scope, the earlier
@@ -3691,9 +3706,38 @@ func (v *exactView) backgroundOrder(out, in []*models.Mock, show func(*models.Mo
 	sort.SliceStable(worker, func(i, j int) bool {
 		return v.workerOrder[worker[i].Name] < v.workerOrder[worker[j].Name]
 	})
-	sort.SliceStable(pool, func(i, j int) bool {
-		return pool[i].Spec.ReqTimestampMock.Before(pool[j].Spec.ReqTimestampMock)
-	})
+	cutoff := v.effectiveStartupCutoff()
+	isPre := func(mk *models.Mock) bool {
+		if cutoff.IsZero() {
+			return true
+		}
+		return !mk.Spec.ReqTimestampMock.IsZero() && mk.Spec.ReqTimestampMock.Before(cutoff)
+	}
+	hasMultiBoot := false
+	for _, mk := range pool {
+		if isPre(mk) && models.BootEpochOf(mk) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		sort.SliceStable(pool, func(i, j int) bool {
+			return pool[i].Spec.ReqTimestampMock.Before(pool[j].Spec.ReqTimestampMock)
+		})
+	} else {
+		sort.SliceStable(pool, func(i, j int) bool {
+			pi, pj := isPre(pool[i]), isPre(pool[j])
+			if pi != pj {
+				return pi
+			}
+			if pi {
+				if ei, ej := models.BootEpochOf(pool[i]), models.BootEpochOf(pool[j]); ei != ej {
+					return ei > ej
+				}
+			}
+			return pool[i].Spec.ReqTimestampMock.Before(pool[j].Spec.ReqTimestampMock)
+		})
+	}
 	return append(append(out, worker...), pool...)
 }
 
@@ -4287,6 +4331,8 @@ func (m *MockManager) exactConsume(mk *models.Mock, evicts bool) exactVerdict {
 // alone decides, and with g nothing is settled, since no round is read
 // without it.
 func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) bool {
+	m.rearmConsumeMu.RLock()
+	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
 		return m.exactConsumeAt(mk, evicts, g, tier, observe) != exactRefused
 	}
@@ -4652,6 +4698,8 @@ func (m *MockManager) waitReplaced(wait <-chan struct{}) {
 // is made only under exact serving: a door taking the mock's address would
 // move every consume's mock to the heap, switch on or off.
 func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuard, observe bool, tier func(models.Mock) bool) bool {
+	m.rearmConsumeMu.RLock()
+	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
 		mk := mock
 		var tell func()

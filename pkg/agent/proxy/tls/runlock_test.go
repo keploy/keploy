@@ -414,10 +414,10 @@ func TestCARunLockWaitEndsOnALockError(t *testing.T) {
 	}
 }
 
-// Every native install but macOS's writes trust-store entries, and so takes
-// this run's lock; macOS's writes none.
+// Every native install except macOS and Windows writes trust-store entries, and
+// so takes this run's lock; macOS and Windows write none.
 func TestCARunLockIsTakenWhereTheInstallWritesEntries(t *testing.T) {
-	for goos, want := range map[string]bool{"linux": true, "windows": true, "freebsd": true, "darwin": false} {
+	for goos, want := range map[string]bool{"linux": true, "windows": false, "freebsd": true, "darwin": false} {
 		if got := writesSweptEntries(goos); got != want {
 			t.Errorf("writesSweptEntries(%q) = %v, want %v", goos, got, want)
 		}

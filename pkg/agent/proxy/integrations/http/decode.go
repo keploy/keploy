@@ -283,6 +283,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 
 			noise := requestNoiseFor(h.Logger, opts)
 			headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
+			input.headerValueOnly = noise.HeaderValueOnly
 
 			if ce := h.Logger.Check(zap.DebugLevel, "header noise"); ce != nil {
 				ce.Write(zap.Any("header noise", headerNoise))
@@ -561,7 +562,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// whose test recorded none of its kind still pairs; one
 					// whose view moved (-1) pairs nothing.
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
-					strict := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+					strict := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 					if extra == 0 {
 						if answer, x := h.pairExactlyFrom(reqCtx, input, mockDb, strict, call); answer != nil {
 							// Its repeat note is asked as a miss's is
@@ -603,7 +604,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 					if followed != "" {
 						stub, err = h.chainNext(reqCtx, input, db, chainCall{next: followed, series: follow.Series, call: shapeSummary(request), tag: models.URLPathTag(ctx, request.Method, request.URL)},
-							h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
+							h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), func() bool {
 								return h.ownCall(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
 							})
 						ok = stub != nil
@@ -817,7 +818,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				var elsewhere *models.Mock
 				staged := false
 				if report != nil && provenswitch.On() && (n == 0 || !nAt.IsZero()) {
-					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
+					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
 				} else if report != nil {
 					// A call no lookup is asked for (its view moved, or
 					// keploy cannot place the test's own recording of it)
@@ -844,7 +845,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				var earlier integrations.AnsweredCall
 				repeated := false
 				if n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
-					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(db), n)
+					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
 				}
 				// A call of the test's own that changed (it is no
 				// recording made elsewhere, nor one call more than the test
@@ -855,7 +856,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// likely follows. The miss stays the test's own.
 				var earlierRec *models.Mock
 				if elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.On() {
-					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withSources(db), call)
+					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
 				}
 				// The call's view went after the call was decided: a
 				// test's begin or end replaced it before the miss was
@@ -1204,6 +1205,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 
 	noise := requestNoiseFor(h.Logger, opts)
 	headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
+	input.headerValueOnly = noise.HeaderValueOnly
 
 	db := mockDb
 	if provenswitch.On() {
@@ -1399,8 +1401,38 @@ func (h *HTTP) buildAnswer(stub *models.Mock, rewrite answerRewrite) ([]byte, er
 // header by value, and no signed SDK call fit a recording.
 type RequestNoise struct {
 	Header map[string][]string
-	Body   map[string][]string
-	URL    []string
+	// HeaderValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests, while their presence is
+	// still enforced (credential/signature/CSRF/idempotency headers from
+	// models.FlakyValueOnlyHeaders when auto header noise is enabled and not
+	// overridden by user header noise).
+	HeaderValueOnly map[string]bool
+	Body            map[string][]string
+	URL             []string
+}
+
+type headerValueOnlyKey struct{}
+
+func withHeaderValueOnly(ctx context.Context, m map[string]bool) context.Context {
+	if len(m) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, headerValueOnlyKey{}, m)
+}
+
+func headerValueOnlyFrom(ctx context.Context) map[string]bool {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(headerValueOnlyKey{}).(map[string]bool)
+	return m
+}
+
+func headerValueOnlyFor(ctx context.Context, r *req) map[string]bool {
+	if r != nil && len(r.headerValueOnly) > 0 {
+		return r.headerValueOnly
+	}
+	return headerValueOnlyFrom(ctx)
 }
 
 // foldNoiseKeys returns a copy of src with its keys lowercased, merging keys
@@ -1479,9 +1511,34 @@ func requestHeaderNoise(opts models.OutgoingOptions, flaky map[string][]string) 
 	return headerNoise
 }
 
+// requestHeaderValueOnlyNoise returns the lowercased header names whose values
+// are ignored when present on both sides (but whose absence is never
+// auto-excused), excluding any header explicitly configured in headerNoise so
+// user keploy.yml entries (full ignore or pattern guards) always take
+// precedence.
+func requestHeaderValueOnlyNoise(opts models.OutgoingOptions, headerNoise, flakyValueOnly map[string][]string) map[string]bool {
+	if opts.DisableAutoHeaderNoise || len(flakyValueOnly) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for hdr := range flakyValueOnly {
+		if headerNoise != nil {
+			if _, exists := headerNoise[hdr]; exists {
+				continue
+			}
+		}
+		if out == nil {
+			out = make(map[string]bool, len(flakyValueOnly))
+		}
+		out[hdr] = true
+	}
+	return out
+}
+
 // NewRequestNoise is the request noise of a call under opts.
 func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoise {
 	headerNoise := requestHeaderNoise(opts, flakyHeaderNoise())
+	headerValueOnly := requestHeaderValueOnlyNoise(opts, headerNoise, flakyValueOnlyHeaderNoise())
 
 	// User request-body noise from test.globalNoise.requestBody
 	// (root-relative dotted paths). This is a DEDICATED bucket,
@@ -1525,7 +1582,7 @@ func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoi
 			slices.Sort(urlNoise)
 		}
 	}
-	return RequestNoise{Header: headerNoise, Body: bodyNoise, URL: urlNoise}
+	return RequestNoise{Header: headerNoise, HeaderValueOnly: headerValueOnly, Body: bodyNoise, URL: urlNoise}
 }
 
 // requestNoiseMemo is the request noise requestNoiseFor built last, beside

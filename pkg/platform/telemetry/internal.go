@@ -29,8 +29,9 @@ const InvokerEnv = "KEPLOY_INVOKER"
 const (
 	// InternalWhyEnv: InternalEnv marks the run.
 	InternalWhyEnv = "env"
-	// InternalWhyCIRepo: a CI run building one of keploy's repositories
-	// (keploy/...), named by its CI provider's variables.
+	// InternalWhyCIRepo: a CI run on Keploy's own Woodpecker server
+	// (ci.keploy.com / *.keploy.com) or building a repository in Keploy's
+	// GitHub organization (keploy/...), named by its CI provider's variables.
 	InternalWhyCIRepo = "ci_repo"
 	// InternalWhyDevBuild: a build of no release (IsDevBuild).
 	InternalWhyDevBuild = "dev_build"
@@ -57,6 +58,26 @@ func IsDevBuild(version string) bool {
 	return commitVersion.MatchString(v)
 }
 
+func isKeployOrg(owner string) bool {
+	return strings.EqualFold(strings.TrimSpace(owner), "keploy")
+}
+
+func isKeployCIHost(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	return host == "keploy.com" || (strings.HasSuffix(host, ".keploy.com") && !strings.HasPrefix(host, ".") && !strings.Contains(host, ".."))
+}
+
 // internalByEnv reports whether InternalEnv marks this run as keploy's own.
 func internalByEnv() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(InternalEnv))) {
@@ -73,19 +94,53 @@ func internalByEnv() bool {
 // which in a prospect's job may be a keploy sample's.
 var ownCIRepoVars = []string{"GITHUB_REPOSITORY", "CI_REPO"}
 
-// keployCIRun reports whether this process is a CI run (detectCIOrInvoker) of
-// one of keploy's repositories, as the first of ownCIRepoVars that names one
-// says. The CI provider's variables only, never the checkout's remote, so a
-// user who cloned a keploy sample app is still a user; and only in CI, since
-// a Codespace of a keploy sample sets GITHUB_REPOSITORY with no runner's
-// variable, and its user is a user.
+// ownCIHostVars are Woodpecker server identity variables: any pipeline on
+// Keploy's own Woodpecker server (ci.keploy.com / *.keploy.com) is internal
+// traffic.
+var ownCIHostVars = []string{"CI_SYSTEM_HOST", "CI_SYSTEM_URL"}
+
+// keployCIRun reports whether this process is a CI run (detectCIOrInvoker) on
+// Keploy's own Woodpecker server (*.keploy.com) or building a repository in
+// Keploy's GitHub organization, as the matching CI provider's variables say.
+// The CI provider's variables only, never the checkout's remote, so a user who
+// cloned a keploy sample app is still a user; never nektos/act (ACT=true); and
+// only in CI, since a Codespace of a keploy sample sets GITHUB_REPOSITORY with
+// no runner's variable, and its user is a user.
 func keployCIRun() bool {
-	if ci, _ := detectCIOrInvoker(); !ci {
+	ci, provider := detectCIOrInvoker()
+	if !ci {
 		return false
 	}
-	for _, name := range ownCIRepoVars {
+	if provider == "github-actions" && strings.EqualFold(strings.TrimSpace(os.Getenv("ACT")), "true") {
+		return false
+	}
+	if provider == "woodpecker" {
+		for _, name := range ownCIHostVars {
+			if isKeployCIHost(os.Getenv(name)) {
+				return true
+			}
+		}
+	}
+	var repoVars []string
+	switch provider {
+	case "github-actions":
+		repoVars = []string{"GITHUB_REPOSITORY"}
+	case "woodpecker", "drone":
+		repoVars = []string{"CI_REPO"}
+	case "", "unknown":
+		repoVars = ownCIRepoVars
+	default:
+		return false
+	}
+	for _, name := range repoVars {
 		if s := normalizeRepo(os.Getenv(name), false); s != "" {
-			return strings.HasPrefix(strings.ToLower(s), "keploy/")
+			owner, _, _ := strings.Cut(s, "/")
+			return isKeployOrg(owner)
+		}
+	}
+	if provider == "github-actions" || provider == "" || provider == "unknown" {
+		if owner := strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY_OWNER")); owner != "" {
+			return isKeployOrg(owner)
 		}
 	}
 	return false
@@ -95,13 +150,18 @@ func keployCIRun() bool {
 // for the agent it starts (PassesInternal): what a test of a user's run
 // clears, also in keploy's own CI.
 func InternalVariables() []string {
-	return append([]string{InternalEnv}, ownCIRepoVars...)
+	vars := make([]string, 0, 1+len(ownCIRepoVars)+len(ownCIHostVars)+1)
+	vars = append(vars, InternalEnv)
+	vars = append(vars, ownCIRepoVars...)
+	vars = append(vars, ownCIHostVars...)
+	vars = append(vars, "GITHUB_REPOSITORY_OWNER")
+	return vars
 }
 
 // InternalWhy is why this process's events are keploy's own (an
 // InternalWhy... constant), "" when they are a user's: InternalEnv, then a CI
-// run of a keploy/ repository (keployCIRun), then a dev build of version
-// (IsDevBuild).
+// run of a keploy repository or server (keployCIRun), then a dev build of
+// version (IsDevBuild).
 func InternalWhy(version string) string {
 	switch {
 	case internalByEnv():

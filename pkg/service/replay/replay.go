@@ -4261,10 +4261,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// a stop's, which says nothing of the test it ended).
 	var noAnswerTests []string
 	noAnswerCanceled := false
+	sendAborted := false
 	noteNoAnswer := func(name string, err error) {
 		if pkg.IsAppNoAnswer(err) {
 			noAnswerTests = append(noAnswerTests, name)
 			noAnswerCanceled = noAnswerCanceled || pkg.IsNoAnswerCanceled(err)
+		}
+		if pkg.IsSendAborted(err) {
+			sendAborted = true
 		}
 	}
 	// drainBeforeFiling reads, under the proven switch, what a test that
@@ -7846,7 +7850,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// read (under the proven switch, above): that is capture_unverified. Nor
 	// one not judged only for a stale mapping: that is mapping_stale.
 	internalErr := testSetStatus == models.TestSetStatusInternalErr && !unverifiedNotJudged && (staleOnly == "" || notJudged != staleOnly)
-	// Read once: the prune and the mappings hold below decide on the same value.
+	// Read once: the prune and the mappings hold below decide on the same values.
+	// A pre-send abort (agent failure) keeps both holds via sendAborted (prune
+	// refusal reason send_aborted) so we never prune a set or create
+	// mappings.yaml from a run the agent aborted without misattributing it as
+	// app_unreachable.
 	appUnreachable := anyAppConnectionError(testCaseResults)
 	pruneIn := pruneRun{
 		allTestsGotAVerdict: allTestsGotAVerdict,
@@ -7854,6 +7862,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		resultsComplete:     resultsComplete,
 		noAnswer:            len(noAnswerTests) > 0,
 		noAnswerCanceled:    noAnswerCanceled,
+		sendAborted:         sendAborted,
 		appUnreachable:      appUnreachable,
 		captureIncomplete:   captureIncomplete != "" || testsLostCapture,
 		captureUnverified:   captureUnverified != "",
@@ -8267,7 +8276,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		holdMappings = "keploy could not read whether the agent tracked every process the application ran, so the calls of an untracked one may be in no test's entry"
 	case captureUnverified != "":
 		holdMappings = "keploy could not verify that the agent captured every call the application made, so a call it did not see may be in no test's entry"
-	case !r.config.Test.UpdateTestMapping && (len(noAnswerTests) > 0 || internalErr || !resultsComplete || appUnreachable):
+	case !r.config.Test.UpdateTestMapping && (len(noAnswerTests) > 0 || internalErr || !resultsComplete || appUnreachable || sendAborted):
 		if exists, existsErr := mappingExists(); existsErr != nil || !exists {
 			holdMappings = "a test got no answer, was refused or lost its result, and a new file would lack it for good"
 		}
@@ -10238,15 +10247,15 @@ func appendCategoryUnique(cats []models.FailureCategory, c models.FailureCategor
 }
 
 // anyAppConnectionError reports whether any test in the run failed because the
-// application produced no response at all (connection refused/reset/EOF). Such a
-// test says nothing about which mocks are needed — its request never reached the
-// app — so it must not be read as evidence that mocks are unused.
+// application produced no response at all (connection refused/reset/EOF). Such
+// a test says nothing about which mocks are needed — its request never reached
+// the app — so it must not be read as evidence that mocks are unused.
 //
 // Reads the TOP-LEVEL TestResult.FailureInfo, not Result.FailureInfo, for the
-// simple reason that CreateFailedTestResult only sets the category there. Both
-// survive the report store (it holds the structs in memory; ReportResults reads
-// Result.FailureInfo.Risk off the very same values), so this is about where the
-// category is written, not about what survives.
+// simple reason that CreateFailedTestResult only sets the category there for
+// connection errors (and ReportResults reads Result.FailureInfo.Risk off the
+// very same values), so this is about where the category is written, not about
+// what survives.
 func anyAppConnectionError(results []models.TestResult) bool {
 	for _, tr := range results {
 		for _, c := range tr.FailureInfo.Category {
@@ -10330,6 +10339,9 @@ func pruneInputUntrustworthy(success int, appUnreachable bool) bool {
 //     least one failing or obsolete test needed holding, and its mocks could not
 //     be held safely (lax or unsaid mock-window mode, an unaccounted failure, a
 //     missing recorded window, or an unreadable mock file).
+//   - send_aborted: a pre-send hook or agent failure aborted a test before its
+//     request bytes reached the application (pkg.IsSendAborted), so its mocks
+//     went unconsumed for lack of execution rather than lack of need.
 //   - app_unreachable, no_test_passed, preserve_failed_mocks: shouldSkipPruning.
 //
 // It exists as one function because the data-loss bug lives in this conjunction,
@@ -10357,6 +10369,8 @@ func shouldPrune(removeUnusedMocks, instrument bool, run pruneRun) (bool, string
 		return false, "no_answer"
 	case run.captureUnverified:
 		return false, "capture_unverified"
+	case run.sendAborted:
+		return false, "send_aborted"
 	case !shouldSkipPruning(run.success, run.failure, run.obsolete, run.preserveFailedMocks, run.appUnreachable):
 		if run.failedUnheld {
 			return false, "failed_unheld"
@@ -10378,6 +10392,7 @@ type pruneRun struct {
 	noAnswer                   bool // a request got no answer (pkg.IsAppNoAnswer)
 	noAnswerCanceled           bool // a cancel ended one (pkg.IsNoAnswerCanceled): a stop's
 	noAnswerUnheld             bool // the unanswered tests' own mocks could not be read (holdNoAnswerMocks)
+	sendAborted                bool // a pre-send hook aborted a test before request bytes reached the app (pkg.IsSendAborted)
 	failedUnheld               bool // failing/obsolete tests' own mocks could not be held safely (lax mode or missing window/read error)
 	appUnreachable             bool // anyAppConnectionError over the results read back
 	captureIncomplete          bool // the agent could not track a process (pidMapCaptureIncomplete), or lost a call (proven switch)
@@ -10490,7 +10505,16 @@ func (r *Replayer) CreateFailedTestResult(testCase *models.TestCase, testSetID s
 	// TestResult.FailureInfo) triage it as infra rather than a STATUS_CODE_CHANGED
 	// regression. Raw StatusCode stays 0. The error is classified, not its text:
 	// the reset re-send and the unreachable-port check read the same error.
-	if pkg.IsAppTimeout(err) {
+	if pkg.IsSendAborted(err) {
+		// The request was aborted before any bytes were sent (for example, an
+		// agent-side pre-send hook failure): categorize as INTERNAL_FAILURE
+		// rather than APP_CONNECTION_ERROR, APP_TIMEOUT, or a synthetic
+		// STATUS_CODE_CHANGED regression.
+		testCaseResult.FailureInfo.Category = []models.FailureCategory{models.InternalFailure}
+		if result != nil {
+			testCaseResult.Result.FailureInfo.Category = []models.FailureCategory{models.InternalFailure}
+		}
+	} else if pkg.IsAppTimeout(err) {
 		// The app did not answer within test.apiTimeout: categorize the
 		// failure as APP_TIMEOUT rather than synthetic STATUS_CODE_CHANGED or
 		// SCHEMA_BROKEN content regressions from the status_code=0 stand-in.

@@ -3,23 +3,19 @@
 package tls
 
 import (
+	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -28,31 +24,30 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// freshCertDER is a self-signed certificate no store holds.
-func freshCertDER(t *testing.T) []byte {
+// rootStoreHoldsForTest checks whether location's ROOT system store holds der.
+func rootStoreHoldsForTest(t *testing.T, location uint32, der []byte) bool {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	name, err := windows.UTF16PtrFromString("ROOT")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "keploy row " + t.Name()},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM, 0, 0,
+		location|windows.CERT_STORE_READONLY_FLAG|windows.CERT_STORE_OPEN_EXISTING_FLAG, uintptr(unsafe.Pointer(name)))
+	runtime.KeepAlive(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return der
+	defer func() { _ = windows.CertCloseStore(store, 0) }()
+	for c, _ := windows.CertEnumCertificatesInStore(store, nil); c != nil; c, _ = windows.CertEnumCertificatesInStore(store, c) {
+		if bytes.Equal(unsafe.Slice(c.EncodedCert, c.Length), der) {
+			_ = windows.CertFreeCertificateContext(c)
+			return true
+		}
+	}
+	return false
 }
 
-// userRootEnds is the first and the last certificate of the current user's
-// ROOT store, read here apart from userRootHolds.
-func userRootEnds(t *testing.T) (first, last []byte) {
-	t.Helper()
-	return rootEnds(t, windows.CERT_SYSTEM_STORE_CURRENT_USER)
-}
-
-// rootEnds is the first and the last certificate of location's ROOT store,
-// read here apart from rootStoreHolds.
+// rootEnds is the first and the last certificate of location's ROOT store.
 func rootEnds(t *testing.T, location uint32) (first, last []byte) {
 	t.Helper()
 	name, _ := windows.UTF16PtrFromString("ROOT")
@@ -75,43 +70,10 @@ func rootEnds(t *testing.T, location uint32) (first, last []byte) {
 	return first, last
 }
 
-func TestOnWindowsTheRootStoresAreReadForTheCAsTheyHold(t *testing.T) {
-	first, last := userRootEnds(t)
-	for name, der := range map[string][]byte{"first": first, "last": last} {
-		if held, err := userRootHolds(der); err != nil || !held {
-			t.Errorf("userRootHolds(the store's %s certificate) = %v, %v; want true", name, held, err)
-		}
-	}
-	first, last = rootEnds(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE)
-	for name, der := range map[string][]byte{"first": first, "last": last} {
-		if held, err := machineRootHolds(der); err != nil || !held {
-			t.Errorf("machineRootHolds(the machine store's %s certificate) = %v, %v; want true", name, held, err)
-		}
-	}
-	fresh := freshCertDER(t)
-	if held, err := userRootHolds(fresh); err != nil || held {
-		t.Errorf("userRootHolds(a fresh certificate) = %v, %v; want false, nil", held, err)
-	}
-	if held, err := machineRootHolds(fresh); err != nil || held {
-		t.Errorf("machineRootHolds(a fresh certificate) = %v, %v; want false, nil", held, err)
-	}
-}
-
-// certutil exits with the HRESULT it failed with; cmd's exit passes one on.
-func TestOnWindowsCertutilsNotSupportedExitIsANoTrustPrompt(t *testing.T) {
-	err := exec.Command("cmd", "/c", "exit", "-2147024846").Run()
-	if !noTrustPrompt(nil, err) {
-		t.Fatalf("noTrustPrompt(no output, exit 0x80070032 = %v) = false, want true", err)
-	}
-	if noTrustPrompt(nil, exec.Command("cmd", "/c", "exit", "-2147024891").Run()) {
-		t.Fatal("noTrustPrompt(no output, exit 0x80070005) = true, want false")
-	}
-}
-
 // On the Windows lane, run once as the agent's elevated administrator
 // (KEPLOY_ROW_TOKEN_ELEVATED=1) and once as a standard user (=0):
-// tokenElevated, which alone lets a run change the machine's trust, reads the
-// token the run has.
+// tokenElevated, which alone lets a cleanup remove from LocalMachine\Root,
+// reads the token the run has.
 func TestOnWindowsTokenElevatedReadsTheRunsToken(t *testing.T) {
 	want, ok := map[string]bool{"1": true, "0": false}[os.Getenv("KEPLOY_ROW_TOKEN_ELEVATED")]
 	if !ok {
@@ -126,8 +88,7 @@ func TestOnWindowsTokenElevatedReadsTheRunsToken(t *testing.T) {
 // (KEPLOY_ROW_TOKEN_ELEVATED=1): a token restricted from that one with
 // Administrators deny-only, and without the UAC limited (LUA) flag, still
 // reports TokenElevation, yet cannot use the group. tokenElevated, read on a
-// thread impersonating it, must say it may not change the machine's trust:
-// TokenElevation would say it may.
+// thread impersonating it, must say it may not change the machine's trust.
 func TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated(t *testing.T) {
 	if os.Getenv("KEPLOY_ROW_TOKEN_ELEVATED") != "1" {
 		t.Skip("runs on the Windows lane as an elevated administrator (KEPLOY_ROW_TOKEN_ELEVATED=1): it restricts that token")
@@ -144,9 +105,6 @@ func TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWellKnownSid(Administrators): %v", err)
 	}
-	// DISABLE_MAX_PRIVILEGE (0x1) alone: with LUA_TOKEN (0x4) Windows would
-	// report the token as not elevated, and the row could not tell the group
-	// from TokenElevation.
 	const disableMaxPrivilege = 0x1
 	deny := windows.SIDAndAttributes{Sid: admins}
 	var restricted windows.Token
@@ -174,8 +132,6 @@ func TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated(t *testing.T) {
 	}
 	done := make(chan answer, 1)
 	go func() {
-		// Never unlocked: Go ends a locked thread with its goroutine, so an
-		// impersonation RevertToSelf failed to undo reaches no other code.
 		runtime.LockOSThread()
 		if err := windows.SetThreadToken(nil, imp); err != nil {
 			done <- answer{err: fmt.Errorf("SetThreadToken: %w", err)}
@@ -193,57 +149,7 @@ func TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated(t *testing.T) {
 		t.Fatal(got.err)
 	}
 	if got.elevated {
-		t.Fatal("tokenElevated() = true on a thread whose token has Administrators deny-only (TokenElevation true); want false: such a token cannot write the machine's store")
-	}
-}
-
-// On the Windows lane, as a standard user in a session with no desktop (the
-// agent's service): keploy's CA setup asks only the user's store, which cannot
-// ask, and names the step for the CA it keeps.
-func TestOnWindowsAStandardUserWithNoDesktopAsksOnlyTheUserStore(t *testing.T) {
-	if os.Getenv("KEPLOY_ROW_NO_DESKTOP_STANDARD_USER") != "1" {
-		t.Skip("runs on the Windows lane as a standard user with no desktop (KEPLOY_ROW_NO_DESKTOP_STANDARD_USER=1)")
-	}
-	if tokenElevated() {
-		t.Fatal("this row must run as a standard user: an elevated setup may change the machine's trust")
-	}
-	local := t.TempDir()
-	t.Setenv("LOCALAPPDATA", local)
-	ResetCAReadyForTest()
-	t.Cleanup(ResetCAReadyForTest)
-	var asked []bool
-	real := certutilAddFn
-	certutilAddFn = func(ctx context.Context, user bool, path string) ([]byte, error) {
-		asked = append(asked, user)
-		return real(ctx, user, path)
-	}
-	t.Cleanup(func() { certutilAddFn = real; noteUntrustedStore("") })
-	logger := zaptest.NewLogger(t)
-	if err := SetupCA(context.Background(), logger, false); err != nil {
-		t.Fatalf("SetupCA = %v, want nil", err)
-	}
-	t.Cleanup(func() { TeardownNativeCA(logger) })
-	if !reflect.DeepEqual(asked, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v (true: the user store), want the user store's only", asked)
-	}
-	kept := filepath.Join(local, "Keploy", "ca", caCertFileName)
-	if why := UntrustedStoreWhy(); !strings.Contains(why, kept) {
-		t.Fatalf("UntrustedStoreWhy = %q, want the step for the kept CA %s", why, kept)
-	}
-}
-
-// certutil exits with ERROR_CANCELLED's HRESULT when the user answers No to
-// Windows' prompt to trust the CA it adds; cmd's exit passes one on.
-func TestOnWindowsCertutilsCancelledExitIsAUserNo(t *testing.T) {
-	err := exec.Command("cmd", "/c", "exit", "-2147023673").Run()
-	if !userDeclined(nil, err) {
-		t.Fatalf("userDeclined(no output, exit 0x800704C7 = %v) = false, want true", err)
-	}
-	if noTrustPrompt(nil, err) {
-		t.Fatal("noTrustPrompt(no output, exit 0x800704C7) = true, want false: a No is not a session with no desktop")
-	}
-	if userDeclined(nil, exec.Command("cmd", "/c", "exit", "-2147024846").Run()) {
-		t.Fatal("userDeclined(no output, exit 0x80070032) = true, want false")
+		t.Fatal("tokenElevated() = true on a thread whose token has Administrators deny-only (TokenElevation true); want false")
 	}
 }
 
@@ -271,9 +177,7 @@ func TestOnWindowsRemovalErrorsNameWhatThePromptRefused(t *testing.T) {
 	}
 }
 
-// systemRootCount is how many certificates location's ROOT system store
-// shows, read here apart from rootStoreCerts. The user's takes in the
-// machine's roots.
+// systemRootCount is how many certificates location's ROOT system store shows.
 func systemRootCount(t *testing.T, location uint32) int {
 	t.Helper()
 	name, _ := windows.UTF16PtrFromString("ROOT")
@@ -293,8 +197,7 @@ func systemRootCount(t *testing.T, location uint32) int {
 
 // The sweep lists the machine's ROOT store whole, and the user's own: every
 // certificate it lists for the user is one the user's view holds, and the
-// list leaves out the machine's roots that view takes in (a removal through
-// that view could reach the machine's store).
+// list leaves out the machine's roots that view takes in.
 func TestOnWindowsTheRootStoresAreListedForTheSweep(t *testing.T) {
 	machine, err := rootStoreCerts(machineRootStore)
 	if err != nil {
@@ -318,15 +221,14 @@ func TestOnWindowsTheRootStoresAreListedForTheSweep(t *testing.T) {
 		t.Errorf("rootStoreCerts(the user's) lists %d certificates, the user's view of ROOT shows %d: want fewer, the user's own store without the machine's roots", len(user), view)
 	}
 	for i, der := range user {
-		if held, err := userRootHolds(der); err != nil || !held {
-			t.Errorf("the user's certificate %d is not in the user's view of ROOT: %v, %v", i, held, err)
+		if !rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_CURRENT_USER, der) {
+			t.Errorf("the user's certificate %d is not in the user's view of ROOT", i)
 		}
 	}
 }
 
 // addToMachineRoot puts der in the machine's ROOT store (an administrator's
-// run), and removes it when the row ends with certutil, apart from the code
-// the row tests, and fails the row if it is still there.
+// run), and removes it when the row ends with certutil.
 func addToMachineRoot(t *testing.T, der []byte) {
 	t.Helper()
 	name, _ := windows.UTF16PtrFromString("ROOT")
@@ -347,91 +249,86 @@ func addToMachineRoot(t *testing.T, der []byte) {
 	t.Cleanup(func() {
 		thumb := sha1.Sum(der)
 		out, err := exec.Command("certutil", "-delstore", "ROOT", hex.EncodeToString(thumb[:])).CombinedOutput()
-		if held, herr := machineRootHolds(der); herr != nil || held {
-			t.Errorf("the row's certificate %x is still in the machine's ROOT store (%v, %v); certutil -delstore said %v: %s", thumb, held, herr, err, out)
+		if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, der) {
+			t.Errorf("the row's certificate %x is still in the machine's ROOT store; certutil -delstore said %v: %s", thumb, err, out)
 		}
 	})
 }
 
 // On the Windows lane, as an elevated administrator (KEPLOY_ROW_TOKEN_ELEVATED=1):
-// with the retired CA and another certificate of its subject in the
-// machine's ROOT store, the sweep removes the retired CA and leaves the other.
+// with the retired CA, a legacy persisted Keploy MITM CA, and an unrelated
+// certificate of the retired CA's subject in the machine's ROOT store, the
+// sweep removes both Keploy CAs and leaves the unrelated certificate.
 func TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore(t *testing.T) {
 	if os.Getenv("KEPLOY_ROW_TOKEN_ELEVATED") != "1" {
-		t.Skip("runs on the Windows lane as an elevated administrator (KEPLOY_ROW_TOKEN_ELEVATED=1), on a throwaway machine: it puts the retired CA, whose private key is public, in the machine's ROOT store for the row, and a test binary killed before its cleanup leaves it there")
+		t.Skip("runs on the Windows lane as an elevated administrator (KEPLOY_ROW_TOKEN_ELEVATED=1)")
 	}
 	if !tokenElevated() {
 		t.Fatal("this row must run as an elevated administrator: it writes the machine's ROOT store")
 	}
 	legacy := legacyCADER(t)
+	persisted := legacyPersistedWindowsCA(t)
 	sameSubject := selfSignedDER(t, "My Custom CA")
 	addToMachineRoot(t, legacy)
+	addToMachineRoot(t, persisted.der)
 	addToMachineRoot(t, sameSubject)
-	for name, der := range map[string][]byte{"the retired CA": legacy, "the other": sameSubject} {
-		if held, err := machineRootHolds(der); err != nil || !held {
-			t.Fatalf("before the sweep the machine's store holds %s: %v, %v; want true", name, held, err)
+	for name, der := range map[string][]byte{"the retired CA": legacy, "the persisted CA": persisted.der, "the other": sameSubject} {
+		if !rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, der) {
+			t.Fatalf("before the sweep the machine's store does not hold %s", name)
 		}
 	}
 	sweepLegacyWindowsRoots(zaptest.NewLogger(t), mustLegacyFP(t))
-	if held, err := machineRootHolds(legacy); err != nil || held {
-		t.Fatalf("after the sweep the machine's store holds the retired CA: %v, %v; want false", held, err)
+	if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, legacy) {
+		t.Fatal("after the sweep the machine's store still holds the retired CA")
 	}
-	if held, err := machineRootHolds(sameSubject); err != nil || !held {
-		t.Fatalf("after the sweep the machine's store holds the other certificate of its subject: %v, %v; want true", held, err)
+	if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, persisted.der) {
+		t.Fatal("after the sweep the machine's store still holds the persisted Keploy MITM CA")
+	}
+	if !rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, sameSubject) {
+		t.Fatal("after the sweep the machine's store lost the unrelated certificate")
 	}
 }
 
-// On a Windows host, as an elevated administrator in a session with no
-// desktop (an OpenSSH session), with a No an earlier run recorded beside the
-// CA keploy keeps: keploy's CA setup asks only the user's store, which cannot
-// ask, and puts the CA in no store, the machine's included. Before the No was
-// recorded, such a run put it in the machine's store, which asks nobody.
-func TestOnWindowsAnElevatedRunThatCannotAskAfterANoWritesNoStore(t *testing.T) {
-	if os.Getenv("KEPLOY_ROW_ELEVATED_NO_DESKTOP") != "1" {
-		t.Skip("runs as an elevated administrator in a session with no desktop (KEPLOY_ROW_ELEVATED_NO_DESKTOP=1)")
-	}
-	if !tokenElevated() {
-		t.Fatal("this row must run as an elevated administrator: the machine's store is the fallback it must not take")
-	}
+// TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir proves SetupCA on Windows
+// (even when elevated!) mints a constrained ephemeral CA in memory and writes
+// nothing to CurrentUser\Root, LocalMachine\Root, or %LOCALAPPDATA%\Keploy\ca
+// (while still allowing best-effort legacy Keploy CA cleanup to remove any
+// pre-existing legacy Keploy roots from LocalMachine\Root).
+func TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir(t *testing.T) {
 	local := t.TempDir()
 	t.Setenv("LOCALAPPDATA", local)
-	dir := filepath.Join(local, "Keploy", "ca")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, declinedRecordName), []byte("an earlier No\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	ResetCAReadyForTest()
 	t.Cleanup(ResetCAReadyForTest)
-	var asked []bool
-	real := certutilAddFn
-	certutilAddFn = func(ctx context.Context, user bool, path string) ([]byte, error) {
-		asked = append(asked, user)
-		return real(ctx, user, path)
-	}
-	t.Cleanup(func() { certutilAddFn = real; noteUntrustedStore("") })
 	logger := zaptest.NewLogger(t)
 	if err := SetupCA(context.Background(), logger, false); err != nil {
-		t.Fatalf("SetupCA = %v, want nil: the run goes on", err)
+		t.Fatalf("SetupCA = %v, want nil", err)
 	}
 	t.Cleanup(func() { TeardownNativeCA(logger) })
-	der := activeCADER()
-	if der == nil {
-		t.Fatal("no active CA after SetupCA")
+
+	if _, err := os.Stat(filepath.Join(local, "Keploy", "ca")); !os.IsNotExist(err) {
+		t.Fatalf("SetupCA created persisted key dir %s (%v)", filepath.Join(local, "Keploy", "ca"), err)
 	}
-	t.Cleanup(func() {
-		// Were the fix broken, the machine's store would hold the CA: take it out.
-		thumb := sha1.Sum(der)
-		_ = exec.Command("certutil", "-delstore", "ROOT", hex.EncodeToString(thumb[:])).Run()
-	})
-	if !reflect.DeepEqual(asked, []bool{true}) {
-		t.Fatalf("certutil adds asked = %v (true: the user store), want the user store's only: no machine-store write after a recorded No", asked)
+	block, _ := pem.Decode(ActiveCACertPEM())
+	if block == nil {
+		t.Fatal("ActiveCACertPEM is empty or not PEM")
 	}
-	if held, err := machineRootHolds(der); err != nil || held {
-		t.Fatalf("the machine's ROOT store holds keploy's CA: %v, %v; want false", held, err)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if why := UntrustedStoreWhy(); !strings.Contains(why, "answered No") {
-		t.Fatalf("UntrustedStoreWhy = %q, want the No", why)
+	if want := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}; !slices.Equal(cert.ExtKeyUsage, want) {
+		t.Fatalf("Windows CA ExtKeyUsage = %v, want %v", cert.ExtKeyUsage, want)
+	}
+	if cert.MaxPathLen != 0 || !cert.MaxPathLenZero {
+		t.Fatalf("Windows CA MaxPathLen=%d MaxPathLenZero=%v, want 0/true", cert.MaxPathLen, cert.MaxPathLenZero)
+	}
+	if cert.NotAfter.After(time.Now().Add(windowsCAValidity + time.Hour)) {
+		t.Fatalf("Windows CA NotAfter=%v exceeds 24h cap", cert.NotAfter)
+	}
+	if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_CURRENT_USER, block.Bytes) {
+		t.Fatal("SetupCA added the ephemeral CA to CurrentUser\\Root")
+	}
+	if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, block.Bytes) {
+		t.Fatal("SetupCA added the ephemeral CA to LocalMachine\\Root")
 	}
 }

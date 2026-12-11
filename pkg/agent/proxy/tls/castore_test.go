@@ -124,3 +124,29 @@ func TestSelectCAStore(t *testing.T) {
 		t.Error("in-cluster with no key dir should fall back to the ephemeral store")
 	}
 }
+
+func TestSelectCAStoreForOS_WindowsIsAlwaysEphemeralAndNeverWritesKeyToDisk(t *testing.T) {
+	log := zap.NewNop()
+	localAppData := t.TempDir()
+	t.Setenv("LOCALAPPDATA", localAppData)
+
+	store := selectCAStoreForOS(log, false, "windows")
+	if _, ok := store.(*ephemeralStore); !ok {
+		t.Fatalf("Windows native store = %T, want *ephemeralStore (must never persist ca.key)", store)
+	}
+	if store.persistsKey() {
+		t.Fatal("Windows native store must not persist key")
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	t.Setenv(EnvCAKeyDir, filepath.Join(t.TempDir(), "ca-key"))
+	if _, ok := selectCAStoreForOS(log, true, "windows").(*ephemeralStore); !ok {
+		t.Fatal("Windows store must remain *ephemeralStore even when cluster env vars are set")
+	}
+	ca, err := store.loadOrGenerate(log)
+	if err != nil || ca == nil {
+		t.Fatalf("loadOrGenerate: ca=%v err=%v", ca, err)
+	}
+	if _, err := os.Stat(filepath.Join(localAppData, "Keploy", "ca")); !os.IsNotExist(err) {
+		t.Fatalf("Windows native CA created persisted dir %s (%v); ca.key must never be written to disk", filepath.Join(localAppData, "Keploy", "ca"), err)
+	}
+}

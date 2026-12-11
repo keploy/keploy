@@ -272,12 +272,16 @@ func SetupCAForApp(ctx context.Context, logger *zap.Logger, isDocker bool, appPI
 	// after it try the lock once, until one gets it (withStoreLockBudget).
 	ctx = withStoreLockBudget(ctx)
 
-	// Best-effort: remove the retired static CA this host may still trust from
-	// older runs or the "bake it into the image" recipe. Runs before this run's
-	// CA is installed so the trust-store refresh does not race our new anchor.
-	// Its JDK keystore alias is the agent's to remove once the proxy listens
-	// (SweepLegacyJavaAlias).
-	SweepLegacyCA(ctx, logger, false)
+	// Best-effort, time-bounded, once-per-user-version legacy CA sweep:
+	// removes legacy persisted artifacts without prompting or blocking. Any
+	// error or timeout logs one short warning naming 'keploy ca clean' and
+	// NEVER aborts record or replay. Its JDK keystore alias is removed once
+	// the proxy listens (SweepLegacyJavaAlias).
+	if sweepErr := runStartupLegacySweep(ctx, logger, false); sweepErr != nil {
+		logger.Warn("legacy CA cleanup did not finish; continuing run",
+			zap.Error(sweepErr),
+			zap.String("next_step", "run 'keploy ca clean'"))
+	}
 
 	if isDocker {
 		logger.Debug("Detected Docker Shared Volume mode. Exporting certs...", zap.String("path", "/tmp/keploy-tls"))
@@ -342,11 +346,14 @@ func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) err
 		_ = run.remove()
 		return err
 	}
-	// Java: point the JVM at a merged truststore via JAVA_TOOL_OPTIONS instead of
-	// importing the keploy CA into the JDK's own cacerts. Best-effort and additive
-	// — a machine with no JDK, or a failure to build the store, must not fail CA
-	// setup for a Node/Python/Go app, and any existing JAVA_TOOL_OPTIONS is kept.
-	if err := setupJavaTrustStoreEnv(logger, certPEM); err != nil {
+	// Java: point the JVM at a per-run merged truststore inside run.dir via
+	// JAVA_TOOL_OPTIONS instead of importing the keploy CA into the JDK's own
+	// cacerts. Living inside run.dir ensures the JKS is isolated per run and
+	// deleted when ctx ends (or reaped on next start after a crash).
+	// Best-effort and additive — a machine with no JDK, or a failure to build
+	// the store, must not fail CA setup for a Node/Python/Go app, and any
+	// existing JAVA_TOOL_OPTIONS is kept.
+	if err := setupJavaTrustStoreEnvAt(logger, certPEM, filepath.Join(run.dir, runJavaTrustStoreFile)); err != nil {
 		logger.Warn("could not set up the Java truststore via JAVA_TOOL_OPTIONS; Java HTTPS interception may not work, but other runtimes are unaffected",
 			zap.Error(err))
 	}
@@ -388,6 +395,18 @@ func mergeCABundle(systemBundle, keployCertPEM []byte) []byte {
 // it. That is inherent to JAVA_TOOL_OPTIONS and is the accepted cost of not
 // mutating the JDK.
 func setupJavaTrustStoreEnv(logger *zap.Logger, certPEM []byte) error {
+	jksPath := filepath.Join(os.TempDir(), fmt.Sprintf("keploy-java-truststore-%d.jks", os.Geteuid()))
+	return setupJavaTrustStoreEnvAt(logger, certPEM, jksPath)
+}
+
+var (
+	keployJavaTrustStoreMu   sync.Mutex
+	keployJavaTrustStoreFlag string
+)
+
+// setupJavaTrustStoreEnvAt builds the merged Java truststore at jksPath and
+// points JAVA_TOOL_OPTIONS at it without modifying any JDK's cacerts.
+func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string) error {
 	systemBundle, srcPath := loadSystemCABundleFn(logger)
 	merged := mergeCABundle(systemBundle, certPEM)
 
@@ -407,25 +426,6 @@ func setupJavaTrustStoreEnv(logger *zap.Logger, certPEM []byte) error {
 		return fmt.Errorf("failed to write the merged CA pem: %w", err)
 	}
 
-	// Deterministic per-user path, overwritten each run, so runs do not
-	// accumulate a new JKS in the temp dir every time (there is no teardown hook
-	// to remove a random-named one). The contents are the same public bundle
-	// each run, so a concurrent overwrite is harmless.
-	//
-	// The uid in the NAME is what makes "per-user" true. It used to be a single
-	// shared filename, which is not per-user at all: os.TempDir() is shared and
-	// world-writable with the sticky bit, so the first run to create it owns it
-	// forever. One `sudo keploy` — or any rootful-docker run — left a root-owned
-	// file that every later run as the normal user failed to rewrite:
-	//
-	//	failed to build the Java truststore: failed to create jks file:
-	//	open /tmp/keploy-java-truststore.jks: permission denied
-	//
-	// and Java interception stayed broken on that machine until someone removed
-	// it by hand. Keying the name by uid means two users, or the same user with
-	// and without sudo, never contend for one inode. The store holds only public
-	// certificates, so a per-uid copy costs nothing.
-	jksPath := filepath.Join(os.TempDir(), fmt.Sprintf("keploy-java-truststore-%d.jks", os.Geteuid()))
 	if err := generateTrustStore(mergedPath, jksPath, decodeFirstCertDER(certPEM)); err != nil {
 		return fmt.Errorf("failed to build the Java truststore: %w", err)
 	}
@@ -437,28 +437,59 @@ func setupJavaTrustStoreEnv(logger *zap.Logger, certPEM []byte) error {
 
 	// The JVM splits JAVA_TOOL_OPTIONS on whitespace with no quoting, so a store
 	// path containing a space would make the JVM refuse to start. Rather than
-	// ever break a Java app, decline when the path cannot be made space-free
-	// (Windows still has its keytool/cacerts path as a fallback; other platforms
-	// simply get no Java interception, which is the pre-existing behaviour for a
-	// machine without keytool).
+	// ever break a Java app, decline when the path cannot be made space-free.
 	safePath, ok := envSafePath(jksPath)
 	if !ok {
 		logger.Warn("the Java truststore path contains a space and cannot be made space-free; skipping JAVA_TOOL_OPTIONS so the JVM still starts",
 			zap.String("truststore", jksPath))
 		return nil
 	}
-	opts := fmt.Sprintf("-Djavax.net.ssl.trustStore=%s -Djavax.net.ssl.trustStorePassword=changeit", safePath)
+	trustStoreFlag := "-Djavax.net.ssl.trustStore=" + safePath
+	passwordFlag := "-Djavax.net.ssl.trustStorePassword=changeit"
+	opts := trustStoreFlag + " " + passwordFlag
+
+	keployJavaTrustStoreMu.Lock()
+	prevFlag := keployJavaTrustStoreFlag
+	keployJavaTrustStoreMu.Unlock()
+
 	if existing := os.Getenv(EnvJavaToolOptions); existing != "" {
-		if strings.Contains(existing, "-Djavax.net.ssl.trustStore=") {
-			// Already set (a second SetupCaCertEnv in the same process): leave it
-			// rather than appending a duplicate flag and leaking work.
-			return nil
+		fields := strings.Fields(existing)
+		replaced := false
+		hasPass := false
+		for i, f := range fields {
+			if prevFlag != "" && f == prevFlag {
+				fields[i] = trustStoreFlag
+				replaced = true
+			}
+			if strings.HasPrefix(f, "-Djavax.net.ssl.trustStorePassword=") {
+				hasPass = true
+			}
 		}
-		opts = existing + " " + opts
+		switch {
+		case replaced:
+			// A subsequent SetupCaCertEnv in the same process (e.g. next test
+			// set): replace Keploy's own previous trustStore flag with the new
+			// per-run JKS path while preserving any other user flags.
+			if !hasPass {
+				fields = append(fields, passwordFlag)
+			}
+			opts = strings.Join(fields, " ")
+		case strings.Contains(existing, "-Djavax.net.ssl.trustStore="):
+			// User explicitly configured their own trustStore: leave it untouched.
+			return nil
+		default:
+			opts = existing + " " + opts
+		}
 	}
+	if err := os.Setenv(EnvJavaToolOptions, opts); err != nil {
+		return err
+	}
+	keployJavaTrustStoreMu.Lock()
+	keployJavaTrustStoreFlag = trustStoreFlag
+	keployJavaTrustStoreMu.Unlock()
 	logger.Info("pointing Java at a merged keploy truststore via JAVA_TOOL_OPTIONS (the JDK's cacerts is left untouched)",
 		zap.String("truststore", safePath), zap.String("system_source", srcPath))
-	return os.Setenv(EnvJavaToolOptions, opts)
+	return nil
 }
 
 // SetEnvForPath sets the environment variables to point to a SPECIFIC path.
@@ -1084,13 +1115,11 @@ func runCertFileName(ca *caState) string { return "keploy-mitm-" + ca.runID + ".
 func runAlias(ca *caState) string        { return "keploy-mitm-" + ca.runID }
 
 // nativeInstall records what this run wrote into the OS trust store so teardown
-// can remove exactly that and nothing else. remove is false for a persisted
-// per-user CA (Windows), which is kept so the user is not re-prompted next run.
+// can remove exactly that and nothing else.
 type nativeInstall struct {
 	certFile string // system-store filename (Linux)
 	nssDir   string // NSS shared database the CA was added to (Linux)
 	alias    string // JDK keystore alias
-	cn       string // certificate CN, for the Windows ROOT-store removal
 	remove   bool
 	// noJavaAlias: the install imported no alias into the JDK's keystore
 	// (no JDK, or its keystore trusted the CA already), so the teardown has
@@ -1140,73 +1169,26 @@ func noteJavaImport(j javaInstall) {
 	}
 }
 
-// installJavaCAForHomeFn is installJavaCAForHome, as setupNativeWindows
-// reaches it; rows swap it.
-var installJavaCAForHomeFn = installJavaCAForHome
+// windowsZeroStoreUntrustedWhy is recorded via noteUntrustedStore on Windows
+// so capture-loss diagnostics explain why store-only clients reject proxy TLS
+// certificates until in-process sandbox trust is active.
+const windowsZeroStoreUntrustedWhy = "Keploy does not install a CA into any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) reject proxy certificates until an in-process sandbox trust hook lands or is active"
 
-// setupNativeWindows is setupNativeForApp's Windows install: keploy's CA in
-// the user's Windows trust store (trustOnWindows), in the JDK's keystore, and
-// in the agent's runtime trust env vars. A user who answered No to Windows'
-// prompt to trust it gets it in no trust store: not the Windows ones, not the
-// JDK's; the run goes on with the env vars only, Java through the merged
-// truststore the client points JAVA_TOOL_OPTIONS at (SetupCaCertEnv).
-func setupNativeWindows(ctx context.Context, logger *zap.Logger, ca *caState, store caStore, resolvedJavaHome, alias string) error {
-	caDER := ca.cert.Raw
-	// Extract certificate to a temporary file
-	tempCertPath, err := extractCertToTemp(ca.certPEM)
-	if err != nil {
-		utils.LogError(logger, err, "Failed to extract certificate to temp folder")
-		return err
-	}
-	defer func() {
-		if err := os.Remove(tempCertPath); err != nil {
-			logger.Debug("Failed to remove temporary certificate file", zap.String("path", tempCertPath), zap.Error(err))
-		}
-	}()
-
-	// Recorded before the install, as on Linux: whatever it leaves in the
-	// ROOT store is removed by this run's teardown however the install ends
-	// (removeWindowsCAByName finds nothing to remove when it added nothing). A
-	// persisted per-user CA is kept across runs (so once the user answers
-	// Yes, later runs reuse it with no prompt); an ephemeral one is removed
-	// at teardown.
-	recordNativeInstall(&nativeInstall{alias: alias, cn: ca.cert.Subject.CommonName, remove: !store.persistsKey(), caDER: caDER})
-
-	// Install certificate using certutil. A session that cannot show
-	// Windows' trust prompt, or a user who answers No to it, leaves it out of
-	// the store, and the app is given keploy's CA where its runtime reads one
-	// instead.
-	keptAt := ""
-	if fs, ok := store.(*fileStore); ok {
-		keptAt = filepath.Join(fs.dir, caCertFileName)
-	}
-	declined, err := trustOnWindows(ctx, logger, tempCertPath, caDER, keptAt)
-	if err != nil {
-		utils.LogError(logger, err, "Failed to install CA certificate on Windows")
-		return err
-	}
-
-	// install CA in the java keystore if java is installed. Non-fatal: Java
-	// also trusts the keploy CA via the JAVA_TOOL_OPTIONS merged truststore
-	// the client sets (SetupCaCertEnv), so a missing/failing keytool must not
-	// fail CA setup for a run that may not even use Java. Not for a user who
-	// answered No: the JDK's keystore is a trust store too, read by every
-	// program of that JDK.
-	if !declined {
-		jdk, err := installJavaCAForHomeFn(ctx, logger, tempCertPath, resolvedJavaHome, alias)
-		noteJavaImport(jdk)
-		if err != nil {
-			logger.Warn("could not import the keploy CA into the Java keystore; Java uses the JAVA_TOOL_OPTIONS truststore instead", zap.Error(err))
-		}
-	}
-
-	// Set environment variables for Node.js and Python to use the custom CA
-	if err := SetEnvForPath(logger, tempCertPath); err != nil {
-		return err
-	}
-	// Mirror the shared-volume path: only signal readiness when the
-	// full install chain (cert import + java keystore + env vars)
-	// has succeeded.
+// setupNativeWindows completes CA setup for a native Windows run without
+// modifying any Windows certificate store (CurrentUser\Root or
+// LocalMachine\Root) or any JDK's cacerts keystore, and without writing any CA
+// private key to disk.
+//
+// Like setupNativeDarwin, the CA private key exists only in the agent's memory
+// for this run (24h certificate lifetime). Env-trusting runtimes (Node.js,
+// Python, Java via JAVA_TOOL_OPTIONS, Cargo, and OpenSSL clients honoring
+// SSL_CERT_FILE) receive the public certificate, merged root bundle, and
+// per-run JKS from the client's SetupCaCertEnv inside a per-run temp directory
+// that is deleted on exit. Windows' built-in curl.exe uses Schannel and ignores
+// SSL_CERT_FILE.
+func setupNativeWindows(_ context.Context, logger *zap.Logger) error {
+	noteUntrustedStore(windowsZeroStoreUntrustedWhy)
+	logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
 	markCAReady()
 	return nil
 }
@@ -1215,7 +1197,7 @@ func setupNativeWindows(ctx context.Context, logger *zap.Logger, ca *caState, st
 // generated CA public certificate into the OS trust store under a unique
 // filename for the duration of the run (removed at teardown; crashed-run copies
 // are inert because the key died with the process and are swept at next start).
-func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, store caStore, appPID int, javaHomeOverride string) error {
+func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, _ caStore, appPID int, javaHomeOverride string) error {
 	// Its changes of the trust stores go under one budget for the store lock:
 	// once a wait ends at storeLockWait, the changes after it try once, until
 	// one gets it (withStoreLockBudget; SetupCAForApp's, when it has given
@@ -1240,7 +1222,7 @@ func setupNativeForApp(ctx context.Context, logger *zap.Logger, ca *caState, sto
 
 	// Windows Specific Logic
 	if runtime.GOOS == "windows" {
-		return setupNativeWindows(ctx, logger, ca, store, resolvedJavaHome, alias)
+		return setupNativeWindows(ctx, logger)
 	}
 
 	// macOS Specific Logic
@@ -1386,32 +1368,6 @@ func TeardownNativeCA(logger *zap.Logger) {
 	}
 	removeRunCAFromJDKKeystores(ctx, logger, n)
 	removeNSSCA(ctx, logger, n.nssDir, n.alias)
-	if runtime.GOOS == "windows" {
-		removeWindowsCAByName(ctx, logger, n.cn)
-	}
-}
-
-// removeWindowsCAByName removes a CA from the Windows ROOT store by its subject
-// CN, best-effort. certutil exists only on Windows; elsewhere LookPath fails and
-// this is a no-op, so the function compiles on every platform.
-func removeWindowsCAByName(ctx context.Context, logger *zap.Logger, cn string) {
-	if cn == "" {
-		return
-	}
-	if _, err := exec.LookPath("certutil"); err != nil {
-		return
-	}
-	// Try the per-user store first (where installWindowsCA adds it), then the
-	// machine store fallback.
-	for _, args := range [][]string{
-		{"-user", "-delstore", "ROOT", cn},
-		{"-delstore", "ROOT", cn},
-	} {
-		if err := exec.CommandContext(ctx, "certutil", args...).Run(); err == nil {
-			logger.Debug("removed this run's CA from the Windows ROOT store", zap.String("cn", cn))
-			return
-		}
-	}
 }
 
 // sweepRunLeftovers removes the keploy-mitm-*.crt anchors of other runs (any
@@ -1509,32 +1465,6 @@ func removeJavaAlias(ctx context.Context, logger *zap.Logger, keytool, cacerts, 
 		return
 	}
 	logger.Debug("deleted this run's CA from a JDK keystore", zap.String("alias", alias), zap.String("cacerts", cacerts))
-}
-
-// extractCertToTemp writes the run CA's public certificate to a temp file for
-// certutil and keytool to read (Windows native install), which removes it once
-// they have.
-//
-// Mode 0644 (world-readable, owner-writable) — NOT the old 0666, which under
-// keploy's process-wide umask 0 left the file world-WRITABLE so any local user
-// could replace the cert an app was about to trust. The certificate is public,
-// so world-readable is fine; world-writable was the bug.
-func extractCertToTemp(certPEM []byte) (string, error) {
-	tempFile, err := os.CreateTemp("", "keploy-ca-*.crt")
-	if err != nil {
-		return "", err
-	}
-	defer tempFile.Close()
-
-	if err = os.Chmod(tempFile.Name(), 0644); err != nil {
-		return "", err
-	}
-
-	if _, err = tempFile.Write(certPEM); err != nil {
-		return "", err
-	}
-
-	return tempFile.Name(), nil
 }
 
 // generateTrustStore creates a JKS file from every CERTIFICATE PEM block
@@ -1997,120 +1927,6 @@ func jdkCacerts(home string) (path string, found bool) {
 		}
 	}
 	return "", false
-}
-
-// installWindowsCA installs the CA certificate into a Windows trust store.
-//
-// The per-user store is tried FIRST, and it is the one that normally succeeds.
-// `certutil -addstore ROOT` without -user targets the machine-wide store, which
-// requires Administrator: on an ordinary terminal it fails with access denied,
-// SetupCA returns that error, and the run continues with a proxy that MITMs
-// every TLS connection using a leaf nothing trusts. The application's HTTPS
-// dependencies then fail certificate verification — a worse outcome than not
-// intercepting at all, and one that used to be masked only because the previous
-// Windows backend needed a kernel driver and was therefore always elevated.
-//
-// The per-user store is also the CORRECT scope, not merely the reachable one.
-// Keploy launches the application itself, as the invoking user, so that is the
-// only trust store that has to contain the CA — and installing there does not
-// alter machine-wide trust for every other user and service on the host.
-//
-// A CA the user's store or the machine's already holds (keploy keeps its
-// Windows CA across runs, castore.go) is not added again, and nothing is said
-// about it beyond a debug line: once the user answers Yes, Windows asks no more, a later
-// run in a session with no desktop reuses what the user trusted, and a CA an
-// administrator or a company's group policy put in LocalMachine\Root for
-// every user is trust as well (trustedWindowsStore).
-//
-// The machine store is kept as a fallback only for an elevated run (an
-// administrator past UAC, or a service account: LocalSystem's user-store add
-// fails with that code too, measured on Windows 11 26200) whose user store
-// could not ask, in a session with no desktop (errNoTrustPrompt's
-// ERROR_NOT_SUPPORTED),
-// which is what preserves the previous behaviour there; a CA it puts there is
-// said in one INFO line, since every user of the machine then trusts it. Any
-// other failure of the user store's add is the setup's, elevated or not: one
-// keploy cannot name could be a No in a form it does not know. A standard
-// user never asks the machine store: it can only refuse them, and keploy
-// needs no administrator.
-//
-// A session that has no desktop to show Windows' trust prompt in (a CI
-// runner's service, an OpenSSH session, a scheduled task) makes certutil fail
-// the user-store add with ERROR_NOT_SUPPORTED: that is errNoTrustPrompt.
-//
-// A user who answers No to Windows' prompt makes certutil fail the add with
-// ERROR_CANCELLED: that is errUserDeclined, and it ends the install with no
-// store changed, elevated or not. The machine store is never the fallback for
-// a No: it asks nobody, so an elevated run would put the CA the user refused
-// in every user's trust. The No is recorded beside the kept CA
-// (declinedRecord), so a later run whose add fails without asking ends the
-// same way (errDeclinedEarlier); a Yes, or the CA found in a store, clears
-// it.
-func installWindowsCA(ctx context.Context, logger *zap.Logger, certPath string, der []byte, keptAt string) error {
-	if store := trustedWindowsStore(logger, der); store != "" {
-		logger.Debug("keploy's CA is already in "+store+"; not adding it again", zap.String("store", store))
-		// The user trusts it now, by hand or through an administrator: a No
-		// an earlier run recorded no longer holds.
-		clearDeclined(logger, keptAt)
-		return nil
-	}
-	// Windows asks the user, in a dialog, whether to trust a certificate added
-	// to their ROOT store, and certutil waits for the answer: the agent's
-	// start waits for the user (utils.BeginBootPrompt), however long they take.
-	answered := utils.BeginBootPrompt("Windows' prompt to trust keploy's CA")
-	userOut, userErr := certutilAddFn(ctx, true, certPath)
-	answered()
-	if userErr == nil {
-		logger.Debug("installed the keploy CA in the current user's Windows ROOT store",
-			zap.String("output", string(userOut)))
-		clearDeclined(logger, keptAt)
-		return nil
-	}
-	// The user's answer, before the token is read: a No holds for an elevated
-	// run as for any, and for later runs that cannot ask (declinedRecord).
-	if userDeclined(userOut, userErr) {
-		logger.Debug("Windows' prompt to trust keploy's CA was answered No; adding it to no store", zap.String("output", string(userOut)))
-		noteDeclined(logger, keptAt)
-		return errUserDeclined
-	}
-	cannotAsk := noTrustPrompt(userOut, userErr)
-	// An add that could not ask (no desktop), after a No an earlier run
-	// recorded: that No stands, for a standard user's run as for an elevated
-	// one, and no store, a JDK's included, gets the CA. Any other failure is
-	// the setup's, said as it is (below).
-	if cannotAsk && declinedBefore(keptAt) {
-		logger.Debug("this session cannot show Windows' prompt to trust keploy's CA, and an earlier run recorded the user's No to it; adding it to no store",
-			zap.String("output", string(userOut)), zap.String("record", declinedRecord(keptAt)))
-		return errDeclinedEarlier
-	}
-	// The machine store is the fallback only for an elevated run whose user
-	// store could not ask (no desktop): never for a failure keploy cannot
-	// name, which could be a No in a form it does not know.
-	if !tokenElevatedFn() || !cannotAsk {
-		if cannotAsk {
-			logger.Debug("this session cannot show Windows' prompt to trust keploy's CA", zap.String("output", string(userOut)))
-			return errNoTrustPrompt
-		}
-		utils.LogError(logger, userErr, "Failed to install keploy's CA in the current user's Windows ROOT store",
-			zap.String("output", string(userOut)),
-			zap.String("next_step", trustStep(keptAt)+". Without it the application's HTTPS calls fail certificate verification."))
-		return userErr
-	}
-	logger.Debug("could not install the keploy CA in the per-user Windows ROOT store; this run is elevated, so trying the machine store",
-		zap.Error(userErr), zap.String("output", string(userOut)))
-
-	machineOut, machineErr := certutilAddFn(ctx, false, certPath)
-	utils.BootStep("certutil -addstore is over")
-	if machineErr != nil {
-		utils.LogError(logger, machineErr, "Failed to install CA certificate using certutil",
-			zap.String("user_store_output", string(userOut)),
-			zap.String("machine_store_output", string(machineOut)),
-			zap.String("next_step", trustStep(keptAt)+". Without the CA installed, the application's HTTPS calls fail certificate verification."))
-		return machineErr
-	}
-	logger.Info("keploy's CA is in the machine's Windows ROOT store (LocalMachine\\Root), which every user of this machine trusts: this run is elevated and the current user's store did not take it",
-		zap.String("user_store_output", string(userOut)), zap.String("output", string(machineOut)))
-	return nil
 }
 
 // SrcPortToDstURL holds, under a client's source port, the name the client

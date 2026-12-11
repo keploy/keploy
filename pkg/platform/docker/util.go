@@ -231,11 +231,12 @@ func GetKeployDockerAlias(ctx context.Context, logger *zap.Logger, conf *config.
 }
 
 // setAgentEnvs puts on DockerConfig.Envs the variables the agent's container
-// is given (-e): this machine's installation id, KEPLOY_INTERNAL=1 when
-// the run is keploy's own (telemetry.AgentEnv: KEPLOY_INTERNAL, a CI run of a
-// keploy/ repository), since the container gets neither that variable nor the
-// CI's, and its telemetry would be counted as a user's, and the user's
-// KEPLOY_INGRESS_CLIENT_ADDR when set (agentIngressClientAddr).
+// is given (-e): this machine's installation id, and KEPLOY_INTERNAL=1 when
+// the run is keploy's own (telemetry.AgentEnv: KEPLOY_INTERNAL, Keploy's
+// Woodpecker host, or a CI run in the keploy GitHub org), since the container
+// gets neither that variable nor the CI's, and its telemetry would be counted
+// as a user's, and the user's KEPLOY_INGRESS_CLIENT_ADDR when set
+// (agentIngressClientAddr).
 func setAgentEnvs(conf *config.Config) {
 	if DockerConfig.Envs == nil {
 		DockerConfig.Envs = map[string]string{}

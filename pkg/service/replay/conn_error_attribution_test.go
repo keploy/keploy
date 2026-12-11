@@ -4,16 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -72,6 +77,121 @@ func TestCreateFailedTestResultLabelsAnAppConnectionErrorByTheError(t *testing.T
 				assert.Equal(t, tt.err.Error(), res.Res.Body, "the error's text stands in for the response")
 			}
 		})
+	}
+}
+
+func TestCreateFailedTestResultLabelsSendAbortedAsInternalFailure(t *testing.T) {
+	addr := testnet.RefusedAddr(t, "tcp")
+	c := &http.Client{Timeout: 2 * time.Second}
+	_, err1 := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))
+	assert.Error(t, err1)
+	_, err2 := c.Post("http://"+addr+"/agent/clock/reanchor-disarm", "application/json", strings.NewReader("{}"))
+	assert.Error(t, err2)
+	agentPlain := &pkg.SendAbortedError{Err: errors.New("agent clock reanchor disarm failed")}
+	agentRefused := &pkg.SendAbortedError{
+		Err: fmt.Errorf("agent time-freeze re-anchor failed (%w) and disarm fence failed: %w",
+			fmt.Errorf("keploy's agent did not answer %s: %w", "/hooks/before-simulate", err1),
+			fmt.Errorf("disarm clock reanchor with agent: %w", err2)),
+	}
+	agentReset := &pkg.SendAbortedError{
+		Err: fmt.Errorf("agent time-freeze re-anchor failed (%w)", syscall.ECONNRESET),
+	}
+
+	httpTC := &models.TestCase{Name: "post-abort-1", Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{Method: "POST", URL: "http://localhost:8097/echo"}}
+	grpcTC := &models.TestCase{Name: "grpc-abort-1", Kind: models.GRPC_EXPORT}
+
+	for _, tc := range []*models.TestCase{httpTC, grpcTC} {
+		for _, abortErr := range []error{agentPlain, agentRefused, agentReset} {
+			assert.True(t, pkg.IsSendAborted(abortErr))
+			assert.True(t, pkg.IsAppNoAnswer(abortErr), "SendAbortedError must count as IsAppNoAnswer across all shapes")
+			assert.False(t, pkg.IsAppConnectionError(abortErr))
+			assert.False(t, pkg.IsTransportConnReset(abortErr))
+			res := failedWith(tc, abortErr)
+			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.FailureInfo.Category)
+			assert.Equal(t, []models.FailureCategory{models.InternalFailure}, res.Result.FailureInfo.Category)
+			assert.NotContains(t, res.FailureInfo.Category, models.AppConnectionError)
+			assert.False(t, anyAppConnectionError([]models.TestResult{passedResult("ok"), *res}),
+				"send-aborted INTERNAL_FAILURE must not be classified as app_unreachable")
+			prune, reason := shouldPrune(true, true, pruneRun{
+				allTestsGotAVerdict: true,
+				resultsComplete:     true,
+				success:             1,
+				failure:             1,
+				sendAborted:         true,
+			})
+			assert.False(t, prune)
+			assert.Equal(t, "send_aborted", reason)
+		}
+	}
+}
+
+func TestRunTestSetHoldsPruneAndMappingsOnSendAborted(t *testing.T) {
+	addr := testnet.RefusedAddr(t, "tcp")
+	c := &http.Client{Timeout: 2 * time.Second}
+	_, dialErr := c.Post("http://"+addr+"/agent/hooks/before-simulate", "application/json", strings.NewReader("{}"))
+	assert.Error(t, dialErr)
+
+	shapes := []struct {
+		name string
+		err  error
+	}{
+		{"plain", &pkg.SendAbortedError{Err: errors.New("agent clock reanchor disarm failed")}},
+		{"agent_refused", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm failed: %w", dialErr)}},
+		{"agent_reset", &pkg.SendAbortedError{Err: fmt.Errorf("agent disarm reset: %w", syscall.ECONNRESET)}},
+	}
+
+	for _, proven := range []string{"", "1"} {
+		mode := "unset"
+		if proven == "1" {
+			mode = "1"
+		}
+		for _, sh := range shapes {
+			t.Run("proven="+mode+"/"+sh.name, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				h, set, _, _ := noAnswerHoldRun(t, "yaml")
+				// Simulate a set with no existing mappings.yaml so the create-if-absent
+				// mappings.yaml write path is exercised alongside whole-set pruning.
+				h.mappings.exists = false
+				h.mappings.onDisk = nil
+				h.replayer.config.Test.PreserveFailedMocks = false
+				h.replayer.config.Test.RemoveUnusedMocks = true
+				h.replayer.instrumentation = sayingInstr{
+					prInstr: h.instr,
+					said:    models.MockWindowsSaid{Strict: true, Lookahead: true},
+					ok:      true,
+				}
+				core, logs := observer.New(zap.InfoLevel)
+				h.replayer.logger = zap.New(core)
+				hooks := h.replayer.hookImpl.(prHooks)
+				hooks.simErr = map[string]error{"test-7": sh.err}
+				h.replayer.hookImpl = hooks
+				_ = h.run(t)
+
+				if rep := h.report.report; rep == nil || rep.Success != 7 || rep.Failure != 1 {
+					t.Fatalf("precondition: want 7 passes and 1 send-aborted failure, got %+v", rep)
+				}
+				left := storedMockNames(t, h)
+				assert.True(t, left[set.orphan.Name],
+					"whole-set prune must be held when any test is send-aborted (orphan mock must survive)")
+
+				h.mappings.mu.Lock()
+				inserts := h.mappings.inserts
+				h.mappings.mu.Unlock()
+				assert.Equal(t, 0, inserts,
+					"mappings.yaml must not be created from a run that hit a send abort")
+				if proven == "" {
+					skipEntries := logs.FilterMessageSnippet("skipping mock pruning").All()
+					if assert.NotEmpty(t, skipEntries,
+						"expected skipping mock pruning log on send-aborted run") {
+						assert.Equal(t, "send_aborted", skipEntries[0].ContextMap()["reason"],
+							"send-aborted run must refuse pruning with reason=send_aborted (not failed_unheld or app_unreachable)")
+					}
+					assert.NotEmpty(t, logs.FilterMessage("not writing mappings.yaml").All(),
+						"expected not writing mappings.yaml hold log when mappings.yaml is absent")
+				}
+			})
+		}
 	}
 }
 

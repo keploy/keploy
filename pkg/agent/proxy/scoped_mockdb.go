@@ -1063,6 +1063,12 @@ func (s *scopedMockDb) BackgroundCursor() (integrations.MockCursor, bool) {
 	return scopedBackgroundCursor{s: s, inner: inner}, true
 }
 
+// StartupCutoff forwards the store's first-recorded-test cutoff through the
+// scoped view.
+func (s *scopedMockDb) StartupCutoff() time.Time {
+	return integrations.StartupCutoffOf(s.MockMemDb)
+}
+
 // scopedBackgroundCursor is the store's background cursor through a scoped
 // view (scopedMockDb.BackgroundCursor).
 type scopedBackgroundCursor struct {

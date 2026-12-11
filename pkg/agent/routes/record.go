@@ -400,6 +400,27 @@ func (a *Agent) HandleBeforeSimulate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	real := provenswitch.On() && len(req.Real) > 0
+	if req.Reanchor {
+		if real {
+			http.Error(w, "reanchor is not supported for mock.real test cases", http.StatusBadRequest)
+			return
+		}
+		rh, ok := agent.ActiveHooks.(agent.SimulateReanchorHook)
+		if !ok {
+			http.Error(w, "clock reanchor is not supported by active hooks", http.StatusNotImplemented)
+			return
+		}
+		reanchored, err := rh.ReanchorSimulate(r.Context(), req.TimeStamp, req.TestSetID, req.TestCaseName)
+		if err != nil {
+			a.logger.Error("failed to reanchor before simulate hook", zap.Error(err))
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(models.BeforeSimulateResponse{Reanchored: reanchored})
+		return
+	}
 	// A mock.real case without a recorded request time has nothing to
 	// freeze to: only its move onto real time below.
 	if !real || !req.TimeStamp.IsZero() {
@@ -433,7 +454,17 @@ func (a *Agent) HandleAfterSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName); err != nil {
+	var err error
+	if req.SendLagNS > 0 {
+		if lh, ok := agent.ActiveHooks.(agent.AfterSimulateLagHook); ok {
+			err = lh.AfterSimulateWithLag(r.Context(), req.TestSetID, req.TestCaseName, time.Duration(req.SendLagNS))
+		} else {
+			err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+		}
+	} else {
+		err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+	}
+	if err != nil {
 		a.logger.Error("failed to execute after simulate hook", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -65,8 +65,13 @@ type learnNoise struct {
 	// none.
 	declaredRules
 	// headers are the header names never compared: keploy.yml's, and the
-	// static list's (models.FlakyHeaders) but the credentials.
+	// presence-safe static list's (models.FlakyPresenceExcusedHeaderNoise +
+	// models.ProvenOnlyFlakyHeaders).
 	headers map[string]bool
+	// valueOnlyHeaders are the static signature/credential headers whose
+	// presence must match between recorded and live calls while their rotated
+	// values are ignored (models.ProvenFlakyValueOnlyHeaderNoise).
+	valueOnlyHeaders map[string]bool
 	// headerPats are keploy.yml's header entries with patterns, by
 	// lowercased name: such a header is compared unless its recorded and
 	// its live value each match one (headerCovers).
@@ -108,11 +113,12 @@ func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][
 	n := learnNoise{body: matcher.NewNoiseLookup(bodyNoise), url: compileURLNoise(h.Logger, urlNoise)}
 	n.headers, n.headerPats = splitHeaderNoise(h.Logger, opts.NoiseConfig["header"])
 	n.ownHeaders = map[string]bool{}
+	n.valueOnlyHeaders = map[string]bool{}
 	if !opts.DisableAutoHeaderNoise {
 		// keploy.yml's own entry on a name the static lists hold wins, as
 		// NewRequestNoise keeps it for the strict matcher: a pattern the user
 		// gave such a header still holds both its values.
-		for _, k := range models.FlakyHeaders {
+		for k := range models.FlakyPresenceExcusedHeaderNoise() {
 			if credentialHeaders[k] {
 				continue
 			}
@@ -121,13 +127,19 @@ func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][
 				n.headers[k] = true
 			}
 		}
-		// The proven switch's own additions, as the strict matcher reads
-		// them (models.ProvenFlakyHeaderNoise): the learn step runs under the
-		// switch only.
 		for _, k := range models.ProvenOnlyFlakyHeaders {
 			n.ownHeaders[k] = true
 			if _, user := n.headerPats[k]; !user {
 				n.headers[k] = true
+			}
+		}
+		for k := range models.ProvenFlakyValueOnlyHeaderNoise() {
+			if credentialHeaders[k] {
+				continue
+			}
+			n.ownHeaders[k] = true
+			if _, userPat := n.headerPats[k]; !userPat && !n.headers[k] {
+				n.valueOnlyHeaders[k] = true
 			}
 		}
 	}
@@ -275,6 +287,11 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 			// keploy's own noise: never read. keploy.yml's is a leaf its
 			// noise excuses (httpKnown), which the learn step still reads
 			// for a variable's use (learn.Declarer).
+			continue
+		case n.valueOnlyHeaders[k] && n.ownHeaders[k]:
+			// Presence must still match on both sides, while rotated values
+			// are ignored and never learned.
+			s.Fixed["header_present."+k] = ""
 			continue
 		}
 		add("header."+k, v, false)

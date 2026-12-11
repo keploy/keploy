@@ -1002,9 +1002,10 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	if installationID != "" {
 		envVars = append(envVars, fmt.Sprintf("INSTALLATION_ID=%s", installationID))
 	}
-	// A run that is keploy's own (KEPLOY_INTERNAL, a CI run of a keploy/
-	// repository) says so to its agent's container, which gets neither the
-	// variable nor the CI's: its telemetry is then not counted as a user's.
+	// A run that is keploy's own (KEPLOY_INTERNAL, Keploy's Woodpecker host,
+	// or a CI run in the keploy GitHub org) says so to its agent's container,
+	// which gets neither the variable nor the CI's: its telemetry is then not
+	// counted as a user's.
 	if e := telemetry.AgentEnv(); e != "" {
 		envVars = append(envVars, e)
 	}

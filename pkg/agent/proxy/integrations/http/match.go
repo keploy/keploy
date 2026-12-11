@@ -57,6 +57,11 @@ type req struct {
 	// tls is true when the live outgoing HTTP request arrived over a TLS
 	// connection (dstCfg.TLSCfg != nil, *tls.Conn, or explicit https scheme).
 	tls bool
+	// headerValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests while presence remains
+	// strictly enforced (populated from RequestNoise.HeaderValueOnly with zero
+	// extra per-request allocation).
+	headerValueOnly map[string]bool
 	// written is, for a call of another parser that the learn step decides
 	// (LearnMatch), the answer that parser writes for a recording the learn
 	// step serves it: it may write another one than the learn step gives it
@@ -634,10 +639,22 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	ignoreHdr["connection"] = true
 	ignoreHdr["accept-encoding"] = true
 
+	valueOnly := make(map[string]bool, len(models.FlakyValueOnlyHeaders))
+	for k := range flakyValueOnlyHeaderNoise() {
+		lk := strings.ToLower(k)
+		if !ignoreHdr[lk] {
+			valueOnly[lk] = true
+		}
+	}
+
 	liveHdr := make(map[string]string, len(input.header))
 	for k, vals := range input.header {
 		lk := strings.ToLower(k)
 		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			liveHdr[lk] = "\x00present"
 			continue
 		}
 		liveHdr[lk] = strings.Join(vals, ",")
@@ -648,7 +665,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	for _, op := range open {
 		outranksAll := true
 		for _, ans := range answered {
-			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr) {
+			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr, valueOnly) {
 				outranksAll = false
 				break
 			}
@@ -660,9 +677,9 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	return false
 }
 
-func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr map[string]bool) bool {
-	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr)
-	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr)
+func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr, valueOnly map[string]bool) bool {
+	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr, valueOnly)
+	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr, valueOnly)
 	seenHdr := make(map[string]struct{}, len(openHdr)+len(ansHdr))
 	for k := range openHdr {
 		seenHdr[k] = struct{}{}
@@ -715,11 +732,15 @@ func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liv
 	return sawDiff
 }
 
-func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr map[string]bool) map[string]string {
+func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr, valueOnly map[string]bool) map[string]string {
 	out := make(map[string]string, len(hdr))
 	for k, v := range hdr {
 		lk := strings.ToLower(k)
 		if ignoreHdr[lk] {
+			continue
+		}
+		if valueOnly[lk] {
+			out[lk] = "\x00present"
 			continue
 		}
 		out[lk] = v
@@ -839,7 +860,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	var strict strictNoise
 	if provenswitch.On() {
 		autoURLDynamic = false
-		strict = h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 	}
 
 	// reread: a claim through the strict pass's index failed (another call
@@ -940,7 +961,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if ownDiag != nil {
 				compared = ownDiag.pool
 			}
-			bgStrict := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			bgCtx := bctx
 			if refusedOnly {
 				orderPool := bgAll
@@ -1272,11 +1293,23 @@ func (h *HTTP) matchGiantStrict(
 		return out
 	}
 	var (
-		firstFit  *models.Mock
-		bestNear  nearest
-		streamErr error
+		bootInit      bool
+		startupCutoff time.Time
+		maxBootEpoch  int
+		maxBootKnown  bool
+		firstFit      *models.Mock
+		bestNear      nearest
+		streamErr     error
 	)
 	if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+		if !bootInit {
+			// Read cutoff and max boot epoch after mergeHTTPGiantChunks has
+			// snapshotted startup/session tiers so a concurrent staging cannot
+			// leave a newly published epoch unobserved by this call.
+			startupCutoff = integrations.StartupCutoffOf(mockDb)
+			maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, exactWinKey)
+			bootInit = true
+		}
 		ch := filterStrictChunk(rawChunk)
 		if len(ch) == 0 {
 			return true
@@ -1287,8 +1320,21 @@ func (h *HTTP) matchGiantStrict(
 			return false
 		}
 		if len(fits) > 0 {
-			firstFit = fits[0]
-			return false
+			if maxBootKnown && maxBootEpoch <= 0 {
+				firstFit = fits[0]
+				return false
+			}
+			fits = preferLatestStartupBoot(fits, own, startupCutoff)
+			if betterStartupBootCandidate(firstFit, fits[0], own, startupCutoff) {
+				firstFit = fits[0]
+			}
+			if giantFitFinal(firstFit, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				return false
+			}
+			return true
+		}
+		if firstFit != nil {
+			return true
 		}
 		near, nErr := strictClosest(ctx, input, live, ch, strict, h.verifying())
 		if nErr != nil {
@@ -1409,10 +1455,19 @@ func (h *HTTP) matchGiantLax(
 	// across all chunks and never drop SortOrder-bumped resident mocks.
 	streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
 		var (
-			best      *models.Mock
-			streamErr error
+			bootInit      bool
+			startupCutoff time.Time
+			maxBootEpoch  int
+			maxBootKnown  bool
+			best          *models.Mock
+			streamErr     error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			if !bootInit {
+				startupCutoff = integrations.StartupCutoffOf(mockDb)
+				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
+				bootInit = true
+			}
 			ch := filterChunk(raw)
 			if len(ch) == 0 {
 				return true
@@ -1425,14 +1480,26 @@ func (h *HTTP) matchGiantLax(
 			if len(sm) == 0 {
 				return true
 			}
+			if !maxBootKnown || maxBootEpoch > 0 {
+				sm = preferLatestStartupBoot(sm, own, startupCutoff)
+			}
 			okB, cand := h.exactBodyMatch(input.body, sm, func(m *models.Mock) bool {
 				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 			})
 			if !okB {
 				return true
 			}
-			best = cand
-			return false
+			if maxBootKnown && maxBootEpoch <= 0 {
+				best = cand
+				return false
+			}
+			if betterStartupBootCandidate(best, cand, own, startupCutoff) {
+				best = cand
+			}
+			if giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+				return false
+			}
+			return true
 		}); sErr != nil {
 			return false, nil, nil, false, sErr
 		}
@@ -1490,6 +1557,10 @@ func (h *HTTP) matchGiantLax(
 		wantCorr := mockCorrelation && !provenswitch.On()
 
 		var (
+			bootInit         bool
+			startupCutoff    time.Time
+			maxBootEpoch     int
+			maxBootKnown     bool
 			corrBest         *models.Mock
 			corrBindings     map[string]string
 			sameCallBest     *models.Mock
@@ -1504,6 +1575,11 @@ func (h *HTTP) matchGiantLax(
 			streamErr        error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
+			if !bootInit {
+				startupCutoff = integrations.StartupCutoffOf(mockDb)
+				maxBootEpoch, maxBootKnown = integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, streamKeys...)
+				bootInit = true
+			}
 			ch := filterChunk(raw)
 			if len(ch) == 0 {
 				return true
@@ -1522,19 +1598,31 @@ func (h *HTTP) matchGiantLax(
 				return true
 			}
 			sawAfterKept = true
+			if !maxBootKnown || maxBootEpoch > 0 {
+				sm = preferLatestStartupBoot(sm, own, startupCutoff)
+			}
 
 			// Tier 1: correlation match (highest priority across all chunks).
 			if wantCorr {
 				if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
-					corrBest = bestC
-					corrBindings = bindings
-					return false
+					if maxBootKnown && maxBootEpoch <= 0 {
+						corrBest = bestC
+						corrBindings = bindings
+						return false
+					}
+					if betterStartupBootCandidate(corrBest, bestC, own, startupCutoff) {
+						corrBest = bestC
+						corrBindings = bindings
+					}
+					if giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+						return false
+					}
 				}
 			}
 
-			// If Tier 2 already has a winner (possible only while scanning
-			// remaining chunks for Tier 1 correlation), skip Tier 2/3 work.
-			if sameCallBest != nil {
+			// If Tier 2 already has a final winner, skip Tier 2/3 work while
+			// scanning remaining chunks for Tier 1.
+			if giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
 				return true
 			}
 
@@ -1575,10 +1663,20 @@ func (h *HTTP) matchGiantLax(
 
 			totalShortListed += len(shortListed)
 
-			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy).
+			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy,
+			// while still letting a later pre-cutoff boot epoch replace an earlier boot).
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
-				sameCallBest = sc[0]
-				return wantCorr
+				if maxBootKnown && maxBootEpoch <= 0 {
+					sameCallBest = sc[0]
+					return wantCorr
+				}
+				if betterStartupBootCandidate(sameCallBest, sc[0], own, startupCutoff) {
+					sameCallBest = sc[0]
+				}
+				if !wantCorr && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+					return false
+				}
+				return true
 			}
 
 			// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
@@ -1591,7 +1689,11 @@ func (h *HTTP) matchGiantLax(
 				if fuzzyBest == nil {
 					fuzzyBest = chunkBest
 				} else {
-					okCmp, cmpBest, cErr := h.performFuzzyMatch(ctx, []*models.Mock{fuzzyBest, chunkBest}, input.body)
+					pair := []*models.Mock{fuzzyBest, chunkBest}
+					if !maxBootKnown || maxBootEpoch > 0 {
+						pair = preferLatestStartupBoot(pair, own, startupCutoff)
+					}
+					okCmp, cmpBest, cErr := h.performFuzzyMatch(ctx, pair, input.body)
 					if cErr != nil {
 						streamErr = cErr
 						return false
@@ -1862,6 +1964,8 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			zap.Int("total_http_mocks", len(rd.pass1)))
 	}
 
+	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+
 	// Exact body match
 	// A value the obfuscator redacted is excused there, but one that
 	// keploy.yml's request-body patterns guard holds the live value.
@@ -2088,7 +2192,7 @@ func (h *HTTP) cursorPick(bestMatch *models.Mock, schemaMatched []*models.Mock, 
 	if !ok && !exact {
 		return bestMatch, nil, nil
 	}
-	group, key, inBand := cursorGroup(bestMatch, schemaMatched, own)
+	group, key, inBand := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
 	if exact {
 		// Under exact serving each recording carries its served mark in
 		// the view's cursor, and the test's sequence is fixed by every
@@ -2201,11 +2305,16 @@ func (h *HTTP) resolveGiantLaxCursor(ctx context.Context, input *req, best *mode
 	if !hasCS && !exact {
 		return best, nil, nil, nil
 	}
-	inBand := func(*models.Mock) bool { return true }
+	epochOK := startupBootEpochFilter(best, nil, own, integrations.StartupCutoffOf(mockDb))
+	inBand := func(m *models.Mock) bool { return (own != nil && own(m)) || epochOK(m) }
 	ownBand := true
 	if best.TestModeInfo.Lifetime == models.LifetimePerTest && own != nil {
 		ownBand = own(best)
-		inBand = func(m *models.Mock) bool { return own(m) == ownBand }
+		if ownBand {
+			inBand = func(m *models.Mock) bool { return own(m) }
+		} else {
+			inBand = func(m *models.Mock) bool { return !own(m) && epochOK(m) }
+		}
 	}
 	key, ok := models.StatefulSequenceKey(best)
 	if !ok {
@@ -2708,6 +2817,147 @@ func servedKey(m *models.Mock) string {
 	return "served\x00" + m.Name
 }
 
+// isStartupBootCandidate reports whether m belongs to the pre-first-test
+// startup window (or any recording when no startup cutoff is seeded).
+func isStartupBootCandidate(m *models.Mock, startupCutoff time.Time) bool {
+	if m == nil {
+		return false
+	}
+	if startupCutoff.IsZero() {
+		return true
+	}
+	return !m.Spec.ReqTimestampMock.IsZero() && m.Spec.ReqTimestampMock.Before(startupCutoff)
+}
+
+// preferLatestStartupBoot orders matched non-owned startup candidates by
+// descending recorded boot epoch (models.BootEpochOf) across tiers and
+// lifetimes (for example, a boot-1 recording reclassed to LifetimeSession in
+// the unfiltered tier ahead of a boot-0 LifetimePerTest recording in the
+// startup tier), while keeping owned open-test recordings first and
+// post-cutoff session recordings after pre-cutoff startup recordings.
+// Zero-allocation fast path when no non-owned startup candidate has a
+// non-zero boot epoch.
+func preferLatestStartupBoot(candidates []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) []*models.Mock {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	hasMultiBoot := false
+	for _, m := range candidates {
+		if own != nil && own(m) {
+			continue
+		}
+		if isStartupBootCandidate(m, startupCutoff) && models.BootEpochOf(m) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		return candidates
+	}
+	out := make([]*models.Mock, len(candidates))
+	copy(out, candidates)
+	sort.SliceStable(out, func(i, j int) bool {
+		mi, mj := out[i], out[j]
+		ownI := own != nil && own(mi)
+		ownJ := own != nil && own(mj)
+		if ownI != ownJ {
+			return ownI
+		}
+		if ownI {
+			return false
+		}
+		preI := isStartupBootCandidate(mi, startupCutoff)
+		preJ := isStartupBootCandidate(mj, startupCutoff)
+		if preI != preJ {
+			return preI
+		}
+		if !preI {
+			return false
+		}
+		ei, ej := models.BootEpochOf(mi), models.BootEpochOf(mj)
+		if ei != ej {
+			return ei > ej
+		}
+		return false
+	})
+	return out
+}
+
+// betterStartupBootCandidate reports whether cand should replace cur when
+// streaming candidates across chunks: owned open-test recordings beat
+// non-owned, pre-cutoff startup recordings beat post-cutoff, and higher
+// pre-cutoff boot epochs beat earlier boots (preserving the first candidate on
+// ties).
+func betterStartupBootCandidate(cur, cand *models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) bool {
+	if cand == nil {
+		return false
+	}
+	if cur == nil {
+		return true
+	}
+	ownCur := own != nil && own(cur)
+	ownCand := own != nil && own(cand)
+	if ownCur != ownCand {
+		return ownCand
+	}
+	if ownCur {
+		return false
+	}
+	preCur := isStartupBootCandidate(cur, startupCutoff)
+	preCand := isStartupBootCandidate(cand, startupCutoff)
+	if preCur != preCand {
+		return preCand
+	}
+	if preCur {
+		return models.BootEpochOf(cand) > models.BootEpochOf(cur)
+	}
+	return false
+}
+
+// giantFitFinal reports whether best is already a final winner for giant-cohort
+// streaming so the caller can stop reading further off-heap chunks immediately.
+// When no eligible pre-cutoff recording for the cohort carries boot_epoch > 0
+// (maxBootKnown && maxBootEpoch <= 0), single-boot, legacy, and post-cutoff-
+// only recordings stop at the first fit. When eligible multi-boot recordings
+// exist, streaming stops once best is owned by the open test, is post-cutoff
+// (non-zero cutoff), or already has BootEpochOf(best) >= maxBootEpoch.
+func giantFitFinal(best *models.Mock, own func(*models.Mock) bool, startupCutoff time.Time, maxBootEpoch int, maxBootKnown bool) bool {
+	if best == nil {
+		return false
+	}
+	if maxBootKnown && maxBootEpoch <= 0 {
+		return true
+	}
+	if (own != nil && own(best)) || (!startupCutoff.IsZero() && !isStartupBootCandidate(best, startupCutoff)) {
+		return true
+	}
+	return maxBootKnown && models.BootEpochOf(best) >= maxBootEpoch
+}
+
+// startupBootEpochFilter returns a predicate that excludes earlier-boot
+// pre-cutoff startup mocks from stateful cursor groups while always keeping
+// post-cutoff session mocks (regardless of their boot epoch, e.g. untagged or
+// mid-test restart recordings).
+func startupBootEpochFilter(first *models.Mock, group []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) func(*models.Mock) bool {
+	wantEpoch := models.BootEpochOf(first)
+	if !isStartupBootCandidate(first, startupCutoff) {
+		wantEpoch = 0
+		for _, m := range group {
+			if (own == nil || !own(m)) && isStartupBootCandidate(m, startupCutoff) {
+				if ep := models.BootEpochOf(m); ep > wantEpoch {
+					wantEpoch = ep
+				}
+			}
+		}
+	}
+	return func(m *models.Mock) bool {
+		if !startupCutoff.IsZero() && !isStartupBootCandidate(m, startupCutoff) {
+			return true
+		}
+		return models.BootEpochOf(m) == wantEpoch
+	}
+}
+
 // cursorGroup returns the recordings of schemaMatched that are bestMatch's
 // request for the stateful cursor, in record order, the cursor's key, and
 // whether a recording is of the group's band (inBand).
@@ -2719,12 +2969,17 @@ func servedKey(m *models.Mock) string {
 // with no test open, every test's: their cursor runs across stagings. A
 // test's call is never answered with the startup band's recording ahead of
 // its own.
-func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool) ([]*models.Mock, string, func(*models.Mock) bool) {
-	inBand := func(*models.Mock) bool { return true }
+func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) ([]*models.Mock, string, func(*models.Mock) bool) {
+	epochOK := startupBootEpochFilter(bestMatch, schemaMatched, own, startupCutoff)
+	inBand := func(m *models.Mock) bool { return (own != nil && own(m)) || epochOK(m) }
 	ownBand := true
 	if bestMatch.TestModeInfo.Lifetime == models.LifetimePerTest {
 		ownBand = own(bestMatch)
-		inBand = func(m *models.Mock) bool { return own(m) == ownBand }
+		if ownBand {
+			inBand = func(m *models.Mock) bool { return own(m) }
+		} else {
+			inBand = func(m *models.Mock) bool { return !own(m) && epochOK(m) }
+		}
 	}
 	group := make([]*models.Mock, 0, 4)
 	for _, m := range schemaMatched {
