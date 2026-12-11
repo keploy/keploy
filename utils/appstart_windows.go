@@ -7,48 +7,58 @@ import (
 	"sync/atomic"
 )
 
-// nativeAppStarter, when set, replaces cmd.Start() for the launch of the user's
-// application.
+// SpawnedProcess represents a child process created inside Keploy's Windows
+// pseudo console (ConPTY) by NativeProcessSpawn.
 //
-// It exists because Windows has no equivalent of DYLD_INSERT_LIBRARIES or
-// LD_PRELOAD: loading an interception shim into the application means creating
-// the process suspended, mapping the DLL into it and only then resuming it.
-// That has to happen at the exact moment the process is created, which is here.
-//
-// This build has no Windows interception backend — native macOS and Windows
-// interception ship in the Community and Enterprise editions — so nothing here
-// ever registers a starter. The seam exists so those builds can, exactly as
-// cli/provider.RegisterNativeCommandSupport lets them widen the platform gate.
-// Same shape, same reason: the extension point lives here, the implementation
-// does not.
-//
-// It is nil unless such a build installed one, so a docker run and every
-// non-Windows platform take exactly the path they took before.
-var nativeAppStarter atomic.Pointer[func(cmd *exec.Cmd) error]
-
-// SetNativeAppStarter installs the starter used for the application launch.
-// Passing nil clears it.
-func SetNativeAppStarter(fn func(cmd *exec.Cmd) error) {
-	if fn == nil {
-		nativeAppStarter.Store(nil)
-		return
-	}
-	nativeAppStarter.Store(&fn)
+// When the caller requested windows.CREATE_SUSPENDED in extraFlags, the child's
+// primary thread remains suspended until Resume is called so the caller can
+// strip privileges, attach a job object, and inject an interception shim before
+// any user code runs. On any setup error before Resume, call Kill to terminate
+// the suspended child and release its thread handle and ConPTY resources.
+type SpawnedProcess struct {
+	PID    uint32
+	Resume func() error
+	Kill   func() error
 }
 
-// startApplication starts cmd through the registered starter when there is one,
-// and with a plain cmd.Start() otherwise.
+// NativeProcessSpawn creates cmd inside Keploy's Windows pseudo console
+// (ConPTY) with extraFlags OR'd into CreateProcess's CreationFlags (for
+// example, windows.CREATE_SUSPENDED).
 //
-// kind gates this deliberately: ExecuteCommand also runs the user's pre- and
-// post-test scripts, which pass utils.Empty and must never be instrumented —
-// they are keploy's own orchestration, not the application under test. Only a
-// native application launch passes utils.Native.
-func startApplication(cmd *exec.Cmd, kind CmdType) error {
+// The caller may mutate cmd.Env and cmd.Dir before invoking NativeProcessSpawn;
+// both are read when the spawn function is called.
+type NativeProcessSpawn func(cmd *exec.Cmd, extraFlags uint32) (*SpawnedProcess, error)
+
+// nativeAppStarterWithSpawn, when set, wraps native application creation on
+// Windows so an interception backend can create the process suspended inside
+// Keploy's ConPTY, inject its shim, and resume it before ExecuteCommand waits.
+var nativeAppStarterWithSpawn atomic.Pointer[func(cmd *exec.Cmd, spawn NativeProcessSpawn) error]
+
+// SetNativeAppStarterWithSpawn installs the starter used for native
+// application launches on Windows. Passing nil clears it.
+func SetNativeAppStarterWithSpawn(fn func(cmd *exec.Cmd, spawn NativeProcessSpawn) error) {
+	if fn == nil {
+		nativeAppStarterWithSpawn.Store(nil)
+		return
+	}
+	nativeAppStarterWithSpawn.Store(&fn)
+}
+
+// startApplicationWithSpawn runs cmd through the registered Windows native
+// starter when kind == Native and one is installed, or calls spawn(cmd, 0)
+// directly otherwise.
+//
+// kind gates this deliberately: ExecuteCommand also runs pre- and post-test
+// orchestration scripts (utils.Empty) and docker commands, which must never be
+// instrumented.
+func startApplicationWithSpawn(cmd *exec.Cmd, kind CmdType, spawn NativeProcessSpawn) error {
 	if kind != Native {
-		return cmd.Start()
+		_, err := spawn(cmd, 0)
+		return err
 	}
-	if fn := nativeAppStarter.Load(); fn != nil {
-		return (*fn)(cmd)
+	if fn := nativeAppStarterWithSpawn.Load(); fn != nil {
+		return (*fn)(cmd, spawn)
 	}
-	return cmd.Start()
+	_, err := spawn(cmd, 0)
+	return err
 }

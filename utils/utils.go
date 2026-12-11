@@ -1662,7 +1662,7 @@ func InterruptProcessTree(logger *zap.Logger, ppid int, sig syscall.Signal) erro
 // kill, "" when it did not: a process group's leader had not exited
 // TreeInterruptGrace after sig, and the group was sent SIGKILL; or, on
 // Windows, the tree had not exited windowsInterruptGrace after its
-// CTRL_BREAK, and was force-killed (taskkill /F). A stop that could not tell
+// CTRL_C, and was force-killed (taskkill /F). A stop that could not tell
 // that the tree had exited without a kill says so too: one whose signal could
 // not be sent, whose force-kill failed, or whose state it could not read. As
 // InterruptProcessTree, it waits for each group until no process of it runs
@@ -1720,107 +1720,16 @@ var groupStopByEvents func(logger *zap.Logger, leader int, members []Reached, mo
 // it sends SIGKILL.
 const TreeInterruptGrace = 3 * time.Second
 
-// windowsInterruptGrace is how long InterruptProcessTree waits on Windows for
-// the tree to exit after its CTRL_BREAK before it ends it with taskkill.
-const windowsInterruptGrace = 10 * time.Second
-
 // interruptProcessTree is the work of the four above. snapshot, when set,
 // reads which processes a group's signal is about to reach; byEvents (with
 // snapshot) has it wait for each group on its exit event, under the stall
 // rule, rather than for TreeInterruptGrace.
 func interruptProcessTree(logger *zap.Logger, ppid int, sig syscall.Signal, snapshot func(pgid int, sig syscall.Signal) []Reached, byEvents bool, moved *TeardownScope) (killed string, reached []Reached, err error) {
-	// Windows: /proc and process group semantics don't exist. Prefer console ctrl events, fallback to taskkill.
+	// Windows: /proc and POSIX process groups don't exist. Send Ctrl+C (0x03)
+	// through the application's ConPTY and force-kill with taskkill if needed.
 	if runtime.GOOS == "windows" {
-		logger.Debug("Interrupting process tree on windows", zap.Int("pid", ppid), zap.String("signal", sig.String()))
-
-		// List ALL descendant processes (recursively) before attempting to kill
-		listAllCmd := exec.Command("powershell", "-Command",
-			fmt.Sprintf(`$parent = %d
-$processes = Get-CimInstance Win32_Process
-function Get-ChildProcesses($parentId) {
-    $children = $processes | Where-Object {$_.ParentProcessId -eq $parentId}
-    foreach ($child in $children) {
-        $child
-        Get-ChildProcesses $child.ProcessId
-    }
-}
-Get-ChildProcesses $parent | Select-Object ProcessId, ParentProcessId, Name | Format-List`, ppid))
-		// Ids and names only, as the listing after the kill: a process's
-		// command line can carry a credential (an inline -e TOKEN=...).
-		if output, err := listAllCmd.CombinedOutput(); err == nil {
-			logger.Debug("ALL descendant processes before kill", zap.Int("parent_pid", ppid), zap.String("output", string(output)))
-		} else {
-			logger.Debug("Failed to list descendant processes", zap.Int("pid", ppid), zap.Error(err), zap.String("output", string(output)))
-		}
-
-		// Prefer a console Ctrl+Break event so the app can exit cleanly.
-		// why is what a kill from here on is said with.
-		why := fmt.Sprintf("it had not exited %s after keploy's CTRL_BREAK (the grace keploy's stop gives it on Windows), so keploy killed it", windowsInterruptGrace)
-		if sig == syscall.SIGINT {
-			if err := SendSignal(logger, -ppid, sig); err == nil {
-				if err := waitForProcessExit(ppid, windowsInterruptGrace, logger); err != nil {
-					logger.Error("error waiting for process to exit", zap.Int("pid", ppid), zap.Error(err))
-				}
-				if running, err := isProcessRunning(ppid); err == nil && !running {
-					return "", nil, nil
-				}
-			} else {
-				logger.Debug("failed to send console ctrl event", zap.Int("pid", ppid), zap.Error(err))
-				why = fmt.Sprintf("keploy could not send it a CTRL_BREAK (%v), so keploy killed it", err)
-			}
-		} else {
-			why = fmt.Sprintf("keploy cannot send %s on Windows, so keploy killed it", sig)
-		}
-
-		// Try graceful taskkill as a fallback (without /F).
-		cmd := exec.Command("taskkill", "/PID", strconv.Itoa(ppid), "/T")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			logger.Debug("taskkill graceful failed", zap.Int("pid", ppid), zap.Error(err), zap.String("output", string(output)))
-		} else {
-			logger.Debug("taskkill graceful succeeded", zap.Int("pid", ppid), zap.String("output", string(output)))
-		}
-
-		// Force kill as the last resort if the process tree is still alive,
-		// or its state cannot be read: either way the stop says it killed,
-		// as it cannot tell that the tree exited on its own. So does a force
-		// kill that failed.
-		running, err := isProcessRunning(ppid)
-		if err != nil {
-			logger.Debug("failed to check process state after graceful taskkill", zap.Int("pid", ppid), zap.Error(err))
-			why = fmt.Sprintf("%s; and keploy could not read whether it had exited (%v)", strings.TrimSuffix(why, ", so keploy killed it"), err) + ", so keploy killed it"
-		}
-		if running || err != nil {
-			killed = why
-			forcedCmd := exec.Command("taskkill", "/PID", strconv.Itoa(ppid), "/T", "/F")
-			if output, ferr := forcedCmd.CombinedOutput(); ferr != nil {
-				logger.Error("taskkill forced failed", zap.Int("pid", ppid), zap.Error(ferr), zap.String("output", string(output)))
-				killed = fmt.Sprintf("%s, and its taskkill /F failed (%v)", why, ferr)
-			} else {
-				logger.Debug("taskkill forced succeeded", zap.Int("pid", ppid), zap.String("output", string(output)))
-			}
-		}
-
-		// Check for remaining descendant processes after kill
-		verifyAllCmd := exec.Command("powershell", "-Command",
-			fmt.Sprintf(`$parent = %d
-$processes = Get-CimInstance Win32_Process
-function Get-ChildProcesses($parentId) {
-    $children = $processes | Where-Object {$_.ParentProcessId -eq $parentId}
-    foreach ($child in $children) {
-        $child
-        Get-ChildProcesses $child.ProcessId
-    }
-}
-Get-ChildProcesses $parent | Select-Object ProcessId, ParentProcessId, Name | Format-List`, ppid))
-		if output, err := verifyAllCmd.CombinedOutput(); err == nil {
-			logger.Debug("ALL descendant processes after kill", zap.Int("parent_pid", ppid), zap.String("output", string(output)))
-		}
-
-		// Wait a short while for processes to exit (same helper used elsewhere)
-		if err := waitForProcessExit(ppid, 3*time.Second, logger); err != nil {
-			logger.Error("error waiting for process to exit", zap.Int("pid", ppid), zap.Error(err))
-		}
-		return killed, nil, nil
+		killed, err = stopWindowsProcessTree(logger, ppid, sig)
+		return killed, nil, err
 	}
 
 	// Non-windows (existing logic)
@@ -1995,55 +1904,10 @@ func handedOver(leader int, members []Reached) []Reached {
 	return handed
 }
 
-// waitForProcessExit waits for the process to exit or times out after the specified duration
-func waitForProcessExit(pid int, timeout time.Duration, logger *zap.Logger) error {
-	// Create a timeout channel
-	timeoutCh := time.After(timeout)
-
-	// Loop to check if the process is running
-	for {
-		select {
-		case <-timeoutCh:
-			// If the timeout is reached, log the timeout and break
-			logger.Debug("Timed out waiting for process to exit", zap.Int("pid", pid))
-			return nil
-		default:
-			// Check if the process is running
-			isRunning, err := isProcessRunning(pid)
-			if err != nil {
-				return err
-			}
-
-			if !isRunning {
-				logger.Debug("Process exited", zap.Int("pid", pid))
-				return nil
-			}
-
-			// Wait for 1 second before checking again
-			time.Sleep(300 * time.Millisecond)
-		}
-	}
-}
-
-// isProcessRunning checks if a particular process is still running using os.FindProcess
+// isProcessRunning checks if a particular process is still running.
 func isProcessRunning(pid int) (bool, error) {
-	// On Windows use PowerShell to check PID presence because signalling with 0 fails.
 	if runtime.GOOS == "windows" {
-		// Use exit code instead of parsing output to avoid locale-dependent string matching.
-		// PowerShell exits with 0 when process exists, 1 when not found.
-		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-			fmt.Sprintf("if (Get-Process -Id %d -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }", pid))
-		err := cmd.Run()
-		if err != nil {
-			// Non-zero exit code means process not found
-			if exitError, ok := err.(*exec.ExitError); ok && exitError.ExitCode() != 0 {
-				return false, nil
-			}
-			// Other errors (like command not found) are treated as errors
-			return false, err
-		}
-		// Exit code 0 means process was found
-		return true, nil
+		return isWindowsProcessRunning(pid)
 	}
 
 	// POSIX: try to find the process and signal 0 to check existence
