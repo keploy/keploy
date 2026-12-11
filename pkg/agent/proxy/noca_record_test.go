@@ -599,6 +599,166 @@ func TestNoCARecordPostgresThatDeclinesTLSIsRecorded(t *testing.T) {
 	}
 }
 
+func TestSelectiveNoCATLSPredicateModeAndRouting(t *testing.T) {
+	p := New(zap.NewNop(), fakeDestInfo{}, config.New())
+	t.Cleanup(func() {
+		p.SetNoCATLSPredicate(nil)
+		p.SetNoCARecord(false)
+	})
+
+	const tappedPID = uint32(4242)
+	const untappedPID = uint32(9999)
+
+	p.SetNoCATLSPredicate(func(info NoCATLSPassthroughInfo) bool {
+		return info.SrcPID == tappedPID
+	})
+
+	if !p.HasNoCATLSPredicate() {
+		t.Fatal("HasNoCATLSPredicate() = false, want true")
+	}
+	if !pTls.SkipJavaTrustStore() {
+		t.Fatal("SetNoCATLSPredicate(non-nil) must set pTls.SkipJavaTrustStore() = true")
+	}
+	if p.NoCARecord() {
+		t.Fatal("SetNoCATLSPredicate must NOT flip global NoCARecord on")
+	}
+
+	// In MODE_RECORD, tapped PID splices raw while untapped PID stays on MITM.
+	if !p.shouldNoCATLS(models.MODE_RECORD, NoCATLSPassthroughInfo{SrcPID: tappedPID, SNI: "api.example.com"}) {
+		t.Fatal("tapped PID must be selected for no-CA passthrough in MODE_RECORD")
+	}
+	if p.shouldNoCATLS(models.MODE_RECORD, NoCATLSPassthroughInfo{SrcPID: untappedPID, SNI: "api.example.com"}) {
+		t.Fatal("untapped PID must NOT be selected for no-CA passthrough in MODE_RECORD")
+	}
+	// In MODE_TEST (replay), the predicate must NEVER fire even for tapped PID.
+	if p.shouldNoCATLS(models.MODE_TEST, NoCATLSPassthroughInfo{SrcPID: tappedPID, SNI: "api.example.com"}) {
+		t.Fatal("selective no-CA predicate must NEVER fire in MODE_TEST")
+	}
+	// Global noCARecord also stays gated to MODE_RECORD.
+	p.SetNoCARecord(true)
+	if !p.shouldNoCATLS(models.MODE_RECORD, NoCATLSPassthroughInfo{SrcPID: untappedPID}) {
+		t.Fatal("global noCARecord must select all PIDs in MODE_RECORD")
+	}
+	if p.shouldNoCATLS(models.MODE_TEST, NoCATLSPassthroughInfo{SrcPID: untappedPID}) {
+		t.Fatal("global noCARecord must NEVER fire in MODE_TEST")
+	}
+
+	// Clearing predicate clears SkipJavaTrustStore.
+	p.SetNoCATLSPredicate(nil)
+	if p.HasNoCATLSPredicate() {
+		t.Fatal("HasNoCATLSPredicate() = true after nil clear")
+	}
+	if pTls.SkipJavaTrustStore() {
+		t.Fatal("SetNoCATLSPredicate(nil) must clear pTls.SkipJavaTrustStore()")
+	}
+}
+
+func TestSelectiveNoCATLSPredicateLiveHandshake(t *testing.T) {
+	t.Run("predicate true splices raw TLS to upstream without MITM", func(t *testing.T) {
+		pTls.ResetCAReadyForTest()
+		t.Cleanup(pTls.ResetCAReadyForTest)
+
+		ln, pool := selfSignedTLSServer(t, "selective-tapped.noca.test")
+		app, src := acceptedConn(t)
+
+		p := &Proxy{
+			logger:     zap.NewNop(),
+			DestInfo:   fakeDestInfo{dest: ipv4Dest(t, ln.Addr().String())},
+			mysqlPorts: newMysqlPortRegistry(),
+		}
+		p.SetNoCATLSPredicate(func(info NoCATLSPassthroughInfo) bool {
+			return info.SNI == "selective-tapped.noca.test"
+		})
+		t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
+		p.setSession(&agent.Session{
+			Mode:            models.MODE_RECORD,
+			OutgoingOptions: models.OutgoingOptions{DisableMysqlAutoDetect: true},
+		})
+
+		hookCh := make(chan NoCATLSPassthroughInfo, 1)
+		p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
+
+		done := make(chan error, 1)
+		go func() { done <- p.handleConnection(context.Background(), src) }()
+
+		client := tls.Client(app, &tls.Config{
+			ServerName: "selective-tapped.noca.test",
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := client.Handshake(); err != nil {
+			t.Fatalf("tapped raw TLS handshake failed: %v", err)
+		}
+		if _, err := client.Write([]byte("tapped-ok\n")); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(client).ReadString('\n')
+		if err != nil || line != "echo:tapped-ok\n" {
+			t.Fatalf("got %q err=%v, want echo:tapped-ok", line, err)
+		}
+		_ = client.Close()
+		_ = awaitEvent(t, done, "handleConnection tapped exit")
+		info := awaitEvent(t, hookCh, "NoCATLSPassthroughHook tapped callback")
+		if info.SNI != "selective-tapped.noca.test" {
+			t.Fatalf("hook SNI = %q, want selective-tapped.noca.test", info.SNI)
+		}
+	})
+
+	t.Run("predicate false replays ClientHello into MITM without passthrough hook", func(t *testing.T) {
+		pTls.ResetCAReadyForTest()
+		t.Cleanup(pTls.ResetCAReadyForTest)
+
+		ln, upstreamPool := selfSignedTLSServer(t, "selective-mitm.noca.test")
+		app, src := acceptedConn(t)
+
+		p := &Proxy{
+			logger:     zap.NewNop(),
+			DestInfo:   fakeDestInfo{dest: ipv4Dest(t, ln.Addr().String())},
+			mysqlPorts: newMysqlPortRegistry(),
+		}
+		var observedSNI atomic.Value
+		p.SetNoCATLSPredicate(func(info NoCATLSPassthroughInfo) bool {
+			if info.SNI != "" {
+				observedSNI.Store(info.SNI)
+			}
+			return false
+		})
+		t.Cleanup(func() { p.SetNoCATLSPredicate(nil) })
+		p.setSession(&agent.Session{
+			Mode:            models.MODE_RECORD,
+			OutgoingOptions: models.OutgoingOptions{DisableMysqlAutoDetect: true},
+		})
+
+		hookFired := atomic.Bool{}
+		p.SetNoCATLSPassthroughHook(func(NoCATLSPassthroughInfo) { hookFired.Store(true) })
+
+		done := make(chan error, 1)
+		go func() { done <- p.handleConnection(context.Background(), src) }()
+
+		// Verify strictly against the upstream's cert ONLY: because predicate
+		// returned false, proxy MUST MITM with Keploy's CA (NOT splice raw),
+		// so verifying against upstreamPool alone must fail with unknown authority
+		// and NOT fire NoCATLSPassthroughHook!
+		client := tls.Client(app, &tls.Config{
+			ServerName: "selective-mitm.noca.test",
+			RootCAs:    upstreamPool,
+			MinVersion: tls.VersionTLS12,
+		})
+		err := client.Handshake()
+		_ = client.Close()
+		_ = awaitEvent(t, done, "handleConnection mitm exit")
+		if err == nil {
+			t.Fatal("expected MITM cert verification error against upstream-only pool when predicate returned false, got nil (raw splice leaked!)")
+		}
+		if got, _ := observedSNI.Load().(string); got != "selective-mitm.noca.test" {
+			t.Fatalf("selective no-CA predicate observed SNI = %q, want selective-mitm.noca.test", got)
+		}
+		if hookFired.Load() {
+			t.Fatal("NoCATLSPassthroughHook must NOT fire when predicate returned false")
+		}
+	})
+}
+
 func TestRecordCaptureLossForwardsToProxyLosses(t *testing.T) {
 	p := New(zap.NewNop(), nil, config.New())
 	p.RecordCaptureLoss(models.CaptureLossTLSAbort, "in-process tap dropped 2 truncated frames")

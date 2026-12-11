@@ -65,4 +65,27 @@ func TestFetchAgentCANoCARecordHandling(t *testing.T) {
 			t.Fatal("503 must never skip CA setup")
 		}
 	})
+
+	t.Run("200 with X-Keploy-Skip-Java-TrustStore=1 returns cert and skipJava=true", func(t *testing.T) {
+		cli := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(models.AgentSkipJavaTrustStoreHeader, "1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"))
+		})
+		pem, skipJava, err := cli.fetchAgentCAWithFlags(context.Background())
+		if err != nil || len(pem) == 0 || !skipJava {
+			t.Fatalf("got pem=%d skipJava=%v err=%v, want non-empty pem + skipJava=true + nil err", len(pem), skipJava, err)
+		}
+	})
+
+	t.Run("200 without X-Keploy-Skip-Java-TrustStore returns skipJava=false", func(t *testing.T) {
+		cli := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"))
+		})
+		pem, skipJava, err := cli.fetchAgentCAWithFlags(context.Background())
+		if err != nil || len(pem) == 0 || skipJava {
+			t.Fatalf("got pem=%d skipJava=%v err=%v, want non-empty pem + skipJava=false + nil err", len(pem), skipJava, err)
+		}
+	})
 }

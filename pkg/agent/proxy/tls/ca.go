@@ -143,11 +143,12 @@ var caStoreUpdateCmd = []string{
 // pkg/agent/proxy), and read non-blockingly by CAStatus. It is never
 // reset in production; tests call ResetCAReadyForTest to clear it.
 var (
-	caReadyOnce sync.Once
-	caReadyCh   = make(chan struct{})
-	caFailure   atomic.Pointer[error]
-	noCAMode    atomic.Bool
-	closedCACh  = func() chan struct{} {
+	caReadyOnce        sync.Once
+	caReadyCh          = make(chan struct{})
+	caFailure          atomic.Pointer[error]
+	noCAMode           atomic.Bool
+	skipJavaTrustStore atomic.Bool
+	closedCACh         = func() chan struct{} {
 		ch := make(chan struct{})
 		close(ch)
 		return ch
@@ -166,6 +167,20 @@ func SetNoCAMode(enabled bool) {
 // IsNoCAMode reports whether no-CA in-process TLS capture mode is active.
 func IsNoCAMode() bool {
 	return noCAMode.Load()
+}
+
+// SetSkipJavaTrustStore marks whether GET /ca should instruct the native
+// client to skip configuring a per-run Java truststore (JAVA_TOOL_OPTIONS)
+// while still exporting env CA bundles for runtimes that honor them.
+// Production callers must only enable this in record mode, never in replay.
+func SetSkipJavaTrustStore(skip bool) {
+	skipJavaTrustStore.Store(skip)
+}
+
+// SkipJavaTrustStore reports whether GET /ca should instruct the native
+// client to skip configuring a per-run Java truststore.
+func SkipJavaTrustStore() bool {
+	return skipJavaTrustStore.Load()
 }
 
 // CAReady returns a channel that is closed once the Keploy CA bundle has
@@ -338,7 +353,23 @@ var setupNativeForAppFn = setupNativeForApp
 // a shared CA). An empty certPEM is a programmer error — the caller must obtain
 // the cert from the agent first — and is refused rather than silently producing
 // an empty trust file.
+// CAEnvOptions controls optional runtime truststore hooks inside
+// SetupCaCertEnvWithOptions.
+type CAEnvOptions struct {
+	// SkipJavaTrustStore omits creating the per-run JKS file and leaves
+	// JAVA_TOOL_OPTIONS untouched (used in Windows record mode where JVMs are
+	// captured in-process via JSSE with zero CA truststore injection).
+	SkipJavaTrustStore bool
+}
+
 func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) error {
+	return SetupCaCertEnvWithOptions(ctx, logger, certPEM, CAEnvOptions{})
+}
+
+// SetupCaCertEnvWithOptions writes this run's ephemeral CA bundle into a
+// per-run temp directory (deleted on ctx cancellation) and exports the
+// language-runtime trust environment variables.
+func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM []byte, opts CAEnvOptions) error {
 	if len(certPEM) == 0 {
 		return fmt.Errorf("SetupCaCertEnv: no CA certificate provided (fetch it from the agent first)")
 	}
@@ -381,9 +412,11 @@ func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) err
 	// Best-effort and additive — a machine with no JDK, or a failure to build
 	// the store, must not fail CA setup for a Node/Python/Go app, and any
 	// existing JAVA_TOOL_OPTIONS is kept.
-	if err := setupJavaTrustStoreEnvAt(logger, certPEM, filepath.Join(run.dir, runJavaTrustStoreFile)); err != nil {
-		logger.Warn("could not set up the Java truststore via JAVA_TOOL_OPTIONS; Java HTTPS interception may not work, but other runtimes are unaffected",
-			zap.Error(err))
+	if !opts.SkipJavaTrustStore {
+		if err := setupJavaTrustStoreEnvAt(logger, certPEM, filepath.Join(run.dir, runJavaTrustStoreFile)); err != nil {
+			logger.Warn("could not set up the Java truststore via JAVA_TOOL_OPTIONS; Java HTTPS interception may not work, but other runtimes are unaffected",
+				zap.Error(err))
+		}
 	}
 	return nil
 }
