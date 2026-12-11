@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -429,7 +428,42 @@ func findLoss(losses models.CaptureLosses, kind models.CaptureLossKind) *models.
 	return nil
 }
 
-func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
+// stubPostgresParser asks for the TLS upgrade as the Postgres recorder does:
+// before the server has answered the client's SSLRequest, the relay holding
+// the request until then. Where the server declines TLS, it reads on.
+type stubPostgresParser struct{ cleartext chan string }
+
+func (stubPostgresParser) MatchType(_ context.Context, buf []byte) bool {
+	return isPostgresSSLRequest(buf)
+}
+func (stubPostgresParser) IsV2() bool                   { return true }
+func (stubPostgresParser) WantsPreDispatchPause() bool  { return true }
+func (stubPostgresParser) MockNoise() mocknoise.Adapter { return nil }
+func (stubPostgresParser) MockOutgoing(context.Context, net.Conn, *models.ConditionalDstCfg, integrations.MockMemDb, models.OutgoingOptions) error {
+	return nil
+}
+func (s stubPostgresParser) RecordOutgoing(_ context.Context, sess *integrations.RecordSession) error {
+	if _, err := io.ReadFull(sess.V2.ClientStream, make([]byte, 8)); err != nil {
+		return err
+	}
+	d := directive.UpgradeTLS(&tls.Config{InsecureSkipVerify: true}, &tls.Config{}, "postgres sslrequest")
+	d.TLS.PreambleReadFromDest = 1
+	d.TLS.PreambleForwardToSrc = true
+	d.TLS.ProceedOnPreamble = []byte{'S'}
+	sess.V2.Directives <- d
+	if ack := <-sess.V2.Acks; !ack.OK {
+		return ack.Err
+	}
+	line, err := bufio.NewReader(sess.V2.ClientStream).ReadString('\n')
+	s.cleartext <- line
+	return err
+}
+
+// startNoCAPostgresRecord records, with no CA, one connection of the app it
+// returns to a Postgres server that answers its SSLRequest with answer and
+// then serves the connection with serve.
+func startNoCAPostgresRecord(t *testing.T, answer byte, serve func(net.Conn)) (p *Proxy, app net.Conn, addr string, parser stubPostgresParser, hook chan NoCATLSPassthroughInfo, done chan error) {
+	t.Helper()
 	pTls.ResetCAReadyForTest()
 	t.Cleanup(pTls.ResetCAReadyForTest)
 
@@ -437,14 +471,11 @@ func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
 	agent.InterceptPostgresSSLRequest = true
 	t.Cleanup(func() { agent.InterceptPostgresSSLRequest = prevIntercept })
 
-	tlsCert, pool := selfSignedTLSCert(t, "pg.noca.test")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-
-	var sawSSLReq atomic.Bool
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
@@ -452,13 +483,45 @@ func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
 		}
 		defer func() { _ = c.Close() }()
 		hdr := make([]byte, 8)
-		if _, err := io.ReadFull(c, hdr); err != nil {
+		if _, err := io.ReadFull(c, hdr); err != nil || !isPostgresSSLRequest(hdr) {
 			return
 		}
-		if bytes.Equal(hdr, []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}) {
-			sawSSLReq.Store(true)
-		}
-		_, _ = c.Write([]byte{'S'})
+		_, _ = c.Write([]byte{answer})
+		serve(c)
+	}()
+
+	addr = ln.Addr().String()
+	isolateGlobalSyncMock(t)
+	p = New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, addr)}, config.New())
+	parser = stubPostgresParser{cleartext: make(chan string, 1)}
+	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.POSTGRES_V3: parser}
+	p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.POSTGRES_V3}}
+	p.SetNoCARecord(true)
+	t.Cleanup(func() { p.SetNoCARecord(false) })
+	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
+		t.Fatal(err)
+	}
+	hook = make(chan NoCATLSPassthroughInfo, 1)
+	p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hook <- info })
+
+	app, src := acceptedConn(t)
+	done = make(chan error, 1)
+	go func() { done <- p.handleConnection(context.Background(), src) }()
+
+	_ = app.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := app.Write([]byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}); err != nil {
+		t.Fatal(err)
+	}
+	ack := make([]byte, 1)
+	if _, err := io.ReadFull(app, ack); err != nil || ack[0] != answer {
+		t.Fatalf("the app read %q to its SSLRequest, err=%v, want the server's %q", ack, err, answer)
+	}
+	return p, app, addr, parser, hook, done
+}
+
+func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
+	tlsCert, pool := selfSignedTLSCert(t, "pg.noca.test")
+	p, app, addr, _, hook, done := startNoCAPostgresRecord(t, 'S', func(c net.Conn) {
 		tc := tls.Server(c, &tls.Config{
 			Certificates: []tls.Certificate{tlsCert},
 			MinVersion:   tls.VersionTLS12,
@@ -472,35 +535,8 @@ func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
 			return
 		}
 		_, _ = tc.Write([]byte("pg-ok:" + line))
-	}()
-
-	app, src := acceptedConn(t)
-	p := &Proxy{
-		logger:     zap.NewNop(),
-		DestInfo:   fakeDestInfo{dest: ipv4Dest(t, ln.Addr().String())},
-		mysqlPorts: newMysqlPortRegistry(),
-	}
-	p.SetNoCARecord(true)
-	t.Cleanup(func() { p.SetNoCARecord(false) })
-	p.setSession(&agent.Session{
-		Mode:            models.MODE_RECORD,
-		OutgoingOptions: models.OutgoingOptions{DisableMysqlAutoDetect: true},
 	})
 
-	hookCh := make(chan NoCATLSPassthroughInfo, 1)
-	p.SetNoCATLSPassthroughHook(func(info NoCATLSPassthroughInfo) { hookCh <- info })
-
-	done := make(chan error, 1)
-	go func() { done <- p.handleConnection(context.Background(), src) }()
-
-	sslReq := []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}
-	if _, err := app.Write(sslReq); err != nil {
-		t.Fatal(err)
-	}
-	ack := make([]byte, 1)
-	if _, err := io.ReadFull(app, ack); err != nil || ack[0] != 'S' {
-		t.Fatalf("expected 'S' from real Postgres server, got %q err=%v", ack, err)
-	}
 	client := tls.Client(app, &tls.Config{
 		ServerName: "pg.noca.test",
 		RootCAs:    pool,
@@ -518,17 +554,48 @@ func TestNoCARecordPostgresSSLRequestReachesRealServer(t *testing.T) {
 	}
 	_ = client.Close()
 	_ = awaitEvent(t, done, "handleConnection Postgres SSLRequest exit")
-	if !sawSSLReq.Load() {
-		t.Fatal("real Postgres server never received raw 8-byte SSLRequest")
-	}
-	pgInfo := awaitEvent(t, hookCh, "NoCATLSPassthroughHook on Postgres SSLRequest")
+	pgInfo := awaitEvent(t, hook, "NoCATLSPassthroughHook on Postgres SSLRequest")
 	if pgInfo.Protocol != "PostgreSQL" {
 		t.Fatalf("Postgres hook Protocol=%q want PostgreSQL", pgInfo.Protocol)
 	}
 	losses := p.CaptureLosses()
-	wantPG := "PostgreSQL on " + ln.Addr().String() + " was not recorded"
+	wantPG := "PostgreSQL on " + addr + " was not recorded"
 	if got := findLoss(losses, models.CaptureLossSTARTTLS); got == nil || got.Count < 1 || !strings.Contains(got.What, wantPG) {
 		t.Fatalf("expected CaptureLossSTARTTLS naming %q, got %+v", wantPG, losses)
+	}
+}
+
+// A Postgres client asks for TLS by default (sslmode=prefer) and goes on in
+// cleartext, on the same connection, with a server that has none: what it
+// sends then reaches the parser, and nothing is reported as not recorded.
+func TestNoCARecordPostgresThatDeclinesTLSIsRecorded(t *testing.T) {
+	p, app, _, parser, hook, done := startNoCAPostgresRecord(t, 'N', func(c net.Conn) {
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = c.Write([]byte("pg-ok:" + line))
+	})
+
+	if _, err := app.Write([]byte("SELECT 42\n")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := bufio.NewReader(app).ReadString('\n')
+	if err != nil || resp != "pg-ok:SELECT 42\n" {
+		t.Fatalf("got %q err=%v, want pg-ok:SELECT 42", resp, err)
+	}
+	if got := awaitEvent(t, parser.cleartext, "the parser reading what follows the server's refusal"); got != "SELECT 42\n" {
+		t.Fatalf("the parser read %q, want the app's bytes", got)
+	}
+	_ = app.Close()
+	_ = awaitEvent(t, done, "handleConnection exit")
+	if losses := p.CaptureLosses(); findLoss(losses, models.CaptureLossSTARTTLS) != nil {
+		t.Fatalf("a connection that went on in cleartext is reported as TLS that was not recorded: %+v", losses)
+	}
+	select {
+	case info := <-hook:
+		t.Fatalf("the passthrough hook fired for a cleartext connection: %+v", info)
+	default:
 	}
 }
 

@@ -192,7 +192,9 @@ type Config struct {
 
 	// TLSUpgradeFn performs TLS handshakes in response to
 	// KindUpgradeTLS directives. If nil, a KindUpgradeTLS directive
-	// is acked with OK=false and a wrapped ErrNoTLSUpgrader.
+	// is acked with OK=false and a wrapped ErrNoTLSUpgrader, after its
+	// preamble, if it has one: a server that declines TLS there is acked
+	// OK, as with a TLSUpgradeFn.
 	TLSUpgradeFn TLSUpgradeFn
 
 	// ClientTLSFirst swaps the order of the two handshakes performed for a
