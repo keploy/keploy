@@ -14,6 +14,9 @@ import (
 // hooks, when it runs in test mode and they can, else nil and the server
 // forwards none, as before.
 //
+// Not with KEPLOY_INGRESS_CLIENT_ADDR off on the agent (its hooks'
+// NamesReplayedCallers): it would forward and name no one.
+//
 // Only in test mode, where keploy test sends the application the test cases a
 // recording kept: a recording takes its calls from the application's real
 // clients, and keploy mock (MockMode) replays no test case. Never where the
@@ -25,6 +28,12 @@ func (a *Agent) ReplayCallerNamer() coreAgent.ReplayCallerNamer {
 	}
 	n, ok := a.Hooks.(coreAgent.ReplayCallerNamer)
 	if !ok {
+		return nil
+	}
+	// KEPLOY_INGRESS_CLIENT_ADDR off on the agent: it offers no route, so a
+	// replayer whose own switch is on still sends straight to the app, and
+	// the app sees whom it saw before, not the agent's loopback.
+	if s, ok := a.Hooks.(interface{ NamesReplayedCallers() bool }); ok && !s.NamesReplayedCallers() {
 		return nil
 	}
 	return replayNamer{ReplayCallerNamer: n, listen: a}

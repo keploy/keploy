@@ -15,6 +15,11 @@ type namingHooks struct{ coreAgent.Hooks }
 
 func (namingHooks) NameReplayedCaller(syscall.RawConn, string, netip.AddrPort) bool { return true }
 
+// switchedOffHooks could, but KEPLOY_INGRESS_CLIENT_ADDR is off on the agent.
+type switchedOffHooks struct{ namingHooks }
+
+func (switchedOffHooks) NamesReplayedCallers() bool { return false }
+
 // plainHooks cannot (macOS's, Windows').
 type plainHooks struct{ coreAgent.Hooks }
 
@@ -33,6 +38,10 @@ func TestTheAgentNamesReplayedCallersOnlyInTestModeWithHooksThatCan(t *testing.T
 		{"record mode", models.MODE_RECORD, false, namingHooks{}, false},
 		{"keploy mock", models.MODE_TEST, true, namingHooks{}, false},
 		{"hooks that cannot", models.MODE_TEST, false, plainHooks{}, false},
+		// The switch off on the agent alone: no route is offered, so the
+		// replayer sends straight to the app rather than through an agent
+		// that names no one.
+		{"the switch off on the agent", models.MODE_TEST, false, switchedOffHooks{}, false},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			cfg := &config.Config{}

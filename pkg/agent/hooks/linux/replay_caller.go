@@ -11,6 +11,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// NamesReplayedCallers reports whether NameReplayedCaller may name callers:
+// not with KEPLOY_INGRESS_CLIENT_ADDR off (callersOff), read as the agent
+// starts. The agent then offers no route for replayed calls at all
+// (agent.Agent.ReplayCallerNamer), and the replayer sends its test cases
+// straight to the application, as before.
+func (h *Hooks) NamesReplayedCallers() bool { return !h.callersOff }
+
 // NameReplayedCaller names caller as the real caller of the connection the
 // socket of c, on network (tcp4 or tcp6), is about to make to the
 // application, for a test case keploy test replays (TestCase.ClientAddr),

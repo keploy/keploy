@@ -345,3 +345,15 @@ func TestKeployIngressClientAddrOffNamesNoCaller(t *testing.T) {
 		})
 	}
 }
+
+// The agent offers its route for replayed calls only while its hooks may
+// name their callers: KEPLOY_INGRESS_CLIENT_ADDR off on the agent turns the
+// route off, not only the naming, so the replayer sends straight to the app.
+func TestTheSwitchOffTurnsOffNamingReplayedCallers(t *testing.T) {
+	if !(&Hooks{logger: zap.NewNop()}).NamesReplayedCallers() {
+		t.Fatal("hooks with the switch on name no replayed callers")
+	}
+	if (&Hooks{logger: zap.NewNop(), callersOff: true}).NamesReplayedCallers() {
+		t.Fatal("hooks with the switch off still name replayed callers")
+	}
+}
