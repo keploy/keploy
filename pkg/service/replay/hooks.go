@@ -27,6 +27,15 @@ type Hooks struct {
 	// so the replay HTTP transport pins a specific cert (e.g. cluster-mode
 	// replay against a short-lived pod with a self-signed keystore).
 	tlsConfig *tls.Config
+	// peerOwnerChecker, when non-nil and the run owns the launched app
+	// (!h.noAgent && h.appAt == nil), is forwarded to
+	// pkg.SimulationConfig.PeerOwnerChecker so automatic local TLS trust can
+	// verify the live peer TCP 4-tuple.
+	peerOwnerChecker pkg.ReplayPeerOwnerChecker
+	// noAgent records the runsWithoutAgent(cfg) decision made when the hooks
+	// were constructed so path-prefix-only --base-path runs (where h.appAt is
+	// nil) still suppress automatic peer-ownership TLS trust.
+	noAgent bool
 	// cleartextGRPCFallbackHost, when non-empty, names the single non-loopback
 	// host the caller opted into for SimulateGRPC's non-TLS cleartext fallback.
 	cleartextGRPCFallbackHost string
@@ -73,6 +82,22 @@ func (h *Hooks) SetReplayTLSConfig(c *tls.Config) {
 	h.tlsConfig = c
 }
 
+// SetReplayPeerOwnerChecker installs a checker that reports whether a live
+// replay TCP peer belongs to the application process scope Keploy launched.
+// Forwarded only when Keploy owns the app (not --base-path without an agent)
+// and ignored when an explicit ReplayTLSConfig is installed. Call before
+// SimulateRequest. nil disables automatic peer-ownership TLS trust.
+func (h *Hooks) SetReplayPeerOwnerChecker(fn pkg.ReplayPeerOwnerChecker) {
+	h.peerOwnerChecker = fn
+}
+
+func (h *Hooks) effectivePeerOwnerChecker() pkg.ReplayPeerOwnerChecker {
+	if h.noAgent || h.appAt != nil {
+		return nil
+	}
+	return h.peerOwnerChecker
+}
+
 // SetCleartextGRPCFallbackHost names the single non-loopback host (hostname or
 // IP literal, without port) for which SimulateGRPC may fall back to cleartext
 // HTTP/2 when a :scheme https call receives a non-TLS answer. Empty string
@@ -101,6 +126,7 @@ func newHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrument
 		cfg:             cfg,
 		logger:          logger,
 		instrumentation: instrumentation,
+		noAgent:         noAgent,
 	}
 	if !noAgent {
 		return h
@@ -297,14 +323,15 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			APITimeout: h.cfg.Test.APITimeout,
 			// Under the switch only the user's own apiTimeout bounds the
 			// app's answer (rule 15, row W1).
-			Unbounded:       provenswitch.On() && !h.cfg.Test.APITimeoutSet,
-			ConfigPort:      configPort,
-			KeployPath:      h.cfg.Path,
-			ConfigHost:      hostToUse,
-			URLReplacements: urlReplacements,
-			PortMappings:    portMappings,
-			TargetFromURL:   h.appAt != nil,
-			TLSConfig:       h.tlsConfig,
+			Unbounded:        provenswitch.On() && !h.cfg.Test.APITimeoutSet,
+			ConfigPort:       configPort,
+			KeployPath:       h.cfg.Path,
+			ConfigHost:       hostToUse,
+			URLReplacements:  urlReplacements,
+			PortMappings:     portMappings,
+			TargetFromURL:    h.appAt != nil,
+			TLSConfig:        h.tlsConfig,
+			PeerOwnerChecker: h.effectivePeerOwnerChecker(),
 
 			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
@@ -382,6 +409,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			// A call recorded over TLS is replayed over TLS, verified as
 			// an HTTPS test case is (SetReplayTLSConfig).
 			TLSConfig:                   h.tlsConfig,
+			PeerOwnerChecker:            h.effectivePeerOwnerChecker(),
 			CleartextGRPCFallbackHost:   h.cleartextGRPCFallbackHost,
 			CleartextGRPCFallbackTarget: cleartextFallbackTarget,
 			TLSVerifiedAddrs:            h.verifiedTLSAddrs(),

@@ -401,6 +401,12 @@ type SimulationConfig struct {
 	// relaxing TLS verification globally. Default nil preserves the
 	// stdlib system-pool behaviour.
 	TLSConfig *tls.Config
+	// PeerOwnerChecker, when non-nil and TLSConfig is nil, verifies whether the
+	// live connected TCP peer (local -> remote) belongs to the application
+	// process scope Keploy launched so self-signed/dev certificates of the
+	// launched app can be trusted automatically while all other peers fail
+	// closed to SystemCertPool verification. Ignored when TLSConfig is non-nil.
+	PeerOwnerChecker ReplayPeerOwnerChecker
 	// CleartextGRPCFallbackHost, when non-empty, names the single non-loopback
 	// host (hostname or IP literal, without port) for which SimulateGRPC may
 	// fall back to cleartext HTTP/2 when a call recorded with :scheme https
@@ -883,47 +889,71 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	_, hasAcceptEncoding := req.Header["Accept-Encoding"]
 	disableCompression := !hasAcceptEncoding
 
-	var client *http.Client
+	var tlsClientConfig *tls.Config
+	if cfg.TLSConfig != nil {
+		tlsClientConfig = cfg.TLSConfig.Clone()
+		if len(tlsClientConfig.NextProtos) > 0 {
+			tlsClientConfig.NextProtos = append([]string(nil), tlsClientConfig.NextProtos...)
+		}
+	}
+
+	var transport *http.Transport
 	keepAlive, ok := req.Header["Connection"]
 	if ok && strings.EqualFold(keepAlive[0], "keep-alive") {
 		logger.Debug("simulating request with conn:keep-alive")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else if ok && strings.EqualFold(keepAlive[0], "close") {
 		logger.Debug("simulating request with conn:close")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  true,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  true,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else {
 		logger.Debug("simulating request with conn:keep-alive (maxIdleConn=1)")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  false,
-				MaxIdleConns:       1,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  false,
+			MaxIdleConns:       1,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
+	}
+
+	if cfg.TLSConfig == nil && cfg.PeerOwnerChecker != nil {
+		var nextProtos []string
+		if tc.HTTPReq.ProtoMajor == 2 {
+			nextProtos = []string{"h2", "http/1.1"}
+		}
+		peerChecker := cfg.PeerOwnerChecker
+		transport.DialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			dialer := &net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			rawConn, dialErr := dialer.DialContext(dialCtx, network, addr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			hsCtx, cancel := context.WithTimeout(dialCtx, 10*time.Second)
+			defer cancel()
+			tlsConn, hsErr := handshakeReplayTLS(hsCtx, rawConn, replayTLSServerName(addr), nextProtos, nil, peerChecker)
+			if hsErr != nil {
+				_ = rawConn.Close()
+				return nil, hsErr
+			}
+			return tlsConn, nil
+		}
+	}
+
+	client := &http.Client{
+		Timeout: cfg.RequestTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: transport,
 	}
 
 	// A request recorded over HTTP/2 is sent over HTTP/2: a cleartext one
