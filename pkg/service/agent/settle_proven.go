@@ -418,8 +418,12 @@ type scopeView struct{ coreAgent.InFlightScope }
 func (v scopeView) InFlightState(answers bool) (int, []string) { return v.State(answers) }
 
 // dropCarry is what the windows before left unpaired of their two drop
-// counts (chargeDrops).
-type dropCarry struct{ listener, net uint64 }
+// counts (chargeDrops). fromGap marks a carry produced by a gap window so
+// consecutive gaps cannot forward stale unpaired rises unboundedly.
+type dropCarry struct {
+	listener, net uint64
+	fromGap       bool
+}
 
 // chargeDrops is how many drops that can lose a connection the kernel made
 // at the proxy's listener in a window, from its counts at the start, was, to
@@ -444,10 +448,14 @@ type dropCarry struct{ listener, net uint64 }
 //     and pairs there: the drop is charged to the window in which both its
 //     rises are seen. A test's window carries its own rises' unpaired part
 //     one window, the gap after it; what it was carried and could not pair
-//     pairs with nothing later. The gap passes what it leaves unpaired on
-//     whole, what it was carried included, so a drop whose rises land on
-//     either side of the gap is charged to the next test's window, never to
-//     none.
+//     pairs with nothing later. A single gap after a test passes what it
+//     leaves unpaired on whole, what it was carried included, so a drop
+//     whose rises land on either side of the gap is charged to the next
+//     test's window, never to none. Consecutive gaps keep only the latest
+//     gap's own unpaired rise (min(l-charged, own) / min(n-charged, net)),
+//     so an unpaired rise from an earlier gap still pairs across the
+//     immediately adjacent boundary but expires after one consecutive gap
+//     rather than accumulating unboundedly.
 //   - With the namespace's count unread at either end, every rise of the
 //     listener's is charged, as keploy did before it read both.
 //   - A count that went back (another listener, or a count lost) charges at
@@ -467,7 +475,10 @@ func chargeDrops(was, now models.ListenDrops, carry dropCarry, gap bool) (uint64
 	l, n := own+carry.listener, net+carry.net
 	charged := min(l, n)
 	if gap {
-		return charged, dropCarry{listener: l - charged, net: n - charged}
+		if carry.fromGap {
+			return charged, dropCarry{listener: min(l-charged, own), net: min(n-charged, net), fromGap: true}
+		}
+		return charged, dropCarry{listener: l - charged, net: n - charged, fromGap: true}
 	}
 	return charged, dropCarry{listener: min(l-charged, own), net: min(n-charged, net)}
 }
@@ -489,11 +500,11 @@ func rise(was, now uint64) (n uint64, back bool) {
 // it, or the run's last read), test that the one it opens is a test's.
 func (a *Agent) windowDrops(now models.ListenDrops, gap, test bool) (charged uint64, why string, open bool) {
 	a.provenMu.Lock()
-	defer a.provenMu.Unlock()
 	was, open := a.proven.drops, a.proven.dropsKnown
+	prevCarry := a.proven.dropCarry
 	carry := dropCarry{}
 	if open {
-		charged, carry = chargeDrops(was, now, a.proven.dropCarry, gap)
+		charged, carry = chargeDrops(was, now, prevCarry, gap)
 	}
 	a.proven.drops, a.proven.dropsKnown, a.proven.dropCarry = now, true, carry
 	a.proven.dropsInTest = test
@@ -502,6 +513,27 @@ func (a *Agent) windowDrops(now models.ListenDrops, gap, test bool) (charged uin
 		why = was.NetUnread
 	case !now.NetKnown:
 		why = now.NetUnread
+	}
+	a.provenMu.Unlock()
+	if charged > 0 && a.logger != nil {
+		a.logger.Warn("charged proxy listener drop(s)",
+			zap.Uint64("charged", charged),
+			zap.Bool("gap", gap),
+			zap.Bool("opening_test", test),
+			zap.Uint64("was_listener", was.Listener),
+			zap.Uint64("now_listener", now.Listener),
+			zap.Uint64("was_net", was.Net),
+			zap.Uint64("now_net", now.Net),
+			zap.Bool("was_net_known", was.NetKnown),
+			zap.Bool("now_net_known", now.NetKnown),
+			zap.Uint64("carry_listener", prevCarry.listener),
+			zap.Uint64("carry_net", prevCarry.net),
+			zap.Bool("carry_from_gap", prevCarry.fromGap),
+			zap.Uint64("next_carry_listener", carry.listener),
+			zap.Uint64("next_carry_net", carry.net),
+			zap.Bool("next_carry_from_gap", carry.fromGap),
+			zap.String("net_unread", why),
+		)
 	}
 	return charged, why, open
 }

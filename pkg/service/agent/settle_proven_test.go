@@ -508,6 +508,15 @@ func TestChargeDropsChargesWhatCanLoseAConnection(t *testing.T) {
 		{"a drop in the gap: the gap's", known(0, 0), []step{{known(0, 0), 0, false}, {known(1, 1), 1, true}, {known(1, 1), 0, false}}},
 		{"what a test left unpaired passes the gap and pairs with nothing after the next test", known(0, 0), []step{{known(1, 0), 0, false}, {known(1, 0), 0, true}, {known(1, 0), 0, false}, {known(1, 0), 0, true}, {known(1, 1), 0, false}}},
 		{"the gap passes on what it was carried and its own, whole", known(0, 0), []step{{known(2, 0), 0, false}, {known(3, 0), 0, true}, {known(3, 3), 3, false}}},
+		{"a rise in one gap still pairs with the immediately adjacent next gap and leaves no stale carry", known(0, 0), []step{{known(0, 1), 0, true}, {known(1, 1), 1, true}, {known(1, 2), 0, false}}},
+		{"a listener rise in one gap still pairs with the immediately adjacent next gap and leaves no stale net carry", known(0, 0), []step{{known(1, 0), 0, true}, {known(1, 1), 1, true}, {known(2, 1), 0, false}}},
+		{"a net rise left unpaired in an earlier gap expires after one consecutive gap", known(0, 0), []step{{known(0, 1), 0, true}, {known(0, 1), 0, true}, {known(1, 1), 0, false}}},
+		{"a listener rise left unpaired in an earlier gap expires after one consecutive gap", known(0, 0), []step{{known(1, 0), 0, true}, {known(1, 0), 0, true}, {known(1, 1), 0, false}}},
+		{"a listener rise in a test expires after two consecutive gaps", known(0, 0), []step{{known(1, 0), 0, false}, {known(1, 0), 0, true}, {known(1, 0), 0, true}, {known(1, 1), 0, false}}},
+		{"consecutive gaps do not accumulate stale unpaired net rises unboundedly", known(0, 0), []step{{known(0, 1), 0, true}, {known(0, 2), 0, true}, {known(0, 3), 0, true}, {known(3, 3), 1, false}}},
+		{"consecutive gaps keep only the latest gap's unpaired listener rise", known(0, 0), []step{{known(1, 0), 0, true}, {known(2, 0), 0, true}, {known(3, 0), 0, true}, {known(3, 3), 1, false}}},
+		{"a listener rise in one gap pairing in the next gap keeps the next gap's fresh listener rise", known(0, 0), []step{{known(1, 0), 0, true}, {known(2, 1), 1, true}, {known(2, 2), 1, false}}},
+		{"a net rise in one gap pairing in the next gap keeps the next gap's fresh net rise", known(0, 0), []step{{known(0, 1), 0, true}, {known(1, 2), 1, true}, {known(2, 2), 1, false}}},
 		{"a charged drop leaves nothing to pair again", known(0, 0), []step{{known(1, 1), 1, false}, {known(1, 1), 0, false}}},
 		{"the namespace unread at the start", unread(0), []step{{known(1, 0), 1, false}}},
 		{"the namespace unread at the end", known(0, 0), []step{{unread(2), 2, false}}},
@@ -529,6 +538,69 @@ func TestChargeDropsChargesWhatCanLoseAConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowDropsLogsRawCountersWhenCharged(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	a := &Agent{logger: zap.New(core)}
+
+	// Opening a window or closing with no paired drop logs nothing.
+	n, _, open := a.windowDrops(models.ListenDrops{Listener: 2, Net: 5, NetKnown: true}, true, false)
+	require.False(t, open)
+	require.Equal(t, uint64(0), n)
+	require.Equal(t, 0, logs.Len())
+
+	n, _, open = a.windowDrops(models.ListenDrops{Listener: 2, Net: 6, NetKnown: true}, true, false)
+	require.True(t, open)
+	require.Equal(t, uint64(0), n)
+	require.Equal(t, 0, logs.Len())
+
+	// Charging a drop logs the raw counter snapshot and carry state at Warn.
+	// Use distinct was_net (6) vs now_net (8) so both fields and next_carry
+	// are non-trivial and verified independently.
+	n, _, open = a.windowDrops(models.ListenDrops{Listener: 4, Net: 8, NetKnown: true}, false, true)
+	require.True(t, open)
+	require.Equal(t, uint64(2), n)
+	require.Equal(t, 1, logs.Len())
+	entry := logs.All()[0]
+	require.Equal(t, zap.WarnLevel, entry.Level)
+	ctx := entry.ContextMap()
+	require.Equal(t, uint64(2), ctx["charged"])
+	require.Equal(t, false, ctx["gap"])
+	require.Equal(t, true, ctx["opening_test"])
+	require.Equal(t, uint64(2), ctx["was_listener"])
+	require.Equal(t, uint64(4), ctx["now_listener"])
+	require.Equal(t, uint64(6), ctx["was_net"])
+	require.Equal(t, uint64(8), ctx["now_net"])
+	require.Equal(t, true, ctx["was_net_known"])
+	require.Equal(t, true, ctx["now_net_known"])
+	require.Equal(t, uint64(0), ctx["carry_listener"])
+	require.Equal(t, uint64(1), ctx["carry_net"])
+	require.Equal(t, true, ctx["carry_from_gap"])
+	require.Equal(t, uint64(0), ctx["next_carry_listener"])
+	require.Equal(t, uint64(1), ctx["next_carry_net"])
+	require.Equal(t, false, ctx["next_carry_from_gap"])
+	require.Equal(t, "", ctx["net_unread"])
+
+	// Unread netns counter logs net_unread and now_net_known=false.
+	n, _, open = a.windowDrops(models.ListenDrops{Listener: 5, NetKnown: false, NetUnread: "netstat unread"}, true, false)
+	require.True(t, open)
+	require.Equal(t, uint64(1), n)
+	require.Equal(t, 2, logs.Len())
+	entry2 := logs.All()[1]
+	require.Equal(t, zap.WarnLevel, entry2.Level)
+	ctx2 := entry2.ContextMap()
+	require.Equal(t, true, ctx2["was_net_known"])
+	require.Equal(t, false, ctx2["now_net_known"])
+	require.Equal(t, "netstat unread", ctx2["net_unread"])
+	require.Equal(t, false, ctx2["next_carry_from_gap"])
+
+	// A nil logger must not panic when a drop is charged.
+	nilAgent := &Agent{}
+	_, _, _ = nilAgent.windowDrops(models.ListenDrops{Listener: 0, Net: 0, NetKnown: true}, true, false)
+	n, _, open = nilAgent.windowDrops(models.ListenDrops{Listener: 1, Net: 1, NetKnown: true}, false, true)
+	require.True(t, open)
+	require.Equal(t, uint64(1), n)
 }
 
 // A test's end waits for what the application had sent before it began: an
