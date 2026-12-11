@@ -163,11 +163,13 @@ func (r *Relay) handleUpgradeTLS(ctx context.Context, stopping <-chan struct{}, 
 	// the no-upgrader return below was exactly that bug.
 	heldAtEntry := r.holdClient.Load()
 
-	// With no TLSUpgradeFn the upgrade is refused: here, or, for a parser that
-	// asks before the server has answered (Postgres's SSLRequest), once the
-	// server has said yes (Step 2). A server that says no goes on in cleartext,
-	// which needs no upgrade.
-	if r.cfg.TLSUpgradeFn == nil && (d.TLS == nil || d.TLS.PreambleReadFromDest == 0) {
+	// With no TLSUpgradeFn the upgrade is refused immediately by default so
+	// callers without a TLS upgrader never block waiting for a preamble. Only
+	// when ProbePreambleWithoutTLSUpgrade is explicitly enabled (no-CA record
+	// mode) and the parser asks for a destination preamble (Postgres
+	// SSLRequest) do we read Step 1 first so a server that declines TLS goes on
+	// in cleartext while a server that accepts TLS is refused before Step 2.
+	if r.cfg.TLSUpgradeFn == nil && (!r.cfg.ProbePreambleWithoutTLSUpgrade || d.TLS == nil || d.TLS.PreambleReadFromDest == 0) {
 		// No pause was installed, so endUpgradePause only does the
 		// flush half here — which is the half that matters: the parser
 		// asked for an upgrade this relay cannot perform, and the bytes

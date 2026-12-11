@@ -367,6 +367,7 @@ func (p *Proxy) recordViaSupervisor(
 			}
 		}
 		relayCfg.TLSUpgradeFn = nil
+		relayCfg.ProbePreambleWithoutTLSUpgrade = true
 		relayCfg.OnCaptureLoss = func(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
 			if kind == models.CaptureLossSTARTTLS {
 				p.reportNoCADBTLSPassthrough(string(parserType), dstAddr, srcPort, opts.SrcPid, hosts...)
