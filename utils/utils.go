@@ -1661,8 +1661,8 @@ func InterruptProcessTree(logger *zap.Logger, ppid int, sig syscall.Signal) erro
 // InterruptProcessTreeKilled is InterruptProcessTree, and says why it had to
 // kill, "" when it did not: a process group's leader had not exited
 // TreeInterruptGrace after sig, and the group was sent SIGKILL; or, on
-// Windows, the tree had not exited windowsInterruptGrace after its
-// CTRL_BREAK, and was force-killed (taskkill /F). A stop that could not tell
+// Windows, the tree had not exited windowsInterruptGrace after its console
+// interrupt, and was force-killed (taskkill /F). A stop that could not tell
 // that the tree had exited without a kill says so too: one whose signal could
 // not be sent, whose force-kill failed, or whose state it could not read. As
 // InterruptProcessTree, it waits for each group until no process of it runs
@@ -1721,7 +1721,7 @@ var groupStopByEvents func(logger *zap.Logger, leader int, members []Reached, mo
 const TreeInterruptGrace = 3 * time.Second
 
 // windowsInterruptGrace is how long InterruptProcessTree waits on Windows for
-// the tree to exit after its CTRL_BREAK before it ends it with taskkill.
+// the tree to exit after its console interrupt before it ends it with taskkill.
 const windowsInterruptGrace = 10 * time.Second
 
 // interruptProcessTree is the work of the four above. snapshot, when set,
@@ -1753,9 +1753,10 @@ Get-ChildProcesses $parent | Select-Object ProcessId, ParentProcessId, Name | Fo
 			logger.Debug("Failed to list descendant processes", zap.Int("pid", ppid), zap.Error(err), zap.String("output", string(output)))
 		}
 
-		// Prefer a console Ctrl+Break event so the app can exit cleanly.
+		// Prefer a console interrupt (CTRL_C on the app's private console, or
+		// CTRL_BREAK on a shared console) so the app can exit cleanly.
 		// why is what a kill from here on is said with.
-		why := fmt.Sprintf("it had not exited %s after keploy's CTRL_BREAK (the grace keploy's stop gives it on Windows), so keploy killed it", windowsInterruptGrace)
+		why := fmt.Sprintf("it had not exited %s after keploy's console interrupt (the grace keploy's stop gives it on Windows), so keploy killed it", windowsInterruptGrace)
 		if sig == syscall.SIGINT {
 			if err := SendSignal(logger, -ppid, sig); err == nil {
 				if err := waitForProcessExit(ppid, windowsInterruptGrace, logger); err != nil {
@@ -1766,7 +1767,7 @@ Get-ChildProcesses $parent | Select-Object ProcessId, ParentProcessId, Name | Fo
 				}
 			} else {
 				logger.Debug("failed to send console ctrl event", zap.Int("pid", ppid), zap.Error(err))
-				why = fmt.Sprintf("keploy could not send it a CTRL_BREAK (%v), so keploy killed it", err)
+				why = fmt.Sprintf("keploy could not send it a console interrupt (%v), so keploy killed it", err)
 			}
 		} else {
 			why = fmt.Sprintf("keploy cannot send %s on Windows, so keploy killed it", sig)

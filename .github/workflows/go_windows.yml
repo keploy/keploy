@@ -163,20 +163,32 @@ jobs:
 
       # The Windows stop of a native app (utils.interruptProcessTree): one that
       # had to force-kill the app says so, so a test set's end it cut is not
-      # judged (P101-b-o). It takes ~30 s, most of it the stop's own 10 s
-      # grace and its PowerShell process checks. The stop reaches a Go app's
-      # os.Interrupt, with no kill, from a keploy on a console and from one on
-      # none (started detached or as a service), two sends at once included.
-      # And the check every command makes that its working directory is
-      # still there (GetLastDirectory), which must answer the directory a
-      # Windows run is in, plus the DNS port allocator's real-socket tests
-      # (Windows assigns TCP and UDP :0 sequentially from separate cursors,
-      # so TestGetAvailableDNSPortSkipsContiguousUDPBlock only proves the
-      # sequential-cursor regression when it runs on Windows). Only these
-      # tests of ./utils/ run here: the package as a whole has not been shown
-      # to pass on Windows.
+      # judged (P101-b-o). It covers Go apps (on a console, detached, two at
+      # once), Java apps on JDK 21 and JDK 8 (clean CTRL_C shutdown with hooks
+      # and no CTRL_BREAK thread dump), Python (KeyboardInterrupt/atexit) and
+      # Node (SIGINT) apps, keeping keploy's own console untouched, routing
+      # child output to keploy's terminal, and helper self-ignore of CTRL_C. Also runs
+      # GetLastDirectory, child console pipe draining/DACL, and DNS port
+      # allocation tests. Only these tests of ./utils/ run here: the package as
+      # a whole has not been shown to pass on Windows.
+      - name: Set up JDK 21 for Windows stop tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Test the Windows stop, working directory, child console pipe, and DNS port allocation (amd64)
-        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes|TestGetAvailableDNSPortSkipsContiguousUDPBlock|TestTheOSsPickForADNSPortIsFreeOverUDP|TestADNSPortHeldOverUDPAloneIsMovedOff|TestADNSPortsProbeBindsUDPBesideTCP|TestTheDNSPickersProbeOverUDPToo" ./utils/
+        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestWindowsJavaAppStopsCleanlyWithoutThreadDump|TestWindowsSendSignalDoesNotCtrlCKeploysOwnConsole|TestWindowsExecuteCommandReachesKeploysTerminal|TestWindowsCtrlCHelperIgnoresOwnCtrlC|TestWindowsPythonAppStopsCleanly|TestWindowsNodeAppStopsCleanly|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes|TestGetAvailableDNSPortSkipsContiguousUDPBlock|TestTheOSsPickForADNSPortIsFreeOverUDP|TestADNSPortHeldOverUDPAloneIsMovedOff|TestADNSPortsProbeBindsUDPBesideTCP|TestTheDNSPickersProbeOverUDPToo" ./utils/
+        shell: cmd
+
+      - name: Set up JDK 8 for Windows Java stop test
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Test the Windows Java stop on JDK 8 (amd64)
+        run: go test -count=1 -v -run "^TestWindowsJavaAppStopsCleanlyWithoutThreadDump$" ./utils/
         shell: cmd
 
       # The agent's start on Windows, which has no PTY: what the command

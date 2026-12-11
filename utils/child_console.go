@@ -17,7 +17,10 @@ import (
 // When the active redactor cuts nothing from child output
 // (log.CutsChildOutput) they are keploy's own os.Stdout and os.Stderr: the
 // child inherits keploy's files, as it always has, and sees a terminal when
-// keploy has one. Otherwise each is the write end of a pipe keploy owns, whose
+// keploy has one (except on Windows when ExecuteCommand isolates the child on
+// a private CREATE_NO_WINDOW console, where Windows cannot inherit the parent
+// console's CONOUT$ handle and ExecuteCommand pipes output back to keploy's
+// terminal). Otherwise each is the write end of a pipe keploy owns, whose
 // read end is copied to keploy's file through a log.ChildOutputWriter, so
 // each line the child prints reaches it cut. The child gets the pipe as an
 // *os.File, so cmd.Wait waits on the process alone, never on a process it
