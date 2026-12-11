@@ -220,11 +220,17 @@ func isWindowsDrivePath(s string) bool {
 }
 
 func isLocalOrUserPath(s string) bool {
-	if strings.HasPrefix(s, "~") || strings.Contains(s, "/~") {
-		return true
+	segs := strings.Split(s, "/")
+	for i, seg := range segs {
+		lower := strings.ToLower(seg)
+		if strings.HasPrefix(lower, "~") || strings.HasPrefix(lower, "%7e") {
+			return true
+		}
+		if (lower == "home" || lower == "homes" || lower == "users") && i+2 < len(segs) {
+			return true
+		}
 	}
-	lower := strings.ToLower(s)
-	return strings.HasPrefix(lower, "home/") || strings.HasPrefix(lower, "users/")
+	return false
 }
 
 // normalizeRepo reads owner/repo from a slug ("owner/repo", a GitLab path
