@@ -64,23 +64,7 @@ func handshakeReplayTLS(
 					NextProtos:         slices.Clone(nextProtos),
 					InsecureSkipVerify: true, // #nosec G402 -- live TCP 4-tuple ownership is verified via checker before handshake and re-confirmed in VerifyConnection
 					VerifyConnection: func(cs tls.ConnectionState) error {
-						if cs.Version < tls.VersionTLS12 {
-							return fmt.Errorf("replay tls negotiated unsupported version 0x%04x (minimum TLS 1.2)", cs.Version)
-						}
-						if len(cs.PeerCertificates) == 0 || cs.PeerCertificates[0] == nil {
-							return errors.New("replay tls peer presented no certificate")
-						}
-						if _, parseErr := x509.ParseCertificate(cs.PeerCertificates[0].Raw); parseErr != nil {
-							return fmt.Errorf("replay tls peer presented unparseable certificate: %w", parseErr)
-						}
-						stillOwned, checkErr := checker(ctx, local, remote)
-						if checkErr != nil {
-							return fmt.Errorf("replay tls peer ownership verification failed during handshake for %s -> %s: %w", local, remote, checkErr)
-						}
-						if !stillOwned {
-							return fmt.Errorf("replay tls peer ownership revoked during handshake for %s -> %s", local, remote)
-						}
-						return nil
+						return verifyOwnedPeerConnection(ctx, cs, local, remote, checker)
 					},
 				}
 				tlsConn := tls.Client(rawConn, cfg)
@@ -102,6 +86,31 @@ func handshakeReplayTLS(
 		return nil, err
 	}
 	return tlsConn, nil
+}
+
+func verifyOwnedPeerConnection(
+	ctx context.Context,
+	cs tls.ConnectionState,
+	local, remote netip.AddrPort,
+	checker ReplayPeerOwnerChecker,
+) error {
+	if cs.Version < tls.VersionTLS12 {
+		return fmt.Errorf("replay tls negotiated unsupported version 0x%04x (minimum TLS 1.2)", cs.Version)
+	}
+	if len(cs.PeerCertificates) == 0 || cs.PeerCertificates[0] == nil {
+		return errors.New("replay tls peer presented no certificate")
+	}
+	if _, parseErr := x509.ParseCertificate(cs.PeerCertificates[0].Raw); parseErr != nil {
+		return fmt.Errorf("replay tls peer presented unparseable certificate: %w", parseErr)
+	}
+	stillOwned, checkErr := checker(ctx, local, remote)
+	if checkErr != nil {
+		return fmt.Errorf("replay tls peer ownership verification failed during handshake for %s -> %s: %w", local, remote, checkErr)
+	}
+	if !stillOwned {
+		return fmt.Errorf("replay tls peer ownership revoked during handshake for %s -> %s", local, remote)
+	}
+	return nil
 }
 
 // replayTLSServerName extracts the TLS SNI / server hostname from a host or

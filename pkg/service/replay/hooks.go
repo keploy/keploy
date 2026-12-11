@@ -28,9 +28,14 @@ type Hooks struct {
 	// replay against a short-lived pod with a self-signed keystore).
 	tlsConfig *tls.Config
 	// peerOwnerChecker, when non-nil and the run owns the launched app
-	// (h.appAt == nil), is forwarded to pkg.SimulationConfig.PeerOwnerChecker
-	// so automatic local TLS trust can verify the live peer TCP 4-tuple.
+	// (!h.noAgent && h.appAt == nil), is forwarded to
+	// pkg.SimulationConfig.PeerOwnerChecker so automatic local TLS trust can
+	// verify the live peer TCP 4-tuple.
 	peerOwnerChecker pkg.ReplayPeerOwnerChecker
+	// noAgent records the runsWithoutAgent(cfg) decision made when the hooks
+	// were constructed so path-prefix-only --base-path runs (where h.appAt is
+	// nil) still suppress automatic peer-ownership TLS trust.
+	noAgent bool
 	// cleartextGRPCFallbackHost, when non-empty, names the single non-loopback
 	// host the caller opted into for SimulateGRPC's non-TLS cleartext fallback.
 	cleartextGRPCFallbackHost string
@@ -87,7 +92,7 @@ func (h *Hooks) SetReplayPeerOwnerChecker(fn pkg.ReplayPeerOwnerChecker) {
 }
 
 func (h *Hooks) effectivePeerOwnerChecker() pkg.ReplayPeerOwnerChecker {
-	if h.appAt != nil {
+	if h.noAgent || h.appAt != nil {
 		return nil
 	}
 	return h.peerOwnerChecker
@@ -121,6 +126,7 @@ func newHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrument
 		cfg:             cfg,
 		logger:          logger,
 		instrumentation: instrumentation,
+		noAgent:         noAgent,
 	}
 	if !noAgent {
 		return h

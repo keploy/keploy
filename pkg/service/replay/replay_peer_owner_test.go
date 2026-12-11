@@ -261,3 +261,51 @@ func TestHooks_BasePathWithoutAgentDisablesPeerOwnerChecker(t *testing.T) {
 		t.Fatalf("expected PeerOwnerChecker NOT to be invoked when h.appAt != nil (--base-path without agent), got %d calls", got)
 	}
 }
+
+func TestHooks_PathPrefixBasePathWithoutAgentDisablesPeerOwnerChecker(t *testing.T) {
+	cert, _ := peerOwnerSelfSignedCert(t, "prefix-remote.test", 4)
+	httpSrv := peerOwnerHTTPSServer(t, cert)
+	_, httpPortStr, err := net.SplitHostPort(httpSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpPortUint, err := strconv.ParseUint(httpPortStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcPortStr, grpcPort := peerOwnerGRPCServer(t, cert)
+
+	cfg := &config.Config{}
+	cfg.Test.Host = "127.0.0.1"
+	cfg.Test.BasePath = "/api"
+	cfg.Test.APITimeout = 5
+
+	hooks := newHooks(zap.NewNop(), cfg, &bpNoAgent{}, true)
+	if hooks.appAt != nil {
+		t.Fatalf("expected h.appAt == nil for path-prefix-only --base-path, got %v", hooks.appAt)
+	}
+	if !hooks.noAgent {
+		t.Fatal("expected h.noAgent == true for noAgent run with path-prefix --base-path")
+	}
+
+	var checkerCalls atomic.Int32
+	hooks.SetReplayPeerOwnerChecker(func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+		checkerCalls.Add(1)
+		return true, nil
+	})
+	if hooks.effectivePeerOwnerChecker() != nil {
+		t.Fatal("expected effectivePeerOwnerChecker() to be nil for noAgent path-prefix --base-path")
+	}
+
+	httpTC := peerOwnerHTTPTestCase("https://prefix-remote.test:"+httpPortStr+"/ping", uint16(httpPortUint))
+	_, err = hooks.SimulateRequest(context.Background(), httpTC, "test-set-0")
+	assertPeerOwnerX509Err(t, err, "path-prefix base-path noAgent http")
+
+	grpcTC := peerOwnerGRPCTestCase("prefix-remote.test:"+grpcPortStr, grpcPort)
+	_, err = hooks.SimulateRequest(context.Background(), grpcTC, "test-set-0")
+	assertPeerOwnerX509Err(t, err, "path-prefix base-path noAgent grpc")
+
+	if got := checkerCalls.Load(); got != 0 {
+		t.Fatalf("expected PeerOwnerChecker NOT to be invoked when h.noAgent == true with path-prefix --base-path, got %d calls", got)
+	}
+}

@@ -501,15 +501,23 @@ func TestReplayTLS_TLS11RefusedEvenWhenPeerOwned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = rawLn.Close() })
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		_ = rawLn.Close()
+		wg.Wait()
+	})
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			conn, acceptErr := rawLn.Accept()
 			if acceptErr != nil {
 				return
 			}
+			wg.Add(1)
 			go func(c net.Conn) {
+				defer wg.Done()
 				defer func() { _ = c.Close() }()
 				tlsSrv := tls.Server(c, &tls.Config{
 					Certificates: []tls.Certificate{cert.tls},
@@ -674,4 +682,150 @@ func TestReplayTLS_ExactFourTuplePassedToChecker(t *testing.T) {
 			}
 		}
 	})
+}
+
+type fakeNetAddr struct {
+	network string
+	value   string
+}
+
+func (a fakeNetAddr) Network() string { return a.network }
+func (a fakeNetAddr) String() string  { return a.value }
+
+func TestReplayTLS_HelperEdgeCases(t *testing.T) {
+	t.Run("addrToAddrPort", func(t *testing.T) {
+		if _, ok := addrToAddrPort(nil); ok {
+			t.Fatal("nil addr should fail")
+		}
+		if _, ok := addrToAddrPort(&net.TCPAddr{IP: net.IPv4zero, Port: 443}); ok {
+			t.Fatal("unspecified IPv4 should fail")
+		}
+		if _, ok := addrToAddrPort(&net.TCPAddr{IP: net.IPv6unspecified, Port: 443}); ok {
+			t.Fatal("unspecified IPv6 should fail")
+		}
+		if _, ok := addrToAddrPort(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}); ok {
+			t.Fatal("port 0 should fail")
+		}
+		if _, ok := addrToAddrPort(fakeNetAddr{network: "unix", value: "/tmp/app.sock"}); ok {
+			t.Fatal("non-IP addr should fail")
+		}
+		ap, ok := addrToAddrPort(&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 8443})
+		if !ok || !ap.Addr().Is4() || ap.String() != "127.0.0.1:8443" {
+			t.Fatalf("expected unmapped IPv4 127.0.0.1:8443, got (%v, %v)", ap, ok)
+		}
+		ap2, ok := addrToAddrPort(fakeNetAddr{network: "tcp", value: "[::1]:9443"})
+		if !ok || ap2.String() != "[::1]:9443" {
+			t.Fatalf("expected [::1]:9443 from string fallback, got (%v, %v)", ap2, ok)
+		}
+	})
+
+	t.Run("replayTLSServerName", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"orders.test:8443", "orders.test"},
+			{"  orders.test:443  ", "orders.test"},
+			{"[::1]:8443", "::1"},
+			{"[::1]", "::1"},
+			{"localhost", "localhost"},
+		}
+		for _, tc := range cases {
+			if got := replayTLSServerName(tc.in); got != tc.want {
+				t.Fatalf("replayTLSServerName(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("verifyOwnedPeerConnection", func(t *testing.T) {
+		local := netip.MustParseAddrPort("127.0.0.1:50000")
+		remote := netip.MustParseAddrPort("127.0.0.1:8443")
+		cert := replayTLSNewCert(t, "verify-edge.test", 40)
+		parsedLeaf, err := x509.ParseCertificate(cert.tls.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) { return true, nil }
+
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS11,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, local, remote, allow); err == nil {
+			t.Fatal("expected TLS 1.1 to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS12,
+			PeerCertificates: nil,
+		}, local, remote, allow); err == nil {
+			t.Fatal("expected empty PeerCertificates to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS12,
+			PeerCertificates: []*x509.Certificate{nil},
+		}, local, remote, allow); err == nil {
+			t.Fatal("expected nil leaf certificate to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS12,
+			PeerCertificates: []*x509.Certificate{{Raw: []byte("not-valid-der")}},
+		}, local, remote, allow); err == nil {
+			t.Fatal("expected unparseable leaf certificate to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, local, remote, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return false, nil
+		}); err == nil {
+			t.Fatal("expected revoked ownership to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, local, remote, func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return true, errors.New("lookup failed")
+		}); err == nil {
+			t.Fatal("expected checker error to be rejected")
+		}
+		if err := verifyOwnedPeerConnection(context.Background(), tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			PeerCertificates: []*x509.Certificate{parsedLeaf},
+		}, local, remote, allow); err != nil {
+			t.Fatalf("expected valid cert and owned peer to pass, got %v", err)
+		}
+	})
+}
+
+func TestReplayTLS_GRPC_CleartextFallbackPreservedWithPeerOwnerChecker(t *testing.T) {
+	srv := &streamingServer{respond: [][]byte{pbMsg("h2c-ok")}}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(rawSrvCodec{}),
+		grpc.UnknownServiceHandler(srv.handle),
+	)
+	go func() { _ = g.Serve(ln) }()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close() })
+
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	verified := NewTLSVerifiedAddrSet()
+	resp, err := SimulateGRPC(context.Background(), replayTLSGRPCTestCase("cleartext.test:"+port), "set", zap.NewNop(), SimulationConfig{
+		APITimeout:       5,
+		ConfigHost:       "127.0.0.1",
+		TLSVerifiedAddrs: verified,
+		PeerOwnerChecker: func(context.Context, netip.AddrPort, netip.AddrPort) (bool, error) {
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected loopback cleartext gRPC fallback to succeed with PeerOwnerChecker set, got %v", err)
+	}
+	if len(resp.AllMessages()) != 1 {
+		t.Fatalf("expected 1 cleartext gRPC message, got %d", len(resp.AllMessages()))
+	}
+	if verified.Has(ln.Addr().String()) {
+		t.Fatalf("cleartext fallback must not mark %s as TLS-verified", ln.Addr().String())
+	}
 }
