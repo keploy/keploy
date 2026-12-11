@@ -252,9 +252,40 @@ func (p *Proxy) recordViaSupervisor(
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
 
+	onCaptureLoss := p.losses.Add
+	var tlsUpgradeFn relay.TLSUpgradeFn
+	if p.noCARecord.Load() {
+		// In no-CA record mode, never terminate in-band DB TLS upgrades with a
+		// Keploy MITM CA. Leaving TLSUpgradeFn nil makes relay.handleUpgradeTLS
+		// release the client hold and forward the client's raw TLS ClientHello
+		// straight to the real DB server while charging CaptureLossSTARTTLS.
+		dstAddr := ""
+		if opts.DstCfg != nil {
+			dstAddr = opts.DstCfg.Addr
+		}
+		if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
+			dstAddr = dstConn.RemoteAddr().String()
+		}
+		srcPort := 0
+		if srcConn != nil {
+			if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
+				srcPort = tcpAddr.Port
+			}
+		}
+		onCaptureLoss = func(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
+			if kind == models.CaptureLossSTARTTLS {
+				p.reportNoCADBTLSPassthrough(string(parserType), dstAddr, srcPort, opts.SrcPid, hosts...)
+				return
+			}
+			p.losses.Add(kind, what, hosts...)
+		}
+	} else {
+		tlsUpgradeFn = newProxyTLSUpgradeFn(logger, opts.UpstreamTLSVerify, opts.UpstreamTLSRootCAs)
+	}
+
 	relayCfg := relay.Config{
 		Logger:        logger,
-		OnCaptureLoss: p.losses.Add,
+		OnCaptureLoss: onCaptureLoss,
 		// A client-side upgrade's failed handshake is charged as any
 		// client-side handshake with the proxy, not as starttls_failed.
 		OnClientHandshakeFailed: p.relayClientHandshake(dstConn),
@@ -262,7 +293,7 @@ func (p *Proxy) recordViaSupervisor(
 		// once per connection: the relay calls the returned fn with no
 		// options in hand. With the flag unset this is the historic
 		// InsecureSkipVerify=true dial, unchanged.
-		TLSUpgradeFn: newProxyTLSUpgradeFn(logger, opts.UpstreamTLSVerify, opts.UpstreamTLSRootCAs),
+		TLSUpgradeFn: tlsUpgradeFn,
 		// Only when verification is on: run the client-side handshake first so
 		// the application's SNI is captured before keploy dials the upstream it
 		// has to verify. Off (the default) keeps the historic dest-first order

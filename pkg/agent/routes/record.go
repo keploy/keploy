@@ -523,6 +523,11 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 // it. A 503 before SetupCA has established the CA lets the client distinguish
 // "not ready yet" from a transport failure.
 func (a *Agent) CACert(w http.ResponseWriter, _ *http.Request) {
+	if pTls.IsNoCAMode() {
+		w.Header().Set(models.AgentNoCAHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	certPEM := pTls.ActiveCACertPEM()
 	if len(certPEM) == 0 {
 		http.Error(w, "CA not ready", http.StatusServiceUnavailable)

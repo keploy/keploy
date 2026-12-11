@@ -4245,6 +4245,18 @@ func relaxPerfEventParanoid() error {
 	return err
 }
 
+// errAgentNoCARecord is returned by fetchAgentCA when the agent explicitly
+// signals (204 No Content + X-Keploy-No-CA: 1) that no-CA in-process TLS
+// recording is active and no MITM CA exists for this run.
+var errAgentNoCARecord = errors.New("agent is running in no-CA record mode")
+
+// shouldSkipClientCASetup reports whether the native client may skip
+// SetupCaCertEnv. Only true when the agent explicitly signalled no-CA record
+// mode AND the client is running in MODE_RECORD (never in replay/test mode).
+func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
+	return errors.Is(caErr, errAgentNoCARecord) && mode == models.MODE_RECORD
+}
+
 // fetchAgentCA retrieves the running agent's MITM CA public certificate over the
 // token-authenticated control-plane API. a.client already carries the bearer
 // token, so this inherits the same guard as every other control-plane call. The
@@ -4260,6 +4272,9 @@ func (a *AgentClient) fetchAgentCA(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("failed to request the agent CA: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNoContent && res.Header.Get(models.AgentNoCAHeader) == "1" {
+		return nil, errAgentNoCARecord
+	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 		return nil, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
@@ -4630,16 +4645,19 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
 		certPEM, caErr := a.fetchAgentCA(ctx)
-		if caErr != nil {
+		if shouldSkipClientCASetup(caErr, opts.Mode) {
+			a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
+		} else if caErr != nil {
 			utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
 				zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
 			return caErr
-		}
-		// TODO : Proxy or TLS should not be imported in the agent
-		// This is done because to set env variable for TLS
-		if err = ptls.SetupCaCertEnv(ctx, a.logger, certPEM); err != nil {
-			utils.LogError(a.logger, err, "failed to set TLS environment")
-			return err
+		} else {
+			// TODO : Proxy or TLS should not be imported in the agent
+			// This is done because to set env variable for TLS
+			if err = ptls.SetupCaCertEnv(ctx, a.logger, certPEM); err != nil {
+				utils.LogError(a.logger, err, "failed to set TLS environment")
+				return err
+			}
 		}
 	}
 

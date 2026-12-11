@@ -814,6 +814,10 @@ const (
 const (
 	AgentProxyPortHeader = "X-Keploy-Proxy-Port"
 	AgentDNSPortHeader   = "X-Keploy-DNS-Port"
+	// AgentNoCAHeader is returned with 204 No Content on GET /ca when the
+	// agent is recording TLS via an in-process no-CA capture tap (zero MITM
+	// CA generated or installed).
+	AgentNoCAHeader = "X-Keploy-No-CA"
 )
 
 // StoreMocksBeginReq opens a staged batched mock upload session on the agent.
