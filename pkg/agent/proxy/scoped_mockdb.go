@@ -95,6 +95,8 @@ type scopedMockDb struct {
 	lastScope string
 }
 
+var _ integrations.AbsentNamesMatcher = (*scopedMockDb)(nil)
+
 // workerView is what a scoped call may see, resolved for one read.
 type workerView struct {
 	allow    map[string]struct{}
@@ -550,6 +552,8 @@ var (
 	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
 	_ integrations.TestOwner               = (*scopedMockDb)(nil)
 	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
+	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
+	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -566,6 +570,33 @@ func (s *scopedMockDb) RecordServedAbsentExcused(m *models.Mock, keys []string) 
 	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
 		ap.RecordServedAbsentExcused(m, keys)
 	}
+}
+
+// AbsentVerdict forwards integrations.AbsentVerdictMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentVerdict(mk *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	return integrations.AbsentVerdictFor(s.MockMemDb, mk)
+}
+
+// HasAbsentNames forwards integrations.AbsentNamesMatcher through scopedMockDb.
+func (s *scopedMockDb) HasAbsentNames() bool {
+	if am, ok := s.MockMemDb.(integrations.AbsentNamesMatcher); ok {
+		return am.HasAbsentNames()
+	}
+	return false
+}
+
+// AbsentNameOK forwards integrations.AbsentNamesMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentNameOK(key string) bool {
+	if fn := integrations.AbsentNamesFor(s.MockMemDb); fn != nil {
+		return fn(key)
+	}
+	return false
+}
+
+// RecordExcusedAbsentHeaderNames forwards integrations.AbsentNamesMatcher
+// through scopedMockDb.
+func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []models.ExcusedAbsentHeader) {
+	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
 }
 
 // passThrough reports whether this view passes every read and consume

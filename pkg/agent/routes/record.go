@@ -47,6 +47,11 @@ type Agent struct {
 	// serves asks from; nil is the agent process's own (netnames.Default),
 	// the one its proxy reads.
 	netNames *netnames.Store
+	// warnedDroppedHeaders records header names already logged at Warn when
+	// dropped from /updatemockparams absent-header excusal rules so a version
+	// skew logs once per header name per agent run rather than once per test.
+	warnedDroppedMu      sync.Mutex
+	warnedDroppedHeaders map[string]struct{}
 }
 
 // agentReadyFilePath is the path MakeAgentReady writes on success. It
@@ -184,6 +189,7 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Get("/mockerrors", a.GetMockErrors)
 		r.Get("/ids", a.HandleIDs)
 		r.Get("/variables", a.HandleTestVariables)
+		r.Get("/excusedabsentheaders", a.HandleExcusedAbsentHeaders)
 		r.Post("/test-capture/begin", a.BeginTestErrorCapture)
 		r.Post("/test-window/close", a.CloseActiveTestWindow)
 		// Per-test scope API for `keploy mock record|replay` — a user's test

@@ -1367,6 +1367,13 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
+	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
+	// requestheader bucket. HTTP matchers suppress req_body_noise detection
+	// before consume when a header excusal was used; recordConsumeLocked also
+	// discards incoming ReqBodyNoise defensively if a caller sets this flag
+	// before consume.
+	ServedWithHeaderExcusal bool `json:"servedWithHeaderExcusal,omitempty"`
 	// LearnedAfterEnd says the parser that consumed the mock reported, after
 	// the test set's learn step ended (MockFilterParams.LearnEnded: a retry
 	// cycle, an out-of-order streaming pass), learning the copy exact serving

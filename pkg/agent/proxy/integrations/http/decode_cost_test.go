@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -484,6 +485,32 @@ func TestServedCallsBuildTheirRequestNoiseOncePerOptionsValue(t *testing.T) {
 	}
 }
 
+// prodCapMemDb wraps mockMemDb with the same optional absent-header
+// capabilities as production MockManager (AbsentPropagatedMatcher,
+// AbsentVerdictMatcher, AbsentNamesMatcher) when no list and no Rule 1 sets
+// are open — ensuring the 102-allocation budget holds on the real default path.
+type prodCapMemDb struct{ *mockMemDb }
+
+func (prodCapMemDb) AbsentOK(*models.Mock) func(string, string) bool {
+	return nil
+}
+
+func (prodCapMemDb) RecordServedAbsentExcused(*models.Mock, []string) {}
+
+func (prodCapMemDb) HasAbsentNames() bool {
+	return false
+}
+
+func (prodCapMemDb) AbsentNameOK(string) bool {
+	return false
+}
+
+func (prodCapMemDb) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
+
+func (prodCapMemDb) AbsentVerdict(*models.Mock) func(string, string) integrations.AbsentHeaderVerdict {
+	return nil
+}
+
 // servedCallCost serves a POST with a body of size bytes, recorded with an
 // answer of size bytes, over one kept-alive connection with debug off, and
 // returns what one call allocated: how many times (testing.AllocsPerRun) and
@@ -491,6 +518,10 @@ func TestServedCallsBuildTheirRequestNoiseOncePerOptionsValue(t *testing.T) {
 // is counted is the serving. The switch is pinned off, as the agent pins it
 // from its flag, so the count is the serving's and not an env read's per call.
 func servedCallCost(t *testing.T, size int) (allocs float64, bytesPerCall uint64) {
+	return servedCallCostWithWrap(t, size, nil)
+}
+
+func servedCallCostWithWrap(t *testing.T, size int, wrap func(*mockMemDb) integrations.MockMemDb) (allocs float64, bytesPerCall uint64) {
 	t.Helper()
 	provenswitch.Pin(false)
 	t.Cleanup(provenswitch.Unpin)
@@ -499,7 +530,11 @@ func servedCallCost(t *testing.T, size int) (allocs float64, bytesPerCall uint64
 	// One header: a served answer's headers come in its map's order.
 	resp := "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(size) + "\r\n\r\n" + body
 	h := &HTTP{Logger: zap.NewNop()}
-	db := serveHTTPMock(t, h, req, resp)
+	plain := serveHTTPMock(t, h, req, resp)
+	var db integrations.MockMemDb = plain
+	if wrap != nil {
+		db = wrap(plain)
+	}
 	app, proxy := tcpPair(t)
 	runDecode(t, proxy, func(ctx context.Context) error {
 		return h.decodeHTTP(ctx, []byte(req), proxy, nil, db, models.OutgoingOptions{})
@@ -549,10 +584,14 @@ func TestAServedCallBuildsNoDebugEntryWithDebugOff(t *testing.T) {
 	}
 	const largeBudget = 15 << 6 // KB a call with a 64 KB body and answer allocates: 15 times the body
 	small, _ := servedCallCost(t, 16)
+	smallProdCap, _ := servedCallCostWithWrap(t, 16, func(m *mockMemDb) integrations.MockMemDb { return prodCapMemDb{m} })
 	_, large := servedCallCost(t, 64<<10)
-	t.Logf("a 16 B call allocates %v times; a 64 KB call %d bytes (%.1f times its body)", small, large, float64(large)/(64<<10))
+	t.Logf("a 16 B call allocates %v times (%v with production absent-header capabilities); a 64 KB call %d bytes (%.1f times its body)", small, smallProdCap, large, float64(large)/(64<<10))
 	if small > smallBudget {
 		t.Errorf("a served call with a 16 B body and answer allocated %v times, budget %v (%s)", small, smallBudget, runtime.GOARCH)
+	}
+	if smallProdCap > smallBudget {
+		t.Errorf("a served call with production absent-header capabilities allocated %v times, budget %v (%s)", smallProdCap, smallBudget, runtime.GOARCH)
 	}
 	if large > largeBudget<<10 {
 		t.Errorf("a served call with a 64 KB body and answer allocated %d bytes (%.1f times the body), budget %d KB",

@@ -1396,6 +1396,15 @@ func (h *HTTP) matchGiantStrict(
 			}
 		}
 	}
+	if strict.absentNames != nil {
+		absentBucket := strict.effectiveAbsentBucket(ctx)
+		absentNames := strict.absentNameOK()
+		if absentNames != nil || !absentBucket.Empty() {
+			if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(picked), absentNames, absentBucket); len(exc) > 0 {
+				strict.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
+			}
+		}
+	}
 	if commit != nil {
 		commit()
 	}
@@ -1530,7 +1539,7 @@ func (h *HTTP) matchGiantLax(
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
-		recordServedAbsentExcusedForHTTP(mockDb, best, input.header, headerNoise, false)
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, best, input, headerNoise, false)
 		if commitCursor != nil {
 			commitCursor()
 		}
@@ -1720,12 +1729,15 @@ func (h *HTTP) matchGiantLax(
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
-			recordServedAbsentExcusedForHTTP(mockDb, corrBest, input.header, headerNoise, false)
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, corrBest, input, headerNoise, false)
 			noteServedAs(how, dynID, false)
 			return true, sv, nil, false, nil
 		}
 		if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
 			detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise) {
+				detected = nil
+			}
 			sv, claimed, cErr := h.claim(ctx, singleBodyBest, mockDb, detected, nil)
 			if cErr != nil {
 				return false, nil, nil, false, cErr
@@ -1733,7 +1745,7 @@ func (h *HTTP) matchGiantLax(
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
-			recordServedAbsentExcusedForHTTP(mockDb, singleBodyBest, input.header, headerNoise, false)
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise, false)
 			noteServedAs(how, dynID, false)
 			h.noteFieldsOnOneSide(how, singleBodyBest, callBody.get(), userBodyNoise)
 			return true, sv, nil, false, nil
@@ -1748,6 +1760,9 @@ func (h *HTTP) matchGiantLax(
 		}
 		if bestMatch != nil {
 			detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+				detected = nil
+			}
 			sv, claimed, cErr := h.claim(ctx, bestMatch, mockDb, detected, nil)
 			if cErr != nil {
 				return false, nil, nil, false, cErr
@@ -1755,7 +1770,7 @@ func (h *HTTP) matchGiantLax(
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
-			recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
 			noteServedAs(how, dynID, isClosestGuess)
 			if how != nil && how.answer == models.AnswerClosestBody {
 				how.fields = h.bodyFieldsDiffering(bestMatch, callBody.get(), userBodyNoise)
@@ -1994,7 +2009,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
-		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
 		// Advance the cursor only now the response is actually served, so a
 		// failed claim + retry does not skip a recorded response.
 		if commitCursor != nil {
@@ -2031,7 +2046,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
-		recordServedAbsentExcusedForHTTP(mockDb, bestC, input.header, headerNoise, false)
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestC, input, headerNoise, false)
 		noteServedAs(how, idVaried, false)
 		return true, served, nil, false, nil
 	}
@@ -2071,6 +2086,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				ce.Write(zap.String("mock name", bodyMatched[0].Name))
 			}
 			detected, _ := noiseEngine.Detect(bodyMatched[0], input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise) {
+				detected = nil
+			}
 			served, claimed, err := h.claim(ctx, bodyMatched[0], mockDb, detected, nil)
 			if err != nil {
 				return false, nil, nil, false, err
@@ -2078,7 +2096,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if !claimed {
 				return false, nil, nil, true, nil
 			}
-			recordServedAbsentExcusedForHTTP(mockDb, bodyMatched[0], input.header, headerNoise, false)
+			recordServedAbsentExcusedForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise, false)
 			// The one recording whose body keys the call's holds is
 			// another call's where a field only one of the two
 			// bodies holds is outside noise (noteFieldsOnOneSide).
@@ -2132,6 +2150,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			ce.Write(zap.String("mock name", bestMatch.Name))
 		}
 		detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+		if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+			detected = nil
+		}
 		served, claimed, err := h.claim(ctx, bestMatch, mockDb, detected, nil)
 		if err != nil {
 			return false, nil, nil, false, err
@@ -2139,7 +2160,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if !claimed {
 			return false, nil, nil, true, nil
 		}
-		recordServedAbsentExcusedForHTTP(mockDb, bestMatch, input.header, headerNoise, false)
+		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
 		// The closest of several recordings, none of which is the
 		// call's outside noise (sameCall), is a guess between calls: it is
 		// another call's recording, and the report names the body
@@ -3366,15 +3387,33 @@ func urlSegmentTypeClass(s string) string {
 	return ""
 }
 
+func liveHost(input *req) string {
+	if input == nil {
+		return ""
+	}
+	h := ""
+	if input.header != nil {
+		h = input.header.Get("Host")
+	}
+	if h == "" && input.url != nil {
+		h = input.url.Host
+	}
+	return strings.ToLower(strings.TrimSpace(h))
+}
+
 // relaxed header key matcher (presence-only). absentOK, when non-nil, may
 // excuse a recorded header key absent from actual when its recorded value
 // matches the open test's incoming value.
 func (h *HTTP) HeadersContainKeys(expected map[string]string, actual http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool) bool {
-	ok, _ := h.headersContainKeysCtx(context.Background(), expected, actual, headerNoise, nil, absentOK)
+	ok, _ := h.headersContainKeysWithAbsentCtx(context.Background(), expected, actual, headerNoise, nil, adaptAbsentOK(absentOK), nil, models.RequestHeaderAbsentNoise{}, "")
 	return ok
 }
 
 func (h *HTTP) headersContainKeysCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentOK func(key, recVal string) bool) (bool, []envrewrite.HeaderExcusal) {
+	return h.headersContainKeysWithAbsentCtx(ctx, expected, actual, headerNoise, mockMeta, adaptAbsentOK(absentOK), nil, models.RequestHeaderAbsentNoise{}, "")
+}
+
+func (h *HTTP) headersContainKeysWithAbsentCtx(ctx context.Context, expected map[string]string, actual http.Header, headerNoise map[string][]string, mockMeta map[string]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise, host string) (bool, []envrewrite.HeaderExcusal) {
 	shouldIgnore := func(k string) bool {
 		lk := strings.ToLower(k)
 		// Ignore keploy headers
@@ -3407,12 +3446,24 @@ func (h *HTTP) headersContainKeysCtx(ctx context.Context, expected map[string]st
 		}
 		lk := strings.ToLower(k)
 		if _, ok := actualKeys[lk]; !ok {
-			if absentOK != nil && absentOK(lk, recVal) {
+			verdict := integrations.AbsentVerdictNotGoverned
+			if absentVerdict != nil {
+				verdict = absentVerdict(lk, recVal)
+			}
+			if verdict == integrations.AbsentVerdictExcused {
 				continue
 			}
 			if ex, excused := envrewrite.MatchOutgoingHeader(ctx, k, recVal, "", true, false, mockMeta); excused {
 				excusals = append(excusals, ex)
 				continue
+			}
+			// Rule 1/2/3 refusals are final: a header marked by Rule 1's stamp
+			// or recognised by envrewrite must never be excused by the per-test
+			// list or the requestheader bucket.
+			if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(ctx, k, recVal, mockMeta) {
+				if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, host) {
+					continue
+				}
 			}
 			return false, nil
 		}
@@ -3420,21 +3471,109 @@ func (h *HTTP) headersContainKeysCtx(ctx context.Context, expected map[string]st
 	return true, excusals
 }
 
-// recordServedAbsentExcusedForHTTP records the absent recorded headers that
-// were actually excused for the single winning mock that was claimed and served.
-func recordServedAbsentExcusedForHTTP(mockDb integrations.MockMemDb, mock *models.Mock, live http.Header, headerNoise map[string][]string, strict bool) {
-	ap, ok := mockDb.(integrations.AbsentPropagatedMatcher)
-	if !ok || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+// hasExcusedAbsentHeaderNamesForHTTP reports whether serving mock for input
+// relies on any per-test ExcusedAbsentHeaderNames entry or requestheader bucket
+// entry (so callers skip req_body_noise detection on that serve).
+func hasExcusedAbsentHeaderNamesForHTTP(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock, input *req, headerNoise map[string][]string) bool {
+	if mock == nil || input == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return false
+	}
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	if absentNames == nil && absentBucket.Empty() {
+		return false
+	}
+	absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+	return len(excusedAbsentHeaderNamesForHTTP(ctx, mock, input.header, liveHost(input), headerNoise, absentVerdict, absentNames, absentBucket)) > 0
+}
+
+// recordServedAbsentExcusedForHTTP records both Rule 1 absent agent-header
+// excusals and per-test-list / requestheader-bucket excusals for the single
+// winning mock that was claimed and served.
+func recordServedAbsentExcusedForHTTP(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock, input *req, headerNoise map[string][]string, strict bool) {
+	if mock == nil || input == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
 		return
 	}
-	absentOK := ap.AbsentOK(mock)
-	if absentOK == nil {
-		return
+	if ap, ok := mockDb.(integrations.AbsentPropagatedMatcher); ok {
+		if absentOK := ap.AbsentOK(mock); absentOK != nil {
+			if keys := excusedAbsentHeadersForHTTP(mock, input.header, headerNoise, absentOK, strict); len(keys) > 0 {
+				ap.RecordServedAbsentExcused(mock, keys)
+			}
+		}
 	}
-	keys := excusedAbsentHeadersForHTTP(mock, live, headerNoise, absentOK, strict)
-	if len(keys) > 0 {
-		ap.RecordServedAbsentExcused(mock, keys)
+	if am, ok := mockDb.(integrations.AbsentNamesMatcher); ok {
+		absentBucket := absentHeaderBucketFrom(ctx)
+		var absentNames func(string) bool
+		if am.HasAbsentNames() {
+			absentNames = am.AbsentNameOK
+		}
+		if absentNames != nil || !absentBucket.Empty() {
+			absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
+			if exc := excusedAbsentHeaderNamesForHTTP(ctx, mock, input.header, liveHost(input), headerNoise, absentVerdict, absentNames, absentBucket); len(exc) > 0 {
+				am.RecordExcusedAbsentHeaderNames(mock, exc)
+			}
+		}
 	}
+}
+
+func excusedAbsentHeaderNamesForHTTP(ctx context.Context, mock *models.Mock, live http.Header, host string, headerNoise map[string][]string, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise) []models.ExcusedAbsentHeader {
+	if (absentNames == nil && absentBucket.Empty()) || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var out []models.ExcusedAbsentHeader
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if strings.HasPrefix(lk, "keploy") {
+			continue
+		}
+		if headerNoise != nil {
+			if _, exists := headerNoise[lk]; exists {
+				continue
+			}
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		rv := mock.Spec.HTTPReq.Header[k]
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, rv)
+		}
+		if verdict == integrations.AbsentVerdictExcused || verdict == integrations.AbsentVerdictRefused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, rv, "", true, false, mock.Spec.Metadata); excused {
+			continue
+		}
+		if envrewrite.RecognizesOutgoingHeader(ctx, k, rv, mock.Spec.Metadata) {
+			continue
+		}
+		if absentNames != nil && absentNames(lk) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceList,
+				Host:   host,
+			})
+			continue
+		}
+		if absentBucket.Excuses(lk, host) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceBucket,
+				Host:   host,
+			})
+		}
+	}
+	return out
 }
 
 func excusedAbsentHeadersForHTTP(mock *models.Mock, live http.Header, headerNoise map[string][]string, absentOK func(key, recVal string) bool, strict bool) []string {
@@ -3699,10 +3838,10 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
 
-	var absentMatcher integrations.AbsentPropagatedMatcher
-	if db := storeOf(ctx); db != nil {
-		absentMatcher, _ = db.(integrations.AbsentPropagatedMatcher)
-	}
+	db := storeOf(ctx)
+	absentNames := integrations.AbsentNamesFor(db)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	host := liveHost(input)
 
 	// Method and path are checked first. Each check below is a filter of its
 	// own, so their order changes no result, only which check a debug line
@@ -3782,11 +3921,8 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Header key match (presence-only; extra request headers allowed)
-		var absentOK func(key, recVal string) bool
-		if absentMatcher != nil {
-			absentOK = absentMatcher.AbsentOK(mock)
-		}
-		if ok, _ := h.headersContainKeysCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentOK); !ok {
+		absentVerdict := integrations.AbsentVerdictFor(db, mock)
+		if ok, _ := h.headersContainKeysWithAbsentCtx(ctx, mock.Spec.HTTPReq.Header, input.header, headerNoise, mock.Spec.Metadata, absentVerdict, absentNames, absentBucket, host); !ok {
 			if ce := h.Logger.Check(zap.DebugLevel, "headers missing required keys for mock name"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name),
 					zap.Strings("expected header keys", headerNames(mock.Spec.HTTPReq.Header)),
@@ -5048,17 +5184,29 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		recordedQuery = mockQuery
 	}
 	fieldDiffs = append(fieldDiffs, mismatch.QueryParamDiffs(recordedQuery, diffReq.URL.Query())...)
-	absentOK := integrations.AbsentOKFor(mockDb, closestMock)
+	absentVerdict := integrations.AbsentVerdictFor(mockDb, closestMock)
+	absentNames := integrations.AbsentNamesFor(mockDb)
+	absentBucket := absentHeaderBucketFrom(ctx)
 	for _, d := range mismatch.HeaderKeyDiffs(mockReq.Header, diffReq.Header, headerNoise) {
 		if name, ok := strings.CutPrefix(d.Path, "header."); ok {
 			switch d.Kind {
 			case models.DiffKindMissingInLive:
 				if recVal, ok := mockReq.Header[name]; ok {
-					if absentOK != nil && absentOK(strings.ToLower(name), recVal) {
+					lk := strings.ToLower(name)
+					verdict := integrations.AbsentVerdictNotGoverned
+					if absentVerdict != nil {
+						verdict = absentVerdict(lk, recVal)
+					}
+					if verdict == integrations.AbsentVerdictExcused {
 						continue
 					}
 					if _, excused := envrewrite.MatchOutgoingHeader(ctx, name, recVal, "", true, false, closestMock.Spec.Metadata); excused {
 						continue
+					}
+					if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(ctx, name, recVal, closestMock.Spec.Metadata) {
+						if (absentNames != nil && absentNames(lk)) || absentBucket.Excuses(lk, dest) {
+							continue
+						}
 					}
 				}
 			case models.DiffKindMissingInMock:
