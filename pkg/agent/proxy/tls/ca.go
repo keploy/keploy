@@ -416,7 +416,7 @@ func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM 
 	// SSL_CERT_FILE and SSL_CERT_DIR, the system bundle, or the Mozilla roots
 	// built into keploy) plus keploy's CA, as in docker and k8s. Node adds
 	// NODE_EXTRA_CA_CERTS to its own roots, so it gets keploy's CA alone.
-	systemBundle, _ := loadSystemCABundleFn(logger)
+	systemBundle := loadSystemCABundleFn(logger).pem
 	bundlePath, err := run.write(runBundleFile, mergeCABundle(systemBundle, certPEM))
 	if err != nil {
 		_ = run.remove()
@@ -490,7 +490,8 @@ var (
 // setupJavaTrustStoreEnvAt builds the merged Java truststore at jksPath and
 // points JAVA_TOOL_OPTIONS at it without modifying any JDK's cacerts.
 func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string) error {
-	systemBundle, srcPath := loadSystemCABundleFn(logger)
+	b := loadSystemCABundleFn(logger)
+	systemBundle, srcPath := b.pem, b.source
 	merged := mergeCABundle(systemBundle, certPEM)
 
 	mergedPEM, err := os.CreateTemp("", "keploy-java-cas-*.pem")
@@ -666,9 +667,9 @@ func defaultBundlePaths(goos string) []string {
 }
 
 // loadSystemCABundleFn is an indirection seam for tests — production code uses
-// the default loadSystemCABundle implementation. Tests replace this with a
-// stub that reads from a tempdir-backed search list.
-var loadSystemCABundleFn = loadSystemCABundle
+// loadSystemCABundleFull. Tests replace this with a stub that returns a
+// synthetic caBundle.
+var loadSystemCABundleFn = loadSystemCABundleFull
 
 // The environment variables through which an operator names the trust store,
 // read as Go's crypto/x509 reads them on Linux: SSL_CERT_FILE is one PEM bundle
@@ -802,11 +803,16 @@ const corporateCAHint = "to trust a corporate CA as well, mount a PEM bundle hol
 // which is what made every public-endpoint HTTPS call fail
 // CERTIFICATE_VERIFY_FAILED in keploy/k8s-proxy#375.
 func loadSystemCABundle(logger *zap.Logger) ([]byte, string) {
+	b := loadSystemCABundleFn(logger)
+	return b.pem, b.source
+}
+
+func loadSystemCABundleFull(logger *zap.Logger) caBundle {
 	env := operatorCertEnv()
 	if env.dir == "" && len(systemCABundleSearchDirs) > 0 {
 		env.dir, env.defaultDir = strings.Join(systemCABundleSearchDirs, string(filepath.ListSeparator)), true
 	}
-	return loadCABundle(logger, env, systemCABundleSearchPaths, embeddedFallbackRoots)
+	return buildTrustBundle(logger, env, systemCABundleSearchPaths, embeddedFallbackRoots, winStoreSnapshotFn(logger))
 }
 
 // loadSystemCABundleFromPaths is the disk-only path used by tests: no
@@ -816,11 +822,25 @@ func loadSystemCABundleFromPaths(logger *zap.Logger, paths []string) ([]byte, st
 	return loadCABundle(logger, certEnv{}, paths, nil)
 }
 
-// loadCABundle is the testable core of loadSystemCABundle. fallback may be nil
-// to disable the embedded roots (the disk-only tests).
+// loadCABundle is the testable core of loadSystemCABundle for the non-Windows
+// disk-and-fallback path. fallback may be nil to disable the embedded roots
+// (the disk-only tests).
 func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []byte) ([]byte, string) {
+	b := buildTrustBundle(logger, env, paths, fallback, winStoreSnapshot{})
+	return b.pem, b.source
+}
+
+// buildTrustBundle is the single platform-neutral core of loadSystemCABundle.
+// When snap.enabled is true (Windows production and cross-platform Windows
+// snapshot tests) and SSL_CERT_FILE did not supply a bundle, it unconditionally
+// evaluates (NSS \ D) U W with Mozilla root provenance recorded in nssKept.
+// When snap.enabled is false (Linux/macOS production) or SSL_CERT_FILE supplied
+// the bundle, nssKept stays nil so Linux/macOS keep their existing path
+// unchanged.
+func buildTrustBundle(logger *zap.Logger, env certEnv, paths []string, fallback []byte, snap winStoreSnapshot) caBundle {
 	var bundle []byte
 	var sources []string
+	var nssKept map[[32]byte]bool
 
 	if env.file != "" {
 		data, err := readCertBundleFile(env.file)
@@ -839,12 +859,22 @@ func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []by
 				zap.String("next_step", "point SSL_CERT_FILE at a readable PEM bundle where keploy runs (for docker or k8s, mount it into the keploy agent container), or unset it to use the system bundle or keploy's built-in Mozilla roots"))
 		}
 	}
-	if bundle == nil {
+	if bundle == nil && snap.enabled {
+		wb := buildWindowsTrustBundle(logger, fallback, snap)
+		if len(wb.pem) > 0 {
+			bundle = wb.pem
+			nssKept = wb.nssKept
+			if wb.source != "" {
+				sources = append(sources, wb.source)
+			}
+		}
+	}
+	if bundle == nil && !snap.enabled {
 		if data, p := firstCertBundle(paths); data != nil {
 			bundle, sources = data, append(sources, p)
 		}
 	}
-	if bundle == nil && len(fallback) > 0 {
+	if bundle == nil && !snap.enabled && len(fallback) > 0 {
 		bundle, sources = fallback, append(sources, systemCABundleSourceEmbedded)
 		logger.Debug("no CA bundle file found; the app's trust bundle uses the Mozilla root list built into keploy",
 			zap.Strings("searched_paths", paths),
@@ -870,13 +900,13 @@ func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []by
 	}
 
 	if len(bundle) > 0 {
-		return bundle, strings.Join(sources, ",")
+		return caBundle{pem: bundle, source: strings.Join(sources, ","), nssKept: nssKept}
 	}
 	// Reachable only with a nil fallback (the disk-only tests): production
 	// always passes embeddedFallbackRoots, which is never empty.
 	logger.Warn("no CA bundle found and no embedded fallback configured — the merged bundle will contain only the Keploy MITM CA, which is NOT a valid trust store for public endpoints",
 		zap.Strings("searched_paths", paths))
-	return nil, ""
+	return caBundle{}
 }
 
 // firstCertBundle returns the certificates (readCertBundleFile) of the first
@@ -1073,7 +1103,8 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	// Load the trust roots the apps need besides keploy's CA: the operator's
 	// SSL_CERT_FILE / SSL_CERT_DIR, the OS bundle, or — on an image that ships
 	// none — the Mozilla roots built into keploy.
-	systemBundle, sourcePath := loadSystemCABundleFn(logger)
+	b := loadSystemCABundleFn(logger)
+	systemBundle, sourcePath := b.pem, b.source
 
 	// Build the merged PEM bundle that goes into <exportPath>/ca.crt.
 	//
