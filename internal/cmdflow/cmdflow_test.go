@@ -40,7 +40,9 @@ var keploy = Rules{
 		// What keploy parses out of a docker or compose command, which its
 		// lines name: none is a credential.
 		"pkg/platform/engine.Detect":                 "the container engine a command runs (docker, podman)",
+		"pkg/platform/engine.ExecInvocation#0":       "the container engine a command runs",
 		"pkg/platform/engine.Invocation#0":           "the container engine a command runs",
+		"pkg/platform/engine.RunsInContainer#0":      "the container engine a command runs",
 		"pkg/platform/docker.ParseDockerCmd#0":       "the container a docker command names (--name)",
 		"pkg/platform/docker.ParseDockerCmd#1":       "the network a docker command names (--network)",
 		"pkg/platform/http.runFlagsOf#2":             "the networks a docker command names (--network)",
