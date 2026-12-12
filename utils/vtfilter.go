@@ -29,6 +29,7 @@ const (
 	maxVTExpandBudget     = 4096
 	maxVTPendingBlanks    = 64
 	maxVTPendingSpaces    = maxVTExpandedSpaces
+	maxVTPendingSGR       = 256
 	clearScreenBlankFill  = 16
 	clearScreenMaxRow     = 32
 )
@@ -51,30 +52,40 @@ const (
 //
 // When keepSGR is true (an interactive TTY console with ANSI enabled), safe
 // SGR colour/style sequences (CSI ... m validated by readSafeSGR) are
-// preserved and an open SGR attribute is automatically closed with "\x1b[0m"
-// before '\n' and on Flush so child colours cannot bleed into Keploy's own
-// terminal lines. Destructive control sequences (screen clear, hide/show
-// cursor, OSC title/hyperlinks, DCS/SOS/PM/APC, DSR, SGR 11/12/58, oversized
-// parameter lists) are stripped, while ConPTY cursor layout moves (CUP/HVP,
-// CUF, CHA, CUD/CNL, CUU/CPL, VPA) are translated into bounded newlines and
-// spaces using a virtual cursor so blank lines, wide space runs, and live
-// status redraws (docker compose, jest, .NET, Gradle) never glue lines.
-// Same-row left cursor moves start a new line with bounded spacing rather than
-// reprinting prior line bytes so partial redraws can never synthesize secret
-// fragments or split UTF-8 runes.
+// preserved unless stripSGRWhenCutting is set and an active redactor cuts
+// child output (keployLog.CutsChildOutput() == true), in which case SGR is
+// stripped before ChildOutputWriter so SGR escapes inside a secret cannot
+// bypass redaction. When SGR is preserved, an opening SGR emitted immediately
+// before a line break (e.g. ASP.NET Core SimpleConsoleFormatter under ConPTY)
+// is deferred until the next content byte so it colours the next line instead
+// of being immediately reset, while any open SGR that already coloured text on
+// the current line is automatically closed with "\x1b[0m" before '\n' and on
+// Flush so child colours cannot bleed into Keploy's own terminal lines.
+// Destructive control sequences (screen clear, hide/show cursor, OSC
+// title/hyperlinks, DCS/SOS/PM/APC, DSR, SGR 11/12/58, oversized parameter
+// lists) are stripped, while ConPTY cursor layout moves (CUP/HVP, CUF, CHA,
+// CUD/CNL, CUU/CPL, VPA) are translated into bounded newlines and spaces using
+// a virtual cursor so blank lines, wide space runs, and live status redraws
+// (docker compose, jest, .NET, Gradle) never glue lines. Same-row left cursor
+// moves start a new line with bounded spacing rather than reprinting prior
+// line bytes so partial redraws can never synthesize secret fragments or split
+// UTF-8 runes.
 //
 // When keepSGR is false (pipe, CI log, redirected stdout, --disable-ansi, or
 // persisted tee sink), every VT escape sequence including SGR is stripped,
-// trailing space padding before line endings is trimmed, and clear-screen
-// empty-row padding is dropped so downstream readers and persisted logs see
-// clean plain text.
+// clear-screen trailing space padding and empty-row fills are dropped, and
+// normal non-clear prompt spaces stream immediately so downstream readers and
+// persisted logs see clean plain text.
 type vtFilterWriter struct {
-	mu                  sync.Mutex
-	dst                 io.Writer
-	keepSGR             bool
+	mu      sync.Mutex
+	dst     io.Writer
+	keepSGR bool
+	// stripSGRWhenCutting suppresses SGR emission while keployLog.CutsChildOutput()
+	// is true so SGR sequences inside a secret cannot hide it from redaction.
 	stripSGRWhenCutting bool
 	state               vtState
 	sgrActive           bool
+	pendingSGR          []byte
 	row                 int
 	col                 int
 	hasOutput           bool
@@ -151,6 +162,7 @@ func (f *vtFilterWriter) Flush() error {
 		}
 	}
 	f.pendingSpaces = 0
+	f.pendingSGR = f.pendingSGR[:0]
 	if f.keepSGR && f.sgrActive {
 		f.sgrActive = false
 		f.out = append(f.out, "\x1b[0m"...)
@@ -188,6 +200,19 @@ func (f *vtFilterWriter) flushPendingBlanksForContent() {
 	}
 }
 
+func (f *vtFilterWriter) flushPendingSGR() {
+	if len(f.pendingSGR) == 0 {
+		return
+	}
+	if f.stripSGRWhenCutting && keployLog.CutsChildOutput() {
+		f.pendingSGR = f.pendingSGR[:0]
+		return
+	}
+	f.out = append(f.out, f.pendingSGR...)
+	f.pendingSGR = f.pendingSGR[:0]
+	f.sgrActive = true
+}
+
 func (f *vtFilterWriter) flushPendingForContent() {
 	f.flushPendingBlanksForContent()
 	if f.pendingSpaces > 0 {
@@ -196,6 +221,7 @@ func (f *vtFilterWriter) flushPendingForContent() {
 		}
 		f.pendingSpaces = 0
 	}
+	f.flushPendingSGR()
 }
 
 func (f *vtFilterWriter) bufferNonConsoleSpaces(n int) {
@@ -277,6 +303,7 @@ func (f *vtFilterWriter) emitSpaces(n int) {
 		f.hasOutput = true
 		return
 	}
+	f.flushPendingSGR()
 	for i := 0; i < n; i++ {
 		f.out = append(f.out, ' ')
 	}
@@ -302,12 +329,13 @@ func (f *vtFilterWriter) emitGroundByte(b byte) {
 		f.out = append(f.out, '\r')
 		f.col = 1
 	case ' ':
-		if !f.keepSGR {
+		if !f.keepSGR && f.afterClear {
 			f.bufferNonConsoleSpaces(1)
 			f.col++
 			f.hasOutput = true
 			return
 		}
+		f.flushPendingForContent()
 		f.out = append(f.out, ' ')
 		f.col++
 		f.hasOutput = true
@@ -390,8 +418,31 @@ func (f *vtFilterWriter) handleCSI(final byte) {
 		return
 	}
 	if final == 'm' {
-		if f.keepSGR && (!f.stripSGRWhenCutting || !keployLog.CutsChildOutput()) {
-			if leaves, alike := readSafeSGR(f.csiBuf, f.sgrActive); alike {
+		if f.stripSGRWhenCutting && keployLog.CutsChildOutput() {
+			f.pendingSGR = f.pendingSGR[:0]
+			return
+		}
+		if f.keepSGR {
+			curOn := f.sgrActive || len(f.pendingSGR) > 0
+			if leaves, alike := readSafeSGR(f.csiBuf, curOn); alike {
+				seqLen := len(f.csiBuf) + 3
+				if !f.sgrActive && leaves {
+					if len(f.pendingSGR)+seqLen <= maxVTPendingSGR {
+						f.pendingSGR = append(f.pendingSGR, 0x1b, '[')
+						f.pendingSGR = append(f.pendingSGR, f.csiBuf...)
+						f.pendingSGR = append(f.pendingSGR, 'm')
+						return
+					}
+					f.flushPendingSGR()
+					f.out = append(f.out, 0x1b, '[')
+					f.out = append(f.out, f.csiBuf...)
+					f.out = append(f.out, 'm')
+					f.sgrActive = true
+					return
+				}
+				if len(f.pendingSGR) > 0 {
+					f.flushPendingSGR()
+				}
 				f.out = append(f.out, 0x1b, '[')
 				f.out = append(f.out, f.csiBuf...)
 				f.out = append(f.out, 'm')
