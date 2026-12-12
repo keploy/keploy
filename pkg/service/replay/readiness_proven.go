@@ -1243,6 +1243,16 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 	return ready, why
 }
 
+// appReadyTimed waits for the set's application like appReady, adding the
+// time spent waiting to waited. The wait (--delay, or the health URL poll) is
+// the user's, not test execution, and is left out of the time the run reports.
+func (r *Replayer) appReadyTimed(ctx context.Context, testCases []*models.TestCase, testSetID string, started, warm bool, waited *time.Duration) (bool, string) {
+	began := time.Now()
+	ready, why := r.appReady(ctx, testCases, testSetID, started, warm)
+	*waited += time.Since(began)
+	return ready, why
+}
+
 // markReadiness reads, under the proven switch, the agent's count of the
 // listens it was told before keploy starts a set's application anew: that
 // set's readiness looks only at those after (provenReadiness.since). An agent
