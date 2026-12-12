@@ -962,7 +962,9 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 
 	// 4. Plain read since server-test begin (fromTestBegin()): read after
 	// TestFrom and before the call's narrow window, with different waits in
-	// rec and F so no call-window offset intersects.
+	// rec and F so no call-window offset intersects. Strict times learn it
+	// directly as a plain clock read (matching CheckClockRead and ClassifyIn);
+	// the time default additionally attaches its form.
 	rSFrom, rSTo := rBase.Add(5*time.Second), rBase.Add(5*time.Second+50*time.Millisecond)
 	fSFrom, fSTo := fBase.Add(5*time.Second), fBase.Add(5*time.Second+50*time.Millisecond)
 	wServer := (&Window{
@@ -971,7 +973,16 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	}).ComparesOffsets()
 	inServer := iCall("body.createdAt", Number, iEpochMs(rBase.Add(200*time.Millisecond)), iEpochMs(fBase.Add(900*time.Millisecond)), rSTo, fSTo, wServer, nil, nil)
 	inServer.Drifts.clientTests = false
-	tStrictThenDefault(t, "plain read since server-test begin", inServer, RefusalNoClockRead, true, "number 9999999999999")
+	if ds := Decide(inServer); len(ds) != 1 || ds[0].Outcome != OutcomeClock || ds[0].Clock == nil || !ds[0].Clock.Plain() || ds[0].Clock.Form != "" {
+		t.Fatalf("plain read since server-test begin, strict times: %s; want plain OutcomeClock with no form", oDescribe(ds))
+	}
+	inServerForm := inServer
+	inServerForm.TimeForm = true
+	if ds := Decide(inServerForm); len(ds) != 1 || ds[0].Outcome != OutcomeClock || ds[0].Clock == nil || ds[0].Clock.Form != "number 9999999999999" {
+		t.Fatalf("plain read since server-test begin, time default: %s; want OutcomeClock with form number 9999999999999", oDescribe(ds))
+	} else if ok, why := CheckClockReadForm("body.createdAt", *ds[0].Clock, Leaf{Path: "body.createdAt", Type: Number, Value: iEpochMs(fBase.Add(time.Hour))}, Span{}, false, true); !ok {
+		t.Fatalf("plain read since server-test begin, replay by form: refused (%s)", why)
+	}
 
 	// 5. Negative guards: ALL must stay RefusalNoClockRead under TimeForm: true.
 	// 5a. len(hs) > 0 with 4+ earlier places past maxLinePlaces.
