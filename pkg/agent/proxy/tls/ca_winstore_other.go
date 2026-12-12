@@ -2,6 +2,8 @@
 
 package tls
 
+import "go.uber.org/zap"
+
 // tokenElevated: only Windows tokens are read; rows swap it (tokenElevatedFn).
 func tokenElevated() bool { return false }
 
@@ -12,3 +14,14 @@ func rootStoreCerts(winRootStore) ([][]byte, error) { return nil, errNoWindowsSt
 
 // rootStoreDelete: the same, for a removal (rootStoreDeleteFn).
 func rootStoreDelete(winRootStore, []byte) (bool, error) { return false, errNoWindowsStore }
+
+// readWindowsStoreSnapshot returns a disabled snapshot off Windows so
+// buildTrustBundle runs the Unix disk-bundle and embedded-fallback path
+// unchanged.
+func readWindowsStoreSnapshot(*zap.Logger) winStoreSnapshot { return winStoreSnapshot{} }
+
+// resetWinStoreCacheForTest resets the one-per-process summary log gate in
+// tests.
+func resetWinStoreCacheForTest() {
+	winStoreSummaryLogged.Store(false)
+}

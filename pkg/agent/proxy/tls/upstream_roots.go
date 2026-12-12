@@ -2,6 +2,7 @@ package tls
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -231,7 +232,41 @@ func systemOrEmbeddedRootPool(logger *zap.Logger) (*x509.CertPool, string) {
 // as the loader puts the embedded ones, or as the whole bundle — they keep
 // their NSS constraints.
 func trustBundlePool(logger *zap.Logger, source string) (*x509.CertPool, string) {
-	bundle, _ := loadSystemCABundleFn(logger)
+	b := loadSystemCABundleFn(logger)
+	if b.nssKept != nil {
+		constrained := make(map[[32]byte]func([]*x509.Certificate) error)
+		for root := range nssRoots() {
+			if root.Constraint != nil {
+				constrained[sha256.Sum256(root.Certificate)] = root.Constraint
+			}
+		}
+		pool := x509.NewCertPool()
+		added := 0
+		forEachPEMCertificate(b.pem, func(der []byte) {
+			cert, err := x509.ParseCertificate(der)
+			if err != nil {
+				return
+			}
+			sum := sha256.Sum256(der)
+			if b.nssKept[sum] {
+				if constraint := constrained[sum]; constraint != nil {
+					pool.AddCertWithConstraint(cert, constraint)
+					added++
+					return
+				}
+			}
+			pool.AddCert(cert)
+			added++
+		})
+		if added > 0 {
+			return pool, source
+		}
+		logger.Error("no usable trust anchors for upstream TLS verification",
+			zap.String("next_step", "mount a PEM CA bundle into the keploy agent and set SSL_CERT_FILE to it, or set record.upstreamTls.caCert to a PEM bundle readable by the agent"))
+		return pool, upstreamRootSourceEmpty
+	}
+
+	bundle := b.pem
 	if embedded, ok := embeddedRootsPool(bundle); ok {
 		return embedded, source
 	}
