@@ -110,6 +110,62 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The pinned zig (zig cc, with musl) the linux binaries link with,
+      # cached on its pin before private parsers are fetched so ziglang.org is
+      # asked once per version and no post-job cache save runs after private
+      # code enters the workspace.
+      - name: Restore zig cache
+        id: zig_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
+
+      - name: Stage zig
+        run: |
+          sh .github/scripts/linux/zig-toolchain.sh "$GITHUB_WORKSPACE/.zig"
+          echo "KEPLOY_ZIG=$GITHUB_WORKSPACE/.zig/zig/zig" >> "$GITHUB_ENV"
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
+
+      - name: Verify zig cache contains only zig toolchain
+        id: verify_zig_cache
+        if: ${{ steps.zig_cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          zigdir="$(realpath -m "$GITHUB_WORKSPACE/.zig")"
+          if [ ! -d "$zigdir/zig" ] || [ ! -x "$zigdir/zig/zig" ]; then
+            echo "::error::missing $zigdir/zig/zig"
+            exit 1
+          fi
+          extra="$(find "$zigdir" -mindepth 1 -maxdepth 1 ! -name zig)"
+          if [ -n "$extra" ]; then
+            echo "::error::unexpected entries in $zigdir; refusing to save zig cache:"
+            printf '%s\n' "$extra"
+            exit 1
+          fi
+          found="$(find "$zigdir" -ipath '*keploy/integrations*')"
+          if [ -n "$found" ]; then
+            echo "::error::private keploy/integrations path found in $zigdir; refusing to save zig cache"
+            exit 1
+          fi
+          rc=0
+          content_hits="$(LC_ALL=C grep -r -a -i -l -E 'keploy[/:]integrations' "$zigdir")" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::private keploy/integrations content found in $zigdir; refusing to save zig cache:"
+            printf '%s\n' "$content_hits" | head -n 20
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "::error::failed to scan $zigdir content (grep exit $rc); refusing to save zig cache"
+            exit 1
+          fi
+
+      - name: Save zig cache
+        if: ${{ steps.zig_cache.outputs.cache-hit != 'true' && steps.verify_zig_cache.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
+
       - name: Add Private Parsers
         uses: ./.github/actions/setup-private-parsers
         with:
@@ -121,20 +177,6 @@ jobs:
       - name: Resolve release version
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      # The pinned zig (zig cc, with musl) the linux binaries link with,
-      # cached on its pin so ziglang.org is asked once per version.
-      - name: Cache zig
-        uses: actions/cache@v4
-        with:
-          path: .zig
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
-
-      - name: Stage zig
-        run: |
-          sh .github/scripts/linux/zig-toolchain.sh "$GITHUB_WORKSPACE/.zig"
-          echo "KEPLOY_ZIG=$GITHUB_WORKSPACE/.zig/zig/zig" >> "$GITHUB_ENV"
-          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
 
       - name: Build keploy (public binary)
         # cgo for pg_query_go / libpg_query, linked FULLY STATIC against
