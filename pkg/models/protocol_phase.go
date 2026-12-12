@@ -1,5 +1,13 @@
 package models
 
+// IsGenericPerTest reports whether the Generic recorder marked m as a
+// per-test exchange. It identifies test ownership for protocol-phase
+// classification and pruning, independently of DeriveLifetime's serving tier.
+func IsGenericPerTest(m *Mock) bool {
+	return m != nil && m.Kind == GENERIC &&
+		m.Spec.Metadata[MetadataLifetimeKey] == MetadataLifetimePerTest
+}
+
 // IsProtocolPhase reports whether a mock is protocol-phase rather than
 // data-plane, by what was recorded and not by DeriveLifetime's tier:
 //
@@ -48,8 +56,9 @@ func (m *Mock) IsProtocolPhase() bool {
 	// (generic.preambleHold). Its type tag stays "config", and
 	// serving does not read the statement (DeriveLifetime keeps every Generic
 	// mock session, as before the recorder made it), so a per-test exchange is
-	// a test mock here only: owned, and judged, under the proven switch.
-	if m.Kind == GENERIC && m.Spec.Metadata[MetadataLifetimeKey] == MetadataLifetimePerTest {
+	// a test mock for ownership and pruning. Under the proven switch it must
+	// be consumed by its owning test.
+	if IsGenericPerTest(m) {
 		return false
 	}
 	switch m.Spec.Metadata["type"] {
