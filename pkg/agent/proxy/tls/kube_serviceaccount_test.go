@@ -318,7 +318,7 @@ func TestSetupSharedVolume_ExportsKubeServiceAccount(t *testing.T) {
 	isolateCertEnv(t)
 	orig := loadSystemCABundleFn
 	defer func() { loadSystemCABundleFn = orig }()
-	loadSystemCABundleFn = func(_ *zap.Logger) ([]byte, string) { return []byte(systemBundleA), "/stub" }
+	loadSystemCABundleFn = func(_ *zap.Logger) caBundle { return caBundle{pem: []byte(systemBundleA), source: "/stub"} }
 
 	src := projectedSA(t, map[string]string{"ca.crt": testClusterCA, "token": "t", "namespace": "shop"})
 	dir := t.TempDir()

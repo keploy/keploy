@@ -627,8 +627,8 @@ func TestSetupSharedVolume_MergesSystemAndKeploy(t *testing.T) {
 	orig := loadSystemCABundleFn
 	defer func() { loadSystemCABundleFn = orig }()
 	stubSource := "/stub/ca-certificates.crt"
-	loadSystemCABundleFn = func(_ *zap.Logger) ([]byte, string) {
-		return []byte(systemBundleA), stubSource
+	loadSystemCABundleFn = func(_ *zap.Logger) caBundle {
+		return caBundle{pem: []byte(systemBundleA), source: stubSource}
 	}
 
 	logger := zap.NewNop()
@@ -691,8 +691,8 @@ func TestSetupSharedVolume_InsertsNewlineWhenSystemBundleLacksOne(t *testing.T) 
 
 	// Drop the trailing newline — this simulates a hand-rolled bundle.
 	noTrailing := strings.TrimRight(systemBundleA, "\n")
-	loadSystemCABundleFn = func(_ *zap.Logger) ([]byte, string) {
-		return []byte(noTrailing), "/stub/ca.crt"
+	loadSystemCABundleFn = func(_ *zap.Logger) caBundle {
+		return caBundle{pem: []byte(noTrailing), source: "/stub/ca.crt"}
 	}
 
 	logger := zap.NewNop()
@@ -721,7 +721,7 @@ func TestSetupSharedVolume_FallsBackWhenSystemBundleMissing(t *testing.T) {
 	exportDir := t.TempDir()
 	orig := loadSystemCABundleFn
 	defer func() { loadSystemCABundleFn = orig }()
-	loadSystemCABundleFn = func(_ *zap.Logger) ([]byte, string) { return nil, "" }
+	loadSystemCABundleFn = func(_ *zap.Logger) caBundle { return caBundle{} }
 
 	logger := zap.NewNop()
 	if err := setupSharedVolume(nil, logger, exportDir, testCA); err != nil {
@@ -1177,7 +1177,7 @@ func TestSetupSharedVolume_IncludesTheSSLCertFileBundle(t *testing.T) {
 	t.Setenv(envSSLCertFile, writePEMFile(t, t.TempDir(), "corp.pem", corp))
 	t.Setenv(envSSLCertDir, "")
 	orig := loadSystemCABundleFn
-	loadSystemCABundleFn = loadSystemCABundle
+	loadSystemCABundleFn = loadSystemCABundleFull
 	t.Cleanup(func() { loadSystemCABundleFn = orig })
 
 	exportDir := t.TempDir()
@@ -1313,12 +1313,16 @@ func TestLoadCABundle_DiskBundle_LeavesOutKeploysOwnCAs(t *testing.T) {
 }
 
 // withSystemSearch points the production loader's fixed bundle paths and
-// default directories at test locations.
+// default directories at test locations, and disables the Windows certificate
+// store snapshot so disk-bundle tests remain host-isolated on Windows.
 func withSystemSearch(t *testing.T, paths, dirs []string) {
 	t.Helper()
-	origPaths, origDirs := systemCABundleSearchPaths, systemCABundleSearchDirs
+	origPaths, origDirs, origWin := systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn
 	systemCABundleSearchPaths, systemCABundleSearchDirs = paths, dirs
-	t.Cleanup(func() { systemCABundleSearchPaths, systemCABundleSearchDirs = origPaths, origDirs })
+	winStoreSnapshotFn = func(*zap.Logger) winStoreSnapshot { return winStoreSnapshot{enabled: false} }
+	t.Cleanup(func() {
+		systemCABundleSearchPaths, systemCABundleSearchDirs, winStoreSnapshotFn = origPaths, origDirs, origWin
+	})
 }
 
 // With SSL_CERT_DIR unset, crypto/x509 on Linux reads /etc/ssl/certs and
