@@ -382,9 +382,11 @@ func writesKeployFolder(root *cobra.Command, args []string) bool {
 // asked for it on its own command line (args): --debug (the CLI forwards its
 // own --debug to the agent), or --debug-file. Nothing left in the folder
 // asks for it: a run after a --debug run writes no debug file unless it asks
-// too. Before opening the file, it adds the file's basename (unanchored, so
-// per-test-set copies at every depth are ignored too) to the folder's
-// .gitignore: a folder whose .gitignore cannot be written gets no debug file.
+// too. Before opening the file, it adds escaped, anchored entries for the
+// file's basename (/<base> and /*/<base>, covering the origin file and
+// single-segment per-test-set rotated copies without over-matching deeper
+// subtrees) to the folder's .gitignore: a folder whose .gitignore cannot be
+// written gets no debug file.
 //
 // All errors are non-fatal — if the file can't be opened (read-only mount,
 // permission, etc.), the process continues with the original logger.
@@ -397,8 +399,8 @@ func maybeAttachDebugFileSink(logger *zap.Logger, args []string) (*os.File, *log
 		return nil, nil
 	}
 	dir, name := filepath.Dir(path), filepath.Base(path)
-	// Ignored at every depth (no leading slash): the per-test-set copies too.
-	if err := utils.AddToGitIgnore(logger, dir, name); err != nil {
+	// Anchored to <dir>/<base> and <dir>/<scope>/<base>, with metacharacters escaped.
+	if err := utils.AddDebugFileToGitIgnore(logger, dir, name); err != nil {
 		logger.Warn("KEPLOY_DEBUG_FILE set, but its folder's .gitignore could not be made to ignore it; continuing without the debug file, which would land in a folder users commit",
 			zap.Error(err))
 		return nil, nil

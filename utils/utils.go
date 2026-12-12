@@ -3001,8 +3001,10 @@ func AddToGitIgnore(logger *zap.Logger, path string, ignoreString string) error 
 
 	scanner := bufio.NewScanner(file)
 	found := false
+	trimmedTarget := strings.TrimSpace(ignoreString)
 	for scanner.Scan() {
-		if strings.TrimSpace(scanner.Text()) == ignoreString {
+		line := scanner.Text()
+		if line == ignoreString || (trimmedTarget == ignoreString && strings.TrimSpace(line) == ignoreString) {
 			found = true
 			break
 		}
@@ -3015,6 +3017,52 @@ func AddToGitIgnore(logger *zap.Logger, path string, ignoreString string) error 
 	}
 
 	return nil
+}
+
+// EscapeGitIgnoreLiteral escapes gitignore syntax metacharacters in a single
+// filename segment so the resulting pattern matches that literal name only:
+// backslashes and glob wildcards (\, *, ?, [), leading comment/negation
+// markers (#, !), and trailing spaces. Names that are empty, relative path
+// markers ("." / ".."), or contain path/control separators (/, \r, \n, NUL)
+// are rejected so callers fail closed.
+func EscapeGitIgnoreLiteral(name string) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\r\n\x00") {
+		return "", fmt.Errorf("invalid debug filename for .gitignore: %q", name)
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	trailingSpaces := 0
+	for i := len(name) - 1; i >= 0 && name[i] == ' '; i-- {
+		trailingSpaces++
+	}
+	bodyEnd := len(name) - trailingSpaces
+	for i := 0; i < bodyEnd; i++ {
+		ch := name[i]
+		if (i == 0 && (ch == '#' || ch == '!')) || ch == '\\' || ch == '*' || ch == '?' || ch == '[' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	for i := 0; i < trailingSpaces; i++ {
+		b.WriteString(`\ `)
+	}
+	return b.String(), nil
+}
+
+// AddDebugFileToGitIgnore adds anchored literal entries for a debug file and
+// its single-segment per-test-set rotated copies (/<base> and /*/<base>) to
+// dir's .gitignore, escaping any gitignore metacharacters in baseName so
+// user-chosen KEPLOY_DEBUG_FILE names are neither left untracked nor allowed
+// to over-match unrelated files or deeper subdirectories.
+func AddDebugFileToGitIgnore(logger *zap.Logger, dir, baseName string) error {
+	escaped, err := EscapeGitIgnoreLiteral(baseName)
+	if err != nil {
+		return err
+	}
+	if err := AddToGitIgnore(logger, dir, "/"+escaped); err != nil {
+		return err
+	}
+	return AddToGitIgnore(logger, dir, "/*/"+escaped)
 }
 
 // gitRepoEnvVars are git environment variables that override repository
