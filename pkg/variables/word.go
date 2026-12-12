@@ -56,13 +56,16 @@ import (
 //	               (EachURLToken): as token.<n>, of the URL-safe alphabet
 //	               alone, so '/', '+' and '.' end it (an id in a URL's path,
 //	               "/requests/<id>")
+//	uuid.<n>       the n-th hyphenated 36-byte hex UUID (8-4-4-4-12) bounded
+//	               by non-word bytes (NextUUID), read whole even when glued
+//	               to hyphenated prefixes or suffixes ("ci-api-<uuid>-hash")
 //
 // A claim or cookie name escapes '|', '#' and '\' as a query or header name
 // does (Parse).
 
 // Step is one decode step of a word address: "pct", "json", "b64", "b64url",
-// "jwtsig", "jwt.<claim>", "cookie.<name>", "token.<n>" or "urltoken.<n>",
-// its name unescaped.
+// "jwtsig", "jwt.<claim>", "cookie.<name>", "token.<n>", "urltoken.<n>" or
+// "uuid.<n>", its name unescaped.
 type Step string
 
 // The steps with no argument.
@@ -83,6 +86,7 @@ const (
 	cookiePrefix   = "cookie."
 	tokenPrefix    = "token."
 	urlTokenPrefix = "urltoken."
+	uuidPrefix     = "uuid."
 )
 
 // JWTClaim is the step to a JWT's claim.
@@ -98,18 +102,26 @@ func Token(n int) Step { return Step(tokenPrefix + strconv.Itoa(n)) }
 // from 0.
 func URLToken(n int) Step { return Step(urlTokenPrefix + strconv.Itoa(n)) }
 
-// tokenIndex is the n of a token step of either cut, and the cut it reads a
-// text's tokens by in turn (NextToken or NextURLToken); ok is false for any
-// other step, and for a token step whose n is not a number from 0 written as
-// Token and URLToken write it.
+// UUID is the step to the n-th hyphenated 36-byte hex UUID of a text
+// (NextUUID), from 0.
+func UUID(n int) Step { return Step(uuidPrefix + strconv.Itoa(n)) }
+
+// tokenIndex is the n of a token/uuid step, and the cut it reads a text's
+// spans by in turn (NextToken, NextURLToken, or NextUUID); ok is false for any
+// other step, and for a step whose n is not a number from 0 written as Token,
+// URLToken, and UUID write it.
 func (st Step) tokenIndex() (int, func(s string, from, to int) (int, int, bool), bool) {
-	next := NextToken
-	s, ok := strings.CutPrefix(string(st), tokenPrefix)
-	if !ok {
+	var next func(s string, from, to int) (int, int, bool)
+	var s string
+	var ok bool
+	if s, ok = strings.CutPrefix(string(st), tokenPrefix); ok {
+		next = NextToken
+	} else if s, ok = strings.CutPrefix(string(st), urlTokenPrefix); ok {
 		next = NextURLToken
-		if s, ok = strings.CutPrefix(string(st), urlTokenPrefix); !ok {
-			return 0, nil, false
-		}
+	} else if s, ok = strings.CutPrefix(string(st), uuidPrefix); ok {
+		next = NextUUID
+	} else {
+		return 0, nil, false
 	}
 	n, err := strconv.Atoi(s)
 	return n, next, err == nil && n >= 0 && strconv.Itoa(n) == s
@@ -200,7 +212,7 @@ func parseAddress(s string) (Address, error) {
 		n := nameEnd(rest, 1)
 		st := Step(unescapeName(rest[1:n]))
 		if !st.valid() {
-			return Address{}, fmt.Errorf("not a word address: %q: step %q (want pct, json, b64, b64url, jwtsig, jwt.<claim>, cookie.<name> or token.<n>)", s, rest[1:n])
+			return Address{}, fmt.Errorf("not a word address: %q: step %q (want pct, json, b64, b64url, jwtsig, jwt.<claim>, cookie.<name>, token.<n>, urltoken.<n> or uuid.<n>)", s, rest[1:n])
 		}
 		a.Steps = append(a.Steps, st)
 		rest = rest[n:]
@@ -630,7 +642,7 @@ func splice(st Step, text, inner, next string) (string, bool) {
 		if ok && cookieSafe(next) {
 			return text[:lo] + next + text[hi:], true
 		}
-	case strings.HasPrefix(string(st), tokenPrefix) || strings.HasPrefix(string(st), urlTokenPrefix):
+	case strings.HasPrefix(string(st), tokenPrefix) || strings.HasPrefix(string(st), urlTokenPrefix) || strings.HasPrefix(string(st), uuidPrefix):
 		// In place, every other byte kept: ReplaceWord reads the write
 		// back, so a value that is no token there, or that joins the
 		// bytes beside it, is refused.
@@ -784,6 +796,42 @@ func EachURLToken(s string, from, to int, yield func(start, end int) bool) bool 
 		}
 		from = end
 	}
+}
+
+// NextUUID is [start, end) of the first hyphenated 36-byte hex UUID
+// (8-4-4-4-12) in s[from:to] bounded on both sides by non-word bytes
+// (start == from or !isWordByte(s[start-1]), end == to or !isWordByte(s[end]));
+// ok is false where s[from:to] holds none. It is the cut a uuid.<n> step reads
+// a text by.
+func NextUUID(s string, from, to int) (start, end int, ok bool) {
+	const uuidLen = 36
+	for i := from; i+uuidLen <= to; i++ {
+		if i > from && isWordByte(s[i-1]) {
+			continue
+		}
+		if i+uuidLen < to && isWordByte(s[i+uuidLen]) {
+			continue
+		}
+		if isHyphenatedUUID(s[i : i+uuidLen]) {
+			return i, i + uuidLen, true
+		}
+	}
+	return 0, 0, false
+}
+
+func isHyphenatedUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !isHex(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // nextRun is [start, end) of the first run of s[from:to] whose bytes are

@@ -2228,7 +2228,74 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
 			}
 			givenVars := givenBindings(mockDb)
-			plan, why := learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+			var plan pairing
+			if len(res.Tied) > 0 {
+				_, why = learnPlanWith(tracker, test, answered, c.Shape, own, learned, earlier, givenVars, true)
+				if why == "" {
+					plan, why = learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+				}
+			} else {
+				plan, why = learnPlan(tracker, test, answered, c.Shape, own, learned, earlier, givenVars)
+			}
+			if why != "" && len(res.Tied) > 0 {
+				// Multiple unconsumed recordings drifted in the exact same
+				// places (for example, reads of two newly minted IDs whose
+				// sorted listing order flipped between record and round F,
+				// possibly repeated across multiple list passes in the test).
+				// Adopt a tied candidate only when uniquely one distinct
+				// variable-binding signature holds across the tied pool
+				// (picking its earliest unconsumed recording in recorded order,
+				// never falling back to noise or colliding distinct sources).
+				type tiedHit struct {
+					idx      int
+					diff     learn.Diff
+					sig      string
+					m        *models.Mock
+					c        learn.Candidate
+					own      bool
+					learned  []learn.Learned
+					answered *models.Mock
+					earlier  []learn.Earlier
+				}
+				var chosen *tiedHit
+				ambiguous := false
+				for _, idx := range res.Tied {
+					tm, tc, town := sc.mocks[idx], sc.cands[idx], sc.own[idx]
+					if stuck(tm, read.at) || tm.Spec.ReqTimestampMock.IsZero() {
+						continue
+					}
+					tdiff := learn.Compare(liveShape, tc.Shape, tc.Known)
+					if n.patternWhy(tdiff.Drift, liveShape, tc.Shape) != "" || n.sigV4Why(tdiff.Drift, recordedParts(tm), live, tm) != "" {
+						continue
+					}
+					tLearned, tAnswered, tEarlier, tWhy := classify(tm, tc, town, tdiff.Drift)
+					if tWhy != "" || n.heldLearned(tLearned) != "" {
+						continue
+					}
+					tPlan, tPlanWhy := learnPlanWith(tracker, test, tAnswered, tc.Shape, town, tLearned, tEarlier, givenVars, true)
+					if tPlanWhy != "" || !hasBoundVarUse(tPlan) {
+						continue
+					}
+					sig := boundVarUseSignature(tPlan)
+					if chosen == nil {
+						chosen = &tiedHit{
+							idx: idx, diff: tdiff, sig: sig, m: tm, c: tc, own: town,
+							learned: tLearned, answered: tAnswered, earlier: tEarlier,
+						}
+					} else if sig != chosen.sig {
+						ambiguous = true
+						break
+					}
+				}
+				if chosen != nil && !ambiguous {
+					chosenPlan, chosenWhy := learnPlan(tracker, test, chosen.answered, chosen.c.Shape, chosen.own, chosen.learned, chosen.earlier, givenVars)
+					if chosenWhy == "" {
+						res.Index, res.Diff = chosen.idx, chosen.diff
+						m, c, own = chosen.m, chosen.c, chosen.own
+						learned, answered, earlier, plan, why = chosen.learned, chosen.answered, chosen.earlier, chosenPlan, ""
+					}
+				}
+			}
 			if why != "" {
 				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissRequestChanged, why
 				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
@@ -2641,11 +2708,54 @@ func newPairing() pairing {
 //     earlier than any call it makes. Its name is the key's alone in the
 //     test: no other variable takes it. A given's says why (learn.GivenWhy).
 func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding) (pairing, string) {
+	return learnPlanWith(tracker, test, m, rec, own, learned, earlier, given, false)
+}
+
+func learnPlanWith(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Shape, own bool, learned []learn.Learned, earlier []learn.Earlier, given []variables.Binding, dryRun bool) (pairing, string) {
 	p := newPairing()
 	jsonReq := rec.Fixed["body"] == "json"
 	reserved := make(map[string]bool, len(given))
 	for _, g := range given {
 		reserved[g.Name] = true
+	}
+	var dryNames map[string]string
+	var dryTaken map[string]bool
+	if dryRun {
+		dryNames = map[string]string{}
+		dryTaken = map[string]bool{}
+	}
+	namePlace := func(named learn.Place) (string, bool) {
+		if !dryRun {
+			return tracker.PlaceName(test, named, reserved)
+		}
+		key := "t\x00" + named.Mock + "\x00" + named.Var
+		if named.Run {
+			key = "r\x00" + named.Mock + "\x00" + named.Var
+		}
+		if name, ok := dryNames[key]; ok {
+			return name, true
+		}
+		name, ok := tracker.PeekPlaceName(test, named, reserved, dryTaken)
+		if !ok {
+			return "", false
+		}
+		dryNames[key], dryTaken[name] = name, true
+		return name, true
+	}
+	nameOwn := func(mockName, place string) (string, bool) {
+		if !dryRun {
+			return tracker.Name(test, mockName, place, reserved)
+		}
+		key := "t\x00" + mockName + "\x00" + place
+		if name, ok := dryNames[key]; ok {
+			return name, true
+		}
+		name, ok := tracker.PeekName(test, mockName, place, reserved, dryTaken)
+		if !ok {
+			return "", false
+		}
+		dryNames[key], dryTaken[name] = name, true
+		return name, true
 	}
 	answers := func(l learn.Learned, from []learn.Leaf) []string {
 		var out []string
@@ -2834,7 +2944,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 			// leaf whole.
 			named := from
 			named.Var = bindAt
-			name, ok := tracker.PlaceName(test, named, reserved)
+			name, ok := namePlace(named)
 			if !ok {
 				return p, "the test ended before " + r.Path + " was learned"
 			}
@@ -2906,7 +3016,7 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 				p.vars[name] = v
 				continue
 			}
-			name, ok := tracker.Name(test, m.Name, place, reserved)
+			name, ok := nameOwn(m.Name, place)
 			if !ok {
 				return p, "the test ended before " + r.Path + " was learned"
 			}
@@ -2926,6 +3036,57 @@ func learnPlan(tracker *learn.Tracker, test uint64, m *models.Mock, rec learn.Sh
 		}
 	}
 	return p, ""
+}
+
+// hasBoundVarUse reports whether p uses at least one variable bound at an
+// earlier place (rather than learning pure noise or echo-only binds).
+func hasBoundVarUse(p pairing) bool {
+	for _, v := range p.vars {
+		if !v.Echo && len(v.Use) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// boundVarUseSignature canonically identifies which earlier source(s) and
+// recorded value(s) p binds at its use places. Repeated recordings of the same
+// entity across multiple passes produce the same signature so the earliest
+// unconsumed recording in recorded order is chosen deterministically, whereas
+// two tied candidates binding to different sources produce different signatures
+// and fail closed.
+func boundVarUseSignature(p pairing) string {
+	var parts []string
+	for name, v := range p.vars {
+		if v.Echo || len(v.Use) == 0 {
+			continue
+		}
+		b := p.values[name]
+		uses := slices.Clone(v.Use)
+		sort.Strings(uses)
+		var sb strings.Builder
+		for i, u := range uses {
+			if i > 0 {
+				sb.WriteByte('\x00')
+			}
+			sb.WriteString(strconv.Quote(u))
+		}
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Mock))
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Place))
+		sb.WriteByte('\x00')
+		sb.WriteString(strconv.Quote(b.Recorded))
+		sb.WriteByte('\x00')
+		if b.Given {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		parts = append(parts, sb.String())
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\x01")
 }
 
 // givenBindings are the values the running test case's request gave
