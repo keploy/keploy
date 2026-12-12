@@ -106,20 +106,24 @@ function Remove-KeployDirs {
 }
 
 # --- Find a free port and generate a random container name, then patch docker-compose ---
-# NOTE: We deliberately do NOT start the search at 8080. On Windows
-# Docker Desktop runners, port 8080 is very commonly held by
-# vpnkit / wsl's port-forwarder or by a prior test's container whose
-# TIME_WAIT hasn't cleared, so Find-FreePort's TcpListener probe
-# reports 8080 as free (briefly) but the subsequent `docker compose
-# up` fails to publish on it with "address already in use". Start
-# from a random high port in the IANA dynamic range (49152-65000
-# with a small margin below the ephemeral cap) and iterate upwards
-# from there. Keeps the host port well clear of anything a
-# developer tool or Docker Desktop typically reserves.
+# NOTE: We deliberately do NOT start the search at 8080 (often held by
+# Docker Desktop / vpnkit / prior TIME_WAIT) and we do NOT pick inside
+# Windows' dynamic/ephemeral range (49152-65535) or a Linux container
+# netns's ephemeral range (32768-60999), where an outgoing connection or
+# Docker's embedded DNS server can claim the port between Find-FreePort's
+# probe and `docker compose up`. Use the same 28000-32767 window as
+# free-port.sh: below both ephemeral ranges and clear of Keploy's default
+# ports (16789/26789/36789) and MongoDB (27017).
 function Find-FreePort {
   param([int]$start)
-  if (-not $start) { $start = Get-Random -Minimum 49152 -Maximum 60000 }
-  for ($p = $start; $p -le 65535; $p++) {
+  $lo = 28000
+  $hi = 32767
+  $span = $hi - $lo + 1
+  if (-not $start -or $start -lt $lo -or $start -gt $hi) {
+    $start = Get-Random -Minimum $lo -Maximum ($hi + 1)
+  }
+  for ($offset = 0; $offset -lt $span; $offset++) {
+    $p = $lo + (($start - $lo + $offset) % $span)
     try {
       $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $p)
       $listener.Start()
@@ -129,7 +133,7 @@ function Find-FreePort {
       continue
     }
   }
-  throw 'No free TCP port found'
+  throw "No free TCP port found in $lo-$hi"
 }
 
 # Allocate FOUR distinct free ports up-front so concurrent jobs on the
