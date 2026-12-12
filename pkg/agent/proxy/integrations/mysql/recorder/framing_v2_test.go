@@ -358,6 +358,75 @@ func recordPushedWithHookLossOpt(t *testing.T, client, server []fakeconn.Chunk, 
 	return recordPushedWithSessionOpt(t, client, server, closeAtEnd, deadline, stamp, hookLoss, baseline, handshakeDB, nil)
 }
 
+// plannedStreamOrder implements supervisor.Session.Order (StreamedBefore) for
+// test harnesses that push pre-built client and server chunk slices from two
+// concurrent goroutines. It tracks per-direction slice progress rather than a
+// ConnSeq-keyed map so repeated or wrapped ConnSeqs (e.g. byte-offset mode or
+// ConnSeq=1 reset fixtures) are ordered strictly by their position in the plan.
+type plannedStreamOrder struct {
+	mu      sync.Mutex
+	plan    [2][]fakeconn.Chunk
+	pushed  [2]int
+	put     [2]int64
+	done    [2]bool
+	changed [2]chan struct{}
+}
+
+func newPlannedStreamOrder(clientPlan, serverPlan []fakeconn.Chunk) *plannedStreamOrder {
+	return &plannedStreamOrder{
+		plan: [2][]fakeconn.Chunk{
+			append([]fakeconn.Chunk(nil), clientPlan...),
+			append([]fakeconn.Chunk(nil), serverPlan...),
+		},
+		changed: [2]chan struct{}{make(chan struct{}), make(chan struct{})},
+	}
+}
+
+func (o *plannedStreamOrder) dirIndex(dir fakeconn.Direction) int {
+	if dir == fakeconn.FromDest {
+		return 1
+	}
+	return 0
+}
+
+func (o *plannedStreamOrder) StreamedBefore(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if seq == 0 {
+		return 0, false, nil
+	}
+	idx := o.dirIndex(dir)
+	if !o.done[idx] {
+		for _, c := range o.plan[idx][o.pushed[idx]:] {
+			if c.ConnSeq != 0 && c.CapturedBefore(seq) {
+				return 0, false, o.changed[idx]
+			}
+		}
+	}
+	return o.put[idx], true, nil
+}
+
+func (o *plannedStreamOrder) markPushed(dir fakeconn.Direction, n int) {
+	o.mu.Lock()
+	idx := o.dirIndex(dir)
+	o.pushed[idx]++
+	o.put[idx] += int64(n)
+	close(o.changed[idx])
+	o.changed[idx] = make(chan struct{})
+	o.mu.Unlock()
+}
+
+func (o *plannedStreamOrder) finish(dir fakeconn.Direction) {
+	o.mu.Lock()
+	idx := o.dirIndex(dir)
+	if !o.done[idx] {
+		o.done[idx] = true
+		close(o.changed[idx])
+		o.changed[idx] = make(chan struct{})
+	}
+	o.mu.Unlock()
+}
+
 func recordPushedWithSessionOpt(t *testing.T, client, server []fakeconn.Chunk, closeAtEnd bool, deadline time.Duration, stamp bool, hookLoss func() uint64, baseline *uint64, handshakeDB string, configure func(*supervisor.Session)) recording {
 	t.Helper()
 	core, logs := observer.New(zapcore.DebugLevel)
@@ -411,39 +480,60 @@ func recordPushedWithSessionOpt(t *testing.T, client, server []fakeconn.Chunk, c
 	if baseline != nil || hookLoss != nil {
 		h.sess.Ctx = ctx
 	}
-	done := make(chan error, 1)
-	go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
-
 	hsResp := cannedHandshakeResponse41(t, 1, false)
 	if handshakeDB != "" {
 		hsResp = cannedHandshakeResponse41WithDB(t, 1, handshakeDB)
 	}
+	clientPlan := make([]fakeconn.Chunk, 0, 1+len(client))
+	clientPlan = append(clientPlan, fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: hsResp, ReadAt: at()})
+	clientPlan = append(clientPlan, client...)
+
+	serverPlan := make([]fakeconn.Chunk, 0, 2+len(server))
+	serverPlan = append(serverPlan,
+		fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: at()},
+		fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: handshakeChunks, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: at()},
+	)
+	serverPlan = append(serverPlan, server...)
+
+	ord := newPlannedStreamOrder(clientPlan, serverPlan)
+	if h.sess.Order == nil {
+		h.sess.Order = ord.StreamedBefore
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
+
 	var pushers sync.WaitGroup
 	pushers.Add(2)
 	go func() {
-		defer pushers.Done()
-		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: hsResp, ReadAt: at()}
-		for _, c := range client {
+		defer func() {
+			ord.finish(fakeconn.FromClient)
+			pushers.Done()
+		}()
+		for _, c := range clientPlan {
 			if c.ReadAt.IsZero() && stamp {
 				c.ReadAt = at()
 			}
 			select {
 			case h.clientCh <- c:
+				ord.markPushed(fakeconn.FromClient, len(c.Bytes))
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 	go func() {
-		defer pushers.Done()
-		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: at()}
-		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: handshakeChunks, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: at()}
-		for _, c := range server {
+		defer func() {
+			ord.finish(fakeconn.FromDest)
+			pushers.Done()
+		}()
+		for _, c := range serverPlan {
 			if c.ReadAt.IsZero() && stamp {
 				c.ReadAt = at()
 			}
 			select {
 			case h.destCh <- c:
+				ord.markPushed(fakeconn.FromDest, len(c.Bytes))
 			case <-ctx.Done():
 				return
 			}

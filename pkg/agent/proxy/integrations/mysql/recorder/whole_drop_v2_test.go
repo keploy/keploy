@@ -2090,23 +2090,39 @@ func TestRecordV2_LosslessRelayMarker_Behavior(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		now := time.Now()
+		hsGreeting := fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: now}
+		hsClient := fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now.Add(time.Microsecond)}
+		hsOK := fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 3, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
+
+		clientPlan := append([]fakeconn.Chunk{hsClient}, client...)
+		serverPlan := append([]fakeconn.Chunk{hsGreeting, hsOK}, server...)
+		ord := newPlannedStreamOrder(clientPlan, serverPlan)
+		h.sess.Order = ord.StreamedBefore
+
 		done := make(chan error, 1)
 		go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
 
-		now := time.Now()
-		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: now}
-		h.clientCh <- fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now.Add(time.Microsecond)}
-		h.destCh <- fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 3, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now.Add(2 * time.Microsecond)}
+		h.destCh <- hsGreeting
+		ord.markPushed(fakeconn.FromDest, len(hsGreeting.Bytes))
+		h.clientCh <- hsClient
+		ord.markPushed(fakeconn.FromClient, len(hsClient.Bytes))
+		h.destCh <- hsOK
+		ord.markPushed(fakeconn.FromDest, len(hsOK.Bytes))
 
 		stopPush := make(chan struct{})
 		var pushWG sync.WaitGroup
 		pushWG.Add(2)
 		go func() {
-			defer pushWG.Done()
+			defer func() {
+				ord.finish(fakeconn.FromClient)
+				pushWG.Done()
+			}()
 			for _, c := range client {
 				c.ReadAt = now.Add(time.Millisecond)
 				select {
 				case h.clientCh <- c:
+					ord.markPushed(fakeconn.FromClient, len(c.Bytes))
 				case <-stopPush:
 					return
 				}
@@ -2116,11 +2132,15 @@ func TestRecordV2_LosslessRelayMarker_Behavior(t *testing.T) {
 			}
 		}()
 		go func() {
-			defer pushWG.Done()
+			defer func() {
+				ord.finish(fakeconn.FromDest)
+				pushWG.Done()
+			}()
 			for _, s := range server {
 				s.ReadAt = now.Add(time.Millisecond)
 				select {
 				case h.destCh <- s:
+					ord.markPushed(fakeconn.FromDest, len(s.Bytes))
 				case <-stopPush:
 					return
 				}
@@ -2967,5 +2987,111 @@ func TestRecordV2_OverlapHold_ClientDeadlineDoesNotFlushHeldChain(t *testing.T) 
 	}
 	if q := queryMocks(got); q != 0 {
 		t.Fatalf("queryMocks = %d after cancelled ClientStream close, want 0 (cancelled client end must not flush held overlap chain)", q)
+	}
+}
+
+// TestRecordV2_PlannedStreamOrder_StalledClientNeverEmitsEarly proves that when
+// plannedStreamOrder wires supervisor.Session.Order on a concurrent two-goroutine
+// byte-offset pipeline with a whole-response drop (including a ConnSeq=1 reset),
+// stalling the client pusher past 3x overlapSettleWindow never lets RecordV2
+// emit a shifted mock early.
+func TestRecordV2_PlannedStreamOrder_StalledClientNeverEmitsEarly(t *testing.T) {
+	t.Parallel()
+	const n = 300
+	xs, checkWrong := selectOnlyTraffic(t, n)
+	client, server := buildSlidingPipelineChunks(xs, 8)
+	c2, s2 := renumberByteOffset(client, server, map[int]bool{41: true})
+	s2[40].ConnSeq = 1
+
+	logger := zap.NewNop()
+	h := newV2Harness(t)
+	h.logger, h.sess.Logger = logger, logger
+	mocksCh := make(chan *models.Mock, 1<<16)
+	h.sess.Mocks = mocksCh
+	h.sess.Orphans = &orphanSpans{}
+	h.sess.Mgr = syncMock.New(nil)
+
+	greetingBuf := cannedHandshakeV10(t)
+	greeting, err := connphase.DecodeHandshakeV10(context.Background(), logger, greetingBuf[4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	hsClient := fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: 2, Bytes: cannedHandshakeResponse41(t, 1, false), ReadAt: now}
+	hsGreeting := fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: 1, Bytes: greetingBuf, ReadAt: now}
+	hsOK := fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: handshakeChunks, Bytes: cannedOK(t, 2, greeting.CapabilityFlags), ReadAt: now}
+
+	clientPlan := append([]fakeconn.Chunk{hsClient}, c2...)
+	serverPlan := append([]fakeconn.Chunk{hsGreeting, hsOK}, s2...)
+	ord := newPlannedStreamOrder(clientPlan, serverPlan)
+	h.sess.Order = ord.StreamedBefore
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- recordV2NoPanic(t, ctx, logger, h.sess) }()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer func() {
+			ord.finish(fakeconn.FromClient)
+			wg.Done()
+		}()
+		for i, c := range clientPlan {
+			if i == 43 {
+				// clientPlan[0]=hsClient, clientPlan[42]=c2[41] (paired with shifted
+				// s2[41]=server[42]), clientPlan[43]=c2[42]. Stall before c2[42] past
+				// 3x overlapSettleWindow so RecordV2 enters clientHasCommandBefore with
+				// an empty ClientStream and relies strictly on Session.Order.
+				time.Sleep(150 * time.Millisecond)
+			}
+			c.ReadAt = now.Add(time.Duration(i+1) * time.Microsecond)
+			select {
+			case h.clientCh <- c:
+				ord.markPushed(fakeconn.FromClient, len(c.Bytes))
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		defer func() {
+			ord.finish(fakeconn.FromDest)
+			wg.Done()
+		}()
+		for i, c := range serverPlan {
+			c.ReadAt = now.Add(time.Duration(i+1) * time.Microsecond)
+			select {
+			case h.destCh <- c:
+				ord.markPushed(fakeconn.FromDest, len(c.Bytes))
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var recErr error
+	select {
+	case recErr = <-done:
+	case <-time.After(15 * time.Second):
+		cancel()
+		wg.Wait()
+		h.closeStreams()
+		<-done
+		t.Fatal("RecordV2 did not stop at maxOverlapHold under stalled client pusher")
+	}
+	cancel()
+	wg.Wait()
+	close(mocksCh)
+	var got []*models.Mock
+	for m := range mocksCh {
+		got = append(got, m)
+	}
+	if wErr := checkWrong(got); len(wErr) > 0 {
+		t.Fatalf("recorded %d wrong mock(s) under 150ms client stall; first: %s", len(wErr), wErr[0])
+	}
+	if recErr == nil || !strings.Contains(recErr.Error(), "per-connection capture loss") {
+		t.Fatalf("err = %v, want per-connection capture loss stop", recErr)
 	}
 }
