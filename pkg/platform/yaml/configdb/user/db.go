@@ -7,13 +7,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/denisbrodbeck/machineid"
 	"go.keploy.io/server/v3/config"
@@ -160,9 +158,9 @@ func (db *Db) telemetryDisabled() bool {
 // telemetry is disabled (cfg.DisableTele, KEPLOY_DISABLETELE, or DO_NOT_TRACK),
 // it returns "" without minting or writing ~/.keploy/keploy.yaml. If the home
 // directory is read-only and keploy.yaml cannot be written, generic/empty
-// hostnames return ""; otherwise it derives a boot-scoped random-keyed HMAC
-// from /proc/sys/kernel/random/boot_id, falls back to an atomically persisted
-// random ID in os.TempDir(), and finally retains a random ID in memory.
+// hostnames return ""; otherwise on Linux it derives a boot-scoped random-keyed
+// HMAC from /proc/sys/kernel/random/boot_id, and if unavailable returns "" (no
+// temp-file or in-memory random fallback).
 func (db *Db) GetInstallationID(ctx context.Context) (string, error) {
 	if db.telemetryDisabled() {
 		return "", nil
@@ -214,9 +212,9 @@ func (db *Db) heldFallbackInstallationID() string {
 // fallbackInstallationID returns a persisted random 64-hex installation ID from
 // ~/.keploy/keploy.yaml, creating and saving one on first call. If writing
 // keploy.yaml fails (for example in a readOnlyRootFilesystem pod or --read-only
-// container), generic/empty hostnames return ""; otherwise it uses a
-// boot-scoped random-keyed HMAC, then an atomically persisted random ID under
-// os.TempDir(), and finally a process-scoped random ID cached in memory.
+// container), it derives a boot-scoped random-keyed HMAC on Linux when
+// /proc/sys/kernel/random/boot_id and a non-generic hostname are available;
+// otherwise it returns "" (never a temp file or in-memory random ID).
 func (db *Db) fallbackInstallationID() string {
 	if id := db.heldFallbackInstallationID(); id != "" {
 		return id
@@ -232,7 +230,7 @@ func (db *Db) fallbackInstallationID() string {
 	} else if db.logger != nil {
 		db.logger.Debug("failed to persist fallback installation id; using read-only fallback", zap.Error(err))
 	}
-	fallback := readOnlyFallbackInstallationID(id)
+	fallback := readOnlyFallbackInstallationID()
 	if fallback == "" {
 		return ""
 	}
@@ -247,13 +245,11 @@ func (db *Db) fallbackInstallationID() string {
 // readOnlyFallbackInstallationID produces a non-guessable, cross-process
 // stable 64-hex installation ID when ~/.keploy/keploy.yaml cannot be written.
 // Generic or missing hostnames ("", "localhost", "localhost.localdomain",
-// "buildkitsandbox") return "". Otherwise it tries:
-//  1. HMAC-SHA256 keyed by /proc/sys/kernel/random/boot_id over the
-//     lowercased hostname (random per boot, stable across processes without
-//     disk writes);
-//  2. an atomically persisted random 64-hex ID file under os.TempDir();
-//  3. the caller-supplied random candidate cached in memory for this process.
-func readOnlyFallbackInstallationID(candidate string) string {
+// "buildkitsandbox") return "". Otherwise it computes an HMAC-SHA256 keyed by
+// /proc/sys/kernel/random/boot_id over the lowercased hostname (random per
+// boot, stable across processes without disk writes). If boot_id is
+// unavailable, it returns "" (send no id; never a temp file or random fallback).
+func readOnlyFallbackInstallationID() string {
 	host, err := hostName()
 	if err != nil {
 		return ""
@@ -262,15 +258,15 @@ func readOnlyFallbackInstallationID(candidate string) string {
 	if isGenericHostname(host) {
 		return ""
 	}
-	if bootID, err := readBootID(); err == nil {
-		if trimmedBootID := strings.TrimSpace(bootID); trimmedBootID != "" {
-			return bootScopedInstallationID(trimmedBootID, host)
-		}
+	bootID, err := readBootID()
+	if err != nil {
+		return ""
 	}
-	if persisted := tempFallbackInstallationID(candidate); persisted != "" {
-		return persisted
+	trimmedBootID := strings.TrimSpace(bootID)
+	if trimmedBootID == "" {
+		return ""
 	}
-	return candidate
+	return bootScopedInstallationID(trimmedBootID, host)
 }
 
 func isGenericHostname(host string) bool {
@@ -284,59 +280,6 @@ func bootScopedInstallationID(bootID, host string) string {
 	mac := hmac.New(sha256.New, []byte(bootID))
 	mac.Write([]byte("keploy-installation-id:" + strings.ToLower(host)))
 	return hex.EncodeToString(mac.Sum(nil))
-}
-
-func isValidInstallationID(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
-
-// maxTempInstallationIDBytes bounds reads of the fallback temp file so an
-// oversized or substituted file cannot trigger unbounded allocation.
-const maxTempInstallationIDBytes = 128
-
-func readTempInstallationID(path string) string {
-	b, err := readTempInstallationIDFile(path)
-	if err != nil {
-		return ""
-	}
-	id := strings.TrimSpace(string(b))
-	if !isValidInstallationID(id) {
-		return ""
-	}
-	return id
-}
-
-func tempFallbackInstallationID(candidate string) string {
-	path := tempInstallationIDPath()
-	if path == "" {
-		return ""
-	}
-	if existing := readTempInstallationID(path); existing != "" {
-		return existing
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		_, writeErr := f.WriteString(candidate + "\n")
-		closeErr := f.Close()
-		if writeErr != nil || closeErr != nil {
-			_ = os.Remove(path)
-			return ""
-		}
-		return candidate
-	}
-	if errors.Is(err, os.ErrExist) {
-		for range 5 {
-			if existing := readTempInstallationID(path); existing != "" {
-				return existing
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	return ""
 }
 
 // randomInstallationID returns a fresh 64-char hex string from crypto/rand.

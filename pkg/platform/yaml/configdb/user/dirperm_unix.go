@@ -5,7 +5,6 @@ package user
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -260,56 +259,4 @@ func handBack(f *os.File) {
 	if uid, gid, ok := invokingUser(); ok {
 		_ = fchownFile(f, uid, gid)
 	}
-}
-
-// tempInstallationIDPath returns the per-effective-user fallback path in
-// os.TempDir() used when neither ~/.keploy/keploy.yaml nor boot_id is
-// available. Using geteuid keeps the filename aligned with the ownership check
-// in readTempInstallationIDFile.
-func tempInstallationIDPath() string {
-	dir := strings.TrimSpace(os.TempDir())
-	if dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, fmt.Sprintf("keploy-installation-id-%d", geteuid()))
-}
-
-// readTempInstallationIDFile opens path without following symlinks or blocking
-// on non-regular files (such as FIFOs), verifies on the open descriptor that
-// it is a regular file owned by the effective UID with no group or world
-// permission bits and a bounded size, and reads at most
-// maxTempInstallationIDBytes bytes from that descriptor.
-func readTempInstallationIDFile(path string) ([]byte, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, errors.New("temp installation id path is not a regular file")
-	}
-	euid := geteuid()
-	if euid < 0 || st.Uid != uint32(euid) {
-		return nil, errors.New("temp installation id file has unexpected owner")
-	}
-	if st.Mode&0o077 != 0 {
-		return nil, errors.New("temp installation id file has group or world permissions")
-	}
-	if st.Size < 0 || st.Size > maxTempInstallationIDBytes {
-		return nil, errors.New("temp installation id file exceeds size limit")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxTempInstallationIDBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxTempInstallationIDBytes {
-		return nil, errors.New("temp installation id file exceeds size limit")
-	}
-	return b, nil
 }

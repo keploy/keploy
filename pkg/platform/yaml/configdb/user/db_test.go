@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
 	"go.keploy.io/server/v3/config"
@@ -392,9 +391,8 @@ func TestGetInstallationID_ReadOnlyHomeBootIDFallback(t *testing.T) {
 }
 
 // When ~/.keploy/keploy.yaml cannot be written and boot_id is missing or empty,
-// GetInstallationID persists a random 64-hex ID in os.TempDir() so separate
-// calls and concurrent callers converge to the same ID.
-func TestGetInstallationID_ReadOnlyHomeTempDirFallback(t *testing.T) {
+// GetInstallationID returns "" (send no id) and writes nothing to os.TempDir().
+func TestGetInstallationID_ReadOnlyHomeWithoutBootIDReturnsEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		bootID  string
@@ -415,204 +413,24 @@ func TestGetInstallationID_ReadOnlyHomeTempDirFallback(t *testing.T) {
 			withReadBootID(t, tc.bootID, tc.bootErr)
 
 			db := New(zap.NewNop(), nil)
-			first, err := db.GetInstallationID(context.Background())
+			got, err := db.GetInstallationID(context.Background())
 			if err != nil {
-				t.Fatalf("first GetInstallationID: %v", err)
+				t.Fatalf("GetInstallationID: %v", err)
 			}
-			assertNotHostnameOrStaticHash(t, first, host)
-
-			tempFile := filepath.Join(tmpDir, fmt.Sprintf("keploy-installation-id-%d", os.Geteuid()))
-			info, statErr := os.Lstat(tempFile)
-			if statErr != nil {
-				t.Fatalf("lstat temp fallback file: %v", statErr)
+			if got != "" {
+				t.Fatalf("GetInstallationID without boot_id = %q, want empty (no temp-file or random fallback)", got)
 			}
-			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-				t.Fatalf("temp fallback file mode = %04o, want 0600", info.Mode().Perm())
+			if looked := db.LookupInstallationID(context.Background()); looked != "" {
+				t.Fatalf("LookupInstallationID without boot_id = %q, want empty", looked)
 			}
-
-			// Clearing the in-process cache must read back the exact same persisted ID.
-			clearProcessFallbackID()
-			second, err := db.GetInstallationID(context.Background())
-			if err != nil {
-				t.Fatalf("second GetInstallationID: %v", err)
+			entries, readErr := os.ReadDir(tmpDir)
+			if readErr != nil {
+				t.Fatalf("ReadDir(%s): %v", tmpDir, readErr)
 			}
-			if second != first {
-				t.Fatalf("second GetInstallationID = %q, want persisted %q", second, first)
+			if len(entries) != 0 {
+				t.Fatalf("expected zero temp files in %s, found %d", tmpDir, len(entries))
 			}
 		})
-	}
-
-	t.Run("concurrent callers converge on one temp file id", func(t *testing.T) {
-		const host = "ip-10-20-30-40"
-		makeReadOnlyHome(t)
-		tmpDir := t.TempDir()
-		setTempDirEnv(t, tmpDir)
-		t.Setenv("KEPLOY_INDOCKER", "")
-		t.Setenv("INSTALLATION_ID", "")
-		withMachineID(t, "", errors.New("no machine id"))
-		withHostName(t, host, nil)
-		withReadBootID(t, "", os.ErrNotExist)
-
-		const workers = 8
-		results := make([]string, workers)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := range workers {
-			go func(idx int) {
-				defer wg.Done()
-				<-start
-				results[idx] = tempFallbackInstallationID(randomInstallationID())
-			}(i)
-		}
-		close(start)
-		wg.Wait()
-
-		first := results[0]
-		assertNotHostnameOrStaticHash(t, first, host)
-		for i, got := range results {
-			if got != first {
-				t.Fatalf("worker %d got %q, want %q", i, got, first)
-			}
-		}
-	})
-
-	t.Run("refuses symlink in tempdir and falls back to memory", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink creation requires elevated privileges on Windows")
-		}
-		const host = "ip-10-20-30-40"
-		attackerID := strings.Repeat("a", 64)
-		makeReadOnlyHome(t)
-		tmpDir := t.TempDir()
-		setTempDirEnv(t, tmpDir)
-		canary := filepath.Join(t.TempDir(), "canary")
-		if err := os.WriteFile(canary, []byte(attackerID+"\n"), 0o600); err != nil {
-			t.Fatalf("write canary: %v", err)
-		}
-		link := filepath.Join(tmpDir, fmt.Sprintf("keploy-installation-id-%d", os.Geteuid()))
-		if err := os.Symlink(canary, link); err != nil {
-			t.Fatalf("symlink: %v", err)
-		}
-		t.Setenv("KEPLOY_INDOCKER", "")
-		t.Setenv("INSTALLATION_ID", "")
-		withMachineID(t, "", errors.New("no machine id"))
-		withHostName(t, host, nil)
-		withReadBootID(t, "", os.ErrNotExist)
-
-		if got := readTempInstallationID(link); got != "" {
-			t.Fatalf("readTempInstallationID(symlink) = %q, want empty", got)
-		}
-		got, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
-		if err != nil {
-			t.Fatalf("GetInstallationID: %v", err)
-		}
-		assertNotHostnameOrStaticHash(t, got, host)
-		if got == attackerID {
-			t.Fatalf("GetInstallationID adopted symlink target id %q", got)
-		}
-		raw, err := os.ReadFile(canary)
-		if err != nil {
-			t.Fatalf("read canary: %v", err)
-		}
-		if string(raw) != attackerID+"\n" {
-			t.Fatalf("canary overwritten through symlink: %q", string(raw))
-		}
-	})
-
-	t.Run("refuses 0644 temp file and falls back to memory", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("POSIX file mode bits are not enforced on Windows")
-		}
-		const host = "ip-10-20-30-40"
-		attackerID := strings.Repeat("b", 64)
-		makeReadOnlyHome(t)
-		tmpDir := t.TempDir()
-		setTempDirEnv(t, tmpDir)
-		path := filepath.Join(tmpDir, fmt.Sprintf("keploy-installation-id-%d", os.Geteuid()))
-		if err := os.WriteFile(path, []byte(attackerID+"\n"), 0o644); err != nil {
-			t.Fatalf("write 0644 file: %v", err)
-		}
-		if err := os.Chmod(path, 0o644); err != nil {
-			t.Fatalf("chmod 0644: %v", err)
-		}
-		t.Setenv("KEPLOY_INDOCKER", "")
-		t.Setenv("INSTALLATION_ID", "")
-		withMachineID(t, "", errors.New("no machine id"))
-		withHostName(t, host, nil)
-		withReadBootID(t, "", os.ErrNotExist)
-
-		if got := readTempInstallationID(path); got != "" {
-			t.Fatalf("readTempInstallationID(0644) = %q, want empty", got)
-		}
-		got, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
-		if err != nil {
-			t.Fatalf("GetInstallationID: %v", err)
-		}
-		assertNotHostnameOrStaticHash(t, got, host)
-		if got == attackerID {
-			t.Fatalf("GetInstallationID adopted 0644 temp file id %q", got)
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read 0644 file: %v", err)
-		}
-		if string(raw) != attackerID+"\n" {
-			t.Fatalf("pre-existing 0644 file was modified: %q", string(raw))
-		}
-	})
-}
-
-// When ~/.keploy/keploy.yaml, boot_id, and os.TempDir() are all unavailable,
-// GetInstallationID caches a random 64-hex fallback ID in memory for the life
-// of the process and never derives an unkeyed hostname hash.
-func TestGetInstallationID_ReadOnlyHomeUsesRandomProcessFallback(t *testing.T) {
-	const host = "ip-10-20-30-40"
-	makeReadOnlyHome(t)
-	tmpBlocker := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(tmpBlocker, []byte("unwritable"), 0o444); err != nil {
-		t.Fatalf("plant tmp blocker: %v", err)
-	}
-	setTempDirEnv(t, tmpBlocker)
-	t.Setenv("KEPLOY_INDOCKER", "")
-	t.Setenv("INSTALLATION_ID", "")
-	withMachineID(t, "", errors.New("no machine id"))
-	withHostName(t, host, nil)
-	withReadBootID(t, "", os.ErrNotExist)
-	db := New(zap.NewNop(), nil)
-
-	if before := db.LookupInstallationID(context.Background()); before != "" {
-		t.Fatalf("LookupInstallationID before GetInstallationID = %q, want empty", before)
-	}
-	first, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("first GetInstallationID: %v", err)
-	}
-	assertNotHostnameOrStaticHash(t, first, host)
-
-	// Within the same process, repeated GetInstallationID and LookupInstallationID
-	// calls must return the same cached random fallback ID.
-	again, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("repeated GetInstallationID: %v", err)
-	}
-	if again != first {
-		t.Fatalf("repeated GetInstallationID = %q, want cached %q", again, first)
-	}
-	if looked := db.LookupInstallationID(context.Background()); looked != first {
-		t.Fatalf("LookupInstallationID after read-only GetInstallationID = %q, want %q", looked, first)
-	}
-
-	// Simulate a second process when neither boot_id nor TempDir is available:
-	// it mints a fresh random ID rather than a deterministic hostname hash.
-	clearProcessFallbackID()
-	second, err := db.GetInstallationID(context.Background())
-	if err != nil {
-		t.Fatalf("second process GetInstallationID: %v", err)
-	}
-	assertNotHostnameOrStaticHash(t, second, host)
-	if second == first {
-		t.Fatalf("second process got identical fallback id %q, want distinct random id", second)
 	}
 }
 
@@ -670,7 +488,7 @@ func TestReadOnlyFallbackSubprocessHelper(t *testing.T) {
 		withHostName(t, host, nil)
 	}
 	withMachineID(t, "", errors.New("no machine id"))
-	if mode == "tempdir" {
+	if mode == "no_boot_id" {
 		withReadBootID(t, "", os.ErrNotExist)
 	}
 	id, err := New(zap.NewNop(), nil).GetInstallationID(context.Background())
@@ -705,18 +523,22 @@ func TestGetInstallationID_ReadOnlyHomeStableAcrossTwoOSProcesses(t *testing.T) 
 		}
 	})
 
-	t.Run("tempdir", func(t *testing.T) {
+	t.Run("no_boot_id_returns_empty_and_writes_no_temp_file", func(t *testing.T) {
 		homeDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(homeDir, ".keploy"), []byte("unwritable"), 0o444); err != nil {
 			t.Fatalf("plant .keploy blocker: %v", err)
 		}
 		sharedTmp := t.TempDir()
 
-		id1 := runReadOnlyFallbackSubprocess(t, "tempdir", host, homeDir, sharedTmp)
-		id2 := runReadOnlyFallbackSubprocess(t, "tempdir", host, homeDir, sharedTmp)
-		assertNotHostnameOrStaticHash(t, id1, host)
-		if id1 != id2 {
-			t.Fatalf("two OS processes diverged under tempdir: %q vs %q", id1, id2)
+		if got := runReadOnlyFallbackSubprocess(t, "no_boot_id", host, homeDir, sharedTmp); got != "" {
+			t.Fatalf("no_boot_id subprocess returned %q, want empty", got)
+		}
+		entries, readErr := os.ReadDir(sharedTmp)
+		if readErr != nil {
+			t.Fatalf("ReadDir(%s): %v", sharedTmp, readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero temp files in %s, found %d", sharedTmp, len(entries))
 		}
 	})
 
