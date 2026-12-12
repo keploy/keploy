@@ -63,6 +63,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 	if sess == nil {
 		return errors.New("recordV2: nil supervisor session")
 	}
+	ctx = supervisor.InheritBodySpillOpener(ctx, sess.Ctx)
 	defer sess.EndExchanges()
 	logger := sess.Logger
 	if logger == nil {
@@ -84,8 +85,73 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		openAtStopPerConn bool
 		openAtStopSkipped int
 		pendingRefused    *refusedExpectBodyFraming
+		activeRespSpill   *respSpillState
+		pendingConfirm    *pendingRealignEmit
+		gap               http1GapState
 	)
+	fallbackDest := fallbackDestForSession(sess)
+	emitConfirmed := func(p *pendingRealignEmit, notifyResynced bool) {
+		if p == nil {
+			return
+		}
+		if p.mock != nil {
+			if p.mock.Spec.Fault != nil {
+				noteFaultRecorded(logger, p.mock)
+			}
+			integrations.CallServed(ctx)
+			if emitV2(sess, logger, p.mock) {
+				p.final.recordOne.giveBack()
+			}
+		} else {
+			sess.MarkMockComplete()
+		}
+		if notifyResynced {
+			sess.NotifyResynced()
+		}
+	}
+	confirmPendingOnClientEOF := func(p *pendingRealignEmit) error {
+		if p == nil {
+			return nil
+		}
+		if _, ch := sess.EndedAtHole(fakeconn.FromClient); ch {
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: p.reqTs, ResTimestampMock: p.resTs},
+			}, p.exchName, errHTTP1ClientGap.Error())
+			sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", "http capture hole: "+errHTTP1ClientGap.Error())
+			utils.LogError(logger, errHTTP1ClientGap, "V2 HTTP record: client stream ended at capture hole before re-aligned exchange was confirmed; failing closed")
+			return errHTTP1ClientGap
+		}
+		if destHasUnreadBytes(sess.DestStream) {
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: p.reqTs, ResTimestampMock: p.resTs},
+			}, p.exchName, errHTTP1ResyncUnordered.Error())
+			sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", errHTTP1ResyncUnordered.Error())
+			utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: leftover unread server bytes at client EOF before re-aligned exchange was confirmed; failing closed")
+			return errHTTP1ResyncUnordered
+		}
+		if _, dh := sess.EndedAtHole(fakeconn.FromDest); dh {
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: p.reqTs, ResTimestampMock: p.resTs},
+			}, p.exchName, errHTTP1ResyncUnordered.Error())
+			sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", errHTTP1ResyncUnordered.Error())
+			utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: dest stream ended at capture hole before re-aligned exchange was confirmed; failing closed")
+			return errHTTP1ResyncUnordered
+		}
+		emitConfirmed(p, true)
+		return nil
+	}
 	defer func() {
+		activeRespSpill.close()
+		if pendingConfirm != nil {
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+			}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+			pendingConfirm = nil
+		}
 		h.finishOpenAtStopSession(openAtStopKey, openAtStopPerConn, logger, openAtStopSkipped)
 	}()
 
@@ -111,15 +177,32 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			err        error
 		)
 		if pendingRefused != nil {
-			carry, carriedFirst, hasCarried, derr := drainPendingRefusedBodyV2(sess.ClientStream, *pendingRefused)
+			carry, carriedFirst, hasCarried, derr := drainPendingRefusedBodyV2Gap(sess.ClientStream, *pendingRefused, &gap)
 			pendingRefused = nil
 			if derr != nil {
 				if errors.Is(derr, io.EOF) || errors.Is(derr, fakeconn.ErrClosed) {
+					cerr := confirmPendingOnClientEOF(pendingConfirm)
+					pendingConfirm = nil
+					if cerr != nil {
+						return cerr
+					}
 					logger.Debug("V2 HTTP record: client stream ended after 100-continue refusal", zap.Error(derr))
 					return nil
 				}
+				if errors.Is(derr, errHTTP1ClientGap) {
+					if pendingConfirm != nil {
+						sess.ReportLeftOutNamed(&models.Mock{
+							Kind: models.HTTP,
+							Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+						}, pendingConfirm.exchName, errHTTP1ClientGap.Error())
+						pendingConfirm = nil
+					}
+					sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", "http capture hole: "+derr.Error())
+					utils.LogError(logger, derr, "V2 HTTP record: capture hole on client request stream during post-refusal drain; failing closed")
+					return derr
+				}
 				derr = utils.WithholdInput(derr)
-				sess.ReportStoppedOn(models.HTTP, time.Now(), "http decode error: post-refusal body drain failed: "+derr.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", "http decode error: post-refusal body drain failed: "+derr.Error())
 				utils.LogError(logger, derr, "V2 HTTP record: failed to drain post-refusal body")
 				return derr
 			}
@@ -130,7 +213,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					sess.FloorAt(firstChunk.ConnSeq)
 				}
 			} else {
-				firstChunk, err = nextRequestV2(sess)
+				firstChunk, err = nextRequestV2(sess, &gap)
 			}
 		} else {
 			// --- Request side ---------------------------------------------
@@ -139,17 +222,81 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			// arrival timestamp. It is shown, not taken: readRequestV2 takes the
 			// request's bytes of it, so a request that starts partway through a
 			// chunk, after the request before it, carries that chunk's time.
-			firstChunk, err = nextRequestV2(sess)
+			firstChunk, err = nextRequestV2(sess, &gap)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
+				cerr := confirmPendingOnClientEOF(pendingConfirm)
+				pendingConfirm = nil
+				if cerr != nil {
+					return cerr
+				}
 				logger.Debug("V2 HTTP record: client stream ended at start of request", zap.Error(err))
 				return nil
+			}
+			if errors.Is(err, errHTTP1ClientGap) {
+				if pendingConfirm != nil {
+					sess.ReportLeftOutNamed(&models.Mock{
+						Kind: models.HTTP,
+						Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+					}, pendingConfirm.exchName, errHTTP1ClientGap.Error())
+					pendingConfirm = nil
+				}
+				sess.ReportStoppedOnNamed(models.HTTP, time.Now(), "", "http capture hole: "+err.Error())
+				utils.LogError(logger, err, "V2 HTTP record: capture hole on client request stream; failing closed")
+				return err
 			}
 			utils.LogError(logger, err, "V2 HTTP record: initial request read failed")
 			return err
 		}
 		reqTs, reqClock := firstChunk.ReadAt, firstChunk.ReadClock
+		if cgapErr := gap.checkClientChunk(firstChunk); cgapErr != nil {
+			if pendingConfirm != nil {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, cgapErr.Error())
+				pendingConfirm = nil
+			}
+			// Never parse untrusted post-hole client bytes as an exchange name.
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, "", "http capture hole: "+cgapErr.Error())
+			utils.LogError(logger, cgapErr, "V2 HTTP record: capture hole on client request stream; failing closed")
+			return cgapErr
+		}
+		earlyExchName := sanitizedExchangeNameFromRawReq(firstChunk.Bytes, fallbackDest)
+		if pendingConfirm != nil {
+			// Force FakeConn's lazy DropBefore(firstChunk.ConnSeq) to drain any
+			// buffered server chunks older than this request before checking
+			// FloorDroppedSeqNo. Keep pendingConfirm held until this exchange's
+			// own response proves out (or DestStream closes cleanly with zero
+			// unread bytes); combined with the Content-Length framing bound
+			// required to arm re-alignment, this blocks pipelined mispairing.
+			_, _ = sess.DestStream.PeekOrStop(closedStopCh)
+			if firstChunk.ConnSeq == 0 || (firstChunk.ConnSeq&1) != 1 ||
+				int32(firstChunk.ConnSeq-pendingConfirm.respLastSeq) <= 0 ||
+				sess.DestStream.FloorDroppedSeqNo() != pendingConfirm.destFloorAtDone {
+				// Either the next request was captured at or before the held
+				// re-aligned response (whole response dropped in the same hole
+				// burst or pipelined overlap), or DropBefore(firstChunk.ConnSeq)
+				// discarded leftover server bytes behind the held response
+				// (pipelined response mispair). Drop both and fail closed.
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, earlyExchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: re-aligned response failed order/residue confirmation against next request; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+		}
+		if gap.awaitingRealign {
+			if rerr := gap.validateNextRequest(firstChunk); rerr != nil {
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, earlyExchName, rerr.Error())
+				utils.LogError(logger, rerr, "V2 HTTP record: cannot safely re-align after response capture hole; failing closed")
+				return rerr
+			}
+		}
 		var reqBodyOmitted bool
 		var prefetchedResp []byte
 		var prefetchedFirst fakeconn.Chunk
@@ -160,16 +307,24 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 
 		// Read the request's header section first so we can see whether the
 		// client is waiting for 100 Continue before transmitting a body.
-		trailingInChunk, err := h.readRequestHeadV2(sess.ClientStream, &finalReq)
+		trailingInChunk, err := h.readRequestHeadV2Gap(sess.ClientStream, &finalReq, &gap)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				logger.Debug("V2 HTTP record: client stream closed mid-request", zap.Error(err))
 				return nil
 			}
 			err = utils.WithholdInput(err)
-			sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: request read failed: "+err.Error())
+			exchName := sanitizedExchangeNameFromRawReq(finalReq, fallbackDest)
+			if exchName == "" {
+				exchName = earlyExchName
+			}
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
 			utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
 			return err
+		}
+		exchName := sanitizedExchangeNameFromRawReq(finalReq, fallbackDest)
+		if exchName == "" {
+			exchName = earlyExchName
 		}
 
 		// When the client sent Expect: 100-continue with a framed body and no
@@ -177,14 +332,38 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		// (100 Continue vs early final response like 413) or the client
 		// sending its body anyway (eager / ExpectContinueTimeout).
 		if !trailingInChunk && awaitsContinue(finalReq) {
-			ec, ecErr := resolveExpectContinueV2(sess, requestMethod(finalReq), reqTs)
+			if gap.awaitingRealign || pendingConfirm != nil {
+				// Fail closed rather than attempting ConnSeq re-alignment or
+				// pending confirmation across an Expect: 100-continue handshake.
+				if pendingConfirm != nil {
+					sess.ReportLeftOutNamed(&models.Mock{
+						Kind: models.HTTP,
+						Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+					}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+					pendingConfirm = nil
+				}
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: cannot re-align across Expect: 100-continue handshake; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			ec, ecErr := resolveExpectContinueV2(sess, requestMethod(finalReq), reqTs, &gap)
 			if ecErr != nil {
+				if errors.Is(ecErr, errHTTP1ResponseGap) {
+					reason := http1ResponseGapReason
+					if mark, ok := sess.TakeMockIncomplete(); ok && mark != "" {
+						reason = mark
+					}
+					// No provable framed end during 100-continue handshake: fail closed.
+					sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, reason)
+					utils.LogError(logger, errHTTP1ResponseGap, "V2 HTTP record: capture hole during 100-continue handshake has no framed end; failing closed")
+					return errHTTP1ResponseGap
+				}
 				if errors.Is(ecErr, io.EOF) || errors.Is(ecErr, fakeconn.ErrClosed) {
 					logger.Debug("V2 HTTP record: stream closed during 100-continue handshake", zap.Error(ecErr))
 					return nil
 				}
 				ecErr = utils.WithholdInput(ecErr)
-				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+ecErr.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+ecErr.Error())
 				utils.LogError(logger, ecErr, "V2 HTTP record: failed to read response during 100-continue handshake")
 				return ecErr
 			}
@@ -203,7 +382,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			// Read the request body (if any), and never a byte past its end
 			// (readMessageV2), which is the start of the next request of a
 			// pipeline when its client sent them in one write.
-			if err := h.readRequestV2(sess.ClientStream, &finalReq); err != nil {
+			if err := h.readRequestV2Gap(sess.ClientStream, &finalReq, &gap); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 					logger.Debug("V2 HTTP record: client stream closed mid-request", zap.Error(err))
 					return nil
@@ -211,7 +390,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// The error can quote what the application sent (a parser's
 				// does): withheld wherever it goes.
 				err = utils.WithholdInput(err)
-				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: request read failed: "+err.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
 				return err
 			}
@@ -260,14 +439,16 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				if stopAt.IsZero() {
 					stopAt, _ = streamEndedStopAt(sess)
 				}
-				if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+				// No response body or RespBodySpill is attached here, so
+				// recordFault cannot hit a spill write failure; discard leftOut.
+				if _, recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
 					Req:              finalReq,
 					ReqTimestampMock: reqTs,
 					ResTimestampMock: openAtStopResTimestamp(reqTs, reqTs, stopAt),
 					ReqClock:         reqClock,
 					ReqBodyOmitted:   reqBodyOmitted,
 					Fault:            fault,
-				}, destPort, reqTs); recErr != nil {
+				}, destPort, reqTs, exchName); recErr != nil {
 					return recErr
 				}
 			} else {
@@ -352,6 +533,26 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				break
 			}
 		}
+		if pendingConfirm != nil {
+			if sess.DestStream.FloorDroppedSeqNo() != pendingConfirm.destFloorAtDone {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: DropBefore discarded leftover server bytes behind unconfirmed re-aligned response; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) && !destHasUnreadBytes(sess.DestStream) {
+					if _, dh := sess.EndedAtHole(fakeconn.FromDest); !dh {
+						emitConfirmed(pendingConfirm, true)
+						pendingConfirm = nil
+					}
+				}
+			}
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed) {
 				// The stream ended with nothing of a response. A side of the
@@ -404,14 +605,17 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 							}
 							resAt = openAtStopResTimestamp(reqTs, reqTs, stopAt)
 						}
-						return h.recordFault(ctx, sess, logger, &FinalHTTP{
+						// No response body or RespBodySpill is attached here, so
+						// recordFault cannot hit a spill write failure; discard leftOut.
+						_, recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
 							Req:              finalReq,
 							ReqTimestampMock: reqTs,
 							ResTimestampMock: resAt,
 							ReqClock:         reqClock,
 							ReqBodyOmitted:   reqBodyOmitted,
 							Fault:            fault,
-						}, destPort, reqTs)
+						}, destPort, reqTs, exchName)
+						return recErr
 					}
 				}
 				if sess.EndedWhereClientStopped() {
@@ -423,15 +627,98 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 						"nothing is recorded for the call", zap.Error(err))
 					return nil
 				}
+				if holeReason, hole := sess.EndedAtHole(fakeconn.FromDest); hole {
+					if holeReason == "" {
+						holeReason = http1ResponseGapReason
+					}
+					if mark, ok := sess.TakeMockIncomplete(); ok && mark != "" && mark != holeReason {
+						holeReason = mark + ": " + holeReason
+					}
+					sess.ReportLeftOutNamed(&models.Mock{
+						Kind: models.HTTP,
+						Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: reqTs},
+					}, exchName, holeReason)
+					logger.Debug("V2 HTTP record: dest stream ended at capture hole before response", zap.Error(err))
+					return nil
+				}
 				logger.Debug("V2 HTTP record: dest stream ended before response", zap.Error(err))
 				return nil
 			}
 			// The error can quote what the application sent (a parser's
 			// does): withheld wherever it goes.
 			err = utils.WithholdInput(err)
-			sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: initial response read failed: "+err.Error())
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: initial response read failed: "+err.Error())
 			utils.LogError(logger, err, "V2 HTTP record: initial response read failed")
 			return err
+		}
+		var verifyRealignStatus bool
+		var justRealigned bool
+		var confirmingPending bool
+		var realignLastRespSeq uint32
+		if gap.awaitingRealign {
+			statusDone, rerr := gap.validateRealignedResponseChunk(sess.DestStream, firstChunk.ConnSeq, firstRespChunk)
+			if rerr != nil {
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, rerr.Error())
+				utils.LogError(logger, rerr, "V2 HTTP record: re-aligned response failed ConnSeq/status-line guard; failing closed")
+				return rerr
+			}
+			verifyRealignStatus = !statusDone
+			justRealigned = true
+			realignLastRespSeq = firstRespChunk.ConnSeq
+		} else if pendingConfirm != nil {
+			gap.resetExchangeResp()
+			if gap.checkDestGap(sess.DestStream, firstRespChunk) {
+				// Capture hole before the confirming exchange's first response
+				// byte leaves pendingConfirm unconfirmed; fail closed.
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: capture hole before confirming exchange's response; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			if firstRespChunk.ConnSeq == 0 || (firstRespChunk.ConnSeq&1) != 0 || int32(firstRespChunk.ConnSeq-firstChunk.ConnSeq) <= 0 {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: confirming exchange response failed ConnSeq order check; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			statusDone, valid := validateHTTP1StatusLinePrefix(firstRespChunk.Bytes)
+			if !valid {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncInvalidStatus.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncInvalidStatus.Error())
+				utils.LogError(logger, errHTTP1ResyncInvalidStatus, "V2 HTTP record: confirming exchange response did not start with a valid HTTP/1 status line; failing closed")
+				return errHTTP1ResyncInvalidStatus
+			}
+			confirmingPending = true
+			verifyRealignStatus = !statusDone
+			realignLastRespSeq = firstRespChunk.ConnSeq
+			gap.commitDestChunk(firstRespChunk)
+		} else if !hasPrefetchedResp {
+			gap.resetExchangeResp()
+			if gap.checkDestGap(sess.DestStream, firstRespChunk) {
+				// Capture hole occurred before the first response byte of this
+				// exchange: without an intact pre-hole Content-Length header,
+				// there is no provable framed end, so fail closed and name the loss.
+				reason := http1ResponseGapReason
+				if mark, ok := sess.TakeMockIncomplete(); ok && mark != "" {
+					reason = mark
+				}
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, reason)
+				utils.LogError(logger, errHTTP1ResponseGap, "V2 HTTP record: capture hole before first response byte has no framed end; failing closed")
+				return errHTTP1ResponseGap
+			}
+			gap.commitDestChunk(firstRespChunk)
 		}
 		var finalResp []byte
 		resTs := firstRespChunk.WrittenAt
@@ -461,9 +748,42 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		if !handledOpenAtStop {
 			bodyStop = sess.RecordingStop(reqTs)
 		}
+		activeRespSpill.close()
+		activeRespSpill = &respSpillState{}
+		respBytesRead := func() int64 {
+			return int64(len(finalResp)) + activeRespSpill.bodyRead
+		}
+		onDestChunk := func(c fakeconn.Chunk) error {
+			if gap.checkDestGap(sess.DestStream, c) {
+				return errHTTP1ResponseGap
+			}
+			if justRealigned || confirmingPending {
+				if c.ConnSeq == 0 || (c.ConnSeq&1) != 0 {
+					return errHTTP1ResyncUnordered
+				}
+				if c.ConnSeq != realignLastRespSeq {
+					if berr := validateRealignedEventBoundary(firstChunk.ConnSeq, realignLastRespSeq, c.ConnSeq, respBytesRead()); berr != nil {
+						return berr
+					}
+					realignLastRespSeq = c.ConnSeq
+				}
+			}
+			if verifyRealignStatus {
+				preview := append(append([]byte(nil), finalResp...), c.Bytes...)
+				done, valid := validateHTTP1StatusLinePrefix(preview)
+				if !valid {
+					return errHTTP1ResyncInvalidStatus
+				}
+				if done {
+					verifyRealignStatus = false
+				}
+			}
+			gap.commitDestChunk(c)
+			return nil
+		}
 		// lastRead is when the upstream last sent anything for the call, by
 		// capture time (ReadAt), the clock the stop's decisions read.
-		gotLastWritten, err := readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, bodyStop, &lastRead)
+		gotLastWritten, err := readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, bodyStop, &lastRead, handledOpenAtStop, onDestChunk)
 		for errors.Is(err, fakeconn.ErrStopped) {
 			stopAt, held, herr := bodyHeldAtStop(sess)
 			var lw time.Time
@@ -476,43 +796,188 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			case !held:
 				// Bytes captured before the stop are still to come: read on
 				// to the stop's mark.
-				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, closedStopCh, &lastRead)
+				lw, err = readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, closedStopCh, &lastRead, handledOpenAtStop, onDestChunk)
 			default:
-				if fault := openAtStopAfterHead(sess, finalReq, finalResp, lastRead, stopAt); fault != nil {
-					if openAtStopKey == nil {
-						openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
-					}
-					if h.takeOpenAtStopSlot(openAtStopKey) {
-						resAt := resTs
-						if !gotLastWritten.IsZero() {
-							resAt = gotLastWritten
+				if justRealigned || confirmingPending {
+					if rerr := validateRealignedResponseEnd(sess.DestStream, firstChunk.ConnSeq, realignLastRespSeq, respBytesRead()); rerr != nil {
+						if pendingConfirm != nil {
+							sess.ReportLeftOutNamed(&models.Mock{
+								Kind: models.HTTP,
+								Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+							}, pendingConfirm.exchName, rerr.Error())
+							pendingConfirm = nil
 						}
-						resAt = openAtStopResTimestamp(reqTs, resAt, stopAt)
-						if recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
-							Req:              finalReq,
-							Resp:             append([]byte(nil), finalResp...),
-							ReqTimestampMock: reqTs,
-							ResTimestampMock: resAt,
-							ReqClock:         reqClock,
-							ReqBodyOmitted:   reqBodyOmitted,
-							RespWrites:       append([]respWrite(nil), respWrites...),
-							Fault:            fault,
-						}, destPort, reqTs); recErr != nil {
-							return recErr
-						}
-					} else {
-						openAtStopSkipped++
+						sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, rerr.Error())
+						utils.LogError(logger, rerr, "V2 HTTP record: re-aligned open-at-stop response failed copied_seq proof; failing closed")
+						return rerr
 					}
-					handledOpenAtStop = true
+					if confirmingPending && pendingConfirm != nil {
+						if sess.DestStream.FloorDroppedSeqNo() != pendingConfirm.destFloorAtDone {
+							sess.ReportLeftOutNamed(&models.Mock{
+								Kind: models.HTTP,
+								Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+							}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+							pendingConfirm = nil
+							sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+							return errHTTP1ResyncUnordered
+						}
+						emitConfirmed(pendingConfirm, true)
+						pendingConfirm = nil
+					}
+				}
+				if activeRespSpill.spillErr == nil {
+					if fault := openAtStopAfterHeadWithSpill(sess, finalReq, finalResp, activeRespSpill.bodyRead, lastRead, stopAt); fault != nil {
+						if openAtStopKey == nil {
+							openAtStopKey, openAtStopPerConn = openAtStopSessionKey(sess)
+						}
+						if h.takeOpenAtStopSlot(openAtStopKey) {
+							resAt := resTs
+							if !gotLastWritten.IsZero() {
+								resAt = gotLastWritten
+							}
+							resAt = openAtStopResTimestamp(reqTs, resAt, stopAt)
+							if leftOut, recErr := h.recordFault(ctx, sess, logger, &FinalHTTP{
+								Req:                finalReq,
+								Resp:               append([]byte(nil), finalResp...),
+								RespBodySpill:      activeRespSpill.spill,
+								RespSpillInTrailer: activeRespSpill.chunkFramer.inTrailer(),
+								ReqTimestampMock:   reqTs,
+								ResTimestampMock:   resAt,
+								ReqClock:           reqClock,
+								ReqBodyOmitted:     reqBodyOmitted,
+								RespWrites:         append([]respWrite(nil), respWrites...),
+								Fault:              fault,
+							}, destPort, reqTs, exchName); recErr != nil {
+								return recErr
+							} else if leftOut {
+								h.releaseOpenAtStopSlot(openAtStopKey)
+							}
+						} else {
+							openAtStopSkipped++
+						}
+						handledOpenAtStop = true
+						activeRespSpill.close()
+						activeRespSpill.discard = true
+					}
 				}
 				// The rest, if it ever comes, is read for the connection's
 				// framing only once the call is recorded open at the stop
 				// (handledOpenAtStop, below), and as before when it is not.
-				lw, err = readMessageV2OrStop(sess.DestStream, &finalResp, frame, &respWrites, nil, &lastRead)
+				lw, err = readResponseV2OrStopWithHook(ctx, sess.DestStream, &finalResp, activeRespSpill, frame, &respWrites, nil, &lastRead, handledOpenAtStop, onDestChunk)
 			}
 			if !lw.IsZero() {
 				gotLastWritten = lw
 			}
+		}
+		if errors.Is(err, errHTTP1ResponseGap) {
+			// A capture hole arrived mid-response. The post-gap chunk was left
+			// unconsumed on DestStream. If this exchange was confirming a prior
+			// re-aligned exchange, confirm it only if this exchange already
+			// proved a complete HTTP/1 status line and exact copied_seq prefix
+			// with no dropped server bytes ahead of it; otherwise fail closed.
+			preHoleBytes := respBytesRead()
+			if confirmingPending && pendingConfirm != nil {
+				if !verifyRealignStatus &&
+					realignCopiedSeqMatches(firstChunk.ConnSeq, realignLastRespSeq, preHoleBytes) &&
+					sess.DestStream.FloorDroppedSeqNo() == pendingConfirm.destFloorAtDone {
+					// Emit the confirmed exchange without calling NotifyResynced:
+					// hole #2 is now active, so the connection's unrecorded span
+					// must stay open until re-alignment is confirmed after hole #2.
+					emitConfirmed(pendingConfirm, false)
+					pendingConfirm = nil
+				} else {
+					activeRespSpill.close()
+					sess.ReportLeftOutNamed(&models.Mock{
+						Kind: models.HTTP,
+						Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+					}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+					pendingConfirm = nil
+					sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+					utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: capture hole interrupted confirming exchange before status/copied_seq proof; failing closed")
+					return errHTTP1ResyncUnordered
+				}
+			}
+			activeRespSpill.close()
+			if !gotLastWritten.IsZero() {
+				resTs = gotLastWritten
+			}
+			reason := http1ResponseGapReason
+			if mark, ok := sess.TakeMockIncomplete(); ok && mark != "" {
+				reason = mark
+			}
+			var minNext uint32
+			var hasMinNext bool
+			if !hasPrefetchedResp && gap.hasRespMaxSeq {
+				minNext, hasMinNext = damagedResponseMinNextCopiedSeq(firstChunk.ConnSeq, gap.respMaxSeq, finalResp, preHoleBytes, requestMethod(finalReq))
+			}
+			if !hasMinNext {
+				// Re-align only when the damaged response has a provable
+				// Content-Length framed end; chunked, head-cut, or unbounded
+				// responses fail closed for the rest of the connection so
+				// back-to-back embedded messages can never produce wrong mocks.
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, reason)
+				utils.LogError(logger, errHTTP1ResponseGap, "V2 HTTP record: response capture hole has no provable Content-Length framed end; failing closed")
+				return errHTTP1ResponseGap
+			}
+			// Void only this damaged exchange (report it by sanitized name) and
+			// re-align on the next keep-alive request via DropBefore + status check.
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
+			}, exchName, reason)
+			gap.beginRealign(sess.DestStream, firstChunk.ConnSeq, minNext)
+			continue
+		}
+		if errors.Is(err, errHTTP1ResyncUnordered) {
+			if pendingConfirm != nil {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, err.Error())
+				pendingConfirm = nil
+			}
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, err.Error())
+			utils.LogError(logger, err, "V2 HTTP record: re-aligned response failed kernel copied_seq alignment proof; failing closed")
+			return err
+		}
+		if errors.Is(err, errHTTP1ResyncInvalidStatus) || (verifyRealignStatus && err != nil) {
+			rerr := errHTTP1ResyncInvalidStatus
+			if pendingConfirm != nil {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, rerr.Error())
+				pendingConfirm = nil
+			}
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, rerr.Error())
+			utils.LogError(logger, rerr, "V2 HTTP record: re-aligned response failed HTTP/1 status-line check; failing closed")
+			return rerr
+		}
+		confirmingValidated := false
+		if (justRealigned || confirmingPending) && (err == nil || (errors.Is(err, io.EOF) && !func() bool { _, dh := sess.EndedAtHole(fakeconn.FromDest); return dh }())) {
+			if rerr := validateRealignedResponseEnd(sess.DestStream, firstChunk.ConnSeq, realignLastRespSeq, respBytesRead()); rerr != nil {
+				if pendingConfirm != nil {
+					sess.ReportLeftOutNamed(&models.Mock{
+						Kind: models.HTTP,
+						Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+					}, pendingConfirm.exchName, rerr.Error())
+					pendingConfirm = nil
+				}
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, rerr.Error())
+				utils.LogError(logger, rerr, "V2 HTTP record: re-aligned response failed kernel copied_seq end-offset proof; failing closed")
+				return rerr
+			}
+			if confirmingPending && pendingConfirm != nil && sess.DestStream.FloorDroppedSeqNo() != pendingConfirm.destFloorAtDone {
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: pendingConfirm.reqTs, ResTimestampMock: pendingConfirm.resTs},
+				}, pendingConfirm.exchName, errHTTP1ResyncUnordered.Error())
+				pendingConfirm = nil
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: DropBefore discarded leftover server bytes during confirming exchange; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			confirmingValidated = confirmingPending
 		}
 		// A 101 (Switching Protocols) is the connection's last HTTP message:
 		// the protocol it switched to carries the rest (passUpgradeThrough).
@@ -530,15 +995,60 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					return nil
 				}
 				err = utils.WithholdInput(err)
-				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+err.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
 				return err
+			}
+			if confirmingPending && pendingConfirm != nil {
+				emitConfirmed(pendingConfirm, true)
+				pendingConfirm = nil
 			}
 			sess.MarkMockComplete()
 			exchanges++
 			if upgraded {
 				passUpgradeThrough(sess)
 				return nil
+			}
+			if tunnelFollows(requestMethod(finalReq), status) {
+				sess.ReportTunnel(requestTarget(finalReq))
+				return nil
+			}
+			continue
+		}
+		if activeRespSpill.spillErr != nil && (err == nil || errors.Is(err, io.EOF) || errors.Is(err, fakeconn.ErrClosed)) {
+			// A spill write failed mid-body; the rest of the body was drained in
+			// discard mode to preserve HTTP/1 framing. Leave only this exchange
+			// out with a named spill-failure reason and keep recording later
+			// exchanges on the connection.
+			activeRespSpill.close()
+			if !gotLastWritten.IsZero() {
+				resTs = gotLastWritten
+			}
+			reason := supervisor.LeftOutBodySpillFailed + ": " + activeRespSpill.spillErr.Error()
+			if mark, ok := sess.TakeMockIncomplete(); ok {
+				reason = mark + ": " + reason
+			}
+			logger.Warn("V2 HTTP record: response body spill failed; exchange left out and connection kept",
+				zap.Error(activeRespSpill.spillErr))
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
+			}, exchName, reason)
+			if confirmingValidated && pendingConfirm != nil {
+				emitConfirmed(pendingConfirm, true)
+				pendingConfirm = nil
+			}
+			if err != nil {
+				return nil
+			}
+			if upgraded {
+				passUpgradeThrough(sess)
+				return nil
+			}
+			if reqBodyOmitted {
+				if f, ok := parseRefusedExpectBodyFraming(finalReq); ok {
+					pendingRefused = &f
+				}
 			}
 			if tunnelFollows(requestMethod(finalReq), status) {
 				sess.ReportTunnel(requestTarget(finalReq))
@@ -597,7 +1107,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// The error can quote what the application sent (a parser's
 				// does): withheld wherever it goes.
 				err = utils.WithholdInput(err)
-				sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: response read failed: "+err.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
 				return err
 			}
@@ -626,7 +1136,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			readInPart := sess.Opts.SkipTLSMITM && sess.EndedWithConnection(fakeconn.FromDest)
 			var f *models.Fault
 			if stopped && !readInPart {
-				f = openAtStopAfterHead(sess, finalReq, finalResp, lastRead, stopAt)
+				f = openAtStopAfterHeadWithSpill(sess, finalReq, finalResp, activeRespSpill.bodyRead, lastRead, stopAt)
 			}
 			if f != nil {
 				if openAtStopKey == nil {
@@ -654,10 +1164,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					reason = mark + ": " + reason
 				}
 				logger.Debug("V2 HTTP record: the client's end came partway through the response, and records no fault; the exchange is left out")
-				sess.ReportLeftOut(&models.Mock{
+				sess.ReportLeftOutNamed(&models.Mock{
 					Kind: models.HTTP,
 					Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
-				}, reason)
+				}, exchName, reason)
 				return nil
 			}
 			fault = partAnswerFault(sess)
@@ -679,10 +1189,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 					reason = mark + ": " + reason
 				}
 				logger.Debug("V2 HTTP record: the client closed the connection partway through the response; the exchange is left out")
-				sess.ReportLeftOut(&models.Mock{
+				sess.ReportLeftOutNamed(&models.Mock{
 					Kind: models.HTTP,
 					Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
-				}, reason)
+				}, exchName, reason)
 				return nil
 			}
 			if fault.OpenAtStop {
@@ -692,6 +1202,22 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			}
 		}
 		method := requestMethod(finalReq)
+		if streamEnded && fault == nil && !bodyEndsAtClose(finalResp, method) {
+			if holeReason, hole := sess.EndedAtHole(fakeconn.FromDest); hole {
+				if holeReason == "" {
+					holeReason = http1ResponseGapReason
+				}
+				if mark, ok := sess.TakeMockIncomplete(); ok && mark != "" && mark != holeReason {
+					holeReason = mark + ": " + holeReason
+				}
+				logger.Debug("V2 HTTP record: dest stream ended at a capture hole mid-response; the exchange is left out")
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
+				}, exchName, holeReason)
+				return nil
+			}
+		}
 		if fault == nil && bodyEndsAtClose(finalResp, method) && !closeEnded(sess, streamEnded) {
 			_, _, status, _ := messageHead(finalResp, true)
 			if h.recordsNothing(ctx, finalReq, status, destPort, sess.Opts) {
@@ -714,24 +1240,28 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				reason = mark + ": " + reason
 			}
 			logger.Debug("V2 HTTP record: the response's body ends at the upstream's close, which its read did not reach; the exchange is left out")
-			sess.ReportLeftOut(&models.Mock{
+			sess.ReportLeftOutNamed(&models.Mock{
 				Kind: models.HTTP,
 				Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
-			}, reason)
+			}, exchName, reason)
 			return nil
 		}
 		final := &FinalHTTP{
-			Req:              finalReq,
-			Resp:             finalResp,
-			ReqTimestampMock: reqTs,
-			ResTimestampMock: resTs,
-			ReqClock:         reqClock,
-			ReqBodyOmitted:   reqBodyOmitted,
-			RespReadInPart:   streamEnded && sess.Opts.SkipTLSMITM && sess.EndedWithConnection(fakeconn.FromDest),
-			RespWrites:       respWrites,
-			Fault:            fault,
+			Req:                finalReq,
+			Resp:               finalResp,
+			RespBodySpill:      activeRespSpill.spill,
+			RespSpillInTrailer: activeRespSpill.chunkFramer.inTrailer(),
+			ReqTimestampMock:   reqTs,
+			ResTimestampMock:   resTs,
+			ReqClock:           reqClock,
+			ReqBodyOmitted:     reqBodyOmitted,
+			RespReadInPart:     streamEnded && sess.Opts.SkipTLSMITM && sess.EndedWithConnection(fakeconn.FromDest),
+			RespWrites:         respWrites,
+			Fault:              fault,
 		}
+		finalResp = nil
 		mock, err := h.buildHTTPMock(ctx, final, destPort, sess.ClientConnID, sess.Opts)
+		activeRespSpill.close()
 		if err != nil && readClosed {
 			// The session closed the response's stream under its read (the
 			// supervisor's abort, once the parser's context has ended or the
@@ -747,40 +1277,120 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			}
 			// The error can quote what the application sent: withheld.
 			logger.Debug("V2 HTTP record: the response's read was closed before its end; the exchange is left out", zap.Error(utils.WithholdInput(err)))
-			sess.ReportLeftOut(&models.Mock{
+			sess.ReportLeftOutNamed(&models.Mock{
 				Kind: models.HTTP,
 				Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
-			}, reason)
+			}, exchName, reason)
 			return nil
+		}
+		var scratchSpillErr *respSpillWriteError
+		if errors.As(err, &scratchSpillErr) {
+			if fault != nil && fault.OpenAtStop {
+				h.releaseOpenAtStopSlot(openAtStopKey)
+			}
+			reason := supervisor.LeftOutBodySpillFailed + ": " + scratchSpillErr.Error()
+			if mark, ok := sess.TakeMockIncomplete(); ok {
+				reason = mark + ": " + reason
+			}
+			logger.Warn("V2 HTTP record: response body scratch spill failed; exchange left out and connection kept",
+				zap.Error(scratchSpillErr))
+			sess.ReportLeftOutNamed(&models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
+			}, exchName, reason)
+			if confirmingValidated && pendingConfirm != nil {
+				emitConfirmed(pendingConfirm, true)
+				pendingConfirm = nil
+			}
+			if streamEnded || readClosed {
+				return nil
+			}
+			if upgraded {
+				passUpgradeThrough(sess)
+				return nil
+			}
+			if reqBodyOmitted && fault == nil {
+				if f, ok := parseRefusedExpectBodyFraming(finalReq); ok {
+					pendingRefused = &f
+				}
+			}
+			if tunnelFollows(method, status) {
+				sess.ReportTunnel(requestTarget(finalReq))
+				return nil
+			}
+			continue
 		}
 		if err != nil {
 			// The error can quote what the application sent (a parser's
 			// does): withheld wherever it goes.
 			err = utils.WithholdInput(err)
-			sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: "+err.Error())
+			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: "+err.Error())
 			utils.LogError(logger, err, "V2 HTTP record: failed to build mock")
 			return err
 		}
-		if mock != nil && mock.Spec.Fault != nil {
-			noteFaultRecorded(logger, mock)
-		}
-		if mock != nil {
-			// Recorded, not passed through: under the proven switch the
-			// connection's local destination is listed mocked
-			// (integrations.CallServed).
-			integrations.CallServed(ctx)
-			// EmitMock takes the incomplete-mock flag itself. Clearing it
-			// again here would wipe a mark set while EmitMock delivered
-			// (on another goroutine, meanwhile): that mark is the
-			// next exchange's, whose mock would then be recorded with
-			// nothing reporting it.
-			if emitV2(sess, logger, mock) {
-				final.recordOne.giveBack()
+		if justRealigned {
+			eof, ambiguous := clientChunkCapturedAtOrBeforeResp(sess.ClientStream, realignLastRespSeq)
+			if ambiguous {
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: re-aligned response overlapped next client request; failing closed")
+				return errHTTP1ResyncUnordered
+			}
+			candidate := &pendingRealignEmit{
+				mock:            mock,
+				final:           final,
+				exchName:        exchName,
+				reqTs:           reqTs,
+				resTs:           resTs,
+				respFirstSeq:    firstRespChunk.ConnSeq,
+				respLastSeq:     realignLastRespSeq,
+				destFloorAtDone: sess.DestStream.FloorDroppedSeqNo(),
+			}
+			if eof {
+				if cerr := confirmPendingOnClientEOF(candidate); cerr != nil {
+					return cerr
+				}
+			} else if upgraded || tunnelFollows(method, status) {
+				// Cannot defer confirmation across a protocol switch/tunnel.
+				sess.ReportLeftOutNamed(&models.Mock{
+					Kind: models.HTTP,
+					Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: resTs},
+				}, exchName, errHTTP1ResyncUnordered.Error())
+				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, errHTTP1ResyncUnordered.Error())
+				utils.LogError(logger, errHTTP1ResyncUnordered, "V2 HTTP record: cannot confirm re-aligned upgrade/tunnel; failing closed")
+				return errHTTP1ResyncUnordered
+			} else {
+				// Hold every re-aligned exchange until ClientStream either
+				// closes cleanly (with no client hole and no leftover server
+				// bytes) or the next exchange's own response proves out with
+				// zero leftover server bytes skipped by DropBefore.
+				pendingConfirm = candidate
 			}
 		} else {
-			// Nothing recorded for this exchange (a passthrough), so a mark
-			// set during it must not leave out the next exchange's mock.
-			sess.MarkMockComplete()
+			if confirmingPending && pendingConfirm != nil {
+				emitConfirmed(pendingConfirm, true)
+				pendingConfirm = nil
+			}
+			if mock != nil && mock.Spec.Fault != nil {
+				noteFaultRecorded(logger, mock)
+			}
+			if mock != nil {
+				// Recorded, not passed through: under the proven switch the
+				// connection's local destination is listed mocked
+				// (integrations.CallServed).
+				integrations.CallServed(ctx)
+				// EmitMock takes the incomplete-mock flag itself. Clearing it
+				// again here would wipe a mark set while EmitMock delivered
+				// (on another goroutine, meanwhile): that mark is the
+				// next exchange's, whose mock would then be recorded with
+				// nothing reporting it.
+				if emitV2(sess, logger, mock) {
+					final.recordOne.giveBack()
+				}
+			} else {
+				// Nothing recorded for this exchange (a passthrough), so a mark
+				// set during it must not leave out the next exchange's mock.
+				sess.MarkMockComplete()
+			}
 		}
 		if upgraded {
 			passUpgradeThrough(sess)
@@ -887,6 +1497,17 @@ func (h *HTTP) takeOpenAtStopSlot(key any) bool {
 	return false
 }
 
+func (h *HTTP) releaseOpenAtStopSlot(key any) {
+	if key == nil {
+		return
+	}
+	h.openAtStop.mu.Lock()
+	defer h.openAtStop.mu.Unlock()
+	if c, ok := h.openAtStop.sessions[key]; ok && c.emitted > 0 {
+		c.emitted--
+	}
+}
+
 func (h *HTTP) finishOpenAtStopSession(key any, perConn bool, logger *zap.Logger, localSkipped int) {
 	if key == nil || (localSkipped == 0 && !perConn) {
 		return
@@ -982,6 +1603,10 @@ var openAtStopAfterHeadQuiet = 2 * time.Second
 // stopAt the stop's or client-end's capture instant (bodyHeldAtStop,
 // streamEndedStopAt).
 func openAtStopAfterHead(sess *supervisor.Session, req, resp []byte, lastHeard, stopAt time.Time) *models.Fault {
+	return openAtStopAfterHeadWithSpill(sess, req, resp, 0, lastHeard, stopAt)
+}
+
+func openAtStopAfterHeadWithSpill(sess *supervisor.Session, req, resp []byte, spilledBodyBytes int64, lastHeard, stopAt time.Time) *models.Fault {
 	_, bodyStart, status, headWhole := messageHead(resp, true)
 	if !headWhole || status == http.StatusSwitchingProtocols {
 		return nil
@@ -998,7 +1623,7 @@ func openAtStopAfterHead(sess *supervisor.Session, req, resp []byte, lastHeard, 
 	}
 	f := openAtStopFault()
 	f.AfterHead = true
-	if len(resp) > bodyStart {
+	if len(resp) > bodyStart || spilledBodyBytes > 0 {
 		f.Observed = "the head and part of the body, then no more of the answer by the recording's end"
 	} else {
 		f.Observed = "the head, then no more of the answer by the recording's end"
@@ -1346,27 +1971,49 @@ func closeEnded(sess *supervisor.Session, streamEnded bool) bool {
 
 // recordFault builds and emits the mock of a call that got no answer, with the
 // fault it ended in, and ends the connection's recording: its stream has
-// ended.
-func (h *HTTP) recordFault(ctx context.Context, sess *supervisor.Session, logger *zap.Logger, m *FinalHTTP, destPort uint, reqTs time.Time) error {
+// ended. The returned bool is true when the exchange was left out due to a
+// body spill write failure (with err == nil) so callers that reserved an
+// open-at-stop slot can release it.
+func (h *HTTP) recordFault(ctx context.Context, sess *supervisor.Session, logger *zap.Logger, m *FinalHTTP, destPort uint, reqTs time.Time, exchName string) (bool, error) {
 	mock, err := h.buildHTTPMock(ctx, m, destPort, sess.ClientConnID, sess.Opts)
+	var spillErr *respSpillWriteError
+	if errors.As(err, &spillErr) {
+		reason := supervisor.LeftOutBodySpillFailed + ": " + spillErr.Error()
+		if mark, ok := sess.TakeMockIncomplete(); ok {
+			reason = mark + ": " + reason
+		}
+		logger.Warn("V2 HTTP record: response body scratch spill failed on fault mock; exchange left out and connection kept",
+			zap.Error(spillErr))
+		if exchName == "" {
+			exchName = sanitizedExchangeNameFromRawReq(m.Req, fallbackDestForSession(sess))
+		}
+		sess.ReportLeftOutNamed(&models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: m.ResTimestampMock},
+		}, exchName, reason)
+		return true, nil
+	}
 	if err != nil {
 		// The error can quote what the application sent (a parser's
 		// does): withheld wherever it goes.
 		err = utils.WithholdInput(err)
-		sess.ReportStoppedOn(models.HTTP, reqTs, "http decode error: "+err.Error())
+		if exchName == "" {
+			exchName = sanitizedExchangeNameFromRawReq(m.Req, fallbackDestForSession(sess))
+		}
+		sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: "+err.Error())
 		utils.LogError(logger, err, "V2 HTTP record: failed to build the mock of a call that ended in a fault")
-		return err
+		return false, err
 	}
 	if mock == nil {
 		sess.MarkMockComplete()
-		return nil
+		return false, nil
 	}
 	noteFaultRecorded(logger, mock)
 	integrations.CallServed(ctx)
 	if emitV2(sess, logger, mock) {
 		m.recordOne.giveBack()
 	}
-	return nil
+	return false, nil
 }
 
 // leftOutRefusedAtStop is the reason the session leaves out a mock it refused
@@ -1437,7 +2084,7 @@ func noteFaultRecorded(logger *zap.Logger, mock *models.Mock) {
 // what the server sent after that one was captured, and it is the connection's
 // first request when the capture began after the CRLF of a request it does not
 // have. The request's first chunk therefore always holds request bytes.
-func nextRequestV2(sess *supervisor.Session) (fakeconn.Chunk, error) {
+func nextRequestV2(sess *supervisor.Session, gap *http1GapState) (fakeconn.Chunk, error) {
 	for {
 		c, err := sess.ClientStream.Peek()
 		if err != nil {
@@ -1445,6 +2092,11 @@ func nextRequestV2(sess *supervisor.Session) (fakeconn.Chunk, error) {
 		}
 		if emptyLinesBefore(c.Bytes) < len(c.Bytes) {
 			break
+		}
+		if gap != nil {
+			if gerr := gap.checkClientChunk(c); gerr != nil {
+				return fakeconn.Chunk{}, gerr
+			}
 		}
 		if _, err := sess.ClientStream.ReadChunk(); err != nil {
 			return fakeconn.Chunk{}, err
@@ -1460,6 +2112,10 @@ func nextRequestV2(sess *supervisor.Session) (fakeconn.Chunk, error) {
 // (meaning the client transmitted body bytes in the same write without waiting
 // for 100 Continue).
 func (h *HTTP) readRequestHeadV2(stream *fakeconn.FakeConn, finalReq *[]byte) (trailingInChunk bool, err error) {
+	return h.readRequestHeadV2Gap(stream, finalReq, nil)
+}
+
+func (h *HTTP) readRequestHeadV2Gap(stream *fakeconn.FakeConn, finalReq *[]byte, gap *http1GapState) (trailingInChunk bool, err error) {
 	for {
 		if _, bodyStart, _, ok := messageHead(*finalReq, false); ok {
 			*finalReq = (*finalReq)[:bodyStart]
@@ -1469,6 +2125,11 @@ func (h *HTTP) readRequestHeadV2(stream *fakeconn.FakeConn, finalReq *[]byte) (t
 		c, perr := stream.Peek()
 		if perr != nil {
 			return false, perr
+		}
+		if gap != nil {
+			if gerr := gap.checkClientChunk(c); gerr != nil {
+				return false, gerr
+			}
 		}
 		from := len(*finalReq)
 		*finalReq = append(*finalReq, c.Bytes...)
@@ -1579,7 +2240,7 @@ func peekEitherStream(sess *supervisor.Session, stopCh <-chan struct{}) (dChunk 
 //     respHead so recordV2 reads the client body and finishes the response);
 //     if the 2xx response ends completely before any client body byte arrives
 //     (answer-before-body), bodyOmitted=true.
-func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-chan struct{}) (expectContinueOutcome, error) {
+func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-chan struct{}, gap *http1GapState) (expectContinueOutcome, error) {
 	dest := sess.DestStream
 	for {
 		var headBuf []byte
@@ -1604,9 +2265,15 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 				}
 				return expectContinueOutcome{}, err
 			}
+			if gap != nil && gap.checkDestGap(dest, c) {
+				return expectContinueOutcome{}, errHTTP1ResponseGap
+			}
 			if !firstSet {
 				first = c
 				firstSet = true
+			}
+			if gap != nil {
+				gap.commitDestChunk(c)
 			}
 			from := len(headBuf)
 			headBuf = append(headBuf, c.Bytes...)
@@ -1711,6 +2378,12 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 				}
 				return expectContinueOutcome{}, dErr
 			}
+			if gap != nil && gap.checkDestGap(dest, dChunk) {
+				return expectContinueOutcome{}, errHTTP1ResponseGap
+			}
+			if gap != nil {
+				gap.commitDestChunk(dChunk)
+			}
 
 			from := len(respBuf)
 			respBuf = append(respBuf, dChunk.Bytes...)
@@ -1741,7 +2414,7 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 // resolveExpectContinueV2 resolves an Expect: 100-continue handshake on V2
 // streams by observing both DestStream and ClientStream without blocking on
 // an unsent body when the server refuses with a final response (e.g. 413).
-func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs time.Time) (expectContinueOutcome, error) {
+func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs time.Time, gap *http1GapState) (expectContinueOutcome, error) {
 	stopCh := sess.RecordingStop(reqTs)
 	dChunk, dErr, cChunk, cErr := peekEitherStream(sess, stopCh)
 
@@ -1751,14 +2424,14 @@ func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs t
 	// queued in ClientStream).
 	if dErr == nil && cErr == nil {
 		if chunkBefore(dChunk, cChunk) {
-			return inspectDestContinueV2(sess, reqMethod, stopCh)
+			return inspectDestContinueV2(sess, reqMethod, stopCh, gap)
 		}
 		// Client transmitted body bytes before the server answered (eager or
 		// ExpectContinueTimeout).
 		return expectContinueOutcome{bodyOmitted: false}, nil
 	}
 	if dErr == nil {
-		return inspectDestContinueV2(sess, reqMethod, stopCh)
+		return inspectDestContinueV2(sess, reqMethod, stopCh, gap)
 	}
 	if cErr == nil {
 		return expectContinueOutcome{bodyOmitted: false}, nil
@@ -1769,7 +2442,7 @@ func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs t
 	if !errors.Is(cErr, fakeconn.ErrStopped) && errors.Is(dErr, fakeconn.ErrStopped) {
 		_, waitErr := sess.DestStream.PeekOrStop(stopCh)
 		if waitErr == nil {
-			return inspectDestContinueV2(sess, reqMethod, stopCh)
+			return inspectDestContinueV2(sess, reqMethod, stopCh, gap)
 		}
 		if errors.Is(waitErr, fakeconn.ErrStopped) || errors.Is(waitErr, io.EOF) || errors.Is(waitErr, fakeconn.ErrClosed) {
 			return expectContinueOutcome{bodyOmitted: true}, nil
@@ -1794,7 +2467,15 @@ func resolveExpectContinueV2(sess *supervisor.Session, reqMethod string, reqTs t
 // Returns io.EOF if stream closes before the body is fully consumed.
 // Returns a decode error for malformed Content-Length / body framing.
 func (h *HTTP) readRequestV2(stream *fakeconn.FakeConn, finalReq *[]byte) error {
-	if _, err := readMessageV2(stream, finalReq, &messageFrame{}, nil); err != nil {
+	return h.readRequestV2Gap(stream, finalReq, nil)
+}
+
+func (h *HTTP) readRequestV2Gap(stream *fakeconn.FakeConn, finalReq *[]byte, gap *http1GapState) error {
+	var onChunk func(fakeconn.Chunk) error
+	if gap != nil {
+		onChunk = gap.checkClientChunk
+	}
+	if _, err := readMessageV2OrStopWithHook(stream, finalReq, &messageFrame{}, nil, nil, nil, onChunk); err != nil {
 		return err
 	}
 	dropEmptyLinesBeforeRequest(finalReq)
@@ -1852,6 +2533,10 @@ func readMessageV2(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, 
 // When lastRead is not nil, it is set to the capture time (ReadAt) of each
 // chunk taken that carries one.
 func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time) (time.Time, error) {
+	return readMessageV2OrStopWithHook(stream, msg, frame, writes, stop, lastRead, nil)
+}
+
+func readMessageV2OrStopWithHook(stream *fakeconn.FakeConn, msg *[]byte, frame *messageFrame, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error) (time.Time, error) {
 	var lastWr time.Time
 	_, done, err := frame.end(*msg)
 	for !done && err == nil {
@@ -1860,6 +2545,11 @@ func readMessageV2OrStop(stream *fakeconn.FakeConn, msg *[]byte, frame *messageF
 		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
+		}
+		if onChunk != nil {
+			if herr := onChunk(c); herr != nil {
+				return lastWr, herr
+			}
 		}
 		from := len(*msg)
 		*msg = append(*msg, c.Bytes...)
@@ -2333,10 +3023,15 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	var fault *models.Fault
 	var respParsed *http.Response
 	var cut bool
+	spilled := m.RespBodySpill != nil
 	if m.Fault != nil && !m.Fault.SendsHead() {
 		// No answer: nothing to parse, and no response to record.
 		fault = m.Fault
 		respParsed = &http.Response{Header: http.Header{}}
+	} else if spilled {
+		if respParsed, cut, err = parseSpilledResponse(m, req); err != nil {
+			return nil, err
+		}
 	} else if respParsed, cut, err = parseFinalResponse(m, req); err != nil {
 		return nil, err
 	}
@@ -2347,73 +3042,106 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// what a digest over the encoded bytes was computed over.
 	var wire []byte
 	if respParsed.Body != nil {
-		respBody, err = io.ReadAll(respParsed.Body)
-		if m.Fault != nil && m.Fault.Kind == models.FaultStoppedReading {
-			// The app stopped reading partway (partAnswerFault): its body is
-			// recorded as far as it read it, decoded, under a whole answer's
-			// head (the Content-Length set below), with the fault, which
-			// keeps the upstream's framing of the body, and replay sends it
-			// so, without the end (serveFault). Cut short of its
-			// framing, or after its last chunk (in the trailer section, which
-			// net/http reads to its own error: it has all of its content), or
-			// close-delimited (a close is its end, which the app never saw),
-			// it is unfinished. A response that came whole before the app
-			// closed (one with no body by rule, past which the upstream sent
-			// bytes the app did not take) has no fault.
-			if errors.Is(err, io.ErrUnexpectedEOF) || err != nil && lastChunkRead(m.Resp) ||
-				err == nil && closeDelimited(respParsed, req.Method) {
-				f := *m.Fault
-				f.ContentLength, f.Chunked = max(respParsed.ContentLength, 0), len(respParsed.TransferEncoding) > 0
-				fault, cut, err = &f, true, nil
+		enc := respParsed.Header.Get("Content-Encoding")
+		streamDecoded := false
+		if spilled && enc != "" && m.Fault == nil && !m.RespReadInPart && !responseHasNoBody(req.Method, respParsed.StatusCode) {
+			var decErr error
+			respBody, streamDecoded, decErr = decodeSpilledHTTPBody(ctx, respParsed, enc, pkg.MaxDecompressedSize)
+			if decErr != nil {
+				return nil, fmt.Errorf("decompress response body: %w", decErr)
 			}
-		} else if m.Fault != nil && (errors.Is(err, io.ErrUnexpectedEOF) ||
-			err == nil && m.Fault.Kind != models.FaultTruncate && closeDelimited(respParsed, req.Method)) {
-			// The answer ended unfinished, in a fault: its body was cut short
-			// of its framing, or it is close-delimited and the upstream reset
-			// it (a close is its end). Recorded as the upstream sent it, its
-			// head as it came (Content-Length and Transfer-Encoding as sent)
-			// and its body as the bytes on the wire, undecoded, so replay
-			// sends the same bytes and then the fault.
-			return h.buildFaultAfterHead(ctx, m, req, respParsed, destPort, connID, opts)
-		}
-		// A body its client read in part is recorded as far as it read it:
-		// ReadAll returns what it read before the cut. Replay serves it with
-		// its own length (the Content-Length set below).
-		if err != nil {
-			if !m.RespReadInPart || !errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, fmt.Errorf("read response body: %w", err)
-			}
-			cut = true
-		}
-		wire = respBody
-		if enc := respParsed.Header.Get("Content-Encoding"); enc != "" {
-			// Read in part, a body with no length of its own (close-delimited)
-			// cannot be known to be whole either: it decodes as far as it goes.
-			// A whole one decodes the same either way.
-			//
-			// Not a response with no body by rule (to a HEAD, a 204, a 304):
-			// its encoding describes a body it does not carry, and it is
-			// recorded, or not, as a whole one is.
-			var undecoded bool
-			var reason string
-			if (cut || m.RespReadInPart) && !responseHasNoBody(req.Method, respParsed.StatusCode) {
-				respBody, undecoded, reason, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
-				if undecoded {
-					h.Logger.Warn("failed to decode partial HTTP response body; storing raw bytes as binary",
-						zap.String("encoding", enc),
-						zap.String("reason", reason),
-						zap.Int("raw_bytes", len(respBody)))
+			if !streamDecoded {
+				// Re-open the spilled response cleanly for the raw/fallback decode path.
+				if respParsed, cut, err = parseSpilledResponse(m, req); err != nil {
+					return nil, err
 				}
+			}
+		}
+		if !streamDecoded {
+			var availBodyBytes int64
+			if spilled {
+				availBodyBytes = m.RespBodySpill.Size()
 			} else {
-				respBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
+				availBodyBytes = int64(len(m.Resp))
 			}
+			respBody, err = readResponseBodyExact(ctx, respParsed, req.Method, spilled, availBodyBytes)
+			var spillErr *respSpillWriteError
+			if errors.As(err, &spillErr) {
+				return nil, spillErr
+			}
+			if m.Fault != nil && m.Fault.Kind == models.FaultStoppedReading {
+				// The app stopped reading partway (partAnswerFault): its body is
+				// recorded as far as it read it, decoded, under a whole answer's
+				// head (the Content-Length set below), with the fault, which
+				// keeps the upstream's framing of the body, and replay sends it
+				// so, without the end (serveFault). Cut short of its
+				// framing, or after its last chunk (in the trailer section, which
+				// net/http reads to its own error: it has all of its content), or
+				// close-delimited (a close is its end, which the app never saw),
+				// it is unfinished. A response that came whole before the app
+				// closed (one with no body by rule, past which the upstream sent
+				// bytes the app did not take) has no fault.
+				inTrailer := m.RespSpillInTrailer
+				if !spilled {
+					inTrailer = lastChunkRead(m.Resp)
+				}
+				if errors.Is(err, io.ErrUnexpectedEOF) || err != nil && inTrailer ||
+					err == nil && closeDelimited(respParsed, req.Method) {
+					f := *m.Fault
+					f.ContentLength, f.Chunked = max(respParsed.ContentLength, 0), len(respParsed.TransferEncoding) > 0
+					fault, cut, err = &f, true, nil
+				}
+			} else if m.Fault != nil && (errors.Is(err, io.ErrUnexpectedEOF) ||
+				err == nil && m.Fault.Kind != models.FaultTruncate && closeDelimited(respParsed, req.Method)) {
+				// The answer ended unfinished, in a fault: its body was cut short
+				// of its framing, or it is close-delimited and the upstream reset
+				// it (a close is its end). Recorded as the upstream sent it, its
+				// head as it came (Content-Length and Transfer-Encoding as sent)
+				// and its body as the bytes on the wire, undecoded, so replay
+				// sends the same bytes and then the fault.
+				return h.buildFaultAfterHead(ctx, m, req, respParsed, destPort, connID, opts)
+			}
+			// A body its client read in part is recorded as far as it read it:
+			// ReadAll returns what it read before the cut. Replay serves it with
+			// its own length (the Content-Length set below).
 			if err != nil {
-				return nil, fmt.Errorf("decompress response body: %w", err)
+				if !m.RespReadInPart || !errors.Is(err, io.ErrUnexpectedEOF) {
+					return nil, fmt.Errorf("read response body: %w", err)
+				}
+				cut = true
 			}
-			if undecoded {
-				respBodyUndecoded = true
-				bodyDecodeErr = reason
+			wire = respBody
+			if enc != "" {
+				// Read in part, a body with no length of its own (close-delimited)
+				// cannot be known to be whole either: it decodes as far as it goes.
+				// A whole one decodes the same either way.
+				//
+				// Not a response with no body by rule (to a HEAD, a 204, a 304):
+				// its encoding describes a body it does not carry, and it is
+				// recorded, or not, as a whole one is.
+				var undecoded bool
+				var reason string
+				if (cut || m.RespReadInPart) && !responseHasNoBody(req.Method, respParsed.StatusCode) {
+					respBody, undecoded, reason, err = decompressReadInPart(enc, respBody, pkg.MaxDecompressedSize)
+					if undecoded {
+						h.Logger.Warn("failed to decode partial HTTP response body; storing raw bytes as binary",
+							zap.String("encoding", enc),
+							zap.String("reason", reason),
+							zap.Int("raw_bytes", len(respBody)))
+					}
+				} else {
+					respBody, undecoded, reason, err = pkg.DecodeHTTPBody(h.Logger, enc, respBody, pkg.MaxDecompressedSize)
+				}
+				if err != nil {
+					return nil, fmt.Errorf("decompress response body: %w", err)
+				}
+				if undecoded {
+					respBodyUndecoded = true
+					bodyDecodeErr = reason
+				}
 			}
+		} else {
+			wire = respBody
 		}
 		// A response with no body by rule (to a HEAD, a 1xx, 204 or 304)
 		// keeps the Content-Length it was sent with: a HEAD's is the size of
@@ -2452,7 +3180,17 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	// rest it did not read.
 	var marks *models.HTTPAnswerMarks
 	if fault == nil && !m.RespReadInPart && !respBodyUndecoded {
-		marks = answerMarks(m.Resp, m.RespWrites, respParsed.Header.Get("Content-Encoding"), len(respBody))
+		if spilled {
+			marks = answerMarksSpilled(m.Resp, m.RespBodySpill, m.RespWrites, respParsed.Header.Get("Content-Encoding"), len(respBody))
+		} else {
+			marks = answerMarks(m.Resp, m.RespWrites, respParsed.Header.Get("Content-Encoding"), len(respBody))
+		}
+	}
+	// Release large raw response buffers before finalizing the mock so
+	// multi-MiB non-spilled responses do not keep both m.Resp and respBody
+	// alive simultaneously. Small caller-owned m.Resp slices are preserved.
+	if int64(len(m.Resp)) >= largeRespSpillThreshold {
+		m.Resp = nil
 	}
 
 	meta := map[string]string{
@@ -2536,7 +3274,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 	if respBodyUndecoded {
 		respBodyRaw = models.BinaryBytes(respBody)
 	} else {
-		respBodyText = string(respBody)
+		respBodyText = bytesToStringOwned(respBody)
 	}
 	mock := &models.Mock{
 		Version: models.GetVersion(),
@@ -2617,7 +3355,16 @@ func (h *HTTP) buildFaultAfterHead(ctx context.Context, m *FinalHTTP, req *http.
 	if !ok {
 		return nil, fmt.Errorf("parse response: the head of an answer cut short did not arrive whole: %w", io.ErrUnexpectedEOF)
 	}
-	raw := m.Resp[bodyStart:]
+	var raw []byte
+	if m.RespBodySpill != nil {
+		if sz := m.RespBodySpill.Size(); sz > 0 {
+			raw = make([]byte, sz)
+			n, _ := io.ReadFull(newSpillReader(m.RespBodySpill), raw)
+			raw = raw[:n]
+		}
+	} else {
+		raw = m.Resp[bodyStart:]
+	}
 	fault := *m.Fault
 	fault.BodyBytes = int64(len(raw))
 	noAnswer := &FinalHTTP{
@@ -2638,11 +3385,17 @@ func (h *HTTP) buildFaultAfterHead(ctx context.Context, m *FinalHTTP, req *http.
 	if len(resp.TransferEncoding) > 0 {
 		header.Set("Transfer-Encoding", strings.Join(resp.TransferEncoding, ", "))
 	}
+	var rawText string
+	if m.RespBodySpill != nil {
+		rawText = bytesToStringOwned(raw)
+	} else {
+		rawText = string(raw)
+	}
 	mock.Spec.HTTPResp = &models.HTTPResp{
 		StatusCode:        resp.StatusCode,
 		StatusMessage:     customReason(resp),
 		Header:            pkg.ToYamlHTTPHeader(header),
-		Body:              string(raw),
+		Body:              rawText,
 		HeaderLineLengths: pkg.ToYamlHTTPHeaderLineLengths(header),
 	}
 	mock.Spec.Fault = &fault

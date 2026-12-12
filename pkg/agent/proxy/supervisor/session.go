@@ -1554,6 +1554,14 @@ func ResetLeftOutWarningsForTest() { leftOutWarns.Reset(); tunnelWarns.Reset() }
 // nil m is reported as a mock with no times: the flag it was left out for has
 // been taken, so it must still be counted. Nil-safe.
 func (s *Session) ReportLeftOut(m *models.Mock, reason string) {
+	s.ReportLeftOutNamed(m, exchangeNameFromMock(m), reason)
+}
+
+// ReportLeftOutNamed is ReportLeftOut that also records a sanitized exchange
+// identity (such as "METHOD host/path", never query parameters, credentials,
+// headers, or body payload) in the log entry and forwards it to any
+// WithLeftOutHook attached to Session.Ctx. Nil-safe.
+func (s *Session) ReportLeftOutNamed(m *models.Mock, exchange, reason string) {
 	if s == nil {
 		return
 	}
@@ -1561,17 +1569,27 @@ func (s *Session) ReportLeftOut(m *models.Mock, reason string) {
 	if m == nil {
 		m = &models.Mock{}
 	}
+	exchange = SanitizeExchangeName(exchange)
+	if exchange == "" {
+		exchange = exchangeNameFromMock(m)
+	}
 	unread := m.IsUndelivered()
 	spanned := !unread && s.spanLeftOut(m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock)
 	s.manager().NoteMockLeftOut()
 	if s.OnPendingCleared != nil {
 		s.OnPendingCleared()
 	}
+	if hook := LeftOutHook(s.Ctx); hook != nil {
+		hook(m.Kind, exchange, reason)
+	}
 	if s.Logger == nil {
 		return
 	}
 	fields := []zap.Field{zap.String("connID", s.ClientConnID), zap.String("mockName", m.Name),
 		zap.String("kind", string(m.Kind)), zap.String("reason", reason), zap.Bool("spanRecorded", spanned)}
+	if exchange != "" {
+		fields = append(fields, zap.String("exchange", exchange))
+	}
 	cause := leftOutCause(reason)
 	class := leftOutClass(cause)
 	ok, held, _ := leftOutWarns.AllowOr(cause, class)
@@ -1719,6 +1737,13 @@ func (s *Session) ReportTunnel(host string) {
 // streams' end, and reports an exchange the end cut as it would before the
 // stop. Nil-safe.
 func (s *Session) ReportStoppedOn(kind models.Kind, reqTs time.Time, reason string) {
+	s.ReportStoppedOnNamed(kind, reqTs, "", reason)
+}
+
+// ReportStoppedOnNamed is ReportStoppedOn that also carries the sanitized
+// exchange identity (e.g. "METHOD host/path") of the exchange the parser
+// stopped on. Nil-safe.
+func (s *Session) ReportStoppedOnNamed(kind models.Kind, reqTs time.Time, exchange, reason string) {
 	if s == nil {
 		return
 	}
@@ -1726,10 +1751,10 @@ func (s *Session) ReportStoppedOn(kind models.Kind, reqTs time.Time, reason stri
 	if mark, ok := s.TakeMockIncomplete(); ok {
 		reason = mark + ": " + reason
 	}
-	s.ReportLeftOut(&models.Mock{
+	s.ReportLeftOutNamed(&models.Mock{
 		Kind: kind,
 		Spec: models.MockSpec{ReqTimestampMock: reqTs, ResTimestampMock: stop},
-	}, reason)
+	}, exchange, reason)
 }
 
 // StoppedAt is the instant this connection stopped being recorded: the first of
