@@ -375,6 +375,10 @@ fi
 kill "$innocent_pid" 2>/dev/null || true
 wait "$innocent_pid" 2>/dev/null || true
 
+# 5. Lock dir must be owner-only (0700), never world-writable (0777).
+dir_mode=$(stat -c '%a' "$FREE_PORT_LOCK_DIR" 2>/dev/null || true)
+[ "$dir_mode" = "700" ] || fail "lock: lock dir mode is '$dir_mode', want 700 (owner-only per-user dir)"
+
 echo "== ephemeral =="
 if cut_guard ephemeral "$top"; then
   for _ in $(seq 1 20); do

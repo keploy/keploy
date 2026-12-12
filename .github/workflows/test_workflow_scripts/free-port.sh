@@ -41,14 +41,14 @@
 #
 # It tries the window's ports in a random order, acquires a non-blocking
 # flock on "$FREE_PORT_LOCK_DIR/port-<port>.lock" (default
-# /tmp/keploy-free-port-locks) before probing bindability on both 0.0.0.0 and
-# [::], and hands the already-locked file descriptor to a tiny detached
-# holder process that closes all inherited FDs except its lock/pidfd, watches
-# the calling shell's PID ($$ via pidfd_open on Linux), and exits the moment
-# that shell exits or is killed, releasing the flock automatically. Lock files
-# are never unlinked so flock identity stays atomic across concurrent
-# processes. Call `free_port_release [PORT...]` to release ports owned by the
-# current shell early.
+# /tmp/keploy-free-port-locks-<uid>, mode 0700) before probing bindability on
+# both 0.0.0.0 and [::], and hands the already-locked file descriptor to a
+# tiny detached holder process that closes all inherited FDs except its
+# lock/pidfd, watches the calling step shell's PID ($$ via pidfd_open on
+# Linux), and exits the moment that shell exits or is killed, releasing the
+# flock automatically. Lock files are never unlinked so flock identity stays
+# atomic across concurrent processes. Call `free_port_release [PORT...]` to
+# release ports owned by the current shell early.
 #
 # Ports given as arguments are skipped: a lane that publishes two ports passes
 # the first when it picks the second (free_port "$PORT"), as neither is bound
@@ -63,7 +63,7 @@
 free_port() {
   python3 - "${FREE_PORT_LO:-28000}" "${FREE_PORT_HI:-32767}" \
     "${FREE_PORT_RANGE_FILE:-/proc/sys/net/ipv4/ip_local_port_range}" \
-    "${FREE_PORT_LOCK_DIR:-/tmp/keploy-free-port-locks}" \
+    "${FREE_PORT_LOCK_DIR:-/tmp/keploy-free-port-locks-$(id -u)}" \
     "${FREE_PORT_OWNER_PID:-$$}" "$@" <<'PY'
 import errno, fcntl, os, random, select, signal, socket, sys, time
 
@@ -81,9 +81,9 @@ if lo > top:
           file=sys.stderr)
     sys.exit(1)
 
-os.makedirs(lock_dir, exist_ok=True)
+os.makedirs(lock_dir, mode=0o700, exist_ok=True)
 try:
-    os.chmod(lock_dir, 0o777)
+    os.chmod(lock_dir, 0o700)
 except OSError:
     pass
 
@@ -108,11 +108,11 @@ def bindable(family, addr, port):
 def try_lock_port(port):
     lock_path = os.path.join(lock_dir, "port-%d.lock" % port)
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
         return None
     try:
-        os.fchmod(fd, 0o666)
+        os.fchmod(fd, 0o600)
     except OSError:
         pass
     try:
@@ -248,7 +248,7 @@ PY
 # disturbs locks owned by another shell/job and never signals PIDs from
 # unlocked stale lock files.
 free_port_release() {
-  python3 - "${FREE_PORT_LOCK_DIR:-/tmp/keploy-free-port-locks}" \
+  python3 - "${FREE_PORT_LOCK_DIR:-/tmp/keploy-free-port-locks-$(id -u)}" \
     "${FREE_PORT_OWNER_PID:-$$}" "$@" <<'PY'
 import errno, fcntl, os, signal, sys, time
 
