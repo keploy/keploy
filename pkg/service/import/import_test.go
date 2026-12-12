@@ -3,6 +3,8 @@ package postmanimport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -924,4 +926,24 @@ func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
 	if !strings.Contains(curl, "https://example.test/users") {
 		t.Fatalf("curl command does not carry the resolved url: %q", curl)
 	}
+}
+
+func TestCaptureMissingResponsePreservesRedirect(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/old", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/new", http.StatusFound)
+	})
+	mux.HandleFunc("/new", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("capture followed the redirect")
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	item := TestData{Request: PostmanRequest{Method: http.MethodGet, URL: server.URL + "/old"}}
+	importer := NewPostmanImporter(context.Background(), zap.NewNop())
+	require.NoError(t, importer.processEmptyResponse(&item, nil, ""))
+	require.Len(t, item.Response, 1)
+	assert.Equal(t, http.StatusFound, item.Response[0].Code)
+	assert.Contains(t, item.Response[0].Header, map[string]string{"key": "Location", "value": "/new"})
 }

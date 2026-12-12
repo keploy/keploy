@@ -175,9 +175,12 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 		httpReq.Header.Set(key, value)
 	}
 
-	// add timeout to the request
+	// Capture the response to the original URL, as replay does.
 	client := &http.Client{
 		Timeout: 60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	if req.ProtoMajor != 0 || req.ProtoMinor != 0 {
