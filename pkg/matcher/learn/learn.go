@@ -715,6 +715,12 @@ type Result struct {
 	// Index is the candidate served (Exact, Paired), or, for a miss, the one
 	// L refused on order or the closest one, -1 when there is none.
 	Index int
+	// Tied holds any remaining pairable candidate indices (after Index, in
+	// recorded order) that drifted in the exact same places as Index when
+	// Outcome is Paired. An adapter tries Index first and consults Tied only
+	// when Index fails variable binding, picking a tied candidate only if
+	// uniquely one holds its bound variables.
+	Tied []int
 	// Diff is that candidate's.
 	Diff Diff
 	// Reason, for a miss: models.MissRequestChanged, MissUnstableOrder or
@@ -865,13 +871,19 @@ func Pair(live Shape, cands []Candidate) Result {
 				Why: fmt.Sprintf("%d recorded calls differ from it as much, in different places, so none can be told apart as its recording", len(tied)+1)}
 		}
 	}
-	// Among recordings that drift alike, the first one L may learn onto.
-	if !best.pairable {
-		for _, t := range tied {
-			if t.pairable {
-				best = t
-				break
-			}
+	// Among recordings that drift alike, the first one L may learn onto,
+	// retaining any remaining pairable ties in recorded order.
+	var rest []int
+	picked := best.pairable
+	for _, t := range tied {
+		if !t.pairable {
+			continue
+		}
+		if !picked {
+			best = t
+			picked = true
+		} else {
+			rest = append(rest, t.i)
 		}
 	}
 	if len(best.d.Reordered) > 0 {
@@ -890,7 +902,7 @@ func Pair(live Shape, cands []Candidate) Result {
 		return Result{Outcome: Miss, Index: best.i, Diff: best.d, Reason: models.MissRequestChanged,
 			Why: "its closest recorded call is not one the learn step may learn onto (another test's, or the pool's outside a full record): " + strings.Join(best.drift, ", ") + " changed"}
 	}
-	return Result{Outcome: Paired, Index: best.i, Diff: best.d}
+	return Result{Outcome: Paired, Index: best.i, Tied: rest, Diff: best.d}
 }
 
 // maxAlso is how many places past the first a miss names.

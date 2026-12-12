@@ -1628,20 +1628,26 @@ func TestLearnMatchAnExcusedDateHeaderIsNoSourceOfAClockRead(t *testing.T) {
 }
 
 // A flowed document id sent whole, then embedded inside a longer value such as
-// "<id>.json", "doc:<id>", or "doc-<id>": in F the id is minted again, so both
-// drift together. Where a token step isolates the id with identical surrounding
-// bytes ("<id>.json", "doc:<id>"), keploy follows it as a strict variable
-// (never noise) and rejects a mismatched id at replay; where no token boundary
-// isolates it ("doc-<id>"), it stays refused (request_changed), never learned
-// as noise.
+// "<id>.json", "doc:<id>", "doc-<id>", or "ci-api-<uuid>-a1b2c3d4": in F the id
+// is minted again, so both drift together. Where a token step ("<id>.json",
+// "doc:<id>"), a hyphenated UUID step ("ci-api-<uuid>-a1b2c3d4"), or a
+// single-word boundary ("doc-<single-word-id>") isolates the id with identical
+// surrounding bytes, keploy follows it as a strict variable (never noise) and
+// rejects a mismatched id at replay; where no boundary isolates it (a
+// multi-word non-UUID glued with a dash "doc-part1-part2", or a random
+// base64url token glued with a dash), it stays refused (request_changed), never
+// learned as noise.
 func TestLearnMatchAFlowedIdInsideALongerValue(t *testing.T) {
 	for _, tc := range []struct {
-		name, recID, liveID, prefix, suffix string
-		wantUse                             string
+		name, recID, liveID, prefix, suffix, replayGood, replayBad string
+		wantUse                                                    string
 	}{
-		{"dot", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "", ".json", "url.path[1]|token.0"},
-		{"colon", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "doc:", "", "url.path[1]|token.1"},
-		{"dash", "7c9e6679", "1b4e28ba", "doc-", "", ""},
+		{"dot", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "", ".json", "aaaa1111-2222-3333-4444-555555555555", "bbbb1111-2222-3333-4444-555555555555", "url.path[1]|token.0"},
+		{"colon", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "doc:", "", "aaaa1111-2222-3333-4444-555555555555", "bbbb1111-2222-3333-4444-555555555555", "url.path[1]|token.1"},
+		{"dash", "7c9e6679", "1b4e28ba", "doc-", "", "aaaa1111", "bbbb1111", "url.path[1]#1"},
+		{"dash_uuid", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "ci-api-", "-a1b2c3d4", "aaaa1111-2222-3333-4444-555555555555", "bbbb1111-2222-3333-4444-555555555555", "url.path[1]|uuid.0"},
+		{"dash_multiword_non_uuid", "part1-part2", "part3-part4", "doc-", "", "", "", ""},
+		{"dash_random_token", "AbCdEfGhIjKlMnOpQrStUvWxYz012345", "ZyXwVuTsRqPoNmLkJiHgFeDcBa987654", "key-", "", "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, n, opts := learnOn(t)
@@ -1669,19 +1675,22 @@ func TestLearnMatchAFlowedIdInsideALongerValue(t *testing.T) {
 				return
 			}
 			if served == nil || miss != nil {
-				t.Fatalf("expected token variable %s, got served=%v miss=%+v", tc.wantUse, served, miss)
+				t.Fatalf("expected variable %s, got served=%v miss=%+v", tc.wantUse, served, miss)
 			}
 			got := db.consumed[1].Spec
 			if len(got.ReqBodyNoise) != 0 || len(got.Learned()) != 1 || got.Learned()["id"].Use[0] != tc.wantUse {
 				t.Fatalf("expected strict variable use %s with no noise, got noise=%v learned=%+v", tc.wantUse, got.ReqBodyNoise, got.Learned())
 			}
-			// Verify replay rejects a mismatched id (never noise).
+			// Verify replay accepts the bound id and rejects a mismatched id (never noise).
 			replayDB := &varDb{perTest: learnedOnto(recs(), db.consumed)}
-			if ok, _, _ := matchVar(t, newHTTP(), replayDB, live("POST", "/v1/docs", `{"id":"aaaa1111-2222-3333-4444-555555555555"}`, nil)); !ok {
+			if ok, _, _ := matchVar(t, newHTTP(), replayDB, live("POST", "/v1/docs", `{"id":"`+tc.replayGood+`"}`, nil)); !ok {
 				t.Fatal("replay create failed")
 			}
-			if ok, m, _ := matchVar(t, newHTTP(), replayDB, live("PUT", "/bucket/"+tc.prefix+"bbbb1111-2222-3333-4444-555555555555"+tc.suffix, `{"v":1}`, nil)); ok {
+			if ok, m, _ := matchVar(t, newHTTP(), replayDB, live("PUT", "/bucket/"+tc.prefix+tc.replayBad+tc.suffix, `{"v":1}`, nil)); ok {
 				t.Fatalf("replay unexpectedly accepted wrong id on %s", m.Name)
+			}
+			if ok, m, diag := matchVar(t, newHTTP(), replayDB, live("PUT", "/bucket/"+tc.prefix+tc.replayGood+tc.suffix, `{"v":1}`, nil)); !ok || m.Name != "mock-1" {
+				t.Fatalf("replay failed for bound id: ok=%v mock=%v diag=%+v", ok, m, diag)
 			}
 		})
 	}
