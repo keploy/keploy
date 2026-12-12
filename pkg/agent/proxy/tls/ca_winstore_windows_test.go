@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 	"golang.org/x/sys/windows"
 )
@@ -260,8 +261,10 @@ func addToMachineRoot(t *testing.T, der []byte) {
 // certificate of the retired CA's subject in the machine's ROOT store, the
 // sweep removes both Keploy CAs and leaves the unrelated certificate.
 func TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore(t *testing.T) {
-	if os.Getenv("KEPLOY_ROW_TOKEN_ELEVATED") != "1" {
-		t.Skip("runs on the Windows lane as an elevated administrator (KEPLOY_ROW_TOKEN_ELEVATED=1)")
+	if os.Getenv("KEPLOY_ROW_TOKEN_ELEVATED") != "1" ||
+		os.Getenv("GITHUB_ACTIONS") != "true" ||
+		os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
+		t.Skip("runs only on ephemeral GitHub-hosted Windows runners (GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted, KEPLOY_ROW_TOKEN_ELEVATED=1): modifies LocalMachine\\Root")
 	}
 	if !tokenElevated() {
 		t.Fatal("this row must run as an elevated administrator: it writes the machine's ROOT store")
@@ -330,5 +333,189 @@ func TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir(t *testing.T) {
 	}
 	if rootStoreHoldsForTest(t, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE, block.Bytes) {
 		t.Fatal("SetupCA added the ephemeral CA to LocalMachine\\Root")
+	}
+}
+
+// TestOnWindowsPlantedUnixBundlePathIsIgnored verifies that a CA bundle file
+// planted at "<cwd drive>:\etc\ssl\cert.pem" (where a leading-slash Unix path
+// like "/etc/ssl/cert.pem" resolves on Windows) is never loaded into the app
+// trust bundles (SSL_CERT_FILE, REQUESTS_CA_BUNDLE, CARGO_HTTP_CAINFO), the
+// Java truststore JKS, or Keploy's upstream verifier.
+func TestOnWindowsPlantedUnixBundlePathIsIgnored(t *testing.T) {
+	isolateCertEnv(t)
+	t.Setenv(envSSLCertFile, "")
+	t.Setenv(envSSLCertDir, "")
+
+	planted, err := filepath.Abs("/etc/ssl/cert.pem")
+	if err != nil {
+		t.Fatalf("filepath.Abs(/etc/ssl/cert.pem): %v", err)
+	}
+	sslDir := filepath.Dir(planted)
+	etcDir := filepath.Dir(sslDir)
+
+	if _, err := os.Stat(planted); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s already exists (%v); refusing to overwrite host file", planted, err)
+	}
+	createdEtc := false
+	if _, err := os.Stat(etcDir); errors.Is(err, os.ErrNotExist) {
+		createdEtc = true
+	}
+	createdSSL := false
+	if _, err := os.Stat(sslDir); errors.Is(err, os.ErrNotExist) {
+		createdSSL = true
+	}
+	if err := os.MkdirAll(sslDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", sslDir, err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(planted)
+		if createdSSL {
+			_ = os.Remove(sslDir)
+		}
+		if createdEtc {
+			_ = os.Remove(etcDir)
+		}
+		if _, err := os.Stat(planted); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists after cleanup: %v", planted, err)
+		}
+	})
+
+	attackerDER := selfSignedDER(t, "planted-unprivileged-ca")
+	attackerPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: attackerDER})
+	if err := os.WriteFile(planted, attackerPEM, 0o644); err != nil {
+		t.Fatalf("write %s: %v", planted, err)
+	}
+
+	logger := zaptest.NewLogger(t)
+	bundle, source := loadSystemCABundle(logger)
+	if source == "/etc/ssl/cert.pem" || bytes.Contains(bundle, attackerPEM) {
+		t.Fatalf("loadSystemCABundle loaded planted Windows path %s (source=%q, containsAttacker=%v)", planted, source, bytes.Contains(bundle, attackerPEM))
+	}
+
+	// SetupCaCertEnv must likewise ignore the planted bundle in SSL_CERT_FILE,
+	// REQUESTS_CA_BUNDLE, and CARGO_HTTP_CAINFO.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := SetupCaCertEnvWithOptions(ctx, logger, testCACertPEM(), CAEnvOptions{SkipJavaTrustStore: true}); err != nil {
+		t.Fatalf("SetupCaCertEnvWithOptions: %v", err)
+	}
+	for _, envName := range []string{envSSLCertFile, "REQUESTS_CA_BUNDLE", "CARGO_HTTP_CAINFO"} {
+		p := os.Getenv(envName)
+		if p == "" {
+			t.Fatalf("%s was not set by SetupCaCertEnvWithOptions", envName)
+		}
+		envBundle, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read exported %s (%s): %v", envName, p, err)
+		}
+		if bytes.Contains(envBundle, attackerPEM) {
+			t.Fatalf("exported %s bundle contains attacker cert from %s", envName, planted)
+		}
+	}
+
+	// The Java truststore JKS must likewise exclude the planted attacker DER.
+	jksPath := filepath.Join(t.TempDir(), "keploy-truststore.jks")
+	if err := setupJavaTrustStoreEnvAt(logger, testCACertPEM(), jksPath); err != nil {
+		t.Fatalf("setupJavaTrustStoreEnvAt: %v", err)
+	}
+	jksBytes, err := os.ReadFile(jksPath)
+	if err != nil {
+		t.Fatalf("read JKS %s: %v", jksPath, err)
+	}
+	if bytes.Contains(jksBytes, attackerDER) {
+		t.Fatalf("generated Java truststore JKS contains attacker DER from %s", planted)
+	}
+
+	// LoadUpstreamRootCAs must not trust a server signed by the planted cert.
+	attackerCert, err := x509.ParseCertificate(attackerDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := LoadUpstreamRootCAs(logger, "")
+	if err != nil {
+		t.Fatalf("LoadUpstreamRootCAs: %v", err)
+	}
+	if pool != nil {
+		if _, err := attackerCert.Verify(x509.VerifyOptions{Roots: pool}); err == nil {
+			t.Fatalf("LoadUpstreamRootCAs trusted attacker cert planted at %s", planted)
+		}
+	}
+}
+
+// TestOnWindowsPlantedUnixAnchorDirNeverRunsRefreshTool verifies that the
+// legacy CA sweep on Windows never scans "<cwd drive>:\etc\ssl\certs\" (via
+// caStorePath), never deletes a planted retired legacy CA there, and never
+// invokes a PATH-resolved Unix refresh tool such as update-ca-certificates.bat.
+func TestOnWindowsPlantedUnixAnchorDirNeverRunsRefreshTool(t *testing.T) {
+	planted, err := filepath.Abs("/etc/ssl/certs/planted-legacy.pem")
+	if err != nil {
+		t.Fatalf("filepath.Abs(/etc/ssl/certs/planted-legacy.pem): %v", err)
+	}
+	certsDir := filepath.Dir(planted)
+	sslDir := filepath.Dir(certsDir)
+	etcDir := filepath.Dir(sslDir)
+
+	if _, err := os.Stat(planted); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s already exists (%v); refusing to overwrite host file", planted, err)
+	}
+	createdEtc := false
+	if _, err := os.Stat(etcDir); errors.Is(err, os.ErrNotExist) {
+		createdEtc = true
+	}
+	createdSSL := false
+	if _, err := os.Stat(sslDir); errors.Is(err, os.ErrNotExist) {
+		createdSSL = true
+	}
+	createdCerts := false
+	if _, err := os.Stat(certsDir); errors.Is(err, os.ErrNotExist) {
+		createdCerts = true
+	}
+	if err := os.MkdirAll(certsDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", certsDir, err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(planted)
+		if createdCerts {
+			_ = os.Remove(certsDir)
+		}
+		if createdSSL {
+			_ = os.Remove(sslDir)
+		}
+		if createdEtc {
+			_ = os.Remove(etcDir)
+		}
+	})
+
+	legacyPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: legacyCADER(t)})
+	if err := os.WriteFile(planted, legacyPEM, 0o644); err != nil {
+		t.Fatalf("write %s: %v", planted, err)
+	}
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	binDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "refresh-ran.marker")
+	bat := filepath.Join(binDir, "update-ca-certificates.bat")
+	if err := os.WriteFile(bat, []byte("@echo RAN > \""+marker+"\"\r\n"), 0o755); err != nil {
+		t.Fatalf("write %s: %v", bat, err)
+	}
+	t.Setenv("PATH", binDir+";"+os.Getenv("PATH"))
+
+	seams := legacySweepSeams{
+		keyDir:    func(*zap.Logger) string { return t.TempDir() },
+		readRoot:  func(winRootStore) ([][]byte, error) { return nil, nil },
+		delRoot:   func(winRootStore, []byte) (bool, error) { return false, nil },
+		elevated:  func() bool { return false },
+		storeDirs: append([]string(nil), caStorePath...),
+	}
+	if err := sweepLegacyCAWithSeams(context.Background(), zaptest.NewLogger(t), false, false, false, seams); err != nil {
+		t.Fatalf("sweepLegacyCAWithSeams: %v", err)
+	}
+	if _, err := os.Stat(planted); err != nil {
+		t.Fatalf("sweep touched/deleted planted Unix anchor file %s on Windows: %v", planted, err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("sweep executed PATH update-ca-certificates.bat on Windows (marker %s created)", marker)
 	}
 }

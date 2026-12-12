@@ -313,7 +313,7 @@ jobs:
       # Only these rows of ./pkg/agent/proxy/tls/ run here (see the first test
       # step for why).
       - name: Test keploy's CA trust (amd64)
-        run: go test -count=1 -v -run "TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore|TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir" ./pkg/agent/proxy/tls/
+        run: go test -count=1 -v -run "TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore|TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir|TestDefaultBundlePaths_ExcludesUnixPathsOnWindows|TestOnWindowsPlantedUnixBundlePathIsIgnored|TestOnWindowsPlantedUnixAnchorDirNeverRunsRefreshTool" ./pkg/agent/proxy/tls/
         shell: cmd
         env:
           KEPLOY_ROW_TOKEN_ELEVATED: "1"
