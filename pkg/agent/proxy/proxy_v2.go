@@ -347,25 +347,31 @@ func (p *Proxy) recordViaSupervisor(
 		ReaderLag: p.parserLag,
 	}
 
-	if p.noCARecord.Load() {
-		// In no-CA record mode, never terminate in-band DB TLS upgrades with a
-		// Keploy MITM CA. Leaving TLSUpgradeFn nil makes relay.handleUpgradeTLS
-		// release the client hold and forward the client's raw TLS ClientHello
-		// straight to the real DB server while charging CaptureLossSTARTTLS. A
-		// Postgres server that declines TLS goes on in cleartext, recorded.
-		dstAddr := ""
-		if opts.DstCfg != nil {
-			dstAddr = opts.DstCfg.Addr
+	dstAddr := ""
+	if opts.DstCfg != nil {
+		dstAddr = opts.DstCfg.Addr
+	}
+	if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
+		dstAddr = dstConn.RemoteAddr().String()
+	}
+	srcPort := 0
+	if srcConn != nil {
+		if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
+			srcPort = tcpAddr.Port
 		}
-		if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
-			dstAddr = dstConn.RemoteAddr().String()
-		}
-		srcPort := 0
-		if srcConn != nil {
-			if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
-				srcPort = tcpAddr.Port
-			}
-		}
+	}
+	if p.shouldNoCATLSForConn(ctx, models.MODE_RECORD, NoCATLSPassthroughInfo{
+		DstAddr:  dstAddr,
+		SrcPort:  srcPort,
+		SrcPID:   opts.SrcPid,
+		Protocol: noCADBProtocolName(string(parserType)),
+	}) {
+		// In no-CA record mode (global or selective for a tapped process), never
+		// terminate in-band DB TLS upgrades with a Keploy MITM CA. Leaving
+		// TLSUpgradeFn nil makes relay.handleUpgradeTLS release the client hold
+		// and forward the client's raw TLS ClientHello straight to the real DB
+		// server while charging CaptureLossSTARTTLS. A Postgres server that
+		// declines TLS goes on in cleartext, recorded.
 		relayCfg.TLSUpgradeFn = nil
 		relayCfg.ProbePreambleWithoutTLSUpgrade = true
 		relayCfg.OnCaptureLoss = func(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {

@@ -4256,38 +4256,78 @@ func shouldSkipClientCASetup(caErr error, mode models.Mode) bool {
 	return errors.Is(caErr, errAgentNoCARecord) && mode == models.MODE_RECORD
 }
 
-// fetchAgentCA retrieves the running agent's MITM CA public certificate over the
-// token-authenticated control-plane API. a.client already carries the bearer
-// token, so this inherits the same guard as every other control-plane call. The
-// returned bytes are a PEM certificate — public material, never the private key.
-func (a *AgentClient) fetchAgentCA(ctx context.Context) ([]byte, error) {
+// setupCaCertEnvWithOptionsFn is a package-private seam for unit tests to
+// observe CAEnvOptions passed by setupClientCAEnv without mutating process env.
+var setupCaCertEnvWithOptionsFn = ptls.SetupCaCertEnvWithOptions
+
+// setupClientCAEnv fetches the running agent's public MITM CA certificate and
+// configures the native client's per-run CA environment. Both no-CA skip and
+// Java truststore skip are strictly gated to MODE_RECORD so replay mode never
+// omits truststore setup.
+func (a *AgentClient) setupClientCAEnv(ctx context.Context, mode models.Mode) error {
+	certPEM, skipJavaTrustStore, caErr := a.fetchAgentCAWithFlags(ctx)
+	if shouldSkipClientCASetup(caErr, mode) {
+		a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
+		return nil
+	}
+	if caErr != nil {
+		utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
+			zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
+		return caErr
+	}
+	caOpts := ptls.CAEnvOptions{
+		SkipJavaTrustStore: shouldSkipJavaTrustStore(skipJavaTrustStore, mode),
+	}
+	if err := setupCaCertEnvWithOptionsFn(ctx, a.logger, certPEM, caOpts); err != nil {
+		utils.LogError(a.logger, err, "failed to set TLS environment")
+		return err
+	}
+	return nil
+}
+
+// shouldSkipJavaTrustStore reports whether the native client may omit creating
+// a per-run Java JKS truststore and modifying JAVA_TOOL_OPTIONS. Only true
+// when the agent explicitly sent X-Keploy-Skip-Java-TrustStore: 1 AND the
+// client is running in MODE_RECORD (never in replay/test mode).
+func shouldSkipJavaTrustStore(skipHeader bool, mode models.Mode) bool {
+	return skipHeader && mode == models.MODE_RECORD
+}
+
+// fetchAgentCAWithFlags retrieves the running agent's MITM CA public
+// certificate over the token-authenticated control-plane API, along with
+// whether the agent asked to skip per-run Java truststore setup. a.client
+// already carries the bearer token, so this inherits the same guard as every
+// other control-plane call. The returned bytes are a PEM certificate — public
+// material, never the private key.
+func (a *AgentClient) fetchAgentCAWithFlags(ctx context.Context) ([]byte, bool, error) {
 	url := fmt.Sprintf("%s/ca", a.conf.AgentURI())
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build CA request: %w", err)
+		return nil, false, fmt.Errorf("failed to build CA request: %w", err)
 	}
 	res, err := doAgent(&a.client, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to request the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to request the agent CA: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode == http.StatusNoContent && res.Header.Get(models.AgentNoCAHeader) == "1" {
-		return nil, errAgentNoCARecord
+		return nil, false, errAgentNoCARecord
 	}
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-		return nil, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		return nil, false, fmt.Errorf("agent returned %d fetching the CA: %s", res.StatusCode, strings.TrimSpace(string(body)))
 	}
+	skipJava := res.Header.Get(models.AgentSkipJavaTrustStoreHeader) == "1"
 	// Cap the read: a CA PEM is a few KB; a megabyte ceiling is generous and
 	// bounds a misbehaving endpoint.
 	certPEM, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the agent CA: %w", err)
+		return nil, false, fmt.Errorf("failed to read the agent CA: %w", err)
 	}
 	if len(certPEM) == 0 {
-		return nil, fmt.Errorf("agent returned an empty CA certificate")
+		return nil, false, fmt.Errorf("agent returned an empty CA certificate")
 	}
-	return certPEM, nil
+	return certPEM, skipJava, nil
 }
 
 // runFlagsOf takes the app's published ports, networks and host entries out
@@ -4643,20 +4683,8 @@ func (a *AgentClient) Setup(ctx context.Context, cmd string, opts models.SetupOp
 	// write host files no app reads — so it is skipped there. The files are
 	// removed when ctx, the run, ends.
 	if !isDockerCmd && opts.CommandType != string(utils.DockerCompose) {
-		certPEM, caErr := a.fetchAgentCA(ctx)
-		if shouldSkipClientCASetup(caErr, opts.Mode) {
-			a.logger.Debug("agent is running in no-CA record mode; skipping MITM CA truststore setup")
-		} else if caErr != nil {
-			utils.LogError(a.logger, caErr, "failed to fetch the agent's CA certificate; the app would not trust keploy's MITM leaves",
-				zap.String("next_step", "ensure the agent started cleanly (check the agent log for a SetupCA error) and retry"))
-			return caErr
-		} else {
-			// TODO : Proxy or TLS should not be imported in the agent
-			// This is done because to set env variable for TLS
-			if err = ptls.SetupCaCertEnv(ctx, a.logger, certPEM); err != nil {
-				utils.LogError(a.logger, err, "failed to set TLS environment")
-				return err
-			}
+		if err = a.setupClientCAEnv(ctx, opts.Mode); err != nil {
+			return err
 		}
 	}
 
