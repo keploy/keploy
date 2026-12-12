@@ -124,7 +124,7 @@ stop_pid() {
     wait "$sudo_pid" 2>/dev/null
 }
 
-# The watcher, as root (AF_PACKET), for both legs.
+# The watcher, as root (AF_PACKET), for all legs.
 sudo "$WORK/tele-app" dnswatch "$WORK/dns.log" 2>"$WORK/dnswatch.err" &
 WATCH_SUDO=$!
 REC_PID=""
@@ -193,22 +193,6 @@ record() {
     window "$LEG_FROM" "$LEG_TO" | grep -v -F '.disable-tele.invalid ' | sort -u | awk '{print $2, $3}' | sort | uniq -c | head -20
 }
 
-# wait_dns_quiet HOST: wait until no new query for HOST is logged between two
-# markers 1 s apart (bounded at 15 s) so a slow resolver's retry from a control
-# leg cannot bleed into a subsequent invocation on the same host (e.g. docker
-# followed immediately by compose in golang_docker.yml).
-wait_dns_quiet() {
-    local host="$1" tag="${1//./-}" from to n i
-    from="$(mark "quiet-$tag-0")" || return 0
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        sleep 1
-        to="$(mark "quiet-$tag-$i")" || return 0
-        n="$(window "$from" "$to" | awk -v h="$host" '$2 == h' | wc -l)"
-        [ "$n" = 0 ] && return 0
-        from="$to"
-    done
-}
-
 # agent_debug_lines LEG: the DEBUG lines the agent logged in that leg.
 agent_debug_lines() { grep -a -c -E 'Keploy\(agent\):.*DEBUG' "$WORK/$1/record.log"; }
 
@@ -239,36 +223,38 @@ record control "${CONTROL_ENV[@]}" --
 n="$(tele_lookups "$LEG_FROM" "$LEG_TO")"
 echo "$TELE_HOST lookups: $n"
 [ "$n" -gt 0 ] || fail "the watcher saw no $TELE_HOST lookup from keploy record without --disable-tele, so the --disable-tele leg proves nothing"
-wait_dns_quiet "$TELE_HOST"
 
-# sentry_lookups FROM TO: the distinct queries in the window that name a host
+# sentry_lookups FROM TO: the distinct queries in the window that name any host
 # under sentry.io.
 sentry_lookups() { window "$1" "$2" | awk '$2 ~ /(^|\.)sentry\.io\.?$/' | sort -u | wc -l; }
 
-# crash_procs: the processes running the crash build (the CLI, its agent), by
-# the first word of their command line, which /proc shows for root's too.
+# host_lookups FROM TO HOST: the distinct queries in the window that name HOST.
+host_lookups() { window "$1" "$2" | awk -v h="$3" '$2 == h' | sort -u | wc -l; }
+
+# crash_procs BIN: the processes running BIN (the CLI, its agent), by the first
+# word of their command line, which /proc shows for root's too.
 crash_procs() {
-    local f arg0 n=0
+    local bin="$1" f arg0 n=0
     for f in /proc/[0-9]*/cmdline; do
         { IFS= read -r -d '' arg0 <"$f"; } 2>/dev/null || continue
-        [ "$arg0" = "$WORK/keploy-crash" ] && n=$((n + 1))
+        [ "$arg0" = "$bin" ] && n=$((n + 1))
     done
     echo "$n"
 }
 
-# crash NAME WHERE [FLAG...]: one keploy record session of the crash build
-# that panics in WHERE (record: the CLI; agent: the agent), run to its exit;
-# sets LEG_FROM and LEG_TO, the marker lines around it.
+# crash NAME WHERE BIN [FLAG...]: one keploy record session of BIN that panics
+# in WHERE (record: the CLI; agent: the agent), run to its exit; sets LEG_FROM
+# and LEG_TO, the marker lines around it.
 crash() {
-    local name="$1" where="$2"
-    shift 2
+    local name="$1" where="$2" bin="$3"
+    shift 3
     mkdir -p "$WORK/$name" && cd "$WORK/$name" || exit 1
     LEG_FROM="$(mark "$name-start")" || exit 1
-    sudo env -u KEPLOY_PROVEN "${SUDO_ENV[@]}" KEPLOY_E2E_CRASH="$where" PATH="$PATH" "$WORK/keploy-crash" record -c "$APP_CMD" "$@" \
+    sudo env -u KEPLOY_PROVEN "${SUDO_ENV[@]}" KEPLOY_E2E_CRASH="$where" PATH="$PATH" "$bin" record -c "$APP_CMD" "$@" \
         --generateGithubActions=false >"record.log" 2>&1 </dev/null
     # The window closes once the agent is gone too: a crashed agent reports
     # (and resolves the host) before it exits, and the CLI may return first.
-    until [ "$(crash_procs)" = 0 ]; do sleep 0.2; done
+    until [ "$(crash_procs "$bin")" = 0 ]; do sleep 0.2; done
     LEG_TO="$(mark "$name-end")" || exit 1
     own
     cd "$WORK" || exit 1
@@ -282,22 +268,28 @@ crash() {
 
 if [ "$MODE" = native ]; then
     KEPLOY_SRC="${KEPLOY_SRC:-$(cd "$SRC/../../../../.." && pwd)}"
-    DSN="http://e2e@keploy-e2e-crash.ingest.sentry.io:9/1"
-    (cd "$KEPLOY_SRC" && CGO_ENABLED=0 go build -tags=viper_bind_struct,keploy_e2e_crash -ldflags "-X main.dsn=$DSN" -o "$WORK/keploy-crash" .) ||
-        { echo "::error::the crash build failed"; exit 1; }
+    # Give each crash target its own distinct sentry.io hostname so a late DNS
+    # retry from crash-record-control can never satisfy crash-agent-control's
+    # control assertion.
+    for where in record agent; do
+        dsn="http://e2e@keploy-e2e-crash-$where.ingest.sentry.io:9/1"
+        (cd "$KEPLOY_SRC" && CGO_ENABLED=0 go build -tags=viper_bind_struct,keploy_e2e_crash -ldflags "-X main.dsn=$dsn" -o "$WORK/keploy-crash-$where" .) ||
+            { echo "::error::the crash build ($where) failed"; exit 1; }
+    done
     for where in record agent; do
         echo "== $MODE: keploy record --disable-tele, crashing in $where"
-        crash "crash-$where-flag" "$where" --disable-tele
+        crash "crash-$where-flag" "$where" "$WORK/keploy-crash-$where" --disable-tele
         n="$(sentry_lookups "$LEG_FROM" "$LEG_TO")"
         echo "sentry.io lookups: $n"
         [ "$n" = 0 ] || fail "keploy record --disable-tele crashing in $where looked a sentry.io host up $n times"
     done
     for where in record agent; do
+        host="keploy-e2e-crash-$where.ingest.sentry.io"
         echo "== $MODE: keploy record (control, no flag), crashing in $where"
-        crash "crash-$where-control" "$where"
-        n="$(sentry_lookups "$LEG_FROM" "$LEG_TO")"
-        echo "sentry.io lookups: $n"
-        [ "$n" -gt 0 ] || fail "the watcher saw no sentry.io lookup from keploy crashing in $where without --disable-tele, so the --disable-tele leg proves nothing"
+        crash "crash-$where-control" "$where" "$WORK/keploy-crash-$where"
+        n="$(host_lookups "$LEG_FROM" "$LEG_TO" "$host")"
+        echo "$host lookups: $n"
+        [ "$n" -gt 0 ] || fail "the watcher saw no $host lookup from keploy crashing in $where without --disable-tele, so the --disable-tele leg proves nothing"
     done
 fi
 
