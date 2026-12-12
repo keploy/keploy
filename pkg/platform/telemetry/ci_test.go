@@ -203,3 +203,334 @@ func TestRemoteRepo(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeRepoStripsQueryFragmentAndDropsLocalUserPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		remote string
+		ciURL  string
+		ciSlug string
+	}{
+		{
+			name:   "https query token and fragment stripped",
+			raw:    "https://github.com/org/repo.git?private_token=tok123#main",
+			remote: "org/repo",
+			ciURL:  "org/repo",
+			ciSlug: "org/repo",
+		},
+		{
+			name:   "https query token without .git stripped",
+			raw:    "https://github.com/org/repo?token=abc",
+			remote: "org/repo",
+			ciURL:  "org/repo",
+			ciSlug: "org/repo",
+		},
+		{
+			name:   "scp fragment stripped",
+			raw:    "git@github.com:org/repo.git#ref",
+			remote: "org/repo",
+			ciURL:  "org/repo",
+			ciSlug: "org/repo",
+		},
+		{
+			name:   "https trailing slash before query stripped",
+			raw:    "https://github.com/org/repo.git/?token=abc",
+			remote: "org/repo",
+			ciURL:  "org/repo",
+			ciSlug: "org/repo",
+		},
+		{
+			name:   "file url linux home dropped",
+			raw:    "file:///home/alice/src/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "file url uppercase macos home dropped",
+			raw:    "FILE:///Users/alice/app.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "file url localhost tmp dropped",
+			raw:    "file://localhost/tmp/repo.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "absolute unix path dropped",
+			raw:    "/home/alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "relative dot path dropped",
+			raw:    "./alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "relative parent path dropped",
+			raw:    "../alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "windows backslash drive path dropped",
+			raw:    `C:\Users\alice\payments`,
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "windows forward slash drive path dropped",
+			raw:    "C:/Users/alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "tilde user path dropped",
+			raw:    "~alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "tilde home path dropped",
+			raw:    "~/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh tilde user path dropped",
+			raw:    "ssh://git.example.com/~alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "scp tilde user path dropped",
+			raw:    "git@host-a.example:~alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "absolute non-home unix path dropped",
+			raw:    "/srv/git/x/y.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "mid-path tilde user repo dropped",
+			raw:    "https://host.example/scm/~u/r.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "mid-path percent-encoded uppercase tilde dropped",
+			raw:    "https://host.example/scm/%7Eu/r.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "mid-path percent-encoded lowercase tilde dropped",
+			raw:    "https://host.example/scm/%7eu/r.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "windows drive non-users path dropped",
+			raw:    "D:/src/u/r",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "uppercase file scheme non-home path dropped",
+			raw:    "FILE:///srv/u/r.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh nested export home path dropped",
+			raw:    "ssh://host.example/export/home/alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh nested wsl users path dropped",
+			raw:    "ssh://host.example/mnt/c/Users/alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "scp nas volume homes path dropped",
+			raw:    "host.example:/volume1/homes/alice/r.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh home directory path dropped",
+			raw:    "ssh://host.example/home/alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh macos users directory path dropped",
+			raw:    "ssh://git.example.com/Users/alice/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "slug home three-segment user path dropped",
+			raw:    "home/alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "slug users three-segment user path dropped",
+			raw:    "Users/alice/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "ssh two-segment home path dropped",
+			raw:    "ssh://host.example/home/jane",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "scp two-segment home path dropped",
+			raw:    "host.example:/home/jane",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "scp two-segment macos users path dropped",
+			raw:    "host.example:/Users/alice.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "scp nas volume homes two-segment user path dropped",
+			raw:    "nas.example:/volume1/homes/jane.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "owner named home over https dropped (deliberate privacy under-report)",
+			raw:    "https://gitlab.com/home/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "owner named users over https dropped (deliberate privacy under-report)",
+			raw:    "https://github.com/users/app.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "owner named home over scp dropped (deliberate privacy under-report)",
+			raw:    "git@github.com:home/payments.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "owner named home as slug dropped (deliberate privacy under-report)",
+			raw:    "home/payments",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "repo named home dropped (deliberate privacy under-report)",
+			raw:    "https://github.com/org/home.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "subgroup repo named home dropped (deliberate privacy under-report)",
+			raw:    "https://gitlab.com/org/team/home.git",
+			remote: "",
+			ciURL:  "",
+			ciSlug: "",
+		},
+		{
+			name:   "homebrew org preserved (not matched as home segment)",
+			raw:    "https://github.com/homebrew/brew.git",
+			remote: "homebrew/brew",
+			ciURL:  "homebrew/brew",
+			ciSlug: "homebrew/brew",
+		},
+		{
+			name:   "homebrew subgroup preserved (not matched as home segment)",
+			raw:    "https://gitlab.com/homebrew/team/proj",
+			remote: "homebrew/team/proj",
+			ciURL:  "homebrew/team/proj",
+			ciSlug: "homebrew/team/proj",
+		},
+		{
+			name:   "userspace org preserved (not matched as users segment)",
+			raw:    "git@github.com:userspace/app.git",
+			remote: "userspace/app",
+			ciURL:  "userspace/app",
+			ciSlug: "userspace/app",
+		},
+		{
+			name:   "valid https remote preserved",
+			raw:    "https://github.com/keploy/keploy.git",
+			remote: "keploy/keploy",
+			ciURL:  "keploy/keploy",
+			ciSlug: "keploy/keploy",
+		},
+		{
+			name:   "valid scp remote preserved",
+			raw:    "git@github.com:org/repo.git",
+			remote: "org/repo",
+			ciURL:  "org/repo",
+			ciSlug: "org/repo",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := remoteRepo(tc.raw); got != tc.remote {
+				t.Errorf("remoteRepo(%q) = %q, want %q", tc.raw, got, tc.remote)
+			}
+			if got := normalizeRepo(tc.raw, true); got != tc.ciURL {
+				t.Errorf("normalizeRepo(%q, true) = %q, want %q", tc.raw, got, tc.ciURL)
+			}
+			if got := normalizeRepo(tc.raw, false); got != tc.ciSlug {
+				t.Errorf("normalizeRepo(%q, false) = %q, want %q", tc.raw, got, tc.ciSlug)
+			}
+		})
+	}
+}

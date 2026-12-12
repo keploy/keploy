@@ -4,11 +4,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // InternalEnv set to 1 or true (any case, spaces ignored) emits the raw
@@ -65,10 +67,11 @@ var ciSystemHostVars = []string{"CI_SYSTEM_HOST", "CI_SYSTEM_URL"}
 // Test seams for host-level sentinel file detection (local stat only; never
 // makes a network call).
 var (
-	hostSentinelMu       sync.RWMutex
-	hostSentinelDisabled int
-	hostSentinelPaths    = defaultHostSentinelPaths
-	statSentinelPath     = os.Stat
+	hostSentinelMu          sync.RWMutex
+	hostSentinelDisabled    int
+	hostSentinelPaths       = defaultHostSentinelPaths
+	statSentinelPath        = os.Stat
+	hostSentinelStatTimeout = 100 * time.Millisecond
 )
 
 // disableHostSentinelForTest disables host-level sentinel file detection for
@@ -120,6 +123,28 @@ func hostSentinelPresent() bool {
 		}
 	}
 	return false
+}
+
+func hostSentinelPresentBounded() bool {
+	hostSentinelMu.RLock()
+	disabled := hostSentinelDisabled > 0
+	timeout := hostSentinelStatTimeout
+	hostSentinelMu.RUnlock()
+	if disabled {
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- hostSentinelPresent()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case ok := <-done:
+		return ok
+	case <-timer.C:
+		return false
+	}
 }
 
 // keployInternalEnvSet reports whether InternalEnv is explicitly set to 1 or
@@ -184,18 +209,13 @@ func isWoodpeckerOrDroneCI() bool {
 	return false
 }
 
+var keployDotComHostRe = regexp.MustCompile(`^([a-z0-9-]+\.)*keploy\.com$`)
+
 // isKeployDotComHost reports whether a normalized lowercase hostname (with
 // trailing dots already stripped) is keploy.com or a valid subdomain of
 // keploy.com. Customer CI hostnames and IPs never match and are never sent.
 func isKeployDotComHost(host string) bool {
-	if host == "keploy.com" {
-		return true
-	}
-	const suffix = ".keploy.com"
-	return len(host) > len(suffix) &&
-		strings.HasSuffix(host, suffix) &&
-		!strings.HasPrefix(host, ".") &&
-		!strings.Contains(host, "..")
+	return keployDotComHostRe.MatchString(host)
 }
 
 // ciSystemHost returns the normalized CI server hostname from CI_SYSTEM_HOST
@@ -229,9 +249,10 @@ func attachRawFacts(meta map[string]interface{}) {
 	}
 }
 
-// InternalVariables returns the raw-fact environment variables read by
-// telemetry helpers, exported for cross-package test hygiene so tests clear
-// ambient CI and internal-env state hermetically.
+// InternalVariables returns the environment variables cleared for hermetic
+// cross-package tests: the raw-fact variables read by telemetry helpers plus
+// legacy CI variables (such as GITHUB_REPOSITORY_OWNER, which telemetry no
+// longer reads) retained so tests clear ambient CI and internal-env state.
 func InternalVariables() []string {
 	return []string{
 		InternalEnv,

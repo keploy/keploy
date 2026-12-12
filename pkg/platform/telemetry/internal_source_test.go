@@ -1,13 +1,16 @@
 package telemetry
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,6 +96,102 @@ func TestSendEvent_CISystemHostRawFact(t *testing.T) {
 				"CI_SYSTEM_HOST": "keploy.com",
 			},
 			want: "keploy.com",
+		},
+		{
+			name: "woodpecker nested subdomain a.b.keploy.com emits host",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "a.b.keploy.com",
+			},
+			want: "a.b.keploy.com",
+		},
+		{
+			name: "woodpecker CI_SYSTEM_URL with userinfo token emits only keploy.com host",
+			env: map[string]string{
+				"CI":            "woodpecker",
+				"CI_SYSTEM_URL": "https://token@ci.keploy.com:8443/path",
+			},
+			want: "ci.keploy.com",
+		},
+		{
+			name: "subdomain prefix lookalike keploy.com.evil.example is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "keploy.com.evil.example",
+			},
+			want: "",
+		},
+		{
+			name: "double dot ci..keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci..keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "suffix lookalike evilkeploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "evilkeploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "hyphenated lookalike ci-keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci-keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "comma-smuggled ip 10.20.30.40,ci.keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "10.20.30.40,ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "comma-smuggled host corp.example,ci.keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "corp.example,ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "semicolon-smuggled host ci.corp.example;.keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "ci.corp.example;.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "underscore host corp_ci.keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "corp_ci.keploy.com",
+			},
+			want: "",
+		},
+		{
+			name: "bracketed ipv6 zone [fe80::1%25eth0.keploy.com] is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "[fe80::1%25eth0.keploy.com]",
+			},
+			want: "",
+		},
+		{
+			name: "bang-smuggled host user!10.20.30.40.keploy.com is never sent",
+			env: map[string]string{
+				"CI":             "woodpecker",
+				"CI_SYSTEM_HOST": "user!10.20.30.40.keploy.com",
+			},
+			want: "",
 		},
 		{
 			name: "customer woodpecker host is never sent",
@@ -528,11 +627,98 @@ func TestSendEvent_InternalBoxSentinelRawFact(t *testing.T) {
 		clearEnvOnly(t)
 		started := make(chan struct{})
 		release := make(chan struct{})
+		statDone := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseStat := func() { releaseOnce.Do(func() { close(release) }) }
+
 		hostSentinelMu.Lock()
 		prevPaths := hostSentinelPaths
 		prevStat := statSentinelPath
+		prevTimeout := hostSentinelStatTimeout
 		hostSentinelPaths = func() []string { return []string{"/slow/keploy-internal"} }
 		statSentinelPath = func(string) (os.FileInfo, error) {
+			defer close(statDone)
+			close(started)
+			<-release
+			return nil, os.ErrNotExist
+		}
+		hostSentinelStatTimeout = 2 * time.Second
+		hostSentinelMu.Unlock()
+		t.Cleanup(func() {
+			hostSentinelMu.Lock()
+			hostSentinelPaths = prevPaths
+			statSentinelPath = prevStat
+			hostSentinelStatTimeout = prevTimeout
+			hostSentinelMu.Unlock()
+		})
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		origURL := teleURL
+		teleURL = srv.URL
+		t.Cleanup(func() { teleURL = origURL })
+
+		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
+		done := make(chan struct{})
+		t.Cleanup(func() {
+			releaseStat()
+			<-done
+			tel.Shutdown()
+			select {
+			case <-started:
+				<-statDone
+			default:
+			}
+		})
+
+		go func() {
+			defer close(done)
+			tel.sendTracked("TestEvent", nil)
+		}()
+		select {
+		case <-done:
+		case <-time.After(250 * time.Millisecond):
+			releaseStat()
+			t.Fatal("sendTracked blocked >250ms on slow sentinel stat; stat must run in send goroutine")
+		}
+
+		// Wait until the send goroutine enters statSentinelPath, then change
+		// teleURL before releasing it: the POST must still use the captured
+		// targetURL, not re-read the package global teleURL.
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			releaseStat()
+			t.Fatal("send goroutine did not call statSentinelPath")
+		}
+		teleURL = "http://127.0.0.1:1/wrong"
+		releaseStat()
+		tel.Shutdown()
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("captured targetURL received %d requests, want 1", got)
+		}
+	})
+
+	t.Run("hung sentinel stat times out and still delivers event without internal_box_sentinel", func(t *testing.T) {
+		clearEnvOnly(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		statDone := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseStat := func() { releaseOnce.Do(func() { close(release) }) }
+
+		hostSentinelMu.Lock()
+		prevPaths := hostSentinelPaths
+		prevStat := statSentinelPath
+		hostSentinelPaths = func() []string { return []string{"/hung/keploy-internal"} }
+		statSentinelPath = func(string) (os.FileInfo, error) {
+			defer close(statDone)
 			close(started)
 			<-release
 			return nil, os.ErrNotExist
@@ -545,41 +731,43 @@ func TestSendEvent_InternalBoxSentinelRawFact(t *testing.T) {
 			hostSentinelMu.Unlock()
 		})
 
-		var hits atomic.Int32
+		gotCh := make(chan map[string]interface{}, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var ev map[string]interface{}
+			_ = json.Unmarshal(body, &ev)
+			select {
+			case gotCh <- ev:
+			default:
+			}
 			w.WriteHeader(http.StatusOK)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		origURL := teleURL
 		teleURL = srv.URL
 		t.Cleanup(func() { teleURL = origURL })
 
 		tel := NewTelemetry(nil, Options{Enabled: true, Version: "3.12.1", InstallationID: "test-install"})
-		callStart := time.Now()
+		t.Cleanup(func() {
+			releaseStat()
+			tel.Shutdown()
+			select {
+			case <-started:
+				<-statDone
+			default:
+			}
+		})
+
 		tel.sendTracked("TestEvent", nil)
-		callElapsed := time.Since(callStart)
-		if callElapsed > 250*time.Millisecond {
-			close(release)
-			t.Fatalf("sendTracked blocked %v on slow sentinel stat; stat must run in send goroutine", callElapsed)
-		}
-
-		// Wait until the send goroutine enters statSentinelPath, then change
-		// teleURL before releasing it: the POST must still use the captured
-		// targetURL, not re-read the package global teleURL.
 		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			close(release)
-			t.Fatal("send goroutine did not call statSentinelPath")
-		}
-		teleURL = "http://127.0.0.1:1/wrong"
-		close(release)
-		tel.Shutdown()
-
-		if got := hits.Load(); got != 1 {
-			t.Fatalf("captured targetURL received %d requests, want 1", got)
+		case ev := <-gotCh:
+			meta, _ := ev["meta"].(map[string]interface{})
+			if v, ok := meta["internal_box_sentinel"]; ok {
+				t.Errorf("meta.internal_box_sentinel = %#v after timed-out stat, want omitted", v)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("event was not delivered within 500ms while sentinel stat was hung")
 		}
 	})
 
@@ -658,5 +846,52 @@ func TestCIVariablesAndInternalVariablesHygiene(t *testing.T) {
 	}
 	if h := ciSystemHost(); h != "" {
 		t.Fatalf("ciSystemHost() = %q after clearing InternalVariables(), want empty", h)
+	}
+}
+
+func TestSendEvent_DisabledNeverSendsOrStats(t *testing.T) {
+	clearEnvOnly(t)
+	var statCalls atomic.Int32
+	hostSentinelMu.Lock()
+	prevPaths := hostSentinelPaths
+	prevStat := statSentinelPath
+	hostSentinelPaths = func() []string { return []string{"/test/keploy-internal"} }
+	statSentinelPath = func(string) (os.FileInfo, error) {
+		statCalls.Add(1)
+		return nil, os.ErrNotExist
+	}
+	hostSentinelMu.Unlock()
+	t.Cleanup(func() {
+		hostSentinelMu.Lock()
+		hostSentinelPaths = prevPaths
+		statSentinelPath = prevStat
+		hostSentinelMu.Unlock()
+	})
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	origURL := teleURL
+	teleURL = srv.URL
+	t.Cleanup(func() { teleURL = origURL })
+
+	tel := NewTelemetry(nil, Options{Enabled: false, Version: "3.12.1", InstallationID: "test-install"})
+	tel.sendTracked("TestEvent", map[string]interface{}{"k": "v"})
+	tel.SendTelemetry("Ping")
+	tel.TestRun(1, 0, 1, 0, "pass", nil)
+	// Wait directly on inflight because Shutdown also returns early when
+	// !tel.Enabled; if sendEvent drops its guard, inflight.Wait drains the
+	// leaked goroutines deterministically before checking counts.
+	tel.inflight.Wait()
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("disabled Telemetry sent %d HTTP request(s), want 0", got)
+	}
+	if got := statCalls.Load(); got != 0 {
+		t.Fatalf("disabled Telemetry called statSentinelPath %d time(s), want 0", got)
 	}
 }
