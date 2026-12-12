@@ -115,12 +115,9 @@ func postmanQuery(rawQuery string) []map[string]string {
 		if param == "" {
 			continue
 		}
+		// Postman uses these substrings to rebuild the URL, including their escapes.
 		key, value, hasValue := strings.Cut(param, "=")
-		key, keyErr := url.QueryUnescape(key)
-		value, valueErr := url.QueryUnescape(value)
-		if keyErr != nil || valueErr != nil {
-			continue
-		}
+
 		entry := map[string]string{"key": key}
 		if hasValue {
 			entry["value"] = value

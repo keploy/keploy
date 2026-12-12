@@ -126,8 +126,8 @@ func TestConvertRequestBodyOptionsFollowTheRequestContentType(t *testing.T) {
 
 func TestConvertRequestURLPreservesQueryParameters(t *testing.T) {
 	schema := convertSchema(nil, "", "")
-	schema.Request.URL = "http://example.com/search?tag=a%2Bb&q=two+words&tag=second&empty="
-	schema.Request.URLParams = map[string]string{"tag": "a+b, second", "q": "two words", "empty": ""}
+	schema.Request.URL = "http://example.com/search?lang=C%2B%2B&q=two+words&lang=Go&cursor=page%252F3&encoded%2Bkey=x&empty=&flag"
+	schema.Request.URLParams = map[string]string{"lang": "C++, Go", "q": "two words", "cursor": "page%2F3", "encoded+key": "x", "empty": "", "flag": ""}
 	collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
 
 	data, err := json.Marshal(collection)
@@ -146,10 +146,13 @@ func TestConvertRequestURLPreservesQueryParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []map[string]string{
-		{"key": "tag", "value": "a+b"},
-		{"key": "q", "value": "two words"},
-		{"key": "tag", "value": "second"},
+		{"key": "lang", "value": "C%2B%2B"},
+		{"key": "q", "value": "two+words"},
+		{"key": "lang", "value": "Go"},
+		{"key": "cursor", "value": "page%252F3"},
+		{"key": "encoded%2Bkey", "value": "x"},
 		{"key": "empty", "value": ""},
+		{"key": "flag"},
 	}
 	if got := item.Request.URL.Query; !reflect.DeepEqual(got, want) {
 		t.Errorf("query = %v, want %v", got, want)
