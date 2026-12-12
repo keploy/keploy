@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/denisbrodbeck/machineid"
 	"go.keploy.io/server/v3/config"
@@ -99,9 +101,19 @@ func New(logger *zap.Logger, cfg *config.Config) *Db {
 // MachineGuid). A variable so tests can give one.
 var machineID = machineid.ID
 
-// hostName reads the OS hostname for read-only home fallback derivation. A
-// variable so tests can give one.
+// hostName reads the OS hostname for read-only fallback checks. A variable so
+// tests can give one.
 var hostName = os.Hostname
+
+// readBootID reads the per-boot kernel random UUID on Linux. A variable so
+// tests can substitute or disable it.
+var readBootID = func() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
 
 // installationAppID keys the installation id to keploy (installationID).
 const installationAppID = "keploy"
@@ -147,9 +159,10 @@ func (db *Db) telemetryDisabled() bool {
 // randomly generated 64-hex fallback ID in ~/.keploy/keploy.yaml. When
 // telemetry is disabled (cfg.DisableTele, KEPLOY_DISABLETELE, or DO_NOT_TRACK),
 // it returns "" without minting or writing ~/.keploy/keploy.yaml. If the home
-// directory is read-only and keploy.yaml cannot be written, it derives a stable
-// per-pod/container keyed hash from the hostname (or returns "" if no distinct
-// hostname is available) rather than minting a fresh random ID on every process.
+// directory is read-only and keploy.yaml cannot be written, generic/empty
+// hostnames return ""; otherwise it derives a boot-scoped random-keyed HMAC
+// from /proc/sys/kernel/random/boot_id, falls back to an atomically persisted
+// random ID in os.TempDir(), and finally retains a random ID in memory.
 func (db *Db) GetInstallationID(ctx context.Context) (string, error) {
 	if db.telemetryDisabled() {
 		return "", nil
@@ -201,9 +214,9 @@ func (db *Db) heldFallbackInstallationID() string {
 // fallbackInstallationID returns a persisted random 64-hex installation ID from
 // ~/.keploy/keploy.yaml, creating and saving one on first call. If writing
 // keploy.yaml fails (for example in a readOnlyRootFilesystem pod or --read-only
-// container), it derives a stable 64-hex ID from the hostname instead of
-// minting a new random ID per process, returning "" when no distinct hostname
-// is available.
+// container), generic/empty hostnames return ""; otherwise it uses a
+// boot-scoped random-keyed HMAC, then an atomically persisted random ID under
+// os.TempDir(), and finally a process-scoped random ID cached in memory.
 func (db *Db) fallbackInstallationID() string {
 	if id := db.heldFallbackInstallationID(); id != "" {
 		return id
@@ -217,38 +230,113 @@ func (db *Db) fallbackInstallationID() string {
 	if err := db.WriteKeployConfig(cfg); err == nil {
 		return id
 	} else if db.logger != nil {
-		db.logger.Debug("failed to persist fallback installation id; falling back to hostname-derived id", zap.Error(err))
+		db.logger.Debug("failed to persist fallback installation id; using read-only fallback", zap.Error(err))
 	}
-	derived := readOnlyFallbackInstallationID()
-	if derived == "" {
+	fallback := readOnlyFallbackInstallationID(id)
+	if fallback == "" {
 		return ""
 	}
 	processFallbackIDMu.Lock()
 	defer processFallbackIDMu.Unlock()
 	if processFallbackID == "" {
-		processFallbackID = derived
+		processFallbackID = fallback
 	}
 	return processFallbackID
 }
 
-// readOnlyFallbackInstallationID derives a deterministic 64-hex installation ID
-// from the pod/container hostname when keploy.yaml cannot be written so
-// repeated CLI invocations in the same read-only pod share one installation ID
-// instead of counting each invocation as a new install. Generic hostnames
-// ("", "localhost", "localhost.localdomain", "buildkitsandbox") return "".
-func readOnlyFallbackInstallationID() string {
+// readOnlyFallbackInstallationID produces a non-guessable, cross-process
+// stable 64-hex installation ID when ~/.keploy/keploy.yaml cannot be written.
+// Generic or missing hostnames ("", "localhost", "localhost.localdomain",
+// "buildkitsandbox") return "". Otherwise it tries:
+//  1. HMAC-SHA256 keyed by /proc/sys/kernel/random/boot_id over the
+//     lowercased hostname (random per boot, stable across processes without
+//     disk writes);
+//  2. an atomically persisted random 64-hex ID file under os.TempDir();
+//  3. the caller-supplied random candidate cached in memory for this process.
+func readOnlyFallbackInstallationID(candidate string) string {
 	host, err := hostName()
 	if err != nil {
 		return ""
 	}
 	host = strings.TrimSpace(host)
-	if host == "" ||
-		strings.EqualFold(host, "localhost") ||
-		strings.EqualFold(host, "localhost.localdomain") ||
-		strings.EqualFold(host, "buildkitsandbox") {
+	if isGenericHostname(host) {
 		return ""
 	}
-	return installationID("hostname:" + host)
+	if bootID, err := readBootID(); err == nil {
+		if trimmedBootID := strings.TrimSpace(bootID); trimmedBootID != "" {
+			return bootScopedInstallationID(trimmedBootID, host)
+		}
+	}
+	if persisted := tempFallbackInstallationID(candidate); persisted != "" {
+		return persisted
+	}
+	return candidate
+}
+
+func isGenericHostname(host string) bool {
+	return host == "" ||
+		strings.EqualFold(host, "localhost") ||
+		strings.EqualFold(host, "localhost.localdomain") ||
+		strings.EqualFold(host, "buildkitsandbox")
+}
+
+func bootScopedInstallationID(bootID, host string) string {
+	mac := hmac.New(sha256.New, []byte(bootID))
+	mac.Write([]byte("keploy-installation-id:" + strings.ToLower(host)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func isValidInstallationID(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// maxTempInstallationIDBytes bounds reads of the fallback temp file so an
+// oversized or substituted file cannot trigger unbounded allocation.
+const maxTempInstallationIDBytes = 128
+
+func readTempInstallationID(path string) string {
+	b, err := readTempInstallationIDFile(path)
+	if err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(string(b))
+	if !isValidInstallationID(id) {
+		return ""
+	}
+	return id
+}
+
+func tempFallbackInstallationID(candidate string) string {
+	path := tempInstallationIDPath()
+	if path == "" {
+		return ""
+	}
+	if existing := readTempInstallationID(path); existing != "" {
+		return existing
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, writeErr := f.WriteString(candidate + "\n")
+		closeErr := f.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(path)
+			return ""
+		}
+		return candidate
+	}
+	if errors.Is(err, os.ErrExist) {
+		for range 5 {
+			if existing := readTempInstallationID(path); existing != "" {
+				return existing
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return ""
 }
 
 // randomInstallationID returns a fresh 64-char hex string from crypto/rand.

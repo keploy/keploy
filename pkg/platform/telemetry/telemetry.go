@@ -379,7 +379,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			defer func() { _ = recover() }()
 			event.IsCI, event.CIProvider = detectCIOrInvoker()
 			event.GitRepo = detectGitRepo()
-			if hostSentinelPresent() {
+			if hostSentinelPresentBounded() {
 				event.Meta[internalBoxSentinelKey] = true
 			}
 		}()
