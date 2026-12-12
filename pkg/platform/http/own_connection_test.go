@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.uber.org/zap"
 )
 
@@ -37,6 +38,12 @@ var requestsOnAnOwnConnection = map[string]func(ctx context.Context, a *AgentCli
 	"the network name list": func(ctx context.Context, a *AgentClient, uri string) {
 		a.dockerClient = inspectOnly{}
 		_ = a.postNetworkNames(ctx, uri, "keploy-v3", 0)
+	},
+	"the clock run id": func(ctx context.Context, a *AgentClient, _ string) {
+		prev := agent.StartupAgentHook
+		agent.StartupAgentHook = &clockRunStarter{run: "run-1"}
+		defer func() { agent.StartupAgentHook = prev }()
+		a.handClockRun(ctx)
 	},
 }
 
