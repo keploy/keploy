@@ -646,6 +646,8 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 	if !ok {
 		return bgHeldBinding{}, false
 	}
+	recSpans := variables.Words(recorded)
+	liveSpans := variables.Words(value)
 	lives := map[string]map[string]bool{}
 	type place struct {
 		at    string
@@ -659,8 +661,9 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 		if bgWholeBinding(b) && b.Recorded == recorded {
 			return bgHeldBinding{}, false
 		}
+		whole := bgWholeBinding(b)
 		at, n, isWord := bgWordAt(b)
-		if !bgWholeBinding(b) && !isWord {
+		if !whole && !isWord {
 			continue
 		}
 		if lives[b.Recorded] == nil {
@@ -668,6 +671,31 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 		}
 		lives[b.Recorded][b.Value] = true
 		if !isWord {
+			// A whole-value binding (such as a 24-hex ObjectID or UUID)
+			// embedded at word boundaries inside a composite text leaf
+			// (e.g. a URL query prefix): expand its words as one place so
+			// bgHoldsPlace matches it with the same separator and
+			// unambiguousness checks.
+			br, bl, wok := bgWordsAlike(b.Recorded, b.Value)
+			if !wok || len(br) == 0 {
+				continue
+			}
+			rw := variables.Words(b.Recorded)
+			lw := variables.Words(b.Value)
+			if rw[0][0] != 0 || rw[len(rw)-1][1] != len(b.Recorded) || lw[0][0] != 0 || lw[len(lw)-1][1] != len(b.Value) {
+				continue
+			}
+			p := &place{at: b.Place, first: b, words: make(map[int]bgHeldBinding, len(br))}
+			for j := range br {
+				if lives[br[j]] == nil {
+					lives[br[j]] = map[string]bool{}
+				}
+				lives[br[j]][bl[j]] = true
+				wb := b
+				wb.Recorded, wb.Value = br[j], bl[j]
+				p.words[j] = wb
+			}
+			places = append(places, p)
 			continue
 		}
 		key := b.test + "\x00" + b.Mock + "\x00" + at
@@ -694,6 +722,18 @@ func bgWordsBoundTo(held []bgHeldBinding, recorded, value string) (bgHeldBinding
 		for s := 0; s+ns[len(ns)-1]-ns[0] < len(rec); s++ {
 			if !bgHoldsPlace(rec, live, s, ns, p.words) {
 				continue
+			}
+			if bgWholeBinding(p.first) {
+				// Whole bindings must match the exact substring span in both
+				// texts, including internal separators between their words.
+				end := s + len(ns) - 1
+				if recorded[recSpans[s][0]:recSpans[end][1]] != p.first.Recorded ||
+					value[liveSpans[s][0]:liveSpans[end][1]] != p.first.Value {
+					continue
+				}
+				if len(lives[p.first.Recorded]) != 1 {
+					return bgHeldBinding{}, false
+				}
 			}
 			for _, n := range ns {
 				if len(lives[p.words[n].Recorded]) != 1 {

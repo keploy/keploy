@@ -49,6 +49,7 @@ func init() {
 	integrations.Register(integrations.HTTP, &integrations.Parsers{
 		Initializer: New, Priority: 100,
 	})
+	integrations.RegisterVariableFollower(models.HTTP, followsVariables)
 }
 
 type HTTP struct {
