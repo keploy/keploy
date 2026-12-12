@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -397,5 +398,59 @@ func TestOpenInvertedTally_CountsOnlyDropsWhileOpen(t *testing.T) {
 	nilTally.Close()
 	if nilTally.Read() != 0 {
 		t.Fatal("nil tally Read != 0")
+	}
+}
+
+// ResolveKept must resolve mocks cleanly when monotonic clocks prove end >=
+// start even if the OS wall clock stepped backwards between the two readings.
+func TestResolveRange_WallInvertedMonoOrderedResolvesMocks(t *testing.T) {
+	type goTimeLayout struct {
+		wall uint64
+		ext  int64
+		loc  *time.Location
+	}
+	const hasMonotonic = 1 << 63
+	const wallSecShift = 30
+
+	out := make(chan *models.Mock, 16)
+	maps := make(chan models.TestMockMapping, 16)
+	m := openWindowManager(out, maps)
+
+	req := time.Now().Add(-time.Second)
+	res := req.Add(25 * time.Millisecond)
+	rp := (*goTimeLayout)(unsafe.Pointer(&res))
+	if rp.wall&hasMonotonic == 0 {
+		t.Fatalf("setup invalid: req=%v has no monotonic reading", req)
+	}
+	rp.wall -= 1 << wallSecShift
+	if res.Before(req) || !models.IsInvertedWindow(req, res) {
+		t.Fatalf("setup invalid: before=%v inv=%v", res.Before(req), models.IsInvertedWindow(req, res))
+	}
+
+	mock := httpMockAt(req.Add(10 * time.Millisecond))
+	mock.Name = "mock-mono-ordered"
+	m.AddMock(mock)
+
+	win := m.OpenWindow(req, nil)
+	m.ResolveKept(win, req, res, "test-mono-ordered", true)
+
+	if m.WasMockDroppedForTC("test-mono-ordered") {
+		t.Fatal("ResolveKept revoked test-mono-ordered despite monotonic end >= start")
+	}
+	select {
+	case got := <-out:
+		if got.Name != mock.Name {
+			t.Fatalf("emitted mock %q, want %q", got.Name, mock.Name)
+		}
+	default:
+		t.Fatal("ResolveKept refused mock for monotonically-ordered window with wall-clock step")
+	}
+	select {
+	case mp := <-maps:
+		if mp.TestName != "test-mono-ordered" || len(mp.MockIDs) != 1 || mp.MockIDs[0] != mock.Name {
+			t.Fatalf("mapping = %+v, want test-mono-ordered -> [%s]", mp, mock.Name)
+		}
+	default:
+		t.Fatal("ResolveKept emitted no mapping for monotonically-ordered window")
 	}
 }

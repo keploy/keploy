@@ -352,6 +352,12 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		respBodyText = string(respBody)
 	}
 
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// constructing the test case or checking IsInvertedWindow: a complete
+	// exchange proven non-inverted by monotonic order must never be dropped for
+	// a wall-clock slew/step between two time.Now() reads.
+	resTimeTest = models.ReconcileMonotonicEnd(reqTimeTest, resTimeTest)
+
 	testCase := &models.TestCase{
 		Version:       models.GetVersion(),
 		Name:          pkg.ToYamlHTTPHeader(req.Header)["Keploy-Test-Name"],
@@ -865,6 +871,10 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	reqTime, resTime := http2Stream.GRPCReq.Timestamp, http2Stream.GRPCResp.Timestamp
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// checking IsInvertedWindow so a complete monotonically-ordered gRPC call
+	// is never dropped for a wall-clock slew/step.
+	resTime = models.ReconcileMonotonicEnd(reqTime, resTime)
 	// The call's manager: the one its context carries, as Capture's, so an
 	// HTTP request's and a gRPC call's names never share one, and the call's
 	// mocks resolve on the manager its window is on.
@@ -967,6 +977,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		Noise:     map[string][]string{},
 		AppPort:   appPort,
 	}
+	testCase.GrpcResp.Timestamp = resTime
 	// The clock its window start is on (proven switch).
 	StampOrigin(ctx, testCase)
 

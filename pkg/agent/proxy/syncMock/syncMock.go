@@ -7209,6 +7209,7 @@ func (m *SyncMockManager) SweepStaleMocks() {
 }
 
 func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, keep bool, mapping bool, w *Window) {
+	end = models.ReconcileMonotonicEnd(start, end)
 	if keep && models.IsInvertedWindow(start, end) {
 		// Refuse mocks for an inverted kept window without incrementing the
 		// inverted-drop tally: resolveRange does not drop the test case itself,

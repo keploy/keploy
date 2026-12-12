@@ -164,6 +164,51 @@ func IsInvertedWindow(start, end time.Time) bool {
 	return !start.IsZero() && !end.IsZero() && end.Round(0).Before(start.Round(0))
 }
 
+// ReconcileMonotonicEnd repairs an end timestamp whose wall-clock reading
+// stepped behind start's while Go's monotonic clock proves end did not precede
+// start.
+//
+// Go's time.Now reads wall and monotonic clocks separately, and NTP/VM host
+// adjustments can step wall time backwards between two readings taken in causal
+// order (including across goroutines). When both start and end carry monotonic
+// readings and !end.Before(start), yet IsInvertedWindow(start, end) is true
+// (wall-clock inversion), start.Add(end.Sub(start)) preserves end's exact
+// monotonic reading and elapsed duration while producing a non-inverted
+// wall-clock timestamp so Capture, syncMock, and serialized YAML/stream windows
+// never drop a monotonically-ordered exchange.
+//
+// When end genuinely precedes start (monotonic end.Before(start), or either
+// timestamp lacks a monotonic reading so Before falls back to wall-clock
+// order), end is returned unchanged so fail-closed guards still reject genuine
+// inversions.
+func ReconcileMonotonicEnd(start, end time.Time) time.Time {
+	if IsInvertedWindow(start, end) && !end.Before(start) {
+		return start.Add(end.Sub(start))
+	}
+	return end
+}
+
+// ReconcileTestCaseWindow returns TestCaseWindow(tc) after reconciling any
+// wall-clock step backward that Go's monotonic clock proves non-inverted,
+// updating tc's response timestamp in place when reconciled so serialized
+// YAML/stream timestamps agree with monotonic order.
+func ReconcileTestCaseWindow(tc *TestCase) (time.Time, time.Time) {
+	start, end := TestCaseWindow(tc)
+	if tc == nil {
+		return start, end
+	}
+	reconciled := ReconcileMonotonicEnd(start, end)
+	if IsInvertedWindow(start, end) && !IsInvertedWindow(start, reconciled) {
+		if tc.Kind == GRPC_EXPORT {
+			tc.GrpcResp.Timestamp = reconciled
+		} else {
+			tc.HTTPResp.Timestamp = reconciled
+		}
+		return start, reconciled
+	}
+	return start, end
+}
+
 // MockName constants for the PostgresV3 parser. The integrations-side
 // recorder currently hardcodes these values as string literals when
 // stamping Mock.Name; exposing them on the keploy side lets a future
