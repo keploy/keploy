@@ -946,7 +946,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// or send(), discarding any uploaded form files immediately so inverted
 	// test cases never occupy hold capacity or wait on the watermark.
 	dropIfInverted := func(t *models.TestCase) bool {
-		tcReqTime, tcRespTime := testCaseWindow(t)
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
 		if !models.IsInvertedWindow(tcReqTime, tcRespTime) {
 			return false
 		}
@@ -972,7 +972,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// its GrpcReq's and GrpcResp's. Read as an HTTP one's, they were zero,
 		// on which the span checks below make no claim, so a gRPC test case a
 		// pause or a hole overlapped was streamed without the mocks it lost.
-		tcReqTime, tcRespTime := testCaseWindow(t)
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
 		// Fail closed on any test case whose captured response timestamp
 		// precedes its request timestamp: keeping a test case without
 		// guaranteed mocks breaks replay.
