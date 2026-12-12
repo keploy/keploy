@@ -1530,8 +1530,12 @@ func TestSystemCABundleSearchPaths_CoverGosLinuxFiles(t *testing.T) {
 		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
 		"/etc/ssl/cert.pem",
 	}
+	paths := defaultBundlePaths("linux")
+	if runtime.GOOS == "linux" {
+		paths = systemCABundleSearchPaths
+	}
 	pos := map[string]int{}
-	for i, p := range systemCABundleSearchPaths {
+	for i, p := range paths {
 		pos[p] = i
 	}
 	last := -1
@@ -1544,6 +1548,45 @@ func TestSystemCABundleSearchPaths_CoverGosLinuxFiles(t *testing.T) {
 			t.Fatalf("systemCABundleSearchPaths has %s out of crypto/x509's order", p)
 		}
 		last = i
+	}
+}
+
+// On Windows, leading-slash Unix paths such as "/etc/ssl/cert.pem" and
+// "/etc/ssl/certs/" resolve to "<drive>:\etc\ssl\...", where an unprivileged
+// user can plant a bundle or retired legacy CA on C:\. Windows must never
+// search Unix bundle paths, Unix anchor directories, or Unix store refresh
+// commands.
+func TestDefaultBundlePaths_ExcludesUnixPathsOnWindows(t *testing.T) {
+	if got := defaultBundlePaths("windows"); len(got) != 0 {
+		t.Fatalf("defaultBundlePaths(windows) = %v, want nil/empty", got)
+	}
+	if got := defaultAnchorDirs("windows"); len(got) != 0 {
+		t.Fatalf("defaultAnchorDirs(windows) = %v, want nil/empty", got)
+	}
+	if got := defaultStoreUpdateCmds("windows"); len(got) != 0 {
+		t.Fatalf("defaultStoreUpdateCmds(windows) = %v, want nil/empty", got)
+	}
+	for _, goos := range []string{"linux", "darwin"} {
+		if got := defaultBundlePaths(goos); len(got) == 0 {
+			t.Fatalf("defaultBundlePaths(%s) is empty, want Unix bundle search paths", goos)
+		}
+		if got := defaultAnchorDirs(goos); len(got) == 0 {
+			t.Fatalf("defaultAnchorDirs(%s) is empty, want Unix anchor dirs", goos)
+		}
+		if got := defaultStoreUpdateCmds(goos); len(got) == 0 {
+			t.Fatalf("defaultStoreUpdateCmds(%s) is empty, want Unix store update commands", goos)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if len(systemCABundleSearchPaths) != 0 {
+			t.Fatalf("systemCABundleSearchPaths on Windows = %v, want nil/empty", systemCABundleSearchPaths)
+		}
+		if len(caStorePath) != 0 {
+			t.Fatalf("caStorePath on Windows = %v, want nil/empty", caStorePath)
+		}
+		if len(caStoreUpdateCmd) != 0 {
+			t.Fatalf("caStoreUpdateCmd on Windows = %v, want nil/empty", caStoreUpdateCmd)
+		}
 	}
 }
 

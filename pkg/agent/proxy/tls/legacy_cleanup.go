@@ -1021,6 +1021,9 @@ func removeLegacyTempFiles(logger *zap.Logger, fp [32]byte, includeTruststores b
 //
 // It holds the store lock, as updateCaStore does.
 func refreshCaStore(ctx context.Context, logger *zap.Logger, fresh bool) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	return withStoreLock(ctx, logger, func() error {
 		if commandExists("update-ca-certificates") {
 			args := []string{}

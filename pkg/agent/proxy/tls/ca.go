@@ -114,22 +114,44 @@ func nssRootsPEM() []byte {
 	return buf.Bytes()
 }
 
-var caStorePath = []string{
-	"/usr/local/share/ca-certificates/",
-	"/etc/pki/ca-trust/source/anchors/",
-	"/etc/ca-certificates/trust-source/anchors/",
-	"/etc/pki/trust/anchors/",
-	"/usr/local/share/certs/",
-	"/etc/ssl/certs/",
+// defaultAnchorDirs returns the Unix system trust-anchor directories for the
+// given GOOS. On Windows it returns nil because leading-slash Unix paths
+// resolve against the current drive (e.g. C:\etc\ssl\certs\), where an
+// unprivileged user can plant the public retired legacy CA and trigger
+// refreshCaStore to execute PATH-resolved tools under another user's token.
+func defaultAnchorDirs(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"/usr/local/share/ca-certificates/",
+		"/etc/pki/ca-trust/source/anchors/",
+		"/etc/ca-certificates/trust-source/anchors/",
+		"/etc/pki/trust/anchors/",
+		"/usr/local/share/certs/",
+		"/etc/ssl/certs/",
+	}
 }
 
-var caStoreUpdateCmd = []string{
-	"update-ca-certificates",
-	"update-ca-trust",
-	"trust extract-compat",
-	"tools-ca-trust extract",
-	"certctl rehash",
+// defaultStoreUpdateCmds returns the Unix system CA-store refresh commands for
+// the given GOOS. On Windows it returns nil so PATH-resolved Unix helper names
+// are never executed.
+func defaultStoreUpdateCmds(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"update-ca-certificates",
+		"update-ca-trust",
+		"trust extract-compat",
+		"tools-ca-trust extract",
+		"certctl rehash",
+	}
 }
+
+var caStorePath = defaultAnchorDirs(runtime.GOOS)
+
+var caStoreUpdateCmd = defaultStoreUpdateCmds(runtime.GOOS)
 
 // caReadyOnce guards the single close of caReadyCh so markCAReady is safe to
 // call from multiple goroutines and multiple times during a single agent
@@ -621,14 +643,26 @@ func setEnvVars(logger *zap.Logger, envVars map[string]string) error {
 // we need the certificates as PEM (re-encoded by appendTrustedCerts), not a
 // parsed pool — the shared volume is consumed by non-Go clients (curl,
 // python/requests, node.js, rust/reqwest, ...) that each parse PEM directly.
-var systemCABundleSearchPaths = []string{
-	"/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
-	"/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, Fedora, CentOS
-	"/etc/ssl/ca-bundle.pem",                            // openSUSE
-	"/etc/pki/tls/cacert.pem",                           // older RHEL
-	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
-	"/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
-	"/etc/ssl/cert.pem",                                 // Alpine alternate, macOS
+//
+// On Windows this list is nil: leading-slash Unix paths such as
+// "/etc/ssl/cert.pem" resolve to "<current drive>:\etc\ssl\cert.pem", which
+// any authenticated user can create under C:\ and use to replace the trust
+// roots of another user's run.
+var systemCABundleSearchPaths = defaultBundlePaths(runtime.GOOS)
+
+func defaultBundlePaths(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
+		"/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, Fedora, CentOS
+		"/etc/ssl/ca-bundle.pem",                            // openSUSE
+		"/etc/pki/tls/cacert.pem",                           // older RHEL
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
+		"/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
+		"/etc/ssl/cert.pem",                                 // Alpine alternate, macOS
+	}
 }
 
 // loadSystemCABundleFn is an indirection seam for tests — production code uses
