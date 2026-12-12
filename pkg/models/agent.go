@@ -818,6 +818,12 @@ const (
 	// agent is recording TLS via an in-process no-CA capture tap (zero MITM
 	// CA generated or installed).
 	AgentNoCAHeader = "X-Keploy-No-CA"
+	// AgentSkipJavaTrustStoreHeader is returned with 200 OK on GET /ca when
+	// the agent uses an in-process tap for JVM TLS during record mode while
+	// still serving its ephemeral in-memory CA for env-trusting runtimes
+	// (Node.js, Python, Go, Cargo). The native client skips creating a per-run
+	// Java truststore and leaves JAVA_TOOL_OPTIONS untouched for trust.
+	AgentSkipJavaTrustStoreHeader = "X-Keploy-Skip-Java-TrustStore"
 )
 
 // StoreMocksBeginReq opens a staged batched mock upload session on the agent.

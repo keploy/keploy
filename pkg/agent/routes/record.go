@@ -528,12 +528,18 @@ func (a *Agent) CACert(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	certPEM := pTls.ActiveCACertPEM()
+	a.writeCACert(w, pTls.ActiveCACertPEM())
+}
+
+func (a *Agent) writeCACert(w http.ResponseWriter, certPEM []byte) {
 	if len(certPEM) == 0 {
 		http.Error(w, "CA not ready", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file")
+	if pTls.SkipJavaTrustStore() {
+		w.Header().Set(models.AgentSkipJavaTrustStoreHeader, "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(certPEM); err != nil {
 		a.logger.Debug("failed to write CA certificate response", zap.Error(err))
