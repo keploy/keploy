@@ -219,14 +219,20 @@ func isWindowsDrivePath(s string) bool {
 		(s[2] == '/' || s[2] == '\\')
 }
 
+// isLocalOrUserPath reports whether s looks like a user home directory path
+// (any segment equal to "home", "homes", or "users" regardless of depth, or
+// any segment starting with "~" or "%7e", case-insensitively). Dropping any
+// depth deliberately accepts a small under-report (e.g. an org or repo named
+// "home" or "users") so two-segment user-home remotes like ssh://host/home/jane,
+// host:/home/jane, or nas:/volume1/homes/jane.git can never leak an OS
+// username. Exact segment matching preserves prefixes such as "homebrew".
 func isLocalOrUserPath(s string) bool {
-	segs := strings.Split(s, "/")
-	for i, seg := range segs {
+	for _, seg := range strings.Split(s, "/") {
 		lower := strings.ToLower(seg)
 		if strings.HasPrefix(lower, "~") || strings.HasPrefix(lower, "%7e") {
 			return true
 		}
-		if (lower == "home" || lower == "homes" || lower == "users") && i+2 < len(segs) {
+		if lower == "home" || lower == "homes" || lower == "users" {
 			return true
 		}
 	}
@@ -242,8 +248,11 @@ func isLocalOrUserPath(s string) bool {
 // an owner and a repo). A slug keeps a dotted first group: a GitLab group may
 // hold a dot (acme.io/backend/api), and x.y/keploy/z is not keploy's. Query
 // strings and fragments are stripped before extraction, and file:// URLs,
-// local filesystem paths, and home/user-tilde paths return "". A value with no
-// owner, or with a space, an @, a backslash, or a colon left in it, is "".
+// local filesystem paths, tilde user paths, and any path containing a "home",
+// "homes", or "users" segment return "" (deliberate privacy-biased
+// under-report so two-segment user-home remotes never leak an OS username). A
+// value with no owner, or with a space, an @, a backslash, or a colon left in
+// it, is "".
 func normalizeRepo(raw string, url bool) string {
 	s := strings.TrimSpace(raw)
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
