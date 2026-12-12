@@ -36,14 +36,17 @@ func ConvertKeployHTTPToPostmanCollection(logger *zap.Logger, http *models.HTTPS
 		return nil
 	}
 
-	request.URL = map[string]interface{}{
+	requestURL := map[string]interface{}{
 		"raw":      parsedURL.String(),
 		"protocol": parsedURL.Scheme,
 		"host":     []string{parsedURL.Hostname()},
 		"port":     parsedURL.Port(),
 		"path":     []string{strings.TrimLeft(parsedURL.Path, "/")},
-		"query":    http.Request.URLParams,
 	}
+	if query := postmanQuery(parsedURL.RawQuery); len(query) > 0 {
+		requestURL["query"] = query
+	}
+	request.URL = requestURL
 	request.Method = string(http.Request.Method)
 
 	for key, header := range http.Request.Header {
@@ -104,6 +107,24 @@ func ConvertKeployHTTPToPostmanCollection(logger *zap.Logger, http *models.HTTPS
 		"request":  request,
 		"response": []postmanimport.PostmanResponse{response},
 	}
+}
+
+func postmanQuery(rawQuery string) []map[string]string {
+	var query []map[string]string
+	for _, param := range strings.Split(rawQuery, "&") {
+		if param == "" {
+			continue
+		}
+		// Postman uses these substrings to rebuild the URL, including their escapes.
+		key, value, hasValue := strings.Cut(param, "=")
+
+		entry := map[string]string{"key": key}
+		if hasValue {
+			entry["value"] = value
+		}
+		query = append(query, entry)
+	}
+	return query
 }
 
 type PostmanCollection struct {

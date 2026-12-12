@@ -1,6 +1,7 @@
 package export
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -120,5 +121,43 @@ func TestConvertRequestBodyOptionsFollowTheRequestContentType(t *testing.T) {
 				t.Errorf("request body options = %#v; want %#v", body.Options, tc.wantOpts)
 			}
 		})
+	}
+}
+
+func TestConvertRequestURLPreservesQueryParameters(t *testing.T) {
+	schema := convertSchema(nil, "", "")
+	schema.Request.URL = "http://example.com/search?lang=C%2B%2B&q=two+words&lang=Go&cursor=page%252F3&encoded%2Bkey=x&empty=&flag"
+	schema.Request.URLParams = map[string]string{"lang": "C++, Go", "q": "two words", "cursor": "page%2F3", "encoded+key": "x", "empty": "", "flag": ""}
+	collection := ConvertKeployHTTPToPostmanCollection(zap.NewNop(), schema)
+
+	data, err := json.Marshal(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item struct {
+		Request struct {
+			URL struct {
+				Raw   string
+				Query []map[string]string
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]string{
+		{"key": "lang", "value": "C%2B%2B"},
+		{"key": "q", "value": "two+words"},
+		{"key": "lang", "value": "Go"},
+		{"key": "cursor", "value": "page%252F3"},
+		{"key": "encoded%2Bkey", "value": "x"},
+		{"key": "empty", "value": ""},
+		{"key": "flag"},
+	}
+	if got := item.Request.URL.Query; !reflect.DeepEqual(got, want) {
+		t.Errorf("query = %v, want %v", got, want)
+	}
+	if got := item.Request.URL.Raw; got != schema.Request.URL {
+		t.Errorf("raw URL = %q, want %q", got, schema.Request.URL)
 	}
 }
