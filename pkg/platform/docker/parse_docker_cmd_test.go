@@ -77,6 +77,37 @@ func TestParseDockerCmdFlagSpellings(t *testing.T) {
 	}
 }
 
+func TestParseDockerCmdQuotedFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"double quoted space form", `docker run --name "my-app" --network "my-net" img`},
+		{"single quoted space form", `docker run --name 'my-app' --network 'my-net' img`},
+		{"double quoted equals form", `docker run --name="my-app" --network="my-net" img`},
+		{"single quoted equals form", `docker run --name='my-app' --network='my-net' img`},
+		{"mixed quoting equals form", `docker run --name="my-app" --network='my-net' img`},
+		{"net alias quoted equals form", `docker run --name="my-app" --net="my-net" img`},
+		{"net alias quoted space form", `docker run --name 'my-app' --net 'my-net' img`},
+		{"empty quoted values before real values", `docker run --name "" --name="my-app" --net='' --network 'my-net' img`},
+		{"adjacent quotes and escapes", `docker run --name="my"'-app' --network my\-net img`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			container, network, err := ParseDockerCmd(tc.cmd, utils.DockerRun, nil)
+			if err != nil {
+				t.Fatalf("ParseDockerCmd(%q): %v", tc.cmd, err)
+			}
+			if container != "my-app" {
+				t.Errorf("container = %q, want %q", container, "my-app")
+			}
+			if network != "my-net" {
+				t.Errorf("network = %q, want %q", network, "my-net")
+			}
+		})
+	}
+}
+
 // A flag value that merely contains the text of another flag must not be read
 // as that flag. The previous regex scanned the raw string and did exactly that.
 func TestParseDockerCmdDoesNotReadFlagsOutOfValues(t *testing.T) {

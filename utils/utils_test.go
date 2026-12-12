@@ -20,6 +20,43 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestDockerRunQuotedFlagValues(t *testing.T) {
+	cases := []struct {
+		name          string
+		cmd           string
+		wantContainer string
+		wantNetwork   string
+	}{
+		{"double quoted space form", `docker run --name "my-app" --network "my-net" img`, "my-app", "my-net"},
+		{"single quoted space form", `docker run --name 'my-app' --network 'my-net' img`, "my-app", "my-net"},
+		{"double quoted equals form", `docker run --name="my-app" --network="my-net" img`, "my-app", "my-net"},
+		{"single quoted equals form", `docker run --name='my-app' --network='my-net' img`, "my-app", "my-net"},
+		{"mixed quoting equals form", `docker run --name="my-app" --network='my-net' img`, "my-app", "my-net"},
+		{"net alias quoted equals form", `docker run --name="my-app" --net="my-net" img`, "my-app", "my-net"},
+		{"net alias quoted space form", `docker run --name 'my-app' --net 'my-net' img`, "my-app", "my-net"},
+		{"escaped characters", `docker run --name my\-app --network my\-net img`, "my-app", "my-net"},
+		{"adjacent quotes", `docker run --name="my"'-app' --network='my'"-net" img`, "my-app", "my-net"},
+		{"empty quoted equals before value", `docker run --name="" --name "my-app" --network='' --network 'my-net' img`, "my-app", "my-net"},
+		{"empty quoted space before value", `docker run --name "" --name "my-app" --network '' --network 'my-net' img`, "my-app", "my-net"},
+		{"empty quoted net alias before value", `docker run --name=my-app --net "" --net='my-net' img`, "my-app", "my-net"},
+		{"empty quoted values only", `docker run --name "" --network='' img`, "", ""},
+		{"unquoted values", `docker run --name my-app --network=my-net img`, "my-app", "my-net"},
+		{"unclosed double quote", `docker run --name "my-app --network my-net img`, "", ""},
+		{"unclosed single quote", `docker run --name my-app --network 'my-net img`, "", ""},
+		{"trailing backslash", `docker run --name my-app --network my-net img\`, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ContainerNameFromDockerRun(tc.cmd); got != tc.wantContainer {
+				t.Errorf("ContainerNameFromDockerRun(%q) = %q, want %q", tc.cmd, got, tc.wantContainer)
+			}
+			if got := NetworkNameFromDockerRun(tc.cmd); got != tc.wantNetwork {
+				t.Errorf("NetworkNameFromDockerRun(%q) = %q, want %q", tc.cmd, got, tc.wantNetwork)
+			}
+		})
+	}
+}
+
 func TestContainerNameFromDockerRun(t *testing.T) {
 	cases := []struct {
 		name string

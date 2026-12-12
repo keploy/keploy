@@ -2805,16 +2805,21 @@ func DockerRunHasRm(cmd string) bool {
 	return rm
 }
 
-// dockerLongFlagValue returns the value of the first occurrence of any of
+// dockerLongFlagValue returns the first nonempty value of any of
 // names in cmd, accepting both "--flag value" and "--flag=value". Docker
 // accepts either spelling for every long flag, so a parser that understands
 // only one of them silently reads nothing from perfectly valid commands.
+// Shell quotes and escapes are decoded; malformed quoting returns "".
 func dockerLongFlagValue(cmd string, names ...string) string {
-	parts := strings.Fields(cmd)
-	for i, part := range parts {
+	words, ok := scanShellWords(cmd)
+	if !ok {
+		return ""
+	}
+	for i, word := range words {
+		part := word.value
 		for _, name := range names {
-			if part == name && i+1 < len(parts) {
-				return parts[i+1]
+			if part == name && i+1 < len(words) && words[i+1].value != "" {
+				return words[i+1].value
 			}
 			// An empty "--flag=" is not a value: keep scanning, so it cannot
 			// swallow a real occurrence later in the command.
