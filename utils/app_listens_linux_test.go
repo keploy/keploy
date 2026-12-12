@@ -177,3 +177,57 @@ func TestExecuteCommandNotesANativeAppsPidOnly(t *testing.T) {
 		t.Errorf("pid %d kept for a docker command, want none", pid)
 	}
 }
+
+func TestNoteAppPIDCapturesStartTime(t *testing.T) {
+	ctx := WithAppPID(context.Background())
+	NoteAppPID(ctx, os.Getpid())
+	pid, start := AppPIDStartTime(ctx)
+	if pid != os.Getpid() {
+		t.Fatalf("AppPIDStartTime pid = %d, want %d", pid, os.Getpid())
+	}
+	if start == 0 {
+		t.Fatal("AppPIDStartTime startTime = 0, want non-zero /proc/self/stat starttime")
+	}
+	if want := processStartTimeOf(os.Getpid()); start != want {
+		t.Fatalf("AppPIDStartTime startTime = %d, want %d", start, want)
+	}
+}
+
+func TestParseProcStatStartTime(t *testing.T) {
+	cases := []struct {
+		name string
+		stat string
+		want uint64
+	}{
+		{
+			name: "simple comm",
+			stat: "1234 (java) S 1 1234 1234 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 555123 1024 10",
+			want: 555123,
+		},
+		{
+			name: "multi-word comm with nested parens",
+			stat: "42 (my (app) v2) S 1 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 1024 10",
+			want: 987654321,
+		},
+		{
+			name: "missing closing paren",
+			stat: "42 (broken S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 999",
+			want: 0,
+		},
+		{
+			name: "too few fields",
+			stat: "42 (short) S 1 2 3",
+			want: 0,
+		},
+		{
+			name: "non-numeric starttime",
+			stat: "42 (bad) S 1 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 notanumber 1024",
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		if got := parseProcStatStartTime([]byte(tc.stat)); got != tc.want {
+			t.Errorf("%s: parseProcStatStartTime() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
