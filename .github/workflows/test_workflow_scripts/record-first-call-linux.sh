@@ -31,6 +31,8 @@
 # switches a workflow sets for keploy, each only while it is set.
 # shellcheck source=sudo_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/sudo_env.sh" || exit 1
+# shellcheck source=free-port.sh
+source "$(dirname "${BASH_SOURCE[0]}")/free-port.sh" || exit 1
 
 set -uo pipefail
 
@@ -46,7 +48,6 @@ cd "$WORK" || exit 1
 FAIL=0
 ID=$$
 APP="first-call-app-$ID"
-free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'; }
 
 cleanup() {
   [ -f docker-compose.yml ] && sudo docker compose down --remove-orphans >/dev/null 2>&1
@@ -144,7 +145,7 @@ run() {
   local mode=$1 n=$2 log="$1-$2.log" pid url got port xpid=
   sudo rm -rf keploy
   : > "$log"
-  port=$(free_port)
+  port=$(free_port) || { echo "FAIL: $mode run $n: free_port failed"; FAIL=1; return; }
   if [ "$mode" = v4mapped ]; then
     python3 -u x.py "$port" > "x-$n.log" 2>&1 &
     xpid=$!
@@ -200,6 +201,7 @@ YML
   fi
   [ "$FAIL" -eq 0 ] || tail -40 "$log"
   cleanup
+  free_port_release "$port"
 }
 
 for mode in $MODES; do
