@@ -19,21 +19,23 @@
 #
 # A watcher (app/, dnswatch) logs every DNS query of this network namespace,
 # the ones dockerd forwards for its containers included, without touching
-# resolv.conf. Two legs, each one keploy record session of one GET /hello,
+# resolv.conf. Three legs, each one keploy record session of one GET /hello,
 # judged on the same window: from keploy's start to its exit (the agent pings
 # at its start, before it serves), closed by a marker query the watcher must
-# log after every query captured before it.
+# log after every query captured before it. Both --disable-tele legs run before
+# the control leg so a late DNS retry from the control leg cannot bleed into a
+# --disable-tele leg's window.
 #   1. --disable-tele: no query names telemetry.keploy.io.
-#   2. Control, no flag: some query does, so the watcher sees the lookups the
-#      flag leg is judged on. In Docker the CLI's own telemetry goes to
+#   2. --disable-tele --debug: the agent takes the CLI's other root settings
+#      from the same launcher words (pkg/platform/agentargs), so it logs DEBUG
+#      lines of its own, which leg 1 (no --debug) has none of; and still no
+#      query names telemetry.keploy.io.
+#   3. Control, no flag: some query does, so the watcher sees the lookups the
+#      flag legs are judged on. In Docker the CLI's own telemetry goes to
 #      KEPLOY_TELEMETRY_URL (a local port; the agent container, or compose
 #      service, is not given it), so only the agent container's lookup,
 #      forwarded by dockerd, can count. This leg sends keploy's usual
 #      telemetry.
-#   3. --disable-tele --debug: the agent takes the CLI's other root settings
-#      from the same launcher words (pkg/platform/agentargs), so it logs DEBUG
-#      lines of its own, which leg 1 (no --debug) has none of; and still no
-#      query names telemetry.keploy.io.
 # Natively, two more pairs crash keploy on purpose, once in the CLI (record)
 # and once in the agent: a build of this tree with the keploy_e2e_crash tag
 # (cli/forced_crash_e2e.go) panics in the command KEPLOY_E2E_CRASH names, after
@@ -42,9 +44,10 @@
 # name), but nothing answers on that port, so no report is delivered; at most
 # a connection attempt reaches Sentry's address. A crash report carries
 # the run's whole log; until the fix the client started before the flags were
-# read and sent it under --disable-tele too.
-#   4. --disable-tele: no query names a sentry.io host.
-#   5. Control, no flag: some query does.
+# read and sent it under --disable-tele too. Both --disable-tele crash legs run
+# before both control crash legs for the same reason.
+#   4. --disable-tele (record, then agent): no query names a sentry.io host.
+#   5. Control, no flag (record, then agent): some query does.
 # Docker's agent image is not a crash build, so its crash legs are not run in
 # docker or compose mode.
 # Readiness is the app's answer, keploy's test file and the watcher's marker.
@@ -190,6 +193,25 @@ record() {
     window "$LEG_FROM" "$LEG_TO" | grep -v -F '.disable-tele.invalid ' | sort -u | awk '{print $2, $3}' | sort | uniq -c | head -20
 }
 
+# wait_dns_quiet HOST: wait until no new query for HOST is logged between two
+# markers 1 s apart (bounded at 15 s) so a slow resolver's retry from a control
+# leg cannot bleed into a subsequent invocation on the same host (e.g. docker
+# followed immediately by compose in golang_docker.yml).
+wait_dns_quiet() {
+    local host="$1" tag="${1//./-}" from to n i
+    from="$(mark "quiet-$tag-0")" || return 0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        sleep 1
+        to="$(mark "quiet-$tag-$i")" || return 0
+        n="$(window "$from" "$to" | awk -v h="$host" '$2 == h' | wc -l)"
+        [ "$n" = 0 ] && return 0
+        from="$to"
+    done
+}
+
+# agent_debug_lines LEG: the DEBUG lines the agent logged in that leg.
+agent_debug_lines() { grep -a -c -E 'Keploy\(agent\):.*DEBUG' "$WORK/$1/record.log"; }
+
 echo "== $MODE: keploy record --disable-tele"
 record flag -- --disable-tele
 n="$(tele_lookups "$LEG_FROM" "$LEG_TO")"
@@ -199,23 +221,25 @@ echo "$TELE_HOST lookups: $n"
     grep -a -m5 -iE 'error|tele' "$WORK/flag/record.log"
 }
 
-echo "== $MODE: keploy record (control, no flag) ${CONTROL_ENV[*]}"
-record control "${CONTROL_ENV[@]}" --
-n="$(tele_lookups "$LEG_FROM" "$LEG_TO")"
-echo "$TELE_HOST lookups: $n"
-[ "$n" -gt 0 ] || fail "the watcher saw no $TELE_HOST lookup from keploy record without --disable-tele, so the --disable-tele leg proves nothing"
-
-# agent_debug_lines LEG: the DEBUG lines the agent logged in that leg.
-agent_debug_lines() { grep -a -c -E 'Keploy\(agent\):.*DEBUG' "$WORK/$1/record.log"; }
 echo "== $MODE: keploy record --disable-tele --debug"
 record debug -- --disable-tele --debug
 n="$(tele_lookups "$LEG_FROM" "$LEG_TO")"
 d="$(agent_debug_lines debug)"
 d0="$(agent_debug_lines flag)"
 echo "$TELE_HOST lookups: $n; agent DEBUG lines: $d (leg 1, no --debug: $d0)"
-[ "$n" = 0 ] || fail "keploy record --disable-tele --debug looked $TELE_HOST up $n times"
+[ "$n" = 0 ] || {
+    fail "keploy record --disable-tele --debug looked $TELE_HOST up $n times"
+    grep -a -m5 -iE 'error|tele' "$WORK/debug/record.log"
+}
 [ "$d" -gt 0 ] || fail "keploy record --debug: the agent logged no DEBUG line, so the CLI's --debug did not reach it"
 [ "$d0" = 0 ] || fail "keploy record without --debug: the agent logged $d0 DEBUG lines, so the --debug leg proves nothing"
+
+echo "== $MODE: keploy record (control, no flag) ${CONTROL_ENV[*]}"
+record control "${CONTROL_ENV[@]}" --
+n="$(tele_lookups "$LEG_FROM" "$LEG_TO")"
+echo "$TELE_HOST lookups: $n"
+[ "$n" -gt 0 ] || fail "the watcher saw no $TELE_HOST lookup from keploy record without --disable-tele, so the --disable-tele leg proves nothing"
+wait_dns_quiet "$TELE_HOST"
 
 # sentry_lookups FROM TO: the distinct queries in the window that name a host
 # under sentry.io.
@@ -267,7 +291,8 @@ if [ "$MODE" = native ]; then
         n="$(sentry_lookups "$LEG_FROM" "$LEG_TO")"
         echo "sentry.io lookups: $n"
         [ "$n" = 0 ] || fail "keploy record --disable-tele crashing in $where looked a sentry.io host up $n times"
-
+    done
+    for where in record agent; do
         echo "== $MODE: keploy record (control, no flag), crashing in $where"
         crash "crash-$where-control" "$where"
         n="$(sentry_lookups "$LEG_FROM" "$LEG_TO")"
@@ -278,6 +303,10 @@ fi
 
 if [ "$FAIL" -ne 0 ]; then
     echo "disable-tele ($MODE): $FAIL failure(s); logs in $WORK"
+    if [ -f "$WORK/dns.log" ]; then
+        echo "--- $WORK/dns.log (tail)"
+        nl -ba "$WORK/dns.log" | tail -n 120
+    fi
     for f in "$WORK"/*/record.log; do echo "--- $f (last lines)"; tail -n 15 "$f"; done
     exit 1
 fi
