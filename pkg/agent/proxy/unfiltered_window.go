@@ -1240,7 +1240,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	for k, entries := range restoreByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
 		kt.insertBatchIncremental(entries)
@@ -1248,7 +1248,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	for k, entries := range admitByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
 		kt.insertBatchIncremental(entries)
@@ -1472,7 +1472,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
 		kt.insertBatchIncremental(newEntries)
@@ -1695,7 +1695,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	m.noteWindowAdmitted(entry)
 	kt := m.unfilteredByKind[mk.Kind]
 	if kt == nil {
-		kt = NewTreeDb(customComparator)
+		kt = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[mk.Kind] = kt
 	}
 	kt.insertBatchIncremental(entry)
@@ -1804,7 +1804,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
 		kt.insertBatchIncremental(newEntries)
@@ -2460,8 +2460,14 @@ func sortStatelessDNSList(list []*models.Mock) {
 // buildTierIndexed builds a TreeDb tier using each IndexedMock's canonical
 // GlobalIdx as {SortOrder: g+1, ID: g}, and propagates maxFullSortOrder.
 func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFullSortOrder int64) tierBuild {
+	var rootTree *TreeDb
+	if m.tierNameIndexEnabled.Load() {
+		rootTree = newTreeDbIndexed(customComparator, len(items))
+	} else {
+		rootTree = newTreeDbUnindexedWithCap(customComparator, len(items))
+	}
 	b := tierBuild{
-		tree:         NewTreeDb(customComparator),
+		tree:         rootTree,
 		byKind:       make(map[models.Kind]*TreeDb),
 		stateless:    make(map[models.Kind]map[string][]*models.Mock),
 		touched:      map[models.Kind]struct{}{},
@@ -2487,7 +2493,7 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		k := mock.Kind
 		td := b.byKind[k]
 		if td == nil {
-			td = NewTreeDb(customComparator)
+			td = newTreeDbUnindexed(customComparator)
 			b.byKind[k] = td
 		}
 		td.insert(mock.TestModeInfo, mock)

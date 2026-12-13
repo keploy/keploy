@@ -232,6 +232,12 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 				}
 				return true
 			})
+			st.deliveryUsed.Range(func(k, _ any) bool {
+				if name, ok := k.(string); ok {
+					addEvicted(name)
+				}
+				return true
+			})
 		}
 		if v := m.exactView(); v != nil {
 			v.spent.Range(func(k, _ any) bool {
