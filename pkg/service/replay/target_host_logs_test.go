@@ -168,7 +168,7 @@ func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
 		{"a health URL that answers 2xx", func(t *testing.T, logger *zap.Logger, logs *observer.ObservedLogs) {
 			was := healthPoller
 			defer func() { healthPoller = was }()
-			healthPoller = func(context.Context, string) bool { return true }
+			healthPoller = func(context.Context, string) (bool, string) { return true, "" }
 			cfg := &config.Config{}
 			cfg.Test.HealthURL = "http://" + target + "/health"
 			if !waitForAppReady(context.Background(), logger, cfg, httpProbeTarget{}) {

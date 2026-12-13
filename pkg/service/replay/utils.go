@@ -44,8 +44,9 @@ const healthPollInterval = 500 * time.Millisecond
 // with abandoned concurrent health requests still running when test-1 starts.
 const healthProbeTimeout = 1 * time.Second
 
-// healthPoller is swapped out in tests; production wires to net/http via httpHealthPoll.
-var healthPoller = httpHealthPoll
+// healthPoller is swapped out in tests; when nil, production wires to net/http
+// via httpHealthPoll.
+var healthPoller func(ctx context.Context, rawURL string) (bool, string)
 
 // healthClient is httpHealthPoll's client: the poll's connection to the app is
 // kept for its next poll, and closed once waitForAppReady is over. Kept open,
@@ -93,25 +94,118 @@ func newHealthClient() *http.Client {
 // trickles (a streamed answer, an HTTP/1.1 answer with no length on a connection the
 // server keeps open) cannot hold the poll to its ceiling, and a body cut there only costs
 // the connection, never a request still waiting for its answer.
-func httpHealthPoll(ctx context.Context, url string) bool {
+func httpHealthPoll(ctx context.Context, rawURL string) (bool, string) {
 	if ctx.Err() != nil {
-		return false
+		return false, ""
 	}
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return false
+		return false, "invalid health URL"
 	}
 	resp, err := healthClient.Do(req)
 	if err != nil {
-		return false
+		return false, formatHealthPollError(err)
 	}
 	drainBound := time.AfterFunc(healthProbeTimeout, cancel)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	drainBound.Stop()
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, ""
+	}
+	if txt := http.StatusText(resp.StatusCode); txt != "" {
+		return false, fmt.Sprintf("HTTP %d %s", resp.StatusCode, txt)
+	}
+	return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+}
+
+// formatHealthPollError classifies a health-poll error using Go's typed error
+// hierarchy and returns a fixed diagnostic string. Raw err.Error() text is
+// never interpolated, so request URLs, query tokens, credentials, redirect
+// Location headers, DNS names, and TLS certificate subjects can never reach
+// stall reports or structured logs.
+func formatHealthPollError(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "request canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request timed out"
+	}
+	var uaErr x509.UnknownAuthorityError
+	if errors.As(err, &uaErr) {
+		return "TLS certificate signed by unknown authority"
+	}
+	var hnErr x509.HostnameError
+	if errors.As(err, &hnErr) {
+		return "TLS certificate does not match host"
+	}
+	var ciErr x509.CertificateInvalidError
+	if errors.As(err, &ciErr) {
+		return "TLS certificate is invalid"
+	}
+	var srErr x509.SystemRootsError
+	if errors.As(err, &srErr) {
+		return "TLS system root certificates unavailable"
+	}
+	var certVerifyErr *tls.CertificateVerificationError
+	if errors.As(err, &certVerifyErr) {
+		return "TLS certificate verification failed"
+	}
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		if string(recErr.RecordHeader[:]) == "HTTP/" {
+			return "TLS handshake failed (HTTP response to HTTPS client)"
+		}
+		return "TLS handshake failed (server did not speak TLS)"
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return "TLS handshake alert"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.IsNotFound {
+			return "DNS lookup failed (host not found)"
+		}
+		if dnsErr.Timeout() {
+			return "DNS lookup timed out"
+		}
+		return "DNS lookup failed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "request timed out"
+	}
+	if msg := classifyHealthPollErrno(err); msg != "" {
+		return msg
+	}
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed before response"
+	case errors.Is(err, http.ErrNoLocation):
+		return "redirect missing Location header"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial", "read", "write", "connect":
+			return "network " + opErr.Op + " failed"
+		}
+		return "network error"
+	}
+	var outerUE *url.Error
+	if errors.As(err, &outerUE) && outerUE.Err != nil {
+		var innerUE *url.Error
+		if errors.As(outerUE.Err, &innerUE) {
+			return "redirect failed"
+		}
+	}
+	return "health request failed"
 }
 
 // sanitizeHealthURL returns a log-safe rendering of a --health-url value.
@@ -154,15 +248,24 @@ func targetLogNameIn(keys *models.LogKeySession, raw string) string {
 	return out
 }
 
+const unparseableHealthURLPlaceholder = "<unparseable-health-url-redacted>"
+
 func sanitizeHealthURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u == nil {
-		return "<unparseable-health-url-redacted>"
+		return unparseableHealthURLPlaceholder
 	}
 	u.User = nil
 	u.RawQuery = ""
 	u.Fragment = ""
-	return u.String()
+	clean := u.String()
+	if strings.Contains(clean, "@") {
+		return unparseableHealthURLPlaceholder
+	}
+	if sep := strings.Index(clean, "://"); sep >= 0 && strings.Contains(clean[sep+3:], "://") {
+		return unparseableHealthURLPlaceholder
+	}
+	return clean
 }
 
 // validateHealthURL checks that s is a syntactically usable HTTP(S) URL for
@@ -701,23 +804,35 @@ func waitForHTTPServingPathOr(ctx context.Context, scheme, host, port, path stri
 // parse a response.
 //
 // For an application whose process keploy runs (ctx marked pkg.EndsWithApp),
-// stage 1 has no ceiling: it ends when the address accepts, or when ctx ends
-// (the application exited, or the user stopped keploy), and stage 2 is
-// bounded by HealthPollTimeout counted from the accept. For any other, both
-// stages share HealthPollTimeout counted from the gate's start, as nothing
-// but the caller's stop would end a wait with no limit. Past the ceiling the
-// gate WARNS and proceeds. It can only ever wait LONGER than --delay, never
-// shorter, and never weakens an assertion. Returns false only on context
-// cancellation.
+// stage 1 has no fixed time limit: it ends when the address accepts, when ctx
+// ends (the application exited, or the user stopped keploy), or when the
+// launched process tree stalls with no startup progress (*pkg.AppStallError,
+// e.g. listening only on another port), and stage 2 is bounded by
+// HealthPollTimeout counted from the accept. For any other, both stages share
+// HealthPollTimeout counted from the gate's start, as nothing but the caller's
+// stop would end a wait with no limit; past the ceiling the gate WARNS and
+// proceeds. It can only ever wait LONGER than --delay, never shorter, and never
+// weakens an assertion. Returns (false, why) when the launched app stalled (so
+// the set fails as not judged instead of firing tests), or (false, "") on
+// context cancellation.
 func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) bool {
+	ok, _ := gateOnAppAddressReason(ctx, logger, cfg, host, port, label, probe)
+	return ok
+}
+
+func gateOnAppAddressReason(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) (bool, string) {
 	ceiling := cfg.Test.HealthPollTimeout
 	if ceiling <= 0 {
 		ceiling = config.DefaultHealthPollTimeout
 	}
 	httpCeiling := ceiling
 	if pkg.AppExitEnds(ctx) {
-		if waitForAccept(ctx, logger, label, host, port) != nil {
-			return false
+		if err := waitForAccept(ctx, logger, label, host, port); err != nil {
+			var stallErr *pkg.AppStallError
+			if errors.As(err, &stallErr) {
+				return false, stallErr.Reason
+			}
+			return false, ""
 		}
 	} else {
 		// keploy does not run the application's process, so no exit of it
@@ -726,7 +841,7 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 		deadline := time.Now().Add(ceiling)
 		if err := pkg.WaitForPort(ctx, host, port, ceiling); err != nil {
 			if ctx.Err() != nil {
-				return false
+				return false, ""
 			}
 			logger.Warn("app address did not accept a connection within the ceiling; firing tests anyway (replay may see status_code got=0)",
 				zap.String("gate", label),
@@ -734,16 +849,16 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 				zap.String("port", port),
 				zap.Duration("ceiling", ceiling),
 				zap.Error(models.HostsInError(ctx, err, host)))
-			return true
+			return true, ""
 		}
 		httpCeiling = time.Until(deadline)
 	}
 
 	if !probe.ok || httpCeiling <= 0 {
-		return true
+		return true, ""
 	}
 	if probe.tcpOnly {
-		return gateOnGRPCServing(ctx, logger, label, ceiling, httpCeiling, probe)
+		return gateOnGRPCServing(ctx, logger, label, ceiling, httpCeiling, probe), ""
 	}
 
 	hctx, cancel := context.WithTimeout(ctx, httpCeiling)
@@ -760,7 +875,7 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 		}
 		err := waitForHTTPServingPathOr(hctx, scheme, probe.host, probe.port, cfg.Test.HealthPath, probe.lostReach(hctx))
 		if !errors.Is(err, errProbeTargetUnreachable) {
-			return reportHTTPGate(ctx, logger, label, cfg, ceiling, probe, err)
+			return reportHTTPGate(ctx, logger, label, cfg, ceiling, probe, err), ""
 		}
 		// Chosen before the app listened, and it turns out to listen where the
 		// host cannot reach it (only on 127.0.0.1 behind a published port):
@@ -769,7 +884,7 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 			zap.String("gate", label), zap.String("probeHost", models.HostLogName(ctx, probe.host)), zap.String("probePort", probe.port))
 		if probe = probe.src.nextTarget(hctx); !probe.ok {
 			logger.Debug("readiness gate: no HTTP test the host can reach; the TCP-accept stage stands", zap.String("gate", label))
-			return ctx.Err() == nil
+			return ctx.Err() == nil, ""
 		}
 	}
 }
@@ -940,17 +1055,22 @@ func grpcAnswersPlain(ctx context.Context, addr string) error {
 	return nil
 }
 
-// waitForAccept blocks until host:port accepts a TCP connection, or ctx ends
-// (the application exited, or the user stopped keploy): it has no ceiling, so
-// an application that starts slowly on a loaded machine is waited for however
-// long it takes. When the first try is refused it says, once, that it waits
-// and what for: the address's host name by its labels' shape beside its tag
-// in ctx's session (models.HostLogName; an IP address whole), in its line and
-// in the dial's error. A host name is traffic.
+// waitForAccept blocks until host:port accepts a TCP connection, ctx ends
+// (the application exited, or the user stopped keploy), or the launched
+// application stalls with no startup progress (*pkg.AppStallError): it has no
+// fixed time limit, so an application that starts slowly on a loaded machine is
+// waited for however long it keeps making progress. When the first try is
+// refused it says, once, that it waits and what for: the address's host name by
+// its labels' shape beside its tag in ctx's session (models.HostLogName; an IP
+// address whole), in its line and in the dial's error. A host name is traffic.
 func waitForAccept(ctx context.Context, logger *zap.Logger, label, host, port string) error {
 	addr := net.JoinHostPort(host, port)
 	return pkg.WaitForAccept(ctx, logger, addr, func(err error) {
-		logger.Info(fmt.Sprintf("waiting for the application to accept a connection on %s before the first test; the wait ends when it does, when the application exits, or when keploy is stopped", models.HostLogName(ctx, addr)),
+		stallClause := ""
+		if pkg.AppProgressWatchSupported(ctx) {
+			stallClause = ", when it stalls without progress"
+		}
+		logger.Info(fmt.Sprintf("waiting for the application to accept a connection on %s before the first test; the wait ends when it does, when the application exits%s, or when keploy is stopped", models.HostLogName(ctx, addr), stallClause),
 			zap.String("gate", label), zap.Error(models.HostsInError(ctx, err, host)))
 	})
 }
@@ -1261,11 +1381,23 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 // the fixed Test.Delay, and an address gate warns and fires the tests past
 // HealthPollTimeout (gateOnAppAddress).
 //
-// Returns true when the caller should proceed to run tests, false only when ctx
-// was canceled (the application exited, or the user stopped the run). An
-// invalid HealthURL does NOT cause a false return — callers rely on this
-// contract to tell a stop from a misconfiguration (see replay.go).
+// Returns (true, "") when the caller should proceed to run tests, (false, why)
+// when a launched app stalled without progress (e.g. listening only on another
+// port), or (false, "") when ctx was canceled (the application exited, or the
+// user stopped the run). An invalid HealthURL does NOT cause a false return —
+// callers rely on this contract to tell a stop from a misconfiguration (see
+// replay.go).
 func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) bool {
+	ok, _ := waitForAppReadyReason(ctx, logger, cfg, probe)
+	return ok
+}
+
+func waitForAppReadyReason(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) (bool, string) {
+	ok, why, _ := waitForAppReadyWithHosts(ctx, logger, cfg, probe)
+	return ok, why
+}
+
+func waitForAppReadyWithHosts(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) (bool, string, []string) {
 	// The health poll's connection to the app ends with the wait.
 	defer healthClient.CloseIdleConnections()
 	delay := time.Duration(cfg.Test.Delay) * time.Second
@@ -1286,8 +1418,7 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 	// would be classified by callers as TestSetStatusUserAbort + context
 	// cancellation, which is a behavior regression vs the pre-health-url
 	// fixed-delay sleep. The ERROR log still fires so operators see the
-	// misconfig, and the contract of "false only on ctx cancel" stays
-	// truthful for callers (see replay.go classification of the return).
+	// misconfig, and the contract stays truthful for callers.
 	if healthURL != "" {
 		if reason, ok := validateHealthURL(healthURL); !ok {
 			logger.Error("invalid --health-url; falling back to fixed delay",
@@ -1309,14 +1440,14 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 			zap.Duration("pollTimeout", pollCeiling),
 		)
 		began := time.Now()
-		if pollHealthURL(ctx, healthURL, pollCeiling) {
+		if ok, _, _ := pollHealthURLWithHosts(ctx, logger, healthURL, pollCeiling); ok {
 			logger.Debug("health endpoint reported 2xx; proceeding",
 				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			)
-			return true
+			return true, "", nil
 		}
 		if ctx.Err() != nil {
-			return false
+			return false, "", nil
 		}
 		if !pkg.AppExitEnds(ctx) {
 			// keploy does not run the application's process, so no exit of
@@ -1331,27 +1462,32 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 			defer fallbackTimer.Stop()
 			select {
 			case <-fallbackTimer.C:
-				return true
+				return true, "", nil
 			case <-ctx.Done():
-				return false
+				return false, "", nil
 			}
 		}
 		if cfg.Test.DisableAppReadyProbe {
 			// No probe of the app's address is allowed here, so the health
 			// URL, which the user asked for, stays what the wait is for,
-			// and it says every so often that it still waits.
-			logger.Info("the health URL has not answered 2xx within the poll timeout, and probing the app's address is disabled by configuration; the first test waits for the health URL to answer 2xx, the application to exit, or keploy to be stopped",
+			// guarded by the same progress watchdog as TCP accept waits.
+			stallClause := ""
+			if pkg.AppProgressWatchSupported(ctx) {
+				stallClause = ", the application to stall without progress"
+			}
+			logger.Info(fmt.Sprintf("the health URL has not answered 2xx within the poll timeout, and probing the app's address is disabled by configuration; the first test waits for the health URL to answer 2xx, the application to exit%s, or keploy to be stopped", stallClause),
 				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 				zap.Duration("pollTimeout", pollCeiling),
 			)
 			defer sayStillWaiting(ctx, logger, "answer 2xx at "+targetLogName(ctx, sanitizeHealthURL(healthURL)), healthURLWaitAddr(healthURL), began)()
-			return pollHealthURL(ctx, healthURL, 0)
+			return pollHealthURLWithHosts(ctx, logger, healthURL, 0)
 		}
 		logger.Info("the health URL has not answered 2xx within the poll timeout; the first test waits instead for the application to accept a connection on its port — raise --health-poll-timeout (or test.healthPollTimeout in keploy.yml) to wait longer for the health URL",
 			zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			zap.Duration("pollTimeout", pollCeiling),
 		)
-		return gateOnAppAddresses(ctx, logger, cfg, probe, healthURL)
+		ok, why := gateOnAppAddressesReason(ctx, logger, cfg, probe, healthURL)
+		return ok, why, nil
 	}
 
 	// NewTimer + defer Stop so a ctx cancel releases the timer
@@ -1364,15 +1500,16 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 		// --delay floor elapsed; fall through to the optional docker
 		// port-readiness gate below.
 	case <-ctx.Done():
-		return false
+		return false, "", nil
 	}
 
 	// After the --delay floor, the first test waits for the application to
-	// accept a connection on its port (gateOnAppAddresses), so replay never
-	// fires at a not-yet-listening app (the "status_code got=0" failure)
-	// however slowly it starts. This can only ever wait LONGER than
-	// --delay, never shorter, and never weakens an assertion — a fast-ready
-	// port returns instantly.
+	// accept a connection on its port (gateOnAppAddressesReason), so replay
+	// never fires at a not-yet-listening app (the "status_code got=0" failure)
+	// however slowly it starts (while still failing cleanly if a launched app
+	// stalls without progress, e.g. listening only on another port). This can
+	// only ever wait LONGER than --delay, never shorter, and never weakens an
+	// assertion — a fast-ready port returns instantly.
 
 	// An embedder can state that probing is unsafe here. Honoured
 	// for every address-based gate below, not just the fallback,
@@ -1400,18 +1537,21 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 		// or a cancelled run reports ready and fires tests instead
 		// of reporting the abort.
 		if ctx.Err() != nil {
-			return false
+			return false, "", nil
 		}
-		return true
+		return true, "", nil
 	}
 
-	return gateOnAppAddresses(ctx, logger, cfg, probe, "")
+	ok, why := gateOnAppAddressesReason(ctx, logger, cfg, probe, "")
+	return ok, why, nil
 }
 
-// pollHealthURL polls --health-url until it answers 2xx (true), or ctx ends,
-// or ceiling passes when it is positive (false: ctx tells the two apart). The
-// first poll is at once, so a ready app pays no interval.
-func pollHealthURL(ctx context.Context, healthURL string, ceiling time.Duration) bool {
+// pollHealthURLWithHosts polls --health-url until it answers 2xx (true, "", nil),
+// or ctx ends (false, "", nil), or ceiling passes when it is positive, or (when
+// ceiling <= 0 and pkg.AppExitEnds(ctx)) the launched app stalls without
+// startup progress (false, stallReason, hosts). The first poll is at once, so a
+// ready app pays no interval.
+func pollHealthURLWithHosts(ctx context.Context, logger *zap.Logger, healthURL string, ceiling time.Duration) (bool, string, []string) {
 	var pollCtx context.Context
 	var cancel context.CancelFunc
 	if ceiling > 0 {
@@ -1420,18 +1560,53 @@ func pollHealthURL(ctx context.Context, healthURL string, ceiling time.Duration)
 		pollCtx, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
-	if healthPoller(pollCtx, healthURL) {
-		return true
+	var watch *pkg.AppProgressWatch
+	if ceiling <= 0 && pkg.AppExitEnds(ctx) {
+		watch = pkg.NewAppProgressWatch("answer 2xx", healthURLWaitAddr(healthURL), healthPollInterval)
+	}
+	pollOnce := func() bool {
+		var (
+			ok     bool
+			detail string
+		)
+		if healthPoller != nil {
+			ok, detail = healthPoller(pollCtx, healthURL)
+		} else {
+			ok, detail = httpHealthPoll(pollCtx, healthURL)
+		}
+		if !ok && watch != nil && detail != "" {
+			watch.SetLastProbeDetail(detail)
+		}
+		return ok
+	}
+	if pollOnce() {
+		return true, "", nil
+	}
+	if watch != nil {
+		if stallErr := watch.Step(ctx); stallErr != nil {
+			if logger != nil {
+				logger.Error(stallErr.LogReason)
+			}
+			return false, stallErr.Reason, stallErr.Hosts
+		}
 	}
 	ticker := time.NewTicker(healthPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-pollCtx.Done():
-			return false
+			return false, "", nil
 		case <-ticker.C:
-			if healthPoller(pollCtx, healthURL) {
-				return true
+			if pollOnce() {
+				return true, "", nil
+			}
+			if watch != nil {
+				if stallErr := watch.Step(ctx); stallErr != nil {
+					if logger != nil {
+						logger.Error(stallErr.LogReason)
+					}
+					return false, stallErr.Reason, stallErr.Hosts
+				}
 			}
 		}
 	}
@@ -1442,9 +1617,15 @@ func pollHealthURL(ctx context.Context, healthURL string, ceiling time.Duration)
 // test.appReadyProbeAddr, the address the set's first test dials, or, after
 // a --health-url that did not answer in time (healthURL), that URL's own
 // address. With none known, nothing is waited for: the first test's request
-// is the probe. True once accepted, false only when ctx ends (the application
-// exited, or the user stopped keploy).
+// is the probe. True once accepted, false when ctx ends (the application
+// exited, or the user stopped keploy) or when a launched app stalls without
+// startup progress.
 func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget, healthURL string) bool {
+	ok, _ := gateOnAppAddressesReason(ctx, logger, cfg, probe, healthURL)
+	return ok
+}
+
+func gateOnAppAddressesReason(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget, healthURL string) (bool, string) {
 	gated := false
 	host, port, ok, err := dockerPublishedHostPort(cfg.Command)
 	if err != nil {
@@ -1452,8 +1633,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	}
 	if ok {
 		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, host, port, "docker-published-port", probe) {
-			return false
+		if ok, why := gateOnAppAddressReason(ctx, logger, cfg, host, port, "docker-published-port", probe); !ok {
+			return false, why
 		}
 	}
 
@@ -1466,8 +1647,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	}
 	if ok {
 		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, host, port, "compose-published-port", probe) {
-			return false
+		if ok, why := gateOnAppAddressReason(ctx, logger, cfg, host, port, "compose-published-port", probe); !ok {
+			return false, why
 		}
 	}
 
@@ -1481,8 +1662,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	// never shorter. It is purely a readiness probe and never rewrites a
 	// request target (unlike test.port).
 	if addr := strings.TrimSpace(cfg.Test.AppReadyProbeAddr); addr != "" {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil || port == "" {
+		host, port, valid, err := parseAppReadyProbeAddr(addr)
+		if !valid {
 			// Its error names the address ("address <addr>: missing port
 			// in address"): by its host's shape beside its tag, as the
 			// field does.
@@ -1490,37 +1671,58 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 				zap.String("addr", models.HostLogName(ctx, addr)),
 				zap.Error(models.HostsInError(ctx, utils.WithholdInput(err), addr)))
 		} else {
-			if host == "" {
-				host = "127.0.0.1" // ":<port>" shorthand → localhost, parity with the docker gate
-			}
 			gated = true
-			if !gateOnAppAddress(ctx, logger, cfg, host, port, "app-ready-probe-addr", probe) {
-				return false
+			if ok, why := gateOnAppAddressReason(ctx, logger, cfg, host, port, "app-ready-probe-addr", probe); !ok {
+				return false, why
 			}
 		}
 	}
 
 	// Nothing above could name the app's address — a NATIVE app, the common
 	// case: no docker -p publish, no compose file, no operator-supplied
-	// appReadyProbeAddr. The recorded test set already told us where it
-	// dials, so use it: probe.host/probe.port IS the app's address for the
-	// purposes of these tests (a native app slower than --delay otherwise had
-	// its first test fired into a socket nothing listened on yet: status_code
-	// got=0). Guarded on `gated` purely to avoid probing twice when a
-	// published address already covered it.
-	if !gated && probe.ok {
-		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, probe.host, probe.port, "resolved-test-target", probe) {
-			return false
-		}
-	}
-	// A --health-url that did not answer in time names the app's address too.
+	// appReadyProbeAddr. Pick the remaining target from the single shared
+	// precedence helper also used by keptAppTargetKey (resolved test target,
+	// else a timed-out --health-url's host:port).
 	if !gated {
-		if host, port, ok := healthURLAddress(healthURL); ok {
-			return gateOnAppAddress(ctx, logger, cfg, host, port, "health-url-address", httpProbeTarget{})
+		if host, port, label, gateProbe, ok := resolveFallbackAppReadyTarget(probe, healthURL); ok {
+			return gateOnAppAddressReason(ctx, logger, cfg, host, port, label, gateProbe)
 		}
 	}
-	return true
+	return true, ""
+}
+
+// parseAppReadyProbeAddr validates and normalizes test.appReadyProbeAddr into
+// host and port (expanding ":<port>" shorthand to "127.0.0.1:<port>"). Shared
+// by gateOnAppAddressesReason and keptAppTargetKey so both agree on malformed
+// values and shorthand expansion.
+func parseAppReadyProbeAddr(raw string) (host, port string, ok bool, err error) {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return "", "", false, nil
+	}
+	host, port, err = net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return "", "", false, err
+	}
+	if host == "" {
+		host = "127.0.0.1" // ":<port>" shorthand → localhost, parity with the docker gate
+	}
+	return host, port, true, nil
+}
+
+// resolveFallbackAppReadyTarget returns the fallback address readiness waits
+// on when no published port or valid test.appReadyProbeAddr applies: the set's
+// resolved test target, else the health URL's host:port. Both
+// gateOnAppAddressesReason and keptAppTargetKey call this so precedence stays
+// identical.
+func resolveFallbackAppReadyTarget(probe httpProbeTarget, healthURL string) (host, port, label string, gateProbe httpProbeTarget, ok bool) {
+	if probe.ok {
+		return probe.host, probe.port, "resolved-test-target", probe, true
+	}
+	if host, port, valid := healthURLAddress(healthURL); valid {
+		return host, port, "health-url-address", httpProbeTarget{}, true
+	}
+	return "", "", "", httpProbeTarget{}, false
 }
 
 // unreadablePublish says, as an error, that the application's port mapping

@@ -166,9 +166,9 @@ func TestWaitForAppReady_EmptyURLUsesFixedDelay(t *testing.T) {
 	// Point healthPoller at a stub that would fail the test if called, to
 	// prove the empty-URL branch never invokes the poller.
 	orig := healthPoller
-	healthPoller = func(_ context.Context, _ string) bool {
+	healthPoller = func(_ context.Context, _ string) (bool, string) {
 		t.Fatalf("healthPoller must not be called when HealthURL is empty")
-		return false
+		return false, ""
 	}
 	defer func() { healthPoller = orig }()
 
@@ -239,9 +239,9 @@ func TestWaitForAppReady_CtxCanceledAtCeiling(t *testing.T) {
 // bound happens to pass for unrelated reasons.
 func TestWaitForAppReady_MalformedURL_FallsBackToDelay(t *testing.T) {
 	orig := healthPoller
-	healthPoller = func(_ context.Context, _ string) bool {
+	healthPoller = func(_ context.Context, _ string) (bool, string) {
 		t.Fatalf("healthPoller must not be called when HealthURL is malformed — validation should fall through to the fixed-delay branch")
-		return false
+		return false, ""
 	}
 	defer func() { healthPoller = orig }()
 
@@ -310,9 +310,9 @@ func TestWaitForAppReady_MalformedURL_TableDriven(t *testing.T) {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
 			orig := healthPoller
-			healthPoller = func(_ context.Context, _ string) bool {
+			healthPoller = func(_ context.Context, _ string) (bool, string) {
 				t.Fatalf("healthPoller must not be called for malformed URL %q", c.url)
-				return false
+				return false, ""
 			}
 			defer func() { healthPoller = orig }()
 
@@ -623,7 +623,7 @@ func TestHttpHealthPoll_BoundsDialAndTLSHandshake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	start := time.Now()
-	got := httpHealthPoll(ctx, "https://"+ln.Addr().String()+"/healthz")
+	got, _ := httpHealthPoll(ctx, "https://"+ln.Addr().String()+"/healthz")
 	elapsed := time.Since(start)
 
 	if got {
@@ -666,7 +666,7 @@ func TestHttpHealthPoll_BoundsBodyDrainAfterAnswer(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			start := time.Now()
-			got := httpHealthPoll(ctx, srv.URL)
+			got, _ := httpHealthPoll(ctx, srv.URL)
 			elapsed := time.Since(start)
 			if got != row.want {
 				t.Fatalf("httpHealthPoll = %v, want %v", got, row.want)

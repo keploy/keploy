@@ -160,6 +160,61 @@ func TestAppListenPortsReadAChildsPortInItsOwnNetworkNamespace(t *testing.T) {
 	}
 }
 
+// Verifies that when the parent itself holds a socket in the host network
+// namespace while a child listens in its own network namespace, AppListenPorts
+// and AppTreeSnapshot still scan the child's network namespace and find the
+// child's listening port.
+func TestAppListenPortsReadAChildsPortWhenParentHoldsSocketInHostNetNS(t *testing.T) {
+	if out, err := exec.Command("unshare", "-rn", "true").CombinedOutput(); err != nil {
+		t.Skipf("no unprivileged network namespace here (%v: %s)", err, out)
+	}
+	// Hold a real socket open in the current (host) process while spawning the
+	// child in a separate network namespace. NoteAppPID on os.Getpid() ensures
+	// the first socket-holding process encountered is in the host netns.
+	hostLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hostLn.Close() }()
+	hostPort := hostLn.Addr().(*net.TCPAddr).Port
+
+	child := exec.Command("unshare", "-rn", os.Args[0], "-test.run=^TestListenChildHelper$")
+	child.Env = append(os.Environ(), listenChildEnv+"=1", listenChildAddrEnv+"=:0")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+		_ = child.Wait()
+	})
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatalf("the child did not say its port: %v", err)
+	}
+	kid, err := strconv.Atoi(line[:len(line)-1])
+	if err != nil {
+		t.Fatalf("the child said %q, not a port", line)
+	}
+
+	ctx := WithAppPID(context.Background())
+	NoteAppPID(ctx, os.Getpid())
+	snap := AppTreeSnapshot(ctx)
+	if !snap.Supported || !snap.Alive {
+		t.Fatalf("AppTreeSnapshot Supported=%v Alive=%v, want true/true", snap.Supported, snap.Alive)
+	}
+	if !slices.Contains(snap.Ports, hostPort) {
+		t.Errorf("snap.Ports %v lack host listener %d", snap.Ports, hostPort)
+	}
+	if !slices.Contains(snap.Ports, kid) {
+		t.Errorf("snap.Ports %v lack child netns listener %d (multi-netns scan broken)", snap.Ports, kid)
+	}
+}
+
 // ExecuteCommand keeps the pid of a native application command it starts,
 // and not a docker command's (that is docker's client, not the application).
 func TestExecuteCommandNotesANativeAppsPidOnly(t *testing.T) {

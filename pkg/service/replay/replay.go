@@ -637,6 +637,12 @@ func shouldIncludeAppLogs(status models.TestSetStatus) bool {
 	}
 }
 
+type keptAppStallState struct {
+	listenKey string
+	reason    string
+	hosts     []string
+}
+
 type Replayer struct {
 	// grpcSchemas holds the schemas gRPC bodies are shown with and noise
 	// names are read against (grpc_proto_view.go): display only.
@@ -645,6 +651,11 @@ type Replayer struct {
 	// (appReady): its not-ready reason names them whole for the report and
 	// the console, and its log line by their shape and tag.
 	readyHosts sync.Map
+	// keptAppStalls remembers switch-off --keep-app-alive stalls keyed by the
+	// set's target address/health-URL so later sets targeting that same address
+	// short-circuit when the kept-alive app's listening socket set has not
+	// changed, while sets targeting a different (served) port still run.
+	keptAppStalls map[string]keptAppStallState
 	// reportsTrackedSaid: the run said that git would track its reports
 	// (sayReportsTracked), which it says once.
 	reportsTrackedSaid atomic.Bool
@@ -3520,11 +3531,38 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// as a start (not warm: its --delay is kept).
 		r.keptAppWaited = true
 		if !waitsForApp(serveTest, r.isFirstTestSet) {
-			r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+			if len(r.keptAppStalls) > 0 {
+				targetKey := r.keptAppTargetKey(runTestSetCtx, testCases, testSetID)
+				if st, hasStall := r.keptAppStalls[targetKey]; hasStall && targetKey != "" {
+					if key, ok := pkg.CurrentListenSetKey(runTestSetCtx); ok && key == st.listenKey {
+						r.readyHosts.Store(testSetID, st.hosts)
+						notReady = st.reason
+					} else {
+						delete(r.keptAppStalls, targetKey)
+						if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, false); !ready && why == "" {
+							return neverReady(beforeAccept)
+						} else if !ready {
+							notReady = why
+							r.recordKeptAppStall(runTestSetCtx, targetKey, why, r.readyHostsOf(testSetID))
+						}
+					}
+				} else {
+					r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+				}
+			} else {
+				r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+			}
 		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
 			return neverReady(beforeAccept)
 		} else if !ready {
 			notReady = why
+			if serveTest && !provenswitch.On() {
+				if _, ok := pkg.CurrentListenSetKey(runTestSetCtx); ok {
+					r.recordKeptAppStall(runTestSetCtx, r.keptAppTargetKey(runTestSetCtx, testCases, testSetID), why, r.readyHostsOf(testSetID))
+				}
+			}
+		} else if serveTest && !provenswitch.On() && len(r.keptAppStalls) > 0 {
+			delete(r.keptAppStalls, r.keptAppTargetKey(runTestSetCtx, testCases, testSetID))
 		}
 
 		// The compose bring-up retry (pkg/client/app) can leave keploy's agent
@@ -3747,11 +3785,38 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// one-shot spawn actually fired.
 			r.keptAppWaited = true
 			if !waitsForApp(serveTest, r.isFirstTestSet) {
-				r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+				if len(r.keptAppStalls) > 0 {
+					targetKey := r.keptAppTargetKey(runTestSetCtx, testCases, testSetID)
+					if st, hasStall := r.keptAppStalls[targetKey]; hasStall && targetKey != "" {
+						if key, ok := pkg.CurrentListenSetKey(runTestSetCtx); ok && key == st.listenKey {
+							r.readyHosts.Store(testSetID, st.hosts)
+							notReady = st.reason
+						} else {
+							delete(r.keptAppStalls, targetKey)
+							if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, false); !ready && why == "" {
+								return neverReady(beforeAccept)
+							} else if !ready {
+								notReady = why
+								r.recordKeptAppStall(runTestSetCtx, targetKey, why, r.readyHostsOf(testSetID))
+							}
+						}
+					} else {
+						r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+					}
+				} else {
+					r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+				}
 			} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet); !ready && why == "" {
 				return neverReady(beforeAccept)
 			} else if !ready {
 				notReady = why
+				if serveTest && !provenswitch.On() {
+					if _, ok := pkg.CurrentListenSetKey(runTestSetCtx); ok {
+						r.recordKeptAppStall(runTestSetCtx, r.keptAppTargetKey(runTestSetCtx, testCases, testSetID), why, r.readyHostsOf(testSetID))
+					}
+				}
+			} else if serveTest && !provenswitch.On() && len(r.keptAppStalls) > 0 {
+				delete(r.keptAppStalls, r.keptAppTargetKey(runTestSetCtx, testCases, testSetID))
 			}
 
 		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, false, false); !ready && why == "" {
@@ -4738,6 +4803,27 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 
 			if loopErr != nil {
+				var stallErr *pkg.AppStallError
+				isAppStall := errors.As(loopErr, &stallErr)
+				if isAppStall && currentSuccess == 0 && currentFailures == 0 && currentObsolete == 0 && success == 0 && failure == 0 && obsolete == 0 {
+					// The very first test request stalled waiting for the
+					// launched app to accept a connection (e.g. under
+					// --disable-app-ready-probe or a kept-alive app's unbound
+					// port): end the set not-judged instead of repeating the
+					// stall wait for every remaining test case.
+					if stallHost, _, splitErr := net.SplitHostPort(stallErr.Waited); splitErr == nil && stallHost != "" {
+						hosts := append(slices.Clone(r.readyHostsOf(testSetID)), stallHost)
+						r.readyHosts.Store(testSetID, hosts)
+					}
+					if serveTest && !provenswitch.On() && stallErr.Waited != "" {
+						r.recordKeptAppStall(runTestSetCtx, "addr:"+stallErr.Waited, stallErr.Reason, r.readyHostsOf(testSetID))
+					}
+					notReady = stallErr.Reason
+					testSetStatus = models.TestSetStatusInternalErr
+					exitLoop = true
+					loopErr = nil
+					break
+				}
 				sayNoAnswer(ctx, r.logger, testCase.Name, loopErr, "failed to simulate request")
 				noteNoAnswer(testCase.Name, loopErr)
 				drainBeforeFiling(runTestSetCtx, testCase.Name, answeredInGap, gapReadErr)
@@ -4753,6 +4839,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				loopErr = insertNow(testCase.Name, testCaseResult)
 				if loopErr != nil {
 					utils.LogError(r.logger, loopErr, "failed to insert test case result for simulation error")
+					break
+				}
+				if isAppStall {
+					exitLoop = true
 					break
 				}
 				continue
@@ -5586,7 +5676,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// and not once a loss has tainted the set (proven switch): a test
 		// this cycle ran clean, before the loss, would be charged the loss in
 		// the next one, and that row would be its verdict.
-		if currentFailures == 0 || replay == 2 || r.captureTaintsTheSet() {
+		if exitLoop || currentFailures == 0 || replay == 2 || r.captureTaintsTheSet() {
 			success = currentSuccess
 			for k, v := range currentPassingMocks {
 				passingTotalConsumedMocks[k] = v
@@ -5902,6 +5992,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 
 			if simErr != nil {
+				var stallErr *pkg.AppStallError
+				isAppStall := errors.As(simErr, &stallErr)
+				if isAppStall && success == 0 && failure == 0 && obsolete == 0 {
+					endStreamOnFailure(r.logger, tc.Name, endStream())
+					if stallHost, _, splitErr := net.SplitHostPort(stallErr.Waited); splitErr == nil && stallHost != "" {
+						hosts := append(slices.Clone(r.readyHostsOf(testSetID)), stallHost)
+						r.readyHosts.Store(testSetID, hosts)
+					}
+					if serveTest && !provenswitch.On() && stallErr.Waited != "" {
+						r.recordKeptAppStall(runTestSetCtx, "addr:"+stallErr.Waited, stallErr.Reason, r.readyHostsOf(testSetID))
+					}
+					notReady = stallErr.Reason
+					testSetStatus = models.TestSetStatusInternalErr
+					exitLoop = true
+					loopErr = nil
+					break
+				}
 				sayNoAnswer(ctx, r.logger, tc.Name, simErr, "failed to simulate streaming request")
 				noteNoAnswer(tc.Name, simErr)
 				endStreamOnFailure(r.logger, tc.Name, endStream())
@@ -5915,6 +6022,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 				if loopErr != nil {
 					utils.LogError(r.logger, loopErr, "failed to insert streaming test case result for simulation error")
+					break
+				}
+				if isAppStall {
+					exitLoop = true
 					break
 				}
 				continue
@@ -7314,7 +7425,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		} else {
 			notJudged = "not judged: " + notReady + "; " + notJudged
 		}
-		r.logger.Error("test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+		msg := "test-set is not judged: its application never got ready, so keploy fired none of its tests; the run goes on to the next test-set"
+		if provenswitch.On() {
+			msg += " (" + provenswitch.Env + "=1)"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.String("reason", models.HostsInText(ctx, notReady, r.readyHostsOf(testSetID)...)),
 			zap.String("next_step", "start the application so that it listens where the set's first test dials (or answers its --health-url), see its logs in this report for why it did not, then run the test-set again"))

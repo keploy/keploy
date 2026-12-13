@@ -1113,16 +1113,24 @@ func AppExitEnds(ctx context.Context) bool {
 const acceptPollInterval = 250 * time.Millisecond
 
 // WaitForAccept dials addr over TCP until it accepts a connection, which it
-// closes at once. Only ctx ends the wait: it returns nil once addr accepted,
-// or ctx's error. refused, when not nil, is called once, with the first
+// closes at once, or until ctx ends, or (when AppExitEnds(ctx)) until the
+// launched application's process tree stalls with no startup progress
+// (*AppStallError). refused, when not nil, is called once, with the first
 // dial's error, when that dial is not accepted; from then on the wait says
 // every stillWaitingEvery that it still waits (SayStillWaiting).
 func WaitForAccept(ctx context.Context, logger *zap.Logger, addr string, refused func(error)) error {
+	return waitForAcceptWithWatch(ctx, logger, addr, refused, nil)
+}
+
+func waitForAcceptWithWatch(ctx context.Context, logger *zap.Logger, addr string, refused func(error), watch *AppProgressWatch) error {
 	dialer := net.Dialer{Timeout: 800 * time.Millisecond}
 	began := time.Now()
 	said := false
 	still := func() {}
 	defer func() { still() }()
+	if watch == nil && AppExitEnds(ctx) {
+		watch = NewAppProgressWatch("accept a connection", addr, acceptPollInterval)
+	}
 	for {
 		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
@@ -1138,6 +1146,12 @@ func WaitForAccept(ctx context.Context, logger *zap.Logger, addr string, refused
 				refused(err)
 			}
 			still = SayStillWaiting(ctx, logger, "accept a connection", addr, began)
+		}
+		if watch != nil {
+			if stallErr := watch.Step(ctx); stallErr != nil {
+				logAppStall(logger, stallErr)
+				return stallErr
+			}
 		}
 		retry := time.NewTimer(acceptPollInterval)
 		select {
@@ -1235,33 +1249,22 @@ func stillWaitingLine(ctx context.Context, what, addr string, waited time.Durati
 	// addr is the replay target: its host name by its labels' shape beside
 	// its tag in ctx's session (models.HostLogName; an IP address whole). A
 	// host name is traffic; the console and the report name it whole.
-	line := fmt.Sprintf("still waiting for the application to %s on %s: %s so far. The wait ends when it does, when the application exits, or when keploy is stopped", what, models.HostLogName(ctx, addr), waited.Round(time.Second))
+	ends := "when it does, when the application exits, or when keploy is stopped"
+	if AppProgressWatchSupported(ctx) {
+		ends = "when it does, when the application exits, when it stalls without progress, or when keploy is stopped"
+	}
+	line := fmt.Sprintf("still waiting for the application to %s on %s: %s so far. The wait ends %s", what, models.HostLogName(ctx, addr), waited.Round(time.Second), ends)
 	if other := otherListenPorts(ctx, addr); other != "" {
 		line += ". " + other
 	}
 	return line
 }
 
-// otherListenPorts says which ports the application keploy started listens
-// on when they do not include addr's: "" when they do, or when they are not
-// known.
+// otherListenPorts says which ports (or bound endpoints when the waited port
+// is bound to a different address) the application keploy started listens on
+// when none matches addr: "" when one matches or when no pid is tracked.
 func otherListenPorts(ctx context.Context, addr string) string {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return ""
-	}
-	ports := utils.AppListenPorts(ctx)
-	if len(ports) == 0 {
-		return ""
-	}
-	listed := make([]string, len(ports))
-	for i, p := range ports {
-		listed[i] = strconv.Itoa(p)
-		if listed[i] == port {
-			return ""
-		}
-	}
-	return fmt.Sprintf("The application listens on %s, not on %s", strings.Join(listed, ", "), port)
+	return otherListenPortsFromSnap(ctx, addr)
 }
 
 type noAddressProbeKey struct{}
@@ -1296,6 +1299,7 @@ type reSendWait struct {
 	began time.Time
 	gate  stillGate
 	still func()
+	watch *AppProgressWatch
 }
 
 // connMade holds the line: the request's own connection was made, so it no
@@ -1443,15 +1447,20 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 	first := w.began.IsZero()
 	if first {
 		w.began = time.Now()
+		w.watch = NewAppProgressWatch("accept a connection", addr, acceptPollInterval)
 		// addr is the replay target: its host name by its labels' shape
 		// beside its tag in ctx's session (models.HostLogName; an IP address
 		// whole). A host name is traffic.
 		at := models.HostLogName(ctx, addr)
+		stallClause := ""
+		if AppProgressWatchSupported(ctx) {
+			stallClause = ", when it stalls without progress"
+		}
 		if probe {
-			logger.Info(fmt.Sprintf("the %s was refused at %s: the application is not accepting connections there yet; waiting for it to accept a connection, then sending it again. The wait ends when it does, when the application exits, or when keploy is stopped", what, at),
+			logger.Info(fmt.Sprintf("the %s was refused at %s: the application is not accepting connections there yet; waiting for it to accept a connection, then sending it again. The wait ends when it does, when the application exits%s, or when keploy is stopped", what, at, stallClause),
 				zap.Error(utils.WithholdInput(refusal)))
 		} else {
-			logger.Info(fmt.Sprintf("the %s was refused at %s: the application is not accepting connections there yet; sending it again every %s until it is accepted (probing the application's address is disabled by configuration). The wait ends when it is, when the application exits, or when keploy is stopped", what, at, acceptPollInterval),
+			logger.Info(fmt.Sprintf("the %s was refused at %s: the application is not accepting connections there yet; sending it again every %s until it is accepted (probing the application's address is disabled by configuration). The wait ends when it is, when the application exits%s, or when keploy is stopped", what, at, acceptPollInterval, stallClause),
 				zap.Error(utils.WithholdInput(refusal)))
 		}
 		w.still = sayStillWaiting(ctx, logger, "accept a connection", addr, w.began, &w.gate)
@@ -1459,6 +1468,13 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 		w.gate.open()
 	}
 	if !first || !probe {
+		if !probe && w.watch != nil {
+			if stallErr := w.watch.Step(ctx); stallErr != nil {
+				stallErr.Err = refusal
+				logAppStall(logger, stallErr)
+				return stallErr
+			}
+		}
 		pause := time.NewTimer(acceptPollInterval)
 		select {
 		case <-ctx.Done():
@@ -1470,7 +1486,12 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 	if !probe {
 		return nil
 	}
-	if err := WaitForAccept(ctx, nil, addr, nil); err != nil {
+	if err := waitForAcceptWithWatch(ctx, nil, addr, nil, w.watch); err != nil {
+		var stallErr *AppStallError
+		if errors.As(err, &stallErr) {
+			stallErr.Err = refusal
+			logAppStall(logger, stallErr)
+		}
 		return err
 	}
 	w.gate.hold()
@@ -1800,7 +1821,11 @@ func doRequestWithConnRefusedRetry(ctx context.Context, logger *zap.Logger, clie
 		}
 		if waits {
 			host, port := urlHostPort(req.URL)
-			if waitToReSend(ctx, logger, "test request", net.JoinHostPort(host, port), err, &wait) != nil {
+			if waitErr := waitToReSend(ctx, logger, "test request", net.JoinHostPort(host, port), err, &wait); waitErr != nil {
+				var stallErr *AppStallError
+				if errors.As(waitErr, &stallErr) {
+					return nil, stallErr
+				}
 				return nil, err
 			}
 			continue
@@ -1919,7 +1944,12 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 		// shape beside its tag (models.HostsInError); the error returned
 		// keeps it whole for the test's report, which shows the request
 		// anyway.
-		utils.LogError(logger, models.HostsInError(ctx, utils.WithholdInput(errHTTPReq), models.HostsNamedIn(errHTTPReq)...), "failed to send testcase request to app")
+		logErr := errHTTPReq
+		var stallErr *AppStallError
+		if errors.As(errHTTPReq, &stallErr) && stallErr != nil {
+			logErr = LoggableAnswerErr(errHTTPReq)
+		}
+		utils.LogError(logger, models.HostsInError(ctx, utils.WithholdInput(logErr), models.HostsNamedIn(logErr)...), "failed to send testcase request to app")
 		return nil, errHTTPReq
 	}
 	endAtHeaders(httpResp)
@@ -2091,7 +2121,12 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 		// shape beside its tag (models.HostsInError); the error returned
 		// keeps it whole for the test's report, which shows the request
 		// anyway.
-		utils.LogError(logger, models.HostsInError(ctx, utils.WithholdInput(errHTTPReq), models.HostsNamedIn(errHTTPReq)...), "failed to send testcase request to app")
+		logErr := errHTTPReq
+		var stallErr *AppStallError
+		if errors.As(errHTTPReq, &stallErr) && stallErr != nil {
+			logErr = LoggableAnswerErr(errHTTPReq)
+		}
+		utils.LogError(logger, models.HostsInError(ctx, utils.WithholdInput(logErr), models.HostsNamedIn(logErr)...), "failed to send testcase request to app")
 		return nil, errHTTPReq
 	}
 	endAtHeaders(httpResp)

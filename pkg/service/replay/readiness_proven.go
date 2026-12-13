@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -1158,7 +1160,31 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		if !started {
 			return true, ""
 		}
-		return waitForAppReady(ctx, r.logger, r.config, probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))), ""
+		probe := probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+		var readyHosts []string
+		if probe.host != "" {
+			readyHosts = append(readyHosts, probe.host)
+		}
+		if h, _, ok := healthURLAddress(r.config.Test.HealthURL); ok {
+			readyHosts = append(readyHosts, h)
+		}
+		if addr := strings.TrimSpace(r.config.Test.AppReadyProbeAddr); addr != "" {
+			if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
+				readyHosts = append(readyHosts, h)
+			}
+		}
+		r.readyHosts.Store(testSetID, readyHosts)
+		ok, why, extraHosts := waitForAppReadyWithHosts(ctx, r.logger, r.config, probe)
+		if len(extraHosts) > 0 {
+			merged := slices.Clone(readyHosts)
+			for _, h := range extraHosts {
+				if h != "" && !slices.Contains(merged, h) {
+					merged = append(merged, h)
+				}
+			}
+			r.readyHosts.Store(testSetID, merged)
+		}
+		return ok, why
 	}
 	p := provenReadiness{logger: r.logger, cfg: r.config, docker: utils.IsDockerCmd(utils.CmdType(r.config.CommandType)), keys: models.LogKeys(ctx)}
 	scheme, host, port, ok := firstDialTarget(ctx, r.config.Test, testCases, testSetID, r.logger, publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
@@ -1282,4 +1308,54 @@ func (r *Replayer) markReadiness(ctx context.Context) {
 // waitForAppReady's --delay would be dead time per set).
 func waitsForApp(serveTest, firstSet bool) bool {
 	return !serveTest || firstSet || provenswitch.On()
+}
+
+// keptAppTargetKey returns the readiness target key for a test set under
+// switch-off --keep-app-alive so a recorded stall on one unserved target only
+// short-circuits later sets targeting that same address/health URL, never a
+// later set dialing a port the kept-alive app actually serves.
+//
+// It shares parseAppReadyProbeAddr / resolveFallbackAppReadyTarget with
+// gateOnAppAddressesReason so precedence across DisableAppReadyProbe,
+// AppReadyProbeAddr (including malformed values and ":<port>" shorthand),
+// probeTargetForSet, and HealthURL stays identical to the gate.
+func (r *Replayer) keptAppTargetKey(ctx context.Context, testCases []*models.TestCase, testSetID string) string {
+	healthURL := strings.TrimSpace(r.config.Test.HealthURL)
+	if healthURL != "" {
+		if _, ok := validateHealthURL(healthURL); !ok {
+			healthURL = ""
+		}
+	}
+	if r.config.Test.DisableAppReadyProbe {
+		if healthURL != "" {
+			return "health:" + healthURL
+		}
+		probe := probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+		if probe.ok {
+			return "addr:" + net.JoinHostPort(probe.host, probe.port)
+		}
+		return ""
+	}
+	if host, port, ok, _ := parseAppReadyProbeAddr(r.config.Test.AppReadyProbeAddr); ok {
+		return "addr:" + net.JoinHostPort(host, port)
+	}
+	probe := probeTargetForSet(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+	if host, port, _, _, ok := resolveFallbackAppReadyTarget(probe, healthURL); ok {
+		return "addr:" + net.JoinHostPort(host, port)
+	}
+	return ""
+}
+
+func (r *Replayer) recordKeptAppStall(ctx context.Context, targetKey, reason string, hosts []string) {
+	if targetKey == "" || reason == "" {
+		return
+	}
+	k, ok := pkg.CurrentListenSetKey(ctx)
+	if !ok {
+		return
+	}
+	if r.keptAppStalls == nil {
+		r.keptAppStalls = make(map[string]keptAppStallState)
+	}
+	r.keptAppStalls[targetKey] = keptAppStallState{listenKey: k, reason: reason, hosts: hosts}
 }

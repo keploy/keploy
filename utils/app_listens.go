@@ -3,7 +3,39 @@ package utils
 import (
 	"context"
 	"sync"
+	"time"
 )
+
+// AppProcSample is one live process in the launched application's process tree.
+type AppProcSample struct {
+	PID       int
+	StartTime uint64
+	CPU       time.Duration
+}
+
+// AppListenEndpoint is one TCP listening socket owned by the launched
+// application's process tree.
+type AppListenEndpoint struct {
+	Addr  string // host:port as bound (e.g. "127.0.0.1:8080", "[::1]:8080", "0.0.0.0:8080")
+	Port  int
+	NetNS string // network namespace identifier, when known
+}
+
+// AppTreeState is one snapshot of the launched application's process tree.
+type AppTreeState struct {
+	// Supported is true on platforms where keploy inspects the process tree's
+	// CPU and listening sockets (Linux /proc). When false, Ports/Listens are
+	// not known (rather than proven empty).
+	Supported bool
+	// Alive is true when at least one process of the launched tree is visible.
+	Alive bool
+	// Procs are the live processes observed in the tree.
+	Procs []AppProcSample
+	// Listens are the distinct listening TCP sockets owned by the tree, sorted.
+	Listens []AppListenEndpoint
+	// Ports are the distinct listening TCP ports owned by the tree, sorted.
+	Ports []int
+}
 
 type appPIDKey struct{}
 
@@ -62,14 +94,22 @@ func AppPIDStartTime(ctx context.Context) (int, uint64) {
 	return 0, 0
 }
 
+// AppTreeSnapshot inspects the launched application's process tree (AppPID and
+// its descendants) in a single pass, returning its live processes (with own CPU
+// time) and listening TCP sockets across every network namespace in the tree.
+// When no pid was noted on ctx, Supported is false.
+func AppTreeSnapshot(ctx context.Context) AppTreeState {
+	pid, start := AppPIDStartTime(ctx)
+	if pid <= 0 {
+		return AppTreeState{}
+	}
+	return appTreeSnapshotOf(pid, start)
+}
+
 // AppListenPorts is the TCP ports the application keploy started (AppPID)
 // and its child processes listen on, sorted, each once. Nil when keploy does
 // not know the application's pid, when the platform does not say (only
 // Linux's /proc does), or when the processes cannot be read.
 func AppListenPorts(ctx context.Context) []int {
-	pid := AppPID(ctx)
-	if pid <= 0 {
-		return nil
-	}
-	return listenPortsOf(pid)
+	return AppTreeSnapshot(ctx).Ports
 }

@@ -255,6 +255,10 @@ func LoggableAnswerError(err error) string {
 	if errors.As(err, &fe) {
 		raw = strings.Replace(raw, fe.Error(), fe.LogText(), 1)
 	}
+	var ae *AppStallError
+	if errors.As(err, &ae) && ae != nil {
+		raw = strings.Replace(raw, ae.Error(), ae.ForLog().Error(), 1)
+	}
 	text := utils.ShapeQuotedURLs(raw)
 	var se *AnswerStallError
 	if errors.As(err, &se) && se != nil {
