@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -318,6 +319,12 @@ type sessionStops struct {
 	// line here so Session stays in the 640 B size class and sessions that
 	// never call SetStopBegunAt pay zero allocation.
 	stopBegunAt atomic.Pointer[func() time.Time]
+	// openHTTPObserver, when installed via SetOpenHTTPObserver, receives
+	// register/unregister callbacks from the HTTP/1.1 V2 recorder when a
+	// response head becomes whole and when that exchange finishes. Stored out
+	// of line here so Session stays in the 640 B size class and typed as any
+	// to avoid a supervisor -> integrations/http import cycle.
+	openHTTPObserver atomic.Pointer[any]
 }
 
 // madeStops is the session's sessionStops, made by the first call that needs
@@ -1107,6 +1114,54 @@ func (s *Session) StopBegunInstant() (time.Time, bool) {
 	}
 	at := (*fp)()
 	return at, !at.IsZero()
+}
+
+func isNilObserver(obs any) bool {
+	if obs == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obs)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// SetOpenHTTPObserver installs an observer notified by the HTTP/1.1 V2
+// recorder when a response head is whole and when that exchange finishes.
+// Stored out of line on sessionStops so Session stays in its 640 B size class.
+// Nil-safe; passing nil or a typed-nil value clears any installed observer
+// without allocating.
+func (s *Session) SetOpenHTTPObserver(obs any) {
+	if s == nil {
+		return
+	}
+	if isNilObserver(obs) {
+		if p := s.stops.Load(); p != nil {
+			p.openHTTPObserver.Store(nil)
+		}
+		return
+	}
+	s.madeStops().openHTTPObserver.Store(&obs)
+}
+
+// OpenHTTPObserver returns the observer installed via SetOpenHTTPObserver,
+// or nil when none was set. Nil-safe.
+func (s *Session) OpenHTTPObserver() any {
+	if s == nil {
+		return nil
+	}
+	p := s.stops.Load()
+	if p == nil {
+		return nil
+	}
+	op := p.openHTTPObserver.Load()
+	if op == nil {
+		return nil
+	}
+	return *op
 }
 
 // OrphanSpans is where a Session's unrecordable spans go instead of its manager

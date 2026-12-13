@@ -271,10 +271,17 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/hooks/after-test-run", a.HandleAfterTestRun)
 		r.Post("/hooks/app-starts-anew", a.HandleAppStartsAnew)
 		r.Post("/hooks/clock-run", a.HandleClockRun)
+		if d.OpenCallsHandler != nil {
+			r.Get("/open-calls", d.OpenCallsHandler)
+		}
 	})
 }
 
-type DefaultRoutes struct{}
+type DefaultRoutes struct {
+	// OpenCallsHandler, when non-nil, serves GET /agent/open-calls.
+	// Leaving it nil keeps the route unregistered (HTTP 404).
+	OpenCallsHandler http.HandlerFunc
+}
 
 type RouteHook interface {
 	New(r chi.Router, agent agent.Service, logger *zap.Logger)
