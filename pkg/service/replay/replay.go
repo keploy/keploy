@@ -2665,9 +2665,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}()
 
+	var partialLoad *models.PartialTestLoadError
 	testCases, err := r.testDB.GetTestCases(runTestSetCtx, testSetID)
 	if err != nil {
-		return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
+		if errors.As(err, &partialLoad) && len(testCases) > 0 {
+			r.logger.Error("some test case files in the test-set could not be decoded; replaying the remaining valid test cases and marking the unreadable files as failed",
+				zap.String("test-set", testSetID),
+				zap.Int("unreadable_files", len(partialLoad.Files)),
+				zap.Int("valid_tests", len(testCases)),
+				zap.Error(partialLoad))
+		} else {
+			return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
+		}
 	}
 	// A set a killed keploy templatize left half-written is refused, never
 	// read as written; a set whose files cannot be read is an error, as one
@@ -7755,8 +7764,48 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// the set made; under the switch, beside these when no call the
 	// verdict counts already named it (above).
 	r.sayMocksDroppedBesideMisses(conf.RecordMocksDropped, testSetID, missedTests, len(unclaimed))
+	reportCtx := context.WithoutCancel(runTestSetCtx)
+	if partialLoad != nil && len(partialLoad.Files) > 0 {
+		for _, u := range partialLoad.Files {
+			failedRes := &models.TestResult{
+				Kind:         models.HTTP,
+				Name:         testRunID,
+				Status:       models.TestStatusFailed,
+				Started:      startTime.Unix(),
+				Completed:    time.Now().Unix(),
+				TestCasePath: filepath.Join(r.config.Path, testSetID, "tests"),
+				TestCaseID:   u.Name,
+				FailureInfo:  models.FailureInfo{Category: []models.FailureCategory{models.InternalFailure}},
+				Result: models.Result{
+					FailureInfo: models.FailureInfo{Category: []models.FailureCategory{models.InternalFailure}},
+					BodyResult: []models.BodyResult{{
+						Normal:   false,
+						Expected: u.File,
+						Actual:   fmt.Sprintf("failed to decode test case file %s: %v", u.File, u.Err),
+					}},
+				},
+			}
+			if insErr := r.reportDB.InsertTestCaseResult(reportCtx, testRunID, testSetID, failedRes); insErr != nil {
+				utils.LogError(r.logger, insErr, "failed to insert failed result for unreadable test case file", zap.String("file", u.File))
+			}
+			testCaseResults = append(testCaseResults, *failedRes)
+		}
+		failure += len(partialLoad.Files)
+		testCasesCount += len(partialLoad.Files)
+		if testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusIgnored {
+			testSetStatus = models.TestSetStatusFailed
+		}
+		allTestsGotAVerdict = false
+	}
 	shape := runShape{stoppedEarly: stoppedEarly, downgradedFromPassed: partialRunDowngrade, notJudged: notJudged, realWhy: realWhy, unclaimedWhy: unclaimedReason, notFoundWhy: notFoundWhy, staleWhy: staleWhy}
 	failureReason := withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape)))
+	if partialLoad != nil && len(partialLoad.Files) > 0 {
+		if failureReason == "" {
+			failureReason = partialLoad.Error()
+		} else {
+			failureReason = partialLoad.Error() + "; " + failureReason
+		}
+	}
 	shape.unclaimedWhy = ownWhy
 	outsideOnly := failedOutsideOnly(testSetStatus, unclaimed, failedBySetCalls || failure > 0,
 		withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape))))
@@ -7792,7 +7841,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		ExcusedAbsentHeaders:    r.absentExcused.summarize(allConsumedAcrossCycles),
 		AbsentHeadersNotApplied: r.absentNotApplied.reason(),
 	}
-	reportCtx := context.WithoutCancel(runTestSetCtx)
 	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
 		fin.FinalizeAbsentHeadersReport(reportCtx, testSetID, testReport)
 	}

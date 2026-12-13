@@ -27,6 +27,7 @@ import (
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/pathsafe"
 	"go.uber.org/zap"
+	yamlLib "gopkg.in/yaml.v3"
 )
 
 // mockFormatGob is the on-disk extension for the binary gob mock
@@ -1231,12 +1232,12 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 			// written with it double-quoted (yaml.EncodeQuoted): as the
 			// literal block yaml.v3 picks, it would not read back, and
 			// the file would stop loading from it on.
-			if yaml.NeedsQuoting(v) {
-				q, err := yaml.EncodeQuoted(v)
-				if err != nil {
+			if yaml.NeedsQuoting(v) || yaml.HasMergeScalar(v) {
+				var q yamlLib.Node
+				if err := yaml.EncodeNode(&q, v); err != nil {
 					return fmt.Errorf("%w (yaml): %w", models.ErrMockEncode, err)
 				}
-				v = q
+				v = &q
 			}
 			if err := encodeYAMLDoc(buf, v); err != nil {
 				// A payload fault, as EncodeMock's Node encode of the same
@@ -1255,6 +1256,7 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 			}
 			return fmt.Errorf("%w (yaml): %w", models.ErrMockEncode, err)
 		}
+		yaml.QuoteMergeScalars(&doc.Spec)
 		if err := encodeYAMLDoc(buf, &doc); err != nil {
 			return fmt.Errorf("failed to encode mock yaml: %w", err)
 		}

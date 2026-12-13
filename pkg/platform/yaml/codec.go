@@ -121,6 +121,9 @@ func MarshalDoc(format Format, doc *NetworkTrafficDoc) ([]byte, error) {
 		}
 		return json.Marshal(jsonDoc)
 	default:
+		if doc != nil {
+			QuoteMergeScalars(&doc.Spec)
+		}
 		return yamlLib.Marshal(doc)
 	}
 }
@@ -135,6 +138,9 @@ func MarshalDocIndent(format Format, doc *NetworkTrafficDoc) ([]byte, error) {
 		}
 		return json.MarshalIndent(jsonDoc, "", "  ")
 	default:
+		if doc != nil {
+			QuoteMergeScalars(&doc.Spec)
+		}
 		return yamlLib.Marshal(doc)
 	}
 }
@@ -209,6 +215,9 @@ func EncodeDocTo(w io.Writer, format Format, doc *NetworkTrafficDoc) error {
 		// json.Encoder.Encode appends a trailing '\n', which is NDJSON-compatible.
 		return json.NewEncoder(w).Encode(jsonDoc)
 	default:
+		if doc != nil {
+			QuoteMergeScalars(&doc.Spec)
+		}
 		enc := yamlLib.NewEncoder(w)
 		if err := enc.Encode(doc); err != nil {
 			_ = enc.Close()
@@ -224,6 +233,13 @@ func MarshalGeneric(format Format, v any) ([]byte, error) {
 	case FormatJSON:
 		return json.MarshalIndent(v, "", "  ")
 	default:
+		if HasMergeScalar(v) {
+			var node yamlLib.Node
+			if err := EncodeNode(&node, v); err != nil {
+				return nil, err
+			}
+			return yamlLib.Marshal(&node)
+		}
 		return yamlLib.Marshal(v)
 	}
 }

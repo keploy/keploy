@@ -501,10 +501,27 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 	switch tc.Kind {
 	case models.HTTP:
 
+		specNode, dupReqLines, dupRespLines := normalizeDuplicateHTTPHeaders(&yamlTestcase.Spec, tc.Name, logger)
 		var httpSpec models.HTTPSchema
-		if err := yamlTestcase.Spec.Decode(&httpSpec); err != nil {
+		if err := specNode.Decode(&httpSpec); err != nil {
 			utils.LogError(logger, err, "failed to decode HTTP JSON spec")
 			return nil, err
+		}
+		for k, lens := range dupReqLines {
+			if httpSpec.Request.HeaderLineLengths == nil {
+				httpSpec.Request.HeaderLineLengths = make(models.HeaderLineLengths)
+			}
+			if _, exists := httpSpec.Request.HeaderLineLengths[k]; !exists {
+				httpSpec.Request.HeaderLineLengths[k] = lens
+			}
+		}
+		for k, lens := range dupRespLines {
+			if httpSpec.Response.HeaderLineLengths == nil {
+				httpSpec.Response.HeaderLineLengths = make(models.HeaderLineLengths)
+			}
+			if _, exists := httpSpec.Response.HeaderLineLengths[k]; !exists {
+				httpSpec.Response.HeaderLineLengths[k] = lens
+			}
 		}
 		pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
 		pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)

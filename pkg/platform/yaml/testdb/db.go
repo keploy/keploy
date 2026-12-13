@@ -584,8 +584,10 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 	if !ok {
 		return nil, nil
 	}
+	var unreadable []models.UnreadableTestCase
 	for _, ref := range refs {
 		name, fileFormat := ref.name, ref.format
+		fileName := name + "." + fileFormat.FileExtension()
 
 		data, err := yaml.ReadRecordingFileF(ctx, ts.logger, ts.TcsPath, TestPath, name, fileFormat)
 		if err != nil {
@@ -603,13 +605,17 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 		if fileFormat == yaml.FormatJSON {
 			var jd yaml.NetworkTrafficDocJSON
 			if err := json.Unmarshal(data, &jd); err != nil {
-				utils.LogError(ts.logger, err, "failed to unmarshal json testcase data", zap.String("testcase name", name))
-				return nil, err
+				utils.LogError(ts.logger, err, "failed to unmarshal json testcase data; skipping this file so the remaining test cases in the set can still be loaded",
+					zap.String("testSetID", testSetID), zap.String("testcase", name), zap.String("file", fileName))
+				unreadable = append(unreadable, models.UnreadableTestCase{Name: name, File: fileName, Err: err})
+				continue
 			}
 			tc, err := DecodeJSON(&jd, ts.logger)
 			if err != nil {
-				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
-				return nil, err
+				utils.LogError(ts.logger, err, "failed to decode json testcase; skipping this file so the remaining test cases in the set can still be loaded",
+					zap.String("testSetID", testSetID), zap.String("testcase", name), zap.String("file", fileName))
+				unreadable = append(unreadable, models.UnreadableTestCase{Name: name, File: fileName, Err: err})
+				continue
 			}
 			tcs = append(tcs, tc)
 			continue
@@ -617,8 +623,10 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 
 		testCase, err := yaml.UnmarshalDoc(fileFormat, data)
 		if err != nil {
-			utils.LogError(ts.logger, err, "failed to unmarshal testcase data")
-			return nil, err
+			utils.LogError(ts.logger, err, "failed to unmarshal testcase data; skipping this file so the remaining test cases in the set can still be loaded",
+				zap.String("testSetID", testSetID), zap.String("testcase", name), zap.String("file", fileName))
+			unreadable = append(unreadable, models.UnreadableTestCase{Name: name, File: fileName, Err: err})
+			continue
 		}
 
 		if testCase == nil {
@@ -628,10 +636,16 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 
 		tc, err := Decode(testCase, ts.logger)
 		if err != nil {
-			utils.LogError(ts.logger, err, "failed to decode the testcase")
-			return nil, err
+			utils.LogError(ts.logger, err, "failed to decode the testcase; skipping this file so the remaining test cases in the set can still be loaded",
+				zap.String("testSetID", testSetID), zap.String("testcase", name), zap.String("file", fileName))
+			unreadable = append(unreadable, models.UnreadableTestCase{Name: name, File: fileName, Err: err})
+			continue
 		}
 		tcs = append(tcs, tc)
+	}
+
+	if len(unreadable) > 0 && len(tcs) == 0 {
+		return nil, &models.PartialTestLoadError{TestSetID: testSetID, Files: unreadable}
 	}
 
 	// Sort test cases by request timestamp, response timestamp, then test name numerically
@@ -673,6 +687,9 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 		return numI < numJ
 	})
 
+	if len(unreadable) > 0 {
+		return tcs, &models.PartialTestLoadError{TestSetID: testSetID, Files: unreadable}
+	}
 	return tcs, nil
 }
 

@@ -50,18 +50,147 @@ func NeedsQuoting(v any) (needs bool) {
 }
 
 // EncodeNode is n.Encode(v) for a v that may hold a string a block scalar
-// cannot carry: such a v is encoded through EncodeQuoted, anything else as
-// n.Encode encodes it.
+// cannot carry or a literal "<<" scalar that yaml.v3 would emit as !!merge <<:
+// block-scalar-unsafe values are encoded through EncodeQuoted, anything else
+// as n.Encode encodes it, and every literal "<<" scalar is double-quoted as
+// !!str so map keys and values named "<<" always round-trip cleanly.
 func EncodeNode(n *yamlLib.Node, v any) error {
 	if !NeedsQuoting(v) {
-		return n.Encode(v)
+		if err := n.Encode(v); err != nil {
+			return err
+		}
+		QuoteMergeScalars(n)
+		return nil
 	}
 	q, err := EncodeQuoted(v)
 	if err != nil {
 		return err
 	}
+	QuoteMergeScalars(q)
 	*n = *q
 	return nil
+}
+
+// QuoteMergeScalars walks n and rewrites any scalar whose value is "<<"
+// (which yaml.v3's resolver tags as !!merge, making map keys like url_params
+// named "<<" unparseable on read-back) into an explicit double-quoted !!str
+// scalar.
+func QuoteMergeScalars(n *yamlLib.Node) {
+	if n == nil {
+		return
+	}
+	switch n.Kind {
+	case yamlLib.ScalarNode:
+		if n.Value == "<<" && (n.Tag == "!!merge" || n.Tag == "!!str" || n.Tag == "") {
+			n.Tag = "!!str"
+			n.Style = yamlLib.DoubleQuotedStyle
+		}
+	case yamlLib.AliasNode:
+		return
+	default:
+		for _, c := range n.Content {
+			QuoteMergeScalars(c)
+		}
+	}
+}
+
+// HasMergeScalar reports whether v holds any string equal to "<<" (as a value,
+// map key, or yaml.Node scalar) that yaml.v3 would emit as !!merge << unless
+// quoted through EncodeNode / QuoteMergeScalars.
+func HasMergeScalar(v any) (found bool) {
+	defer func() {
+		if recover() != nil {
+			found = false
+		}
+	}()
+	return scanMergeValue(reflect.ValueOf(v), 0)
+}
+
+func scanMergeValue(v reflect.Value, depth int) bool {
+	if !v.IsValid() || depth > maxScanDepth {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return false
+		}
+	}
+	s := scanOf(v.Type())
+	switch s.kind {
+	case scanNone:
+		return false
+	case scanNodePtr:
+		if !v.CanInterface() {
+			return false
+		}
+		return nodeHasMergeScalar(v.Interface().(*yamlLib.Node), depth)
+	case scanNodeValue:
+		if !v.CanInterface() {
+			return false
+		}
+		n := v.Interface().(yamlLib.Node)
+		return nodeHasMergeScalar(&n, depth)
+	case scanMarshaler:
+		if !v.CanInterface() {
+			return false
+		}
+		out, err := v.Interface().(yamlLib.Marshaler).MarshalYAML()
+		if err != nil || out == nil {
+			return false
+		}
+		return scanMergeValue(reflect.ValueOf(out), depth+1)
+	case scanTextMarshaler:
+		if !v.CanInterface() {
+			return false
+		}
+		text, err := v.Interface().(encoding.TextMarshaler).MarshalText()
+		return err == nil && string(text) == "<<"
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return v.String() == "<<"
+	case reflect.Pointer, reflect.Interface:
+		return scanMergeValue(v.Elem(), depth+1)
+	case reflect.Struct:
+		for _, i := range s.fields {
+			if scanMergeValue(v.Field(i), depth+1) {
+				return true
+			}
+		}
+	case reflect.Map:
+		it := v.MapRange()
+		for it.Next() {
+			if scanMergeValue(it.Key(), depth+1) || scanMergeValue(it.Value(), depth+1) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if scanMergeValue(v.Index(i), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeHasMergeScalar(n *yamlLib.Node, depth int) bool {
+	if n == nil || depth > maxScanDepth {
+		return false
+	}
+	switch n.Kind {
+	case yamlLib.ScalarNode:
+		return n.Value == "<<" && n.Style&(yamlLib.DoubleQuotedStyle|yamlLib.SingleQuotedStyle) == 0
+	case yamlLib.AliasNode:
+		return false
+	}
+	for _, c := range n.Content {
+		if nodeHasMergeScalar(c, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // quotedDoc makes yaml.v3 marshal V in flow style: a string with a line
@@ -122,11 +251,16 @@ func restyle(n *yamlLib.Node) {
 	case yamlLib.ScalarNode:
 		single := n.Style&yamlLib.SingleQuotedStyle != 0
 		n.Style &^= yamlLib.DoubleQuotedStyle | yamlLib.SingleQuotedStyle | yamlLib.LiteralStyle | yamlLib.FoldedStyle
+		if n.Tag == "!!merge" && n.Value == "<<" {
+			n.Tag = "!!str"
+			n.Style |= yamlLib.DoubleQuotedStyle
+			return
+		}
 		if n.Tag != "!!str" {
 			return
 		}
 		switch {
-		case models.YAMLBlockScalarUnsafe(n.Value), isOldBool(n.Value), isBase60Float(n.Value):
+		case n.Value == "<<", models.YAMLBlockScalarUnsafe(n.Value), isOldBool(n.Value), isBase60Float(n.Value):
 			n.Style |= yamlLib.DoubleQuotedStyle
 		case single && n.Style&yamlLib.TaggedStyle == 0 && isTimestamp(n.Value):
 			n.Tag = "!!timestamp"
