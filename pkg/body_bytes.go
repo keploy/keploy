@@ -19,7 +19,9 @@ import (
 //
 // Only a binary body is kept so: one that is not UTF-8 and either holds a NUL
 // byte or is sent as a media type that is not text. Text in another charset
-// (a Latin-1 form post) stays text, as before.
+// (a Latin-1 form post) stays text, as before. body is the decoded body; the
+// caller keeps the bytes as they came, still encoded when the request carried
+// a Content-Encoding, since BodyUndecoded means wire bytes.
 //
 // It is not used for responses. The matcher compares a body kept as bytes
 // only with another kept so (pkg/matcher/http), so a test case recorded

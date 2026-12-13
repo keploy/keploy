@@ -2,11 +2,16 @@ package conn
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -58,6 +63,27 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 		}
 	})
 
+	// BodyUndecoded means wire bytes: a binary body that came with a
+	// Content-Encoding is kept still encoded, so the replay can send it as it
+	// came, under that header.
+	t.Run("a gzip-encoded binary upload keeps its wire bytes", func(t *testing.T) {
+		payload := append([]byte{0x0a, 0x00, 0x12, 0xff, 0x80}, bytes.Repeat([]byte{0x00, 0xfe}, 40)...)
+		wire := encodeBody(t, "gzip", payload)
+		req, err := http.NewRequest(http.MethodPost, "http://localhost:8080/v1/traces", bytes.NewReader(wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("Content-Encoding", "gzip")
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: &trackCloser{Reader: bytes.NewReader([]byte(`{}`))}}
+		tc := capturedCase(t, req, resp)
+		if !tc.HTTPReq.BodyUndecoded || !bytes.Equal(tc.HTTPReq.BodyRaw, wire) || tc.HTTPReq.Header["Content-Encoding"] != "gzip" {
+			t.Fatalf("request body: undecoded=%v raw=% x encoding=%q; want the gzip bytes as they came",
+				tc.HTTPReq.BodyUndecoded, []byte(tc.HTTPReq.BodyRaw)[:min(4, len(tc.HTTPReq.BodyRaw))], tc.HTTPReq.Header["Content-Encoding"])
+		}
+	})
+
 	// Responses are left as main keeps them: a test case recorded before
 	// this change holds its answer as text, and the matcher compares a body
 	// kept as bytes only with another kept so.
@@ -91,4 +117,64 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 			t.Fatalf("text in another charset must stay text: req undecoded=%v, resp undecoded=%v", tc.HTTPReq.BodyUndecoded, tc.HTTPResp.BodyUndecoded)
 		}
 	})
+}
+
+// TestCaptureThenReplaySendsABinaryUploadAsItCame follows a binary upload from
+// capture, through the test case's JSON form, to the replay: the app gets the
+// payload it was sent while recording, with or without a Content-Encoding
+// (keploy/enterprise-ui#2331). On main the payload arrived corrupted.
+func TestCaptureThenReplaySendsABinaryUploadAsItCame(t *testing.T) {
+	payload := append([]byte{0x0a, 0x00, 0x12, 0xff, 0x80}, bytes.Repeat([]byte{0x00, 0xfe}, 40)...)
+	for _, enc := range []string{"", "gzip"} {
+		t.Run("Content-Encoding "+enc, func(t *testing.T) {
+			wire := payload
+			if enc != "" {
+				wire = encodeBody(t, enc, payload)
+			}
+			req, err := http.NewRequest(http.MethodPost, "http://localhost:8080/v1/traces", bytes.NewReader(wire))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-protobuf")
+			if enc != "" {
+				req.Header.Set("Content-Encoding", enc)
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: &trackCloser{Reader: bytes.NewReader([]byte(`{}`))}}
+			stored, err := json.Marshal(capturedCase(t, req, resp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tc models.TestCase
+			if err := json.Unmarshal(stored, &tc); err != nil {
+				t.Fatal(err)
+			}
+
+			var got []byte
+			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := io.Reader(r.Body)
+				if r.Header.Get("Content-Encoding") == "gzip" {
+					zr, err := gzip.NewReader(r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					body = zr
+				}
+				got, _ = io.ReadAll(body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(app.Close)
+			tc.HTTPReq.URL = app.URL + "/v1/traces"
+
+			answer, err := pkg.SimulateHTTP(context.Background(), &tc, "s", zap.NewNop(), pkg.SimulationConfig{APITimeout: 5, TargetFromURL: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answer.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+				t.Fatalf("the app answered %d and got % x, want the recorded payload % x", answer.StatusCode, got[:min(6, len(got))], payload[:6])
+			}
+		})
+	}
 }
