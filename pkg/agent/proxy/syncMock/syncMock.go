@@ -881,6 +881,12 @@ type SyncMockManager struct {
 	// recording is let go (ForgetDestination).
 	destTCs map[string]int
 
+	// sourceOf names the source (pod) a mock came from (SetSourceOf); nil for a manager of one source.
+	sourceOf atomic.Pointer[sources]
+	// srcStarted and srcUnattributed are the per-source request signals (source_startup.go); guarded by mu.
+	srcStarted      map[string]struct{}
+	srcUnattributed bool
+
 	// copies is, per copy key a kind's replay serves its mocks by
 	// (ServedByCopy), the earliest request of a mock of it the current
 	// recording's consumer took: a mock no test owns whose copy it holds is
@@ -4536,10 +4542,11 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	}
 	// The recording it goes to, named before mu is taken: the namer is the
 	// caller's (SetDestinationOf).
-	var dest string
+	var dest, src string
 	known := true
 	if mock != nil {
 		dest, known = m.mockDest(mock)
+		src = m.mockSource(mock)
 	}
 	m.mu.Lock()
 	if m.lostToPressureLocked(mock) {
@@ -4569,7 +4576,8 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// recording it cannot tell, or whose recording's requests it does not
 	// resolve itself, stays tagged. Whether one is served to any test is then
 	// the first test case of its own recording's to say (servedToAnyTest).
-	if mock != nil && m.startupLocked(dest, known) {
+	booting := m.bootingLocked(src)
+	if mock != nil && (booting || m.startupLocked(dest, known)) {
 		mock.TestModeInfo.IsStartup = true
 	}
 	m.stampOutsideRequestsLocked(mock)
@@ -4616,7 +4624,8 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		m.dropOut(mock, "", 0, string(MockDroppedOutputClosed))
 		m.toldDropped(mock)
 		return MockDroppedOutputClosed
-	case bound && !m.firstReqSeen:
+	case bound && (!m.firstReqSeen || booting):
+		// A booting source's mock goes out at once, as every mock does before the first request.
 		var sendID uint64
 		if mock != nil {
 			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
@@ -6203,6 +6212,8 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.firstReqSeen = false
 	m.resolvedTestCount = 0
 	m.destTCs = nil
+	m.srcStarted = nil
+	m.srcUnattributed = false
 	m.readThrough.reset()
 	m.discarded.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
@@ -6400,9 +6411,7 @@ func (m *SyncMockManager) endStopFoundLocked(t *dropTally) (gaveUp int) {
 }
 
 func (m *SyncMockManager) SetFirstRequestSignaled() {
-	m.mu.Lock()
-	m.firstReqSeen = true
-	m.mu.Unlock()
+	m.SetFirstRequestSignaledFrom("")
 }
 
 func (m *SyncMockManager) GetFirstReqSeen() bool {
