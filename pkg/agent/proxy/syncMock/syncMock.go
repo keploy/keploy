@@ -4929,9 +4929,6 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	if m == nil {
 		return
 	}
-	// Held mocks decided now go out after the buffer's, behind the connection mocks that came before them.
-	defer m.decideUndecided(false)
-
 	var tally dropTally
 
 	m.mu.Lock()
@@ -4943,6 +4940,7 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 		// later tick — but the drain must be REACHED on every tick regardless
 		// of buffer/channel state so the tail can't be starved.
 		m.drainPendingRevokes()
+		m.decideUndecided(false)
 		return
 	}
 	mappingChan := m.mappingChan
@@ -4978,6 +4976,8 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	// still open. Snapshot-then-send inside drainPendingRevokes keeps droppedMu
 	// off the send path — do NOT hoist it under m.mu.
 	m.drainPendingRevokes()
+	// Held mocks decided now go out after the buffer's, behind the connection mocks that came before them.
+	m.decideUndecided(false)
 }
 
 // flushLocked is FlushOwnedWindows' pass over the buffer, the startup mocks
