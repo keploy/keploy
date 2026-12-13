@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -96,16 +98,27 @@ func TestWithTheSwitchOffAFailedHandshakeIsSaidAndNothingFails(t *testing.T) {
 	}
 }
 
-// Nothing failed, nothing said; a count that cannot be read is left unsaid,
-// and fails nothing; an agent started again (its count from nothing) still
-// has its failures counted.
+// Nothing lost, nothing said; a non-TLS judged loss warns without failing
+// and without triggering the CA-reject warning; an unreadable starting read
+// warns once (unless unsupported) and fails nothing; an agent started again
+// (its count from nothing) still has its failures counted.
 func TestWithTheSwitchOffTheWarnSaysOnlyWhatItSaw(t *testing.T) {
-	if failed, logs := recordOff(t, &countingInstr{answers: []models.CaptureLosses{nil, pid(2)}}, "test-1"); failed || logs.Len() != 0 {
-		t.Fatalf("no handshake failed: failed %v, logged %v", failed, logs.All())
+	if failed, logs := recordOff(t, &countingInstr{answers: []models.CaptureLosses{nil, nil}}, "test-1"); failed || logs.Len() != 0 {
+		t.Fatalf("nothing lost: failed %v, logged %v", failed, logs.All())
+	}
+	if failed, logs := recordOff(t, &countingInstr{answers: []models.CaptureLosses{nil, pid(2)}}, "test-1"); failed || logs.Len() != 1 || logs.FilterMessageSnippet(caWarn).Len() != 0 ||
+		fmt.Sprint(logs.All()[0].ContextMap()["kinds"]) != "[pid_map_refused]" || logs.All()[0].ContextMap()["count"] != uint64(2) {
+		t.Fatalf("non-TLS judged loss: failed %v, logged %v; want one non-CA WARN for pid_map_refused count 2", failed, logs.All())
 	}
 	unread := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: errors.New("agent gone")}}
-	if failed, logs := recordOff(t, unread, "test-1"); failed || logs.Len() != 0 || unread.reads != 1 {
-		t.Fatalf("an unreadable start: failed %v, logged %v, %d reads (want 1: nothing read after it)", failed, logs.All(), unread.reads)
+	if failed, logs := recordOff(t, unread, "test-1"); failed || logs.Len() != 1 ||
+		logs.FilterMessageSnippet("starting capture-loss baseline").Len() != 1 ||
+		logs.All()[0].ContextMap()["error"] != "agent gone" || unread.reads != 1 {
+		t.Fatalf("an unreadable start: failed %v, logged %v, %d reads (want 1 baseline WARN and 1 read)", failed, logs.All(), unread.reads)
+	}
+	unsupported := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+	if failed, logs := recordOff(t, unsupported, "test-1"); failed || logs.Len() != 0 || unsupported.reads != 1 {
+		t.Fatalf("an unsupported start: failed %v, logged %v, %d reads (want 0 WARNs and 1 read)", failed, logs.All(), unsupported.reads)
 	}
 	readFails := &countingInstr{answers: []models.CaptureLosses{nil, tlsFailed(1, "to a:443")}, errAt: map[int]error{2: errors.New("timeout")}}
 	if failed, logs := recordOff(t, readFails, "test-1", "test-2"); failed || logs.Len() != 1 || !strings.HasPrefix(logs.All()[0].Message, "1 ") ||
@@ -473,8 +486,13 @@ func TestTheCAWatchStandsNoOfferWhileADrainSaves(t *testing.T) {
 	giveUp(t, clk)
 	within(t, waited, "the stop's wait, the read given up on its bound")
 	within(t, finishing(w), "finish")
-	if n := logs.FilterLevelExact(zapcore.WarnLevel).Len(); n != 0 {
-		t.Fatalf("said %d WARNs of a count it never read: %v", n, logs.All())
+	if n := logs.FilterMessageSnippet(caWarn).Len(); n != 0 {
+		t.Fatalf("said %d CA WARNs of a count it never read: %v", n, logs.All())
+	}
+	warns := logs.FilterLevelExact(zapcore.WarnLevel).All()
+	if len(warns) != 1 || !strings.Contains(warns[0].Message, "could not read whether its agent captured every call after the last test case") ||
+		warns[0].ContextMap()["error"] != errCountSilent.Error() {
+		t.Fatalf("logged %v; want one failed-final-read WARN with %q", warns, errCountSilent)
 	}
 }
 
@@ -509,6 +527,9 @@ func TestFinishOffersOneMoreCtrlC(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if n := logs.FilterMessageSnippet("could not read whether its agent captured every call after the last test case").Len(); n != 0 {
+		t.Fatalf("the failed-final-read WARN came before the second Ctrl-C: %v", logs.All())
+	}
 	if !utils.MarkInterruptedAgain() {
 		t.Fatal("the press did not answer finish's offer")
 	}
@@ -516,6 +537,9 @@ func TestFinishOffersOneMoreCtrlC(t *testing.T) {
 	within(t, r.ended, "the end of the read")
 	if utils.MarkInterruptedAgain() {
 		t.Fatal("finish's offer still stood after it ended")
+	}
+	if logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("could not read whether its agent captured every call after the last test case").Len() != 1 {
+		t.Fatalf("expected failed-final-read WARN after second Ctrl-C, got: %v", logs.All())
 	}
 }
 
@@ -745,8 +769,11 @@ func TestAnAnswerAfterTheReadWasGivenUpIsNotCounted(t *testing.T) {
 	within(t, done, "finish")
 	close(r.release)
 	settle(w)
-	if logs.Len() != 0 {
+	if logs.FilterMessageSnippet(caWarn).Len() != 0 {
 		t.Fatalf("counted an answer that came after its read was given up: %v", logs.All())
+	}
+	if all := logs.All(); len(all) != 1 || !strings.Contains(all[0].Message, "could not read whether its agent captured every call after the last test case") {
+		t.Fatalf("logged %v; want only the failed-final-read WARN", all)
 	}
 }
 
@@ -850,8 +877,9 @@ func TestUnreadTestCasesWithoutAFinalRead(t *testing.T) {
 	settle(w)
 	w.finish("test-set-0", false)
 	all := logs.All()
-	if len(all) != 1 || fmt.Sprint(all[0].ContextMap()["testCases"]) != "[test-1]" || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-2]" {
-		t.Fatalf("logged %v; want test-1 counted and test-2 not checked", all)
+	if len(all) != 2 || fmt.Sprint(all[0].ContextMap()["testCases"]) != "[test-1]" || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-2]" ||
+		!strings.Contains(all[1].Message, "could not read whether its agent captured every call after the last test case") {
+		t.Fatalf("logged %v; want test-1 counted, test-2 not checked, and failed-final-read WARN", all)
 	}
 
 	none := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{2: errors.New("the agent went"), 3: errors.New("the agent went")}}
@@ -863,7 +891,8 @@ func TestUnreadTestCasesWithoutAFinalRead(t *testing.T) {
 	settle(w)
 	w.finish("test-set-0", false)
 	all = logs.All()
-	if len(all) != 1 || !strings.HasPrefix(all[0].Message, "keploy could not check") || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-1]" {
+	if len(all) != 2 || !strings.HasPrefix(all[0].Message, "keploy could not check") || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-1]" ||
+		!strings.Contains(all[1].Message, "could not read whether its agent captured every call after the last test case") {
 		t.Fatalf("nothing was counted and test-1 was not checked; it said %v", all)
 	}
 }
@@ -962,8 +991,9 @@ func TestAReadTakenBeforeTheFinalOneCoversNothing(t *testing.T) {
 	settle(w)
 	w.finish("test-set-0", false)
 	all := logs.All()
-	if len(all) != 1 || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-2]" {
-		t.Fatalf("logged %v; want test-2 said not checked", all)
+	if len(all) != 2 || fmt.Sprint(all[0].ContextMap()["testCasesNotChecked"]) != "[test-2]" ||
+		!strings.Contains(all[1].Message, "could not read whether its agent captured every call after the last test case") {
+		t.Fatalf("logged %v; want test-2 said not checked and failed-final-read WARN", all)
 	}
 }
 
@@ -1016,4 +1046,367 @@ func TestTheCAWarnNamesNoHostWhole(t *testing.T) {
 			}
 		}
 	}
+}
+
+type switchOffFinalFlagInstr struct {
+	Instrumentation
+	mu          sync.Mutex
+	flags       []bool
+	onFinalOnly models.CaptureLosses
+}
+
+func (s *switchOffFinalFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	final := coreAgent.IsFinalCaptureLossRead(ctx)
+	s.mu.Lock()
+	s.flags = append(s.flags, final)
+	losses := s.onFinalOnly
+	s.mu.Unlock()
+	if final {
+		return losses, nil
+	}
+	return nil, nil
+}
+
+func (s *switchOffFinalFlagInstr) recorded() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.flags...)
+}
+
+// In default mode (KEPLOY_PROVEN unset), the switch-off watch marks only the
+// first read after afterTestCases with WithFinalCaptureLossRead; the base
+// read, per-test reads (before or after the final read), and any later
+// coalesced or repeated final reads stay non-final.
+func TestSwitchOffWatchMarksOnlyFirstFinalReadAsFinal(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	instr := &switchOffFinalFlagInstr{}
+	w := watchCaptureLosses(context.Background(), zap.NewNop(), instr)
+	w.afterTestCase(context.Background(), "test-1")
+	settle(w)
+	w.afterTestCase(context.Background(), "test-2")
+	settle(w)
+	w.afterTestCases(context.Background())
+	settle(w)
+	// Post-final read (such as trailing frames drained after stop) and a
+	// second afterTestCases call must remain non-final.
+	w.afterTestCase(context.Background(), "test-3")
+	settle(w)
+	w.afterTestCases(context.Background())
+	w.finish("test-set-0", false)
+
+	want := []bool{false, false, false, true, false, false}
+	got := instr.recorded()
+	if len(got) != len(want) {
+		t.Fatalf("got %d reads (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("read %d: IsFinalCaptureLossRead = %v, want %v (all=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// When afterTestCases is asked while an earlier read is still in flight,
+	// that in-flight read stays non-final, the next pass is marked final, and
+	// a later read remains non-final.
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	coalesced := &switchOffInFlightFlagInstr{asked: inFlight, release: release}
+	w2 := watchCaptureLosses(context.Background(), zap.NewNop(), coalesced)
+	w2.afterTestCase(context.Background(), "test-1")
+	within(t, inFlight, "test-1's read in flight")
+	w2.afterTestCases(context.Background())
+	close(release)
+	settle(w2)
+	w2.afterTestCase(context.Background(), "test-2")
+	w2.finish("test-set-0", false)
+	wantCoalesced := []bool{false, false, true, false}
+	gotCoalesced := coalesced.recorded()
+	if len(gotCoalesced) != len(wantCoalesced) {
+		t.Fatalf("coalesced: got %d reads (%v), want %d (%v)", len(gotCoalesced), gotCoalesced, len(wantCoalesced), wantCoalesced)
+	}
+	for i := range wantCoalesced {
+		if gotCoalesced[i] != wantCoalesced[i] {
+			t.Fatalf("coalesced read %d: IsFinalCaptureLossRead = %v, want %v (all=%v)", i, gotCoalesced[i], wantCoalesced[i], gotCoalesced)
+		}
+	}
+}
+
+type switchOffInFlightFlagInstr struct {
+	Instrumentation
+	mu      sync.Mutex
+	flags   []bool
+	asked   chan struct{}
+	release chan struct{}
+}
+
+func (s *switchOffInFlightFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	final := coreAgent.IsFinalCaptureLossRead(ctx)
+	s.mu.Lock()
+	s.flags = append(s.flags, final)
+	n := len(s.flags)
+	s.mu.Unlock()
+	if n == 2 {
+		close(s.asked)
+		<-s.release
+	}
+	return nil, nil
+}
+
+func (s *switchOffInFlightFlagInstr) recorded() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.flags...)
+}
+
+// In default mode (KEPLOY_PROVEN unset), non-TLS-abort judged capture losses
+// (such as CaptureLossUnrecorded with byte-accounting details) emit a single
+// WARN at finish naming the kind, count, and byte detail without failing the
+// recording and without spamming on every poll.
+func TestSwitchOffWatchWarnsOnNonTLSJudgedCaptureLosses(t *testing.T) {
+	unrecorded := func(n uint64, detail string) models.CaptureLosses {
+		return models.CaptureLosses{{
+			Kind:        models.CaptureLossUnrecorded,
+			Count:       n,
+			What:        detail,
+			HostsListed: true,
+		}}
+	}
+
+	t.Run("final read byte-accounting loss warns with byte detail", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		detail := "winsock_passive: left_in_ring: 4096 unnamed bytes (pid 1234)"
+		instr := &switchOffFinalFlagInstr{onFinalOnly: unrecorded(1, detail)}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		w.afterTestCase(context.Background(), "test-1")
+		settle(w)
+		w.afterTestCases(context.Background())
+		failed := w.finish("test-set-0", false)
+		if failed {
+			t.Fatal("default mode must warn without failing the recording")
+		}
+		all := logs.All()
+		if len(all) != 1 || all[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logged %v, want one WARN", all)
+		}
+		f := all[0].ContextMap()
+		if got := fmt.Sprint(f["kinds"]); got != "[connection_unrecorded]" {
+			t.Fatalf("kinds = %s, want [connection_unrecorded]", got)
+		}
+		if f["count"] != uint64(1) || f["afterTheLastTestCase"] != uint64(1) {
+			t.Fatalf("count=%v afterTheLastTestCase=%v, want 1 and 1", f["count"], f["afterTheLastTestCase"])
+		}
+		reason, _ := f["reason"].(string)
+		if !strings.Contains(reason, "4096 unnamed bytes") || !strings.Contains(reason, "left_in_ring") {
+			t.Fatalf("reason %q does not include byte-accounting detail", reason)
+		}
+	})
+
+	t.Run("multiple polls emit one deduplicated WARN with cumulative count", func(t *testing.T) {
+		instr := &countingInstr{answers: []models.CaptureLosses{
+			nil,
+			unrecorded(1, "winsock_passive: left_in_ring: 1024 unnamed bytes (pid 10)"),
+			unrecorded(1, "winsock_passive: left_in_ring: 1024 unnamed bytes (pid 10)"),
+			unrecorded(3, "winsock_passive: writer_mid_write: 8192 unnamed bytes (pid 20)"),
+		}}
+		failed, logs := recordOff(t, instr, "test-1", "test-2")
+		if failed {
+			t.Fatal("default mode must warn without failing the recording")
+		}
+		all := logs.All()
+		if len(all) != 1 {
+			t.Fatalf("logged %d WARNs (%v), want 1 deduplicated WARN", len(all), all)
+		}
+		f := all[0].ContextMap()
+		if f["count"] != uint64(3) || fmt.Sprint(f["testCases"]) != "[test-1]" || f["afterTheLastTestCase"] != uint64(2) {
+			t.Fatalf("fields = %v, want count=3 testCases=[test-1] afterTheLastTestCase=2", f)
+		}
+		reason, _ := f["reason"].(string)
+		if !strings.Contains(reason, "8192 unnamed bytes") || !strings.Contains(reason, "writer_mid_write") {
+			t.Fatalf("reason %q does not include latest byte detail", reason)
+		}
+	})
+
+	t.Run("baseline losses before capture began do not warn", func(t *testing.T) {
+		base := unrecorded(2, "prior session: 512 unnamed bytes")
+		instr := &countingInstr{answers: []models.CaptureLosses{base, base, base}}
+		failed, logs := recordOff(t, instr, "test-1")
+		if failed || logs.Len() != 0 {
+			t.Fatalf("baseline loss: failed=%v logs=%v, want no warning", failed, logs.All())
+		}
+	})
+
+	t.Run("console names tagged host whole beside tag while log redacts it", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		detail := caKeys.LossText().Say("winsock_passive: left_in_ring to ").Host("orders-svc:8443").Say(": 4096 unnamed bytes (pid 1234)")
+		loss := models.CaptureLosses{{
+			Kind:        models.CaptureLossUnrecorded,
+			Count:       1,
+			What:        detail.String(),
+			Hosts:       detail.Hosts(),
+			HostsListed: true,
+		}}
+		instr := &switchOffFinalFlagInstr{onFinalOnly: loss}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		var console strings.Builder
+		w.setConsole(&console)
+		w.afterTestCase(context.Background(), "test-1")
+		settle(w)
+		w.afterTestCases(context.Background())
+		if w.finish("test-set-0", false) {
+			t.Fatal("default mode must warn without failing the recording")
+		}
+		all := logs.All()
+		if len(all) != 1 {
+			t.Fatalf("logged %v, want one WARN", all)
+		}
+		reason, _ := all[0].ContextMap()["reason"].(string)
+		if strings.Contains(reason, "orders-svc") {
+			t.Fatalf("WARN reason %q leaked host whole", reason)
+		}
+		if !strings.Contains(reason, "4096 unnamed bytes") {
+			t.Fatalf("WARN reason %q missing byte detail", reason)
+		}
+		wantConsole := "to orders-svc:8443 " + models.HostTagLabel(caKeys.HostTag("orders-svc")) + ": 4096 unnamed bytes"
+		if !strings.Contains(console.String(), wantConsole) {
+			t.Fatalf("console %q does not name %q", console.String(), wantConsole)
+		}
+	})
+
+	t.Run("not-judged and evidence kinds do not trigger a false WARN", func(t *testing.T) {
+		nonJudged := models.CaptureLosses{
+			{Kind: models.CaptureLossContainerUnread, Count: 2, What: "container pg (postgres:16)"},
+			{Kind: models.CaptureLossKernelSkip, Count: 5, What: "k_connect"},
+		}
+		instr := &countingInstr{answers: []models.CaptureLosses{nil, nonJudged, nonJudged}}
+		failed, logs := recordOff(t, instr, "test-1")
+		if failed || logs.Len() != 0 {
+			t.Fatalf("container_unread/kernel_skipped: failed=%v logs=%v, want no warning", failed, logs.All())
+		}
+	})
+}
+
+type switchOffErrFlagInstr struct {
+	Instrumentation
+	mu    sync.Mutex
+	flags []bool
+	errAt map[int]error
+}
+
+func (s *switchOffErrFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	final := coreAgent.IsFinalCaptureLossRead(ctx)
+	s.mu.Lock()
+	s.flags = append(s.flags, final)
+	n := len(s.flags)
+	err := s.errAt[n]
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (s *switchOffErrFlagInstr) recorded() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.flags...)
+}
+
+// In default mode (KEPLOY_PROVEN unset), a failed starting baseline read or a
+// failed final read warns without failing the recording, while
+// models.ErrCaptureLossesUnsupported stays quiet at Debug.
+func TestSwitchOffWatchWarnsOnFailedBaselineOrFinalRead(t *testing.T) {
+	t.Run("failed starting baseline read warns once without failing", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := &switchOffErrFlagInstr{errAt: map[int]error{1: errors.New("agent unreachable")}}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		w.afterTestCase(context.Background(), "test-1")
+		w.afterTestCases(context.Background())
+		if failed := w.finish("test-set-0", false); failed {
+			t.Fatal("default mode must not fail on a failed starting baseline read")
+		}
+		if got := instr.recorded(); len(got) != 1 || got[0] {
+			t.Fatalf("recorded flags = %v, want [false]", got)
+		}
+		all := logs.All()
+		if len(all) != 1 || all[0].Level != zapcore.WarnLevel ||
+			!strings.Contains(all[0].Message, "starting capture-loss baseline") ||
+			all[0].ContextMap()["error"] != "agent unreachable" {
+			t.Fatalf("logged %v, want one baseline WARN with error", all)
+		}
+	})
+
+	t.Run("unsupported starting baseline read stays quiet", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := &switchOffErrFlagInstr{errAt: map[int]error{1: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		w.afterTestCase(context.Background(), "test-1")
+		w.afterTestCases(context.Background())
+		if failed := w.finish("test-set-0", false); failed {
+			t.Fatal("default mode must not fail when capture losses are unsupported")
+		}
+		if got := instr.recorded(); len(got) != 1 || got[0] {
+			t.Fatalf("recorded flags = %v, want [false]", got)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("logged %v, want 0 WARNs for ErrCaptureLossesUnsupported", logs.All())
+		}
+	})
+
+	t.Run("failed final read warns even when a later drain-saved read succeeds", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := &switchOffErrFlagInstr{errAt: map[int]error{3: errors.New("agent wedged")}}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		w.afterTestCase(context.Background(), "test-1")
+		settle(w)
+		w.afterTestCases(context.Background())
+		settle(w)
+		w.afterTestCase(context.Background(), "test-2")
+		settle(w)
+		if failed := w.finish("test-set-0", false); failed {
+			t.Fatal("default mode must warn without failing when the final read fails")
+		}
+		wantFlags := []bool{false, false, true, false}
+		gotFlags := instr.recorded()
+		if len(gotFlags) != len(wantFlags) {
+			t.Fatalf("flags = %v, want %v", gotFlags, wantFlags)
+		}
+		for i := range wantFlags {
+			if gotFlags[i] != wantFlags[i] {
+				t.Fatalf("flag[%d] = %v, want %v (all=%v)", i, gotFlags[i], wantFlags[i], gotFlags)
+			}
+		}
+		all := logs.All()
+		if len(all) != 1 || all[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logged %v, want one WARN", all)
+		}
+		wantMsg := "keploy could not read whether its agent captured every call after the last test case; capture losses after it may be unnamed"
+		if all[0].Message != wantMsg {
+			t.Fatalf("WARN message = %q, want %q", all[0].Message, wantMsg)
+		}
+		f := all[0].ContextMap()
+		if f["testSetID"] != "test-set-0" || f["error"] != "agent wedged" {
+			t.Fatalf("WARN fields = %v, want testSetID=test-set-0 error=agent wedged", f)
+		}
+	})
+
+	t.Run("unsupported final read stays quiet", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		instr := &switchOffErrFlagInstr{errAt: map[int]error{3: fmt.Errorf("%w: 404", models.ErrCaptureLossesUnsupported)}}
+		core, logs := observer.New(zapcore.WarnLevel)
+		w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+		w.afterTestCase(context.Background(), "test-1")
+		settle(w)
+		w.afterTestCases(context.Background())
+		if failed := w.finish("test-set-0", false); failed {
+			t.Fatal("default mode must not fail when final read is unsupported")
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("logged %v, want 0 WARNs for unsupported final read", logs.All())
+		}
+	})
 }

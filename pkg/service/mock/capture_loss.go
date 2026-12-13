@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -134,14 +136,24 @@ func (m *mockService) captureLossesDuring(ctx context.Context, base lossBase) (m
 	if base.err != nil {
 		return nil, fmt.Errorf("before the test command ran: %w", base.err)
 	}
+	finalCtx := coreAgent.WithFinalCaptureLossRead(ctx)
 	var unchargedErr error
+	finalDone := false
 	if un, ok := m.instrumentation.(UnchargedLossReader); ok {
-		if _, err := un.GetUnchargedCaptureLosses(ctx); err != nil && !errors.Is(err, models.ErrCaptureLossesUnsupported) {
+		_, err := un.GetUnchargedCaptureLosses(finalCtx)
+		switch {
+		case err == nil:
+			finalDone = true
+		case !errors.Is(err, models.ErrCaptureLossesUnsupported):
 			unchargedErr = fmt.Errorf("after the test command ran, keploy could not read whether its agent had counted every close the run's stop made: %w", err)
 		}
 	}
 	reader := m.instrumentation.(CaptureLossReader)
-	now, err := reader.GetCaptureLosses(ctx)
+	readCtx := ctx
+	if !finalDone {
+		readCtx = finalCtx
+	}
+	now, err := reader.GetCaptureLosses(readCtx)
 	if err != nil {
 		return nil, fmt.Errorf("after the test command ran: %w", err)
 	}
@@ -153,4 +165,88 @@ func (m *mockService) captureLossesDuring(ctx context.Context, base lossBase) (m
 		out = append(out, l)
 	}
 	return out, unchargedErr
+}
+
+// defaultRecordLossBase holds the best-effort diagnostic capture-loss baseline
+// taken when keploy mock record runs in default mode (with the proven switch
+// off, outside docker-compose). active is false when the switch is on, under
+// compose, or when the baseline read fails or is unsupported.
+type defaultRecordLossBase struct {
+	at     models.CaptureLosses
+	active bool
+}
+
+// defaultRecordLossBaseline takes an unmarked diagnostic baseline before the
+// mock record runner starts when the proven switch is off. An unsupported
+// agent is logged at Debug and ignored; any other read failure logs a single
+// WARN without failing default-mode recording.
+func (m *mockService) defaultRecordLossBaseline(ctx context.Context) defaultRecordLossBase {
+	if provenswitch.On() || m.isDockerCompose() {
+		return defaultRecordLossBase{}
+	}
+	reader, ok := m.instrumentation.(CaptureLossReader)
+	if !ok {
+		return defaultRecordLossBase{}
+	}
+	at, err := reader.GetCaptureLosses(ctx)
+	if err != nil {
+		if errors.Is(err, models.ErrCaptureLossesUnsupported) || ctx.Err() != nil {
+			m.logger.Debug("keploy could not read baseline capture losses in default mock record mode; skipping diagnostic loss warning", zap.Error(err))
+		} else {
+			m.logger.Warn("keploy could not read its agent's starting capture-loss baseline; capture completeness is not checked for this mock recording",
+				zap.Error(err),
+				zap.String("next_step", "check the agent's log for why its capture-loss baseline could not be read, then re-record"))
+		}
+		return defaultRecordLossBase{}
+	}
+	return defaultRecordLossBase{at: at, active: true}
+}
+
+// warnDefaultRecordLosses makes one final capture-loss read before
+// stopCapture() in default-mode mock record, diffs against base, and emits a
+// WARN (plus console output via utils.SayWhole when hosts are redacted) for
+// any judged capture losses (excluding PID-map kinds, which the PID-map check
+// reports separately) or a failed final read, without failing or discarding
+// the recording.
+func (m *mockService) warnDefaultRecordLosses(ctx context.Context, name string, base defaultRecordLossBase) {
+	if !base.active {
+		return
+	}
+	reader, ok := m.instrumentation.(CaptureLossReader)
+	if !ok {
+		return
+	}
+	now, err := reader.GetCaptureLosses(coreAgent.WithFinalCaptureLossRead(ctx))
+	if err != nil {
+		if errors.Is(err, models.ErrCaptureLossesUnsupported) {
+			m.logger.Debug("keploy could not read final capture losses in default mock record mode", zap.Error(err))
+		} else {
+			m.logger.Warn("keploy could not read whether its agent captured every call at the end of this mock recording; capture losses may be unnamed",
+				zap.String("mock-set", name),
+				zap.Error(err),
+				zap.String("next_step", "check the agent's log for why its count could not be read, then re-record"))
+		}
+		return
+	}
+	judged, _ := now.Since(base.at).
+		Without(models.CaptureLossContainerUnread).
+		Without(models.CaptureLossPIDMap).
+		Without(models.CaptureLossPIDMapExcluded).
+		Split()
+	if len(judged) == 0 {
+		return
+	}
+	kinds := make([]string, 0, len(judged))
+	var count uint64
+	for _, l := range judged {
+		kinds = append(kinds, string(l.Kind))
+		count += l.Count
+	}
+	m.logger.Warn("keploy's agent could not capture every call while this mock recording ran; those calls may be missing from the recording",
+		zap.String("mock-set", name),
+		zap.Strings("kinds", kinds),
+		zap.Uint64("count", count),
+		zap.String("reason", judged.LogText()),
+		zap.String("next_step", "fix what the reason names, then re-record"))
+	utils.SayWhole(m.console, "mock set "+name+", capture losses during recording", judged.LogText(), judged.Text())
 }
