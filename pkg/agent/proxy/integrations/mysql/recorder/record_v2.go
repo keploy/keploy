@@ -1865,6 +1865,25 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		reportFault(logger, sess, desyncErr, false)
 		return leaveOutInFlight(sess, stopTs, desyncErr)
 	}
+	failOverlapOrderInterrupted := func(reqTs time.Time, onStop func(), err error) error {
+		if onStop != nil {
+			onStop()
+		}
+		stopTs := reqTs
+		if overlap.active() {
+			stopTs, _ = overlap.discard(sess, reqTs)
+		} else {
+			sess.ClientStream.HoldFrom(time.Time{})
+		}
+		sess.MarkCaptureLoss()
+		sess.MarkMockIncomplete("mysql_overlap_order_interrupted")
+		desyncErr := found(
+			"V2: mysql overlap order check interrupted before response confirmation",
+			framingLost("client stream interrupted while verifying command order before response: %v", err),
+		)
+		reportFault(logger, sess, desyncErr, false)
+		return leaveOutInFlight(sess, stopTs, desyncErr)
+	}
 	recordOrHold := func(reqTs time.Time, cmdLast, respStart uint32, heldBytes int64, emit func()) error {
 		respEnd := sess.DestStream.LastReadConnSeq()
 		if respEnd == 0 {
@@ -1877,7 +1896,11 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			// relay advance passedThrough before the mock is emitted.
 			sess.ClientStream.HoldFrom(reqTs)
 		}
-		if shouldHoldForOverlap(sess, cmdLast, respEnd) {
+		hold, oerr := shouldHoldForOverlap(ctx, sess, cmdLast, respEnd)
+		if oerr != nil {
+			return failOverlapOrderInterrupted(reqTs, nil, oerr)
+		}
+		if hold {
 			overlap.holdAnswered(sess, reqTs, respEnd, heldBytes, emit)
 			return enforceOverlapCap(reqTs, nil)
 		}
@@ -2833,7 +2856,11 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				if !reqTs.IsZero() {
 					sess.ClientStream.HoldFrom(reqTs)
 				}
-				holdOverlap = shouldHoldForOverlap(sess, cmdLast, respEnd)
+				var oerr error
+				holdOverlap, oerr = shouldHoldForOverlap(ctx, sess, cmdLast, respEnd)
+				if oerr != nil {
+					return failOverlapOrderInterrupted(reqTs, func() { forgetPrepared(decodeCtx, sp) }, oerr)
+				}
 				if !holdOverlap {
 					sess.ClientStream.HoldFrom(time.Time{})
 				}
