@@ -115,6 +115,7 @@ func (m *SyncMockManager) EndRecording() {
 	// mocks still sitting in m.buffer (e.g. from sampled-out or filtered-out
 	// cache-warming calls captured within StaleHorizon of stop) before clearing
 	// m.buffer and before the caller closes the mock stream with its end marker.
+	m.decideUndecided(true)
 	m.FlushOwnedWindows()
 	m.flushUnownedReadThrough()
 	m.NoteStop(time.Now())

@@ -883,9 +883,13 @@ type SyncMockManager struct {
 
 	// sourceOf names the source (pod) a mock came from (SetSourceOf); nil for a manager of one source.
 	sourceOf atomic.Pointer[sources]
-	// srcStarted and srcUnattributed are the per-source request signals (source_startup.go); guarded by mu.
-	srcStarted      map[string]struct{}
+	// srcReadThrough says every request begun by a time was signalled (SetSourcesReadThrough); nil when none can.
+	srcReadThrough atomic.Pointer[func(time.Time) bool]
+	// srcFirst, srcUnattributed, undecided and undecidedOf are the per-source state (source_startup.go); guarded by mu.
+	srcFirst        map[string]time.Time
 	srcUnattributed bool
+	undecided       []undecidedMock
+	undecidedOf     map[string]int
 
 	// copies is, per copy key a kind's replay serves its mocks by
 	// (ServedByCopy), the earliest request of a mock of it the current
@@ -4576,7 +4580,10 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// recording it cannot tell, or whose recording's requests it does not
 	// resolve itself, stays tagged. Whether one is served to any test is then
 	// the first test case of its own recording's to say (servedToAnyTest).
-	booting := m.bootingLocked(src)
+	var booting, hold bool
+	if m.firstReqSeen {
+		booting, hold = m.sourceDecisionLocked(src, mock)
+	}
 	if mock != nil && (booting || m.startupLocked(dest, known)) {
 		mock.TestModeInfo.IsStartup = true
 	}
@@ -4611,6 +4618,10 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// ResolveRange still saves session/connection mocks from the
 	// stale-cutoff drop that bit gin-mongo Windows on #4122.
 	bound, closed := m.outChanStatus()
+	if hold && !closed && m.holdUndecidedLocked(src, mock) {
+		m.mu.Unlock()
+		return MockTaken
+	}
 	switch {
 	case closed:
 		m.mu.Unlock()
@@ -4716,6 +4727,7 @@ func (m *SyncMockManager) CloseOutChan() {
 	// The agent is stopping: what it left uncaptured since its recording
 	// ended, if one has, is said now (recording_end.go).
 	m.SayNotCaptured()
+	m.decideUndecided(true)
 	// Graceful-stop drain: flush every still-attributable buffered mock
 	// before sealing the channel. The periodic flush ticker stops one step
 	// earlier in shutdown, so a late-decoded teardown mock would otherwise be
@@ -4912,6 +4924,7 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	if m == nil {
 		return
 	}
+	m.decideUndecided(false)
 
 	var tally dropTally
 
@@ -6212,7 +6225,8 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.firstReqSeen = false
 	m.resolvedTestCount = 0
 	m.destTCs = nil
-	m.srcStarted = nil
+	m.undecidedToBufferLocked()
+	m.srcFirst = nil
 	m.srcUnattributed = false
 	m.readThrough.reset()
 	m.discarded.reset()
@@ -6410,8 +6424,9 @@ func (m *SyncMockManager) endStopFoundLocked(t *dropTally) (gaveUp int) {
 	return gaveUp
 }
 
+// SetFirstRequestSignaled signals a request whose source is not named, as the OSS ingresses do (SetFirstRequestSignaledFrom).
 func (m *SyncMockManager) SetFirstRequestSignaled() {
-	m.SetFirstRequestSignaledFrom("")
+	m.SetFirstRequestSignaledFrom("", time.Time{})
 }
 
 func (m *SyncMockManager) GetFirstReqSeen() bool {
@@ -6426,7 +6441,7 @@ func (m *SyncMockManager) GetFirstReqSeen() bool {
 func (m *SyncMockManager) GetDropStats() (pressureActive bool, pressureDropped int64, totalAdded int64, bufferSize int) {
 	m.mu.Lock()
 	pressureActive = m.memoryPause
-	bufferSize = len(m.buffer) + len(m.held)
+	bufferSize = len(m.buffer) + len(m.held) + len(m.undecided)
 	m.mu.Unlock()
 	pressureDropped = m.pressureDropped.Load()
 	totalAdded = m.totalAdded.Load()
