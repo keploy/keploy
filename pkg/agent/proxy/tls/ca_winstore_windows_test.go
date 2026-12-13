@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -341,6 +342,21 @@ func TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir(t *testing.T) {
 // like "/etc/ssl/cert.pem" resolves on Windows) is never loaded into the app
 // trust bundles (SSL_CERT_FILE, REQUESTS_CA_BUNDLE, CARGO_HTTP_CAINFO), the
 // Java truststore JKS, or Keploy's upstream verifier.
+func isEphemeralGitHubWindowsRunner() bool {
+	return os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+}
+
+func guardPlantedRootPath(t *testing.T, planted string) {
+	t.Helper()
+	if isEphemeralGitHubWindowsRunner() {
+		return
+	}
+	sysDrive := os.Getenv("SystemDrive")
+	if sysDrive != "" && strings.EqualFold(filepath.VolumeName(planted), sysDrive) {
+		t.Skipf("refusing to plant %s on %%SystemDrive%% (%s) outside an ephemeral GitHub-hosted runner; run from a subst drive", planted, sysDrive)
+	}
+}
+
 func TestOnWindowsPlantedUnixBundlePathIsIgnored(t *testing.T) {
 	isolateCertEnv(t)
 	t.Setenv(envSSLCertFile, "")
@@ -350,6 +366,7 @@ func TestOnWindowsPlantedUnixBundlePathIsIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("filepath.Abs(/etc/ssl/cert.pem): %v", err)
 	}
+	guardPlantedRootPath(t, planted)
 	sslDir := filepath.Dir(planted)
 	etcDir := filepath.Dir(sslDir)
 
@@ -451,6 +468,7 @@ func TestOnWindowsPlantedUnixAnchorDirNeverRunsRefreshTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("filepath.Abs(/etc/ssl/certs/planted-legacy.pem): %v", err)
 	}
+	guardPlantedRootPath(t, planted)
 	certsDir := filepath.Dir(planted)
 	sslDir := filepath.Dir(certsDir)
 	etcDir := filepath.Dir(sslDir)
