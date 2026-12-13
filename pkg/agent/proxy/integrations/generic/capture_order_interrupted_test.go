@@ -3,6 +3,7 @@ package generic
 import (
 	"context"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,7 +139,8 @@ func TestMergeByCapture_FailsClosedWhenOrderCheckInterrupted(t *testing.T) {
 				close(destCh)
 			case "order_refuses_with_nil_changed":
 				// Keep clientCh open until Order refuses for seqResp2 so
-				// placed() exercises the live !ended[o] refusal branch (GX2).
+				// placed() exercises the live refusal branch before the
+				// opposing stream ends.
 				select {
 				case <-refused:
 				case <-time.After(3 * time.Second):
@@ -211,7 +213,7 @@ func TestMergeByCapture_FailsClosedWhenOrderCheckInterrupted(t *testing.T) {
 	}
 }
 
-// TestMergeByCapture_ImmediateInterruptKeepsHealthyExchange verifies B2: when
+// TestMergeByCapture_ImmediateInterruptKeepsHealthyExchange verifies that when
 // mergeByCapture fails closed immediately after emitting req1 (on Order refusal
 // or capture loss for resp2), the interruption is delivered in-band after req1
 // so the pairer still records the earlier healthy req0|resp0 exchange and
@@ -458,5 +460,169 @@ func TestMergeByCapture_NormalStopPipelinedInFlightNoLoss(t *testing.T) {
 	}
 	if mgr.MocksLeftOut() != 0 {
 		t.Fatalf("unexpected MocksLeftOut=%d on normal stop", mgr.MocksLeftOut())
+	}
+}
+
+// TestMergeByCapture_AnswerInFlightLeftOut verifies that when capture ordering
+// is interrupted on a client head (req2) while the pairer holds an in-flight
+// request with part of its answer (req1|resp1a), the partial answer is never
+// recorded as a mock: only the earlier healthy exchange (req0|resp0) is
+// emitted, and req1|resp1a is left out and reported with
+// generic_capture_order_interrupted.
+func TestMergeByCapture_AnswerInFlightLeftOut(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{
+		"refuse_first_look",
+		"capture_loss_first_look",
+		"clean_eof_bytes_owed",
+		"dest_closed_while_waiting",
+	} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			clientCh := make(chan fakeconn.Chunk, 16)
+			destCh := make(chan fakeconn.Chunk, 16)
+			sess, mocksCh := newV2Session(t, clientCh, destCh)
+			mgr := syncMock.New(nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			core, logs := observer.New(zapcore.DebugLevel)
+			spans := &syncMock.Spans{}
+			sess.Ctx = syncMock.NewContext(ctx, mgr)
+			sess.Mgr = mgr
+			sess.Orphans = spans
+			sess.Logger = zap.New(core)
+
+			resp1aAsked := make(chan struct{})
+			waiting := make(chan struct{})
+			changed := make(chan struct{})
+			var askOnce, waitOnce sync.Once
+
+			sess.Order = func(dir fakeconn.Direction, seq uint32) (int64, bool, <-chan struct{}) {
+				if dir == fakeconn.FromClient {
+					if seq == 4 {
+						askOnce.Do(func() { close(resp1aAsked) })
+						return int64(len("req0req1")), true, nil
+					}
+					return int64(len("req0")), true, nil
+				}
+				switch seq {
+				case 1:
+					return 0, true, nil
+				case 3:
+					return int64(len("resp0")), true, nil
+				}
+				switch mode {
+				case "refuse_first_look":
+					return 0, false, nil
+				case "capture_loss_first_look":
+					sess.MarkCaptureLoss()
+					return int64(len("resp0resp1a")), true, nil
+				case "clean_eof_bytes_owed":
+					return int64(len("resp0resp1aresp1b")), true, nil
+				}
+				waitOnce.Do(func() { close(waiting) })
+				return 0, false, changed
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- dispatch(t, sess) }()
+
+			base := time.Now().Add(-5 * time.Second)
+			mkChunk := func(dir fakeconn.Direction, body string, seq uint32) fakeconn.Chunk {
+				at := base.Add(time.Duration(seq) * 100 * time.Millisecond)
+				c := fakeconn.Chunk{Dir: dir, Bytes: []byte(body), ConnSeq: seq, ReadAt: at}
+				if dir == fakeconn.FromDest {
+					c.WrittenAt = at
+				}
+				return c
+			}
+			req0 := mkChunk(fakeconn.FromClient, "req0", 1)
+			resp0 := mkChunk(fakeconn.FromDest, "resp0", 2)
+			req1 := mkChunk(fakeconn.FromClient, "req1", 3)
+			resp1a := mkChunk(fakeconn.FromDest, "resp1a", 4)
+			clientCh <- req0
+			destCh <- resp0
+			clientCh <- req1
+			destCh <- resp1a
+
+			select {
+			case <-resp1aAsked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("mergeByCapture never asked Order about resp1a")
+			}
+
+			clientCh <- mkChunk(fakeconn.FromClient, "req2", 6)
+			if mode == "dest_closed_while_waiting" {
+				select {
+				case <-waiting:
+				case <-time.After(5 * time.Second):
+					t.Fatal("mergeByCapture never waited on Order for req2")
+				}
+				_ = sess.DestStream.Close()
+			} else {
+				close(destCh)
+			}
+			close(clientCh)
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Generic RecordOutgoing returned err=%v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Generic RecordOutgoing did not return")
+			}
+			cancel()
+			close(mocksCh)
+			var got []*models.Mock
+			for m := range mocksCh {
+				got = append(got, m)
+			}
+			pairs := pairsOf(got)
+			for _, p := range pairs {
+				if strings.HasPrefix(p, "req1|") || strings.Contains(p, "req2") {
+					t.Fatalf("recorded partial or mis-paired mock %q (pairs=%v) on %s", p, pairs, mode)
+				}
+			}
+			if len(pairs) != 1 || pairs[0] != "req0|resp0" {
+				t.Fatalf("pairs = %v, want exactly [req0|resp0] on %s", pairs, mode)
+			}
+			if !sess.HasCaptureLoss() {
+				t.Fatalf("expected sess.HasCaptureLoss() == true on %s", mode)
+			}
+			if n := mgr.MocksLeftOut(); n != 1 {
+				t.Fatalf("MocksLeftOut = %d, want 1 (req1|resp1a) on %s", n, mode)
+			}
+			sawLeftOutReason := false
+			for _, entry := range logs.All() {
+				if entry.Message != supervisor.LeftOutWarnMsg && entry.Message != supervisor.LeftOutDebugMsg {
+					continue
+				}
+				var hasKind, hasReason bool
+				for _, f := range entry.Context {
+					if f.Key == "kind" && f.String == string(models.GENERIC) {
+						hasKind = true
+					}
+					if f.Key == "reason" && strings.Contains(f.String, leftOutCaptureOrderInterrupted) {
+						hasReason = true
+					}
+				}
+				if hasKind && hasReason {
+					sawLeftOutReason = true
+				}
+			}
+			if !sawLeftOutReason {
+				t.Fatalf("expected ReportLeftOut log with reason %q on %s; logs=%v", leftOutCaptureOrderInterrupted, mode, logs.All())
+			}
+			if ok, _ := spans.Overlaps(req1.ReadAt, resp1a.WrittenAt); !ok {
+				t.Fatalf("expected req1|resp1a window to overlap a left-out span on %s", mode)
+			}
+			if ok, _ := spans.Overlaps(req0.ReadAt, resp0.WrittenAt); ok {
+				t.Fatalf("healthy req0|resp0 window must not overlap a left-out span on %s", mode)
+			}
+		})
 	}
 }
