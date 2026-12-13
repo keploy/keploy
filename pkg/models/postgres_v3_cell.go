@@ -845,6 +845,9 @@ func StringNeedsDoubleQuoted(s string) bool {
 	if s == "" {
 		return false
 	}
+	if YAMLScalarNeedsQuoting(s) {
+		return true
+	}
 	switch s[0] {
 	case ' ', '\t', '\n', '\r':
 		return true

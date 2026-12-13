@@ -1255,7 +1255,15 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 			}
 			return fmt.Errorf("%w (yaml): %w", models.ErrMockEncode, err)
 		}
-		if err := encodeYAMLDoc(buf, &doc); err != nil {
+		var out any = &doc
+		if yaml.NeedsQuoting(out) {
+			q, err := yaml.EncodeQuoted(out)
+			if err != nil {
+				return fmt.Errorf("failed to quote mock yaml: %w", err)
+			}
+			out = q
+		}
+		if err := encodeYAMLDoc(buf, out); err != nil {
 			return fmt.Errorf("failed to encode mock yaml: %w", err)
 		}
 		return nil

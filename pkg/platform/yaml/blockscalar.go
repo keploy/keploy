@@ -32,10 +32,12 @@ import (
 
 // NeedsQuoting reports whether v holds a string that yaml.v3, marshaling v,
 // would write as a block scalar that does not read back
-// (models.YAMLBlockScalarUnsafe): a string, a map key, a Node scalar left to
-// choose its style, or what a MarshalYAML or MarshalText of v's returns. A
-// value yaml.v3 cannot marshal (its MarshalYAML fails or panics) is reported
-// false: marshaling it reports the failure.
+// (models.YAMLBlockScalarUnsafe), or a YAML 1.1 special key ("<<" or "=",
+// which yaml.v3 leaves plain and YAML 1.1 parsers interpret as !!merge /
+// !!value): a string, a map key, a Node scalar left to choose its style, or
+// what a MarshalYAML or MarshalText of v's returns. A value yaml.v3 cannot
+// marshal (its MarshalYAML fails or panics) is reported false: marshaling it
+// reports the failure.
 //
 // keploy/yaml, the fork go.mod replaces gopkg.in/yaml.v3 with, writes these
 // block scalars readably. This is kept: mock files keep the format they have
@@ -122,11 +124,18 @@ func restyle(n *yamlLib.Node) {
 	case yamlLib.ScalarNode:
 		single := n.Style&yamlLib.SingleQuotedStyle != 0
 		n.Style &^= yamlLib.DoubleQuotedStyle | yamlLib.SingleQuotedStyle | yamlLib.LiteralStyle | yamlLib.FoldedStyle
+		// Any !!merge "<<" scalar (whether untagged from flow encoding or
+		// tagged from re-parsing an explicit !!merge << produced by
+		// yaml.Node.Encode) is restored as a clean double-quoted !!str so
+		// the emitter writes "<<" with no !!merge or !!str tag.
+		if models.FixYAMLMergeScalarNode(n) {
+			return
+		}
 		if n.Tag != "!!str" {
 			return
 		}
 		switch {
-		case models.YAMLBlockScalarUnsafe(n.Value), isOldBool(n.Value), isBase60Float(n.Value):
+		case models.YAMLScalarNeedsQuoting(n.Value), isOldBool(n.Value), isBase60Float(n.Value):
 			n.Style |= yamlLib.DoubleQuotedStyle
 		case single && n.Style&yamlLib.TaggedStyle == 0 && isTimestamp(n.Value):
 			n.Tag = "!!timestamp"
@@ -186,13 +195,14 @@ const maxScanDepth = 512
 type scanKind uint8
 
 const (
-	scanNone          scanKind = iota // writes no string
-	scanWalk                          // by its kind: a string, or what it holds
-	scanNodePtr                       // *yaml.Node
-	scanNodeValue                     // yaml.Node
-	scanMarshaler                     // what its MarshalYAML returns
-	scanTextMarshaler                 // what its MarshalText returns
-	scanLater                         // a type met again while it is being decided: taken to write strings
+	scanNone           scanKind = iota // writes no string
+	scanWalk                           // by its kind: a string, or what it holds
+	scanNodePtr                        // *yaml.Node
+	scanNodeValue                      // yaml.Node
+	scanQuotingScanner                 // fast-path YAMLQuotingScanner (avoids double MarshalYAML)
+	scanMarshaler                      // what its MarshalYAML returns
+	scanTextMarshaler                  // what its MarshalText returns
+	scanLater                          // a type met again while it is being decided: taken to write strings
 )
 
 type typeScan struct {
@@ -203,13 +213,15 @@ type typeScan struct {
 var (
 	typeScans sync.Map // reflect.Type -> *typeScan
 
-	nodeType          = reflect.TypeOf(yamlLib.Node{})
-	nodePtrType       = reflect.TypeOf(&yamlLib.Node{})
-	timeType          = reflect.TypeOf(time.Time{})
-	timePtrType       = reflect.TypeOf(&time.Time{})
-	durationType      = reflect.TypeOf(time.Duration(0))
-	marshalerType     = reflect.TypeOf((*yamlLib.Marshaler)(nil)).Elem()
-	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	nodeType           = reflect.TypeOf(yamlLib.Node{})
+	nodePtrType        = reflect.TypeOf(&yamlLib.Node{})
+	timeType           = reflect.TypeOf(time.Time{})
+	timePtrType        = reflect.TypeOf(&time.Time{})
+	durationType       = reflect.TypeOf(time.Duration(0))
+	marshalerType      = reflect.TypeOf((*yamlLib.Marshaler)(nil)).Elem()
+	textMarshalerType  = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	quotingScannerType = reflect.TypeOf((*models.YAMLQuotingScanner)(nil)).Elem()
+	directStructType   = reflect.TypeOf((*models.YAMLQuotingDirectStruct)(nil)).Elem()
 )
 
 func scanOf(t reflect.Type) *typeScan {
@@ -241,10 +253,15 @@ func buildScan(t reflect.Type, visiting map[reflect.Type]bool) *typeScan {
 	if t.Kind() == reflect.Interface {
 		return &typeScan{kind: scanWalk} // its dynamic value decides
 	}
-	if t.Implements(marshalerType) {
+	if t.Implements(quotingScannerType) {
+		return &typeScan{kind: scanQuotingScanner}
+	}
+	directStruct := (t.Kind() == reflect.Struct && t.Implements(directStructType)) ||
+		(t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct && t.Elem().Implements(directStructType))
+	if !directStruct && t.Implements(marshalerType) {
 		return &typeScan{kind: scanMarshaler}
 	}
-	if t.Implements(textMarshalerType) {
+	if !directStruct && t.Implements(textMarshalerType) {
 		return &typeScan{kind: scanTextMarshaler}
 	}
 	visiting[t] = true
@@ -313,6 +330,17 @@ func scanValue(v reflect.Value, depth int) bool {
 		}
 		n := v.Interface().(yamlLib.Node)
 		return nodeNeedsQuoting(&n, depth)
+	case scanQuotingScanner:
+		var scanner models.YAMLQuotingScanner
+		if v.Kind() != reflect.Pointer && v.CanAddr() && v.Addr().CanInterface() {
+			scanner, _ = v.Addr().Interface().(models.YAMLQuotingScanner)
+		} else if v.CanInterface() {
+			scanner, _ = v.Interface().(models.YAMLQuotingScanner)
+		}
+		if scanner == nil {
+			return false
+		}
+		return scanner.YAMLNeedsQuoting()
 	case scanMarshaler:
 		if !v.CanInterface() {
 			return false
@@ -327,11 +355,11 @@ func scanValue(v reflect.Value, depth int) bool {
 			return false
 		}
 		text, err := v.Interface().(encoding.TextMarshaler).MarshalText()
-		return err == nil && models.YAMLBlockScalarUnsafe(string(text))
+		return err == nil && models.YAMLScalarNeedsQuoting(string(text))
 	}
 	switch v.Kind() {
 	case reflect.String:
-		return models.YAMLBlockScalarUnsafe(v.String())
+		return models.YAMLScalarNeedsQuoting(v.String())
 	case reflect.Ptr, reflect.Interface:
 		return scanValue(v.Elem(), depth+1)
 	case reflect.Struct:
@@ -365,7 +393,7 @@ func nodeNeedsQuoting(n *yamlLib.Node, depth int) bool {
 	}
 	switch n.Kind {
 	case yamlLib.ScalarNode:
-		return n.Style&(yamlLib.DoubleQuotedStyle|yamlLib.SingleQuotedStyle) == 0 && models.YAMLBlockScalarUnsafe(n.Value)
+		return models.YAMLNodeScalarNeedsQuoting(n)
 	case yamlLib.AliasNode:
 		return false
 	}

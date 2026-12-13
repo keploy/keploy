@@ -131,13 +131,11 @@ func (db *Db[T]) Read(ctx context.Context, testSetID string) (T, error) {
 		db.logger.Debug("Config file not found, using default config", zap.String("testSet", testSetID), zap.String("filePath", filePath), zap.Error(err))
 		config = newValue[T]()
 	} else {
+		configFile := filepath.Join(filePath, "config."+detected.FileExtension())
 		err := yaml.UnmarshalGeneric(detected, data, &config)
 		if err != nil {
-			utils.LogError(db.logger, err, "failed to unmarshal test-set config file", zap.String("testSet", testSetID))
-			// Don't return early - continue with secret loading even if config is malformed.
-			// Use a fresh default value so secret hydration still has somewhere to land.
-			config = newValue[T]()
-			db.logger.Debug("Using default config due to unmarshal error, continuing with secret loading", zap.String("testSet", testSetID))
+			utils.LogError(db.logger, err, "failed to unmarshal test-set config file", zap.String("testSet", testSetID), zap.String("filePath", configFile))
+			return newValue[T](), fmt.Errorf("failed to parse test-set %q config file %s: %w", testSetID, configFile, err)
 		}
 	}
 
@@ -193,17 +191,12 @@ func (db *Db[T]) warnIfDroppingFields(ctx context.Context, testSetID string, inc
 	// It also read through the normal path, which LOGS AN ERROR for a
 	// malformed config.yaml: a write that succeeds and repairs the file
 	// should not emit an error on the way.
-	// ReadForUpdate, NOT Read. Two reasons, and the first is the bug:
+	// ReadForUpdate, NOT Read:
 	//
-	//   - Read swallows an unmarshal error and hands back the zero value,
-	//     so the guard compared the incoming config against an empty one,
-	//     found nothing dropped, and stayed silent — in exactly the case
-	//     it exists for.
-	//   - Read also LOGS AN ERROR for a malformed config.yaml, and a
-	//     write that succeeds and repairs the file should not emit one on
-	//     the way. ReadForUpdate returns its complaint instead of logging
-	//     it, so this needs no silenced copy of the Db; an earlier version
-	//     made one, and it was dead the moment this stopped calling Read.
+	//   - Read logs an error for a malformed config.yaml, and a write that
+	//     succeeds and repairs the file should not emit an error line on the
+	//     way. ReadForUpdate returns its complaint instead of logging it, so
+	//     this needs no silenced copy of the Db.
 	existing, err := db.ReadForUpdate(context.WithoutCancel(ctx), testSetID)
 	if err != nil {
 		// THE GUARD SAYING NOTHING IS NOT THE GUARD SAYING "NOTHING WAS

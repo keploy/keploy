@@ -109,6 +109,26 @@ func DocToJSON(doc *NetworkTrafficDoc) (*NetworkTrafficDocJSON, error) {
 	}, nil
 }
 
+// prepareYAMLValue returns a yaml.Node built via EncodeQuoted when v holds any
+// scalar that yaml.v3 would emit without round-tripping (unsafe block scalars,
+// "<<" merge keys, or "=" value keys), and returns v unchanged otherwise.
+func prepareYAMLValue(v any) (any, error) {
+	if NeedsQuoting(v) {
+		return EncodeQuoted(v)
+	}
+	return v, nil
+}
+
+// marshalYAMLSafe marshals v as YAML, routing through EncodeQuoted when v holds
+// any scalar that yaml.v3 would emit without round-tripping.
+func marshalYAMLSafe(v any) ([]byte, error) {
+	v, err := prepareYAMLValue(v)
+	if err != nil {
+		return nil, err
+	}
+	return yamlLib.Marshal(v)
+}
+
 // MarshalDoc serializes a NetworkTrafficDoc to bytes in the specified format.
 // For YAML, it marshals the doc directly (using yaml.Node for Spec).
 // For JSON, it converts yaml.Node Spec to json.RawMessage via a round-trip.
@@ -121,7 +141,7 @@ func MarshalDoc(format Format, doc *NetworkTrafficDoc) ([]byte, error) {
 		}
 		return json.Marshal(jsonDoc)
 	default:
-		return yamlLib.Marshal(doc)
+		return marshalYAMLSafe(doc)
 	}
 }
 
@@ -135,7 +155,7 @@ func MarshalDocIndent(format Format, doc *NetworkTrafficDoc) ([]byte, error) {
 		}
 		return json.MarshalIndent(jsonDoc, "", "  ")
 	default:
-		return yamlLib.Marshal(doc)
+		return marshalYAMLSafe(doc)
 	}
 }
 
@@ -185,7 +205,7 @@ func jsonDocToYamlDoc(jsonDoc *NetworkTrafficDocJSON) (*NetworkTrafficDoc, error
 		if err := json.Unmarshal(jsonDoc.Spec, &specData); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal JSON spec: %w", err)
 		}
-		if err := doc.Spec.Encode(specData); err != nil {
+		if err := EncodeNode(&doc.Spec, specData); err != nil {
 			return nil, fmt.Errorf("failed to encode spec into yaml.Node: %w", err)
 		}
 	}
@@ -209,8 +229,12 @@ func EncodeDocTo(w io.Writer, format Format, doc *NetworkTrafficDoc) error {
 		// json.Encoder.Encode appends a trailing '\n', which is NDJSON-compatible.
 		return json.NewEncoder(w).Encode(jsonDoc)
 	default:
+		v, err := prepareYAMLValue(doc)
+		if err != nil {
+			return err
+		}
 		enc := yamlLib.NewEncoder(w)
-		if err := enc.Encode(doc); err != nil {
+		if err := enc.Encode(v); err != nil {
 			_ = enc.Close()
 			return err
 		}
@@ -224,7 +248,7 @@ func MarshalGeneric(format Format, v any) ([]byte, error) {
 	case FormatJSON:
 		return json.MarshalIndent(v, "", "  ")
 	default:
-		return yamlLib.Marshal(v)
+		return marshalYAMLSafe(v)
 	}
 }
 

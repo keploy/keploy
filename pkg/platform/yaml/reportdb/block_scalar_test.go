@@ -45,3 +45,52 @@ func TestGetReportReadsBackBodiesStartingWithABreakSpaceOrTab(t *testing.T) {
 		})
 	}
 }
+
+// TestGetReportReadsBackMergeKeyParamsAndBodies verifies that a report whose
+// request carries a query parameter or header named "<<" (or body "<<") writes
+// valid YAML without plain/!!merge << and reads back cleanly via GetReport.
+func TestGetReportReadsBackMergeKeyParamsAndBodies(t *testing.T) {
+	rep := &models.TestReport{
+		Version: "api.keploy.io/v1beta1",
+		Status:  "PASSED",
+		Total:   1,
+		Success: 1,
+		TestSet: "test-set-0",
+		Tests: []models.TestResult{{
+			Kind:       models.HTTP,
+			Name:       "test-set-0",
+			Status:     models.TestStatusPassed,
+			TestCaseID: "merge-key-1",
+			Req: models.HTTPReq{
+				Method:    "POST",
+				URL:       "http://localhost:8080/x?%3C%3C=v",
+				URLParams: map[string]string{"<<": "v", "q": "<<"},
+				Header:    map[string]string{"<<": "hdr", "X-V": "<<"},
+				Body:      "<<",
+			},
+			Res: models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"X-V": "<<"},
+				Body:       "<<",
+			},
+		}},
+	}
+	dir := t.TempDir()
+	db := New(zap.NewNop(), dir)
+	if err := db.InsertReport(context.Background(), "test-run-0", "test-set-0", rep); err != nil {
+		t.Fatalf("InsertReport: %v", err)
+	}
+	got, err := db.GetReport(context.Background(), "test-run-0", "test-set-0")
+	if err != nil {
+		t.Fatalf("GetReport failed on report with << key/value: %v", err)
+	}
+	if len(got.Tests) != 1 {
+		t.Fatalf("got %d tests, want 1", len(got.Tests))
+	}
+	if got.Tests[0].Req.URLParams["<<"] != "v" || got.Tests[0].Req.URLParams["q"] != "<<" {
+		t.Fatalf("URLParams did not round-trip: %#v", got.Tests[0].Req.URLParams)
+	}
+	if got.Tests[0].Req.Header["<<"] != "hdr" || got.Tests[0].Req.Body != "<<" || got.Tests[0].Res.Body != "<<" {
+		t.Fatalf("headers/bodies did not round-trip: req=%+v res=%+v", got.Tests[0].Req, got.Tests[0].Res)
+	}
+}

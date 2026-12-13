@@ -2259,8 +2259,12 @@ func (m *mockService) testClientCases(ctx context.Context, name string, mapping 
 	all := m.learning()
 	tcs, err := m.testDB.GetTestCases(ctx, name)
 	if err != nil {
-		m.logger.Warn("keploy cannot read the requests the recording's tests sent: a value a test sent is read from no request of it", zap.String("mock-set", name), zap.Error(err))
-		return nil
+		var partialLoad *models.PartialTestCasesLoadError
+		if !errors.As(err, &partialLoad) || len(tcs) == 0 {
+			m.logger.Warn("keploy cannot read the requests the recording's tests sent: a value a test sent is read from no request of it", zap.String("mock-set", name), zap.Error(err))
+			return nil
+		}
+		m.logger.Warn("some recorded test cases failed to decode; binding variables from the remaining valid test cases", zap.String("mock-set", name), zap.Error(err))
 	}
 	cases, unbound := clientCases(mapping, tcs, all)
 	if len(unbound) > 0 {

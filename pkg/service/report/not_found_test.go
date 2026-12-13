@@ -81,3 +81,40 @@ func TestReports_SayASelectedTestCaseWasNotFound(t *testing.T) {
 		t.Errorf("JUnit renders a test case that was run as not run: %+v", m)
 	}
 }
+
+func TestReports_SayATestCaseFailedToDecode(t *testing.T) {
+	r := New(zap.NewNop(), &config.Config{DisableANSI: true}, nil, nil)
+	tc := models.TestResult{
+		Name: "set-a", TestCaseID: "test-bad", Status: models.TestStatusFailed,
+		Result: models.Result{StatusCode: models.IntResult{Normal: true}, HeadersResult: []models.HeaderResult{}, BodyResult: []models.BodyResult{}},
+		FailureInfo: models.FailureInfo{
+			Risk:        models.High,
+			Category:    []models.FailureCategory{models.TestCaseDecodeError},
+			DecodeError: `test case test-bad (/keploy/set-a/tests/test-bad.yaml) in set-a failed to decode: yaml: unmarshal errors: line 10: mapping key "Accept-Encoding" already defined at line 9`,
+		},
+	}
+
+	var compact, full strings.Builder
+	if err := r.renderSingleFailedTest(context.Background(), &compact, tc); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.renderSingleFullBodyFailedTest(context.Background(), &full, tc); err != nil {
+		t.Fatal(err)
+	}
+	f := buildFailure(tc)
+	if f.Message != "test case file failed to decode, not run [HIGH-RISK]" {
+		t.Errorf("JUnit message %q", f.Message)
+	}
+	for format, out := range map[string]string{"keploy report": compact.String(), "--full": full.String(), "junit": f.Text} {
+		if !strings.Contains(out, "not run: "+tc.FailureInfo.DecodeError) {
+			t.Errorf("%s does not include decode error:\n%s", format, out)
+		}
+	}
+	data, err := json.Marshal(buildTestVerdict("run", "set-a", tc, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"status":"FAILED","failure_categories":["TEST_CASE_DECODE_ERROR"]`) {
+		t.Errorf("--format json does not file decode error category: %s", data)
+	}
+}

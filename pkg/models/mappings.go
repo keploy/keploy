@@ -750,6 +750,12 @@ type stringSliceTestFormat struct {
 	Mocks []string `json:"mocks" yaml:"mocks"`
 }
 
+// YAMLQuotingDirectStruct tells the YAML quoting scanner that MappedTestCase's
+// MarshalYAML writes only its own struct fields (renaming Mocks to mock_entries)
+// without synthesizing new string scalars, avoiding a duplicate slice copy per
+// test entry during NeedsQuoting scans.
+func (tc MappedTestCase) YAMLQuotingDirectStruct() {}
+
 func (tc MappedTestCase) MarshalYAML() (interface{}, error) {
 	return writtenTestFormat{persistedTestFormat: tc.persistedFormat(), At: tc.At, End: tc.End, Real: tc.Real, Given: tc.Given, Variables: tc.Variables, Key: tc.Key, Seed: tc.Seed}, nil
 }

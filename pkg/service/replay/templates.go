@@ -720,7 +720,7 @@ func mustPassDeletions(results []models.TestResult) (deletable, refused []string
 		if res.Status != models.TestStatusFailed {
 			continue
 		}
-		if refusedUnsent(res) || notFoundUnsent(res) {
+		if refusedUnsent(res) || notFoundUnsent(res) || loadFailedUnsent(res) {
 			refused = append(refused, res.TestCaseID)
 			continue
 		}

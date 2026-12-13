@@ -2,6 +2,7 @@ package mock
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"sort"
 	"strings"
@@ -372,8 +373,12 @@ func (m *mockService) recordedCases(ctx context.Context, name string) map[string
 	}
 	tcs, err := m.testDB.GetTestCases(ctx, name)
 	if err != nil {
-		m.logger.Debug("could not read the recorded cases", zap.Error(err))
-		return nil
+		var partialLoad *models.PartialTestCasesLoadError
+		if !errors.As(err, &partialLoad) || len(tcs) == 0 {
+			m.logger.Debug("could not read the recorded cases", zap.Error(err))
+			return nil
+		}
+		m.logger.Warn("some recorded test cases failed to decode; continuing with the remaining valid test cases", zap.String("mock-set", name), zap.Error(err))
 	}
 	byName := make(map[string]*models.TestCase, len(tcs))
 	for _, tc := range tcs {

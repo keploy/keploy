@@ -682,3 +682,67 @@ func AgentRunUnfinished(ctx context.Context, err error) error {
 	}
 	return &AgentRunUnfinishedError{Err: err}
 }
+
+// TestCaseLoadFailure records a single test case file that failed to unmarshal
+// or decode while loading a test set.
+type TestCaseLoadFailure struct {
+	Name string
+	Path string
+	Err  error
+}
+
+// PartialTestCasesLoadError is returned by TestDB.GetTestCases alongside every
+// test case that DID decode when one or more test case files in the set failed
+// to unmarshal or decode.
+//
+// Returning both the loaded test cases and this typed error lets callers that
+// can run the valid test cases (such as replay) proceed without hiding the rest
+// of the set while still reporting every undecodable file loudly and failing
+// the test set (never silent). Callers that require the complete set (such as
+// templatize or normalize) fail closed on the returned error.
+type PartialTestCasesLoadError struct {
+	TestSetID string
+	Failed    []TestCaseLoadFailure
+}
+
+const maxLoadFailuresInError = 10
+
+func (e *PartialTestCasesLoadError) Error() string {
+	if e == nil || len(e.Failed) == 0 {
+		return "failed to decode test cases"
+	}
+	limit := len(e.Failed)
+	if limit > maxLoadFailuresInError {
+		limit = maxLoadFailuresInError
+	}
+	parts := make([]string, 0, limit+1)
+	for _, f := range e.Failed[:limit] {
+		if f.Path != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s): %v", f.Name, f.Path, f.Err))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s: %v", f.Name, f.Err))
+		}
+	}
+	if len(e.Failed) > maxLoadFailuresInError {
+		parts = append(parts, fmt.Sprintf("... and %d more", len(e.Failed)-maxLoadFailuresInError))
+	}
+	if e.TestSetID != "" {
+		return fmt.Sprintf("failed to decode %d test case file(s) in %s: %s", len(e.Failed), e.TestSetID, strings.Join(parts, "; "))
+	}
+	return fmt.Sprintf("failed to decode %d test case file(s): %s", len(e.Failed), strings.Join(parts, "; "))
+}
+
+// Unwrap returns every per-file decode error so errors.Is and errors.As can
+// inspect the underlying causes.
+func (e *PartialTestCasesLoadError) Unwrap() []error {
+	if e == nil || len(e.Failed) == 0 {
+		return nil
+	}
+	errs := make([]error, 0, len(e.Failed))
+	for _, f := range e.Failed {
+		if f.Err != nil {
+			errs = append(errs, f.Err)
+		}
+	}
+	return errs
+}

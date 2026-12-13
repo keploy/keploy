@@ -713,7 +713,7 @@ func (rw *mockFileRewriter) write(mock *models.Mock) error {
 	if err != nil {
 		return err
 	}
-	data, err := yamlLib.Marshal(&mockYaml)
+	data, err := yaml.MarshalDoc(yaml.FormatYAML, mockYaml)
 	if err != nil {
 		return err
 	}

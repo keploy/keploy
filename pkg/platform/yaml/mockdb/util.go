@@ -2256,6 +2256,9 @@ func sanitizeYAMLStringNodes(node *yamlLib.Node) {
 			sanitizeYAMLStringNodes(child)
 		}
 	case yamlLib.ScalarNode:
+		if models.FixYAMLMergeScalarNode(node) {
+			return
+		}
 		// Only intervene on plain or auto-styled string scalars.
 		// Anything with an explicit non-string tag (!!binary, !!int,
 		// !!timestamp, etc.) is the encoder's decision and not a

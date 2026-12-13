@@ -4,6 +4,7 @@ import (
 	context "context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"time"
@@ -169,7 +170,11 @@ func (t *Tools) NormalizeTestCases(ctx context.Context, testRun string, testSetI
 	// the set then has no template values, as the replay reads it.
 	var tmpl, secret map[string]interface{}
 	if t.testSetConf != nil {
-		if conf, err := t.testSetConf.Read(ctx, testSetID); err == nil && conf != nil {
+		conf, err := t.testSetConf.Read(ctx, testSetID)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("failed to read test set config: %w", err)
+		}
+		if conf != nil {
 			tmpl, secret = conf.Template, conf.Secret
 		}
 	}

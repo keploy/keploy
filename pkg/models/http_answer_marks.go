@@ -41,6 +41,10 @@ type HTTPAnswerWrite struct {
 	TS     time.Time `json:"ts" yaml:"ts"`
 }
 
+// YAMLNeedsQuoting reports false because HTTPAnswerWrite marshals only an
+// integer offset and an RFC3339Nano timestamp string.
+func (w HTTPAnswerWrite) YAMLNeedsQuoting() bool { return false }
+
 // MarshalYAML writes a write on one line: a long stream keeps one per write.
 func (w HTTPAnswerWrite) MarshalYAML() (interface{}, error) {
 	node := &yamlLib.Node{Kind: yamlLib.MappingNode, Tag: "!!map", Style: yamlLib.FlowStyle}

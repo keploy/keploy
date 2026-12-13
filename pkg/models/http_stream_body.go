@@ -82,6 +82,28 @@ func (c HTTPStreamChunk) ValueByKey(key string) (string, bool) {
 //
 // MarshalYAML and UnmarshalYAML implement this two-mode logic.
 
+// YAMLNeedsQuoting reports whether marshaling h directly (via HTTPResp.MarshalYAML)
+// would emit any unquoted scalar that requires outer EncodeQuoted quoting.
+// Body and StreamBody are already double-quoted inside MarshalYAML via
+// YAMLScalarNeedsQuoting, and BodyRaw is base64, so scanning only the plain
+// string fields avoids invoking MarshalYAML twice on every report/test write.
+func (h HTTPResp) YAMLNeedsQuoting() bool {
+	if YAMLScalarNeedsQuoting(h.StatusMessage) || YAMLScalarNeedsQuoting(h.Binary) {
+		return true
+	}
+	for k, v := range h.Header {
+		if YAMLScalarNeedsQuoting(k) || YAMLScalarNeedsQuoting(v) {
+			return true
+		}
+	}
+	for k := range h.HeaderLineLengths {
+		if YAMLScalarNeedsQuoting(k) {
+			return true
+		}
+	}
+	return false
+}
+
 // MarshalYAML serializes an HTTPResp to YAML.
 // If the response has streaming chunks (StreamBody), the body field is written
 // as a YAML sequence of chunks. Otherwise, it is written as a plain scalar string.
@@ -112,9 +134,10 @@ func (h HTTPResp) MarshalYAML() (interface{}, error) {
 			if body == "" && len(h.StreamBody) > 0 {
 				body = streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
 			}
-			if YAMLBlockScalarUnsafe(body) {
-				// Node.Encode writes it as a block scalar and parses that
-				// back, which fails (YAMLBlockScalarUnsafe): the mock was lost.
+			if YAMLScalarNeedsQuoting(body) {
+				// Node.Encode writes an unsafe block scalar unparseably and
+				// writes "<<" as !!merge <<; emit a double-quoted string node
+				// directly so it round-trips cleanly.
 				bodyNode = &yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: body, Style: yamlLib.DoubleQuotedStyle}
 			} else if err := bodyNode.Encode(body); err != nil {
 				return nil, err
@@ -853,8 +876,8 @@ func stringNode(value string) *yamlLib.Node {
 		Tag:   "!!str",
 		Value: value,
 	}
-	if YAMLBlockScalarUnsafe(value) {
-		n.Style = yamlLib.DoubleQuotedStyle // not a block scalar that reads back as another string
+	if YAMLScalarNeedsQuoting(value) {
+		n.Style = yamlLib.DoubleQuotedStyle // not a block scalar or !!merge that fails round-trip
 	}
 	return n
 }

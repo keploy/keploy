@@ -54,24 +54,49 @@ func TestReadInjectsSecretsWithoutConfigForBaseTestSet(t *testing.T) {
 	require.Empty(t, cfg.Metadata)
 }
 
-func TestReadUsesZeroExtendedTypeOnMalformedConfig(t *testing.T) {
+func TestReadReturnsErrorOnMalformedConfig(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
-	testSetID := "test-set-1"
-	testSetDir := filepath.Join(root, testSetID)
-	require.NoError(t, os.MkdirAll(testSetDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(testSetDir, "config.yaml"), []byte("template: [\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(testSetDir, "secret.yaml"), []byte("token: abc123\n"), 0o644))
+	cases := []struct {
+		name     string
+		content  string
+		wantText string
+	}{
+		{
+			name:     "syntax error",
+			content:  "template: [\n",
+			wantText: "line 1",
+		},
+		{
+			name: "duplicate mapping key",
+			content: strings.Join([]string{
+				"template:",
+				"  cid: \"\"",
+				"  cid: \"\"",
+			}, "\n") + "\n",
+			wantText: "line 3",
+		},
+	}
 
-	db := New[*extendedTestSet](zap.NewNop(), root)
-	cfg, err := db.Read(context.Background(), testSetID)
-	require.NoError(t, err)
-	require.NotNil(t, cfg)
-	require.Equal(t, map[string]interface{}{"token": "abc123"}, cfg.Secret)
-	require.Nil(t, cfg.Registry)
-	require.Empty(t, cfg.Template)
-	require.Empty(t, cfg.Metadata)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			testSetID := "test-set-1"
+			testSetDir := filepath.Join(root, testSetID)
+			require.NoError(t, os.MkdirAll(testSetDir, 0o755))
+			cfgPath := filepath.Join(testSetDir, "config.yaml")
+			require.NoError(t, os.WriteFile(cfgPath, []byte(tc.content), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(testSetDir, "secret.yaml"), []byte("token: abc123\n"), 0o644))
+
+			db := New[*extendedTestSet](zap.NewNop(), root)
+			cfg, err := db.Read(context.Background(), testSetID)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), cfgPath)
+			require.Contains(t, err.Error(), tc.wantText)
+			require.NotNil(t, cfg)
+		})
+	}
 }
 
 func TestReadSampleConfigCompatibilityForExtendedTestSet(t *testing.T) {

@@ -329,23 +329,32 @@ func (ts *TestYaml) GetTestCase(ctx context.Context, testSetID string, testCaseN
 	if len(data) == 0 {
 		return nil, fmt.Errorf("test case %q is empty", testCaseName)
 	}
+	filePath := filepath.Join(testPath, testCaseName+"."+detected.FileExtension())
 	// JSON file → decode directly from json.RawMessage spec; no yaml.Node
 	// bridge on the hot path.
 	if detected == yaml.FormatJSON {
 		var jd yaml.NetworkTrafficDocJSON
 		if err := json.Unmarshal(data, &jd); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal json test case %q: %w", testCaseName, err)
+			return nil, fmt.Errorf("failed to unmarshal json test case %q (%s): %w", testCaseName, filePath, err)
 		}
-		return DecodeJSON(&jd, ts.logger)
+		tc, err := DecodeJSON(&jd, ts.logger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode json test case %q (%s): %w", testCaseName, filePath, err)
+		}
+		return tc, nil
 	}
 	doc, err := yaml.UnmarshalDoc(detected, data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal test case %q: %w", testCaseName, err)
+		return nil, fmt.Errorf("failed to unmarshal test case %q (%s): %w", testCaseName, filePath, err)
 	}
 	if doc == nil {
-		return nil, fmt.Errorf("test case %q is nil after unmarshal", testCaseName)
+		return nil, fmt.Errorf("test case %q (%s) is nil after unmarshal", testCaseName, filePath)
 	}
-	return Decode(doc, ts.logger)
+	tc, err := Decode(doc, ts.logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode test case %q (%s): %w", testCaseName, filePath, err)
+	}
+	return tc, nil
 }
 
 // testCaseFileRef names one test case file of a test set: its name without
@@ -584,8 +593,10 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 	if !ok {
 		return nil, nil
 	}
+	var failed []models.TestCaseLoadFailure
 	for _, ref := range refs {
 		name, fileFormat := ref.name, ref.format
+		filePath := filepath.Join(TestPath, name+"."+fileFormat.FileExtension())
 
 		data, err := yaml.ReadRecordingFileF(ctx, ts.logger, ts.TcsPath, TestPath, name, fileFormat)
 		if err != nil {
@@ -594,7 +605,10 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 		}
 
 		if len(data) == 0 {
-			ts.logger.Debug("skipping empty testcase", zap.String("testcase name", name))
+			// Preserve TestCaseFiles/GetTestCases parity for 0-byte files
+			// (pinned by TestTestCaseFiles_AreTheFilesGetTestCasesReads), while
+			// logging at Warn so an empty/truncated file is never silent.
+			ts.logger.Warn("skipping empty testcase", zap.String("testcase name", name), zap.String("path", filePath))
 			continue
 		}
 
@@ -603,13 +617,15 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 		if fileFormat == yaml.FormatJSON {
 			var jd yaml.NetworkTrafficDocJSON
 			if err := json.Unmarshal(data, &jd); err != nil {
-				utils.LogError(ts.logger, err, "failed to unmarshal json testcase data", zap.String("testcase name", name))
-				return nil, err
+				utils.LogError(ts.logger, err, "failed to unmarshal json testcase data", zap.String("testcase name", name), zap.String("path", filePath))
+				failed = append(failed, models.TestCaseLoadFailure{Name: name, Path: filePath, Err: err})
+				continue
 			}
 			tc, err := DecodeJSON(&jd, ts.logger)
 			if err != nil {
-				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name))
-				return nil, err
+				utils.LogError(ts.logger, err, "failed to decode json testcase", zap.String("testcase name", name), zap.String("path", filePath))
+				failed = append(failed, models.TestCaseLoadFailure{Name: name, Path: filePath, Err: err})
+				continue
 			}
 			tcs = append(tcs, tc)
 			continue
@@ -617,19 +633,23 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 
 		testCase, err := yaml.UnmarshalDoc(fileFormat, data)
 		if err != nil {
-			utils.LogError(ts.logger, err, "failed to unmarshal testcase data")
-			return nil, err
+			utils.LogError(ts.logger, err, "failed to unmarshal testcase data", zap.String("testcase name", name), zap.String("path", filePath))
+			failed = append(failed, models.TestCaseLoadFailure{Name: name, Path: filePath, Err: err})
+			continue
 		}
 
 		if testCase == nil {
-			ts.logger.Debug("skipping invalid testcase document", zap.String("testcase name", name))
+			nilErr := fmt.Errorf("empty or nil YAML document in %s", filePath)
+			utils.LogError(ts.logger, nilErr, "failed to load invalid testcase document", zap.String("testcase name", name), zap.String("path", filePath))
+			failed = append(failed, models.TestCaseLoadFailure{Name: name, Path: filePath, Err: nilErr})
 			continue
 		}
 
 		tc, err := Decode(testCase, ts.logger)
 		if err != nil {
-			utils.LogError(ts.logger, err, "failed to decode the testcase")
-			return nil, err
+			utils.LogError(ts.logger, err, "failed to decode the testcase", zap.String("testcase name", name), zap.String("path", filePath))
+			failed = append(failed, models.TestCaseLoadFailure{Name: name, Path: filePath, Err: err})
+			continue
 		}
 		tcs = append(tcs, tc)
 	}
@@ -672,6 +692,29 @@ func (ts *TestYaml) GetTestCases(ctx context.Context, testSetID string) ([]*mode
 		numJ := extractTestNumber(tcs[j].Name)
 		return numI < numJ
 	})
+
+	if len(failed) > 0 {
+		sort.SliceStable(failed, func(i, j int) bool {
+			if ni, nj := extractTestNumber(failed[i].Name), extractTestNumber(failed[j].Name); ni != nj {
+				return ni < nj
+			}
+			return failed[i].Name < failed[j].Name
+		})
+		names := make([]string, len(failed))
+		for i, f := range failed {
+			names[i] = f.Name
+		}
+		partialErr := &models.PartialTestCasesLoadError{
+			TestSetID: testSetID,
+			Failed:    failed,
+		}
+		utils.LogError(ts.logger, partialErr, "some test case files could not be decoded and were skipped",
+			zap.String("testSet", testSetID),
+			zap.Int("loaded", len(tcs)),
+			zap.Int("failed", len(failed)),
+			zap.Strings("failedTestCases", names))
+		return tcs, partialErr
+	}
 
 	return tcs, nil
 }
@@ -926,9 +969,17 @@ func (ts *TestYaml) writeEncoded(writer *bufio.Writer, enc encodedTestCase) erro
 			return fmt.Errorf("failed to encode testcase json: %w", err)
 		}
 	default:
+		var toEncode any = enc.yaml
+		if yaml.NeedsQuoting(enc.yaml) {
+			q, err := yaml.EncodeQuoted(enc.yaml)
+			if err != nil {
+				return fmt.Errorf("failed to quote testcase yaml: %w", err)
+			}
+			toEncode = q
+		}
 		encoder := yamlLib.NewEncoder(writer)
 		encoder.SetIndent(2)
-		if err := encoder.Encode(&enc.yaml); err != nil {
+		if err := encoder.Encode(toEncode); err != nil {
 			return fmt.Errorf("failed to encode testcase yaml: %w", err)
 		}
 		if err := encoder.Close(); err != nil {

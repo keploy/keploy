@@ -38,6 +38,10 @@ const (
 // identically without yaml.v3 decoding !!binary into non-UTF-8 Go strings.
 type BinaryBytes []byte
 
+// YAMLNeedsQuoting reports false because BinaryBytes marshals as standard
+// base64 (never "<<", "=", or a multiline block scalar).
+func (b BinaryBytes) YAMLNeedsQuoting() bool { return false }
+
 // MarshalYAML emits BinaryBytes as a standard base64 string scalar.
 func (b BinaryBytes) MarshalYAML() (interface{}, error) {
 	if len(b) == 0 {
@@ -170,6 +174,12 @@ type HTTPSchema struct {
 // at record. A body already held as frames (read back from them: StreamBody)
 // stays frames, never rewritten as the bytes they read back as, and replay
 // refuses its fault (faultHead).
+// YAMLQuotingDirectStruct tells the YAML quoting scanner that HTTPSchema's
+// MarshalYAML writes only its own struct fields without synthesizing new
+// string scalars, so its fields can be scanned directly without invoking
+// MarshalYAML twice.
+func (s HTTPSchema) YAMLQuotingDirectStruct() {}
+
 func (s HTTPSchema) MarshalYAML() (interface{}, error) {
 	type plain HTTPSchema // no MarshalYAML of its own: s's fields as tagged
 	if s.Fault != nil && s.Fault.SendsHead() {

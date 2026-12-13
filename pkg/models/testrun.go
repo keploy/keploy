@@ -447,6 +447,12 @@ type FailureInfo struct {
 	// case <name> not found in <set>"). It has no request and no answer, and
 	// is filed under TEST_CASE_NOT_FOUND.
 	NotFound string `json:"not_found,omitempty" yaml:"not_found,omitempty"`
+	// DecodeError says why a FAILED test was never run: its file on disk could
+	// not be unmarshaled or decoded when the test set loaded. The remaining
+	// valid test cases of the set still ran, while this one failed unsent
+	// under TEST_CASE_DECODE_ERROR so a single bad file never hides the rest
+	// and never goes silent.
+	DecodeError string `json:"decode_error,omitempty" yaml:"decode_error,omitempty"`
 }
 
 // MappingStaleRemedy is what to do about a test whose recorded mapping
@@ -1487,6 +1493,11 @@ const (
 	// test set holds none of that name: it failed unsent, and
 	// FailureInfo.NotFound says which.
 	TestCaseNotFound FailureCategory = "TEST_CASE_NOT_FOUND"
+	// TestCaseDecodeError means the test case file on disk could not be
+	// unmarshaled or decoded when its test set loaded: it failed unsent while
+	// the set's other valid test cases still ran, and FailureInfo.DecodeError
+	// says which file and why.
+	TestCaseDecodeError FailureCategory = "TEST_CASE_DECODE_ERROR"
 )
 
 // RejectionReason classifies why a test case was marked unreplayable during autoreplay.

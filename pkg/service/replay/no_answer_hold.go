@@ -228,11 +228,14 @@ func (r *Replayer) holdNoAnswerAndFailedMocks(
 // verdicts before BeforeTestResult can rescue or quarantine a row) and
 // postHook (the rows after BeforeTestResult, catching any test a hook failed
 // or left without a verdict). Rows with FailureInfo.NotFound != "" name tests
-// not on disk (no recorded window or mocks to hold) and are counted as
-// accounted without being added to out. Returns out (excluding noAnswerTests),
+// not on disk (no recorded window or mocks to hold), and rows with
+// FailureInfo.DecodeError != "" name undecodable files that have no recorded
+// window to hold (pruning for any set with load failures is refused upfront by
+// shouldPrune via test_case_undecodable); both are counted as accounted without
+// being added to out. Returns out (excluding noAnswerTests),
 // the total identifiable/accounted count, and whether any failure is
-// unaccounted (an unnamed non-NotFound row with empty TestCaseID, or
-// (failure+obsolete) exceeding the accounted count).
+// unaccounted (an unnamed non-NotFound/non-DecodeError row with empty TestCaseID,
+// or (failure+obsolete) exceeding the accounted count).
 func failedTestsExcludingNoAnswer(preHook, postHook []models.TestResult, noAnswerTests []string, failure, obsolete int) ([]string, int, bool) {
 	unanswered := make(map[string]struct{}, len(noAnswerTests))
 	for _, name := range noAnswerTests {
@@ -251,7 +254,7 @@ func failedTestsExcludingNoAnswer(preHook, postHook []models.TestResult, noAnswe
 			if tr.Status == models.TestStatusPassed || tr.Status == models.TestStatusIgnored {
 				continue
 			}
-			if tr.FailureInfo.NotFound != "" {
+			if tr.FailureInfo.NotFound != "" || tr.FailureInfo.DecodeError != "" {
 				if tr.TestCaseID != "" {
 					accounted[tr.TestCaseID] = struct{}{}
 				} else {

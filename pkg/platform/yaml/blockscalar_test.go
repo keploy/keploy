@@ -298,9 +298,234 @@ func TestYAMLBlockScalarUnsafe(t *testing.T) {
 		"\n":                   true,
 		"\u2028a\nb":           true,
 		"\x80\n bad utf-8":     false,
+		"<<":                   false,
 	} {
 		if got := models.YAMLBlockScalarUnsafe(s); got != want {
 			t.Errorf("YAMLBlockScalarUnsafe(%q) = %v, want %v", s, got, want)
 		}
+	}
+}
+
+// TestMergeKeyScalarIsQuotedAndRoundTrips verifies that the literal string "<<"
+// is recognized by NeedsQuoting and emitted as a double-quoted string (never
+// plain << or !!merge <<) across EncodeNode, EncodeQuoted, MarshalDoc, and
+// MarshalGeneric.
+func TestMergeKeyScalarIsQuotedAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	if !NeedsQuoting("<<") {
+		t.Fatal(`NeedsQuoting("<<") = false, want true`)
+	}
+	if !NeedsQuoting(map[string]string{"<<": "v"}) {
+		t.Fatal(`NeedsQuoting(map{"<<":"v"}) = false, want true`)
+	}
+	if !NeedsQuoting(&yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!merge", Value: "<<"}) {
+		t.Fatal("NeedsQuoting on untagged !!merge << node = false, want true")
+	}
+	if NeedsQuoting(&yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: "<<", Style: yamlLib.DoubleQuotedStyle}) {
+		t.Fatal("NeedsQuoting on already double-quoted << node = true, want false")
+	}
+
+	m := map[string]string{"<<": "v", "k": "<<"}
+	var node yamlLib.Node
+	if err := EncodeNode(&node, m); err != nil {
+		t.Fatalf("EncodeNode: %v", err)
+	}
+	out, err := yamlLib.Marshal(&node)
+	if err != nil {
+		t.Fatalf("Marshal node: %v", err)
+	}
+	if bytes.Contains(out, []byte("!!merge")) {
+		t.Fatalf("EncodeNode output contains !!merge:\n%s", out)
+	}
+	var back map[string]string
+	if err := yamlLib.Unmarshal(out, &back); err != nil {
+		t.Fatalf("Unmarshal back: %v\n%s", err, out)
+	}
+	if !reflect.DeepEqual(back, m) {
+		t.Fatalf("round-trip mismatch: got %#v, want %#v", back, m)
+	}
+
+	genOut, err := MarshalGeneric(FormatYAML, m)
+	if err != nil {
+		t.Fatalf("MarshalGeneric: %v", err)
+	}
+	if bytes.Contains(genOut, []byte("!!merge")) {
+		t.Fatalf("MarshalGeneric output contains !!merge:\n%s", genOut)
+	}
+	var genBack map[string]string
+	if err := UnmarshalGeneric(FormatYAML, genOut, &genBack); err != nil {
+		t.Fatalf("UnmarshalGeneric: %v\n%s", err, genOut)
+	}
+	if !reflect.DeepEqual(genBack, m) {
+		t.Fatalf("MarshalGeneric round-trip mismatch: got %#v, want %#v", genBack, m)
+	}
+
+	doc := &NetworkTrafficDoc{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    "<<",
+		Spec:    node,
+	}
+	docOut, err := MarshalDoc(FormatYAML, doc)
+	if err != nil {
+		t.Fatalf("MarshalDoc: %v", err)
+	}
+	if bytes.Contains(docOut, []byte("!!merge")) {
+		t.Fatalf("MarshalDoc output contains !!merge:\n%s", docOut)
+	}
+	docBack, err := UnmarshalDoc(FormatYAML, docOut)
+	if err != nil {
+		t.Fatalf("UnmarshalDoc: %v\n%s", err, docOut)
+	}
+	if docBack.Name != "<<" {
+		t.Fatalf("MarshalDoc round-trip Name = %q, want \"<<\"", docBack.Name)
+	}
+}
+
+// TestEncodeQuotedAndMarshalDocFixNodeEncodeMergeAndValueKeys verifies that a
+// yaml.Node already built via yaml.Node.Encode (the exact pattern used by
+// enterprise MockYAMLMapper encoders, which holds "<<" as a !!merge scalar and
+// "=" as a plain YAML 1.1 value key) is rewritten cleanly by EncodeQuoted,
+// MarshalDoc, and EncodeDocTo with zero !!merge tags and quoted "=" scalars.
+func TestEncodeQuotedAndMarshalDocFixNodeEncodeMergeAndValueKeys(t *testing.T) {
+	t.Parallel()
+
+	var spec yamlLib.Node
+	if err := spec.Encode(map[string]any{"<<": "v", "k": "<<", "=": "w", "eq": "="}); err != nil {
+		t.Fatalf("spec.Encode: %v", err)
+	}
+	if !NeedsQuoting(&spec) {
+		t.Fatal("NeedsQuoting(Node.Encode spec with << and =) = false, want true")
+	}
+
+	q, err := EncodeQuoted(&spec)
+	if err != nil {
+		t.Fatalf("EncodeQuoted: %v", err)
+	}
+	out, err := yamlLib.Marshal(q)
+	if err != nil {
+		t.Fatalf("Marshal(EncodeQuoted): %v", err)
+	}
+	if bytes.Contains(out, []byte("!!merge")) || bytes.Contains(out, []byte("!!str")) {
+		t.Fatalf("EncodeQuoted left explicit tag in Node.Encode spec:\n%s", out)
+	}
+	if !bytes.Contains(out, []byte(`"="`)) {
+		t.Fatalf("EncodeQuoted left '=' unquoted:\n%s", out)
+	}
+
+	doc := &NetworkTrafficDoc{Version: models.GetVersion(), Kind: "Redis", Name: "mock-0", Spec: spec}
+	docOut, err := MarshalDoc(FormatYAML, doc)
+	if err != nil {
+		t.Fatalf("MarshalDoc: %v", err)
+	}
+	if bytes.Contains(docOut, []byte("!!merge")) {
+		t.Fatalf("MarshalDoc left !!merge:\n%s", docOut)
+	}
+	var streamed bytes.Buffer
+	if err := EncodeDocTo(&streamed, FormatYAML, doc); err != nil {
+		t.Fatalf("EncodeDocTo: %v", err)
+	}
+	if bytes.Contains(streamed.Bytes(), []byte("!!merge")) {
+		t.Fatalf("EncodeDocTo left !!merge:\n%s", streamed.String())
+	}
+
+	back, err := UnmarshalDoc(FormatYAML, docOut)
+	if err != nil {
+		t.Fatalf("UnmarshalDoc: %v\n%s", err, docOut)
+	}
+	var decoded map[string]any
+	if err := back.Spec.Decode(&decoded); err != nil {
+		t.Fatalf("Spec.Decode: %v\n%s", err, docOut)
+	}
+	if decoded["<<"] != "v" || decoded["k"] != "<<" || decoded["="] != "w" || decoded["eq"] != "=" {
+		t.Fatalf("decoded mismatch: %#v", decoded)
+	}
+}
+
+// TestYAMLValueKeyEqualsIsQuoted verifies that "=" is double-quoted by
+// MarshalGeneric so YAML 1.1 parsers (such as PyYAML safe_load) load it without
+// ConstructorError for tag:yaml.org,2002:value.
+func TestYAMLValueKeyEqualsIsQuoted(t *testing.T) {
+	t.Parallel()
+
+	if !NeedsQuoting("=") {
+		t.Fatal(`NeedsQuoting("=") = false, want true`)
+	}
+	out, err := MarshalGeneric(FormatYAML, map[string]string{"k": "=", "=": "v"})
+	if err != nil {
+		t.Fatalf("MarshalGeneric: %v", err)
+	}
+	if !bytes.Contains(out, []byte(`"=": v`)) || !bytes.Contains(out, []byte(`k: "="`)) {
+		t.Fatalf("expected '=' to be double-quoted, got:\n%s", out)
+	}
+}
+
+// TestQuotingScanAvoidsExtraMarshalYAML verifies that NeedsQuoting scans
+// models.HTTPResp and models.MappedTestCase without triggering extra
+// MarshalYAML work, while still detecting headers/fields that need quoting.
+func TestQuotingScanAvoidsExtraMarshalYAML(t *testing.T) {
+	resp := models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"Content-Type": "application/json"},
+		Body:       "<<", // handled directly by HTTPResp.MarshalYAML
+	}
+	if NeedsQuoting(&resp) {
+		t.Fatal("NeedsQuoting(&HTTPResp{Body: \"<<\"}) = true, want false (HTTPResp.MarshalYAML quotes Body itself)")
+	}
+	raw, err := MarshalGeneric(FormatYAML, &resp)
+	if err != nil {
+		t.Fatalf("MarshalGeneric(&resp): %v", err)
+	}
+	if bytes.Contains(raw, []byte("!!merge")) {
+		t.Fatalf("HTTPResp body emitted !!merge:\n%s", raw)
+	}
+
+	respHdr := models.HTTPResp{
+		StatusCode: 200,
+		Header:     map[string]string{"<<": "v"},
+		Body:       "ok",
+	}
+	if !NeedsQuoting(&respHdr) {
+		t.Fatal("NeedsQuoting(&HTTPResp{Header: {\"<<\": \"v\"}}) = false, want true")
+	}
+
+	respStatus := models.HTTPResp{StatusCode: 200, StatusMessage: "<<"}
+	if !NeedsQuoting(&respStatus) {
+		t.Fatal("NeedsQuoting(&HTTPResp{StatusMessage: \"<<\"}) = false, want true")
+	}
+	respBinary := models.HTTPResp{StatusCode: 200, Binary: "="}
+	if !NeedsQuoting(&respBinary) {
+		t.Fatal("NeedsQuoting(&HTTPResp{Binary: \"=\"}) = false, want true")
+	}
+	respLineLen := models.HTTPResp{
+		StatusCode:        200,
+		HeaderLineLengths: models.HeaderLineLengths{"<<": {1, 2}},
+	}
+	if !NeedsQuoting(&respLineLen) {
+		t.Fatal("NeedsQuoting(&HTTPResp{HeaderLineLengths: {\"<<\": {1, 2}}}) = false, want true")
+	}
+	rawLL, err := MarshalGeneric(FormatYAML, &respLineLen)
+	if err != nil {
+		t.Fatalf("MarshalGeneric(&respLineLen): %v", err)
+	}
+	if bytes.Contains(rawLL, []byte("!!merge")) {
+		t.Fatalf("HeaderLineLengths emitted !!merge:\n%s", rawLL)
+	}
+	var roundTripLL models.HTTPResp
+	if err := UnmarshalGeneric(FormatYAML, rawLL, &roundTripLL); err != nil {
+		t.Fatalf("UnmarshalGeneric(&respLineLen): %v\nyaml:\n%s", err, rawLL)
+	}
+	if len(roundTripLL.HeaderLineLengths["<<"]) != 2 {
+		t.Fatalf("HeaderLineLengths[\"<<\"] = %v, want [1 2]", roundTripLL.HeaderLineLengths["<<"])
+	}
+
+	tcClean := models.MappedTestCase{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-0"}}}
+	if NeedsQuoting(&tcClean) {
+		t.Fatal("NeedsQuoting(clean MappedTestCase) = true, want false")
+	}
+	tcBad := models.MappedTestCase{ID: "test-1", Mocks: []models.MockEntry{{Name: "<<"}}}
+	if !NeedsQuoting(&tcBad) {
+		t.Fatal("NeedsQuoting(MappedTestCase with << mock name) = false, want true")
 	}
 }

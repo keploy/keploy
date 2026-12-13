@@ -1640,14 +1640,18 @@ func demotedLines(test models.TestResult) string {
 	return notJudgedLines(test)
 }
 
-// notFoundLine says, under a rendered test's header, why a test case the run
-// selected by name was never run: its test set holds none of that name
-// (FailureInfo.NotFound). "" for any other test.
+// notFoundLine says, under a rendered test's header, why a test case was never
+// run before the loop began: either selected by name and not on disk
+// (FailureInfo.NotFound) or undecodable on disk (FailureInfo.DecodeError).
+// "" for any other test.
 func notFoundLine(test models.TestResult) string {
-	if test.FailureInfo.NotFound == "" {
-		return ""
+	if test.FailureInfo.NotFound != "" {
+		return "  not run: " + test.FailureInfo.NotFound + "\n"
 	}
-	return "  not run: " + test.FailureInfo.NotFound + "\n"
+	if test.FailureInfo.DecodeError != "" {
+		return "  not run: " + test.FailureInfo.DecodeError + "\n"
+	}
+	return ""
 }
 
 // notJudgedLines says, under a rendered test's header, why it has no verdict

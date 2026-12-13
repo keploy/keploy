@@ -591,6 +591,11 @@ func failureOf(t models.TestResult, proven bool) *junitFailure {
 		msg = "selected test case not found in its test set, not run"
 		parts = append(parts, "not run: "+t.FailureInfo.NotFound)
 	}
+	if t.FailureInfo.DecodeError != "" {
+		// Failed to decode when its test set loaded: nothing was sent or asserted.
+		msg = "test case file failed to decode, not run"
+		parts = append(parts, "not run: "+t.FailureInfo.DecodeError)
+	}
 	if t.FailureInfo.Risk != "" && t.FailureInfo.Risk != models.None {
 		msg = fmt.Sprintf("%s [%s-RISK]", msg, t.FailureInfo.Risk)
 	}

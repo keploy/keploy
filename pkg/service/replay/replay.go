@@ -2666,8 +2666,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}()
 
 	testCases, err := r.testDB.GetTestCases(runTestSetCtx, testSetID)
+	var partialLoad *models.PartialTestCasesLoadError
+	var loadFailures []models.TestCaseLoadFailure
 	if err != nil {
-		return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
+		if errors.As(err, &partialLoad) {
+			loadFailures = partialLoad.Failed
+		} else {
+			return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
+		}
 	}
 	// A set a killed keploy templatize left half-written is refused, never
 	// read as written; a set whose files cannot be read is an error, as one
@@ -2683,7 +2689,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 
-	if len(testCases) == 0 {
+	activeLoadFailures := selectedLoadFailures(r.config.Test.SelectedTests[testSetID], loadFailures)
+	if len(testCases) == 0 && len(activeLoadFailures) == 0 {
 		r.logger.Debug("no valid test cases found to run for test set", zap.String("test-set", testSetID))
 
 		testReport := &models.TestReport{
@@ -2760,31 +2767,49 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		return models.TestSetStatusIgnored, nil
 	}
 
-	// A test case the run selected by name that is not on disk fails, unsent,
-	// with the set: the set's Total counts it, so it gets a verdict. A set
-	// none of whose selected test cases is on disk has nothing to send, and
-	// fails without starting the application.
+	// A test case file that failed to decode or a selected test case not on
+	// disk fails, unsent, with the set: the set's Total counts each, so each
+	// gets a verdict while every valid test case on disk still runs. A set with
+	// no valid test cases left to send fails without starting the application.
 	missing, selectedCount := missingSelected(r.config.Test.SelectedTests[testSetID], testCases)
-	// notFoundRows are those test cases' rows, a set refused below fails with.
+	missing = excludeFailedFromMissing(missing, activeLoadFailures)
+	// notFoundRows holds pre-run unsent FAILED rows (undecodable files and
+	// missing selected cases), forwarded if the set is refused below.
 	var notFoundRows []models.TestResult
-	if len(missing) > 0 {
-		notFoundRows, err = r.failMissingSelected(runTestSetCtx, testRunID, testSetID, missing)
+	if len(activeLoadFailures) > 0 {
+		loadRows, err := r.failLoadFailures(runTestSetCtx, testRunID, testSetID, activeLoadFailures)
 		if err != nil {
 			return models.TestSetStatusFailed, err
 		}
-		if len(missing) == selectedCount {
-			return models.TestSetStatusFailed, r.failSetUnrun(runTestSetCtx, testRunID, testSetID, notFoundRows, notFoundSetReason(testSetID, missing), startTime)
+		notFoundRows = append(notFoundRows, loadRows...)
+	}
+	if len(missing) > 0 {
+		missingRows, err := r.failMissingSelected(runTestSetCtx, testRunID, testSetID, missing)
+		if err != nil {
+			return models.TestSetStatusFailed, err
 		}
+		notFoundRows = append(notFoundRows, missingRows...)
+	}
+	if len(notFoundRows) > 0 && (len(testCases) == 0 || (selectedCount > 0 && len(missing)+len(activeLoadFailures) == selectedCount)) {
+		why := preRunSetReason(loadFailedSetReason(testSetID, activeLoadFailures), notFoundSetReason(testSetID, missing))
+		return models.TestSetStatusFailed, r.failSetUnrun(runTestSetCtx, testRunID, testSetID, notFoundRows, why, startTime)
 	}
 
 	var conf *models.TestSet
 	if r.testSetConf != nil {
 		conf, err = r.testSetConf.Read(runTestSetCtx, testSetID)
 		if err != nil {
-			if strings.Contains(err.Error(), "no such file or directory") || strings.Contains(err.Error(), "The system cannot find the file specified") {
+			if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "no such file or directory") || strings.Contains(err.Error(), "The system cannot find the file specified") {
 				r.logger.Info("test-set config file not found, continuing execution...", zap.String("test-set", testSetID))
 			} else {
-				return models.TestSetStatusFailed, fmt.Errorf("failed to read test set config: %w", err)
+				why := preRunSetReason(
+					fmt.Sprintf("failed to read test set config for %s: %v", testSetID, err),
+					loadFailedSetReason(testSetID, activeLoadFailures),
+					notFoundSetReason(testSetID, missing),
+				)
+				utils.LogError(r.logger, err, "test set config failed to parse: failing this test set so remaining test sets still run",
+					zap.String("test-set", testSetID))
+				return models.TestSetStatusFailed, r.failSetUnrun(runTestSetCtx, testRunID, testSetID, notFoundRows, why, startTime)
 			}
 		}
 	}
@@ -2845,13 +2870,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	var perTestRegion map[string]struct{}
 
 	testSetStatus := models.TestSetStatusPassed
-	// Each selected test case not on disk failed when the set loaded. It is
-	// counted in failure only once every test the loops score is counted
-	// (allTestsGotAVerdict): it is not a test on disk.
-	notFoundWhy := ""
-	if len(missing) > 0 {
+	// Each undecodable file or selected test case not on disk failed when the
+	// set loaded. It is counted in failure only once every test the loops score
+	// is counted (allTestsGotAVerdict): it is not a test the loop ran.
+	preRunUnsentCount := len(missing) + len(activeLoadFailures)
+	notFoundWhy := preRunSetReason(loadFailedSetReason(testSetID, activeLoadFailures), notFoundSetReason(testSetID, missing))
+	if preRunUnsentCount > 0 {
 		testSetStatus = models.TestSetStatusFailed
-		notFoundWhy = notFoundSetReason(testSetID, missing)
 	}
 	testSetStatusByErrChan := models.TestSetStatusRunning
 	var testSetStatusByErrChanMu sync.RWMutex
@@ -3780,7 +3805,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	ignoredTests := matcherUtils.ArrayToMap(r.config.Test.IgnoredTests[testSetID])
 
-	testCasesCount := len(testCases)
+	testCasesCount := len(testCases) + len(activeLoadFailures)
 
 	if len(selectedTests) != 0 {
 		testCasesCount = len(selectedTests)
@@ -6522,10 +6547,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 	allTestsGotAVerdict := success+failure+obsolete == toScore
-	// The selected test cases not on disk are verdicts too, after that
-	// count: a run that leaves a test on disk unrun is a subset, however many
-	// names it selected that are not on disk.
-	failure += len(missing)
+	// Undecodable files and selected test cases not on disk are verdicts too,
+	// after that count: a run that leaves a valid test on disk unrun is still
+	// a subset, however many files failed before the loop.
+	failure += preRunUnsentCount
 
 	// Fold every mock consumed since the last rewind into the cross-cycle
 	// union — the final main-loop cycle's mocks and the streaming Phase 2
@@ -6794,7 +6819,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// Trails, exactPlan.unansweredWorker): nothing waits for a set with
 		// none.
 		checkWorker := r.exact != nil && (!r.exact.background || len(r.exact.trailingWrites()) > 0) && captureOpened &&
-			(testSetStatus == models.TestSetStatusPassed || failedForNotFoundAlone(testSetStatus, failure, len(missing), realWhy, unclaimedReason))
+			(testSetStatus == models.TestSetStatusPassed || failedForNotFoundAlone(testSetStatus, failure, preRunUnsentCount, realWhy, unclaimedReason))
 		if checkWorker {
 			workerMissing, workerUnread = r.awaitWorkerScope(runTestSetCtx, r.exact, totalConsumedMocks.Map(), func(read []models.MockState) {
 				for _, m := range read {
@@ -7380,7 +7405,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// change what its stop says of it. Its reason still names them first
 	// (describeTestSetFailure), and their rows stay FAILED.
 	partialRunDowngrade := stoppedEarly && (testSetStatus == models.TestSetStatusPassed ||
-		failedForNotFoundAlone(testSetStatus, failure, len(missing), realWhy, unclaimedReason))
+		failedForNotFoundAlone(testSetStatus, failure, preRunUnsentCount, realWhy, unclaimedReason))
 	if stoppedEarly {
 		// Logged whenever the run stopped early, not only when that changed the
 		// status: a set that stopped early AND failed a test is still a set
@@ -7858,6 +7883,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	appUnreachable := anyAppConnectionError(testCaseResults)
 	pruneIn := pruneRun{
 		allTestsGotAVerdict: allTestsGotAVerdict,
+		loadFailed:          len(loadFailures) > 0,
 		internalErr:         internalErr,
 		resultsComplete:     resultsComplete,
 		noAnswer:            len(noAnswerTests) > 0,
@@ -10359,6 +10385,8 @@ func shouldPrune(removeUnusedMocks, instrument bool, run pruneRun) (bool, string
 		return false, "unchecked"
 	case !run.allTestsGotAVerdict:
 		return false, "not_every_test_got_a_verdict"
+	case run.loadFailed:
+		return false, "test_case_undecodable"
 	case run.mappingStale:
 		return false, "mapping_stale"
 	case run.internalErr:
@@ -10387,6 +10415,7 @@ func shouldPrune(removeUnusedMocks, instrument bool, run pruneRun) (bool, string
 // pruneRun is what a finished run tells shouldPrune.
 type pruneRun struct {
 	allTestsGotAVerdict        bool // every loaded, non-ignored test was scored
+	loadFailed                 bool // at least one test case file in the set failed to decode (never prune its mocks)
 	internalErr                bool // the set ended INTERNAL_ERR
 	resultsComplete            bool // results read back, none short of the verdicts
 	noAnswer                   bool // a request got no answer (pkg.IsAppNoAnswer)

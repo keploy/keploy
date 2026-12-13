@@ -1265,12 +1265,18 @@ func (m *mockService) caseNames(ctx context.Context, name string) []string {
 		return nil
 	}
 	tcs, err := m.testDB.GetTestCases(ctx, name)
-	if err != nil {
+	var partialLoad *models.PartialTestCasesLoadError
+	if err != nil && !errors.As(err, &partialLoad) {
 		return nil
 	}
 	ids := make([]string, 0, len(tcs))
 	for _, tc := range tcs {
 		ids = append(ids, tc.Name)
+	}
+	if partialLoad != nil {
+		for _, f := range partialLoad.Failed {
+			ids = append(ids, f.Name)
+		}
 	}
 	return ids
 }

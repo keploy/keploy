@@ -60,17 +60,20 @@ func notFoundReason(testSetID, name string) string {
 // notFoundSetReason is the failure reason of a set some selected test cases
 // of which are not on disk.
 func notFoundSetReason(testSetID string, missing []string) string {
+	if len(missing) == 0 {
+		return ""
+	}
 	if len(missing) == 1 {
 		return notFoundReason(testSetID, missing[0])
 	}
 	return "test cases " + firstNames(missing, 10) + " not found in " + testSetID
 }
 
-// notFoundResult is the FAILED row of a selected test case that is not on
-// disk. It was never sent: it has no request and no answer, only why
-// (FailureInfo.NotFound), filed under TEST_CASE_NOT_FOUND and graded HIGH, as
-// a test case refused when its set loaded is.
-func (r *Replayer) notFoundResult(testSetID, name string) *models.TestResult {
+// preRunFailedResult builds a HIGH-risk FAILED row for a test case that could
+// not be sent before the replay loop started (missing selected test case or
+// undecodable test case file). TestCasePath is always the set directory,
+// matching every other TestResult row.
+func (r *Replayer) preRunFailedResult(testSetID, name string, category models.FailureCategory, apply func(*models.FailureInfo)) *models.TestResult {
 	now := time.Now().UTC()
 	res := &models.TestResult{
 		Name:         testSetID,
@@ -91,9 +94,35 @@ func (r *Replayer) notFoundResult(testSetID, name string) *models.TestResult {
 	// own FailureInfo is what is persisted, and what keploy report reads.
 	res.Result.FailureInfo.Risk = models.High
 	res.FailureInfo.Risk = models.High
-	res.FailureInfo.Category = []models.FailureCategory{models.TestCaseNotFound}
-	res.FailureInfo.NotFound = notFoundReason(testSetID, name)
+	res.FailureInfo.Category = []models.FailureCategory{category}
+	if apply != nil {
+		apply(&res.FailureInfo)
+	}
 	return res
+}
+
+// insertPreRunFailedResults inserts each pre-run unsent FAILED row into
+// reportDB and returns the persisted slice.
+func (r *Replayer) insertPreRunFailedResults(ctx context.Context, testRunID, testSetID, errMsg string, results []*models.TestResult) ([]models.TestResult, error) {
+	rows := make([]models.TestResult, 0, len(results))
+	for _, res := range results {
+		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+			utils.LogError(r.logger, err, errMsg)
+			return nil, err
+		}
+		rows = append(rows, *res)
+	}
+	return rows, nil
+}
+
+// notFoundResult is the FAILED row of a selected test case that is not on
+// disk. It was never sent: it has no request and no answer, only why
+// (FailureInfo.NotFound), filed under TEST_CASE_NOT_FOUND and graded HIGH, as
+// a test case refused when its set loaded is.
+func (r *Replayer) notFoundResult(testSetID, name string) *models.TestResult {
+	return r.preRunFailedResult(testSetID, name, models.TestCaseNotFound, func(fi *models.FailureInfo) {
+		fi.NotFound = notFoundReason(testSetID, name)
+	})
 }
 
 // failMissingSelected writes the FAILED row of each selected test case of the
@@ -104,16 +133,11 @@ func (r *Replayer) failMissingSelected(ctx context.Context, testRunID, testSetID
 		zap.String("testSet", testSetID),
 		zap.Strings("notFound", missing),
 		zap.String("next_step", "select only recorded test cases (in test.selectedTests in keploy.yml, or in -t set:case with the enterprise binary), or record the missing ones with keploy record"))
-	rows := make([]models.TestResult, 0, len(missing))
-	for _, name := range missing {
-		res := r.notFoundResult(testSetID, name)
-		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
-			utils.LogError(r.logger, err, "failed to insert test case result for a selected test case that is not on disk")
-			return nil, err
-		}
-		rows = append(rows, *res)
+	results := make([]*models.TestResult, len(missing))
+	for i, name := range missing {
+		results[i] = r.notFoundResult(testSetID, name)
 	}
-	return rows, nil
+	return r.insertPreRunFailedResults(ctx, testRunID, testSetID, "failed to insert test case result for a selected test case that is not on disk", results)
 }
 
 // notFoundUnsent reports whether res is a selected test case that is not on
