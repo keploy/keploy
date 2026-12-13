@@ -29,7 +29,8 @@ func capturedCase(t *testing.T, req *http.Request, resp *http.Response) *models.
 // the enterprise CLI uploads an e2e pack as a gzip file (application/gzip, no
 // Content-Encoding). Captured as text, its 1F 8B header became 1F EF BF BD on
 // disk and the replay sent that broken body, which the app refused with 400
-// "not valid gzip". A binary body is kept as its exact bytes; text is not.
+// "not valid gzip". A binary request body is kept as its exact bytes; text,
+// and every response, are kept as before.
 func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 	pack := encodeBody(t, "gzip", []byte(`{"pack":"e2e","steps":[1,2,3]}`))
 	if pack[0] != 0x1f || pack[1] != 0x8b {
@@ -57,7 +58,10 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 		}
 	})
 
-	t.Run("a binary download served gzip-encoded", func(t *testing.T) {
+	// Responses are left as main keeps them: a test case recorded before
+	// this change holds its answer as text, and the matcher compares a body
+	// kept as bytes only with another kept so.
+	t.Run("a binary response stays as main keeps it", func(t *testing.T) {
 		file := append([]byte("PK\x03\x04\x00\x00"), bytes.Repeat([]byte{0xff, 0x00, 0x81}, 64)...)
 		req, err := http.NewRequest(http.MethodGet, "http://localhost:8080/mock/download", nil)
 		if err != nil {
@@ -67,8 +71,8 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 			Header: http.Header{"Content-Type": {"application/octet-stream"}, "Content-Encoding": {"gzip"}},
 			Body:   &trackCloser{Reader: bytes.NewReader(encodeBody(t, "gzip", file))}}
 		tc := capturedCase(t, req, resp)
-		if !tc.HTTPResp.BodyUndecoded || !bytes.Equal(tc.HTTPResp.BodyRaw, file) {
-			t.Fatalf("response body: undecoded=%v, %d raw bytes; want the decoded file's exact bytes",
+		if tc.HTTPResp.BodyUndecoded || len(tc.HTTPResp.BodyRaw) != 0 || tc.HTTPResp.Body != string(file) {
+			t.Fatalf("response body: undecoded=%v, %d raw bytes; want the decoded file as Body, as on main",
 				tc.HTTPResp.BodyUndecoded, len(tc.HTTPResp.BodyRaw))
 		}
 	})

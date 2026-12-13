@@ -7,20 +7,24 @@ import (
 	"unicode/utf8"
 )
 
-// KeepBodyAsBytes reports whether an HTTP body must be kept as its exact bytes
-// (models.HTTPReq/HTTPResp BodyRaw with BodyUndecoded) rather than as text.
+// KeepBodyAsBytes reports whether a captured HTTP request body must be kept as
+// its exact bytes (models.HTTPReq BodyRaw with BodyUndecoded) rather than as
+// text.
 //
 // Held as a string, every byte of a body that is not UTF-8 turns into U+FFFD
-// when the test case or mock is written, so the replay sends, or compares
-// against, a different body. A gzip file uploaded as application/gzip
-// (1F 8B 08 ...) was recorded as 1F EF BF BD 08 ... and replayed that way, and
-// the app rightly refused it ("not valid gzip"); a gzip download was compared
-// as text and always differed (keploy/enterprise-ui#2331).
+// when the test case is written, so the replay sends a different body. A gzip
+// file uploaded as application/gzip (1F 8B 08 ...) was recorded as
+// 1F EF BF BD 08 ... and replayed that way, and the app rightly refused it
+// ("not valid gzip") (keploy/enterprise-ui#2331).
 //
 // Only a binary body is kept so: one that is not UTF-8 and either holds a NUL
 // byte or is sent as a media type that is not text. Text in another charset
-// (a Latin-1 HTML page) stays text, compared as before, so a value that
-// changes on every response is not suddenly compared byte for byte.
+// (a Latin-1 form post) stays text, as before.
+//
+// It is not used for responses. The matcher compares a body kept as bytes
+// only with another kept so (pkg/matcher/http), so a test case recorded
+// before this change, whose answer is text, would fail against a live answer
+// kept as bytes.
 func KeepBodyAsBytes(contentType string, body []byte) bool {
 	if len(body) == 0 || utf8.Valid(body) {
 		return false

@@ -12,11 +12,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestSimulateHTTPSendsAndKeepsBinaryBodiesAsBytes is the replay side of
+// TestSimulateHTTPSendsABinaryRequestBodyAsItsBytes is the replay side of
 // keploy/enterprise-ui#2331: a test case whose request body was kept as its
-// exact bytes is sent byte for byte, and a binary answer is kept as bytes, as
-// the capture keeps the recorded one, so the two compare byte for byte.
-func TestSimulateHTTPSendsAndKeepsBinaryBodiesAsBytes(t *testing.T) {
+// exact bytes (conn.Capture) is sent byte for byte, and a binary answer is
+// kept as before, as text, so it still compares with answers recorded before.
+func TestSimulateHTTPSendsABinaryRequestBodyAsItsBytes(t *testing.T) {
 	var gz bytes.Buffer
 	{
 		w, err := Compress(zap.NewNop(), "gzip", []byte(`{"pack":"e2e"}`))
@@ -48,8 +48,8 @@ func TestSimulateHTTPSendsAndKeepsBinaryBodiesAsBytes(t *testing.T) {
 	if !bytes.Equal(got, gz.Bytes()) {
 		t.Fatalf("the app got % x, want the recorded upload % x", got[:min(4, len(got))], gz.Bytes()[:4])
 	}
-	if !resp.BodyUndecoded || !bytes.Equal(resp.BodyRaw, file) || resp.Body != "" {
-		t.Fatalf("binary answer: undecoded=%v, %d raw bytes, body %q; want its exact bytes in BodyRaw",
-			resp.BodyUndecoded, len(resp.BodyRaw), resp.Body)
+	if resp.BodyUndecoded || len(resp.BodyRaw) != 0 || resp.Body != string(file) {
+		t.Fatalf("binary answer: undecoded=%v, %d raw bytes; want it as Body, as on main",
+			resp.BodyUndecoded, len(resp.BodyRaw))
 	}
 }

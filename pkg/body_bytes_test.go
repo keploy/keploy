@@ -32,7 +32,7 @@ func TestKeepBodyAsBytes(t *testing.T) {
 	}{
 		{"a gzip upload sent as application/gzip", "application/gzip", gz, true},
 		{"a gzip file with no content type (it holds NUL bytes)", "", gz, true},
-		{"an octet-stream download", "application/octet-stream", []byte{0x89, 'P', 'N', 'G', 0xff, 0xfe}, true},
+		{"an octet-stream upload", "application/octet-stream", []byte{0x89, 'P', 'N', 'G', 0xff, 0xfe}, true},
 		{"binary sent as text/plain but holding NUL bytes", "text/plain", []byte{0xff, 0x00, 0x01}, true},
 		{"Latin-1 HTML stays text", "text/html; charset=ISO-8859-1", latin1, false},
 		{"Latin-1 with no content type stays text", "", latin1, false},
