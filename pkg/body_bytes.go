@@ -1,0 +1,59 @@
+package pkg
+
+import (
+	"bytes"
+	"mime"
+	"strings"
+	"unicode/utf8"
+)
+
+// KeepBodyAsBytes reports whether an HTTP body must be kept as its exact bytes
+// (models.HTTPReq/HTTPResp BodyRaw with BodyUndecoded) rather than as text.
+//
+// Held as a string, every byte of a body that is not UTF-8 turns into U+FFFD
+// when the test case or mock is written, so the replay sends, or compares
+// against, a different body. A gzip file uploaded as application/gzip
+// (1F 8B 08 ...) was recorded as 1F EF BF BD 08 ... and replayed that way, and
+// the app rightly refused it ("not valid gzip"); a gzip download was compared
+// as text and always differed (keploy/enterprise-ui#2331).
+//
+// Only a binary body is kept so: one that is not UTF-8 and either holds a NUL
+// byte or is sent as a media type that is not text. Text in another charset
+// (a Latin-1 HTML page) stays text, compared as before, so a value that
+// changes on every response is not suddenly compared byte for byte.
+func KeepBodyAsBytes(contentType string, body []byte) bool {
+	if len(body) == 0 || utf8.Valid(body) {
+		return false
+	}
+	if bytes.IndexByte(body, 0) >= 0 {
+		return true
+	}
+	return !isTextMediaType(contentType)
+}
+
+// isTextMediaType reports whether contentType names a body meant to be read as
+// text. An absent or unparseable type is taken as text: without a type, only
+// a NUL byte says a body is binary.
+func isTextMediaType(contentType string) bool {
+	if strings.TrimSpace(contentType) == "" {
+		return true
+	}
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return true
+	}
+	mt = strings.ToLower(mt)
+	switch {
+	case strings.HasPrefix(mt, "text/"):
+		return true
+	case strings.HasSuffix(mt, "+json"), strings.HasSuffix(mt, "+xml"):
+		return true
+	}
+	switch mt {
+	case "application/json", "application/xml", "application/javascript", "application/x-javascript",
+		"application/ecmascript", "application/x-www-form-urlencoded", "application/graphql",
+		"application/x-ndjson", "application/yaml", "application/x-yaml", "application/sql":
+		return true
+	}
+	return false
+}

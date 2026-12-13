@@ -2002,6 +2002,13 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 		}
 	}
 
+	// The live answer is kept as the capture keeps a recorded one
+	// (conn.Capture): a binary body as its exact bytes, so the two are
+	// compared byte for byte rather than as text each turned into U+FFFD.
+	if !respBodyUndecoded && KeepBodyAsBytes(httpResp.Header.Get("Content-Type"), respBody) {
+		respBodyUndecoded = true
+	}
+
 	statusMessage := http.StatusText(httpResp.StatusCode)
 
 	resp := &models.HTTPResp{
