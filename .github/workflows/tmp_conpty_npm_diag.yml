@@ -1,0 +1,22 @@
+name: TMP ConPTY npm flake proof
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-cold-windows-5x3:
+    timeout-minutes: 15
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run TestConPTYNpmWrappersStopCleanly -count=3 on cold runner
+        shell: cmd
+        run: go test -count=3 -v -run "^TestConPTYNpmWrappersStopCleanly$" ./utils/
