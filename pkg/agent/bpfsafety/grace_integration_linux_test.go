@@ -3913,4 +3913,81 @@ func TestOnKernelUnpinFailedAttach(t *testing.T) {
 	}
 }
 
+// TestOnKernelOnTracingAttachedRealAttach proves on a real Linux kernel that a
+// successful bpfsafety.AttachTracing invokes OnTracingAttached with the exact
+// returned link and that l.Info().ID matches /proc/self/fdinfo link_id
+// (link_type tracing).
+func TestOnKernelOnTracingAttachedRealAttach(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	ResetShutdownForTest(t)
+	SetBypassForTest(t)
+
+	var got []link.Link
+	var ids []link.ID
+	unreg := OnTracingAttached(func(l link.Link) {
+		got = append(got, l)
+		info, err := l.Info()
+		if err != nil {
+			t.Errorf("l.Info() in callback: %v", err)
+			return
+		}
+		ids = append(ids, info.ID)
+	})
+	defer unreg()
+
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:         "cb_probe_p",
+		Type:         ebpf.Tracing,
+		AttachType:   ebpf.AttachTraceFEntry,
+		AttachTo:     "bpf_fentry_test1",
+		License:      "GPL",
+		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
+	})
+	if err != nil {
+		t.Fatalf("load prog: %v", err)
+	}
+	defer func() { _ = prog.Close() }()
+
+	l, err := AttachTracing(prog, "cbprobe", "bpf_fentry_test1", "p")
+	if err != nil {
+		t.Fatalf("AttachTracing: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	if len(got) != 1 || got[0] != l {
+		t.Fatalf("callback saw %d links (%v), want exactly the returned link", len(got), got)
+	}
+	fdl, ok := l.(interface{ FD() int })
+	if !ok {
+		t.Fatalf("link has no FD()")
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fdl.FD())) //nolint:gosec // reads own fdinfo
+	if err != nil {
+		t.Fatalf("read fdinfo: %v", err)
+	}
+	var fdID uint64
+	var typ string
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "link_id":
+			fdID, _ = strconv.ParseUint(v, 10, 32)
+		case "link_type":
+			typ = v
+		}
+	}
+	if len(ids) != 1 || uint64(ids[0]) != fdID || fdID == 0 || typ != "tracing" {
+		t.Fatalf("callback ids=%v fdinfo link_id=%d link_type=%q", ids, fdID, typ)
+	}
+}
+
 var _ = context.Background

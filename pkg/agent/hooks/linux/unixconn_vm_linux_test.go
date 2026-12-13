@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -46,6 +47,12 @@ func TestOnKernelUnixconnRealObjectFexitPinsResolve(t *testing.T) {
 		t.Fatalf("expected bpfsafety.Armed()=true on host bpffs, graceMode=%q", bpfsafety.ActiveGraceMode())
 	}
 
+	var cbLinks []link.Link
+	unregCB := bpfsafety.OnTracingAttached(func(l link.Link) {
+		cbLinks = append(cbLinks, l)
+	})
+	defer unregCB()
+
 	u, err := loadUnixConnWith(zap.NewNop(), &bpfObjects{}, false)
 	if err != nil {
 		t.Fatalf("loadUnixConnWith(fexit) refused or failed (M29 nil-spec or wrong AttachTo?): %v", err)
@@ -60,6 +67,14 @@ func TestOnKernelUnixconnRealObjectFexitPinsResolve(t *testing.T) {
 	}
 	if len(u.links) != len(unixFexitPrograms) {
 		t.Fatalf("attached links = %d, want %d", len(u.links), len(unixFexitPrograms))
+	}
+	if len(cbLinks) != len(unixFexitPrograms) {
+		t.Fatalf("OnTracingAttached saw %d links, want %d unixconn fexit links", len(cbLinks), len(unixFexitPrograms))
+	}
+	for i, ul := range u.links {
+		if cbLinks[i] != ul {
+			t.Fatalf("OnTracingAttached link[%d] = %v, want %v", i, cbLinks[i], ul)
+		}
 	}
 
 	root := filepath.Join(bpfsafety.DefaultNativeBPFFSPath, bpfsafety.GraceRootSubdir)

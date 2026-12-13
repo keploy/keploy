@@ -129,6 +129,8 @@ func checkOSSAttachTracingFile(fset *token.FileSet, rel string, file *ast.File) 
 					out = append(out, fmt.Sprintf("%s:%d (%s): direct link.%s outside bpfsafety choke point", rel, fset.Position(x.Pos()).Line, fnName, name))
 				} else if fnName == "AttachTracing" && (encl == nil || !hasCallBeforePos(encl.Body, "PinBeforeAttach", x.Pos())) {
 					out = append(out, fmt.Sprintf("%s:%d (%s): link.AttachTracing without preceding PinBeforeAttach", rel, fset.Position(x.Pos()).Line, fnName))
+				} else if fnName == "AttachTracing" && (encl == nil || !hasCallAfterPos(encl.Body, "notifyTracingAttached", x.Pos())) {
+					out = append(out, fmt.Sprintf("%s:%d (%s): link.AttachTracing without following notifyTracingAttached", rel, fset.Position(x.Pos()).Line, fnName))
 				}
 				return
 			}
@@ -380,12 +382,44 @@ func hasCallBeforePos(body *ast.BlockStmt, fnName string, before token.Pos) bool
 	return found
 }
 
+func hasCallAfterPos(body *ast.BlockStmt, fnName string, after token.Pos) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		ce, ok := n.(*ast.CallExpr)
+		if !ok || ce.Pos() <= after {
+			return true
+		}
+		if isIdentOrSel(ce.Fun, fnName) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func TestOSSTracingGuardRejectsDirectAttachAndBypasses(t *testing.T) {
 	cases := []struct {
 		name string
 		rel  string
 		src  string
 	}{
+		{
+			name: "missing_notifyTracingAttached_in_AttachTracing",
+			rel:  "pkg/agent/bpfsafety/grace_linux.go",
+			src: `package bpfsafety
+import "github.com/cilium/ebpf/link"
+func AttachTracing() {
+	PinBeforeAttach()
+	link.AttachTracing(link.TracingOptions{})
+}`,
+		},
 		{
 			name: "direct_AttachTracing",
 			rel:  "pkg/agent/hooks/linux/unixconn.go",

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -2138,5 +2139,57 @@ func TestReaperSlotReuseBreaksLivelockViaStatsFallback(t *testing.T) {
 	r.round()
 	if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
 		t.Fatalf("deadDir still livelocked after stats fallback confirmed flat run_cnt: err=%v", err)
+	}
+}
+
+type fakeTracingLink struct{ link.Link }
+
+func TestOnTracingAttachedCallbackLifecycle(t *testing.T) {
+	ResetUnprotectedForTest(t)
+	ResetShutdownForTest(t)
+
+	var got1, got2 []link.Link
+	unreg1 := OnTracingAttached(func(l link.Link) {
+		// Verify callback runs unlocked (calling HasActiveWork must not deadlock).
+		_ = HasActiveWork()
+		got1 = append(got1, l)
+	})
+	defer unreg1()
+	unreg2 := OnTracingAttached(func(l link.Link) {
+		got2 = append(got2, l)
+	})
+	defer unreg2()
+
+	// Nil callback must NOT be appended (kept registered across notifyTracingAttached
+	// so any missing nil guard would panic on delivery); nil link must be a no-op.
+	unregNil := OnTracingAttached(nil)
+	defer unregNil()
+	notifyTracingAttached(nil)
+	if len(got1) != 0 || len(got2) != 0 {
+		t.Fatalf("nil link fired callbacks: got1=%d got2=%d", len(got1), len(got2))
+	}
+
+	// Failed AttachTracing (nil prog) must NOT fire callbacks.
+	if _, err := AttachTracing(nil, "obj", "fn", "role"); err == nil {
+		t.Fatalf("expected error for nil prog")
+	}
+	if len(got1) != 0 || len(got2) != 0 {
+		t.Fatalf("failed AttachTracing fired callbacks: got1=%d got2=%d", len(got1), len(got2))
+	}
+
+	// Successful notification reaches all active callbacks in registration order.
+	l1 := &fakeTracingLink{}
+	notifyTracingAttached(l1)
+	if len(got1) != 1 || got1[0] != l1 || len(got2) != 1 || got2[0] != l1 {
+		t.Fatalf("unexpected callback delivery: got1=%v got2=%v", got1, got2)
+	}
+
+	// Unregistering callback 1 is idempotent and leaves callback 2 active.
+	unreg1()
+	unreg1()
+	l2 := &fakeTracingLink{}
+	notifyTracingAttached(l2)
+	if len(got1) != 1 || len(got2) != 2 || got2[1] != l2 {
+		t.Fatalf("unexpected post-unregister delivery: got1=%d got2=%d", len(got1), len(got2))
 	}
 }
