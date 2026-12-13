@@ -169,7 +169,7 @@ func encodeGenericV2(sess *supervisor.Session, logger *zap.Logger) error {
 	go readStream(sess.ClientStream, fakeconn.FromClient, clientEvents, clientTaken, true, nil, stop)
 	go readStream(sess.DestStream, fakeconn.FromDest, destEvents, destTaken, false, &destPeeked, stop)
 	testHookBeforeMerge(func() bool { return len(destEvents) > 0 })
-	go mergeByCapture(first, [2]<-chan chunkEvent{clientEvents, destEvents}, events, sess.StreamedBefore, stop)
+	go mergeByCapture(first, [2]<-chan chunkEvent{clientEvents, destEvents}, events, sess, stop)
 
 	return pairChunkEventsWithPeeked(events, sess, logger, &destPeeked)
 }
@@ -485,10 +485,25 @@ func pairChunkEventsWithPeeked(events <-chan chunkEvent, sess *supervisor.Sessio
 		return "", false
 	}
 
+	// orderInterrupted records an in-band fail-closed signal from mergeByCapture
+	// so the post-drain block reports the interrupted exchange even if an
+	// earlier MarkMockIncomplete reason is already set on sess.
+	orderInterrupted := false
+
 	// Drain every event the two reader goroutines produce. The closer
 	// goroutine above closes `events` once both readers return, which
 	// is the only termination signal this loop observes.
 	handleEvent := func(ev chunkEvent) {
+		if errors.Is(ev.err, errCaptureOrderInterrupted) {
+			// Delivered in-band on `events` after every earlier chunk the merge
+			// already emitted, so healthy exchanges flushed by those chunks are
+			// preserved and only the interrupted exchange is left out.
+			orderInterrupted = true
+			if sess != nil {
+				sess.MarkCaptureLoss()
+			}
+			return
+		}
 		if ev.err != nil {
 			// End-of-stream for this side. Classify benign terminations
 			// (EOF / ErrClosed / deadline) distinctly from unexpected
@@ -814,8 +829,25 @@ drain:
 	// The streams' end ends the answer held: the exchange is handed on
 	// whole. Answer chunks still held after it have no request to answer
 	// (the flush takes an exchange with both): left out as at a next
-	// request.
-	flushMock()
+	// request. When mergeByCapture signalled an in-band ordering interruption,
+	// leave out an undecidable in-flight exchange via flushMock or report the
+	// stopped-on request directly via ReportStoppedOn (which preserves and
+	// composes any pre-existing incomplete mark).
+	if orderInterrupted && sess != nil {
+		if len(genericRequests) > 0 && len(genericResponses) > 0 {
+			sess.MarkMockIncomplete(leftOutCaptureOrderInterrupted)
+			flushMock()
+		} else {
+			flushMock()
+			stopAt := reqTimestampMock
+			if stopAt.IsZero() {
+				stopAt = lastAt
+			}
+			sess.ReportStoppedOn(models.GENERIC, stopAt, leftOutCaptureOrderInterrupted)
+		}
+	} else {
+		flushMock()
+	}
 	leaveOutTail(len(genericResponses), resHeadAt, resTimestampMock)
 	// The connection has ended: the first exchange held until now is the
 	// test's when the connection's whole lay inside it (preambleHold), known
@@ -1041,13 +1073,16 @@ func readStream(fc *fakeconn.FakeConn, dir fakeconn.Direction, out chan<- chunkE
 	}
 }
 
-// streamedBefore is the session's capture order
-// (supervisor.Session.StreamedBefore): whether every chunk of dir captured
-// before the chunk numbered seq has gone on dir's stream, or never will, and
-// then how far into the stream they all are (end); while one may still go on
-// it, changed is closed once that may have changed. ok and changed are both
-// unset when the producer cannot say.
-type streamedBefore func(dir fakeconn.Direction, seq uint32) (end int64, ok bool, changed <-chan struct{})
+// leftOutCaptureOrderInterrupted is the reason reported when mergeByCapture
+// cannot confirm capture order against a session's Order producer (for
+// example, the opposing stream ended before reaching the confirmed byte offset,
+// Order refused with no wake channel, or Order flagged a new capture loss).
+const leftOutCaptureOrderInterrupted = "generic_capture_order_interrupted"
+
+// errCaptureOrderInterrupted is sent in-band from mergeByCapture to the pairer
+// when ordering fails closed, so earlier healthy chunks already queued on out
+// are processed before MarkCaptureLoss and MarkMockIncomplete take effect.
+var errCaptureOrderInterrupted = errors.New(leftOutCaptureOrderInterrupted)
 
 // mergeByCapture hands the events of the connection's two directions (in, the
 // client's first) on to out in the order they were captured, closing out once
@@ -1057,20 +1092,21 @@ type streamedBefore func(dir fakeconn.Direction, seq uint32) (end int64, ok bool
 // the next of each, its head. With both heads, the one captured first goes on
 // (fakeconn.Chunk.CapturedBefore: client and server chunks never share a
 // number). With one, it goes on once no chunk of the other direction captured
-// before it can come: the other has ended, or the session's capture order
-// (order) says every such chunk has gone on its stream and the other's reader
-// has handed on its stream through there (chunkEvent.through), so its head
-// would be here; until then the merge waits for the other's next event, or
-// for the order to change. The wait is on capture alone, never on the
-// network: a chunk the order waits on has reached the relay, and goes on its
-// stream, or is known never to, as the relay goes on; a stream the relay ends
-// ends the wait.
+// before it can come: when the session supplies capture order (sess.Order),
+// StreamedBefore must confirm every such chunk has gone on its stream and the
+// other's reader has handed on its stream through there (chunkEvent.through);
+// until then the merge waits for the other's next event, or for the order to
+// change. A clean io.EOF on the other direction ends the wait when Order still
+// says "may come" (!streamed && changed != nil) or confirms through >= end,
+// while Order's definitive negatives (bytes still owed at EOF: streamed &&
+// through < end, refusal: !streamed && changed == nil, or capture loss on the
+// session) and any non-clean-EOF end without through >= end fail closed by
+// sending errCaptureOrderInterrupted in-band on out and returning.
 //
 // What cannot be placed goes on in the order the merge received it: a chunk
 // its producer did not number (ConnSeq 0), two chunks with one number, and a
-// head whose producer cannot say its capture order (order says neither ok nor
-// changed: a session with no Session.Order, a test's; the relay always says),
-// as every chunk went on before.
+// session with no Session.Order (synthetic tests / unordered capture), as every
+// chunk went on before.
 //
 // It returns once stop has closed: nothing drains out after the main loop
 // returns. A select of it that finds stop and another case ready at once
@@ -1081,61 +1117,101 @@ type streamedBefore func(dir fakeconn.Direction, seq uint32) (end int64, ok bool
 // first, when set, is the connection's first chunk, the client's, read before
 // the readers started: the merge starts with it as the client's head, received
 // before anything else.
-func mergeByCapture(first *chunkEvent, in [2]<-chan chunkEvent, out chan<- chunkEvent, order streamedBefore, stop <-chan struct{}) {
+func mergeByCapture(first *chunkEvent, in [2]<-chan chunkEvent, out chan<- chunkEvent, sess *supervisor.Session, stop <-chan struct{}) {
 	defer close(out)
 	dirs := [2]fakeconn.Direction{fakeconn.FromClient, fakeconn.FromDest}
+	hasOrder := sess != nil && sess.Order != nil
 	var (
-		head    [2]chunkEvent
-		has     [2]bool
-		ended   [2]bool
-		through [2]int64
-		arrived [2]uint64 // when each head was received, for what cannot be placed
-		n       uint64
+		head     [2]chunkEvent
+		has      [2]bool
+		ended    [2]bool
+		endedErr [2]error // non-nil when the direction ended with a non-clean-EOF error
+		through  [2]int64
+		arrived  [2]uint64 // when each head was received, for what cannot be placed
+		n        uint64
 	)
 	if first != nil {
 		n++
 		head[0], has[0], arrived[0], through[0] = *first, true, n, first.through
 	}
 	// placed reports whether i's head can go on before anything the other
-	// direction has yet to hand on, and if not, what may tell when it can.
-	placed := func(i int) (ok bool, wake <-chan struct{}) {
+	// direction has yet to hand on, what may tell when it can, and whether
+	// ordering has been interrupted (fail-closed) when sess.Order is set.
+	placed := func(i int) (ok bool, wake <-chan struct{}, interrupted bool) {
 		o := 1 - i
 		seq := head[i].connSeq
-		if ended[o] || seq == 0 {
-			return true, nil
+		if seq == 0 || !hasOrder {
+			return true, nil, false
 		}
-		end, streamed, changed := order(dirs[o], seq)
-		switch {
-		case streamed:
-			return through[o] >= end, nil
-		case changed == nil:
-			return true, nil // the producer cannot say
-		default:
-			return false, changed
+		end, streamed, changed := sess.StreamedBefore(dirs[o], seq)
+		if sess.HasCaptureLoss() {
+			return false, nil, true
 		}
+		if ended[o] {
+			if endedErr[o] == nil {
+				// Clean io.EOF still honours Order's definitive negatives
+				// (bytes owed on the opposing stream, or refusal with nil
+				// wake channel); only a pending wait (!streamed && changed != nil)
+				// or confirmed through >= end allows head[i] to proceed.
+				if (streamed && through[o] < end) || (!streamed && changed == nil) {
+					return false, nil, true
+				}
+				return true, nil, false
+			}
+			// Non-clean-EOF end (fakeconn.ErrClosed, deadline, ErrUnnumbered):
+			// only allow head[i] if Order already confirmed through[o] >= end.
+			if streamed && through[o] >= end {
+				return true, nil, false
+			}
+			return false, nil, true
+		}
+		if streamed {
+			return through[o] >= end, nil, false
+		}
+		if changed == nil {
+			return false, nil, true
+		}
+		return false, changed, false
 	}
 	for {
 		pick := -1
 		var wake <-chan struct{}
 		switch {
 		case has[0] && has[1]:
-			pick = 0
-			c, d := head[0].connSeq, head[1].connSeq
 			switch {
-			case c != 0 && d != 0 && c != d:
-				if (fakeconn.Chunk{ConnSeq: d}).CapturedBefore(c) {
+			case head[0].err != nil:
+				// Drain end-of-stream events first so the opposing data head is
+				// still validated through placed() instead of bypassing it.
+				pick = 0
+			case head[1].err != nil:
+				pick = 1
+			default:
+				pick = 0
+				c, d := head[0].connSeq, head[1].connSeq
+				switch {
+				case c != 0 && d != 0 && c != d:
+					if (fakeconn.Chunk{ConnSeq: d}).CapturedBefore(c) {
+						pick = 1
+					}
+				case arrived[1] < arrived[0]:
 					pick = 1
 				}
-			case arrived[1] < arrived[0]:
-				pick = 1
 			}
 		case has[0] || has[1]:
 			i := 0
 			if has[1] {
 				i = 1
 			}
-			var ok bool
-			if ok, wake = placed(i); ok {
+			var ok, interrupted bool
+			ok, wake, interrupted = placed(i)
+			if interrupted {
+				select {
+				case out <- chunkEvent{err: errCaptureOrderInterrupted}:
+				case <-stop:
+				}
+				return
+			}
+			if ok {
 				pick = i
 			}
 		case ended[0] && ended[1]:
@@ -1165,8 +1241,13 @@ func mergeByCapture(first *chunkEvent, in [2]<-chan chunkEvent, out chan<- chunk
 			case ev.err != nil:
 				// The direction's end: it comes after every chunk of its
 				// direction, and goes on as a head that waits on nothing
-				// (it has no number), for its log.
+				// (it has no number), for its log. Track non-clean-EOF errors
+				// separately so placed() fails closed when Order has not
+				// confirmed the opposing head.
 				ended[i] = true
+				if !errors.Is(ev.err, io.EOF) {
+					endedErr[i] = ev.err
+				}
 				n++
 				head[i], has[i], arrived[i] = ev, true, n
 			default:
