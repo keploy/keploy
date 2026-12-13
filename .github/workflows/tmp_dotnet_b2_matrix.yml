@@ -1,0 +1,31 @@
+name: TMP Dotnet B2 Matrix (10+10)
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  dotnet-b2:
+    timeout-minutes: 10
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [without_vars, with_vars]
+        trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run dotnet dev-certs row alone (${{ matrix.arm }} #${{ matrix.trial }})
+        shell: pwsh
+        env:
+          KEPLOY_ROW_TOKEN_ELEVATED: "1"
+          KEPLOY_B2_MATRIX_ARM: ${{ matrix.arm }}
+        run: |
+          Write-Host "IMAGE_VERSION=$env:ImageVersion"
+          $sentinels = Get-ChildItem -Path "$env:USERPROFILE\.dotnet" -Filter "*.dotnetFirstUseSentinel" -ErrorAction SilentlyContinue
+          Write-Host "FIRST_USE_SENTINELS_BEFORE=$(if ($sentinels) { ($sentinels.Name -join ',') } else { 'NONE' })"
+          Get-ChildItem env:DOTNET_* | Sort-Object Name | ForEach-Object { Write-Host "ENV $($_.Name)=$($_.Value)" }
+          go test -count=1 -v -run "^TestWindowsStoreDotnetDevCertsTrusted$" ./pkg/agent/proxy/tls/

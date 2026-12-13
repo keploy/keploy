@@ -411,47 +411,78 @@ func TestWindowsStoreDotnetDevCertsTrusted(t *testing.T) {
 	t.Setenv(envSSLCertFile, "")
 	t.Setenv(envSSLCertDir, "")
 
-	// Disable .NET SDK first-run experience, telemetry, logo, MSBuild server,
-	// and implicit ASP.NET cert generation so cold runners do not stall
-	// `dotnet dev-certs https` on first-use initialization.
-	dotnetEnv := append(os.Environ(),
-		"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1",
-		"DOTNET_CLI_TELEMETRY_OPTOUT=1",
-		"DOTNET_NOLOGO=1",
-		"DOTNET_GENERATE_ASPNET_CERTIFICATE=false",
-		"DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1",
-	)
+	var dotnetEnv []string
+	if os.Getenv("KEPLOY_B2_MATRIX_ARM") != "without_vars" {
+		dotnetEnv = append(os.Environ(),
+			"DOTNET_CLI_TELEMETRY_OPTOUT=1",
+			"DOTNET_GENERATE_ASPNET_CERTIFICATE=false",
+			"DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1",
+		)
+	} else {
+		dotnetEnv = os.Environ()
+	}
+
+	dumpDotnetProcessTree := func(label string, pid int) string {
+		dumpCtx, dumpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer dumpCancel()
+		ps := fmt.Sprintf(`
+$procs = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq %d -or $_.ParentProcessId -eq %d -or $_.Name -like '*dotnet*' }
+foreach ($p in $procs) {
+  Write-Output ("PROC pid={0} ppid={1} name={2} cmd={3}" -f $p.ProcessId, $p.ParentProcessId, $p.Name, $p.CommandLine)
+  try {
+    $gp = Get-Process -Id $p.ProcessId -ErrorAction Stop
+    foreach ($th in $gp.Threads) {
+      Write-Output ("  THREAD tid={0} state={1} waitReason={2} cpu={3}" -f $th.Id, $th.ThreadState, $th.WaitReason, $th.TotalProcessorTime)
+    }
+  } catch {
+    Write-Output ("  THREAD_ERR={0}" -f $_)
+  }
+}
+`, pid, pid)
+		out, derr := exec.CommandContext(dumpCtx, "powershell", "-NoProfile", "-Command", ps).CombinedOutput()
+		return fmt.Sprintf("=== %s PROCESS DUMP (err=%v) ===\n%s", label, derr, string(out))
+	}
+
+	runDotnetCmd := func(label string, timeout time.Duration, args ...string) (string, time.Duration, error) {
+		start := time.Now()
+		cmd := exec.Command(dotnetPath, args...)
+		cmd.Env = dotnetEnv
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		if err := cmd.Start(); err != nil {
+			return "", time.Since(start), err
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			return buf.String(), time.Since(start), err
+		case <-time.After(timeout):
+			dump := dumpDotnetProcessTree(label, cmd.Process.Pid)
+			_ = cmd.Process.Kill()
+			<-done
+			return buf.String() + "\n" + dump, time.Since(start), fmt.Errorf("timed out after %v", timeout)
+		}
+	}
 
 	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cleanCancel()
-		cleanCmd := exec.CommandContext(cleanCtx, dotnetPath, "dev-certs", "https", "--clean")
-		cleanCmd.Env = dotnetEnv
-		_ = cleanCmd.Run()
+		_, _, _ = runDotnetCmd("clean", 20*time.Second, "dev-certs", "https", "--clean")
 	})
 
-	genStart := time.Now()
-	genCtx, genCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer genCancel()
-	genCmd := exec.CommandContext(genCtx, dotnetPath, "dev-certs", "https")
-	genCmd.Env = dotnetEnv
-	if out, err := genCmd.CombinedOutput(); err != nil {
-		t.Fatalf("dotnet dev-certs https failed after %v (err=%v): %s", time.Since(genStart), err, string(out))
+	genOut, genElapsed, err := runDotnetCmd("gen", 30*time.Second, "dev-certs", "https", "--verbose")
+	if err != nil {
+		t.Fatalf("dotnet dev-certs https --verbose failed after %v (err=%v):\n%s", genElapsed, err, genOut)
 	}
-	genElapsed := time.Since(genStart)
+	t.Logf("DOTNET_GEN_VERBOSE (elapsed=%v):\n%s", genElapsed, genOut)
 
 	tmpDir := t.TempDir()
 	devCertPath := filepath.Join(tmpDir, "devcert.crt")
 	devKeyPath := filepath.Join(tmpDir, "devcert.key")
-	expStart := time.Now()
-	expCtx, expCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer expCancel()
-	exportCmd := exec.CommandContext(expCtx, dotnetPath, "dev-certs", "https", "-ep", devCertPath, "--format", "PEM", "--no-password")
-	exportCmd.Env = dotnetEnv
-	if expOut, err := exportCmd.CombinedOutput(); err != nil {
-		t.Fatalf("dotnet dev-certs https export failed after %v (%v): %s", time.Since(expStart), err, string(expOut))
+	expOut, expElapsed, err := runDotnetCmd("export", 30*time.Second, "dev-certs", "https", "-ep", devCertPath, "--format", "PEM", "--no-password", "--verbose")
+	if err != nil {
+		t.Fatalf("dotnet dev-certs https export --verbose failed after %v (err=%v):\n%s", expElapsed, err, expOut)
 	}
-	expElapsed := time.Since(expStart)
 	devPEM, err := os.ReadFile(devCertPath)
 	if err != nil {
 		t.Fatalf("read exported dev cert: %v", err)
