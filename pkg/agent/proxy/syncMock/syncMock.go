@@ -4727,12 +4727,12 @@ func (m *SyncMockManager) CloseOutChan() {
 	// The agent is stopping: what it left uncaptured since its recording
 	// ended, if one has, is said now (recording_end.go).
 	m.SayNotCaptured()
-	m.decideUndecided(true)
 	// Graceful-stop drain: flush every still-attributable buffered mock
 	// before sealing the channel. The periodic flush ticker stops one step
 	// earlier in shutdown, so a late-decoded teardown mock would otherwise be
 	// discarded here and orphan its test case.
 	m.FlushOwnedWindows()
+	m.decideUndecided(true)
 	// Rescue any remaining unowned read-only mocks (e.g. from sampled-out
 	// requests within StaleHorizon of shutdown) into the deduplicated session
 	// read-through tier before sealing outChan.
@@ -4929,7 +4929,8 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	if m == nil {
 		return
 	}
-	m.decideUndecided(false)
+	// Held mocks decided now go out after the buffer's, behind the connection mocks that came before them.
+	defer m.decideUndecided(false)
 
 	var tally dropTally
 

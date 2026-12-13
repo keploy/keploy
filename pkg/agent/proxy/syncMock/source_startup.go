@@ -33,7 +33,7 @@ func (m *SyncMockManager) SetSourceOf(of func(*models.Mock) string) {
 	m.mu.Unlock()
 }
 
-// SetSourcesReadThrough lets a late-window manager decide a held mock once readThrough(at) says every request begun by at was signalled.
+// SetSourcesReadThrough, which a late-window manager should wire, decides a held mock once readThrough(at) says every request begun by at was signalled; without it the mock waits for StaleHorizon and goes out after its pod's first request's.
 func (m *SyncMockManager) SetSourcesReadThrough(readThrough func(at time.Time) bool) {
 	if readThrough == nil {
 		m.srcReadThrough.Store(nil)

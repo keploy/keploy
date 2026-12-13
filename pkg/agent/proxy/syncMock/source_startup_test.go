@@ -96,6 +96,38 @@ func mappedNow(ch chan models.TestMockMapping) map[string]int {
 	}
 }
 
+// lateBootOfB is lateWithMappings' manager in which pod B opened a connection (handshake) and ran a boot query on it.
+func lateBootOfB(t *testing.T, readThrough bool, set func(*SyncMockManager)) (*SyncMockManager, chan *models.Mock, time.Time, map[*models.Mock]string) {
+	t.Helper()
+	var through time.Time
+	m, out, now := podsPastWindowWith(t, 16, func(m *SyncMockManager) {
+		m.SetWindowsOpenLate()
+		if set != nil {
+			set(m)
+		}
+		if readThrough {
+			m.SetSourcesReadThrough(func(at time.Time) bool { return !at.After(through) })
+		}
+	})
+	through = now
+	hs := podHandshakeAt(t, "B", now.Add(-400*time.Millisecond))
+	boot := podMockAt("B", now.Add(-300*time.Millisecond))
+	m.AddMock(hs)
+	m.AddMock(boot)
+	return m, out, now, map[*models.Mock]string{hs: "handshake", boot: "bootQuery"}
+}
+
+// deliveredAs names, in order, the mocks of names handed on so far.
+func deliveredAs(out chan *models.Mock, names map[*models.Mock]string) []string {
+	var got []string
+	for len(out) > 0 {
+		if n, ok := names[<-out]; ok {
+			got = append(got, n)
+		}
+	}
+	return got
+}
+
 func drainOut(out chan *models.Mock) {
 	for len(out) > 0 {
 		<-out
@@ -381,6 +413,44 @@ func TestALateWindowPodsHandshakeBeforeItsFirstRequestGoesOutBeforeThatRequestsC
 	}
 	if fmt.Sprint(got) != "[handshake op]" {
 		t.Fatalf("pod B's mocks went out as %v, want its handshake before its first request's op", got)
+	}
+}
+
+func TestAHeldBootQueryGoesOutAfterItsConnectionsBufferedHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		readThrough bool
+		run         func(*SyncMockManager)
+	}{
+		{"tick with read-through", true, (*SyncMockManager).FlushOwnedWindows},
+		{"EndRecording", false, (*SyncMockManager).EndRecording},
+		{"CloseOutChan", false, (*SyncMockManager).CloseOutChan},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, out, _, names := lateBootOfB(t, tc.readThrough, nil)
+			tc.run(m)
+			if got := deliveredAs(out, names); fmt.Sprint(got) != "[handshake bootQuery]" {
+				t.Fatalf("pod B's mocks went out as %v, want its handshake before the boot query run on its connection", got)
+			}
+		})
+	}
+}
+
+func TestAPerPodDestinationsHeldBootQueryGoesOutBetweenItsHandshakeAndFirstOp(t *testing.T) {
+	m, out, now, names := lateBootOfB(t, true, func(m *SyncMockManager) {
+		m.SetDestinationOf(podOf, func() string { return "A" })
+	})
+	m.FlushOwnedWindows()
+	got := deliveredAs(out, names)
+	start := now.Add(100 * time.Millisecond)
+	op := podMockAt("B", start.Add(10*time.Millisecond))
+	names[op] = "op"
+	m.AddMock(op)
+	m.SetFirstRequestSignaledFrom("B", start)
+	m.ResolveRange(start, start.Add(50*time.Millisecond), "b-1", true, true)
+	got = append(got, deliveredAs(out, names)...)
+	if fmt.Sprint(got) != "[handshake bootQuery op]" {
+		t.Fatalf("pod B's mocks went out as %v, want its handshake, its boot query, then its first request's op", got)
 	}
 }
 
