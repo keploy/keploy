@@ -230,6 +230,42 @@ type CaptureLossDrainer interface {
 	DrainCaptureLosses(ctx context.Context) error
 }
 
+type finalCaptureLossReadKey struct{}
+
+// FinalCaptureLossReadQuery is the query parameter, set to "1", by which a
+// final capture-loss read (WithFinalCaptureLossRead) reaches the agent over
+// HTTP: GET /agent/capturelosses?final=1 and
+// GET /agent/capturelosses/uncharged?final=1.
+const FinalCaptureLossReadQuery = "final"
+
+// WithFinalCaptureLossRead marks ctx as the final capture-loss read after the
+// application has stopped and before the agent stops, so a CaptureLossDrainer
+// can distinguish mid-run reads from the final drain (for example, to run a
+// bounded barrier for processes still alive at stop).
+//
+// Final does not mean last: later non-final reads may follow (such as per-test
+// reads while trailing frames drain after the stop), and capture may continue
+// from processes still alive. Drainers must not treat a final read as the end
+// of capture (do not stop background reclamation or close capture servers on
+// it), and must decide each slot at most once so a repeated final read or a
+// subsequent exit pass never double-names the same loss.
+func WithFinalCaptureLossRead(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, finalCaptureLossReadKey{}, true)
+}
+
+// IsFinalCaptureLossRead reports whether ctx is marked as the final
+// capture-loss read (WithFinalCaptureLossRead).
+func IsFinalCaptureLossRead(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	final, _ := ctx.Value(finalCaptureLossReadKey{}).(bool)
+	return final
+}
+
 // CaptureLossErrReporter is the optional extension implemented by hooks whose
 // count of a capture loss could not start (under the proven switch): while
 // CaptureLossesErr is not nil, what it would count is unknown, never 0, and

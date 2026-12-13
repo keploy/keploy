@@ -14,19 +14,22 @@ package http_test
 import (
 	"context"
 	"errors"
-	"go.keploy.io/server/v3/pkg/service/mock"
-	"go.keploy.io/server/v3/pkg/service/record"
-	"go.keploy.io/server/v3/pkg/service/replay"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"go.keploy.io/server/v3/config"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/routes"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
+	"go.keploy.io/server/v3/pkg/service/mock"
+	"go.keploy.io/server/v3/pkg/service/record"
+	"go.keploy.io/server/v3/pkg/service/replay"
 	"go.uber.org/zap"
 )
 
@@ -168,5 +171,113 @@ func TestGetCaptureLossesReadsWhatTheAgentCounted(t *testing.T) {
 	t.Cleanup(older.Close)
 	if _, err := newClient(t, older.URL+"/agent").GetCaptureLosses(context.Background()); !errors.Is(err, models.ErrCaptureLossesUnsupported) {
 		t.Fatalf("an agent older than the route: %v", err)
+	}
+}
+
+type finalDrainingHooks struct {
+	coreAgent.Hooks
+	mu    sync.Mutex
+	flags []bool
+}
+
+func (h *finalDrainingHooks) DrainCaptureLosses(ctx context.Context) error {
+	h.mu.Lock()
+	h.flags = append(h.flags, coreAgent.IsFinalCaptureLossRead(ctx))
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *finalDrainingHooks) CaptureLosses() models.CaptureLosses { return nil }
+
+func (h *finalDrainingHooks) recorded() []bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]bool(nil), h.flags...)
+}
+
+type finalDrainingReporter struct {
+	mu    sync.Mutex
+	flags []bool
+}
+
+func (r *finalDrainingReporter) DrainCaptureLosses(ctx context.Context) error {
+	r.mu.Lock()
+	r.flags = append(r.flags, coreAgent.IsFinalCaptureLossRead(ctx))
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *finalDrainingReporter) CaptureLosses() models.CaptureLosses { return nil }
+
+func (r *finalDrainingReporter) recorded() []bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]bool(nil), r.flags...)
+}
+
+func TestGetCaptureLossesPropagatesFinalFlagToDrainer(t *testing.T) {
+	hooks := &finalDrainingHooks{}
+	extra := &finalDrainingReporter{}
+	t.Cleanup(coreAgent.RegisterCaptureLossReporter(extra))
+
+	svc := agentsvc.New(zap.NewNop(), hooks, nil, nil, nil, &config.Config{})
+	client := newClient(t, agentWith(t, svc))
+
+	if _, err := client.GetCaptureLosses(context.Background()); err != nil {
+		t.Fatalf("mid-run GetCaptureLosses failed: %v", err)
+	}
+	if _, err := client.GetCaptureLosses(coreAgent.WithFinalCaptureLossRead(context.Background())); err != nil {
+		t.Fatalf("final GetCaptureLosses failed: %v", err)
+	}
+	if _, _, err := client.GetCaptureLossesAndAgent(context.Background()); err != nil {
+		t.Fatalf("second mid-run GetCaptureLossesAndAgent failed: %v", err)
+	}
+	if _, _, err := client.GetCaptureLossesAndAgent(coreAgent.WithFinalCaptureLossRead(context.Background())); err != nil {
+		t.Fatalf("final GetCaptureLossesAndAgent failed: %v", err)
+	}
+
+	want := []bool{false, true, false, true}
+	if got := hooks.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("hooks DrainCaptureLosses final flags = %v, want %v", got, want)
+	}
+	if got := extra.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("registered reporter DrainCaptureLosses final flags = %v, want %v", got, want)
+	}
+}
+
+type finalDrainStubProxy struct {
+	coreAgent.Proxy
+}
+
+func (finalDrainStubProxy) Record(context.Context, chan<- *models.Mock, models.OutgoingOptions) error {
+	return nil
+}
+
+func TestGetUnchargedCaptureLossesPropagatesFinalFlagToDrainer(t *testing.T) {
+	hooks := &finalDrainingHooks{}
+	extra := &finalDrainingReporter{}
+	t.Cleanup(coreAgent.RegisterCaptureLossReporter(extra))
+
+	svc := agentsvc.New(zap.NewNop(), hooks, finalDrainStubProxy{}, nil, nil, &config.Config{})
+	if _, err := svc.GetOutgoing(context.Background(), models.OutgoingOptions{}); err != nil {
+		t.Fatalf("GetOutgoing failed to start session: %v", err)
+	}
+	client := newClient(t, agentWith(t, svc))
+
+	if _, err := client.GetUnchargedCaptureLosses(context.Background()); err != nil {
+		t.Fatalf("mid-run GetUnchargedCaptureLosses failed: %v", err)
+	}
+	if _, err := client.GetUnchargedCaptureLosses(coreAgent.WithFinalCaptureLossRead(context.Background())); err != nil {
+		t.Fatalf("final GetUnchargedCaptureLosses failed: %v", err)
+	}
+
+	// First drain is GetOutgoing's baseline mark (non-final), followed by the
+	// non-final and final GetUnchargedCaptureLosses calls.
+	want := []bool{false, false, true}
+	if got := hooks.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("hooks DrainCaptureLosses final flags = %v, want %v", got, want)
+	}
+	if got := extra.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("registered reporter DrainCaptureLosses final flags = %v, want %v", got, want)
 	}
 }

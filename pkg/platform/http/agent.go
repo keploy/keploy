@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/token"
 
@@ -2688,6 +2689,9 @@ type lossesAnswer struct {
 // getCaptureLossesAndAgent is GetCaptureLossesAndAgent's exchange, unbounded.
 func (a *AgentClient) getCaptureLossesAndAgent(ctx context.Context) (models.CaptureLosses, string, error) {
 	url := fmt.Sprintf("%s/capturelosses", a.conf.AgentURI())
+	if coreAgent.IsFinalCaptureLossRead(ctx) {
+		url += "?" + coreAgent.FinalCaptureLossReadQuery + "=1"
+	}
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create request: %w", err)
@@ -2729,6 +2733,9 @@ func (a *AgentClient) GetUnchargedCaptureLosses(ctx context.Context) (models.Cap
 // unbounded.
 func (a *AgentClient) getUnchargedCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
 	url := fmt.Sprintf("%s/capturelosses/uncharged", a.conf.AgentURI())
+	if coreAgent.IsFinalCaptureLossRead(ctx) {
+		url += "?" + coreAgent.FinalCaptureLossReadQuery + "=1"
+	}
 	req, err := newAgentRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)

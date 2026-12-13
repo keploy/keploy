@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
@@ -26,18 +27,17 @@ var errCountSilent = errors.New("the keploy agent did not answer its count of fa
 // own runnable time. Tests set one they drive.
 var caReadClock stall.Clock
 
-// caRejectWatch is, with the proven switch off, the one thing keploy record
-// says of the TLS handshakes its proxy saw fail: a client that rejected the
-// certificate keploy answered with (it does not trust keploy's CA: a
-// client that pins its own CA file, one whose runtime reads only the OS
-// trust store) made a call keploy neither recorded nor can replay, and the
-// recording otherwise ends as if it held everything. It names the test
-// cases that were recorded while such a handshake failed, and how many failed
-// after the last one, in one WARN when the recording ends. It counts only
-// failed handshakes (models.CaptureLossTLSAbort); one a client hung up on
-// (tls_handshake_abandoned) cannot be told from a client that gave up, and
-// is left to the proven switch. A count it cannot read is left unsaid: it is
-// a diagnostic, and says nothing it did not see.
+// caRejectWatch is, with the proven switch off, keploy record's warning watch
+// for judged capture losses: failed TLS handshakes with keploy's proxy
+// (models.CaptureLossTLSAbort, e.g. a client that pins its own CA and rejects
+// keploy's certificate) and other judged capture losses (such as unrecorded
+// connections or dropped capture bytes). It names the test cases recorded while
+// those losses occurred, how many occurred after the last test case, and the
+// loss details at WARN when the recording ends, without failing the recording.
+// NotJudged kinds (such as tls_handshake_abandoned) and Evidence kinds are left
+// to the proven switch. If the starting baseline read or the final read fails
+// for any reason other than models.ErrCaptureLossesUnsupported, it emits a WARN
+// without failing the recording.
 //
 // The base read is made as capture begins, on record's context, and waited
 // for: a stop during it ends it, and the watch is then off for the
@@ -86,11 +86,18 @@ type caRejectWatch struct {
 	reading  bool
 	idle     chan struct{}
 	finished bool
-	// finalAsked: the final read has been asked for; covered: a read made
-	// since then answered, so every call the app made before the stop is in
-	// what the reads counted, whichever test case's they are (finish).
-	finalAsked bool
-	covered    bool
+	// finalAsked: the final read has been asked for; finalSent: the first read
+	// after finalAsked was marked with coreAgent.WithFinalCaptureLossRead so
+	// later coalesced or post-final reads stay non-final; finalReadOK and
+	// finalReadErr record whether that final-marked read succeeded or failed;
+	// covered: a read made since then answered, so every call the app made
+	// before the stop is in what the reads counted, whichever test case's they
+	// are (finish).
+	finalAsked   bool
+	finalSent    bool
+	finalReadOK  bool
+	finalReadErr error
+	covered      bool
 	// pending is the test cases saved since the last read that counted them,
 	// and inflight those the read out counts.
 	pending  []string
@@ -110,18 +117,35 @@ type caRejectWatch struct {
 		n    uint64
 		to   models.CaptureLoss
 	}
+	// Non-TLS-abort judged capture losses tracked in parallel so default mode
+	// warns once at finish with kind, count, and detail without per-poll spam.
+	otherLast   models.CaptureLosses
+	otherDuring models.CaptureLosses
+	otherTests  []string
+	otherTail   struct {
+		read   bool
+		losses models.CaptureLosses
+	}
 }
 
-// newCARejectWatch marks the agent's count of failed handshakes as capture
-// begins; nil when it cannot be read.
+// newCARejectWatch marks the agent's capture-loss counts as capture begins;
+// nil when they cannot be read.
 func newCARejectWatch(ctx context.Context, logger *zap.Logger, reader CaptureLossReader) *caRejectWatch {
 	c := &caRejectWatch{logger: logger, reader: reader, ctx: ctx, stall: stall.HangBudget, clock: caReadClock, every: drainProgressEvery}
-	n, _, err := c.boundedRead(ctx)
+	losses, err := c.boundedRead(ctx)
 	if err != nil {
-		logger.Debug("keploy cannot read its agent's count of failed TLS handshakes; it will not say which test cases a client that rejected keploy's certificate was recorded in", zap.Error(err))
+		if errors.Is(err, models.ErrCaptureLossesUnsupported) || ctx.Err() != nil {
+			logger.Debug("keploy cannot read its agent's count of failed TLS handshakes; it will not say which test cases a client that rejected keploy's certificate was recorded in", zap.Error(err))
+		} else {
+			logger.Warn("keploy could not read its agent's starting capture-loss baseline; capture completeness is not checked for this recording",
+				zap.Error(err),
+				zap.String("next_step", "check the agent's log for why its capture-loss baseline could not be read, then re-record"))
+		}
 		return nil
 	}
+	n, _ := failedHandshakes(losses)
 	c.last = n
+	c.otherLast = nonTLSJudged(losses)
 	return c
 }
 
@@ -135,6 +159,14 @@ func failedHandshakes(losses models.CaptureLosses) (uint64, models.CaptureLoss) 
 		}
 	}
 	return 0, models.CaptureLoss{}
+}
+
+// nonTLSJudged returns the judged capture losses in losses other than
+// CaptureLossTLSAbort, which has its own dedicated CA-rejection warning.
+// NotJudged and Evidence kinds are excluded.
+func nonTLSJudged(losses models.CaptureLosses) models.CaptureLosses {
+	judged, _ := losses.Split()
+	return judged.Without(models.CaptureLossTLSAbort)
 }
 
 // stopProof is a context the stop does not end, as ctx is: only its own
@@ -152,10 +184,10 @@ func stopProof(ctx context.Context) (context.Context, context.CancelFunc) {
 	return readCtx, cancelRead
 }
 
-// boundedRead reads the agent's count (failedHandshakes) on ctx, which ends
-// it, given up once keploy had c.stall of its own runnable time to run
-// without an answer: a starved keploy is not taken for a silent agent.
-func (c *caRejectWatch) boundedRead(ctx context.Context) (uint64, models.CaptureLoss, error) {
+// boundedRead reads the agent's capture losses on ctx, which ends it, given
+// up once keploy had c.stall of its own runnable time to run without an
+// answer: a starved keploy is not taken for a silent agent.
+func (c *caRejectWatch) boundedRead(ctx context.Context) (models.CaptureLosses, error) {
 	readCtx, cancelRead := context.WithCancel(ctx)
 	defer cancelRead()
 	type answer struct {
@@ -173,15 +205,14 @@ func (c *caRejectWatch) boundedRead(ctx context.Context) (uint64, models.Capture
 		select {
 		case a := <-got:
 			if a.err != nil {
-				return 0, models.CaptureLoss{}, a.err
+				return nil, a.err
 			}
-			n, to := failedHandshakes(a.losses)
-			return n, to, nil
+			return a.losses, nil
 		case <-ctx.Done():
-			return 0, models.CaptureLoss{}, ctx.Err()
+			return nil, ctx.Err()
 		case <-m.Wait():
 			if m.Expired() {
-				return 0, models.CaptureLoss{}, errCountSilent
+				return nil, errCountSilent
 			}
 		}
 	}
@@ -246,14 +277,29 @@ func (c *caRejectWatch) readAll() {
 		c.pending = nil
 		c.inflight = names
 		afterFinal := c.finalAsked
+		markFinal := afterFinal && !c.finalSent
+		if markFinal {
+			c.finalSent = true
+		}
 		c.mu.Unlock()
 
 		readCtx, cancelRead := stopProof(c.ctx)
-		n, to, err := c.boundedRead(readCtx)
+		if markFinal {
+			readCtx = coreAgent.WithFinalCaptureLossRead(readCtx)
+		}
+		losses, err := c.boundedRead(readCtx)
 		cancelRead()
 
 		c.mu.Lock()
 		c.inflight = nil // finish, if it came first, has taken them
+		if markFinal && !c.finished {
+			if err != nil {
+				c.finalReadErr = err
+			} else {
+				c.finalReadOK = true
+				c.finalReadErr = nil
+			}
+		}
 		if err == nil && afterFinal && !c.finished {
 			c.covered = true
 		}
@@ -265,6 +311,7 @@ func (c *caRejectWatch) readAll() {
 			c.logger.Debug("keploy could not read its agent's count of failed TLS handshakes; the next read counts what it missed",
 				zap.Int("testCases", len(names)), zap.Error(err))
 		case len(names) > 0:
+			n, to := failedHandshakes(losses)
 			grew := growth(c.last, n)
 			c.last = n
 			c.tail.read = false
@@ -273,8 +320,17 @@ func (c *caRejectWatch) readAll() {
 				c.tests = append(c.tests, names...)
 				c.to = to
 			}
+			other := nonTLSJudged(losses)
+			if otherDelta := other.Since(c.otherLast); len(otherDelta) > 0 {
+				c.otherDuring = c.otherDuring.Plus(otherDelta)
+				c.otherTests = append(c.otherTests, names...)
+			}
+			c.otherLast = other
+			c.otherTail.read = false
 		default:
+			n, to := failedHandshakes(losses)
 			c.tail.read, c.tail.n, c.tail.to = true, n, to
+			c.otherTail.read, c.otherTail.losses = true, nonTLSJudged(losses)
 		}
 		c.mu.Unlock()
 	}
@@ -383,10 +439,14 @@ func (c *caRejectWatch) finish(testSetID string) {
 	if c == nil {
 		return
 	}
-	c.wait(true)
+	waited := c.wait(true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.finished = true
+	finalErr := c.finalReadErr
+	if finalErr == nil && !waited && c.finalAsked && !c.finalReadOK {
+		finalErr = context.Canceled
+	}
 	// Test cases whose reads did not come, or were still out: a wait the
 	// user stopped, or a read asked as finish began (a consumer of a record
 	// drain that gave up).
@@ -398,6 +458,11 @@ func (c *caRejectWatch) finish(testSetID string) {
 			to = c.tail.to
 		}
 	}
+	var otherBeyond models.CaptureLosses
+	if c.otherTail.read {
+		otherBeyond = c.otherTail.losses.Since(c.otherLast)
+	}
+	otherTotal := c.otherDuring.Plus(otherBeyond)
 	// Test cases whose reads did not come: a read made since the final one
 	// was asked, when nothing it saw is beyond the last counted, saw what
 	// they failed too (their calls came before the stop).
@@ -414,6 +479,8 @@ func (c *caRejectWatch) finish(testSetID string) {
 				zap.String("testSetID", testSetID), zap.Strings("testCasesNotChecked", notChecked),
 				zap.String("next_step", "if a client of the app pins its own CA, make it trust keploy's CA ("+caDocs+"), then re-record these test cases"))
 		}
+		c.warnOtherLosses(testSetID, otherTotal, otherBeyond, unread)
+		c.warnFinalReadFailed(testSetID, finalErr)
 		return
 	}
 	fields := []zap.Field{zap.String("testSetID", testSetID)}
@@ -441,4 +508,66 @@ func (c *caRejectWatch) finish(testSetID string) {
 	fields = append(fields, zap.String("next_step", next))
 	c.logger.Warn(fmt.Sprintf("%d TLS handshake(s) with keploy's proxy failed while this recording ran (a client that does not trust keploy's CA rejects keploy's certificate); those calls are not recorded", n), fields...)
 	sayWhole(c.console, "test set "+testSetID+", the last failed TLS handshake", to.LogWhat(), to.ReportWhat())
+	c.warnOtherLosses(testSetID, otherTotal, otherBeyond, unread)
+	c.warnFinalReadFailed(testSetID, finalErr)
+}
+
+// warnFinalReadFailed emits a WARN when the final-marked capture-loss read did
+// not succeed for any reason other than ErrCaptureLossesUnsupported, without
+// failing default-mode recording.
+func (c *caRejectWatch) warnFinalReadFailed(testSetID string, finalErr error) {
+	if !c.finalAsked || c.finalReadOK || finalErr == nil || errors.Is(finalErr, models.ErrCaptureLossesUnsupported) {
+		return
+	}
+	c.logger.Warn("keploy could not read whether its agent captured every call after the last test case; capture losses after it may be unnamed",
+		zap.String("testSetID", testSetID),
+		zap.Error(finalErr),
+		zap.String("next_step", "check the agent's log for why its count could not be read, then re-record"))
+}
+
+// warnOtherLosses emits one WARN at finish summarizing any non-TLS-abort
+// judged capture losses counted while the recording ran, naming the kinds,
+// total count, and detail without failing the recording.
+func (c *caRejectWatch) warnOtherLosses(testSetID string, total, beyond models.CaptureLosses, unread []string) {
+	if len(total) == 0 {
+		return
+	}
+	kinds := make([]string, 0, len(total))
+	var count uint64
+	for _, l := range total {
+		kinds = append(kinds, string(l.Kind))
+		count += l.Count
+	}
+	var afterCount uint64
+	for _, l := range beyond {
+		afterCount += l.Count
+	}
+	notChecked := unread
+	if c.covered && afterCount == 0 {
+		notChecked = nil
+	}
+	fields := []zap.Field{
+		zap.String("testSetID", testSetID),
+		zap.Strings("kinds", kinds),
+		zap.Uint64("count", count),
+		zap.String("reason", total.LogText()),
+	}
+	next := "fix what the reason names, then record again"
+	if len(c.otherTests) > 0 {
+		fields = append(fields, zap.Strings("testCases", c.otherTests))
+	}
+	switch {
+	case afterCount > 0 && len(notChecked) > 0:
+		fields = append(fields, zap.Uint64("inTheseOrAfterTheLastTestCase", afterCount), zap.Strings("testCasesNotChecked", notChecked))
+	case afterCount > 0:
+		fields = append(fields, zap.Uint64("afterTheLastTestCase", afterCount))
+	case len(notChecked) > 0:
+		fields = append(fields, zap.Strings("testCasesNotChecked", notChecked))
+	}
+	if len(c.otherTests) > 0 || (afterCount > 0 && len(notChecked) > 0) {
+		next = "fix what the reason names, then re-record these test cases"
+	}
+	fields = append(fields, zap.String("next_step", next))
+	c.logger.Warn("keploy's agent could not capture every call while this recording ran; those calls may be missing from the recording", fields...)
+	sayWhole(c.console, "test set "+testSetID+", capture losses during recording", total.LogText(), total.Text())
 }
