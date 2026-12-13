@@ -21,6 +21,21 @@ func podMockAt(pod string, at time.Time) *models.Mock {
 	return mk
 }
 
+// podHandshakeAt is pod's session-lifetime mock (a Mongo handshake) requested at at.
+func podHandshakeAt(t *testing.T, pod string, at time.Time) *models.Mock {
+	t.Helper()
+	mk := &models.Mock{Kind: models.Mongo, Spec: models.MockSpec{
+		Metadata:         map[string]string{"type": "config", "pod": pod},
+		ReqTimestampMock: at,
+		ResTimestampMock: at.Add(time.Millisecond),
+	}}
+	mk.DeriveLifetime()
+	if !ownedByNoWindow(mk) {
+		t.Fatalf("fixture: the handshake is a %v mock a window owns", mk.TestModeInfo.Lifetime)
+	}
+	return mk
+}
+
 // podsPastWindow is a manager of pods whose pod A signalled its request and resolved a full start-up window.
 func podsPastWindow(t *testing.T) (*SyncMockManager, chan *models.Mock, time.Time) {
 	t.Helper()
@@ -341,6 +356,31 @@ func TestALateWindowPodsFirstRequestMockBeforeItsSignalIsMappedToItsTestCase(t *
 	}
 	if b.TestModeInfo.IsStartup {
 		t.Fatal("pod B's first request's call is tagged start-up past the window")
+	}
+}
+
+func TestALateWindowPodsHandshakeBeforeItsFirstRequestGoesOutBeforeThatRequestsCall(t *testing.T) {
+	m, out, _, now := lateWithMappings(t)
+	start := now.Add(100 * time.Millisecond)
+	hs := podHandshakeAt(t, "B", start.Add(-50*time.Millisecond))
+	op := podMockAt("B", start.Add(10*time.Millisecond))
+	m.AddMock(hs)
+	m.AddMock(op)
+	m.SetFirstRequestSignaledFrom("B", start)
+	m.ResolveRange(start, start.Add(50*time.Millisecond), "b-1", true, true)
+	m.clock = func() time.Time { return now.Add(StaleHorizon + time.Second) }
+	m.FlushOwnedWindows()
+	var got []string
+	for len(out) > 0 {
+		switch <-out {
+		case hs:
+			got = append(got, "handshake")
+		case op:
+			got = append(got, "op")
+		}
+	}
+	if fmt.Sprint(got) != "[handshake op]" {
+		t.Fatalf("pod B's mocks went out as %v, want its handshake before its first request's op", got)
 	}
 }
 

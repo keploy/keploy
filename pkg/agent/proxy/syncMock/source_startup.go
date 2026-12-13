@@ -54,12 +54,12 @@ func (m *SyncMockManager) SetFirstRequestSignaledFrom(src string, at time.Time) 
 	}
 	first, ok := m.srcFirst[src]
 	switch {
-	case !ok:
+	case ok && first.IsZero():
+		return
+	case !ok || at.IsZero() || at.Before(first):
 		first = at
-	case first.IsZero() || at.IsZero():
-		first = time.Time{}
-	case at.Before(first):
-		first = at
+	default:
+		return
 	}
 	if m.srcFirst == nil {
 		m.srcFirst = make(map[string]time.Time)
@@ -97,7 +97,8 @@ func (m *SyncMockManager) sourceDecisionLocked(src string, mock *models.Mock) (b
 	case !m.windowsOpenLate:
 		return true, false
 	}
-	return false, !at.IsZero()
+	// One no window owns rides the buffer as without sources, keeping its place among its connection's calls.
+	return false, !at.IsZero() && !ownedByNoWindow(mock)
 }
 
 // holdUndecidedLocked holds mock of src, in request order, until decideSourceLocked or decideUndecided decides it. Under mu.

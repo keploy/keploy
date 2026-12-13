@@ -4881,6 +4881,11 @@ func isOpenAtStopMock(mock *models.Mock) bool {
 	return mock != nil && mock.Spec.Fault != nil && mock.Spec.Fault.OpenAtStop
 }
 
+// ownedByNoWindow reports whether no test window owns or maps mock: the lifetime carve-out of ResolveRange and the flushes.
+func ownedByNoWindow(mock *models.Mock) bool {
+	return attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock)
+}
+
 // flushTakeLocked is what the next FlushOwnedWindows does with mock, and the
 // windows it does it by (ownerOrSharedLocked). BacklogBefore asks it too: what
 // a flush will take is still to be handed on. Caller holds m.mu.
@@ -4888,7 +4893,7 @@ func (m *SyncMockManager) flushTakeLocked(mock *models.Mock) (take flushTake, w 
 	// A mock reusable only by its recorder's statement (a MySQL SET, BEGIN or
 	// COMMIT; models.Mock.ReusableByStatementOnly) is attributed as a per-test
 	// mock is: owned by its window, pruned with a duplicate's.
-	if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+	if ownedByNoWindow(mock) {
 		return flushReusable, w, shared, false
 	}
 	w, ok, shared, behind := m.ownerOrSharedLocked(mock.Spec.ReqTimestampMock)
@@ -7431,7 +7436,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// as a per-test mock is: owned by its window and mapped to its test,
 		// and pruned with a duplicate's window, as before lifetimes were
 		// stated. The statement decides how a replay serves it.
-		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+		if ownedByNoWindow(mock) {
 			if !outChanBound {
 				m.buffer[keepIdx] = mock
 				keepIdx++
@@ -7928,7 +7933,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// otherwise retain for a later drain. Owned by no specific test →
 		// owner "". One reusable only by its recorder's statement is the
 		// duplicate's debris like its per-test mocks (ReusableByStatementOnly).
-		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+		if ownedByNoWindow(mock) {
 			if outChanBound {
 				mocksToSend = append(mocksToSend, ownedMock{mock: mock})
 				continue
