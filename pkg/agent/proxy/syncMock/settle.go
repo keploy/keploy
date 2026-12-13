@@ -593,6 +593,11 @@ func (m *SyncMockManager) handOnPendingBefore(before time.Time) string {
 			return "a mock requested before it is owed back to its test, at the next flush"
 		}
 	}
+	for _, u := range m.undecided {
+		if !u.mock.Spec.ReqTimestampMock.After(before) {
+			return "a mock requested before it waits for its source's first request to be known"
+		}
+	}
 	m.sendingMu.Lock()
 	defer m.sendingMu.Unlock()
 	for _, at := range m.sending {

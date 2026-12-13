@@ -881,6 +881,16 @@ type SyncMockManager struct {
 	// recording is let go (ForgetDestination).
 	destTCs map[string]int
 
+	// sourceOf names the source (pod) a mock came from (SetSourceOf); nil for a manager of one source.
+	sourceOf atomic.Pointer[sources]
+	// srcReadThrough says every request begun by a time was signalled (SetSourcesReadThrough); nil when none can.
+	srcReadThrough atomic.Pointer[func(time.Time) bool]
+	// srcFirst, srcUnattributed, undecided and undecidedOf are the per-source state (source_startup.go); guarded by mu.
+	srcFirst        map[string]time.Time
+	srcUnattributed bool
+	undecided       []undecidedMock
+	undecidedOf     map[string]int
+
 	// copies is, per copy key a kind's replay serves its mocks by
 	// (ServedByCopy), the earliest request of a mock of it the current
 	// recording's consumer took: a mock no test owns whose copy it holds is
@@ -4546,10 +4556,11 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	}
 	// The recording it goes to, named before mu is taken: the namer is the
 	// caller's (SetDestinationOf).
-	var dest string
+	var dest, src string
 	known := true
 	if mock != nil {
 		dest, known = m.mockDest(mock)
+		src = m.mockSource(mock)
 	}
 	m.mu.Lock()
 	if m.lostToPressureLocked(mock) {
@@ -4579,7 +4590,11 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// recording it cannot tell, or whose recording's requests it does not
 	// resolve itself, stays tagged. Whether one is served to any test is then
 	// the first test case of its own recording's to say (servedToAnyTest).
-	if mock != nil && m.startupLocked(dest, known) {
+	var booting, hold bool
+	if m.firstReqSeen {
+		booting, hold = m.sourceDecisionLocked(src, mock)
+	}
+	if mock != nil && (booting || m.startupLocked(dest, known)) {
 		mock.TestModeInfo.IsStartup = true
 	}
 	m.stampOutsideRequestsLocked(mock)
@@ -4613,6 +4628,10 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 	// ResolveRange still saves session/connection mocks from the
 	// stale-cutoff drop that bit gin-mongo Windows on #4122.
 	bound, closed := m.outChanStatus()
+	if hold && !closed && m.holdUndecidedLocked(src, mock) {
+		m.mu.Unlock()
+		return MockTaken
+	}
 	switch {
 	case closed:
 		m.mu.Unlock()
@@ -4626,7 +4645,8 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		m.dropOut(mock, "", 0, string(MockDroppedOutputClosed))
 		m.toldDropped(mock)
 		return MockDroppedOutputClosed
-	case bound && !m.firstReqSeen:
+	case bound && (!m.firstReqSeen || booting):
+		// A booting source's mock goes out at once, as every mock does before the first request.
 		var sendID uint64
 		if mock != nil {
 			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
@@ -4722,6 +4742,7 @@ func (m *SyncMockManager) CloseOutChan() {
 	// earlier in shutdown, so a late-decoded teardown mock would otherwise be
 	// discarded here and orphan its test case.
 	m.FlushOwnedWindows()
+	m.decideUndecided(true)
 	// Rescue any remaining unowned read-only mocks (e.g. from sampled-out
 	// requests within StaleHorizon of shutdown) into the deduplicated session
 	// read-through tier before sealing outChan.
@@ -4870,6 +4891,11 @@ func isOpenAtStopMock(mock *models.Mock) bool {
 	return mock != nil && mock.Spec.Fault != nil && mock.Spec.Fault.OpenAtStop
 }
 
+// ownedByNoWindow reports whether no test window owns or maps mock: the lifetime carve-out of ResolveRange and the flushes.
+func ownedByNoWindow(mock *models.Mock) bool {
+	return attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock)
+}
+
 // flushTakeLocked is what the next FlushOwnedWindows does with mock, and the
 // windows it does it by (ownerOrSharedLocked). BacklogBefore asks it too: what
 // a flush will take is still to be handed on. Caller holds m.mu.
@@ -4877,7 +4903,7 @@ func (m *SyncMockManager) flushTakeLocked(mock *models.Mock) (take flushTake, w 
 	// A mock reusable only by its recorder's statement (a MySQL SET, BEGIN or
 	// COMMIT; models.Mock.ReusableByStatementOnly) is attributed as a per-test
 	// mock is: owned by its window, pruned with a duplicate's.
-	if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+	if ownedByNoWindow(mock) {
 		return flushReusable, w, shared, false
 	}
 	w, ok, shared, behind := m.ownerOrSharedLocked(mock.Spec.ReqTimestampMock)
@@ -4913,7 +4939,6 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	if m == nil {
 		return
 	}
-
 	var tally dropTally
 
 	m.mu.Lock()
@@ -4925,6 +4950,7 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 		// later tick — but the drain must be REACHED on every tick regardless
 		// of buffer/channel state so the tail can't be starved.
 		m.drainPendingRevokes()
+		m.decideUndecided(false)
 		return
 	}
 	mappingChan := m.mappingChan
@@ -4960,6 +4986,8 @@ func (m *SyncMockManager) FlushOwnedWindows() {
 	// still open. Snapshot-then-send inside drainPendingRevokes keeps droppedMu
 	// off the send path — do NOT hoist it under m.mu.
 	m.drainPendingRevokes()
+	// Held mocks decided now go out after the buffer's, behind the connection mocks that came before them.
+	m.decideUndecided(false)
 }
 
 // flushLocked is FlushOwnedWindows' pass over the buffer, the startup mocks
@@ -6213,6 +6241,9 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.firstReqSeen = false
 	m.resolvedTestCount = 0
 	m.destTCs = nil
+	m.undecidedToBufferLocked()
+	m.srcFirst = nil
+	m.srcUnattributed = false
 	m.readThrough.reset()
 	m.discarded.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
@@ -6409,10 +6440,9 @@ func (m *SyncMockManager) endStopFoundLocked(t *dropTally) (gaveUp int) {
 	return gaveUp
 }
 
+// SetFirstRequestSignaled signals a request whose source is not named, as the OSS ingresses do (SetFirstRequestSignaledFrom).
 func (m *SyncMockManager) SetFirstRequestSignaled() {
-	m.mu.Lock()
-	m.firstReqSeen = true
-	m.mu.Unlock()
+	m.SetFirstRequestSignaledFrom("", time.Time{})
 }
 
 func (m *SyncMockManager) GetFirstReqSeen() bool {
@@ -6427,7 +6457,7 @@ func (m *SyncMockManager) GetFirstReqSeen() bool {
 func (m *SyncMockManager) GetDropStats() (pressureActive bool, pressureDropped int64, totalAdded int64, bufferSize int) {
 	m.mu.Lock()
 	pressureActive = m.memoryPause
-	bufferSize = len(m.buffer) + len(m.held)
+	bufferSize = len(m.buffer) + len(m.held) + len(m.undecided)
 	m.mu.Unlock()
 	pressureDropped = m.pressureDropped.Load()
 	totalAdded = m.totalAdded.Load()
@@ -7417,7 +7447,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		// as a per-test mock is: owned by its window and mapped to its test,
 		// and pruned with a duplicate's window, as before lifetimes were
 		// stated. The statement decides how a replay serves it.
-		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+		if ownedByNoWindow(mock) {
 			if !outChanBound {
 				m.buffer[keepIdx] = mock
 				keepIdx++
@@ -7914,7 +7944,7 @@ func (m *SyncMockManager) DeleteMocksStrictlyBefore(timestamp time.Time) {
 		// otherwise retain for a later drain. Owned by no specific test →
 		// owner "". One reusable only by its recorder's statement is the
 		// duplicate's debris like its per-test mocks (ReusableByStatementOnly).
-		if attributedReusable(mock) || isOpenAtStopMock(mock) || isAsyncPreserved(mock) {
+		if ownedByNoWindow(mock) {
 			if outChanBound {
 				mocksToSend = append(mocksToSend, ownedMock{mock: mock})
 				continue
