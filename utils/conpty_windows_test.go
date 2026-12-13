@@ -905,6 +905,10 @@ func TestConPTYBatchWrapperStopsCleanlyUnder3s(t *testing.T) {
 		}
 		if time.Now().After(readyDeadline) {
 			cancel()
+			select {
+			case <-ended:
+			case <-time.After(30 * time.Second):
+			}
 			t.Fatal("wrap.cmd app never became ready")
 		}
 	}
@@ -936,6 +940,36 @@ func TestConPTYBatchWrapperStopsCleanlyUnder3s(t *testing.T) {
 	}
 }
 
+// warmNpmToolchain pages node.exe and npm's run-script modules into the OS
+// page cache before the subtests start their 30s readiness timers. On fresh
+// Windows VMs (such as GitHub-hosted windows-2025 runners), the very first
+// npm.cmd invocation spawns node.exe twice (npm-prefix.js + npm-cli.js) and
+// reads ~588 cold files (~800 KB) plus the 82 MB node.exe image from
+// demand-paged storage; under storage contention that one-time cold load can
+// take 18-50s, while subsequent invocations complete in ~0.3-0.5s. Mirroring
+// TestConPTYMvnwWrapperStopsCleanly's upfront javac step keeps the 30s
+// readiness bound measuring ConPTY/wrapper startup rather than cold VM disk
+// hydration.
+func warmNpmToolchain(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	pkgJSON := `{"name":"conpty-npm-warmup","version":"1.0.0","scripts":{"warmup":"node -e \"\""}}`
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, "cmd", "/C", "npm run warmup")
+	cmd.Dir = dir
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("npm toolchain warmup failed after %s: %v\noutput:\n%s", time.Since(start), err, string(out))
+	}
+	t.Logf("npm toolchain warmed in %s", time.Since(start).Round(time.Millisecond))
+}
+
 func TestConPTYNpmWrappersStopCleanly(t *testing.T) {
 	if _, err := exec.LookPath("npm"); err != nil {
 		t.Skip("npm not installed in PATH")
@@ -943,6 +977,7 @@ func TestConPTYNpmWrappersStopCleanly(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed in PATH")
 	}
+	warmNpmToolchain(t)
 
 	for _, scriptName := range []string{"start", "test"} {
 		t.Run("npm "+scriptName, func(t *testing.T) {
@@ -966,6 +1001,7 @@ setInterval(() => {}, 1000);
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			var tee syncTeeBuffer
 			said := make(chan stopRowOutcome, 1)
 			ended := make(chan CmdError, 1)
 			stop := func(cmd *exec.Cmd) func() error {
@@ -982,7 +1018,17 @@ setInterval(() => {}, 1000);
 
 			userCmd := fmt.Sprintf(`cd /d "%s" && npm %s`, dir, scriptName)
 			go func() {
-				ended <- ExecuteCommand(ctx, zap.NewNop(), userCmd, Native, stop, 30*time.Second, nil, nil)
+				ended <- ExecuteCommand(
+					ctx,
+					zap.NewNop(),
+					userCmd,
+					Native,
+					stop,
+					30*time.Second,
+					nil,
+					nil,
+					WithOutputTee(func() io.Writer { return &tee }),
+				)
 			}()
 
 			readyDeadline := time.Now().Add(30 * time.Second)
@@ -992,12 +1038,17 @@ setInterval(() => {}, 1000);
 				}
 				select {
 				case res := <-ended:
-					t.Fatalf("npm %s exited before ready: %v", scriptName, res.Err)
+					t.Fatalf("npm %s exited before ready: %v\noutput:\n%s", scriptName, res.Err, tee.String())
 				case <-time.After(50 * time.Millisecond):
 				}
 				if time.Now().After(readyDeadline) {
+					descendants := listWindowsDescendants(uint32(os.Getpid()))
 					cancel()
-					t.Fatalf("npm %s never became ready", scriptName)
+					select {
+					case <-ended:
+					case <-time.After(30 * time.Second):
+					}
+					t.Fatalf("npm %s never became ready (descendants=%q)\noutput:\n%s", scriptName, descendants, tee.String())
 				}
 			}
 
@@ -1141,6 +1192,10 @@ public class MvnwApp {
 		}
 		if time.Now().After(readyDeadline) {
 			cancel()
+			select {
+			case <-ended:
+			case <-time.After(30 * time.Second):
+			}
 			t.Fatalf("mvnw.cmd never became ready\noutput:\n%s", tee.String())
 		}
 	}
