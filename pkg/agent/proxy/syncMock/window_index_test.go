@@ -407,7 +407,7 @@ func (s *twinSide) state() string {
 	for _, mk := range m.buffer {
 		fmt.Fprintf(&b, "buf %s; ", rowOf(mk))
 	}
-	for _, h := range m.held {
+	for _, h := range m.held.all() {
 		fmt.Fprintf(&b, "held %s %d %s; ", rowOf(h.mock), h.why, owner(h.owner))
 	}
 	for _, o := range m.owed {
@@ -860,7 +860,7 @@ func checkHeldLookups(t *testing.T, m *SyncMockManager) {
 	for _, mk := range m.buffer {
 		check(mk.Spec.ReqTimestampMock)
 	}
-	for _, h := range m.held {
+	for _, h := range m.held.all() {
 		check(h.mock.Spec.ReqTimestampMock)
 	}
 }
