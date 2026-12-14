@@ -223,6 +223,7 @@ type SyncMockManager struct {
 	// mu guards buffer, firstReqSeen, memoryPause, mappingChan,
 	// recentWindows, resolvedTestCount.
 	mu          sync.Mutex
+	lockID      atomic.Uint64
 	buffer      []*models.Mock
 	mappingChan chan<- models.TestMockMapping
 	// mappingsOwed is what a stop waits for of the mapping stream
@@ -3182,13 +3183,6 @@ func (r *cutReport) name(n string) {
 	}
 }
 
-// cutItem pairs a stale-cut mock with optional coalesced span metadata when
-// the hold's hard OOM backstop drops a contiguous prefix.
-type cutItem struct {
-	mock       *models.Mock
-	spanEnd    time.Time
-	extraMocks []*models.Mock
-}
 // cutDropped counts, tells OnDrop of, and leaves out the test cases for, the
 // per-test mocks a resolve (resolving) dropped at the stale cutoff, after it
 // let go of mu: under it, the walk only collects them, as a line or a hook
@@ -3207,55 +3201,10 @@ func (m *SyncMockManager) cutDropped(cut []*models.Mock, epoch uint64, bound boo
 	if len(cut) == 0 {
 		return
 	}
-	items := make([]cutItem, len(cut))
-	for i, mk := range cut {
-		items[i] = cutItem{mock: mk}
-	}
-	m.cutDroppedItems(items, epoch, bound, resolving, held)
-}
-
-func (m *SyncMockManager) cutDroppedItems(cut []cutItem, epoch uint64, bound bool, resolving string, held bool) {
-	if len(cut) == 0 {
-		return
-	}
-	r := cutReport{dropped: 0}
-	for _, item := range cut {
-		mk := item.mock
-		r.dropped += 1 + len(item.extraMocks)
+	r := cutReport{dropped: len(cut)}
+	for _, mk := range cut {
 		if at := mk.Spec.ReqTimestampMock; r.oldest.IsZero() || at.Before(r.oldest) {
 			r.oldest = at
-		}
-		if !item.spanEnd.IsZero() {
-			// Contiguous prefix dropped by the hold's hard OOM backstop: record
-			// one merged [oldest, spanEnd] span in m.cutLost instead of K
-			// point inserts, while still checking servedToAnyTest and calling
-			// toldDropped for every dropped mock.
-			if bound {
-				left := m.leaveOutSpan(mk, mk.Spec.ReqTimestampMock, item.spanEnd, &m.cutLost, epoch, staleCutoffWhy, r.name)
-				m.sayLeftOutAfter(nil, "", 0, leftOut{reread: left.reread})
-				if left.unnamedThrough.After(r.unnamedThrough) {
-					r.unnamedThrough = left.unnamedThrough
-				}
-				if m.servedToAnyTest(mk, "") {
-					sLeft := m.leaveOutAfter(mk, "", epoch, staleCutoffWhy)
-					m.sayLeftOutAfter(mk, staleCutoffWhy, 0, sLeft)
-				}
-				for _, em := range item.extraMocks {
-					if m.servedToAnyTest(em, "") {
-						sLeft := m.leaveOutAfter(em, "", epoch, staleCutoffWhy)
-						m.sayLeftOutAfter(em, staleCutoffWhy, 0, sLeft)
-					} else if em.TestModeInfo.IsStartup {
-						if rr := m.recordStartupLost(em, epoch, staleCutoffWhy); rr != nil {
-							m.sayLeftOutAfter(nil, "", 0, leftOut{reread: rr})
-						}
-					}
-				}
-			}
-			m.toldDropped(mk)
-			for _, em := range item.extraMocks {
-				m.toldDropped(em)
-			}
-			continue
 		}
 		if bound {
 			left, shared := m.leaveOutCut(mk, epoch, r.name)
@@ -5226,6 +5175,10 @@ func (m *SyncMockManager) releaseHeldLocked(t *dropTally, givenUp bool, ended ti
 	m.oweUnclaimedLocked(ended)
 }
 
+// oweUnclaimedLocked hands back held mocks at or after `from` that belong to a
+// resolved kept window (heldMock.owner) and are no longer claimed by any open
+// window. Nothing is walked while heldShared == 0, which is always the case
+// outside the synchronous yielding ingress. Caller holds mu.
 func (m *SyncMockManager) oweUnclaimedLocked(from time.Time) {
 	if m.heldShared == 0 {
 		return
@@ -5238,6 +5191,12 @@ func (m *SyncMockManager) oweUnclaimedLocked(from time.Time) {
 	m.heldShared += ds
 }
 
+// dropHeldBeforeLocked drops held mocks requested before `from` (or all held
+// mocks when dropAll is true). Any mock owed back to a resolved kept window
+// (heldMock.owner) is moved to m.owed rather than dropped. Stale-cutoff drops
+// (droppedOutsideAnyWindow) are recorded in m.heldCut so settleLetGo leaves out
+// affected test cases once mu is released (cutDropped). Returns the mocks
+// dropped. Caller holds mu.
 func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *dropTally, givenUp bool) (dropped []*models.Mock) {
 	epoch := m.revokeEpoch.Load()
 	db, ds := m.held.dropPrefixBefore(from, dropAll, func(h heldMock) {
@@ -5434,10 +5393,6 @@ const (
 	droppedOutsideAnyWindow
 )
 
-// heldKeepCap is the most entries an emptied hold keeps its backing array for:
-// what a burst grew beyond that is given back.
-const heldKeepCap = 1024
-
 // heldMock is a mock the hold keeps for the requests in flight, with the reason
 // it would otherwise have been dropped for.
 type heldMock struct {
@@ -5562,34 +5517,18 @@ func (m *SyncMockManager) takeHeldLocked(start, end, sharedFrom time.Time, other
 	return taken
 }
 
-// recordStartupLost records an IsStartup mock dropped as part of a coalesced
-// cut span into m.startupLost[dest] and re-reads against any first test case
-// already sent for dest, matching leaveOutSpanDeferred's startup-loss accounting
-// without adding extra point spans.
-func (m *SyncMockManager) recordStartupLost(mock *models.Mock, epoch uint64, why string) *rereadLoss {
-	m.sharedLossMu.Lock()
-	defer m.sharedLossMu.Unlock()
-	if epoch != m.revokeEpoch.Load() {
-		return nil
-	}
-	dest, _ := m.mockDest(mock)
-	from := mock.Spec.ReqTimestampMock
-	if s, ok := m.startupLost[dest]; !ok || from.Before(s.req) {
-		if m.startupLost == nil {
-			m.startupLost = make(map[string]lostStartup)
-		}
-		m.startupLost[dest] = lostStartup{req: from, fields: lostFields(mock, why)}
-	}
-	return m.rereadStartupLocked(epoch)
-}
-
 // fitHoldLocked ends a reaper call's change to the hold: it keeps the process
 // within MaxHeldBytes where the call's own manager is the one to give a request
-// up, and publishes the hold to the process's budget (publishHoldLocked).
+// up (under p.shedMu.TryLock, avoiding cross-manager lock nesting; settlePool
+// handles another manager after mu is released), and publishes the hold to the
+// process's budget (publishHoldLocked).
 //
-// Also enforces a hard OOM safety ceiling (2 * p.limit) if a legacy caller
-// called Window.Claim/Keep and stalled while mocks kept accumulating: oldest
-// held mocks are explicitly cut via heldCut -> cutDropped (never silent).
+// Normal eviction stops at a claimed request (between Claim and ResolveKept).
+// If legacy Claim/Keep callers pin windows across a huge mock burst so that the
+// process-wide pool total exceeds 2 * p.limit, a hard OOM backstop drops oldest
+// held mocks down toward p.limit, recording one plain cutHeld per dropped mock
+// through the same heldCut -> cutDropped path as dropHeldBeforeLocked (never
+// silent and never coalescing unrelated windows into a wider span).
 // Caller holds mu.
 func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 	p := m.poolLocked()
@@ -5610,54 +5549,42 @@ func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 		m.publishHoldLocked()
 		p.unlockOwnShed()
 	}
-	// Hard OOM backstop: if a claimed oldest window stayed pinned across a
-	// huge mock burst (e.g. legacy caller calling Keep() before a blocking
-	// lock), never allow m.held to grow unboundedly to OOM. Drop oldest held
-	// mocks down to p.limit with explicit cutDropped loss accounting once the
-	// hold exceeds 2x p.limit (leaving 2x headroom for normal transient Claim()
-	// calls between Claim and ResolveKept).
-	if hardCap := 2 * p.limit; hardCap > 0 && m.heldBytes > hardCap {
-		epoch := m.revokeEpoch.Load()
-		var firstMock *models.Mock
-		var lastAt time.Time
-		var extra []*models.Mock
-		db, ds := m.held.dropOldestToCap(p.limit, func(h heldMock) {
-			if h.owner != nil {
-				m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
-				return
+	// Hard OOM backstop: cap on the process-wide pool total (2 * p.limit) so K
+	// pinned managers on one pool stay bounded together instead of multiplying
+	// to K * 2 * p.limit. Each dropped mock goes through the single per-mock
+	// heldCut -> cutDropped path.
+	if hardCap := 2 * p.limit; hardCap > 0 && m.heldBytes > 0 {
+		if poolTotal := p.total.Load() + m.heldBytes - m.pooled; poolTotal > hardCap {
+			target := m.heldBytes - (poolTotal - p.limit)
+			if target < 0 {
+				target = 0
 			}
-			if firstMock == nil {
-				firstMock = h.mock
-			} else {
-				extra = append(extra, h.mock)
-			}
-			if h.mock != nil {
-				lastAt = h.mock.Spec.ReqTimestampMock
-			}
-			if t != nil {
-				t.givenUpDrops++
-			}
-		})
-		if firstMock != nil {
-			if lastAt.IsZero() {
-				lastAt = firstMock.Spec.ReqTimestampMock
-			}
-			m.heldCut = append(m.heldCut, cutHeld{
-				mock:       firstMock,
-				epoch:      epoch,
-				spanEnd:    lastAt,
-				extraMocks: extra,
+			epoch := m.revokeEpoch.Load()
+			db, ds := m.held.dropOldestToCap(target, func(h heldMock) {
+				if h.owner != nil {
+					m.owed = append(m.owed, owedMock{mock: h.mock, to: h.owner})
+					return
+				}
+				m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch})
+				m.letGo.Store(true)
+				if t != nil {
+					t.givenUpDrops++
+				}
 			})
-			m.letGo.Store(true)
+			m.heldBytes += db
+			m.heldShared += ds
 		}
-		m.heldBytes += db
-		m.heldShared += ds
 	}
 	t.windowsGivenUp += len(gaveUp)
 	m.publishHoldLocked()
 	return gaveUp
 }
 
+// giveUpForPressureLocked drops held mocks before the earliest claimed window
+// under memory pressure, moving any owed mock (heldMock.owner) to m.owed and
+// giving up every unclaimed window that may own a dropped mock so its test case
+// is left out rather than saved incomplete. Claimed windows keep what they may
+// own. Returns the mocks dropped and the windows given up. Caller holds mu.
 func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gaveUp []*Window) {
 	if m.held.len() == 0 {
 		return nil, nil
@@ -6573,10 +6500,8 @@ func (m *SyncMockManager) sayEvicted(e evictedNotes) {
 // cutHeld is a mock the hold let go of that it held at the stale cutoff
 // (heldCut), with the revokeEpoch it was let go in.
 type cutHeld struct {
-	mock       *models.Mock
-	epoch      uint64
-	spanEnd    time.Time
-	extraMocks []*models.Mock
+	mock  *models.Mock
+	epoch uint64
 }
 
 // settleLetGo does, once mu is let go, what a call under it left for after:
@@ -6609,15 +6534,11 @@ func (m *SyncMockManager) settleLetGo() {
 		for n < len(held) && held[n].epoch == epoch {
 			n++
 		}
-		cut := make([]cutItem, n)
+		cut := make([]*models.Mock, n)
 		for i := range cut {
-			cut[i] = cutItem{
-				mock:       held[i].mock,
-				spanEnd:    held[i].spanEnd,
-				extraMocks: held[i].extraMocks,
-			}
+			cut[i] = held[i].mock
 		}
-		m.cutDroppedItems(cut, epoch, bound && epoch == m.revokeEpoch.Load(), "", true)
+		m.cutDropped(cut, epoch, bound && epoch == m.revokeEpoch.Load(), "", true)
 		held = held[n:]
 	}
 }
@@ -6825,6 +6746,19 @@ func (m *SyncMockManager) resolveRange(start, end time.Time, testName string, ke
 	m.resolveRangeWithOpts(start, end, testName, keep, mapping, w, false, false, "")
 }
 
+var managerLockIDSeq atomic.Uint64
+
+func (m *SyncMockManager) lockOrder() uint64 {
+	if id := m.lockID.Load(); id != 0 {
+		return id
+	}
+	id := managerLockIDSeq.Add(1)
+	if m.lockID.CompareAndSwap(0, id) {
+		return id
+	}
+	return m.lockID.Load()
+}
+
 func (m *SyncMockManager) resolveRangeWithOpts(start, end time.Time, testName string, keep bool, mapping bool, w *Window, claimWindow bool, useDestOverride bool, destOverride string) bool {
 	if keep && models.IsInvertedWindow(start, end) {
 		if claimWindow && w != nil && w.LeftOut() {
@@ -6880,20 +6814,38 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		}
 	}
 
-	if claimWindow && w != nil && w.m != m {
-		if !w.Keep() {
-			return false
-		}
-	}
-
 	m.mu.Lock()
-	if claimWindow && w != nil && w.m == m {
-		if w.givenUp {
-			m.mu.Unlock()
-			w.reportLossOnce()
-			return false
+	if claimWindow && w != nil && w.m != nil {
+		if w.m == m {
+			if w.givenUp {
+				m.mu.Unlock()
+				w.reportLossOnce()
+				return false
+			}
+			w.kept = true
+		} else {
+			// Acquire w.m.mu only after m.mu is held so w is never pinned while
+			// waiting on m.mu. TryLock avoids blocking while holding m.mu; on
+			// rare contention, release m.mu and acquire both in canonical order.
+			if !w.m.mu.TryLock() {
+				m.mu.Unlock()
+				if m.lockOrder() < w.m.lockOrder() {
+					m.mu.Lock()
+					w.m.mu.Lock()
+				} else {
+					w.m.mu.Lock()
+					m.mu.Lock()
+				}
+			}
+			if w.givenUp {
+				w.m.mu.Unlock()
+				m.mu.Unlock()
+				w.reportLossOnce()
+				return false
+			}
+			w.kept = true
+			w.m.mu.Unlock()
 		}
-		w.kept = true
 	}
 	// How long this resolve holds mu, said in its buffer transition below.
 	lockedAt := time.Now()

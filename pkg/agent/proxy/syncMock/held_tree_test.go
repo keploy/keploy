@@ -469,3 +469,53 @@ func TestEarliestOpenOtherLocked_MinHeapInvariant(t *testing.T) {
 	w2.Close()
 	w3.Close()
 }
+
+// TestHeldTree_BoundaryEqualTimestampsStraddlingSplits kills boundary mutants
+// M15 (lastBefore with an entry at exact limit) and M22 (takeRange where start
+// equals an inner child's maxAt across leaf splits).
+func TestHeldTree_BoundaryEqualTimestampsStraddlingSplits(t *testing.T) {
+	base := time.Unix(5000, 0)
+	var tree heldTree
+	// Insert 300 entries in three timestamp bands (100 each at t0, t1, t2) so
+	// equal-timestamp runs straddle multiple leaf splits (heldLeafMax=64).
+	t0 := base
+	t1 := base.Add(10 * time.Millisecond)
+	t2 := base.Add(20 * time.Millisecond)
+	for i := 0; i < 100; i++ {
+		tree.insert(heldMock{mock: makeAsgardMock(t0, 64), size: 64})
+	}
+	for i := 0; i < 100; i++ {
+		tree.insert(heldMock{mock: makeAsgardMock(t1, 64), size: 64})
+	}
+	for i := 0; i < 100; i++ {
+		tree.insert(heldMock{mock: makeAsgardMock(t2, 64), size: 64})
+	}
+	if tree.root == nil || tree.root.leaf {
+		t.Fatalf("expected multi-level heldTree, got leaf=%v", tree.root == nil || tree.root.leaf)
+	}
+
+	// M15: lastBefore(t1, true) must strictly exclude entries == t1 and return t0.
+	got, ok := tree.lastBefore(t1, true)
+	if !ok || !got.Equal(t0) {
+		t.Fatalf("lastBefore(t1, true) = (%v, %v), want (%v, true)", got, ok, t0)
+	}
+	// lastBefore(t0, true) must find nothing (all entries >= t0).
+	if got0, ok0 := tree.lastBefore(t0, true); ok0 {
+		t.Fatalf("lastBefore(t0, true) = (%v, true), want (_, false)", got0)
+	}
+
+	// M22: find a child boundary whose maxAt == t1 (the left child of the split
+	// straddling t1 has maxAt == t1) and call takeRange starting at exact t1.
+	taken, _, _ := tree.takeRange(t1, t1, time.Time{}, nil, nil)
+	if len(taken) != 100 {
+		t.Fatalf("takeRange([t1, t1]) took %d entries, want all 100 (M22 child.maxAt==start boundary)", len(taken))
+	}
+	for i, mk := range taken {
+		if !mk.Spec.ReqTimestampMock.Equal(t1) {
+			t.Fatalf("taken[%d] timestamp = %v, want %v", i, mk.Spec.ReqTimestampMock, t1)
+		}
+	}
+	if tree.len() != 200 {
+		t.Fatalf("remaining tree.len() = %d, want 200", tree.len())
+	}
+}

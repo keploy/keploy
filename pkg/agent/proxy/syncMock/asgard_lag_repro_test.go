@@ -565,3 +565,271 @@ func TestAsgardScale_Rgns5_128kHeld(t *testing.T) {
 		t.Errorf("RGNS5_L7839_LOCK_HOLD: batch2224_mu_held=%v > %v", l7839Dur, asgardLockHoldLimit)
 	}
 }
+
+// TestAsgardScale_MultiManagerPoolHardCap verifies that fitHoldLocked's 2x
+// hard OOM backstop caps total held bytes across ALL managers sharing one pool,
+// not K * 2 * pool.limit when K managers each have a pinned oldest window.
+func TestAsgardScale_MultiManagerPoolHardCap(t *testing.T) {
+	const (
+		numMgrs   = 8
+		poolLimit = 1 << 20 // 1 MiB pool -> 2 MiB process-wide hard ceiling
+		payloadSz = 24 * 1024
+	)
+	pool := newHoldPool(poolLimit)
+	mgrs := make([]*SyncMockManager, numMgrs)
+	outs := make([]chan *models.Mock, numMgrs)
+	maps := make([]chan models.TestMockMapping, numMgrs)
+	var dropTotal atomic.Int64
+	var drainWG sync.WaitGroup
+	base := time.Now().Add(-20 * time.Second)
+	for i := range mgrs {
+		outs[i] = make(chan *models.Mock, 1024)
+		maps[i] = make(chan models.TestMockMapping, 1024)
+		drainWG.Add(1)
+		go func(ch chan *models.Mock) {
+			defer drainWG.Done()
+			for range ch {
+			}
+		}(outs[i])
+		go func(ch chan models.TestMockMapping) {
+			for range ch {
+			}
+		}(maps[i])
+		m := openWindowManager(outs[i], maps[i])
+		m.pool = pool
+		m.OnDrop(func(*models.Mock) { dropTotal.Add(1) })
+		// Advance past startup mock window so per-test mocks are held.
+		for j := 0; j < models.StartupMockTestCaseWindow+1; j++ {
+			ts := base.Add(-5*time.Second + time.Duration(j)*time.Millisecond)
+			m.ResolveRange(ts, ts.Add(time.Millisecond), fmt.Sprintf("boot-%d-%d", i, j), true, false)
+		}
+		w := m.OpenWindow(base, nil)
+		if !w.Keep() {
+			t.Fatalf("mgr %d: Keep failed", i)
+		}
+		defer w.Close()
+		mgrs[i] = m
+	}
+	defer func() {
+		for i, m := range mgrs {
+			m.CloseOutChan()
+			close(maps[i])
+		}
+		drainWG.Wait()
+	}()
+
+	var peakPool int64
+	for round := 0; round < 30; round++ {
+		for i, m := range mgrs {
+			for k := 0; k < 20; k++ {
+				at := base.Add(time.Duration(round*100+k) * time.Millisecond)
+				m.AddMock(makeAsgardMock(at, payloadSz))
+			}
+			m.ResolveRange(base.Add(-time.Second), base.Add(-999*time.Millisecond), "", false, false)
+			var sum int64
+			for _, om := range mgrs {
+				om.mu.Lock()
+				sum += om.heldBytes
+				om.mu.Unlock()
+			}
+			if sum > peakPool {
+				peakPool = sum
+			}
+			_ = i
+		}
+	}
+
+	var endPool int64
+	for _, m := range mgrs {
+		m.mu.Lock()
+		endPool += m.heldBytes
+		m.mu.Unlock()
+	}
+	t.Logf("MULTI_MGR_HARDCAP: mgrs=%d limit=%d KiB peak_pool=%d KiB end_pool=%d KiB drops=%d",
+		numMgrs, poolLimit>>10, peakPool>>10, endPool>>10, dropTotal.Load())
+	// Single-batch overshoot margin: at most 2*poolLimit + 1 batch (~512 KiB).
+	if peakPool > 2*poolLimit+512<<10 {
+		t.Fatalf("process-wide pool hard cap exceeded: peak=%d KiB > 2*limit (%d KiB)", peakPool>>10, (2*poolLimit)>>10)
+	}
+	if endPool > 2*poolLimit {
+		t.Fatalf("end pool held bytes exceeded 2*limit: end=%d KiB > %d KiB", endPool>>10, (2*poolLimit)>>10)
+	}
+	if dropTotal.Load() == 0 {
+		t.Fatalf("expected OnDrop to fire for hard-cap cuts, got 0")
+	}
+}
+
+// TestAsgardScale_CrossManagerResolveDoesNotPinAcrossLockWait verifies that
+// resolving a window opened on m1 against a different manager m2 does not pin
+// w.kept on m1 while blocked waiting for m2.mu: m1 stays free to give up w at
+// its normal 1x pool limit.
+func TestAsgardScale_CrossManagerResolveDoesNotPinAcrossLockWait(t *testing.T) {
+	const poolLimit = 256 << 10 // 256 KiB
+	out1 := make(chan *models.Mock, 1024)
+	out2 := make(chan *models.Mock, 1024)
+	map1 := make(chan models.TestMockMapping, 1024)
+	map2 := make(chan models.TestMockMapping, 1024)
+	var drainWG sync.WaitGroup
+	for _, ch := range []chan *models.Mock{out1, out2} {
+		drainWG.Add(1)
+		go func(c chan *models.Mock) {
+			defer drainWG.Done()
+			for range c {
+			}
+		}(ch)
+	}
+	go func() {
+		for range map1 {
+		}
+	}()
+	go func() {
+		for range map2 {
+		}
+	}()
+
+	m1 := openWindowManager(out1, map1)
+	m2 := openWindowManager(out2, map2)
+	m1.pool = newHoldPool(poolLimit)
+	m2.pool = newHoldPool(poolLimit)
+	defer func() {
+		m1.CloseOutChan()
+		m2.CloseOutChan()
+		close(map1)
+		close(map2)
+		drainWG.Wait()
+	}()
+
+	base := time.Now().Add(-20 * time.Second)
+	for j := 0; j < models.StartupMockTestCaseWindow+1; j++ {
+		ts := base.Add(-5*time.Second + time.Duration(j)*time.Millisecond)
+		m1.ResolveRange(ts, ts.Add(time.Millisecond), fmt.Sprintf("boot1-%d", j), true, false)
+		m2.ResolveRange(ts, ts.Add(time.Millisecond), fmt.Sprintf("boot2-%d", j), true, false)
+	}
+
+	w1 := m1.OpenWindow(base, nil)
+	defer w1.Close()
+
+	// Block m2.mu, then launch a cross-manager ResolveKeptIfOpen(w1, ...) on m2.
+	m2.mu.Lock()
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- m2.ResolveKeptIfOpen(w1, base, base.Add(time.Second), "cross-tc", false)
+	}()
+	// Give the goroutine time to block on m2.mu.Lock().
+	time.Sleep(25 * time.Millisecond)
+
+	// Flood m1 past its 1x poolLimit: because w1 is NOT pinned while waiting on
+	// m2.mu, m1 must give up w1 normally at 1x limit without climbing to 2x.
+	var peakM1 int64
+	for i := 0; i < 60; i++ {
+		m1.AddMock(makeAsgardMock(base.Add(time.Duration(i)*time.Millisecond), 24*1024))
+		m1.ResolveRange(base.Add(-time.Second), base.Add(-999*time.Millisecond), "", false, false)
+		m1.mu.Lock()
+		if m1.heldBytes > peakM1 {
+			peakM1 = m1.heldBytes
+		}
+		m1.mu.Unlock()
+	}
+
+	if !w1.LeftOut() {
+		m2.mu.Unlock()
+		<-resCh
+		t.Fatalf("w1 was pinned across m2.mu wait (peakM1=%d KiB, expected give-up at 1x limit=%d KiB)", peakM1>>10, poolLimit>>10)
+	}
+	m2.mu.Unlock()
+	if kept := <-resCh; kept {
+		t.Fatalf("ResolveKeptIfOpen returned true for a window already given up during m2.mu wait")
+	}
+	if peakM1 > poolLimit+64<<10 {
+		t.Fatalf("m1 held bytes climbed above 1x limit while w1 waited on m2.mu: peak=%d KiB > %d KiB", peakM1>>10, poolLimit>>10)
+	}
+}
+
+// TestAsgardScale_HardCapDoesNotOverRevokeUnrelatedTestCase is a red-first
+// regression test for F1: when fitHoldLocked's 2x hard cap drops oldest held
+// mocks, each dropped mock goes through the single per-mock heldCut -> cutDropped
+// path rather than a coalesced [oldest, newest] span. A complete earlier test
+// case K1 and a later test case K3 whose windows contain NO dropped mock must
+// NOT be revoked or left out, while K2 (whose window holds a dropped mock) IS
+// left out.
+func TestAsgardScale_HardCapDoesNotOverRevokeUnrelatedTestCase(t *testing.T) {
+	const poolLimit = 256 << 10 // 256 KiB -> hard cap 512 KiB
+	outCh := make(chan *models.Mock, 4096)
+	mapCh := make(chan models.TestMockMapping, 4096)
+	doneDrain := make(chan struct{})
+	go func() {
+		defer close(doneDrain)
+		for range outCh {
+		}
+	}()
+	go func() {
+		for range mapCh {
+		}
+	}()
+	mgr := openWindowManager(outCh, mapCh)
+	mgr.pool = newHoldPool(poolLimit)
+	mgr.SetRevokeCapable(true)
+	defer func() {
+		mgr.CloseOutChan()
+		<-doneDrain
+		close(mapCh)
+	}()
+
+	base := time.Now().Add(-30 * time.Second)
+	for j := 0; j < models.StartupMockTestCaseWindow+1; j++ {
+		ts := base.Add(-5*time.Second + time.Duration(j)*time.Millisecond)
+		mgr.ResolveRange(ts, ts.Add(time.Millisecond), fmt.Sprintf("boot-%d", j), true, false)
+	}
+
+	// Pin oldest window to trigger hard cap.
+	pin := mgr.OpenWindow(base, nil)
+	if !pin.Keep() {
+		t.Fatal("pin.Keep failed")
+	}
+	defer pin.Close()
+
+	// K1: complete earlier test case resolved and sent over [base+500ms, base+510ms].
+	// No dropped mock will fall inside [base+500ms, base+510ms].
+	k1Start, k1End := base.Add(500*time.Millisecond), base.Add(510*time.Millisecond)
+	mgr.AddMock(makeAsgardMock(k1Start.Add(2*time.Millisecond), 1024))
+	mgr.ResolveRange(k1Start, k1End, "k1", true, true)
+	if !mgr.SendingTestCase("k1", k1Start, k1End) {
+		t.Fatal("k1 was not sent")
+	}
+
+	// Flood 60 stale per-test mocks (24 KiB each = ~1.4 MiB > 512 KiB hard cap)
+	// strictly outside K1 [500ms..510ms] and K3 [700ms..710ms].
+	var droppedAt time.Time
+	for i := 0; i < 60; i++ {
+		at := base.Add(time.Duration(i*20) * time.Millisecond)
+		if !at.Before(k1Start) && !at.After(k1End) {
+			at = k1Start.Add(-5 * time.Millisecond)
+		}
+		k3Start, k3End := base.Add(700*time.Millisecond), base.Add(710*time.Millisecond)
+		if !at.Before(k3Start) && !at.After(k3End) {
+			at = k3Start.Add(-5 * time.Millisecond)
+		}
+		if i == 2 {
+			droppedAt = at
+		}
+		mgr.AddMock(makeAsgardMock(at, 24*1024))
+	}
+	mgr.ResolveRange(base.Add(-2*time.Second), base.Add(-1999*time.Millisecond), "", false, false)
+
+	// K1 must NOT be revoked (no dropped mock fell in its window).
+	if mgr.WasMockDroppedForTC("k1") {
+		t.Fatal("F1 regression: complete test case k1 (no dropped mock in its window) was over-revoked by hard-cap drop")
+	}
+
+	// K3: later test case inside [base, base+1200ms] whose window [700ms..710ms]
+	// holds NO dropped mock must NOT be left out.
+	k3Start, k3End := base.Add(700*time.Millisecond), base.Add(710*time.Millisecond)
+	if !mgr.SendingTestCase("k3", k3Start, k3End) {
+		t.Fatal("F1 regression: test case k3 (no dropped mock in its window) was over-left-out by hard-cap drop")
+	}
+
+	// K2: test case whose window DOES hold a dropped mock MUST be left out.
+	if mgr.SendingTestCase("k2", droppedAt.Add(-time.Millisecond), droppedAt.Add(time.Millisecond)) {
+		t.Fatal("test case k2 covering a dropped mock was NOT left out")
+	}
+}

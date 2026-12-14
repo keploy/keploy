@@ -156,8 +156,10 @@ func (f *fencedWatermark) Fence() uint64                                     { f
 func (f *fencedWatermark) Passed(t uint64) bool                              { f.asked++; return f.passed >= t }
 
 // A settled test case waits for the fence opened when it settled: the mocks
-// handed on before then must have got to where a drop of theirs is told. The
-// fence is opened once, and the pod's order holds behind it.
+// handed on before then must have got to where a drop of theirs is told. Test
+// cases already settled in the same Release pass share one fence opened after
+// their Settled checks (releasing in pod order once it passes), while a later
+// arrival waits behind its own newer fence.
 func TestTestCaseHold_WaitsForItsFence(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	w := &fencedWatermark{}
@@ -168,20 +170,25 @@ func TestTestCaseHold_WaitsForItsFence(t *testing.T) {
 		t.Fatalf("released %v before its fence was passed", names(got))
 	}
 	if w.opened != 1 {
-		t.Fatalf("opened %d fences, want 1: the second waits behind the first", w.opened)
+		t.Fatalf("opened %d fences, want 1 shared fence for settled batch", w.opened)
 	}
 	h.Release()
 	if w.opened != 1 {
 		t.Fatalf("opened %d fences over two passes, want the first one kept", w.opened)
 	}
+	// A test case added after fence 1 was opened cannot ride fence 1.
+	h.Add(heldTC("third", t0), "", "a")
 	w.passed = 1
 	got := h.Release()
-	if len(got) != 1 || got[0].TC.Name != "first" || got[0].Unsettled {
-		t.Fatalf("released %+v, want first, settled", got)
+	if gotNames := names(got); len(gotNames) != 2 || gotNames[0] != "first" || gotNames[1] != "second" || got[0].Unsettled || got[1].Unsettled {
+		t.Fatalf("released %+v, want [first second], settled", got)
+	}
+	if w.opened != 2 {
+		t.Fatalf("opened %d fences after third arrived, want 2", w.opened)
 	}
 	w.passed = 2
-	if got := names(h.Release()); len(got) != 1 || got[0] != "second" {
-		t.Fatalf("released %v, want second behind its own fence", got)
+	if got := names(h.Release()); len(got) != 1 || got[0] != "third" {
+		t.Fatalf("released %v, want third behind its own fence", got)
 	}
 }
 
@@ -707,4 +714,155 @@ func TestSyncMockManager_PendingInReadsTheSettledPrefixAsTheMocks(t *testing.T) 
 		t.Fatalf("%d mocks settled after the later ones were added, want the 200 before them", got)
 	}
 	check("settled prefix and later mocks")
+}
+
+// asyncBatchFence simulates a real DaemonSet mockFence: Fence() mints a new
+// token whose Passed() is false on the immediate call and becomes true only
+// after passAll() simulates persistMocks popping the marker.
+type asyncBatchFence struct {
+	settled    func(ns, pod string, start, end time.Time) bool
+	settledCnt int
+	opened     uint64
+	passed     uint64
+	// recordSettledAt records the opened fence token at the instant Settled()
+	// returned true for each test case, to prove Fence() is always called AFTER
+	// Settled() returned true for every TC assigned that token.
+	settledLog []uint64
+}
+
+func (f *asyncBatchFence) Settled(ns, pod string, start, end time.Time) bool {
+	f.settledCnt++
+	ok := f.settled == nil || f.settled(ns, pod, start, end)
+	if ok {
+		f.settledLog = append(f.settledLog, f.opened)
+	}
+	return ok
+}
+
+func (f *asyncBatchFence) Fence() uint64 {
+	f.opened++
+	return f.opened
+}
+
+func (f *asyncBatchFence) Passed(token uint64) bool {
+	return f.passed >= token
+}
+
+func (f *asyncBatchFence) passAll() {
+	f.passed = f.opened
+}
+
+// TestTestCaseHold_BatchFenceHighThroughputPerPod is a red-first regression
+// test pinning per-pod throughput well above the old 1 TC per 20 ms tick
+// (50 TC/s) ceiling when the watermark is Fenced and fences pass asynchronously.
+func TestTestCaseHold_BatchFenceHighThroughputPerPod(t *testing.T) {
+	const numTCs = 500
+	w := &asyncBatchFence{}
+	clk := &stall.ManualClock{}
+	h := &TestCaseHold{w: w, maxAge: TestCaseHoldMax, maxBytes: TestCaseHoldBytes, clk: clk}
+	t0 := time.Unix(2000, 0)
+	for i := 0; i < numTCs; i++ {
+		h.Add(heldTC(fmt.Sprintf("tc-%03d", i), t0.Add(time.Duration(i+1)*time.Millisecond)), "prod", "pod-a")
+	}
+
+	// Tick 1: all 500 TCs settle and share a single fence token (none released
+	// early because the async fence has not passed yet).
+	if got := h.Release(); len(got) != 0 {
+		t.Fatalf("tick 1 released %d TCs before fence passed, want 0", len(got))
+	}
+	if w.opened != 1 {
+		t.Fatalf("tick 1 opened %d fences for %d settled TCs, want 1 shared fence", w.opened, numTCs)
+	}
+	if h.Len() != numTCs {
+		t.Fatalf("after tick 1 hold.Len() = %d, want %d", h.Len(), numTCs)
+	}
+
+	// Async consumer processes the single fence marker; tick 2 releases all 500
+	// in strict FIFO order (>25,000 TC/s at 20 ms tick vs 50 TC/s before fix).
+	w.passAll()
+	clk.Advance(TestCaseHoldTick)
+	got := h.Release()
+	if len(got) != numTCs {
+		t.Fatalf("tick 2 released %d of %d TCs after shared fence passed (old 1-per-tick ceiling would release 1)", len(got), numTCs)
+	}
+	for i, tc := range got {
+		want := fmt.Sprintf("tc-%03d", i)
+		if tc.TC.Name != want {
+			t.Fatalf("release[%d] = %s, want %s (per-pod FIFO broken)", i, tc.TC.Name, want)
+		}
+		if tc.Unsettled {
+			t.Fatalf("release[%d] (%s) marked Unsettled", i, tc.TC.Name)
+		}
+	}
+	if h.Len() != 0 {
+		t.Fatalf("hold.Len() = %d after batch release, want 0", h.Len())
+	}
+}
+
+// TestTestCaseHold_BatchFencePreservesFIFOAndBarrierOrder verifies:
+//  1. A fence opened for a batch is strictly greater than the fence counter
+//     observed when every TC in that batch returned Settled == true.
+//  2. An unsettled TC blocks all later TCs of the same pod and stops Settled
+//     scans past the unsettled entry (no O(Q) lock storm behind a stalled parser).
+//  3. TCs that settle on a later tick get a newer fence and never release early.
+func TestTestCaseHold_BatchFencePreservesFIFOAndBarrierOrder(t *testing.T) {
+	t0 := time.Unix(3000, 0)
+	settledUpTo := t0.Add(2 * time.Millisecond) // tc-0, tc-1 settled; tc-2..tc-9 unsettled
+	w := &asyncBatchFence{
+		settled: func(_, _ string, _, end time.Time) bool {
+			return !end.After(settledUpTo)
+		},
+	}
+	clk := &stall.ManualClock{}
+	h := &TestCaseHold{w: w, maxAge: TestCaseHoldMax, maxBytes: TestCaseHoldBytes, clk: clk}
+	for i := 0; i < 10; i++ {
+		h.Add(heldTC(fmt.Sprintf("tc-%d", i), t0.Add(time.Duration(i+1)*time.Millisecond)), "prod", "pod-a")
+	}
+
+	// Pass 1: tc-0, tc-1 settle and share token 1; tc-2 is unsettled and stops
+	// Settled() scanning for tc-3..tc-9 (at most 3 Settled calls total).
+	if got := h.Release(); len(got) != 0 {
+		t.Fatalf("pass 1 released %d before fence passed", len(got))
+	}
+	if w.opened != 1 {
+		t.Fatalf("pass 1 opened %d fences, want 1", w.opened)
+	}
+	if w.settledCnt != 3 {
+		t.Fatalf("pass 1 called Settled %d times, want 3 (tc-0, tc-1, tc-2; must stop scanning behind unsettled tc-2)", w.settledCnt)
+	}
+	for i, seen := range w.settledLog {
+		if seen >= w.opened {
+			t.Fatalf("settledLog[%d] observed opened=%d >= batch token %d (fence opened before Settled)", i, seen, w.opened)
+		}
+	}
+
+	// Pass fence 1 AND settle tc-2..tc-9: pass 2 must release ONLY tc-0 and tc-1
+	// (whose fence 1 passed), and open a NEW fence 2 for tc-2..tc-9 (never
+	// letting tc-2..tc-9 ride fence 1).
+	w.passAll()
+	settledUpTo = t0.Add(10 * time.Millisecond)
+	clk.Advance(TestCaseHoldTick)
+	got := h.Release()
+	if gotNames := names(got); len(gotNames) != 2 || gotNames[0] != "tc-0" || gotNames[1] != "tc-1" {
+		t.Fatalf("pass 2 released %v, want [tc-0 tc-1]", gotNames)
+	}
+	if w.opened != 2 {
+		t.Fatalf("pass 2 opened = %d, want 2 (tc-2..tc-9 must get a fresh fence)", w.opened)
+	}
+	if h.Len() != 8 {
+		t.Fatalf("after pass 2 hold.Len() = %d, want 8", h.Len())
+	}
+
+	// Pass fence 2: pass 3 releases all 8 remaining TCs in order.
+	w.passAll()
+	clk.Advance(TestCaseHoldTick)
+	got3 := h.Release()
+	if len(got3) != 8 {
+		t.Fatalf("pass 3 released %d TCs, want 8", len(got3))
+	}
+	for i, tc := range got3 {
+		if want := fmt.Sprintf("tc-%d", i+2); tc.TC.Name != want {
+			t.Fatalf("pass 3 release[%d] = %s, want %s", i, tc.TC.Name, want)
+		}
+	}
 }
