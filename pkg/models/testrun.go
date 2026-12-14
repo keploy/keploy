@@ -1593,7 +1593,7 @@ type Result struct {
 	FailureInfo    FailureInfo    `json:"-" yaml:"-"`
 	HeadersResult  []HeaderResult `json:"headers_result" bson:"headers_result" yaml:"headers_result"`
 	BodyResult     []BodyResult   `json:"body_result" bson:"body_result" yaml:"body_result"`
-	BodySizeResult IntResult      `json:"body_size_result,omitempty" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB)
+	BodySizeResult IntResult      `json:"body_size_result,omitzero" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB); zero otherwise (a gRPC result too) and then left out (IntResult.IsZero)
 	// EnvNoise lists response fields whose differences were explained strictly
 	// by admission-rewritten environment variables during auto-replay (names
 	// only, never values). Empty outside auto-replay or when no env rewrite hit.
@@ -1700,6 +1700,7 @@ type DepMetaResult struct {
 	Actual   string `json:"actual" bson:"actual" yaml:"actual"`
 }
 
+// IntResult is one integer the comparison compared: a status, a body's size.
 type IntResult struct {
 	Normal   bool `json:"normal" bson:"normal" yaml:"normal"`
 	Expected int  `json:"expected" bson:"expected" yaml:"expected"`
@@ -1710,6 +1711,10 @@ type IntResult struct {
 	// recorded status, which readers take it for.
 	ExpectedText string `json:"expected_text,omitempty" bson:"expected_text,omitempty" yaml:"expected_text,omitempty"`
 }
+
+// IsZero reports whether r holds nothing: no comparison was made. A field
+// tagged omitzero (JSON) or omitempty (BSON, YAML) is then left out.
+func (r IntResult) IsZero() bool { return r == IntResult{} }
 
 type HeaderResult struct {
 	Normal   bool   `json:"normal" bson:"normal" yaml:"normal"`

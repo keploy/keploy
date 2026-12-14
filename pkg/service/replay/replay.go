@@ -9910,7 +9910,12 @@ func normalizePassingHTTPResult(result *models.Result) {
 
 	result.FailureInfo = models.FailureInfo{}
 	result.StatusCode.Normal = true
-	result.BodySizeResult.Normal = true
+	// Only a size that was compared (a body over 1 MB skipped) is marked:
+	// a result that never compared one (a gRPC result, an HTTP body read
+	// whole) keeps none, and leaves it out of the report (IntResult.IsZero).
+	if !result.BodySizeResult.IsZero() {
+		result.BodySizeResult.Normal = true
+	}
 
 	for i := range result.HeadersResult {
 		result.HeadersResult[i].Normal = true
