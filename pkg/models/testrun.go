@@ -1737,6 +1737,35 @@ type BodyResult struct {
 	// their verdict. A learner of noise learns nothing from it. In-process
 	// only.
 	NotCompared bool `json:"-" bson:"-" yaml:"-"`
+	// NoiseGuards are the body fields of a gRPC message that noise entries
+	// with value patterns held to those values when it was compared, by
+	// field-number path ("8", "5.9"), each with its entry as written
+	// ("body.5.9", "body.created_at.seconds"): an entry by field number, or
+	// by field name read with the schema, translated or not. A value the
+	// pattern does not allow is still compared. A learner must not answer a
+	// difference at, inside or around one with an entry of its own, which
+	// would overrule the pattern its author wrote. In-process only.
+	NoiseGuards map[string]NoiseGuard `json:"-" bson:"-" yaml:"-"`
+	// UnplacedNoise are the test case's own body noise entries (as written)
+	// that name a field by its field name with value patterns, when the
+	// message was compared with no schema to place them: which field each
+	// holds is not known, so a learner learns no field of the message by
+	// number (one may be theirs). The run's and the test set's are left out:
+	// written for every test, HTTP ones too, they may name no field of this
+	// message at all. In-process only.
+	UnplacedNoise []string `json:"-" bson:"-" yaml:"-"`
+}
+
+// NoiseGuard is a noise entry with value patterns that holds a body field
+// (BodyResult.NoiseGuards).
+type NoiseGuard struct {
+	// Entry is the entry as its author wrote it.
+	Entry string
+	// Unapplied says the replay could not apply its patterns to the field
+	// (a pattern written by field name for a field whose recorded value no
+	// pattern reads: an enum, a message, bytes, a bool, a sint, a float or
+	// a fixed-width field), so the entry holds it to no value.
+	Unapplied bool
 }
 
 type TestStatus string

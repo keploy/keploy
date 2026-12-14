@@ -299,3 +299,149 @@ func TestNoiseFieldPathsLearnsNoEncoding(t *testing.T) {
 		}
 	}
 }
+
+// A field a noise pattern holds to the values its author allowed (the
+// entry written by number, or translated from a field name onto the test
+// case the matcher compared) is never answered with an entry of its own:
+// learned at the field, inside it or around it, that entry would excuse any
+// value and overrule the pattern. The refusal names the entry and the
+// replayed value. An entry on another field holds nothing here.
+func TestNoiseFieldPathsLeavesAPatternItsAuthorWrote(t *testing.T) {
+	rec, live := createdBody("3f6c1d2e-8b4a-4c7e-9d15-a2b3c4d5e6f7"), createdBody("b7e2f9a1-5c3d-4e8f-a6b0-1d2c3e4f5a6b")
+	for _, c := range []struct {
+		name, key, entry string
+	}{
+		{"the field", "body.5.9", "body.5.9"},
+		{"the field, as decoded data", "body.decoded_data.5.9", "body.decoded_data.5.9"},
+		{"the field, as its author cased it", "Body.Decoded_Data.5.9", "Body.Decoded_Data.5.9"},
+		{"the message it lies in", "body.5", "body.5"},
+		{"a field inside it", "body.5.9.1", "body.5.9.1"},
+		{"another field", "body.5.10", ""},
+		{"another field whose number starts the same", "body.5.99", ""},
+		{"a pattern that does not compile", "body.5.9", "body.5.9"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pattern := "^zzz" // allows neither value
+			if strings.Contains(c.name, "compile") {
+				pattern = "(["
+			}
+			_, res := Match(grpcTestCase(rec, map[string][]string{c.key: {pattern}}), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false)
+			paths, skipped, why, _ := NoiseFieldPaths(*res, false)
+			if why != "" {
+				t.Fatalf("refused whole: %s", why)
+			}
+			if c.entry == "" {
+				if !slices.Equal(paths, []string{"5.9"}) || len(skipped) != 0 {
+					t.Fatalf("paths %v skipped %v; want [5.9]", paths, skipped)
+				}
+				return
+			}
+			want := matcher.NoiseSkip{Path: "5.9", Reason: matcher.NoiseSkipPatternTooNarrow, Entry: c.entry,
+				Recorded: "3f6c1d2e-8b4a-4c7e-9d15-a2b3c4d5e6f7", Replayed: "b7e2f9a1-5c3d-4e8f-a6b0-1d2c3e4f5a6b"}
+			if len(paths) != 0 || len(skipped) != 1 || skipped[0] != want {
+				t.Fatalf("paths %v skipped %+v; want the skip %+v", paths, skipped, want)
+			}
+		})
+	}
+	// An entry with no pattern is no guard: it ignores its field outright.
+	_, res := Match(grpcTestCase(rec, map[string][]string{"body.5.9.1": {}}), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	if paths, _, _, _ := NoiseFieldPaths(*res, false); !slices.Equal(paths, []string{"5.9"}) {
+		t.Fatalf("a pattern-less entry inside the field: paths %v, want [5.9]", paths)
+	}
+	// Field 59 is not inside field 5.
+	_, res = Match(grpcTestCase("59: 1", map[string][]string{"body.5": {"^x"}}), grpcActual("59: 2"), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); !slices.Equal(paths, []string{"59"}) || len(skipped) != 0 {
+		t.Fatalf("field 59 under an entry on field 5: paths %v skipped %+v, want [59]", paths, skipped)
+	}
+	// A field the replay read noise written by field name onto (with the
+	// schema) is named as that entry was written.
+	_, res = Match(grpcTestCase(rec, nil), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false,
+		WithNoiseGuards(map[string]models.NoiseGuard{"5": {Entry: "body.created"}}))
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Entry != "body.created" || skipped[0].Unapplied {
+		t.Fatalf("a field held by name: paths %v skipped %+v", paths, skipped)
+	}
+	// One whose pattern the replay could not apply says so.
+	_, res = Match(grpcTestCase(rec, nil), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false,
+		WithNoiseGuards(map[string]models.NoiseGuard{"5": {Entry: "body.created", Unapplied: true}}))
+	if _, skipped, _, _ := NoiseFieldPaths(*res, false); len(skipped) != 1 || !skipped[0].Unapplied {
+		t.Fatalf("a pattern not applied: skipped %+v", skipped)
+	}
+	// The recorded value outside the pattern, the replayed one inside it:
+	// refused all the same, showing the recorded one only.
+	_, res = Match(grpcTestCase(rec, map[string][]string{"body.5.9": {"^b7e2"}}), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	if _, skipped, _, _ := NoiseFieldPaths(*res, false); len(skipped) != 1 || skipped[0].Recorded != "3f6c1d2e-8b4a-4c7e-9d15-a2b3c4d5e6f7" || skipped[0].Replayed != "" {
+		t.Fatalf("the recorded value outside the pattern: skipped %+v", skipped)
+	}
+	// A pattern-less entry spelling the field the other way ignores it
+	// outright: nothing differs, nothing is refused.
+	_, res = Match(grpcTestCase(rec, map[string][]string{"body.5.9": {"^x"}, "body.decoded_data.5.9": {}}), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 0 || res.BodyResult[len(res.BodyResult)-1].NoiseGuards != nil {
+		t.Fatalf("ignored by another spelling: paths %v skipped %+v guards %v", paths, skipped, res.BodyResult[len(res.BodyResult)-1].NoiseGuards)
+	}
+	// With no schema, an entry naming a field by name with a pattern holds
+	// a field no one can place: nothing of the message is learned by number.
+	// Read with a schema (WithNoiseGuards), or with no pattern, it is no
+	// refusal.
+	// Only the test case's own: the run's noise is written for every test
+	// of the run, HTTP ones too. The whole decoded body ("decoded_data") is
+	// no field name.
+	for _, c := range []struct {
+		name   string
+		noise  map[string][]string
+		run    map[string][]string
+		opts   []MatchOption
+		refuse bool
+	}{
+		{"no schema", map[string][]string{"body.createdAt": {"^x"}}, nil, nil, true},
+		{"a schema", map[string][]string{"body.createdAt": {"^x"}}, nil, []MatchOption{WithNoiseGuards(nil)}, false},
+		{"no pattern", map[string][]string{"body.createdAt": {}}, nil, nil, false},
+		{"the run's", nil, map[string][]string{"createdAt": {"^x"}}, nil, false},
+		{"the whole decoded body", map[string][]string{"body.decoded_data": {"^zzz"}}, nil, nil, false},
+	} {
+		_, res = Match(grpcTestCase(rec, c.noise), grpcActual(live), map[string]map[string][]string{"body": c.run}, false, zap.NewNop(), false, c.opts...)
+		paths, _, why, reason := NoiseFieldPaths(*res, false)
+		if c.refuse != (why != "") || (c.refuse && (reason != models.NoiseFailurePatternTooNarrow || !strings.Contains(why, "body.createdAt") || len(paths) != 0)) || (!c.refuse && !slices.Equal(paths, []string{"5.9"})) {
+			t.Fatalf("%s: paths %v why %q reason %q", c.name, paths, why, reason)
+		}
+	}
+	// The run's noise is read as the test case's is.
+	_, res = Match(grpcTestCase(rec, nil), grpcActual(live), map[string]map[string][]string{"body": {"5": {"^x"}}}, false, zap.NewNop(), false)
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Entry != "body.5" {
+		t.Fatalf("the run's noise: paths %v skipped %+v", paths, skipped)
+	}
+}
+
+// What a refusal shows of a field: every element of a repeated one once, a
+// message on one line, bytes that are no UTF-8 as hex, text with a control
+// character quoted, a long value cut, a value a pattern allowed (a mark)
+// left out, at most five and "…" for more.
+func TestFieldValuesAt(t *testing.T) {
+	long := strings.Repeat("x", 130)
+	body := strings.Join([]string{
+		`5: {9: {"a"}}`, `5: {9: {"b"}}`, `5: {9: {"a"}}`,
+		`6: {1: 7` + "\n" + `  2: {"z"}}`,
+		`7: {"\x00\xff"}`,
+		`9: {"a\nb"}`,
+		`12: {}`,
+		`8: {"` + long + `"}`,
+		`10: ` + noiseMark + `: varint`,
+		`11: 1`, `11: 2`, `11: 3`, `11: 4`, `11: 5`, `11: 6`,
+	}, "\n")
+	for path, want := range map[string][]string{
+		"5.9": {"a", "b"},
+		"6":   {`1: 7 2: {"z"}`},
+		"7":   {"0x00ff"},
+		"9":   {`"a\nb"`},
+		"12":  {`""`},
+		"8":   {strings.Repeat("x", 120) + "…"},
+		"10":  nil,
+		"11":  {"1", "2", "3", "4", "5", "…"},
+	} {
+		if got := FieldValuesAt(body, path); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+	if got := FieldValuesAt("not fields", "1"); got != nil {
+		t.Errorf("text that is not fields: %q", got)
+	}
+}

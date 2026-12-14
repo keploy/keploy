@@ -104,13 +104,32 @@ const (
 	NoiseSkipUnresolved NoiseSkipReason = "UNRESOLVED"
 	// NoiseSkipInvalidJSON — one of the bodies is not JSON.
 	NoiseSkipInvalidJSON NoiseSkipReason = "INVALID_JSON"
+	// NoiseSkipPatternTooNarrow — a noise entry with value patterns already
+	// holds this field (or one it lies in or holds) to the values its author
+	// allowed, and a value on one side or the other is not one of them. An
+	// entry learned here would excuse any value and overrule that pattern:
+	// only its author can say whether the value belongs in it. A consumer
+	// shows Entry, Recorded and Replayed, so the author knows which entry.
+	NoiseSkipPatternTooNarrow NoiseSkipReason = "PATTERN_TOO_NARROW"
 )
 
 // NoiseSkip is one difference that must not be auto-noised. Path is the best
 // available identifier for it and is empty for a root-level difference.
+// Entry, Unapplied, Recorded and Replayed are set for
+// NoiseSkipPatternTooNarrow: the noise entry whose patterns hold the field,
+// as its author wrote it ("body.created_at.seconds", "body.8.1"); whether
+// its patterns could not be applied to the field at all (written by field
+// name for a field whose recorded value no pattern reads), so no pattern can
+// be widened and the field is to be listed without one; and the values at
+// Path on each side (joined by ", "), leaving out a value the pattern
+// allowed.
 type NoiseSkip struct {
-	Path   string
-	Reason NoiseSkipReason
+	Path      string
+	Reason    NoiseSkipReason
+	Entry     string
+	Unapplied bool
+	Recorded  string
+	Replayed  string
 }
 
 // BodyNoiseFromJSONDiff returns the noise paths covering the differences between

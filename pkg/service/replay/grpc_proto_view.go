@@ -290,21 +290,81 @@ func (v *grpcProtoView) noiseSchema() (*protoschema.Schema, protoreflect.Message
 // for "SHIPPED" or an RFC3339 timestamp would read something else entirely.
 // Such keys are left untranslated, and said once per method.
 func (r *Replayer) withNameNoiseAsFieldNumbers(tc *models.TestCase, view *grpcProtoView, testSetID string) *models.TestCase {
-	if tc == nil || view == nil {
+	return r.withNumberNoise(tc, view, r.readNameNoise(tc, view, testSetID))
+}
+
+// withNumberNoise is withNameNoiseAsFieldNumbers with the noise already
+// read.
+func (r *Replayer) withNumberNoise(tc *models.TestCase, view *grpcProtoView, nn nameNoise) *models.TestCase {
+	if len(nn.refused) > 0 && r.grpcSchemas.firstRefusal(view.method, nn.refused) {
+		r.logger.Warn("these gRPC noise entries name a field whose recorded value a pattern cannot be matched against (an enum, message, bytes, bool, sint, float or fixed-width field) and carry value patterns; list the field without a pattern, or by its field-number path",
+			zap.String("method", view.method), zap.Strings("noise", nn.refused))
+	}
+	if len(nn.added) == 0 {
 		return tc
+	}
+	out := *tc
+	out.Noise = make(map[string][]string, len(tc.Noise)+len(nn.added))
+	for k, v := range tc.Noise {
+		out.Noise[k] = v
+	}
+	// A key the test case spells in another case ("Body.8.1") stays too, and
+	// wins: the matcher folds keys, keeping the smallest (SplitNoise).
+	for k, v := range nn.added {
+		if _, exists := out.Noise[k]; !exists {
+			out.Noise[k] = v
+		}
+	}
+	return &out
+}
+
+// nameNoise is the configured noise (the run's global and test-set noise,
+// then the test case's own, which wins) that names a body field by field
+// name, read with the schema (readNameNoise):
+//   - added: each entry translated to its field-number key ("body.8.1");
+//   - guards: each field an entry with value patterns holds, by field-number
+//     path ("8.1"), with the entry as written ("body.createdAt.seconds"),
+//     translated or not (Unapplied: a pattern on a field its recorded value
+//     cannot be matched against, which then holds the field to no value). A
+//     learner reads them off the compared row (grpc.WithNoiseGuards,
+//     BodyResult.NoiseGuards) and leaves those fields to the entry's author.
+//     A field the test case or the run also names by number is left to that
+//     entry, which the matcher reports itself;
+//   - refused: the entries with patterns left untranslated.
+type nameNoise struct {
+	placed  bool // a schema read the names (none: unplaced, the matcher says)
+	added   map[string][]string
+	guards  map[string]models.NoiseGuard
+	refused []string
+}
+
+// readNameNoise reads nameNoise. A key with value patterns is translated
+// only for a field whose recorded text is the value a pattern was written
+// against (patternReadable): an enum is recorded as its number and a
+// message as its fields, so a pattern written for "SHIPPED" or an RFC3339
+// timestamp would read something else entirely.
+func (r *Replayer) readNameNoise(tc *models.TestCase, view *grpcProtoView, testSetID string) nameNoise {
+	if tc == nil || view == nil {
+		return nameNoise{}
 	}
 	md := view.noiseMessage()
 	if md == nil {
-		return tc
+		return nameNoise{}
 	}
 	global := r.config.Test.GlobalNoise.Global
 	if ts, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok {
 		global = LeftJoinNoise(global, ts)
 	}
 	tcBody, _, _ := matcher.SplitNoise(tc.Noise, r.logger)
-	added := map[string][]string{}
-	var refused []string
-	translate := func(entries map[string][]string) {
+	// SplitNoise folds a key's case; a guard names it as written.
+	written := map[string]string{}
+	for k := range tc.Noise {
+		if rest, ok := strings.CutPrefix(strings.ToLower(k), "body."); ok {
+			written[rest] = k
+		}
+	}
+	nn := nameNoise{placed: true, added: map[string][]string{}, guards: map[string]models.NoiseGuard{}}
+	translate := func(entries map[string][]string, spelled func(key string) string) {
 		keys := make([]string, 0, len(entries))
 		for k := range entries {
 			keys = append(keys, k)
@@ -316,33 +376,53 @@ func (r *Replayer) withNameNoiseAsFieldNumbers(tc *models.TestCase, view *grpcPr
 			if !ok {
 				continue
 			}
-			if hasPatterns(patterns) && !patternReadable(fd) {
-				refused = append(refused, key)
-				continue
+			if hasPatterns(patterns) {
+				unapplied := !patternReadable(fd)
+				nn.guards[num] = models.NoiseGuard{Entry: spelled(key), Unapplied: unapplied}
+				if unapplied {
+					nn.refused = append(nn.refused, key)
+					continue
+				}
+			} else {
+				delete(nn.guards, num)
 			}
-			added["body."+num] = patterns
+			nn.added["body."+num] = patterns
 		}
 	}
-	translate(global["body"]) // first: the test case's own entries win below
-	translate(tcBody)
-	if len(refused) > 0 && r.grpcSchemas.firstRefusal(view.method, refused) {
-		r.logger.Warn("these gRPC noise entries name a field whose recorded value a pattern cannot be matched against (an enum, message, bytes, bool, sint, float or fixed-width field) and carry value patterns; list the field without a pattern, or by its field-number path",
-			zap.String("method", view.method), zap.Strings("noise", refused))
+	// First: the test case's own entries win below.
+	translate(global["body"], func(key string) string { return "body." + key })
+	translate(tcBody, func(key string) string {
+		if k, ok := written[key]; ok {
+			return k
+		}
+		return "body." + key
+	})
+	// A translated entry is compared under unless the test case names the
+	// field by number in that very spelling ("body.8.1"), which then keeps
+	// its own place (withNumberNoise): the guard is that entry, which the
+	// matcher names itself. An entry left untranslated holds nothing, so a
+	// guard by number in any spelling or source is the one that held the
+	// field.
+	byNumber := func(spellings ...string) bool {
+		for _, entries := range []map[string][]string{tcBody, global["body"]} {
+			for _, s := range spellings {
+				if _, ok := entries[s]; ok {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	if len(added) == 0 {
-		return tc
-	}
-	out := *tc
-	out.Noise = make(map[string][]string, len(tc.Noise)+len(added))
-	for k, v := range tc.Noise {
-		out.Noise[k] = v
-	}
-	for k, v := range added {
-		if _, exists := out.Noise[k]; !exists {
-			out.Noise[k] = v
+	for num, g := range nn.guards {
+		if g.Unapplied && byNumber(num, "decoded_data."+num) {
+			delete(nn.guards, num)
+			continue
+		}
+		if _, kept := written[num]; !g.Unapplied && kept {
+			delete(nn.guards, num)
 		}
 	}
-	return &out
+	return nn
 }
 
 func hasPatterns(patterns []string) bool {
@@ -460,8 +540,12 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.GrpcResp, testSetID string, emitFailureLogs, noPassLine, failedOnItsOwn bool) (bool, *models.Result) {
 	failedElsewhere := noPassLine
 	view := r.grpcProtoViewFor(tc, testSetID)
-	compared := r.withNameNoiseAsFieldNumbers(tc, view, testSetID)
+	nn := r.readNameNoise(tc, view, testSetID)
+	compared := r.withNumberNoise(tc, view, nn)
 	extra := []grpcMatcher.MatchOption{grpcMatcher.WithWarnOnce(r.grpcSchemas.firstWarning)}
+	if nn.placed {
+		extra = append(extra, grpcMatcher.WithNoiseGuards(nn.guards))
+	}
 	if grade, md := view.noiseSchema(); grade != nil {
 		extra = append(extra, grpcMatcher.WithUnorderedFieldSet(r.grpcSchemas.walk(grade, view.method, md).mapSet))
 		// Grading reads both sides with ONE schema, the one the noise is

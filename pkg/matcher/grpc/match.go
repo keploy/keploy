@@ -42,6 +42,11 @@ type matchOptions struct {
 	// envRewrites carries auto-replay admission-rewritten env var pairs
 	// (WithEnvRewrites); nil outside auto-replay.
 	envRewrites []models.EnvRewrite
+	// noiseGuards are fields noise written by field name holds to value
+	// patterns (WithNoiseGuards); namesPlaced says the replay read those
+	// names with a schema.
+	noiseGuards map[string]models.NoiseGuard
+	namesPlaced bool
 }
 
 // out is o's console, io.Discard for none.
@@ -132,6 +137,19 @@ func WithEnvRewrites(rewrites []models.EnvRewrite) MatchOption {
 			o.envRewrites = rewrites
 		}
 	}
+}
+
+// WithNoiseGuards names the body fields noise written by field name holds to
+// value patterns, by field-number path (models.BodyResult.NoiseGuards). The
+// replay reads them with the schema; the comparison itself does not use
+// them: a translated entry is on the test case already, and one left
+// untranslated (Unapplied) holds nothing.
+//
+// Given, it also says the names were read with a schema: with none, a body
+// noise entry with patterns that names a field by name is unplaced
+// (models.BodyResult.UnplacedNoise).
+func WithNoiseGuards(guards map[string]models.NoiseGuard) MatchOption {
+	return func(o *matchOptions) { o.noiseGuards, o.namesPlaced = guards, true }
 }
 
 // WithoutPassLine says the caller has already failed the test case on its
@@ -387,6 +405,21 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			bodyRows[k] = i
 		}
 		cmps = append(cmps, cmp)
+	}
+	// Each message's row carries the fields pattern noise held it to, for a
+	// learner (models.BodyResult.NoiseGuards).
+	guards := noiseGuards(bodyNoise, tc.Noise, mo.noiseGuards)
+	var unplaced []string
+	if !mo.namesPlaced {
+		unplaced = unplacedNoise(tc.Noise)
+	}
+	if guards != nil || unplaced != nil {
+		for i := range result.BodyResult {
+			if result.BodyResult[i].Type == models.GrpcData {
+				result.BodyResult[i].NoiseGuards = guards
+				result.BodyResult[i].UnplacedNoise = unplaced
+			}
+		}
 	}
 
 	// Apply noise configuration to ignore specified differences. An entry

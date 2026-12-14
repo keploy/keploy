@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/matcher"
 	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/protoschema"
@@ -964,5 +965,86 @@ func TestABoolOfTheSameTruthIsNoNoise(t *testing.T) {
 	_, res = compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: {1 0}\n8: {\n  1: 200\n}"))
 	if p, _, _, _ := grpcMatcher.NoiseFieldPaths(*res, false); strings.Join(p, ",") != "4,5,8.1" {
 		t.Fatalf("paid and a flag turned false: learned %v; want 4,5,8.1", p)
+	}
+}
+
+// A field noise names by its field name, with a pattern the replayed value
+// does not match, is never learned by number: that entry would overrule the
+// pattern (the test case's own, or the run's), its author's to widen. So is
+// a field inside one a pattern names that the replay could not translate (a
+// message, whose recorded text is no value a pattern reads), which holds
+// nothing. The refusal names the entry as its author wrote it; one the test
+// case writes by number is named so.
+func TestNoiseByNameWithAPatternIsNotOverruledByALearnedNumber(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	for _, c := range []struct {
+		name   string
+		noise  map[string][]string
+		global map[string]map[string][]string
+		entry  string
+	}{
+		{"the test case's, named as written", map[string][]string{"body.createdAt.seconds": {"^1"}}, nil, "body.createdAt.seconds"},
+		{"the run's", nil, map[string]map[string][]string{"body": {"createdAt.seconds": {"^1"}}}, "body.createdAt.seconds"},
+		{"untranslated, on the message it lies in", map[string][]string{"body.created_at": {"^2026-"}}, nil, "body.created_at"},
+		{"the test case's by number over the run's by name", map[string][]string{"body.8.1": {"^1"}}, map[string]map[string][]string{"body": {"createdAt.seconds": {"^1"}}}, "body.8.1"},
+		{"the test set's", nil, nil, "body.created_at.seconds"},
+		{"the test case's by name over the run's by number", map[string][]string{"body.createdAt.seconds": {"^1"}}, map[string]map[string][]string{"body": {"8.1": {"^9"}}}, "body.createdAt.seconds"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := protoReplayer(t)
+			r.config.Test.GlobalNoise.Global = c.global
+			if c.noise == nil && c.global == nil {
+				r.config.Test.GlobalNoise.Testsets = map[string]map[string]map[string][]string{"set-1": {"body": {"created_at.seconds": {"^1"}}}}
+			}
+			pass, res := compareWithProtos(r, ordersCase(rec, c.noise), ordersResp(live))
+			if pass {
+				t.Fatal("200 is not a value the pattern allows; the test passed")
+			}
+			paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+			// The recorded 100 is a value "^1" allows: only the replayed 200 is
+			// shown. Untranslated, the pattern held nothing.
+			recorded := ""
+			if strings.Contains(c.name, "untranslated") {
+				recorded = "100"
+			}
+			untranslated := recorded != ""
+			want := matcher.NoiseSkip{Path: "8.1", Reason: matcher.NoiseSkipPatternTooNarrow, Entry: c.entry, Unapplied: untranslated, Recorded: recorded, Replayed: "200"}
+			if len(paths) != 0 || why != "" || len(skipped) != 1 || skipped[0] != want {
+				t.Fatalf("learned %v skipped %+v why %q; want the skip %+v", paths, skipped, why, want)
+			}
+		})
+	}
+}
+
+// With no schema, the name a noise pattern holds a field by cannot be
+// placed: nothing is learned by number (it may be that field), so the
+// pattern is not overruled once a schema reads it.
+func TestNoiseByNameWithAPatternAndNoSchemaLearnsNothing(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	pass, res := compareWithProtos(r, ordersCase(rec, map[string][]string{"body.createdAt.seconds": {"^1"}}), ordersResp(live))
+	if pass {
+		t.Fatal("the value changed; the test passed")
+	}
+	paths, _, why, reason := grpcMatcher.NoiseFieldPaths(*res, false)
+	if len(paths) != 0 || reason != models.NoiseFailurePatternTooNarrow || !strings.Contains(why, "body.createdAt.seconds") {
+		t.Fatalf("learned %v why %q reason %q", paths, why, reason)
+	}
+}
+
+// A test case's own entry by number holds its field however its key is
+// cased, over the run's name for the field translated beside it (the
+// matcher folds keys and keeps the smallest), and a refusal names it.
+func TestATestCasesNumberKeyInAnyCaseKeepsItsField(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	for i := 0; i < 20; i++ {
+		r := protoReplayer(t)
+		r.config.Test.GlobalNoise.Global = map[string]map[string][]string{"body": {"createdAt.seconds": {"^9"}}}
+		_, res := compareWithProtos(r, ordersCase(rec, map[string][]string{"Body.8.1": {"^1"}}), ordersResp(live))
+		_, skipped, _, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+		// "^1" allows the recorded 100; "^9" would not.
+		if len(skipped) != 1 || skipped[0].Entry != "Body.8.1" || skipped[0].Recorded != "" || skipped[0].Replayed != "200" {
+			t.Fatalf("run %d: skipped %+v, want Body.8.1 holding 8.1 to ^1", i, skipped)
+		}
 	}
 }

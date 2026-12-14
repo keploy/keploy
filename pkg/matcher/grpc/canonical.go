@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // Hard guards to prevent pathological work on giant or adversarial inputs.
@@ -426,6 +428,111 @@ func protoscopeNoisePaths(bodyNoise map[string][]string) (out []noisePath, inval
 	}
 	sort.Strings(invalid)
 	return out, invalid
+}
+
+// noiseGuards are the fields body noise holds to value patterns, by
+// field-number path ("5.9"), each with its entry as written ("body.5.9"):
+// every entry with patterns that names a field by its field-number path (one
+// whose patterns do not compile too: it removes nothing, and was still
+// written to hold the field to a value), then named, the ones the replay read
+// from field names (WithNoiseGuards), which name the field as its author did.
+// nil for none.
+//
+// A field an entry with no patterns also names (spelled the other way) is
+// ignored outright, never compared: no guard. Of two spellings with
+// patterns, the one sorting first is named.
+func noiseGuards(bodyNoise, caseNoise map[string][]string, named map[string]models.NoiseGuard) map[string]models.NoiseGuard {
+	written := writtenBodyKeys(caseNoise)
+	ignored := map[string]bool{}
+	keys := make([]string, 0, len(bodyNoise))
+	for key, pats := range bodyNoise {
+		keys = append(keys, key)
+		if !hasPattern(pats) {
+			ignored[strings.TrimPrefix(strings.TrimPrefix(key, "body."), "decoded_data.")] = true
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	var out map[string]models.NoiseGuard
+	put := func(path string, g models.NoiseGuard) {
+		if ignored[path] {
+			return
+		}
+		if out == nil {
+			out = map[string]models.NoiseGuard{}
+		}
+		out[path] = g
+	}
+	for _, key := range keys {
+		path := strings.TrimPrefix(strings.TrimPrefix(key, "body."), "decoded_data.")
+		if hasPattern(bodyNoise[key]) && isFieldNumberPath(path) {
+			entry, ok := written[key]
+			if !ok {
+				entry = "body." + key
+			}
+			put(path, models.NoiseGuard{Entry: entry})
+		}
+	}
+	for path, g := range named {
+		put(path, g)
+	}
+	return out
+}
+
+// unplacedNoise are the test case's own body noise entries with patterns
+// that name a field by name, not by field-number path ("body.createdAt"), as
+// written, sorted; nil for none. Only the test case's: the run's and the
+// test set's noise is written for every test of the run, HTTP ones too, and
+// names fields a gRPC message may not have at all.
+// writtenBodyKeys maps each body key of a test case's noise as the matcher
+// reads it (case-folded, with no "body." prefix: SplitNoise) to the key as
+// written. A run's or test set's key is read as written.
+func writtenBodyKeys(caseNoise map[string][]string) map[string]string {
+	out := make(map[string]string, len(caseNoise))
+	for k := range caseNoise {
+		if rest, ok := strings.CutPrefix(strings.ToLower(k), "body."); ok {
+			if prev, seen := out[rest]; !seen || k < prev { // SplitNoise keeps the smallest
+				out[rest] = k
+			}
+		}
+	}
+	return out
+}
+
+func unplacedNoise(caseNoise map[string][]string) []string {
+	var out []string
+	for key, pats := range caseNoise {
+		rest, ok := strings.CutPrefix(strings.ToLower(key), "body.")
+		if !ok || !hasPattern(pats) {
+			continue
+		}
+		path := strings.TrimPrefix(rest, "decoded_data.")
+		if path == "decoded_data" || isFieldNumberPath(path) {
+			continue
+		}
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasPattern(pats []string) bool {
+	for _, p := range pats {
+		if p != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isFieldNumberPath reports whether path is a field-number path: positive
+// field numbers joined by dots ("5.9").
+func isFieldNumberPath(path string) bool {
+	for _, p := range strings.Split(path, ".") {
+		if n, err := strconv.Atoi(p); err != nil || n <= 0 {
+			return false
+		}
+	}
+	return path != ""
 }
 
 func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
