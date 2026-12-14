@@ -704,6 +704,11 @@ func fieldShape(fd protoreflect.FieldDescriptor) models.GrpcFieldShape {
 	}
 	shape.ImplicitPresence = fd.Message() == nil && !fd.IsList() && !fd.HasPresence()
 	shape.Repeated = fd.IsList()
+	shape.Bool = fd.Kind() == protoreflect.BoolKind
+	switch fd.Kind() {
+	case protoreflect.Int32Kind, protoreflect.Uint32Kind, protoreflect.Sint32Kind, protoreflect.EnumKind:
+		shape.Varint32 = true
+	}
 	switch fd.Kind() {
 	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
 		shape.Width = 4

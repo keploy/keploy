@@ -27,6 +27,8 @@ message Ts { int64 seconds = 1; int32 nanos = 2; }
 message Order {
   string id = 1;
   string status = 3;
+  bool paid = 4;
+  repeated bool flags = 5;
   Ts created_at = 8;
 }
 `
@@ -805,7 +807,7 @@ func TestNoiseLearnedByFieldNumberHoldsWithAndWithoutASchema(t *testing.T) {
 	// default left out (nanos 0, then 5) is learned as the changed value it
 	// is; with no schema it would be a field added, never learned.
 	if sh := res.GrpcDecode.FieldShapes; sh["1"] != (models.GrpcFieldShape{Kind: models.GrpcFieldString, ImplicitPresence: true}) ||
-		sh["8"] != (models.GrpcFieldShape{Kind: models.GrpcFieldMessage}) || sh["8.2"] != (models.GrpcFieldShape{Kind: models.GrpcFieldScalar, ImplicitPresence: true}) {
+		sh["8"] != (models.GrpcFieldShape{Kind: models.GrpcFieldMessage}) || sh["8.2"] != (models.GrpcFieldShape{Kind: models.GrpcFieldScalar, ImplicitPresence: true, Varint32: true}) {
 		t.Fatalf("field shapes %+v", sh)
 	}
 	_, def := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n8: {\n  1: 100\n  2: 5\n}"))
@@ -935,5 +937,32 @@ func TestNameNoiseFallsBackPerMethod(t *testing.T) {
 	tc := ordersCase("", map[string][]string{"body": {"status"}})
 	if _, ok := r.withNameNoiseAsFieldNumbers(tc, r.grpcProtoViewFor(tc, "set-1"), "set-1").Noise["body.3"]; !ok {
 		t.Fatal("the recorded upload does not define /demo.Orders/Read; the run's protos must translate its noise")
+	}
+}
+
+// The recorded schema marks its bools (GrpcFieldShape.Bool), so a bool
+// written as another varint of the same truth, alone in a list too, is no
+// value the learner learns beside one that did drift (created_at.seconds),
+// while a bool turned false is.
+func TestABoolOfTheSameTruthIsNoNoise(t *testing.T) {
+	r := protoReplayer(t)
+	const rec = "1: {\"o-1\"}\n4: 1\n5: {1 1}\n8: {\n  1: 100\n}"
+	_, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n4: 2\n5: {1 2}\n8: {\n  1: 200\n}"))
+	if res.GrpcDecode == nil {
+		t.Fatal("precondition: the result was decoded with the schema")
+	}
+	sh := res.GrpcDecode.FieldShapes
+	if !sh["4"].Bool || !sh["5"].Bool || !sh["5"].Repeated || sh["1"].Bool || sh["8.1"].Bool {
+		t.Fatalf("field shapes %+v; want 4 and 5 (repeated) bools, no other", sh)
+	}
+	if !sh["8.2"].Varint32 || sh["8.1"].Varint32 || sh["4"].Varint32 {
+		t.Fatalf("field shapes %+v; want nanos (int32) read from 32 bits, seconds (int64) and paid not", sh)
+	}
+	if p, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false); strings.Join(p, ",") != "8.1" || len(skipped) != 0 || why != "" {
+		t.Fatalf("learned %v skipped %v why %q; want 8.1 alone", p, skipped, why)
+	}
+	_, res = compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: {1 0}\n8: {\n  1: 200\n}"))
+	if p, _, _, _ := grpcMatcher.NoiseFieldPaths(*res, false); strings.Join(p, ",") != "4,5,8.1" {
+		t.Fatalf("paid and a flag turned false: learned %v; want 4,5,8.1", p)
 	}
 }

@@ -3,6 +3,7 @@ package grpc
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -68,6 +69,12 @@ func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skip
 	if row == nil {
 		return nil, nil, "", ""
 	}
+	if d := r.GrpcDecode; d != nil && d.ExpectedJSON != "" && jsonEqual(d.ExpectedJSON, d.ActualJSON) {
+		// Read with their schemas, the bodies read the same: what differs
+		// is no value the schema shows (an encoding, a bool written as 2,
+		// a default written out), which no noise on a value answers.
+		return nil, nil, "the bodies read the same with their schemas; what differs is no value body noise could name", models.NoiseFailureUnresolved
+	}
 	var opaque []string
 	var shapes map[string]models.GrpcFieldShape
 	cutShort := false
@@ -95,6 +102,24 @@ func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skip
 		return skipped[i].Reason < skipped[j].Reason
 	})
 	return paths, skipped, "", ""
+}
+
+// jsonEqual reports whether two JSON documents hold the same values; a
+// number is compared as written (json.Number), never rounded to a float64.
+func jsonEqual(a, b string) bool {
+	x, okX := decodeJSON(a)
+	y, okY := decodeJSON(b)
+	return okX && okY && reflect.DeepEqual(x, y)
+}
+
+func decodeJSON(s string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil || dec.More() {
+		return nil, false
+	}
+	return v, true
 }
 
 // steppedPast is the opaque field path ("4") path steps past ("4.2"), "" if

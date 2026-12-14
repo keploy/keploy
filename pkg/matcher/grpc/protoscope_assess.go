@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"encoding/binary"
 	"slices"
 	"sort"
 	"strconv"
@@ -182,6 +183,93 @@ func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeFi
 		}
 	}
 	return walkOK
+}
+
+// varintText is a protoscope varint's value as written in the fewest bytes
+// ("long-form:2 7" is 7).
+func varintText(value string) string {
+	value = strings.TrimSpace(value)
+	if lf, ok := strings.CutPrefix(value, "long-form:"); ok {
+		if n, v, ok := strings.Cut(lf, " "); ok && isDigits(n) {
+			value = strings.TrimSpace(v)
+		}
+	}
+	return value
+}
+
+// varintZero reports whether a protoscope varint ("0", "long-form:2 0") is
+// zero: a bool's false, every other value its true.
+func varintZero(value string) bool { return varintText(value) == "0" }
+
+// sameLow32 reports whether two protoscope varints hold the same low 32
+// bits, all a 32-bit field reads of them.
+func sameLow32(a, b string) bool {
+	low := func(v string) (uint32, bool) {
+		v = varintText(v)
+		if u, err := strconv.ParseUint(v, 10, 64); err == nil {
+			return uint32(u), true
+		}
+		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return uint32(i), true
+		}
+		return 0, false
+	}
+	x, okX := low(a)
+	y, okY := low(b)
+	return okX && okY && x == y
+}
+
+// holdsDefault reports whether a field holds its proto3 default: zero, an
+// empty string or bytes (a negative zero float is no default).
+func holdsDefault(f protoscopeField) bool {
+	switch f.kind {
+	case kindEmpty:
+		return true
+	case kindBytes:
+		return f.value == ""
+	case kindVarint:
+		return varintZero(f.value)
+	case kindI32, kindI64:
+		v := strings.TrimSuffix(strings.TrimSuffix(f.value, "i64"), "i32")
+		if h, ok := strings.CutPrefix(v, "0x"); ok {
+			n, err := strconv.ParseUint(h, 16, 64)
+			return err == nil && n == 0
+		}
+		x, err := strconv.ParseFloat(v, 64)
+		return err == nil && x == 0 && !strings.HasPrefix(v, "-")
+	}
+	return false
+}
+
+// samePackedVarints reports whether two packed lists of a varint field
+// (their bytes) hold as many elements, each the same value as the field
+// reads it: a bool by its truth, a 32-bit field by its low 32 bits, any
+// other by its whole value.
+func samePackedVarints(a, b string, shape models.GrpcFieldShape) bool {
+	if !shape.Repeated || shape.Kind != models.GrpcFieldScalar || shape.Width != 0 {
+		return false
+	}
+	values := func(raw string) ([]uint64, bool) {
+		var out []uint64
+		for rest := []byte(raw); len(rest) > 0; {
+			v, n := binary.Uvarint(rest)
+			if n <= 0 {
+				return nil, false
+			}
+			switch {
+			case shape.Bool && v != 0:
+				v = 1
+			case shape.Varint32:
+				v = uint64(uint32(v))
+			}
+			out = append(out, v)
+			rest = rest[n:]
+		}
+		return out, true
+	}
+	va, okA := values(a)
+	vb, okB := values(b)
+	return okA && okB && slices.Equal(va, vb)
 }
 
 // scalarKind is the wire type of a protoscope scalar, as protoscope writes
@@ -466,6 +554,9 @@ func diffProtoscope(expected, actual string, shapes map[string]models.GrpcFieldS
 		np := fieldNoisePath(p)
 		first, repeated := other[p[:strings.LastIndex(p, "#")]+"#0"]
 		switch {
+		case shapes[np].ImplicitPresence && !repeated && holdsDefault(own[p]):
+			// A proto3 default written out: the same value as none.
+			d.steady[np] = true
 		case shapes[np].ImplicitPresence && !repeated:
 			d.valueChanges[np] = true
 		case repeated && !sameWireShape(own[p], first):
@@ -510,6 +601,22 @@ func diffProtoscope(expected, actual string, shapes map[string]models.GrpcFieldS
 			// A message is its fields, judged themselves; a path naming it
 			// would silence them all, so it counts as one that did not
 			// drift (another occurrence of its field may be a string).
+			d.steady[np] = true
+		case e.kind == kindVarint && a.kind == kindVarint && varintText(e.value) == varintText(a.value):
+			// The same varint written in more bytes than it needs.
+			d.steady[np] = true
+		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Bool && varintZero(e.value) == varintZero(a.value):
+			// A bool written as another varint of the same truth: the same
+			// value (the schema says so).
+			d.steady[np] = true
+		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Varint32 && sameLow32(e.value, a.value):
+			// A 32-bit field (an int32 written as ten bytes, say) whose
+			// varints differ only above the 32 bits it is read from.
+			d.steady[np] = true
+		case e.value != a.value && lenBytes(e) && lenBytes(a) && samePackedVarints(e.value, a.value, shapes[np]):
+			// A packed list of varints, each element the same value as its
+			// field reads it (a bool's truth, a 32-bit field's low bits)
+			// however it is written.
 			d.steady[np] = true
 		case e.value != a.value && lenBytes(e) && lenBytes(a) && packedCount(e.value, shapes[np]) != packedCount(a.value, shapes[np]):
 			// A packed list (the schema says a repeated scalar) holding

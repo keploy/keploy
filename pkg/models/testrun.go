@@ -1827,6 +1827,11 @@ type GrpcFieldShape struct {
 	// (4 or 8 for a fixed-width scalar; 0 for a varint).
 	Repeated bool
 	Width    int
+	// Bool: a bool, whose every varint but 0 is true. Varint32: a 32-bit
+	// varint (int32, uint32, sint32, an enum), read from its varint's low 32
+	// bits.
+	Bool     bool
+	Varint32 bool
 }
 
 // The kinds of GrpcFieldShape.

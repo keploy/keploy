@@ -218,3 +218,84 @@ func TestNoiseFieldPathsPackedList(t *testing.T) {
 		}
 	}
 }
+
+// With the recorded schema saying a field is a bool, another varint of the
+// same truth (1, then 2: true both) is no changed value, so no noise.
+func TestNoiseFieldPathsBoolOfTheSameTruth(t *testing.T) {
+	result := func(exp, act string) models.Result {
+		return models.Result{
+			BodyResult: []models.BodyResult{{Type: models.GrpcData, Expected: exp, Actual: act}},
+			GrpcDecode: &models.GrpcDecodeInfo{FieldShapes: map[string]models.GrpcFieldShape{"1": {Kind: models.GrpcFieldScalar, ImplicitPresence: true, Bool: true}}, OpaqueFieldsComplete: true},
+		}
+	}
+	if paths, skipped, _, _ := NoiseFieldPaths(result("1: 1\n2: 5", "1: 2\n2: 5"), false); len(paths) != 0 || len(skipped) != 0 {
+		t.Fatalf("true written as 2: paths %v skipped %v; want none", paths, skipped)
+	}
+	if paths, _, _, _ := NoiseFieldPaths(result("1: 1\n2: 5", "1: 0\n2: 5"), false); !slices.Equal(paths, []string{"1"}) {
+		t.Fatalf("true, then false: paths %v; want [1]", paths)
+	}
+	if paths, _, _, _ := NoiseFieldPaths(result("1: 1\n2: 5", "1: long-form:1 0\n2: 5"), false); !slices.Equal(paths, []string{"1"}) {
+		t.Fatalf("true, then false written long: paths %v; want [1]", paths)
+	}
+	if paths, skipped, _, _ := NoiseFieldPaths(result("1: 1\n2: 5", "1: long-form:1 1\n2: 5"), false); len(paths) != 0 || len(skipped) != 0 {
+		t.Fatalf("true written long: paths %v skipped %v; want none", paths, skipped)
+	}
+	// Bodies that decode to the same values are refused whole.
+	r := result("1: 1\n2: 5", "1: 2\n2: 5")
+	r.GrpcDecode.ExpectedJSON, r.GrpcDecode.ActualJSON = `{"ok":true,"n":5}`, `{"n":5, "ok":true}`
+	if _, _, why, _ := NoiseFieldPaths(r, false); why == "" {
+		t.Fatal("bodies that decode to the same values were not refused")
+	}
+	// Numbers a float64 cannot tell apart are still different values.
+	r.GrpcDecode.ExpectedJSON, r.GrpcDecode.ActualJSON = `{"n":9007199254740993}`, `{"n":9007199254740992}`
+	if _, _, why, _ := NoiseFieldPaths(r, false); why != "" {
+		t.Fatalf("bodies of different numbers were refused as equal: %s", why)
+	}
+}
+
+// What differs alongside a value that drifted (field 9) but is no value
+// itself is never learned: a varint written in more bytes than it needs, a
+// proto3 default written out, a packed list of bools of the same truths.
+func TestNoiseFieldPathsLearnsNoEncoding(t *testing.T) {
+	shapes := map[string]models.GrpcFieldShape{
+		"1":  {Kind: models.GrpcFieldScalar, ImplicitPresence: true},
+		"2":  {Kind: models.GrpcFieldScalar, ImplicitPresence: true},
+		"3":  {Kind: models.GrpcFieldScalar, Repeated: true, Bool: true},
+		"4":  {Kind: models.GrpcFieldString, ImplicitPresence: true},
+		"5":  {Kind: models.GrpcFieldScalar, ImplicitPresence: true, Width: 8},
+		"6":  {Kind: models.GrpcFieldScalar, ImplicitPresence: true, Varint32: true},
+		"7":  {Kind: models.GrpcFieldScalar, ImplicitPresence: true},
+		"8":  {Kind: models.GrpcFieldScalar, Repeated: true, Varint32: true},
+		"10": {Kind: models.GrpcFieldScalar, Repeated: true},
+		"9":  {Kind: models.GrpcFieldString, ImplicitPresence: true},
+	}
+	for _, c := range []struct{ name, exp, act, want string }{
+		{"a varint written long", "1: 7\n9: {\"a\"}", "1: long-form:1 7\n9: {\"b\"}", "9"},
+		{"a varint changed, written long", "1: 7\n9: {\"a\"}", "1: long-form:1 8\n9: {\"b\"}", "1,9"},
+		{"a default varint written out", "9: {\"a\"}", "2: 0\n9: {\"b\"}", "9"},
+		{"a default varint written long", "9: {\"a\"}", "2: long-form:2 0\n9: {\"b\"}", "9"},
+		{"a varint set where it was left out", "9: {\"a\"}", "2: 3\n9: {\"b\"}", "2,9"},
+		{"an empty string written out", "9: {\"a\"}", "4: {}\n9: {\"b\"}", "9"},
+		{"a string set where it was left out", "9: {\"a\"}", "4: {\"x\"}\n9: {\"b\"}", "4,9"},
+		{"a zero double written out", "9: {\"a\"}", "5: 0.0\n9: {\"b\"}", "9"},
+		{"a negative zero double", "9: {\"a\"}", "5: -0.0\n9: {\"b\"}", "5,9"},
+		{"packed bools of the same truths", "3: {1 1}\n9: {\"a\"}", "3: {1 2}\n9: {\"b\"}", "9"},
+		{"an int32 -1 written in ten bytes, then five", "6: 18446744073709551615\n9: {\"a\"}", "6: 4294967295\n9: {\"b\"}", "9"},
+		{"an int32 changed in its low bits", "6: 4294967295\n9: {\"a\"}", "6: 4294967294\n9: {\"b\"}", "6,9"},
+		{"an int64 differing above 32 bits", "7: 18446744073709551615\n9: {\"a\"}", "7: 4294967295\n9: {\"b\"}", "7,9"},
+		{"packed int32s, one written in ten bytes", "8: {`01ffffffffffffffffff01`}\n9: {\"a\"}", "8: {`01ffffffff0f`}\n9: {\"b\"}", "9"},
+		{"packed int32s, one changed", "8: {1 2}\n9: {\"a\"}", "8: {1 3}\n9: {\"b\"}", "8,9"},
+		{"packed int64s, one written long", "10: {1 2}\n9: {\"a\"}", "10: {`018200`}\n9: {\"b\"}", "9"},
+		{"packed int64s differing above 32 bits", "10: {`01ffffffffffffffffff01`}\n9: {\"a\"}", "10: {`01ffffffff0f`}\n9: {\"b\"}", "10,9"},
+		{"packed bools, one turned false", "3: {1 1}\n9: {\"a\"}", "3: {1 0}\n9: {\"b\"}", "3,9"},
+	} {
+		r := models.Result{
+			BodyResult: []models.BodyResult{{Type: models.GrpcData, Expected: c.exp, Actual: c.act}},
+			GrpcDecode: &models.GrpcDecodeInfo{FieldShapes: shapes, OpaqueFieldsComplete: true},
+		}
+		paths, skipped, why, _ := NoiseFieldPaths(r, false)
+		if got := strings.Join(paths, ","); got != c.want || len(skipped) != 0 || why != "" {
+			t.Errorf("%s: learned %q skipped %v why %q; want %q", c.name, got, skipped, why, c.want)
+		}
+	}
+}
