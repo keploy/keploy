@@ -217,6 +217,73 @@ func TestShouldReexecWithSudo_JudgesTheCommandCobraRuns(t *testing.T) {
 	}
 }
 
+// Reading help must never trigger a sudo re-exec or password prompt, even when
+// the command being inspected (such as `keploy cloud replay`, Docker record, or
+// --from-container) would need root to actually execute.
+func TestShouldReexecWithSudo_SkipsHelpRequests(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("runs as root; ShouldReexecWithSudo short-circuits")
+	}
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"cloud replay --help", []string{"keploy", "cloud", "replay", "--help"}, false},
+		{"cloud replay -h", []string{"keploy", "cloud", "replay", "-h"}, false},
+		{"cloud replay --help=true", []string{"keploy", "cloud", "replay", "--help=true"}, false},
+		{"cloud replay -h=true", []string{"keploy", "cloud", "replay", "-h=true"}, false},
+		{"cloud replay --help=1", []string{"keploy", "cloud", "replay", "--help=1"}, false},
+		{"cloud replay -h=1", []string{"keploy", "cloud", "replay", "-h=1"}, false},
+		{"cloud replay --help=TRUE", []string{"keploy", "cloud", "replay", "--help=TRUE"}, false},
+		{"cloud replay --help=True", []string{"keploy", "cloud", "replay", "--help=True"}, false},
+		{"cloud replay --help=t", []string{"keploy", "cloud", "replay", "--help=t"}, false},
+		{"cloud replay -h=T", []string{"keploy", "cloud", "replay", "-h=T"}, false},
+		{"cloud --help replay", []string{"keploy", "cloud", "--help", "replay"}, false},
+		{"cloud -h replay", []string{"keploy", "cloud", "-h", "replay"}, false},
+		{"help cloud replay", []string{"keploy", "help", "cloud", "replay"}, false},
+		{"help --help=false cloud replay", []string{"keploy", "help", "--help=false", "cloud", "replay"}, false},
+		{"debug help cloud replay", []string{"keploy", "--debug", "help", "cloud", "replay"}, false},
+		{"cloud replay --help=false then --help (last wins)", []string{"keploy", "cloud", "replay", "--help=false", "--help"}, false},
+		{"cloud replay --help before -- --help=false", []string{"keploy", "cloud", "replay", "--help", "--", "--help=false"}, false},
+		{"docker record --help", []string{"keploy", "record", "-c", "docker compose up", "--help"}, false},
+		{"docker record --help=1", []string{"keploy", "record", "-c", "docker compose up", "--help=1"}, false},
+		{"docker record -h", []string{"keploy", "record", "-c", "docker run nginx", "-h"}, false},
+		{"from-container --help", []string{"keploy", "record", "--from-container", "app", "--help"}, false},
+		{"from-container --help=1", []string{"keploy", "record", "--from-container", "app", "--help=1"}, false},
+		{"explicit docker-compose cmd-type -h", []string{"keploy", "record", "--cmd-type", "docker-compose", "-c", "make up", "-h"}, false},
+		// Negative controls: real runs that must still re-exec under sudo.
+		{"cloud replay without help", []string{"keploy", "cloud", "replay"}, true},
+		{"cloud replay --help=false", []string{"keploy", "cloud", "replay", "--help=false"}, true},
+		{"cloud replay -h=false", []string{"keploy", "cloud", "replay", "-h=false"}, true},
+		{"cloud replay --help then --help=false (last wins)", []string{"keploy", "cloud", "replay", "--help", "--help=false"}, true},
+		{"cloud replay -h then -h=false (last wins)", []string{"keploy", "cloud", "replay", "-h", "-h=false"}, true},
+		{"cloud replay --help then -h=false (last wins)", []string{"keploy", "cloud", "replay", "--help", "-h=false"}, true},
+		{"cloud replay -h then --help=false (last wins)", []string{"keploy", "cloud", "replay", "-h", "--help=false"}, true},
+		{"cloud replay --help then --help=0 (last wins)", []string{"keploy", "cloud", "replay", "--help", "--help=0"}, true},
+		{"cloud replay --help then --help=f (last wins)", []string{"keploy", "cloud", "replay", "--help", "--help=f"}, true},
+		{"docker record --help then --help=false (last wins)", []string{"keploy", "record", "-c", "docker compose up", "--help", "--help=false"}, true},
+		{"from-container -h then --help=false (last wins)", []string{"keploy", "record", "--from-container", "app", "-h", "--help=false"}, true},
+		{"cloud replay -- --help after terminator", []string{"keploy", "cloud", "replay", "--", "--help"}, true},
+		{"docker record with --help inside -c string", []string{"keploy", "record", "-c", "docker run alpine --help"}, true},
+		{"docker record with -h as value of known value flag", []string{"keploy", "record", "-c", "docker compose up", "--app-name", "-h"}, true},
+		{"explicit docker-compose with -h as value of -c", []string{"keploy", "record", "--cmd-type", "docker-compose", "-c", "-h"}, true},
+		{"explicit docker-compose with --help as value of --command", []string{"keploy", "record", "--cmd-type", "docker-compose", "--command", "--help"}, true},
+		{"docker record with positional help arg after subcommand", []string{"keploy", "record", "-c", "docker compose up", "help"}, true},
+		{"cloud replay with --help as value of known value flag", []string{"keploy", "cloud", "replay", "--app-name", "--help"}, true},
+	}
+	orig := os.Args
+	defer func() { os.Args = orig }()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Args = tc.args
+			if got := ShouldReexecWithSudo(); got != tc.want {
+				t.Errorf("ShouldReexecWithSudo() = %v, want %v for %q", got, tc.want, tc.args)
+			}
+		})
+	}
+}
+
 // The run goes on in the process the sudo exec starts, which keeps a log of
 // its own. This process's log, a temp file, is gone by the exec: nothing would
 // be left to remove it, one log left in the temp directory per Docker or cloud
