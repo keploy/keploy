@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"fmt"
 	"math/rand"
 	"sort"
 	"testing"
@@ -407,7 +406,6 @@ func TestResolveKeptForDestIfOpen_BoundsHoldAndTracksDest(t *testing.T) {
 	if ambientAfterDefault != 1 {
 		t.Fatalf("destTCs[ambient-pod] = %d after ResolveKeptIfOpen, want 1", ambientAfterDefault)
 	}
-	_ = fmt.Sprintf("ok")
 }
 
 // TestEarliestOpenOtherLocked_MinHeapInvariant verifies that earliestOpenOtherLocked(self)

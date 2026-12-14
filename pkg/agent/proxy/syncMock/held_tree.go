@@ -82,10 +82,6 @@ func (t *heldTree) totalBytes() int64 {
 	return t.root.bytes
 }
 
-func (t *heldTree) clear() {
-	t.root = nil
-}
-
 func (t *heldTree) collapseRoot() {
 	for t.root != nil {
 		if t.root.count == 0 {
@@ -344,7 +340,6 @@ func takeRangeNode(
 	return false
 }
 
-
 // dropPrefixBefore removes all entries with ReqTimestampMock < from (or all
 // entries when dropAll is true), calling visit on each removed entry in order.
 func (t *heldTree) dropPrefixBefore(from time.Time, dropAll bool, visit func(heldMock)) (deltaBytes int64, deltaShared int) {
@@ -447,7 +442,6 @@ func dropPrefixNode(
 	return false
 }
 
-
 // dropOldestToCap drops entries from the oldest end until total bytes <= targetBytes,
 // calling visit on each dropped entry in request order. Used as an OOM hard backstop.
 func (t *heldTree) dropOldestToCap(targetBytes int64, visit func(heldMock)) (deltaBytes int64, deltaShared int) {
@@ -529,7 +523,6 @@ func dropOldestBytesNode(
 	}
 	return false
 }
-
 
 // lastBefore returns the ReqTimestampMock of the rightmost entry strictly
 // before limit (or the rightmost entry overall when !hasLimit).
@@ -658,7 +651,6 @@ func oweUnclaimedNode(
 	return false
 }
 
-
 // hasSharedInRange reports whether any held mock with owner != nil lies in [start, end].
 func (t *heldTree) hasSharedInRange(start, end time.Time) bool {
 	if t.root == nil || t.root.shared == 0 || start.After(end) || end.Before(t.root.minAt) || start.After(t.root.maxAt) {
@@ -702,7 +694,6 @@ func hasSharedInRangeNode(n *heldNode, start, end time.Time) bool {
 	}
 	return false
 }
-
 
 // all returns a flat slice of all held entries in request order (for tests and
 // invariant checks).
