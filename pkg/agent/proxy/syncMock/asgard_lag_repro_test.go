@@ -87,10 +87,10 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 	// in batches of 1,500 mocks with realistic out-of-order timestamps (matching
 	// asgard L7839's 2,224-mock resolve batches).
 	const (
-		batches      = 10
-		batchSize    = 1500
-		mockPayload  = 24 * 1024
-		staleAge     = 12 * time.Second // past 7s StaleHorizon so mocks move to m.held
+		batches     = 10
+		batchSize   = 1500
+		mockPayload = 24 * 1024
+		staleAge    = 12 * time.Second // past 7s StaleHorizon so mocks move to m.held
 	)
 	rng := rand.New(rand.NewSource(42))
 	var resolveDurs []time.Duration
@@ -381,11 +381,11 @@ func TestAsgardScale_ConcurrentResolveLag(t *testing.T) {
 	// Pre-warm with a 10s backlog of open windows + held mocks (matching asgard 6txvw at t=30s)
 	// and measure steady-state resolve latency under concurrent AddMock + ResolveKept/ResolveRange.
 	const (
-		preOpen    = 2000
-		preHeld    = 20000 // ~480 MiB if cap bypassed
-		payloadSz  = 24 * 1024
-		workers    = 16
-		itersPerW  = 40
+		preOpen   = 2000
+		preHeld   = 20000 // ~480 MiB if cap bypassed
+		payloadSz = 24 * 1024
+		workers   = 16
+		itersPerW = 40
 	)
 	base := time.Now().Add(-15 * time.Second)
 	wins := make([]*Window, preOpen)
