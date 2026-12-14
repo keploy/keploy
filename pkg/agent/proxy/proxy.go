@@ -2691,10 +2691,13 @@ func logSetupCAFailure(logger *zap.Logger, err error) {
 func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	p.bindContainerKeys(ctx)
 
-	// Skip the TCP listener if configured. DNS + parsers + session still run.
+	// Skip the TCP listener if configured. In observe-only mode
+	// (FlagObserveOnly), DNS listeners are also skipped so DNS passes through
+	// directly to the upstream resolver.
 	if agent.SkipProxyListener {
 		p.skipListener = true
 	}
+	skipDNS := agent.IsObserveOnly()
 
 	//first initialize the integrations
 	err := p.InitIntegrations(ctx)
@@ -2812,20 +2815,22 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		p.IP6 = opts.DNSIPv6Addr
 	}
 
-	// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
-	// BEFORE binding our own listener on p.DNSPort. This MUST happen
-	// here (not lazily on first query) because in Kubernetes sidecar
-	// deployments the injector rewrites the app container's resolv.conf
-	// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
-	// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
-	// port syntax — standard `nameserver` lines are IP-only). If we
-	// ever pick that loopback entry up as our "upstream" we forward
-	// queries back to ourselves. The sidecar's own /etc/resolv.conf
-	// still points at CoreDNS at this point, so the snapshot we take
-	// here is the correct set of real upstream resolvers. Errors are
-	// non-fatal: on failure the forwarder simply falls back to the
-	// legacy default response.
-	p.captureDNSUpstream()
+	if !skipDNS {
+		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
+		// BEFORE binding our own listener on p.DNSPort. This MUST happen
+		// here (not lazily on first query) because in Kubernetes sidecar
+		// deployments the injector rewrites the app container's resolv.conf
+		// nameserver entry to 127.0.0.1 and redirects DNS traffic to the
+		// agent's port 26789 via iptables/eBPF (resolv.conf itself has no
+		// port syntax — standard `nameserver` lines are IP-only). If we
+		// ever pick that loopback entry up as our "upstream" we forward
+		// queries back to ourselves. The sidecar's own /etc/resolv.conf
+		// still points at CoreDNS at this point, so the snapshot we take
+		// here is the correct set of real upstream resolvers. Errors are
+		// non-fatal: on failure the forwarder simply falls back to the
+		// legacy default response.
+		p.captureDNSUpstream()
+	}
 	p.logAgentEgressKnobs()
 
 	// Wait for the proxy server to be ready or fail
@@ -2833,11 +2838,13 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		return err
 	}
 
-	// Serve DNS over TCP and UDP, and wait for both to be bound.
-	if err := p.startDNSServers(ctx, g); err != nil {
-		return err
+	if !skipDNS {
+		// Serve DNS over TCP and UDP, and wait for both to be bound.
+		if err := p.startDNSServers(ctx, g); err != nil {
+			return err
+		}
+		utils.BootStep("the DNS servers listen")
 	}
-	utils.BootStep("the DNS servers listen")
 
 	if p.auxiliaryHook != nil {
 		if err := p.runAuxStart(ctx); err != nil {
@@ -2870,10 +2877,16 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 	}
 
-	p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	if !skipDNS {
+		p.logger.Info("Keploy has taken control of the DNS resolution mechanism, your application may misbehave if you have provided wrong domain name in your application code.")
+	}
 
 	if p.skipListener {
-		p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		if skipDNS {
+			p.logger.Info("Proxy TCP listener and DNS servers intentionally not bound (observe-only mode); session services are live and DNS passes through untouched")
+		} else {
+			p.logger.Info("Proxy TCP listener intentionally not bound (SkipProxyListener is set); DNS and session services are live but no port is accepting connections")
+		}
 	} else {
 		p.logger.Info(fmt.Sprintf("Proxy started at port:%v", p.Port))
 	}
