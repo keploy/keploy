@@ -226,21 +226,36 @@ func (h *TestCaseHold) Oldest() time.Time {
 // Release returns the test cases whose verdict is final, and those the bounds
 // release, in the order they came per pod: one waits behind an earlier one of
 // its pod that is still held (a pod's test cases are named in that order).
+//
+// When the watermark is Fenced, all settled entries that still need a fence
+// (including contiguous settled entries queued behind a fence-waiting entry of
+// the same pod) are checked first and then share a single Fence() call opened
+// strictly AFTER every Settled check in the batch returned true. That preserves
+// the barrier invariant (every mock of every batched test case is already ahead
+// of the fence marker) while lifting per-pod throughput from 1 TC per tick
+// (50 TC/s) to unbounded batches per tick.
 func (h *TestCaseHold) Release() []Held {
 	if len(h.q) == 0 {
 		return nil
 	}
 	now := h.clk.Runnable()
 	over := h.bytes - h.maxBytes
+	f, fenced := h.w.(Fenced)
 	type podKey struct{ ns, pod string }
+	type blockState struct {
+		from      time.Duration
+		fenceOnly bool
+	}
 	// blocked is, for each pod whose first held test case stays, where that
-	// one's stall began (stalled).
-	var blocked map[podKey]time.Duration
+	// one's stall began (stalled) and whether every earlier held entry of that
+	// pod is already settled (waiting only on its fence).
+	var blocked map[podKey]blockState
+	var needFence []int
 	var out []Held
 	keep := h.q[:0]
 	for _, e := range h.q {
 		k := podKey{e.Namespace, e.Pod}
-		from, behind := blocked[k]
+		bs, behind := blocked[k]
 		release := false
 		switch {
 		case over > 0:
@@ -252,16 +267,51 @@ func (h *TestCaseHold) Release() []Held {
 			// holds that one: its stall runs from that one's, not from when
 			// it came, or it would be let go the moment that one goes, for
 			// the time it waited behind it.
-			e.stallFrom = max(e.stallFrom, from)
-		case h.final(&e):
-			release = true
-		case h.stalled(&e, now) >= h.maxAge:
-			release, e.Unsettled = true, true
-		default:
-			if blocked == nil {
-				blocked = make(map[podKey]time.Duration)
+			e.stallFrom = max(e.stallFrom, bs.from)
+			// When every earlier entry of this pod is blocked only on its
+			// fence, pre-check Settled so contiguous settled entries share one
+			// batch fence opened after this loop (stopping at the first
+			// unsettled entry so a stalled parser never causes O(Q) watermark
+			// checks). Order is unchanged: release stays false while behind.
+			if fenced && bs.fenceOnly && e.fence == 0 {
+				if h.w.Settled(e.Namespace, e.Pod, e.TC.HTTPReq.Timestamp, e.TC.HTTPResp.Timestamp) {
+					needFence = append(needFence, len(keep))
+				} else {
+					bs.fenceOnly = false
+					blocked[k] = bs
+				}
 			}
-			blocked[k] = e.stallFrom
+		default:
+			settled := h.w.Settled(e.Namespace, e.Pod, e.TC.HTTPReq.Timestamp, e.TC.HTTPResp.Timestamp)
+			switch {
+			case settled && !fenced:
+				release = true
+			case settled && fenced && e.fence != 0 && f.Passed(e.fence):
+				release = true
+			case h.stalled(&e, now) >= h.maxAge:
+				if settled && fenced {
+					if e.fence == 0 {
+						e.fence = f.Fence()
+					}
+					if f.Passed(e.fence) {
+						release = true
+						break
+					}
+				}
+				release, e.Unsettled = true, true
+			default:
+				if blocked == nil {
+					blocked = make(map[podKey]blockState)
+				}
+				if settled && fenced {
+					if e.fence == 0 {
+						needFence = append(needFence, len(keep))
+					}
+					blocked[k] = blockState{from: e.stallFrom, fenceOnly: true}
+				} else {
+					blocked[k] = blockState{from: e.stallFrom, fenceOnly: false}
+				}
+			}
 		}
 		if release {
 			if e.Unsettled {
@@ -273,6 +323,34 @@ func (h *TestCaseHold) Release() []Held {
 			continue
 		}
 		keep = append(keep, e)
+	}
+	if len(needFence) > 0 {
+		// Opened strictly after every entry in needFence returned Settled == true,
+		// so every mock of every batched entry precedes tok on the stream channel.
+		tok := f.Fence()
+		for _, idx := range needFence {
+			keep[idx].fence = tok
+		}
+		if f.Passed(tok) {
+			// Synchronous pass (e.g., no consuming mock drain): release the
+			// contiguous newly-passed prefix per pod immediately in order.
+			var blocked2 map[podKey]bool
+			keep2 := keep[:0]
+			for _, e := range keep {
+				k := podKey{e.Namespace, e.Pod}
+				if !blocked2[k] && e.fence == tok {
+					out = append(out, e.Held)
+					h.bytes -= e.size
+					continue
+				}
+				if blocked2 == nil {
+					blocked2 = make(map[podKey]bool)
+				}
+				blocked2[k] = true
+				keep2 = append(keep2, e)
+			}
+			keep = keep2
+		}
 	}
 	clear(h.q[len(keep):])
 	h.q = keep

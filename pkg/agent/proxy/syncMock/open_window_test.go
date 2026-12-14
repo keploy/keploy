@@ -213,7 +213,7 @@ func TestOpenWindowLeftoversAreDroppedOnceItEnds(t *testing.T) {
 
 	slow.Close() // decided a duplicate: nothing claims its window's mocks
 	mgr.mu.Lock()
-	held, buffered := len(mgr.held), len(mgr.buffer)
+	held, buffered := mgr.held.len(), len(mgr.buffer)
 	mgr.mu.Unlock()
 	if held != 0 || buffered != 0 {
 		t.Fatalf("ending the window left held=%d buffered=%d, want the leftover dropped", held, buffered)
@@ -297,7 +297,7 @@ func TestOpenWindowHoldIsBoundedByGivingUpTheOldestWindow(t *testing.T) {
 		t.Fatalf("told %d mocks to OnDrop, want the %d the given-up window let go of", told, maxHeldMocks+5)
 	}
 	mgr.mu.Lock()
-	held := len(mgr.held)
+	held := mgr.held.len()
 	mgr.mu.Unlock()
 	if held > maxHeldMocks {
 		t.Fatalf("hold %d over its bound %d", held, maxHeldMocks)
@@ -322,8 +322,8 @@ func TestOpenWindowHoldIsBoundedByGivingUpTheOldestWindow(t *testing.T) {
 	mgr.ResolveRange(n, n.Add(time.Millisecond), "test-n", true, true)
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
-	if len(mgr.held) != 0 || len(mgr.buffer) != 0 {
-		t.Fatalf("leftovers of the given-up window remain: held=%d buffer=%d", len(mgr.held), len(mgr.buffer))
+	if mgr.held.len() != 0 || len(mgr.buffer) != 0 {
+		t.Fatalf("leftovers of the given-up window remain: held=%d buffer=%d", mgr.held.len(), len(mgr.buffer))
 	}
 }
 
@@ -597,21 +597,21 @@ func TestOpenWindowsEndingOutOfOrder(t *testing.T) {
 	}
 	w3.Close() // not the earliest: lets go of nothing
 	mgr.mu.Lock()
-	held := len(mgr.held)
+	held := mgr.held.len()
 	mgr.mu.Unlock()
 	if held != 2 {
 		t.Fatalf("held %d after closing a later window, want 2", held)
 	}
 	w1.Close() // the earliest: lets go of what only it could own
 	mgr.mu.Lock()
-	held = len(mgr.held)
+	held = mgr.held.len()
 	first := mgr.earliestOpenLocked()
 	mgr.mu.Unlock()
 	if held != 1 || first != w2 {
 		t.Fatalf("held %d (want only the mock w2 may own), earliest %p (want w2 %p)", held, first, w2)
 	}
 	mgr.mu.Lock()
-	stillHeld := len(mgr.held) == 1 && mgr.held[0].mock == late
+	stillHeld := mgr.held.len() == 1 && mgr.held.all()[0].mock == late
 	mgr.mu.Unlock()
 	if !stillHeld {
 		t.Fatal("the mock w2 may own was let go")
@@ -839,7 +839,7 @@ func TestWindowLetsGoOfLostOnceItHasToldIt(t *testing.T) {
 func heldCount(mgr *SyncMockManager) int {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
-	return len(mgr.held)
+	return mgr.held.len()
 }
 
 // ResolveKept ends the request's window in the critical section that takes
@@ -1112,11 +1112,11 @@ func TestOpenWindowRandomInvariants(t *testing.T) {
 			if len(mgr.open) > 0 {
 				floor = mgr.open[0].start
 			}
-			if len(mgr.open) == 0 && len(mgr.held) != 0 {
-				t.Fatalf("seed %d step %d (%s): %d held with no window open", seed, step, op, len(mgr.held))
+			if len(mgr.open) == 0 && mgr.held.len() != 0 {
+				t.Fatalf("seed %d step %d (%s): %d held with no window open", seed, step, op, mgr.held.len())
 			}
-			for i, h := range mgr.held {
-				if i > 0 && h.mock.Spec.ReqTimestampMock.Before(mgr.held[i-1].mock.Spec.ReqTimestampMock) {
+			for i, h := range mgr.held.all() {
+				if i > 0 && h.mock.Spec.ReqTimestampMock.Before(mgr.held.all()[i-1].mock.Spec.ReqTimestampMock) {
 					t.Fatalf("seed %d step %d (%s): hold out of order at %d", seed, step, op, i)
 				}
 				if h.mock.Spec.ReqTimestampMock.Before(floor) {
@@ -1127,7 +1127,7 @@ func TestOpenWindowRandomInvariants(t *testing.T) {
 				}
 			}
 			seen := map[*models.Mock]bool{}
-			for _, h := range mgr.held {
+			for _, h := range mgr.held.all() {
 				if seen[h.mock] {
 					t.Fatalf("seed %d step %d (%s): mock held twice", seed, step, op)
 				}
@@ -1167,7 +1167,7 @@ func TestOpenWindowRandomInvariants(t *testing.T) {
 			// The hold's counts are the hold's, and the pool's are its.
 			var all int64
 			shared := 0
-			for _, h := range mgr.held {
+			for _, h := range mgr.held.all() {
 				all += h.size
 				if h.owner != nil {
 					shared++
@@ -1361,8 +1361,8 @@ func TestOpenWindowBoundWithRandomArrival(t *testing.T) {
 	}
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
-	for i := 1; i < len(mgr.held); i++ {
-		if mgr.held[i].mock.Spec.ReqTimestampMock.Before(mgr.held[i-1].mock.Spec.ReqTimestampMock) {
+	for i := 1; i < mgr.held.len(); i++ {
+		if mgr.held.all()[i].mock.Spec.ReqTimestampMock.Before(mgr.held.all()[i-1].mock.Spec.ReqTimestampMock) {
 			t.Fatalf("hold out of request order at %d", i)
 		}
 	}
@@ -1408,7 +1408,7 @@ func TestEndingAWindowKeepsWhatTheNextMayOwnFromItsStart(t *testing.T) {
 	mgr.ResolveRange(n, n, "test-n", true, true) // both stale: held
 	first.Close()
 	mgr.mu.Lock()
-	kept := len(mgr.held) == 1 && mgr.held[0].mock == atNext
+	kept := mgr.held.len() == 1 && mgr.held.all()[0].mock == atNext
 	mgr.mu.Unlock()
 	if !kept {
 		t.Fatalf("ending the earliest window dropped a mock requested at the next window's start (held %d)", heldCount(mgr))
@@ -1513,11 +1513,11 @@ func TestOpenWindowNoOpenWindowLosesAMock(t *testing.T) {
 		present := func() map[*models.Mock]bool {
 			mgr.mu.Lock()
 			defer mgr.mu.Unlock()
-			p := make(map[*models.Mock]bool, len(mgr.buffer)+len(mgr.held))
+			p := make(map[*models.Mock]bool, len(mgr.buffer)+mgr.held.len())
 			for _, b := range mgr.buffer {
 				p[b] = true
 			}
-			for _, h := range mgr.held {
+			for _, h := range mgr.held.all() {
 				p[h.mock] = true
 			}
 			return p
@@ -1840,8 +1840,8 @@ func TestOpenWindowYoungRequestIsGivenUpPastTheBudget(t *testing.T) {
 	k.Close()
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
-	if mgr.heldBytes != 0 || len(mgr.held) != 0 {
-		t.Fatalf("%d bytes in %d mocks still held with no request in flight", mgr.heldBytes, len(mgr.held))
+	if mgr.heldBytes != 0 || mgr.held.len() != 0 {
+		t.Fatalf("%d bytes in %d mocks still held with no request in flight", mgr.heldBytes, mgr.held.len())
 	}
 }
 
@@ -2764,7 +2764,7 @@ func TestTheHoldOfARequestTheStopFoundIsLetGoAsItsRecordingEnds(t *testing.T) {
 	}
 	mgr.EndStoppedRecording()
 	mgr.mu.Lock()
-	held, bytes, pooled, total := len(mgr.held), mgr.heldBytes, mgr.pooled, mgr.poolLocked().total.Load()
+	held, bytes, pooled, total := mgr.held.len(), mgr.heldBytes, mgr.pooled, mgr.poolLocked().total.Load()
 	mgr.mu.Unlock()
 	if held != 0 || bytes != 0 || pooled != 0 || total != 0 {
 		t.Fatalf("the ended recording's request still holds: %d mocks, %d bytes, %d published, %d in the process's budget", held, bytes, pooled, total)
@@ -2822,7 +2822,7 @@ func TestAMockOwedToTheStoppingRecordingGoesToItsStreamOnly(t *testing.T) {
 			mgr.ResolveKept(k, start, start.Add(20*time.Millisecond), "test-k", true)
 			k.Close()
 			mgr.mu.Lock()
-			owned := len(mgr.held) == 1 && mgr.held[0].owner != nil
+			owned := mgr.held.len() == 1 && mgr.held.all()[0].owner != nil
 			mgr.mu.Unlock()
 			if !owned {
 				t.Fatal("fixture: the call is not held for the request in flight, owed back to K")
