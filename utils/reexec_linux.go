@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -148,10 +149,16 @@ func sudoReexecRefusal(gap SudoListGap) error {
 // Returns true if:
 // 1. A Docker/Docker Compose command is detected in the -c/--command flag, OR
 // 2. The "cloud replay" subcommand is being used (it generates a docker-compose internally)
-// AND Keploy is NOT currently running as root.
+// AND Keploy is NOT currently running as root, AND the invocation is not a help
+// request (reading help must never prompt for sudo).
 func ShouldReexecWithSudo() bool {
 	// Already running as root - no need to re-exec
 	if os.Geteuid() == 0 {
+		return false
+	}
+
+	// Never re-exec through sudo just to print cobra help.
+	if isHelpRequest(os.Args) {
 		return false
 	}
 
@@ -206,6 +213,46 @@ func ShouldReexecWithSudo() bool {
 // (it cannot work) and which must not ask for a password first.
 func needsRoot(kind CmdType) bool {
 	return IsDockerCmd(kind) && kind != DockerStart
+}
+
+// isHelpRequest reports whether raw argv asks cobra for help rather than
+// running a command (`keploy help ...`, or -h/--help flags before "--",
+// evaluated with pflag's strconv.ParseBool and last-occurrence-wins rules).
+// Known value-taking flags skip their following argument so a flag value
+// spelled "-h" or "--help" (e.g. `--app-name -h`) is not misread as a help
+// request.
+func isHelpRequest(args []string) bool {
+	sawPositional := false
+	helpFlag := false
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return helpFlag
+		case arg == "-h" || arg == "--help":
+			helpFlag = true
+		case strings.HasPrefix(arg, "--help="):
+			if b, err := strconv.ParseBool(arg[len("--help="):]); err == nil {
+				helpFlag = b
+			}
+		case strings.HasPrefix(arg, "-h="):
+			if b, err := strconv.ParseBool(arg[len("-h="):]); err == nil {
+				helpFlag = b
+			}
+		case arg == "-c" || arg == "--command" || isKnownKeployValueFlag(arg):
+			if i+1 < len(args) {
+				i++
+			}
+		case !strings.HasPrefix(arg, "-"):
+			if !sawPositional {
+				if arg == "help" {
+					return true
+				}
+				sawPositional = true
+			}
+		}
+	}
+	return helpFlag
 }
 
 // isCloudReplayCmd checks if the args represent the "keploy cloud replay" subcommand.
