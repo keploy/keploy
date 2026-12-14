@@ -122,7 +122,7 @@ func TestASyncMappingListsNoAnswerTheClientNeverRead(t *testing.T) {
 			mgr.ResolveKept(k, start, start.Add(20*time.Millisecond), "test-k", true)
 			k.Close()
 			mgr.mu.Lock()
-			heldForK := len(mgr.held) == 2 && mgr.held[0].owner != nil && mgr.held[1].owner != nil
+			heldForK := mgr.held.len() == 2 && mgr.held.all()[0].owner != nil && mgr.held.all()[1].owner != nil
 			mgr.mu.Unlock()
 			if !heldForK {
 				t.Fatal("fixture: the two answers are not held for the request in flight, owed back to test-k")
