@@ -277,7 +277,8 @@ func TestObserveOnly_UnconnectedUDPDNSNotHijacked(t *testing.T) {
 	} {
 		l, err := link.AttachCgroup(link.CgroupOptions{Path: cg, Attach: p.attach, Program: p.prog})
 		if err != nil {
-			// recvmsg4/6 require >= 5.11; sendmsg4/6 and dns_egress are required.
+			// recvmsg4/6 (available since kernel 5.2) are attached non-fatally;
+			// sendmsg4/6 and dns_egress are required.
 			if strings.Contains(p.name, "recvmsg") {
 				t.Logf("skipping %s attach on this kernel: %v", p.name, err)
 				continue

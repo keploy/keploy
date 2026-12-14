@@ -1343,15 +1343,15 @@ func (h *Hooks) attachDNSHooks(cGroupPath string, objs bpfObjects, attach func(l
 	}
 
 	// Partner to udp4_sendmsg: rewrites the source of the DNS reply back to
-	// the original nameserver address. Attach is non-fatal on purpose because
-	// cgroup/recvmsg4 requires kernel >= 5.11.
+	// the original nameserver address. Attach is non-fatal on purpose if the
+	// host kernel refuses cgroup/recvmsg4 (available since kernel 5.2).
 	udp4Recv, err := attach(link.CgroupOptions{
 		Path:    cGroupPath,
 		Attach:  ebpf.AttachCGroupUDP4Recvmsg,
 		Program: objs.K_udp4Recvmsg,
 	})
 	if err != nil {
-		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
 	} else {
 		h.udp4Recvmsg = udp4Recv
 	}
@@ -1373,7 +1373,7 @@ func (h *Hooks) attachDNSHooks(cGroupPath string, objs bpfObjects, attach func(l
 		Program: objs.K_udp6Recvmsg,
 	})
 	if err != nil {
-		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
 	} else {
 		h.udp6Recvmsg = udp6Recv
 	}
