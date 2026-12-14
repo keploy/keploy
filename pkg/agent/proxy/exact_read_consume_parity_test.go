@@ -1887,8 +1887,9 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 				mm.filtered.trackByName, mm.unfiltered.trackByName, mm.startup.trackByName)
 		}
 
-		// MarkMockAsUsed enters servedAsNamed -> prepareOutside without any
-		// ServeExact* call, which must arm all three tier roots.
+		// MarkMockAsUsed calls prepareOutside directly without any
+		// ServeExact* call (and learnedAfterEndNamed below enters
+		// servedAsNamed -> prepareOutside), which must arm all three roots.
 		if !mm.MarkMockAsUsed(*u0) {
 			t.Fatal("expected initial MarkMockAsUsed(u-noexact) to succeed")
 		}

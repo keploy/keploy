@@ -44,8 +44,9 @@ type TreeDb struct {
 	keyed map[*integrations.MockIndex]*keyIndex
 	// gen is the tree's generation, moved by every change that stores a
 	// value under a key (storedLocked); parts is, at gen, the split of each
-	// key index's lists an exact view's keyed walk reads (keyParts). All
-	// fields below are guarded by mu.
+	// key index's lists an exact view's keyed walk reads (keyParts). gen,
+	// parts, trackByName, hasDeletes, byName, and byNameDup are guarded by
+	// mu (bootBuilt and held below document their own publication rules).
 	gen   uint64
 	parts map[*integrations.MockIndex]*keyParts
 	// trackByName opts this tree into incremental O(1) lookup by mock name
