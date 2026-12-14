@@ -818,6 +818,12 @@ type MockManager struct {
 	// holds the complete startup band of the current test set. Guarded by
 	// swapMu. Zero when no retainable startup band is staged.
 	startupBandCutoff time.Time
+
+	// tierNameIndexEnabled gates incremental byName upkeep on tier root trees
+	// (m.filtered, m.unfiltered, m.startup). False until exact serving or
+	// post-learn outsideState is armed (enableTierNameIndexes), so runs that
+	// never consult findByName pay zero extra staging heap or insert cost.
+	tierNameIndexEnabled atomic.Bool
 	// startupBootFilteredCount is the number of filtered mocks placed at the
 	// front of m.startup during initial BaseTime staging (key.ID < count),
 	// separating them from session/unfiltered mocks (key.ID >= count) when
@@ -1518,11 +1524,11 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 	// Slow path: upgrade to write lock and double-check
 	m.treesMu.Lock()
 	if f = m.filteredByKind[kind]; f == nil {
-		f = NewTreeDb(customComparator)
+		f = newTreeDbUnindexed(customComparator)
 		m.filteredByKind[kind] = f
 	}
 	if u = m.unfilteredByKind[kind]; u == nil {
-		u = NewTreeDb(customComparator)
+		u = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[kind] = u
 	}
 	m.treesMu.Unlock()
@@ -3072,7 +3078,11 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	var newStartupKeys map[*models.Mock]models.TestModeInfo
 	var startupEntries []startupEntry
 	if !keepStartupInPlace {
-		newStartup = NewTreeDb(customComparator)
+		if m.tierNameIndexEnabled.Load() {
+			newStartup = newTreeDbIndexed(customComparator, len(startupInit)+len(explicitStartup))
+		} else {
+			newStartup = newTreeDbUnindexedWithCap(customComparator, len(startupInit)+len(explicitStartup))
+		}
 		newStartup.bootBuilt = !m.testFiredThisSet && !m.scopeFiredThisSet
 		newStartup.hold(startupHeld)
 		newStartupKeys = make(map[*models.Mock]models.TestModeInfo, len(startupInit)+len(explicitStartup))
@@ -3174,12 +3184,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	m.treesMu.Lock()
 	if !keepStartupInPlace {
-		m.startup = newStartup
-		m.startupKeys = newStartupKeys
-		m.startupNames.Store(&startupNames)
 		// Initial staging files the session pool in the startup tier too; an
 		// explicit startup slice may share mocks with it as well.
-		m.startupShared.Store(isInitialStaging || len(explicitStartup) > 0)
+		m.publishStartupLocked(newStartup, newStartupKeys, startupNames, isInitialStaging || len(explicitStartup) > 0)
 	}
 	newBootPhase := isInitialStaging && !m.testFiredThisSet && !m.scopeFiredThisSet
 	endedBootPhase := m.bootPhase.Swap(newBootPhase) && !newBootPhase
@@ -5006,7 +5013,7 @@ func (m *MockManager) connectionMocks(connID string) ([]*models.Mock, error) {
 	if len(results) > 0 {
 		m.connMu.Lock()
 		if m.connectionTrees[connID] == nil {
-			seeded := NewTreeDb(customComparator)
+			seeded := newTreeDbUnindexed(customComparator)
 			for _, mk := range results {
 				seeded.insert(mk.TestModeInfo, mk)
 			}
@@ -5056,7 +5063,7 @@ func (m *MockManager) AddConnectionMock(mock *models.Mock) {
 	m.connMu.Lock()
 	tree := m.connectionTrees[connID]
 	if tree == nil {
-		tree = NewTreeDb(customComparator)
+		tree = newTreeDbUnindexed(customComparator)
 		m.connectionTrees[connID] = tree
 	}
 	mock.MarkPooled() // matchers can reach it from here on; see models.Mock.pooled
@@ -5354,8 +5361,14 @@ type tierBuild struct {
 }
 
 func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
+	var rootTree *TreeDb
+	if m.tierNameIndexEnabled.Load() {
+		rootTree = newTreeDbIndexed(customComparator, len(mocks))
+	} else {
+		rootTree = newTreeDbUnindexedWithCap(customComparator, len(mocks))
+	}
 	b := tierBuild{
-		tree:      NewTreeDb(customComparator),
+		tree:      rootTree,
 		byKind:    make(map[models.Kind]*TreeDb),
 		stateless: make(map[models.Kind]map[string][]*models.Mock),
 		touched:   map[models.Kind]struct{}{},
@@ -5385,7 +5398,7 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 		k := mock.Kind
 		td := b.byKind[k]
 		if td == nil {
-			td = NewTreeDb(customComparator)
+			td = newTreeDbUnindexed(customComparator)
 			b.byKind[k] = td
 		}
 		td.insert(mock.TestModeInfo, mock)
@@ -5447,6 +5460,20 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 	return b
 }
 
+// publishStartupLocked installs a newly built startup tier under m.treesMu,
+// applying the tierNameIndexEnabled publish barrier so a tree built before
+// enableTierNameIndexes cannot land unindexed after arming returns.
+// Caller holds m.treesMu.Lock().
+func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys map[*models.Mock]models.TestModeInfo, startupNames map[string]struct{}, shared bool) {
+	if m.tierNameIndexEnabled.Load() {
+		newStartup.enableNameIndex()
+	}
+	m.startup = newStartup
+	m.startupKeys = newStartupKeys
+	m.startupNames.Store(&startupNames)
+	m.startupShared.Store(shared)
+}
+
 func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 	if b.maxSortOrder > 0 {
 		pkg.UpdateSortCounterIfHigher(b.maxSortOrder)
@@ -5458,6 +5485,9 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 	// its mocks are gone and keeps serving them.
 	for k := range m.filteredByKind {
 		b.touched[k] = struct{}{}
+	}
+	if m.tierNameIndexEnabled.Load() {
+		b.tree.enableNameIndex()
 	}
 	m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
 	m.treesMu.Unlock()
@@ -5505,6 +5535,9 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) {
 	// arriving, or a consumer caches a stale index for a kind that emptied.
 	for k := range m.unfilteredByKind {
 		b.touched[k] = struct{}{}
+	}
+	if m.tierNameIndexEnabled.Load() {
+		b.tree.enableNameIndex()
 	}
 	m.unfiltered, m.unfilteredByKind, m.statelessUnfiltered = b.tree, b.byKind, b.stateless
 	m.retainedDirty = nil
@@ -6398,6 +6431,8 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 		}
 		key := it.Key()
 		tree.rbt.Remove(key)
+		tree.hasDeletes = true
+		tree.byNameRemoveLocked(mk)
 		if info, ok := key.(models.TestModeInfo); ok {
 			delete(tree.idIndex, info.ID)
 		}

@@ -36,8 +36,9 @@ import (
 // Lock order: swapMu (read) before the round lock; the round lock before a
 // view's mu and the leaves (claims, staging names, the tracker, the disk
 // store's, and what a consume's tier takes in the settle: mirrorMu, hitMu,
-// treesMu, connMu read, a tree's, windowMu read, consumedMu, revMu,
-// answeredLog.mu, the kept learning's filedBases.mu and keptLoad.mu).
+// treesMu, connMu read, a tree's, carry.mu, outsideState.spendMu, windowMu
+// read, consumedMu, revMu, answeredLog.mu, the kept learning's filedBases.mu
+// and keptLoad.mu).
 // Nothing holding it takes swapMu, a variables table's lock or a consume door:
 // prepareOutside, which takes swapMu, runs before it. A view install that
 // begins variables takes the variables' lock and then this one
@@ -458,7 +459,7 @@ func (m *MockManager) restoreLocked(names []string) {
 // spend for the staging is checked against), or mk.
 func (m *MockManager) stagedRecording(mk *models.Mock) *models.Mock {
 	if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if r := st.lookupStaged(mk.Name); r != nil {
+		if r := m.resolveOutsideStaged(st, mk); r != nil {
 			return r
 		}
 	}
