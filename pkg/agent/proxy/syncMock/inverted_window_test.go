@@ -26,9 +26,9 @@ func TestPendingIn_AWindowThatEndsBeforeItStartsHoldsNothingAndDoesNotPanic(t *t
 		// Startup mocks sent for a claim a request has taken: each one counts
 		// as pending inside its own time.
 		m.sentClaimed = append(m.sentClaimed, sentClaim{name: "s", at: t0.Add(time.Duration(i) * time.Millisecond), takenBy: "test-1"})
-		m.held = append(m.held, heldMock{mock: httpMockAt(t0.Add(time.Duration(i) * time.Millisecond)), owner: &resolvedWindow{}})
+		m.held.insert(heldMock{mock: httpMockAt(t0.Add(time.Duration(i) * time.Millisecond)), owner: &resolvedWindow{}})
 	}
-	m.heldShared = len(m.held)
+	m.heldShared = m.held.len()
 	m.mu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
@@ -57,14 +57,17 @@ func TestRangeHelpers_AnInvertedWindowIsAnEmptyRange(t *testing.T) {
 	for i := range 6 {
 		at := t0.Add(time.Duration(i) * time.Millisecond)
 		m.sentClaimed = append(m.sentClaimed, sentClaim{name: string(rune('a' + i)), at: at})
-		m.held = append(m.held, heldMock{mock: httpMockAt(at)})
+		m.held.insert(heldMock{mock: httpMockAt(at)})
 	}
 	start, end := t0.Add(4*time.Millisecond), t0.Add(time.Millisecond)
 	if lo, hi := m.sentClaimRangeLocked(start, end); hi < lo || hi-lo != 0 {
 		t.Errorf("sentClaimRangeLocked(inverted) = [%d, %d), want an empty range", lo, hi)
 	}
-	if lo, hi := m.heldRangeLocked(start, end); hi < lo || hi-lo != 0 {
-		t.Errorf("heldRangeLocked(inverted) = [%d, %d), want an empty range", lo, hi)
+	if taken := m.takeHeldLocked(start, end, time.Time{}, nil, func() *resolvedWindow { return nil }); len(taken) != 0 {
+		t.Errorf("takeHeldLocked(inverted) took %d mocks, want 0", len(taken))
+	}
+	if m.held.len() != 6 {
+		t.Errorf("takeHeldLocked(inverted) left %d held mocks, want 6", m.held.len())
 	}
 	before := make([]string, 0, len(m.sentClaimed))
 	for _, c := range m.sentClaimed {
