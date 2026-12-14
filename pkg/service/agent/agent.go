@@ -1142,13 +1142,17 @@ func (a *Agent) BoundProxyPorts() (proxyPort, dnsPort uint32) {
 	if a == nil || a.config == nil {
 		return 0, 0
 	}
-	proxyPort = a.config.Agent.ProxyPort
-	if proxyPort == 0 {
-		proxyPort = a.config.ProxyPort
+	if !coreAgent.SkipProxyListener {
+		proxyPort = a.config.Agent.ProxyPort
+		if proxyPort == 0 {
+			proxyPort = a.config.ProxyPort
+		}
 	}
-	dnsPort = a.config.Agent.DnsPort
-	if dnsPort == 0 {
-		dnsPort = a.config.DNSPort
+	if !coreAgent.IsObserveOnly() {
+		dnsPort = a.config.Agent.DnsPort
+		if dnsPort == 0 {
+			dnsPort = a.config.DNSPort
+		}
 	}
 	return proxyPort, dnsPort
 }

@@ -364,6 +364,12 @@ func (h *Hooks) sendFinalAgentInfo(info structs.AgentInfo, start func(*structs.A
 	if agent.AgentInfoCustomizer != nil {
 		agent.AgentInfoCustomizer(&info)
 	}
+	// In observe-only mode the agent does not bind local DNS listeners and must
+	// never redirect DNS queries; force DNSPort = -1 as defense-in-depth
+	// alongside BPF's KEPLOY_FLAG_OBSERVE_ONLY guard.
+	if info.Flags&structs.FlagObserveOnly != 0 {
+		info.DNSPort = -1
+	}
 
 	// OR'd in after the customizer so a downstream build setting its own
 	// flags cannot accidentally clear it, and only when both post_bind
@@ -712,41 +718,6 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.connect4 = c4
 
-	udp4, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP4Sendmsg,
-		Program: objs.K_udp4Sendmsg,
-	})
-	if err != nil {
-		h.logger.Error("failed to attach the udp4 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
-	} else {
-		h.udp4Sendmsg = udp4
-	}
-
-	// Partner to udp4_sendmsg: rewrites the source of the DNS reply back to
-	// the original nameserver address. Without it, strict DNS clients (RFC
-	// 5452 source validation — dnspython, raw recvfrom-based clients, glibc
-	// res_send on the unconnected path) see the reply coming from keploy's
-	// DNS port, reject it as spoofed, and retransmit until they time out
-	// with EAI_AGAIN / "Temporary failure in name resolution".
-	//
-	// Attach is non-fatal on purpose. `cgroup/recvmsg4` requires kernel
-	// >= 5.11; if it is not available the non-strict client paths (glibc
-	// res_send's connected branch, Go's pure resolver, dig, getent) still
-	// work via the existing getpeername4 hook, so a missing recvmsg4
-	// attach is a strict-subset degradation of the pre-fix behaviour
-	// rather than a regression.
-	udp4Recv, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP4Recvmsg,
-		Program: objs.K_udp4Recvmsg,
-	})
-	if err != nil {
-		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
-	} else {
-		h.udp4Recvmsg = udp4Recv
-	}
-
 	gp4, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cGroupPath,
 		Attach:  ebpf.AttachCgroupInet4GetPeername,
@@ -771,33 +742,6 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.connect6 = c6
 
-	udp6, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP6Sendmsg,
-		Program: objs.K_udp6Sendmsg,
-	})
-	if err != nil {
-		h.logger.Error("failed to attach the udp6 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
-	} else {
-		h.udp6Sendmsg = udp6
-	}
-
-	// IPv6 partner to udp6_sendmsg — see the equivalent comment on the
-	// udp4_recvmsg attach above for the full rationale. Same attach-is-
-	// non-fatal trade-off: strict DNS clients lose source-address rewriting
-	// if the hook is missing, but every other client path continues to
-	// work via getpeername6.
-	udp6Recv, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupUDP6Recvmsg,
-		Program: objs.K_udp6Recvmsg,
-	})
-	if err != nil {
-		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
-	} else {
-		h.udp6Recvmsg = udp6Recv
-	}
-
 	gp6, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cGroupPath,
 		Attach:  ebpf.AttachCgroupInet6GetPeername,
@@ -810,16 +754,9 @@ func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.A
 	}
 	h.gp6 = gp6
 
-	dnsEg, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cGroupPath,
-		Attach:  ebpf.AttachCGroupInetEgress,
-		Program: objs.K_dnsEgress,
-	})
-	if err != nil {
-		utils.LogError(h.logger, err, "failed to attach the DNS egress credit cgroup hook")
+	if err := h.attachDNSHooks(cGroupPath, objs, link.AttachCgroup); err != nil {
 		return err
 	}
-	h.dnsEgress = dnsEg
 
 	h.logger.Debug("keploy initialized and probes added to the kernel.")
 
@@ -1355,6 +1292,81 @@ func (h *Hooks) SetProxyPorts(proxyPort, dnsPort uint32) error {
 	}
 	info := h.agentInfo
 	info.Proxy.Port = proxyPort
-	info.DNSPort = int32(dnsPort)
+	if info.Flags&structs.FlagObserveOnly != 0 {
+		info.DNSPort = -1
+	} else {
+		info.DNSPort = int32(dnsPort)
+	}
 	return h.sendAgentInfoLocked(info)
+}
+
+// attachDNSHooks attaches the cgroup hooks that redirect and SNAT unconnected
+// UDP DNS traffic and grant per-datagram/TCP DNS credits (udp4/6 sendmsg and
+// recvmsg, plus dns_egress). In observe-only mode (agent.IsObserveOnly()) none
+// of these hooks are needed — DNS traffic must pass through directly to the
+// upstream resolver — so all five attaches are skipped.
+func (h *Hooks) attachDNSHooks(cGroupPath string, objs bpfObjects, attach func(link.CgroupOptions) (link.Link, error)) error {
+	if agent.IsObserveOnly() {
+		h.logger.Info("observe-only mode: skipping DNS redirect cgroup hooks (udp4/6 sendmsg/recvmsg, dns_egress)")
+		return nil
+	}
+
+	udp4, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP4Sendmsg,
+		Program: objs.K_udp4Sendmsg,
+	})
+	if err != nil {
+		h.logger.Error("failed to attach the udp4 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
+	} else {
+		h.udp4Sendmsg = udp4
+	}
+
+	// Partner to udp4_sendmsg: rewrites the source of the DNS reply back to
+	// the original nameserver address. Attach is non-fatal on purpose because
+	// cgroup/recvmsg4 requires kernel >= 5.11.
+	udp4Recv, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP4Recvmsg,
+		Program: objs.K_udp4Recvmsg,
+	})
+	if err != nil {
+		h.logger.Warn("failed to attach the udp4 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+	} else {
+		h.udp4Recvmsg = udp4Recv
+	}
+
+	udp6, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP6Sendmsg,
+		Program: objs.K_udp6Sendmsg,
+	})
+	if err != nil {
+		h.logger.Error("failed to attach the udp6 sendmsg cgroup hook (unconnected UDP DNS won't be intercepted)", zap.Error(err))
+	} else {
+		h.udp6Sendmsg = udp6
+	}
+
+	udp6Recv, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupUDP6Recvmsg,
+		Program: objs.K_udp6Recvmsg,
+	})
+	if err != nil {
+		h.logger.Warn("failed to attach the udp6 recvmsg cgroup hook (requires kernel >= 5.11; strict DNS clients may fail with EAI_AGAIN, other clients unaffected)", zap.Error(err))
+	} else {
+		h.udp6Recvmsg = udp6Recv
+	}
+
+	dnsEg, err := attach(link.CgroupOptions{
+		Path:    cGroupPath,
+		Attach:  ebpf.AttachCGroupInetEgress,
+		Program: objs.K_dnsEgress,
+	})
+	if err != nil {
+		utils.LogError(h.logger, err, "failed to attach the DNS egress credit cgroup hook")
+		return err
+	}
+	h.dnsEgress = dnsEg
+	return nil
 }
