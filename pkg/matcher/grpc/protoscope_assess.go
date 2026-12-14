@@ -1,0 +1,686 @@
+package grpc
+
+import (
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/protocolbuffers/protoscope"
+	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// Grading a protoscope body difference without a schema.
+//
+// A replay with no proto files (an in-cluster auto-replay always) compares
+// the protoscope text keploy records: field numbers and the wire's own
+// encoding, no names. That text is no JSON, so it cannot be graded as a JSON
+// difference is; graded as a whole it read as a broken schema, the HIGH risk
+// no auto-replay learns noise for, even when the only difference was a fresh
+// id in one string field. Read field by field, by number and wire type, it
+// tells a changed value from a changed schema as the JSON grading does.
+
+// protoscopeField is one field occurrence of a protoscope message: its wire
+// shape (the kind* constants) and, for a field that is no message, its value.
+type protoscopeField struct {
+	kind  string
+	value string
+	// inner is a message's text inside its braces: read back into bytes
+	// when the field is a string or bytes after all (reconcileTextMessages).
+	inner string
+}
+
+// The wire shapes a protoscope field reads as. A length-delimited field is
+// read as protoscope read it: a message when its bytes parse as fields, else
+// a string or bytes (its value the bytes themselves, however protoscope
+// wrote them: quoted or hex). Empty, it could be either.
+//
+// A packed repeated scalar is one length-delimited field whose bytes rarely
+// parse as fields (its first byte would have to be a valid tag): it reads
+// as bytes, and the same field sent unpacked is another wire type. With no
+// schema its elements and their count are not told apart (a change is a
+// changed value); with the recorded schema, which says the field is a
+// repeated scalar, a change of count is one (packedCount).
+const (
+	kindVarint  = "varint"
+	kindI32     = "i32"
+	kindI64     = "i64"
+	kindGroup   = "group"
+	kindMessage = "message"
+	kindBytes   = "bytes" // a string, or bytes written as hex
+	kindEmpty   = "empty" // a length-delimited field of no bytes: "{}"
+	kindNoise   = "noise" // a value a noise pattern allowed; value: its wire class
+)
+
+// wireClass is the wire type a kind of field is sent as: "len" for every
+// length-delimited reading (a message, bytes, an empty field), else the
+// kind itself.
+func wireClass(kind string) string {
+	switch kind {
+	case kindMessage, kindBytes, kindEmpty:
+		return "len"
+	}
+	return kind
+}
+
+// The outcomes of protoscopeFieldsOf.
+const (
+	walkOK      = iota
+	walkInvalid // not wholly fields: no valid message
+	walkLimit   // too large or deep to walk
+)
+
+// lenValue is the bytes a length-delimited value that is no message holds
+// (text, protoscope's text inside its braces: quoted strings or hex), so one
+// written quoted and one written as hex compare as the bytes they are.
+func lenValue(text string) string {
+	raw, err := protoscope.NewScanner(text).Exec()
+	if err != nil {
+		return "\x00" + normalizeWhitespace(text) // read as written; never equal to bytes read
+	}
+	return string(raw)
+}
+
+// protoscopeFields is each field occurrence of a protoscope message by its
+// field-number path with each field's occurrence ("5#0.9#0"). ok is false for
+// text that is not wholly fields (a body protoscope could not read as a
+// message, bytes it wrote after one, a tag in long form) or that is too
+// large or deep to walk: such a body has no field-by-field reading.
+func protoscopeFields(s string) (map[string]protoscopeField, bool) {
+	out := map[string]protoscopeField{}
+	return out, protoscopeFieldsOf(s, "", 0, out) == walkOK
+}
+
+// protoscopeFieldsOf walks s's fields into out: walkOK, walkInvalid (s is
+// not wholly fields) or walkLimit (s is too large or deep to walk, which no
+// reading of a field as bytes may hide).
+func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeField) int {
+	if depth > maxCanonDepth || len(s) > maxCanonBytes {
+		return walkLimit
+	}
+	seen := map[int]int{}
+	for _, block := range splitTopLevelBlocks(strings.TrimSpace(s)) {
+		block = strings.TrimSpace(block)
+		if block == "" || strings.HasPrefix(block, "#") {
+			continue
+		}
+		n := blockFieldNumber(block)
+		if n < 0 {
+			return walkInvalid
+		}
+		path := fieldPath(prefix, n) + "#" + strconv.Itoa(seen[n])
+		seen[n]++
+		rest := strings.TrimSpace(block[strings.Index(block, ":")+1:])
+		if strings.HasPrefix(rest, "!{") || strings.HasPrefix(rest, "{") {
+			// Nothing but a comment may follow the closing brace: protoscope
+			// writes bytes it could not read as fields after the last field
+			// it could, and they would be dropped unseen.
+			open := indexFirstOpenBrace(block)
+			closeIdx := findMatchingCloseBrace(block, open)
+			if closeIdx <= open || strings.TrimSpace(stripProtoscopeComments(block[closeIdx+1:])) != "" {
+				return walkInvalid
+			}
+		}
+		switch {
+		case strings.HasPrefix(rest, "!{"):
+			out[path] = protoscopeField{kind: kindGroup}
+			inner, ok := nestedMessage(block)
+			if !ok {
+				return walkInvalid
+			}
+			if w := protoscopeFieldsOf(inner, path, depth+1, out); w != walkOK {
+				return w
+			}
+		case strings.HasPrefix(rest, "{"):
+			inner, nested := nestedMessage(block)
+			switch {
+			case nested && strings.TrimSpace(stripProtoscopeComments(inner)) == "":
+				out[path] = protoscopeField{kind: kindEmpty}
+			case nested && allFields(inner):
+				out[path] = protoscopeField{kind: kindMessage, inner: inner}
+				// Walked into a map of their own, kept only when they walk:
+				// fields that do not ("6:EGROUP") are no valid message, the
+				// field is bytes, or the body has no field-by-field reading.
+				fields := map[string]protoscopeField{}
+				if w := protoscopeFieldsOf(inner, path, depth+1, fields); w == walkLimit {
+					return w
+				} else if w == walkInvalid {
+					raw, err := protoscope.NewScanner(inner).Exec()
+					if err != nil {
+						return walkInvalid
+					}
+					out[path] = protoscopeField{kind: kindBytes, value: string(raw)}
+					break
+				}
+				for k, f := range fields {
+					out[k] = f
+				}
+			case nested:
+				// Bytes protoscope wrote as hex.
+				out[path] = protoscopeField{kind: kindBytes, value: lenValue(inner)}
+			default:
+				v := strings.TrimSpace(stripProtoscopeComments(rest))
+				if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
+					v = v[1 : len(v)-1]
+				}
+				out[path] = protoscopeField{kind: kindBytes, value: lenValue(v)}
+			}
+		case strings.HasPrefix(strings.TrimSpace(rest), noiseMark):
+			// A value its noise pattern allowed (stripNoisyBlocks), of the
+			// wire class the mark ends with.
+			wire := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rest), noiseMark), ": ")
+			out[path] = protoscopeField{kind: kindNoise, value: wire}
+		default:
+			kind, ok := scalarKind(rest)
+			if !ok {
+				return walkInvalid
+			}
+			out[path] = protoscopeField{kind: kind, value: protoscopeValue(block)}
+		}
+	}
+	return walkOK
+}
+
+// scalarKind is the wire type of a protoscope scalar, as protoscope writes
+// one with no schema: a varint ("7", "long-form:1 7" for one written in more
+// bytes than it needs), or a fixed width written on the value ("7i32",
+// "inf64", "0x7ff8000000000001i64") or, for a float, in its comment ("1.5  #
+// 0x3ff8000000000000i64"); a float with no width is 64 bits wide.
+func scalarKind(rest string) (string, bool) {
+	value, comment, _ := strings.Cut(rest, "#")
+	value, comment = strings.TrimSpace(value), strings.TrimSpace(comment)
+	if lf, ok := strings.CutPrefix(value, "long-form:"); ok {
+		if n, v, ok := strings.Cut(lf, " "); ok && isDigits(n) {
+			value = strings.TrimSpace(v)
+		}
+	}
+	switch {
+	case value == "" || strings.ContainsAny(value, " \t\n{}"):
+		return "", false
+	case strings.HasSuffix(value, "i64"), strings.HasSuffix(comment, "i64"), strings.TrimPrefix(value, "-") == "inf64":
+		return kindI64, true
+	case strings.HasSuffix(value, "i32"), strings.HasSuffix(comment, "i32"), strings.TrimPrefix(value, "-") == "inf32":
+		return kindI32, true
+	case isDigits(strings.TrimPrefix(value, "-")):
+		return kindVarint, true
+	case strings.ContainsAny(value, "0123456789"):
+		if _, err := strconv.ParseFloat(value, 64); err == nil {
+			return kindI64, true
+		}
+	}
+	return "", false // no value protoscope writes for a scalar ("EGROUP")
+}
+
+// isDigits reports whether s is one or more decimal digits.
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// messageText is the text the bytes of a message protoscope read spell
+// (inner, its text inside the braces), ok when they are all printable UTF-8:
+// a string that happened to parse as fields (a fresh id often does). A
+// message's bytes almost always hold a control byte (the tag of fields 1 to
+// 3, a length under 32), so one is never taken for text unless every byte
+// reads as text. The bytes are those of the text as compared, whose fields
+// may have been sorted: the same bytes in another order, all printable or
+// not alike.
+func messageText(inner string) (string, bool) {
+	raw, err := protoscope.NewScanner(inner).Exec()
+	if err != nil || len(raw) == 0 || !utf8.Valid(raw) {
+		return "", false
+	}
+	for _, r := range string(raw) {
+		if !unicode.IsGraphic(r) {
+			return "", false
+		}
+	}
+	return string(raw), true
+}
+
+// stringLike reports whether the message at p (fields, as read) reads as a
+// string that happened to parse: its bytes are all printable text
+// (messageText) and it holds a number field (a varint, fixed-width value or
+// group) directly. Printable text parses as such fields by chance (a fresh
+// id's bytes read as floats); a real message all of whose bytes print is
+// one of text fields only (each tag and length a printable byte: fields 4
+// to 15 holding 32 to 126 bytes of text), which stays a message.
+func stringLike(fields map[string]protoscopeField, children map[string][]string, p string) bool {
+	if _, ok := messageText(fields[p].inner); !ok {
+		return false
+	}
+	for _, q := range children[p] {
+		switch fields[q].kind {
+		case kindVarint, kindI32, kindI64, kindGroup:
+			return true
+		}
+	}
+	return false
+}
+
+// childIndex lists each field occurrence's direct children ("5#0" ->
+// ["5#0.9#0", ...]), so a message's fields are found without a walk of every
+// field.
+func childIndex(fields map[string]protoscopeField) map[string][]string {
+	out := map[string][]string{}
+	for q := range fields {
+		if i := strings.LastIndex(q, "."); i >= 0 {
+			out[q[:i]] = append(out[q[:i]], q)
+		}
+	}
+	return out
+}
+
+// dropUnder deletes every field under path (not path itself), found through
+// children (childIndex).
+func dropUnder(fields map[string]protoscopeField, children map[string][]string, path string) {
+	for _, q := range children[path] {
+		dropUnder(fields, children, q)
+		delete(fields, q)
+	}
+}
+
+// reconcileTextMessages reads a length-delimited field protoscope read as a
+// message on one side as the bytes it holds, when:
+//   - the other side's bytes are no message (a string, bytes): a field whose
+//     bytes are no valid message on either side is a string or bytes field,
+//     its fields on the side that parsed a coincidence (a fresh id often
+//     parses), so a content change is a changed value;
+//   - both sides parsed as different messages that read as strings
+//     (stringLike: printable text holding a number field), two fresh ids
+//     that each parsed; or one side is empty ("{}", which parses as an empty
+//     message) and the other reads as a string: a string that was empty.
+//     Read as a message, it would be fields added: the LOW grade an
+//     additive auto-pass passes;
+//   - the recorded schema (shapes) defines the field as a string, bytes or a
+//     repeated scalar (a packed list, packedCount).
+//
+// The fields read as a message are dropped. Both sides parsing as messages
+// (an empty field "{}" parses as one) are otherwise compared field by field,
+// as is a field the schema defines as a message.
+func reconcileTextMessages(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape) {
+	expChildren, actChildren := childIndex(exp), childIndex(act)
+	asBytes := func(fields map[string]protoscopeField, children map[string][]string, p string) {
+		raw, err := protoscope.NewScanner(fields[p].inner).Exec()
+		if err != nil {
+			return
+		}
+		dropUnder(fields, children, p)
+		fields[p] = protoscopeField{kind: kindBytes, value: string(raw)}
+	}
+	expBytes := func(p string) { asBytes(exp, expChildren, p) }
+	actBytes := func(p string) { asBytes(act, actChildren, p) }
+	for p, e := range exp {
+		a, found := act[p]
+		if !found {
+			continue
+		}
+		switch k := shapes[fieldNoisePath(p)].Kind; {
+		case k == models.GrpcFieldMessage:
+		case k == models.GrpcFieldString || k == models.GrpcFieldBytes ||
+			k == models.GrpcFieldScalar && shapes[fieldNoisePath(p)].Repeated:
+			// A string, bytes, or a packed list of scalars.
+			if e.kind == kindMessage {
+				expBytes(p)
+			}
+			if a.kind == kindMessage {
+				actBytes(p)
+			}
+		case e.kind == kindMessage && a.kind == kindBytes:
+			expBytes(p)
+		case a.kind == kindMessage && e.kind == kindBytes:
+			actBytes(p)
+		case e.kind == kindMessage && a.kind == kindEmpty:
+			if stringLike(exp, expChildren, p) {
+				expBytes(p)
+			}
+		case a.kind == kindMessage && e.kind == kindEmpty:
+			if stringLike(act, actChildren, p) {
+				actBytes(p)
+			}
+		case e.kind == kindMessage && a.kind == kindMessage && e.inner != a.inner:
+			if stringLike(exp, expChildren, p) && stringLike(act, actChildren, p) {
+				expBytes(p)
+				actBytes(p)
+			}
+		}
+	}
+}
+
+// lenBytes reports whether f is a length-delimited field read as bytes or
+// empty, its value the bytes it holds.
+func lenBytes(f protoscopeField) bool { return f.kind == kindBytes || f.kind == kindEmpty }
+
+// packedCount is how many elements a packed list's bytes hold, by the
+// schema's shape of its field: -1 when they hold no whole elements, 0 when
+// the shape is no repeated scalar (the bytes are a string or bytes, whose
+// change is a changed value).
+func packedCount(raw string, shape models.GrpcFieldShape) int {
+	if !shape.Repeated || shape.Kind != models.GrpcFieldScalar {
+		return 0
+	}
+	if shape.Width > 0 {
+		if len(raw)%shape.Width != 0 {
+			return -1
+		}
+		return len(raw) / shape.Width
+	}
+	if len(raw) > 0 && raw[len(raw)-1]&0x80 != 0 {
+		return -1
+	}
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i]&0x80 == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// sameWireShape reports whether two occurrences of a field are the same kind
+// of field: the same wire type, and for a length-delimited one the same
+// reading (a message on one side and a string on the other is a changed
+// schema). An empty one could be any length-delimited field. A value a noise
+// pattern allowed is of the wire class its mark names (any, for a mark that
+// names none).
+func sameWireShape(a, b protoscopeField) bool {
+	if a.kind == kindNoise || b.kind == kindNoise {
+		class := func(f protoscopeField) string {
+			if f.kind == kindNoise {
+				return f.value
+			}
+			return wireClass(f.kind)
+		}
+		return class(a) == "" || class(b) == "" || class(a) == class(b)
+	}
+	return sameKind(a.kind, b.kind)
+}
+
+func sameKind(a, b string) bool {
+	if a == b {
+		return true
+	}
+	lenDelimited := func(k string) bool { return k == kindMessage || k == kindBytes || k == kindEmpty }
+	return (a == kindEmpty && lenDelimited(b)) || (b == kindEmpty && lenDelimited(a))
+}
+
+// protoscopeDiff is how two protoscope messages differ, by the paths body
+// noise names fields by ("5.9": every occurrence of field 9 of field 5).
+type protoscopeDiff struct {
+	added, removed, typeChanges, valueChanges map[string]bool
+	// countChanges: a repeated field holding more or fewer occurrences, as a
+	// JSON array of another length (graded as a value change).
+	countChanges map[string]bool
+	// repeatedMessages: repeated fields whose elements are messages (or
+	// groups) on either side, by noise path: compared ignoring order, which
+	// element drifted is unknowable.
+	repeatedMessages map[string]bool
+	// steady: a path some occurrence of which did not drift. values: the
+	// values a drifted path's occurrences hold on each side.
+	steady           map[string]bool
+	expVals, actVals map[string][]string
+}
+
+// diffProtoscope compares two protoscope messages field by field. ok is false
+// when either has no field-by-field reading (protoscopeFields).
+//
+// An occurrence one side lacks is judged at the outermost such occurrence
+// (a message removed is that field removed, not each field inside it too):
+//   - of a field the same message holds on the other side too, it is a
+//     repeated field of another length (countChanges), as a JSON array that
+//     grew or shrank;
+//   - else a field added or removed.
+//
+// shapes, the recorded schema's fields by field-number path (nil without
+// one), settles what protoscope alone cannot: a string or bytes field is one
+// whatever its bytes read as (reconcileTextMessages), and a field with
+// implicit presence (proto3's default) is absent exactly when it holds its
+// default, so one side lacking it is a changed value, not a field added or
+// removed.
+func diffProtoscope(expected, actual string, shapes map[string]models.GrpcFieldShape) (protoscopeDiff, bool) {
+	d := protoscopeDiff{
+		added: map[string]bool{}, removed: map[string]bool{}, typeChanges: map[string]bool{}, valueChanges: map[string]bool{},
+		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, steady: map[string]bool{}, expVals: map[string][]string{}, actVals: map[string][]string{},
+	}
+	exp, ok := protoscopeFields(expected)
+	if !ok {
+		return d, false
+	}
+	act, ok := protoscopeFields(actual)
+	if !ok {
+		return d, false
+	}
+	reconcileTextMessages(exp, act, shapes)
+	oneSided := func(p string, own, other map[string]protoscopeField, into map[string]bool) {
+		parent := ""
+		if i := strings.LastIndex(p, "."); i >= 0 {
+			parent = p[:i]
+		}
+		if o, there := other[parent]; parent != "" && (!there || (o.kind != kindMessage && o.kind != kindGroup && o.kind != kindEmpty)) {
+			// Judged at its outermost occurrence one side lacks, or
+			// with its message's change of wire shape.
+			return
+		}
+		np := fieldNoisePath(p)
+		first, repeated := other[p[:strings.LastIndex(p, "#")]+"#0"]
+		switch {
+		case shapes[np].ImplicitPresence && !repeated:
+			d.valueChanges[np] = true
+		case repeated && !sameWireShape(own[p], first):
+			// An element of another wire shape than the list's.
+			d.typeChanges[np] = true
+		case repeated:
+			d.countChanges[np] = true
+		default:
+			into[np] = true
+		}
+	}
+	// A field is a repeated field of messages when it occurs more than once
+	// on either side and any occurrence is a message.
+	for _, fields := range []map[string]protoscopeField{exp, act} {
+		for p, f := range fields {
+			if f.kind != kindMessage && f.kind != kindGroup {
+				continue
+			}
+			field := p[:strings.LastIndex(p, "#")]
+			_, expMore := exp[field+"#1"]
+			_, actMore := act[field+"#1"]
+			if expMore || actMore {
+				d.repeatedMessages[fieldNoisePath(p)] = true
+			}
+		}
+	}
+	for p, e := range exp {
+		a, found := act[p]
+		np := fieldNoisePath(p)
+		switch {
+		case !found:
+			oneSided(p, exp, act, d.removed)
+		case !sameWireShape(e, a):
+			d.typeChanges[np] = true
+		case (e.kind == kindNoise) != (a.kind == kindNoise):
+			// A value its noise pattern allows on one side, one it does not
+			// (or a message) on the other: a changed value.
+			d.valueChanges[np] = true
+			d.expVals[np] = append(d.expVals[np], e.value)
+			d.actVals[np] = append(d.actVals[np], a.value)
+		case e.kind == kindMessage || e.kind == kindGroup:
+			// A message is its fields, judged themselves; a path naming it
+			// would silence them all, so it counts as one that did not
+			// drift (another occurrence of its field may be a string).
+			d.steady[np] = true
+		case e.value != a.value && lenBytes(e) && lenBytes(a) && packedCount(e.value, shapes[np]) != packedCount(a.value, shapes[np]):
+			// A packed list (the schema says a repeated scalar) holding
+			// more or fewer elements, or one that does not read as one.
+			d.countChanges[np] = true
+		case e.value != a.value:
+			d.valueChanges[np] = true
+			d.expVals[np] = append(d.expVals[np], e.value)
+			d.actVals[np] = append(d.actVals[np], a.value)
+		default:
+			d.steady[np] = true
+		}
+	}
+	for p := range act {
+		if _, found := exp[p]; !found {
+			oneSided(p, act, exp, d.added)
+		}
+	}
+	return d, true
+}
+
+// protoscopeAssessment grades the difference between two protoscope messages
+// (as compared: noise taken out, canonicalized) field by field, as
+// matcher.ComputeFailureAssessmentJSON grades a JSON difference: a field
+// removed or of another wire shape is a broken schema (High); only fields
+// added, an added schema (Low); fields added and values changed, an added
+// schema (Medium); only values changed, an unchanged schema (Medium). Fields
+// are named by their field-number paths, as body noise names them ("5.9").
+//
+// ok is false when either side has no field-by-field reading
+// (protoscopeFields) or no field differs at all: the caller grades those as it
+// always has.
+func protoscopeAssessment(expected, actual string) (*models.FailureAssessment, bool) {
+	d, ok := diffProtoscope(expected, actual, nil)
+	if !ok {
+		return nil, false
+	}
+	assess := &models.FailureAssessment{
+		AddedFields:   sortedKeys(d.added),
+		RemovedFields: sortedKeys(d.removed),
+		TypeChanges:   sortedKeys(d.typeChanges),
+		ValueChanges:  sortedKeys(union(d.valueChanges, d.countChanges)),
+	}
+	if !gradeFieldChanges(assess) {
+		return nil, false
+	}
+	return assess, true
+}
+
+// gradeFieldChanges sets an assessment's risk, category and reasons from its
+// field lists, as matcher.ComputeFailureAssessmentJSON does; false when the
+// lists are empty.
+func gradeFieldChanges(assess *models.FailureAssessment) bool {
+	added, removed, typeChanges, valueChanges := assess.AddedFields, assess.RemovedFields, assess.TypeChanges, assess.ValueChanges
+	assess.Reasons = nil
+	switch {
+	case len(removed) > 0 || len(typeChanges) > 0:
+		if len(removed) > 0 {
+			assess.Reasons = append(assess.Reasons, "Removed fields: "+strings.Join(removed, ", "))
+		}
+		if len(typeChanges) > 0 {
+			assess.Reasons = append(assess.Reasons, "Type changes at: "+strings.Join(typeChanges, ", "))
+		}
+		assess.Category = []models.FailureCategory{models.SchemaBroken}
+		assess.Risk = models.High
+	case len(added) > 0 && len(valueChanges) == 0:
+		assess.Reasons = []string{"Backward-compatible: only new fields added."}
+		assess.Category = []models.FailureCategory{models.SchemaAdded}
+		assess.Risk = models.Low
+	case len(added) > 0:
+		assess.Reasons = []string{"Backward-compatible (with value differences): new fields plus value changes on existing fields."}
+		assess.Category = []models.FailureCategory{models.SchemaAdded}
+		assess.Risk = models.Medium
+	case len(valueChanges) > 0:
+		assess.Reasons = []string{"Schema identical; only values changed."}
+		assess.Category = []models.FailureCategory{models.SchemaUnchanged}
+		assess.Risk = models.Medium
+	default:
+		return false
+	}
+	return true
+}
+
+// mergeAssessments is one assessment of a stream's messages: every field
+// each names, graded together. One message is returned as it is.
+func mergeAssessments(all []*models.FailureAssessment) *models.FailureAssessment {
+	if len(all) == 1 {
+		return all[0]
+	}
+	merged := &models.FailureAssessment{}
+	for _, a := range all {
+		merged.AddedFields = append(merged.AddedFields, a.AddedFields...)
+		merged.RemovedFields = append(merged.RemovedFields, a.RemovedFields...)
+		merged.TypeChanges = append(merged.TypeChanges, a.TypeChanges...)
+		merged.ValueChanges = append(merged.ValueChanges, a.ValueChanges...)
+	}
+	for _, l := range []*[]string{&merged.AddedFields, &merged.RemovedFields, &merged.TypeChanges, &merged.ValueChanges} {
+		slices.Sort(*l)
+		*l = slices.Compact(*l)
+	}
+	graded := gradeFieldChanges(merged)
+	// The messages' own risks stand when higher (one read through a schema,
+	// an encoding-only difference, one read no field by field): the worst.
+	var cats []models.FailureCategory
+	for _, a := range all {
+		merged.Risk = matcher.MaxRisk(merged.Risk, a.Risk)
+		cats = append(cats, a.Category...)
+	}
+	// The messages' categories, with the one the merged lists grade to.
+	cats = append(cats, merged.Category...)
+	merged.Category = nil
+	for _, c := range worstSchemaCategory(cats) {
+		if !slices.Contains(merged.Category, c) {
+			merged.Category = append(merged.Category, c)
+		}
+	}
+	// The field lists' own reasons were written again for the merged lists;
+	// a message's other reasons (an encoding-only difference, a reorder, a
+	// message read no field by field) stand.
+	for _, a := range all {
+		for _, r := range a.Reasons {
+			if (!graded || !isFieldListReason(r)) && !slices.Contains(merged.Reasons, r) {
+				merged.Reasons = append(merged.Reasons, r)
+			}
+		}
+	}
+	return merged
+}
+
+// isFieldListReason reports whether r is a reason gradeFieldChanges (or the
+// JSON grading it mirrors) writes from an assessment's field lists.
+func isFieldListReason(r string) bool {
+	switch r {
+	case "Backward-compatible: only new fields added.",
+		"Backward-compatible (with value differences): new fields plus value changes on existing fields.",
+		"Schema identical; only values changed.",
+		"Schema and values are identical.":
+		return true
+	}
+	return strings.HasPrefix(r, "Removed fields: ") || strings.HasPrefix(r, "Type changes at: ")
+}
+
+// fieldNoisePath is a field occurrence path ("5#0.9#0") as body noise names its
+// field ("5.9").
+func fieldNoisePath(p string) string {
+	segs := strings.Split(p, ".")
+	for i, s := range segs {
+		segs[i], _, _ = strings.Cut(s, "#")
+	}
+	return strings.Join(segs, ".")
+}
+
+func union(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k := range a {
+		out[k] = true
+	}
+	for k := range b {
+		out[k] = true
+	}
+	return out
+}
+
+func sortedKeys(set map[string]bool) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

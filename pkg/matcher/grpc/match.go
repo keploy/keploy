@@ -374,11 +374,9 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		compareCount = len(actMsgs)
 	}
 
-	// Carried out for the failure assessment below: the FIRST message whose
-	// difference noise leaves standing, which is the one the user needs to
-	// look at (chosen after noise).
-	expectedDecodedData := ""
-	actualDecodedData := ""
+	// Carried out for the diff shown: the FIRST message whose difference
+	// noise leaves standing, which is the one the user needs to look at
+	// (chosen after noise).
 	var jsonComparisonResult matcher.JSONComparisonResult
 
 	cmps := make([]msgComparison, 0, compareCount)
@@ -611,24 +609,19 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	// makes the body a real change, whichever message differed first.
 	decodedDataNormal := true
 	reorderedOnly := !countKept
+	var standing [][2]string // each message whose difference stands, as compared
 	for _, c := range cmps {
 		if _, kept := differences[c.dataKey]; !kept {
 			continue
 		}
+		standing = append(standing, [2]string{c.expected, c.actual})
 		if !c.reorderedOnly {
 			reorderedOnly = false
 		}
 		if decodedDataNormal {
 			decodedDataNormal = false
-			expectedDecodedData = c.expected
-			actualDecodedData = c.actual
 			jsonComparisonResult = c.json
 		}
-	}
-	if decodedDataNormal && compareCount > 0 {
-		// Nothing differed; surface message 0 for the report's benefit.
-		expectedDecodedData = expMsgs[0].DecodedData
-		actualDecodedData = actMsgs[0].DecodedData
 	}
 
 	// Compare grpc-status trailer — this is the canonical gRPC status code.
@@ -776,54 +769,29 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 
 	var bodyAssessment *models.FailureAssessment
 	if !decodedDataNormal {
-		// A schema reads protoscope bodies with field names, so their
-		// difference is graded as a JSON one is (WithAssessmentDecoder).
-		// A reorder alone keeps its own grading and reason below: decoded,
-		// it would read as a value change.
-		assessExp, assessAct := expectedDecodedData, actualDecodedData
-		if mo.decode != nil && !reorderedOnly && (!json.Valid([]byte(assessExp)) || !json.Valid([]byte(assessAct))) {
-			if e, a, ok := mo.decode(assessExp, assessAct); ok {
-				assessExp, assessAct = e, a
-			}
-		}
-		if json.Valid([]byte(assessExp)) && json.Valid([]byte(assessAct)) {
-			if assess, err := matcher.ComputeFailureAssessmentJSON(assessExp, assessAct, bodyNoise, ignoreOrdering); err == nil && assess != nil {
-				if assess.Risk == models.None {
-					// The same fields and values, read with the schema, yet the
-					// bytes the comparison read differ: an encoding difference
-					// (field order in a list, packed or unpacked, a default
-					// written explicitly). It fails the test, so it is graded.
-					assess.Risk = models.Medium
-					if len(assess.Category) == 0 {
-						assess.Category = []models.FailureCategory{models.SchemaUnchanged}
-					}
-					assess.Reasons = append(assess.Reasons, encodingOnlyReason)
-				}
-				currentRisk = matcher.MaxRisk(currentRisk, assess.Risk)
-				currentCategories = append(currentCategories, assess.Category...)
-				bodyAssessment = assess
-			} else {
+		// Every message whose difference stands is graded, the worst
+		// kept, so a stream's later message that broke the schema is not
+		// hidden behind a first that changed a value.
+		var assessed []*models.FailureAssessment
+		for i, m := range standing {
+			assess, cats := gradeMessageBody(m[0], m[1], reorderedOnly, mo.decode, bodyNoise, ignoreOrdering)
+			currentCategories = append(currentCategories, cats...)
+			if assess == nil {
 				currentRisk = models.High
-				currentCategories = append(currentCategories, models.InternalFailure)
+				if len(standing) > 1 {
+					// Said in the stream's assessment, which must not read
+					// as better than the result it belongs to.
+					assessed = append(assessed, &models.FailureAssessment{Risk: models.High, Category: cats,
+						Reasons: []string{fmt.Sprintf("Message %d could not be read field by field.", i+1)}})
+				}
+				continue
 			}
-		} else if reorderedOnly {
-			// Only a repeated field's order differs (protoscope, with order
-			// kept: test.ignoreOrdering off or the proven switch): the
-			// schema and the values are the recorded ones, as a reordered
-			// JSON array is graded. The reason, with how a map is compared
-			// as a map (the service's protos), is persisted with the result,
-			// so the report and JUnit say it, not only the console.
-			currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
-			currentCategories = append(currentCategories, models.SchemaUnchanged)
-			bodyAssessment = &models.FailureAssessment{
-				Category: []models.FailureCategory{models.SchemaUnchanged},
-				Risk:     models.Medium,
-				Reasons:  []string{reorderedRepeatedMessage},
-			}
-		} else {
-			// non-JSON payload mismatch → Broken
-			currentRisk = models.High
-			currentCategories = append(currentCategories, models.SchemaBroken)
+			currentRisk = matcher.MaxRisk(currentRisk, assess.Risk)
+			assessed = append(assessed, assess)
+		}
+		// A lone message no reading graded has no assessment, as before.
+		if len(assessed) > 0 {
+			bodyAssessment = mergeAssessments(assessed)
 		}
 	}
 
@@ -1338,6 +1306,67 @@ func worstSchemaCategory(cats []models.FailureCategory) []models.FailureCategory
 		}
 	}
 	return out
+}
+
+// gradeMessageBody grades one message's standing body difference: read with
+// a schema (decode, WithAssessmentDecoder) or as JSON, as a JSON difference
+// is; a reorder alone (reorderedOnly, every standing message's) as one;
+// protoscope no schema read, field by field (protoscopeAssessment). A nil
+// assessment is a High failure, its categories the reason: a broken schema
+// for a body with no field-by-field reading, an internal failure for JSON
+// that could not be graded.
+func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected, actual string) (string, string, bool),
+	bodyNoise map[string][]string, ignoreOrdering bool) (*models.FailureAssessment, []models.FailureCategory) {
+	// A reorder alone keeps its own grading and reason below: decoded, it
+	// would read as a value change. A body holding a noise mark (a value its
+	// pattern allowed, stripNoisyBlocks) is not decoded: the schema would read
+	// the mark as the field's value (a 0, or a field of the wrong wire type),
+	// so it is graded by field number below, where the mark is what it is.
+	marked := strings.Contains(exp, noiseMark) || strings.Contains(act, noiseMark)
+	if decode != nil && !reorderedOnly && !marked && (!json.Valid([]byte(exp)) || !json.Valid([]byte(act))) {
+		if e, a, ok := decode(exp, act); ok {
+			exp, act = e, a
+		}
+	}
+	if json.Valid([]byte(exp)) && json.Valid([]byte(act)) {
+		assess, err := matcher.ComputeFailureAssessmentJSON(exp, act, bodyNoise, ignoreOrdering)
+		if err != nil || assess == nil {
+			return nil, []models.FailureCategory{models.InternalFailure}
+		}
+		if assess.Risk == models.None {
+			// The same fields and values, read with the schema, yet the
+			// bytes the comparison read differ: an encoding difference
+			// (field order in a list, packed or unpacked, a default written
+			// explicitly). It fails the test, so it is graded.
+			assess.Risk = models.Medium
+			if len(assess.Category) == 0 {
+				assess.Category = []models.FailureCategory{models.SchemaUnchanged}
+			}
+			assess.Reasons = append(assess.Reasons, encodingOnlyReason)
+		}
+		return assess, assess.Category
+	}
+	if reorderedOnly {
+		// Only a repeated field's order differs (protoscope, with order
+		// kept: test.ignoreOrdering off or the proven switch): the schema
+		// and the values are the recorded ones, as a reordered JSON array
+		// is graded. The reason, with how a map is compared as a map (the
+		// service's protos), is persisted with the result, so the report
+		// and JUnit say it, not only the console.
+		return &models.FailureAssessment{
+			Category: []models.FailureCategory{models.SchemaUnchanged},
+			Risk:     models.Medium,
+			Reasons:  []string{reorderedRepeatedMessage},
+		}, []models.FailureCategory{models.SchemaUnchanged}
+	}
+	// No schema read the bodies: their protoscope is graded field by field,
+	// by number and wire type, so a changed value is not taken for a broken
+	// schema.
+	if assess, ok := protoscopeAssessment(exp, act); ok {
+		return assess, assess.Category
+	}
+	// A body with no field-by-field reading → Broken
+	return nil, []models.FailureCategory{models.SchemaBroken}
 }
 
 // encodingOnlyReason: the bodies, read with the schema, carry the same

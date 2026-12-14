@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -555,6 +556,11 @@ type schemaWalk struct {
 	// keys are entry keys, and the well-known types whose JSON is not their
 	// fields.
 	opaque []string
+	// opaqueNums are the same fields by field-number path ("4", "2.3").
+	opaqueNums []string
+	// shapes are the fields a name path can reach, by field-number path:
+	// what each is, for a learner of noise by field number.
+	shapes map[string]models.GrpcFieldShape
 	// visited counts the fields walked and well-known map paths generated (at
 	// most maxWalkFields).
 	visited int
@@ -584,7 +590,7 @@ const (
 // first; the messages inside map values, where only nested maps matter, after,
 // so the budget running out there cannot hide them.
 func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
-	w := schemaWalk{complete: true}
+	w := schemaWalk{complete: true, shapes: map[string]models.GrpcFieldShape{}}
 	seen := map[protoreflect.FullName]int{}
 	type deferred struct {
 		m      protoreflect.MessageDescriptor
@@ -626,11 +632,15 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			if namePrefix != "" {
 				nm = namePrefix + "." + nm
 			}
+			if !mapsOnly && !fd.IsMap() {
+				w.shapes[np] = fieldShape(fd)
+			}
 			switch {
 			case fd.IsMap():
 				w.maps = append(w.maps, np)
 				if !mapsOnly {
 					w.opaque = append(w.opaque, nm)
+					w.opaqueNums = append(w.opaqueNums, np)
 				}
 				// A map's value may be a message holding maps of its own:
 				// entries are field 1 (key) and 2 (value).
@@ -644,6 +654,7 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			case fd.Message() != nil && jsonIsNotItsFields[fd.Message().FullName()]:
 				if !mapsOnly {
 					w.opaque = append(w.opaque, nm)
+					w.opaqueNums = append(w.opaqueNums, np)
 				}
 				// Their own maps are fixed: not walked, as Struct recurses
 				// through Value without end. Each path counts against the
@@ -669,11 +680,37 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 	}
 	sort.Strings(w.maps)
 	sort.Strings(w.opaque)
+	sort.Strings(w.opaqueNums)
 	w.mapSet = make(map[string]bool, len(w.maps))
 	for _, p := range w.maps {
 		w.mapSet[p] = true
 	}
 	return w
+}
+
+// fieldShape is what fd is, as a learner of noise by field number reads it
+// (models.GrpcFieldShape). A field has implicit presence when it is a
+// singular scalar, string or bytes with no presence of its own (proto3, not
+// optional): absent from the wire exactly when it holds its default.
+func fieldShape(fd protoreflect.FieldDescriptor) models.GrpcFieldShape {
+	shape := models.GrpcFieldShape{Kind: models.GrpcFieldScalar}
+	switch {
+	case fd.Message() != nil:
+		shape.Kind = models.GrpcFieldMessage
+	case fd.Kind() == protoreflect.StringKind:
+		shape.Kind = models.GrpcFieldString
+	case fd.Kind() == protoreflect.BytesKind:
+		shape.Kind = models.GrpcFieldBytes
+	}
+	shape.ImplicitPresence = fd.Message() == nil && !fd.IsList() && !fd.HasPresence()
+	shape.Repeated = fd.IsList()
+	switch fd.Kind() {
+	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
+		shape.Width = 4
+	case protoreflect.Fixed64Kind, protoreflect.Sfixed64Kind, protoreflect.DoubleKind:
+		shape.Width = 8
+	}
+	return shape
 }
 
 // wellKnownMapPaths are the map fields of a well-known type whose JSON is not
@@ -814,6 +851,8 @@ func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView
 		walked := r.grpcSchemas.walk(ns, view.method, md)
 		// A copy: the walk is shared by every result of the run.
 		info.OpaqueFields, info.OpaqueFieldsComplete = slices.Clone(walked.opaque), walked.complete
+		info.OpaqueFieldNumbers = slices.Clone(walked.opaqueNums)
+		info.FieldShapes = maps.Clone(walked.shapes)
 	}
 	info.ExpectedUnknownFields, info.ActualUnknownFields = exp.UnknownFields, act.UnknownFields
 	if differs && sameJSON(exp.JSON, act.JSON) {

@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -177,8 +178,12 @@ func TestMatch_ProtoscopeDifferenceGradedThroughTheDecoder(t *testing.T) {
 	}
 	_, withDecoder := Match(grpcTestCase("3: {\"Pending\"}", nil), grpcActual("3: {\"Shipped\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false, WithAssessmentDecoder(decode))
 	_, without := Match(grpcTestCase("3: {\"Pending\"}", nil), grpcActual("3: {\"Shipped\"}"), map[string]map[string][]string{}, true, zap.NewNop(), false)
-	if withDecoder.FailureInfo.Risk == without.FailureInfo.Risk {
-		t.Fatalf("grading did not use the decoded bodies: %v and %v", withDecoder.FailureInfo.Risk, without.FailureInfo.Risk)
+	// Both grade a changed value; only the decoded grading names the field.
+	if a := withDecoder.FailureInfo.Assessment; a == nil || !slices.Equal(a.ValueChanges, []string{"status"}) {
+		t.Fatalf("grading did not use the decoded bodies: %+v", a)
+	}
+	if a := without.FailureInfo.Assessment; a == nil || !slices.Equal(a.ValueChanges, []string{"3"}) {
+		t.Fatalf("without a decoder the field is named by its number: %+v", a)
 	}
 	if decodedDataNormal(withDecoder) {
 		t.Fatal("the decoder must not change the verdict")

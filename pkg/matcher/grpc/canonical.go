@@ -201,6 +201,12 @@ func canonicalizeBlock(block string, depth int, keepRepeatedOrder bool, unordere
 	innerCanon := canonicalizeRecursive(inner, depth+1, keepRepeatedOrder, unordered, fieldPath(prefix, blockFieldNumber(strings.TrimLeft(block, " \t"))))
 
 	// Reassemble: keep exactly the same outer text, replace inner with canonical form.
+	// A closing brace never follows a comment on its line: the comment would
+	// take it in, and the text would no longer read back (protoscope.Scanner)
+	// as the bytes it was written from.
+	if last := innerCanon[strings.LastIndex(innerCanon, "\n")+1:]; strings.TrimSpace(stripProtoscopeComments(last)) != strings.TrimSpace(last) {
+		innerCanon += "\n"
+	}
 	return block[:open+1] + innerCanon + block[closeIdx:]
 }
 
@@ -439,21 +445,32 @@ func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 			continue
 		}
 		var deeper []noisePath
-		drop := false
+		drop, matched := false, false
 		for _, p := range paths {
 			if p.fields[0] != n {
 				continue
 			}
 			if len(p.fields) == 1 {
 				if noiseMatches(p.patterns, block) {
-					drop = true
-					break
+					if len(p.patterns) == 0 {
+						drop = true
+						break
+					}
+					matched = true
 				}
 				continue
 			}
 			deeper = append(deeper, noisePath{fields: p.fields[1:], patterns: p.patterns})
 		}
 		if drop {
+			continue
+		}
+		if matched {
+			// A value its pattern allows is excused, not its presence: the
+			// field stays, as a mark that compares equal only to the same
+			// mark, so the other side lacking the field (or holding a value
+			// the pattern does not allow) still differs.
+			kept = append(kept, strconv.Itoa(n)+": "+noiseMark+markWire(block))
 			continue
 		}
 		if len(deeper) > 0 {
@@ -467,6 +484,31 @@ func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 		kept = append(kept, block)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// noiseMark stands for a field's value a noise pattern allowed
+// (stripNoisyBlocks): protoscope text (a varint and a comment) that the
+// writer never produces, so it equals only itself. The mark ends with the
+// field's wire class (markWire), so a field the pattern guards still
+// differs from one of another wire type: noiseMark+": len" equals only
+// itself.
+const noiseMark = "0  # keploy: a value its noise pattern allows"
+
+// markWire is the ": <wire class>" a noise mark for block ends with
+// (wireClass of the field the block holds), read from what protoscope wrote
+// after the field number; "" for what protoscope writes for no field.
+func markWire(block string) string {
+	rest := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:])
+	switch {
+	case strings.HasPrefix(rest, "!{"):
+		return ": " + kindGroup
+	case strings.HasPrefix(rest, "{"):
+		return ": " + wireClass(kindBytes)
+	}
+	if kind, ok := scalarKind(rest); ok {
+		return ": " + kind
+	}
+	return ""
 }
 
 // noiseMatches reports whether a field's block is noise: always with no

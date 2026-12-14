@@ -1,10 +1,13 @@
 package grpc
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 // A learned path whose first field the recorded message does not carry, that
@@ -62,5 +65,156 @@ func TestNoiseBodies(t *testing.T) {
 				t.Fatal("a refusal says no why")
 			}
 		})
+	}
+}
+
+// A failed result's body difference is learned by field number, decoded or
+// not: the drifting nested id of a one-message response is "5.9".
+func TestNoiseFieldPaths(t *testing.T) {
+	rec, live := createdBody("3f6c1d2e-8b4a-4c7e-9d15-a2b3c4d5e6f7"), createdBody("b7e2f9a1-5c3d-4e8f-a6b0-1d2c3e4f5a6b")
+	_, res := Match(grpcTestCase(rec, nil), grpcActual(live), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	for _, decode := range []*models.GrpcDecodeInfo{nil, {Expected: "local", Actual: "local", ExpectedJSON: `{"id":"a"}`, ActualJSON: `{"id":"b"}`}} {
+		res.GrpcDecode = decode
+		paths, skipped, why, _ := NoiseFieldPaths(*res, false)
+		if !slices.Equal(paths, []string{"5.9"}) || len(skipped) != 0 || why != "" {
+			t.Fatalf("decoded %v: paths %v skipped %v why %q; want [5.9]", decode != nil, paths, skipped, why)
+		}
+	}
+	// A schema that says field 5 is a map (or a Struct, an Any): 5.9 steps
+	// past it into its entries, which a path does not name.
+	res.GrpcDecode = &models.GrpcDecodeInfo{OpaqueFieldNumbers: []string{"5"}}
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "5.9", Reason: matcher.NoiseSkipUnrepresentable}) {
+		t.Fatalf("past a map: paths %v skipped %v", paths, skipped)
+	}
+	res.GrpcDecode = &models.GrpcDecodeInfo{OpaqueFieldNumbers: []string{"5.9", "59"}}
+	if paths, _, _, _ := NoiseFieldPaths(*res, false); !slices.Equal(paths, []string{"5.9"}) {
+		t.Fatalf("the opaque field itself, or another: paths %v, want [5.9]", paths)
+	}
+	// A schema walk cut short may not have reached a map 5.9 steps past: a
+	// path past the top level is refused; a whole walk, or none, learns it.
+	res.GrpcDecode = &models.GrpcDecodeInfo{FieldShapes: map[string]models.GrpcFieldShape{}}
+	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "5.9", Reason: matcher.NoiseSkipUnrepresentable}) {
+		t.Fatalf("a walk cut short: paths %v skipped %v", paths, skipped)
+	}
+	res.GrpcDecode.OpaqueFieldsComplete = true
+	if paths, _, _, _ := NoiseFieldPaths(*res, false); !slices.Equal(paths, []string{"5.9"}) {
+		t.Fatalf("a whole walk: paths %v, want [5.9]", paths)
+	}
+}
+
+// What no body noise answers is refused whole, with its reason.
+func TestNoiseFieldPathsRefuses(t *testing.T) {
+	row := func(exp, act string) models.BodyResult {
+		return models.BodyResult{Type: models.GrpcData, Expected: exp, Actual: act}
+	}
+	for _, tc := range []struct {
+		name string
+		rows []models.BodyResult
+		why  string
+	}{
+		{"a stream", []models.BodyResult{row("1: 7", "1: 8"), row("1: 7", "1: 7")}, "stream of 2 messages"},
+		{"a message count", []models.BodyResult{row("1: 7", "1: 8"), {Type: models.GrpcLength, Expected: "1" + messageCountUnit, Actual: "2" + messageCountUnit}}, "a count no body noise excuses"},
+		{"assertions", []models.BodyResult{{Type: models.GrpcData, NotCompared: true}}, "assertions replaced the comparison"},
+	} {
+		paths, _, why, reason := NoiseFieldPaths(models.Result{BodyResult: tc.rows}, false)
+		if len(paths) != 0 || !strings.Contains(why, tc.why) || reason != models.NoiseFailureUnresolved {
+			t.Fatalf("%s: paths %v why %q reason %q", tc.name, paths, why, reason)
+		}
+	}
+	// A structural change is a skipped difference, not a path.
+	paths, skipped, why, _ := NoiseFieldPaths(models.Result{BodyResult: []models.BodyResult{row("1: 7", "1: 7\n2: 3")}}, false)
+	if len(paths) != 0 || why != "" || len(skipped) != 1 || skipped[0].Reason != matcher.NoiseSkipStructural {
+		t.Fatalf("added field: paths %v skipped %v why %q", paths, skipped, why)
+	}
+	// Nothing differs: nothing to learn, nothing refused.
+	if paths, skipped, why, _ := NoiseFieldPaths(models.Result{BodyResult: []models.BodyResult{{Type: models.GrpcData, Normal: true}}}, false); paths != nil || skipped != nil || why != "" {
+		t.Fatalf("equal: %v %v %q", paths, skipped, why)
+	}
+}
+
+// Rule 4: with the recorded schema, the same rules hold, the schema settling
+// what protoscope alone cannot: a proto3 default left out is a changed value,
+// a string or bytes field is one whatever its bytes read as. What it cannot
+// settle (a count, a message's shape) stays refused.
+func TestNoiseFieldPathsWithTheRecordedSchema(t *testing.T) {
+	result := func(exp, act string, shapes map[string]models.GrpcFieldShape) models.Result {
+		return models.Result{
+			BodyResult: []models.BodyResult{{Type: models.GrpcData, Expected: exp, Actual: act}},
+			GrpcDecode: &models.GrpcDecodeInfo{FieldShapes: shapes},
+		}
+	}
+	implicit := map[string]models.GrpcFieldShape{"2": {Kind: models.GrpcFieldScalar, ImplicitPresence: true}}
+	str := map[string]models.GrpcFieldShape{"2": {Kind: models.GrpcFieldString, ImplicitPresence: true}}
+	byt := map[string]models.GrpcFieldShape{"2": {Kind: models.GrpcFieldBytes, ImplicitPresence: true}}
+	msg := map[string]models.GrpcFieldShape{"2": {Kind: models.GrpcFieldMessage}}
+	repeated := map[string]models.GrpcFieldShape{"2": {Kind: models.GrpcFieldScalar}}
+	for _, r := range []struct {
+		name     string
+		exp, act string
+		shapes   map[string]models.GrpcFieldShape
+		paths    []string
+		skipped  []matcher.NoiseSkip
+		noSchema bool // learned with no schema too (rule B)
+	}{
+		{"a default left out, now set", "1: 7", "1: 7\n2: 5", implicit, []string{"2"}, nil, false},
+		{"set, now the default", "1: 7\n2: 5", "1: 7", implicit, []string{"2"}, nil, false},
+		{"a field with presence added", "1: 7", "1: 7\n2: 5", repeated, nil, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipStructural}}, false},
+		// Both sides parse as messages: only the schema says it is a string.
+		{"a string read as two messages", "2: {1: 5}", "2: {1: 6\n3: 1}", str, []string{"2"}, nil, false},
+		{"a string read as a message", "2: {1: 5}", "2: {\"hi\"}", str, []string{"2"}, nil, true},
+		{"bytes, text then hex", "2: {\"abc\"}", "2: {`ff00`}", byt, []string{"2"}, nil, true},
+		// The schema says message: one side being no message is a changed
+		// schema, whatever protoscope alone would read.
+		{"a message, now a string", "2: {1: 5}", "2: {\"hi\"}", msg, nil, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipStructural}}, true},
+		{"a repeated field longer", "2: 1", "2: 1\n2: 2", repeated, nil, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipArrayLength}}, false},
+	} {
+		paths, skipped, why, _ := NoiseFieldPaths(result(r.exp, r.act, r.shapes), false)
+		if !slices.Equal(paths, r.paths) || !slices.Equal(skipped, r.skipped) || why != "" {
+			t.Errorf("%s: paths %v skipped %v why %q; want %v %v", r.name, paths, skipped, why, r.paths, r.skipped)
+		}
+		// Without the schema, only what rule B settles is learned.
+		// (Learned: a path and nothing refused, so the case can pass.)
+		if paths, skipped, _, _ := NoiseFieldPaths(result(r.exp, r.act, nil), false); (len(paths) != 0 && len(skipped) == 0) != r.noSchema {
+			t.Errorf("%s with no schema: learned %v, refused %v; want learned %v", r.name, paths, skipped, r.noSchema)
+		}
+	}
+}
+
+// With the recorded schema saying a field is a repeated scalar, its packed
+// list holding more or fewer elements is a count no noise excuses; the same
+// count with other values is a value that drifted.
+func TestNoiseFieldPathsPackedList(t *testing.T) {
+	result := func(exp, act string, shape models.GrpcFieldShape) models.Result {
+		return models.Result{
+			BodyResult: []models.BodyResult{{Type: models.GrpcData, Expected: exp, Actual: act}},
+			GrpcDecode: &models.GrpcDecodeInfo{FieldShapes: map[string]models.GrpcFieldShape{"2": shape}, OpaqueFieldsComplete: true},
+		}
+	}
+	varints := models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true}
+	fixed := models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true, Width: 4}
+	for _, r := range []struct {
+		name     string
+		exp, act string
+		shape    models.GrpcFieldShape
+		learned  bool
+	}{
+		{"varints, one more", "1: 7\n2: {`0102`}", "1: 7\n2: {`010203`}", varints, false},
+		{"varints, one fewer (a two-byte varint and one, now one)", "1: 7\n2: {`810102`}", "1: 7\n2: {`8102`}", varints, false},
+		{"varints, a two-byte one now one byte", "1: 7\n2: {`8101`}", "1: 7\n2: {`01`}", varints, true},
+		{"varints, other values", "1: 7\n2: {`0102`}", "1: 7\n2: {`0103`}", varints, true},
+		{"fixed32s, one more", "1: 7\n2: {`01000000`}", "1: 7\n2: {`0100000002000000`}", fixed, false},
+		{"fixed32s, other values", "1: 7\n2: {`01000000`}", "1: 7\n2: {`02000000`}", fixed, true},
+		{"varints, none then two", "1: 7\n2: {}", "1: 7\n2: {`0102`}", varints, false},
+		{"varints read as a message, one more", "1: 7\n2: {\n  1: 1\n}", "1: 7\n2: {\n  1: 1\n  1: 2\n}", varints, false},
+		{"varints read as a message, other values", "1: 7\n2: {\n  1: 1\n}", "1: 7\n2: {\n  1: 2\n}", varints, true},
+		{"bytes, longer", "1: 7\n2: {`0102`}", "1: 7\n2: {`010203`}", models.GrpcFieldShape{Kind: models.GrpcFieldBytes}, true},
+	} {
+		paths, skipped, _, _ := NoiseFieldPaths(result(r.exp, r.act, r.shape), false)
+		if got := slices.Equal(paths, []string{"2"}) && len(skipped) == 0; got != r.learned {
+			t.Errorf("%s: paths %v skipped %v; learned %v, want %v", r.name, paths, skipped, got, r.learned)
+		}
+		if !r.learned && (len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "2", Reason: matcher.NoiseSkipArrayLength})) {
+			t.Errorf("%s: skipped %v; want 2 ARRAY_LENGTH", r.name, skipped)
+		}
 	}
 }

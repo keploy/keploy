@@ -3,7 +3,10 @@ package grpc
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+
+	"go.keploy.io/server/v3/pkg/matcher"
 
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -11,7 +14,104 @@ import (
 // Learning noise from a gRPC body difference. Shared by every learner of
 // noise (enterprise's auto-noise, k8s-proxy's auto-replay), so each reads the
 // same bodies and keeps the same paths.
+//
+// gRPC body noise is learned and stored by field number ("body.5.9"), the
+// paths the comparison itself reads, with a schema or without one: a name
+// is display only. Noise stored by name needed the recorded release's schema
+// at every later replay to be translated back, and could not be learned at
+// all for a service whose protos keploy never saw.
 
+// NoiseFieldPaths are the body noise paths, by field number ("5.9"), that a
+// failed gRPC result's body difference is learned as (ProtoscopeNoisePaths,
+// on the protoscope the comparison read), whether or not a schema decoded the
+// bodies.
+//
+// why, with its refusal reason, says why the body can teach no noise at all:
+//   - a stream of several messages, or one whose message count differs: no
+//     body noise answers a count, and a path learned from one message would
+//     apply to every message;
+//   - bodies the test case's assertions did not compare (they replaced the
+//     comparison): no body noise answers an assertion's failure.
+//
+// Otherwise skipped are the differences no path may excuse, each with its
+// reason, as matcher.BodyNoiseFromJSONDiff gives them; the caller leaves the
+// case failed when any is skipped. When the recorded side's schema read the
+// bodies (Result.GrpcDecode), a path that steps past a field the schema says
+// is a map, a Struct, a Value, a ListValue or an Any (OpaqueFieldNumbers)
+// names an entry, not a field, and is skipped as unrepresentable; the field
+// itself may be named whole. So is every path past the top level when that
+// schema's walk was cut short (OpaqueFieldsComplete false), as it may not
+// have reached such a field.
+//
+// ignoreOrdering is the replay's (test.ignoreOrdering), as
+// matcher.BodyNoiseFromJSONDiff takes it.
+func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip, why string, reason models.NoiseFailureReason) {
+	var row *models.BodyResult
+	messages := 0
+	for i, b := range r.BodyResult {
+		if b.NotCompared {
+			return nil, nil, "the test case's assertions replaced the comparison, so its bodies were not compared and no body noise answers its failure", models.NoiseFailureUnresolved
+		}
+		if !b.Normal && IsMessageCountRow(b) {
+			return nil, nil, fmt.Sprintf("the stream carries %s, recorded %s: a count no body noise excuses", b.Actual, b.Expected), models.NoiseFailureUnresolved
+		}
+		if b.Type == models.GrpcData {
+			messages++
+			if !b.Normal {
+				row = &r.BodyResult[i]
+			}
+		}
+	}
+	if messages > 1 {
+		return nil, nil, fmt.Sprintf("the response is a stream of %d messages, and a path learned from one would apply to every message", messages), models.NoiseFailureUnresolved
+	}
+	if row == nil {
+		return nil, nil, "", ""
+	}
+	var opaque []string
+	var shapes map[string]models.GrpcFieldShape
+	cutShort := false
+	if d := r.GrpcDecode; d != nil {
+		// FieldShapes is set (non-nil) exactly when the recorded schema was
+		// walked.
+		opaque, shapes = d.OpaqueFieldNumbers, d.FieldShapes
+		cutShort = d.FieldShapes != nil && !d.OpaqueFieldsComplete
+	}
+	learned, skipped := protoscopeNoisePathsWith(row.Expected, row.Actual, shapes, matcher.ResponseIgnoreOrdering(ignoreOrdering))
+	for _, p := range learned {
+		// A schema walk cut short (OpaqueFieldsComplete false) may not have
+		// reached a map the path steps past: only a top-level field is sure
+		// to be a field.
+		if o := steppedPast(p, opaque); o != "" || (cutShort && strings.Contains(p, ".")) {
+			skipped = append(skipped, matcher.NoiseSkip{Path: p, Reason: matcher.NoiseSkipUnrepresentable})
+			continue
+		}
+		paths = append(paths, p)
+	}
+	sort.Slice(skipped, func(i, j int) bool {
+		if skipped[i].Path != skipped[j].Path {
+			return skipped[i].Path < skipped[j].Path
+		}
+		return skipped[i].Reason < skipped[j].Reason
+	})
+	return paths, skipped, "", ""
+}
+
+// steppedPast is the opaque field path ("4") path steps past ("4.2"), "" if
+// none.
+func steppedPast(path string, opaque []string) string {
+	for _, o := range opaque {
+		if strings.HasPrefix(path, o+".") {
+			return o
+		}
+	}
+	return ""
+}
+
+// Deprecated: gRPC body noise is learned by field number: NoiseFieldPaths.
+// NoiseBodies, with TranslatablePaths, learned it by field name, which a
+// replay with no schema cannot translate back.
+//
 // NoiseBodies are the bodies a gRPC body difference is learned from: the
 // decoded JSON the replay showed them as (Result.GrpcDecode). why, with its
 // refusal reason, says why none can be:
@@ -53,6 +153,8 @@ func NoiseBodies(r models.Result) (expected, actual, why string, reason models.N
 	return d.ExpectedJSON, d.ActualJSON, "", ""
 }
 
+// Deprecated: gRPC body noise is learned by field number: NoiseFieldPaths.
+//
 // TranslatablePaths keeps the learned paths the replay can translate to
 // field numbers: none reaching a field the schema does not define (shown as
 // "#<number>"), and none whose first field is absent from the recorded

@@ -1798,4 +1798,36 @@ type GrpcDecodeInfo struct {
 	// never stored or sent.
 	OpaqueFields         []string `json:"-" bson:"-" yaml:"-"`
 	OpaqueFieldsComplete bool     `json:"-" bson:"-" yaml:"-"`
+	// OpaqueFieldNumbers are OpaqueFields by field-number path ("4",
+	// "2.3"), for a learner of noise by field number. In-process only.
+	OpaqueFieldNumbers []string `json:"-" bson:"-" yaml:"-"`
+	// FieldShapes are the recorded schema's fields by field-number path, so
+	// a learner of noise by field number reads what the protoscope alone
+	// cannot tell: a string that parsed as a message, a default left out.
+	// Set with OpaqueFieldNumbers; in-process only.
+	FieldShapes map[string]GrpcFieldShape `json:"-" bson:"-" yaml:"-"`
 }
+
+// GrpcFieldShape is what a schema says one field is.
+type GrpcFieldShape struct {
+	// Kind is GrpcFieldMessage, GrpcFieldString, GrpcFieldBytes or
+	// GrpcFieldScalar.
+	Kind string
+	// ImplicitPresence: a singular scalar, string or bytes field with no
+	// presence of its own (proto3's default), left out of the wire exactly
+	// when it holds its default.
+	ImplicitPresence bool
+	// Repeated: a repeated field. A repeated scalar may be sent packed, as
+	// one length-delimited field of its elements, each Width bytes long
+	// (4 or 8 for a fixed-width scalar; 0 for a varint).
+	Repeated bool
+	Width    int
+}
+
+// The kinds of GrpcFieldShape.
+const (
+	GrpcFieldMessage = "message"
+	GrpcFieldString  = "string"
+	GrpcFieldBytes   = "bytes"
+	GrpcFieldScalar  = "scalar"
+)

@@ -117,6 +117,12 @@ func valuesOf(s, prefix string, depth int, out map[string]string) bool {
 		if prefix != "" {
 			path = prefix + "." + path
 		}
+		if mark := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:]); strings.HasPrefix(mark, noiseMark) {
+			// A value its noise pattern allowed (stripNoisyBlocks): equal
+			// only to the same mark, never to a value written 0.
+			out[path] = mark
+			continue
+		}
 		if inner, nested := nestedMessage(block); nested && allFields(inner) {
 			out[path] = ""
 			if !valuesOf(inner, path, depth+1, out) {

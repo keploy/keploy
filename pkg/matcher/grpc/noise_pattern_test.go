@@ -287,7 +287,7 @@ func TestGrpcAFieldAPatternKeptIsGraded(t *testing.T) {
 		}, map[string][]string{"header.:status": {`^200$`}, "body.compression_flag": {`^0$`}}, models.Medium,
 			[]models.FailureCategory{models.SchemaUnchanged, models.HeaderChanged}},
 		{"decoded data", "1: 9", nil,
-			map[string][]string{"body.decoded_data": {`^1: 7$`}}, models.High, []models.FailureCategory{models.SchemaBroken}},
+			map[string][]string{"body.decoded_data": {`^1: 7$`}}, models.Medium, []models.FailureCategory{models.SchemaUnchanged}},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			tc := grpcTestCase("1: 7", r.noise)

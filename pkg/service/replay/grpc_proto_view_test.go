@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/protoschema"
 	"go.uber.org/zap"
@@ -778,6 +779,44 @@ message O { map<string,Inner> labels = 5; Inner inner = 6; repeated Inner many =
 	_, res := compareWithProtos(r, ordersCase("6: {\n  4: {\"a\"}\n}", nil), ordersResp("6: {\n  4: {\"b\"}\n}"))
 	if res.GrpcDecode == nil || strings.Join(res.GrpcDecode.OpaqueFields, ",") != strings.Join(got, ",") || !res.GrpcDecode.OpaqueFieldsComplete {
 		t.Fatalf("a failed test's decode must name its opaque fields: %+v", res.GrpcDecode)
+	}
+	// And by field number, for a learner of noise by field number.
+	if strings.Join(res.GrpcDecode.OpaqueFieldNumbers, ",") != "5,6.2,6.3,7.2,7.3,8" {
+		t.Fatalf("opaque field numbers = %v", res.GrpcDecode.OpaqueFieldNumbers)
+	}
+}
+
+// gRPC body noise is learned by field number with a schema too: the path
+// the learner reads off the comparison passes the next replay with the
+// schema, and one with none (a release whose protos were never uploaded, a
+// run without --proto-dir).
+func TestNoiseLearnedByFieldNumberHoldsWithAndWithoutASchema(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	r := protoReplayer(t)
+	pass, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live))
+	if pass || res.GrpcDecode == nil || res.GrpcDecode.ExpectedJSON == "" {
+		t.Fatalf("precondition: a failed test decoded with the schema: pass %v decode %+v", pass, res.GrpcDecode)
+	}
+	paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+	if strings.Join(paths, ",") != "8.1" || len(skipped) != 0 || why != "" {
+		t.Fatalf("learned %v skipped %v why %q; want 8.1 (created_at.seconds)", paths, skipped, why)
+	}
+	// The recorded schema's shapes travel with the result, so a proto3
+	// default left out (nanos 0, then 5) is learned as the changed value it
+	// is; with no schema it would be a field added, never learned.
+	if sh := res.GrpcDecode.FieldShapes; sh["1"] != (models.GrpcFieldShape{Kind: models.GrpcFieldString, ImplicitPresence: true}) ||
+		sh["8"] != (models.GrpcFieldShape{Kind: models.GrpcFieldMessage}) || sh["8.2"] != (models.GrpcFieldShape{Kind: models.GrpcFieldScalar, ImplicitPresence: true}) {
+		t.Fatalf("field shapes %+v", sh)
+	}
+	_, def := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n8: {\n  1: 100\n  2: 5\n}"))
+	if p, skipped, _, _ := grpcMatcher.NoiseFieldPaths(*def, false); strings.Join(p, ",") != "8.2" || len(skipped) != 0 {
+		t.Fatalf("a default left out, then set: learned %v skipped %v; want 8.2", p, skipped)
+	}
+	noise := map[string][]string{"body." + paths[0]: {}}
+	for _, rr := range []*Replayer{r, {config: &config.Config{}, logger: zap.NewNop()}} {
+		if pass, res := compareWithProtos(rr, ordersCase(rec, noise), ordersResp(live)); !pass {
+			t.Fatalf("schema %v: the learned noise did not pass: %+v", rr == r, res.BodyResult)
+		}
 	}
 }
 
