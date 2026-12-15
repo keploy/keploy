@@ -235,7 +235,7 @@ func readResponseV2OrStop(
 	lastRead *time.Time,
 	discardBody bool,
 ) (time.Time, error) {
-	return readResponseV2OrStopWithOpenTracker(ctx, stream, msg, rs, frame, writes, stop, lastRead, discardBody, nil)
+	return readResponseV2OrStopWithOpenTracker(ctx, stream, msg, rs, frame, writes, stop, lastRead, discardBody, nil, nil)
 }
 
 func readResponseV2OrStopWithOpenTracker(
@@ -248,10 +248,11 @@ func readResponseV2OrStopWithOpenTracker(
 	stop <-chan struct{},
 	lastRead *time.Time,
 	discardBody bool,
+	onChunk func(fakeconn.Chunk) error,
 	openTrack *openCallTracker,
 ) (time.Time, error) {
 	if rs == nil {
-		return readMessageV2OrStopWithOpenTracker(stream, msg, frame, writes, stop, lastRead, openTrack)
+		return readMessageV2OrStopWithOpenTracker(stream, msg, frame, writes, stop, lastRead, onChunk, openTrack)
 	}
 	var lastWr time.Time
 
@@ -259,7 +260,7 @@ func readResponseV2OrStopWithOpenTracker(
 		if rs.done {
 			return lastWr, nil
 		}
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, openTrack)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 	}
 
 	// Check whether *msg already completes or should transition to spill.
@@ -267,12 +268,12 @@ func readResponseV2OrStopWithOpenTracker(
 	if lastRead != nil {
 		initReadAt = *lastRead
 	}
-	if transitioned, done, err := maybeStartRespSpill(ctx, msg, rs, frame, discardBody, openTrack, initReadAt); err != nil {
+	if transitioned, done, err := maybeStartRespSpillWithOpenTracker(ctx, msg, rs, frame, discardBody, openTrack, initReadAt); err != nil {
 		return lastWr, err
 	} else if done {
 		return lastWr, nil
 	} else if transitioned {
-		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, openTrack)
+		return streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 	}
 
 	_, done, err := frame.end(*msg)
@@ -283,6 +284,11 @@ func readResponseV2OrStopWithOpenTracker(
 		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
+		}
+		if onChunk != nil {
+			if herr := onChunk(c); herr != nil {
+				return lastWr, herr
+			}
 		}
 		from := len(*msg)
 		*msg = append(*msg, c.Bytes...)
@@ -305,7 +311,7 @@ func readResponseV2OrStopWithOpenTracker(
 			if sdone {
 				return lastWr, nil
 			}
-			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead, openTrack)
+			lw, serr := streamSpilledResponseV2(stream, rs, writes, stop, lastRead, onChunk, openTrack)
 			if !lw.IsZero() {
 				lastWr = lw
 			}
@@ -339,7 +345,11 @@ func readResponseV2OrStopWithOpenTracker(
 // maybeStartRespSpill checks an already-accumulated *msg (for example from a
 // prefetched 100-continue response or post-OpenAtStop retry) and transitions to
 // streaming spill when the body exceeds largeRespSpillThreshold.
-func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
+func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool) (transitioned, done bool, err error) {
+	return maybeStartRespSpillWithOpenTracker(ctx, msg, rs, frame, discardBody, nil, time.Time{})
+}
+
+func maybeStartRespSpillWithOpenTracker(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
 	head, bodyStart, status, ok := messageHead(*msg, true)
 	if !ok {
 		return false, false, nil
@@ -522,13 +532,18 @@ func (rs *respSpillState) consumePrefixBounded(prefix []byte) (int, error) {
 	return len(prefix), nil
 }
 
-func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, openTrack *openCallTracker) (time.Time, error) {
+func streamSpilledResponseV2(stream *fakeconn.FakeConn, rs *respSpillState, writes *[]respWrite, stop <-chan struct{}, lastRead *time.Time, onChunk func(fakeconn.Chunk) error, openTrack *openCallTracker) (time.Time, error) {
 	var lastWr time.Time
 	var discardScratch [largeBodyCopyBufBytes]byte
 	for !rs.done {
 		c, perr := stream.PeekOrStop(stop)
 		if perr != nil {
 			return lastWr, perr
+		}
+		if onChunk != nil {
+			if herr := onChunk(c); herr != nil {
+				return lastWr, herr
+			}
 		}
 		var take int
 		switch {

@@ -250,4 +250,113 @@ func TestOpenCallHookSpillTransitionAndChunks(t *testing.T) {
 			t.Fatal("timed out waiting for recordV2 exit after mid-body spill")
 		}
 	})
+
+	t.Run("mid-response capture hole unregisters open call and resynced follow-up call still registers and unregisters", func(t *testing.T) {
+		clientCh := make(chan fakeconn.Chunk, 8)
+		destCh := make(chan fakeconn.Chunk, 8)
+		obs := newRecordingOpenCallObserver()
+		mocksCh := make(chan *models.Mock, 8)
+		sess := &supervisor.Session{
+			ClientStream: fakeconn.New(clientCh, nil, nil),
+			DestStream:   fakeconn.New(destCh, nil, nil),
+			Mocks:        mocksCh,
+			Logger:       zaptest.NewLogger(t),
+			ClientConnID: "conn-gap-open-call",
+		}
+		sess.SetOpenHTTPObserver(obs)
+
+		var leftOutCount int
+		ctx := supervisor.WithLeftOutHook(context.Background(), func(_ models.Kind, _, _ string) {
+			leftOutCount++
+		})
+		sess.Ctx = ctx
+
+		h := &HTTP{Logger: zaptest.NewLogger(t)}
+		doneCh := make(chan error, 1)
+		go func() { doneCh <- h.recordV2(ctx, sess) }()
+
+		req1 := "GET /first HTTP/1.1\r\nHost: svc.example\r\n\r\n"
+		resp1Part1 := "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("A", 100)
+		resp1Residue := strings.Repeat("B", 200)
+		req2 := "GET /second HTTP/1.1\r\nHost: svc.example\r\n\r\n"
+		resp2Part1 := "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"
+		resp2Part2 := "world"
+
+		const c1 uint32 = 1000
+		c1Part1 := c1 + uint32(len(resp1Part1))
+		const c2 uint32 = 2041 // c1 + 41-byte head + 1000-byte body
+		c2Part1 := c2 + uint32(len(resp2Part1))
+		c2End := c2Part1 + uint32(len(resp2Part2))
+
+		clientCh <- makeGapChunk(fakeconn.FromClient, 1, kernelReqSeq(c1), base, req1)
+		destCh <- makeGapChunk(fakeconn.FromDest, 1, kernelRespSeq(c1Part1), base.Add(10*time.Millisecond), resp1Part1)
+
+		var rec1 *OpenCallRecord
+		select {
+		case rec1 = <-obs.onRegister:
+		case err := <-doneCh:
+			t.Fatalf("recordV2 exited before registering call 1: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for call 1 registration")
+		}
+		if !strings.Contains(string(rec1.RawReq), "GET /first ") {
+			t.Fatalf("call 1 RawReq = %q, want GET /first", string(rec1.RawReq))
+		}
+
+		// Mid-response capture hole (SeqNo jumps 1 -> 3) plus residue, followed
+		// by req2 and open resp2Part1.
+		destCh <- makeGapChunk(fakeconn.FromDest, 3, kernelRespSeq(c2), base.Add(20*time.Millisecond), resp1Residue)
+		clientCh <- makeGapChunk(fakeconn.FromClient, 2, kernelReqSeq(c2), base.Add(30*time.Millisecond), req2)
+		destCh <- makeGapChunk(fakeconn.FromDest, 4, kernelRespSeq(c2Part1), base.Add(40*time.Millisecond), resp2Part1)
+
+		// Call 1 must unregister when the mid-response hole aborts its read.
+		select {
+		case <-obs.onUnregister:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for call 1 unregister on mid-response hole")
+		}
+
+		// After resync, call 2 must register while its body is still open.
+		var rec2 *OpenCallRecord
+		select {
+		case rec2 = <-obs.onRegister:
+		case err := <-doneCh:
+			t.Fatalf("recordV2 exited before registering resynced call 2: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for resynced call 2 registration")
+		}
+		if !strings.Contains(string(rec2.RawReq), "GET /second ") {
+			t.Fatalf("call 2 RawReq = %q, want GET /second", string(rec2.RawReq))
+		}
+
+		// Finish call 2 and close cleanly so pendingConfirm emits call 2.
+		destCh <- makeGapChunk(fakeconn.FromDest, 5, kernelRespSeq(c2End), base.Add(50*time.Millisecond), resp2Part2)
+		select {
+		case <-obs.onUnregister:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for resynced call 2 unregister")
+		}
+
+		close(clientCh)
+		close(destCh)
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("recordV2 returned %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for recordV2 exit after gap resync")
+		}
+		close(mocksCh)
+		var mocks []*models.Mock
+		for m := range mocksCh {
+			mocks = append(mocks, m)
+		}
+		if len(mocks) != 1 || mocks[0].Spec.HTTPResp.Body != "helloworld" {
+			t.Fatalf("emitted mocks = %d, want 1 resynced mock with body helloworld", len(mocks))
+		}
+		if leftOutCount != 1 {
+			t.Fatalf("leftOutCount = %d, want 1 for damaged call 1", leftOutCount)
+		}
+	})
 }
