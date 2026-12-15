@@ -925,15 +925,28 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 		out.RawFormBody = rec.RawFormBody
 		add("url", rec.URL, live.URL)
 		headers("header.", rec.Header, live.Header)
-		recBody, liveBody := rec.Body, live.Body
-		if rec.Body == "" && rec.BodyRef.Path != "" {
+		// A body kept as its bytes (BodyRaw) is read by those bytes, so a
+		// binary one is refused for its media type as before (learn's
+		// bodyUnread). Kept as its client sent it under a Content-Encoding,
+		// inline or beside the test case, it is still encoded: its bytes are
+		// not the words the application was given.
+		if rec.BodyUndecoded {
+			for k, v := range rec.Header {
+				if strings.EqualFold(k, "Content-Encoding") && strings.TrimSpace(v) != "" && !strings.EqualFold(strings.TrimSpace(v), "identity") {
+					out.Unread = "its body is kept as its client sent it, still encoded (Content-Encoding " + strconv.Quote(v) + "), which keploy does not read for a test's request"
+					return out
+				}
+			}
+		}
+		recBody, liveBody := rec.EffectiveBody(), live.EffectiveBody()
+		if recBody == "" && rec.BodyRef.Path != "" {
 			b, err := read(rec.BodyRef.Path)
 			if err != nil {
 				out.Unread = "its body is kept apart from the test case (" + rec.BodyRef.Path + "), and keploy could not read it: " + err.Error()
 				return out
 			}
 			recBody = b
-			if live.Body == "" {
+			if liveBody == "" {
 				liveBody = b
 			}
 		}
