@@ -140,6 +140,47 @@ func IsProtectedAbsentHeader(key string) bool {
 	return IsProtectedHeader(key)
 }
 
+// presenceDiscriminatorHeaders lists exact lowercased header names whose
+// presence or absence changes request semantics (API versioning, pagination
+// continuation, multi-tenancy, method override, preference negotiation) and
+// must never be tolerated by the Pass-1 absent-header-key fallback tier.
+var presenceDiscriminatorHeaders = map[string]struct{}{
+	"prefer":                 {},
+	"api-version":            {},
+	"x-api-version":          {},
+	"x-ms-continuation":      {},
+	"x-tenant-id":            {},
+	"x-http-method-override": {},
+}
+
+// IsPresenceDiscriminatorHeader reports whether name is on the presence-
+// discriminator deny list and must never be tolerated as an absent recorded
+// header key in the Pass-1 guarded fallback tier. Empty or whitespace-only
+// names return true (fail-closed).
+func IsPresenceDiscriminatorHeader(name string) bool {
+	lk := strings.ToLower(strings.TrimSpace(name))
+	if lk == "" {
+		return true
+	}
+	norm := strings.ReplaceAll(lk, "_", "-")
+	if _, ok := presenceDiscriminatorHeaders[norm]; ok {
+		return true
+	}
+	if strings.Contains(norm, "continuation") || strings.Contains(norm, "tenant") {
+		return true
+	}
+	return false
+}
+
+// IsPass1AbsentHeaderDenied reports whether name must never be tolerated as an
+// absent recorded header key in the Pass-1 guarded fallback tier: either it is
+// refused by the registered AbsentHeaderNamePolicy (fail-closed refuse-all
+// when no policy is registered) or it is a presence discriminator
+// (IsPresenceDiscriminatorHeader).
+func IsPass1AbsentHeaderDenied(name string) bool {
+	return !AllowsAbsentHeaderName(name, nil) || IsPresenceDiscriminatorHeader(name)
+}
+
 // ProtectedHeaderSpecs returns sorted defensive copies of Keploy's canonical
 // protect-list rules: lowercased header prefixes (4), exact header names (53),
 // and sensitive name substrings (19). Callers (including enterprise learn-time

@@ -155,7 +155,7 @@ func hasRequestHeaderBucket(noise map[string]map[string][]string) bool {
 // GET /agent/excusedabsentheaders avoids an extra HTTP round-trip per test on
 // the default path.
 func (r *Replayer) shouldDrainExcusedAbsentHeaderNames(testSetID string, open testOpening) bool {
-	if len(open.excusedAbsentNames) > 0 {
+	if len(open.excusedAbsentNames) > 0 || open.tolerateAbsentHeaderKeys {
 		return true
 	}
 	if r == nil || r.config == nil {
@@ -435,7 +435,7 @@ func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParam
 	}
 	r.noteOpening(params, reqRead)
 	r.noteAbsentPropagatedAck(params, false)
-	if len(params.ExcusedAbsentHeaderNames) > 0 {
+	if len(params.ExcusedAbsentHeaderNames) > 0 || params.TolerateAbsentHeaderKeys {
 		r.absentHeaderNames.note(false)
 	}
 	return nil

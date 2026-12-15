@@ -29,13 +29,23 @@ func (p *absentNamesExactProxy) SetOpenTestAbsentHeaderNames(testID string, prop
 	p.mm.SetOpenTestAbsentHeaderNames(testID, propagated, hopMinted, mintedKeys, excusedNames)
 }
 
+func (p *absentNamesExactProxy) SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool) {
+	p.mm.SetOpenTestAbsentHeaderRules(testID, propagated, hopMinted, mintedKeys, excusedNames, tolerateAbsentKeys)
+}
+
+func (p *absentNamesExactProxy) SetExplicitWorkerStartupMocks(names []string) {
+	p.mm.SetExplicitWorkerStartupMocks(names)
+}
+
 func (p *absentNamesExactProxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader {
 	return p.mm.DrainExcusedAbsentHeaderNames(testID)
 }
 
 var (
-	_ coreAgent.AbsentHeaderNamesSetter        = (*absentNamesExactProxy)(nil)
-	_ coreAgent.ExcusedAbsentHeaderNamesReader = (*absentNamesExactProxy)(nil)
+	_ coreAgent.AbsentHeaderNamesSetter         = (*absentNamesExactProxy)(nil)
+	_ coreAgent.AbsentHeaderKeysToleratorSetter = (*absentNamesExactProxy)(nil)
+	_ coreAgent.ExplicitWorkerStartupSetter     = (*absentNamesExactProxy)(nil)
+	_ coreAgent.ExcusedAbsentHeaderNamesReader  = (*absentNamesExactProxy)(nil)
 )
 
 func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *testing.T) {
@@ -236,6 +246,137 @@ func TestUpdateMockParams_ExcusedAbsentHeaderNames_RoutesAndCapabilityHeader(t *
 			}
 			if mm.AbsentNameOK("x-apm-span") {
 				t.Fatal("staging call did not clear previously installed excusedAbsentHeaderNames")
+			}
+		})
+	}
+}
+
+func TestUpdateMockParams_TolerateAbsentHeaderKeys_RoutesAndCapabilityHeader(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			px := &absentNamesExactProxy{absentExactProxy: absentExactProxy{mm: mm}}
+			svc := agent.New(zap.NewNop(), noConnsHooks{}, px, nil, nil, config.New())
+			t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+			mk1 := &models.Mock{
+				Version: "api.keploy.io/v1beta1",
+				Name:    "m1",
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": models.HTTPClient},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://api.local/v1/x"},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200},
+					ReqTimestampMock: t0,
+					ResTimestampMock: t0.Add(time.Millisecond),
+				},
+			}
+			mk1.TestModeInfo.Lifetime, mk1.TestModeInfo.LifetimeDerived = models.LifetimePerTest, true
+			if err := svc.StoreMocks(context.Background(), []*models.Mock{mk1}, nil); err != nil {
+				t.Fatal(err)
+			}
+			rt := &Agent{logger: zap.NewNop(), svc: svc}
+
+			post := func(body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, "/agent/updatemockparams", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rr := httptest.NewRecorder()
+				rt.UpdateMockParams(rr, req)
+				return rr
+			}
+
+			// 1. Staging with tolerateAbsentHeaderKeys:true MUST return 422 without ack headers.
+			stagingWithFlag := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","tolerateAbsentHeaderKeys":true}}`
+			if proven == "1" {
+				stagingWithFlag = `{"filterParams":{"exact":{"stage":true},"tolerateAbsentHeaderKeys":true}}`
+			}
+			if rr := post(stagingWithFlag); rr.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("staging with tolerateAbsentHeaderKeys status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
+			} else if rr.Header().Get(models.TolerateAbsentHeaderKeysAckHeader) != "" {
+				t.Fatalf("refused 422 staging call must not emit ack header")
+			}
+
+			// 2. Empty filter (no window, no mapping, no exact test) with tolerateAbsentHeaderKeys:true -> 422.
+			if rr := post(`{"filterParams":{"tolerateAbsentHeaderKeys":true}}`); rr.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("empty filter with tolerateAbsentHeaderKeys status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
+			}
+
+			// 3. Pool call in exact serving with tolerateAbsentHeaderKeys:true -> 422.
+			if proven == "1" {
+				if rr := post(`{"filterParams":{"exact":{"ahead":["m1"]},"tolerateAbsentHeaderKeys":true}}`); rr.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("pool call with tolerateAbsentHeaderKeys status = %d, want 422 (body=%s)", rr.Code, rr.Body.String())
+				}
+			}
+
+			// 4. Clean staging succeeds and advertises X-Keploy-Tolerate-Absent-Header-Keys: v1.
+			cleanStaging := `{"filterParams":{"afterTime":"2000-01-01T00:00:00Z","backgroundMocks":["w1"],"workerRuleMocks":["wr1"]}}`
+			if proven == "1" {
+				cleanStaging = `{"filterParams":{"exact":{"stage":true}}}`
+			}
+			rrStage := post(cleanStaging)
+			if rrStage.Code != http.StatusOK {
+				t.Fatalf("clean staging status = %d, want 200 (body=%s)", rrStage.Code, rrStage.Body.String())
+			}
+			if got := rrStage.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
+				t.Fatalf("staging ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
+			}
+			if proven == "" {
+				if !mm.IsExplicitWorkerOrStartup("w1") || !mm.IsExplicitWorkerOrStartup("wr1") {
+					t.Fatal("staging did not seed explicit worker/startup mock names")
+				}
+				if mm.IsExplicitWorkerOrStartup("unnamed-session") {
+					t.Fatal("unnamed session mock must not be marked explicit worker/startup")
+				}
+			}
+
+			// 5. Valid test-opening call installs TolerateAbsentHeaderKeys ONLY when KEPLOY_PROVEN="".
+			openWithFlag := `{"filterParams":{"openTestId":"test-1","afterTime":"2026-10-01T10:00:00Z","beforeTime":"2026-10-01T10:01:00Z","mockMapping":["m1"],"tolerateAbsentHeaderKeys":true}}`
+			if proven == "1" {
+				openWithFlag = `{"filterParams":{"openTestId":"test-1","exact":{"test":"test-1","owned":["m1"]},"tolerateAbsentHeaderKeys":true}}`
+			}
+			rrOpen := post(openWithFlag)
+			if rrOpen.Code != http.StatusOK {
+				t.Fatalf("open with tolerateAbsentHeaderKeys status = %d, want 200 (body=%s)", rrOpen.Code, rrOpen.Body.String())
+			}
+			if got := rrOpen.Header().Get(models.TolerateAbsentHeaderKeysAckHeader); got != models.TolerateAbsentHeaderKeysAckV1 {
+				t.Fatalf("open ack header %s = %q, want %q", models.TolerateAbsentHeaderKeysAckHeader, got, models.TolerateAbsentHeaderKeysAckV1)
+			}
+			if proven == "" {
+				if !mm.TolerateAbsentHeaderKeys() {
+					t.Fatal("non-proven open test did not enable TolerateAbsentHeaderKeys on MockManager")
+				}
+			} else if mm.TolerateAbsentHeaderKeys() {
+				t.Fatal("KEPLOY_PROVEN=1 MUST NEVER enable TolerateAbsentHeaderKeys")
+			}
+
+			// 6. CloseActiveTestWindow clears TolerateAbsentHeaderKeys.
+			if proven == "" {
+				mm.CloseActiveTestWindow()
+				if mm.TolerateAbsentHeaderKeys() {
+					t.Fatal("CloseActiveTestWindow must clear TolerateAbsentHeaderKeys")
+				}
+				// Re-open with flag, then open next test WITHOUT flag -> cleared!
+				if rr := post(openWithFlag); rr.Code != http.StatusOK || !mm.TolerateAbsentHeaderKeys() {
+					t.Fatalf("re-open failed: code=%d tolerate=%v", rr.Code, mm.TolerateAbsentHeaderKeys())
+				}
+				openNextWithoutFlag := `{"filterParams":{"openTestId":"test-2","afterTime":"2026-10-01T10:02:00Z","beforeTime":"2026-10-01T10:03:00Z","mockMapping":["m1"]}}`
+				if rr := post(openNextWithoutFlag); rr.Code != http.StatusOK {
+					t.Fatalf("open next test status = %d, want 200", rr.Code)
+				}
+				if mm.TolerateAbsentHeaderKeys() {
+					t.Fatal("opening next test without flag must clear TolerateAbsentHeaderKeys")
+				}
+				// Re-open with flag, then staging call -> cleared!
+				if rr := post(openWithFlag); rr.Code != http.StatusOK || !mm.TolerateAbsentHeaderKeys() {
+					t.Fatalf("re-open before staging failed: code=%d tolerate=%v", rr.Code, mm.TolerateAbsentHeaderKeys())
+				}
+				if rr := post(cleanStaging); rr.Code != http.StatusOK {
+					t.Fatalf("staging clear status = %d, want 200", rr.Code)
+				}
+				if mm.TolerateAbsentHeaderKeys() {
+					t.Fatal("staging call must clear TolerateAbsentHeaderKeys")
+				}
 			}
 		})
 	}

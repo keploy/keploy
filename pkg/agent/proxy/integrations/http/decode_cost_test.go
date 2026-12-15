@@ -487,9 +487,12 @@ func TestServedCallsBuildTheirRequestNoiseOncePerOptionsValue(t *testing.T) {
 
 // prodCapMemDb wraps mockMemDb with the same optional absent-header
 // capabilities as production MockManager (AbsentPropagatedMatcher,
-// AbsentVerdictMatcher, AbsentNamesMatcher) when no list and no Rule 1 sets
-// are open — ensuring the 102-allocation budget holds on the real default path.
+// AbsentVerdictMatcher, AbsentNamesMatcher, Pass1AbsentTolerator) when no
+// list, no Rule 1 sets, and no Pass-1 fallback are open — ensuring the
+// 102-allocation budget holds on the real default path.
 type prodCapMemDb struct{ *mockMemDb }
+
+var _ integrations.Pass1AbsentTolerator = prodCapMemDb{}
 
 func (prodCapMemDb) AbsentOK(*models.Mock) func(string, string) bool {
 	return nil
@@ -509,6 +512,14 @@ func (prodCapMemDb) RecordExcusedAbsentHeaderNames(*models.Mock, []models.Excuse
 
 func (prodCapMemDb) AbsentVerdict(*models.Mock) func(string, string) integrations.AbsentHeaderVerdict {
 	return nil
+}
+
+func (prodCapMemDb) TolerateAbsentHeaderKeys() bool {
+	return false
+}
+
+func (prodCapMemDb) IsExplicitWorkerOrStartup(string) bool {
+	return false
 }
 
 // servedCallCost serves a POST with a body of size bytes, recorded with an
