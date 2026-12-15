@@ -3311,6 +3311,10 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 }
 
 func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithNoise(ctx, mockURL, reqPath, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathWithNoise(ctx context.Context, mockURL, reqPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
 	mockPath, ok := recordedURLPath(mockURL)
 	if !ok {
 		return false
@@ -3356,6 +3360,12 @@ func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, url
 		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(reqPath, noiseRes) {
 			return true
 		}
+	}
+	// A path segment redacted by the secret obfuscator is listed in Mock.Noise
+	// as an exact regex. Match segment-by-segment so non-redacted segments
+	// remain strict while redacted segments still match on replay.
+	if len(mockNoise) > 0 && pathMatchesModuloRedacted(mockPath, reqPath, urlNoise, mockNoise, h.Logger) {
+		return true
 	}
 	// Auto-detected dynamic segments — the zero-config DEFAULT. Used only as a
 	// fallback (autoDynamic is set on the second matching pass, after an exact +
@@ -3408,6 +3418,94 @@ func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
 		return false // a non-id segment, or a type change, -> genuinely different path
 	}
 	return differed
+}
+
+// pathMatchesModuloRedacted reports whether mockPath and reqPath match after
+// applying any configured urlNoise to the whole paths and excusing segments
+// whose recorded value is redacted (listed in mockNoise) against a non-empty
+// live segment.
+func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
+	nc := util.NewNoiseChecker(mockNoise)
+	if nc == nil {
+		return false
+	}
+	maskedMock, maskedReq := mockPath, reqPath
+	if len(urlNoise) > 0 {
+		noiseRes := compileURLNoise(logger, urlNoise)
+		maskedMock = maskURLNoise(mockPath, noiseRes)
+		maskedReq = maskURLNoise(reqPath, noiseRes)
+	}
+	ms := strings.Split(maskedMock, "/")
+	rs := strings.Split(maskedReq, "/")
+	if len(ms) != len(rs) {
+		return false
+	}
+	rawMS := strings.Split(mockPath, "/")
+	rawRS := strings.Split(reqPath, "/")
+	alignedRaw := len(rawMS) == len(ms) && len(rawRS) == len(rs)
+	redactedAny := false
+	for i := range ms {
+		if ms[i] == rs[i] {
+			continue
+		}
+		if rs[i] == "" || (alignedRaw && rawRS[i] == "") {
+			return false
+		}
+		if (ms[i] != "" && nc.IsNoisy(ms[i])) || (alignedRaw && rawMS[i] != "" && nc.IsNoisy(rawMS[i])) {
+			redactedAny = true
+			continue
+		}
+		return false
+	}
+	return redactedAny
+}
+
+// queryValuesMatchModuloRedacted reports whether recVals and liveVals have the
+// same cardinality, at least one recorded value is redacted (matched by nc),
+// every redacted recorded slot matches a non-empty live value, and every
+// non-redacted recorded value matches a distinct live value (after optional
+// urlNoise masking).
+func queryValuesMatchModuloRedacted(recVals, liveVals []string, noiseRes []*regexp.Regexp, nc *util.NoiseChecker) bool {
+	if nc == nil || len(recVals) != len(liveVals) || len(recVals) == 0 {
+		return false
+	}
+	if len(recVals) == 1 {
+		return recVals[0] != "" && liveVals[0] != "" && nc.IsNoisy(recVals[0])
+	}
+	redactedCount := 0
+	unredactedEmpty := 0
+	var unredacted []string
+	for _, v := range recVals {
+		if v != "" && nc.IsNoisy(v) {
+			redactedCount++
+		} else {
+			if v == "" {
+				unredactedEmpty++
+			}
+			unredacted = append(unredacted, maskURLNoise(v, noiseRes))
+		}
+	}
+	if redactedCount == 0 {
+		return false
+	}
+	liveEmpty := 0
+	liveMasked := make(map[string]int, len(liveVals))
+	for _, v := range liveVals {
+		if v == "" {
+			liveEmpty++
+		}
+		liveMasked[maskURLNoise(v, noiseRes)]++
+	}
+	if liveEmpty > unredactedEmpty {
+		return false
+	}
+	for _, u := range unredacted {
+		if liveMasked[u] == 0 {
+			return false
+		}
+		liveMasked[u]--
+	}
+	return true
 }
 
 // urlNoisePlaceholder is what a url-noise match is replaced with on BOTH the
@@ -3750,7 +3848,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 		if mock.Spec.HTTPReq.Method != method {
 			continue
 		}
-		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, false) {
+		if !h.matchURLPathWithNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, mock.Noise, false) {
 			continue
 		}
 		mockCT := mock.Spec.HTTPReq.Header["Content-Type"]
@@ -3772,7 +3870,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 		if !hdrOK || len(tolerated) == 0 {
 			continue
 		}
-		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, false) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, false) {
 			continue
 		}
 		if sharedTolerated == nil {
@@ -4066,6 +4164,10 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 }
 
 func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, autoDynamic bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -4097,6 +4199,8 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 	var (
 		noiseRes      []*regexp.Regexp
 		noiseCompiled bool
+		mockNC        *util.NoiseChecker
+		mockNCBuilt   bool
 	)
 	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
@@ -4125,6 +4229,14 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 		recVals := strings.Split(recorded, ", ")
 		if len(recVals) != len(liveVals) {
 			return false
+		}
+		if len(mockNoise) > 0 {
+			if !mockNCBuilt {
+				mockNC, mockNCBuilt = util.NewNoiseChecker(mockNoise), true
+			}
+			if mockNC != nil && queryValuesMatchModuloRedacted(recVals, liveVals, noiseRes, mockNC) {
+				continue
+			}
 		}
 		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
 		for i := range rv {
@@ -4213,7 +4325,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
+		if !h.matchURLPathWithNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, mock.Noise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -4280,7 +4392,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// Query parameter match (key set AND value; url noise aware)
-		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
@@ -5696,7 +5808,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	// not take for the call's, url noise and id segments relaxed as the
 	// match relaxed them (the proven switch relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
-		!h.MatchURLPath(mockReq.URL, request.URL.Path, urlNoise, autoURLDynamic && !provenswitch.On())
+		!h.matchURLPathWithNoise(context.Background(), mockReq.URL, request.URL.Path, urlNoise, closestMock.Noise, autoURLDynamic && !provenswitch.On())
 	if r != nil {
 		r.FieldReasons = reasonsOf(guarded)
 	}

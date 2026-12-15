@@ -1178,6 +1178,20 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 // segment than the place's: it may differ only where it is, whole, the own
 // segment of a place read as sent, which clockDiffs checks (ownClockAt).
 func (k strictKnown) segmentMayDiffer(i int, rec, live urlPath, read pathReadings) bool {
+	if i < len(live.segs) && live.segs[i] != "" {
+		liveOwnEmpty := !live.joined() && i < len(live.own) && live.own[i] == ""
+		if lj := live.ownIndexOf(i); lj >= 0 && live.own[lj] == "" {
+			liveOwnEmpty = true
+		}
+		if !liveOwnEmpty {
+			if !rec.joined() && i < len(rec.own) && k.redacted(rec.own[i]) {
+				return true
+			}
+			if j := rec.ownIndexOf(i); j >= 0 && k.redacted(rec.own[j]) {
+				return true
+			}
+		}
+	}
 	place := "url.path." + strconv.Itoa(i)
 	if k.learnedNoiseAt(place, "") {
 		return true
@@ -1482,6 +1496,9 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 			}
 		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
+			continue
+		}
+		if len(rv) == len(lv) && k.values != nil && queryValuesMatchModuloRedacted(rv, lv, k.n.url, k.values) {
 			continue
 		}
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))

@@ -909,7 +909,7 @@ func TestAMissIsRedactedByEveryRecordingOfThePool(t *testing.T) {
 		return out
 	}
 	cases := []pooled{
-		{name: "segment", aURL: "/x/REDACTED_abc/y", bURL: "/x/q9P/y", live: "/x/" + liveSecret + "/y", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
+		{name: "segment", aURL: "/x/REDACTED_abc/z", bURL: "/x/q9P/y", live: "/x/" + liveSecret + "/y", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
 		{name: "query", aURL: "/x/aa?sig=REDACTED_abc", bURL: "/x", live: "/x?sig=" + liveSecret, aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
 		{name: "header", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: with(jsonHdr, "X-Sig", "REDACTED_abc"), bHdr: jsonHdr, inHdr: with(jsonHdr, "X-Sig", liveSecret), aBody: `{"x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"x":"bravo2"}`},
 		{name: "json-field", aURL: "/x/aa", bURL: "/x", live: "/x", aHdr: jsonHdr, bHdr: jsonHdr, inHdr: jsonHdr, aBody: `{"assertion":"REDACTED_abc","x":"alpha1"}`, bBody: `{"x":"alpha1"}`, body: `{"assertion":"` + liveSecret + `","x":"bravo2"}`},

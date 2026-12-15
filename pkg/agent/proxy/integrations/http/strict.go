@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -411,7 +412,9 @@ func (s strictSieve) mayBe(m *models.Mock) bool {
 // learnsURL reports whether m learned a place of its URL or a read of the
 // clock at one: a key of its learned noise or of its clocks that names a URL
 // place or a container of one (learnedAt), read wide: any key that begins
-// with "url".
+// with "url"; or whether a path segment of m was redacted into Mock.Noise
+// (pathDiffs lets a redacted segment differ, so strictSieve and strictIndex
+// must not prune m by exact recorded path).
 func learnsURL(m *models.Mock) bool {
 	for k := range m.Spec.ReqBodyNoise {
 		if strings.HasPrefix(k, "url") {
@@ -420,6 +423,23 @@ func learnsURL(m *models.Mock) bool {
 	}
 	for k := range clocksOf(m) {
 		if strings.HasPrefix(k, "url") {
+			return true
+		}
+	}
+	return pathHasRedactedSegment(m)
+}
+
+func pathHasRedactedSegment(m *models.Mock) bool {
+	if len(m.Noise) == 0 || m.Spec.HTTPReq == nil {
+		return false
+	}
+	nc := util.NewNoiseChecker(m.Noise)
+	if nc == nil {
+		return false
+	}
+	path, _ := recordedStrictURL(m)
+	for _, seg := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if seg != "" && nc.IsNoisy(seg) {
 			return true
 		}
 	}

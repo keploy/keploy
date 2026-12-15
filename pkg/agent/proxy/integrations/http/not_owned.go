@@ -180,7 +180,7 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 		if learned {
 			break
 		}
-		learned = k.learnedAt("url.path."+strconv.Itoa(i), "")
+		learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || k.redacted(segs[i])
 	}
 	if !learned && hasVariables(m) {
 		learned = variableKeyed(m, len(segs))
