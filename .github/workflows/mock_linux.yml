@@ -1013,3 +1013,61 @@ jobs:
             grep -q -- "--- PASS: $t" /tmp/pidmap.out || { echo "::error::$t did not pass"; rc=1; }
           done
           exit $rc
+
+  # A request body that is not text is recorded and replayed as the bytes
+  # its client sent: a gzip file uploaded as application/gzip, binary bytes
+  # under Content-Encoding: gzip, and one over 1 MB kept beside its test case
+  # (keploy/enterprise-ui#2331). In the YAML store and, recorded by this
+  # build, under storageFormat: json, where plain JSON once refused such a
+  # test case. Across the latest release both ways: a recording of the
+  # release (its body as YAML !!binary) replays with this build, and this
+  # build's body_raw with the release.
+  binary_request_body_linux:
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    name: binary request body (build and latest)
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - id: build
+        uses: ./.github/actions/download-binary
+        with:
+          src: build
+
+      - id: latest
+        uses: ./.github/actions/download-binary
+        with:
+          src: latest
+
+      - name: Run binary-request-body e2e (record and replay this build)
+        if: ${{ !cancelled() }}
+        env:
+          RECORD_BIN: ${{ steps.build.outputs.path }}
+          REPLAY_BIN: ${{ steps.build.outputs.path }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/binary-request-body/binary-request-body-linux.sh"
+
+      - name: Run binary-request-body e2e (record the latest release, replay this build)
+        if: ${{ !cancelled() }}
+        env:
+          RECORD_BIN: ${{ steps.latest.outputs.path }}
+          REPLAY_BIN: ${{ steps.build.outputs.path }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/binary-request-body/binary-request-body-linux.sh"
+
+      - name: Run binary-request-body e2e (record this build, replay the latest release)
+        if: ${{ !cancelled() }}
+        env:
+          RECORD_BIN: ${{ steps.build.outputs.path }}
+          REPLAY_BIN: ${{ steps.latest.outputs.path }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/binary-request-body/binary-request-body-linux.sh"

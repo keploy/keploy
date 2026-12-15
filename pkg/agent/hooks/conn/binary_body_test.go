@@ -34,8 +34,8 @@ func capturedCase(t *testing.T, req *http.Request, resp *http.Response) *models.
 // the enterprise CLI uploads an e2e pack as a gzip file (application/gzip, no
 // Content-Encoding). Captured as text, its 1F 8B header became 1F EF BF BD on
 // disk and the replay sent that broken body, which the app refused with 400
-// "not valid gzip". A request body that is not UTF-8 is kept as its exact
-// bytes; UTF-8 text, and every response, are kept as before.
+// "not valid gzip". A binary request body is kept as its exact bytes; text,
+// and every response, are kept as before.
 func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 	pack := encodeBody(t, "gzip", []byte(`{"pack":"e2e","steps":[1,2,3]}`))
 	if pack[0] != 0x1f || pack[1] != 0x8b {
@@ -103,10 +103,7 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 		}
 	})
 
-	// A Latin-1 post lost its bytes on the JSON hop just as a gzip upload
-	// did, so its request body is kept as bytes too; its response stays as
-	// main keeps it.
-	t.Run("a Latin-1 request body is kept as its bytes", func(t *testing.T) {
+	t.Run("Latin-1 text stays text", func(t *testing.T) {
 		page := []byte("<p>caf\xe9</p>")
 		req, err := http.NewRequest(http.MethodPost, "http://localhost:8080/notes", bytes.NewReader(page))
 		if err != nil {
@@ -116,12 +113,8 @@ func TestCaptureKeepsABinaryBodyAsItsBytes(t *testing.T) {
 		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/html; charset=ISO-8859-1"}},
 			Body: &trackCloser{Reader: bytes.NewReader(page)}}
 		tc := capturedCase(t, req, resp)
-		if !tc.HTTPReq.BodyUndecoded || !bytes.Equal(tc.HTTPReq.BodyRaw, page) || tc.HTTPReq.Body != "" {
-			t.Fatalf("request body: undecoded=%v raw=%q body=%q, want the post's exact bytes in BodyRaw",
-				tc.HTTPReq.BodyUndecoded, []byte(tc.HTTPReq.BodyRaw), tc.HTTPReq.Body)
-		}
-		if tc.HTTPResp.BodyUndecoded || tc.HTTPResp.Body != string(page) {
-			t.Fatalf("the response must stay as main keeps it: undecoded=%v", tc.HTTPResp.BodyUndecoded)
+		if tc.HTTPReq.BodyUndecoded || tc.HTTPReq.Body != string(page) || tc.HTTPResp.BodyUndecoded || tc.HTTPResp.Body != string(page) {
+			t.Fatalf("text in another charset must stay text: req undecoded=%v, resp undecoded=%v", tc.HTTPReq.BodyUndecoded, tc.HTTPResp.BodyUndecoded)
 		}
 	})
 }
