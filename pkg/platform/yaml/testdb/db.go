@@ -263,8 +263,9 @@ type tcsInfo struct {
 }
 
 func (ts *TestYaml) InsertTestCase(ctx context.Context, tc *models.TestCase, testSetID string, enableLog bool) error {
-	// Skip curl generation for either form data requests or large body (>1MB)
-	if len(tc.HTTPReq.Body) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
+	// Skip curl generation for either form data requests or large body (>1MB),
+	// a body kept as its bytes included
+	if len(tc.HTTPReq.EffectiveBodyBytes()) <= LargeBodyThreshold && len(tc.HTTPReq.Form) == 0 {
 		tc.Curl = pkg.MakeCurlCommand(tc.HTTPReq)
 	}
 	tcsInfo, err := ts.upsert(ctx, testSetID, tc)
@@ -1500,15 +1501,18 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 }
 
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
-	// 1. Offload large request body (>1MB) to assets directory
-	if len(tc.HTTPReq.Body) > LargeBodyThreshold {
+	// 1. Offload large request body (>1MB) to assets directory. A body kept as
+	// its bytes (BodyRaw) is offloaded the same way, as those bytes, and keeps
+	// BodyUndecoded: the replay reads the asset and sends it as it is, under
+	// the request's Content-Encoding (pkg's prepareHTTPRequest).
+	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold {
 		assetDir := filepath.Join(ts.TcsPath, testSetID, "assets", tcsName)
 		if err := yaml.MkdirAllInRecording(ts.TcsPath, assetDir, 0o755); err != nil {
 			utils.LogError(ts.logger, err, "failed to create assets directory for body", zap.String("path", assetDir))
 			return err
 		}
 		bodyPath := filepath.Join(assetDir, "body.txt")
-		bodyBytes := []byte(tc.HTTPReq.Body)
+		bodyBytes := reqBody
 		if err := yaml.WriteFileInRecording(ts.TcsPath, bodyPath, bodyBytes, 0o644); err != nil {
 			utils.LogError(ts.logger, err, "failed to write request body asset", zap.String("path", bodyPath))
 			return err
@@ -1523,6 +1527,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 			Size: int64(len(bodyBytes)),
 		}
 		tc.HTTPReq.Body = "" // clear the body since it's now stored in assets
+		tc.HTTPReq.BodyRaw = nil
 		ts.logger.Debug("offloaded large request body to assets",
 			zap.String("testcase", tcsName),
 			zap.Int64("size", tc.HTTPReq.BodyRef.Size),

@@ -339,15 +339,15 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		}
 	}
 
-	// A binary request body is kept as its exact bytes, as one whose
-	// Content-Encoding could not be decoded is (pkg.KeepBodyAsBytes): held as
-	// text, a gzip upload was replayed as a different, broken body. Kept the
-	// same way, too: as it came, still encoded when a Content-Encoding was
-	// decoded from it. BodyUndecoded means wire bytes, and the replay sends
+	// A request body that is not UTF-8 is kept as its exact bytes, as one
+	// whose Content-Encoding could not be decoded is (pkg.KeepBodyAsBytes):
+	// held as text, a gzip upload was replayed as a different, broken body.
+	// Kept the same way, too: as it came, still encoded when a Content-Encoding
+	// was decoded from it. BodyUndecoded means wire bytes, and the replay sends
 	// them as they are, under that header. A multipart body was emptied into
 	// its form above, so it is never taken for one. The response is left as
 	// it was: see pkg.KeepBodyAsBytes.
-	if !reqBodyUndecoded && pkg.KeepBodyAsBytes(req.Header.Get("Content-Type"), reqBody) {
+	if !reqBodyUndecoded && pkg.KeepBodyAsBytes(reqBody) {
 		reqBodyUndecoded = true
 		if reqWire != nil {
 			reqBody = reqWire
