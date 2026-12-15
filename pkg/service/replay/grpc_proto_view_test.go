@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/matcher"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/protoschema"
 	"go.uber.org/zap"
@@ -26,6 +28,8 @@ message Ts { int64 seconds = 1; int32 nanos = 2; }
 message Order {
   string id = 1;
   string status = 3;
+  bool paid = 4;
+  repeated bool flags = 5;
   Ts created_at = 8;
 }
 `
@@ -779,6 +783,44 @@ message O { map<string,Inner> labels = 5; Inner inner = 6; repeated Inner many =
 	if res.GrpcDecode == nil || strings.Join(res.GrpcDecode.OpaqueFields, ",") != strings.Join(got, ",") || !res.GrpcDecode.OpaqueFieldsComplete {
 		t.Fatalf("a failed test's decode must name its opaque fields: %+v", res.GrpcDecode)
 	}
+	// And by field number, for a learner of noise by field number.
+	if strings.Join(res.GrpcDecode.OpaqueFieldNumbers, ",") != "5,6.2,6.3,7.2,7.3,8" {
+		t.Fatalf("opaque field numbers = %v", res.GrpcDecode.OpaqueFieldNumbers)
+	}
+}
+
+// gRPC body noise is learned by field number with a schema too: the path
+// the learner reads off the comparison passes the next replay with the
+// schema, and one with none (a release whose protos were never uploaded, a
+// run without --proto-dir).
+func TestNoiseLearnedByFieldNumberHoldsWithAndWithoutASchema(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	r := protoReplayer(t)
+	pass, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live))
+	if pass || res.GrpcDecode == nil || res.GrpcDecode.ExpectedJSON == "" {
+		t.Fatalf("precondition: a failed test decoded with the schema: pass %v decode %+v", pass, res.GrpcDecode)
+	}
+	paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+	if strings.Join(paths, ",") != "8.1" || len(skipped) != 0 || why != "" {
+		t.Fatalf("learned %v skipped %v why %q; want 8.1 (created_at.seconds)", paths, skipped, why)
+	}
+	// The recorded schema's shapes travel with the result, so a proto3
+	// default left out (nanos 0, then 5) is learned as the changed value it
+	// is; with no schema it would be a field added, never learned.
+	if sh := res.GrpcDecode.FieldShapes; sh["1"] != (models.GrpcFieldShape{Kind: models.GrpcFieldString, ImplicitPresence: true}) ||
+		sh["8"] != (models.GrpcFieldShape{Kind: models.GrpcFieldMessage}) || sh["8.2"] != (models.GrpcFieldShape{Kind: models.GrpcFieldScalar, ImplicitPresence: true, Varint32: true}) {
+		t.Fatalf("field shapes %+v", sh)
+	}
+	_, def := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n8: {\n  1: 100\n  2: 5\n}"))
+	if p, skipped, _, _ := grpcMatcher.NoiseFieldPaths(*def, false); strings.Join(p, ",") != "8.2" || len(skipped) != 0 {
+		t.Fatalf("a default left out, then set: learned %v skipped %v; want 8.2", p, skipped)
+	}
+	noise := map[string][]string{"body." + paths[0]: {}}
+	for _, rr := range []*Replayer{r, {config: &config.Config{}, logger: zap.NewNop()}} {
+		if pass, res := compareWithProtos(rr, ordersCase(rec, noise), ordersResp(live)); !pass {
+			t.Fatalf("schema %v: the learned noise did not pass: %+v", rr == r, res.BodyResult)
+		}
+	}
 }
 
 // Struct, Value and ListValue fields are not walked (a Struct recurses through
@@ -896,5 +938,196 @@ func TestNameNoiseFallsBackPerMethod(t *testing.T) {
 	tc := ordersCase("", map[string][]string{"body": {"status"}})
 	if _, ok := r.withNameNoiseAsFieldNumbers(tc, r.grpcProtoViewFor(tc, "set-1"), "set-1").Noise["body.3"]; !ok {
 		t.Fatal("the recorded upload does not define /demo.Orders/Read; the run's protos must translate its noise")
+	}
+}
+
+// The recorded schema marks its bools (GrpcFieldShape.Bool), so a bool
+// written as another varint of the same truth, alone in a list too, is no
+// value the learner learns beside one that did drift (created_at.seconds),
+// while a bool turned false is.
+func TestABoolOfTheSameTruthIsNoNoise(t *testing.T) {
+	r := protoReplayer(t)
+	const rec = "1: {\"o-1\"}\n4: 1\n5: {1 1}\n8: {\n  1: 100\n}"
+	_, res := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n4: 2\n5: {1 2}\n8: {\n  1: 200\n}"))
+	if res.GrpcDecode == nil {
+		t.Fatal("precondition: the result was decoded with the schema")
+	}
+	sh := res.GrpcDecode.FieldShapes
+	if !sh["4"].Bool || !sh["5"].Bool || !sh["5"].Repeated || sh["1"].Bool || sh["8.1"].Bool {
+		t.Fatalf("field shapes %+v; want 4 and 5 (repeated) bools, no other", sh)
+	}
+	if !sh["8.2"].Varint32 || sh["8.1"].Varint32 || sh["4"].Varint32 {
+		t.Fatalf("field shapes %+v; want nanos (int32) read from 32 bits, seconds (int64) and paid not", sh)
+	}
+	if p, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false); strings.Join(p, ",") != "8.1" || len(skipped) != 0 || why != "" {
+		t.Fatalf("learned %v skipped %v why %q; want 8.1 alone", p, skipped, why)
+	}
+	_, res = compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: {1 0}\n8: {\n  1: 200\n}"))
+	if p, _, _, _ := grpcMatcher.NoiseFieldPaths(*res, false); strings.Join(p, ",") != "4,5,8.1" {
+		t.Fatalf("paid and a flag turned false: learned %v; want 4,5,8.1", p)
+	}
+}
+
+// A field noise names by its field name, with a pattern the replayed value
+// does not match, is never learned by number: that entry would overrule the
+// pattern (the test case's own, or the run's), its author's to widen. So is
+// a field inside one a pattern names that the replay could not translate (a
+// message, whose recorded text is no value a pattern reads), which holds
+// nothing. The refusal names the entry as its author wrote it; one the test
+// case writes by number is named so.
+func TestNoiseByNameWithAPatternIsNotOverruledByALearnedNumber(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	for _, c := range []struct {
+		name   string
+		noise  map[string][]string
+		global map[string]map[string][]string
+		entry  string
+	}{
+		{"the test case's, named as written", map[string][]string{"body.createdAt.seconds": {"^1"}}, nil, "body.createdAt.seconds"},
+		{"the run's", nil, map[string]map[string][]string{"body": {"createdAt.seconds": {"^1"}}}, "body.createdAt.seconds"},
+		{"untranslated, on the message it lies in", map[string][]string{"body.created_at": {"^2026-"}}, nil, "body.created_at"},
+		{"the test case's by number over the run's by name", map[string][]string{"body.8.1": {"^1"}}, map[string]map[string][]string{"body": {"createdAt.seconds": {"^1"}}}, "body.8.1"},
+		{"the test set's", nil, nil, "body.created_at.seconds"},
+		{"the test case's by name over the run's by number", map[string][]string{"body.createdAt.seconds": {"^1"}}, map[string]map[string][]string{"body": {"8.1": {"^9"}}}, "body.createdAt.seconds"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := protoReplayer(t)
+			r.config.Test.GlobalNoise.Global = c.global
+			if c.noise == nil && c.global == nil {
+				r.config.Test.GlobalNoise.Testsets = map[string]map[string]map[string][]string{"set-1": {"body": {"created_at.seconds": {"^1"}}}}
+			}
+			pass, res := compareWithProtos(r, ordersCase(rec, c.noise), ordersResp(live))
+			if pass {
+				t.Fatal("200 is not a value the pattern allows; the test passed")
+			}
+			paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+			// The recorded 100 is a value "^1" allows: only the replayed 200 is
+			// shown. Untranslated, the pattern held nothing.
+			recorded := ""
+			if strings.Contains(c.name, "untranslated") {
+				recorded = "100"
+			}
+			untranslated := recorded != ""
+			want := matcher.NoiseSkip{Path: "8.1", Reason: matcher.NoiseSkipPatternTooNarrow, Entry: c.entry, Unapplied: untranslated, Recorded: recorded, Replayed: "200"}
+			if len(paths) != 0 || why != "" || len(skipped) != 1 || skipped[0] != want {
+				t.Fatalf("learned %v skipped %+v why %q; want the skip %+v", paths, skipped, why, want)
+			}
+		})
+	}
+}
+
+// With no schema, the name a noise pattern holds a field by cannot be
+// placed: nothing is learned by number (it may be that field), so the
+// pattern is not overruled once a schema reads it.
+func TestNoiseByNameWithAPatternAndNoSchemaLearnsNothing(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	r := &Replayer{config: &config.Config{}, logger: zap.NewNop()}
+	pass, res := compareWithProtos(r, ordersCase(rec, map[string][]string{"body.createdAt.seconds": {"^1"}}), ordersResp(live))
+	if pass {
+		t.Fatal("the value changed; the test passed")
+	}
+	paths, _, why, reason := grpcMatcher.NoiseFieldPaths(*res, false)
+	if len(paths) != 0 || reason != models.NoiseFailurePatternTooNarrow || !strings.Contains(why, "body.createdAt.seconds") {
+		t.Fatalf("learned %v why %q reason %q", paths, why, reason)
+	}
+}
+
+// A test case's own entry by number holds its field however its key is
+// cased, over the run's name for the field translated beside it (the
+// matcher folds keys and keeps the smallest), and a refusal names it.
+func TestATestCasesNumberKeyInAnyCaseKeepsItsField(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n8: {\n  1: 100\n}", "1: {\"o-1\"}\n8: {\n  1: 200\n}"
+	for i := 0; i < 20; i++ {
+		r := protoReplayer(t)
+		r.config.Test.GlobalNoise.Global = map[string]map[string][]string{"body": {"createdAt.seconds": {"^9"}}}
+		_, res := compareWithProtos(r, ordersCase(rec, map[string][]string{"Body.8.1": {"^1"}}), ordersResp(live))
+		_, skipped, _, _ := grpcMatcher.NoiseFieldPaths(*res, false)
+		// "^1" allows the recorded 100; "^9" would not.
+		if len(skipped) != 1 || skipped[0].Entry != "Body.8.1" || skipped[0].Recorded != "" || skipped[0].Replayed != "200" {
+			t.Fatalf("run %d: skipped %+v, want Body.8.1 holding 8.1 to ^1", i, skipped)
+		}
+	}
+}
+
+// Order ignored, a packed repeated scalar (flags, one field holding every
+// element) compares as its elements in any order with protos, as its JSON
+// array does; order kept, a permutation still fails.
+func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
+	for _, ignoreOrdering := range []bool{true, false} {
+		r := protoReplayer(t)
+		r.config.Test.IgnoreOrdering = ignoreOrdering
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass != ignoreOrdering {
+			t.Errorf("ignoring order %v: passed %v", ignoreOrdering, pass)
+		}
+	}
+	// Other elements fail, order ignored or not.
+	r := protoReplayer(t)
+	r.config.Test.IgnoreOrdering = true
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: {`000001`}")); pass {
+		t.Error("a packed list of other elements passed")
+	}
+}
+
+// A repeated scalar inside a map's value, where no name path reaches, is
+// compared as its elements in any order too when order is ignored.
+func TestAPackedListInAMapValuePermutedPassesIgnoringOrder(t *testing.T) {
+	dir := t.TempDir()
+	const proto = `syntax = "proto3";
+package demo;
+service Orders { rpc Read(ReadReq) returns (Order); }
+message ReadReq { string id = 1; }
+message Lines { repeated int32 qty = 1; }
+message Order {
+  string id = 1;
+  map<string, Lines> lines = 9;
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "orders.proto"), []byte(proto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Test.ProtoDir = dir
+	cfg.Test.IgnoreOrdering = true
+	r := &Replayer{config: cfg, logger: zap.NewNop()}
+	body := func(qty string) string {
+		return "1: {\"o-1\"}\n9: {\n  1: {\"a\"}\n  2: {1: {`" + qty + "`}}\n}"
+	}
+	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030102"))); !pass {
+		t.Error("a map value's list in another order failed")
+	}
+	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030104"))); pass {
+		t.Error("a map value's list of other elements passed")
+	}
+}
+
+// Only the schema the recording is read with says a field is a repeated
+// scalar: with no upload defining the method (the run's protos grade it),
+// the recorded field may have been a string, so its bytes compare as
+// written.
+func TestAPackedListIsSortedOnlyWithTheRecordedSchema(t *testing.T) {
+	other := ordersSchema(t, `syntax = "proto3";
+package other;
+service Other { rpc Get(G) returns (G); }
+message G { string id = 1; }
+`)
+	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
+	for name, src := range map[string]*fakeSchemas{
+		"an upload without the method": {recorded: map[string]*protoschema.Schema{"set-1": other}, recordedLabel: "release:app:v1"},
+		"no upload":                    {},
+	} {
+		r := protoReplayer(t)
+		r.config.Test.IgnoreOrdering = true
+		r.SetGrpcSchemaSource(src)
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass {
+			t.Errorf("%s: a list sorted by the run's protos passed", name)
+		}
+	}
+	// The recorded release's own schema sorts it.
+	r := protoReplayer(t)
+	r.config.Test.IgnoreOrdering = true
+	r.SetGrpcSchemaSource(&fakeSchemas{recorded: map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}, recordedLabel: "release:app:v1"})
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); !pass {
+		t.Error("with the recorded release's schema, a list in another order failed")
 	}
 }

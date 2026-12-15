@@ -1259,7 +1259,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	sb.WriteString("=== CHANGES WITHIN THE RESPONSE BODY ===\n")
 
 	// Body size comparison (when body was skipped during recording)
-	if test.Result.BodySizeResult.Expected != 0 || test.Result.BodySizeResult.Actual != 0 {
+	if !test.Result.BodySizeResult.IsZero() {
 		if !test.Result.BodySizeResult.Normal {
 			sb.WriteString(fmt.Sprintf("Body Size Mismatch:\n  Expected: %d bytes\n  Actual:   %d bytes\n\n",
 				test.Result.BodySizeResult.Expected, test.Result.BodySizeResult.Actual))
@@ -1696,7 +1696,7 @@ func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.D
 // addBodyDiffs adds body differences to the diff printer
 func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
 	// Handle body size comparison result (when body was skipped during recording)
-	if test.Result.BodySizeResult.Expected != 0 || test.Result.BodySizeResult.Actual != 0 {
+	if !test.Result.BodySizeResult.IsZero() {
 		if !test.Result.BodySizeResult.Normal {
 			logDiffs.PushBodyDiff(
 				fmt.Sprintf("body_size: %d bytes", test.Result.BodySizeResult.Expected),
@@ -1762,7 +1762,7 @@ func comparisonMatched(t models.TestResult) bool {
 	if !t.Result.StatusCode.Normal {
 		return false
 	}
-	if t.Result.BodySizeResult != (models.IntResult{}) && !t.Result.BodySizeResult.Normal {
+	if !t.Result.BodySizeResult.IsZero() && !t.Result.BodySizeResult.Normal {
 		return false
 	}
 	for _, h := range t.Result.HeadersResult {

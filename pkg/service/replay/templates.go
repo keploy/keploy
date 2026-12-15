@@ -574,7 +574,7 @@ func (r *Replayer) failRefusedTest(ctx context.Context, testRunID, testSetID str
 		zap.String("testcase", tc.Name),
 		zap.String("next_step", nextStepRefused))
 	res := r.refusedResult(testSetID, tc, reportRefusals(refusals), models.TemplateVariable)
-	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+	if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 		utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 		return err
 	}
@@ -662,7 +662,7 @@ func (r *Replayer) refuseInterruptedSet(ctx context.Context, testRunID, testSetI
 	results := make([]models.TestResult, 0, len(testCases))
 	for _, tc := range testCases {
 		res := r.refusedResult(testSetID, tc, refusal, models.TestSetRefused)
-		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 			return true, err
 		}
