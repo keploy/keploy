@@ -296,10 +296,22 @@ func (p *Proxy) recordViaSupervisor(
 		// It costs the recording nothing as the recording stops
 		// (Session.RecordingStopping): no span opens (openSpan), and the tee
 		// then logs no WARN for it.
-		OnCaptureDesync: func(string) bool {
+		OnCaptureDesync: func(reason string) bool {
 			svSess.MarkCaptureLoss()
 			svSess.StoppedAt()
-			return !svSess.RecordingStopping()
+			if svSess.RecordingStopping() {
+				return false
+			}
+			if canResyncAfterGap {
+				if kind, ok := teeDropLoss(reason); ok {
+					dstAddr := "<nil>"
+					if addr := dstConn.RemoteAddr(); addr != nil {
+						dstAddr = addr.String()
+					}
+					p.losses.Add(kind, reason+" on a connection to "+dstAddr)
+				}
+			}
+			return true
 		},
 		// The destination's stream ends where the client stopped taking it
 		// (it closed its socket, and refused what came after): a parser
