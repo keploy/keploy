@@ -204,13 +204,16 @@ func varintZero(value string) bool { return varintText(value) == "0" }
 // sameLow32 reports whether two protoscope varints hold the same low 32
 // bits, all a 32-bit field reads of them.
 func sameLow32(a, b string) bool {
-	low := func(v string) (uint32, bool) {
+	// The low 32 bits are kept by masking in 64 bits, so no value is
+	// narrowed by a conversion.
+	const low32 = uint64(0xFFFFFFFF)
+	low := func(v string) (uint64, bool) {
 		v = varintText(v)
 		if u, err := strconv.ParseUint(v, 10, 64); err == nil {
-			return uint32(u), true
+			return u & low32, true
 		}
 		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return uint32(i), true
+			return uint64(i) & low32, true
 		}
 		return 0, false
 	}

@@ -461,3 +461,27 @@ func TestScalarKind(t *testing.T) {
 		}
 	}
 }
+
+// sameLow32 compares only the low 32 bits a 32-bit field reads: a value
+// that differs only above bit 31 reads as the same field value, and a
+// negative value reads as its unsigned low-32 form.
+func TestSameLow32(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"7", "7", true},
+		{"1", "2", false},
+		{"4294967297", "1", true},            // 2^32+1 and 1: same low 32 bits
+		{"18446744073709551615", "-1", true}, // max uint64 and -1
+		{"-1", "4294967295", true},           // sign-extended -1 reads as 0xFFFFFFFF
+		{"long-form:2 5", "5", true},
+		{"4294967296", "1", false},
+		{"x", "1", false},
+	}
+	for _, c := range cases {
+		if got := sameLow32(c.a, c.b); got != c.want {
+			t.Errorf("sameLow32(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
