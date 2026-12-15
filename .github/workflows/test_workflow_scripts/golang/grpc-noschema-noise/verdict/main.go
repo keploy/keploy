@@ -3,6 +3,8 @@
 //	verdict show  <report>             one line per test: id status risk categories
 //	verdict learn <report> <tests dir> learns body noise for each failed test
 //	                                   and writes it into its test case
+//	verdict body  <report>             each failed test's replayed gRPC body,
+//	                                   as keploy read it (protoscope)
 //
 // learn is what an auto-noise learner (k8s-proxy's auto-replay) does with a
 // failed gRPC test: it takes the paths keploy's shared learner,
@@ -27,13 +29,19 @@ import (
 
 func main() {
 	if len(os.Args) < 3 {
-		fail("usage: verdict show <report> | verdict learn <report> <tests dir>")
+		fail("usage: verdict show <report> | verdict learn <report> <tests dir> | verdict body <report>")
 	}
 	report := readReport(os.Args[2])
 	switch os.Args[1] {
 	case "show":
 		for _, t := range report.Tests {
 			fmt.Printf("%s %s %s %s\n", t.TestCaseID, t.Status, orDash(string(t.FailureInfo.Risk)), orDash(categories(t.FailureInfo.Category)))
+		}
+	case "body":
+		for _, t := range report.Tests {
+			if t.Status == models.TestStatusFailed {
+				fmt.Println(t.GrpcRes.Body.DecodedData)
+			}
 		}
 	case "learn":
 		if len(os.Args) != 4 {
@@ -57,7 +65,14 @@ func learn(t models.TestResult, file string) {
 	}
 	paths, skipped, why, _ := grpcMatcher.NoiseFieldPaths(t.Result, false)
 	if why != "" || len(skipped) > 0 || len(paths) == 0 {
-		fmt.Printf("%s refused: %s %v\n", t.TestCaseID, why, skipped)
+		refusals := make([]string, 0, len(skipped))
+		for _, s := range skipped {
+			refusals = append(refusals, s.Path+"="+string(s.Reason))
+		}
+		if why != "" {
+			why += " "
+		}
+		fmt.Printf("%s refused: %s[%s]\n", t.TestCaseID, why, strings.Join(refusals, " "))
 		return
 	}
 	raw, err := os.ReadFile(file)

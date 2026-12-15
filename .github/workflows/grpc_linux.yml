@@ -128,14 +128,17 @@ jobs:
           cd samples-go/${{ matrix.app.path }}
           source $GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/${{ matrix.app.script_dir }}/grpc-linux.sh
 
-      # A gRPC server with no .proto whose answer holds a nested field that
-      # changes every call: the test fails as a changed value (not a broken
-      # schema), the learner learns that field by its number, the test then
-      # passes, and an answer of another shape (a field added, removed or of
-      # another wire type) still fails. Both sides this PR's build: keploy
+      # A gRPC server with no .proto whose answer holds nested fields that
+      # change every call: the test fails as a changed value (not a broken
+      # schema), the learner learns those fields by their numbers, the test
+      # then passes (a value protoscope reads as a float, its bits written as
+      # a remark after its parents' braces, included), an answer of another
+      # shape (a field added, removed or of another wire type) still fails,
+      # and a repeated message answered in another order is refused once, at
+      # the list, as its order changing. Both sides this PR's build: keploy
       # test's grading of a body with no schema is what this checks (the
       # learner, verdict, is built from this checkout in any cell).
-      - name: Run no-schema gRPC noise e2e (a nested field learned by number; a shape change still fails)
+      - name: Run no-schema gRPC noise e2e (nested fields learned by number; a shape change still fails; a reorder is refused at the list)
         if: ${{ !cancelled() && matrix.config.job == 'record_build_replay_build' }}
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}

@@ -2,6 +2,8 @@ package matcher
 
 import (
 	"encoding/json"
+	"fmt"
+	"math/rand"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -42,6 +44,95 @@ func TestArrayReordered(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ArrayReordered(decodeArray(t, tc.recorded), decodeArray(t, tc.live)); got != tc.want {
 				t.Fatalf("ArrayReordered(%s, %s) = %v, want %v", tc.recorded, tc.live, got, tc.want)
+			}
+		})
+	}
+}
+
+// LeavesReordered is the rule as written: some live element shares strictly
+// more leaves with another recorded index than with its own. Checked against
+// that, pair by pair, on small random lists.
+func TestLeavesReorderedIsTheRuleAsWritten(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	brute := func(rec, live []map[string]struct{}) bool {
+		shared := func(x, y map[string]struct{}) int {
+			c := 0
+			for l := range x {
+				if _, ok := y[l]; ok {
+					c++
+				}
+			}
+			return c
+		}
+		for i := range live {
+			own := shared(live[i], rec[i])
+			for j := range rec {
+				if j != i && shared(live[i], rec[j]) > own {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	set := func() map[string]struct{} {
+		m := map[string]struct{}{}
+		for k := rng.Intn(5); k > 0; k-- {
+			m[fmt.Sprint(rng.Intn(4), "=", rng.Intn(3))] = struct{}{}
+		}
+		return m
+	}
+	for round := 0; round < 20000; round++ {
+		n := 2 + rng.Intn(5)
+		rec, live := make([]map[string]struct{}, n), make([]map[string]struct{}, n)
+		for i := range rec {
+			rec[i], live[i] = set(), set()
+		}
+		if got, want := LeavesReordered(rec, n, func(i int) map[string]struct{} { return live[i] }), brute(rec, live); got != want {
+			t.Fatalf("recorded %v live %v: LeavesReordered = %v, the rule says %v", rec, live, got, want)
+		}
+	}
+}
+
+// A leaf many elements hold (a constant status, an enum, a default) does
+// not make each element read every element holding it: one as it was
+// recorded reads none, and one with a leaf of its own (an id), drifted to a
+// value many others hold, a few.
+func TestLeavesReorderedCostsEachElementItsOwnLeaves(t *testing.T) {
+	const n = 20000
+	for _, tc := range []struct {
+		name         string
+		shared, live func(i int) string
+		reordered    bool
+	}{
+		{"every element holds it", func(int) string { return "status=1" }, nil, false},
+		{"all but one hold it", func(i int) string {
+			if i == n/2 {
+				return "status=2"
+			}
+			return "status=1"
+		}, nil, false},
+		{"half hold each value", func(i int) string { return fmt.Sprint("flag=", i%2) }, nil, false},
+		{"each drifted to a value half hold", func(i int) string { return fmt.Sprint("flag=", i%2) }, func(i int) string { return fmt.Sprint("flag=", 1-i%2) }, false},
+		{"reversed", func(int) string { return "status=1" }, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := make([]map[string]struct{}, n)
+			for i := range recorded {
+				recorded[i] = map[string]struct{}{tc.shared(i): {}, fmt.Sprint("id=", i): {}}
+			}
+			live := func(i int) map[string]struct{} { return recorded[i] }
+			switch {
+			case tc.live != nil:
+				live = func(i int) map[string]struct{} { return map[string]struct{}{tc.live(i): {}, fmt.Sprint("id=", i): {}} }
+			case tc.reordered:
+				live = func(i int) map[string]struct{} { return recorded[n-1-i] }
+			}
+			visits := 0
+			if got := leavesReordered(recorded, n, live, func() { visits++ }); got != tc.reordered {
+				t.Fatalf("leavesReordered = %v, want %v", got, tc.reordered)
+			}
+			if visits > 4*n {
+				t.Fatalf("%d elements read %d recorded elements: each reads every element holding its leaves", n, visits)
 			}
 		})
 	}

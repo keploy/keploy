@@ -89,7 +89,7 @@ func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skip
 		opaque, shapes = d.OpaqueFieldNumbers, d.FieldShapes
 		cutShort = d.FieldShapes != nil && !d.OpaqueFieldsComplete
 	}
-	learned, skipped := protoscopeNoisePathsWith(row.Expected, row.Actual, shapes, matcher.ResponseIgnoreOrdering(ignoreOrdering))
+	learned, skipped := protoscopeNoisePathsWith(row.Expected, row.Actual, shapes, opaque, matcher.ResponseIgnoreOrdering(ignoreOrdering))
 	if len(learned) > 0 && len(row.UnplacedNoise) > 0 {
 		return nil, nil, fmt.Sprintf("the noise holds body fields by field name to value patterns (%s), which a replay with no schema cannot place: a field learned by number may be one of them, and its entry would overrule that pattern", strings.Join(row.UnplacedNoise, ", ")), models.NoiseFailurePatternTooNarrow
 	}

@@ -86,6 +86,15 @@ func TestNoiseFieldPaths(t *testing.T) {
 	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "5.9", Reason: matcher.NoiseSkipUnrepresentable}) {
 		t.Fatalf("past a map: paths %v skipped %v", paths, skipped)
 	}
+	// A map's entries (sorted by the matcher even with order kept) have no
+	// order to have changed: refused as what drifted in them, never as a
+	// reorder.
+	_, mapRes := Match(grpcTestCase("4: {\n  1: {\"a\"}\n  2: 2\n}\n4: {\n  1: {\"b\"}\n  2: 1\n}", nil),
+		grpcActual("4: {\n  1: {\"a\"}\n  2: 1\n}\n4: {\n  1: {\"c\"}\n  2: 2\n}"), map[string]map[string][]string{}, false, zap.NewNop(), false)
+	mapRes.GrpcDecode = &models.GrpcDecodeInfo{OpaqueFieldNumbers: []string{"4"}}
+	if _, skipped, _, _ := NoiseFieldPaths(*mapRes, false); len(skipped) == 0 || slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool { return s.Reason == matcher.NoiseSkipUnstableOrder }) {
+		t.Fatalf("a map's entries: skipped %v; want no UNSTABLE_ORDER", skipped)
+	}
 	res.GrpcDecode = &models.GrpcDecodeInfo{OpaqueFieldNumbers: []string{"5.9", "59"}}
 	if paths, _, _, _ := NoiseFieldPaths(*res, false); !slices.Equal(paths, []string{"5.9"}) {
 		t.Fatalf("the opaque field itself, or another: paths %v, want [5.9]", paths)

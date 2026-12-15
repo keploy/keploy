@@ -5,7 +5,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -353,12 +356,22 @@ func braceDeltaIgnoringStrings(line string) int {
 	return delta
 }
 
+// normalizeWhitespace drops trailing spaces and runs of blank lines, and
+// sets the spaces before a line's remark to two: protoscope lines up the
+// remarks of adjacent lines in one column, so a remark's padding depends on
+// how long its neighbours are, and a neighbour taken out as noise (or a value
+// of another length) would leave an equal line padded otherwise.
 func normalizeWhitespace(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	prevBlank := false
 	for _, ln := range lines {
 		ln = strings.TrimRight(ln, " \t")
+		if i := remarkStart(ln); i > 0 {
+			if code := strings.TrimRight(ln[:i], " \t"); code != "" {
+				ln = code + "  " + ln[i:]
+			}
+		}
 		blank := strings.TrimSpace(ln) == ""
 		if blank && prevBlank {
 			continue
@@ -583,14 +596,39 @@ func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 		if len(deeper) > 0 {
 			if open := indexFirstOpenBrace(block); open >= 0 {
 				if closeIdx := findMatchingCloseBrace(block, open); closeIdx > open {
-					inner := stripNoisyBlocks(block[open+1:closeIdx], deeper, depth+1)
-					block = block[:open+1] + "\n" + inner + "\n" + block[closeIdx:]
+					// A remark after the closing brace is the inside's: it
+					// goes in with it, and out with the field it describes.
+					tail, remark := foldedRemark(block[closeIdx:])
+					inner := stripNoisyBlocks(block[open+1:closeIdx]+remark, deeper, depth+1)
+					block = block[:open+1] + "\n" + inner + "\n" + tail
 				}
 			}
 		}
 		kept = append(kept, block)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// foldedRemark splits a remark off the line of a block's closing brace
+// (tail, which starts at that brace): tail without it, and the remark with
+// the spaces before it ("" when the line has none). protoscope folds a block
+// whose inside is one line onto the block's own line, and that line's remark
+// (the bits of a float it wrote, "# 0x35353a34i32") then follows the closing
+// brace: it is the inside's, not the block's. protoscope folds a block only
+// when its inside is one line (HeightToFoldAt), and keploy writes protoscope
+// with no schema (WriterOptions{}), so the block's own line carries no remark
+// of its own (a field-name remark would need PrintFieldNames): a remark after
+// the brace is always the one line inside's.
+func foldedRemark(tail string) (string, string) {
+	line, rest, more := strings.Cut(tail, "\n")
+	after := line[1:]
+	if !strings.HasPrefix(strings.TrimSpace(after), "#") {
+		return tail, ""
+	}
+	if more {
+		return "}\n" + rest, after
+	}
+	return "}", after
 }
 
 // noiseMark stands for a field's value a noise pattern allowed
@@ -631,6 +669,30 @@ func noiseMatches(patterns []*regexp.Regexp, block string) bool {
 			return true
 		}
 	}
+	// A string protoscope read as a message ("54:55" reads as a fixed32
+	// field 6) is matched as the text it is too: the pattern sees the
+	// field's bytes, whatever they happened to parse as, when they are text
+	// (printable, or spaces: a tab, a newline). Wider than messageText,
+	// which decides a field is a string by its bytes alone and so takes
+	// only graphic text; here the user's pattern decides.
+	if !strings.HasPrefix(value, "{") || !strings.HasSuffix(value, "}") {
+		return false
+	}
+	raw, err := protoscope.NewScanner(value[1 : len(value)-1]).Exec()
+	if err != nil || len(raw) == 0 || !utf8.Valid(raw) {
+		return false
+	}
+	text := string(raw)
+	for _, r := range text {
+		if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	for _, re := range patterns {
+		if re.MatchString(text) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -660,6 +722,32 @@ func protoscopeValue(block string) string {
 		}
 	}
 	return v
+}
+
+// remarkStart is the index of the "#" that starts line's remark, outside
+// quotes, or -1: where stripProtoscopeComments cuts the line. (protoscope's
+// `hex` strings hold no "#" or quote.)
+func remarkStart(line string) int {
+	inDq, esc := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inDq:
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inDq = false
+			}
+		case c == '"':
+			inDq = true
+		case c == '#':
+			return i
+		}
+	}
+	return -1
 }
 
 // stripProtoscopeComments drops "#" to the end of each line, outside quotes.
