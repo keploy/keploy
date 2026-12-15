@@ -700,11 +700,15 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 			}
 			return false, wait
 		}
-		ok, wait := m.spendByKindIn(v, mk, g)
+		ok, reusable, wait := m.spendByKindInWithReuse(v, mk, g)
 		m.exact.round.mu.Unlock()
 		if ok {
 			why = ""
-			m.noteExactSpent(mk)
+			if reusable {
+				m.noteExactReusableUsed(mk)
+			} else {
+				m.noteExactSpent(mk)
+			}
 		}
 		return ok, wait
 	})
@@ -717,21 +721,29 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 // and spent for the view g's call was read in (roundGuard.windowed), as
 // exactConsumeIn does.
 func (m *MockManager) spendByKindIn(v *exactView, mk *models.Mock, g *roundGuard) (bool, <-chan struct{}) {
+	ok, _, wait := m.spendByKindInWithReuse(v, mk, g)
+	return ok, wait
+}
+
+// spendByKindInWithReuse is spendByKindIn that also reports reusable=true when
+// mk is a read-only curated-background mock answered inside a test window, so
+// the caller records usage without bumping kind revisions or spending mk.
+func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *roundGuard) (bool, bool, <-chan struct{}) {
 	if v == nil || v.bg == nil {
-		return false, nil
+		return false, false, nil
 	}
 	windowed := g.windowed(v)
 	if !v.isBackgroundRecordingTo(mk, windowed) {
-		return false, nil
+		return false, false, nil
 	}
 	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, windowed) {
-		return false, nil
+		return false, false, nil
 	}
 	// The view's closed check and the spend are one step, as exactConsume's.
 	v.mu.Lock()
 	if wait := v.closedWait(); wait != nil {
 		v.mu.Unlock()
-		return false, wait
+		return false, false, wait
 	}
 	if v.spendsBetween(mk, windowed) {
 		// Outside every window one of the worker scope's answers again
@@ -743,15 +755,19 @@ func (m *MockManager) spendByKindIn(v *exactView, mk *models.Mock, g *roundGuard
 		if first {
 			m.bumpGapOrder(mk.Kind)
 		}
-		return verdict == exactServed, nil
+		return verdict == exactServed, false, nil
+	}
+	if v.reusableInTests(mk, windowed) {
+		v.mu.Unlock()
+		return true, true, nil
 	}
 	verdict := m.consumeOutside(mk, v.spendsInTests(mk, windowed))
 	v.mu.Unlock()
 	if verdict != exactServed {
-		return false, nil
+		return false, false, nil
 	}
 	m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
-	return true, nil
+	return true, false, nil
 }
 
 var _ integrations.ByKindBackground = (*MockManager)(nil)

@@ -184,10 +184,11 @@ type MockManager struct {
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
 	// consume under exact serving makes (StagingGenerationByKind), and
 	// storedByKind stagedByKind less the moves an exact view's install makes.
-	revMu        sync.RWMutex
-	revByKind    map[models.Kind]*uint64
-	stagedByKind map[models.Kind]*uint64
-	storedByKind map[models.Kind]*uint64
+	revMu            sync.RWMutex
+	revByKind        map[models.Kind]*uint64
+	stagedByKind     map[models.Kind]*uint64
+	storedByKind     map[models.Kind]*uint64
+	sessionRevByKind map[models.Kind]*uint64
 
 	// NEW: per-kind trees (guarded by treesMu)
 	treesMu             sync.RWMutex
@@ -813,10 +814,12 @@ type MockManager struct {
 	// names whose unfiltered entries currently have IsFiltered == true), and
 	// unfilteredUntimed holds the untimed unfiltered names (today's ruleUntimed
 	// target for timestamp / empty-mapping tests). Guarded by treesMu.
-	unfilteredByName   map[string]namedUnfilteredEntry
-	unfilteredNameDups map[string][]namedUnfilteredEntry
-	mappedUnfiltered   map[string]struct{}
-	unfilteredUntimed  map[string]struct{}
+	unfilteredByName        map[string]namedUnfilteredEntry
+	unfilteredNameDups      map[string][]namedUnfilteredEntry
+	mappedUnfiltered        map[string]struct{}
+	sessionMappedUnfiltered map[string]struct{}
+	sessionMappedState      sessionMappedModeState
+	unfilteredUntimed       map[string]struct{}
 	// hasUnnamedUntimedTrue / hasUnnamedUntimedFalse track whether the staged
 	// unfiltered tier holds unnamed (Name == "") untimed mocks with
 	// IsFiltered == true or false respectively. Unnamed entries cannot be
@@ -932,6 +935,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 		statelessUnfiltered: make(map[models.Kind]map[string][]*models.Mock),
 		revByKind:           make(map[models.Kind]*uint64),
 		stagedByKind:        make(map[models.Kind]*uint64),
+		sessionRevByKind:    make(map[models.Kind]*uint64),
 		consumedIndex:       make(map[string]int),
 		consumedPersistent:  make(map[string]models.MockState),
 		servedCount:         make(map[string]uint64),
@@ -1067,16 +1071,25 @@ func (m *MockManager) ResetForReplaySession() {
 	m.unfilteredStaged.Store(false)
 	m.unfilteredDeleted.Store(false)
 	m.treesMu.Lock()
+	var resetUnfKinds []models.Kind
+	for k := range m.unfilteredByKind {
+		resetUnfKinds = append(resetUnfKinds, k)
+	}
 	m.retainedDirty = nil
 	m.unfilteredByName = nil
 	m.unfilteredNameDups = nil
 	m.mappedUnfiltered = nil
+	m.sessionMappedUnfiltered = nil
+	m.sessionMappedState = sessionMappedUnknown
 	m.unfilteredUntimed = nil
 	m.hasUnnamedUntimedTrue = false
 	m.hasUnnamedUntimedFalse = false
 	m.stagedStartupByKind = nil
 	m.stagedStartupGen++
 	m.treesMu.Unlock()
+	for _, k := range resetUnfKinds {
+		m.bumpSessionKind(k)
+	}
 	m.spentMu.Lock()
 	m.spent = nil
 	m.spentMu.Unlock()
@@ -1407,6 +1420,37 @@ func (m *MockManager) RevisionByKind(kind models.Kind) uint64 {
 		return 0
 	}
 	return atomic.LoadUint64(ptr)
+}
+
+// SessionRevisionByKind returns a monotonic generation for kind's unfiltered
+// (session) tier ONLY. It advances when the unfiltered pool for kind is
+// replaced, when an unfiltered mock of kind is updated/deleted/restored, or
+// when UnfilteredWindow admits/evicts >=1 mock of kind. It NEVER advances on
+// per-test filtered staging (when unfiltered is retained), per-test consumes
+// (bumpConsumed), exact reusable curated-background hits (noteExactReusableUsed),
+// or cache-hit EnsureWindowCohort calls.
+func (m *MockManager) SessionRevisionByKind(kind models.Kind) uint64 {
+	m.revMu.RLock()
+	ptr := m.sessionRevByKind[kind]
+	m.revMu.RUnlock()
+	if ptr == nil {
+		return 0
+	}
+	return atomic.LoadUint64(ptr)
+}
+
+func (m *MockManager) bumpSessionKind(kind models.Kind) {
+	m.revMu.Lock()
+	if m.sessionRevByKind == nil {
+		m.sessionRevByKind = make(map[models.Kind]*uint64)
+	}
+	ptr := m.sessionRevByKind[kind]
+	if ptr == nil {
+		ptr = new(uint64)
+		m.sessionRevByKind[kind] = ptr
+	}
+	m.revMu.Unlock()
+	atomic.AddUint64(ptr, 1)
 }
 
 func (m *MockManager) bumpRevisionKind(kind models.Kind) {
@@ -3043,12 +3087,14 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	// in the startup tier never appears in filteredByKind either, and reading
 	// only the two by-kind maps misses it in both directions.
 	outgoingKinds := map[models.Kind]struct{}{}
+	unfilteredOutgoingKinds := map[models.Kind]struct{}{}
 	m.treesMu.RLock()
 	for k := range m.filteredByKind {
 		outgoingKinds[k] = struct{}{}
 	}
 	for k := range m.unfilteredByKind {
 		outgoingKinds[k] = struct{}{}
+		unfilteredOutgoingKinds[k] = struct{}{}
 	}
 	oldStartup := m.startup
 	oldPerTest := m.filtered
@@ -3084,6 +3130,8 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.unfilteredByName = nil
 		m.unfilteredNameDups = nil
 		m.mappedUnfiltered = nil
+		m.sessionMappedUnfiltered = nil
+		m.sessionMappedState = sessionMappedUnknown
 		m.unfilteredUntimed = nil
 		m.hasUnnamedUntimedTrue = false
 		m.hasUnnamedUntimedFalse = false
@@ -3288,10 +3336,27 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	// where all three tiers agree. Suppression is per-call, not a flag on the
 	// manager, so it cannot swallow a concurrent consumer's own bump.
 	m.publishFiltered(filteredBuild, false)
+	var sessionTouched map[models.Kind]struct{}
 	if !retainUnfiltered {
-		m.publishUnfiltered(unfilteredBuild, false)
+		sessionTouched = m.publishUnfiltered(unfilteredBuild, false)
+		if len(unfilteredOutgoingKinds) > 0 {
+			if sessionTouched == nil {
+				sessionTouched = make(map[models.Kind]struct{}, len(unfilteredOutgoingKinds))
+			}
+			for k := range unfilteredOutgoingKinds {
+				sessionTouched[k] = struct{}{}
+			}
+		}
 		if scope {
 			m.unfilteredStaged.Store(false)
+		}
+	}
+	if len(restoredKinds) > 0 {
+		if sessionTouched == nil {
+			sessionTouched = make(map[models.Kind]struct{}, len(restoredKinds))
+		}
+		for k := range restoredKinds {
+			sessionTouched[k] = struct{}{}
 		}
 	}
 
@@ -3335,6 +3400,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	for k := range touchedAll {
 		m.bumpRevisionKind(k)
+	}
+	for k := range sessionTouched {
+		m.bumpSessionKind(k)
 	}
 	m.bumpRevisionAll()
 	// What the parsers built of the trees this staging replaced goes with
@@ -5353,6 +5421,14 @@ func (m *MockManager) stampSet(mocks []*models.Mock) {
 // every tier before it publishes any, so no reader of a published tier can
 // see a mock being stamped. Publishing with bump=false lets it publish one
 // revision for all three tiers (see the note there).
+type sessionMappedModeState uint8
+
+const (
+	sessionMappedUnknown   sessionMappedModeState = iota
+	sessionMappedMapping                          // every IsSessionMapped entry has IsFiltered == true
+	sessionMappedTimestamp                        // every IsSessionMapped entry has IsFiltered == untimed
+)
+
 type namedUnfilteredEntry struct {
 	key     models.TestModeInfo
 	mk      *models.Mock
@@ -5360,20 +5436,23 @@ type namedUnfilteredEntry struct {
 }
 
 type tierBuild struct {
-	tree                   *TreeDb
-	byKind                 map[models.Kind]*TreeDb
-	stateless              map[models.Kind]map[string][]*models.Mock
-	touched                map[models.Kind]struct{}
-	byName                 map[string]namedUnfilteredEntry
-	nameDups               map[string][]namedUnfilteredEntry
-	mappedNames            map[string]struct{}
-	untimedNames           map[string]struct{}
-	hasUnnamedUntimedTrue  bool
-	hasUnnamedUntimedFalse bool
-	maxSortOrder           int64
-	inputs                 int
-	v3Names                []string // filtered tier, for the DEBUG_TRACE line
-	v3Trace                bool
+	tree                           *TreeDb
+	byKind                         map[models.Kind]*TreeDb
+	stateless                      map[models.Kind]map[string][]*models.Mock
+	touched                        map[models.Kind]struct{}
+	byName                         map[string]namedUnfilteredEntry
+	nameDups                       map[string][]namedUnfilteredEntry
+	mappedNames                    map[string]struct{}
+	sessionMappedNames             map[string]struct{}
+	sessionMappedMappingMismatch   bool
+	sessionMappedTimestampMismatch bool
+	untimedNames                   map[string]struct{}
+	hasUnnamedUntimedTrue          bool
+	hasUnnamedUntimedFalse         bool
+	maxSortOrder                   int64
+	inputs                         int
+	v3Names                        []string // filtered tier, for the DEBUG_TRACE line
+	v3Trace                        bool
 }
 
 func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
@@ -5458,7 +5537,18 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 					}
 					b.nameDups[mock.Name] = append(b.nameDups[mock.Name], ne)
 				}
-				if mock.TestModeInfo.IsFiltered {
+				if mock.TestModeInfo.IsSessionMapped {
+					if b.sessionMappedNames == nil {
+						b.sessionMappedNames = make(map[string]struct{})
+					}
+					b.sessionMappedNames[mock.Name] = struct{}{}
+					if !mock.TestModeInfo.IsFiltered {
+						b.sessionMappedMappingMismatch = true
+					}
+					if mock.TestModeInfo.IsFiltered != isUntimed {
+						b.sessionMappedTimestampMismatch = true
+					}
+				} else if mock.TestModeInfo.IsFiltered {
 					if b.mappedNames == nil {
 						b.mappedNames = make(map[string]struct{})
 					}
@@ -5542,7 +5632,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
 }
 
-func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) {
+func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]struct{} {
 	if b.maxSortOrder > 0 {
 		pkg.UpdateSortCounterIfHigher(b.maxSortOrder)
 	}
@@ -5560,6 +5650,19 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) {
 	m.unfilteredByName = b.byName
 	m.unfilteredNameDups = b.nameDups
 	m.mappedUnfiltered = b.mappedNames
+	m.sessionMappedUnfiltered = b.sessionMappedNames
+	switch {
+	case len(b.sessionMappedNames) == 0:
+		m.sessionMappedState = sessionMappedUnknown
+	case !b.sessionMappedMappingMismatch && b.sessionMappedTimestampMismatch:
+		m.sessionMappedState = sessionMappedMapping
+	case !b.sessionMappedTimestampMismatch && b.sessionMappedMappingMismatch:
+		m.sessionMappedState = sessionMappedTimestamp
+	case !b.sessionMappedMappingMismatch && !b.sessionMappedTimestampMismatch:
+		m.sessionMappedState = sessionMappedMapping
+	default:
+		m.sessionMappedState = sessionMappedUnknown
+	}
 	m.unfilteredUntimed = b.untimedNames
 	m.hasUnnamedUntimedTrue = b.hasUnnamedUntimedTrue
 	m.hasUnnamedUntimedFalse = b.hasUnnamedUntimedFalse
@@ -5569,9 +5672,11 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) {
 	if bump {
 		for k := range b.touched {
 			m.bumpRevisionKind(k)
+			m.bumpSessionKind(k)
 		}
 		m.bumpRevisionAll()
 	}
+	return b.touched
 }
 
 func dnsStatelessKey(mk *models.Mock) string {
@@ -5701,11 +5806,18 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 		return nil, false
 	}
 
+	wantSessState := sessionMappedTimestamp
+	if applyMapping {
+		wantSessState = sessionMappedMapping
+	}
 	var target map[string]struct{}
 	if applyMapping {
 		if len(mockMapping) > 0 {
 			for _, name := range mockMapping {
 				if name == "" {
+					continue
+				}
+				if _, isSess := m.sessionMappedUnfiltered[name]; isSess && len(m.unfilteredNameDups[name]) == 0 {
 					continue
 				}
 				if _, inUnf := m.unfilteredByName[name]; !inUnf {
@@ -5722,7 +5834,7 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 		// unfilteredUntimed perform zero allocations and zero tree writes,
 		// provided no untimed name also has duplicate timed entries whose
 		// IsFiltered flag might need resetting after a mapping test.
-		if len(m.mappedUnfiltered) == len(m.unfilteredUntimed) {
+		if (len(m.sessionMappedUnfiltered) == 0 || m.sessionMappedState == sessionMappedTimestamp) && len(m.mappedUnfiltered) == len(m.unfilteredUntimed) {
 			same := true
 			for name := range m.mappedUnfiltered {
 				if _, ok := m.unfilteredUntimed[name]; !ok || len(m.unfilteredNameDups[name]) > 0 {
@@ -5737,6 +5849,9 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 		if len(m.unfilteredUntimed) > 0 {
 			target = make(map[string]struct{}, len(m.unfilteredUntimed))
 			for name := range m.unfilteredUntimed {
+				if _, isSess := m.sessionMappedUnfiltered[name]; isSess && len(m.unfilteredNameDups[name]) == 0 {
+					continue
+				}
 				target[name] = struct{}{}
 			}
 		}
@@ -5788,19 +5903,26 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 		return namedUnfilteredEntry{key: next.TestModeInfo, mk: next, untimed: entry.untimed}, true
 	}
 
+	// flipName owns ONLY non-IsSessionMapped entries so duplicate names mixing
+	// IsSessionMapped=true and IsSessionMapped=false never cross-contaminate.
 	flipName := func(name string, wantFiltered bool, untimedOnly bool) bool {
 		first, ok := m.unfilteredByName[name]
 		if !ok {
 			return true
 		}
-		targetFirst := wantFiltered && (!untimedOnly || first.untimed)
-		updated, ok := flipEntry(first, targetFirst)
-		if !ok {
-			return false
+		if first.mk != nil && !first.mk.TestModeInfo.IsSessionMapped {
+			targetFirst := wantFiltered && (!untimedOnly || first.untimed)
+			updated, ok := flipEntry(first, targetFirst)
+			if !ok {
+				return false
+			}
+			m.unfilteredByName[name] = updated
 		}
-		m.unfilteredByName[name] = updated
 		if dups := m.unfilteredNameDups[name]; len(dups) > 0 {
 			for i, d := range dups {
+				if d.mk == nil || d.mk.TestModeInfo.IsSessionMapped {
+					continue
+				}
 				targetDup := wantFiltered && (!untimedOnly || d.untimed)
 				upd, ok := flipEntry(d, targetDup)
 				if !ok {
@@ -5836,6 +5958,45 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 				return nil, false
 			}
 		}
+	}
+	// Only flip session-mapped worker mocks when their 3-state mode differs
+	// from wantSessState (O(1) steady state on mapped->mapped and timestamp->
+	// timestamp: zero loops over C!). Touch ONLY entries with IsSessionMapped==true
+	// so duplicate names mixing session-mapped and non-session-mapped entries keep
+	// completely independent flags.
+	if len(m.sessionMappedUnfiltered) > 0 && m.sessionMappedState != wantSessState {
+		flipSessionMappedEntry := func(entry namedUnfilteredEntry, wantFiltered bool, untimedOnly bool) (namedUnfilteredEntry, bool) {
+			if entry.mk == nil || !entry.mk.TestModeInfo.IsSessionMapped {
+				return entry, true
+			}
+			return flipEntry(entry, wantFiltered && (!untimedOnly || entry.untimed))
+		}
+		for name := range m.sessionMappedUnfiltered {
+			first, ok := m.unfilteredByName[name]
+			if !ok {
+				continue
+			}
+			want, untimedOnly := true, false
+			if !applyMapping {
+				_, isUntimed := m.unfilteredUntimed[name]
+				want, untimedOnly = isUntimed, isUntimed
+			}
+			updated, ok := flipSessionMappedEntry(first, want, untimedOnly)
+			if !ok {
+				return nil, false
+			}
+			m.unfilteredByName[name] = updated
+			if dups := m.unfilteredNameDups[name]; len(dups) > 0 {
+				for i, d := range dups {
+					upd, ok := flipSessionMappedEntry(d, want, untimedOnly)
+					if !ok {
+						return nil, false
+					}
+					dups[i] = upd
+				}
+			}
+		}
+		m.sessionMappedState = wantSessState
 	}
 	m.mappedUnfiltered = target
 	return touched, true
@@ -6074,12 +6235,15 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	if oldK != newK {
 		if updatedOldKind {
 			m.bumpRevisionKind(oldK)
+			m.bumpSessionKind(oldK)
 		}
 		if updatedNewKind {
 			m.bumpRevisionKind(newK)
+			m.bumpSessionKind(newK)
 		}
 	} else if updatedNewKind {
 		m.bumpRevisionKind(newK)
+		m.bumpSessionKind(newK)
 	}
 	if updatedGlobal {
 		m.bumpRevisionAll()
@@ -6333,6 +6497,7 @@ func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
 	// Bump per-kind only if that tree changed; global only if global changed
 	if deletedKind {
 		m.bumpRevisionKind(k)
+		m.bumpSessionKind(k)
 	}
 	if deletedGlobal {
 		m.bumpRevisionAll()

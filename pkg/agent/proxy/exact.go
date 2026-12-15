@@ -178,6 +178,10 @@ type exactView struct {
 	// from a test its gate skips (ServeExactWorkerSkipped): each also
 	// answers a call one more than the open test's own recordings of it.
 	skippedReads map[string]struct{}
+	// reusableWorker is, of worker, the read-only two-pass curated background
+	// mocks (ServeExactWorkerReusable): each may answer any number of test
+	// windows in the staging without being spent on the first window's consume.
+	reusableWorker map[string]struct{}
 	// poolKey is the key of that slice: its stateful cursors are its own.
 	// winStart and winEnd are, on a test view, the test's recorded window
 	// (the staging's recorded windows, by its name), where its sequences
@@ -658,6 +662,7 @@ type reachedWorker struct {
 	set          map[string]struct{}
 	order        map[string]int
 	skippedReads map[string]struct{}
+	reusable     map[string]struct{}
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -1251,12 +1256,21 @@ func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
 }
 
 // spendsInTests reports whether a consume of mk settled in v spends it for
-// the windows of the staging only: mk is one of the worker scope's, not
-// protocol-phase, and the consume is a window's (windowed: its call was read
-// in a test's view, roundGuard.windowed). Outside every test the worker
-// scope answers again (spendsBetween, consumeBetween).
+// the windows of the staging only: mk is one of the worker scope's, not a
+// reusable read-only curated mock (isReusableWorkerMock), not protocol-phase,
+// and the consume is a window's (windowed: its call was read in a test's view,
+// roundGuard.windowed). Outside every test the worker scope answers again
+// (spendsBetween, consumeBetween).
 func (v *exactView) spendsInTests(mk *models.Mock, windowed bool) bool {
-	return windowed && v.isWorker(mk.Name) && !mk.IsProtocolPhase()
+	return windowed && v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
+}
+
+// reusableInTests reports whether a consume of mk settled in v is a read-only
+// non-delivery curated-background mock (ServeExactWorkerReusable) answering
+// inside a test window: it records consumption without spending mk for other
+// test windows or deleting it from its tier.
+func (v *exactView) reusableInTests(mk *models.Mock, windowed bool) bool {
+	return windowed && v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
 
 // spendsBetween reports whether a consume of mk settled in v is one of the
@@ -2828,6 +2842,19 @@ func (m *MockManager) ServeExactWorker(names []string) {
 // misses as one more than the test recorded. A name of skipped that names
 // does not hold is no read of the worker scope.
 func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
+	m.setExactWorker(names, skipped, nil)
+}
+
+// ServeExactWorkerReusable is ServeExactWorker, with reusable those names of
+// names that are read-only curated-background mocks (models.CuratedBackgroundRule)
+// which may serve any number of test windows in the staging without being spent
+// on the first window's consume. A name in reusable that names does not hold
+// is ignored.
+func (m *MockManager) ServeExactWorkerReusable(names, reusable []string) {
+	m.setExactWorker(names, nil, reusable)
+}
+
+func (m *MockManager) setExactWorker(names, skipped, reusable []string) {
 	m.enableTierNameIndexes()
 	set := make(map[string]struct{}, len(names))
 	order := make(map[string]int, len(names))
@@ -2846,7 +2873,13 @@ func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
 			reads[n] = struct{}{}
 		}
 	}
-	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads})
+	reus := make(map[string]struct{}, len(reusable))
+	for _, n := range reusable {
+		if _, ok := set[n]; ok {
+			reus[n] = struct{}{}
+		}
+	}
+	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -2887,7 +2920,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	w := m.exact.worker.Load()
 	if w != nil {
-		v.worker, v.skippedReads = w.set, w.skippedReads
+		v.worker, v.skippedReads, v.reusableWorker = w.set, w.skippedReads, w.reusable
 	}
 	// A test's view is never a staging's: a test opens once its set is staged.
 	v.staging = v.test == "" && m.exact.staging.Load()
@@ -3646,6 +3679,26 @@ func (v *exactView) isWorker(name string) bool {
 func (v *exactView) isSkippedRead(name string) bool {
 	_, ok := v.skippedReads[name]
 	return ok
+}
+
+// isReusableWorker reports whether name is one of the worker-scope mocks the
+// view shows as reusable across test windows (ServeExactWorkerReusable).
+func (v *exactView) isReusableWorker(name string) bool {
+	_, ok := v.reusableWorker[name]
+	return ok
+}
+
+// isReusableWorkerMock reports whether mk is both named in reusableWorker
+// (ServeExactWorkerReusable) and safe to reuse across test windows: it must
+// carry the read-only curation marker (IsCuratedReadOnlyMock) and must not be
+// a broker message delivery (IsMessageDelivery). Curated entries lacking the
+// read-only marker or carrying a message delivery fail closed to one-shot
+// worker spending.
+func (v *exactView) isReusableWorkerMock(mk *models.Mock) bool {
+	if mk == nil || !v.isReusableWorker(mk.Name) {
+		return false
+	}
+	return models.CanServeCuratedAsSession(mk)
 }
 
 // spentOutside reports whether name, a data-plane recording, was spent for
@@ -4653,6 +4706,18 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 			}
 		}
 	}
+	if v.reusableInTests(mk, windowed) {
+		v.mu.Lock()
+		if wait := v.closedWait(); wait != nil {
+			v.mu.Unlock()
+			return exactRefused, wait, nil
+		}
+		v.mu.Unlock()
+		if !evicts {
+			return exactPass, nil, nil
+		}
+		return exactServed, nil, func() { m.noteExactReusableUsed(mk) }
+	}
 	worker := v.spendsInTests(mk, windowed)
 	bootDelivery := v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk)
 	if !evicts && !worker && !v.spendsAsPool(mk) && !bootDelivery {
@@ -4826,6 +4891,14 @@ func dataPlaneTyped(mk *models.Mock) bool {
 // changes, or for a data-plane recording consumed outside every test, until
 // the next staging.
 func (m *MockManager) noteExactSpent(mk *models.Mock) {
+	m.noteExactReusableUsed(mk)
+	m.bumpConsumed(mk.Kind)
+}
+
+// noteExactReusableUsed records consumption of a reusable curated-background
+// mock in MockStates without bumping the kind's consumed revision, because the
+// mock stays in the view (no parser index rebuild or re-decode is needed).
+func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
 	if err := m.flagMockAsUsed(models.MockState{
 		Name:             mk.Name,
 		Kind:             mk.Kind,
@@ -4846,7 +4919,6 @@ func (m *MockManager) noteExactSpent(mk *models.Mock) {
 	}, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))
 	}
-	m.bumpConsumed(mk.Kind)
 }
 
 // noteExactServed records that test mock owned answered (consumed, served

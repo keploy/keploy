@@ -354,7 +354,7 @@ func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx in
 	mk.TestModeInfo.StagedSet = setGen
 	filteredPartition := false
 	if applyMapping {
-		mk.TestModeInfo.IsFiltered = mapping[mk.Name]
+		mk.TestModeInfo.IsFiltered = mapping[mk.Name] || mk.TestModeInfo.IsSessionMapped
 	} else {
 		var include bool
 		include, filteredPartition = pkg.StampConfigMockForTimestampWindow(w.logger, mk, tsStart, tsEnd, tsStrict, tsFirstStart)
@@ -1495,6 +1495,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		// Bump ONLY the affected kind's revision — NEVER stagingEpoch!
 		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
 	}
 	return nil
 }
@@ -1707,6 +1708,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
+	m.bumpSessionKind(mk.Kind)
 	return nil
 }
 
@@ -1824,6 +1826,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	if len(newEntries) > 0 {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
 	}
 	return nil
 }
@@ -2519,7 +2522,18 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 				}
 				b.nameDups[mock.Name] = append(b.nameDups[mock.Name], ne)
 			}
-			if mock.TestModeInfo.IsFiltered {
+			if mock.TestModeInfo.IsSessionMapped {
+				if b.sessionMappedNames == nil {
+					b.sessionMappedNames = make(map[string]struct{})
+				}
+				b.sessionMappedNames[mock.Name] = struct{}{}
+				if !mock.TestModeInfo.IsFiltered {
+					b.sessionMappedMappingMismatch = true
+				}
+				if mock.TestModeInfo.IsFiltered != isUntimed {
+					b.sessionMappedTimestampMismatch = true
+				}
+			} else if mock.TestModeInfo.IsFiltered {
 				if b.mappedNames == nil {
 					b.mappedNames = make(map[string]struct{})
 				}

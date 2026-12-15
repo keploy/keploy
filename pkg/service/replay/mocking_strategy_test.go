@@ -151,26 +151,55 @@ func TestDetermineMockingStrategyWorkerScopeNames(t *testing.T) {
 				{Name: "boot-0", Reason: models.WorkerRuleReason("jwks")},
 				{Name: "poll-0", Reason: "routed by the proven switch"},
 				{Name: "poll-1"},
+				{Name: "curated-bg-1", Rule: models.CuratedBackgroundRule, Optional: true},
 				{Name: "jwks-2", Reason: models.WorkerRuleReason("jwks")},
 			},
 		}
 	}
 
-	t.Run("without the switch the worker scope joins the set-wide names", func(t *testing.T) {
+	t.Run("without the switch the worker scope stays out of per-test startup names and is returned by defaultWorkerScope", func(t *testing.T) {
 		r := newReplayerWithMappingDB(db())
 		useMapping, _, names := r.determineMockingStrategy(context.Background(), "set", true)
 		if !useMapping {
 			t.Fatal("expected mapping-based strategy")
 		}
-		// Startup first, then the worker mocks in their order; unnamed and
-		// unmarked entries dropped and a name already present not added twice.
-		want := []string{"boot-0", "jwks-1", "jwks-2"}
-		if len(names) != len(want) {
-			t.Fatalf("names = %v, want %v", names, want)
+		// Only startup mocks join per-test MockMapping (avoiding O(T*C) bloat);
+		// worker mocks are loaded once for the set and marked IsSessionMapped via
+		// ServeWorkerScopeAsSession.
+		want := []string{"boot-0"}
+		if len(names) != len(want) || names[0] != want[0] {
+			t.Fatalf("startup names = %v, want %v", names, want)
 		}
-		for i := range want {
-			if names[i] != want[i] {
-				t.Fatalf("names = %v, want %v", names, want)
+		gotWorker := r.defaultWorkerScope(context.Background(), "set")
+		wantWorker := []string{"jwks-1", "boot-0", "curated-bg-1", "jwks-2"}
+		if len(gotWorker) != len(wantWorker) {
+			t.Fatalf("defaultWorkerScope = %v, want %v", gotWorker, wantWorker)
+		}
+		for i := range wantWorker {
+			if gotWorker[i] != wantWorker[i] {
+				t.Fatalf("defaultWorkerScope = %v, want %v", gotWorker, wantWorker)
+			}
+		}
+		gotRules, gotCurated := r.defaultWorkerScopeSplit(context.Background(), "set")
+		wantRules := []string{"jwks-1", "boot-0", "jwks-2"}
+		wantCurated := []string{"curated-bg-1"}
+		if len(gotRules) != len(wantRules) || len(gotCurated) != len(wantCurated) || gotCurated[0] != wantCurated[0] {
+			t.Fatalf("defaultWorkerScopeSplit = (%v, %v), want (%v, %v)", gotRules, gotCurated, wantRules, wantCurated)
+		}
+		// backgroundExcludedMockNames must still include worker-rule: entries
+		// and curation-background entries even though startup names no longer
+		// carry workerMocks.
+		excluded := r.backgroundExcludedMockNames(context.Background(), "set", true, false, names)
+		for _, wantName := range []string{"boot-0", "jwks-1", "jwks-2", "curated-bg-1", "poll-0", "poll-1"} {
+			found := false
+			for _, gotName := range excluded {
+				if gotName == wantName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("backgroundExcludedMockNames = %v; missing %q", excluded, wantName)
 			}
 		}
 	})
