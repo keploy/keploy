@@ -20,8 +20,16 @@ on:
   schedule:
     - cron: '34 8 * * 2'
 
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
   analyze:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
     name: Analyze
     runs-on: ubuntu-latest
     permissions:
@@ -42,9 +50,25 @@ jobs:
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v2
+      uses: github/codeql-action/init@v3
       with:
         languages: ${{ matrix.language }}
+        # There is deliberately no `config-file:` here. A previous revision
+        # pointed one at a `query-filters` block that tried to exclude
+        # go/disabled-certificate-check for pkg/agent/proxy/proxy.go. That
+        # never suppressed anything: query-filters match query METADATA only
+        # (id, name, kind, problem.severity, security-severity, precision,
+        # tags), so the `paths` key was silently ignored and the alerts
+        # stayed open through every green run. Path-scoping a rule is not
+        # available for Go either — top-level `paths`/`paths-ignore` is
+        # restricted to interpreted languages and to compiled languages
+        # analysed with `build-mode: none`, and this job uses autobuild.
+        # The remaining InsecureSkipVerify sites on the record-mode upstream
+        # dial are a deliberate default (a recording proxy must never be
+        # stricter than the app it records; upstream verification is opt-in
+        # via record.upstreamTls.verify), are documented inline, and are
+        # dismissed per alert in the code scanning UI. Do not re-add a
+        # filter here — there is no form of it that works.
         # If you wish to specify custom queries, you can do so here or in a config file.
         # By default, queries listed here will override any specified in a config file.
         # Prefix the list here with "+" to use these queries and those in the config file.
@@ -53,7 +77,7 @@ jobs:
     # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
     # If this step fails, then you should remove it and run the build manually (see below)
     - name: Autobuild
-      uses: github/codeql-action/autobuild@v2
+      uses: github/codeql-action/autobuild@v3
 
     # ℹ️ Command-line programs to run using the OS shell.
     # 📚 https://git.io/JvXDl
@@ -67,7 +91,7 @@ jobs:
     #   make release
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v2
+      uses: github/codeql-action/analyze@v3
 
     - name: Create a folder for security reports
       run: mkdir -p reports

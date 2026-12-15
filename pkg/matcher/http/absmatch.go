@@ -2,11 +2,14 @@ package http
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 
-	"go.keploy.io/server/v2/pkg"
-	matcher "go.keploy.io/server/v2/pkg/matcher"
-	"go.keploy.io/server/v2/pkg/models"
+	"go.keploy.io/server/v3/pkg"
+	matcher "go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -16,7 +19,10 @@ import (
 // Returns: bool, *models.AbsResult
 func AbsMatch(tcs1, tcs2 *models.TestCase, noiseConfig map[string]map[string][]string, ignoreOrdering bool, logger *zap.Logger) (bool, bool, bool, *models.AbsResult) {
 	if tcs1 == nil || tcs2 == nil {
-		logger.Error("test case is nil", zap.Any("tcs1", tcs1), zap.Any("tcs2", tcs2))
+		// Which is nil, never the other test case: it holds the recorded
+		// headers and bodies, credentials among them. So below: the lines
+		// name what differs and its size, never a value.
+		logger.Error("test case is nil", zap.Bool("tcs1_nil", tcs1 == nil), zap.Bool("tcs2_nil", tcs2 == nil))
 		return false, false, false, nil
 	}
 
@@ -44,14 +50,14 @@ func AbsMatch(tcs1, tcs2 *models.TestCase, noiseConfig map[string]map[string][]s
 	//compare kind
 	if tcs1.Kind != tcs2.Kind {
 		kindResult.Normal = false
-		logger.Info("test case kind is not equal", zap.Any("tcs1Kind", tcs1.Kind), zap.Any("tcs2Kind", tcs2.Kind))
+		logger.Info("test case kind is not equal", zap.String("tcs1Kind", string(tcs1.Kind)), zap.String("tcs2Kind", string(tcs2.Kind)))
 		pass = false
 	}
 
 	//compare name (just for debugging)
 	if tcs1.Name != tcs2.Name {
 		nameResult.Normal = false
-		logger.Debug("test case name is not equal", zap.Any("tcs1Name", tcs1.Name), zap.Any("tcs2Name", tcs2.Name))
+		logger.Debug("test case name is not equal", zap.String("tcs1Name", tcs1.Name), zap.String("tcs2Name", tcs2.Name))
 	}
 
 	//compare curl
@@ -65,14 +71,14 @@ func AbsMatch(tcs1, tcs2 *models.TestCase, noiseConfig map[string]map[string][]s
 	//compare http req
 	reqPass, reqCompare := CompareHTTPReq(tcs1, tcs2, noiseConfig, ignoreOrdering, logger)
 	if !reqPass {
-		logger.Info("test case http req is not equal", zap.Any("tcs1HttpReq", tcs1.HTTPReq), zap.Any("tcs2HttpReq", tcs2.HTTPReq))
+		logger.Info("test case http req is not equal", zap.String("tcs1Name", tcs1.Name), zap.String("tcs2Name", tcs2.Name), zap.Any("tcs1HttpReq", utils.URLLogMeta(string(tcs1.HTTPReq.Method), tcs1.HTTPReq.URL)), zap.Any("tcs2HttpReq", utils.URLLogMeta(string(tcs2.HTTPReq.Method), tcs2.HTTPReq.URL)))
 		pass = false
 	}
 
 	//compare http resp
 	respPass, respCompare := CompareHTTPResp(tcs1, tcs2, noiseConfig, ignoreOrdering, logger)
 	if !respPass {
-		logger.Info("test case http resp is not equal", zap.Any("tcs1HttpResp", tcs1.HTTPResp), zap.Any("tcs2HttpResp", tcs2.HTTPResp))
+		logger.Info("test case http resp is not equal", zap.Int("tcs1HttpRespStatusCode", tcs1.HTTPResp.StatusCode), zap.Int("tcs2HttpRespStatusCode", tcs2.HTTPResp.StatusCode))
 		pass = false
 	}
 
@@ -121,25 +127,25 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 
 	if tcs1.HTTPReq.Method != tcs2.HTTPReq.Method {
 		reqCompare.MethodResult.Normal = false
-		logger.Debug("test case http req method is not equal", zap.Any("tcs1HttpReqMethod", tcs1.HTTPReq.Method), zap.Any("tcs2HttpReqMethod", tcs2.HTTPReq.Method))
+		logger.Debug("test case http req method is not equal", zap.String("tcs1HttpReqMethod", string(tcs1.HTTPReq.Method)), zap.String("tcs2HttpReqMethod", string(tcs2.HTTPReq.Method)))
 		pass = false
 	}
 
 	if tcs1.HTTPReq.URL != tcs2.HTTPReq.URL {
 		reqCompare.URLResult.Normal = false
-		logger.Debug("test case http req url is not equal", zap.Any("tcs1HttpReqURL", tcs1.HTTPReq.URL), zap.Any("tcs2HttpReqURL", tcs2.HTTPReq.URL))
+		logger.Debug("test case http req url is not equal", zap.String("tcs1Name", tcs1.Name), zap.String("tcs2Name", tcs2.Name), zap.Any("tcs1HttpReqURL", utils.URLLogMeta(string(tcs1.HTTPReq.Method), tcs1.HTTPReq.URL)), zap.Any("tcs2HttpReqURL", utils.URLLogMeta(string(tcs2.HTTPReq.Method), tcs2.HTTPReq.URL)))
 		pass = false
 	}
 
 	if tcs1.HTTPReq.ProtoMajor != tcs2.HTTPReq.ProtoMajor {
 		reqCompare.ProtoMajor.Normal = false
-		logger.Debug("test case http req proto major is not equal", zap.Any("tcs1HttpReqProtoMajor", tcs1.HTTPReq.ProtoMajor), zap.Any("tcs2HttpReqProtoMajor", tcs2.HTTPReq.ProtoMajor))
+		logger.Debug("test case http req proto major is not equal", zap.Int("tcs1HttpReqProtoMajor", tcs1.HTTPReq.ProtoMajor), zap.Int("tcs2HttpReqProtoMajor", tcs2.HTTPReq.ProtoMajor))
 		pass = false
 	}
 
 	if tcs1.HTTPReq.ProtoMinor != tcs2.HTTPReq.ProtoMinor {
 		reqCompare.ProtoMinor.Normal = false
-		logger.Debug("test case http req proto minor is not equal", zap.Any("tcs1HttpReqProtoMinor", tcs1.HTTPReq.ProtoMinor), zap.Any("tcs2HttpReqProtoMinor", tcs2.HTTPReq.ProtoMinor))
+		logger.Debug("test case http req proto minor is not equal", zap.Int("tcs1HttpReqProtoMinor", tcs1.HTTPReq.ProtoMinor), zap.Int("tcs2HttpReqProtoMinor", tcs2.HTTPReq.ProtoMinor))
 		pass = false
 	}
 
@@ -149,11 +155,11 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 	if len(urlParams1) == len(urlParams2) {
 		ok := CompareURLParams(urlParams1, urlParams2, &reqCompare.URLParamsResult)
 		if !ok {
-			logger.Debug("test case http req url params are not equal", zap.Any("tcs1HttpReqURLParams", tcs1.HTTPReq.URLParams), zap.Any("tcs2HttpReqURLParams", tcs2.HTTPReq.URLParams))
+			logger.Debug("test case http req url params are not equal", zap.Strings("tcs1HttpReqURLParams", models.FieldShapes(slices.Sorted(maps.Keys(tcs1.HTTPReq.URLParams)))), zap.Strings("tcs2HttpReqURLParams", models.FieldShapes(slices.Sorted(maps.Keys(tcs2.HTTPReq.URLParams)))))
 			pass = false
 		}
 	} else {
-		logger.Debug("test case http req url params are not equal", zap.Any("tcs1HttpReqURLParams", tcs1.HTTPReq.URLParams), zap.Any("tcs2HttpReqURLParams", tcs2.HTTPReq.URLParams))
+		logger.Debug("test case http req url params are not equal", zap.Strings("tcs1HttpReqURLParams", models.FieldShapes(slices.Sorted(maps.Keys(tcs1.HTTPReq.URLParams)))), zap.Strings("tcs2HttpReqURLParams", models.FieldShapes(slices.Sorted(maps.Keys(tcs2.HTTPReq.URLParams)))))
 		pass = false
 	}
 
@@ -166,7 +172,7 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 	// compare http req headers
 	ok := matcher.CompareHeaders(pkg.ToHTTPHeader(tcs1.HTTPReq.Header), pkg.ToHTTPHeader(tcs2.HTTPReq.Header), &reqCompare.HeaderResult, reqHeaderNoise)
 	if !ok {
-		logger.Debug("test case http req headers are not equal", zap.Any("tcs1HttpReqHeaders", tcs1.HTTPReq.Header), zap.Any("tcs2HttpReqHeaders", tcs2.HTTPReq.Header))
+		logger.Debug("test case http req headers are not equal", zap.Strings("tcs1HttpReqHeaders", slices.Sorted(maps.Keys(tcs1.HTTPReq.Header))), zap.Strings("tcs2HttpReqHeaders", slices.Sorted(maps.Keys(tcs2.HTTPReq.Header))))
 		pass = false
 	}
 
@@ -184,7 +190,7 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 	}
 
 	if bodyType1 != bodyType2 {
-		logger.Debug("test case http req body type is not equal", zap.Any("tcs1HttpReqBodyType", bodyType1), zap.Any("tcs2HttpReqBodyType", bodyType2))
+		logger.Debug("test case http req body type is not equal", zap.String("tcs1HttpReqBodyType", string(bodyType1)), zap.String("tcs2HttpReqBodyType", string(bodyType2)))
 		pass = false
 		reqCompare.BodyResult.Normal = false
 		return pass, reqCompare
@@ -194,7 +200,7 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 	// stores the json body after removing the noise
 	cleanExp, cleanAct := tcs1.HTTPReq.Body, tcs2.HTTPReq.Body
 	var jsonComparisonResult matcher.JSONComparisonResult
-	if !matcher.Contains(matcher.MapToArray(reqBodyNoise), "body") && bodyType1 == models.JSON {
+	if bodyType1 == models.JSON {
 		//validate the stored json
 		validatedJSON, err := matcher.ValidateAndMarshalJSON(logger, &cleanExp, &cleanAct)
 		if err != nil {
@@ -203,7 +209,7 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 			return false, reqCompare
 		}
 		if validatedJSON.IsIdentical() {
-			jsonComparisonResult, err = matcher.JSONDiffWithNoiseControl(validatedJSON, reqBodyNoise, ignoreOrdering)
+			jsonComparisonResult, err = matcher.JSONDiffWithNoiseControl(validatedJSON, reqBodyNoise, ignoreOrdering, logger)
 			exact := jsonComparisonResult.IsExact()
 			if err != nil {
 				logger.Error("failed to compare json", zap.Error(err))
@@ -221,10 +227,9 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 		}
 
 		// debug log for cleanExp and cleanAct
-		logger.Debug("cleanExp", zap.Any("", cleanExp))
-		logger.Debug("cleanAct", zap.Any("", cleanAct))
+		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
 	} else {
-		if !matcher.Contains(matcher.MapToArray(reqBodyNoise), "body") && tcs1.HTTPReq.Body != tcs2.HTTPReq.Body {
+		if tcs1.HTTPReq.Body != tcs2.HTTPReq.Body {
 			pass = false
 			bodyRes = false
 		}
@@ -240,6 +245,54 @@ func CompareHTTPReq(tcs1, tcs2 *models.TestCase, _ models.GlobalNoise, ignoreOrd
 // CompareHTTPResp compares two http responses and returns a boolean value indicating whether they are equal or not.
 func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise, ignoreOrdering bool, logger *zap.Logger) (bool, models.RespCompare) {
 	pass := true
+
+	// If either response body was skipped during recording (>1MB), compute body size comparison
+	// and clear both bodies so the normal comparison runs (empty vs empty).
+	var bodySizeResult models.IntResult
+	if tcs1.HTTPResp.BodySkipped || tcs2.HTTPResp.BodySkipped {
+		// Use BodySize from whichever was skipped; for the non-skipped one, use actual body length
+		expectedSize := tcs1.HTTPResp.BodySize
+		if !tcs1.HTTPResp.BodySkipped {
+			expectedSize = int64(len(tcs1.HTTPResp.Body))
+		}
+		actualSize := tcs2.HTTPResp.BodySize
+		if !tcs2.HTTPResp.BodySkipped {
+			actualSize = int64(len(tcs2.HTTPResp.Body))
+		}
+
+		logger.Info("response body was greater than 1MB during recording, comparing body size",
+			zap.String("tcs1", tcs1.Name),
+			zap.String("tcs2", tcs2.Name),
+			zap.Int64("expected_size", expectedSize),
+			zap.Int64("actual_size", actualSize))
+
+		// Log bodies as debug before clearing
+		if !tcs1.HTTPResp.BodySkipped {
+			logger.Debug("tcs1 response body (other side was skipped)",
+				zap.String("testcase", tcs1.Name),
+				zap.Int("body_bytes", len(tcs1.HTTPResp.Body)))
+		}
+		if !tcs2.HTTPResp.BodySkipped {
+			logger.Debug("tcs2 response body (other side was skipped)",
+				zap.String("testcase", tcs2.Name),
+				zap.Int("body_bytes", len(tcs2.HTTPResp.Body)))
+		}
+
+		bodySizeResult = models.IntResult{
+			Normal:   expectedSize == actualSize,
+			Expected: int(expectedSize),
+			Actual:   int(actualSize),
+		}
+
+		if !bodySizeResult.Normal {
+			pass = false
+		}
+
+		// Clear both bodies so body comparison below runs as empty vs empty
+		tcs1.HTTPResp.Body = ""
+		tcs2.HTTPResp.Body = ""
+	}
+
 	//compare http resp
 	respCompare := models.RespCompare{
 		StatusCode: models.IntResult{
@@ -253,11 +306,12 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 			Expected: tcs1.HTTPResp.Body,
 			Actual:   tcs2.HTTPResp.Body,
 		},
+		BodySizeResult: bodySizeResult,
 	}
 
 	if tcs1.HTTPResp.StatusCode != tcs2.HTTPResp.StatusCode {
 		respCompare.StatusCode.Normal = false
-		logger.Debug("test case http resp status code is not equal", zap.Any("tcs1HttpRespStatusCode", tcs1.HTTPResp.StatusCode), zap.Any("tcs2HttpRespStatusCode", tcs2.HTTPResp.StatusCode))
+		logger.Debug("test case http resp status code is not equal", zap.Int("tcs1HttpRespStatusCode", tcs1.HTTPResp.StatusCode), zap.Int("tcs2HttpRespStatusCode", tcs2.HTTPResp.StatusCode))
 		pass = false
 	}
 
@@ -275,32 +329,24 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 
 	noise := noise1
 
+	// Copy before merging: noiseConfig is the caller's long-lived global map.
 	var (
-		bodyNoise   = noiseConfig["body"]
-		headerNoise = noiseConfig["header"]
+		bodyNoise   = matcher.CloneNoiseMap(noiseConfig["body"])
+		headerNoise = matcher.CloneNoiseMap(noiseConfig["header"])
 	)
 
-	if bodyNoise == nil {
-		bodyNoise = map[string][]string{}
+	tcBodyNoise, tcHeaderNoise, skipBody := matcher.SplitNoise(noise, logger)
+	for field, regexArr := range tcBodyNoise {
+		bodyNoise[field] = regexArr
 	}
-	if headerNoise == nil {
-		headerNoise = map[string][]string{}
-	}
-
-	for field, regexArr := range noise {
-		a := strings.Split(field, ".")
-		if len(a) > 1 && a[0] == "body" {
-			x := strings.Join(a[1:], ".")
-			bodyNoise[strings.ToLower(x)] = regexArr
-		} else if a[0] == "header" {
-			headerNoise[strings.ToLower(a[len(a)-1])] = regexArr
-		}
+	for field, regexArr := range tcHeaderNoise {
+		headerNoise[field] = regexArr
 	}
 
 	// compare http resp headers
 	ok = matcher.CompareHeaders(pkg.ToHTTPHeader(tcs1.HTTPResp.Header), pkg.ToHTTPHeader(tcs2.HTTPResp.Header), &respCompare.HeadersResult, headerNoise)
 	if !ok {
-		logger.Debug("test case http resp headers are not equal", zap.Any("tcs1HttpRespHeaders", tcs1.HTTPResp.Header), zap.Any("tcs2HttpRespHeaders", tcs2.HTTPResp.Header))
+		logger.Debug("test case http resp headers are not equal", zap.Strings("tcs1HttpRespHeaders", slices.Sorted(maps.Keys(tcs1.HTTPResp.Header))), zap.Strings("tcs2HttpRespHeaders", slices.Sorted(maps.Keys(tcs2.HTTPResp.Header))))
 		pass = false
 	}
 
@@ -316,7 +362,7 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 	}
 
 	if bodyType1 != bodyType2 {
-		logger.Debug("test case http resp body type is not equal", zap.Any("tcs1HttpRespBodyType", bodyType1), zap.Any("tcs2HttpRespBodyType", bodyType2))
+		logger.Debug("test case http resp body type is not equal", zap.String("tcs1HttpRespBodyType", string(bodyType1)), zap.String("tcs2HttpRespBodyType", string(bodyType2)))
 		pass = false
 		respCompare.BodyResult.Normal = false
 		return pass, respCompare
@@ -327,7 +373,7 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 	// stores the json body after removing the noise
 	cleanExp, cleanAct := tcs1.HTTPResp.Body, tcs2.HTTPResp.Body
 	var jsonComparisonResult matcher.JSONComparisonResult
-	if !matcher.Contains(matcher.MapToArray(noise), "body") && bodyType1 == models.JSON {
+	if !skipBody && bodyType1 == models.JSON {
 		//validate the stored json
 		validatedJSON, err := matcher.ValidateAndMarshalJSON(logger, &cleanExp, &cleanAct)
 		if err != nil {
@@ -336,7 +382,7 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 			return false, respCompare
 		}
 		if validatedJSON.IsIdentical() {
-			jsonComparisonResult, err = matcher.JSONDiffWithNoiseControl(validatedJSON, bodyNoise, ignoreOrdering)
+			jsonComparisonResult, err = matcher.JSONDiffWithNoiseControl(validatedJSON, bodyNoise, ignoreOrdering, logger)
 			exact := jsonComparisonResult.IsExact()
 			if err != nil {
 				logger.Error("failed to compare json", zap.Error(err))
@@ -353,10 +399,9 @@ func CompareHTTPResp(tcs1, tcs2 *models.TestCase, noiseConfig models.GlobalNoise
 		}
 
 		// debug log for cleanExp and cleanAct
-		logger.Debug("cleanExp", zap.Any("", cleanExp))
-		logger.Debug("cleanAct", zap.Any("", cleanAct))
+		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
 	} else {
-		if !matcher.Contains(matcher.MapToArray(noise), "body") && tcs1.HTTPResp.Body != tcs2.HTTPResp.Body {
+		if !skipBody && tcs1.HTTPResp.Body != tcs2.HTTPResp.Body {
 			pass = false
 			bodyRes = false
 		}
@@ -444,7 +489,7 @@ func CompareCurl(curl1, curl2 string, logger *zap.Logger) bool {
 	hres := []models.HeaderResult{}
 	ok := matcher.CompareHeaders(pkg.ToHTTPHeader(headers1), pkg.ToHTTPHeader(headers2), &hres, curlHeaderNoise)
 	if !ok {
-		logger.Debug("test case curl headers are not equal", zap.Any("curlHeaderResult", hres))
+		logger.Debug("test case curl headers are not equal", zap.Strings("differing", differingHeaders(hres)))
 		return false
 	}
 	return true
@@ -469,4 +514,16 @@ func parseCurlString(curlString string) (method, url string, headers map[string]
 		}
 	}
 	return
+}
+
+// differingHeaders are the names of the headers hres found different, never
+// their values: a header holds a session's cookie, a token.
+func differingHeaders(hres []models.HeaderResult) []string {
+	var out []string
+	for _, h := range hres {
+		if !h.Normal {
+			out = append(out, h.Expected.Key)
+		}
+	}
+	return out
 }

@@ -2,73 +2,1618 @@ name: Prepare Binary and Run Workflows
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  # One group per PR / branch spanning all three platform legs. A new
+  # push cancels in-progress Linux, macOS, and Windows jobs together,
+  # which means a concurrency-cancel also aborts `cleanup_windows` /
+  # `clean_up_docker_macos` mid-run and can leak the run's
+  # workflow-lock file or long-running containers on self-hosted
+  # runners. The subsequent push schedules fresh cleanup jobs with
+  # their own `if: always()`, so state converges within one extra
+  # push. Splitting into per-OS sub-groups would avoid the
+  # blast-radius, but self-hosted queueing already serialises the
+  # macOS / Windows runners in practice; keeping one group keeps the
+  # workflow simple.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  KEPLOY_INTERNAL: "1"
+  # Must match the default $IsoRoot in setup-git-isolation.ps1 / cleanup-git-isolation.ps1
+  _ISO_ROOT: .git-isolation
+  # Central ref for the keploy/integrations commit every build leg in
+  # this workflow checks out. Keeping it in one place means the 4
+  # Add-Private-Parsers steps below (linux/amd64, linux/arm64,
+  # darwin/arm64, windows/amd64) cannot drift apart when the ref is
+  # bumped. Prefer the repo-level `vars.INTEGRATION_REF` when set (so
+  # operators can override without editing this file), falling back to
+  # `main`. Kept in sync with release.yml + golangci-lint.yml so all
+  # three workflows track the same integrations ref. Pin to a specific
+  # SHA via the repo var if a feat branch needs to carry a cross-repo
+  # change.
+  INTEGRATION_REF: ${{ vars.INTEGRATION_REF || 'main' }}
+  # Every run under the proven switch (KEPLOY_PROVEN=1) runs the agent's exact
+  # view in verify mode (see mock_linux.yml); runs without the switch are
+  # unchanged. Called workflows set it themselves: they do not inherit this.
+  KEPLOY_EXACT_VIEW_VERIFY: '1'
+
 jobs:
+  # -------------------------------------------------------------------
+  # Binary builds
+  # -------------------------------------------------------------------
+
   build-and-upload:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    # Linux amd64 binaries (race + non-race). `build` = race,
+    # consumed by most linux docker tests via download-binary.
+    # `build-no-race` = non-race, consumed by the linux/amd64
+    # docker image (race runtime's memory baseline trips
+    # go-memory-load's threshold; race coverage is preserved in the
+    # native-linux test path that uses `build`).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Keploy (PR)
-        run: go build -race -tags=viper_bind_struct -o keploy
+      - name: Add Private Parsers
+        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
+      - name: Build Keploy (non-race)
+        # CGO_ENABLED=1 explicit so the pg_query_go (libpg_query) cgo
+        # link succeeds. ubuntu-latest ships gcc out-of-the-box; on
+        # native linux Go already defaults CGO_ENABLED to 1, but we
+        # pin it so a cross-compile slipping in here fails loud
+        # instead of silently producing a non-cgo binary that
+        # panics on first pg_query.Parse call.
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p out/build-no-race
+          go build -tags=viper_bind_struct -o out/build-no-race/keploy
       - uses: actions/upload-artifact@v4
-        with: { name: build, path: keploy }
+        with:
+          name: build-no-race
+          path: out/build-no-race/keploy
+
+      - name: Build Keploy (race)
+        env:
+          CGO_ENABLED: "1"   # race requires cgo; on ubuntu-latest it's fine
+        run: |
+          mkdir -p out/build
+          go build -race -tags=viper_bind_struct -o out/build/keploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: out/build/keploy
+
+  build-linux-arm64:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    # Non-race native arm64 linux build — consumed only by the
+    # linux/arm64 docker image (which the macOS self-hosted runner
+    # loads). Native build avoids qemu emulation on amd64 runners.
+    #
+    # We deliberately drop -race for docker images: the race
+    # runtime roughly doubles binary size and inflates baseline
+    # memory (enough to trip go-memory-load's 250 MiB in-container
+    # threshold), and any genuine data-race should be caught by
+    # the native linux job's race-enabled `build` artifact —
+    # docker-replay coverage is about integration semantics, not
+    # race detection. This mirrors the effective historic
+    # behaviour where update-docker.sh's add_race_flag regex
+    # silently failed to match, so the previous linux docker image
+    # was also non-race despite the CI script's intent.
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add Private Parsers
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
+      - name: Build Keploy (non-race, linux/arm64)
+        # CGO_ENABLED=1 explicit — see the build-and-upload job
+        # comment. ubuntu-24.04-arm ships gcc; the aarch64 default
+        # CGO_ENABLED matches the amd64 one.
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p out/build-no-race-linux-arm64
+          go build -tags=viper_bind_struct -o out/build-no-race-linux-arm64/keploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-no-race-linux-arm64
+          path: out/build-no-race-linux-arm64/keploy
+
+  build-darwin-arm64:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    # darwin/arm64 binary for the macOS self-hosted native tests.
+    #
+    # Session P: moved from ubuntu-latest (linux→darwin/arm64
+    # cross-compile, CGO_ENABLED=0) to macos-latest (native arm64
+    # build, CGO_ENABLED=1). pg_query_go links libpg_query via cgo
+    # and a linux runner cannot cross-compile darwin cgo without an
+    # osxcross toolchain, which is heavy to maintain for a single
+    # build leg. macos-latest is already arm64 on the GitHub-hosted
+    # fleet so the build is native (no cross-compile).
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add Private Parsers
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
+      - name: Build Keploy (darwin/arm64)
+        # Native arm64 build — macos-latest GHA runners are
+        # Apple-silicon as of 2024. GOOS/GOARCH left unset so the
+        # build uses the host arch (darwin/arm64); CGO_ENABLED
+        # defaults to 1 on native builds.
+        run: |
+          go build -tags=viper_bind_struct -ldflags="-X main.version=${{ github.sha }}" -o keploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-darwin
+          path: keploy
+
+  build-windows-amd64:
+    # Native windows/amd64 cgo build on self-hosted runner.
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: [self-hosted, Windows, X64]
+    outputs:
+      # keploy.exe's SHA-256, as kept on this machine: what the Windows lanes
+      # take it from the machine cache by. Empty when the put failed.
+      keploy_exe_sha256: ${{ steps.keep_windows_binary.outputs.sha256 }}
+    # Bound wall-clock so a hung build cannot sit on a self-hosted Windows
+    # runner for 6h. Healthy runs are ~5 min; 30 gives 6x headroom.
+    timeout-minutes: 30
+    steps:
+      # Bootstrap a consistent shell environment on every self-hosted
+      # Windows runner. Some runners in the fleet ship without pwsh
+      # (PowerShell Core) or with a Restricted ExecutionPolicy that
+      # blocks subsequent step scripts from running. This step makes
+      # every downstream `shell: powershell` and `shell: pwsh`
+      # invocation succeed regardless of which runner the scheduler
+      # picks. Run it unconditionally with explicit -ExecutionPolicy
+      # Bypass so it itself is not subject to the restriction it
+      # repairs.
+      - name: Bootstrap PowerShell environment
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        run: |
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          # CurrentUser scope persists across subsequent GitHub Actions
+          # steps (each is a fresh powershell invocation, so Process scope
+          # would not carry over). Bypass here is scoped to the runner
+          # user account, not the machine.
+          try { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Bypass -Force } catch { Write-Host "::warning::CurrentUser scope write failed: $_" }
+          if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+            Write-Host "pwsh not found; repairing runner (one-shot per-runner install)."
+            # Try choco first (fastest when present), then fall back to
+            # a portable ZIP download from the official PowerShell
+            # GitHub release so runners without choco are still
+            # repaired. 7.4.6 is the current LTS at time of writing;
+            # pinned to a known-good version so behaviour is
+            # reproducible.
+            $pwshVersion = "7.4.6"
+            $pwshBase = Join-Path $env:USERPROFILE ".pwsh-portable"
+            $pwshBin = Join-Path $pwshBase ("PowerShell-" + $pwshVersion + "-win-x64")
+            $pwshExe = Join-Path $pwshBin "pwsh.exe"
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              try {
+                & choco install pwsh -y --no-progress
+                $env:Path = "$env:ProgramFiles\PowerShell\7;" + $env:Path
+                "$env:ProgramFiles\PowerShell\7" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } catch {
+                Write-Host "::warning::choco install failed: $_. Falling back to portable ZIP."
+              }
+            }
+            if (-not (Get-Command pwsh -ErrorAction SilentlyContinue) -and -not (Test-Path $pwshExe)) {
+              New-Item -Path $pwshBase -ItemType Directory -Force | Out-Null
+              $zipUrl = "https://github.com/PowerShell/PowerShell/releases/download/v$pwshVersion/PowerShell-$pwshVersion-win-x64.zip"
+              $zipPath = Join-Path $pwshBase ("pwsh-" + $pwshVersion + ".zip")
+              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+              Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+              Expand-Archive -Path $zipPath -DestinationPath $pwshBin -Force
+              Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $pwshExe) {
+              $env:Path = "$pwshBin;" + $env:Path
+              $pwshBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Installed portable pwsh at $pwshExe"
+            }
+            if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+              Write-Host "::warning::pwsh still unavailable after install attempts. Runner needs manual repair."
+            }
+          } else {
+            Write-Host "pwsh already available: $((Get-Command pwsh).Source)"
+          }
+
+      - name: Free runner disk space
+        # Use Windows PowerShell 5.1 (always preinstalled) instead of
+        # pwsh. The new win-runner-[1-4] pool doesn't ship
+        # PowerShell 7 - job 71974521109 failed at the first pwsh
+        # step with 'pwsh: command not found'. Every cmdlet used
+        # below (Get-PSDrive, Get-ChildItem, Where-Object, etc.) is
+        # PS5.1-compatible.
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # The shared self-hosted Windows runners have hit "not
+          # enough space on the disk" mid-build (go build writes
+          # importcfg into SystemTemp and gets ENOSPC). Tiered
+          # cleanup: fast-path on healthy disk (>=4 GB free), light
+          # sweep (stale go-build temp + other runners' _diag /
+          # _temp + other-repo _work >7d), heavy sweep (user %TEMP%
+          # + Windows Update download cache), then last-resort go
+          # module/cache purge. Hard-fail under 2 GB so subsequent
+          # CGO builds don't die confused.
+          $targetFree = 4GB
+          $beforeC = (Get-PSDrive C).Free
+          Write-Host ("Free on C: before cleanup: {0:N0} bytes" -f $beforeC)
+          if ($beforeC -ge $targetFree) {
+            Write-Host ("Already have {0:N0} bytes free (>= {1:N0}); skipping cleanup" -f $beforeC, $targetFree)
+            exit 0
+          }
+
+          # 1. Stale go-build intermediate directories under SystemTemp.
+          foreach ($base in @("C:\WINDOWS\SystemTemp", "C:\Windows\Temp")) {
+            if (Test-Path $base) {
+              Get-ChildItem -Path $base -Directory -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like 'go-build*' } |
+                ForEach-Object {
+                  Write-Host "Removing $($_.FullName)"
+                  Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+          }
+
+          # 2. Other runners' _diag/_temp + stale other-repo _work checkouts (>7 days).
+          $runnersRoot = "C:\actions-runners"
+          if (Test-Path $runnersRoot) {
+            foreach ($rel in @("_diag", "_temp")) {
+              Get-ChildItem -Path $runnersRoot -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                $p = Join-Path $_.FullName $rel
+                if (Test-Path $p) {
+                  Write-Host "Purging $p (entries older than 1 day)"
+                  Get-ChildItem -Path $p -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                }
+              }
+            }
+            $thisRepoDir = $env:GITHUB_REPOSITORY.Split('/')[-1]
+            Get-ChildItem -Path $runnersRoot -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+              $work = Join-Path $_.FullName "_work"
+              if (Test-Path $work) {
+                Get-ChildItem -Path $work -Directory -Force -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -ne $thisRepoDir -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+                  ForEach-Object {
+                    Write-Host "Removing stale work dir $($_.FullName)"
+                    Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                  }
+              }
+            }
+          }
+
+          if ((Get-PSDrive C).Free -lt $targetFree) {
+            $userTemp = $env:TEMP
+            if ($userTemp -and (Test-Path $userTemp)) {
+              Write-Host "Sweeping $userTemp"
+              Get-ChildItem -Path $userTemp -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $sd = "C:\Windows\SoftwareDistribution\Download"
+            if (Test-Path $sd) {
+              Write-Host "Sweeping $sd"
+              Get-ChildItem -Path $sd -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          if ((Get-PSDrive C).Free -lt $targetFree) {
+            foreach ($cache in @("$env:USERPROFILE\go\pkg\mod", "$env:LOCALAPPDATA\go-build")) {
+              if (Test-Path $cache) {
+                Write-Host "Removing $cache"
+                Remove-Item -Path $cache -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          $afterC = (Get-PSDrive C).Free
+          Write-Host ("Free on C: after cleanup:  {0:N0} bytes (freed {1:N0})" -f $afterC, ($afterC - $beforeC))
+          if ($afterC -lt 2GB) {
+            Write-Error "Free on C: is under 2 GB after cleanup - not enough headroom for a CGO Windows build. The self-hosted runner operator should expand the C: volume; this job will fail during go build otherwise."
+            exit 1
+          }
+
+      - name: Create workflow start lock
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        run: |
+          $lockDir = Join-Path $env:USERPROFILE '.github-workflow-locks'
+          New-Item -Path $lockDir -ItemType Directory -Force | Out-Null
+          $timestamp = (Get-Date -UFormat %s)
+          $lockPath = Join-Path $lockDir "prepare-windows-workflow-$($env:GITHUB_RUN_ID).lock"
+          # Repository first: cleanup-windows.ps1 asks the Actions API whether
+          # this run is over, since this run's cleanup_windows (the only step
+          # that deletes the lock) is skipped when the run is cancelled.
+          Set-Content -Path $lockPath -Value "$env:GITHUB_REPOSITORY started-$timestamp"
+          Write-Host "Created workflow start lock: $lockPath"
+
+      # Inline because this runs BEFORE checkout (workspace may not exist).
+      # Logic mirrors .github/scripts/windows/setup-git-isolation.ps1.
+      - name: Setup per-job git isolation
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isoName = $env:GIT_ISOLATION_ID
+          if ([string]::IsNullOrWhiteSpace($isoName)) {
+            $isoName = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$([guid]::NewGuid().ToString('N'))"
+            $isoName = $isoName -replace '[^A-Za-z0-9._-]', '_'
+          }
+          $isoDir = Join-Path (Join-Path $env:USERPROFILE "${{ env._ISO_ROOT }}") $isoName
+          New-Item -Path $isoDir -ItemType Directory -Force | Out-Null
+
+          # Seed per-job gitconfig from the global one (if it exists)
+          $gitConfig = Join-Path $isoDir 'gitconfig'
+          $globalCfg = Join-Path $env:USERPROFILE '.gitconfig'
+          if (Test-Path $globalCfg) { Copy-Item $globalCfg $gitConfig -Force } else { New-Item -Path $gitConfig -ItemType File -Force | Out-Null }
+
+          # Remove inherited SSH redirect settings so the initial
+          # actions/checkout always uses HTTPS (before ssh-agent is loaded).
+          $staleKeys = @(
+              'url."git@github.com:".insteadOf',
+              'url."ssh://git@github.com/".insteadOf',
+              'core.sshCommand'
+          )
+          $savedPref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($key in $staleKeys) {
+              git config --file $gitConfig --unset-all $key 2>$null
+          }
+          $PSNativeCommandUseErrorActionPreference = $savedPref
+
+          Set-Content -Path (Join-Path $isoDir '.active') -Value (Get-Date -UFormat '%s')
+
+          git config --file $gitConfig core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config core.autocrlf failed (exit $LASTEXITCODE)" }
+          git config --file $gitConfig core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw "git config core.eol failed (exit $LASTEXITCODE)" }
+
+          # Per-job SSH known_hosts: GitHub's published host keys, never
+          # fetched at run time (a run-time ssh-keyscan fails the job when
+          # the runner's DNS blips, and trusts whatever answers on port 22).
+          # This step runs before the checkout, so it carries a copy of the
+          # key lines of .github/ssh/github_known_hosts, which cites their
+          # source; github-host-keys.tests.sh fails if the two differ.
+          $knownHosts = Join-Path $isoDir 'known_hosts'
+          $hostKeys = @(
+              'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl',
+              'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=',
+              'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk='
+          )
+          $hostKeys | Out-File -FilePath $knownHosts -Encoding ascii
+
+          "GIT_CONFIG_GLOBAL=$gitConfig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GIT_ISOLATION_ID=$isoName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GIT_SSH_COMMAND=ssh -o UserKnownHostsFile=`"$knownHosts`" -o GlobalKnownHostsFile=NUL -o StrictHostKeyChecking=yes" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          Write-Host "Git isolation setup complete for $isoName"
+          Write-Host "  GIT_CONFIG_GLOBAL = $gitConfig"
+
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      # Clears what an interrupted run of THIS runner left behind, before
+      # checkout: its keploy processes, the WinDivert driver when no other
+      # keploy uses it, and a workspace without a .git. It runs before the
+      # checkout, so its text is .github/scripts/windows/recover-runner-state.ps1
+      # verbatim; reap-keploy-containers.tests.ps1 fails if the two differ.
+      - name: Recover stale runner state
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          # "Recover stale runner state": the step before actions/checkout in every job
+          # on the self-hosted Windows runners. It runs before the checkout, so it cannot
+          # call a script from the repository: each such step's run: block is this
+          # file's text, and reap-keploy-containers.tests.ps1 fails if one differs.
+          #
+          # win-runner-1..4 run on ONE machine, so this acts only on what THIS job's
+          # runner left behind. It used to stop every process named keploy and the
+          # WinDivert driver unconditionally, which kills a sibling job's keploy
+          # mid-run and pulls the driver from under the one capturing through it.
+          $ErrorActionPreference = 'Continue'
+          try {
+            $ws = $env:GITHUB_WORKSPACE
+            # Each runner has a workspace of its own, so a process's executable path
+            # tells whose it is. The trailing separator keeps ...\keploy from matching a
+            # sibling ...\keploy2.
+            $wsPrefix = $null
+            if ($ws) { $wsPrefix = $ws.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar }
+            $keploy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'keploy*' })
+            $own = @($keploy | Where-Object {
+                $_.Path -and $wsPrefix -and $_.Path.StartsWith($wsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            })
+
+            # 1. This workspace's leftover keploy processes (from an interrupted run of
+            #    this runner). They hold files open under the workspace's bin/, notably
+            #    WinDivert64.sys, and actions/checkout's clean then fails with EPERM.
+            foreach ($p in $own) {
+              Write-Host "Stopping this workspace's leftover $($p.ProcessName) pid=$($p.Id) path=$($p.Path)"
+              try { $p | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}
+            }
+
+            # 2. The WinDivert driver keploy registers ("WinDivert", or "WinDivert64")
+            #    pins its .sys the same way. It is ONE service for the whole machine,
+            #    so it is reset only when no other keploy is running. A keploy whose
+            #    path cannot be read counts as another's.
+            $others = @($keploy | Where-Object { $own -notcontains $_ })
+            if ($others.Count -eq 0) {
+              foreach ($name in @('WinDivert', 'WinDivert64')) {
+                $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -ne 'Stopped') {
+                  Write-Host "No other keploy is running on this machine; stopping the kernel driver service $name (status=$($svc.Status))"
+                  try { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue } catch {}
+                }
+              }
+            } else {
+              Write-Host "Not resetting the WinDivert driver: $($others.Count) other keploy process(es) are running on this machine, and a sibling job may be capturing through it."
+            }
+
+            # 3. A prior run interrupted mid-cleanup can leave the workspace with files
+            #    but no .git, and actions/checkout's clean then fails with "not a git
+            #    repository". Wipe it so checkout starts fresh; a workspace with a .git
+            #    is left alone, so checkout's clean+fetch fast path keeps working.
+            if ($ws -and (Test-Path -LiteralPath $ws)) {
+              $items = @(Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue)
+              if (($items.Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $ws '.git'))) {
+                Write-Host "::warning::Workspace $ws has files but no .git -- wiping for fresh checkout (prior run was interrupted)"
+                Remove-Item -Path (Join-Path $ws '*') -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          } catch {
+            Write-Host "::warning::Recover stale runner state: $_"
+          }
+          exit 0
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          clean: true
+
+      - name: Add Private Parsers
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: false
+          # See INTEGRATION_REF in the workflow-level env block.
+          integration-ref: ${{ env.INTEGRATION_REF }}
+
+      - name: Add MinGW gcc to PATH
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $candidates = @(
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin",
+            "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin",
+            "C:\tools\mingw64\bin",
+            "$env:USERPROFILE\.mingw64-portable\mingw64\bin"
+          )
+          $gccBin = $null
+          foreach ($c in $candidates) {
+            if (Test-Path (Join-Path $c "gcc.exe")) { $gccBin = $c; break }
+          }
+          if (-not $gccBin) {
+            $onPath = Get-Command gcc -ErrorAction SilentlyContinue
+            if ($onPath) { $gccBin = Split-Path $onPath.Source }
+          }
+          if (-not $gccBin) {
+            Write-Host "No MinGW found in known paths; installing portable MinGW-w64 14.2.0 (WinLibs ZIP)."
+            $portableRoot = Join-Path $env:USERPROFILE ".mingw64-portable"
+            $portableBin = Join-Path $portableRoot "mingw64\bin"
+            if (-not (Test-Path (Join-Path $portableBin "gcc.exe"))) {
+              New-Item -Path $portableRoot -ItemType Directory -Force | Out-Null
+              $mingwUrl = "https://github.com/brechtsanders/winlibs_mingw/releases/download/14.2.0posix-12.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64ucrt-12.0.0-r3.zip"
+              $archive = Join-Path $portableRoot "mingw64.zip"
+              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+              Invoke-WebRequest -Uri $mingwUrl -OutFile $archive -UseBasicParsing
+              Expand-Archive -Path $archive -DestinationPath $portableRoot -Force
+              Remove-Item -Path $archive -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path (Join-Path $portableBin "gcc.exe")) {
+              $gccBin = $portableBin
+            } else {
+              throw "MinGW install did not produce gcc.exe at $portableBin"
+            }
+          }
+          Write-Host "Using mingw gcc at $gccBin"
+          echo $gccBin >> $env:GITHUB_PATH
+          $env:Path = "$gccBin;$env:Path"
+          where.exe gcc
+          gcc --version
+
+      - name: CGO toolchain sanity
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          Write-Host "PATH=$env:PATH"
+          where.exe gcc
+          gcc --version
+          go env CGO_ENABLED CC CXX GOOS GOARCH
+
+      - name: Build Keploy (PR) - Windows (windows/amd64)
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        run: |
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "1"
+          go build -tags=viper_bind_struct -ldflags="-X main.version=${{ github.sha }}" -o keploy.exe ./main.go
+
+      # The Windows lanes run on this same machine: they copy keploy.exe from
+      # here, by its SHA-256 (this job's keploy_exe_sha256), instead of
+      # downloading the artifact below back
+      # (.github/scripts/windows/machine-cache.ps1). A put that fails costs
+      # them the download, not this build.
+      - name: Keep the Windows binary on this machine
+        id: keep_windows_binary
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $out = & "$env:GITHUB_WORKSPACE\.github\scripts\windows\machine-cache.ps1" -Put -Name build-windows -File keploy.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @($out)[-1] | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload build artifact (Windows CLI)
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-windows
+          path: keploy.exe
+
+      - name: Prune stale git isolation dirs
+        if: always()
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\cleanup-git-isolation.ps1"
 
   upload-latest:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - name: Upload latest release
         run: |
-          LATEST=$(curl -s https://api.github.com/repos/keploy/keploy/releases/latest | jq -r .tag_name)
-          URL="https://github.com/keploy/keploy/releases/download/${LATEST}/keploy_linux_amd64.tar.gz"
-          curl -L "$URL" -o keploy.tar.gz
+          # Fetch the latest released keploy binary. Use the
+          # /releases/latest/download/ redirect instead of an unauthenticated
+          # api.github.com call: that API is rate-limited to 60 req/hr/IP on
+          # shared runners, and when it throttles `jq .tag_name` returns null,
+          # the download URL 404s, and `curl -L` (no -f) silently saves the
+          # HTML error page so `tar` dies with "not in gzip format". -f fails
+          # on any HTTP error, --retry rides out transient blips, and the gzip
+          # check turns a bad asset into a clear message, not a cryptic tar error.
+          URL="https://github.com/keploy/keploy/releases/latest/download/keploy_linux_amd64.tar.gz"
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 "$URL" -o keploy.tar.gz
+          if ! gzip -t keploy.tar.gz 2>/dev/null; then
+            echo "::error::Downloaded keploy.tar.gz is not a valid gzip archive (latest release asset unavailable?)"
+            head -c 200 keploy.tar.gz || true
+            exit 1
+          fi
           tar -xzf keploy.tar.gz
           chmod +x keploy
       - uses: actions/upload-artifact@v4
         with: { name: latest, path: keploy }
 
-  build-docker-image:
+  # -------------------------------------------------------------------
+  # Docker image builds — produce tarballs as artifacts that every
+  # downstream docker test job (linux / macOS / windows) loads via
+  # actions/download-artifact + docker load. Replaces the previous
+  # ttl.sh pipeline; saves the in-docker `go build` step because the
+  # binary is already produced by build-and-upload / build-linux-arm64.
+  # -------------------------------------------------------------------
+
+  build-docker-image-amd64:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    # Fork-guard: linux/amd64 consumers (run_*_docker) all skip on
+    # fork PRs, and the Windows self-hosted leg is gated too. Building
+    # and uploading an image tarball that no downstream job will load
+    # just burns runner minutes.
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    needs: [build-and-upload]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build image
-        run: |
-          source ./.github/workflows/test_workflow_scripts/update-docker.sh
+      # Use the non-race amd64 binary: see build-linux-arm64's
+      # header comment for the rationale. go-memory-load and
+      # proxy-stress-test both rely on docker binaries not carrying
+      # race-runtime overhead (memory baseline / data-race noise).
+      - name: Download linux/amd64 binary
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: build-no-race
+          path: dist/keploy-linux-amd64
 
-      - name: Push image
-        run: |
-          docker push ttl.sh/keploy/keploy:1h
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
+      - name: Build image (linux/amd64)
+        run: |
+          chmod +x dist/keploy-linux-amd64/keploy
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --file Dockerfile.runtime \
+            --output type=docker,dest=image.tar \
+            -t keploy/keploy:ci \
+            .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-linux-amd64
+          path: image.tar
+          # 7 days so re-running a failed downstream gate within a
+          # week still finds the image. Two tarballs per run is cheap.
+          retention-days: 7
+
+  build-docker-image-arm64:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    needs: [build-linux-arm64]
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download linux/arm64 binary
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: build-no-race-linux-arm64
+          path: dist/keploy-linux-arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (linux/arm64)
+        run: |
+          chmod +x dist/keploy-linux-arm64/keploy
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --file Dockerfile.runtime \
+            --output type=docker,dest=image.tar \
+            -t keploy/keploy:ci \
+            .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-linux-arm64
+          path: image.tar
+          # 7 days so re-running a failed downstream gate within a
+          # week still finds the image. Two tarballs per run is cheap.
+          retention-days: 7
+
+  # -------------------------------------------------------------------
+  # Linux test jobs
+  # -------------------------------------------------------------------
+
+  # The hooks' eBPF objects are one tested keploy/ebpf main commit's
+  # (ebpf-objects.yml). Needs no build: seconds, beside the builds. It reads
+  # the private keploy/ebpf with PRO_ACCESS_TOKEN; a pull request from a fork
+  # gets no secrets, and from-fork tells the check so.
+  run_ebpf_objects:
+    uses: ./.github/workflows/ebpf-objects.yml
+    with:
+      from-fork: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+    secrets:
+      PRO_ACCESS_TOKEN: ${{ secrets.PRO_ACCESS_TOKEN }}
   run_golang_linux:
     needs: [build-and-upload, upload-latest]
     uses: ./.github/workflows/golang_linux.yml
-  run_golang_http_linux:
+  run_golang_wsl:
     needs: [build-and-upload, upload-latest]
-    uses: ./.github/workflows/golang_http_linux.yml
-  run_golang_mysql_linux:
-    needs: [build-and-upload, upload-latest]
-    uses: ./.github/workflows/golang_mysql_linux.yml
-  run_golang_docker:
-    needs: [build-and-upload, upload-latest,build-docker-image]
-    uses: ./.github/workflows/golang_docker.yml
-  run_golang_docker-compose:
-    needs: [build-and-upload, upload-latest, build-docker-image]
-    uses: ./.github/workflows/golang_docker-compose.yml
+    uses: ./.github/workflows/golang_wsl.yml
   run_java_linux:
     needs: [build-and-upload, upload-latest]
     uses: ./.github/workflows/java_linux.yml
   run_node_linux:
     needs: [build-and-upload, upload-latest]
-    uses: ./.github/workflows/node_linux.yml  
+    uses: ./.github/workflows/node_linux.yml
   run_node_docker:
-    needs: [build-and-upload, upload-latest, build-docker-image]
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
     uses: ./.github/workflows/node_docker.yml
   run_python_docker:
-    needs: [build-and-upload, upload-latest, build-docker-image]
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
     uses: ./.github/workflows/python_docker.yml
   run_python_linux:
     needs: [build-and-upload, upload-latest]
     uses: ./.github/workflows/python_linux.yml
-  run_node_encoding:
+  run_mock_linux:
     needs: [build-and-upload, upload-latest]
-    uses: ./.github/workflows/node_encoding.yaml
+    uses: ./.github/workflows/mock_linux.yml
+  run_mock_compose_linux:
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
+    uses: ./.github/workflows/mock_compose_linux.yml
+  run_mock_fromcontainer_linux:
+    # Guards that a session gives the user's container back. The failure it
+    # exists for is daemon behaviour - stopping the app while the agent holds
+    # its network drops the container's endpoint, and published ports live on
+    # the endpoint - which a fake in a unit test can only model.
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
+    uses: ./.github/workflows/mock_fromcontainer_linux.yml
+  run_mysql_tls_greeting_stitch_linux:
+    # Regression guard for the proxyless MySQL-over-TLS capture shortfall: the
+    # last-greeting fallback (resolvePreTLSGreeting -> cachedGreeting) was dead
+    # code on the V2 path because only the legacy capture, since removed, ever
+    # seeded it, so a pooled connection whose own greeting had been consumed
+    # lost its whole command phase. Includes a mutation guard that fails the
+    # build if the regression tests stop actually exercising the fix, and a
+    # real-MySQL run: a pool opened before recording is recorded promptly, and
+    # consecutive recording sessions cost the server ONE greeting dial
+    # (Aborted_connects).
+    uses: ./.github/workflows/mysql-tls-greeting-stitch-linux.yml
+  run_http_stale_pool_race_linux:
+    # Regression guard for issue #4165 (upstream-pool half-close race
+    # in handleHttp1ZeroCopy). Bursty client + gunicorn --keep-alive 2
+    # exposes the race; gates the PR's built binary.
+    needs: build-and-upload
+    uses: ./.github/workflows/http-stale-pool-race-linux.yml
+  run_outbound_fin_stall_linux:
+    # Regression guard for issue #4173 (relay forwarder join stall on
+    # upstream FIN during outbound capture). urllib3 client + fake
+    # upstream that FINs after idle exposes the bug; matrix runs both
+    # `build` (must pass) and `latest` (currently demonstrates the
+    # bug — call-2 hits the 60s read_timeout, continue-on-error).
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/outbound-fin-stall-linux.yml
+  run_upstream_refusal_linux:
+    # Guard: an application whose dependency refuses, is unreachable or never
+    # answers gets, under keploy record, the connect result it gets without
+    # keploy (the proxy holds each handshake until the destination answers).
+    # Needs only the always-built binary, so it runs for fork PRs too.
+    needs: [build-and-upload]
+    uses: ./.github/workflows/upstream-refusal-linux.yml
+    with:
+      legs: core
+  run_listener_drops_linux:
+    # Guard: a client that closed its connect mid-handshake (raising only the
+    # proxy listener's sk_drops) leaves its test judged; a full accept queue
+    # (raising the namespace's ListenDrops too) does not; and a test that
+    # abandons a connect leaves its window in an SDK-driven keploy mock record
+    # charged nothing, and every test case of keploy test judged. Builds
+    # keploy from source, so it needs no artifact.
+    uses: ./.github/workflows/listener-drops-linux.yml
+  run_upstream_refusal_linux_extended:
+    # Its arm64 and docker legs, on the artifacts built for same-repo PRs.
+    needs: [build-and-upload, build-docker-image-amd64, build-linux-arm64]
+    uses: ./.github/workflows/upstream-refusal-linux.yml
+    with:
+      legs: extended
+  run_held_request_under_load_linux:
+    # Guard: under keploy record --sync, a request held past the 7 s stale
+    # cutoff beside a steady load is recorded with every mock it made, and so
+    # is every fast request beside it (resolves pass over the mocks buffered
+    # for it through the window index): every test passes keploy test.
+    needs: [build-and-upload]
+    uses: ./.github/workflows/held-request-under-load-linux.yml
+  run_startup_mock_capture_linux:
+    # Regression guard for a once-per-boot startup mock (e.g. an AWS
+    # Secret Manager fetch at boot) being dropped from some recorded test
+    # sets. The app fetches a secret at startup before serving; the guard
+    # records two test sets and asserts the mock landed in both. Precise
+    # coverage is in the Go unit tests under pkg/agent/proxy/syncMock.
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/startup-mock-capture-linux.yml
+  run_repeated_headers_linux:
+    # Guard: replay sends a recorded header on the lines it arrived on
+    # (a tenant header sent twice; a mock's two Set-Cookie lines), and an
+    # HTTP dependency on 4000, a MySQL default port, records and replays.
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/repeated-headers-linux.yml
+  run_interim_responses_linux:
+    # Guard: an app's interim (1xx) responses are forwarded to the client and
+    # the final response is recorded, in default and --sync record.
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/interim-responses-linux.yml
+  run_unpublished_port_docker:
+    # Guard: a test recorded on an app port the docker command does not
+    # publish is named at record time and fails at replay saying so.
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
+    uses: ./.github/workflows/unpublished-port-docker.yml
+  run_proven_setend_docker:
+    # Guard: under KEPLOY_PROVEN=1 the stop at a set's end and a recording's
+    # end waits for a starved Docker's container to stop, and kills only on
+    # the stall rule.
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
+    uses: ./.github/workflows/proven-setend-docker.yml
+  run_golang_docker:
+    needs: [build-and-upload, upload-latest, build-docker-image-amd64]
+    uses: ./.github/workflows/golang_docker.yml
+  run_fuzzer_linux:
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/fuzzer_linux.yml
+    secrets:
+      AZURE_FUZZER_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}
+      PRO_ACCESS_TOKEN: ${{ secrets.PRO_ACCESS_TOKEN }}
+  run_grpc_linux:
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/grpc_linux.yml
+  run_schema_match_linux:
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/schema_match_linux.yml
+  # End-to-end coverage for --capture-packets: drives a real
+  # outbound-HTTPS workload through the keploy proxy and verifies the
+  # streamed traffic.pcap + sslkeys.log decrypt cleanly with tshark.
+  run_sample_tls_pcap:
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/sample_tls_pcap.yml
+
+  # -------------------------------------------------------------------
+  # macOS test jobs — self-hosted runner loads the linux/arm64 image
+  # (Docker Desktop on Apple Silicon runs linux containers natively).
+  # -------------------------------------------------------------------
+
+  precheck-macos:
+    # Pre-flight sanity on the self-hosted macOS runner: create the
+    # workflow start lock that clean_up_docker_macos consumes, unlock
+    # the keychain, run the cases of the script clean_up_docker_macos
+    # sweeps the shared Docker daemon with, and confirm Docker Desktop
+    # is up. Fails fast BEFORE the parallel test jobs spin up, so a
+    # runner that booted without Docker Desktop doesn't waste 10 min of
+    # downstream time.
+    # The docker image itself is loaded inside each downstream test
+    # job via the download-image composite action — pre-loading here
+    # would duplicate the artifact download + docker load for every
+    # test job.
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: [self-hosted, macOS, native]
+    timeout-minutes: 10
+    # It runs the pull request's scripts on the machine these runners share,
+    # and uses its token only to check them out; this workflow has no
+    # permissions block, so without this the job would get the org's
+    # write-all default.
+    permissions:
+      contents: read
+    steps:
+      - name: Create workflow start lock
+        run: |
+          LOCK_DIR="$HOME/.github-workflow-locks"
+          mkdir -p "$LOCK_DIR"
+          echo "started-$(date +%s)" > "$LOCK_DIR/prepare-macos-workflow-${{ github.run_id }}.lock"
+
+      - name: Unlock keychain
+        if: runner.os == 'macOS'
+        run: |
+          security unlock-keychain -p $KEYCHAIN_PASSWORD
+        env:
+          KEYCHAIN_PASSWORD: ${{ secrets.MAC_RUNNER_USER_PASSWORD }}
+
+      - name: Clean up git config
+        if: always()
+        continue-on-error: true
+        run: |
+          # Use unset instead of rm -rf ~/.gitconfig to avoid racing with
+          # concurrent jobs that also need gitconfig.
+          git config --global --unset-all url."git@github.com:".insteadOf 2>/dev/null || true
+          git config --global --unset-all url."ssh://git@github.com/".insteadOf 2>/dev/null || true
+          git config --global --unset-all core.sshCommand 2>/dev/null || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # reap-stale-containers.sh decides which containers on this machine's
+      # one Docker daemon are leftovers, and a wrong decision there does not
+      # fail its own job: it removes a sibling job's containers. Its cases run
+      # here under the bash and the BSD tools these runners have (and on
+      # GitHub's images in macos-ci-scripts.yml), and clean_up_docker_macos
+      # sweeps only when they passed. They drive a fake docker CLI and touch
+      # nothing on the shared daemon. Only the script's own cases run here:
+      # the checks of the workflows around it read every workflow file, and
+      # run in macos-ci-scripts.yml, so that a mistake in an unrelated
+      # workflow cannot skip the macOS test jobs.
+      - name: Test the macOS Docker cleanup script
+        timeout-minutes: 5
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/macos/reap-stale-containers.tests.sh"
+
+      - name: Verify Docker Desktop is running (macOS)
+        run: |
+          if ! docker info >/dev/null 2>&1; then
+            echo "ERROR: Docker Desktop is not running."
+            echo "Ensure Docker Desktop is configured as a Login Item on the self-hosted runner."
+            exit 1
+          fi
+          echo "Docker Desktop is running."
+
+  run_python_docker_macos:
+    needs: [build-darwin-arm64, precheck-macos, build-docker-image-arm64]
+    uses: ./.github/workflows/python_docker_macos.yml
+    secrets:
+      MAC_RUNNER_USER_PASSWORD: ${{ secrets.MAC_RUNNER_USER_PASSWORD }}
+
+  run_golang_docker_macos:
+    needs: [build-darwin-arm64, precheck-macos, build-docker-image-arm64]
+    uses: ./.github/workflows/golang_docker_macos.yml
+    secrets:
+      MAC_RUNNER_USER_PASSWORD: ${{ secrets.MAC_RUNNER_USER_PASSWORD }}
+
+  clean_up_docker_macos:
+    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    runs-on: [self-hosted, macOS, native]
+    # precheck-macos is here only for its result: the sweep below runs when
+    # the script's cases passed there, and without it here that result is
+    # empty and the sweep never runs. The test jobs already wait for it.
+    needs: [precheck-macos, run_python_docker_macos, run_golang_docker_macos]
+    timeout-minutes: 10
+    # As for precheck-macos: the token is only for the checkout of the script
+    # this job sweeps with, and the default would be the org's write-all.
+    permissions:
+      contents: read
+    steps:
+      - name: Verify Docker Desktop is running (macOS)
+        continue-on-error: true
+        run: |
+          if docker info >/dev/null 2>&1; then
+            echo "Docker Desktop is running."
+          else
+            echo "WARNING: Docker Desktop is not running. Cleanup will be skipped."
+          fi
+
+      - name: Unlock keychain
+        if: runner.os == 'macOS'
+        run: |
+          security unlock-keychain -p $KEYCHAIN_PASSWORD
+        env:
+          KEYCHAIN_PASSWORD: ${{ secrets.MAC_RUNNER_USER_PASSWORD }}
+
+      - name: Remove workflow lock file
+        if: always()
+        run: |
+          LOCK_DIR="$HOME/.github-workflow-locks"
+          LOCK_FILE="$LOCK_DIR/prepare-macos-workflow-${{ github.run_id }}.lock"
+
+          if [ -f "$LOCK_FILE" ]; then
+            echo "Removing workflow lock file: $LOCK_FILE"
+            rm -f "$LOCK_FILE"
+          else
+            echo "Lock file not found (may have been cleaned up already): $LOCK_FILE"
+          fi
+
+          echo "Cleaning up stale lock files older than 24 hours..."
+          find "$LOCK_DIR" -name "prepare-macos-workflow-*.lock" -type f -mtime +1 -delete 2>/dev/null || true
+
+      - name: Clean up git config
+        if: always()
+        continue-on-error: true
+        run: |
+          # Use unset instead of rm -rf ~/.gitconfig to avoid racing with
+          # concurrent jobs that also need gitconfig.
+          git config --global --unset-all url."git@github.com:".insteadOf 2>/dev/null || true
+          git config --global --unset-all url."ssh://git@github.com/".insteadOf 2>/dev/null || true
+          git config --global --unset-all core.sshCommand 2>/dev/null || true
+
+      # Only the sweep below needs the repository. A fetch that fails must
+      # cost this run the sweep and nothing else: with continue-on-error it
+      # neither fails the job (gate_macos needs it) nor skips this run's own
+      # cleanup further down, and the next run's cleanup sweeps again.
+      - name: Checkout repository
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+
+      # Removes the containers no live job can own: those whose last lifecycle
+      # event is older than any job on these runners can be. The script says
+      # why that is the rule. It sweeps the Docker daemon every runner of this
+      # machine shares, while the other runners are mid-job, so it runs only
+      # when its cases passed on this machine (precheck-macos), and only on the
+      # copy this job checked out: after a failed checkout the workspace still
+      # holds whatever commit the runner's last job left there. The script
+      # never fails, but a docker call can hang on a wedged Docker Desktop VM;
+      # the timeout and continue-on-error make that cost the run its sweep,
+      # not the job (gate_macos needs it) and the run's own cleanup below.
+      # reap-stale-containers.workflows.tests.sh fails if either condition
+      # leaves this if:, precheck-macos leaves needs:, or either key leaves
+      # this step.
+      - name: Remove stale containers (macOS)
+        if: steps.checkout.outcome == 'success' && needs.precheck-macos.result == 'success'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/macos/reap-stale-containers.sh"
+
+      - name: Docker cleanup (scoped to this workflow run)
+        run: |
+          echo "Cleaning up resources for run ${{ github.run_id }}..."
+
+          if ! docker info >/dev/null 2>&1; then
+            echo "Docker is not available, skipping cleanup."
+            exit 0
+          fi
+
+          RUN_ID="${{ github.run_id }}"
+          for prefix in ginApp_ mongoDb_ keploy_ginmongo_ echoApp_ postgresDb_ keploy_ flaskApp_ mongo_; do
+            ids=$(docker ps -aq --filter "name=${prefix}${RUN_ID}" 2>/dev/null || true)
+            if [ -n "$ids" ]; then
+              docker rm -f $ids 2>/dev/null || true
+            fi
+          done
+
+          for net in $(docker network ls --format '{{.Name}}' | grep -E "^keploy-network-${RUN_ID}-" 2>/dev/null); do
+            docker network rm "$net" 2>/dev/null || true
+          done
+
+          # Both prunes run against the daemon the other runners' live jobs
+          # are using. They stay as written, without -a, because neither
+          # then takes anything a live job can still reach.
+          # `image prune` takes untagged images no container was made
+          # from. A job's application image is tagged with its JOB_ID by
+          # the build that makes it, and its keploy image with the run's
+          # v<sha> by download-image. Until that tag is on, the keploy
+          # image has only keploy/keploy:ci, which every run's tarball
+          # carries, so another run's `docker load` can take it and the
+          # prune can then delete the image. That costs the job nothing
+          # more: its `docker tag keploy/keploy:ci ...` already names the
+          # other run's image. The fault there is the shared tag.
+          # `volume prune` takes anonymous volumes no container mounts
+          # (Docker 23 and later). A live job's are mounted by its
+          # containers, started or not, and the volumes compose and keploy
+          # make for it (keploy-tls-certs, debugfs) have names.
+          # With -a these would take a sibling's just-loaded image and its
+          # named volumes, and `system prune` its Created containers.
+          echo "Pruning dangling Docker images..."
+          docker image prune -f 2>/dev/null || true
+          echo "Pruning dangling Docker volumes..."
+          docker volume prune -f 2>/dev/null || true
+
+          echo "Docker cleanup completed."
+
+  # -------------------------------------------------------------------
+  # Windows test jobs — self-hosted runner loads the linux/amd64 image
+  # (Docker Desktop on Windows runs linux containers via WSL2).
+  # -------------------------------------------------------------------
+
+  precheck-windows:
+    # Pre-flight sanity on the self-hosted Windows runner: set up
+    # per-job git isolation and confirm Docker Desktop is up. Fails
+    # fast BEFORE the parallel Windows test jobs spin up. The docker
+    # image itself is loaded inside each downstream test job via the
+    # download-image composite action — pre-loading here would
+    # duplicate the artifact download + docker load for every test.
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: [self-hosted, Windows, X64]
+    # Same rationale as build-windows-amd64: bound the wall-clock so a
+    # hung self-hosted Windows runner cannot stall the whole pipeline.
+    # reap-keploy-containers.tests.ps1 keeps it above the tests step's
+    # timeout-minutes plus the longest ensure-docker.ps1 can take, so that
+    # the job fails with a reason instead of being killed.
+    timeout-minutes: 35
+    # Its token goes to ensure-docker.ps1, which only reads run status; this
+    # workflow has no permissions block, so without this the job would get
+    # the org's write-all default.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # Create a minimal per-job gitconfig BEFORE checkout to prevent
+      # concurrent jobs' SSH redirects from leaking into our checkout.
+      - name: Pre-checkout git isolation
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $isoName = $env:GIT_ISOLATION_ID
+          if ([string]::IsNullOrWhiteSpace($isoName)) {
+            $isoName = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$([guid]::NewGuid().ToString('N'))"
+            $isoName = $isoName -replace '[^A-Za-z0-9._-]', '_'
+          }
+          $isoDir = Join-Path (Join-Path $env:USERPROFILE ".git-isolation") $isoName
+          New-Item -Path $isoDir -ItemType Directory -Force | Out-Null
+          $gitConfig = Join-Path $isoDir 'gitconfig'
+          New-Item -Path $gitConfig -ItemType File -Force | Out-Null
+          git config --file $gitConfig core.autocrlf false
+          git config --file $gitConfig core.eol lf
+          "GIT_CONFIG_GLOBAL=$gitConfig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GIT_ISOLATION_ID=$isoName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Clears what an interrupted run of THIS runner left behind, before
+      # checkout: its keploy processes, the WinDivert driver when no other
+      # keploy uses it, and a workspace without a .git. It runs before the
+      # checkout, so its text is .github/scripts/windows/recover-runner-state.ps1
+      # verbatim; reap-keploy-containers.tests.ps1 fails if the two differ.
+      - name: Recover stale runner state
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          # "Recover stale runner state": the step before actions/checkout in every job
+          # on the self-hosted Windows runners. It runs before the checkout, so it cannot
+          # call a script from the repository: each such step's run: block is this
+          # file's text, and reap-keploy-containers.tests.ps1 fails if one differs.
+          #
+          # win-runner-1..4 run on ONE machine, so this acts only on what THIS job's
+          # runner left behind. It used to stop every process named keploy and the
+          # WinDivert driver unconditionally, which kills a sibling job's keploy
+          # mid-run and pulls the driver from under the one capturing through it.
+          $ErrorActionPreference = 'Continue'
+          try {
+            $ws = $env:GITHUB_WORKSPACE
+            # Each runner has a workspace of its own, so a process's executable path
+            # tells whose it is. The trailing separator keeps ...\keploy from matching a
+            # sibling ...\keploy2.
+            $wsPrefix = $null
+            if ($ws) { $wsPrefix = $ws.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar }
+            $keploy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'keploy*' })
+            $own = @($keploy | Where-Object {
+                $_.Path -and $wsPrefix -and $_.Path.StartsWith($wsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            })
+
+            # 1. This workspace's leftover keploy processes (from an interrupted run of
+            #    this runner). They hold files open under the workspace's bin/, notably
+            #    WinDivert64.sys, and actions/checkout's clean then fails with EPERM.
+            foreach ($p in $own) {
+              Write-Host "Stopping this workspace's leftover $($p.ProcessName) pid=$($p.Id) path=$($p.Path)"
+              try { $p | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}
+            }
+
+            # 2. The WinDivert driver keploy registers ("WinDivert", or "WinDivert64")
+            #    pins its .sys the same way. It is ONE service for the whole machine,
+            #    so it is reset only when no other keploy is running. A keploy whose
+            #    path cannot be read counts as another's.
+            $others = @($keploy | Where-Object { $own -notcontains $_ })
+            if ($others.Count -eq 0) {
+              foreach ($name in @('WinDivert', 'WinDivert64')) {
+                $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -ne 'Stopped') {
+                  Write-Host "No other keploy is running on this machine; stopping the kernel driver service $name (status=$($svc.Status))"
+                  try { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue } catch {}
+                }
+              }
+            } else {
+              Write-Host "Not resetting the WinDivert driver: $($others.Count) other keploy process(es) are running on this machine, and a sibling job may be capturing through it."
+            }
+
+            # 3. A prior run interrupted mid-cleanup can leave the workspace with files
+            #    but no .git, and actions/checkout's clean then fails with "not a git
+            #    repository". Wipe it so checkout starts fresh; a workspace with a .git
+            #    is left alone, so checkout's clean+fetch fast path keeps working.
+            if ($ws -and (Test-Path -LiteralPath $ws)) {
+              $items = @(Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue)
+              if (($items.Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $ws '.git'))) {
+                Write-Host "::warning::Workspace $ws has files but no .git -- wiping for fresh checkout (prior run was interrupted)"
+                Remove-Item -Path (Join-Path $ws '*') -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          } catch {
+            Write-Host "::warning::Recover stale runner state: $_"
+          }
+          exit 0
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup per-job git isolation
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\setup-git-isolation.ps1"
+
+      # The Docker scripts in .github/scripts/windows run on these runners
+      # under Windows PowerShell 5.1, not the pwsh 7 the ubuntu lane
+      # (windows-ci-scripts.yml) tests them with, so run their cases here too.
+      # They drive a fake docker CLI, fake Docker Desktop actions and temp lock
+      # dirs, and touch nothing on the shared Docker VM. They take about
+      # 2.5 min under pwsh 7 on Linux; the timeout leaves room for Windows
+      # PowerShell, which starts a powershell.exe for each of the fake
+      # docker's ~130 calls, on a loaded machine.
+      - name: Test the Windows Docker cleanup scripts (Windows PowerShell)
+        timeout-minutes: 10
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\reap-keploy-containers.tests.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Restarts Docker Desktop only when no job holds a live Docker lock (a
+      # restart kills every container on the machine); see ensure-docker.ps1.
+      - name: Ensure Docker is running
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        env:
+          # ensure-docker.ps1 asks the Actions API whether each Docker lock's
+          # run is over; the token only raises the rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $script = Join-Path $Env:GITHUB_WORKSPACE '.github/scripts/windows/ensure-docker.ps1'
+          if (-not (Test-Path $script)) { Write-Error "Required helper script not found: $script"; exit 1 }
+          & $script
+          exit $LASTEXITCODE
+
+      - name: Wait for Docker to be ready
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        run: |
+          $maxAttempts = 30
+          $attempt = 0
+          while ($attempt -lt $maxAttempts) {
+            $attempt++
+            try {
+              $result = docker info 2>&1
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "Docker is ready after $attempt attempts"
+                break
+              }
+            } catch {}
+            Write-Host "Waiting for Docker... attempt $attempt/$maxAttempts"
+            Start-Sleep -Seconds 2
+          }
+          if ($attempt -eq $maxAttempts) {
+            Write-Error "Docker did not become ready in time"
+            exit 1
+          }
+
+      - name: Prune stale git isolation dirs
+        if: always()
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\cleanup-git-isolation.ps1"
+
+  run_golang_docker_windows:
+    needs: [build-windows-amd64, build-docker-image-amd64, precheck-windows]
+    uses: ./.github/workflows/golang_docker_windows.yml
+    with:
+      windows_binary_sha256: ${{ needs.build-windows-amd64.outputs.keploy_exe_sha256 }}
+
+  cleanup_windows:
+    if: ${{ always() && ((github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    runs-on: [self-hosted, Windows, X64]
+    needs: [run_golang_docker_windows]
+    # The only self-hosted job in the repo that had no cap, so it inherited
+    # GitHub's 360-minute default. Because it is `if: always()` and the final
+    # `gate_windows` needs it, a Windows fleet that is busy or offline parks it
+    # in the queue and the ENTIRE run stays in_progress behind it for six
+    # hours — the PR shows no verdict and `gh run rerun --failed` refuses,
+    # because that requires a completed run. Observed on run 30620482988: 60+
+    # minutes queued with zero steps executed while every other job had long
+    # finished. 10 minutes matches its macOS twin `clean_up_docker_macos`; the
+    # work itself is `docker rm -f` and a lock-file delete. Losing a cleanup
+    # pass is cheap and self-correcting — the next push schedules a fresh one,
+    # as the concurrency comment at the top of this file already notes.
+    timeout-minutes: 10
+    # Its token goes to cleanup-windows.ps1 on a machine four runners share,
+    # and the script only reads run status; this workflow has no permissions
+    # block, so without this the job would get the org's write-all default.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Pre-checkout git isolation
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          $isoName = $env:GIT_ISOLATION_ID
+          if ([string]::IsNullOrWhiteSpace($isoName)) {
+            $isoName = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$([guid]::NewGuid().ToString('N'))"
+            $isoName = $isoName -replace '[^A-Za-z0-9._-]', '_'
+          }
+          $isoDir = Join-Path (Join-Path $env:USERPROFILE ".git-isolation") $isoName
+          New-Item -Path $isoDir -ItemType Directory -Force | Out-Null
+          $gitConfig = Join-Path $isoDir 'gitconfig'
+          New-Item -Path $gitConfig -ItemType File -Force | Out-Null
+          git config --file $gitConfig core.autocrlf false
+          git config --file $gitConfig core.eol lf
+          "GIT_CONFIG_GLOBAL=$gitConfig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GIT_ISOLATION_ID=$isoName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Clears what an interrupted run of THIS runner left behind, before
+      # checkout: its keploy processes, the WinDivert driver when no other
+      # keploy uses it, and a workspace without a .git. It runs before the
+      # checkout, so its text is .github/scripts/windows/recover-runner-state.ps1
+      # verbatim; reap-keploy-containers.tests.ps1 fails if the two differ.
+      - name: Recover stale runner state
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          # "Recover stale runner state": the step before actions/checkout in every job
+          # on the self-hosted Windows runners. It runs before the checkout, so it cannot
+          # call a script from the repository: each such step's run: block is this
+          # file's text, and reap-keploy-containers.tests.ps1 fails if one differs.
+          #
+          # win-runner-1..4 run on ONE machine, so this acts only on what THIS job's
+          # runner left behind. It used to stop every process named keploy and the
+          # WinDivert driver unconditionally, which kills a sibling job's keploy
+          # mid-run and pulls the driver from under the one capturing through it.
+          $ErrorActionPreference = 'Continue'
+          try {
+            $ws = $env:GITHUB_WORKSPACE
+            # Each runner has a workspace of its own, so a process's executable path
+            # tells whose it is. The trailing separator keeps ...\keploy from matching a
+            # sibling ...\keploy2.
+            $wsPrefix = $null
+            if ($ws) { $wsPrefix = $ws.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar }
+            $keploy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'keploy*' })
+            $own = @($keploy | Where-Object {
+                $_.Path -and $wsPrefix -and $_.Path.StartsWith($wsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            })
+
+            # 1. This workspace's leftover keploy processes (from an interrupted run of
+            #    this runner). They hold files open under the workspace's bin/, notably
+            #    WinDivert64.sys, and actions/checkout's clean then fails with EPERM.
+            foreach ($p in $own) {
+              Write-Host "Stopping this workspace's leftover $($p.ProcessName) pid=$($p.Id) path=$($p.Path)"
+              try { $p | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}
+            }
+
+            # 2. The WinDivert driver keploy registers ("WinDivert", or "WinDivert64")
+            #    pins its .sys the same way. It is ONE service for the whole machine,
+            #    so it is reset only when no other keploy is running. A keploy whose
+            #    path cannot be read counts as another's.
+            $others = @($keploy | Where-Object { $own -notcontains $_ })
+            if ($others.Count -eq 0) {
+              foreach ($name in @('WinDivert', 'WinDivert64')) {
+                $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -ne 'Stopped') {
+                  Write-Host "No other keploy is running on this machine; stopping the kernel driver service $name (status=$($svc.Status))"
+                  try { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue } catch {}
+                }
+              }
+            } else {
+              Write-Host "Not resetting the WinDivert driver: $($others.Count) other keploy process(es) are running on this machine, and a sibling job may be capturing through it."
+            }
+
+            # 3. A prior run interrupted mid-cleanup can leave the workspace with files
+            #    but no .git, and actions/checkout's clean then fails with "not a git
+            #    repository". Wipe it so checkout starts fresh; a workspace with a .git
+            #    is left alone, so checkout's clean+fetch fast path keeps working.
+            if ($ws -and (Test-Path -LiteralPath $ws)) {
+              $items = @(Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue)
+              if (($items.Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $ws '.git'))) {
+                Write-Host "::warning::Workspace $ws has files but no .git -- wiping for fresh checkout (prior run was interrupted)"
+                Remove-Item -Path (Join-Path $ws '*') -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          } catch {
+            Write-Host "::warning::Recover stale runner state: $_"
+          }
+          exit 0
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup per-job git isolation
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\setup-git-isolation.ps1"
+
+      - name: Remove workflow start lock
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        run: |
+          $lockDir = Join-Path $env:USERPROFILE '.github-workflow-locks'
+          $lockPath = Join-Path $lockDir "prepare-windows-workflow-$($env:GITHUB_RUN_ID).lock"
+          Remove-Item -Path $lockPath -Force -ErrorAction SilentlyContinue
+
+      - name: Check and cleanup long-running containers (Windows helper)
+        id: count_stash
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoProfile -Command "& ''{0}''"'
+        env:
+          # cleanup-windows.ps1 asks the Actions API whether each lock's run is
+          # over; the token only raises the rate limit (the repo is public).
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $script = Join-Path $Env:GITHUB_WORKSPACE '.github/scripts/windows/cleanup-windows.ps1'
+          if (Test-Path $script) {
+            & $script
+          } else {
+            Write-Error "Cleanup script not found at $script"
+            exit 1
+          }
+
+      # The Windows binaries kept on this machine (machine-cache.ps1), 140 MB
+      # each: a day at most, the 16 newest and any younger than 3 hours. The
+      # policy is for speed only: an entry a lane still needs and loses costs
+      # it a download, not the job (machine-cache.ps1 says why). Before the
+      # cases below, and whatever came before: a red case must not stop the
+      # pruning.
+      - name: Prune the machine cache
+        if: always()
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\machine-cache.ps1" -Prune -MaxEntries 16 -KeepHours 3 -MaxAgeDays 1
+
+      # machine-cache.ps1's cases on this machine: its Windows PowerShell, and
+      # its runner's temp directory, on the drive the cache is on (Windows CI
+      # scripts runs them under pwsh 7 on Linux and under 5.1 on
+      # windows-latest). Here, after the lanes: a case that fails fails this
+      # job, and gate_windows with it, and leaves the lanes' run alone. Each
+      # case uses a root of its own.
+      - name: Test the Windows machine cache (Windows PowerShell)
+        timeout-minutes: 4
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\machine-cache.tests.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prune stale git isolation dirs
+        if: always()
+        continue-on-error: true
+        shell: 'powershell -ExecutionPolicy Bypass -NoLogo -NoProfile -Command ". ''{0}''"'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\windows\cleanup-git-isolation.ps1"
+
+  # -------------------------------------------------------------------
+  # Per-platform gates. Names preserved for branch protection so the
+  # required-check set does not need to change on merge.
+  # -------------------------------------------------------------------
+
+  gate:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    name: CI Gate (Linux)
+    if: always()
+    needs:
+      - build-and-upload
+      - upload-latest
+      - build-docker-image-amd64
+      - run_golang_linux
+      - run_golang_wsl
+      - run_java_linux
+      - run_node_linux
+      - run_node_docker
+      - run_python_docker
+      - run_python_linux
+      - run_mock_linux
+      - run_mock_compose_linux
+      - run_mock_fromcontainer_linux
+      - run_http_stale_pool_race_linux
+      - run_outbound_fin_stall_linux
+      - run_upstream_refusal_linux
+      - run_upstream_refusal_linux_extended
+      - run_listener_drops_linux
+      - run_held_request_under_load_linux
+      - run_startup_mock_capture_linux
+      - run_repeated_headers_linux
+      - run_interim_responses_linux
+      - run_unpublished_port_docker
+      - run_golang_docker
+      - run_fuzzer_linux
+      - run_grpc_linux
+      - run_schema_match_linux
+      - run_sample_tls_pcap
+      - run_ebpf_objects
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all jobs passed
+        run: |
+          results=( \
+            "${{ needs.build-and-upload.result }}" \
+            "${{ needs.upload-latest.result }}" \
+            "${{ needs.build-docker-image-amd64.result }}" \
+            "${{ needs.run_golang_linux.result }}" \
+            "${{ needs.run_golang_wsl.result }}" \
+            "${{ needs.run_java_linux.result }}" \
+            "${{ needs.run_node_linux.result }}" \
+            "${{ needs.run_node_docker.result }}" \
+            "${{ needs.run_python_docker.result }}" \
+            "${{ needs.run_python_linux.result }}" \
+            "${{ needs.run_mock_linux.result }}" \
+            "${{ needs.run_mock_compose_linux.result }}" \
+            "${{ needs.run_mock_fromcontainer_linux.result }}" \
+            "${{ needs.run_http_stale_pool_race_linux.result }}" \
+            "${{ needs.run_outbound_fin_stall_linux.result }}" \
+            "${{ needs.run_upstream_refusal_linux.result }}" \
+            "${{ needs.run_upstream_refusal_linux_extended.result }}" \
+            "${{ needs.run_listener_drops_linux.result }}" \
+            "${{ needs.run_held_request_under_load_linux.result }}" \
+            "${{ needs.run_startup_mock_capture_linux.result }}" \
+            "${{ needs.run_repeated_headers_linux.result }}" \
+            "${{ needs.run_interim_responses_linux.result }}" \
+            "${{ needs.run_unpublished_port_docker.result }}" \
+            "${{ needs.run_golang_docker.result }}" \
+            "${{ needs.run_fuzzer_linux.result }}" \
+            "${{ needs.run_grpc_linux.result }}" \
+            "${{ needs.run_schema_match_linux.result }}" \
+            "${{ needs.run_sample_tls_pcap.result }}" \
+            "${{ needs.run_ebpf_objects.result }}" \
+          )
+          for r in "${results[@]}"; do
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              echo "::error::One or more upstream jobs failed or were cancelled. Re-run all jobs, not individual ones."
+              exit 1
+            fi
+          done
+          echo "All jobs passed."
+
+  gate_macos:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    name: CI Gate (macOS)
+    if: always()
+    needs:
+      - build-darwin-arm64
+      - build-linux-arm64
+      - build-docker-image-arm64
+      - precheck-macos
+      - run_python_docker_macos
+      - run_golang_docker_macos
+      - clean_up_docker_macos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all jobs passed
+        run: |
+          results=( \
+            "${{ needs.build-darwin-arm64.result }}" \
+            "${{ needs.build-linux-arm64.result }}" \
+            "${{ needs.build-docker-image-arm64.result }}" \
+            "${{ needs.precheck-macos.result }}" \
+            "${{ needs.run_python_docker_macos.result }}" \
+            "${{ needs.run_golang_docker_macos.result }}" \
+            "${{ needs.clean_up_docker_macos.result }}" \
+          )
+          for r in "${results[@]}"; do
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              echo "::error::One or more upstream jobs failed or were cancelled. Re-run all jobs, not individual ones."
+              exit 1
+            fi
+          done
+          echo "All jobs passed."
+
+  gate_windows:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    name: CI Gate (Windows)
+    if: always()
+    needs:
+      - build-windows-amd64
+      - build-docker-image-amd64
+      - precheck-windows
+      - run_golang_docker_windows
+      - cleanup_windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all jobs passed
+        run: |
+          results=( \
+            "${{ needs.build-windows-amd64.result }}" \
+            "${{ needs.build-docker-image-amd64.result }}" \
+            "${{ needs.precheck-windows.result }}" \
+            "${{ needs.run_golang_docker_windows.result }}" \
+            "${{ needs.cleanup_windows.result }}" \
+          )
+          for r in "${results[@]}"; do
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              echo "::error::One or more upstream jobs failed or were cancelled. Re-run all jobs, not individual ones."
+              exit 1
+            fi
+          done
+          echo "All jobs passed."

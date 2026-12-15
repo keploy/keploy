@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
-	"go.keploy.io/server/v2/pkg/models"
-	"go.keploy.io/server/v2/pkg/platform/coverage"
-	"go.keploy.io/server/v2/utils"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/platform/coverage"
+	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
@@ -57,7 +58,7 @@ func (cs *Csharp) PreProcess(_ bool) (string, error) {
 
 	isFileExists, err := utils.FileExists(dotnetCoveragePath)
 	if err != nil {
-		cs.logger.Warn("error checking dotnet-coverage tool existance: %s", zap.Error(err))
+		cs.logger.Debug("error checking dotnet-coverage tool existence: %s", zap.Error(err))
 		return cs.cmd, err
 	}
 
@@ -65,11 +66,11 @@ func (cs *Csharp) PreProcess(_ bool) (string, error) {
 		return cs.cmd, fmt.Errorf("dotnet coverage tool not found at: %s", dotnetCoveragePath)
 	}
 
-	cs.cmd = strings.Replace(cs.cmd, cs.executable, fmt.Sprintf("%s collect --output target/${TESTSETID}.cobertura --output-format cobertura", cs.executable), 1)
+	cs.cmd = buildCsharpCoverageCmd(cs.cmd, cs.executable, runtime.GOOS)
 
 	// download dotnet coverage
 	dotnetPath := filepath.Join(os.TempDir(), "dotnet")
-	err = os.MkdirAll(dotnetPath, 0777)
+	err = os.MkdirAll(dotnetPath, 0o755)
 
 	if err != nil {
 		cs.logger.Debug("failed to create dotnet directory: %s", zap.Error(err))
@@ -83,6 +84,17 @@ func (cs *Csharp) PreProcess(_ bool) (string, error) {
 	}
 
 	return cs.cmd, nil
+}
+
+func buildCsharpCoverageCmd(cmd, executable, goos string) string {
+	outputArg := `"target/${TESTSETID}.cobertura"`
+	if goos == "windows" {
+		// On Windows, commands run via `cmd /C <userCmd>` without SysProcAttr.CmdLine,
+		// so Go escapes embedded double quotes as `\"`, which would become literal
+		// quotes in the output path.
+		outputArg = `target/${TESTSETID}.cobertura`
+	}
+	return strings.Replace(cmd, executable, fmt.Sprintf("%s collect --output %s --output-format cobertura", executable, outputArg), 1)
 }
 
 func (cs *Csharp) GetCoverage() (models.TestCoverage, error) {

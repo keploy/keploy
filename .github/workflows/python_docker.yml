@@ -1,8 +1,17 @@
 name: Python On Docker
 on:
   workflow_call:
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
   python_docker:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -24,6 +33,8 @@ jobs:
 
       - id: image
         uses: ./.github/actions/download-image
+        with:
+          artifact_name: docker-image-linux-amd64
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -44,6 +55,7 @@ jobs:
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}
           REPLAY_BIN: ${{ steps.replay.outputs.path }}
+          RECORD_SRC: ${{ matrix.record_src }}
         run: |
           cd samples-python/flask-mongo
           source ./../../.github/workflows/test_workflow_scripts/python-docker.sh

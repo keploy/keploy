@@ -1,0 +1,121 @@
+name: Prepare Binary and Run Workflows
+on:
+  workflow_call:
+    inputs:
+      integration-ref:
+        description: 'The git ref (branch, tag, or commit) of the integrations repo to use.'
+        required: false
+        type: string
+        default: 'main'
+      runner:
+        description: 'The type of runner to use'
+        type: string
+        required: false
+        default: 'ubuntu-latest' # The original GitHub runner
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  build-and-upload:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    runs-on: ${{ inputs.runner }} 
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Installing build Essentials and gcc
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/apt-install.sh" build-essential gcc libc-dev
+
+      - name: Add Private Parsers
+        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          integration-ref: ${{ inputs.integration-ref }}
+
+      - name: Build Keploy (non-race)
+        # CGO_ENABLED=1 explicit so the pg_query_go (libpg_query) cgo
+        # link succeeds. build-essential + gcc installed above; the
+        # explicit pin makes a cross-compile-introduced regression
+        # fail loud rather than produce a non-cgo binary that panics
+        # on first pg_query.Parse call.
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p out/build-no-race
+          go build -tags=viper_bind_struct -o out/build-no-race/keploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-no-race
+          path: out/build-no-race/keploy
+
+      - name: Build Keploy (race)
+        env:
+          CGO_ENABLED: "1"   # race requires cgo; on ubuntu-latest it's fine
+        run: |
+          mkdir -p out/build
+          go build -race -tags=viper_bind_struct -o out/build/keploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: out/build/keploy
+
+
+  upload-latest:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    runs-on: ${{ inputs.runner }} 
+    steps:
+      - name: Upload latest release
+        run: |
+          # Fetch the latest released keploy binary. Use the
+          # /releases/latest/download/ redirect instead of an unauthenticated
+          # api.github.com call: that API is rate-limited to 60 req/hr/IP on
+          # shared runners, and when it throttles `jq .tag_name` returns null,
+          # the download URL 404s, and `curl -L` (no -f) silently saves the
+          # HTML error page so `tar` dies with "not in gzip format". -f fails
+          # on any HTTP error, --retry rides out transient blips, and the gzip
+          # check turns a bad asset into a clear message, not a cryptic tar error.
+          URL="https://github.com/keploy/keploy/releases/latest/download/keploy_linux_amd64.tar.gz"
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 "$URL" -o keploy.tar.gz
+          if ! gzip -t keploy.tar.gz 2>/dev/null; then
+            echo "::error::Downloaded keploy.tar.gz is not a valid gzip archive (latest release asset unavailable?)"
+            head -c 200 keploy.tar.gz || true
+            exit 1
+          fi
+          tar -xzf keploy.tar.gz
+          chmod +x keploy
+      - uses: actions/upload-artifact@v4
+        with: { name: latest, path: keploy }
+
+  run_golang_linux:
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/golang_linux.yml
+    with:
+      runner: ${{ inputs.runner }}
+      jobs_to_run: 'private_only'
+  run_python_linux:
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/python_linux.yml
+    with:
+      runner: ${{ inputs.runner }}
+      jobs_to_run: 'private_only'
+  run_fuzzer_linux:
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/fuzzer_linux.yml
+    with:
+      runner: ${{ inputs.runner }}
+      jobs-to-run: 'postgres_fuzzer,grpc_fuzzer'
+    secrets:
+      AZURE_FUZZER_SAS_RO: ${{ secrets.AZURE_FUZZER_SAS_RO }}

@@ -1,0 +1,47 @@
+# E2E regression guard for the /agent/ready gate on CA-bundle readiness.
+#
+# NOTE: this repo does not currently carry a Woodpecker pipeline
+# (only .github/workflows/*). The original implementation spec called
+# for a Woodpecker pipeline with a GitHub Actions fallback — this file
+# is that fallback. If Woodpecker is adopted in the future, mirror
+# this job into .woodpecker/e2e-agent-ready-ca-gate.yml.
+name: e2e-agent-ready-ca-gate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'pkg/agent/routes/**'
+      - 'pkg/agent/proxy/tls/**'
+      - 'tests/e2e/agent-ready-gated-on-ca/**'
+      - '.github/workflows/e2e-agent-ready-ca-gate.yml'
+  pull_request:
+    paths:
+      - 'pkg/agent/routes/**'
+      - 'pkg/agent/proxy/tls/**'
+      - 'tests/e2e/agent-ready-gated-on-ca/**'
+      - '.github/workflows/e2e-agent-ready-ca-gate.yml'
+
+permissions:
+  contents: read
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  e2e:
+    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
+    # The longest healthy job in this repo runs ~32 min, so this is ~2x
+    # headroom and cannot trip a job that is merely slow.
+    timeout-minutes: 60
+    name: /agent/ready gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify docker compose available
+        run: docker compose version
+
+      - name: Run e2e regression
+        run: ./tests/e2e/agent-ready-gated-on-ca/run.sh

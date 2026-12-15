@@ -1,13 +1,32 @@
 package models
 
 import (
+	"encoding/gob"
 	"encoding/json"
-	"errors"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/x/mongo/driver/wiremessage"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/wiremessage"
 	"gopkg.in/yaml.v3"
+)
+
+// MongoDB Wire Protocol OpCodes
+// Reference: https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/
+// Legacy opcodes (deprecated in MongoDB 5.0, removed in 5.1): https://www.mongodb.com/docs/manual/legacy-opcodes/
+const (
+	// Current opcodes
+	OpCodeCompressed wiremessage.OpCode = 2012 // OP_COMPRESSED - Wraps other messages using compression
+	OpCodeMsg        wiremessage.OpCode = 2013 // OP_MSG - Extensible message format (MongoDB 3.6+)
+
+	// Legacy opcodes (for backward compatibility with older MongoDB versions)
+	OpCodeReply       wiremessage.OpCode = 1    // OP_REPLY - Reply to a client request
+	OpCodeUpdate      wiremessage.OpCode = 2001 // OP_UPDATE - Update document
+	OpCodeInsert      wiremessage.OpCode = 2002 // OP_INSERT - Insert document
+	OpCodeGetByOID    wiremessage.OpCode = 2003 // OP_GET_BY_OID - Reserved, not used
+	OpCodeQuery       wiremessage.OpCode = 2004 // OP_QUERY - Query a collection
+	OpCodeGetMore     wiremessage.OpCode = 2005 // OP_GET_MORE - Get more data from a query
+	OpCodeDelete      wiremessage.OpCode = 2006 // OP_DELETE - Delete documents
+	OpCodeKillCursors wiremessage.OpCode = 2007 // OP_KILL_CURSORS - Close cursors
 )
 
 type MongoSpec struct {
@@ -54,6 +73,75 @@ type MongoOpReply struct {
 	Documents      []string `json:"documents" yaml:"documents" bson:"documents"`
 }
 
+// MongoOpUpdate represents the OP_UPDATE (2001) wire protocol message
+// Deprecated in MongoDB 5.0, removed in MongoDB 5.1
+// Format: Header | ZERO | fullCollectionName | flags | selector | update
+// Reference: https://www.mongodb.com/docs/manual/legacy-opcodes/#op_update
+type MongoOpUpdate struct {
+	FullCollectionName string `json:"fullCollectionName" yaml:"fullCollectionName" bson:"fullCollectionName"`
+	Flags              int32  `json:"flags" yaml:"flags" bson:"flags"` // bit 0: Upsert, bit 1: MultiUpdate
+	Selector           string `json:"selector" yaml:"selector" bson:"selector"`
+	Update             string `json:"update" yaml:"update" bson:"update"`
+}
+
+// MongoOpInsert represents the OP_INSERT (2002) wire protocol message
+// Deprecated in MongoDB 5.0, removed in MongoDB 5.1
+// Format: Header | flags | fullCollectionName | documents
+// Reference: https://www.mongodb.com/docs/manual/legacy-opcodes/#op_insert
+type MongoOpInsert struct {
+	Flags              int32    `json:"flags" yaml:"flags" bson:"flags"` // bit 0: ContinueOnError
+	FullCollectionName string   `json:"fullCollectionName" yaml:"fullCollectionName" bson:"fullCollectionName"`
+	Documents          []string `json:"documents" yaml:"documents" bson:"documents"`
+}
+
+// MongoOpDelete represents the OP_DELETE (2006) wire protocol message
+// Deprecated in MongoDB 5.0, removed in MongoDB 5.1
+// Format: Header | ZERO | fullCollectionName | flags | selector
+// Reference: https://www.mongodb.com/docs/manual/legacy-opcodes/#op_delete
+type MongoOpDelete struct {
+	FullCollectionName string `json:"fullCollectionName" yaml:"fullCollectionName" bson:"fullCollectionName"`
+	Flags              int32  `json:"flags" yaml:"flags" bson:"flags"` // bit 0: SingleRemove
+	Selector           string `json:"selector" yaml:"selector" bson:"selector"`
+}
+
+// MongoOpGetMore represents the OP_GET_MORE (2005) wire protocol message
+// Deprecated in MongoDB 5.0, removed in MongoDB 5.1
+// Format: Header | ZERO | fullCollectionName | numberToReturn | cursorID
+// Reference: https://www.mongodb.com/docs/manual/legacy-opcodes/#op_get_more
+type MongoOpGetMore struct {
+	FullCollectionName string `json:"fullCollectionName" yaml:"fullCollectionName" bson:"fullCollectionName"`
+	NumberToReturn     int32  `json:"numberToReturn" yaml:"numberToReturn" bson:"numberToReturn"`
+	CursorID           int64  `json:"cursorID" yaml:"cursorID" bson:"cursorID"`
+}
+
+// MongoOpKillCursors represents the OP_KILL_CURSORS (2007) wire protocol message
+// Deprecated in MongoDB 5.0, removed in MongoDB 5.1
+// Format: Header | ZERO | numberOfCursorIDs | cursorIDs
+// Reference: https://www.mongodb.com/docs/manual/legacy-opcodes/#op_kill_cursors
+type MongoOpKillCursors struct {
+	NumberOfCursorIDs int32   `json:"numberOfCursorIDs" yaml:"numberOfCursorIDs" bson:"numberOfCursorIDs"`
+	CursorIDs         []int64 `json:"cursorIDs" yaml:"cursorIDs" bson:"cursorIDs"`
+}
+
+// MongoOpCompressed represents the OP_COMPRESSED (2012) wire protocol message
+// Used to wrap other opcodes with compression
+// Format: Header | originalOpcode | uncompressedSize | compressorId | compressedMessage
+// compressorId: 0=noop, 1=snappy, 2=zlib, 3=zstd
+// Reference: https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/#op_compressed
+type MongoOpCompressed struct {
+	OriginalOpcode   int32  `json:"originalOpcode" yaml:"originalOpcode" bson:"originalOpcode"`
+	UncompressedSize int32  `json:"uncompressedSize" yaml:"uncompressedSize" bson:"uncompressedSize"`
+	CompressorID     int8   `json:"compressorId" yaml:"compressorId" bson:"compressorId"` // 0=noop, 1=snappy, 2=zlib, 3=zstd
+	CompressedData   []byte `json:"compressedData,omitempty" yaml:"compressedData,omitempty" bson:"compressedData,omitempty"`
+}
+
+// MongoOpUnknown represents an unknown or unsupported wire protocol message
+// This is used as a fallback when the opcode is not recognized
+type MongoOpUnknown struct {
+	Opcode int32  `json:"opcode" yaml:"opcode" bson:"opcode"`
+	Data   []byte `json:"data,omitempty" yaml:"data,omitempty" bson:"data,omitempty"`
+}
+
 type MongoHeader struct {
 	Length     int32              `json:"length" yaml:"length" bson:"length"`
 	RequestID  int32              `json:"requestId" yaml:"requestId" bson:"request_id"`
@@ -65,6 +153,47 @@ type MongoRequest struct {
 	Header    *MongoHeader `json:"header,omitempty" yaml:"header,omitempty" bson:"header,omitempty"`
 	Message   interface{}  `json:"message,omitempty" yaml:"message,omitempty" bson:"message,omitempty"`
 	ReadDelay int64        `json:"read_delay,omitempty" yaml:"read_delay,omitempty" bson:"read_delay,omitempty"`
+}
+
+type MongoResponse struct {
+	Header    *MongoHeader `json:"header,omitempty" yaml:"header,omitempty" bson:"header,omitempty"`
+	Message   interface{}  `json:"message,omitempty" yaml:"message,omitempty" bson:"message,omitempty"`
+	ReadDelay int64        `json:"read_delay,omitempty" yaml:"read_delay,omitempty" bson:"read_delay,omitempty"`
+}
+
+func init() {
+	// gob.RegisterName with an EXPLICIT wire name, not gob.Register, so the name
+	// gob writes into every mocks.gob (and the interface payloads streamed
+	// between the keploy binaries) is fixed here rather than derived from the Go
+	// package path and type name. gob.Register(&T{}) keys the wire on the live
+	// identifier, so renaming or moving one of these types silently changes the
+	// on-disk format and makes previously recorded mocks fail to decode — the
+	// stability gap env-vars.md flags for the gob format. Each literal below is
+	// exactly the name gob.Register produced before, so this is byte-identical on
+	// the wire (verified by the round-trip + golden tests in gob_register_test.go)
+	// and existing mocks keep decoding; the difference is only that a future
+	// rename can no longer move it. Frozen: change a literal only with intent, and
+	// update the golden test.
+	gob.RegisterName("*models.MongoOpMessage", &MongoOpMessage{})
+	gob.RegisterName("*models.MongoOpQuery", &MongoOpQuery{})
+	gob.RegisterName("*models.MongoOpReply", &MongoOpReply{})
+	gob.RegisterName("*models.MongoOpUnknown", &MongoOpUnknown{})
+	// Register the remaining wire-message structs that MongoRequest/
+	// MongoResponse can hold in their interface{} Message field. Mock
+	// persistence is gob-based, and gob cannot encode a concrete type held in
+	// an interface unless that type is registered. Without these, recording an
+	// OP_COMPRESSED frame (or any legacy opcode) fails gob encoding with
+	// "gob: type not registered for interface: models.MongoOpCompressed"; the
+	// gob writer logs the error and skips that mock, so replay has no candidate.
+	// (The mongo/v2 parser decompresses OP_COMPRESSED into its inner opcode, so
+	// this is the safety net for unsupported-compressor fallbacks and legacy
+	// frames.) See TestMongoMessageGobRoundTrip for the regression guard.
+	gob.RegisterName("*models.MongoOpCompressed", &MongoOpCompressed{})
+	gob.RegisterName("*models.MongoOpUpdate", &MongoOpUpdate{})
+	gob.RegisterName("*models.MongoOpInsert", &MongoOpInsert{})
+	gob.RegisterName("*models.MongoOpDelete", &MongoOpDelete{})
+	gob.RegisterName("*models.MongoOpGetMore", &MongoOpGetMore{})
+	gob.RegisterName("*models.MongoOpKillCursors", &MongoOpKillCursors{})
 }
 
 // UnmarshalBSON implements bson.Unmarshaler for mongoRequests because of interface typeof field
@@ -100,8 +229,48 @@ func (mr *MongoRequest) UnmarshalBSON(data []byte) error {
 			return err
 		}
 		mr.Message = &msg
+	case OpCodeUpdate:
+		var msg MongoOpUpdate
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeInsert:
+		var msg MongoOpInsert
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeDelete:
+		var msg MongoOpDelete
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeGetMore:
+		var msg MongoOpGetMore
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeKillCursors:
+		var msg MongoOpKillCursors
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeCompressed:
+		var msg MongoOpCompressed
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
 	default:
-		return errors.New("failed to unmarshal unknown opcode")
+		// Handle unknown opcodes gracefully - store as raw message
+		var msg MongoOpUnknown
+		msg.Opcode = int32(mr.Header.Opcode)
+		msg.Data = aux.Message
+		mr.Message = &msg
 	}
 	return nil
 }
@@ -138,8 +307,48 @@ func (mr *MongoRequest) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		mr.Message = &msg
+	case OpCodeUpdate:
+		var msg MongoOpUpdate
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeInsert:
+		var msg MongoOpInsert
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeDelete:
+		var msg MongoOpDelete
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeGetMore:
+		var msg MongoOpGetMore
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeKillCursors:
+		var msg MongoOpKillCursors
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
+	case OpCodeCompressed:
+		var msg MongoOpCompressed
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
 	default:
-		return errors.New("failed to unmarshal unknown opcode")
+		// Handle unknown opcodes gracefully
+		var msg MongoOpUnknown
+		msg.Opcode = int32(mr.Header.Opcode)
+		msg.Data = aux.Message
+		mr.Message = &msg
 	}
 
 	return nil
@@ -170,12 +379,6 @@ func (mr *MongoRequest) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(aux)
-}
-
-type MongoResponse struct {
-	Header    *MongoHeader `json:"header,omitempty" yaml:"header,omitempty" bson:"header,omitempty"`
-	Message   interface{}  `json:"message,omitempty" yaml:"message,omitempty" bson:"message,omitempty"`
-	ReadDelay int64        `json:"read_delay,omitempty" yaml:"read_delay,omitempty" bson:"read_delay,omitempty"`
 }
 
 // UnmarshalBSON implements bson.Unmarshaler for mongoResponses because of interface typeof field
@@ -210,8 +413,18 @@ func (mr *MongoResponse) UnmarshalBSON(data []byte) error {
 			return err
 		}
 		mr.Message = &msg
+	case OpCodeCompressed:
+		var msg MongoOpCompressed
+		if err := bson.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
 	default:
-		return errors.New("failed to unmarshal unknown opcode")
+		// Handle unknown opcodes gracefully
+		var msg MongoOpUnknown
+		msg.Opcode = int32(mr.Header.Opcode)
+		msg.Data = aux.Message
+		mr.Message = &msg
 	}
 
 	return nil
@@ -249,8 +462,18 @@ func (mr *MongoResponse) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		mr.Message = &msg
+	case OpCodeCompressed:
+		var msg MongoOpCompressed
+		if err := json.Unmarshal(aux.Message, &msg); err != nil {
+			return err
+		}
+		mr.Message = &msg
 	default:
-		return errors.New("failed to unmarshal unknown opcode")
+		// Handle unknown opcodes gracefully
+		var msg MongoOpUnknown
+		msg.Opcode = int32(mr.Header.Opcode)
+		msg.Data = aux.Message
+		mr.Message = &msg
 	}
 
 	return nil
