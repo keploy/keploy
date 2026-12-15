@@ -98,6 +98,12 @@ func estimateMockBytes(m *models.Mock) int {
 	if m.Spec.GRPCResp != nil {
 		est += len(m.Spec.GRPCResp.Body.DecodedData)
 	}
+	if m.Spec.HTTP2Req != nil {
+		est += len(m.Spec.HTTP2Req.URL) + len(m.Spec.HTTP2Req.Body)
+	}
+	if m.Spec.HTTP2Resp != nil {
+		est += len(m.Spec.HTTP2Resp.Body)
+	}
 	for i := range m.Spec.GenericRequests {
 		for j := range m.Spec.GenericRequests[i].Message {
 			est += len(m.Spec.GenericRequests[i].Message[j].Data)
@@ -108,10 +114,61 @@ func estimateMockBytes(m *models.Mock) int {
 			est += len(m.Spec.GenericResponses[i].Message[j].Data)
 		}
 	}
-	est += len(m.Spec.MongoRequests) * 1024
-	est += len(m.Spec.MongoResponses) * 1024
+	for i := range m.Spec.MongoRequests {
+		est += estimateMongoMessageBytes(m.Spec.MongoRequests[i].Message)
+	}
+	for i := range m.Spec.MongoResponses {
+		est += estimateMongoMessageBytes(m.Spec.MongoResponses[i].Message)
+	}
 	est += len(m.Spec.MySQLRequests) * 512
-	est += len(m.Spec.MySQLResponses) * 512
+	for i := range m.Spec.MySQLResponses {
+		est += 256 + len(m.Spec.MySQLResponses[i].Payload)
+	}
+	return est
+}
+
+func estimateMongoMessageBytes(msg any) int {
+	est := 256
+	switch v := msg.(type) {
+	case *models.MongoOpMessage:
+		if v != nil {
+			for _, s := range v.Sections {
+				est += len(s)
+			}
+		}
+	case *models.MongoOpReply:
+		if v != nil {
+			for _, d := range v.Documents {
+				est += len(d)
+			}
+		}
+	case *models.MongoOpQuery:
+		if v != nil {
+			est += len(v.FullCollectionName) + len(v.Query) + len(v.ReturnFieldsSelector)
+		}
+	case *models.MongoOpInsert:
+		if v != nil {
+			est += len(v.FullCollectionName)
+			for _, d := range v.Documents {
+				est += len(d)
+			}
+		}
+	case *models.MongoOpUpdate:
+		if v != nil {
+			est += len(v.FullCollectionName) + len(v.Selector) + len(v.Update)
+		}
+	case *models.MongoOpDelete:
+		if v != nil {
+			est += len(v.FullCollectionName) + len(v.Selector)
+		}
+	case *models.MongoOpCompressed:
+		if v != nil {
+			est += len(v.CompressedData)
+			if int(v.UncompressedSize) > len(v.CompressedData) {
+				est += int(v.UncompressedSize)
+			}
+		}
+	}
 	return est
 }
 
