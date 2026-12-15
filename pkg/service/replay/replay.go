@@ -2620,6 +2620,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	startTime := time.Now()
 	pruneBefore := startTime.UTC()
+	// appWait is how long this set spends waiting for its application to be
+	// ready: the user's --delay, or the health URL poll. That is not test
+	// execution, so the time reported for the set and the run leaves it out.
+	var appWait time.Duration
 	// notReady is why the set's application never got ready, under the
 	// proven switch (readiness_proven.go): the set runs no test and is not
 	// judged.
@@ -2695,7 +2699,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			Status:    string(models.TestSetStatusNoTestsToRun),
 			Total:     0,
 			Ignored:   0,
-			TimeTaken: time.Since(startTime).String(),
+			TimeTaken: subtractWait(time.Since(startTime), appWait).String(),
 			CmdUsed:   r.config.Test.CmdUsed,
 			Proven:    provenswitch.On(),
 		}
@@ -2709,7 +2713,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	if wholeSetIgnored(r.config.Test.IgnoredTests, testSetID) {
-		timeTaken := time.Since(startTime)
+		timeTaken := subtractWait(time.Since(startTime), appWait)
 		testReport := &models.TestReport{
 			Version:   models.GetVersion(),
 			TestSet:   testSetID,
@@ -3414,7 +3418,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 		filteredMocks, unfilteredMocks, err := loadMocksForAgent()
 		if refusal := mockRefusal(ctx, err); refusal != nil {
-			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime.Add(appWait))
 		}
 		if err != nil {
 			return models.TestSetStatusFailed, err
@@ -3524,7 +3528,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		r.keptAppWaited = true
 		if !waitsForApp(serveTest, r.isFirstTestSet) {
 			r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet && composeRestart == nil); !ready && why == "" {
+		} else if ready, why := r.appReadyTimed(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet && composeRestart == nil, &appWait); !ready && why == "" {
 			return neverReady(beforeAccept)
 		} else if !ready {
 			notReady = why
@@ -3542,7 +3546,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err := r.ensureAgentHoldsStoredMocks(ctx, testRunID, testSetID, outgoingOpts, filteredMocks, unfilteredMocks,
 			totalConsumedMocks, useMappingBased, testCases); err != nil {
 			if refusal := mockRefusal(ctx, err); refusal != nil {
-				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime.Add(appWait))
 			}
 			return models.TestSetStatusFailed, err
 		}
@@ -3563,7 +3567,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 		filteredMocks, unfilteredMocks, err := loadMocksForAgent()
 		if refusal := mockRefusal(ctx, err); refusal != nil {
-			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime.Add(appWait))
 		}
 		if err != nil {
 			return models.TestSetStatusFailed, err
@@ -3751,13 +3755,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.keptAppWaited = true
 			if !waitsForApp(serveTest, r.isFirstTestSet) {
 				r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-			} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet); !ready && why == "" {
+			} else if ready, why := r.appReadyTimed(runTestSetCtx, testCases, testSetID, true, serveTest && !r.isFirstTestSet, &appWait); !ready && why == "" {
 				return neverReady(beforeAccept)
 			} else if !ready {
 				notReady = why
 			}
 
-		} else if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, false, false); !ready && why == "" {
+		} else if ready, why := r.appReadyTimed(runTestSetCtx, testCases, testSetID, false, false, &appWait); !ready && why == "" {
 			// An application keploy did not start (no command): under the
 			// proven switch the first test's address must take a connect.
 			return models.TestSetStatusUserAbort, context.Canceled
@@ -3768,7 +3772,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A base path replays against an application already running: under the
 	// proven switch, the first test's address must take a connect first.
 	if r.noAgent {
-		if ready, why := r.appReady(runTestSetCtx, testCases, testSetID, false, false); !ready && why == "" {
+		if ready, why := r.appReadyTimed(runTestSetCtx, testCases, testSetID, false, false, &appWait); !ready && why == "" {
 			return models.TestSetStatusUserAbort, context.Canceled
 		} else if !ready {
 			notReady = why
@@ -3794,7 +3798,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		Version:   models.GetVersion(),
 		Total:     testCasesCount,
 		Status:    string(models.TestStatusRunning),
-		TimeTaken: time.Since(startTime).String(),
+		TimeTaken: subtractWait(time.Since(startTime), appWait).String(),
 		CmdUsed:   r.config.Test.CmdUsed,
 		Proven:    provenswitch.On(),
 	}
@@ -6558,7 +6562,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// opted into the assertion. The count and a sample still surface here.
 	r.warnUnexercisedDependencies(testSetID, depMissingTests)
 
-	timeTaken := time.Since(startTime)
+	timeTaken := subtractWait(time.Since(startTime), appWait)
 
 	testCaseResults, resultsErr := r.reportDB.GetTestCaseResults(runTestSetCtx, testRunID, testSetID)
 	if resultsErr != nil {
@@ -10048,7 +10052,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 				summaryFormat += "\tTotal test ignored: %s\n"
 				summaryArgs = append(summaryArgs, totalTestIgnoredSnapshot)
 			}
-			summaryFormat += "\tTotal time taken: %s\n"
+			summaryFormat += "\tTotal test execution time: %s\n"
 			summaryArgs = append(summaryArgs, totalTestTimeTakenStr)
 
 			if _, err := pp.Fprintf(r.out(), summaryFormat, summaryArgs...); err != nil {
@@ -10134,7 +10138,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 			if totalTestIgnoredSnapshot > 0 {
 				_, _ = fmt.Fprintf(r.out(), "\tTotal test ignored: %d\n", totalTestIgnoredSnapshot)
 			}
-			_, _ = fmt.Fprintf(r.out(), "\tTotal time taken: %s\n", totalTestTimeTakenStr)
+			_, _ = fmt.Fprintf(r.out(), "\tTotal test execution time: %s\n", totalTestTimeTakenStr)
 
 			header := "\n\tTest Suite Name\t\tTotal Test\tPassed\t\tFailed"
 			if totalTestObsoleteSnapshot > 0 {
