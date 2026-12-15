@@ -529,7 +529,9 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 // compareGRPCWithSchemas is the gRPC comparison both replay sites run. The
 // verdict is the field-number comparison of the recorded bodies; the schemas
 // only (a) translate noise written by field name into field numbers, (b) say
-// which repeated fields are maps (compared in any order), (c) let a body
+// which repeated fields are maps (compared in any order) and which are
+// repeated scalars (a packed list compared as its elements in any order when
+// order is ignored, with the recorded schema alone), (c) let a body
 // difference be graded as a JSON one, and (d) show a failure's bodies with
 // field names in Result.GrpcDecode.
 //
@@ -547,7 +549,14 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 		extra = append(extra, grpcMatcher.WithNoiseGuards(nn.guards))
 	}
 	if grade, md := view.noiseSchema(); grade != nil {
-		extra = append(extra, grpcMatcher.WithUnorderedFieldSet(r.grpcSchemas.walk(grade, view.method, md).mapSet))
+		walked := r.grpcSchemas.walk(grade, view.method, md)
+		extra = append(extra, grpcMatcher.WithUnorderedFieldSet(walked.mapSet))
+		if grade == view.expected {
+			// Only with the schema the recording was read with, as the
+			// learner's shapes (FieldShapes): another one's repeated
+			// scalar may have been a string when recorded.
+			extra = append(extra, grpcMatcher.WithPackedFieldSet(walked.packed))
+		}
 		// Grading reads both sides with ONE schema, the one the noise is
 		// read with, as the verdict compares them by field number: read with
 		// two, a renamed field would look removed on one side and added on
@@ -650,6 +659,10 @@ type schemaWalk struct {
 	visited int
 	// mapSet is maps as the set the comparison reads, built once per walk.
 	mapSet map[string]bool
+	// packed are the repeated scalar fields, by field-number path, those
+	// inside a map's value included (which shapes leaves out), as the set
+	// the comparison reads (grpcMatcher.WithPackedFieldSet).
+	packed map[string]models.GrpcFieldShape
 	// complete says every field a name path can reach was visited. A
 	// recursive type is followed maxTypeRepeats levels deep and the walk
 	// stops after maxWalkFields fields, so a deeper map keeps its order (as
@@ -674,7 +687,7 @@ const (
 // first; the messages inside map values, where only nested maps matter, after,
 // so the budget running out there cannot hide them.
 func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
-	w := schemaWalk{complete: true, shapes: map[string]models.GrpcFieldShape{}}
+	w := schemaWalk{complete: true, shapes: map[string]models.GrpcFieldShape{}, packed: map[string]models.GrpcFieldShape{}}
 	seen := map[protoreflect.FullName]int{}
 	type deferred struct {
 		m      protoreflect.MessageDescriptor
@@ -718,6 +731,14 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			}
 			if !mapsOnly && !fd.IsMap() {
 				w.shapes[np] = fieldShape(fd)
+			}
+			if !fd.IsMap() && fd.IsList() {
+				// Inside a map's value too (mapsOnly), where no name
+				// path reaches: the comparison sorts such a list all
+				// the same.
+				if shape := fieldShape(fd); shape.Kind == models.GrpcFieldScalar {
+					w.packed[np] = shape
+				}
 			}
 			switch {
 			case fd.IsMap():
@@ -883,10 +904,12 @@ func (g *grpcSchemas) walk(s *protoschema.Schema, method string, md protoreflect
 // failed on its status, headers or message count, or one whose assertions
 // replaced the comparison) the first (MessageIndex: which message of a
 // stream). bodiesCompared is false when assertions replaced the comparison.
-// The verdict and BodyResult -- the recorded protoscope the comparison read,
-// which reports and noise learners consume -- are not touched. Both sides
-// are decoded or neither is: a recorded side with no schema leaves both as
-// recorded, with the reason. The console's diff, printed by the comparison,
+// The verdict and BodyResult -- the protoscope the comparison read, as it
+// canonicalized it (fields sorted; with order ignored, a repeated scalar's
+// elements one per line, however they were packed), which reports and noise
+// learners consume -- are not touched. Both sides are decoded or neither
+// is: a recorded side with no schema leaves both as recorded, with the
+// reason. The console's diff, printed by the comparison,
 // shows the recorded form.
 func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView, expMsgs, actMsgs []models.GrpcLengthPrefixedMessage, bodiesCompared bool) {
 	if res == nil || view == nil {

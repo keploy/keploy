@@ -1048,3 +1048,86 @@ func TestATestCasesNumberKeyInAnyCaseKeepsItsField(t *testing.T) {
 		}
 	}
 }
+
+// Order ignored, a packed repeated scalar (flags, one field holding every
+// element) compares as its elements in any order with protos, as its JSON
+// array does; order kept, a permutation still fails.
+func TestAPackedListPermutedPassesIgnoringOrderWithProtos(t *testing.T) {
+	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
+	for _, ignoreOrdering := range []bool{true, false} {
+		r := protoReplayer(t)
+		r.config.Test.IgnoreOrdering = ignoreOrdering
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass != ignoreOrdering {
+			t.Errorf("ignoring order %v: passed %v", ignoreOrdering, pass)
+		}
+	}
+	// Other elements fail, order ignored or not.
+	r := protoReplayer(t)
+	r.config.Test.IgnoreOrdering = true
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp("1: {\"o-1\"}\n5: {`000001`}")); pass {
+		t.Error("a packed list of other elements passed")
+	}
+}
+
+// A repeated scalar inside a map's value, where no name path reaches, is
+// compared as its elements in any order too when order is ignored.
+func TestAPackedListInAMapValuePermutedPassesIgnoringOrder(t *testing.T) {
+	dir := t.TempDir()
+	const proto = `syntax = "proto3";
+package demo;
+service Orders { rpc Read(ReadReq) returns (Order); }
+message ReadReq { string id = 1; }
+message Lines { repeated int32 qty = 1; }
+message Order {
+  string id = 1;
+  map<string, Lines> lines = 9;
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "orders.proto"), []byte(proto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Test.ProtoDir = dir
+	cfg.Test.IgnoreOrdering = true
+	r := &Replayer{config: cfg, logger: zap.NewNop()}
+	body := func(qty string) string {
+		return "1: {\"o-1\"}\n9: {\n  1: {\"a\"}\n  2: {1: {`" + qty + "`}}\n}"
+	}
+	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030102"))); !pass {
+		t.Error("a map value's list in another order failed")
+	}
+	if pass, _ := compareWithProtos(r, ordersCase(body("010203"), nil), ordersResp(body("030104"))); pass {
+		t.Error("a map value's list of other elements passed")
+	}
+}
+
+// Only the schema the recording is read with says a field is a repeated
+// scalar: with no upload defining the method (the run's protos grade it),
+// the recorded field may have been a string, so its bytes compare as
+// written.
+func TestAPackedListIsSortedOnlyWithTheRecordedSchema(t *testing.T) {
+	other := ordersSchema(t, `syntax = "proto3";
+package other;
+service Other { rpc Get(G) returns (G); }
+message G { string id = 1; }
+`)
+	const rec, live = "1: {\"o-1\"}\n5: {`010001`}", "1: {\"o-1\"}\n5: {`000101`}"
+	for name, src := range map[string]*fakeSchemas{
+		"an upload without the method": {recorded: map[string]*protoschema.Schema{"set-1": other}, recordedLabel: "release:app:v1"},
+		"no upload":                    {},
+	} {
+		r := protoReplayer(t)
+		r.config.Test.IgnoreOrdering = true
+		r.SetGrpcSchemaSource(src)
+		if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); pass {
+			t.Errorf("%s: a list sorted by the run's protos passed", name)
+		}
+	}
+	// The recorded release's own schema sorts it.
+	r := protoReplayer(t)
+	r.config.Test.IgnoreOrdering = true
+	r.SetGrpcSchemaSource(&fakeSchemas{recorded: map[string]*protoschema.Schema{"set-1": ordersSchema(t, ordersProto)}, recordedLabel: "release:app:v1"})
+	if pass, _ := compareWithProtos(r, ordersCase(rec, nil), ordersResp(live)); !pass {
+		t.Error("with the recorded release's schema, a list in another order failed")
+	}
+}

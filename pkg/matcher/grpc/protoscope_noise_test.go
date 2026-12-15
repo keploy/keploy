@@ -381,10 +381,11 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 			t.Errorf("elements holding most of another's list, %s: paths %v skipped %v; want 4 UNSTABLE_ORDER", tc.name, paths, skipped)
 		}
 	}
-	// Order ignored, a packed list's elements in another order are no drift
-	// (the matcher compared its bytes as written): refused, not learned.
+	// Order ignored, a packed list the matcher left as written (mergePacked)
+	// holding its elements in another order is no drift: refused, not
+	// learned, as a path would excuse any later value.
 	if paths, skipped := protoscopeNoisePathsWith("2: {`010203`}", "2: {`030102`}", packed, nil, true); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}}) {
-		t.Errorf("ignoring order, a packed list permuted: paths %v skipped %v; want 2 ORDER_AMBIGUOUS", paths, skipped)
+		t.Errorf("ignoring order, a packed list left as written, permuted: paths %v skipped %v; want 2 ORDER_AMBIGUOUS", paths, skipped)
 	}
 	// A value its pattern allowed is no packed list: its mark's class is
 	// not read as elements.

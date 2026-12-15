@@ -27,6 +27,10 @@ type matchOptions struct {
 	// unordered names, by field-number path, the repeated fields whose
 	// elements compare in any order even when order is kept (WithUnorderedFields).
 	unordered map[string]bool
+	// packed names, by field-number path, the repeated scalar fields, each
+	// by its shape, compared as their elements in any order when order is
+	// ignored (WithPackedFieldSet).
+	packed map[string]models.GrpcFieldShape
 	// decode shows a recorded body with field names, for grading a body
 	// difference as a JSON one (WithAssessmentDecoder); nil: none.
 	decode func(expected, actual string) (expJSON, actJSON string, ok bool)
@@ -98,6 +102,22 @@ func WithUnorderedFieldSet(set map[string]bool) MatchOption {
 	return func(o *matchOptions) {
 		if len(set) > 0 {
 			o.unordered = set
+		}
+	}
+}
+
+// WithPackedFieldSet names, by field-number path, the repeated scalar fields
+// (a schema knows them; protoscope text does not), each by its shape: with
+// order ignored, such a list -- packed in one or more records, or written
+// one element per line -- compares as its elements in any order, as a JSON
+// array of scalars does: their order and packing are ignored (packed or one
+// element per line, in records split anyhow), each element's own bytes
+// compared as with order kept. The set is read, never
+// written.
+func WithPackedFieldSet(set map[string]models.GrpcFieldShape) MatchOption {
+	return func(o *matchOptions) {
+		if len(set) > 0 {
+			o.packed = set
 		}
 	}
 }
@@ -400,7 +420,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	cmps := make([]msgComparison, 0, compareCount)
 	for msgIdx := 0; msgIdx < compareCount; msgIdx++ {
 		cmp := compareGrpcMessage(msgIdx, indexed, expMsgs[msgIdx], actMsgs[msgIdx],
-			differences, result, bodyNoise, ignoreOrdering, mo.unordered, mo.warnOnce, logger)
+			differences, result, bodyNoise, ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed}, mo.warnOnce, logger)
 		for k, i := range cmp.rows {
 			bodyRows[k] = i
 		}
@@ -1142,7 +1162,7 @@ func compareGrpcMessage(
 	result *models.Result,
 	bodyNoise map[string][]string,
 	ignoreOrdering bool,
-	unordered map[string]bool,
+	ord canonOrder,
 	warnOnce func(key string) bool,
 	logger *zap.Logger,
 ) msgComparison {
@@ -1255,8 +1275,7 @@ func compareGrpcMessage(
 			logger.Warn("these gRPC body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
 				zap.Strings("noise", invalid))
 		}
-		expCanon := canonicalizeWith(expectedDecodedData, keepOrder, unordered)
-		actCanon := canonicalizeWith(actualDecodedData, keepOrder, unordered)
+		expCanon, actCanon := canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
 		decodedDataNormal = expCanon == actCanon
 		if !decodedDataNormal && keepOrder && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
 			decodedMessage = reorderedRepeatedMessage

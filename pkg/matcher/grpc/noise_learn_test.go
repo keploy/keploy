@@ -454,3 +454,29 @@ func TestFieldValuesAt(t *testing.T) {
 		t.Errorf("text that is not fields: %q", got)
 	}
 }
+
+// Order ignored, a repeated scalar the matcher read as one list (its
+// elements one per line) is learned as a list is: a list of another length
+// is refused, not excused whole, with or without the schema's shapes; and
+// a field left as written for a noise mark is not excused whole (the path
+// would cover the marked value, steady on both sides).
+func TestNoiseFieldPathsOfAListComparedIgnoringOrder(t *testing.T) {
+	packed := WithPackedFieldSet(map[string]models.GrpcFieldShape{"3": {Kind: models.GrpcFieldScalar, Repeated: true}})
+	for _, withShapes := range []bool{false, true} {
+		for _, rec := range []string{"1: {\"o-1\"}\n3: {`0102`}", "1: {\"o-1\"}\n3: 1\n3: 2"} {
+			_, res := Match(grpcTestCase(rec, nil), grpcActual("1: {\"o-1\"}\n3: {`020103`}"), map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
+			if withShapes {
+				res.GrpcDecode = &models.GrpcDecodeInfo{FieldShapes: map[string]models.GrpcFieldShape{"1": {Kind: models.GrpcFieldString}, "3": {Kind: models.GrpcFieldScalar, Repeated: true}}, OpaqueFieldsComplete: true}
+			}
+			paths, skipped, why, _ := NoiseFieldPaths(*res, true)
+			if len(paths) != 0 || why != "" || !slices.Contains(skipped, matcher.NoiseSkip{Path: "3", Reason: matcher.NoiseSkipArrayLength}) {
+				t.Errorf("shapes %v, %q: a list gaining an element: paths %v skipped %v why %q; want 3 ARRAY_LENGTH", withShapes, rec, paths, skipped, why)
+			}
+		}
+	}
+	_, res := Match(grpcTestCase("1: {\"o-1\"}\n3: 7\n3: {`0102`}", map[string][]string{"body.3": {"^7$"}}), grpcActual("1: {\"o-1\"}\n3: 7\n3: {`0201`}"), map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
+	paths, skipped, _, _ := NoiseFieldPaths(*res, true)
+	if len(paths) != 0 || !slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool { return s.Path == "3" }) {
+		t.Errorf("a field left as written for its noise mark: paths %v skipped %v; want 3 refused", paths, skipped)
+	}
+}

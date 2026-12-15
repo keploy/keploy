@@ -89,6 +89,15 @@ func timeFields(s, prefix string, depth int, keys map[string]bool) {
 			keys["body."+path] = true
 			continue
 		}
+		if text, ok := messageAsText(inner); ok && strings.TrimSpace(text) == text && pkg.IsTime(text) {
+			// A time string protoscope read as a message (its digits
+			// happened to parse as fields): a time by its text. A
+			// message whose tag and length bytes are spaces (a 10-byte
+			// date string in a wrapper, read as "\n\n2024-12-15") is not
+			// one: its field is the time, found below.
+			keys["body."+path] = true
+			continue
+		}
 		timeFields(inner, path, depth+1, keys)
 	}
 }

@@ -134,11 +134,13 @@ jobs:
       # then passes (a value protoscope reads as a float, its bits written as
       # a remark after its parents' braces, included), an answer of another
       # shape (a field added, removed or of another wire type) still fails,
-      # and a repeated message answered in another order is refused once, at
-      # the list, as its order changing. Both sides this PR's build: keploy
+      # a repeated message answered in another order is refused once, at
+      # the list, as its order changing, and, read with the answer's .proto,
+      # a packed repeated scalar in another order passes with order ignored
+      # and fails with it kept. Both sides this PR's build: keploy
       # test's grading of a body with no schema is what this checks (the
       # learner, verdict, is built from this checkout in any cell).
-      - name: Run no-schema gRPC noise e2e (nested fields learned by number; a shape change still fails; a reorder is refused at the list)
+      - name: Run no-schema gRPC noise e2e (nested fields learned by number; a shape change still fails; a reorder is refused at the list; a packed list compares in any order with order ignored)
         if: ${{ !cancelled() && matrix.config.job == 'record_build_replay_build' }}
         env:
           RECORD_BIN: ${{ steps.record.outputs.path }}

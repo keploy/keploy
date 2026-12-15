@@ -50,9 +50,15 @@ import (
 //     drifted, or gained or lost elements, too) NoiseSkipOrderAmbiguous;
 //     A packed list (the schema's shape: a repeated scalar, one field
 //     holding every element) is judged by the same rule, its elements
-//     in another order NoiseSkipUnstableOrder at its field; with
-//     ignoreOrdering, the same elements in another order (which the
-//     matcher compared as written) NoiseSkipOrderAmbiguous;
+//     in another order NoiseSkipUnstableOrder at its field. With
+//     ignoreOrdering the matcher writes its elements one per line and
+//     sorts them (WithPackedFieldSet), so the same elements in another
+//     order are no difference; a list it left as written (mergePacked: a
+//     block holding a noise mark, a group, a scalar of another wire
+//     class, bytes after a record, or a list past its element budget)
+//     holding the same elements in another order is
+//     NoiseSkipOrderAmbiguous, and a path for records beside a marked
+//     value would cover that value too: NoiseSkipOverBroad;
 //   - a path that names a field occurrence that did not drift as well (a
 //     path covers every element of a repeated field): NoiseSkipOverBroad;
 //   - a field whose drifted occurrences hold the same values on both sides,
@@ -184,9 +190,11 @@ func protoscopeNoisePathsWith(expected, actual string, shapes map[string]models.
 		case !ignoreOrdering && !inOpaque(np) && packedReordered(d.packedExp[np], d.packedAct[np], shapes[np]):
 			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipUnstableOrder})
 		case ignoreOrdering && !insideOpaque(np) && packedSameElements(d.packedExp[np], d.packedAct[np], shapes[np]):
-			// Order ignored, a packed list holding the same elements in
-			// another order: the matcher compares its bytes as written,
-			// so no value of it drifted, and a path would excuse any.
+			// Order ignored, a packed list the matcher left as written
+			// (mergePacked: a block it could not read as elements, or
+			// past its element budget) holding the same elements in
+			// another order: no value of it drifted, and a path would
+			// excuse any.
 			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipOrderAmbiguous})
 		default:
 			paths = append(paths, np)

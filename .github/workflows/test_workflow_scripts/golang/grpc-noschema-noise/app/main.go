@@ -10,6 +10,7 @@
 //	12: 7.5                                (a double)
 //	11: {1: "room 1", 2: 1}                (a repeated message: two rooms, in order)
 //	11: {1: "room 2", 2: 2}
+//	13: [4, 5, 6]                          (a packed repeated int32: one field, three elements)
 //
 // Field 5.9, nested, changes every call. Field 7.8 is SLOT, a time slot the
 // lane sets per run: "54:55" reads, by chance, as a message holding a
@@ -19,7 +20,8 @@
 // "added" adds field 6, "removed" drops field 1, "wire" writes field 2 as
 // a string and "reordered" answers room 3, then room 1 (field 11): room 1
 // moved to the second place, room 2 drifted to room 3, a reorder with a
-// drift, no room at its recorded position.
+// drift, no room at its recorded position. "permuted" answers field 13's
+// elements in another order (6, 4, 5), nothing else changed.
 // "app call" makes one call to a running server.
 package main
 
@@ -94,6 +96,16 @@ func answer(shape, slot string) []byte {
 		b = protowire.AppendTag(b, 11, protowire.BytesType)
 		b = protowire.AppendBytes(b, msg)
 	}
+	codes := []uint64{4, 5, 6}
+	if shape == "permuted" {
+		codes = []uint64{6, 4, 5}
+	}
+	var packed []byte
+	for _, c := range codes {
+		packed = protowire.AppendVarint(packed, c)
+	}
+	b = protowire.AppendTag(b, 13, protowire.BytesType)
+	b = protowire.AppendBytes(b, packed)
 	if shape == "added" {
 		b = protowire.AppendTag(b, 6, protowire.BytesType)
 		b = protowire.AppendString(b, "room 4")

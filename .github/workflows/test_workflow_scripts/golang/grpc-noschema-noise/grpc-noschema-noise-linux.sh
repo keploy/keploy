@@ -29,6 +29,12 @@
 #      order changing (UNSTABLE_ORDER at 11), learning nothing: not each
 #      room's fields paired with the other room's, which, no position
 #      holding the recorded values, would read as drifts and go green.
+#   6. keploy test with the answer's .proto (--proto-dir proto/, so keploy
+#      knows field 13 is a repeated int32, its elements packed in one
+#      field) of an app answering field 13's elements in another order:
+#      passes with order ignored, as a JSON array would (before, the
+#      elements were compared as the packed bytes they came in, in order,
+#      and it failed), and fails with order kept, as a value changed.
 # Port: 50072 (app). Env: RECORD_BIN, REPLAY_BIN.
 set -uo pipefail
 
@@ -115,6 +121,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# shellcheck disable=SC2024 # the log is this user's, in its own work dir
 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c ./grpc-app \
     --generateGithubActions=false --disable-tele >record.log 2>&1 </dev/null &
 REC_PID=$!
@@ -132,11 +139,13 @@ ID="$(basename "$CASE" .yaml)"
 # against the app answering in that shape, with that time slot (field 7.8;
 # the recorded 09:00 when none) and keploy test's flags; VERDICT is the
 # test's "status risk categories". Order is kept, as auto-replay keeps it
-# and verdict learn reads the comparison.
+# and verdict learn reads the comparison, unless the flags given set
+# --ignore-ordering again (step 6): the last one given wins.
 replay() {
     local before name="$1" shape="$2" slot="${3:-}"
     shift $(($# < 3 ? $# : 3))
     before="$(newest_run)"
+    # shellcheck disable=SC2024 # the log is this user's, in its own work dir
     sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env SHAPE=$shape SLOT=$slot ./grpc-app" \
         --delay 3 --generateGithubActions=false --disable-tele --ignore-ordering=false "$@" >"$name.log" 2>&1 </dev/null
     own
@@ -200,11 +209,17 @@ expect "5 (a list reordered)" "FAILED MEDIUM SCHEMA_UNCHANGED"
 [ "$(cat learn-reordered.log)" = "$ID refused: [11=UNSTABLE_ORDER]" ] ||
     fail "5 (a list reordered): the learner did not refuse field 11 alone, as UNSTABLE_ORDER"
 
+# 6. A packed list in another order, read with its .proto.
+replay permuted-ignored permuted "" --proto-dir "$WORK/src/proto" --ignore-ordering=true
+expect "6 (a packed list in another order, order ignored)" "PASSED - -"
+replay permuted-kept permuted "" --proto-dir "$WORK/src/proto"
+expect "6 (a packed list in another order, order kept)" "FAILED MEDIUM SCHEMA_UNCHANGED"
+
 if [ "$FAIL" -eq 0 ]; then
     echo "grpc-noschema-noise e2e passed"
 else
     echo "grpc-noschema-noise e2e FAILED ($FAIL)"
-    for f in record changed learned pattern narrow added removed wire reordered; do
+    for f in record changed learned pattern narrow added removed wire reordered permuted-ignored permuted-kept; do
         echo "== $f"
         grep -aE 'ERROR|error|FAILED|PASSED' "$f.log" 2>/dev/null | tail -5
     done
