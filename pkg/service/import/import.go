@@ -640,7 +640,7 @@ type ItemsContainer struct {
 
 type PostmanItem struct {
 	Name      string              `json:"name"`
-	Variables []map[string]string `json:"variable,omitempty"`
+	Variables []map[string]interface{} `json:"variable,omitempty"`
 	Item      []PostmanItemNode   `json:"item"`
 }
 
