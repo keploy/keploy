@@ -1089,8 +1089,8 @@ func TestMaybeStartRespSpillPreservesHeadLenForMarks(t *testing.T) {
 		rs := &respSpillState{}
 		defer rs.close()
 		frame := &messageFrame{response: true, reqMethod: http.MethodGet, body: chunkedBody{response: true}}
-		if _, err := readResponseV2OrStop(ctx, stream, &msg, rs, frame, &writes, nil, nil, false); err != nil {
-			t.Fatalf("readResponseV2OrStop(withSpill=%v): %v", withSpill, err)
+		if _, err := readResponseV2OrStopWithOpenTracker(ctx, stream, &msg, rs, frame, &writes, nil, nil, false, nil, nil); err != nil {
+			t.Fatalf("readResponseV2OrStopWithOpenTracker(withSpill=%v): %v", withSpill, err)
 		}
 		if withSpill {
 			if !rs.active || rs.spill == nil {
@@ -1700,7 +1700,7 @@ func TestReadResponseV2OrStop_MalformedHeaderConsumesPeekedChunk(t *testing.T) {
 		defer rs.close()
 		frame := &messageFrame{response: true, reqMethod: http.MethodGet, body: chunkedBody{response: true}}
 
-		_, err := readResponseV2OrStop(context.Background(), stream, &msg, rs, frame, nil, nil, nil, false)
+		_, err := readResponseV2OrStopWithOpenTracker(context.Background(), stream, &msg, rs, frame, nil, nil, nil, false, nil, nil)
 		if err == nil {
 			t.Fatal("expected parse error for conflicting Content-Length headers, got nil")
 		}
@@ -1715,9 +1715,9 @@ func TestReadResponseV2OrStop_MalformedHeaderConsumesPeekedChunk(t *testing.T) {
 		defer rs.close()
 		frame := &messageFrame{response: true, reqMethod: http.MethodGet, body: chunkedBody{response: true}}
 
-		transitioned, done, err := maybeStartRespSpill(context.Background(), &msg, rs, frame, false)
+		transitioned, done, err := maybeStartRespSpillWithOpenTracker(context.Background(), &msg, rs, frame, false, nil, time.Time{})
 		if transitioned || done || err != nil {
-			t.Fatalf("maybeStartRespSpill(badResp) = (%v, %v, %v), want (false, false, nil)", transitioned, done, err)
+			t.Fatalf("maybeStartRespSpillWithOpenTracker(badResp) = (%v, %v, %v), want (false, false, nil)", transitioned, done, err)
 		}
 	})
 }

@@ -147,7 +147,7 @@ func looksLikeNewHTTPRequestPrefix(b []byte) (matched bool, needMore bool) {
 	return false, true
 }
 
-// drainPendingRefusedBodyV2 runs at the start of the next recordV2 loop
+// drainPendingRefusedBodyV2Gap runs at the start of the next recordV2 loop
 // iteration after a keep-alive Expect: 100-continue refusal. If the client
 // sent its refused body anyway (Apache HttpClient 5 terminateRequest,
 // curl --keep-sending-on-error), it consumes and discards exactly that framed
@@ -155,10 +155,6 @@ func looksLikeNewHTTPRequestPrefix(b []byte) (matched bool, needMore bool) {
 // If the client skipped the body and sent a new request directly, it leaves
 // the new request untouched (returning any partial first-line bytes read in
 // carry, never crossing the header section boundary).
-func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFraming) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
-	return drainPendingRefusedBodyV2Gap(stream, f, nil)
-}
-
 func drainPendingRefusedBodyV2Gap(stream *fakeconn.FakeConn, f refusedExpectBodyFraming, gap *http1GapState) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
 	c, perr := stream.Peek()
 	if perr != nil {

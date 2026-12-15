@@ -791,9 +791,9 @@ func TestExpectContinue_DrainPendingRefusedBodyV2_NewlineAndOverflowChunk(t *tes
 		close(ch)
 		fc := fakeconn.New(ch, nil, nil)
 
-		carry, first, hasFirst, err := drainPendingRefusedBodyV2(fc, refusedExpectBodyFraming{contentLength: 16})
+		carry, first, hasFirst, err := drainPendingRefusedBodyV2Gap(fc, refusedExpectBodyFraming{contentLength: 16}, nil)
 		if err != nil {
-			t.Fatalf("drainPendingRefusedBodyV2: %v", err)
+			t.Fatalf("drainPendingRefusedBodyV2Gap: %v", err)
 		}
 		if !hasFirst || first.ConnSeq != 10 {
 			t.Fatalf("first chunk = (%v, seq=%d), want (true, 10)", hasFirst, first.ConnSeq)
@@ -817,9 +817,9 @@ func TestExpectContinue_DrainPendingRefusedBodyV2_NewlineAndOverflowChunk(t *tes
 		close(ch)
 		fc := fakeconn.New(ch, nil, nil)
 
-		carry, first, hasFirst, err := drainPendingRefusedBodyV2(fc, refusedExpectBodyFraming{contentLength: 4})
+		carry, first, hasFirst, err := drainPendingRefusedBodyV2Gap(fc, refusedExpectBodyFraming{contentLength: 4}, nil)
 		if err != nil {
-			t.Fatalf("drainPendingRefusedBodyV2: %v", err)
+			t.Fatalf("drainPendingRefusedBodyV2Gap: %v", err)
 		}
 		if !hasFirst || first.ConnSeq != 20 || !first.ReadAt.Equal(t2) {
 			t.Fatalf("overflow first chunk = (%v, seq=%d, at=%v), want (true, 20, %v)", hasFirst, first.ConnSeq, first.ReadAt, t2)

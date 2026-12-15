@@ -218,26 +218,13 @@ func (rs *respSpillState) writeBody(p []byte) {
 	}
 }
 
-// readResponseV2OrStop is readMessageV2OrStop for HTTP/1 responses, adding:
+// readResponseV2OrStopWithOpenTracker is readMessageV2OrStopWithOpenTracker for
+// HTTP/1 responses, adding:
 //  1. one-shot pre-allocation for medium known Content-Length bodies (avoiding
 //     slice-doubling garbage), and
 //  2. streaming disk spill once a response body reaches largeRespSpillThreshold
 //     so multi-tens-of-MiB responses keep <1 MiB in RAM while draining from
 //     DestStream.
-func readResponseV2OrStop(
-	ctx context.Context,
-	stream *fakeconn.FakeConn,
-	msg *[]byte,
-	rs *respSpillState,
-	frame *messageFrame,
-	writes *[]respWrite,
-	stop <-chan struct{},
-	lastRead *time.Time,
-	discardBody bool,
-) (time.Time, error) {
-	return readResponseV2OrStopWithOpenTracker(ctx, stream, msg, rs, frame, writes, stop, lastRead, discardBody, nil, nil)
-}
-
 func readResponseV2OrStopWithOpenTracker(
 	ctx context.Context,
 	stream *fakeconn.FakeConn,
@@ -342,13 +329,9 @@ func readResponseV2OrStopWithOpenTracker(
 	return lastWr, err
 }
 
-// maybeStartRespSpill checks an already-accumulated *msg (for example from a
-// prefetched 100-continue response or post-OpenAtStop retry) and transitions to
-// streaming spill when the body exceeds largeRespSpillThreshold.
-func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool) (transitioned, done bool, err error) {
-	return maybeStartRespSpillWithOpenTracker(ctx, msg, rs, frame, discardBody, nil, time.Time{})
-}
-
+// maybeStartRespSpillWithOpenTracker checks an already-accumulated *msg (for
+// example from a prefetched 100-continue response or post-OpenAtStop retry) and
+// transitions to streaming spill when the body exceeds largeRespSpillThreshold.
 func maybeStartRespSpillWithOpenTracker(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
 	head, bodyStart, status, ok := messageHead(*msg, true)
 	if !ok {
