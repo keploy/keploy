@@ -186,6 +186,40 @@ func (s *Spans) reset() {
 	s.mu.Unlock()
 }
 
+// takeOverlapping removes and returns all closed spans overlapping [from, to]
+// (wall clock; zero from means unbounded below; zero to returns nil). Used for
+// deferredCutSpans so each evicted span emits a fail-closed OnDrop stub at
+// most once across overlapping kept test cases and FlushDeferredCutDrops.
+func (s *Spans) takeOverlapping(from, to time.Time) []pressureRange {
+	if s == nil || to.IsZero() {
+		return nil
+	}
+	fromW, toW := wallTime(from), wallTime(to)
+	if !fromW.IsZero() && toW.Before(fromW) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.closed) == 0 {
+		return nil
+	}
+	lo := 0
+	if !fromW.IsZero() {
+		lo = sort.Search(len(s.closed), func(k int) bool { return !s.closed[k].end.Before(fromW) })
+	}
+	hi := lo
+	for hi < len(s.closed) && !s.closed[hi].start.After(toW) {
+		hi++
+	}
+	if lo == hi {
+		return nil
+	}
+	taken := make([]pressureRange, hi-lo)
+	copy(taken, s.closed[lo:hi])
+	s.closed = slices.Delete(s.closed, lo, hi)
+	return taken
+}
+
 // joinForRoom joins spans (sorted, disjoint) until keep remain: first those
 // that end before checked, into one, then those with the smallest gaps between
 // them (joinNearest). It returns them in a new slice, so the old array is not

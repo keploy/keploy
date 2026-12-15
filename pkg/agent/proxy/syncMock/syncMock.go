@@ -2898,12 +2898,15 @@ func (m *SyncMockManager) syncDeferredPoolLocked(p *holdPool) {
 }
 
 // clearDeferredCutMocksForPressure releases all deferred cut stubs under memory
-// pressure and refunds their bytes to the shared hold pool. deferredCutSpans
-// and deferredCutEvicted stay set so a kept test case overlapping a dropped
-// mock still fires OnDrop fail-closed.
+// pressure and refunds their bytes to the shared hold pool, moving their point
+// spans into deferredCutSpans with deferredCutEvicted set so a kept test case
+// overlapping a dropped mock still fires OnDrop fail-closed.
 func (m *SyncMockManager) clearDeferredCutMocksForPressure() {
 	m.sharedLossMu.Lock()
 	if len(m.deferredCutMocks) > 0 {
+		for _, entry := range m.deferredCutMocks {
+			m.deferredCutSpans.Record(entry.at, entry.at)
+		}
 		clear(m.deferredCutMocks)
 		m.deferredCutMocks = nil
 		m.deferredCutBytes = 0
@@ -3037,7 +3040,6 @@ func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models
 		return
 	}
 	w := wallTime(at)
-	m.deferredCutSpans.Record(w, w)
 	stub := deferredCutStub(mock)
 	sz := mockSize(stub)
 	if sz <= 0 {
@@ -3060,9 +3062,11 @@ func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models
 		m.deferredCutMocks = m.deferredCutMocks[1:]
 		m.deferredCutBytes -= ev.bytes
 		m.syncDeferredPoolLocked(p)
+		m.deferredCutSpans.Record(ev.at, ev.at)
 		m.deferredCutEvicted = true
 	}
 	if overBudget() {
+		m.deferredCutSpans.Record(w, w)
 		m.deferredCutEvicted = true
 		return
 	}
@@ -3072,7 +3076,9 @@ func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models
 		dropN := len(m.deferredCutMocks) - deferredCutMocksKeep
 		var freed int64
 		for i := 0; i < dropN; i++ {
-			freed += m.deferredCutMocks[i].bytes
+			ev := m.deferredCutMocks[i]
+			freed += ev.bytes
+			m.deferredCutSpans.Record(ev.at, ev.at)
 		}
 		out := make([]deferredCutMock, deferredCutMocksKeep)
 		copy(out, m.deferredCutMocks[len(m.deferredCutMocks)-deferredCutMocksKeep:])
@@ -3084,10 +3090,10 @@ func (m *SyncMockManager) recordDeferredCutDropLocked(at time.Time, mock *models
 }
 
 // takeDeferredCutDropsLocked pops deferred stale-cut mocks whose request time
-// falls in [from, to] (wall clock; zero from means unbounded below). If the
-// stub buffer evicted older entries and deferredCutSpans overlaps [from, to],
-// returns a lightweight stub mock so OnDrop still fires fail-closed. Caller
-// holds sharedLossMu.
+// falls in [from, to] (wall clock; zero from means unbounded below) and
+// consumes any overlapping evicted spans from deferredCutSpans so each evicted
+// span fires a fail-closed OnDrop stub at most once. deferredCutMocks and
+// deferredCutSpans are strictly disjoint. Caller holds sharedLossMu.
 func (m *SyncMockManager) takeDeferredCutDropsLocked(from, to time.Time) []*models.Mock {
 	fromW, toW := wallTime(from), wallTime(to)
 	var popped []*models.Mock
@@ -3110,17 +3116,16 @@ func (m *SyncMockManager) takeDeferredCutDropsLocked(from, to time.Time) []*mode
 			m.syncDeferredPoolLocked(nil)
 		}
 	}
-	if len(popped) == 0 && m.deferredCutEvicted {
-		if over, _ := m.deferredCutSpans.Overlaps(from, to); over {
-			hitAt := fromW
-			if hitAt.IsZero() {
-				hitAt = toW
+	if m.deferredCutEvicted {
+		if taken := m.deferredCutSpans.takeOverlapping(from, to); len(taken) > 0 {
+			for _, r := range taken {
+				popped = append(popped, &models.Mock{
+					Spec: models.MockSpec{
+						ReqTimestampMock: r.start,
+						ResTimestampMock: r.end,
+					},
+				})
 			}
-			popped = append(popped, &models.Mock{
-				Spec: models.MockSpec{
-					ReqTimestampMock: hitAt,
-				},
-			})
 		}
 	}
 	return popped
