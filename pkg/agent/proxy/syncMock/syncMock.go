@@ -5584,9 +5584,10 @@ func (m *SyncMockManager) oweUnclaimedLocked(from time.Time) {
 // mocks when dropAll is true). Any mock owed back to a resolved kept window
 // (heldMock.owner) is moved to m.owed rather than dropped. Stale-cutoff drops
 // (droppedOutsideAnyWindow) are recorded in m.heldCut so settleLetGo leaves out
-// affected test cases once mu is released (cutDropped). Returns the mocks
-// dropped. Caller holds mu.
-func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *dropTally, givenUp bool) (dropped []*models.Mock) {
+// affected test cases once mu is released (cutDropped). Returns the duplicate
+// leftovers dropped (for memory-pressure reporting) and the count of stale-cut
+// mocks routed through m.heldCut. Caller holds mu.
+func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *dropTally, givenUp bool) (dropped []*models.Mock, heldCutCount int) {
 	epoch := m.revokeEpoch.Load()
 	db, ds := m.held.dropPrefixBefore(from, dropAll, func(h heldMock) {
 		if h.owner != nil {
@@ -5604,8 +5605,10 @@ func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *
 			}
 			m.heldCut = append(m.heldCut, cutHeld{mock: h.mock, epoch: epoch, deferred: deferred})
 			m.letGo.Store(true)
+			heldCutCount++
+		} else {
+			dropped = append(dropped, h.mock)
 		}
-		dropped = append(dropped, h.mock)
 		switch {
 		case t == nil:
 		case givenUp:
@@ -5616,7 +5619,7 @@ func (m *SyncMockManager) dropHeldBeforeLocked(from time.Time, dropAll bool, t *
 	})
 	m.heldBytes += db
 	m.heldShared += ds
-	return dropped
+	return dropped, heldCutCount
 }
 
 // earliestOpenLocked returns the open window that started first, nil when
@@ -5980,9 +5983,9 @@ func (m *SyncMockManager) fitHoldLocked(t *dropTally) (gaveUp []*Window) {
 // giving up every unclaimed window that may own a dropped mock so its test case
 // is left out rather than saved incomplete. Claimed windows keep what they may
 // own. Returns the mocks dropped and the windows given up. Caller holds mu.
-func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gaveUp []*Window) {
+func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, heldCutCount int, gaveUp []*Window) {
 	if m.held.len() == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	var limit time.Time
 	hasLimit := false
@@ -5994,7 +5997,7 @@ func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gav
 	}
 	last, ok := m.held.lastBefore(limit, hasLimit)
 	if !ok {
-		return nil, nil
+		return nil, 0, nil
 	}
 	for _, w := range m.open {
 		if !w.kept && !w.start.After(last) {
@@ -6011,7 +6014,8 @@ func (m *SyncMockManager) giveUpForPressureLocked() (dropped []*models.Mock, gav
 		m.noteGivenUpInFlightLocked(w)
 	}
 	m.noteOldestLocked()
-	return m.dropHeldBeforeLocked(limit, !hasLimit, nil, true), gaveUp
+	dropped, heldCutCount = m.dropHeldBeforeLocked(limit, !hasLimit, nil, true)
+	return dropped, heldCutCount, gaveUp
 }
 
 // reportGivenUp logs the windows given up, for diagnosis. It is not a loss
@@ -6719,8 +6723,9 @@ func (m *SyncMockManager) SetMemoryPressure(enabled bool) {
 		// has left: the agent is short of memory. The requests that may own
 		// what it drops are given up, so none is recorded without its mocks
 		// (giveUpForPressureLocked).
-		heldGone, pressureGaveUp = m.giveUpForPressureLocked()
-		heldDropped = len(heldGone)
+		var heldCutCount int
+		heldGone, heldCutCount, pressureGaveUp = m.giveUpForPressureLocked()
+		heldDropped = len(heldGone) + heldCutCount
 		m.publishHoldLocked()
 		clearedFromBuffer += heldDropped
 	} else if wasEnabled {
