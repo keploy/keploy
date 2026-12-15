@@ -957,6 +957,9 @@ type Replayer struct {
 	// test into the outgoing-call diff table only when every unexercised mock
 	// matches a missed call's ClosestMock.
 	unexercisedMocksByTest map[string][]string
+	// inProcess keeps the in-process fields of the results this run
+	// inserts, for the report store's copies read back (inProcessResults).
+	inProcess inProcessResults
 }
 
 // GetMockMismatchFailures returns a copy of the accumulated mock mismatch failures.
@@ -2415,7 +2418,7 @@ func (r *Replayer) failUnsentTest(ctx context.Context, testRunID, testSetID stri
 		zap.String("testcase", testCase.Name),
 		zap.String("next_step", "write the test case's request URL with its scheme and host, as in http://localhost:8080/orders: they are what the base path replaces"))
 	result := r.CreateFailedTestResult(testCase, testSetID, time.Now().UTC(), why)
-	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, result); err != nil {
+	if err := r.insertTestCaseResult(ctx, testRunID, testSetID, result); err != nil {
 		utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 		return err
 	}
@@ -2463,6 +2466,9 @@ func (r *Replayer) teardownDrain(name string, g *errgroup.Group, bound time.Dura
 }
 
 func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID string, serveTest bool) (models.TestSetStatus, error) {
+	// The in-process fields kept of this set's results are read back within
+	// this run of it, and only then (inProcessResults).
+	defer r.inProcess.forget(testRunID, testSetID)
 	// Whether this run of the set is judged is this run's to say: a mark left
 	// by an earlier attempt, or an earlier Start, says nothing about it.
 	r.forgetNotJudged(testSetID)
@@ -2725,7 +2731,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// reason, instead of counting them.
 		if rows := r.ignoredSetResults(testSetID, testCases); rows != nil {
 			for i := range rows {
-				if err := r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, &rows[i]); err != nil {
+				if err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &rows[i]); err != nil {
 					utils.LogError(r.logger, err, "failed to insert test case result")
 					return models.TestSetStatusFailed, err
 				}
@@ -4214,7 +4220,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			runOrder.note(testCase.Name)
 			recordVerdict(testCase, testCaseResult)
-			loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+			loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 			if loopErr != nil {
 				utils.LogError(r.logger, loopErr, "failed to insert test case result")
 				break
@@ -4319,11 +4325,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// cycles ran and its last row is its last cycle's.
 	insertNow := func(name string, res *models.TestResult) error {
 		if earlier := finalTestCaseResults.take(name); earlier != nil {
-			if err := r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, earlier); err != nil {
+			if err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, earlier); err != nil {
 				return err
 			}
 		}
-		return r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, res)
+		return r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, res)
 	}
 	// firstCycleLearned is, once a retry cycle of record's full round
 	// begins, every mock state the set's first cycle consumed: what the learn
@@ -5607,7 +5613,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	for _, tcResult := range finalTestCaseResults.inRunOrder() {
 		insertStart := time.Now()
-		err := r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
+		err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
 		if time.Since(insertStart) > 50*time.Millisecond {
 			r.logger.Debug("Slow InsertTestCaseResult", zap.Duration("duration", time.Since(insertStart)))
 		}
@@ -5919,7 +5925,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				markAnswerStalled(testCaseResult, simErr)
 				r.attachMockErrors(runTestSetCtx, testSetID, tc.Name, testCaseResult)
 				recordVerdict(tc, testCaseResult)
-				loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+				loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 				if loopErr != nil {
 					utils.LogError(r.logger, loopErr, "failed to insert streaming test case result for simulation error")
 					break
@@ -6051,7 +6057,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 							testSetStatus = models.TestSetStatusFailed
 							r.attachMockErrors(runTestSetCtx, testSetID, tc.Name, testCaseResult)
 							recordVerdict(tc, testCaseResult)
-							loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+							loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 							if loopErr != nil {
 								utils.LogError(r.logger, loopErr, "failed to save a streaming test result judged on its start")
 								break
@@ -6094,7 +6100,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						markAnswerStalled(testCaseResult, streamErr)
 						r.attachMockErrors(runTestSetCtx, testSetID, tc.Name, testCaseResult)
 						recordVerdict(tc, testCaseResult)
-						loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+						loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 						if loopErr != nil {
 							utils.LogError(r.logger, loopErr, "failed to save streaming test result")
 							break
@@ -6146,7 +6152,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					drainBeforeFiling(runTestSetCtx, tc.Name, answeredInGap, gapReadErr)
 					r.attachMockErrors(runTestSetCtx, testSetID, tc.Name, testCaseResult)
 					recordVerdict(tc, testCaseResult)
-					loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+					loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 					if loopErr != nil {
 						utils.LogError(r.logger, loopErr, "failed to insert streaming test case result for type assertion error")
 						break
@@ -6288,7 +6294,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				failure++
 				testSetStatus = models.TestSetStatusFailed
 				recordVerdict(tc, failedResult)
-				if insErr := r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, failedResult); insErr != nil {
+				if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, failedResult); insErr != nil {
 					utils.LogError(r.logger, insErr, "failed to insert failed streaming test case result for nil result")
 				}
 				continue
@@ -6496,7 +6502,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				attachStreamMisses(testCaseResult)
 
 				recordVerdict(tc, testCaseResult)
-				loopErr = r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
+				loopErr = r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult)
 				if loopErr != nil {
 					utils.LogError(r.logger, loopErr, "failed to save streaming test result")
 					break
@@ -6561,6 +6567,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	timeTaken := time.Since(startTime)
 
 	testCaseResults, resultsErr := r.reportDB.GetTestCaseResults(runTestSetCtx, testRunID, testSetID)
+	// What a learner of noise reads that the store does not keep, put back
+	// before any hook reads the results (inProcessResults).
+	r.inProcess.restore(testRunID, testSetID, testCaseResults)
 	if resultsErr != nil {
 		if runTestSetCtx.Err() != context.Canceled {
 			if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), resultsErr); ok {
@@ -6762,7 +6771,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// A test the floor put back is written to the report store too: the
 		// run's failed-test list is read back from it.
 		for i := scored; i < len(testCaseResults); i++ {
-			if insErr := r.reportDB.InsertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+			if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
 				utils.LogError(r.logger, insErr, "failed to insert a test result the evidence floor put back")
 			}
 		}
