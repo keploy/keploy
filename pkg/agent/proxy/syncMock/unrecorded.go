@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"container/heap"
 	"slices"
 	"sort"
 	"sync"
@@ -532,4 +533,293 @@ func (u *UnrecordedConn) follow(closeSpan func()) {
 			return
 		}
 	}
+}
+
+const (
+	// maxPendingPruneEntries caps the compact pending-prune ledger per manager
+	// (~320 KiB fixed, zero hold-pool charge). Past this cap, the closest
+	// adjacent entries are joined into counted ranges down to pendingPruneKeep,
+	// failing closed: any kept test overlapping a joined range sends its entire
+	// count to OnDrop.
+	maxPendingPruneEntries = 4096
+	pendingPruneKeep       = maxPendingPruneEntries * 3 / 4
+
+	// maxPendingPruneEntryPods bounds distinct per-pod count buckets kept
+	// inside a joined pendingPruneEntry. Additional distinct pods past this cap
+	// remain counted in pendingPruneEntry.count as unattributed remainder.
+	maxPendingPruneEntryPods = 8
+)
+
+type pendingPrunePodCount struct {
+	key   string
+	pod   string
+	count uint64
+}
+
+type pendingPruneEntry struct {
+	start     time.Time // wall clock
+	end       time.Time // wall clock (>= start)
+	count     uint64    // >= 1
+	podKey    string    // homogeneous pod metadata key, or "" if mixed/absent
+	pod       string    // homogeneous pod value, or "" if mixed/absent
+	podCounts []pendingPrunePodCount
+}
+
+func (e *pendingPruneEntry) addPodCount(key, pod string, n uint64) {
+	if key == "" || pod == "" || n == 0 {
+		return
+	}
+	for i := range e.podCounts {
+		if e.podCounts[i].key == key && e.podCounts[i].pod == pod {
+			e.podCounts[i].count += n
+			return
+		}
+	}
+	if len(e.podCounts) < maxPendingPruneEntryPods {
+		e.podCounts = append(e.podCounts, pendingPrunePodCount{key: key, pod: pod, count: n})
+	}
+}
+
+func (e *pendingPruneEntry) addPod(key, pod string, n uint64) {
+	if n == 0 {
+		return
+	}
+	if key == "" || pod == "" {
+		key, pod = "", ""
+	}
+	// Zero-alloc homogeneous fast path.
+	if len(e.podCounts) == 0 && e.podKey == key && e.pod == pod {
+		e.count += n
+		return
+	}
+	if len(e.podCounts) == 0 && e.podKey != "" && e.pod != "" && e.count > 0 {
+		e.podCounts = make([]pendingPrunePodCount, 1, 2)
+		e.podCounts[0] = pendingPrunePodCount{key: e.podKey, pod: e.pod, count: e.count}
+		e.podKey, e.pod = "", ""
+	}
+	e.count += n
+	e.addPodCount(key, pod, n)
+}
+
+func (e *pendingPruneEntry) mergeFrom(other pendingPruneEntry) {
+	if other.end.After(e.end) {
+		e.end = other.end
+	}
+	// Zero-alloc homogeneous fast path.
+	if len(e.podCounts) == 0 && len(other.podCounts) == 0 && e.podKey == other.podKey && e.pod == other.pod {
+		e.count += other.count
+		return
+	}
+	if len(e.podCounts) == 0 && e.podKey != "" && e.pod != "" && e.count > 0 {
+		e.podCounts = make([]pendingPrunePodCount, 1, 2)
+		e.podCounts[0] = pendingPrunePodCount{key: e.podKey, pod: e.pod, count: e.count}
+		e.podKey, e.pod = "", ""
+	}
+	e.count += other.count
+	if len(other.podCounts) > 0 {
+		for _, pc := range other.podCounts {
+			e.addPodCount(pc.key, pc.pod, pc.count)
+		}
+	} else if other.podKey != "" && other.pod != "" {
+		e.addPodCount(other.podKey, other.pod, other.count)
+	}
+}
+
+// pendingPruneLedger stores deferred non-givenUp stale-cut timestamps moved out
+// of deferredCutMocks at CheckedBefore, memory pressure, or budget/count-cap
+// eviction when OnPrune is set. Entries are kept sorted and non-overlapping.
+// Caller holds sharedLossMu.
+type pendingPruneLedger struct {
+	entries []pendingPruneEntry
+	total   uint64
+}
+
+func (l *pendingPruneLedger) add(at time.Time, podKey, pod string) {
+	if l == nil || at.IsZero() {
+		return
+	}
+	if podKey == "" || pod == "" {
+		podKey, pod = "", ""
+	}
+	w := wallTime(at)
+	i := sort.Search(len(l.entries), func(k int) bool { return !l.entries[k].end.Before(w) })
+	if i < len(l.entries) && !w.Before(l.entries[i].start) {
+		l.entries[i].addPod(podKey, pod, 1)
+		l.total++
+		return
+	}
+	entry := pendingPruneEntry{start: w, end: w, count: 1, podKey: podKey, pod: pod}
+	if i == len(l.entries) {
+		l.entries = append(l.entries, entry)
+	} else {
+		l.entries = slices.Insert(l.entries, i, entry)
+	}
+	l.total++
+	if len(l.entries) > maxPendingPruneEntries {
+		l.compact()
+	}
+}
+
+type pruneMergeCand struct {
+	left     int
+	right    int
+	leftVer  uint32
+	rightVer uint32
+	span     time.Duration
+	count    uint64
+}
+
+type pruneMergeHeap []pruneMergeCand
+
+func (h pruneMergeHeap) Len() int { return len(h) }
+func (h pruneMergeHeap) Less(i, j int) bool {
+	if h[i].span != h[j].span {
+		return h[i].span < h[j].span
+	}
+	if h[i].count != h[j].count {
+		return h[i].count < h[j].count
+	}
+	return h[i].left < h[j].left
+}
+func (h pruneMergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *pruneMergeHeap) Push(x any)   { *h = append(*h, x.(pruneMergeCand)) }
+func (h *pruneMergeHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+func (l *pendingPruneLedger) compact() {
+	n := len(l.entries)
+	dropN := n - pendingPruneKeep
+	if dropN <= 0 || n < 2 {
+		return
+	}
+	prev := make([]int, n)
+	next := make([]int, n)
+	alive := make([]bool, n)
+	ver := make([]uint32, n)
+	h := make(pruneMergeHeap, 0, n-1)
+	for i := 0; i < n; i++ {
+		prev[i] = i - 1
+		if i+1 < n {
+			next[i] = i + 1
+			h = append(h, pruneMergeCand{
+				left:  i,
+				right: i + 1,
+				span:  l.entries[i+1].end.Sub(l.entries[i].start),
+				count: l.entries[i].count + l.entries[i+1].count,
+			})
+		} else {
+			next[i] = -1
+		}
+		alive[i] = true
+	}
+	heap.Init(&h)
+
+	merged := 0
+	for merged < dropN && len(h) > 0 {
+		cand := heap.Pop(&h).(pruneMergeCand)
+		if !alive[cand.left] || !alive[cand.right] ||
+			next[cand.left] != cand.right ||
+			ver[cand.left] != cand.leftVer || ver[cand.right] != cand.rightVer {
+			continue
+		}
+		l.entries[cand.left].mergeFrom(l.entries[cand.right])
+		alive[cand.right] = false
+		ver[cand.left]++
+		rn := next[cand.right]
+		next[cand.left] = rn
+		if rn >= 0 {
+			prev[rn] = cand.left
+			heap.Push(&h, pruneMergeCand{
+				left:     cand.left,
+				right:    rn,
+				leftVer:  ver[cand.left],
+				rightVer: ver[rn],
+				span:     l.entries[rn].end.Sub(l.entries[cand.left].start),
+				count:    l.entries[cand.left].count + l.entries[rn].count,
+			})
+		}
+		if lp := prev[cand.left]; lp >= 0 {
+			heap.Push(&h, pruneMergeCand{
+				left:     lp,
+				right:    cand.left,
+				leftVer:  ver[lp],
+				rightVer: ver[cand.left],
+				span:     l.entries[cand.left].end.Sub(l.entries[lp].start),
+				count:    l.entries[lp].count + l.entries[cand.left].count,
+			})
+		}
+		merged++
+	}
+
+	out := l.entries[:0]
+	for i := 0; i < n; i++ {
+		if alive[i] {
+			out = append(out, l.entries[i])
+		}
+	}
+	clear(l.entries[len(out):])
+	l.entries = out
+}
+
+func (l *pendingPruneLedger) takeOverlapping(from, to time.Time) []pendingPruneEntry {
+	if l == nil || len(l.entries) == 0 || to.IsZero() {
+		return nil
+	}
+	fromW, toW := wallTime(from), wallTime(to)
+	if !fromW.IsZero() && toW.Before(fromW) {
+		return nil
+	}
+	lo := 0
+	if !fromW.IsZero() {
+		lo = sort.Search(len(l.entries), func(k int) bool { return !l.entries[k].end.Before(fromW) })
+	}
+	hi := lo
+	for hi < len(l.entries) && !l.entries[hi].start.After(toW) {
+		hi++
+	}
+	if lo == hi {
+		return nil
+	}
+	taken := make([]pendingPruneEntry, hi-lo)
+	copy(taken, l.entries[lo:hi])
+	for _, e := range taken {
+		if l.total >= e.count {
+			l.total -= e.count
+		} else {
+			l.total = 0
+		}
+	}
+	l.entries = slices.Delete(l.entries, lo, hi)
+	return taken
+}
+
+func (l *pendingPruneLedger) drainAll() []pendingPruneEntry {
+	if l == nil || len(l.entries) == 0 {
+		return nil
+	}
+	out := l.entries
+	l.entries = nil
+	l.total = 0
+	return out
+}
+
+func (l *pendingPruneLedger) totalCount() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.total
+}
+
+func (l *pendingPruneLedger) reset() {
+	if l == nil {
+		return
+	}
+	clear(l.entries)
+	l.entries = nil
+	l.total = 0
 }
