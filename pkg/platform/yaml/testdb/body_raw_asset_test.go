@@ -49,3 +49,29 @@ func TestABodyKeptAsBytesOverOneMBGoesToAnAsset(t *testing.T) {
 	require.True(t, bytes.Equal(asset, upload), "the asset is not the upload's bytes")
 	require.Empty(t, read[0].Curl, "a body over 1 MB gets no curl")
 }
+
+// A body kept as its bytes under a Content-Encoding (one keploy could not
+// decode, or a binary body kept as it came, still encoded) stays in BodyRaw
+// over 1 MB, as before this change: the stores that bring an offloaded body
+// back put its bytes in Body and do not read BodyUndecoded, and would refuse
+// it or replay an empty body, where BodyRaw replays it (keploy/enterprise-ui#2331).
+func TestAnEncodedBodyKeptAsBytesStaysInline(t *testing.T) {
+	wire := bytes.Repeat([]byte("encoded-by-a-coding-keploy-cannot-read "), (2<<20)/39+1)
+	dir := t.TempDir()
+	ts := New(zap.NewNop(), dir)
+	ctx := context.Background()
+	tc := &models.TestCase{
+		Version: models.GetVersion(), Kind: models.HTTP, Noise: map[string][]string{},
+		HTTPReq: models.HTTPReq{Method: "POST", URL: "http://app/ingest",
+			Header: map[string]string{"Content-Type": "text/plain", "content-encoding": "x-custom"}, BodyRaw: wire, BodyUndecoded: true},
+		HTTPResp: models.HTTPResp{StatusCode: 202},
+	}
+	require.NoError(t, ts.InsertTestCase(ctx, tc, "test-set-0", false))
+	read, err := ts.GetTestCases(ctx, "test-set-0")
+	require.NoError(t, err)
+	require.Len(t, read, 1)
+	req := read[0].HTTPReq
+	require.Empty(t, req.BodyRef.Path, "an encoded body went to an asset")
+	require.True(t, req.BodyUndecoded)
+	require.True(t, bytes.Equal(req.BodyRaw, wire), "BodyRaw is not the body's bytes")
+}

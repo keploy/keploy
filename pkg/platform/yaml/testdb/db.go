@@ -1500,12 +1500,31 @@ func (ts *TestYaml) TakeFormPartsLeftOut() (parts []models.FormPartLeftOut, more
 	return parts, more
 }
 
+// contentEncoded reports whether headers name a Content-Encoding other than
+// identity.
+func contentEncoded(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			v = strings.TrimSpace(v)
+			return v != "" && !strings.EqualFold(v, "identity")
+		}
+	}
+	return false
+}
+
 func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName string) error {
 	// 1. Offload large request body (>1MB) to assets directory. A body kept as
 	// its bytes (BodyRaw) is offloaded the same way, as those bytes, and keeps
-	// BodyUndecoded: the replay reads the asset and sends it as it is, under
-	// the request's Content-Encoding (pkg's prepareHTTPRequest).
-	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold {
+	// BodyUndecoded, when its request carries no Content-Encoding: its asset is
+	// then the body the application gets, and the replay sends it as it is
+	// (pkg's prepareHTTPRequest). One still encoded under its Content-Encoding
+	// (one keploy could not decode, or a binary body kept as it came) stays in
+	// BodyRaw, as before: the stores that bring an offloaded body back
+	// (keploy/k8s-proxy storedform.InlineBodyRef, keploy/enterprise's sandbox)
+	// put its bytes in Body and do not read BodyUndecoded, so such a body would
+	// reach them refused, or as an empty body, where BodyRaw replays it.
+	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold &&
+		!(tc.HTTPReq.BodyUndecoded && contentEncoded(tc.HTTPReq.Header)) {
 		assetDir := filepath.Join(ts.TcsPath, testSetID, "assets", tcsName)
 		if err := yaml.MkdirAllInRecording(ts.TcsPath, assetDir, 0o755); err != nil {
 			utils.LogError(ts.logger, err, "failed to create assets directory for body", zap.String("path", assetDir))
