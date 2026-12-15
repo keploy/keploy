@@ -81,24 +81,6 @@ const (
 	AckFailed  byte = '-'
 )
 
-// Env is the variable that turns the naming of callers off, at record and at
-// replay (KEPLOY_INGRESS_CLIENT_ADDR, read the same way by the agent's hooks).
-const Env = "KEPLOY_INGRESS_CLIENT_ADDR"
-
-// Off reports whether Env's value v turns the naming of callers off: "off",
-// "false", "0" or "no", in any case. Anything else, and no value, leaves it
-// on, as the agent's hooks read it.
-func Off(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "off", "false", "0", "no":
-		return true
-	}
-	return false
-}
-
-// OffInEnv reports whether this process's Env turns the naming of callers off.
-func OffInEnv() bool { return Off(os.Getenv(Env)) }
-
 // Header is what a PROXY protocol v1 line says: the connection's source (the
 // caller the application is to be shown) and destination (where the
 // application is to be dialed). Both of one family.

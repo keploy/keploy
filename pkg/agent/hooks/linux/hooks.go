@@ -33,7 +33,6 @@ import (
 
 func NewHooks(logger *zap.Logger, cfg *config.Config) *Hooks {
 	return &Hooks{
-		callersOff:   ingressCallersOff(logger, os.Getenv(ingressClientAddrEnv)),
 		logger:       logger,
 		sess:         agent.NewSessions(),
 		m:            sync.Mutex{},
@@ -159,10 +158,6 @@ type Hooks struct {
 	// while a call uses it.
 	ingressMu sync.RWMutex
 	ingress   *ingressHold
-	// callersOff is KEPLOY_INGRESS_CLIENT_ADDR=off, read as the agent
-	// starts (NewHooks): the hold names no caller to the application
-	// (NameCaller), and no recorded call keeps a client_addr.
-	callersOff bool
 	// steering is whether the agent info sent to the kernel has
 	// structs.FlagIngressSteer (sendFinalAgentInfo): the bind hooks move no
 	// bind.

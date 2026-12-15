@@ -126,43 +126,6 @@ func TestTheAppSeesAReplayedCallersRecordedCallerWithoutTheHold(t *testing.T) {
 	}
 }
 
-// With KEPLOY_INGRESS_CLIENT_ADDR off nothing is named or written: the app
-// sees keploy's address, as before.
-func TestAReplayedCallerIsNotNamedWithTheSwitchOff(t *testing.T) {
-	cg := holdCgroup(t)
-	joinCgroup(t, cg)
-	h := ingressHoldAgent(t)
-	h.callersOff = true
-	attachOwnConnections(t, h, cg)
-	appSeesCallers(t, h, cg)
-	port := sharedPort(t)
-	app := listenShared(t, "tcp4", "127.0.0.1", port)
-	var named bool
-	d := net.Dialer{Timeout: 10 * time.Second, Control: func(network, _ string, c syscall.RawConn) error {
-		named = h.NameReplayedCaller(c, network, netip.MustParseAddrPort("10.244.0.68:38068"))
-		return nil
-	}}
-	conn, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	if named {
-		t.Fatal("a caller was named with the switch off")
-	}
-	if sock, _, written := ownEntries(h, cookieOf(t, conn.(*net.TCPConn))); sock != nil || written {
-		t.Fatalf("the switch off, the main object holds sock %v, caller %v", sock, written)
-	}
-	a, err := app.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = a.Close() }()
-	if peer := peerOf(t, a); !peer.Addr().IsLoopback() {
-		t.Fatalf("the app sees %v, want keploy's loopback address", peer)
-	}
-}
-
 // ownIPv4 is one of the network namespace's own IPv4 addresses that is not
 // the loopback; the test is skipped where there is none (a bare unshare
 // --net namespace: add one, e.g. a dummy link with 10.99.0.1/32).

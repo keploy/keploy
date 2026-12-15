@@ -255,8 +255,9 @@ func TestTheForwarderClosesALineItDoesNotTakeWithoutDialing(t *testing.T) {
 	}
 }
 
-// With KEPLOY_INGRESS_CLIENT_ADDR off (hooks that name nothing), the call is
-// still forwarded: the application sees keploy's address, as before.
+// A call whose caller the hooks cannot name (a map full, the hooks not
+// loaded) is still forwarded: the application sees keploy's address, as
+// before.
 func TestTheForwarderForwardsACallItCannotName(t *testing.T) {
 	app, port := appListener(t, "tcp4", "127.0.0.1:0")
 	f := newTestForwarder(&fakeNamer{names: false})

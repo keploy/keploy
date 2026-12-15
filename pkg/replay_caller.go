@@ -40,7 +40,6 @@ type replayDial func(ctx context.Context, network, addr string) (net.Conn, error
 //   - the replay knows the agent forwards replayed calls (ReplayCallerVia);
 //   - the test goes to an app keploy runs, not to the base path's
 //     (TargetFromURL), and its app port is known (appPort);
-//   - KEPLOY_INGRESS_CLIENT_ADDR does not turn the naming of callers off;
 //   - the test recorded a caller, an address and a port;
 //   - the test goes to the port it was recorded on: target, where everything
 //     that moves a test (ResolveTestTarget: test.port, a protocol's port,
@@ -58,7 +57,7 @@ type replayDial func(ctx context.Context, network, addr string) (net.Conn, error
 //
 // isHTTP says whether original and target are URLs (else authorities).
 func replayCallerDial(cfg SimulationConfig, tc *models.TestCase, original, target string, appPort uint16, isHTTP bool) replayDial {
-	if cfg.ReplayCallerVia == "" || cfg.TargetFromURL || appPort == 0 || tc == nil || replaycaller.OffInEnv() {
+	if cfg.ReplayCallerVia == "" || cfg.TargetFromURL || appPort == 0 || tc == nil {
 		return nil
 	}
 	caller, err := netip.ParseAddrPort(tc.ClientAddr)

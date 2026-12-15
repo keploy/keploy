@@ -157,13 +157,6 @@ func TestATestGoesThroughTheAgentOnlyWhenItCanBeShownItsCaller(t *testing.T) {
 			}
 		})
 	}
-	t.Run("KEPLOY_INGRESS_CLIENT_ADDR=off", func(t *testing.T) {
-		t.Setenv(replaycaller.Env, "off")
-		cfg, tc := base()
-		if replayCallerDial(cfg, tc, "http://localhost:8080/x", "http://localhost:8080/x", tc.AppPort, true) != nil {
-			t.Fatal("a test went through the agent with the naming of callers off")
-		}
-	})
 }
 
 // httpTestCase is a GET of path at the app at u, recorded from caller on the

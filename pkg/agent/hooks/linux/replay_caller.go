@@ -11,13 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// NamesReplayedCallers reports whether NameReplayedCaller may name callers:
-// not with KEPLOY_INGRESS_CLIENT_ADDR off (callersOff), read as the agent
-// starts. The agent then offers no route for replayed calls at all
-// (agent.Agent.ReplayCallerNamer), and the replayer sends its test cases
-// straight to the application, as before.
-func (h *Hooks) NamesReplayedCallers() bool { return !h.callersOff }
-
 // NameReplayedCaller names caller as the real caller of the connection the
 // socket of c, on network (tcp4 or tcp6), is about to make to the
 // application, for a test case keploy test replays (TestCase.ClientAddr),
@@ -39,7 +32,7 @@ func (h *Hooks) NamesReplayedCallers() bool { return !h.callersOff }
 // OwnDialControl and NameCaller.
 //
 // Best effort, as NameCaller is: a socket with no entry (the hooks not
-// loaded, a map full, KEPLOY_INGRESS_CLIENT_ADDR off) reaches the
+// loaded, a map full) reaches the
 // application from the agent's address, as without it, so it never fails the
 // dial; false then says the application was not shown caller. An IPv6 caller
 // is not named on an IPv4 socket, which the application's end of the
@@ -50,7 +43,7 @@ func (h *Hooks) NamesReplayedCallers() bool { return !h.callersOff }
 // only when it finds the socket there, so a caller written without it would
 // outlive the socket.
 func (h *Hooks) NameReplayedCaller(c syscall.RawConn, network string, caller netip.AddrPort) bool {
-	if h.callersOff || !caller.IsValid() {
+	if !caller.IsValid() {
 		return false
 	}
 	if network == "tcp4" && !caller.Addr().Unmap().Is4() {

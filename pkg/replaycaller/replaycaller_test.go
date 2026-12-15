@@ -119,16 +119,6 @@ func TestReadLineReadsTheLineAndNoMore(t *testing.T) {
 	}
 }
 
-// KEPLOY_INGRESS_CLIENT_ADDR's off values, read as the agent's hooks read
-// them.
-func TestOffReadsTheSwitchAsTheHooksDo(t *testing.T) {
-	for v, want := range map[string]bool{"": false, "off": true, "OFF": true, " false ": true, "0": true, "no": true, "on": false, "1": false, "maybe": false} {
-		if got := Off(v); got != want {
-			t.Fatalf("Off(%q) = %v, want %v", v, got, want)
-		}
-	}
-}
-
 // fakeAgent accepts one connection, reads its PROXY line into lines, and
 // answers ack; on AckOK it then echoes what it reads, as an application
 // would answer.
