@@ -119,6 +119,9 @@ type TestReport struct {
 	// AbsentHeadersNotExcusedReason explains why absent propagated headers
 	// were not excused (e.g. no agent dropped, unknown state, or unstamped set).
 	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
+	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
+	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -135,6 +138,22 @@ type ExcusedAbsentHeaderSummary struct {
 	Calls  int    `json:"calls" yaml:"calls"`
 	Rule   string `json:"rule,omitempty" yaml:"rule,omitempty" bson:"rule,omitempty"`
 	Reason string `json:"reason,omitempty" yaml:"reason,omitempty" bson:"reason,omitempty"`
+}
+
+// Source values for ExcusedAbsentHeader.Source.
+const (
+	ExcusedAbsentHeaderSourceList   = "list"
+	ExcusedAbsentHeaderSourceBucket = "bucket"
+)
+
+// ExcusedAbsentHeader records one absent outgoing request header name excused
+// by the per-test ExcusedAbsentHeaderNames list ("list") or the requestheader
+// bucket ("bucket") during a test case, attributed at excusal time by open
+// test ID.
+type ExcusedAbsentHeader struct {
+	Name   string `json:"name" yaml:"name"`
+	Source string `json:"source" yaml:"source"`
+	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
 }
 
 // CaptureVerificationStatus is the outcome of checking that the agent tracked
@@ -255,6 +274,10 @@ type TestResult struct {
 	// A later call that sent another value failed the test case as a miss.
 	// Absent when none was bound.
 	Variables []VariableBinding `json:"variables,omitempty" yaml:"variables,omitempty"`
+	// ExcusedAbsentHeaderNames lists the absent outgoing request header names
+	// excused during this test case by the per-test list or the requestheader
+	// bucket, attributed at excusal time by open test ID.
+	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background

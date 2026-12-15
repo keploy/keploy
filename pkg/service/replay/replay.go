@@ -942,6 +942,9 @@ type Replayer struct {
 	// absentNotApplied tracks whether the current test set sent non-empty
 	// absent agent-header rules to an agent that did not acknowledge them.
 	absentNotApplied absentNotAppliedState
+	// absentHeaderNames tracks whether any /updatemockparams ack in the
+	// current test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+	absentHeaderNames absentHeaderNamesState
 	// absentExcused tracks per-set absent header reasons and excused
 	// test-response headers for TestReport.ExcusedAbsentHeaders.
 	absentExcused absentExcusedState
@@ -3921,6 +3924,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.setRunID = testRunID
 	r.requestsUnread.reset()
 	r.absentNotApplied.reset()
+	r.absentHeaderNames.reset()
 	r.absentExcused.reset()
 	// Nor are the calls an earlier run of the set missed: a run that ends
 	// before its report is written leaves no misses file naming them as
@@ -5510,6 +5514,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// streaming-test path (Phase 2 stream replay) does NOT
 					// populate this field today.
 					testCaseResult.MockMismatches = mockMismatchesFor(perTestConsumedKnown, expectedMockInfos, actualMockInfos)
+					if excused := r.drainExcusedAbsentHeaderNamesForTest(runTestSetCtx, testSetID, testCase.Name, opening); len(excused) > 0 {
+						testCaseResult.ExcusedAbsentHeaderNames = excused
+					}
 
 					// Existing FailureInfo.MockMismatch semantics preserved:
 					// only set when the test became OBSOLETE due to a real
@@ -7778,19 +7785,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		LowRisk:       riskLow,
 		CmdUsed:       r.config.Test.CmdUsed,
 
-		CaptureVerification:     captureVerification,
-		CaptureWarnings:         captureWarnings,
-		Real:                    realRun,
-		RealListed:              realListed,
-		RealFailure:             realWhy,
-		UnclaimedCalls:          unclaimed,
-		OutsideTestMisses:       outsideTest,
-		OutsideOnly:             outsideOnly,
-		AppNotStopped:           appNotStopped,
-		Proven:                  provenswitch.On(),
-		SetAnswers:              setAnswers,
-		ExcusedAbsentHeaders:    r.absentExcused.summarize(allConsumedAcrossCycles),
-		AbsentHeadersNotApplied: r.absentNotApplied.reason(),
+		CaptureVerification:          captureVerification,
+		CaptureWarnings:              captureWarnings,
+		Real:                         realRun,
+		RealListed:                   realListed,
+		RealFailure:                  realWhy,
+		UnclaimedCalls:               unclaimed,
+		OutsideTestMisses:            outsideTest,
+		OutsideOnly:                  outsideOnly,
+		AppNotStopped:                appNotStopped,
+		Proven:                       provenswitch.On(),
+		SetAnswers:                   setAnswers,
+		ExcusedAbsentHeaders:         r.absentExcused.summarize(allConsumedAcrossCycles),
+		AbsentHeadersNotApplied:      r.absentNotApplied.reason(),
+		AbsentHeaderNamesUnsupported: r.absentHeaderNames.isUnsupported(),
 	}
 	reportCtx := context.WithoutCancel(runTestSetCtx)
 	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
@@ -9146,10 +9154,12 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// propagated headers, and in record's full round the request itself
 	// (testOpening). nil on the set's staging.
 	if open != nil {
+		params.OpenTestID = open.testID
 		params.Variables, params.TestRequest = open.vars, open.request
 		params.AbsentPropagatedHeaders = open.absentPropagated
 		params.AbsentHopMintedHeaders = open.absentHopMinted
 		params.AbsentMintedAgentKeys = open.absentMintedKeys
+		params.ExcusedAbsentHeaderNames = open.excusedAbsentNames
 	}
 	// Under the proven switch the set's staging call (no mapping, from
 	// BaseTime) stages the set once, and the agent then serves its pool

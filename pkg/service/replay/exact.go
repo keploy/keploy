@@ -940,14 +940,16 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 	// that ran beside it, after its own.
 	ex.Concurrent = plan.concurrentServing(name)
 	params := models.MockFilterParams{
-		Variables:               open.vars,
-		TestRequest:             open.request,
-		AbsentPropagatedHeaders: open.absentPropagated,
-		AbsentHopMintedHeaders:  open.absentHopMinted,
-		AbsentMintedAgentKeys:   open.absentMintedKeys,
-		Exact:                   ex,
-		LearnEnded:              plan.learnEnded,
-		ConsumedRewinds:         plan.rewinds,
+		OpenTestID:               name,
+		Variables:                open.vars,
+		TestRequest:              open.request,
+		AbsentPropagatedHeaders:  open.absentPropagated,
+		AbsentHopMintedHeaders:   open.absentHopMinted,
+		AbsentMintedAgentKeys:    open.absentMintedKeys,
+		ExcusedAbsentHeaderNames: open.excusedAbsentNames,
+		Exact:                    ex,
+		LearnEnded:               plan.learnEnded,
+		ConsumedRewinds:          plan.rewinds,
 	}
 	err := r.sendFilter(ctx, params)
 	if err != nil {

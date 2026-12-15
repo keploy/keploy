@@ -114,3 +114,157 @@ func RecordServedAbsentExcused(db MockMemDb, m *models.Mock, keys []string) {
 		ap.RecordServedAbsentExcused(m, keys)
 	}
 }
+
+// AbsentHeaderVerdict is the three-state outcome of Rule 1's absent
+// agent-header evaluation for one absent recorded header key on a candidate
+// mock.
+type AbsentHeaderVerdict int
+
+const (
+	// AbsentVerdictNotGoverned means Rule 1 does not govern this header key on
+	// the candidate mock; downstream rules (envrewrite, per-test list,
+	// requestheader bucket) may still evaluate it.
+	AbsentVerdictNotGoverned AbsentHeaderVerdict = iota
+	// AbsentVerdictExcused means Rule 1 affirmatively excused the absent key.
+	AbsentVerdictExcused
+	// AbsentVerdictRefused means Rule 1 governs this header key (e.g. marked on
+	// the mock as propagated or hop-minted) and refused excusal; this refusal
+	// is final and must not be overridden by the per-test list or the
+	// requestheader bucket.
+	AbsentVerdictRefused
+)
+
+// AbsentVerdictMatcher is an optional MockMemDb capability alongside
+// AbsentPropagatedMatcher that distinguishes Rule 1 refusals from
+// not-governed keys so downstream per-test or requestheader bucket excusals
+// never override a Rule 1 refusal.
+type AbsentVerdictMatcher interface {
+	// AbsentVerdict returns a per-candidate closure returning the three-state
+	// Rule 1 verdict for an absent recorded header key and value. Returns nil
+	// when neither the mock nor the open test carries Rule 1 state.
+	// Pure read — must NOT mutate MockState.
+	AbsentVerdict(m *models.Mock) func(key, recVal string) AbsentHeaderVerdict
+}
+
+// AbsentNamesMatcher is an optional MockMemDb capability implemented by
+// MockManager (and forwarded through connection/round wrappers) for per-test
+// ExcusedAbsentHeaderNames and per-test-ID attribution of absent-header-name
+// excusals (from either the per-test list or the requestheader bucket).
+type AbsentNamesMatcher interface {
+	// HasAbsentNames reports whether the currently open test carries any
+	// ExcusedAbsentHeaderNames. Must be a cheap, allocation-free check so the
+	// default path (no list installed) skips absent-name lookups entirely.
+	HasAbsentNames() bool
+	// AbsentNameOK reports whether lowercased header key is in the currently
+	// open test's ExcusedAbsentHeaderNames list (names refused by
+	// models.AllowsAbsentHeaderName always return false). Pure read — must NOT
+	// mutate state.
+	AbsentNameOK(key string) bool
+	// RecordExcusedAbsentHeaderNames records absent-header-name excusals
+	// (source "list" or "bucket") at serve time, keyed by the open test's ID,
+	// and flags the served mock ServedWithHeaderExcusal so no req_body_noise
+	// is learned from that serve.
+	RecordExcusedAbsentHeaderNames(m *models.Mock, excusals []models.ExcusedAbsentHeader)
+}
+
+// AbsentVerdictFor returns the per-candidate three-state Rule 1 verdict
+// closure from db. When db implements AbsentVerdictMatcher it delegates
+// directly; otherwise, it adapts AbsentPropagatedMatcher (if implemented) and
+// inspects m's Rule 1 metadata marks (propagated_headers / hop_minted_headers)
+// so any marked header refused by AbsentOK still returns AbsentVerdictRefused
+// instead of failing open as AbsentVerdictNotGoverned. Returns nil when db has
+// no AbsentOK closure and m carries no Rule 1 marks.
+func AbsentVerdictFor(db MockMemDb, m *models.Mock) func(key, recVal string) AbsentHeaderVerdict {
+	if vm, ok := db.(AbsentVerdictMatcher); ok {
+		return vm.AbsentVerdict(m)
+	}
+	okFn := AbsentOKFor(db, m)
+	var markedProp, markedHop map[string]struct{}
+	if m != nil && m.Spec.Metadata != nil {
+		if raw := m.Spec.Metadata[models.MetadataPropagatedHeaders]; raw != "" {
+			markedProp = ParsePropagatedHeaderKeys(raw)
+		}
+		if raw := m.Spec.Metadata[models.MetadataHopMintedHeaders]; raw != "" {
+			markedHop = ParsePropagatedHeaderKeys(raw)
+		}
+	}
+	if okFn == nil && len(markedProp) == 0 && len(markedHop) == 0 {
+		return nil
+	}
+	return func(key, recVal string) AbsentHeaderVerdict {
+		if okFn != nil && okFn(key, recVal) {
+			return AbsentVerdictExcused
+		}
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if _, ok := markedProp[lk]; ok {
+			return AbsentVerdictRefused
+		}
+		if _, ok := markedHop[lk]; ok {
+			return AbsentVerdictRefused
+		}
+		return AbsentVerdictNotGoverned
+	}
+}
+
+// AbsentNamesFor returns the per-open-test excused-absent-header-name check
+// from db when db implements AbsentNamesMatcher and currently holds at least
+// one excused name, or nil otherwise (avoiding method-value and per-serve
+// allocations on the default path).
+func AbsentNamesFor(db MockMemDb) func(key string) bool {
+	if am, ok := db.(AbsentNamesMatcher); ok && am.HasAbsentNames() {
+		return am.AbsentNameOK
+	}
+	return nil
+}
+
+// RecordExcusedAbsentHeaderNames records absent-header-name excusals for a
+// served mock when db implements AbsentNamesMatcher.
+func RecordExcusedAbsentHeaderNames(db MockMemDb, m *models.Mock, excusals []models.ExcusedAbsentHeader) {
+	if len(excusals) == 0 {
+		return
+	}
+	if am, ok := db.(AbsentNamesMatcher); ok {
+		am.RecordExcusedAbsentHeaderNames(m, excusals)
+	}
+}
+
+// MergeExcusedAbsentHeaderEntries merges two slices of ExcusedAbsentHeader into
+// a freshly allocated, sorted, deduplicated slice (normalized to lowercased
+// name and host).
+func MergeExcusedAbsentHeaderEntries(existing, added []models.ExcusedAbsentHeader) []models.ExcusedAbsentHeader {
+	if len(existing) == 0 && len(added) == 0 {
+		return nil
+	}
+	seen := make(map[models.ExcusedAbsentHeader]struct{}, len(existing)+len(added))
+	out := make([]models.ExcusedAbsentHeader, 0, len(existing)+len(added))
+	for _, list := range [][]models.ExcusedAbsentHeader{existing, added} {
+		for _, e := range list {
+			norm := models.ExcusedAbsentHeader{
+				Name:   strings.ToLower(strings.TrimSpace(e.Name)),
+				Source: strings.TrimSpace(e.Source),
+				Host:   strings.ToLower(strings.TrimSpace(e.Host)),
+			}
+			if norm.Name == "" || norm.Source == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b models.ExcusedAbsentHeader) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
+		}
+		if a.Source != b.Source {
+			return strings.Compare(a.Source, b.Source)
+		}
+		return strings.Compare(a.Host, b.Host)
+	})
+	return out
+}

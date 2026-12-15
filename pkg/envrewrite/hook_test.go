@@ -343,3 +343,44 @@ func TestBuildFieldExcusalReport_MergeSortDedupeAndNoValues(t *testing.T) {
 		})
 	}
 }
+
+type stubRecognizerMatcher struct {
+	stubOutgoingHeaderMatcher
+	recognized map[string]bool
+}
+
+func (s stubRecognizerMatcher) RecognizesOutgoingHeader(headerName, _ string, _ map[string]string, _ []models.EnvRewrite) bool {
+	return s.recognized[strings.ToLower(headerName)]
+}
+
+func TestRecognizesOutgoingHeader_DelegateAndFallback(t *testing.T) {
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+	rw := []models.EnvRewrite{
+		{Key: "POD_NAME", Recorded: "pod-rec-01", Replayed: "pod-rep-02", Kind: models.EnvRewriteKindPod},
+	}
+	ctx := models.WithEnvRewrites(context.Background(), rw)
+
+	// Unregistered -> false.
+	envrewrite.Register(nil, nil)
+	if envrewrite.RecognizesOutgoingHeader(ctx, "X-Pod-Name", "pod-rec-01", nil) {
+		t.Fatal("RecognizesOutgoingHeader = true when unregistered, want false")
+	}
+
+	// Fallback when matcher does not implement OutgoingHeaderRecognizer.
+	envrewrite.Register(legacyReqMatcher{}, nil)
+	if !envrewrite.RecognizesOutgoingHeader(ctx, "X-Pod-Name", "pod-rec-01", nil) {
+		t.Fatal("fallback should recognize recorded value matching EnvRewrite.Recorded")
+	}
+	if envrewrite.RecognizesOutgoingHeader(ctx, "X-Other", "unrelated", nil) {
+		t.Fatal("fallback should not recognize unrelated recorded value")
+	}
+
+	// Direct delegation when OutgoingHeaderRecognizer is implemented.
+	envrewrite.Register(stubRecognizerMatcher{recognized: map[string]bool{"x-env-key": true}}, nil)
+	if !envrewrite.RecognizesOutgoingHeader(ctx, "X-Env-Key", "any-val", nil) {
+		t.Fatal("RecognizesOutgoingHeader should delegate to OutgoingHeaderRecognizer")
+	}
+	if envrewrite.RecognizesOutgoingHeader(ctx, "X-Unrecognized", "pod-rec-01", nil) {
+		t.Fatal("RecognizesOutgoingHeader should defer to OutgoingHeaderRecognizer false result")
+	}
+}
