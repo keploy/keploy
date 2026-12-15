@@ -981,8 +981,11 @@ func extraFlagOn(args []string, name string) bool {
 // GenerateKeployAgentService creates a Docker Compose service configuration for keploy-agent
 // based on the SetupOptions and returns it as a yaml.Node that can be appended to a compose file
 func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Node, error) {
-	// Build the Docker image name
-	img := DockerConfig.DockerImage + ":v" + utils.Version
+	img, err := AgentImage()
+	if err != nil {
+		return nil, err
+	}
+	idc.logger.Debug("keploy agent compose service image", zap.String("image", img))
 
 	// Generate environment variables
 	envVars := []string{
