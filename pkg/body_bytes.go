@@ -1,25 +1,20 @@
 package pkg
 
-import (
-	"bytes"
-	"mime"
-	"strings"
-	"unicode/utf8"
-)
+import "unicode/utf8"
 
 // KeepBodyAsBytes reports whether a captured HTTP request body must be kept as
 // its exact bytes (models.HTTPReq BodyRaw with BodyUndecoded) rather than as
-// text.
+// text: every body that is not UTF-8.
 //
 // Held as a string, every byte of a body that is not UTF-8 turns into U+FFFD
-// when the test case is written, so the replay sends a different body. A gzip
-// file uploaded as application/gzip (1F 8B 08 ...) was recorded as
-// 1F EF BF BD 08 ... and replayed that way, and the app rightly refused it
-// ("not valid gzip") (keploy/enterprise-ui#2331).
-//
-// Only a binary body is kept so: one that is not UTF-8 and either holds a NUL
-// byte or is sent as a media type that is not text. Text in another charset
-// (a Latin-1 form post) stays text, as before. body is the decoded body; the
+// wherever the test case is encoded as plain JSON, as on the agent's stream of
+// test cases to the k8s-proxy (and the k8s-proxy's own stores after it), so
+// the replay sends a different body. A gzip file uploaded as application/gzip
+// (1F 8B 08 ...) was recorded as 1F EF BF BD 08 ... and replayed that way, and
+// the app rightly refused it ("not valid gzip") (keploy/enterprise-ui#2331).
+// Text in another charset (a Latin-1 post) lost its bytes the same way, so it
+// is kept the same way: a request body is sent to the app at replay, never
+// compared, and only its exact bytes replay it. body is the decoded body; the
 // caller keeps the bytes as they came, still encoded when the request carried
 // a Content-Encoding, since BodyUndecoded means wire bytes.
 //
@@ -27,39 +22,6 @@ import (
 // only with another kept so (pkg/matcher/http), so a test case recorded
 // before this change, whose answer is text, would fail against a live answer
 // kept as bytes.
-func KeepBodyAsBytes(contentType string, body []byte) bool {
-	if len(body) == 0 || utf8.Valid(body) {
-		return false
-	}
-	if bytes.IndexByte(body, 0) >= 0 {
-		return true
-	}
-	return !isTextMediaType(contentType)
-}
-
-// isTextMediaType reports whether contentType names a body meant to be read as
-// text. An absent or unparseable type is taken as text: without a type, only
-// a NUL byte says a body is binary.
-func isTextMediaType(contentType string) bool {
-	if strings.TrimSpace(contentType) == "" {
-		return true
-	}
-	mt, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		return true
-	}
-	mt = strings.ToLower(mt)
-	switch {
-	case strings.HasPrefix(mt, "text/"):
-		return true
-	case strings.HasSuffix(mt, "+json"), strings.HasSuffix(mt, "+xml"):
-		return true
-	}
-	switch mt {
-	case "application/json", "application/xml", "application/javascript", "application/x-javascript",
-		"application/ecmascript", "application/x-www-form-urlencoded", "application/graphql",
-		"application/x-ndjson", "application/yaml", "application/x-yaml", "application/sql":
-		return true
-	}
-	return false
+func KeepBodyAsBytes(body []byte) bool {
+	return len(body) > 0 && !utf8.Valid(body)
 }

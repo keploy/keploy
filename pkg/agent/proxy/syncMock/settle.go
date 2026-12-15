@@ -332,12 +332,14 @@ func (h *TestCaseHold) heldBy(e *heldEntry) fmt.Stringer {
 	return x.HeldBy(e.Namespace, e.Pod, e.TC.HTTPReq.Timestamp, e.TC.HTTPResp.Timestamp, e.fence)
 }
 
-// testCaseSize is about how many bytes a test case holds.
+// testCaseSize is about how many bytes a test case holds: a body kept as its
+// bytes (BodyRaw) is counted with the text one, as a binary upload holds its
+// whole payload there.
 func testCaseSize(tc *models.TestCase) int64 {
 	if tc == nil {
 		return 0
 	}
-	n := int64(512 + len(tc.HTTPReq.URL) + len(tc.HTTPReq.Body) + len(tc.HTTPResp.Body))
+	n := int64(512 + len(tc.HTTPReq.URL) + len(tc.HTTPReq.Body) + len(tc.HTTPReq.BodyRaw) + len(tc.HTTPResp.Body) + len(tc.HTTPResp.BodyRaw))
 	for k, v := range tc.HTTPReq.Header {
 		n += int64(len(k) + len(v))
 	}
