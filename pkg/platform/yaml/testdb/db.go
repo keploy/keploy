@@ -1524,7 +1524,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 	// put its bytes in Body and do not read BodyUndecoded, so such a body would
 	// reach them refused, or as an empty body, where BodyRaw replays it.
 	if reqBody := tc.HTTPReq.EffectiveBodyBytes(); len(reqBody) > LargeBodyThreshold &&
-		!(tc.HTTPReq.BodyUndecoded && contentEncoded(tc.HTTPReq.Header)) {
+		(!tc.HTTPReq.BodyUndecoded || !contentEncoded(tc.HTTPReq.Header)) {
 		assetDir := filepath.Join(ts.TcsPath, testSetID, "assets", tcsName)
 		if err := yaml.MkdirAllInRecording(ts.TcsPath, assetDir, 0o755); err != nil {
 			utils.LogError(ts.logger, err, "failed to create assets directory for body", zap.String("path", assetDir))
