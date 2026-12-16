@@ -102,8 +102,8 @@ type ownConnKey struct {
 // steering it back to keploy. Nothing is bound first: the kernel picks the
 // source port as for any connect(), by the whole four-tuple, and reuses one
 // another connection left in TIME_WAIT where it allows that (the loopback,
-// net.ipv4.tcp_tw_reuse), as it does for every other client. k_ingress_release
-// takes both entries out as the socket goes. A no-op with the hold off. An
+// net.ipv4.tcp_tw_reuse), as it does for every other client. The main
+// object's k_app_conn_release takes both entries out as the socket goes. A no-op with the hold off. An
 // error fails the dial: a connection the lookup would steer back to keploy is
 // never made. OwnConnNoted checks the connection once it is made.
 func (h *Hooks) OwnDialControl(_, _ string, c syscall.RawConn) error {
@@ -158,8 +158,8 @@ func ingressCallerOf(ap netip.AddrPort) ingressCaller {
 // reports whether it did. Called in the dialer's Control, before the
 // connect: the application's accept() and getpeername() then name caller,
 // not keploy's loopback address (the main object's getpeername hooks), as
-// they would without keploy. k_ingress_release takes the entry out with the
-// socket. Best effort: a socket with no entry (the map full, the hold off, no
+// they would without keploy. The main object's k_app_conn_release takes the
+// entry out with the socket. Best effort: a socket with no entry (the map full, the hold off, no
 // caller) is the application's as before, from keploy's address, so a
 // failure here never fails the dial; false then tells the caller that the
 // application was not shown caller.
