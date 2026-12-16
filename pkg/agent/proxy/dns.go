@@ -645,10 +645,9 @@ func (p *Proxy) bindEphemeralDNS(ctx context.Context, bindIP4, bindIP6 string, n
 // where another socket holds a configured port and the port may move
 // (SetPortMover), a free one. They bind it alone (no SO_REUSEPORT): with it, a
 // second agent bound the same port beside the first, and the kernel then shared
-// each one's DNS queries between the two. On Linux both UDP and TCP listeners
-// bind the exact redirect target addresses (never 0.0.0.0 or [::]); on
-// non-Linux platforms TCP binds the wildcard port so taken-port checks match
-// the OS contract. When DestInfo implements DNSSlotFilterAttacher, UDP sockets
+// each one's DNS queries between the two. On every platform both UDP and TCP
+// listeners bind the exact concrete redirect target addresses (never 0.0.0.0
+// or [::]). When DestInfo implements DNSSlotFilterAttacher, UDP sockets
 // attach SO_ATTACH_BPF inside ListenConfig.Control before bind() so slot 0 has
 // zero unfiltered receive window. The bind is a stage of the agent's start of
 // its own, on the calling goroutine (utils.BeginBootWork), so that a bind that

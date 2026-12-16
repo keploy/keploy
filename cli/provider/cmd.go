@@ -2590,20 +2590,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 		c.cfg.Agent.IsDocker = isdocker
-		if cmd.Flags().Lookup("host-network") != nil {
-			if hn, err := cmd.Flags().GetBool("host-network"); err == nil && hn {
-				c.cfg.Agent.HostNetwork = true
-				if strings.TrimSpace(os.Getenv("KEPLOY_HOST_NETWORK")) == "" {
-					_ = os.Setenv("KEPLOY_HOST_NETWORK", "true")
-				}
-			}
-		}
-		if v := strings.TrimSpace(os.Getenv("KEPLOY_HOST_NETWORK")); v == "1" || strings.EqualFold(v, "true") {
-			c.cfg.Agent.HostNetwork = true
-		}
-		if podIP := strings.TrimSpace(os.Getenv("KEPLOY_POD_IP")); podIP != "" {
-			c.cfg.Agent.PodIP = podIP
-		}
+		applyHostNetworkFlags(cmd, c.cfg)
 		if isdocker && provenswitch.On() {
 			// keploy's agent container has no Docker socket: it names
 			// container destinations from the list its keploy CLI pushes

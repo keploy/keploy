@@ -899,9 +899,9 @@ func (h *Hooks) ProxyIPv6() string {
 // RedirectTargets returns the exact concrete IP addresses for proxy and DNS
 // listeners, derived from the same proxy_info written into the eBPF maps.
 //
-//   - Proxy: IPv4 is ProxyIPv4() (127.0.0.1 in native/hostNetwork or container
-//     IP in Docker bridge); IPv6 is ProxyIPv6() when native IPv6 (single-stack
-//     IPv6 pod), or optional ::1 in native/hostNetwork mode.
+//   - Proxy: 127.0.0.1 in native/hostNetwork mode, {127.0.0.1, containerIP} in
+//     Docker bridge mode (when ProxyIPv4() is a non-loopback container IP), plus
+//     ProxyIPv6() when native IPv6 is configured.
 //   - DNS: IPv4 is ProxyIPv4(); IPv6 is ProxyIPv6() if native IPv6 else ::1
 //     (matching keploy/ebpf/headers/k_tcpv4.h, which always redirects native
 //     IPv6 DNS queries to ProxyIPv6() or ::1 in every mode).
@@ -920,7 +920,12 @@ func (h *Hooks) RedirectTargets() agent.RedirectTargets {
 			nativeV6 = true
 		}
 	}
-	proxyAddrs := []bindaddr.SpecificAddr{v4}
+	var proxyAddrs []bindaddr.SpecificAddr
+	if v4 != bindaddr.Loopback4() {
+		proxyAddrs = append(proxyAddrs, bindaddr.Loopback4(), v4)
+	} else {
+		proxyAddrs = append(proxyAddrs, v4)
+	}
 	if nativeV6 {
 		proxyAddrs = append(proxyAddrs, v6)
 	}

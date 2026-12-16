@@ -316,7 +316,10 @@ func NewMultiListener(listeners ...net.Listener) (*MultiListener, error) {
 	if len(clean) == 1 {
 		return ml, nil
 	}
-	ml.acceptCh = make(chan acceptResult, len(clean))
+	// Unbuffered acceptCh ensures a worker goroutine never pre-buffers stale
+	// deadline-exceeded errors while no caller is blocked in Accept(); Close()
+	// unblocks all workers via ml.done.
+	ml.acceptCh = make(chan acceptResult)
 	for _, ln := range clean {
 		ml.wg.Add(1)
 		go func(l net.Listener) {

@@ -580,3 +580,229 @@ func TestPreBindMovesWholeAddressSetOnV6PortConflict(t *testing.T) {
 		t.Fatalf("expected both 127.0.0.1 and ::1 bound after moving off conflicted port, got %v", boundAddrs)
 	}
 }
+
+func TestPreBindDNSTargetsMovesOnV6PortConflict(t *testing.T) {
+	for _, proto := range []string{"udp6", "tcp6"} {
+		t.Run(proto, func(t *testing.T) {
+			var conflictPort uint32
+			if proto == "udp6" {
+				c, err := bindaddr.ListenPacket(context.Background(), bindaddr.Loopback6(), 0)
+				if err != nil {
+					if bindaddr.IsIPv6Unavailable(err) {
+						t.Skipf("IPv6 loopback unavailable: %v", err)
+					}
+					t.Fatalf("bind IPv6 UDP holder: %v", err)
+				}
+				defer func() { _ = c.Close() }()
+				conflictPort = uint32(c.LocalAddr().(*net.UDPAddr).Port)
+			} else {
+				ln, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback6(), 0)
+				if err != nil {
+					if bindaddr.IsIPv6Unavailable(err) {
+						t.Skipf("IPv6 loopback unavailable: %v", err)
+					}
+					t.Fatalf("bind IPv6 TCP holder: %v", err)
+				}
+				defer func() { _ = ln.Close() }()
+				conflictPort = uint32(ln.Addr().(*net.TCPAddr).Port)
+			}
+
+			addrs := []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()}
+			pc4, pc6, ln4, ln6, boundPort, boundAddrs, err := preBindDNSTargets(context.Background(), zap.NewNop(), addrs, true, conflictPort, 0, 0)
+			if err != nil {
+				t.Fatalf("preBindDNSTargets failed: %v", err)
+			}
+			defer func() {
+				_ = pc4.Close()
+				_ = ln4.Close()
+				if pc6 != nil {
+					_ = pc6.Close()
+				}
+				if ln6 != nil {
+					_ = ln6.Close()
+				}
+			}()
+			if boundPort == conflictPort {
+				t.Fatalf("expected DNS to move off %s-conflicted port %d, stayed on %d (bound=%v)", proto, conflictPort, boundPort, boundAddrs)
+			}
+			if pc6 == nil || ln6 == nil || len(boundAddrs) != 2 {
+				t.Fatalf("expected both IPv4 and IPv6 DNS bound after moving off %s conflict, got pc6=%v ln6=%v bound=%v", proto, pc6, ln6, boundAddrs)
+			}
+		})
+	}
+}
+
+type stubRedirectDestInfo struct {
+	agent.DestInfo
+	targets agent.RedirectTargets
+}
+
+func (s *stubRedirectDestInfo) RedirectTargets() agent.RedirectTargets {
+	return s.targets
+}
+
+func TestProxyStartRejectsUncoveredPreBoundProxyTarget(t *testing.T) {
+	v4 := bindaddr.Loopback4()
+	other, err := bindaddr.ParseSpecific("10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preLn, err := bindaddr.ListenTCP(context.Background(), v4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = preLn.Close() }()
+
+	p := &Proxy{
+		logger: zap.NewNop(),
+		DestInfo: &stubRedirectDestInfo{
+			targets: agent.RedirectTargets{
+				Proxy:      []bindaddr.SpecificAddr{v4, other},
+				DNS:        []bindaddr.SpecificAddr{v4},
+				OptionalV6: true,
+			},
+		},
+	}
+	pb := &PreBoundSockets{
+		proxyLn:      preLn,
+		ProxyPort:    uint32(preLn.Addr().(*net.TCPAddr).Port),
+		ProxyTargets: []bindaddr.SpecificAddr{v4},
+	}
+	ctx := WithPreBoundSockets(context.Background(), pb)
+	ready := make(chan error, 1)
+	err = p.start(ctx, ready)
+	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
+		t.Fatalf("Proxy.start with uncovered pre-bound proxy targets: got err=%v, want error naming 10.0.0.5", err)
+	}
+	// Listener must have been closed when rejected.
+	if _, aerr := preLn.Accept(); aerr == nil {
+		t.Fatalf("expected rejected pre-bound proxy listener to be closed")
+	}
+}
+
+func TestProxyBindDNSRejectsUncoveredPreBoundTarget(t *testing.T) {
+	v4 := bindaddr.Loopback4()
+	other, err := bindaddr.ParseSpecific("10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc4, err := bindaddr.ListenPacket(context.Background(), v4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc4.Close() }()
+	port := uint16(pc4.LocalAddr().(*net.UDPAddr).Port)
+	ln4, err := bindaddr.ListenTCP(context.Background(), v4, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln4.Close() }()
+
+	p := &Proxy{
+		logger: zap.NewNop(),
+		DestInfo: &stubRedirectDestInfo{
+			targets: agent.RedirectTargets{
+				Proxy:      []bindaddr.SpecificAddr{v4},
+				DNS:        []bindaddr.SpecificAddr{v4, other},
+				OptionalV6: true,
+			},
+		},
+	}
+	pb := &PreBoundSockets{
+		dnsUDP:     pc4,
+		dnsTCP:     ln4,
+		DNSPort:    uint32(port),
+		DNSTargets: []bindaddr.SpecificAddr{v4},
+	}
+	ctx := WithPreBoundSockets(context.Background(), pb)
+	_, _, _, _, err = p.bindDNS(ctx)
+	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
+		t.Fatalf("Proxy.bindDNS with uncovered pre-bound DNS targets: got err=%v, want error naming 10.0.0.5", err)
+	}
+	if _, aerr := ln4.Accept(); aerr == nil {
+		t.Fatalf("expected rejected pre-bound DNS TCP listener to be closed")
+	}
+}
+
+func TestBindDNSFailsOnIPv6AddrInUseWhenOptional(t *testing.T) {
+	for _, proto := range []string{"udp6", "tcp6"} {
+		t.Run(proto, func(t *testing.T) {
+			var conflictPort uint32
+			if proto == "udp6" {
+				c, err := bindaddr.ListenPacket(context.Background(), bindaddr.Loopback6(), 0)
+				if err != nil {
+					if bindaddr.IsIPv6Unavailable(err) {
+						t.Skipf("IPv6 loopback unavailable: %v", err)
+					}
+					t.Fatalf("bind IPv6 UDP holder: %v", err)
+				}
+				defer func() { _ = c.Close() }()
+				conflictPort = uint32(c.LocalAddr().(*net.UDPAddr).Port)
+			} else {
+				ln, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback6(), 0)
+				if err != nil {
+					if bindaddr.IsIPv6Unavailable(err) {
+						t.Skipf("IPv6 loopback unavailable: %v", err)
+					}
+					t.Fatalf("bind IPv6 TCP holder: %v", err)
+				}
+				defer func() { _ = ln.Close() }()
+				conflictPort = uint32(ln.Addr().(*net.TCPAddr).Port)
+			}
+
+			// OptionalV6=true (!needV6), fixed p.DNSPort=conflictPort, no port mover:
+			// bindDNS must fail closed with EADDRINUSE rather than silently dropping IPv6.
+			p := &Proxy{
+				logger:  zap.NewNop(),
+				DNSPort: conflictPort,
+				DestInfo: &stubRedirectDestInfo{
+					targets: agent.DefaultLoopbackTargets(),
+				},
+			}
+			pc4, pc6, ln4, ln6, err := p.bindDNS(context.Background())
+			if err == nil {
+				if pc4 != nil {
+					_ = pc4.Close()
+				}
+				if pc6 != nil {
+					_ = pc6.Close()
+				}
+				if ln4 != nil {
+					_ = ln4.Close()
+				}
+				if ln6 != nil {
+					_ = ln6.Close()
+				}
+				t.Fatalf("bindDNS with %s conflict on port %d succeeded (swallowed IPv6 EADDRINUSE)", proto, conflictPort)
+			}
+		})
+	}
+}
+
+func TestProxyListenDropsUnwrapsMultiListener(t *testing.T) {
+	ln1, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln1.Close() }()
+	ln2, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback4(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln2.Close() }()
+	ml, err := bindaddr.NewMultiListener(ln1, ln2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ml.Close() }()
+
+	p := &Proxy{logger: zap.NewNop()}
+	p.noteMark(ml, nil)
+	drops, err := p.ListenDrops()
+	if err != nil {
+		t.Fatalf("Proxy.ListenDrops() on marked *bindaddr.MultiListener failed: %v", err)
+	}
+	if drops.Listener != 0 {
+		t.Fatalf("unexpected non-zero drops on idle MultiListener: %+v", drops)
+	}
+}

@@ -352,6 +352,7 @@ func preBindProxyTargets(ctx context.Context, logger *zap.Logger, targets []bind
 			candBound = append(candBound, extra)
 		}
 		if secFailed {
+			held = append(held, cand)
 			continue
 		}
 		finalLn = lnPrimary
@@ -484,7 +485,7 @@ func preBindDNSTargets(ctx context.Context, logger *zap.Logger, targets []bindad
 		}
 	}
 
-	held := make([]uint32, 0, 3)
+	held := make([]uint32, 0, 3+ephemeralDNSBindAttempts)
 	if agentPort != 0 {
 		held = append(held, agentPort)
 	}
@@ -494,18 +495,39 @@ func preBindDNSTargets(ctx context.Context, logger *zap.Logger, targets []bindad
 	if desiredDNS != 0 {
 		held = append(held, desiredDNS)
 	}
-	pc, ln, moved, err := preBindFreeDNSWith(ctx, bindaddrUDPListen, bindaddrTCPListen, held...)
-	if err != nil {
-		if desiredDNS != 0 && desiredDNS != agentPort && desiredDNS != boundProxy {
-			return nil, nil, nil, nil, 0, nil, fmt.Errorf("the DNS server's %s, and no other port could be bound: %w", utils.PortTaken(desiredDNS), err)
+	var (
+		pc, pc6 net.PacketConn
+		ln, ln6 net.Listener
+		moved   uint32
+		ok6     bool
+		lastErr error
+	)
+	for attempt := 0; attempt < ephemeralDNSBindAttempts; attempt++ {
+		candPC, candLN, cand, perr := preBindFreeDNSWith(ctx, bindaddrUDPListen, bindaddrTCPListen, held...)
+		if perr != nil {
+			lastErr = perr
+			break
 		}
-		return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind a free port for the DNS server: %w", err)
+		candPC6, candLN6, candOK6, err6 := bindV6(uint16(cand))
+		if err6 != nil {
+			_ = candPC.Close()
+			_ = candLN.Close()
+			lastErr = fmt.Errorf("failed to bind IPv6 DNS port %d: %w", cand, err6)
+			if !isPortUnavailable(err6) {
+				return nil, nil, nil, nil, 0, nil, lastErr
+			}
+			held = append(held, cand)
+			continue
+		}
+		pc, pc6, ln, ln6, moved, ok6 = candPC, candPC6, candLN, candLN6, cand, candOK6
+		lastErr = nil
+		break
 	}
-	pc6, ln6, ok6, err6 := bindV6(uint16(moved))
-	if err6 != nil {
-		_ = pc.Close()
-		_ = ln.Close()
-		return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind IPv6 DNS port %d: %w", moved, err6)
+	if pc == nil || ln == nil {
+		if desiredDNS != 0 && desiredDNS != agentPort && desiredDNS != boundProxy {
+			return nil, nil, nil, nil, 0, nil, fmt.Errorf("the DNS server's %s, and no other port could be bound: %w", utils.PortTaken(desiredDNS), lastErr)
+		}
+		return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind a free port for the DNS server: %w", lastErr)
 	}
 	bound := []bindaddr.SpecificAddr{primary}
 	if ok6 {

@@ -190,13 +190,14 @@ func (h *Hooks) startIngressHold(ctx context.Context, cgroupPath string, reserve
 }
 
 // ingressParkReservedPorts returns the sorted, deduplicated set of TCP ports
-// that the ingress park listener must not claim when binding [::]:0. The park
-// listener is opened during Hooks.Load before StartProxy and StartAgentServer
-// bind the agent's own ports; when one of those ports lies inside Linux's
-// ip_local_port_range (for example Kubernetes sidecar control-plane port
-// 45995 inside 32768-60999), an unconstrained [::]:0 bind can steal it,
-// leaving StartAgentServer stuck in EADDRINUSE while incoming health checks
-// complete TCP handshakes into the unaccepted park queue and time out.
+// that the ingress park listeners must not claim when binding 127.0.0.1:0 and
+// [::1]:0. The park listeners are opened during Hooks.Load before StartProxy
+// and StartAgentServer bind the agent's own ports; when one of those ports
+// lies inside Linux's ip_local_port_range (for example Kubernetes sidecar
+// control-plane port 45995 inside 32768-60999), an unconstrained ephemeral
+// bind can steal it, leaving StartAgentServer stuck in EADDRINUSE while
+// incoming health checks complete TCP handshakes into the unaccepted park
+// queue and time out.
 func (h *Hooks) ingressParkReservedPorts(opts agent.HookCfg, setupOpts config.Agent) []uint16 {
 	seen := make(map[uint16]struct{})
 	addUint32 := func(p uint32) {
@@ -345,6 +346,30 @@ func openIngressParkOn(listen func(context.Context, string, string) (net.Listene
 	return nil, fmt.Errorf("ingress park listener (%s) could not avoid reserved ports %v after %d attempts", address, reserved, maxAttempts)
 }
 
+// openIngressParkPair opens the required IPv4 loopback park listener
+// (127.0.0.1:0) and the optional IPv6 loopback park listener ([::1]:0).
+// IPv6 bind failures are tolerated only when bindaddr.IsIPv6Unavailable(err6)
+// reports IPv6 is disabled on the host/loopback; any other error closes park4
+// and fails closed so real bind/resource errors are never hidden.
+func openIngressParkPair(logger *zap.Logger, listen func(context.Context, string, string) (net.Listener, error), reserved []uint16) (park4 net.Listener, park6 net.Listener, err error) {
+	park4, err = openIngressParkOn(listen, "tcp4", "127.0.0.1:0", reserved)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the IPv4 ingress park listener: %w", err)
+	}
+	park6, err6 := openIngressParkOn(listen, "tcp6", "[::1]:0", reserved)
+	if err6 != nil {
+		if !bindaddr.IsIPv6Unavailable(err6) {
+			_ = park4.Close()
+			return nil, nil, fmt.Errorf("open the IPv6 ingress park listener: %w", err6)
+		}
+		if logger != nil {
+			logger.Debug("IPv6 loopback ingress park unavailable (IPv6 may be disabled on lo); steering IPv4 only", zap.Error(err6))
+		}
+		park6 = nil
+	}
+	return park4, park6, nil
+}
+
 func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingressHold, error) {
 	h.objectsMutex.RLock()
 	shared := map[string]*ebpf.Map{
@@ -397,19 +422,10 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 	//   - ingress_park[0] = 127.0.0.1:0 (required for AF_INET sk_lookup)
 	//   - ingress_park[1] = [::1]:0 IPV6_V6ONLY=1 (optional when IPv6 loopback
 	//     is disabled, e.g. net.ipv6.conf.lo.disable_ipv6=1)
-	park4, err := openIngressParkOn(ingressParkListen, "tcp4", "127.0.0.1:0", reserved)
+	park4, park6, err := openIngressParkPair(h.logger, ingressParkListen, reserved)
 	if err != nil {
 		coll.Close()
-		return nil, fmt.Errorf("open the IPv4 ingress park listener: %w", err)
-	}
-	park6, err6 := openIngressParkOn(ingressParkListen, "tcp6", "[::1]:0", reserved)
-	if err6 != nil {
-		if !bindaddr.IsIPv6Unavailable(err6) {
-			_ = park4.Close()
-			coll.Close()
-			return nil, fmt.Errorf("open the IPv6 ingress park listener: %w", err6)
-		}
-		h.logger.Debug("IPv6 loopback ingress park unavailable (IPv6 may be disabled on lo); steering IPv4 only", zap.Error(err6))
+		return nil, err
 	}
 	hold.park4 = park4
 	hold.park6 = park6
