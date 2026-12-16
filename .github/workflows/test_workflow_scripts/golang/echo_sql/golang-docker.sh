@@ -7,6 +7,7 @@ source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_s
 
 # Build Docker Image
 docker_build_retry docker compose build
+docker_compose_pull_retry --ignore-buildable
 
 # Remove any preexisting keploy tests and mocks.
 sudo rm -rf keploy/
