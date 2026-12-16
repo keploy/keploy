@@ -64,7 +64,7 @@ func TestAnObfuscatedPathSegmentIsComparedThoughThePathDiffers(t *testing.T) {
 	h, n, _ := learnOn(t)
 	m := learnRecorded("mock-0", 0, "GET", "/users/secret-1/orders", "", map[string]string{"X-Trace": "t0"}, `{}`)
 	m.Spec.ReqBodyNoise = map[string][]string{"header.x-trace": {}}
-	m.Noise = []string{`^secret-[0-9]+$`}
+	m.Noise = []string{`^secret-1$`}
 	db := &learnDb{perTest: []*models.Mock{m}}
 	served, err := h.learnedMatch(context.Background(), live("GET", "/users/secret-2/orders", "", map[string]string{"X-Trace": "live"}), db, n, models.OutgoingOptions{})
 	if err != nil || served == nil || served.Name != "mock-0" {
@@ -74,6 +74,14 @@ func TestAnObfuscatedPathSegmentIsComparedThoughThePathDiffers(t *testing.T) {
 	db = &learnDb{perTest: []*models.Mock{m}}
 	if served, _ := h.learnedMatch(context.Background(), live("GET", "/users/secret-2/carts", "", map[string]string{"X-Trace": "live"}), db, n, models.OutgoingOptions{}); served != nil {
 		t.Fatalf("served %v for another path", served.Name)
+	}
+	// A non-literal regex in Mock.Noise is NOT accepted for URL leaves.
+	mRegex := learnRecorded("mock-regex", 0, "GET", "/users/secret-1/orders", "", map[string]string{"X-Trace": "t0"}, `{}`)
+	mRegex.Spec.ReqBodyNoise = map[string][]string{"header.x-trace": {}}
+	mRegex.Noise = []string{`^secret-[0-9]+$`}
+	db = &learnDb{perTest: []*models.Mock{mRegex}}
+	if served, _ := h.learnedMatch(context.Background(), live("GET", "/users/secret-2/orders", "", map[string]string{"X-Trace": "live"}), db, n, models.OutgoingOptions{}); served != nil {
+		t.Fatalf("regex Mock.Noise must not excuse URL path segment: served %v", served.Name)
 	}
 }
 

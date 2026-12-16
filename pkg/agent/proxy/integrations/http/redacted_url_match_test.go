@@ -200,7 +200,7 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 		})
 	}
 
-	t.Run("earlier_redacted_mock_not_preempted_by_later_exact_mock_with_same_body", func(t *testing.T) {
+	t.Run("later_exact_literal_mock_beats_earlier_redacted_mock_with_same_body", func(t *testing.T) {
 		first := recorded("first-redacted", "/v1/red_path_tok/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
 		first.Noise = redactedNoiseFor("red_path_tok")
 		second := recorded("second-exact", "/v1/real_path_tok/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
@@ -211,8 +211,25 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("match error: %v", err)
 		}
+		if !ok || served == nil || served.Name != "second-exact" {
+			t.Fatalf("literal tier must beat redacted tier: ok=%v served=%v diag=%+v, want second-exact", ok, served, diag)
+		}
+	})
+
+	t.Run("earlier_redacted_mock_preserves_pool_order_over_later_redacted_mock_with_same_body", func(t *testing.T) {
+		first := recorded("first-redacted", "/v1/red_path_tok_a/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
+		first.Noise = redactedNoiseFor("red_path_tok_a")
+		second := recorded("second-redacted", "/v1/red_path_tok_b/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
+		second.Noise = redactedNoiseFor("red_path_tok_b")
+		db := keyedDB(first, second)
+
+		live := sent("/v1/real_path_tok/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
+		ok, served, diag, err := h.match(ctx, live, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("match error: %v", err)
+		}
 		if !ok || served == nil || served.Name != "first-redacted" {
-			t.Fatalf("pool order violated: ok=%v served=%v diag=%+v, want first-redacted", ok, served, diag)
+			t.Fatalf("pool order violated within redacted tier: ok=%v served=%v diag=%+v, want first-redacted", ok, served, diag)
 		}
 	})
 }
