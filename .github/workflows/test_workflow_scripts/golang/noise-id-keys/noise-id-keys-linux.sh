@@ -39,8 +39,12 @@
 #      reordered, it still fails, and the learner refuses it as the order
 #      alone.
 #   6. A room renamed beside the reorder: keploy test fails it, and the
-#      learner refuses the name (OVER_BROAD: it held in the other room),
-#      order ignored or kept.
+#      learner learns the name, order ignored or kept: the rooms still pair
+#      by their numbers, and a field that drifted in any paired item is
+#      noise (keploy/enterprise#4091: auto-replay runs the same build with
+#      every call answered, so the learner takes the drift as not the app's
+#      change; this lane's rename is deliberate and is learned all the same).
+#      Order kept, it still refuses the reorder (UNSTABLE_ORDER at rooms).
 # Before {id} entries, step 1 found forty per-id departAt entries in the
 # /options case.
 #
@@ -271,16 +275,16 @@ replay rooms-order-kept fixed reversed s4 --ignore-ordering=false
 ./learn "$(REPORT)" '/rooms$' false | tee learn-order.log
 learned "5 (order kept)" learn-order.log "refused rooms=UNSTABLE_ORDER"
 
-# 6. One room renamed (and the rooms reordered, the stamps drifted): a real
-#    change. The rooms pair by their numbers; the name changed in one room
-#    and held in the other, so a path for it would pass any room renamed:
-#    refused, never learned, in order or not.
+# 6. One room renamed (and the rooms reordered, the stamps drifted). keploy
+#    test fails it. The rooms pair by their numbers and the name drifted in
+#    one paired room, so the learner learns body.rooms.name, in order or not
+#    (keploy/enterprise#4091); order kept, the reorder is still refused.
 replay rooms-renamed fixed renamed s5
 [ "$(case_test '/rooms$' .status)" = FAILED ] || fail "6: GET /rooms passed with a room renamed"
 ./learn "$(REPORT)" '/rooms$' true | tee learn-renamed.log
-learned "6 (order ignored)" learn-renamed.log "refused rooms.name=OVER_BROAD"
+learned "6 (order ignored)" learn-renamed.log "learned body.rooms.name"
 ./learn "$(REPORT)" '/rooms$' false | tee learn-renamed-kept.log
-learned "6 (order kept)" learn-renamed-kept.log "refused rooms.name=OVER_BROAD
+learned "6 (order kept)" learn-renamed-kept.log "learned body.rooms.name
 refused rooms=UNSTABLE_ORDER"
 
 if [ "$FAIL" -eq 0 ]; then

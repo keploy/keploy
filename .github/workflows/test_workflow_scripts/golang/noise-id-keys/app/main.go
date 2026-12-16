@@ -96,7 +96,8 @@ func main() {
 		switch os.Getenv("ROOMS") {
 		case "renamed":
 			// One room renamed, its number and the other room as they
-			// were: a real change.
+			// were: one paired item's field drifted. keploy test fails it;
+			// the learner learns it (keploy/enterprise#4091).
 			rooms[1].(map[string]interface{})["name"] = "room 9"
 			fallthrough
 		case "reversed":
