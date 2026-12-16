@@ -936,6 +936,16 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 	// asked is what each failed status assertion asked for (IntResult.
 	// ExpectedText); Expected stays the recorded status.
 	var asked []string
+	// failed names each assertion that failed (Result.FailedAssertions), and
+	// bodyFailed says one that reads the body (json_equal, json_contains) did:
+	// only then is the body a difference. A failed status or header assertion
+	// did not judge it.
+	var failed []models.FailedAssertion
+	bodyFailed := false
+	fail := func(name models.AssertionType, header string) {
+		pass = false
+		failed = append(failed, models.FailedAssertion{Type: name, Key: header})
+	}
 	res := &models.Result{
 		StatusCode: models.IntResult{
 			Normal:   false,
@@ -955,7 +965,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 		case models.StatusCode:
 			expected, err := toInt(value)
 			if err != nil || expected != actualResponse.StatusCode {
-				pass, statusFailed = false, true
+				fail(assertionName, "")
+				statusFailed = true
 				if err == nil {
 					asked = append(asked, fmtSprintf234("%d", expected))
 				} else {
@@ -979,7 +990,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			}
 			actualClass := fmtSprintf234("%dxx", actualResponse.StatusCode/100)
 			if classStr != actualClass {
-				pass, statusFailed = false, true
+				fail(assertionName, "")
+				statusFailed = true
 				if classStr == "" {
 					asked = append(asked, "an empty status_code_class assertion")
 				} else {
@@ -997,7 +1009,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 				}
 			}
 			if len(ints) == 0 {
-				pass, statusFailed = false, true
+				fail(assertionName, "")
+				statusFailed = true
 				asked = append(asked, "an unreadable status_code_in assertion")
 				logUnreadableAssertion(logger, assertionName, value, "a list of status codes")
 				continue
@@ -1010,7 +1023,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 				}
 			}
 			if !found {
-				pass, statusFailed = false, true
+				fail(assertionName, "")
+				statusFailed = true
 				parts := make([]string, len(ints))
 				for i, c := range ints {
 					parts[i] = fmtSprintf234("%d", c)
@@ -1023,14 +1037,14 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			// value should be a map[string]interface{} → we convert to map[string]string
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to values")
 				continue
 			}
 			for header, exp := range hm {
 				act, ok := answerHeader(actualResponse.Header, header)
 				if !ok || act != exp {
-					pass = false
+					fail(assertionName, header)
 					// The header's name and the values' sizes, never the
 					// values: a header holds a session's cookie, a token.
 					// The test report says how the answer differs.
@@ -1046,14 +1060,14 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 		case models.HeaderContains:
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to substrings")
 				continue
 			}
 			for header, exp := range hm {
 				act, ok := answerHeader(actualResponse.Header, header)
 				if !ok || !strings.Contains(act, exp) {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_contains assertion failed",
 						zap.String("header", header),
 						zap.Int("expected_substr_bytes", len(exp)),
@@ -1071,7 +1085,7 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 				for _, item := range v {
 					hdr := fmtSprint234(item)
 					if _, ok := answerHeader(actualResponse.Header, hdr); !ok {
-						pass = false
+						fail(assertionName, hdr)
 						logger.Error("header_exists assertion failed", zap.String("header", hdr))
 					}
 				}
@@ -1080,7 +1094,7 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			case map[string]interface{}:
 				for hdr := range v {
 					if _, ok := answerHeader(actualResponse.Header, hdr); !ok {
-						pass = false
+						fail(assertionName, hdr)
 						logger.Error("header_exists assertion failed", zap.String("header", hdr))
 					}
 				}
@@ -1089,13 +1103,13 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 				for kt := range v {
 					hdr := string(kt)
 					if _, ok := answerHeader(actualResponse.Header, hdr); !ok {
-						pass = false
+						fail(assertionName, hdr)
 						logger.Error("header_exists assertion failed", zap.String("header", hdr))
 					}
 				}
 
 			default:
-				pass = false
+				fail(assertionName, "")
 				logger.Error("header_exists: unsupported format, expected slice or map", zap.String("value_type", fmt.Sprintf("%T", value)))
 			}
 
@@ -1103,19 +1117,19 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			// value should be a map[string]interface{} → convert to map[string]string
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to patterns")
 				continue
 			}
 			for header, pattern := range hm {
 				act, ok := answerHeader(actualResponse.Header, header)
 				if !ok {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_matches: header not found", zap.String("header", header))
 					continue
 				}
 				if matched, err := regexp.MatchString(pattern, act); err != nil || !matched {
-					pass = false
+					fail(assertionName, header)
 					// The pattern's size too: an assertion's pattern can
 					// be a literal value (^session=...$), as an expected
 					// header can.
@@ -1133,7 +1147,8 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			if tc.HTTPResp.BodySkipped {
 				// The recording kept no body to compare the answer's with: an
 				// unread body never passes.
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_equal assertion cannot be judged: the recording kept no body to compare with (it was over 1 MB, so only its size was recorded)",
 					zap.Int64("recordedBodySize", tc.HTTPResp.BodySize))
 				continue
@@ -1141,19 +1156,22 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 			expJSON := tc.HTTPResp.Body
 			actJSON := actualResponse.Body
 			if expJSON != actJSON {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_equal assertion failed", zap.Int("expected_bytes", len(expJSON)), zap.Int("actual_bytes", len(actJSON)))
 			}
 
 		case models.JsonContains:
 			expectedMap, ok := toJSONObject(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logUnreadableAssertion(logger, assertionName, value, "a JSON object, as a map or a string")
 				continue
 			}
 			if ok, _ := matcherUtils.JsonContains(actualResponse.Body, expectedMap); !ok {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_contains assertion failed", zap.Strings("expected_keys", models.FieldShapes(slices.Sorted(maps.Keys(expectedMap)))))
 			}
 
@@ -1162,8 +1180,9 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 
 		default:
 			// An assertion this keploy does not implement judges nothing, so
-			// it fails the test case rather than pass any answer.
-			pass = false
+			// it fails the test case rather than pass any answer. It reads no
+			// body this keploy knows of, so it does not fail the body.
+			fail(assertionName, "")
 			fields := []zap.Field{zap.String("assertion", string(assertionName)), zap.String("supported", supportedAssertions)}
 			if testSuiteAssertions[strings.ToLower(string(assertionName))] {
 				fields = append(fields, zap.String("note", "it is an assertion type of keploy's test suites (keploy/tests, steps[].assert), which a recorded test case's assertions do not take"))
@@ -1174,12 +1193,14 @@ func AssertionMatch(tc *models.TestCase, actualResponse *models.HTTPResp, logger
 
 	if pass {
 		res.StatusCode.Normal = true
-		res.BodyResult[0].Normal = true
 	} else {
 		// Exactly when a status assertion failed, whatever order the
 		// assertions ran in (a map's).
 		res.StatusCode.Normal = !statusFailed
 	}
+	// Exactly when a body assertion failed, as the status above.
+	res.BodyResult[0].Normal = !bodyFailed
+	res.FailedAssertions = matcherUtils.SortFailedAssertions(failed)
 	sort.Strings(asked)
 	res.StatusCode.ExpectedText = strings.Join(asked, "; ")
 

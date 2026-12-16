@@ -1230,6 +1230,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	// the comparison below normal (a variable under noise, a capture that
 	// found nothing in a body the comparison does not read).
 	renderTemplateFailures(sb, test.TemplateFailures)
+	renderFailedAssertions(sb, test)
 	if refusedUnsent(test.TemplateFailures) {
 		// Refused when its set loaded: nothing was sent, so nothing was
 		// compared, and no status, header or body section may read as if
@@ -1567,6 +1568,7 @@ func (r *Report) renderSingleFullBodyFailedTest(ctx context.Context, sb *strings
 	// Template variable places the answer did not satisfy: each fails the
 	// test case on its own, also where every row below is normal.
 	renderTemplateFailures(sb, test.TemplateFailures)
+	renderFailedAssertions(sb, test)
 
 	// Route DiffsPrinter output into this builder (no os.Stdout)
 	localOut := &writerAdapter{sb: sb}
@@ -1757,9 +1759,10 @@ func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
 
 // comparisonMatched reports whether every row of a result's comparison is
 // normal: its status (an HTTP status, a gRPC grpc-status), each header (a
-// gRPC trailer too), each body and the body's size.
+// gRPC trailer too), each body and the body's size, and no assertion that
+// judged the answer in its place failed (a header assertion fails no row).
 func comparisonMatched(t models.TestResult) bool {
-	if !t.Result.StatusCode.Normal {
+	if !t.Result.StatusCode.Normal || len(t.Result.FailedAssertions) > 0 {
 		return false
 	}
 	if !t.Result.BodySizeResult.IsZero() && !t.Result.BodySizeResult.Normal {
@@ -1781,6 +1784,30 @@ func comparisonMatched(t models.TestResult) bool {
 		}
 	}
 	return true
+}
+
+// renderFailedAssertions writes one line per assertion that failed a test
+// case its assertions judged (Result.FailedAssertions): a header assertion
+// fails no header row, and a status or header one no body row, so the rows
+// below may not say why it failed.
+func renderFailedAssertions(sb *strings.Builder, t models.TestResult) {
+	if len(t.Result.FailedAssertions) == 0 {
+		return
+	}
+	sb.WriteString("=== ASSERTIONS THAT FAILED ===\n")
+	for _, a := range t.Result.FailedAssertions {
+		sb.WriteString("  " + failedAssertionText(a) + "\n")
+	}
+	sb.WriteString("\n")
+}
+
+// failedAssertionText names a failed assertion: its type, and the header a
+// header assertion failed on.
+func failedAssertionText(a models.FailedAssertion) string {
+	if a.Key == "" {
+		return string(a.Type)
+	}
+	return string(a.Type) + " on header " + a.Key
 }
 
 // refusedUnsent reports whether a test case's template failures are refusals

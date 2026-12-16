@@ -64,6 +64,16 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 
 	pass := true
 	statusFailed := false
+	// failed names each assertion that failed (Result.FailedAssertions), and
+	// bodyFailed says one that reads the message (json_equal, json_contains)
+	// did: only then is the body row a difference. A failed status or header
+	// assertion did not judge it.
+	var failed []models.FailedAssertion
+	bodyFailed := false
+	fail := func(name models.AssertionType, header string) {
+		pass = false
+		failed = append(failed, models.FailedAssertion{Type: name, Key: header})
+	}
 
 	expectedStatus, _ := resolveGrpcAssertionStatus(&tc.GrpcResp)
 	actualStatus, actualStatusOK := resolveGrpcAssertionStatus(actualResp)
@@ -103,14 +113,14 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.StatusCode:
 			expected, err := toInt(value)
 			if err != nil {
-				pass = false
+				fail(assertionName, "")
 				statusFailed = true
 				asked = append(asked, "an unreadable status_code assertion")
 				logUnreadableAssertion(logger, assertionName, value, "an integer gRPC status code")
 				continue
 			}
 			if !actualStatusOK || expected != actualStatus {
-				pass = false
+				fail(assertionName, "")
 				statusFailed = true
 				asked = append(asked, strconv.Itoa(expected))
 				logger.Error("status_code assertion failed",
@@ -123,7 +133,7 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.StatusCodeIn:
 			ints, ok := toIntSlice(value)
 			if !ok || len(ints) == 0 {
-				pass = false
+				fail(assertionName, "")
 				statusFailed = true
 				asked = append(asked, "an unreadable status_code_in assertion")
 				logUnreadableAssertion(logger, assertionName, value, "a list of integer gRPC status codes")
@@ -139,7 +149,7 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 				}
 			}
 			if !found {
-				pass = false
+				fail(assertionName, "")
 				statusFailed = true
 				asked = append(asked, "one of "+joinInts(ints))
 				logger.Error("status_code_in assertion failed",
@@ -152,7 +162,7 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.StatusCodeClass:
 			// gRPC status codes (0-16) have no 2xx/4xx/5xx class. Fail closed
 			// at Error level rather than silently passing an unsupported rule.
-			pass = false
+			fail(assertionName, "")
 			statusFailed = true
 			asked = append(asked, "a status_code_class, which a gRPC status does not have")
 			logger.Error("status_code_class assertion is not supported for gRPC test cases; use status_code or status_code_in instead",
@@ -162,14 +172,14 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.HeaderEqual:
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to values")
 				continue
 			}
 			for header, exp := range hm {
 				act, exists := metadata[strings.ToLower(header)]
 				if !exists || act != exp {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_equal assertion failed",
 						zap.String("header", header),
 						zap.Int("expected_bytes", len(exp)),
@@ -182,14 +192,14 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.HeaderContains:
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to substrings")
 				continue
 			}
 			for header, exp := range hm {
 				act, exists := metadata[strings.ToLower(header)]
 				if !exists || !strings.Contains(act, exp) {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_contains assertion failed",
 						zap.String("header", header),
 						zap.Int("expected_substr_bytes", len(exp)),
@@ -202,13 +212,13 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.HeaderExists:
 			names, ok := assertionHeaderNames(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a list or map of header names")
 				continue
 			}
 			for _, hdr := range names {
 				if _, exists := metadata[strings.ToLower(hdr)]; !exists {
-					pass = false
+					fail(assertionName, hdr)
 					logger.Error("header_exists assertion failed", zap.String("header", hdr))
 				}
 			}
@@ -216,19 +226,19 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.HeaderMatches:
 			hm, ok := toStringMap(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
 				logUnreadableAssertion(logger, assertionName, value, "a map of header names to patterns")
 				continue
 			}
 			for header, pattern := range hm {
 				act, exists := metadata[strings.ToLower(header)]
 				if !exists {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_matches: header not found", zap.String("header", header))
 					continue
 				}
 				if matched, err := regexp.MatchString(pattern, act); err != nil || !matched {
-					pass = false
+					fail(assertionName, header)
 					logger.Error("header_matches assertion failed",
 						zap.String("header", header),
 						zap.Int("pattern_bytes", len(pattern)),
@@ -240,12 +250,14 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 
 		case models.JsonEqual:
 			if tc.GrpcResp.IsStream() || actualResp.IsStream() {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_equal assertion is not supported for streaming gRPC responses")
 				continue
 			}
 			if tc.GrpcResp.NoMessages != actualResp.NoMessages {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_equal assertion failed: message presence mismatch",
 					zap.Bool("expected_no_messages", tc.GrpcResp.NoMessages),
 					zap.Bool("actual_no_messages", actualResp.NoMessages),
@@ -253,7 +265,8 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 				continue
 			}
 			if !grpcBodiesEqual(expectedBody, actualBody) {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_equal assertion failed",
 					zap.Int("expected_bytes", len(expectedBody)),
 					zap.Int("actual_bytes", len(actualBody)),
@@ -263,12 +276,14 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 		case models.JsonContains:
 			expectedMap, ok := toJSONObject(value)
 			if !ok {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logUnreadableAssertion(logger, assertionName, value, "a JSON object, as a map or a string")
 				continue
 			}
 			if actualResp.NoMessages || !json.Valid([]byte(actualBody)) {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_contains assertion failed: actual payload is not valid JSON",
 					zap.Bool("no_messages", actualResp.NoMessages),
 					zap.Int("actual_bytes", len(actualBody)),
@@ -276,7 +291,8 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 				continue
 			}
 			if ok, _ := matcher.JsonContains(actualBody, expectedMap); !ok {
-				pass = false
+				fail(assertionName, "")
+				bodyFailed = true
 				logger.Error("json_contains assertion failed",
 					zap.Strings("expected_keys", models.FieldShapes(slices.Sorted(maps.Keys(expectedMap)))),
 				)
@@ -286,7 +302,9 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 			// Handled by the comparison path, not evaluated as an assertion here.
 
 		default:
-			pass = false
+			// It reads no message this keploy knows of, so it fails the test
+			// case but not the body row.
+			fail(assertionName, "")
 			logger.Error("this keploy does not support the gRPC test case's assertion "+strconv.Quote(string(assertionName))+", so it fails the test case",
 				zap.String("assertion", string(assertionName)),
 				zap.String("supported", supportedGrpcAssertions),
@@ -296,7 +314,6 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 
 	if pass {
 		res.StatusCode.Normal = true
-		res.BodyResult[0].Normal = true
 	} else {
 		// The status is a difference exactly when a status assertion failed:
 		// one that failed on a header alone did not judge the status, and
@@ -306,6 +323,10 @@ func AssertionMatch(tc *models.TestCase, actualResp *models.GrpcResp, logger *za
 	// What the failed status assertions asked for, in a fixed order whatever
 	// order the map ran them in; Expected stays the recorded status.
 	res.StatusCode.ExpectedText = joinAsked(asked)
+	// The body row is a difference exactly when a body assertion failed, as
+	// the status above. It stays NotCompared: no learner reads it.
+	res.BodyResult[0].Normal = !bodyFailed
+	res.FailedAssertions = matcher.SortFailedAssertions(failed)
 
 	return pass, res
 }

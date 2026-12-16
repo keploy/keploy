@@ -1685,6 +1685,19 @@ type Result struct {
 	DepsConsumed int `json:"deps_consumed,omitempty" bson:"deps_consumed,omitempty" yaml:"deps_consumed,omitempty"`
 
 	TrailerResult []HeaderResult `json:"trailer_result,omitempty" bson:"trailer_result,omitempty" yaml:"trailer_result,omitempty"`
+
+	// FailedAssertions names each assertion that failed when the test case's
+	// assertions judged its answer in place of the comparison (AssertionMatch),
+	// one entry per failed assertion, and per header for a header assertion.
+	// Empty when the comparison judged the answer or every assertion passed.
+	FailedAssertions []FailedAssertion `json:"failed_assertions,omitempty" bson:"failed_assertions,omitempty" yaml:"failed_assertions,omitempty"`
+}
+
+// FailedAssertion is one assertion that failed: its type (status_code,
+// header_equal, json_contains, ...) and, for a header assertion, the header.
+type FailedAssertion struct {
+	Type AssertionType `json:"type" bson:"type" yaml:"type"`
+	Key  string        `json:"key,omitempty" bson:"key,omitempty" yaml:"key,omitempty"`
 }
 
 type DepResult struct {
@@ -1734,8 +1747,10 @@ type BodyResult struct {
 	Actual   string   `json:"actual" bson:"actual" yaml:"actual"`
 	// NotCompared marks a row that is not a comparison of the bodies: a
 	// gRPC test case's assertions replaced the comparison, and this row is
-	// their verdict. A learner of noise learns nothing from it. In-process
-	// only.
+	// the verdict of those that read the message (json_equal, json_contains):
+	// not normal exactly when one of them failed (Result.FailedAssertions
+	// names every assertion that failed). A learner of noise learns nothing
+	// from it. In-process only.
 	NotCompared bool `json:"-" bson:"-" yaml:"-"`
 	// NoiseGuards are the body fields of a gRPC message that noise entries
 	// with value patterns held to those values when it was compared, by
