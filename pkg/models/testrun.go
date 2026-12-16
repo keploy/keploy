@@ -1700,6 +1700,16 @@ type FailedAssertion struct {
 	Key  string        `json:"key,omitempty" bson:"key,omitempty" yaml:"key,omitempty"`
 }
 
+// String names the failed assertion as keploy's reports do: its type, and
+// for a header assertion the header it failed on ("header_equal on header
+// X-Version").
+func (a FailedAssertion) String() string {
+	if a.Key == "" {
+		return string(a.Type)
+	}
+	return string(a.Type) + " on header " + a.Key
+}
+
 type DepResult struct {
 	Name string          `json:"name" bson:"name" yaml:"name"`
 	Type string          `json:"type" bson:"type" yaml:"type"`

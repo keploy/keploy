@@ -1247,6 +1247,13 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 		return nil
 	}
 
+	if assertionsAlone(test) {
+		sb.WriteString(assertionsAloneLine)
+		renderDepResults(sb, test)
+		sb.WriteString("\n--------------------------------------------------------------------\n")
+		return nil
+	}
+
 	// Status & header diffs (compact)
 	metaDiff := GenerateStatusAndHeadersTableDiff(test)
 
@@ -1569,6 +1576,12 @@ func (r *Report) renderSingleFullBodyFailedTest(ctx context.Context, sb *strings
 	// test case on its own, also where every row below is normal.
 	renderTemplateFailures(sb, test.TemplateFailures)
 	renderFailedAssertions(sb, test)
+	if assertionsAlone(test) {
+		sb.WriteString(assertionsAloneLine)
+		renderDepResults(sb, test)
+		sb.WriteString("\n--------------------------------------------------------------------\n")
+		return nil
+	}
 
 	// Route DiffsPrinter output into this builder (no os.Stdout)
 	localOut := &writerAdapter{sb: sb}
@@ -1762,7 +1775,27 @@ func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
 // gRPC trailer too), each body and the body's size, and no assertion that
 // judged the answer in its place failed (a header assertion fails no row).
 func comparisonMatched(t models.TestResult) bool {
-	if !t.Result.StatusCode.Normal || len(t.Result.FailedAssertions) > 0 {
+	return len(t.Result.FailedAssertions) == 0 && rowsMatched(t)
+}
+
+// assertionsAlone reports whether only failed assertions failed test case
+// t: its assertions judged its answer, and every status, header, trailer and
+// body row is normal, as a header assertion, or one keploy does not
+// support, fails no row. Its status, header and body sections would read
+// "No differences found", next to the assertions that failed it.
+func assertionsAlone(t models.TestResult) bool {
+	return len(t.Result.FailedAssertions) > 0 && rowsMatched(t)
+}
+
+// assertionsAloneLine is what the report says in place of the status,
+// header and body sections of a test case only its assertions failed
+// (assertionsAlone).
+const assertionsAloneLine = "Its assertions judged this answer in place of the comparison: its status, header and body rows show no difference, and the assertions above failed it.\n"
+
+// rowsMatched reports whether every status, header, trailer and body row of
+// t is normal.
+func rowsMatched(t models.TestResult) bool {
+	if !t.Result.StatusCode.Normal {
 		return false
 	}
 	if !t.Result.BodySizeResult.IsZero() && !t.Result.BodySizeResult.Normal {
@@ -1796,18 +1829,9 @@ func renderFailedAssertions(sb *strings.Builder, t models.TestResult) {
 	}
 	sb.WriteString("=== ASSERTIONS THAT FAILED ===\n")
 	for _, a := range t.Result.FailedAssertions {
-		sb.WriteString("  " + failedAssertionText(a) + "\n")
+		sb.WriteString("  " + a.String() + "\n")
 	}
 	sb.WriteString("\n")
-}
-
-// failedAssertionText names a failed assertion: its type, and the header a
-// header assertion failed on.
-func failedAssertionText(a models.FailedAssertion) string {
-	if a.Key == "" {
-		return string(a.Type)
-	}
-	return string(a.Type) + " on header " + a.Key
 }
 
 // refusedUnsent reports whether a test case's template failures are refusals

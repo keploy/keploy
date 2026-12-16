@@ -556,7 +556,7 @@ func failureOf(t models.TestResult, proven bool) *junitFailure {
 	// The assertions that judged the answer in place of the comparison and
 	// failed: a header assertion fails no header row above.
 	for _, a := range t.Result.FailedAssertions {
-		parts = append(parts, "assertion failed: "+failedAssertionText(a))
+		parts = append(parts, "assertion failed: "+a.String())
 	}
 
 	// Template variable places the answer did not satisfy: each fails the
