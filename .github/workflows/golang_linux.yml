@@ -847,8 +847,9 @@ jobs:
           RECORD_BIN: ${{ steps.record.outputs.path }}
         run: |
           set -euo pipefail
+          source .github/workflows/test_workflow_scripts/sudo_env.sh
           tmp=$(mktemp -d)
-          trap 'sudo kill "${KPID:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+          trap 'sudo kill "${KPID:-}" 2>/dev/null || true; sudo rm -rf "$tmp"' EXIT
           cat > "$tmp/app.go" <<'EOF'
           package main
           import (
@@ -864,7 +865,7 @@ jobs:
           }
           EOF
           (cd "$tmp" && go build -o app app.go)
-          sudo "$RECORD_BIN" record -c "$tmp/app" --path "$tmp/keploy" > "$tmp/keploy.log" 2>&1 &
+          sudo env "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$tmp/app" --path "$tmp/keploy" > "$tmp/keploy.log" 2>&1 &
           KPID=$!
           ready=0
           for i in $(seq 1 60); do
@@ -886,9 +887,9 @@ jobs:
             echo "ERROR: expected at least one keploy listener in ss -H -lntup" >&2
             exit 1
           fi
-          BAD=$(echo "$SS_OUT" | awk '$5 ~ /^(0\.0\.0\.0|\*|\[::\]|::):/ {print}')
+          BAD=$(echo "$SS_OUT" | awk '$5 !~ /^(127\.0\.0\.1|\[::1\]):[0-9]+$/ {print}')
           if [ -n "$BAD" ]; then
-            echo "ERROR: keploy opened wildcard listener(s) while recording a loopback app:" >&2
+            echo "ERROR: keploy opened non-loopback listener(s) while recording a loopback app:" >&2
             echo "$BAD" >&2
             exit 1
           fi

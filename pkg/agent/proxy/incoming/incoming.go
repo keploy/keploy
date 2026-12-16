@@ -620,9 +620,13 @@ func (h *goTCPIngressHook) StartIngress(ctx context.Context, origPort, newPort u
 	if err := h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v4Wild}); err != nil {
 		return err
 	}
-	// Best-effort IPv6 wildcard beside IPv4 when not held, matching previous behavior.
-	v6Wild := bindaddr.AppAddr{Kind: bindaddr.AppBindV6, Addr: netip.IPv6Unspecified()}
-	if err := h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v6Wild}); err != nil {
+	// Best-effort IPv6 wildcard beside IPv4 when not held, matching previous
+	// behavior. Use AppBindV6Dual so addAddrsToForwarder binds [::]:origPort
+	// with IPV6_V6ONLY=1 beside 0.0.0.0:origPort while still forwarding to
+	// 127.0.0.1:<newPort> (legacy StartIngress does not know the app's family
+	// and may front an IPv4-only app on macOS/Windows where /proc/net is absent).
+	v6Dual := bindaddr.AppAddr{Kind: bindaddr.AppBindV6Dual, Addr: netip.IPv6Unspecified()}
+	if err := h.StartIngressOnAddrs(ctx, origPort, newPort, []bindaddr.AppAddr{v6Dual}); err != nil {
 		if neterr.IsAddrInUse(err) {
 			h.pm.logger.Debug("another listener holds the application's port on IPv6, so keploy leaves the port's IPv6 calls to it and takes only the port's IPv4 calls",
 				zap.Uint16("port", origPort), zap.String("family", "IPv6"), zap.Uint16("application_listens_on", newPort), zap.Error(err))
@@ -805,7 +809,7 @@ func (h *goTCPIngressHook) addAddrsToForwarder(ctx context.Context, st *tcpForwa
 			continue
 		}
 		st.listeners[bindSpec] = ln
-		targetAddr := forwardTargetAddr(bindSpec, newPort)
+		targetAddr := forwardTargetAddr(app, newPort)
 		st.wg.Add(1)
 		go func(l net.Listener, dst string) {
 			defer st.wg.Done()

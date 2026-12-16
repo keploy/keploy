@@ -134,4 +134,19 @@ func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("AppBindV6Dual downgraded beside AppBindV4 still targets IPv4 loopback", func(t *testing.T) {
+		v4Any := bindaddr.AppAddr{Kind: bindaddr.AppBindV4, Addr: netip.IPv4Unspecified()}
+		v6Dual := bindaddr.AppAddr{Kind: bindaddr.AppBindV6Dual, Addr: netip.IPv6Unspecified()}
+		v6Only := bindaddr.AppAddr{Kind: bindaddr.AppBindV6, Addr: netip.IPv6Unspecified()}
+		if got := forwardTargetAddr(v4Any, 9001); got != "127.0.0.1:9001" {
+			t.Fatalf("forwardTargetAddr(v4Any) = %q, want 127.0.0.1:9001", got)
+		}
+		if got := forwardTargetAddr(v6Dual, 9001); got != "127.0.0.1:9001" {
+			t.Fatalf("forwardTargetAddr(v6Dual) = %q, want 127.0.0.1:9001", got)
+		}
+		if got := forwardTargetAddr(v6Only, 9001); got != "[::1]:9001" {
+			t.Fatalf("forwardTargetAddr(v6Only) = %q, want [::1]:9001", got)
+		}
+	})
 }
