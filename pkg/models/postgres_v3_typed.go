@@ -179,14 +179,18 @@ func pgShapeBy[T any](v any, decode func(*yaml.Node) (T, error)) any {
 	return v
 }
 
-// pgNodeOf is v, a map[string]any, as a YAML mapping node, or nil.
+// pgNodeOf is v, a map[string]any, as a YAML mapping node, or nil: each
+// value in it written as a cell's (yamlBinaryElems), so that one yaml.v3
+// writes in a form that reads back as another value (a -0, which it
+// writes as -0 and reads back as 0; a time of a wide year) reads back as
+// itself.
 func pgNodeOf(v any) *yaml.Node {
 	mp, ok := v.(map[string]any)
 	if !ok {
 		return nil
 	}
 	var n yaml.Node
-	if err := n.Encode(mp); err != nil {
+	if err := n.Encode(yamlBinaryElems(mp)); err != nil {
 		return nil
 	}
 	return &n

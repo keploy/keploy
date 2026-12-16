@@ -1,6 +1,7 @@
 package models
 
 import (
+	"math"
 	"math/big"
 	"reflect"
 	"testing"
@@ -187,5 +188,50 @@ func TestAPostgresStatementWithMoreBindsThanTypesComesBackFromYAML(t *testing.T)
 	}
 	if !reflect.DeepEqual(back.BindValues[1].Value, []any{map[string]any{"b": 2}}) {
 		t.Errorf("came back as %#v", back.BindValues[1].Value)
+	}
+}
+
+// A geometric value's -0, NaN and infinite coordinates come back from
+// YAML as themselves when read by their column's type, alone (a point,
+// lseg, box or polygon, whose mapping only its type reads) and as an
+// array's element: re-encoding the mapping to read it wrote a -0 as -0,
+// which read back as 0.
+func TestAPostgresAnswersGeometricSpecialFloatsComeBackFromYAMLByTheirColumnsType(t *testing.T) {
+	nz := math.Copysign(0, -1)
+	for _, f := range []float64{nz, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		pt := pgtype.Point{P: pgtype.Vec2{X: f, Y: 1.5}, Valid: true}
+		cols := []struct {
+			oid uint32
+			v   any
+		}{
+			{pgtype.PointOID, pt},
+			{pgtype.LsegOID, pgtype.Lseg{P: [2]pgtype.Vec2{{X: f, Y: 1.5}, {X: 2.5, Y: nz}}, Valid: true}},
+			{pgtype.BoxOID, pgtype.Box{P: [2]pgtype.Vec2{{X: 2.5, Y: f}, {X: nz, Y: 1.5}}, Valid: true}},
+			{pgtype.PolygonOID, pgtype.Polygon{P: []pgtype.Vec2{{X: f, Y: 1.5}, {X: nz, Y: 3.5}}, Valid: true}},
+			{pgtype.PointArrayOID, []any{pt, nil}},
+			{pgtype.CircleArrayOID, []any{pgtype.Circle{P: pgtype.Vec2{X: f, Y: nz}, R: 1.5, Valid: true}}},
+			{pgtype.LineArrayOID, []any{pgtype.Line{A: f, B: 1.5, C: nz, Valid: true}}},
+			{pgtype.PathArrayOID, []any{pgtype.Path{P: []pgtype.Vec2{{X: f, Y: nz}}, Closed: true, Valid: true}}},
+			{pgtype.PolygonArrayOID, []any{pgtype.Polygon{P: []pgtype.Vec2{{X: nz, Y: f}}, Valid: true}}},
+		}
+		resp := PostgresV3Response{Rows: []PostgresV3Cells{{}}}
+		for _, c := range cols {
+			resp.RowDescription = append(resp.RowDescription, PostgresV3ColumnDescriptor{Name: "c", TypeOID: c.oid})
+			resp.Rows[0] = append(resp.Rows[0], NewValueCell(c.v))
+		}
+		body, err := yaml.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var back PostgresV3Response
+		if err := yaml.Unmarshal(body, &back); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, body)
+		}
+		for i, c := range cols {
+			got := back.Rows[0][i].Value
+			if reflect.TypeOf(got) != reflect.TypeOf(c.v) || !sameFloatBits(pgGeomFloats(got), pgGeomFloats(c.v)) {
+				t.Errorf("%v: column %d (type %d) came back as %#v, want %#v", f, i, c.oid, got, c.v)
+			}
+		}
 	}
 }

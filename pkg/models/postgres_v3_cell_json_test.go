@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -467,6 +468,42 @@ func TestPostgresV3Cell_JSONDocumentsKeepTheirObjects(t *testing.T) {
 		}
 		if _, err := back.GobEncode(); err != nil {
 			t.Errorf("cell %d does not gob-encode for the agent after its reload: %v", i, err)
+		}
+	}
+}
+
+// parseWideYearRFC3339 reads the RFC 3339 text time.Format writes for a
+// year that is not four digits as the instant it names, whatever the
+// replaying machine's zone. It read the text in year 0, where time.Parse
+// gives the Local location when the text's offset is Local's offset in
+// year 0, and the time was rebuilt in Local, at Local's offset of the
+// real year. That needs a Local whose year-0 offset (its local mean time)
+// is whole minutes: Africa/Johannesburg's +01:52 read a +01:52 time of
+// year 12345 at +02:00, 8 minutes off.
+func TestParseWideYearRFC3339(t *testing.T) {
+	jnb, err := time.LoadLocation("Africa/Johannesburg")
+	if err != nil {
+		t.Skipf("no zone database: %v", err)
+	}
+	saved := time.Local
+	time.Local = jnb
+	t.Cleanup(func() { time.Local = saved })
+	for _, want := range []time.Time{
+		time.Date(12345, 1, 1, 0, 0, 0, 0, time.FixedZone("", 6720)),
+		time.Date(-43, 6, 1, 12, 0, 0, 0, time.FixedZone("", 6720)),
+		time.Date(-43, 1, 15, 12, 0, 0, 0, time.FixedZone("", -5*3600)),
+		time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC),
+		time.Date(0, 2, 29, 0, 0, 0, 0, time.UTC),
+		time.Date(12345, 6, 7, 1, 2, 3, 500_000_000, time.FixedZone("", -3600)),
+	} {
+		s := want.Format(time.RFC3339Nano)
+		if got, err := parseWideYearRFC3339(s); err != nil || !got.Equal(want) {
+			t.Errorf("parseWideYearRFC3339(%q) = %v, %v; want %v", s, got, err, want)
+		}
+	}
+	for _, s := range []string{"", "-", "abcde-01-01T00:00:00Z", "12345-13-01T00:00:00Z"} {
+		if got, err := parseWideYearRFC3339(s); err == nil {
+			t.Errorf("parseWideYearRFC3339(%q) = %v", s, got)
 		}
 	}
 }

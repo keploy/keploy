@@ -1379,8 +1379,16 @@ func parseWideYearRFC3339(s string) (time.Time, error) {
 	if neg {
 		year = -year
 	}
+	// In the offset the text gave: time.Parse gives the Local location
+	// when the offset is Local's in year 0, and time.Date in Local applies
+	// Local's offset of the real year (a local mean time, seconds off,
+	// before standard time zones).
+	loc := time.UTC
+	if _, off := t.Zone(); off != 0 {
+		loc = time.FixedZone("", off)
+	}
 	return time.Date(year, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(),
-		t.Nanosecond(), t.Location()), nil
+		t.Nanosecond(), loc), nil
 }
 
 func decodeJSONPrefix(v any) (netip.Prefix, error) {
