@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -78,6 +80,106 @@ func TestTwoEarlyCallsAreEachShownOnlyTheirOwnClient(t *testing.T) {
 				t.Fatalf("round %d: call %s was handed a connection that showed the app %v; its own client is %v", i, r.name, got.shown, own)
 			}
 		}
+	}
+}
+
+// A call (a) leaves its wait while the poll's dial for it is in flight, and
+// that dial named a's client to the app. Another call (b) still waits. The
+// connection shows the app a's client, so it must not go to b: b's app would
+// see the wrong client, and b's test case would record it. b dials its own
+// connection, which shows its own client, and the poll closes a's.
+func TestANamedConnectionWhoseCallLeftIsNotHandedToAnotherCall(t *testing.T) {
+	addr := sharedAppAddr(t)
+	holder := &fakePortHolder{moved: map[uint16]uint16{}, steers: true}
+	pm := New(zap.NewNop(), nil, &config.Config{})
+	pm.portHolder = holder
+	inDial, release := make(chan struct{}), make(chan struct{})
+	var dials atomic.Int32
+	pm.pollControl = func(string, string, syscall.RawConn) error {
+		if dials.Add(1) == 1 {
+			close(inDial)
+			<-release
+		}
+		return nil
+	}
+	_, a := tcpPairForWatch(t)
+	_, b := tcpPairForWatch(t)
+	dial := func(ctx context.Context, c net.Conn) <-chan shownDial {
+		ch := make(chan shownDial, 1)
+		go func() {
+			conn, shown, err := pm.dialApp(ctx, addr, c)
+			ch <- shownDial{conn, shown, err}
+		}()
+		return ch
+	}
+	aCtx, aLeaves := context.WithCancel(context.Background())
+	defer aLeaves()
+	ra := dial(aCtx, a)
+	select {
+	case <-inDial:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the poll did not dial the app for the waiting call")
+	}
+	holder.mu.Lock()
+	named := append([]netip.AddrPort(nil), holder.callers...)
+	holder.mu.Unlock()
+	if len(named) == 0 || named[len(named)-1] != realCaller(a) {
+		close(release)
+		t.Fatalf("the poll's dial named %v, want a's client %v last", named, realCaller(a))
+	}
+	rb := dial(context.Background(), b)
+	awaitWaiters(t, pm, addr, 2)
+	ln := testnet.ListenShared(t, "tcp4", addr)
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			accepted <- c
+		}
+	}()
+	aLeaves()
+	awaitWaiters(t, pm, addr, 1)
+	close(release)
+
+	var gotA, gotB shownDial
+	for _, r := range []struct {
+		name string
+		ch   <-chan shownDial
+		got  *shownDial
+	}{{"a", ra, &gotA}, {"b", rb, &gotB}} {
+		select {
+		case *r.got = <-r.ch:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("call %s did not return", r.name)
+		}
+		if r.got.conn != nil {
+			defer func() { _ = r.got.conn.Close() }()
+		}
+	}
+	if gotA.err == nil {
+		t.Fatalf("call a, which left its wait, returned a connection (shown %v)", gotA.shown)
+	}
+	if gotB.err != nil {
+		t.Fatalf("call b: %v", gotB.err)
+	}
+	if gotB.shown != realCaller(b) {
+		t.Fatalf("call b was handed a connection that showed the app %v; its own client is %v", gotB.shown, realCaller(b))
+	}
+	// The app's first connection is the poll's, named for a: the poll closes
+	// it, so the app reads its end.
+	var first net.Conn
+	select {
+	case first = <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the app saw no connection")
+	}
+	_ = first.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if n, err := first.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("the connection named for a, whose call left, was not closed: read %d bytes, %v", n, err)
 	}
 }
 
