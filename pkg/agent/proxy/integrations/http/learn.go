@@ -485,7 +485,7 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), urlLiterals: newRedactedURLLiterals(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -566,13 +566,14 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise)}
+	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise), urlLiterals: newRedactedURLLiterals(m.Noise)}
 }
 
 type httpKnown struct {
-	n       learnNoise
-	learned map[string][]string
-	values  *util.NoiseChecker
+	n           learnNoise
+	learned     map[string][]string
+	values      *util.NoiseChecker
+	urlLiterals redactedURLLiterals
 	// clocks are the places an earlier learning learned as reads of the
 	// application's clock (clocksOf): no learned noise excuses them, so the
 	// learn step reads each again, in this call's window.
@@ -640,11 +641,21 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 			return true, false
 		}
 	}
-	if scalarLeaf(ref) && k.values != nil && k.values.IsNoisy(ref.Value) {
-		// A value the obfuscator redacted is not compared; where
-		// keploy.yml's patterns guard the leaf, the live value alone is
-		// held to them.
-		return !guarded || both && k.n.declared(live), false
+	if scalarLeaf(ref) {
+		if strings.HasPrefix(ref.Path, "url.") {
+			// URL leaves (url.path.N, url.query.K) honor only exact quoted-literal
+			// redactions from Mock.Noise and require a non-empty live value.
+			if inRec && inLive && live.Value != "" && k.urlLiterals.has(rec.Value) {
+				return !guarded || k.n.declared(live), false
+			}
+			return false, false
+		}
+		if k.values != nil && k.values.IsNoisy(ref.Value) {
+			// A value the obfuscator redacted is not compared; where
+			// keploy.yml's patterns guard the leaf, the live value alone is
+			// held to them.
+			return !guarded || both && k.n.declared(live), false
+		}
 	}
 	return false, false
 }

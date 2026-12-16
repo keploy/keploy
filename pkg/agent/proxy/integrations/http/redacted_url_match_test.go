@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -495,5 +496,259 @@ func TestRedactedURL_MalformedNoiseFailsClosed(t *testing.T) {
 				}
 			})
 		}
+	}
+
+	// Also test unanchored literal against the SAME value (not vacuous):
+	// Noise ["red_sec"] without ^...$ anchors must NOT excuse api_secret=red_sec -> live_sec
+	// or path /v1/red_sec/events -> /v1/live_sec/events.
+	for _, mode := range []string{"default", "strict"} {
+		t.Run("unanchored_literal_same_value/"+mode+"/query", func(t *testing.T) {
+			m := recorded("unanch-q", "/mp/collect?measurement_id=G-ABC&api_secret=red_sec", ct, `{}`)
+			m.Noise = []string{"red_sec"}
+			live := sent("/mp/collect?measurement_id=G-ABC&api_secret=live_sec", ct, `{}`)
+			if mode == "default" {
+				got, err := h.SchemaMatch(ctx, live, []*models.Mock{m}, nil, nil, false)
+				if err != nil {
+					t.Fatalf("SchemaMatch: %v", err)
+				}
+				if len(got) != 0 {
+					t.Fatalf("unanchored literal Noise excused api_secret in default mode")
+				}
+			} else {
+				if got, _ := strictMatch(t, live, nil, nil, nil, m); got != nil {
+					t.Fatalf("unanchored literal Noise excused api_secret in strict mode")
+				}
+			}
+		})
+		t.Run("unanchored_literal_same_value/"+mode+"/path", func(t *testing.T) {
+			m := recorded("unanch-p", "/v1/red_sec/events", ct, `{}`)
+			m.Noise = []string{"red_sec"}
+			live := sent("/v1/live_sec/events", ct, `{}`)
+			if mode == "default" {
+				got, err := h.SchemaMatch(ctx, live, []*models.Mock{m}, nil, nil, false)
+				if err != nil {
+					t.Fatalf("SchemaMatch: %v", err)
+				}
+				if len(got) != 0 {
+					t.Fatalf("unanchored literal Noise excused path segment in default mode")
+				}
+			} else {
+				if got, _ := strictMatch(t, live, nil, nil, nil, m); got != nil {
+					t.Fatalf("unanchored literal Noise excused path segment in strict mode")
+				}
+			}
+		})
+	}
+}
+
+func TestRedactedURL_SigV4PresignedScopeInDefaultMode(t *testing.T) {
+	ctx := context.Background()
+	h := &HTTP{Logger: zap.NewNop()}
+	ct := map[string]string{"Host": "s3.us-east-1.amazonaws.com"}
+
+	recCred := "AKIA_RED_KEY_1234/20130524/us-east-1/s3/aws4_request"
+	recSig := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	recURL := "/bkt/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" + url.QueryEscape(recCred) +
+		"&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=" + recSig
+	m := recorded("s3-red", recURL, ct, "")
+	m.Spec.HTTPReq.Method = models.Method("GET")
+	m.Noise = redactedNoiseFor(recCred, recSig)
+
+	liveSig := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	mkLive := func(region, service string) *req {
+		u := "/bkt/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" +
+			url.QueryEscape("AKIA_LIVE_KEY_999/20130524/"+region+"/"+service+"/aws4_request") +
+			"&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=" + liveSig
+		r := sent(u, ct, "")
+		r.method = "GET"
+		return r
+	}
+
+	// Same region & service re-presign must match in Pass 1 default mode.
+	sameScope := mkLive("us-east-1", "s3")
+	if got, err := h.SchemaMatch(ctx, sameScope, []*models.Mock{m}, nil, nil, false); err != nil || len(got) != 1 {
+		t.Fatalf("same-scope SigV4 pass1: got=%d err=%v, want 1", len(got), err)
+	}
+
+	// Wrong region or wrong service must MISS in both Pass 1 AND Pass 2 (autoDynamic=true).
+	for _, bad := range []struct {
+		name, region, service string
+	}{
+		{"wrong_region", "eu-west-1", "s3"},
+		{"wrong_service", "us-east-1", "sqs"},
+	} {
+		liveBad := mkLive(bad.region, bad.service)
+		for _, pass2 := range []bool{false, true} {
+			got, err := h.SchemaMatch(ctx, liveBad, []*models.Mock{m}, nil, nil, pass2)
+			if err != nil {
+				t.Fatalf("%s pass2=%v SchemaMatch: %v", bad.name, pass2, err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("%s pass2=%v unexpectedly matched redacted SigV4 mock of another scope", bad.name, pass2)
+			}
+		}
+	}
+}
+
+func TestRedactedURL_OpenAtStopRearmHold(t *testing.T) {
+	ct := map[string]string{"Content-Type": "application/json"}
+	const redTok = "bot_redacted_tok_99"
+	const redSec = "sec_redacted_val_88"
+
+	t.Run("redacted_path_open_at_stop_holds_rearm", func(t *testing.T) {
+		ans := recorded("ans-watch", "/v1/"+redTok+"/watch?offset=10", ct, "")
+		ans.Spec.HTTPReq.Method = models.Method("GET")
+		ans.Noise = redactedNoiseFor(redTok)
+
+		open := recorded("open-watch", "/v1/"+redTok+"/watch?offset=11", ct, "")
+		open.Spec.HTTPReq.Method = models.Method("GET")
+		open.Spec.Fault = &models.Fault{OpenAtStop: true}
+		open.Noise = redactedNoiseFor(redTok)
+
+		live := sent("/v1/bot_live_tok_99/watch?offset=11", ct, "")
+		live.method = "GET"
+
+		if !shouldHoldOpenAtStopRearmFrom(live, []*models.Mock{ans, open}, nil) {
+			t.Fatal("shouldHoldOpenAtStopRearmFrom = false, want true on redacted-path rearm watch")
+		}
+
+		// Identical answered twin (offset=10) must NOT hold.
+		liveOld := sent("/v1/bot_live_tok_99/watch?offset=10", ct, "")
+		liveOld.method = "GET"
+		if shouldHoldOpenAtStopRearmFrom(liveOld, []*models.Mock{ans, open}, nil) {
+			t.Fatal("shouldHoldOpenAtStopRearmFrom = true, want false when live matches answered offset=10")
+		}
+	})
+
+	t.Run("redacted_query_open_at_stop_holds_rearm", func(t *testing.T) {
+		ans := recorded("ans-q", "/v1/watch?api_secret="+redSec+"&offset=10", ct, "")
+		ans.Spec.HTTPReq.Method = models.Method("GET")
+		ans.Noise = redactedNoiseFor(redSec)
+
+		open := recorded("open-q", "/v1/watch?api_secret="+redSec+"_2&offset=11", ct, "")
+		open.Spec.HTTPReq.Method = models.Method("GET")
+		open.Spec.Fault = &models.Fault{OpenAtStop: true}
+		open.Noise = redactedNoiseFor(redSec + "_2")
+
+		live := sent("/v1/watch?api_secret=live_sec_val&offset=11", ct, "")
+		live.method = "GET"
+		if !shouldHoldOpenAtStopRearmFrom(live, []*models.Mock{ans, open}, nil) {
+			t.Fatal("shouldHoldOpenAtStopRearmFrom = false, want true on redacted-query rearm watch")
+		}
+
+		if !nonKeployQueryEqualWithRedacted(live.url.Query(), queryOf(open.Spec.HTTPReq), newRedactedURLLiterals(open.Noise)) {
+			t.Fatal("nonKeployQueryEqualWithRedacted = false, want true for matching redacted query")
+		}
+		if nonKeployQueryEqualWithRedacted(url.Values{"api_secret": {""}, "offset": {"11"}}, queryOf(open.Spec.HTTPReq), newRedactedURLLiterals(open.Noise)) {
+			t.Fatal("nonKeployQueryEqualWithRedacted = true for empty live secret, want false")
+		}
+	})
+}
+
+func TestRedactedURL_LearnExcusedPairRequiresQuotedLiteralsAndNonEmptyLive(t *testing.T) {
+	qLeafRec := learn.Leaf{Path: "url.query.measurement_id", Noise: "url.query.measurement_id", Type: learn.String, Value: "G-ABC"}
+	qLeafLive := learn.Leaf{Path: "url.query.measurement_id", Noise: "url.query.measurement_id", Type: learn.String, Value: "G-OTHER"}
+	pLeafRec := learn.Leaf{Path: "url.path.1", Noise: "url.path.1", Type: learn.String, Value: "alpha"}
+	pLeafLive := learn.Leaf{Path: "url.path.1", Noise: "url.path.1", Type: learn.String, Value: "beta"}
+
+	for _, badNoise := range [][]string{{".*"}, {""}, {"."}, {"^.*$"}} {
+		m := &models.Mock{Noise: badNoise}
+		k := (learnNoise{}).known(m).(httpKnown)
+		if ok, _ := k.ExcusedPair(qLeafRec, qLeafLive, true, true); ok {
+			t.Fatalf("learn ExcusedPair excused url.query with malformed noise %q", badNoise)
+		}
+		if ok, _ := k.ExcusedPair(pLeafRec, pLeafLive, true, true); ok {
+			t.Fatalf("learn ExcusedPair excused url.path with malformed noise %q", badNoise)
+		}
+	}
+
+	m := &models.Mock{Noise: redactedNoiseFor("red_sec")}
+	k := (learnNoise{}).known(m).(httpKnown)
+	secRec := learn.Leaf{Path: "url.query.api_secret", Noise: "url.query.api_secret", Type: learn.String, Value: "red_sec"}
+	secLive := learn.Leaf{Path: "url.query.api_secret", Noise: "url.query.api_secret", Type: learn.String, Value: "live_sec"}
+	secEmpty := learn.Leaf{Path: "url.query.api_secret", Noise: "url.query.api_secret", Type: learn.String, Value: ""}
+
+	if ok, _ := k.ExcusedPair(secRec, secLive, true, true); !ok {
+		t.Fatal("learn ExcusedPair did not excuse quoted-literal redacted url.query with non-empty live value")
+	}
+	if ok, _ := k.ExcusedPair(secRec, secEmpty, true, true); ok {
+		t.Fatal("learn ExcusedPair excused redacted url.query when live value is empty")
+	}
+	if ok, _ := k.ExcusedPair(secRec, learn.Leaf{}, true, false); ok {
+		t.Fatal("learn ExcusedPair excused redacted url.query when live leaf is absent")
+	}
+}
+
+// Kills mutants N6, N9, N10, N12b, and N22 from R2 mutation testing.
+func TestRedactedURL_MutantGuards_N6_N9_N10_N12b_N22(t *testing.T) {
+	// N6: multiset cardinality in queryValuesMatchModuloRedacted (dropping liveMasked[u]--).
+	red := newRedactedURLLiterals(redactedNoiseFor("red_v"))
+	if queryValuesMatchModuloRedacted([]string{"red_v", "a", "a"}, []string{"a", "x", "y"}, nil, red) {
+		t.Fatal("N6: [red_v, a, a] matched [a, x, y] (multiset collapsed to set)")
+	}
+	if !queryValuesMatchModuloRedacted([]string{"red_v", "a", "a"}, []string{"a", "a", "x"}, nil, red) {
+		t.Fatal("N6: [red_v, a, a] failed to match [a, a, x]")
+	}
+
+	// N9: urlNoise masking inside a redacted path segment (alignedRaw && red.has(rawMS[i])).
+	if !pathMatchesModuloRedacted("/v1/red_tok/events", "/v1/live_tok/events", []string{"red"}, redactedNoiseFor("red_tok"), zap.NewNop()) {
+		t.Fatal("N9: pathMatchesModuloRedacted failed when urlNoise masked substring inside redacted segment")
+	}
+
+	// N10: rawRS[i] == "" guard when urlNoise turns an empty trailing segment non-empty.
+	if pathMatchesModuloRedacted("/a/red_tok", "/a/", []string{"$"}, redactedNoiseFor("red_tok"), zap.NewNop()) {
+		t.Fatal("N10: pathMatchesModuloRedacted matched empty live segment masked by urlNoise '$'")
+	}
+
+	// N12b: strict segmentMayDiffer liveOwnEmpty guard when urlNoise masks empty trailing segment.
+	ct := map[string]string{"Content-Type": "application/json"}
+	mEmpty := recorded("strict-n12b", "/a/red_tok", ct, `{}`)
+	mEmpty.Noise = redactedNoiseFor("red_tok")
+	liveEmpty := sent("/a/", ct, `{}`)
+	if got, _ := strictMatch(t, liveEmpty, nil, map[string][]string{"url": {"$"}}, nil, mEmpty); got != nil {
+		t.Fatal("N12b: strictMatch matched empty live segment masked by urlNoise '$'")
+	}
+
+	// N22: strictDiffOffRoute populates urlLiterals so off-route redacted URLs report only method diff.
+	mOff := recorded("off-route-red", "/v1/red_tok/events?api_secret=red_sec", ct, `{}`)
+	mOff.Spec.HTTPReq.Method = models.Method("POST")
+	mOff.Noise = redactedNoiseFor("red_tok", "red_sec")
+	liveOff := sent("/v1/live_tok/events?api_secret=live_sec", ct, `{}`)
+	liveOff.method = "GET"
+	diffs, ok := strictDiffOffRoute(context.Background(), liveOff, liveDestination(context.Background(), liveOff), liveOff.url.Path, liveOff.url.Query(), mOff, strictNoise{}, 0)
+	if !ok {
+		t.Fatal("N22: strictDiffOffRoute returned ok=false")
+	}
+	for _, f := range diffs {
+		if f.diff.Path != "method" {
+			t.Fatalf("N22: strictDiffOffRoute reported spurious diff on redacted URL: %+v", f.diff)
+		}
+	}
+
+	// Literal-URL recordings must outrank earlier redacted-URL recordings in default mode
+	// (HTTP/1.1 parity with HTTP/2 B1/B2).
+	h := &HTTP{Logger: zap.NewNop()}
+	recRedPath := recorded("rec-red-path", "/v1/keys/sk_live_red_1", ct, "")
+	recRedPath.Spec.HTTPReq.Method = models.Method("GET")
+	recRedPath.Noise = redactedNoiseFor("sk_live_red_1")
+	recLitPath := recorded("rec-lit-path", "/v1/keys/list", ct, "")
+	recLitPath.Spec.HTTPReq.Method = models.Method("GET")
+	liveLitPath := sent("/v1/keys/list", ct, "")
+	liveLitPath.method = "GET"
+	gotPath, err := h.SchemaMatch(context.Background(), liveLitPath, []*models.Mock{recRedPath, recLitPath}, nil, nil, false)
+	if err != nil || len(gotPath) != 2 || gotPath[0].Name != "rec-lit-path" {
+		t.Fatalf("HTTP/1.1 B1 path tiering: got=%v err=%v, want rec-lit-path first", gotPath, err)
+	}
+
+	recRedQ := recorded("rec-red-q", "/v1/items?cursor=red_cur_1", ct, "")
+	recRedQ.Spec.HTTPReq.Method = models.Method("GET")
+	recRedQ.Noise = redactedNoiseFor("red_cur_1")
+	recLitQ := recorded("rec-lit-q", "/v1/items?cursor=page-two", ct, "")
+	recLitQ.Spec.HTTPReq.Method = models.Method("GET")
+	liveLitQ := sent("/v1/items?cursor=page-two", ct, "")
+	liveLitQ.method = "GET"
+	gotQ, err := h.SchemaMatch(context.Background(), liveLitQ, []*models.Mock{recRedQ, recLitQ}, nil, nil, false)
+	if err != nil || len(gotQ) != 2 || gotQ[0].Name != "rec-lit-q" {
+		t.Fatalf("HTTP/1.1 B2 query tiering: got=%v err=%v, want rec-lit-q first", gotQ, err)
 	}
 }

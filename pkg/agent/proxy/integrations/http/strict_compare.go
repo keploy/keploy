@@ -1166,23 +1166,24 @@ func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strict
 	return []strictField{field(valueDiff("path", rec, live))}, nil
 }
 
+func (k strictKnown) urlRedacted(v string) bool {
+	return k.urlLiterals.has(v)
+}
+
 // segmentMayDiffer reports whether the path segment at i may differ from its
-// recording's: the mock learned it as noise, or as a read of the
-// application's clock and, in the reading clockDiffs checks (rec and live
-// are the two paths, urlPath.at, clockReadAt), keploy.yml's url noise
-// covers the read in both, where clockDiffs checks none, or the call's
-// segment is a value of that read's form (learn.ReadsAsClockRead), whose
-// instant clockDiffs checks. A segment of no such form ("me" where an
+// recording's: the recorded segment equals a quoted-literal redaction in
+// Mock.Noise (with a non-empty live segment), the mock learned it as noise, or
+// it was learned as a read of the application's clock and, in the reading
+// clockDiffs checks (rec and live are the two paths, urlPath.at, clockReadAt),
+// keploy.yml's url noise covers the read in both, where clockDiffs checks none,
+// or the call's segment is a value of that read's form (learn.ReadsAsClockRead),
+// whose instant clockDiffs checks. A segment of no such form ("me" where an
 // instant was) is no read of any clock: it differs as one with nothing
 // learned does, and its recording is of another route. Where the recording
 // says the learn step read the place at the path's own segment i (read,
 // pathReadings), or i is no learned place, the masked segment i is another
 // segment than the place's: it may differ only where it is, whole, the own
 // segment of a place read as sent, which clockDiffs checks (ownClockAt).
-func (k strictKnown) urlRedacted(v string) bool {
-	return k.urlLiterals.has(v)
-}
-
 func (k strictKnown) segmentMayDiffer(i int, rec, live urlPath, read pathReadings) bool {
 	if i < len(live.segs) && live.segs[i] != "" {
 		liveOwnEmpty := !live.joined() && i < len(live.own) && live.own[i] == ""

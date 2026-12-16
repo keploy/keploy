@@ -555,7 +555,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 	}
 	epochReq := epochMock.Spec.HTTPReq
 	epochURL, err := parseRecordedURL(epochReq.URL)
-	if err == nil && string(epochReq.Method) == input.method && epochURL.Path == input.url.Path {
+	if err == nil && string(epochReq.Method) == input.method && openAtStopPathMatches(epochURL.Path, input.url.Path, epochMock.Noise) {
 		cands := make([]*models.Mock, 0, len(openMocks)+1)
 		cands = append(cands, openMocks...)
 		cands = append(cands, epochMock)
@@ -567,32 +567,44 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 			continue
 		}
 		opURL, uerr := parseRecordedURL(op.Spec.HTTPReq.URL)
-		if uerr != nil || opURL.Path != input.url.Path {
+		if uerr != nil || !openAtStopPathMatches(opURL.Path, input.url.Path, op.Noise) {
 			continue
 		}
-		if nonKeployQueryEqual(liveQ, queryOf(op.Spec.HTTPReq)) && op.Spec.HTTPReq.Body == string(input.body) {
+		if nonKeployQueryEqualWithRedacted(liveQ, queryOf(op.Spec.HTTPReq), newRedactedURLLiterals(op.Noise)) && op.Spec.HTTPReq.Body == string(input.body) {
 			return true
 		}
 	}
 	return false
 }
 
-func nonKeployQueryEqual(a, b url.Values) bool {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	for k := range a {
+func openAtStopPathMatches(mockPath, livePath string, mockNoise []string) bool {
+	if mockPath == livePath {
+		return true
+	}
+	return len(mockNoise) > 0 && pathMatchesModuloRedacted(mockPath, livePath, nil, mockNoise, nil)
+}
+
+func nonKeployQueryEqualWithRedacted(live, rec url.Values, recRed redactedURLLiterals) bool {
+	seen := make(map[string]struct{}, len(live)+len(rec))
+	for k := range live {
 		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
 			seen[k] = struct{}{}
 		}
 	}
-	for k := range b {
+	for k := range rec {
 		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
 			seen[k] = struct{}{}
 		}
 	}
 	for k := range seen {
-		if a.Get(k) != b.Get(k) {
-			return false
+		lv, rv := live.Get(k), rec.Get(k)
+		if lv == rv {
+			continue
 		}
+		if lv != "" && recRed.has(rv) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -628,7 +640,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 			continue
 		}
 		mURL, err := parseRecordedURL(m.Spec.HTTPReq.URL)
-		if err != nil || mURL.Path != input.url.Path {
+		if err != nil || !openAtStopPathMatches(mURL.Path, input.url.Path, m.Noise) {
 			continue
 		}
 		if isOpenAtStop(m) {
@@ -676,9 +688,11 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	liveBody := string(input.body)
 
 	for _, op := range open {
+		opRed := newRedactedURLLiterals(op.Noise)
 		outranksAll := true
 		for _, ans := range answered {
-			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr, valueOnly) {
+			ansRed := newRedactedURLLiterals(ans.Noise)
+			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, opRed, ansRed, ignoreHdr, valueOnly) {
 				outranksAll = false
 				break
 			}
@@ -690,7 +704,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	return false
 }
 
-func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr, valueOnly map[string]bool) bool {
+func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, openRed, ansRed redactedURLLiterals, ignoreHdr, valueOnly map[string]bool) bool {
 	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr, valueOnly)
 	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr, valueOnly)
 	seenHdr := make(map[string]struct{}, len(openHdr)+len(ansHdr))
@@ -730,8 +744,12 @@ func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liv
 		if ov == av {
 			continue
 		}
+		lv := liveQ.Get(k)
+		if lv != "" && openRed.has(ov) && ansRed.has(av) {
+			continue
+		}
 		sawDiff = true
-		if liveQ.Get(k) != ov {
+		if lv != ov && (lv == "" || !openRed.has(ov)) {
 			return false
 		}
 	}
@@ -4195,12 +4213,24 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 		}
 	}
 
+	// A SigV4 presigned URL whose recording redacted its credential still
+	// keeps its scope: another region, service or terminator is another call.
+	if len(mockNoise) > 0 {
+		rec := make(url.Values, len(mockParams))
+		for k, v := range mockParams {
+			rec[k] = strings.Split(v, ", ")
+		}
+		if _, diffs := presignedDiffs(rec, reqQuery); len(diffs) > 0 {
+			return false
+		}
+	}
+
 	// Value compare for each shared, non-keploy key.
 	var (
-		noiseRes       []*regexp.Regexp
-		noiseCompiled  bool
-		mockRed        redactedURLLiterals
-		mockRedBuilt   bool
+		noiseRes      []*regexp.Regexp
+		noiseCompiled bool
+		mockRed       redactedURLLiterals
+		mockRedBuilt  bool
 	)
 	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
@@ -4278,7 +4308,10 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 }
 
 func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string, urlNoise []string, autoDynamic bool) ([]*models.Mock, error) {
-	var schemaMatched []*models.Mock
+	var (
+		schemaMatched   []*models.Mock
+		redactedMatched []*models.Mock
+	)
 
 	// Parse the live query once, not once per candidate mock: url.Query()
 	// re-parses and re-allocates the whole query string on every call and this
@@ -4399,7 +4432,19 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 			continue
 		}
 
+		// Keep exact-literal URL matches ahead of redaction-only URL matches so
+		// an earlier redacted recording never steals a literal route/query call.
+		if len(mock.Noise) > 0 && (!h.matchURLPathWithNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, nil, autoDynamic) ||
+			!h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, nil, autoDynamic)) {
+			redactedMatched = append(redactedMatched, mock)
+			continue
+		}
+
 		schemaMatched = append(schemaMatched, mock)
+	}
+
+	if len(redactedMatched) > 0 {
+		schemaMatched = append(schemaMatched, redactedMatched...)
 	}
 
 	return schemaMatched, nil
