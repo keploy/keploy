@@ -527,44 +527,25 @@ func TestVerifyTargetsCoveredRefusesUncovered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pb := &PreBoundSockets{
-		ProxyTargets: []bindaddr.SpecificAddr{v4},
-		DNSTargets:   []bindaddr.SpecificAddr{v4, v6},
-	}
-
 	// Missing required IPv4/non-v6 proxy target must fail closed.
-	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
-		Proxy: []bindaddr.SpecificAddr{v4, other},
-		DNS:   []bindaddr.SpecificAddr{v4},
-	})
+	err = verifyTargetsCovered("proxy", []bindaddr.SpecificAddr{v4, other}, false, []bindaddr.SpecificAddr{v4})
 	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
 		t.Fatalf("expected uncovered proxy target error naming 10.0.0.5, got %v", err)
 	}
 
-	// Missing required IPv6 proxy target when OptionalV6=false must fail closed.
-	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
-		Proxy:      []bindaddr.SpecificAddr{v4, v6},
-		DNS:        []bindaddr.SpecificAddr{v4, v6},
-		OptionalV6: false,
-	})
+	// Missing required IPv6 proxy target when optionalV6=false must fail closed.
+	err = verifyTargetsCovered("proxy", []bindaddr.SpecificAddr{v4, v6}, false, []bindaddr.SpecificAddr{v4})
 	if err == nil || !strings.Contains(err.Error(), "::1") {
 		t.Fatalf("expected uncovered required IPv6 proxy target error, got %v", err)
 	}
 
-	// Missing IPv6 proxy target when OptionalV6=true is allowed (v6 disabled host).
-	if err := pb.VerifyTargetsCovered(agent.RedirectTargets{
-		Proxy:      []bindaddr.SpecificAddr{v4, v6},
-		DNS:        []bindaddr.SpecificAddr{v4, v6},
-		OptionalV6: true,
-	}); err != nil {
+	// Missing IPv6 proxy target when optionalV6=true is allowed (v6 disabled host).
+	if err := verifyTargetsCovered("proxy", []bindaddr.SpecificAddr{v4, v6}, true, []bindaddr.SpecificAddr{v4}); err != nil {
 		t.Fatalf("unexpected error for optional IPv6 target: %v", err)
 	}
 
 	// Missing required DNS target must fail closed.
-	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
-		Proxy: []bindaddr.SpecificAddr{v4},
-		DNS:   []bindaddr.SpecificAddr{v4, other},
-	})
+	err = verifyTargetsCovered("DNS", []bindaddr.SpecificAddr{v4, other}, false, []bindaddr.SpecificAddr{v4})
 	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
 		t.Fatalf("expected uncovered DNS target error naming 10.0.0.5, got %v", err)
 	}
@@ -583,16 +564,13 @@ func TestPreBindMovesWholeAddressSetOnV6PortConflict(t *testing.T) {
 	conflictPort := uint32(v6Holder.Addr().(*net.TCPAddr).Port)
 
 	// Hold ONLY [::1]:conflictPort (127.0.0.1:conflictPort is free). Even with
-	// OptionalV6=true, PreBind must NOT swallow EADDRINUSE on [::1] and drop v6;
-	// it must move the whole address set to a port free on both 127.0.0.1 and ::1.
-	targets := agent.RedirectTargets{
-		Proxy:      []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
-		DNS:        []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
-		OptionalV6: true,
-	}
-	ln, boundPort, boundAddrs, err := preBindProxyWith(context.Background(), zap.NewNop(), conflictPort, 0, 0, targets)
+	// optionalV6=true, preBindProxyTargets must NOT swallow EADDRINUSE on [::1]
+	// and drop v6; it must move the whole address set to a port free on both
+	// 127.0.0.1 and ::1.
+	addrs := []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()}
+	ln, boundPort, boundAddrs, err := preBindProxyTargets(context.Background(), zap.NewNop(), addrs, true, conflictPort, 0, 0)
 	if err != nil {
-		t.Fatalf("preBindProxyWith failed: %v", err)
+		t.Fatalf("preBindProxyTargets failed: %v", err)
 	}
 	defer func() { _ = ln.Close() }()
 	if boundPort == conflictPort {

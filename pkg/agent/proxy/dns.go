@@ -22,6 +22,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )

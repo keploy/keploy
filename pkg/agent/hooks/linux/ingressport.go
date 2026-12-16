@@ -148,9 +148,9 @@ var ingressStatNames = [ingressStatCount]string{
 }
 
 // ingressShared are the main object's maps the ingress object uses in place
-// of its own (MapReplacements): the moved ports, and the bind hooks' notes
-// of what the app bound.
-var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds"}
+// of its own (MapReplacements): the moved ports, the bind hooks' notes of
+// what the app bound, and the bind-event dedup map cleared on last release.
+var ingressShared = []string{"app_port_info", "app_port_binds", "app_bind_socks", "pending_holds", "bind_event_seen"}
 
 // appPortTranslate mirrors struct app_port_translate: the proxy port and the
 // port the app's bind was moved to.
@@ -348,10 +348,11 @@ func openIngressParkOn(listen func(context.Context, string, string) (net.Listene
 func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingressHold, error) {
 	h.objectsMutex.RLock()
 	shared := map[string]*ebpf.Map{
-		"app_port_info":  h.objects.AppPortInfo,
-		"app_port_binds": h.objects.AppPortBinds,
-		"app_bind_socks": h.objects.AppBindSocks,
-		"pending_holds":  h.objects.PendingHolds,
+		"app_port_info":   h.objects.AppPortInfo,
+		"app_port_binds":  h.objects.AppPortBinds,
+		"app_bind_socks":  h.objects.AppBindSocks,
+		"pending_holds":   h.objects.PendingHolds,
+		"bind_event_seen": h.objects.BindEventSeen,
 	}
 	h.objectsMutex.RUnlock()
 	for _, name := range ingressShared {
@@ -403,7 +404,12 @@ func (h *Hooks) loadIngressHold(cgroupPath string, reserved ...uint16) (*ingress
 	}
 	park6, err6 := openIngressParkOn(ingressParkListen, "tcp6", "[::1]:0", reserved)
 	if err6 != nil {
-		h.logger.Debug("IPv6 loopback ingress park unavailable (IPv6 may be disabled); steering IPv4 only", zap.Error(err6))
+		if !bindaddr.IsIPv6Unavailable(err6) {
+			_ = park4.Close()
+			coll.Close()
+			return nil, fmt.Errorf("open the IPv6 ingress park listener: %w", err6)
+		}
+		h.logger.Debug("IPv6 loopback ingress park unavailable (IPv6 may be disabled on lo); steering IPv4 only", zap.Error(err6))
 	}
 	hold.park4 = park4
 	hold.park6 = park6

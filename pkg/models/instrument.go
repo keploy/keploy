@@ -92,10 +92,11 @@ type HookOptions struct {
 // that address rather than defaulting to wildcard 0.0.0.0/[::].
 //
 // BindKind values:
-//   - 4  (APP_BIND_V4):      IPv4 address in BindAddr[0:4] (0.0.0.0 = wildcard)
-//   - 6  (APP_BIND_V6):      IPv6-only address in BindAddr[0:16] (:: = v6only wildcard)
-//   - 46 (APP_BIND_V6_DUAL): IPv6 dual-stack wildcard :: (IPV6_V6ONLY=0)
-//   - 0:                     unspecified/missing (rejected fail-closed for non-steered events)
+//   - 4  (APP_BIND_V4):         IPv4 address in BindAddr[0:4] (0.0.0.0 = wildcard)
+//   - 6  (APP_BIND_V6):         IPv6-only address in BindAddr[0:16] (:: = v6only wildcard)
+//   - 7  (APP_BIND_V6_UNKNOWN): IPv6 :: whose IPV6_V6ONLY could not be read (rejected fail-closed)
+//   - 46 (APP_BIND_V6_DUAL):    IPv6 dual-stack wildcard :: (IPV6_V6ONLY=0)
+//   - 0:                        unspecified/missing (rejected fail-closed for non-steered events)
 type IngressEvent struct {
 	PID         uint32
 	Family      uint16
@@ -103,7 +104,7 @@ type IngressEvent struct {
 	NewAppPort  uint16
 	BindKind    uint16
 	BindAddr    [16]byte
-	_           uint32 // Padding to 32 bytes
+	BoundDevIf  uint32 // bound device interface index (0 when unbound)
 }
 
 // BindAddrNetIP decodes BindKind and BindAddr into a netip.Addr. Returns ok=false

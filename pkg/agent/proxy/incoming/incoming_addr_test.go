@@ -104,24 +104,34 @@ func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
 		}
 	})
 
-	t.Run("ListenForIngressEvents fails closed on missing bind address", func(t *testing.T) {
-		core, logs := observer.New(zap.ErrorLevel)
-		events := make(chan models.IngressEvent, 1)
-		hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
-		pmErr := New(zap.New(core), hooks, &config.Config{})
-		events <- models.IngressEvent{PID: 123, Family: 2, OrigAppPort: 18080, NewAppPort: 28080, BindKind: 0}
-		close(events)
+	t.Run("ListenForIngressEvents fails closed on missing or unknown bind address", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			bindKind uint16
+		}{
+			{"unset_zero", 0},
+			{"v6_unknown_7", 7},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				core, logs := observer.New(zap.ErrorLevel)
+				events := make(chan models.IngressEvent, 1)
+				hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
+				pmErr := New(zap.New(core), hooks, &config.Config{})
+				events <- models.IngressEvent{PID: 123, Family: 2, OrigAppPort: 18080, NewAppPort: 28080, BindKind: tc.bindKind}
+				close(events)
 
-		pmErr.ListenForIngressEvents(ctx)
+				pmErr.ListenForIngressEvents(ctx)
 
-		if logs.FilterMessageSnippet("missing valid bind address").Len() != 1 {
-			t.Fatalf("expected 1 fail-closed error log, got %d: %v", logs.Len(), logs.All())
-		}
-		pmErr.mu.Lock()
-		activeCount := len(pmErr.active)
-		pmErr.mu.Unlock()
-		if activeCount != 0 {
-			t.Fatalf("active forwarders = %d, want 0 (fail closed)", activeCount)
+				if logs.FilterMessageSnippet("missing valid bind address").Len() != 1 {
+					t.Fatalf("expected 1 fail-closed error log, got %d: %v", logs.Len(), logs.All())
+				}
+				pmErr.mu.Lock()
+				activeCount := len(pmErr.active)
+				pmErr.mu.Unlock()
+				if activeCount != 0 {
+					t.Fatalf("active forwarders = %d, want 0 (fail closed)", activeCount)
+				}
+			})
 		}
 	})
 }

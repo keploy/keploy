@@ -2789,6 +2789,15 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	// Create a channel to signal readiness of each server
 	readyChan := make(chan error, 1)
 
+	// Set DNS/proxy override addresses before launching p.start so p.start's
+	// proxyBindTargets() sees the final p.IP4/p.IP6 without a data race.
+	if len(opts.DNSIPv4Addr) != 0 {
+		p.IP4 = opts.DNSIPv4Addr
+	}
+	if len(opts.DNSIPv6Addr) != 0 {
+		p.IP6 = opts.DNSIPv6Addr
+	}
+
 	// start the proxy server. p.start is the sole writer of readyChan:
 	// it sends the startup error (or nil on success) exactly once on
 	// every code path — skipListener, listen failure, and successful
@@ -2805,15 +2814,6 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 		return nil
 	})
-
-	//change the ip4 and ip6 if provided in the opts in case of docker environment
-	if len(opts.DNSIPv4Addr) != 0 {
-		p.IP4 = opts.DNSIPv4Addr
-	}
-
-	if len(opts.DNSIPv6Addr) != 0 {
-		p.IP6 = opts.DNSIPv6Addr
-	}
 
 	if !skipDNS {
 		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
