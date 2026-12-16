@@ -823,7 +823,7 @@ func collectLeafValues(out map[string][]string, key string, v interface{}) {
 		// Canonically, as the matcher reads them: 1.0 is 1, "1" is not.
 		var sb strings.Builder
 		if !writeCanonicalMultisetValue(&sb, v) {
-			sb.WriteString(fmt.Sprintf("%T\x00%v", v, v))
+			fmt.Fprintf(&sb, "%T\x00%v", v, v)
 		}
 		out[key] = append(out[key], sb.String())
 	}
