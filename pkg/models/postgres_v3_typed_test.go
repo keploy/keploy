@@ -2,6 +2,7 @@ package models
 
 import (
 	"bytes"
+	"encoding/gob"
 	"encoding/json"
 	"math"
 	"math/big"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	yaml "gopkg.in/yaml.v3"
 )
 
@@ -384,6 +386,81 @@ func TestAPostgresInetArrayFromJSONComesBackByItsColumnsType(t *testing.T) {
 	for i, w := range want {
 		if !reflect.DeepEqual(back.Rows[0][i].Value, w) {
 			t.Errorf("column %d came back as %#v, want %#v\n%s", i, back.Rows[0][i].Value, w, body)
+		}
+	}
+}
+
+// An answer's session settings (the TimeZone, DateStyle and IntervalStyle
+// its rows were written in) come back through each encoding a mock store
+// writes it in: YAML (mocks.yaml), JSON (the JSON store), gob (the
+// sidecar's stream) and bson (Mongo), each under its key; an answer with
+// none is written with no such keys, as a released keploy wrote it, and
+// one a released keploy wrote reads back with none. (integrations' PG16
+// sweep records, stores and replays them through the stores themselves.)
+func TestAPostgresAnswersSessionSettingsComeBackFromEachStore(t *testing.T) {
+	in := PostgresV3Response{
+		RowDescription: []PostgresV3ColumnDescriptor{{Name: "t", TypeOID: pgtype.TimestamptzOID, Format: 1}},
+		Rows:           []PostgresV3Cells{{NewValueCell(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC))}},
+		TimeZone:       "Asia/Kolkata",
+		DateStyle:      "SQL, DMY",
+		IntervalStyle:  PostgresV3SettingUnknown,
+	}
+	type store struct {
+		name   string
+		encode func(any) ([]byte, error)
+		decode func([]byte, any) error
+		keys   []string // the keys it writes them under
+	}
+	gobEncode := func(v any) ([]byte, error) {
+		var b bytes.Buffer
+		err := gob.NewEncoder(&b).Encode(v)
+		return b.Bytes(), err
+	}
+	gobDecode := func(b []byte, v any) error { return gob.NewDecoder(bytes.NewReader(b)).Decode(v) }
+	for _, s := range []store{
+		{"yaml", yaml.Marshal, yaml.Unmarshal, []string{"timeZone:", "dateStyle:", "intervalStyle:"}},
+		{"json", json.Marshal, json.Unmarshal, []string{`"timeZone":`, `"dateStyle":`, `"intervalStyle":`}},
+		{"gob", gobEncode, gobDecode, nil},
+		{"bson", bson.Marshal, bson.Unmarshal, []string{"time_zone\x00", "date_style\x00", "interval_style\x00"}},
+	} {
+		body, err := s.encode(&in)
+		if err != nil {
+			t.Fatalf("%s: encode: %v", s.name, err)
+		}
+		for _, key := range s.keys {
+			if !bytes.Contains(body, []byte(key)) {
+				t.Errorf("%s: written with no %q: %q", s.name, key, body)
+			}
+		}
+		var back PostgresV3Response
+		if err := s.decode(body, &back); err != nil {
+			t.Fatalf("%s: decode: %v", s.name, err)
+		}
+		if back.TimeZone != in.TimeZone || back.DateStyle != in.DateStyle || back.IntervalStyle != in.IntervalStyle {
+			t.Errorf("%s: settings came back as %q, %q, %q", s.name, back.TimeZone, back.DateStyle, back.IntervalStyle)
+		}
+		// An answer a released keploy wrote: no such fields.
+		type released struct {
+			RowDescription  []PostgresV3ColumnDescriptor `json:"rowDescription,omitempty" yaml:"rowDescription,omitempty" bson:"row_description,omitempty"`
+			CommandComplete string                       `json:"commandComplete,omitempty" yaml:"commandComplete,omitempty" bson:"command_complete,omitempty"`
+		}
+		oldBody, err := s.encode(&released{RowDescription: in.RowDescription, CommandComplete: "SELECT 1"})
+		if err != nil {
+			t.Fatalf("%s: encode a released answer: %v", s.name, err)
+		}
+		var old PostgresV3Response
+		if err := s.decode(oldBody, &old); err != nil || old.CommandComplete != "SELECT 1" || len(old.RowDescription) != 1 || old.RowDescription[0].TypeOID != 1184 || old.TimeZone != "" || old.DateStyle != "" || old.IntervalStyle != "" {
+			t.Errorf("%s: a released keploy's answer read back as %+v, %v", s.name, old, err)
+		}
+		none := in
+		none.TimeZone, none.DateStyle, none.IntervalStyle = "", "", ""
+		if body, err = s.encode(&none); err != nil {
+			t.Fatalf("%s: encode: %v", s.name, err)
+		}
+		for _, key := range []string{"timeZone", "dateStyle", "intervalStyle", "time_zone", "date_style", "interval_style"} {
+			if s.name != "gob" && bytes.Contains(body, []byte(key)) {
+				t.Errorf("%s: an answer with no settings is written with %s: %s", s.name, key, body)
+			}
 		}
 	}
 }
