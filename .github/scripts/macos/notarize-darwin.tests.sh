@@ -88,7 +88,7 @@ fi
 line=$(sed -n "${n}p" "$FAKE/q.codesign")
 [ -n "$line" ] || line=$(tail -n 1 "$FAKE/q.codesign")
 rc=${line%%	*}
-printf '%s\n' "${line#*	}" >&2
+printf '%b\n' "${line#*	}" >&2
 exit "$rc"
 EOF
 cat >"$tmp/bin/ditto" <<'EOF'
@@ -783,28 +783,659 @@ expect_err usage-zero-attempts "NOTARIZE_ATTEMPTS must be 1 or more"
 ATTEMPTS=1 run resume "$c/state"
 expect_code usage-one-attempt 0
 
+# --- verify-signer ---
+fresh verify-signer-ok
+q codesign "0	$c/dist/keploy: valid on disk" \
+  "0	Executable=$c/dist/keploy\nAuthority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026 at 12:00:00 PM"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-ok 0
+expect_calls verify-signer-ok "codesign --verify --strict --verbose=2 " 1
+expect_calls verify-signer-ok "codesign -dv --verbose=4 " 1
+expect_err verify-signer-ok "verified signature on $c/dist/keploy"
+
+fresh verify-signer-strict-fail
+q codesign "1	$c/dist/keploy: invalid signature (code or signature have been modified)"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-strict-fail 1
+expect_err verify-signer-strict-fail "codesign --verify --strict failed"
+
+fresh verify-signer-wrong-team
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=WRONG12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-wrong-team 1
+expect_err verify-signer-wrong-team "TeamIdentifier does not match expected 'ABCDE12345'"
+
+fresh verify-signer-no-runtime
+q codesign "0	valid on disk" \
+  "0	Executable=/tmp/runtime/keploy\nAuthority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x0(none)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-no-runtime 1
+expect_err verify-signer-no-runtime "hardened runtime flag"
+
+fresh verify-signer-wrong-authority
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Other Corp (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-wrong-authority 1
+expect_err verify-signer-wrong-authority "Authority does not match expected"
+
+fresh verify-signer-no-timestamp
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp="
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-no-timestamp 1
+expect_err verify-signer-no-timestamp "missing a secure timestamp"
+
+fresh verify-signer-inspect-fail
+q codesign "0	valid on disk" \
+  "1	Authority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-inspect-fail 1
+expect_err verify-signer-inspect-fail "codesign inspect failed"
+
+fresh verify-signer-team-substring
+q codesign "0	valid on disk" \
+  "0	Executable=/tmp/TeamIdentifier=ABCDE12345/keploy\nAuthority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=OTHER99999\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-team-substring 1
+expect_err verify-signer-team-substring "TeamIdentifier does not match expected"
+
+fresh verify-signer-authority-substring
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Example Dev (ABCDE12345) Extra\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-authority-substring 1
+expect_err verify-signer-authority-substring "Authority does not match expected"
+
+fresh verify-signer-runtime-substring
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x0(not_runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-runtime-substring 1
+expect_err verify-signer-runtime-substring "hardened runtime flag"
+
+fresh verify-signer-runtime-suffix
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Example Dev (ABCDE12345)\nTeamIdentifier=ABCDE12345\nCodeDirectory v=20500 flags=0x0(runtime_disabled)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID=ABCDE12345 \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-runtime-suffix 1
+expect_err verify-signer-runtime-suffix "hardened runtime flag"
+
+fresh verify-signer-usage
+IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+  NOTARIZE_EXPECTED_TEAM_ID='' \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-usage 2
+expect_err verify-signer-usage "NOTARIZE_EXPECTED_TEAM_ID is not set"
+
+# --- check-cert (two-tier leaf cert expiry guard: warn < 60d, fail < 7d) ---
+if ! command -v openssl >/dev/null 2>&1; then
+  fail check-cert-prereq "openssl is required to run check-cert tests"
+else
+  gen_cert() {
+    local days=$1 out=$2 key_out=${3:-/dev/null}
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$key_out" -out "$out" \
+      -days "$days" -subj "/CN=Developer ID Application: Example Dev (ABCDE12345)" 2>/dev/null
+  }
+  mk_security_stub() {
+    local cert_path=$1 stub=$2 log_path=$3
+    cat >"$stub" <<SECEOF
+#!/usr/bin/env bash
+printf 'security %s\n' "\$*" >>"$log_path"
+if [ -n "$cert_path" ] && [ -f "$cert_path" ]; then
+  cat "$cert_path"
+  exit 0
+fi
+echo "SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+exit 44
+SECEOF
+    chmod +x "$stub"
+  }
+
+  fresh check-cert-valid
+  gen_cert 90 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
+    run check-cert
+  expect_code check-cert-valid 0
+  expect_calls check-cert-valid "security find-certificate -a -c Developer ID Application: Example Dev (ABCDE12345) -p" 1
+  expect_err check-cert-valid "check-cert: signing certificate"
+  expect_err check-cert-valid "is valid for at least 60 days"
+  if grep -q '::warning::' "$c/out"; then fail check-cert-valid "unexpected warning on valid cert"; else pass "check-cert-valid: no warning emitted"; fi
+
+  fresh check-cert-warn-tier
+  gen_cert 30 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  GITHUB_STEP_SUMMARY="$c/summary.md" \
+    NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
+    run check-cert
+  expect_code check-cert-warn-tier 0
+  expect_err check-cert-warn-tier "check-cert: WARNING: signing certificate"
+  if grep -qF '::warning::notarize-darwin: check-cert: signing certificate' "$c/out"; then pass "check-cert-warn-tier: emits ::warning annotation"; else fail check-cert-warn-tier "stdout lacked ::warning: $(cat "$c/out")"; fi
+  if grep -qF 'macOS Signing Certificate Expiry Warning' "$c/summary.md"; then pass "check-cert-warn-tier: writes GITHUB_STEP_SUMMARY"; else fail check-cert-warn-tier "summary missing warning"; fi
+
+  fresh check-cert-fail-tier
+  gen_cert 5 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
+    run check-cert
+  expect_code check-cert-fail-tier 1
+  expect_err check-cert-fail-tier "check-cert: signing certificate"
+  expect_err check-cert-fail-tier "expires within 7 days"
+  if grep -qF '::error::notarize-darwin: check-cert: signing certificate' "$c/out"; then pass "check-cert-fail-tier: emits ::error annotation"; else fail check-cert-fail-tier "stdout lacked ::error: $(cat "$c/out")"; fi
+
+  fresh check-cert-ambiguous
+  gen_cert 90 "$c/cert1.pem"
+  gen_cert 90 "$c/cert2.pem"
+  cat "$c/cert1.pem" "$c/cert2.pem" >"$c/two-certs.pem"
+  mk_security_stub "$c/two-certs.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    run check-cert
+  expect_code check-cert-ambiguous 1
+  expect_err check-cert-ambiguous "ambiguous signing certificate"
+
+  fresh check-cert-missing
+  mk_security_stub "" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    run check-cert
+  expect_code check-cert-missing 1
+  expect_err check-cert-missing "could not find signing certificate"
+
+  fresh check-cert-missing-rc0
+  cat >"$c/fake-security-empty" <<'SECEOF'
+#!/usr/bin/env bash
+exit 0
+SECEOF
+  chmod +x "$c/fake-security-empty"
+  NOTARIZE_SECURITY="$c/fake-security-empty" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    run check-cert
+  expect_code check-cert-missing-rc0 1
+  expect_err check-cert-missing-rc0 "could not find signing certificate"
+
+  fresh check-cert-security-nonzero-with-pem
+  gen_cert 90 "$c/cert.pem"
+  cat >"$c/fake-security-nonzero" <<SECEOF
+#!/usr/bin/env bash
+cat "$c/cert.pem"
+exit 1
+SECEOF
+  chmod +x "$c/fake-security-nonzero"
+  NOTARIZE_SECURITY="$c/fake-security-nonzero" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    run check-cert
+  expect_code check-cert-security-nonzero-with-pem 1
+  expect_err check-cert-security-nonzero-with-pem "could not find signing certificate"
+
+  fresh check-cert-corrupt-pem
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'not-valid-base64' '-----END CERTIFICATE-----' >"$c/corrupt.pem"
+  mk_security_stub "$c/corrupt.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Example Dev (ABCDE12345)' \
+    run check-cert
+  expect_code check-cert-corrupt-pem 1
+  expect_err check-cert-corrupt-pem "could not read expiry"
+
+  fresh check-cert-bad-days
+  NOTARIZE_CERT_WARN_DAYS=x run check-cert
+  expect_code check-cert-bad-days 2
+  expect_err check-cert-bad-days "NOTARIZE_CERT_WARN_DAYS must be a whole number, got 'x'"
+
+  fresh check-cert-bad-fail-days
+  NOTARIZE_CERT_FAIL_DAYS=-5 run check-cert
+  expect_code check-cert-bad-fail-days 2
+  expect_err check-cert-bad-fail-days "NOTARIZE_CERT_FAIL_DAYS must be a whole number, got '-5'"
+
+  fresh check-cert-warn-lt-fail
+  NOTARIZE_CERT_WARN_DAYS=5 NOTARIZE_CERT_FAIL_DAYS=10 run check-cert
+  expect_code check-cert-warn-lt-fail 2
+  expect_err check-cert-warn-lt-fail "must be >= NOTARIZE_CERT_FAIL_DAYS"
+
+  # --- check-macho-cert (secret-free weekly release binary check) ---
+  mk_macho_with_cert() {
+    local days=$1 out_bin=$2 tmp_dir=$3
+    gen_cert "$days" "$tmp_dir/leaf.pem" "$tmp_dir/leaf.key"
+    printf 'payload' >"$tmp_dir/payload"
+    openssl cms -sign -signer "$tmp_dir/leaf.pem" -inkey "$tmp_dir/leaf.key" \
+      -in "$tmp_dir/payload" -out "$tmp_dir/cms.der" -outform DER -nodetach -nosmimecap 2>/dev/null
+    python3 - "$tmp_dir/cms.der" "$out_bin" <<'PYMACHO'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYMACHO
+  }
+
+  fresh check-macho-valid
+  mk_macho_with_cert 90 "$c/bin" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-valid 0
+  expect_err check-macho-valid "check-macho-cert: signing certificate"
+  expect_err check-macho-valid "is valid for at least 60 days"
+
+  fresh check-macho-warn
+  mk_macho_with_cert 30 "$c/bin" "$c"
+  GITHUB_STEP_SUMMARY="$c/summary.md" NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-warn 0
+  if grep -qF '::warning::notarize-darwin: check-macho-cert: signing certificate' "$c/out"; then pass "check-macho-warn: emits ::warning"; else fail check-macho-warn "missing ::warning: $(cat "$c/out")"; fi
+  if grep -qF 'macOS Signing Certificate Expiry Warning' "$c/summary.md"; then pass "check-macho-warn: writes summary"; else fail check-macho-warn "summary missing warning"; fi
+
+  fresh check-macho-fail
+  mk_macho_with_cert 5 "$c/bin" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-fail 1
+  expect_err check-macho-fail "check-macho-cert: signing certificate"
+  expect_err check-macho-fail "expires within 7 days"
+  if grep -qF '::error::notarize-darwin: check-macho-cert: signing certificate' "$c/out"; then pass "check-macho-fail: emits ::error"; else fail check-macho-fail "missing ::error: $(cat "$c/out")"; fi
+
+  # Multi-cert CMS chain: a long-lived CA cert precedes the expiring leaf (as
+  # Apple's real Developer ID signature outputs CA/Root before the leaf).
+  # check-macho-cert must select the Developer ID Application leaf, not the CA.
+  mk_macho_from_cms_der() {
+    local cms_der=$1 out_bin=$2
+    python3 - "$cms_der" "$out_bin" <<'PYMACHO'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYMACHO
+  }
+
+  fresh check-macho-chain-picks-leaf
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/ca.key" -out "$c/ca.pem" \
+    -days 3650 -subj "/CN=Developer ID Certification Authority" 2>/dev/null
+  gen_cert 5 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/ca.pem" -certfile "$c/leaf.pem" \
+    -outform DER -out "$c/chain.der" 2>/dev/null
+  mk_macho_from_cms_der "$c/chain.der" "$c/bin"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-chain-picks-leaf 1
+  expect_err check-macho-chain-picks-leaf "Developer ID Application"
+  expect_err check-macho-chain-picks-leaf "expires within 7 days"
+
+  fresh check-macho-no-leaf
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/ca.key" -out "$c/ca.pem" \
+    -days 3650 -subj "/CN=Developer ID Certification Authority" 2>/dev/null
+  openssl crl2pkcs7 -nocrl -certfile "$c/ca.pem" -outform DER -out "$c/caonly.der" 2>/dev/null
+  mk_macho_from_cms_der "$c/caonly.der" "$c/bin"
+  run check-macho-cert "$c/bin"
+  expect_code check-macho-no-leaf 1
+  expect_err check-macho-no-leaf "no Developer ID Application leaf certificate found"
+
+  # Truncated LC_CODE_SIGNATURE load command (cmdsize=12 < 16 with trailing
+  # bytes that could otherwise be misread as sig_size) must fail closed.
+  fresh check-macho-truncated-lc
+  python3 - "$c/trunc" <<'PYTRUNC'
+import struct, sys
+buf = bytearray(80)
+struct.pack_into("<IIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 12, 0)
+struct.pack_into("<III", buf, 32, 0x1D, 12, 48)
+open(sys.argv[1], "wb").write(bytes(buf))
+PYTRUNC
+  run check-macho-cert "$c/trunc"
+  expect_code check-macho-truncated-lc 1
+  expect_err check-macho-truncated-lc "truncated LC_CODE_SIGNATURE command"
+
+  # Non-thin-64 Mach-O >= 32 bytes (e.g. fat 0xCAFEBABE) exercises the magic check, not the <32 length guard.
+  fresh check-macho-not-macho
+  python3 - "$c/fat" <<'PYFAT'
+import struct, sys
+buf = bytearray(64)
+struct.pack_into(">I", buf, 0, 0xCAFEBABE)
+open(sys.argv[1], "wb").write(bytes(buf))
+PYFAT
+  run check-macho-cert "$c/fat"
+  expect_code check-macho-not-macho 1
+  expect_err check-macho-not-macho "not a thin 64-bit Mach-O binary"
+
+  # Slot 0x10000 with wrong blob magic (!= 0xFADE0B01) must fail closed even when wrapping DER bytes.
+  fresh check-macho-bad-cms-magic
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/badmagic" <<'PYBADCMS'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0C02, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYBADCMS
+  run check-macho-cert "$c/badmagic"
+  expect_code check-macho-bad-cms-magic 1
+  expect_err check-macho-bad-cms-magic "binary carries no CMS certificate signature"
+
+  # Wrong SuperBlob magic (!= 0xFADE0CC0) wrapping a valid CMS blob must fail closed.
+  fresh check-macho-bad-superblob-magic
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/badsb" <<'PYBADSB'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC1, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYBADSB
+  run check-macho-cert "$c/badsb"
+  expect_code check-macho-bad-superblob-magic 1
+  expect_err check-macho-bad-superblob-magic "LC_CODE_SIGNATURE is not a SuperBlob"
+
+  # Load command with cmdsize=4 (< 8) followed by overlapped valid cmdsize=8
+  # and a valid LC_CODE_SIGNATURE at offset 44 must fail closed as malformed
+  # rather than advancing 32 -> 36 -> 44 and accepting the 90-day cert.
+  fresh check-macho-bad-cmdsize
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/badcmd" <<'PYBADCMD'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 3, 28, 0)
+struct.pack_into("<III", macho, 32, 0x1, 4, 8)
+struct.pack_into("<IIII", macho, 44, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYBADCMD
+  run check-macho-cert "$c/badcmd"
+  expect_code check-macho-bad-cmdsize 1
+  expect_err check-macho-bad-cmdsize "malformed Mach-O load command"
+
+  # Load command with cmdsize past EOF (pos + cmdsize > len(data)) must fail closed.
+  fresh check-macho-cmdsize-oob
+  python3 - "$c/cmdoob" <<'PYCMDOOB'
+import struct, sys
+buf = bytearray(80)
+struct.pack_into("<IIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 4096, 0)
+struct.pack_into("<II", buf, 32, 0x1, 4096)
+open(sys.argv[1], "wb").write(bytes(buf))
+PYCMDOOB
+  run check-macho-cert "$c/cmdoob"
+  expect_code check-macho-cmdsize-oob 1
+  expect_err check-macho-cmdsize-oob "malformed Mach-O load command"
+
+  # LC_CODE_SIGNATURE with sig_size < 12 (too small for SuperBlob header) must fail closed.
+  fresh check-macho-sig-too-small
+  python3 - "$c/sigsmall" <<'PYSMALL'
+import struct, sys
+buf = bytearray(80)
+struct.pack_into("<IIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", buf, 32, 0x1D, 16, 64, 8)
+open(sys.argv[1], "wb").write(bytes(buf))
+PYSMALL
+  run check-macho-cert "$c/sigsmall"
+  expect_code check-macho-sig-too-small 1
+  expect_err check-macho-sig-too-small "missing or truncated LC_CODE_SIGNATURE"
+
+  # CMS blob whose b + blen exceeds sig_off + sig_size (even though bytes exist in
+  # file past sig_size) must fail closed rather than slicing outside LC_CODE_SIGNATURE.
+  fresh check-macho-cms-oob
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/cmsoob" <<'PYCMSOOB'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob) - 10)
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYCMSOOB
+  run check-macho-cert "$c/cmsoob"
+  expect_code check-macho-cms-oob 1
+  expect_err check-macho-cms-oob "binary carries no CMS certificate signature"
+
+  # Equal WARN/FAIL thresholds (60 == 60, matching darwin-cert-expiry-check.yml):
+  # valid 90d cert passes; 30d cert hard-fails with ::error::.
+  fresh check-macho-equal-thresholds
+  mk_macho_with_cert 90 "$c/bin90" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=60 run check-macho-cert "$c/bin90"
+  expect_code check-macho-equal-thresholds 0
+  mk_macho_with_cert 30 "$c/bin30" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=60 run check-macho-cert "$c/bin30"
+  expect_code check-macho-equal-thresholds 1
+  if grep -qF '::error::notarize-darwin: check-macho-cert: signing certificate' "$c/out"; then pass "check-macho-equal-thresholds: 30d cert emits ::error under 60/60"; else fail check-macho-equal-thresholds "missing ::error: $(cat "$c/out")"; fi
+
+  # Non-zero exit from openssl pkcs7 even when emitting a valid PEM must fail closed.
+  fresh check-macho-pkcs7-nonzero
+  mk_macho_with_cert 90 "$c/bin" "$c"
+  real_openssl=$(command -v openssl)
+  cat >"$c/fake-openssl" <<OSLEOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "pkcs7" ]; then
+  "$real_openssl" "\$@"
+  exit 1
+fi
+exec "$real_openssl" "\$@"
+OSLEOF
+  chmod +x "$c/fake-openssl"
+  NOTARIZE_OPENSSL="$c/fake-openssl" run check-macho-cert "$c/bin"
+  expect_code check-macho-pkcs7-nonzero 1
+  expect_err check-macho-pkcs7-nonzero "could not parse CMS certificates"
+
+  # LC_CODE_SIGNATURE whose sig_off + sig_size exceeds file length must fail closed.
+  fresh check-macho-sig-oob
+  python3 - "$c/sigoob" <<'PYOOB'
+import struct, sys
+buf = bytearray(80)
+struct.pack_into("<IIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", buf, 32, 0x1D, 16, 64, 4096)
+open(sys.argv[1], "wb").write(bytes(buf))
+PYOOB
+  run check-macho-cert "$c/sigoob"
+  expect_code check-macho-sig-oob 1
+  expect_err check-macho-sig-oob "missing or truncated LC_CODE_SIGNATURE"
+
+  # SuperBlob with wrong slot (0x00000 instead of 0x10000) wrapping CMS blob must fail closed.
+  fresh check-macho-wrong-slot
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/badslot" <<'PYBADSLOT'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x00000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYBADSLOT
+  run check-macho-cert "$c/badslot"
+  expect_code check-macho-wrong-slot 1
+  expect_err check-macho-wrong-slot "binary carries no CMS certificate signature"
+
+  # SuperBlob index whose final 8-byte entry straddles sig_off + sig_size
+  # (idx_off < sig_off + sig_size < idx_off + 8) must fail closed even when
+  # slot 0 carries a valid 90d cert and trailing file bytes exist.
+  fresh check-macho-truncated-superblob-index
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/truncidx" <<'PYTIDX'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+pad = ((4 - len(cms_blob) % 8) % 8) + 8
+sb_len = 20 + len(cms_blob) + pad
+count = (sb_len - 12) // 8 + 1
+hdr = struct.pack(">IIIII", 0xFADE0CC0, sb_len, count, 0x10000, 20)
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, sb_len)
+open(sys.argv[2], "wb").write(bytes(macho) + hdr + cms_blob + b"\x00" * (pad + 32))
+PYTIDX
+  run check-macho-cert "$c/truncidx"
+  expect_code check-macho-truncated-superblob-index 1
+  expect_err check-macho-truncated-superblob-index "truncated SuperBlob index"
+
+  # Second slot 0x10000 whose 8-byte CMS blob header straddles sig_off + sig_size
+  # (b < sig_off + sig_size < b + 8) must fail closed rather than silently
+  # keeping slot 0's valid CMS cert.
+  fresh check-macho-truncated-cms-header
+  gen_cert 90 "$c/leaf.pem" "$c/leaf.key"
+  openssl crl2pkcs7 -nocrl -certfile "$c/leaf.pem" -outform DER -out "$c/cms.der" 2>/dev/null
+  python3 - "$c/cms.der" "$c/trunccms" <<'PYTCMS'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+sb_len = 28 + len(cms_blob)
+hdr = struct.pack(">IIIIIII", 0xFADE0CC0, sb_len, 2, 0x10000, 28, 0x10000, sb_len - 4)
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, sb_len)
+open(sys.argv[2], "wb").write(bytes(macho) + hdr + cms_blob + b"\x00" * 16)
+PYTCMS
+  run check-macho-cert "$c/trunccms"
+  expect_code check-macho-truncated-cms-header 1
+  expect_err check-macho-truncated-cms-header "truncated CMS blob header"
+fi
+
+# --- darwin-cert-expiry-check.yml (weekly secret-free schedule) ---
+cert_wf="$here/../../workflows/darwin-cert-expiry-check.yml"
+if [ -f "$cert_wf" ] &&
+  grep -qE '^    - cron: ' "$cert_wf" &&
+  grep -qFx '  contents: read' "$cert_wf" &&
+  grep -qFx '  KEPLOY_INTERNAL: "1"' "$cert_wf" &&
+  grep -qFx '          NOTARIZE_CERT_WARN_DAYS: "60"' "$cert_wf" &&
+  grep -qFx '          NOTARIZE_CERT_FAIL_DAYS: "60"' "$cert_wf" &&
+  grep -qFx "          bash .github/scripts/macos/notarize-darwin.sh check-macho-cert \"\$tmp/keploy\"" "$cert_wf" &&
+  ! grep -v '^ *#' "$cert_wf" | grep -qF 'secrets.'; then
+  pass "darwin-cert-expiry-check.yml: weekly secret-free workflow verified (fail=warn=60d, KEPLOY_INTERNAL)"
+else
+  fail darwin-cert-expiry-check.yml "missing schedule/read-only/KEPLOY_INTERNAL/60d fail threshold/check-macho-cert or references secrets"
+fi
+
+# --- linux-ci-scripts.yml path wiring ---
+ci_scripts_wf="$here/../../workflows/linux-ci-scripts.yml"
+ci_push_paths=$(awk '/^  push:/{on=1; next} on && /^  pull_request:/{exit} on' "$ci_scripts_wf")
+ci_pr_paths=$(awk '/^  pull_request:/{on=1; next} on && /^permissions:/{exit} on' "$ci_scripts_wf")
+if printf '%s\n' "$ci_push_paths" | grep -qFx "      - '.github/workflows/darwin-cert-expiry-check.yml'" &&
+  printf '%s\n' "$ci_pr_paths" | grep -qFx "      - '.github/workflows/darwin-cert-expiry-check.yml'"; then
+  pass "linux-ci-scripts.yml: darwin-cert-expiry-check.yml wired into push and pull_request paths"
+else
+  fail linux-ci-scripts.yml "darwin-cert-expiry-check.yml missing from push or pull_request path filters"
+fi
+
 # --- release.yml's build-darwin job ---
 job=$(awk '/^  build-darwin:/{on=1; print; next} on && /^  [a-z][a-z-]*:/{exit} on' "$release_yml")
 steps=$(printf '%s\n' "$job" | grep -E '^      - (name|uses):' | sed -E 's/^      - (name|uses): //')
 want_order="Download an earlier attempt's notarization state
 Resume an earlier attempt's notarization?
+Import Code-Signing Certificates
+Check signing certificate expiry (warn < 60d, fail < 7d)
 Build darwin/arm64 (native clang)
 Code-sign
+Verify macOS code signature
 Submit to Apple's notary service
 Keep the submission for a rerun
 Wait for Apple's notary service
+Re-check signer identity of the binary from the accepted zip
 Package keploy_darwin_arm64.tar.gz
 Upload darwin release archive"
 got_order=$(printf '%s\n' "$steps" | grep -Fx -f <(printf '%s\n' "$want_order"))
 if [ "$got_order" = "$want_order" ]; then pass "release.yml: build-darwin's steps are in order"; else fail release.yml "steps in order: $got_order"; fi
 # step NAME: the lines of that step.
 step() { printf '%s\n' "$job" | awk -v n="      - name: $1" '$0==n{on=1; print; next} on && /^      - /{exit} on'; }
-for s in "Add Private Parsers" "Import Code-Signing Certificates" "Resolve release version" \
-  "Build darwin/arm64 (native clang)" "Code-sign" "Submit to Apple's notary service" "Keep the submission for a rerun"; do
+for s in "Add Private Parsers" "Import Code-Signing Certificates" "Check signing certificate expiry (warn < 60d, fail < 7d)" \
+  "Resolve release version" "Build darwin/arm64 (native clang)" "Code-sign" "Verify macOS code signature" \
+  "Submit to Apple's notary service" "Keep the submission for a rerun"; do
   if step "$s" | grep -qFx "        if: steps.notary.outputs.resume != 'true'"; then pass "release.yml: '$s' is skipped on resume"; else fail release.yml "'$s' is not skipped on resume"; fi
 done
-for s in "Wait for Apple's notary service" "Package keploy_darwin_arm64.tar.gz" "Upload darwin release archive" "Resume an earlier attempt's notarization?"; do
+for s in "Wait for Apple's notary service" "Re-check signer identity of the binary from the accepted zip" "Package keploy_darwin_arm64.tar.gz" "Upload darwin release archive" "Resume an earlier attempt's notarization?"; do
   if step "$s" | grep -q 'if:'; then fail release.yml "'$s' has an if:"; else pass "release.yml: '$s' runs on resume"; fi
+done
+if printf '%s\n' "$job" | grep -qE '^      DARWIN_TEAM_ID: [A-Z0-9]{10}$' &&
+  printf '%s\n' "$job" | grep -qE '^      DARWIN_SIGNER_NAME: [^[:space:]]'; then
+  pass "release.yml: build-darwin pins DARWIN_TEAM_ID and DARWIN_SIGNER_NAME once"
+else
+  fail release.yml "build-darwin env missing DARWIN_TEAM_ID/DARWIN_SIGNER_NAME"
+fi
+# Verify step bodies (run + env) so no step can be silently no-opped or have
+# its threshold/identity wiring broken while keeping its display name intact.
+# shellcheck disable=SC2016 # workflow YAML expressions
+if step "Check signing certificate expiry (warn < 60d, fail < 7d)" | grep -qFx '          NOTARIZE_CERT_WARN_DAYS: "60"' &&
+  step "Check signing certificate expiry (warn < 60d, fail < 7d)" | grep -qFx '          NOTARIZE_CERT_FAIL_DAYS: "7"' &&
+  step "Check signing certificate expiry (warn < 60d, fail < 7d)" | grep -qFx '          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"' &&
+  step "Check signing certificate expiry (warn < 60d, fail < 7d)" | grep -qFx '        run: bash .github/scripts/macos/notarize-darwin.sh check-cert'; then
+  pass "release.yml: check-cert step wires warn=60, fail=7, identity and check-cert command"
+else
+  fail release.yml "check-cert step missing expected thresholds, identity or run command"
+fi
+# shellcheck disable=SC2016 # workflow YAML expressions
+if step "Code-sign" | grep -qFx '          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"' &&
+  step "Code-sign" | grep -qFx '        run: bash .github/scripts/macos/notarize-darwin.sh sign dist/keploy_darwin_arm64/keploy'; then
+  pass "release.yml: Code-sign step wires pinned identity and sign command"
+else
+  fail release.yml "Code-sign step missing expected identity or run command"
+fi
+for vs_step in "Verify macOS code signature" "Re-check signer identity of the binary from the accepted zip"; do
+  # shellcheck disable=SC2016 # workflow YAML expressions
+  if step "$vs_step" | grep -qFx '          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"' &&
+    step "$vs_step" | grep -qFx '          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}' &&
+    step "$vs_step" | grep -qFx '        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy'; then
+    pass "release.yml: '$vs_step' wires identity, expected team ID, and verify-signer"
+  else
+    fail release.yml "'$vs_step' missing expected identity, team ID, or verify-signer command"
+  fi
 done
 if step "Download an earlier attempt's notarization state" | grep -qFx '          pattern: darwin-notary-state' &&
   step "Keep the submission for a rerun" | grep -qFx '          name: darwin-notary-state' &&
