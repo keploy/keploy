@@ -119,7 +119,14 @@ type Config struct {
 	// capture: today a TLS upgrade (STARTTLS, Postgres SSLRequest) it could
 	// not make, after which the connection is not parsed. kind, what and the
 	// hosts what names are as for models.CaptureLoss (captureloss.Counter's
-	// Add). Nil is safe.
+	// Add). Nil is safe. An upgrade it refused for want of an upgrader
+	// (ErrNoTLSUpgrader) is told of only once the client's bytes go through
+	// raw after it: on the directive processor if they had, else on the
+	// client's forwarder as it reads the first of them, before it writes them
+	// on (so it must not block). A client that sends nothing more after its
+	// request lost nothing, and it is not told of at all. An upgrade the relay
+	// never handled because the connection ended first, upgrader or none, is
+	// told of by the same rule (SettleUnhandledDirectives).
 	OnCaptureLoss func(kind models.CaptureLossKind, what string, hosts ...models.LossHost)
 
 	// OnClientHandshakeFailed, when set, is handed the error of a

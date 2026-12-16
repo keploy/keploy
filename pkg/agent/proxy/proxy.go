@@ -1355,7 +1355,10 @@ func (p *Proxy) shouldNoCATLS(mode models.Mode, info NoCATLSPassthroughInfo) (sp
 
 // SetNoCATLSPassthroughHook registers an optional callback invoked whenever
 // no-CA record mode passes a TLS ClientHello or in-band DB TLS upgrade raw to
-// its real upstream. Passing nil clears the hook.
+// its real upstream. Passing nil clears the hook. It must not block: for a DB
+// upgrade it runs on the relay's goroutines (the client forwarder, as the
+// first raw bytes are read and before they are written on to the server, or
+// the directive processor), or after the relay ends.
 func (p *Proxy) SetNoCATLSPassthroughHook(fn func(NoCATLSPassthroughInfo)) {
 	if fn == nil {
 		p.noCATLSPassthrough.Store(nil)

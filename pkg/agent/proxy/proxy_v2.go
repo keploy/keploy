@@ -382,8 +382,9 @@ func (p *Proxy) recordViaSupervisor(
 		// terminate in-band DB TLS upgrades with a Keploy MITM CA. Leaving
 		// TLSUpgradeFn nil makes relay.handleUpgradeTLS release the client hold
 		// and forward the client's raw TLS ClientHello straight to the real DB
-		// server while charging CaptureLossSTARTTLS. A Postgres server that
-		// declines TLS goes on in cleartext, recorded.
+		// server, charging CaptureLossSTARTTLS as the client's bytes go through
+		// raw (none for a client that hangs up at its request). A Postgres
+		// server that declines TLS goes on in cleartext, recorded.
 		relayCfg.TLSUpgradeFn = nil
 		relayCfg.ProbePreambleWithoutTLSUpgrade = true
 		relayCfg.OnCaptureLoss = func(kind models.CaptureLossKind, what string, hosts ...models.LossHost) {
@@ -707,6 +708,14 @@ func (p *Proxy) recordViaSupervisor(
 
 	if relayErr := <-relayDone; relayErr != nil && !errors.Is(relayErr, context.Canceled) {
 		logger.Debug("relay exited with error", zap.Error(relayErr))
+	}
+	// An upgrade the parser asked for that the relay never got to, with client
+	// bytes gone through raw after it, is charged as a refused one is
+	// (SettleUnhandledDirectives).
+	if n := r.SettleUnhandledDirectives(relayCtx); n > 0 {
+		logger.Debug("relay ended before handling TLS upgrades the parser asked for; charged as capture losses",
+			zap.String("parser", string(parserType)),
+			zap.Int("upgrades", n))
 	}
 	return err
 }
