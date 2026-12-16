@@ -20,15 +20,16 @@ import (
 // beside one that drifted does so by chance (a bool, a sampled value), so the
 // list is learned, packed or not, at the top level or inside a list's items.
 // A list of messages pairs its items by what they hold, and a field that
-// held in one item and drifted in another is refused (OVER_BROAD): its path
-// would excuse it in every item. A list of scalars that held whole in one
-// item is such a field.
+// drifted in any paired item is learned, though it held in others: in a
+// replay whose every call was answered, a value that differs is noise in
+// one item as in all of them; a list of scalars in the items is one such
+// field, learned though it held whole in another item.
 //
 // Field numbers: 1 is f, a repeated int; 2 is r, a repeated message of id
 // (1), v (2, an int), l (3, a repeated int) and in (4, a repeated message of
-// s, 1, and k, 2).
+// s, 1, k, 2, and t, 3).
 func TestScalarListNoiseMatchesJSON(t *testing.T) {
-	names := map[string]string{"1": "f", "2": "r", "2.1": "r.id", "2.2": "r.v", "2.3": "r.l", "2.4": "r.in", "2.4.1": "r.in.s", "2.4.2": "r.in.k"}
+	names := map[string]string{"1": "f", "2": "r", "2.1": "r.id", "2.2": "r.v", "2.3": "r.l", "2.4": "r.in", "2.4.1": "r.in.s", "2.4.2": "r.in.k", "2.4.3": "r.in.t"}
 	unpacked := func(field int, vals ...int) string {
 		var b strings.Builder
 		for _, v := range vals {
@@ -101,32 +102,32 @@ func TestScalarListNoiseMatchesJSON(t *testing.T) {
 			func(l func(int, ...int) string) (string, string) {
 				return room(l, 1, 1, 2) + room(l, 2, 4, 5), room(l, 1, 1, 3) + room(l, 2, 4, 5)
 			},
-			nil, []matcher.NoiseSkip{{Path: "r.l", Reason: matcher.NoiseSkipOverBroad}}, false, false},
+			[]string{"r.l"}, nil, false, false},
 		{"a field of the items, held in one", `{"r":[{"id":1,"v":5},{"id":2,"v":6}]}`, `{"r":[{"id":1,"v":7},{"id":2,"v":6}]}`,
 			func(func(int, ...int) string) (string, string) {
 				return "2: {\n1: 1\n2: 5\n}\n2: {\n1: 2\n2: 6\n}\n", "2: {\n1: 1\n2: 7\n}\n2: {\n1: 2\n2: 6\n}\n"
 			},
-			nil, []matcher.NoiseSkip{{Path: "r.v", Reason: matcher.NoiseSkipOverBroad}}, false, false},
-		// An inner list that held whole in one item holds its field there.
-		// Order ignored, the other item's inner list, replaced whole, pairs
-		// with nothing: refused at it.
+			[]string{"r.v"}, nil, false, false},
+		// An inner list that held whole in one item, its field drifted in
+		// the other's: learned. Order ignored, the other item's inner list,
+		// replaced whole, pairs with nothing: refused at it.
 		{"a list of messages in each item, one held whole", `{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"s":3},{"s":4}]}]}`, `{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"s":5},{"s":6}]}]}`,
 			func(func(int, ...int) string) (string, string) {
 				return inner(1, 1, 2) + inner(2, 3, 4), inner(1, 1, 2) + inner(2, 5, 6)
 			},
-			nil, []matcher.NoiseSkip{{Path: "r.in.s", Reason: matcher.NoiseSkipOverBroad}}, true, false},
+			[]string{"r.in.s"}, nil, true, false},
 		{"a list of messages in each item, one held whole, the other replaced", `{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"s":3},{"s":4}]}]}`, `{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"s":5},{"s":6}]}]}`,
 			func(func(int, ...int) string) (string, string) {
 				return inner(1, 1, 2) + inner(2, 3, 4), inner(1, 1, 2) + inner(2, 5, 6)
 			},
 			nil, []matcher.NoiseSkip{{Path: "r.in", Reason: matcher.NoiseSkipOrderAmbiguous}}, false, true},
-		// Order ignored, an inner list that held in another order holds
-		// its field too, beside one whose elements pair (by k) and drifted.
+		// Order ignored, an inner list that held in another order, beside
+		// one whose elements pair (by k) and drifted: learned.
 		{"a list of messages in each item, one held reordered", `{"r":[{"id":1,"in":[{"k":1,"s":1},{"k":2,"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`, `{"r":[{"id":1,"in":[{"k":2,"s":2},{"k":1,"s":1}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`,
 			func(func(int, ...int) string) (string, string) {
 				return keyed(1, [2]int{1, 1}, [2]int{2, 2}) + keyed(2, [2]int{3, 3}, [2]int{4, 4}), keyed(1, [2]int{2, 2}, [2]int{1, 1}) + keyed(2, [2]int{3, 5}, [2]int{4, 6})
 			},
-			nil, []matcher.NoiseSkip{{Path: "r.in.s", Reason: matcher.NoiseSkipOverBroad}}, false, true},
+			[]string{"r.in.s"}, nil, false, true},
 		// An inner list no pairing tells apart (its elements share nothing
 		// with what came back) beside one that paired (by k) and drifted:
 		// whether the field drifted in the first is unknowable, so a path
@@ -134,6 +135,44 @@ func TestScalarListNoiseMatchesJSON(t *testing.T) {
 		{"a list of messages in each item, one unpairable", `{"r":[{"id":1,"in":[{"s":1},{"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`, `{"r":[{"id":1,"in":[{"s":7},{"s":8}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`,
 			func(func(int, ...int) string) (string, string) {
 				return inner(1, 1, 2) + keyed(2, [2]int{3, 3}, [2]int{4, 4}), inner(1, 7, 8) + keyed(2, [2]int{3, 5}, [2]int{4, 6})
+			},
+			nil, []matcher.NoiseSkip{{Path: "r.in", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "r.in.s", Reason: matcher.NoiseSkipOrderAmbiguous}}, false, true},
+		// An inner list no pairing tells apart (its elements share only a
+		// constant s) in which s held, beside one that paired (by k) and
+		// whose s drifted: learned, the unpairable list still refused.
+		{"a list of messages in each item, one unpairable, the field held there", `{"r":[{"id":1,"in":[{"s":9,"t":1},{"s":9,"t":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`, `{"r":[{"id":1,"in":[{"s":9,"t":5},{"s":9,"t":6}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":4}]}]}`,
+			func(func(int, ...int) string) (string, string) {
+				held := func(t1, t2 int) string {
+					return fmt.Sprintf("2: {\n1: 1\n4: {\n1: 9\n3: %d\n}\n4: {\n1: 9\n3: %d\n}\n}\n", t1, t2)
+				}
+				return held(1, 2) + keyed(2, [2]int{3, 3}, [2]int{4, 4}), held(5, 6) + keyed(2, [2]int{3, 5}, [2]int{4, 4})
+			},
+			[]string{"r.in.s"}, []matcher.NoiseSkip{{Path: "r.in", Reason: matcher.NoiseSkipOrderAmbiguous}}, false, true},
+		// Values that moved between two inner lists no pairing tells apart
+		// differ in each (each list is judged on its own), beside one that
+		// paired (by k) and drifted: refused there, not learned. The items
+		// pair by id, v and l, which outnumber the values that moved.
+		{"values moved between two unpairable lists", `{"r":[{"id":1,"v":11,"l":[21],"in":[{"s":1},{"s":2}]},{"id":2,"v":12,"l":[22],"in":[{"s":3},{"s":4}]},{"id":3,"v":13,"l":[23],"in":[{"k":5,"s":5},{"k":6,"s":6}]}]}`, `{"r":[{"id":1,"v":11,"l":[21],"in":[{"s":3},{"s":4}]},{"id":2,"v":12,"l":[22],"in":[{"s":1},{"s":2}]},{"id":3,"v":13,"l":[23],"in":[{"k":5,"s":7},{"k":6,"s":6}]}]}`,
+			func(func(int, ...int) string) (string, string) {
+				item := func(id int, in string) string {
+					return fmt.Sprintf("2: {\n1: %d\n2: %d\n3: %d\n%s}\n", id, 10+id, 20+id, in)
+				}
+				ss := func(vs ...int) string {
+					var b strings.Builder
+					for _, v := range vs {
+						fmt.Fprintf(&b, "4: {\n1: %d\n}\n", v)
+					}
+					return b.String()
+				}
+				ks := func(pairs ...[2]int) string {
+					var b strings.Builder
+					for _, v := range pairs {
+						fmt.Fprintf(&b, "4: {\n1: %d\n2: %d\n}\n", v[1], v[0])
+					}
+					return b.String()
+				}
+				return item(1, ss(1, 2)) + item(2, ss(3, 4)) + item(3, ks([2]int{5, 5}, [2]int{6, 6})),
+					item(1, ss(3, 4)) + item(2, ss(1, 2)) + item(3, ks([2]int{5, 7}, [2]int{6, 6}))
 			},
 			nil, []matcher.NoiseSkip{{Path: "r.in", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "r.in.s", Reason: matcher.NoiseSkipOrderAmbiguous}}, false, true},
 		{"a list of messages in each item, one reordered and replaced", `{"r":[{"id":1,"in":[{"k":1,"s":1},{"k":2,"s":2}]},{"id":2,"in":[{"k":3,"s":3},{"k":4,"s":4}]}]}`, `{"r":[{"id":1,"in":[{"k":9,"s":9},{"k":1,"s":1}]},{"id":2,"in":[{"k":3,"s":5},{"k":4,"s":6}]}]}`,

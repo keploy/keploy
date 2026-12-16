@@ -94,11 +94,20 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipStructural}}},
 		{"a wire type changed", "1: 7", "1: {\"7\"}", nil,
 			[]matcher.NoiseSkip{{Path: "1", Reason: matcher.NoiseSkipStructural}}},
-		{"one element of a repeated field drifted", "4: {1: 1}\n4: {1: 2}", "4: {1: 1}\n4: {1: 9}", nil,
-			[]matcher.NoiseSkip{{Path: "4.1", Reason: matcher.NoiseSkipOverBroad}}},
+		// A field that drifted in one element and held in the other is
+		// learned, as a field of a JSON list's items is: in a replay whose
+		// every call was answered, a value that differs is noise in one
+		// element as in all of them.
+		{"one element of a repeated field drifted", "4: {1: 1}\n4: {1: 2}", "4: {1: 1}\n4: {1: 9}", []string{"4.1"}, nil},
 		{"a field bytes in one element, a message in another", "3: {\"a\"}\n3: {1: 5}", "3: {\"b\"}\n3: {1: 5}", nil,
 			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipOverBroad}}},
 		{"every element of a repeated field drifted", "4: {1: 1}\n4: {1: 2}", "4: {1: 8}\n4: {1: 9}", []string{"4.1"}, nil},
+		// A message on either side names the field as one: empty recorded,
+		// a message live, beside bytes that drifted.
+		{"a message on the live side only", "3: {}\n3: {\"a\"}", "3: {1: 5}\n3: {\"b\"}", nil,
+			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipOverBroad}, {Path: "3.1", Reason: matcher.NoiseSkipStructural}}},
+		{"a message on the recorded side only", "3: {1: 5}\n3: {\"a\"}", "3: {}\n3: {\"b\"}", nil,
+			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipOverBroad}, {Path: "3.1", Reason: matcher.NoiseSkipStructural}}},
 		{"a body that is no message", "`ff00ff`", "`ff00fe`", nil,
 			[]matcher.NoiseSkip{{Reason: matcher.NoiseSkipStructural}}},
 		{"a repeated field reordered, order kept", "4: {\"a\"}\n4: {\"b\"}", "4: {\"b\"}\n4: {\"a\"}", nil,
@@ -148,17 +157,18 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"groups swapped", "7: !{1: 1}\n7: !{1: 2}", "7: !{1: 2}\n7: !{1: 1}", nil,
 			[]matcher.NoiseSkip{{Path: "7", Reason: matcher.NoiseSkipUnstableOrder}}},
-		// A list reordered in one occurrence (one message holding it) is
-		// reordered; another occurrence is judged as it is: a drift, a
-		// field added there stays said.
+		// A list reordered in one occurrence (one message holding it), its
+		// field drifted in another: a path for the drift (2.1.1) would
+		// excuse the only value the reordered occurrence's elements pair
+		// on, hiding the reorder: taken back, the list refused.
 		{"a list reordered in one occurrence, drifted in another", "2: {\n  1: {1: 1}\n  1: {1: 2}\n}\n2: {\n  1: {1: 5}\n  1: {1: 6}\n}",
 			"2: {\n  1: {1: 2}\n  1: {1: 1}\n}\n2: {\n  1: {1: 5}\n  1: {1: 7}\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.1", Reason: matcher.NoiseSkipOverBroad}}},
-		// What a reordered occurrence holds still bounds the paths learned
-		// from another: a value steady there, a field added there.
-		{"a value steady in a reordered occurrence, drifted in another", "2: {\n  1: {\n    1: 1\n    2: 9\n  }\n  1: {\n    1: 2\n    2: 9\n  }\n}\n2: {\n  1: {2: 5}\n  1: {2: 6}\n}",
-			"2: {\n  1: {\n    1: 2\n    2: 9\n  }\n  1: {\n    1: 1\n    2: 9\n  }\n}\n2: {\n  1: {2: 7}\n  1: {2: 8}\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.2", Reason: matcher.NoiseSkipOverBroad}}},
+			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}},
+		// A value that held in a reordered occurrence and drifted in
+		// another is learned, the reorder still said.
+		{"a value held in a reordered occurrence, drifted in another", "2: {\n  1: {\n    1: 1\n    2: 9\n  }\n  1: {\n    1: 2\n    2: 9\n  }\n}\n2: {\n  1: {2: 5}\n  1: {2: 6}\n}",
+			"2: {\n  1: {\n    1: 2\n    2: 9\n  }\n  1: {\n    1: 1\n    2: 9\n  }\n}\n2: {\n  1: {2: 7}\n  1: {2: 8}\n}", []string{"2.1.2"},
+			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"a field added in a reordered occurrence, drifted in another", "2: {\n  1: {1: 1}\n  1: {1: 2}\n}\n2: {\n  1: {2: 5}\n  1: {2: 6}\n}",
 			"2: {\n  1: {\n    1: 2\n    2: 3\n  }\n  1: {1: 1}\n}\n2: {\n  1: {2: 7}\n  1: {2: 8}\n}", nil,
 			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.2", Reason: matcher.NoiseSkipStructural}}},
@@ -218,10 +228,11 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 		// the entry, to refuse as a pattern too narrow, never as a field
 		// added. The marked field missing from the other side is removed.
 		{"a value outside the user's pattern", "1: " + noiseMark + "\n2: 3", "1: 9\n2: 3", []string{"1"}, nil},
-		// A path naming a field that also holds a value its pattern allowed on
-		// both sides would excuse that occurrence's value whatever it is.
-		{"a repeated field, one occurrence its pattern allowed", "3: " + noiseMark + ": varint\n3: 5", "3: " + noiseMark + ": varint\n3: 6", nil,
-			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipOverBroad}}},
+		// A field one occurrence of which its pattern allowed on both sides,
+		// and another drifted outside it: the path is returned, as for a
+		// value outside the pattern above, for the caller to refuse as the
+		// pattern being too narrow (NoiseFieldPaths: PATTERN_TOO_NARROW).
+		{"a repeated field, one occurrence its pattern allowed", "3: " + noiseMark + ": varint\n3: 5", "3: " + noiseMark + ": varint\n3: 6", []string{"3"}, nil},
 		{"a field its pattern allowed, then removed", "1: " + noiseMark + "\n2: 3", "2: 3", nil,
 			[]matcher.NoiseSkip{{Path: "1", Reason: matcher.NoiseSkipStructural}}},
 		{"a repeated field shorter", "4: {\"a\"}\n4: {\"b\"}", "4: {\"a\"}", nil,
@@ -255,23 +266,23 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 	rec := "3: {\n  1: {\"m-1\"}\n  2: {\"Alpha\"}\n}\n3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}"
 	live := "3: {\n  1: {\"z-9\"}\n  2: {\"Alpha\"}\n}\n3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}"
-	overBroad := []matcher.NoiseSkip{{Path: "3.1", Reason: matcher.NoiseSkipOverBroad}}
+	learned := []string{"3.1"}
 	for _, ignoreOrdering := range []bool{true, false} {
-		// One element's id drifted, the other's did not: 3.1 would silence
-		// the steady one.
-		if paths, skipped := ProtoscopeNoisePaths(rec, live, ignoreOrdering); len(paths) != 0 || !slices.Equal(skipped, overBroad) {
-			t.Fatalf("ignoreOrdering=%v, a list of messages: paths %v skipped %v; want 3.1 OVER_BROAD", ignoreOrdering, paths, skipped)
+		// One element's id drifted, the other's did not: learned, the
+		// elements pairing on their names.
+		if paths, skipped := ProtoscopeNoisePaths(rec, live, ignoreOrdering); !slices.Equal(paths, learned) || len(skipped) != 0 {
+			t.Fatalf("ignoreOrdering=%v, a list of messages: paths %v skipped %v; want [3.1]", ignoreOrdering, paths, skipped)
 		}
 	}
 	// The elements in another order (as the matcher sorted them), one
 	// drifted: paired by their names, the drift is the id's, in one
 	// element; no reorder, since order was asked not to matter.
 	sorted := "3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}\n3: {\n  1: {\"z-9\"}\n  2: {\"Alpha\"}\n}"
-	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, true); len(paths) != 0 || !slices.Equal(skipped, overBroad) {
-		t.Fatalf("ignoring order, a list of messages in another order: paths %v skipped %v; want 3.1 OVER_BROAD", paths, skipped)
+	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, true); !slices.Equal(paths, learned) || len(skipped) != 0 {
+		t.Fatalf("ignoring order, a list of messages in another order: paths %v skipped %v; want [3.1]", paths, skipped)
 	}
-	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "3.1", Reason: matcher.NoiseSkipOverBroad}}) {
-		t.Fatalf("order kept, a list of messages in another order: paths %v skipped %v; want 3 UNSTABLE_ORDER, 3.1 OVER_BROAD", paths, skipped)
+	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, false); !slices.Equal(paths, learned) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}) {
+		t.Fatalf("order kept, a list of messages in another order: paths %v skipped %v; want [3.1], 3 UNSTABLE_ORDER", paths, skipped)
 	}
 	// Every element's stamp drifted, the elements sorted otherwise: learned
 	// for every element, whatever their order (before, ORDER_AMBIGUOUS).
@@ -360,12 +371,12 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 			t.Fatalf("%q -> %q: paths %v skipped %v; want %v, 2.1 UNSTABLE_ORDER", live, c.rec, paths, skipped, c.paths)
 		}
 	}
-	// A default written out there, on one side or both, is the field
-	// steady there: a path learned from another occurrence would excuse it.
+	// A default written out there, on one side or both, is the field held
+	// there: it bounds no path learned from another occurrence.
 	for _, rec := range []string{"2: {\n  1: {\n    1: 1\n    5: 0\n  }\n  1: {1: 2}\n}\n2: {\n  1: {5: 5}\n  1: {5: 6}\n}", "2: {\n  1: {1: 1}\n  1: {1: 2}\n}\n2: {\n  1: {5: 5}\n  1: {5: 6}\n}"} {
 		live := "2: {\n  1: {1: 2}\n  1: {\n    1: 1\n    5: 0\n  }\n}\n2: {\n  1: {5: 7}\n  1: {5: 8}\n}"
-		if paths, skipped := protoscopeNoisePathsWith(rec, live, implicitShapes, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.5", Reason: matcher.NoiseSkipOverBroad}}) {
-			t.Fatalf("%q -> %q: paths %v skipped %v; want 2.1 UNSTABLE_ORDER, 2.1.5 OVER_BROAD", rec, live, paths, skipped)
+		if paths, skipped := protoscopeNoisePathsWith(rec, live, implicitShapes, nil, false); !slices.Equal(paths, []string{"2.1.5"}) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+			t.Fatalf("%q -> %q: paths %v skipped %v; want [2.1.5], 2.1 UNSTABLE_ORDER", rec, live, paths, skipped)
 		}
 	}
 	// A message only one side holds there is that field removed, not each
@@ -496,5 +507,47 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 	}
 	if paths, skipped := ProtoscopeNoisePaths("1: 1\n8: {\n  1: 100\n}", "1: 1\n8: {\n  1: 200\n}", true); !slices.Equal(paths, []string{"8.1"}) || len(skipped) != 0 {
 		t.Fatalf("ignoring order, a single message: paths %v skipped %v; want [8.1]", paths, skipped)
+	}
+	// Inside an occurrence whose elements no pairing tells apart (2.1 of
+	// the first room, sharing nothing but a constant field), beside one
+	// that pairs by field 4: a field that held there (the same values, or
+	// absent where its default was written, implicit presence) bounds
+	// nothing, and its drift in the paired occurrence is learned; one that
+	// is a message there would have its path silence that message whole
+	// (OVER_BROAD). The unpairable list is refused either way.
+	unpairable := func(inner string, fields ...string) string {
+		return "2: {\n  5: 1\n  1: {\n" + inner + "    6: {\"" + fields[0] + "\"}\n  }\n  1: {\n" + inner + "    6: {\"" + fields[1] + "\"}\n  }\n}\n"
+	}
+	paired := func(f, v1, v2 string) string {
+		return "2: {\n  5: 2\n  1: {\n    4: 1\n    " + f + ": " + v1 + "\n  }\n  1: {\n    4: 2\n    " + f + ": " + v2 + "\n  }\n}"
+	}
+	ambiguous := matcher.NoiseSkip{Path: "2.1", Reason: matcher.NoiseSkipOrderAmbiguous}
+	if paths, skipped := ProtoscopeNoisePaths(unpairable("    3: {9: 1}\n", "x", "y")+paired("3", "{\"s1\"}", "{\"s2\"}"), unpairable("    3: {9: 1}\n", "p", "q")+paired("3", "{\"t1\"}", "{\"s2\"}"), true); len(paths) != 0 ||
+		!slices.Equal(skipped, []matcher.NoiseSkip{ambiguous, {Path: "2.1.3", Reason: matcher.NoiseSkipOverBroad}}) {
+		t.Fatalf("a message in an unpairable occurrence, drifted as a value in a paired one: paths %v skipped %v; want 2.1 ORDER_AMBIGUOUS, 2.1.3 OVER_BROAD", paths, skipped)
+	}
+	if paths, skipped := ProtoscopeNoisePaths(unpairable("    3: {\"z\"}\n", "x", "y")+paired("3", "{\"s1\"}", "{\"s2\"}"), unpairable("    3: {\"z\"}\n", "p", "q")+paired("3", "{\"t1\"}", "{\"s2\"}"), true); !slices.Equal(paths, []string{"2.1.3"}) ||
+		!slices.Equal(skipped, []matcher.NoiseSkip{ambiguous}) {
+		t.Fatalf("a value held in an unpairable occurrence, drifted in a paired one: paths %v skipped %v; want [2.1.3], 2.1 ORDER_AMBIGUOUS", paths, skipped)
+	}
+	// A message in one element of an unpairable occurrence, bytes that
+	// differ in the other: a path would still silence the message whole.
+	mixedRec := "2: {\n  5: 1\n  1: {\n    3: {9: 1}\n    6: {\"x\"}\n  }\n  1: {\n    3: {\"a\"}\n    6: {\"y\"}\n  }\n}\n"
+	mixedLive := "2: {\n  5: 1\n  1: {\n    3: {9: 1}\n    6: {\"p\"}\n  }\n  1: {\n    3: {\"b\"}\n    6: {\"q\"}\n  }\n}\n"
+	if paths, skipped := ProtoscopeNoisePaths(mixedRec+paired("3", "{\"s1\"}", "{\"s2\"}"), mixedLive+paired("3", "{\"t1\"}", "{\"s2\"}"), true); len(paths) != 0 ||
+		!slices.Equal(skipped, []matcher.NoiseSkip{ambiguous, {Path: "2.1.3", Reason: matcher.NoiseSkipOverBroad}}) {
+		t.Fatalf("a message beside bytes that differ in an unpairable occurrence: paths %v skipped %v; want 2.1 ORDER_AMBIGUOUS, 2.1.3 OVER_BROAD", paths, skipped)
+	}
+	// The message only on the live side there: the same.
+	liveRec := "2: {\n  5: 1\n  1: {\n    3: {}\n    6: {\"x\"}\n  }\n  1: {\n    3: {}\n    6: {\"y\"}\n  }\n}\n"
+	liveLive := "2: {\n  5: 1\n  1: {\n    3: {9: 1}\n    6: {\"p\"}\n  }\n  1: {\n    3: {}\n    6: {\"q\"}\n  }\n}\n"
+	if paths, skipped := ProtoscopeNoisePaths(liveRec+paired("3", "{\"s1\"}", "{\"s2\"}"), liveLive+paired("3", "{\"t1\"}", "{\"s2\"}"), true); len(paths) != 0 ||
+		!slices.Contains(skipped, matcher.NoiseSkip{Path: "2.1.3", Reason: matcher.NoiseSkipOverBroad}) || !slices.Contains(skipped, ambiguous) {
+		t.Fatalf("a message on the live side of an unpairable occurrence: paths %v skipped %v; want 2.1 ORDER_AMBIGUOUS, 2.1.3 OVER_BROAD", paths, skipped)
+	}
+	implicit := map[string]models.GrpcFieldShape{"2.1.7": {Kind: models.GrpcFieldScalar, ImplicitPresence: true}}
+	if paths, skipped := protoscopeNoisePathsWith(unpairable("    7: 0\n", "x", "y")+paired("7", "3", "4"), unpairable("", "p", "q")+paired("7", "8", "4"), implicit, nil, true); !slices.Equal(paths, []string{"2.1.7"}) ||
+		!slices.Equal(skipped, []matcher.NoiseSkip{ambiguous}) {
+		t.Fatalf("a default written out in an unpairable occurrence, drifted in a paired one: paths %v skipped %v; want [2.1.7], 2.1 ORDER_AMBIGUOUS", paths, skipped)
 	}
 }

@@ -56,9 +56,11 @@ import (
 // cannot be expressed without collateral is refused rather than emitted.
 //
 // That check is only as good as the document it reads. Fields the walker cannot
-// address separately — array elements, and keys differing only in case or
-// containing a literal dot — are treated as one, so a candidate covering any of
-// them is refused unless every one of them drifted. Erring toward refusal is
+// address separately — keys differing only in case or containing a literal dot
+// — are treated as one, so a candidate covering any of them is refused unless
+// every one of them drifted. Array elements alias too, by design: a field of a
+// list's items that drifted in any paired item is learned for every item (see
+// BodyNoiseFromJSONDiff). Erring toward refusal is
 // deliberate: a refused case stays red with a reason, an over-broad entry goes
 // green while quietly asserting less.
 
@@ -179,17 +181,18 @@ type NoiseSkip struct {
 // key as it is with order ignored, a path that then excuses any order of it
 // too.
 //
-// Either way, a field of a list's structured items that drifted in some
-// items and held in others is refused as NoiseSkipOverBroad: its index-free
-// path would excuse it in every item, the ones that held too, so an item
-// renamed or replaced would pass from then on. An array of scalars in the
-// items is such a field as a whole: one that held whole in an item bounds
-// the path, while an element of it that held beside one that drifted does
-// not (its elements pair by nothing but their values, so it matched by
-// chance), as an array of scalars outside a list is learned whatever its
-// elements held. Only a field that drifted in every item it holds is learned, as the gRPC learner learns a field only
-// when no occurrence of it held. (Before keploy/enterprise#4091 the JSON
-// learner learned such a field from a drift in any one item.)
+// Either way, a field of a list's items that drifted in any paired item is
+// learned by its index-free path, though it held in the others: the path
+// excuses it in every item, as a top-level field that drifted once is
+// learned. A replay whose every call was answered runs the recorded build,
+// so a value that differs is the app's own non-determinism, in one item or
+// in all of them. With order ignored, an item replaced by one sharing
+// nothing with it pairs with none (NoiseSkipOrderAmbiguous, above), and a
+// pairing must still stand once the paths are known (below). With order
+// kept and no reorder, items are compared by position, as the matcher
+// compares them: an item replaced in place is its fields drifting there,
+// and is learned so. The gRPC learner learns a field of a repeated field's
+// messages the same way.
 //
 // Either way, a pairing must still stand once the paths are known: a pair
 // that would then share nothing compared (only values the paths excuse, or
@@ -273,17 +276,13 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 		// and a per-id one outranks the id-key spelling in the matcher, so the
 		// collapsed entry would resolve nothing there; the per-id candidate is
 		// what lets the caller name the pattern that is too narrow.
-		if g.collapsed != "" && !w.anyAddressed(g.members) && !slices.ContainsFunc(g.members, func(p string) bool { return w.steadyInList[p] || w.unpairedInList[p] }) {
+		if g.collapsed != "" && !w.anyAddressed(g.members) && !slices.ContainsFunc(g.members, func(p string) bool { return w.unpairedInList[p] }) {
 			if _, ok := cov.coversOnly(g.collapsed, w.drifted, w.alreadySilenced); ok {
 				paths = append(paths, g.collapsed)
 				continue
 			}
 		}
 		for _, p := range g.members {
-			if w.steadyInList[p] {
-				w.skip(p, NoiseSkipOverBroad)
-				continue
-			}
 			if w.unpairedInList[p] {
 				w.skip(p, NoiseSkipOrderAmbiguous)
 				continue
@@ -355,13 +354,6 @@ type noiseCandidateWalk struct {
 	// traversal key "a.b.c" with {"a":{"b":{"c":…}}}). Array elements DO alias, by
 	// design — the walker cannot address them separately either.
 	drifted map[string]bool
-	// inList counts the arrays of structured elements the walk is inside;
-	// steadyInList holds the keys of the leaves found equal inside one: a
-	// field of a list's items that drifted in some items and held in others,
-	// which a path would excuse in every item (NoiseSkipOverBroad), as the
-	// gRPC learner refuses a field steady in one occurrence.
-	inList       int
-	steadyInList map[string]bool
 	// unpairedInList holds the keys of the leaves inside an array whose
 	// elements no pairing tells apart (tallyUnpaired) that differ there: a
 	// path for one would excuse it where which element became which, and
@@ -542,12 +534,6 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 			w.skip(key, NoiseSkipArrayLength)
 			return
 		}
-		// An array of scalars inside a list's items that held whole (in any
-		// order, order ignored) is a field of the items that held, before
-		// anything below leaves an array that holds as it stands.
-		if w.inList > 0 && allJSONScalars(e) && allJSONScalars(a) && (w.ignoreOrdering && sameElementMultiset(e, a) || scalarArraysEqual(e, a)) {
-			w.markSteady(key)
-		}
 		// A pattern on an array of SCALARS is unambiguous — the matcher applies it
 		// per element and keeps comparing them — so only a heterogeneous or nested
 		// array relaxes its values wholesale. Raising the flag unconditionally
@@ -571,8 +557,6 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 		// leave an ordinary volatile list red forever.
 		if w.ignoreOrdering && len(e) > 1 && !(allJSONScalars(e) && allJSONScalars(a)) {
 			if sameElementMultiset(e, a) {
-				// Every element held, in some place: what they hold held.
-				w.markHeld(key, e, e)
 				return
 			}
 			pairing, ok := PairElements(key, e, a, w.excusedInArray(ancestorNoisy))
@@ -605,7 +589,6 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 		// no pairing tells apart are left asserted under the order's refusal.
 		if w.orderRule && len(e) > 1 {
 			if w.arrayMatchesAsIs(key, e, a, ancestorNoisy) {
-				w.markHeld(key, e, a)
 				return
 			}
 			scalars := allJSONScalars(e) && allJSONScalars(a)
@@ -625,44 +608,19 @@ func (w *noiseCandidateWalk) walk(key, id string, exp, act interface{}, ambiguou
 		// The walker recurses into elements with the key UNCHANGED, so every
 		// element contributes to the same path. This is precisely what makes an
 		// index-free path the only spelling that can ever match.
-		// The leaves of structured elements are fields of the list's items:
-		// one held in an item counts against a path for it (steadyInList).
-		// An array of scalars is named by its key however its elements
-		// changed, and is no such field.
 		//
-		// So inside a list's items an array of scalars counts as one leaf:
-		// held when all of it held (in any order, order ignored), and an
-		// element of it that matches its recorded value beside one that
-		// drifted is no field that held, its elements having nothing to
-		// pair them by but their values (a bool, a sampled value matches by
-		// chance), as at the top level and as the gRPC learner reads a
-		// repeated scalar field.
-		if allJSONScalars(e) && allJSONScalars(a) {
-			// Order ignored, the same values in another order are no
-			// difference (the matcher compares them in any order): nothing
-			// drifted at the positions they moved to.
-			if w.ignoreOrdering && sameElementMultiset(e, a) {
-				return
-			}
-			outer := w.inList
-			w.inList = 0
-			for i := range e {
-				w.walk(key, id, e[i], a[i], ambiguous, ancestorNoisy)
-			}
-			w.inList = outer
+		// Order ignored, an array of scalars holding the same values in
+		// another order is no difference (the matcher compares them in any
+		// order): nothing drifted at the positions they moved to.
+		if w.ignoreOrdering && allJSONScalars(e) && allJSONScalars(a) && sameElementMultiset(e, a) {
 			return
 		}
-		w.inList++
 		for i := range e {
 			w.walk(key, id, e[i], a[i], ambiguous, ancestorNoisy)
 		}
-		w.inList--
 
 	default:
 		if equalJSONNumbers(exp, act) || reflect.DeepEqual(exp, act) {
-			if w.inList > 0 {
-				w.markSteady(key)
-			}
 			return
 		}
 		// What the walker can be told to ignore, and nothing more.
@@ -724,60 +682,12 @@ type pairedArray struct {
 	reordered bool
 }
 
-// markHeld records, inside a list's items (inList), the leaves of an array
-// left unwalked because it holds as it stands (e, a: each side; a held array
-// passes the same side twice): each leaf equal on both sides at its place is
-// a field of the items that held (steadyInList), as the walk would have
-// recorded it, and an array of scalars that held whole is one such leaf.
-func (w *noiseCandidateWalk) markHeld(key string, e, a interface{}) {
-	if w.inList == 0 {
-		return
-	}
-	switch t := e.(type) {
-	case map[string]interface{}:
-		o, ok := a.(map[string]interface{})
-		if !ok {
-			return
-		}
-		for k, c := range t {
-			if oc, there := o[k]; there {
-				w.markHeld(childNoisePath(key, k), c, oc)
-			}
-		}
-	case []interface{}:
-		o, ok := a.([]interface{})
-		if !ok || len(o) != len(t) {
-			return
-		}
-		if allJSONScalars(t) && allJSONScalars(o) {
-			if scalarArraysEqual(t, o) || w.ignoreOrdering && sameElementMultiset(t, o) {
-				w.markSteady(key)
-			}
-			return
-		}
-		for i := range t {
-			w.markHeld(key, t[i], o[i])
-		}
-	default:
-		if equalJSONNumbers(e, a) || reflect.DeepEqual(e, a) {
-			w.markSteady(key)
-		}
-	}
-}
-
-func (w *noiseCandidateWalk) markSteady(key string) {
-	if w.steadyInList == nil {
-		w.steadyInList = map[string]bool{}
-	}
-	w.steadyInList[key] = true
-}
-
 // tallyUnpaired judges the leaves of an array whose elements no pairing
 // tells apart (refused at key), which the walk leaves unwalked, as the gRPC
 // learner judges an unpaired occurrence (insideReorderedTally): each leaf's
-// values on both sides, compared as the multisets they are. One holding the
-// same values on both sides held there (steadyInList); one that differs
-// there, or that only a side holds, is unpairedInList.
+// values on both sides, compared as the multisets they are. One that differs
+// there, or that only a side holds, is unpairedInList; one holding the same
+// values on both sides bounds nothing.
 func (w *noiseCandidateWalk) tallyUnpaired(key string, e, a []interface{}) {
 	exp, act := map[string][]string{}, map[string][]string{}
 	for _, v := range e {
@@ -788,7 +698,6 @@ func (w *noiseCandidateWalk) tallyUnpaired(key string, e, a []interface{}) {
 	}
 	for k, ev := range exp {
 		if av, ok := act[k]; ok && slices.Equal(sortedCopy(ev), sortedCopy(av)) {
-			w.markSteady(k)
 			continue
 		}
 		w.markUnpaired(k)
@@ -835,25 +744,12 @@ func sortedCopy(v []string) []string {
 	return c
 }
 
-// scalarArraysEqual reports whether two arrays of scalars hold the same
-// values in the same order.
-func scalarArraysEqual(e, a []interface{}) bool {
-	for i := range e {
-		if !equalJSONNumbers(e[i], a[i]) && !reflect.DeepEqual(e[i], a[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 // walkPairs walks each pair of a paired array (pairing[i]: the live index
 // paired with recorded i), and keeps the array for pairingsStand.
 func (w *noiseCandidateWalk) walkPairs(key, id string, e, a []interface{}, pairing []int, ambiguous, ancestorNoisy, reordered bool) {
-	w.inList++
 	for i := range e {
 		w.walk(key, id, e[i], a[pairing[i]], ambiguous, ancestorNoisy)
 	}
-	w.inList--
 	w.paired = append(w.paired, pairedArray{key: key, e: e, a: a, pairing: pairing, ancestorNoisy: ancestorNoisy, reordered: reordered})
 }
 

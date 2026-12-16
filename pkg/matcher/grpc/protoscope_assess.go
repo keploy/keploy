@@ -548,8 +548,11 @@ type protoscopeDiff struct {
 	// groups) on either side, by noise path: compared ignoring order, which
 	// element drifted is unknowable.
 	repeatedMessages map[string]bool
-	// steady: a path some occurrence of which did not drift.
-	steady map[string]bool
+	// namesMessage: a path some occurrence of which is a message (or a
+	// group), whose fields are judged themselves: a path naming it would
+	// silence them all, so it is not learned (NoiseSkipOverBroad), even
+	// where another occurrence of the field drifted as a value.
+	namesMessage map[string]bool
 	// expVals, actVals: by noise path, the values of the occurrences that
 	// drifted, each side's, in the same order.
 	expVals, actVals map[string][]string
@@ -601,7 +604,7 @@ func protoscopeFieldsOfBoth(expected, actual string, shapes map[string]models.Gr
 func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape) protoscopeDiff {
 	d := protoscopeDiff{
 		added: map[string]bool{}, removed: map[string]bool{}, typeChanges: map[string]bool{}, valueChanges: map[string]bool{},
-		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, steady: map[string]bool{},
+		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, namesMessage: map[string]bool{},
 		expVals: map[string][]string{}, actVals: map[string][]string{},
 		packedExp: map[string][]string{}, packedAct: map[string][]string{},
 	}
@@ -620,7 +623,6 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 		switch {
 		case shapes[np].ImplicitPresence && !repeated && holdsDefault(own[p]):
 			// A proto3 default written out: the same value as none.
-			d.steady[np] = true
 		case shapes[np].ImplicitPresence && !repeated:
 			d.valueChanges[np] = true
 		case repeated && !sameWireShape(own[p], first):
@@ -647,22 +649,6 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 			}
 		}
 	}
-	// A scalar element that held beside one of the same list that drifted
-	// is no field that held: a list of scalars is named by one path, its
-	// elements having nothing to pair them by but their values, so one that
-	// matches its recorded value does so by chance (a bool, a sampled
-	// value), as a JSON array of scalars is learned whatever its elements
-	// held (matcher.BodyNoiseFromJSONDiff). Such an element is steady only
-	// in a list none of whose elements drifted: a list that held whole, in
-	// one message of a repeated field, bounds a path as any field does.
-	// heldIn: by noise path, the lists (an occurrence's path less its
-	// index) a scalar element held in; driftedIn: the lists an element
-	// drifted in.
-	heldIn := map[string][]string{}
-	driftedIn := map[string]bool{}
-	held := func(p, np string) {
-		heldIn[np] = append(heldIn[np], p[:strings.LastIndex(p, "#")])
-	}
 	for p, e := range exp {
 		a, found := act[p]
 		np := fieldNoisePath(p)
@@ -675,54 +661,44 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 			// A value its noise pattern allows on one side, one it does not
 			// (or a message) on the other: a changed value.
 			d.valueChanges[np] = true
-			driftedIn[p[:strings.LastIndex(p, "#")]] = true
 			d.expVals[np] = append(d.expVals[np], e.value)
 			d.actVals[np] = append(d.actVals[np], a.value)
-		case e.kind == kindMessage || e.kind == kindGroup:
-			// A message is its fields, judged themselves; a path naming it
-			// would silence them all, so it counts as one that did not
-			// drift (another occurrence of its field may be a string).
-			d.steady[np] = true
+		case e.kind == kindMessage || e.kind == kindGroup || a.kind == kindMessage || a.kind == kindGroup:
+			// A message, on either side, is its fields, judged themselves; a
+			// path naming it would silence them all (another occurrence of
+			// its field may be a string).
+			d.namesMessage[np] = true
 		case e.kind == kindVarint && a.kind == kindVarint && varintText(e.value) == varintText(a.value):
 			// The same varint written in more bytes than it needs.
-			held(p, np)
 		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Bool && varintZero(e.value) == varintZero(a.value):
 			// A bool written as another varint of the same truth: the same
 			// value (the schema says so).
-			held(p, np)
 		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Varint32 && sameLow32(e.value, a.value):
 			// A 32-bit field (an int32 written as ten bytes, say) whose
 			// varints differ only above the 32 bits it is read from.
-			held(p, np)
 		case e.value != a.value && lenBytes(e) && lenBytes(a) && samePackedVarints(e.value, a.value, shapes[np]):
 			// A packed list of varints, each element the same value as its
 			// field reads it (a bool's truth, a 32-bit field's low bits)
 			// however it is written.
-			held(p, np)
 		case e.value != a.value && lenBytes(e) && lenBytes(a) && packedCount(e.value, shapes[np]) != packedCount(a.value, shapes[np]):
 			// A packed list (the schema says a repeated scalar) holding
 			// more or fewer elements, or one that does not read as one.
 			d.countChanges[np] = true
 		case e.value != a.value:
 			d.valueChanges[np] = true
-			driftedIn[p[:strings.LastIndex(p, "#")]] = true
 			d.expVals[np] = append(d.expVals[np], e.value)
 			d.actVals[np] = append(d.actVals[np], a.value)
 			if lenBytes(e) && lenBytes(a) {
 				d.packedExp[np] = append(d.packedExp[np], e.value)
 				d.packedAct[np] = append(d.packedAct[np], a.value)
 			}
-		case e.kind == kindNoise:
-			// A value its pattern allowed on both sides: a path would
-			// overrule the pattern there, whatever the list's others did.
-			d.steady[np] = true
 		default:
-			held(p, np)
-		}
-	}
-	for np, lists := range heldIn {
-		if slices.ContainsFunc(lists, func(list string) bool { return !driftedIn[list] }) {
-			d.steady[np] = true
+			// The same value on both sides (a value its pattern allowed on
+			// both, too): it held, and bounds no path learned where another
+			// occurrence of its field drifted, as a field of a JSON list's
+			// items that held in some items (matcher.BodyNoiseFromJSONDiff).
+			// A path that would overrule a pattern is the caller's to refuse
+			// (NoiseFieldPaths: PATTERN_TOO_NARROW).
 		}
 	}
 	for p := range act {
@@ -904,9 +880,15 @@ func renamedPath(p string, renames map[string]string) string {
 // occurrences (by occurrence path, "2#0.1"): some prefix of p ending just
 // before a "#" names one: one lookup per "#" in p.
 func insideOccurrence[V any](p string, occurrences map[string]V) bool {
+	return occurrenceOf(p, occurrences) != ""
+}
+
+// occurrenceOf is the outermost of occurrences (by path) that p lies
+// inside, "" for none.
+func occurrenceOf[V any](p string, occurrences map[string]V) string {
 	for i := strings.IndexByte(p, '#'); i >= 0; {
 		if _, ok := occurrences[p[:i]]; ok {
-			return true
+			return p[:i]
 		}
 		j := strings.IndexByte(p[i+1:], '#')
 		if j < 0 {
@@ -914,7 +896,7 @@ func insideOccurrence[V any](p string, occurrences map[string]V) bool {
 		}
 		i += 1 + j
 	}
-	return false
+	return ""
 }
 
 // elementLeaves is the leaf set of the element at path p (one of a list's

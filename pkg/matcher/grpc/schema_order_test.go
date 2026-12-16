@@ -155,9 +155,9 @@ func TestNoiseFieldPaths_PureReorder(t *testing.T) {
 // ignored (positions no evidence, the matcher having compared a sorted
 // copy) no pairing tells which became which, and nothing inside is learned.
 // Weak pairs, each on one value the learned noise would excuse, are never
-// learned: the value held in one pair bounds the path (OVER_BROAD), and
-// pairsStandOnWhatStaysCompared takes back any path that would leave a
-// pairing standing on nothing compared.
+// learned: pairsStandOnWhatStaysCompared takes back any path that would
+// leave a pairing standing on nothing compared, and refuses the list
+// (ORDER_AMBIGUOUS).
 func TestProtoscopeNoisePaths_PairsMustStand(t *testing.T) {
 	room := func(name, number string) string { return "2: {\n  1: {\"" + name + "\"}\n  2: " + number + "\n}\n" }
 	rec := room("r1", "1") + room("r2", "2")
@@ -169,12 +169,14 @@ func TestProtoscopeNoisePaths_PairsMustStand(t *testing.T) {
 	}{
 		{"every room replaced in place, order ignored", room("r3", "3") + room("r4", "4"), true,
 			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}}},
-		// Weak pairs: each field drifted in one pair and held in the other,
-		// so neither path may be learned (OVER_BROAD).
+		// Weak pairs: each field drifted in one pair and held in the
+		// other. Learned, 2.1 and 2.2 would excuse the very values that
+		// paired the rooms (r1's name, r2's number), so a room replaced
+		// would pass: taken back, the list refused.
 		{"weak pairs, order kept", room("r9", "2") + room("r1", "8"), false,
-			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1", Reason: matcher.NoiseSkipOverBroad}, {Path: "2.2", Reason: matcher.NoiseSkipOverBroad}}},
+			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}, {Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"weak pairs, order ignored", room("r9", "2") + room("r1", "8"), true,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipOverBroad}, {Path: "2.2", Reason: matcher.NoiseSkipOverBroad}}},
+			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipOrderAmbiguous}}},
 	} {
 		paths, skipped := ProtoscopeNoisePaths(rec, c.act, c.ignoreOrdering)
 		if len(paths) != 0 || !slices.Equal(skipped, c.skipped) {

@@ -418,6 +418,18 @@ func TestNoiseFieldPathsLeavesAPatternItsAuthorWrote(t *testing.T) {
 	if paths, skipped, _, _ := NoiseFieldPaths(*res, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Entry != "body.5" {
 		t.Fatalf("the run's noise: paths %v skipped %+v", paths, skipped)
 	}
+	// A field of a repeated field's messages its pattern allowed in one
+	// message and not in the other: the pattern is too narrow, said with
+	// its entry (not OVER_BROAD, which no one could act on), in order or
+	// not (the messages pair by field 2).
+	for _, ignoreOrdering := range []bool{false, true} {
+		_, res = Match(grpcTestCase("4: {\n1: {\"a1\"}\n2: 1\n}\n4: {\n1: {\"a2\"}\n2: 2\n}", map[string][]string{"body.4.1": {"^a"}}), grpcActual("4: {\n1: {\"a1\"}\n2: 1\n}\n4: {\n1: {\"zz\"}\n2: 2\n}"),
+			map[string]map[string][]string{}, ignoreOrdering, zap.NewNop(), false)
+		paths, skipped, why, _ := NoiseFieldPaths(*res, ignoreOrdering)
+		if len(paths) != 0 || why != "" || len(skipped) != 1 || skipped[0].Path != "4.1" || skipped[0].Reason != matcher.NoiseSkipPatternTooNarrow || skipped[0].Entry != "body.4.1" {
+			t.Fatalf("ignoreOrdering=%v, a pattern too narrow in one message of a list: paths %v skipped %+v why %q; want 4.1 PATTERN_TOO_NARROW by body.4.1", ignoreOrdering, paths, skipped, why)
+		}
+	}
 }
 
 // What a refusal shows of a field: every element of a repeated one once, a
@@ -458,8 +470,9 @@ func TestFieldValuesAt(t *testing.T) {
 // Order ignored, a repeated scalar the matcher read as one list (its
 // elements one per line) is learned as a list is: a list of another length
 // is refused, not excused whole, with or without the schema's shapes; and
-// a field left as written for a noise mark is not excused whole (the path
-// would cover the marked value, steady on both sides).
+// a field left as written for a noise mark is not excused whole: the path
+// would cover the value its pattern allowed too, so the pattern is said to
+// be too narrow, by its entry.
 func TestNoiseFieldPathsOfAListComparedIgnoringOrder(t *testing.T) {
 	packed := WithPackedFieldSet(map[string]models.GrpcFieldShape{"3": {Kind: models.GrpcFieldScalar, Repeated: true}})
 	for _, withShapes := range []bool{false, true} {
@@ -476,7 +489,9 @@ func TestNoiseFieldPathsOfAListComparedIgnoringOrder(t *testing.T) {
 	}
 	_, res := Match(grpcTestCase("1: {\"o-1\"}\n3: 7\n3: {`0102`}", map[string][]string{"body.3": {"^7$"}}), grpcActual("1: {\"o-1\"}\n3: 7\n3: {`0201`}"), map[string]map[string][]string{}, true, zap.NewNop(), false, packed)
 	paths, skipped, _, _ := NoiseFieldPaths(*res, true)
-	if len(paths) != 0 || !slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool { return s.Path == "3" }) {
-		t.Errorf("a field left as written for its noise mark: paths %v skipped %v; want 3 refused", paths, skipped)
+	if len(paths) != 0 || !slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool {
+		return s.Path == "3" && s.Reason == matcher.NoiseSkipPatternTooNarrow && s.Entry == "body.3"
+	}) {
+		t.Errorf("a field left as written for its noise mark: paths %v skipped %+v; want 3 PATTERN_TOO_NARROW by body.3", paths, skipped)
 	}
 }
