@@ -1,8 +1,11 @@
 package models
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
 	"math/big"
+	"net/netip"
 	"reflect"
 	"testing"
 	"time"
@@ -229,9 +232,158 @@ func TestAPostgresAnswersGeometricSpecialFloatsComeBackFromYAMLByTheirColumnsTyp
 		}
 		for i, c := range cols {
 			got := back.Rows[0][i].Value
-			if reflect.TypeOf(got) != reflect.TypeOf(c.v) || !sameFloatBits(pgGeomFloats(got), pgGeomFloats(c.v)) {
+			if !sameTypes(got, c.v) || !sameFloatBits(pgGeomFloats(got), pgGeomFloats(c.v)) {
 				t.Errorf("%v: column %d (type %d) came back as %#v, want %#v", f, i, c.oid, got, c.v)
 			}
+		}
+	}
+}
+
+// sameTypes reports whether got is of want's type, and so is each element
+// of an array and each value of a map, at any depth.
+func sameTypes(got, want any) bool {
+	if reflect.TypeOf(got) != reflect.TypeOf(want) {
+		return false
+	}
+	switch w := want.(type) {
+	case []any:
+		g := got.([]any)
+		if len(g) != len(w) {
+			return false
+		}
+		for i := range w {
+			if !sameTypes(g[i], w[i]) {
+				return false
+			}
+		}
+	case map[string]any:
+		g := got.(map[string]any)
+		if len(g) != len(w) {
+			return false
+		}
+		for k := range w {
+			if !sameTypes(g[k], w[k]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// A geometric value with a -0 in the codec's array map (an array of other
+// lower bounds) and in its record map comes back from YAML as itself, read
+// by its element's or field's type: only a plain array's elements were,
+// so the mapping reached the replay, which re-encoded it with -0 as -0,
+// read back as 0.
+func TestAPostgresShapedArrayAndRecordComeBackFromYAMLByTheirTypes(t *testing.T) {
+	nz := math.Copysign(0, -1)
+	circle := pgtype.Circle{P: pgtype.Vec2{X: nz, Y: 1.5}, R: 2.5, Valid: true}
+	point := pgtype.Point{P: pgtype.Vec2{X: 1.5, Y: nz}, Valid: true}
+	cols := []struct {
+		oid uint32
+		v   any
+	}{
+		{pgtype.CircleArrayOID, map[string]any{"dims": []any{1}, "lower_bounds": []any{0}, "elements": []any{circle}}},
+		{pgtype.PointArrayOID, map[string]any{"dims": []any{2}, "lower_bounds": []any{1}, "elements": []any{point, nil}, "null_bitmap": true}},
+		{pgtype.RecordOID, map[string]any{"oids": []any{718, 600, 23}, "fields": []any{circle, point, 7}}}, // an int field reads back as yaml.v3 reads an int
+	}
+	resp := PostgresV3Response{Rows: []PostgresV3Cells{{}}}
+	for _, c := range cols {
+		resp.RowDescription = append(resp.RowDescription, PostgresV3ColumnDescriptor{Name: "c", TypeOID: c.oid})
+		resp.Rows[0] = append(resp.Rows[0], NewValueCell(c.v))
+	}
+	body, err := yaml.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back PostgresV3Response
+	if err := yaml.Unmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	for i, c := range cols {
+		got := back.Rows[0][i].Value
+		elems, key := "elements", "elements"
+		if c.oid == pgtype.RecordOID {
+			elems, key = "fields", "fields"
+		}
+		g, _ := got.(map[string]any)
+		w := c.v.(map[string]any)
+		if g == nil || !sameTypes(g[key], w[elems]) || !sameFloatBits(pgGeomFloats(g[key]), pgGeomFloats(w[elems])) {
+			t.Errorf("column %d (type %d) came back as %#v, want %#v\n%s", i, c.oid, got, c.v, body)
+		}
+	}
+}
+
+// A float8 or float4 of 1e19 an older JSON mock store wrote in all its
+// digits (as a released keploy writes it), alone, in a float8[] and as a
+// bound value, comes back as the float by its column's or parameter's
+// type: the digits read back as a uint64, which no float type encodes. An
+// xid8 of the same digits stays the uint64 it is.
+func TestAPostgresOlderJSONWholeFloatComesBackByItsColumnsType(t *testing.T) {
+	// As encoding/json wrote the statement with each value 1e19 (a
+	// released keploy's store).
+	const old = `{"sqlNormalized":"SELECT f($1, $2)","paramOids":[701,5069],` +
+		`"bindValues":[10000000000000000000,10000000000000000000],` +
+		`"response":{"rowDescription":[{"name":"a","typeOid":701},{"name":"b","typeOid":700},{"name":"c","typeOid":1022},{"name":"d","typeOid":5069}],` +
+		`"rows":[[10000000000000000000,10000000000000000000,[10000000000000000000,null],10000000000000000000]]}}`
+	var back PostgresV3QuerySpec
+	if err := json.Unmarshal([]byte(old), &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, old)
+	}
+	row := back.Response.Rows[0]
+	for i, want := range []any{float64(1e19), float64(1e19), []any{float64(1e19), nil}, uint64(1e19)} {
+		if !reflect.DeepEqual(row[i].Value, want) {
+			t.Errorf("column %d came back as %#v, want %#v\n%s", i, row[i].Value, want, old)
+		}
+	}
+	for i, want := range []any{float64(1e19), uint64(1e19)} {
+		if !reflect.DeepEqual(back.BindValues[i].Value, want) {
+			t.Errorf("bound value %d came back as %#v, want %#v\n%s", i, back.BindValues[i].Value, want, old)
+		}
+	}
+}
+
+// An inet[] and a cidr[], alone, in a record and in an array of other
+// dimensions, are written to the JSON store as their elements' texts (a
+// released keploy reads a $pgtype: array wrapper as a document, which no
+// codec encodes) and come back as inets by their column's type.
+func TestAPostgresInetArrayFromJSONComesBackByItsColumnsType(t *testing.T) {
+	p := netip.MustParsePrefix("10.0.0.1/32")
+	q := netip.MustParsePrefix("2001:db8::/32")
+	r := PostgresV3Response{
+		RowDescription: []PostgresV3ColumnDescriptor{
+			{Name: "a", TypeOID: pgtype.InetArrayOID},
+			{Name: "b", TypeOID: pgtype.CIDRArrayOID},
+			{Name: "c", TypeOID: pgtype.RecordOID},
+			{Name: "d", TypeOID: pgtype.InetArrayOID},
+		},
+		Rows: []PostgresV3Cells{{
+			NewValueCell([]any{p, nil, q}),
+			NewValueCell([]any{q}),
+			NewValueCell(map[string]any{"oids": []any{int64(pgtype.InetOID), int64(pgtype.InetArrayOID)}, "fields": []any{p, []any{q}}}),
+			NewValueCell(map[string]any{"dims": []any{int64(1)}, "lower_bounds": []any{int64(0)}, "elements": []any{p}}),
+		}},
+	}
+	body, err := json.Marshal(r)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(body, []byte("$pgtype")) {
+		t.Errorf("an inet array written in a wrapper: %s", body)
+	}
+	var back PostgresV3Response
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	want := []any{
+		[]any{p, nil, q},
+		[]any{q},
+		map[string]any{"oids": []any{int64(pgtype.InetOID), int64(pgtype.InetArrayOID)}, "fields": []any{p, []any{q}}},
+		map[string]any{"dims": []any{int64(1)}, "lower_bounds": []any{int64(0)}, "elements": []any{p}},
+	}
+	for i, w := range want {
+		if !reflect.DeepEqual(back.Rows[0][i].Value, w) {
+			t.Errorf("column %d came back as %#v, want %#v\n%s", i, back.Rows[0][i].Value, w, body)
 		}
 	}
 }

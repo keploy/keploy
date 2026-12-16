@@ -1288,6 +1288,84 @@ func TestPostgresV3Cell_YAMLReadsAnOlderGeometricNonFiniteCoordinate(t *testing.
 	}
 }
 
+// An integer past int64 (an xid8 from 2^63) reads back from mocks.yaml and
+// the JSON mock store as the uint64 it is, alone and as an array's
+// element: mocks.yaml failed the file's load, and JSON read it as a
+// float64, rounded.
+func TestPostgresV3Cell_KeepsAUint64PastInt64(t *testing.T) {
+	for _, u := range []uint64{1 << 63, math.MaxUint64, 1<<63 + 1} {
+		in := PostgresV3Cells{NewValueCell(u), NewValueCell([]any{u, nil})}
+		want := PostgresV3Cells{NewValueCell(u), NewValueCell([]any{u, nil})}
+		yb, err := yaml.Marshal(in)
+		if err != nil {
+			t.Fatalf("%d: yaml marshal: %v", u, err)
+		}
+		var back PostgresV3Cells
+		if err := yaml.Unmarshal(yb, &back); err != nil || !reflect.DeepEqual(back, want) {
+			t.Errorf("%d: mocks.yaml read back %#v, %v\n%s", u, back, err, yb)
+		}
+		jb, err := json.Marshal(in)
+		if err != nil {
+			t.Fatalf("%d: json marshal: %v", u, err)
+		}
+		back = nil
+		if err := json.Unmarshal(jb, &back); err != nil || !reflect.DeepEqual(back, want) {
+			t.Errorf("%d: JSON read back %#v, %v\n%s", u, back, err, jb)
+		}
+	}
+}
+
+// A whole float from 2^63 (1e19) and a -0, alone, as an array's element
+// and as a record's field, read back from the JSON mock store as the float
+// they are: encoding/json wrote 1e19 in all its digits, which read back as
+// a uint64 that no float8 or float4 encodes, and -0 as -0, which read back
+// as the integer 0. They are written as JSON numbers, in no $pgtype
+// wrapper, which a released keploy reads as a document.
+func TestPostgresV3Cell_JSONKeepsAWholeFloatPastInt64(t *testing.T) {
+	for _, f := range []float64{1 << 63, 1e19, 9.3e18, 1.8446744073709552e19, math.MaxFloat64, math.Copysign(0, -1)} {
+		for _, v := range []any{f, float32(f)} {
+			if g, ok := v.(float32); ok && math.IsInf(float64(g), 0) {
+				continue
+			}
+			want := v
+			if g, ok := v.(float32); ok {
+				want = float64(g)
+			}
+			in := PostgresV3Cells{
+				NewValueCell(v),
+				NewValueCell([]any{v, nil}),
+				NewValueCell(map[string]any{"oids": []any{int64(701)}, "fields": []any{v}}),
+			}
+			b, err := json.Marshal(in)
+			if err != nil {
+				t.Fatalf("%v: marshal: %v", v, err)
+			}
+			if bytes.Contains(b, []byte("$pgtype")) {
+				t.Errorf("%T %v written in a wrapper: %s", v, v, b)
+			}
+			var back PostgresV3Cells
+			if err := json.Unmarshal(b, &back); err != nil {
+				t.Fatalf("%v: unmarshal: %v\n%s", v, err, b)
+			}
+			got := []any{back[0].Value, nil, nil}
+			if a, ok := back[1].Value.([]any); ok && len(a) == 2 {
+				got[1] = a[0]
+			}
+			if m, ok := back[2].Value.(map[string]any); ok {
+				if fs, ok := m["fields"].([]any); ok && len(fs) == 1 {
+					got[2] = fs[0]
+				}
+			}
+			for i, g := range got {
+				gf, ok := g.(float64)
+				if !ok || math.Float64bits(gf) != math.Float64bits(want.(float64)) {
+					t.Errorf("%T %v (cell %d) came back as %#v\n%s", v, v, i, g, b)
+				}
+			}
+		}
+	}
+}
+
 // A !pg/timestamp scalar that is no time fails the mock's load, alone, in
 // an array and as a range's bound: only keploy writes the tag, so it is a
 // corrupt mock, which loaded as the scalar's text.

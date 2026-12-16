@@ -1079,9 +1079,16 @@ func (c *PostgresV3Cell) UnmarshalYAML(node *yaml.Node) error {
 			c.Value = b
 			return nil
 		case "!!int":
+			// An integer past int64 (an xid8 from 2^63) is a uint64, as
+			// yaml.v3's generic decode reads one in an array.
 			var n int64
 			if err := node.Decode(&n); err != nil {
-				return err
+				var u uint64
+				if uerr := node.Decode(&u); uerr != nil {
+					return err
+				}
+				c.Value = u
+				return nil
 			}
 			c.Value = n
 			return nil
