@@ -98,9 +98,19 @@ func TestFileWithoutPIINotesIsUnchanged(t *testing.T) {
 			t.Fatal(err)
 		}
 		files = append(files, string(b))
+		jdoc, err := EncodeTestcaseJSON(tc, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, err = json.Marshal(jdoc); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, string(b))
 	}
-	if files[0] != files[1] || strings.Contains(files[1], "keploy_pii") {
-		t.Errorf("file changed:\n%s", files[1])
+	for i, format := range []string{"yaml", "json"} {
+		if files[i] != files[i+2] || strings.Contains(files[i+2], "keploy_pii") {
+			t.Errorf("%s file changed:\n%s", format, files[i+2])
+		}
 	}
 	for format, got := range viaFile(t, marked) {
 		if got.Anchors != nil {
@@ -109,10 +119,37 @@ func TestFileWithoutPIINotesIsUnchanged(t *testing.T) {
 	}
 }
 
-func TestUnreadablePIINoteDoesNotFailTheTestCase(t *testing.T) {
+// A case masking emptied says so in its file; nothing else of the stamp does.
+func TestEmptiedCaseKeepsItsNote(t *testing.T) {
+	want := map[string][]string{"keploy_pii_masked": {"blanked"}}
+	for kind, tc := range map[string]models.TestCase{"http": httpTestCase(), "grpc": grpcTestCase()} {
+		tc.Anchors = want
+		for format, got := range viaFile(t, tc) {
+			if !reflect.DeepEqual(got.Anchors, want) {
+				t.Errorf("%s %s: anchors = %v, want %v", kind, format, got.Anchors, want)
+			}
+		}
+	}
+}
+
+// A field's name is written as it reads.
+func TestPIINoteIsNotHTMLEscaped(t *testing.T) {
+	md := specMetadata(models.TestCase{Anchors: map[string][]string{"keploy_pii_fields": {"email: request.body.<a&b>"}}})
+	if got, want := md["keploy_pii_fields"], `["email: request.body.<a&b>"]`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// A note edited by hand into something else neither fails the case nor is lost
+// when the case is written again.
+func TestUnreadablePIINoteIsKeptAsText(t *testing.T) {
 	var tc models.TestCase
 	readSpecMetadata(&tc, map[string]string{"description": "d", "keploy_pii_fields": "email: x", "keploy_pii_unmasked": `["jwt-claim"]`})
-	if want := map[string][]string{"keploy_pii_unmasked": {"jwt-claim"}}; !reflect.DeepEqual(tc.Anchors, want) || tc.Description != "d" {
+	want := map[string][]string{"keploy_pii_fields": {"email: x"}, "keploy_pii_unmasked": {"jwt-claim"}}
+	if !reflect.DeepEqual(tc.Anchors, want) || tc.Description != "d" {
 		t.Errorf("got %v, %q", tc.Anchors, tc.Description)
+	}
+	if got := specMetadata(tc)["keploy_pii_fields"]; got != `["email: x"]` {
+		t.Errorf("written again as %s", got)
 	}
 }

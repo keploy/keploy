@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -141,6 +142,14 @@ func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *z
 // never verify against the file.
 var piiNotes = []string{"keploy_pii_fields", "keploy_pii_unmasked"}
 
+// piiMaskedAnchor holds the masking stamp or, on a case masking emptied because
+// it could not be sure of it, piiBlanked. That one is a note as well: without
+// it nothing says why the case is empty.
+const (
+	piiMaskedAnchor = "keploy_pii_masked"
+	piiBlanked      = "blanked"
+)
+
 // specMetadata builds the spec-level Metadata map carrying the fields that
 // persist through the spec rather than the doc: the user-facing description
 // and the PII masking notes. Returns nil when there is nothing to carry, so
@@ -163,26 +172,45 @@ func specMetadata(tc models.TestCase) map[string]string {
 		}
 		// JSON, not a separated list: a note names a field, and a field's
 		// name can hold any separator.
-		if b, err := json.Marshal(tc.Anchors[k]); err == nil {
-			set(k, string(b))
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // a person reads it in the file
+		if err := enc.Encode(tc.Anchors[k]); err == nil {
+			set(k, strings.TrimSuffix(b.String(), "\n"))
 		}
+	}
+	if slices.Equal(tc.Anchors[piiMaskedAnchor], []string{piiBlanked}) {
+		set(piiMaskedAnchor, piiBlanked)
 	}
 	return md
 }
 
 // readSpecMetadata puts back on tc what specMetadata carried. A note that does
-// not parse is left out: it only informs, so it must not fail the test case.
+// not parse (edited by hand) is kept as the text it is: it only informs, so it
+// must not fail the test case, and dropped, it was gone from the file the next
+// time the case was written.
 func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 	tc.Description = md["description"]
-	for _, k := range piiNotes {
-		var list []string
-		if md[k] == "" || json.Unmarshal([]byte(md[k]), &list) != nil || len(list) == 0 {
-			continue
-		}
+	set := func(k string, v []string) {
 		if tc.Anchors == nil {
 			tc.Anchors = map[string][]string{}
 		}
-		tc.Anchors[k] = list
+		tc.Anchors[k] = v
+	}
+	for _, k := range piiNotes {
+		var list []string
+		if md[k] == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(md[k]), &list); err != nil {
+			list = []string{md[k]}
+		}
+		if len(list) > 0 {
+			set(k, list)
+		}
+	}
+	if md[piiMaskedAnchor] == piiBlanked {
+		set(piiMaskedAnchor, []string{piiBlanked})
 	}
 }
 
