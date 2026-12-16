@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"sync/atomic"
@@ -364,4 +365,203 @@ func TestDialTLSRedialsWhenTheIdlePredialWasJustClosed(t *testing.T) {
 		t.Fatal("the redialled connection has no connseq.Upstream under its TLS")
 	}
 	waitCount(t, &accepted, 2)
+}
+
+func TestAdoptPendingReusesAliasedConnAndPropagatesError(t *testing.T) {
+	t.Run("reuses_via_alias", func(t *testing.T) {
+		addr, accepts := countingListener(t)
+		done := make(chan struct{})
+		release := make(chan struct{})
+		var got net.Conn
+		var dialErr error
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			defer close(done)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				dialErr = ctx.Err()
+				return
+			}
+			got, dialErr = DialUpstream(ctx, nil, "tcp", addr)
+		}()
+
+		pre := AdoptPending(addr, done, func() (net.Conn, error) { return got, dialErr }, cancel)
+		pre.Alias("api.example.test:443")
+
+		takenCh := make(chan net.Conn, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			c, err := DialRaw(context.Background(), nil, "tcp", "api.example.test:443", pre)
+			takenCh <- c
+			errCh <- err
+		}()
+		close(release)
+		c := <-takenCh
+		if err := <-errCh; err != nil {
+			t.Fatalf("DialRaw: %v", err)
+		}
+		if c != got {
+			t.Fatalf("DialRaw returned %v, want adopted conn %v", c, got)
+		}
+		_ = c.Close()
+		waitCount(t, accepts, 1)
+	})
+
+	t.Run("propagates_dial_error_without_redial", func(t *testing.T) {
+		addr, accepts := countingListener(t)
+		done := make(chan struct{})
+		wantErr := net.ErrClosed
+		close(done)
+		pre := AdoptPending(addr, done, func() (net.Conn, error) { return nil, wantErr }, func() {})
+		c, err := DialRaw(context.Background(), nil, "tcp", addr, pre)
+		if err != wantErr || c != nil {
+			t.Fatalf("DialRaw = (%v, %v), want (nil, %v)", c, err, wantErr)
+		}
+		if accepts.Load() != 0 {
+			t.Fatalf("destination saw %d accepts after pending dial error, want 0", accepts.Load())
+		}
+	})
+
+	t.Run("caller_cancel_and_close_if_unused", func(t *testing.T) {
+		done := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		var got net.Conn
+		var dialErr error
+		go func() {
+			defer close(done)
+			<-ctx.Done()
+			dialErr = ctx.Err()
+		}()
+		pre := AdoptPending("127.0.0.1:443", done, func() (net.Conn, error) { return got, dialErr }, cancel)
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer dialCancel()
+		if c, err := DialRaw(dialCtx, nil, "tcp", "127.0.0.1:443", pre); err == nil || c != nil {
+			t.Fatalf("DialRaw = (%v, %v), want context deadline error", c, err)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("pending dial was not cancelled on caller timeout")
+		}
+
+		// CloseIfUnused on an unused pending dial cancels it and closes a completed socket.
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		done2 := make(chan struct{})
+		close(done2)
+		pre2 := AdoptPending("127.0.0.1:443", done2, func() (net.Conn, error) { return c1, nil }, func() {})
+		pre2.CloseIfUnused()
+		buf := make([]byte, 1)
+		if _, err := c2.Read(buf); err == nil {
+			t.Fatal("CloseIfUnused did not close completed pending conn")
+		}
+	})
+
+	t.Run("dialer_timeout_and_deadline_bounds_pending_take", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			d    func() *net.Dialer
+		}{
+			{"timeout", func() *net.Dialer { return &net.Dialer{Timeout: 150 * time.Millisecond} }},
+			{"deadline", func() *net.Dialer { return &net.Dialer{Deadline: time.Now().Add(150 * time.Millisecond)} }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				done := make(chan struct{})
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cancelled := make(chan struct{})
+				go func() {
+					defer close(done)
+					<-ctx.Done()
+					close(cancelled)
+				}()
+				pre := AdoptPending("127.0.0.1:1", done, func() (net.Conn, error) { return nil, ctx.Err() }, cancel)
+				res := make(chan error, 1)
+				go func() {
+					c, err := DialRaw(context.Background(), tc.d(), "tcp", "127.0.0.1:1", pre)
+					if c != nil {
+						_ = c.Close()
+						err = errors.New("unexpectedly returned a connection")
+					}
+					res <- err
+				}()
+				select {
+				case err := <-res:
+					if err == nil {
+						t.Fatal("DialRaw returned nil error despite dialer bound expiring")
+					}
+				case <-time.After(5 * time.Second):
+					cancel()
+					t.Fatal("DialRaw waited past net.Dialer bound for a pending pre-dial")
+				}
+				select {
+				case <-cancelled:
+				case <-time.After(5 * time.Second):
+					t.Fatal("pending dial was not cancelled when dialer bound expired")
+				}
+			})
+		}
+	})
+
+	t.Run("taken_conn_survives_close_if_unused_and_second_look_is_nil", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		done := make(chan struct{})
+		close(done)
+		pre := AdoptPending("127.0.0.1:9", done, func() (net.Conn, error) { return a, nil }, func() {})
+		c := pre.Look("127.0.0.1:9")
+		if c != a {
+			t.Fatalf("Look = %v, want adopted conn %v", c, a)
+		}
+		pre.CloseIfUnused()
+		go func() { _, _ = c.Write([]byte("x")) }()
+		buf := make([]byte, 1)
+		_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := b.Read(buf); err != nil {
+			t.Fatalf("taken connection closed by CloseIfUnused: %v", err)
+		}
+		if again := pre.Look("127.0.0.1:9"); again != nil {
+			t.Fatalf("second Look = %v, want nil", again)
+		}
+	})
+
+	t.Run("timed_out_dial_raw_closes_late_arriving_connection", func(t *testing.T) {
+		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		done := make(chan struct{})
+		cancelled := make(chan struct{})
+		pre := AdoptPending("127.0.0.1:443", done, func() (net.Conn, error) {
+			return a, nil
+		}, func() {
+			close(cancelled)
+		})
+
+		dctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		c, err := DialRaw(dctx, nil, "tcp", "127.0.0.1:443", pre)
+		if c != nil {
+			_ = c.Close()
+			t.Fatal("DialRaw unexpectedly returned a conn after ctx timeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialRaw err = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pending cancel was not called when DialRaw timed out")
+		}
+
+		// Simulate a dial that completed concurrently with cancellation.
+		// The drain goroutine must close the late connection so it never leaks.
+		close(done)
+		_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := b.Read(buf); err == nil {
+			t.Fatal("late connection remained open after DialRaw timed out")
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("late connection was not closed after DialRaw timed out: %v", err)
+		}
+	})
 }
