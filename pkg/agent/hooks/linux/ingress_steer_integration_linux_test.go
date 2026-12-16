@@ -139,16 +139,8 @@ func takenBy(t *testing.T, d *net.Dialer, port uint16, ln net.Listener, what str
 }
 
 func setListenerDeadline(ln net.Listener, deadline time.Time) {
-	if ml, ok := ln.(*bindaddr.MultiListener); ok {
-		for _, sub := range ml.Listeners() {
-			if tl, ok := sub.(*net.TCPListener); ok {
-				_ = tl.SetDeadline(deadline)
-			}
-		}
-		return
-	}
-	if tl, ok := ln.(*net.TCPListener); ok {
-		_ = tl.SetDeadline(deadline)
+	if dl, ok := ln.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = dl.SetDeadline(deadline)
 	}
 }
 

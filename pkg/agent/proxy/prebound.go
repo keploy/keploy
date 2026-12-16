@@ -431,7 +431,13 @@ func preBindFreeProxyWith(ctx context.Context, tcpListen tcpListenFunc, held ...
 	return listener, port, nil
 }
 
+type freeDNSBinder func(ctx context.Context, udpListen udpListenFunc, tcpListen tcpListenFunc, held ...uint32) (net.PacketConn, net.Listener, uint32, error)
+
 func preBindDNSTargets(ctx context.Context, logger *zap.Logger, targets []bindaddr.SpecificAddr, optionalV6 bool, desiredDNS, boundProxy, agentPort uint32) (udp4, udp6 net.PacketConn, tcp4, tcp6 net.Listener, port uint32, boundAddrs []bindaddr.SpecificAddr, err error) {
+	return preBindDNSTargetsWith(ctx, logger, targets, optionalV6, desiredDNS, boundProxy, agentPort, preBindFreeDNSWith)
+}
+
+func preBindDNSTargetsWith(ctx context.Context, logger *zap.Logger, targets []bindaddr.SpecificAddr, optionalV6 bool, desiredDNS, boundProxy, agentPort uint32, freeDNS freeDNSBinder) (udp4, udp6 net.PacketConn, tcp4, tcp6 net.Listener, port uint32, boundAddrs []bindaddr.SpecificAddr, err error) {
 	primary, secondary := primaryAndSecondaryAddrs(targets)
 	var v6Target bindaddr.SpecificAddr
 	hasV6 := false
@@ -503,7 +509,7 @@ func preBindDNSTargets(ctx context.Context, logger *zap.Logger, targets []bindad
 		lastErr error
 	)
 	for attempt := 0; attempt < ephemeralDNSBindAttempts; attempt++ {
-		candPC, candLN, cand, perr := preBindFreeDNSWith(ctx, bindaddrUDPListen, bindaddrTCPListen, held...)
+		candPC, candLN, cand, perr := freeDNS(ctx, bindaddrUDPListen, bindaddrTCPListen, held...)
 		if perr != nil {
 			lastErr = perr
 			break

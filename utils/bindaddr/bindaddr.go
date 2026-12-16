@@ -17,11 +17,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/utils/plaintcp"
 )
@@ -282,18 +284,68 @@ func ListenAppTCP(ctx context.Context, app AppAddr, port uint16, control ...Cont
 
 // MultiListener presents one or more net.Listeners (for example 127.0.0.1:P
 // plus [::1]:P) as a single net.Listener whose Addr() is the primary (first)
-// listener's address.
+// listener's address. Callers needing accept deadlines should call
+// MultiListener.SetDeadline so stale os.ErrDeadlineExceeded results from
+// earlier deadline epochs are discarded across all wrapped listeners.
 type MultiListener struct {
-	listeners []net.Listener
-	acceptCh  chan acceptResult
-	done      chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	listeners      []net.Listener
+	acceptCh       chan acceptResult
+	done           chan struct{}
+	closeOnce      sync.Once
+	wg             sync.WaitGroup
+	deadlineMu     sync.Mutex
+	deadlineGen    uint64
+	deadlineCancel chan struct{}
 }
 
 type acceptResult struct {
-	conn net.Conn
-	err  error
+	conn      net.Conn
+	err       error
+	gen       uint64
+	isTimeout bool
+}
+
+func (m *MultiListener) deadlineEpoch() (uint64, <-chan struct{}) {
+	m.deadlineMu.Lock()
+	defer m.deadlineMu.Unlock()
+	return m.deadlineGen, m.deadlineCancel
+}
+
+func (m *MultiListener) currentDeadlineGen() uint64 {
+	m.deadlineMu.Lock()
+	defer m.deadlineMu.Unlock()
+	return m.deadlineGen
+}
+
+// SetDeadline sets the deadline on every wrapped listener that supports
+// SetDeadline and advances the internal deadline epoch so any in-flight
+// os.ErrDeadlineExceeded from an earlier epoch is discarded rather than
+// delivered to subsequent Accept calls.
+func (m *MultiListener) SetDeadline(t time.Time) error {
+	if len(m.listeners) == 1 {
+		if dl, ok := m.listeners[0].(interface{ SetDeadline(time.Time) error }); ok {
+			return dl.SetDeadline(t)
+		}
+		return nil
+	}
+	m.deadlineMu.Lock()
+	defer m.deadlineMu.Unlock()
+
+	// Apply the new deadline to every wrapped listener BEFORE advancing
+	// deadlineGen and closing deadlineCancel, so a woken worker entering its
+	// next l.Accept() under the new epoch cannot observe the prior deadline.
+	var firstErr error
+	for _, ln := range m.listeners {
+		if dl, ok := ln.(interface{ SetDeadline(time.Time) error }); ok {
+			if err := dl.SetDeadline(t); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	m.deadlineGen++
+	close(m.deadlineCancel)
+	m.deadlineCancel = make(chan struct{})
+	return firstErr
 }
 
 // NewMultiListener wraps one or more non-nil listeners into a MultiListener.
@@ -310,23 +362,39 @@ func NewMultiListener(listeners ...net.Listener) (*MultiListener, error) {
 		return nil, errors.New("bindaddr: NewMultiListener requires at least one listener")
 	}
 	ml := &MultiListener{
-		listeners: clean,
-		done:      make(chan struct{}),
+		listeners:      clean,
+		done:           make(chan struct{}),
+		deadlineCancel: make(chan struct{}),
 	}
 	if len(clean) == 1 {
 		return ml, nil
 	}
-	// Unbuffered acceptCh ensures a worker goroutine never pre-buffers stale
-	// deadline-exceeded errors while no caller is blocked in Accept(); Close()
-	// unblocks all workers via ml.done.
+	// Unbuffered acceptCh ensures a worker goroutine never spins ahead calling
+	// Accept() repeatedly while no caller is blocked in Accept(); Close()
+	// unblocks all workers via ml.done, and SetDeadline() discards pending
+	// timeouts from prior epochs via deadlineCancel.
 	ml.acceptCh = make(chan acceptResult)
 	for _, ln := range clean {
 		ml.wg.Add(1)
 		go func(l net.Listener) {
 			defer ml.wg.Done()
 			for {
+				gen, cancel := ml.deadlineEpoch()
 				conn, err := l.Accept()
 				if err != nil {
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						if ml.currentDeadlineGen() != gen {
+							continue
+						}
+						select {
+						case <-ml.done:
+							return
+						case <-cancel:
+							continue
+						case ml.acceptCh <- acceptResult{err: err, gen: gen, isTimeout: true}:
+						}
+						continue
+					}
 					select {
 					case <-ml.done:
 						return
@@ -360,11 +428,16 @@ func (m *MultiListener) Accept() (net.Conn, error) {
 	if len(m.listeners) == 1 {
 		return m.listeners[0].Accept()
 	}
-	res, ok := <-m.acceptCh
-	if !ok {
-		return nil, net.ErrClosed
+	for {
+		res, ok := <-m.acceptCh
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		if res.isTimeout && res.gen != m.currentDeadlineGen() {
+			continue
+		}
+		return res.conn, res.err
 	}
-	return res.conn, res.err
 }
 
 // Close closes every wrapped listener.

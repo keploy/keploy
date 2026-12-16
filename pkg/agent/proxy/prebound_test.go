@@ -668,7 +668,9 @@ func TestProxyStartRejectsUncoveredPreBoundProxyTarget(t *testing.T) {
 		ProxyPort:    uint32(preLn.Addr().(*net.TCPAddr).Port),
 		ProxyTargets: []bindaddr.SpecificAddr{v4},
 	}
-	ctx := WithPreBoundSockets(context.Background(), pb)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = WithPreBoundSockets(ctx, pb)
 	ready := make(chan error, 1)
 	err = p.start(ctx, ready)
 	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
@@ -805,4 +807,167 @@ func TestProxyListenDropsUnwrapsMultiListener(t *testing.T) {
 	if drops.Listener != 0 {
 		t.Fatalf("unexpected non-zero drops on idle MultiListener: %+v", drops)
 	}
+}
+
+func TestPreBindDNSTargetsRetriesEphemeralOnV6Conflict(t *testing.T) {
+	v6Holder, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback6(), 0)
+	if err != nil {
+		if bindaddr.IsIPv6Unavailable(err) {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		t.Fatalf("bind IPv6 TCP holder: %v", err)
+	}
+	defer func() { _ = v6Holder.Close() }()
+	conflictPort := uint32(v6Holder.Addr().(*net.TCPAddr).Port)
+
+	attempts := 0
+	var sawConflictInHeld bool
+	freeDNS := func(ctx context.Context, udpListen udpListenFunc, tcpListen tcpListenFunc, held ...uint32) (net.PacketConn, net.Listener, uint32, error) {
+		attempts++
+		if attempts == 1 {
+			pc, ln, berr := bindDNSPair(ctx, udpListen, tcpListen, conflictPort)
+			if berr != nil {
+				t.Skipf("127.0.0.1:%d busy concurrently: %v", conflictPort, berr)
+			}
+			return pc, ln, conflictPort, nil
+		}
+		for _, h := range held {
+			if h == conflictPort {
+				sawConflictInHeld = true
+			}
+		}
+		return preBindFreeDNSWith(ctx, udpListen, tcpListen, held...)
+	}
+
+	addrs := []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()}
+	pc4, pc6, ln4, ln6, boundPort, boundAddrs, err := preBindDNSTargetsWith(context.Background(), zap.NewNop(), addrs, true, 0, 0, 0, freeDNS)
+	if err != nil {
+		t.Fatalf("preBindDNSTargetsWith failed: %v", err)
+	}
+	defer func() {
+		_ = pc4.Close()
+		_ = ln4.Close()
+		if pc6 != nil {
+			_ = pc6.Close()
+		}
+		if ln6 != nil {
+			_ = ln6.Close()
+		}
+	}()
+	if attempts < 2 {
+		t.Fatalf("expected >=2 attempts after IPv6 conflict on ephemeral port %d, got %d", conflictPort, attempts)
+	}
+	if !sawConflictInHeld {
+		t.Fatalf("expected conflictPort %d to be appended to held on retry", conflictPort)
+	}
+	if boundPort == conflictPort || pc6 == nil || ln6 == nil || len(boundAddrs) != 2 {
+		t.Fatalf("expected retry to bind fresh dual-stack port != %d, got port=%d pc6=%v ln6=%v addrs=%v", conflictPort, boundPort, pc6, ln6, boundAddrs)
+	}
+}
+
+func TestBindEphemeralDNSRetriesOnIPv6AddrInUseWhenOptional(t *testing.T) {
+	t.Run("udp6 conflict retries instead of dropping IPv6", func(t *testing.T) {
+		// Check IPv6 loopback availability first.
+		probe, err := bindaddr.ListenPacket(context.Background(), bindaddr.Loopback6(), 0)
+		if err != nil {
+			if bindaddr.IsIPv6Unavailable(err) {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			t.Fatalf("probe IPv6 loopback: %v", err)
+		}
+		_ = probe.Close()
+
+		v6Attempts := 0
+		p := &Proxy{
+			logger:  zap.NewNop(),
+			DNSPort: 0,
+			DestInfo: &stubRedirectDestInfo{
+				targets: agent.DefaultLoopbackTargets(),
+			},
+			listenDNSPacket: func(ctx context.Context, network, addr string, fa agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+				if network == "udp6" {
+					v6Attempts++
+					if v6Attempts == 1 {
+						return nil, syscall.EADDRINUSE
+					}
+				}
+				return listenFilteredDNSPacket(ctx, network, addr, fa)
+			},
+		}
+		pc4, pc6, ln4, ln6, err := p.bindDNS(context.Background())
+		if err != nil {
+			t.Fatalf("bindDNS(ephemeral, udp6 conflict): %v", err)
+		}
+		defer func() {
+			_ = pc4.Close()
+			_ = ln4.Close()
+			if pc6 != nil {
+				_ = pc6.Close()
+			}
+			if ln6 != nil {
+				_ = ln6.Close()
+			}
+		}()
+		if v6Attempts < 2 {
+			t.Fatalf("expected udp6 conflict to retry (>=2 attempts), got %d", v6Attempts)
+		}
+		if pc6 == nil || ln6 == nil {
+			t.Fatalf("expected both IPv6 UDP and TCP bound after udp6 retry, got pc6=%v ln6=%v", pc6, ln6)
+		}
+	})
+
+	t.Run("tcp6 conflict retries instead of dropping IPv6", func(t *testing.T) {
+		v6Holder, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback6(), 0)
+		if err != nil {
+			if bindaddr.IsIPv6Unavailable(err) {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			t.Fatalf("bind IPv6 TCP holder: %v", err)
+		}
+		defer func() { _ = v6Holder.Close() }()
+		conflictPort := v6Holder.Addr().(*net.TCPAddr).Port
+
+		v4Attempts := 0
+		p := &Proxy{
+			logger:  zap.NewNop(),
+			DNSPort: 0,
+			DestInfo: &stubRedirectDestInfo{
+				targets: agent.DefaultLoopbackTargets(),
+			},
+			listenDNSPacket: func(ctx context.Context, network, addr string, fa agent.DNSSlotFilterAttacher) (net.PacketConn, error) {
+				if network == "udp4" {
+					v4Attempts++
+					if v4Attempts == 1 {
+						host, _, _ := net.SplitHostPort(addr)
+						c, berr := listenFilteredDNSPacket(ctx, network, net.JoinHostPort(host, strconv.Itoa(conflictPort)), fa)
+						if berr != nil {
+							t.Skipf("127.0.0.1:%d busy concurrently: %v", conflictPort, berr)
+						}
+						return c, nil
+					}
+				}
+				return listenFilteredDNSPacket(ctx, network, addr, fa)
+			},
+		}
+		pc4, pc6, ln4, ln6, err := p.bindDNS(context.Background())
+		if err != nil {
+			t.Fatalf("bindDNS(ephemeral, tcp6 conflict): %v", err)
+		}
+		defer func() {
+			_ = pc4.Close()
+			_ = ln4.Close()
+			if pc6 != nil {
+				_ = pc6.Close()
+			}
+			if ln6 != nil {
+				_ = ln6.Close()
+			}
+		}()
+		if v4Attempts < 2 {
+			t.Fatalf("expected tcp6 conflict on port %d to retry (>=2 attempts), got %d", conflictPort, v4Attempts)
+		}
+		if int(p.DNSPort) == conflictPort || pc6 == nil || ln6 == nil {
+			t.Fatalf("expected retry to move off tcp6 conflict %d and bind IPv6, got port=%d pc6=%v ln6=%v", conflictPort, p.DNSPort, pc6, ln6)
+		}
+	})
 }
