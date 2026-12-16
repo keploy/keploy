@@ -22,6 +22,12 @@ appName: ""
 command: ""
 templatize:
   testSets: []
+selection:
+  testMapPath: keploy/test-map.yaml
+  forceFullOnGlobs:
+    - middleware/**
+    - pkg/common/**
+    - config/**
 port: 0
 proxyPort: 16789
 incomingProxyPort: %d
