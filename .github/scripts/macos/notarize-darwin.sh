@@ -88,7 +88,7 @@ die() {
 }
 
 usage() {
-  die 2 "usage: $me sign BIN | verify-signer BIN | check-cert | submit BIN STATE | resume STATE | wait STATE BIN"
+  die 2 "usage: $me sign BIN | verify-signer BIN | check-cert | check-macho-cert BIN | submit BIN STATE | resume STATE | wait STATE BIN"
 }
 
 whole() {
@@ -102,12 +102,17 @@ CODESIGN=${NOTARIZE_CODESIGN:-codesign}
 DITTO=${NOTARIZE_DITTO:-ditto}
 SECURITY=${NOTARIZE_SECURITY:-security}
 OPENSSL=${NOTARIZE_OPENSSL:-openssl}
-CERT_MIN_DAYS=${NOTARIZE_CERT_MIN_DAYS:-30}
+PYTHON3=${NOTARIZE_PYTHON3:-python3}
+CERT_WARN_DAYS=${NOTARIZE_CERT_WARN_DAYS:-60}
+CERT_FAIL_DAYS=${NOTARIZE_CERT_FAIL_DAYS:-7}
 WAIT_S=${NOTARIZE_WAIT_S:-5400}
 POLL_S=${NOTARIZE_POLL_S:-30}
 ATTEMPTS=${NOTARIZE_ATTEMPTS:-5}
 BACKOFF_S=${NOTARIZE_BACKOFF_S:-15}
-whole NOTARIZE_CERT_MIN_DAYS "$CERT_MIN_DAYS"
+whole NOTARIZE_CERT_WARN_DAYS "$CERT_WARN_DAYS"
+whole NOTARIZE_CERT_FAIL_DAYS "$CERT_FAIL_DAYS"
+[ "$CERT_WARN_DAYS" -ge "$CERT_FAIL_DAYS" ] ||
+  die 2 "NOTARIZE_CERT_WARN_DAYS ($CERT_WARN_DAYS) must be >= NOTARIZE_CERT_FAIL_DAYS ($CERT_FAIL_DAYS)"
 whole NOTARIZE_WAIT_S "$WAIT_S"
 whole NOTARIZE_POLL_S "$POLL_S"
 whole NOTARIZE_ATTEMPTS "$ATTEMPTS"
@@ -253,23 +258,121 @@ cmd_verify_signer() {
   log "verified signature on $bin (TeamIdentifier=${NOTARIZE_EXPECTED_TEAM_ID}, Authority=${NOTARIZE_IDENTITY}, runtime+timestamp)"
 }
 
+check_leaf_cert_pem() {
+  local pem=$1 label=$2 enddate fail_secs warn_secs msg
+  enddate=$(printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -enddate 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || die 1 "check-cert: could not read expiry of '${label}': $enddate"
+  fail_secs=$((CERT_FAIL_DAYS * 86400))
+  warn_secs=$((CERT_WARN_DAYS * 86400))
+  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$fail_secs" >/dev/null 2>&1; then
+    die 1 "check-cert: signing certificate '${label}' expires within ${CERT_FAIL_DAYS} days (${enddate}); renew before releasing"
+  fi
+  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$warn_secs" >/dev/null 2>&1; then
+    msg="signing certificate '${label}' expires within ${CERT_WARN_DAYS} days (${enddate}); renew before hard-fail threshold (${CERT_FAIL_DAYS} days)"
+    printf '::warning::%s: %s\n' "$me" "$msg"
+    log "WARNING: $msg"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      printf '### macOS Signing Certificate Expiry Warning\n\n- %s\n' "$msg" >>"$GITHUB_STEP_SUMMARY"
+    fi
+    return 0
+  fi
+  log "signing certificate '${label}' is valid for at least ${CERT_WARN_DAYS} days (${enddate})"
+}
+
 cmd_check_cert() {
   [ $# -eq 0 ] || usage
   [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "check-cert: NOTARIZE_IDENTITY is not set"
-  local pem enddate min_secs
+  local pem
   pem=$("$SECURITY" find-certificate -c "$NOTARIZE_IDENTITY" -p 2>&1)
   rc=$?
   if [ "$rc" -ne 0 ] || ! printf '%s\n' "$pem" | grep -q 'BEGIN CERTIFICATE'; then
     die 1 "check-cert: could not find signing certificate '${NOTARIZE_IDENTITY}' in keychain: $pem"
   fi
-  enddate=$(printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -enddate 2>&1)
-  rc=$?
-  [ "$rc" -eq 0 ] || die 1 "check-cert: could not read expiry of '${NOTARIZE_IDENTITY}': $enddate"
-  min_secs=$((CERT_MIN_DAYS * 86400))
-  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$min_secs" >/dev/null 2>&1; then
-    die 1 "check-cert: signing certificate '${NOTARIZE_IDENTITY}' expires within ${CERT_MIN_DAYS} days (${enddate}); renew before releasing"
+  check_leaf_cert_pem "$pem" "$NOTARIZE_IDENTITY"
+}
+
+cmd_check_macho_cert() {
+  [ $# -eq 1 ] || usage
+  local bin=$1 cms_tmp certs_pem leaf_pem subj
+  [ -f "$bin" ] || die 2 "check-macho-cert: no binary at $bin"
+  cms_tmp=$(mktemp) || die 1 "check-macho-cert: cannot create temp file"
+  if ! "$PYTHON3" - "$bin" "$cms_tmp" <<'PYEOF'
+import struct, sys
+
+bin_path, out_path = sys.argv[1], sys.argv[2]
+data = open(bin_path, "rb").read()
+if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
+    sys.stderr.write(f"not a thin 64-bit Mach-O binary: {bin_path}\n")
+    sys.exit(1)
+ncmds = struct.unpack_from("<I", data, 16)[0]
+pos = 32
+sig_off = sig_size = None
+for _ in range(ncmds):
+    if pos + 8 > len(data):
+        sys.stderr.write("truncated Mach-O load commands\n")
+        sys.exit(1)
+    cmd, cmdsize = struct.unpack_from("<II", data, pos)
+    if cmdsize < 8 or pos + cmdsize > len(data):
+        sys.stderr.write("malformed Mach-O load command\n")
+        sys.exit(1)
+    if cmd == 0x1D:
+        sig_off, sig_size = struct.unpack_from("<II", data, pos + 8)
+    pos += cmdsize
+if sig_off is None or sig_off + sig_size > len(data) or sig_size < 12:
+    sys.stderr.write("missing or truncated LC_CODE_SIGNATURE\n")
+    sys.exit(1)
+magic, _, count = struct.unpack_from(">III", data, sig_off)
+if magic != 0xFADE0CC0:
+    sys.stderr.write("LC_CODE_SIGNATURE is not a SuperBlob\n")
+    sys.exit(1)
+cms_der = None
+for i in range(count):
+    idx_off = sig_off + 12 + 8 * i
+    if idx_off + 8 > sig_off + sig_size:
+        sys.stderr.write("truncated SuperBlob index\n")
+        sys.exit(1)
+    slot, blob_rel = struct.unpack_from(">II", data, idx_off)
+    if slot == 0x10000:
+        b = sig_off + blob_rel
+        if b + 8 > sig_off + sig_size:
+            sys.stderr.write("truncated CMS blob header\n")
+            sys.exit(1)
+        bmagic, blen = struct.unpack_from(">II", data, b)
+        if bmagic == 0xFADE0B01 and blen > 8 and b + blen <= sig_off + sig_size:
+            cms_der = data[b + 8 : b + blen]
+if not cms_der:
+    sys.stderr.write("binary carries no CMS certificate signature (ad-hoc or unsigned)\n")
+    sys.exit(1)
+open(out_path, "wb").write(cms_der)
+PYEOF
+  then
+    rm -f "$cms_tmp"
+    die 1 "check-macho-cert: failed to extract CMS signature from $bin"
   fi
-  log "signing certificate '${NOTARIZE_IDENTITY}' is valid for at least ${CERT_MIN_DAYS} days (${enddate})"
+  certs_pem=$("$OPENSSL" pkcs7 -inform DER -in "$cms_tmp" -print_certs 2>&1)
+  rc=$?
+  rm -f "$cms_tmp"
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$certs_pem" | grep -q 'BEGIN CERTIFICATE'; then
+    die 1 "check-macho-cert: could not parse CMS certificates in $bin: $certs_pem"
+  fi
+  leaf_pem=$(printf '%s\n' "$certs_pem" | "$PYTHON3" -c '
+import re, sys
+text = sys.stdin.read()
+blocks = re.findall(r"(subject=[^\n]*\n(?:issuer=[^\n]*\n)?-----BEGIN CERTIFICATE-----\n.*?-----END CERTIFICATE-----)", text, re.S)
+for blk in blocks:
+    if "Developer ID Application" in blk.splitlines()[0]:
+        m = re.search(r"(-----BEGIN CERTIFICATE-----.*-----END CERTIFICATE-----)", blk, re.S)
+        if m:
+            print(m.group(1))
+            sys.exit(0)
+sys.exit(1)
+')
+  if [ -z "$leaf_pem" ]; then
+    die 1 "check-macho-cert: no Developer ID Application leaf certificate found in $bin CMS signature"
+  fi
+  subj=$(printf '%s\n' "$leaf_pem" | "$OPENSSL" x509 -noout -subject 2>/dev/null || echo "$bin")
+  check_leaf_cert_pem "$leaf_pem" "$subj"
 }
 
 cmd_submit() {
@@ -423,6 +526,7 @@ case $cmd in
 sign) cmd_sign "$@" ;;
 verify-signer) cmd_verify_signer "$@" ;;
 check-cert) cmd_check_cert "$@" ;;
+check-macho-cert) cmd_check_macho_cert "$@" ;;
 submit) cmd_submit "$@" ;;
 resume) cmd_resume "$@" ;;
 wait) cmd_wait "$@" ;;

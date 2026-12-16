@@ -846,13 +846,13 @@ IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
 expect_code verify-signer-usage 2
 expect_err verify-signer-usage "NOTARIZE_EXPECTED_TEAM_ID is not set"
 
-# --- check-cert (30-day leaf cert expiry guard) ---
+# --- check-cert (two-tier leaf cert expiry guard: warn < 60d, fail < 7d) ---
 if ! command -v openssl >/dev/null 2>&1; then
   fail check-cert-prereq "openssl is required to run check-cert tests"
 else
   gen_cert() {
-    local days=$1 out=$2
-    openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out "$out" \
+    local days=$1 out=$2 key_out=${3:-/dev/null}
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$key_out" -out "$out" \
       -days "$days" -subj "/CN=Developer ID Application: Shubham Jain (U556F4ET6E)" 2>/dev/null
   }
   mk_security_stub() {
@@ -875,21 +875,35 @@ SECEOF
   mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
   NOTARIZE_SECURITY="$c/fake-security" \
     IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
-    NOTARIZE_CERT_MIN_DAYS=30 \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
     run check-cert
   expect_code check-cert-valid 0
   expect_calls check-cert-valid "security find-certificate -c Developer ID Application: Shubham Jain (U556F4ET6E) -p" 1
-  expect_err check-cert-valid "is valid for at least 30 days"
+  expect_err check-cert-valid "is valid for at least 60 days"
+  if grep -q '::warning::' "$c/out"; then fail check-cert-valid "unexpected warning on valid cert"; else pass "check-cert-valid: no warning emitted"; fi
 
-  fresh check-cert-expiring-soon
-  gen_cert 15 "$c/cert.pem"
+  fresh check-cert-warn-tier
+  gen_cert 30 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  GITHUB_STEP_SUMMARY="$c/summary.md" \
+    NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
+    run check-cert
+  expect_code check-cert-warn-tier 0
+  expect_err check-cert-warn-tier "WARNING: signing certificate"
+  if grep -qF '::warning::notarize-darwin: signing certificate' "$c/out"; then pass "check-cert-warn-tier: emits ::warning annotation"; else fail check-cert-warn-tier "stdout lacked ::warning: $(cat "$c/out")"; fi
+  if grep -qF 'macOS Signing Certificate Expiry Warning' "$c/summary.md"; then pass "check-cert-warn-tier: writes GITHUB_STEP_SUMMARY"; else fail check-cert-warn-tier "summary missing warning"; fi
+
+  fresh check-cert-fail-tier
+  gen_cert 5 "$c/cert.pem"
   mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
   NOTARIZE_SECURITY="$c/fake-security" \
     IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
-    NOTARIZE_CERT_MIN_DAYS=30 \
+    NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 \
     run check-cert
-  expect_code check-cert-expiring-soon 1
-  expect_err check-cert-expiring-soon "expires within 30 days"
+  expect_code check-cert-fail-tier 1
+  expect_err check-cert-fail-tier "expires within 7 days"
 
   fresh check-cert-missing
   mk_security_stub "" "$c/fake-security" "$c/calls"
@@ -909,9 +923,66 @@ SECEOF
   expect_err check-cert-corrupt-pem "could not read expiry"
 
   fresh check-cert-bad-days
-  NOTARIZE_CERT_MIN_DAYS=x run check-cert
+  NOTARIZE_CERT_WARN_DAYS=x run check-cert
   expect_code check-cert-bad-days 2
-  expect_err check-cert-bad-days "NOTARIZE_CERT_MIN_DAYS must be a whole number, got 'x'"
+  expect_err check-cert-bad-days "NOTARIZE_CERT_WARN_DAYS must be a whole number, got 'x'"
+
+  fresh check-cert-warn-lt-fail
+  NOTARIZE_CERT_WARN_DAYS=5 NOTARIZE_CERT_FAIL_DAYS=10 run check-cert
+  expect_code check-cert-warn-lt-fail 2
+  expect_err check-cert-warn-lt-fail "must be >= NOTARIZE_CERT_FAIL_DAYS"
+
+  # --- check-macho-cert (secret-free weekly release binary check) ---
+  mk_macho_with_cert() {
+    local days=$1 out_bin=$2 tmp_dir=$3
+    gen_cert "$days" "$tmp_dir/leaf.pem" "$tmp_dir/leaf.key"
+    printf 'payload' >"$tmp_dir/payload"
+    openssl cms -sign -signer "$tmp_dir/leaf.pem" -inkey "$tmp_dir/leaf.key" \
+      -in "$tmp_dir/payload" -out "$tmp_dir/cms.der" -outform DER -nodetach -nosmimecap 2>/dev/null
+    python3 - "$tmp_dir/cms.der" "$out_bin" <<'PYMACHO'
+import struct, sys
+cms = open(sys.argv[1], "rb").read()
+cms_blob = struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms
+hdr = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cms_blob), 1, 0x10000, 20)
+superblob = hdr + cms_blob
+sig_off = 64
+macho = bytearray(sig_off)
+struct.pack_into("<IIIIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0)
+struct.pack_into("<IIII", macho, 32, 0x1D, 16, sig_off, len(superblob))
+open(sys.argv[2], "wb").write(bytes(macho) + superblob)
+PYMACHO
+  }
+
+  fresh check-macho-valid
+  mk_macho_with_cert 90 "$c/bin" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-valid 0
+  expect_err check-macho-valid "is valid for at least 60 days"
+
+  fresh check-macho-warn
+  mk_macho_with_cert 30 "$c/bin" "$c"
+  GITHUB_STEP_SUMMARY="$c/summary.md" NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-warn 0
+  if grep -qF '::warning::notarize-darwin: signing certificate' "$c/out"; then pass "check-macho-warn: emits ::warning"; else fail check-macho-warn "missing ::warning: $(cat "$c/out")"; fi
+  if grep -qF 'macOS Signing Certificate Expiry Warning' "$c/summary.md"; then pass "check-macho-warn: writes summary"; else fail check-macho-warn "summary missing warning"; fi
+
+  fresh check-macho-fail
+  mk_macho_with_cert 5 "$c/bin" "$c"
+  NOTARIZE_CERT_WARN_DAYS=60 NOTARIZE_CERT_FAIL_DAYS=7 run check-macho-cert "$c/bin"
+  expect_code check-macho-fail 1
+  expect_err check-macho-fail "expires within 7 days"
+fi
+
+# --- darwin-cert-expiry-check.yml (weekly secret-free schedule) ---
+cert_wf="$here/../../workflows/darwin-cert-expiry-check.yml"
+if [ -f "$cert_wf" ] &&
+  grep -qE '^    - cron: ' "$cert_wf" &&
+  grep -qF 'contents: read' "$cert_wf" &&
+  grep -qF 'notarize-darwin.sh check-macho-cert' "$cert_wf" &&
+  ! grep -v '^ *#' "$cert_wf" | grep -qF 'secrets.'; then
+  pass "darwin-cert-expiry-check.yml: weekly secret-free workflow verified"
+else
+  fail darwin-cert-expiry-check.yml "missing schedule/read-only/check-macho-cert or references secrets"
 fi
 
 # --- release.yml's build-darwin job ---
@@ -920,7 +991,7 @@ steps=$(printf '%s\n' "$job" | grep -E '^      - (name|uses):' | sed -E 's/^    
 want_order="Download an earlier attempt's notarization state
 Resume an earlier attempt's notarization?
 Import Code-Signing Certificates
-Check signing certificate expiry (>= 30d)
+Check signing certificate expiry (warn < 60d, fail < 7d)
 Build darwin/arm64 (native clang)
 Code-sign
 Verify macOS code signature
@@ -934,7 +1005,7 @@ got_order=$(printf '%s\n' "$steps" | grep -Fx -f <(printf '%s\n' "$want_order"))
 if [ "$got_order" = "$want_order" ]; then pass "release.yml: build-darwin's steps are in order"; else fail release.yml "steps in order: $got_order"; fi
 # step NAME: the lines of that step.
 step() { printf '%s\n' "$job" | awk -v n="      - name: $1" '$0==n{on=1; print; next} on && /^      - /{exit} on'; }
-for s in "Add Private Parsers" "Import Code-Signing Certificates" "Check signing certificate expiry (>= 30d)" \
+for s in "Add Private Parsers" "Import Code-Signing Certificates" "Check signing certificate expiry (warn < 60d, fail < 7d)" \
   "Resolve release version" "Build darwin/arm64 (native clang)" "Code-sign" "Verify macOS code signature" \
   "Submit to Apple's notary service" "Keep the submission for a rerun"; do
   if step "$s" | grep -qFx "        if: steps.notary.outputs.resume != 'true'"; then pass "release.yml: '$s' is skipped on resume"; else fail release.yml "'$s' is not skipped on resume"; fi
@@ -943,11 +1014,10 @@ for s in "Wait for Apple's notary service" "Verify accepted macOS code signature
   if step "$s" | grep -q 'if:'; then fail release.yml "'$s' has an if:"; else pass "release.yml: '$s' runs on resume"; fi
 done
 if printf '%s\n' "$job" | grep -qFx '      DARWIN_TEAM_ID: U556F4ET6E' &&
-  printf '%s\n' "$job" | grep -qE '^      DARWIN_SIGNER_NAME: ' &&
-  printf '%s\n' "$job" | grep -qE '^      DARWIN_NOTARY_APPLE_ID: '; then
-  pass "release.yml: build-darwin pins DARWIN_TEAM_ID, DARWIN_SIGNER_NAME, and DARWIN_NOTARY_APPLE_ID once"
+  printf '%s\n' "$job" | grep -qE '^      DARWIN_SIGNER_NAME: '; then
+  pass "release.yml: build-darwin pins DARWIN_TEAM_ID and DARWIN_SIGNER_NAME once"
 else
-  fail release.yml "build-darwin env missing DARWIN_TEAM_ID/DARWIN_SIGNER_NAME/DARWIN_NOTARY_APPLE_ID"
+  fail release.yml "build-darwin env missing DARWIN_TEAM_ID/DARWIN_SIGNER_NAME"
 fi
 if step "Download an earlier attempt's notarization state" | grep -qFx '          pattern: darwin-notary-state' &&
   step "Keep the submission for a rerun" | grep -qFx '          name: darwin-notary-state' &&
