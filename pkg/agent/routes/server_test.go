@@ -151,34 +151,53 @@ func TestAgentBindAddr_NativeModeIsLoopbackOnly(t *testing.T) {
 	}
 }
 
-// TestAgentBindAddr_DockerModeBindsAllInterfaces documents the accepted
-// trade-off in docker mode: the container's internal listener must stay on
-// every interface for the docker proxy to forward the published port in.
-// Host-network exposure is closed at the publish step instead (see
-// GenerateKeployAgentService and agentPortPublish), not here.
-//
-// Asserted by splitting the address rather than by "is not 127.0.0.1:". A
-// negative prefix check passes for every other string, and several of those
-// are wrong in ways that matter: "localhost:%d" binds loopback and would break
-// docker mode under a test named BindsAllInterfaces, and "" binds every
-// interface on a RANDOM port — a silent misbind, which is worse than an error.
-// Splitting also avoids failing on "0.0.0.0:%d", which is byte-identical in
-// effect to ":%d".
-func TestAgentBindAddr_DockerModeBindsAllInterfaces(t *testing.T) {
-	addr := agentBindAddr(12345, true)
+// TestAgentBindAddrs_NeverWildcardAcrossModes verifies that the agent
+// control-plane HTTP server NEVER binds wildcard 0.0.0.0 or [::] in any mode:
+//   - native (!isDocker): 127.0.0.1 only
+//   - docker --network host (isDocker && hostNetwork && podIP == ""): 127.0.0.1 only
+//   - k8s hostNetwork: true (isDocker && hostNetwork && podIP != ""): 127.0.0.1 + podIP
+//   - docker bridge / non-hostNetwork pod (isDocker && !hostNetwork): concrete interface IPs, never wildcard
+func TestAgentBindAddrs_NeverWildcardAcrossModes(t *testing.T) {
+	// 1. Native mode: loopback only.
+	native := agentBindAddrs(false, false, "")
+	if len(native) != 1 || native[0].String() != "127.0.0.1" {
+		t.Fatalf("native mode = %v, want [127.0.0.1]", native)
+	}
 
+	// 2. docker --network host: loopback only.
+	dockerHost := agentBindAddrs(true, true, "")
+	if len(dockerHost) != 1 || dockerHost[0].String() != "127.0.0.1" {
+		t.Fatalf("docker --network host = %v, want [127.0.0.1]", dockerHost)
+	}
+
+	// 3. k8s hostNetwork: true with KEPLOY_POD_IP: 127.0.0.1 + podIP only.
+	k8sHost := agentBindAddrs(true, true, "10.244.0.15")
+	if len(k8sHost) != 2 || k8sHost[0].String() != "127.0.0.1" || k8sHost[1].String() != "10.244.0.15" {
+		t.Fatalf("k8s hostNetwork = %v, want [127.0.0.1 10.244.0.15]", k8sHost)
+	}
+
+	// 4. Docker bridge: concrete IPs including 127.0.0.1 and podIP, never wildcard.
+	bridge := agentBindAddrs(true, false, "172.17.0.2")
+	if len(bridge) < 2 || bridge[0].String() != "127.0.0.1" {
+		t.Fatalf("docker bridge = %v, want at least [127.0.0.1, 172.17.0.2]", bridge)
+	}
+	for _, a := range bridge {
+		if !a.IsValid() || a.Addr().IsUnspecified() {
+			t.Fatalf("docker bridge returned unspecified/invalid bind addr: %v", a)
+		}
+	}
+
+	// Primary agentBindAddr in docker mode is a concrete IP:port, never ":port".
+	addr := agentBindAddr(12345, true)
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		t.Fatalf("agentBindAddr(12345, true) = %q, which is not a valid listen address: %v", addr, err)
+		t.Fatalf("agentBindAddr(12345, true) = %q, invalid listen address: %v", addr, err)
 	}
 	if port != "12345" {
 		t.Errorf("agentBindAddr(12345, true) = %q, want port 12345", addr)
 	}
-	// The unspecified address, however it is spelled.
-	switch host {
-	case "", "0.0.0.0", "::":
-	default:
-		t.Errorf("docker mode must bind every interface inside the container so docker can forward the published port in; got host %q from %q", host, addr)
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		t.Errorf("agentBindAddr(12345, true) = %q must never be wildcard", addr)
 	}
 }
 

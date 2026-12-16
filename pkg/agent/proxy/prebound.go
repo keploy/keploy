@@ -6,28 +6,40 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
+	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/bindaddr"
+	"go.keploy.io/server/v3/utils/portholder"
 	"go.uber.org/zap"
 )
 
-// PreBoundSockets holds the already-bound proxy TCP listener and DNS UDP+TCP
-// sockets for a native agent whose hooks read their proxy/DNS ports when
-// constructed (macOS, Windows). Binding and holding these sockets before hook
-// construction eliminates any check-then-bind window between port selection and
-// StartProxy.
+// PreBoundSockets holds the already-bound concrete loopback proxy TCP
+// listener(s) and DNS UDP+TCP sockets for a native agent whose hooks read
+// their proxy/DNS ports when constructed (macOS, Windows). Binding and holding
+// these sockets before hook construction eliminates any check-then-bind window
+// between port selection and StartProxy while keeping every listener strictly
+// on concrete redirect targets (never wildcard 0.0.0.0 or ::).
 type PreBoundSockets struct {
 	mu      sync.Mutex
 	proxyLn net.Listener
 	dnsUDP  net.PacketConn
+	dnsUDP6 net.PacketConn
 	dnsTCP  net.Listener
+	dnsTCP6 net.Listener
 
-	ProxyPort uint32
-	DNSPort   uint32
+	ProxyPort    uint32
+	DNSPort      uint32
+	ProxyTargets []bindaddr.SpecificAddr
+	DNSTargets   []bindaddr.SpecificAddr
 }
 
 type preBoundContextKey struct{}
@@ -64,17 +76,37 @@ func (s *PreBoundSockets) TakeProxyListener() net.Listener {
 	return ln
 }
 
-// TakeDNSSockets transfers ownership of the pre-bound DNS UDP and TCP sockets
-// to the caller. Subsequent calls return nil, nil.
+// TakeDNSSockets transfers ownership of the primary IPv4 pre-bound DNS UDP and
+// TCP sockets to the caller (closing any optional IPv6 sockets if unused).
+// Prefer TakeDNSSocketsAll to take both IPv4 and IPv6 sockets.
 func (s *PreBoundSockets) TakeDNSSockets() (net.PacketConn, net.Listener) {
 	if s == nil {
 		return nil, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	pc, ln := s.dnsUDP, s.dnsTCP
-	s.dnsUDP, s.dnsTCP = nil, nil
+	pc, ln, pc6, ln6 := s.dnsUDP, s.dnsTCP, s.dnsUDP6, s.dnsTCP6
+	s.dnsUDP, s.dnsTCP, s.dnsUDP6, s.dnsTCP6 = nil, nil, nil, nil
+	s.mu.Unlock()
+	if pc6 != nil {
+		_ = pc6.Close()
+	}
+	if ln6 != nil {
+		_ = ln6.Close()
+	}
 	return pc, ln
+}
+
+// TakeDNSSocketsAll transfers ownership of all pre-bound DNS sockets (IPv4 and
+// optional IPv6, UDP and TCP) to the caller. Subsequent calls return nils.
+func (s *PreBoundSockets) TakeDNSSocketsAll() (udp4, udp6 net.PacketConn, tcp4, tcp6 net.Listener) {
+	if s == nil {
+		return nil, nil, nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	udp4, udp6, tcp4, tcp6 = s.dnsUDP, s.dnsUDP6, s.dnsTCP, s.dnsTCP6
+	s.dnsUDP, s.dnsUDP6, s.dnsTCP, s.dnsTCP6 = nil, nil, nil, nil
+	return udp4, udp6, tcp4, tcp6
 }
 
 // CloseUnused closes any pre-bound sockets whose ownership has not been taken
@@ -84,8 +116,8 @@ func (s *PreBoundSockets) CloseUnused() {
 		return
 	}
 	s.mu.Lock()
-	ln, pc, tcpLn := s.proxyLn, s.dnsUDP, s.dnsTCP
-	s.proxyLn, s.dnsUDP, s.dnsTCP = nil, nil, nil
+	ln, pc, pc6, tcpLn, tcpLn6 := s.proxyLn, s.dnsUDP, s.dnsUDP6, s.dnsTCP, s.dnsTCP6
+	s.proxyLn, s.dnsUDP, s.dnsUDP6, s.dnsTCP, s.dnsTCP6 = nil, nil, nil, nil, nil
 	s.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
@@ -93,46 +125,56 @@ func (s *PreBoundSockets) CloseUnused() {
 	if pc != nil {
 		_ = pc.Close()
 	}
+	if pc6 != nil {
+		_ = pc6.Close()
+	}
 	if tcpLn != nil {
 		_ = tcpLn.Close()
 	}
+	if tcpLn6 != nil {
+		_ = tcpLn6.Close()
+	}
 }
 
-// PreBindPorts atomically binds and holds the proxy TCP listener (unless
-// skipProxyListener is true) and the DNS UDP+TCP sockets. If a requested port
-// is taken, excluded by the OS, zero, or conflicts with agentPort (or with the
-// already-bound proxy port for DNS), a free ephemeral port is bound and held
-// directly via OS ":0" assignment (falling back to the dynamic range 49152-65535
-// and finally utils.BindFreePort), never probing and releasing a socket and
-// keeping moved ports out of well-known application/database port ranges.
+// PreBindPorts atomically binds and holds the proxy TCP listener(s) (unless
+// skipProxyListener is true) and the DNS UDP+TCP sockets on the exact concrete
+// redirect targets registered for the current OS (127.0.0.1 + optional ::1;
+// never wildcard 0.0.0.0 or ::). Both pre-bind and post-bind OS socket-table
+// checks (utils/portholder) ensure Keploy never silently co-binds beside
+// another process's wildcard listener on macOS or Windows.
 //
 // On any error, any socket already bound is closed before returning.
 func PreBindPorts(ctx context.Context, logger *zap.Logger, desiredProxy, desiredDNS, agentPort uint32, skipProxyListener bool) (*PreBoundSockets, error) {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	targets := agent.RegisteredRedirectTargets()
 	res := &PreBoundSockets{
 		ProxyPort: desiredProxy,
 		DNSPort:   desiredDNS,
 	}
 
 	if !skipProxyListener {
-		ln, boundProxy, err := preBindProxy(ctx, logger, desiredProxy, desiredDNS, agentPort)
+		ln, boundProxy, boundAddrs, err := preBindProxyTargets(ctx, logger, targets.Proxy, targets.OptionalV6, desiredProxy, desiredDNS, agentPort)
 		if err != nil {
 			return nil, err
 		}
 		res.proxyLn = ln
 		res.ProxyPort = boundProxy
+		res.ProxyTargets = boundAddrs
 	}
 
-	udpConn, tcpLn, boundDNS, err := preBindDNS(ctx, logger, desiredDNS, res.ProxyPort, agentPort)
+	udp4, udp6, tcp4, tcp6, boundDNS, boundDNSAddrs, err := preBindDNSTargets(ctx, logger, targets.DNS, targets.OptionalV6, desiredDNS, res.ProxyPort, agentPort)
 	if err != nil {
 		res.CloseUnused()
 		return nil, err
 	}
-	res.dnsUDP = udpConn
-	res.dnsTCP = tcpLn
+	res.dnsUDP = udp4
+	res.dnsUDP6 = udp6
+	res.dnsTCP = tcp4
+	res.dnsTCP6 = tcp6
 	res.DNSPort = boundDNS
+	res.DNSTargets = boundDNSAddrs
 	return res, nil
 }
 
@@ -151,14 +193,117 @@ const (
 type tcpListenFunc func(ctx context.Context, network, addr string) (net.Listener, error)
 type udpListenFunc func(network, addr string) (net.PacketConn, error)
 
-func preBindProxy(ctx context.Context, logger *zap.Logger, desiredProxy, desiredDNS, agentPort uint32) (net.Listener, uint32, error) {
+func bindaddrTCPListen(ctx context.Context, _ string, addr string) (net.Listener, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	if p != 0 {
+		if held, herr := portholder.HeldByOther(portholder.ProtoTCP, uint16(p)); herr == nil && held {
+			return nil, syscall.EADDRINUSE
+		}
+	}
+	ln, err := bindaddr.ListenTCP(ctx, sa, uint16(p))
+	if err != nil {
+		return nil, err
+	}
+	actualPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+	if held, herr := portholder.HeldByOther(portholder.ProtoTCP, actualPort); herr == nil && held {
+		_ = ln.Close()
+		return nil, syscall.EADDRINUSE
+	}
+	return ln, nil
+}
+
+func bindaddrUDPListen(_ string, addr string) (net.PacketConn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	if p != 0 {
+		if held, herr := portholder.HeldByOther(portholder.ProtoUDP, uint16(p)); herr == nil && held {
+			return nil, syscall.EADDRINUSE
+		}
+	}
+	pc, err := bindaddr.ListenPacket(context.Background(), sa, uint16(p))
+	if err != nil {
+		return nil, err
+	}
+	actualPort := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+	if held, herr := portholder.HeldByOther(portholder.ProtoUDP, actualPort); herr == nil && held {
+		_ = pc.Close()
+		return nil, syscall.EADDRINUSE
+	}
+	return pc, nil
+}
+
+func primaryAndSecondaryAddrs(targets []bindaddr.SpecificAddr) (primary bindaddr.SpecificAddr, rest []bindaddr.SpecificAddr) {
+	if len(targets) == 0 {
+		return bindaddr.Loopback4(), nil
+	}
+	return targets[0], targets[1:]
+}
+
+func preBindProxyTargets(ctx context.Context, logger *zap.Logger, targets []bindaddr.SpecificAddr, optionalV6 bool, desiredProxy, desiredDNS, agentPort uint32) (net.Listener, uint32, []bindaddr.SpecificAddr, error) {
+	primary, secondary := primaryAndSecondaryAddrs(targets)
+	bindAllAt := func(port uint32) (net.Listener, []bindaddr.SpecificAddr, error) {
+		ln, err := bindaddrTCPListen(ctx, primary.NetworkTCP(), primary.HostPort(uint16(port)))
+		if err != nil {
+			return nil, nil, err
+		}
+		opened := []net.Listener{ln}
+		bound := []bindaddr.SpecificAddr{primary}
+		actualPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+		for _, extra := range secondary {
+			lnExtra, err := bindaddr.ListenTCP(ctx, extra, actualPort)
+			if err != nil {
+				if optionalV6 && extra.Is6() && bindaddr.IsIPv6Unavailable(err) {
+					continue
+				}
+				for _, l := range opened {
+					_ = l.Close()
+				}
+				return nil, nil, err
+			}
+			opened = append(opened, lnExtra)
+			bound = append(bound, extra)
+		}
+		if len(opened) == 1 {
+			return opened[0], bound, nil
+		}
+		ml, err := bindaddr.NewMultiListener(opened...)
+		if err != nil {
+			for _, l := range opened {
+				_ = l.Close()
+			}
+			return nil, nil, err
+		}
+		return ml, bound, nil
+	}
+
 	if desiredProxy != 0 && desiredProxy != agentPort {
-		ln, err := plaintcp.Listen(ctx, "tcp", fmt.Sprintf(":%d", desiredProxy))
+		ln, bound, err := bindAllAt(desiredProxy)
 		if err == nil {
-			return ln, desiredProxy, nil
+			return ln, desiredProxy, bound, nil
 		}
 		if !isPortUnavailable(err) {
-			return nil, 0, fmt.Errorf("failed to bind proxy port %d: %w", desiredProxy, err)
+			return nil, 0, nil, fmt.Errorf("failed to bind proxy port %d: %w", desiredProxy, err)
 		}
 	}
 
@@ -172,12 +317,64 @@ func preBindProxy(ctx context.Context, logger *zap.Logger, desiredProxy, desired
 	if desiredDNS != 0 && desiredDNS != desiredProxy {
 		held = append(held, desiredDNS)
 	}
-	listener, moved, err := preBindFreeProxyWith(ctx, plaintcp.Listen, held...)
-	if err != nil {
-		if desiredProxy != 0 && desiredProxy != agentPort {
-			return nil, 0, fmt.Errorf("the proxy's %s, and no other port could be bound: %w", utils.PortTaken(desiredProxy), err)
+	var (
+		finalLn net.Listener
+		moved   uint32
+		bound   []bindaddr.SpecificAddr
+		lastErr error
+	)
+	for attempt := 0; attempt < ephemeralDNSBindAttempts; attempt++ {
+		lnPrimary, cand, perr := preBindFreeProxyWith(ctx, bindaddrTCPListen, held...)
+		if perr != nil {
+			lastErr = perr
+			break
 		}
-		return nil, 0, fmt.Errorf("failed to bind a free port for the proxy: %w", err)
+		opened := []net.Listener{lnPrimary}
+		candBound := []bindaddr.SpecificAddr{primary}
+		secFailed := false
+		for _, extra := range secondary {
+			lnExtra, serr := bindaddr.ListenTCP(ctx, extra, uint16(cand))
+			if serr != nil {
+				if optionalV6 && extra.Is6() && bindaddr.IsIPv6Unavailable(serr) {
+					continue
+				}
+				for _, l := range opened {
+					_ = l.Close()
+				}
+				lastErr = fmt.Errorf("failed to bind secondary proxy target %s:%d: %w", extra, cand, serr)
+				if !isPortUnavailable(serr) {
+					return nil, 0, nil, lastErr
+				}
+				secFailed = true
+				break
+			}
+			opened = append(opened, lnExtra)
+			candBound = append(candBound, extra)
+		}
+		if secFailed {
+			continue
+		}
+		finalLn = lnPrimary
+		if len(opened) > 1 {
+			ml, merr := bindaddr.NewMultiListener(opened...)
+			if merr != nil {
+				for _, l := range opened {
+					_ = l.Close()
+				}
+				return nil, 0, nil, merr
+			}
+			finalLn = ml
+		}
+		moved = cand
+		bound = candBound
+		lastErr = nil
+		break
+	}
+	if finalLn == nil {
+		if desiredProxy != 0 && desiredProxy != agentPort {
+			return nil, 0, nil, fmt.Errorf("the proxy's %s, and no other port could be bound: %w", utils.PortTaken(desiredProxy), lastErr)
+		}
+		return nil, 0, nil, fmt.Errorf("failed to bind a free port for the proxy: %w", lastErr)
 	}
 	if desiredProxy != 0 {
 		if desiredProxy == agentPort {
@@ -186,14 +383,14 @@ func preBindProxy(ctx context.Context, logger *zap.Logger, desiredProxy, desired
 			logger.Warn(fmt.Sprintf("the proxy's %s; the proxy listens on port %d instead", utils.PortTaken(desiredProxy), moved))
 		}
 	}
-	return listener, moved, nil
+	return finalLn, moved, bound, nil
 }
 
-// preBindFreeProxyWith binds and holds a free ephemeral TCP listener outside
-// held by asking the OS for ":0" first (staying inside the OS ephemeral range
-// and natively avoiding Windows Hyper-V/WinNAT excluded blocks and well-known
-// app ports like 3000/5432/8080), falling back to a dynamic-range scan and
-// finally utils.BindFreePort.
+// preBindFreeProxyWith binds and holds a free ephemeral loopback TCP listener
+// outside held by asking the OS for "127.0.0.1:0" first (staying inside the OS
+// ephemeral range and natively avoiding Windows Hyper-V/WinNAT excluded blocks
+// and well-known app ports), falling back to a dynamic-range scan and finally
+// utils.BindFreePort.
 func preBindFreeProxyWith(ctx context.Context, tcpListen tcpListenFunc, held ...uint32) (net.Listener, uint32, error) {
 	var discard []net.Listener
 	defer func() {
@@ -203,7 +400,7 @@ func preBindFreeProxyWith(ctx context.Context, tcpListen tcpListenFunc, held ...
 	}()
 	asks := len(held) + 1
 	for i := 0; i < asks; i++ {
-		ln, err := tcpListen(ctx, "tcp", ":0")
+		ln, err := tcpListen(ctx, "tcp4", "127.0.0.1:0")
 		if err != nil {
 			break
 		}
@@ -216,7 +413,7 @@ func preBindFreeProxyWith(ctx context.Context, tcpListen tcpListenFunc, held ...
 	}
 	var listener net.Listener
 	bind := func(port uint32) error {
-		ln, err := tcpListen(ctx, "tcp", fmt.Sprintf(":%d", port))
+		ln, err := tcpListen(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			return err
 		}
@@ -233,14 +430,57 @@ func preBindFreeProxyWith(ctx context.Context, tcpListen tcpListenFunc, held ...
 	return listener, port, nil
 }
 
-func preBindDNS(ctx context.Context, logger *zap.Logger, desiredDNS, boundProxy, agentPort uint32) (net.PacketConn, net.Listener, uint32, error) {
-	if desiredDNS != 0 && desiredDNS != agentPort && desiredDNS != boundProxy {
-		pc, ln, err := bindDNSPair(ctx, net.ListenPacket, plaintcp.Listen, desiredDNS)
-		if err == nil {
-			return pc, ln, desiredDNS, nil
+func preBindDNSTargets(ctx context.Context, logger *zap.Logger, targets []bindaddr.SpecificAddr, optionalV6 bool, desiredDNS, boundProxy, agentPort uint32) (udp4, udp6 net.PacketConn, tcp4, tcp6 net.Listener, port uint32, boundAddrs []bindaddr.SpecificAddr, err error) {
+	primary, secondary := primaryAndSecondaryAddrs(targets)
+	var v6Target bindaddr.SpecificAddr
+	hasV6 := false
+	for _, s := range secondary {
+		if s.Is6() {
+			v6Target = s
+			hasV6 = true
+			break
 		}
-		if !isPortUnavailable(err) {
-			return nil, nil, 0, fmt.Errorf("failed to bind DNS port %d: %w", desiredDNS, err)
+	}
+	bindV6 := func(p uint16) (net.PacketConn, net.Listener, bool, error) {
+		if !hasV6 {
+			return nil, nil, false, nil
+		}
+		c6, err6 := bindaddr.ListenPacket(ctx, v6Target, p)
+		if err6 != nil {
+			if optionalV6 && bindaddr.IsIPv6Unavailable(err6) {
+				return nil, nil, false, nil
+			}
+			return nil, nil, false, err6
+		}
+		t6, err6 := bindaddr.ListenTCP(ctx, v6Target, p)
+		if err6 != nil {
+			_ = c6.Close()
+			if optionalV6 && bindaddr.IsIPv6Unavailable(err6) {
+				return nil, nil, false, nil
+			}
+			return nil, nil, false, err6
+		}
+		return c6, t6, true, nil
+	}
+
+	if desiredDNS != 0 && desiredDNS != agentPort && desiredDNS != boundProxy {
+		pc, ln, berr := bindDNSPair(ctx, bindaddrUDPListen, bindaddrTCPListen, desiredDNS)
+		if berr == nil {
+			pc6, ln6, ok6, err6 := bindV6(uint16(desiredDNS))
+			if err6 == nil {
+				bound := []bindaddr.SpecificAddr{primary}
+				if ok6 {
+					bound = append(bound, v6Target)
+				}
+				return pc, pc6, ln, ln6, desiredDNS, bound, nil
+			}
+			_ = pc.Close()
+			_ = ln.Close()
+			if !isPortUnavailable(err6) {
+				return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind IPv6 DNS port %d: %w", desiredDNS, err6)
+			}
+		} else if !isPortUnavailable(berr) {
+			return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind DNS port %d: %w", desiredDNS, berr)
 		}
 	}
 
@@ -254,12 +494,22 @@ func preBindDNS(ctx context.Context, logger *zap.Logger, desiredDNS, boundProxy,
 	if desiredDNS != 0 {
 		held = append(held, desiredDNS)
 	}
-	udpConn, tcpLn, moved, err := preBindFreeDNSWith(ctx, net.ListenPacket, plaintcp.Listen, held...)
+	pc, ln, moved, err := preBindFreeDNSWith(ctx, bindaddrUDPListen, bindaddrTCPListen, held...)
 	if err != nil {
 		if desiredDNS != 0 && desiredDNS != agentPort && desiredDNS != boundProxy {
-			return nil, nil, 0, fmt.Errorf("the DNS server's %s, and no other port could be bound: %w", utils.PortTaken(desiredDNS), err)
+			return nil, nil, nil, nil, 0, nil, fmt.Errorf("the DNS server's %s, and no other port could be bound: %w", utils.PortTaken(desiredDNS), err)
 		}
-		return nil, nil, 0, fmt.Errorf("failed to bind a free port for the DNS server: %w", err)
+		return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind a free port for the DNS server: %w", err)
+	}
+	pc6, ln6, ok6, err6 := bindV6(uint16(moved))
+	if err6 != nil {
+		_ = pc.Close()
+		_ = ln.Close()
+		return nil, nil, nil, nil, 0, nil, fmt.Errorf("failed to bind IPv6 DNS port %d: %w", moved, err6)
+	}
+	bound := []bindaddr.SpecificAddr{primary}
+	if ok6 {
+		bound = append(bound, v6Target)
 	}
 	if desiredDNS != 0 {
 		switch desiredDNS {
@@ -271,16 +521,16 @@ func preBindDNS(ctx context.Context, logger *zap.Logger, desiredDNS, boundProxy,
 			logger.Warn(fmt.Sprintf("the DNS server's %s; the DNS server listens on port %d instead", utils.PortTaken(desiredDNS), moved))
 		}
 	}
-	return udpConn, tcpLn, moved, nil
+	return pc, pc6, ln, ln6, moved, bound, nil
 }
 
 func bindDNSPair(ctx context.Context, udpListen udpListenFunc, tcpListen tcpListenFunc, port uint32) (net.PacketConn, net.Listener, error) {
-	addr := fmt.Sprintf(":%d", port)
-	pc, err := udpListen("udp", addr)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	pc, err := udpListen("udp4", addr)
 	if err != nil {
 		return nil, nil, err
 	}
-	ln, err := tcpListen(ctx, "tcp", addr)
+	ln, err := tcpListen(ctx, "tcp4", addr)
 	if err != nil {
 		_ = pc.Close()
 		return nil, nil, err
@@ -288,16 +538,8 @@ func bindDNSPair(ctx context.Context, udpListen udpListenFunc, tcpListen tcpList
 	return pc, ln, nil
 }
 
-// preBindFreeDNSWith binds and holds a matched UDP+TCP DNS socket pair on a
-// free ephemeral port outside held without ever probing and releasing:
-//  1. Ask the OS for UDP ":0" and bind TCP on that exact port while holding
-//     the UDP socket (retaining rejected UDP sockets during the loop so the
-//     OS advances past conflicts).
-//  2. If the UDP cursor sits inside a TCP-busy or Windows TCP-excluded run,
-//     try the independent TCP ":0" cursor and bind UDP on that exact port
-//     while holding the TCP listener.
-//  3. Fall back to a random-start bind scan across the dynamic range
-//     49152-65535, and finally utils.BindFreePort.
+// preBindFreeDNSWith binds and holds a matched loopback UDP+TCP DNS socket
+// pair on a free ephemeral port outside held without ever probing and releasing.
 func preBindFreeDNSWith(ctx context.Context, udpListen udpListenFunc, tcpListen tcpListenFunc, held ...uint32) (net.PacketConn, net.Listener, uint32, error) {
 	asks := len(held) + 1 + preBindDNSRetries
 
@@ -343,7 +585,7 @@ func preBindDNSUDPFirst(ctx context.Context, udpListen udpListenFunc, tcpListen 
 		}
 	}()
 	for i := 0; i < asks; i++ {
-		pc, err := udpListen("udp", ":0")
+		pc, err := udpListen("udp4", "127.0.0.1:0")
 		if err != nil {
 			return nil, nil, 0, false, nil
 		}
@@ -352,7 +594,7 @@ func preBindDNSUDPFirst(ctx context.Context, udpListen udpListenFunc, tcpListen 
 			discard = append(discard, pc)
 			continue
 		}
-		ln, err := tcpListen(ctx, "tcp", fmt.Sprintf(":%d", port))
+		ln, err := tcpListen(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			return pc, ln, port, true, nil
 		}
@@ -374,7 +616,7 @@ func preBindDNSTCPFirst(ctx context.Context, udpListen udpListenFunc, tcpListen 
 		}
 	}()
 	for i := 0; i < asks; i++ {
-		ln, err := tcpListen(ctx, "tcp", ":0")
+		ln, err := tcpListen(ctx, "tcp4", "127.0.0.1:0")
 		if err != nil {
 			return nil, nil, 0, false, nil
 		}
@@ -383,7 +625,7 @@ func preBindDNSTCPFirst(ctx context.Context, udpListen udpListenFunc, tcpListen 
 			discard = append(discard, ln)
 			continue
 		}
-		pc, err := udpListen("udp", fmt.Sprintf(":%d", port))
+		pc, err := udpListen("udp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			return pc, ln, port, true, nil
 		}
@@ -419,4 +661,69 @@ func bindFreePortRange(lo, hi uint32, bind func(port uint32) error, held ...uint
 		last = err
 	}
 	return 0, fmt.Errorf("every port from %d to %d is taken: %w", lo, hi, last)
+}
+
+// proxyBindTargets resolves the concrete redirect targets for proxy and DNS
+// listeners from DestInfo's RedirectTargetReporter (preferred), falling back
+// to ProxyAddressReporter / ProxyIPv6AddressReporter / p.IP4 / loopback.
+func (p *Proxy) proxyBindTargets() agent.RedirectTargets {
+	if rep, ok := p.DestInfo.(agent.RedirectTargetReporter); ok {
+		t := rep.RedirectTargets()
+		if len(t.Proxy) > 0 && len(t.DNS) > 0 {
+			return t
+		}
+	}
+	v4 := bindaddr.Loopback4()
+	if rep, ok := p.DestInfo.(agent.ProxyAddressReporter); ok {
+		if sa, err := bindaddr.ParseSpecific(strings.TrimSpace(rep.ProxyIPv4())); err == nil && !sa.Is6() {
+			v4 = sa
+		}
+	} else if sa, err := bindaddr.ParseSpecific(strings.TrimSpace(p.IP4)); err == nil && !sa.Is6() {
+		v4 = sa
+	}
+	v6 := bindaddr.Loopback6()
+	nativeV6 := false
+	if rep, ok := p.DestInfo.(agent.ProxyIPv6AddressReporter); ok {
+		if sa, err := bindaddr.ParseSpecific(strings.TrimSpace(rep.ProxyIPv6())); err == nil && sa.Is6() {
+			v6 = sa
+			nativeV6 = true
+		}
+	}
+	proxyAddrs := []bindaddr.SpecificAddr{v4}
+	if nativeV6 {
+		proxyAddrs = append(proxyAddrs, v6)
+	} else if runtime.GOOS != "linux" && v4.Addr().IsLoopback() {
+		// Native macOS/Windows shims redirect IPv6 traffic to [::1]:proxyPort;
+		// Linux eBPF redirects IPv6 via ::ffff:127.0.0.1 (handled by v4) unless
+		// a single-stack IPv6 pod sets a native ProxyIPv6().
+		proxyAddrs = append(proxyAddrs, bindaddr.Loopback6())
+	}
+	return agent.RedirectTargets{
+		Proxy:      proxyAddrs,
+		DNS:        []bindaddr.SpecificAddr{v4, v6},
+		OptionalV6: !nativeV6,
+	}
+}
+
+// verifyTargetsCovered checks that every required target declared by the hooks
+// is covered by the pre-bound socket set (fail closed on mismatch).
+func verifyTargetsCovered(kind string, declared []bindaddr.SpecificAddr, optionalV6 bool, bound []bindaddr.SpecificAddr) error {
+	if len(bound) == 0 {
+		// PreBoundSockets constructed directly in legacy unit tests without
+		// target metadata: skip check.
+		return nil
+	}
+	boundSet := make(map[netip.Addr]struct{}, len(bound))
+	for _, b := range bound {
+		boundSet[b.Addr()] = struct{}{}
+	}
+	for _, req := range declared {
+		if optionalV6 && req.Is6() {
+			continue
+		}
+		if _, ok := boundSet[req.Addr()]; !ok {
+			return fmt.Errorf("pre-bound %s sockets %v do not cover hook redirect target %s", kind, bound, req)
+		}
+	}
+	return nil
 }

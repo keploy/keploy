@@ -816,3 +816,81 @@ jobs:
           REPLAY_BIN: ${{ steps.replay.outputs.path }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/golang/lifetime_tags/golang-linux.sh"
+
+  bind_policy_linux:
+    timeout-minutes: 15
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    name: bind policy (loopback-only + AST gate)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: build
+
+      - name: Static AST bind-policy gate and portholder unit tests
+        run: |
+          go test -count=1 -v ./utils/bindaddr ./utils/portholder
+
+      - name: Live ss -H -lntup zero-wildcard gate under keploy record
+        env:
+          RECORD_BIN: ${{ steps.record.outputs.path }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'sudo kill "${KPID:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+          cat > "$tmp/app.go" <<'EOF'
+          package main
+          import (
+            "fmt"
+            "net"
+            "net/http"
+          )
+          func main() {
+            ln, err := net.Listen("tcp4", "127.0.0.1:18089")
+            if err != nil { panic(err) }
+            http.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+            _ = http.Serve(ln, nil)
+          }
+          EOF
+          (cd "$tmp" && go build -o app app.go)
+          sudo "$RECORD_BIN" record -c "$tmp/app" --path "$tmp/keploy" > "$tmp/keploy.log" 2>&1 &
+          KPID=$!
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18089/ok >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            cat "$tmp/keploy.log"
+            echo "ERROR: loopback app did not become ready under keploy record" >&2
+            exit 1
+          fi
+          SS_OUT=$(sudo ss -H -lntup | grep -E 'users:\(\("keploy' || true)
+          echo "=== keploy listeners ==="
+          echo "$SS_OUT"
+          if [ -z "$SS_OUT" ]; then
+            echo "ERROR: expected at least one keploy listener in ss -H -lntup" >&2
+            exit 1
+          fi
+          BAD=$(echo "$SS_OUT" | awk '$5 ~ /^(0\.0\.0\.0|\*|\[::\]|::):/ {print}')
+          if [ -n "$BAD" ]; then
+            echo "ERROR: keploy opened wildcard listener(s) while recording a loopback app:" >&2
+            echo "$BAD" >&2
+            exit 1
+          fi
+          sudo kill -INT "$KPID" 2>/dev/null || true
+          wait "$KPID" 2>/dev/null || true

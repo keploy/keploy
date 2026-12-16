@@ -8,7 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 )
 
@@ -593,7 +596,10 @@ func serverFrameEnding(ctx context.Context) <-chan struct{} {
 // (see GenerateKeployAgentService, which now publishes only to the host's
 // loopback).
 func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocker bool, router http.Handler) {
-	addr := agentBindAddr(port, isDocker)
+	hostNetwork := envBoolTrue("KEPLOY_HOST_NETWORK")
+	podIP := strings.TrimSpace(os.Getenv("KEPLOY_POD_IP"))
+	addrs := agentBindAddrs(isDocker, hostNetwork, podIP)
+	addr := formatBindAddrs(addrs, port)
 	logger.Info("Starting Agent's HTTP server", serverStartFields(addr)...)
 
 	// Snapshot package-level shutdown knobs synchronously before spawning the
@@ -871,7 +877,7 @@ func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocke
 	// Bind explicitly (with bounded retry on a transiently-held port) so a
 	// previous session's not-yet-released host port doesn't permanently fail
 	// this agent's startup; then serve on the acquired listener.
-	listener, err := listenWithRetry(srvCtx, logger, addr, bindRetryBudget, bindRetryInterval)
+	listener, err := listenWithRetryAddrs(srvCtx, logger, addrs, port, bindRetryBudget, bindRetryInterval)
 	if err != nil {
 		logger.Error("failed to start HTTP server; verify port availability and network configuration", zap.String("addr", addr), zap.Error(err))
 		// The agent's start has failed: it lives on without its server, and
@@ -941,32 +947,113 @@ func newAgentHTTPServer(router http.Handler) *http.Server {
 	}
 }
 
-// agentBindAddr picks the agent control-plane server's bind address. Native
-// mode binds loopback-only to narrow who can route to endpoints like
-// /agent/pcap/keylog, which streams live TLS session keys; the bearer token
-// enforced in Authenticate is what actually guards them, since loopback is not
-// a privilege boundary between local users. Docker mode
-// must still bind every interface inside the container so the docker proxy
-// can forward the published port in; that publish is restricted to the
-// host's own loopback in GenerateKeployAgentService instead.
-func agentBindAddr(port int, isDocker bool) string {
-	if isDocker {
-		return fmt.Sprintf(":%d", port)
-	}
-	return fmt.Sprintf("127.0.0.1:%d", port)
+func envBoolTrue(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// listenWithRetry binds a TCP listener on addr, retrying only the transient
-// "address already in use" case until the port frees or budget elapses. Every
-// other listen error (and a cancelled context) is returned immediately — the
-// retry is strictly for a port a departing owner is still releasing, never a
-// mask for a genuine misconfiguration.
+// agentBindAddrs picks the exact concrete IP addresses the agent control-plane
+// HTTP server binds (never wildcard 0.0.0.0 or ::):
+//   - Native (!isDocker): 127.0.0.1 only.
+//   - docker --network host (isDocker && hostNetwork && podIP == ""): 127.0.0.1 only.
+//   - k8s hostNetwork: true (isDocker && hostNetwork && podIP != ""): 127.0.0.1 + podIP.
+//   - Docker bridge / non-hostNetwork k8s pod (isDocker && !hostNetwork):
+//     127.0.0.1 + podIP (if set) + every non-loopback, non-link-local unicast
+//     interface IP inside the container namespace.
+func agentBindAddrs(isDocker, hostNetwork bool, podIP string) []bindaddr.SpecificAddr {
+	seen := map[netip.Addr]struct{}{bindaddr.Loopback4().Addr(): {}}
+	out := []bindaddr.SpecificAddr{bindaddr.Loopback4()}
+	add := func(sa bindaddr.SpecificAddr) {
+		if !sa.IsValid() {
+			return
+		}
+		if _, dup := seen[sa.Addr()]; dup {
+			return
+		}
+		seen[sa.Addr()] = struct{}{}
+		out = append(out, sa)
+	}
+	if !isDocker {
+		return out
+	}
+	if podIP != "" {
+		if sa, err := bindaddr.ParseSpecific(podIP); err == nil {
+			add(sa)
+		}
+	}
+	if hostNetwork {
+		return out
+	}
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range ifAddrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+				continue
+			}
+			if sa, err := bindaddr.Specific(addr); err == nil {
+				add(sa)
+			}
+		}
+	}
+	return out
+}
+
+func formatBindAddrs(addrs []bindaddr.SpecificAddr, port int) string {
+	parts := make([]string, 0, len(addrs))
+	p := strconv.Itoa(port)
+	for _, a := range addrs {
+		parts = append(parts, net.JoinHostPort(a.String(), p))
+	}
+	return strings.Join(parts, ",")
+}
+
+// agentBindAddr returns the primary concrete bind address for port (never a
+// wildcard ":port").
+func agentBindAddr(port int, isDocker bool) string {
+	addrs := agentBindAddrs(isDocker, envBoolTrue("KEPLOY_HOST_NETWORK"), strings.TrimSpace(os.Getenv("KEPLOY_POD_IP")))
+	return net.JoinHostPort(addrs[0].String(), strconv.Itoa(port))
+}
+
+// listenWithRetry binds a single concrete host:port via bindaddr.ListenTCP,
+// retrying only transient EADDRINUSE up to budget.
 func listenWithRetry(ctx context.Context, logger *zap.Logger, addr string, budget, interval time.Duration) (net.Listener, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, err
+	}
+	return listenWithRetryAddrs(ctx, logger, []bindaddr.SpecificAddr{sa}, p, budget, interval)
+}
+
+// listenWithRetryAddrs binds a plain-TCP listener on every concrete address in
+// addrs (wrapping multiple addresses in a bindaddr.MultiListener), retrying
+// only transient EADDRINUSE until the port frees or budget elapses.
+func listenWithRetryAddrs(ctx context.Context, logger *zap.Logger, addrs []bindaddr.SpecificAddr, port int, budget, interval time.Duration) (net.Listener, error) {
+	if len(addrs) == 0 {
+		addrs = []bindaddr.SpecificAddr{bindaddr.Loopback4()}
+	}
+	addrDesc := formatBindAddrs(addrs, port)
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("listen tcp %s: invalid port %d", addrDesc, port)
+	}
 	deadline := time.Now().Add(budget)
 	for {
-		// Plain TCP, never Go's default MPTCP: in docker the agent listens on
-		// every interface of its container.
-		ln, err := plaintcp.Listen(context.Background(), "tcp", addr)
+		ln, err := bindConcreteListeners(addrs, uint16(port))
 		if err == nil {
 			return ln, nil
 		}
@@ -976,7 +1063,7 @@ func listenWithRetry(ctx context.Context, logger *zap.Logger, addr string, budge
 			return nil, err
 		}
 		logger.Warn("agent HTTP port is transiently in use (a previous session's agent is likely still releasing it); retrying bind",
-			zap.String("addr", addr),
+			zap.String("addr", addrDesc),
 			zap.Duration("retry_in", interval),
 			zap.Error(err))
 		select {
@@ -985,4 +1072,36 @@ func listenWithRetry(ctx context.Context, logger *zap.Logger, addr string, budge
 		case <-time.After(interval):
 		}
 	}
+}
+
+func bindConcreteListeners(addrs []bindaddr.SpecificAddr, port uint16) (net.Listener, error) {
+	var opened []net.Listener
+	closeAll := func() {
+		for _, l := range opened {
+			_ = l.Close()
+		}
+	}
+	boundPort := port
+	for _, sa := range addrs {
+		ln, err := bindaddr.ListenTCP(context.Background(), sa, boundPort)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		if boundPort == 0 {
+			if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 && ta.Port <= 65535 {
+				boundPort = uint16(ta.Port)
+			}
+		}
+		opened = append(opened, ln)
+	}
+	if len(opened) == 1 {
+		return opened[0], nil
+	}
+	ml, err := bindaddr.NewMultiListener(opened...)
+	if err != nil {
+		closeAll()
+		return nil, err
+	}
+	return ml, nil
 }

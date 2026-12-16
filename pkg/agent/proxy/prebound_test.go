@@ -18,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -433,7 +434,7 @@ func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) 
 		udpIdx := 0
 		var openedUDP []*stubUDPConn
 		udpListen := func(_, addr string) (net.PacketConn, error) {
-			if addr != ":0" {
+			if addr != "127.0.0.1:0" {
 				t.Fatalf("unexpected explicit UDP bind %q in UDP-first path", addr)
 			}
 			p := udpSeq[udpIdx]
@@ -443,10 +444,10 @@ func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) 
 			return c, nil
 		}
 		tcpListen := func(_ context.Context, _, addr string) (net.Listener, error) {
-			if addr == ":50002" {
+			if addr == "127.0.0.1:50002" {
 				return nil, syscall.EADDRINUSE
 			}
-			if addr == ":50003" {
+			if addr == "127.0.0.1:50003" {
 				return &stubTCPListener{port: 50003}, nil
 			}
 			t.Fatalf("unexpected TCP bind %q", addr)
@@ -472,14 +473,14 @@ func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) 
 		var nextUDP uint32 = 51000
 		var openedUDP []*stubUDPConn
 		udpListen := func(_, addr string) (net.PacketConn, error) {
-			if addr == ":0" {
+			if addr == "127.0.0.1:0" {
 				p := nextUDP
 				nextUDP++
 				c := &stubUDPConn{port: p}
 				openedUDP = append(openedUDP, c)
 				return c, nil
 			}
-			if addr == ":52002" {
+			if addr == "127.0.0.1:52002" {
 				return &stubUDPConn{port: 52002}, nil
 			}
 			return nil, syscall.EADDRINUSE
@@ -488,7 +489,7 @@ func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) 
 		tcpIdx := 0
 		var openedTCP []*stubTCPListener
 		tcpListen := func(_ context.Context, _, addr string) (net.Listener, error) {
-			if addr == ":0" {
+			if addr == "127.0.0.1:0" {
 				p := tcpSeq[tcpIdx]
 				tcpIdx++
 				l := &stubTCPListener{port: p}
@@ -516,4 +517,88 @@ func TestPreBindFreeDNSRetriesOnTCPConflictAndFallsBackToTCPFirst(t *testing.T) 
 				openedTCP[0].closed, openedTCP[1].closed)
 		}
 	})
+}
+
+func TestVerifyTargetsCoveredRefusesUncovered(t *testing.T) {
+	v4 := bindaddr.Loopback4()
+	v6 := bindaddr.Loopback6()
+	other, err := bindaddr.ParseSpecific("10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pb := &PreBoundSockets{
+		ProxyTargets: []bindaddr.SpecificAddr{v4},
+		DNSTargets:   []bindaddr.SpecificAddr{v4, v6},
+	}
+
+	// Missing required IPv4/non-v6 proxy target must fail closed.
+	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
+		Proxy: []bindaddr.SpecificAddr{v4, other},
+		DNS:   []bindaddr.SpecificAddr{v4},
+	})
+	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
+		t.Fatalf("expected uncovered proxy target error naming 10.0.0.5, got %v", err)
+	}
+
+	// Missing required IPv6 proxy target when OptionalV6=false must fail closed.
+	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
+		Proxy:      []bindaddr.SpecificAddr{v4, v6},
+		DNS:        []bindaddr.SpecificAddr{v4, v6},
+		OptionalV6: false,
+	})
+	if err == nil || !strings.Contains(err.Error(), "::1") {
+		t.Fatalf("expected uncovered required IPv6 proxy target error, got %v", err)
+	}
+
+	// Missing IPv6 proxy target when OptionalV6=true is allowed (v6 disabled host).
+	if err := pb.VerifyTargetsCovered(agent.RedirectTargets{
+		Proxy:      []bindaddr.SpecificAddr{v4, v6},
+		DNS:        []bindaddr.SpecificAddr{v4, v6},
+		OptionalV6: true,
+	}); err != nil {
+		t.Fatalf("unexpected error for optional IPv6 target: %v", err)
+	}
+
+	// Missing required DNS target must fail closed.
+	err = pb.VerifyTargetsCovered(agent.RedirectTargets{
+		Proxy: []bindaddr.SpecificAddr{v4},
+		DNS:   []bindaddr.SpecificAddr{v4, other},
+	})
+	if err == nil || !strings.Contains(err.Error(), "10.0.0.5") {
+		t.Fatalf("expected uncovered DNS target error naming 10.0.0.5, got %v", err)
+	}
+}
+
+func TestPreBindMovesWholeAddressSetOnV6PortConflict(t *testing.T) {
+	// Skip only if IPv6 loopback itself is unavailable in this environment.
+	v6Holder, err := bindaddr.ListenTCP(context.Background(), bindaddr.Loopback6(), 0)
+	if err != nil {
+		if bindaddr.IsIPv6Unavailable(err) {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		t.Fatalf("bind IPv6 holder: %v", err)
+	}
+	defer func() { _ = v6Holder.Close() }()
+	conflictPort := uint32(v6Holder.Addr().(*net.TCPAddr).Port)
+
+	// Hold ONLY [::1]:conflictPort (127.0.0.1:conflictPort is free). Even with
+	// OptionalV6=true, PreBind must NOT swallow EADDRINUSE on [::1] and drop v6;
+	// it must move the whole address set to a port free on both 127.0.0.1 and ::1.
+	targets := agent.RedirectTargets{
+		Proxy:      []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
+		DNS:        []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
+		OptionalV6: true,
+	}
+	ln, boundPort, boundAddrs, err := preBindProxyWith(context.Background(), zap.NewNop(), conflictPort, 0, 0, targets)
+	if err != nil {
+		t.Fatalf("preBindProxyWith failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	if boundPort == conflictPort {
+		t.Fatalf("expected proxy to move off v6-conflicted port %d, stayed on %d (bound=%v)", conflictPort, boundPort, boundAddrs)
+	}
+	if len(boundAddrs) != 2 {
+		t.Fatalf("expected both 127.0.0.1 and ::1 bound after moving off conflicted port, got %v", boundAddrs)
+	}
 }

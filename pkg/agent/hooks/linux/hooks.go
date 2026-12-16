@@ -19,6 +19,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/bindaddr"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -895,12 +896,49 @@ func (h *Hooks) ProxyIPv6() string {
 	return ip.String()
 }
 
+// RedirectTargets returns the exact concrete IP addresses for proxy and DNS
+// listeners, derived from the same proxy_info written into the eBPF maps.
+//
+//   - Proxy: IPv4 is ProxyIPv4() (127.0.0.1 in native/hostNetwork or container
+//     IP in Docker bridge); IPv6 is ProxyIPv6() when native IPv6 (single-stack
+//     IPv6 pod), or optional ::1 in native/hostNetwork mode.
+//   - DNS: IPv4 is ProxyIPv4(); IPv6 is ProxyIPv6() if native IPv6 else ::1
+//     (matching keploy/ebpf/headers/k_tcpv4.h, which always redirects native
+//     IPv6 DNS queries to ProxyIPv6() or ::1 in every mode).
+func (h *Hooks) RedirectTargets() agent.RedirectTargets {
+	v4 := bindaddr.Loopback4()
+	if s := strings.TrimSpace(h.ProxyIPv4()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v4 = sa
+		}
+	}
+	v6 := bindaddr.Loopback6()
+	nativeV6 := false
+	if s := strings.TrimSpace(h.ProxyIPv6()); s != "" {
+		if sa, err := bindaddr.ParseSpecific(s); err == nil {
+			v6 = sa
+			nativeV6 = true
+		}
+	}
+	proxyAddrs := []bindaddr.SpecificAddr{v4}
+	if nativeV6 {
+		proxyAddrs = append(proxyAddrs, v6)
+	}
+	dnsAddrs := []bindaddr.SpecificAddr{v4, v6}
+	return agent.RedirectTargets{
+		Proxy:      proxyAddrs,
+		DNS:        dnsAddrs,
+		OptionalV6: !nativeV6,
+	}
+}
+
 // Compile-time proof that the Linux hooks report where the proxy is reached:
 // were the method renamed, the agent's type assertion would stop matching
 // and an --is-docker agent's DNS server would silently answer loopback.
 var (
 	_ agent.ProxyAddressReporter     = (*Hooks)(nil)
 	_ agent.ProxyIPv6AddressReporter = (*Hooks)(nil)
+	_ agent.RedirectTargetReporter   = (*Hooks)(nil)
 )
 
 func (h *Hooks) unLoad(_ context.Context, opts agent.HookCfg) {
@@ -1159,7 +1197,7 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 		port = cfg.Port
 	}
 
-	if !opts.IsDocker {
+	if !opts.IsDocker || opts.HostNetwork {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err

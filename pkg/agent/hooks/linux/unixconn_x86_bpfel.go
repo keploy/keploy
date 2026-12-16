@@ -23,6 +23,7 @@ const (
 	unixconnMapAppConnsEstablished         = "app_conns_established"
 	unixconnMapAppConnsOn                  = "app_conns_on"
 	unixconnMapAppPortInfo                 = "app_port_info"
+	unixconnMapBindEventSeen               = "bind_event_seen"
 	unixconnMapBindEvents                  = "bind_events"
 	unixconnMapDnsNs4ToPort                = "dns_ns4_to_port"
 	unixconnMapDnsNs6ToPort                = "dns_ns6_to_port"
@@ -130,6 +131,7 @@ type unixconnMapSpecs struct {
 	AppConnsEstablished         *ebpf.MapSpec `ebpf:"app_conns_established"`
 	AppConnsOn                  *ebpf.MapSpec `ebpf:"app_conns_on"`
 	AppPortInfo                 *ebpf.MapSpec `ebpf:"app_port_info"`
+	BindEventSeen               *ebpf.MapSpec `ebpf:"bind_event_seen"`
 	BindEvents                  *ebpf.MapSpec `ebpf:"bind_events"`
 	DnsNs4ToPort                *ebpf.MapSpec `ebpf:"dns_ns4_to_port"`
 	DnsNs6ToPort                *ebpf.MapSpec `ebpf:"dns_ns6_to_port"`
@@ -197,6 +199,7 @@ type unixconnMaps struct {
 	AppConnsEstablished         *ebpf.Map `ebpf:"app_conns_established"`
 	AppConnsOn                  *ebpf.Map `ebpf:"app_conns_on"`
 	AppPortInfo                 *ebpf.Map `ebpf:"app_port_info"`
+	BindEventSeen               *ebpf.Map `ebpf:"bind_event_seen"`
 	BindEvents                  *ebpf.Map `ebpf:"bind_events"`
 	DnsNs4ToPort                *ebpf.Map `ebpf:"dns_ns4_to_port"`
 	DnsNs6ToPort                *ebpf.Map `ebpf:"dns_ns6_to_port"`
@@ -240,6 +243,7 @@ func (m *unixconnMaps) Close() error {
 		m.AppConnsEstablished,
 		m.AppConnsOn,
 		m.AppPortInfo,
+		m.BindEventSeen,
 		m.BindEvents,
 		m.DnsNs4ToPort,
 		m.DnsNs6ToPort,

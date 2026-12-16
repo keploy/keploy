@@ -253,7 +253,7 @@ func TestOpenIngressParkAvoidsReservedPorts(t *testing.T) {
 		second := &fakeParkListener{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 45996}}
 		calls := 0
 		ln, err := openIngressPark(func(_ context.Context, network, address string) (net.Listener, error) {
-			if network != "tcp" || address != "[::]:0" {
+			if network != "tcp4" || address != "127.0.0.1:0" {
 				t.Fatalf("unexpected listen args (%q, %q)", network, address)
 			}
 			calls++

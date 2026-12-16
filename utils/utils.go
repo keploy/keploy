@@ -39,9 +39,10 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.keploy.io/server/v3/utils/linkout"
 	keployLog "go.keploy.io/server/v3/utils/log"
-	"go.keploy.io/server/v3/utils/plaintcp"
+	"go.keploy.io/server/v3/utils/portholder"
 	"go.uber.org/zap"
 	"helm.sh/helm/v3/pkg/strvals"
 )
@@ -2174,7 +2175,7 @@ func osAssignedPort(exclude []uint32, udp bool) (uint32, error) {
 	}()
 	asks := len(exclude) + 1
 	for i := 0; i < asks; i++ {
-		ln, err := portListen(context.Background(), "tcp", ":0")
+		ln, err := portListen(context.Background(), "tcp4", "127.0.0.1:0")
 		if err != nil {
 			return 0, fmt.Errorf("failed to find available port: %w", err)
 		}
@@ -2263,7 +2264,7 @@ func osAssignedUDPFirst(exclude []uint32, asks int) (osPickOutcome, error) {
 		}
 	}()
 	for i := 0; i < asks; i++ {
-		pc, err := udpListen("udp", ":0")
+		pc, err := udpListen("udp4", "127.0.0.1:0")
 		if err != nil {
 			return osPickOutcome{picks: i, listenErr: err}, nil
 		}
@@ -2295,7 +2296,7 @@ func osAssignedTCPFirst(exclude []uint32, asks int) (osPickOutcome, error) {
 		}
 	}()
 	for i := 0; i < asks; i++ {
-		ln, err := portListen(context.Background(), "tcp", ":0")
+		ln, err := portListen(context.Background(), "tcp4", "127.0.0.1:0")
 		if err != nil {
 			return osPickOutcome{picks: i, listenErr: err}, nil
 		}
@@ -2339,13 +2340,70 @@ const randomProbes = 32
 // portProbe checks each (probePort).
 var portOffset, portProbe = randomOffset, probePort
 
-// portListen opens probePort's and osAssignedPort's listeners: plain TCP,
-// never Go's default MPTCP, which for as long as it is open listens on every
-// interface.
-var portListen = plaintcp.Listen
+// portListen opens probePort's and osAssignedPort's listeners strictly on
+// loopback (never wildcard 0.0.0.0/[::]) and consults the OS socket table
+// (utils/portholder) so another process's wildcard listener is never missed.
+var portListen = func(ctx context.Context, _ string, addr string) (net.Listener, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	if p != 0 {
+		if held, herr := portholder.Held(portholder.ProtoTCP, uint16(p), portholder.Options{}); herr == nil && held {
+			return nil, syscall.EADDRINUSE
+		}
+	}
+	ln, err := bindaddr.ListenTCP(ctx, sa, uint16(p))
+	if err != nil {
+		return nil, err
+	}
+	actual := uint16(ln.Addr().(*net.TCPAddr).Port)
+	if held, herr := portholder.HeldByOther(portholder.ProtoTCP, actual); herr == nil && held {
+		_ = ln.Close()
+		return nil, syscall.EADDRINUSE
+	}
+	return ln, nil
+}
 
-// udpListen opens udpFree's UDP sockets.
-var udpListen = net.ListenPacket
+// udpListen opens udpFree's and osAssignedUDPFirst's UDP sockets strictly on
+// loopback (never wildcard 0.0.0.0/[::]) and consults the OS socket table.
+var udpListen = func(_ string, addr string) (net.PacketConn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	sa, err := bindaddr.ParseSpecific(host)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	if p != 0 {
+		if held, herr := portholder.Held(portholder.ProtoUDP, uint16(p), portholder.Options{}); herr == nil && held {
+			return nil, syscall.EADDRINUSE
+		}
+	}
+	pc, err := bindaddr.ListenPacket(context.Background(), sa, uint16(p))
+	if err != nil {
+		return nil, err
+	}
+	actual := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+	if held, herr := portholder.HeldByOther(portholder.ProtoUDP, actual); herr == nil && held {
+		_ = pc.Close()
+		return nil, syscall.EADDRINUSE
+	}
+	return pc, nil
+}
 
 // randomOffset is a random offset in [0, span), and false where no random
 // number could be read.
@@ -2363,7 +2421,7 @@ func randomOffset(span uint32) (uint32, bool) {
 // its lifetime, so the candidate is unusable AND leaked: that is an error,
 // not a candidate passed over, which would leak one fd per candidate.
 func probePort(port uint32, udp bool) (bool, error) {
-	ln, err := portListen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+	ln, err := portListen(context.Background(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return false, nil
 	}
@@ -2380,10 +2438,10 @@ func probePort(port uint32, udp bool) (bool, error) {
 	return free, nil
 }
 
-// udpFree says whether a UDP socket binds port, which it then lets go; a
-// failed Close is an error, as probePort's.
+// udpFree says whether a loopback UDP socket binds port (and no other process
+// holds it), which it then lets go; a failed Close is an error, as probePort's.
 func udpFree(port uint32) (bool, error) {
-	pc, err := udpListen("udp", fmt.Sprintf(":%d", port))
+	pc, err := udpListen("udp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return false, nil
 	}
@@ -2393,10 +2451,10 @@ func udpFree(port uint32) (bool, error) {
 	return true, nil
 }
 
-// tcpFree says whether a plain TCP listener binds port, which it then lets go;
-// a failed Close is an error, as probePort's.
+// tcpFree says whether a loopback plain TCP listener binds port (and no other
+// process holds it), which it then lets go; a failed Close is an error.
 func tcpFree(port uint32) (bool, error) {
-	ln, err := portListen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+	ln, err := portListen(context.Background(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return false, nil
 	}
@@ -2406,15 +2464,11 @@ func tcpFree(port uint32) (bool, error) {
 	return true, nil
 }
 
-// isPortAvailable checks if a specific port is available on the system, with
-// a plain TCP probe listener (as GetAvailablePort's).
+// isPortAvailable checks if a specific port is available on the system via
+// portholder + a loopback plain-TCP probe (never wildcard).
 func isPortAvailable(port uint32) bool {
-	listener, err := plaintcp.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
-	if err != nil {
-		return false
-	}
-	defer listener.Close()
-	return true
+	free, err := tcpFree(port)
+	return err == nil && free
 }
 
 // EnsureAvailablePorts checks if the proxy and DNS ports are available.

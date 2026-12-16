@@ -581,7 +581,7 @@ func TestTheMarkedListenersDropsAreItsOwn(t *testing.T) {
 	cfg := config.New()
 	p := New(zap.NewNop(), plainDestInfo{}, cfg)
 	p.SetListenerCounter(&fakeCounter{})
-	ln, err := p.listen(context.Background(), ":0")
+	ln, err := p.listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestTheMarkedListenersDropsAreItsOwn(t *testing.T) {
 func TestANamespaceCountNotReadIsUnreadNeverNone(t *testing.T) {
 	p := New(zap.NewNop(), plainDestInfo{}, config.New())
 	p.SetListenerCounter(&fakeCounter{})
-	ln, err := p.listen(context.Background(), ":0")
+	ln, err := p.listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -86,7 +86,7 @@ func TestProxyConnsMatchWhatTheProxyAccepts(t *testing.T) {
 	if n, err := h.ProxyConnsEstablished(ctx); !errors.Is(err, models.ErrProxyConnsUnsupported) {
 		t.Fatalf("before the mark: ProxyConnsEstablished = %d, %v; want ErrProxyConnsUnsupported", n, err)
 	}
-	ln, markErr, err := proxy.ListenMarked(ctx, ":0", h.MarkProxyListener)
+	ln, markErr, err := proxy.ListenMarked(ctx, "127.0.0.1:0", h.MarkProxyListener)
 	if err != nil {
 		t.Fatal(err)
 	}

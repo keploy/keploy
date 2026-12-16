@@ -29,6 +29,7 @@ import (
 	incoming "go.keploy.io/server/v3/pkg/agent/proxy/incoming"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // steeredApp is the app's own listener on 127.0.0.1:port, noted as the bind
@@ -137,6 +138,35 @@ func takenBy(t *testing.T, d *net.Dialer, port uint16, ln net.Listener, what str
 	takenAt(t, d, "127.0.0.1", port, ln, what)
 }
 
+func setListenerDeadline(ln net.Listener, deadline time.Time) {
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		for _, sub := range ml.Listeners() {
+			if tl, ok := sub.(*net.TCPListener); ok {
+				_ = tl.SetDeadline(deadline)
+			}
+		}
+		return
+	}
+	if tl, ok := ln.(*net.TCPListener); ok {
+		_ = tl.SetDeadline(deadline)
+	}
+}
+
+func listenerInodes(t *testing.T, ln net.Listener) map[uint32]bool {
+	t.Helper()
+	out := make(map[uint32]bool)
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		for _, sub := range ml.Listeners() {
+			if tl, ok := sub.(*net.TCPListener); ok {
+				out[inodeOf(t, tl)] = true
+			}
+		}
+		return out
+	}
+	out[inodeOf(t, ln.(*net.TCPListener))] = true
+	return out
+}
+
 // takenAt is takenBy for host:port.
 func takenAt(t *testing.T, d *net.Dialer, host string, port uint16, ln net.Listener, what string) {
 	t.Helper()
@@ -145,7 +175,7 @@ func takenAt(t *testing.T, d *net.Dialer, host string, port uint16, ln net.Liste
 		t.Fatalf("%s: dial: %v", what, err)
 	}
 	defer func() { _ = c.Close() }()
-	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
+	setListenerDeadline(ln, time.Now().Add(10*time.Second))
 	a, err := ln.Accept()
 	if err != nil {
 		t.Fatalf("%s: the listener accepted nothing: %v", what, err)
@@ -175,7 +205,7 @@ func ownTakenBy(t *testing.T, h *Hooks, port uint16, ln net.Listener, what strin
 		t.Fatalf("%s: %v", what, err)
 	}
 	_ = c.Close()
-	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
+	setListenerDeadline(ln, time.Now().Add(10*time.Second))
 	a, err := ln.Accept()
 	if err != nil {
 		t.Fatalf("%s: the listener accepted nothing: %v", what, err)
@@ -511,7 +541,7 @@ func TestConnectionsOpenedWhileNoAgentRanAreCountedAndTheirDataCharged(t *testin
 		ends:    watchTCPEnds,
 		app:     func() (map[uint32]bool, error) { return appInodes, nil },
 		own: func() (map[uint32]bool, error) {
-			return map[uint32]bool{inodeOf(t, second.IngressParkListener().(*net.TCPListener)): true}, nil
+			return listenerInodes(t, second.IngressParkListener()), nil
 		},
 	}
 	armPark(t, second)

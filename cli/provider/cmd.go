@@ -82,7 +82,7 @@ Java
 
 Docker
 	Alias:
-	alias keploy='sudo docker run --name keploy-ebpf -p 16789:16789 --privileged --pid=host -it -v $(pwd):$(pwd) -w $(pwd) -v /sys/fs/cgroup:/sys/fs/cgroup
+	alias keploy='sudo docker run --name keploy-ebpf --privileged --pid=host -it -v $(pwd):$(pwd) -w $(pwd) -v /sys/fs/cgroup:/sys/fs/cgroup
 	-v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs -v /var/run/docker.sock:/var/run/docker.sock --rm ghcr.io/keploy/keploy'
 
 	Record:
@@ -429,6 +429,10 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		}
 	case "agent":
 		cmd.Flags().Bool("is-docker", c.cfg.Agent.IsDocker, "Flag to check if the application is running in docker")
+		cmd.Flags().Bool("host-network", c.cfg.Agent.HostNetwork, "Agent shares the host network namespace (docker --network host or k8s hostNetwork: true)")
+		if err := cmd.Flags().MarkHidden("host-network"); err != nil {
+			c.logger.Debug("failed to hide the host-network flag", zap.Error(err))
+		}
 		if cmd.Flags().Lookup("debug-file") == nil {
 			cmd.Flags().Bool("debug-file", false, "Write this run's DEBUG log to the file KEPLOY_DEBUG_FILE names (--debug does it too)")
 			if err := cmd.Flags().MarkHidden("debug-file"); err != nil {
@@ -2586,6 +2590,20 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 		c.cfg.Agent.IsDocker = isdocker
+		if cmd.Flags().Lookup("host-network") != nil {
+			if hn, err := cmd.Flags().GetBool("host-network"); err == nil && hn {
+				c.cfg.Agent.HostNetwork = true
+				if strings.TrimSpace(os.Getenv("KEPLOY_HOST_NETWORK")) == "" {
+					_ = os.Setenv("KEPLOY_HOST_NETWORK", "true")
+				}
+			}
+		}
+		if v := strings.TrimSpace(os.Getenv("KEPLOY_HOST_NETWORK")); v == "1" || strings.EqualFold(v, "true") {
+			c.cfg.Agent.HostNetwork = true
+		}
+		if podIP := strings.TrimSpace(os.Getenv("KEPLOY_POD_IP")); podIP != "" {
+			c.cfg.Agent.PodIP = podIP
+		}
 		if isdocker && provenswitch.On() {
 			// keploy's agent container has no Docker socket: it names
 			// container destinations from the list its keploy CLI pushes

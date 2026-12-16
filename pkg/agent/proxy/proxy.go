@@ -3037,21 +3037,30 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on the pre-bound listener when
-	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), marked for the hooks' count as listen marks its own
-	// (adoptListener), or else on p.Port — moving to a free port where taken
-	// and SetPortMover is installed.
+	// Listen only on the exact concrete redirect targets declared by the hooks
+	// (never wildcard 0.0.0.0 or [::]): either adopt the pre-bound listener
+	// held before hook construction (macOS, Windows) after verifying its bound
+	// targets match the hooks' declared redirect targets, or bind now via
+	// listenTargets (moving to a free port where taken and SetPortMover is
+	// installed).
 	var listener net.Listener
+	targets := p.proxyBindTargets()
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
+			if err := verifyTargetsCovered("proxy", targets.Proxy, targets.OptionalV6, pb.ProxyTargets); err != nil {
+				_ = ln.Close()
+				p.detachThenRemoveCA(ctx)
+				endListen()
+				readyChan <- err
+				return err
+			}
 			p.Port = pb.ProxyPort
 			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {
 		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			ln, err := p.listenTargets(ctx, targets.Proxy, uint16(port), targets.OptionalV6)
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
