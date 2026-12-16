@@ -37,6 +37,9 @@
 #   buildkit-failed-step-number-prefix.log  written by hand, cut to the two
 #       steps that matter: the failed step is #2, and #21 met an i/o
 #       timeout and went on.
+#   compose-pull-docker-hub-rate-limit.log  job 149999759456's `docker compose`
+#       pull failure (go-memory-load record_latest_replay_build), verbatim,
+#       timestamps cut: Docker Hub 429 Too Many Requests on postgres:16-alpine.
 set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -259,6 +262,200 @@ else
       echo "ok   - a compile break after a recovered timeout, its ERROR line not text, in $utf8 ($mode): not built again"
     fi
   done
+fi
+
+# --- docker_compose_pull_retry ---
+#
+# run_compose_pull <mode> <backoff_mode> <profiles> <log:code>...
+#   backoff_mode: "zero" sets DOCKER_PULL_RETRY_BACKOFF=0; "default" leaves it
+#   unset and records every sleep argument in $work/sleeps via a fake sleep.
+#   profiles: value for COMPOSE_PROFILES (empty leaves it unset).
+# Records every invocation of fake docker in $work/docker-args.
+run_compose_pull() {
+  local mode="$1" backoff_mode="$2" profiles="$3" spec
+  shift 3
+  : >"$work/outputs"
+  : >"$work/codes"
+  : >"$work/docker-args"
+  : >"$work/sleeps"
+  echo 0 >"$work/attempts"
+  for spec in "$@"; do
+    case "${spec%%:*}" in
+      -) echo >>"$work/outputs" ;;
+      /*) echo "${spec%%:*}" >>"$work/outputs" ;;
+      *) echo "$logs/${spec%%:*}" >>"$work/outputs" ;;
+    esac
+    echo "${spec##*:}" >>"$work/codes"
+  done
+  (
+    if [ "$mode" = strict ]; then set -euo pipefail; fi
+    docker() {
+      printf '%s | profiles=%s\n' "$*" "${COMPOSE_PROFILES:-}" >>"$work/docker-args"
+      fake_build
+    }
+    sleep() {
+      echo "$1" >>"$work/sleeps"
+    }
+    # shellcheck source=docker-build-retry.sh
+    source "$helper"
+    unset DOCKER_PULL_RETRY_BACKOFF
+    if [ "$backoff_mode" = zero ]; then
+      DOCKER_PULL_RETRY_BACKOFF=0
+      export DOCKER_PULL_RETRY_BACKOFF
+    fi
+    if [ -n "$profiles" ]; then
+      COMPOSE_PROFILES="$profiles" DOCKER_PULL_RETRY_ATTEMPTS=$# docker_compose_pull_retry
+    else
+      unset COMPOSE_PROFILES
+      DOCKER_PULL_RETRY_ATTEMPTS=$# docker_compose_pull_retry
+    fi
+  ) >"$work/out" 2>&1
+  rc=$?
+  out="$(LC_ALL=C tr -d '\000' <"$work/out")"
+  tries="$(cat "$work/attempts")"
+}
+
+# 1. Verbatim Docker Hub 429 during compose pull is retried and passes
+#    --policy missing --ignore-buildable with COMPOSE_PROFILES preserved.
+for mode in strict plain; do
+  run_compose_pull "$mode" zero loadtest "compose-pull-docker-hub-rate-limit.log:1" "-:0"
+  if [ "$tries" -ne 2 ] || [ "$rc" -ne 0 ] ||
+    ! grep -qx 'compose pull --policy missing --ignore-buildable | profiles=loadtest' "$work/docker-args"; then
+    fail "docker_compose_pull_retry 429 recovery ($mode): want 2 attempts, rc=0, --policy missing --ignore-buildable and profiles=loadtest; got tries=$tries rc=$rc args=$(cat "$work/docker-args")"
+  else
+    echo "ok   - docker_compose_pull_retry 429 recovery ($mode): retried with --policy missing --ignore-buildable and COMPOSE_PROFILES"
+  fi
+
+  run_compose_pull "$mode" zero "" "compose-pull-docker-hub-rate-limit.log:1" "compose-pull-docker-hub-rate-limit.log:1"
+  if [ "$tries" -ne 2 ] || [ "$rc" -ne 1 ] ||
+    ! grep -q 'did not succeed in 2 attempts' <<<"$out"; then
+    fail "docker_compose_pull_retry 429 exhausted ($mode): want 2 attempts, rc=1; got tries=$tries rc=$rc"
+  else
+    echo "ok   - docker_compose_pull_retry 429 exhausted ($mode): failed after 2 attempts"
+  fi
+done
+
+# 2. Permanent pull errors fail on attempt 1 without retrying.
+perm_log="$work/compose-pull-manifest-unknown.log"
+cat >"$perm_log" <<'EOF'
+ Image postgres:does-not-exist Pulling
+Error response from daemon: manifest for postgres:does-not-exist not found: manifest unknown: manifest unknown
+EOF
+for mode in strict plain; do
+  run_compose_pull "$mode" zero "" "$perm_log:1" "-:0"
+  if [ "$tries" -ne 1 ] || [ "$rc" -ne 1 ] ||
+    ! grep -q 'retrying will not clear' <<<"$out"; then
+    fail "docker_compose_pull_retry permanent error ($mode): want 1 attempt, rc=1; got tries=$tries rc=$rc"
+  else
+    echo "ok   - docker_compose_pull_retry permanent error ($mode): aborted on attempt 1"
+  fi
+done
+
+# 3. Default backoff pacing: rate limits start at 15s (15, 30) to span Docker
+#    Hub's rolling window, while plain transport faults start at 5s (5, 10).
+run_compose_pull strict default "" \
+  "compose-pull-docker-hub-rate-limit.log:1" \
+  "compose-pull-docker-hub-rate-limit.log:1" \
+  "-:0"
+got_sleeps="$(tr '\n' ',' <"$work/sleeps")"
+if [ "$tries" -ne 3 ] || [ "$rc" -ne 0 ] || [ "$got_sleeps" != "15,30," ]; then
+  fail "docker_compose_pull_retry rate-limit default backoff: want sleeps 15,30,; got tries=$tries rc=$rc sleeps=$got_sleeps"
+else
+  echo "ok   - docker_compose_pull_retry rate-limit default backoff: 15s, 30s"
+fi
+
+timeout_log="$work/compose-pull-client-timeout.log"
+cat >"$timeout_log" <<'EOF'
+Error response from daemon: Get "https://registry-1.docker.io/v2/": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)
+EOF
+run_compose_pull strict default "" "$timeout_log:1" "$timeout_log:1" "-:0"
+got_sleeps="$(tr '\n' ',' <"$work/sleeps")"
+if [ "$tries" -ne 3 ] || [ "$rc" -ne 0 ] || [ "$got_sleeps" != "5,10," ]; then
+  fail "docker_compose_pull_retry transport default backoff: want sleeps 5,10,; got tries=$tries rc=$rc sleeps=$got_sleeps"
+else
+  echo "ok   - docker_compose_pull_retry transport default backoff: 5s, 10s"
+fi
+
+# 4. Non-UTF-8 bytes in a compose pull failure log still match under UTF-8 locale.
+if [ -n "$utf8" ]; then
+  bin_pull="$work/compose-pull-binary-429.log"
+  {
+    printf ' Image postgres:16-alpine Pulling \377\376\n'
+    cat "$logs/compose-pull-docker-hub-rate-limit.log"
+  } >"$bin_pull"
+  LC_ALL="$utf8" run_compose_pull strict zero "" "$bin_pull:1" "-:0"
+  if [ "$tries" -ne 2 ] || [ "$rc" -ne 0 ]; then
+    fail "docker_compose_pull_retry non-UTF-8 log in $utf8: want 2 attempts, rc=0; got tries=$tries rc=$rc"
+  else
+    echo "ok   - docker_compose_pull_retry non-UTF-8 log in $utf8: retried"
+  fi
+fi
+
+# 5. Static invariant: every script under test_workflow_scripts/ that builds
+#    with `docker_build_retry docker compose build` must also pre-pull compose
+#    service images via `docker_compose_pull_retry` (and include any compose
+#    `--profile <name>` it runs via COMPOSE_PROFILES=<name>).
+check_compose_pull_guard() {
+  local script="$1" prof
+  if ! grep -Eq '^[[:space:]]*docker_build_retry[[:space:]]+docker[[:space:]]+compose[[:space:]]+build([[:space:]]|$)' "$script"; then
+    return 0
+  fi
+  if ! grep -Eq '(^|[[:space:]])docker_compose_pull_retry([[:space:]]|$)' "$script"; then
+    echo "missing docker_compose_pull_retry in $script"
+    return 1
+  fi
+  prof="$(sed -n 's/.*docker[[:space:]]\{1,\}compose[[:space:]]\{1,\}--profile[[:space:]]\{1,\}\([A-Za-z0-9_-]\{1,\}\).*/\1/p' "$script" | sort -u)"
+  for p in $prof; do
+    if ! grep -Eq "COMPOSE_PROFILES=.*${p}.*docker_compose_pull_retry" "$script"; then
+      echo "missing COMPOSE_PROFILES=$p on docker_compose_pull_retry in $script"
+      return 1
+    fi
+  done
+  return 0
+}
+
+checked_compose_scripts=0
+while IFS= read -r script; do
+  case "$script" in
+    *.tests.sh) continue ;;
+  esac
+  if grep -Eq '^[[:space:]]*docker_build_retry[[:space:]]+docker[[:space:]]+compose[[:space:]]+build([[:space:]]|$)' "$script"; then
+    checked_compose_scripts=$((checked_compose_scripts + 1))
+    if ! guard_err="$(check_compose_pull_guard "$script")"; then
+      fail "compose pull guard: $guard_err"
+    fi
+  fi
+done < <(find "$here" -name '*.sh' -type f | LC_ALL=C sort)
+
+if [ "$checked_compose_scripts" -lt 7 ]; then
+  fail "compose pull guard: expected at least 7 compose-build scripts, found $checked_compose_scripts"
+else
+  echo "ok   - compose pull guard: all $checked_compose_scripts compose-build scripts pre-pull with docker_compose_pull_retry"
+fi
+
+# Negative checks proving the guard catches regressions.
+bad_no_pull="$work/bad-no-pull.sh"
+cat >"$bad_no_pull" <<'EOF'
+#!/usr/bin/env bash
+docker_build_retry docker compose build
+EOF
+if check_compose_pull_guard "$bad_no_pull" >/dev/null 2>&1; then
+  fail "compose pull guard negative check: failed to catch missing docker_compose_pull_retry"
+else
+  echo "ok   - compose pull guard negative check: caught missing docker_compose_pull_retry"
+fi
+
+bad_no_profile="$work/bad-no-profile.sh"
+cat >"$bad_no_profile" <<'EOF'
+#!/usr/bin/env bash
+docker_build_retry docker compose build
+docker_compose_pull_retry
+docker compose --profile loadtest run --rm k6
+EOF
+if check_compose_pull_guard "$bad_no_profile" >/dev/null 2>&1; then
+  fail "compose pull guard negative check: failed to catch missing COMPOSE_PROFILES=loadtest"
+else
+  echo "ok   - compose pull guard negative check: caught missing COMPOSE_PROFILES=loadtest"
 fi
 
 if [ "$failures" -gt 0 ]; then
