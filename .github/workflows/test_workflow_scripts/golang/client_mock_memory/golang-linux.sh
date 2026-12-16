@@ -16,6 +16,7 @@
 # peaks above the largest mocks.yaml.
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pokeapi-fixture.sh"
 
 echo "$RECORD_BIN"
 echo "$REPLAY_BIN"
@@ -27,6 +28,8 @@ CLI_PEAK_LIMIT_MB="${CLI_PEAK_LIMIT_MB:-300}"
 
 rm -f ./keploy.yml
 rm -rf keploy/
+
+pokeapi_fixture_start
 
 go_retry build -o http-pokeapi || exit 1
 echo "go binary built"
@@ -63,8 +66,13 @@ send_request() {
 }
 
 send_request &
+req_pid=$!
 "$RECORD_BIN" record -c "./http-pokeapi" --generateGithubActions=false 2>&1 | tee record_logs.txt
-wait
+wait "$req_pid" || {
+    echo "::error::background send_request failed"
+    exit 1
+}
+pokeapi_fixture_stop
 if grep "ERROR" record_logs.txt; then
     echo "::error::Error found in the recording"
     exit 1
