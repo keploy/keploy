@@ -22,6 +22,20 @@
 #                         service or of the network is tried again with
 #                         backoff; any other failure (no identity, a locked
 #                         keychain) ends it at once.
+#   verify-signer BIN     verify BIN's strict codesign signature, hardened
+#                         runtime flag, secure timestamp, Authority
+#                         (NOTARIZE_IDENTITY) and TeamIdentifier
+#                         (NOTARIZE_EXPECTED_TEAM_ID).
+#   check-cert            inspect the keychain leaf certificate for
+#                         NOTARIZE_IDENTITY (failing if missing or ambiguous):
+#                         warn (< NOTARIZE_CERT_WARN_DAYS, exits 0 with a
+#                         ::warning:: annotation and GITHUB_STEP_SUMMARY note)
+#                         and fail (< NOTARIZE_CERT_FAIL_DAYS, exits 1 with
+#                         ::error::).
+#   check-macho-cert BIN  extract the embedded CMS Developer ID Application
+#                         leaf certificate from a thin 64-bit Mach-O binary
+#                         and apply the same two-tier expiry check without
+#                         touching any keychain or secrets.
 #   submit BIN STATE      zip BIN alone with ditto, keep the zip and its
 #                         SHA-256 in the directory STATE, send the zip to
 #                         Apple without waiting, and keep the submission id
@@ -52,8 +66,10 @@
 # and are never printed.
 #
 # Exit codes (release.yml branches on none of them; keep them stable):
-#   0  signed; submitted; resume answered; or Apple accepted this zip
-#   1  a final failure: a refusal another try cannot fix, Apple's Invalid or
+#   0  signed; verified; cert valid or in warn tier; submitted; resume
+#      answered; or Apple accepted this zip
+#   1  a final failure: a refusal another try cannot fix, signer mismatch,
+#      cert missing/ambiguous/within fail threshold, Apple's Invalid or
 #      Rejected, an answer that is not one of Apple's, no submission id
 #   2  usage error or missing input
 #   5  Apple's services or the network failed on every try, or the wait's
@@ -61,7 +77,15 @@
 #      a rerun of the job resumes it
 #
 # Inputs (environment):
-#   NOTARIZE_IDENTITY     sign: the codesign identity
+#   NOTARIZE_IDENTITY     sign, verify-signer, check-cert: the codesign identity
+#   NOTARIZE_EXPECTED_TEAM_ID
+#                         verify-signer: pinned Apple Developer Team ID
+#   NOTARIZE_CERT_WARN_DAYS
+#                         check-cert, check-macho-cert: warn threshold in days
+#                         (exits 0 with ::warning:: and step summary)       (60)
+#   NOTARIZE_CERT_FAIL_DAYS
+#                         check-cert, check-macho-cert: hard-fail threshold
+#                         in days (exits 1 with ::error::)                   (7)
 #   NOTARIZE_APPLE_ID, NOTARIZE_TEAM_ID, NOTARIZE_PASSWORD
 #                         submit and wait: the Apple ID, its team and its
 #                         app-specific password
@@ -70,8 +94,10 @@
 #   NOTARIZE_ATTEMPTS     tries of one codesign, submit or log call       (5)
 #   NOTARIZE_BACKOFF_S    the first wait after a failed call, doubling up
 #                         to 300                                         (15)
-#   NOTARIZE_XCRUN, NOTARIZE_CODESIGN, NOTARIZE_DITTO
-#                         the tools                  (xcrun, codesign, ditto)
+#   NOTARIZE_XCRUN, NOTARIZE_CODESIGN, NOTARIZE_DITTO, NOTARIZE_SECURITY,
+#   NOTARIZE_OPENSSL, NOTARIZE_PYTHON3
+#                         the tools (xcrun, codesign, ditto, security,
+#                         openssl, python3)
 #
 # Tests: notarize-darwin.tests.sh, run by linux-ci-scripts.yml.
 set -u
@@ -259,37 +285,43 @@ cmd_verify_signer() {
 }
 
 check_leaf_cert_pem() {
-  local pem=$1 label=$2 enddate fail_secs warn_secs msg
+  local subcmd=$1 pem=$2 label=$3 enddate fail_secs warn_secs msg
   enddate=$(printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -enddate 2>&1)
   rc=$?
-  [ "$rc" -eq 0 ] || die 1 "check-cert: could not read expiry of '${label}': $enddate"
+  [ "$rc" -eq 0 ] || die 1 "${subcmd}: could not read expiry of '${label}': $enddate"
   fail_secs=$((CERT_FAIL_DAYS * 86400))
   warn_secs=$((CERT_WARN_DAYS * 86400))
   if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$fail_secs" >/dev/null 2>&1; then
-    die 1 "check-cert: signing certificate '${label}' expires within ${CERT_FAIL_DAYS} days (${enddate}); renew before releasing"
+    msg="signing certificate '${label}' expires within ${CERT_FAIL_DAYS} days (${enddate}); renew before releasing"
+    printf '::error::%s: %s: %s\n' "$me" "$subcmd" "$msg"
+    die 1 "${subcmd}: $msg"
   fi
   if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$warn_secs" >/dev/null 2>&1; then
     msg="signing certificate '${label}' expires within ${CERT_WARN_DAYS} days (${enddate}); renew before hard-fail threshold (${CERT_FAIL_DAYS} days)"
-    printf '::warning::%s: %s\n' "$me" "$msg"
-    log "WARNING: $msg"
+    printf '::warning::%s: %s: %s\n' "$me" "$subcmd" "$msg"
+    log "${subcmd}: WARNING: $msg"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       printf '### macOS Signing Certificate Expiry Warning\n\n- %s\n' "$msg" >>"$GITHUB_STEP_SUMMARY"
     fi
     return 0
   fi
-  log "signing certificate '${label}' is valid for at least ${CERT_WARN_DAYS} days (${enddate})"
+  log "${subcmd}: signing certificate '${label}' is valid for at least ${CERT_WARN_DAYS} days (${enddate})"
 }
 
 cmd_check_cert() {
   [ $# -eq 0 ] || usage
   [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "check-cert: NOTARIZE_IDENTITY is not set"
-  local pem
-  pem=$("$SECURITY" find-certificate -c "$NOTARIZE_IDENTITY" -p 2>&1)
+  local pem cert_count
+  pem=$("$SECURITY" find-certificate -a -c "$NOTARIZE_IDENTITY" -p 2>&1)
   rc=$?
-  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$pem" | grep -q 'BEGIN CERTIFICATE'; then
+  cert_count=$(printf '%s\n' "$pem" | grep -c 'BEGIN CERTIFICATE')
+  if [ "$rc" -ne 0 ] || [ "$cert_count" -eq 0 ]; then
     die 1 "check-cert: could not find signing certificate '${NOTARIZE_IDENTITY}' in keychain: $pem"
   fi
-  check_leaf_cert_pem "$pem" "$NOTARIZE_IDENTITY"
+  if [ "$cert_count" -gt 1 ]; then
+    die 1 "check-cert: ambiguous signing certificate '${NOTARIZE_IDENTITY}' in keychain (matched ${cert_count} certificates)"
+  fi
+  check_leaf_cert_pem check-cert "$pem" "$NOTARIZE_IDENTITY"
 }
 
 cmd_check_macho_cert() {
@@ -317,6 +349,9 @@ for _ in range(ncmds):
         sys.stderr.write("malformed Mach-O load command\n")
         sys.exit(1)
     if cmd == 0x1D:
+        if cmdsize < 16 or pos + 16 > len(data):
+            sys.stderr.write("truncated LC_CODE_SIGNATURE command\n")
+            sys.exit(1)
         sig_off, sig_size = struct.unpack_from("<II", data, pos + 8)
     pos += cmdsize
 if sig_off is None or sig_off + sig_size > len(data) or sig_size < 12:
@@ -372,7 +407,7 @@ sys.exit(1)
     die 1 "check-macho-cert: no Developer ID Application leaf certificate found in $bin CMS signature"
   fi
   subj=$(printf '%s\n' "$leaf_pem" | "$OPENSSL" x509 -noout -subject 2>/dev/null || echo "$bin")
-  check_leaf_cert_pem "$leaf_pem" "$subj"
+  check_leaf_cert_pem check-macho-cert "$leaf_pem" "$subj"
 }
 
 cmd_submit() {

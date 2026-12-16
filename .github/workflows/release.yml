@@ -223,8 +223,9 @@ jobs:
     runs-on: macos-latest
     env:
       NOTARY_STATE: notary-state
-      # Flip DARWIN_SIGNER_NAME in one place when the Developer ID certificate
-      # moves to the organization Apple account.
+      # Flip DARWIN_SIGNER_NAME (and DARWIN_TEAM_ID / NOTARIZE_APPLE_ID if the
+      # Apple team changes) when the Developer ID certificate moves to the
+      # organization Apple account.
       DARWIN_TEAM_ID: U556F4ET6E
       DARWIN_SIGNER_NAME: "Shubham Jain"
     steps:
@@ -343,7 +344,7 @@ jobs:
           NOTARIZE_WAIT_S: '5400'
         run: bash .github/scripts/macos/notarize-darwin.sh wait "$NOTARY_STATE" dist/keploy_darwin_arm64/keploy
 
-      - name: Verify accepted macOS code signature
+      - name: Re-check signer identity of the binary from the accepted zip
         env:
           NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
           NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}

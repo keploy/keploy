@@ -114,6 +114,7 @@ on:
       - '.github/workflows/golang_docker.yml'
       - '.github/scripts/macos/notarize-darwin.sh'
       - '.github/scripts/macos/notarize-darwin.tests.sh'
+      - '.github/workflows/darwin-cert-expiry-check.yml'
       - '.github/workflows/release.yml'
       - 'goreleaser.yaml'
       - '.github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh'
@@ -154,6 +155,7 @@ on:
       - '.github/workflows/golang_docker.yml'
       - '.github/scripts/macos/notarize-darwin.sh'
       - '.github/scripts/macos/notarize-darwin.tests.sh'
+      - '.github/workflows/darwin-cert-expiry-check.yml'
       - '.github/workflows/release.yml'
       - 'goreleaser.yaml'
       - '.github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh'
@@ -347,7 +349,7 @@ jobs:
         run: bash .github/workflows/test_workflow_scripts/golang/echo_sql/golang-docker.tests.sh
 
   notarize-darwin:
-    # Two hundred and forty checks against stand-ins, about ten seconds:
+    # Unit and workflow checks against stand-ins, about ten seconds:
     # only the bound cases wait, 2 s each, for real.
     timeout-minutes: 5
     runs-on: ubuntu-latest

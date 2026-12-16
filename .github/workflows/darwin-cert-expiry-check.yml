@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
 jobs:
   check-darwin-cert:
     runs-on: ubuntu-latest
@@ -19,9 +23,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Inspect latest release macOS binary signing certificate
+        # This weekly check gates nothing, so FAIL_DAYS == WARN_DAYS == 60 makes
+        # the scheduled run fail loudly (triggering GitHub notification emails)
+        # once the certificate is within 60 days of expiry.
+        # Note: this inspects the last RELEASED darwin binary (releases/latest),
+        # so it lags a certificate renewal until the next release tag is cut.
         env:
           NOTARIZE_CERT_WARN_DAYS: "60"
-          NOTARIZE_CERT_FAIL_DAYS: "7"
+          NOTARIZE_CERT_FAIL_DAYS: "60"
         run: |
           set -euo pipefail
           tmp=$(mktemp -d)
