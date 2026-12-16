@@ -137,9 +137,13 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 			"8: {\n  1: " + noiseMark + ": varint\n  2: 6\n}\n8: {\n  2: 9\n}", nil,
 			[]matcher.NoiseSkip{{Path: "8", Reason: matcher.NoiseSkipUnstableOrder}}},
 		// An element that is no message (bytes) is the one leaf of its
-		// value; a list of groups is one of messages.
-		{"bytes drifted in a list of messages, swapped", "3: {\"p\"}\n3: {1: 5}", "3: {1: 5}\n3: {\"q\"}", nil,
-			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}},
+		// value; a list of groups is one of messages. A list with an
+		// element that is no message is read as bytes, each element one
+		// value: one value shared ({1: 5}), and the others changed, is a
+		// window that slid ([p, x] to [x, q]), no reorder (as a JSON array
+		// of scalars), and every element changed there, so its path is
+		// learned.
+		{"bytes drifted in a list of messages, swapped", "3: {\"p\"}\n3: {1: 5}", "3: {1: 5}\n3: {\"q\"}", []string{"3"}, nil},
 		{"bytes kept beside messages swapped", "3: {\"p\"}\n3: {1: 5}\n3: {1: 6}", "3: {\"p\"}\n3: {1: 6}\n3: {1: 5}", nil,
 			[]matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"groups swapped", "7: !{1: 1}\n7: !{1: 2}", "7: !{1: 2}\n7: !{1: 1}", nil,
@@ -161,28 +165,29 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 		{"a field of another wire shape in a reordered occurrence, drifted in another", "2: {\n  1: {\n    1: 1\n    5: 3\n  }\n  1: {\n    1: 2\n    5: 4\n  }\n}\n2: {\n  1: {5: 5}\n  1: {5: 6}\n}",
 			"2: {\n  1: {\n    1: 2\n    5: 4\n  }\n  1: {\n    1: 1\n    5: {\"x\"}\n  }\n}\n2: {\n  1: {5: 7}\n  1: {5: 8}\n}", nil,
 			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.5", Reason: matcher.NoiseSkipStructural}}},
-		// Values that drifted in the reordered occurrence too: which
-		// element became which there is unknowable, so whether it drifted,
-		// or gained or lost elements, is too.
+		// Values that drifted in the reordered occurrence too: its
+		// elements pair by their ids (keploy/enterprise#4091), so the drift
+		// is learned in every element of both, and the reorder said.
 		{"a value drifted in a reordered occurrence and in another", "2: {\n  1: {\n    1: 1\n    2: 9\n  }\n  1: {\n    1: 2\n    2: 9\n  }\n}\n2: {\n  1: {2: 5}\n  1: {2: 6}\n}",
-			"2: {\n  1: {\n    1: 2\n    2: 4\n  }\n  1: {\n    1: 1\n    2: 3\n  }\n}\n2: {\n  1: {2: 7}\n  1: {2: 8}\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.2", Reason: matcher.NoiseSkipOrderAmbiguous}}},
+			"2: {\n  1: {\n    1: 2\n    2: 4\n  }\n  1: {\n    1: 1\n    2: 3\n  }\n}\n2: {\n  1: {2: 7}\n  1: {2: 8}\n}", []string{"2.1.2"},
+			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"lengths swapped between a reordered occurrence's elements, a value drifted", "2: {\n  1: {\n    1: 1\n    3: 5\n    3: 6\n  }\n  1: {\n    1: 2\n    3: 7\n    3: 8\n    3: 9\n  }\n}\n2: {\n  1: {3: 10}\n  1: {3: 11}\n}",
 			"2: {\n  1: {\n    1: 2\n    3: 7\n    3: 8\n  }\n  1: {\n    1: 1\n    3: 5\n    3: 6\n    3: 12\n  }\n}\n2: {\n  1: {3: 20}\n  1: {3: 21}\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.3", Reason: matcher.NoiseSkipOrderAmbiguous}}},
+			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.3", Reason: matcher.NoiseSkipArrayLength}}},
 		{"a field moved between a reordered occurrence's elements", "2: {\n  1: {\n    1: 1\n    3: 5\n  }\n  1: {1: 2}\n}\n2: {\n  1: {3: 7}\n  1: {3: 8}\n}",
 			"2: {\n  1: {\n    1: 2\n    3: 9\n  }\n  1: {1: 1}\n}\n2: {\n  1: {3: 17}\n  1: {3: 18}\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.3", Reason: matcher.NoiseSkipOrderAmbiguous}}},
+			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.3", Reason: matcher.NoiseSkipStructural}}},
 		{"a list reordered in one occurrence, a field added in another's element", "2: {\n  1: {1: 1}\n  1: {1: 2}\n}\n2: {\n  1: {1: 5}\n  1: {1: 6}\n}",
 			"2: {\n  1: {1: 2}\n  1: {1: 1}\n}\n2: {\n  1: {1: 5}\n  1: {\n    1: 6\n    9: 1\n  }\n}", nil,
 			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.9", Reason: matcher.NoiseSkipStructural}}},
 		{"a list reordered in one occurrence, added in another", "2: {\n  1: {1: 1}\n  1: {1: 2}\n}\n2: {\n  5: 1\n}",
 			"2: {\n  1: {1: 2}\n  1: {1: 1}\n}\n2: {\n  1: {1: 3}\n  5: 1\n}", nil,
 			[]matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipStructural}, {Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}},
-		// A list reordered inside a list reordered is said by the outer one.
+		// A list reordered inside a list reordered: the outer elements pair
+		// (by field 3), and each pair's inner list is reordered too.
 		{"a list reordered inside a list reordered", "2: {\n  1: {1: 1}\n  1: {1: 2}\n  3: 1\n}\n2: {\n  1: {1: 1}\n  1: {1: 2}\n  3: 2\n}",
 			"2: {\n  1: {1: 2}\n  1: {1: 1}\n  3: 2\n}\n2: {\n  1: {1: 2}\n  1: {1: 1}\n  3: 1\n}", nil,
-			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipUnstableOrder}}},
+			[]matcher.NoiseSkip{{Path: "2", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}},
 		// Long values, kept as their digests, still tell elements apart.
 		{"two messages of long ids swapped", "9: {\n  1: {\"0123456789-0123456789-0123456789-aaaa\"}\n}\n9: {\n  1: {\"0123456789-0123456789-0123456789-bbbb\"}\n}",
 			"9: {\n  1: {\"0123456789-0123456789-0123456789-bbbb\"}\n}\n9: {\n  1: {\"0123456789-0123456789-0123456789-aaaa\"}\n}", nil,
@@ -197,8 +202,13 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 			[]matcher.NoiseSkip{{Path: "2.3", Reason: matcher.NoiseSkipUnstableOrder}}},
 		{"names swapped between elements that kept their ids", "4: {\n  1: 1\n  2: {\"a\"}\n}\n4: {\n  1: 2\n  2: {\"b\"}\n}", "4: {\n  1: 1\n  2: {\"b\"}\n}\n4: {\n  1: 2\n  2: {\"a\"}\n}", nil,
 			[]matcher.NoiseSkip{{Path: "4.2", Reason: matcher.NoiseSkipUnstableOrder}}},
-		{"a value at another index, the other drifted", "4: {\"a\"}\n4: {\"b\"}", "4: {\"b\"}\n4: {\"b\"}", nil,
-			[]matcher.NoiseSkip{{Path: "4", Reason: matcher.NoiseSkipUnstableOrder}}},
+		// A list of scalars that does not hold the same values is no
+		// reorder (as a JSON array of scalars): compared by position, one
+		// element drifted and the other held, by chance, its elements
+		// having nothing to pair them by but their values. It is named by
+		// one path, learned as a JSON array of scalars is
+		// (TestScalarListNoiseMatchesJSON).
+		{"a value at another index, the other drifted", "4: {\"a\"}\n4: {\"b\"}", "4: {\"b\"}\n4: {\"b\"}", []string{"4"}, nil},
 		// No element holds another's values: each drifted in place.
 		{"two messages, each drifted in place", "4: {\n  1: 1\n  2: 5\n}\n4: {\n  1: 2\n  2: 6\n}", "4: {\n  1: 1\n  2: 7\n}\n4: {\n  1: 2\n  2: 8\n}", []string{"4.2"}, nil},
 		{"bytes after a message", "1: {2: 3}", "1: {2: 4}\n`ffff`", nil,
@@ -236,30 +246,56 @@ func TestProtoscopeNoisePaths_RefusesWhatNoPathMayExcuse(t *testing.T) {
 	}
 }
 
-// Compared ignoring order, the matcher sorted a repeated field's elements
-// before pairing them: a drift inside a repeated field of messages cannot be
-// placed in one element, so it is refused as ORDER_AMBIGUOUS. A repeated
-// field of strings is one path however its elements pair, and a field of
-// a message that is not repeated is learned as with order kept.
+// Compared ignoring order, the matcher compared a sorted copy of each side:
+// the learner pairs a repeated field's elements by what they hold
+// (keploy/enterprise#4091), so a drift inside them is attributed to its
+// element, as with order kept, and no order is said. A repeated field of
+// strings is one path however its elements pair, and a field of a message
+// that is not repeated is learned as with order kept.
 func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 	rec := "3: {\n  1: {\"m-1\"}\n  2: {\"Alpha\"}\n}\n3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}"
 	live := "3: {\n  1: {\"z-9\"}\n  2: {\"Alpha\"}\n}\n3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}"
-	paths, skipped := ProtoscopeNoisePaths(rec, live, true)
-	if len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "3.1", Reason: matcher.NoiseSkipOrderAmbiguous}) {
-		t.Fatalf("ignoring order, a list of messages: paths %v skipped %v; want 3.1 ORDER_AMBIGUOUS", paths, skipped)
-	}
-	if paths, skipped := ProtoscopeNoisePaths(rec, live, false); len(paths) != 0 || len(skipped) != 1 || skipped[0].Reason != matcher.NoiseSkipOverBroad {
-		t.Fatalf("order kept, a list of messages: paths %v skipped %v; want 3.1 OVER_BROAD", paths, skipped)
+	overBroad := []matcher.NoiseSkip{{Path: "3.1", Reason: matcher.NoiseSkipOverBroad}}
+	for _, ignoreOrdering := range []bool{true, false} {
+		// One element's id drifted, the other's did not: 3.1 would silence
+		// the steady one.
+		if paths, skipped := ProtoscopeNoisePaths(rec, live, ignoreOrdering); len(paths) != 0 || !slices.Equal(skipped, overBroad) {
+			t.Fatalf("ignoreOrdering=%v, a list of messages: paths %v skipped %v; want 3.1 OVER_BROAD", ignoreOrdering, paths, skipped)
+		}
 	}
 	// The elements in another order (as the matcher sorted them), one
-	// drifted: no reorder, since order was asked not to matter.
+	// drifted: paired by their names, the drift is the id's, in one
+	// element; no reorder, since order was asked not to matter.
 	sorted := "3: {\n  1: {\"p-2\"}\n  2: {\"Beta\"}\n}\n3: {\n  1: {\"z-9\"}\n  2: {\"Alpha\"}\n}"
-	paths, skipped = ProtoscopeNoisePaths(rec, sorted, true)
-	if len(paths) != 0 || len(skipped) == 0 || slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool { return s.Reason != matcher.NoiseSkipOrderAmbiguous }) {
-		t.Fatalf("ignoring order, a list of messages in another order: paths %v skipped %v; want ORDER_AMBIGUOUS only", paths, skipped)
+	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, true); len(paths) != 0 || !slices.Equal(skipped, overBroad) {
+		t.Fatalf("ignoring order, a list of messages in another order: paths %v skipped %v; want 3.1 OVER_BROAD", paths, skipped)
 	}
-	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}) {
-		t.Fatalf("order kept, a list of messages in another order: paths %v skipped %v; want 3 UNSTABLE_ORDER", paths, skipped)
+	if paths, skipped := ProtoscopeNoisePaths(rec, sorted, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "3.1", Reason: matcher.NoiseSkipOverBroad}}) {
+		t.Fatalf("order kept, a list of messages in another order: paths %v skipped %v; want 3 UNSTABLE_ORDER, 3.1 OVER_BROAD", paths, skipped)
+	}
+	// Every element's stamp drifted, the elements sorted otherwise: learned
+	// for every element, whatever their order (before, ORDER_AMBIGUOUS).
+	stamped := "3: {\n  1: {\"m-1\"}\n  4: {\"t1\"}\n}\n3: {\n  1: {\"p-2\"}\n  4: {\"t2\"}\n}"
+	stampedLive := "3: {\n  1: {\"p-2\"}\n  4: {\"t4\"}\n}\n3: {\n  1: {\"m-1\"}\n  4: {\"t3\"}\n}"
+	if paths, skipped := ProtoscopeNoisePaths(stamped, stampedLive, true); !slices.Equal(paths, []string{"3.4"}) || len(skipped) != 0 {
+		t.Fatalf("ignoring order, every element's stamp drifted: paths %v skipped %v; want [3.4]", paths, skipped)
+	}
+	if paths, skipped := ProtoscopeNoisePaths(stamped, stampedLive, false); !slices.Equal(paths, []string{"3.4"}) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipUnstableOrder}}) {
+		t.Fatalf("order kept, every element's stamp drifted and reordered: paths %v skipped %v; want [3.4], 3 UNSTABLE_ORDER", paths, skipped)
+	}
+	// An element replaced by one with nothing in common while another
+	// moved: no pairing tells which became which, and the list is refused
+	// at its field, as the JSON learner refuses an array it cannot pair.
+	replaced := "3: {\n  1: {\"q-7\"}\n  4: {\"t5\"}\n}\n3: {\n  1: {\"m-1\"}\n  4: {\"t1\"}\n}"
+	if paths, skipped := ProtoscopeNoisePaths(stamped, replaced, true); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "3", Reason: matcher.NoiseSkipOrderAmbiguous}}) {
+		t.Fatalf("ignoring order, an element replaced: paths %v skipped %v; want 3 ORDER_AMBIGUOUS", paths, skipped)
+	}
+	// A list of messages that grew: no element pairs by position in a
+	// sorted copy.
+	if paths, skipped := ProtoscopeNoisePaths(stamped, stampedLive+"\n3: {\n  1: {\"r-3\"}\n}", true); len(paths) != 0 || !slices.ContainsFunc(skipped, func(s matcher.NoiseSkip) bool {
+		return s == matcher.NoiseSkip{Path: "3.4", Reason: matcher.NoiseSkipOrderAmbiguous}
+	}) {
+		t.Fatalf("ignoring order, a longer list of messages: paths %v skipped %v; want 3.4 ORDER_AMBIGUOUS", paths, skipped)
 	}
 	// A leaf is a value as the diff reads it: a bool by its truth (the
 	// schema's), so an element's bool written as 2 shares its truth with
@@ -292,28 +328,36 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 		t.Fatalf("defaults written out: paths %v skipped %v; want [4.2]", paths, skipped)
 	}
 	// A proto3 field left out in a reordered occurrence is its default, a
-	// value: it drifted there, by which element became which, unknowable.
+	// value: paired by their ids, the element holding it drifted there, as
+	// every element of the other occurrence did.
 	implicitShapes := map[string]models.GrpcFieldShape{"2.1.5": {Kind: models.GrpcFieldScalar, ImplicitPresence: true}}
 	implicitRec, implicitLive := "2: {\n  1: {\n    1: 1\n    5: 3\n  }\n  1: {1: 2}\n}\n2: {\n  1: {5: 5}\n  1: {5: 6}\n}", "2: {\n  1: {1: 2}\n  1: {1: 1}\n}\n2: {\n  1: {5: 7}\n  1: {5: 8}\n}"
-	if paths, skipped := protoscopeNoisePathsWith(implicitRec, implicitLive, implicitShapes, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.5", Reason: matcher.NoiseSkipOrderAmbiguous}}) {
-		t.Fatalf("a default left out in a reordered occurrence: paths %v skipped %v; want 2.1 UNSTABLE_ORDER, 2.1.5 ORDER_AMBIGUOUS", paths, skipped)
+	if paths, skipped := protoscopeNoisePathsWith(implicitRec, implicitLive, implicitShapes, nil, false); !slices.Equal(paths, []string{"2.1.5"}) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+		t.Fatalf("a default left out in a reordered occurrence: paths %v skipped %v; want [2.1.5], 2.1 UNSTABLE_ORDER", paths, skipped)
 	}
-	if paths, skipped := protoscopeNoisePathsWith(implicitLive, implicitRec, implicitShapes, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}, {Path: "2.1.5", Reason: matcher.NoiseSkipOrderAmbiguous}}) {
-		t.Fatalf("a default written as a value in a reordered occurrence: paths %v skipped %v; want 2.1 UNSTABLE_ORDER, 2.1.5 ORDER_AMBIGUOUS", paths, skipped)
+	if paths, skipped := protoscopeNoisePathsWith(implicitLive, implicitRec, implicitShapes, nil, false); !slices.Equal(paths, []string{"2.1.5"}) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+		t.Fatalf("a default written as a value in a reordered occurrence: paths %v skipped %v; want [2.1.5], 2.1 UNSTABLE_ORDER", paths, skipped)
 	}
 	if paths, skipped := protoscopeNoisePathsWith(implicitRec, implicitLive, nil, nil, false); len(paths) != 0 || !slices.Contains(skipped, matcher.NoiseSkip{Path: "2.1.5", Reason: matcher.NoiseSkipStructural}) {
 		t.Fatalf("a field left out in a reordered occurrence, no schema: paths %v skipped %v; want 2.1.5 STRUCTURAL", paths, skipped)
 	}
 	// Held only in the reordered occurrence: absent on one side is its
-	// default there, a value that differs, which teaches no path; written
-	// out, the default is the field absent.
-	for _, rec := range []string{"2: {\n  1: {\n    1: 1\n    5: 3\n  }\n  1: {1: 2}\n}", "2: {\n  1: {\n    1: 1\n    5: 0\n  }\n  1: {1: 2}\n}"} {
+	// default there, a value that differs in the element holding it, paired
+	// by its id, which is learned as it is in a list in order; written out,
+	// the default is the field absent, and nothing differs.
+	for _, c := range []struct {
+		rec   string
+		paths []string
+	}{
+		{"2: {\n  1: {\n    1: 1\n    5: 3\n  }\n  1: {1: 2}\n}", []string{"2.1.5"}},
+		{"2: {\n  1: {\n    1: 1\n    5: 0\n  }\n  1: {1: 2}\n}", nil},
+	} {
 		live := "2: {\n  1: {1: 2}\n  1: {1: 1}\n}"
-		if paths, skipped := protoscopeNoisePathsWith(rec, live, implicitShapes, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
-			t.Fatalf("%q -> %q: paths %v skipped %v; want 2.1 UNSTABLE_ORDER alone", rec, live, paths, skipped)
+		if paths, skipped := protoscopeNoisePathsWith(c.rec, live, implicitShapes, nil, false); !slices.Equal(paths, c.paths) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+			t.Fatalf("%q -> %q: paths %v skipped %v; want %v, 2.1 UNSTABLE_ORDER", c.rec, live, paths, skipped, c.paths)
 		}
-		if paths, skipped := protoscopeNoisePathsWith(live, rec, implicitShapes, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
-			t.Fatalf("%q -> %q: paths %v skipped %v; want 2.1 UNSTABLE_ORDER alone", live, rec, paths, skipped)
+		if paths, skipped := protoscopeNoisePathsWith(live, c.rec, implicitShapes, nil, false); !slices.Equal(paths, c.paths) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+			t.Fatalf("%q -> %q: paths %v skipped %v; want %v, 2.1 UNSTABLE_ORDER", live, c.rec, paths, skipped, c.paths)
 		}
 	}
 	// A default written out there, on one side or both, is the field
@@ -341,7 +385,10 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 		order           bool
 	}{
 		{"varints swapped", "2: {`010203`}", "2: {`030102`}", packed, true},
+		// The values both sides hold (1, 3) came in another order: a
+		// reorder beside a drift, as a JSON array of scalars.
 		{"varints swapped, one drifted", "2: {`010203`}", "2: {`030104`}", packed, true},
+		{"varints slid", "2: {`010203`}", "2: {`020304`}", packed, false},
 		{"varints drifted in place", "2: {`010203`}", "2: {`010204`}", packed, false},
 		{"fixed32s swapped", "2: {`0100000002000000`}", "2: {`0200000001000000`}", fixed, true},
 		{"fixed32s drifted in place", "2: {`0100000002000000`}", "2: {`0100000003000000`}", fixed, false},
@@ -371,14 +418,25 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 		}
 	}
 	// A packed list in a list's elements is its elements, each at its
-	// index, as written unpacked: both encodings are judged alike.
+	// index, as written unpacked, for the order rule: each element holds
+	// most of the other's list, but its id pairs it in place, so neither
+	// encoding is reordered. Their values are then compared as the diff
+	// reads each encoding: a packed list is one value, which drifted in
+	// both elements, so it is learned; written unpacked, the elements that
+	// held in place (4, 5 in the second) held beside one that drifted in
+	// the same list: a list of scalars is named by one path and learned
+	// whatever its elements held, so both encodings are learned.
 	elemPacked := map[string]models.GrpcFieldShape{"4.3": {Kind: models.GrpcFieldScalar, Repeated: true}}
-	for _, tc := range []struct{ name, rec, live string }{
-		{"packed", "4: {\n  1: 1\n  3: {`010203`}\n}\n4: {\n  1: 2\n  3: {`040506`}\n}", "4: {\n  1: 1\n  3: {`040507`}\n}\n4: {\n  1: 2\n  3: {`040508`}\n}"},
-		{"unpacked", "4: {\n  1: 1\n  3: 1\n  3: 2\n  3: 3\n}\n4: {\n  1: 2\n  3: 4\n  3: 5\n  3: 6\n}", "4: {\n  1: 1\n  3: 4\n  3: 5\n  3: 7\n}\n4: {\n  1: 2\n  3: 4\n  3: 5\n  3: 8\n}"},
+	for _, tc := range []struct {
+		name, rec, live string
+		paths           []string
+		skipped         []matcher.NoiseSkip
+	}{
+		{"packed", "4: {\n  1: 1\n  3: {`010203`}\n}\n4: {\n  1: 2\n  3: {`040506`}\n}", "4: {\n  1: 1\n  3: {`040507`}\n}\n4: {\n  1: 2\n  3: {`040508`}\n}", []string{"4.3"}, nil},
+		{"unpacked", "4: {\n  1: 1\n  3: 1\n  3: 2\n  3: 3\n}\n4: {\n  1: 2\n  3: 4\n  3: 5\n  3: 6\n}", "4: {\n  1: 1\n  3: 4\n  3: 5\n  3: 7\n}\n4: {\n  1: 2\n  3: 4\n  3: 5\n  3: 8\n}", []string{"4.3"}, nil},
 	} {
-		if paths, skipped := protoscopeNoisePathsWith(tc.rec, tc.live, elemPacked, nil, false); len(paths) != 0 || !slices.Contains(skipped, matcher.NoiseSkip{Path: "4", Reason: matcher.NoiseSkipUnstableOrder}) {
-			t.Errorf("elements holding most of another's list, %s: paths %v skipped %v; want 4 UNSTABLE_ORDER", tc.name, paths, skipped)
+		if paths, skipped := protoscopeNoisePathsWith(tc.rec, tc.live, elemPacked, nil, false); !slices.Equal(paths, tc.paths) || !slices.Equal(skipped, tc.skipped) {
+			t.Errorf("elements holding most of another's list, %s: paths %v skipped %v; want %v %v", tc.name, paths, skipped, tc.paths, tc.skipped)
 		}
 	}
 	// Order ignored, a packed list the matcher left as written (mergePacked)
@@ -394,11 +452,13 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 	}
 	// In a reordered occurrence an empty field is any length-delimited
 	// field, and a value whose pattern names no wire class any field: no
-	// field of another shape.
+	// field of another shape. Paired by its id, the element's field changed
+	// value (the mark's path is the caller's to refuse as its pattern too
+	// narrow), as in a list in order.
 	for _, rec := range []string{"2: {\n  1: {\n    1: 1\n    6: {}\n  }\n  1: {1: 2}\n}", "2: {\n  1: {\n    1: 1\n    6: " + noiseMark + "\n  }\n  1: {1: 2}\n}"} {
 		live := "2: {\n  1: {1: 2}\n  1: {\n    1: 1\n    6: {\"x\"}\n  }\n}"
-		if paths, skipped := protoscopeNoisePathsWith(rec, live, nil, nil, false); len(paths) != 0 || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
-			t.Errorf("%q -> %q: paths %v skipped %v; want 2.1 UNSTABLE_ORDER alone", rec, live, paths, skipped)
+		if paths, skipped := protoscopeNoisePathsWith(rec, live, nil, nil, false); !slices.Equal(paths, []string{"2.1.6"}) || !slices.Equal(skipped, []matcher.NoiseSkip{{Path: "2.1", Reason: matcher.NoiseSkipUnstableOrder}}) {
+			t.Errorf("%q -> %q: paths %v skipped %v; want [2.1.6], 2.1 UNSTABLE_ORDER", rec, live, paths, skipped)
 		}
 	}
 	// A map in a list's elements is its entries, in any order: entries in
@@ -428,9 +488,11 @@ func TestProtoscopeNoisePaths_IgnoringOrder(t *testing.T) {
 		t.Fatalf("ignoring order, a list of strings: paths %v skipped %v; want [5]", paths, skipped)
 	}
 	// Any occurrence a message, the field occurring more than once: a list
-	// of messages, whichever element is the message.
-	if paths, skipped := ProtoscopeNoisePaths("3: {\n  1: 5\n}\n3: {\"abc\"}", "3: {\n  1: 6\n}\n3: {\"abc\"}", true); len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "3.1", Reason: matcher.NoiseSkipOrderAmbiguous}) {
-		t.Fatalf("ignoring order, a list of a message and a string: paths %v skipped %v; want 3.1 ORDER_AMBIGUOUS", paths, skipped)
+	// of messages, whichever element is the message: its only field
+	// drifted, so it shares nothing with the recorded one, and which
+	// element became which is unknowable: the list is refused at its field.
+	if paths, skipped := ProtoscopeNoisePaths("3: {\n  1: 5\n}\n3: {\"abc\"}", "3: {\n  1: 6\n}\n3: {\"abc\"}", true); len(paths) != 0 || len(skipped) != 1 || skipped[0] != (matcher.NoiseSkip{Path: "3", Reason: matcher.NoiseSkipOrderAmbiguous}) {
+		t.Fatalf("ignoring order, a list of a message and a string: paths %v skipped %v; want 3 ORDER_AMBIGUOUS", paths, skipped)
 	}
 	if paths, skipped := ProtoscopeNoisePaths("1: 1\n8: {\n  1: 100\n}", "1: 1\n8: {\n  1: 200\n}", true); !slices.Equal(paths, []string{"8.1"}) || len(skipped) != 0 {
 		t.Fatalf("ignoring order, a single message: paths %v skipped %v; want [8.1]", paths, skipped)

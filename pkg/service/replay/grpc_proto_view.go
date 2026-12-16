@@ -529,9 +529,10 @@ const encodingOnlyNote = "the decoded fields are equal: the bodies differ only i
 // compareGRPCWithSchemas is the gRPC comparison both replay sites run. The
 // verdict is the field-number comparison of the recorded bodies; the schemas
 // only (a) translate noise written by field name into field numbers, (b) say
-// which repeated fields are maps (compared in any order) and which are
-// repeated scalars (a packed list compared as its elements in any order when
-// order is ignored, with the recorded schema alone), (c) let a body
+// which repeated fields are maps (compared in any order) and, with the
+// recorded schema alone, which are repeated scalars (compared as their
+// elements however packed: in any order when test.ignoreOrdering is on, in
+// order when it is off, as a JSON array), (c) let a body
 // difference be graded as a JSON one, and (d) show a failure's bodies with
 // field names in Result.GrpcDecode.
 //
@@ -554,7 +555,10 @@ func (r *Replayer) compareGRPCWithSchemas(tc *models.TestCase, actual *models.Gr
 		if grade == view.expected {
 			// Only with the schema the recording was read with, as the
 			// learner's shapes (FieldShapes): another one's repeated
-			// scalar may have been a string when recorded.
+			// scalar may have been a string when recorded. Its elements
+			// compare however packed, in order or not as
+			// test.ignoreOrdering says (keploy/enterprise#4091: the
+			// user's ordering contract holds with protos as without).
 			extra = append(extra, grpcMatcher.WithPackedFieldSet(walked.packed))
 		}
 		// Grading reads both sides with ONE schema, the one the noise is
@@ -734,8 +738,8 @@ func walkSchema(md protoreflect.MessageDescriptor) schemaWalk {
 			}
 			if !fd.IsMap() && fd.IsList() {
 				// Inside a map's value too (mapsOnly), where no name
-				// path reaches: the comparison sorts such a list all
-				// the same.
+				// path reaches: its elements compare however packed
+				// all the same.
 				if shape := fieldShape(fd); shape.Kind == models.GrpcFieldScalar {
 					w.packed[np] = shape
 				}
@@ -905,8 +909,10 @@ func (g *grpcSchemas) walk(s *protoschema.Schema, method string, md protoreflect
 // replaced the comparison) the first (MessageIndex: which message of a
 // stream). bodiesCompared is false when assertions replaced the comparison.
 // The verdict and BodyResult -- the protoscope the comparison read, as it
-// canonicalized it (fields sorted; with order ignored, a repeated scalar's
-// elements one per line, however they were packed), which reports and noise
+// canonicalized it (fields sorted; a repeated scalar's elements one per
+// line, however they were packed, when the recorded schema was read; with
+// order ignored, a repeated field's elements sorted too), which reports and
+// noise
 // learners consume -- are not touched. Both sides are decoded or neither
 // is: a recorded side with no schema leaves both as recorded, with the
 // reason. The console's diff, printed by the comparison,
@@ -939,6 +945,17 @@ func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView
 	}
 	info := &models.GrpcDecodeInfo{Note: view.note, MessageIndex: row}
 	res.GrpcDecode = info
+	// The recorded schema's field shapes, whenever the noise is read with
+	// it, whether or not the bodies can be shown decoded: the comparison
+	// read its repeated scalars by them (compareGRPCWithSchemas:
+	// WithPackedFieldSet), and a learner of noise reads them so.
+	if ns, md := view.noiseSchema(); ns != nil && ns == view.expected && md != nil {
+		walked := r.grpcSchemas.walk(ns, view.method, md)
+		// A copy: the walk is shared by every result of the run.
+		info.OpaqueFields, info.OpaqueFieldsComplete = slices.Clone(walked.opaque), walked.complete
+		info.OpaqueFieldNumbers = slices.Clone(walked.opaqueNums)
+		info.FieldShapes = maps.Clone(walked.shapes)
+	}
 	if view.expected == nil || view.actual == nil {
 		// Each side that has no schema says why: both reasons when neither
 		// has one, as either upload alone decodes nothing.
@@ -957,15 +974,6 @@ func (r *Replayer) showGrpcBodiesDecoded(res *models.Result, view *grpcProtoView
 	}
 	info.ExpectedJSON, info.ActualJSON = string(exp.JSON), string(act.JSON)
 	info.Expected, info.Actual = view.expectedLabel, view.actualLabel
-	// Tied to what the noise is translated with, which is the recorded
-	// schema whenever the bodies are shown decoded.
-	if ns, md := view.noiseSchema(); ns == view.expected && md != nil {
-		walked := r.grpcSchemas.walk(ns, view.method, md)
-		// A copy: the walk is shared by every result of the run.
-		info.OpaqueFields, info.OpaqueFieldsComplete = slices.Clone(walked.opaque), walked.complete
-		info.OpaqueFieldNumbers = slices.Clone(walked.opaqueNums)
-		info.FieldShapes = maps.Clone(walked.shapes)
-	}
 	info.ExpectedUnknownFields, info.ActualUnknownFields = exp.UnknownFields, act.UnknownFields
 	if differs && sameJSON(exp.JSON, act.JSON) {
 		info.Note = encodingOnlyNote

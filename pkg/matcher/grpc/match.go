@@ -28,8 +28,8 @@ type matchOptions struct {
 	// elements compare in any order even when order is kept (WithUnorderedFields).
 	unordered map[string]bool
 	// packed names, by field-number path, the repeated scalar fields, each
-	// by its shape, compared as their elements in any order when order is
-	// ignored (WithPackedFieldSet).
+	// by its shape, compared as their elements, however packed
+	// (WithPackedFieldSet).
 	packed map[string]models.GrpcFieldShape
 	// decode shows a recorded body with field names, for grading a body
 	// difference as a JSON one (WithAssessmentDecoder); nil: none.
@@ -107,12 +107,12 @@ func WithUnorderedFieldSet(set map[string]bool) MatchOption {
 }
 
 // WithPackedFieldSet names, by field-number path, the repeated scalar fields
-// (a schema knows them; protoscope text does not), each by its shape: with
-// order ignored, such a list -- packed in one or more records, or written
-// one element per line -- compares as its elements in any order, as a JSON
-// array of scalars does: their order and packing are ignored (packed or one
-// element per line, in records split anyhow), each element's own bytes
-// compared as with order kept. The set is read, never
+// (a schema knows them; protoscope text does not), each by its shape: such a
+// list -- packed in one or more records, or written one element per line --
+// compares as its elements, as a JSON array of scalars does, however it was
+// packed or split into records, each element's own bytes compared: in order
+// when order is kept (both encodings are the same list to a parser), in any
+// order when it is ignored. The set is read, never
 // written.
 func WithPackedFieldSet(set map[string]models.GrpcFieldShape) MatchOption {
 	return func(o *matchOptions) {

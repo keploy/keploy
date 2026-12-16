@@ -431,7 +431,7 @@ func grpcVariants(recorded, live string, names map[string]string) []grpcVariant 
 				expect: func(v grpcVerdict, schema bool) bool {
 					return failedAs(v, "MEDIUM", "SCHEMA_UNCHANGED") && notLearned(v)
 				}},
-			grpcVariant{name: "list-reordered", rule: "a list in another order passes when ordering is ignored (the default)",
+			grpcVariant{name: "list-reordered", rule: "a list in another order passes when ordering is ignored (the default), read with the recorded schema or not (keploy/enterprise#4091: the user's ordering contract holds with protos as without)",
 				live:   strings.Join(swapped, "\n"),
 				expect: func(v grpcVerdict, _ bool) bool { return v.Status == "passed" }},
 			grpcVariant{name: "list-reordered-order-kept", rule: "a list in another order, ordering kept, fails and is never learned",
@@ -445,9 +445,12 @@ func grpcVariants(recorded, live string, names map[string]string) []grpcVariant 
 		)
 		break
 	}
-	// A string in one element of a repeated message, drifted with ordering
-	// kept (as auto-replay compares): its path names every element's field,
-	// the others unchanged, so it is never learned (OVER_BROAD).
+	// A string in one element of a list, drifted with ordering kept
+	// (keepOrder). In a list of messages its path names every
+	// element's field, the others unchanged, so it is never learned
+	// (OVER_BROAD). In a list of strings (the field itself repeats) the
+	// path names the list, whose elements pair by nothing but their values:
+	// it is learned, as a JSON array of scalars is.
 	for _, l := range leaves {
 		top, _, _ := strings.Cut(l.path, ".")
 		if occurrences[l.path] < 2 || topCounts[top] < 2 || !strings.HasPrefix(l.value, `{"`) || !strings.HasSuffix(l.value, `"}`) || len(l.value) <= 4 {
@@ -455,13 +458,25 @@ func grpcVariants(recorded, live string, names map[string]string) []grpcVariant 
 		}
 		orig := strings.Split(recorded, "\n")[l.line]
 		line := orig[:strings.Index(orig, ": ")+2] + `{"` + drift(l.value[2:len(l.value)-2]) + `"}`
-		vs = append(vs, grpcVariant{name: "repeated-drift-order-kept", rule: "rule 1: a value drifted in one element of a list, ordering kept, is a value change its path cannot be learned for (OVER_BROAD)",
+		// A list of strings: the field itself repeats, every occurrence a
+		// leaf (not a list holding a message too, read as a list of
+		// messages).
+		if l.path == top && occurrences[top] == topCounts[top] {
+			path := "body." + l.path
+			vs = append(vs, grpcVariant{name: "repeated-drift-order-kept", rule: "rule 1: a value drifted in one element of a list of strings, ordering kept, is a value change learned on the list's path, as a JSON array of scalars is",
+				live: setLine(recorded, l.line, line), keepOrder: true,
+				expect: func(v grpcVerdict, _ bool) bool {
+					return failedAs(v, "MEDIUM", "SCHEMA_UNCHANGED") && slices.Equal(v.Learned, []string{path}) && v.PassAfterLearn
+				}})
+			break
+		}
+		vs = append(vs, grpcVariant{name: "repeated-drift-order-kept", rule: "rule 1: a value drifted in one element of a list of messages, ordering kept, is a value change its path cannot be learned for (OVER_BROAD)",
 			live: setLine(recorded, l.line, line), keepOrder: true,
 			schemaChange: func(before, now grpcVerdict) bool {
 				before.Learned, before.PassAfterLearn, before.Refused, now.Refused = nil, false, "", ""
 				return len(now.Learned) == 0 && sameGrpcVerdict(before, now, true)
 			},
-			schemaWhy: "one element's drift is no drift of the list: before, read with the schema, a list of strings with one element drifted was learned whole by name, silencing every element",
+			schemaWhy: "one element's drift is no drift of the list: before, read with the schema, a list with one element's field drifted was learned whole by name, silencing every element",
 			expect: func(v grpcVerdict, _ bool) bool {
 				return failedAs(v, "MEDIUM", "SCHEMA_UNCHANGED") && len(v.Learned) == 0 && strings.Contains(v.Refused, "OVER_BROAD")
 			}})
