@@ -164,7 +164,6 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 			r.Use(answersAs(processInstance))
 		}
 		r.Get("/health", a.Health)
-		r.Get("/replay-caller", a.ReplayCallerAuth)
 		r.Get("/ca", a.CACert)
 		r.Post("/incoming", a.HandleIncoming)
 		r.Post("/outgoing", a.HandleOutgoing)
@@ -511,7 +510,7 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(models.AgentDNSPortHeader, strconv.FormatUint(uint64(dnsPort), 10))
 		}
 	}
-	a.setCapabilities(w, r)
+	a.setCapabilities(w)
 	w.WriteHeader(http.StatusOK)
 	render.JSON(w, r, "OK")
 }

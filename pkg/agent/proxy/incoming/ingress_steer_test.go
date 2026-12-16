@@ -148,8 +148,8 @@ func TestASteeredCallIsForwardedWhereThePortHolderSays(t *testing.T) {
 }
 
 // A steered call's client is named to the app as its caller (NameCaller, in
-// the dial's Control) and kept with the recorded call (ClientAddr), for
-// replay; a call keeps a client only when the app was shown it. With the
+// the dial's Control) and kept with the recorded call (ClientAddr); a call
+// keeps a client only when the app was shown it. With the
 // hooks naming no caller, no caller is named and the call keeps none; when
 // the hooks could not write the caller (the map full), the app saw keploy's
 // address and the call keeps none either.

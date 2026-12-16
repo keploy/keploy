@@ -8,7 +8,7 @@ import (
 )
 
 // A test case's ClientAddr, the recorded call's client, survives its file
-// (YAML and JSON, HTTP and gRPC): kept for replay, though nothing reads it yet; a
+// (YAML and JSON, HTTP and gRPC): recorded, though nothing reads it yet; a
 // test case without one reads back without one.
 func TestATestCasesClientAddrSurvivesItsFile(t *testing.T) {
 	cases := map[string]models.TestCase{

@@ -404,13 +404,6 @@ else
   sudo cp "$(mock_file)" "$APP_DIR/mocks.before-stop.yaml"
   sudo cp "$tc4" "$APP_DIR/tc4.orig.yaml"
   point_test_at "$tc4" "$hang_port"
-  # doc-4 goes to the listener directly, not through the agent: a test that
-  # recorded its caller (client_addr) goes through the agent, which shows the
-  # app that caller, and the agent's stop would then end doc-4 with a
-  # transport error, not the listener's 500, so another rule than the stop's
-  # would refuse the prune. This phase is about that rule, not the caller,
-  # so doc-4 forgets its caller and is sent as a test that recorded none.
-  sudo sed -i -E '/^[[:space:]]*client_addr:/d' "$tc4"
   cleanup
   # --api-timeout outlasts the agent's shutdown, so doc-4 is still parked when
   # the agent is gone and the listener answers it.
