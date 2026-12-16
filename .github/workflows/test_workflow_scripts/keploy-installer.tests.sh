@@ -1015,6 +1015,8 @@ suite() {
     "oss-riscv64|an unsupported architecture|FAKE_UNAME_M=riscv64|-noRoot|Unsupported architecture: riscv64" \
     "oss-riscv64-ci|an unsupported architecture, with -isCI|FAKE_UNAME_M=riscv64|-isCI|Unsupported architecture: riscv64" \
     "oss-windows|Windows, from Git Bash|FAKE_UNAME_S=MINGW64_NT-10.0-19045|-noRoot|no native Windows support" \
+    "oss-windows-msys|Windows, from MSYS|FAKE_UNAME_S=MSYS_NT-10.0-19045|-noRoot|no native Windows support" \
+    "oss-windows-cygwin|Windows, from Cygwin|FAKE_UNAME_S=CYGWIN_NT-10.0-19045|-noRoot|no native Windows support" \
     "oss-windows-ci|Windows, from Git Bash, with -isCI|FAKE_UNAME_S=MINGW64_NT-10.0-19045|-isCI|no native Windows support" \
     "oss-windows-ci-noroot|Windows, from Git Bash, with -isCI -noRoot|FAKE_UNAME_S=MINGW64_NT-10.0-19045|-isCI -noRoot|no native Windows support" \
     "oss-freebsd|an OS it has no build for|FAKE_UNAME_S=FreeBSD|-noRoot|Unknown OS" \
@@ -1026,6 +1028,11 @@ suite() {
     install "$name" --oss "${argv[@]}"
     check "the install fails" test "$rc" -ne 0
     check "it says why" said "$said_what"
+    if [[ "$name" == oss-windows* ]]; then
+      check "it points to the Windows docs page" said "https://keploy.io/docs/installation/windows-installation/"
+      check "it points to the signed Windows binary" said "https://keploy.io/ent/dl/latest/enterprise_windows_amd64.exe"
+      check "it never points to the removed unsigned OSS Windows asset" eval '! said keploy_windows_amd64 && ! said "github.com/keploy/keploy/releases"'
+    fi
     check "nothing is downloaded or installed, and no keploy runs" eval 'nothing_downloaded && nothing_installed && release_keploy_did_not_run'
     check "the private temp directory is still removed, and the temp directory is otherwise as it was" tmp_left_as_it_was
     check "nothing outside its own directories is touched, and sudo is not run" stayed_inside

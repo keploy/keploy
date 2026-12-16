@@ -505,9 +505,8 @@ installKeploy (){
             echo "To keep using this build, run it under WSL2:"
             echo "  https://pureinfotech.com/install-windows-subsystem-linux-2-windows-10"
             echo ""
-            echo "This build also supports running your application in Docker on every"
-            echo "platform. Download keploy_windows_amd64 from the releases page first:"
-            echo "  https://github.com/keploy/keploy/releases"
+            echo "To download the signed Windows binary directly:"
+            echo "  https://keploy.io/ent/dl/latest/enterprise_windows_amd64.exe"
             return 1
         ;;
         *)
