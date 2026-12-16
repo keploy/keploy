@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
@@ -1305,10 +1304,10 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 			}
 		}
 	}
-	nc := util.NewNoiseChecker(m.Noise)
+	red := newRedactedURLLiterals(m.Noise)
 	for i := range live.segments {
 		if !declared[i] && live.segments[i] != rec.segments[i] {
-			if live.segments[i] != "" && rec.segments[i] != "" && nc != nil && nc.IsNoisy(rec.segments[i]) {
+			if live.segments[i] != "" && red.has(rec.segments[i]) {
 				continue
 			}
 			return false

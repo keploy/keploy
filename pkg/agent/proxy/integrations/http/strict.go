@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -433,13 +432,13 @@ func pathHasRedactedSegment(m *models.Mock) bool {
 	if len(m.Noise) == 0 || m.Spec.HTTPReq == nil {
 		return false
 	}
-	nc := util.NewNoiseChecker(m.Noise)
-	if nc == nil {
+	red := newRedactedURLLiterals(m.Noise)
+	if len(red) == 0 {
 		return false
 	}
 	path, _ := recordedStrictURL(m)
 	for _, seg := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-		if seg != "" && nc.IsNoisy(seg) {
+		if red.has(seg) {
 			return true
 		}
 	}

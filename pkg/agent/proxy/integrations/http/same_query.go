@@ -3,7 +3,6 @@ package http
 import (
 	"net/url"
 
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -22,6 +21,6 @@ func SameRecordedQuery(rec *models.Mock, learned map[string][]string, query url.
 		return false
 	}
 	_, recorded := recordedURL(rec.Spec.HTTPReq)
-	k := strictKnown{learned: learned, values: util.NewNoiseChecker(rec.Noise)}
+	k := strictKnown{learned: learned, urlLiterals: newRedactedURLLiterals(rec.Noise)}
 	return len(k.queryDiffs(recorded, query)) == 0
 }

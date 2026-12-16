@@ -3422,11 +3422,11 @@ func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
 
 // pathMatchesModuloRedacted reports whether mockPath and reqPath match after
 // applying any configured urlNoise to the whole paths and excusing segments
-// whose recorded value is redacted (listed in mockNoise) against a non-empty
-// live segment.
+// whose recorded value equals a quoted-literal entry in mockNoise against a
+// non-empty live segment.
 func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
-	nc := util.NewNoiseChecker(mockNoise)
-	if nc == nil {
+	red := newRedactedURLLiterals(mockNoise)
+	if len(red) == 0 {
 		return false
 	}
 	maskedMock, maskedReq := mockPath, reqPath
@@ -3451,7 +3451,7 @@ func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []s
 		if rs[i] == "" || (alignedRaw && rawRS[i] == "") {
 			return false
 		}
-		if (ms[i] != "" && nc.IsNoisy(ms[i])) || (alignedRaw && rawMS[i] != "" && nc.IsNoisy(rawMS[i])) {
+		if red.has(ms[i]) || (alignedRaw && red.has(rawMS[i])) {
 			redactedAny = true
 			continue
 		}
@@ -3461,22 +3461,22 @@ func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []s
 }
 
 // queryValuesMatchModuloRedacted reports whether recVals and liveVals have the
-// same cardinality, at least one recorded value is redacted (matched by nc),
-// every redacted recorded slot matches a non-empty live value, and every
-// non-redacted recorded value matches a distinct live value (after optional
-// urlNoise masking).
-func queryValuesMatchModuloRedacted(recVals, liveVals []string, noiseRes []*regexp.Regexp, nc *util.NoiseChecker) bool {
-	if nc == nil || len(recVals) != len(liveVals) || len(recVals) == 0 {
+// same cardinality, at least one recorded value equals a quoted-literal entry
+// in red, every redacted recorded slot matches a non-empty live value, and
+// every non-redacted recorded value matches a distinct live value (after
+// optional urlNoise masking).
+func queryValuesMatchModuloRedacted(recVals, liveVals []string, noiseRes []*regexp.Regexp, red redactedURLLiterals) bool {
+	if len(red) == 0 || len(recVals) != len(liveVals) || len(recVals) == 0 {
 		return false
 	}
 	if len(recVals) == 1 {
-		return recVals[0] != "" && liveVals[0] != "" && nc.IsNoisy(recVals[0])
+		return recVals[0] != "" && liveVals[0] != "" && red.has(recVals[0])
 	}
 	redactedCount := 0
 	unredactedEmpty := 0
 	var unredacted []string
 	for _, v := range recVals {
-		if v != "" && nc.IsNoisy(v) {
+		if red.has(v) {
 			redactedCount++
 		} else {
 			if v == "" {
@@ -4197,10 +4197,10 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 
 	// Value compare for each shared, non-keploy key.
 	var (
-		noiseRes      []*regexp.Regexp
-		noiseCompiled bool
-		mockNC        *util.NoiseChecker
-		mockNCBuilt   bool
+		noiseRes       []*regexp.Regexp
+		noiseCompiled  bool
+		mockRed        redactedURLLiterals
+		mockRedBuilt   bool
 	)
 	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
@@ -4231,10 +4231,10 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 			return false
 		}
 		if len(mockNoise) > 0 {
-			if !mockNCBuilt {
-				mockNC, mockNCBuilt = util.NewNoiseChecker(mockNoise), true
+			if !mockRedBuilt {
+				mockRed, mockRedBuilt = newRedactedURLLiterals(mockNoise), true
 			}
-			if mockNC != nil && queryValuesMatchModuloRedacted(recVals, liveVals, noiseRes, mockNC) {
+			if len(mockRed) > 0 && queryValuesMatchModuloRedacted(recVals, liveVals, noiseRes, mockRed) {
 				continue
 			}
 		}

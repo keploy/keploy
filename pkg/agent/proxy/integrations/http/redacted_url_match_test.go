@@ -418,7 +418,7 @@ func TestRedactedURL_AuxiliaryPathsAndMutantGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("sameRoute_excuses_redacted_path_segment_and_rejects_empty_live", func(t *testing.T) {
+	t.Run("sameRoute_excuses_redacted_path_segment_and_rejects_empty_or_non_redacted", func(t *testing.T) {
 		m := recorded("sr-var", "/v1/red_path_tok/events", nil, `{}`)
 		m.Noise = redactedNoiseFor("red_path_tok")
 		rec := reqView{method: "POST", segments: []string{"v1", "red_path_tok", "events"}}
@@ -428,5 +428,72 @@ func TestRedactedURL_AuxiliaryPathsAndMutantGuards(t *testing.T) {
 		if sameRoute(reqView{method: "POST", segments: []string{"v1", "", "events"}}, rec, m) {
 			t.Fatal("sameRoute failed open on empty live path segment")
 		}
+		if sameRoute(reqView{method: "POST", segments: []string{"v1", "real_path_tok", "other"}}, rec, m) {
+			t.Fatal("sameRoute failed open on differing non-redacted tail segment")
+		}
+		recFixed := reqView{method: "POST", segments: []string{"v1", "fixed", "events"}}
+		if sameRoute(reqView{method: "POST", segments: []string{"v1", "changed", "events"}}, recFixed, m) {
+			t.Fatal("sameRoute failed open on differing non-redacted middle segment when mock carries noise")
+		}
 	})
+}
+
+func TestRedactedURL_MalformedNoiseFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	h := &HTTP{Logger: zap.NewNop()}
+	ct := map[string]string{"Content-Type": "application/json"}
+
+	cases := []struct {
+		name  string
+		noise []string
+	}{
+		{"empty_pattern", []string{""}},
+		{"dot_star", []string{".*"}},
+		{"anchored_dot_star", []string{"^.*$"}},
+		{"unanchored_dot", []string{"."}},
+		{"unanchored_literal", []string{"red_sec"}},
+		{"invalid_regex", []string{"("}},
+		{"anchored_empty", []string{"^$"}},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"default", "strict"} {
+			t.Run(tc.name+"/"+mode+"/query", func(t *testing.T) {
+				m := recorded("mal-q", "/mp/collect?measurement_id=G-ABC&api_secret=red_sec", ct, `{}`)
+				m.Noise = tc.noise
+				live := sent("/mp/collect?measurement_id=G-OTHER&api_secret=red_sec", ct, `{}`)
+				if mode == "default" {
+					got, err := h.SchemaMatch(ctx, live, []*models.Mock{m}, nil, nil, false)
+					if err != nil {
+						t.Fatalf("SchemaMatch: %v", err)
+					}
+					if len(got) != 0 {
+						t.Fatalf("noise %q: non-secret measurement_id drift matched in default mode", tc.noise)
+					}
+				} else {
+					if got, _ := strictMatch(t, live, nil, nil, nil, m); got != nil {
+						t.Fatalf("noise %q: non-secret measurement_id drift matched in strict mode", tc.noise)
+					}
+				}
+			})
+			t.Run(tc.name+"/"+mode+"/path", func(t *testing.T) {
+				m := recorded("mal-p", "/v1/alpha/events", ct, `{}`)
+				m.Noise = tc.noise
+				live := sent("/v1/beta/events", ct, `{}`)
+				if mode == "default" {
+					got, err := h.SchemaMatch(ctx, live, []*models.Mock{m}, nil, nil, false)
+					if err != nil {
+						t.Fatalf("SchemaMatch: %v", err)
+					}
+					if len(got) != 0 {
+						t.Fatalf("noise %q: non-secret path segment drift matched in default mode", tc.noise)
+					}
+				} else {
+					if got, _ := strictMatch(t, live, nil, nil, nil, m); got != nil {
+						t.Fatalf("noise %q: non-secret path segment drift matched in strict mode", tc.noise)
+					}
+				}
+			})
+		}
+	}
 }
