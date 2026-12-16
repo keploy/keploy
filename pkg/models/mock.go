@@ -462,6 +462,17 @@ type TestModeInfo struct {
 	ID         int  `json:"Id,omitempty" bson:"Id,omitempty"`
 	IsFiltered bool `json:"isFiltered,omitempty" bson:"isFiltered,omitempty"`
 
+	// IsSessionMapped marks an unfiltered/session mock that was promoted from
+	// the test-set worker scope (worker-rule: or curation-background) via
+	// ServeAsSession. In mapping mode, FilterConfigMocksMappingNoDeepCopy,
+	// applyMappingDeltaLocked, and UnfilteredWindow treat IsSessionMapped
+	// mocks as IsFiltered=true once per set without copying every worker mock
+	// name into every test's MockMapping (avoiding O(T*C) bloat and per-test
+	// delta flips). Sits in IsFiltered's padding before LoadSeq so Mock stays
+	// in its 640 B size class. Runtime-only, untagged; carried over gob between
+	// CLI and agent like LoadSeq and Lifetime.
+	IsSessionMapped bool `json:"-" bson:"-"`
+
 	// LoadSeq is the mock's place, counted from 1, in the set the agent's
 	// mock stream handed it (Agent.StoreMocksStream): the order the client
 	// sent the set in, the order its mocks were recorded in. The agent keeps

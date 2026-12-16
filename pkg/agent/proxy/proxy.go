@@ -6389,6 +6389,16 @@ func (p *Proxy) ServeExactWorkerSkipped(names, skipped []string) error {
 	return nil
 }
 
+// ServeExactWorkerReusable implements agent.ExactWorkerReusableServer (exact.go).
+func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactWorkerReusable(names, reusable)
+	return nil
+}
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {

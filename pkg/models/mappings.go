@@ -562,6 +562,16 @@ func WorkerRuleReason(ruleID string) string { return WorkerRuleReasonPrefix + ru
 // worker-mock rule marked (WorkerRuleReasonPrefix).
 func IsWorkerRuleEntry(e MockEntry) bool { return strings.HasPrefix(e.Reason, WorkerRuleReasonPrefix) }
 
+// CuratedBackgroundRule is the MockEntry.Rule written by two-pass auto-replay
+// curation when a read-only mock consumed by a failing Pass-1 test is promoted
+// into the worker scope so surviving Pass-2 tests (and later replays) can reuse
+// it across test windows.
+const CuratedBackgroundRule = "curation-background"
+
+// IsCuratedBackgroundEntry reports whether e is a worker-scope entry promoted
+// by two-pass auto-replay curation (CuratedBackgroundRule).
+func IsCuratedBackgroundEntry(e MockEntry) bool { return e.Rule == CuratedBackgroundRule }
+
 // WorkerRuleMockNames is the names of m's worker-scope entries a user's rule
 // marked (IsWorkerRuleEntry), each once, in the scope's order; nil for none.
 func (m *Mapping) WorkerRuleMockNames() []string {
@@ -580,14 +590,86 @@ func (m *Mapping) WorkerRuleMockNames() []string {
 	return names
 }
 
+// CuratedBackgroundMockNames returns the names of m's worker-scope entries
+// promoted by two-pass auto-replay curation (IsCuratedBackgroundEntry) that
+// are not already user worker-rule entries, each once in the scope's order;
+// nil for none.
+func (m *Mapping) CuratedBackgroundMockNames() []string {
+	if m == nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, e := range m.Worker {
+		if e.Name == "" || seen[e.Name] || IsWorkerRuleEntry(e) || !IsCuratedBackgroundEntry(e) {
+			continue
+		}
+		seen[e.Name] = true
+		names = append(names, e.Name)
+	}
+	return names
+}
+
+// SessionWorkerMockNames returns the names of m's worker-scope entries served
+// session-wide under default (non-proven) replay: user worker-mock rule marks
+// (IsWorkerRuleEntry) and two-pass curated background entries
+// (IsCuratedBackgroundEntry), each once in the scope's order; nil for none.
+// Plain recorded between-test entries (OutsideRequests miss-forgivers) are NOT
+// included here; they remain read-only BackgroundRecordings.
+func (m *Mapping) SessionWorkerMockNames() []string {
+	if m == nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, e := range m.Worker {
+		if e.Name == "" || seen[e.Name] || (!IsWorkerRuleEntry(e) && !IsCuratedBackgroundEntry(e)) {
+			continue
+		}
+		seen[e.Name] = true
+		names = append(names, e.Name)
+	}
+	return names
+}
+
 // ServeAsSession moves the mocks named in names out of filtered, the per-test
 // pool, into unfiltered, the session pool, as copies stated and derived
 // session lifetime (TestModeInfo.Lifetime, LifetimeDerived), so every test of
 // the run can be answered by them, again and again, and none is charged with
-// them; a loader that derives lifetimes again leaves them so. The stored
-// mocks are not written (models.Mock.ShallowCopy). With no names the pools
-// are handed back as they are.
+// them; a loader that derives lifetimes again leaves them so. Mocks that
+// already carry LifetimeConnection keep LifetimeConnection and only gain
+// IsSessionMapped. The stored mocks are not written (models.Mock.ShallowCopy).
+// With no names the pools are handed back as they are.
 func ServeAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*Mock) {
+	return serveAsSessionWhere(filtered, unfiltered, names, nil)
+}
+
+// ServeCuratedAsSession is ServeAsSession for two-pass curated-background
+// entries (CuratedBackgroundRule): it promotes or marks a named mock ONLY when
+// CanServeCuratedAsSession(m) holds (IsCuratedReadOnlyMock(m) &&
+// !IsMessageDelivery(m)). Any curated entry lacking the read-only marker (for
+// example POST, INSERT, MySQL writes, or Kafka OffsetCommit) or carrying a
+// broker message delivery (for example Kafka Fetch with records or SQS
+// ReceiveMessage with Messages) fails closed and remains untouched in its
+// original pool.
+func ServeCuratedAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*Mock) {
+	return serveAsSessionWhere(filtered, unfiltered, names, CanServeCuratedAsSession)
+}
+
+// ServeWorkerScopeAsSession promotes user worker-rule entries unconditionally
+// (ServeAsSession) and two-pass curated-background entries only when read-only
+// and non-delivery (ServeCuratedAsSession).
+func ServeWorkerScopeAsSession(filtered, unfiltered []*Mock, workerRuleNames, curatedNames []string) ([]*Mock, []*Mock) {
+	if len(workerRuleNames) > 0 {
+		filtered, unfiltered = ServeAsSession(filtered, unfiltered, workerRuleNames)
+	}
+	if len(curatedNames) > 0 {
+		filtered, unfiltered = ServeCuratedAsSession(filtered, unfiltered, curatedNames)
+	}
+	return filtered, unfiltered
+}
+
+func serveAsSessionWhere(filtered, unfiltered []*Mock, names []string, allow func(*Mock) bool) ([]*Mock, []*Mock) {
 	if len(names) == 0 {
 		return filtered, unfiltered
 	}
@@ -595,15 +677,42 @@ func ServeAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*M
 	for _, n := range names {
 		want[n] = true
 	}
+	// Preserve mapping-mode match preference (IsFiltered=true) once per set on
+	// matching mocks that already reside in unfiltered too, without repeating
+	// their names in every test's MockMapping. Connection-scoped mocks
+	// (LifetimeConnection) keep their connection lifetime and only gain
+	// IsSessionMapped.
+	var unfOut []*Mock
+	for i, m := range unfiltered {
+		if m != nil && want[m.Name] && (allow == nil || allow(m)) {
+			if unfOut == nil {
+				unfOut = make([]*Mock, len(unfiltered))
+				copy(unfOut, unfiltered)
+			}
+			c := m.ShallowCopy()
+			if c.TestModeInfo.Lifetime != LifetimeConnection {
+				c.TestModeInfo.Lifetime = LifetimeSession
+				c.TestModeInfo.LifetimeDerived = true
+			}
+			c.TestModeInfo.IsSessionMapped = true
+			unfOut[i] = c
+		}
+	}
+	if unfOut != nil {
+		unfiltered = unfOut
+	}
 	kept := make([]*Mock, 0, len(filtered))
 	for _, m := range filtered {
-		if m == nil || !want[m.Name] {
+		if m == nil || !want[m.Name] || (allow != nil && !allow(m)) {
 			kept = append(kept, m)
 			continue
 		}
 		c := m.ShallowCopy()
-		c.TestModeInfo.Lifetime = LifetimeSession
-		c.TestModeInfo.LifetimeDerived = true
+		if c.TestModeInfo.Lifetime != LifetimeConnection {
+			c.TestModeInfo.Lifetime = LifetimeSession
+			c.TestModeInfo.LifetimeDerived = true
+		}
+		c.TestModeInfo.IsSessionMapped = true
 		c.TestModeInfo.IsFiltered = false
 		unfiltered = append(unfiltered, c)
 	}

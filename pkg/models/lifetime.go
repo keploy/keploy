@@ -636,6 +636,31 @@ func IsMySQLStatementLifecycleCommandType(cmdType string) bool {
 // older replayers read.
 const MetadataLifetimeKey = "lifetime"
 
+// MetadataCuratedReadOnlyKey is the lasting Spec.Metadata marker written by
+// two-pass auto-replay curation when a read-only mock is re-classed for
+// session-wide sharing (CuratedBackgroundRule). Preserved verbatim on disk by
+// YAML/JSON mock writers so DiskMocks WindowKeyExtractors can identify
+// evictable read-only curated data mocks while keeping handshakes, auth, and
+// non-curated session mocks unconditionally pinned resident.
+const MetadataCuratedReadOnlyKey = "keploy_curated_readonly"
+
+// IsCuratedReadOnlyMock reports whether m carries the lasting read-only
+// curated-background marker written at curation time (exact value "true").
+func IsCuratedReadOnlyMock(m *Mock) bool {
+	if m == nil || len(m.Spec.Metadata) == 0 {
+		return false
+	}
+	return m.Spec.Metadata[MetadataCuratedReadOnlyKey] == "true"
+}
+
+// CanServeCuratedAsSession reports whether a curated-background mock is safe
+// to promote to session-wide sharing or reuse across test windows: it must
+// carry the read-only curation marker (IsCuratedReadOnlyMock) and must not be
+// a broker message delivery (IsMessageDelivery). Fails closed otherwise.
+func CanServeCuratedAsSession(m *Mock) bool {
+	return IsCuratedReadOnlyMock(m) && !IsMessageDelivery(m)
+}
+
 // The values of MetadataLifetimeKey.
 const (
 	// MetadataLifetimePerTest: data of the test it was recorded in.

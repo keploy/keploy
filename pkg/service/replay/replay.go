@@ -3050,11 +3050,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if _, ok := r.hookImpl.(wholeSetMockMutator); ok {
 			return nil, nil, errWholeSetMockMutator
 		}
-		// The mocks the set's worker-mock rules marked, read once: the
-		// mapping-based loader names them for every test, and every path
-		// serves them as session mocks (models.ServeAsSession).
-		workerMocks := r.defaultWorkerScope(ctx, testSetID)
-		useMappingBased, expectedTestMockMappings, startupMockNames = r.determineMockingStrategyWith(ctx, testSetID, isMappingEnabled, workerMocks)
+		// The mocks the set's worker-mock rules and two-pass curation marked,
+		// read once: user worker-rule entries are promoted unconditionally and
+		// curated-background entries only when read-only and non-delivery
+		// (models.ServeWorkerScopeAsSession).
+		workerRuleMocks, curatedMocks := r.defaultWorkerScopeSplit(ctx, testSetID)
+		useMappingBased, expectedTestMockMappings, startupMockNames = r.determineMockingStrategy(ctx, testSetID, isMappingEnabled)
 		// fromWindows: under the proven switch, a set with no mappings.yaml,
 		// whose test windows say what each test case owns once its mocks are
 		// read (windowOwnership).
@@ -3114,6 +3115,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			mocksThatHaveMappings[n] = true
 			mocksWeNeed[n] = true
 		}
+		// Session-served worker mocks (worker-rule: and curation-background)
+		// are loaded once for the set and marked IsSessionMapped by
+		// ServeWorkerScopeAsSession so mapping-mode match preference holds
+		// without repeating every worker name in every test's MockMapping
+		// (O(T*C)). Curated entries that fail the read-only/non-delivery guard
+		// remain in filtered (per-test).
+		for _, n := range workerRuleMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
+		for _, n := range curatedMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
 
 		if isMappingEnabled && len(expectedTestMockMappings) > 0 {
 			// Populate the Registry
@@ -3155,7 +3170,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err != nil {
 			return nil, nil, err
 		}
-		filtered, unfiltered = models.ServeAsSession(filtered, unfiltered, workerMocks)
+		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		}
@@ -8984,10 +8999,10 @@ func (r *Replayer) backgroundMockNames(ctx context.Context, testSetID string) []
 //     that landed in r.exact.pool (so dual-listed tests: + startup: mocks
 //     owned by r.exact.owned stay enforced, and rejected mappings cannot
 //     excuse window-owned mocks).
-//   - Without exact serving: startupMockNames (mappings.yaml startup: plus
-//     worker-rule entries from defaultWorkerScope) plus the set's remaining
-//     mappings.yaml worker: entries (r.backgroundMockNames) when mapping is
-//     enabled.
+//   - Without exact serving: startupMockNames (mappings.yaml startup:) plus,
+//     when mapping is enabled, session-served worker entries
+//     (r.defaultWorkerScope) and the set's remaining mappings.yaml worker:
+//     entries (r.backgroundMockNames).
 func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID string, isMappingEnabled, fromWindows bool, startupMockNames []string) []string {
 	var out []string
 	seen := make(map[string]bool, len(startupMockNames))
@@ -9022,6 +9037,9 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 		add(n)
 	}
 	if isMappingEnabled {
+		for _, n := range r.defaultWorkerScope(ctx, testSetID) {
+			add(n)
+		}
 		for _, n := range r.backgroundMockNames(ctx, testSetID) {
 			add(n)
 		}
@@ -11382,45 +11400,43 @@ func (r *Replayer) defaultWorkerScope(ctx context.Context, testSetID string) []s
 			zap.Error(err))
 		return nil
 	}
-	return m.WorkerRuleMockNames()
+	return m.SessionWorkerMockNames()
 }
 
-// withNames is names with more appended, less those names holds already.
-func withNames(names, more []string) []string {
-	if len(more) == 0 {
-		return names
+// defaultWorkerScopeSplit returns the set's user worker-rule mock names and
+// two-pass curated-background mock names separately so ServeWorkerScopeAsSession
+// can enforce the read-only and non-delivery guard on curated entries alone.
+func (r *Replayer) defaultWorkerScopeSplit(ctx context.Context, testSetID string) (workerRule, curated []string) {
+	if r.mappingDB == nil || r.exactServing() || (r.config != nil && r.config.DisableMapping) {
+		return nil, nil
 	}
-	seen := make(map[string]bool, len(names)+len(more))
-	for _, n := range names {
-		seen[n] = true
+	mr, ok := r.mappingDB.(mappingReader)
+	if !ok {
+		return nil, nil
 	}
-	for _, n := range more {
-		if !seen[n] {
-			seen[n] = true
-			names = append(names, n)
-		}
+	m, err := mr.GetMapping(ctx, testSetID)
+	if err != nil {
+		r.logger.Debug("Failed to read the worker scope from mappings; continuing without it",
+			zap.String("testSetID", testSetID),
+			zap.Error(err))
+		return nil, nil
 	}
-	return names
+	return m.WorkerRuleMockNames(), m.CuratedBackgroundMockNames()
 }
 
 // The third return is the test-set's startup mock names — boot traffic that
-// belongs to no test case — and, without the proven switch, its worker scope
-// (defaultWorkerScope). On the mapping-based path the agent loads strictly
+// belongs to no test case. On the mapping-based path the agent loads strictly
 // by name (Agent.loadPerTestMocks -> disk.LoadByNames), so these must be merged
 // into every per-test name list or the app's boot mocks are absent from the
-// pool. The timestamp path does not need them: it reloads the same mocks via
-// disk.LoadBefore(firstWindowStart).
+// pool. Session-served worker mocks (defaultWorkerScopeSplit) are kept out of
+// the per-test startup name list and marked IsSessionMapped once per set via
+// models.ServeWorkerScopeAsSession. The timestamp path does not need them: it
+// reloads startup mocks via disk.LoadBefore(firstWindowStart).
 //
 // Returned even when the mapping is not "meaningful", so a caller that falls
 // back to timestamp filtering still sees them; harmless there, since that path
 // ignores names entirely.
 func (r *Replayer) determineMockingStrategy(ctx context.Context, testSetID string, isMappingEnabled bool) (bool, map[string][]models.MockEntry, []string) {
-	return r.determineMockingStrategyWith(ctx, testSetID, isMappingEnabled, r.defaultWorkerScope(ctx, testSetID))
-}
-
-// determineMockingStrategyWith is determineMockingStrategy with the mocks the
-// set's worker-mock rules marked (defaultWorkerScope) read already.
-func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID string, isMappingEnabled bool, workerMocks []string) (bool, map[string][]models.MockEntry, []string) {
 	// Default to timestamp-based strategy with empty mappings.
 	defaultMappings := make(map[string][]models.MockEntry)
 
@@ -11445,7 +11461,13 @@ func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID s
 	} else {
 		startupNames = (&models.Mapping{Startup: startup}).StartupMockNames()
 	}
-	startupNames = withNames(startupNames, workerMocks)
+	// Worker mocks are NOT merged into startupNames here: merging them into
+	// every test's per-test MockMapping (MergeStartupMockNames) would bloat
+	// every UpdateMockParams call by O(C) and pin them in UnfilteredWindow.
+	// Instead, loadMocksForAgent adds workerRuleMocks and curatedMocks to
+	// set-load mocksWeNeed once, and models.ServeWorkerScopeAsSession marks
+	// eligible entries IsSessionMapped=true once per set so mapping-mode
+	// IsFiltered preference is preserved with zero per-test bloat.
 
 	// Try to get mappings from the database.
 	expectedTestMockMappings, hasMeaningfulMappings, err := r.mappingDB.Get(ctx, testSetID)
@@ -11457,8 +11479,8 @@ func (r *Replayer) determineMockingStrategyWith(ctx context.Context, testSetID s
 	}
 
 	// A set's worker mocks alone do not make it mapped: they are session mocks
-	// on either path (models.ServeAsSession), and a set whose tests list
-	// nothing keeps the timestamp path, which reads each test's own mocks.
+	// on either path (models.ServeWorkerScopeAsSession), and a set whose tests
+	// list nothing keeps the timestamp path, which reads each test's own mocks.
 	if hasMeaningfulMappings {
 		// Meaningful mappings were found, so use the mapping-based strategy.
 		r.logger.Debug("Using mapping-based mock filtering strategy",
