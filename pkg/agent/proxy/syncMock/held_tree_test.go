@@ -300,18 +300,30 @@ func TestHeldTree_128kEntries_Batch2224_Fast(t *testing.T) {
 		at := base.Add(time.Duration(rng.Intn(12000)) * time.Millisecond)
 		batch[i] = heldMock{mock: makeAsgardMock(at, 24*1024), size: 24 * 1024}
 	}
+	opsBeforeInsert := tree.workOps()
 	t0 := time.Now()
 	for _, h := range batch {
 		tree.insert(h)
 	}
 	insertDur := time.Since(t0)
+	insertOps := tree.workOps() - opsBeforeInsert
 
+	opsBeforeTake := tree.workOps()
 	t1 := time.Now()
 	taken, _, _ := tree.takeRange(base.Add(5*time.Second), base.Add(5050*time.Millisecond), time.Time{}, nil, nil)
 	takeDur := time.Since(t1)
+	takeOps := tree.workOps() - opsBeforeTake
 
-	t.Logf("HELD_TREE_128K: total=%d batch2224_insert=%v take_50ms=%v (took=%d)",
-		tree.len(), insertDur, takeDur, len(taken))
+	t.Logf("HELD_TREE_128K: total=%d batch2224_insert=%v (ops=%d) take_50ms=%v (ops=%d, took=%d)",
+		tree.len(), insertDur, insertOps, takeDur, takeOps, len(taken))
+	const maxInsertOps = uint64(2224) * 256
+	if insertOps > maxInsertOps {
+		t.Fatalf("batch2224_insert ops=%d > %d (expected O(B * log H) bounded leaf work)", insertOps, maxInsertOps)
+	}
+	maxTakeOps := uint64(len(taken)) + 512
+	if takeOps > maxTakeOps {
+		t.Fatalf("take_50ms ops=%d > %d (expected O(log H + K))", takeOps, maxTakeOps)
+	}
 	limit := 4 * asgardLockHoldLimit
 	if insertDur > limit {
 		t.Fatalf("batch2224_insert=%v > %v (expected O(log H) ~1ms)", insertDur, limit)
