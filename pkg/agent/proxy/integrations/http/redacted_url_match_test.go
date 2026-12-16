@@ -722,7 +722,7 @@ func TestRedactedURL_MutantGuards_N6_N9_N10_N12b_N22(t *testing.T) {
 	mEmpty := recorded("strict-n12b", "/a/red_tok", ct, `{}`)
 	mEmpty.Noise = redactedNoiseFor("red_tok")
 	liveEmpty := sent("/a/", ct, `{}`)
-	if got, _ := strictMatch(t, liveEmpty, nil, map[string][]string{"url": {"$"}}, nil, mEmpty); got != nil {
+	if got, _ := strictMatch(t, liveEmpty, nil, nil, []string{"$"}, mEmpty); got != nil {
 		t.Fatal("N12b: strictMatch matched empty live segment masked by urlNoise '$'")
 	}
 

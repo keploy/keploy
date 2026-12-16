@@ -102,8 +102,8 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	}
 	// If any unspent recording for this method and segment count carries a
 	// secret-redacted URL path segment, defer to matchCascade/keyedLaxRead so
-	// an earlier redacted-path recording cannot be preempted by a later
-	// exact-path recording with the same body (and open-at-stop rearm sees it).
+	// redacted-path tiering, pool ordering within the redacted tier, and
+	// open-at-stop rearm all observe it consistently.
 	redKey := redactedPathKey(input.method, strings.Count(input.url.Path, "/"))
 	var redactedKeyed []*models.Mock
 	addRedacted := func(mk *models.Mock) bool {
