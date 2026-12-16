@@ -494,11 +494,65 @@ func TestExtractURL_SafeTypeAssertions(t *testing.T) {
 			want: "",
 		},
 		{
-			name: "map without raw key",
+			name: "map without raw key assembles parts",
 			input: map[string]interface{}{
 				"host": "api.example.com",
 			},
-			want: "",
+			want: "api.example.com",
+		},
+		{
+			name: "map with empty raw key falls back to parts",
+			input: map[string]interface{}{
+				"raw":      "",
+				"protocol": "https",
+				"host":     []interface{}{"api", "example", "com"},
+				"path":     []interface{}{"v1", "users"},
+			},
+			want: "https://api.example.com/v1/users",
+		},
+		{
+			name: "raw string takes precedence over parts",
+			input: map[string]interface{}{
+				"raw":  "https://raw.example.test/health",
+				"host": []interface{}{"ignored", "example", "com"},
+			},
+			want: "https://raw.example.test/health",
+		},
+		{
+			name: "full url object with port query and hash",
+			input: map[string]interface{}{
+				"protocol": "https",
+				"host":     []interface{}{"api", "example", "com"},
+				"port":     "8443",
+				"path":     []interface{}{"v1", "users", map[string]interface{}{"type": "string", "value": ":id"}},
+				"query": []interface{}{
+					map[string]interface{}{"key": "active", "value": "true"},
+					map[string]interface{}{"key": "debug", "value": "1", "disabled": true},
+					map[string]interface{}{"key": "flag", "value": nil},
+				},
+				"hash": "section",
+			},
+			want: "https://api.example.com:8443/v1/users/:id?active=true&flag#section",
+		},
+		{
+			name: "string path gets a leading slash",
+			input: map[string]interface{}{
+				"protocol": "http",
+				"host":     "localhost:8080",
+				"path":     "health",
+			},
+			want: "http://localhost:8080/health",
+		},
+		{
+			name: "query params encode reserved characters",
+			input: map[string]interface{}{
+				"protocol": "https",
+				"host":     "api.example.com",
+				"query": []interface{}{
+					map[string]interface{}{"key": "a=b", "value": "x&y#z"},
+				},
+			},
+			want: "https://api.example.com?a%3Db=x%26y%23z",
 		},
 		{
 			name:  "unsupported type (int/nil)",
@@ -903,6 +957,37 @@ func TestReplaceTemplateVarsResolvesPostmanVariableNames(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestImportBuildsURLFromPartsWithoutRaw(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	collection := `{
+		"info": {"name": "Health", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+		"item": [{
+			"name": "Status",
+			"request": {
+				"method": "GET",
+				"url": {
+					"protocol": "https",
+					"host": ["api", "example", "com"],
+					"path": ["health"],
+					"query": [{"key": "verbose", "value": "true"}]
+				}
+			},
+			"response": [{"name": "OK", "code": 200, "status": "OK", "body": "ok", "header": []}]
+		}]
+	}`
+	collectionPath := filepath.Join(dir, "collection.json")
+	require.NoError(t, os.WriteFile(collectionPath, []byte(collection), 0o600))
+
+	pi := NewPostmanImporter(context.Background(), zap.NewNop())
+	require.NoError(t, pi.Import(collectionPath, ""))
+
+	written, err := os.ReadFile(filepath.Join(dir, "keploy", "test-set-1", "tests", "test-1.yaml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(written), "https://api.example.com/health?verbose=true")
 }
 
 func TestConstructRequestResolvesHyphenatedVariableInURLAndCurl(t *testing.T) {
