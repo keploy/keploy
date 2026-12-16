@@ -1,5 +1,6 @@
 #!/bin/bash
 source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pokeapi-fixture.sh"
 
 echo "$RECORD_BIN"
 echo "$REPLAY_BIN"
@@ -17,6 +18,8 @@ if [ -f "./keploy.yml" ]; then
 fi
 
 rm -rf keploy/
+
+pokeapi_fixture_start
 
 # Build go binary. The retry lives in go-retry.sh now; the flake it exists for
 # was first seen here — keploy/keploy#4077 run 24631193918/job/72018929505,
@@ -81,6 +84,7 @@ record_iterations() {
     for i in {1..2}; do
         local app_name="http-pokeapi_${i}${label}"
         send_request "$i" &
+        local req_pid=$!
         # shellcheck disable=SC2086
         "$RECORD_BIN" record $extra_flags -c "./http-pokeapi" --generateGithubActions=false 2>&1 | tee "${app_name}.txt"
         if grep "ERROR" "${app_name}.txt"; then
@@ -94,7 +98,10 @@ record_iterations() {
           exit 1
         fi
         sleep 5
-        wait
+        wait "$req_pid" || {
+            echo "::error::background send_request failed"
+            exit 1
+        }
         echo "Recorded test case and mocks for iteration ${i}${label:+ (json)}"
     done
 }
@@ -106,6 +113,15 @@ source "${GITHUB_WORKSPACE:-${PWD%/samples-*}}/.github/workflows/test_workflow_s
 
 if json_pass_supported; then
     record_iterations "--storage-format json"
+fi
+
+# Stop the local HTTPS fixture before replay so replay is proven offline.
+pokeapi_fixture_stop
+
+# Confirm recorded HTTP mocks preserve Content-Encoding: gzip (matching live pokeapi.co).
+if ! grep -iq 'Content-Encoding:[[:space:]]*gzip' ./keploy/test-set-0/mocks.yaml; then
+    echo "::error::recorded HTTP mocks in ./keploy/test-set-0/mocks.yaml lack Content-Encoding: gzip"
+    exit 1
 fi
 
 # The strict mock-window replay further down runs only for a replay binary
@@ -180,7 +196,7 @@ fi
 # The same recordings under strict mock windows. KEPLOY_STRICT_MOCK_WINDOW=1
 # gates off DeriveLifetime's lax promotion, so the recorder's HTTP_CLIENT tag
 # makes these HTTP mocks per-test, and the agent parks per-test mocks on disk
-# with every response of 8 KiB or more (here the 14.8-16 KB body of the one
+# with every response of 8 KiB or more (here the ~27 KiB body of the one
 # location area each set fetches) stored apart from its mock, to be loaded
 # when it is served. A replay that served such a mock without loading its
 # response gave the application no reply, and the test that made the call

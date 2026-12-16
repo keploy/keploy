@@ -148,6 +148,14 @@ func (l *sentList) from(t time.Time) int {
 // applied says whether the client deletes them: one that cannot keeps them
 // in the recording, so they still count toward its first (keptFirst).
 func (l *sentList) revokeReaching(from, to time.Time, applied bool, revoke func(name string)) int {
+	return l.revokeReachingWithWindow(from, to, applied, func(name string, _, _ time.Time, _ bool) {
+		revoke(name)
+	})
+}
+
+// revokeReachingWithWindow is revokeReaching, also reporting each revoked test
+// case's window (start, end, open) to revoke before removal.
+func (l *sentList) revokeReachingWithWindow(from, to time.Time, applied bool, revoke func(name string, start, end time.Time, open bool)) int {
 	lo, hi := l.from(from), len(l.tcs)
 	if !to.IsZero() {
 		// The test cases from lo that start after to are kept; with to far
@@ -166,7 +174,7 @@ func (l *sentList) revokeReaching(from, to time.Time, applied bool, revoke func(
 		if !applied {
 			l.keep(tc.start)
 		}
-		revoke(tc.name)
+		revoke(tc.name, tc.start, tc.end, false)
 	}
 	n := hi - k
 	if n > 0 {
@@ -180,7 +188,7 @@ func (l *sentList) revokeReaching(from, to time.Time, applied bool, revoke func(
 		if !applied {
 			l.keep(tc.start)
 		}
-		revoke(tc.name)
+		revoke(tc.name, tc.start, tc.end, true)
 	}
 	n += len(l.open) - i
 	clear(l.open[i:])
@@ -196,33 +204,44 @@ func (l *sentList) revokeReaching(from, to time.Time, applied bool, revoke func(
 // cannot tell apart: it moves the first only when it is the one let go
 // that started first (firstLetGo), and the first is then no longer known.
 func (l *sentList) forget(name string, applied bool) {
-	start, ok := l.byName[name]
+	_, _, _, _ = l.forgetWithWindow(name, applied)
+}
+
+// forgetWithWindow is forget, also returning the removed test case's window
+// (start, end, open) when name was held by this list.
+func (l *sentList) forgetWithWindow(name string, applied bool) (start, end time.Time, open, found bool) {
+	st, ok := l.byName[name]
 	if !ok {
 		if applied && name != "" && name == l.firstLetGo {
 			l.firstUnknown = true
 		}
-		return
+		return time.Time{}, time.Time{}, false, false
 	}
 	delete(l.byName, name)
 	if !applied {
-		l.keep(start)
+		l.keep(st)
 	}
-	if !takeNamed(&l.tcs, name, start) {
-		takeNamed(&l.open, name, start)
+	if tc, ok := takeNamed(&l.tcs, name, st); ok {
+		return tc.start, tc.end, false, true
 	}
+	if tc, ok := takeNamed(&l.open, name, st); ok {
+		return tc.start, tc.end, true, true
+	}
+	return time.Time{}, time.Time{}, false, false
 }
 
 // takeNamed takes the test case named name, which starts at start, out of
-// tcs, sorted by start, and reports whether tcs held it.
-func takeNamed(tcs *[]sentTC, name string, start time.Time) bool {
+// tcs, sorted by start, returning it and whether tcs held it.
+func takeNamed(tcs *[]sentTC, name string, start time.Time) (sentTC, bool) {
 	s := *tcs
 	for i := sort.Search(len(s), func(k int) bool { return !s[k].start.Before(start) }); i < len(s) && s[i].start.Equal(start); i++ {
 		if s[i].name == name {
+			tc := s[i]
 			*tcs = slices.Delete(s, i, i+1)
-			return true
+			return tc, true
 		}
 	}
-	return false
+	return sentTC{}, false
 }
 
 // keep notes start as that of a revoked test case the client keeps
@@ -308,6 +327,16 @@ func (s *sentByDest) revokeReaching(from, to time.Time, applied bool, revoke fun
 	return n
 }
 
+// revokeReachingWithWindow is sentList.revokeReachingWithWindow over every
+// destination's list.
+func (s *sentByDest) revokeReachingWithWindow(from, to time.Time, applied bool, revoke func(name string, start, end time.Time, open bool)) int {
+	n := 0
+	for _, l := range s.lists {
+		n += l.revokeReachingWithWindow(from, to, applied, revoke)
+	}
+	return n
+}
+
 // unnamedReaching is the latest of sentList.unnamedReaching over every
 // destination's list, the zero time when none has one.
 func (s *sentByDest) unnamedReaching(from time.Time) time.Time {
@@ -324,9 +353,19 @@ func (s *sentByDest) unnamedReaching(from time.Time) time.Time {
 // one destination, so the list that holds it, or let it go first, is the one
 // it moves; the others hold no such name.
 func (s *sentByDest) forget(name string, applied bool) {
+	_, _, _, _ = s.forgetWithWindow(name, applied)
+}
+
+// forgetWithWindow is sentList.forgetWithWindow across every destination's
+// list, returning the removed test case's window when held by any list.
+func (s *sentByDest) forgetWithWindow(name string, applied bool) (start, end time.Time, open, found bool) {
 	for _, l := range s.lists {
-		l.forget(name, applied)
+		st, en, op, ok := l.forgetWithWindow(name, applied)
+		if ok && !found {
+			start, end, open, found = st, en, op, true
+		}
 	}
+	return start, end, open, found
 }
 
 // first is sentList.first of the test cases sent to dest, with ok false and

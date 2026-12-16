@@ -994,6 +994,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		if _, left := leftovers[tcReqTime.UnixNano()]; left && !tcReqTime.IsZero() {
+			syncmgr.Get().NoteLeftOut(tcReqTime, tcRespTime)
 			a.logger.Debug("Test case left out: its request was in flight across the stop of a recording that has ended",
 				zap.Time("request_time", tcReqTime))
 			return true
@@ -1033,6 +1034,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check

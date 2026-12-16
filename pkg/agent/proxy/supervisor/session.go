@@ -1454,6 +1454,7 @@ func (s *Session) emitMockCore(m *models.Mock, shutdown bool) (bool, error) {
 		if !shutdown {
 			if ctx := s.Ctx; ctx != nil {
 				if err := ctx.Err(); err != nil {
+					mgr.NotePostRecordRefusedAtStop(m)
 					s.ReportLeftOut(m, LeftOutRefusedAtStop)
 					return true, err
 				}

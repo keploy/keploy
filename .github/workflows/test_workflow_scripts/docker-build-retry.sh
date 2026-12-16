@@ -335,11 +335,40 @@ docker_pull_retry() {
 # inspect`, so it defers to compose's own per-service resident check via
 # --policy missing (see below).
 docker_compose_pull_retry() {
+    # Build a single always-non-empty command array so Bash 3.2 (macOS) with
+    # `set -u` never trips over an empty-array or empty-"$@" expansion.
+    # Forward leading top-level compose flags (such as --profile, -f,
+    # --env-file, or --project-directory) before the `pull` subcommand;
+    # Docker Compose v2 rejects top-level flags placed after `pull`.
+    local -a _cmd=(docker compose)
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -f|--file|--profile|--project-name|-p|--env-file|--project-directory)
+                if [ "$#" -lt 2 ]; then
+                    echo "::error::docker_compose_pull_retry: $1 requires an argument"
+                    exit 1
+                fi
+                _cmd+=("$1" "$2")
+                shift 2
+                ;;
+            --file=*|--profile=*|--project-name=*|--env-file=*|--project-directory=*)
+                _cmd+=("$1")
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
     # --policy missing matters: `docker compose pull` defaults to "always" and
     # re-contacts the registry even when every image is already local, so an
     # unconditional pull SPENDS the same metered budget the rate-limit handling
     # above exists to protect. `docker compose up` itself defaults to "missing",
     # so without this flag guarding a lane would cost it more requests than
     # leaving it unguarded. Needs compose >= v2.22.
-    _docker_fetch_retry "the compose services" docker compose pull --policy missing "$@"
+    _cmd+=(pull --policy missing)
+    if [ "$#" -gt 0 ]; then
+        _cmd+=("$@")
+    fi
+    _docker_fetch_retry "the compose services" "${_cmd[@]}"
 }

@@ -261,6 +261,85 @@ else
   done
 fi
 
+# docker_compose_pull_retry places leading top-level compose flags (--profile,
+# -f) before `pull --policy missing`, retries transient registry resets, and
+# aborts immediately on permanent pull errors.
+compose_stub_dir="$work/compose-stub"
+mkdir -p "$compose_stub_dir"
+cat >"$compose_stub_dir/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+n=0
+[ -f "$STUB_COUNT_FILE" ] && n="$(cat "$STUB_COUNT_FILE")"
+n=$((n + 1))
+printf '%s\n' "$n" >"$STUB_COUNT_FILE"
+printf '%s\n' "$*" >>"$STUB_ARGS_FILE"
+if [ "$STUB_MODE" = "transient" ] && [ "$n" -eq 1 ]; then
+  echo 'failed to copy: httpReadSeeker: failed open: read: connection reset by peer' >&2
+  exit 1
+fi
+if [ "$STUB_MODE" = "permanent" ]; then
+  echo 'manifest for mongo:nonexistent-tag not found: manifest unknown' >&2
+  exit 1
+fi
+exit 0
+STUB
+chmod +x "$compose_stub_dir/docker"
+
+args_file="$work/compose-pull-args.txt"
+count_file="$work/compose-pull-count.txt"
+rm -f "$args_file" "$count_file"
+rc=0
+out="$(PATH="$compose_stub_dir:$PATH" STUB_MODE=transient STUB_ARGS_FILE="$args_file" STUB_COUNT_FILE="$count_file" \
+  DOCKER_PULL_RETRY_BACKOFF=0 DOCKER_PULL_RETRY_ATTEMPTS=3 \
+  "${BASH:-bash}" -euo pipefail -c 'source "$1"; docker_compose_pull_retry --profile loadtest --env-file .env --ignore-buildable' _ "$helper" 2>&1)" || rc=$?
+got_tries="$(cat "$count_file" 2>/dev/null || echo 0)"
+got_args="$(head -n 1 "$args_file" 2>/dev/null || true)"
+if [ "$rc" -ne 0 ] || [ "$got_tries" -ne 2 ] || [ "$got_args" != "compose --profile loadtest --env-file .env pull --policy missing --ignore-buildable" ]; then
+  fail "docker_compose_pull_retry transient reset with --profile/--env-file: want rc=0 tries=2 args='compose --profile loadtest --env-file .env pull --policy missing --ignore-buildable'; got rc=$rc tries=$got_tries args='$got_args' out='$out'"
+else
+  echo "ok   - docker_compose_pull_retry forwards --profile/--env-file before pull and retries connection reset by peer"
+fi
+
+rm -f "$args_file" "$count_file"
+rc=0
+out="$(PATH="$compose_stub_dir:$PATH" STUB_MODE=permanent STUB_ARGS_FILE="$args_file" STUB_COUNT_FILE="$count_file" \
+  DOCKER_PULL_RETRY_BACKOFF=0 DOCKER_PULL_RETRY_ATTEMPTS=3 \
+  "${BASH:-bash}" -euo pipefail -c 'source "$1"; docker_compose_pull_retry --ignore-buildable' _ "$helper" 2>&1)" || rc=$?
+got_tries="$(cat "$count_file" 2>/dev/null || echo 0)"
+got_args="$(head -n 1 "$args_file" 2>/dev/null || true)"
+if [ "$rc" -ne 1 ] || [ "$got_tries" -ne 1 ] || [ "$got_args" != "compose pull --policy missing --ignore-buildable" ]; then
+  fail "docker_compose_pull_retry permanent manifest error: want rc=1 tries=1 args='compose pull --policy missing --ignore-buildable'; got rc=$rc tries=$got_tries args='$got_args' out='$out'"
+else
+  echo "ok   - docker_compose_pull_retry aborts on permanent manifest error without retrying"
+fi
+
+rm -f "$args_file" "$count_file"
+rc=0
+out="$(PATH="$compose_stub_dir:$PATH" STUB_MODE=ok STUB_ARGS_FILE="$args_file" STUB_COUNT_FILE="$count_file" \
+  DOCKER_PULL_RETRY_BACKOFF=0 DOCKER_PULL_RETRY_ATTEMPTS=3 \
+  "${BASH:-bash}" -euo pipefail -c 'source "$1"; docker_compose_pull_retry' _ "$helper" 2>&1)" || rc=$?
+got_tries="$(cat "$count_file" 2>/dev/null || echo 0)"
+got_args="$(head -n 1 "$args_file" 2>/dev/null || true)"
+if [ "$rc" -ne 0 ] || [ "$got_tries" -ne 1 ] || [ "$got_args" != "compose pull --policy missing" ]; then
+  fail "docker_compose_pull_retry no-args under set -u: want rc=0 tries=1 args='compose pull --policy missing'; got rc=$rc tries=$got_tries args='$got_args' out='$out'"
+else
+  echo "ok   - docker_compose_pull_retry handles zero arguments under set -u"
+fi
+
+rm -f "$args_file" "$count_file"
+rc=0
+out="$(PATH="$compose_stub_dir:$PATH" STUB_MODE=ok STUB_ARGS_FILE="$args_file" STUB_COUNT_FILE="$count_file" \
+  DOCKER_PULL_RETRY_BACKOFF=0 DOCKER_PULL_RETRY_ATTEMPTS=3 \
+  "${BASH:-bash}" -euo pipefail -c 'source "$1"; docker_compose_pull_retry --profile loadtest' _ "$helper" 2>&1)" || rc=$?
+got_tries="$(cat "$count_file" 2>/dev/null || echo 0)"
+got_args="$(head -n 1 "$args_file" 2>/dev/null || true)"
+if [ "$rc" -ne 0 ] || [ "$got_tries" -ne 1 ] || [ "$got_args" != "compose --profile loadtest pull --policy missing" ]; then
+  fail "docker_compose_pull_retry leading flag with zero pull args under set -u: want rc=0 tries=1 args='compose --profile loadtest pull --policy missing'; got rc=$rc tries=$got_tries args='$got_args' out='$out'"
+else
+  echo "ok   - docker_compose_pull_retry handles leading flags with zero pull args under set -u"
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures case(s) failed"
   exit 1
