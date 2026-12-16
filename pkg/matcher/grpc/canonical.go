@@ -1,10 +1,19 @@
 package grpc
 
 import (
+	"encoding/hex"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/protocolbuffers/protoscope"
+	"go.keploy.io/server/v3/pkg/models"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // Hard guards to prevent pathological work on giant or adversarial inputs.
@@ -16,10 +25,17 @@ import (
 // line of text. Below them the comparison used to fall back to whitespace-
 // normalized text, so the same message failed only for being large: its
 // fields' order suddenly mattered.
+//
+// maxPackedElements alone does bound a rule: a repeated scalar of more
+// elements (a 5 MiB message can pack 5 million) is not written one element
+// per line to be compared in any order with order ignored (mergePacked),
+// but compared as written, on both sides (canonicalizePair): its order then
+// matters, as with order kept.
 const (
-	maxCanonDepth = 100       // protobuf's default recursion limit
-	maxCanonBytes = 64 << 20  // 64 MiB per side
-	maxBlocks     = 4_000_000 // more than a 64 MiB body can split into lines
+	maxCanonDepth     = 100       // protobuf's default recursion limit
+	maxCanonBytes     = 64 << 20  // 64 MiB per side
+	maxBlocks         = 4_000_000 // more than a 64 MiB body can split into lines
+	maxPackedElements = 1_000_000 // per list, written one per line
 )
 
 // canonicalizeTopLevelBlocks makes protoscope-like text order-insensitive at *all* levels by:
@@ -42,27 +58,70 @@ func CanonicalizeTopLevelBlocks(s string) string {
 // Protoscope text carries no schema, so a map field (whose entry order
 // protobuf does not keep) cannot be told from a repeated message here: its
 // entries are compared in order too, unless the caller names it
-// (canonicalizeWith's unordered, which a schema gives: WithUnorderedFields).
+// (canonOrder.unordered, which a schema gives: WithUnorderedFields).
 func CanonicalizeKeepingRepeatedOrder(s string) string {
 	return canonicalize(s, true)
 }
 
 func canonicalize(s string, keepRepeatedOrder bool) string {
-	return canonicalizeWith(s, keepRepeatedOrder, nil)
+	return canonicalizeWith(s, keepRepeatedOrder, canonOrder{})
 }
 
-// canonicalizeWith is canonicalize where unordered names, by field-number
-// path ("5", "2.4"), the repeated fields whose elements compare in any order
-// even when order is kept: a map's entries, which protobuf gives no order.
-func canonicalizeWith(s string, keepRepeatedOrder bool, unordered map[string]bool) string {
+// canonOrder is what a schema tells canonicalization about order, by
+// field-number path ("5", "2.4"); the zero value, none (no schema).
+type canonOrder struct {
+	// unordered: the repeated fields whose elements compare in any order
+	// even when order is kept: a map's entries, which protobuf gives no
+	// order.
+	unordered map[string]bool
+	// packed: the repeated scalar fields, each by its shape, whose elements
+	// compare in any order when order is ignored, as a JSON array's do:
+	// a packed record holds many of them in one field, so sorting blocks
+	// alone leaves them as written. Order ignored, every block of such a
+	// field (packed records, or elements written one per line) is read as
+	// one list and written one element per line (mergePacked), which the
+	// block sort then orders.
+	packed map[string]models.GrpcFieldShape
+	// asWritten: the packed paths left as written on both sides
+	// (canonicalizePair), as one side had to leave them.
+	asWritten map[string]bool
+	// leftAsWritten, when set, collects the packed paths a side left as
+	// written (mergePacked).
+	leftAsWritten map[string]bool
+}
+
+// canonicalizePair is expected and actual canonicalized with ord, a packed
+// list one side left as written (a block of it holding a noise mark, say)
+// left as written on the other too: else one side's records stand against
+// the other's elements, one per line, and a learner reads a value that
+// changed as the list's length changing.
+func canonicalizePair(expected, actual string, keepRepeatedOrder bool, ord canonOrder) (string, string) {
+	if keepRepeatedOrder || len(ord.packed) == 0 {
+		return canonicalizeWith(expected, keepRepeatedOrder, ord), canonicalizeWith(actual, keepRepeatedOrder, ord)
+	}
+	expLeft, actLeft := map[string]bool{}, map[string]bool{}
+	eo, ao := ord, ord
+	eo.leftAsWritten, ao.leftAsWritten = expLeft, actLeft
+	e, a := canonicalizeWith(expected, false, eo), canonicalizeWith(actual, false, ao)
+	if maps.Equal(expLeft, actLeft) {
+		return e, a
+	}
+	both := maps.Clone(expLeft)
+	maps.Copy(both, actLeft)
+	ord.asWritten = both
+	return canonicalizeWith(expected, false, ord), canonicalizeWith(actual, false, ord)
+}
+
+// canonicalizeWith is canonicalize with what a schema tells of order (ord).
+func canonicalizeWith(s string, keepRepeatedOrder bool, ord canonOrder) string {
 	if len(s) > maxCanonBytes {
 		// Too large to safely canonicalize – return normalized but otherwise unchanged.
 		return normalizeWhitespace(s)
 	}
-	return canonicalizeRecursive(s, 0, keepRepeatedOrder, unordered, "")
+	return canonicalizeRecursive(s, 0, keepRepeatedOrder, ord, "")
 }
 
-func canonicalizeRecursive(s string, depth int, keepRepeatedOrder bool, unordered map[string]bool, prefix string) string {
+func canonicalizeRecursive(s string, depth int, keepRepeatedOrder bool, ord canonOrder, prefix string) string {
 	if depth > maxCanonDepth {
 		return normalizeWhitespace(s)
 	}
@@ -76,9 +135,12 @@ func canonicalizeRecursive(s string, depth int, keepRepeatedOrder bool, unordere
 		// Degenerate input: avoid n^2 sorts/work.
 		return normalizeWhitespace(s)
 	}
+	if !keepRepeatedOrder {
+		blocks = mergePacked(blocks, ord, prefix)
+	}
 	// Recursively canonicalize inner bodies of each block
 	for i := range blocks {
-		blocks[i] = canonicalizeBlock(blocks[i], depth, keepRepeatedOrder, unordered, prefix)
+		blocks[i] = canonicalizeBlock(blocks[i], depth, keepRepeatedOrder, ord, prefix)
 		blocks[i] = normalizeWhitespace(blocks[i])
 	}
 
@@ -101,7 +163,7 @@ func canonicalizeRecursive(s string, depth int, keepRepeatedOrder bool, unordere
 			for j < len(blocks) && blockFieldNumber(blocks[j]) == n {
 				j++
 			}
-			if n >= 0 && unordered[fieldPath(prefix, n)] {
+			if n >= 0 && ord.unordered[fieldPath(prefix, n)] {
 				sort.Strings(blocks[i:j])
 			}
 			i = j
@@ -183,7 +245,7 @@ func splitTopLevelBlocks(s string) []string {
 // canonicalizeBlock finds the outermost "{...}" of this block (if any),
 // recursively canonicalizes the inside, and reassembles the block.
 // If there is no brace, returns the block as-is (after whitespace normalize by caller).
-func canonicalizeBlock(block string, depth int, keepRepeatedOrder bool, unordered map[string]bool, prefix string) string {
+func canonicalizeBlock(block string, depth int, keepRepeatedOrder bool, ord canonOrder, prefix string) string {
 	// Find first '{' outside strings/backticks.
 	open := indexFirstOpenBrace(block)
 	if open < 0 {
@@ -198,10 +260,209 @@ func canonicalizeBlock(block string, depth int, keepRepeatedOrder bool, unordere
 	}
 
 	inner := block[open+1 : closeIdx]
-	innerCanon := canonicalizeRecursive(inner, depth+1, keepRepeatedOrder, unordered, fieldPath(prefix, blockFieldNumber(strings.TrimLeft(block, " \t"))))
+	path := fieldPath(prefix, blockFieldNumber(strings.TrimLeft(block, " \t")))
+	innerCanon := canonicalizeRecursive(inner, depth+1, keepRepeatedOrder, ord, path)
 
 	// Reassemble: keep exactly the same outer text, replace inner with canonical form.
+	// A closing brace never follows a comment on its line: the comment would
+	// take it in, and the text would no longer read back (protoscope.Scanner)
+	// as the bytes it was written from.
+	if last := innerCanon[strings.LastIndex(innerCanon, "\n")+1:]; strings.TrimSpace(stripProtoscopeComments(last)) != strings.TrimSpace(last) {
+		innerCanon += "\n"
+	}
 	return block[:open+1] + innerCanon + block[closeIdx:]
+}
+
+// mergePacked is blocks with every block of a packed field (ord.packed) --
+// packed records, or elements written one per line, which a parser reads
+// into one list -- written as the list's elements, one per line as written
+// unpacked, each in its own encoding (unpackedElements): sorted with the
+// other blocks, a list then compares as its elements in any order however it
+// was split into records, packed or not, and protoscope wrote it -- its
+// order and its packing ignored, each element's own bytes compared as with
+// order kept; a list of another length holds another number of
+// occurrences, as a JSON array would. A
+// field any of whose blocks is no whole elements of its shape (packedBlock:
+// a noise mark, a group, a scalar of another wire class), or named in
+// ord.asWritten, or of more than maxPackedElements elements, is left as
+// written, its records compared as protoscope wrote them; so is every
+// list, when their elements would be more blocks than canonicalization
+// takes (maxBlocks). A list left as written is named in ord.leftAsWritten.
+func mergePacked(blocks []string, ord canonOrder, prefix string) []string {
+	if len(ord.packed) == 0 {
+		return blocks
+	}
+	type list struct {
+		first, blocks int
+		raw           []byte
+		ok            bool
+	}
+	lists := map[int]*list{}
+	for i, b := range blocks {
+		n := blockFieldNumber(strings.TrimLeft(b, " \t"))
+		if n < 0 {
+			continue
+		}
+		path := fieldPath(prefix, n)
+		shape, packed := ord.packed[path]
+		if !packed || ord.asWritten[path] {
+			continue
+		}
+		l := lists[n]
+		if l == nil {
+			l = &list{first: i, ok: true}
+			lists[n] = l
+		}
+		l.blocks++
+		if !l.ok {
+			continue
+		}
+		raw, ok := packedBlock(b, shape)
+		if !ok {
+			l.ok = false
+			continue
+		}
+		l.raw = append(l.raw, raw...)
+	}
+	count := len(blocks)
+	for n, l := range lists {
+		if !l.ok {
+			continue
+		}
+		if e := elementCount(l.raw, ord.packed[fieldPath(prefix, n)]); e > maxPackedElements {
+			l.ok = false
+		} else {
+			count += e - l.blocks
+		}
+	}
+	if count > maxBlocks {
+		for _, l := range lists {
+			l.ok = false
+		}
+	}
+	for n, l := range lists {
+		if !l.ok && ord.leftAsWritten != nil {
+			ord.leftAsWritten[fieldPath(prefix, n)] = true
+		}
+	}
+	if count > maxBlocks {
+		return blocks
+	}
+	out := make([]string, 0, count)
+	for i, b := range blocks {
+		n := blockFieldNumber(strings.TrimLeft(b, " \t"))
+		l := lists[n]
+		if n < 0 || l == nil || !l.ok {
+			out = append(out, b)
+			continue
+		}
+		if i == l.first {
+			for _, e := range unpackedElements(l.raw, ord.packed[fieldPath(prefix, n)]) {
+				out = append(out, strconv.Itoa(n)+": "+e)
+			}
+		}
+	}
+	return out
+}
+
+// elementCount is how many elements raw (whole elements of shape) holds.
+func elementCount(raw []byte, shape models.GrpcFieldShape) int {
+	if shape.Width > 0 {
+		return len(raw) / shape.Width
+	}
+	n := 0
+	for _, b := range raw {
+		if b&0x80 == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// packedBlock is the bytes of a block of a repeated scalar field of shape:
+// the inside of its braces (a packed record, however protoscope wrote it; a
+// remark after them, a float's bits, is no part of it), or the scalar
+// written after its field number (one element written unpacked), of the
+// shape's wire class. ok is false for a block holding a noise mark (the
+// value it stands for is unknown), a group, a record of no whole elements,
+// or a scalar of another wire class.
+func packedBlock(block string, shape models.GrpcFieldShape) ([]byte, bool) {
+	if strings.Contains(block, noiseMark) {
+		return nil, false
+	}
+	_, value, found := strings.Cut(block, ":")
+	if !found {
+		return nil, false
+	}
+	value = strings.TrimSpace(value)
+	text := value
+	if strings.HasPrefix(value, "{") {
+		closeIdx := findMatchingCloseBrace(value, 0)
+		if closeIdx < 0 {
+			return nil, false
+		}
+		// Only a remark (a float's bits) may follow the braces: bytes
+		// protoscope could not read, written on the next line, are no
+		// part of the list and must not vanish with it.
+		if rest := strings.TrimSpace(value[closeIdx+1:]); rest != "" && (!strings.HasPrefix(rest, "#") || strings.Contains(rest, "\n")) {
+			return nil, false
+		}
+		text = value[1:closeIdx]
+	} else {
+		kind, ok := scalarKind(value)
+		want := kindVarint
+		switch shape.Width {
+		case 4:
+			want = kindI32
+		case 8:
+			want = kindI64
+		}
+		// One line: bytes protoscope could not read, written on the
+		// next, are no element of the list.
+		if !ok || kind != want || strings.Contains(value, "\n") {
+			return nil, false
+		}
+	}
+	raw, err := protoscope.NewScanner(text).Exec()
+	if err != nil {
+		return nil, false
+	}
+	if _, ok := packedElements(string(raw), shape); !ok {
+		return nil, false
+	}
+	return raw, true
+}
+
+// unpackedElements are a list's elements (raw: whole elements of shape), each
+// written as protoscope writes an element written unpacked, in the encoding
+// it came in: a varint as its number (a varint written in more bytes than
+// it needs as "long-form:<extra> <number>"), a fixed-width element as its
+// bits in hex ("0x3fc00000i32"). Read back, each is the element's bytes.
+func unpackedElements(raw []byte, shape models.GrpcFieldShape) []string {
+	var out []string
+	for rest := raw; len(rest) > 0; {
+		if shape.Width > 0 {
+			out = append(out, "0x"+hex.EncodeToString(reversed(rest[:shape.Width]))+"i"+strconv.Itoa(shape.Width*8))
+			rest = rest[shape.Width:]
+			continue
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		e := strconv.FormatUint(v, 10)
+		if extra := n - protowire.SizeVarint(v); extra > 0 {
+			e = "long-form:" + strconv.Itoa(extra) + " " + e
+		}
+		out = append(out, e)
+		rest = rest[n:]
+	}
+	return out
+}
+
+// reversed is b's bytes in reverse order: a little-endian fixed-width value
+// as the hex of its number.
+func reversed(b []byte) []byte {
+	out := slices.Clone(b)
+	slices.Reverse(out)
+	return out
 }
 
 // indexFirstOpenBrace returns the index of the first '{' not inside quotes/backticks.
@@ -345,12 +606,22 @@ func braceDeltaIgnoringStrings(line string) int {
 	return delta
 }
 
+// normalizeWhitespace drops trailing spaces and runs of blank lines, and
+// sets the spaces before a line's remark to two: protoscope lines up the
+// remarks of adjacent lines in one column, so a remark's padding depends on
+// how long its neighbours are, and a neighbour taken out as noise (or a value
+// of another length) would leave an equal line padded otherwise.
 func normalizeWhitespace(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	prevBlank := false
 	for _, ln := range lines {
 		ln = strings.TrimRight(ln, " \t")
+		if i := remarkStart(ln); i > 0 {
+			if code := strings.TrimRight(ln[:i], " \t"); code != "" {
+				ln = code + "  " + ln[i:]
+			}
+		}
 		blank := strings.TrimSpace(ln) == ""
 		if blank && prevBlank {
 			continue
@@ -422,6 +693,111 @@ func protoscopeNoisePaths(bodyNoise map[string][]string) (out []noisePath, inval
 	return out, invalid
 }
 
+// noiseGuards are the fields body noise holds to value patterns, by
+// field-number path ("5.9"), each with its entry as written ("body.5.9"):
+// every entry with patterns that names a field by its field-number path (one
+// whose patterns do not compile too: it removes nothing, and was still
+// written to hold the field to a value), then named, the ones the replay read
+// from field names (WithNoiseGuards), which name the field as its author did.
+// nil for none.
+//
+// A field an entry with no patterns also names (spelled the other way) is
+// ignored outright, never compared: no guard. Of two spellings with
+// patterns, the one sorting first is named.
+func noiseGuards(bodyNoise, caseNoise map[string][]string, named map[string]models.NoiseGuard) map[string]models.NoiseGuard {
+	written := writtenBodyKeys(caseNoise)
+	ignored := map[string]bool{}
+	keys := make([]string, 0, len(bodyNoise))
+	for key, pats := range bodyNoise {
+		keys = append(keys, key)
+		if !hasPattern(pats) {
+			ignored[strings.TrimPrefix(strings.TrimPrefix(key, "body."), "decoded_data.")] = true
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	var out map[string]models.NoiseGuard
+	put := func(path string, g models.NoiseGuard) {
+		if ignored[path] {
+			return
+		}
+		if out == nil {
+			out = map[string]models.NoiseGuard{}
+		}
+		out[path] = g
+	}
+	for _, key := range keys {
+		path := strings.TrimPrefix(strings.TrimPrefix(key, "body."), "decoded_data.")
+		if hasPattern(bodyNoise[key]) && isFieldNumberPath(path) {
+			entry, ok := written[key]
+			if !ok {
+				entry = "body." + key
+			}
+			put(path, models.NoiseGuard{Entry: entry})
+		}
+	}
+	for path, g := range named {
+		put(path, g)
+	}
+	return out
+}
+
+// unplacedNoise are the test case's own body noise entries with patterns
+// that name a field by name, not by field-number path ("body.createdAt"), as
+// written, sorted; nil for none. Only the test case's: the run's and the
+// test set's noise is written for every test of the run, HTTP ones too, and
+// names fields a gRPC message may not have at all.
+// writtenBodyKeys maps each body key of a test case's noise as the matcher
+// reads it (case-folded, with no "body." prefix: SplitNoise) to the key as
+// written. A run's or test set's key is read as written.
+func writtenBodyKeys(caseNoise map[string][]string) map[string]string {
+	out := make(map[string]string, len(caseNoise))
+	for k := range caseNoise {
+		if rest, ok := strings.CutPrefix(strings.ToLower(k), "body."); ok {
+			if prev, seen := out[rest]; !seen || k < prev { // SplitNoise keeps the smallest
+				out[rest] = k
+			}
+		}
+	}
+	return out
+}
+
+func unplacedNoise(caseNoise map[string][]string) []string {
+	var out []string
+	for key, pats := range caseNoise {
+		rest, ok := strings.CutPrefix(strings.ToLower(key), "body.")
+		if !ok || !hasPattern(pats) {
+			continue
+		}
+		path := strings.TrimPrefix(rest, "decoded_data.")
+		if path == "decoded_data" || isFieldNumberPath(path) {
+			continue
+		}
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasPattern(pats []string) bool {
+	for _, p := range pats {
+		if p != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isFieldNumberPath reports whether path is a field-number path: positive
+// field numbers joined by dots ("5.9").
+func isFieldNumberPath(path string) bool {
+	for _, p := range strings.Split(path, ".") {
+		if n, err := strconv.Atoi(p); err != nil || n <= 0 {
+			return false
+		}
+	}
+	return path != ""
+}
+
 func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 	if depth > maxCanonDepth || len(s) > maxCanonBytes {
 		return s
@@ -439,15 +815,18 @@ func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 			continue
 		}
 		var deeper []noisePath
-		drop := false
+		drop, matched := false, false
 		for _, p := range paths {
 			if p.fields[0] != n {
 				continue
 			}
 			if len(p.fields) == 1 {
 				if noiseMatches(p.patterns, block) {
-					drop = true
-					break
+					if len(p.patterns) == 0 {
+						drop = true
+						break
+					}
+					matched = true
 				}
 				continue
 			}
@@ -456,17 +835,75 @@ func stripNoisyBlocks(s string, paths []noisePath, depth int) string {
 		if drop {
 			continue
 		}
+		if matched {
+			// A value its pattern allows is excused, not its presence: the
+			// field stays, as a mark that compares equal only to the same
+			// mark, so the other side lacking the field (or holding a value
+			// the pattern does not allow) still differs.
+			kept = append(kept, strconv.Itoa(n)+": "+noiseMark+markWire(block))
+			continue
+		}
 		if len(deeper) > 0 {
 			if open := indexFirstOpenBrace(block); open >= 0 {
 				if closeIdx := findMatchingCloseBrace(block, open); closeIdx > open {
-					inner := stripNoisyBlocks(block[open+1:closeIdx], deeper, depth+1)
-					block = block[:open+1] + "\n" + inner + "\n" + block[closeIdx:]
+					// A remark after the closing brace is the inside's: it
+					// goes in with it, and out with the field it describes.
+					tail, remark := foldedRemark(block[closeIdx:])
+					inner := stripNoisyBlocks(block[open+1:closeIdx]+remark, deeper, depth+1)
+					block = block[:open+1] + "\n" + inner + "\n" + tail
 				}
 			}
 		}
 		kept = append(kept, block)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// foldedRemark splits a remark off the line of a block's closing brace
+// (tail, which starts at that brace): tail without it, and the remark with
+// the spaces before it ("" when the line has none). protoscope folds a block
+// whose inside is one line onto the block's own line, and that line's remark
+// (the bits of a float it wrote, "# 0x35353a34i32") then follows the closing
+// brace: it is the inside's, not the block's. protoscope folds a block only
+// when its inside is one line (HeightToFoldAt), and keploy writes protoscope
+// with no schema (WriterOptions{}), so the block's own line carries no remark
+// of its own (a field-name remark would need PrintFieldNames): a remark after
+// the brace is always the one line inside's.
+func foldedRemark(tail string) (string, string) {
+	line, rest, more := strings.Cut(tail, "\n")
+	after := line[1:]
+	if !strings.HasPrefix(strings.TrimSpace(after), "#") {
+		return tail, ""
+	}
+	if more {
+		return "}\n" + rest, after
+	}
+	return "}", after
+}
+
+// noiseMark stands for a field's value a noise pattern allowed
+// (stripNoisyBlocks): protoscope text (a varint and a comment) that the
+// writer never produces, so it equals only itself. The mark ends with the
+// field's wire class (markWire), so a field the pattern guards still
+// differs from one of another wire type: noiseMark+": len" equals only
+// itself.
+const noiseMark = "0  # keploy: a value its noise pattern allows"
+
+// markWire is the ": <wire class>" a noise mark for block ends with
+// (wireClass of the field the block holds), read from what protoscope wrote
+// after the field number; "" for what protoscope writes for no field.
+func markWire(block string) string {
+	rest := strings.TrimSpace(block[strings.IndexByte(block, ':')+1:])
+	switch {
+	case strings.HasPrefix(rest, "!{"):
+		return ": " + kindGroup
+	case strings.HasPrefix(rest, "{"):
+		return ": " + wireClass(kindBytes)
+	}
+	if kind, ok := scalarKind(rest); ok {
+		return ": " + kind
+	}
+	return ""
 }
 
 // noiseMatches reports whether a field's block is noise: always with no
@@ -482,7 +919,42 @@ func noiseMatches(patterns []*regexp.Regexp, block string) bool {
 			return true
 		}
 	}
+	// A string protoscope read as a message ("54:55" reads as a fixed32
+	// field 6) is matched as the text it is too: the pattern sees the
+	// field's bytes, whatever they happened to parse as, when they are text
+	// (printable, or spaces: a tab, a newline). Wider than messageText,
+	// which decides a field is a string by its bytes alone and so takes
+	// only graphic text; here the user's pattern decides.
+	if !strings.HasPrefix(value, "{") || !strings.HasSuffix(value, "}") {
+		return false
+	}
+	text, ok := messageAsText(value[1 : len(value)-1])
+	if !ok {
+		return false
+	}
+	for _, re := range patterns {
+		if re.MatchString(text) {
+			return true
+		}
+	}
 	return false
+}
+
+// messageAsText is the text a field protoscope read as a message (inner:
+// the inside of its braces) holds, when its bytes are text: valid UTF-8,
+// every rune printable or a space; ok is false otherwise.
+func messageAsText(inner string) (string, bool) {
+	raw, err := protoscope.NewScanner(inner).Exec()
+	if err != nil || len(raw) == 0 || !utf8.Valid(raw) {
+		return "", false
+	}
+	text := string(raw)
+	for _, r := range text {
+		if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	return text, true
 }
 
 // protoscopeValue is the value of a "N: value" block as a pattern sees it:
@@ -511,6 +983,32 @@ func protoscopeValue(block string) string {
 		}
 	}
 	return v
+}
+
+// remarkStart is the index of the "#" that starts line's remark, outside
+// quotes, or -1: where stripProtoscopeComments cuts the line. (protoscope's
+// `hex` strings hold no "#" or quote.)
+func remarkStart(line string) int {
+	inDq, esc := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inDq:
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inDq = false
+			}
+		case c == '"':
+			inDq = true
+		case c == '#':
+			return i
+		}
+	}
+	return -1
 }
 
 // stripProtoscopeComments drops "#" to the end of each line, outside quotes.

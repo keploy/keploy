@@ -101,8 +101,11 @@ func TestComposeAgentDebugFileSubprocessGateAndGitIgnore(t *testing.T) {
 			t.Fatalf("agent --debug=true did not create %s: %v (output:\n%s)", debugPath, err, out)
 		}
 		lines := gitignoreLines(t, dir)
-		if !slices.Contains(lines, "agent-debug.log") {
-			t.Fatalf("agent --debug=true wrote .gitignore %q; want unanchored agent-debug.log", lines)
+		if !slices.Contains(lines, "/agent-debug.log") || !slices.Contains(lines, "/*/agent-debug.log") {
+			t.Fatalf("agent --debug=true wrote .gitignore %q; want anchored /agent-debug.log and /*/agent-debug.log", lines)
+		}
+		if slices.Contains(lines, "agent-debug.log") {
+			t.Fatalf("agent --debug=true wrote unanchored agent-debug.log: %q", lines)
 		}
 	})
 }
@@ -187,10 +190,10 @@ func TestRotatedAgentDebugFileIsGitIgnoredInTestSetFolder(t *testing.T) {
 }
 
 // When --debug or --debug-file is asked on the run's command line, the debug
-// file is attached and the folder's .gitignore gets an unanchored
-// agent-debug.log entry so both keploy/agent-debug.log and rotated
-// keploy/test-set-N/agent-debug.log are ignored. Existing .gitignore entries
-// are preserved.
+// file is attached and the folder's .gitignore gets anchored /agent-debug.log
+// and /*/agent-debug.log entries so both keploy/agent-debug.log and rotated
+// keploy/test-set-N/agent-debug.log are ignored without over-matching deeper
+// subtrees. Existing .gitignore entries are preserved.
 func TestTheAgentDebugFileIsGitIgnoredAtEveryDepthWhenDebugIsAsked(t *testing.T) {
 	for _, tc := range []struct {
 		gitignore string
@@ -209,8 +212,11 @@ func TestTheAgentDebugFileIsGitIgnoredAtEveryDepthWhenDebugIsAsked(t *testing.T)
 			t.Fatalf("%v: the debug file was not attached", tc.args)
 		}
 		lines := gitignoreLines(t, dir)
-		if !slices.Contains(lines, "agent-debug.log") {
-			t.Errorf("%v: .gitignore is %q; want unanchored agent-debug.log", tc.args, lines)
+		if !slices.Contains(lines, "/agent-debug.log") || !slices.Contains(lines, "/*/agent-debug.log") {
+			t.Errorf("%v: .gitignore is %q; want anchored /agent-debug.log and /*/agent-debug.log", tc.args, lines)
+		}
+		if slices.Contains(lines, "agent-debug.log") {
+			t.Errorf("%v: .gitignore is %q; must not write unanchored agent-debug.log", tc.args, lines)
 		}
 		if tc.gitignore != "" && !slices.Contains(lines, "/cloud-debug.log") {
 			t.Errorf("%v: .gitignore is %q; want existing entries kept", tc.args, lines)

@@ -2179,11 +2179,76 @@ func (t *Tracker) PlaceName(n uint64, p Place, reserved map[string]bool) (string
 	return t.Name(n, p.Mock, p.Var, reserved)
 }
 
+// PeekName returns the variable name Name would assign for (n, mock, place)
+// without mutating t, avoiding any name already in extraTaken. Used when
+// probing tied candidates before adopting one so discarded candidates never
+// reserve names or shift later "-2" suffixes.
+func (t *Tracker) PeekName(n uint64, mock, place string, reserved, extraTaken map[string]bool) (string, bool) {
+	if t == nil {
+		name := varName(place)
+		for i := 2; reserved[name] || extraTaken[name]; i++ {
+			name = varName(place) + "-" + strconv.Itoa(i)
+		}
+		return name, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n < t.setEpoch {
+		return "", false
+	}
+	key := mock + "\x00" + place
+	if name, ok := t.runNames[key]; ok {
+		return name, !reserved[name]
+	}
+	if t.epoch != n {
+		return "", false
+	}
+	if name, ok := t.names[key]; ok {
+		return name, true
+	}
+	return t.freeExtra(varName(place), reserved, t.taken, extraTaken), true
+}
+
+// PeekRunName returns the run variable name RunName would assign for
+// (n, mock, place) without mutating t, avoiding any name in extraTaken.
+func (t *Tracker) PeekRunName(n uint64, mock, place string, reserved, extraTaken map[string]bool) (string, bool) {
+	if t == nil {
+		name := runPrefix + varName(place)
+		for i := 2; reserved[name] || extraTaken[name]; i++ {
+			name = runPrefix + varName(place) + "-" + strconv.Itoa(i)
+		}
+		return name, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n < t.setEpoch {
+		return "", false
+	}
+	key := mock + "\x00" + place
+	if name, ok := t.runNames[key]; ok {
+		return name, !reserved[name]
+	}
+	return t.freeExtra(runPrefix+varName(place), reserved, t.setTaken, extraTaken), true
+}
+
+// PeekPlaceName is the read-only counterpart of PlaceName.
+func (t *Tracker) PeekPlaceName(n uint64, p Place, reserved, extraTaken map[string]bool) (string, bool) {
+	if p.Run {
+		return t.PeekRunName(n, p.Mock, p.Var, reserved, extraTaken)
+	}
+	return t.PeekName(n, p.Mock, p.Var, reserved, extraTaken)
+}
+
 // free is a name beginning with base that none of reserved, the run's names
 // and taken holds. t.mu is held.
 func (t *Tracker) free(base string, reserved, taken map[string]bool) string {
+	return t.freeExtra(base, reserved, taken, nil)
+}
+
+// freeExtra is free, also avoiding any name in extraTaken. t.mu is held.
+func (t *Tracker) freeExtra(base string, reserved, taken, extraTaken map[string]bool) string {
 	name := base
-	for i := 2; taken[name] || t.runTaken[name] || reserved[name]; i++ {
+	for i := 2; taken[name] || t.runTaken[name] || reserved[name] || extraTaken[name]; i++ {
 		name = base + "-" + strconv.Itoa(i)
 	}
 	return name

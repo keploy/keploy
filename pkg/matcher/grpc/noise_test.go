@@ -2,7 +2,12 @@
 package grpc
 
 import (
+	"fmt"
+	"regexp"
+	"strings"
 	"testing"
+
+	"github.com/protocolbuffers/protoscope"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -387,5 +392,97 @@ func TestMatch_AnExcusedStatusHeaderReadsAsMatched(t *testing.T) {
 	pass, res = Match(kept, ct, map[string]map[string][]string{"header": {"content-type": {"^never$"}}}, false, zap.NewNop(), false)
 	if pass || res.FailureInfo.Risk != models.High || !hasCategory(res, models.HeaderChanged) {
 		t.Fatalf("a content-type a pattern kept: pass=%v %+v", pass, res.FailureInfo)
+	}
+}
+
+// equalLine is the line of text that holds the value 7.5.
+func equalLine(text string) string {
+	for _, ln := range strings.Split(text, "\n") {
+		if strings.Contains(ln, ": 7.5 ") {
+			return ln
+		}
+	}
+	return ""
+}
+
+// protoscopeText is protoscope source as protoscope writes the message it
+// encodes: the text a recorded or replayed body holds.
+func protoscopeText(t *testing.T, src string) string {
+	t.Helper()
+	raw, err := protoscope.NewScanner(src).Exec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protoscope.Write(raw, protoscope.WriterOptions{})
+}
+
+// A field its noise names is excused whatever protoscope read its value as.
+// A field alone in its message, and its message alone in its parent, is
+// written on its parent's line, and a value read as a float (a string whose
+// bytes are one fixed32 or fixed64 field) puts its bits as a remark after
+// the last closing brace ("# 0x35353a34i32"): the remark goes with the value.
+// protoscope lines up adjacent lines' remarks, so a noise value of another
+// length pads an equal neighbour's remark otherwise: that is no difference.
+// A pattern sees the value's bytes, whatever they read as.
+func TestMatch_FieldNumberNoiseExcusesAValueWhoseRemarkFollowsItsParents(t *testing.T) {
+	// folded: a remark after a closing brace; padded: a remark after its
+	// value by other spaces on the two sides.
+	folded := regexp.MustCompile(`\}\s+# 0x`)
+	for _, c := range []struct {
+		name, path         string
+		patterns           []string
+		recorded, replayed string
+		shape              *regexp.Regexp
+	}{
+		{"replayed read as a fixed32", "body.1.2.3", nil, `1: {2: {3: {"09:00"}}}`, `1: {2: {3: {"54:55"}}}`, folded},
+		{"recorded read as a fixed32", "body.1.2.3", nil, `1: {2: {3: {"54:55"}}}`, `1: {2: {3: {"09:00"}}}`, folded},
+		{"both read as a fixed64", "body.1.2.3", nil, `1: {2: {3: {"abcdefghi"}}}`, `1: {2: {3: {"1abcdefgh"}}}`, folded},
+		{"a double", "body.1.2.3", nil, `1: {2: {3: 7.5i64}}`, `1: {2: {3: 8.25i64}}`, folded},
+		{"a decoded_data path", "body.decoded_data.1.2.3", nil, `1: {2: {3: {"09:00"}}}`, `1: {2: {3: {"54:55"}}}`, folded},
+		{"by a pattern on the text read as a fixed32", "body.1.3", []string{`^\d\d:\d\d$`}, `1: {3: {"09:00"}}`, `1: {3: {"54:55"}}`, folded},
+		{"by a pattern on text with a tab read as a fixed64", "body.1.3", []string{`^ab\tcd`}, `1: {3: {"ab\x09cdefgh"}}`, `1: {3: {"ab\x09cdwxyz"}}`, folded},
+		{"beside an equal float", "body.1.2.3", nil, `1: {2: {3: {"09:00"}} 4: 7.5i64}`, `1: {2: {3: {"54:55"}} 4: 7.5i64}`, folded},
+		{"a float beside an equal float", "body.1.2", nil, `1: {2: 1.5i32 3: 7.5i64}`, `1: {2: 0.000123456789i64 3: 7.5i64}`, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recorded, replayed := protoscopeText(t, c.recorded), protoscopeText(t, c.replayed)
+			if c.shape != nil && !c.shape.MatchString(recorded) && !c.shape.MatchString(replayed) {
+				t.Fatalf("protoscope no longer writes the shape this row is about (%s): %q, %q", c.shape, recorded, replayed)
+			}
+			if c.shape == nil && equalLine(recorded) == equalLine(replayed) {
+				t.Fatalf("protoscope no longer pads the remark of the equal field otherwise: %q, %q", recorded, replayed)
+			}
+			tc := grpcTestCase(recorded, map[string][]string{c.path: c.patterns})
+			if pass, res := Match(tc, grpcActual(replayed), nil, false, zap.NewNop(), false); !pass {
+				var rows []string
+				for _, b := range res.BodyResult {
+					if !b.Normal {
+						rows = append(rows, fmt.Sprintf("%s: %q vs %q", b.Type, b.Expected, b.Actual))
+					}
+				}
+				t.Fatalf("%s did not excuse the value: %v", c.path, rows)
+			}
+		})
+	}
+	// The remark is the value's: a field beside the noise is still compared.
+	tc := grpcTestCase(protoscopeText(t, `1: {2: {3: {"09:00"}} 4: 7.5i64}`), map[string][]string{"body.1.2.3": {}})
+	if pass, _ := Match(tc, grpcActual(protoscopeText(t, `1: {2: {3: {"54:55"}} 4: 8.25i64}`)), nil, false, zap.NewNop(), false); pass {
+		t.Fatal("a drifted field beside the noise passed")
+	}
+	// A "#" in a string starts no remark: its spaces are the string's.
+	tc = grpcTestCase(protoscopeText(t, `1: {"a    #b"}`), nil)
+	if pass, _ := Match(tc, grpcActual(protoscopeText(t, `1: {"a #b"}`)), nil, false, zap.NewNop(), false); pass {
+		t.Fatal("strings differing in the spaces before a # passed")
+	}
+	// Bytes that are no text (a control byte) are not matched as text: a
+	// message whose bytes happen to be valid UTF-8 stays a message.
+	tc = grpcTestCase(protoscopeText(t, `1: {3: {"ab\x01cdefgh"}}`), map[string][]string{"body.1.3": {`^ab\x01cd`}})
+	if pass, _ := Match(tc, grpcActual(protoscopeText(t, `1: {3: {"ab\x01cdwxyz"}}`)), nil, false, zap.NewNop(), false); pass {
+		t.Fatal("a pattern matched bytes that are no text")
+	}
+	// And a pattern the text does not match keeps the field.
+	tc = grpcTestCase(protoscopeText(t, `1: {3: {"09:00"}}`), map[string][]string{"body.1.3": {`^\d\d:\d\d$`}})
+	if pass, _ := Match(tc, grpcActual(protoscopeText(t, `1: {3: {"5:-:5"}}`)), nil, false, zap.NewNop(), false); pass {
+		t.Fatal("a value its pattern does not match passed")
 	}
 }

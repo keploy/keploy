@@ -56,6 +56,8 @@ func ResetCAReadyForTest() {
 	caReadyOnce = sync.Once{}
 	caReadyCh = make(chan struct{})
 	caFailure.Store(nil)
+	noCAMode.Store(false)
+	skipJavaTrustStore.Store(false)
 }
 
 // CloseCAReadyForTest closes the CAReady channel via the same

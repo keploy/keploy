@@ -916,11 +916,12 @@ type Place struct {
 	Word string
 	// UseSteps, when non-empty on a place whose source sent the value whole
 	// (Whole false, Var non-empty, and the source is a bindable call or client
-	// request), is the decode/token step suffix (e.g. "|urltoken.3" or
-	// "|token.1") locating that value inside this call's longer string leaf,
-	// such that replacing only that token in the live leaf with the source's
-	// recorded value reproduces the recorded leaf byte-for-byte (useTokenSteps).
-	// Stored as a string so Place remains comparable.
+	// request), is the decode/token or word step suffix (e.g. "|urltoken.3",
+	// "|token.1", "#1", or "|pct#2") locating that value inside this call's
+	// longer string leaf, such that replacing only that token or word in the
+	// live leaf with the source's recorded value reproduces the recorded leaf
+	// byte-for-byte (useTokenSteps). Stored as a string so Place remains
+	// comparable.
 	UseSteps string
 	// UnbindableWhy, when non-empty, says why this place cannot bind a
 	// variable (for example, a repeated or dotted/bracketed form key, or a
@@ -3766,6 +3767,7 @@ func newDrift(rec, live string, w *Window, lead bool, call time.Time, zone *time
 	for _, p := range d.pieces {
 		d.pieceWords = append(d.pieceWords, changedWords(p))
 	}
+	d.pruneRandomTokenSubWords()
 	// Its instants (instants.go).
 	d.readInstants()
 	return d
@@ -5925,6 +5927,92 @@ func (d *valueDrift) readIDParts(forms [][2]string) {
 			}
 		}
 	}
+}
+
+// randomTokenChanceMaxLen is the maximum length of a delimiter-split sub-word
+// inside an opaque base64url random token that pruneRandomTokenSubWords treats
+// as a chance fragment (1-3 characters, such as "a" or "x9" between '-'/'_'
+// inside a 43-character random API key). Any sub-word of 4 or more characters
+// (including short integer IDs such as 4821 or 48213377) is always preserved.
+const randomTokenChanceMaxLen = 3
+
+// pruneRandomTokenSubWords prunes 1-3 character chance sub-words from a
+// whole-leaf URL-safe base64url random token (randomToken: >= tokenBits of
+// changed base64url entropy, not hex-only, not decoded text) in
+// ClassifyFollowing/ClassifyGiven. Without this, '-' or '_' inside a random
+// base64url token (for example "kep_<43-char-base64url>") splits into 1-3
+// character fragments under isWord/wordByte that collide by chance with
+// unrelated earlier mocks, while readIDParts is defeated by a shared prefix
+// such as "kep_".
+//
+// Whole-token forms (which idByte holds intact in lost[2]/gained[2]) and every
+// sub-word of 4 or more characters are always preserved so real whole copies
+// and embedded IDs (including 4-to-9-digit integer IDs inside composites) are
+// never suppressed. Standard base64 tokens containing '+', '/', or '=' are
+// skipped automatically because idByte does not hold them whole in lost[2].
+func (d *valueDrift) pruneRandomTokenSubWords() {
+	if d.decoded || !randomToken(d.rec, d.live) {
+		return
+	}
+	// Never prune unless idByte (readings[2]) holds both whole values (this
+	// also skips standard base64 with '+', '/', '='), so eachChanged can never
+	// become vacuous.
+	if len(d.lost) <= 2 || len(d.gained) <= 2 || !d.lost[2][d.rec] || !d.gained[2][d.live] {
+		return
+	}
+	// Strip shared literal prefix/suffix (e.g. "REF-" on a prefixed hex ID vs
+	// "kep_" on a base64url API key): only prune when the changed body itself
+	// is a non-hex opaque base64url token containing '-' or '_' that would
+	// otherwise fragment it into chance sub-words.
+	head := 0
+	for head < min(len(d.rec), len(d.live)) && d.rec[head] == d.live[head] {
+		head++
+	}
+	r, l := d.rec[head:], d.live[head:]
+	for len(r) > 0 && len(l) > 0 && r[len(r)-1] == l[len(l)-1] {
+		r, l = r[:len(r)-1], l[:len(l)-1]
+	}
+	hexOnly := func(s string) bool { return strings.Trim(strings.ToLower(s), "-_0123456789abcdef") == "" }
+	if hexOnly(r) || hexOnly(l) || (!strings.ContainsAny(r, "-_") && !strings.ContainsAny(l, "-_")) {
+		return
+	}
+	keepRec := func(t string) bool {
+		return t == d.rec || strings.EqualFold(t, d.rec) || len(t) > randomTokenChanceMaxLen
+	}
+	keepLive := func(t string) bool {
+		return t == d.live || strings.EqualFold(t, d.live) || len(t) > randomTokenChanceMaxLen
+	}
+	for i := range d.lost {
+		for t := range d.lost[i] {
+			if !keepRec(t) {
+				delete(d.lost[i], t)
+			}
+		}
+		for t := range d.gained[i] {
+			if !keepLive(t) {
+				delete(d.gained[i], t)
+			}
+		}
+		for t := range d.movedRec[i] {
+			if !keepRec(t) {
+				delete(d.movedRec[i], t)
+			}
+		}
+		for t := range d.movedLive[i] {
+			if !keepLive(t) {
+				delete(d.movedLive[i], t)
+			}
+		}
+	}
+	kept := d.pieces[:0]
+	keptWords := d.pieceWords[:0]
+	for i, p := range d.pieces {
+		if keepRec(p.rec) || keepLive(p.live) {
+			kept = append(kept, p)
+			keptWords = append(keptWords, d.pieceWords[i])
+		}
+	}
+	d.pieces, d.pieceWords = kept, keptWords
 }
 
 // insideAnotherID reports whether t, a word of value v (recorded, or as it

@@ -9,8 +9,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// clearInternalEnv clears what telemetry.AgentEnv reads, so a test reads only
-// what it sets, also in keploy's own CI.
+// clearInternalEnv clears what telemetry.AgentEnv and CI raw-fact helpers
+// read, so a test reads only what it sets, also in CI.
 func clearInternalEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range telemetry.CIVariables() {
@@ -21,19 +21,23 @@ func clearInternalEnv(t *testing.T) {
 	}
 }
 
-// The agent's container gets neither KEPLOY_INTERNAL nor the CI's variables:
-// a run that is keploy's own hands it the mark, on the docker run alias and on
-// the compose service alike, and a user's run hands it nothing.
-func TestTheAgentContainerGetsKeploysOwnMark(t *testing.T) {
+// The agent's container does not inherit host environment variables: both the
+// docker run alias and the compose service forward KEPLOY_INTERNAL=1 ONLY when
+// KEPLOY_INTERNAL is explicitly set on the client, and NEVER relay a CI or
+// build verdict as KEPLOY_INTERNAL=1.
+func TestTheAgentContainerForwardsExplicitKeployInternalOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		env  map[string]string
 		want bool
 	}{
-		{name: "a user's run"},
+		{name: "clean environment"},
 		{name: "KEPLOY_INTERNAL=1", env: map[string]string{telemetry.InternalEnv: "1"}, want: true},
-		{name: "keploy's CI", env: map[string]string{"CI": "woodpecker", "CI_REPO": "keploy/enterprise"}, want: true},
-		{name: "a customer's CI", env: map[string]string{"CI": "woodpecker", "CI_REPO": "acme/shop"}},
+		{name: "KEPLOY_INTERNAL=true", env: map[string]string{telemetry.InternalEnv: "true"}, want: true},
+		{name: "KEPLOY_INTERNAL=yes is not truthy", env: map[string]string{telemetry.InternalEnv: "yes"}},
+		{name: "Woodpecker keploy CI does not relay KEPLOY_INTERNAL=1", env: map[string]string{"CI": "woodpecker", "CI_REPO": "keploy/enterprise", "CI_SYSTEM_HOST": "ci.keploy.com"}},
+		{name: "GitHub Actions keploy org does not relay KEPLOY_INTERNAL=1", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "keploy/keploy", "GITHUB_REPOSITORY_OWNER": "keploy"}},
+		{name: "customer CI", env: map[string]string{"CI": "woodpecker", "CI_REPO": "acme/shop"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearInternalEnv(t)

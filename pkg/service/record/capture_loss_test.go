@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/internal/logleak"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -232,21 +233,32 @@ func TestARecordingThatLostNothingPasses(t *testing.T) {
 	}
 }
 
-// With the switch off nothing fails and no loss is said but a failed TLS
-// handshake (caRejectWatch: the count is read as capture begins and as each
-// test case is saved, for that WARN alone); with an agent that cannot count,
-// nothing fails.
+// With the switch off nothing fails: clean runs log nothing, and judged
+// capture losses (such as failed TLS handshakes or PID-map refusals) emit a
+// WARN at finish without failing the recording; with an agent that cannot
+// count, nothing fails.
 func TestTheCaptureWatchIsOffWithoutTheSwitchOrACount(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
-	off := &countingInstr{answers: []models.CaptureLosses{nil, pid(9)}}
+	clean := &countingInstr{answers: []models.CaptureLosses{nil, nil}}
 	core, logs := observer.New(zapcore.WarnLevel)
-	w := watchCaptureLosses(context.Background(), zap.New(core), off)
+	w := watchCaptureLosses(context.Background(), zap.New(core), clean)
 	for _, n := range []string{"test-1", "test-2", "test-3"} {
 		w.afterTestCase(context.Background(), n)
 		settle(w) // each read made before the next test case is saved
 	}
-	if failed := w.finish("test-set-0", false); failed || logs.Len() != 0 || off.reads != 4 {
-		t.Fatalf("switch off: failed %v, logged %v, after %d reads; want no failure, nothing said of a PID map loss, and the CA WARN's 4 reads", failed, logs.All(), off.reads)
+	if failed := w.finish("test-set-0", false); failed || logs.Len() != 0 || clean.reads != 4 {
+		t.Fatalf("switch off clean: failed %v, logged %v, after %d reads; want no failure, no WARN, and 4 reads", failed, logs.All(), clean.reads)
+	}
+	off := &countingInstr{answers: []models.CaptureLosses{nil, pid(9)}}
+	core, logs = observer.New(zapcore.WarnLevel)
+	w = watchCaptureLosses(context.Background(), zap.New(core), off)
+	for _, n := range []string{"test-1", "test-2", "test-3"} {
+		w.afterTestCase(context.Background(), n)
+		settle(w) // each read made before the next test case is saved
+	}
+	if failed := w.finish("test-set-0", false); failed || logs.Len() != 1 || off.reads != 4 ||
+		fmt.Sprint(logs.All()[0].ContextMap()["kinds"]) != "[pid_map_refused]" || logs.All()[0].ContextMap()["count"] != uint64(9) {
+		t.Fatalf("switch off with PID map loss: failed %v, logged %v, after %d reads; want no failure, one WARN for pid_map_refused count 9, and 4 reads", failed, logs.All(), off.reads)
 	}
 	t.Setenv(provenswitch.Env, "1")
 	unsupported := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: models.ErrCaptureLossesUnsupported}}
@@ -801,6 +813,35 @@ func TestARecordingsLossLinesNameNoHost(t *testing.T) {
 	for _, want := range []string{host + ":443 " + models.HostTagLabel(agent.HostTag(host)) + ": the client", host + ". " + models.HostTagLabel(agent.HostTag(host)) + " (A)"} {
 		if !strings.Contains(console.String(), want) {
 			t.Errorf("the console does not name %q: %q", want, console.String())
+		}
+	}
+}
+
+type finalFlagInstr struct {
+	Instrumentation
+	flags []bool
+}
+
+func (f *finalFlagInstr) GetCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	f.flags = append(f.flags, coreAgent.IsFinalCaptureLossRead(ctx))
+	return nil, nil
+}
+
+func TestCaptureWatchMarksOnlyFinalReadAsFinal(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	instr := &finalFlagInstr{}
+	w := watchCaptureLosses(context.Background(), zap.NewNop(), instr)
+	w.afterTestCase(context.Background(), "test-1")
+	w.afterTestCase(context.Background(), "test-2")
+	w.afterTestCases(context.Background())
+
+	want := []bool{false, false, false, true}
+	if len(instr.flags) != len(want) {
+		t.Fatalf("got %d GetCaptureLosses calls (%v), want %d (%v)", len(instr.flags), instr.flags, len(want), want)
+	}
+	for i := range want {
+		if instr.flags[i] != want[i] {
+			t.Fatalf("read %d: IsFinalCaptureLossRead = %v, want %v (all=%v)", i, instr.flags[i], want[i], instr.flags)
 		}
 	}
 }

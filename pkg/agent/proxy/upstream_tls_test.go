@@ -329,7 +329,7 @@ func runHijackAndMITM(t *testing.T, upstreamAddr, clientSNI string, opts models.
 	// bufferedClientHello is empty on purpose: hijackAndMITM only prepends it
 	// to the src reader, so letting tls.Server read the ClientHello straight
 	// off the socket is equivalent and keeps the fixture simple.
-	hijackErr := p.hijackAndMITM(ctx, srcConn, dstConn, nil, upstreamAddr, time.Time{}, opts)
+	hijackErr := p.hijackAndMITM(ctx, models.MODE_RECORD, "", srcConn, dstConn, nil, upstreamAddr, time.Time{}, opts)
 
 	if cerr := <-clientDone; cerr != nil {
 		t.Fatalf("client-facing MITM handshake failed (test fixture problem, not the upstream leg): %v", cerr)

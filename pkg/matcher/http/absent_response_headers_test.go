@@ -267,3 +267,30 @@ func TestMatch_InnerLoopProtectedAbsentResponseHeaderGuard(t *testing.T) {
 		})
 	}
 }
+
+// TestResponseHeaderEndingInKeyStillExcused verifies that shipped absent
+// response-header rules continue excusing non-credential response headers
+// ending in -key (e.g. X-Cache-Key, Surrogate-Key).
+func TestResponseHeaderEndingInKeyStillExcused(t *testing.T) {
+	for _, hdr := range []string{"X-Cache-Id", "X-Cache-Key", "Surrogate-Key"} {
+		t.Run(hdr, func(t *testing.T) {
+			tc := &models.TestCase{
+				Name: "t-resp-key",
+				HTTPResp: models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json", hdr: "v"},
+					Body:       `{"ok":true}`,
+				},
+			}
+			act := &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Type": "application/json"},
+				Body:       `{"ok":true}`,
+			}
+			pass, _ := Match(tc, act, nil, false, false, zap.NewNop(), false, WithAbsentResponseHeaders(map[string]struct{}{hdr: {}}, nil))
+			if !pass {
+				t.Errorf("response header %q should remain excused when provided by absent-response-headers hook", hdr)
+			}
+		})
+	}
+}

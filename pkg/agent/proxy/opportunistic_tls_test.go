@@ -56,7 +56,7 @@ func TestOpportunisticTLSIntercept_NonTLS_ReturnsBoundedWhenPeerIdle(t *testing.
 
 	resCh := make(chan error, 1)
 	go func() {
-		resCh <- p.opportunisticTLSIntercept(context.Background(), srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
+		resCh <- p.opportunisticTLSIntercept(context.Background(), models.MODE_RECORD, srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
 	}()
 
 	// Client sends a plaintext (non-TLS) chunk, then closes — this makes
@@ -123,7 +123,7 @@ func TestSniffAndRelayLoop_AStopJustBeforeTheArmEndsTheLoop(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.sniffAndRelayLoop(ctx, "dst", conn, to, make(chan sniffResult, 2))
+		p.sniffAndRelayLoop(ctx, "dst", conn, to, make(chan sniffResult, 2), nil)
 	}()
 	awaitEvent(t, done, "the relay loop ending after a stop that landed just before it armed its read "+
 		"(the loop's own deadline overwrote the stop's poke, and the loop waits out its whole window)")
@@ -207,7 +207,7 @@ func TestOpportunisticTLSIntercept_NonTLS_BudgetExhaustedWithIdlePeer_KeepsRelay
 			p := &Proxy{logger: testLogger()}
 			resCh := make(chan error, 1)
 			go func() {
-				resCh <- p.opportunisticTLSIntercept(context.Background(), srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
+				resCh <- p.opportunisticTLSIntercept(context.Background(), models.MODE_RECORD, srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
 			}()
 
 			var upstream net.Conn
@@ -365,7 +365,7 @@ func TestOpportunisticTLSIntercept_NonTLS_PeerBlockedInWriteStillReturns(t *test
 	p := &Proxy{logger: testLogger()}
 	resCh := make(chan error, 1)
 	go func() {
-		resCh <- p.opportunisticTLSIntercept(context.Background(), srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
+		resCh <- p.opportunisticTLSIntercept(context.Background(), models.MODE_RECORD, srcConn, ln.Addr().String(), nil, time.Time{}, models.OutgoingOptions{})
 	}()
 
 	upstream := <-upCh
@@ -460,7 +460,7 @@ func TestSniffAndRelayLoop_PublishesVerdictEvenWhenCancelled(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			p.sniffAndRelayLoop(ctx, "src", srcConn, toConn, ch)
+			p.sniffAndRelayLoop(ctx, "src", srcConn, toConn, ch, nil)
 		}()
 
 		// Sweep the cancellation across the read/publish window instead
@@ -647,7 +647,7 @@ func TestAnOpportunisticClientSilentSinceItsHandshakeAbandonedIt(t *testing.T) {
 	}
 	p := &Proxy{logger: zap.NewNop()}
 	p.BeginTestErrorCapture() // a test is running: an abandon is charged within it
-	_ = p.hijackAndMITM(context.Background(), srcConn, dstConn, nil, upstream.Addr().String(), time.Time{}, models.OutgoingOptions{})
+	_ = p.hijackAndMITM(context.Background(), models.MODE_RECORD, "", srcConn, dstConn, nil, upstream.Addr().String(), time.Time{}, models.OutgoingOptions{})
 	if got := p.losses.Snapshot(); len(got) != 1 || got[0].Kind != models.CaptureLossTLSAbandoned || got[0].What != "to "+upstream.Addr().String() {
 		t.Fatalf("charged %+v, want one tls_handshake_abandoned to the destination", got)
 	}

@@ -39,9 +39,10 @@ type Telemetry struct {
 	Edition        string
 	GlobalMap      *sync.Map
 	client         *http.Client
-	mu             sync.Mutex // guards closed + inflight.Add to prevent Add/Wait race
+	mu             sync.Mutex // guards closed + inflight.Add + pingWg.Add to prevent Add/Wait race
 	inflight       sync.WaitGroup
 	inflightN      atomic.Int64
+	pingWg         sync.WaitGroup
 	closed         atomic.Bool
 
 	// Batched counters for high-frequency recording events.
@@ -117,36 +118,63 @@ func allowPing(now time.Time) bool {
 	return true
 }
 
+// sendPingIfAllowed atomically verifies the Telemetry instance is still open,
+// consumes the process-wide ping rate-limit window, and reserves an inflight
+// slot so Shutdown() always drains the Ping instead of dropping it while
+// locking out concurrent Telemetry instances for the rest of pingInterval.
+func (tel *Telemetry) sendPingIfAllowed() bool {
+	targetURL := teleURL
+	if !tel.Enabled || !sendsTo(targetURL) {
+		return false
+	}
+	tel.mu.Lock()
+	if tel.closed.Load() {
+		tel.mu.Unlock()
+		return false
+	}
+	if !allowPing(currentNow().UTC()) {
+		tel.mu.Unlock()
+		return false
+	}
+	tel.inflight.Add(1)
+	tel.inflightN.Add(1)
+	tel.mu.Unlock()
+
+	tel.dispatchEvent(targetURL, "Ping", true)
+	return true
+}
+
 func (tel *Telemetry) Ping(ctx context.Context) {
-	if !tel.Enabled {
+	if !tel.Enabled || ctx.Err() != nil {
 		return
 	}
+	// Send the initial Ping synchronously (non-blocking HTTP dispatch, tracked
+	// on tel.inflight) before spawning the periodic loop so short-lived CLI
+	// invocations and concurrent Shutdown() calls never drop the sole allowed
+	// Ping for the window.
+	tel.sendPingIfAllowed()
+
 	interval := currentPingInterval()
+	tel.mu.Lock()
+	if tel.closed.Load() {
+		tel.mu.Unlock()
+		return
+	}
+	tel.pingWg.Add(1)
+	tel.mu.Unlock()
+
 	go func() {
+		defer tel.pingWg.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			if tel.closed.Load() {
-				return
-			}
-			if allowPing(currentNow().UTC()) {
-				tel.SendTelemetry("Ping")
-			}
-		}
 		for {
-			if tel.closed.Load() {
-				return
-			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-tel.closeCh:
+				return
 			case <-ticker.C:
-				if allowPing(currentNow().UTC()) {
-					tel.SendTelemetry("Ping")
-				}
+				tel.sendPingIfAllowed()
 			}
 		}
 	}()
@@ -306,7 +334,8 @@ func (tel *Telemetry) sendTracked(eventType string, output ...map[string]interfa
 }
 
 func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[string]interface{}) {
-	if !tel.Enabled || !sendsTo(teleURL) {
+	targetURL := teleURL
+	if !tel.Enabled || !sendsTo(targetURL) {
 		return
 	}
 
@@ -323,35 +352,39 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 		return
 	}
 
+	tel.dispatchEvent(targetURL, eventType, tracked, output...)
+}
+
+func (tel *Telemetry) dispatchEvent(targetURL, eventType string, tracked bool, output ...map[string]interface{}) {
 	event := models.TeleEvent{
 		EventType: eventType,
 		CreatedAt: currentNow().UTC().Unix(),
 	}
+	meta := make(map[string]interface{})
 	if len(output) > 0 && output[0] != nil {
-		event.Meta = output[0]
-	} else {
-		event.Meta = map[string]interface{}{}
-	}
-
-	tel.GlobalMap.Range(func(key, value interface{}) bool {
-		if k, ok := key.(string); ok {
-			event.Meta[k] = value
+		for k, v := range output[0] {
+			if !isReservedMetaKey(k) {
+				meta[k] = v
+			}
 		}
-		return true
-	})
-	// keploy's own run (InternalWhy) says so on every event, as the
-	// enterprise CLI's and the VS Code extension's do, so the daily analysis
-	// leaves it out of the users' numbers. Here, before the goroutine: Meta
-	// may be the caller's map.
-	if why := InternalWhy(tel.KeployVersion); why != "" {
-		event.Meta["internal"] = true
-		event.Meta["internal_why"] = why
 	}
+	if tel.GlobalMap != nil {
+		tel.GlobalMap.Range(func(key, value interface{}) bool {
+			if k, ok := key.(string); ok && !isReservedMetaKey(k) {
+				meta[k] = value
+			}
+			return true
+		})
+	}
+	// Attach raw environment and host facts without making any client-side
+	// internal/customer verdict. Here, before the goroutine, on a fresh map
+	// so caller maps are never mutated.
+	attachRawFacts(meta)
 	if bpfsafety.UnprotectedTrampolinesActive() {
-		event.Meta["bpf_unprotected_trampolines"] = true
+		meta["bpf_unprotected_trampolines"] = true
 	}
 	if bpfsafety.StaleTrampolineDetected() {
-		event.Meta["bpf_stale_trampoline"] = true
+		meta["bpf_stale_trampoline"] = true
 	}
 
 	edition := strings.ToLower(strings.TrimSpace(tel.Edition))
@@ -362,7 +395,8 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 	event.OS = runtime.GOOS
 	event.KeployVersion = tel.KeployVersion
 	event.Edition = edition
-	event.Meta["edition"] = edition
+	meta["edition"] = edition
+	event.Meta = meta
 	event.Arch = runtime.GOARCH
 
 	go func() {
@@ -377,6 +411,9 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			defer func() { _ = recover() }()
 			event.IsCI, event.CIProvider = detectCIOrInvoker()
 			event.GitRepo = detectGitRepo()
+			if hostSentinelPresentBounded() {
+				event.Meta[internalBoxSentinelKey] = true
+			}
 		}()
 
 		event.SentAt = currentNow().UTC().Format(time.RFC3339)
@@ -386,7 +423,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			return
 		}
 
-		req, err := http.NewRequest(http.MethodPost, teleURL, bytes.NewBuffer(bin))
+		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBuffer(bin))
 		if err != nil {
 			return
 		}
@@ -398,7 +435,7 @@ func (tel *Telemetry) sendEvent(eventType string, tracked bool, output ...map[st
 			return
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}()
 }
 
@@ -418,8 +455,12 @@ func (tel *Telemetry) Shutdown() {
 	}
 	tel.mu.Unlock()
 
-	// Signal the flush loop goroutine to exit.
+	// Signal the flush loop and any Ping ticker goroutines to exit.
 	close(tel.closeCh)
+
+	// Wait for Ping ticker goroutines to exit so Shutdown leaves no stray
+	// Ping loops racing against process exit or test cleanup.
+	tel.pingWg.Wait()
 
 	// Wait for the flush loop goroutine to finish so it doesn't leak.
 	// Uses a short timeout to avoid blocking shutdown if the loop never started.

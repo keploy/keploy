@@ -88,6 +88,9 @@ on:
       - '.github/workflows/test_workflow_scripts/apt-install.tests.sh'
       - '.github/workflows/test_workflow_scripts/free-port.sh'
       - '.github/workflows/test_workflow_scripts/free-port.tests.sh'
+      - '.github/workflows/test_workflow_scripts/record-first-call-linux.sh'
+      - '.github/workflows/test_workflow_scripts/mock/real-deps-record-test-linux.sh'
+      - '.github/workflows/test_workflow_scripts/golang/go-dedup/golang-docker-windows.ps1'
       - '.github/workflows/test_workflow_scripts/compose-proven-setend-linux.sh'
       - '.github/workflows/test_workflow_scripts/compose-proven-setend-linux.tests.sh'
       - 'keploy.sh'
@@ -112,6 +115,8 @@ on:
       - '.github/scripts/macos/notarize-darwin.sh'
       - '.github/scripts/macos/notarize-darwin.tests.sh'
       - '.github/workflows/release.yml'
+      - 'goreleaser.yaml'
+      - '.github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh'
       - '.github/workflows/test_workflow_scripts/go-test-shard.sh'
       - '.github/workflows/test_workflow_scripts/go-test-shard.tests.sh'
       - '.github/workflows/go-test.yaml'
@@ -123,6 +128,9 @@ on:
       - '.github/workflows/test_workflow_scripts/apt-install.tests.sh'
       - '.github/workflows/test_workflow_scripts/free-port.sh'
       - '.github/workflows/test_workflow_scripts/free-port.tests.sh'
+      - '.github/workflows/test_workflow_scripts/record-first-call-linux.sh'
+      - '.github/workflows/test_workflow_scripts/mock/real-deps-record-test-linux.sh'
+      - '.github/workflows/test_workflow_scripts/golang/go-dedup/golang-docker-windows.ps1'
       - '.github/workflows/test_workflow_scripts/compose-proven-setend-linux.sh'
       - '.github/workflows/test_workflow_scripts/compose-proven-setend-linux.tests.sh'
       - 'keploy.sh'
@@ -147,6 +155,8 @@ on:
       - '.github/scripts/macos/notarize-darwin.sh'
       - '.github/scripts/macos/notarize-darwin.tests.sh'
       - '.github/workflows/release.yml'
+      - 'goreleaser.yaml'
+      - '.github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh'
       - '.github/workflows/test_workflow_scripts/go-test-shard.sh'
       - '.github/workflows/test_workflow_scripts/go-test-shard.tests.sh'
       - '.github/workflows/go-test.yaml'
@@ -357,3 +367,14 @@ jobs:
 
       - name: Test go-test-shard.sh and go-test.yaml invariants
         run: bash .github/workflows/test_workflow_scripts/go-test-shard.tests.sh
+
+  release-no-windows-asset:
+    # Ensures OSS release.yml and goreleaser.yaml never reintroduce an
+    # unsigned Windows release asset; about a second.
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test OSS release publishes no Windows asset
+        run: bash .github/workflows/test_workflow_scripts/release-no-windows-asset.tests.sh

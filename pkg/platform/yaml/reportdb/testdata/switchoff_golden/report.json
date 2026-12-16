@@ -79,11 +79,6 @@
         },
         "headers_result": null,
         "body_result": null,
-        "body_size_result": {
-          "normal": false,
-          "expected": 0,
-          "actual": 0
-        },
         "dep_result": null
       },
       "time_taken": "20ms",
@@ -161,11 +156,6 @@
         },
         "headers_result": null,
         "body_result": null,
-        "body_size_result": {
-          "normal": false,
-          "expected": 0,
-          "actual": 0
-        },
         "dep_result": null
       },
       "time_taken": "21ms",

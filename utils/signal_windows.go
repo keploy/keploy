@@ -3,150 +3,128 @@
 package utils
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
-	"sync"
+	"strconv"
 	"syscall"
 	"time"
 
 	"go.uber.org/zap"
-	"golang.org/x/sys/windows"
 )
 
-// The console calls golang.org/x/sys/windows does not wrap.
-var (
-	procAttachConsole = windows.NewLazySystemDLL("kernel32.dll").NewProc("AttachConsole")
-	procFreeConsole   = windows.NewLazySystemDLL("kernel32.dll").NewProc("FreeConsole")
-)
-
-// consoleSends holds each CTRL_BREAK send, so that one send's attach to an
-// application's console (ctrlBreakFromItsConsole) is never another send's
-// console: a process is on one console at most, and a send made while keploy
-// is on another application's console goes to that console, not its own.
-var consoleSends sync.Mutex
-
-// whileOnTheAppsConsole, when a row sets it, runs while keploy is on an
-// application's console, before the CTRL_BREAK is sent from there.
-var whileOnTheAppsConsole func()
-
+// SendSignal delivers SIGINT to a Windows child launched by ExecuteCommand by
+// writing ASCII ETX (0x03) to its dedicated ConPTY input pipe. It never
+// attaches to or mutates Keploy's own console.
 func SendSignal(logger *zap.Logger, pid int, sig syscall.Signal) error {
 	if sig != syscall.SIGINT {
-		// For others you can fall back to TerminateProcess if you want
 		return fmt.Errorf("only SIGINT supported on Windows for console ctrl events")
 	}
-
-	// Negative PID: treat as process group in your abstraction
 	if pid < 0 {
 		pid = -pid
 	}
 
-	consoleSends.Lock()
-	defer consoleSends.Unlock()
-	// This sends CTRL_BREAK_EVENT (less dangerous than CTRL_C_EVENT). It
-	// reaches only a group on keploy's own console.
-	err := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(pid))
-	if err == nil {
-		return nil
-	}
-	// A keploy with no console (started detached, as a service, or by a
-	// program that has none) is on no console, and the application it
-	// started was given a console of its own: the CTRL_BREAK is sent from
-	// there.
-	if aerr := ctrlBreakFromItsConsole(uint32(pid)); aerr != nil {
-		err = fmt.Errorf("%w; and from the application's own console: %v", err, aerr)
-		logger.Error("GenerateConsoleCtrlEvent failed", zap.Int("pid", pid), zap.Error(err))
+	sess := lookupConPTY(pid)
+	if sess == nil {
+		err := fmt.Errorf("no active pseudo console for pid %d", pid)
+		logger.Debug("ConPTY Ctrl+C send failed", zap.Int("pid", pid), zap.Error(err))
 		return err
 	}
-	logger.Debug("sent the application its CTRL_BREAK from its own console: keploy is on none", zap.Int("pid", pid))
+	if err := sess.sendCtrlC(); err != nil {
+		logger.Error("ConPTY Ctrl+C write failed", zap.Int("pid", pid), zap.Error(err))
+		return err
+	}
+	logger.Debug("sent Ctrl+C (0x03) through application pseudo console", zap.Int("pid", pid))
 	return nil
 }
 
-// ctrlBreakFromItsConsole sends a CTRL_BREAK to the process group pid from
-// the console of the group's first process (pid): keploy is on that console
-// only for the send. A process keploy starts meanwhile would be on it too, so
-// it is held for the send alone. The caller holds consoleSends.
-func ctrlBreakFromItsConsole(pid uint32) error {
-	if r, _, err := procAttachConsole.Call(uintptr(pid)); r == 0 {
-		return fmt.Errorf("AttachConsole: %w", err)
-	}
-	defer func() { _, _, _ = procFreeConsole.Call() }()
-	if whileOnTheAppsConsole != nil {
-		whileOnTheAppsConsole()
-	}
-	return windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, pid)
-}
-
-//	func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration) CmdError {
-//		return CmdError{Type: Init, Err: errors.New("not implemented")}
-//	}
-
 func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kind CmdType, cancel func(cmd *exec.Cmd) func() error, waitDelay time.Duration, stdin []byte, extraEnv []string, opts ...ExecOption) CmdError {
-	o := execOptionsOf(opts)
-	// On Windows, commands are typically executed via 'cmd /C' or 'powershell -Command'
-	// to handle complex shell-like logic in 'userCmd'. 'cmd /C' is the most robust default.
-	// What starts is SysProcAttr.CmdLine below; these arguments are what is logged.
-	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
+	if ctx != nil && ctx.Err() != nil {
+		return CmdError{Type: Init, Err: ctx.Err()}
+	}
 
-	// Set the custom cancel function for the command
+	o := execOptionsOf(opts)
+	// On Windows, commands are executed via 'cmd /S /C "..."' so complex
+	// shell-like logic in userCmd works as typed. What starts is
+	// SysProcAttr.CmdLine below; these arguments are what is logged.
+	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
 	cmd.Cancel = cancel(cmd)
 
-	// extraEnv is added to what the command inherits from keploy, for this
-	// command alone — a secret that one child needs is not exported to every
-	// other process keploy starts.
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
+	// Always seed cmd.Env with the inherited environment plus extraEnv so a
+	// registered NativeAppStarter that appends to cmd.Env (e.g. JAVA_TOOL_OPTIONS)
+	// never accidentally drops PATH/SystemRoot when extraEnv is empty.
+	cmd.Env = append(os.Environ(), extraEnv...)
 
-	// cmd.WaitDelay is ignored on Windows, but we set it for consistency with the signature.
 	cmd.WaitDelay = waitDelay
-
-	// Use Windows-specific system call attributes.
-	// CREATE_NEW_PROCESS_GROUP helps ensure that when the process is terminated
-	// (usually via a job object managed by the Go runtime on context cancellation),
-	// the entire process tree started by 'cmd /C' is terminated, mimicking the
-	// effect of Setpgid on Linux.
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
-		// As the user typed it, not escaped again by os/exec
-		// (windowsCommandLine).
+		// As the user typed it, not escaped again by os/exec (windowsCommandLine).
 		CmdLine: windowsCommandLine(userCmd, regularFileIn(cmd.Dir)),
-	}
-
-	// When in-memory compose content is provided, pipe it via stdin.
-	if len(stdin) > 0 {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-
-	// Set the output of the command, cut of the values the redactor holds
-	// when it holds any (ChildConsole).
-	console, err := SetChildConsoleTee(cmd, o.outputTee)
-	if err != nil {
-		return CmdError{Type: Init, Err: err}
 	}
 
 	logAppStart(logger, startingApplicationWindows, NewAppCommand(userCmd), "executing_cli", cmd.Args)
 
-	// Start the command. On a native run this goes through the registered
-	// starter, which creates the process suspended, loads the interception shim
-	// into it and then resumes it — Windows has no DYLD_INSERT_LIBRARIES, so
-	// that has to happen at process creation. With no starter registered (a
-	// docker command, or interception disabled) this is exactly the cmd.Start()
-	// it always was.
-	err = startApplication(cmd, kind)
-	console.Started()
+	// Start the command inside a dedicated Windows pseudo console (ConPTY).
+	// On a native run with a registered starter (e.g. Enterprise shim),
+	// startApplicationWithSpawn invokes the starter with NativeProcessSpawn so
+	// the process can be created suspended inside the ConPTY, instrumented,
+	// and resumed synchronously before we wait on it.
+	sess, osProc, err := startInConPTY(logger, cmd, kind, stdin, os.Stdout, o.outputTee)
 	if err != nil {
 		return CmdError{Type: Init, Err: err}
 	}
 
-	// Wait for the command to finish
-	err = cmd.Wait()
-	console.Exited()
-	if err != nil {
-		return CmdError{Type: Runtime, Err: err}
+	type waitResult struct {
+		ps  *os.ProcessState
+		err error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		ps, werr := osProc.Wait()
+		// Signal session exit BEFORE waking the cancel watcher so an in-flight
+		// stopWindowsProcessTree waiting on <-sess.exited wakes immediately.
+		sess.markExited()
+		waitCh <- waitResult{ps: ps, err: werr}
+	}()
+
+	// Watch ctx.Done() and invoke cmd.Cancel, honouring waitDelay if the
+	// cancel callback does not terminate the process tree.
+	cancelDone := make(chan struct{})
+	if ctx != nil && ctx.Done() != nil {
+		go func() {
+			defer close(cancelDone)
+			select {
+			case <-ctx.Done():
+				if cmd.Cancel != nil {
+					_ = cmd.Cancel()
+				}
+				if waitDelay > 0 && !sess.hasExited() {
+					t := time.NewTimer(waitDelay)
+					defer t.Stop()
+					select {
+					case <-sess.exited:
+					case <-t.C:
+						_ = exec.Command("taskkill", "/PID", strconv.Itoa(sess.pid), "/T", "/F").Run()
+						_ = sess.forceTerminate()
+					}
+				}
+			case <-sess.exited:
+			}
+		}()
+	} else {
+		close(cancelDone)
 	}
 
+	res := <-waitCh
+	<-cancelDone
+	// ClosePseudoConsole ONLY after process exit, flushing final output.
+	sess.closeAfterExit()
+
+	if res.err != nil {
+		return CmdError{Type: Runtime, Err: res.err}
+	}
+	if res.ps != nil && !res.ps.Success() {
+		return CmdError{Type: Runtime, Err: &exec.ExitError{ProcessState: res.ps}}
+	}
 	return CmdError{}
 }

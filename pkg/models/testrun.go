@@ -119,6 +119,9 @@ type TestReport struct {
 	// AbsentHeadersNotExcusedReason explains why absent propagated headers
 	// were not excused (e.g. no agent dropped, unknown state, or unstamped set).
 	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
+	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
+	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -135,6 +138,23 @@ type ExcusedAbsentHeaderSummary struct {
 	Calls  int    `json:"calls" yaml:"calls"`
 	Rule   string `json:"rule,omitempty" yaml:"rule,omitempty" bson:"rule,omitempty"`
 	Reason string `json:"reason,omitempty" yaml:"reason,omitempty" bson:"reason,omitempty"`
+}
+
+// Source values for ExcusedAbsentHeader.Source.
+const (
+	ExcusedAbsentHeaderSourceList           = "list"
+	ExcusedAbsentHeaderSourceBucket         = "bucket"
+	ExcusedAbsentHeaderSourcePass1Tolerated = "pass1_tolerated"
+)
+
+// ExcusedAbsentHeader records one absent outgoing request header name excused
+// by the per-test ExcusedAbsentHeaderNames list ("list") or the requestheader
+// bucket ("bucket") during a test case, attributed at excusal time by open
+// test ID.
+type ExcusedAbsentHeader struct {
+	Name   string `json:"name" yaml:"name"`
+	Source string `json:"source" yaml:"source"`
+	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
 }
 
 // CaptureVerificationStatus is the outcome of checking that the agent tracked
@@ -255,6 +275,10 @@ type TestResult struct {
 	// A later call that sent another value failed the test case as a miss.
 	// Absent when none was bound.
 	Variables []VariableBinding `json:"variables,omitempty" yaml:"variables,omitempty"`
+	// ExcusedAbsentHeaderNames lists the absent outgoing request header names
+	// excused during this test case by the per-test list or the requestheader
+	// bucket, attributed at excusal time by open test ID.
+	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background
@@ -1110,6 +1134,12 @@ const (
 	// FieldReasons gives each field's rule and reason, and Diff summarizes
 	// the excusals.
 	AnswerHeaderExcused = "header_excused"
+	// AnswerHeaderAbsentTolerated: with the proven switch off and per-test
+	// TolerateAbsentHeaderKeys enabled, strict SchemaMatch left zero survivors
+	// and the call was answered by tolerating absent non-protected,
+	// non-discriminator recorded header keys. ClosestMock names the recording
+	// and Differs names "header.<key>" for each tolerated absent header key.
+	AnswerHeaderAbsentTolerated = "header_absent_tolerated"
 )
 
 // AnsweredAsAnother reports whether answer says the call was answered with
@@ -1563,7 +1593,7 @@ type Result struct {
 	FailureInfo    FailureInfo    `json:"-" yaml:"-"`
 	HeadersResult  []HeaderResult `json:"headers_result" bson:"headers_result" yaml:"headers_result"`
 	BodyResult     []BodyResult   `json:"body_result" bson:"body_result" yaml:"body_result"`
-	BodySizeResult IntResult      `json:"body_size_result,omitempty" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB)
+	BodySizeResult IntResult      `json:"body_size_result,omitzero" bson:"body_size_result,omitempty" yaml:"body_size_result,omitempty"` // used when body was skipped (>1MB); zero otherwise (a gRPC result too) and then left out (IntResult.IsZero)
 	// EnvNoise lists response fields whose differences were explained strictly
 	// by admission-rewritten environment variables during auto-replay (names
 	// only, never values). Empty outside auto-replay or when no env rewrite hit.
@@ -1670,6 +1700,7 @@ type DepMetaResult struct {
 	Actual   string `json:"actual" bson:"actual" yaml:"actual"`
 }
 
+// IntResult is one integer the comparison compared: a status, a body's size.
 type IntResult struct {
 	Normal   bool `json:"normal" bson:"normal" yaml:"normal"`
 	Expected int  `json:"expected" bson:"expected" yaml:"expected"`
@@ -1680,6 +1711,10 @@ type IntResult struct {
 	// recorded status, which readers take it for.
 	ExpectedText string `json:"expected_text,omitempty" bson:"expected_text,omitempty" yaml:"expected_text,omitempty"`
 }
+
+// IsZero reports whether r holds nothing: no comparison was made. A field
+// tagged omitzero (JSON) or omitempty (BSON, YAML) is then left out.
+func (r IntResult) IsZero() bool { return r == IntResult{} }
 
 type HeaderResult struct {
 	Normal   bool   `json:"normal" bson:"normal" yaml:"normal"`
@@ -1702,6 +1737,35 @@ type BodyResult struct {
 	// their verdict. A learner of noise learns nothing from it. In-process
 	// only.
 	NotCompared bool `json:"-" bson:"-" yaml:"-"`
+	// NoiseGuards are the body fields of a gRPC message that noise entries
+	// with value patterns held to those values when it was compared, by
+	// field-number path ("8", "5.9"), each with its entry as written
+	// ("body.5.9", "body.created_at.seconds"): an entry by field number, or
+	// by field name read with the schema, translated or not. A value the
+	// pattern does not allow is still compared. A learner must not answer a
+	// difference at, inside or around one with an entry of its own, which
+	// would overrule the pattern its author wrote. In-process only.
+	NoiseGuards map[string]NoiseGuard `json:"-" bson:"-" yaml:"-"`
+	// UnplacedNoise are the test case's own body noise entries (as written)
+	// that name a field by its field name with value patterns, when the
+	// message was compared with no schema to place them: which field each
+	// holds is not known, so a learner learns no field of the message by
+	// number (one may be theirs). The run's and the test set's are left out:
+	// written for every test, HTTP ones too, they may name no field of this
+	// message at all. In-process only.
+	UnplacedNoise []string `json:"-" bson:"-" yaml:"-"`
+}
+
+// NoiseGuard is a noise entry with value patterns that holds a body field
+// (BodyResult.NoiseGuards).
+type NoiseGuard struct {
+	// Entry is the entry as its author wrote it.
+	Entry string
+	// Unapplied says the replay could not apply its patterns to the field
+	// (a pattern written by field name for a field whose recorded value no
+	// pattern reads: an enum, a message, bytes, a bool, a sint, a float or
+	// a fixed-width field), so the entry holds it to no value.
+	Unapplied bool
 }
 
 type TestStatus string
@@ -1768,4 +1832,41 @@ type GrpcDecodeInfo struct {
 	// never stored or sent.
 	OpaqueFields         []string `json:"-" bson:"-" yaml:"-"`
 	OpaqueFieldsComplete bool     `json:"-" bson:"-" yaml:"-"`
+	// OpaqueFieldNumbers are OpaqueFields by field-number path ("4",
+	// "2.3"), for a learner of noise by field number. In-process only.
+	OpaqueFieldNumbers []string `json:"-" bson:"-" yaml:"-"`
+	// FieldShapes are the recorded schema's fields by field-number path, so
+	// a learner of noise by field number reads what the protoscope alone
+	// cannot tell: a string that parsed as a message, a default left out.
+	// Set with OpaqueFieldNumbers; in-process only.
+	FieldShapes map[string]GrpcFieldShape `json:"-" bson:"-" yaml:"-"`
 }
+
+// GrpcFieldShape is what a schema says one field is.
+type GrpcFieldShape struct {
+	// Kind is GrpcFieldMessage, GrpcFieldString, GrpcFieldBytes or
+	// GrpcFieldScalar.
+	Kind string
+	// ImplicitPresence: a singular scalar, string or bytes field with no
+	// presence of its own (proto3's default), left out of the wire exactly
+	// when it holds its default.
+	ImplicitPresence bool
+	// Repeated: a repeated field. A repeated scalar may be sent packed, as
+	// one length-delimited field of its elements, each Width bytes long
+	// (4 or 8 for a fixed-width scalar; 0 for a varint).
+	Repeated bool
+	Width    int
+	// Bool: a bool, whose every varint but 0 is true. Varint32: a 32-bit
+	// varint (int32, uint32, sint32, an enum), read from its varint's low 32
+	// bits.
+	Bool     bool
+	Varint32 bool
+}
+
+// The kinds of GrpcFieldShape.
+const (
+	GrpcFieldMessage = "message"
+	GrpcFieldString  = "string"
+	GrpcFieldBytes   = "bytes"
+	GrpcFieldScalar  = "scalar"
+)

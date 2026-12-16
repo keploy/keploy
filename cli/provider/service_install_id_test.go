@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -13,18 +12,19 @@ import (
 )
 
 func TestEnsureInstallationID_LazyAndRespectsDisableTele(t *testing.T) {
+	const hostID = "31b6af4fa06650c85cf7e197dd0398d0e1dc51a027362a36d87dec51c5aa0ee6"
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("KEPLOY_INDOCKER", "true")
-	t.Setenv("INSTALLATION_ID", "")
+	t.Setenv("INSTALLATION_ID", hostID)
 	t.Setenv("KEPLOY_DISABLETELE", "")
 	t.Setenv("DO_NOT_TRACK", "")
 
 	keployYAML := filepath.Join(home, ".keploy", "keploy.yaml")
 
-	// When telemetry is disabled (for example --disable-tele), no fallback ID
-	// may be generated or persisted to disk.
+	// When telemetry is disabled (for example --disable-tele), no ID is
+	// resolved and nothing is written to disk.
 	disabledCfg := config.New()
 	disabledCfg.DisableTele = true
 	spDisabled := NewServiceProvider(zap.NewNop(), disabledCfg)
@@ -37,34 +37,41 @@ func TestEnsureInstallationID_LazyAndRespectsDisableTele(t *testing.T) {
 		t.Fatalf("DisableTele=true must not create %s (stat err=%v)", keployYAML, err)
 	}
 
-	// When telemetry is enabled, the fallback ID is resolved lazily and reused.
+	// When telemetry is enabled inside a keploy-started container, the
+	// host-passed INSTALLATION_ID is resolved without writing keploy.yaml.
 	enabledCfg := config.New()
 	enabledCfg.DisableTele = false
 	spEnabled := NewServiceProvider(zap.NewNop(), enabledCfg)
 	spEnabled.ensureInstallationID(context.Background())
 
-	if len(enabledCfg.InstallationID) != 64 {
-		t.Fatalf("DisableTele=false resolved InstallationID=%q (len %d), want 64-hex", enabledCfg.InstallationID, len(enabledCfg.InstallationID))
+	if enabledCfg.InstallationID != hostID {
+		t.Fatalf("DisableTele=false resolved InstallationID=%q, want %q", enabledCfg.InstallationID, hostID)
 	}
-	if _, err := os.Stat(keployYAML); err != nil {
-		t.Fatalf("expected %s to be persisted on enabled run: %v", keployYAML, err)
+	if _, err := os.Stat(keployYAML); !os.IsNotExist(err) {
+		t.Fatalf("ensureInstallationID must not write %s (stat err=%v)", keployYAML, err)
 	}
 
-	// A second enabled invocation reads the persisted ID rather than minting a new one.
-	secondCfg := config.New()
-	secondCfg.DisableTele = false
-	NewServiceProvider(zap.NewNop(), secondCfg).ensureInstallationID(context.Background())
-	if secondCfg.InstallationID != enabledCfg.InstallationID {
-		t.Fatalf("second enabled run got %q, want persisted %q", secondCfg.InstallationID, enabledCfg.InstallationID)
+	// When no host INSTALLATION_ID is passed in container mode, send no ID
+	// and never mint or persist a fallback ID.
+	t.Setenv("INSTALLATION_ID", "")
+	emptyCfg := config.New()
+	emptyCfg.DisableTele = false
+	NewServiceProvider(zap.NewNop(), emptyCfg).ensureInstallationID(context.Background())
+	if emptyCfg.InstallationID != "" {
+		t.Fatalf("container without INSTALLATION_ID resolved %q, want empty", emptyCfg.InstallationID)
+	}
+	if _, err := os.Stat(keployYAML); !os.IsNotExist(err) {
+		t.Fatalf("missing ID must not create %s (stat err=%v)", keployYAML, err)
 	}
 }
 
 func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.T) {
+	const hostID = "31b6af4fa06650c85cf7e197dd0398d0e1dc51a027362a36d87dec51c5aa0ee6"
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("KEPLOY_INDOCKER", "true")
-	t.Setenv("INSTALLATION_ID", "")
+	t.Setenv("INSTALLATION_ID", hostID)
 	t.Setenv("KEPLOY_DISABLETELE", "")
 	t.Setenv("DO_NOT_TRACK", "")
 
@@ -73,7 +80,7 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// DisableTele=true: GetService must not resolve or persist a fallback ID.
+	// DisableTele=true: GetService must not resolve an ID or touch ~/.keploy.
 	disabledCfg := config.New()
 	disabledCfg.DisableTele = true
 	_, _ = NewServiceProvider(zap.NewNop(), disabledCfg).GetService(ctx, "unknown-cmd")
@@ -84,7 +91,7 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 		t.Fatalf("GetService with DisableTele=true must not create %s (stat err=%v)", keployYAML, err)
 	}
 
-	// DO_NOT_TRACK=1: GetService must not create ~/.keploy or persist a fallback ID.
+	// DO_NOT_TRACK=1: GetService must not resolve an ID or create ~/.keploy.
 	t.Run("DO_NOT_TRACK=1", func(t *testing.T) {
 		t.Setenv("DO_NOT_TRACK", "1")
 		dntCfg := config.New()
@@ -97,24 +104,16 @@ func TestGetService_ResolvesInstallationIDLazilyAndHonorsDisableTele(t *testing.
 		}
 	})
 
-	// DisableTele=false: GetService itself invokes ensureInstallationID and persists a 64-hex ID in 0700 ~/.keploy.
+	// DisableTele=false: GetService resolves the host-passed ID without
+	// creating ~/.keploy/keploy.yaml.
 	enabledCfg := config.New()
 	enabledCfg.DisableTele = false
 	_, _ = NewServiceProvider(zap.NewNop(), enabledCfg).GetService(ctx, "unknown-cmd")
-	if len(enabledCfg.InstallationID) != 64 {
-		t.Fatalf("GetService with DisableTele=false set InstallationID=%q (len %d), want 64-hex", enabledCfg.InstallationID, len(enabledCfg.InstallationID))
+	if enabledCfg.InstallationID != hostID {
+		t.Fatalf("GetService with DisableTele=false set InstallationID=%q, want %q", enabledCfg.InstallationID, hostID)
 	}
-	if _, err := os.Stat(keployYAML); err != nil {
-		t.Fatalf("expected GetService to persist %s: %v", keployYAML, err)
-	}
-	if runtime.GOOS != "windows" {
-		fi, err := os.Lstat(keployDir)
-		if err != nil {
-			t.Fatalf("lstat %s: %v", keployDir, err)
-		}
-		if got := fi.Mode().Perm(); got != 0o700 {
-			t.Fatalf("GetService created %s with mode %04o, want 0700", keployDir, got)
-		}
+	if _, err := os.Lstat(keployDir); !os.IsNotExist(err) {
+		t.Fatalf("GetService must not create %s when resolving InstallationID (stat err=%v)", keployDir, err)
 	}
 }
 

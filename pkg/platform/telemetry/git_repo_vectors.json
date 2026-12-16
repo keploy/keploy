@@ -1,0 +1,426 @@
+{
+  "source": "keploy/telemetry/analytics_schema.json",
+  "public_git_hosts": [
+    "bitbucket.org",
+    "codeberg.org",
+    "gitea.com",
+    "github.com",
+    "gitlab.com"
+  ],
+  "denied_git_repo_segments": [
+    "dev",
+    "etc",
+    "home",
+    "homes",
+    "localhost",
+    "mnt",
+    "opt",
+    "private",
+    "proc",
+    "root",
+    "srv",
+    "sys",
+    "tmp",
+    "users",
+    "usr",
+    "var"
+  ],
+  "remotes": [
+    {
+      "input": "https://github.com/keploy/keploy.git",
+      "want_client": "keploy/keploy",
+      "want_server": "keploy/keploy"
+    },
+    {
+      "input": "https://github.com/keploy/keploy.go",
+      "want_client": "keploy/keploy.go",
+      "want_server": "keploy/keploy.go"
+    },
+    {
+      "input": "https://user:ghp_secret1234567890@github.com/homebrew/brew.git",
+      "want_client": "homebrew/brew",
+      "want_server": "homebrew/brew"
+    },
+    {
+      "input": "https://x-access-token:ghs_SECRET@github.com/acme/app.git?private_token=glpat-AbCdEfGhIjKl#main",
+      "want_client": "acme/app",
+      "want_server": "acme/app"
+    },
+    {
+      "input": "https://github.com:443/acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "git@github.com:acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "git@gitlab.com:acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "https://bitbucket.org/acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "https://codeberg.org/acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "https://gitea.com/acme/shop.git",
+      "want_client": "acme/shop",
+      "want_server": "acme/shop"
+    },
+    {
+      "input": "github.com/homebrew/brew",
+      "want_client": "homebrew/brew",
+      "want_server": "homebrew/brew"
+    },
+    {
+      "input": "keploy/keploy",
+      "want_client": "",
+      "want_server": "keploy/keploy"
+    },
+    {
+      "input": "keploy/keploy.go",
+      "want_client": "",
+      "want_server": "keploy/keploy.go"
+    },
+    {
+      "input": "acme-payments-prod.keploy.com/app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "git.acmecorp.com/payments",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "x.y.com/app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "10.20.30.40/payments",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "10.1.2.3/app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "github.com/acme",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "git.acme.internal/app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://gitlab.acme.internal/team/repo.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "git@git.corp.local:acme/shop.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "ssh://user@git.corp.internal/team/repo",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://10.0.0.5/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://[::1]/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "git@[fd00::1]:acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com.evil.corp/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com@evil.corp/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://evil.corp#@github.com/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://evil.corp?@github.com/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com:abc/acme/app.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/acme/app/tree/main/secret",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "git@github.com:jane/repos/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "github.com:443/acme/app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "jane/repos/payments",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/home/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/Users/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/srv/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/localhost/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/12345/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/acme/..",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://github.com/~jane/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "https://dev.azure.com/org/proj/_git/repo",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "file:///home/alice/payments.git",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "C:\\Users\\bob\\app",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "acme/app?private_token=glpat-AbCdEfGhIjKl",
+      "want_client": "",
+      "want_server": ""
+    },
+    {
+      "input": "\u0000https://github.com/acme/app",
+      "want_client": "",
+      "want_server": ""
+    }
+  ],
+  "ci_envs": [
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "keploy/keploy",
+        "GITHUB_SERVER_URL": "https://github.com"
+      },
+      "want": "keploy/keploy"
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "keploy/keploy"
+      },
+      "want": "keploy/keploy"
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "acme/app",
+        "GITHUB_SERVER_URL": "https://ghes.acme.com"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "acme/app",
+        "GITHUB_SERVER_URL": "https://github.com.evil.corp"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "10.0.0.5/a",
+        "GITHUB_SERVER_URL": "https://github.com"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "gitlab.acme-internal.com/app",
+        "GITHUB_SERVER_URL": "https://github.com"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "GITHUB_REPOSITORY": "acme/sub/app",
+        "GITHUB_SERVER_URL": "https://github.com"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "CI_PROJECT_PATH": "acme/app",
+        "CI_SERVER_HOST": "gitlab.com"
+      },
+      "want": "acme/app"
+    },
+    {
+      "env": {
+        "CI_PROJECT_PATH": "acme/app",
+        "CI_SERVER_HOST": "gitlab.acme-internal.com"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "CI_PROJECT_PATH": "team/app",
+        "CI_SERVER_HOST": "gitlab.acme-internal.com",
+        "CI_PROJECT_URL": "https://gitlab.com/team/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "CI_PROJECT_PATH": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "CI_REPO": "keploy/enterprise",
+        "CI_FORGE_URL": "https://github.com"
+      },
+      "want": "keploy/enterprise"
+    },
+    {
+      "env": {
+        "CI_REPO": "acme/app",
+        "CI_FORGE_URL": "https://github.com",
+        "CI_REPO_CLONE_URL": "https://gitea.corp/acme/app.git"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "CI_REPO": "keploy/enterprise"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "DRONE_REPO": "acme/app",
+        "DRONE_GIT_HTTP_URL": "https://github.com/acme/app.git"
+      },
+      "want": "acme/app"
+    },
+    {
+      "env": {
+        "DRONE_REPO": "acme/app",
+        "DRONE_GIT_HTTP_URL": "https://git.corp.internal/acme/app.git"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "DRONE_REPO": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "BITBUCKET_REPO_FULL_NAME": "acme/app"
+      },
+      "want": "acme/app"
+    },
+    {
+      "env": {
+        "BITBUCKET_REPO_FULL_NAME": "10.0.0.5/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "TRAVIS_REPO_SLUG": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "SEMAPHORE_GIT_REPO_SLUG": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "APPVEYOR_REPO_NAME": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "HARNESS_REPO": "acme/app"
+      },
+      "want": ""
+    },
+    {
+      "env": {
+        "BUILD_REPOSITORY_NAME": "acme/app"
+      },
+      "want": ""
+    }
+  ]
+}

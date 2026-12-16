@@ -76,7 +76,7 @@ func requireDistrusted(t *testing.T, verr error) {
 func stubSystemCABundle(t *testing.T, bundle []byte, source string) {
 	t.Helper()
 	orig := loadSystemCABundleFn
-	loadSystemCABundleFn = func(_ *zap.Logger) ([]byte, string) { return bundle, source }
+	loadSystemCABundleFn = func(_ *zap.Logger) caBundle { return caBundle{pem: bundle, source: source} }
 	t.Cleanup(func() { loadSystemCABundleFn = orig })
 }
 

@@ -51,7 +51,7 @@ func TestTheLoadedHooksAreToldTheProxysMovedPorts(t *testing.T) {
 		t.Fatal("hooks whose Load failed to send took the proxy's ports")
 	}
 
-	loaded := structs.AgentInfo{KeployAgentNsPid: 7, DNSPort: 26789, IsDocker: 1, Flags: 0x5, RecordingStartTime: 99,
+	loaded := structs.AgentInfo{KeployAgentNsPid: 7, DNSPort: 26789, IsDocker: 1, Flags: structs.FlagProvenUDP, RecordingStartTime: 99,
 		Proxy: structs.ProxyInfo{IP4: 0x7f000001, IP6: [4]uint32{0, 0, 0, 1}, Port: 16789}}
 	if err := h.SendAgentInfo(loaded); err != nil {
 		t.Fatal(err)
@@ -66,5 +66,25 @@ func TestTheLoadedHooksAreToldTheProxysMovedPorts(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("the kernel holds %+v, want %+v: the moved ports, the rest as Load sent it", got, want)
+	}
+
+	// Under FlagObserveOnly, SetProxyPorts must keep DNSPort disabled (-1).
+	obs := loaded
+	obs.Flags |= structs.FlagObserveOnly
+	obs.DNSPort = -1
+	if err := h.SendAgentInfo(obs); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetProxyPorts(40003, 40004); err != nil {
+		t.Fatalf("SetProxyPorts (observe-only): %v", err)
+	}
+	wantObs := obs
+	wantObs.Proxy.Port = 40003
+	wantObs.DNSPort = -1
+	if err := m.Lookup(uint32(0), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got != wantObs {
+		t.Fatalf("observe-only SetProxyPorts sent %+v, want %+v", got, wantObs)
 	}
 }

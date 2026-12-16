@@ -354,7 +354,7 @@ func (w *UnfilteredWindow) stampKeyAndFilterLocked(mk *models.Mock, globalIdx in
 	mk.TestModeInfo.StagedSet = setGen
 	filteredPartition := false
 	if applyMapping {
-		mk.TestModeInfo.IsFiltered = mapping[mk.Name]
+		mk.TestModeInfo.IsFiltered = mapping[mk.Name] || mk.TestModeInfo.IsSessionMapped
 	} else {
 		var include bool
 		include, filteredPartition = pkg.StampConfigMockForTimestampWindow(w.logger, mk, tsStart, tsEnd, tsStrict, tsFirstStart)
@@ -1240,7 +1240,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	for k, entries := range restoreByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
 		kt.insertBatchIncremental(entries)
@@ -1248,7 +1248,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	for k, entries := range admitByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
 		kt.insertBatchIncremental(entries)
@@ -1472,7 +1472,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
 		kt.insertBatchIncremental(newEntries)
@@ -1495,6 +1495,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		// Bump ONLY the affected kind's revision — NEVER stagingEpoch!
 		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
 	}
 	return nil
 }
@@ -1695,7 +1696,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	m.noteWindowAdmitted(entry)
 	kt := m.unfilteredByKind[mk.Kind]
 	if kt == nil {
-		kt = NewTreeDb(customComparator)
+		kt = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[mk.Kind] = kt
 	}
 	kt.insertBatchIncremental(entry)
@@ -1707,6 +1708,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
+	m.bumpSessionKind(mk.Kind)
 	return nil
 }
 
@@ -1804,7 +1806,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
-			kt = NewTreeDb(customComparator)
+			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
 		kt.insertBatchIncremental(newEntries)
@@ -1824,6 +1826,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	if len(newEntries) > 0 {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
+		m.bumpSessionKind(kind)
 	}
 	return nil
 }
@@ -2460,8 +2463,14 @@ func sortStatelessDNSList(list []*models.Mock) {
 // buildTierIndexed builds a TreeDb tier using each IndexedMock's canonical
 // GlobalIdx as {SortOrder: g+1, ID: g}, and propagates maxFullSortOrder.
 func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFullSortOrder int64) tierBuild {
+	var rootTree *TreeDb
+	if m.tierNameIndexEnabled.Load() {
+		rootTree = newTreeDbIndexed(customComparator, len(items))
+	} else {
+		rootTree = newTreeDbUnindexedWithCap(customComparator, len(items))
+	}
 	b := tierBuild{
-		tree:         NewTreeDb(customComparator),
+		tree:         rootTree,
 		byKind:       make(map[models.Kind]*TreeDb),
 		stateless:    make(map[models.Kind]map[string][]*models.Mock),
 		touched:      map[models.Kind]struct{}{},
@@ -2487,7 +2496,7 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		k := mock.Kind
 		td := b.byKind[k]
 		if td == nil {
-			td = NewTreeDb(customComparator)
+			td = newTreeDbUnindexed(customComparator)
 			b.byKind[k] = td
 		}
 		td.insert(mock.TestModeInfo, mock)
@@ -2513,7 +2522,18 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 				}
 				b.nameDups[mock.Name] = append(b.nameDups[mock.Name], ne)
 			}
-			if mock.TestModeInfo.IsFiltered {
+			if mock.TestModeInfo.IsSessionMapped {
+				if b.sessionMappedNames == nil {
+					b.sessionMappedNames = make(map[string]struct{})
+				}
+				b.sessionMappedNames[mock.Name] = struct{}{}
+				if !mock.TestModeInfo.IsFiltered {
+					b.sessionMappedMappingMismatch = true
+				}
+				if mock.TestModeInfo.IsFiltered != isUntimed {
+					b.sessionMappedTimestampMismatch = true
+				}
+			} else if mock.TestModeInfo.IsFiltered {
 				if b.mappedNames == nil {
 					b.mappedNames = make(map[string]struct{})
 				}

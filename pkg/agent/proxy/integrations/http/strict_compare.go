@@ -90,6 +90,15 @@ type strictNoise struct {
 	// absent is the store's optional AbsentPropagatedMatcher capability for
 	// deterministic absent-propagated-header excusal.
 	absent integrations.AbsentPropagatedMatcher
+	// absentVerdict is the store's optional AbsentVerdictMatcher capability
+	// returning three-state Rule 1 verdicts (excused / refused / not-governed).
+	absentVerdict integrations.AbsentVerdictMatcher
+	// absentNames is the store's optional AbsentNamesMatcher capability for
+	// per-test ExcusedAbsentHeaderNames and per-test-ID attribution.
+	absentNames integrations.AbsentNamesMatcher
+	// absentBucket is the parsed "requestheader" noise bucket ("may be absent"
+	// only; never affects present-header value comparison).
+	absentBucket models.RequestHeaderAbsentNoise
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -141,7 +150,49 @@ func (n strictNoise) withSources(db integrations.MockMemDb) strictNoise {
 	if ap, ok := db.(integrations.AbsentPropagatedMatcher); ok {
 		n.absent = ap
 	}
+	if av, ok := db.(integrations.AbsentVerdictMatcher); ok {
+		n.absentVerdict = av
+	}
+	if an, ok := db.(integrations.AbsentNamesMatcher); ok {
+		n.absentNames = an
+	}
 	return n
+}
+
+func (n strictNoise) withAbsentBucket(b models.RequestHeaderAbsentNoise) strictNoise {
+	n.absentBucket = b
+	return n
+}
+
+func (n strictNoise) absentVerdictFor(m *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if n.absentVerdict != nil {
+		return n.absentVerdict.AbsentVerdict(m)
+	}
+	if n.absent != nil {
+		if okFn := n.absent.AbsentOK(m); okFn != nil {
+			return func(key, recVal string) integrations.AbsentHeaderVerdict {
+				if okFn(key, recVal) {
+					return integrations.AbsentVerdictExcused
+				}
+				return integrations.AbsentVerdictNotGoverned
+			}
+		}
+	}
+	return nil
+}
+
+func (n strictNoise) absentNameOK() func(key string) bool {
+	if n.absentNames != nil && n.absentNames.HasAbsentNames() {
+		return n.absentNames.AbsentNameOK
+	}
+	return nil
+}
+
+func (n strictNoise) effectiveAbsentBucket(ctx context.Context) models.RequestHeaderAbsentNoise {
+	if !n.absentBucket.Empty() {
+		return n.absentBucket
+	}
+	return absentHeaderBucketFrom(ctx)
 }
 
 // declaredRules are what keploy mock replay's scope table declares of a
@@ -595,11 +646,7 @@ func strictHeadDiff(ctx context.Context, input *req, live destination, m *models
 	}
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
-	var absentOK func(key, recVal string) bool
-	if k.n.absent != nil {
-		absentOK = k.n.absent.AbsentOK(m)
-	}
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	return out
 }
 
@@ -631,11 +678,7 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	}
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
-	var absentOK func(key, recVal string) bool
-	if k.n.absent != nil {
-		absentOK = k.n.absent.AbsentOK(m)
-	}
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	out = append(out, k.bodyDiffs(r, input)...)
 	if bgSpans != nil {
 		return append(out, k.clockDiffsIn(ctx, input, m, bgSpans)...)
@@ -679,11 +722,7 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	var absentOK func(key, recVal string) bool
-	if k.n.absent != nil {
-		absentOK = k.n.absent.AbsentOK(m)
-	}
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody(), absentOK)...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
@@ -1459,12 +1498,35 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 // difference; User-Agent by its first product token's name; Authorization by
 // its SigV4 parts, and x-amz-content-sha256 with sent, the body the client
 // sent (strict_sigv4.go).
+func adaptAbsentOK(absentOK func(key, recVal string) bool) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if absentOK == nil {
+		return nil
+	}
+	return func(key, recVal string) integrations.AbsentHeaderVerdict {
+		if absentOK(key, recVal) {
+			return integrations.AbsentVerdictExcused
+		}
+		return integrations.AbsentVerdictNotGoverned
+	}
+}
+
 func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent []byte, absentOK func(key, recVal string) bool) []strictField {
-	diffs, _ := k.headerDiffsWithExcusals(rec, live, sent, absentOK)
+	diffs, _ := k.headerDiffsWithExcusalsVerdict(rec, live, sent, adaptAbsentOK(absentOK), "")
 	return diffs
 }
 
 func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.Header, sent []byte, absentOK func(key, recVal string) bool) ([]strictField, []envrewrite.HeaderExcusal) {
+	return k.headerDiffsWithExcusalsVerdict(rec, live, sent, adaptAbsentOK(absentOK), "")
+}
+
+func (k strictKnown) headerDiffsWithVerdict(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) []strictField {
+	diffs, _ := k.headerDiffsWithExcusalsVerdict(rec, live, sent, absentVerdict, host)
+	return diffs
+}
+
+func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) ([]strictField, []envrewrite.HeaderExcusal) {
+	absentNames := k.n.absentNameOK()
+	absentBucket := k.n.effectiveAbsentBucket(k.envCtx)
 	recH := make(map[string]string, len(rec))
 	for _, name := range sortedStringKeys(rec) {
 		ln := strings.ToLower(name)
@@ -1508,15 +1570,28 @@ func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.He
 		switch {
 		case !inLive:
 			// Explicit keploy.yml pattern guards take precedence over all
-			// automatic excusals (agent_headers and env_rewrite), matching the
-			// !inRec, value-diff, learned-noise, and JWT-claim branches.
+			// automatic excusals (agent_headers, env_rewrite, per-test list,
+			// and requestheader bucket), matching the !inRec, value-diff,
+			// learned-noise, and JWT-claim branches.
+			// Note: per-test list and requestheader bucket apply ONLY here
+			// (!inLive: "absent is OK"); when a header IS present in live, its
+			// value is still compared strictly below.
 			if !guarded {
-				if absentOK != nil && absentOK(name, rv) {
+				verdict := integrations.AbsentVerdictNotGoverned
+				if absentVerdict != nil {
+					verdict = absentVerdict(name, rv)
+				}
+				if verdict == integrations.AbsentVerdictExcused {
 					continue
 				}
 				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, rv, "", true, false, k.mockMeta); ok {
 					excusals = append(excusals, ex)
 					continue
+				}
+				if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(k.envCtx, name, rv, k.mockMeta) {
+					if (absentNames != nil && absentNames(name)) || absentBucket.Excuses(name, host) {
+						continue
+					}
 				}
 			}
 			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInLive, Expected: rv})
@@ -1661,6 +1736,71 @@ func excusedAbsentHeadersForStrict(mock *models.Mock, live http.Header, strictHe
 		}
 	}
 	return excused
+}
+
+// excusedAbsentHeaderNamesForStrict returns the per-test-list ("list") and
+// requestheader-bucket ("bucket") absent-header excusals used when serving
+// mock under strict comparison, honoring Rule 1/2/3 refusal finality and
+// skipping pattern-guarded headers.
+func excusedAbsentHeaderNamesForStrict(ctx context.Context, mock *models.Mock, live http.Header, host string, strictHeaderNoise map[string]bool, strictHeaderPats map[string][]*regexp.Regexp, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise) []models.ExcusedAbsentHeader {
+	if (absentNames == nil && absentBucket.Empty()) || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var out []models.ExcusedAbsentHeader
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || strictHeaderNoise[lk] {
+			continue
+		}
+		if lk == "transfer-encoding" && expectContinueRefusedOnly(ctx) {
+			continue
+		}
+		if _, guarded := strictHeaderPats[lk]; guarded {
+			continue
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		rv := mock.Spec.HTTPReq.Header[k]
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, rv)
+		}
+		if verdict == integrations.AbsentVerdictExcused || verdict == integrations.AbsentVerdictRefused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, rv, "", true, false, mock.Spec.Metadata); excused {
+			continue
+		}
+		if envrewrite.RecognizesOutgoingHeader(ctx, k, rv, mock.Spec.Metadata) {
+			continue
+		}
+		if absentNames != nil && absentNames(lk) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceList,
+				Host:   host,
+			})
+			continue
+		}
+		if absentBucket.Excuses(lk, host) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceBucket,
+				Host:   host,
+			})
+		}
+	}
+	return out
 }
 
 // sameHeaderValue reports whether a header's recorded value (its lines joined

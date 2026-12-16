@@ -1,0 +1,447 @@
+package grpc
+
+import (
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+
+	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// ProtoscopeNoisePaths are the body noise paths, by field number ("5.9"),
+// that excuse the difference between two protoscope messages as the matcher
+// compared them (a failed GrpcData row's Expected and Actual: noise already
+// taken out, canonicalized). It is how a learner of noise (k8s-proxy's
+// auto-replay) learns noise for a gRPC body no schema decoded: the matcher
+// honours such a path with no schema (body: ["8.2.1"]).
+//
+// A field a noise entry with patterns names stands, where its value matched,
+// as a mark (stripNoisyBlocks) that differs from any value: a value outside
+// the patterns comes back as that field's path, which the caller, holding
+// the entry, refuses as the user's pattern being too narrow; the field
+// missing from one side is a field removed or added.
+//
+// As matcher.BodyNoiseFromJSONDiff, only a value that drifted under an
+// unchanged schema becomes a path; everything else is skipped with its
+// reason, and the caller leaves the case failed:
+//   - a body with no field-by-field reading (protoscopeFields), or a field
+//     added, removed or of another wire shape: NoiseSkipStructural;
+//   - a repeated field holding more or fewer occurrences (a field one side
+//     holds once and the other more often too):
+//     NoiseSkipArrayLength (a count is no drifting value);
+//   - with order kept, a repeated field one of whose occurrences came back
+//     in another order, by the order rule JSON arrays are judged by under
+//     the proven switch (matcher.LeavesReordered: some element shares more
+//     values with another index's than its own's, drifted or not; a gRPC
+//     body's is judged so whenever order is kept), a list in an opaque
+//     field (a map, a Struct, a ListValue, an Any: the caller refuses any
+//     path in one as UNREPRESENTABLE) aside:
+//     NoiseSkipUnstableOrder (an order is no drifting value), at the field.
+//     The fields inside that occurrence, which only paired by position, are
+//     compared there as the sets of values they hold, by path: one only a
+//     side holds (proto3's implicit presence aside: absent is its default)
+//     or of another wire shape is NoiseSkipStructural, one its messages
+//     hold more or fewer times NoiseSkipArrayLength, one holding the same
+//     values on both sides is steady (bounding a path learned from another
+//     occurrence: NoiseSkipOverBroad); one that differs there otherwise
+//     (which element became which being unknowable, so whether it
+//     drifted, or gained or lost elements, too) NoiseSkipOrderAmbiguous;
+//     A packed list (the schema's shape: a repeated scalar, one field
+//     holding every element) is judged by the same rule, its elements
+//     in another order NoiseSkipUnstableOrder at its field. With
+//     ignoreOrdering the matcher writes its elements one per line and
+//     sorts them (WithPackedFieldSet), so the same elements in another
+//     order are no difference; a list it left as written (mergePacked: a
+//     block holding a noise mark, a group, a scalar of another wire
+//     class, bytes after a record, or a list past its element budget)
+//     holding the same elements in another order is
+//     NoiseSkipOrderAmbiguous, and a path for records beside a marked
+//     value would cover that value too: NoiseSkipOverBroad;
+//   - a path that names a field occurrence that did not drift as well (a
+//     path covers every element of a repeated field): NoiseSkipOverBroad;
+//   - a field whose drifted occurrences hold the same values on both sides,
+//     each at another occurrence (names swapped between elements that kept
+//     their ids, values moved between lists): NoiseSkipUnstableOrder, at
+//     the field, as the protoscope learner has always refused it: a moved
+//     value is no drifting one;
+//   - with ignoreOrdering (the replay's, as matcher.BodyNoiseFromJSONDiff
+//     takes it), a path inside a repeated field of messages: the matcher
+//     sorted the elements before pairing them, so which element drifted is
+//     unknowable: NoiseSkipOrderAmbiguous. A repeated field of scalars,
+//     strings or bytes is named by one path however its elements pair, and
+//     is learned as such, as a JSON array of scalars is.
+//
+// Both results are sorted.
+func ProtoscopeNoisePaths(expected, actual string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
+	return protoscopeNoisePathsWith(expected, actual, nil, nil, matcher.ResponseIgnoreOrdering(ignoreOrdering))
+}
+
+// protoscopeNoisePathsWith is ProtoscopeNoisePaths read with the recorded
+// schema's field shapes (diffProtoscope), nil for none, its opaque fields by
+// field-number path (GrpcDecodeInfo.OpaqueFieldNumbers: maps, a Struct; the
+// matcher may compare their entries in any order, and the caller refuses a
+// path in one as UNREPRESENTABLE), and ignoreOrdering as the matcher used
+// it.
+func protoscopeNoisePathsWith(expected, actual string, shapes map[string]models.GrpcFieldShape, opaque []string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
+	exp, act, ok := protoscopeFieldsOfBoth(expected, actual, shapes)
+	if !ok {
+		return nil, []matcher.NoiseSkip{{Reason: matcher.NoiseSkipStructural}}
+	}
+	d := diffFields(exp, act, shapes)
+	// unpaired: the noise paths of fields inside a reordered occurrence,
+	// whose elements no position pairs.
+	var unpaired map[string]bool
+	// An opaque field (a map, a Struct, a ListValue, an Any) the matcher
+	// may have compared in any order, and the caller refuses any path in
+	// one as UNREPRESENTABLE: no order is judged there.
+	opaqueSet := make(map[string]bool, len(opaque))
+	for _, p := range opaque {
+		opaqueSet[p] = true
+	}
+	// insideOpaque: strictly inside one, where the caller refuses a path;
+	// inOpaque: at one too.
+	insideOpaque := func(np string) bool {
+		for i := strings.IndexByte(np, '.'); i >= 0; i = nextDot(np, i) {
+			if opaqueSet[np[:i]] {
+				return true
+			}
+		}
+		return false
+	}
+	inOpaque := func(np string) bool { return opaqueSet[np] || insideOpaque(np) }
+	// An occurrence of a repeated field that came back in another order is
+	// that field's order changing, said once at the field, as a JSON array
+	// reordered is: what pairing its elements by position made of the
+	// fields inside it is no drift of theirs, and it is taken out of both
+	// sides before the rest is judged. Another occurrence of the field (in
+	// another message holding it) is judged as it is.
+	//
+	// With ignoreOrdering the user asked for order not to matter, and the
+	// matcher sorted the elements before pairing them: paths inside such a
+	// list are refused as ORDER_AMBIGUOUS below, never as a reorder.
+	if !ignoreOrdering {
+		// Only a list something under which differs can have moved; a map
+		// or a Struct's entries (opaque) have no order the matcher kept.
+		changed := map[string]bool{}
+		for _, set := range []map[string]bool{d.added, d.removed, d.typeChanges, d.countChanges, d.valueChanges} {
+			for np := range set {
+				for i := strings.IndexByte(np, '.'); i >= 0; i = nextDot(np, i) {
+					changed[np[:i]] = true
+				}
+				changed[np] = true
+			}
+		}
+		reordered := reorderedOccurrences(exp, act, shapes, opaqueSet, func(np string) bool { return changed[np] && !inOpaque(np) })
+		if len(reordered) > 0 {
+			keep := func(fields map[string]protoscopeField) map[string]protoscopeField {
+				out := make(map[string]protoscopeField, len(fields))
+				for p, f := range fields {
+					if !insideOccurrence(p, reordered) {
+						out[p] = f
+					}
+				}
+				return out
+			}
+			d = diffFields(keep(exp), keep(act), shapes)
+			// What the reordered occurrences hold still bounds what a path
+			// may excuse there: a path names every occurrence of its field,
+			// these too. Their elements' values are compared as the sets
+			// they are, by the field's path: a field one side holds there
+			// and the other does not is a field added or removed, one
+			// holding the same values on both sides is steady.
+			unpaired = insideReorderedTally(exp, act, shapes, reordered, &d)
+			said := map[string]bool{}
+			for _, np := range reordered {
+				if !said[np] {
+					said[np] = true
+					skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipUnstableOrder})
+				}
+			}
+		}
+	}
+	structural := map[string]bool{}
+	for _, set := range []map[string]bool{d.added, d.removed, d.typeChanges} {
+		for np := range set {
+			structural[np] = true
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipStructural})
+		}
+	}
+	for np := range d.countChanges {
+		structural[np] = true
+		skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipArrayLength})
+	}
+	for np := range d.valueChanges {
+		switch {
+		case structural[np]:
+		case ignoreOrdering && insideRepeatedMessage(np, d.repeatedMessages):
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipOrderAmbiguous})
+		case d.steady[np]:
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipOverBroad})
+		case unpaired[np]:
+			// The path names the field in a reordered occurrence too,
+			// where it was not steady: which of its elements became
+			// which, and so whether it drifted, gained or lost elements
+			// there, is unknowable, as in a list compared ignoring order.
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipOrderAmbiguous})
+		case !insideOpaque(np) && sameValuesMoved(d.expVals[np], d.actVals[np]):
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipUnstableOrder})
+		case !ignoreOrdering && !inOpaque(np) && packedReordered(d.packedExp[np], d.packedAct[np], shapes[np]):
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipUnstableOrder})
+		case ignoreOrdering && !insideOpaque(np) && packedSameElements(d.packedExp[np], d.packedAct[np], shapes[np]):
+			// Order ignored, a packed list the matcher left as written
+			// (mergePacked: a block it could not read as elements, or
+			// past its element budget) holding the same elements in
+			// another order: no value of it drifted, and a path would
+			// excuse any.
+			skipped = append(skipped, matcher.NoiseSkip{Path: np, Reason: matcher.NoiseSkipOrderAmbiguous})
+		default:
+			paths = append(paths, np)
+		}
+	}
+	sort.Strings(paths)
+	sort.Slice(skipped, func(i, j int) bool {
+		if skipped[i].Path != skipped[j].Path {
+			return skipped[i].Path < skipped[j].Path
+		}
+		return skipped[i].Reason < skipped[j].Reason
+	})
+	return paths, skipped
+}
+
+// insideRepeatedMessage reports whether noise path np lies inside one of
+// repeated (a repeated field of messages, by noise path).
+func insideRepeatedMessage(np string, repeated map[string]bool) bool {
+	for i := strings.IndexByte(np, '.'); i >= 0; i = nextDot(np, i) {
+		if repeated[np[:i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// insideReorderedTally adds to d what the reordered occurrences' elements
+// hold, by noise path, compared as sets (a list reordered pairs nothing by
+// position): a field only one side holds there is added or removed, at the
+// outermost such field (one with implicit presence holds its default where
+// it is absent: a value that differs); one of another wire shape on one
+// side is a type change; one holding the same values on both sides is
+// steady. It returns every field's noise path it saw there: one differing
+// otherwise is refused by the caller as order ambiguous. A value
+// its pattern allowed is the field held, with no value to compare; a
+// proto3 default written out is the same value as none.
+func insideReorderedTally(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, reordered map[string]string, d *protoscopeDiff) (unpaired map[string]bool) {
+	type held struct {
+		values  map[string]int
+		classes map[string]bool
+		// defaults: a proto3 default written out was held.
+		defaults bool
+		// counts: how many elements each message holding it held (a
+		// packed list's its elements), by message.
+		counts map[string]int
+	}
+	tally := func(fields map[string]protoscopeField) map[string]*held {
+		out := map[string]*held{}
+		for p, f := range fields {
+			if !insideOccurrence(p, reordered) {
+				continue
+			}
+			np := fieldNoisePath(p)
+			h := out[np]
+			if h == nil {
+				h = &held{values: map[string]int{}, classes: map[string]bool{}, counts: map[string]int{}}
+				out[np] = h
+			}
+			holder := p[:strings.LastIndex(p, "#")]
+			if c := packedCount(f.value, shapes[np]); c > 0 && lenBytes(f) {
+				h.counts[holder] += c
+			} else {
+				h.counts[holder]++
+			}
+			switch f.kind {
+			case kindNoise:
+				// A mark that names no class could be any field.
+				class := f.value
+				if class == "" {
+					class = "any"
+				}
+				h.classes[class] = true
+				continue
+			case kindEmpty:
+				// Empty bytes or an empty message: either shape.
+				h.classes["empty"] = true
+			default:
+				h.classes[f.kind] = true
+			}
+			if f.kind == kindMessage || f.kind == kindGroup {
+				continue
+			}
+			if kind, v, ok := leafValue(f, shapes[np], false); ok {
+				h.values[kind+"\x00"+v]++
+			} else {
+				h.defaults = true
+			}
+		}
+		return out
+	}
+	e, a := tally(exp), tally(act)
+	// oneSided: a field only own holds, said at the outermost such field
+	// (a message removed is that field removed). One with implicit
+	// presence, absent, holds its default: steady when own holds only
+	// defaults too (leafValue leaves them out), else a value that differs,
+	// which bounds nothing.
+	oneSided := func(np string, own, other map[string]*held) bool {
+		if _, ok := other[np]; ok {
+			return false
+		}
+		if shapes[np].ImplicitPresence {
+			if len(own[np].values) == 0 && own[np].defaults {
+				d.steady[np] = true
+			}
+			return false
+		}
+		if i := strings.LastIndexByte(np, '.'); i >= 0 {
+			if _, parentOwn := own[np[:i]]; parentOwn {
+				if _, parentOther := other[np[:i]]; !parentOther {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for np, eh := range e {
+		ah, ok := a[np]
+		switch {
+		case !ok:
+			if oneSided(np, e, a) {
+				d.removed[np] = true
+			}
+		case !sameClasses(eh.classes, ah.classes):
+			d.typeChanges[np] = true
+		case !shapes[np].ImplicitPresence && !sameCounts(eh.counts, ah.counts):
+			// A repeated field holding more or fewer elements there.
+			d.countChanges[np] = true
+		case maps.Equal(eh.values, ah.values):
+			d.steady[np] = true
+		}
+	}
+	for np := range a {
+		if oneSided(np, a, e) {
+			d.added[np] = true
+		}
+	}
+	unpaired = make(map[string]bool, len(e)+len(a))
+	for np := range e {
+		unpaired[np] = true
+	}
+	for np := range a {
+		unpaired[np] = true
+	}
+	return unpaired
+}
+
+// sameCounts reports whether two sides' messages held a field as many
+// times, message for message in any order (the messages moved).
+func sameCounts(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca, cb := slices.Sorted(maps.Values(a)), slices.Sorted(maps.Values(b))
+	return slices.Equal(ca, cb)
+}
+
+// sameClasses reports whether two sides held a field in the same wire
+// shapes, as sameWireShape reads two occurrences: each shape one side held
+// it in, the other held it in too, a noise mark's class ("len": a message or
+// bytes) standing for each shape of it, a mark that names none ("any") and
+// an empty field ("empty") for any (any length-delimited) shape.
+func sameClasses(a, b map[string]bool) bool {
+	compatible := func(x, y string) bool {
+		switch {
+		case x == y, x == "any", y == "any":
+			return true
+		case x == "empty" || x == "len":
+			return wireClass(y) == "len" || y == "empty"
+		case y == "empty" || y == "len":
+			return wireClass(x) == "len"
+		}
+		return false
+	}
+	covered := func(own, other map[string]bool) bool {
+		for x := range own {
+			found := false
+			for y := range other {
+				if compatible(x, y) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return covered(a, b) && covered(b, a)
+}
+
+// sameValuesMoved reports whether a field's drifted occurrences hold the
+// same values on both sides, each at another occurrence: values moved
+// between elements that kept their place (names swapped between ids), or
+// between lists, are no drift of the values, which a path would excuse
+// whatever they became.
+func sameValuesMoved(exp, act []string) bool {
+	if len(exp) < 2 || len(exp) != len(act) {
+		return false
+	}
+	e, a := slices.Clone(exp), slices.Clone(act)
+	slices.Sort(e)
+	slices.Sort(a)
+	return slices.Equal(e, a)
+}
+
+// packedReordered reports whether, by the order rule (matcher.LeavesReordered,
+// one leaf per element: its value), a packed list (the schema's shape says a
+// repeated scalar) came back in another order in one of a field's drifted
+// occurrences: one length-delimited field holding every element, which no
+// occurrence-by-occurrence reading splits.
+func packedReordered(exp, act []string, shape models.GrpcFieldShape) bool {
+	for i := range exp {
+		e, okE := packedElements(exp[i], shape)
+		a, okA := packedElements(act[i], shape)
+		if !okE || !okA || len(e) != len(a) || len(e) < 2 {
+			continue
+		}
+		leaf := func(v string) map[string]struct{} { return map[string]struct{}{v: {}} }
+		rec := make([]map[string]struct{}, len(e))
+		for j, v := range e {
+			rec[j] = leaf(v)
+		}
+		if matcher.LeavesReordered(rec, len(a), func(j int) map[string]struct{} { return leaf(a[j]) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// packedSameElements reports whether one of a field's drifted packed lists
+// (packedElements) holds the same elements on both sides, in another order.
+func packedSameElements(exp, act []string, shape models.GrpcFieldShape) bool {
+	for i := range exp {
+		e, okE := packedElements(exp[i], shape)
+		a, okA := packedElements(act[i], shape)
+		if okE && okA && sameValuesMoved(e, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// nextDot is the index of the first "." in s after index i, -1 for none.
+func nextDot(s string, i int) int {
+	if j := strings.IndexByte(s[i+1:], '.'); j >= 0 {
+		return i + 1 + j
+	}
+	return -1
+}

@@ -156,9 +156,18 @@ func looksLikeNewHTTPRequestPrefix(b []byte) (matched bool, needMore bool) {
 // the new request untouched (returning any partial first-line bytes read in
 // carry, never crossing the header section boundary).
 func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFraming) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
+	return drainPendingRefusedBodyV2Gap(stream, f, nil)
+}
+
+func drainPendingRefusedBodyV2Gap(stream *fakeconn.FakeConn, f refusedExpectBodyFraming, gap *http1GapState) (carry []byte, firstChunk fakeconn.Chunk, hasFirst bool, err error) {
 	c, perr := stream.Peek()
 	if perr != nil {
 		return nil, fakeconn.Chunk{}, false, perr
+	}
+	if gap != nil {
+		if gerr := gap.checkClientChunk(c); gerr != nil {
+			return nil, fakeconn.Chunk{}, false, gerr
+		}
 	}
 	matched, needMore := looksLikeNewHTTPRequestPrefix(c.Bytes)
 	if matched {
@@ -174,6 +183,11 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 			pc, err := stream.Peek()
 			if err != nil {
 				return nil, fakeconn.Chunk{}, false, err
+			}
+			if gap != nil {
+				if gerr := gap.checkClientChunk(pc); gerr != nil {
+					return nil, fakeconn.Chunk{}, false, gerr
+				}
 			}
 			if !hasNonEmptyFirst && emptyLinesBefore(pc.Bytes) < len(pc.Bytes) {
 				firstChunk = pc
@@ -216,6 +230,15 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 		rem := f.contentLength - len(probe)
 		var scratch [32 * 1024]byte
 		for rem > 0 {
+			if gap != nil {
+				pc, perr := stream.Peek()
+				if perr != nil {
+					return nil, fakeconn.Chunk{}, false, perr
+				}
+				if gerr := gap.checkClientChunk(pc); gerr != nil {
+					return nil, fakeconn.Chunk{}, false, gerr
+				}
+			}
 			want := rem
 			if want > len(scratch) {
 				want = len(scratch)
@@ -248,6 +271,11 @@ func drainPendingRefusedBodyV2(stream *fakeconn.FakeConn, f refusedExpectBodyFra
 		pc, err := stream.Peek()
 		if err != nil {
 			return nil, fakeconn.Chunk{}, false, err
+		}
+		if gap != nil {
+			if gerr := gap.checkClientChunk(pc); gerr != nil {
+				return nil, fakeconn.Chunk{}, false, gerr
+			}
 		}
 		prevLen := len(buf)
 		buf = append(buf, pc.Bytes...)

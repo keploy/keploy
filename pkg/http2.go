@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1111,7 +1110,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
 		peek := &tlsPeekConn{Conn: conn}
-		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig, cfg.TLSVerifiedAddrs)
+		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig, cfg.PeerOwnerChecker, cfg.TLSVerifiedAddrs)
 		var notTLS tls.RecordHeaderError
 		cleartext := false
 		cleartextByDrop := false
@@ -1521,26 +1520,13 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 // names the service, not where keploy reaches it. HTTP/2 is asked for by
 // ALPN, as a gRPC client asks. base, when set, is the replay's TLS
 // configuration (its roots, a pinned certificate); its server name, when it
-// has one, stands. The peer's address goes into verified as soon as the
-// handshake has succeeded, the protocol it then negotiated aside.
-func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config, verified *TLSVerifiedAddrSet) (net.Conn, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if base != nil {
-		cfg = base.Clone()
-	}
-	if cfg.ServerName == "" {
-		host := recordedAuthority
-		if h, _, err := net.SplitHostPort(recordedAuthority); err == nil {
-			host = h
-		}
-		// An IPv6 literal with no port keeps its brackets ("[::1]").
-		cfg.ServerName = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	}
-	if !slices.Contains(cfg.NextProtos, "h2") {
-		cfg.NextProtos = append([]string{"h2"}, cfg.NextProtos...)
-	}
-	tlsConn := tls.Client(conn, cfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+// has one, stands. When base is nil, checker (if set) may authorize automatic
+// trust of an OS-verified launched-app peer. The peer's address goes into
+// verified as soon as the handshake has succeeded, the protocol it then
+// negotiated aside.
+func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config, checker ReplayPeerOwnerChecker, verified *TLSVerifiedAddrSet) (net.Conn, error) {
+	tlsConn, err := handshakeReplayTLS(ctx, conn, replayTLSServerName(recordedAuthority), []string{"h2"}, base, checker)
+	if err != nil {
 		return nil, err
 	}
 	if addr := conn.RemoteAddr(); addr != nil {

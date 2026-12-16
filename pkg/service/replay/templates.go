@@ -574,7 +574,7 @@ func (r *Replayer) failRefusedTest(ctx context.Context, testRunID, testSetID str
 		zap.String("testcase", tc.Name),
 		zap.String("next_step", nextStepRefused))
 	res := r.refusedResult(testSetID, tc, reportRefusals(refusals), models.TemplateVariable)
-	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+	if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 		utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 		return err
 	}
@@ -662,7 +662,7 @@ func (r *Replayer) refuseInterruptedSet(ctx context.Context, testRunID, testSetI
 	results := make([]models.TestResult, 0, len(testCases))
 	for _, tc := range testCases {
 		res := r.refusedResult(testSetID, tc, refusal, models.TestSetRefused)
-		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 			return true, err
 		}
@@ -763,12 +763,15 @@ func requestVariables(run *templates.Run, tc *models.TestCase) []models.Variable
 // agent-header excusal rules (both modes), and, in record's full round, its
 // request itself (testRequestOf), which the agent's learn step reads.
 type testOpening struct {
-	vars             []models.VariableBinding
-	request          *models.TestRequest
-	absentPropagated map[string]string
-	absentHopMinted  map[string]string
-	absentMintedKeys []string
-	absentReasons    map[string]AbsentHeaderReason
+	testID                   string
+	vars                     []models.VariableBinding
+	request                  *models.TestRequest
+	absentPropagated         map[string]string
+	absentHopMinted          map[string]string
+	absentMintedKeys         []string
+	excusedAbsentNames       []string
+	tolerateAbsentHeaderKeys bool
+	absentReasons            map[string]AbsentHeaderReason
 }
 
 // openingOf is tc's opening for testSetID. Under the proven switch (outside
@@ -781,11 +784,16 @@ type testOpening struct {
 func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.TestCase) testOpening {
 	o := testOpening{vars: requestVariables(run, tc)}
 	if tc != nil {
+		o.testID = tc.Name
 		if prov, ok := r.hookImpl.(OpeningAbsentAgentHeadersProvider); ok {
 			ah := prov.AbsentAgentHeaders(testSetID, tc)
 			o.absentPropagated = ah.Propagated
 			o.absentHopMinted = ah.HopMinted
 			o.absentMintedKeys = ah.MintedKeys
+			o.excusedAbsentNames = ah.ExcusedAbsentHeaderNames
+			if !provenswitch.On() {
+				o.tolerateAbsentHeaderKeys = ah.TolerateAbsentHeaderKeys
+			}
 			o.absentReasons = ah.Reasons
 			r.absentExcused.recordReasons(ah.Reasons)
 		} else if prov, ok := r.hookImpl.(OpeningAbsentPropagatedHeadersProvider); ok {

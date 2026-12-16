@@ -217,10 +217,12 @@ type AbsentHeaderReason struct {
 // OpeningAbsentHeaders is the full per-test absent agent-header excusal bundle
 // returned by OpeningAbsentAgentHeadersProvider.
 type OpeningAbsentHeaders struct {
-	Propagated map[string]string             // propagated: value-checked against propagated_headers mark
-	HopMinted  map[string]string             // hop-minted: value-checked against hop_minted_headers mark
-	MintedKeys []string                      // minted agent keys: key-only (catalog + universal)
-	Reasons    map[string]AbsentHeaderReason // lowercased key -> {Rule, Reason} for report
+	Propagated               map[string]string             // propagated: value-checked against propagated_headers mark
+	HopMinted                map[string]string             // hop-minted: value-checked against hop_minted_headers mark
+	MintedKeys               []string                      // minted agent keys: key-only (catalog + universal)
+	ExcusedAbsentHeaderNames []string                      // per-test absent-name excusals evaluated after Rule 1 and envrewrite
+	TolerateAbsentHeaderKeys bool                          // opt-in Pass-1 guarded absent-header-key fallback tier (non-proven only)
+	Reasons                  map[string]AbsentHeaderReason // lowercased key -> {Rule, Reason} for report
 }
 
 // OpeningAbsentAgentHeadersProvider is an optional extension to TestHooks.

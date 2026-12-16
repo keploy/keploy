@@ -352,6 +352,12 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		respBodyText = string(respBody)
 	}
 
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// constructing the test case or checking IsInvertedWindow: a complete
+	// exchange proven non-inverted by monotonic order must never be dropped for
+	// a wall-clock slew/step between two time.Now() reads.
+	resTimeTest = models.ReconcileMonotonicEnd(reqTimeTest, resTimeTest)
+
 	testCase := &models.TestCase{
 		Version:       models.GetVersion(),
 		Name:          pkg.ToYamlHTTPHeader(req.Header)["Keploy-Test-Name"],
@@ -495,20 +501,16 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			return
 		}
 		sent = true
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTimeTest, resTimeTest, testName, mapping) {
 			// Given up while the test case waited for the queue: the manager
-			// warned of it as Keep found it so, and the test case is left out
-			// after all; the ingress ends the window.
+			// warned of it as ResolveKeptIfOpen found it so, and the test case
+			// is left out after all; the ingress ends the window.
 			mgr.RevokeTestCase(testName)
 			logger.Debug("Test case left out: its request's window was given up while its test case waited for the recording's queue",
 				zap.String("method", req.Method),
 				zap.Time("in_flight_since", reqTimeTest))
 			return
 		}
-		// Dumping the test case from the mock manager in synchronous mode:
-		// takes what was held for the request and ends its window before
-		// handing the mocks on. ResolveKept noted the test case's span.
-		mgr.ResolveKept(win, reqTimeTest, resTimeTest, testName, mapping)
 		return
 	}
 	if syncMock.WindowFromContext(ctx).LeftAtStop() {
@@ -866,6 +868,10 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	}
 
 	reqTime, resTime := http2Stream.GRPCReq.Timestamp, http2Stream.GRPCResp.Timestamp
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// checking IsInvertedWindow so a complete monotonically-ordered gRPC call
+	// is never dropped for a wall-clock slew/step.
+	resTime = models.ReconcileMonotonicEnd(reqTime, resTime)
 	// The call's manager: the one its context carries, as Capture's, so an
 	// HTTP request's and a gRPC call's names never share one, and the call's
 	// mocks resolve on the manager its window is on.
@@ -969,6 +975,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		AppPort:    appPort,
 		ClientAddr: ClientAddrFromContext(ctx),
 	}
+	testCase.GrpcResp.Timestamp = resTime
 	// The clock its window start is on (proven switch).
 	StampOrigin(ctx, testCase)
 
@@ -983,13 +990,12 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, testName, mapping) {
 			mgr.RevokeTestCase(testName)
 			logger.Debug("gRPC test case left out: its call's window was given up while its test case waited for the recording's queue",
 				zap.Time("in_flight_since", reqTime))
 			return
 		}
-		mgr.ResolveKept(win, reqTime, resTime, testName, mapping)
 		return
 	}
 	if win.LeftAtStop() {

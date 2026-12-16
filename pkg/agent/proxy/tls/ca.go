@@ -114,22 +114,44 @@ func nssRootsPEM() []byte {
 	return buf.Bytes()
 }
 
-var caStorePath = []string{
-	"/usr/local/share/ca-certificates/",
-	"/etc/pki/ca-trust/source/anchors/",
-	"/etc/ca-certificates/trust-source/anchors/",
-	"/etc/pki/trust/anchors/",
-	"/usr/local/share/certs/",
-	"/etc/ssl/certs/",
+// defaultAnchorDirs returns the Unix system trust-anchor directories for the
+// given GOOS. On Windows it returns nil because leading-slash Unix paths
+// resolve against the current drive (e.g. C:\etc\ssl\certs\), where an
+// unprivileged user can plant the public retired legacy CA and trigger
+// refreshCaStore to execute PATH-resolved tools under another user's token.
+func defaultAnchorDirs(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"/usr/local/share/ca-certificates/",
+		"/etc/pki/ca-trust/source/anchors/",
+		"/etc/ca-certificates/trust-source/anchors/",
+		"/etc/pki/trust/anchors/",
+		"/usr/local/share/certs/",
+		"/etc/ssl/certs/",
+	}
 }
 
-var caStoreUpdateCmd = []string{
-	"update-ca-certificates",
-	"update-ca-trust",
-	"trust extract-compat",
-	"tools-ca-trust extract",
-	"certctl rehash",
+// defaultStoreUpdateCmds returns the Unix system CA-store refresh commands for
+// the given GOOS. On Windows it returns nil so PATH-resolved Unix helper names
+// are never executed.
+func defaultStoreUpdateCmds(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"update-ca-certificates",
+		"update-ca-trust",
+		"trust extract-compat",
+		"tools-ca-trust extract",
+		"certctl rehash",
+	}
 }
+
+var caStorePath = defaultAnchorDirs(runtime.GOOS)
+
+var caStoreUpdateCmd = defaultStoreUpdateCmds(runtime.GOOS)
 
 // caReadyOnce guards the single close of caReadyCh so markCAReady is safe to
 // call from multiple goroutines and multiple times during a single agent
@@ -143,10 +165,45 @@ var caStoreUpdateCmd = []string{
 // pkg/agent/proxy), and read non-blockingly by CAStatus. It is never
 // reset in production; tests call ResetCAReadyForTest to clear it.
 var (
-	caReadyOnce sync.Once
-	caReadyCh   = make(chan struct{})
-	caFailure   atomic.Pointer[error]
+	caReadyOnce        sync.Once
+	caReadyCh          = make(chan struct{})
+	caFailure          atomic.Pointer[error]
+	noCAMode           atomic.Bool
+	skipJavaTrustStore atomic.Bool
+	closedCACh         = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
 )
+
+// SetNoCAMode marks whether this agent process is recording TLS through an
+// in-process no-CA capture tap rather than MITM. While enabled, CA readiness
+// is satisfied without generating or installing a MITM CA, and clearing it
+// restores the real CA-readiness barrier without mutating caReadyCh.
+// Production callers must only enable this in record mode, never in replay.
+func SetNoCAMode(enabled bool) {
+	noCAMode.Store(enabled)
+}
+
+// IsNoCAMode reports whether no-CA in-process TLS capture mode is active.
+func IsNoCAMode() bool {
+	return noCAMode.Load()
+}
+
+// SetSkipJavaTrustStore marks whether GET /ca should instruct the native
+// client to skip configuring a per-run Java truststore (JAVA_TOOL_OPTIONS)
+// while still exporting env CA bundles for runtimes that honor them.
+// Production callers must only enable this in record mode, never in replay.
+func SetSkipJavaTrustStore(skip bool) {
+	skipJavaTrustStore.Store(skip)
+}
+
+// SkipJavaTrustStore reports whether GET /ca should instruct the native
+// client to skip configuring a per-run Java truststore.
+func SkipJavaTrustStore() bool {
+	return skipJavaTrustStore.Load()
+}
 
 // CAReady returns a channel that is closed once the Keploy CA bundle has
 // been written to disk (either to the shared volume at /tmp/keploy-tls/ca.crt
@@ -164,7 +221,12 @@ var (
 // deliberate — silently writing the readiness marker when the CA bundle
 // is missing would let app containers boot against a broken TLS trust
 // chain and produce silent failures in HTTPS egress.
-func CAReady() <-chan struct{} { return caReadyCh }
+func CAReady() <-chan struct{} {
+	if noCAMode.Load() {
+		return closedCACh
+	}
+	return caReadyCh
+}
 
 // CAStatus reports the current CA-readiness state in a single
 // non-blocking call. It is the preferred check for HTTP handlers and
@@ -191,6 +253,9 @@ func CAReady() <-chan struct{} { return caReadyCh }
 // can switch on them without chasing a race between the signal fire
 // order and the readiness observation.
 func CAStatus() (ready bool, err error) {
+	if noCAMode.Load() {
+		return true, nil
+	}
 	select {
 	case <-caReadyCh:
 		return true, nil
@@ -311,6 +376,22 @@ var setupNativeForAppFn = setupNativeForApp
 // the cert from the agent first — and is refused rather than silently producing
 // an empty trust file.
 func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) error {
+	return SetupCaCertEnvWithOptions(ctx, logger, certPEM, CAEnvOptions{})
+}
+
+// CAEnvOptions controls optional runtime truststore hooks inside
+// SetupCaCertEnvWithOptions.
+type CAEnvOptions struct {
+	// SkipJavaTrustStore omits creating the per-run JKS file and leaves
+	// JAVA_TOOL_OPTIONS untouched (used in Windows record mode where JVMs are
+	// captured in-process via JSSE with zero CA truststore injection).
+	SkipJavaTrustStore bool
+}
+
+// SetupCaCertEnvWithOptions writes this run's CA bundle into a per-run temp
+// directory (deleted on ctx cancellation) and exports the language-runtime
+// trust environment variables.
+func SetupCaCertEnvWithOptions(ctx context.Context, logger *zap.Logger, certPEM []byte, opts CAEnvOptions) error {
 	if len(certPEM) == 0 {
 		return fmt.Errorf("SetupCaCertEnv: no CA certificate provided (fetch it from the agent first)")
 	}
@@ -335,7 +416,7 @@ func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) err
 	// SSL_CERT_FILE and SSL_CERT_DIR, the system bundle, or the Mozilla roots
 	// built into keploy) plus keploy's CA, as in docker and k8s. Node adds
 	// NODE_EXTRA_CA_CERTS to its own roots, so it gets keploy's CA alone.
-	systemBundle, _ := loadSystemCABundleFn(logger)
+	systemBundle := loadSystemCABundleFn(logger).pem
 	bundlePath, err := run.write(runBundleFile, mergeCABundle(systemBundle, certPEM))
 	if err != nil {
 		_ = run.remove()
@@ -353,9 +434,11 @@ func SetupCaCertEnv(ctx context.Context, logger *zap.Logger, certPEM []byte) err
 	// Best-effort and additive — a machine with no JDK, or a failure to build
 	// the store, must not fail CA setup for a Node/Python/Go app, and any
 	// existing JAVA_TOOL_OPTIONS is kept.
-	if err := setupJavaTrustStoreEnvAt(logger, certPEM, filepath.Join(run.dir, runJavaTrustStoreFile)); err != nil {
-		logger.Warn("could not set up the Java truststore via JAVA_TOOL_OPTIONS; Java HTTPS interception may not work, but other runtimes are unaffected",
-			zap.Error(err))
+	if !opts.SkipJavaTrustStore {
+		if err := setupJavaTrustStoreEnvAt(logger, certPEM, filepath.Join(run.dir, runJavaTrustStoreFile)); err != nil {
+			logger.Warn("could not set up the Java truststore via JAVA_TOOL_OPTIONS; Java HTTPS interception may not work, but other runtimes are unaffected",
+				zap.Error(err))
+		}
 	}
 	return nil
 }
@@ -407,7 +490,8 @@ var (
 // setupJavaTrustStoreEnvAt builds the merged Java truststore at jksPath and
 // points JAVA_TOOL_OPTIONS at it without modifying any JDK's cacerts.
 func setupJavaTrustStoreEnvAt(logger *zap.Logger, certPEM []byte, jksPath string) error {
-	systemBundle, srcPath := loadSystemCABundleFn(logger)
+	b := loadSystemCABundleFn(logger)
+	systemBundle, srcPath := b.pem, b.source
 	merged := mergeCABundle(systemBundle, certPEM)
 
 	mergedPEM, err := os.CreateTemp("", "keploy-java-cas-*.pem")
@@ -560,20 +644,32 @@ func setEnvVars(logger *zap.Logger, envVars map[string]string) error {
 // we need the certificates as PEM (re-encoded by appendTrustedCerts), not a
 // parsed pool — the shared volume is consumed by non-Go clients (curl,
 // python/requests, node.js, rust/reqwest, ...) that each parse PEM directly.
-var systemCABundleSearchPaths = []string{
-	"/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
-	"/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, Fedora, CentOS
-	"/etc/ssl/ca-bundle.pem",                            // openSUSE
-	"/etc/pki/tls/cacert.pem",                           // older RHEL
-	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
-	"/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
-	"/etc/ssl/cert.pem",                                 // Alpine alternate, macOS
+//
+// On Windows this list is nil: leading-slash Unix paths such as
+// "/etc/ssl/cert.pem" resolve to "<current drive>:\etc\ssl\cert.pem", which
+// any authenticated user can create under C:\ and use to replace the trust
+// roots of another user's run.
+var systemCABundleSearchPaths = defaultBundlePaths(runtime.GOOS)
+
+func defaultBundlePaths(goos string) []string {
+	if goos == "windows" {
+		return nil
+	}
+	return []string{
+		"/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
+		"/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, Fedora, CentOS
+		"/etc/ssl/ca-bundle.pem",                            // openSUSE
+		"/etc/pki/tls/cacert.pem",                           // older RHEL
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
+		"/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
+		"/etc/ssl/cert.pem",                                 // Alpine alternate, macOS
+	}
 }
 
 // loadSystemCABundleFn is an indirection seam for tests — production code uses
-// the default loadSystemCABundle implementation. Tests replace this with a
-// stub that reads from a tempdir-backed search list.
-var loadSystemCABundleFn = loadSystemCABundle
+// loadSystemCABundleFull. Tests replace this with a stub that returns a
+// synthetic caBundle.
+var loadSystemCABundleFn = loadSystemCABundleFull
 
 // The environment variables through which an operator names the trust store,
 // read as Go's crypto/x509 reads them on Linux: SSL_CERT_FILE is one PEM bundle
@@ -707,11 +803,16 @@ const corporateCAHint = "to trust a corporate CA as well, mount a PEM bundle hol
 // which is what made every public-endpoint HTTPS call fail
 // CERTIFICATE_VERIFY_FAILED in keploy/k8s-proxy#375.
 func loadSystemCABundle(logger *zap.Logger) ([]byte, string) {
+	b := loadSystemCABundleFn(logger)
+	return b.pem, b.source
+}
+
+func loadSystemCABundleFull(logger *zap.Logger) caBundle {
 	env := operatorCertEnv()
 	if env.dir == "" && len(systemCABundleSearchDirs) > 0 {
 		env.dir, env.defaultDir = strings.Join(systemCABundleSearchDirs, string(filepath.ListSeparator)), true
 	}
-	return loadCABundle(logger, env, systemCABundleSearchPaths, embeddedFallbackRoots)
+	return buildTrustBundle(logger, env, systemCABundleSearchPaths, embeddedFallbackRoots, winStoreSnapshotFn(logger))
 }
 
 // loadSystemCABundleFromPaths is the disk-only path used by tests: no
@@ -721,11 +822,25 @@ func loadSystemCABundleFromPaths(logger *zap.Logger, paths []string) ([]byte, st
 	return loadCABundle(logger, certEnv{}, paths, nil)
 }
 
-// loadCABundle is the testable core of loadSystemCABundle. fallback may be nil
-// to disable the embedded roots (the disk-only tests).
+// loadCABundle is the testable core of loadSystemCABundle for the non-Windows
+// disk-and-fallback path. fallback may be nil to disable the embedded roots
+// (the disk-only tests).
 func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []byte) ([]byte, string) {
+	b := buildTrustBundle(logger, env, paths, fallback, winStoreSnapshot{})
+	return b.pem, b.source
+}
+
+// buildTrustBundle is the single platform-neutral core of loadSystemCABundle.
+// When snap.enabled is true (Windows production and cross-platform Windows
+// snapshot tests) and SSL_CERT_FILE did not supply a bundle, it unconditionally
+// evaluates (NSS \ D) U W with Mozilla root provenance recorded in nssKept.
+// When snap.enabled is false (Linux/macOS production) or SSL_CERT_FILE supplied
+// the bundle, nssKept stays nil so Linux/macOS keep their existing path
+// unchanged.
+func buildTrustBundle(logger *zap.Logger, env certEnv, paths []string, fallback []byte, snap winStoreSnapshot) caBundle {
 	var bundle []byte
 	var sources []string
+	var nssKept map[[32]byte]bool
 
 	if env.file != "" {
 		data, err := readCertBundleFile(env.file)
@@ -744,12 +859,22 @@ func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []by
 				zap.String("next_step", "point SSL_CERT_FILE at a readable PEM bundle where keploy runs (for docker or k8s, mount it into the keploy agent container), or unset it to use the system bundle or keploy's built-in Mozilla roots"))
 		}
 	}
-	if bundle == nil {
+	if bundle == nil && snap.enabled {
+		wb := buildWindowsTrustBundle(logger, fallback, snap)
+		if len(wb.pem) > 0 {
+			bundle = wb.pem
+			nssKept = wb.nssKept
+			if wb.source != "" {
+				sources = append(sources, wb.source)
+			}
+		}
+	}
+	if bundle == nil && !snap.enabled {
 		if data, p := firstCertBundle(paths); data != nil {
 			bundle, sources = data, append(sources, p)
 		}
 	}
-	if bundle == nil && len(fallback) > 0 {
+	if bundle == nil && !snap.enabled && len(fallback) > 0 {
 		bundle, sources = fallback, append(sources, systemCABundleSourceEmbedded)
 		logger.Debug("no CA bundle file found; the app's trust bundle uses the Mozilla root list built into keploy",
 			zap.Strings("searched_paths", paths),
@@ -775,13 +900,13 @@ func loadCABundle(logger *zap.Logger, env certEnv, paths []string, fallback []by
 	}
 
 	if len(bundle) > 0 {
-		return bundle, strings.Join(sources, ",")
+		return caBundle{pem: bundle, source: strings.Join(sources, ","), nssKept: nssKept}
 	}
 	// Reachable only with a nil fallback (the disk-only tests): production
 	// always passes embeddedFallbackRoots, which is never empty.
 	logger.Warn("no CA bundle found and no embedded fallback configured — the merged bundle will contain only the Keploy MITM CA, which is NOT a valid trust store for public endpoints",
 		zap.Strings("searched_paths", paths))
-	return nil, ""
+	return caBundle{}
 }
 
 // firstCertBundle returns the certificates (readCertBundleFile) of the first
@@ -978,7 +1103,8 @@ func setupSharedVolume(ctx context.Context, logger *zap.Logger, exportPath strin
 	// Load the trust roots the apps need besides keploy's CA: the operator's
 	// SSL_CERT_FILE / SSL_CERT_DIR, the OS bundle, or — on an image that ships
 	// none — the Mozilla roots built into keploy.
-	systemBundle, sourcePath := loadSystemCABundleFn(logger)
+	b := loadSystemCABundleFn(logger)
+	systemBundle, sourcePath := b.pem, b.source
 
 	// Build the merged PEM bundle that goes into <exportPath>/ca.crt.
 	//
@@ -1188,7 +1314,11 @@ const windowsZeroStoreUntrustedWhy = "Keploy does not install a CA into any Wind
 // SSL_CERT_FILE.
 func setupNativeWindows(_ context.Context, logger *zap.Logger) error {
 	noteUntrustedStore(windowsZeroStoreUntrustedWhy)
-	logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
+	if SkipJavaTrustStore() {
+		logger.Debug("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; allowlisted env-trusting runtimes (Node.js, Python, Go 1.27+) use the per-run temp CA bundle while other processes (Java JSSE, .NET/curl/PowerShell/Rust SChannel, Go < 1.27) and database TLS connections splice raw")
+	} else {
+		logger.Warn("Windows CA is kept in memory only (24h lifetime) and is not installed in any Windows certificate store; store-only clients (.NET, PowerShell, WinHTTP, built-in Windows curl.exe (Schannel), Go, Rust native-tls, browsers) will reject proxy TLS until an in-process sandbox trust hook lands or is active, while env-trusting runtimes (Node.js, Python, Java via JAVA_TOOL_OPTIONS, Cargo, OpenSSL clients honoring SSL_CERT_FILE) use the per-run temp CA bundle")
+	}
 	markCAReady()
 	return nil
 }

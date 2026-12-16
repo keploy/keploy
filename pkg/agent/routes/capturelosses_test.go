@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
@@ -143,6 +144,74 @@ func TestHandleDrainCaptureLossesAnswersTheDrainOrWhyNot(t *testing.T) {
 			}
 			if tc.code == http.StatusInternalServerError && !strings.Contains(rec.Body.String(), "had not finished counting") {
 				t.Fatalf("body %s, want the drain's reason", rec.Body.String())
+			}
+		})
+	}
+}
+
+type finalInspectLossSvc struct {
+	agent.Service
+	gotFinal          bool
+	gotUnchargedFinal bool
+}
+
+func (s *finalInspectLossSvc) CaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	s.gotFinal = coreAgent.IsFinalCaptureLossRead(ctx)
+	return models.CaptureLosses{}, nil
+}
+
+func (s *finalInspectLossSvc) UnchargedCaptureLosses(ctx context.Context) (models.CaptureLosses, error) {
+	s.gotUnchargedFinal = coreAgent.IsFinalCaptureLossRead(ctx)
+	return models.CaptureLosses{}, nil
+}
+
+func TestHandleCaptureLossesPropagatesFinalFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		target    string
+		wantFinal bool
+	}{
+		{"default read", "/agent/capturelosses", false},
+		{"explicit zero", "/agent/capturelosses?final=0", false},
+		{"final read", "/agent/capturelosses?final=1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &finalInspectLossSvc{}
+			r := chi.NewRouter()
+			DefaultRoutes{}.New(r, svc, zap.NewNop())
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d, want %d (%s)", rec.Code, http.StatusOK, rec.Body.String())
+			}
+			if svc.gotFinal != tc.wantFinal {
+				t.Fatalf("IsFinalCaptureLossRead(ctx) = %v, want %v", svc.gotFinal, tc.wantFinal)
+			}
+		})
+	}
+}
+
+func TestHandleUnchargedCaptureLossesPropagatesFinalFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		target    string
+		wantFinal bool
+	}{
+		{"default read", "/agent/capturelosses/uncharged", false},
+		{"explicit zero", "/agent/capturelosses/uncharged?final=0", false},
+		{"final read", "/agent/capturelosses/uncharged?final=1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &finalInspectLossSvc{}
+			r := chi.NewRouter()
+			DefaultRoutes{}.New(r, svc, zap.NewNop())
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d, want %d (%s)", rec.Code, http.StatusOK, rec.Body.String())
+			}
+			if svc.gotUnchargedFinal != tc.wantFinal {
+				t.Fatalf("IsFinalCaptureLossRead(ctx) = %v, want %v", svc.gotUnchargedFinal, tc.wantFinal)
 			}
 		})
 	}

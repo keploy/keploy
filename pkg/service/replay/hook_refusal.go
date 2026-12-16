@@ -52,7 +52,7 @@ func (r *Replayer) failHookRefusedTest(ctx context.Context, testRunID, testSetID
 		Refused: true,
 	}}
 	res := r.refusedResult(testSetID, tc, failures, models.TestCaseRefused)
-	if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+	if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 		utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 		return err
 	}
@@ -104,7 +104,7 @@ func (r *Replayer) failSetRefusedMock(ctx context.Context, testRunID, testSetID 
 			continue
 		}
 		res := r.refusedResult(testSetID, tc, failures, models.TestSetRefused)
-		if err := r.reportDB.InsertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+		if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
 			utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
 			return err
 		}

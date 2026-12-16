@@ -3,6 +3,7 @@ package matcher
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -72,34 +73,142 @@ func arrayReordered(key string, recorded, live []interface{}, excused func(key, 
 	if n != len(live) || n < 2 {
 		return false
 	}
-	// leaf -> the recorded indices whose element holds it. Counting through
-	// this index costs one visit per shared leaf rather than one comparison
-	// per pair of elements.
+	// The recorded leaf sets are kept while the list is judged (the rule
+	// looks leaves up in them), beside the rule's index of them.
+	rec := make([]map[string]struct{}, n)
+	for i := range recorded {
+		rec[i] = elementLeaves(key, recorded[i], excused)
+	}
+	return LeavesReordered(rec, n, func(i int) map[string]struct{} { return elementLeaves(key, live[i], excused) })
+}
+
+// LeavesReordered is the order rule (ArrayReordered) for a recorded list
+// given as its elements' leaf sets and a live list of n elements, element i's
+// leaf set live(i), asked for in order until one prefers another index: a
+// leaf names a value at a path inside its element, and two are shared when
+// equal. A reader whose elements are no JSON (a gRPC body's repeated field,
+// read by field number) builds the sets and asks the same rule, so it cannot
+// disagree with the JSON readers about what a reorder is.
+func LeavesReordered(recorded []map[string]struct{}, n int, live func(i int) map[string]struct{}) bool {
+	return leavesReordered(recorded, n, live, nil)
+}
+
+// leavesReordered is LeavesReordered, calling visit (nil: none) for each
+// recorded index it takes as a candidate against a live element, and each
+// leaf it looks up in a candidate's element: what it costs.
+func leavesReordered(recorded []map[string]struct{}, n int, live func(i int) map[string]struct{}, visit func()) bool {
+	if n != len(recorded) || n < 2 {
+		return false
+	}
+	// Element i prefers index j when it shares more leaves with recorded
+	// element j than with its own. Split its leaves L into A, those its own
+	// recorded element holds too, and B, the rest that some recorded
+	// element holds (no other leaf is shared with any): j shares |A∩R_j| +
+	// |B∩R_j| leaves and i's own index |A|, so j is preferred exactly when
+	// |B∩R_j| > |A\R_j|. So j holds a leaf of B; and, as |B∩R_j| <= |B|,
+	// it lacks fewer than |B| leaves of A, so it holds one of any |B| of
+	// them. The candidates are the holders of B's leaves, or of A's |B|
+	// rarest, whichever are fewer (holders: leaf -> the recorded indices
+	// whose element holds it), each then counted exactly: an element as it
+	// was recorded costs its own leaves, and one with a leaf of its own (an
+	// id) and one leaf moved a few others, however many elements share its
+	// other leaves.
 	holders := make(map[string][]int)
-	for j, el := range recorded {
-		for leaf := range elementLeaves(key, el, excused) {
+	for j, leaves := range recorded {
+		for leaf := range leaves {
 			holders[leaf] = append(holders[leaf], j)
 		}
 	}
-	shared := make([]int, n)
+	inB := make([]int, n)  // |B∩R_j|, counted through B's holders
+	seen := make([]int, n) // i+1 once j was counted for element i
+	var a, b []string
 	var touched []int
-	for i, el := range live {
-		for _, j := range touched {
-			shared[j] = 0
-		}
-		touched = touched[:0]
-		for leaf := range elementLeaves(key, el, excused) {
-			for _, j := range holders[leaf] {
-				if shared[j] == 0 {
-					touched = append(touched, j)
+	// prefers reports whether j, holding inB of B's leaves, is preferred:
+	// whether it lacks fewer of A's.
+	prefers := func(j, inB int) bool {
+		missing := 0
+		for _, l := range a {
+			if visit != nil {
+				visit()
+			}
+			if _, ok := recorded[j][l]; !ok {
+				if missing++; missing >= inB {
+					return false
 				}
-				shared[j]++
 			}
 		}
-		own := shared[i]
-		for _, j := range touched {
-			if j != i && shared[j] > own {
-				return true
+		return inB > missing
+	}
+	for i := 0; i < n; i++ {
+		a, b = a[:0], b[:0]
+		for leaf := range live(i) {
+			if _, ok := recorded[i][leaf]; ok {
+				a = append(a, leaf)
+			} else if len(holders[leaf]) > 0 {
+				b = append(b, leaf)
+			}
+		}
+		if len(b) == 0 {
+			continue
+		}
+		bCost := 0
+		for _, leaf := range b {
+			bCost += len(holders[leaf])
+		}
+		var rarest []string
+		if len(b) <= len(a) {
+			slices.SortFunc(a, func(x, y string) int { return len(holders[x]) - len(holders[y]) })
+			cost := 0
+			for _, leaf := range a[:len(b)] {
+				cost += len(holders[leaf])
+			}
+			if cost < bCost {
+				rarest = a[:len(b)]
+			}
+		}
+		if rarest == nil {
+			// Through B's holders, counting |B∩R_j| on the way.
+			for _, j := range touched {
+				inB[j] = 0
+			}
+			touched = touched[:0]
+			for _, leaf := range b {
+				for _, j := range holders[leaf] {
+					if visit != nil {
+						visit()
+					}
+					if inB[j] == 0 {
+						touched = append(touched, j)
+					}
+					inB[j]++
+				}
+			}
+			for _, j := range touched {
+				if prefers(j, inB[j]) {
+					return true
+				}
+			}
+			continue
+		}
+		// Through A's rarest leaves' holders, each counted exactly.
+		for _, leaf := range rarest {
+			for _, j := range holders[leaf] {
+				if visit != nil {
+					visit()
+				}
+				if j == i || seen[j] == i+1 {
+					continue
+				}
+				seen[j] = i + 1
+				shared := 0
+				for _, l := range b {
+					if _, ok := recorded[j][l]; ok {
+						shared++
+					}
+				}
+				if shared > 0 && prefers(j, shared) {
+					return true
+				}
 			}
 		}
 	}

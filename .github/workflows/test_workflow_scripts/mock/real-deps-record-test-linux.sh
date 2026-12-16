@@ -27,6 +27,8 @@ export GITHUB_WORKSPACE="${GITHUB_WORKSPACE:-$(pwd)}"
 source "${GITHUB_WORKSPACE:-.}/.github/workflows/test_workflow_scripts/test-iid.sh" 2>/dev/null || true
 # shellcheck source=../sudo_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../sudo_env.sh" || exit 1
+# shellcheck source=../free-port.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../free-port.sh" || exit 1
 sudo mkdir -p /root/.keploy && echo "ObjectID('123456789')" | sudo tee /root/.keploy/installation-id.yaml >/dev/null || true
 python3 -c "import yaml" 2>/dev/null ||
   python3 -m pip install --quiet --disable-pip-version-check pyyaml ||
@@ -53,6 +55,9 @@ trap finish EXIT
 cat > server.py <<'PY'
 import http.server, json, sys
 who = sys.argv[1]
+port = int(sys.argv[2])
+if port <= 0:
+    raise SystemExit("server.py requires a positive port from free_port")
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def setup(self):
@@ -69,18 +74,19 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
     def log_message(self, *a): pass
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
 s.daemon_threads = True
 print("ready", s.server_address[1], flush=True)
 s.serve_forever()
 PY
 
-# start WHO: starts a server and sets PORT to its port once it said ready
-# (its first line: a read that ends with the server, never a clock).
+# start WHO PORT: starts a server on PORT (allocated via free_port) and sets
+# PORT to its bound port once it said ready (its first line: a read that ends
+# with the server, never a clock).
 start() {
-  local fifo="$WORK/$1.fifo" line
+  local fifo="$WORK/$1.fifo" port="${2:?start requires an explicit non-zero port}" line
   rm -f "$fifo" && mkfifo "$fifo"
-  python3 server.py "$1" >"$fifo" 2>&1 &
+  python3 server.py "$1" "$port" >"$fifo" 2>&1 &
   SERVER[$1]=$!
   exec 3<"$fifo"
   IFS= read -r line <&3 || { echo "FAIL: server $1 exited before it listened"; exit 1; }
@@ -93,9 +99,11 @@ stop() {
   wait "${SERVER[$1]}" 2>/dev/null
   unset "SERVER[$1]"
 }
-start real; REAL_PORT=$PORT
-start dep; DEP_PORT=$PORT
-APP_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+APP_PORT=$(free_port) || exit 1
+REAL_PORT_PICK=$(free_port "$APP_PORT") || exit 1
+DEP_PORT_PICK=$(free_port "$APP_PORT" "$REAL_PORT_PICK") || exit 1
+start real "$REAL_PORT_PICK"; REAL_PORT=$PORT
+start dep "$DEP_PORT_PICK"; DEP_PORT=$PORT
 
 # The app: /both calls REAL then the dependency, /dep the dependency alone,
 # each on its own connection. /pooled asks REAL over one connection kept for
@@ -337,7 +345,8 @@ PY
 
 echo "== 2b. keploy test against a running app (--base-path): no agent, nothing to read =="
 # The app runs outside keploy and reaches its dependencies itself.
-start dep; DEP_PORT=$PORT
+DEP_PORT_PICK=$(free_port "$APP_PORT" "$REAL_PORT") || exit 1
+start dep "$DEP_PORT_PICK"; DEP_PORT=$PORT
 export DEP_PORT
 python3 app.py > app.log 2>&1 &
 SERVER[app]=$!
@@ -362,8 +371,10 @@ grep -q "was never reached" "$report" ||
   { echo "FAIL: the report does not say the REAL destination was never reached"; grep -n "failure_reason" "$report"; FAIL=1; }
 
 echo "== 4. without the switch the list is not read =="
-start real; REAL_PORT=$PORT
-start dep; DEP_PORT=$PORT
+REAL_PORT_PICK=$(free_port "$APP_PORT") || exit 1
+DEP_PORT_PICK=$(free_port "$APP_PORT" "$REAL_PORT_PICK") || exit 1
+start real "$REAL_PORT_PICK"; REAL_PORT=$PORT
+start dep "$DEP_PORT_PICK"; DEP_PORT=$PORT
 export REAL_PORT DEP_PORT
 printf 'mock:\n  real:\n    - localhost:%s\n' "$REAL_PORT" > keploy.yml
 sudo rm -rf keploy

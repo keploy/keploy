@@ -164,6 +164,51 @@ func IsInvertedWindow(start, end time.Time) bool {
 	return !start.IsZero() && !end.IsZero() && end.Round(0).Before(start.Round(0))
 }
 
+// ReconcileMonotonicEnd repairs an end timestamp whose wall-clock reading
+// stepped behind start's while Go's monotonic clock proves end did not precede
+// start.
+//
+// Go's time.Now reads wall and monotonic clocks separately, and NTP/VM host
+// adjustments can step wall time backwards between two readings taken in causal
+// order (including across goroutines). When both start and end carry monotonic
+// readings and !end.Before(start), yet IsInvertedWindow(start, end) is true
+// (wall-clock inversion), start.Add(end.Sub(start)) preserves end's exact
+// monotonic reading and elapsed duration while producing a non-inverted
+// wall-clock timestamp so Capture, syncMock, and serialized YAML/stream windows
+// never drop a monotonically-ordered exchange.
+//
+// When end genuinely precedes start (monotonic end.Before(start), or either
+// timestamp lacks a monotonic reading so Before falls back to wall-clock
+// order), end is returned unchanged so fail-closed guards still reject genuine
+// inversions.
+func ReconcileMonotonicEnd(start, end time.Time) time.Time {
+	if IsInvertedWindow(start, end) && !end.Before(start) {
+		return start.Add(end.Sub(start))
+	}
+	return end
+}
+
+// ReconcileTestCaseWindow returns TestCaseWindow(tc) after reconciling any
+// wall-clock step backward that Go's monotonic clock proves non-inverted,
+// updating tc's response timestamp in place when reconciled so serialized
+// YAML/stream timestamps agree with monotonic order.
+func ReconcileTestCaseWindow(tc *TestCase) (time.Time, time.Time) {
+	start, end := TestCaseWindow(tc)
+	if tc == nil {
+		return start, end
+	}
+	reconciled := ReconcileMonotonicEnd(start, end)
+	if IsInvertedWindow(start, end) && !IsInvertedWindow(start, reconciled) {
+		if tc.Kind == GRPC_EXPORT {
+			tc.GrpcResp.Timestamp = reconciled
+		} else {
+			tc.HTTPResp.Timestamp = reconciled
+		}
+		return start, reconciled
+	}
+	return start, end
+}
+
 // MockName constants for the PostgresV3 parser. The integrations-side
 // recorder currently hardcodes these values as string literals when
 // stamping Mock.Name; exposing them on the keploy side lets a future
@@ -416,6 +461,17 @@ func (m *Mock) HydrateResponse() error {
 type TestModeInfo struct {
 	ID         int  `json:"Id,omitempty" bson:"Id,omitempty"`
 	IsFiltered bool `json:"isFiltered,omitempty" bson:"isFiltered,omitempty"`
+
+	// IsSessionMapped marks an unfiltered/session mock that was promoted from
+	// the test-set worker scope (worker-rule: or curation-background) via
+	// ServeAsSession. In mapping mode, FilterConfigMocksMappingNoDeepCopy,
+	// applyMappingDeltaLocked, and UnfilteredWindow treat IsSessionMapped
+	// mocks as IsFiltered=true once per set without copying every worker mock
+	// name into every test's MockMapping (avoiding O(T*C) bloat and per-test
+	// delta flips). Sits in IsFiltered's padding before LoadSeq so Mock stays
+	// in its 640 B size class. Runtime-only, untagged; carried over gob between
+	// CLI and agent like LoadSeq and Lifetime.
+	IsSessionMapped bool `json:"-" bson:"-"`
 
 	// LoadSeq is the mock's place, counted from 1, in the set the agent's
 	// mock stream handed it (Agent.StoreMocksStream): the order the client
@@ -1367,6 +1423,13 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
+	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
+	// requestheader bucket. HTTP matchers suppress req_body_noise detection
+	// before consume when a header excusal was used; recordConsumeLocked also
+	// discards incoming ReqBodyNoise defensively if a caller sets this flag
+	// before consume.
+	ServedWithHeaderExcusal bool `json:"servedWithHeaderExcusal,omitempty"`
 	// LearnedAfterEnd says the parser that consumed the mock reported, after
 	// the test set's learn step ended (MockFilterParams.LearnEnded: a retry
 	// cycle, an out-of-order streaming pass), learning the copy exact serving

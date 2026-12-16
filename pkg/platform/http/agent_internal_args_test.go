@@ -11,10 +11,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// sudo drops KEPLOY_INTERNAL and the CI's variables on the way to a native
-// agent, whose telemetry then counted as a user's: a run that is keploy's own
-// passes the mark as the agent's flag, and a user's run's argv has none.
-func TestNativeAgentArgs_CarryKeploysOwnMark(t *testing.T) {
+// sudo drops KEPLOY_INTERNAL on the way to a native agent: nativeAgentArgs
+// forwards --keploy-internal ONLY when KEPLOY_INTERNAL is explicitly set on
+// the client, and NEVER relays a client-side CI or build verdict as
+// --keploy-internal.
+func TestNativeAgentArgs_ForwardsExplicitKeployInternalOnly(t *testing.T) {
 	t.Cleanup(func() { _ = token.Cleanup() })
 	t.Setenv("DOCKER_HOST", "unix:///run/test-docker.sock")
 	opts := models.SetupOptions{AgentPort: 26798, ProxyPort: 26799, DnsPort: 26800, AgentURI: "http://localhost:26798/agent", Mode: models.MODE_RECORD}
@@ -23,10 +24,13 @@ func TestNativeAgentArgs_CarryKeploysOwnMark(t *testing.T) {
 		env  map[string]string
 		want bool
 	}{
-		{name: "a user's run"},
+		{name: "clean environment"},
 		{name: "KEPLOY_INTERNAL=1", env: map[string]string{telemetry.InternalEnv: "1"}, want: true},
-		{name: "keploy's CI", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "keploy/keploy"}, want: true},
-		{name: "a customer's CI", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/shop"}},
+		{name: "KEPLOY_INTERNAL=true", env: map[string]string{telemetry.InternalEnv: "true"}, want: true},
+		{name: "KEPLOY_INTERNAL=yes is not truthy", env: map[string]string{telemetry.InternalEnv: "yes"}},
+		{name: "GitHub Actions keploy org does not relay --keploy-internal", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "keploy/keploy", "GITHUB_REPOSITORY_OWNER": "keploy"}},
+		{name: "Woodpecker ci.keploy.com does not relay --keploy-internal", env: map[string]string{"CI": "woodpecker", "CI_SYSTEM_HOST": "ci.keploy.com", "CI_REPO": "keploy/keploy"}},
+		{name: "customer CI", env: map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/shop"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, k := range telemetry.CIVariables() {

@@ -363,3 +363,191 @@ func TestAgentPreBindsProxyPortsBeforeGetService(t *testing.T) {
 		}
 	})
 }
+
+func TestAgentPreBindSkipPredicate(t *testing.T) {
+	origPreBind := agentPreBindsProxyPorts
+	agentPreBindsProxyPorts = func(isDocker bool) bool { return !isDocker }
+	t.Cleanup(func() {
+		agentPreBindsProxyPorts = origPreBind
+		RegisterAgentPreBindSkip(nil)
+	})
+
+	modeFlagCfg := func(cfg *config.Config, onValidate func(cmd *cobra.Command) error) *modePreBindConfigurator {
+		return &modePreBindConfigurator{
+			separateProviderConfigurator: separateProviderConfigurator{
+				cfg:        cfg,
+				onValidate: onValidate,
+			},
+		}
+	}
+
+	t.Run("predicate true skips pre-bind on free ports in PreRunE and RunE", func(t *testing.T) {
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		// Discover free TCP and matched UDP+TCP ports, then release them so we
+		// can prove PreRunE/RunE never binds them.
+		pb, err := proxy.PreBindPorts(context.Background(), zap.NewNop(), 0, 0, 0, false)
+		if err != nil {
+			t.Fatalf("PreBindPorts: %v", err)
+		}
+		freeProxy, freeDNS := pb.ProxyPort, pb.DNSPort
+		pb.CloseUnused()
+
+		RegisterAgentPreBindSkip(func(cmd *cobra.Command) bool {
+			mode, _ := cmd.Flags().GetString("mode")
+			return mode == "record"
+		})
+		defer RegisterAgentPreBindSkip(nil)
+
+		assertPortsUnbound := func(phase string) {
+			if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", freeProxy)); err != nil {
+				t.Errorf("%s: proxy TCP port %d unexpectedly bound: %v", phase, freeProxy, err)
+			} else {
+				_ = ln.Close()
+			}
+			if pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", freeDNS)); err != nil {
+				t.Errorf("%s: DNS UDP port %d unexpectedly bound: %v", phase, freeDNS, err)
+			} else {
+				_ = pc.Close()
+			}
+			if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", freeDNS)); err != nil {
+				t.Errorf("%s: DNS TCP port %d unexpectedly bound: %v", phase, freeDNS, err)
+			} else {
+				_ = ln.Close()
+			}
+		}
+
+		providerCfg := config.New()
+		validated := false
+		cfgurator := modeFlagCfg(providerCfg, func(cmd *cobra.Command) error {
+			validated = true
+			assertPortsUnbound("PreRunE/Validate")
+			return nil
+		})
+
+		gotService := false
+		factory := preBindInspectFactory{
+			onGetService: func(ctx context.Context) (interface{}, error) {
+				gotService = true
+				if got := proxy.PreBoundSocketsFromContext(ctx); got != nil {
+					t.Errorf("GetService ctx carried unexpected PreBoundSockets: %+v", got)
+				}
+				assertPortsUnbound("RunE/GetService")
+				return nil, errors.New("stop after inspection")
+			},
+		}
+
+		cmd := Agent(context.Background(), zap.NewNop(), config.New(), factory, cfgurator)
+		cmd.SetArgs([]string{
+			"--mode", "record",
+			"--proxy-port", fmt.Sprintf("%d", freeProxy),
+			"--dns-port", fmt.Sprintf("%d", freeDNS),
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute(record): %v", err)
+		}
+		if !validated || !gotService {
+			t.Fatalf("expected both Validate (%v) and GetService (%v) to run", validated, gotService)
+		}
+	})
+
+	t.Run("predicate true succeeds when proxy and DNS ports are pre-occupied", func(t *testing.T) {
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		proxyBlocker, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = proxyBlocker.Close() })
+		takenProxy := uint32(proxyBlocker.Addr().(*net.TCPAddr).Port)
+
+		pb, err := proxy.PreBindPorts(context.Background(), zap.NewNop(), 0, 0, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pb.CloseUnused)
+		takenDNS := pb.DNSPort
+
+		RegisterAgentPreBindSkip(func(cmd *cobra.Command) bool {
+			mode, _ := cmd.Flags().GetString("mode")
+			return mode == "record"
+		})
+		defer RegisterAgentPreBindSkip(nil)
+
+		providerCfg := config.New()
+		cfgurator := modeFlagCfg(providerCfg, nil)
+		gotService := false
+		factory := preBindInspectFactory{
+			onGetService: func(ctx context.Context) (interface{}, error) {
+				gotService = true
+				if got := proxy.PreBoundSocketsFromContext(ctx); got != nil {
+					t.Errorf("pre-occupied passive record attached PreBoundSockets: %+v", got)
+				}
+				if providerCfg.ProxyPort != takenProxy || providerCfg.DNSPort != takenDNS {
+					t.Errorf("ports mutated despite skip: got (%d, %d), want (%d, %d)",
+						providerCfg.ProxyPort, providerCfg.DNSPort, takenProxy, takenDNS)
+				}
+				return nil, errors.New("stop after inspection")
+			},
+		}
+
+		cmd := Agent(context.Background(), zap.NewNop(), config.New(), factory, cfgurator)
+		cmd.SetArgs([]string{
+			"--mode", "record",
+			"--proxy-port", fmt.Sprintf("%d", takenProxy),
+			"--dns-port", fmt.Sprintf("%d", takenDNS),
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute(record with occupied ports): %v", err)
+		}
+		if !gotService {
+			t.Fatal("GetService did not run when proxy/DNS ports were pre-occupied")
+		}
+	})
+
+	t.Run("predicate false preserves pre-bind for replay", func(t *testing.T) {
+		utils.ErrCode = 0
+		t.Cleanup(func() { utils.ErrCode = 0 })
+
+		RegisterAgentPreBindSkip(func(cmd *cobra.Command) bool {
+			mode, _ := cmd.Flags().GetString("mode")
+			return mode == "record"
+		})
+		defer RegisterAgentPreBindSkip(nil)
+
+		providerCfg := config.New()
+		cfgurator := modeFlagCfg(providerCfg, nil)
+		gotPreBound := false
+		factory := preBindInspectFactory{
+			onGetService: func(ctx context.Context) (interface{}, error) {
+				if pb := proxy.PreBoundSocketsFromContext(ctx); pb != nil {
+					gotPreBound = true
+				}
+				return nil, errors.New("stop after inspection")
+			},
+		}
+
+		cmd := Agent(context.Background(), zap.NewNop(), config.New(), factory, cfgurator)
+		cmd.SetArgs([]string{"--mode", "test", "--proxy-port", "0", "--dns-port", "0"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute(test): %v", err)
+		}
+		if !gotPreBound {
+			t.Fatal("replay (--mode test) must still pre-bind proxy and DNS sockets")
+		}
+	})
+}
+
+type modePreBindConfigurator struct {
+	separateProviderConfigurator
+}
+
+func (c *modePreBindConfigurator) AddFlags(cmd *cobra.Command) error {
+	if err := c.separateProviderConfigurator.AddFlags(cmd); err != nil {
+		return err
+	}
+	cmd.Flags().String("mode", "", "")
+	return nil
+}
