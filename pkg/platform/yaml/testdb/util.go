@@ -55,7 +55,7 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 			return a
 		}(),
 	}
-	httpSchema.Metadata = specMetadata(tc.Description)
+	httpSchema.Metadata = specMetadata(tc)
 	return httpSchema
 }
 
@@ -134,15 +134,56 @@ func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *z
 	return noise
 }
 
+// piiNotes are the anchors that tell a reader what PII masking did to a test
+// case: the fields it put fakes in, and what it kept as recorded. They are
+// the only anchors a file keeps. The masking stamp is not one of them: it
+// signs the case as it was in memory, before the writer named it, so it would
+// never verify against the file.
+var piiNotes = []string{"keploy_pii_fields", "keploy_pii_unmasked"}
+
 // specMetadata builds the spec-level Metadata map carrying the fields that
-// persist through the spec rather than the doc: the user-facing description.
-// Returns nil when there is nothing to carry, so specs without metadata keep
-// encoding byte-identically to before. HTTP and gRPC specs carry it alike.
-func specMetadata(description string) map[string]string {
-	if description == "" {
-		return nil
+// persist through the spec rather than the doc: the user-facing description
+// and the PII masking notes. Returns nil when there is nothing to carry, so
+// specs without metadata keep encoding byte-identically to before. HTTP and
+// gRPC specs carry it alike.
+func specMetadata(tc models.TestCase) map[string]string {
+	var md map[string]string
+	set := func(k, v string) {
+		if md == nil {
+			md = map[string]string{}
+		}
+		md[k] = v
 	}
-	return map[string]string{"description": description}
+	if tc.Description != "" {
+		set("description", tc.Description)
+	}
+	for _, k := range piiNotes {
+		if len(tc.Anchors[k]) == 0 {
+			continue
+		}
+		// JSON, not a separated list: a note names a field, and a field's
+		// name can hold any separator.
+		if b, err := json.Marshal(tc.Anchors[k]); err == nil {
+			set(k, string(b))
+		}
+	}
+	return md
+}
+
+// readSpecMetadata puts back on tc what specMetadata carried. A note that does
+// not parse is left out: it only informs, so it must not fail the test case.
+func readSpecMetadata(tc *models.TestCase, md map[string]string) {
+	tc.Description = md["description"]
+	for _, k := range piiNotes {
+		var list []string
+		if md[k] == "" || json.Unmarshal([]byte(md[k]), &list) != nil || len(list) == 0 {
+			continue
+		}
+		if tc.Anchors == nil {
+			tc.Anchors = map[string][]string{}
+		}
+		tc.Anchors[k] = list
+	}
 }
 
 // buildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
@@ -171,7 +212,7 @@ func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 		}
 	}
 	return models.GrpcSpec{
-		Metadata: specMetadata(tc.Description),
+		Metadata: specMetadata(tc),
 		GrpcReq:  tc.GrpcReq,
 		GrpcResp: tc.GrpcResp,
 		Created:  tc.Created,
@@ -511,7 +552,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response
-		tc.Description = httpSpec.Metadata["description"]
+		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
 
 		// single map-based loop for all assertions
@@ -550,7 +591,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
-		tc.Description = grpcSpec.Metadata["description"]
+		readSpecMetadata(tc, grpcSpec.Metadata)
 
 		for key, raw := range grpcSpec.Assertions {
 			tc.Assertions[key] = raw
@@ -617,7 +658,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response
-		tc.Description = httpSpec.Metadata["description"]
+		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
 		expandAssertionsJSON(tc, httpSpec.Assertions)
 
@@ -631,7 +672,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
-		tc.Description = grpcSpec.Metadata["description"]
+		readSpecMetadata(tc, grpcSpec.Metadata)
 		expandAssertionsJSON(tc, grpcSpec.Assertions)
 
 	default:
