@@ -1,5 +1,6 @@
 #!/bin/bash
 source "$(dirname "${BASH_SOURCE[0]}")/../../go-retry.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pokeapi-fixture.sh"
 
 # E2E for the mock-mismatch report. Reuses the http-pokeapi sample (it makes
 # mockable outgoing HTTP calls), records it, then MUTATES the recorded mocks so
@@ -67,6 +68,8 @@ if [ -f "./keploy.yml" ]; then
 fi
 rm -rf keploy/
 
+pokeapi_fixture_start
+
 go_retry build -o http-pokeapi
 echo "go binary built"
 
@@ -86,9 +89,9 @@ test:
         global: {"body": {"updated_at":[]}}
 KEPLOY_CFG
     if [ "${1:-}" = declared ]; then
-        cat >> "$config_file" <<'KEPLOY_CFG'
+        cat >> "$config_file" <<KEPLOY_CFG
 sessionCalls:
-    - host: "pokeapi.co"
+    - host: "${POKEAPI_FIXTURE_HOST}"
 KEPLOY_CFG
     fi
 }
@@ -134,13 +137,18 @@ send_request() {
 # A recording that leaves a test without its mapping (step 9's THIN-recording
 # error) is otherwise left with nothing to tell why. It adds under 200 lines.
 send_request &
+req_pid=$!
 "$RECORD_BIN" record -c "./http-pokeapi" --sync --debug --generateGithubActions=false 2>&1 | tee record_logs.txt
 if grep "WARNING: DATA RACE" record_logs.txt; then
     echo "::error::Race condition detected in recording"
     cat record_logs.txt
     exit 1
 fi
-wait
+wait "$req_pid" || {
+    echo "::error::background send_request failed"
+    exit 1
+}
+pokeapi_fixture_stop
 echo "Recorded test cases and mocks"
 
 # The recording as recorded, before the mutation below, for the proven-switch
