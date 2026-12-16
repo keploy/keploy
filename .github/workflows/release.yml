@@ -223,6 +223,12 @@ jobs:
     runs-on: macos-latest
     env:
       NOTARY_STATE: notary-state
+      # Flip DARWIN_SIGNER_NAME (and DARWIN_NOTARY_APPLE_ID if needed) in one
+      # place when the Developer ID certificate moves to the organization Apple
+      # account.
+      DARWIN_TEAM_ID: U556F4ET6E
+      DARWIN_SIGNER_NAME: "Shubham Jain"
+      DARWIN_NOTARY_APPLE_ID: shubhamkjain@outlook.com
     steps:
       - uses: actions/checkout@v4
         with:
@@ -256,6 +262,13 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
           p12-password: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+
+      - name: Check signing certificate expiry (>= 30d)
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_CERT_MIN_DAYS: "30"
+        run: bash .github/scripts/macos/notarize-darwin.sh check-cert
 
       - name: Resolve release version
         if: steps.notary.outputs.resume != 'true'
@@ -294,13 +307,20 @@ jobs:
       - name: Code-sign
         if: steps.notary.outputs.resume != 'true'
         env:
-          NOTARIZE_IDENTITY: "Developer ID Application: Shubham Jain"
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
         run: bash .github/scripts/macos/notarize-darwin.sh sign dist/keploy_darwin_arm64/keploy
+
+      - name: Verify macOS code signature
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
 
       - name: Submit to Apple's notary service
         if: steps.notary.outputs.resume != 'true'
         env:
-          NOTARIZE_APPLE_ID: shubhamkjain@outlook.com
+          NOTARIZE_APPLE_ID: ${{ env.DARWIN_NOTARY_APPLE_ID }}
           NOTARIZE_TEAM_ID: ${{ secrets.APPLE_ACCOUNT_TEAM_ID }}
           NOTARIZE_PASSWORD: ${{ secrets.APPLE_ACCOUNT_PASSWORD }}
         run: bash .github/scripts/macos/notarize-darwin.sh submit dist/keploy_darwin_arm64/keploy "$NOTARY_STATE"
@@ -318,11 +338,17 @@ jobs:
 
       - name: Wait for Apple's notary service
         env:
-          NOTARIZE_APPLE_ID: shubhamkjain@outlook.com
+          NOTARIZE_APPLE_ID: ${{ env.DARWIN_NOTARY_APPLE_ID }}
           NOTARIZE_TEAM_ID: ${{ secrets.APPLE_ACCOUNT_TEAM_ID }}
           NOTARIZE_PASSWORD: ${{ secrets.APPLE_ACCOUNT_PASSWORD }}
           NOTARIZE_WAIT_S: '5400'
         run: bash .github/scripts/macos/notarize-darwin.sh wait "$NOTARY_STATE" dist/keploy_darwin_arm64/keploy
+
+      - name: Verify accepted macOS code signature
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
 
       - name: Package keploy_darwin_arm64.tar.gz
         run: |

@@ -88,7 +88,7 @@ fi
 line=$(sed -n "${n}p" "$FAKE/q.codesign")
 [ -n "$line" ] || line=$(tail -n 1 "$FAKE/q.codesign")
 rc=${line%%	*}
-printf '%s\n' "${line#*	}" >&2
+printf '%b\n' "${line#*	}" >&2
 exit "$rc"
 EOF
 cat >"$tmp/bin/ditto" <<'EOF'
@@ -783,29 +783,172 @@ expect_err usage-zero-attempts "NOTARIZE_ATTEMPTS must be 1 or more"
 ATTEMPTS=1 run resume "$c/state"
 expect_code usage-one-attempt 0
 
+# --- verify-signer ---
+fresh verify-signer-ok
+q codesign "0	$c/dist/keploy: valid on disk" \
+  "0	Executable=$c/dist/keploy\nAuthority=Developer ID Application: Shubham Jain (U556F4ET6E)\nTeamIdentifier=U556F4ET6E\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026 at 12:00:00 PM"
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-ok 0
+expect_calls verify-signer-ok "codesign --verify --strict --verbose=2 " 1
+expect_calls verify-signer-ok "codesign -dv --verbose=4 " 1
+expect_err verify-signer-ok "verified signature on $c/dist/keploy"
+
+fresh verify-signer-strict-fail
+q codesign "1	$c/dist/keploy: invalid signature (code or signature have been modified)"
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-strict-fail 1
+expect_err verify-signer-strict-fail "codesign --verify --strict failed"
+
+fresh verify-signer-wrong-team
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Shubham Jain (U556F4ET6E)\nTeamIdentifier=WRONG12345\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-wrong-team 1
+expect_err verify-signer-wrong-team "TeamIdentifier does not match expected 'U556F4ET6E'"
+
+fresh verify-signer-no-runtime
+q codesign "0	valid on disk" \
+  "0	Executable=/tmp/runtime/keploy\nAuthority=Developer ID Application: Shubham Jain (U556F4ET6E)\nTeamIdentifier=U556F4ET6E\nCodeDirectory v=20500 flags=0x0(none)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-no-runtime 1
+expect_err verify-signer-no-runtime "hardened runtime flag"
+
+fresh verify-signer-wrong-authority
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Other Corp (U556F4ET6E)\nTeamIdentifier=U556F4ET6E\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Dec 16, 2026"
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-wrong-authority 1
+expect_err verify-signer-wrong-authority "Authority does not match expected"
+
+fresh verify-signer-no-timestamp
+q codesign "0	valid on disk" \
+  "0	Authority=Developer ID Application: Shubham Jain (U556F4ET6E)\nTeamIdentifier=U556F4ET6E\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp="
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID=U556F4ET6E \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-no-timestamp 1
+expect_err verify-signer-no-timestamp "missing a secure timestamp"
+
+fresh verify-signer-usage
+IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+  NOTARIZE_EXPECTED_TEAM_ID='' \
+  run verify-signer "$c/dist/keploy"
+expect_code verify-signer-usage 2
+expect_err verify-signer-usage "NOTARIZE_EXPECTED_TEAM_ID is not set"
+
+# --- check-cert (30-day leaf cert expiry guard) ---
+if ! command -v openssl >/dev/null 2>&1; then
+  fail check-cert-prereq "openssl is required to run check-cert tests"
+else
+  gen_cert() {
+    local days=$1 out=$2
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out "$out" \
+      -days "$days" -subj "/CN=Developer ID Application: Shubham Jain (U556F4ET6E)" 2>/dev/null
+  }
+  mk_security_stub() {
+    local cert_path=$1 stub=$2 log_path=$3
+    cat >"$stub" <<SECEOF
+#!/usr/bin/env bash
+printf 'security %s\n' "\$*" >>"$log_path"
+if [ -n "$cert_path" ] && [ -f "$cert_path" ]; then
+  cat "$cert_path"
+  exit 0
+fi
+echo "SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+exit 44
+SECEOF
+    chmod +x "$stub"
+  }
+
+  fresh check-cert-valid
+  gen_cert 90 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+    NOTARIZE_CERT_MIN_DAYS=30 \
+    run check-cert
+  expect_code check-cert-valid 0
+  expect_calls check-cert-valid "security find-certificate -c Developer ID Application: Shubham Jain (U556F4ET6E) -p" 1
+  expect_err check-cert-valid "is valid for at least 30 days"
+
+  fresh check-cert-expiring-soon
+  gen_cert 15 "$c/cert.pem"
+  mk_security_stub "$c/cert.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+    NOTARIZE_CERT_MIN_DAYS=30 \
+    run check-cert
+  expect_code check-cert-expiring-soon 1
+  expect_err check-cert-expiring-soon "expires within 30 days"
+
+  fresh check-cert-missing
+  mk_security_stub "" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+    run check-cert
+  expect_code check-cert-missing 1
+  expect_err check-cert-missing "could not find signing certificate"
+
+  fresh check-cert-corrupt-pem
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'not-valid-base64' '-----END CERTIFICATE-----' >"$c/corrupt.pem"
+  mk_security_stub "$c/corrupt.pem" "$c/fake-security" "$c/calls"
+  NOTARIZE_SECURITY="$c/fake-security" \
+    IDENTITY='Developer ID Application: Shubham Jain (U556F4ET6E)' \
+    run check-cert
+  expect_code check-cert-corrupt-pem 1
+  expect_err check-cert-corrupt-pem "could not read expiry"
+
+  fresh check-cert-bad-days
+  NOTARIZE_CERT_MIN_DAYS=x run check-cert
+  expect_code check-cert-bad-days 2
+  expect_err check-cert-bad-days "NOTARIZE_CERT_MIN_DAYS must be a whole number, got 'x'"
+fi
+
 # --- release.yml's build-darwin job ---
 job=$(awk '/^  build-darwin:/{on=1; print; next} on && /^  [a-z][a-z-]*:/{exit} on' "$release_yml")
 steps=$(printf '%s\n' "$job" | grep -E '^      - (name|uses):' | sed -E 's/^      - (name|uses): //')
 want_order="Download an earlier attempt's notarization state
 Resume an earlier attempt's notarization?
+Import Code-Signing Certificates
+Check signing certificate expiry (>= 30d)
 Build darwin/arm64 (native clang)
 Code-sign
+Verify macOS code signature
 Submit to Apple's notary service
 Keep the submission for a rerun
 Wait for Apple's notary service
+Verify accepted macOS code signature
 Package keploy_darwin_arm64.tar.gz
 Upload darwin release archive"
 got_order=$(printf '%s\n' "$steps" | grep -Fx -f <(printf '%s\n' "$want_order"))
 if [ "$got_order" = "$want_order" ]; then pass "release.yml: build-darwin's steps are in order"; else fail release.yml "steps in order: $got_order"; fi
 # step NAME: the lines of that step.
 step() { printf '%s\n' "$job" | awk -v n="      - name: $1" '$0==n{on=1; print; next} on && /^      - /{exit} on'; }
-for s in "Add Private Parsers" "Import Code-Signing Certificates" "Resolve release version" \
-  "Build darwin/arm64 (native clang)" "Code-sign" "Submit to Apple's notary service" "Keep the submission for a rerun"; do
+for s in "Add Private Parsers" "Import Code-Signing Certificates" "Check signing certificate expiry (>= 30d)" \
+  "Resolve release version" "Build darwin/arm64 (native clang)" "Code-sign" "Verify macOS code signature" \
+  "Submit to Apple's notary service" "Keep the submission for a rerun"; do
   if step "$s" | grep -qFx "        if: steps.notary.outputs.resume != 'true'"; then pass "release.yml: '$s' is skipped on resume"; else fail release.yml "'$s' is not skipped on resume"; fi
 done
-for s in "Wait for Apple's notary service" "Package keploy_darwin_arm64.tar.gz" "Upload darwin release archive" "Resume an earlier attempt's notarization?"; do
+for s in "Wait for Apple's notary service" "Verify accepted macOS code signature" "Package keploy_darwin_arm64.tar.gz" "Upload darwin release archive" "Resume an earlier attempt's notarization?"; do
   if step "$s" | grep -q 'if:'; then fail release.yml "'$s' has an if:"; else pass "release.yml: '$s' runs on resume"; fi
 done
+if printf '%s\n' "$job" | grep -qFx '      DARWIN_TEAM_ID: U556F4ET6E' &&
+  printf '%s\n' "$job" | grep -qE '^      DARWIN_SIGNER_NAME: ' &&
+  printf '%s\n' "$job" | grep -qE '^      DARWIN_NOTARY_APPLE_ID: '; then
+  pass "release.yml: build-darwin pins DARWIN_TEAM_ID, DARWIN_SIGNER_NAME, and DARWIN_NOTARY_APPLE_ID once"
+else
+  fail release.yml "build-darwin env missing DARWIN_TEAM_ID/DARWIN_SIGNER_NAME/DARWIN_NOTARY_APPLE_ID"
+fi
 if step "Download an earlier attempt's notarization state" | grep -qFx '          pattern: darwin-notary-state' &&
   step "Keep the submission for a rerun" | grep -qFx '          name: darwin-notary-state' &&
   step "Keep the submission for a rerun" | grep -qFx '          overwrite: true'; then

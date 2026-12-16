@@ -88,7 +88,7 @@ die() {
 }
 
 usage() {
-  die 2 "usage: $me sign BIN | submit BIN STATE | resume STATE | wait STATE BIN"
+  die 2 "usage: $me sign BIN | verify-signer BIN | check-cert | submit BIN STATE | resume STATE | wait STATE BIN"
 }
 
 whole() {
@@ -100,10 +100,14 @@ whole() {
 XCRUN=${NOTARIZE_XCRUN:-xcrun}
 CODESIGN=${NOTARIZE_CODESIGN:-codesign}
 DITTO=${NOTARIZE_DITTO:-ditto}
+SECURITY=${NOTARIZE_SECURITY:-security}
+OPENSSL=${NOTARIZE_OPENSSL:-openssl}
+CERT_MIN_DAYS=${NOTARIZE_CERT_MIN_DAYS:-30}
 WAIT_S=${NOTARIZE_WAIT_S:-5400}
 POLL_S=${NOTARIZE_POLL_S:-30}
 ATTEMPTS=${NOTARIZE_ATTEMPTS:-5}
 BACKOFF_S=${NOTARIZE_BACKOFF_S:-15}
+whole NOTARIZE_CERT_MIN_DAYS "$CERT_MIN_DAYS"
 whole NOTARIZE_WAIT_S "$WAIT_S"
 whole NOTARIZE_POLL_S "$POLL_S"
 whole NOTARIZE_ATTEMPTS "$ATTEMPTS"
@@ -226,6 +230,46 @@ cmd_sign() {
   1) die 1 "signing $bin failed; nothing was submitted to Apple." ;;
   *) die 5 "signing $bin: Apple's timestamp service (timestamp.apple.com) or the network failed on every try; nothing was submitted to Apple. Rerun only the failed build-darwin job." ;;
   esac
+}
+
+cmd_verify_signer() {
+  [ $# -eq 1 ] || usage
+  local bin=$1
+  [ -f "$bin" ] || die 2 "verify-signer: no binary at $bin"
+  [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "verify-signer: NOTARIZE_IDENTITY is not set"
+  [ -n "${NOTARIZE_EXPECTED_TEAM_ID:-}" ] || die 2 "verify-signer: NOTARIZE_EXPECTED_TEAM_ID is not set"
+  call "$CODESIGN" --verify --strict --verbose=2 "$bin"
+  [ "$rc" -eq 0 ] || die 1 "verify-signer: codesign --verify --strict failed for $bin (exit $rc): $out"
+  call "$CODESIGN" -dv --verbose=4 "$bin"
+  [ "$rc" -eq 0 ] || die 1 "verify-signer: codesign inspect failed for $bin (exit $rc): $out"
+  printf '%s\n' "$out" | grep -qFx "TeamIdentifier=${NOTARIZE_EXPECTED_TEAM_ID}" ||
+    die 1 "verify-signer: $bin TeamIdentifier does not match expected '${NOTARIZE_EXPECTED_TEAM_ID}': $out"
+  printf '%s\n' "$out" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)' ||
+    die 1 "verify-signer: $bin does not have the hardened runtime flag enabled: $out"
+  printf '%s\n' "$out" | grep -qFx "Authority=${NOTARIZE_IDENTITY}" ||
+    die 1 "verify-signer: $bin Authority does not match expected '${NOTARIZE_IDENTITY}': $out"
+  printf '%s\n' "$out" | grep -qE '^Timestamp=[^[:space:]]' ||
+    die 1 "verify-signer: $bin is missing a secure timestamp: $out"
+  log "verified signature on $bin (TeamIdentifier=${NOTARIZE_EXPECTED_TEAM_ID}, Authority=${NOTARIZE_IDENTITY}, runtime+timestamp)"
+}
+
+cmd_check_cert() {
+  [ $# -eq 0 ] || usage
+  [ -n "${NOTARIZE_IDENTITY:-}" ] || die 2 "check-cert: NOTARIZE_IDENTITY is not set"
+  local pem enddate min_secs
+  pem=$("$SECURITY" find-certificate -c "$NOTARIZE_IDENTITY" -p 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$pem" | grep -q 'BEGIN CERTIFICATE'; then
+    die 1 "check-cert: could not find signing certificate '${NOTARIZE_IDENTITY}' in keychain: $pem"
+  fi
+  enddate=$(printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -enddate 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || die 1 "check-cert: could not read expiry of '${NOTARIZE_IDENTITY}': $enddate"
+  min_secs=$((CERT_MIN_DAYS * 86400))
+  if ! printf '%s\n' "$pem" | "$OPENSSL" x509 -noout -checkend "$min_secs" >/dev/null 2>&1; then
+    die 1 "check-cert: signing certificate '${NOTARIZE_IDENTITY}' expires within ${CERT_MIN_DAYS} days (${enddate}); renew before releasing"
+  fi
+  log "signing certificate '${NOTARIZE_IDENTITY}' is valid for at least ${CERT_MIN_DAYS} days (${enddate})"
 }
 
 cmd_submit() {
@@ -377,6 +421,8 @@ cmd=$1
 shift
 case $cmd in
 sign) cmd_sign "$@" ;;
+verify-signer) cmd_verify_signer "$@" ;;
+check-cert) cmd_check_cert "$@" ;;
 submit) cmd_submit "$@" ;;
 resume) cmd_resume "$@" ;;
 wait) cmd_wait "$@" ;;
