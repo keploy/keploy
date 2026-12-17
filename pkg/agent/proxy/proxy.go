@@ -2792,6 +2792,15 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 	// Create a channel to signal readiness of each server
 	readyChan := make(chan error, 1)
 
+	// Set DNS/proxy override addresses before launching p.start so p.start's
+	// proxyBindTargets() sees the final p.IP4/p.IP6 without a data race.
+	if len(opts.DNSIPv4Addr) != 0 {
+		p.IP4 = opts.DNSIPv4Addr
+	}
+	if len(opts.DNSIPv6Addr) != 0 {
+		p.IP6 = opts.DNSIPv6Addr
+	}
+
 	// start the proxy server. p.start is the sole writer of readyChan:
 	// it sends the startup error (or nil on success) exactly once on
 	// every code path — skipListener, listen failure, and successful
@@ -2808,15 +2817,6 @@ func (p *Proxy) StartProxy(ctx context.Context, opts agent.ProxyOptions) error {
 		}
 		return nil
 	})
-
-	//change the ip4 and ip6 if provided in the opts in case of docker environment
-	if len(opts.DNSIPv4Addr) != 0 {
-		p.IP4 = opts.DNSIPv4Addr
-	}
-
-	if len(opts.DNSIPv6Addr) != 0 {
-		p.IP6 = opts.DNSIPv6Addr
-	}
 
 	if !skipDNS {
 		// Capture the ORIGINAL cluster resolver list from /etc/resolv.conf
@@ -3040,21 +3040,30 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	endListen := beginBootWork("the proxy listener's start")
 	defer endListen() // a panic's path: its thread let go, the stage over
 
-	// It will listen on all the interfaces: on the pre-bound listener when
-	// the agent bound and held it before constructing its hooks (macOS,
-	// Windows), marked for the hooks' count as listen marks its own
-	// (adoptListener), or else on p.Port — moving to a free port where taken
-	// and SetPortMover is installed.
+	// Listen only on the exact concrete redirect targets declared by the hooks
+	// (never wildcard 0.0.0.0 or [::]): either adopt the pre-bound listener
+	// held before hook construction (macOS, Windows) after verifying its bound
+	// targets match the hooks' declared redirect targets, or bind now via
+	// listenTargets (moving to a free port where taken and SetPortMover is
+	// installed).
 	var listener net.Listener
+	targets := p.proxyBindTargets()
 	if pb := PreBoundSocketsFromContext(ctx); pb != nil {
 		if ln := pb.TakeProxyListener(); ln != nil {
+			if err := verifyTargetsCovered("proxy", targets.Proxy, targets.OptionalV6, pb.ProxyTargets); err != nil {
+				_ = ln.Close()
+				p.detachThenRemoveCA(ctx)
+				endListen()
+				readyChan <- err
+				return err
+			}
 			p.Port = pb.ProxyPort
 			listener = p.adoptListener(ln)
 		}
 	}
 	if listener == nil {
 		err := p.bindOrMove("proxy", &p.Port, func(port uint32) error {
-			ln, err := p.listen(ctx, fmt.Sprintf(":%v", port))
+			ln, err := p.listenTargets(ctx, targets.Proxy, uint16(port), targets.OptionalV6)
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
