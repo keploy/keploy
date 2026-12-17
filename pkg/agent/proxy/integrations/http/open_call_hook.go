@@ -329,6 +329,37 @@ func (t *openCallTracker) onInMemoryProgress(msg []byte, from int, readAt time.T
 	t.register(head, msg[bodyStart:], status, cl, chunked, readAt)
 }
 
+// onSpillTransition is called when a chunk completes the response head and
+// transitions directly to streaming spill while !done. It is a no-op if the
+// call is already registered (for example when stop-drain re-enters spill with
+// discardBody=true on an already-registered in-memory response).
+func (t *openCallTracker) onSpillTransition(head, initialBody []byte, readAt time.Time) {
+	if t == nil || t.closed || t.registered {
+		return
+	}
+	h, _, status, ok := messageHead(head, true)
+	if !ok {
+		return
+	}
+	cl, chunked, err := parseHeaders(h, true)
+	if err != nil {
+		return
+	}
+	t.register(h, initialBody, status, cl, chunked, readAt)
+}
+
+// onSpilledChunk updates lastRead and bounded body prefix on subsequent
+// streamed-to-spill chunks.
+func (t *openCallTracker) onSpilledChunk(body []byte, readAt time.Time) {
+	if t == nil || t.closed || !t.registered {
+		return
+	}
+	t.rec.setLastRead(readAt)
+	if len(body) > 0 {
+		t.rec.appendBody(body)
+	}
+}
+
 func (t *openCallTracker) close() {
 	if t == nil || t.closed {
 		return

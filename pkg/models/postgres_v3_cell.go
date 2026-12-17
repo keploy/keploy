@@ -34,10 +34,12 @@ import (
 	"encoding/base64"
 	"encoding/gob"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -258,30 +260,51 @@ func (c PostgresV3Cell) MarshalYAML() (any, error) {
 		// `{uuid: !!binary <base64>}` so the decode side recovers
 		// the fixed-array shape symmetrically with the gob path.
 		return marshalUUIDBytesYAML(v), nil
+	case float64, float32, time.Time:
+		// A negative zero, a time whose year is not 0 to 9999 (a BC
+		// date before 1 BC, a year past 9999), and a time in a zone whose
+		// offset has seconds, in the forms that read back as them
+		// (yamlScalarNode).
+		if n, ok := yamlScalarNode(v); ok {
+			return n, nil
+		}
+		return c.Value, nil
 	case []any, map[string]any:
 		// An array cell (bytea[], a multi-dim array), a record, or a
 		// json/jsonb document: yaml.v3's reflective encoder writes it as
-		// before, but for a []byte element or value at any depth, which it
-		// would write as a sequence of ints that reads back as ints (no
-		// replay can send them as the bytes recorded). Such an element is
-		// written as !!binary, as a []byte cell is, and read back as bytes
-		// (yamlBinaryRestored); a uuid ([16]uint8, as pgx scans a uuid[]
-		// element), macaddr (net.HardwareAddr) or bit string (pgtype.Bits)
-		// element likewise, in the shape a cell of its type is written.
+		// before, but for the elements or values at any depth it would
+		// write in a form that reads back as another value
+		// (yamlNeedsNodes, yamlBinaryElems): a []byte, which it would
+		// write as a sequence of ints, is written as !!binary and read
+		// back as bytes (yamlBinaryRestored); a uuid ([16]uint8, as pgx
+		// scans a uuid[] element), macaddr (net.HardwareAddr), bit string
+		// (pgtype.Bits) or geometric value in the shape a cell of its type
+		// is written; a -0, a time of a wide year or of a seconds offset as
+		// a cell of it is (yamlScalarNode); a range or multirange holding
+		// one in its mapping.
 		return yamlBinaryElems(v), nil
 	}
 	return c.Value, nil
 }
 
 // yamlBinaryElems is v, an array, record or document cell's value, with
-// each []byte in it at any depth replaced by its !!binary node, and each
+// each []byte in it at any depth replaced by its !!binary node, each
 // [16]uint8, net.HardwareAddr and pgtype.Bits by its mapping (as a cell of
 // its type is written: marshalUUIDBytesYAML, marshalHardwareAddrYAML,
-// marshalPgBitsYAML), and everything else as it is: a container that
-// holds none of them is itself.
+// marshalPgBitsYAML), each geometric value by its mapping (as a cell of
+// its type is written, its coordinates by scalarFloatNode: a -0 the
+// reflective encoder wrote as -0 read back as 0), each negative zero, time
+// of a year not 0 to 9999 and time in a zone whose offset has seconds by
+// its node (yamlScalarNode), each range or multirange holding one as a
+// bound by its mapping (as a cell of its type is written:
+// marshalPgRangeYAML, marshalPgMultirangeYAML), and everything else as it
+// is: a container that holds none of them (yamlNeedsNodes) is itself.
 func yamlBinaryElems(v any) any {
-	if !holdsBytes(v) {
+	if !yamlNeedsNodes(v) {
 		return v
+	}
+	if n, ok := yamlScalarNode(v); ok {
+		return n
 	}
 	switch x := v.(type) {
 	case []byte:
@@ -292,6 +315,28 @@ func yamlBinaryElems(v any) any {
 		return marshalHardwareAddrYAML(x)
 	case pgtype.Bits:
 		return marshalPgBitsYAML(x)
+	case pgtype.Point:
+		return marshalPgPointYAML(x)
+	case pgtype.Line:
+		return marshalPgLineYAML(x)
+	case pgtype.Lseg:
+		return marshalPgLsegYAML(x)
+	case pgtype.Box:
+		return marshalPgBoxYAML(x)
+	case pgtype.Path:
+		return marshalPgPathYAML(x)
+	case pgtype.Polygon:
+		return marshalPgPolygonYAML(x)
+	case pgtype.Circle:
+		return marshalPgCircleYAML(x)
+	case pgtype.Range[any]:
+		if n, err := marshalPgRangeYAML(x); err == nil {
+			return n
+		}
+	case pgtype.Multirange[pgtype.Range[any]]:
+		if n, err := marshalPgMultirangeYAML(x); err == nil {
+			return n
+		}
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
@@ -306,6 +351,42 @@ func yamlBinaryElems(v any) any {
 		return out
 	}
 	return v
+}
+
+// yamlNeedsNodes reports whether v is a value yamlBinaryElems writes as a
+// node of its own (one holdsBytes reports, a geometric value, or one
+// yamlScalarNode writes), or a range, multirange, array or document
+// holding one at any depth.
+func yamlNeedsNodes(v any) bool {
+	if _, ok := yamlScalarNode(v); ok {
+		return true
+	}
+	switch x := v.(type) {
+	case []byte, [16]uint8, net.HardwareAddr, pgtype.Bits,
+		pgtype.Point, pgtype.Line, pgtype.Lseg, pgtype.Box, pgtype.Path, pgtype.Polygon, pgtype.Circle:
+		return true
+	case pgtype.Range[any]:
+		return yamlNeedsNodes(x.Lower) || yamlNeedsNodes(x.Upper)
+	case pgtype.Multirange[pgtype.Range[any]]:
+		for _, r := range x {
+			if yamlNeedsNodes(r) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if yamlNeedsNodes(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, e := range x {
+			if yamlNeedsNodes(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // holdsBytes reports whether v is a []byte, [16]uint8, net.HardwareAddr or
@@ -337,7 +418,10 @@ func holdsBytes(v any) bool {
 // is decodePgUntaggedMapping below, which probes the canonical key
 // set. These tags exist for backward-compat decode of any recordings
 // from the brief window when MarshalYAML did emit them — see
-// decodePgTaggedNode.
+// decodePgTaggedNode. The one tag MarshalYAML writes is a scalar's,
+// pgYAMLTagTimestamp: a release before it reads a scalar of a tag it
+// does not know as its text, as it read the untagged text written
+// before.
 const (
 	pgYAMLTagNumeric    = "!pg/numeric"
 	pgYAMLTagInterval   = "!pg/interval"
@@ -357,7 +441,56 @@ const (
 	pgYAMLTagMultirange = "!pg/multirange"
 	pgYAMLTagPrefix     = "!pg/prefix"
 	pgYAMLTagMACAddr    = "!pg/macaddr"
+	// pgYAMLTagTimestamp marks a time whose year is not 0 to 9999
+	// (yamlScalarNode). MarshalYAML writes it: a release before it reads
+	// such a node as the text it holds, as it read the plain text written
+	// before.
+	pgYAMLTagTimestamp = "!pg/timestamp"
 )
+
+// yamlScalarNode is the node v is written as when yaml.v3 writes it in a
+// form that reads back as another value, and ok:
+//   - a negative zero (a float8's or float4's -0) as -0.0: yaml.v3 wrote
+//     -0, which reads back as the integer 0;
+//   - a time whose year is not 0 to 9999 (a date or timestamp before
+//     1 BC, a year past 9999) as its RFC 3339 text tagged !pg/timestamp:
+//     yaml.v3 wrote the text (-0043-03-15T12:00:00Z) untagged, which no
+//     YAML timestamp matches, so it read back as text (year 0, 1 BC, is
+//     written 0000-... and read back as a time, as before);
+//   - a time in a zone whose offset has seconds, in UTC.
+func yamlScalarNode(v any) (*yaml.Node, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x == 0 && math.Signbit(x) {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: "-0.0"}, true
+		}
+	case float32:
+		if x == 0 && math.Signbit(float64(x)) {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: "-0.0"}, true
+		}
+	case time.Time:
+		w := wholeMinuteZone(x)
+		if y := w.Year(); y < 0 || y > 9999 {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: pgYAMLTagTimestamp, Value: w.Format(time.RFC3339Nano)}, true
+		}
+		if w.Location() != x.Location() {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!timestamp", Value: w.Format(time.RFC3339Nano)}, true
+		}
+	}
+	return nil, false
+}
+
+// wholeMinuteZone is t in UTC when its zone's offset has seconds, else t.
+// RFC 3339, which mocks.yaml and the JSON mock store write a time in,
+// writes an offset in whole minutes: a time in such a zone (a local mean
+// time, as a pre-1900 time in the recorder's local zone is) read back that
+// many seconds off. In UTC it is the same instant.
+func wholeMinuteZone(t time.Time) time.Time {
+	if _, off := t.Zone(); off%60 != 0 {
+		return t.UTC()
+	}
+	return t
+}
 
 // scalarBoolNode / scalarIntNode / scalarStrNode build the lightweight
 // yaml.Node primitives used to assemble the pgtype mapping bodies. Pulled
@@ -376,8 +509,52 @@ func scalarIntNode(n int64) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: fmt.Sprintf("%d", n)}
 }
 
+// scalarFloatNode is f as a !!float node that reads back as f: a NaN as
+// .nan, an infinity as .inf or -.inf and a negative zero as -0.0 (%g
+// writes NaN, +Inf, -Inf, which a !!float does not read, and -0, which
+// reads back as 0). olderFloatNodes reads the nodes written before too.
 func scalarFloatNode(f float64) *yaml.Node {
-	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: fmt.Sprintf("%g", f)}
+	v := strconv.FormatFloat(f, 'g', -1, 64)
+	switch {
+	case math.IsNaN(f):
+		v = ".nan"
+	case math.IsInf(f, 1):
+		v = ".inf"
+	case math.IsInf(f, -1):
+		v = "-.inf"
+	case f == 0 && math.Signbit(f):
+		v = "-0.0"
+	}
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: v}
+}
+
+// olderFloatNodes rewrites, in place, each !!float scalar in node that
+// scalarFloatNode wrote before it wrote non-finite floats and -0 as YAML
+// does (NaN, +Inf, -Inf, which yaml.v3 does not read as a !!float: the
+// whole mock file failed to load; -0, which it reads as 0) as the YAML it
+// means (.nan, .inf, -.inf, -0.0). Only that writer tagged a -0 !!float.
+// A -0 the reflective encoder wrote untagged in an array is an integer 0,
+// which no reader can tell from one.
+func olderFloatNodes(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!float" {
+		switch node.Value {
+		case "NaN":
+			node.Value = ".nan"
+		case "+Inf":
+			node.Value = ".inf"
+		case "-Inf":
+			node.Value = "-.inf"
+		case "-0":
+			node.Value = "-0.0"
+		}
+		return
+	}
+	for _, c := range node.Content {
+		olderFloatNodes(c)
+	}
 }
 
 func scalarStrNode(s string) *yaml.Node {
@@ -874,6 +1051,8 @@ func StringNeedsDoubleQuoted(s string) bool {
 //	!!str        → string
 //	!!binary     → []byte
 //	!!timestamp  → time.Time
+//	!pg/timestamp → time.Time (a year not 0 to 9999, as RFC 3339 text),
+//	               by the generic decode (yamlBinaryRestored)
 //	other        → interface{} default; in a sequence or a string-keyed
 //	               mapping, each !!binary element or value → []byte, and
 //	               each !!binary-holding uuid, macaddr or bit string
@@ -882,6 +1061,10 @@ func (c *PostgresV3Cell) UnmarshalYAML(node *yaml.Node) error {
 	if node == nil {
 		c.Value = nil
 		return nil
+	}
+	olderFloatNodes(node)
+	if err := checkPgTimestampNodes(node); err != nil {
+		return err
 	}
 	if node.Kind == yaml.ScalarNode {
 		switch node.Tag {
@@ -896,9 +1079,16 @@ func (c *PostgresV3Cell) UnmarshalYAML(node *yaml.Node) error {
 			c.Value = b
 			return nil
 		case "!!int":
+			// An integer past int64 (an xid8 from 2^63) is a uint64, as
+			// yaml.v3's generic decode reads one in an array.
 			var n int64
 			if err := node.Decode(&n); err != nil {
-				return err
+				var u uint64
+				if uerr := node.Decode(&u); uerr != nil {
+					return err
+				}
+				c.Value = u
+				return nil
 			}
 			c.Value = n
 			return nil
@@ -992,11 +1182,14 @@ func (c *PostgresV3Cell) UnmarshalYAML(node *yaml.Node) error {
 	}
 	// Backward-compat: a `!pg/<name>` local tag on the node selects a
 	// specific reconstructor without depending on key-set heuristics.
-	// MarshalYAML no longer emits these — the cross-version GHA matrix
-	// (PR-built recorder, released-keploy replayer) cannot tolerate
-	// custom tags the released binary doesn't register — but recordings
-	// from the brief window when the tag-driven encoder shipped still
-	// decode through this path.
+	// MarshalYAML no longer emits these on a mapping — the cross-version
+	// GHA matrix (PR-built recorder, released-keploy replayer) cannot
+	// tolerate a mapping tag the released binary doesn't register — but
+	// recordings from the brief window when the tag-driven encoder
+	// shipped still decode through this path. A scalar's !pg/timestamp is
+	// the exception it does write: a released keploy reads it as its text.
+	// It is read by yamlBinaryRestored, through the generic decode below,
+	// not here.
 	if v, ok, err := decodePgTaggedNode(node); err != nil {
 		return err
 	} else if ok {
@@ -1029,6 +1222,28 @@ func (c *PostgresV3Cell) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// checkPgTimestampNodes is an error when a !pg/timestamp scalar in node,
+// at any depth, is no time parseWideYearRFC3339 reads: only this writer
+// tags one (yamlScalarNode), so such a scalar is a corrupt mock, not text
+// (a released keploy, which knows no such tag, reads it as its text).
+func checkPgTimestampNodes(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == pgYAMLTagTimestamp {
+		if _, err := parseWideYearRFC3339(node.Value); err != nil {
+			return fmt.Errorf("PostgresV3Cell: %s %q: %w", pgYAMLTagTimestamp, node.Value, err)
+		}
+		return nil
+	}
+	for _, c := range node.Content {
+		if err := checkPgTimestampNodes(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // yamlBinaryRestored returns v, the generic decode of node (an array,
 // record or document cell), with each element or value written as !!binary
 // in it (yamlBinaryElems) the bytes it encodes, where yaml.v3's generic
@@ -1043,6 +1258,12 @@ func yamlBinaryRestored(node *yaml.Node, v any) any {
 	}
 	switch node.Kind {
 	case yaml.ScalarNode:
+		if node.Tag == pgYAMLTagTimestamp {
+			if t, err := parseWideYearRFC3339(node.Value); err == nil {
+				return t
+			}
+			return v
+		}
 		if node.Tag != "!!binary" {
 			return v
 		}

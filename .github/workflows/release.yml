@@ -27,10 +27,9 @@ env:
 #     is out of scope (Session P TODO in goreleaser.yaml).
 #   - darwin: cross-compiling to darwin from linux needs osxcross; same
 #     issue.
-#   - windows: cross-compiling CGo to windows from linux via mingw-w64
-#     hits pg_query_go issue #138 (libpg_query does not upstream a
-#     reliable mingw-w64 build path). Native windows-latest + MinGW that
-#     ships with the hosted runner is the supported path.
+#   - windows: no unsigned OSS Windows release asset is published here;
+#     Windows users install the signed binary via https://keploy.io/ent/dl/
+#     (documented at https://keploy.io/docs/installation/windows-installation/).
 #
 # Job graph:
 #   build-linux   (matrix amd64/arm64, native linux; cgo linked fully
@@ -40,7 +39,6 @@ env:
 #                  builds the single darwin/arm64 binary,
 #                  notarize-darwin.sh signs it and has Apple
 #                  notarize it before archiving)
-#   build-windows (windows-latest, native cgo via MinGW on PATH)
 #   release       (ubuntu-latest, downloads all per-platform archives
 #                  and creates the GitHub release via `gh release create`)
 #   build-docker / build-docker-manifest / mark-latest (unchanged;
@@ -51,12 +49,11 @@ env:
 # split-and-merge story is Pro-only). Producing archives by hand with
 # the same name_template goreleaser used (keploy_<os>_<arch>.tar.gz,
 # so keploy_darwin_arm64.tar.gz for the Apple-silicon-only macOS
-# build; keploy_windows_amd64 as bare .exe) keeps keploy.sh's download
-# URLs stable — keploy.sh, `keploy update` (pkg/service/tools) and the
-# install docs each hard-code these exact asset names, so a rename
-# here breaks every existing install path. goreleaser.yaml stays in
-# the repo for local snapshot builds and as the canonical ldflags
-# source of truth.
+# build) keeps keploy.sh's download URLs stable — keploy.sh,
+# `keploy update` (pkg/service/tools) and the install docs each
+# hard-code these exact asset names, so a rename here breaks every
+# existing install path. goreleaser.yaml stays in the repo for local
+# snapshot builds and as the canonical ldflags source of truth.
 
 jobs:
   # ---------------------------------------------------------------
@@ -226,6 +223,11 @@ jobs:
     runs-on: macos-latest
     env:
       NOTARY_STATE: notary-state
+      # Flip DARWIN_SIGNER_NAME (and DARWIN_TEAM_ID / NOTARIZE_APPLE_ID if the
+      # Apple team changes) when the Developer ID certificate moves to the
+      # organization Apple account.
+      DARWIN_TEAM_ID: U556F4ET6E
+      DARWIN_SIGNER_NAME: "Shubham Jain"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -259,6 +261,14 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
           p12-password: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+
+      - name: Check signing certificate expiry (warn < 60d, fail < 7d)
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_CERT_WARN_DAYS: "60"
+          NOTARIZE_CERT_FAIL_DAYS: "7"
+        run: bash .github/scripts/macos/notarize-darwin.sh check-cert
 
       - name: Resolve release version
         if: steps.notary.outputs.resume != 'true'
@@ -297,8 +307,15 @@ jobs:
       - name: Code-sign
         if: steps.notary.outputs.resume != 'true'
         env:
-          NOTARIZE_IDENTITY: "Developer ID Application: Shubham Jain"
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
         run: bash .github/scripts/macos/notarize-darwin.sh sign dist/keploy_darwin_arm64/keploy
+
+      - name: Verify macOS code signature
+        if: steps.notary.outputs.resume != 'true'
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
 
       - name: Submit to Apple's notary service
         if: steps.notary.outputs.resume != 'true'
@@ -327,6 +344,12 @@ jobs:
           NOTARIZE_WAIT_S: '5400'
         run: bash .github/scripts/macos/notarize-darwin.sh wait "$NOTARY_STATE" dist/keploy_darwin_arm64/keploy
 
+      - name: Re-check signer identity of the binary from the accepted zip
+        env:
+          NOTARIZE_IDENTITY: "Developer ID Application: ${{ env.DARWIN_SIGNER_NAME }} (${{ env.DARWIN_TEAM_ID }})"
+          NOTARIZE_EXPECTED_TEAM_ID: ${{ env.DARWIN_TEAM_ID }}
+        run: bash .github/scripts/macos/notarize-darwin.sh verify-signer dist/keploy_darwin_arm64/keploy
+
       - name: Package keploy_darwin_arm64.tar.gz
         run: |
           set -euxo pipefail
@@ -340,108 +363,6 @@ jobs:
         with:
           name: release-archive-darwin-arm64
           path: keploy_darwin_arm64.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  # ---------------------------------------------------------------
-  # Windows native CGo build.
-  #
-  # windows-latest ships MinGW-w64 (gcc.exe) via the pre-installed
-  # msys2/mingw64 toolchain on PATH, which satisfies pg_query_go's
-  # cgo link. Running native here avoids the linux → windows cross
-  # path that pg_query_go #138 documents as unreliable.
-  # ---------------------------------------------------------------
-  build-windows:
-    # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
-    # The longest healthy job in this repo runs ~32 min, so this is ~2x
-    # headroom and cannot trip a job that is merely slow.
-    timeout-minutes: 60
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Add Private Parsers
-        uses: ./.github/actions/setup-private-parsers
-        with:
-          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
-          go-cache: true
-          # See INTEGRATION_REF in the workflow-level env block.
-          integration-ref: ${{ env.INTEGRATION_REF }}
-
-      - name: Resolve release version
-        id: ver
-        shell: bash
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure MinGW gcc on PATH
-        # windows-latest ships MinGW-w64 under
-        # C:\ProgramData\mingw64\mingw64\bin (hosted runner image).
-        # Append defensively — if a future image moves it, the job
-        # fails fast at gcc --version rather than later at `go build`
-        # with a cryptic 'cannot find -lpg_query' link error.
-        shell: pwsh
-        run: |
-          $candidates = @(
-            'C:\ProgramData\mingw64\mingw64\bin',
-            'C:\msys64\mingw64\bin',
-            'C:\mingw64\bin'
-          )
-          foreach ($c in $candidates) {
-            if (Test-Path (Join-Path $c 'gcc.exe')) {
-              Add-Content -Path $env:GITHUB_PATH -Value $c
-              Write-Host "Using MinGW at $c"
-            }
-          }
-          # Verify once PATH is rewritten for the next step.
-
-      - name: Verify gcc
-        shell: bash
-        run: gcc --version
-
-      - name: Build keploy.exe
-        shell: bash
-        env:
-          # The interception backend is pure Go, but the Postgres integration
-          # pulls pg_query_go, which is cgo.
-          CGO_ENABLED: "1"
-          GOOS: windows
-          GOARCH: amd64
-          SENTRY_DSN_BINARY: ${{ secrets.SENTRY_DSN_BINARY }}
-          SERVER_URL: https://api.keploy.io
-          GITHUB_APP_CLIENT_ID: ${{ secrets.CLIENT_ID_GITHUB_APP }}
-        run: |
-          set -euxo pipefail
-          version="${{ steps.ver.outputs.version }}"
-          mkdir -p out
-          go build \
-            -tags=viper_bind_struct \
-            -ldflags="-s -w \
-              -X main.dsn=${SENTRY_DSN_BINARY} \
-              -X main.version=${version} \
-              -X main.apiServerURI=${SERVER_URL} \
-              -X main.gitHubClientID=${GITHUB_APP_CLIENT_ID}" \
-            -o out/keploy_windows_amd64.exe \
-            ./main.go
-
-      # Windows ships as a bare binary (goreleaser format_overrides:
-      # goos=windows → format=binary). Keep the same naming without
-      # a .exe suffix in the final release asset so existing download
-      # instructions stay valid; keploy_windows_amd64 is just the
-      # binary.
-      - name: Stage final windows asset
-        shell: bash
-        run: |
-          set -euxo pipefail
-          mkdir -p release-assets
-          cp out/keploy_windows_amd64.exe release-assets/keploy_windows_amd64
-
-      - name: Upload windows release asset
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-archive-windows-amd64
-          path: release-assets/keploy_windows_amd64
           if-no-files-found: error
           retention-days: 1
 
@@ -461,7 +382,7 @@ jobs:
     # The longest healthy job in this repo runs ~32 min, so this is ~2x
     # headroom and cannot trip a job that is merely slow.
     timeout-minutes: 60
-    needs: [build-linux, build-darwin, build-windows, integrations-tests]
+    needs: [build-linux, build-darwin, integrations-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -486,12 +407,6 @@ jobs:
         uses: ./.github/actions/download-artifact-retry
         with:
           name: release-archive-darwin-arm64
-          path: release-assets
-
-      - name: Download windows binary
-        uses: ./.github/actions/download-artifact-retry
-        with:
-          name: release-archive-windows-amd64
           path: release-assets
 
       - name: Publish GitHub release
@@ -524,7 +439,6 @@ jobs:
             release-assets/keploy_linux_amd64.tar.gz
             release-assets/keploy_linux_arm64.tar.gz
             release-assets/keploy_darwin_arm64.tar.gz
-            release-assets/keploy_windows_amd64
           )
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "Release $TAG already exists — uploading assets with --clobber"

@@ -318,9 +318,12 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
 	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
-	// HTTP session/config mocks stored in an unfiltered DiskMocks also spill
-	// large response bodies because the HTTP matcher hydrates on serve.
-	spill := EligibleForResponseSpill(m) || (m != nil && m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes)
+	// non-read-through HTTP and Mongo session/config mocks stored in an
+	// unfiltered DiskMocks also spill large response bodies
+	// (>= responseSpillMinBytes) because both the HTTP and Mongo v2 matchers
+	// hydrate spilled responses on serve. Read-through mocks are never spilled
+	// because models.ReadThroughKey fails closed on spilled responses.
+	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0)))
 
 	// Capture IsMessageDelivery and response body digest BEFORE taking d.mu so
 	// hashing large bodies (e.g. 88 MB) never stalls concurrent DiskMocks readers.

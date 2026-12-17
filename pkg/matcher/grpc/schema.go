@@ -25,13 +25,14 @@ import (
 //
 // Repeated fields are compared as the comparison compares them: a map's
 // entries (WithUnorderedFieldSet) in any order, a list -- a repeated
-// scalar's elements too (WithPackedFieldSet) -- in any order when
-// ignoreOrdering, else in order.
+// scalar's elements too, however packed (WithPackedFieldSet) -- in any
+// order when ignoreOrdering (as the proven switch leaves it), else in order.
 func AddedFieldsOnly(tc *models.TestCase, actual *models.GrpcResp, noiseConfig map[string]map[string][]string, result *models.Result, ignoreOrdering bool, opts ...MatchOption) (added []AddedField, ok bool) {
 	var mo matchOptions
 	for _, o := range opts {
 		o(&mo)
 	}
+	ignoreOrdering = matcher.ResponseIgnoreOrdering(ignoreOrdering)
 	if result == nil || !result.StatusCode.Normal {
 		return nil, false
 	}

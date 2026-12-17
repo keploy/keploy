@@ -856,6 +856,13 @@ func TestEmitMockRefusalReportsLeftOut(t *testing.T) {
 			if n := mgr.MocksLeftOut(); n != 1 {
 				t.Fatalf("mgr.MocksLeftOut() = %d, want 1", n)
 			}
+			wantRefused := uint64(0)
+			if tc.viaSyncMock {
+				wantRefused = 1
+			}
+			if got := mgr.DropBreakdown().RefusedAtStopDrops; got != wantRefused {
+				t.Fatalf("mgr.DropBreakdown().RefusedAtStopDrops = %d, want %d", got, wantRefused)
+			}
 			if cleared != 1 {
 				t.Fatalf("OnPendingCleared called %d times, want 1", cleared)
 			}

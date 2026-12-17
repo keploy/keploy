@@ -94,6 +94,7 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 	)
 	rng := rand.New(rand.NewSource(42))
 	var resolveDurs []time.Duration
+	var resolveOps []uint64
 	var peakHeldBytes int64
 	var peakHeldCount int
 
@@ -106,6 +107,9 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 		}
 		// Trigger a duplicate ResolveRange (past StaleHorizon -> moves buffer into m.held)
 		dupStart := winStart.Add(time.Duration(b) * 5 * time.Millisecond)
+		mgr.mu.Lock()
+		opsBefore := mgr.held.workOps()
+		mgr.mu.Unlock()
 		t0 := time.Now()
 		mgr.ResolveRange(dupStart, dupStart.Add(2*time.Millisecond), "", false, false)
 		dur := time.Since(t0)
@@ -114,15 +118,17 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 		mgr.mu.Lock()
 		hb := mgr.heldBytes
 		hc := mgr.held.len()
+		opsDelta := mgr.held.workOps() - opsBefore
 		mgr.mu.Unlock()
+		resolveOps = append(resolveOps, opsDelta)
 		if hb > peakHeldBytes {
 			peakHeldBytes = hb
 		}
 		if hc > peakHeldCount {
 			peakHeldCount = hc
 		}
-		t.Logf("batch=%d resolve_dur=%v held_count=%d held_bytes=%.1f MiB (limit=%.1f MiB) open_windows=%d",
-			b+1, dur, hc, float64(hb)/(1<<20), float64(MaxHeldBytes)/(1<<20), mgr.OpenWindows())
+		t.Logf("batch=%d resolve_dur=%v tree_ops=%d held_count=%d held_bytes=%.1f MiB (limit=%.1f MiB) open_windows=%d",
+			b+1, dur, opsDelta, hc, float64(hb)/(1<<20), float64(MaxHeldBytes)/(1<<20), mgr.OpenWindows())
 	}
 
 	// Now measure a kept ResolveRange taking a slice out of m.held.
@@ -139,8 +145,15 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 	maxDur := sorted[len(sorted)-1]
 	p50Dur := sorted[len(sorted)/2]
 
-	t.Logf("SUMMARY: resolve_p50=%v resolve_max=%v take_kept=%v peak_held=%d mocks (%.1f MiB vs 64 MiB limit) heap_inuse=%.1f MiB",
-		p50Dur, maxDur, takeDur, peakHeldCount, float64(peakHeldBytes)/(1<<20), float64(ms.HeapInuse)/(1<<20))
+	var maxBatchOps uint64
+	for _, op := range resolveOps {
+		if op > maxBatchOps {
+			maxBatchOps = op
+		}
+	}
+
+	t.Logf("SUMMARY: resolve_p50=%v resolve_max=%v max_batch_tree_ops=%d take_kept=%v peak_held=%d mocks (%.1f MiB vs 64 MiB limit) heap_inuse=%.1f MiB",
+		p50Dur, maxDur, maxBatchOps, takeDur, peakHeldCount, float64(peakHeldBytes)/(1<<20), float64(ms.HeapInuse)/(1<<20))
 
 	// Target invariants (RED before fix, GREEN after fix):
 	// 1) Even if a legacy caller called Keep() before entering ResolveKept and
@@ -151,12 +164,22 @@ func TestAsgardScale_HeldSliceLockExplosion(t *testing.T) {
 		t.Errorf("HOLD_BUDGET_BYPASSED: peak held_bytes=%.1f MiB exceeded hard ceiling %.1f MiB",
 			float64(peakHeldBytes)/(1<<20), float64(maxAllowedBytes)/(1<<20))
 	}
-	// 2) Median ResolveRange duration must stay bounded (< 25 ms non-race, < 120 ms -race).
-	// Using p50 avoids false flakes from a single OS/CFS quota preemption while
-	// deterministically catching any O(B*H) slice-copy regression.
-	if p50Dur > asgardLockHoldLimit {
-		t.Errorf("LOCK_HOLD_EXPLOSION: p50 ResolveRange duration=%v (max=%v) exceeded %v threshold (O(B*H) slice copy under m.mu)", p50Dur, maxDur, asgardLockHoldLimit)
+	// 2) Held-tree work per batch stays O(B * log H) with small bounded leaves
+	//    rather than O(B * H) flat-slice shifts, AND whole-resolve lock hold
+	//    stays within asgardLockHoldLimit (25ms in !race builds) so uncounted
+	//    work under m.mu (mockSize, buffer scan, holdLocked) cannot regress.
+	const maxAllowedBatchOps = uint64(batchSize) * 256
+	if maxBatchOps > maxAllowedBatchOps {
+		t.Errorf("LOCK_HOLD_EXPLOSION: max batch tree ops=%d exceeded %d ceiling (O(B*H) slice copy under m.mu)", maxBatchOps, maxAllowedBatchOps)
 	}
+	if p50Dur > asgardLockHoldLimit {
+		t.Errorf("LOCK_HOLD_EXPLOSION: resolve p50=%v exceeded %v ceiling (excessive work under m.mu)", p50Dur, asgardLockHoldLimit)
+	}
+	func() {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		verifyHeldTreeInvariants(t, &mgr.held)
+	}()
 }
 
 // TestAsgardScale_FitHoldShortCircuit reproduces the exact syncMock.go fitHoldLocked
@@ -409,13 +432,34 @@ func TestAsgardScale_ConcurrentResolveLag(t *testing.T) {
 
 	var lagMu sync.Mutex
 	var lags []time.Duration
+	var egressAdded atomic.Uint64
 	var wg sync.WaitGroup
 	stopEgress := make(chan struct{})
-	// Egress mock producers: ~600 mocks/sec
+	mgr.mu.Lock()
+	opsBefore := mgr.held.workOps()
+	heldMin := base
+	if mgr.held.root != nil {
+		heldMin = mgr.held.root.minAt
+	}
+	mgr.mu.Unlock()
+	heldSpanMs := int(base.Add(4000*time.Millisecond).Sub(heldMin) / time.Millisecond)
+	if heldSpanMs < 50 {
+		heldSpanMs = 50
+	}
+	// Egress mock producers: ~600 mocks/sec (emit an initial burst immediately
+	// so concurrent resolves always race with live egress even on fast CPUs).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		lrng := rand.New(rand.NewSource(7))
+		emitBurst := func() {
+			for k := 0; k < 6; k++ {
+				at := base.Add(time.Duration(lrng.Intn(4000)) * time.Millisecond)
+				mgr.AddMock(makeAsgardMock(at, payloadSz))
+				egressAdded.Add(1)
+			}
+		}
+		emitBurst()
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -423,10 +467,7 @@ func TestAsgardScale_ConcurrentResolveLag(t *testing.T) {
 			case <-stopEgress:
 				return
 			case <-tick.C:
-				for k := 0; k < 6; k++ {
-					at := base.Add(time.Duration(lrng.Intn(4000)) * time.Millisecond)
-					mgr.AddMock(makeAsgardMock(at, payloadSz))
-				}
+				emitBurst()
 			}
 		}
 	}()
@@ -438,7 +479,7 @@ func TestAsgardScale_ConcurrentResolveLag(t *testing.T) {
 			defer reqWG.Done()
 			for j := 0; j < itersPerW; j++ {
 				wireEnd := time.Now()
-				s := base.Add(time.Duration((id*itersPerW+j)%3500) * time.Millisecond)
+				s := heldMin.Add(time.Duration((id*itersPerW+j)%heldSpanMs) * time.Millisecond)
 				if j%5 == 0 {
 					mgr.ResolveRange(s, s.Add(20*time.Millisecond), fmt.Sprintf("t-%d-%d", id, j), true, true)
 				} else {
@@ -460,16 +501,31 @@ func TestAsgardScale_ConcurrentResolveLag(t *testing.T) {
 	p95 := lags[int(float64(len(lags))*0.95)]
 	maxL := lags[len(lags)-1]
 
-	mgr.mu.Lock()
-	hb := mgr.heldBytes
-	hc := mgr.held.len()
-	mgr.mu.Unlock()
+	var hb int64
+	var hc int
+	var opsDelta uint64
+	func() {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		hb = mgr.heldBytes
+		hc = mgr.held.len()
+		opsDelta = mgr.held.workOps() - opsBefore
+		verifyHeldTreeInvariants(t, &mgr.held)
+	}()
 
-	t.Logf("CONCURRENT_SUMMARY: n=%d lag_p50=%v lag_p95=%v lag_max=%v held=%d (%.1f MiB) delivered=%d",
-		len(lags), p50, p95, maxL, hc, float64(hb)/(1<<20), outDelivered.Load())
+	events := uint64(len(lags)) + egressAdded.Load()
+	maxConcurrentOps := events * 256
+	t.Logf("CONCURRENT_SUMMARY: n=%d egress=%d tree_ops=%d (limit=%d) lag_p50=%v lag_p95=%v lag_max=%v held=%d (%.1f MiB) delivered=%d",
+		len(lags), egressAdded.Load(), opsDelta, maxConcurrentOps, p50, p95, maxL, hc, float64(hb)/(1<<20), outDelivered.Load())
 
-	if p95 > 50*time.Millisecond {
-		t.Errorf("CONCURRENT_LAG_TOO_HIGH: resolve lag p95=%v (max=%v) > 50ms", p95, maxL)
+	if opsDelta == 0 {
+		t.Errorf("CONCURRENT_TREE_OPS_ZERO: concurrent resolves exercised 0 heldTree ops (n=%d egress=%d)", len(lags), egressAdded.Load())
+	}
+	if opsDelta > maxConcurrentOps {
+		t.Errorf("CONCURRENT_TREE_OPS_TOO_HIGH: tree_ops=%d > %d (n=%d egress=%d)", opsDelta, maxConcurrentOps, len(lags), egressAdded.Load())
+	}
+	if p95 > asgardConcurrentLagLimit {
+		t.Errorf("CONCURRENT_LAG_TOO_HIGH: p95=%v > %v", p95, asgardConcurrentLagLimit)
 	}
 	if hb > MaxHeldBytes+40<<20 {
 		t.Errorf("CONCURRENT_HOLD_OVER_BUDGET: held_bytes=%.1f MiB > limit", float64(hb)/(1<<20))
@@ -530,39 +586,73 @@ func TestAsgardScale_Rgns5_128kHeld(t *testing.T) {
 		mgr.ResolveRange(dup, dup.Add(time.Millisecond), "", false, false)
 	}
 
-	// Now measure 3 exact rgns5 L7839 resolves (2,224 buffered mocks each) and
-	// take the median so a single CFS quota slice never flakes while O(B*H) fails hard.
+	// Measure 3 exact rgns5 L7839 resolves (2,224 buffered mocks each).
+	// Assert BOTH bounded heldTree algorithmic work (node visits + element
+	// shifts) and whole-lock-hold latency (strict 25ms in !race, generous
+	// backstop under -race) so tree and non-tree regressions under m.mu fail.
+	const batchCount = 2224
 	var batchDurs [3]time.Duration
+	var batchOps [3]uint64
 	for r := 0; r < 3; r++ {
-		for i := 0; i < 2224; i++ {
+		for i := 0; i < batchCount; i++ {
 			at := winStart.Add(10*time.Millisecond + time.Duration(rng.Intn(12000))*time.Millisecond)
 			mgr.AddMock(makeAsgardMock(at, 24*1024))
 		}
+		mgr.mu.Lock()
+		opsBefore := mgr.held.workOps()
+		mgr.mu.Unlock()
 		t0 := time.Now()
 		mgr.ResolveRange(winStart.Add(time.Duration(2+r)*time.Millisecond), winStart.Add(time.Duration(3+r)*time.Millisecond), "", false, false)
 		batchDurs[r] = time.Since(t0)
+		mgr.mu.Lock()
+		batchOps[r] = mgr.held.workOps() - opsBefore
+		mgr.mu.Unlock()
 	}
 	sort.Slice(batchDurs[:], func(i, j int) bool { return batchDurs[i] < batchDurs[j] })
 	l7839Dur := batchDurs[1]
+	var maxBatchOps uint64
+	for _, op := range batchOps {
+		if op > maxBatchOps {
+			maxBatchOps = op
+		}
+	}
 
-	// And measure ONE kept take out of 130,000 held mocks (like L3232/L4598).
+	// And measure ONE kept take out of held mocks (like L3232/L4598).
+	mgr.mu.Lock()
+	takeOpsBefore := mgr.held.workOps()
+	mgr.mu.Unlock()
 	t1 := time.Now()
 	mgr.ResolveRange(winStart.Add(5*time.Second), winStart.Add(5050*time.Millisecond), "test-rgns5", true, true)
 	takeDur := time.Since(t1)
 
-	mgr.mu.Lock()
-	hb := mgr.heldBytes
-	hc := mgr.held.len()
-	mgr.mu.Unlock()
+	var hb int64
+	var hc int
+	var takeOps uint64
+	func() {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		hb = mgr.heldBytes
+		hc = mgr.held.len()
+		takeOps = mgr.held.workOps() - takeOpsBefore
+		verifyHeldTreeInvariants(t, &mgr.held)
+	}()
 
-	t.Logf("RGNS5_L7839_REPRO: held_count=%d held_bytes=%.1f MiB (limit=64.0 MiB) open_windows=%d batch2224_mu_held=%v kept_take_mu_held=%v",
-		hc, float64(hb)/(1<<20), mgr.OpenWindows(), l7839Dur, takeDur)
+	t.Logf("RGNS5_L7839_REPRO: held_count=%d held_bytes=%.1f MiB (limit=64.0 MiB) open_windows=%d batch2224_mu_held=%v batch2224_tree_ops=%v kept_take_mu_held=%v kept_take_tree_ops=%d",
+		hc, float64(hb)/(1<<20), mgr.OpenWindows(), l7839Dur, batchOps, takeDur, takeOps)
 
 	if hb > 2*MaxHeldBytes {
 		t.Errorf("RGNS5_HOLD_BYPASSED: held_bytes=%.1f MiB vs 2x hard ceiling %.1f MiB", float64(hb)/(1<<20), float64(2*MaxHeldBytes)/(1<<20))
 	}
+	const maxBatchOpsLimit = uint64(batchCount) * 256
+	if maxBatchOps > maxBatchOpsLimit {
+		t.Errorf("RGNS5_L7839_TREE_OPS: max batch2224_tree_ops=%d > %d (expected O(B * log H) bounded leaf work)", maxBatchOps, maxBatchOpsLimit)
+	}
+	const maxTakeOpsLimit = 512
+	if takeOps > maxTakeOpsLimit {
+		t.Errorf("RGNS5_L7839_TAKE_OPS: kept_take_tree_ops=%d > %d (expected O(log H + K))", takeOps, maxTakeOpsLimit)
+	}
 	if l7839Dur > asgardLockHoldLimit {
-		t.Errorf("RGNS5_L7839_LOCK_HOLD: batch2224_mu_held=%v > %v", l7839Dur, asgardLockHoldLimit)
+		t.Errorf("RGNS5_L7839_LOCK_HOLD: batch2224_mu_held=%v > %v (expected O(B * log H) under m.mu)", l7839Dur, asgardLockHoldLimit)
 	}
 }
 
