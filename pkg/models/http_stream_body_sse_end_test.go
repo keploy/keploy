@@ -191,3 +191,35 @@ func TestSSEFramesOfNoLineReadBackAsNoBody(t *testing.T) {
 		{Data: []HTTPStreamDataField{{Key: "", Value: "y"}}},
 	}, streamBodyKindSSE), "a frame of no line between events adds no blank line")
 }
+
+func TestSSEBodyWithColonlessFieldsRoundTripsThroughYAML(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+	}{
+		{"LF", "event\nid\nretry: 1000\ndata\ndata: hello\n\n"},
+		{"CRLF", ": keepalive\r\nevent\r\ndata: hello\r\n\r\n"},
+		{"space-only field", "data: hello\n   \n\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resp := HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Type": "text/event-stream"},
+				Body:       c.body,
+				Timestamp:  time.Unix(1700000000, 0).UTC(),
+			}
+
+			first, err := yamlLib.Marshal(resp)
+			require.NoError(t, err)
+			var once HTTPResp
+			require.NoError(t, yamlLib.Unmarshal(first, &once))
+			assert.Equal(t, c.body, once.Body, "first YAML round-trip")
+
+			second, err := yamlLib.Marshal(once)
+			require.NoError(t, err)
+			var twice HTTPResp
+			require.NoError(t, yamlLib.Unmarshal(second, &twice))
+			assert.Equal(t, c.body, twice.Body, "second YAML round-trip")
+		})
+	}
+}

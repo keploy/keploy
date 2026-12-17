@@ -112,7 +112,12 @@ func (h HTTPResp) MarshalYAML() (interface{}, error) {
 			if body == "" && len(h.StreamBody) > 0 {
 				body = streamChunksToLegacyBody(h.StreamBody, detectStreamBodyKind(h.Header))
 			}
-			if YAMLBlockScalarUnsafe(body) {
+			preserveSSEBody := utf8.ValidString(body) && detectStreamBodyKind(h.Header) == streamBodyKindSSE && sseBodyHasColonlessField(body)
+			if preserveSSEBody && strings.Contains(body, "\r") {
+				// YAML block scalars normalize CR and CRLF line endings. Keep
+				// this SSE body quoted so the wire bytes survive read-back.
+				bodyNode = &yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: body, Style: yamlLib.DoubleQuotedStyle}
+			} else if YAMLBlockScalarUnsafe(body) {
 				// Node.Encode writes it as a block scalar and parses that
 				// back, which fails (YAMLBlockScalarUnsafe): the mock was lost.
 				bodyNode = &yamlLib.Node{Kind: yamlLib.ScalarNode, Tag: "!!str", Value: body, Style: yamlLib.DoubleQuotedStyle}
@@ -248,6 +253,12 @@ func streamChunksAreUTF8(chunks []HTTPStreamChunk) bool {
 // streaming body, and (nil, false) for a non-streaming response or one whose
 // bytes cannot survive the chunked representation.
 func streamChunksForYAML(resp HTTPResp) ([]HTTPStreamChunk, bool) {
+	if resp.Body != "" && detectStreamBodyKind(resp.Header) == streamBodyKindSSE && sseBodyHasColonlessField(resp.Body) {
+		// A frame's YAML mapping cannot preserve whether an empty SSE field
+		// had a colon on the wire. Keep such bodies flat instead.
+		return nil, false
+	}
+
 	if len(resp.StreamBody) > 0 {
 		if !streamChunksAreUTF8(resp.StreamBody) {
 			return nil, false
@@ -578,6 +589,21 @@ func streamChunksToLegacyBody(chunks []HTTPStreamChunk, kind streamBodyKind) str
 func sseEndsItsLastEvent(body string) bool {
 	ends := body[len(strings.TrimRight(body, "\r\n")):]
 	return len(normalizeModelLineEndings(ends)) >= 2
+}
+
+// sseBodyHasColonlessField reports whether body has an SSE field line without
+// a colon. The structured YAML form stores only a field's name and value, so
+// it cannot distinguish "field" from "field:".
+func sseBodyHasColonlessField(body string) bool {
+	for _, line := range strings.Split(normalizeModelLineEndings(body), "\n") {
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.Contains(line, ":") {
+			return true
+		}
+	}
+	return false
 }
 
 // sseFrame is chunk as an SSE event's lines, joined by "\n", without the blank
