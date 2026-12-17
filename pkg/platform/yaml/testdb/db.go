@@ -1668,8 +1668,7 @@ func (ts *TestYaml) saveAssets(testSetID string, tc *models.TestCase, tcsName st
 						// Cleanup temp
 						os.Remove(srcPath)
 					} else {
-						// The capture's copy is named after the part's file
-						// (the app's filename=): named by its folder alone.
+						// Log only the directory of the staged multipart temp path.
 						utils.LogError(ts.logger, fmt.Errorf("asset source file not found: %s", models.FormFilePathLogText(srcPath)), "failed to persist form file - ensure the temp file exists before saving", zap.String("path", models.FormFilePathLogText(srcPath)))
 					}
 				} else if kept, ok := ts.keptAsset(form.Paths, j); ok {

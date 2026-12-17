@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"go.keploy.io/server/v3/utils"
 	"golang.org/x/sys/unix"
 )
 
@@ -240,15 +241,15 @@ func invokingUser() (uid, gid int, ok bool) {
 	if geteuid() != 0 {
 		return 0, 0, false
 	}
-	uid, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SUDO_UID")))
-	if err != nil || uid <= 0 {
+	sudoUID, ok := utils.ParseSudoUID(os.Getenv("SUDO_UID"))
+	if !ok {
 		return 0, 0, false
 	}
-	gid, err = strconv.Atoi(strings.TrimSpace(os.Getenv("SUDO_GID")))
+	gid, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SUDO_GID")))
 	if err != nil || gid < 0 {
 		return 0, 0, false
 	}
-	return uid, gid, true
+	return int(sudoUID), gid, true
 }
 
 // handBack gives f, which keploy just made as root under sudo, to the user

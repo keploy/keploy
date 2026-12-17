@@ -224,7 +224,7 @@ func start(ctx context.Context) {
 	printEnterpriseUpgradeBanner()
 
 	if cpuProfile := os.Getenv("CPU_PROFILE"); cpuProfile != "" {
-		f, err := os.Create(cpuProfile)
+		f, err := utils.OpenProfileFile(logger, cpuProfile)
 		if err != nil {
 			logger.Error("could not create CPU profile", zap.Error(err))
 		} else {
@@ -245,7 +245,7 @@ func start(ctx context.Context) {
 	if heapProfile := os.Getenv("HEAP_PROFILE"); heapProfile != "" {
 		logger.Info("Heap profiling enabled", zap.String("file", heapProfile))
 		defer func() {
-			f, err := os.Create(heapProfile)
+			f, err := utils.OpenProfileFile(logger, heapProfile)
 			if err != nil {
 				logger.Error("could not create Heap profile", zap.Error(err))
 				return
@@ -271,16 +271,6 @@ func start(ctx context.Context) {
 		}
 	}()
 	defer utils.Recover(logger)
-
-	// The 'umask' command is commonly used in various operating systems to regulate the permissions of newly created files.
-	// These 'umask' values subtract from the permissions assigned by the process, effectively lowering the permissions.
-	// For example, if a file is created with permissions '777' and the 'umask' is '022', the resulting permissions will be '755',
-	// reducing certain permissions for security purposes.
-	// Setting 'umask' to '0' ensures that 'keploy' can precisely control the permissions of the files it creates.
-	// However, it's important to note that this approach may not work in scenarios involving mounted volumes,
-	// as the 'umask' is set by the host system, and cannot be overridden by 'keploy' or individual processes.
-	oldMask := utils.SetUmask()
-	defer utils.RestoreUmask(oldMask)
 
 	// Armed only: the crash-report client starts once the command has read
 	// --disable-tele and keploy.yml, and only with telemetry on
