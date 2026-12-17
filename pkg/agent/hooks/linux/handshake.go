@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	"go.keploy.io/server/v3/utils/bindaddr"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,8 +52,8 @@ func (h *Hooks) GetForHandshake(_ context.Context, client, proxy netip.AddrPort)
 // tcp_diag, which the kernel loads on first use) with the socket's own
 // cookie. Without that every held handshake would be let through unexamined,
 // so the proxy does not hold them at all.
-func (h *Hooks) CheckHandshakeLookup(context.Context) error {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
+func (h *Hooks) CheckHandshakeLookup(ctx context.Context) error {
+	l, err := bindaddr.ListenTCP(ctx, bindaddr.Loopback4(), 0)
 	if err != nil {
 		return err
 	}

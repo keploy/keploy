@@ -26,9 +26,11 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // redirectedTo is a TCP socket of the application's that keploy's connect
@@ -245,6 +247,18 @@ func TestTCPDNSNeverStopsTheProxyRouting(t *testing.T) {
 	}
 }
 
+type dualLoopbackRedirectDestInfo struct {
+	*Hooks
+}
+
+func (d dualLoopbackRedirectDestInfo) RedirectTargets() agent.RedirectTargets {
+	return agent.RedirectTargets{
+		Proxy:      []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
+		DNS:        []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()},
+		OptionalV6: false,
+	}
+}
+
 // An IPv4 and an IPv6 connection on one local port, both live, each reach
 // their own dependency: their redirects are two.
 func TestTwoConnectionsOnOnePortReachTheirOwnDependencies(t *testing.T) {
@@ -253,7 +267,7 @@ func TestTwoConnectionsOnOnePortReachTheirOwnDependencies(t *testing.T) {
 	cfg := config.New()
 	cfg.ProxyPort = 0
 	cfg.Agent.Mode = models.MODE_RECORD
-	p := proxy.New(zap.NewNop(), h, cfg)
+	p := proxy.New(zap.NewNop(), dualLoopbackRedirectDestInfo{Hooks: h}, cfg)
 	if err := p.InitIntegrations(context.Background()); err != nil {
 		t.Fatal(err)
 	}

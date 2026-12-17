@@ -1311,7 +1311,7 @@ func TestTheProxyListenersStartIsAStageOfTheAgentsStart(t *testing.T) {
 		}
 	})
 	t.Run("it cannot listen", func(t *testing.T) {
-		held, err := net.Listen("tcp", ":0")
+		held, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
